@@ -73,6 +73,15 @@ strings! {
     StoreManage => "管理", "Manage";
     StoreUninstall => "卸载", "Uninstall";
     StoreQueued => "排队中", "Queued";
+    StoreDownloadCenter => "下载中心", "Download Center";
+    StoreNoDownloads => "没有下载任务", "No downloads";
+    StoreMirror => "镜像域名", "Mirror domain";
+    StoreMirrorInvalid => "请输入域名，例如 mirror.example.com", "Enter a domain like mirror.example.com";
+    StoreMirrorReset => "恢复官方源", "Restore official source";
+    StoreMirrorBusy => "请先等待或取消 Store 任务", "Finish or cancel Store tasks first";
+    StoreCancelDownload => "取消下载", "Cancel download";
+    StoreCancelling => "正在取消", "Cancelling";
+    StoreCancelled => "已取消 {}", "Cancelled {}";
     StoreDownloading => "下载中 {}%", "Downloading {}%";
     StoreInstalling => "正在安装", "Installing";
     StoreRemoving => "正在卸载", "Removing";

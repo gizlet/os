@@ -40,6 +40,7 @@ pub enum Purpose {
     StoreSearch,
     /// A short link or GitHub address to open in the Store.
     StoreLink,
+    StoreMirror,
     /// A profile's name: of the profile with this ID, or of a new one.
     ProfileName(Option<String>),
 }
@@ -91,7 +92,7 @@ impl Keyboard {
 
     /// Whether the text can be hidden: everything but Store searches and links.
     pub fn hideable(&self) -> bool {
-        !matches!(self.purpose, Purpose::StoreSearch | Purpose::StoreLink)
+        !matches!(self.purpose, Purpose::StoreSearch | Purpose::StoreLink | Purpose::StoreMirror)
     }
 
     /// Plain text in the clear, starting from `current`.
