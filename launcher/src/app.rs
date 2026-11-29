@@ -94,11 +94,12 @@ pub enum Category {
     Language,
     Time,
     System,
+    Store,
     Profiles,
 }
 
 impl Category {
-    pub const ALL: [Category; 10] = [
+    pub const ALL: [Category; 11] = [
         Category::Network,
         Category::Ssh,
         Category::Display,
@@ -108,6 +109,7 @@ impl Category {
         Category::Language,
         Category::Time,
         Category::System,
+        Category::Store,
         Category::Profiles,
     ];
 
@@ -122,6 +124,7 @@ impl Category {
             Category::Language => T::CatLanguage,
             Category::Time => T::CatTime,
             Category::System => T::CatSystem,
+            Category::Store => T::Store,
             Category::Profiles => T::CatProfiles,
         }
     }
@@ -152,6 +155,9 @@ pub enum ItemId {
     CheckUpdate,
     InstallUpdate,
     RestartUpdate,
+    StoreMirror,
+    StoreMirrorReset,
+    StoreCancel(String),
     /// Whether the service runs now.
     ServiceRunning(String),
     /// Whether the service starts at boot.
@@ -1339,15 +1345,18 @@ impl App {
 
     /// Takes in what the Store's workers finished.
     fn update_store(&mut self) {
+        let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
         let (notes, changed) = self.store.poll();
         if changed {
             self.revision += 1;
+            self.refocus(focused);
         }
         let offers = self.store_offers().len();
         self.store.clamp_detail(offers);
         let l = self.lang();
         for note in notes {
             match note {
+                Note::Cancelled(name) => self.toast(T::StoreCancelled.fmt(l, &[&name])),
                 Note::Installed { name, kind, updated } => {
                     self.services.asked = f64::NEG_INFINITY;
                     let text = match (updated, kind) {
@@ -1752,6 +1761,15 @@ impl App {
             _ => false,
         };
         match &item.id {
+            ItemId::StoreMirror if !self.store.busy() => {
+                let current = self.store.mirror_label();
+                let mut keyboard = Keyboard::text(self.t(T::StoreMirror).into(), keyboard::Purpose::StoreMirror, current);
+                keyboard.max_len = 253;
+                self.keyboard = Some(keyboard);
+            }
+            ItemId::StoreMirrorReset if !self.store.busy() => self.set_store_mirror(""),
+            ItemId::StoreMirror | ItemId::StoreMirrorReset => self.toast(self.t(T::StoreMirrorBusy)),
+            ItemId::StoreCancel(id) => self.store.cancel(id),
             ItemId::WifiPower => {
                 self.wifi.switching = Some(!current);
                 self.system.send(Request::WifiPower(!current));
@@ -1992,6 +2010,10 @@ impl App {
                 self.toast(self.t(T::HostnameInvalid));
                 return;
             }
+            if purpose == keyboard::Purpose::StoreMirror && gizlet_launcher::store::mirror_domain(&text).is_none() {
+                self.toast(self.t(T::StoreMirrorInvalid));
+                return;
+            }
             if let keyboard::Purpose::ProfileName(id) = &purpose {
                 if profiles::name_problem(&text).is_some() {
                     self.toast(self.t(T::ProfileNameInvalid));
@@ -2024,6 +2046,7 @@ impl App {
                     self.store.resolve(text);
                     self.toast(self.t(T::StoreOpening));
                 }
+                keyboard::Purpose::StoreMirror => self.set_store_mirror(&text),
                 keyboard::Purpose::ProfileName(None) => {
                     let result = Profiles::new(self.prefix.clone()).create(&text);
                     self.profile_changed(result, T::ProfileCreated);
@@ -2052,7 +2075,44 @@ impl App {
     }
 
     /// The rows of a settings category, from the current state.
+    fn set_store_mirror(&mut self, domain: &str) {
+        if let Err(error) = self.store.set_mirror(domain) {
+            self.toast(store_error(self.lang(), &error));
+        }
+    }
+
+    fn store_settings(&self) -> Vec<Item> {
+        use gizlet_launcher::store::Progress;
+        let lang = self.lang();
+        let mut items = vec![
+            Item::new(ItemId::StoreMirror, self.t(T::StoreMirror), ItemValue::Info(self.store.mirror_label().into())),
+            Item::new(ItemId::StoreMirrorReset, self.t(T::StoreMirrorReset), ItemValue::Button),
+            Item::section(self.t(T::StoreDownloadCenter)),
+        ];
+        if !self.store.busy() {
+            items.push(Item::notice(self.t(T::StoreNoDownloads), ""));
+        }
+        for (index, job) in self.store.job.iter().chain(self.store.queue.iter()).enumerate() {
+            let active = self.store.job.is_some() && index == 0;
+            let status = match (active, job.progress) {
+                (false, _) => self.t(T::StoreQueued).into(),
+                (true, _) if job.cancelling() => self.t(T::StoreCancelling).into(),
+                (true, _) if job.removing() => self.t(T::StoreRemoving).into(),
+                (true, Some(Progress::Installing)) => self.t(T::StoreInstalling).into(),
+                (true, Some(Progress::Downloading(bytes, total))) =>
+                    T::StoreDownloading.fmt(lang, &[&(bytes.saturating_mul(100) / total.max(1)).to_string()]),
+                (true, None) => self.t(T::StoreQueued).into(),
+            };
+            let id = if job.can_cancel() { ItemId::StoreCancel(job.id.clone()) } else { ItemId::None };
+            items.push(Item::new(id, job.name.clone(), ItemValue::Info(status)));
+        }
+        items
+    }
+
     pub fn settings_items(&self, cat: Category) -> Vec<Item> {
+        if cat == Category::Store {
+            return self.store_settings();
+        }
         let l = self.lang();
         let t = |k: T| k.get(l).to_string();
         let mut items = Vec::new();
@@ -2061,6 +2121,7 @@ impl App {
             return items;
         };
         match cat {
+            Category::Store => unreachable!(),
             Category::Network => {
                 match &snap.wifi {
                     Err(m) => items.push(self.missing(m, T::WifiNoHardware, Some(T::WifiNoHardwareBody))),

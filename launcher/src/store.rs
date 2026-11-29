@@ -21,6 +21,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
 use std::time::{Duration, SystemTime};
 
 const API: &str = "https://gizlet.io/api";
@@ -33,6 +34,7 @@ const CACHE_LIMIT: u64 = 32 * 1024 * 1024;
 /// Why a store request failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
+    Cancelled,
     /// No network, or the server could not be reached.
     Offline,
     /// The API answered with an error: its code and message.
@@ -47,6 +49,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Error::Cancelled => f.write_str("download cancelled"),
             Error::Offline => f.write_str("cannot reach gizlet.io; check the network"),
             Error::Api { message, .. } => f.write_str(message),
             Error::OtherSource { id, from: Some(repo) } => write!(f, "{id} is installed from {repo}"),
@@ -319,23 +322,96 @@ pub enum Progress {
     Installing,
 }
 
+#[derive(Clone, Default)]
+pub struct DownloadControl(Arc<AtomicU8>);
+
+impl DownloadControl {
+    const DOWNLOADING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const INSTALLING: u8 = 2;
+
+    pub fn can_cancel(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::DOWNLOADING
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.0.compare_exchange(Self::DOWNLOADING, Self::CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::CANCELLED
+    }
+
+    fn begin_install(&self) -> Result<(), Error> {
+        self.0.compare_exchange(Self::DOWNLOADING, Self::INSTALLING, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ()).map_err(|_| Error::Cancelled)
+    }
+}
+
+pub fn mirror_domain(input: &str) -> Option<String> {
+    let domain = input.trim().to_ascii_lowercase();
+    if domain.is_empty() {
+        return Some(domain);
+    }
+    if domain.len() > 253 || !domain.contains('.') || !domain.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63 &&
+            !label.starts_with('-') && !label.ends_with('-') &&
+            label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) || !domain.rsplit('.').next().is_some_and(|label| label.bytes().any(|byte| byte.is_ascii_alphabetic())) {
+        return None;
+    }
+    Some(domain)
+}
+
 /// The Store of one library: its API and its files under `<prefix>/device/store`,
 /// shared by every profile like the packages.
 #[derive(Clone)]
 pub struct Store {
     api: String,
     dir: PathBuf,
+    control: Option<DownloadControl>,
 }
 
 impl Store {
     /// The Store for `library`; `GIZLET_STORE_API` points it at another API.
     pub fn new(library: &Library) -> Store {
-        let api = std::env::var("GIZLET_STORE_API").ok().filter(|a| !a.is_empty()).unwrap_or_else(|| API.into());
-        Store { api: api.trim_end_matches('/').into(), dir: library.device_dir().join("store") }
+        let saved = fs::read_to_string(library.device_dir().join("store/mirror")).ok();
+        let api = saved.as_deref().and_then(mirror_domain)
+            .map(|domain| if domain.is_empty() { API.into() } else { format!("https://{domain}/api") })
+            .or_else(|| std::env::var("GIZLET_STORE_API").ok().filter(|api| !api.is_empty()))
+            .unwrap_or_else(|| API.into());
+        Self::with_api(library, &api)
     }
 
     pub fn with_api(library: &Library, api: &str) -> Store {
-        Store { api: api.trim_end_matches('/').into(), dir: library.device_dir().join("store") }
+        Store { api: api.trim_end_matches('/').into(), dir: library.device_dir().join("store"), control: None }
+    }
+
+    pub fn mirror_label(&self) -> &str {
+        self.api.strip_prefix("https://").and_then(|api| api.strip_suffix("/api")).unwrap_or(&self.api)
+    }
+
+    pub fn save_mirror(&self, domain: &str) -> Result<(), Error> {
+        let domain = mirror_domain(domain).ok_or_else(|| Error::Other("invalid mirror domain".into()))?;
+        fs::create_dir_all(&self.dir).map_err(other)?;
+        write_atomic(&self.dir.join("mirror"), domain.as_bytes()).map_err(other)
+    }
+
+    pub fn with_control(mut self, control: DownloadControl) -> Self {
+        self.control = Some(control);
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.control.as_ref().is_some_and(DownloadControl::cancelled)
+    }
+
+    fn featured_path(&self) -> PathBuf {
+        if self.api == API {
+            self.dir.join("featured.json")
+        } else {
+            self.dir.join(format!("featured-{}.json", sha256_hex(self.api.as_bytes())))
+        }
     }
 
     fn query(target: &str) -> String {
@@ -357,14 +433,14 @@ impl Store {
             }
         }
         if let Ok(body) = serde_json::to_vec(&featured) {
-            let _ = write_atomic(&self.dir.join("featured.json"), &body);
+            let _ = write_atomic(&self.featured_path(), &body);
         }
         Ok(featured)
     }
 
     /// The home lists last fetched.
     pub fn featured_saved(&self) -> Option<Featured> {
-        serde_json::from_slice(&fs::read(self.dir.join("featured.json")).ok()?).ok()
+        serde_json::from_slice(&fs::read(self.featured_path()).ok()?).ok()
     }
 
     /// Listed apps this device can install that match `q`.
@@ -493,6 +569,12 @@ impl Store {
             return Err(Error::Other("the Store sent an invalid package".into()));
         }
         let file = self.download(url, sha256, size, progress)?;
+        if let Some(control) = &self.control {
+            if let Err(error) = control.begin_install() {
+                let _ = fs::remove_file(&file);
+                return Err(error);
+            }
+        }
         progress(Progress::Installing);
         let origin = Origin { repo: repo.into(), repository_id: source.repository_id, version: source.version.into(), tag: source.tag.into(), sha256: sha256.clone() };
         let installed = self.install_recorded(library, id, Some(origin), || library.install_as(&file, id, source.kind).map_err(Error::Other));
@@ -518,6 +600,10 @@ impl Store {
         }
         let mut tries = 0;
         loop {
+            if self.cancelled() {
+                let _ = fs::remove_file(&part);
+                return Err(Error::Cancelled);
+            }
             let have = fs::metadata(&part).map_or(0, |m| m.len());
             if have == size {
                 break;
@@ -535,6 +621,12 @@ impl Store {
             curl.arg("--").arg(url);
             let mut child = curl.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| Error::Other(format!("cannot run curl: {e}")))?;
             loop {
+                if self.cancelled() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_file(&part);
+                    return Err(Error::Cancelled);
+                }
                 progress(Progress::Downloading(fs::metadata(&part).map_or(0, |m| m.len()).min(size), size));
                 if child.try_wait().map_err(other)?.is_some() {
                     break;
@@ -569,7 +661,20 @@ impl Store {
     fn lock(&self, library: &Library) -> Result<File, Error> {
         fs::create_dir_all(&self.dir).map_err(other)?;
         let file = File::options().create(true).truncate(false).write(true).open(self.dir.join(".lock")).map_err(other)?;
-        file.lock().map_err(other)?;
+        if self.control.is_some() {
+            loop {
+                if self.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(150)),
+                    Err(fs::TryLockError::Error(error)) => return Err(other(error)),
+                }
+            }
+        } else {
+            file.lock().map_err(other)?;
+        }
         self.recover(library)?;
         Ok(file)
     }
@@ -937,6 +1042,57 @@ mod tests {
         assert!(repo_path("github.com/gizlet/../x").is_err());
         assert!(repo_path("github.com/gizlet").is_err());
         assert!(repo_path("github.com/a/b?x=1").is_err());
+    }
+
+    #[test]
+    fn mirror_is_persisted_and_can_be_reset_without_reusing_cached_lists() {
+        let dir = crate::apps::tests::temp("store-mirror");
+        let library = Library::new(dir.clone());
+        let official = Store::with_api(&library, API);
+        for invalid in ["https://host.example", "host.example/api", "host.example:443", "user@host.example", "-host.example", "127.0.0.1"] {
+            assert!(official.save_mirror(invalid).is_err(), "{invalid}");
+        }
+        official.save_mirror(" Mirror.Example ").unwrap();
+        let mirror = Store::new(&library);
+        assert_eq!(mirror.api, "https://mirror.example/api");
+        assert_ne!(mirror.featured_path(), official.featured_path());
+        mirror.save_mirror("").unwrap();
+        assert_eq!(Store::new(&library).api, API);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_and_install_commit_are_mutually_exclusive() {
+        let cancelled = DownloadControl::default();
+        cancelled.cancel();
+        assert_eq!(cancelled.begin_install(), Err(Error::Cancelled));
+
+        let installing = DownloadControl::default();
+        installing.begin_install().unwrap();
+        installing.cancel();
+        assert!(!installing.cancelled());
+        assert!(!installing.can_cancel());
+    }
+
+    #[test]
+    fn can_cancel_while_another_store_process_holds_the_lock() {
+        let dir = crate::apps::tests::temp("store-lock-cancel");
+        let library = Library::new(dir.clone());
+        let store = Store::with_api(&library, API);
+        let held = store.lock(&library).unwrap();
+        let control = DownloadControl::default();
+        let waiting = store.with_control(control.clone());
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            send.send(waiting.lock(&library).map(|_| ())).unwrap();
+        });
+        assert!(matches!(receive.recv_timeout(Duration::from_millis(200)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        control.cancel();
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), Err(Error::Cancelled));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
