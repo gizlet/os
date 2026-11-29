@@ -661,7 +661,20 @@ impl Store {
     fn lock(&self, library: &Library) -> Result<File, Error> {
         fs::create_dir_all(&self.dir).map_err(other)?;
         let file = File::options().create(true).truncate(false).write(true).open(self.dir.join(".lock")).map_err(other)?;
-        file.lock().map_err(other)?;
+        if self.control.is_some() {
+            loop {
+                if self.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(150)),
+                    Err(fs::TryLockError::Error(error)) => return Err(other(error)),
+                }
+            }
+        } else {
+            file.lock().map_err(other)?;
+        }
         self.recover(library)?;
         Ok(file)
     }
@@ -1059,6 +1072,27 @@ mod tests {
         installing.cancel();
         assert!(!installing.cancelled());
         assert!(!installing.can_cancel());
+    }
+
+    #[test]
+    fn can_cancel_while_another_store_process_holds_the_lock() {
+        let dir = crate::apps::tests::temp("store-lock-cancel");
+        let library = Library::new(dir.clone());
+        let store = Store::with_api(&library, API);
+        let held = store.lock(&library).unwrap();
+        let control = DownloadControl::default();
+        let waiting = store.with_control(control.clone());
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            send.send(waiting.lock(&library).map(|_| ())).unwrap();
+        });
+        assert!(matches!(receive.recv_timeout(Duration::from_millis(200)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        control.cancel();
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), Err(Error::Cancelled));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
