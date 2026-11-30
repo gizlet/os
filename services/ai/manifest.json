@@ -1,0 +1,12 @@
+{
+  "schema": 2,
+  "kind": "service",
+  "id": "io.gizlet.ai",
+  "name": "Gizlet AI",
+  "version": "0.1.0",
+  "runtime": 1,
+  "target": "aarch64-unknown-linux-musl",
+  "tier": "lite",
+  "entry": "bin/gizlet-ai",
+  "description": "Local chat and speech gateway for Gizlet apps."
+}
