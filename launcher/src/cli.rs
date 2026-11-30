@@ -70,6 +70,16 @@ pub fn main(args: &[String]) -> i32 {
             }
         };
     }
+    #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+    if command == "store" && rest == ["worker"] {
+        return match crate::store_jobs::serve() {
+            Ok(()) => 0,
+            Err(message) => {
+                eprintln!("gizlet store worker: {message}");
+                1
+            }
+        };
+    }
     let library = Library::open();
     let status = match (command, rest) {
         ("help" | "--help" | "-h", _) => {
@@ -405,13 +415,10 @@ fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
 /// Asks the launcher on the screen to quit and start the app; it comes back
 /// when the app exits.
 fn start(library: &Library, id: &str) -> Result<(), String> {
-    let app = library.get(id)?;
-    if app.manifest.kind() != apps::Kind::App {
-        return Err(apps::not_an_app(&app.manifest));
-    }
     if !cfg!(feature = "gizlet-os") {
         return run(library, id, &[]);
     }
+    library.open_for_run(id)?;
     if !launcher_running() {
         return Err(format!("no launcher is on the screen; use gizlet run {id}"));
     }

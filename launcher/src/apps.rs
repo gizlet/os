@@ -99,7 +99,7 @@ pub fn runs_here(target: &str, device: &str) -> bool {
 
 /// What a package is, from its manifest: schema 1 (or no `schema`) is always
 /// an app; schema 2 names `app` or `service` in `kind`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, serde::Serialize)]
 pub enum Kind {
     /// A foreground program, games included: it is shown on the shelf and takes the screen.
     App,
@@ -513,7 +513,8 @@ impl Library {
             }
         }
         let running = self.hold_running(&self.apps_dir(), id).map_err(|e| format!("cannot mark {id} running: {e}"))?;
-        let app = self.get(id)?;
+        self.recover_if_free();
+        let app = self.find(id).or_else(|_| self.get(id))?;
         if app.manifest.kind() != Kind::App {
             return Err(not_an_app(&app.manifest));
         }
@@ -1321,6 +1322,23 @@ pub(crate) mod tests {
         assert_eq!(lib.scan().len(), 1);
         assert_eq!(leftovers(&lib), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installed_app_can_open_during_another_install() {
+        let dir = temp("launch-during-install");
+        let library = Library::new(dir.join("prefix"));
+        let id = "dev.example.game";
+        let pkg = package(&dir, &manifest(id, &device_target()), &[]);
+        library.install(&pkg).unwrap();
+        let held = library.lock(true).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || send.send(library.open_for_run(id)).unwrap());
+        let opened = receive.recv_timeout(std::time::Duration::from_secs(2));
+        drop(held);
+        thread.join().unwrap();
+        assert_eq!(opened.unwrap().unwrap().0.id(), id);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

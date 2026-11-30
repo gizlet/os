@@ -386,7 +386,7 @@ fn job_pill(p: &mut Painter, app: &App) {
     if app.page() == Page::StoreDetail && app.store.detail.as_ref().is_some_and(|d| d.repo == job.repo) {
         return;
     }
-    let (label, share) = job_label(app, job.removing(), job.progress);
+    let (label, share) = job_label(app, job.removing, job.progress);
     let waiting = app.store.queue.len();
     let text = if waiting > 0 { format!("{} · {label} · +{waiting}", job.name) } else { format!("{} · {label}", job.name) };
     let w = (p.measure(&text, 20.0, Weight::Regular) + 70.0).min(p.w - MARGIN * 2.0);
@@ -511,7 +511,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             Offer::Uninstall => (app.t(T::StoreUninstall).to_string(), None),
             Offer::Queued => (app.t(T::StoreQueued).to_string(), None),
             Offer::Busy(progress) => {
-                let removing = app.store.job.as_ref().is_some_and(|j| j.removing());
+                let removing = app.store.job.as_ref().is_some_and(|job| job.removing);
                 job_label(app, removing, *progress)
             }
         };

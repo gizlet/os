@@ -35,7 +35,7 @@ const PACKAGE_LIMIT: u64 = 1024 * 1024 * 1024;
 const CACHE_LIMIT: u64 = 32 * 1024 * 1024;
 
 /// Why a store request failed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Error {
     Cancelled,
     /// No network, or the server could not be reached.
@@ -175,7 +175,7 @@ impl Control {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Package {
     pub file: String,
     pub target: String,
@@ -247,7 +247,7 @@ pub struct Offer {
 }
 
 /// What `/v1/updates` says about one installed app.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UpdateStatus {
     pub repo: String,
     pub repository_id: Option<u64>,
@@ -319,7 +319,7 @@ struct Source<'a> {
 }
 
 /// Progress of an install: downloading (bytes so far, of total), then installing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Progress {
     Downloading(u64, u64),
     Installing,

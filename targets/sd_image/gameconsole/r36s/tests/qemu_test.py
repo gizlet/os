@@ -461,6 +461,22 @@ Bun.serve({
         const start = Number(range[1]);
         return new Response(file.slice(start), { status: 206, headers: { "content-range": `bytes ${start}-${file.size - 1}/${file.size}` } });
       }
+      if ((await state("fault")) === "hold") {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let sent = 0;
+        return new Response(new ReadableStream({
+          async pull(controller) {
+            if (!sent) {
+              sent = bytes.length >> 1;
+              controller.enqueue(bytes.slice(0, sent));
+              return;
+            }
+            while ((await state("fault")) === "hold") await Bun.sleep(25);
+            controller.enqueue(bytes.slice(sent));
+            controller.close();
+          },
+        }), { headers: { "content-length": String(bytes.length) } });
+      }
       if ((await state("fault")) === "drop") {
         await Bun.write(`${root}/fault`, "");
         const bytes = new Uint8Array(await file.arrayBuffer());
@@ -542,6 +558,41 @@ def store_app(app_id, version, pad=16 << 10, target="aarch64-unknown-linux-gnu")
                 "assets/pad.bin": (os.urandom(pad), 0o644)})
 
 
+def check_background_store(console):
+    send(console, b"""import { createConnection } from "node:net";
+const client = createConnection("/run/gizlet-store-jobs.sock", () => client.end(process.argv[2]));
+client.setEncoding("utf8");
+let response = "";
+client.on("data", chunk => response += chunk);
+client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
+""", "/tmp/store/jobs.js")
+    console.command("echo hold > fault && systemd-run --quiet --unit=gizlet-store-jobs --service-type=exec "
+                    "--socket-property=ListenStream=/run/gizlet-store-jobs.sock --socket-property=SocketMode=0600 "
+                    "--socket-property=RemoveOnStop=yes "
+                    "--setenv=PATH=/tmp/store/bin:/usr/bin:/usr/sbin --setenv=CURL_CA_BUNDLE=/tmp/store/tls.crt "
+                    "/usr/bin/gizlet store worker")
+    requests = {"Submit": [
+        {"repo": "github.com/fixture/static", "id": "dev.gizlet.test-static", "name": "Static",
+         "operation": {"Install": "App"}},
+        {"repo": "github.com/fixture/clock", "id": "dev.gizlet.test-clock", "name": "Clock",
+         "operation": {"Install": "Service"}},
+    ]}
+    expect_lines(console, f"bun jobs.js '{json.dumps(requests)}'", b"2")
+    snapshot = """bun jobs.js '"Snapshot"'"""
+    expect_lines(console, f"""for i in $(seq 50); do {snapshot} > jobs.json; """
+                 """if grep -q '"Downloading":\\[[1-9]' jobs.json; then echo download-active; break; fi; sleep 0.2; done; """
+                 f"gizlet run {STORE_APP}; {snapshot} > jobs.json; "
+                 """grep -q '"Downloading":\\[[1-9]' jobs.json && grep -q dev.gizlet.test-clock jobs.json && echo still-downloading""",
+                 b"download-active", b"store-app 1.1.0", b"still-downloading")
+    expect_lines(console, f": > fault; for i in $(seq 50); do {snapshot} >> results.jsonl; "
+                 """if grep -q '"Ok":"App"' results.jsonl && grep -q '"Ok":"Service"' results.jsonl; then """
+                 "echo background-queue-finished; break; fi; sleep 0.2; done; "
+                 "gizlet run dev.gizlet.test-static; systemctl is-active gizlet-service-dev.gizlet.test-clock.service",
+                 b"background-queue-finished", b"store-app 1.0.0", b"active")
+    console.command("systemctl stop gizlet-store-jobs.socket gizlet-store-jobs.service && "
+                    "gizlet uninstall dev.gizlet.test-static && gizlet uninstall dev.gizlet.test-clock")
+
+
 def check_store(console):
     """`gizlet store` against the default site: search, a page, installing an app and a service
     by short link or GitHub repository, refusing the same app ID from another repository or a new
@@ -556,7 +607,7 @@ def check_store(console):
     send(console, store_app(STORE_APP, "2.0.0", pad=16), "/tmp/store/pkg/impostor-2.0.0.gzl")
     send(console, service_gzl("dev.gizlet.test-clock", "1.0.0", b"exec sleep 4545\n"), "/tmp/store/pkg/clock-1.0.0.gzl")
     for version in ("1.0.0", "1.0.1"):
-        send(console, store_app("dev.gizlet.test-static", version, pad=16, target="aarch64-unknown-linux-musl"),
+        send(console, store_app("dev.gizlet.test-static", version, target="aarch64-unknown-linux-musl"),
              f"/tmp/store/pkg/static-{version}.gzl")
     # The fixture's country has no mirror, so every Store request uses the default hostname.
     send(console, b"#!/bin/sh\n"
@@ -644,6 +695,7 @@ def check_store(console):
     console.enter("./gz store upgrade")
     console.expect(b"\r\neverything from the Store is up to date\r\n")
     console.expect(PROMPT)
+    check_background_store(console)
     # Uninstalling forgets where it came from.
     console.enter("gizlet uninstall dev.gizlet.test-store && grep -c test-store /data/device/store/origins.json")
     console.expect(b"\r\n0\r\n")

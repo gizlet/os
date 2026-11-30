@@ -7,10 +7,14 @@
 
 use crate::input::Action;
 use gizlet_launcher::apps::{Kind, Library};
-use gizlet_launcher::store::{Detail, DownloadControl, Error, Featured, Origin, Progress, Store, Summary, UpdateStatus};
+use gizlet_launcher::store::{Detail, Error, Featured, Origin, Progress, Store, Summary, UpdateStatus};
+use gizlet_launcher::store_jobs::{Job, Operation, Request, Snapshot};
+#[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
+use gizlet_launcher::store_jobs::Queue;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 /// Art downloads at once.
 const ART_AT_ONCE: usize = 4;
@@ -109,35 +113,39 @@ pub enum Offer {
     Queued,
 }
 
-#[derive(Clone)]
-enum JobKind {
-    /// The repository, and the kind the person agreed to install.
-    Install(String, Kind),
-    Upgrade(Box<UpdateStatus>),
-    Remove(String),
+enum Jobs {
+    #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
+    Local(Queue),
+    #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+    Remote(gizlet_launcher::store_jobs::Remote),
 }
 
-#[derive(Clone)]
-pub struct Job {
-    pub repo: String,
-    pub id: String,
-    pub name: String,
-    kind: JobKind,
-    pub progress: Option<Progress>,
-    control: DownloadControl,
-}
-
-impl Job {
-    pub fn removing(&self) -> bool {
-        matches!(self.kind, JobKind::Remove(_))
+impl Jobs {
+    fn submit(&self, requests: Vec<Request>) -> Result<usize, Error> {
+        match self {
+            #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
+            Self::Local(queue) => Ok(queue.submit(requests)),
+            #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+            Self::Remote(remote) => remote.submit(requests),
+        }
     }
 
-    pub fn can_cancel(&self) -> bool {
-        !self.removing() && self.control.can_cancel()
+    fn cancel(&self, id: &str) -> Result<(), Error> {
+        match self {
+            #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
+            Self::Local(queue) => Ok(queue.cancel(id)),
+            #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+            Self::Remote(remote) => remote.cancel(id),
+        }
     }
 
-    pub fn cancelling(&self) -> bool {
-        self.control.cancelled()
+    fn snapshot(&self) -> Result<Snapshot, Error> {
+        match self {
+            #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
+            Self::Local(queue) => Ok(queue.snapshot()),
+            #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+            Self::Remote(remote) => remote.snapshot(),
+        }
     }
 }
 
@@ -156,8 +164,6 @@ enum Done {
     /// A link looked up: which lookup, and the repository it leads to.
     Resolved(u64, Result<String, Error>),
     Art(String, Result<PathBuf, Error>),
-    Progress(Progress),
-    Job(Result<(String, Kind, String), Error>),
 }
 
 /// What the launcher should do or say about what finished.
@@ -193,8 +199,11 @@ pub struct Storefront {
     /// The link lookup waited for; an older one finishing is dropped.
     pub resolving: Option<u64>,
     links: u64,
+    jobs: Jobs,
+    next_job_poll: Option<Instant>,
+    jobs_error: Option<Error>,
     pub job: Option<Job>,
-    pub queue: VecDeque<Job>,
+    pub queue: Vec<Job>,
     pub art: HashMap<String, Art>,
     art_queue: VecDeque<String>,
     art_running: usize,
@@ -203,10 +212,15 @@ pub struct Storefront {
 impl Storefront {
     /// The Store of the library at `prefix`, which its workers open again.
     pub fn new(library: &Library, prefix: PathBuf) -> Storefront {
-        Storefront::with_store(Store::new(library), prefix)
+        let store = Store::new(library);
+        #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+        let jobs = Jobs::Remote(gizlet_launcher::store_jobs::Remote);
+        #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+        let jobs = Jobs::Local(Queue::new(prefix.clone(), Some(store.clone())));
+        Storefront::with_store(store, prefix, jobs)
     }
 
-    pub fn with_store(store: Store, prefix: PathBuf) -> Storefront {
+    fn with_store(store: Store, prefix: PathBuf, jobs: Jobs) -> Storefront {
         let (send, work) = mpsc::channel();
         Storefront {
             store,
@@ -227,8 +241,11 @@ impl Storefront {
             search: None,
             resolving: None,
             links: 0,
+            jobs,
+            next_job_poll: Some(Instant::now()),
+            jobs_error: None,
             job: None,
-            queue: VecDeque::new(),
+            queue: Vec::new(),
             art: HashMap::new(),
             art_queue: VecDeque::new(),
             art_running: 0,
@@ -252,12 +269,9 @@ impl Storefront {
         Ok(())
     }
 
-    pub fn cancel(&mut self, id: &str) {
-        if let Some(job) = self.job.as_ref().filter(|job| job.id == id && job.can_cancel()) {
-            job.control.cancel();
-        } else {
-            self.queue.retain(|job| job.id != id || job.removing());
-        }
+    pub fn cancel(&mut self, id: &str) -> Result<(), Error> {
+        self.next_job_poll = Some(Instant::now());
+        self.jobs.cancel(id)
     }
 
     /// The Store opens: the lists, unless read a moment ago, and the updates.
@@ -366,36 +380,54 @@ impl Storefront {
                     // Art this evicted from the disk cache is fetched again when a page next asks for it.
                     self.art.insert(url, result.map_or(Art::Failed, Art::Ready));
                 }
-                Done::Progress(progress) => {
-                    if let Some(job) = self.job.as_mut() {
-                        job.progress = Some(progress);
-                    }
-                }
-                Done::Job(result) => {
-                    let Some(job) = self.job.take() else { continue };
-                    let done = result.is_ok();
-                    notes.push(match (result, &job.kind) {
-                        (Ok(_), JobKind::Remove(_)) => Note::Removed(job.name),
-                        (Ok((_, kind, _)), JobKind::Upgrade(_)) => Note::Installed { name: job.name, kind, updated: true },
-                        (Ok((_, kind, _)), JobKind::Install(..)) => Note::Installed { name: job.name, kind, updated: false },
-                        (Err(Error::Cancelled), _) => Note::Cancelled(job.name),
-                        (Err(error), _) => Note::Failed(error),
-                    });
-                    self.origins = self.store.origins();
-                    // A failed update stays offered, to try again.
-                    if done {
-                        self.updates.retain(|u| u.id != job.id);
-                    }
-                    self.rebuild();
-                    if self.queue.is_empty() {
-                        self.check_updates();
-                    }
-                    self.next_job();
-                }
             }
         }
+        changed |= self.poll_jobs(&mut notes);
         self.pump_art();
         (notes, changed)
+    }
+
+    fn poll_jobs(&mut self, notes: &mut Vec<Note>) -> bool {
+        let now = Instant::now();
+        if self.next_job_poll.is_none_or(|next| now < next) {
+            return false;
+        }
+        let Snapshot { active, waiting, finished } = match self.jobs.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.next_job_poll = Some(now + Duration::from_secs(3));
+                if self.jobs_error.as_ref() != Some(&error) {
+                    self.jobs_error = Some(error.clone());
+                    notes.push(Note::Failed(error));
+                    return true;
+                }
+                return false;
+            }
+        };
+        self.jobs_error = None;
+        let changed = self.job != active || self.queue != waiting || !finished.is_empty();
+        self.job = active;
+        self.queue = waiting;
+        self.next_job_poll = self.busy().then(|| now + Duration::from_millis(350));
+        if !finished.is_empty() {
+            for done in finished {
+                if done.result.is_ok() {
+                    self.updates.retain(|update| update.id != done.job.id);
+                }
+                notes.push(match done.result {
+                    Ok(_) if done.job.removing => Note::Removed(done.job.name),
+                    Ok(kind) => Note::Installed { name: done.job.name, kind, updated: done.updated },
+                    Err(Error::Cancelled) => Note::Cancelled(done.job.name),
+                    Err(error) => Note::Failed(error),
+                });
+            }
+            self.origins = self.store.origins();
+            self.rebuild();
+            if !self.busy() {
+                self.check_updates();
+            }
+        }
+        changed
     }
 
     /// The rows of the home page: the hero cards, updates, then the lists.
@@ -564,7 +596,7 @@ impl Storefront {
         let Some(detail) = &self.detail else { return Vec::new() };
         let Some(summary) = detail.summary() else { return Vec::new() };
         if let Some(job) = self.job.as_ref().filter(|j| j.repo == detail.repo) {
-            return vec![if job.removing() { Offer::Busy(None) } else { Offer::Busy(job.progress) }];
+            return vec![if job.removing { Offer::Busy(None) } else { Offer::Busy(job.progress) }];
         }
         if self.queue.iter().any(|j| j.repo == detail.repo) {
             return vec![Offer::Queued];
@@ -634,8 +666,8 @@ impl Storefront {
     }
 
     /// Installs the gizlet on the open page, after what is installing now.
-    pub fn install(&mut self, repo: &str, id: &str, name: &str, kind: Kind) {
-        self.enqueue(Job { repo: repo.into(), id: id.into(), name: name.into(), kind: JobKind::Install(repo.into(), kind), progress: None, control: DownloadControl::default() });
+    pub fn install(&mut self, repo: &str, id: &str, name: &str, kind: Kind) -> Result<usize, Error> {
+        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Install(kind) }])
     }
 
     /// Something is installing, updating or removing, or waits to.
@@ -643,72 +675,47 @@ impl Storefront {
         self.job.is_some() || !self.queue.is_empty()
     }
 
-    pub fn upgrade(&mut self, update: &UpdateStatus, name: &str) {
-        let job = Job { repo: update.repo.clone(), id: update.id.clone(), name: name.into(), kind: JobKind::Upgrade(Box::new(update.clone())), progress: None, control: DownloadControl::default() };
-        self.enqueue(job);
+    pub fn holds_launcher(&self) -> bool {
+        match self.jobs {
+            #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
+            Jobs::Local(_) => self.busy(),
+            #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+            Jobs::Remote(_) => false,
+        }
     }
 
-    pub fn remove(&mut self, repo: &str, id: &str, name: &str) {
-        self.enqueue(Job { repo: repo.into(), id: id.into(), name: name.into(), kind: JobKind::Remove(id.into()), progress: None, control: DownloadControl::default() });
+    pub fn upgrade(&mut self, update: &UpdateStatus, name: &str) -> Result<usize, Error> {
+        self.submit(vec![upgrade_request(update, name)])
+    }
+
+    pub fn remove(&mut self, repo: &str, id: &str, name: &str) -> Result<usize, Error> {
+        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Remove }])
     }
 
     /// Queues every update not queued yet; how many were.
-    pub fn upgrade_all(&mut self, lang: &str) -> usize {
-        let pending: Vec<UpdateStatus> = self.updates.iter().filter(|u| u.has_update()).cloned().collect();
-        let mut queued = 0;
-        for update in pending {
-            if self.job.as_ref().is_some_and(|j| j.id == update.id) || self.queue.iter().any(|j| j.id == update.id) {
-                continue;
-            }
-            let name = update.name_for(lang).to_string();
-            self.upgrade(&update, &name);
-            queued += 1;
-        }
-        queued
+    pub fn upgrade_all(&mut self, lang: &str) -> Result<usize, Error> {
+        let requests = self.updates.iter().filter(|update| update.has_update())
+            .map(|update| upgrade_request(update, update.name_for(lang))).collect();
+        self.submit(requests)
     }
 
-    fn enqueue(&mut self, job: Job) {
-        if self.job.as_ref().is_some_and(|j| j.id == job.id) || self.queue.iter().any(|j| j.id == job.id) {
-            return;
+    fn submit(&mut self, requests: Vec<Request>) -> Result<usize, Error> {
+        if requests.is_empty() {
+            return Ok(0);
         }
-        self.queue.push_back(job);
-        if self.job.is_none() {
-            self.next_job();
-        }
-    }
-
-    fn next_job(&mut self) {
-        let Some(job) = self.queue.pop_front() else { return };
-        let kind = job.kind.clone();
-        let expected = job.id.clone();
-        let control = job.control.clone();
-        self.job = Some(job);
-        let send = self.send.clone();
-        let prefix = self.prefix.clone();
-        self.spawn(move |store| {
-            let store = store.clone().with_control(control.clone());
-            let library = Library::new(prefix);
-            let mut progress = |p: Progress| {
-                let _ = send.send(Done::Progress(p));
-            };
-            let finished = match kind {
-                JobKind::Install(repo, kind) => store.install_expecting(&library, &repo, &expected, kind, &mut progress),
-                JobKind::Upgrade(update) => store.upgrade(&library, &update, &mut progress),
-                JobKind::Remove(id) => {
-                    return Done::Job(store.uninstall(&library, &id).map(|kind| (id, kind, String::new())));
-                }
-            };
-            if control.cancelled() {
-                return Done::Job(Err(Error::Cancelled));
-            }
-            Done::Job(finished.map(|app| (app.manifest.id.clone(), app.manifest.kind(), app.manifest.version.clone())))
-        });
+        let result = self.jobs.submit(requests);
+        self.next_job_poll = Some(Instant::now());
+        result
     }
 
     /// The update offered for the installed gizlet `id`, if any.
     pub fn update_for(&self, id: &str) -> Option<&UpdateStatus> {
         self.updates.iter().find(|u| u.id == id && u.has_update())
     }
+}
+
+fn upgrade_request(update: &UpdateStatus, name: &str) -> Request {
+    Request { repo: update.repo.clone(), id: update.id.clone(), name: name.into(), operation: Operation::Upgrade(Box::new(update.clone())) }
 }
 
 /// An update as a card on the home page.
@@ -737,7 +744,8 @@ mod tests {
     fn front() -> Storefront {
         let dir = std::env::temp_dir().join(format!("gizlet-storefront-{}", std::process::id()));
         // Nothing listens there: the pages' requests fail without reaching gizlet.io.
-        Storefront::with_store(Store::with_api(&Library::new(dir.clone()), "http://127.0.0.1:9"), dir)
+        let store = Store::with_api(&Library::new(dir.clone()), "http://127.0.0.1:9");
+        Storefront::with_store(store.clone(), dir.clone(), Jobs::Local(Queue::new(dir, Some(store))))
     }
 
     #[test]
@@ -824,30 +832,6 @@ mod tests {
         }
         s.reload(3.0);
         assert_eq!(s.home_asked, 3.0);
-    }
-
-    #[test]
-    fn a_queued_install_keeps_the_store_busy() {
-        let mut s = front();
-        assert!(!s.busy());
-        s.install("github.com/o/a", "dev.a", "A", Kind::App);
-        assert!(s.busy());
-    }
-
-    #[test]
-    fn cancels_only_the_selected_store_download() {
-        let mut store = front();
-        store.install("github.com/o/active", "dev.active", "Active", Kind::App);
-        store.install("github.com/o/waiting", "dev.waiting", "Waiting", Kind::App);
-        store.remove("github.com/o/removing", "dev.removing", "Removing");
-
-        store.cancel("dev.waiting");
-        store.cancel("dev.removing");
-        let remaining: Vec<_> = store.queue.iter().map(|job| job.id.as_str()).collect();
-        assert_eq!(remaining, ["dev.removing"]);
-
-        store.cancel("dev.active");
-        assert!(store.job.as_ref().unwrap().cancelling());
     }
 
     #[test]

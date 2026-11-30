@@ -692,7 +692,7 @@ impl App {
     }
 
     pub fn can_leave(&self) -> bool {
-        !self.installing_update() && !self.switching_profile() && !self.store.busy()
+        !self.installing_update() && !self.switching_profile() && !self.store.holds_launcher()
     }
 
     pub fn t(&self, t: T) -> &'static str {
@@ -881,11 +881,6 @@ impl App {
     fn launch(&mut self, id: &str) {
         if self.installing_update() {
             self.toast(self.t(T::OtaWait));
-            return;
-        }
-        // On Gizlet OS the launcher quits for the app, which would end the Store's downloads.
-        if cfg!(feature = "gizlet-os") && self.store.busy() {
-            self.toast(self.t(T::StoreWait));
             return;
         }
         let Some(app) = self.apps.iter().find(|app| app.id() == id) else { return };
@@ -1102,7 +1097,6 @@ impl App {
         if self.profiles.switching.is_some() {
             return;
         }
-        // Switching restarts the launcher, which would end the Store's downloads.
         if self.store.busy() {
             self.toast(self.t(T::StoreWait));
             return;
@@ -1515,11 +1509,11 @@ impl App {
                 Action::X => return self.store_keyboard(keyboard::Purpose::StoreLink),
                 Action::Up | Action::Down | Action::Left | Action::Right | Action::L | Action::R => self.store.move_home(action),
                 Action::A if self.store.update_all_focused() => {
-                    let queued = self.store.upgrade_all(self.lang_code());
-                    if queued == 1 {
-                        self.toast(self.t(T::StoreUpdateQueued).to_string());
-                    } else if queued > 1 {
-                        self.toast(T::StoreUpdatesQueued.fmt(self.lang(), &[&queued.to_string()]));
+                    match self.store.upgrade_all(self.lang_code()) {
+                        Ok(1) => self.toast(self.t(T::StoreUpdateQueued)),
+                        Ok(queued) if queued > 1 => self.toast(T::StoreUpdatesQueued.fmt(self.lang(), &[&queued.to_string()])),
+                        Ok(_) => {}
+                        Err(error) => self.toast(store_error(self.lang(), &error)),
                     }
                     return;
                 }
@@ -1603,10 +1597,14 @@ impl App {
                 ];
                 self.dialog = Some(Dialog { title: T::StoreServiceConfirm.fmt(l, &[&name]), buttons, focus: 1, opened: self.time });
             }
-            Offer::Install => self.store.install(&repo, &id, &name, apps::Kind::App),
+            Offer::Install => {
+                let result = self.store.install(&repo, &id, &name, apps::Kind::App);
+                self.store_job_result(result);
+            }
             Offer::Update(_) => {
                 if let Some(update) = self.store.update_for(&id).cloned() {
-                    self.store.upgrade(&update, &name);
+                    let result = self.store.upgrade(&update, &name);
+                    self.store_job_result(result);
                 }
             }
             Offer::Open => self.launch(&id),
@@ -1879,7 +1877,10 @@ impl App {
             }
             ItemId::StoreMirrorReset if !self.store.busy() => self.set_store_mirror(""),
             ItemId::StoreMirror | ItemId::StoreMirrorReset => self.toast(self.t(T::StoreMirrorBusy)),
-            ItemId::StoreCancel(id) => self.store.cancel(id),
+            ItemId::StoreCancel(id) => {
+                let result = self.store.cancel(id);
+                self.store_job_result(result);
+            }
             ItemId::WifiPower => {
                 self.wifi.switching = Some(!current);
                 self.system.send(Request::WifiPower(!current));
@@ -2033,8 +2034,10 @@ impl App {
                     let action = d.buttons.get(d.focus).map(|b| b.1.clone()).unwrap_or(DialogAction::Close);
                     self.dialog = None;
                     match action {
-                        // Leaving or restarting would end the Store's downloads.
-                        DialogAction::Quit | DialogAction::Power(PowerAction::Reboot | PowerAction::PowerOff) if self.store.busy() => {
+                        DialogAction::Power(PowerAction::Reboot | PowerAction::PowerOff) if self.store.busy() => {
+                            self.toast(self.t(T::StoreWait));
+                        }
+                        DialogAction::Quit if self.store.holds_launcher() => {
                             self.toast(self.t(T::StoreWait));
                         }
                         DialogAction::Quit => return false,
@@ -2050,8 +2053,14 @@ impl App {
                         DialogAction::InstallUpdate => {
                             if let Some(updates) = &mut self.updates { updates.install(); }
                         }
-                        DialogAction::StoreInstall { repo, id, name } => self.store.install(&repo, &id, &name, apps::Kind::Service),
-                        DialogAction::StoreRemove { repo, id, name } => self.store.remove(&repo, &id, &name),
+                        DialogAction::StoreInstall { repo, id, name } => {
+                            let result = self.store.install(&repo, &id, &name, apps::Kind::Service);
+                            self.store_job_result(result);
+                        }
+                        DialogAction::StoreRemove { repo, id, name } => {
+                            let result = self.store.remove(&repo, &id, &name);
+                            self.store_job_result(result);
+                        }
                         DialogAction::ProfileSwitchAsk(id) => {
                             let name = self.profile_label_of(&id);
                             let (title, go) = if profiles::switch_restarts() {
@@ -2214,6 +2223,12 @@ impl App {
         items.push(Item::new(ItemId::None, self.t(T::IpCountry), ItemValue::WideInfo(country.into())));
     }
 
+    fn store_job_result<Done>(&mut self, result: Result<Done, gizlet_launcher::store::Error>) {
+        if let Err(error) = result {
+            self.toast(store_error(self.lang(), &error));
+        }
+    }
+
     fn store_settings(&self) -> Vec<Item> {
         use gizlet_launcher::store::Progress;
         let lang = self.lang();
@@ -2232,14 +2247,14 @@ impl App {
             let active = self.store.job.is_some() && index == 0;
             let status = match (active, job.progress) {
                 (false, _) => self.t(T::StoreQueued).into(),
-                (true, _) if job.cancelling() => self.t(T::StoreCancelling).into(),
-                (true, _) if job.removing() => self.t(T::StoreRemoving).into(),
+                (true, _) if job.cancelling => self.t(T::StoreCancelling).into(),
+                (true, _) if job.removing => self.t(T::StoreRemoving).into(),
                 (true, Some(Progress::Installing)) => self.t(T::StoreInstalling).into(),
                 (true, Some(Progress::Downloading(bytes, total))) =>
                     T::StoreDownloading.fmt(lang, &[&(bytes.saturating_mul(100) / total.max(1)).to_string()]),
                 (true, None) => self.t(T::StoreQueued).into(),
             };
-            let id = if job.can_cancel() { ItemId::StoreCancel(job.id.clone()) } else { ItemId::None };
+            let id = if job.can_cancel { ItemId::StoreCancel(job.id.clone()) } else { ItemId::None };
             items.push(Item::new(id, job.name.clone(), ItemValue::Info(status)));
         }
         items

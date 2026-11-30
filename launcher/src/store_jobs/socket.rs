@@ -1,0 +1,187 @@
+use super::{Queue, Request, Snapshot};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::io::{self, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+#[derive(Deserialize, Serialize)]
+enum Command {
+    Submit(Vec<Request>),
+    Cancel(String),
+    Snapshot,
+}
+
+fn write_message(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
+    stream.write_all(&serde_json::to_vec(message)?)?;
+    stream.shutdown(Shutdown::Write)
+}
+
+fn deadlines(stream: &UnixStream) -> io::Result<()> {
+    let timeout = Some(Duration::from_millis(750));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)
+}
+
+fn exchange<Response: DeserializeOwned>(mut stream: UnixStream, command: Command) -> io::Result<Response> {
+    deadlines(&stream)?;
+    write_message(&mut stream, &command)?;
+    Ok(serde_json::from_reader(io::BufReader::new(stream))?)
+}
+
+fn receive(queue: &Queue, mut stream: UnixStream) -> io::Result<()> {
+    deadlines(&stream)?;
+    let command = serde_json::from_reader(io::BufReader::new(&stream))?;
+    match command {
+        Command::Submit(requests) => write_message(&mut stream, &queue.submit(requests)),
+        Command::Cancel(id) => {
+            queue.cancel(&id);
+            write_message(&mut stream, &())
+        }
+        Command::Snapshot => write_message(&mut stream, &queue.snapshot()),
+    }
+}
+
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+mod systemd {
+    use super::*;
+    use crate::{apps, store::Error};
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixListener;
+    use std::path::Path;
+
+    const SOCKET: &str = "/run/gizlet-store-jobs.sock";
+
+    pub struct Remote;
+
+    impl Remote {
+        fn send<Response: DeserializeOwned>(&self, command: Command) -> Result<Response, Error> {
+            UnixStream::connect(SOCKET).and_then(|stream| exchange(stream, command))
+                .map_err(|error| Error::Other(format!("Store service: {error}")))
+        }
+
+        pub fn submit(&self, requests: Vec<Request>) -> Result<usize, Error> {
+            if !Path::new(SOCKET).exists() {
+                let mut start = std::process::Command::new("/usr/bin/systemd-run");
+                start.args([
+                    "--quiet",
+                    "--unit=gizlet-store-jobs",
+                    "--service-type=exec",
+                    "--property=Nice=10",
+                    "--property=IOSchedulingClass=idle",
+                    "--socket-property=SocketMode=0600",
+                    "--socket-property=RemoveOnStop=yes",
+                    "--expand-environment=no",
+                ]);
+                start.arg(format!("--socket-property=ListenStream={SOCKET}"));
+                if std::env::var_os("GIZLET_PREFIX").is_some() {
+                    let mut assignment = std::ffi::OsString::from("--setenv=GIZLET_PREFIX=");
+                    assignment.push(apps::prefix());
+                    start.arg(assignment);
+                }
+                if let Some(api) = std::env::var_os("GIZLET_STORE_API") {
+                    let mut assignment = std::ffi::OsString::from("--setenv=GIZLET_STORE_API=");
+                    assignment.push(api);
+                    start.arg(assignment);
+                }
+                let output = start.args(["/usr/bin/gizlet", "store", "worker"]).output()
+                    .map_err(|error| Error::Other(format!("cannot start Store service: {error}")))?;
+                if !output.status.success() && !Path::new(SOCKET).exists() {
+                    return Err(Error::Other(format!("cannot start Store service: {}", String::from_utf8_lossy(&output.stderr).trim())));
+                }
+            }
+            self.send(Command::Submit(requests))
+        }
+
+        pub fn cancel(&self, id: &str) -> Result<(), Error> {
+            self.send(Command::Cancel(id.into()))
+        }
+
+        pub fn snapshot(&self) -> Result<Snapshot, Error> {
+            if !Path::new(SOCKET).exists() {
+                return Ok(Snapshot::default());
+            }
+            self.send(Command::Snapshot)
+        }
+    }
+
+    pub fn serve() -> Result<(), String> {
+        let pid = std::process::id().to_string();
+        if std::env::var("LISTEN_PID").as_deref() != Ok(pid.as_str()) || std::env::var("LISTEN_FDS").as_deref() != Ok("1") {
+            return Err("the Store worker must be socket-activated by systemd".into());
+        }
+        if unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let listener = unsafe { UnixListener::from_raw_fd(3) };
+        let queue = Queue::new(apps::prefix(), None);
+        loop {
+            let (stream, _) = listener.accept().map_err(|error| error.to_string())?;
+            if let Err(error) = receive(&queue, stream) {
+                eprintln!("gizlet store worker: {error}");
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+pub use systemd::{serve, Remote};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apps::{Kind, Library};
+    use crate::store::{Error, Store};
+    use crate::store_jobs::Operation;
+    use std::fs::{self, File};
+    use std::path::PathBuf;
+    use std::time::{Instant, SystemTime};
+
+    fn send<Response: DeserializeOwned>(queue: &Queue, command: Command) -> Response {
+        let (client, server) = UnixStream::pair().unwrap();
+        let queue = queue.clone();
+        std::thread::spawn(move || receive(&queue, server).unwrap());
+        exchange(client, command).unwrap()
+    }
+
+    #[test]
+    fn jobs_outlive_the_client_and_reconnect_with_status_and_results() {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let prefix = std::env::temp_dir().join(format!("gizlet-store-jobs-{}-{now}", std::process::id()));
+        let library = Library::new(prefix.clone());
+        let lock_path: PathBuf = library.device_dir().join("store/.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock = File::create(lock_path).unwrap();
+        lock.lock().unwrap();
+        let store = Store::with_api(&library, "http://127.0.0.1:9");
+        let queue = Queue::new(prefix.clone(), Some(store));
+        let install = || Request { repo: "github.com/test/active".into(), id: "dev.test.active".into(), name: "Active".into(), operation: Operation::Install(Kind::App) };
+        let remove = Request { repo: "github.com/test/next".into(), id: "dev.test.next".into(), name: "Next".into(), operation: Operation::Remove };
+        assert_eq!(send::<usize>(&queue, Command::Submit(vec![remove, install(), install()])), 2);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshot: Snapshot = send(&queue, Command::Snapshot);
+            if let Some(active) = snapshot.active {
+                assert_eq!(active.id, "dev.test.next");
+                assert_eq!(snapshot.waiting[0].id, "dev.test.active");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        send::<()>(&queue, Command::Cancel("dev.test.active".into()));
+        let snapshot: Snapshot = send(&queue, Command::Snapshot);
+        assert!(snapshot.waiting.is_empty());
+        assert_eq!(snapshot.finished[0].result, Err(Error::Cancelled));
+        drop(lock);
+        let mut finished = Vec::new();
+        while finished.is_empty() && Instant::now() < deadline {
+            finished.extend(send::<Snapshot>(&queue, Command::Snapshot).finished);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].job.id, "dev.test.next");
+        assert!(matches!(finished[0].result, Err(Error::Other(_))));
+        fs::remove_dir_all(prefix).unwrap();
+    }
+}
