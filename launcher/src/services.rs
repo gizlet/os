@@ -775,6 +775,8 @@ impl Library {
     pub(crate) fn restore_service(&self, id: &str, backup: &Path) {
         let root = self.services_dir();
         let dest = root.join(id);
+        // Not while the version in place has its settings open; recovery tries again later.
+        let Ok(_settings) = self.settings_closed(id) else { return };
         if dest.exists() {
             let Ok(running) = self.stop_verified(id) else { return };
             let trash = root.join(format!(".remove-{id}-{}", std::process::id()));
@@ -1076,6 +1078,23 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
+/// Whether `file` is still the file at `path`.
+fn same_file(file: &File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), fs::metadata(path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
+    }
+}
+
 /// Why the installed service's settings cannot be opened: a version made
 /// before every service had to provide them needs an update.
 pub fn settings_problem(package: &App) -> Option<String> {
@@ -1108,9 +1127,20 @@ impl Library {
     /// holds the lock, and refuses a service without settings.
     pub fn open_settings(&self, id: &str) -> Result<(App, File), String> {
         self.find_service(id)?;
+        // An update cut short is finished first, so its settings never run unconfirmed.
+        self.recover_if_free();
         let path = self.settings_lock(id);
-        let file = File::options().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        file.lock_shared().map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = loop {
+            let file = File::options().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            file.lock_shared().map_err(|e| format!("{}: {e}", path.display()))?;
+            // An uninstall removes the lock file while it holds it: a lock on that removed file protects nothing.
+            if same_file(&file, &path) {
+                break file;
+            }
+        };
+        if self.backup_in(&self.services_dir(), id).exists() || self.unconfirmed(id).exists() {
+            return Err(format!("{id} is being updated; try again once the update finishes"));
+        }
         let package = self.find_service(id)?;
         if let Some(problem) = settings_problem(&package) {
             return Err(problem);
@@ -1348,6 +1378,15 @@ pub(crate) mod tests {
         lib.remove(A).unwrap();
         assert!(!lib.settings_lock(A).exists());
         assert!(lib.open_settings(A).unwrap_err().contains("not installed"));
+        // A lock on a file an uninstall removed is not taken for the new one's.
+        lib.install(&service(&dir, A, "0.3.0")).unwrap();
+        let stale = File::options().create(true).truncate(false).write(true).open(lib.settings_lock(A)).unwrap();
+        fs::remove_file(lib.settings_lock(A)).unwrap();
+        stale.lock_shared().unwrap();
+        let (_, open) = lib.open_settings(A).unwrap();
+        assert!(lib.remove(A).unwrap_err().contains("close them first"), "the run holds the lock file now in place");
+        drop((open, stale));
+        lib.remove(A).unwrap();
     }
 
     #[test]
@@ -1459,6 +1498,19 @@ pub(crate) mod tests {
         fs::write(dest.join("bin/hello"), "#!/bin/sh\n").unwrap();
         drop((lib, units));
         let (lib, _units) = library(&dir);
+        // Its settings do not open on the unconfirmed version, and settings open
+        // on it keep recovery from replacing it until they close.
+        assert!(lib.open_settings(A).is_ok(), "opening settings recovers first");
+        assert_eq!(lib.find_service(A).unwrap().manifest.version, "0.1.0");
+        fs::rename(&dest, lib.backup_in(&lib.services_dir(), A)).unwrap();
+        fs::create_dir_all(dest.join("bin")).unwrap();
+        fs::write(dest.join(crate::apps::MANIFEST), manifest_v(A, Some(2), Some("service")).replace("\"0.1.0\"", "\"0.2.0\"")).unwrap();
+        fs::write(dest.join("bin/hello"), "#!/bin/sh\n").unwrap();
+        let held = File::options().create(true).truncate(false).write(true).open(lib.settings_lock(A)).unwrap();
+        held.lock_shared().unwrap();
+        lib.recover();
+        assert_eq!(lib.find_service(A).unwrap().manifest.version, "0.2.0", "recovery waits for the settings to close");
+        drop(held);
         assert_eq!(lib.boot_services().unwrap(), [A]);
         let s = lib.service(A).unwrap();
         assert_eq!((s.package.manifest.version.as_str(), s.state), ("0.1.0", State::Running));

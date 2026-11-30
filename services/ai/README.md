@@ -5,7 +5,24 @@ Gizlet AI is a profile-scoped OpenAI gateway for R36S apps. Install the
 `gizlet service start io.gizlet.ai`. Use `gizlet service enable io.gizlet.ai`
 to start it at boot for the current profile.
 
-## Pair a phone
+## Settings on the handheld
+
+On Gizlet OS 0.4.28 or newer, open **Services → Gizlet AI → Open settings**.
+The package's settings program (`bin/gizlet-ai-settings`) takes the screen:
+
+| Row | Does |
+| --- | --- |
+| **Pair a phone** | Opens the setup form below on the handheld's Wi-Fi address and shows its link as a QR code. The session ends when the form is saved, after five minutes, with **Stop pairing**, or when you leave the settings |
+| **API key**, **Chat model**, **Speech model** | Shows the models and whether a key is set, and changes each on the on-screen keyboard |
+| Status, Gateway | Whether the configuration is complete, and the address apps use |
+
+The program is the same Rust and raylib program as Tailscale's settings
+(`settings/`), with this service's title. It runs `gizlet-ai settings show`,
+`set ID VALUE` and `press ID`, which read and write `openai.json` in the
+profile's state folder ([settings.go](settings.go)). Gizlet OS 0.4.28 and newer
+install only services that provide such a program; Gizlet AI 0.1.0 does not.
+
+## Pair a phone over SSH
 
 Run the following over SSH, replacing `DEVICE_IPV4` with the Wi-Fi address shown
 in Settings on the handheld. The gateway listens on loopback. The pairing
@@ -48,15 +65,23 @@ keeps configuration and the local token in the current profile.
 
 ## Build and validate
 
-From `services/ai`, build with Go 1.25 or later and Python 3.10 or later.
+From `services/ai`, build with Go 1.25 or later, Python 3.10 or later, Rust
+with the `aarch64-unknown-linux-gnu` target (`rustup target add
+aarch64-unknown-linux-gnu`) and zig, which links the settings program against
+glibc 2.36 ([settings/zig-cc](settings/zig-cc)).
 
 ```sh
 go test -race ./...
+(cd settings && cargo test --locked)
 python3 package.py dist
 ```
 
-The package contains a static ARM64 Linux binary and can be installed without
-reflashing a card. Use `sdk-smoke.mjs` with the official JavaScript `openai`
+The package contains a static ARM64 Linux gateway, the settings program, which
+loads Gizlet runtime 1's raylib when it starts, the launcher's fonts it draws
+with, and the licenses of everything it links. It can be installed without
+reflashing a card. To try the settings program on a desktop, see
+[gizlet/tailscale's README](https://github.com/gizlet/tailscale#the-settings-page):
+the same `GIZLET_RAYLIB` and `TAILSCALE_SETTINGS_SCRIPT` apply. Use `sdk-smoke.mjs` with the official JavaScript `openai`
 SDK to verify the model list, chat streaming and WAV output. Run it on the
 handheld with Bun, or on a computer with Node over an SSH loopback port forward.
 Install the SDK alongside the script and set `GIZLET_AI_TOKEN` to the local
