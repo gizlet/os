@@ -82,7 +82,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let c = focus_color(p);
             p.ring(cx, cy, r + g, r + g + 5.0, 0.0, 360.0, c);
             p.ring(cx, cy, r + g + 5.0, r + g + 10.0, 0.0, 360.0, alpha(c, 0.18));
-            p.text_center(app.t(b.title()), cx, cy + r + 34.0, 20.0, Weight::Regular, pal.text);
+            p.text_center(app.t(b.title()), cx, cy + r + 34.0, 23.0, Weight::Regular, pal.text);
         }
     }
 
@@ -97,10 +97,10 @@ fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, 
     p.rect(x, y, w, TILE, TILE * TILE_RADIUS_RATIO, alpha(pal.surface, 0.7));
     p.outline(x, y, w, TILE, TILE * TILE_RADIUS_RATIO, 2.0, alpha(pal.line, 0.8));
     icon(p, x + w / 2.0, y + TILE * 0.33, 84.0, alpha(pal.dim, 0.8), pal.surface);
-    p.text_center(app.t(title), x + w / 2.0, y + TILE * 0.6, 24.0, Weight::Display, pal.text);
-    let lines = p.wrap(app.t(body), w - 60.0, 18.0, Weight::Regular);
+    p.text_center(app.t(title), x + w / 2.0, y + TILE * 0.6, 26.0, Weight::Display, pal.text);
+    let lines = p.wrap(app.t(body), w - 60.0, 21.0, Weight::Regular);
     for (i, line) in lines.iter().take(2).enumerate() {
-        p.text_center(line, x + w / 2.0, y + TILE * 0.74 + i as f32 * 26.0, 18.0, Weight::Regular, pal.dim);
+        p.text_center(line, x + w / 2.0, y + TILE * 0.74 + i as f32 * 29.0, 21.0, Weight::Regular, pal.dim);
     }
 }
 
@@ -115,12 +115,12 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         match (services, &app.services.list) {
             (true, None) => {
                 icons::spinner(p, p.w / 2.0, TILES_Y + 80.0, 18.0, 4.0, pal.accent);
-                p.text_center(app.t(T::ServicesReading), p.w / 2.0, TILES_Y + 142.0, 24.0, Weight::Display, pal.text);
+                p.text_center(app.t(T::ServicesReading), p.w / 2.0, TILES_Y + 142.0, 26.0, Weight::Display, pal.text);
             }
             (true, Some(Err(error))) => {
-                p.text_center(app.t(T::ServicesUnavailable), p.w / 2.0, TILES_Y + 80.0, 24.0, Weight::Display, pal.text);
-                for (index, line) in p.wrap(error, p.w - MARGIN * 2.0, 18.0, Weight::Regular).iter().take(4).enumerate() {
-                    p.text_center(line, p.w / 2.0, TILES_Y + 125.0 + index as f32 * 26.0, 18.0, Weight::Regular, pal.dim);
+                p.text_center(app.t(T::ServicesUnavailable), p.w / 2.0, TILES_Y + 80.0, 26.0, Weight::Display, pal.text);
+                for (index, line) in p.wrap(error, p.w - MARGIN * 2.0, 21.0, Weight::Regular).iter().take(4).enumerate() {
+                    p.text_center(line, p.w / 2.0, TILES_Y + 125.0 + index as f32 * 26.0, 21.0, Weight::Regular, pal.dim);
                 }
             }
             (true, _) => empty_card(p, app, T::NoServices, T::NoServicesBody, icons::chip),
@@ -153,12 +153,12 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if starred {
             icons::star_badge(p, x + tile - 18.0, top + 18.0, 13.0);
         }
-        let name = p.fit(package.manifest.name_for(app.lang_code()), column_width - 14.0, 19.0, Weight::Regular);
-        p.text_center(&name, center, top + tile + 25.0, 19.0, Weight::Regular, if focused { pal.text } else { pal.dim });
+        let name = p.fit(package.manifest.name_for(app.lang_code()), column_width - 14.0, 22.0, Weight::Regular);
+        p.text_center(&name, center, top + tile + 25.0, 22.0, Weight::Regular, if focused { pal.text } else { pal.dim });
     }
     if pages > 1 {
         let current = format!("{} / {pages}", page + 1);
-        p.text_center(&current, p.w / 2.0, p.h - chrome::BOTTOM_H - 18.0, 18.0, Weight::Regular, pal.dim);
+        p.text_center(&current, p.w / 2.0, p.h - chrome::BOTTOM_H - 18.0, 21.0, Weight::Regular, pal.dim);
         hints.push(("L/R", app.t(T::ChangePage)));
     }
     hints.push(("X", app.t(if selected_starred { T::Unstar } else { T::Star })));
@@ -185,7 +185,7 @@ fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], on_tile
     let pop = ui.tile_pop.update((2, app.home_tile), dt);
     let lang = app.lang_code();
 
-    p.text_mid(app.t(T::Favorites), MARGIN, y - 32.0, 28.0, Weight::Display, if on_tiles { focus_color(p) } else { pal.dim });
+    p.text_mid(app.t(T::Favorites), MARGIN, y - 32.0, 30.0, Weight::Display, if on_tiles { focus_color(p) } else { pal.dim });
     for (i, a) in packages.iter().enumerate() {
         let x = ui.shelf_x + i as f32 * step;
         if x + TILE < 0.0 || x > p.w {
@@ -196,8 +196,8 @@ fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], on_tile
         let focused = on_tiles && app.home_tile == i;
         if focused {
             focus_ring(p, x, y, TILE, TILE, radius, pop);
-            let name = p.fit(a.manifest.name_for(lang), TILE + GAP * 2.0, 22.0, Weight::Display);
-            p.text_center(&name, x + TILE / 2.0, y + TILE + 30.0, 22.0, Weight::Display, pal.text);
+            let name = p.fit(a.manifest.name_for(lang), TILE + GAP * 2.0, 24.0, Weight::Display);
+            p.text_center(&name, x + TILE / 2.0, y + TILE + 30.0, 24.0, Weight::Display, pal.text);
         }
     }
 }

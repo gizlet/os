@@ -50,8 +50,8 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
         icons::battery(p, x, cy, h, b.percent, b.charging(), pal.text, fill);
         if app.settings.battery_percent {
             let label = format!("{}%", b.percent);
-            x -= p.measure(&label, 21.0, Weight::Regular) + 10.0;
-            p.text_mid(&label, x, cy, 21.0, Weight::Regular, pal.text);
+            x -= p.measure(&label, 24.0, Weight::Regular) + 10.0;
+            p.text_mid(&label, x, cy, 24.0, Weight::Regular, pal.text);
         }
         x -= 26.0;
     }
@@ -78,8 +78,8 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
     }
 
     let time = clock::now().time(app.settings.clock_24h);
-    x -= p.measure(&time, 26.0, Weight::Display);
-    p.text_mid(&time, x, cy, 26.0, Weight::Display, pal.text);
+    x -= p.measure(&time, 28.0, Weight::Display);
+    p.text_mid(&time, x, cy, 28.0, Weight::Display, pal.text);
     x
 }
 
@@ -89,15 +89,15 @@ pub fn brand(p: &mut Painter, app: &App) {
     let cy = TOP_H / 2.0;
     icons::logo(p, MARGIN + 20.0, cy, 40.0, pal.accent, pal.on_accent);
     let x = MARGIN + 54.0;
-    p.text_mid("Gizlet", x, cy - 11.0, 23.0, Weight::Display, pal.text);
+    p.text_mid("Gizlet", x, cy - 11.0, 25.0, Weight::Display, pal.text);
     let date = clock::now().date(app.lang() == Language::ZhCn);
-    p.text_mid(&date, x, cy + 14.0, 17.0, Weight::Regular, pal.dim);
+    p.text_mid(&date, x, cy + 14.0, 20.0, Weight::Regular, pal.dim);
 }
 
 /// A page title at the top left.
 pub fn page_title(p: &mut Painter, title: &str) {
     let pal = p.pal;
-    p.text_mid(title, MARGIN, TOP_H / 2.0 + 2.0, 32.0, Weight::Display, pal.text);
+    p.text_mid(title, MARGIN, TOP_H / 2.0 + 2.0, 34.0, Weight::Display, pal.text);
 }
 
 pub fn divider(p: &mut Painter, y: f32) {
@@ -115,10 +115,10 @@ pub fn hints(p: &mut Painter, app: &App, items: &[(&str, &str)]) {
 
     icons::gamepad(p, MARGIN + 18.0, cy, 34.0, pal.dim, hole);
     if !app.gamepads.is_empty() {
-        p.text_mid(&format!("× {}", app.gamepads.len()), MARGIN + 44.0, cy, 18.0, Weight::Regular, pal.dim);
+        p.text_mid(&format!("× {}", app.gamepads.len()), MARGIN + 44.0, cy, 21.0, Weight::Regular, pal.dim);
     }
 
-    let (size, r) = (21.0, 13.0);
+    let (size, r) = (24.0, 14.0);
     let mut x = p.w - MARGIN;
     for (g, label) in items.iter().rev() {
         let g = glyph(app, g);
