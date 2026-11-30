@@ -914,7 +914,12 @@ impl App {
         }
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
             self.power_after_update = None;
-            self.system.send(Request::Power(action));
+            // The Store may have started work while the download stopped.
+            if self.store.busy() {
+                self.toast(self.t(T::StoreWait));
+            } else {
+                self.system.send(Request::Power(action));
+            }
         }
         self.update_services();
         self.update_store();
@@ -2721,7 +2726,7 @@ mod tests {
     fn power_off_during_ota_download_cancels_it_first() {
         let prefix = test_prefix("ota-power-off");
         let mut app = App::with_prefix(prefix.clone(), None);
-        let (_send, cancel) = downloading_update(&mut app, ota::Progress::Runtime(40));
+        let (send, cancel) = downloading_update(&mut app, ota::Progress::Runtime(40));
         app.power_dialog();
         let title = app.t(T::OtaPowerCancels);
         let dialog = app.dialog.as_mut().expect("the power dialog opens during a download");
@@ -2735,6 +2740,15 @@ mod tests {
         assert_eq!(app.power_after_update, Some(PowerAction::PowerOff));
         assert!(app.update(&Input::default(), 0.01));
         assert_eq!(app.power_after_update, Some(PowerAction::PowerOff), "waits for the download to stop");
+
+        // The Store started work while the download stopped: it is not interrupted.
+        app.store.remove("", "dev.example.missing", "Missing");
+        assert!(app.store.busy());
+        send.send(UpdateEvent::Staged(Err(ota::CANCELLED.into()))).unwrap();
+        assert!(app.update(&Input::default(), 0.01));
+        assert!(!app.installing_update());
+        assert_eq!(app.power_after_update, None);
+        assert_eq!(app.toasts.last().map(|toast| toast.text.as_str()), Some(app.t(T::StoreWait)));
         let _ = std::fs::remove_dir_all(prefix);
     }
 }
