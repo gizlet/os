@@ -2398,15 +2398,16 @@ impl App {
                     Ok(c) => {
                         let current = self.zone_switching.as_deref().unwrap_or_else(|| c.zone_selection());
                         let automatic = current == AUTO_TIME_ZONE;
+                        let listed = Zone::find(current);
                         items.push(Item::new(ItemId::TimeZone(AUTO_TIME_ZONE.into()), t(T::TimeZoneAuto), ItemValue::Radio(automatic)));
                         if automatic {
                             let zone = Zone::find(&c.zone).map_or_else(|| c.zone.clone(), |zone| zone.label(l));
                             items.push(Item::info(t(T::TimeZoneCurrent), zone));
-                        } else if Zone::find(current).is_none() {
+                        } else if listed.is_none() {
                             items.push(Item::new(ItemId::TimeZone(current.into()), current, ItemValue::Radio(true)));
                         }
                         for z in ZONES {
-                            let selected = current == z.name;
+                            let selected = listed.is_some_and(|zone| zone.name == z.name);
                             items.push(Item::new(ItemId::TimeZone(z.name.into()), z.label(l), ItemValue::Radio(selected)));
                         }
                     }
