@@ -10,7 +10,7 @@ Pages are laid out in logical units: the screen is 720 units tall and at least 9
 | Apps | A grid of installed apps. Press A to launch the selected app. |
 | Services | A grid of installed `.gzl` background services. Press A to see the selected service's status, running and start-at-boot controls. |
 | Store | Featured cards and lists from gizlet.io, updates, search (Y), installing by link (X), and each gizlet's page |
-| Settings | Wi-Fi, SSH, display, sound, battery, controls, language, date and time, system information and updates, and profiles |
+| Settings | Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, system information and updates, and profiles |
 | Button test | A handheld drawn from primitives that lights up with every button, stick and trigger; hold Back to leave |
 
 Use the direction buttons to move through either grid and L/R to change pages. Press X to star or unstar the selected package. The Launcher remembers these choices across restarts, in the current profile. A starred service opens its controls from Home.
@@ -18,6 +18,8 @@ Use the direction buttons to move through either grid and L/R to change pages. P
 On Gizlet OS it reads the handheld's controls straight from evdev (BTN_EAST is A, BTN_SOUTH is B), and the volume keys change the volume. Wi-Fi and ssh are switched and the time zone and hostname are set with `gizlet-switch`, which keeps the choice across reboots; the clock redraws in a new zone at once. Missing hardware or drivers are shown as such, as for the R36S's battery and sound today. [System](src/system/linux.rs) · [Controls](src/evdev.rs)
 
 In **Settings → Date & Time → Time Zone**, choose **Automatic (Public IP)** to have the Launcher look up the IANA time zone for your public IP using `ip.guide`. It checks periodically while the Launcher is running and keeps the last time zone if the lookup fails or the device is offline. Select a time zone in the list to switch back to manual mode.
+
+**Settings → Storage** shows the percentage used, used and total capacity, and available space for the TF1 data partition and the TF2 expansion card. The values refresh while the Launcher runs. A card with less than 10% available uses a warning color, and the TF2 row shows its mount status when no card is mounted.
 
 Brightness and volume change on screen at once and reach the device on the system worker. A device report read before the latest change keeps the value shown, so a slider does not jump back while the device catches up.
 

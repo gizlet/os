@@ -1,5 +1,6 @@
-//! What the System page shows about the machine.
+//! What the System and Storage pages show about the machine.
 
+use super::Missing;
 use std::path::Path;
 
 #[derive(Clone, Debug, Default)]
@@ -15,7 +16,8 @@ pub struct Info {
 #[derive(Clone, Copy, Debug)]
 pub struct Storage {
     pub total: u64,
-    pub free: u64,
+    pub used: u64,
+    pub available: u64,
 }
 
 fn read_trim(path: &str) -> Option<String> {
@@ -131,21 +133,103 @@ pub fn local_ip() -> Option<String> {
 
 #[cfg(unix)]
 pub fn storage(root: &Path) -> Option<Storage> {
+    #[cfg(target_os = "linux")]
+    if cfg!(feature = "gizlet-os") && root == Path::new(gizlet_launcher::profiles::DATA_ROOT) {
+        return mounted_storage(gizlet_launcher::profiles::DATA_ROOT).ok();
+    }
     let mut dir = root;
     // The folder may not exist yet; report the disk it will be on.
     while !dir.exists() {
         dir = dir.parent()?;
     }
-    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        return None;
-    }
-    let frag = st.f_frsize as u64;
-    Some(Storage { total: st.f_blocks as u64 * frag, free: st.f_bavail as u64 * frag })
+    filesystem_storage(&std::fs::File::open(dir).ok()?)
 }
 
 #[cfg(not(unix))]
 pub fn storage(_root: &Path) -> Option<Storage> {
     None
+}
+
+pub fn tf2_storage() -> Result<Storage, Missing> {
+    #[cfg(target_os = "linux")]
+    if cfg!(feature = "gizlet-os") {
+        return mounted_storage("/media/tf2");
+    }
+    Err(Missing::NoHardware)
+}
+
+#[cfg(target_os = "linux")]
+fn mounted_storage(path: &str) -> Result<Storage, Missing> {
+    use std::os::fd::AsRawFd;
+
+    let file = std::fs::File::open(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => Missing::NoHardware,
+        _ => Missing::Error(error.to_string()),
+    })?;
+    let read_error = |error: std::io::Error| Missing::Error(error.to_string());
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).map_err(read_error)?;
+    let mount_id = fdinfo.lines().find_map(|line| line.strip_prefix("mnt_id:")).map(str::trim)
+        .ok_or_else(|| Missing::Error("missing mount ID".into()))?;
+    let mounts = std::fs::read("/proc/self/mountinfo").map_err(read_error)?;
+    if !is_mounted_at(&String::from_utf8_lossy(&mounts), path, mount_id) {
+        return Err(Missing::NoHardware);
+    }
+    filesystem_storage(&file).ok_or_else(|| Missing::Error("unreadable filesystem capacity".into()))
+}
+
+#[cfg(target_os = "linux")]
+fn is_mounted_at(mounts: &str, path: &str, mount_id: &str) -> bool {
+    mounts.lines().any(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        fields.next() == Some(mount_id) && fields.nth(3) == Some(path)
+    })
+}
+
+#[cfg(unix)]
+fn filesystem_storage(file: &std::fs::File) -> Option<Storage> {
+    use std::os::fd::AsRawFd;
+
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), &mut stats) } != 0 {
+        return None;
+    }
+    storage_from_blocks(stats.f_blocks as u64, stats.f_bfree as u64, stats.f_bavail as u64, stats.f_frsize as u64)
+}
+
+#[cfg(unix)]
+fn storage_from_blocks(blocks: u64, free: u64, available: u64, block_size: u64) -> Option<Storage> {
+    let total = blocks.checked_mul(block_size)?;
+    (total > 0).then(|| Storage {
+        total,
+        used: blocks.saturating_sub(free) * block_size,
+        available: available.min(free).min(blocks) * block_size,
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_blocks_are_free_but_not_available() {
+        let storage = storage_from_blocks(100, 40, 35, 4096).unwrap();
+        assert_eq!(storage.total, 100 * 4096);
+        assert_eq!(storage.used, 60 * 4096);
+        assert_eq!(storage.available, 35 * 4096);
+        assert!(storage_from_blocks(0, 0, 0, 4096).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_the_root_filesystem_when_the_card_is_unmounted() {
+        let mounts = "21 1 179:2 / / ro - ext4 /dev/mmcblk0p2 ro\n\
+            38 21 179:3 / /data rw - ext4 /dev/mmcblk0p3 rw\n\
+            42 21 179:9 / /media/tf2 rw - exfat /dev/mmcblk1p1 rw";
+        assert!(is_mounted_at(mounts, "/data", "38"));
+        assert!(is_mounted_at(mounts, "/media/tf2", "42"));
+        assert!(!is_mounted_at(mounts, "/media/tf2", "21"));
+        assert!(!is_mounted_at(mounts, "/data", "21"));
+        assert!(!is_mounted_at(mounts, "/media/tf2/roms", "42"));
+        assert!(mounted_storage("/").is_ok());
+    }
 }

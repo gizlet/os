@@ -13,7 +13,7 @@ Cards made before local profiles require a full image write. Back up any files y
 - **Apps and background services.** Install `.gzl` packages with `gizlet` and browse them in Apps and Services. Star a package with X to add it to Home. Manage a service such as Tailscale by opening it and using the Running and Start at boot controls.
 - **Handheld power controls.** See battery charge and estimated time remaining, set separate idle sleep timers for battery and charging, and suspend from the Power menu.
 - **Local profiles.** Everyone who plays on the handheld can have a profile with their own Launcher settings, favorites, saves, service state and home folder, while installed apps and services are shared. Switch profiles from Settings; the handheld restarts into the new one.
-- **Two-card storage.** The read-only system runs from TF1, and the data partition keeps installed apps, profiles, and settings. TF2 mounts at `/media/tf2` for user files such as games.
+- **Two-card storage.** The read-only system runs from TF1, and the data partition keeps installed apps, profiles, and settings. TF2 mounts at `/media/tf2` for user files such as games. Settings → Storage shows the capacity and usage of both data volumes.
 - **Signed Launcher and Runtime updates.** Install updates from Settings and restart to try the new pair. If the new Launcher fails to start, the system restores the previous pair.
 
 ## Screenshots

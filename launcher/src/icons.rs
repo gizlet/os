@@ -217,6 +217,12 @@ pub fn chip(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
     p.rect(cx - w * 0.25, cy - w * 0.25, w * 0.5, w * 0.5, s * 0.04, hole);
 }
 
+pub fn storage(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+    p.rect(cx - s * 0.45, cy - s * 0.29, s * 0.9, s * 0.58, s * 0.12, c);
+    p.rect(cx - s * 0.28, cy + s * 0.06, s * 0.34, s * 0.075, s * 0.03, hole);
+    p.circle(cx + s * 0.27, cy + s * 0.1, s * 0.05, hole);
+}
+
 /// A five-pointed star with softly rounded tips.
 pub fn star(p: &Painter, cx: f32, cy: f32, radius: f32, color: Color) {
     use std::f32::consts::{FRAC_PI_2, PI, TAU};

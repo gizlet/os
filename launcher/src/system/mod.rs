@@ -206,6 +206,7 @@ pub struct Snapshot {
     pub can_rename: bool,
     pub ip: Option<String>,
     pub storage: Option<Storage>,
+    pub tf2_storage: Result<Storage, Missing>,
     pub simulated: bool,
     /// The `SetBrightness` and `SetVolume` requests the worker had received
     /// when it took this snapshot. A page that has sent more keeps its own
@@ -356,7 +357,8 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         hostname: dev.host.as_mut().map_or_else(info::hostname, |h| h.name()),
         can_rename: dev.host.is_some(),
         ip: info::local_ip(),
-        storage: info::storage(storage_root),
+        storage: if dev.simulated { Some(fake::STORAGE) } else { info::storage(storage_root) },
+        tf2_storage: if dev.simulated { Ok(fake::TF2_STORAGE) } else { info::tf2_storage() },
         simulated: dev.simulated,
         brightness_sets: 0,
         volume_sets: 0,

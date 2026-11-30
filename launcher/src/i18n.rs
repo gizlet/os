@@ -285,7 +285,12 @@ strings! {
     LocalAddress => "局域网地址", "Local Address";
     IpAddress => "IP 地址", "IP Address";
     Storage => "存储空间", "Storage";
-    StorageUsed => "已使用 {} / 共 {}", "{} of {} used";
+    StorageTf1 => "TF1 数据分区", "TF1 Data Partition";
+    StorageTf2 => "TF2 扩展卡", "TF2 Expansion Card";
+    StorageUsed => "已用 / 总容量", "Used / Total";
+    StorageAvailable => "可用空间", "Available";
+    StorageNotMounted => "未挂载", "Not mounted";
+    StorageUnavailable => "无法读取容量", "Capacity unavailable";
     Simulated => "模拟设备", "Simulated Devices";
     SimulatedOn => "已开启（GIZLET_FAKE_DEVICES）", "On (GIZLET_FAKE_DEVICES)";
     Unknown => "未知", "Unknown";
@@ -357,7 +362,6 @@ mod tests {
     #[test]
     fn formats_and_sizes() {
         assert_eq!(T::WifiPassphrase.fmt(Language::En, &["Home"]), "Password for \"Home\"");
-        assert_eq!(T::StorageUsed.fmt(Language::ZhCn, &["1 GB", "8 GB"]), "已使用 1 GB / 共 8 GB");
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1536), "1.5 KB");
         assert_eq!(human_size(300 << 20), "300 MB");
