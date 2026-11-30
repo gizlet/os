@@ -162,6 +162,7 @@ pub enum ItemId {
     Clock24,
     TimeZone(String),
     Hostname,
+    RefreshMirror,
     CheckUpdate,
     InstallUpdate,
     CancelUpdate,
@@ -729,7 +730,7 @@ impl App {
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::Settings
                 && self.focused_category() == Category::System
-                && self.updates.as_ref().is_some_and(Updates::has_spinner))
+                && self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.source_work.is_some()))
             || self.wifi.scanning
             || self.wifi.connecting.is_some()
             || self.wifi.switching.is_some()
@@ -970,14 +971,12 @@ impl App {
     fn update_source(&mut self) {
         if let Some(work) = &self.source_work {
             match work.try_recv() {
-                Ok(source) => {
-                    self.source = Some(source);
-                    self.revision += 1;
-                }
+                Ok(source) => self.source = Some(source),
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => {}
             }
             self.source_work = None;
+            self.revision += 1;
         }
         // The public IP belongs to the network: it is shown until the device's
         // connections change, and looked up again only then.
@@ -995,12 +994,29 @@ impl App {
                 _ => false,
             };
         if shown && online && !self.source.as_ref().is_some_and(|source| source.holds_on(network)) {
-            let (send, work) = mpsc::channel();
-            self.source_work = Some(work);
-            std::thread::spawn(move || {
-                let _ = send.send(sites::selection_on(network));
-            });
+            self.lookup_source(network, false);
         }
+    }
+
+    fn lookup_source(&mut self, network: u64, refresh: bool) {
+        let (send, work) = mpsc::channel();
+        self.source_work = Some(work);
+        self.revision += 1;
+        std::thread::spawn(move || {
+            let selection = if refresh { sites::refresh_on(network) } else { sites::selection_on(network) };
+            let _ = send.send(selection);
+        });
+    }
+
+    fn refresh_update_mirror(&mut self) {
+        let Some(snapshot) = &self.snapshot else { return };
+        let Some(updates) = &mut self.updates else { return };
+        if self.source_work.is_some() || updates.work.is_some() {
+            return;
+        }
+        updates.state = UpdateState::Idle;
+        updates.source = None;
+        self.lookup_source(network::key(&snapshot.network), true);
     }
 
     /// Reads the services while their page is open, and takes in
@@ -1936,8 +1952,11 @@ impl App {
                 self.keyboard = Some(Keyboard::profile_name(self.t(T::ProfileNameTitle).into(), None, ""));
             }
             ItemId::Profile(_) | ItemId::ProfileCreate => {}
+            ItemId::RefreshMirror => self.refresh_update_mirror(),
             ItemId::CheckUpdate => {
-                if let Some(updates) = &mut self.updates { updates.check(); }
+                if self.source_work.is_none() {
+                    if let Some(updates) = &mut self.updates { updates.check(); }
+                }
             }
             ItemId::InstallUpdate => {
                 self.dialog = Some(Dialog {
@@ -2562,6 +2581,13 @@ impl App {
             items.push(Item::new(ItemId::RestartUpdate, t(T::Reboot), ItemValue::Button));
             return;
         }
+        if updates.work.is_none() {
+            if self.source_work.is_some() {
+                items.push(Item::new(ItemId::None, t(T::OtaMirrorRefreshing), ItemValue::Busy));
+            } else {
+                items.push(Item::new(ItemId::RefreshMirror, t(T::OtaMirrorRefresh), ItemValue::Button));
+            }
+        }
         match &updates.state {
             UpdateState::Idle => {
                 if let Some(tag) = &installed.failed {
@@ -2613,7 +2639,9 @@ impl App {
                 t(T::OtaRetry),
             )),
         }
-        items.push(Item::new(ItemId::CheckUpdate, t(T::OtaCheck), ItemValue::Button));
+        if self.source_work.is_none() {
+            items.push(Item::new(ItemId::CheckUpdate, t(T::OtaCheck), ItemValue::Button));
+        }
     }
 
     /// Whether the device is online, through which connections, and the public IP.
@@ -2908,9 +2936,43 @@ mod tests {
         assert!(app.settings_items(Category::System).contains(&Item::new(
             ItemId::None, app.t(T::OtaMirror), ItemValue::WideInfo("gizlet.cc".into()),
         )));
+        assert!(!app.settings_items(Category::System).iter().any(|item| item.id == ItemId::RefreshMirror));
         assert!(app.settings_items(Category::Store).contains(&Item::new(
             ItemId::StoreMirror, app.t(T::StoreMirror), ItemValue::WideInfo("custom.example".into()),
         )));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn system_settings_wait_for_the_mirror_lookup_before_checking_for_updates() {
+        let prefix = test_prefix("settings-mirror-lookup");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
+        app.updates = Some(Updates {
+            installed: Some(installed()),
+            work: None,
+            state: UpdateState::Idle,
+            source: None,
+            cancel: None,
+        });
+        let refresh = Item::new(ItemId::RefreshMirror, app.t(T::OtaMirrorRefresh), ItemValue::Button);
+        let check = Item::new(ItemId::CheckUpdate, app.t(T::OtaCheck), ItemValue::Button);
+        let items = app.settings_items(Category::System);
+        assert!(items.contains(&refresh));
+        assert!(items.contains(&check));
+
+        let (send, work) = mpsc::channel();
+        app.source_work = Some(work);
+        let items = app.settings_items(Category::System);
+        assert!(!items.contains(&refresh));
+        assert!(!items.contains(&check));
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::OtaMirrorRefreshing), ItemValue::Busy)));
+
+        drop(send);
+        app.update_source();
+        let items = app.settings_items(Category::System);
+        assert!(items.contains(&refresh));
+        assert!(items.contains(&check));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

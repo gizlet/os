@@ -68,15 +68,33 @@ pub fn selection() -> Selection {
 /// The selection for the network `network` identifies, looked up only when
 /// the last one was for another network or incomplete.
 pub fn selection_on(network: u64) -> Selection {
-    let mut current = CURRENT.lock().unwrap();
-    if let Some(selection) = current.as_ref().filter(|selection| selection.holds_on(network)) {
+    select_on(network, false)
+}
+
+pub fn refresh_on(network: u64) -> Selection {
+    select_on(network, true)
+}
+
+fn select_on(network: u64, refresh: bool) -> Selection {
+    cached_selection(&mut CURRENT.lock().unwrap(), network, refresh, || {
+        let address = race_addresses(
+            || request::<IpipResponse>(IPIP, "application/json").and_then(IpipResponse::address),
+            || request::<MyIpAddress>(MYIP, "application/json").map(MyIpAddress::address),
+        );
+        select(address, network, discover_mirror)
+    })
+}
+
+fn cached_selection(
+    current: &mut Option<Selection>,
+    network: u64,
+    refresh: bool,
+    lookup: impl FnOnce() -> Selection,
+) -> Selection {
+    if let Some(selection) = current.as_ref().filter(|selection| !refresh && selection.holds_on(network)) {
         return selection.clone();
     }
-    let address = race_addresses(
-        || request::<IpipResponse>(IPIP, "application/json").and_then(IpipResponse::address),
-        || request::<MyIpAddress>(MYIP, "application/json").map(MyIpAddress::address),
-    );
-    let selection = select(address, network, discover_mirror);
+    let selection = lookup();
     *current = Some(selection.clone());
     selection
 }
@@ -338,6 +356,20 @@ pub fn mirror_domain(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_refresh_replaces_a_fresh_cached_fallback() {
+        let address = || Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()), country_name: None };
+        let mut current = Some(select(address(), 1, |_| Some(None)));
+        assert_eq!(cached_selection(&mut current, 1, false, || panic!("should use cache")).host(), "gizlet.io");
+
+        let selection = cached_selection(&mut current, 1, true, || select(address(), 1, |country| {
+            assert_eq!(country, "CN");
+            Some(Some("gizlet.cc".into()))
+        }));
+        assert_eq!(selection.host(), "gizlet.cc");
+        assert_eq!(cached_selection(&mut current, 1, false, || panic!("should use cache")).host(), "gizlet.cc");
+    }
 
     #[test]
     fn keeps_public_ip_and_country_when_no_mirror_is_available() {
