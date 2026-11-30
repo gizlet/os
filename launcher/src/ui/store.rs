@@ -780,7 +780,12 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let scroll_target = match view.focus {
         DetailFocus::Actions(_) => 0.0,
-        DetailFocus::Shots(_) => 250.0,
+        // Far enough to show the whole screenshot row above the hints, as
+        // the compact layout always did, without hiding its heading.
+        DetailFocus::Shots(_) => {
+            let (top, end) = ui.shots_span;
+            250.0f32.max(end - (p.h - BOTTOM_H - 16.0)).min((top - (TOP_H + 10.0)).max(0.0))
+        }
         // The About heading at the top, or as far as shows the end when it
         // all fits; past that Down scrolls a step at a time to the end.
         DetailFocus::About => {
@@ -891,6 +896,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     // Screenshots, as the handheld shows them.
     let mut y = fy + 124.0;
+    ui.shots_span = (y - 16.0 + ui.detail_y, y + 30.0 + 216.0 + ui.detail_y);
     if !shots.is_empty() {
         p.text_mid(app.t(T::StoreScreenshots), MARGIN, y, 26.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { focus_color(p) } else { fg });
         let (sw, sh) = (288.0, 216.0);

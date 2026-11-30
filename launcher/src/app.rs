@@ -1674,6 +1674,12 @@ impl App {
 
     /// Does what the open Store page offers.
     fn store_offer(&mut self, offer: Offer) {
+        // A download can be cancelled before, or without, the page's details.
+        if let Offer::CancelDownload(id) = &offer {
+            let result = self.store.cancel(id);
+            self.store_job_result(result);
+            return;
+        }
         let Some(detail) = &self.store.detail else { return };
         let Some(summary) = detail.summary() else { return };
         let (repo, summary) = (detail.repo.clone(), summary.clone());
