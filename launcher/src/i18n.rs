@@ -164,6 +164,8 @@ strings! {
     PublicIp => "公网 IP", "Public IP";
     IpCountry => "IP 国家或地区", "IP country/region";
     OtaMirror => "更新镜像", "Update mirror";
+    OtaMirrorRefresh => "刷新镜像", "Refresh mirror";
+    OtaMirrorRefreshing => "正在查询镜像…", "Looking up mirror…";
     SourceDetecting => "检测中…", "Detecting…";
     SourceUnavailable => "无法获取", "Unavailable";
     OtaBoth => "运行时、启动器和 CLI", "Runtime, Launcher and CLI";
