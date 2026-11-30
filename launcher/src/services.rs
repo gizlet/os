@@ -584,6 +584,7 @@ impl Library {
     /// start, the previous version comes back.
     pub(crate) fn install_service(&self, manifest: &Manifest, staging: &Path) -> Result<App, String> {
         let id = manifest.id.as_str();
+        settings_missing(manifest, staging).map_or(Ok(()), Err)?;
         if self.apps_dir().join(id).exists() {
             return Err(format!("{id} is installed as an app; uninstall it first"));
         }
@@ -599,6 +600,8 @@ impl Library {
             true => Some(self.find_service(id).map_err(|e| format!("the installed {id} is damaged ({e}); run `gizlet uninstall {id}` first"))?),
             false => None,
         };
+        // Its settings must not be open on the version this replaces.
+        let settings = self.settings_closed(id).map_err(|e| format!("{e}; the installed version is unchanged"))?;
         let was_running = previous.is_some() && self.unit_state(id)?.running();
         // If this update is cut short, recovery in this boot starts the previous version again.
         let _restart = if was_running { Some(Flag::write(self.restart_flag(id))?) } else { None };
@@ -669,7 +672,7 @@ impl Library {
         let logs = format!("see `journalctl -u {}`", unit_name(id));
         let Some(previous) = previous else {
             // The marker stays until it is removed, so recovery finishes what this cannot.
-            let removed = self.remove_service(id);
+            let removed = self.remove_service(id, Some(settings));
             if removed.is_ok() {
                 let _ = fs::remove_file(self.unconfirmed(id));
             }
@@ -709,10 +712,15 @@ impl Library {
     /// no longer starts it at boot, it and every process it started stop, its
     /// unit is unregistered, and its package and runtime folder are deleted.
     /// Each profile's state stays. Each failure says what is left and what to do.
-    pub(crate) fn remove_service(&self, id: &str) -> Result<(), String> {
+    /// `settings` is the service's settings lock if the caller holds it.
+    pub(crate) fn remove_service(&self, id: &str, settings: Option<File>) -> Result<(), String> {
         let root = self.services_dir();
         let unit = unit_name(id);
         let again = format!("then run `gizlet uninstall {id}` again");
+        let settings = match settings {
+            Some(held) => held,
+            None => self.settings_closed(id).map_err(|e| format!("{e}; nothing was removed"))?,
+        };
         self.set_enabled(id, false).map_err(|e| format!("cannot turn off {id} at boot: {e}; nothing was removed"))?;
         let running = self.stop_verified(id).map_err(|e| {
             format!("cannot stop {id}: {e}. Nothing was removed, and it no longer starts at boot: restart the device, {again}")
@@ -729,7 +737,11 @@ impl Library {
         let dir = root.join(id);
         fs::rename(&dir, self.uninstalling(id)).map_err(|e| format!("{id} is stopped and unregistered, but {}: {e}; {again}", dir.display()))?;
         apps::sync();
-        self.finish_uninstall(id, Some(running))
+        self.finish_uninstall(id, Some(running))?;
+        // Removed while held: a settings run waiting on it finds the service gone.
+        let _ = fs::remove_file(self.settings_lock(id));
+        drop(settings);
+        Ok(())
     }
 
     /// Deletes what an uninstall leaves once the service is stopped and
@@ -763,6 +775,8 @@ impl Library {
     pub(crate) fn restore_service(&self, id: &str, backup: &Path) {
         let root = self.services_dir();
         let dest = root.join(id);
+        // Not while the version in place has its settings open; recovery tries again later.
+        let Ok(_settings) = self.settings_closed(id) else { return };
         if dest.exists() {
             let Ok(running) = self.stop_verified(id) else { return };
             let trash = root.join(format!(".remove-{id}-{}", std::process::id()));
@@ -788,7 +802,7 @@ impl Library {
     /// locked: a new service that was never confirmed to start is removed
     /// again, before anything could start it at boot.
     pub(crate) fn drop_unconfirmed(&self, id: &str) {
-        if self.services_dir().join(id).is_dir() && self.remove_service(id).is_err() {
+        if self.services_dir().join(id).is_dir() && self.remove_service(id, None).is_err() {
             return;
         }
         let _ = fs::remove_file(self.unconfirmed(id));
@@ -818,6 +832,12 @@ impl Library {
             let name = e.file_name().to_string_lossy().into_owned();
             if let Some(id) = name.strip_prefix(".running-").filter(|id| !installed(id)) {
                 if let Ok(lock) = self.not_running(&root, id) {
+                    let _ = fs::remove_file(e.path());
+                    drop(lock);
+                }
+            }
+            if let Some(id) = name.strip_prefix(".settings-").filter(|id| !installed(id)) {
+                if let Ok(lock) = self.settings_closed(id) {
                     let _ = fs::remove_file(e.path());
                     drop(lock);
                 }
@@ -1031,6 +1051,130 @@ fn remove_tree(dir: &Path) -> io::Result<()> {
 }
 
 /// Creates a folder only its owner can enter, if it does not exist.
+/// Why a service package cannot be installed on this Gizlet OS: every
+/// service must name a settings program in its manifest and ship it.
+fn settings_missing(manifest: &Manifest, dir: &Path) -> Option<String> {
+    let (id, version) = (&manifest.id, &manifest.version);
+    let Some(settings) = &manifest.settings else {
+        return Some(format!(
+            "{id} {version} is not compatible with this Gizlet OS: a service must provide a settings program (`settings` in its gizlet.toml package); install a newer version of {id}"
+        ));
+    };
+    if !is_executable(&dir.join(settings)) {
+        return Some(format!("{id} {version} names the settings program {settings}, but the package has no such executable"));
+    }
+    None
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Whether `file` is still the file at `path`.
+fn same_file(file: &File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), fs::metadata(path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
+    }
+}
+
+/// Why the installed service's settings cannot be opened: a version made
+/// before every service had to provide them needs an update.
+pub fn settings_problem(package: &App) -> Option<String> {
+    settings_missing(&package.manifest, &package.dir)
+}
+
+impl Library {
+    /// The lock a service's settings program holds shared while it runs.
+    pub(crate) fn settings_lock(&self, id: &str) -> PathBuf {
+        self.services_dir().join(format!(".settings-{id}"))
+    }
+
+    /// Holds the service's settings lock exclusively, or says its settings
+    /// are open: an update or uninstall must not replace the program in use.
+    pub(crate) fn settings_closed(&self, id: &str) -> Result<File, String> {
+        let path = self.settings_lock(id);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let file = File::options().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(fs::TryLockError::WouldBlock) => Err(format!("the settings of {id} are open; close them first")),
+            Err(fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// The installed service and its settings lock, held shared until
+    /// dropped, for running its settings program; it waits while an update
+    /// holds the lock, and refuses a service without settings.
+    pub fn open_settings(&self, id: &str) -> Result<(App, File), String> {
+        self.find_service(id)?;
+        // An update cut short is finished first, so its settings never run unconfirmed.
+        self.recover_if_free();
+        let path = self.settings_lock(id);
+        let file = loop {
+            let file = File::options().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            file.lock_shared().map_err(|e| format!("{}: {e}", path.display()))?;
+            // An uninstall removes the lock file while it holds it: a lock on that removed file protects nothing.
+            if same_file(&file, &path) {
+                break file;
+            }
+        };
+        if self.backup_in(&self.services_dir(), id).exists() || self.unconfirmed(id).exists() {
+            return Err(format!("{id} is being updated; try again once the update finishes"));
+        }
+        let package = self.find_service(id)?;
+        if let Some(problem) = settings_problem(&package) {
+            return Err(problem);
+        }
+        Ok((package, file))
+    }
+
+    /// The command that runs the service's settings program full screen, as
+    /// an app runs: in the package folder, with the service's folders as its
+    /// unit has them, `GIZLET_LANG` and `GIZLET_SWAP_AB`.
+    pub fn settings_command(&self, package: &App, lang: &str, swap_ab: bool, args: &[String]) -> Result<std::process::Command, String> {
+        let id = package.id();
+        let program = package.settings().ok_or_else(|| format!("{id} has no settings program"))?;
+        let state = self.service_data(id);
+        private_dir(&state).map_err(|e| format!("{}: {e}", state.display()))?;
+        let mut cmd = apps::entry_command(self, &program).map_err(|e| format!("cannot prepare {}: {e}", program.display()))?;
+        cmd.args(args)
+            .current_dir(&package.dir)
+            .env("GIZLET_SERVICE_ID", id)
+            .env("GIZLET_SERVICE_DIR", &package.dir)
+            .env("GIZLET_STATE_DIR", &state)
+            .env("GIZLET_RUNTIME_DIR", self.service_runtime(id))
+            .env("GIZLET_LANG", lang)
+            .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" })
+            .env("HOME", &state);
+        Ok(cmd)
+    }
+
+    /// Whether `id` is installed as a service rather than an app.
+    pub fn is_service(&self, id: &str) -> bool {
+        apps::is_valid_id(id) && !self.apps_dir().join(id).is_dir() && self.services_dir().join(id).is_dir()
+    }
+}
+
 fn private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -1195,6 +1339,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_service_without_settings_is_not_installed() {
+        let dir = temp("svc-no-settings");
+        let (lib, units) = library(&dir);
+        let mut m: serde_json::Value = serde_json::from_str(&manifest_v(A, Some(2), Some("service"))).unwrap();
+        m.as_object_mut().unwrap().remove("settings");
+        let err = lib.install(&package(&dir, &m.to_string(), &[])).unwrap_err();
+        assert!(err.contains("not compatible with this Gizlet OS") && err.contains("settings program"), "{err}");
+        m["settings"] = "bin/missing".into();
+        let err = lib.install(&package(&dir, &m.to_string(), &[])).unwrap_err();
+        assert!(err.contains("no such executable"), "{err}");
+        assert!(!lib.services_dir().join(A).exists() && !units.lock().unwrap().text.contains_key(&unit(A)));
+    }
+
+    #[test]
+    fn open_settings_hold_off_updates_and_uninstalls() {
+        let dir = temp("svc-settings-open");
+        let (lib, _units) = library(&dir);
+        lib.install(&service(&dir, A, "0.1.0")).unwrap();
+        let (package, open) = lib.open_settings(A).unwrap();
+        let cmd = lib.settings_command(&package, "zh-CN", true, &[]).unwrap();
+        let env: std::collections::BTreeMap<_, _> =
+            cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        assert_eq!(cmd.get_program(), package.dir.join("bin/hello").as_os_str());
+        assert_eq!(env["GIZLET_LANG"].as_deref(), Some("zh-CN"));
+        assert_eq!(env["GIZLET_SWAP_AB"].as_deref(), Some("1"));
+        assert_eq!(env["GIZLET_STATE_DIR"].as_deref(), lib.service_data(A).to_str());
+        assert_eq!(env["GIZLET_RUNTIME_DIR"].as_deref(), lib.service_runtime(A).to_str());
+        assert!(lib.service_data(A).is_dir());
+        let err = lib.install(&service(&dir, A, "0.2.0")).unwrap_err();
+        assert!(err.contains("settings of dev.example.clock are open"), "{err}");
+        assert!(lib.remove(A).unwrap_err().contains("close them first"));
+        // Stopping and starting it from its own settings still works.
+        assert_eq!(lib.stop_service(A).unwrap().state, State::Stopped);
+        assert_eq!(lib.start_service(A).unwrap().state, State::Running);
+        drop(open);
+        assert_eq!(lib.install(&service(&dir, A, "0.2.0")).unwrap().manifest.version, "0.2.0");
+        lib.remove(A).unwrap();
+        assert!(!lib.settings_lock(A).exists());
+        assert!(lib.open_settings(A).unwrap_err().contains("not installed"));
+        // A lock on a file an uninstall removed is not taken for the new one's.
+        lib.install(&service(&dir, A, "0.3.0")).unwrap();
+        let stale = File::options().create(true).truncate(false).write(true).open(lib.settings_lock(A)).unwrap();
+        fs::remove_file(lib.settings_lock(A)).unwrap();
+        stale.lock_shared().unwrap();
+        let (_, open) = lib.open_settings(A).unwrap();
+        assert!(lib.remove(A).unwrap_err().contains("close them first"), "the run holds the lock file now in place");
+        drop((open, stale));
+        lib.remove(A).unwrap();
+    }
+
+    #[test]
     fn installs_and_controls_a_service() {
         let dir = temp("svc-cycle");
         let (lib, units) = library(&dir);
@@ -1303,6 +1498,19 @@ pub(crate) mod tests {
         fs::write(dest.join("bin/hello"), "#!/bin/sh\n").unwrap();
         drop((lib, units));
         let (lib, _units) = library(&dir);
+        // Its settings do not open on the unconfirmed version, and settings open
+        // on it keep recovery from replacing it until they close.
+        assert!(lib.open_settings(A).is_ok(), "opening settings recovers first");
+        assert_eq!(lib.find_service(A).unwrap().manifest.version, "0.1.0");
+        fs::rename(&dest, lib.backup_in(&lib.services_dir(), A)).unwrap();
+        fs::create_dir_all(dest.join("bin")).unwrap();
+        fs::write(dest.join(crate::apps::MANIFEST), manifest_v(A, Some(2), Some("service")).replace("\"0.1.0\"", "\"0.2.0\"")).unwrap();
+        fs::write(dest.join("bin/hello"), "#!/bin/sh\n").unwrap();
+        let held = File::options().create(true).truncate(false).write(true).open(lib.settings_lock(A)).unwrap();
+        held.lock_shared().unwrap();
+        lib.recover();
+        assert_eq!(lib.find_service(A).unwrap().manifest.version, "0.2.0", "recovery waits for the settings to close");
+        drop(held);
         assert_eq!(lib.boot_services().unwrap(), [A]);
         let s = lib.service(A).unwrap();
         assert_eq!((s.package.manifest.version.as_str(), s.state), ("0.1.0", State::Running));

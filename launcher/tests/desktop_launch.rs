@@ -108,6 +108,7 @@ fn service_exec_runs_the_entry_with_its_folders() {
         "tier": "lite",
         "target": gizlet_launcher::apps::device_target(),
         "entry": "serve",
+        "settings": "settings",
     });
     fs::write(dir.join(gizlet_launcher::apps::MANIFEST), manifest.to_string()).unwrap();
     let entry = dir.join("serve");
@@ -132,9 +133,24 @@ fn service_exec_runs_the_entry_with_its_folders() {
             assert_eq!(fs::metadata(folder).unwrap().permissions().mode() & 0o777, 0o700, "{}", folder.display());
         }
     }
-    // Neither a service nor an app runs the other way.
+    // `gizlet run` of a service runs its settings program like an app, with
+    // the service's folders, and refuses a service made without one.
+    let settings = dir.join("settings");
+    fs::write(&settings, "#!/bin/sh\nprintf '%s\\n' \"$GIZLET_SERVICE_ID\" \"$GIZLET_STATE_DIR\" \"$GIZLET_LANG\" \"$GIZLET_SWAP_AB\" \"$PWD\"\n").unwrap();
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o755)).unwrap();
     let child = run(&root.0, id);
-    assert!(String::from_utf8_lossy(&child.stderr).contains("is a service, not an app"), "{child:?}");
+    assert!(child.status.success(), "{child:?}");
+    let state = fs::canonicalize(current_profile(&root.0).join("services").join(id)).unwrap();
+    let lines: Vec<String> = String::from_utf8(child.stdout).unwrap().lines().map(String::from).collect();
+    assert_eq!(lines[0], id);
+    assert_eq!(fs::canonicalize(&lines[1]).unwrap(), state);
+    assert!(["en", "zh-CN"].contains(&lines[2].as_str()) && ["0", "1"].contains(&lines[3].as_str()), "{lines:?}");
+    assert_eq!(fs::canonicalize(&lines[4]).unwrap(), fs::canonicalize(&dir).unwrap());
+    let mut without = manifest.clone();
+    without.as_object_mut().unwrap().remove("settings");
+    fs::write(dir.join(gizlet_launcher::apps::MANIFEST), without.to_string()).unwrap();
+    let child = run(&root.0, id);
+    assert!(!child.status.success() && String::from_utf8_lossy(&child.stderr).contains("not compatible with this Gizlet OS"), "{child:?}");
     let child = Command::new(env!("CARGO_BIN_EXE_gizlet-cli")).args(["service", "exec", "dev.gizlet.none"]).env("GIZLET_PREFIX", &root.0).output().unwrap();
     assert!(!child.status.success() && String::from_utf8_lossy(&child.stderr).contains("not installed"), "{child:?}");
 }

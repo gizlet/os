@@ -121,6 +121,8 @@ pub struct Manifest {
     pub tier: String,
     pub target: String,
     pub entry: String,
+    /// A service's settings program: a full-screen program, run like an app, that configures the service.
+    pub settings: Option<String>,
     pub icon: Option<String>,
     pub color: Option<String>,
     pub description: Option<String>,
@@ -167,7 +169,7 @@ impl Manifest {
         if self.target.split('-').count() < 3 {
             return Err(format!("target {:?} is not a target triple", self.target));
         }
-        for (field, path) in [("entry", Some(&self.entry)), ("icon", self.icon.as_ref())] {
+        for (field, path) in [("entry", Some(&self.entry)), ("settings", self.settings.as_ref()), ("icon", self.icon.as_ref())] {
             if let Some(path) = path {
                 if let Some(problem) = name_problem(path) {
                     return Err(format!("{field} {path:?} {problem}"));
@@ -265,6 +267,11 @@ impl App {
 
     pub fn entry(&self) -> PathBuf {
         self.dir.join(&self.manifest.entry)
+    }
+
+    /// A service's settings program, when its manifest names one.
+    pub fn settings(&self) -> Option<PathBuf> {
+        self.manifest.settings.as_ref().map(|s| self.dir.join(s))
     }
 
     pub fn icon(&self) -> Option<PathBuf> {
@@ -605,7 +612,7 @@ impl Library {
             return self.finish_uninstall(id, None).map(|()| Kind::Service);
         }
         if is_valid_id(id) && !self.apps_dir().join(id).is_dir() && self.services_dir().join(id).is_dir() {
-            return self.remove_service(id).map(|()| Kind::Service);
+            return self.remove_service(id, None).map(|()| Kind::Service);
         }
         let app = self.find(id)?;
         let not_running = self.not_running(&self.apps_dir(), id)?;
@@ -1227,6 +1234,10 @@ pub(crate) mod tests {
         }
         if let Some(kind) = kind {
             o.insert("kind".into(), kind.into());
+            // Every service provides a settings program; the test package's one executable serves.
+            if kind == "service" {
+                o.insert("settings".into(), "bin/hello".into());
+            }
         }
         m.to_string()
     }

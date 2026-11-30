@@ -174,6 +174,8 @@ pub enum ItemId {
     ServiceRunning(String),
     /// Whether the service starts at boot.
     ServiceBoot(String),
+    /// Opens the service's own settings program, which takes the screen.
+    ServiceSettings(String),
     /// A profile, by ID: opens what can be done with it.
     Profile(String),
     ProfileCreate,
@@ -542,13 +544,17 @@ impl ProfilesUi {
     }
 }
 
-/// Two services for working on the page with `GIZLET_FAKE_DEVICES=1`.
+/// Two services for working on the page with `GIZLET_FAKE_DEVICES=1`, one without settings.
 fn simulated_services() -> Vec<Service> {
     let service = |id: &str, name: &str, zh: &str, state, boot| {
-        let manifest = serde_json::json!({
+        let mut manifest = serde_json::json!({
             "schema": 2, "kind": "service", "id": id, "name": name, "names": { "zh-CN": zh }, "version": "1.0.0",
-            "target": apps::device_target(), "tier": "lite", "entry": "bin/service",
+            "target": apps::device_target(), "tier": "lite", "entry": "bin/service", "settings": "bin/settings",
         });
+        // Clock Sync is an old version made before services had to provide settings.
+        if id == "dev.example.clock-sync" {
+            manifest.as_object_mut().expect("an object").remove("settings");
+        }
         let manifest = apps::Manifest::parse(&manifest.to_string()).expect("a valid manifest");
         let package = apps::App { dir: PathBuf::from("/data/device/packages/services").join(id), manifest, installed: std::time::SystemTime::UNIX_EPOCH };
         Service { package, boot, state, pid: None }
@@ -899,6 +905,29 @@ impl App {
         } else {
             // The desktop executable's run command supervises the app. A
             // thread waits for that process so it leaves no zombie.
+            std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["run", id]).spawn()).map(|mut child| {
+                std::thread::spawn(move || child.wait());
+            })
+        };
+        match result {
+            Ok(()) => self.toast(T::Starting.fmt(self.lang(), &[&name])),
+            Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e.to_string()])),
+        }
+    }
+
+    /// Hands the screen to a service's settings program, as to an app: `gizlet run ID` runs it.
+    fn open_service_settings(&mut self, id: &str) {
+        if self.installing_update() {
+            self.toast(self.t(T::OtaWait));
+            return;
+        }
+        let Some(service) = self.installed_services().iter().find(|s| s.id() == id) else { return };
+        let name = service.package.manifest.name_for(self.lang_code()).to_string();
+        let result = if self.services.simulated {
+            Err(std::io::Error::other("simulated services have no settings program"))
+        } else if cfg!(feature = "gizlet-os") {
+            apps::request_launch(id).map(|()| self.leave = true)
+        } else {
             std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["run", id]).spawn()).map(|mut child| {
                 std::thread::spawn(move || child.wait());
             })
@@ -1700,7 +1729,7 @@ impl App {
     fn open_service(&mut self, id: String) {
         self.service_id = Some(id);
         self.push(Page::ServiceDetails);
-        self.focus.item = 1;
+        self.focus.item = self.service_items().iter().position(|item| item.id != ItemId::None).unwrap_or(1);
     }
 
     pub fn selected_service(&self) -> Option<&Service> {
@@ -1939,6 +1968,7 @@ impl App {
                 self.ssh_switching = Some(!current);
                 self.system.send(Request::Ssh(!current));
             }
+            ItemId::ServiceSettings(id) => self.open_service_settings(id),
             ItemId::ServiceRunning(id) | ItemId::ServiceBoot(id) if !self.services.busy() => {
                 let op = match &item.id {
                     ItemId::ServiceRunning(_) => ServiceOp::Run(id.clone(), !current),
@@ -2565,6 +2595,11 @@ impl App {
         };
         let manifest = &service.package.manifest;
         items.push(Item::section(format!("{} · {}", manifest.name_for(self.lang_code()), manifest.version)));
+        if manifest.settings.is_some() {
+            items.push(Item::new(ItemId::ServiceSettings(manifest.id.clone()), t(T::ServiceSettings), ItemValue::Button));
+        } else {
+            items.push(Item::notice(t(T::ServiceNeedsUpdate), t(T::ServiceNeedsUpdateBody)));
+        }
         let running = ItemId::ServiceRunning(manifest.id.clone());
         let on = switched(&running, service.state.on());
         items.push(Item::new(running, t(T::ServiceRunning), ItemValue::Toggle(on)));

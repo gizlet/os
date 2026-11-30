@@ -17,8 +17,11 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/skip2/go-qrcode"
@@ -112,7 +115,30 @@ func (session *pairing) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 	}
 }
 
+// pair serves the setup form and shows its link in the terminal until it is used or expires.
 func pair(state, address string) error {
+	return pairSession(state, address, func(link string, qr *qrcode.QRCode, fingerprint [32]byte, _ time.Time) error {
+		showPairQR(qr)
+		fmt.Printf("\nScan within five minutes on the same trusted Wi-Fi.\n%s\n", link)
+		fmt.Printf("Temporary HTTPS certificate SHA-256 fingerprint\n%X\n", fingerprint)
+		return nil
+	}, nil)
+}
+
+// pairInBackground serves the setup form for the settings program, which
+// shows the link that it records in the state folder while it runs.
+func pairInBackground(state, address string) error {
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, os.Interrupt)
+	defer os.Remove(filepath.Join(state, pairingFile))
+	return pairSession(state, address, func(link string, _ *qrcode.QRCode, _ [32]byte, deadline time.Time) error {
+		return writePairing(state, link, deadline)
+	}, stop)
+}
+
+// pairSession serves the setup form until it is used, it expires or stop
+// receives a signal; announce shows its link.
+func pairSession(state, address string, announce func(link string, qr *qrcode.QRCode, fingerprint [32]byte, deadline time.Time) error, stop <-chan os.Signal) error {
 	ip, err := netip.ParseAddr(address)
 	if err != nil || !ip.Is4() || (!ip.IsPrivate() && !ip.IsLinkLocalUnicast()) {
 		return errors.New("pair requires the handheld's private IPv4 address")
@@ -145,9 +171,10 @@ func pair(state, address string) error {
 	server.SetKeepAlivesEnabled(false)
 	result := make(chan error, 1)
 	go func() { result <- server.ServeTLS(listener, "", "") }()
-	showPairQR(qr)
-	fmt.Printf("\nScan within five minutes on the same trusted Wi-Fi.\n%s\n", link)
-	fmt.Printf("Temporary HTTPS certificate SHA-256 fingerprint\n%X\n", sha256.Sum256(certificate.Certificate[0]))
+	if err := announce(link, qr, sha256.Sum256(certificate.Certificate[0]), deadline); err != nil {
+		_ = server.Close()
+		return err
+	}
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	var outcome error
@@ -155,6 +182,8 @@ func pair(state, address string) error {
 	case <-session.done:
 	case <-timer.C:
 		outcome = errors.New("setup link expired")
+	case <-stop:
+		outcome = errors.New("pairing stopped")
 	case err := <-result:
 		return err
 	}

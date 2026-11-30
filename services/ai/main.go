@@ -131,14 +131,14 @@ func run(args []string) error {
 	if len(args) == 0 {
 		args = []string{"serve"}
 	}
-	if !((len(args) == 1 && (args[0] == "serve" || args[0] == "token")) || (len(args) == 2 && args[0] == "pair")) {
-		return errors.New("usage: gizlet-ai [serve | pair DEVICE_IPV4 | token]")
+	if !((len(args) == 1 && (args[0] == "serve" || args[0] == "token")) || (len(args) == 2 && (args[0] == "pair" || args[0] == "pair-session")) || (len(args) >= 2 && args[0] == "settings")) {
+		return errors.New("usage: gizlet-ai [serve | pair DEVICE_IPV4 | token | settings show|set ID VALUE|press ID]")
 	}
 	state := os.Getenv("GIZLET_STATE_DIR")
 	if state == "" {
 		state = statePath
 	}
-	if args[0] == "serve" {
+	if args[0] == "serve" || args[0] == "settings" {
 		if err := os.MkdirAll(state, 0700); err != nil {
 			return err
 		}
@@ -150,6 +150,14 @@ func run(args []string) error {
 	switch args[0] {
 	case "pair":
 		return pair(state, args[1])
+	case "pair-session":
+		return pairInBackground(state, args[1])
+	case "settings":
+		out, err := runSettings(state, os.Getenv("GIZLET_LANG"), args[1:])
+		if err == nil && out != "" {
+			fmt.Println(out)
+		}
+		return err
 	case "token":
 		token, err := readToken(state)
 		if err == nil {
@@ -183,6 +191,11 @@ func run(args []string) error {
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		// The settings program shows the last line of standard error as it is.
+		if len(os.Args) > 1 && os.Args[1] == "settings" {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		log.Fatal(err)
 	}
 }
