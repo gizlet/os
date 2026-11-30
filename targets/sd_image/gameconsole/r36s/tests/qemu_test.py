@@ -1130,9 +1130,12 @@ def check_ota_after_boot(console, pack_release, ota_fixture):
     console.expect(b"\r\nv2.0.0\r\ngizlet-launcher v2.0.0\r\naarch64-unknown-linux-gnu lite\r\nota-runtime-in-use\r\n")
     console.expect(PROMPT)
     start_ota_fixture(console, pack_release, ota_fixture, "v2.0.1")
-    console.enter("gizlet system ota install v2.0.1")
+    console.enter("echo unavailable-once > fault; gizlet system ota install v2.0.1 || cat /tmp/ota-server.log")
     output = console.expect(PROMPT, timeout=OTA_INSTALL_SECONDS)
     assert b"\r\nRestart to finish installing v2.0.1\r\n" in output, output.decode(errors="replace")
+    console.enter("grep -Fx 'Refused first Runtime transfer' /tmp/ota-server.log")
+    console.expect(b"\r\nRefused first Runtime transfer\r\n")
+    console.expect(PROMPT)
 
 
 def ota_scenarios(image, kernel_name, flash, flash_card, pack_release, ota_fixture, work):

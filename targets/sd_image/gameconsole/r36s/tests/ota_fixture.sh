@@ -71,6 +71,11 @@ const server = Bun.serve({
     }
     const fault = (await Bun.file("fault").text()).trim();
     if (fault === "signature" && path.endsWith("manifest.json.sig")) return new Response("invalid");
+    if (fault === "unavailable-once" && path.endsWith(".sqfs")) {
+      await Bun.write("fault", "");
+      console.log("Refused first Runtime transfer");
+      return new Response(null, { status: 503 });
+    }
     if (fault === "interrupt" && path.endsWith(".sqfs")) {
       return new Response(new ReadableStream({
         start(controller) {

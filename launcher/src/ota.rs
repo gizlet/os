@@ -237,10 +237,11 @@ fn download(
     let mut curl = Command::new("curl");
     curl.args(["-q", "-fsS", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
         "--max-time", if max_bytes <= 64 * 1024 { "30" } else { "1200" }, "--speed-limit", "1024", "--speed-time", "30",
+        "--retry", "2", "--retry-all-errors", "--retry-max-time", "20",
         "--max-filesize", &max_bytes.to_string()]);
     curl.arg("--output").arg(destination).arg("--").arg(url);
     let output = if let Some(progress) = progress {
-        let mut child = curl.stdout(std::process::Stdio::piped()).spawn().map_err(error)?;
+        let mut child = curl.stderr(std::process::Stdio::piped()).spawn().map_err(error)?;
         let mut last = 0;
         while child.try_wait().map_err(error)?.is_none() {
             let bytes = fs::metadata(destination).map_or(0, |metadata| metadata.len());
