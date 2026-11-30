@@ -6,5 +6,6 @@ pub mod ota;
 pub mod profiles;
 pub mod services;
 pub mod settings;
+mod sites;
 pub mod store;
 mod supervise;

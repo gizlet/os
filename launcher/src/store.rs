@@ -14,8 +14,11 @@
 //! only that repository, with the same app ID, may update it later.
 
 use crate::apps::{self, App, Kind, Library};
+use crate::sites;
+pub use crate::sites::mirror_domain;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -348,26 +351,11 @@ impl DownloadControl {
     }
 }
 
-pub fn mirror_domain(input: &str) -> Option<String> {
-    let domain = input.trim().to_ascii_lowercase();
-    if domain.is_empty() {
-        return Some(domain);
-    }
-    if domain.len() > 253 || !domain.contains('.') || !domain.split('.').all(|label| {
-        !label.is_empty() && label.len() <= 63 &&
-            !label.starts_with('-') && !label.ends_with('-') &&
-            label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    }) || !domain.rsplit('.').next().is_some_and(|label| label.bytes().any(|byte| byte.is_ascii_alphabetic())) {
-        return None;
-    }
-    Some(domain)
-}
-
 /// The Store of one library: its API and its files under `<prefix>/device/store`,
 /// shared by every profile like the packages.
 #[derive(Clone)]
 pub struct Store {
-    api: String,
+    api: Option<String>,
     dir: PathBuf,
     control: Option<DownloadControl>,
 }
@@ -377,18 +365,35 @@ impl Store {
     pub fn new(library: &Library) -> Store {
         let saved = fs::read_to_string(library.device_dir().join("store/mirror")).ok();
         let api = saved.as_deref().and_then(mirror_domain)
-            .map(|domain| if domain.is_empty() { API.into() } else { format!("https://{domain}/api") })
-            .or_else(|| std::env::var("GIZLET_STORE_API").ok().filter(|api| !api.is_empty()))
-            .unwrap_or_else(|| API.into());
-        Self::with_api(library, &api)
+            .filter(|domain| !domain.is_empty())
+            .map(|domain| format!("https://{domain}/api"))
+            .or_else(|| std::env::var("GIZLET_STORE_API").ok().filter(|api| !api.is_empty()));
+        Store { api: api.map(|api| api.trim_end_matches('/').into()), dir: library.device_dir().join("store"), control: None }
     }
 
     pub fn with_api(library: &Library, api: &str) -> Store {
-        Store { api: api.trim_end_matches('/').into(), dir: library.device_dir().join("store"), control: None }
+        Store { api: Some(api.trim_end_matches('/').into()), dir: library.device_dir().join("store"), control: None }
     }
 
     pub fn mirror_label(&self) -> &str {
-        self.api.strip_prefix("https://").and_then(|api| api.strip_suffix("/api")).unwrap_or(&self.api)
+        let api = self.api.as_deref().unwrap_or_default();
+        api.strip_prefix("https://").and_then(|api| api.strip_suffix("/api")).unwrap_or(api)
+    }
+
+    fn api(&self) -> Cow<'_, str> {
+        match &self.api {
+            Some(api) => Cow::Borrowed(api),
+            None => Cow::Owned(format!("{}/api", sites::origin())),
+        }
+    }
+
+    fn asset_url<'a>(&self, url: &'a str) -> Cow<'a, str> {
+        if self.api.is_none() {
+            if let Some(path) = url.strip_prefix(sites::CANONICAL).filter(|path| path.starts_with("/assets/")) {
+                return Cow::Owned(format!("{}{path}", sites::origin()));
+            }
+        }
+        Cow::Borrowed(url)
     }
 
     pub fn save_mirror(&self, domain: &str) -> Result<(), Error> {
@@ -407,10 +412,9 @@ impl Store {
     }
 
     fn featured_path(&self) -> PathBuf {
-        if self.api == API {
-            self.dir.join("featured.json")
-        } else {
-            self.dir.join(format!("featured-{}.json", sha256_hex(self.api.as_bytes())))
+        match self.api.as_deref() {
+            None | Some(API) => self.dir.join("featured.json"),
+            Some(api) => self.dir.join(format!("featured-{}.json", sha256_hex(api.as_bytes()))),
         }
     }
 
@@ -421,9 +425,10 @@ impl Store {
     /// The home lists, saved for when the device is offline: of every target
     /// this device runs (the API matches targets exactly), its own first.
     pub fn featured(&self) -> Result<Featured, Error> {
+        let api = self.api();
         let mut featured = Featured::default();
         for (i, target) in apps::device_targets().iter().enumerate() {
-            let got = get(&format!("{}/v1/featured?{}", self.api, Store::query(target)), JSON_LIMIT)
+            let got = get(&format!("{api}/v1/featured?{}", Store::query(target)), JSON_LIMIT)
                 .and_then(|body| serde_json::from_slice::<Featured>(&body).map_err(other));
             match got {
                 Ok(more) => merge_featured(&mut featured, more),
@@ -449,9 +454,10 @@ impl Store {
         struct Page {
             gizlets: Vec<Summary>,
         }
+        let api = self.api();
         let mut found: Vec<Summary> = Vec::new();
         for (i, target) in apps::device_targets().iter().enumerate() {
-            let url = format!("{}/v1/gizlets?{}&sort=score&limit=48&q={}", self.api, Store::query(target), encode(q.trim()));
+            let url = format!("{api}/v1/gizlets?{}&sort=score&limit=48&q={}", Store::query(target), encode(q.trim()));
             match get(&url, JSON_LIMIT).and_then(|body| serde_json::from_slice::<Page>(&body).map_err(other)) {
                 Ok(page) => found.extend(page.gizlets.into_iter().filter(|g| !found.iter().any(|f| f.repo == g.repo)).collect::<Vec<_>>()),
                 Err(e) if i == 0 => return Err(e),
@@ -474,22 +480,23 @@ impl Store {
         }
         let short = !link.contains('/') && !link.contains('.');
         let url = if short { format!("gizlet.io/{}", link.to_ascii_lowercase()) } else { link.to_string() };
-        let resolved: Resolved = serde_json::from_slice(&get(&format!("{}/v1/resolve?url={}", self.api, encode(&url)), JSON_LIMIT)?).map_err(other)?;
+        let resolved: Resolved = serde_json::from_slice(&get(&format!("{}/v1/resolve?url={}", self.api(), encode(&url)), JSON_LIMIT)?).map_err(other)?;
         Ok(resolved.repo)
     }
 
     /// A gizlet's page, whatever its visibility but blocked.
     pub fn detail(&self, repo: &str) -> Result<Detail, Error> {
-        serde_json::from_slice(&get(&format!("{}/v1/gizlets/{}", self.api, repo_path(repo)?), JSON_LIMIT)?).map_err(other)
+        serde_json::from_slice(&get(&format!("{}/v1/gizlets/{}", self.api(), repo_path(repo)?), JSON_LIMIT)?).map_err(other)
     }
 
     /// The package this device would install.
     /// The package this device would install: for its own target, else a static musl one.
     pub fn offer(&self, repo: &str) -> Result<Offer, Error> {
         let repo = repo_path(repo)?;
+        let api = self.api();
         let mut answer = Err(Error::Other("this device has no target".into()));
         for target in apps::device_targets() {
-            let url = format!("{}/v1/gizlets/{repo}/install?target={}&tier={}", self.api, encode(&target), encode(&apps::device_tier()));
+            let url = format!("{api}/v1/gizlets/{repo}/install?target={}&tier={}", encode(&target), encode(&apps::device_tier()));
             answer = get(&url, JSON_LIMIT).and_then(|body| serde_json::from_slice(&body).map_err(other));
             if !matches!(&answer, Err(e) if e.code() == Some("no_compatible_package")) {
                 break;
@@ -568,7 +575,7 @@ impl Store {
         if !is_sha256(sha256) || size == 0 || size > PACKAGE_LIMIT {
             return Err(Error::Other("the Store sent an invalid package".into()));
         }
-        let file = self.download(url, sha256, size, progress)?;
+        let file = self.download(&self.asset_url(url), sha256, size, progress)?;
         if let Some(control) = &self.control {
             if let Err(error) = control.begin_install() {
                 let _ = fs::remove_file(&file);
@@ -756,6 +763,7 @@ impl Store {
         if installed.is_empty() {
             return Ok(Vec::new());
         }
+        let api = self.api();
         #[derive(Deserialize)]
         struct Answer {
             gizlets: Vec<UpdateStatus>,
@@ -769,7 +777,7 @@ impl Store {
                 break;
             }
             let body = serde_json::json!({ "target": target, "tier": apps::device_tier(), "installed": ask });
-            let answer: Answer = serde_json::from_slice(&post(&format!("{}/v1/updates", self.api), &body.to_string(), JSON_LIMIT)?).map_err(other)?;
+            let answer: Answer = serde_json::from_slice(&post(&format!("{api}/v1/updates"), &body.to_string(), JSON_LIMIT)?).map_err(other)?;
             statuses.retain(|u| !answer.gizlets.iter().any(|a| a.id == u.id));
             ask.retain(|one| answer.gizlets.iter().any(|u| u.status == "no_package" && one["id"] == u.id.as_str()));
             statuses.extend(answer.gizlets);
@@ -804,10 +812,11 @@ impl Store {
             let _ = file.set_modified(SystemTime::now());
             return Ok(path);
         }
+        let url = self.asset_url(url);
         fs::create_dir_all(&dir).map_err(other)?;
         let tmp = dir.join(format!(".{}-{:?}.tmp", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
-        let mut curl = curl(url);
-        curl.args(["--max-time", "60", "--max-filesize", &IMAGE_LIMIT.to_string(), "-f", "-o"]).arg(&tmp).arg("--").arg(url);
+        let mut curl = curl(&url);
+        curl.args(["--max-time", "60", "--max-filesize", &IMAGE_LIMIT.to_string(), "-f", "-o"]).arg(&tmp).arg("--").arg(url.as_ref());
         let output = curl.stdout(Stdio::null()).output().map_err(|e| Error::Other(format!("cannot run curl: {e}")))?;
         if !output.status.success() {
             let _ = fs::remove_file(&tmp);
@@ -1054,10 +1063,12 @@ mod tests {
         }
         official.save_mirror(" Mirror.Example ").unwrap();
         let mirror = Store::new(&library);
-        assert_eq!(mirror.api, "https://mirror.example/api");
+        assert_eq!(mirror.api.as_deref(), Some("https://mirror.example/api"));
         assert_ne!(mirror.featured_path(), official.featured_path());
         mirror.save_mirror("").unwrap();
-        assert_eq!(Store::new(&library).api, API);
+        let automatic = Store::new(&library);
+        assert!(automatic.mirror_label().is_empty());
+        assert_eq!(automatic.featured_path(), official.featured_path());
         let _ = fs::remove_dir_all(dir);
     }
 
