@@ -2084,8 +2084,10 @@ impl App {
     fn store_settings(&self) -> Vec<Item> {
         use gizlet_launcher::store::Progress;
         let lang = self.lang();
+        let mirror = self.store.mirror_label();
+        let mirror = if mirror.is_empty() { self.t(T::StoreMirrorAutomatic) } else { mirror };
         let mut items = vec![
-            Item::new(ItemId::StoreMirror, self.t(T::StoreMirror), ItemValue::Info(self.store.mirror_label().into())),
+            Item::new(ItemId::StoreMirror, self.t(T::StoreMirror), ItemValue::Info(mirror.into())),
             Item::new(ItemId::StoreMirrorReset, self.t(T::StoreMirrorReset), ItemValue::Button),
             Item::section(self.t(T::StoreDownloadCenter)),
         ];

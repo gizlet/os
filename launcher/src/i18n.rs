@@ -77,7 +77,8 @@ strings! {
     StoreNoDownloads => "没有下载任务", "No downloads";
     StoreMirror => "镜像域名", "Mirror domain";
     StoreMirrorInvalid => "请输入域名，例如 mirror.example.com", "Enter a domain like mirror.example.com";
-    StoreMirrorReset => "恢复官方源", "Restore official source";
+    StoreMirrorAutomatic => "自动", "Automatic";
+    StoreMirrorReset => "恢复自动选择", "Restore automatic selection";
     StoreMirrorBusy => "请先等待或取消 Store 任务", "Finish or cancel Store tasks first";
     StoreCancelDownload => "取消下载", "Cancel download";
     StoreCancelling => "正在取消", "Cancelling";

@@ -8,12 +8,24 @@ printf 'launcher namespaces="gizlet-launcher" %s\n' "$(cat test-key.pub)" > "$wo
 mount --bind "$work/allowed_signers" "$base/allowed_signers"
 cat > "$work/bin/curl" <<'EOF'
 #!/bin/sh
-exec /usr/bin/curl -q --connect-to gizlet.io:443:127.0.0.1:8444 --noproxy '*' "$@"
+for arg do
+    case "$arg" in
+        https://api.myip.la/*)
+            printf '%s\n' '{"location":{"country_code":"CN"}}'
+            exit
+            ;;
+        https://doh.pub/dns-query*)
+            printf '%s\n' '{"Status":0,"Answer":[{"type":16,"name":"sites.gizlet.io.","data":"\"cn: mirror.test\""}]}'
+            exit
+            ;;
+    esac
+done
+exec /usr/bin/curl -q --connect-to mirror.test:443:127.0.0.1:8444 --noproxy '*' "$@"
 EOF
 chmod 755 "$work/bin/curl"
 cd "$work"
-openssl req -x509 -newkey ed25519 -nodes -days 1 -subj /CN=gizlet.io \
-    -addext subjectAltName=DNS:gizlet.io -keyout tls.key -out tls.crt
+openssl req -x509 -newkey ed25519 -nodes -days 1 -subj /CN=mirror.test \
+    -addext subjectAltName=DNS:mirror.test -keyout tls.key -out tls.crt
 cp ../pack.sh pack.sh
 for version in 2.0.0 2.0.1; do
     dir=$work/assets/releases/v$version

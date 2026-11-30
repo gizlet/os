@@ -1,3 +1,4 @@
+use crate::sites;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -5,8 +6,6 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const ORIGIN: &str = "https://gizlet.io/assets/releases";
-const LATEST: &str = "https://gizlet.io/api/v1/os/releases/latest";
 const STORE: &str = "/data/device/ota";
 const SIGNERS: &str = "/usr/lib/gizlet/launcher/allowed_signers";
 const RUNTIME_LIMIT: u64 = 512 * 1024 * 1024;
@@ -51,6 +50,8 @@ pub struct Offer {
     pub tag: String,
     pub runtime_changed: bool,
     pub launcher_changed: bool,
+    #[cfg(target_os = "linux")]
+    origin: String,
     runtime: Artifact,
     launcher: Artifact,
 }
@@ -300,33 +301,50 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<Option<Of
         tag: tag.into(),
         runtime_changed,
         launcher_changed,
+        #[cfg(target_os = "linux")]
+        origin: sites::DEFAULT.into(),
         runtime: ota.runtime,
         launcher: ota.launcher,
     }))
 }
 
 pub fn check(current: &Installed) -> Result<Option<Offer>, String> {
+    let origin = sites::origin();
+    check_at(current, &origin)
+}
+
+fn check_at(current: &Installed, origin: &str) -> Result<Option<Offer>, String> {
     let work = Temp::new(Path::new("/tmp/gizlet-ota.XXXXXX"))?;
     let latest_file = work.0.join("latest.json");
-    download(LATEST, &latest_file, 4096, None)?;
+    download(&format!("{origin}/api/v1/os/releases/latest"), &latest_file, 4096, None)?;
     let release: LatestRelease = serde_json::from_reader(File::open(&latest_file).map_err(error)?).map_err(error)?;
     let tag = release.tag.as_str();
-    if !valid_tag(tag) || release.manifest_url != format!("{ORIGIN}/{tag}/manifest.json") {
+    let base = format!("/assets/releases/{tag}");
+    let manifest_path = format!("{base}/manifest.json");
+    let matches = |url: &str, path: &str| [origin, sites::CANONICAL].into_iter()
+        .any(|host| url.strip_prefix(host) == Some(path));
+    if !valid_tag(tag) || !matches(&release.manifest_url, &manifest_path) {
         return Err("Invalid release URL".into());
     }
     let manifest_file = work.0.join("manifest.json");
-    download(&release.manifest_url, &manifest_file, 64 * 1024, None)?;
+    download(&format!("{origin}{manifest_path}"), &manifest_file, 64 * 1024, None)?;
     let manifest: Manifest = serde_json::from_reader(File::open(&manifest_file).map_err(error)?).map_err(error)?;
     if manifest.ota.is_some() {
-        let signature_url = format!("{ORIGIN}/{tag}/manifest.json.sig");
-        if release.signature_url.as_deref() != Some(signature_url.as_str()) {
+        let signature_path = format!("{manifest_path}.sig");
+        if !release.signature_url.as_deref().is_some_and(|url| matches(url, &signature_path)) {
             return Err("Invalid release signature URL".into());
         }
         let signature = work.0.join("manifest.json.sig");
-        download(&signature_url, &signature, 4096, None)?;
+        download(&format!("{origin}{signature_path}"), &signature, 4096, None)?;
         verify_manifest(&manifest_file, &signature)?;
     }
-    offer(manifest, tag, current)
+    let offer = offer(manifest, tag, current)?;
+    #[cfg(target_os = "linux")]
+    let offer = offer.map(|mut offer| {
+        offer.origin = origin.into();
+        offer
+    });
+    Ok(offer)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -338,8 +356,9 @@ fn verify_file(artifact: &Artifact, path: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn fetch_artifact(tag: &str, artifact: &Artifact, path: &Path, mut progress: impl FnMut(u8)) -> Result<(), String> {
-    download(&format!("{ORIGIN}/{tag}/{}", artifact.path), path, artifact.bytes, Some(&mut progress))?;
+fn fetch_artifact(offer: &Offer, artifact: &Artifact, path: &Path, mut progress: impl FnMut(u8)) -> Result<(), String> {
+    let url = format!("{}/assets/releases/{}/{}", offer.origin, offer.tag, artifact.path);
+    download(&url, path, artifact.bytes, Some(&mut progress))?;
     verify_file(artifact, path)
 }
 
@@ -386,10 +405,10 @@ pub fn install(offer: &Offer, mut progress: impl FnMut(Progress)) -> Result<(), 
     if !offer.runtime_changed && fs::hard_link(runtime_image_path(&runtime_root()), &image).is_ok() {
         verify_file(&offer.runtime, &image)?;
     } else {
-        fetch_artifact(&offer.tag, &offer.runtime, &image, |percent| progress(Progress::Runtime(percent)))?;
+        fetch_artifact(offer, &offer.runtime, &image, |percent| progress(Progress::Runtime(percent)))?;
     }
     progress(Progress::Launcher(0));
-    fetch_artifact(&offer.tag, &offer.launcher, &bundle, |percent| progress(Progress::Launcher(percent)))?;
+    fetch_artifact(offer, &offer.launcher, &bundle, |percent| progress(Progress::Launcher(percent)))?;
     progress(Progress::Verify);
     run(
         Command::new("/usr/lib/gizlet/launcher-release")
