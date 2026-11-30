@@ -14,7 +14,9 @@ use gizlet_launcher::ota;
 use gizlet_launcher::profiles::{self, Profile, Profiles};
 use gizlet_launcher::services::{self, Service};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 pub const TOAST_SECONDS: f32 = 2.8;
 /// How long Back is held to leave the button test.
@@ -154,6 +156,7 @@ pub enum ItemId {
     Hostname,
     CheckUpdate,
     InstallUpdate,
+    CancelUpdate,
     RestartUpdate,
     StoreMirror,
     StoreMirrorReset,
@@ -278,12 +281,15 @@ enum UpdateEvent {
     Checked(Result<Option<ota::Offer>, String>),
     Installing(ota::Progress),
     Staged(Result<String, String>),
+    Cancelled(ota::Offer),
 }
 
 struct Updates {
     installed: Option<ota::Installed>,
     work: Option<Receiver<UpdateEvent>>,
     state: UpdateState,
+    /// Set to stop the install's downloads.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Updates {
@@ -293,7 +299,7 @@ impl Updates {
         }
         let (send, work) = mpsc::channel();
         std::thread::spawn(move || { let _ = send.send(UpdateEvent::Installed(ota::installed())); });
-        Some(Self { installed: None, work: Some(work), state: UpdateState::Idle })
+        Some(Self { installed: None, work: Some(work), state: UpdateState::Idle, cancel: None })
     }
 
     fn check(&mut self) {
@@ -310,17 +316,38 @@ impl Updates {
         let UpdateState::Available(offer) = &self.state else { return };
         let offer = offer.clone();
         let (send, work) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
         self.state = UpdateState::Installing(ota::Progress::Runtime(0));
         self.work = Some(work);
+        self.cancel = Some(cancel.clone());
         std::thread::spawn(move || {
-            let result = ota::install(&offer, |phase| { let _ = send.send(UpdateEvent::Installing(phase)); });
-            let _ = send.send(UpdateEvent::Staged(result.map(|()| offer.tag)));
+            let result = ota::install(&offer, &cancel, |phase| { let _ = send.send(UpdateEvent::Installing(phase)); });
+            let _ = send.send(match result {
+                Err(message) if message == ota::CANCELLED => UpdateEvent::Cancelled(offer),
+                result => UpdateEvent::Staged(result.map(|()| offer.tag)),
+            });
         });
+    }
+
+    /// Whether the install is still downloading, so it can be cancelled.
+    fn downloading(&self) -> bool {
+        matches!(self.state, UpdateState::Installing(ota::Progress::Runtime(_) | ota::Progress::Launcher(_)))
+    }
+
+    fn cancel(&self) {
+        if let (true, Some(cancel)) = (self.downloading(), &self.cancel) {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn cancelling(&self) -> bool {
+        self.downloading() && self.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::Acquire))
     }
 
     fn has_spinner(&self) -> bool {
         self.work.is_some()
             && (self.installed.is_none()
+                || self.cancelling()
                 || matches!(self.state, UpdateState::Checking | UpdateState::Installing(ota::Progress::Verify)))
     }
 
@@ -332,6 +359,7 @@ impl Updates {
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.state = UpdateState::Failed(matches!(self.state, UpdateState::Installing(_)));
                 self.work = None;
+                self.cancel = None;
                 return true;
             }
         };
@@ -352,12 +380,14 @@ impl Updates {
                 }
                 UpdateState::Idle
             }
+            UpdateEvent::Cancelled(offer) => UpdateState::Available(offer),
             UpdateEvent::Checked(Err(message)) | UpdateEvent::Staged(Err(message)) => {
                 eprintln!("Gizlet OTA: {message}");
                 UpdateState::Failed(matches!(self.state, UpdateState::Installing(_)))
             }
         };
         self.work = None;
+        self.cancel = None;
         true
     }
 }
@@ -536,6 +566,9 @@ pub struct App {
     pub snapshot: Option<Snapshot>,
     system: System,
     updates: Option<Updates>,
+    /// The restart or power off chosen during an update's download, sent
+    /// once the download stops.
+    power_after_update: Option<PowerAction>,
     pub services: ServicesUi,
     pub store: Storefront,
     pub profiles: ProfilesUi,
@@ -585,6 +618,7 @@ impl App {
             release,
             system: System::start(prefix.clone()),
             updates: None,
+            power_after_update: None,
             services: ServicesUi::new(prefix.clone()),
             profiles: ProfilesUi::read(&prefix),
             store,
@@ -877,6 +911,10 @@ impl App {
                 self.revision += 1;
                 self.refocus(focused);
             }
+        }
+        if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
+            self.power_after_update = None;
+            self.system.send(Request::Power(action));
         }
         self.update_services();
         self.update_store();
@@ -1206,7 +1244,8 @@ impl App {
     }
 
     fn power_dialog(&mut self) {
-        if self.installing_update() {
+        let downloading = self.updates.as_ref().is_some_and(Updates::downloading);
+        if self.installing_update() && !downloading {
             self.toast(self.t(T::OtaWait));
             return;
         }
@@ -1221,10 +1260,22 @@ impl App {
                 buttons.push((self.t(label).into(), DialogAction::Power(*a)));
             }
         }
-        if self.can_quit {
+        if self.can_quit && !downloading {
             buttons.push((self.t(T::QuitLauncher).into(), DialogAction::Quit));
         }
-        self.dialog = Some(Dialog { title: self.t(T::PowerTitle).into(), buttons, focus: 0, opened: self.time });
+        let title = self.t(if downloading { T::OtaPowerCancels } else { T::PowerTitle });
+        self.dialog = Some(Dialog { title: title.into(), buttons, focus: 0, opened: self.time });
+    }
+
+    /// Cancels the update's download, then restarts or powers off.
+    fn power_after_download(&mut self, action: PowerAction) {
+        let Some(updates) = self.updates.as_ref().filter(|updates| updates.downloading()) else {
+            self.toast(self.t(T::OtaWait));
+            return;
+        };
+        updates.cancel();
+        self.power_after_update = Some(action);
+        self.toast(self.t(T::OtaCancelling));
     }
 
     fn home_input(&mut self, input: &Input) {
@@ -1816,6 +1867,9 @@ impl App {
                     opened: self.time,
                 });
             }
+            ItemId::CancelUpdate => {
+                if let Some(updates) = &self.updates { updates.cancel(); }
+            }
             ItemId::RestartUpdate => {
                 self.dialog = Some(Dialog {
                     title: self.t(T::OtaRestart).into(),
@@ -1925,6 +1979,9 @@ impl App {
                             self.toast(self.t(T::StoreWait));
                         }
                         DialogAction::Quit => return false,
+                        DialogAction::Power(p @ (PowerAction::Reboot | PowerAction::PowerOff)) if self.installing_update() => {
+                            self.power_after_download(p);
+                        }
                         DialogAction::Power(p) => self.system.send(Request::Power(p)),
                         DialogAction::WifiDisconnect => self.system.send(Request::WifiDisconnect),
                         DialogAction::WifiForget(ssid) => {
@@ -2397,6 +2454,10 @@ impl App {
             UpdateState::Installing(phase) => {
                 match phase {
                     ota::Progress::Runtime(percent) | ota::Progress::Launcher(percent) => {
+                        if updates.cancelling() {
+                            items.push(Item::new(ItemId::None, t(T::OtaCancelling), ItemValue::Busy));
+                            return;
+                        }
                         let label = if matches!(phase, ota::Progress::Runtime(_)) {
                             T::OtaPreparingRuntime
                         } else {
@@ -2407,6 +2468,7 @@ impl App {
                             fraction: f32::from(*percent) / 100.0,
                             warn: false,
                         }));
+                        items.push(Item::new(ItemId::CancelUpdate, t(T::OtaCancel), ItemValue::Button));
                     }
                     ota::Progress::Verify => {
                         items.push(Item::new(ItemId::None, t(T::OtaVerifying), ItemValue::Busy));
@@ -2562,7 +2624,7 @@ mod tests {
         let prefix = test_prefix("ota-spinner");
         let mut app = App::with_prefix(prefix.clone(), None);
         let (send, work) = mpsc::channel();
-        app.updates = Some(Updates { installed: None, work: Some(work), state: UpdateState::Idle });
+        app.updates = Some(Updates { installed: None, work: Some(work), state: UpdateState::Idle, cancel: None });
         assert!(!app.animating());
 
         app.push(Page::Settings);
@@ -2598,11 +2660,81 @@ mod tests {
         assert_eq!(version_rows(&app), vec![Item::info(app.t(T::Version), "v1.2.3")]);
 
         let (_send, work) = mpsc::channel();
-        app.updates = Some(Updates { installed: None, work: Some(work), state: UpdateState::Idle });
+        app.updates = Some(Updates { installed: None, work: Some(work), state: UpdateState::Idle, cancel: None });
         assert!(version_rows(&app).is_empty());
         app.updates.as_mut().unwrap().installed = Some(installed());
         assert_eq!(version_rows(&app), vec![Item::info(app.t(T::OtaLauncher), "v1.2.3")]);
         assert!(app.settings_items(Category::System).contains(&Item::info(app.t(T::OtaRuntime), "v1.2.2")));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    fn downloading_update(app: &mut App, phase: ota::Progress) -> (mpsc::Sender<UpdateEvent>, Arc<AtomicBool>) {
+        let (send, work) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
+        app.updates = Some(Updates {
+            installed: Some(installed()),
+            work: Some(work),
+            state: UpdateState::Installing(phase),
+            cancel: Some(cancel.clone()),
+        });
+        (send, cancel)
+    }
+
+    #[test]
+    fn ota_download_can_be_cancelled_from_settings() {
+        let prefix = test_prefix("ota-cancel");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (send, cancel) = downloading_update(&mut app, ota::Progress::Launcher(30));
+        let cancel_button = Item::new(ItemId::CancelUpdate, app.t(T::OtaCancel), ItemValue::Button);
+        assert!(app.settings_items(Category::System).contains(&cancel_button));
+
+        app.updates.as_ref().unwrap().cancel();
+        assert!(cancel.load(Ordering::Acquire));
+        let items = app.settings_items(Category::System);
+        assert!(!items.contains(&cancel_button));
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::OtaCancelling), ItemValue::Busy)));
+        assert!(app.updates.as_ref().unwrap().has_spinner());
+
+        send.send(UpdateEvent::Staged(Err(ota::CANCELLED.into()))).unwrap();
+        assert!(app.updates.as_mut().unwrap().poll());
+        assert!(!app.installing_update());
+        assert!(app.updates.as_ref().unwrap().cancel.is_none());
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn ota_verification_cannot_be_cancelled() {
+        let prefix = test_prefix("ota-verify");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (_send, cancel) = downloading_update(&mut app, ota::Progress::Verify);
+        assert!(!app.settings_items(Category::System).iter().any(|item| item.id == ItemId::CancelUpdate));
+        app.updates.as_ref().unwrap().cancel();
+        assert!(!cancel.load(Ordering::Acquire));
+        app.power_dialog();
+        assert!(app.dialog.is_none());
+        assert_eq!(app.toasts.last().map(|toast| toast.text.as_str()), Some(app.t(T::OtaWait)));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn power_off_during_ota_download_cancels_it_first() {
+        let prefix = test_prefix("ota-power-off");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (_send, cancel) = downloading_update(&mut app, ota::Progress::Runtime(40));
+        app.power_dialog();
+        let title = app.t(T::OtaPowerCancels);
+        let dialog = app.dialog.as_mut().expect("the power dialog opens during a download");
+        assert_eq!(dialog.title, title);
+        assert!(!dialog.buttons.iter().any(|button| button.1 == DialogAction::Quit));
+        dialog.buttons = vec![(String::new(), DialogAction::Power(PowerAction::PowerOff))];
+        dialog.focus = 0;
+
+        assert!(app.update(&Input { pressed: vec![Action::A], ..Input::default() }, 0.01));
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(app.power_after_update, Some(PowerAction::PowerOff));
+        assert!(app.update(&Input::default(), 0.01));
+        assert_eq!(app.power_after_update, Some(PowerAction::PowerOff), "waits for the download to stop");
         let _ = std::fs::remove_dir_all(prefix);
     }
 }

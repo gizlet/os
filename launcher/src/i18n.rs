@@ -166,6 +166,9 @@ strings! {
     OtaDownloadingLauncher => "正在下载启动器…", "Downloading Launcher…";
     OtaVerifying => "正在验证并暂存…", "Verifying and staging…";
     OtaWait => "请等待系统更新完成。", "Wait for the system update to finish.";
+    OtaCancel => "取消下载", "Cancel download";
+    OtaCancelling => "正在取消系统更新…", "Cancelling the system update…";
+    OtaPowerCancels => "重启或关机会取消正在下载的系统更新", "Restarting or powering off cancels the system update download";
     OtaStaged => "{} 已准备就绪", "{} ready to install";
     OtaRestart => "重启以完成更新", "Restart to finish the update";
     OtaRolledBack => "已回退更新 {}", "{} rolled back";

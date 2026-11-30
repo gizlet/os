@@ -5,11 +5,14 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const STORE: &str = "/data/device/ota";
 const SIGNERS: &str = "/usr/lib/gizlet/launcher/allowed_signers";
 const RUNTIME_LIMIT: u64 = 512 * 1024 * 1024;
 const LAUNCHER_LIMIT: u64 = 64 * 1024 * 1024;
+/// The error [`install`] returns when its download is cancelled.
+pub const CANCELLED: &str = "Update download cancelled";
 
 fn factory_version() -> Option<&'static str> {
     option_env!("GIZLET_RELEASE_VERSION").filter(|text| version(text).is_some())
@@ -232,7 +235,7 @@ fn download(
     url: &str,
     destination: &Path,
     max_bytes: u64,
-    progress: Option<&mut dyn FnMut(u8)>,
+    progress: Option<(&mut dyn FnMut(u8), &AtomicBool)>,
 ) -> Result<(), String> {
     let mut curl = Command::new("curl");
     curl.args(["-q", "-fsS", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
@@ -240,10 +243,15 @@ fn download(
         "--retry", "2", "--retry-all-errors", "--retry-max-time", "20",
         "--max-filesize", &max_bytes.to_string()]);
     curl.arg("--output").arg(destination).arg("--").arg(url);
-    let output = if let Some(progress) = progress {
+    let output = if let Some((progress, cancel)) = progress {
         let mut child = curl.stderr(std::process::Stdio::piped()).spawn().map_err(error)?;
         let mut last = 0;
         while child.try_wait().map_err(error)?.is_none() {
+            if cancel.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CANCELLED.into());
+            }
             let bytes = fs::metadata(destination).map_or(0, |metadata| metadata.len());
             let percent = (bytes.min(max_bytes) * 100 / max_bytes) as u8;
             if percent != last {
@@ -357,9 +365,15 @@ fn verify_file(artifact: &Artifact, path: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn fetch_artifact(offer: &Offer, artifact: &Artifact, path: &Path, mut progress: impl FnMut(u8)) -> Result<(), String> {
+fn fetch_artifact(
+    offer: &Offer,
+    artifact: &Artifact,
+    path: &Path,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u8),
+) -> Result<(), String> {
     let url = format!("{}/assets/releases/{}/{}", offer.origin, offer.tag, artifact.path);
-    download(&url, path, artifact.bytes, Some(&mut progress))?;
+    download(&url, path, artifact.bytes, Some((&mut progress, cancel)))?;
     verify_file(artifact, path)
 }
 
@@ -368,8 +382,10 @@ fn persist(path: &Path) -> Result<(), String> {
     run(Command::new("sync").arg("-f").arg(path), "Cannot save update to the card")
 }
 
+/// Downloads and stages the offer for the next boot. Setting `cancel` stops
+/// the downloads with [`CANCELLED`]; once verifying begins, it is ignored.
 #[cfg(target_os = "linux")]
-pub fn install(offer: &Offer, mut progress: impl FnMut(Progress)) -> Result<(), String> {
+pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Progress)) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::symlink;
 
@@ -406,10 +422,16 @@ pub fn install(offer: &Offer, mut progress: impl FnMut(Progress)) -> Result<(), 
     if !offer.runtime_changed && fs::hard_link(runtime_image_path(&runtime_root()), &image).is_ok() {
         verify_file(&offer.runtime, &image)?;
     } else {
-        fetch_artifact(offer, &offer.runtime, &image, |percent| progress(Progress::Runtime(percent)))?;
+        fetch_artifact(offer, &offer.runtime, &image, cancel, |percent| progress(Progress::Runtime(percent)))?;
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(CANCELLED.into());
     }
     progress(Progress::Launcher(0));
-    fetch_artifact(offer, &offer.launcher, &bundle, |percent| progress(Progress::Launcher(percent)))?;
+    fetch_artifact(offer, &offer.launcher, &bundle, cancel, |percent| progress(Progress::Launcher(percent)))?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(CANCELLED.into());
+    }
     progress(Progress::Verify);
     run(
         Command::new("/usr/lib/gizlet/launcher-release")
@@ -446,7 +468,7 @@ fn runtime_image_path(root: &Path) -> PathBuf {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn install(_: &Offer, _: impl FnMut(Progress)) -> Result<(), String> {
+pub fn install(_: &Offer, _: &AtomicBool, _: impl FnMut(Progress)) -> Result<(), String> {
     Err("OTA requires Gizlet OS".into())
 }
 
@@ -474,7 +496,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
         }
         [action, tag] if action == "install" => {
             let offer = check(&current)?.filter(|offer| &offer.tag == tag).ok_or("That release is no longer offered. Check for updates again.")?;
-            install(&offer, |phase| match phase {
+            install(&offer, &AtomicBool::new(false), |phase| match phase {
                 Progress::Runtime(0) => println!("Preparing Runtime"),
                 Progress::Launcher(0) => println!("Downloading Launcher"),
                 Progress::Verify => println!("Verifying and staging"),
