@@ -38,6 +38,8 @@ const TAB_H: f32 = 34.0;
 /// How long a list takes to slide in when L or R changes it.
 const TAB_SLIDE: f64 = 0.25;
 const HEADER_H: f32 = 300.0;
+/// How far each Down scrolls through a gizlet's description and controls.
+const ABOUT_STEP: f32 = 160.0;
 const EXPAND: f32 = 0.3;
 
 /// A rectangle: x, y, width, height.
@@ -779,8 +781,16 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let scroll_target = match view.focus {
         DetailFocus::Actions(_) => 0.0,
         DetailFocus::Shots(_) => 250.0,
-        // Far enough to show the end of the description and the controls.
-        DetailFocus::About => (if shots.is_empty() { 250.0f32 } else { 520.0 }).max(ui.detail_end - (p.h - BOTTOM_H - 16.0)),
+        // The About heading at the top, or as far as shows the end when it
+        // all fits; past that Down scrolls a step at a time to the end.
+        DetailFocus::About => {
+            let end = (ui.detail_end - (p.h - BOTTOM_H - 16.0)).max(0.0);
+            let start = (ui.about_top - (TOP_H + 10.0)).max(0.0);
+            let base = if shots.is_empty() { 250.0f32 } else { 520.0 };
+            let first = if end <= start { end.max(base.min(start)) } else { start };
+            view.about_steps.set(((end - first) / ABOUT_STEP).ceil().max(0.0) as usize);
+            (first + view.about_step as f32 * ABOUT_STEP).min(end.max(first))
+        }
     };
     ui.detail_y = approach(ui.detail_y, scroll_target, 12.0, dt);
     let sy = -ui.detail_y;
@@ -919,6 +929,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let full = p.w - MARGIN * 2.0;
     let half = if stacked { full } else { (full - 40.0) / 2.0 };
     p.text_mid(app.t(T::StoreAbout), MARGIN, y, 26.0, Weight::Display, about_c);
+    ui.about_top = y - 16.0 + ui.detail_y;
     let description = g.description_for(lang).unwrap_or("");
     let mut ty = y + 38.0;
     for line in p.wrap(description, half, 22.0, Weight::Regular).iter() {

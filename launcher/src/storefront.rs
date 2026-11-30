@@ -88,6 +88,11 @@ pub struct DetailView {
     pub focus: DetailFocus,
     /// The screenshot shown full screen.
     pub viewer: Option<usize>,
+    /// How far Down has scrolled through the description and controls while
+    /// they are focused, a step at a time.
+    pub about_step: usize,
+    /// The steps the page needs to show the end of them, as last drawn.
+    pub about_steps: std::cell::Cell<usize>,
 }
 
 impl DetailView {
@@ -634,7 +639,15 @@ impl Storefront {
     /// Opens a gizlet's page; `preview` is what a list showed of it.
     pub fn open(&mut self, repo: &str, preview: Option<Summary>) {
         self.resolving = None;
-        self.detail = Some(DetailView { repo: repo.to_string(), preview, data: Load::Loading, focus: DetailFocus::Actions(0), viewer: None });
+        self.detail = Some(DetailView {
+            repo: repo.to_string(),
+            preview,
+            data: Load::Loading,
+            focus: DetailFocus::Actions(0),
+            viewer: None,
+            about_step: 0,
+            about_steps: std::cell::Cell::new(0),
+        });
         self.want_detail_art();
         let repo = repo.to_string();
         self.spawn(move |store| {
@@ -715,6 +728,19 @@ impl Storefront {
     pub fn move_detail(&mut self, action: Action, offers: usize) {
         let Some(detail) = self.detail.as_mut() else { return };
         let shots = detail.data.ready().map_or(0, |d| d.device_screenshots.len());
+        // Within the description and controls, Up and Down scroll before leaving them.
+        match (detail.focus, action) {
+            (DetailFocus::About, Action::Down) => {
+                detail.about_step = (detail.about_step + 1).min(detail.about_steps.get());
+                return;
+            }
+            (DetailFocus::About, Action::Up) if detail.about_step > 0 => {
+                detail.about_step -= 1;
+                return;
+            }
+            _ => {}
+        }
+        detail.about_step = 0;
         detail.focus = match (detail.focus, action) {
             (DetailFocus::Actions(i), Action::Left) => DetailFocus::Actions(i.saturating_sub(1)),
             (DetailFocus::Actions(i), Action::Right) => DetailFocus::Actions((i + 1).min(offers.saturating_sub(1))),
@@ -910,6 +936,25 @@ mod tests {
         }
         assert!(s.art.values().all(|a| matches!(a, Art::Loading)));
         assert_eq!(s.art_queue, ["u/failed", "u/evicted"]);
+    }
+
+    #[test]
+    fn the_description_and_controls_scroll_a_step_at_a_time() {
+        let mut s = front();
+        s.open("owner/rocket", Some(card("owner/rocket")));
+        let view = |s: &Storefront| s.detail.as_ref().map(|d| (d.focus, d.about_step)).unwrap();
+        s.move_detail(Action::Down, 1);
+        assert_eq!(view(&s), (DetailFocus::About, 0));
+        s.detail.as_ref().unwrap().about_steps.set(2);
+        s.move_detail(Action::Down, 1);
+        s.move_detail(Action::Down, 1);
+        s.move_detail(Action::Down, 1);
+        assert_eq!(view(&s), (DetailFocus::About, 2), "Down scrolls to the end of the description and controls");
+        s.move_detail(Action::Up, 1);
+        assert_eq!(view(&s), (DetailFocus::About, 1), "Up scrolls back before leaving them");
+        s.move_detail(Action::Up, 1);
+        s.move_detail(Action::Up, 1);
+        assert_eq!(view(&s), (DetailFocus::Actions(0), 0));
     }
 
     #[test]
