@@ -2,8 +2,8 @@
 //! open, a search, what is being installed, and the art on its way. Every
 //! request runs on a worker thread through [`Store`]; [`Storefront::poll`]
 //! takes in what they finished. Nobody signs in. The lists and search show
-//! apps; a short link or GitHub address opens any gizlet, apps and services
-//! alike. Pages in `ui::store` only draw this.
+//! apps and services. A short link or GitHub address can also open an
+//! unlisted gizlet. Pages in `ui::store` only draw this.
 
 use crate::i18n::T;
 use crate::input::Action;

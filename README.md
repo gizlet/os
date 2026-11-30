@@ -20,7 +20,7 @@ Cards made before local profiles require a full image write. Back up any files y
 
 ### Launcher
 
-The bottom row opens **Apps**, **Services**, **Button Test**, **Settings**, and **Power**. **Store** browses, searches, installs and updates apps from gizlet.io without an account. Use X in the Apps or Services grid to add or remove a shortcut on Home.
+The bottom row opens **Apps**, **Services**, **Button Test**, **Settings**, and **Power**. **Store** browses, searches, installs and updates apps and services from gizlet.io without an account. Use X in the Apps or Services grid to add or remove a shortcut on Home.
 
 <p align="center">
   <img src="docs/screenshots/launcher-home.png" width="48%" alt="Gizlet Launcher home with three starred apps above the bottom icon row">&nbsp;

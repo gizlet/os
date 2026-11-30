@@ -2,9 +2,8 @@
 //! installing, updating and removing gizlets from it. Shared by the launcher's
 //! Store page and `gizlet store`.
 //!
-//! Its lists and search show apps only. Installing by a GitHub repository or a
-//! short link id (`gizlet.io/<id>`) is a way of installing of its own, for
-//! apps and services alike: whatever kind the link leads to is installed.
+//! Its lists and search show apps and services. A GitHub repository or a short
+//! link id (`gizlet.io/<id>`) also opens gizlets that do not appear in the lists.
 //!
 //! Nobody signs in: every request is to the public API. Requests and
 //! downloads go through `curl`, like system updates. A package is downloaded
@@ -419,7 +418,7 @@ impl Store {
     }
 
     fn query(target: &str) -> String {
-        format!("kind=app&target={}&tier={}", encode(target), encode(&apps::device_tier()))
+        format!("target={}&tier={}", encode(target), encode(&apps::device_tier()))
     }
 
     /// The home lists, saved for when the device is offline: of every target
@@ -448,7 +447,7 @@ impl Store {
         serde_json::from_slice(&fs::read(self.featured_path()).ok()?).ok()
     }
 
-    /// Listed apps this device can install that match `q`.
+    /// Listed apps and services this device can install that match `q`.
     pub fn search(&self, q: &str) -> Result<Vec<Summary>, Error> {
         #[derive(Deserialize)]
         struct Page {
