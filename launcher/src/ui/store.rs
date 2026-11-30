@@ -1,6 +1,6 @@
-//! The Store: its home (a hero card, updates and shelves), a gizlet's page,
-//! search results, and what is installing. Art fades in over the gizlet's own
-//! colour; a card opens into its page.
+//! The Store: its home (a hero card, then updates and lists as grids), a
+//! gizlet's page, search results, and what is installing. Art fades in over
+//! the gizlet's own colour; a card opens into its page.
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use super::home::{focus_color, focus_ring};
@@ -17,12 +17,17 @@ use gizlet_launcher::store::{Error, Summary};
 use raylib_sys::Color;
 
 const WHITE: Color = rgb(0xffffff);
-const SHELF_TILE: f32 = 124.0;
-const TILE_GAP: f32 = 26.0;
+const GRID_TILE: f32 = 124.0;
+/// The most a grid's columns spread apart on a wide screen.
+const GRID_STEP_MAX: f32 = 200.0;
+/// A grid cell: its tile, and a name and a line under it.
+const CELL_H: f32 = GRID_TILE + 58.0;
+/// From one grid row to the next.
+const GRID_ROW: f32 = CELL_H + 22.0;
 /// The lists' names above the list shown.
 const TAB_H: f32 = 34.0;
-/// A list: its names, a gap, the tiles, and a name and a line under each.
-const LIST_H: f32 = TAB_H + 14.0 + SHELF_TILE + 58.0;
+/// What shows of a list under the hero card at first: its names, a gap and the grid's first row.
+const LIST_H: f32 = TAB_H + 14.0 + CELL_H;
 /// How long a list takes to slide in when L or R changes it.
 const TAB_SLIDE: f64 = 0.25;
 const HEADER_H: f32 = 300.0;
@@ -149,22 +154,44 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         return;
     }
 
-    // Everything fits, nothing scrolls: the hero card, and under it the list L and R choose.
+    // The hero card, and under it the list L and R choose as a grid. The page
+    // scrolls no further than keeps the focused row in view, and the lists'
+    // names stay under the title once they reach it.
     let (top, bottom) = (TOP_H + 10.0, p.h - BOTTOM_H - 12.0);
     let lists = store.lists();
     let pop = ui.tile_pop.update((30 + store.row as u8, store.cols[store.row]), dt);
+    let hero_h = if lists.is_empty() { (bottom - top).min(380.0) } else { bottom - top - LIST_H - 20.0 };
+    let names_y = if lists.start > 0 { bottom - LIST_H } else { top };
+    let grid_y = names_y + TAB_H + 14.0;
+    let rows = if lists.is_empty() { 0 } else { store.rows[store.tab].slots().div_ceil(GRID_COLUMNS) };
+    let max_scroll = (grid_y + rows.saturating_sub(1) as f32 * GRID_ROW + CELL_H - bottom).max(0.0);
+    let target = if lists.contains(&store.row) {
+        let row_top = grid_y + (store.cols[store.row] / GRID_COLUMNS) as f32 * GRID_ROW;
+        ui.store_y.0.max(row_top + CELL_H - bottom).min(row_top - (TOP_H + TAB_H + 14.0))
+    } else {
+        0.0
+    };
+    ui.store_y.0 = target.clamp(0.0, max_scroll);
+    ui.store_y.1 = approach(ui.store_y.1, ui.store_y.0, 18.0, dt);
+    let scroll = ui.store_y.1;
+    let line = p.h - BOTTOM_H;
     if lists.start > 0 {
-        let h = if lists.is_empty() { (bottom - top).min(380.0) } else { bottom - top - LIST_H - 20.0 };
-        hero(ui, p, app, &store.rows[0].cards, store.cols[0], top, h, store.row == 0, pop);
+        p.clip(0.0, TOP_H - 6.0, p.w, line - TOP_H + 6.0);
+        hero(ui, p, app, &store.rows[0].cards, store.cols[0], top - scroll, hero_h, store.row == 0, pop);
+        p.unclip();
     }
     if !lists.is_empty() {
-        let y = if lists.start > 0 { bottom - LIST_H } else { top };
+        let y = (names_y - scroll).max(TOP_H);
         let on = store.row == store.tab;
-        tabs(p, app, y, on);
         if ui.store_tab.0 != store.tab {
             ui.store_tab = (store.tab, app.time);
         }
-        shelf(ui, p, app, store.tab, y + TAB_H + 14.0, on, pop);
+        let shown = (y + TAB_H, line);
+        p.clip(0.0, shown.0, p.w, shown.1 - shown.0);
+        grid(ui, p, app, store.tab, grid_y - scroll, on, pop, shown);
+        p.unclip();
+        tabs(p, app, y, on);
+        scroll_bar(p, top, bottom, scroll, max_scroll);
     }
     hints.push(("A", app.t(if store.update_all_focused() { T::StoreUpdateAll } else { T::Open })));
     chrome::hints(p, app, &hints);
@@ -338,22 +365,25 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool) {
     }
 }
 
-/// The list shown: its icons in one row, made smaller to fit across, sliding
-/// in from the side L or R came from.
+/// The list shown as a grid of icons with a name and a line under each,
+/// sliding in from the side L or R came from. Only rows within `shown`, the
+/// top and bottom of what shows, are drawn.
 #[allow(clippy::too_many_arguments)]
-fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, r: usize, ty: f32, focused: bool, pop: f32) {
+fn grid(ui: &mut Ui, p: &mut Painter, app: &App, r: usize, top: f32, focused: bool, pop: f32, shown: (f32, f32)) {
     let pal = p.pal;
     let row = &app.store.rows[r];
     let updates = row.kind == RowKind::Updates;
-    let slots = row.slots();
-    let view_w = p.w - MARGIN * 2.0;
-    let size = SHELF_TILE.min((view_w + TILE_GAP) / slots.max(1) as f32 - TILE_GAP);
-    let step = size + TILE_GAP;
+    let size = GRID_TILE;
+    let step = ((p.w - MARGIN * 2.0 - size) / (GRID_COLUMNS - 1) as f32).min(GRID_STEP_MAX);
     let col = app.store.cols[r];
     let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
     let x0 = MARGIN + slide * 40.0;
-    for slot in 0..slots {
-        let x = x0 + slot as f32 * step;
+    for slot in 0..row.slots() {
+        let x = x0 + (slot % GRID_COLUMNS) as f32 * step;
+        let ty = top + (slot / GRID_COLUMNS) as f32 * GRID_ROW;
+        if ty + CELL_H < shown.0 || ty - 20.0 > shown.1 {
+            continue;
+        }
         let on = focused && slot == col;
         let label_c = if on { pal.text } else { pal.dim };
         let shape = Tile { x, y: ty, size };
@@ -400,6 +430,19 @@ fn localized_title(app: &App, row: &crate::storefront::Row) -> String {
     let lang = app.lang_code();
     let base = lang.split('-').next().unwrap_or(lang);
     row.titles.iter().find(|(k, _)| k.split('-').next() == Some(base)).map_or_else(|| row.title.clone(), |(_, v)| v.clone())
+}
+
+/// A thin bar at the right edge, while the page is longer than the screen,
+/// showing how far down it is scrolled.
+fn scroll_bar(p: &mut Painter, top: f32, bottom: f32, scroll: f32, max: f32) {
+    if max <= 0.0 {
+        return;
+    }
+    let pal = p.pal;
+    let (x, w, h) = (p.w - MARGIN / 2.0 - 2.0, 4.0, bottom - top);
+    let thumb = (h * h / (h + max)).max(40.0);
+    p.rect(x, top, w, h, w / 2.0, alpha(pal.dim, 0.15));
+    p.rect(x, top + (h - thumb) * (scroll / max).clamp(0.0, 1.0), w, thumb, w / 2.0, alpha(pal.dim, 0.6));
 }
 
 fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: f32, opacity: f32, dt: f32) -> f32 {

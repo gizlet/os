@@ -5,6 +5,7 @@
 //! apps and services. A short link or GitHub address can also open an
 //! unlisted gizlet. Pages in `ui::store` only draw this.
 
+use crate::app::{grid_step, GRID_COLUMNS};
 use crate::i18n::T;
 use crate::input::Action;
 use crate::settings::Language;
@@ -38,16 +39,13 @@ impl<T> Load<T> {
     }
 }
 
-/// The most cards one list shows: as many as fit across the screen.
-pub const SHELF_SLOTS: usize = 7;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
     /// The large cards at the top: covers, names and descriptions.
     Hero,
     /// Installed gizlets with an update, after an "Update all" button.
     Updates,
-    /// A list from gizlet.io, as icons.
+    /// A list from gizlet.io, as a grid of icons.
     Shelf,
 }
 
@@ -506,14 +504,13 @@ impl Storefront {
                 self.rows.push(Row { kind: RowKind::Hero, title: String::new(), titles: BTreeMap::new(), cards: featured.hero.clone() });
             }
         }
-        // As many as one row holds; "Update all" covers updates past them, search the rest.
-        let updates: Vec<Summary> = self.updates.iter().filter(|u| u.has_update()).take(SHELF_SLOTS - 1).map(update_card).collect();
+        let updates: Vec<Summary> = self.updates.iter().filter(|u| u.has_update()).map(update_card).collect();
         if !updates.is_empty() {
             self.rows.push(Row { kind: RowKind::Updates, title: String::new(), titles: BTreeMap::new(), cards: updates });
         }
         if let Some(featured) = self.home.ready() {
             for section in featured.sections.iter().filter(|s| !s.gizlets.is_empty()) {
-                self.rows.push(Row { kind: RowKind::Shelf, title: section.title.clone(), titles: section.titles.clone(), cards: section.gizlets.iter().take(SHELF_SLOTS).cloned().collect() });
+                self.rows.push(Row { kind: RowKind::Shelf, title: section.title.clone(), titles: section.titles.clone(), cards: section.gizlets.clone() });
             }
         }
         self.cols = vec![0; self.rows.len()];
@@ -574,19 +571,22 @@ impl Storefront {
         first..self.rows.len().max(first)
     }
 
-    /// The home page fits the screen: the hero card above, one list below it.
-    /// Up and Down move between them, L and R change the list.
+    /// The home page scrolls: the hero card above, one list below it as a
+    /// grid. Up and Down move through the grid's rows, Up from its first to
+    /// the hero card; L and R change the list.
     pub fn move_home(&mut self, action: Action) {
         if self.rows.is_empty() {
             return;
         }
         let lists = self.lists();
+        let in_list = lists.contains(&self.row);
         let slots = self.rows[self.row].slots();
         let col = &mut self.cols[self.row];
         match action {
+            Action::Up if in_list && *col < GRID_COLUMNS && lists.start > 0 => self.row = 0,
+            Action::Left | Action::Right | Action::Up | Action::Down if in_list => *col = grid_step(*col, slots, action),
             Action::Left => *col = col.saturating_sub(1),
             Action::Right => *col = (*col + 1).min(slots.saturating_sub(1)),
-            Action::Up if lists.start > 0 => self.row = 0,
             Action::Down if !lists.is_empty() => self.row = self.tab,
             Action::L | Action::R if !lists.is_empty() => {
                 self.tab = if action == Action::L { self.tab.saturating_sub(1).max(lists.start) } else { (self.tab + 1).min(lists.end - 1) };
@@ -850,6 +850,35 @@ mod tests {
         s.move_home(Action::R);
         s.move_home(Action::R);
         assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (2, "b"));
+    }
+
+    #[test]
+    fn a_list_shows_every_gizlet_in_a_grid_under_the_hero_card() {
+        let mut s = front();
+        let count = GRID_COLUMNS * 2 + 2;
+        let gizlets: Vec<_> = (0..count).map(|i| serde_json::json!({ "repo": format!("g{i}"), "id": format!("dev.g{i}"), "name": format!("G{i}") })).collect();
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
+            "hero": [{ "repo": "h", "id": "dev.h", "name": "H" }],
+            "sections": [{ "id": "all", "title": "All", "gizlets": gizlets }],
+        })).unwrap());
+        s.rebuild();
+        assert_eq!(s.rows[1].slots(), count, "a list is not cut to one row");
+        let focused = |s: &Storefront| s.focused().unwrap().repo.clone();
+        s.move_home(Action::Down);
+        s.move_home(Action::Right);
+        s.move_home(Action::Down);
+        assert_eq!(focused(&s), format!("g{}", 1 + GRID_COLUMNS));
+        s.move_home(Action::Down);
+        assert_eq!(focused(&s), format!("g{}", count - 1), "Down to a shorter last row stops at its end");
+        s.move_home(Action::Down);
+        s.move_home(Action::Right);
+        assert_eq!(focused(&s), format!("g{}", count - 1));
+        s.move_home(Action::Up);
+        s.move_home(Action::Up);
+        s.move_home(Action::Up);
+        assert_eq!(focused(&s), "h", "Up from the first row goes to the hero card");
+        s.move_home(Action::Down);
+        assert_eq!(focused(&s), format!("g{}", count - 1 - 2 * GRID_COLUMNS));
     }
 
     #[test]
