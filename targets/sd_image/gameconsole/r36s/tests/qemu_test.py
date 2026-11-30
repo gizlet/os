@@ -463,7 +463,8 @@ Bun.serve({
     appendFileSync(`${root}/requests.log`, `${req.method} ${host}${path} range=${req.headers.get("range") ?? "-"}\n`);
     const version = await state("version");
     if (path === "/healthz") return new Response("ready");
-    if (host === "sites.gizlet.io" && path.startsWith("/assets/pkg/")) {
+    if (host !== "gizlet.io") return new Response("Not found", { status: 404 });
+    if (path.startsWith("/assets/pkg/")) {
       const file = Bun.file(`${root}${path.slice("/assets".length)}`);
       if (!(await file.exists())) return new Response("Not found", { status: 404 });
       const range = /^bytes=(\d+)-$/.exec(req.headers.get("range") ?? "");
@@ -499,7 +500,6 @@ Bun.serve({
       }
       return new Response(file);
     }
-    if (host !== "sites.gizlet.io") return new Response("Not found", { status: 404 });
     const device = url.searchParams.get("target") === TARGET && url.searchParams.get("tier") === "lite";
     const asked = url.searchParams.get("target");
     if (path === "/api/v1/featured" || path === "/api/v1/gizlets") {
@@ -614,8 +614,8 @@ def check_store(console):
     repository at the old path, concurrent installs, an update whose download is cut and resumed,
     uninstalling, and no network."""
     console.command("mkdir -p /tmp/store/pkg /tmp/store/bin && cd /tmp/store && "
-                    "openssl req -x509 -newkey ed25519 -nodes -days 1 -subj /CN=sites.gizlet.io "
-                    "-addext subjectAltName=DNS:sites.gizlet.io -keyout tls.key -out tls.crt 2>/dev/null")
+                    "openssl req -x509 -newkey ed25519 -nodes -days 1 -subj /CN=gizlet.io "
+                    "-addext subjectAltName=DNS:gizlet.io -keyout tls.key -out tls.crt 2>/dev/null")
     send(console, STORE_SERVER.encode(), "/tmp/store/serve.js")
     send(console, store_app(STORE_APP, "1.0.0"), "/tmp/store/pkg/store-1.0.0.gzl")
     send(console, store_app(STORE_APP, "1.1.0"), "/tmp/store/pkg/store-1.1.0.gzl")
@@ -634,12 +634,12 @@ def check_store(console):
                   b"\"name\":\"sites.gizlet.io.\",\"data\":\"cn: mirror.test\"}]}'; exit;;\n"
                   b"    esac\n"
                   b"done\n"
-                  b"exec /usr/bin/curl --connect-to sites.gizlet.io:443:127.0.0.1:8445 "
+                  b"exec /usr/bin/curl --connect-to gizlet.io:443:127.0.0.1:8445 "
                   b"--noproxy '*' \"$@\"\n", "/tmp/store/bin/curl")
     send(console, b"#!/bin/sh\nPATH=/tmp/store/bin:$PATH CURL_CA_BUNDLE=/tmp/store/tls.crt exec gizlet \"$@\"\n", "/tmp/store/gz")
     console.command("chmod 755 /tmp/store/bin/curl /tmp/store/gz && echo 1.0.0 > version && : > fault && "
                     "(bun serve.js </dev/null >/tmp/store/server.log 2>&1 &)")
-    console.enter("timeout 15 sh -c 'until /tmp/store/bin/curl --cacert tls.crt -qfsS https://sites.gizlet.io/healthz; do sleep 1; done' "
+    console.enter("timeout 15 sh -c 'until /tmp/store/bin/curl --cacert tls.crt -qfsS https://gizlet.io/healthz; do sleep 1; done' "
                   "&& echo; echo store-https-ready")
     console.expect(b"ready\r\nstore-https-ready\r\n")
     console.expect(PROMPT)
@@ -706,8 +706,8 @@ def check_store(console):
     console.enter("./gz store upgrade")
     console.expect(b"updated dev.gizlet.test-store 1.0.0 -> 1.1.0\r\n")
     console.expect(PROMPT)
-    console.enter("grep -c 'GET sites.gizlet.io/assets/pkg/store-1.1.0.gzl range=-' requests.log; "
-                  "grep -c 'GET sites.gizlet.io/assets/pkg/store-1.1.0.gzl range=bytes=[1-9]' requests.log; "
+    console.enter("grep -c 'GET gizlet.io/assets/pkg/store-1.1.0.gzl range=-' requests.log; "
+                  "grep -c 'GET gizlet.io/assets/pkg/store-1.1.0.gzl range=bytes=[1-9]' requests.log; "
                   "gizlet run dev.gizlet.test-store; ls /data/device/store/downloads | wc -l")
     console.expect(b"\r\n1\r\n1\r\nstore-app 1.1.0\r\n0\r\n")
     console.expect(PROMPT)

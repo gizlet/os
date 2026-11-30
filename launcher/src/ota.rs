@@ -311,7 +311,7 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<Option<Of
         runtime_changed,
         launcher_changed,
         #[cfg(target_os = "linux")]
-        origin: sites::DEFAULT.into(),
+        origin: sites::CANONICAL.into(),
         runtime: ota.runtime,
         launcher: ota.launcher,
     }))

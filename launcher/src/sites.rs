@@ -13,9 +13,9 @@ use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub(crate) const DEFAULT: &str = "https://sites.gizlet.io";
 pub(crate) const CANONICAL: &str = "https://gizlet.io";
-const HOST: &str = "sites.gizlet.io";
+const DEFAULT_HOST: &str = "gizlet.io";
+const TXT_HOST: &str = "sites.gizlet.io";
 const IPIP: &str = "https://myip.ipip.net/json";
 const MYIP: &str = "https://api.myip.la/en?json";
 /// How soon an incomplete lookup is tried again on the same network.
@@ -42,7 +42,7 @@ pub struct Selection {
 
 impl Selection {
     pub fn host(&self) -> &str {
-        self.mirror.as_deref().unwrap_or(HOST)
+        self.mirror.as_deref().unwrap_or(DEFAULT_HOST)
     }
 
     /// Was looked up on the network `network` identifies.
@@ -56,10 +56,7 @@ impl Selection {
     }
 
     pub(crate) fn origin(&self) -> String {
-        match &self.mirror {
-            Some(host) => format!("https://{host}"),
-            None => DEFAULT.into(),
-        }
+        format!("https://{}", self.host())
     }
 }
 
@@ -288,7 +285,7 @@ impl DnsResponse {
     /// or None when the table is missing, malformed or ambiguous.
     fn mirror(&self, country: &str) -> Option<Option<String>> {
         let mut records = self.answers.iter().filter(|answer| {
-            answer.kind == 16 && answer.name.trim_end_matches('.').eq_ignore_ascii_case(HOST)
+            answer.kind == 16 && answer.name.trim_end_matches('.').eq_ignore_ascii_case(TXT_HOST)
         });
         let record = &records.next()?.data;
         if records.next().is_some() {
@@ -353,8 +350,8 @@ mod tests {
         });
         assert_eq!(selection.ip, "2001:db8::42".parse().ok());
         assert_eq!(selection.country.as_deref(), Some("Japan (JP)"));
-        assert_eq!(selection.host(), HOST);
-        assert_eq!(selection.origin(), DEFAULT);
+        assert_eq!(selection.host(), "gizlet.io");
+        assert_eq!(selection.origin(), "https://gizlet.io");
         assert!(selection.holds_on(1), "a complete answer holds while the network stays");
         assert!(!selection.holds_on(2), "another network needs another lookup");
         let mut aged = selection.clone();
@@ -377,7 +374,8 @@ mod tests {
         let selection = select(address.address(), 1, |_| panic!("no country to look up"));
         assert_eq!(selection.ip, "203.0.113.42".parse().ok());
         assert_eq!(selection.country, None);
-        assert_eq!(selection.origin(), DEFAULT);
+        assert_eq!(selection.host(), "gizlet.io");
+        assert_eq!(selection.origin(), "https://gizlet.io");
         assert!(!selection.complete, "found again after RETRY");
     }
 
@@ -385,7 +383,8 @@ mod tests {
     fn looks_up_again_when_the_mirror_table_was_unreadable() {
         let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()), country_name: None };
         let mut selection = select(address, 7, |_| None);
-        assert_eq!(selection.origin(), DEFAULT);
+        assert_eq!(selection.host(), "gizlet.io");
+        assert_eq!(selection.origin(), "https://gizlet.io");
         assert!(selection.holds_on(7));
         selection.checked -= RETRY;
         assert!(!selection.holds_on(7));
@@ -465,7 +464,7 @@ mod tests {
             answers: vec![Answer { name: "other.example".into(), kind: 16, data: "cn: other.example".into() }],
         };
         assert_eq!(response.mirror("CN"), None, "no table: looked up again");
-        response.answers[0].name = HOST.into();
+        response.answers[0].name = TXT_HOST.into();
         response.answers[0].data = "cn: user@mirror.example".into();
         assert_eq!(response.mirror("CN"), None);
         response.answers[0].data = "cn: mirror.example, CN: other.example".into();
