@@ -1257,6 +1257,10 @@ impl App {
         let mut buttons: Vec<(String, DialogAction)> = Vec::new();
         if let Some(s) = &self.snapshot {
             for a in &s.power {
+                // gizlet-power does not suspend while the update holds its lock.
+                if downloading && *a == PowerAction::Sleep {
+                    continue;
+                }
                 let label = match a {
                     PowerAction::Sleep => T::Sleep,
                     PowerAction::Reboot => T::Reboot,
@@ -2727,11 +2731,14 @@ mod tests {
         let prefix = test_prefix("ota-power-off");
         let mut app = App::with_prefix(prefix.clone(), None);
         let (send, cancel) = downloading_update(&mut app, ota::Progress::Runtime(40));
+        app.snapshot.as_mut().unwrap().power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
         app.power_dialog();
         let title = app.t(T::OtaPowerCancels);
         let dialog = app.dialog.as_mut().expect("the power dialog opens during a download");
         assert_eq!(dialog.title, title);
         assert!(!dialog.buttons.iter().any(|button| button.1 == DialogAction::Quit));
+        let actions: Vec<_> = dialog.buttons.iter().map(|button| button.1.clone()).collect();
+        assert_eq!(actions, [DialogAction::Power(PowerAction::Reboot), DialogAction::Power(PowerAction::PowerOff)]);
         dialog.buttons = vec![(String::new(), DialogAction::Power(PowerAction::PowerOff))];
         dialog.focus = 0;
 
