@@ -7,7 +7,7 @@ to start it at boot for the current profile.
 
 ## Settings on the handheld
 
-On Gizlet OS 0.4.28 or newer, open **Services → Gizlet AI → Open settings**.
+On Gizlet OS 0.4.30 or newer, open **Services → Gizlet AI → Open settings**.
 The package's settings program (`bin/gizlet-ai-settings`) takes the screen:
 
 | Row | Does |
@@ -19,7 +19,7 @@ The package's settings program (`bin/gizlet-ai-settings`) takes the screen:
 The program is the same Rust and raylib program as Tailscale's settings
 (`settings/`), with this service's title. It runs `gizlet-ai settings show`,
 `set ID VALUE` and `press ID`, which read and write `openai.json` in the
-profile's state folder ([settings.go](settings.go)). Gizlet OS 0.4.28 and newer
+profile's state folder ([settings.go](settings.go)). Gizlet OS 0.4.30 and newer
 install only services that provide such a program; Gizlet AI 0.1.0 does not.
 
 ## Pair a phone over SSH
