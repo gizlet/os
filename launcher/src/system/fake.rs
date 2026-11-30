@@ -9,9 +9,9 @@ pub const TF2_STORAGE: Storage = Storage { total: 119 << 30, used: 112 << 30, av
 
 /// A USB Ethernet adapter, and Wi-Fi while it is connected.
 pub fn network(wifi: &Result<WifiState, Missing>) -> Vec<Link> {
-    let mut links = vec![Link { name: "eth0".into(), kind: LinkKind::Ethernet, addresses: vec!["10.0.8.23".parse().unwrap()] }];
+    let mut links = vec![Link { name: "eth0".into(), kind: LinkKind::Ethernet, addresses: vec!["10.0.8.23".parse().unwrap()], connection: 1 }];
     if matches!(wifi, Ok(w) if w.on && w.link.ssid.is_some()) {
-        links.push(Link { name: "wlan0".into(), kind: LinkKind::Wifi, addresses: vec!["192.168.31.42".parse().unwrap()] });
+        links.push(Link { name: "wlan0".into(), kind: LinkKind::Wifi, addresses: vec!["192.168.31.42".parse().unwrap()], connection: 1 });
     }
     links
 }

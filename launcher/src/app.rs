@@ -2862,7 +2862,7 @@ mod tests {
         assert_eq!(items, [Item::notice(app.t(T::NetworkOffline), app.t(T::NetworkOfflineBody))]);
 
         let link = |name: &str, kind, address: &str| crate::system::Link {
-            name: name.into(), kind, addresses: vec![address.parse().unwrap()],
+            name: name.into(), kind, addresses: vec![address.parse().unwrap()], connection: 1,
         };
         app.snapshot.as_mut().unwrap().network = vec![
             link("eth0", LinkKind::Ethernet, "10.0.0.2"),

@@ -14,12 +14,15 @@ pub enum Kind {
     Other,
 }
 
-/// An interface that is up and has an address other hosts can reach.
+/// An interface with a carrier and an address other hosts can reach.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Link {
     pub name: String,
     pub kind: Kind,
     pub addresses: Vec<IpAddr>,
+    /// Changes each time the link reconnects (Linux's `carrier_changes`), so
+    /// another network that hands out the same address is still told apart.
+    pub connection: u64,
 }
 
 impl Link {
@@ -55,7 +58,9 @@ pub fn links() -> Vec<Link> {
         let entry = unsafe { &*current };
         current = entry.ifa_next;
         let flags = entry.ifa_flags;
-        if flags & libc::IFF_UP as u32 == 0 || flags & libc::IFF_LOOPBACK as u32 != 0 || entry.ifa_addr.is_null() {
+        // RUNNING as well as UP: an unplugged cable or a lost Wi-Fi link can keep the address.
+        let connected = flags & libc::IFF_UP as u32 != 0 && flags & libc::IFF_RUNNING as u32 != 0;
+        if !connected || flags & libc::IFF_LOOPBACK as u32 != 0 || entry.ifa_addr.is_null() {
             continue;
         }
         let Some(address) = (unsafe { socket_address(entry.ifa_addr) }).filter(routable) else { continue };
@@ -64,7 +69,8 @@ pub fn links() -> Vec<Link> {
             Some(link) => link.addresses.push(address),
             None => {
                 let Some(kind) = kind(&name, flags & libc::IFF_POINTOPOINT as u32 != 0) else { continue };
-                links.push(Link { name, kind, addresses: vec![address] });
+                let connection = connection(&name);
+                links.push(Link { name, kind, addresses: vec![address], connection });
             }
         }
     }
@@ -103,6 +109,17 @@ fn routable(address: &IpAddr) -> bool {
             !address.is_loopback() && !address.is_unspecified() && address.segments()[0] & 0xffc0 != 0xfe80
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn connection(name: &str) -> u64 {
+    std::fs::read_to_string(std::path::Path::new("/sys/class/net").join(name).join("carrier_changes"))
+        .ok().and_then(|count| count.trim().parse().ok()).unwrap_or(0)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn connection(_name: &str) -> u64 {
+    0
 }
 
 /// What carries an interface, or None for a virtual one the device does not
@@ -145,7 +162,7 @@ mod tests {
     use super::*;
 
     fn link(name: &str, kind: Kind, address: &str) -> Link {
-        Link { name: name.into(), kind, addresses: vec![address.parse().unwrap()] }
+        Link { name: name.into(), kind, addresses: vec![address.parse().unwrap()], connection: 1 }
     }
 
     #[test]
@@ -154,7 +171,8 @@ mod tests {
         let same = key(std::slice::from_ref(&wifi));
         assert_eq!(key(std::slice::from_ref(&wifi)), same);
         assert_ne!(key(&[link("wlan0", Kind::Wifi, "10.0.0.8")]), same, "another network");
-        assert_ne!(key(&[wifi, link("eth0", Kind::Ethernet, "10.1.0.2")]), same, "a cable plugged in");
+        assert_ne!(key(&[wifi.clone(), link("eth0", Kind::Ethernet, "10.1.0.2")]), same, "a cable plugged in");
+        assert_ne!(key(&[Link { connection: 2, ..wifi }]), same, "another network with the same address");
         assert_ne!(key(&[]), same, "offline");
     }
 
@@ -164,6 +182,7 @@ mod tests {
             name: "eth0".into(),
             kind: Kind::Ethernet,
             addresses: vec!["2001:db8::2".parse().unwrap(), "192.0.2.4".parse().unwrap()],
+            connection: 0,
         };
         assert_eq!(link.address(), "192.0.2.4".parse().ok());
         assert!(!routable(&"169.254.3.1".parse().unwrap()));
