@@ -79,6 +79,21 @@ fn discover_mirror(country: &str) -> Option<String> {
     response.mirror(country)
 }
 
+pub fn public_time_zone() -> Option<String> {
+    #[derive(Deserialize)]
+    struct Address {
+        location: Location,
+    }
+
+    #[derive(Deserialize)]
+    struct Location {
+        timezone: String,
+    }
+
+    let address: Address = request("https://ip.guide/", "application/json")?;
+    Some(address.location.timezone)
+}
+
 fn request<T: serde::de::DeserializeOwned>(url: &str, accept: &str) -> Option<T> {
     let response = Command::new("curl")
         .args(["-q", "-fsS", "--proto", "=https", "--connect-timeout", "2",

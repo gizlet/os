@@ -11,7 +11,7 @@ pub fn devices() -> Devices {
         volume: Ok(Box::new(FakeLevel(0.45))),
         wifi: Ok(Box::new(FakeWifi { on: true, connected: Some("Gizlet Lab".into()), known: vec!["Gizlet Lab".into()] })),
         ssh: Ok(Box::new(FakeSsh { on: false, password: None })),
-        clock: Ok(Box::new(FakeClock { zone: "Asia/Shanghai".into() })),
+        clock: Ok(Box::new(FakeClock { zone: "Asia/Shanghai".into(), automatic: false })),
         host: Some(Box::new(FakeHost { name: None })),
         power: Some(Box::new(FakePower)),
         simulated: true,
@@ -146,14 +146,18 @@ impl Ssh for FakeSsh {
 /// Remembers the zone; the clock shown stays in the computer's own zone.
 struct FakeClock {
     zone: String,
+    automatic: bool,
 }
 
 impl Clock for FakeClock {
     fn state(&mut self) -> Result<ClockState, String> {
-        Ok(ClockState { zone: self.zone.clone(), synced: true })
+        Ok(ClockState { zone: self.zone.clone(), automatic: self.automatic, synced: true })
     }
     fn set_zone(&mut self, zone: &str) -> Result<(), String> {
-        self.zone = zone.into();
+        self.automatic = zone == AUTO_TIME_ZONE;
+        if !self.automatic {
+            self.zone = zone.into();
+        }
         Ok(())
     }
 }
