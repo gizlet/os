@@ -141,8 +141,54 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  tuxemon:
+    name: Python game example (R36S)
+    needs: start
+    if: >-
+      !cancelled() && (
+        needs.start.outputs.run == 'true'
+        || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    concurrency:
+      group: tuxemon-${{ needs.start.outputs.number || github.ref }}
+      cancel-in-progress: ${{ needs.start.outputs.number != '' }}
+    defaults:
+      run:
+        working-directory: examples/tuxemon
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ needs.start.outputs.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: gizlet/skill
+          ref: 4a040fc1b56f9a246e7ad0d2209de82adb09a60f
+          path: gizlet-skill
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - run: python scripts/check-project.py ../../gizlet-skill/skills/gizlet-dev/scripts/check-project.py
+      - name: Install package tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            build-essential curl debian-archive-keyring mmdebstrap squashfs-tools
+      - run: ./scripts/dev.sh test
+      - run: ./scripts/dev.sh package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tuxemon-r36s
+          path: examples/tuxemon/dist/*.gzl
+          if-no-files-found: error
+          retention-days: 14
+
   finish:
-    needs: [start, r36s]
+    needs: [start, r36s, tuxemon]
     if: always() && needs.start.outputs.run == 'true'
     permissions:
       checks: write
@@ -152,4 +198,4 @@ jobs:
     with:
       check_run_id: ${{ needs.start.outputs.check_run_id }}
       comment_id: ${{ needs.start.outputs.comment_id }}
-      result: ${{ needs.r36s.result }}
+      result: ${{ needs.r36s.result == 'success' && needs.tuxemon.result || needs.r36s.result }}

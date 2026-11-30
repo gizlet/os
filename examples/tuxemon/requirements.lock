@@ -1,0 +1,25 @@
+annotated-types==0.8.0
+babel==2.19.0
+cbor==1.0.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+evdev==2.0.0; sys_platform == "linux"
+idna==3.20
+natsort==8.4.0
+packaging==26.4
+pillow==13.0.0
+prompt-toolkit==3.0.53
+pydantic==2.14.4
+pydantic-core==2.50.5
+pygame-ce==2.5.7
+pygame-menu-ce==4.5.2
+pyperclip==1.11.0
+pyscroll==2.31
+pytmx==3.32
+pyyaml==6.0.4
+requests==2.34.2
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+urllib3==2.8.0
+wcwidth==0.9.5
+websockets==17.4
