@@ -6,9 +6,9 @@
 # /run/gizlet-launch and quits (so does `gizlet start ID` over ssh). This
 # script then runs the app with `bin/cli run ID` and starts the
 # launcher again when it exits. Without a request, the launcher's exit ends
-# the entry, as Power → Quit the Launcher does. While an app runs, holding
-# Home (FN) for a second or Select+Start for two ends it. Services are system
-# units, not children of this script, and keep running throughout.
+# the entry, as Power → Quit the Launcher does. While an app runs, pressing
+# Home (FN) ends it. Services are system units, not children of this script,
+# and keep running throughout.
 #
 # Between the two, the LCD shows the kernel's text console. It is cleared
 # once here, with its cursor hidden, so a switch shows black rather than old
