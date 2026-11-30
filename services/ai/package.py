@@ -23,7 +23,7 @@ def settings_program(source, path):
     crate = source / "settings"
     env = dict(os.environ,
                CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=str(crate / "zig-cc"),
-               RUSTFLAGS=f"--remap-path-prefix={source}=/src")
+               CARGO_ENCODED_RUSTFLAGS=f"--remap-path-prefix={source}=/src")
     subprocess.run(["cargo", "build", "--quiet", "--release", "--locked", "--target", RUST_TARGET],
                    cwd=crate, env=env, check=True)
     files = {path: ((crate / "target" / RUST_TARGET / "release" / "gizlet-ai-settings").read_bytes(), 0o755),

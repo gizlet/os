@@ -106,6 +106,17 @@ func TestSettingsPairing(t *testing.T) {
 	if runningPairing(state) != nil {
 		t.Error("a session of a process that is gone")
 	}
+	// Nor one whose process ID now belongs to another process or boot.
+	for _, stale := range []pairingInfo{
+		{PID: os.Getpid(), Boot: bootID(), Started: "1", Link: "x", Deadline: time.Now().Add(time.Minute)},
+		{PID: os.Getpid(), Boot: "an-earlier-boot", Started: processStart(os.Getpid()), Link: "x", Deadline: time.Now().Add(time.Minute)},
+	} {
+		data, _ := json.Marshal(stale)
+		os.WriteFile(filepath.Join(state, pairingFile), data, 0o600)
+		if runningPairing(state) != nil {
+			t.Errorf("a stale session: %+v", stale)
+		}
+	}
 	writePairing(state, "x", time.Now().Add(-time.Second))
 	if runningPairing(state) != nil {
 		t.Error("an expired session")

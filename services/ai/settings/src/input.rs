@@ -96,6 +96,8 @@ pub struct Controls {
     /// Buttons pressed by a script this frame.
     scripted: Vec<Button>,
     swap_ab: bool,
+    /// Set while the on-screen keyboard has the editing keys, until they are all released.
+    keys_held: bool,
     pub typed: Typed,
     #[cfg(target_os = "linux")]
     evdev: crate::evdev::Evdev,
@@ -110,6 +112,7 @@ impl Controls {
             repeat: [false; 4],
             scripted: Vec::new(),
             swap_ab: swap_ab(),
+            keys_held: false,
             typed: Typed::default(),
             #[cfg(target_os = "linux")]
             evdev: crate::evdev::Evdev::default(),
@@ -150,8 +153,12 @@ impl Controls {
             self.typed.enter = pressed(rl::KEY_ENTER);
             self.typed.backspace = pressed(rl::KEY_BACKSPACE);
             self.typed.escape = pressed(rl::KEY_ESCAPE);
-        } else {
+        }
+        let editing_down = [rl::KEY_ENTER, rl::KEY_ESCAPE, rl::KEY_BACKSPACE].iter().any(|&k| key(k));
+        if !typing {
             while unsafe { (rl.GetCharPressed)() } > 0 {}
+        }
+        if self.page_keys(typing, editing_down) {
             for (k, b) in [(rl::KEY_ENTER, Button::A), (rl::KEY_ESCAPE, Button::B), (rl::KEY_BACKSPACE, Button::B), (rl::KEY_TAB, Button::X), (rl::KEY_SPACE, Button::Y)] {
                 if key(k) {
                     pad.set(b);
@@ -206,6 +213,18 @@ impl Controls {
         }
     }
 
+    /// Whether the page reads the keyboard's keys this frame: not while the
+    /// on-screen keyboard has them, nor after it closes until Enter, Escape
+    /// and Backspace are all released, so a key that closed it does nothing more.
+    fn page_keys(&mut self, typing: bool, editing_down: bool) -> bool {
+        if typing {
+            self.keys_held = true;
+        } else if self.keys_held && !editing_down {
+            self.keys_held = false;
+        }
+        !typing && !self.keys_held
+    }
+
     /// Pressed this frame, or repeating while a direction is held.
     pub fn pressed(&self, b: Button) -> bool {
         if self.scripted.contains(&b) {
@@ -227,7 +246,18 @@ fn swap_ab() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::repeat;
+    use super::{repeat, Controls};
+
+    #[test]
+    fn a_key_that_closes_the_keyboard_does_nothing_more() {
+        let mut c = Controls::new();
+        assert!(c.page_keys(false, false));
+        assert!(!c.page_keys(true, true), "the keyboard has the keys");
+        assert!(!c.page_keys(false, true), "Escape still held after it closed the keyboard");
+        assert!(!c.page_keys(false, true));
+        assert!(c.page_keys(false, false), "released");
+        assert!(c.page_keys(false, true), "a new press counts");
+    }
 
     #[test]
     fn a_held_direction_repeats_after_a_pause() {

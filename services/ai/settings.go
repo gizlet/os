@@ -26,6 +26,8 @@ const pairingFile = ".pairing.json"
 
 type pairingInfo struct {
 	PID      int       `json:"pid"`
+	Boot     string    `json:"boot,omitempty"`
+	Started  string    `json:"started,omitempty"`
 	Link     string    `json:"link"`
 	Deadline time.Time `json:"deadline"`
 }
@@ -93,11 +95,41 @@ func runningPairing(state string) *pairingInfo {
 		return nil
 	}
 	var info pairingInfo
-	if json.Unmarshal(data, &info) != nil || info.PID <= 0 || time.Now().After(info.Deadline) || syscall.Kill(info.PID, 0) != nil {
+	if json.Unmarshal(data, &info) != nil || info.PID <= 0 || time.Now().After(info.Deadline) || syscall.Kill(info.PID, 0) != nil ||
+		info.Boot != bootID() || info.Started != processStart(info.PID) {
 		os.Remove(filepath.Join(state, pairingFile))
 		return nil
 	}
 	return &info
+}
+
+// bootID names this boot, so a record left from an earlier one is stale. It
+// is empty where /proc does not provide it.
+func bootID() string {
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// processStart is when a process started, in clock ticks since boot, so a
+// reused process ID is not taken for the session. It is empty where /proc
+// does not provide it.
+func processStart(pid int) string {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return ""
+	}
+	end := strings.LastIndexByte(string(data), ')')
+	if end < 0 {
+		return ""
+	}
+	fields := strings.Fields(string(data[end+1:]))
+	if len(fields) < 20 {
+		return ""
+	}
+	return fields[19]
 }
 
 func buildPage(lang string, config configuration, pairing *pairingInfo) page {
@@ -240,7 +272,7 @@ func runSettings(state, lang string, args []string) (string, error) {
 
 // writePairing records the running session for show, until removed.
 func writePairing(state, link string, deadline time.Time) error {
-	data, err := json.Marshal(pairingInfo{PID: os.Getpid(), Link: link, Deadline: deadline})
+	data, err := json.Marshal(pairingInfo{PID: os.Getpid(), Boot: bootID(), Started: processStart(os.Getpid()), Link: link, Deadline: deadline})
 	if err != nil {
 		return err
 	}
