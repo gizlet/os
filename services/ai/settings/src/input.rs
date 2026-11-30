@@ -132,10 +132,11 @@ impl Controls {
     /// characters and editing keys go to [`Controls::typed`] instead.
     pub fn update(&mut self, rl: &Raylib, time: f64, dt: f32, typing: bool) {
         let mut pad = RawPad::default();
+        let mut keys = [false; BUTTONS];
         let key = |k: i32| unsafe { (rl.IsKeyDown)(k) };
         for (k, b) in [(rl::KEY_UP, Button::Up), (rl::KEY_DOWN, Button::Down), (rl::KEY_LEFT, Button::Left), (rl::KEY_RIGHT, Button::Right)] {
             if key(k) {
-                pad.set(b);
+                keys[b as usize] = true;
             }
         }
         self.typed = Typed::default();
@@ -161,7 +162,7 @@ impl Controls {
         if self.page_keys(typing, editing_down) {
             for (k, b) in [(rl::KEY_ENTER, Button::A), (rl::KEY_ESCAPE, Button::B), (rl::KEY_BACKSPACE, Button::B), (rl::KEY_TAB, Button::X), (rl::KEY_SPACE, Button::Y)] {
                 if key(k) {
-                    pad.set(b);
+                    keys[b as usize] = true;
                 }
             }
         }
@@ -201,11 +202,8 @@ impl Controls {
         if x > 0.5 {
             pad.set(Button::Right);
         }
-        if self.swap_ab {
-            pad.buttons.swap(Button::A as usize, Button::B as usize);
-        }
         self.prev = self.cur;
-        self.cur = pad.buttons;
+        self.cur = merge(pad.buttons, keys, self.swap_ab);
         for (i, d) in DIRS.iter().enumerate() {
             let (held, fires) = repeat(self.held[i], self.cur[*d as usize], dt);
             self.held[i] = held;
@@ -244,9 +242,36 @@ fn swap_ab() -> bool {
     std::env::var("GIZLET_SWAP_AB").is_ok_and(|v| v == "1")
 }
 
+/// The buttons down this frame: the gamepad's, with A and B swapped if the
+/// setting says so, and the keyboard's, whose Enter confirms and Escape
+/// cancels either way.
+fn merge(mut pad: [bool; BUTTONS], keys: [bool; BUTTONS], swap: bool) -> [bool; BUTTONS] {
+    if swap {
+        pad.swap(Button::A as usize, Button::B as usize);
+    }
+    for (down, key) in pad.iter_mut().zip(keys) {
+        *down |= key;
+    }
+    pad
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{repeat, Controls};
+    use super::{merge, repeat, Button, Controls, BUTTONS};
+
+    #[test]
+    fn swapping_a_and_b_leaves_the_keyboard_alone() {
+        let only = |b: Button| {
+            let mut buttons = [false; BUTTONS];
+            buttons[b as usize] = true;
+            buttons
+        };
+        let none = [false; BUTTONS];
+        assert_eq!(merge(only(Button::A), none, true), only(Button::B), "the gamepad's A swapped");
+        assert_eq!(merge(none, only(Button::A), true), only(Button::A), "Enter still confirms");
+        assert_eq!(merge(none, only(Button::B), true), only(Button::B), "Escape still cancels");
+        assert_eq!(merge(only(Button::A), none, false), only(Button::A));
+    }
 
     #[test]
     fn a_key_that_closes_the_keyboard_does_nothing_more() {
