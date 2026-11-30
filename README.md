@@ -73,7 +73,6 @@ Desktop captures use the R36S's 4:3 layout. The Launcher uses a sample app libra
 - `services/` — The session, audio-jack and power programs and their systemd units
 - `runtime/` — The versioned environment for running Gizlet apps
 - `launcher/` — The Gizlet launcher
-- [`examples/tuxemon/`](examples/tuxemon/) — A self-contained Python game package for the R36S and its build, check, and install commands
 - `targets/` — Card image assembly, service selection and per-image tests
 - `third_party/` — Pinned upstream sources and licenses
 - `devops/` — Bazel rules and build VM, release scripts and encrypted release credentials
