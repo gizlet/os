@@ -71,7 +71,7 @@ ssh root@DEVICE gizlet install /tmp/io.gizlet.overeaten-0.1.0-aarch64-unknown-li
 ssh root@DEVICE gizlet start io.gizlet.overeaten
 ```
 
-Hold FN for a second, or Select and Start for two, to end any app and return to the launcher.
+Press FN to end any app and return to the launcher. Select and Start belong to the app.
 
 ## Installing an entry
 

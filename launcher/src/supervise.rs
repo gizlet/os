@@ -1,48 +1,43 @@
 //! Runs an app and ends it when the player asks to go back to the launcher,
-//! whether or not the app has a way out of its own: holding Home (the R36S's
-//! FN key) for a second, or Select and Start together for two seconds.
+//! whether or not the app has a way out of its own: pressing Home (the R36S's
+//! FN key). Select and Start are left to the app.
 //!
-//! Each input device is asked which buttons it holds down, so an app that
-//! grabs its controls still cannot hide these. The app gets SIGTERM, then SIGKILL if it is still there three
-//! seconds later. Apps that save progress should do so on SIGTERM.
+//! Every input device is read for Home presses, so even a quick tap counts,
+//! and asked which buttons it holds down, so an app that grabs its controls
+//! still cannot hide Home. The app gets SIGTERM, then SIGKILL if it is still
+//! there three seconds later. Apps that save progress should do so on SIGTERM.
 
 use std::io;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
-pub const HOME_HOLD: Duration = Duration::from_secs(1);
-pub const SELECT_START_HOLD: Duration = Duration::from_secs(2);
 const KILL_AFTER: Duration = Duration::from_secs(3);
+/// `BTN_MODE`, the R36S's FN key and a gamepad's Guide button.
+const HOME: u16 = 0x13c;
 
-/// Which of the exit buttons are down, across every device.
+/// What Home did since the last look, across every device.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub struct Held {
-    pub home: bool,
-    pub select: bool,
-    pub start: bool,
+pub struct Home {
+    /// A device reported a press.
+    pub pressed: bool,
+    /// It is down now.
+    pub down: bool,
 }
 
-/// Decides when to end the app from how long the exit buttons have been held.
+/// Decides when to end the app from what Home did.
 #[derive(Default)]
 pub struct Exit {
-    home_since: Option<Instant>,
-    combo_since: Option<Instant>,
+    /// Set once Home has been seen up, so a Home already down when the app
+    /// started does not end it.
+    armed: bool,
 }
 
 impl Exit {
-    /// True once Home or Select and Start have been held long enough.
-    pub fn update(&mut self, held: Held, now: Instant) -> bool {
-        let since = |slot: &mut Option<Instant>, down: bool| {
-            if down {
-                *slot.get_or_insert(now)
-            } else {
-                *slot = None;
-                now
-            }
-        };
-        let home = since(&mut self.home_since, held.home);
-        let combo = since(&mut self.combo_since, held.select && held.start);
-        (held.home && now - home >= HOME_HOLD) || (held.select && held.start && now - combo >= SELECT_START_HOLD)
+    /// True once Home is pressed.
+    pub fn update(&mut self, home: Home) -> bool {
+        let press = home.pressed || (self.armed && home.down);
+        self.armed |= !home.down;
+        press
     }
 }
 
@@ -56,18 +51,18 @@ pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
     // Whatever happens, even a spawn that fails after the child took the
     // terminal, this process's group gets it back.
     let _terminal = Terminal;
-    let mut child = spawn(cmd)?;
     let mut pad = pad::Pad::open();
-    let mut exit = Exit::default();
+    let mut exit = Exit { armed: !pad.wait(Duration::ZERO).down };
+    let mut child = spawn(cmd)?;
     let mut termed: Option<Instant> = None;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        let held = pad.wait(Duration::from_millis(100));
+        let home = pad.wait(Duration::from_millis(100));
         let now = Instant::now();
         match termed {
-            None if exit.update(held, now) => {
+            None if exit.update(home) => {
                 eprintln!("gizlet: back to the launcher, ending the app");
                 signal_group(&child, Signal::Term);
                 termed = Some(now);
@@ -179,24 +174,31 @@ fn take_terminal() {
     }
 }
 
-/// The exit buttons held in an `EVIOCGKEY` bitmap: one bit per key code.
+/// Whether Home is down in an `EVIOCGKEY` bitmap: one bit per key code.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn held_from_keys(bits: &[u8]) -> Held {
-    let down = |code: usize| bits.get(code / 8).is_some_and(|b| b & (1 << (code % 8)) != 0);
-    let (home, select, start) = (0x13c, 0x13a, 0x13b);
-    Held { home: down(home), select: down(select), start: down(start) }
+fn home_in_keys(bits: &[u8]) -> bool {
+    let code = HOME as usize;
+    bits.get(code / 8).is_some_and(|b| b & (1 << (code % 8)) != 0)
+}
+
+/// Whether an input event is a Home press; key repeats and releases are not.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn presses_home(kind: u16, code: u16, value: i32) -> bool {
+    const EV_KEY: u16 = 1;
+    kind == EV_KEY && code == HOME && value == 1
 }
 
 #[cfg(target_os = "linux")]
 mod pad {
-    //! Every `/dev/input/event*` device, asked for the buttons it holds down
-    //! (`EVIOCGKEY`) rather than read for events: an app that grabs a device
-    //! takes its events, but not this, so it cannot hide the exit buttons.
-    //! Devices are rescanned every two seconds for hotplug.
-    use super::Held;
+    //! Every `/dev/input/event*` device, read for Home presses and asked
+    //! which buttons it holds down (`EVIOCGKEY`). An app that grabs a device
+    //! takes its events, but not its state, so it cannot hide Home. Devices
+    //! are rescanned every two seconds for hotplug.
+    use super::Home;
     use std::collections::HashMap;
-    use std::fs::File;
+    use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -224,36 +226,69 @@ mod pad {
             for e in dir.flatten() {
                 let path = e.path();
                 if e.file_name().to_string_lossy().starts_with("event") && !self.devices.contains_key(&path) {
-                    if let Ok(file) = File::open(&path) {
+                    if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path) {
                         self.devices.insert(path, file);
                     }
                 }
             }
         }
 
-        /// Sleeps for `timeout`, then returns what is held on any device.
-        pub fn wait(&mut self, timeout: Duration) -> Held {
-            std::thread::sleep(timeout);
+        /// Waits up to `timeout` for input, then returns what Home did on
+        /// any device.
+        pub fn wait(&mut self, timeout: Duration) -> Home {
+            let mut fds: Vec<libc::pollfd> =
+                self.devices.values().map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
+            if fds.is_empty() {
+                std::thread::sleep(timeout);
+            } else {
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout.as_millis() as libc::c_int) };
+            }
             if self.scanned.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
                 self.scan();
             }
-            let mut held = Held::default();
+            let mut home = Home::default();
             let mut gone = Vec::new();
             for (path, file) in &self.devices {
+                let fd = file.as_raw_fd();
+                match pressed(fd) {
+                    Some(pressed) => home.pressed |= pressed,
+                    None => {
+                        gone.push(path.clone());
+                        continue;
+                    }
+                }
                 let mut bits = [0u8; KEY_BYTES];
-                if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGKEY as _, bits.as_mut_ptr()) } < 0 {
+                if unsafe { libc::ioctl(fd, EVIOCGKEY as _, bits.as_mut_ptr()) } < 0 {
                     gone.push(path.clone());
                     continue;
                 }
-                let h = super::held_from_keys(&bits);
-                held.home |= h.home;
-                held.select |= h.select;
-                held.start |= h.start;
+                home.down |= super::home_in_keys(&bits);
             }
             for path in gone {
                 self.devices.remove(&path);
             }
-            held
+            home
+        }
+    }
+
+    /// Reads every waiting event from `fd`: whether one was a Home press, or
+    /// None once the device is gone.
+    fn pressed(fd: libc::c_int) -> Option<bool> {
+        const N: usize = 64;
+        let size = std::mem::size_of::<libc::input_event>();
+        let mut events: [libc::input_event; N] = unsafe { std::mem::zeroed() };
+        let mut press = false;
+        loop {
+            let bytes = unsafe { libc::read(fd, events.as_mut_ptr().cast(), size * N) };
+            if bytes < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                return (err == Some(libc::EAGAIN) || err == Some(libc::EINTR)).then_some(press);
+            }
+            let count = bytes as usize / size;
+            press |= events[..count].iter().any(|event| super::presses_home(event.type_, event.code, event.value));
+            if count < N {
+                return Some(press);
+            }
         }
     }
 }
@@ -261,7 +296,7 @@ mod pad {
 #[cfg(not(target_os = "linux"))]
 mod pad {
     //! Elsewhere the app runs in its own window and closes as any other.
-    use super::Held;
+    use super::Home;
     use std::time::Duration;
 
     pub struct Pad;
@@ -271,9 +306,9 @@ mod pad {
             Pad
         }
 
-        pub fn wait(&mut self, timeout: Duration) -> Held {
+        pub fn wait(&mut self, timeout: Duration) -> Home {
             std::thread::sleep(timeout);
-            Held::default()
+            Home::default()
         }
     }
 }
@@ -283,23 +318,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn holds_end_the_app() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut exit = Exit::default();
-        let home = Held { home: true, ..Held::default() };
-        assert!(!exit.update(home, at(0)));
-        assert!(!exit.update(home, at(900)));
-        assert!(exit.update(home, at(1000)));
+    fn a_home_press_ends_the_app() {
+        let up = Home::default();
+        let down = Home { down: true, ..Home::default() };
+        let tap = Home { pressed: true, ..Home::default() };
 
-        // Letting go starts over; Select alone does nothing.
+        // A tap between two looks still counts.
         let mut exit = Exit::default();
-        let both = Held { select: true, start: true, ..Held::default() };
-        assert!(!exit.update(both, at(0)));
-        assert!(!exit.update(Held { select: true, ..Held::default() }, at(1500)));
-        assert!(!exit.update(both, at(1600)));
-        assert!(!exit.update(both, at(3500)));
-        assert!(exit.update(both, at(3600)));
+        assert!(!exit.update(up));
+        assert!(exit.update(tap));
+
+        // Seen down, as on a grabbed device.
+        let mut exit = Exit::default();
+        assert!(!exit.update(up));
+        assert!(exit.update(down));
+
+        // Home already down at the start counts only once let go.
+        let mut exit = Exit::default();
+        assert!(!exit.update(down));
+        assert!(!exit.update(down));
+        assert!(!exit.update(up));
+        assert!(exit.update(down));
+    }
+
+    #[test]
+    fn only_home_presses_count() {
+        assert!(presses_home(1, 0x13c, 1));
+        assert!(!presses_home(1, 0x13c, 0), "a release");
+        assert!(!presses_home(1, 0x13c, 2), "a key repeat");
+        assert!(!presses_home(1, 0x13a, 1), "Select");
+        assert!(!presses_home(1, 0x13b, 1), "Start");
+        assert!(!presses_home(3, 0x13c, 1), "an axis");
     }
 
     /// Run in a process of its own, on a pseudo-terminal it controls (see
@@ -354,14 +403,13 @@ mod tests {
     #[test]
     fn reads_the_key_bitmap() {
         let mut bits = [0u8; 0x300 / 8];
-        assert_eq!(held_from_keys(&bits), Held::default());
-        bits[0x13c / 8] |= 1 << (0x13c % 8);
-        assert_eq!(held_from_keys(&bits), Held { home: true, ..Held::default() });
         bits[0x13a / 8] |= 1 << (0x13a % 8);
         bits[0x13b / 8] |= 1 << (0x13b % 8);
-        assert_eq!(held_from_keys(&bits), Held { home: true, select: true, start: true });
-        // A short bitmap, as from a device without these buttons, holds none.
-        assert_eq!(held_from_keys(&bits[..8]), Held::default());
+        assert!(!home_in_keys(&bits), "Select and Start are the app's");
+        bits[0x13c / 8] |= 1 << (0x13c % 8);
+        assert!(home_in_keys(&bits));
+        // A short bitmap, as from a device without Home, does not hold it.
+        assert!(!home_in_keys(&bits[..8]));
     }
 
     #[cfg(unix)]
@@ -399,7 +447,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gizlet-supervise-group-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("pid");
-        // As the exit gesture does, while the entry waits for its game.
+        // As pressing Home does, while the entry waits for its game.
         let mut child = spawn(Command::new("/bin/sh").args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "sh"]).arg(&pid_file)).unwrap();
         while std::fs::read_to_string(&pid_file).map_or(true, |s| !s.ends_with('\n')) {
             std::thread::sleep(Duration::from_millis(20));

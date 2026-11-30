@@ -90,7 +90,7 @@ An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLE
 
 The launcher hands the screen to an app by writing its ID to `/run/gizlet-launch` and quitting. [start.sh](start.sh), the boot entry, then runs the app and starts the launcher again when it exits. On a computer the app opens beside the launcher.
 
-Every app can be left the same way: holding Home (the R36S's FN key) for a second, or Select and Start together for two seconds, sends it SIGTERM, then SIGKILL three seconds later if it is still running, and the launcher comes back. `gizlet run` asks every input device which buttons it holds down (`EVIOCGKEY`) ten times a second, so an app that grabs its controls cannot hide these. Apps that keep progress should save it on SIGTERM. [Exit](src/supervise.rs)
+Every app can be left the same way: pressing Home (the R36S's FN key) sends it SIGTERM, then SIGKILL three seconds later if it is still running, and the launcher comes back. There is no hold and no confirmation. Select and Start are left to the app, so an app should not use Home itself. `gizlet run` reads every input device for Home presses, so a quick tap counts, and also asks each which buttons it holds down (`EVIOCGKEY`) ten times a second, so an app that grabs its controls cannot hide Home. A Home already down when the app starts counts only after it is let go. Apps that keep progress should save it on SIGTERM. [Exit](src/supervise.rs)
 
 While neither holds the display, the LCD shows the kernel's text console. start.sh clears it and hides its cursor, and after boot the kernel prints only critical messages there (`/usr/lib/sysctl.d/gizlet.conf`), so a switch shows black until the app draws its first frame.
 

@@ -17,8 +17,8 @@ usage: gizlet <command>
   uninstall ID           remove an app, or stop and remove a service; every
                          profile keeps its data of it
   list                   list installed apps
-  run ID [ARGS]          run an app here and wait for it; holding Home
-                         for 1 s or Select+Start for 2 s ends it
+  run ID [ARGS]          run an app here and wait for it; pressing Home
+                         (FN) ends it
   start ID               hand the screen from the launcher to an app
   target                 print this device's target triple and tier
 
@@ -399,7 +399,7 @@ fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
         // The app inherits the lock too, so anything it leaves running keeps it.
         unsafe { libc::fcntl(running.as_raw_fd(), libc::F_SETFD, 0) };
     }
-    // Holding Home, or Select and Start, ends the app; the launcher comes back.
+    // Pressing Home ends the app; the launcher comes back.
     let status = crate::supervise::run(&mut cmd).map_err(|e| format!("cannot start {}: {e}", app.entry().display()))?;
     drop(running);
     #[cfg(unix)]
