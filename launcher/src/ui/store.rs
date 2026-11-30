@@ -11,9 +11,9 @@ use crate::fonts::Weight;
 use crate::i18n::{human_size, T};
 use crate::icons;
 use crate::painter::Painter;
-use crate::storefront::{DetailFocus, Load, Offer, RowKind};
+use crate::storefront::{DetailFocus, JobStatus, Load, Offer, RowKind};
 use crate::theme::{alpha, mix, rgb};
-use gizlet_launcher::store::{Error, Progress, Summary};
+use gizlet_launcher::store::{Error, Summary};
 use raylib_sys::Color;
 
 const WHITE: Color = rgb(0xffffff);
@@ -41,13 +41,16 @@ fn base_color(p: &Painter, g: &Summary) -> Color {
 
 
 /// A gizlet's tile: its colour and initial until its icon fades in over them.
-fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile) {
+/// With `progress`, a gizlet the Store is working on dims under a progress pie.
+/// Returns whether it did.
+fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, progress: bool) -> bool {
     let Tile { x, y, size } = *shape;
     let base = base_color(p, g);
+    let status = app.store.job_for(&g.repo).filter(|_| progress).map(|(_, status)| status);
     shape.background(p, base);
     let art = app.store.art_path(g.device_icon_url.as_deref()).and_then(|path| ui.art.get(path, Shape::Icon, app.time));
     let shown = art.map_or(0.0, |(_, fade)| ease_out(fade));
-    if shown < 1.0 {
+    if shown < 1.0 && status.is_none() {
         if g.is_service() {
             icons::chip(p, x + size / 2.0, y + size / 2.0, size * 0.48, alpha(WHITE, 1.0 - shown), base);
         } else {
@@ -59,6 +62,23 @@ fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile) {
         p.texture(texture, x, y, size, size, tint(shown));
     }
     shape.border(p);
+    let Some(status) = status else { return false };
+    shape.shade(p, alpha(rgb(0x000000), 0.55));
+    progress_pie(p, x + size / 2.0, y + size / 2.0, size * 0.2, status);
+    true
+}
+
+/// A thin ring around a pie that fills as the download does; a spinner
+/// while there is no share to show, and only the ring while it waits.
+fn progress_pie(p: &Painter, cx: f32, cy: f32, r: f32, status: JobStatus) {
+    let stroke = (r * 0.1).max(2.0);
+    let inside = r - stroke * 2.2;
+    p.ring(cx, cy, r - stroke, r, 0.0, 360.0, tint(0.92));
+    if let Some(fraction) = status.fraction() {
+        p.ring(cx, cy, 0.0, inside, -90.0, -90.0 + fraction * 360.0, tint(0.92));
+    } else if status.spinning() {
+        icons::spinner(p, cx, cy, inside, stroke, tint(0.92));
+    }
 }
 
 /// An installed or update badge at a tile's top right corner.
@@ -126,7 +146,6 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             hints.push(("A", app.t(retry)));
         }
         chrome::hints(p, app, &hints);
-        job_pill(p, app);
         return;
     }
 
@@ -149,7 +168,6 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
     hints.push(("A", app.t(if store.update_all_focused() { T::StoreUpdateAll } else { T::Open })));
     chrome::hints(p, app, &hints);
-    job_pill(p, app);
 }
 
 /// What the home shows without lists: loading, offline or unreachable.
@@ -208,7 +226,7 @@ fn hero(ui: &mut Ui, p: &mut Painter, app: &App, cards: &[Summary], index: usize
     if !covered {
         // No cover: the gizlet's icon, large, at the right.
         let size = h * 0.62;
-        tile(ui, p, app, g, &Tile { x: x + w - size - 48.0, y: y + (h - size) / 2.0, size });
+        tile(ui, p, app, g, &Tile { x: x + w - size - 48.0, y: y + (h - size) / 2.0, size }, true);
     }
     if focused {
         focus_ring(p, x, y, w, h, radius, pop);
@@ -220,7 +238,9 @@ fn hero(ui: &mut Ui, p: &mut Painter, app: &App, cards: &[Summary], index: usize
     let a = switched;
     let mut cx = tx;
     cx += chip(p, kind_label(app, g), cx, y + 46.0, tint(0.2 * a), tint(a)) + 10.0;
-    if app.installed_kind(&g.id).is_some() {
+    if let Some((_, status)) = app.store.job_for(&g.repo) {
+        chip(p, &status.label(app.lang()), cx, y + 46.0, alpha(pal.accent, 0.9 * a), alpha(pal.on_accent, a));
+    } else if app.installed_kind(&g.id).is_some() {
         chip(p, app.t(T::StoreInstalledChip), cx, y + 46.0, alpha(pal.success, 0.85 * a), tint(a));
     }
     let name = p.fit(g.name_for(app.lang_code()), text_w, 44.0, Weight::Display);
@@ -348,17 +368,21 @@ fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, r: usize, ty: f32, focused: bo
             p.text_center(&label, x + size / 2.0, ty + size + 24.0, 21.0, Weight::Regular, label_c);
             continue;
         };
-        tile(ui, p, app, g, &shape);
-        badge(p, app, g, &shape);
+        if !tile(ui, p, app, g, &shape, true) {
+            badge(p, app, g, &shape);
+        }
         if on {
             shape.focus(p, pop);
             ui.card_rect = Some((x, ty, size, size));
         }
         let name = p.fit(g.name_for(app.lang_code()), step - 6.0, 21.0, if on { Weight::Bold } else { Weight::Regular });
         p.text_center(&name, x + size / 2.0, ty + size + 24.0, 21.0, if on { Weight::Bold } else { Weight::Regular }, label_c);
-        // Below the name: the new version for an update, else the rating or kind.
+        // Below the name: what the Store is doing with it, the new version for an update, else the rating or kind.
         let meta_y = ty + size + 48.0;
-        if updates {
+        if let Some((_, status)) = app.store.job_for(&g.repo) {
+            let line = p.fit(&status.label(app.lang()), step - 6.0, 18.0, Weight::Regular);
+            p.text_center(&line, x + size / 2.0, meta_y, 18.0, Weight::Regular, pal.accent);
+        } else if updates {
             let installed = app.store.update_for(&g.id).map(|u| u.installed.clone()).unwrap_or_default();
             let line = format!("{installed} → {}", g.version.as_deref().unwrap_or(""));
             let line = p.fit(&line, step - 6.0, 18.0, Weight::Regular);
@@ -378,56 +402,84 @@ fn localized_title(app: &App, row: &crate::storefront::Row) -> String {
     row.titles.iter().find(|(k, _)| k.split('-').next() == Some(base)).map_or_else(|| row.title.clone(), |(_, v)| v.clone())
 }
 
-/// What is installing, over every Store page: a name, a bar and how far.
-fn job_pill(p: &mut Painter, app: &App) {
+fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: f32, opacity: f32, dt: f32) -> f32 {
     let pal = p.pal;
-    let Some(job) = &app.store.job else { return };
-    // The gizlet's own page shows it on its button.
-    if app.page() == Page::StoreDetail && app.store.detail.as_ref().is_some_and(|d| d.repo == job.repo) {
-        return;
-    }
-    let (label, share) = job_label(app, job.removing, job.progress);
-    let waiting = app.store.queue.len();
-    let text = if waiting > 0 { format!("{} · {label} · +{waiting}", job.name) } else { format!("{} · {label}", job.name) };
-    let w = (p.measure(&text, 20.0, Weight::Regular) + 70.0).min(p.w - MARGIN * 2.0);
-    let (x, y, h) = (p.w - MARGIN - w, p.h - BOTTOM_H - 62.0, 44.0);
-    p.shadow(x, y, w, h, 22.0, 12.0, 0.6);
-    p.rect(x, y, w, h, 22.0, pal.surface_hi);
-    if let Some(share) = share {
-        p.rect(x, y, w * share, h, 22.0, alpha(pal.accent, 0.35));
-    }
-    icons::spinner(p, x + 24.0, y + h / 2.0, 9.0, 3.0, pal.accent);
-    let text = p.fit(&text, w - 56.0, 20.0, Weight::Regular);
-    p.text_mid(&text, x + 44.0, y + h / 2.0, 20.0, Weight::Regular, pal.text);
-}
-
-fn job_label(app: &App, removing: bool, progress: Option<Progress>) -> (String, Option<f32>) {
-    match (removing, progress) {
-        (true, _) => (app.t(T::StoreRemoving).into(), None),
-        (false, Some(Progress::Downloading(done, total))) if total > 0 => {
-            let share = done as f32 / total as f32;
-            (T::StoreDownloading.fmt(app.lang(), &[&((share * 100.0) as u32).to_string()]), Some(share))
+    let mut x = MARGIN;
+    let Some(view) = &app.store.detail else { return x };
+    let focused = match view.focus {
+        DetailFocus::Actions(index) if view.viewer.is_none() => Some(index),
+        _ => None,
+    };
+    let pop = ui.list_pop.update((40, focused.unwrap_or(99)), dt);
+    if let Some((_, status)) = app.store.job_for(&view.repo) {
+        // The main button turns into the download: a ring that fills around
+        // a stop button, which A presses while the download can be cancelled.
+        const BUTTON: f32 = 56.0;
+        let (cx, cy) = (x + BUTTON / 2.0, y + BUTTON / 2.0);
+        let cancellable = matches!(offers.first(), Some(Offer::CancelDownload(_)));
+        p.circle(cx, cy, BUTTON / 2.0, alpha(pal.surface_hi, opacity));
+        p.ring(cx, cy, 20.0, 24.0, 0.0, 360.0, alpha(pal.line, opacity));
+        if let Some(fraction) = status.fraction() {
+            p.ring(cx, cy, 20.0, 24.0, -90.0, -90.0 + fraction * 360.0, alpha(pal.accent, opacity));
+        } else if status.spinning() {
+            icons::spinner(p, cx, cy, 24.0, 4.0, alpha(pal.accent, opacity));
         }
-        (false, Some(Progress::Installing)) => (app.t(T::StoreInstalling).into(), Some(1.0)),
-        _ => (T::StoreDownloading.fmt(app.lang(), &["0"]), Some(0.0)),
+        if cancellable {
+            p.rect(cx - 8.0, cy - 8.0, 16.0, 16.0, 3.0, alpha(pal.accent, opacity));
+            if focused == Some(0) {
+                focus_ring(p, x, y, BUTTON, BUTTON, BUTTON / 2.0, pop);
+            }
+        }
+        x += BUTTON + 30.0;
+        let label = status.label(app.lang());
+        let detail = match status {
+            JobStatus::Downloading(bytes, total) => Some(format!("{} / {}", human_size(bytes.min(total)), human_size(total))),
+            _ => None,
+        };
+        let label_y = if detail.is_some() { cy - 13.0 } else { cy };
+        let mut width = p.text_mid(&label, x, label_y, 23.0, Weight::Bold, alpha(pal.text, opacity));
+        if let Some(detail) = &detail {
+            width = width.max(p.text_mid(detail, x, cy + 15.0, 19.0, Weight::Regular, alpha(pal.dim, opacity)));
+        }
+        return x + width + 18.0;
     }
+    for (index, offer) in offers.iter().enumerate() {
+        let label = match offer {
+            Offer::Update(version) => T::StoreUpdateTo.fmt(app.lang(), &[version]),
+            _ => app.t(offer_verb(offer)).into(),
+        };
+        let primary = index == 0;
+        let width = (p.measure(&label, 24.0, Weight::Bold) + 56.0).max(if primary { 210.0 } else { 150.0 });
+        let (bg, fg) = match offer {
+            Offer::Uninstall => (pal.surface_hi, pal.danger),
+            _ if primary => (pal.accent, pal.on_accent),
+            _ => (pal.surface_hi, pal.text),
+        };
+        p.rect(x, y, width, 56.0, 28.0, alpha(bg, opacity));
+        p.text_center(&label, x + width / 2.0, y + 28.0, 24.0, Weight::Bold, alpha(fg, opacity));
+        if focused == Some(index) {
+            focus_ring(p, x, y, width, 56.0, 28.0, pop);
+        }
+        x += width + 18.0;
+    }
+    x
 }
 
 /// A gizlet's page: its cover, what it is, what can be done, and more about it.
 pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.pal;
     let Some(view) = &app.store.detail else { return };
+    let offers = app.store_offers();
     let Some(g) = view.summary() else {
-        // A link opened: nothing to show but that it is loading or failed.
         chrome::page_title(p, app.t(T::Store));
         chrome::status(p, app);
         failed_or_loading(p, app, &view.data);
-        chrome::hints(p, app, &[("B", app.t(T::Back))]);
+        detail_actions(ui, p, app, &offers, p.h - BOTTOM_H - 90.0, 1.0, dt);
+        detail_hints(p, app, view.focus, &offers);
         return;
     };
     let lang = app.lang_code();
     let installed = app.installed_kind(&g.id);
-    let offers = app.store_offers();
     let data = view.data.ready();
     let shots = data.map_or(&[][..], |d| d.device_screenshots.as_slice());
 
@@ -472,7 +524,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let icon = 116.0;
     let (ix, iy) = (MARGIN, header_y + HEADER_H - icon * 0.62);
     if a > 0.01 {
-        tile(ui, p, app, g, &Tile { x: ix, y: iy, size: icon });
+        tile(ui, p, app, g, &Tile { x: ix, y: iy, size: icon }, false);
         let nx = ix + icon + 28.0;
         let name = p.fit(g.name_for(lang), p.w - nx - MARGIN, 42.0, Weight::Display);
         p.text_mid(&name, nx, header_y + HEADER_H - 46.0, 42.0, Weight::Display, tint(a));
@@ -494,43 +546,10 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
     }
 
-    // What can be done: the first is the main button, and shows progress.
     let ay = header_y + HEADER_H + 78.0;
-    let mut ax = MARGIN;
-    let action_pop = ui.list_pop.update((40, match view.focus { DetailFocus::Actions(i) => i, _ => 99 }), dt);
-    if offers.is_empty() && data.is_some() && installed.is_none() {
-        p.text_mid(app.t(T::StoreNoPackage), ax, ay + 28.0, 23.0, Weight::Regular, dim);
-    }
-    for (i, offer) in offers.iter().enumerate() {
-        let primary = i == 0;
-        let (label, share) = match offer {
-            Offer::Install => (app.t(T::StoreInstall).to_string(), None),
-            Offer::Update(v) => (T::StoreUpdateTo.fmt(app.lang(), &[v]), None),
-            Offer::Open => (app.t(T::Open).to_string(), None),
-            Offer::Manage => (app.t(T::StoreManage).to_string(), None),
-            Offer::Uninstall => (app.t(T::StoreUninstall).to_string(), None),
-            Offer::Queued => (app.t(T::StoreQueued).to_string(), None),
-            Offer::Busy(progress) => {
-                let removing = app.store.job.as_ref().is_some_and(|job| job.removing);
-                job_label(app, removing, *progress)
-            }
-        };
-        let w = (p.measure(&label, 24.0, Weight::Bold) + 56.0).max(if primary { 210.0 } else { 150.0 });
-        let h = 56.0;
-        let (bg, text_c) = if primary && !matches!(offer, Offer::Uninstall) { (pal.accent, pal.on_accent) } else { (pal.surface_hi, pal.text) };
-        let danger = matches!(offer, Offer::Uninstall);
-        if let Some(share) = share {
-            p.rect(ax, ay, w, h, h / 2.0, alpha(pal.accent, 0.25 * a));
-            p.rect(ax, ay, (w * share).max(h), h, h / 2.0, alpha(pal.accent, a));
-        } else {
-            p.rect(ax, ay, w, h, h / 2.0, alpha(bg, a));
-        }
-        let text_c = if share.is_some() { pal.on_accent } else if danger { pal.danger } else { text_c };
-        p.text_center(&label, ax + w / 2.0, ay + h / 2.0, 24.0, Weight::Bold, alpha(text_c, a));
-        if view.focus == DetailFocus::Actions(i) && view.viewer.is_none() {
-            focus_ring(p, ax, ay, w, h, h / 2.0, action_pop);
-        }
-        ax += w + 18.0;
+    let ax = detail_actions(ui, p, app, &offers, ay, a, dt);
+    if offers.is_empty() && app.store.job_for(&view.repo).is_none() && data.is_some() && installed.is_none() {
+        p.text_mid(app.t(T::StoreNoPackage), MARGIN, ay + 28.0, 23.0, Weight::Regular, dim);
     }
     if app.store.other_source(installed) {
         let note = p.fit(app.t(T::StoreOtherSource), p.w - ax - MARGIN, 20.0, Weight::Regular);
@@ -653,33 +672,35 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
     chrome::status(p, app);
 
-    let mut hints = vec![("B", app.t(T::Back))];
-    let action = match view.focus {
-        DetailFocus::Actions(i) => offers.get(i).and_then(|o| offer_verb(app, o)),
-        DetailFocus::Shots(_) => Some(app.t(T::StoreFullScreen).to_string()),
-        DetailFocus::About => None,
-    };
-    if let Some(action) = &action {
-        hints.push(("A", action));
-    }
-    chrome::hints(p, app, &hints);
-    job_pill(p, app);
+    detail_hints(p, app, view.focus, &offers);
 
     if let Some(index) = view.viewer {
         viewer(ui, p, app, shots, index);
     }
 }
 
-/// What A does to an offer, for its hint.
-fn offer_verb(app: &App, offer: &Offer) -> Option<String> {
-    Some(match offer {
-        Offer::Install => app.t(T::StoreInstall).into(),
-        Offer::Update(_) => app.t(T::StoreUpdate).into(),
-        Offer::Open => app.t(T::Open).into(),
-        Offer::Manage => app.t(T::StoreManage).into(),
-        Offer::Uninstall => app.t(T::StoreUninstall).into(),
-        Offer::Busy(_) | Offer::Queued => return None,
-    })
+fn detail_hints(p: &mut Painter, app: &App, focus: DetailFocus, offers: &[Offer]) {
+    let mut hints = vec![("B", app.t(T::Back))];
+    let verb = match focus {
+        DetailFocus::Actions(index) => offers.get(index).map(offer_verb),
+        DetailFocus::Shots(_) => Some(T::StoreFullScreen),
+        DetailFocus::About => None,
+    };
+    if let Some(verb) = verb {
+        hints.push(("A", app.t(verb)));
+    }
+    chrome::hints(p, app, &hints);
+}
+
+fn offer_verb(offer: &Offer) -> T {
+    match offer {
+        Offer::Install => T::StoreInstall,
+        Offer::Update(_) => T::StoreUpdate,
+        Offer::Open => T::Open,
+        Offer::Manage => T::StoreManage,
+        Offer::Uninstall => T::StoreUninstall,
+        Offer::CancelDownload(_) => T::StoreCancelDownload,
+    }
 }
 
 /// A screenshot over the whole screen.
@@ -790,8 +811,9 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let x = center - size / 2.0;
         let focused = offset == search.focus;
         let shape = Tile { x, y: top, size };
-        tile(ui, p, app, g, &shape);
-        badge(p, app, g, &shape);
+        if !tile(ui, p, app, g, &shape, true) {
+            badge(p, app, g, &shape);
+        }
         if focused {
             shape.focus(p, pop);
             ui.card_rect = Some((x, top, size, size));
@@ -805,7 +827,6 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
     hints.push(("A", app.t(T::Open)));
     chrome::hints(p, app, &hints);
-    job_pill(p, app);
 }
 
 /// Notes the card the page opens from, so the page grows out of it.

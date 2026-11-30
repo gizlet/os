@@ -82,6 +82,7 @@ strings! {
     StoreCancelDownload => "取消下载", "Cancel download";
     StoreCancelling => "正在取消", "Cancelling";
     StoreCancelled => "已取消 {}", "Cancelled {}";
+    StorePreparing => "正在准备下载", "Preparing download";
     StoreDownloading => "下载中 {}%", "Downloading {}%";
     StoreInstalling => "正在安装", "Installing";
     StoreRemoving => "正在卸载", "Removing";

@@ -5,7 +5,9 @@
 //! apps; a short link or GitHub address opens any gizlet, apps and services
 //! alike. Pages in `ui::store` only draw this.
 
+use crate::i18n::T;
 use crate::input::Action;
+use crate::settings::Language;
 use gizlet_launcher::apps::{Kind, Library};
 use gizlet_launcher::store::{Detail, Error, Featured, Origin, Progress, Store, Summary, UpdateStatus};
 use gizlet_launcher::store_jobs::{Job, Operation, Request, Snapshot};
@@ -108,9 +110,63 @@ pub enum Offer {
     Open,
     Manage,
     Uninstall,
-    /// Installing it now, or waiting for another install first.
-    Busy(Option<Progress>),
+    CancelDownload(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobStatus {
     Queued,
+    Preparing,
+    Downloading(u64, u64),
+    Cancelling,
+    Installing,
+    Removing,
+}
+
+impl JobStatus {
+    fn active(job: &Job) -> Self {
+        if job.cancelling {
+            return Self::Cancelling;
+        }
+        if job.removing {
+            return Self::Removing;
+        }
+        match job.progress {
+            Some(Progress::Downloading(bytes, total)) => Self::Downloading(bytes, total),
+            Some(Progress::Installing) => Self::Installing,
+            None => Self::Preparing,
+        }
+    }
+
+    pub fn label(self, lang: Language) -> String {
+        let key = match self {
+            Self::Queued => T::StoreQueued,
+            Self::Preparing => T::StorePreparing,
+            Self::Downloading(bytes, total) => {
+                return T::StoreDownloading.fmt(lang, &[&Self::percent(bytes, total).to_string()]);
+            }
+            Self::Cancelling => T::StoreCancelling,
+            Self::Installing => T::StoreInstalling,
+            Self::Removing => T::StoreRemoving,
+        };
+        key.get(lang).into()
+    }
+
+    pub fn percent(bytes: u64, total: u64) -> u64 {
+        (u128::from(bytes.min(total)) * 100 / u128::from(total.max(1))) as u64
+    }
+
+    pub fn fraction(self) -> Option<f32> {
+        match self {
+            Self::Downloading(bytes, total) => Some(bytes.min(total) as f32 / total.max(1) as f32),
+            _ => None,
+        }
+    }
+
+    /// Busy without a share to show: a spinner stands in for progress.
+    pub fn spinning(self) -> bool {
+        matches!(self, Self::Preparing | Self::Cancelling | Self::Installing | Self::Removing)
+    }
 }
 
 enum Jobs {
@@ -274,6 +330,15 @@ impl Storefront {
         self.jobs.cancel(id)
     }
 
+    pub fn jobs(&self) -> impl Iterator<Item = (&Job, JobStatus)> {
+        self.job.iter().map(|job| (job, JobStatus::active(job)))
+            .chain(self.queue.iter().map(|job| (job, JobStatus::Queued)))
+    }
+
+    pub fn job_for(&self, repo: &str) -> Option<(&Job, JobStatus)> {
+        self.jobs().find(|(job, _)| job.repo.eq_ignore_ascii_case(repo))
+    }
+
     /// The Store opens: the lists, unless read a moment ago, and the updates.
     pub fn enter(&mut self, now: f64) {
         self.origins = self.store.origins();
@@ -313,7 +378,7 @@ impl Storefront {
     pub fn loading(&self) -> bool {
         matches!(self.home, Load::Loading)
             || self.resolving.is_some()
-            || self.job.is_some()
+            || self.job.as_ref().is_some_and(|job| JobStatus::active(job).spinning())
             || self.art_running > 0
             || self.detail.as_ref().is_some_and(|d| matches!(d.data, Load::Loading))
             || self.search.as_ref().is_some_and(|s| matches!(s.results, Some(Load::Loading)))
@@ -594,13 +659,14 @@ impl Storefront {
     /// What the open page offers, given what kind of gizlet with its ID is installed.
     pub fn offers(&self, installed: Option<Kind>) -> Vec<Offer> {
         let Some(detail) = &self.detail else { return Vec::new() };
+        if let Some((job, _)) = self.job_for(&detail.repo) {
+            return if job.can_cancel && !job.cancelling {
+                vec![Offer::CancelDownload(job.id.clone())]
+            } else {
+                Vec::new()
+            };
+        }
         let Some(summary) = detail.summary() else { return Vec::new() };
-        if let Some(job) = self.job.as_ref().filter(|j| j.repo == detail.repo) {
-            return vec![if job.removing { Offer::Busy(None) } else { Offer::Busy(job.progress) }];
-        }
-        if self.queue.iter().any(|j| j.repo == detail.repo) {
-            return vec![Offer::Queued];
-        }
         let Some(kind) = installed else {
             let available = detail.data.ready().is_none_or(|d| d.package_here().is_some());
             return if available { vec![Offer::Install] } else { Vec::new() };
@@ -858,5 +924,49 @@ mod tests {
         assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Actions(2));
         s.move_detail(Action::Down, 3);
         assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::About);
+    }
+
+    #[test]
+    fn the_page_offers_cancellation_while_the_matching_job_can_stop() {
+        let mut store = front();
+        store.open("github.com/o/a", Some(card("a")));
+        let mut job = Job::from(&Request {
+            repo: "github.com/O/A".into(),
+            id: "dev.a".into(),
+            name: "A".into(),
+            operation: Operation::Install(Kind::App),
+        });
+        let cancel = [Offer::CancelDownload(job.id.clone())];
+        store.queue.push(job.clone());
+        assert!(matches!(store.job_for("github.com/o/a"), Some((_, JobStatus::Queued))));
+        assert_eq!(store.offers(None), cancel);
+        assert!(store.job_for("github.com/o/b").is_none());
+
+        store.queue.clear();
+        store.job = Some(job.clone());
+        assert!(matches!(store.job_for("github.com/o/a"), Some((_, JobStatus::Preparing))));
+        assert_eq!(store.offers(None), cancel);
+
+        job.progress = Some(Progress::Downloading(0, 100));
+        store.job = Some(job.clone());
+        let (_, status) = store.job_for("github.com/o/a").unwrap();
+        assert_eq!(status.fraction(), Some(0.0));
+        assert_eq!(status.label(Language::En), "Downloading 0%");
+        assert_eq!(store.offers(None), cancel);
+
+        job.can_cancel = false;
+        job.cancelling = true;
+        store.job = Some(job.clone());
+        assert!(matches!(store.job_for("github.com/o/a"), Some((_, JobStatus::Cancelling))));
+        assert!(store.offers(None).is_empty());
+
+        job.cancelling = false;
+        job.progress = Some(Progress::Installing);
+        store.job = Some(job);
+        assert!(matches!(store.job_for("github.com/o/a"), Some((_, JobStatus::Installing))));
+        assert!(store.offers(None).is_empty());
+
+        store.job = None;
+        assert_eq!(store.offers(None), [Offer::Install]);
     }
 }

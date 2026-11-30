@@ -136,6 +136,11 @@ impl Tile {
         self.stroke(p, -2.0, 0.0, alpha(p.pal.line, 0.5));
     }
 
+    /// Covers the tile, within its contour, with `color`.
+    pub fn shade(&self, p: &Painter, color: Color) {
+        self.fill(p, 0.0, color);
+    }
+
     pub fn focus(&self, p: &Painter, pop: f32) {
         let gap = 2.5 + pop * 2.0;
         let color = focus_color(p);
