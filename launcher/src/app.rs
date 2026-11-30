@@ -931,6 +931,8 @@ impl App {
                 self.refocus(focused);
             }
         }
+        self.update_services();
+        self.update_store();
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
             self.power_after_update = None;
             // The Store may have started work while the download stopped.
@@ -940,8 +942,6 @@ impl App {
                 self.system.send(Request::Power(action));
             }
         }
-        self.update_services();
-        self.update_store();
         self.update_profiles();
         if !events.is_empty() {
             let focused = self.focused_item();
@@ -2854,7 +2854,12 @@ mod tests {
         assert_eq!(app.power_after_update, Some(PowerAction::PowerOff), "waits for the download to stop");
 
         // The Store started work while the download stopped: it is not interrupted.
-        app.store.remove("", "dev.example.missing", "Missing");
+        app.store.job = Some(gizlet_launcher::store_jobs::Job::from(&gizlet_launcher::store_jobs::Request {
+            repo: "github.com/example/game".into(),
+            id: "dev.example.game".into(),
+            name: "Game".into(),
+            operation: gizlet_launcher::store_jobs::Operation::Install(apps::Kind::App),
+        }));
         assert!(app.store.busy());
         send.send(UpdateEvent::Staged(Err(ota::CANCELLED.into()))).unwrap();
         assert!(app.update(&Input::default(), 0.01));
