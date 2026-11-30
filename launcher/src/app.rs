@@ -1586,6 +1586,11 @@ impl App {
 
     /// Does what the open Store page offers.
     fn store_offer(&mut self, offer: Offer) {
+        if let Offer::CancelDownload(id) = &offer {
+            let result = self.store.cancel(id);
+            self.store_job_result(result);
+            return;
+        }
         let Some(detail) = &self.store.detail else { return };
         let Some(summary) = detail.summary() else { return };
         let (repo, id) = (detail.repo.clone(), summary.id.clone());
@@ -1620,7 +1625,7 @@ impl App {
                 ];
                 self.dialog = Some(Dialog { title: title.fmt(l, &[&name]), buttons, focus: 1, opened: self.time });
             }
-            Offer::Busy(_) | Offer::Queued => {}
+            Offer::CancelDownload(_) => unreachable!(),
         }
     }
 
@@ -2233,7 +2238,6 @@ impl App {
     }
 
     fn store_settings(&self) -> Vec<Item> {
-        use gizlet_launcher::store::Progress;
         let lang = self.lang();
         let mirror = self.store.mirror_label();
         let mirror = if mirror.is_empty() { self.automatic_mirror() } else { mirror };
@@ -2246,19 +2250,9 @@ impl App {
         if !self.store.busy() {
             items.push(Item::notice(self.t(T::StoreNoDownloads), ""));
         }
-        for (index, job) in self.store.job.iter().chain(self.store.queue.iter()).enumerate() {
-            let active = self.store.job.is_some() && index == 0;
-            let status = match (active, job.progress) {
-                (false, _) => self.t(T::StoreQueued).into(),
-                (true, _) if job.cancelling => self.t(T::StoreCancelling).into(),
-                (true, _) if job.removing => self.t(T::StoreRemoving).into(),
-                (true, Some(Progress::Installing)) => self.t(T::StoreInstalling).into(),
-                (true, Some(Progress::Downloading(bytes, total))) =>
-                    T::StoreDownloading.fmt(lang, &[&(bytes.saturating_mul(100) / total.max(1)).to_string()]),
-                (true, None) => self.t(T::StoreQueued).into(),
-            };
+        for (job, status) in self.store.jobs() {
             let id = if job.can_cancel { ItemId::StoreCancel(job.id.clone()) } else { ItemId::None };
-            items.push(Item::new(id, job.name.clone(), ItemValue::Info(status)));
+            items.push(Item::new(id, job.name.clone(), ItemValue::Info(status.label(lang))));
         }
         items
     }
