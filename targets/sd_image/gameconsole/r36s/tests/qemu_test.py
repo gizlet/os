@@ -267,7 +267,7 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.enter("/usr/lib/gizlet/launcher-release start --probe")
         console.expect(b"wifi: Ok(WifiState { on: true")
         console.expect(b'ssh: Ok(SshState { on: true, running: true, keys: Some(1), password: Some("gizlet test") })')
-        console.expect(b'clock: Ok(ClockState { zone: "Asia/Shanghai", synced: ')
+        console.expect(b'clock: Ok(ClockState { zone: "Asia/Shanghai", automatic: false, synced: ')
         console.expect(b'hostname: "r36s-test"')
         console.expect(PROMPT)
         console.stop()
@@ -288,15 +288,24 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.enter("systemctl is-active ssh iwd; /usr/lib/gizlet/gizlet-switch ssh")
         console.expect(b"\r\ninactive\r\ninactive\r\noff\r\n")
         console.expect(PROMPT)
-        # The time zone holds after a reboot and changes back as the launcher changes it.
         console.enter("date +%z; /usr/lib/gizlet/gizlet-switch timezone America/New_York && date +%Z | grep -qx -e EST -e EDT && echo new-york")
         console.expect(b"\r\n+0800\r\nnew-york\r\n")
         console.expect(PROMPT)
+        # The Launcher stores its last automatic zone behind the normal settings path.
+        console.command("cd /data/device/settings && mv timezone timezone-auto && ln -s timezone-auto timezone && sync")
         console.stop()
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
         console.enter("sleep 5; systemctl is-active ssh iwd; /usr/lib/gizlet/gizlet-switch timezone")
         console.expect(b"\r\ninactive\r\ninactive\r\nAmerica/New_York\r\n")
+        console.expect(PROMPT)
+        console.enter("date +%Z | grep -qx -e EST -e EDT && echo restored-zone; /usr/lib/gizlet/launcher-release start --probe")
+        console.expect(b"\r\nrestored-zone\r\n")
+        console.expect(b'clock: Ok(ClockState { zone: "America/New_York", automatic: true, synced: ')
+        console.expect(PROMPT)
+        console.enter("/usr/lib/gizlet/gizlet-switch timezone America/New_York && "
+                      "test ! -L /data/device/settings/timezone && echo manual-zone")
+        console.expect(b"\r\nmanual-zone\r\n")
         console.expect(PROMPT)
         # An empty name goes back to the default: gizlet, without a network adapter.
         console.enter("/usr/lib/gizlet/gizlet-switch hostname '' && echo \"[$(hostname)]\"")
