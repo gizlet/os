@@ -34,6 +34,12 @@ pub const COLUMNS: f32 = 10.0;
 const LETTERS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl@", "zxcvbnm.-_"];
 const SYMBOLS: [&str; 4] = ["1234567890", "!@#$%^&*()", "`~=+[]{}\\|", ";:'\",./<>?"];
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StoreLink {
+    Github,
+    ShortId,
+}
+
 /// What the typed text is for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Purpose {
@@ -46,7 +52,7 @@ pub enum Purpose {
     /// Words to search the Store for.
     StoreSearch,
     /// A short link or GitHub address to open in the Store.
-    StoreLink,
+    StoreLink(StoreLink),
     StoreMirror,
     /// A profile's name: of the profile with this ID, or of a new one.
     ProfileName(Option<String>),
@@ -99,7 +105,7 @@ impl Keyboard {
 
     /// Whether the text can be hidden: everything but Store searches and links.
     pub fn hideable(&self) -> bool {
-        !matches!(self.purpose, Purpose::StoreSearch | Purpose::StoreLink | Purpose::StoreMirror)
+        !matches!(self.purpose, Purpose::StoreSearch | Purpose::StoreLink(_) | Purpose::StoreMirror)
     }
 
     /// Plain text in the clear, starting from `current`.
@@ -127,7 +133,10 @@ impl Keyboard {
     }
 
     pub fn rows(&self) -> Vec<Vec<Key>> {
-        let src = if self.symbols { SYMBOLS } else { LETTERS };
+        let mut src = if self.symbols { SYMBOLS } else { LETTERS };
+        if !self.symbols && self.purpose == Purpose::StoreLink(StoreLink::Github) {
+            src[2] = "asdfghjkl/";
+        }
         let upper = self.shift && !self.symbols;
         let mut rows: Vec<Vec<Key>> = src
             .iter()

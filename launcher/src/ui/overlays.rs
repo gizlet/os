@@ -75,7 +75,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             }
             DialogAction::Power(PowerAction::Reboot) => icons::restart(p, icon_x, cy, 26.0, ic),
             DialogAction::Power(PowerAction::PowerOff) | DialogAction::Quit => icons::power(p, icon_x, cy, 26.0, ic),
-            DialogAction::InstallUpdate | DialogAction::StoreInstall { .. } | DialogAction::ProfileSwitchAsk(_) => icons::chevron(p, icon_x, cy, 26.0, true, ic),
+            DialogAction::InstallUpdate | DialogAction::StoreLink(_) | DialogAction::StoreInstall { .. } | DialogAction::ProfileSwitchAsk(_) => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) => icons::restart(p, icon_x, cy, 26.0, ic),
             DialogAction::ProfileRename(_) => icons::person(p, icon_x, cy, 26.0, ic),
             DialogAction::WifiForget(_) | DialogAction::WifiDisconnect | DialogAction::ProfileDeleteAsk(_) | DialogAction::ProfileDelete(_) | DialogAction::StoreRemove { .. } | DialogAction::Close => {
