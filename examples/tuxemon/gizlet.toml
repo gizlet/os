@@ -1,9 +1,10 @@
 id = "io.gizlet.example.tuxemon"
 name = "Tuxemon"
 version = "0.5.0"
+kind = "app"
 category = "game"
 description = "Explore a pixel-art world, catch monsters and battle trainers in this open-source RPG packaged for the R36S."
-tags = ["rpg", "monster-catching", "python"]
+subcategories = ["rpg"]
 color = "#28604D"
 license = "GPL-3.0-or-later"
 runtime = 1
