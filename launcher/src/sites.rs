@@ -1,8 +1,9 @@
 //! Selects a Gizlet origin using the device's public IP country and the DNS mirror table.
 //!
 //! The public IP belongs to the network the device is on, so a complete answer
-//! is kept until the device's connections or addresses change. An incomplete
-//! one, as while the network comes up, is looked up again after [`RETRY`].
+//! is kept until the device's connections or addresses change, or for at most
+//! [`MAX_AGE`], as the router's own address can change behind them. An
+//! incomplete one, as while the network comes up, is looked up again after [`RETRY`].
 
 use crate::network;
 use serde::Deserialize;
@@ -19,6 +20,8 @@ const IPIP: &str = "https://myip.ipip.net/json";
 const MYIP: &str = "https://api.myip.la/en?json";
 /// How soon an incomplete lookup is tried again on the same network.
 pub const RETRY: Duration = Duration::from_secs(30);
+/// How long a complete lookup holds on the same network.
+pub const MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const RESOLVERS: [&str; 2] = [
     "https://doh.pub/dns-query?name=sites.gizlet.io&type=TXT",
     "https://cloudflare-dns.com/dns-query?name=sites.gizlet.io&type=TXT",
@@ -49,7 +52,7 @@ impl Selection {
 
     /// Still describes the network `network` identifies.
     pub fn holds_on(&self, network: u64) -> bool {
-        self.network == network && (self.complete || self.checked.elapsed() < RETRY)
+        self.network == network && self.checked.elapsed() < if self.complete { MAX_AGE } else { RETRY }
     }
 
     pub(crate) fn origin(&self) -> String {
@@ -352,6 +355,11 @@ mod tests {
         assert_eq!(selection.origin(), DEFAULT);
         assert!(selection.holds_on(1), "a complete answer holds while the network stays");
         assert!(!selection.holds_on(2), "another network needs another lookup");
+        let mut aged = selection.clone();
+        aged.checked -= RETRY;
+        assert!(aged.holds_on(1));
+        aged.checked -= MAX_AGE;
+        assert!(!aged.holds_on(1), "the router's address may have changed");
     }
 
     #[test]

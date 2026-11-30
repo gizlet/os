@@ -91,8 +91,9 @@ mod lookup {
     use std::time::Instant;
 
     /// The time zone of the public IP belongs to the network: once found it
-    /// is looked up again only on another network, and a failed lookup after
-    /// [`sites::RETRY`](gizlet_launcher::sites::RETRY).
+    /// is looked up again on another network or after
+    /// [`sites::MAX_AGE`](gizlet_launcher::sites::MAX_AGE), and a failed
+    /// lookup after [`sites::RETRY`](gizlet_launcher::sites::RETRY).
     #[derive(Default)]
     pub(super) struct Lookup {
         /// The network the last lookup ran on, when it finished, and whether it found a zone.
@@ -122,7 +123,10 @@ mod lookup {
             }
             let due = match self.lookup.last {
                 Some((on, _, _)) if on != network => true,
-                Some((_, at, found)) => !found && at.elapsed() >= gizlet_launcher::sites::RETRY,
+                Some((_, at, found)) => {
+                    use gizlet_launcher::sites::{MAX_AGE, RETRY};
+                    at.elapsed() >= if found { MAX_AGE } else { RETRY }
+                }
                 None => true,
             };
             if due {
