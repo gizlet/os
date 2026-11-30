@@ -71,7 +71,11 @@ const server = Bun.serve({
     }
     const fault = (await Bun.file("fault").text()).trim();
     if (fault === "signature" && path.endsWith("manifest.json.sig")) return new Response("invalid");
-    if (fault === "interrupt" && path.endsWith(".sqfs")) {
+    if ((fault === "interrupt" || fault === "interrupt-once") && path.endsWith(".sqfs")) {
+      if (fault === "interrupt-once") {
+        await Bun.write("fault", "");
+        console.log("Interrupted first Runtime transfer");
+      }
       return new Response(new ReadableStream({
         start(controller) {
           controller.enqueue(new Uint8Array(4096));
