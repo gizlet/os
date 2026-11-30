@@ -13,6 +13,7 @@ use crate::zones::{Zone, ZONES};
 use gizlet_launcher::ota;
 use gizlet_launcher::profiles::{self, Profile, Profiles};
 use gizlet_launcher::services::{self, Service};
+use gizlet_launcher::sites;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -178,6 +179,7 @@ pub enum ItemValue {
     Notice { body: String },
     /// A label with a value on the right.
     Info(String),
+    WideInfo(String),
     Button,
     Toggle(bool),
     Slider(f32),
@@ -278,6 +280,7 @@ enum UpdateState {
 
 enum UpdateEvent {
     Installed(ota::Installed),
+    Source(String),
     Checked(Result<Option<ota::Offer>, String>),
     Installing(ota::Progress),
     Staged(Result<String, String>),
@@ -288,6 +291,7 @@ struct Updates {
     installed: Option<ota::Installed>,
     work: Option<Receiver<UpdateEvent>>,
     state: UpdateState,
+    source: Option<String>,
     /// Set to stop the install's downloads.
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -299,7 +303,7 @@ impl Updates {
         }
         let (send, work) = mpsc::channel();
         std::thread::spawn(move || { let _ = send.send(UpdateEvent::Installed(ota::installed())); });
-        Some(Self { installed: None, work: Some(work), state: UpdateState::Idle, cancel: None })
+        Some(Self { installed: None, work: Some(work), state: UpdateState::Idle, source: None, cancel: None })
     }
 
     fn check(&mut self) {
@@ -307,8 +311,20 @@ impl Updates {
         let Some(installed) = self.installed.clone() else { return };
         let (send, work) = mpsc::channel();
         self.state = UpdateState::Checking;
+        self.source = None;
         self.work = Some(work);
-        std::thread::spawn(move || { let _ = send.send(UpdateEvent::Checked(ota::check(&installed))); });
+        std::thread::spawn(move || {
+            let source = sites::selection();
+            let _ = send.send(UpdateEvent::Source(source.host().into()));
+            let _ = send.send(UpdateEvent::Checked(ota::check_with_source(&installed, &source)));
+        });
+    }
+
+    fn active_source(&self) -> Option<&str> {
+        match self.state {
+            UpdateState::Checking | UpdateState::Available(_) | UpdateState::Installing(_) => self.source.as_deref(),
+            _ => None,
+        }
     }
 
     fn install(&mut self) {
@@ -367,6 +383,10 @@ impl Updates {
             UpdateEvent::Installed(installed) => {
                 self.installed = Some(installed);
                 UpdateState::Idle
+            }
+            UpdateEvent::Source(source) => {
+                self.source = Some(source);
+                return true;
             }
             UpdateEvent::Checked(Ok(Some(offer))) => UpdateState::Available(offer),
             UpdateEvent::Checked(Ok(None)) => UpdateState::Current,
@@ -566,6 +586,8 @@ pub struct App {
     pub snapshot: Option<Snapshot>,
     system: System,
     updates: Option<Updates>,
+    source: Option<sites::Selection>,
+    source_work: Option<Receiver<sites::Selection>>,
     /// The restart or power off chosen during an update's download, sent
     /// once the download stops.
     power_after_update: Option<PowerAction>,
@@ -618,6 +640,8 @@ impl App {
             release,
             system: System::start(prefix.clone()),
             updates: None,
+            source: None,
+            source_work: None,
             power_after_update: None,
             services: ServicesUi::new(prefix.clone()),
             profiles: ProfilesUi::read(&prefix),
@@ -936,8 +960,34 @@ impl App {
 
         let before = self.place();
         let keep = self.handle_input(input, dt);
+        self.update_source();
         self.hear(&before, input);
         keep
+    }
+
+    fn update_source(&mut self) {
+        if let Some(work) = &self.source_work {
+            match work.try_recv() {
+                Ok(source) => {
+                    self.source = Some(source);
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+            self.source_work = None;
+        }
+        if self.page() == Page::Settings
+            && (self.focused_category() == Category::Store
+                || (self.focused_category() == Category::System && self.updates.is_some()))
+            && !self.source.as_ref().is_some_and(sites::Selection::is_fresh)
+        {
+            let (send, work) = mpsc::channel();
+            self.source_work = Some(work);
+            std::thread::spawn(move || {
+                let _ = send.send(sites::selection());
+            });
+        }
     }
 
     /// Reads the services while their page is open, and takes in
@@ -2147,16 +2197,34 @@ impl App {
         }
     }
 
+    fn automatic_mirror(&self) -> &str {
+        self.source.as_ref().map(sites::Selection::host).unwrap_or_else(|| self.t(T::SourceDetecting))
+    }
+
+    fn public_ip_items(&self, items: &mut Vec<Item>) {
+        let (ip, country) = match &self.source {
+            Some(source) => {
+                let unavailable = self.t(T::SourceUnavailable);
+                let ip = source.ip.map(|ip| ip.to_string()).unwrap_or_else(|| unavailable.into());
+                (ip, source.country.as_deref().unwrap_or(unavailable))
+            }
+            None => (self.t(T::SourceDetecting).into(), self.t(T::SourceDetecting)),
+        };
+        items.push(Item::new(ItemId::None, self.t(T::PublicIp), ItemValue::WideInfo(ip)));
+        items.push(Item::new(ItemId::None, self.t(T::IpCountry), ItemValue::WideInfo(country.into())));
+    }
+
     fn store_settings(&self) -> Vec<Item> {
         use gizlet_launcher::store::Progress;
         let lang = self.lang();
         let mirror = self.store.mirror_label();
-        let mirror = if mirror.is_empty() { self.t(T::StoreMirrorAutomatic) } else { mirror };
+        let mirror = if mirror.is_empty() { self.automatic_mirror() } else { mirror };
         let mut items = vec![
-            Item::new(ItemId::StoreMirror, self.t(T::StoreMirror), ItemValue::Info(mirror.into())),
+            Item::new(ItemId::StoreMirror, self.t(T::StoreMirror), ItemValue::WideInfo(mirror.into())),
             Item::new(ItemId::StoreMirrorReset, self.t(T::StoreMirrorReset), ItemValue::Button),
-            Item::section(self.t(T::StoreDownloadCenter)),
         ];
+        self.public_ip_items(&mut items);
+        items.push(Item::section(self.t(T::StoreDownloadCenter)));
         if !self.store.busy() {
             items.push(Item::notice(self.t(T::StoreNoDownloads), ""));
         }
@@ -2434,6 +2502,9 @@ impl App {
         let unknown = t(T::Unknown);
         items.push(Item::info(t(T::OtaRuntime), installed.runtime_tag.as_deref().unwrap_or(unknown)));
         items.push(Item::info(t(T::OtaLauncher), launcher_tag.as_deref().unwrap_or(unknown)));
+        self.public_ip_items(items);
+        let mirror = updates.active_source().unwrap_or_else(|| self.automatic_mirror());
+        items.push(Item::new(ItemId::None, t(T::OtaMirror), ItemValue::WideInfo(mirror.into())));
         if let Some(tag) = &installed.pending {
             items.push(Item::notice(T::OtaStaged.fmt(lang, &[tag]), t(T::OtaRestart)));
             items.push(Item::new(ItemId::RestartUpdate, t(T::Reboot), ItemValue::Button));
@@ -2633,7 +2704,7 @@ mod tests {
         let prefix = test_prefix("ota-spinner");
         let mut app = App::with_prefix(prefix.clone(), None);
         let (send, work) = mpsc::channel();
-        app.updates = Some(Updates { installed: None, work: Some(work), state: UpdateState::Idle, cancel: None });
+        app.updates = Some(Updates { installed: None, work: Some(work), state: UpdateState::Idle, source: None, cancel: None });
         assert!(!app.animating());
 
         app.push(Page::Settings);
@@ -2669,7 +2740,7 @@ mod tests {
         assert_eq!(version_rows(&app), vec![Item::info(app.t(T::Version), "v1.2.3")]);
 
         let (_send, work) = mpsc::channel();
-        app.updates = Some(Updates { installed: None, work: Some(work), state: UpdateState::Idle, cancel: None });
+        app.updates = Some(Updates { installed: None, work: Some(work), state: UpdateState::Idle, source: None, cancel: None });
         assert!(version_rows(&app).is_empty());
         app.updates.as_mut().unwrap().installed = Some(installed());
         assert_eq!(version_rows(&app), vec![Item::info(app.t(T::OtaLauncher), "v1.2.3")]);
@@ -2685,9 +2756,28 @@ mod tests {
             installed: Some(installed()),
             work: Some(work),
             state: UpdateState::Installing(phase),
+            source: None,
             cancel: Some(cancel.clone()),
         });
         (send, cancel)
+    }
+
+    #[test]
+    fn settings_show_the_ota_download_source_and_store_override_independently() {
+        let prefix = test_prefix("settings-sources");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (send, _) = downloading_update(&mut app, ota::Progress::Runtime(10));
+        send.send(UpdateEvent::Source("gizlet.cc".into())).unwrap();
+        assert!(app.updates.as_mut().unwrap().poll());
+        app.set_store_mirror("custom.example");
+
+        assert!(app.settings_items(Category::System).contains(&Item::new(
+            ItemId::None, app.t(T::OtaMirror), ItemValue::WideInfo("gizlet.cc".into()),
+        )));
+        assert!(app.settings_items(Category::Store).contains(&Item::new(
+            ItemId::StoreMirror, app.t(T::StoreMirror), ItemValue::WideInfo("custom.example".into()),
+        )));
+        let _ = std::fs::remove_dir_all(prefix);
     }
 
     #[test]

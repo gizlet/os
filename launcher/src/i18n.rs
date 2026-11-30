@@ -77,7 +77,6 @@ strings! {
     StoreNoDownloads => "没有下载任务", "No downloads";
     StoreMirror => "镜像域名", "Mirror domain";
     StoreMirrorInvalid => "请输入域名，例如 mirror.example.com", "Enter a domain like mirror.example.com";
-    StoreMirrorAutomatic => "自动", "Automatic";
     StoreMirrorReset => "恢复自动选择", "Restore automatic selection";
     StoreMirrorBusy => "请先等待或取消 Store 任务", "Finish or cancel Store tasks first";
     StoreCancelDownload => "取消下载", "Cancel download";
@@ -154,6 +153,11 @@ strings! {
     OtaTitle => "系统更新", "System updates";
     OtaRuntime => "运行时", "Runtime";
     OtaLauncher => "启动器和 CLI", "Launcher and CLI";
+    PublicIp => "公网 IP", "Public IP";
+    IpCountry => "IP 国家或地区", "IP country/region";
+    OtaMirror => "更新镜像", "Update mirror";
+    SourceDetecting => "检测中…", "Detecting…";
+    SourceUnavailable => "无法获取", "Unavailable";
     OtaBoth => "运行时、启动器和 CLI", "Runtime, Launcher and CLI";
     OtaReading => "正在读取版本…", "Reading versions…";
     OtaCheck => "检查更新", "Check for updates";
