@@ -45,28 +45,41 @@ fn receive(queue: &Queue, mut stream: UnixStream) -> io::Result<()> {
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 mod systemd {
     use super::*;
+    use crate::store::{sha256_hex, Error};
     use crate::store_jobs::Job;
-    use crate::{apps, store::Error};
+    use crate::apps;
     use std::os::fd::FromRawFd;
     use std::os::unix::net::UnixListener;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    const SOCKET: &str = "/run/gizlet-store-jobs.sock";
-
-    pub struct Remote;
+    pub struct Remote {
+        prefix: PathBuf,
+        unit: String,
+        socket: PathBuf,
+    }
 
     impl Remote {
+        pub fn new(library: &apps::Library) -> Self {
+            let prefix = library.prefix().to_owned();
+            let unit = if prefix == Path::new("/data") {
+                "gizlet-store-jobs".into()
+            } else {
+                format!("gizlet-store-jobs-{}", sha256_hex(prefix.as_os_str().as_encoded_bytes()))
+            };
+            let socket = PathBuf::from(format!("/run/{unit}.sock"));
+            Self { prefix, unit, socket }
+        }
+
         fn send<Response: DeserializeOwned>(&self, command: Command) -> Result<Response, Error> {
-            UnixStream::connect(SOCKET).and_then(|stream| exchange(stream, command))
+            UnixStream::connect(&self.socket).and_then(|stream| exchange(stream, command))
                 .map_err(|error| Error::Other(format!("Store service: {error}")))
         }
 
         pub fn submit(&self, requests: Vec<Request>) -> Result<Vec<Job>, Error> {
-            if !Path::new(SOCKET).exists() {
+            if !self.socket.exists() {
                 let mut start = std::process::Command::new("/usr/bin/systemd-run");
                 start.args([
                     "--quiet",
-                    "--unit=gizlet-store-jobs",
                     "--service-type=exec",
                     "--property=Nice=10",
                     "--property=IOSchedulingClass=idle",
@@ -74,12 +87,11 @@ mod systemd {
                     "--socket-property=RemoveOnStop=yes",
                     "--expand-environment=no",
                 ]);
-                start.arg(format!("--socket-property=ListenStream={SOCKET}"));
-                if std::env::var_os("GIZLET_PREFIX").is_some() {
-                    let mut assignment = std::ffi::OsString::from("--setenv=GIZLET_PREFIX=");
-                    assignment.push(apps::prefix());
-                    start.arg(assignment);
-                }
+                start.arg(format!("--unit={}", self.unit));
+                start.arg(format!("--socket-property=ListenStream={}", self.socket.display()));
+                let mut prefix = std::ffi::OsString::from("--setenv=GIZLET_PREFIX=");
+                prefix.push(&self.prefix);
+                start.arg(prefix);
                 if let Some(api) = std::env::var_os("GIZLET_STORE_API") {
                     let mut assignment = std::ffi::OsString::from("--setenv=GIZLET_STORE_API=");
                     assignment.push(api);
@@ -87,7 +99,7 @@ mod systemd {
                 }
                 let output = start.args(["/usr/bin/gizlet", "store", "worker"]).output()
                     .map_err(|error| Error::Other(format!("cannot start Store service: {error}")))?;
-                if !output.status.success() && !Path::new(SOCKET).exists() {
+                if !output.status.success() && !self.socket.exists() {
                     return Err(Error::Other(format!("cannot start Store service: {}", String::from_utf8_lossy(&output.stderr).trim())));
                 }
             }
@@ -99,7 +111,7 @@ mod systemd {
         }
 
         pub fn snapshot(&self) -> Result<Snapshot, Error> {
-            if !Path::new(SOCKET).exists() {
+            if !self.socket.exists() {
                 return Ok(Snapshot::default());
             }
             self.send(Command::Snapshot)

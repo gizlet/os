@@ -214,7 +214,7 @@ impl Storefront {
     pub fn new(library: &Library, prefix: PathBuf) -> Storefront {
         let store = Store::new(library);
         #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-        let jobs = Jobs::Remote(gizlet_launcher::store_jobs::Remote);
+        let jobs = Jobs::Remote(gizlet_launcher::store_jobs::Remote::new(library));
         #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
         let jobs = Jobs::Local(Queue::new(prefix.clone(), Some(store.clone())));
         Storefront::with_store(store, prefix, jobs)
