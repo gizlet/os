@@ -1,11 +1,13 @@
 use crate::sites;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+pub mod jobs;
 
 const STORE: &str = "/data/device/ota";
 const SIGNERS: &str = "/usr/lib/gizlet/launcher/allowed_signers";
@@ -80,7 +82,7 @@ impl Installed {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Progress {
     Runtime(u8),
     Launcher(u8),
@@ -338,16 +340,22 @@ fn check_at(current: &Installed, origin: &str) -> Result<Option<Offer>, String> 
     if !valid_tag(tag) || !matches(&release.manifest_url, &manifest_path) {
         return Err("Invalid release URL".into());
     }
+    let signature_path = format!("{manifest_path}.sig");
+    let has_signature = release.signature_url.as_deref().is_some_and(|url| matches(url, &signature_path));
+    read_offer(current, origin, tag, &work, has_signature)
+}
+
+fn read_offer(current: &Installed, origin: &str, tag: &str, work: &Temp, has_signature: bool) -> Result<Option<Offer>, String> {
+    let manifest_path = format!("/assets/releases/{tag}/manifest.json");
     let manifest_file = work.0.join("manifest.json");
     download(&format!("{origin}{manifest_path}"), &manifest_file, 64 * 1024, None)?;
     let manifest: Manifest = serde_json::from_reader(File::open(&manifest_file).map_err(error)?).map_err(error)?;
     if manifest.ota.is_some() {
-        let signature_path = format!("{manifest_path}.sig");
-        if !release.signature_url.as_deref().is_some_and(|url| matches(url, &signature_path)) {
+        if !has_signature {
             return Err("Invalid release signature URL".into());
         }
         let signature = work.0.join("manifest.json.sig");
-        download(&format!("{origin}{signature_path}"), &signature, 4096, None)?;
+        download(&format!("{origin}{manifest_path}.sig"), &signature, 4096, None)?;
         verify_manifest(&manifest_file, &signature)?;
     }
     let offer = offer(manifest, tag, current)?;
@@ -392,6 +400,9 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::symlink;
 
+    if cancel.load(Ordering::Acquire) {
+        return Err(CANCELLED.into());
+    }
     if !Path::new("/run/gizlet-data.ready").is_file() {
         return Err("The data partition is not mounted".into());
     }
@@ -432,10 +443,10 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     }
     progress(Progress::Launcher(0));
     fetch_artifact(offer, &offer.launcher, &bundle, cancel, |percent| progress(Progress::Launcher(percent)))?;
+    progress(Progress::Verify);
     if cancel.load(Ordering::Acquire) {
         return Err(CANCELLED.into());
     }
-    progress(Progress::Verify);
     run(
         Command::new("/usr/lib/gizlet/launcher-release")
             .arg("stage").arg(&bundle).arg(work.0.join("launcher")).arg(&offer.tag[1..]),

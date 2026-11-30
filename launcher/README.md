@@ -188,7 +188,7 @@ Every service provides a settings program, its own full-screen interface for sig
 
 ## Updating the Launcher and CLI
 
-On an OTA-capable card, open **Settings → System → System updates**. It shows the release tags of the running Runtime and the Launcher and CLI bundle. An artifact without release metadata shows **Unknown**. Check for updates, confirm the download, then restart when it is ready. The new Runtime and Launcher with its CLI start together. The system keeps the previous working pair until the new Launcher draws its first frame. A failed or interrupted trial restores the previous pair and shows the rolled-back release in Settings.
+On an OTA-capable card, open **Settings → System → System updates**. It shows the release tags of the running Runtime and the Launcher and CLI bundle. An artifact without release metadata shows **Unknown**. Check for updates and choose **Download in background**. The download and verification continue while you play an app or leave the Launcher. Return to System updates to see progress or cancel before staging starts. The update does not restart the device. Once it is ready, choose **Restart to finish the update** to start the new Runtime and Launcher with its CLI together. The system keeps the previous working pair until the new Launcher draws its first frame. A failed or interrupted trial restores the previous pair and shows the rolled-back release in Settings.
 
 OTA updates the Runtime and Launcher on the data partition. The card writer updates the base, kernel and boot files. With a custom `boot.ini`, the update trial waits until the default Launcher entry runs.
 

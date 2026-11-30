@@ -308,6 +308,13 @@ pub struct System {
 }
 
 impl System {
+    #[cfg(test)]
+    pub fn for_test() -> (Self, Receiver<Request>) {
+        let (tx, requests) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        (Self { tx, rx }, requests)
+    }
+
     /// Detects devices and starts the worker. `storage_root` is the folder whose disk is reported.
     pub fn start(storage_root: PathBuf) -> System {
         let (req_tx, req_rx) = mpsc::channel::<Request>();
