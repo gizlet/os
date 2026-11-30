@@ -18,6 +18,12 @@
  * - When the kernel cannot sleep, the screen stays off instead, and a button
  *   press turns it on again. Sticks do not wake it.
  *
+ * Apps hold the device through /run/gizlet/power.sock (lease.h): awake, with
+ * the idle timer stopped, or with the backlight off and the inputs left to
+ * them while they play, such as an audio app with its screen locked. A lease
+ * lasts as long as its connection, so an app that exits or crashes gives the
+ * device back to the timer. A nearly empty battery ends every lease.
+ *
  * It runs on the system, not in the launcher, so the timer also runs while an
  * app has the screen. The file is read again whenever it changes.
  */
@@ -34,13 +40,18 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "idle.h"
+#include "lease.h"
 
 #define MAX_DEVICES 32
+#define MAX_CLIENTS 8
+#define SOCKET_PATH "/run/gizlet/power.sock"
 #define DIM_SECONDS 15
 #define DEFAULT_SLEEP_AFTER 300
 #define RESCAN_MS 2000
@@ -75,6 +86,21 @@ static enum screen_state screen = SCREEN_ON;
 static int saved_brightness = -1;
 static int grabbed;
 static volatile sig_atomic_t stopping, sleep_requested;
+
+/* Apps holding a lease, each on its own connection. */
+struct client {
+    int fd;
+    enum lease lease;
+    char line[64];
+    size_t len;
+};
+
+static struct client clients[MAX_CLIENTS];
+static int nclients;
+static int listen_fd = -1;
+/* The backlight is off for a lease, with the screen otherwise on. */
+static int blanked;
+static int blank_brightness = -1;
 
 static long long now_ms(void) {
     struct timespec t;
@@ -235,7 +261,9 @@ static void grab(int on) {
 
 static void set_screen(enum screen_state next) {
     if (next == screen) return;
-    if (screen == SCREEN_ON) saved_brightness = read_int(backlight, "brightness");
+    if (screen == SCREEN_ON) saved_brightness = blanked ? blank_brightness : read_int(backlight, "brightness");
+    /* Whatever the lease asked of the backlight is redone after this. */
+    blanked = 0;
     int max = read_int(backlight, "max_brightness");
     if (next == SCREEN_ON) {
         write_int(backlight, "bl_power", 0);
@@ -255,6 +283,119 @@ static void set_screen(enum screen_state next) {
     printf("gizlet-power: screen %s\n", names[next]);
     fflush(stdout);
     screen = next;
+}
+
+/* Turns the backlight off for a lease, or back on, without grabbing the
+ * inputs: the app keeps reading them. */
+static void set_blank(int on) {
+    if (on == blanked) return;
+    if (on) {
+        blank_brightness = read_int(backlight, "brightness");
+        write_int(backlight, "bl_power", 4);
+        write_int(backlight, "brightness", 0);
+    } else {
+        write_int(backlight, "bl_power", 0);
+        if (blank_brightness > 0) write_int(backlight, "brightness", blank_brightness);
+    }
+    blanked = on;
+    printf("gizlet-power: backlight %s for an app\n", on ? "off" : "on");
+    fflush(stdout);
+}
+
+/* The socket apps connect to, at GIZLET_POWER_SOCKET or SOCKET_PATH. Every
+ * user may connect: any app may need the screen off while it plays. */
+static void open_socket(void) {
+    const char *path = getenv("GIZLET_POWER_SOCKET");
+    if (!path || !*path) {
+        path = SOCKET_PATH;
+        mkdir("/run/gizlet", 0755);
+    }
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (strlen(path) >= sizeof addr.sun_path) return;
+    strcpy(addr.sun_path, path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    unlink(path);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || chmod(path, 0666) != 0 || listen(fd, 4) != 0) {
+        fprintf(stderr, "gizlet-power: cannot listen on %s: %s\n", path, strerror(errno));
+        close(fd);
+        return;
+    }
+    listen_fd = fd;
+}
+
+static void close_client(int i) {
+    close(clients[i].fd);
+    clients[i] = clients[--nclients];
+}
+
+static void accept_clients(void) {
+    int fd;
+    while (listen_fd >= 0 && (fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
+        if (nclients == MAX_CLIENTS) {
+            close(fd);
+            continue;
+        }
+        clients[nclients++] = (struct client){.fd = fd, .lease = LEASE_NONE};
+    }
+}
+
+/* Sends LINE to the clients whose lease LEASE_FILTER accepts. */
+static void notify(const char *line, int (*lease_filter)(enum lease)) {
+    for (int i = 0; i < nclients; i++) {
+        if (lease_filter && !lease_filter(clients[i].lease)) continue;
+        send(clients[i].fd, line, strlen(line), MSG_NOSIGNAL | MSG_DONTWAIT);
+    }
+}
+
+/* Reads what client I sent. False when it hung up. */
+static int read_client(int i) {
+    struct client *c = &clients[i];
+    char buf[256];
+    ssize_t n;
+    while ((n = recv(c->fd, buf, sizeof buf, MSG_DONTWAIT)) > 0) {
+        for (ssize_t k = 0; k < n; k++) {
+            if (buf[k] != '\n') {
+                /* An overlong line is dropped whole. */
+                if (c->len < sizeof c->line - 1) c->line[c->len] = buf[k];
+                c->len++;
+                continue;
+            }
+            if (c->len < sizeof c->line) {
+                c->line[c->len] = 0;
+                enum request r = lease_parse(c->line);
+                if (r == REQUEST_SLEEP) sleep_requested = 1;
+                c->lease = lease_apply(c->lease, r);
+            }
+            c->len = 0;
+        }
+    }
+    return !(n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR));
+}
+
+static enum lease held_lease(void) {
+    enum lease l = LEASE_NONE;
+    for (int i = 0; i < nclients; i++) l = lease_combine(l, clients[i].lease);
+    return l;
+}
+
+/* The battery's charge in percent, or -1 when there is no battery. */
+static int battery_percent(void) {
+    struct dirent **names;
+    int n = scandir("/sys/class/power_supply", &names, NULL, alphasort);
+    if (n < 0) return -1;
+    int percent = -1;
+    for (int i = 0; i < n; i++) {
+        char dir[320], type[32], scope[32];
+        snprintf(dir, sizeof dir, "/sys/class/power_supply/%.200s", names[i]->d_name);
+        if (percent < 0 && names[i]->d_name[0] != '.' && read_str(dir, "type", type, sizeof type) &&
+            strcmp(type, "Battery") == 0 && !(read_str(dir, "scope", scope, sizeof scope) && strcmp(scope, "Device") == 0)) {
+            percent = read_int(dir, "capacity");
+        }
+        free(names[i]);
+    }
+    free(names);
+    return percent;
 }
 
 /* Whether a button was pressed since the inputs were grabbed. The events are
@@ -421,6 +562,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGUSR1, &sa, NULL);
+    open_socket();
 
     long long last_use = now_ms(), last_event = last_use, last_scan = 0, settle_until = 0;
     /* A sleep asked for by the power key or SIGUSR1, once every button is up
@@ -447,8 +589,21 @@ int main(int argc, char **argv) {
                     set_screen(SCREEN_ON);
                 }
             }
+            if (lease_keeps_awake(held_lease()) && lease_battery_low(external, battery_percent())) {
+                puts("gizlet-power: battery low; the apps' leases end");
+                fflush(stdout);
+                notify("battery-low\n", lease_keeps_awake);
+                for (int i = 0; i < nclients; i++) clients[i].lease = LEASE_NONE;
+            }
         }
         int seconds = sleep_after_seconds(config, external);
+        enum lease hold = held_lease();
+        /* An app holds the device: no dimming and no idle sleep, and the timer
+         * starts afresh when it lets go. */
+        if (lease_keeps_awake(hold)) {
+            seconds = 0;
+            last_use = last_event = t;
+        }
         if (sleep_requested) {
             sleep_requested = 0;
             if (!pending) pending_since = t;
@@ -479,6 +634,7 @@ int main(int argc, char **argv) {
             continue;
         }
         set_screen(next);
+        set_blank(lease_blanks(hold) && screen == SCREEN_ON);
         off_at = last_use + (long long)seconds * 1000;
         dim_at = off_at - (seconds > DIM_SECONDS * 2 ? DIM_SECONDS * 1000 : 0);
 
@@ -488,13 +644,24 @@ int main(int argc, char **argv) {
         if (pending && PENDING_MS < wait) wait = PENDING_MS;
         if (grabbed && screen != SCREEN_OFF && t < settle_until && settle_until - t < wait) wait = settle_until - t;
         if (wait < 0) wait = 0;
-        struct pollfd fds[MAX_DEVICES];
+        struct pollfd fds[MAX_DEVICES + 1 + MAX_CLIENTS];
         for (int i = 0; i < ndevices; i++) fds[i] = (struct pollfd){.fd = devices[i].fd, .events = POLLIN};
-        int n = poll(fds, ndevices, (int)wait);
+        int nfds = ndevices;
+        int listen_at = nfds;
+        if (listen_fd >= 0) fds[nfds++] = (struct pollfd){.fd = listen_fd, .events = POLLIN};
+        int clients_at = nfds;
+        for (int i = 0; i < nclients; i++) fds[nfds++] = (struct pollfd){.fd = clients[i].fd, .events = POLLIN};
+        int n = poll(fds, nfds, (int)wait);
         if (n < 0 && errno != EINTR) {
             perror("gizlet-power: poll");
             break;
         }
+
+        int had_clients = nclients;
+        for (int i = had_clients - 1; i >= 0; i--) {
+            if ((fds[clients_at + i].revents & (POLLIN | POLLERR | POLLHUP)) && !read_client(i)) close_client(i);
+        }
+        if (listen_fd >= 0 && (fds[listen_at].revents & POLLIN)) accept_clients();
 
         int used = 0, pressed = 0, power = 0;
         for (int i = ndevices - 1; i >= 0; i--) {
@@ -522,14 +689,23 @@ int main(int argc, char **argv) {
                 set_screen(SCREEN_ON);
             }
             if (power && !pending) {
-                pending = 1;
-                pending_since = t;
+                if (lease_takes_power_key(held_lease())) {
+                    notify("power\n", lease_takes_power_key);
+                } else {
+                    pending = 1;
+                    pending_since = t;
+                }
             }
         }
         /* The press that woke the device stays with us until it is let go. */
         if (grabbed && screen != SCREEN_OFF && t >= settle_until && !any_key_down()) grab(0);
     }
     if (grabbed) grab(0);
+    set_blank(0);
     set_screen(SCREEN_ON);
+    if (listen_fd >= 0) {
+        const char *path = getenv("GIZLET_POWER_SOCKET");
+        unlink(path && *path ? path : SOCKET_PATH);
+    }
     return 0;
 }
