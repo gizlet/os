@@ -1,6 +1,7 @@
 //! Selects a Gizlet origin using the device's public IP country and the DNS mirror table.
 
 use serde::Deserialize;
+use std::net::IpAddr;
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -13,32 +14,69 @@ const RESOLVERS: [&str; 2] = [
     "https://doh.pub/dns-query?name=sites.gizlet.io&type=TXT",
     "https://cloudflare-dns.com/dns-query?name=sites.gizlet.io&type=TXT",
 ];
-static CURRENT: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+static CURRENT: Mutex<Option<Selection>> = Mutex::new(None);
 
-pub(crate) fn origin() -> String {
-    let mut current = CURRENT.lock().unwrap();
-    if let Some((expires, origin)) = current.as_ref() {
-        if Instant::now() < *expires {
-            return origin.clone();
-        }
-    }
-    let origin = discover();
-    let ttl = if origin.is_some() { 300 } else { 30 };
-    let origin = origin.unwrap_or_else(|| DEFAULT.into());
-    *current = Some((Instant::now() + Duration::from_secs(ttl), origin.clone()));
-    origin
+#[derive(Clone)]
+pub struct Selection {
+    pub ip: Option<IpAddr>,
+    pub country: Option<String>,
+    mirror: Option<String>,
+    expires: Instant,
 }
 
-fn discover() -> Option<String> {
-    let address: Address = request(COUNTRY, "application/json")?;
-    let country = address.location.country_code;
-    if country.len() != 2 || !country.bytes().all(|byte| byte.is_ascii_alphabetic()) {
-        return None;
+impl Selection {
+    pub fn host(&self) -> &str {
+        self.mirror.as_deref().unwrap_or(HOST)
     }
+
+    pub fn is_fresh(&self) -> bool {
+        Instant::now() < self.expires
+    }
+
+    pub(crate) fn origin(&self) -> String {
+        match &self.mirror {
+            Some(host) => format!("https://{host}"),
+            None => DEFAULT.into(),
+        }
+    }
+}
+
+pub fn selection() -> Selection {
+    let mut current = CURRENT.lock().unwrap();
+    if let Some(selection) = current.as_ref().filter(|selection| selection.is_fresh()) {
+        return selection.clone();
+    }
+    let address = request(COUNTRY, "application/json").unwrap_or_default();
+    let selection = select(address, discover_mirror);
+    *current = Some(selection.clone());
+    selection
+}
+
+pub(crate) fn origin() -> String {
+    selection().origin()
+}
+
+fn select(address: Address, mirror_for: impl FnOnce(&str) -> Option<String>) -> Selection {
+    let ip = address.ip.and_then(|ip| ip.parse().ok());
+    let location = address.location.unwrap_or_default();
+    let code = location.country_code.filter(|code| code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        .map(|code| code.to_ascii_uppercase());
+    let mirror = code.as_deref().and_then(mirror_for);
+    let country = code.map(|code| {
+        match location.country_name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() && !name.chars().any(char::is_control) => format!("{name} ({code})"),
+            _ => code,
+        }
+    });
+    let ttl = if mirror.is_some() { 300 } else { 30 };
+    Selection { ip, country, mirror, expires: Instant::now() + Duration::from_secs(ttl) }
+}
+
+fn discover_mirror(country: &str) -> Option<String> {
     let response = RESOLVERS.into_iter()
         .find_map(|url| request::<DnsResponse>(url, "application/dns-json")
             .filter(|response| response.status == 0 && !response.truncated))?;
-    response.mirror(&country).map(|domain| format!("https://{domain}"))
+    response.mirror(country)
 }
 
 fn request<T: serde::de::DeserializeOwned>(url: &str, accept: &str) -> Option<T> {
@@ -52,14 +90,16 @@ fn request<T: serde::de::DeserializeOwned>(url: &str, accept: &str) -> Option<T>
     serde_json::from_slice(&response.stdout).ok()
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Address {
-    location: Location,
+    ip: Option<String>,
+    location: Option<Location>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Location {
-    country_code: String,
+    country_code: Option<String>,
+    country_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +176,37 @@ pub fn mirror_domain(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_public_ip_and_country_when_no_mirror_is_available() {
+        let address: Address = serde_json::from_str(r#"{
+            "ip":"2001:db8::42","location":{"country_code":"jp","country_name":"Japan"}
+        }"#).unwrap();
+        let selection = select(address, |country| {
+            assert_eq!(country, "JP");
+            None
+        });
+        assert_eq!(selection.ip, "2001:db8::42".parse().ok());
+        assert_eq!(selection.country.as_deref(), Some("Japan (JP)"));
+        assert_eq!(selection.host(), HOST);
+        assert_eq!(selection.origin(), DEFAULT);
+    }
+
+    #[test]
+    fn uses_country_code_without_name_and_falls_back_when_location_is_missing() {
+        let address = serde_json::from_str(r#"{"ip":"not an IP","location":{"country_code":"CN"}}"#).unwrap();
+        let selection = select(address, |_| Some("gizlet.cc".into()));
+        assert_eq!(selection.ip, None);
+        assert_eq!(selection.country.as_deref(), Some("CN"));
+        assert_eq!(selection.host(), "gizlet.cc");
+        assert_eq!(selection.origin(), "https://gizlet.cc");
+
+        let address = serde_json::from_str(r#"{"ip":"203.0.113.42"}"#).unwrap();
+        let selection = select(address, |_| panic!("no country to look up"));
+        assert_eq!(selection.ip, "203.0.113.42".parse().ok());
+        assert_eq!(selection.country, None);
+        assert_eq!(selection.origin(), DEFAULT);
+    }
 
     #[test]
     fn matches_country_in_a_single_txt_table() {

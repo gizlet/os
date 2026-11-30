@@ -264,11 +264,18 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
     let label_x = x + PAD;
     let right = x + w - PAD;
     match &item.value {
-        ItemValue::Info(v) => {
+        ItemValue::Info(value) | ItemValue::WideInfo(value) => {
             let lw = p.measure(&item.label, size, Weight::Regular);
-            p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.text);
-            let v = p.fit(v, (right - label_x - lw - 30.0).max(60.0), size, Weight::Regular);
-            p.text_right(&v, right, cy, size, Weight::Regular, pal.dim);
+            let available = (right - label_x - lw - 30.0).max(60.0);
+            if matches!(item.value, ItemValue::WideInfo(_)) && p.measure(value, size, Weight::Regular) > available {
+                p.text_mid(&item.label, label_x, cy - 13.0, size, Weight::Regular, pal.text);
+                let value = p.fit(value, right - label_x, BODY_SIZE, Weight::Regular);
+                p.text_right(&value, right, cy + 14.0, BODY_SIZE, Weight::Regular, pal.dim);
+            } else {
+                p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.text);
+                let value = p.fit(value, available, size, Weight::Regular);
+                p.text_right(&value, right, cy, size, Weight::Regular, pal.dim);
+            }
         }
         ItemValue::Button => {
             let c = if item.id == ItemId::WifiDisconnect { pal.danger } else { pal.accent };

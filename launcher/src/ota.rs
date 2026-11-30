@@ -318,8 +318,11 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<Option<Of
 }
 
 pub fn check(current: &Installed) -> Result<Option<Offer>, String> {
-    let origin = sites::origin();
-    check_at(current, &origin)
+    check_with_source(current, &sites::selection())
+}
+
+pub fn check_with_source(current: &Installed, source: &sites::Selection) -> Result<Option<Offer>, String> {
+    check_at(current, &source.origin())
 }
 
 fn check_at(current: &Installed, origin: &str) -> Result<Option<Offer>, String> {
