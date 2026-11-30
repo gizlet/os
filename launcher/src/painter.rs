@@ -4,6 +4,8 @@
 //! `scale` maps units to window points: a 640×480 handheld, a 1280×720
 //! window and a 4K monitor all see 720 units of height, and wider screens get
 //! more units of width. `dpi` maps points to pixels on high-density displays.
+//! A `zoom` above 1 draws everything larger: the screen then holds `720 / zoom`
+//! units of height and at least `960 / zoom` of width.
 
 use crate::fonts::{Fonts, Weight};
 use crate::theme::{alpha, Palette};
@@ -19,6 +21,8 @@ const MIDLINE: f32 = 0.56;
 pub struct Painter {
     pub scale: f32,
     pub dpi: f32,
+    /// How much larger than the compact layout everything is drawn.
+    pub zoom: f32,
     /// Logical width and height.
     pub w: f32,
     pub h: f32,
@@ -44,6 +48,7 @@ impl Painter {
         let mut p = Painter {
             scale: 1.0,
             dpi: 1.0,
+            zoom: 1.0,
             w: MIN_W,
             h: DESIGN_H,
             pal,
@@ -59,7 +64,8 @@ impl Painter {
     pub fn resize(&mut self) {
         let (sw, sh) = unsafe { (ffi::GetScreenWidth() as f32, ffi::GetScreenHeight() as f32) };
         let dpi = unsafe { ffi::GetWindowScaleDPI().x }.max(1.0);
-        let scale = (sh / DESIGN_H).min(sw / MIN_W).max(0.1);
+        let zoom = self.zoom.max(0.5);
+        let scale = (sh * zoom / DESIGN_H).min(sw * zoom / MIN_W).max(0.1);
         if (scale - self.scale).abs() > 1e-4 || (dpi - self.dpi).abs() > 1e-4 {
             // Glyphs are rasterized for one pixel size; a new scale needs new atlases.
             self.fonts.clear();

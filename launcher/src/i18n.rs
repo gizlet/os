@@ -48,6 +48,8 @@ strings! {
 
     StoreUpdates => "可更新", "Updates";
     StoreUpdateAll => "全部更新", "Update All";
+    StoreDetails => "详情", "Details";
+    StoreUpdatesAvailable => "{} 个可更新", "{} updates available";
     StoreUpdate => "更新", "Update";
     StoreWait => "请等待商店完成安装。", "Wait for the Store to finish installing.";
     StoreUpdateQueued => "已开始更新", "Update queued";
@@ -80,6 +82,9 @@ strings! {
     StoreDownloadCenter => "下载中心", "Download Center";
     StoreNoDownloads => "没有下载任务", "No downloads";
     StoreMirror => "镜像域名", "Mirror domain";
+    LayoutLabel => "界面布局", "Layout";
+    LayoutCompact => "紧凑", "Compact";
+    LayoutComfort => "舒适", "Comfort";
     StoreMirrorInvalid => "请输入域名，例如 mirror.example.com", "Enter a domain like mirror.example.com";
     StoreMirrorReset => "恢复自动选择", "Restore automatic selection";
     StoreMirrorBusy => "请先等待或取消 Store 任务", "Finish or cancel Store tasks first";

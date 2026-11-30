@@ -5,7 +5,7 @@ use crate::clock;
 use crate::i18n::{human_size, T};
 use crate::input::{Action, Input, TextEvent};
 use crate::keyboard::{self, Keyboard};
-use crate::settings::{Language, Power, Settings, Theme};
+use crate::settings::{Language, Layout, Power, Settings, Theme};
 use crate::sound::Sfx;
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork, AUTO_TIME_ZONE};
@@ -72,17 +72,24 @@ impl HomeButton {
 }
 
 pub const GRID_COLUMNS: usize = 5;
+#[cfg(test)]
 pub const GRID_PAGE_SIZE: usize = GRID_COLUMNS * 3;
 
+#[cfg(test)]
 pub fn grid_step(index: usize, count: usize, action: Action) -> usize {
+    grid_step_by(index, count, action, GRID_COLUMNS, GRID_PAGE_SIZE)
+}
+
+/// Moves through a grid of `columns` across whose L and R go a `page` at a time.
+pub fn grid_step_by(index: usize, count: usize, action: Action, columns: usize, page: usize) -> usize {
     let last = count - 1;
     match action {
-        Action::Left if index % GRID_COLUMNS > 0 => index - 1,
-        Action::Right if index % GRID_COLUMNS + 1 < GRID_COLUMNS => (index + 1).min(last),
-        Action::Up if index >= GRID_COLUMNS => index - GRID_COLUMNS,
-        Action::Down if index / GRID_COLUMNS < last / GRID_COLUMNS => (index + GRID_COLUMNS).min(last),
-        Action::L => index.saturating_sub(GRID_PAGE_SIZE),
-        Action::R if index / GRID_PAGE_SIZE < last / GRID_PAGE_SIZE => (index + GRID_PAGE_SIZE).min(last),
+        Action::Left if !index.is_multiple_of(columns) => index - 1,
+        Action::Right if index % columns + 1 < columns => (index + 1).min(last),
+        Action::Up if index >= columns => index - columns,
+        Action::Down if index / columns < last / columns => (index + columns).min(last),
+        Action::L => index.saturating_sub(page),
+        Action::R if index / page < last / page => (index + page).min(last),
         _ => index,
     }
 }
@@ -151,6 +158,7 @@ pub enum ItemId {
     SshPassword,
     Brightness,
     Theme,
+    Layout,
     SleepAfter,
     SleepAfterCharging,
     Volume,
@@ -1470,7 +1478,8 @@ impl App {
                     return;
                 }
                 Action::Left | Action::Right | Action::Up | Action::Down | Action::L | Action::R if count > 0 => {
-                    self.grid_tile = grid_step(self.grid_tile, count, action);
+                    let layout = self.settings.layout;
+                    self.grid_tile = grid_step_by(self.grid_tile, count, action, layout.grid_columns(), layout.grid_page_size());
                 }
                 Action::X | Action::A => {
                     if let Some(package) = self.grid_package() {
@@ -1581,7 +1590,15 @@ impl App {
                 }
                 Action::Y => return self.store_search_keyboard(),
                 Action::X => return self.store_link_dialog(keyboard::StoreLink::Github),
-                Action::Up | Action::Down | Action::Left | Action::Right | Action::L | Action::R => self.store.move_home(action),
+                Action::Up | Action::Down | Action::Left | Action::Right | Action::L | Action::R => {
+                    self.store.move_home(action, self.settings.layout.store_columns())
+                }
+                Action::Start if self.settings.layout == Layout::Comfort => {
+                    if let Some(card) = self.store.focused().cloned() {
+                        self.store_card_offer(card);
+                    }
+                    return;
+                }
                 Action::A if self.store.update_all_focused() => {
                     match self.store.upgrade_all(self.lang_code()) {
                         Ok(1) => self.toast(self.t(T::StoreUpdateQueued)),
@@ -1657,14 +1674,32 @@ impl App {
 
     /// Does what the open Store page offers.
     fn store_offer(&mut self, offer: Offer) {
+        let Some(detail) = &self.store.detail else { return };
+        let Some(summary) = detail.summary() else { return };
+        let (repo, summary) = (detail.repo.clone(), summary.clone());
+        self.store_offer_for(&repo, &summary, offer);
+    }
+
+    /// What a card in a list or the search results offers for its gizlet.
+    pub fn card_offer(&self, card: &gizlet_launcher::store::Summary) -> Option<Offer> {
+        self.store.primary_offer(card, self.installed_kind(&card.id))
+    }
+
+    /// Does the main thing a list offers for a card, as its page would.
+    fn store_card_offer(&mut self, card: gizlet_launcher::store::Summary) {
+        if let Some(offer) = self.card_offer(&card) {
+            self.store_offer_for(&card.repo, &card, offer);
+        }
+    }
+
+    /// Does `offer` for the gizlet `summary` from the repository `repo`.
+    fn store_offer_for(&mut self, repo: &str, summary: &gizlet_launcher::store::Summary, offer: Offer) {
         if let Offer::CancelDownload(id) = &offer {
             let result = self.store.cancel(id);
             self.store_job_result(result);
             return;
         }
-        let Some(detail) = &self.store.detail else { return };
-        let Some(summary) = detail.summary() else { return };
-        let (repo, id) = (detail.repo.clone(), summary.id.clone());
+        let (repo, id) = (repo.to_string(), summary.id.clone());
         let name = summary.name_for(self.lang_code()).to_string();
         let service = self.installed_kind(&id).map_or(summary.is_service(), |kind| kind == apps::Kind::Service);
         let l = self.lang();
@@ -1702,7 +1737,9 @@ impl App {
 
     fn store_search_input(&mut self, input: &Input) {
         let count = self.store.search.as_ref().and_then(|s| s.results.as_ref()).and_then(storefront::Load::ready).map_or(0, Vec::len);
+        let layout = self.settings.layout;
         for &action in &input.pressed {
+            let focused = || self.store.search.as_ref().and_then(|s| s.results.as_ref()?.ready()?.get(s.focus).cloned());
             match action {
                 Action::B => {
                     self.pages.pop();
@@ -1712,12 +1749,17 @@ impl App {
                 Action::X => return self.store_link_dialog(keyboard::StoreLink::Github),
                 Action::Left | Action::Right | Action::Up | Action::Down | Action::L | Action::R if count > 0 => {
                     if let Some(search) = self.store.search.as_mut() {
-                        search.focus = grid_step(search.focus, count, action);
+                        search.focus = grid_step_by(search.focus, count, action, layout.store_columns(), layout.store_page_size());
                     }
                 }
+                Action::Start if layout == Layout::Comfort => {
+                    if let Some(card) = focused() {
+                        self.store_card_offer(card);
+                    }
+                    return;
+                }
                 Action::A => {
-                    let card = self.store.search.as_ref().and_then(|s| s.results.as_ref()?.ready()?.get(s.focus).cloned());
-                    if let Some(card) = card {
+                    if let Some(card) = focused() {
                         return self.open_store_card(card);
                     }
                 }
@@ -1812,6 +1854,10 @@ impl App {
                         Some((id, ItemValue::Slider(v))) => self.slide(id, *v + step * 0.05),
                         Some((ItemId::Theme, _)) => {
                             self.toggle_theme();
+                            self.ui_sound(Sfx::Move);
+                        }
+                        Some((ItemId::Layout, _)) => {
+                            self.toggle_layout();
                             self.ui_sound(Sfx::Move);
                         }
                         Some((ItemId::SleepAfter, _)) => {
@@ -1939,6 +1985,25 @@ impl App {
         self.save();
     }
 
+    /// Switches the Launcher between its compact and comfortable layouts, at
+    /// once and for the next start.
+    fn toggle_layout(&mut self) {
+        self.settings.layout = match self.settings.layout {
+            Layout::Compact => Layout::Comfort,
+            Layout::Comfort => Layout::Compact,
+        };
+        self.save();
+    }
+
+    /// The layout choice in Settings → Display.
+    fn layout_item(&self) -> Item {
+        let layout = match self.settings.layout {
+            Layout::Compact => T::LayoutCompact,
+            Layout::Comfort => T::LayoutComfort,
+        };
+        Item::new(ItemId::Layout, self.t(T::LayoutLabel), ItemValue::Choice(self.t(layout).into()))
+    }
+
     fn activate(&mut self, item: &Item) {
         if !matches!(item.id, ItemId::Brightness | ItemId::Volume | ItemId::None) {
             self.ui_sound(Sfx::Confirm);
@@ -2031,6 +2096,7 @@ impl App {
             ItemId::WifiDisconnect => self.system.send(Request::WifiDisconnect),
             ItemId::WifiNetwork(ssid) => self.choose_network(ssid),
             ItemId::Theme => self.toggle_theme(),
+            ItemId::Layout => self.toggle_layout(),
             ItemId::SleepAfter => self.cycle_sleep_after(false, 1),
             ItemId::SleepAfterCharging => self.cycle_sleep_after(true, 1),
             ItemId::BatteryPercent => {
@@ -2405,6 +2471,7 @@ impl App {
                     Theme::Light => t(T::ThemeLight),
                 };
                 items.push(Item::new(ItemId::Theme, t(T::ThemeLabel), ItemValue::Choice(theme)));
+                items.push(self.layout_item());
             }
             Category::Sound => {
                 match &snap.volume {
@@ -2808,6 +2875,52 @@ mod tests {
         assert_eq!(grid_step(4, 17, Action::R), 16);
         assert_eq!(grid_step(16, 17, Action::R), 16);
         assert_eq!(grid_step(16, 17, Action::L), 1);
+    }
+
+    #[test]
+    fn layouts_move_through_their_own_columns() {
+        assert_eq!(Layout::Compact.grid_columns(), GRID_COLUMNS);
+        assert_eq!(Layout::Compact.grid_page_size(), GRID_PAGE_SIZE);
+        assert_eq!(Layout::Compact.store_columns(), GRID_COLUMNS);
+        assert_eq!(Layout::Compact.store_page_size(), GRID_PAGE_SIZE);
+        let (columns, page) = (Layout::Comfort.grid_columns(), Layout::Comfort.grid_page_size());
+        assert_eq!(grid_step_by(3, 11, Action::Right, columns, page), 3, "the fourth tile ends its row");
+        assert_eq!(grid_step_by(3, 11, Action::Down, columns, page), 7);
+        assert_eq!(grid_step_by(7, 11, Action::Down, columns, page), 10, "Down to a shorter last row stops at its end");
+        assert_eq!(grid_step_by(1, 11, Action::R, columns, page), 9);
+        assert_eq!(grid_step_by(9, 11, Action::L, columns, page), 1);
+        let (columns, page) = (Layout::Comfort.store_columns(), Layout::Comfort.store_page_size());
+        assert_eq!(grid_step_by(0, 7, Action::Right, columns, page), 0, "a Store row holds one card");
+        assert_eq!(grid_step_by(0, 7, Action::Down, columns, page), 1);
+        assert_eq!(grid_step_by(1, 7, Action::R, columns, page), 4);
+    }
+
+    #[test]
+    fn the_layout_changes_from_settings_at_once_and_after_a_restart() {
+        let prefix = test_prefix("layout");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app.settings.layout, Layout::Compact, "compact by default");
+        assert!(!app.settings_items(Category::Store).iter().any(|item| item.id == ItemId::Layout), "not a Store setting");
+        assert_eq!(app.layout_item().value, ItemValue::Choice(app.t(T::LayoutCompact).into()));
+
+        app.activate(&app.layout_item());
+        assert_eq!(app.settings.layout, Layout::Comfort);
+        assert_eq!(app.layout_item().value, ItemValue::Choice(app.t(T::LayoutComfort).into()));
+        assert_eq!(App::with_prefix(prefix.clone(), None).settings.layout, Layout::Comfort, "kept across a restart");
+
+        app.activate(&app.layout_item());
+        assert_eq!(App::with_prefix(prefix.clone(), None).settings.layout, Layout::Compact);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn a_store_card_offers_install_for_what_is_not_installed() {
+        let prefix = test_prefix("store-card-offer");
+        let app = App::with_prefix(prefix.clone(), None);
+        let card: gizlet_launcher::store::Summary =
+            serde_json::from_value(serde_json::json!({ "repo": "owner/rocket", "id": "dev.example.rocket", "name": "Rocket" })).unwrap();
+        assert_eq!(app.card_offer(&card), Some(Offer::Install));
+        let _ = std::fs::remove_dir_all(prefix);
     }
 
     /// A data root of its own, so a test never touches the user's launcher folder.

@@ -168,6 +168,8 @@ fn run(release: Option<String>) {
         let now = unsafe { ffi::GetTime() };
         let dt = ((now - last) as f32).min(0.1);
         last = now;
+        // The button test draws its handheld at one size in every layout.
+        painter.zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { app.settings.layout.zoom() };
         painter.resize();
         painter.fonts.rebuild_if_needed();
         let (mut input, mut pad) = controls.read(dt, app.time, app.text_input_active(), app.settings.swap_ab);

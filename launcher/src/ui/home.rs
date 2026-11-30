@@ -3,18 +3,34 @@
 use super::chrome::{self, MARGIN};
 use super::tile::Tile;
 use super::{approach, Ui};
-use crate::app::{App, HomeButton, HomeRow, Page, GRID_COLUMNS, GRID_PAGE_SIZE};
+use crate::app::{App, HomeButton, HomeRow, Page};
 use crate::apps::{App as Package, Kind};
 use crate::fonts::Weight;
 use crate::i18n::T;
 use crate::icons;
 use crate::painter::Painter;
+use crate::settings::Layout;
 use crate::theme::{alpha, mix};
 use raylib_sys::Color;
 
-const TILE: f32 = 256.0;
 const GAP: f32 = 22.0;
-const TILES_Y: f32 = 182.0;
+/// Where Home's shelf starts, how large its tiles are, and the middle of the
+/// system buttons under it: as large as fit above the hints, up to the compact size.
+#[derive(Clone, Copy)]
+struct Metrics {
+    tiles_y: f32,
+    tile: f32,
+    buttons_cy: f32,
+}
+
+fn metrics(p: &Painter, app: &App) -> Metrics {
+    let tiles_y: f32 = match app.settings.layout {
+        Layout::Compact => 182.0,
+        Layout::Comfort => 140.0,
+    };
+    let buttons_cy = (tiles_y + 256.0 + 94.0).min(p.h - chrome::BOTTOM_H - 108.0);
+    Metrics { tiles_y, tile: buttons_cy - 94.0 - tiles_y, buttons_cy }
+}
 const BUTTON_D: f32 = 76.0;
 const BUTTON_GAP: f32 = 30.0;
 
@@ -61,7 +77,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // System buttons, centered.
     let n = HomeButton::ALL.len() as f32;
     let row_w = n * BUTTON_D + (n - 1.0) * BUTTON_GAP;
-    let cy = TILES_Y + TILE + 94.0;
+    let cy = metrics(p, app).buttons_cy;
     let pop = ui.button_pop.update((1, app.home_button), dt);
     for (i, b) in HomeButton::ALL.iter().enumerate() {
         let cx = p.w / 2.0 - row_w / 2.0 + BUTTON_D / 2.0 + i as f32 * (BUTTON_D + BUTTON_GAP);
@@ -92,17 +108,19 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
 fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, f32, f32, f32, Color, Color)) {
     let pal = p.pal;
-    let w = (TILE * 2.0 + GAP).min(p.w - MARGIN * 2.0);
+    let Metrics { tiles_y: y, tile, .. } = metrics(p, app);
+    let card_h = tile.max(220.0);
+    let w = (256.0 * 2.0 + GAP).min(p.w - MARGIN * 2.0);
     let x = (p.w - w) / 2.0;
-    let y = TILES_Y;
-    let radius = TILE * 0.11;
-    p.rect(x, y, w, TILE, radius, alpha(pal.surface, 0.7));
-    p.outline(x, y, w, TILE, radius, 2.0, alpha(pal.line, 0.8));
-    icon(p, x + w / 2.0, y + TILE * 0.33, 84.0, alpha(pal.dim, 0.8), pal.surface);
-    p.text_center(app.t(title), x + w / 2.0, y + TILE * 0.6, 26.0, Weight::Display, pal.text);
+    let radius = 28.0;
+    p.rect(x, y, w, card_h, radius, alpha(pal.surface, 0.7));
+    p.outline(x, y, w, card_h, radius, 2.0, alpha(pal.line, 0.8));
+    let mid = y + card_h / 2.0;
+    icon(p, x + w / 2.0, mid - 46.0, 84.0, alpha(pal.dim, 0.8), pal.surface);
+    p.text_center(app.t(title), x + w / 2.0, mid + 26.0, 26.0, Weight::Display, pal.text);
     let lines = p.wrap(app.t(body), w - 60.0, 21.0, Weight::Regular);
     for (i, line) in lines.iter().take(2).enumerate() {
-        p.text_center(line, x + w / 2.0, y + TILE * 0.74 + i as f32 * 29.0, 21.0, Weight::Regular, pal.dim);
+        p.text_center(line, x + w / 2.0, mid + 62.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.dim);
     }
 }
 
@@ -113,16 +131,17 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     chrome::status(p, app);
     let mut hints = vec![("B", app.t(T::Back))];
     let count = app.grid_packages().count();
+    let tiles_y = metrics(p, app).tiles_y;
     if count == 0 {
         match (services, &app.services.list) {
             (true, None) => {
-                icons::spinner(p, p.w / 2.0, TILES_Y + 80.0, 18.0, 4.0, pal.accent);
-                p.text_center(app.t(T::ServicesReading), p.w / 2.0, TILES_Y + 142.0, 26.0, Weight::Display, pal.text);
+                icons::spinner(p, p.w / 2.0, tiles_y + 80.0, 18.0, 4.0, pal.accent);
+                p.text_center(app.t(T::ServicesReading), p.w / 2.0, tiles_y + 142.0, 26.0, Weight::Display, pal.text);
             }
             (true, Some(Err(error))) => {
-                p.text_center(app.t(T::ServicesUnavailable), p.w / 2.0, TILES_Y + 80.0, 26.0, Weight::Display, pal.text);
+                p.text_center(app.t(T::ServicesUnavailable), p.w / 2.0, tiles_y + 80.0, 26.0, Weight::Display, pal.text);
                 for (index, line) in p.wrap(error, p.w - MARGIN * 2.0, 21.0, Weight::Regular).iter().take(4).enumerate() {
-                    p.text_center(line, p.w / 2.0, TILES_Y + 125.0 + index as f32 * 26.0, 21.0, Weight::Regular, pal.dim);
+                    p.text_center(line, p.w / 2.0, tiles_y + 125.0 + index as f32 * 26.0, 21.0, Weight::Regular, pal.dim);
                 }
             }
             (true, _) => empty_card(p, app, T::NoServices, T::NoServicesBody, icons::chip),
@@ -132,18 +151,22 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         return;
     }
 
-    let tile = 108.0;
-    let column_width = 168.0;
-    let row_height = 168.0;
-    let page = app.grid_tile / GRID_PAGE_SIZE;
-    let first = page * GRID_PAGE_SIZE;
-    let pages = count.div_ceil(GRID_PAGE_SIZE);
-    let left = (p.w - column_width * GRID_COLUMNS as f32) / 2.0;
+    let layout = app.settings.layout;
+    let (columns, page_size) = (layout.grid_columns(), layout.grid_page_size());
+    // Comfortable names may take a second line rather than being cut short.
+    let (tile, column_width, row_height, name_lines) = match layout {
+        Layout::Compact => (108.0, 168.0, 168.0, 1),
+        Layout::Comfort => (112.0, ((p.w - MARGIN * 2.0) / columns as f32).min(200.0), 200.0, 2),
+    };
+    let page = app.grid_tile / page_size;
+    let first = page * page_size;
+    let pages = count.div_ceil(page_size);
+    let left = (p.w - column_width * columns as f32) / 2.0;
     let pop = ui.tile_pop.update((if services { 21 } else { 20 }, app.grid_tile), dt);
     let mut selected_starred = false;
-    for (offset, package) in app.grid_packages().skip(first).take(GRID_PAGE_SIZE).enumerate() {
-        let center = left + (offset % GRID_COLUMNS) as f32 * column_width + column_width / 2.0;
-        let top = 118.0 + (offset / GRID_COLUMNS) as f32 * row_height;
+    for (offset, package) in app.grid_packages().skip(first).take(page_size).enumerate() {
+        let center = left + (offset % columns) as f32 * column_width + column_width / 2.0;
+        let top = 118.0 + (offset / columns) as f32 * row_height;
         let x = center - tile / 2.0;
         let focused = first + offset == app.grid_tile;
         let starred = app.starred(package.id());
@@ -156,8 +179,18 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if starred {
             icons::star_badge(p, x + tile - 18.0, top + 18.0, 13.0);
         }
-        let name = p.fit(package.manifest.name_for(app.lang_code()), column_width - 14.0, 22.0, Weight::Regular);
-        p.text_center(&name, center, top + tile + 25.0, 22.0, Weight::Regular, if focused { pal.text } else { pal.dim });
+        let color = if focused { pal.text } else { pal.dim };
+        let name = package.manifest.name_for(app.lang_code());
+        let mut lines = p.wrap(name, column_width - 14.0, 22.0, Weight::Regular);
+        if lines.len() > name_lines {
+            let rest = lines[name_lines - 1..].join(" ");
+            lines.truncate(name_lines - 1);
+            lines.push(rest);
+        }
+        for (index, line) in lines.iter().enumerate() {
+            let line = p.fit(line, column_width - 14.0, 22.0, Weight::Regular);
+            p.text_center(&line, center, top + tile + 25.0 + index as f32 * 27.0, 22.0, Weight::Regular, color);
+        }
     }
     if pages > 1 {
         let current = format!("{} / {pages}", page + 1);
@@ -172,8 +205,9 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 /// Favorites as square tiles in one row, scrolled to keep focus in view.
 fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], on_tiles: bool, dt: f32) {
     let pal = p.pal;
+    let Metrics { tiles_y: y, tile: size, .. } = metrics(p, app);
     let n = packages.len();
-    let step = TILE + GAP;
+    let step = size + GAP;
     let row_w = n as f32 * step - GAP;
     let view_w = p.w - MARGIN * 2.0;
     // Centered when the row fits; otherwise the focused tile stays in view.
@@ -181,26 +215,25 @@ fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], on_tile
         (p.w - row_w) / 2.0
     } else {
         let focus_x = app.home_tile as f32 * step;
-        MARGIN - (focus_x + TILE / 2.0 - view_w / 2.0).clamp(0.0, row_w - view_w)
+        MARGIN - (focus_x + size / 2.0 - view_w / 2.0).clamp(0.0, row_w - view_w)
     };
     ui.shelf_x = if ui.shelf_x == 0.0 { target } else { approach(ui.shelf_x, target, 14.0, dt) };
-    let y = TILES_Y;
     let pop = ui.tile_pop.update((2, app.home_tile), dt);
     let lang = app.lang_code();
 
     p.text_mid(app.t(T::Favorites), MARGIN, y - 32.0, 30.0, Weight::Display, if on_tiles { focus_color(p) } else { pal.dim });
     for (i, a) in packages.iter().enumerate() {
         let x = ui.shelf_x + i as f32 * step;
-        if x + TILE < 0.0 || x > p.w {
+        if x + size < 0.0 || x > p.w {
             continue;
         }
-        let shape = Tile { x, y, size: TILE };
+        let shape = Tile { x, y, size };
         package_tile(ui, p, app, a, &shape);
         let focused = on_tiles && app.home_tile == i;
         if focused {
             shape.focus(p, pop);
-            let name = p.fit(a.manifest.name_for(lang), TILE + GAP * 2.0, 24.0, Weight::Display);
-            p.text_center(&name, x + TILE / 2.0, y + TILE + 30.0, 24.0, Weight::Display, pal.text);
+            let name = p.fit(a.manifest.name_for(lang), (size + GAP * 2.0).max(320.0), 24.0, Weight::Display);
+            p.text_center(&name, x + size / 2.0, y + size + 30.0, 24.0, Weight::Display, pal.text);
         }
     }
 }
