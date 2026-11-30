@@ -130,7 +130,7 @@ fn discover_mirror(country: &str) -> Option<Option<String>> {
     let response = RESOLVERS.into_iter()
         .find_map(|url| request::<DnsResponse>(url, "application/dns-json")
             .filter(|response| response.status == 0 && !response.truncated))?;
-    Some(response.mirror(country))
+    response.mirror(country)
 }
 
 pub fn public_time_zone() -> Option<String> {
@@ -284,7 +284,9 @@ struct Answer {
 }
 
 impl DnsResponse {
-    fn mirror(&self, country: &str) -> Option<String> {
+    /// The country's mirror, Some(None) when the table has no entry for it,
+    /// or None when the table is missing, malformed or ambiguous.
+    fn mirror(&self, country: &str) -> Option<Option<String>> {
         let mut records = self.answers.iter().filter(|answer| {
             answer.kind == 16 && answer.name.trim_end_matches('.').eq_ignore_ascii_case(HOST)
         });
@@ -313,11 +315,11 @@ impl DnsResponse {
             let (code, domain) = entry.split_once(':')?;
             code.trim().eq_ignore_ascii_case(country).then_some(domain)
         });
-        let domain = matches.next()?;
+        let Some(domain) = matches.next() else { return Some(None) };
         if matches.next().is_some() {
             return None;
         }
-        mirror_domain(domain).filter(|domain| !domain.is_empty())
+        mirror_domain(domain).map(|domain| Some(domain).filter(|domain| !domain.is_empty()))
     }
 }
 
@@ -449,10 +451,10 @@ mod tests {
         let response: DnsResponse = serde_json::from_str(r#"{
             "Status":0,"Answer":[{"type":16,"name":"sites.gizlet.io.","data":"\"cn: giz\" \"let.cc, jp: jp.gizlet.io\""}]
         }"#).unwrap();
-        assert_eq!(response.mirror("CN").as_deref(), Some("gizlet.cc"));
-        assert_eq!(response.mirror("JP").as_deref(), Some("jp.gizlet.io"));
-        assert_eq!(response.mirror("HK"), None);
-        assert_eq!(response.mirror("TW"), None);
+        assert_eq!(response.mirror("CN"), Some(Some("gizlet.cc".into())));
+        assert_eq!(response.mirror("JP"), Some(Some("jp.gizlet.io".into())));
+        assert_eq!(response.mirror("HK"), Some(None), "no entry: the default origin");
+        assert_eq!(response.mirror("TW"), Some(None));
     }
 
     #[test]
@@ -462,7 +464,7 @@ mod tests {
             truncated: false,
             answers: vec![Answer { name: "other.example".into(), kind: 16, data: "cn: other.example".into() }],
         };
-        assert_eq!(response.mirror("CN"), None);
+        assert_eq!(response.mirror("CN"), None, "no table: looked up again");
         response.answers[0].name = HOST.into();
         response.answers[0].data = "cn: user@mirror.example".into();
         assert_eq!(response.mirror("CN"), None);
