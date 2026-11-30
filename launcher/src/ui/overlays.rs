@@ -7,7 +7,7 @@ use crate::app::{App, DialogAction, TOAST_SECONDS};
 use crate::fonts::Weight;
 use crate::i18n::T;
 use crate::icons;
-use crate::keyboard::{key_center, Key};
+use crate::keyboard::{key_center, Key, COLUMNS};
 use crate::painter::Painter;
 use crate::system::PowerAction;
 use crate::theme::{alpha, rgb};
@@ -97,8 +97,8 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     p.rect(0.0, 0.0, p.w, p.h, 0.0, pal.scrim);
 
     let rows = kb.rows();
-    let unit = ((p.w - 160.0) / 11.0).min(70.0);
     let (key_h, gap) = (58.0, 8.0);
+    let unit = ((p.w - 120.0 + gap) / COLUMNS - gap).min(76.0);
     let panel_h = 150.0 + rows.len() as f32 * (key_h + gap) + 70.0;
     let top = p.h - panel_h;
     p.rect(0.0, top, p.w, panel_h + 30.0, 26.0, pal.surface);

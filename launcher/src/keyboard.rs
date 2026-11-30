@@ -1,4 +1,8 @@
 //! The on-screen keyboard: a grid driven by the D-pad, which a physical keyboard can also type into.
+//!
+//! Every row spans the same [`COLUMNS`], as in the browser's keyboard, so the
+//! grid keeps its width in both layers. The letter layer carries `@ . - _`;
+//! together the two layers reach every printable ASCII character.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
@@ -15,17 +19,20 @@ impl Key {
     pub fn width(self) -> f32 {
         match self {
             Key::Char(_) => 1.0,
-            Key::Shift | Key::Backspace => 1.5,
-            Key::Symbols | Key::Done => 2.0,
-            Key::Space => 6.0,
+            Key::Shift | Key::Symbols | Key::Backspace => 1.5,
+            Key::Done => 2.0,
+            Key::Space => 3.5,
         }
     }
 }
 
 pub const DONE_HOLD_SECONDS: u32 = 2;
 
-const LETTERS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"];
-const SYMBOLS: [&str; 4] = ["1234567890", "!@#$%^&*()", "-_=+[]{};:", "'\",.?/\\|~`<>"];
+/// The width of every row, in key units.
+pub const COLUMNS: f32 = 10.0;
+
+const LETTERS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl@", "zxcvbnm.-_"];
+const SYMBOLS: [&str; 4] = ["1234567890", "!@#$%^&*()", "`~=+[]{}\\|", ";:'\",./<>?"];
 
 /// What the typed text is for.
 #[derive(Clone, Debug, PartialEq)]
@@ -126,9 +133,7 @@ impl Keyboard {
             .iter()
             .map(|s| s.chars().map(|c| Key::Char(if upper { c.to_ascii_uppercase() } else { c })).collect())
             .collect();
-        rows[2].push(Key::Backspace);
-        rows[3].insert(0, Key::Shift);
-        rows.push(vec![Key::Symbols, Key::Space, Key::Done]);
+        rows.push(vec![Key::Shift, Key::Symbols, Key::Space, Key::Backspace, Key::Done]);
         rows
     }
 
@@ -224,22 +229,39 @@ mod tests {
     fn types_shifts_and_moves_by_position() {
         let mut kb = Keyboard::passphrase("t".into(), "x".into());
         assert_eq!(kb.focused(), Key::Char('q'));
-        kb.row = 3;
+        kb.row = 4;
         kb.col = 0;
         kb.press(Key::Shift);
-        kb.move_by(1, 0);
+        kb.move_by(0, -1);
         assert_eq!(kb.focused(), Key::Char('Z'));
         kb.press(kb.focused());
         assert_eq!(kb.text, "Z");
         assert_eq!(kb.focused(), Key::Char('z'));
-        kb.move_by(0, 1); // z sits closest to the symbols key
-        assert_eq!(kb.focused(), Key::Symbols);
+        kb.move_by(0, 1); // z sits over the shift key
+        assert_eq!(kb.focused(), Key::Shift);
         kb.move_by(0, -1);
-        kb.move_by(3, 0); // c sits over the space bar
+        kb.move_by(4, 0); // b sits over the space bar
         kb.move_by(0, 1);
         assert_eq!(kb.focused(), Key::Space);
-        kb.move_by(1, 0);
+        kb.move_by(2, 0);
+        assert_eq!(kb.focused(), Key::Done);
         assert!(matches!(kb.a_input(true, true, 0.0), Outcome::Submit(t) if t == "Z"));
+    }
+
+    #[test]
+    fn every_row_spans_the_grid_and_the_layers_reach_all_of_ascii() {
+        let mut kb = Keyboard::passphrase("t".into(), "x".into());
+        let mut typed = std::collections::BTreeSet::new();
+        for (symbols, shift) in [(false, false), (false, true), (true, false)] {
+            kb.symbols = symbols;
+            kb.shift = shift;
+            for row in kb.rows() {
+                assert_eq!(row.iter().map(|k| k.width()).sum::<f32>(), COLUMNS);
+                typed.extend(row.iter().filter_map(|k| if let Key::Char(c) = k { Some(*c) } else { None }));
+            }
+        }
+        typed.insert(' ');
+        assert_eq!(typed, (' '..='~').collect());
     }
 
     #[test]
