@@ -121,7 +121,7 @@ enum Jobs {
 }
 
 impl Jobs {
-    fn submit(&self, requests: Vec<Request>) -> Result<usize, Error> {
+    fn submit(&self, requests: Vec<Request>) -> Result<Vec<Job>, Error> {
         match self {
             #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
             Self::Local(queue) => Ok(queue.submit(requests)),
@@ -705,7 +705,10 @@ impl Storefront {
         }
         let result = self.jobs.submit(requests);
         self.next_job_poll = Some(Instant::now());
-        result
+        let accepted = result?;
+        let count = accepted.len();
+        self.queue.extend(accepted);
+        Ok(count)
     }
 
     /// The update offered for the installed gizlet `id`, if any.

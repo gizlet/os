@@ -45,6 +45,7 @@ fn receive(queue: &Queue, mut stream: UnixStream) -> io::Result<()> {
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 mod systemd {
     use super::*;
+    use crate::store_jobs::Job;
     use crate::{apps, store::Error};
     use std::os::fd::FromRawFd;
     use std::os::unix::net::UnixListener;
@@ -60,7 +61,7 @@ mod systemd {
                 .map_err(|error| Error::Other(format!("Store service: {error}")))
         }
 
-        pub fn submit(&self, requests: Vec<Request>) -> Result<usize, Error> {
+        pub fn submit(&self, requests: Vec<Request>) -> Result<Vec<Job>, Error> {
             if !Path::new(SOCKET).exists() {
                 let mut start = std::process::Command::new("/usr/bin/systemd-run");
                 start.args([
@@ -157,7 +158,8 @@ mod tests {
         let queue = Queue::new(prefix.clone(), Some(store));
         let install = || Request { repo: "github.com/test/active".into(), id: "dev.test.active".into(), name: "Active".into(), operation: Operation::Install(Kind::App) };
         let remove = Request { repo: "github.com/test/next".into(), id: "dev.test.next".into(), name: "Next".into(), operation: Operation::Remove };
-        assert_eq!(send::<usize>(&queue, Command::Submit(vec![remove, install(), install()])), 2);
+        let accepted: Vec<crate::store_jobs::Job> = send(&queue, Command::Submit(vec![remove, install(), install()]));
+        assert_eq!(accepted.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(), ["dev.test.next", "dev.test.active"]);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let snapshot: Snapshot = send(&queue, Command::Snapshot);

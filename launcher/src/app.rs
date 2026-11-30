@@ -2854,18 +2854,24 @@ mod tests {
         assert_eq!(app.power_after_update, Some(PowerAction::PowerOff), "waits for the download to stop");
 
         // The Store started work while the download stopped: it is not interrupted.
-        app.store.job = Some(gizlet_launcher::store_jobs::Job::from(&gizlet_launcher::store_jobs::Request {
-            repo: "github.com/example/game".into(),
-            id: "dev.example.game".into(),
-            name: "Game".into(),
-            operation: gizlet_launcher::store_jobs::Operation::Install(apps::Kind::App),
-        }));
+        let store_dir = Library::new(prefix.clone()).device_dir().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let lock = std::fs::File::create(store_dir.join(".lock")).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(app.store.remove("", "dev.example.missing", "Missing").unwrap(), 1);
         assert!(app.store.busy());
         send.send(UpdateEvent::Staged(Err(ota::CANCELLED.into()))).unwrap();
         assert!(app.update(&Input::default(), 0.01));
         assert!(!app.installing_update());
         assert_eq!(app.power_after_update, None);
         assert_eq!(app.toasts.last().map(|toast| toast.text.as_str()), Some(app.t(T::StoreWait)));
+        drop(lock);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.store.busy() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.store.poll();
+        }
         let _ = std::fs::remove_dir_all(prefix);
     }
 }

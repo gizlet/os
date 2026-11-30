@@ -88,24 +88,24 @@ impl Queue {
         Self { state: Arc::default(), prefix, store }
     }
 
-    pub fn submit(&self, requests: Vec<Request>) -> usize {
+    pub fn submit(&self, requests: Vec<Request>) -> Vec<Job> {
         let mut state = self.state.lock().unwrap();
-        let mut added = 0;
+        let mut accepted = Vec::new();
         for request in requests {
             if state.active.as_ref().is_some_and(|active| active.job.id == request.id)
                 || state.waiting.iter().any(|waiting| waiting.id == request.id)
             {
                 continue;
             }
+            accepted.push(Job::from(&request));
             state.waiting.push_back(request);
-            added += 1;
         }
-        if !state.working && added > 0 {
+        if !state.working && !accepted.is_empty() {
             state.working = true;
             let queue = self.clone();
             std::thread::spawn(move || queue.run());
         }
-        added
+        accepted
     }
 
     pub fn cancel(&self, id: &str) {

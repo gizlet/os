@@ -577,7 +577,7 @@ client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
         {"repo": "github.com/fixture/clock", "id": "dev.gizlet.test-clock", "name": "Clock",
          "operation": {"Install": "Service"}},
     ]}
-    expect_lines(console, f"bun jobs.js '{json.dumps(requests)}'", b"2")
+    expect_lines(console, f"""bun jobs.js '{json.dumps(requests)}' | bun -e 'console.log((await Bun.stdin.json()).length)'""", b"2")
     snapshot = """bun jobs.js '"Snapshot"'"""
     expect_lines(console, f"""for i in $(seq 50); do {snapshot} > jobs.json; """
                  """if grep -q '"Downloading":\\[[1-9]' jobs.json; then echo download-active; break; fi; sleep 0.2; done; """
