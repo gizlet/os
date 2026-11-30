@@ -1,7 +1,8 @@
 //! Home: the shelf of installed apps above the system buttons.
 
 use super::chrome::{self, MARGIN};
-use super::{approach, Ui, TILE_RADIUS_RATIO};
+use super::tile::Tile;
+use super::{approach, Ui};
 use crate::app::{App, HomeButton, HomeRow, Page, GRID_COLUMNS, GRID_PAGE_SIZE};
 use crate::apps::{App as Package, Kind};
 use crate::fonts::Weight;
@@ -94,8 +95,9 @@ fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, 
     let w = (TILE * 2.0 + GAP).min(p.w - MARGIN * 2.0);
     let x = (p.w - w) / 2.0;
     let y = TILES_Y;
-    p.rect(x, y, w, TILE, TILE * TILE_RADIUS_RATIO, alpha(pal.surface, 0.7));
-    p.outline(x, y, w, TILE, TILE * TILE_RADIUS_RATIO, 2.0, alpha(pal.line, 0.8));
+    let radius = TILE * 0.11;
+    p.rect(x, y, w, TILE, radius, alpha(pal.surface, 0.7));
+    p.outline(x, y, w, TILE, radius, 2.0, alpha(pal.line, 0.8));
     icon(p, x + w / 2.0, y + TILE * 0.33, 84.0, alpha(pal.dim, 0.8), pal.surface);
     p.text_center(app.t(title), x + w / 2.0, y + TILE * 0.6, 26.0, Weight::Display, pal.text);
     let lines = p.wrap(app.t(body), w - 60.0, 21.0, Weight::Regular);
@@ -145,10 +147,11 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let x = center - tile / 2.0;
         let focused = first + offset == app.grid_tile;
         let starred = app.starred(package.id());
-        package_tile(ui, p, app, package, x, top, tile);
+        let shape = Tile { x, y: top, size: tile };
+        package_tile(ui, p, app, package, &shape);
         if focused {
             selected_starred = starred;
-            focus_ring(p, x, top, tile, tile, tile * TILE_RADIUS_RATIO, pop);
+            shape.focus(p, pop);
         }
         if starred {
             icons::star_badge(p, x + tile - 18.0, top + 18.0, 13.0);
@@ -191,23 +194,22 @@ fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], on_tile
         if x + TILE < 0.0 || x > p.w {
             continue;
         }
-        let radius = TILE * TILE_RADIUS_RATIO;
-        package_tile(ui, p, app, a, x, y, TILE);
+        let shape = Tile { x, y, size: TILE };
+        package_tile(ui, p, app, a, &shape);
         let focused = on_tiles && app.home_tile == i;
         if focused {
-            focus_ring(p, x, y, TILE, TILE, radius, pop);
+            shape.focus(p, pop);
             let name = p.fit(a.manifest.name_for(lang), TILE + GAP * 2.0, 24.0, Weight::Display);
             p.text_center(&name, x + TILE / 2.0, y + TILE + 30.0, 24.0, Weight::Display, pal.text);
         }
     }
 }
 
-fn package_tile(ui: &mut Ui, p: &mut Painter, app: &App, package: &Package, x: f32, y: f32, size: f32) {
+fn package_tile(ui: &mut Ui, p: &mut Painter, app: &App, package: &Package, shape: &Tile) {
     let pal = p.pal;
-    let radius = size * TILE_RADIUS_RATIO;
+    let Tile { x, y, size } = *shape;
     let base = package.manifest.rgb().map_or(pal.surface, |[r, g, b]| Color { r, g, b, a: 255 });
-    p.shadow(x, y, size, size, radius, 10.0, 0.5);
-    p.rect(x, y, size, size, radius, base);
+    shape.background(p, base);
     if let Some(texture) = package.icon().and_then(|path| ui.icons.get(&path)) {
         p.texture(texture, x, y, size, size, Color { r: 255, g: 255, b: 255, a: 255 });
     } else if package.manifest.kind() == Kind::Service {
@@ -216,5 +218,5 @@ fn package_tile(ui: &mut Ui, p: &mut Painter, app: &App, package: &Package, x: f
         let initial: String = package.manifest.name_for(app.lang_code()).chars().take(1).collect();
         p.text_center(&initial, x + size / 2.0, y + size / 2.0, size * 0.47, Weight::Display, pal.text);
     }
-    p.outline(x, y, size, size, radius, 2.0, alpha(pal.line, 0.5));
+    shape.border(p);
 }
