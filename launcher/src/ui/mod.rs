@@ -344,6 +344,7 @@ impl Pop {
 pub struct Ui {
     settings_scroll: f32,
     sidebar_y: f32,
+    sidebar_scroll: f32,
     button_pop: Pop,
     tile_pop: Pop,
     list_pop: Pop,
@@ -373,7 +374,7 @@ impl Ui {
     /// layout (the shelf, the settings list, a focus pop or a page fade), so
     /// the caller keeps drawing every frame until it settles.
     pub fn draw(&mut self, p: &mut Painter, app: &App, pad: &RawPad, dt: f32) -> bool {
-        let before = (self.shelf_x, self.sidebar_y, self.settings_scroll, self.detail_y, self.shots_x.to_bits());
+        let before = (self.shelf_x, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.shots_x.to_bits());
         p.pal = theme::palette(app.settings.theme);
         let paths: Vec<_> = app.apps.iter()
             .chain(app.installed_services().iter().map(|service| &service.package))
@@ -425,7 +426,7 @@ impl Ui {
             overlays::keyboard(p, app);
         }
 
-        before != (self.shelf_x, self.sidebar_y, self.settings_scroll, self.detail_y, self.shots_x.to_bits())
+        before != (self.shelf_x, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.shots_x.to_bits())
             || self.art.fading(app.time)
             || store::expanding(self, app)
             || app.time - self.store_tab.1 < 0.3

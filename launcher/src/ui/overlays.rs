@@ -19,15 +19,15 @@ pub fn toasts(p: &mut Painter, app: &App) {
         let fade_in = ease_out(toast.age / 0.2);
         let fade_out = ((TOAST_SECONDS - toast.age) / 0.3).clamp(0.0, 1.0);
         let a = fade_in.min(fade_out);
-        let text = p.fit(&toast.text, p.w * 0.8, 20.0, Weight::Regular);
-        let tw = p.measure(&text, 20.0, Weight::Regular);
+        let text = p.fit(&toast.text, p.w * 0.8, 23.0, Weight::Regular);
+        let tw = p.measure(&text, 23.0, Weight::Regular);
         let (w, h) = (tw + 48.0, 50.0);
         let x = p.w / 2.0 - w / 2.0;
         let ty = y - h + (1.0 - fade_in) * 14.0;
         let bg = if pal.dark { rgb(0x3a404c) } else { rgb(0x262a32) };
         p.shadow(x, ty, w, h, h / 2.0, 10.0, a * 0.8);
         p.rect(x, ty, w, h, h / 2.0, alpha(bg, a * 0.97));
-        p.text_center(&text, p.w / 2.0, ty + h / 2.0, 20.0, Weight::Regular, alpha(rgb(0xf3f5f8), a));
+        p.text_center(&text, p.w / 2.0, ty + h / 2.0, 23.0, Weight::Regular, alpha(rgb(0xf3f5f8), a));
         y -= h + 12.0;
     }
 }
@@ -41,7 +41,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
 
     let w = 600.0f32.min(p.w - 80.0);
     let pad = 36.0;
-    let title_lines = p.wrap(&d.title, w - pad * 2.0, 26.0, Weight::Display);
+    let title_lines = p.wrap(&d.title, w - pad * 2.0, 28.0, Weight::Display);
     let head_h = title_lines.len() as f32 * 36.0;
     let buttons_h = d.buttons.len() as f32 * 64.0 + 16.0;
     let h = pad + head_h + pad * 0.7 + buttons_h;
@@ -52,8 +52,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
     p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
     let mut ty = y + pad;
     for line in &title_lines {
-        p.text(line, x + pad, ty, 26.0, Weight::Display, pal.text);
-        ty += 36.0;
+        p.text(line, x + pad, ty, 28.0, Weight::Display, pal.text);
+        ty += 38.0;
     }
 
     let by = y + h - buttons_h;
@@ -83,7 +83,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             }
         }
         let weight = if focused { Weight::Bold } else { Weight::Regular };
-        p.text_mid(label, x + pad + 34.0, cy, 22.0, weight, c);
+        p.text_mid(label, x + pad + 34.0, cy, 24.0, weight, c);
     }
     // The page's hints would show through the scrim under these.
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.bg_bottom);
@@ -104,19 +104,19 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     p.rect(0.0, top, p.w, panel_h + 30.0, 26.0, pal.surface);
 
     // Title and field.
-    let title = p.fit(&kb.title, p.w - 120.0, 22.0, Weight::Display);
-    p.text_mid(&title, 60.0, top + 42.0, 22.0, Weight::Display, pal.text);
+    let title = p.fit(&kb.title, p.w - 120.0, 24.0, Weight::Display);
+    p.text_mid(&title, 60.0, top + 42.0, 24.0, Weight::Display, pal.text);
     let (fx, fw, fy) = (60.0, p.w - 120.0, top + 70.0);
     p.rect(fx, fy, fw, 58.0, 14.0, pal.surface_hi);
     let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
-    let tw = p.text_mid(&shown, fx + 20.0, fy + 29.0, 24.0, Weight::Regular, pal.text);
+    let tw = p.text_mid(&shown, fx + 20.0, fy + 29.0, 26.0, Weight::Regular, pal.text);
     if (app.time * 2.0) as i64 % 2 == 0 {
         p.rect(fx + 22.0 + tw, fy + 14.0, 2.5, 30.0, 1.0, pal.accent);
     }
     if kb.hideable() {
         let toggle = app.t(if kb.masked { T::KbShow } else { T::KbHide });
-        let toggle_w = p.measure(toggle, 18.0, Weight::Regular);
-        p.text_right(toggle, fx + fw - 20.0, fy + 29.0, 18.0, Weight::Regular, pal.dim);
+        let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
+        p.text_right(toggle, fx + fw - 20.0, fy + 29.0, 21.0, Weight::Regular, pal.dim);
         icons::button_glyph(p, "X", fx + fw - 38.0 - toggle_w, fy + 29.0, 11.0, pal.dim, pal.surface_hi);
     }
 
@@ -144,18 +144,18 @@ pub fn keyboard(p: &mut Painter, app: &App) {
             let cy = ky + key_h / 2.0;
             match key {
                 Key::Char(ch) => {
-                    p.text_center(&ch.to_string(), center, cy, 26.0, Weight::Regular, fg);
+                    p.text_center(&ch.to_string(), center, cy, 28.0, Weight::Regular, fg);
                 }
                 Key::Space => {
-                    p.text_center(app.t(T::KbSpace), center, cy, 19.0, Weight::Regular, fg);
+                    p.text_center(app.t(T::KbSpace), center, cy, 22.0, Weight::Regular, fg);
                 }
                 Key::Backspace => icons::backspace(p, center, cy, 30.0, fg),
                 Key::Shift => icons::shift(p, center, cy, 26.0, kb.shift, if kb.shift { pal.accent } else { fg }),
                 Key::Symbols => {
-                    p.text_center(if kb.symbols { "ABC" } else { "#+=" }, center, cy, 19.0, Weight::Bold, fg);
+                    p.text_center(if kb.symbols { "ABC" } else { "#+=" }, center, cy, 22.0, Weight::Bold, fg);
                 }
                 Key::Done => {
-                    p.text_center(app.t(T::KbDone), center, cy, 20.0, Weight::Bold, fg);
+                    p.text_center(app.t(T::KbDone), center, cy, 23.0, Weight::Bold, fg);
                 }
             }
         }
@@ -167,8 +167,8 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let select = T::KbSelectOrHold.fmt(app.lang(), &[&crate::keyboard::DONE_HOLD_SECONDS.to_string()]);
     for (g, label) in [("Y", app.t(T::KbSpace)), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
         let g = chrome::glyph(app, g);
-        x -= p.measure(label, 19.0, Weight::Regular);
-        p.text_mid(label, x, hy, 19.0, Weight::Regular, pal.dim);
+        x -= p.measure(label, 22.0, Weight::Regular);
+        p.text_mid(label, x, hy, 22.0, Weight::Regular, pal.dim);
         icons::button_glyph(p, g, x - 20.0, hy, 12.0, pal.dim, pal.surface);
         x -= 60.0;
     }

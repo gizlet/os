@@ -99,9 +99,9 @@ fn kind_label(app: &App, g: &Summary) -> &'static str {
 
 /// A small rounded label.
 fn chip(p: &mut Painter, text: &str, x: f32, cy: f32, bg: Color, fg: Color) -> f32 {
-    let w = p.measure(text, 16.0, Weight::Bold) + 24.0;
+    let w = p.measure(text, 19.0, Weight::Bold) + 24.0;
     p.rect(x, cy - 14.0, w, 28.0, 14.0, bg);
-    p.text_center(text, x + w / 2.0, cy, 16.0, Weight::Bold, fg);
+    p.text_center(text, x + w / 2.0, cy, 19.0, Weight::Bold, fg);
     w
 }
 
@@ -111,10 +111,10 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let left = chrome::status(p, app);
     if app.store.saved {
         let note = app.t(T::StoreSaved);
-        let w = p.measure(note, 16.0, Weight::Regular) + 26.0;
+        let w = p.measure(note, 19.0, Weight::Regular) + 26.0;
         let x = (left - 24.0 - w).max(MARGIN + 140.0);
         p.rect(x, TOP_H / 2.0 - 15.0, w, 30.0, 15.0, alpha(pal.warm, 0.18));
-        p.text_center(note, x + w / 2.0, TOP_H / 2.0, 16.0, Weight::Regular, pal.warm);
+        p.text_center(note, x + w / 2.0, TOP_H / 2.0, 19.0, Weight::Regular, pal.warm);
     }
     let mut hints = vec![("B", app.t(T::Back)), ("X", app.t(T::StoreLink)), ("Y", app.t(T::Search))];
     let store = &app.store;
@@ -177,9 +177,9 @@ fn state_card(p: &mut Painter, app: &App, home: &Load<gizlet_launcher::store::Fe
             (app.t(T::StoreNoResults).to_string(), String::new())
         }
     };
-    p.text_center(&title, cx, y + 178.0, 26.0, Weight::Display, pal.text);
-    for (i, line) in p.wrap(&body, w - 80.0, 18.0, Weight::Regular).iter().take(3).enumerate() {
-        p.text_center(line, cx, y + 218.0 + i as f32 * 26.0, 18.0, Weight::Regular, pal.dim);
+    p.text_center(&title, cx, y + 178.0, 28.0, Weight::Display, pal.text);
+    for (i, line) in p.wrap(&body, w - 80.0, 21.0, Weight::Regular).iter().take(3).enumerate() {
+        p.text_center(line, cx, y + 218.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.dim);
     }
 }
 
@@ -222,11 +222,11 @@ fn hero(ui: &mut Ui, p: &mut Painter, app: &App, cards: &[Summary], index: usize
     if app.installed_kind(&g.id).is_some() {
         chip(p, app.t(T::StoreInstalledChip), cx, y + 46.0, alpha(pal.success, 0.85 * a), tint(a));
     }
-    let name = p.fit(g.name_for(app.lang_code()), text_w, 42.0, Weight::Display);
-    p.text_mid(&name, tx, y + 104.0, 42.0, Weight::Display, tint(a));
+    let name = p.fit(g.name_for(app.lang_code()), text_w, 44.0, Weight::Display);
+    p.text_mid(&name, tx, y + 104.0, 44.0, Weight::Display, tint(a));
     let description = g.description_for(app.lang_code()).unwrap_or("");
-    for (i, line) in p.wrap(description, text_w, 20.0, Weight::Regular).iter().take(3).enumerate() {
-        p.text_mid(line, tx, y + 152.0 + i as f32 * 28.0, 20.0, Weight::Regular, tint(0.86 * a));
+    for (i, line) in p.wrap(description, text_w, 23.0, Weight::Regular).iter().take(3).enumerate() {
+        p.text_mid(line, tx, y + 152.0 + i as f32 * 31.0, 23.0, Weight::Regular, tint(0.86 * a));
     }
     stars(p, g, tx, y + h - 40.0, 20.0, tint(a));
 
@@ -269,7 +269,7 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool) {
     let cy = y + TAB_H / 2.0 - 2.0;
     let hole = mix(pal.bg_bottom, pal.bg_top, 0.5);
     let updates = store.updates.iter().filter(|u| u.has_update()).count().to_string();
-    let badge_w = p.measure(&updates, 15.0, Weight::Bold).max(8.0) + 16.0;
+    let badge_w = p.measure(&updates, 18.0, Weight::Bold).max(8.0) + 16.0;
     let many = lists.len() > 1;
     let (lg, rg) = (chrome::glyph(app, "L").to_string(), chrome::glyph(app, "R").to_string());
     let (lw, rw) = (icons::pill_width(p, &lg, 26.0), icons::pill_width(p, &rg, 26.0));
@@ -279,9 +279,9 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool) {
     let widths = |p: &mut Painter, size: f32| -> Vec<f32> {
         names.iter().map(|(name, updates)| p.measure(name, size, Weight::Display) + if *updates { badge_w + 10.0 } else { 0.0 }).collect()
     };
-    let mut size = 23.0;
+    let mut size = 25.0;
     let mut ws = widths(p, size);
-    while size > 17.0 && ws.iter().sum::<f32>() + gap * (ws.len() as f32 - 1.0) > right - left {
+    while size > 19.0 && ws.iter().sum::<f32>() + gap * (ws.len() as f32 - 1.0) > right - left {
         size -= 1.0;
         ws = widths(p, size);
     }
@@ -301,7 +301,7 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool) {
         if *is_updates {
             let bx = x + tw + 10.0;
             p.rect(bx, cy - 12.0, badge_w, 24.0, 12.0, pal.accent);
-            p.text_center(&updates, bx + badge_w / 2.0, cy, 15.0, Weight::Bold, pal.on_accent);
+            p.text_center(&updates, bx + badge_w / 2.0, cy, 18.0, Weight::Bold, pal.on_accent);
         }
         if on {
             p.rect(x, y + TAB_H - 4.0, *w, 4.0, 2.0, if focused { focus_color(p) } else { alpha(pal.text, 0.5) });
@@ -344,8 +344,8 @@ fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, r: usize, ty: f32, focused: bo
             if on {
                 focus_ring(p, x, ty, size, size, radius, pop);
             }
-            let label = p.fit(app.t(T::StoreUpdateAll), step - 6.0, 18.0, Weight::Regular);
-            p.text_center(&label, x + size / 2.0, ty + size + 24.0, 18.0, Weight::Regular, label_c);
+            let label = p.fit(app.t(T::StoreUpdateAll), step - 6.0, 21.0, Weight::Regular);
+            p.text_center(&label, x + size / 2.0, ty + size + 24.0, 21.0, Weight::Regular, label_c);
             continue;
         };
         tile(ui, p, app, g, x, ty, size);
@@ -354,20 +354,20 @@ fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, r: usize, ty: f32, focused: bo
             focus_ring(p, x, ty, size, size, size * TILE_RADIUS_RATIO, pop);
             ui.card_rect = Some((x, ty, size, size));
         }
-        let name = p.fit(g.name_for(app.lang_code()), step - 6.0, 18.0, if on { Weight::Bold } else { Weight::Regular });
-        p.text_center(&name, x + size / 2.0, ty + size + 24.0, 18.0, if on { Weight::Bold } else { Weight::Regular }, label_c);
+        let name = p.fit(g.name_for(app.lang_code()), step - 6.0, 21.0, if on { Weight::Bold } else { Weight::Regular });
+        p.text_center(&name, x + size / 2.0, ty + size + 24.0, 21.0, if on { Weight::Bold } else { Weight::Regular }, label_c);
         // Below the name: the new version for an update, else the rating or kind.
         let meta_y = ty + size + 48.0;
         if updates {
             let installed = app.store.update_for(&g.id).map(|u| u.installed.clone()).unwrap_or_default();
             let line = format!("{installed} → {}", g.version.as_deref().unwrap_or(""));
-            let line = p.fit(&line, step - 6.0, 15.0, Weight::Regular);
-            p.text_center(&line, x + size / 2.0, meta_y, 15.0, Weight::Regular, pal.accent);
+            let line = p.fit(&line, step - 6.0, 18.0, Weight::Regular);
+            p.text_center(&line, x + size / 2.0, meta_y, 18.0, Weight::Regular, pal.accent);
         } else if g.rating.count > 0 {
-            let w = 15.0 + 4.0 + p.measure(&format!("{:.1}", g.rating.average.unwrap_or(0.0)), 15.0, Weight::Bold);
+            let w = 15.0 + 4.0 + p.measure(&format!("{:.1}", g.rating.average.unwrap_or(0.0)), 18.0, Weight::Bold);
             stars(p, g, x + size / 2.0 - w / 2.0, meta_y, 15.0, pal.dim);
         } else {
-            p.text_center(kind_label(app, g), x + size / 2.0, meta_y, 15.0, Weight::Regular, alpha(pal.dim, 0.8));
+            p.text_center(kind_label(app, g), x + size / 2.0, meta_y, 18.0, Weight::Regular, alpha(pal.dim, 0.8));
         }
     }
 }
@@ -389,7 +389,7 @@ fn job_pill(p: &mut Painter, app: &App) {
     let (label, share) = job_label(app, job.removing(), job.progress);
     let waiting = app.store.queue.len();
     let text = if waiting > 0 { format!("{} · {label} · +{waiting}", job.name) } else { format!("{} · {label}", job.name) };
-    let w = (p.measure(&text, 17.0, Weight::Regular) + 70.0).min(p.w - MARGIN * 2.0);
+    let w = (p.measure(&text, 20.0, Weight::Regular) + 70.0).min(p.w - MARGIN * 2.0);
     let (x, y, h) = (p.w - MARGIN - w, p.h - BOTTOM_H - 62.0, 44.0);
     p.shadow(x, y, w, h, 22.0, 12.0, 0.6);
     p.rect(x, y, w, h, 22.0, pal.surface_hi);
@@ -397,8 +397,8 @@ fn job_pill(p: &mut Painter, app: &App) {
         p.rect(x, y, w * share, h, 22.0, alpha(pal.accent, 0.35));
     }
     icons::spinner(p, x + 24.0, y + h / 2.0, 9.0, 3.0, pal.accent);
-    let text = p.fit(&text, w - 56.0, 17.0, Weight::Regular);
-    p.text_mid(&text, x + 44.0, y + h / 2.0, 17.0, Weight::Regular, pal.text);
+    let text = p.fit(&text, w - 56.0, 20.0, Weight::Regular);
+    p.text_mid(&text, x + 44.0, y + h / 2.0, 20.0, Weight::Regular, pal.text);
 }
 
 fn job_label(app: &App, removing: bool, progress: Option<Progress>) -> (String, Option<f32>) {
@@ -474,12 +474,12 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if a > 0.01 {
         tile(ui, p, app, g, ix, iy, icon);
         let nx = ix + icon + 28.0;
-        let name = p.fit(g.name_for(lang), p.w - nx - MARGIN, 40.0, Weight::Display);
-        p.text_mid(&name, nx, header_y + HEADER_H - 46.0, 40.0, Weight::Display, tint(a));
+        let name = p.fit(g.name_for(lang), p.w - nx - MARGIN, 42.0, Weight::Display);
+        p.text_mid(&name, nx, header_y + HEADER_H - 46.0, 42.0, Weight::Display, tint(a));
         let by = data.map(|d| d.owner.clone()).filter(|o| !o.is_empty()).unwrap_or_else(|| owner_of(&view.repo));
         let version = g.version.as_deref().map(|v| format!(" · {v}")).unwrap_or_default();
         let line = format!("{by} · {}{version}", kind_label(app, g));
-        p.text_mid(&line, nx, header_y + HEADER_H + 4.0, 19.0, Weight::Regular, dim);
+        p.text_mid(&line, nx, header_y + HEADER_H + 4.0, 22.0, Weight::Regular, dim);
         // Chips: unlisted, service, and where the installed copy came from.
         let mut cx = nx;
         let cy = header_y + HEADER_H + 40.0;
@@ -499,7 +499,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let mut ax = MARGIN;
     let action_pop = ui.list_pop.update((40, match view.focus { DetailFocus::Actions(i) => i, _ => 99 }), dt);
     if offers.is_empty() && data.is_some() && installed.is_none() {
-        p.text_mid(app.t(T::StoreNoPackage), ax, ay + 28.0, 20.0, Weight::Regular, dim);
+        p.text_mid(app.t(T::StoreNoPackage), ax, ay + 28.0, 23.0, Weight::Regular, dim);
     }
     for (i, offer) in offers.iter().enumerate() {
         let primary = i == 0;
@@ -515,7 +515,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 job_label(app, removing, *progress)
             }
         };
-        let w = (p.measure(&label, 21.0, Weight::Bold) + 56.0).max(if primary { 210.0 } else { 150.0 });
+        let w = (p.measure(&label, 24.0, Weight::Bold) + 56.0).max(if primary { 210.0 } else { 150.0 });
         let h = 56.0;
         let (bg, text_c) = if primary && !matches!(offer, Offer::Uninstall) { (pal.accent, pal.on_accent) } else { (pal.surface_hi, pal.text) };
         let danger = matches!(offer, Offer::Uninstall);
@@ -526,18 +526,18 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             p.rect(ax, ay, w, h, h / 2.0, alpha(bg, a));
         }
         let text_c = if share.is_some() { pal.on_accent } else if danger { pal.danger } else { text_c };
-        p.text_center(&label, ax + w / 2.0, ay + h / 2.0, 21.0, Weight::Bold, alpha(text_c, a));
+        p.text_center(&label, ax + w / 2.0, ay + h / 2.0, 24.0, Weight::Bold, alpha(text_c, a));
         if view.focus == DetailFocus::Actions(i) && view.viewer.is_none() {
             focus_ring(p, ax, ay, w, h, h / 2.0, action_pop);
         }
         ax += w + 18.0;
     }
     if app.store.other_source(installed) {
-        let note = p.fit(app.t(T::StoreOtherSource), p.w - ax - MARGIN, 17.0, Weight::Regular);
-        p.text_mid(&note, ax + 6.0, ay + 28.0, 17.0, Weight::Regular, dim);
+        let note = p.fit(app.t(T::StoreOtherSource), p.w - ax - MARGIN, 20.0, Weight::Regular);
+        p.text_mid(&note, ax + 6.0, ay + 28.0, 20.0, Weight::Regular, dim);
     } else if g.is_unlisted() {
-        let note = p.fit(app.t(T::StoreUnlistedNote), p.w - ax - MARGIN, 17.0, Weight::Regular);
-        p.text_mid(&note, ax + 6.0, ay + 28.0, 17.0, Weight::Regular, dim);
+        let note = p.fit(app.t(T::StoreUnlistedNote), p.w - ax - MARGIN, 20.0, Weight::Regular);
+        p.text_mid(&note, ax + 6.0, ay + 28.0, 20.0, Weight::Regular, dim);
     }
 
     // Facts in a strip.
@@ -554,9 +554,9 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     p.rect(MARGIN, fy, p.w - MARGIN * 2.0, 84.0, 18.0, alpha(pal.surface, 0.7 * a));
     for (i, (label, value)) in facts.iter().enumerate() {
         let cx = MARGIN + col_w * (i as f32 + 0.5);
-        p.text_center(app.t(*label), cx, fy + 26.0, 15.0, Weight::Regular, dim);
-        let value = p.fit(value, col_w - 20.0, 23.0, Weight::Display);
-        p.text_center(&value, cx, fy + 56.0, 23.0, Weight::Display, fg);
+        p.text_center(app.t(*label), cx, fy + 26.0, 18.0, Weight::Regular, dim);
+        let value = p.fit(value, col_w - 20.0, 25.0, Weight::Display);
+        p.text_center(&value, cx, fy + 56.0, 25.0, Weight::Display, fg);
         if i > 0 {
             p.rect(MARGIN + col_w * i as f32, fy + 18.0, 1.5, 48.0, 0.0, alpha(pal.line, 0.8 * a));
         }
@@ -565,7 +565,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // Screenshots, as the handheld shows them.
     let mut y = fy + 124.0;
     if !shots.is_empty() {
-        p.text_mid(app.t(T::StoreScreenshots), MARGIN, y, 24.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { focus_color(p) } else { fg });
+        p.text_mid(app.t(T::StoreScreenshots), MARGIN, y, 26.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { focus_color(p) } else { fg });
         let (sw, sh) = (288.0, 216.0);
         let step = sw + 22.0;
         let focus = match view.focus { DetailFocus::Shots(i) => i, _ => 0 };
@@ -598,29 +598,29 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // About and controls side by side.
     let about_c = if view.focus == DetailFocus::About { focus_color(p) } else { fg };
     let half = (p.w - MARGIN * 2.0 - 40.0) / 2.0;
-    p.text_mid(app.t(T::StoreAbout), MARGIN, y, 24.0, Weight::Display, about_c);
+    p.text_mid(app.t(T::StoreAbout), MARGIN, y, 26.0, Weight::Display, about_c);
     let description = g.description_for(lang).unwrap_or("");
     let mut ty = y + 38.0;
-    for line in p.wrap(description, half, 19.0, Weight::Regular).iter().take(8) {
-        p.text_mid(line, MARGIN, ty, 19.0, Weight::Regular, fg);
-        ty += 28.0;
+    for line in p.wrap(description, half, 22.0, Weight::Regular).iter().take(8) {
+        p.text_mid(line, MARGIN, ty, 22.0, Weight::Regular, fg);
+        ty += 31.0;
     }
     if !g.tags.is_empty() {
         let mut tx = MARGIN;
         for tag in g.tags.iter().take(6) {
             let label = format!("#{tag}");
-            let w = p.measure(&label, 15.0, Weight::Regular) + 20.0;
+            let w = p.measure(&label, 18.0, Weight::Regular) + 20.0;
             if tx + w > MARGIN + half {
                 break;
             }
-            p.rect(tx, ty - 4.0, w, 26.0, 13.0, alpha(pal.surface_hi, a));
-            p.text_center(&label, tx + w / 2.0, ty + 9.0, 15.0, Weight::Regular, dim);
+            p.rect(tx, ty - 5.0, w, 28.0, 14.0, alpha(pal.surface_hi, a));
+            p.text_center(&label, tx + w / 2.0, ty + 9.0, 18.0, Weight::Regular, dim);
             tx += w + 8.0;
         }
     }
     if let Some(controls) = data.map(|d| &d.controls).filter(|c| !c.is_empty()) {
         let cx = MARGIN + half + 40.0;
-        p.text_mid(app.t(T::StoreControls), cx, y, 24.0, Weight::Display, about_c);
+        p.text_mid(app.t(T::StoreControls), cx, y, 26.0, Weight::Display, about_c);
         let hole = mix(pal.bg_bottom, pal.bg_top, 0.5);
         for (i, control) in controls.iter().take(8).enumerate() {
             let cy = y + 42.0 + i as f32 * 38.0;
@@ -631,12 +631,12 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 let gw = icons::pill_width(p, &label, 28.0);
                 icons::pill_glyph(p, &label, cx + gw / 2.0, cy, 28.0, alpha(pal.text, a), hole);
             }
-            let action = p.fit(control.action_for(lang), half - 90.0, 19.0, Weight::Regular);
-            p.text_mid(&action, cx + 78.0, cy, 19.0, Weight::Regular, fg);
+            let action = p.fit(control.action_for(lang), half - 90.0, 22.0, Weight::Regular);
+            p.text_mid(&action, cx + 78.0, cy, 22.0, Weight::Regular, fg);
         }
     }
     if let Load::Failed(error) = &view.data {
-        p.text_mid(&store_error(app.lang(), error), MARGIN, y + 38.0, 18.0, Weight::Regular, pal.danger);
+        p.text_mid(&store_error(app.lang(), error), MARGIN, y + 38.0, 21.0, Weight::Regular, pal.danger);
     }
     let controls = data.map_or(0, |d| d.controls.len().min(8));
     let end = (if g.tags.is_empty() { ty } else { ty + 26.0 }).max(y + 42.0 + controls as f32 * 38.0);
@@ -715,9 +715,9 @@ fn failed_or_loading(p: &mut Painter, app: &App, data: &Load<gizlet_launcher::st
     let cy = p.h / 2.0 - 40.0;
     match data {
         Load::Failed(error) => {
-            p.text_center(app.t(T::StorePageFailed), p.w / 2.0, cy, 26.0, Weight::Display, pal.text);
-            for (i, line) in p.wrap(&store_error(app.lang(), error), p.w - MARGIN * 4.0, 18.0, Weight::Regular).iter().take(3).enumerate() {
-                p.text_center(line, p.w / 2.0, cy + 44.0 + i as f32 * 26.0, 18.0, Weight::Regular, pal.dim);
+            p.text_center(app.t(T::StorePageFailed), p.w / 2.0, cy, 28.0, Weight::Display, pal.text);
+            for (i, line) in p.wrap(&store_error(app.lang(), error), p.w - MARGIN * 4.0, 21.0, Weight::Regular).iter().take(3).enumerate() {
+                p.text_center(line, p.w / 2.0, cy + 44.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.dim);
             }
         }
         _ => icons::spinner(p, p.w / 2.0, cy, 22.0, 5.0, pal.accent),
@@ -753,20 +753,20 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.pal;
     let Some(search) = &app.store.search else { return };
     let title = if search.query.is_empty() { app.t(T::StoreAll).to_string() } else { T::StoreResults.fmt(app.lang(), &[&search.query]) };
-    let title = p.fit(&title, p.w - MARGIN * 2.0 - 260.0, 32.0, Weight::Display);
+    let title = p.fit(&title, p.w - MARGIN * 2.0 - 260.0, 34.0, Weight::Display);
     chrome::page_title(p, &title);
     chrome::status(p, app);
     let mut hints = vec![("B", app.t(T::Back)), ("X", app.t(T::StoreLink)), ("Y", app.t(T::Search))];
     let results = match &search.results {
         Some(Load::Ready(found)) if !found.is_empty() => found,
         Some(Load::Ready(_)) => {
-            p.text_center(app.t(T::StoreNoResults), p.w / 2.0, p.h / 2.0 - 40.0, 26.0, Weight::Display, pal.text);
-            p.text_center(app.t(T::StoreNoResultsBody), p.w / 2.0, p.h / 2.0, 18.0, Weight::Regular, pal.dim);
+            p.text_center(app.t(T::StoreNoResults), p.w / 2.0, p.h / 2.0 - 40.0, 28.0, Weight::Display, pal.text);
+            p.text_center(app.t(T::StoreNoResultsBody), p.w / 2.0, p.h / 2.0, 21.0, Weight::Regular, pal.dim);
             chrome::hints(p, app, &hints);
             return;
         }
         Some(Load::Failed(error)) => {
-            p.text_center(&store_error(app.lang(), error), p.w / 2.0, p.h / 2.0 - 40.0, 22.0, Weight::Display, pal.text);
+            p.text_center(&store_error(app.lang(), error), p.w / 2.0, p.h / 2.0 - 40.0, 24.0, Weight::Display, pal.text);
             chrome::hints(p, app, &hints);
             return;
         }
@@ -795,11 +795,11 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             focus_ring(p, x, top, size, size, size * TILE_RADIUS_RATIO, pop);
             ui.card_rect = Some((x, top, size, size));
         }
-        let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, 19.0, Weight::Regular);
-        p.text_center(&name, center, top + size + 25.0, 19.0, Weight::Regular, if focused { pal.text } else { pal.dim });
+        let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, 22.0, Weight::Regular);
+        p.text_center(&name, center, top + size + 25.0, 22.0, Weight::Regular, if focused { pal.text } else { pal.dim });
     }
     if pages > 1 {
-        p.text_center(&format!("{} / {pages}", page + 1), p.w / 2.0, p.h - BOTTOM_H - 18.0, 18.0, Weight::Regular, pal.dim);
+        p.text_center(&format!("{} / {pages}", page + 1), p.w / 2.0, p.h - BOTTOM_H - 18.0, 21.0, Weight::Regular, pal.dim);
         hints.push(("L/R", app.t(T::ChangePage)));
     }
     hints.push(("A", app.t(T::Open)));

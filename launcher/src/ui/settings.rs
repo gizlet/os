@@ -13,10 +13,14 @@ use raylib_sys::Color;
 
 const SIDEBAR_W: f32 = 330.0;
 const CAT_H: f32 = 62.0;
+/// The shortest a category's row gets; with more categories the sidebar scrolls.
+const MIN_CAT_H: f32 = 48.0;
+/// How far the sidebar fades out at an edge with more categories beyond it.
+const SIDEBAR_FADE: f32 = 40.0;
 const ROW_H: f32 = 66.0;
 const PAD: f32 = 22.0;
-const BODY_SIZE: f32 = 18.0;
-const BODY_LINE: f32 = 27.0;
+const BODY_SIZE: f32 = 21.0;
+const BODY_LINE: f32 = 30.0;
 
 fn body_lines(p: &mut Painter, body: &str, w: f32) -> Vec<String> {
     p.wrap(body, w - PAD * 2.0 - 46.0, BODY_SIZE, Weight::Regular).into_iter().take(5).collect()
@@ -25,7 +29,7 @@ fn body_lines(p: &mut Painter, body: &str, w: f32) -> Vec<String> {
 fn row_height(p: &mut Painter, item: &Item, w: f32) -> f32 {
     match &item.value {
         ItemValue::Section => 54.0,
-        ItemValue::Notice { body } if !body.is_empty() => 84.0 + body_lines(p, body, w).len() as f32 * BODY_LINE,
+        ItemValue::Notice { body } if !body.is_empty() => 86.0 + body_lines(p, body, w).len() as f32 * BODY_LINE,
         ItemValue::Notice { .. } => 70.0,
         ItemValue::Bar { .. } => 96.0,
         _ => ROW_H,
@@ -60,31 +64,64 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     chrome::status(p, app);
 
     let list_top = TOP_H + 14.0;
-    // Every category fits above the hints, closer together on a short screen.
-    let cat_h = CAT_H.min((p.h - BOTTOM_H - 6.0 - list_top) / Category::ALL.len() as f32);
-    let target_y = list_top + focus.category as f32 * cat_h;
-    ui.sidebar_y = if ui.sidebar_y == 0.0 { target_y } else { approach(ui.sidebar_y, target_y, 22.0, dt) };
+    let view = p.h - BOTTOM_H - 6.0 - list_top;
+    let count = Category::ALL.len() as f32;
+    // The categories close up to fit above the hints, down to the shortest
+    // row; past that the sidebar scrolls, keeping a neighbor of the focus in view.
+    let cat_h = CAT_H.min(view / count).max(MIN_CAT_H);
+    let total = cat_h * count;
+    let focus_y = focus.category as f32 * cat_h;
+    let mut scroll_target = ui.sidebar_scroll;
+    if focus_y - cat_h < scroll_target {
+        scroll_target = focus_y - cat_h;
+    }
+    if focus_y + cat_h * 2.0 > scroll_target + view {
+        scroll_target = focus_y + cat_h * 2.0 - view;
+    }
+    scroll_target = scroll_target.clamp(0.0, (total - view).max(0.0));
+    let target_y = list_top + focus_y;
+    if ui.sidebar_y == 0.0 {
+        ui.sidebar_y = target_y;
+        ui.sidebar_scroll = scroll_target;
+    } else {
+        ui.sidebar_y = approach(ui.sidebar_y, target_y, 22.0, dt);
+        ui.sidebar_scroll = approach(ui.sidebar_scroll, scroll_target, 22.0, dt);
+    }
+    let scroll = ui.sidebar_scroll;
+    // Categories fade toward an edge with more of them beyond it.
+    let (above, below) = ((scroll / cat_h).min(1.0), ((total - view - scroll) / cat_h).clamp(0.0, 1.0));
+    let fade = |cy: f32| {
+        let top = ((cy - list_top) / SIDEBAR_FADE).clamp(0.0, 1.0);
+        let bottom = ((list_top + view - cy) / SIDEBAR_FADE).clamp(0.0, 1.0);
+        (1.0 - above * (1.0 - top)) * (1.0 - below * (1.0 - bottom))
+    };
     let hl_x = MARGIN * 0.5;
     let hl_w = SIDEBAR_W - MARGIN * 0.5 - 18.0;
+    let hl_y = ui.sidebar_y - scroll;
+    p.clip(0.0, list_top, SIDEBAR_W, view);
     if in_content {
-        p.rect(hl_x, ui.sidebar_y + 4.0, hl_w, cat_h - 8.0, 12.0, alpha(pal.surface_hi, 0.6));
+        p.rect(hl_x, hl_y + 4.0, hl_w, cat_h - 8.0, 12.0, alpha(pal.surface_hi, 0.6));
     } else {
-        p.rect(hl_x, ui.sidebar_y + 4.0, hl_w, cat_h - 8.0, 12.0, pal.surface_hi);
-        p.rect(hl_x + 8.0, ui.sidebar_y + 18.0, 5.0, cat_h - 36.0, 2.5, focus_color(p));
+        p.rect(hl_x, hl_y + 4.0, hl_w, cat_h - 8.0, 12.0, pal.surface_hi);
+        p.rect(hl_x + 8.0, hl_y + 18.0, 5.0, cat_h - 36.0, 2.5, focus_color(p));
     }
     for (i, cat) in Category::ALL.iter().enumerate() {
-        let cy = list_top + i as f32 * cat_h + cat_h / 2.0;
+        let cy = list_top + i as f32 * cat_h + cat_h / 2.0 - scroll;
+        if cy + cat_h < list_top || cy - cat_h > list_top + view {
+            continue;
+        }
         let selected = i == focus.category;
-        let c = match (selected, in_content) {
+        let c = alpha(match (selected, in_content) {
             (true, true) => pal.accent,
             (true, false) => pal.text,
             _ => pal.dim,
-        };
+        }, fade(cy));
         let hole = if selected { pal.surface_hi } else { mix(pal.bg_top, pal.bg_bottom, 0.4) };
         category_icon(p, *cat, hl_x + 44.0, cy, 26.0, c, hole);
         let weight = if selected { Weight::Bold } else { Weight::Regular };
-        p.text_mid(app.t(cat.title()), hl_x + 76.0, cy, 22.0, weight, c);
+        p.text_mid(app.t(cat.title()), hl_x + 76.0, cy, 24.0, weight, c);
     }
+    p.unclip();
 
     // Rows of the focused category.
     let cat = app.focused_category();
@@ -177,11 +214,11 @@ fn rows(ui: &mut Ui, p: &mut Painter, app: &App, items: &[Item], selected: Optio
 fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: f32, focused: bool, pop: f32) {
     let pal = p.pal;
     let cy = y + h / 2.0;
-    let size = 21.0;
+    let size = 24.0;
 
     match &item.value {
         ItemValue::Section => {
-            p.text(&item.label, x + 4.0, y + h - 30.0, 19.0, Weight::Bold, pal.dim);
+            p.text(&item.label, x + 4.0, y + h - 30.0, 22.0, Weight::Bold, pal.dim);
             return;
         }
         ItemValue::Notice { body } => {
@@ -193,10 +230,10 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             }
             let iy = y + 6.0 + 38.0;
             p.circle(x + PAD + 16.0, iy, 16.0, alpha(pal.warm, 0.2));
-            p.text_center("!", x + PAD + 16.0, iy, 22.0, Weight::Bold, pal.warm);
-            p.text_mid(&item.label, x + PAD + 46.0, iy, 22.0, Weight::Bold, pal.text);
+            p.text_center("!", x + PAD + 16.0, iy, 24.0, Weight::Bold, pal.warm);
+            p.text_mid(&item.label, x + PAD + 46.0, iy, 24.0, Weight::Bold, pal.text);
             for (i, line) in body_lines(p, body, w).iter().enumerate() {
-                p.text(line, x + PAD + 46.0, iy + 22.0 + i as f32 * BODY_LINE, BODY_SIZE, Weight::Regular, pal.dim);
+                p.text(line, x + PAD + 46.0, iy + 24.0 + i as f32 * BODY_LINE, BODY_SIZE, Weight::Regular, pal.dim);
             }
             return;
         }
@@ -242,8 +279,8 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.text);
             if item.id == ItemId::SwapAb {
                 let lw = p.measure(&item.label, size, Weight::Regular);
-                let hint = p.fit(app.t(T::SwapAbBody), (w - lw - 140.0).max(80.0), 16.0, Weight::Regular);
-                p.text_mid(&hint, label_x + lw + 16.0, cy + 1.0, 16.0, Weight::Regular, pal.faint);
+                let hint = p.fit(app.t(T::SwapAbBody), (w - lw - 140.0).max(80.0), 19.0, Weight::Regular);
+                p.text_mid(&hint, label_x + lw + 16.0, cy + 1.0, 19.0, Weight::Regular, pal.faint);
             }
             switch(p, right - 54.0, cy, *on);
         }
@@ -251,7 +288,7 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.text);
             let bw = (w * 0.42).min(340.0);
             let bx = right - bw;
-            p.text_right(&format!("{}%", (v * 100.0).round() as i32), bx - 18.0, cy, 20.0, Weight::Regular, pal.dim);
+            p.text_right(&format!("{}%", (v * 100.0).round() as i32), bx - 18.0, cy, 23.0, Weight::Regular, pal.dim);
             p.rect(bx, cy - 4.0, bw, 8.0, 4.0, alpha(pal.line, 0.9));
             p.rect(bx, cy - 4.0, bw * v, 8.0, 4.0, pal.accent);
             let kx = bx + bw * v;
@@ -285,8 +322,8 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             }
             if let Some(s) = status {
                 let c = if s == app.t(T::WifiConnected) { pal.success } else { pal.dim };
-                let sw = p.measure(s, 18.0, Weight::Regular);
-                p.text_mid(s, name_right - sw, cy, 18.0, Weight::Regular, c);
+                let sw = p.measure(s, 21.0, Weight::Regular);
+                p.text_mid(s, name_right - sw, cy, 21.0, Weight::Regular, c);
                 if s == app.t(T::WifiConnecting) {
                     icons::spinner(p, name_right - sw - 18.0, cy, 9.0, 2.5, pal.accent);
                     name_right -= 24.0;
