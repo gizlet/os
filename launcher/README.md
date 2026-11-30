@@ -9,7 +9,7 @@ Pages are laid out in logical units: the screen is 720 units tall and at least 9
 | Home | Starred apps and services, with Apps, Services, Store, Button Test, Settings and Power icons below |
 | Apps | A grid of installed apps. Press A to launch the selected app. |
 | Services | A grid of installed `.gzl` background services. Press A to see the selected service's status, running and start-at-boot controls. |
-| Store | Featured cards and lists from gizlet.io, updates, search (Y), installing by link (X), and each gizlet's page |
+| Store | Featured cards and lists from gizlet.io, updates, search (Y), lookup by GitHub repository or Short ID (X), and each gizlet's page |
 | Settings | Network, Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, system information and updates, and profiles |
 | Button test | A handheld drawn from primitives that lights up with every button, stick and trigger; hold Back to leave |
 
@@ -140,7 +140,7 @@ Each app or service installed from the Store is recorded in `/data/device/store/
 
 The Store page shows featured cards on top and category grids below. Left and Right move through the featured cards, and L and R switch categories. Switch to Services to browse compatible background services. The page scrolls down as focus moves through the grid, keeping the category names under the title. Up from the first row returns to the featured cards. Installed gizlets with an update have their own category with an Update All button. Opening a card shows its actions, screenshots, description and controls. Press A on a screenshot to see it full screen.
 
-Search (Y) finds apps and services. Enter a link (X) to open any gizlet's page, including unlisted ones. The Store asks for confirmation before installing a service because it runs as root and may start at boot. While a gizlet downloads or installs, its card shows progress. On its page, press A on the stop button to cancel a queued or active download before installation starts. Without a network, the Store shows the last saved lists. [Store pages](src/ui/store.rs) · [Store state](src/storefront.rs)
+Search (Y) finds apps and services. Press X to open a gizlet's page, including unlisted ones. Choose **GitHub Repository** and enter `owner/repo` (for example, `gizlet/overeaten`), or choose **Short ID** and enter an ID such as `rocket`. The Store asks for confirmation before installing a service because it runs as root and may start at boot. While a gizlet downloads or installs, its card shows progress. On its page, press A on the stop button to cancel a queued or active download before installation starts. Without a network, the Store shows the last saved lists. [Store pages](src/ui/store.rs) · [Store state](src/storefront.rs)
 
 ## Services
 

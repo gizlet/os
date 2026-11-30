@@ -243,6 +243,7 @@ pub enum DialogAction {
     WifiDisconnect,
     WifiForget(String),
     InstallUpdate,
+    StoreLink(keyboard::StoreLink),
     /// Install a service from the Store, after saying what a service may do.
     StoreInstall { repo: String, id: String, name: String },
     StoreRemove { repo: String, id: String, name: String },
@@ -1519,12 +1520,22 @@ impl App {
         }
     }
 
-    fn store_keyboard(&mut self, purpose: keyboard::Purpose) {
-        let (title, current) = match purpose {
-            keyboard::Purpose::StoreSearch => (T::StoreSearchTitle, self.store.search.as_ref().map(|s| s.query.clone()).unwrap_or_default()),
-            _ => (T::StoreLinkTitle, String::new()),
-        };
-        self.keyboard = Some(Keyboard::text(self.t(title).into(), purpose, &current));
+    fn store_search_keyboard(&mut self) {
+        let current = self.store.search.as_ref().map_or("", |search| search.query.as_str());
+        self.keyboard = Some(Keyboard::text(self.t(T::StoreSearchTitle).into(), keyboard::Purpose::StoreSearch, current));
+    }
+
+    fn store_link_dialog(&mut self, mode: keyboard::StoreLink) {
+        let buttons = vec![
+            (self.t(T::StoreLinkGithub).into(), DialogAction::StoreLink(keyboard::StoreLink::Github)),
+            (self.t(T::StoreLinkShortId).into(), DialogAction::StoreLink(keyboard::StoreLink::ShortId)),
+        ];
+        self.dialog = Some(Dialog {
+            title: self.t(T::StoreLinkTitle).into(),
+            buttons,
+            focus: usize::from(mode == keyboard::StoreLink::ShortId),
+            opened: self.time,
+        });
     }
 
     fn open_store_card(&mut self, card: gizlet_launcher::store::Summary) {
@@ -1539,8 +1550,8 @@ impl App {
                     self.pages.pop();
                     return;
                 }
-                Action::Y => return self.store_keyboard(keyboard::Purpose::StoreSearch),
-                Action::X => return self.store_keyboard(keyboard::Purpose::StoreLink),
+                Action::Y => return self.store_search_keyboard(),
+                Action::X => return self.store_link_dialog(keyboard::StoreLink::Github),
                 Action::Up | Action::Down | Action::Left | Action::Right | Action::L | Action::R => self.store.move_home(action),
                 Action::A if self.store.update_all_focused() => {
                     match self.store.upgrade_all(self.lang_code()) {
@@ -1668,8 +1679,8 @@ impl App {
                     self.pages.pop();
                     return;
                 }
-                Action::Y => return self.store_keyboard(keyboard::Purpose::StoreSearch),
-                Action::X => return self.store_keyboard(keyboard::Purpose::StoreLink),
+                Action::Y => return self.store_search_keyboard(),
+                Action::X => return self.store_link_dialog(keyboard::StoreLink::Github),
                 Action::Left | Action::Right | Action::Up | Action::Down | Action::L | Action::R if count > 0 => {
                     if let Some(search) = self.store.search.as_mut() {
                         search.focus = grid_step(search.focus, count, action);
@@ -2095,6 +2106,13 @@ impl App {
                         DialogAction::InstallUpdate => {
                             if let Some(updates) = &mut self.updates { updates.install(); }
                         }
+                        DialogAction::StoreLink(mode) => {
+                            let title = match mode {
+                                keyboard::StoreLink::Github => T::StoreLinkGithubPrompt,
+                                keyboard::StoreLink::ShortId => T::StoreLinkShortIdPrompt,
+                            };
+                            self.keyboard = Some(Keyboard::text(self.t(title).into(), keyboard::Purpose::StoreLink(mode), ""));
+                        }
                         DialogAction::StoreInstall { repo, id, name } => {
                             let result = self.store.install(&repo, &id, &name, apps::Kind::Service);
                             self.store_job_result(result);
@@ -2168,7 +2186,10 @@ impl App {
             submit = Some(text);
         }
         if cancel {
-            self.keyboard = None;
+            let purpose = self.keyboard.take().map(|keyboard| keyboard.purpose);
+            if let Some(keyboard::Purpose::StoreLink(mode)) = purpose {
+                self.store_link_dialog(mode);
+            }
         } else if let Some(text) = submit {
             let purpose = kb.purpose.clone();
             // A name that cannot be used keeps the keyboard open to fix it.
@@ -2179,6 +2200,11 @@ impl App {
             }
             if purpose == keyboard::Purpose::StoreMirror && gizlet_launcher::store::mirror_domain(&text).is_none() {
                 self.toast(self.t(T::StoreMirrorInvalid));
+                return;
+            }
+            if matches!(purpose, keyboard::Purpose::StoreLink(_)) && text.trim().is_empty() {
+                let prompt = kb.title.clone();
+                self.toast(prompt);
                 return;
             }
             if let keyboard::Purpose::ProfileName(id) = &purpose {
@@ -2208,8 +2234,7 @@ impl App {
                         self.push(Page::StoreSearch);
                     }
                 }
-                keyboard::Purpose::StoreLink if text.trim().is_empty() => {}
-                keyboard::Purpose::StoreLink => {
+                keyboard::Purpose::StoreLink(_) => {
                     self.store.resolve(text);
                     self.toast(self.t(T::StoreOpening));
                 }
