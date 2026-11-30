@@ -6,6 +6,7 @@ mod overlays;
 mod settings;
 mod store;
 mod test;
+mod tile;
 
 use crate::app::{App, Page};
 use crate::input::RawPad;
@@ -15,8 +16,6 @@ use raylib_sys as ffi;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-
-const TILE_RADIUS_RATIO: f32 = 0.11;
 
 /// Which version of a file an icon was loaded from: an update or a
 /// reinstall writes a new file, with another time or size.
@@ -98,7 +97,7 @@ fn load(path: &Path) -> ffi::Texture2D {
         }
         let size = size as usize;
         let pixels = std::slice::from_raw_parts_mut(image.data.cast::<ffi::Color>(), size * size);
-        round_corners(pixels, size);
+        tile::clip_icon(pixels, size);
         let mut tex = ffi::LoadTextureFromImage(image);
         ffi::UnloadImage(image);
         if tex.id != 0 {
@@ -108,10 +107,6 @@ fn load(path: &Path) -> ffi::Texture2D {
         }
         tex
     }
-}
-
-fn round_corners(pixels: &mut [ffi::Color], size: usize) {
-    round_rect_corners(pixels, size, size, size as f32 * TILE_RADIUS_RATIO);
 }
 
 /// Fades the corners of a `width`×`height` image outside a rounded rectangle of `radius`.
@@ -277,12 +272,19 @@ mod tests {
     fn tile_mask_softens_corners_and_preserves_the_source_alpha() {
         let size = 128;
         let mut pixels = vec![ffi::Color { r: 48, g: 89, b: 150, a: 180 }; size * size];
-        round_corners(&mut pixels, size);
+        tile::clip_icon(&mut pixels, size);
         for index in [0, size - 1, size * (size - 1), size * size - 1] {
             assert_eq!(pixels[index].a, 0);
         }
         for index in [size / 2, size * (size / 2), size * (size / 2) + size / 2] {
             assert_eq!(pixels[index].a, 180);
+        }
+        assert_eq!(pixels[8 * size + 8].a, 0);
+        assert_eq!(pixels[10 * size + 10].a, 180);
+        for row in 0..size {
+            for column in 0..row {
+                assert_eq!(pixels[row * size + column].a, pixels[column * size + row].a);
+            }
         }
         assert!(pixels.iter().any(|pixel| (1..180).contains(&pixel.a)));
         assert!(pixels.iter().all(|pixel| (pixel.r, pixel.g, pixel.b) == (48, 89, 150)));

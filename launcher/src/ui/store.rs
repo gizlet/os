@@ -4,7 +4,8 @@
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use super::home::{focus_color, focus_ring};
-use super::{approach, ease_out, Shape, Ui, TILE_RADIUS_RATIO};
+use super::tile::Tile;
+use super::{approach, ease_out, Shape, Ui};
 use crate::app::{store_error, App, Page, GRID_COLUMNS, GRID_PAGE_SIZE};
 use crate::fonts::Weight;
 use crate::i18n::{human_size, T};
@@ -40,12 +41,10 @@ fn base_color(p: &Painter, g: &Summary) -> Color {
 
 
 /// A gizlet's tile: its colour and initial until its icon fades in over them.
-fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, x: f32, y: f32, size: f32) {
-    let pal = p.pal;
-    let radius = size * TILE_RADIUS_RATIO;
+fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile) {
+    let Tile { x, y, size } = *shape;
     let base = base_color(p, g);
-    p.shadow(x, y, size, size, radius, 10.0, 0.5);
-    p.rect(x, y, size, size, radius, base);
+    shape.background(p, base);
     let art = app.store.art_path(g.device_icon_url.as_deref()).and_then(|path| ui.art.get(path, Shape::Icon, app.time));
     let shown = art.map_or(0.0, |(_, fade)| ease_out(fade));
     if shown < 1.0 {
@@ -59,15 +58,17 @@ fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, x: f32, y: f32, si
     if let Some((texture, _)) = art {
         p.texture(texture, x, y, size, size, tint(shown));
     }
-    p.outline(x, y, size, size, radius, 2.0, alpha(pal.line, 0.5));
+    shape.border(p);
 }
 
 /// An installed or update badge at a tile's top right corner.
-fn badge(p: &mut Painter, app: &App, g: &Summary, x: f32, y: f32, size: f32) {
+fn badge(p: &mut Painter, app: &App, g: &Summary, shape: &Tile) {
     let pal = p.pal;
-    let (cx, cy, r) = (x + size - 14.0, y + 14.0, 13.0);
+    let r = 13.0;
+    let outer_radius = r + 2.0;
+    let (cx, cy) = shape.badge_center(outer_radius);
     if app.store.update_for(&g.id).is_some() && app.installed_kind(&g.id).is_some() {
-        p.circle(cx, cy, r + 2.0, alpha(rgb(0x000000), 0.35));
+        p.circle(cx, cy, outer_radius, alpha(rgb(0x000000), 0.35));
         p.circle(cx, cy, r, pal.accent);
         // An arrow up: a newer version.
         let (t, s) = (2.4, 6.0);
@@ -75,7 +76,7 @@ fn badge(p: &mut Painter, app: &App, g: &Summary, x: f32, y: f32, size: f32) {
         p.line(cx - s * 0.8, cy - s * 0.2, cx, cy - s, t, pal.on_accent);
         p.line(cx + s * 0.8, cy - s * 0.2, cx, cy - s, t, pal.on_accent);
     } else if app.installed_kind(&g.id).is_some() {
-        p.circle(cx, cy, r + 2.0, alpha(rgb(0x000000), 0.35));
+        p.circle(cx, cy, outer_radius, alpha(rgb(0x000000), 0.35));
         p.circle(cx, cy, r, pal.success);
         icons::check(p, cx, cy, 15.0, WHITE);
     }
@@ -207,7 +208,7 @@ fn hero(ui: &mut Ui, p: &mut Painter, app: &App, cards: &[Summary], index: usize
     if !covered {
         // No cover: the gizlet's icon, large, at the right.
         let size = h * 0.62;
-        tile(ui, p, app, g, x + w - size - 48.0, y + (h - size) / 2.0, size);
+        tile(ui, p, app, g, &Tile { x: x + w - size - 48.0, y: y + (h - size) / 2.0, size });
     }
     if focused {
         focus_ring(p, x, y, w, h, radius, pop);
@@ -335,23 +336,22 @@ fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, r: usize, ty: f32, focused: bo
         let x = x0 + slot as f32 * step;
         let on = focused && slot == col;
         let label_c = if on { pal.text } else { pal.dim };
+        let shape = Tile { x, y: ty, size };
         let Some(g) = row.card(slot) else {
             // "Update all": a button the size of a tile.
-            let radius = size * TILE_RADIUS_RATIO;
-            p.shadow(x, ty, size, size, radius, 10.0, 0.5);
-            p.rect(x, ty, size, size, radius, pal.accent);
+            shape.background(p, pal.accent);
             icons::restart(p, x + size / 2.0, ty + size / 2.0, size * 0.42, pal.on_accent);
             if on {
-                focus_ring(p, x, ty, size, size, radius, pop);
+                shape.focus(p, pop);
             }
             let label = p.fit(app.t(T::StoreUpdateAll), step - 6.0, 21.0, Weight::Regular);
             p.text_center(&label, x + size / 2.0, ty + size + 24.0, 21.0, Weight::Regular, label_c);
             continue;
         };
-        tile(ui, p, app, g, x, ty, size);
-        badge(p, app, g, x, ty, size);
+        tile(ui, p, app, g, &shape);
+        badge(p, app, g, &shape);
         if on {
-            focus_ring(p, x, ty, size, size, size * TILE_RADIUS_RATIO, pop);
+            shape.focus(p, pop);
             ui.card_rect = Some((x, ty, size, size));
         }
         let name = p.fit(g.name_for(app.lang_code()), step - 6.0, 21.0, if on { Weight::Bold } else { Weight::Regular });
@@ -472,7 +472,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let icon = 116.0;
     let (ix, iy) = (MARGIN, header_y + HEADER_H - icon * 0.62);
     if a > 0.01 {
-        tile(ui, p, app, g, ix, iy, icon);
+        tile(ui, p, app, g, &Tile { x: ix, y: iy, size: icon });
         let nx = ix + icon + 28.0;
         let name = p.fit(g.name_for(lang), p.w - nx - MARGIN, 42.0, Weight::Display);
         p.text_mid(&name, nx, header_y + HEADER_H - 46.0, 42.0, Weight::Display, tint(a));
@@ -789,10 +789,11 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let top = 118.0 + (slot / GRID_COLUMNS) as f32 * row_h;
         let x = center - size / 2.0;
         let focused = offset == search.focus;
-        tile(ui, p, app, g, x, top, size);
-        badge(p, app, g, x, top, size);
+        let shape = Tile { x, y: top, size };
+        tile(ui, p, app, g, &shape);
+        badge(p, app, g, &shape);
         if focused {
-            focus_ring(p, x, top, size, size, size * TILE_RADIUS_RATIO, pop);
+            shape.focus(p, pop);
             ui.card_rect = Some((x, top, size, size));
         }
         let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, 22.0, Weight::Regular);
