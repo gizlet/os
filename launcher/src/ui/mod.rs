@@ -360,6 +360,8 @@ pub struct Ui {
     art: ArtCache,
     /// The list shown under the Store's hero card, and since when.
     store_tab: (usize, f64),
+    /// How far the Store's home is scrolled down: where it is going, and where it is.
+    store_y: (f32, f32),
     /// The hero card shown, and since when.
     hero: (usize, f64),
     /// The focused Store card this frame, which a page opened from it grows out of.
@@ -376,7 +378,7 @@ impl Ui {
     /// layout (the shelf, the settings list, a focus pop or a page fade), so
     /// the caller keeps drawing every frame until it settles.
     pub fn draw(&mut self, p: &mut Painter, app: &App, pad: &RawPad, dt: f32) -> bool {
-        let before = (self.shelf_x, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.shots_x.to_bits());
+        let before = (self.shelf_x, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.shots_x.to_bits());
         p.pal = theme::palette(app.settings.theme);
         let paths: Vec<_> = app.apps.iter()
             .chain(app.installed_services().iter().map(|service| &service.package))
@@ -428,7 +430,7 @@ impl Ui {
             overlays::keyboard(p, app);
         }
 
-        before != (self.shelf_x, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.shots_x.to_bits())
+        before != (self.shelf_x, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.shots_x.to_bits())
             || self.art.fading(app.time)
             || store::expanding(self, app)
             || app.time - self.store_tab.1 < 0.3

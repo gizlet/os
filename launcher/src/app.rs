@@ -73,7 +73,7 @@ impl HomeButton {
 pub const GRID_COLUMNS: usize = 5;
 pub const GRID_PAGE_SIZE: usize = GRID_COLUMNS * 3;
 
-fn grid_step(index: usize, count: usize, action: Action) -> usize {
+pub fn grid_step(index: usize, count: usize, action: Action) -> usize {
     let last = count - 1;
     match action {
         Action::Left if index % GRID_COLUMNS > 0 => index - 1,
