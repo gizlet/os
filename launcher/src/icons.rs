@@ -129,6 +129,29 @@ pub fn chevron(p: &Painter, cx: f32, cy: f32, s: f32, right: bool, c: Color) {
     p.line(cx + d * s * 0.14, cy, cx - d * s * 0.12, cy + s * 0.26, t, c);
 }
 
+/// A chevron pointing up or down.
+pub fn chevron_v(p: &Painter, cx: f32, cy: f32, s: f32, up: bool, c: Color) {
+    let d = if up { -1.0 } else { 1.0 };
+    let t = s * 0.12;
+    p.line(cx - s * 0.26, cy - d * s * 0.12, cx, cy + d * s * 0.14, t, c);
+    p.line(cx, cy + d * s * 0.14, cx + s * 0.26, cy - d * s * 0.12, t, c);
+}
+
+/// Three linked nodes: one above, two below.
+pub fn network(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let n = s * 0.26;
+    let t = s * 0.08;
+    let (top, bottom) = (cy - s * 0.27, cy + s * 0.27);
+    let side = s * 0.3;
+    p.line(cx, top, cx, cy, t, c);
+    p.line(cx - side, cy, cx + side, cy, t, c);
+    p.line(cx - side, cy - t / 2.0, cx - side, bottom, t, c);
+    p.line(cx + side, cy - t / 2.0, cx + side, bottom, t, c);
+    for (x, y) in [(cx, top), (cx - side, bottom), (cx + side, bottom)] {
+        p.rect(x - n / 2.0, y - n / 2.0, n, n, s * 0.05, c);
+    }
+}
+
 pub fn backspace(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     let t = s * 0.09;
     let (l, r, h) = (cx - s * 0.4, cx + s * 0.38, s * 0.26);

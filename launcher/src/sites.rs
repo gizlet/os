@@ -1,5 +1,11 @@
 //! Selects a Gizlet origin using the device's public IP country and the DNS mirror table.
+//!
+//! The public IP belongs to the network the device is on, so a complete answer
+//! is kept until the device's connections or addresses change, or for at most
+//! [`MAX_AGE`], as the router's own address can change behind them. An
+//! incomplete one, as while the network comes up, is looked up again after [`RETRY`].
 
+use crate::network;
 use serde::Deserialize;
 use std::net::IpAddr;
 use std::process::Command;
@@ -12,6 +18,10 @@ pub(crate) const CANONICAL: &str = "https://gizlet.io";
 const HOST: &str = "sites.gizlet.io";
 const IPIP: &str = "https://myip.ipip.net/json";
 const MYIP: &str = "https://api.myip.la/en?json";
+/// How soon an incomplete lookup is tried again on the same network.
+pub const RETRY: Duration = Duration::from_secs(30);
+/// How long a complete lookup holds on the same network.
+pub const MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const RESOLVERS: [&str; 2] = [
     "https://doh.pub/dns-query?name=sites.gizlet.io&type=TXT",
     "https://cloudflare-dns.com/dns-query?name=sites.gizlet.io&type=TXT",
@@ -23,7 +33,11 @@ pub struct Selection {
     pub ip: Option<IpAddr>,
     pub country: Option<String>,
     mirror: Option<String>,
-    expires: Instant,
+    /// The [`network::key`] of the network this was looked up on.
+    network: u64,
+    /// The IP, its country and the mirror table were all found.
+    complete: bool,
+    checked: Instant,
 }
 
 impl Selection {
@@ -31,8 +45,14 @@ impl Selection {
         self.mirror.as_deref().unwrap_or(HOST)
     }
 
-    pub fn is_fresh(&self) -> bool {
-        Instant::now() < self.expires
+    /// Was looked up on the network `network` identifies.
+    pub fn is_on(&self, network: u64) -> bool {
+        self.network == network
+    }
+
+    /// Still describes the network `network` identifies.
+    pub fn holds_on(&self, network: u64) -> bool {
+        self.network == network && self.checked.elapsed() < if self.complete { MAX_AGE } else { RETRY }
     }
 
     pub(crate) fn origin(&self) -> String {
@@ -43,16 +63,23 @@ impl Selection {
     }
 }
 
+/// The selection for the network the device is on now.
 pub fn selection() -> Selection {
+    selection_on(network::key(&network::links()))
+}
+
+/// The selection for the network `network` identifies, looked up only when
+/// the last one was for another network or incomplete.
+pub fn selection_on(network: u64) -> Selection {
     let mut current = CURRENT.lock().unwrap();
-    if let Some(selection) = current.as_ref().filter(|selection| selection.is_fresh()) {
+    if let Some(selection) = current.as_ref().filter(|selection| selection.holds_on(network)) {
         return selection.clone();
     }
     let address = race_addresses(
         || request::<IpipResponse>(IPIP, "application/json").and_then(IpipResponse::address),
         || request::<MyIpAddress>(MYIP, "application/json").map(MyIpAddress::address),
     );
-    let selection = select(address, discover_mirror);
+    let selection = select(address, network, discover_mirror);
     *current = Some(selection.clone());
     selection
 }
@@ -61,14 +88,17 @@ pub(crate) fn origin() -> String {
     selection().origin()
 }
 
-fn select(address: Address, mirror_for: impl FnOnce(&str) -> Option<String>) -> Selection {
+/// `mirror_for` gives the country's mirror, if it has one, or None when the
+/// mirror table could not be read.
+fn select(address: Address, network: u64, mirror_for: impl FnOnce(&str) -> Option<Option<String>>) -> Selection {
     let mirror = address.country_code.as_deref().and_then(mirror_for);
+    let complete = address.ip.is_some() && mirror.is_some();
+    let mirror = mirror.flatten();
     let country = match (address.country_name, address.country_code) {
         (Some(name), Some(code)) => Some(format!("{name} ({code})")),
         (name, code) => name.or(code),
     };
-    let ttl = if mirror.is_some() { 300 } else { 30 };
-    Selection { ip: address.ip, country, mirror, expires: Instant::now() + Duration::from_secs(ttl) }
+    Selection { ip: address.ip, country, mirror, network, complete, checked: Instant::now() }
 }
 
 fn race_addresses(
@@ -96,7 +126,7 @@ fn race_addresses(
     fallback
 }
 
-fn discover_mirror(country: &str) -> Option<String> {
+fn discover_mirror(country: &str) -> Option<Option<String>> {
     let response = RESOLVERS.into_iter()
         .find_map(|url| request::<DnsResponse>(url, "application/dns-json")
             .filter(|response| response.status == 0 && !response.truncated))?;
@@ -254,7 +284,9 @@ struct Answer {
 }
 
 impl DnsResponse {
-    fn mirror(&self, country: &str) -> Option<String> {
+    /// The country's mirror, Some(None) when the table has no entry for it,
+    /// or None when the table is missing, malformed or ambiguous.
+    fn mirror(&self, country: &str) -> Option<Option<String>> {
         let mut records = self.answers.iter().filter(|answer| {
             answer.kind == 16 && answer.name.trim_end_matches('.').eq_ignore_ascii_case(HOST)
         });
@@ -283,11 +315,11 @@ impl DnsResponse {
             let (code, domain) = entry.split_once(':')?;
             code.trim().eq_ignore_ascii_case(country).then_some(domain)
         });
-        let domain = matches.next()?;
+        let Some(domain) = matches.next() else { return Some(None) };
         if matches.next().is_some() {
             return None;
         }
-        mirror_domain(domain).filter(|domain| !domain.is_empty())
+        mirror_domain(domain).map(|domain| Some(domain).filter(|domain| !domain.is_empty()))
     }
 }
 
@@ -315,30 +347,48 @@ mod tests {
         let address: MyIpAddress = serde_json::from_str(r#"{
             "ip":"2001:db8::42","location":{"country_code":"jp","country_name":"Japan"}
         }"#).unwrap();
-        let selection = select(address.address(), |country| {
+        let selection = select(address.address(), 1, |country| {
             assert_eq!(country, "JP");
-            None
+            Some(None)
         });
         assert_eq!(selection.ip, "2001:db8::42".parse().ok());
         assert_eq!(selection.country.as_deref(), Some("Japan (JP)"));
         assert_eq!(selection.host(), HOST);
         assert_eq!(selection.origin(), DEFAULT);
+        assert!(selection.holds_on(1), "a complete answer holds while the network stays");
+        assert!(!selection.holds_on(2), "another network needs another lookup");
+        let mut aged = selection.clone();
+        aged.checked -= RETRY;
+        assert!(aged.holds_on(1));
+        aged.checked -= MAX_AGE;
+        assert!(!aged.holds_on(1), "the router's address may have changed");
     }
 
     #[test]
     fn uses_country_code_without_name_and_falls_back_when_location_is_missing() {
         let address: MyIpAddress = serde_json::from_str(r#"{"ip":"not an IP","location":{"country_code":"CN"}}"#).unwrap();
-        let selection = select(address.address(), |_| Some("gizlet.cc".into()));
+        let selection = select(address.address(), 1, |_| Some(Some("gizlet.cc".into())));
         assert_eq!(selection.ip, None);
         assert_eq!(selection.country.as_deref(), Some("CN"));
         assert_eq!(selection.host(), "gizlet.cc");
         assert_eq!(selection.origin(), "https://gizlet.cc");
 
         let address: MyIpAddress = serde_json::from_str(r#"{"ip":"203.0.113.42"}"#).unwrap();
-        let selection = select(address.address(), |_| panic!("no country to look up"));
+        let selection = select(address.address(), 1, |_| panic!("no country to look up"));
         assert_eq!(selection.ip, "203.0.113.42".parse().ok());
         assert_eq!(selection.country, None);
         assert_eq!(selection.origin(), DEFAULT);
+        assert!(!selection.complete, "found again after RETRY");
+    }
+
+    #[test]
+    fn looks_up_again_when_the_mirror_table_was_unreadable() {
+        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()), country_name: None };
+        let mut selection = select(address, 7, |_| None);
+        assert_eq!(selection.origin(), DEFAULT);
+        assert!(selection.holds_on(7));
+        selection.checked -= RETRY;
+        assert!(!selection.holds_on(7));
     }
 
     #[test]
@@ -354,9 +404,9 @@ mod tests {
             let response: IpipResponse = serde_json::from_str(&format!(
                 r#"{{"ret":"ok","data":{{"ip":"2001:db8::42","location":{location}}}}}"#
             )).unwrap();
-            let selection = select(response.address().unwrap(), |code| {
+            let selection = select(response.address().unwrap(), 1, |code| {
                 assert_eq!(code, expected);
-                Some("mirror.test".into())
+                Some(Some("mirror.test".into()))
             });
             assert_eq!(selection.ip, "2001:db8::42".parse().ok());
             assert!(selection.country.as_deref().unwrap().ends_with(&format!("({expected})")));
@@ -401,10 +451,10 @@ mod tests {
         let response: DnsResponse = serde_json::from_str(r#"{
             "Status":0,"Answer":[{"type":16,"name":"sites.gizlet.io.","data":"\"cn: giz\" \"let.cc, jp: jp.gizlet.io\""}]
         }"#).unwrap();
-        assert_eq!(response.mirror("CN").as_deref(), Some("gizlet.cc"));
-        assert_eq!(response.mirror("JP").as_deref(), Some("jp.gizlet.io"));
-        assert_eq!(response.mirror("HK"), None);
-        assert_eq!(response.mirror("TW"), None);
+        assert_eq!(response.mirror("CN"), Some(Some("gizlet.cc".into())));
+        assert_eq!(response.mirror("JP"), Some(Some("jp.gizlet.io".into())));
+        assert_eq!(response.mirror("HK"), Some(None), "no entry: the default origin");
+        assert_eq!(response.mirror("TW"), Some(None));
     }
 
     #[test]
@@ -414,7 +464,7 @@ mod tests {
             truncated: false,
             answers: vec![Answer { name: "other.example".into(), kind: 16, data: "cn: other.example".into() }],
         };
-        assert_eq!(response.mirror("CN"), None);
+        assert_eq!(response.mirror("CN"), None, "no table: looked up again");
         response.answers[0].name = HOST.into();
         response.answers[0].data = "cn: user@mirror.example".into();
         assert_eq!(response.mirror("CN"), None);

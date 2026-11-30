@@ -154,6 +154,13 @@ strings! {
     OtaTitle => "系统更新", "System updates";
     OtaRuntime => "运行时", "Runtime";
     OtaLauncher => "启动器和 CLI", "Launcher and CLI";
+    NetworkOffline => "未连接到网络", "Not connected";
+    NetworkOfflineBody => "连接 Wi-Fi、有线网络或移动网络后即可上网。", "Join a Wi-Fi network, or connect an Ethernet adapter or a cellular modem.";
+    NetworkConnections => "连接", "Connections";
+    NetworkInternet => "互联网", "Internet";
+    LinkEthernet => "有线网络", "Ethernet";
+    LinkCellular => "移动网络", "Cellular";
+    LinkOther => "其他网络", "Other";
     PublicIp => "公网 IP", "Public IP";
     IpCountry => "IP 国家或地区", "IP country/region";
     OtaMirror => "更新镜像", "Update mirror";
@@ -284,7 +291,6 @@ strings! {
     HostnameSaved => "主机名已改为 {}", "Hostname changed to {}";
     HostnameDefault => "已恢复默认主机名", "Hostname reset to the default";
     LocalAddress => "局域网地址", "Local Address";
-    IpAddress => "IP 地址", "IP Address";
     Storage => "存储空间", "Storage";
     StorageTf1 => "TF1 数据分区", "TF1 Data Partition";
     StorageTf2 => "TF2 扩展卡", "TF2 Expansion Card";

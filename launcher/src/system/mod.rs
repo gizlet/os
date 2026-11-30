@@ -19,6 +19,7 @@ mod timezone;
 mod util;
 
 pub use info::{Info, Storage};
+pub use gizlet_launcher::network::{Kind as LinkKind, Link};
 pub use load::{Load, LoadMeter};
 
 use std::path::PathBuf;
@@ -204,7 +205,8 @@ pub struct Snapshot {
     pub hostname: String,
     /// The launcher can rename the device.
     pub can_rename: bool,
-    pub ip: Option<String>,
+    /// The connected interfaces, physical ones first.
+    pub network: Vec<Link>,
     pub storage: Option<Storage>,
     pub tf2_storage: Result<Storage, Missing>,
     pub simulated: bool,
@@ -213,6 +215,13 @@ pub struct Snapshot {
     /// value: the snapshot was read before the latest change reached the device.
     pub brightness_sets: u64,
     pub volume_sets: u64,
+}
+
+impl Snapshot {
+    /// The address to reach the device at: the first connection's.
+    pub fn ip(&self) -> Option<String> {
+        self.network.iter().find_map(Link::address).map(|address| address.to_string())
+    }
 }
 
 pub trait BatterySource: Send {
@@ -334,14 +343,16 @@ fn level(dev: &mut Result<Box<dyn Level>, Missing>) -> Result<f32, Missing> {
 }
 
 fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> Snapshot {
+    let wifi = match &mut dev.wifi {
+        Ok(w) => w.state().map_err(Missing::Error),
+        Err(m) => Err(m.clone()),
+    };
     Snapshot {
         battery: dev.battery.read(),
         brightness: level(&mut dev.backlight),
         volume: level(&mut dev.volume),
-        wifi: match &mut dev.wifi {
-            Ok(w) => w.state().map_err(Missing::Error),
-            Err(m) => Err(m.clone()),
-        },
+        network: if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() },
+        wifi,
         ssh: match &mut dev.ssh {
             Ok(s) => s.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
@@ -356,7 +367,6 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         // Read each time: it may be changed over ssh, or by a Wi-Fi adapter appearing.
         hostname: dev.host.as_mut().map_or_else(info::hostname, |h| h.name()),
         can_rename: dev.host.is_some(),
-        ip: info::local_ip(),
         storage: if dev.simulated { Some(fake::STORAGE) } else { info::storage(storage_root) },
         tf2_storage: if dev.simulated { Ok(fake::TF2_STORAGE) } else { info::tf2_storage() },
         simulated: dev.simulated,
