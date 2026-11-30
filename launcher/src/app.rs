@@ -8,7 +8,7 @@ use crate::keyboard::{self, Keyboard};
 use crate::settings::{Language, Power, Settings, Theme};
 use crate::sound::Sfx;
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
-use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, System, WifiNetwork, AUTO_TIME_ZONE};
+use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork, AUTO_TIME_ZONE};
 use crate::zones::{Zone, ZONES};
 use gizlet_launcher::ota;
 use gizlet_launcher::profiles::{self, Profile, Profiles};
@@ -96,13 +96,14 @@ pub enum Category {
     Controls,
     Language,
     Time,
+    Storage,
     System,
     Store,
     Profiles,
 }
 
 impl Category {
-    pub const ALL: [Category; 11] = [
+    pub const ALL: [Category; 12] = [
         Category::Network,
         Category::Ssh,
         Category::Display,
@@ -111,6 +112,7 @@ impl Category {
         Category::Controls,
         Category::Language,
         Category::Time,
+        Category::Storage,
         Category::System,
         Category::Store,
         Category::Profiles,
@@ -126,6 +128,7 @@ impl Category {
             Category::Controls => T::CatControls,
             Category::Language => T::CatLanguage,
             Category::Time => T::CatTime,
+            Category::Storage => T::Storage,
             Category::System => T::CatSystem,
             Category::Store => T::Store,
             Category::Profiles => T::CatProfiles,
@@ -2430,6 +2433,22 @@ impl App {
                 }
             }
             Category::Profiles => self.profile_items(&mut items),
+            Category::Storage => {
+                let handheld = cfg!(feature = "gizlet-os") || snap.simulated;
+                let primary = if handheld { T::StorageTf1 } else { T::Storage };
+                if let Some(storage) = snap.storage {
+                    self.storage_items(&mut items, primary, storage);
+                } else {
+                    items.push(Item::info(t(primary), t(T::StorageUnavailable)));
+                }
+                if handheld {
+                    match snap.tf2_storage {
+                        Ok(storage) => self.storage_items(&mut items, T::StorageTf2, storage),
+                        Err(Missing::NoHardware) => items.push(Item::info(t(T::StorageTf2), t(T::StorageNotMounted))),
+                        Err(_) => items.push(Item::info(t(T::StorageTf2), t(T::StorageUnavailable))),
+                    }
+                }
+            }
             Category::System => {
                 self.update_items(&mut items);
                 items.push(Item::section(t(T::About)));
@@ -2450,24 +2469,30 @@ impl App {
                     items.push(Item::info(t(T::Hostname), snap.hostname.clone()));
                 }
                 items.push(Item::info(t(T::IpAddress), snap.ip.clone().unwrap_or_else(|| t(T::WifiNotConnected))));
-                if let Some(st) = snap.storage {
-                    let used = st.total.saturating_sub(st.free);
-                    items.push(Item::new(
-                        ItemId::None,
-                        t(T::Storage),
-                        ItemValue::Bar {
-                            value: T::StorageUsed.fmt(l, &[&human_size(used), &human_size(st.total)]),
-                            fraction: if st.total > 0 { used as f32 / st.total as f32 } else { 0.0 },
-                            warn: st.total > 0 && used * 10 > st.total * 9,
-                        },
-                    ));
-                }
                 if snap.simulated {
                     items.push(Item::info(t(T::Simulated), t(T::SimulatedOn)));
                 }
             }
         }
         items
+    }
+
+    fn storage_items(&self, items: &mut Vec<Item>, label: T, storage: Storage) {
+        let fraction = storage.used as f32 / storage.total as f32;
+        items.push(Item::new(
+            ItemId::None,
+            self.t(label),
+            ItemValue::Bar {
+                value: format!("{:.0}%", fraction * 100.0),
+                fraction,
+                warn: storage.available < storage.total.div_ceil(10),
+            },
+        ));
+        items.push(Item::info(
+            self.t(T::StorageUsed),
+            format!("{} / {}", human_size(storage.used), human_size(storage.total)),
+        ));
+        items.push(Item::info(self.t(T::StorageAvailable), human_size(storage.available)));
     }
 
     pub fn service_items(&self) -> Vec<Item> {
@@ -2743,6 +2768,31 @@ mod tests {
         send.send(UpdateEvent::Staged(Ok("v1.2.4".into()))).unwrap();
         assert!(app.updates.as_mut().unwrap().poll());
         assert!(!app.animating());
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn storage_settings_show_when_tf2_is_unmounted() {
+        let prefix = test_prefix("storage");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut snapshot = crate::system::probe(std::env::temp_dir());
+        snapshot.simulated = true;
+        snapshot.storage = Some(Storage { total: 10 << 30, used: 5 << 30, available: 4 << 30 });
+        snapshot.tf2_storage = Ok(Storage { total: 20 << 30, used: 19 << 30, available: 1 << 30 });
+        app.snapshot = Some(snapshot);
+        let items = app.settings_items(Category::Storage);
+        assert!(items.contains(&Item::info(app.t(T::StorageUsed), "5.0 GB / 10.0 GB")));
+        assert!(items.contains(&Item::info(app.t(T::StorageAvailable), "4.0 GB")));
+        assert!(items.contains(&Item::new(
+            ItemId::None,
+            app.t(T::StorageTf2),
+            ItemValue::Bar { value: "95%".into(), fraction: 0.95, warn: true },
+        )));
+
+        app.snapshot.as_mut().unwrap().tf2_storage = Err(Missing::NoHardware);
+        let items = app.settings_items(Category::Storage);
+        assert!(items.contains(&Item::info(app.t(T::StorageTf2), app.t(T::StorageNotMounted))));
+        assert!(!items.contains(&Item::info(app.t(T::StorageAvailable), "1.0 GB")));
         let _ = std::fs::remove_dir_all(prefix);
     }
 
