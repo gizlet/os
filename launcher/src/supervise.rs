@@ -2,16 +2,17 @@
 //! whether or not the app has a way out of its own: pressing Home (the R36S's
 //! FN key). Select and Start are left to the app.
 //!
-//! Every input device is read for Home presses, so even a quick tap counts,
-//! and asked which buttons it holds down, so an app that grabs its controls
-//! still cannot hide Home. The app gets SIGTERM, then SIGKILL if it is still
-//! there three seconds later. Apps that save progress should do so on SIGTERM.
+//! Every input device is read for Home presses. If an app grabs a device,
+//! Home can still be detected while held via the device's key state. The app
+//! gets SIGTERM, then SIGKILL if it is still there three seconds later. Apps
+//! that save progress should do so on SIGTERM.
 
 use std::io;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 const KILL_AFTER: Duration = Duration::from_secs(3);
+const INPUT_WAIT: Duration = Duration::from_millis(20);
 /// `BTN_MODE`, the R36S's FN key and a gamepad's Guide button.
 const HOME: u16 = 0x13c;
 
@@ -59,7 +60,7 @@ pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        let home = pad.wait(Duration::from_millis(100));
+        let home = pad.wait(INPUT_WAIT);
         let now = Instant::now();
         match termed {
             None if exit.update(home) => {
@@ -192,8 +193,9 @@ fn presses_home(kind: u16, code: u16, value: i32) -> bool {
 mod pad {
     //! Every `/dev/input/event*` device, read for Home presses and asked
     //! which buttons it holds down (`EVIOCGKEY`). An app that grabs a device
-    //! takes its events, but not its state, so it cannot hide Home. Devices
-    //! are rescanned every two seconds for hotplug.
+    //! takes its events, so a tap shorter than the state polling interval
+    //! may be missed on that device. Devices are rescanned every two seconds
+    //! for hotplug.
     use super::Home;
     use std::collections::HashMap;
     use std::fs::{File, OpenOptions};
