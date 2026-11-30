@@ -429,6 +429,7 @@ import { appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 const root = "/tmp/store";
 const REPO = "github.com/fixture/store-test";
+const CLOCK = "github.com/fixture/clock";
 const TARGET = "aarch64-unknown-linux-gnu";
 const state = async (name) => (await Bun.file(`${root}/${name}`).text().catch(() => "")).trim();
 const json = (body, status = 200) => Response.json(body, { status });
@@ -444,7 +445,7 @@ const summary = (version) => ({
   device_icon_url: null, device_cover_url: null, version, visibility: "listed", rating: { average: 4.5, count: 2 },
 });
 const others = {
-  "github.com/fixture/clock": { id: "dev.gizlet.test-clock", name: "Clock", kind: "service", version: "1.0.0", file: "clock-1.0.0.gzl" },
+  [CLOCK]: { id: "dev.gizlet.test-clock", name: "Clock", kind: "service", version: "1.0.0", file: "clock-1.0.0.gzl" },
   "github.com/fixture/impostor": { id: "dev.gizlet.test-store", name: "Impostor", kind: "app", version: "2.0.0", file: "impostor-2.0.0.gzl" },
   // Only a static musl build, which the device runs; the API matches targets exactly.
   "github.com/fixture/static": { id: "dev.gizlet.test-static", name: "Static", kind: "app", version: "1.0.0", file: "static-1.0.0.gzl", target: "aarch64-unknown-linux-musl" },
@@ -501,14 +502,19 @@ Bun.serve({
     if (host !== "sites.gizlet.io") return new Response("Not found", { status: 404 });
     const device = url.searchParams.get("target") === TARGET && url.searchParams.get("tier") === "lite";
     const asked = url.searchParams.get("target");
-    if (path === "/api/v1/featured") {
-      if (!device || url.searchParams.get("kind") !== "app") return error(400, "bad_request", "the Store asks for apps for this device");
-      return json({ hero: [summary(version)], sections: [{ id: "new", title: "New", titles: { "zh-CN": "最新" }, layout: "row", gizlets: [summary(version)] }] });
-    }
-    if (path === "/api/v1/gizlets") {
-      if (!device || url.searchParams.get("kind") !== "app") return error(400, "bad_request", "the Store asks for apps for this device");
+    if (path === "/api/v1/featured" || path === "/api/v1/gizlets") {
+      if (!device || url.searchParams.has("kind")) return error(400, "bad_request", "the Store asks for apps and services for this device");
+      const app = summary(version);
+      const { id, name, kind, version: clockVersion } = others[CLOCK];
+      const clock = { repo: CLOCK, id, name, kind, version: clockVersion, visibility: "listed" };
+      if (path === "/api/v1/featured") {
+        return json({ hero: [app], sections: [
+          { id: "new", title: "New", titles: { "zh-CN": "最新" }, layout: "row", gizlets: [app] },
+          { id: "services", title: "Services", titles: { "zh-CN": "服务" }, layout: "row", gizlets: [clock] },
+        ] });
+      }
       const q = url.searchParams.get("q") ?? "";
-      return json({ gizlets: "store test".includes(q.toLowerCase()) ? [summary(version)] : [], next_cursor: null });
+      return json({ gizlets: [app, clock].filter(gizlet => gizlet.name.toLowerCase().includes(q.toLowerCase())), next_cursor: null });
     }
     if (path === "/api/v1/resolve") {
       const link = url.searchParams.get("url");
@@ -639,6 +645,9 @@ def check_store(console):
     console.expect(PROMPT)
     console.enter("./gz store search store")
     console.expect(b"\r\ngithub.com/fixture/store-test\t1.0.0\tStore Test\r\n")
+    console.expect(PROMPT)
+    console.enter("./gz store search clock")
+    console.expect(b"\r\ngithub.com/fixture/clock\t1.0.0\tClock\r\n")
     console.expect(PROMPT)
     console.enter("./gz store info storetest")
     console.expect(b"\r\nStore Test 1.0.0 (dev.gizlet.test-store)\r\nrepository: github.com/fixture/store-test\r\n")

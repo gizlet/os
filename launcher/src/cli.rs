@@ -22,7 +22,7 @@ usage: gizlet <command>
   start ID               hand the screen from the launcher to an app
   target                 print this device's target triple and tier
 
-  store search [WORDS]   search the Gizlet Store for apps this device runs
+  store search [WORDS]   search the Gizlet Store for compatible apps and services
   store info LINK        show an app's page: a short link such as
                          gizlet.io/rocket, or a GitHub repository
   store install LINK     install an app or a service from its short link
@@ -222,7 +222,7 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
         ["search", words @ ..] => {
             let found = store.search(&words.join(" ")).map_err(fail)?;
             if found.is_empty() {
-                println!("no apps found");
+                println!("no apps or services found");
             }
             for g in found {
                 println!("{}\t{}\t{}", g.repo, g.version.as_deref().unwrap_or("-"), g.name_for(lang));
