@@ -17,6 +17,8 @@ Use the direction buttons to move through either grid and L/R to change pages. P
 
 On Gizlet OS it reads the handheld's controls straight from evdev (BTN_EAST is A, BTN_SOUTH is B), and the volume keys change the volume. Wi-Fi and ssh are switched and the time zone and hostname are set with `gizlet-switch`, which keeps the choice across reboots; the clock redraws in a new zone at once. Missing hardware or drivers are shown as such, as for the R36S's battery and sound today. [System](src/system/linux.rs) · [Controls](src/evdev.rs)
 
+In **Settings → Date & Time → Time Zone**, choose **Automatic (Public IP)** to have the Launcher look up the IANA time zone for your public IP using `ip.guide`. It checks periodically while the Launcher is running and keeps the last time zone if the lookup fails or the device is offline. Select a time zone in the list to switch back to manual mode.
+
 Brightness and volume change on screen at once and reach the device on the system worker. A device report read before the latest change keeps the value shown, so a slider does not jump back while the device catches up.
 
 Where the mixer control reports its decibel range, the volume moves along decibels: 0% is silent, and 5% to 100% run evenly up to 10 dB below the control's maximum, across at most 40 dB. On the R36S, whose `Master` spans -95 dB to 0 dB, that is -50 dB to -10 dB, 2 dB a step. Its raw percentage left half the slider inaudible, and its speaker distorts at full scale. Controls without a range, or with less than 12 dB to use, are set by percentage. [Volume](src/system/linux.rs)

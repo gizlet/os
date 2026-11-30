@@ -8,7 +8,7 @@ use crate::keyboard::{self, Keyboard};
 use crate::settings::{Language, Power, Settings, Theme};
 use crate::sound::Sfx;
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
-use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, System, WifiNetwork};
+use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, System, WifiNetwork, AUTO_TIME_ZONE};
 use crate::zones::{Zone, ZONES};
 use gizlet_launcher::ota;
 use gizlet_launcher::profiles::{self, Profile, Profiles};
@@ -1225,7 +1225,7 @@ impl App {
                     }
                 }
                 if let Ok(c) = &s.clock {
-                    if self.zone_switching.as_ref() == Some(&c.zone) {
+                    if self.zone_switching.as_deref() == Some(c.zone_selection()) {
                         self.zone_switching = None;
                     }
                 }
@@ -2396,14 +2396,17 @@ impl App {
                 items.push(Item::section(t(T::TimeZone)));
                 match &snap.clock {
                     Ok(c) => {
-                        let current = self.zone_switching.as_ref().unwrap_or(&c.zone);
-                        let listed = Zone::find(current);
-                        // A zone set another way, such as over ssh, is shown by its name.
-                        if listed.is_none() {
-                            items.push(Item::new(ItemId::TimeZone(current.clone()), current.clone(), ItemValue::Radio(true)));
+                        let current = self.zone_switching.as_deref().unwrap_or_else(|| c.zone_selection());
+                        let automatic = current == AUTO_TIME_ZONE;
+                        items.push(Item::new(ItemId::TimeZone(AUTO_TIME_ZONE.into()), t(T::TimeZoneAuto), ItemValue::Radio(automatic)));
+                        if automatic {
+                            let zone = Zone::find(&c.zone).map_or_else(|| c.zone.clone(), |zone| zone.label(l));
+                            items.push(Item::info(t(T::TimeZoneCurrent), zone));
+                        } else if Zone::find(current).is_none() {
+                            items.push(Item::new(ItemId::TimeZone(current.into()), current, ItemValue::Radio(true)));
                         }
                         for z in ZONES {
-                            let selected = listed.is_some_and(|f| f.name == z.name);
+                            let selected = current == z.name;
                             items.push(Item::new(ItemId::TimeZone(z.name.into()), z.label(l), ItemValue::Radio(selected)));
                         }
                     }

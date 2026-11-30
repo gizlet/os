@@ -6,6 +6,7 @@
 //! `gizlet-switch`, which keeps the choice on the data partition so it holds
 //! again after a reboot.
 
+use super::timezone::AutoZone;
 use super::util::{columns, on_path, run, run_for, strip_ansi};
 use super::*;
 use std::fs;
@@ -573,7 +574,9 @@ impl Ssh for Sshd {
 }
 
 /// The time zone through `gizlet-switch`; elsewhere the system sets it.
-struct GizletClock;
+struct GizletClock {
+    auto: AutoZone,
+}
 
 /// systemd-timesyncd creates this once it has set the clock from the network.
 const TIME_SYNCED: &str = "/run/systemd/timesync/synchronized";
@@ -583,18 +586,40 @@ impl GizletClock {
         if !Path::new(SWITCH).exists() {
             return Err(Missing::ManagedBySystem);
         }
-        Ok(GizletClock)
+        Ok(GizletClock { auto: AutoZone::new("/data/device/settings".into()) })
     }
 }
 
 impl Clock for GizletClock {
     fn state(&mut self) -> Result<ClockState, String> {
-        let zone = run(SWITCH, &["timezone"])?.trim().to_string();
-        Ok(ClockState { zone, synced: Path::new(TIME_SYNCED).exists() })
+        let automatic = self.auto.enabled();
+        let mut zone = run(SWITCH, &["timezone"])?.trim().to_string();
+        if let Some(detected) = self.auto.poll(automatic) {
+            let is_applied = fs::read_link("/run/gizlet-localtime")
+                .is_ok_and(|path| path == Path::new("/usr/share/zoneinfo").join(&detected));
+            if (zone != detected || !is_applied)
+                && self.auto.update(&detected).unwrap_or(false)
+            {
+                if !is_applied {
+                    let _ = run(SWITCH, &["apply-timezone"]);
+                }
+                zone = run(SWITCH, &["timezone"])?.trim().to_string();
+            }
+        }
+        Ok(ClockState { zone, automatic: self.auto.enabled(), synced: Path::new(TIME_SYNCED).exists() })
     }
 
     fn set_zone(&mut self, zone: &str) -> Result<(), String> {
-        run(SWITCH, &["timezone", zone]).map(|_| ())
+        if zone == AUTO_TIME_ZONE {
+            if !Path::new("/run/gizlet-data.ready").is_file() {
+                return Err("the data partition is not mounted".into());
+            }
+            let current = run(SWITCH, &["timezone"])?;
+            return self.auto.enable(current.trim()).map_err(|error| error.to_string());
+        }
+        run(SWITCH, &["timezone", zone])?;
+        self.auto.reset();
+        Ok(())
     }
 }
 

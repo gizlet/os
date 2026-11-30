@@ -14,6 +14,8 @@ mod load;
 mod linux;
 #[cfg(not(target_os = "linux"))]
 mod other;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod timezone;
 mod util;
 
 pub use info::{Info, Storage};
@@ -138,8 +140,17 @@ pub struct SshState {
 pub struct ClockState {
     /// The time zone, as a name under /usr/share/zoneinfo such as `Asia/Shanghai`.
     pub zone: String,
+    pub automatic: bool,
     /// Network time (systemd-timesyncd) has set the clock since boot.
     pub synced: bool,
+}
+
+pub const AUTO_TIME_ZONE: &str = "auto";
+
+impl ClockState {
+    pub fn zone_selection(&self) -> &str {
+        if self.automatic { AUTO_TIME_ZONE } else { &self.zone }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

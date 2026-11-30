@@ -266,6 +266,8 @@ strings! {
     TimeSynced => "已同步", "Synchronized";
     TimeNotSynced => "未同步，联网后自动校准", "Not yet, sets itself once online";
     TimeZone => "时区", "Time Zone";
+    TimeZoneAuto => "自动（按公网 IP）", "Automatic (Public IP)";
+    TimeZoneCurrent => "当前时区", "Current Time Zone";
     About => "关于本机", "About";
     Version => "Launcher 版本", "Launcher Version";
     DevelopmentBuild => "开发构建", "Development build";
