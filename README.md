@@ -18,52 +18,64 @@ Cards made before local profiles require a full image write. Back up any files y
 
 ## Screenshots
 
-![Gizlet Launcher home with three starred apps above the bottom icon row](docs/screenshots/launcher-home.png)
+### Launcher
 
 The bottom row opens **Apps**, **Services**, **Button Test**, **Settings**, and **Power**. **Store** browses, searches, installs and updates apps from gizlet.io without an account. Use X in the Apps or Services grid to add or remove a shortcut on Home.
 
-| Apps | Services |
-| --- | --- |
-| ![Apps arranged in a grid](docs/screenshots/launcher-apps.png) | ![Services arranged in a grid with Tailscale starred](docs/screenshots/launcher-services.png) |
+<p align="center">
+  <img src="docs/screenshots/launcher-home.png" width="48%" alt="Gizlet Launcher home with three starred apps above the bottom icon row">&nbsp;
+  <img src="docs/screenshots/launcher-apps.png" width="48%" alt="Apps arranged in a grid">
+  <br><sub>Home and Apps</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/launcher-services.png" width="48%" alt="Services arranged in a grid with Tailscale starred">&nbsp;
+  <img src="docs/screenshots/launcher-button-test.png" width="48%" alt="Button Test with a controller diagram and stick readings">
+  <br><sub>Services and Button Test</sub>
+</p>
 
 ### Settings
 
-| Wi-Fi networks | Joining a Wi-Fi network |
-| --- | --- |
-| ![Wi-Fi settings with a connected network and nearby networks](docs/screenshots/launcher-wifi.png) | ![On-screen keyboard for entering a Wi-Fi password](docs/screenshots/launcher-wifi-join.png) |
+<p align="center">
+  <img src="docs/screenshots/launcher-wifi.png" width="48%" alt="Wi-Fi settings with a connected network and nearby networks">&nbsp;
+  <img src="docs/screenshots/launcher-wifi-join.png" width="48%" alt="On-screen keyboard for entering a Wi-Fi password">
+  <br><sub>Wi-Fi networks and password entry</sub>
+</p>
 
-![SSH enabled with example login commands for the hostname and IP address](docs/screenshots/launcher-ssh.png)
+<p align="center">
+  <img src="docs/screenshots/launcher-ssh.png" width="48%" alt="SSH enabled with example login commands for the hostname and IP address">&nbsp;
+  <img src="docs/screenshots/launcher-display.png" width="48%" alt="Display settings showing the brightness slider and theme">
+  <br><sub>SSH and Display</sub>
+</p>
 
-| Display | Battery |
-| --- | --- |
-| ![Display settings showing the brightness slider and theme](docs/screenshots/launcher-display.png) | ![Battery settings showing power draw, estimated time left, and separate sleep timers](docs/screenshots/launcher-battery.png) |
+### Power
 
-### Device controls
-
-| Button Test | Power |
-| --- | --- |
-| ![Button Test with a controller diagram and stick readings](docs/screenshots/launcher-button-test.png) | ![Power menu with Sleep, Restart, and Power Off](docs/screenshots/launcher-power.png) |
+<p align="center">
+  <img src="docs/screenshots/launcher-battery.png" width="48%" alt="Battery settings showing power draw, estimated time left, and separate sleep timers">&nbsp;
+  <img src="docs/screenshots/launcher-power.png" width="48%" alt="Power menu with Sleep, Restart, and Power Off">
+  <br><sub>Battery settings and Power menu</sub>
+</p>
 
 ### Apps
 
-| The Little Prince | Emulation Center |
-| --- | --- |
-| ![The Little Prince exploring B612](docs/screenshots/little-prince.png) | ![Emulation Center showing RetroArch, PPSSPP, and the games folder](docs/screenshots/emulation-center.png) |
+<p align="center">
+  <img src="docs/screenshots/little-prince.png" width="48%" alt="The Little Prince exploring B612">&nbsp;
+  <img src="docs/screenshots/emulation-center.png" width="48%" alt="Emulation Center showing RetroArch, PPSSPP, and the games folder">
+  <br><sub>The Little Prince and Emulation Center</sub>
+</p>
 
 Desktop captures use the R36S's 4:3 layout. The Launcher uses a sample app library and simulated device and service states. See [The Little Prince](https://github.com/gizlet/little-prince) and [Emulation Center](https://github.com/gizlet/emulation-center) for more app screenshots.
 
 ## Repository layout
 
-| Path | Contents |
-| --- | --- |
-| `boards/` | Per-device kernel and boot settings, card layout and hardware-specific service configuration |
-| `rootfs/` | The shared Debian base with its package lock, system configuration and install rules |
-| `services/` | The session, audio-jack and power programs and their systemd units |
-| `runtime/` | The versioned environment for running Gizlet apps |
-| `launcher/` | The Gizlet launcher |
-| `targets/` | Card image assembly, service selection and per-image tests |
-| `third_party/` | Pinned upstream sources and licenses |
-| `devops/` | Bazel rules and build VM, release scripts and encrypted release credentials |
+- `boards/` — Per-device kernel and boot settings, card layout and hardware-specific service configuration
+- `rootfs/` — The shared Debian base with its package lock, system configuration and install rules
+- `services/` — The session, audio-jack and power programs and their systemd units
+- `runtime/` — The versioned environment for running Gizlet apps
+- `launcher/` — The Gizlet launcher
+- `targets/` — Card image assembly, service selection and per-image tests
+- `third_party/` — Pinned upstream sources and licenses
+- `devops/` — Bazel rules and build VM, release scripts and encrypted release credentials
 
 ## Build and test
 
