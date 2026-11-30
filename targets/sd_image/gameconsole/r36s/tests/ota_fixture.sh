@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd /tmp/updates
+cd "$(dirname "$0")"
 work=$PWD/ota
 mkdir -p "$work/bin"
 base=/usr/lib/gizlet/launcher
