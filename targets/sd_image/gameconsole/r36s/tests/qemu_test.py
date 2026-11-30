@@ -735,11 +735,21 @@ KEEP = "dev.gizlet.test-keep"
 SERVICE_UNIT = f"gizlet-service-{SERVICE}.service"
 
 
-def service_gzl(service_id, version, body):
-    """A schema 2 service package whose entry is the shell script BODY."""
+# A service's settings program: here it prints what it was given and the service's state.
+SETTINGS = (b'#!/bin/sh\n'
+            b'echo "settings $GIZLET_SERVICE_ID ${GIZLET_LANG:+lang} $(cat "$GIZLET_STATE_DIR/version" 2>/dev/null)"\n')
+
+
+def service_gzl(service_id, version, body, settings=True):
+    """A schema 2 service package whose entry is the shell script BODY, with
+    the settings program every service provides unless SETTINGS is false."""
     manifest = {"schema": 2, "kind": "service", "id": service_id, "name": "Test Service", "version": version,
                 "runtime": 1, "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/serve"}
-    return gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644), "bin/serve": (b"#!/bin/sh\n" + body, 0o755)})
+    files = {"bin/serve": (b"#!/bin/sh\n" + body, 0o755)}
+    if settings:
+        manifest["settings"] = "bin/settings"
+        files["bin/settings"] = (SETTINGS, 0o755)
+    return gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644), **files})
 
 
 def test_service(version):
@@ -789,6 +799,10 @@ def check_services(console):
     send(console, test_service("0.2.0"), "/tmp/service-2.gzl")
     send(console, service_gzl(SERVICE, "0.3.0", b'echo "test-service 0.3.0 fails"\nexit 3\n'), "/tmp/service-bad.gzl")
     send(console, service_gzl(KEEP, "1.0.0", b'exec sleep 4545\n'), "/tmp/keep.gzl")
+    send(console, service_gzl(SERVICE, "0.0.9", b'exec sleep 4646\n', settings=False), "/tmp/service-old.gzl")
+    # A service made without a settings program is not installed.
+    expect_lines(console, "gizlet install /tmp/service-old.gzl 2>&1 | grep -c 'not compatible with this Gizlet OS'; "
+                          f"test -e /data/device/packages/services/{SERVICE} || echo not-installed", b"1", b"not-installed")
     console.enter("gizlet install /tmp/service-1.gzl")
     console.expect(f"\r\ninstalled the service {SERVICE} 0.1.0 (Test Service) in /data/device/packages/services/{SERVICE}: "
                    "running, starts at boot\r\n".encode())
@@ -800,10 +814,13 @@ def check_services(console):
     service_processes(console, 1)
     # A service runs as a system unit with its own folders, never as an app.
     expect_lines(console, f"cat /run/gizlet-services/{SERVICE}/env; systemctl show -P ControlGroup {SERVICE_UNIT}; "
-                          f"gizlet list | grep -c {SERVICE}; gizlet run {SERVICE} 2>&1 | grep -c 'is a service, not an app'",
+                          f"gizlet list | grep -c {SERVICE}",
                  f"/data/device/packages/services/{SERVICE}".encode(), f"/run/gizlet/profile/services/{SERVICE}".encode(),
                  f"/run/gizlet-services/{SERVICE}".encode(), f"/run/gizlet/profile/services/{SERVICE}".encode(),
-                 f"/data/device/packages/services/{SERVICE}".encode(), f"/system.slice/{SERVICE_UNIT}".encode(), b"0", b"1")
+                 f"/data/device/packages/services/{SERVICE}".encode(), f"/system.slice/{SERVICE_UNIT}".encode(), b"0")
+    # Running a service runs its settings program in the foreground, as an app, with the service's folders.
+    expect_lines(console, f"gizlet run {SERVICE}; gizlet service settings {SERVICE}",
+                 f"settings {SERVICE} lang 0.1.0".encode(), f"settings {SERVICE} lang 0.1.0".encode())
     expect_lines(console, "gizlet service list",
                  f"{KEEP}\t1.0.0\trunning\tenabled\tTest Service".encode(),
                  f"{SERVICE}\t0.1.0\trunning\tenabled\tTest Service".encode())

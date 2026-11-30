@@ -17,9 +17,10 @@ usage: gizlet <command>
   uninstall ID           remove an app, or stop and remove a service; every
                          profile keeps its data of it
   list                   list installed apps
-  run ID [ARGS]          run an app here and wait for it; pressing Home
-                         (FN) ends it
-  start ID               hand the screen from the launcher to an app
+  run ID [ARGS]          run an app, or a service's settings, here and wait
+                         for it; pressing Home (FN) ends it
+  start ID               hand the screen from the launcher to an app, or to
+                         a service's settings
   target                 print this device's target triple and tier
 
   store search [WORDS]   search the Gizlet Store for compatible apps and services
@@ -32,7 +33,8 @@ usage: gizlet <command>
 
   service list           list installed services: ID, version, state,
                          whether it starts at boot, and name
-  service status ID      show a service's state, unit and folders
+  service status ID      show a service's state, unit, folders and settings
+  service settings ID    open a service's settings here (as run ID)
   service start|stop|restart ID
                          start or stop a service now
   service enable|disable ID
@@ -342,6 +344,10 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
         ["restart", id] => report(library.restart_service(id)?),
         ["enable", id] => report(library.set_service_boot(id, true)?),
         ["disable", id] => report(library.set_service_boot(id, false)?),
+        ["settings", id, args @ ..] => {
+            library.find_service(id)?;
+            run(library, id, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        }
         ["logs", id, follow @ ..] if follow.is_empty() || follow == ["-f"] => {
             library.service(id)?;
             let mut journal = std::process::Command::new("journalctl");
@@ -383,16 +389,27 @@ fn print_status(library: &Library, service: &Service) {
     println!("state folder: {} (this profile's)", library.service_data(id).display());
     println!("runtime folder: {}", library.service_runtime(id).display());
     println!("log: gizlet service logs {id}");
+    match services::settings_problem(&service.package) {
+        None => println!("settings: {} (gizlet start {id})", service.package.manifest.settings.as_deref().unwrap_or_default()),
+        Some(problem) => println!("settings: none: {problem}"),
+    }
 }
 
 /// Runs the app in the foreground with the launcher's language and A/B choice.
 fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
-    // Held until the app exits, so `gizlet install` and `uninstall` refuse meanwhile.
-    let (app, running) = library.open_for_run(id)?;
     let settings = settings::current();
-    let mut cmd = apps::command(library, &app, settings.language.app_code(), settings.swap_ab, args)
-        .map_err(|e| format!("cannot prepare {id}: {e}"))?;
-    library.record_played(id);
+    // Held until the program exits, so `gizlet install` and `uninstall` refuse meanwhile.
+    let (program, mut cmd, running) = if library.is_service(id) {
+        let (package, held) = library.open_settings(id)?;
+        let cmd = library.settings_command(&package, settings.language.app_code(), settings.swap_ab, args)?;
+        (package.settings().unwrap_or_default(), cmd, held)
+    } else {
+        let (app, held) = library.open_for_run(id)?;
+        let cmd = apps::command(library, &app, settings.language.app_code(), settings.swap_ab, args)
+            .map_err(|e| format!("cannot prepare {id}: {e}"))?;
+        library.record_played(id);
+        (app.entry(), cmd, held)
+    };
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -400,7 +417,7 @@ fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
         unsafe { libc::fcntl(running.as_raw_fd(), libc::F_SETFD, 0) };
     }
     // Pressing Home ends the app; the launcher comes back.
-    let status = crate::supervise::run(&mut cmd).map_err(|e| format!("cannot start {}: {e}", app.entry().display()))?;
+    let status = crate::supervise::run(&mut cmd).map_err(|e| format!("cannot start {}: {e}", program.display()))?;
     drop(running);
     #[cfg(unix)]
     {
@@ -418,7 +435,11 @@ fn start(library: &Library, id: &str) -> Result<(), String> {
     if !cfg!(feature = "gizlet-os") {
         return run(library, id, &[]);
     }
-    library.open_for_run(id)?;
+    if library.is_service(id) {
+        library.open_settings(id)?;
+    } else {
+        library.open_for_run(id)?;
+    }
     if !launcher_running() {
         return Err(format!("no launcher is on the screen; use gizlet run {id}"));
     }

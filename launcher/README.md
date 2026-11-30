@@ -144,7 +144,7 @@ Search (Y) finds apps and services. Enter a link (X) to open any gizlet's page, 
 
 ## Services
 
-A service is a background program packaged with manifest schema 2 and `"kind": "service"`. Install it with `gizlet install FILE.gzl`. Systemd runs it while the launcher hands the screen to an app or restarts. Open Services from the icon below the app shelf, or use `gizlet service`, to see and control installed packages. System features such as Wi-Fi and SSH have their own pages in Settings. [Services](src/services.rs) · [Commands](src/cli.rs)
+A service is a background program packaged with manifest schema 2 and `"kind": "service"`. Install it with `gizlet install FILE.gzl`. Systemd runs it while the launcher hands the screen to an app or restarts. Open Services from the icon below the app shelf, or use `gizlet service`, to see and control installed packages. A service's page has **Open settings**, which hands the screen to the service's own settings program, above its **Running** and **Start at boot** switches. System features such as Wi-Fi and SSH have their own pages in Settings. [Services](src/services.rs) · [Commands](src/cli.rs)
 
 | Path | Holds |
 | --- | --- |
@@ -172,6 +172,15 @@ The unit runs `gizlet service exec <id>`, which replaces itself with the package
 - Stay in the foreground. A crash restarts the service two seconds later, up to five times a minute. Exiting with status 0 stops it without a restart.
 - Stopping, updating and uninstalling send SIGTERM to the service and every process it started, then SIGKILL after 15 seconds. Shut down within that time and release what the service holds.
 - Installing a service starts it and sets the current profile to start it at boot. An update stops the running version, replaces the package, and starts the new version if the old one ran, keeping the state and the boot choice. A new version that exits, even with status 0, or fails within three seconds is replaced by the previous one, which starts again; a new service that does not start is not installed. The journal keeps the failure.
+
+### Settings
+
+Every service provides a settings program, its own full-screen interface for signing in and changing its configuration. The package names it in `manifest.json` as `"settings"`, from `settings` in its `[[packages]]` entry of `gizlet.toml`. Gizlet OS has no other way to configure a service.
+
+- **Open settings** on the service's page, `gizlet start ID` over SSH, or `gizlet run ID` and `gizlet service settings ID` in the foreground run it as an app runs: the launcher hands it the screen, a dynamically linked program runs through Gizlet runtime 1's `gizlet-run`, and pressing Home (FN) or exiting brings the launcher back. Draw with the runtime's raylib, as apps do, at 640×480, with the D-pad, A and B, following `GIZLET_SWAP_AB`.
+- It runs as root in the package folder with the service's own environment: `GIZLET_SERVICE_ID`, `GIZLET_SERVICE_DIR`, `GIZLET_STATE_DIR` (also `HOME`) and `GIZLET_RUNTIME_DIR`, where the running service keeps its sockets, plus `GIZLET_LANG` and `GIZLET_SWAP_AB`. Keep the configuration in `GIZLET_STATE_DIR`, or talk to the running service through its runtime folder. It may start, stop and restart its own service with `gizlet service`.
+- While it runs, installing an update of the service or uninstalling it is refused until it exits, so the package is not replaced under it.
+- A service without a settings program, made before this rule, is not installed: `gizlet install` says it is not compatible with this Gizlet OS and needs a newer version. One already installed keeps running, and its page says it needs an update.
 
 ### Uninstalling
 
