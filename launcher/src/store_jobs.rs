@@ -1,0 +1,176 @@
+//! The Store's serial queue. On the handheld a socket-activated system service
+//! owns it, so the launcher can quit while another app has the screen.
+
+use crate::apps::{Kind, Library};
+use crate::store::{DownloadControl, Error, Progress, Store, UpdateStatus};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+#[derive(Deserialize, Serialize)]
+pub enum Operation {
+    Install(Kind),
+    Upgrade(Box<UpdateStatus>),
+    Remove,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Request {
+    pub repo: String,
+    pub id: String,
+    pub name: String,
+    pub operation: Operation,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Job {
+    pub repo: String,
+    pub id: String,
+    pub name: String,
+    pub removing: bool,
+    pub can_cancel: bool,
+    pub cancelling: bool,
+    pub progress: Option<Progress>,
+}
+
+impl From<&Request> for Job {
+    fn from(request: &Request) -> Self {
+        let removing = matches!(request.operation, Operation::Remove);
+        Self {
+            repo: request.repo.clone(),
+            id: request.id.clone(),
+            name: request.name.clone(),
+            removing,
+            can_cancel: !removing,
+            cancelling: false,
+            progress: None,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Finished {
+    pub job: Job,
+    pub updated: bool,
+    pub result: Result<Kind, Error>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct Snapshot {
+    pub active: Option<Job>,
+    pub waiting: Vec<Job>,
+    pub finished: Vec<Finished>,
+}
+
+struct Active {
+    job: Job,
+    control: DownloadControl,
+}
+
+#[derive(Default)]
+struct State {
+    working: bool,
+    active: Option<Active>,
+    waiting: VecDeque<Request>,
+    finished: Vec<Finished>,
+}
+
+#[derive(Clone)]
+pub struct Queue {
+    state: Arc<Mutex<State>>,
+    prefix: PathBuf,
+    store: Option<Store>,
+}
+
+impl Queue {
+    pub fn new(prefix: PathBuf, store: Option<Store>) -> Self {
+        Self { state: Arc::default(), prefix, store }
+    }
+
+    pub fn submit(&self, requests: Vec<Request>) -> Vec<Job> {
+        let mut state = self.state.lock().unwrap();
+        let mut accepted = Vec::new();
+        for request in requests {
+            if state.active.as_ref().is_some_and(|active| active.job.id == request.id)
+                || state.waiting.iter().any(|waiting| waiting.id == request.id)
+            {
+                continue;
+            }
+            accepted.push(Job::from(&request));
+            state.waiting.push_back(request);
+        }
+        if !state.working && !accepted.is_empty() {
+            state.working = true;
+            let queue = self.clone();
+            std::thread::spawn(move || queue.run());
+        }
+        accepted
+    }
+
+    pub fn cancel(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(active) = state.active.as_ref().filter(|active| active.job.id == id && !active.job.removing) {
+            active.control.cancel();
+        } else if let Some(index) = state.waiting.iter().position(|job| job.id == id && !matches!(job.operation, Operation::Remove)) {
+            if let Some(request) = state.waiting.remove(index) {
+                state.finished.push(Finished { job: Job::from(&request), updated: false, result: Err(Error::Cancelled) });
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let mut state = self.state.lock().unwrap();
+        let active = state.active.as_ref().map(|active| {
+            let mut job = active.job.clone();
+            job.can_cancel = !job.removing && active.control.can_cancel();
+            job.cancelling = active.control.cancelled();
+            job
+        });
+        Snapshot {
+            active,
+            waiting: state.waiting.iter().map(Job::from).collect(),
+            finished: std::mem::take(&mut state.finished),
+        }
+    }
+
+    fn run(&self) {
+        let library = Library::new(self.prefix.clone());
+        loop {
+            let (request, job, control) = {
+                let mut state = self.state.lock().unwrap();
+                let Some(request) = state.waiting.pop_front() else {
+                    state.working = false;
+                    return;
+                };
+                let job = Job::from(&request);
+                let control = DownloadControl::default();
+                state.active = Some(Active { job: job.clone(), control: control.clone() });
+                (request, job, control)
+            };
+            let store = self.store.clone().unwrap_or_else(|| Store::new(&library)).with_control(control.clone());
+            let mut progress = |progress| {
+                if let Some(active) = self.state.lock().unwrap().active.as_mut() {
+                    active.job.progress = Some(progress);
+                }
+            };
+            let updated = matches!(request.operation, Operation::Upgrade(_));
+            let result = match request.operation {
+                Operation::Install(kind) => store.install_expecting(&library, &request.repo, &request.id, kind, &mut progress)
+                    .map(|app| app.manifest.kind()),
+                Operation::Upgrade(update) => store.upgrade(&library, &update, &mut progress).map(|app| app.manifest.kind()),
+                Operation::Remove => store.uninstall(&library, &request.id),
+            };
+            let mut state = self.state.lock().unwrap();
+            let result = if control.cancelled() { Err(Error::Cancelled) } else { result };
+            state.finished.push(Finished { job, updated, result });
+            state.active = None;
+        }
+    }
+}
+
+#[cfg(any(all(feature = "gizlet-os", target_os = "linux"), all(test, unix)))]
+mod socket;
+
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+pub use socket::{serve, Remote};
