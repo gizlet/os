@@ -594,7 +594,8 @@ impl Clock for GizletClock {
     fn state(&mut self) -> Result<ClockState, String> {
         let automatic = self.auto.enabled();
         let mut zone = run(SWITCH, &["timezone"])?.trim().to_string();
-        if let Some(detected) = self.auto.poll(automatic) {
+        let network = gizlet_launcher::network::key(&gizlet_launcher::network::links());
+        if let Some(detected) = self.auto.poll(automatic, network) {
             let is_applied = fs::read_link("/run/gizlet-localtime")
                 .is_ok_and(|path| path == Path::new("/usr/share/zoneinfo").join(&detected));
             if (zone != detected || !is_applied)

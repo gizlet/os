@@ -17,6 +17,9 @@ const CAT_H: f32 = 62.0;
 const MIN_CAT_H: f32 = 48.0;
 /// How far the sidebar fades out at an edge with more categories beyond it.
 const SIDEBAR_FADE: f32 = 40.0;
+/// The arrow marking an edge of the sidebar with more categories beyond it.
+const SCROLL_MARK_W: f32 = 44.0;
+const SCROLL_MARK_H: f32 = 32.0;
 const ROW_H: f32 = 66.0;
 const PAD: f32 = 22.0;
 const BODY_SIZE: f32 = 21.0;
@@ -38,7 +41,8 @@ fn row_height(p: &mut Painter, item: &Item, w: f32) -> f32 {
 
 fn category_icon(p: &Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
     match cat {
-        Category::Network => icons::wifi(p, cx, cy + s * 0.04, s, 4, c, c),
+        Category::Network => icons::network(p, cx, cy, s, c),
+        Category::Wifi => icons::wifi(p, cx, cy + s * 0.04, s, 4, c, c),
         Category::Ssh => icons::terminal(p, cx, cy, s, c, hole),
         Category::Display => icons::sun(p, cx, cy, s, c),
         Category::Sound => icons::speaker(p, cx, cy, s, c),
@@ -122,6 +126,15 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let weight = if selected { Weight::Bold } else { Weight::Regular };
         p.text_mid(app.t(cat.title()), hl_x + 76.0, cy, 24.0, weight, c);
     }
+    // Arrows at the edges with more categories beyond them, right of the names.
+    let mark_x = hl_x + hl_w - SCROLL_MARK_W / 2.0 - 10.0;
+    for (shown, up, y) in [(above, true, list_top + cat_h / 2.0), (below, false, list_top + view - cat_h / 2.0)] {
+        if shown <= 0.0 {
+            continue;
+        }
+        p.rect(mark_x - SCROLL_MARK_W / 2.0, y - SCROLL_MARK_H / 2.0, SCROLL_MARK_W, SCROLL_MARK_H, SCROLL_MARK_H / 2.0, alpha(pal.surface_hi, 0.95 * shown));
+        icons::chevron_v(p, mark_x, y, 26.0, up, alpha(pal.text, shown));
+    }
     p.unclip();
 
     // Rows of the focused category.
@@ -142,7 +155,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
             _ => hints.push(("A", app.t(T::Select))),
         }
-        if cat == Category::Network && matches!(app.snapshot.as_ref().map(|s| &s.wifi), Some(Ok(w)) if w.on && w.adapter) {
+        if cat == Category::Wifi && matches!(app.snapshot.as_ref().map(|s| &s.wifi), Some(Ok(w)) if w.on && w.adapter) {
             hints.insert(1, ("Y", app.t(T::Refresh)));
         }
     } else {

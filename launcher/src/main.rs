@@ -98,7 +98,7 @@ fn probe() {
     show("clock", format!("{:?}", s.clock));
     show("power", format!("{:?}", s.power));
     show("hostname", format!("{:?}", s.hostname));
-    show("ip", format!("{:?}", s.ip));
+    show("network", format!("{:?}", s.network));
     show("model", format!("{:?}", s.info.model));
 }
 

@@ -1,5 +1,10 @@
 //! Selects a Gizlet origin using the device's public IP country and the DNS mirror table.
+//!
+//! The public IP belongs to the network the device is on, so a complete answer
+//! is kept until the device's connections or addresses change. An incomplete
+//! one, as while the network comes up, is looked up again after [`RETRY`].
 
+use crate::network;
 use serde::Deserialize;
 use std::net::IpAddr;
 use std::process::Command;
@@ -12,6 +17,8 @@ pub(crate) const CANONICAL: &str = "https://gizlet.io";
 const HOST: &str = "sites.gizlet.io";
 const IPIP: &str = "https://myip.ipip.net/json";
 const MYIP: &str = "https://api.myip.la/en?json";
+/// How soon an incomplete lookup is tried again on the same network.
+pub const RETRY: Duration = Duration::from_secs(30);
 const RESOLVERS: [&str; 2] = [
     "https://doh.pub/dns-query?name=sites.gizlet.io&type=TXT",
     "https://cloudflare-dns.com/dns-query?name=sites.gizlet.io&type=TXT",
@@ -23,7 +30,11 @@ pub struct Selection {
     pub ip: Option<IpAddr>,
     pub country: Option<String>,
     mirror: Option<String>,
-    expires: Instant,
+    /// The [`network::key`] of the network this was looked up on.
+    network: u64,
+    /// The IP, its country and the mirror table were all found.
+    complete: bool,
+    checked: Instant,
 }
 
 impl Selection {
@@ -31,8 +42,14 @@ impl Selection {
         self.mirror.as_deref().unwrap_or(HOST)
     }
 
-    pub fn is_fresh(&self) -> bool {
-        Instant::now() < self.expires
+    /// Was looked up on the network `network` identifies.
+    pub fn is_on(&self, network: u64) -> bool {
+        self.network == network
+    }
+
+    /// Still describes the network `network` identifies.
+    pub fn holds_on(&self, network: u64) -> bool {
+        self.network == network && (self.complete || self.checked.elapsed() < RETRY)
     }
 
     pub(crate) fn origin(&self) -> String {
@@ -43,16 +60,23 @@ impl Selection {
     }
 }
 
+/// The selection for the network the device is on now.
 pub fn selection() -> Selection {
+    selection_on(network::key(&network::links()))
+}
+
+/// The selection for the network `network` identifies, looked up only when
+/// the last one was for another network or incomplete.
+pub fn selection_on(network: u64) -> Selection {
     let mut current = CURRENT.lock().unwrap();
-    if let Some(selection) = current.as_ref().filter(|selection| selection.is_fresh()) {
+    if let Some(selection) = current.as_ref().filter(|selection| selection.holds_on(network)) {
         return selection.clone();
     }
     let address = race_addresses(
         || request::<IpipResponse>(IPIP, "application/json").and_then(IpipResponse::address),
         || request::<MyIpAddress>(MYIP, "application/json").map(MyIpAddress::address),
     );
-    let selection = select(address, discover_mirror);
+    let selection = select(address, network, discover_mirror);
     *current = Some(selection.clone());
     selection
 }
@@ -61,14 +85,17 @@ pub(crate) fn origin() -> String {
     selection().origin()
 }
 
-fn select(address: Address, mirror_for: impl FnOnce(&str) -> Option<String>) -> Selection {
+/// `mirror_for` gives the country's mirror, if it has one, or None when the
+/// mirror table could not be read.
+fn select(address: Address, network: u64, mirror_for: impl FnOnce(&str) -> Option<Option<String>>) -> Selection {
     let mirror = address.country_code.as_deref().and_then(mirror_for);
+    let complete = address.ip.is_some() && mirror.is_some();
+    let mirror = mirror.flatten();
     let country = match (address.country_name, address.country_code) {
         (Some(name), Some(code)) => Some(format!("{name} ({code})")),
         (name, code) => name.or(code),
     };
-    let ttl = if mirror.is_some() { 300 } else { 30 };
-    Selection { ip: address.ip, country, mirror, expires: Instant::now() + Duration::from_secs(ttl) }
+    Selection { ip: address.ip, country, mirror, network, complete, checked: Instant::now() }
 }
 
 fn race_addresses(
@@ -96,11 +123,11 @@ fn race_addresses(
     fallback
 }
 
-fn discover_mirror(country: &str) -> Option<String> {
+fn discover_mirror(country: &str) -> Option<Option<String>> {
     let response = RESOLVERS.into_iter()
         .find_map(|url| request::<DnsResponse>(url, "application/dns-json")
             .filter(|response| response.status == 0 && !response.truncated))?;
-    response.mirror(country)
+    Some(response.mirror(country))
 }
 
 pub fn public_time_zone() -> Option<String> {
@@ -315,30 +342,43 @@ mod tests {
         let address: MyIpAddress = serde_json::from_str(r#"{
             "ip":"2001:db8::42","location":{"country_code":"jp","country_name":"Japan"}
         }"#).unwrap();
-        let selection = select(address.address(), |country| {
+        let selection = select(address.address(), 1, |country| {
             assert_eq!(country, "JP");
-            None
+            Some(None)
         });
         assert_eq!(selection.ip, "2001:db8::42".parse().ok());
         assert_eq!(selection.country.as_deref(), Some("Japan (JP)"));
         assert_eq!(selection.host(), HOST);
         assert_eq!(selection.origin(), DEFAULT);
+        assert!(selection.holds_on(1), "a complete answer holds while the network stays");
+        assert!(!selection.holds_on(2), "another network needs another lookup");
     }
 
     #[test]
     fn uses_country_code_without_name_and_falls_back_when_location_is_missing() {
         let address: MyIpAddress = serde_json::from_str(r#"{"ip":"not an IP","location":{"country_code":"CN"}}"#).unwrap();
-        let selection = select(address.address(), |_| Some("gizlet.cc".into()));
+        let selection = select(address.address(), 1, |_| Some(Some("gizlet.cc".into())));
         assert_eq!(selection.ip, None);
         assert_eq!(selection.country.as_deref(), Some("CN"));
         assert_eq!(selection.host(), "gizlet.cc");
         assert_eq!(selection.origin(), "https://gizlet.cc");
 
         let address: MyIpAddress = serde_json::from_str(r#"{"ip":"203.0.113.42"}"#).unwrap();
-        let selection = select(address.address(), |_| panic!("no country to look up"));
+        let selection = select(address.address(), 1, |_| panic!("no country to look up"));
         assert_eq!(selection.ip, "203.0.113.42".parse().ok());
         assert_eq!(selection.country, None);
         assert_eq!(selection.origin(), DEFAULT);
+        assert!(!selection.complete, "found again after RETRY");
+    }
+
+    #[test]
+    fn looks_up_again_when_the_mirror_table_was_unreadable() {
+        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()), country_name: None };
+        let mut selection = select(address, 7, |_| None);
+        assert_eq!(selection.origin(), DEFAULT);
+        assert!(selection.holds_on(7));
+        selection.checked -= RETRY;
+        assert!(!selection.holds_on(7));
     }
 
     #[test]
@@ -354,9 +394,9 @@ mod tests {
             let response: IpipResponse = serde_json::from_str(&format!(
                 r#"{{"ret":"ok","data":{{"ip":"2001:db8::42","location":{location}}}}}"#
             )).unwrap();
-            let selection = select(response.address().unwrap(), |code| {
+            let selection = select(response.address().unwrap(), 1, |code| {
                 assert_eq!(code, expected);
-                Some("mirror.test".into())
+                Some(Some("mirror.test".into()))
             });
             assert_eq!(selection.ip, "2001:db8::42".parse().ok());
             assert!(selection.country.as_deref().unwrap().ends_with(&format!("({expected})")));

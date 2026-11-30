@@ -98,39 +98,6 @@ impl Info {
     }
 }
 
-/// The first IPv4 address of an interface that is up, other than loopback.
-#[cfg(unix)]
-pub fn local_ip() -> Option<String> {
-    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return None;
-    }
-    let mut found = None;
-    let mut cur = list;
-    while !cur.is_null() {
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        let up = ifa.ifa_flags & libc::IFF_UP as u32 != 0;
-        let loopback = ifa.ifa_flags & libc::IFF_LOOPBACK as u32 != 0;
-        if !up || loopback || ifa.ifa_addr.is_null() {
-            continue;
-        }
-        if unsafe { (*ifa.ifa_addr).sa_family } as i32 != libc::AF_INET {
-            continue;
-        }
-        let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-        found = Some(std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).to_string());
-        break;
-    }
-    unsafe { libc::freeifaddrs(list) };
-    found
-}
-
-#[cfg(not(unix))]
-pub fn local_ip() -> Option<String> {
-    None
-}
-
 #[cfg(unix)]
 pub fn storage(root: &Path) -> Option<Storage> {
     #[cfg(target_os = "linux")]

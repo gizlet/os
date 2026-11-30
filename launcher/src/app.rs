@@ -10,6 +10,7 @@ use crate::sound::Sfx;
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork, AUTO_TIME_ZONE};
 use crate::zones::{Zone, ZONES};
+use gizlet_launcher::network::{self, Kind as LinkKind};
 use gizlet_launcher::ota;
 use gizlet_launcher::profiles::{self, Profile, Profiles};
 use gizlet_launcher::services::{self, Service};
@@ -89,6 +90,7 @@ fn grid_step(index: usize, count: usize, action: Action) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     Network,
+    Wifi,
     Ssh,
     Display,
     Sound,
@@ -103,8 +105,9 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 12] = [
+    pub const ALL: [Category; 13] = [
         Category::Network,
+        Category::Wifi,
         Category::Ssh,
         Category::Display,
         Category::Sound,
@@ -121,6 +124,7 @@ impl Category {
     pub fn title(self) -> T {
         match self {
             Category::Network => T::CatNetwork,
+            Category::Wifi => T::Wifi,
             Category::Ssh => T::CatSsh,
             Category::Display => T::CatDisplay,
             Category::Sound => T::CatSound,
@@ -975,15 +979,26 @@ impl App {
             }
             self.source_work = None;
         }
-        if self.page() == Page::Settings
-            && (self.focused_category() == Category::Store
-                || (self.focused_category() == Category::System && self.updates.is_some()))
-            && !self.source.as_ref().is_some_and(sites::Selection::is_fresh)
-        {
+        // The public IP belongs to the network: it is shown until the device's
+        // connections change, and looked up again only then.
+        let Some(snapshot) = &self.snapshot else { return };
+        let network = network::key(&snapshot.network);
+        let online = !snapshot.network.is_empty() || !network::SUPPORTED;
+        if self.source.as_ref().is_some_and(|source| !source.is_on(network)) {
+            self.source = None;
+            self.revision += 1;
+        }
+        let shown = self.page() == Page::Settings
+            && match self.focused_category() {
+                Category::Network | Category::Store => true,
+                Category::System => self.updates.is_some(),
+                _ => false,
+            };
+        if shown && online && !self.source.as_ref().is_some_and(|source| source.holds_on(network)) {
             let (send, work) = mpsc::channel();
             self.source_work = Some(work);
             std::thread::spawn(move || {
-                let _ = send.send(sites::selection());
+                let _ = send.send(sites::selection_on(network));
             });
         }
     }
@@ -1267,7 +1282,7 @@ impl App {
 
     /// Looks for networks when the Network page shows Wi-Fi without a list.
     fn auto_scan(&mut self) {
-        let showing = self.page() == Page::Settings && self.focused_category() == Category::Network;
+        let showing = self.page() == Page::Settings && self.focused_category() == Category::Wifi;
         if showing && self.wifi_ready() && self.wifi.networks.is_none() && !self.wifi.scanning {
             self.scan();
         }
@@ -1540,7 +1555,7 @@ impl App {
 
     fn open_wifi_settings(&mut self) {
         self.push(Page::Settings);
-        self.focus.category = Category::ALL.iter().position(|c| *c == Category::Network).unwrap_or(0);
+        self.focus.category = Category::ALL.iter().position(|c| *c == Category::Wifi).unwrap_or(0);
     }
 
     fn store_detail_input(&mut self, input: &Input) {
@@ -1760,7 +1775,7 @@ impl App {
                         self.activate(&item);
                     }
                 }
-                Action::Y if self.focused_category() == Category::Network => {
+                Action::Y if self.focused_category() == Category::Wifi => {
                     self.wifi.networks = None;
                     self.scan();
                 }
@@ -2219,6 +2234,7 @@ impl App {
     }
 
     fn public_ip_items(&self, items: &mut Vec<Item>) {
+        items.push(Item::section(self.t(T::NetworkInternet)));
         let (ip, country) = match &self.source {
             Some(source) => {
                 let unavailable = self.t(T::SourceUnavailable);
@@ -2245,7 +2261,6 @@ impl App {
             Item::new(ItemId::StoreMirror, self.t(T::StoreMirror), ItemValue::WideInfo(mirror.into())),
             Item::new(ItemId::StoreMirrorReset, self.t(T::StoreMirrorReset), ItemValue::Button),
         ];
-        self.public_ip_items(&mut items);
         items.push(Item::section(self.t(T::StoreDownloadCenter)));
         if !self.store.busy() {
             items.push(Item::notice(self.t(T::StoreNoDownloads), ""));
@@ -2270,7 +2285,8 @@ impl App {
         };
         match cat {
             Category::Store => unreachable!(),
-            Category::Network => {
+            Category::Network => self.network_items(snap, &mut items),
+            Category::Wifi => {
                 match &snap.wifi {
                     Err(m) => items.push(self.missing(m, T::WifiNoHardware, Some(T::WifiNoHardwareBody))),
                     Ok(w) => self.wifi_items(w, &mut items),
@@ -2287,7 +2303,7 @@ impl App {
                         let password = s.password.clone().unwrap_or_else(|| t(T::SshPasswordUnset));
                         items.push(Item::new(ItemId::SshPassword, t(T::SshPassword), ItemValue::Info(password)));
                         if s.running {
-                            match &snap.ip {
+                            match snap.ip() {
                                 // NAME.local where the system announces it, and the address.
                                 Some(ip) if snap.can_rename => {
                                     items.push(Item::info(t(T::SshLogin), format!("ssh root@{}.local", snap.hostname)));
@@ -2462,7 +2478,6 @@ impl App {
                 } else {
                     items.push(Item::info(t(T::Hostname), snap.hostname.clone()));
                 }
-                items.push(Item::info(t(T::IpAddress), snap.ip.clone().unwrap_or_else(|| t(T::WifiNotConnected))));
                 if snap.simulated {
                     items.push(Item::info(t(T::Simulated), t(T::SimulatedOn)));
                 }
@@ -2540,7 +2555,6 @@ impl App {
         let unknown = t(T::Unknown);
         items.push(Item::info(t(T::OtaRuntime), installed.runtime_tag.as_deref().unwrap_or(unknown)));
         items.push(Item::info(t(T::OtaLauncher), launcher_tag.as_deref().unwrap_or(unknown)));
-        self.public_ip_items(items);
         let mirror = updates.active_source().unwrap_or_else(|| self.automatic_mirror());
         items.push(Item::new(ItemId::None, t(T::OtaMirror), ItemValue::WideInfo(mirror.into())));
         if let Some(tag) = &installed.pending {
@@ -2600,6 +2614,32 @@ impl App {
             )),
         }
         items.push(Item::new(ItemId::CheckUpdate, t(T::OtaCheck), ItemValue::Button));
+    }
+
+    /// Whether the device is online, through which connections, and the public IP.
+    fn network_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
+        let l = self.lang();
+        if network::SUPPORTED {
+            if snap.network.is_empty() {
+                items.push(Item::notice(T::NetworkOffline.get(l), T::NetworkOfflineBody.get(l)));
+                return;
+            }
+            items.push(Item::info(T::BatteryState.get(l), T::WifiConnected.get(l)));
+            items.push(Item::section(T::NetworkConnections.get(l)));
+            for link in &snap.network {
+                let kind = match link.kind {
+                    LinkKind::Wifi => T::Wifi,
+                    LinkKind::Ethernet => T::LinkEthernet,
+                    LinkKind::Cellular => T::LinkCellular,
+                    LinkKind::Other => T::LinkOther,
+                }.get(l);
+                let shared = snap.network.iter().filter(|other| other.kind == link.kind).count() > 1;
+                let label = if shared { format!("{kind} · {}", link.name) } else { kind.to_string() };
+                let address = link.address().map(|address| address.to_string()).unwrap_or_default();
+                items.push(Item::new(ItemId::None, label, ItemValue::WideInfo(address)));
+            }
+        }
+        self.public_ip_items(items);
     }
 
     fn wifi_items(&self, w: &crate::system::WifiState, items: &mut Vec<Item>) {
@@ -2808,6 +2848,37 @@ mod tests {
         app.updates.as_mut().unwrap().installed = Some(installed());
         assert_eq!(version_rows(&app), vec![Item::info(app.t(T::OtaLauncher), "v1.2.3")]);
         assert!(app.settings_items(Category::System).contains(&Item::info(app.t(T::OtaRuntime), "v1.2.2")));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn network_lists_each_connection_and_moves_the_public_ip_off_system() {
+        let prefix = test_prefix("network");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut snapshot = crate::system::probe(std::env::temp_dir());
+        snapshot.network = Vec::new();
+        app.snapshot = Some(snapshot);
+        let items = app.settings_items(Category::Network);
+        assert_eq!(items, [Item::notice(app.t(T::NetworkOffline), app.t(T::NetworkOfflineBody))]);
+
+        let link = |name: &str, kind, address: &str| crate::system::Link {
+            name: name.into(), kind, addresses: vec![address.parse().unwrap()],
+        };
+        app.snapshot.as_mut().unwrap().network = vec![
+            link("eth0", LinkKind::Ethernet, "10.0.0.2"),
+            link("wlan0", LinkKind::Wifi, "192.168.1.5"),
+            link("wwan0", LinkKind::Cellular, "100.64.1.9"),
+        ];
+        let items = app.settings_items(Category::Network);
+        assert!(items.contains(&Item::info(app.t(T::BatteryState), app.t(T::WifiConnected))));
+        for (label, address) in [(T::LinkEthernet, "10.0.0.2"), (T::Wifi, "192.168.1.5"), (T::LinkCellular, "100.64.1.9")] {
+            assert!(items.contains(&Item::new(ItemId::None, app.t(label), ItemValue::WideInfo(address.into()))));
+        }
+        assert!(items.iter().any(|item| item.label == app.t(T::PublicIp)));
+        assert_eq!(app.snapshot.as_ref().unwrap().ip().as_deref(), Some("10.0.0.2"));
+        for category in [Category::System, Category::Store, Category::Wifi] {
+            assert!(!app.settings_items(category).iter().any(|item| item.label == app.t(T::PublicIp)), "{category:?}");
+        }
         let _ = std::fs::remove_dir_all(prefix);
     }
 

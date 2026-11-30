@@ -7,6 +7,15 @@ use std::time::Instant;
 pub const STORAGE: Storage = Storage { total: 58 << 30, used: 21 << 30, available: 34 << 30 };
 pub const TF2_STORAGE: Storage = Storage { total: 119 << 30, used: 112 << 30, available: 7 << 30 };
 
+/// A USB Ethernet adapter, and Wi-Fi while it is connected.
+pub fn network(wifi: &Result<WifiState, Missing>) -> Vec<Link> {
+    let mut links = vec![Link { name: "eth0".into(), kind: LinkKind::Ethernet, addresses: vec!["10.0.8.23".parse().unwrap()] }];
+    if matches!(wifi, Ok(w) if w.on && w.link.ssid.is_some()) {
+        links.push(Link { name: "wlan0".into(), kind: LinkKind::Wifi, addresses: vec!["192.168.31.42".parse().unwrap()] });
+    }
+    links
+}
+
 pub fn devices() -> Devices {
     Devices {
         battery: Box::new(FakeBattery { start: Instant::now() }),
