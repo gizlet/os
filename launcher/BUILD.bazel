@@ -4,6 +4,7 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "Cargo.lock",
+    "UNICODE-LICENSE.txt",
     "build_card.sh",
     "pack_release.sh",
     "start.sh",
