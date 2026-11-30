@@ -45,7 +45,8 @@ pub fn key(links: &[Link]) -> u64 {
 pub const SUPPORTED: bool = cfg!(unix);
 
 /// The connected interfaces, physical ones first, in a stable order. Loopback,
-/// tunnels such as Tailscale's and link-local addresses are left out.
+/// tunnels such as Tailscale's, container and VM bridges and link-local
+/// addresses are left out.
 #[cfg(unix)]
 pub fn links() -> Vec<Link> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -128,9 +129,9 @@ fn connection(_name: &str) -> u64 {
 fn kind(name: &str, point_to_point: bool) -> Option<Kind> {
     let dir = std::path::Path::new("/sys/class/net").join(name);
     let virtual_link = ["veth", "docker", "virbr", "br-", "dummy", "wg", "tailscale", "zt"];
-    if dir.join("tun_flags").exists() || dir.join("bridge").exists()
-        || virtual_link.iter().any(|prefix| name.starts_with(prefix))
-    {
+    // A host bridge such as br0 carries the host's address and stays; container
+    // and VM bridges are named apart.
+    if dir.join("tun_flags").exists() || virtual_link.iter().any(|prefix| name.starts_with(prefix)) {
         return None;
     }
     if dir.join("wireless").exists() || dir.join("phy80211").exists() {
