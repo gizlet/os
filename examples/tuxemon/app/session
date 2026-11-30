@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+package=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+save=${GIZLET_SAVE_DIR:?Start Tuxemon through the Gizlet launcher}
+root=/run/gizlet-tuxemon
+mkdir -p "$root" "$save"
+mount -t squashfs -o loop,ro,nodev,nosuid "$package/runtime.sqfs" "$root"
+mount --bind /dev "$root/dev"
+mount --bind /proc "$root/proc"
+mount --bind /sys "$root/sys"
+mount --bind "$save" "$root/save"
+mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs "$root/tmp"
+mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs "$root/run"
+if [ -d /run/udev ]; then
+    mkdir "$root/run/udev"
+    mount --bind /run/udev "$root/run/udev"
+fi
+
+exec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin GIZLET_SAVE_DIR=/save XDG_RUNTIME_DIR=/tmp \
+    LANG=C.UTF-8 SDL_VIDEODRIVER=kmsdrm SDL_AUDIODRIVER=alsa \
+    GIZLET_LANG="${GIZLET_LANG:-en}" GIZLET_SWAP_AB="${GIZLET_SWAP_AB:-0}" \
+    chroot "$root" /usr/bin/python3 -B /opt/tuxemon/gizlet.py

@@ -73,6 +73,7 @@ Desktop captures use the R36S's 4:3 layout. The Launcher uses a sample app libra
 - `services/` — The session, audio-jack and power programs and their systemd units
 - `runtime/` — The versioned environment for running Gizlet apps
 - `launcher/` — The Gizlet launcher
+- [`examples/tuxemon/`](examples/tuxemon/) — A self-contained Python game package for the R36S and its build, check, and install commands
 - `targets/` — Card image assembly, service selection and per-image tests
 - `third_party/` — Pinned upstream sources and licenses
 - `devops/` — Bazel rules and build VM, release scripts and encrypted release credentials
@@ -99,7 +100,7 @@ The board guide covers the storage contract, local recovery and application setu
 
 Pull requests to `main` must pass two checks. Whenever a pull request from a branch in this repository is opened, pushed to, reopened or marked ready, `.github/workflows/triage.yml` has gizlet-bot comment `/ci` and `/codex-review` for its head, and `build.yml` and `codex-review.yml` start from that comment; drafts wait until they are ready. To run one again, a user with write access comments `/ci`, `/codex-review`, or both on their own lines (👀 on the comment). Fork pull requests are refused and never built.
 
-- `Bazel build and test (R36S)` builds the R36S image and runs the image, boot, and OTA tests (`.github/workflows/build.yml`). It runs on the self-hosted ARM64 Linux runner that the `RUNNERS` organization variable maps to `linux-arm64` and uses `BAZEL_CACHE_DIR` for Bazel caches. If `RUNNERS` is unset, it falls back to GitHub's Ubuntu 24.04 ARM64 runner. Triage, Codex review and the check start/finish jobs run on GitHub-hosted runners.
+- `Bazel build and test (R36S)` builds the R36S image and runs the image, boot, and OTA tests (`.github/workflows/build.yml`). Bazel runs on the self-hosted ARM64 Linux runner that the `RUNNERS` organization variable maps to `linux-arm64` and uses `BAZEL_CACHE_DIR` for Bazel caches. If `RUNNERS` is unset, Bazel falls back to GitHub's Ubuntu 24.04 ARM64 runner. A hosted ARM64 job checks the Tuxemon example with `gizlet/skill`, runs its smoke test and uploads its `.gzl`. Triage, Codex review and the check start/finish jobs run on GitHub-hosted runners.
 - `Codex Code Review` reviews the diff (`.github/workflows/codex-review.yml`).
 
 Both workflows run from `main` and use the shared [Gizlet workflows](https://github.com/gizlet/.github). Pushes to `main` build directly and refresh the Bazel caches.
