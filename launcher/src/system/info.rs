@@ -134,8 +134,8 @@ pub fn local_ip() -> Option<String> {
 #[cfg(unix)]
 pub fn storage(root: &Path) -> Option<Storage> {
     #[cfg(target_os = "linux")]
-    if cfg!(feature = "gizlet-os") && root == Path::new(crate::profiles::DATA_ROOT) {
-        return mounted_storage(crate::profiles::DATA_ROOT).ok();
+    if cfg!(feature = "gizlet-os") && root == Path::new(gizlet_launcher::profiles::DATA_ROOT) {
+        return mounted_storage(gizlet_launcher::profiles::DATA_ROOT).ok();
     }
     let mut dir = root;
     // The folder may not exist yet; report the disk it will be on.
