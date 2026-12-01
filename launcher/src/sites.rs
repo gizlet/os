@@ -1,4 +1,4 @@
-//! Selects a Gizlet origin using the device's public IP country and the DNS mirror table.
+//! Looks up the device's public IP, location and Gizlet origin.
 //!
 //! The public IP belongs to the network the device is on, so a complete answer
 //! is kept until the device's connections or addresses change, or for at most
@@ -27,15 +27,17 @@ const RESOLVERS: [&str; 2] = [
     "https://cloudflare-dns.com/dns-query?name=sites.gizlet.io&type=TXT",
 ];
 static CURRENT: Mutex<Option<Selection>> = Mutex::new(None);
+static LOOKUP: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
 pub struct Selection {
     pub ip: Option<IpAddr>,
     pub country: Option<String>,
+    pub time_zone: Option<String>,
     mirror: Option<String>,
     /// The [`network::key`] of the network this was looked up on.
     network: u64,
-    /// The IP, its country and the mirror table were all found.
+    /// The IP, its location and the mirror table were all found.
     complete: bool,
     checked: Instant,
 }
@@ -75,27 +77,32 @@ pub fn refresh_on(network: u64) -> Selection {
     select_on(network, true)
 }
 
+pub fn cached_on(network: u64) -> Option<Selection> {
+    CURRENT.lock().unwrap().as_ref().filter(|selection| selection.holds_on(network)).cloned()
+}
+
 fn select_on(network: u64, refresh: bool) -> Selection {
-    cached_selection(&mut CURRENT.lock().unwrap(), network, refresh, || {
+    refresh_selection(network, refresh, || {
         let address = race_addresses(
             || request::<IpipResponse>(IPIP, "application/json").and_then(IpipResponse::address),
             || request::<MyIpAddress>(MYIP, "application/json").map(MyIpAddress::address),
         );
-        select(address, network, discover_mirror)
+        let (time_zone, mirror) = thread::scope(|scope| {
+            let time_zone = scope.spawn(|| address.ip.and_then(time_zone_for));
+            let mirror = address.country_code.as_deref().and_then(discover_mirror);
+            (time_zone.join().unwrap(), mirror)
+        });
+        select(address, network, time_zone, mirror)
     })
 }
 
-fn cached_selection(
-    current: &mut Option<Selection>,
-    network: u64,
-    refresh: bool,
-    lookup: impl FnOnce() -> Selection,
-) -> Selection {
-    if let Some(selection) = current.as_ref().filter(|selection| !refresh && selection.holds_on(network)) {
-        return selection.clone();
+fn refresh_selection(network: u64, refresh: bool, lookup: impl FnOnce() -> Selection) -> Selection {
+    let _lookup = LOOKUP.lock().unwrap();
+    if let Some(selection) = (!refresh).then(|| cached_on(network)).flatten() {
+        return selection;
     }
     let selection = lookup();
-    *current = Some(selection.clone());
+    *CURRENT.lock().unwrap() = Some(selection.clone());
     selection
 }
 
@@ -103,17 +110,14 @@ pub(crate) fn origin() -> String {
     selection().origin()
 }
 
-/// `mirror_for` gives the country's mirror, if it has one, or None when the
-/// mirror table could not be read.
-fn select(address: Address, network: u64, mirror_for: impl FnOnce(&str) -> Option<Option<String>>) -> Selection {
-    let mirror = address.country_code.as_deref().and_then(mirror_for);
-    let complete = address.ip.is_some() && mirror.is_some();
+fn select(address: Address, network: u64, time_zone: Option<String>, mirror: Option<Option<String>>) -> Selection {
+    let complete = address.ip.is_some() && mirror.is_some() && time_zone.is_some();
     let mirror = mirror.flatten();
     let country = match (address.country_name, address.country_code) {
         (Some(name), Some(code)) => Some(format!("{name} ({code})")),
         (name, code) => name.or(code),
     };
-    Selection { ip: address.ip, country, mirror, network, complete, checked: Instant::now() }
+    Selection { ip: address.ip, country, time_zone, mirror, network, complete, checked: Instant::now() }
 }
 
 fn race_addresses(
@@ -148,19 +152,25 @@ fn discover_mirror(country: &str) -> Option<Option<String>> {
     response.mirror(country)
 }
 
-pub fn public_time_zone() -> Option<String> {
-    #[derive(Deserialize)]
-    struct Address {
-        location: Location,
-    }
+#[derive(Deserialize)]
+struct IpGuideAddress {
+    ip: IpAddr,
+    location: IpGuideLocation,
+}
 
-    #[derive(Deserialize)]
-    struct Location {
-        timezone: String,
-    }
+#[derive(Deserialize)]
+struct IpGuideLocation {
+    timezone: Option<String>,
+}
 
-    let address: Address = request("https://ip.guide/", "application/json")?;
-    Some(address.location.timezone)
+impl IpGuideAddress {
+    fn time_zone(self, ip: IpAddr) -> Option<String> {
+        (self.ip == ip).then_some(self.location.timezone).flatten()
+    }
+}
+
+fn time_zone_for(ip: IpAddr) -> Option<String> {
+    request::<IpGuideAddress>(&format!("https://ip.guide/{ip}"), "application/json")?.time_zone(ip)
 }
 
 fn request<T: serde::de::DeserializeOwned>(url: &str, accept: &str) -> Option<T> {
@@ -358,17 +368,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manual_refresh_replaces_a_fresh_cached_fallback() {
+    fn the_clock_can_read_the_shared_zone_without_waiting_for_a_lookup() {
+        let network = 42;
         let address = || Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()), country_name: None };
-        let mut current = Some(select(address(), 1, |_| Some(None)));
-        assert_eq!(cached_selection(&mut current, 1, false, || panic!("should use cache")).host(), "gizlet.io");
-
-        let selection = cached_selection(&mut current, 1, true, || select(address(), 1, |country| {
-            assert_eq!(country, "CN");
-            Some(Some("gizlet.cc".into()))
-        }));
+        refresh_selection(network, false, || select(address(), network, Some("Asia/Shanghai".into()), Some(None)));
+        let selection = refresh_selection(network, true, || {
+            assert_eq!(cached_on(network).unwrap().time_zone.as_deref(), Some("Asia/Shanghai"));
+            select(address(), network, Some("Asia/Shanghai".into()), Some(Some("gizlet.cc".into())))
+        });
         assert_eq!(selection.host(), "gizlet.cc");
-        assert_eq!(cached_selection(&mut current, 1, false, || panic!("should use cache")).host(), "gizlet.cc");
+        assert_eq!(refresh_selection(network, false, || panic!("should use cache")).host(), "gizlet.cc");
+        assert!(cached_on(network + 1).is_none());
+        let mut current = CURRENT.lock().unwrap();
+        current.as_mut().unwrap().checked -= MAX_AGE;
+        drop(current);
+        assert!(cached_on(network).is_none());
+        *CURRENT.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn takes_the_zone_only_from_the_same_ip() {
+        let ip = "2001:db8::42".parse().unwrap();
+        let parse = || serde_json::from_str::<IpGuideAddress>(r#"{
+            "ip":"2001:db8:0:0::42","location":{"timezone":"America/Los_Angeles"}
+        }"#).unwrap();
+        assert_eq!(parse().time_zone(ip).as_deref(), Some("America/Los_Angeles"));
+        assert_eq!(parse().time_zone("192.0.2.1".parse().unwrap()), None);
+        let unknown: IpGuideAddress = serde_json::from_str(r#"{
+            "ip":"2001:db8::42","location":{"timezone":null}
+        }"#).unwrap();
+        assert_eq!(unknown.time_zone(ip), None);
     }
 
     #[test]
@@ -376,10 +405,7 @@ mod tests {
         let address: MyIpAddress = serde_json::from_str(r#"{
             "ip":"2001:db8::42","location":{"country_code":"jp","country_name":"Japan"}
         }"#).unwrap();
-        let selection = select(address.address(), 1, |country| {
-            assert_eq!(country, "JP");
-            Some(None)
-        });
+        let selection = select(address.address(), 1, Some("Asia/Tokyo".into()), Some(None));
         assert_eq!(selection.ip, "2001:db8::42".parse().ok());
         assert_eq!(selection.country.as_deref(), Some("Japan (JP)"));
         assert_eq!(selection.host(), "gizlet.io");
@@ -396,14 +422,14 @@ mod tests {
     #[test]
     fn uses_country_code_without_name_and_falls_back_when_location_is_missing() {
         let address: MyIpAddress = serde_json::from_str(r#"{"ip":"not an IP","location":{"country_code":"CN"}}"#).unwrap();
-        let selection = select(address.address(), 1, |_| Some(Some("gizlet.cc".into())));
+        let selection = select(address.address(), 1, None, Some(Some("gizlet.cc".into())));
         assert_eq!(selection.ip, None);
         assert_eq!(selection.country.as_deref(), Some("CN"));
         assert_eq!(selection.host(), "gizlet.cc");
         assert_eq!(selection.origin(), "https://gizlet.cc");
 
         let address: MyIpAddress = serde_json::from_str(r#"{"ip":"203.0.113.42"}"#).unwrap();
-        let selection = select(address.address(), 1, |_| panic!("no country to look up"));
+        let selection = select(address.address(), 1, None, None);
         assert_eq!(selection.ip, "203.0.113.42".parse().ok());
         assert_eq!(selection.country, None);
         assert_eq!(selection.host(), "gizlet.io");
@@ -414,9 +440,20 @@ mod tests {
     #[test]
     fn looks_up_again_when_the_mirror_table_was_unreadable() {
         let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()), country_name: None };
-        let mut selection = select(address, 7, |_| None);
+        let mut selection = select(address, 7, Some("Asia/Shanghai".into()), None);
         assert_eq!(selection.host(), "gizlet.io");
         assert_eq!(selection.origin(), "https://gizlet.io");
+        assert!(selection.holds_on(7));
+        selection.checked -= RETRY;
+        assert!(!selection.holds_on(7));
+    }
+
+    #[test]
+    fn retries_an_unknown_zone_without_losing_the_ip_or_mirror() {
+        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("US".into()), country_name: None };
+        let mut selection = select(address, 7, None, Some(Some("mirror.test".into())));
+        assert_eq!(selection.ip, "192.0.2.1".parse().ok());
+        assert_eq!(selection.host(), "mirror.test");
         assert!(selection.holds_on(7));
         selection.checked -= RETRY;
         assert!(!selection.holds_on(7));
@@ -435,10 +472,7 @@ mod tests {
             let response: IpipResponse = serde_json::from_str(&format!(
                 r#"{{"ret":"ok","data":{{"ip":"2001:db8::42","location":{location}}}}}"#
             )).unwrap();
-            let selection = select(response.address().unwrap(), 1, |code| {
-                assert_eq!(code, expected);
-                Some(Some("mirror.test".into()))
-            });
+            let selection = select(response.address().unwrap(), 1, None, Some(Some("mirror.test".into())));
             assert_eq!(selection.ip, "2001:db8::42".parse().ok());
             assert!(selection.country.as_deref().unwrap().ends_with(&format!("({expected})")));
             assert_eq!(selection.host(), "mirror.test");

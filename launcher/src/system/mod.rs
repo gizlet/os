@@ -141,16 +141,25 @@ pub struct SshState {
 pub struct ClockState {
     /// The time zone, as a name under /usr/share/zoneinfo such as `Asia/Shanghai`.
     pub zone: String,
-    pub automatic: bool,
+    pub automatic: Option<AutoTimeZone>,
     /// Network time (systemd-timesyncd) has set the clock since boot.
     pub synced: bool,
 }
 
 pub const AUTO_TIME_ZONE: &str = "auto";
 
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub enum AutoTimeZone {
+    Detecting,
+    Unavailable,
+    Applied,
+    Failed(String),
+}
+
 impl ClockState {
     pub fn zone_selection(&self) -> &str {
-        if self.automatic { AUTO_TIME_ZONE } else { &self.zone }
+        if self.automatic.is_some() { AUTO_TIME_ZONE } else { &self.zone }
     }
 }
 
@@ -255,7 +264,7 @@ pub trait Power: Send {
 }
 
 pub trait Clock: Send {
-    fn state(&mut self) -> Result<ClockState, String>;
+    fn state(&mut self, network: &[Link]) -> Result<ClockState, String>;
     fn set_zone(&mut self, zone: &str) -> Result<(), String>;
 }
 
@@ -354,20 +363,22 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         Ok(w) => w.state().map_err(Missing::Error),
         Err(m) => Err(m.clone()),
     };
+    let network = if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() };
+    let clock = match &mut dev.clock {
+        Ok(c) => c.state(&network).map_err(Missing::Error),
+        Err(m) => Err(m.clone()),
+    };
     Snapshot {
         battery: dev.battery.read(),
         brightness: level(&mut dev.backlight),
         volume: level(&mut dev.volume),
-        network: if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() },
+        network,
         wifi,
         ssh: match &mut dev.ssh {
             Ok(s) => s.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
         },
-        clock: match &mut dev.clock {
-            Ok(c) => c.state().map_err(Missing::Error),
-            Err(m) => Err(m.clone()),
-        },
+        clock,
         power: dev.power.as_ref().map(|p| p.actions()).unwrap_or_default(),
         info: info.clone(),
         load: dev.load.read(dev.simulated),

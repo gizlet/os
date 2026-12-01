@@ -11,17 +11,11 @@ const AUTOMATIC: &str = "timezone-auto";
 
 pub(super) struct AutoZone {
     settings: PathBuf,
-    #[cfg(target_os = "linux")]
-    lookup: lookup::Lookup,
 }
 
 impl AutoZone {
     pub(super) fn new(settings: PathBuf) -> Self {
-        Self {
-            settings,
-            #[cfg(target_os = "linux")]
-            lookup: lookup::Lookup::default(),
-        }
+        Self { settings }
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -72,7 +66,7 @@ impl AutoZone {
     }
 }
 
-fn valid_zone(directory: &Path, zone: &str) -> bool {
+pub(super) fn valid_zone(directory: &Path, zone: &str) -> bool {
     let mut header = [0; 4];
     zone.contains('/')
         && zone.split('/').all(|part| !part.is_empty() && part.bytes().all(|byte| {
@@ -82,65 +76,6 @@ fn valid_zone(directory: &Path, zone: &str) -> bool {
         && !zone.starts_with("right/")
         && File::open(directory.join(zone)).and_then(|mut file| file.read_exact(&mut header)).is_ok()
         && &header == b"TZif"
-}
-
-#[cfg(target_os = "linux")]
-mod lookup {
-    use super::{valid_zone, AutoZone, Path};
-    use std::sync::mpsc::{self, Receiver, TryRecvError};
-    use std::time::Instant;
-
-    /// The time zone of the public IP belongs to the network: once found it
-    /// is looked up again on another network or after
-    /// [`sites::MAX_AGE`](gizlet_launcher::sites::MAX_AGE), and a failed
-    /// lookup after [`sites::RETRY`](gizlet_launcher::sites::RETRY).
-    #[derive(Default)]
-    pub(super) struct Lookup {
-        /// The network the last lookup ran on, when it finished, and whether it found a zone.
-        last: Option<(u64, Instant, bool)>,
-        work: Option<(u64, Receiver<Option<String>>)>,
-    }
-
-    impl AutoZone {
-        pub(in crate::system) fn reset(&mut self) {
-            self.lookup = Lookup::default();
-        }
-
-        pub(in crate::system) fn poll(&mut self, automatic: bool, network: u64) -> Option<String> {
-            if !automatic {
-                self.reset();
-                return None;
-            }
-            if let Some((on, work)) = &self.lookup.work {
-                let zone = match work.try_recv() {
-                    Ok(zone) => zone,
-                    Err(TryRecvError::Disconnected) => None,
-                    Err(TryRecvError::Empty) => return None,
-                };
-                self.lookup.last = Some((*on, Instant::now(), zone.is_some()));
-                self.lookup.work = None;
-                return zone;
-            }
-            let due = match self.lookup.last {
-                Some((on, _, _)) if on != network => true,
-                Some((_, at, found)) => {
-                    use gizlet_launcher::sites::{MAX_AGE, RETRY};
-                    at.elapsed() >= if found { MAX_AGE } else { RETRY }
-                }
-                None => true,
-            };
-            if due {
-                let (send, work) = mpsc::channel();
-                self.lookup.work = Some((network, work));
-                std::thread::spawn(move || {
-                    let zone = gizlet_launcher::sites::public_time_zone()
-                        .filter(|zone| valid_zone(Path::new("/usr/share/zoneinfo"), zone));
-                    let _ = send.send(zone);
-                });
-            }
-            None
-        }
-    }
 }
 
 #[cfg(test)]
