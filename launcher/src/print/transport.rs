@@ -69,8 +69,12 @@ pub fn remote(uri: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>, Stri
 #[derive(Debug, PartialEq)]
 pub enum SendError {
     Canceled,
-    /// The printer did not answer: off, asleep or out of reach. Worth trying again.
+    /// The printer did not answer: off, asleep or out of reach. It did not
+    /// get the whole request, so trying again cannot print twice.
     Unreachable(String),
+    /// The whole request went out but no answer came back: the printer may
+    /// have accepted the job.
+    Uncertain(String),
     Failed(String),
 }
 
@@ -79,8 +83,14 @@ pub enum SendError {
 /// a stalled upload ends after a minute.
 pub fn post_file(uri: &str, file: &Path, canceled: &dyn Fn() -> bool) -> Result<Vec<u8>, SendError> {
     let url = http_url(uri).map_err(SendError::Failed)?;
+    let size = std::fs::metadata(file).map_err(|e| SendError::Failed(e.to_string()))?.len();
+    let answer = file.with_extension("answer");
+    let _ = std::fs::remove_file(&answer);
+    // The answer goes to a file and stdout says how much of the request went out.
     let mut child = curl()
-        .args(["--connect-timeout", "15", "--speed-limit", "1", "--speed-time", "60", "-X", "POST", "-T"])
+        .args(["--connect-timeout", "15", "--speed-limit", "1", "--speed-time", "60", "-X", "POST", "-w", "%{size_upload}", "-o"])
+        .arg(&answer)
+        .arg("-T")
         .arg(file)
         .args(["--", &url])
         .stdin(Stdio::null())
@@ -112,11 +122,14 @@ pub fn post_file(uri: &str, file: &Path, canceled: &dyn Fn() -> bool) -> Result<
             Err(e) => return Err(SendError::Failed(e.to_string())),
         }
     };
-    let body = out.join().unwrap_or_default();
+    let uploaded: u64 = String::from_utf8_lossy(&out.join().unwrap_or_default()).trim().parse().unwrap_or(0);
     let stderr = err.join().unwrap_or_default();
+    let body = std::fs::read(&answer).unwrap_or_default();
+    let _ = std::fs::remove_file(&answer);
     match status.code() {
         Some(0) => Ok(body),
-        // Name not resolved, no connection, timed out, TLS failed, no or a broken answer.
+        // Not resolved, no connection, timed out, TLS failed, or no or a broken answer.
+        Some(6 | 7 | 28 | 35 | 52 | 55 | 56) if uploaded >= size => Err(SendError::Uncertain(curl_error(uri, &stderr))),
         Some(6 | 7 | 28 | 35 | 52 | 55 | 56) => Err(SendError::Unreachable(curl_error(uri, &stderr))),
         _ => Err(SendError::Failed(curl_error(uri, &stderr))),
     }

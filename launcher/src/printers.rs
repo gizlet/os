@@ -105,7 +105,7 @@ impl PrintersUi {
             let shown = std::thread::scope(|scope| {
                 let asks: Vec<_> = printers
                     .iter()
-                    .map(|p| scope.spawn(|| Status::of_answer(&print::device::state(&p.uri, print::QUERY_TIMEOUT))))
+                    .map(|p| scope.spawn(|| Status::of_answer(&print::device::state(&p.uri, p.device.version(), print::QUERY_TIMEOUT))))
                     .collect();
                 printers.iter().zip(asks).map(|(p, ask)| Shown { printer: p.clone(), status: ask.join().ok() }).collect()
             });
@@ -298,6 +298,7 @@ fn simulated() -> (Vec<Shown>, Vec<Job>) {
         done_after: None,
         worker_peak_kib: None,
         offline_since: None,
+        uncertain: false,
     };
     let jobs = vec![
         job(12, "Canon PIXMA G3010", "Animal Words worksheet", JobState::Processing, (1, 2)),

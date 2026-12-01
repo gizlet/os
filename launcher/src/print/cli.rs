@@ -81,7 +81,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let default = preferences.printer(&printers).map(|p| p.name.clone());
             // Ask every printer at once: each may take seconds to answer.
             let answers: Vec<_> = std::thread::scope(|scope| {
-                let asks: Vec<_> = printers.iter().map(|p| scope.spawn(|| super::device::state(&p.uri, super::QUERY_TIMEOUT))).collect();
+                let asks: Vec<_> = printers.iter().map(|p| scope.spawn(|| super::device::state(&p.uri, p.device.version(), super::QUERY_TIMEOUT))).collect();
                 asks.into_iter().map(|a| a.join().unwrap_or_else(|_| Err("no answer".into()))).collect()
             });
             let reports: Vec<PrinterReport> = printers

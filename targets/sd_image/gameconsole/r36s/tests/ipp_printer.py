@@ -23,7 +23,8 @@ TEXT, NAME, KEYWORD, URI, CHARSET, LANGUAGE, MIME = 0x41, 0x42, 0x44, 0x45, 0x47
 
 
 def decode(data):
-    """Returns the operation, the attributes by name and the document after them."""
+    """Returns the version, the operation, the request ID, the attributes by name and the document after them."""
+    version = (data[0], data[1])
     operation = struct.unpack_from(">H", data, 2)[0]
     request_id = struct.unpack_from(">I", data, 4)[0]
     at, attributes, name = 8, {}, None
@@ -45,7 +46,7 @@ def decode(data):
         at += length
         value = struct.unpack(">i", raw)[0] if tag in (INTEGER, ENUM) and length == 4 else raw.decode(errors="replace")
         attributes.setdefault(name, []).append(value)
-    return operation, request_id, attributes, data[at:]
+    return version, operation, request_id, attributes, data[at:]
 
 
 def encode(status, request_id, groups):
@@ -76,12 +77,17 @@ def encode(status, request_id, groups):
 class Printer:
     """A printer at http://127.0.0.1:PORT/ipp/print reading `fmt`: `image/pwg-raster` or `image/urf`."""
 
-    def __init__(self, port, name, fmt, print_seconds=1.0):
+    def __init__(self, port, name, fmt, print_seconds=1.0, ipp1=False):
         self.port, self.name, self.fmt = port, name, fmt
         self.print_seconds = print_seconds
+        # An IPP/1.1 printer refuses requests of version 2.0.
+        self.ipp1 = ipp1
+        # Print-Job requests to accept without answering, as when Wi-Fi drops the answer.
+        self.drop_answers = 0
         self.reasons = []
         self.jobs = {}
         self.canceled = []
+        self.versions = set()
         self.lock = threading.Lock()
         self.server = None
 
@@ -107,6 +113,10 @@ class Printer:
                 else:
                     body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 answer = printer.handle(bytes(body))
+                if answer is None:
+                    # Hang up without an answer.
+                    self.close_connection = True
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/ipp")
                 self.send_header("Content-Length", str(len(answer)))
@@ -170,8 +180,11 @@ class Printer:
 
     def handle(self, body):
         self.advance()
-        operation, request_id, attributes, document = decode(body)
+        version, operation, request_id, attributes, document = decode(body)
         operation_group = (0x01, [(CHARSET, "attributes-charset", ["utf-8"]), (LANGUAGE, "attributes-natural-language", ["en"])])
+        if self.ipp1 and version[0] != 1:
+            return encode(0x0503, request_id, [operation_group])
+        self.versions.add(version)
         if operation == 0x000B:
             return encode(OK, request_id, [operation_group, (0x04, self.attributes())])
         if operation == 0x0002:
@@ -181,8 +194,17 @@ class Printer:
             with self.lock:
                 job_id = len(self.jobs) + 1
                 self.jobs[job_id] = {"state": 5, "document": document, "format": fmt, "attributes": attributes,
+                                     "user": attributes.get("requesting-user-name", [""])[0],
                                      "done_at": time.monotonic() + self.print_seconds}
+                if self.drop_answers > 0:
+                    self.drop_answers -= 1
+                    return None
             return encode(OK, request_id, [operation_group, (0x02, self.job_attributes(job_id))])
+        if operation == 0x000A:
+            with self.lock:
+                groups = [(0x02, [(INTEGER, "job-id", [job_id]), (NAME, "job-originating-user-name", [job["user"]])])
+                          for job_id, job in self.jobs.items()]
+            return encode(OK, request_id, [operation_group, *groups])
         job_id = attributes.get("job-id", [0])[0]
         if job_id not in self.jobs:
             return encode(NOT_FOUND, request_id, [operation_group])

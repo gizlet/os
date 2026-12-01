@@ -59,12 +59,20 @@ pub struct Device {
     /// AirPrint raster capabilities, such as `W8`, `SRGB24`, `RS300-600` and `DM3`.
     pub urf: Vec<String>,
     pub copies: bool,
+    /// The IPP version the printer answered, which every later request uses;
+    /// (0, 0), as saved before it was recorded, means 2.0.
+    pub ipp_version: (u8, u8),
 }
 
 impl Device {
     /// Whether Gizlet OS can print to it: it reads PDF, PWG raster or AirPrint raster.
     pub fn driverless(&self) -> bool {
         self.airprint || self.everywhere || self.formats.iter().any(|f| f == "application/pdf")
+    }
+
+    /// The IPP version to speak to the printer.
+    pub fn version(&self) -> (u8, u8) {
+        if self.ipp_version.0 == 0 { (2, 0) } else { self.ipp_version }
     }
 
     pub fn reads_pdf(&self) -> bool {
@@ -94,16 +102,17 @@ const ATTRIBUTES: [&str; 17] = [
 
 /// Asks the printer at `uri` for its attributes.
 pub fn query(uri: &str, timeout: Duration) -> Result<Device, String> {
-    ask(uri, &ATTRIBUTES, timeout)
+    ask(uri, (2, 0), &ATTRIBUTES, timeout)
 }
 
 /// Asks only for the printer's state: whether it prints and what stops it.
-pub fn state(uri: &str, timeout: Duration) -> Result<Device, String> {
-    ask(uri, &["printer-state", "printer-state-reasons", "printer-state-message"], timeout)
+pub fn state(uri: &str, version: (u8, u8), timeout: Duration) -> Result<Device, String> {
+    ask(uri, version, &["printer-state", "printer-state-reasons", "printer-state-message"], timeout)
 }
 
-fn ask(uri: &str, attributes: &[&str], timeout: Duration) -> Result<Device, String> {
+fn ask(uri: &str, version: (u8, u8), attributes: &[&str], timeout: Duration) -> Result<Device, String> {
     let mut request = Message::request(ipp::OP_GET_PRINTER_ATTRIBUTES, "printer-uri", uri);
+    request.version = version;
     request.add_text(GROUP_OPERATION, ipp::TAG_NAME, "requesting-user-name", "gizlet");
     request.add_keywords(GROUP_OPERATION, "requested-attributes", attributes);
     let mut response = send(uri, &request, timeout)?;
@@ -115,7 +124,9 @@ fn ask(uri: &str, attributes: &[&str], timeout: Duration) -> Result<Device, Stri
     if !response.ok() {
         return Err(response.status_text());
     }
-    Ok(from_response(&response))
+    let mut device = from_response(&response);
+    device.ipp_version = request.version;
+    Ok(device)
 }
 
 fn send(uri: &str, request: &Message, timeout: Duration) -> Result<Message, String> {
@@ -168,6 +179,7 @@ fn from_response(response: &Message) -> Device {
         pwg_back: one("pwg-raster-document-sheet-back"),
         urf: all("urf-supported"),
         copies,
+        ipp_version: response.version,
     }
 }
 

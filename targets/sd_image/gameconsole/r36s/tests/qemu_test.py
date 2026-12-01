@@ -1069,6 +1069,24 @@ def check_printing(private, kernel, root):
         console.expect(f"\r\ncanceled print job {job}\r\n".encode())
         console.expect(PROMPT)
         assert everywhere.canceled == [report["printer_job"]], everywhere.canceled
+        # The answer to Print-Job is lost after the printer took the whole job: the
+        # printer is asked for its jobs, and prints it once.
+        everywhere.print_seconds = 1
+        everywhere.drop_answers = 1
+        _, report = guest_json(console, "gizlet print test-page --json")
+        job = report["id"]
+        job_until(console, job, lambda r: r["state"] == "completed", "printed after its answer was lost")
+        copies = [j for j in everywhere.jobs.values() if j["user"].startswith(f"gizlet-{job}-")]
+        assert len(copies) == 1, copies
+        # An IPP/1.1 printer is added and printed to in IPP/1.1.
+        old = ipp_printer.Printer(free_port(), "Old", "image/urf", ipp1=True).start()
+        console.enter(f"gizlet print add ipp://10.0.2.2:{old.port}/ipp/print")
+        console.expect(b"\r\nadded Old at ")
+        console.expect(PROMPT)
+        status, report = guest_json(console, "gizlet print test-page Old --wait --json")
+        assert status == 0 and report["state"] == "completed", report
+        assert old.versions == {(1, 1)} and ipp_printer.raster_pages(old.jobs[1]["document"]) == a4, old.versions
+        old.stop()
         # A printer that is off: the job waits as offline, through a restart,
         # and prints once the printer is back.
         airprint.stop()
