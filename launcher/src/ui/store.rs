@@ -6,11 +6,12 @@ use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use super::home::{focus_color, focus_ring};
 use super::tile::Tile;
 use super::{approach, ease_out, Shape, Ui};
-use crate::app::{store_error, App, Page, GRID_COLUMNS, GRID_PAGE_SIZE};
+use crate::app::{store_error, App, Page, GRID_COLUMNS};
 use crate::fonts::Weight;
 use crate::i18n::{human_size, T};
 use crate::icons;
 use crate::painter::Painter;
+use crate::settings::Layout;
 use crate::storefront::{DetailFocus, JobStatus, Load, Offer, RowKind};
 use crate::theme::{alpha, mix, rgb};
 use gizlet_launcher::store::{Error, Summary};
@@ -24,17 +25,60 @@ const GRID_STEP_MAX: f32 = 200.0;
 const CELL_H: f32 = GRID_TILE + 58.0;
 /// From one grid row to the next.
 const GRID_ROW: f32 = CELL_H + 22.0;
+/// A row in the comfortable layout: its icon, name, a line of facts and its main action.
+const CARD_H: f32 = 112.0;
+/// Between comfortable rows.
+const CARD_GAP: f32 = 16.0;
+/// The widest a comfortable card gets on a wide screen.
+const CARD_W_MAX: f32 = 1100.0;
+const CARD_ICON: f32 = 84.0;
+const CARD_RADIUS: f32 = 22.0;
 /// The lists' names above the list shown.
 const TAB_H: f32 = 34.0;
-/// What shows of a list under the hero card at first: its names, a gap and the grid's first row.
-const LIST_H: f32 = TAB_H + 14.0 + CELL_H;
 /// How long a list takes to slide in when L or R changes it.
 const TAB_SLIDE: f64 = 0.25;
 const HEADER_H: f32 = 300.0;
+/// How far each Down scrolls through a gizlet's description and controls.
+const ABOUT_STEP: f32 = 160.0;
 const EXPAND: f32 = 0.3;
 
 /// A rectangle: x, y, width, height.
 pub type Rect = (f32, f32, f32, f32);
+
+/// How a layout places a list's gizlets: so many across, each so tall, a row
+/// from the next so far.
+#[derive(Clone, Copy)]
+struct Grid {
+    layout: Layout,
+    columns: usize,
+    cell_h: f32,
+    row: f32,
+    /// From the lists' names to the first row: room for the focus ring.
+    tab_gap: f32,
+}
+
+impl Grid {
+    fn of(app: &App) -> Grid {
+        let layout = app.settings.layout;
+        match layout {
+            Layout::Compact => Grid { layout, columns: layout.store_columns(), cell_h: CELL_H, row: GRID_ROW, tab_gap: 14.0 },
+            // The focused card's ring reaches past it; the page keeps it clear of the hints.
+            Layout::Comfort => Grid { layout, columns: layout.store_columns(), cell_h: CARD_H + 10.0, row: CARD_H + CARD_GAP, tab_gap: 26.0 },
+        }
+    }
+
+    /// What shows of a list under the hero card at first: its names, a gap and the grid's first row.
+    fn list_h(self) -> f32 {
+        TAB_H + self.tab_gap + self.cell_h
+    }
+
+    /// A comfortable card's width and the step from one column to the next.
+    fn card_w(self, p: &Painter) -> (f32, f32) {
+        let gaps = CARD_GAP * (self.columns - 1) as f32;
+        let w = ((p.w - MARGIN * 2.0 - gaps) / self.columns as f32).min(CARD_W_MAX);
+        (w, w + CARD_GAP)
+    }
+}
 
 fn tint(a: f32) -> Color {
     alpha(WHITE, a)
@@ -159,15 +203,16 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // names stay under the title once they reach it.
     let (top, bottom) = (TOP_H + 10.0, p.h - BOTTOM_H - 12.0);
     let lists = store.lists();
+    let layout = Grid::of(app);
     let pop = ui.tile_pop.update((30 + store.row as u8, store.cols[store.row]), dt);
-    let hero_h = if lists.is_empty() { (bottom - top).min(380.0) } else { bottom - top - LIST_H - 20.0 };
-    let names_y = if lists.start > 0 { bottom - LIST_H } else { top };
-    let grid_y = names_y + TAB_H + 14.0;
-    let rows = if lists.is_empty() { 0 } else { store.rows[store.tab].slots().div_ceil(GRID_COLUMNS) };
-    let max_scroll = (grid_y + rows.saturating_sub(1) as f32 * GRID_ROW + CELL_H - bottom).max(0.0);
+    let hero_h = if lists.is_empty() { (bottom - top).min(380.0) } else { bottom - top - layout.list_h() - 20.0 };
+    let names_y = if lists.start > 0 { bottom - layout.list_h() } else { top };
+    let grid_y = names_y + TAB_H + layout.tab_gap;
+    let rows = if lists.is_empty() { 0 } else { store.rows[store.tab].slots().div_ceil(layout.columns) };
+    let max_scroll = (grid_y + rows.saturating_sub(1) as f32 * layout.row + layout.cell_h - bottom).max(0.0);
     let target = if lists.contains(&store.row) {
-        let row_top = grid_y + (store.cols[store.row] / GRID_COLUMNS) as f32 * GRID_ROW;
-        ui.store_y.0.max(row_top + CELL_H - bottom).min(row_top - (TOP_H + TAB_H + 14.0))
+        let row_top = grid_y + (store.cols[store.row] / layout.columns) as f32 * layout.row;
+        ui.store_y.0.max(row_top + layout.cell_h - bottom).min(row_top - (TOP_H + TAB_H + layout.tab_gap))
     } else {
         0.0
     };
@@ -188,12 +233,21 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         let shown = (y + TAB_H, line);
         p.clip(0.0, shown.0, p.w, shown.1 - shown.0);
-        grid(ui, p, app, store.tab, grid_y - scroll, on, pop, shown);
+        match layout.layout {
+            Layout::Compact => grid(ui, p, app, store.tab, grid_y - scroll, on, pop, shown),
+            Layout::Comfort => cards(ui, p, app, layout, store.tab, grid_y - scroll, on, pop, shown),
+        }
         p.unclip();
-        tabs(p, app, y, on);
+        tabs(p, app, y, on, layout.layout);
         scroll_bar(p, top, bottom, scroll, max_scroll);
     }
-    hints.push(("A", app.t(if store.update_all_focused() { T::StoreUpdateAll } else { T::Open })));
+    if layout.layout == Layout::Comfort && lists.contains(&store.row) {
+        if let Some(offer) = store.focused().and_then(|g| app.card_offer(g)) {
+            hints.push(("START", app.t(offer_verb(&offer))));
+        }
+    }
+    let open = if layout.layout == Layout::Comfort { T::StoreDetails } else { T::Open };
+    hints.push(("A", app.t(if store.update_all_focused() { T::StoreUpdateAll } else { open })));
     chrome::hints(p, app, &hints);
 }
 
@@ -273,7 +327,16 @@ fn hero(ui: &mut Ui, p: &mut Painter, app: &App, cards: &[Summary], index: usize
     let name = p.fit(g.name_for(app.lang_code()), text_w, 44.0, Weight::Display);
     p.text_mid(&name, tx, y + 104.0, 44.0, Weight::Display, tint(a));
     let description = g.description_for(app.lang_code()).unwrap_or("");
-    for (i, line) in p.wrap(description, text_w, 23.0, Weight::Regular).iter().take(3).enumerate() {
+    // As many lines as fit above the rating, up to three; the last ends with
+    // an ellipsis when the description goes on.
+    let room = (((h - 212.0) / 31.0).floor().max(0.0) as usize + 1).min(3);
+    let mut lines = p.wrap(description, text_w, 23.0, Weight::Regular);
+    if lines.len() > room {
+        let rest = lines[room - 1..].join(" ");
+        lines.truncate(room - 1);
+        lines.push(p.fit(&format!("{rest} …"), text_w, 23.0, Weight::Regular));
+    }
+    for (i, line) in lines.iter().enumerate() {
         p.text_mid(line, tx, y + 152.0 + i as f32 * 31.0, 23.0, Weight::Regular, tint(0.86 * a));
     }
     stars(p, g, tx, y + h - 40.0, 20.0, tint(a));
@@ -310,7 +373,7 @@ fn list_title(app: &App, row: &crate::storefront::Row) -> String {
 /// The lists' names in a strip, the one shown underlined, between the L and R
 /// that go through them. Names shrink to fit; past that, the strip keeps the
 /// shown one in view.
-fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool) {
+fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool, layout: Layout) {
     let pal = p.pal;
     let store = &app.store;
     let lists = store.lists();
@@ -322,12 +385,22 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool) {
     let (lg, rg) = (chrome::glyph(app, "L").to_string(), chrome::glyph(app, "R").to_string());
     let (lw, rw) = (icons::pill_width(p, &lg, 26.0), icons::pill_width(p, &rg, 26.0));
     let (left, right) = if many { (MARGIN + lw + 18.0, p.w - MARGIN - rw - 18.0) } else { (MARGIN, p.w - MARGIN) };
+    if layout == Layout::Comfort {
+        comfort_tab(p, app, y, focused, (left, right), (&updates, badge_w));
+        if many {
+            let first = store.tab == lists.start;
+            let last = store.tab + 1 == lists.end;
+            icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 26.0, alpha(pal.dim, if first { 0.35 } else { 0.9 }), hole);
+            icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 26.0, alpha(pal.dim, if last { 0.35 } else { 0.9 }), hole);
+        }
+        return;
+    }
     let gap = 30.0;
     let names: Vec<(String, bool)> = lists.clone().map(|r| (list_title(app, &store.rows[r]), store.rows[r].kind == RowKind::Updates)).collect();
     let widths = |p: &mut Painter, size: f32| -> Vec<f32> {
         names.iter().map(|(name, updates)| p.measure(name, size, Weight::Display) + if *updates { badge_w + 10.0 } else { 0.0 }).collect()
     };
-    let mut size = 25.0;
+    let mut size = if layout == Layout::Comfort { 28.0 } else { 25.0 };
     let mut ws = widths(p, size);
     while size > 19.0 && ws.iter().sum::<f32>() + gap * (ws.len() as f32 - 1.0) > right - left {
         size -= 1.0;
@@ -363,6 +436,30 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool) {
         icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 26.0, alpha(pal.dim, if first { 0.35 } else { 0.9 }), hole);
         icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 26.0, alpha(pal.dim, if last { 0.35 } else { 0.9 }), hole);
     }
+}
+
+/// In the comfortable layout, the name of the list shown, large, with where
+/// it is among the lists at the right, between the L and R that change it.
+fn comfort_tab(p: &mut Painter, app: &App, y: f32, focused: bool, (left, right): (f32, f32), (updates, badge_w): (&str, f32)) {
+    let pal = p.pal;
+    let store = &app.store;
+    let lists = store.lists();
+    let cy = y + TAB_H / 2.0 - 2.0;
+    let row = &store.rows[store.tab];
+    let position = format!("{} / {}", store.tab - lists.start + 1, lists.len());
+    let position_w = p.measure(&position, 21.0, Weight::Regular);
+    p.text_right(&position, right, cy, 21.0, Weight::Regular, pal.dim);
+    let is_updates = row.kind == RowKind::Updates;
+    let name_w = right - position_w - 24.0 - left - if is_updates { badge_w + 10.0 } else { 0.0 };
+    let c = if focused { focus_color(p) } else { pal.text };
+    let name = p.fit(&list_title(app, row), name_w, 28.0, Weight::Display);
+    let tw = p.text_mid(&name, left, cy, 28.0, Weight::Display, c);
+    if is_updates {
+        let bx = left + tw + 10.0;
+        p.rect(bx, cy - 12.0, badge_w, 24.0, 12.0, pal.accent);
+        p.text_center(updates, bx + badge_w / 2.0, cy, 18.0, Weight::Bold, pal.on_accent);
+    }
+    p.rect(left, y + TAB_H - 2.0, tw, 4.0, 2.0, if focused { focus_color(p) } else { alpha(pal.text, 0.5) });
 }
 
 /// The list shown as a grid of icons with a name and a line under each,
@@ -430,6 +527,153 @@ fn localized_title(app: &App, row: &crate::storefront::Row) -> String {
     let lang = app.lang_code();
     let base = lang.split('-').next().unwrap_or(lang);
     row.titles.iter().find(|(k, _)| k.split('-').next() == Some(base)).map_or_else(|| row.title.clone(), |(_, v)| v.clone())
+}
+
+/// The list shown in the comfortable layout: wide cards, `layout.columns`
+/// across, sliding in like the compact grid. Only rows within `shown` are drawn.
+#[allow(clippy::too_many_arguments)]
+fn cards(ui: &mut Ui, p: &mut Painter, app: &App, layout: Grid, r: usize, top: f32, focused: bool, pop: f32, shown: (f32, f32)) {
+    let row = &app.store.rows[r];
+    let updates = row.kind == RowKind::Updates;
+    let (w, step) = layout.card_w(p);
+    let col = app.store.cols[r];
+    let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
+    let x0 = MARGIN + slide * 40.0;
+    for slot in 0..row.slots() {
+        let x = x0 + (slot % layout.columns) as f32 * step;
+        let y = top + (slot / layout.columns) as f32 * layout.row;
+        if y + CARD_H < shown.0 || y - 20.0 > shown.1 {
+            continue;
+        }
+        let on = focused && slot == col;
+        match row.card(slot) {
+            Some(g) => comfort_card(ui, p, app, g, (x, y, w, CARD_H), on, pop, updates),
+            None => update_all_card(p, app, (x, y, w, CARD_H), on, pop),
+        }
+    }
+}
+
+/// A card's background, and its focus ring when focused.
+fn card_frame(p: &Painter, (x, y, w, h): Rect, on: bool, pop: f32) {
+    let pal = p.pal;
+    p.rect(x, y, w, h, CARD_RADIUS, if on { pal.surface_hi } else { alpha(pal.surface, 0.72) });
+    if on {
+        focus_ring(p, x, y, w, h, CARD_RADIUS, pop);
+    }
+}
+
+/// A gizlet in the comfortable layout, as a row across the page: its icon,
+/// its name in large type with what it is, its rating and version, or what
+/// the Store is doing with it under it, and at the right its main action,
+/// which Start does.
+#[allow(clippy::too_many_arguments)]
+fn comfort_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, rect: Rect, on: bool, pop: f32, updates: bool) {
+    let pal = p.pal;
+    let (x, y, w, h) = rect;
+    card_frame(p, rect, on, pop);
+    if on {
+        ui.card_rect = Some(rect);
+    }
+    let pad = (h - CARD_ICON) / 2.0;
+    let shape = Tile { x: x + pad, y: y + pad, size: CARD_ICON };
+    if !tile(ui, p, app, g, &shape, true) {
+        badge(p, app, g, &shape);
+    }
+    let tx = shape.x + CARD_ICON + 20.0;
+    let mut text_end = x + w - 20.0;
+    if let Some(offer) = app.card_offer(g) {
+        text_end = action_pill(p, app, &offer, text_end, y + h / 2.0, on) - 18.0;
+    }
+    let text_w = (text_end - tx).max(40.0);
+    let name = p.fit(g.name_for(app.lang_code()), text_w, 28.0, Weight::Display);
+    p.text_mid(&name, tx, y + h / 2.0 - 16.0, 28.0, Weight::Display, pal.text);
+    card_facts(p, app, g, updates, tx, y + h / 2.0 + 20.0, text_w);
+}
+
+/// The line under a card's name: what the Store is doing with the gizlet,
+/// the versions of an update, or what it is, its rating and its version, as
+/// many of those as fit.
+#[allow(clippy::too_many_arguments)]
+fn card_facts(p: &mut Painter, app: &App, g: &Summary, updates: bool, x: f32, cy: f32, max_w: f32) {
+    let pal = p.pal;
+    let size = 20.0;
+    let emphasis = if let Some((_, status)) = app.store.job_for(&g.repo) {
+        Some(status.label(app.lang()))
+    } else if updates {
+        let installed = app.store.update_for(&g.id).map(|u| u.installed.clone()).unwrap_or_default();
+        Some(format!("{installed} → {}", g.version.as_deref().unwrap_or("")))
+    } else {
+        None
+    };
+    if let Some(line) = emphasis {
+        let line = p.fit(&line, max_w, size, Weight::Bold);
+        p.text_mid(&line, x, cy, size, Weight::Bold, pal.accent);
+        return;
+    }
+    let end = x + max_w;
+    let kind = p.fit(kind_label(app, g), max_w, size, Weight::Regular);
+    let mut cx = x + p.text_mid(&kind, x, cy, size, Weight::Regular, pal.dim);
+    let dot = " · ";
+    let dot_w = p.measure(dot, size, Weight::Regular);
+    if let Some(average) = g.rating.average.filter(|_| g.rating.count > 0) {
+        let w = dot_w + 18.0 + 4.0 + p.measure(&format!("{average:.1}"), size - 1.0, Weight::Bold);
+        if cx + w <= end {
+            cx += p.text_mid(dot, cx, cy, size, Weight::Regular, pal.dim);
+            cx += stars(p, g, cx, cy, 18.0, pal.text);
+        }
+    }
+    if let Some(version) = g.version.as_deref().filter(|v| !v.is_empty()) {
+        let label = format!("v{}", version.trim_start_matches('v'));
+        if cx + dot_w + p.measure(&label, size, Weight::Regular) <= end {
+            cx += p.text_mid(dot, cx, cy, size, Weight::Regular, pal.dim);
+            p.text_mid(&label, cx, cy, size, Weight::Regular, pal.dim);
+        }
+    }
+}
+
+/// A card's main action as a button ending at `right`, centered on `cy`, with
+/// the Start glyph before it; the glyph is bright while the card is focused.
+/// Returns the left edge of what it drew.
+fn action_pill(p: &mut Painter, app: &App, offer: &Offer, right: f32, cy: f32, on: bool) -> f32 {
+    let pal = p.pal;
+    let (size, h) = (21.0, 44.0);
+    let label = match offer {
+        Offer::CancelDownload(_) => app.t(T::Cancel),
+        other => app.t(offer_verb(other)),
+    };
+    let (bg, fg) = match offer {
+        Offer::Install | Offer::Update(_) => (pal.accent, pal.on_accent),
+        Offer::CancelDownload(_) | Offer::Uninstall => (alpha(pal.danger, 0.16), pal.danger),
+        Offer::Open | Offer::Manage => (alpha(pal.accent, 0.16), pal.accent),
+    };
+    let w = (p.measure(label, size, Weight::Bold) + 40.0).max(124.0);
+    let x = right - w;
+    p.rect(x, cy - h / 2.0, w, h, h / 2.0, bg);
+    p.text_center(label, x + w / 2.0, cy, size, Weight::Bold, fg);
+    let glyph = "START";
+    let gw = icons::pill_width(p, glyph, 26.0);
+    let gx = x - 12.0 - gw;
+    let hole = if on { pal.surface_hi } else { pal.surface };
+    icons::pill_glyph(p, glyph, gx + gw / 2.0, cy, 26.0, alpha(pal.dim, if on { 0.9 } else { 0.35 }), hole);
+    gx
+}
+
+/// "Update all" in the comfortable layout: a row with the number of updates.
+fn update_all_card(p: &mut Painter, app: &App, rect: Rect, on: bool, pop: f32) {
+    let pal = p.pal;
+    let (x, y, w, h) = rect;
+    card_frame(p, rect, on, pop);
+    let pad = (h - CARD_ICON) / 2.0;
+    let shape = Tile { x: x + pad, y: y + pad, size: CARD_ICON };
+    shape.background(p, pal.accent);
+    icons::restart(p, shape.x + CARD_ICON / 2.0, shape.y + CARD_ICON / 2.0, CARD_ICON * 0.42, pal.on_accent);
+    let tx = shape.x + CARD_ICON + 20.0;
+    let text_w = x + w - 20.0 - tx;
+    let name = p.fit(app.t(T::StoreUpdateAll), text_w, 28.0, Weight::Display);
+    p.text_mid(&name, tx, y + h / 2.0 - 16.0, 28.0, Weight::Display, pal.text);
+    let count = app.store.updates.iter().filter(|u| u.has_update()).count().to_string();
+    let line = p.fit(&T::StoreUpdatesAvailable.fmt(app.lang(), &[&count]), text_w, 20.0, Weight::Bold);
+    p.text_mid(&line, tx, y + h / 2.0 + 20.0, 20.0, Weight::Bold, pal.accent);
 }
 
 /// A thin bar at the right edge, while the page is longer than the screen,
@@ -536,9 +780,22 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let scroll_target = match view.focus {
         DetailFocus::Actions(_) => 0.0,
-        DetailFocus::Shots(_) => 250.0,
-        // Far enough to show the end of the description and the controls.
-        DetailFocus::About => (if shots.is_empty() { 250.0f32 } else { 520.0 }).max(ui.detail_end - (p.h - BOTTOM_H - 16.0)),
+        // Far enough to show the whole screenshot row above the hints, as
+        // the compact layout always did, without hiding its heading.
+        DetailFocus::Shots(_) => {
+            let (top, end) = ui.shots_span;
+            250.0f32.max(end - (p.h - BOTTOM_H - 16.0)).min((top - (TOP_H + 10.0)).max(0.0))
+        }
+        // The About heading at the top, or as far as shows the end when it
+        // all fits; past that Down scrolls a step at a time to the end.
+        DetailFocus::About => {
+            let end = (ui.detail_end - (p.h - BOTTOM_H - 16.0)).max(0.0);
+            let start = (ui.about_top - (TOP_H + 10.0)).max(0.0);
+            let base = if shots.is_empty() { 250.0f32 } else { 520.0 };
+            let first = if end <= start { end.max(base.min(start)) } else { start };
+            view.about_steps.set(((end - first) / ABOUT_STEP).ceil().max(0.0) as usize);
+            (first + view.about_step as f32 * ABOUT_STEP).min(end.max(first))
+        }
     };
     ui.detail_y = approach(ui.detail_y, scroll_target, 12.0, dt);
     let sy = -ui.detail_y;
@@ -594,16 +851,29 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if offers.is_empty() && app.store.job_for(&view.repo).is_none() && data.is_some() && installed.is_none() {
         p.text_mid(app.t(T::StoreNoPackage), MARGIN, ay + 28.0, 23.0, Weight::Regular, dim);
     }
-    if app.store.other_source(installed) {
-        let note = p.fit(app.t(T::StoreOtherSource), p.w - ax - MARGIN, 20.0, Weight::Regular);
-        p.text_mid(&note, ax + 6.0, ay + 28.0, 20.0, Weight::Regular, dim);
+    // A note beside the buttons, or under them, wrapped, when it does not fit there.
+    let note = if app.store.other_source(installed) {
+        Some(T::StoreOtherSource)
     } else if g.is_unlisted() {
-        let note = p.fit(app.t(T::StoreUnlistedNote), p.w - ax - MARGIN, 20.0, Weight::Regular);
-        p.text_mid(&note, ax + 6.0, ay + 28.0, 20.0, Weight::Regular, dim);
+        Some(T::StoreUnlistedNote)
+    } else {
+        None
+    };
+    let mut below = 0.0;
+    if let Some(note) = note.map(|key| app.t(key)) {
+        if p.measure(note, 20.0, Weight::Regular) <= p.w - ax - 6.0 - MARGIN {
+            p.text_mid(note, ax + 6.0, ay + 28.0, 20.0, Weight::Regular, dim);
+        } else {
+            let lines = p.wrap(note, p.w - MARGIN * 2.0, 20.0, Weight::Regular);
+            for (index, line) in lines.iter().enumerate() {
+                p.text_mid(line, MARGIN, ay + 78.0 + index as f32 * 27.0, 20.0, Weight::Regular, dim);
+            }
+            below = 8.0 + lines.len() as f32 * 27.0;
+        }
     }
 
     // Facts in a strip.
-    let fy = ay + 96.0;
+    let fy = ay + 96.0 + below;
     let size = data.and_then(|d| d.package_here()).and_then(|p| p.size).map(human_size);
     let rating = g.rating.average.filter(|_| g.rating.count > 0).map(|v| format!("★ {v:.1}  ({})", g.rating.count));
     let facts: Vec<(T, String)> = vec![
@@ -626,6 +896,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     // Screenshots, as the handheld shows them.
     let mut y = fy + 124.0;
+    ui.shots_span = (y - 16.0 + ui.detail_y, y + 30.0 + 216.0 + ui.detail_y);
     if !shots.is_empty() {
         p.text_mid(app.t(T::StoreScreenshots), MARGIN, y, 26.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { focus_color(p) } else { fg });
         let (sw, sh) = (288.0, 216.0);
@@ -657,13 +928,17 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         ui.shots_x = f32::NAN;
     }
 
-    // About and controls side by side.
+    // About and controls: side by side in the compact layout, the controls
+    // under the description in the comfortable one. Long lines wrap.
     let about_c = if view.focus == DetailFocus::About { focus_color(p) } else { fg };
-    let half = (p.w - MARGIN * 2.0 - 40.0) / 2.0;
+    let stacked = app.settings.layout == Layout::Comfort;
+    let full = p.w - MARGIN * 2.0;
+    let half = if stacked { full } else { (full - 40.0) / 2.0 };
     p.text_mid(app.t(T::StoreAbout), MARGIN, y, 26.0, Weight::Display, about_c);
+    ui.about_top = y - 16.0 + ui.detail_y;
     let description = g.description_for(lang).unwrap_or("");
     let mut ty = y + 38.0;
-    for line in p.wrap(description, half, 22.0, Weight::Regular).iter().take(8) {
+    for line in p.wrap(description, half, 22.0, Weight::Regular).iter() {
         p.text_mid(line, MARGIN, ty, 22.0, Weight::Regular, fg);
         ty += 31.0;
     }
@@ -679,13 +954,21 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             p.text_center(&label, tx + w / 2.0, ty + 9.0, 18.0, Weight::Regular, dim);
             tx += w + 8.0;
         }
+        ty += 26.0;
     }
+    let mut end = ty;
     if let Some(controls) = data.map(|d| &d.controls).filter(|c| !c.is_empty()) {
-        let cx = MARGIN + half + 40.0;
-        p.text_mid(app.t(T::StoreControls), cx, y, 26.0, Weight::Display, about_c);
+        let (cx, top) = if stacked { (MARGIN, ty + 30.0) } else { (MARGIN + half + 40.0, y) };
+        p.text_mid(app.t(T::StoreControls), cx, top, 26.0, Weight::Display, about_c);
         let hole = mix(pal.bg_bottom, pal.bg_top, 0.5);
-        for (i, control) in controls.iter().take(8).enumerate() {
-            let cy = y + 42.0 + i as f32 * 38.0;
+        let glyph_w = controls.iter().take(8).map(|c| {
+            let label = control_glyph(app, &c.button);
+            if label.chars().count() == 1 { 30.0 } else { icons::pill_width(p, &label, 28.0) }
+        }).fold(30.0, f32::max);
+        let action_x = cx + glyph_w + 18.0;
+        let action_w = cx + half - action_x;
+        let mut cy = top + 42.0;
+        for control in controls.iter().take(8) {
             let label = control_glyph(app, &control.button);
             if label.chars().count() == 1 {
                 icons::button_glyph(p, &label, cx + 15.0, cy, 15.0, alpha(pal.text, a), hole);
@@ -693,15 +976,17 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 let gw = icons::pill_width(p, &label, 28.0);
                 icons::pill_glyph(p, &label, cx + gw / 2.0, cy, 28.0, alpha(pal.text, a), hole);
             }
-            let action = p.fit(control.action_for(lang), half - 90.0, 22.0, Weight::Regular);
-            p.text_mid(&action, cx + 78.0, cy, 22.0, Weight::Regular, fg);
+            let lines = p.wrap(control.action_for(lang), action_w, 22.0, Weight::Regular);
+            for (index, line) in lines.iter().enumerate() {
+                p.text_mid(line, action_x, cy + index as f32 * 29.0, 22.0, Weight::Regular, fg);
+            }
+            cy += 38.0 + lines.len().saturating_sub(1) as f32 * 29.0;
         }
+        end = end.max(cy - 38.0 + 16.0);
     }
     if let Load::Failed(error) = &view.data {
         p.text_mid(&store_error(app.lang(), error), MARGIN, y + 38.0, 21.0, Weight::Regular, pal.danger);
     }
-    let controls = data.map_or(0, |d| d.controls.len().min(8));
-    let end = (if g.tags.is_empty() { ty } else { ty + 26.0 }).max(y + 42.0 + controls as f32 * 38.0);
     ui.detail_end = end + ui.detail_y;
     // The hint bar covers what scrolls under it.
     p.rect(0.0, p.h - BOTTOM_H, p.w, BOTTOM_H, 0.0, pal.bg_bottom);
@@ -812,7 +1097,7 @@ fn compact(n: u64) -> String {
     }
 }
 
-/// Search results as a grid of icons.
+/// Search results as a grid of icons, or of cards in the comfortable layout.
 pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.pal;
     let Some(search) = &app.store.search else { return };
@@ -840,35 +1125,54 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             return;
         }
     };
-    let size = 108.0;
-    let (column_w, row_h) = (168.0, 176.0);
-    let page = search.focus / GRID_PAGE_SIZE;
-    let first = page * GRID_PAGE_SIZE;
-    let pages = results.len().div_ceil(GRID_PAGE_SIZE);
-    let left = (p.w - column_w * GRID_COLUMNS as f32) / 2.0;
+    let layout = Grid::of(app);
+    let page_size = layout.layout.store_page_size();
+    let page = search.focus / page_size;
+    let first = page * page_size;
+    let pages = results.len().div_ceil(page_size);
     let pop = ui.tile_pop.update((50, search.focus), dt);
-    for (offset, g) in results.iter().enumerate().skip(first).take(GRID_PAGE_SIZE) {
-        let slot = offset - first;
-        let center = left + (slot % GRID_COLUMNS) as f32 * column_w + column_w / 2.0;
-        let top = 118.0 + (slot / GRID_COLUMNS) as f32 * row_h;
-        let x = center - size / 2.0;
-        let focused = offset == search.focus;
-        let shape = Tile { x, y: top, size };
-        if !tile(ui, p, app, g, &shape, true) {
-            badge(p, app, g, &shape);
+    match layout.layout {
+        Layout::Compact => {
+            let size = 108.0;
+            let (column_w, row_h) = (168.0, 176.0);
+            let left = (p.w - column_w * GRID_COLUMNS as f32) / 2.0;
+            for (offset, g) in results.iter().enumerate().skip(first).take(page_size) {
+                let slot = offset - first;
+                let center = left + (slot % GRID_COLUMNS) as f32 * column_w + column_w / 2.0;
+                let top = 118.0 + (slot / GRID_COLUMNS) as f32 * row_h;
+                let x = center - size / 2.0;
+                let focused = offset == search.focus;
+                let shape = Tile { x, y: top, size };
+                if !tile(ui, p, app, g, &shape, true) {
+                    badge(p, app, g, &shape);
+                }
+                if focused {
+                    shape.focus(p, pop);
+                    ui.card_rect = Some((x, top, size, size));
+                }
+                let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, 22.0, Weight::Regular);
+                p.text_center(&name, center, top + size + 25.0, 22.0, Weight::Regular, if focused { pal.text } else { pal.dim });
+            }
         }
-        if focused {
-            shape.focus(p, pop);
-            ui.card_rect = Some((x, top, size, size));
+        Layout::Comfort => {
+            let (w, step) = layout.card_w(p);
+            let left = (p.w - step * layout.columns as f32 + CARD_GAP) / 2.0;
+            for (offset, g) in results.iter().enumerate().skip(first).take(page_size) {
+                let slot = offset - first;
+                let x = left + (slot % layout.columns) as f32 * step;
+                let y = TOP_H + 14.0 + (slot / layout.columns) as f32 * layout.row;
+                comfort_card(ui, p, app, g, (x, y, w, CARD_H), offset == search.focus, pop, false);
+            }
+            if let Some(offer) = results.get(search.focus).and_then(|g| app.card_offer(g)) {
+                hints.push(("START", app.t(offer_verb(&offer))));
+            }
         }
-        let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, 22.0, Weight::Regular);
-        p.text_center(&name, center, top + size + 25.0, 22.0, Weight::Regular, if focused { pal.text } else { pal.dim });
     }
     if pages > 1 {
         p.text_center(&format!("{} / {pages}", page + 1), p.w / 2.0, p.h - BOTTOM_H - 18.0, 21.0, Weight::Regular, pal.dim);
         hints.push(("L/R", app.t(T::ChangePage)));
     }
-    hints.push(("A", app.t(T::Open)));
+    hints.push(("A", app.t(if layout.layout == Layout::Comfort { T::StoreDetails } else { T::Open })));
     chrome::hints(p, app, &hints);
 }
 

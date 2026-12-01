@@ -5,20 +5,18 @@ use crate::clock;
 use crate::i18n::{human_size, T};
 use crate::input::{Action, Input, TextEvent};
 use crate::keyboard::{self, Keyboard};
-use crate::settings::{Language, Power, Settings, Theme};
+use crate::settings::{Language, Layout, Power, Settings, Theme};
 use crate::sound::Sfx;
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork, AUTO_TIME_ZONE};
 use crate::zones::{Zone, ZONES};
 use gizlet_launcher::network::{self, Kind as LinkKind};
-use gizlet_launcher::ota;
+use gizlet_launcher::ota::{self, jobs};
 use gizlet_launcher::profiles::{self, Profile, Profiles};
 use gizlet_launcher::services::{self, Service};
 use gizlet_launcher::sites;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
 
 pub const TOAST_SECONDS: f32 = 2.8;
 /// How long Back is held to leave the button test.
@@ -72,17 +70,24 @@ impl HomeButton {
 }
 
 pub const GRID_COLUMNS: usize = 5;
+#[cfg(test)]
 pub const GRID_PAGE_SIZE: usize = GRID_COLUMNS * 3;
 
+#[cfg(test)]
 pub fn grid_step(index: usize, count: usize, action: Action) -> usize {
+    grid_step_by(index, count, action, GRID_COLUMNS, GRID_PAGE_SIZE)
+}
+
+/// Moves through a grid of `columns` across whose L and R go a `page` at a time.
+pub fn grid_step_by(index: usize, count: usize, action: Action, columns: usize, page: usize) -> usize {
     let last = count - 1;
     match action {
-        Action::Left if index % GRID_COLUMNS > 0 => index - 1,
-        Action::Right if index % GRID_COLUMNS + 1 < GRID_COLUMNS => (index + 1).min(last),
-        Action::Up if index >= GRID_COLUMNS => index - GRID_COLUMNS,
-        Action::Down if index / GRID_COLUMNS < last / GRID_COLUMNS => (index + GRID_COLUMNS).min(last),
-        Action::L => index.saturating_sub(GRID_PAGE_SIZE),
-        Action::R if index / GRID_PAGE_SIZE < last / GRID_PAGE_SIZE => (index + GRID_PAGE_SIZE).min(last),
+        Action::Left if !index.is_multiple_of(columns) => index - 1,
+        Action::Right if index % columns + 1 < columns => (index + 1).min(last),
+        Action::Up if index >= columns => index - columns,
+        Action::Down if index / columns < last / columns => (index + columns).min(last),
+        Action::L => index.saturating_sub(page),
+        Action::R if index / page < last / page => (index + page).min(last),
         _ => index,
     }
 }
@@ -151,6 +156,7 @@ pub enum ItemId {
     SshPassword,
     Brightness,
     Theme,
+    Layout,
     SleepAfter,
     SleepAfterCharging,
     Volume,
@@ -280,12 +286,13 @@ pub struct WifiUi {
     pub switching: Option<bool>,
 }
 
+#[derive(Default)]
 enum UpdateState {
+    #[default]
     Idle,
     Checking,
     Current,
     Available(ota::Offer),
-    Installing(ota::Progress),
     Failed(bool),
 }
 
@@ -293,18 +300,17 @@ enum UpdateEvent {
     Installed(ota::Installed),
     Source(String),
     Checked(Result<Option<ota::Offer>, String>),
-    Installing(ota::Progress),
-    Staged(Result<String, String>),
-    Cancelled(ota::Offer),
 }
 
+#[derive(Default)]
 struct Updates {
     installed: Option<ota::Installed>,
     work: Option<Receiver<UpdateEvent>>,
     state: UpdateState,
     source: Option<String>,
-    /// Set to stop the install's downloads.
-    cancel: Option<Arc<AtomicBool>>,
+    job: Option<jobs::Job>,
+    job_work: Option<Receiver<Result<Option<jobs::Job>, String>>>,
+    next_job_poll: f64,
 }
 
 impl Updates {
@@ -314,11 +320,11 @@ impl Updates {
         }
         let (send, work) = mpsc::channel();
         std::thread::spawn(move || { let _ = send.send(UpdateEvent::Installed(ota::installed())); });
-        Some(Self { installed: None, work: Some(work), state: UpdateState::Idle, source: None, cancel: None })
+        Some(Self { work: Some(work), ..Self::default() })
     }
 
     fn check(&mut self) {
-        if self.work.is_some() { return; }
+        if self.work.is_some() || self.installing() { return; }
         let Some(installed) = self.installed.clone() else { return };
         let (send, work) = mpsc::channel();
         self.state = UpdateState::Checking;
@@ -332,50 +338,112 @@ impl Updates {
     }
 
     fn active_source(&self) -> Option<&str> {
+        if self.installing() {
+            return self.job.as_ref().map(|job| job.host.as_str());
+        }
         match self.state {
-            UpdateState::Checking | UpdateState::Available(_) | UpdateState::Installing(_) => self.source.as_deref(),
+            UpdateState::Checking | UpdateState::Available(_) => self.source.as_deref(),
             _ => None,
         }
     }
 
     fn install(&mut self) {
-        if self.work.is_some() { return; }
+        if self.work.is_some() || self.installing() { return; }
         let UpdateState::Available(offer) = &self.state else { return };
-        let offer = offer.clone();
-        let (send, work) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.state = UpdateState::Installing(ota::Progress::Runtime(0));
-        self.work = Some(work);
-        self.cancel = Some(cancel.clone());
-        std::thread::spawn(move || {
-            let result = ota::install(&offer, &cancel, |phase| { let _ = send.send(UpdateEvent::Installing(phase)); });
-            let _ = send.send(match result {
-                Err(message) if message == ota::CANCELLED => UpdateEvent::Cancelled(offer),
-                result => UpdateEvent::Staged(result.map(|()| offer.tag)),
-            });
-        });
+        let Some(host) = &self.source else { return };
+        match jobs::start(offer, host) {
+            Ok(job) => { self.apply_job(Some(job)); }
+            Err(message) => {
+                eprintln!("Gizlet OTA: {message}");
+                self.state = UpdateState::Failed(true);
+            }
+        }
+        self.job_work = None;
+        self.next_job_poll = 0.0;
+    }
+
+    fn phase(&self) -> Option<(ota::Progress, bool)> {
+        match &self.job.as_ref()?.state {
+            jobs::State::Working { phase, cancelling } => Some((*phase, *cancelling)),
+            _ => None,
+        }
+    }
+
+    fn installing(&self) -> bool {
+        self.phase().is_some()
     }
 
     /// Whether the install is still downloading, so it can be cancelled.
     fn downloading(&self) -> bool {
-        matches!(self.state, UpdateState::Installing(ota::Progress::Runtime(_) | ota::Progress::Launcher(_)))
+        matches!(self.phase(), Some((ota::Progress::Runtime(_) | ota::Progress::Launcher(_), _)))
     }
 
-    fn cancel(&self) {
-        if let (true, Some(cancel)) = (self.downloading(), &self.cancel) {
-            cancel.store(true, Ordering::Release);
+    fn cancel(&mut self) -> bool {
+        if !self.downloading() { return false; }
+        self.job_work = None;
+        self.next_job_poll = 0.0;
+        match jobs::cancel() {
+            Ok(true) => {
+                if let Some(jobs::Job { state: jobs::State::Working { cancelling, .. }, .. }) = &mut self.job {
+                    *cancelling = true;
+                }
+                true
+            }
+            Ok(false) => false,
+            Err(message) => {
+                eprintln!("Gizlet OTA: {message}");
+                false
+            }
         }
     }
 
-    fn cancelling(&self) -> bool {
-        self.downloading() && self.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::Acquire))
+    fn apply_job(&mut self, job: Option<jobs::Job>) -> bool {
+        if self.job == job { return false; }
+        match job.as_ref().map(|job| &job.state) {
+            Some(jobs::State::Staged) => {
+                if let (Some(installed), Some(job)) = (&mut self.installed, &job) {
+                    installed.pending = Some(job.tag.clone());
+                }
+                self.state = UpdateState::Idle;
+            }
+            Some(jobs::State::Failed(_)) => self.state = UpdateState::Failed(true),
+            None if self.installing() => self.state = UpdateState::Failed(true),
+            _ => {}
+        }
+        self.job = job;
+        true
+    }
+
+    fn poll_job(&mut self, now: f64) -> bool {
+        if let Some(work) = &self.job_work {
+            match work.try_recv() {
+                Ok(result) => {
+                    self.job_work = None;
+                    if let Ok(job) = result {
+                        let changed = self.apply_job(job);
+                        if !self.installing() {
+                            self.next_job_poll = f64::INFINITY;
+                        }
+                        return changed;
+                    }
+                    return false;
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => self.job_work = None,
+            }
+        }
+        if self.installed.is_some() && now >= self.next_job_poll {
+            let (send, work) = mpsc::channel();
+            self.job_work = Some(work);
+            self.next_job_poll = now + 0.5;
+            std::thread::spawn(move || { let _ = send.send(jobs::snapshot()); });
+        }
+        false
     }
 
     fn has_spinner(&self) -> bool {
-        self.work.is_some()
-            && (self.installed.is_none()
-                || self.cancelling()
-                || matches!(self.state, UpdateState::Checking | UpdateState::Installing(ota::Progress::Verify)))
+        (self.work.is_some() && (self.installed.is_none() || matches!(self.state, UpdateState::Checking)))
+            || matches!(self.phase(), Some((ota::Progress::Verify, _) | (_, true)))
     }
 
     fn poll(&mut self) -> bool {
@@ -384,9 +452,8 @@ impl Updates {
             Ok(event) => event,
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.state = UpdateState::Failed(matches!(self.state, UpdateState::Installing(_)));
+                self.state = UpdateState::Failed(false);
                 self.work = None;
-                self.cancel = None;
                 return true;
             }
         };
@@ -401,24 +468,12 @@ impl Updates {
             }
             UpdateEvent::Checked(Ok(Some(offer))) => UpdateState::Available(offer),
             UpdateEvent::Checked(Ok(None)) => UpdateState::Current,
-            UpdateEvent::Installing(phase) => {
-                self.state = UpdateState::Installing(phase);
-                return true;
-            }
-            UpdateEvent::Staged(Ok(tag)) => {
-                if let Some(installed) = &mut self.installed {
-                    installed.pending = Some(tag);
-                }
-                UpdateState::Idle
-            }
-            UpdateEvent::Cancelled(offer) => UpdateState::Available(offer),
-            UpdateEvent::Checked(Err(message)) | UpdateEvent::Staged(Err(message)) => {
+            UpdateEvent::Checked(Err(message)) => {
                 eprintln!("Gizlet OTA: {message}");
-                UpdateState::Failed(matches!(self.state, UpdateState::Installing(_)))
+                UpdateState::Failed(false)
             }
         };
         self.work = None;
-        self.cancel = None;
         true
     }
 }
@@ -698,8 +753,8 @@ impl App {
         self.updates = Updates::new();
     }
 
-    pub fn installing_update(&self) -> bool {
-        self.updates.as_ref().is_some_and(|updates| matches!(updates.state, UpdateState::Installing(_)))
+    fn installing_update(&self) -> bool {
+        self.updates.as_ref().is_some_and(Updates::installing)
     }
 
     pub fn switching_profile(&self) -> bool {
@@ -707,7 +762,7 @@ impl App {
     }
 
     pub fn can_leave(&self) -> bool {
-        !self.installing_update() && !self.switching_profile() && !self.store.holds_launcher()
+        !self.switching_profile() && !self.store.holds_launcher()
     }
 
     pub fn t(&self, t: T) -> &'static str {
@@ -894,10 +949,6 @@ impl App {
     /// its start script runs the app, then the launcher again; on a computer
     /// the app opens beside it.
     fn launch(&mut self, id: &str) {
-        if self.installing_update() {
-            self.toast(self.t(T::OtaWait));
-            return;
-        }
         let Some(app) = self.apps.iter().find(|app| app.id() == id) else { return };
         let name = app.manifest.name_for(self.lang_code()).to_string();
         let result = if cfg!(feature = "gizlet-os") {
@@ -917,10 +968,6 @@ impl App {
 
     /// Hands the screen to a service's settings program, as to an app: `gizlet run ID` runs it.
     fn open_service_settings(&mut self, id: &str) {
-        if self.installing_update() {
-            self.toast(self.t(T::OtaWait));
-            return;
-        }
         let Some(service) = self.installed_services().iter().find(|s| s.id() == id) else { return };
         let name = service.package.manifest.name_for(self.lang_code()).to_string();
         let result = if self.services.simulated {
@@ -962,9 +1009,10 @@ impl App {
         }
         self.toasts.retain(|t| t.age < TOAST_SECONDS);
         let events = self.system.poll();
-        if self.updates.as_ref().is_some_and(|updates| updates.work.is_some()) {
+        if self.updates.is_some() {
             let focused = if self.focused_category() == Category::System { self.focused_item() } else { None };
-            if self.updates.as_mut().is_some_and(Updates::poll) {
+            let now = self.time;
+            if self.updates.as_mut().is_some_and(|updates| updates.poll() | updates.poll_job(now)) {
                 self.revision += 1;
                 self.refocus(focused);
             }
@@ -973,11 +1021,13 @@ impl App {
         self.update_store();
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
             self.power_after_update = None;
-            // The Store may have started work while the download stopped.
-            if self.store.busy() {
-                self.toast(self.t(T::StoreWait));
-            } else {
-                self.system.send(Request::Power(action));
+            if self.updates.as_ref().and_then(|updates| updates.job.as_ref()).is_some_and(|job| job.state == jobs::State::Cancelled) {
+                // The Store may have started work while the download stopped.
+                if self.store.busy() {
+                    self.toast(self.t(T::StoreWait));
+                } else {
+                    self.system.send(Request::Power(action));
+                }
             }
         }
         self.update_profiles();
@@ -1048,7 +1098,7 @@ impl App {
     fn refresh_update_mirror(&mut self) {
         let Some(snapshot) = &self.snapshot else { return };
         let Some(updates) = &mut self.updates else { return };
-        if self.source_work.is_some() || updates.work.is_some() {
+        if self.source_work.is_some() || updates.work.is_some() || updates.installing() {
             return;
         }
         updates.state = UpdateState::Idle;
@@ -1384,7 +1434,7 @@ impl App {
                 buttons.push((self.t(label).into(), DialogAction::Power(*a)));
             }
         }
-        if self.can_quit && !downloading {
+        if self.can_quit {
             buttons.push((self.t(T::QuitLauncher).into(), DialogAction::Quit));
         }
         let title = self.t(if downloading { T::OtaPowerCancels } else { T::PowerTitle });
@@ -1393,11 +1443,10 @@ impl App {
 
     /// Cancels the update's download, then restarts or powers off.
     fn power_after_download(&mut self, action: PowerAction) {
-        let Some(updates) = self.updates.as_ref().filter(|updates| updates.downloading()) else {
+        if !self.updates.as_mut().is_some_and(Updates::cancel) {
             self.toast(self.t(T::OtaWait));
             return;
-        };
-        updates.cancel();
+        }
         self.power_after_update = Some(action);
         self.toast(self.t(T::OtaCancelling));
     }
@@ -1477,7 +1526,8 @@ impl App {
                     return;
                 }
                 Action::Left | Action::Right | Action::Up | Action::Down | Action::L | Action::R if count > 0 => {
-                    self.grid_tile = grid_step(self.grid_tile, count, action);
+                    let layout = self.settings.layout;
+                    self.grid_tile = grid_step_by(self.grid_tile, count, action, layout.grid_columns(), layout.grid_page_size());
                 }
                 Action::X | Action::A => {
                     if let Some(package) = self.grid_package() {
@@ -1588,7 +1638,15 @@ impl App {
                 }
                 Action::Y => return self.store_search_keyboard(),
                 Action::X => return self.store_link_dialog(keyboard::StoreLink::Github),
-                Action::Up | Action::Down | Action::Left | Action::Right | Action::L | Action::R => self.store.move_home(action),
+                Action::Up | Action::Down | Action::Left | Action::Right | Action::L | Action::R => {
+                    self.store.move_home(action, self.settings.layout.store_columns())
+                }
+                Action::Start if self.settings.layout == Layout::Comfort => {
+                    if let Some(card) = self.store.focused().cloned() {
+                        self.store_card_offer(card);
+                    }
+                    return;
+                }
                 Action::A if self.store.update_all_focused() => {
                     match self.store.upgrade_all(self.lang_code()) {
                         Ok(1) => self.toast(self.t(T::StoreUpdateQueued)),
@@ -1664,6 +1722,7 @@ impl App {
 
     /// Does what the open Store page offers.
     fn store_offer(&mut self, offer: Offer) {
+        // A download can be cancelled before, or without, the page's details.
         if let Offer::CancelDownload(id) = &offer {
             let result = self.store.cancel(id);
             self.store_job_result(result);
@@ -1671,7 +1730,30 @@ impl App {
         }
         let Some(detail) = &self.store.detail else { return };
         let Some(summary) = detail.summary() else { return };
-        let (repo, id) = (detail.repo.clone(), summary.id.clone());
+        let (repo, summary) = (detail.repo.clone(), summary.clone());
+        self.store_offer_for(&repo, &summary, offer);
+    }
+
+    /// What a card in a list or the search results offers for its gizlet.
+    pub fn card_offer(&self, card: &gizlet_launcher::store::Summary) -> Option<Offer> {
+        self.store.primary_offer(card, self.installed_kind(&card.id))
+    }
+
+    /// Does the main thing a list offers for a card, as its page would.
+    fn store_card_offer(&mut self, card: gizlet_launcher::store::Summary) {
+        if let Some(offer) = self.card_offer(&card) {
+            self.store_offer_for(&card.repo, &card, offer);
+        }
+    }
+
+    /// Does `offer` for the gizlet `summary` from the repository `repo`.
+    fn store_offer_for(&mut self, repo: &str, summary: &gizlet_launcher::store::Summary, offer: Offer) {
+        if let Offer::CancelDownload(id) = &offer {
+            let result = self.store.cancel(id);
+            self.store_job_result(result);
+            return;
+        }
+        let (repo, id) = (repo.to_string(), summary.id.clone());
         let name = summary.name_for(self.lang_code()).to_string();
         let service = self.installed_kind(&id).map_or(summary.is_service(), |kind| kind == apps::Kind::Service);
         let l = self.lang();
@@ -1709,7 +1791,9 @@ impl App {
 
     fn store_search_input(&mut self, input: &Input) {
         let count = self.store.search.as_ref().and_then(|s| s.results.as_ref()).and_then(storefront::Load::ready).map_or(0, Vec::len);
+        let layout = self.settings.layout;
         for &action in &input.pressed {
+            let focused = || self.store.search.as_ref().and_then(|s| s.results.as_ref()?.ready()?.get(s.focus).cloned());
             match action {
                 Action::B => {
                     self.pages.pop();
@@ -1719,12 +1803,17 @@ impl App {
                 Action::X => return self.store_link_dialog(keyboard::StoreLink::Github),
                 Action::Left | Action::Right | Action::Up | Action::Down | Action::L | Action::R if count > 0 => {
                     if let Some(search) = self.store.search.as_mut() {
-                        search.focus = grid_step(search.focus, count, action);
+                        search.focus = grid_step_by(search.focus, count, action, layout.store_columns(), layout.store_page_size());
                     }
                 }
+                Action::Start if layout == Layout::Comfort => {
+                    if let Some(card) = focused() {
+                        self.store_card_offer(card);
+                    }
+                    return;
+                }
                 Action::A => {
-                    let card = self.store.search.as_ref().and_then(|s| s.results.as_ref()?.ready()?.get(s.focus).cloned());
-                    if let Some(card) = card {
+                    if let Some(card) = focused() {
                         return self.open_store_card(card);
                     }
                 }
@@ -1819,6 +1908,10 @@ impl App {
                         Some((id, ItemValue::Slider(v))) => self.slide(id, *v + step * 0.05),
                         Some((ItemId::Theme, _)) => {
                             self.toggle_theme();
+                            self.ui_sound(Sfx::Move);
+                        }
+                        Some((ItemId::Layout, _)) => {
+                            self.toggle_layout();
                             self.ui_sound(Sfx::Move);
                         }
                         Some((ItemId::SleepAfter, _)) => {
@@ -1946,6 +2039,25 @@ impl App {
         self.save();
     }
 
+    /// Switches the Launcher between its compact and comfortable layouts, at
+    /// once and for the next start.
+    fn toggle_layout(&mut self) {
+        self.settings.layout = match self.settings.layout {
+            Layout::Compact => Layout::Comfort,
+            Layout::Comfort => Layout::Compact,
+        };
+        self.save();
+    }
+
+    /// The layout choice in Settings → Display.
+    fn layout_item(&self) -> Item {
+        let layout = match self.settings.layout {
+            Layout::Compact => T::LayoutCompact,
+            Layout::Comfort => T::LayoutComfort,
+        };
+        Item::new(ItemId::Layout, self.t(T::LayoutLabel), ItemValue::Choice(self.t(layout).into()))
+    }
+
     fn activate(&mut self, item: &Item) {
         if !matches!(item.id, ItemId::Brightness | ItemId::Volume | ItemId::None) {
             self.ui_sound(Sfx::Confirm);
@@ -2018,7 +2130,7 @@ impl App {
                 });
             }
             ItemId::CancelUpdate => {
-                if let Some(updates) = &self.updates { updates.cancel(); }
+                if let Some(updates) = &mut self.updates { updates.cancel(); }
             }
             ItemId::RestartUpdate => {
                 self.dialog = Some(Dialog {
@@ -2038,6 +2150,7 @@ impl App {
             ItemId::WifiDisconnect => self.system.send(Request::WifiDisconnect),
             ItemId::WifiNetwork(ssid) => self.choose_network(ssid),
             ItemId::Theme => self.toggle_theme(),
+            ItemId::Layout => self.toggle_layout(),
             ItemId::SleepAfter => self.cycle_sleep_after(false, 1),
             ItemId::SleepAfterCharging => self.cycle_sleep_after(true, 1),
             ItemId::BatteryPercent => {
@@ -2412,6 +2525,7 @@ impl App {
                     Theme::Light => t(T::ThemeLight),
                 };
                 items.push(Item::new(ItemId::Theme, t(T::ThemeLabel), ItemValue::Choice(theme)));
+                items.push(self.layout_item());
             }
             Category::Sound => {
                 match &snap.volume {
@@ -2657,9 +2771,29 @@ impl App {
         items.push(Item::info(t(T::OtaLauncher), launcher_tag.as_deref().unwrap_or(unknown)));
         let mirror = updates.active_source().unwrap_or_else(|| self.automatic_mirror());
         items.push(Item::new(ItemId::None, t(T::OtaMirror), ItemValue::WideInfo(mirror.into())));
+        if let Some((phase, cancelling)) = updates.phase() {
+            match phase {
+                _ if cancelling => items.push(Item::new(ItemId::None, t(T::OtaCancelling), ItemValue::Busy)),
+                ota::Progress::Verify => items.push(Item::new(ItemId::None, t(T::OtaVerifying), ItemValue::Busy)),
+                ota::Progress::Runtime(percent) | ota::Progress::Launcher(percent) => {
+                    let label = if matches!(phase, ota::Progress::Runtime(_)) {
+                        T::OtaPreparingRuntime
+                    } else {
+                        T::OtaDownloadingLauncher
+                    };
+                    items.push(Item::new(ItemId::None, t(label), ItemValue::Bar {
+                        value: format!("{percent}%"),
+                        fraction: f32::from(percent) / 100.0,
+                        warn: false,
+                    }));
+                    items.push(Item::new(ItemId::CancelUpdate, t(T::OtaCancel), ItemValue::Button));
+                }
+            }
+            return;
+        }
         if let Some(tag) = &installed.pending {
-            items.push(Item::notice(T::OtaStaged.fmt(lang, &[tag]), t(T::OtaRestart)));
-            items.push(Item::new(ItemId::RestartUpdate, t(T::Reboot), ItemValue::Button));
+            items.push(Item::notice(T::OtaStaged.fmt(lang, &[tag]), ""));
+            items.push(Item::new(ItemId::RestartUpdate, t(T::OtaRestart), ItemValue::Button));
             return;
         }
         if updates.work.is_none() {
@@ -2689,31 +2823,6 @@ impl App {
                 let size = human_size(offer.bytes());
                 items.push(Item::notice(T::OtaAvailable.fmt(lang, &[&offer.tag]), format!("{} · {}", t(component), size)));
                 items.push(Item::new(ItemId::InstallUpdate, t(T::OtaDownload), ItemValue::Button));
-            }
-            UpdateState::Installing(phase) => {
-                match phase {
-                    ota::Progress::Runtime(percent) | ota::Progress::Launcher(percent) => {
-                        if updates.cancelling() {
-                            items.push(Item::new(ItemId::None, t(T::OtaCancelling), ItemValue::Busy));
-                            return;
-                        }
-                        let label = if matches!(phase, ota::Progress::Runtime(_)) {
-                            T::OtaPreparingRuntime
-                        } else {
-                            T::OtaDownloadingLauncher
-                        };
-                        items.push(Item::new(ItemId::None, t(label), ItemValue::Bar {
-                            value: format!("{percent}%"),
-                            fraction: f32::from(*percent) / 100.0,
-                            warn: false,
-                        }));
-                        items.push(Item::new(ItemId::CancelUpdate, t(T::OtaCancel), ItemValue::Button));
-                    }
-                    ota::Progress::Verify => {
-                        items.push(Item::new(ItemId::None, t(T::OtaVerifying), ItemValue::Busy));
-                    }
-                }
-                return;
             }
             UpdateState::Failed(install) => items.push(Item::notice(
                 t(if *install { T::OtaInstallFailed } else { T::OtaCheckFailed }),
@@ -2831,6 +2940,52 @@ mod tests {
         assert_eq!(grid_step(16, 17, Action::L), 1);
     }
 
+    #[test]
+    fn layouts_move_through_their_own_columns() {
+        assert_eq!(Layout::Compact.grid_columns(), GRID_COLUMNS);
+        assert_eq!(Layout::Compact.grid_page_size(), GRID_PAGE_SIZE);
+        assert_eq!(Layout::Compact.store_columns(), GRID_COLUMNS);
+        assert_eq!(Layout::Compact.store_page_size(), GRID_PAGE_SIZE);
+        let (columns, page) = (Layout::Comfort.grid_columns(), Layout::Comfort.grid_page_size());
+        assert_eq!(grid_step_by(3, 11, Action::Right, columns, page), 3, "the fourth tile ends its row");
+        assert_eq!(grid_step_by(3, 11, Action::Down, columns, page), 7);
+        assert_eq!(grid_step_by(7, 11, Action::Down, columns, page), 10, "Down to a shorter last row stops at its end");
+        assert_eq!(grid_step_by(1, 11, Action::R, columns, page), 9);
+        assert_eq!(grid_step_by(9, 11, Action::L, columns, page), 1);
+        let (columns, page) = (Layout::Comfort.store_columns(), Layout::Comfort.store_page_size());
+        assert_eq!(grid_step_by(0, 7, Action::Right, columns, page), 0, "a Store row holds one card");
+        assert_eq!(grid_step_by(0, 7, Action::Down, columns, page), 1);
+        assert_eq!(grid_step_by(1, 7, Action::R, columns, page), 4);
+    }
+
+    #[test]
+    fn the_layout_changes_from_settings_at_once_and_after_a_restart() {
+        let prefix = test_prefix("layout");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app.settings.layout, Layout::Compact, "compact by default");
+        assert!(!app.settings_items(Category::Store).iter().any(|item| item.id == ItemId::Layout), "not a Store setting");
+        assert_eq!(app.layout_item().value, ItemValue::Choice(app.t(T::LayoutCompact).into()));
+
+        app.activate(&app.layout_item());
+        assert_eq!(app.settings.layout, Layout::Comfort);
+        assert_eq!(app.layout_item().value, ItemValue::Choice(app.t(T::LayoutComfort).into()));
+        assert_eq!(App::with_prefix(prefix.clone(), None).settings.layout, Layout::Comfort, "kept across a restart");
+
+        app.activate(&app.layout_item());
+        assert_eq!(App::with_prefix(prefix.clone(), None).settings.layout, Layout::Compact);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn a_store_card_offers_install_for_what_is_not_installed() {
+        let prefix = test_prefix("store-card-offer");
+        let app = App::with_prefix(prefix.clone(), None);
+        let card: gizlet_launcher::store::Summary =
+            serde_json::from_value(serde_json::json!({ "repo": "owner/rocket", "id": "dev.example.rocket", "name": "Rocket" })).unwrap();
+        assert_eq!(app.card_offer(&card), Some(Offer::Install));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
     /// A data root of its own, so a test never touches the user's launcher folder.
     fn test_prefix(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("gizlet-app-{name}-{}", std::process::id()));
@@ -2891,7 +3046,7 @@ mod tests {
         let prefix = test_prefix("ota-spinner");
         let mut app = App::with_prefix(prefix.clone(), None);
         let (send, work) = mpsc::channel();
-        app.updates = Some(Updates { installed: None, work: Some(work), state: UpdateState::Idle, source: None, cancel: None });
+        app.updates = Some(Updates { work: Some(work), ..Updates::default() });
         assert!(!app.animating());
 
         app.push(Page::Settings);
@@ -2903,13 +3058,15 @@ mod tests {
         updates.installed = Some(installed());
         updates.state = UpdateState::Checking;
         assert!(app.animating());
-        app.updates.as_mut().unwrap().state = UpdateState::Installing(ota::Progress::Runtime(50));
+        send.send(UpdateEvent::Checked(Ok(None))).unwrap();
+        let updates = app.updates.as_mut().unwrap();
+        assert!(updates.poll());
+        updates.apply_job(Some(ota_job(jobs::State::Working { phase: ota::Progress::Runtime(50), cancelling: false })));
         assert!(!app.animating());
-        app.updates.as_mut().unwrap().state = UpdateState::Installing(ota::Progress::Verify);
+        app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Working { phase: ota::Progress::Verify, cancelling: false })));
         assert!(app.animating());
 
-        send.send(UpdateEvent::Staged(Ok("v1.2.4".into()))).unwrap();
-        assert!(app.updates.as_mut().unwrap().poll());
+        assert!(app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Staged))));
         assert!(!app.animating());
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -2952,7 +3109,7 @@ mod tests {
         assert_eq!(version_rows(&app), vec![Item::info(app.t(T::Version), "v1.2.3")]);
 
         let (_send, work) = mpsc::channel();
-        app.updates = Some(Updates { installed: None, work: Some(work), state: UpdateState::Idle, source: None, cancel: None });
+        app.updates = Some(Updates { work: Some(work), ..Updates::default() });
         assert!(version_rows(&app).is_empty());
         app.updates.as_mut().unwrap().installed = Some(installed());
         assert_eq!(version_rows(&app), vec![Item::info(app.t(T::OtaLauncher), "v1.2.3")]);
@@ -3018,27 +3175,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(prefix);
     }
 
-    fn downloading_update(app: &mut App, phase: ota::Progress) -> (mpsc::Sender<UpdateEvent>, Arc<AtomicBool>) {
-        let (send, work) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
+    fn ota_job(state: jobs::State) -> jobs::Job {
+        jobs::Job { tag: "v1.2.4".into(), host: "gizlet.cc".into(), state }
+    }
+
+    fn downloading_update(app: &mut App, phase: ota::Progress) {
         app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
         app.updates = Some(Updates {
             installed: Some(installed()),
-            work: Some(work),
-            state: UpdateState::Installing(phase),
-            source: None,
-            cancel: Some(cancel.clone()),
+            job: Some(ota_job(jobs::State::Working { phase, cancelling: false })),
+            next_job_poll: f64::INFINITY,
+            ..Updates::default()
         });
-        (send, cancel)
     }
 
     #[test]
     fn settings_show_the_ota_download_source_and_store_override_independently() {
         let prefix = test_prefix("settings-sources");
         let mut app = App::with_prefix(prefix.clone(), None);
-        let (send, _) = downloading_update(&mut app, ota::Progress::Runtime(10));
-        send.send(UpdateEvent::Source("gizlet.cc".into())).unwrap();
-        assert!(app.updates.as_mut().unwrap().poll());
+        downloading_update(&mut app, ota::Progress::Runtime(10));
         app.set_store_mirror("custom.example");
 
         assert!(app.settings_items(Category::System).contains(&Item::new(
@@ -3058,10 +3213,7 @@ mod tests {
         app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
         app.updates = Some(Updates {
             installed: Some(installed()),
-            work: None,
-            state: UpdateState::Idle,
-            source: None,
-            cancel: None,
+            ..Updates::default()
         });
         let refresh = Item::new(ItemId::RefreshMirror, app.t(T::OtaMirrorRefresh), ItemValue::Button);
         let check = Item::new(ItemId::CheckUpdate, app.t(T::OtaCheck), ItemValue::Button);
@@ -3085,24 +3237,23 @@ mod tests {
     }
 
     #[test]
-    fn ota_download_can_be_cancelled_from_settings() {
+    fn ota_settings_show_background_download_and_cancellation() {
         let prefix = test_prefix("ota-cancel");
         let mut app = App::with_prefix(prefix.clone(), None);
-        let (send, cancel) = downloading_update(&mut app, ota::Progress::Launcher(30));
+        downloading_update(&mut app, ota::Progress::Launcher(30));
         let cancel_button = Item::new(ItemId::CancelUpdate, app.t(T::OtaCancel), ItemValue::Button);
         assert!(app.settings_items(Category::System).contains(&cancel_button));
 
-        app.updates.as_ref().unwrap().cancel();
-        assert!(cancel.load(Ordering::Acquire));
+        app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Working {
+            phase: ota::Progress::Launcher(30), cancelling: true,
+        })));
         let items = app.settings_items(Category::System);
         assert!(!items.contains(&cancel_button));
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::OtaCancelling), ItemValue::Busy)));
         assert!(app.updates.as_ref().unwrap().has_spinner());
 
-        send.send(UpdateEvent::Staged(Err(ota::CANCELLED.into()))).unwrap();
-        assert!(app.updates.as_mut().unwrap().poll());
+        assert!(app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Cancelled))));
         assert!(!app.installing_update());
-        assert!(app.updates.as_ref().unwrap().cancel.is_none());
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -3110,10 +3261,9 @@ mod tests {
     fn ota_verification_cannot_be_cancelled() {
         let prefix = test_prefix("ota-verify");
         let mut app = App::with_prefix(prefix.clone(), None);
-        let (_send, cancel) = downloading_update(&mut app, ota::Progress::Verify);
+        downloading_update(&mut app, ota::Progress::Verify);
         assert!(!app.settings_items(Category::System).iter().any(|item| item.id == ItemId::CancelUpdate));
-        app.updates.as_ref().unwrap().cancel();
-        assert!(!cancel.load(Ordering::Acquire));
+        assert!(!app.updates.as_mut().unwrap().cancel());
         app.power_dialog();
         assert!(app.dialog.is_none());
         assert_eq!(app.toasts.last().map(|toast| toast.text.as_str()), Some(app.t(T::OtaWait)));
@@ -3121,23 +3271,51 @@ mod tests {
     }
 
     #[test]
-    fn power_off_during_ota_download_cancels_it_first() {
+    fn ota_download_allows_leaving_and_staging_offers_a_manual_restart() {
+        let prefix = test_prefix("ota-background");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, requests) = System::for_test();
+        app.system = system;
+        downloading_update(&mut app, ota::Progress::Runtime(40));
+        assert!(app.can_leave());
+        assert!(!app.settings_items(Category::System).iter().any(|item| item.id == ItemId::RestartUpdate));
+        app.power_dialog();
+        assert!(app.dialog.as_ref().unwrap().buttons.iter().any(|button| button.1 == DialogAction::Quit));
+        app.dialog = None;
+        let (send, work) = mpsc::channel();
+        app.updates.as_mut().unwrap().job_work = Some(work);
+        send.send(Ok(Some(ota_job(jobs::State::Staged)))).unwrap();
+        assert!(app.update(&Input::default(), 0.01));
+        let items = app.settings_items(Category::System);
+        let restart = Item::new(ItemId::RestartUpdate, app.t(T::OtaRestart), ItemValue::Button);
+        assert!(items.contains(&restart));
+        assert!(requests.try_recv().is_err(), "staging must not restart the device");
+        app.activate(&restart);
+        assert!(requests.try_recv().is_err(), "the confirmation must not restart the device");
+        app.dialog.as_mut().unwrap().focus = 1;
+        assert!(app.update(&Input { pressed: vec![Action::A], ..Input::default() }, 0.01));
+        assert!(matches!(requests.try_recv(), Ok(Request::Power(PowerAction::Reboot))));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn power_off_after_ota_cancellation_does_not_interrupt_the_store() {
         let prefix = test_prefix("ota-power-off");
         let mut app = App::with_prefix(prefix.clone(), None);
-        let (send, cancel) = downloading_update(&mut app, ota::Progress::Runtime(40));
+        downloading_update(&mut app, ota::Progress::Runtime(40));
         app.snapshot.as_mut().unwrap().power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
         app.power_dialog();
         let title = app.t(T::OtaPowerCancels);
-        let dialog = app.dialog.as_mut().expect("the power dialog opens during a download");
+        let dialog = app.dialog.as_ref().expect("the power dialog opens during a download");
         assert_eq!(dialog.title, title);
-        assert!(!dialog.buttons.iter().any(|button| button.1 == DialogAction::Quit));
         let actions: Vec<_> = dialog.buttons.iter().map(|button| button.1.clone()).collect();
-        assert_eq!(actions, [DialogAction::Power(PowerAction::Reboot), DialogAction::Power(PowerAction::PowerOff)]);
-        dialog.buttons = vec![(String::new(), DialogAction::Power(PowerAction::PowerOff))];
-        dialog.focus = 0;
+        assert_eq!(actions, [DialogAction::Power(PowerAction::Reboot), DialogAction::Power(PowerAction::PowerOff), DialogAction::Quit]);
 
-        assert!(app.update(&Input { pressed: vec![Action::A], ..Input::default() }, 0.01));
-        assert!(cancel.load(Ordering::Acquire));
+        app.dialog = None;
+        app.power_after_update = Some(PowerAction::PowerOff);
+        app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Working {
+            phase: ota::Progress::Runtime(40), cancelling: true,
+        })));
         assert_eq!(app.power_after_update, Some(PowerAction::PowerOff));
         assert!(app.update(&Input::default(), 0.01));
         assert_eq!(app.power_after_update, Some(PowerAction::PowerOff), "waits for the download to stop");
@@ -3149,7 +3327,7 @@ mod tests {
         lock.lock().unwrap();
         assert_eq!(app.store.remove("", "dev.example.missing", "Missing").unwrap(), 1);
         assert!(app.store.busy());
-        send.send(UpdateEvent::Staged(Err(ota::CANCELLED.into()))).unwrap();
+        app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Cancelled)));
         assert!(app.update(&Input::default(), 0.01));
         assert!(!app.installing_update());
         assert_eq!(app.power_after_update, None);

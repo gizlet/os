@@ -1181,6 +1181,51 @@ def start_ota_fixture(console, pack_release, ota_fixture, tag):
     assert b"\r\nota-https-ready\r\n" in output, output.decode(errors="replace")
 
 
+def stage_ota_in_background(console):
+    send(console, b"""import { createConnection } from "node:net";
+const client = createConnection("/run/gizlet-ota-jobs.sock", () => client.end(process.argv[2]));
+client.setEncoding("utf8");
+let response = "";
+client.on("data", chunk => response += chunk);
+client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
+""", "/data/ota-fixture/v2.0.0/ota/jobs.js")
+    console.command("systemd-run --quiet --unit=gizlet-ota-jobs --service-type=exec "
+                    "--socket-property=ListenStream=/run/gizlet-ota-jobs.sock "
+                    "--socket-property=SocketMode=0600 --socket-property=RemoveOnStop=yes "
+                    '--setenv="PATH=$PATH" --setenv="CURL_CA_BUNDLE=$CURL_CA_BUNDLE" '
+                    "/usr/bin/gizlet ota-worker")
+    start = """bun jobs.js '{"Start":{"tag":"v2.0.0","host":"mirror.test"}}'"""
+    snapshot = """bun jobs.js '"Snapshot"'"""
+    cancel = """bun jobs.js '"Cancel"'"""
+    expect_lines(console, f"echo signature > fault; {start} | grep -q '\"Ok\"' && "
+                 f"for i in $(seq 100); do {snapshot} > job.json; "
+                 "if grep -q 'Release signature verification failed' job.json; then echo worker-refused; break; fi; "
+                 "sleep .2; done; test ! -L /data/device/ota/pending && echo no-pending",
+                 b"worker-refused", b"no-pending")
+    expect_lines(console, f"echo hold > fault; {start} | grep -q '\"Ok\"' && echo worker-started; "
+                 f"for i in $(seq 100); do {snapshot} > job.json; "
+                 "if grep -q '\"Runtime\"' job.json && compgen -G '/data/device/ota/.stage.*/image.sqfs' >/dev/null; "
+                 "then echo worker-downloading; break; fi; sleep .2; done; "
+                 f"{cancel}; for i in $(seq 100); do {snapshot} > job.json; "
+                 "if grep -q '\"Cancelled\"' job.json; then echo worker-cancelled; break; fi; sleep .2; done; "
+                 "test ! -L /data/device/ota/pending && echo no-pending",
+                 b"worker-started", b"worker-downloading", b"true", b"worker-cancelled", b"no-pending")
+    console.enter(f"{start} | grep -q '\"Ok\"' && echo worker-started; "
+                  f"for i in $(seq 100); do {snapshot} > job.json; "
+                  "if grep -q '\"Runtime\"' job.json && compgen -G '/data/device/ota/.stage.*/image.sqfs' >/dev/null; "
+                  "then echo worker-downloading; break; fi; sleep .2; done; "
+                  "gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR; "
+                  f"{snapshot} > job.json; grep -q '\"Working\"' job.json && echo still-downloading; "
+                  ": > fault; "
+                  f"for i in $(seq {OTA_INSTALL_SECONDS * 2}); do {snapshot} > job.json; "
+                  "if grep -q '\"Staged\"' job.json; then echo worker-staged; break; fi; "
+                  "if grep -q '\"Failed\"' job.json; then cat job.json; break; fi; sleep .5; done")
+    output = console.expect(PROMPT, timeout=OTA_INSTALL_SECONDS + 30)
+    for marker in (b"worker-started", b"worker-downloading", b"/data/device/runtime/1/share/alsa",
+                   b"still-downloading", b"worker-staged"):
+        assert b"\r\n" + marker + b"\r\n" in output, output.decode(errors="replace")
+
+
 def stage_ota_updates(console, pack_release, ota_fixture):
     start_ota_fixture(console, pack_release, ota_fixture, "v2.0.0")
     for fault, message, action in (
@@ -1193,10 +1238,7 @@ def stage_ota_updates(console, pack_release, ota_fixture):
         console.expect(message)
         console.expect(b"\r\nota-refused\r\n")
         console.expect(PROMPT)
-    console.enter(": > fault; gizlet system ota check && gizlet system ota install v2.0.0")
-    console.expect(b"Available: v2.0.0 (Runtime: true, Launcher: true")
-    console.expect(b"Restart to finish installing v2.0.0", timeout=OTA_INSTALL_SECONDS)
-    console.expect(PROMPT)
+    stage_ota_in_background(console)
     console.enter("gizlet system ota status")
     console.expect(b"\r\nLauncher: factory\r\n")
     console.expect(b"\r\nPending restart: v2.0.0\r\n")

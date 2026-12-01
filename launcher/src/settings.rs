@@ -74,10 +74,73 @@ pub enum Theme {
     Light,
 }
 
+/// How dense the Launcher is: every page but the button test draws in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Small type and many items to a row, for browsing and comparing quickly.
+    Compact,
+    /// Larger type and room, fewer items to a row, and Store lists as rows
+    /// that lead with each gizlet's name, what matters about it and its main action.
+    Comfort,
+}
+
+impl Layout {
+    pub const ALL: [Layout; 2] = [Layout::Compact, Layout::Comfort];
+
+    /// How much larger than the compact layout everything is drawn: the
+    /// screen holds this much fewer logical units.
+    pub fn zoom(self) -> f32 {
+        match self {
+            Layout::Compact => 1.0,
+            Layout::Comfort => 1.2,
+        }
+    }
+
+    /// The packages in a row of the Apps and Services grids.
+    pub fn grid_columns(self) -> usize {
+        match self {
+            Layout::Compact => 5,
+            Layout::Comfort => 4,
+        }
+    }
+
+    /// The packages on one page of the Apps and Services grids.
+    pub fn grid_page_size(self) -> usize {
+        match self {
+            Layout::Compact => self.grid_columns() * 3,
+            Layout::Comfort => self.grid_columns() * 2,
+        }
+    }
+
+    /// The gizlets in a row of a Store list or of search results.
+    pub fn store_columns(self) -> usize {
+        match self {
+            Layout::Compact => 5,
+            Layout::Comfort => 1,
+        }
+    }
+
+    /// The search results on one page.
+    pub fn store_page_size(self) -> usize {
+        match self {
+            Layout::Compact => self.store_columns() * 3,
+            Layout::Comfort => 3,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Layout::Compact => "compact",
+            Layout::Comfort => "comfort",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub language: Language,
     pub theme: Theme,
+    pub layout: Layout,
     /// Confirm with the bottom face button and go back with the right one.
     pub swap_ab: bool,
     pub clock_24h: bool,
@@ -92,6 +155,7 @@ impl Default for Settings {
         Settings {
             language: Language::Auto,
             theme: Theme::Dark,
+            layout: Layout::Compact,
             swap_ab: false,
             clock_24h: true,
             battery_percent: true,
@@ -127,6 +191,11 @@ impl Settings {
                     "light" => s.theme = Theme::Light,
                     _ => {}
                 },
+                "layout" => {
+                    if let Some(layout) = Layout::ALL.into_iter().find(|l| l.key() == v) {
+                        s.layout = layout;
+                    }
+                }
                 "swap_ab" => s.swap_ab = parse_bool(v).unwrap_or(s.swap_ab),
                 "clock_24h" => s.clock_24h = parse_bool(v).unwrap_or(s.clock_24h),
                 "battery_percent" => s.battery_percent = parse_bool(v).unwrap_or(s.battery_percent),
@@ -146,9 +215,10 @@ impl Settings {
             Theme::Light => "light",
         };
         let mut text = format!(
-            "language = {}\ntheme = {}\nswap_ab = {}\nclock_24h = {}\nbattery_percent = {}\nui_sounds = {}\n",
+            "language = {}\ntheme = {}\nlayout = {}\nswap_ab = {}\nclock_24h = {}\nbattery_percent = {}\nui_sounds = {}\n",
             self.language.key(),
             theme,
+            self.layout.key(),
             self.swap_ab,
             self.clock_24h,
             self.battery_percent,
@@ -303,13 +373,16 @@ mod tests {
 
     #[test]
     fn round_trip_and_defaults() {
-        let s = Settings { theme: Theme::Light, swap_ab: true, language: Language::ZhCn, ui_sounds: false, ..Settings::default() };
+        let s = Settings { theme: Theme::Light, swap_ab: true, language: Language::ZhCn, ui_sounds: false, layout: Layout::Comfort, ..Settings::default() };
         assert_eq!(Settings::parse(&s.render()), s);
         let partial = Settings::parse("theme = light\nswap_ab = maybe\nnoise\n");
         assert_eq!(partial.theme, Theme::Light);
         assert!(!partial.swap_ab);
         assert!(partial.clock_24h);
         assert!(partial.ui_sounds, "sounds are on by default");
+        assert_eq!(partial.layout, Layout::Compact, "the Launcher is compact by default");
+        assert_eq!(Settings::parse("layout = roomy\n").layout, Layout::Compact);
+        assert_eq!(Settings::parse("layout = comfort\n").layout, Layout::Comfort);
     }
 
     #[test]

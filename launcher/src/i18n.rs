@@ -48,6 +48,8 @@ strings! {
 
     StoreUpdates => "可更新", "Updates";
     StoreUpdateAll => "全部更新", "Update All";
+    StoreDetails => "详情", "Details";
+    StoreUpdatesAvailable => "{} 个可更新", "{} updates available";
     StoreUpdate => "更新", "Update";
     StoreWait => "请等待商店完成安装。", "Wait for the Store to finish installing.";
     StoreUpdateQueued => "已开始更新", "Update queued";
@@ -80,6 +82,9 @@ strings! {
     StoreDownloadCenter => "下载中心", "Download Center";
     StoreNoDownloads => "没有下载任务", "No downloads";
     StoreMirror => "镜像域名", "Mirror domain";
+    LayoutLabel => "界面布局", "Layout";
+    LayoutCompact => "紧凑", "Compact";
+    LayoutComfort => "舒适", "Comfort";
     StoreMirrorInvalid => "请输入域名，例如 mirror.example.com", "Enter a domain like mirror.example.com";
     StoreMirrorReset => "恢复自动选择", "Restore automatic selection";
     StoreMirrorBusy => "请先等待或取消 Store 任务", "Finish or cancel Store tasks first";
@@ -178,8 +183,8 @@ strings! {
     OtaChecking => "正在检查更新…", "Checking for updates…";
     OtaCurrent => "没有可用更新", "No update available";
     OtaAvailable => "可更新到 {}", "{} available";
-    OtaConfirm => "下载并安装更新？", "Download and install?";
-    OtaDownload => "下载并安装", "Download and install";
+    OtaConfirm => "在后台下载更新？下载完成后可手动重启。", "Download the update in the background? Restart when it is ready.";
+    OtaDownload => "后台下载", "Download in background";
     OtaPreparingRuntime => "正在准备运行时…", "Preparing Runtime…";
     OtaDownloadingLauncher => "正在下载启动器…", "Downloading Launcher…";
     OtaVerifying => "正在验证并暂存…", "Verifying and staging…";

@@ -29,7 +29,7 @@ Moving the focus, opening or closing a page, menu or keyboard, and changing a se
 
 ## Profiles
 
-A handheld can have several local profiles, one for each person who plays on it. They need no account or sign-in. The apps and services installed with `gizlet` are shared by every profile. Each profile keeps its own Launcher settings (theme, language, A/B, clock, battery percentage, interface sounds and the starred apps on Home), the shelf's recently played order, each app's saves and settings, each service's state, the services it starts at boot, and its home folder. Wi-Fi, Bluetooth, ssh, brightness, volume, sleep, the time zone and the hostname belong to the device. [Profiles](src/profiles.rs)
+A handheld can have several local profiles, one for each person who plays on it. They need no account or sign-in. The apps and services installed with `gizlet` are shared by every profile. Each profile keeps its own Launcher settings (theme, layout, language, A/B, clock, battery percentage, interface sounds and the starred apps on Home), the shelf's recently played order, each app's saves and settings, each service's state, the services it starts at boot, and its home folder. Wi-Fi, Bluetooth, ssh, brightness, volume, sleep, the time zone and the hostname belong to the device. [Profiles](src/profiles.rs)
 
 | Path | Holds |
 | --- | --- |
@@ -140,6 +140,8 @@ Each app or service installed from the Store is recorded in `/data/device/store/
 
 The Store page shows featured cards on top and category grids below. Left and Right move through the featured cards, and L and R switch categories. Switch to Services to browse compatible background services. The page scrolls down as focus moves through the grid, keeping the category names under the title. Up from the first row returns to the featured cards. Installed gizlets with an update have their own category with an Update All button. Opening a card shows its actions, screenshots, description and controls. Press A on a screenshot to see it full screen.
 
+**Settings → Display → Layout** sets how dense the Launcher is. **Compact**, the default, fits more on screen for browsing and comparing quickly. **Comfort** draws every page except Button Test about 20% larger, with more room and fewer items to a row: four apps to a row in Apps and Services, and Store lists and search results as one gizlet to a row. Each Store row puts the gizlet's name first, then its kind and version or what the Store is doing with it, then its main action: Install, Open, Manage, Update or Cancel. Press Start to run that action, or A for the gizlet's details. Long text wraps instead of being cut short. The layout changes at once and is kept in the current profile's settings across restarts.
+
 Search (Y) finds apps and services. Press X to open a gizlet's page, including unlisted ones. Choose **GitHub Repository** and enter `owner/repo` (for example, `gizlet/overeaten`), or choose **Short ID** and enter an ID such as `rocket`. The Store asks for confirmation before installing a service because it runs as root and may start at boot. While a gizlet downloads or installs, its card shows progress. On its page, press A on the stop button to cancel a queued or active download before installation starts. Without a network, the Store shows the last saved lists. [Store pages](src/ui/store.rs) · [Store state](src/storefront.rs)
 
 ## Services
@@ -188,7 +190,7 @@ Every service provides a settings program, its own full-screen interface for sig
 
 ## Updating the Launcher and CLI
 
-On an OTA-capable card, open **Settings → System → System updates**. It shows the release tags of the running Runtime and the Launcher and CLI bundle. An artifact without release metadata shows **Unknown**. Check for updates, confirm the download, then restart when it is ready. The new Runtime and Launcher with its CLI start together. The system keeps the previous working pair until the new Launcher draws its first frame. A failed or interrupted trial restores the previous pair and shows the rolled-back release in Settings.
+On an OTA-capable card, open **Settings → System → System updates**. It shows the release tags of the running Runtime and the Launcher and CLI bundle. An artifact without release metadata shows **Unknown**. Check for updates and choose **Download in background**. The download and verification continue while you play an app or leave the Launcher. Return to System updates to see progress or cancel before staging starts. The update does not restart the device. Once it is ready, choose **Restart to finish the update** to start the new Runtime and Launcher with its CLI together. The system keeps the previous working pair until the new Launcher draws its first frame. A failed or interrupted trial restores the previous pair and shows the rolled-back release in Settings.
 
 OTA updates the Runtime and Launcher on the data partition. The card writer updates the base, kernel and boot files. With a custom `boot.ini`, the update trial waits until the default Launcher entry runs.
 

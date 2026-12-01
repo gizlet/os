@@ -370,6 +370,10 @@ pub struct Ui {
     detail_y: f32,
     /// Where the open Store page's content ends, unscrolled, as drawn last frame.
     detail_end: f32,
+    /// Where the open Store page's About heading is, unscrolled, as drawn last frame.
+    about_top: f32,
+    /// Where the open Store page's screenshots begin and end, unscrolled, as drawn last frame.
+    shots_span: (f32, f32),
     shots_x: f32,
 }
 

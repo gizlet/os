@@ -90,6 +90,28 @@ const server = Bun.serve({
     if (fault === "checksum" && path.endsWith(".sqfs")) return new Response("corrupt");
     const file = Bun.file(`.${path}`);
     if (!await file.exists()) return new Response(null, { status: 404 });
+    if (fault === "hold" && path.endsWith(".sqfs")) {
+      const reader = file.stream().getReader();
+      let first = true;
+      let cancelled = false;
+      return new Response(new ReadableStream({
+        async pull(controller) {
+          if (!first) {
+            while (!cancelled && (await Bun.file("fault").text()).trim() === "hold") await Bun.sleep(50);
+          }
+          first = false;
+          if (cancelled) return;
+          const { done, value } = await reader.read();
+          if (cancelled) return;
+          if (done) controller.close();
+          else controller.enqueue(value);
+        },
+        cancel() {
+          cancelled = true;
+          return reader.cancel();
+        },
+      }), { headers: { "content-length": String(file.size) } });
+    }
     return new Response(file.stream(), { headers: { "content-length": String(file.size) } });
   },
 });
