@@ -2521,6 +2521,9 @@ impl App {
                         if let Some(i) = items.iter().position(Item::focusable) {
                             self.focus.item = i;
                             self.focus.in_content = true;
+                        } else if self.settings.layout == Layout::Comfort {
+                            self.focus.item = 0;
+                            self.focus.in_content = true;
                         }
                     }
                     Action::B if !cfg!(feature = "gizlet-os") => {
@@ -2547,13 +2550,23 @@ impl App {
                     let step = if a == Action::Left { -1.0 } else { 1.0 };
                     match item.as_ref().map(|i| (&i.id, &i.value)) {
                         Some((id, ItemValue::Slider(v))) => self.slide(id, *v + step * 0.05),
+                        Some((ItemId::Theme, _)) if self.settings.layout == Layout::Comfort => {
+                            let theme = if a == Action::Left { Theme::Dark } else { Theme::Light };
+                            if self.settings.theme != theme {
+                                self.toggle_theme();
+                                self.ui_sound(Sfx::Move);
+                            }
+                        }
                         Some((ItemId::Theme, _)) => {
                             self.toggle_theme();
                             self.ui_sound(Sfx::Move);
                         }
                         Some((ItemId::Layout, _)) => {
-                            self.toggle_layout();
-                            self.ui_sound(Sfx::Move);
+                            let layout = if a == Action::Left { Layout::Compact } else { Layout::Comfort };
+                            if self.settings.layout != layout {
+                                self.toggle_layout();
+                                self.ui_sound(Sfx::Move);
+                            }
                         }
                         Some((ItemId::PrintPaper, _)) => {
                             self.cycle_paper(step as i32);
@@ -2567,7 +2580,7 @@ impl App {
                             self.cycle_sleep_after(true, step as i32);
                             self.ui_sound(Sfx::Move);
                         }
-                        _ if a == Action::Left => self.focus.in_content = false,
+                        _ if a == Action::Left && self.settings.layout == Layout::Compact => self.focus.in_content = false,
                         _ => {}
                     }
                 }
@@ -2601,6 +2614,7 @@ impl App {
                 let best = (0..items.len()).filter(|&i| items[i].focusable()).min_by_key(|&i| i.abs_diff(sel));
                 match best {
                     Some(i) => self.focus.item = i,
+                    None if self.settings.layout == Layout::Comfort => self.focus.item = 0,
                     None => self.focus.in_content = false,
                 }
             }
@@ -3760,12 +3774,18 @@ mod tests {
         assert!(!app.settings_items(Category::Store).iter().any(|item| item.id == ItemId::Layout), "not a Store setting");
         assert_eq!(app.layout_item().value, ItemValue::Choice(app.t(T::LayoutCompact).into()));
 
-        app.activate(&app.layout_item());
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+        app.focus.category = app.categories().iter().position(|category| *category == Category::Display).unwrap();
+        app.focus.in_content = true;
+        app.focus.item = app.settings_items(Category::Display).iter().position(|item| item.id == ItemId::Layout).unwrap();
+        app.settings_input(&press(Action::Right));
         assert_eq!(app.settings.layout, Layout::Comfort);
         assert_eq!(app.layout_item().value, ItemValue::Choice(app.t(T::LayoutComfort).into()));
         assert_eq!(App::with_prefix(prefix.clone(), None).settings.layout, Layout::Comfort, "kept across a restart");
 
-        app.activate(&app.layout_item());
+        app.settings_input(&press(Action::Right));
+        assert_eq!(app.settings.layout, Layout::Comfort);
+        app.settings_input(&press(Action::Left));
         assert_eq!(App::with_prefix(prefix.clone(), None).settings.layout, Layout::Compact);
         let _ = std::fs::remove_dir_all(prefix);
     }

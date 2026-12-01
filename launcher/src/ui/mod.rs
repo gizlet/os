@@ -292,6 +292,7 @@ pub struct Ui {
     /// The installed apps' icon paths the cache was last pruned to.
     icon_paths: Vec<PathBuf>,
     shelf_x: f32,
+    grid_scroll: (usize, f32),
     /// Store art, and where the Store's pages are scrolled to.
     art: ArtCache,
     store_tiles: tile::TileMasks,
@@ -361,7 +362,7 @@ impl Ui {
     /// layout (the shelf, the settings list, a focus pop or a page fade), so
     /// the caller keeps drawing every frame until it settles.
     pub fn draw(&mut self, p: &mut Painter, app: &App, pad: &RawPad, dt: f32) -> bool {
-        let before = (self.shelf_x, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.shots_x.to_bits());
+        let before = (self.shelf_x, self.grid_scroll.1, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.shots_x.to_bits());
         p.pal = theme::palette(app.settings.theme);
         let paths: Vec<_> = app.apps.iter()
             .chain(app.installed_services().iter().map(|service| &service.package))
@@ -415,7 +416,7 @@ impl Ui {
             overlays::keyboard(p, app);
         }
 
-        before != (self.shelf_x, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.shots_x.to_bits())
+        before != (self.shelf_x, self.grid_scroll.1, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.shots_x.to_bits())
             || self.art.animating(app.time)
             || store::expanding(self, app)
             || app.time - self.store_tab.1 < 0.3

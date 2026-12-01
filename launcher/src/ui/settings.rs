@@ -1,23 +1,18 @@
 //! Settings: categories in a sidebar, the focused category's rows beside it.
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
-use super::home::{focus_color, focus_ring};
+use super::home::{comfort_focus, focus_color, focus_ring, scroll_indicator};
 use super::{approach, Ui};
 use crate::app::{App, Category, Item, ItemId, ItemValue, Page};
 use crate::fonts::Weight;
 use crate::i18n::T;
 use crate::icons;
 use crate::painter::Painter;
+use crate::settings::{Layout, Theme};
 use crate::theme::{alpha, mix, rgb};
 use raylib_sys::Color;
 
-/// The categories' width: narrower in the comfortable layout, whose screen holds fewer units.
-fn sidebar_w(app: &App) -> f32 {
-    match app.settings.layout {
-        crate::settings::Layout::Compact => 330.0,
-        crate::settings::Layout::Comfort => 296.0,
-    }
-}
+const SIDEBAR_W: f32 = 330.0;
 const CAT_H: f32 = 62.0;
 /// The shortest a category's row gets; with more categories the sidebar scrolls.
 const MIN_CAT_H: f32 = 48.0;
@@ -30,6 +25,10 @@ const ROW_H: f32 = 66.0;
 const PAD: f32 = 22.0;
 const BODY_SIZE: f32 = 21.0;
 const BODY_LINE: f32 = 30.0;
+
+fn settings_exit_key() -> &'static str {
+    if cfg!(feature = "gizlet-os") { "Fn" } else { "B" }
+}
 
 fn body_lines(p: &mut Painter, body: &str, w: f32) -> Vec<String> {
     p.wrap(body, w - PAD * 2.0 - 46.0, BODY_SIZE, Weight::Regular).into_iter().take(5).collect()
@@ -54,6 +53,7 @@ fn swap_hint(p: &mut Painter, app: &App, item: &Item, w: f32) -> Option<Vec<Stri
 
 fn row_height(p: &mut Painter, app: &App, item: &Item, w: f32) -> f32 {
     match &item.value {
+        ItemValue::Slider(_) if app.settings.layout == Layout::Comfort => 96.0,
         ItemValue::Section => 54.0,
         ItemValue::Notice { body } if !body.is_empty() => 86.0 + body_lines(p, body, w).len() as f32 * BODY_LINE,
         ItemValue::Notice { .. } => 70.0 + notice_lines(p, &item.label, w).len().saturating_sub(1) as f32 * 30.0,
@@ -88,9 +88,48 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let focus = app.focus.clone();
     let in_content = focus.in_content;
 
-    // Sidebar.
+    if app.settings.layout == Layout::Comfort {
+        if !in_content {
+            comfort_categories(ui, p, app, dt);
+            return;
+        }
+        p.text_mid(app.t(T::Settings), MARGIN, 27.0, 17.0, Weight::Bold, pal.dim);
+        p.text_mid(app.t(app.focused_category().title()), MARGIN, 59.0, 32.0, Weight::Display, pal.text);
+        chrome::status(p, app);
+    } else {
+        sidebar(ui, p, app, dt, in_content);
+    }
+    let cat = app.focused_category();
+    let items = app.settings_items(cat);
+    let sel = focus.item.min(items.len().saturating_sub(1));
+    rows(ui, p, app, &items, in_content.then_some(sel), dt);
+
+    let back = if app.settings.layout == Layout::Comfort { "B" } else { settings_exit_key() };
+    let mut hints = vec![(back, app.t(T::Back))];
+    if in_content {
+        match items.get(sel).map(|i| (&i.id, &i.value)) {
+            Some((ItemId::StoreCancel(_), _)) => hints.push(("A", app.t(T::StoreCancelDownload))),
+            Some((_, ItemValue::Slider(_))) | Some((ItemId::Theme | ItemId::Layout | ItemId::SleepAfter | ItemId::PrintPaper, _)) => hints.push(("←→", app.t(T::Change))),
+            Some((ItemId::None, _)) | None => {}
+            Some((ItemId::WifiNetwork(_), ItemValue::Network { status: Some(_), .. })) => {
+                hints.push(("X", app.t(T::WifiForget)));
+                hints.push(("A", app.t(T::Select)));
+            }
+            _ => hints.push(("A", app.t(T::Select))),
+        }
+        if cat == Category::Wifi && matches!(app.snapshot.as_ref().map(|s| &s.wifi), Some(Ok(w)) if w.on && w.adapter) {
+            hints.insert(1, ("Y", app.t(T::Refresh)));
+        }
+    } else {
+        hints.push(("A", app.t(T::Select)));
+    }
+    chrome::hints(p, app, &hints);
+}
+
+fn sidebar(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, in_content: bool) {
+    let pal = p.pal;
     let side_bg = if pal.dark { alpha(rgb(0x000000), 0.16) } else { alpha(rgb(0xffffff), 0.5) };
-    p.rect(0.0, 0.0, sidebar_w(app), p.h - BOTTOM_H, 0.0, side_bg);
+    p.rect(0.0, 0.0, SIDEBAR_W, p.h - BOTTOM_H, 0.0, side_bg);
     chrome::page_title(p, app.t(T::Settings));
     chrome::status(p, app);
 
@@ -101,7 +140,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // row; past that the sidebar scrolls, keeping a neighbor of the focus in view.
     let cat_h = CAT_H.min(view / count).max(MIN_CAT_H);
     let total = cat_h * count;
-    let focus_y = focus.category as f32 * cat_h;
+    let focus_y = app.focus.category as f32 * cat_h;
     let mut scroll_target = ui.sidebar_scroll;
     if focus_y - cat_h < scroll_target {
         scroll_target = focus_y - cat_h;
@@ -127,9 +166,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         (1.0 - above * (1.0 - top)) * (1.0 - below * (1.0 - bottom))
     };
     let hl_x = MARGIN * 0.5;
-    let hl_w = sidebar_w(app) - MARGIN * 0.5 - 18.0;
+    let hl_w = SIDEBAR_W - MARGIN * 0.5 - 18.0;
     let hl_y = ui.sidebar_y - scroll;
-    p.clip(0.0, list_top, sidebar_w(app), view);
+    p.clip(0.0, list_top, SIDEBAR_W, view);
     if in_content {
         p.rect(hl_x, hl_y + 4.0, hl_w, cat_h - 8.0, 12.0, alpha(pal.surface_hi, 0.6));
     } else {
@@ -141,7 +180,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if cy + cat_h < list_top || cy - cat_h > list_top + view {
             continue;
         }
-        let selected = i == focus.category;
+        let selected = i == app.focus.category;
         let c = alpha(match (selected, in_content) {
             (true, true) => pal.accent,
             (true, false) => pal.text,
@@ -162,36 +201,97 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         icons::chevron_v(p, mark_x, y, 26.0, up, alpha(pal.text, shown));
     }
     p.unclip();
+}
 
-    // Rows of the focused category.
-    let cat = app.focused_category();
-    let items = app.settings_items(cat);
-    let sel = focus.item.min(items.len().saturating_sub(1));
-    rows(ui, p, app, &items, in_content.then_some(sel), dt);
-
-    let mut hints: Vec<(&str, &str)> = if cfg!(feature = "gizlet-os") {
-        vec![("Fn", app.t(T::Back))]
-    } else {
-        vec![("B", app.t(T::Back))]
-    };
-    if in_content {
-        match items.get(sel).map(|i| (&i.id, &i.value)) {
-            Some((ItemId::StoreCancel(_), _)) => hints.push(("A", app.t(T::StoreCancelDownload))),
-            Some((_, ItemValue::Slider(_))) | Some((ItemId::Theme | ItemId::Layout | ItemId::SleepAfter | ItemId::PrintPaper, _)) => hints.push(("←→", app.t(T::Change))),
-            Some((ItemId::None, _)) | None => {}
-            Some((ItemId::WifiNetwork(_), ItemValue::Network { status: Some(_), .. })) => {
-                hints.push(("X", app.t(T::WifiForget)));
-                hints.push(("A", app.t(T::Select)));
-            }
-            _ => hints.push(("A", app.t(T::Select))),
-        }
-        if cat == Category::Wifi && matches!(app.snapshot.as_ref().map(|s| &s.wifi), Some(Ok(w)) if w.on && w.adapter) {
-            hints.insert(1, ("Y", app.t(T::Refresh)));
-        }
-    } else {
-        hints.push(("A", app.t(T::Select)));
+fn category_group(category: Category) -> T {
+    match category {
+        Category::Network | Category::Wifi | Category::Ssh => T::SettingsConnection,
+        Category::Display | Category::Sound | Category::Battery | Category::Controls => T::SettingsDevice,
+        Category::Parental | Category::Profiles => T::SettingsFamily,
+        _ => T::SettingsGeneral,
     }
-    chrome::hints(p, app, &hints);
+}
+
+fn category_summary(app: &App, category: Category) -> Option<String> {
+    let snapshot = app.snapshot.as_ref();
+    match category {
+        Category::Network => snapshot?.ip(),
+        Category::Wifi => snapshot?.wifi.as_ref().ok()?.link.ssid.clone(),
+        Category::Ssh => {
+            let running = snapshot?.ssh.as_ref().ok()?.running;
+            Some(app.t(if running { T::SshRunning } else { T::SshStopped }).into())
+        }
+        Category::Display => {
+            let theme = app.t(if app.settings.theme == Theme::Dark { T::ThemeDark } else { T::ThemeLight });
+            Some(format!("{theme}  ·  {}", app.t(T::LayoutComfort)))
+        }
+        Category::Sound => Some(format!("{:.0}%", *snapshot?.volume.as_ref().ok()? * 100.0)),
+        Category::Battery if app.settings.battery_percent => Some(format!("{}%", snapshot?.battery.as_ref().ok()?.percent)),
+        Category::Profiles => Some(app.current_profile_label()),
+        _ => None,
+    }
+}
+
+fn comfort_categories(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
+    let pal = p.pal;
+    chrome::page_title(p, app.t(T::Settings));
+    chrome::status(p, app);
+    let top = TOP_H;
+    let view = p.h - BOTTOM_H - top;
+    let width = p.w - MARGIN * 2.0;
+    let mut group = None;
+    let mut offset = 0.0;
+    let mut positions = Vec::new();
+    for &category in app.categories() {
+        let next = category_group(category);
+        let heading = group != Some(next);
+        if heading {
+            offset += 34.0;
+            group = Some(next);
+        }
+        positions.push((category, heading, offset));
+        offset += 66.0;
+    }
+    let target = positions[app.focus.category].2;
+    let scroll = ui.sidebar_scroll.max(target + 68.0 - view).min(target - 10.0).clamp(0.0, (offset - view).max(0.0));
+    ui.sidebar_scroll = approach(ui.sidebar_scroll.min((offset - view).max(0.0)), scroll, 22.0, dt);
+    p.clip(0.0, top, p.w, view);
+    for (index, (category, heading, offset)) in positions.into_iter().enumerate() {
+        let y = top + offset - ui.sidebar_scroll;
+        if y + 66.0 < top || y - 34.0 > top + view {
+            continue;
+        }
+        let group = category_group(category);
+        if heading {
+            p.text_mid(app.t(group), MARGIN + 6.0, y - 15.0, 17.0, Weight::Bold, pal.dim);
+        }
+        let color = match group {
+            T::SettingsConnection => pal.accent,
+            T::SettingsDevice => pal.warm,
+            T::SettingsFamily => pal.success,
+            _ => pal.text,
+        };
+        let focused = index == app.focus.category;
+        if focused {
+            comfort_focus(p, MARGIN, y + 3.0, width, 60.0, 16.0);
+        }
+        let cy = y + 33.0;
+        let fill = mix(if focused { pal.surface_hi } else { pal.surface }, color, 0.15);
+        p.rect(MARGIN + 12.0, cy - 21.0, 42.0, 42.0, 11.0, fill);
+        category_icon(p, category, MARGIN + 33.0, cy, 23.0, color, fill);
+        let label = p.fit(app.t(category.title()), width * 0.48 - 72.0, 23.0, Weight::Bold);
+        p.text_mid(&label, MARGIN + 70.0, cy, 23.0, Weight::Bold, pal.text);
+        let right = p.w - MARGIN;
+        if let Some(summary) = category_summary(app, category) {
+            let value = p.fit(&summary, width * 0.48 - 40.0, 21.0, Weight::Regular);
+            p.text_right(&value, right - 42.0, cy, 21.0, Weight::Regular, pal.dim);
+        }
+        icons::chevron(p, right - 20.0, cy, 17.0, true, pal.dim);
+    }
+    p.unclip();
+    ui.settings_scroll = 0.0;
+    scroll_indicator(p, top, view, ui.sidebar_scroll, offset);
+    chrome::hints(p, app, &[(settings_exit_key(), app.t(T::Back)), ("A", app.t(T::Open))]);
 }
 
 pub fn service_details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
@@ -209,8 +309,9 @@ pub fn service_details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
 fn rows(ui: &mut Ui, p: &mut Painter, app: &App, items: &[Item], selected: Option<usize>, dt: f32) {
     let services = app.page() == Page::ServiceDetails;
-    let clip_left = if services { 0.0 } else { sidebar_w(app) };
-    let left = if services { MARGIN } else { sidebar_w(app) + 40.0 };
+    let comfort = app.settings.layout == Layout::Comfort;
+    let clip_left = if services || comfort { 0.0 } else { SIDEBAR_W };
+    let left = if services || comfort { MARGIN } else { SIDEBAR_W + 40.0 };
     let right = p.w - MARGIN;
     let width = right - left;
     let top = TOP_H + 10.0;
@@ -243,6 +344,13 @@ fn rows(ui: &mut Ui, p: &mut Painter, app: &App, items: &[Item], selected: Optio
     let pop = ui.list_pop.update((key, selected.unwrap_or(usize::MAX)), dt);
 
     p.clip(clip_left, top - 6.0, p.w - clip_left, bottom - top + 12.0);
+    if comfort && app.page() == Page::Settings && app.focused_category() == Category::Display {
+        p.rect(left - 6.0, top - ui.settings_scroll, width + 12.0, total, 20.0, p.pal.surface);
+        let help = p.wrap(app.t(T::LayoutComfortBody), width - PAD * 2.0, 19.0, Weight::Regular);
+        for (index, line) in help.iter().enumerate() {
+            p.text(line, left + PAD, top + total + 16.0 + index as f32 * 25.0, 19.0, Weight::Regular, p.pal.dim);
+        }
+    }
     for (i, item) in items.iter().enumerate() {
         let y = top + ys[i] - ui.settings_scroll;
         let h = row_height(p, app, item, width);
@@ -253,6 +361,9 @@ fn rows(ui: &mut Ui, p: &mut Painter, app: &App, items: &[Item], selected: Optio
         draw_row(p, app, item, left, y, width, h, focused, pop);
     }
     p.unclip();
+    if comfort {
+        scroll_indicator(p, top, bottom - top, ui.settings_scroll, total);
+    }
 }
 
 fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: f32, focused: bool, pop: f32) {
@@ -302,7 +413,10 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
         _ => {}
     }
 
-    if focused {
+    let comfort = app.settings.layout == Layout::Comfort;
+    if focused && comfort {
+        comfort_focus(p, x, y + 5.0, w, h - 10.0, 14.0);
+    } else if focused {
         p.rect(x, y + 3.0, w, h - 6.0, 14.0, pal.surface_hi);
         focus_ring(p, x + 6.0, y + 9.0, w - 12.0, h - 18.0, 8.0, pop * 0.5 - 3.0);
     } else {
@@ -346,6 +460,15 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             }
             switch(p, right - 54.0, cy, *on);
         }
+        ItemValue::Slider(v) if comfort => {
+            let track_y = y + 65.0;
+            let position = (right - label_x) * v;
+            p.text_mid(&item.label, label_x, y + 32.0, size, Weight::Regular, pal.text);
+            p.text_right(&format!("{:.0}%", v * 100.0), right, y + 32.0, size, Weight::Bold, pal.accent);
+            p.rect(label_x, track_y - 5.0, right - label_x, 10.0, 5.0, pal.line);
+            p.rect(label_x, track_y - 5.0, position, 10.0, 5.0, pal.accent);
+            p.circle(label_x + position, track_y, 13.0, if focused { focus_color(p) } else { pal.text });
+        }
         ItemValue::Slider(v) => {
             p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.text);
             let bw = (w * 0.42).min(340.0);
@@ -362,6 +485,23 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             p.text_mid(&item.label, label_x, cy, size, weight, pal.text);
             if *selected {
                 icons::check(p, right - 12.0, cy, 24.0, pal.accent);
+            }
+        }
+        ItemValue::Choice(v) if comfort && matches!(item.id, ItemId::Theme | ItemId::Layout) => {
+            let keys = if item.id == ItemId::Theme { [T::ThemeDark, T::ThemeLight] } else { [T::LayoutCompact, T::LayoutComfort] };
+            let options = keys.map(|key| app.t(key));
+            let widths = options.map(|label| p.measure(label, 21.0, Weight::Bold) + 30.0);
+            let left = right - widths[0] - widths[1] - 12.0;
+            p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.text);
+            p.rect(left, cy - 23.0, right - left, 46.0, 13.0, pal.bg_bottom);
+            let mut offset = left + 4.0;
+            for (label, width) in options.into_iter().zip(widths) {
+                let active = label == v;
+                if active {
+                    p.rect(offset, cy - 19.0, width, 38.0, 10.0, pal.surface_hi);
+                }
+                p.text_center(label, offset + width / 2.0, cy, 21.0, Weight::Bold, if active { pal.text } else { pal.dim });
+                offset += width + 4.0;
             }
         }
         ItemValue::Choice(v) => {

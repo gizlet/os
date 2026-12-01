@@ -34,6 +34,12 @@ fn metrics(p: &Painter, app: &App) -> Metrics {
 const BUTTON_D: f32 = 76.0;
 const BUTTON_GAP: f32 = 30.0;
 
+pub(super) fn comfort_focus(p: &Painter, x: f32, y: f32, width: f32, height: f32, radius: f32) {
+    p.rect(x, y, width, height, radius, p.pal.surface_hi);
+    p.outline(x - 4.0, y - 4.0, width + 8.0, height + 8.0, radius + 4.0, 5.0, alpha(focus_color(p), 0.18));
+    p.outline(x, y, width, height, radius, 3.0, focus_color(p));
+}
+
 /// The pulsing focus color; it settles midway as the pulse fades.
 pub fn focus_color(p: &Painter) -> Color {
     let wave = (p.time * 3.2).sin() as f32 / 2.0;
@@ -68,6 +74,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let on_tiles = app.home_row == HomeRow::Tiles;
 
     let favorites = app.favorites();
+    if app.settings.layout == Layout::Comfort {
+        return comfort_home(ui, p, app, &favorites, on_tiles, dt);
+    }
     if favorites.is_empty() {
         empty_card(p, app, T::NoFavorites, T::NoFavoritesBody, icons::gamepad);
     } else {
@@ -107,6 +116,76 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 
     chrome::hints(p, app, &[("A", app.t(T::Ok))]);
+}
+
+fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package], on_tiles: bool, dt: f32) {
+    let pal = p.pal;
+    let width = p.w - MARGIN * 2.0;
+    let bottom = p.h - chrome::BOTTOM_H;
+    if favorites.is_empty() {
+        empty_card(p, app, T::NoFavorites, T::NoFavoritesBody, icons::gamepad);
+    } else {
+        let selected = app.home_tile.min(favorites.len() - 1);
+        let first = selected / 4 * 4;
+        let end = (first + 4).min(favorites.len());
+        let heading = if favorites.len() > 4 {
+            format!("{}  ·  {}–{} / {}", app.t(T::Favorites), first + 1, end, favorites.len())
+        } else {
+            format!("{}  ·  {}", app.t(T::Favorites), favorites.len())
+        };
+        p.text_mid(&heading, MARGIN, 102.0, 21.0, Weight::Bold, pal.dim);
+        let mut left = MARGIN + 8.0;
+        let baseline = bottom - 218.0;
+        let pop = ui.tile_pop.update((2, selected), dt);
+        for (offset, package) in favorites[first..end].iter().enumerate() {
+            let focused = on_tiles && first + offset == selected;
+            let size = if focused { 162.0 } else { 120.0 };
+            let shape = Tile { x: left, y: baseline - size, size };
+            package_tile(ui, p, app, package, &shape);
+            if focused {
+                shape.focus(p, pop * 0.5);
+            }
+            left += size + 22.0;
+        }
+        let package = favorites[selected];
+        let name = p.fit(package.manifest.name_for(app.lang_code()), width, 32.0, Weight::Display);
+        let kind = app.t(if package.manifest.kind() == Kind::Service { T::StoreService } else { T::StoreApp });
+        let detail = p.fit(&format!("{kind}  ·  {}", package.manifest.version), width, 20.0, Weight::Regular);
+        p.text_mid(&name, MARGIN, baseline + 39.0, 32.0, Weight::Display, pal.text);
+        p.text_mid(&detail, MARGIN, baseline + 69.0, 20.0, Weight::Regular, pal.dim);
+    }
+
+    let dock_margin = 44.0;
+    let gap = 10.0;
+    let cell = (p.w - dock_margin * 2.0 - gap * (HomeButton::ALL.len() - 1) as f32) / HomeButton::ALL.len() as f32;
+    let top = bottom - 101.0;
+    for (index, button) in HomeButton::ALL.iter().enumerate() {
+        let left = dock_margin + index as f32 * (cell + gap);
+        let focused = !on_tiles && app.home_button == index;
+        let fill = if focused { pal.surface_hi } else { pal.surface };
+        if focused {
+            comfort_focus(p, left, top, cell, 83.0, 18.0);
+        } else {
+            p.rect(left, top, cell, 83.0, 18.0, fill);
+        }
+        let center = left + cell / 2.0;
+        let cy = top + 29.0;
+        let size = 30.0;
+        match button {
+            HomeButton::Games => icons::gamepad(p, center, cy, size, pal.accent, fill),
+            HomeButton::Apps => icons::grid(p, center, cy, size, pal.accent),
+            HomeButton::Learning => icons::book(p, center, cy, size, pal.accent, fill),
+            HomeButton::Services => icons::chip(p, center, cy, size, pal.dim, fill),
+            HomeButton::Store => icons::bag(p, center, cy, size, pal.warm, fill),
+            HomeButton::ButtonTest => icons::gamepad(p, center, cy, size, pal.success, fill),
+            HomeButton::Settings => icons::gear(p, center, cy, size, pal.dim, fill),
+            HomeButton::Power => icons::power(p, center, cy, size, pal.dim),
+        }
+        let label = if *button == HomeButton::ButtonTest { T::HomeTest } else { button.title() };
+        let title = p.fit(app.t(label), cell - 8.0, 17.0, Weight::Bold);
+        p.text_center(&title, center, top + 60.0, 17.0, Weight::Bold, if focused { pal.text } else { pal.dim });
+    }
+    chrome::hints(p, app, &[("A", app.t(if on_tiles { T::Open } else { T::Ok }))]);
 }
 
 /// Kids mode: a greeting, the allowed apps, and big buttons for brightness,
@@ -238,12 +317,11 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 
     let layout = app.settings.layout;
+    if layout == Layout::Comfort {
+        return comfort_grid(ui, p, app, dt, count, title);
+    }
     let (columns, page_size) = (layout.grid_columns(), layout.grid_page_size());
-    // Comfortable names may take a second line rather than being cut short.
-    let (tile, column_width, row_height, name_lines) = match layout {
-        Layout::Compact => (108.0, 168.0, 168.0, 1),
-        Layout::Comfort => (112.0, ((p.w - MARGIN * 2.0) / columns as f32).min(200.0), 200.0, 2),
-    };
+    let (tile, column_width, row_height) = (108.0, 168.0, 168.0);
     let page = app.grid_tile / page_size;
     let first = page * page_size;
     let pages = count.div_ceil(page_size);
@@ -266,17 +344,8 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             icons::star_badge(p, x + tile - 18.0, top + 18.0, 13.0);
         }
         let color = if focused { pal.text } else { pal.dim };
-        let name = package.manifest.name_for(app.lang_code());
-        let mut lines = p.wrap(name, column_width - 14.0, 22.0, Weight::Regular);
-        if lines.len() > name_lines {
-            let rest = lines[name_lines - 1..].join(" ");
-            lines.truncate(name_lines - 1);
-            lines.push(rest);
-        }
-        for (index, line) in lines.iter().enumerate() {
-            let line = p.fit(line, column_width - 14.0, 22.0, Weight::Regular);
-            p.text_center(&line, center, top + tile + 25.0 + index as f32 * 27.0, 22.0, Weight::Regular, color);
-        }
+        let name = p.fit(package.manifest.name_for(app.lang_code()), column_width - 14.0, 22.0, Weight::Regular);
+        p.text_center(&name, center, top + tile + 25.0, 22.0, Weight::Regular, color);
     }
     if pages > 1 {
         let current = format!("{} / {pages}", page + 1);
@@ -286,6 +355,82 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     hints.push(("X", app.t(if selected_starred { T::Unstar } else { T::Star })));
     hints.push(("A", app.t(T::Open)));
     chrome::hints(p, app, &hints);
+}
+
+fn comfort_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, count: usize, title: T) {
+    let pal = p.pal;
+    let columns = app.settings.layout.grid_columns();
+    let gap = 12.0;
+    let width = (p.w - MARGIN * 2.0 - gap * (columns - 1) as f32) / columns as f32;
+    let step = 196.0;
+    let height = 181.0;
+    let top = chrome::TOP_H + 2.0;
+    let view = p.h - chrome::BOTTOM_H - top;
+    let rows = count.div_ceil(columns);
+    let visible_rows = (view / step).floor().max(1.0) as usize;
+    let last_first_row = rows.saturating_sub(visible_rows);
+    let selected_row = app.grid_tile / columns;
+    ui.grid_scroll.0 = ui.grid_scroll.0
+        .clamp(selected_row.saturating_sub(visible_rows - 1), selected_row)
+        .min(last_first_row);
+    let target = ui.grid_scroll.0 as f32 * step;
+    ui.grid_scroll.1 = approach(ui.grid_scroll.1.min(last_first_row as f32 * step), target, 22.0, dt);
+    let scroll = ui.grid_scroll.1;
+
+    let title = app.t(title);
+    let count_label = count.to_string();
+    let counter_x = MARGIN + p.measure(title, 34.0, Weight::Display) + 14.0;
+    let counter_w = p.measure(&count_label, 18.0, Weight::Bold) + 22.0;
+    p.rect(counter_x, 31.0, counter_w, 30.0, 15.0, pal.surface);
+    p.text_center(&count_label, counter_x + counter_w / 2.0, 46.0, 18.0, Weight::Bold, pal.dim);
+
+    let first = (scroll / step).floor() as usize * columns;
+    let end = (((scroll + view) / step).ceil() as usize * columns).min(count);
+    p.clip(0.0, top, p.w, view);
+    for (offset, package) in app.grid_packages().skip(first).take(end.saturating_sub(first)).enumerate() {
+        let index = first + offset;
+        let x = MARGIN + (index % columns) as f32 * (width + gap);
+        let y = top + 6.0 + (index / columns) as f32 * step - scroll;
+        let center = x + width / 2.0;
+        if index == app.grid_tile {
+            comfort_focus(p, x, y, width, height, 18.0);
+        }
+        let tile = Tile { x: center - 50.0, y: y + 14.0, size: 100.0 };
+        package_tile(ui, p, app, package, &tile);
+        if app.starred(package.id()) {
+            let (cx, cy) = tile.badge_center(14.0);
+            icons::star_badge(p, cx, cy, 12.0);
+        }
+        let name = package.manifest.name_for(app.lang_code());
+        let lines = p.wrap(name, width - 14.0, 20.0, Weight::Bold);
+        for (line_index, line) in lines.iter().take(2).enumerate() {
+            let clipped = if line_index == 1 && lines.len() > 2 { lines[1..].join(" ") } else { line.clone() };
+            let fitted = p.fit(&clipped, width - 14.0, 20.0, Weight::Bold);
+            p.text_center(&fitted, center, y + 132.0 + line_index as f32 * 23.0, 20.0, Weight::Bold, pal.text);
+        }
+        if lines.len() < 2 {
+            let version = p.fit(&package.manifest.version, width - 14.0, 17.0, Weight::Regular);
+            p.text_center(&version, center, y + 156.0, 17.0, Weight::Regular, pal.dim);
+        }
+    }
+    p.unclip();
+    scroll_indicator(p, top, view, scroll, view + last_first_row as f32 * step);
+    let starred = app.grid_packages().nth(app.grid_tile).is_some_and(|package| app.starred(package.id()));
+    let mut hints = vec![("B", app.t(T::Back))];
+    if count > app.settings.layout.grid_page_size() {
+        hints.push(("L/R", app.t(T::ChangePage)));
+    }
+    hints.extend([("X", app.t(if starred { T::Unstar } else { T::Star })), ("A", app.t(T::Open))]);
+    chrome::hints(p, app, &hints);
+}
+
+pub(super) fn scroll_indicator(p: &Painter, top: f32, view: f32, scroll: f32, total: f32) {
+    if total > view {
+        let x = p.w - MARGIN / 2.0;
+        let scale = view / total;
+        p.rect(x, top, 4.0, view, 2.0, p.pal.line);
+        p.rect(x, top + scroll * scale, 4.0, view * scale, 2.0, p.pal.faint);
+    }
 }
 
 /// Favorites as square tiles in one row, scrolled to keep focus in view.
