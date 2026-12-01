@@ -197,7 +197,8 @@ def check_ssh(private, boot_offset, kernel, root, work):
             console.expect(line)
         console.expect(PROMPT)
         # setup.ini is imported once: renamed, without the passphrase and password.
-        console.enter("mount -o ro /dev/vda1 /mnt && cat /mnt/setup.ini.done; ls /mnt/setup.ini; umount /mnt")
+        # Under the system's lock, as the late boot log may hold the partition mounted.
+        console.enter("flock /run/gizlet-bootfs.lock sh -c 'mount -o ro /dev/vda1 /mnt && cat /mnt/setup.ini.done; ls /mnt/setup.ini; umount /mnt'")
         console.expect(b"wifi_ssid=Test Net!\r\nssh=on\r\ntimezone=Asia/Shanghai\r\n")
         console.expect(b"No such file")
         console.expect(PROMPT)
