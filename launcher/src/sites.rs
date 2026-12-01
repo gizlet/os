@@ -32,7 +32,7 @@ static LOOKUP: Mutex<()> = Mutex::new(());
 #[derive(Clone)]
 pub struct Selection {
     pub ip: Option<IpAddr>,
-    pub country: Option<String>,
+    pub region: Option<String>,
     pub time_zone: Option<String>,
     mirror: Option<String>,
     /// The [`network::key`] of the network this was looked up on.
@@ -113,11 +113,8 @@ pub(crate) fn origin() -> String {
 fn select(address: Address, network: u64, time_zone: Option<String>, mirror: Option<Option<String>>) -> Selection {
     let complete = address.ip.is_some() && mirror.is_some() && time_zone.is_some();
     let mirror = mirror.flatten();
-    let country = match (address.country_name, address.country_code) {
-        (Some(name), Some(code)) => Some(format!("{name} ({code})")),
-        (name, code) => name.or(code),
-    };
-    Selection { ip: address.ip, country, time_zone, mirror, network, complete, checked: Instant::now() }
+    let region = address.country_code.map(|code| code.to_ascii_lowercase());
+    Selection { ip: address.ip, region, time_zone, mirror, network, complete, checked: Instant::now() }
 }
 
 fn race_addresses(
@@ -188,12 +185,11 @@ fn request<T: serde::de::DeserializeOwned>(url: &str, accept: &str) -> Option<T>
 struct Address {
     ip: Option<IpAddr>,
     country_code: Option<String>,
-    country_name: Option<String>,
 }
 
 impl Address {
-    fn completeness(&self) -> (bool, bool, bool) {
-        (self.ip.is_some(), self.country_code.is_some(), self.country_name.is_some())
+    fn completeness(&self) -> (bool, bool) {
+        (self.ip.is_some(), self.country_code.is_some())
     }
 }
 
@@ -211,7 +207,6 @@ impl MyIpAddress {
             country_code: location.country_code
                 .filter(|code| code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()))
                 .map(|code| code.to_ascii_uppercase()),
-            country_name: location.country_name.as_deref().and_then(country_name).map(str::to_owned),
         }
     }
 }
@@ -219,7 +214,6 @@ impl MyIpAddress {
 #[derive(Default, Deserialize)]
 struct Location {
     country_code: Option<String>,
-    country_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -248,11 +242,9 @@ impl IpipResponse {
                 .or(country),
             other => other,
         };
-        let territory = country.and_then(ipip_territory);
         Some(Address {
             ip: data.ip.and_then(|ip| ip.parse().ok()),
-            country_code: territory.map(|(code, _)| code.into()),
-            country_name: territory.map(|(_, name)| name).or(country).map(str::to_owned),
+            country_code: country.and_then(ipip_region_code).map(str::to_owned),
         })
     }
 }
@@ -271,7 +263,7 @@ fn china_region(name: &str) -> Option<&'static str> {
     }
 }
 
-fn ipip_territory(name: &str) -> Option<(&'static str, &'static str)> {
+fn ipip_region_code(name: &str) -> Option<&'static str> {
     let name = china_region(name).unwrap_or(name);
     let name = match name {
         "中国大陆" => "中国",
@@ -286,7 +278,7 @@ fn ipip_territory(name: &str) -> Option<(&'static str, &'static str)> {
     include_str!("territories.tsv").lines().find_map(|line| {
         let (code, names) = line.split_once('\t')?;
         let (chinese, english) = names.split_once('\t')?;
-        (chinese == name || english.eq_ignore_ascii_case(name)).then_some((code, english))
+        (chinese == name || english.eq_ignore_ascii_case(name)).then_some(code)
     })
 }
 
@@ -370,7 +362,7 @@ mod tests {
     #[test]
     fn the_clock_can_read_the_shared_zone_without_waiting_for_a_lookup() {
         let network = 42;
-        let address = || Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()), country_name: None };
+        let address = || Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()) };
         refresh_selection(network, false, || select(address(), network, Some("Asia/Shanghai".into()), Some(None)));
         let selection = refresh_selection(network, true, || {
             assert_eq!(cached_on(network).unwrap().time_zone.as_deref(), Some("Asia/Shanghai"));
@@ -401,13 +393,13 @@ mod tests {
     }
 
     #[test]
-    fn keeps_public_ip_and_country_when_no_mirror_is_available() {
+    fn keeps_public_ip_and_region_code_when_no_mirror_is_available() {
         let address: MyIpAddress = serde_json::from_str(r#"{
             "ip":"2001:db8::42","location":{"country_code":"jp","country_name":"Japan"}
         }"#).unwrap();
         let selection = select(address.address(), 1, Some("Asia/Tokyo".into()), Some(None));
         assert_eq!(selection.ip, "2001:db8::42".parse().ok());
-        assert_eq!(selection.country.as_deref(), Some("Japan (JP)"));
+        assert_eq!(selection.region.as_deref(), Some("jp"));
         assert_eq!(selection.host(), "gizlet.io");
         assert_eq!(selection.origin(), "https://gizlet.io");
         assert!(selection.holds_on(1), "a complete answer holds while the network stays");
@@ -420,26 +412,31 @@ mod tests {
     }
 
     #[test]
-    fn uses_country_code_without_name_and_falls_back_when_location_is_missing() {
+    fn uses_region_code_without_name_and_ignores_names_without_a_valid_code() {
         let address: MyIpAddress = serde_json::from_str(r#"{"ip":"not an IP","location":{"country_code":"CN"}}"#).unwrap();
         let selection = select(address.address(), 1, None, Some(Some("gizlet.cc".into())));
         assert_eq!(selection.ip, None);
-        assert_eq!(selection.country.as_deref(), Some("CN"));
+        assert_eq!(selection.region.as_deref(), Some("cn"));
         assert_eq!(selection.host(), "gizlet.cc");
         assert_eq!(selection.origin(), "https://gizlet.cc");
 
-        let address: MyIpAddress = serde_json::from_str(r#"{"ip":"203.0.113.42"}"#).unwrap();
-        let selection = select(address.address(), 1, None, None);
-        assert_eq!(selection.ip, "203.0.113.42".parse().ok());
-        assert_eq!(selection.country, None);
-        assert_eq!(selection.host(), "gizlet.io");
-        assert_eq!(selection.origin(), "https://gizlet.io");
-        assert!(!selection.complete, "found again after RETRY");
+        for response in [
+            r#"{"ip":"203.0.113.42"}"#,
+            r#"{"ip":"203.0.113.42","location":{"country_code":"invalid","country_name":"China"}}"#,
+        ] {
+            let address: MyIpAddress = serde_json::from_str(response).unwrap();
+            let selection = select(address.address(), 1, None, None);
+            assert_eq!(selection.ip, "203.0.113.42".parse().ok());
+            assert_eq!(selection.region, None);
+            assert_eq!(selection.host(), "gizlet.io");
+            assert_eq!(selection.origin(), "https://gizlet.io");
+            assert!(!selection.complete, "found again after RETRY");
+        }
     }
 
     #[test]
     fn looks_up_again_when_the_mirror_table_was_unreadable() {
-        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()), country_name: None };
+        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()) };
         let mut selection = select(address, 7, Some("Asia/Shanghai".into()), None);
         assert_eq!(selection.host(), "gizlet.io");
         assert_eq!(selection.origin(), "https://gizlet.io");
@@ -450,7 +447,7 @@ mod tests {
 
     #[test]
     fn retries_an_unknown_zone_without_losing_the_ip_or_mirror() {
-        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("US".into()), country_name: None };
+        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("US".into()) };
         let mut selection = select(address, 7, None, Some(Some("mirror.test".into())));
         assert_eq!(selection.ip, "192.0.2.1".parse().ok());
         assert_eq!(selection.host(), "mirror.test");
@@ -462,19 +459,19 @@ mod tests {
     #[test]
     fn maps_ipip_locations_to_mirror_codes() {
         for (location, expected) in [
-            (r#"["中国","北京","北京","","联通"]"#, "CN"),
-            (r#"["中国香港","香港"]"#, "HK"),
-            (r#"["中国","澳门"]"#, "MO"),
-            (r#"["台湾"]"#, "TW"),
-            (r#"["日本","东京"]"#, "JP"),
-            (r#"["美国","加利福尼亚"]"#, "US"),
+            (r#"["中国","北京","北京","","联通"]"#, "cn"),
+            (r#"["中国香港","香港"]"#, "hk"),
+            (r#"["中国","澳门"]"#, "mo"),
+            (r#"["台湾"]"#, "tw"),
+            (r#"["日本","东京"]"#, "jp"),
+            (r#"["美国","加利福尼亚"]"#, "us"),
         ] {
             let response: IpipResponse = serde_json::from_str(&format!(
                 r#"{{"ret":"ok","data":{{"ip":"2001:db8::42","location":{location}}}}}"#
             )).unwrap();
             let selection = select(response.address().unwrap(), 1, None, Some(Some("mirror.test".into())));
             assert_eq!(selection.ip, "2001:db8::42".parse().ok());
-            assert!(selection.country.as_deref().unwrap().ends_with(&format!("({expected})")));
+            assert_eq!(selection.region.as_deref(), Some(expected));
             assert_eq!(selection.host(), "mirror.test");
         }
     }
@@ -487,9 +484,9 @@ mod tests {
                 if wait.recv_timeout(Duration::from_secs(5)).is_ok() {
                     return None;
                 }
-                Some(Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()), country_name: None })
+                Some(Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()) })
             },
-            || Some(Address { ip: "192.0.2.2".parse().ok(), country_code: Some("JP".into()), country_name: None }),
+            || Some(Address { ip: "192.0.2.2".parse().ok(), country_code: Some("JP".into()) }),
         );
         assert!(release.send(()).is_ok());
         assert_eq!(result.country_code.as_deref(), Some("JP"));
@@ -508,7 +505,6 @@ mod tests {
         );
         assert_eq!(result.ip, "203.0.113.42".parse().ok());
         assert_eq!(result.country_code, None);
-        assert_eq!(result.country_name, None);
     }
 
     #[test]
