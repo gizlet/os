@@ -29,7 +29,9 @@ pub const TEST_EXIT_SECONDS: f32 = 1.2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
     Home,
+    Games,
     Apps,
+    Learning,
     Services,
     ServiceDetails,
     /// The Store's home: featured lists and updates.
@@ -51,7 +53,9 @@ pub enum HomeRow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HomeButton {
+    Games,
     Apps,
+    Learning,
     Services,
     Store,
     ButtonTest,
@@ -60,12 +64,14 @@ pub enum HomeButton {
 }
 
 impl HomeButton {
-    pub const ALL: [HomeButton; 6] =
-        [HomeButton::Apps, HomeButton::Services, HomeButton::Store, HomeButton::ButtonTest, HomeButton::Settings, HomeButton::Power];
+    pub const ALL: [HomeButton; 8] =
+        [Self::Games, Self::Apps, Self::Learning, Self::Services, Self::Store, Self::ButtonTest, Self::Settings, Self::Power];
 
     pub fn title(self) -> T {
         match self {
+            HomeButton::Games => T::Games,
             HomeButton::Apps => T::Apps,
+            HomeButton::Learning => T::Learning,
             HomeButton::Services => T::Services,
             HomeButton::Store => T::Store,
             HomeButton::ButtonTest => T::ButtonTest,
@@ -792,7 +798,7 @@ impl App {
             home_id,
             grid_tile: self.grid_tile,
             grid_id: self.pages.iter().rev()
-                .find(|page| matches!(page, Page::Apps | Page::Services))
+                .find(|page| matches!(page, Page::Games | Page::Apps | Page::Learning | Page::Services))
                 .and_then(|page| self.grid_packages_on(*page).nth(self.grid_tile))
                 .map(|package| package.id().to_owned()),
             service_id: self.service_id.clone(),
@@ -838,7 +844,7 @@ impl App {
         } else {
             self.refocus_favorites(saved.home_id.as_deref());
         }
-        if let Some(&page) = self.pages.iter().rev().find(|page| matches!(page, Page::Apps | Page::Services)) {
+        if let Some(&page) = self.pages.iter().rev().find(|page| matches!(page, Page::Games | Page::Apps | Page::Learning | Page::Services)) {
             let index = saved.grid_id.as_deref()
                 .and_then(|id| self.grid_packages_on(page).position(|package| package.id() == id));
             self.grid_tile = index.unwrap_or_else(|| self.grid_tile.min(self.grid_packages_on(page).count().saturating_sub(1)));
@@ -1098,13 +1104,12 @@ impl App {
         }
         self.apps_stamp = stamp;
         let focused = self.favorite_at_focus();
-        let grid_id = (self.page() == Page::Apps)
-            .then(|| self.apps.get(self.grid_tile).map(|app| app.id().to_owned()))
-            .flatten();
+        let grid_id = self.grid_package().map(|package| package.id().to_owned());
+        self.store.refresh_origins();
         self.apps = self.library.scan();
         self.revision += 1;
         self.refocus_favorites(focused.as_deref());
-        if self.page() == Page::Apps {
+        if matches!(self.page(), Page::Games | Page::Apps | Page::Learning) {
             self.refocus_grid(grid_id.as_deref());
         }
     }
@@ -1905,7 +1910,7 @@ impl App {
         }
         match self.page() {
             Page::Home => self.home_input(input),
-            Page::Apps | Page::Services => self.grid_input(input),
+            Page::Games | Page::Apps | Page::Learning | Page::Services => self.grid_input(input),
             Page::Settings => self.settings_input(input),
             Page::ServiceDetails => self.service_details_input(input),
             Page::Store => self.store_input(input),
@@ -2094,9 +2099,13 @@ impl App {
                 }
                 (Action::A, HomeRow::Buttons) => {
                     match HomeButton::ALL[self.home_button] {
-                        HomeButton::Apps => {
+                        button @ (HomeButton::Games | HomeButton::Apps | HomeButton::Learning) => {
                             self.grid_tile = 0;
-                            self.push(Page::Apps);
+                            self.push(match button {
+                                HomeButton::Games => Page::Games,
+                                HomeButton::Learning => Page::Learning,
+                                _ => Page::Apps,
+                            });
                         }
                         HomeButton::Services => {
                             self.grid_tile = 0;
@@ -2121,9 +2130,17 @@ impl App {
     }
 
     fn grid_packages_on(&self, page: Page) -> impl Iterator<Item = &apps::App> {
-        let apps = if page == Page::Apps { self.apps.as_slice() } else { &[] };
+        let apps = self.apps.iter().filter(move |package| {
+            let origin = self.store.origins.get(package.id());
+            let category = origin.and_then(|origin| origin.category.as_deref()).or(package.manifest.category.as_deref());
+            page == match category {
+                Some("game") => Page::Games,
+                Some("learning") => Page::Learning,
+                _ => Page::Apps,
+            }
+        });
         let services = if page == Page::Services { self.installed_services() } else { &[] };
-        apps.iter().chain(services.iter().map(|service| &service.package))
+        apps.chain(services.iter().map(|service| &service.package))
     }
 
     fn grid_package(&self) -> Option<&apps::App> {
@@ -2155,8 +2172,8 @@ impl App {
                         let id = package.id().to_owned();
                         match (action, self.page()) {
                             (Action::X, _) => self.toggle_star(id),
-                            (_, Page::Apps) => self.launch(&id),
-                            _ => self.open_service(id),
+                            (_, Page::Services) => self.open_service(id),
+                            _ => self.launch(&id),
                         }
                         return;
                     }
@@ -2196,6 +2213,9 @@ impl App {
         if changed {
             self.revision += 1;
             self.refocus(focused);
+            if matches!(self.page(), Page::Games | Page::Learning | Page::Apps) {
+                self.refocus_grid(None);
+            }
         }
         let offers = self.store_offers().len();
         self.store.clamp_detail(offers);
@@ -4195,6 +4215,33 @@ mod tests {
             "target": apps::device_target(), "tier": "lite", "entry": "bin/app",
         });
         std::fs::write(dir.join(apps::MANIFEST), manifest.to_string()).unwrap();
+    }
+
+    #[test]
+    fn home_categories_open_disjoint_installed_grids() {
+        let prefix = test_prefix("home-categories");
+        let library = "dev.example.library";
+        let puzzle = "dev.example.puzzle";
+        let legacy = "dev.example.legacy";
+        for id in [library, puzzle, legacy] {
+            install_app(&prefix, id);
+        }
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.apps.iter_mut().find(|app| app.id() == puzzle).unwrap().manifest.category = Some("game".into());
+        app.store.origins.insert(library.into(), serde_json::from_value(serde_json::json!({
+            "repo": "github.com/idy/my-pocket-library", "category": "learning",
+            "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
+        })).unwrap());
+        assert_eq!(&HomeButton::ALL[..4], &[HomeButton::Games, HomeButton::Apps, HomeButton::Learning, HomeButton::Services]);
+        app.home_row = HomeRow::Buttons;
+        for (index, (page, expected)) in [(Page::Games, vec![puzzle]), (Page::Apps, vec![legacy]), (Page::Learning, vec![library]), (Page::Services, vec![])].into_iter().enumerate() {
+            app.home_button = index;
+            app.home_input(&press(Action::A));
+            assert_eq!(app.page(), page);
+            assert_eq!(app.grid_packages().map(|package| package.id()).collect::<Vec<_>>(), expected);
+            app.grid_input(&press(Action::B));
+        }
+        let _ = std::fs::remove_dir_all(prefix);
     }
 
     /// A device with the parent PIN 2468 and a child profile, Kid, that may

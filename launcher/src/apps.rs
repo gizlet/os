@@ -118,6 +118,7 @@ pub struct Manifest {
     runtime: Option<u32>,
     pub id: String,
     pub name: String,
+    pub category: Option<String>,
     pub version: String,
     pub tier: String,
     pub target: String,

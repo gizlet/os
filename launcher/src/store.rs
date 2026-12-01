@@ -240,6 +240,7 @@ pub struct Offer {
     pub id: String,
     pub name: String,
     pub kind: String,
+    pub category: Option<String>,
     pub version: String,
     pub tag: String,
     pub package: Package,
@@ -256,6 +257,7 @@ pub struct UpdateStatus {
     pub version: Option<String>,
     pub tag: Option<String>,
     pub kind: Option<String>,
+    pub category: Option<String>,
     pub name: Option<String>,
     #[serde(default)]
     pub names: BTreeMap<String, String>,
@@ -278,6 +280,7 @@ impl UpdateStatus {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Origin {
     pub repo: String,
+    pub category: Option<String>,
     /// GitHub's id for `repo` when installed; updates must come from the same repository.
     #[serde(default)]
     pub repository_id: Option<u64>,
@@ -308,6 +311,7 @@ fn install_stamp(library: &Library, id: &str) -> Option<String> {
 #[derive(Clone, Copy)]
 struct Source<'a> {
     repo: &'a str,
+    category: Option<&'a str>,
     repository_id: Option<u64>,
     id: &'a str,
     kind: Kind,
@@ -508,7 +512,7 @@ impl Store {
     pub fn install(&self, library: &Library, repo: &str, progress: &mut dyn FnMut(Progress)) -> Result<App, Error> {
         let offer = self.offer(repo)?;
         let kind = kind_of(&offer.kind)?;
-        let source = Source { repo: &offer.repo, repository_id: offer.repository_id, id: &offer.id, kind, replaces: None, version: &offer.version, tag: &offer.tag };
+        let source = Source { repo: &offer.repo, category: offer.category.as_deref(), repository_id: offer.repository_id, id: &offer.id, kind, replaces: None, version: &offer.version, tag: &offer.tag };
         self.install_package(library, source, &offer.package, progress)
     }
 
@@ -520,7 +524,7 @@ impl Store {
         if offer.id != id || offered != kind {
             return Err(Error::Other(format!("{repo} now offers {} as {}; open its page again", offer.id, apps::kind_word(offered))));
         }
-        let source = Source { repo: &offer.repo, repository_id: offer.repository_id, id: &offer.id, kind, replaces: None, version: &offer.version, tag: &offer.tag };
+        let source = Source { repo: &offer.repo, category: offer.category.as_deref(), repository_id: offer.repository_id, id: &offer.id, kind, replaces: None, version: &offer.version, tag: &offer.tag };
         self.install_package(library, source, &offer.package, progress)
     }
 
@@ -536,7 +540,7 @@ impl Store {
         }
         // The repository it came from, by GitHub's id when the API knows it now and did not then.
         let repository_id = update.repository_id.or_else(|| self.origin(&update.id).and_then(|o| o.repository_id));
-        let source = Source { repo: &update.repo, repository_id, id: &update.id, kind, replaces: Some(&update.installed), version, tag };
+        let source = Source { repo: &update.repo, category: update.category.as_deref(), repository_id, id: &update.id, kind, replaces: Some(&update.installed), version, tag };
         self.install_package(library, source, package, progress)
     }
 
@@ -582,7 +586,7 @@ impl Store {
             }
         }
         progress(Progress::Installing);
-        let origin = Origin { repo: repo.into(), repository_id: source.repository_id, version: source.version.into(), tag: source.tag.into(), sha256: sha256.clone() };
+        let origin = Origin { repo: repo.into(), category: source.category.map(str::to_owned), repository_id: source.repository_id, version: source.version.into(), tag: source.tag.into(), sha256: sha256.clone() };
         let installed = self.install_recorded(library, id, Some(origin), || library.install_as(&file, id, source.kind).map_err(Error::Other));
         let _ = fs::remove_file(&file);
         installed
@@ -780,6 +784,23 @@ impl Store {
             statuses.retain(|u| !answer.gizlets.iter().any(|a| a.id == u.id));
             ask.retain(|one| answer.gizlets.iter().any(|u| u.status == "no_package" && one["id"] == u.id.as_str()));
             statuses.extend(answer.gizlets);
+        }
+        let _lock = self.lock(library)?;
+        let mut current = self.origins();
+        let mut changed = false;
+        for update in &statuses {
+            if !matches!(update.status.as_str(), "current" | "update") || update.category.is_none() {
+                continue;
+            }
+            if let Some(origin) = current.get_mut(&update.id) {
+                if Some(&*origin) == origins.get(&update.id) && origin.repo == update.repo && origin.category != update.category {
+                    origin.category.clone_from(&update.category);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            write_atomic(&self.dir.join("origins.json"), &serde_json::to_vec_pretty(&current).map_err(other)?).map_err(other)?;
         }
         Ok(statuses)
     }
@@ -1145,7 +1166,7 @@ mod tests {
         let library = Library::new(dir.join("prefix"));
         let store = Store::with_api(&library, "http://127.0.0.1:9");
         let id = "dev.example.hello";
-        let origin = |version: &str| Origin { repo: "github.com/a/b".into(), repository_id: Some(7), version: version.into(), tag: format!("v{version}"), sha256: "0".repeat(64) };
+        let origin = |version: &str| Origin { repo: "github.com/a/b".into(), category: None, repository_id: Some(7), version: version.into(), tag: format!("v{version}"), sha256: "0".repeat(64) };
         let journal = |origin: Option<Origin>| {
             let before = install_stamp(&library, id);
             write_atomic(&store.pending_path(), &serde_json::to_vec(&Pending { id: id.into(), origin, before }).unwrap()).unwrap();
@@ -1181,7 +1202,7 @@ mod tests {
         let _ = fs::remove_dir_all(&prefix);
         let library = Library::new(prefix.clone());
         let store = Store::with_api(&library, "http://127.0.0.1:9");
-        let origin = Origin { repo: "github.com/a/b".into(), repository_id: Some(42), version: "1.0.0".into(), tag: "v1.0.0".into(), sha256: "0".repeat(64) };
+        let origin = Origin { repo: "github.com/a/b".into(), category: None, repository_id: Some(42), version: "1.0.0".into(), tag: "v1.0.0".into(), sha256: "0".repeat(64) };
         store.set_origin("dev.a.b", Some(origin.clone())).unwrap();
         assert_eq!(Store::with_api(&library, API).origin("dev.a.b"), Some(origin));
         store.set_origin("dev.a.b", None).unwrap();

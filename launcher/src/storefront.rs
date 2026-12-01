@@ -375,6 +375,7 @@ impl Storefront {
     fn with_store(store: Store, prefix: PathBuf, jobs: Jobs) -> Storefront {
         let (send, work) = mpsc::channel();
         Storefront {
+            origins: store.origins(),
             store,
             prefix,
             send,
@@ -384,7 +385,6 @@ impl Storefront {
             home_asked: f64::NEG_INFINITY,
             home_pending: false,
             updates: Vec::new(),
-            origins: BTreeMap::new(),
             rows: Vec::new(),
             row: 0,
             cols: Vec::new(),
@@ -437,7 +437,7 @@ impl Storefront {
 
     /// The Store opens: the lists, unless read a moment ago, and the updates.
     pub fn enter(&mut self, now: f64) {
-        self.origins = self.store.origins();
+        self.refresh_origins();
         let stale = now - self.home_asked >= HOME_FRESH || !matches!(self.home, Load::Ready(_)) || self.saved;
         if stale {
             self.reload(now);
@@ -464,6 +464,10 @@ impl Storefront {
             }
         }
         self.spawn(|store| Done::Home(store.featured()));
+    }
+
+    pub fn refresh_origins(&mut self) {
+        self.origins = self.store.origins();
     }
 
     fn check_updates(&self) {
@@ -501,6 +505,7 @@ impl Storefront {
                     }
                 }
                 Done::Updates(Ok(updates)) => {
+                    self.refresh_origins();
                     self.updates = updates;
                     self.rebuild();
                 }
@@ -930,6 +935,7 @@ fn update_card(update: &UpdateStatus) -> Summary {
         "name": update.name.clone().unwrap_or_else(|| update.id.clone()),
         "names": update.names,
         "kind": update.kind.clone().unwrap_or_else(|| "app".into()),
+        "category": update.category,
         "color": update.color,
         "device_icon_url": update.device_icon_url,
         "version": update.version,

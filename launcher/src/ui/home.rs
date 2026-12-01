@@ -76,18 +76,21 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     // System buttons, centered.
     let n = HomeButton::ALL.len() as f32;
-    let row_w = n * BUTTON_D + (n - 1.0) * BUTTON_GAP;
+    let gap = ((p.w - MARGIN * 2.0 - n * BUTTON_D) / (n - 1.0)).clamp(0.0, BUTTON_GAP);
+    let row_w = n * BUTTON_D + (n - 1.0) * gap;
     let cy = metrics(p, app).buttons_cy;
     let pop = ui.button_pop.update((1, app.home_button), dt);
     for (i, b) in HomeButton::ALL.iter().enumerate() {
-        let cx = p.w / 2.0 - row_w / 2.0 + BUTTON_D / 2.0 + i as f32 * (BUTTON_D + BUTTON_GAP);
+        let cx = p.w / 2.0 - row_w / 2.0 + BUTTON_D / 2.0 + i as f32 * (BUTTON_D + gap);
         let focused = !on_tiles && app.home_button == i;
         let r = BUTTON_D / 2.0;
         p.shadow(cx - r, cy - r, BUTTON_D, BUTTON_D, r, 8.0, 0.5);
         p.circle(cx, cy, r, pal.surface);
         let (hole, s) = (pal.surface, 38.0);
         match b {
+            HomeButton::Games => icons::gamepad(p, cx, cy, s, pal.accent, hole),
             HomeButton::Apps => icons::grid(p, cx, cy, s * 0.9, pal.accent),
+            HomeButton::Learning => icons::book(p, cx, cy, s, pal.accent, hole),
             HomeButton::Services => icons::chip(p, cx, cy, s * 0.9, pal.dim, hole),
             HomeButton::Store => icons::bag(p, cx, cy, s, pal.warm, hole),
             HomeButton::ButtonTest => icons::gamepad(p, cx, cy, s * 1.05, pal.success, hole),
@@ -202,7 +205,13 @@ fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, 
 pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let services = app.page() == Page::Services;
     let pal = p.pal;
-    chrome::page_title(p, app.t(if services { T::Services } else { T::Apps }));
+    let title = match app.page() {
+        Page::Games => T::Games,
+        Page::Learning => T::Learning,
+        Page::Services => T::Services,
+        _ => T::Apps,
+    };
+    chrome::page_title(p, app.t(title));
     chrome::status(p, app);
     let mut hints = vec![("B", app.t(T::Back))];
     let count = app.grid_packages().count();
@@ -220,6 +229,8 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 }
             }
             (true, _) => empty_card(p, app, T::NoServices, T::NoServicesBody, icons::chip),
+            _ if app.page() == Page::Learning => empty_card(p, app, T::NoLearning, T::CategoryEmptyBody, icons::book),
+            _ if app.page() == Page::Games => empty_card(p, app, T::NoGames, T::CategoryEmptyBody, icons::gamepad),
             _ => empty_card(p, app, T::EmptyTitle, T::EmptyBody, icons::gamepad),
         }
         chrome::hints(p, app, &hints);
