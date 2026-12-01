@@ -3,7 +3,7 @@
 use super::chrome::{self, MARGIN};
 use super::tile::Tile;
 use super::{approach, Ui};
-use crate::app::{App, HomeButton, HomeRow, Page};
+use crate::app::{App, HomeButton, HomeRow, KidsButton, Page};
 use crate::apps::{App as Package, Kind};
 use crate::fonts::Weight;
 use crate::i18n::T;
@@ -71,7 +71,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if favorites.is_empty() {
         empty_card(p, app, T::NoFavorites, T::NoFavoritesBody, icons::gamepad);
     } else {
-        shelf(ui, p, app, &favorites, on_tiles, dt);
+        shelf(ui, p, app, &favorites, app.t(T::Favorites), on_tiles, dt);
     }
 
     // System buttons, centered.
@@ -104,6 +104,81 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 
     chrome::hints(p, app, &[("A", app.t(T::Ok))]);
+}
+
+/// Kids mode: a greeting, the allowed apps, and big buttons for brightness,
+/// volume, power and the parent.
+pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
+    let pal = p.pal;
+    let status_left = chrome::status(p, app);
+    let hello = T::KidsHello.fmt(app.lang(), &[&app.current_profile_label()]);
+    let hello = p.fit(&hello, status_left - MARGIN - 24.0, 34.0, Weight::Display);
+    chrome::page_title(p, &hello);
+    let on_tiles = app.home_row == HomeRow::Tiles;
+
+    let apps = app.kids_apps();
+    if apps.is_empty() {
+        empty_card(p, app, T::KidsEmptyTitle, T::KidsEmptyBody, icons::gamepad);
+    } else {
+        shelf(ui, p, app, &apps, app.t(T::Apps), on_tiles, dt);
+    }
+
+    let n = KidsButton::ALL.len() as f32;
+    let d = BUTTON_D * 1.1;
+    let gap = BUTTON_GAP * 1.6;
+    let row_w = n * d + (n - 1.0) * gap;
+    let cy = metrics(p, app).buttons_cy;
+    let pop = ui.button_pop.update((3, app.home_button), dt);
+    let snapshot = app.snapshot.as_ref();
+    for (i, b) in KidsButton::ALL.iter().enumerate() {
+        let cx = p.w / 2.0 - row_w / 2.0 + d / 2.0 + i as f32 * (d + gap);
+        let focused = !on_tiles && app.home_button == i;
+        let r = d / 2.0;
+        p.shadow(cx - r, cy - r, d, d, r, 8.0, 0.5);
+        p.circle(cx, cy, r, pal.surface);
+        let level = match b {
+            KidsButton::Brightness => snapshot.and_then(|s| s.brightness.as_ref().ok()).copied(),
+            KidsButton::Volume => snapshot.and_then(|s| s.volume.as_ref().ok()).copied(),
+            _ => None,
+        };
+        let s = 40.0;
+        match b {
+            KidsButton::Brightness => icons::sun(p, cx, cy, s, pal.warm),
+            KidsButton::Volume => icons::speaker(p, cx, cy, s, pal.accent),
+            KidsButton::Power => icons::power(p, cx, cy, s * 0.95, pal.dim),
+            KidsButton::Parent => icons::lock(p, cx, cy, s * 0.9, pal.dim),
+        }
+        // The level fills the button's rim, clockwise from the top.
+        if let Some(level) = level {
+            p.ring(cx, cy, r - 6.0, r - 2.0, 0.0, 360.0, alpha(pal.line, 0.9));
+            if level > 0.0 {
+                p.ring(cx, cy, r - 6.0, r - 2.0, -90.0, -90.0 + level * 360.0, if *b == KidsButton::Brightness { pal.warm } else { pal.accent });
+            }
+        }
+        let adjusting = app.kids_adjust == Some(*b);
+        if focused {
+            let g = 5.0 + pop * 3.0;
+            let c = focus_color(p);
+            p.ring(cx, cy, r + g, r + g + 5.0, 0.0, 360.0, c);
+            p.ring(cx, cy, r + g + 5.0, r + g + 10.0, 0.0, 360.0, alpha(c, 0.18));
+            let label = match level {
+                Some(level) => format!("{} {}%", app.t(b.title()), (level * 100.0).round()),
+                None => app.t(b.title()).to_string(),
+            };
+            p.text_center(&label, cx, cy + r + 34.0, 23.0, Weight::Regular, pal.text);
+        }
+        if adjusting {
+            let c = focus_color(p);
+            icons::chevron(p, cx - r - 30.0, cy, 18.0, false, c);
+            icons::chevron(p, cx + r + 30.0, cy, 18.0, true, c);
+        }
+    }
+
+    if app.kids_adjust.is_some() {
+        chrome::hints(p, app, &[("←→", app.t(T::Change)), ("A", app.t(T::KidsDone))]);
+    } else {
+        chrome::hints(p, app, &[("A", app.t(T::Ok))]);
+    }
 }
 
 fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, f32, f32, f32, Color, Color)) {
@@ -203,7 +278,7 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 }
 
 /// Favorites as square tiles in one row, scrolled to keep focus in view.
-fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], on_tiles: bool, dt: f32) {
+fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], heading: &str, on_tiles: bool, dt: f32) {
     let pal = p.pal;
     let Metrics { tiles_y: y, tile: size, .. } = metrics(p, app);
     let n = packages.len();
@@ -221,7 +296,7 @@ fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], on_tile
     let pop = ui.tile_pop.update((2, app.home_tile), dt);
     let lang = app.lang_code();
 
-    p.text_mid(app.t(T::Favorites), MARGIN, y - 32.0, 30.0, Weight::Display, if on_tiles { focus_color(p) } else { pal.dim });
+    p.text_mid(heading, MARGIN, y - 32.0, 30.0, Weight::Display, if on_tiles { focus_color(p) } else { pal.dim });
     for (i, a) in packages.iter().enumerate() {
         let x = ui.shelf_x + i as f32 * step;
         if x + size < 0.0 || x > p.w {

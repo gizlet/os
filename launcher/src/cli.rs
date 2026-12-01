@@ -407,6 +407,8 @@ fn print_status(library: &Library, service: &Service) {
 
 /// Runs the app in the foreground with the launcher's language and A/B choice.
 fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
+    // Every launch, from the launcher's start script too, asks the parental controls.
+    crate::parental::check_launch(library.prefix(), id)?;
     let settings = settings::current();
     // Held until the program exits, so `gizlet install` and `uninstall` refuse meanwhile.
     let (program, mut cmd, running) = if library.is_service(id) {
@@ -450,6 +452,7 @@ fn start(library: &Library, id: &str) -> Result<(), String> {
     } else {
         library.open_for_run(id)?;
     }
+    crate::parental::check_launch(library.prefix(), id)?;
     if !launcher_running() {
         return Err(format!("no launcher is on the screen; use gizlet run {id}"));
     }
