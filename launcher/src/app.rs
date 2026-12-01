@@ -2699,10 +2699,14 @@ impl App {
                 self.toast(self.t(T::StoreMirrorInvalid));
                 return;
             }
-            if matches!(purpose, keyboard::Purpose::StoreLink(_)) && text.trim().is_empty() {
-                let prompt = kb.title.clone();
-                self.toast(prompt);
-                return;
+            // A lookup by GitHub repository needs its owner too; the prompt says how.
+            if let keyboard::Purpose::StoreLink(mode) = &purpose {
+                let link = text.trim();
+                if link.is_empty() || (*mode == keyboard::StoreLink::Github && !link.contains('/')) {
+                    let prompt = kb.title.clone();
+                    self.toast(prompt);
+                    return;
+                }
             }
             let naming = match &purpose {
                 keyboard::Purpose::ProfileName(id) => Some(id.clone()),
@@ -2740,8 +2744,14 @@ impl App {
                         self.push(Page::StoreSearch);
                     }
                 }
-                keyboard::Purpose::StoreLink(_) => {
-                    self.store.resolve(text);
+                keyboard::Purpose::StoreLink(mode) => {
+                    // A Short ID is looked up as one, even with a '.' that would read as an address.
+                    let link = text.trim();
+                    let link = match mode {
+                        keyboard::StoreLink::ShortId if !link.contains('/') => format!("gizlet.io/{}", link.to_ascii_lowercase()),
+                        _ => link.to_string(),
+                    };
+                    self.store.resolve(link);
                     self.toast(self.t(T::StoreOpening));
                 }
                 keyboard::Purpose::StoreMirror => self.set_store_mirror(&text),
@@ -3391,6 +3401,19 @@ mod tests {
         assert!(!app.can_leave());
         assert!(app.update(&input, 0.01));
         assert!(app.dialog.is_some());
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn github_lookup_needs_an_owner() {
+        let prefix = test_prefix("github-lookup-owner");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let purpose = keyboard::Purpose::StoreLink(keyboard::StoreLink::Github);
+        app.keyboard = Some(Keyboard::text(app.t(T::StoreLinkGithubPrompt).into(), purpose, "overeaten"));
+        app.keyboard_input(&Input { text: vec![TextEvent::Submit], ..Input::default() });
+        assert!(app.keyboard.is_some(), "the keyboard stays open to add the owner");
+        assert_eq!(app.store.resolving, None, "nothing is looked up");
+        assert_eq!(app.toasts.last().map(|toast| toast.text.as_str()), Some(app.t(T::StoreLinkGithubPrompt)));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

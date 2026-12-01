@@ -1107,9 +1107,10 @@ impl Library {
     /// dropped, for running its settings program; it waits while an update
     /// holds the lock, and refuses a service without settings.
     pub fn open_settings(&self, id: &str) -> Result<(App, File), String> {
-        self.find_service(id)?;
-        // An update cut short is finished first, so its settings never run unconfirmed.
+        // An update cut short is finished first, so its settings never run unconfirmed
+        // and a service it moved aside is found again.
         self.recover_if_free();
+        self.find_service(id)?;
         let path = self.settings_lock(id);
         let file = loop {
             let file = apps::lock_shared(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1335,6 +1336,33 @@ pub(crate) mod tests {
         let err = lib.install(&package(&dir, &m.to_string(), &[])).unwrap_err();
         assert!(err.contains("no such executable"), "{err}");
         assert!(!lib.services_dir().join(A).exists() && !units.lock().unwrap().text.contains_key(&unit(A)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_program_packed_without_its_mode_still_installs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("svc-settings-mode");
+        let (lib, _units) = library(&dir);
+        let mut m: serde_json::Value = serde_json::from_str(&manifest_v(A, Some(2), Some("service"))).unwrap();
+        m["settings"] = "bin/settings".into();
+        // Recorded as 0644, as a zipper that keeps no Unix modes leaves every file.
+        let installed = lib.install(&package(&dir, &m.to_string(), &[("bin/settings", b"#!/bin/sh\n", 0o100644)])).unwrap();
+        let mode = fs::metadata(installed.dir.join("bin/settings")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[test]
+    fn settings_open_after_an_update_cut_short_before_its_package_was_placed() {
+        let dir = temp("svc-settings-cut-short");
+        let (lib, _units) = library(&dir);
+        lib.install(&service(&dir, A, "0.1.0")).unwrap();
+        // Cut short between moving the installed version aside and placing the new one.
+        fs::rename(lib.services_dir().join(A), lib.backup_in(&lib.services_dir(), A)).unwrap();
+        assert!(!lib.is_service(A));
+        let (package, _open) = lib.open_settings(A).unwrap();
+        assert_eq!(package.manifest.version, "0.1.0");
+        assert!(lib.is_service(A));
     }
 
     #[test]

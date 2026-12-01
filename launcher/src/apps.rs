@@ -944,6 +944,12 @@ pub fn unpack(package: &Path, dest: &Path) -> Result<Manifest, String> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", entry.display()))?;
+        // A service's settings program runs like its entry, whatever mode the zip recorded.
+        if manifest.kind() == Kind::Service {
+            if let Some(settings) = manifest.settings.as_ref().map(|s| dest.join(s)).filter(|p| p.is_file()) {
+                fs::set_permissions(&settings, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", settings.display()))?;
+            }
+        }
     }
     Ok(manifest)
 }

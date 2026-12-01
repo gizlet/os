@@ -355,6 +355,7 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
         ["enable", id] => report(library.set_service_boot(id, true)?),
         ["disable", id] => report(library.set_service_boot(id, false)?),
         ["settings", id, args @ ..] => {
+            library.recover_if_free();
             library.find_service(id)?;
             run(library, id, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
         }
@@ -408,6 +409,8 @@ fn print_status(library: &Library, service: &Service) {
 /// The app, or the service whose settings program runs, for `gizlet run` and
 /// `start`, with its lock held shared until dropped.
 fn open_program(library: &Library, id: &str) -> Result<(apps::App, std::fs::File), String> {
+    // An update cut short may have moved a service aside: put it back before telling the two apart.
+    library.recover_if_free();
     if library.is_service(id) {
         library.open_settings(id)
     } else {
