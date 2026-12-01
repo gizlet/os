@@ -6,7 +6,7 @@
 //! `gizlet-switch`, which keeps the choice on the data partition so it holds
 //! again after a reboot.
 
-use super::timezone::AutoZone;
+use super::timezone::{valid_zone, AutoZone};
 use super::util::{columns, on_path, run, run_for, strip_ansi};
 use super::*;
 use std::fs;
@@ -580,6 +580,8 @@ struct GizletClock {
 
 /// systemd-timesyncd creates this once it has set the clock from the network.
 const TIME_SYNCED: &str = "/run/systemd/timesync/synchronized";
+const LOCAL_TIME: &str = "/run/gizlet-localtime";
+const ZONE_INFO: &str = "/usr/share/zoneinfo";
 
 impl GizletClock {
     fn detect() -> Result<GizletClock, Missing> {
@@ -588,26 +590,49 @@ impl GizletClock {
         }
         Ok(GizletClock { auto: AutoZone::new("/data/device/settings".into()) })
     }
+
+    fn apply_automatic(&self, network: &[Link], stored: &str) -> AutoTimeZone {
+        use gizlet_launcher::{network, sites};
+
+        if network.is_empty() {
+            return AutoTimeZone::Unavailable;
+        }
+        let Some(selection) = sites::cached_on(network::key(network)) else {
+            return AutoTimeZone::Detecting;
+        };
+        let directory = Path::new(ZONE_INFO);
+        let Some(zone) = selection.time_zone.as_deref().filter(|zone| valid_zone(directory, zone)) else {
+            return AutoTimeZone::Unavailable;
+        };
+        let applied = fs::read_link(LOCAL_TIME).is_ok_and(|path| path == directory.join(zone));
+        if stored != zone {
+            match self.auto.update(zone) {
+                Ok(true) => {}
+                Ok(false) => return AutoTimeZone::Unavailable,
+                Err(error) => return AutoTimeZone::Failed(error.to_string()),
+            }
+        }
+        if !applied {
+            if let Err(error) = run(SWITCH, &["apply-timezone"]) {
+                return AutoTimeZone::Failed(error);
+            }
+        }
+        AutoTimeZone::Applied
+    }
 }
 
 impl Clock for GizletClock {
-    fn state(&mut self) -> Result<ClockState, String> {
-        let automatic = self.auto.enabled();
-        let mut zone = run(SWITCH, &["timezone"])?.trim().to_string();
-        let network = gizlet_launcher::network::key(&gizlet_launcher::network::links());
-        if let Some(detected) = self.auto.poll(automatic, network) {
-            let is_applied = fs::read_link("/run/gizlet-localtime")
-                .is_ok_and(|path| path == Path::new("/usr/share/zoneinfo").join(&detected));
-            if (zone != detected || !is_applied)
-                && self.auto.update(&detected).unwrap_or(false)
-            {
-                if !is_applied {
-                    let _ = run(SWITCH, &["apply-timezone"]);
-                }
-                zone = run(SWITCH, &["timezone"])?.trim().to_string();
-            }
-        }
-        Ok(ClockState { zone, automatic: self.auto.enabled(), synced: Path::new(TIME_SYNCED).exists() })
+    fn state(&mut self, network: &[Link]) -> Result<ClockState, String> {
+        let stored = run(SWITCH, &["timezone"])?;
+        let automatic = self.auto.enabled().then(|| self.apply_automatic(network, stored.trim()));
+        let zone = fs::read_link(LOCAL_TIME).ok()
+            .and_then(|path| path.strip_prefix(ZONE_INFO).ok()?.to_str().map(str::to_owned))
+            .unwrap_or_else(|| stored.trim().to_owned());
+        Ok(ClockState {
+            zone,
+            automatic: automatic.filter(|_| self.auto.enabled()),
+            synced: Path::new(TIME_SYNCED).exists(),
+        })
     }
 
     fn set_zone(&mut self, zone: &str) -> Result<(), String> {
@@ -619,7 +644,6 @@ impl Clock for GizletClock {
             return self.auto.enable(current.trim()).map_err(|error| error.to_string());
         }
         run(SWITCH, &["timezone", zone])?;
-        self.auto.reset();
         Ok(())
     }
 }

@@ -999,22 +999,29 @@ impl App {
     }
 
     fn update_source(&mut self) {
-        if let Some(work) = &self.source_work {
-            match work.try_recv() {
-                Ok(source) => self.source = Some(source),
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => {}
-            }
-            self.source_work = None;
-            self.revision += 1;
-        }
-        // The public IP belongs to the network: it is shown until the device's
-        // connections change, and looked up again only then.
         let Some(snapshot) = &self.snapshot else { return };
         let network = network::key(&snapshot.network);
         let online = !snapshot.network.is_empty() || !network::SUPPORTED;
+        let automatic = !snapshot.simulated && self.zone_switching.as_deref().map_or_else(
+            || snapshot.clock.as_ref().is_ok_and(|clock| clock.automatic.is_some()),
+            |zone| zone == AUTO_TIME_ZONE,
+        );
         if self.source.as_ref().is_some_and(|source| !source.is_on(network)) {
             self.source = None;
+            self.revision += 1;
+        }
+        if let Some(work) = &self.source_work {
+            match work.try_recv() {
+                Ok(source) if source.is_on(network) => {
+                    self.source = Some(source);
+                    if automatic {
+                        self.system.send(Request::Refresh);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                _ => {}
+            }
+            self.source_work = None;
             self.revision += 1;
         }
         let shown = self.page() == Page::Settings
@@ -1023,7 +1030,7 @@ impl App {
                 Category::System => self.updates.is_some(),
                 _ => false,
             };
-        if shown && online && !self.source.as_ref().is_some_and(|source| source.holds_on(network)) {
+        if (shown || automatic) && online && !self.source.as_ref().is_some_and(|source| source.holds_on(network)) {
             self.lookup_source(network, false);
         }
     }
@@ -2503,8 +2510,22 @@ impl App {
                         let listed = Zone::find(current);
                         items.push(Item::new(ItemId::TimeZone(AUTO_TIME_ZONE.into()), t(T::TimeZoneAuto), ItemValue::Radio(automatic)));
                         if automatic {
+                            use crate::system::AutoTimeZone;
+
                             let zone = Zone::find(&c.zone).map_or_else(|| c.zone.clone(), |zone| zone.label(l));
                             items.push(Item::info(t(T::TimeZoneCurrent), zone));
+                            match &c.automatic {
+                                None | Some(AutoTimeZone::Detecting) => {
+                                    items.push(Item::info(t(T::TimeZoneLookup), t(T::SourceDetecting)));
+                                }
+                                Some(AutoTimeZone::Unavailable) => {
+                                    items.push(Item::info(t(T::TimeZoneLookup), t(T::SourceUnavailable)));
+                                }
+                                Some(AutoTimeZone::Failed(error)) => {
+                                    items.push(Item::notice(t(T::TimeZoneApplyFailed), error));
+                                }
+                                Some(AutoTimeZone::Applied) => {}
+                            }
                         } else if listed.is_none() {
                             items.push(Item::new(ItemId::TimeZone(current.into()), current, ItemValue::Radio(true)));
                         }
@@ -2966,6 +2987,33 @@ mod tests {
         assert_eq!(app.snapshot.as_ref().unwrap().ip().as_deref(), Some("10.0.0.2"));
         for category in [Category::System, Category::Store, Category::Wifi] {
             assert!(!app.settings_items(category).iter().any(|item| item.label == app.t(T::PublicIp)), "{category:?}");
+        }
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn time_settings_keep_showing_the_current_zone_while_automatic_detection_runs() {
+        use crate::system::{AutoTimeZone, ClockState};
+
+        let prefix = test_prefix("automatic-zone");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut snapshot = crate::system::probe(std::env::temp_dir());
+        let current = "Example/Current";
+        for (status, label) in [
+            (AutoTimeZone::Detecting, Some(T::SourceDetecting)),
+            (AutoTimeZone::Unavailable, Some(T::SourceUnavailable)),
+            (AutoTimeZone::Failed("apply failed".into()), None),
+            (AutoTimeZone::Applied, None),
+        ] {
+            snapshot.clock = Ok(ClockState { zone: current.into(), automatic: Some(status.clone()), synced: true });
+            app.snapshot = Some(snapshot.clone());
+            let items = app.settings_items(Category::Time);
+            assert!(items.contains(&Item::info(app.t(T::TimeZoneCurrent), current)));
+            let lookup = items.iter().find(|item| item.label == app.t(T::TimeZoneLookup));
+            assert_eq!(lookup.cloned(), label.map(|label| Item::info(app.t(T::TimeZoneLookup), app.t(label))));
+            if let AutoTimeZone::Failed(error) = status {
+                assert!(items.contains(&Item::notice(app.t(T::TimeZoneApplyFailed), error)));
+            }
         }
         let _ = std::fs::remove_dir_all(prefix);
     }

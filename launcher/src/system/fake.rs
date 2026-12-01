@@ -162,8 +162,8 @@ struct FakeClock {
 }
 
 impl Clock for FakeClock {
-    fn state(&mut self) -> Result<ClockState, String> {
-        Ok(ClockState { zone: self.zone.clone(), automatic: self.automatic, synced: true })
+    fn state(&mut self, _: &[Link]) -> Result<ClockState, String> {
+        Ok(ClockState { zone: self.zone.clone(), automatic: self.automatic.then_some(AutoTimeZone::Applied), synced: true })
     }
     fn set_zone(&mut self, zone: &str) -> Result<(), String> {
         self.automatic = zone == AUTO_TIME_ZONE;

@@ -282,6 +282,8 @@ strings! {
     TimeZone => "时区", "Time Zone";
     TimeZoneAuto => "自动（按公网 IP）", "Automatic (Public IP)";
     TimeZoneCurrent => "当前时区", "Current Time Zone";
+    TimeZoneLookup => "公网 IP 时区", "Public IP Time Zone";
+    TimeZoneApplyFailed => "无法应用自动时区", "Could not apply the automatic time zone";
     About => "关于本机", "About";
     Version => "Launcher 版本", "Launcher Version";
     DevelopmentBuild => "开发构建", "Development build";
