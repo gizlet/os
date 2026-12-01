@@ -24,7 +24,7 @@ irm https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36s/fla
 
 ## Local images and display validation
 
-Build `:gizlet-os-r36s` to produce `gizlet-os-r36s.img`. Run this board's `flash.sh --image FILE` to write a local `.img` or `.img.gz`, or set `GIZLET_IMAGE` for `flash.ps1`. To validate the display, write the standard image to a blank TF1 card and cold boot to the Launcher.
+Build `//targets/sd_image/gameconsole/r36s:gizlet-os-r36s` with `--config=r36s` to produce `gizlet-os-r36s.img`. Run this board's `flash.sh --image FILE` to write a local `.img` or `.img.gz`, or set `GIZLET_IMAGE` for `flash.ps1`. To validate the display, write the standard image to a blank TF1 card and cold boot to the Launcher.
 
 ## Display support
 

@@ -46,13 +46,18 @@ main() {
         command -v jq >/dev/null || { printf '%s\n' 'Install jq to read the release metadata.' >&2; exit 1; }
         tag=$(curl -fsS --proto '=https' https://gizlet.io/api/v1/os/releases/latest | jq -er '.tag | select(type == "string")') ||
             { printf '%s\n' 'Cannot load the latest Gizlet OS release. / 无法加载最新的 Gizlet OS 版本。' >&2; exit 1; }
-        [[ "$tag" =~ ^v(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}$ ]] ||
+        [[ "${tag}" =~ ^v(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}$ ]] ||
             { printf '%s\n' 'Invalid Gizlet OS release tag.' >&2; exit 1; }
-        entry=$(curl -fsS --proto '=https' "https://gizlet.io/assets/releases/$tag/flash.sh") ||
+        entry=$(curl -fsS --proto '=https' "https://gizlet.io/assets/releases/${tag}/flash.sh") ||
             { printf '%s\n' 'Cannot load the Gizlet OS flash script.' >&2; exit 1; }
         if [ -n "${lang}" ]; then entry_args+=(--lang "${lang}"); fi
         bash -s -- "${entry_args[@]}" -- ${original_args[@]+"${original_args[@]}"} <<< "${entry}"
         return
+    fi
+    # The release flash script always passes the release image, which would
+    # replace the local one.
+    if [ -n "${image}" ] && [ -n "${GIZLET_IMAGE_URL:-}" ]; then
+        die "$(m "--image cannot be used through the release flash script; run this board's flash.sh directly" "--image 不能经由发布版写卡脚本使用，请直接运行这个设备的 flash.sh")"
     fi
     [ -r /dev/tty ] || { printf '%s\n' 'error: run this from a terminal / 请在终端里运行' >&2; exit 1; }
 
@@ -63,11 +68,15 @@ main() {
         *) die "$(m "unsupported system $(uname -s); on Windows use flash.ps1" "不支持 $(uname -s)；Windows 请用 flash.ps1")" ;;
     esac
     find_disks
-    [ -z "${dry_run}" ] || exit 0
+    if [ -n "${dry_run}" ]; then
+        # A disk given with --disk is checked as a real run would check it.
+        [ -z "${disk}" ] || choose_disk
+        exit 0
+    fi
     choose_disk
     choose_mode
     work=$(mktemp -d)
-    trap 'rm -rf "${work}"' EXIT
+    trap cleanup EXIT
     if [ "${mode}" = update ]; then confirm_update; else confirm_erase; fi
     get_image
     write_card
@@ -78,10 +87,20 @@ m() { if [ "${lang}" = zh ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
 say() { printf '%s\n' "$*" >&2; }
 die() {
     say "$(m error 错误): $*"
-    # An update stopped after it saved the boot partition's own files: they
-    # stay outside the work directory, which is removed on exit.
-    [ -z "${boot_backup:-}" ] || say "$(m "The boot partition's own files (authorized_keys, setup.ini) are kept in ${boot_backup}; copy them back after writing the card again." "启动分区上原有的文件（authorized_keys、setup.ini）保存在 ${boot_backup}，重新写卡后请自行复制回去。")"
     exit 1
+}
+# cleanup: the EXIT trap, run also on Ctrl-C or a closed terminal. It removes
+# the work directory, but first unmounts the boot partition, which Linux mounts
+# inside it: rm -rf would delete the card's own files. An update stopped after
+# it saved the boot partition's own files says where they are: they stay
+# outside the work directory.
+cleanup() {
+    if [ -z "${boot_mounted:-}" ] || as_root umount "${boot_dir}" 2>/dev/null || as_root umount -l "${boot_dir}" 2>/dev/null; then
+        rm -rf "${work}"
+    else
+        say "$(m "Warning: the boot partition is still mounted at ${boot_dir}; unmount it, then remove ${work}" "警告：启动分区仍挂载在 ${boot_dir}，请先卸载它，再删除 ${work}")"
+    fi
+    [ -z "${boot_backup:-}" ] || say "$(m "The boot partition's own files (authorized_keys, setup.ini) are kept in ${boot_backup}; copy them back after writing the card again." "启动分区上原有的文件（authorized_keys、setup.ini）保存在 ${boot_backup}，重新写卡后请自行复制回去。")"
 }
 # Questions read the terminal, since stdin is this script when piped from curl.
 ask() {
@@ -107,11 +126,13 @@ choose_language() {
 # disk_bytes DEVICE: the size of a whole disk in bytes.
 disk_bytes() {
     if [ "${os}" = mac ]; then
-        diskutil info "$1" | sed -n 's/.*Disk Size:.*(\([0-9]*\) Bytes).*/\1/p'
+        diskutil info "$1" | info_bytes
     else
         lsblk -dbno SIZE "$1"
     fi
 }
+# info_bytes: the disk size in bytes from diskutil info's output on stdin.
+info_bytes() { sed -n 's/.*Disk Size:.*(\([0-9]*\) Bytes).*/\1/p'; }
 
 # whole_disk DEVICE: succeeds for a whole disk, not one of its partitions.
 whole_disk() {
@@ -159,7 +180,8 @@ system_disk() {
         diskutil info / | sed -n 's/.*APFS Physical Store:[[:space:]]*\(disk[0-9]*\).*/\/dev\/\1/p'
     else
         source=$(findmnt -nvo SOURCE /)
-        lsblk -npso NAME,TYPE "${source}" 2>/dev/null | awk '$2 == "disk" {print $1}' | head -n 1
+        # -l: a tree would put └─ before the disk's name.
+        lsblk -lnpso NAME,TYPE "${source}" 2>/dev/null | awk '$2 == "disk" {print $1}' | head -n 1
     fi
 }
 
@@ -176,7 +198,7 @@ find_disks() {
             media=$(printf '%s\n' "${info}" | awk -F': *' '/Media Name/ {print $2; exit}')
             volumes=$(diskutil list "${d}" | awk '$1 ~ /^[0-9]+:$/ {n = ""; for (i = 3; i < NF - 2; i++) n = n (n == "" ? "" : " ") $i; if (n != "") printf "%s,", n}')
             disks+=("${d}")
-            sizes+=("$(disk_bytes "${d}")")
+            sizes+=("$(printf '%s\n' "${info}" | info_bytes)")
             labels+=("${size}  ${media}  [${volumes%,}]")
         done
     else
@@ -185,10 +207,15 @@ find_disks() {
             [ "${type}" = disk ] || continue
             [ "${dev}" = "${sys}" ] && continue
             case "${dev}" in /dev/mmcblk*) ;; *) [ "${rm}" = 1 ] || [ "${tran:-}" = usb ] || continue ;; esac
+            # An eMMC's hardware boot areas, and empty slots of card readers,
+            # which would sort first and be the default.
+            case "${dev}" in /dev/mmcblk*boot* | /dev/mmcblk*rpmb) continue ;; esac
+            dev_bytes=$(disk_bytes "${dev}")
+            [ "${dev_bytes:-0}" -gt 0 ] || continue
             model=$(lsblk -dno MODEL "${dev}" | xargs || true)
             volumes=$(lsblk -lno LABEL "${dev}" | xargs | tr ' ' ',' || true)
             disks+=("${dev}")
-            sizes+=("$(disk_bytes "${dev}")")
+            sizes+=("${dev_bytes}")
             labels+=("${size}  ${model}  [${volumes}]")
         done < <(lsblk -dpno NAME,TYPE,RM,SIZE,TRAN)
     fi
@@ -227,6 +254,8 @@ choose_disk() {
         choice=$(ask "$(m 'Which disk is the R36S card? Number [1]: ' '哪个是 R36S 的卡？输入编号 [1]：')")
         [ -n "${choice}" ] || choice=1
         case "${choice}" in *[!0-9]*) die "$(m 'answer with the number' '请输入编号')" ;; esac
+        # Decimal: $(( )) would read 010 as octal 8, and 08 not at all.
+        choice=$((10#${choice}))
         [ "${choice}" -ge 1 ] && [ "${choice}" -le ${#disks[@]} ] || die "$(m 'no such disk' '没有这个磁盘')"
         i=$((choice - 1))
         disk=${disks[$i]} label=${labels[$i]} bytes=${sizes[$i]}
@@ -267,7 +296,12 @@ confirm_update() {
     say ''
     say "$(m 'Selected:' '已选择：') ${disk}  ${label}"
     say "$(m 'Gizlet OS on this card will be updated. Its boot and system partitions are replaced; the data partition, with installed programs, saves, Wi-Fi networks and settings, is kept.' '将更新这张卡上的 Gizlet OS：替换启动分区和系统分区，保留数据分区，包括已安装的程序、存档、Wi-Fi 网络和设置。')"
-    case "$(ask "$(m 'Update it? [y/N]: ' '确定更新？[y/N]：')")" in
+    confirm "$(m 'Update it? [y/N]: ' '确定更新？[y/N]：')"
+}
+
+# confirm PROMPT: goes on after a yes, and cancels otherwise.
+confirm() {
+    case "$(ask "$1")" in
         y | Y | yes | YES) ;;
         *) die "$(m 'cancelled' '已取消')" ;;
     esac
@@ -285,10 +319,7 @@ confirm_erase() {
         *ROMS*) say "$(m 'WARNING: this looks like a stock ArkOS card. Its games will be lost; keep it as a backup if you can.' '警告：这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。建议保留它作备份，换一张卡。')" ;;
     esac
     say "$(m 'ALL DATA on this disk will be ERASED and cannot be recovered.' '这个磁盘上的所有数据都会被清除，无法恢复。')"
-    case "$(ask "$(m 'Erase it? [y/N]: ' '确定清除？[y/N]：')")" in
-        y | Y | yes | YES) ;;
-        *) die "$(m 'cancelled' '已取消')" ;;
-    esac
+    confirm "$(m 'Erase it? [y/N]: ' '确定清除？[y/N]：')"
     say ''
     say "$(m "To confirm, type the disk name: ${disk_name}" "请输入磁盘名称以确认：${disk_name}")"
     [ "$(ask '> ')" = "${disk_name}" ] || die "$(m 'the name does not match; cancelled' '名称不一致，已取消')"
@@ -351,9 +382,10 @@ write_card() {
         sudo -v || die "$(m 'no administrator rights (wrong password?); nothing was written' '没有获得管理员权限（密码错误？），没有写入任何内容')"
     fi
     if [ "${os}" = linux ]; then
-        lsblk -lnpo NAME,MOUNTPOINT "${disk}" | while read -r part mountpoint; do
-            [ -z "${mountpoint}" ] || ${sudo} umount "${part}"
-        done
+        # Unmounting needs root even when writing the disk does not.
+        while read -r part mountpoint; do
+            [ -z "${mountpoint}" ] || as_root umount "${part}" || die "$(m "cannot unmount ${part}; close any window or program using the card" "无法卸载 ${part}，请关闭正在使用这张卡的窗口或程序")"
+        done < <(lsblk -lnpo NAME,MOUNTPOINT "${disk}")
     fi
     # And while the password was asked for.
     check_same_disk
@@ -382,7 +414,7 @@ write_card() {
 grown_mbr() {
     entry=478 # partition 3 of the four at byte 446
     head -c 512 "$1" > "$3.orig"
-    start=$(od -An -tu4 -j $((entry + 8)) -N 4 "$3.orig" | tr -d ' ')
+    start=$(u32 "$3.orig" $((entry + 8)))
     type=$(od -An -tu1 -j $((entry + 4)) -N 1 "$3.orig" | tr -d ' ')
     sectors=$(( ($2 / 512) / 2048 * 2048 - start ))
     [ $((start + sectors)) -le 4294967295 ] || sectors=$((4294967295 - start))
@@ -460,11 +492,12 @@ card_dd() {
 # user's own on the boot partition are put back.
 update_card() {
     head -c 512 "${raw}" > "${work}/image-mbr"
-    start=$(od -An -tu4 -j 486 -N 4 "${work}/image-mbr" | tr -d ' ')
+    start=$(u32 "${work}/image-mbr" 486)
     [ "${start}" -gt 2048 ] && [ $((start % 2048)) = 0 ] || die "$(m 'unexpected partition table in the image' '镜像的分区表不符合预期')"
     dd if="${raw}" of="${work}/image-super" bs=512 skip=$((start + 2)) count=2 2>/dev/null
-    ${sudo} dd if="${target}" of="${work}/card-mbr" bs=512 count=1 2>/dev/null
-    ${sudo} dd if="${target}" of="${work}/card-super" bs=512 skip=$((start + 2)) count=2 2>/dev/null
+    # The user's shell creates these, so they can read them under any umask.
+    ${sudo} dd if="${target}" bs=512 count=1 2>/dev/null > "${work}/card-mbr"
+    ${sudo} dd if="${target}" bs=512 skip=$((start + 2)) count=2 2>/dev/null > "${work}/card-super"
     updated_mbr "${work}/image-mbr" "${work}/card-mbr" "${work}/image-super" "${work}/card-super" "${work}/mbr" ||
         die "$(m "${disk} does not hold Gizlet OS laid out as this image, so it cannot be updated; nothing was written. Run this again and choose to erase it." "${disk} 上的 Gizlet OS 与这个镜像的分区布局不一致，无法只更新系统；没有写入任何内容。请重新运行并选择清空整张卡。")"
     save_boot_files
@@ -483,6 +516,8 @@ update_card() {
 
 # mbr_bytes FILE OFFSET COUNT: the bytes in hex.
 mbr_bytes() { od -An -tx1 -v -j "$2" -N "$3" "$1" | tr -d ' \n'; }
+# u32 FILE OFFSET: the 32-bit little-endian number at OFFSET.
+u32() { od -An -tu4 -j "$2" -N 4 "$1" | tr -d ' '; }
 
 # updated_mbr IMAGE_MBR CARD_MBR IMAGE_SUPER CARD_SUPER OUT: writes to OUT the
 # image's first sector with the card's own partition 3 entry, which the card
@@ -541,42 +576,45 @@ mount_boot() {
         as_root blockdev --flushbufs "${part}" 2>/dev/null || true
         boot_dir=${work}/boot
         mkdir -p "${boot_dir}"
-        as_root mount -t vfat -o "$1" "${part}" "${boot_dir}" 2>/dev/null || return 1
+        # Owned by the user, who reads the files: root's mount would take
+        # sudo's umask, which may hide them from the user.
+        as_root mount -t vfat -o "$1,uid=$(id -u),gid=$(id -g),umask=077" "${part}" "${boot_dir}" 2>/dev/null || return 1
+        boot_mounted=1
     fi
 }
 unmount_boot() {
     if [ "${os}" = mac ]; then diskutil unmount "${part}" >/dev/null
-    else as_root umount "${boot_dir}"
+    else as_root umount "${boot_dir}" || return 1; boot_mounted=''
     fi
 }
 
 # save_boot_files: copies the boot partition's own files to ${keep}, a
 # directory of its own outside ${work}, which is removed on exit: if a write
-# fails after the boot partition is overwritten, they stay there, and die and
-# restore_boot_files say where. ${boot_backup} names it once the copy is whole.
+# fails after the boot partition is overwritten, they stay there, and cleanup
+# and restore_boot_files say where. ${boot_backup} names it once the copy is
+# whole.
 save_boot_files() {
     kept='' boot_backup=''
     keep=$(mktemp -d "${TMPDIR:-/tmp}/gizlet-boot-files.XXXXXX") || die "$(m 'cannot create a temporary directory; nothing was written' '无法创建临时目录，没有写入任何内容')"
     # The update rewrites the boot partition, so its files must be kept first.
-    if ! mount_boot ro; then
-        rm -rf "${keep}"
-        die "$(m "cannot read the boot partition ${part} to keep its authorized_keys and setup.ini; nothing was written" "无法读取启动分区 ${part}，不能保留上面的 authorized_keys 和 setup.ini；没有写入任何内容")"
-    fi
+    # A partition that cannot be listed would look as if it had none of them.
+    { mount_boot ro && [ -r "${boot_dir}" ] && [ -x "${boot_dir}" ]; } || abort_save "$(m "cannot read the boot partition ${part} to keep its authorized_keys and setup.ini; nothing was written" "无法读取启动分区 ${part}，不能保留上面的 authorized_keys 和 setup.ini；没有写入任何内容")"
     for file in ${BOOT_FILES}; do
         if [ -f "${boot_dir}/${file}" ]; then
-            if ! cp "${boot_dir}/${file}" "${keep}/${file}"; then
-                rm -rf "${keep}"
-                die "$(m "cannot read ${file} on the boot partition; nothing was written" "无法读取启动分区上的 ${file}，没有写入任何内容")"
-            fi
+            cp "${boot_dir}/${file}" "${keep}/${file}" || abort_save "$(m "cannot read ${file} on the boot partition; nothing was written" "无法读取启动分区上的 ${file}，没有写入任何内容")"
             kept="${kept} ${file}"
         fi
     done
-    unmount_boot || { rm -rf "${keep}"; die "$(m "cannot unmount ${part}; nothing was written" "无法卸载 ${part}，没有写入任何内容")"; }
+    unmount_boot || abort_save "$(m "cannot unmount ${part}; nothing was written" "无法卸载 ${part}，没有写入任何内容")"
     if [ -n "${kept}" ]; then boot_backup=${keep}; else rmdir "${keep}"; fi
 }
+# abort_save MESSAGE: removes the partial copy, then stops with MESSAGE.
+abort_save() { rm -rf "${keep}"; die "$@"; }
 
 restore_boot_files() {
     [ -n "${kept}" ] || return 0
+    # From here on, ${keep} is named by the message below, not by cleanup's.
+    boot_backup=''
     # macOS's cp -X leaves out extended attributes, which FAT would keep as ._ files.
     if mount_boot rw; then
         copied=yes
@@ -589,11 +627,9 @@ restore_boot_files() {
         unmount_boot || true
         if [ -n "${copied}" ]; then
             rm -rf "${keep}"
-            boot_backup=''
             return 0
         fi
     fi
-    boot_backup=''
     say "$(m "Warning: cannot put the boot partition's own files back; copy them from ${keep}" "警告：无法把启动分区上原有的文件放回去，请自行从 ${keep} 复制回去")"
 }
 
@@ -613,11 +649,12 @@ restore_boot_files() {
 # its filesystem instead.
 grown_data() {
     local start sectors base pad i n p g k at ov bb hs gd free flags csum_lo csum_hi
-    local seed bpg ipg itb meta groups part last blocks old_blocks free_add over_add
+    local seed bpg ipg itb meta groups part last blocks old_blocks free_add over_add bitmap_at
     : > "$3/list"
     : > "$3/blocks"
-    start=$(od -An -tu4 -j 486 -N 4 "$2" | tr -d ' ')
-    sectors=$(od -An -tu4 -j 490 -N 4 "$2" | tr -d ' ')
+    grow_n=0
+    start=$(u32 "$2" 486)
+    sectors=$(u32 "$2" 490)
     [ $((start % 8)) = 0 ] || return 0
     base=$((start / 8))
     dd if="$1" of="$3/head" bs=4096 skip="${base}" count=2 2>/dev/null
@@ -677,6 +714,7 @@ grown_data() {
         if [ "${g}" = $((groups - 1)) ]; then
             free=$((last - ov)) flags=1          # INODE_UNINIT; e2fsck wants the last block bitmap written
             block_bitmap "${ov}" "${last}" "$3/bitmap"
+            bitmap_at=${bb}
             c=${seed}; crc32c "${grow_d[@]}"
             csum_lo=$((c & 0xFFFF)) csum_hi=$((c >> 16))
         else
@@ -690,8 +728,8 @@ grown_data() {
         c=${seed}; crc32c $((g & 255)) $((g >> 8 & 255)) $((g >> 16 & 255)) $((g >> 24 & 255)) "${grow_d[@]}"
         put 30 2 $((c & 0xFFFF))
         printf -v p '\\%03o' "${grow_d[@]}"
-        printf "${p}" >> "$3/gdt"
-    done
+        printf "${p}"
+    done >> "$3/gdt"
     pad=$(( (64 - groups % 64) % 64 ))
     [ "${pad}" = 0 ] || dd if=/dev/zero bs=64 count="${pad}" 2>/dev/null >> "$3/gdt"
     # Each descriptor block where the groups that hold it keep it.
@@ -709,10 +747,8 @@ grown_data() {
             done
         fi
     done
-    if [ -f "$3/bitmap" ]; then
-        group_overhead $((groups - 1)) "${meta}" "${itb}"
-        block_at $(( (groups - 1) * bpg + grow_hs + grow_gd )) "$3/bitmap" 0 "$3"
-    fi
+    # The last group's block bitmap, written in the loop's last pass.
+    block_at "${bitmap_at}" "$3/bitmap" 0 "$3"
     # The superblock: sizes and counts, its backups in the groups that keep one.
     grow_d=("${grow_sb[@]}")
     get 0x08 4; put 0x08 4 $((r * blocks / old_blocks)); put 0x154 4 0
@@ -739,9 +775,6 @@ grown_data() {
             block_at $((g * bpg)) "$3/super" 0 "$3"
         fi
     done
-    # Card blocks from filesystem blocks.
-    while read -r at i; do echo "$((base + at)) ${i}"; done < "$3/list" > "$3/list.card"
-    mv "$3/list.card" "$3/list"
 }
 
 # get OFFSET SIZE: r is the little-endian number at OFFSET of the superblock.
@@ -783,12 +816,13 @@ block_bitmap() {
     printf "${v}" > "$3"
 }
 
-# block_at FS_BLOCK FILE INDEX DIR: lists block INDEX of FILE for FS_BLOCK.
+# block_at FS_BLOCK FILE INDEX DIR: lists block INDEX of FILE for FS_BLOCK, as
+# the card block ${base} (grown_data's partition start) blocks further on;
+# grow_n counts the blocks in DIR/blocks.
 block_at() {
-    local n
-    n=$(( $(wc -c < "$4/blocks") / 4096 ))
     dd if="$2" bs=4096 skip="$3" count=1 2>/dev/null >> "$4/blocks"
-    echo "$1 ${n}" >> "$4/list"
+    echo "$((base + $1)) ${grow_n}" >> "$4/list"
+    grow_n=$((grow_n + 1))
 }
 
 # crc_table: crc_t is the CRC-32C (Castagnoli) table.
@@ -805,4 +839,6 @@ crc_table() {
 crc32c() { local b; for b in "$@"; do c=$(( crc_t[(c ^ b) & 255] ^ c >> 8 )); done; }
 
 
-main "$@"
+# Sourced (flash_test.sh), the script only defines its functions: return
+# succeeds only in a sourced script.
+(return 0 2>/dev/null) || main "$@"
