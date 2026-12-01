@@ -64,6 +64,7 @@ fn button(a: Action) -> Option<Button> {
         Action::Select => Button::Select,
         Action::VolumeUp => Button::VolumeUp,
         Action::VolumeDown => Button::VolumeDown,
+        Action::Home => Button::Home,
     })
 }
 

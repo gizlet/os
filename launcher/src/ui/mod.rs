@@ -314,7 +314,49 @@ pub struct Ui {
     shots_x: f32,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ReturnScroll {
+    settings: f32,
+    sidebar: f32,
+    shelf: f32,
+    store: (f32, f32),
+    detail: f32,
+    detail_end: f32,
+    about_top: f32,
+    shots_span: (f32, f32),
+    shots: Option<f32>,
+}
+
 impl Ui {
+    pub fn return_scroll(&self) -> ReturnScroll {
+        ReturnScroll {
+            settings: self.settings_scroll,
+            sidebar: self.sidebar_scroll,
+            shelf: self.shelf_x,
+            store: self.store_y,
+            detail: self.detail_y,
+            detail_end: self.detail_end,
+            about_top: self.about_top,
+            shots_span: self.shots_span,
+            shots: self.shots_x.is_finite().then_some(self.shots_x),
+        }
+    }
+
+    pub fn restore_scroll(&mut self, app: &App, scroll: ReturnScroll) {
+        self.page_key = (Some(app.page()), app.depth());
+        self.page_since = 1.0;
+        self.settings_scroll = scroll.settings;
+        self.sidebar_scroll = scroll.sidebar;
+        self.shelf_x = scroll.shelf;
+        self.store_y = scroll.store;
+        self.store_tab = (app.store.tab, 0.0);
+        self.detail_y = scroll.detail;
+        self.detail_end = scroll.detail_end;
+        self.about_top = scroll.about_top;
+        self.shots_span = scroll.shots_span;
+        self.shots_x = scroll.shots.unwrap_or(f32::NAN);
+    }
+
     /// Draws the frame. Returns true while something eases toward a new
     /// layout (the shelf, the settings list, a focus pop or a page fade), so
     /// the caller keeps drawing every frame until it settles.

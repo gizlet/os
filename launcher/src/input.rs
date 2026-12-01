@@ -25,10 +25,11 @@ pub enum Action {
     Select,
     VolumeUp,
     VolumeDown,
+    Home,
 }
 
 impl Action {
-    pub const ALL: [Action; 14] = [
+    pub const ALL: [Action; 15] = [
         Action::Up,
         Action::Down,
         Action::Left,
@@ -43,6 +44,7 @@ impl Action {
         Action::Select,
         Action::VolumeUp,
         Action::VolumeDown,
+        Action::Home,
     ];
 
     pub fn parse(name: &str) -> Option<Action> {
@@ -275,6 +277,7 @@ fn actions_of(pad: &RawPad, swap_ab: bool, out: &mut Vec<Action>) {
         (Action::Select, pad.down(Button::Select)),
         (Action::VolumeUp, pad.down(Button::VolumeUp)),
         (Action::VolumeDown, pad.down(Button::VolumeDown)),
+        (Action::Home, pad.down(Button::Home)),
     ];
     for (action, down) in pairs {
         if down && !out.contains(&action) {

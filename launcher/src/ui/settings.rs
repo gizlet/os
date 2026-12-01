@@ -169,7 +169,11 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let sel = focus.item.min(items.len().saturating_sub(1));
     rows(ui, p, app, &items, in_content.then_some(sel), dt);
 
-    let mut hints: Vec<(&str, &str)> = vec![("B", app.t(T::Back))];
+    let mut hints: Vec<(&str, &str)> = if cfg!(feature = "gizlet-os") {
+        vec![("Fn", app.t(T::Back))]
+    } else {
+        vec![("B", app.t(T::Back))]
+    };
     if in_content {
         match items.get(sel).map(|i| (&i.id, &i.value)) {
             Some((ItemId::StoreCancel(_), _)) => hints.push(("A", app.t(T::StoreCancelDownload))),

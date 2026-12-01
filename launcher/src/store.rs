@@ -160,7 +160,7 @@ pub fn parse_rgb(hex: &str) -> Option<[u8; 3]> {
     Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Control {
     pub button: String,
     pub action: String,
@@ -185,7 +185,7 @@ pub struct Package {
 }
 
 /// A gizlet's page.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Detail {
     #[serde(flatten)]
     pub summary: Summary,
