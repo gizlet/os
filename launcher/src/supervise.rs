@@ -9,7 +9,12 @@
 
 use std::io;
 #[cfg(target_os = "linux")]
-use std::{fs::{self, File}, path::PathBuf, sync::atomic::{AtomicU32, Ordering}};
+use std::{
+    fs::{self, File},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::PathBuf,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
@@ -33,8 +38,8 @@ impl Foreground {
     fn new(cmd: &mut Command) -> io::Result<Self> {
         static SEQUENCE: AtomicU32 = AtomicU32::new(0);
         let parent = if let Some(path) = std::env::var_os(FOREGROUND_LOCK) {
-            let file = File::open(path)?;
-            file.try_lock().map_err(io::Error::from)?;
+            let file = File::options().write(true).open(path)?;
+            Self::write_lock(&file, libc::F_OFD_SETLK)?;
             Some(file)
         } else {
             None
@@ -43,19 +48,25 @@ impl Foreground {
             "gizlet-foreground-{}-{}",
             std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        let file = File::options().read(true).write(true).create_new(true).open(&path)?;
+        let file = File::options().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
         cmd.env(FOREGROUND_LOCK, &path);
         Ok(Self { file, path, _parent: parent })
     }
 
-    fn nested(&self) -> bool {
-        match self.file.try_lock_shared() {
-            Ok(()) => {
-                let _ = self.file.unlock();
-                false
-            }
-            Err(_) => true,
+    fn write_lock(file: &File, operation: libc::c_int) -> io::Result<libc::flock> {
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        if unsafe { libc::fcntl(file.as_raw_fd(), operation, &mut lock) } == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(lock)
         }
+    }
+
+    fn nested(&self) -> bool {
+        Self::write_lock(&self.file, libc::F_OFD_GETLK)
+            .is_ok_and(|lock| libc::c_int::from(lock.l_type) != libc::F_UNLCK)
     }
 }
 
@@ -426,9 +437,9 @@ mod tests {
     fn the_inner_run_owns_fn_until_it_releases_the_foreground() {
         let mut command = Command::new("true");
         let foreground = Foreground::new(&mut command).unwrap();
-        let inner = File::open(&foreground.path).unwrap();
+        let inner = File::options().write(true).open(&foreground.path).unwrap();
         assert!(!foreground.nested());
-        inner.try_lock().unwrap();
+        Foreground::write_lock(&inner, libc::F_OFD_SETLK).unwrap();
         assert!(foreground.nested());
         let mut outer_exit = Exit::default();
         outer_exit.defer(Home { pressed: true, down: true });
