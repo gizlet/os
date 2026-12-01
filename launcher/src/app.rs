@@ -40,8 +40,8 @@ pub enum Page {
     StoreDetail,
     StoreSearch,
     Settings,
+    ProfileDetails,
     ButtonTest,
-    /// Kids mode's only page: the allowed apps, brightness, volume, power and the parent's door.
     Kids,
 }
 
@@ -89,18 +89,18 @@ pub enum KidsButton {
     Brightness,
     Volume,
     Power,
-    Parent,
+    Profiles,
 }
 
 impl KidsButton {
-    pub const ALL: [KidsButton; 4] = [KidsButton::Brightness, KidsButton::Volume, KidsButton::Power, KidsButton::Parent];
+    pub const ALL: [KidsButton; 4] = [Self::Brightness, Self::Volume, Self::Power, Self::Profiles];
 
     pub fn title(self) -> T {
         match self {
             KidsButton::Brightness => T::Brightness,
             KidsButton::Volume => T::Volume,
             KidsButton::Power => T::Power,
-            KidsButton::Parent => T::KidsParent,
+            KidsButton::Profiles => T::CatProfiles,
         }
     }
 }
@@ -140,13 +140,12 @@ pub enum Category {
     Storage,
     System,
     Store,
-    Parental,
     Profiles,
     Printers,
 }
 
 impl Category {
-    pub const ALL: [Category; 15] = [
+    pub const ALL: [Category; 14] = [
         Category::Network,
         Category::Wifi,
         Category::Ssh,
@@ -160,7 +159,6 @@ impl Category {
         Category::Printers,
         Category::System,
         Category::Store,
-        Category::Parental,
         Category::Profiles,
     ];
 
@@ -178,7 +176,6 @@ impl Category {
             Category::Storage => T::Storage,
             Category::System => T::CatSystem,
             Category::Store => T::Store,
-            Category::Parental => T::CatParental,
             Category::Profiles => T::CatProfiles,
             Category::Printers => T::CatPrinters,
         }
@@ -226,16 +223,14 @@ pub enum ItemId {
     /// A profile, by ID: opens what can be done with it.
     Profile(String),
     ProfileCreate,
-    /// Sets the parent PIN, or changes it.
+    ProfileSwitch,
+    ProfileRename,
+    ProfileDelete,
+    ProfileDone,
+    ParentalEnabled,
     ParentalPin,
     ParentalUnlock,
-    /// Whether the profile with this ID is a child profile.
-    ParentalChild(String),
-    ParentalNewChild,
-    /// Whether the child profile may open the app: profile ID, app ID.
-    ParentalApp(String, String),
-    /// Restarts into the child profile.
-    ParentalEnter(String),
+    ParentalApp(String),
     /// A printer added, by name: opens what can be done with it.
     Printer(String),
     /// The profile's default paper.
@@ -331,15 +326,8 @@ pub enum DialogAction {
     /// Install a service from the Store, after saying what a service may do.
     StoreInstall { repo: String, id: String, name: String },
     StoreRemove { repo: String, id: String, name: String },
-    /// Asks to switch to the profile, then to [`DialogAction::ProfileSwitch`].
-    ProfileSwitchAsk(String),
     ProfileSwitch(String),
-    ProfileRename(String),
-    /// Asks to delete the profile, then to [`DialogAction::ProfileDelete`].
-    ProfileDeleteAsk(String),
     ProfileDelete(String),
-    /// Opens the allowed apps of kids mode's profile, after the parent PIN.
-    ParentalApps,
     PrinterTestPage(String),
     PrinterDefault(String),
     /// Asks to remove the printer, then to [`DialogAction::PrinterRemove`].
@@ -667,6 +655,11 @@ struct ProfileSwitch {
     work: Option<Receiver<Result<(), String>>>,
 }
 
+struct ProfileEditor {
+    id: String,
+    unlocked: bool,
+}
+
 impl ProfilesUi {
     fn read(prefix: &std::path::Path) -> ProfilesUi {
         let profiles = Profiles::new(prefix.to_path_buf());
@@ -769,11 +762,7 @@ pub struct App {
     pub parental: Parental,
     /// Whether the current profile runs in kids mode.
     pub kids: bool,
-    /// Whether the parent PIN was entered for the Settings page open now.
-    pub parent_unlocked: bool,
-    /// Wrong PINs in a row, and until when the next one waits.
-    pin_failures: u32,
-    pin_wait_until: f64,
+    profile_editor: Option<ProfileEditor>,
     /// The kids mode level that Left and Right change, while one is chosen.
     pub kids_adjust: Option<KidsButton>,
 }
@@ -791,7 +780,7 @@ impl App {
         };
         ReturnPage {
             profile: self.profiles.current.clone(),
-            pages: self.pages.clone(),
+            pages: self.pages.iter().copied().take_while(|page| *page != Page::ProfileDetails).collect(),
             home_row: self.home_row,
             home_button: self.home_button,
             home_tile: self.home_tile,
@@ -910,9 +899,7 @@ impl App {
             volume_sent: 0,
             parental: Parental::load(&Parental::path_in(&prefix)),
             kids: false,
-            parent_unlocked: false,
-            pin_failures: 0,
-            pin_wait_until: 0.0,
+            profile_editor: None,
             kids_adjust: None,
         };
         app.enter_mode();
@@ -926,15 +913,13 @@ impl App {
     /// Opens kids mode when the current profile is a child profile, and
     /// Home otherwise; the device stays in it until a parent switches profiles.
     fn enter_mode(&mut self) {
-        let kids = self.profiles.current.as_deref().is_some_and(|id| self.parental.kids(id));
-        if kids == self.kids && !self.pages.is_empty() && (self.page() == Page::Kids) == kids {
-            return;
-        }
-        self.kids = kids;
+        self.kids = self.profiles.current.as_deref().is_some_and(|id| self.parental.kids(id));
         self.kids_adjust = None;
         self.dialog = None;
         self.keyboard = None;
-        if kids {
+        self.profile_editor = None;
+        self.focus = SettingsFocus::default();
+        if self.kids {
             self.pages = vec![Page::Kids];
             self.home_tile = 0;
             self.home_button = 0;
@@ -946,10 +931,9 @@ impl App {
         }
     }
 
-    /// The settings categories: in kids mode only the parental controls, after the PIN.
     pub fn categories(&self) -> &'static [Category] {
         if self.kids {
-            &[Category::Parental]
+            &[Category::Profiles]
         } else {
             &Category::ALL
         }
@@ -1173,10 +1157,6 @@ impl App {
     fn launch(&mut self, id: &str) {
         let Some(app) = self.apps.iter().find(|app| app.id() == id) else { return };
         let name = app.manifest.name_for(self.lang_code()).to_string();
-        if self.profiles.current.as_deref().is_some_and(|profile| !self.parental.allowed(profile, id)) {
-            self.toast(T::KidsNotAllowed.fmt(self.lang(), &[&name]));
-            return;
-        }
         self.hand_screen(id, &name);
     }
 
@@ -1194,6 +1174,10 @@ impl App {
     /// Runs `id` with `gizlet run` in place of the launcher, or beside it on
     /// a computer, and says so with its `name`.
     fn hand_screen(&mut self, id: &str, name: &str) {
+        if self.profiles.current.as_deref().is_some_and(|profile| !self.parental.allowed(profile, id)) {
+            self.toast(T::KidsNotAllowed.fmt(self.lang(), &[name]));
+            return;
+        }
         let result = if cfg!(feature = "gizlet-os") {
             apps::request_launch(id).map(|()| self.leave = true)
         } else {
@@ -1269,10 +1253,6 @@ impl App {
 
         let before = self.place();
         let keep = self.handle_input(input, dt);
-        // The PIN opens Parental Controls only until Settings closes.
-        if self.page() != Page::Settings {
-            self.parent_unlocked = false;
-        }
         self.update_source();
         self.hear(&before, input);
         keep
@@ -1590,26 +1570,66 @@ impl App {
         self.profiles.find(id).map(|p| self.profile_label(p)).unwrap_or_else(|| id.into())
     }
 
-    /// What can be done with a profile: switch to it, rename it or delete it.
-    fn profile_menu(&mut self, id: &str) {
-        let Some(profile) = self.profiles.find(id) else { return };
-        let title = self.profile_label(profile);
-        let current = self.profiles.current.as_deref() == Some(id);
-        let mut buttons = Vec::new();
-        if !current {
-            buttons.push((self.t(T::ProfileSwitch).into(), DialogAction::ProfileSwitchAsk(id.into())));
+    fn open_profile(&mut self, id: &str) {
+        if self.profiles.find(id).is_none() {
+            return;
         }
-        buttons.push((self.t(T::ProfileRename).into(), DialogAction::ProfileRename(id.into())));
-        if !current && self.profiles.next.as_deref() != Some(id) {
-            buttons.push((self.t(T::Delete).into(), DialogAction::ProfileDeleteAsk(id.into())));
+        if self.kids && self.profiles.current.as_deref() != Some(id) {
+            self.ask_switch(id.into());
+            return;
         }
-        buttons.push((self.t(T::Close).into(), DialogAction::Close));
-        self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+        self.profile_editor = Some(ProfileEditor { id: id.into(), unlocked: false });
+        self.push(Page::ProfileDetails);
+        self.focus.item = 0;
+    }
+
+    fn close_profile(&mut self) {
+        let Some(editor) = self.profile_editor.take() else { return };
+        self.pages.pop();
+        self.keyboard = None;
+        self.dialog = None;
+        if self.page() == Page::Settings {
+            self.focus.in_content = true;
+            self.focus.item = self.profiles.list.iter().position(|profile| profile.id == editor.id).unwrap_or(0);
+        }
+    }
+
+    pub fn edited_profile_label(&self) -> String {
+        self.profile_editor.as_ref().map(|editor| self.profile_label_of(&editor.id)).unwrap_or_default()
+    }
+
+    fn edit_profile(&mut self, item: &ItemId) {
+        let Some(editor) = &self.profile_editor else { return };
+        let id = &editor.id;
+        match item {
+            ItemId::ProfileSwitch => self.ask_switch(id.clone()),
+            ItemId::ProfileDone => self.close_profile(),
+            ItemId::ProfileRename if !self.kids => {
+                let name = self.profiles.find(id).map(|profile| profile.name.as_str()).unwrap_or("");
+                self.keyboard = Some(Keyboard::profile_name(self.t(T::ProfileNameTitle).into(), Some(id.clone()), name));
+            }
+            ItemId::ProfileDelete if !self.kids => {
+                let title = T::ProfileDeleteConfirm.fmt(self.lang(), &[&self.profile_label_of(id)]);
+                let buttons = vec![(self.t(T::Close).into(), DialogAction::Close), (self.t(T::Delete).into(), DialogAction::ProfileDelete(id.clone()))];
+                self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+            }
+            ItemId::ParentalEnabled if !self.parental.has_pin() => self.parent_pin(keyboard::Pin::New),
+            ItemId::ParentalEnabled if editor.unlocked => self.toggle_profile_controls(),
+            ItemId::ParentalEnabled => self.parent_pin(keyboard::Pin::Toggle),
+            ItemId::ParentalUnlock => self.parent_pin(keyboard::Pin::Unlock),
+            ItemId::ParentalPin if editor.unlocked => self.parent_pin(keyboard::Pin::New),
+            ItemId::ParentalApp(app) if editor.unlocked && self.parental.kids(id) => {
+                let mut next = self.parental.clone();
+                next.set_allowed(id, app, !self.parental.allowed(id, app));
+                self.save_parental(next);
+            }
+            _ => {}
+        }
     }
 
     /// Stops the current profile's services on a worker thread, names the
     /// new profile for the next boot and, on Gizlet OS, restarts the device.
-    fn switch_profile(&mut self, id: String) {
+    fn switch_profile(&mut self, id: String, pin: Option<String>) {
         if self.profiles.switching.is_some() {
             return;
         }
@@ -1621,11 +1641,15 @@ impl App {
             self.toast(self.t(T::OtaWait));
             return;
         }
+        if self.kids && pin.is_none() {
+            self.parent_pin(keyboard::Pin::Switch(id));
+            return;
+        }
         let (send, work) = mpsc::channel();
         let target = id.clone();
         let prefix = self.prefix.clone();
         std::thread::spawn(move || {
-            let result = profiles::prepare_switch(&Library::new(prefix.clone()), &Profiles::new(prefix), &target).map(drop);
+            let result = profiles::prepare_switch(&Library::new(prefix.clone()), &Profiles::new(prefix), &target, pin.as_deref()).map(drop);
             let result = result.and_then(|()| if profiles::switch_restarts() { profiles::restart() } else { Ok(()) });
             let _ = send.send(result);
         });
@@ -1662,8 +1686,10 @@ impl App {
             };
             items.push(Item::new(ItemId::Profile(profile.id.clone()), self.profile_label(profile), ItemValue::Info(state)));
         }
-        items.push(Item::new(ItemId::ProfileCreate, t(T::ProfileCreate), ItemValue::Button));
-        items.push(Item::notice(t(T::ProfileAbout), t(T::ProfileAboutBody)));
+        if !self.kids {
+            items.push(Item::new(ItemId::ProfileCreate, t(T::ProfileCreate), ItemValue::Button));
+            items.push(Item::notice(t(T::ProfileAbout), t(T::ProfileAboutBody)));
+        }
     }
 
     /// Kids mode's page: the allowed apps above brightness, volume, power and the parent's button.
@@ -1726,7 +1752,10 @@ impl App {
                             }
                         }
                         KidsButton::Power => self.power_dialog(),
-                        KidsButton::Parent => self.parent_pin(keyboard::Pin::Parent),
+                        KidsButton::Profiles => {
+                            self.push(Page::Settings);
+                            self.focus.in_content = true;
+                        }
                     }
                     return;
                 }
@@ -1735,25 +1764,20 @@ impl App {
         }
     }
 
-    /// Whole seconds until another PIN may be tried.
-    fn pin_wait_left(&self) -> u64 {
-        (self.pin_wait_until - self.time).max(0.0).ceil() as u64
-    }
-
     /// Opens the keyboard for the parent PIN.
     fn parent_pin(&mut self, pin: keyboard::Pin) {
-        let wait = self.pin_wait_left();
-        if wait > 0 && matches!(pin, keyboard::Pin::Unlock | keyboard::Pin::Parent) {
+        let wait = parental::pin_wait_left(&self.prefix);
+        if wait > 0 && matches!(pin, keyboard::Pin::Unlock | keyboard::Pin::Toggle | keyboard::Pin::Switch(_)) {
             self.toast(T::PinWait.fmt(self.lang(), &[&wait.to_string()]));
             return;
         }
-        let title = match pin {
-            keyboard::Pin::Unlock => T::PinUnlock,
-            keyboard::Pin::Parent => T::PinExit,
-            keyboard::Pin::New => T::PinNew,
-            keyboard::Pin::Confirm(_) => T::PinConfirm,
+        let title = match &pin {
+            keyboard::Pin::Unlock | keyboard::Pin::Toggle => self.t(T::PinUnlock).into(),
+            keyboard::Pin::Switch(id) => T::PinSwitch.fmt(self.lang(), &[&self.profile_label_of(id)]),
+            keyboard::Pin::New => self.t(T::PinNew).into(),
+            keyboard::Pin::Confirm(_) => self.t(T::PinConfirm).into(),
         };
-        self.keyboard = Some(Keyboard::pin(self.t(title).into(), pin));
+        self.keyboard = Some(Keyboard::pin(title, pin));
     }
 
     fn pin_entered(&mut self, pin: keyboard::Pin, text: String) {
@@ -1764,46 +1788,68 @@ impl App {
                 self.parent_pin(keyboard::Pin::New);
             }
             keyboard::Pin::Confirm(first) => {
+                let Some(editor) = &self.profile_editor else { return };
+                if self.parental.has_pin() && !editor.unlocked {
+                    return;
+                }
+                let id = editor.id.clone();
+                let enabling = !self.parental.has_pin();
                 let mut next = self.parental.clone();
                 if next.set_pin(&first).is_err() {
                     self.toast(self.t(T::PinInvalid));
-                } else if self.save_parental(next) {
-                    self.parent_unlocked = true;
+                    return;
+                }
+                if enabling {
+                    next.set_child(&id, true);
+                }
+                if self.save_profile_controls(next, &id) {
                     self.toast(self.t(T::PinSaved));
                 }
             }
-            keyboard::Pin::Unlock | keyboard::Pin::Parent => {
-                let wait = self.pin_wait_left();
-                if wait > 0 {
-                    self.toast(T::PinWait.fmt(self.lang(), &[&wait.to_string()]));
+            keyboard::Pin::Unlock | keyboard::Pin::Toggle | keyboard::Pin::Switch(_) => {
+                if let Err(error) = self.parental.verify_pin(&self.prefix, &text) {
+                    self.toast(match error {
+                        parental::PinError::Wrong => self.t(T::PinWrong).into(),
+                        parental::PinError::Wait(seconds) => T::PinWait.fmt(self.lang(), &[&seconds.to_string()]),
+                        parental::PinError::Io(error) => T::Failed.fmt(self.lang(), &[&error.to_string()]),
+                    });
                     return;
                 }
-                if !self.parental.check_pin(&text) {
-                    self.pin_failures += 1;
-                    self.pin_wait_until = self.time + parental::pin_wait(self.pin_failures);
-                    self.toast(self.t(T::PinWrong));
-                    return;
-                }
-                self.pin_failures = 0;
-                if pin == keyboard::Pin::Unlock {
-                    self.parent_unlocked = true;
-                } else {
-                    self.parent_dialog();
+                match pin {
+                    keyboard::Pin::Switch(id) => self.switch_profile(id, Some(text)),
+                    keyboard::Pin::Toggle => self.toggle_profile_controls(),
+                    _ => {
+                        if let Some(editor) = &mut self.profile_editor {
+                            editor.unlocked = true;
+                        }
+                    }
                 }
             }
         }
     }
 
-    /// What a parent may do in kids mode: switch to a profile outside it, or change its apps.
-    fn parent_dialog(&mut self) {
-        let mut buttons: Vec<(String, DialogAction)> = self.profiles.list.iter()
-            .filter(|profile| !self.parental.kids(&profile.id))
-            .map(|profile| (T::KidsSwitchTo.fmt(self.lang(), &[&self.profile_label(profile)]), DialogAction::ProfileSwitch(profile.id.clone())))
-            .collect();
-        let name = self.current_profile_label();
-        buttons.push((T::ParentalAllowedFor.fmt(self.lang(), &[&name]), DialogAction::ParentalApps));
-        buttons.push((self.t(T::Close).into(), DialogAction::Close));
-        self.dialog = Some(Dialog { title: self.t(T::KidsParentTitle).into(), buttons, focus: 0, opened: self.time });
+    fn toggle_profile_controls(&mut self) {
+        let Some(editor) = &self.profile_editor else { return };
+        let id = editor.id.clone();
+        let mut next = self.parental.clone();
+        next.set_child(&id, !next.is_child(&id));
+        self.save_profile_controls(next, &id);
+    }
+
+    fn save_profile_controls(&mut self, next: Parental, id: &str) -> bool {
+        if !self.save_parental(next) {
+            return false;
+        }
+        if self.profiles.current.as_deref() == Some(id) && self.kids != self.parental.kids(id) {
+            self.enter_mode();
+            if self.kids {
+                self.open_profile(id);
+            }
+        }
+        if let Some(editor) = &mut self.profile_editor {
+            editor.unlocked = true;
+        }
+        true
     }
 
     /// Writes the parental controls, and uses them once written.
@@ -1821,54 +1867,39 @@ impl App {
         }
     }
 
-    /// Settings → Parental Controls: the PIN first, then the child profiles and their apps.
-    fn parental_items(&self, items: &mut Vec<Item>) {
+    pub fn profile_details(&self) -> Vec<Item> {
+        let Some(editor) = &self.profile_editor else { return Vec::new() };
+        let id = editor.id.as_str();
+        let current = self.profiles.current.as_deref() == Some(id);
+        let enabled = self.parental.kids(id);
         let l = self.lang();
         let t = |k: T| k.get(l).to_string();
-        if !self.parental.has_pin() {
-            items.push(Item::notice(t(T::ParentalIntro), t(T::ParentalIntroBody)));
-            items.push(Item::new(ItemId::ParentalPin, t(T::ParentalSetPin), ItemValue::Button));
-            return;
+        let mut items = Vec::new();
+        if !current {
+            items.push(Item::new(ItemId::ProfileSwitch, t(T::ProfileSwitch), ItemValue::Button));
         }
-        if !self.parent_unlocked {
-            items.push(Item::notice(t(T::ParentalLocked), t(T::ParentalLockedBody)));
-            items.push(Item::new(ItemId::ParentalUnlock, t(T::ParentalUnlock), ItemValue::Button));
-            return;
-        }
-        let current = self.profiles.current.as_deref();
-        if !self.kids {
-            items.push(Item::section(t(T::ParentalChildren)));
-            let others: Vec<&Profile> = self.profiles.list.iter().filter(|p| Some(p.id.as_str()) != current).collect();
-            if others.is_empty() {
-                items.push(Item::notice(t(T::ParentalNoOthers), ""));
-            }
-            for profile in others {
-                let child = self.parental.is_child(&profile.id);
-                items.push(Item::new(ItemId::ParentalChild(profile.id.clone()), self.profile_label(profile), ItemValue::Toggle(child)));
-            }
-            items.push(Item::new(ItemId::ParentalNewChild, t(T::ParentalNewChild), ItemValue::Button));
-        }
-        for profile in &self.profiles.list {
-            let shown = if self.kids { Some(profile.id.as_str()) == current } else { Some(profile.id.as_str()) != current };
-            if !shown || !self.parental.is_child(&profile.id) {
-                continue;
-            }
-            let name = self.profile_label(profile);
-            items.push(Item::section(T::ParentalAllowedFor.fmt(l, &[&name])));
+        items.push(Item::new(ItemId::ParentalEnabled, t(T::ParentalControls), ItemValue::Toggle(enabled)));
+        if enabled && editor.unlocked {
+            items.push(Item::section(t(T::ParentalAllowedApps)));
             if self.apps.is_empty() {
                 items.push(Item::notice(t(T::ParentalNoApps), ""));
             }
             for app in &self.apps {
-                let allowed = self.parental.allowed(&profile.id, app.id());
-                let id = ItemId::ParentalApp(profile.id.clone(), app.id().to_owned());
-                items.push(Item::new(id, app.manifest.name_for(self.lang_code()), ItemValue::Toggle(allowed)));
+                items.push(Item::new(ItemId::ParentalApp(app.id().into()), app.manifest.name_for(self.lang_code()), ItemValue::Toggle(self.parental.allowed(id, app.id()))));
             }
-            if !self.kids {
-                items.push(Item::new(ItemId::ParentalEnter(profile.id.clone()), T::ParentalEnter.fmt(l, &[&name]), ItemValue::Button));
+            items.push(Item::notice(t(T::ParentalNewApps), ""));
+            items.push(Item::new(ItemId::ParentalPin, t(T::ParentalChangePin), ItemValue::Button));
+        } else if enabled {
+            items.push(Item::new(ItemId::ParentalUnlock, t(T::ParentalEditApps), ItemValue::Button));
+        }
+        if !self.kids {
+            items.push(Item::new(ItemId::ProfileRename, t(T::ProfileRename), ItemValue::Button));
+            if !current && self.profiles.next.as_deref() != Some(id) {
+                items.push(Item::new(ItemId::ProfileDelete, t(T::Delete), ItemValue::Button));
             }
         }
-        items.push(Item::notice(t(T::ParentalNewApps), ""));
-        items.push(Item::new(ItemId::ParentalPin, t(T::ParentalChangePin), ItemValue::Button));
+        items.push(Item::new(ItemId::ProfileDone, t(T::KidsDone), ItemValue::Button));
+        items
     }
 
     /// Asks before switching to the profile, which restarts the device on Gizlet OS.
@@ -1886,6 +1917,10 @@ impl App {
     /// This frame's input on the open page, menu or keyboard. False to quit.
     fn handle_input(&mut self, input: &Input, dt: f32) -> bool {
         if self.switching_profile() {
+            return true;
+        }
+        if self.page() == Page::ProfileDetails && input.pressed(Action::Home) {
+            self.close_profile();
             return true;
         }
         if self.page() == Page::Settings && input.pressed(Action::Home) {
@@ -1912,7 +1947,7 @@ impl App {
             Page::Home => self.home_input(input),
             Page::Games | Page::Apps | Page::Learning | Page::Services => self.grid_input(input),
             Page::Settings => self.settings_input(input),
-            Page::ServiceDetails => self.service_details_input(input),
+            Page::ServiceDetails | Page::ProfileDetails => self.details_input(input),
             Page::Store => self.store_input(input),
             Page::StoreDetail => self.store_detail_input(input),
             Page::StoreSearch => self.store_search_input(input),
@@ -2474,13 +2509,21 @@ impl App {
         self.installed_services().iter().find(|service| service.id() == id)
     }
 
-    fn service_details_input(&mut self, input: &Input) {
+    pub fn detail_items(&self) -> Vec<Item> {
+        if self.page() == Page::ProfileDetails { self.profile_details() } else { self.service_items() }
+    }
+
+    fn details_input(&mut self, input: &Input) {
         if input.pressed.is_empty() {
             return;
         }
-        let items = self.service_items();
+        let items = self.detail_items();
         for &action in &input.pressed {
             match action {
+                Action::B if self.page() == Page::ProfileDetails => {
+                    self.close_profile();
+                    return;
+                }
                 Action::B => {
                     self.pages.pop();
                     let id = self.service_id.take();
@@ -2503,6 +2546,7 @@ impl App {
                     if let Some(item) = items.get(self.focus.item).filter(|item| item.id != ItemId::None) {
                         self.activate(item);
                     }
+                    return;
                 }
                 _ => {}
             }
@@ -2601,6 +2645,10 @@ impl App {
                             self.network_menu(&ssid.clone(), connected);
                         }
                     }
+                }
+                Action::B if self.kids => {
+                    self.pages.pop();
+                    return;
                 }
                 Action::B => self.focus.in_content = false,
                 _ => {}
@@ -2766,30 +2814,13 @@ impl App {
                 let current = self.snapshot.as_ref().map(|s| s.hostname.clone()).unwrap_or_default();
                 self.keyboard = Some(Keyboard::hostname(self.t(T::HostnameTitle).into(), &current));
             }
-            ItemId::Profile(id) if self.profiles.switching.is_none() => self.profile_menu(id),
-            ItemId::ProfileCreate if self.profiles.switching.is_none() => {
+            ItemId::Profile(id) if self.profiles.switching.is_none() => self.open_profile(id),
+            ItemId::ProfileCreate if !self.kids && self.profiles.switching.is_none() => {
                 self.keyboard = Some(Keyboard::profile_name(self.t(T::ProfileNameTitle).into(), None, ""));
             }
             ItemId::Profile(_) | ItemId::ProfileCreate => {}
-            ItemId::ParentalPin if !self.parental.has_pin() || self.parent_unlocked => self.parent_pin(keyboard::Pin::New),
-            ItemId::ParentalUnlock => self.parent_pin(keyboard::Pin::Unlock),
-            ItemId::ParentalChild(id) if self.parent_unlocked => {
-                let mut next = self.parental.clone();
-                next.set_child(id, !current);
-                self.save_parental(next);
-            }
-            ItemId::ParentalApp(profile, app) if self.parent_unlocked => {
-                let mut next = self.parental.clone();
-                next.set_allowed(profile, app, !current);
-                self.save_parental(next);
-            }
-            ItemId::ParentalNewChild if self.parent_unlocked && self.profiles.switching.is_none() => {
-                let mut keyboard = Keyboard::profile_name(self.t(T::ParentalChildName).into(), None, "");
-                keyboard.purpose = keyboard::Purpose::ChildName;
-                self.keyboard = Some(keyboard);
-            }
-            ItemId::ParentalEnter(id) if self.parent_unlocked && self.profiles.switching.is_none() => self.ask_switch(id.clone()),
-            ItemId::ParentalPin | ItemId::ParentalChild(_) | ItemId::ParentalApp(..) | ItemId::ParentalNewChild | ItemId::ParentalEnter(_) => {}
+            ItemId::ProfileSwitch | ItemId::ProfileRename | ItemId::ProfileDelete | ItemId::ProfileDone |
+            ItemId::ParentalEnabled | ItemId::ParentalUnlock | ItemId::ParentalPin | ItemId::ParentalApp(_) => self.edit_profile(&item.id),
             ItemId::RefreshPublicIp => self.refresh_public_ip(),
             ItemId::Printer(name) => self.printer_menu(name),
             ItemId::PrintPaper => self.cycle_paper(1),
@@ -2969,29 +3000,18 @@ impl App {
                             let result = self.store.remove(&repo, &id, &name);
                             self.store_job_result(result);
                         }
-                        DialogAction::ProfileSwitchAsk(id) => self.ask_switch(id),
-                        DialogAction::ProfileSwitch(id) => self.switch_profile(id),
-                        DialogAction::ProfileRename(id) => {
-                            let name = self.profiles.find(&id).map(|p| p.name.clone()).unwrap_or_default();
-                            self.keyboard = Some(Keyboard::profile_name(self.t(T::ProfileNameTitle).into(), Some(id), &name));
-                        }
-                        DialogAction::ProfileDeleteAsk(id) => {
-                            let title = T::ProfileDeleteConfirm.fmt(self.lang(), &[&self.profile_label_of(&id)]);
-                            let buttons = vec![(self.t(T::Close).into(), DialogAction::Close), (self.t(T::Delete).into(), DialogAction::ProfileDelete(id))];
-                            self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
-                        }
+                        DialogAction::ProfileSwitch(id) => self.switch_profile(id, None),
                         DialogAction::ProfileDelete(id) => {
                             let result = Profiles::new(self.prefix.clone()).delete(&id);
-                            if result.is_ok() && self.parental.is_child(&id) {
-                                let mut next = self.parental.clone();
-                                next.set_child(&id, false);
-                                self.save_parental(next);
+                            if result.is_ok() {
+                                self.close_profile();
+                                if self.parental.is_child(&id) {
+                                    let mut next = self.parental.clone();
+                                    next.set_child(&id, false);
+                                    self.save_parental(next);
+                                }
                             }
                             self.profile_changed(result, T::ProfileDeleted);
-                        }
-                        DialogAction::ParentalApps => {
-                            self.push(Page::Settings);
-                            self.parent_unlocked = true;
                         }
                         DialogAction::PrinterTestPage(name) => self.print_op(printers::Op::TestPage(name), self.t(T::PrintTestPage).into()),
                         DialogAction::PrinterDefault(name) => {
@@ -3076,12 +3096,7 @@ impl App {
                     return;
                 }
             }
-            let naming = match &purpose {
-                keyboard::Purpose::ProfileName(id) => Some(id.clone()),
-                keyboard::Purpose::ChildName => Some(None),
-                _ => None,
-            };
-            if let Some(id) = &naming {
+            if let keyboard::Purpose::ProfileName(id) = &purpose {
                 if profiles::name_problem(&text).is_some() {
                     self.toast(self.t(T::ProfileNameInvalid));
                     return;
@@ -3135,15 +3150,6 @@ impl App {
                 keyboard::Purpose::ProfileName(Some(id)) => {
                     let result = Profiles::new(self.prefix.clone()).rename(&id, &text);
                     self.profile_changed(result, T::ProfileRenamed);
-                }
-                keyboard::Purpose::ChildName => {
-                    let result = Profiles::new(self.prefix.clone()).create(&text);
-                    if let Ok(profile) = &result {
-                        let mut next = self.parental.clone();
-                        next.set_child(&profile.id, true);
-                        self.save_parental(next);
-                    }
-                    self.profile_changed(result, T::ProfileCreated);
                 }
                 keyboard::Purpose::ParentPin(pin) => self.pin_entered(pin, text),
                 keyboard::Purpose::SshPassword if text.is_empty() => {}
@@ -3224,9 +3230,9 @@ impl App {
         if cat == Category::Store {
             return self.store_settings();
         }
-        if cat == Category::Parental {
+        if cat == Category::Profiles {
             let mut items = Vec::new();
-            self.parental_items(&mut items);
+            self.profile_items(&mut items);
             return items;
         }
         if cat == Category::Printers {
@@ -3415,8 +3421,7 @@ impl App {
                     Err(m) => items.push(self.missing(m, T::TimeZone, None)),
                 }
             }
-            Category::Profiles => self.profile_items(&mut items),
-            Category::Parental | Category::Printers => unreachable!(),
+            Category::Profiles | Category::Printers => unreachable!(),
             Category::Storage => {
                 let handheld = cfg!(feature = "gizlet-os") || snap.simulated;
                 let primary = if handheld { T::StorageTf1 } else { T::Storage };
@@ -3859,7 +3864,7 @@ mod tests {
         let path = crate::settings::settings_path(&profiles.dir().join(&profile.id));
         let settings = Settings { theme: Theme::Light, favorites: vec!["dev.example.game".into()], ..Settings::default() };
         settings.save(&path).unwrap();
-        profiles.set_next(&profile.id).unwrap();
+        profiles::prepare_switch(&app.library, &profiles, &profile.id, None).unwrap();
 
         assert!(app.update(&Input::default(), 0.01));
         assert_eq!(app.profiles.current.as_deref(), Some(profile.id.as_str()));
@@ -4286,11 +4291,11 @@ mod tests {
     #[test]
     fn a_child_profile_stays_in_kids_mode_across_restarts() {
         let (prefix, _, kid) = kids_device("kids-restart");
-        Profiles::new(prefix.clone()).set_next(&kid).unwrap();
+        profiles::prepare_switch(&Library::new(prefix.clone()), &Profiles::new(prefix.clone()), &kid, None).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         assert!(app.kids);
         assert_eq!(app.page(), Page::Kids);
-        assert_eq!(app.categories(), [Category::Parental]);
+        assert_eq!(app.categories(), [Category::Profiles]);
         assert_eq!(app.kids_apps().iter().map(|a| a.id()).collect::<Vec<_>>(), ["dev.example.game"]);
         for action in [Action::B, Action::Start, Action::Select, Action::X, Action::Y, Action::L, Action::R] {
             app.update(&press(action), 0.01);
@@ -4315,62 +4320,84 @@ mod tests {
     #[test]
     fn leaving_kids_mode_needs_the_parent_pin() {
         let (prefix, parent, kid) = kids_device("kids-leave");
-        Profiles::new(prefix.clone()).set_next(&kid).unwrap();
+        let profiles = Profiles::new(prefix.clone());
+        let sibling = profiles.create("Sibling").unwrap().id;
+        let mut controls = Parental::load(&Parental::path_in(&prefix));
+        controls.set_child(&sibling, true);
+        controls.save(&Parental::path_in(&prefix)).unwrap();
+        profiles::prepare_switch(&Library::new(prefix.clone()), &profiles, &kid, None).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.home_row = HomeRow::Buttons;
-        app.home_button = KidsButton::ALL.iter().position(|b| *b == KidsButton::Parent).unwrap();
-        app.update(&press(Action::A), 0.01);
-        assert_eq!(app.keyboard.as_ref().map(|k| k.purpose.clone()), Some(keyboard::Purpose::ParentPin(keyboard::Pin::Parent)));
-        assert!(app.keyboard.as_ref().unwrap().masked, "the PIN is hidden");
-        submit(&mut app, "1111");
-        assert!(app.dialog.is_none() && app.keyboard.is_none());
-        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::PinWrong)));
-
-        app.update(&press(Action::A), 0.01);
-        submit(&mut app, "2468");
-        let dialog = app.dialog.as_ref().expect("the parent's options");
-        assert_eq!(dialog.title, app.t(T::KidsParentTitle));
-        assert!(!dialog.buttons.iter().any(|(_, action)| *action == DialogAction::ProfileSwitch(kid.clone())));
-        let leave = dialog.buttons.iter().position(|(_, action)| *action == DialogAction::ProfileSwitch(parent.clone())).unwrap();
-        app.dialog.as_mut().unwrap().focus = leave;
-        app.update(&press(Action::A), 0.01);
-        for _ in 0..500 {
-            if !app.switching_profile() {
-                break;
+        for (source, target) in [(&kid, &sibling), (&sibling, &parent)] {
+            app.home_row = HomeRow::Buttons;
+            app.home_button = KidsButton::ALL.iter().position(|button| *button == KidsButton::Profiles).unwrap();
+            app.update(&press(Action::A), 0.01);
+            assert_eq!(app.page(), Page::Settings);
+            let items = app.settings_items(Category::Profiles);
+            assert!(!items.iter().any(|item| item.id == ItemId::ProfileCreate));
+            app.focus.item = items.iter().position(|item| item.id == ItemId::Profile(target.clone())).unwrap();
+            for attempt in [None, Some("1111"), Some("2468")] {
+                app.update(&press(Action::A), 0.01);
+                let dialog = app.dialog.as_mut().unwrap();
+                dialog.focus = dialog.buttons.iter().position(|(_, action)| action == &DialogAction::ProfileSwitch(target.clone())).unwrap();
+                app.update(&press(Action::A), 0.01);
+                let keyboard = app.keyboard.as_ref().expect("a fresh PIN for this destination");
+                assert!(keyboard.masked);
+                assert_eq!(keyboard.purpose, keyboard::Purpose::ParentPin(keyboard::Pin::Switch(target.clone())));
+                if let Some(pin) = attempt {
+                    submit(&mut app, pin);
+                } else {
+                    app.update(&press(Action::B), 0.01);
+                }
+                if !app.switching_profile() {
+                    assert_eq!(profiles.next_id().as_ref(), Some(source));
+                    assert_eq!(app.profiles.current.as_ref(), Some(source));
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            app.update(&Input::default(), 0.01);
+            assert!(app.switching_profile());
+            for _ in 0..500 {
+                app.update(&Input::default(), 0.01);
+                if !app.switching_profile() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(app.profiles.current.as_ref(), Some(target));
+            assert_eq!(app.page(), if target == &parent { Page::Home } else { Page::Kids });
+            assert!(app.profile_editor.is_none());
         }
-        assert!(!app.kids);
-        assert_eq!(app.profiles.current.as_deref(), Some(parent.as_str()));
-        assert_eq!(app.page(), Page::Home);
         let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    fn choose_detail(app: &mut App, id: ItemId) {
+        assert_eq!(app.page(), Page::ProfileDetails);
+        app.focus.item = app.profile_details().iter().position(|item| item.id == id).unwrap();
+        app.update(&press(Action::A), 0.01);
     }
 
     #[cfg(not(feature = "gizlet-os"))]
     #[test]
     fn a_parent_changes_the_allowed_apps_in_kids_mode_with_the_pin() {
         let (prefix, _, kid) = kids_device("kids-apps");
-        Profiles::new(prefix.clone()).set_next(&kid).unwrap();
+        profiles::prepare_switch(&Library::new(prefix.clone()), &Profiles::new(prefix.clone()), &kid, None).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.parent_pin(keyboard::Pin::Parent);
+        app.open_profile(&kid);
+        choose_detail(&mut app, ItemId::ParentalUnlock);
         submit(&mut app, "2468");
-        let dialog = app.dialog.as_mut().unwrap();
-        dialog.focus = dialog.buttons.iter().position(|(_, action)| *action == DialogAction::ParentalApps).unwrap();
-        app.update(&press(Action::A), 0.01);
-        assert_eq!(app.page(), Page::Settings);
-        let other = ItemId::ParentalApp(kid.clone(), "dev.example.other".into());
-        let items = app.settings_items(Category::Parental);
-        assert!(!items.iter().any(|item| matches!(item.id, ItemId::ParentalChild(_) | ItemId::ParentalNewChild)), "only this profile's apps");
-        let item = items.into_iter().find(|item| item.id == other).unwrap();
-        assert_eq!(item.value, ItemValue::Toggle(false), "a new app waits for a parent");
-        app.activate(&item);
+        let other = ItemId::ParentalApp("dev.example.other".into());
+        assert!(app.profile_details().iter().any(|item| item.id == other && item.value == ItemValue::Toggle(false)));
+        choose_detail(&mut app, other);
         assert_eq!(app.kids_apps().len(), 2);
         assert!(Parental::load(&Parental::path_in(&prefix)).allowed(&kid, "dev.example.other"), "saved");
 
         app.update(&press(Action::B), 0.01);
         assert_eq!(app.page(), Page::Kids);
-        assert!(!app.parent_unlocked, "locked again once Settings closes");
+        app.open_profile(&kid);
+        assert!(!app.profile_details().iter().any(|item| matches!(item.id, ItemId::ParentalApp(_))));
+        choose_detail(&mut app, ItemId::ParentalEnabled);
+        submit(&mut app, "1111");
+        assert!(app.kids);
+        choose_detail(&mut app, ItemId::ParentalEnabled);
+        submit(&mut app, "2468");
+        assert_eq!(app.page(), Page::Home);
+        assert!(!Parental::load(&Parental::path_in(&prefix)).kids(&kid));
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -4379,26 +4406,23 @@ mod tests {
         let (prefix, _, kid) = kids_device("kids-parental");
         let mut app = App::with_prefix(prefix.clone(), None);
         assert!(!app.kids, "the first profile is not a child's");
-        assert!(app.categories().contains(&Category::Parental));
+        assert!(!app.categories().iter().any(|cat| cat.title() == T::ParentalControls));
         app.push(Page::Settings);
-        let ids = |app: &App| app.settings_items(Category::Parental).into_iter().map(|item| item.id).collect::<Vec<_>>();
-        assert_eq!(ids(&app).into_iter().filter(|id| *id != ItemId::None).collect::<Vec<_>>(), [ItemId::ParentalUnlock]);
-        app.activate(&Item::new(ItemId::ParentalApp(kid.clone(), "dev.example.other".into()), "", ItemValue::Toggle(false)));
+        let row = app.settings_items(Category::Profiles).into_iter().find(|item| item.id == ItemId::Profile(kid.clone())).unwrap();
+        app.activate(&row);
+        assert_eq!(app.edited_profile_label(), "Kid");
+        app.edit_profile(&ItemId::ParentalApp("dev.example.other".into()));
         assert!(!app.parental.allowed(&kid, "dev.example.other"), "locked without the PIN");
 
-        app.parent_pin(keyboard::Pin::Unlock);
+        choose_detail(&mut app, ItemId::ParentalUnlock);
         submit(&mut app, "2468");
-        assert!(app.parent_unlocked);
-        assert!(ids(&app).contains(&ItemId::ParentalChild(kid.clone())));
         install_app(&prefix, "dev.example.later");
         app.refresh_apps();
-        let later = app.settings_items(Category::Parental).into_iter()
-            .find(|item| item.id == ItemId::ParentalApp(kid.clone(), "dev.example.later".into())).unwrap();
+        let later = app.profile_details().into_iter().find(|item| item.id == ItemId::ParentalApp("dev.example.later".into())).unwrap();
         assert_eq!(later.value, ItemValue::Toggle(false), "an app installed later needs its own permission");
-
-        app.pages.pop();
-        app.update(&Input::default(), 0.01);
-        assert!(!app.parent_unlocked);
+        choose_detail(&mut app, ItemId::ProfileDone);
+        assert_eq!(app.page(), Page::Settings);
+        assert!(app.profile_editor.is_none());
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -4406,29 +4430,38 @@ mod tests {
     fn a_parent_sets_the_pin_twice_and_wrong_pins_wait() {
         let prefix = test_prefix("kids-pin");
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.push(Page::Settings);
-        let set = app.settings_items(Category::Parental).into_iter().find(|item| item.id == ItemId::ParentalPin).unwrap();
-        app.activate(&set);
+        let current = app.profiles.current.clone().unwrap();
+        install_app(&prefix, "dev.example.game");
+        app.refresh_apps();
+        app.open_profile(&current);
+        choose_detail(&mut app, ItemId::ParentalEnabled);
         submit(&mut app, "12");
         assert!(app.keyboard.is_some(), "too short a PIN keeps the keyboard open");
         submit(&mut app, "1357");
         assert_eq!(app.keyboard.as_ref().map(|k| k.purpose.clone()), Some(keyboard::Purpose::ParentPin(keyboard::Pin::Confirm("1357".into()))));
         submit(&mut app, "1358");
+        assert!(!app.kids && !app.parental.has_pin());
         assert_eq!(app.keyboard.as_ref().map(|k| k.purpose.clone()), Some(keyboard::Purpose::ParentPin(keyboard::Pin::New)), "a mismatch starts again");
         submit(&mut app, "1357");
         submit(&mut app, "1357");
         assert!(app.parental.check_pin("1357"));
         assert!(Parental::load(&Parental::path_in(&prefix)).check_pin("1357"), "saved");
 
-        app.pages.pop();
-        app.update(&Input::default(), 0.01);
+        assert!(app.kids && app.kids_apps().is_empty());
+        choose_detail(&mut app, ItemId::ParentalApp("dev.example.game".into()));
+        choose_detail(&mut app, ItemId::ProfileDone);
+        assert_eq!(app.page(), Page::Kids);
+        assert_eq!(app.kids_apps()[0].id(), "dev.example.game");
+        app.open_profile(&current);
         for _ in 0..parental::FREE_TRIES {
-            app.parent_pin(keyboard::Pin::Unlock);
+            choose_detail(&mut app, ItemId::ParentalUnlock);
             submit(&mut app, "0000");
         }
-        app.parent_pin(keyboard::Pin::Unlock);
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.open_profile(&current);
+        choose_detail(&mut app, ItemId::ParentalUnlock);
         assert!(app.keyboard.is_none(), "the next try waits");
-        assert_eq!(app.toasts.last().map(|t| t.text.clone()), Some(T::PinWait.fmt(app.lang(), &["30"])));
+        assert!(parental::pin_wait_left(&prefix) > 0);
         let _ = std::fs::remove_dir_all(prefix);
     }
 }

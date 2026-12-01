@@ -77,7 +77,6 @@ fn category_icon(p: &Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Color,
         Category::Storage => icons::storage(p, cx, cy, s, c, hole),
         Category::System => icons::chip(p, cx, cy, s, c, hole),
         Category::Store => icons::globe(p, cx, cy, s, c),
-        Category::Parental => icons::lock(p, cx, cy, s, c),
         Category::Profiles => icons::person(p, cx, cy, s, c),
         Category::Printers => icons::printer(p, cx, cy, s, c, hole),
     }
@@ -207,7 +206,7 @@ fn category_group(category: Category) -> T {
     match category {
         Category::Network | Category::Wifi | Category::Ssh => T::SettingsConnection,
         Category::Display | Category::Sound | Category::Battery | Category::Controls => T::SettingsDevice,
-        Category::Parental | Category::Profiles => T::SettingsFamily,
+        Category::Profiles => T::SettingsFamily,
         _ => T::SettingsGeneral,
     }
 }
@@ -294,10 +293,12 @@ fn comfort_categories(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     chrome::hints(p, app, &[(settings_exit_key(), app.t(T::Back)), ("A", app.t(T::Open))]);
 }
 
-pub fn service_details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    chrome::page_title(p, app.t(T::Services));
-    chrome::status(p, app);
-    let items = app.service_items();
+pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
+    let status_left = chrome::status(p, app);
+    let title = if app.page() == Page::ProfileDetails { app.edited_profile_label() } else { app.t(T::Services).into() };
+    let title = p.fit(&title, status_left - MARGIN - 24.0, 34.0, Weight::Display);
+    chrome::page_title(p, &title);
+    let items = app.detail_items();
     let mut hints = vec![("B", app.t(T::Back))];
     let focused = items.get(app.focus.item).filter(|item| item.id != ItemId::None);
     rows(ui, p, app, &items, focused.map(|_| app.focus.item), dt);
@@ -308,10 +309,10 @@ pub fn service_details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 }
 
 fn rows(ui: &mut Ui, p: &mut Painter, app: &App, items: &[Item], selected: Option<usize>, dt: f32) {
-    let services = app.page() == Page::ServiceDetails;
     let comfort = app.settings.layout == Layout::Comfort;
-    let clip_left = if services || comfort { 0.0 } else { SIDEBAR_W };
-    let left = if services || comfort { MARGIN } else { SIDEBAR_W + 40.0 };
+    let full_width = matches!(app.page(), Page::ServiceDetails | Page::ProfileDetails) || comfort;
+    let clip_left = if full_width { 0.0 } else { SIDEBAR_W };
+    let left = if full_width { MARGIN } else { SIDEBAR_W + 40.0 };
     let right = p.w - MARGIN;
     let width = right - left;
     let top = TOP_H + 10.0;
@@ -340,7 +341,7 @@ fn rows(ui: &mut Ui, p: &mut Painter, app: &App, items: &[Item], selected: Optio
         target = target.clamp(0.0, (total - view).max(0.0));
     }
     ui.settings_scroll = approach(ui.settings_scroll, target, 18.0, dt);
-    let key = if services { 3 } else { 4 + app.focus.category as u8 };
+    let key = if full_width { 3 } else { 4 + app.focus.category as u8 };
     let pop = ui.list_pop.update((key, selected.unwrap_or(usize::MAX)), dt);
 
     p.clip(clip_left, top - 6.0, p.w - clip_left, bottom - top + 12.0);
@@ -456,7 +457,8 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
                 p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.text);
                 p.text_mid(app.t(T::SwapAbBody), label_x + lw + 16.0, cy + 1.0, 19.0, Weight::Regular, pal.faint);
             } else {
-                p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.text);
+                let label = p.fit(&item.label, right - label_x - 74.0, size, Weight::Regular);
+                p.text_mid(&label, label_x, cy, size, Weight::Regular, pal.text);
             }
             switch(p, right - 54.0, cy, *on);
         }

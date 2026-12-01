@@ -363,7 +363,7 @@ impl Ui {
     /// the caller keeps drawing every frame until it settles.
     pub fn draw(&mut self, p: &mut Painter, app: &App, pad: &RawPad, dt: f32) -> bool {
         let before = (self.shelf_x, self.grid_scroll.1, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.shots_x.to_bits());
-        p.pal = theme::palette(app.settings.theme);
+        p.pal = if app.kids { theme::kids_palette(app.settings.theme) } else { theme::palette(app.settings.theme) };
         let paths: Vec<_> = app.apps.iter()
             .chain(app.installed_services().iter().map(|service| &service.package))
             .filter_map(|package| package.manifest.icon.as_ref().map(|icon| package.dir.join(icon)))
@@ -393,7 +393,7 @@ impl Ui {
             Page::Home => home::draw(self, p, app, dt),
             Page::Kids => home::kids(self, p, app, dt),
             Page::Games | Page::Apps | Page::Learning | Page::Services => home::grid(self, p, app, dt),
-            Page::ServiceDetails => settings::service_details(self, p, app, dt),
+            Page::ServiceDetails | Page::ProfileDetails => settings::details(self, p, app, dt),
             Page::Settings => settings::draw(self, p, app, dt),
             Page::ButtonTest => test::draw(p, app, pad),
             Page::Store => store::home(self, p, app, dt),

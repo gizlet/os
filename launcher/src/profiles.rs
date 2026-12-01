@@ -289,13 +289,6 @@ impl Profiles {
         Ok(profile)
     }
 
-    /// Names `id` in `boot-profile`, so the next boot mounts it.
-    pub fn set_next(&self, id: &str) -> Result<(), String> {
-        let _lock = self.lock()?;
-        self.load(id).ok_or_else(|| format!("{id} is not a profile"))?;
-        self.write_next(id)
-    }
-
     fn write_next(&self, id: &str) -> Result<(), String> {
         let path = self.boot_file();
         write_atomic(&path, &format!("{id}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -328,13 +321,22 @@ impl Profiles {
 /// current profile and waits until each has exited, then names the new
 /// profile for the next boot. The caller restarts the device ([`restart`]);
 /// until then the current profile stays mounted.
-pub fn prepare_switch(library: &crate::apps::Library, profiles: &Profiles, key: &str) -> Result<Profile, String> {
+pub fn prepare_switch(library: &crate::apps::Library, profiles: &Profiles, key: &str, pin: Option<&str>) -> Result<Profile, String> {
+    let current = profiles.current_id()?;
+    let _lock = profiles.lock()?;
+    let current = if profiles.mounted() { current } else { profiles.next_id().ok_or("no active profile")? };
     let target = profiles.find(key)?;
-    if profiles.current_id()? == target.id {
+    if current == target.id {
         return Err(format!("{} is already the current profile", target.label()));
     }
+    let controls = crate::parental::Parental::read(&crate::parental::Parental::path_in(&profiles.root))
+        .map_err(|error| format!("cannot read parental controls: {error}"))?;
+    if controls.kids(&current) {
+        let pin = pin.ok_or("a parent PIN is required. Switch in the Launcher or use --pin-stdin.")?;
+        controls.verify_pin(&profiles.root, pin).map_err(|error| error.to_string())?;
+    }
     library.stop_services().map_err(|e| format!("cannot switch to {}: {e}", target.label()))?;
-    profiles.set_next(&target.id)?;
+    profiles.write_next(&target.id)?;
     Ok(target)
 }
 
@@ -451,9 +453,10 @@ mod tests {
 
         // A boot-profile naming a missing profile falls back to the oldest.
         let carl = profiles.create("Carl").unwrap();
-        profiles.set_next(&carl.id).unwrap();
+        let library = crate::apps::Library::new(root.clone());
+        prepare_switch(&library, &profiles, &carl.id, None).unwrap();
         assert_eq!(profiles.current_id().unwrap(), carl.id);
-        assert!(profiles.set_next("ffffffffffffffff").is_err());
+        assert!(prepare_switch(&library, &profiles, "ffffffffffffffff", None).is_err());
         fs::write(root.join("device/boot-profile"), "ffffffffffffffff\n").unwrap();
         assert_eq!(profiles.current_id().unwrap(), first.id);
         let _ = fs::remove_dir_all(&root);

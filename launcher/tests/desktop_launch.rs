@@ -53,6 +53,52 @@ fn current_profile(root: &std::path::Path) -> PathBuf {
 }
 
 #[test]
+fn controlled_profile_checks_external_launches_and_switches() {
+    use gizlet_launcher::{parental::Parental, profiles::Profiles};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let root = TestDir(std::env::temp_dir().join(format!("gizlet-controlled-cli-{}", std::process::id())));
+    let profiles = Profiles::new(root.0.clone());
+    let parent = profiles.current().unwrap();
+    let kid = profiles.create("Kid").unwrap();
+    let allowed = "dev.gizlet.allowed";
+    let blocked = "dev.gizlet.blocked";
+    for id in [allowed, blocked] {
+        place(&root.0, id, serde_json::json!({}));
+    }
+    let mut policy = Parental::default();
+    policy.set_pin("2468").unwrap();
+    policy.set_child(&kid.id, true);
+    policy.set_allowed(&kid.id, allowed, true);
+    policy.save(&Parental::path_in(&root.0)).unwrap();
+    cli(&root.0, &["profile", "switch", &kid.id]);
+    assert!(run(&root.0, allowed).status.success());
+    for command in ["run", "start"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gizlet-cli")).args([command, blocked]).env("GIZLET_PREFIX", &root.0).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("not allowed"));
+    }
+    let switch = |pin: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
+        cmd.env("GIZLET_PREFIX", &root.0).args(["profile", "switch", &parent.id]);
+        if pin.is_some() { cmd.arg("--pin-stdin"); }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        if let Some(pin) = pin {
+            writeln!(child.stdin.take().unwrap(), "{pin}").unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+    for pin in [None, Some(""), Some("1111")] {
+        assert!(!switch(pin).status.success());
+        assert_eq!(profiles.current_id().unwrap(), kid.id);
+    }
+    assert!(switch(Some("2468")).status.success());
+    assert_eq!(profiles.current_id().unwrap(), parent.id);
+    assert!(run(&root.0, blocked).status.success());
+}
+
+#[test]
 fn shelf_worker_runs_app() {
     let root = std::env::temp_dir().join(format!("gizlet-desktop-launch-{}", std::process::id()));
     fs::create_dir(&root).unwrap();

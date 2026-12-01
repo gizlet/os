@@ -44,10 +44,9 @@ pub enum StoreLink {
 /// What a parent PIN is typed for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pin {
-    /// Opens Parental Controls in Settings.
     Unlock,
-    /// Opens the parent's choices in kids mode.
-    Parent,
+    Toggle,
+    Switch(String),
     /// A new PIN, to be typed again.
     New,
     /// The new PIN typed again, which must match this one.
@@ -70,8 +69,6 @@ pub enum Purpose {
     StoreMirror,
     /// A profile's name: of the profile with this ID, or of a new one.
     ProfileName(Option<String>),
-    /// The name of a new child profile.
-    ChildName,
     ParentPin(Pin),
     /// An `ipp://` or `ipps://` printer address.
     PrinterAddress,

@@ -15,7 +15,7 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::{fmt, fs, io};
 use std::path::{Path, PathBuf};
 
 /// The shortest and longest PIN, in digits.
@@ -107,7 +107,7 @@ impl Parental {
     }
 
     pub fn render(&self) -> String {
-        let mut text = String::from("# Gizlet parental controls. Change them in Settings → Parental Controls.\n");
+        let mut text = String::from("# Gizlet parental controls. Choose a profile in Settings → Profiles to change them.\n");
         if let Some((salt, digest)) = &self.pin {
             text.push_str(&format!("pin = {salt}:{digest}\n"));
         }
@@ -121,7 +121,15 @@ impl Parental {
     }
 
     pub fn load(path: &Path) -> Parental {
-        std::fs::read_to_string(path).map(|t| Parental::parse(&t)).unwrap_or_default()
+        Self::read(path).unwrap_or_default()
+    }
+
+    pub fn read(path: &Path) -> io::Result<Parental> {
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(Self::parse(&text)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Writes the file through a temporary one, so a power cut keeps the old copy.
@@ -154,6 +162,30 @@ impl Parental {
     /// Whether `pin` is the PIN; false while none is set.
     pub fn check_pin(&self, pin: &str) -> bool {
         self.pin.as_ref().is_some_and(|(salt, digest)| hash(salt, pin) == *digest)
+    }
+
+    pub fn verify_pin(&self, prefix: &Path, pin: &str) -> Result<(), PinError> {
+        let attempts = Self::path_in(prefix).with_extension("attempts");
+        let lock = fs::File::options().write(true).create(true).truncate(false).open(attempts.with_extension("lock"))?;
+        lock.lock()?;
+        let (failures, retry_at) = read_attempts(&attempts)?;
+        let now = epoch_seconds();
+        let wait = remaining_wait(failures, retry_at, now);
+        if wait > 0 {
+            return Err(PinError::Wait(wait));
+        }
+        if self.check_pin(pin) {
+            if failures != 0 {
+                fs::remove_file(attempts)?;
+            }
+            return Ok(());
+        }
+        let failures = failures.saturating_add(1);
+        let retry_at = now + pin_wait(failures) as u64;
+        let staging = attempts.with_extension("attempts.new");
+        fs::write(&staging, format!("{failures} {retry_at}\n"))?;
+        fs::rename(staging, attempts)?;
+        Err(PinError::Wrong)
     }
 
     pub fn is_child(&self, profile: &str) -> bool {
@@ -195,10 +227,55 @@ impl Parental {
     }
 }
 
+#[derive(Debug)]
+pub enum PinError {
+    Wrong,
+    Wait(u64),
+    Io(io::Error),
+}
+
+impl From<io::Error> for PinError {
+    fn from(error: io::Error) -> Self { Self::Io(error) }
+}
+
+impl fmt::Display for PinError {
+    fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wrong => write!(writer, "wrong parent PIN"),
+            Self::Wait(seconds) => write!(writer, "try the parent PIN again in {seconds} seconds"),
+            Self::Io(error) => write!(writer, "cannot check the parent PIN: {error}"),
+        }
+    }
+}
+
+fn epoch_seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn read_attempts(path: &Path) -> io::Result<(u32, u64)> {
+    match fs::read_to_string(path) {
+        Ok(text) => text.trim().split_once(' ')
+            .and_then(|(count, until)| Some((count.parse().ok()?, until.parse().ok()?)))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid PIN retry state")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((0, 0)),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn pin_wait_left(prefix: &Path) -> u64 {
+    read_attempts(&Parental::path_in(prefix).with_extension("attempts"))
+        .map_or(0, |(failures, until)| remaining_wait(failures, until, epoch_seconds()))
+}
+
+fn remaining_wait(failures: u32, until: u64, now: u64) -> u64 {
+    let remaining = until.saturating_sub(now);
+    if remaining <= pin_wait(failures) as u64 { remaining } else { 0 }
+}
+
 /// Refuses to run `app` when the current profile under `prefix` is a child
 /// profile that a parent has not allowed it.
 pub fn check_launch(prefix: &Path, app: &str) -> Result<(), String> {
-    let parental = Parental::load(&Parental::path_in(prefix));
+    let parental = Parental::read(&Parental::path_in(prefix)).map_err(|error| format!("cannot read parental controls: {error}"))?;
     if parental.children.is_empty() || !parental.has_pin() {
         return Ok(());
     }
@@ -206,7 +283,7 @@ pub fn check_launch(prefix: &Path, app: &str) -> Result<(), String> {
     if parental.allowed(&profile, app) {
         Ok(())
     } else {
-        Err(format!("{app} is not allowed in this child profile; a parent can allow it in Settings → Parental Controls"))
+        Err(format!("{app} is not allowed in this profile. A parent can allow it in Settings → Profiles."))
     }
 }
 
@@ -252,6 +329,8 @@ mod tests {
         assert_eq!(pin_wait(FREE_TRIES), 30.0);
         assert_eq!(pin_wait(FREE_TRIES + 1), 60.0);
         assert_eq!(pin_wait(FREE_TRIES + 40), 600.0);
+        assert_eq!(remaining_wait(FREE_TRIES, 130, 110), 20);
+        assert_eq!(remaining_wait(FREE_TRIES, 130, 1), 0, "a clock reset must not lock a parent out");
     }
 
     #[test]
@@ -297,7 +376,7 @@ mod tests {
         p.set_allowed(&kid.id, "dev.example.game", true);
         p.save(&Parental::path_in(&prefix)).unwrap();
         assert!(check_launch(&prefix, "dev.example.other").is_ok(), "{} is not a child profile", parent.label());
-        profiles.set_next(&kid.id).unwrap();
+        crate::profiles::prepare_switch(&crate::apps::Library::new(prefix.clone()), &profiles, &kid.id, None).unwrap();
         assert!(check_launch(&prefix, "dev.example.game").is_ok());
         let refused = check_launch(&prefix, "dev.example.other").unwrap_err();
         assert!(refused.contains("not allowed"), "{refused}");
