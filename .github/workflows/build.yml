@@ -131,6 +131,7 @@ jobs:
           //targets/sd_image/gameconsole/r36s:image_test
           //targets/sd_image/gameconsole/r36s:boot_test
           //targets/sd_image/gameconsole/r36s:ota_test
+          //targets/sd_image/gameconsole/r36s:print_test
 
       - name: Upload test logs
         if: failure()
