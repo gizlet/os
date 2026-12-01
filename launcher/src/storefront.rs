@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 const ART_AT_ONCE: usize = 4;
 /// The home lists are read again when the Store opens this long after.
 const HOME_FRESH: f64 = 300.0;
+/// The gizlet.io section whose gizlets follow the hero cards in Featured.
+const STAFF_PICKS: &str = "staff-picks";
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum Load<T> {
@@ -42,27 +44,55 @@ impl<T> Load<T> {
     }
 }
 
+/// The Store home's tabs, in the order L and R go through them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
-    /// The large cards at the top: covers, names and descriptions.
-    Hero,
-    /// Installed gizlets with an update, after an "Update all" button.
+    /// Large cards in a gallery, one beside the next: the hero cards, then the staff picks.
+    Featured,
+    Games,
+    Apps,
+    Learning,
+    Services,
+    /// Installed gizlets with an update, after an "Update all" button; shown with none.
     Updates,
-    /// A list from gizlet.io, as a grid of icons.
-    Shelf,
+}
+
+impl RowKind {
+    pub const ALL: [RowKind; 6] = [Self::Featured, Self::Games, Self::Apps, Self::Learning, Self::Services, Self::Updates];
+
+    /// The gizlet.io section that lists this tab's gizlets first.
+    fn section(self) -> Option<&'static str> {
+        match self {
+            Self::Games => Some("games"),
+            Self::Apps => Some("apps"),
+            Self::Learning => Some("learning"),
+            Self::Services => Some("services"),
+            Self::Featured | Self::Updates => None,
+        }
+    }
+
+    /// The category tab a gizlet belongs in by what it is.
+    fn of(g: &Summary) -> RowKind {
+        if g.kind == "service" {
+            return Self::Services;
+        }
+        match g.category.as_deref() {
+            Some("game") => Self::Games,
+            Some("learning") => Self::Learning,
+            _ => Self::Apps,
+        }
+    }
 }
 
 pub struct Row {
     pub kind: RowKind,
-    pub title: String,
-    pub titles: BTreeMap<String, String>,
     pub cards: Vec<Summary>,
 }
 
 impl Row {
-    /// Places focus can be in: an Updates row starts with "Update all".
+    /// Places focus can be in: Updates starts with "Update all" while it has any.
     pub fn slots(&self) -> usize {
-        self.cards.len() + usize::from(self.kind == RowKind::Updates)
+        self.cards.len() + usize::from(self.kind == RowKind::Updates && !self.cards.is_empty())
     }
 
     /// The card in slot `col`; None for "Update all".
@@ -112,7 +142,6 @@ pub struct SearchView {
 pub struct ReturnStore {
     home: Load<Featured>,
     updates: Vec<UpdateStatus>,
-    row: usize,
     cols: Vec<usize>,
     tab: usize,
     detail: Option<ReturnDetail>,
@@ -278,10 +307,11 @@ pub struct Storefront {
     home_pending: bool,
     pub updates: Vec<UpdateStatus>,
     pub origins: BTreeMap<String, Origin>,
+    /// The tabs, every one of [`RowKind::ALL`] once the lists are read.
     pub rows: Vec<Row>,
-    pub row: usize,
+    /// The focused slot in each tab.
     pub cols: Vec<usize>,
-    /// The list shown under the hero card (a row past it): L and R go through them.
+    /// The tab shown: L and R go through them.
     pub tab: usize,
     pub detail: Option<DetailView>,
     pub search: Option<SearchView>,
@@ -303,7 +333,6 @@ impl Storefront {
         ReturnStore {
             home: self.home.clone(),
             updates: self.updates.clone(),
-            row: self.row,
             cols: self.cols.clone(),
             tab: self.tab,
             detail: self.detail.as_ref().map(|detail| ReturnDetail {
@@ -329,12 +358,10 @@ impl Storefront {
         if matches!(self.home, Load::Loading) {
             self.reload(0.0);
         }
-        self.row = saved.row.min(self.rows.len().saturating_sub(1));
         for (row, (column, saved)) in self.rows.iter().zip(self.cols.iter_mut().zip(saved.cols)) {
             *column = saved.min(row.slots().saturating_sub(1));
         }
-        let lists = self.lists();
-        self.tab = if lists.contains(&saved.tab) { saved.tab } else { lists.start };
+        self.tab = saved.tab.min(self.rows.len().saturating_sub(1));
         if let Some(search) = saved.search {
             if matches!(search.results, Some(Load::Loading)) {
                 self.search(search.query);
@@ -386,7 +413,6 @@ impl Storefront {
             home_pending: false,
             updates: Vec::new(),
             rows: Vec::new(),
-            row: 0,
             cols: Vec::new(),
             tab: 0,
             detail: None,
@@ -596,45 +622,31 @@ impl Storefront {
         changed
     }
 
-    /// The rows of the home page: the hero cards, updates, then the lists.
+    /// The tabs of the home page, once the lists are read: Featured, the
+    /// categories, then Updates.
     fn rebuild(&mut self) {
-        let focused = self.focused().map(|g| g.repo.clone());
-        let focused_row = self.rows.get(self.row).map(|r| r.kind);
-        let shown = self.rows.get(self.tab).map(|r| (r.kind, r.title.clone()));
-        self.rows.clear();
-        if let Some(featured) = self.home.ready() {
-            if !featured.hero.is_empty() {
-                self.rows.push(Row { kind: RowKind::Hero, title: String::new(), titles: BTreeMap::new(), cards: featured.hero.clone() });
-            }
-        }
+        let before: Vec<(RowKind, Option<String>, usize)> =
+            self.rows.iter().zip(&self.cols).map(|(row, &col)| (row.kind, row.card(col).map(|g| g.repo.clone()), col)).collect();
+        let shown = self.rows.get(self.tab).map(|r| r.kind);
         let updates: Vec<Summary> = self.updates.iter().filter(|u| u.has_update()).map(update_card).collect();
-        if !updates.is_empty() {
-            self.rows.push(Row { kind: RowKind::Updates, title: String::new(), titles: BTreeMap::new(), cards: updates });
-        }
-        if let Some(featured) = self.home.ready() {
-            for section in featured.sections.iter().filter(|s| !s.gizlets.is_empty()) {
-                self.rows.push(Row { kind: RowKind::Shelf, title: section.title.clone(), titles: section.titles.clone(), cards: section.gizlets.clone() });
-            }
-        }
-        self.cols = vec![0; self.rows.len()];
-        // Focus stays on the same gizlet, or the same kind of row.
-        let found = focused.as_ref().and_then(|repo| {
-            self.rows.iter().enumerate().find_map(|(r, row)| (0..row.slots()).find(|&c| row.card(c).is_some_and(|g| &g.repo == repo)).map(|c| (r, c)))
-        });
-        if let Some((r, c)) = found {
-            self.row = r;
-            self.cols[r] = c;
-        } else {
-            self.row = focused_row.and_then(|kind| self.rows.iter().position(|r| r.kind == kind)).unwrap_or(0).min(self.rows.len().saturating_sub(1));
-        }
-        // The same list stays shown: the focused one, else the one shown before, else the first.
-        let lists = self.lists();
-        self.tab = if lists.contains(&self.row) {
-            self.row
-        } else {
-            let before = shown.and_then(|(kind, title)| lists.clone().find(|&r| self.rows[r].kind == kind && self.rows[r].title == title));
-            before.unwrap_or(lists.start)
+        self.rows = match self.home.ready() {
+            Some(featured) => RowKind::ALL.iter().map(|&kind| {
+                let cards = match kind {
+                    RowKind::Featured => featured_cards(featured),
+                    RowKind::Updates => updates.clone(),
+                    _ => category_cards(featured, kind),
+                };
+                Row { kind, cards }
+            }).collect(),
+            None => Vec::new(),
         };
+        // Each tab keeps focus on the same gizlet, else on the same place.
+        self.cols = self.rows.iter().map(|row| {
+            let Some((_, repo, col)) = before.iter().find(|(kind, ..)| *kind == row.kind) else { return 0 };
+            let same = repo.as_ref().and_then(|repo| (0..row.slots()).find(|&c| row.card(c).is_some_and(|g| &g.repo == repo)));
+            same.unwrap_or_else(|| (*col).min(row.slots().saturating_sub(1)))
+        }).collect();
+        self.tab = shown.and_then(|kind| self.rows.iter().position(|r| r.kind == kind)).unwrap_or(0);
         self.want_shown();
     }
 
@@ -644,7 +656,7 @@ impl Storefront {
         for row in &self.rows {
             for g in &row.cards {
                 wanted.extend(g.device_icon_url.clone());
-                if row.kind == RowKind::Hero {
+                if row.kind == RowKind::Featured {
                     wanted.extend(g.device_cover_url.clone());
                 }
             }
@@ -658,42 +670,43 @@ impl Storefront {
         self.want_detail_art();
     }
 
+    /// The tab shown.
+    pub fn shown(&self) -> Option<&Row> {
+        self.rows.get(self.tab)
+    }
+
+    /// The focused slot of the tab shown.
+    pub fn col(&self) -> usize {
+        self.cols.get(self.tab).copied().unwrap_or(0)
+    }
+
     /// The card focused on the home page.
     pub fn focused(&self) -> Option<&Summary> {
-        self.rows.get(self.row).and_then(|row| row.card(self.cols.get(self.row).copied().unwrap_or(0)))
+        self.shown().and_then(|row| row.card(self.col()))
     }
 
     /// "Update all" is focused.
     pub fn update_all_focused(&self) -> bool {
-        self.rows.get(self.row).is_some_and(|row| row.kind == RowKind::Updates && self.cols[self.row] == 0)
+        self.shown().is_some_and(|row| row.kind == RowKind::Updates && row.slots() > 0 && self.col() == 0)
     }
 
-    /// The rows shown one at a time under the hero card: updates, then the lists.
-    pub fn lists(&self) -> std::ops::Range<usize> {
-        let first = usize::from(self.rows.first().is_some_and(|r| r.kind == RowKind::Hero));
-        first..self.rows.len().max(first)
-    }
-
-    /// The home page scrolls: the hero card above, one list below it as a
-    /// grid of `columns` across. Up and Down move through the grid's rows, Up
-    /// from its first to the hero card; L and R change the list.
+    /// The home page shows one tab: Featured as a row of large cards, the
+    /// others as a grid of `columns` across. L and R change the tab; the
+    /// direction buttons move through it.
     pub fn move_home(&mut self, action: Action, columns: usize) {
         if self.rows.is_empty() {
             return;
         }
-        let lists = self.lists();
-        let in_list = lists.contains(&self.row);
-        let slots = self.rows[self.row].slots();
-        let col = &mut self.cols[self.row];
         match action {
-            Action::Up if in_list && *col < columns && lists.start > 0 => self.row = 0,
-            Action::Left | Action::Right | Action::Up | Action::Down if in_list => *col = grid_step_by(*col, slots, action, columns, columns),
-            Action::Left => *col = col.saturating_sub(1),
-            Action::Right => *col = (*col + 1).min(slots.saturating_sub(1)),
-            Action::Down if !lists.is_empty() => self.row = self.tab,
-            Action::L | Action::R if !lists.is_empty() => {
-                self.tab = if action == Action::L { self.tab.saturating_sub(1).max(lists.start) } else { (self.tab + 1).min(lists.end - 1) };
-                self.row = self.tab;
+            Action::L => self.tab = self.tab.saturating_sub(1),
+            Action::R => self.tab = (self.tab + 1).min(self.rows.len() - 1),
+            Action::Up | Action::Down | Action::Left | Action::Right => {
+                let row = &self.rows[self.tab];
+                let slots = row.slots();
+                if slots > 0 {
+                    let columns = if row.kind == RowKind::Featured { slots } else { columns };
+                    self.cols[self.tab] = grid_step_by(self.cols[self.tab], slots, action, columns, columns);
+                }
             }
             _ => {}
         }
@@ -796,22 +809,6 @@ impl Storefront {
     pub fn other_source(&self, installed: Option<Kind>) -> bool {
         let (Some(detail), Some(_)) = (&self.detail, installed) else { return false };
         detail.summary().is_some_and(|s| self.origins.get(&s.id).is_none_or(|o| !o.repo.eq_ignore_ascii_case(&detail.repo)))
-    }
-
-    /// The main thing a list offers for a gizlet, given what kind of gizlet
-    /// with its ID is installed: cancelling its download, updating it from its
-    /// repository, opening it or its service controls, or installing it. None
-    /// while its download can no longer be cancelled.
-    pub fn primary_offer(&self, g: &Summary, installed: Option<Kind>) -> Option<Offer> {
-        if let Some((job, _)) = self.job_for(&g.repo) {
-            return (job.can_cancel && !job.cancelling).then(|| Offer::CancelDownload(job.id.clone()));
-        }
-        let Some(kind) = installed else { return Some(Offer::Install) };
-        let from_here = self.origins.get(&g.id).is_some_and(|o| o.repo.eq_ignore_ascii_case(&g.repo));
-        if let Some(update) = self.update_for(&g.id).filter(|_| from_here) {
-            return Some(Offer::Update(update.version.clone().unwrap_or_default()));
-        }
-        Some(if kind == Kind::Service { Offer::Manage } else { Offer::Open })
     }
 
     /// Keeps focus on a button the page still has, after an install or removal changes them.
@@ -943,6 +940,30 @@ fn update_card(update: &UpdateStatus) -> Summary {
     serde_json::from_value(card).expect("an update makes a card")
 }
 
+/// Featured: the hero cards, then the staff picks not among them.
+fn featured_cards(featured: &Featured) -> Vec<Summary> {
+    let picks = featured.sections.iter().filter(|s| s.id == STAFF_PICKS).flat_map(|s| &s.gizlets);
+    distinct(featured.hero.iter().chain(picks))
+}
+
+/// A category: its own section's gizlets in order, then any other listed
+/// gizlet of that category, so none is missing when a section is.
+fn category_cards(featured: &Featured, kind: RowKind) -> Vec<Summary> {
+    let section = featured.sections.iter().filter(|s| Some(s.id.as_str()) == kind.section()).flat_map(|s| &s.gizlets);
+    let listed = featured.hero.iter().chain(featured.sections.iter().flat_map(|s| &s.gizlets));
+    distinct(section.chain(listed.filter(|g| RowKind::of(g) == kind)))
+}
+
+fn distinct<'a>(gizlets: impl Iterator<Item = &'a Summary>) -> Vec<Summary> {
+    let mut out: Vec<Summary> = Vec::new();
+    for g in gizlets {
+        if !out.iter().any(|o| o.repo.eq_ignore_ascii_case(&g.repo)) {
+            out.push(g.clone());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,53 +980,68 @@ mod tests {
     }
 
     #[test]
-    fn rows_follow_the_lists_and_keep_focus_on_the_same_gizlet() {
+    fn the_tabs_are_fixed_and_filled_from_the_sections_and_categories() {
         let mut s = front();
         s.home = Load::Ready(serde_json::from_value(serde_json::json!({
-            "hero": [{ "repo": "h", "id": "dev.h", "name": "H" }],
-            "sections": [{ "id": "new", "title": "New", "gizlets": [{ "repo": "a", "id": "dev.a", "name": "A" }, { "repo": "b", "id": "dev.b", "name": "B" }] }],
+            "hero": [{ "repo": "h", "id": "dev.h", "name": "H", "category": "game" }],
+            "sections": [
+                { "id": "staff-picks", "title": "Picks", "gizlets": [{ "repo": "h", "id": "dev.h", "name": "H", "category": "game" }, { "repo": "t", "id": "dev.t", "name": "T", "kind": "service" }] },
+                { "id": "games", "title": "Games", "gizlets": [{ "repo": "b", "id": "dev.b", "name": "B", "category": "game" }] },
+                { "id": "new", "title": "New", "gizlets": [{ "repo": "a", "id": "dev.a", "name": "A" }, { "repo": "l", "id": "dev.l", "name": "L", "category": "learning" }] },
+            ],
         })).unwrap());
         s.rebuild();
-        assert_eq!(s.rows.iter().map(|r| r.kind).collect::<Vec<_>>(), [RowKind::Hero, RowKind::Shelf]);
+        let repos = |s: &Storefront, kind: RowKind| s.rows.iter().find(|r| r.kind == kind).unwrap().cards.iter().map(|g| g.repo.clone()).collect::<Vec<_>>();
+        assert_eq!(s.rows.iter().map(|r| r.kind).collect::<Vec<_>>(), RowKind::ALL);
+        assert_eq!(repos(&s, RowKind::Featured), ["h", "t"], "the hero cards, then the staff picks not among them");
+        assert_eq!(repos(&s, RowKind::Games), ["b", "h"], "the games section first, then other games");
+        assert_eq!(repos(&s, RowKind::Apps), ["a"]);
+        assert_eq!(repos(&s, RowKind::Learning), ["l"]);
+        assert_eq!(repos(&s, RowKind::Services), ["t"]);
+        assert_eq!(s.rows[5].slots(), 0, "Updates shows without any update");
+        assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (0, "h"));
+        // Featured is one row: Down goes nowhere, Right goes to the next card.
         s.move_home(Action::Down, GRID_COLUMNS);
         s.move_home(Action::Right, GRID_COLUMNS);
-        assert_eq!(s.focused().unwrap().repo, "b");
-        // An update arrives: a row is added above, and focus stays on b.
+        assert_eq!(s.focused().unwrap().repo, "t");
+        s.move_home(Action::R, GRID_COLUMNS);
+        s.move_home(Action::Right, GRID_COLUMNS);
+        assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (1, "h"));
+        // An update arrives: Updates gets it after "Update all", and focus stays.
         s.updates = vec![serde_json::from_value(serde_json::json!({
             "repo": "a", "id": "dev.a", "installed": "1.0.0", "status": "update", "version": "1.1.0",
             "package": { "file": "a.gzl", "target": "t", "tier": "lite", "size": 1, "sha256": null, "url": null },
         })).unwrap()];
         s.rebuild();
-        assert_eq!(s.rows[1].kind, RowKind::Updates);
-        assert_eq!(s.rows[1].slots(), 2);
-        assert_eq!(s.focused().unwrap().repo, "b");
-        assert_eq!(s.tab, 2, "the list shown stays");
-        // L shows the updates instead; Up goes to the hero card and Down back to that list.
-        s.move_home(Action::L, GRID_COLUMNS);
+        assert_eq!(s.rows[5].slots(), 2);
+        assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (1, "h"));
+        for _ in 0..6 {
+            s.move_home(Action::R, GRID_COLUMNS);
+        }
+        assert_eq!(s.tab, 5, "R stops at the last tab");
         assert!(s.update_all_focused());
-        s.move_home(Action::Up, GRID_COLUMNS);
-        assert_eq!(s.focused().unwrap().repo, "h");
-        s.move_home(Action::Down, GRID_COLUMNS);
-        s.move_home(Action::Right, GRID_COLUMNS);
-        assert_eq!(s.focused().unwrap().repo, "a");
-        s.move_home(Action::R, GRID_COLUMNS);
-        s.move_home(Action::R, GRID_COLUMNS);
-        assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (2, "b"));
+        s.move_home(Action::L, GRID_COLUMNS);
+        s.move_home(Action::L, GRID_COLUMNS);
+        s.move_home(Action::L, GRID_COLUMNS);
+        s.move_home(Action::L, GRID_COLUMNS);
+        assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (1, "h"), "each tab keeps its focus");
     }
 
     #[test]
-    fn a_list_shows_every_gizlet_in_a_grid_under_the_hero_card() {
+    fn a_category_shows_every_gizlet_in_a_grid() {
         let mut s = front();
         let count = GRID_COLUMNS * 2 + 2;
         let gizlets: Vec<_> = (0..count).map(|i| serde_json::json!({ "repo": format!("g{i}"), "id": format!("dev.g{i}"), "name": format!("G{i}") })).collect();
         s.home = Load::Ready(serde_json::from_value(serde_json::json!({
-            "hero": [{ "repo": "h", "id": "dev.h", "name": "H" }],
-            "sections": [{ "id": "all", "title": "All", "gizlets": gizlets }],
+            "hero": [{ "repo": "h", "id": "dev.h", "name": "H", "category": "game" }],
+            "sections": [{ "id": "apps", "title": "Apps", "gizlets": gizlets }],
         })).unwrap());
         s.rebuild();
-        assert_eq!(s.rows[1].slots(), count, "a list is not cut to one row");
+        s.move_home(Action::R, GRID_COLUMNS);
+        s.move_home(Action::R, GRID_COLUMNS);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Apps);
+        assert_eq!(s.shown().unwrap().slots(), count, "a list is not cut to one row");
         let focused = |s: &Storefront| s.focused().unwrap().repo.clone();
-        s.move_home(Action::Down, GRID_COLUMNS);
         s.move_home(Action::Right, GRID_COLUMNS);
         s.move_home(Action::Down, GRID_COLUMNS);
         assert_eq!(focused(&s), format!("g{}", 1 + GRID_COLUMNS));
@@ -1017,9 +1053,7 @@ mod tests {
         s.move_home(Action::Up, GRID_COLUMNS);
         s.move_home(Action::Up, GRID_COLUMNS);
         s.move_home(Action::Up, GRID_COLUMNS);
-        assert_eq!(focused(&s), "h", "Up from the first row goes to the hero card");
-        s.move_home(Action::Down, GRID_COLUMNS);
-        assert_eq!(focused(&s), format!("g{}", count - 1 - 2 * GRID_COLUMNS));
+        assert_eq!(focused(&s), format!("g{}", count - 1 - 2 * GRID_COLUMNS), "Up stops at the first row");
     }
 
     #[test]
@@ -1082,28 +1116,27 @@ mod tests {
     }
 
     #[test]
-    fn a_comfortable_list_moves_two_cards_across() {
+    fn featured_is_a_gallery_left_and_right_go_through() {
         let mut s = front();
-        let gizlets: Vec<_> = (0..5).map(|i| serde_json::json!({ "repo": format!("g{i}"), "id": format!("dev.g{i}"), "name": format!("G{i}") })).collect();
+        let hero: Vec<_> = (0..3).map(|i| serde_json::json!({ "repo": format!("h{i}"), "id": format!("dev.h{i}"), "name": format!("H{i}") })).collect();
         s.home = Load::Ready(serde_json::from_value(serde_json::json!({
-            "hero": [{ "repo": "h", "id": "dev.h", "name": "H" }],
-            "sections": [{ "id": "all", "title": "All", "gizlets": gizlets }],
+            "hero": hero,
         })).unwrap());
         s.rebuild();
         let focused = |s: &Storefront| s.focused().unwrap().repo.clone();
-        s.move_home(Action::Down, 2);
-        s.move_home(Action::Right, 2);
-        s.move_home(Action::Right, 2);
-        assert_eq!(focused(&s), "g1", "a row holds two cards");
-        s.move_home(Action::Down, 2);
-        assert_eq!(focused(&s), "g3");
-        s.move_home(Action::Down, 2);
-        assert_eq!(focused(&s), "g4", "Down to a shorter last row stops at its end");
-        s.move_home(Action::Up, 2);
-        s.move_home(Action::Up, 2);
-        assert_eq!(focused(&s), "g0");
-        s.move_home(Action::Up, 2);
-        assert_eq!(focused(&s), "h", "Up from the first row goes to the hero card");
+        for _ in 0..4 {
+            s.move_home(Action::Right, GRID_COLUMNS);
+        }
+        assert_eq!(focused(&s), "h2", "Right stops at the last card, however many columns a grid has");
+        s.move_home(Action::Down, GRID_COLUMNS);
+        s.move_home(Action::Up, GRID_COLUMNS);
+        assert_eq!(focused(&s), "h2", "Up and Down stay in the row");
+        s.move_home(Action::Left, GRID_COLUMNS);
+        assert_eq!(focused(&s), "h1");
+
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!({ "sections": [] })).unwrap());
+        s.rebuild();
+        assert!(s.focused().is_none(), "Featured is empty without hero cards or staff picks");
     }
 
     #[test]

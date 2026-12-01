@@ -51,8 +51,12 @@ strings! {
     Starting => "正在启动 {}", "Starting {}";
     Cancel => "取消", "Cancel";
 
-    StoreUpdates => "可更新", "Updates";
+    StoreUpdates => "更新", "Updates";
     StoreUpdateAll => "全部更新", "Update All";
+    StoreUpToDate => "已是最新版本", "Everything is up to date";
+    StoreUpToDateBody => "从商店安装的程序有新版本时会显示在这里。", "Apps and services from the Store show here when a new version is out.";
+    StoreEmptyTab => "这里暂时还没有内容", "Nothing here yet";
+    StoreEmptyTabBody => "按 Y 搜索，或按 X 用 GitHub 仓库或短 ID 查找。", "Press Y to search, or X to find a gizlet by GitHub repository or Short ID.";
 
     ParentalControls => "家长控制", "Parental Controls";
     KidsHello => "{}，玩点什么？", "Hi {}, what's next?";
@@ -118,7 +122,7 @@ strings! {
     SettingsDevice => "设备", "Device";
     SettingsGeneral => "通用", "General";
     SettingsFamily => "家庭", "Family";
-    StoreFeatured => "精选推荐", "Featured";
+    StoreFeatured => "精选", "Featured";
     StoreMirrorInvalid => "请输入域名，例如 mirror.example.com", "Enter a domain like mirror.example.com";
     StoreMirrorReset => "恢复自动选择", "Restore automatic selection";
     StoreMirrorBusy => "请先等待或取消 Store 任务", "Finish or cancel Store tasks first";

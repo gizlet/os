@@ -81,6 +81,7 @@ impl HomeButton {
     }
 }
 
+#[cfg(test)]
 pub const GRID_COLUMNS: usize = 5;
 
 /// The buttons under the apps in kids mode.
@@ -1045,8 +1046,8 @@ impl App {
             dialog: self.dialog.as_ref().map(|d| d.focus),
             keyboard: self.keyboard.as_ref().map(|k| (k.row, k.col, k.shift, k.symbols, k.text.chars().count())),
             store: (
-                self.store.row,
-                self.store.cols.get(self.store.row).copied().unwrap_or(0),
+                self.store.tab,
+                self.store.col(),
                 self.store.detail.as_ref().map(|d| d.focus),
                 self.store.detail.as_ref().and_then(|d| d.viewer),
                 self.store.search.as_ref().map_or(0, |s| s.focus),
@@ -2307,12 +2308,6 @@ impl App {
                 Action::Up | Action::Down | Action::Left | Action::Right | Action::L | Action::R => {
                     self.store.move_home(action, self.settings.layout.store_columns())
                 }
-                Action::Start if self.settings.layout == Layout::Comfort => {
-                    if let Some(card) = self.store.focused().cloned() {
-                        self.store_card_offer(card);
-                    }
-                    return;
-                }
                 Action::A if self.store.update_all_focused() => {
                     match self.store.upgrade_all(self.lang_code()) {
                         Ok(1) => self.toast(self.t(T::StoreUpdateQueued)),
@@ -2400,18 +2395,6 @@ impl App {
         self.store_offer_for(&repo, &summary, offer);
     }
 
-    /// What a card in a list or the search results offers for its gizlet.
-    pub fn card_offer(&self, card: &gizlet_launcher::store::Summary) -> Option<Offer> {
-        self.store.primary_offer(card, self.installed_kind(&card.id))
-    }
-
-    /// Does the main thing a list offers for a card, as its page would.
-    fn store_card_offer(&mut self, card: gizlet_launcher::store::Summary) {
-        if let Some(offer) = self.card_offer(&card) {
-            self.store_offer_for(&card.repo, &card, offer);
-        }
-    }
-
     /// Does `offer` for the gizlet `summary` from the repository `repo`.
     fn store_offer_for(&mut self, repo: &str, summary: &gizlet_launcher::store::Summary, offer: Offer) {
         if let Offer::CancelDownload(id) = &offer {
@@ -2471,12 +2454,6 @@ impl App {
                     if let Some(search) = self.store.search.as_mut() {
                         search.focus = grid_step_by(search.focus, count, action, layout.store_columns(), layout.store_page_size());
                     }
-                }
-                Action::Start if layout == Layout::Comfort => {
-                    if let Some(card) = focused() {
-                        self.store_card_offer(card);
-                    }
-                    return;
                 }
                 Action::A => {
                     if let Some(card) = focused() {
@@ -3764,9 +3741,9 @@ mod tests {
         assert_eq!(grid_step_by(1, 11, Action::R, columns, page), 9);
         assert_eq!(grid_step_by(9, 11, Action::L, columns, page), 1);
         let (columns, page) = (Layout::Comfort.store_columns(), Layout::Comfort.store_page_size());
-        assert_eq!(grid_step_by(0, 7, Action::Right, columns, page), 0, "a Store row holds one card");
-        assert_eq!(grid_step_by(0, 7, Action::Down, columns, page), 1);
-        assert_eq!(grid_step_by(1, 7, Action::R, columns, page), 4);
+        assert_eq!(grid_step_by(3, 11, Action::Right, columns, page), 3, "a Store grid row holds four gizlets");
+        assert_eq!(grid_step_by(1, 11, Action::Down, columns, page), 5);
+        assert_eq!(grid_step_by(1, 11, Action::R, columns, page), 9);
     }
 
     #[test]
@@ -3790,16 +3767,6 @@ mod tests {
         assert_eq!(app.settings.layout, Layout::Comfort);
         app.settings_input(&press(Action::Left));
         assert_eq!(App::with_prefix(prefix.clone(), None).settings.layout, Layout::Compact);
-        let _ = std::fs::remove_dir_all(prefix);
-    }
-
-    #[test]
-    fn a_store_card_offers_install_for_what_is_not_installed() {
-        let prefix = test_prefix("store-card-offer");
-        let app = App::with_prefix(prefix.clone(), None);
-        let card: gizlet_launcher::store::Summary =
-            serde_json::from_value(serde_json::json!({ "repo": "owner/rocket", "id": "dev.example.rocket", "name": "Rocket" })).unwrap();
-        assert_eq!(app.card_offer(&card), Some(Offer::Install));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

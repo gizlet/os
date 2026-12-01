@@ -296,12 +296,12 @@ pub struct Ui {
     /// Store art, and where the Store's pages are scrolled to.
     art: ArtCache,
     store_tiles: tile::TileMasks,
-    /// The list shown under the Store's hero card, and since when.
+    /// The Store tab shown, and since when.
     store_tab: (usize, f64),
     /// How far the Store's home is scrolled down: where it is going, and where it is.
     store_y: (f32, f32),
-    /// The hero card shown, and since when.
-    hero: (usize, f64),
+    /// How far Featured's gallery is scrolled across.
+    store_x: f32,
     /// The focused Store card this frame, which a page opened from it grows out of.
     card_rect: Option<store::Rect>,
     expand: Option<(store::Rect, f64)>,
@@ -321,6 +321,8 @@ pub struct ReturnScroll {
     sidebar: f32,
     shelf: f32,
     store: (f32, f32),
+    #[serde(default)]
+    store_x: f32,
     detail: f32,
     detail_end: f32,
     about_top: f32,
@@ -335,6 +337,7 @@ impl Ui {
             sidebar: self.sidebar_scroll,
             shelf: self.shelf_x,
             store: self.store_y,
+            store_x: self.store_x,
             detail: self.detail_y,
             detail_end: self.detail_end,
             about_top: self.about_top,
@@ -350,6 +353,7 @@ impl Ui {
         self.sidebar_scroll = scroll.sidebar;
         self.shelf_x = scroll.shelf;
         self.store_y = scroll.store;
+        self.store_x = scroll.store_x;
         self.store_tab = (app.store.tab, 0.0);
         self.detail_y = scroll.detail;
         self.detail_end = scroll.detail_end;
@@ -362,7 +366,7 @@ impl Ui {
     /// layout (the shelf, the settings list, a focus pop or a page fade), so
     /// the caller keeps drawing every frame until it settles.
     pub fn draw(&mut self, p: &mut Painter, app: &App, pad: &RawPad, dt: f32) -> bool {
-        let before = (self.shelf_x, self.grid_scroll.1, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.shots_x.to_bits());
+        let before = (self.shelf_x, self.grid_scroll.1, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits());
         p.pal = if app.kids { theme::kids_palette(app.settings.theme) } else { theme::palette(app.settings.theme) };
         let paths: Vec<_> = app.apps.iter()
             .chain(app.installed_services().iter().map(|service| &service.package))
@@ -416,7 +420,7 @@ impl Ui {
             overlays::keyboard(p, app);
         }
 
-        before != (self.shelf_x, self.grid_scroll.1, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.shots_x.to_bits())
+        before != (self.shelf_x, self.grid_scroll.1, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits())
             || self.art.animating(app.time)
             || store::expanding(self, app)
             || app.time - self.store_tab.1 < 0.3

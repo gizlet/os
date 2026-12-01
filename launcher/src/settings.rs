@@ -79,8 +79,7 @@ pub enum Theme {
 pub enum Layout {
     /// Small type and many items to a row, for browsing and comparing quickly.
     Compact,
-    /// Larger type and room, fewer items to a row, and Store lists as rows
-    /// that lead with each gizlet's name, what matters about it and its main action.
+    /// Larger type and room, and fewer items to a row.
     Comfort,
 }
 
@@ -116,7 +115,7 @@ impl Layout {
     pub fn store_columns(self) -> usize {
         match self {
             Layout::Compact => 5,
-            Layout::Comfort => 1,
+            Layout::Comfort => 4,
         }
     }
 
@@ -124,7 +123,7 @@ impl Layout {
     pub fn store_page_size(self) -> usize {
         match self {
             Layout::Compact => self.store_columns() * 3,
-            Layout::Comfort => 3,
+            Layout::Comfort => self.store_columns() * 2,
         }
     }
 

@@ -1,12 +1,13 @@
-//! The Store: its home (a hero card, then updates and lists as grids), a
-//! gizlet's page, search results, and what is installing. Art fades in over
-//! the gizlet's own colour; a card opens into its page.
+//! The Store: its home (tabs for Featured's gallery of large cards, the
+//! categories and updates as grids of icons), a gizlet's page, search
+//! results, and what is installing. Art fades in over the gizlet's own
+//! colour; a card opens into its page.
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
-use super::home::{comfort_focus, focus_color, focus_ring};
+use super::home::{focus_color, focus_ring};
 use super::tile::Tile;
 use super::{approach, ease_out, Shape, Ui};
-use crate::app::{store_error, App, Page, GRID_COLUMNS};
+use crate::app::{store_error, App, Page};
 use crate::fonts::Weight;
 use crate::i18n::{human_size, T};
 use crate::icons;
@@ -26,23 +27,20 @@ const GRID_STEP_MAX: f32 = 200.0;
 const CELL_H: f32 = GRID_TILE + 58.0;
 /// From one grid row to the next.
 const GRID_ROW: f32 = CELL_H + 22.0;
-/// A row in the comfortable layout: its icon, name, a line of facts and its main action.
-const CARD_H: f32 = 76.0;
-/// Between comfortable rows.
-const CARD_GAP: f32 = 12.0;
-/// The widest a comfortable card gets on a wide screen.
-const CARD_W_MAX: f32 = 1100.0;
-const CARD_ICON: f32 = 56.0;
-const CARD_RADIUS: f32 = 17.0;
-/// The lists' names above the list shown.
+/// The tabs' names above the tab shown.
 const TAB_H: f32 = 34.0;
-/// How long a list takes to slide in when L or R changes it.
+/// How long a tab takes to slide in when L or R changes it.
 const TAB_SLIDE: f64 = 0.25;
+/// Between Featured's large cards, side by side.
+const FEATURE_GAP: f32 = 22.0;
+/// How much of the next large card shows at the right of the focused one.
+const GALLERY_PEEK: f32 = 72.0;
+/// Under the gallery: a dot for each card.
+const GALLERY_DOTS: f32 = 34.0;
 const HEADER_H: f32 = 300.0;
 /// How far each Down scrolls through a gizlet's description and controls.
 const ABOUT_STEP: f32 = 160.0;
 const EXPAND: f32 = 0.3;
-const HERO_OVERHANG: f32 = 20.0;
 
 /// A rectangle: x, y, width, height.
 pub type Rect = (f32, f32, f32, f32);
@@ -62,30 +60,15 @@ struct Grid {
 impl Grid {
     fn of(app: &App) -> Grid {
         let layout = app.settings.layout;
-        match layout {
-            Layout::Compact => Grid { layout, columns: layout.store_columns(), cell_h: CELL_H, row: GRID_ROW, tab_gap: 14.0 },
-            Layout::Comfort => Grid { layout, columns: layout.store_columns(), cell_h: CARD_H + 6.0, row: CARD_H + CARD_GAP, tab_gap: 12.0 },
-        }
-    }
-
-    /// What shows of a list under the hero card at first: its names, a gap and the grid's first row.
-    fn list_h(self) -> f32 {
-        TAB_H + self.tab_gap + self.cell_h
-    }
-
-    /// A comfortable card's width and the step from one column to the next.
-    fn card_w(self, p: &Painter) -> (f32, f32) {
-        let gaps = CARD_GAP * (self.columns - 1) as f32;
-        let w = ((p.w - MARGIN * 2.0 - gaps) / self.columns as f32).min(CARD_W_MAX);
-        (w, w + CARD_GAP)
+        let tab_gap = if layout == Layout::Compact { 14.0 } else { 12.0 };
+        Grid { layout, columns: layout.store_columns(), cell_h: CELL_H, row: GRID_ROW, tab_gap }
     }
 
     fn visible_slots(self, count: usize, top: f32, shown: (f32, f32)) -> Range<usize> {
         if shown.1 <= shown.0 {
             return 0..0;
         }
-        let cell_h = if self.layout == Layout::Compact { self.cell_h } else { CARD_H };
-        let first = ((shown.0 - top - cell_h) / self.row).ceil().max(0.0) as usize;
+        let first = ((shown.0 - top - self.cell_h) / self.row).ceil().max(0.0) as usize;
         let last = ((shown.1 - top + 20.0) / self.row).floor();
         let end = (last + 1.0).max(0.0) as usize;
         first.saturating_mul(self.columns).min(count)..end.saturating_mul(self.columns).min(count)
@@ -102,7 +85,7 @@ mod tests {
 
     #[test]
     fn visible_slots_keep_partial_rows_and_clamp_to_the_list() {
-        let grid = Grid { layout: Layout::Compact, columns: GRID_COLUMNS, cell_h: CELL_H, row: GRID_ROW, tab_gap: 14.0 };
+        let grid = Grid { layout: Layout::Compact, columns: Layout::Compact.store_columns(), cell_h: CELL_H, row: GRID_ROW, tab_gap: 14.0 };
         assert_eq!(grid.visible_slots(11, 100.0, (290.0, 400.0)), 5..10);
         assert_eq!(grid.visible_slots(11, 100.0, (300.0, 500.0)), 5..11);
         assert!(grid.visible_slots(11, 100.0, (700.0, 750.0)).is_empty());
@@ -122,7 +105,7 @@ fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, prog
     let Tile { x, y, size } = *shape;
     let base = base_color(p, g);
     let status = app.store.job_for(&g.repo).filter(|_| progress).map(|(_, status)| status);
-    let mask = if size == GRID_TILE || size == CARD_ICON {
+    let mask = if size == GRID_TILE {
         ui.store_tiles.get(size as usize, p.pal.shadow.a)
     } else {
         None
@@ -242,143 +225,119 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         chrome::hints(p, app, &hints);
         return;
     }
-    if app.settings.layout == Layout::Comfort {
-        comfort_home(ui, p, app, dt, hints);
-        return;
-    }
 
-    // The hero card, and under it the list L and R choose as a grid. The page
-    // scrolls no further than keeps the focused row in view, and the lists'
-    // names stay under the title once they reach it.
-    let (top, bottom) = (TOP_H + 10.0, p.h - BOTTOM_H - 12.0);
-    let lists = store.lists();
+    // The tabs under the title, and the one shown under them: Featured as a
+    // gallery of large cards, the rest as a grid of icons. A grid scrolls
+    // down no further than keeps the focused row in view.
+    let comfort = app.settings.layout == Layout::Comfort;
     let layout = Grid::of(app);
-    let pop = ui.tile_pop.update((30 + store.row as u8, store.cols[store.row]), dt);
-    let hero_h = if lists.is_empty() { (bottom - top).min(380.0) } else { bottom - top - layout.list_h() - 20.0 };
-    let names_y = if lists.start > 0 { bottom - layout.list_h() } else { top };
-    let grid_y = names_y + TAB_H + layout.tab_gap;
-    let rows = if lists.is_empty() { 0 } else { store.rows[store.tab].slots().div_ceil(layout.columns) };
-    let max_scroll = (grid_y + rows.saturating_sub(1) as f32 * layout.row + layout.cell_h - bottom).max(0.0);
-    let target = if lists.contains(&store.row) {
-        let row_top = grid_y + (store.cols[store.row] / layout.columns) as f32 * layout.row;
-        ui.store_y.0.max(row_top + layout.cell_h - bottom).min(row_top - (TOP_H + TAB_H + layout.tab_gap))
+    let Some(row) = store.shown() else { return };
+    let (tabs_y, top, bottom) = if comfort {
+        (TOP_H - 2.0, TOP_H + TAB_H + 10.0, p.h - BOTTOM_H - 8.0)
     } else {
-        0.0
+        (TOP_H, TOP_H + TAB_H + layout.tab_gap, p.h - BOTTOM_H - 12.0)
     };
-    ui.store_y.0 = target.clamp(0.0, max_scroll);
-    ui.store_y.1 = approach(ui.store_y.1, ui.store_y.0, 18.0, dt);
-    let scroll = ui.store_y.1;
-    let line = p.h - BOTTOM_H;
-    let hero_top = top - scroll;
-    let hero_clip = TOP_H - 6.0;
-    if lists.start > 0 && hero_top + hero_h + HERO_OVERHANG >= hero_clip {
-        p.clip(0.0, hero_clip, p.w, line - hero_clip);
-        hero(ui, p, app, &store.rows[0].cards, store.cols[0], hero_top, hero_h, store.row == 0, pop);
-        p.unclip();
+    let switched = ui.store_tab.0 != store.tab;
+    if switched {
+        ui.store_tab = (store.tab, app.time);
     }
-    if !lists.is_empty() {
-        let y = (names_y - scroll).max(TOP_H);
-        let on = store.row == store.tab;
-        if ui.store_tab.0 != store.tab {
-            ui.store_tab = (store.tab, app.time);
-        }
-        let shown = (y + TAB_H, line);
-        let slots = layout.visible_slots(store.rows[store.tab].slots(), grid_y - scroll, shown);
-        if !slots.is_empty() {
-            p.clip(0.0, shown.0, p.w, shown.1 - shown.0);
-            grid(ui, p, app, store.tab, grid_y - scroll, on, pop, shown, slots.clone());
-            p.unclip();
-        }
-        prefetch_icons(ui, app, &lists, slots, layout.columns);
-        tabs(p, app, y, on, layout.layout);
-        scroll_bar(p, top, bottom, scroll, max_scroll);
-    }
-    hints.push(("A", app.t(if store.update_all_focused() { T::StoreUpdateAll } else { T::Open })));
-    chrome::hints(p, app, &hints);
-}
-
-fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, mut hints: Vec<(&str, &str)>) {
-    let store = &app.store;
-    let lists = store.lists();
-    let layout = Grid::of(app);
-    let has_hero = lists.start > 0;
-    let has_list = !lists.is_empty();
-    let top = if has_list { TOP_H + TAB_H + 10.0 } else { TOP_H + 10.0 };
-    let bottom = p.h - BOTTOM_H;
-    let hero_h = 110.0;
-    let grid_y = top + if has_hero { hero_h + 12.0 } else { 0.0 };
-    let count = if has_list { store.rows[store.tab].slots() } else { 0 };
-    let max_scroll = (grid_y + count.saturating_sub(1) as f32 * layout.row + layout.cell_h - bottom).max(0.0);
-    let on_list = lists.contains(&store.row);
-    let target = if on_list {
-        let row_top = grid_y + store.cols[store.row] as f32 * layout.row;
-        ui.store_y.0.max(row_top + layout.cell_h - bottom).min(row_top - top).clamp(0.0, max_scroll)
+    let col = store.col();
+    let pop = ui.tile_pop.update((30 + store.tab as u8, col), dt);
+    let featured = row.kind == RowKind::Featured;
+    let slots = row.slots();
+    let room = bottom - top;
+    let (focus_top, item_h, max_scroll) = if featured {
+        (0.0, room, 0.0)
     } else {
-        0.0
+        let max = (slots.div_ceil(layout.columns).saturating_sub(1) as f32 * layout.row + layout.cell_h - room).max(0.0);
+        ((col / layout.columns) as f32 * layout.row, layout.cell_h, max)
     };
+    let target = ui.store_y.0.max(focus_top + item_h - room).min(focus_top).clamp(0.0, max_scroll);
     ui.store_y.0 = target;
-    ui.store_y.1 = approach(ui.store_y.1, target, 20.0, dt);
+    // A tab shows at its own place at once, as it slides in.
+    ui.store_y.1 = if switched { target } else { approach(ui.store_y.1, target, 18.0, dt) };
     let scroll = ui.store_y.1;
-
-    if has_list {
-        if ui.store_tab.0 != store.tab {
-            ui.store_tab = (store.tab, app.time);
-        }
-        tabs(p, app, TOP_H - 2.0, on_list, Layout::Comfort);
-    }
-    p.clip(0.0, top - 5.0, p.w, bottom - top + 5.0);
-    if has_hero && top - scroll + hero_h >= top {
-        comfort_hero(ui, p, app, top - scroll, hero_h, !on_list);
-    }
-    if has_list {
-        let shown = (top, bottom);
-        let slots = layout.visible_slots(count, grid_y - scroll, shown);
-        cards(ui, p, app, layout, store.tab, grid_y - scroll, on_list, slots.clone());
-        prefetch_icons(ui, app, &lists, slots, layout.columns);
+    let shown = (tabs_y + TAB_H, p.h - BOTTOM_H);
+    p.clip(0.0, shown.0, p.w, shown.1 - shown.0);
+    if slots == 0 {
+        empty_tab(p, app, row.kind, top, bottom);
+    } else if featured {
+        gallery(ui, p, app, (top, bottom), pop, switched, dt);
+    } else {
+        let visible = layout.visible_slots(slots, top - scroll, shown);
+        grid(ui, p, app, top - scroll, pop, shown, visible.clone());
+        prefetch_icons(ui, app, visible, layout.columns);
     }
     p.unclip();
-    scroll_bar(p, top, bottom - 8.0, scroll, max_scroll);
-    hints.push(("A", app.t(if store.update_all_focused() { T::StoreUpdateAll } else { T::StoreDetails })));
+    tabs(p, app, tabs_y, layout.layout);
+    scroll_bar(p, top, bottom, scroll, max_scroll);
+    if slots > 0 {
+        let open = if store.update_all_focused() { T::StoreUpdateAll } else { T::StoreDetails };
+        hints.push(("A", app.t(open)));
+    }
     chrome::hints(p, app, &hints);
 }
 
-fn comfort_hero(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, height: f32, focused: bool) {
+/// Featured: large cards side by side between `top` and `bottom`, the next
+/// peeking in at the right, sliding across to keep the focused one in view
+/// and in like the grids when L or R shows it, with a dot for each card under
+/// them. Only cards on screen are drawn.
+fn gallery(ui: &mut Ui, p: &mut Painter, app: &App, (top, bottom): (f32, f32), pop: f32, switched: bool, dt: f32) {
     let pal = p.pal;
-    let cards = &app.store.rows[0].cards;
-    let index = app.store.cols[0];
-    let Some(card) = cards.get(index) else { return };
-    let width = p.w - MARGIN * 2.0;
-    let base = base_color(p, card);
-    p.rect(MARGIN, top, width, height, 19.0, mix(pal.surface, base, 0.28));
-    if focused {
-        p.outline(MARGIN, top, width, height, 19.0, 3.0, focus_color(p));
-        ui.card_rect = Some((MARGIN, top, width, height));
+    let store = &app.store;
+    let Some(row) = store.shown() else { return };
+    let (count, col) = (row.cards.len(), store.col());
+    let span = p.w - MARGIN * 2.0;
+    let w = if count > 1 { span - GALLERY_PEEK } else { span };
+    let step = w + FEATURE_GAP;
+    let dots = if count > 1 { GALLERY_DOTS } else { 0.0 };
+    let h = (bottom - top - dots).min(w * 0.5).max(160.0);
+    let target = (col as f32 * step).min(((count - 1) as f32 * step + w - span).max(0.0));
+    ui.store_x = if switched { target } else { approach(ui.store_x, target, 18.0, dt) };
+    let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
+    let left = MARGIN + slide * 40.0 - ui.store_x;
+    for (i, g) in row.cards.iter().enumerate() {
+        let x = left + i as f32 * step;
+        if x + w + 20.0 > 0.0 && x - 20.0 < p.w {
+            feature_card(ui, p, app, g, (x, top, w, h), i == col, pop);
+        }
     }
-    let size = 76.0;
-    tile(ui, p, app, card, &Tile { x: MARGIN + 16.0, y: top + (height - size) / 2.0, size }, false);
-    let x = MARGIN + 110.0;
-    let right = p.w - MARGIN - 22.0;
-    let position = format!("{} / {}", index + 1, cards.len());
-    let position_w = p.measure(&position, 17.0, Weight::Bold);
-    let text_w = right - x - position_w - 26.0;
-    p.text_mid(app.t(T::StoreFeatured), x, top + 25.0, 17.0, Weight::Bold, pal.accent);
-    let name = p.fit(card.name_for(app.lang_code()), text_w, 29.0, Weight::Display);
-    p.text_mid(&name, x, top + 54.0, 29.0, Weight::Display, pal.text);
-    if let Some(description) = card.description_for(app.lang_code()).and_then(|description| description.lines().next()) {
-        let line = p.fit(description, text_w, 19.0, Weight::Regular);
-        p.text_mid(&line, x, top + 82.0, 19.0, Weight::Regular, pal.dim);
-    }
-    if cards.len() > 1 {
-        p.text_right(&position, right, top + 76.0, 17.0, Weight::Bold, pal.dim);
-        icons::chevron(p, right - 6.0, top + 43.0, 14.0, true, if index + 1 < cards.len() { pal.text } else { pal.faint });
-        icons::chevron(p, right - 30.0, top + 43.0, 14.0, false, if index > 0 { pal.text } else { pal.faint });
+    if count > 1 {
+        let (dot, gap, wide) = (8.0, 8.0, 24.0);
+        let mut x = (p.w - (count - 1) as f32 * (dot + gap) - wide) / 2.0;
+        let cy = top + h + dots / 2.0 + 2.0;
+        for i in 0..count {
+            let dw = if i == col { wide } else { dot };
+            let c = if i == col { focus_color(p) } else { alpha(pal.dim, 0.4) };
+            p.rect(x, cy - dot / 2.0, dw, dot, dot / 2.0, c);
+            x += dw + gap;
+        }
     }
 }
 
-fn prefetch_icons(ui: &mut Ui, app: &App, lists: &Range<usize>, slots: Range<usize>, columns: usize) {
+/// A tab with nothing in it: Updates while everything is up to date, or a
+/// category the Store lists nothing in yet.
+fn empty_tab(p: &mut Painter, app: &App, kind: RowKind, top: f32, bottom: f32) {
+    let pal = p.pal;
+    let (cx, cy) = (p.w / 2.0, (top + bottom) / 2.0 - 50.0);
+    let (title, body) = if kind == RowKind::Updates {
+        icons::check(p, cx, cy, 64.0, pal.success);
+        (T::StoreUpToDate, T::StoreUpToDateBody)
+    } else {
+        icons::bag(p, cx, cy, 64.0, alpha(pal.dim, 0.8), mix(pal.bg_bottom, pal.bg_top, 0.5));
+        (T::StoreEmptyTab, T::StoreEmptyTabBody)
+    };
+    p.text_center(app.t(title), cx, cy + 74.0, 28.0, Weight::Display, pal.text);
+    let w = (p.w - MARGIN * 2.0).min(640.0);
+    for (i, line) in p.wrap(app.t(body), w, 21.0, Weight::Regular).iter().take(2).enumerate() {
+        p.text_center(line, cx, cy + 114.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.dim);
+    }
+}
+
+fn prefetch_icons(ui: &mut Ui, app: &App, slots: Range<usize>, columns: usize) {
     let store = &app.store;
     let mut prefetch = |tab: usize, range: Range<usize>| {
-        let row = &store.rows[tab];
+        let Some(row) = store.rows.get(tab) else { return };
         for slot in range.start..range.end.min(row.slots()) {
             let url = row.card(slot).and_then(|card| card.device_icon_url.as_deref());
             if let Some(path) = store.art_path(url) {
@@ -388,8 +347,8 @@ fn prefetch_icons(ui: &mut Ui, app: &App, lists: &Range<usize>, slots: Range<usi
     };
     prefetch(store.tab, slots.start..slots.end + columns);
     prefetch(store.tab, slots.start.saturating_sub(columns)..slots.start);
-    for tab in [store.tab.checked_sub(1), Some(store.tab + 1)].into_iter().flatten().filter(|tab| lists.contains(tab)) {
-        let focus = store.cols[tab] / columns * columns;
+    for tab in [store.tab.checked_sub(1), Some(store.tab + 1)].into_iter().flatten() {
+        let focus = store.cols.get(tab).copied().unwrap_or(0) / columns * columns;
         prefetch(tab, focus..focus + 2 * columns);
     }
 }
@@ -426,49 +385,41 @@ fn state_card(p: &mut Painter, app: &App, home: &Load<gizlet_launcher::store::Fe
     }
 }
 
-/// The large card: a gizlet's cover, name and description; Left and Right go through them.
-#[allow(clippy::too_many_arguments)]
-fn hero(ui: &mut Ui, p: &mut Painter, app: &App, cards: &[Summary], index: usize, y: f32, h: f32, focused: bool, pop: f32) {
-    let Some(g) = cards.get(index) else { return };
+/// A large card in Featured: the gizlet's cover, or its icon large at the
+/// right, under what it is, its name, description and rating.
+fn feature_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, (x, y, w, h): Rect, focused: bool, pop: f32) {
     let pal = p.pal;
-    let (x, w) = (MARGIN, p.w - MARGIN * 2.0);
     let radius = 26.0;
-    if ui.hero.0 != index {
-        ui.hero = (index, app.time);
-    }
-    let switched = ease_out(((app.time - ui.hero.1) / 0.35) as f32);
     let base = base_color(p, g);
     p.shadow(x, y, w, h, radius, 16.0, 0.6);
     p.rect(x, y, w, h, radius, mix(base, pal.bg_bottom, 0.35));
     let cover = app.store.art_path(g.device_cover_url.as_deref());
     let shape = Shape::frame(w / h, radius / h, true);
-    let mut covered = false;
+    let tx = x + 40.0;
+    let mut text_w = w * 0.56;
     if let Some((texture, fade)) = cover.and_then(|path| ui.art.get(path, shape, app.time)) {
-        p.texture(texture, x, y, w, h, tint(ease_out(fade).min(switched)));
-        covered = true;
-    }
-    if !covered {
-        // No cover: the gizlet's icon, large, at the right.
-        let size = h * 0.62;
-        tile(ui, p, app, g, &Tile { x: x + w - size - 48.0, y: y + (h - size) / 2.0, size }, true);
+        p.texture(texture, x, y, w, h, tint(ease_out(fade)));
+    } else {
+        // No cover: the gizlet's icon, large, at the right, and the text short of it.
+        let size = (h * 0.62).min(w * 0.3);
+        let icon_x = x + w - size - 48.0;
+        tile(ui, p, app, g, &Tile { x: icon_x, y: y + (h - size) / 2.0, size }, true);
+        text_w = text_w.min(icon_x - 28.0 - tx);
     }
     if focused {
         focus_ring(p, x, y, w, h, radius, pop);
+        ui.card_rect = Some((x, y, w, h));
     }
 
-    // Name, kind, description and rating, sliding in when the card changes.
-    let tx = x + 40.0 + (1.0 - switched) * 24.0;
-    let text_w = w * 0.56;
-    let a = switched;
     let mut cx = tx;
-    cx += chip(p, kind_label(app, g), cx, y + 46.0, tint(0.2 * a), tint(a)) + 10.0;
+    cx += chip(p, kind_label(app, g), cx, y + 46.0, tint(0.2), WHITE) + 10.0;
     if let Some((_, status)) = app.store.job_for(&g.repo) {
-        chip(p, &status.label(app.lang()), cx, y + 46.0, alpha(pal.accent, 0.9 * a), alpha(pal.on_accent, a));
+        chip(p, &status.label(app.lang()), cx, y + 46.0, alpha(pal.accent, 0.9), pal.on_accent);
     } else if app.installed_kind(&g.id).is_some() {
-        chip(p, app.t(T::StoreInstalledChip), cx, y + 46.0, alpha(pal.success, 0.85 * a), tint(a));
+        chip(p, app.t(T::StoreInstalledChip), cx, y + 46.0, alpha(pal.success, 0.85), WHITE);
     }
     let name = p.fit(g.name_for(app.lang_code()), text_w, 44.0, Weight::Display);
-    p.text_mid(&name, tx, y + 104.0, 44.0, Weight::Display, tint(a));
+    p.text_mid(&name, tx, y + 104.0, 44.0, Weight::Display, WHITE);
     let description = g.description_for(app.lang_code()).unwrap_or("");
     // As many lines as fit above the rating, up to three; the last ends with
     // an ellipsis when the description goes on.
@@ -480,56 +431,41 @@ fn hero(ui: &mut Ui, p: &mut Painter, app: &App, cards: &[Summary], index: usize
         lines.push(p.fit(&format!("{rest} …"), text_w, 23.0, Weight::Regular));
     }
     for (i, line) in lines.iter().enumerate() {
-        p.text_mid(line, tx, y + 152.0 + i as f32 * 31.0, 23.0, Weight::Regular, tint(0.86 * a));
+        p.text_mid(line, tx, y + 152.0 + i as f32 * 31.0, 23.0, Weight::Regular, tint(0.86));
     }
-    stars(p, g, tx, y + h - 40.0, 20.0, tint(a));
-
-    // Which card of how many.
-    if cards.len() > 1 {
-        let n = cards.len() as f32;
-        let dots_w = (n - 1.0) * 18.0;
-        let dx = x + w - 40.0 - dots_w;
-        for i in 0..cards.len() {
-            let on = i == index;
-            p.circle(dx + i as f32 * 18.0, y + h - 30.0, if on { 5.5 } else { 4.0 }, tint(if on { 1.0 } else { 0.45 }));
-        }
-        if focused {
-            icons::chevron(p, x + w - 26.0, y + h / 2.0, 22.0, true, tint(0.7));
-            if index > 0 {
-                icons::chevron(p, x + 20.0, y + h / 2.0, 22.0, false, tint(0.7));
-            }
-        }
-    }
-    if focused {
-        ui.card_rect = Some((x, y, w, h));
-    }
+    stars(p, g, tx, y + h - 40.0, 20.0, WHITE);
 }
 
-/// The title of a list on the home page.
-fn list_title(app: &App, row: &crate::storefront::Row) -> String {
-    match row.kind {
-        RowKind::Updates => app.t(T::StoreUpdates).to_string(),
-        _ => localized_title(app, row),
-    }
+/// A tab's name on the home page.
+fn tab_title(app: &App, kind: RowKind) -> &'static str {
+    app.t(match kind {
+        RowKind::Featured => T::StoreFeatured,
+        RowKind::Games => T::Games,
+        RowKind::Apps => T::Apps,
+        RowKind::Learning => T::Learning,
+        RowKind::Services => T::Services,
+        RowKind::Updates => T::StoreUpdates,
+    })
 }
 
-/// The lists' names in a strip, the one shown underlined, between the L and R
-/// that go through them. Names shrink to fit; past that, the strip keeps the
-/// shown one in view.
-fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool, layout: Layout) {
+/// The tabs' names in a strip, the one shown underlined, between the L and R
+/// that go through them; Updates carries how many there are. Names shrink to
+/// fit; past that, the strip keeps the shown one in view.
+fn tabs(p: &mut Painter, app: &App, y: f32, layout: Layout) {
     let pal = p.pal;
     let store = &app.store;
-    let lists = store.lists();
+    let lists = 0..store.rows.len();
     let cy = y + TAB_H / 2.0 - 2.0;
     let hole = mix(pal.bg_bottom, pal.bg_top, 0.5);
-    let updates = store.updates.iter().filter(|u| u.has_update()).count().to_string();
+    let count = store.updates.iter().filter(|u| u.has_update()).count();
+    let updates = count.to_string();
     let badge_w = p.measure(&updates, 18.0, Weight::Bold).max(8.0) + 16.0;
     let many = lists.len() > 1;
     let (lg, rg) = (chrome::glyph(app, "L").to_string(), chrome::glyph(app, "R").to_string());
     let (lw, rw) = (icons::pill_width(p, &lg, 26.0), icons::pill_width(p, &rg, 26.0));
     let (left, right) = if many { (MARGIN + lw + 18.0, p.w - MARGIN - rw - 18.0) } else { (MARGIN, p.w - MARGIN) };
     if layout == Layout::Comfort {
-        comfort_tabs(p, app, y, (left, right), &updates);
+        comfort_tabs(p, app, y, (left, right), count);
         if many {
             let first = store.tab == lists.start;
             let last = store.tab + 1 == lists.end;
@@ -539,7 +475,7 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool, layout: Layout) {
         return;
     }
     let gap = 30.0;
-    let names: Vec<(String, bool)> = lists.clone().map(|r| (list_title(app, &store.rows[r]), store.rows[r].kind == RowKind::Updates)).collect();
+    let names: Vec<(&str, bool)> = store.rows.iter().map(|r| (tab_title(app, r.kind), r.kind == RowKind::Updates && count > 0)).collect();
     let widths = |p: &mut Painter, size: f32| -> Vec<f32> {
         names.iter().map(|(name, updates)| p.measure(name, size, Weight::Display) + if *updates { badge_w + 10.0 } else { 0.0 }).collect()
     };
@@ -556,11 +492,7 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool, layout: Layout) {
     let mut x = left - shift;
     for (i, ((name, is_updates), w)) in names.iter().zip(&ws).enumerate() {
         let on = i == shown;
-        let c = match (on, focused) {
-            (true, true) => focus_color(p),
-            (true, false) => pal.text,
-            _ => alpha(pal.dim, 0.85),
-        };
+        let c = if on { focus_color(p) } else { alpha(pal.dim, 0.85) };
         let tw = p.text_mid(name, x, cy, size, Weight::Display, c);
         if *is_updates {
             let bx = x + tw + 10.0;
@@ -568,7 +500,7 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool, layout: Layout) {
             p.text_center(&updates, bx + badge_w / 2.0, cy, 18.0, Weight::Bold, pal.on_accent);
         }
         if on {
-            p.rect(x, y + TAB_H - 4.0, *w, 4.0, 2.0, if focused { focus_color(p) } else { alpha(pal.text, 0.5) });
+            p.rect(x, y + TAB_H - 4.0, *w, 4.0, 2.0, focus_color(p));
         }
         x += w + gap;
     }
@@ -581,17 +513,15 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool, layout: Layout) {
     }
 }
 
-fn comfort_tabs(p: &mut Painter, app: &App, y: f32, (left, right): (f32, f32), updates: &str) {
+fn comfort_tabs(p: &mut Painter, app: &App, y: f32, (left, right): (f32, f32), updates: usize) {
     let pal = p.pal;
-    let lists = app.store.lists();
-    let labels: Vec<_> = lists.clone().map(|index| {
-        let row = &app.store.rows[index];
-        let title = list_title(app, row);
-        if row.kind == RowKind::Updates { format!("{title} · {updates}") } else { title }
+    let labels: Vec<_> = app.store.rows.iter().map(|row| {
+        let title = tab_title(app, row.kind);
+        if row.kind == RowKind::Updates && updates > 0 { format!("{title} · {updates}") } else { title.to_string() }
     }).collect();
     let widths: Vec<_> = labels.iter().map(|title| (p.measure(title, 17.0, Weight::Bold) + 26.0).min(right - left)).collect();
     let gap = 6.0;
-    let selected = app.store.tab - lists.start;
+    let selected = app.store.tab;
     let end = widths[..=selected].iter().sum::<f32>() + gap * selected as f32;
     let mut x = left - (end - (right - left)).max(0.0);
     p.clip(left, y, right - left, TAB_H);
@@ -607,23 +537,23 @@ fn comfort_tabs(p: &mut Painter, app: &App, y: f32, (left, right): (f32, f32), u
     p.unclip();
 }
 
-/// The list shown as a grid of icons with a name and a line under each,
-/// sliding in from the side L or R came from. Only rows within `shown`, the
-/// top and bottom of what shows, are drawn.
-#[allow(clippy::too_many_arguments)]
-fn grid(ui: &mut Ui, p: &mut Painter, app: &App, r: usize, top: f32, focused: bool, pop: f32, shown: (f32, f32), slots: Range<usize>) {
+/// The tab shown as a grid of icons with a name and a line under each, as
+/// many across as the layout has, sliding in from the side L or R came from.
+/// Only rows within `shown`, the top and bottom of what shows, are drawn.
+fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32, f32), slots: Range<usize>) {
     let pal = p.pal;
-    let row = &app.store.rows[r];
+    let Some(row) = app.store.shown() else { return };
     let updates = row.kind == RowKind::Updates;
     let size = GRID_TILE;
-    let step = ((p.w - MARGIN * 2.0 - size) / (GRID_COLUMNS - 1) as f32).min(GRID_STEP_MAX);
-    let col = app.store.cols[r];
+    let columns = app.settings.layout.store_columns();
+    let step = ((p.w - MARGIN * 2.0 - size) / (columns - 1) as f32).min(GRID_STEP_MAX);
+    let col = app.store.col();
     let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
     let x0 = MARGIN + slide * 40.0;
     for slot in slots {
-        let x = x0 + (slot % GRID_COLUMNS) as f32 * step;
-        let ty = top + (slot / GRID_COLUMNS) as f32 * GRID_ROW;
-        let on = focused && slot == col;
+        let x = x0 + (slot % columns) as f32 * step;
+        let ty = top + (slot / columns) as f32 * GRID_ROW;
+        let on = slot == col;
         let overhang = if on { 14.0 } else { 8.0 };
         let tile_visible = ty - overhang < shown.1 && ty + size + 12.0 > shown.0;
         let label_c = if on { pal.text } else { pal.dim };
@@ -673,162 +603,6 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, r: usize, top: f32, focused: bo
             p.text_center(kind_label(app, g), x + size / 2.0, meta_y, 18.0, Weight::Regular, alpha(pal.dim, 0.8));
         }
     }
-}
-
-fn localized_title(app: &App, row: &crate::storefront::Row) -> String {
-    let lang = app.lang_code();
-    let base = lang.split('-').next().unwrap_or(lang);
-    row.titles.iter().find(|(k, _)| k.split('-').next() == Some(base)).map_or_else(|| row.title.clone(), |(_, v)| v.clone())
-}
-
-/// The list shown in the comfortable layout: wide cards, `layout.columns`
-/// across, sliding in like the compact grid. Only rows within `shown` are drawn.
-#[allow(clippy::too_many_arguments)]
-fn cards(ui: &mut Ui, p: &mut Painter, app: &App, layout: Grid, r: usize, top: f32, focused: bool, slots: Range<usize>) {
-    let row = &app.store.rows[r];
-    let updates = row.kind == RowKind::Updates;
-    let (w, step) = layout.card_w(p);
-    let col = app.store.cols[r];
-    let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
-    let x0 = MARGIN + slide * 40.0;
-    for slot in slots {
-        let x = x0 + (slot % layout.columns) as f32 * step;
-        let y = top + (slot / layout.columns) as f32 * layout.row;
-        let on = focused && slot == col;
-        match row.card(slot) {
-            Some(g) => comfort_card(ui, p, app, g, (x, y, w, CARD_H), on, updates),
-            None => update_all_card(p, app, (x, y, w, CARD_H), on),
-        }
-    }
-}
-
-/// A card's background, and its focus ring when focused.
-fn card_frame(p: &Painter, (x, y, w, h): Rect, on: bool) {
-    if on {
-        comfort_focus(p, x, y, w, h, CARD_RADIUS);
-    } else {
-        p.rect(x, y, w, h, CARD_RADIUS, alpha(p.pal.surface, 0.55));
-    }
-}
-
-/// A gizlet in the comfortable layout, as a row across the page: its icon,
-/// its name in large type with what it is, its rating and version, or what
-/// the Store is doing with it under it, and at the right its main action,
-/// which Start does.
-#[allow(clippy::too_many_arguments)]
-fn comfort_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, rect: Rect, on: bool, updates: bool) {
-    let pal = p.pal;
-    let (x, y, w, h) = rect;
-    card_frame(p, rect, on);
-    if on {
-        ui.card_rect = Some(rect);
-    }
-    let pad = (h - CARD_ICON) / 2.0;
-    let shape = Tile { x: x + pad, y: y + pad, size: CARD_ICON };
-    if !tile(ui, p, app, g, &shape, true) {
-        badge(p, app, g, &shape);
-    }
-    let tx = shape.x + CARD_ICON + 20.0;
-    let mut text_end = x + w - 20.0;
-    if let Some(offer) = app.card_offer(g) {
-        text_end = action_pill(p, app, &offer, text_end, y + h / 2.0, on) - 18.0;
-    }
-    let text_w = (text_end - tx).max(40.0);
-    let name = p.fit(g.name_for(app.lang_code()), text_w, 23.0, Weight::Bold);
-    p.text_mid(&name, tx, y + h / 2.0 - 13.0, 23.0, Weight::Bold, pal.text);
-    card_facts(p, app, g, updates, tx, y + h / 2.0 + 13.0, text_w);
-}
-
-/// The line under a card's name: what the Store is doing with the gizlet,
-/// the versions of an update, or what it is, its rating and its version, as
-/// many of those as fit.
-#[allow(clippy::too_many_arguments)]
-fn card_facts(p: &mut Painter, app: &App, g: &Summary, updates: bool, x: f32, cy: f32, max_w: f32) {
-    let pal = p.pal;
-    let size = 18.0;
-    let emphasis = if let Some((_, status)) = app.store.job_for(&g.repo) {
-        Some(status.label(app.lang()))
-    } else if updates {
-        let installed = app.store.update_for(&g.id).map(|u| u.installed.clone()).unwrap_or_default();
-        Some(format!("{installed} → {}", g.version.as_deref().unwrap_or("")))
-    } else {
-        None
-    };
-    if let Some(line) = emphasis {
-        let line = p.fit(&line, max_w, size, Weight::Bold);
-        p.text_mid(&line, x, cy, size, Weight::Bold, pal.accent);
-        return;
-    }
-    if let Some(line) = g.description_for(app.lang_code()).and_then(|description| description.lines().find(|line| !line.trim().is_empty())) {
-        let line = p.fit(line.trim(), max_w, size, Weight::Regular);
-        p.text_mid(&line, x, cy, size, Weight::Regular, pal.dim);
-        return;
-    }
-    let end = x + max_w;
-    let kind = p.fit(kind_label(app, g), max_w, size, Weight::Regular);
-    let mut cx = x + p.text_mid(&kind, x, cy, size, Weight::Regular, pal.dim);
-    let dot = " · ";
-    let dot_w = p.measure(dot, size, Weight::Regular);
-    if let Some(average) = g.rating.average.filter(|_| g.rating.count > 0) {
-        let w = dot_w + 18.0 + 4.0 + p.measure(&format!("{average:.1}"), size - 1.0, Weight::Bold);
-        if cx + w <= end {
-            cx += p.text_mid(dot, cx, cy, size, Weight::Regular, pal.dim);
-            cx += stars(p, g, cx, cy, 18.0, pal.text);
-        }
-    }
-    if let Some(version) = g.version.as_deref().filter(|v| !v.is_empty()) {
-        let label = format!("v{}", version.trim_start_matches('v'));
-        if cx + dot_w + p.measure(&label, size, Weight::Regular) <= end {
-            cx += p.text_mid(dot, cx, cy, size, Weight::Regular, pal.dim);
-            p.text_mid(&label, cx, cy, size, Weight::Regular, pal.dim);
-        }
-    }
-}
-
-/// A card's main action as a button ending at `right`, centered on `cy`, with
-/// the Start glyph before it; the glyph is bright while the card is focused.
-/// Returns the left edge of what it drew.
-fn action_pill(p: &mut Painter, app: &App, offer: &Offer, right: f32, cy: f32, on: bool) -> f32 {
-    let pal = p.pal;
-    let (size, h) = (19.0, 40.0);
-    let label = match offer {
-        Offer::CancelDownload(_) => app.t(T::Cancel),
-        other => app.t(offer_verb(other)),
-    };
-    let (bg, fg) = match offer {
-        Offer::Open | Offer::Manage if on => (pal.accent, pal.on_accent),
-        Offer::Install | Offer::Update(_) => (pal.accent, pal.on_accent),
-        Offer::CancelDownload(_) | Offer::Uninstall => (alpha(pal.danger, 0.16), pal.danger),
-        Offer::Open | Offer::Manage => (alpha(pal.accent, 0.16), pal.accent),
-    };
-    let glyph = "START";
-    let glyph_w = if on { icons::pill_width(p, glyph, 20.0) + 8.0 } else { 0.0 };
-    let w = (p.measure(label, size, Weight::Bold) + 28.0 + glyph_w).max(105.0);
-    let x = right - w;
-    p.rect(x, cy - h / 2.0, w, h, h / 2.0, bg);
-    if on {
-        icons::pill_glyph(p, glyph, x + 12.0 + (glyph_w - 8.0) / 2.0, cy, 20.0, fg, bg);
-    }
-    p.text_center(label, x + (w + glyph_w) / 2.0, cy, size, Weight::Bold, fg);
-    x
-}
-
-/// "Update all" in the comfortable layout: a row with the number of updates.
-fn update_all_card(p: &mut Painter, app: &App, rect: Rect, on: bool) {
-    let pal = p.pal;
-    let (x, y, w, h) = rect;
-    card_frame(p, rect, on);
-    let pad = (h - CARD_ICON) / 2.0;
-    let shape = Tile { x: x + pad, y: y + pad, size: CARD_ICON };
-    shape.background(p, pal.accent);
-    icons::restart(p, shape.x + CARD_ICON / 2.0, shape.y + CARD_ICON / 2.0, CARD_ICON * 0.42, pal.on_accent);
-    let tx = shape.x + CARD_ICON + 20.0;
-    let text_w = x + w - 20.0 - tx;
-    let name = p.fit(app.t(T::StoreUpdateAll), text_w, 28.0, Weight::Display);
-    p.text_mid(&name, tx, y + h / 2.0 - 13.0, 23.0, Weight::Bold, pal.text);
-    let count = app.store.updates.iter().filter(|u| u.has_update()).count().to_string();
-    let line = p.fit(&T::StoreUpdatesAvailable.fmt(app.lang(), &[&count]), text_w, 20.0, Weight::Bold);
-    p.text_mid(&line, tx, y + h / 2.0 + 13.0, 18.0, Weight::Bold, pal.accent);
 }
 
 /// A thin bar at the right edge, while the page is longer than the screen,
@@ -1252,7 +1026,7 @@ fn compact(n: u64) -> String {
     }
 }
 
-/// Search results as a grid of icons, or of cards in the comfortable layout.
+/// Search results as a grid of icons, as many across as the layout has.
 pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.pal;
     let Some(search) = &app.store.search else { return };
@@ -1286,45 +1060,31 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let first = page * page_size;
     let pages = results.len().div_ceil(page_size);
     let pop = ui.tile_pop.update((50, search.focus), dt);
-    match layout.layout {
-        Layout::Compact => {
-            let size = 108.0;
-            let (column_w, row_h) = (168.0, 176.0);
-            let left = (p.w - column_w * GRID_COLUMNS as f32) / 2.0;
-            for (offset, g) in results.iter().enumerate().skip(first).take(page_size) {
-                let slot = offset - first;
-                let center = left + (slot % GRID_COLUMNS) as f32 * column_w + column_w / 2.0;
-                let top = 118.0 + (slot / GRID_COLUMNS) as f32 * row_h;
-                let x = center - size / 2.0;
-                let focused = offset == search.focus;
-                let shape = Tile { x, y: top, size };
-                if !tile(ui, p, app, g, &shape, true) {
-                    badge(p, app, g, &shape);
-                }
-                if focused {
-                    shape.focus(p, pop);
-                    ui.card_rect = Some((x, top, size, size));
-                }
-                let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, 22.0, Weight::Regular);
-                p.text_center(&name, center, top + size + 25.0, 22.0, Weight::Regular, if focused { pal.text } else { pal.dim });
-            }
+    let size = 108.0;
+    let (column_w, row_h) = (((p.w - MARGIN * 2.0) / layout.columns as f32).min(168.0), 176.0);
+    let left = (p.w - column_w * layout.columns as f32) / 2.0;
+    for (offset, g) in results.iter().enumerate().skip(first).take(page_size) {
+        let slot = offset - first;
+        let center = left + (slot % layout.columns) as f32 * column_w + column_w / 2.0;
+        let top = 118.0 + (slot / layout.columns) as f32 * row_h;
+        let x = center - size / 2.0;
+        let focused = offset == search.focus;
+        let shape = Tile { x, y: top, size };
+        if !tile(ui, p, app, g, &shape, true) {
+            badge(p, app, g, &shape);
         }
-        Layout::Comfort => {
-            let (w, step) = layout.card_w(p);
-            let left = (p.w - step * layout.columns as f32 + CARD_GAP) / 2.0;
-            for (offset, g) in results.iter().enumerate().skip(first).take(page_size) {
-                let slot = offset - first;
-                let x = left + (slot % layout.columns) as f32 * step;
-                let y = TOP_H + 14.0 + (slot / layout.columns) as f32 * layout.row;
-                comfort_card(ui, p, app, g, (x, y, w, CARD_H), offset == search.focus, false);
-            }
+        if focused {
+            shape.focus(p, pop);
+            ui.card_rect = Some((x, top, size, size));
         }
+        let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, 22.0, Weight::Regular);
+        p.text_center(&name, center, top + size + 25.0, 22.0, Weight::Regular, if focused { pal.text } else { pal.dim });
     }
     if pages > 1 {
         p.text_center(&format!("{} / {pages}", page + 1), p.w / 2.0, p.h - BOTTOM_H - 18.0, 21.0, Weight::Regular, pal.dim);
         hints.push(("L/R", app.t(T::ChangePage)));
     }
-    hints.push(("A", app.t(if layout.layout == Layout::Comfort { T::StoreDetails } else { T::Open })));
+    hints.push(("A", app.t(T::StoreDetails)));
     chrome::hints(p, app, &hints);
 }
 
