@@ -584,7 +584,7 @@ impl Library {
     /// start, the previous version comes back.
     pub(crate) fn install_service(&self, manifest: &Manifest, staging: &Path) -> Result<App, String> {
         let id = manifest.id.as_str();
-        settings_missing(manifest, staging).map_or(Ok(()), Err)?;
+        settings_program(manifest, staging)?;
         if self.apps_dir().join(id).exists() {
             return Err(format!("{id} is installed as an app; uninstall it first"));
         }
@@ -830,17 +830,16 @@ impl Library {
         }
         for e in fs::read_dir(&root).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if let Some(id) = name.strip_prefix(".running-").filter(|id| !installed(id)) {
-                if let Ok(lock) = self.not_running(&root, id) {
-                    let _ = fs::remove_file(e.path());
-                    drop(lock);
-                }
-            }
-            if let Some(id) = name.strip_prefix(".settings-").filter(|id| !installed(id)) {
-                if let Ok(lock) = self.settings_closed(id) {
-                    let _ = fs::remove_file(e.path());
-                    drop(lock);
-                }
+            let lock = if let Some(id) = name.strip_prefix(".running-").filter(|id| !installed(id)) {
+                self.not_running(&root, id)
+            } else if let Some(id) = name.strip_prefix(".settings-").filter(|id| !installed(id)) {
+                self.settings_closed(id)
+            } else {
+                continue;
+            };
+            if let Ok(lock) = lock {
+                let _ = fs::remove_file(e.path());
+                drop(lock);
             }
         }
         // Runtime folders are left alone: systemd removes each as its service
@@ -987,24 +986,15 @@ impl Library {
             Ok(package) => package,
             Err(e) => return e,
         };
-        let state = self.service_data(id);
         let runtime = std::env::var_os("RUNTIME_DIRECTORY").map(PathBuf::from).unwrap_or_else(|| self.service_runtime(id));
-        for dir in [&state, &runtime] {
-            if let Err(e) = private_dir(dir) {
-                return format!("{}: {e}", dir.display());
-            }
+        if let Err(e) = private_dir(&runtime) {
+            return format!("{}: {e}", runtime.display());
         }
         let entry = package.entry();
-        let mut cmd = match apps::entry_command(self, &entry) {
+        let mut cmd = match self.service_command(&package, &entry, &runtime) {
             Ok(cmd) => cmd,
-            Err(e) => return format!("cannot prepare {id}: {e}"),
+            Err(e) => return e,
         };
-        cmd.current_dir(&package.dir)
-            .env("GIZLET_SERVICE_ID", id)
-            .env("GIZLET_SERVICE_DIR", &package.dir)
-            .env("GIZLET_STATE_DIR", &state)
-            .env("GIZLET_RUNTIME_DIR", &runtime)
-            .env("HOME", &state);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -1050,20 +1040,22 @@ fn remove_tree(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Creates a folder only its owner can enter, if it does not exist.
-/// Why a service package cannot be installed on this Gizlet OS: every
-/// service must name a settings program in its manifest and ship it.
-fn settings_missing(manifest: &Manifest, dir: &Path) -> Option<String> {
+/// The settings program of the service package in `dir`, or why it has none
+/// and so cannot be installed or opened on this Gizlet OS: every service must
+/// name a settings program in its manifest and ship it. A version made before
+/// that rule needs an update.
+pub fn settings_program(manifest: &Manifest, dir: &Path) -> Result<PathBuf, String> {
     let (id, version) = (&manifest.id, &manifest.version);
     let Some(settings) = &manifest.settings else {
-        return Some(format!(
+        return Err(format!(
             "{id} {version} is not compatible with this Gizlet OS: a service must provide a settings program (`settings` in its gizlet.toml package); install a newer version of {id}"
         ));
     };
-    if !is_executable(&dir.join(settings)) {
-        return Some(format!("{id} {version} names the settings program {settings}, but the package has no such executable"));
+    let program = dir.join(settings);
+    if !is_executable(&program) {
+        return Err(format!("{id} {version} names the settings program {settings}, but the package has no such executable"));
     }
-    None
+    Ok(program)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -1095,12 +1087,6 @@ fn same_file(file: &File, path: &Path) -> bool {
     }
 }
 
-/// Why the installed service's settings cannot be opened: a version made
-/// before every service had to provide them needs an update.
-pub fn settings_problem(package: &App) -> Option<String> {
-    settings_missing(&package.manifest, &package.dir)
-}
-
 impl Library {
     /// The lock a service's settings program holds shared while it runs.
     pub(crate) fn settings_lock(&self, id: &str) -> PathBuf {
@@ -1114,25 +1100,20 @@ impl Library {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let file = File::options().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(fs::TryLockError::WouldBlock) => Err(format!("the settings of {id} are open; close them first")),
-            Err(fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
-        }
+        apps::lock_exclusive(&path, || format!("the settings of {id} are open; close them first"))
     }
 
     /// The installed service and its settings lock, held shared until
     /// dropped, for running its settings program; it waits while an update
     /// holds the lock, and refuses a service without settings.
     pub fn open_settings(&self, id: &str) -> Result<(App, File), String> {
-        self.find_service(id)?;
-        // An update cut short is finished first, so its settings never run unconfirmed.
+        // An update cut short is finished first, so its settings never run unconfirmed
+        // and a service it moved aside is found again.
         self.recover_if_free();
+        self.find_service(id)?;
         let path = self.settings_lock(id);
         let file = loop {
-            let file = File::options().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            file.lock_shared().map_err(|e| format!("{}: {e}", path.display()))?;
+            let file = apps::lock_shared(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             // An uninstall removes the lock file while it holds it: a lock on that removed file protects nothing.
             if same_file(&file, &path) {
                 break file;
@@ -1142,9 +1123,7 @@ impl Library {
             return Err(format!("{id} is being updated; try again once the update finishes"));
         }
         let package = self.find_service(id)?;
-        if let Some(problem) = settings_problem(&package) {
-            return Err(problem);
-        }
+        settings_program(&package.manifest, &package.dir)?;
         Ok((package, file))
     }
 
@@ -1154,17 +1133,23 @@ impl Library {
     pub fn settings_command(&self, package: &App, lang: &str, swap_ab: bool, args: &[String]) -> Result<std::process::Command, String> {
         let id = package.id();
         let program = package.settings().ok_or_else(|| format!("{id} has no settings program"))?;
+        let mut cmd = self.service_command(package, &program, &self.service_runtime(id))?;
+        cmd.args(args).env("GIZLET_LANG", lang).env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" });
+        Ok(cmd)
+    }
+
+    /// The command that runs `program` from the service's package in its
+    /// folder, with the service's environment, after making its state folder.
+    fn service_command(&self, package: &App, program: &Path, runtime: &Path) -> Result<std::process::Command, String> {
+        let id = package.id();
         let state = self.service_data(id);
         private_dir(&state).map_err(|e| format!("{}: {e}", state.display()))?;
-        let mut cmd = apps::entry_command(self, &program).map_err(|e| format!("cannot prepare {}: {e}", program.display()))?;
-        cmd.args(args)
-            .current_dir(&package.dir)
+        let mut cmd = apps::entry_command(self, program).map_err(|e| format!("cannot prepare {}: {e}", program.display()))?;
+        cmd.current_dir(&package.dir)
             .env("GIZLET_SERVICE_ID", id)
             .env("GIZLET_SERVICE_DIR", &package.dir)
             .env("GIZLET_STATE_DIR", &state)
-            .env("GIZLET_RUNTIME_DIR", self.service_runtime(id))
-            .env("GIZLET_LANG", lang)
-            .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" })
+            .env("GIZLET_RUNTIME_DIR", runtime)
             .env("HOME", &state);
         Ok(cmd)
     }
@@ -1175,6 +1160,7 @@ impl Library {
     }
 }
 
+/// Creates a folder only its owner can enter, if it does not exist.
 fn private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -1352,6 +1338,33 @@ pub(crate) mod tests {
         assert!(!lib.services_dir().join(A).exists() && !units.lock().unwrap().text.contains_key(&unit(A)));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_program_packed_without_its_mode_still_installs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("svc-settings-mode");
+        let (lib, _units) = library(&dir);
+        let mut m: serde_json::Value = serde_json::from_str(&manifest_v(A, Some(2), Some("service"))).unwrap();
+        m["settings"] = "bin/settings".into();
+        // Recorded as 0644, as a zipper that keeps no Unix modes leaves every file.
+        let installed = lib.install(&package(&dir, &m.to_string(), &[("bin/settings", b"#!/bin/sh\n", 0o100644)])).unwrap();
+        let mode = fs::metadata(installed.dir.join("bin/settings")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[test]
+    fn settings_open_after_an_update_cut_short_before_its_package_was_placed() {
+        let dir = temp("svc-settings-cut-short");
+        let (lib, _units) = library(&dir);
+        lib.install(&service(&dir, A, "0.1.0")).unwrap();
+        // Cut short between moving the installed version aside and placing the new one.
+        fs::rename(lib.services_dir().join(A), lib.backup_in(&lib.services_dir(), A)).unwrap();
+        assert!(!lib.is_service(A));
+        let (package, _open) = lib.open_settings(A).unwrap();
+        assert_eq!(package.manifest.version, "0.1.0");
+        assert!(lib.is_service(A));
+    }
+
     #[test]
     fn open_settings_hold_off_updates_and_uninstalls() {
         let dir = temp("svc-settings-open");
@@ -1380,9 +1393,8 @@ pub(crate) mod tests {
         assert!(lib.open_settings(A).unwrap_err().contains("not installed"));
         // A lock on a file an uninstall removed is not taken for the new one's.
         lib.install(&service(&dir, A, "0.3.0")).unwrap();
-        let stale = File::options().create(true).truncate(false).write(true).open(lib.settings_lock(A)).unwrap();
+        let stale = crate::apps::lock_shared(&lib.settings_lock(A)).unwrap();
         fs::remove_file(lib.settings_lock(A)).unwrap();
-        stale.lock_shared().unwrap();
         let (_, open) = lib.open_settings(A).unwrap();
         assert!(lib.remove(A).unwrap_err().contains("close them first"), "the run holds the lock file now in place");
         drop((open, stale));
@@ -1506,8 +1518,7 @@ pub(crate) mod tests {
         fs::create_dir_all(dest.join("bin")).unwrap();
         fs::write(dest.join(crate::apps::MANIFEST), manifest_v(A, Some(2), Some("service")).replace("\"0.1.0\"", "\"0.2.0\"")).unwrap();
         fs::write(dest.join("bin/hello"), "#!/bin/sh\n").unwrap();
-        let held = File::options().create(true).truncate(false).write(true).open(lib.settings_lock(A)).unwrap();
-        held.lock_shared().unwrap();
+        let held = crate::apps::lock_shared(&lib.settings_lock(A)).unwrap();
         lib.recover();
         assert_eq!(lib.find_service(A).unwrap().manifest.version, "0.2.0", "recovery waits for the settings to close");
         drop(held);
