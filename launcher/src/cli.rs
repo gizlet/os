@@ -73,6 +73,16 @@ pub fn main(args: &[String]) -> i32 {
         };
     }
     #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+    if command == "ota-worker" && rest.is_empty() {
+        return match crate::ota::jobs::serve() {
+            Ok(()) => 0,
+            Err(message) => {
+                eprintln!("Gizlet OTA: {message}");
+                1
+            }
+        };
+    }
+    #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
     if command == "store" && rest == ["worker"] {
         return match crate::store_jobs::serve() {
             Ok(()) => 0,
