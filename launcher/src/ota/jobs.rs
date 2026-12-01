@@ -1,11 +1,12 @@
 use super::{Offer, Progress};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::io::{self, Write};
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::time::Duration;
+use serde::{Deserialize, Serialize};
 
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+use serde::de::DeserializeOwned;
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+use std::{io::{self, Write}, net::Shutdown, os::unix::net::UnixStream, path::Path, time::Duration};
+
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 const SOCKET: &str = "/run/gizlet-ota-jobs.sock";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -23,6 +24,7 @@ pub enum State {
     Failed(String),
 }
 
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 #[derive(Deserialize, Serialize)]
 enum Request {
     Start { tag: String, host: String },
@@ -30,17 +32,20 @@ enum Request {
     Snapshot,
 }
 
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 fn write(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<()> {
     stream.write_all(&serde_json::to_vec(value)?)?;
     stream.shutdown(Shutdown::Write)
 }
 
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 fn deadlines(stream: &UnixStream) -> io::Result<()> {
     let timeout = Some(Duration::from_millis(750));
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)
 }
 
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 fn send<Response: DeserializeOwned>(request: Request) -> Result<Response, String> {
     let exchange = || {
         let mut stream = UnixStream::connect(SOCKET)?;
@@ -51,6 +56,7 @@ fn send<Response: DeserializeOwned>(request: Request) -> Result<Response, String
     exchange().map_err(|error| format!("Update service: {error}"))
 }
 
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 pub fn start(offer: &Offer, host: &str) -> Result<Job, String> {
     if !Path::new(SOCKET).exists() {
         let output = std::process::Command::new("/usr/bin/systemd-run").args([
@@ -67,15 +73,32 @@ pub fn start(offer: &Offer, host: &str) -> Result<Job, String> {
     send::<Result<Job, String>>(Request::Start { tag: offer.tag.clone(), host: host.into() })?
 }
 
+#[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+pub fn start(_: &Offer, _: &str) -> Result<Job, String> {
+    Err("OTA requires Gizlet OS".into())
+}
+
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 pub fn cancel() -> Result<bool, String> {
     send(Request::Cancel)
 }
 
+#[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+pub fn cancel() -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 pub fn snapshot() -> Result<Option<Job>, String> {
     if !Path::new(SOCKET).exists() {
         return Ok(None);
     }
     send(Request::Snapshot)
+}
+
+#[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+pub fn snapshot() -> Result<Option<Job>, String> {
+    Ok(None)
 }
 
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
