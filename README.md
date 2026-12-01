@@ -12,11 +12,45 @@ Cards made before local profiles require a full image write. Back up any files y
 - **Automatic time zone.** Time settings can use the zone for the same public IP shown in Network. The current zone stays in effect while the location is unknown.
 - **Network, Wi-Fi and SSH from Settings.** See whether the handheld is online over Wi-Fi, Ethernet or a cellular modem, with its local and public IP. Scan for networks, enter a Wi-Fi password with the on-screen keyboard, and see the SSH login commands for the device's `.local` name and IP address.
 - **Apps and background services.** Install `.gzl` packages with `gizlet` and browse them in Apps and Services. Star a package with X to add it to Home. Open a service such as Tailscale to start or stop it, or open its settings: every service brings its own full-screen settings program, such as Tailscale's sign-in with a QR code.
+- **Store.** Browse, search, install and update apps and services from [gizlet.io](https://gizlet.io) without an account. Press X to look one up by GitHub repository (`owner/repo`) or Short ID.
 - **Local AI gateway.** Install [Gizlet AI](services/ai/README.md) to give apps access to OpenAI chat and speech through a loopback API.
+- **Kids mode.** A parent sets a PIN, marks a profile as a child's and chooses the apps that child may open. A child profile gets its own page with large Brightness, Volume, Power and Parent buttons, and no Store, Services or other Settings. [Kids mode](launcher/README.md#kids-mode)
 - **Handheld power controls.** See battery charge and estimated time remaining, set separate idle sleep timers for battery and charging, and suspend from the Power menu.
 - **Local profiles.** Everyone who plays on the handheld can have a profile with their own Launcher settings, favorites, saves, service state and home folder, while installed apps and services are shared. Switch profiles from Settings; the handheld restarts into the new one.
 - **Two-card storage.** The read-only system runs from TF1, and the data partition keeps installed apps, profiles, and settings. TF2 mounts at `/media/tf2` for user files such as games. Settings → Storage shows the capacity and usage of both data volumes.
-- **Signed Launcher and Runtime updates.** Install updates from Settings and restart to try the new pair. If the new Launcher fails to start, the system restores the previous pair.
+- **Signed Launcher, Runtime and system updates.** Updates download in the background, even while an app runs. Check the signature, then restart from Settings to try the new pair. If the new Launcher fails to start, the system restores the previous pair.
+
+## Apps and services
+
+Install these from the Launcher's Store, or open a Store page below on gizlet.io. Each repository holds the source, the build and its own README. Every app is a `.gzl` package.
+
+| Name | What it is |
+| --- | --- |
+| [The Little Prince · 小王子](https://gizlet.io/github.com/li3g/little-prince) ([source](https://github.com/li3g/little-prince)) | A 3D adventure across three tiny planets, built with Rust and raylib |
+| [Overeaten · 自助大胃王](https://gizlet.io/github.com/gizlet/overeaten) ([source](https://github.com/gizlet/overeaten)) | A 3D all-you-can-eat game: pay at the door, eat to score, and leave before closing |
+| [SuperTux](https://gizlet.io/github.com/gizlet/supertux) ([source](https://github.com/gizlet/supertux)) | The open-source platformer, built from upstream source with a handheld patch |
+| [Models Viewer · 模型展馆](https://gizlet.io/github.com/gizlet/models-viewer) ([source](https://github.com/gizlet/models-viewer)) | A pocket gallery of 61 open CC0 and CC BY 3D models, in Rust and raylib |
+| [Bud Office · 牛马办公室](https://gizlet.io/github.com/gizlet/bud-office) ([source](https://github.com/gizlet/bud-office)) | A pixel office that shows what the Codex and Claude Code sessions on your paired computer are doing |
+| [Gizlet Live](https://gizlet.io/github.com/gizlet/live) ([source](https://github.com/gizlet/live)) | Live TV and radio with preset channels and your own HLS, MP3 or AAC streams. A Flutter example |
+| [Browser](https://gizlet.io/github.com/gizlet/browser) ([source](https://github.com/gizlet/browser)) | A single-page WPE WebKit browser with a gamepad-driven pointer and keyboard |
+| [Emulation Center](https://gizlet.io/github.com/gizlet/emulation-center) ([source](https://github.com/gizlet/emulation-center)) | Installs, updates and opens the emulators below, and points them at the games on TF2 |
+| [RetroArch](https://gizlet.io/github.com/gizlet/retroarch) ([source](https://github.com/gizlet/retroarch)) | RetroArch with free libretro cores. It ships no games or BIOS files |
+| [PPSSPP](https://gizlet.io/github.com/gizlet/ppsspp) ([source](https://github.com/gizlet/ppsspp)) | PPSSPP built from upstream source. It ships no games or BIOS files |
+
+Services run in the background and bring their own settings program under **Services**:
+
+| Name | What it is |
+| --- | --- |
+| [Tailscale](https://gizlet.io/github.com/gizlet/tailscale) ([source](https://github.com/gizlet/tailscale)) | The open-source Tailscale client, so the handheld joins your tailnet for `ssh`, `scp` and Taildrop. An unofficial build |
+| [Gizlet AI](services/ai/README.md) | A local, OpenAI-compatible gateway for chat and speech. You enter your API key once; apps only get a local token |
+
+### Related repositories
+
+- [gizlet/gizlet](https://github.com/gizlet/gizlet) — the gizlet.io registry, downloads and accounts, where you share a program by its GitHub link
+- [gizlet/skill](https://github.com/gizlet/skill) — an agent skill for preparing a card, installing the desktop Launcher, and building and publishing games and apps
+- [gizlet/flutter_gizlet](https://github.com/gizlet/flutter_gizlet) — builds Flutter apps into Store packages
+- [gizlet/macos](https://github.com/gizlet/macos) and [gizlet/windows](https://github.com/gizlet/windows) — the desktop Launchers, which play Store apps and write cards
+- [gizlet/roms](https://github.com/gizlet/roms) — an empty ROM library template and TF card import tools for Emulation Center
 
 ## Screenshots
 
@@ -66,7 +100,7 @@ The bottom row opens **Apps**, **Services**, **Button Test**, **Settings**, and 
   <br><sub>The Little Prince and Emulation Center</sub>
 </p>
 
-Desktop captures use the R36S's 4:3 layout. The Launcher uses a sample app library and simulated device and service states. See [The Little Prince](https://github.com/gizlet/little-prince) and [Emulation Center](https://github.com/gizlet/emulation-center) for more app screenshots.
+Desktop captures use the R36S's 4:3 layout. The Launcher uses a sample app library and simulated device and service states. See [The Little Prince](https://github.com/li3g/little-prince) and [Emulation Center](https://github.com/gizlet/emulation-center) for more app screenshots, and the repositories above for the other apps.
 
 ## Repository layout
 
