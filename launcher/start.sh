@@ -31,6 +31,7 @@ runtime_runner() {
 # Options such as --probe pass straight through.
 [ $# -eq 0 ] || exec "$(runtime_runner)" "$launcher" "$@"
 printf '\033[2J\033[H\033[?25l' 2>/dev/null > /dev/tty1 || :
+rm -f /run/gizlet-launcher-return.json
 while :; do
     rm -f "$request"
     runner=$(runtime_runner)

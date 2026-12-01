@@ -34,6 +34,7 @@ const MAX_DIRECTORY_BYTES: u64 = 16 << 20;
 /// Asks the launcher on the screen to start an app: it writes the app's ID here
 /// and quits, and its start script runs the app, then the launcher again.
 pub const LAUNCH_REQUEST: &str = "/run/gizlet-launch";
+pub const LAUNCH_RETURN: &str = "/run/gizlet-launcher-return.json";
 /// The running launcher's process ID, for `gizlet start`.
 pub const LAUNCHER_PID: &str = "/run/gizlet-launcher.pid";
 

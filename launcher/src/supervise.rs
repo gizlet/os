@@ -8,6 +8,13 @@
 //! that save progress should do so on SIGTERM.
 
 use std::io;
+#[cfg(target_os = "linux")]
+use std::{
+    fs::{self, File},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::PathBuf,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
@@ -15,6 +22,60 @@ const KILL_AFTER: Duration = Duration::from_secs(3);
 const INPUT_WAIT: Duration = Duration::from_millis(20);
 /// `BTN_MODE`, the R36S's FN key and a gamepad's Guide button.
 const HOME: u16 = 0x13c;
+
+#[cfg(target_os = "linux")]
+const FOREGROUND_LOCK: &str = "GIZLET_SUPERVISOR_LOCK";
+
+#[cfg(target_os = "linux")]
+struct Foreground {
+    file: File,
+    path: PathBuf,
+    _parent: Option<File>,
+}
+
+#[cfg(target_os = "linux")]
+impl Foreground {
+    fn new(cmd: &mut Command) -> io::Result<Self> {
+        static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+        let parent = if let Some(path) = std::env::var_os(FOREGROUND_LOCK) {
+            let file = File::options().write(true).open(path)?;
+            Self::write_lock(&file, libc::F_OFD_SETLK)?;
+            Some(file)
+        } else {
+            None
+        };
+        let path = std::env::temp_dir().join(format!(
+            "gizlet-foreground-{}-{}",
+            std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = File::options().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
+        cmd.env(FOREGROUND_LOCK, &path);
+        Ok(Self { file, path, _parent: parent })
+    }
+
+    fn write_lock(file: &File, operation: libc::c_int) -> io::Result<libc::flock> {
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        if unsafe { libc::fcntl(file.as_raw_fd(), operation, &mut lock) } == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(lock)
+        }
+    }
+
+    fn nested(&self) -> bool {
+        Self::write_lock(&self.file, libc::F_OFD_GETLK)
+            .is_ok_and(|lock| libc::c_int::from(lock.l_type) != libc::F_UNLCK)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 /// What Home did since the last look, across every device.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -40,6 +101,11 @@ impl Exit {
         self.armed |= !home.down;
         press
     }
+
+    #[cfg(target_os = "linux")]
+    fn defer(&mut self, home: Home) {
+        self.armed = !home.down;
+    }
 }
 
 /// Runs `cmd` until it exits, ending it when the player asks.
@@ -51,20 +117,33 @@ impl Exit {
 pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
     // Whatever happens, even a spawn that fails after the child took the
     // terminal, this process's group gets it back.
+    #[cfg(target_os = "linux")]
+    let foreground = Foreground::new(cmd)?;
     let _terminal = Terminal;
     let mut pad = pad::Pad::open();
     let mut exit = Exit { armed: !pad.wait(Duration::ZERO).down };
     let mut child = spawn(cmd)?;
     let mut termed: Option<Instant> = None;
+    #[cfg(target_os = "linux")]
+    let mut nested = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         let home = pad.wait(INPUT_WAIT);
+        #[cfg(target_os = "linux")]
+        {
+            let was_nested = nested;
+            nested = foreground.nested();
+            if termed.is_none() && (was_nested || nested) {
+                exit.defer(home);
+                continue;
+            }
+        }
         let now = Instant::now();
         match termed {
             None if exit.update(home) => {
-                eprintln!("gizlet: back to the launcher, ending the app");
+                eprintln!("gizlet: Fn pressed, ending the foreground program");
                 signal_group(&child, Signal::Term);
                 termed = Some(now);
             }
@@ -351,6 +430,26 @@ mod tests {
         assert!(!presses_home(1, 0x13a, 1), "Select");
         assert!(!presses_home(1, 0x13b, 1), "Start");
         assert!(!presses_home(3, 0x13c, 1), "an axis");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_inner_run_owns_fn_until_it_releases_the_foreground() {
+        let mut command = Command::new("true");
+        let foreground = Foreground::new(&mut command).unwrap();
+        let inner = File::options().write(true).open(&foreground.path).unwrap();
+        assert!(!foreground.nested());
+        Foreground::write_lock(&inner, libc::F_OFD_SETLK).unwrap();
+        assert!(foreground.nested());
+        let mut outer_exit = Exit::default();
+        outer_exit.defer(Home { pressed: true, down: true });
+        drop(inner);
+        assert!(!foreground.nested());
+        let held = Home { pressed: false, down: true };
+        outer_exit.defer(held);
+        assert!(!outer_exit.update(held));
+        assert!(!outer_exit.update(Home::default()));
+        assert!(outer_exit.update(Home { pressed: true, down: true }));
     }
 
     /// Run in a process of its own, on a pseudo-terminal it controls (see

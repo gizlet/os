@@ -126,6 +126,16 @@ fn seed(app: &app::App) -> Vec<String> {
 
 fn run(release: Option<String>) {
     let mut app = app::App::new(release);
+    let mut ui = ui::Ui::default();
+    if KMS {
+        let saved = std::fs::read(apps::LAUNCH_RETURN);
+        let _ = std::fs::remove_file(apps::LAUNCH_RETURN);
+        if let Some(saved) = saved.ok().and_then(|data| serde_json::from_slice::<ReturnState>(&data).ok()) {
+            if app.restore_page(saved.page) {
+                ui.restore_scroll(&app, saved.scroll);
+            }
+        }
+    }
     app.can_quit = true;
     let (w, h) = window_size();
     let mut flags = F::FLAG_VSYNC_HINT as u32;
@@ -154,7 +164,6 @@ fn run(release: Option<String>) {
     }
 
     let mut painter = painter::Painter::new(fonts::Fonts::new(seed(&app).iter().map(String::as_str)), theme::palette(app.settings.theme));
-    let mut ui = ui::Ui::default();
     let mut controls = input::Controls::default();
     let mut player = sound::Player::default();
     let mut script = script::Script::from_env();
@@ -163,6 +172,7 @@ fn run(release: Option<String>) {
     let mut active_at = 0.0;
     let mut drawn: Option<(f64, u64)> = None;
     let mut settling = false;
+    let mut home_released = !KMS;
 
     while !app.can_leave() || !unsafe { ffi::WindowShouldClose() } {
         // Measured here rather than by raylib, which counts drawn frames only.
@@ -174,6 +184,10 @@ fn run(release: Option<String>) {
         painter.resize();
         painter.fonts.rebuild_if_needed();
         let (mut input, mut pad) = controls.read(dt, app.time, app.text_input_active(), app.settings.swap_ab);
+        home_released |= !pad.down(input::Button::Home);
+        if !home_released {
+            input.pressed.retain(|action| *action != input::Action::Home);
+        }
         if frame % 30 == 0 {
             app.gamepads = controls.gamepads();
             app.refresh_apps();
@@ -251,8 +265,26 @@ fn run(release: Option<String>) {
             }
         }
     }
+    if KMS && std::path::Path::new(apps::LAUNCH_REQUEST).is_file() {
+        let saved = ReturnState { page: app.return_page(), scroll: ui.return_scroll() };
+        let path = std::path::Path::new(apps::LAUNCH_RETURN);
+        let temporary = path.with_extension("new");
+        if let Err(error) = serde_json::to_vec(&saved)
+            .map_err(std::io::Error::other)
+            .and_then(|data| std::fs::write(&temporary, data))
+            .and_then(|()| std::fs::rename(&temporary, path))
+        {
+            eprintln!("Gizlet launcher: could not save the return page: {error}");
+        }
+    }
     drop(ui);
     drop(painter);
     drop(player);
     unsafe { ffi::CloseWindow() };
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReturnState {
+    page: app::ReturnPage,
+    scroll: ui::ReturnScroll,
 }

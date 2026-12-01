@@ -26,6 +26,7 @@ const ART_AT_ONCE: usize = 4;
 /// The home lists are read again when the Store opens this long after.
 const HOME_FRESH: f64 = 300.0;
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum Load<T> {
     Loading,
     Ready(T),
@@ -73,7 +74,7 @@ impl Row {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DetailFocus {
     Actions(usize),
     Shots(usize),
@@ -105,6 +106,33 @@ pub struct SearchView {
     pub query: String,
     pub results: Option<Load<Vec<Summary>>>,
     pub focus: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ReturnStore {
+    home: Load<Featured>,
+    updates: Vec<UpdateStatus>,
+    row: usize,
+    cols: Vec<usize>,
+    tab: usize,
+    detail: Option<ReturnDetail>,
+    search: Option<ReturnSearch>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReturnDetail {
+    repo: String,
+    preview: Option<Summary>,
+    data: Load<Detail>,
+    focus: DetailFocus,
+    about_step: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReturnSearch {
+    query: String,
+    results: Option<Load<Vec<Summary>>>,
+    focus: usize,
 }
 
 /// What the gizlet page offers, by what is installed and what the Store does.
@@ -271,6 +299,69 @@ pub struct Storefront {
 }
 
 impl Storefront {
+    pub fn return_state(&self) -> ReturnStore {
+        ReturnStore {
+            home: self.home.clone(),
+            updates: self.updates.clone(),
+            row: self.row,
+            cols: self.cols.clone(),
+            tab: self.tab,
+            detail: self.detail.as_ref().map(|detail| ReturnDetail {
+                repo: detail.repo.clone(),
+                preview: detail.preview.clone(),
+                data: detail.data.clone(),
+                focus: detail.focus,
+                about_step: detail.about_step,
+            }),
+            search: self.search.as_ref().map(|search| ReturnSearch {
+                query: search.query.clone(),
+                results: search.results.clone(),
+                focus: search.focus,
+            }),
+        }
+    }
+
+    pub fn restore_state(&mut self, saved: ReturnStore) {
+        self.home = saved.home;
+        self.origins = self.store.origins();
+        self.updates = saved.updates;
+        self.rebuild();
+        if matches!(self.home, Load::Loading) {
+            self.reload(0.0);
+        }
+        self.row = saved.row.min(self.rows.len().saturating_sub(1));
+        for (row, (column, saved)) in self.rows.iter().zip(self.cols.iter_mut().zip(saved.cols)) {
+            *column = saved.min(row.slots().saturating_sub(1));
+        }
+        let lists = self.lists();
+        self.tab = if lists.contains(&saved.tab) { saved.tab } else { lists.start };
+        if let Some(search) = saved.search {
+            if matches!(search.results, Some(Load::Loading)) {
+                self.search(search.query);
+            } else {
+                let count = search.results.as_ref().and_then(Load::ready).map_or(0, Vec::len);
+                let focus = search.focus.min(count.saturating_sub(1));
+                self.search = Some(SearchView { query: search.query, results: search.results, focus });
+            }
+        }
+        if let Some(detail) = saved.detail {
+            if matches!(detail.data, Load::Loading) {
+                self.open(&detail.repo, detail.preview);
+            } else {
+                self.detail = Some(DetailView {
+                    repo: detail.repo,
+                    preview: detail.preview,
+                    data: detail.data,
+                    focus: detail.focus,
+                    viewer: None,
+                    about_step: detail.about_step,
+                    about_steps: std::cell::Cell::new(0),
+                });
+            }
+        }
+        self.want_shown();
+    }
+
     /// The Store of the library at `prefix`, which its workers open again.
     pub fn new(library: &Library, prefix: PathBuf) -> Storefront {
         let store = Store::new(library);
@@ -955,6 +1046,33 @@ mod tests {
         s.move_detail(Action::Up, 1);
         s.move_detail(Action::Up, 1);
         assert_eq!(view(&s), (DetailFocus::Actions(0), 0));
+    }
+
+    #[test]
+    fn return_state_keeps_the_store_detail_and_search_selection_offline() {
+        let mut source = front();
+        source.home = Load::Failed(Error::Offline);
+        source.search = Some(SearchView {
+            query: "games".into(),
+            results: Some(Load::Ready(vec![card("a"), card("b")])),
+            focus: 1,
+        });
+        source.open("github.com/o/b", Some(card("b")));
+        let detail = source.detail.as_mut().unwrap();
+        detail.data = Load::Failed(Error::Offline);
+        detail.focus = DetailFocus::Actions(1);
+        let snapshot = serde_json::to_vec(&source.return_state()).unwrap();
+
+        let mut restored = front();
+        restored.restore_state(serde_json::from_slice(&snapshot).unwrap());
+        assert!(matches!(restored.home, Load::Failed(Error::Offline)));
+        let detail = restored.detail.unwrap();
+        assert_eq!(detail.repo, "github.com/o/b");
+        assert_eq!(detail.focus, DetailFocus::Actions(1));
+        assert!(matches!(detail.data, Load::Failed(Error::Offline)));
+        let search = restored.search.unwrap();
+        assert_eq!(search.query, "games");
+        assert_eq!(search.results.unwrap().ready().unwrap()[search.focus].repo, "b");
     }
 
     #[test]

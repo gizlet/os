@@ -18,6 +18,7 @@ use gizlet_launcher::print;
 use gizlet_launcher::profiles::{self, Profile, Profiles};
 use gizlet_launcher::services::{self, Service};
 use gizlet_launcher::sites;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
@@ -25,7 +26,7 @@ pub const TOAST_SECONDS: f32 = 2.8;
 /// How long Back is held to leave the button test.
 pub const TEST_EXIT_SECONDS: f32 = 1.2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
     Home,
     Apps,
@@ -42,7 +43,7 @@ pub enum Page {
     Kids,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeRow {
     Tiles,
     Buttons,
@@ -291,11 +292,26 @@ impl Item {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SettingsFocus {
     pub category: usize,
     pub item: usize,
     pub in_content: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ReturnPage {
+    profile: Option<String>,
+    pages: Vec<Page>,
+    home_row: HomeRow,
+    home_button: usize,
+    home_tile: usize,
+    home_id: Option<String>,
+    grid_tile: usize,
+    grid_id: Option<String>,
+    service_id: Option<String>,
+    focus: SettingsFocus,
+    store: Option<storefront::ReturnStore>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -759,6 +775,78 @@ pub struct App {
 impl App {
     pub fn new(release: Option<String>) -> App {
         App::with_prefix(apps::prefix(), release)
+    }
+
+    pub fn return_page(&self) -> ReturnPage {
+        let home_id = if self.kids {
+            self.kids_apps().get(self.home_tile).map(|package| package.id().to_owned())
+        } else {
+            self.favorite_at_focus()
+        };
+        ReturnPage {
+            profile: self.profiles.current.clone(),
+            pages: self.pages.clone(),
+            home_row: self.home_row,
+            home_button: self.home_button,
+            home_tile: self.home_tile,
+            home_id,
+            grid_tile: self.grid_tile,
+            grid_id: self.pages.iter().rev()
+                .find(|page| matches!(page, Page::Apps | Page::Services))
+                .and_then(|page| self.grid_packages_on(*page).nth(self.grid_tile))
+                .map(|package| package.id().to_owned()),
+            service_id: self.service_id.clone(),
+            focus: self.focus.clone(),
+            store: self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreSearch | Page::StoreDetail))
+                .then(|| self.store.return_state()),
+        }
+    }
+
+    pub fn restore_page(&mut self, saved: ReturnPage) -> bool {
+        let root = if self.kids { Page::Kids } else { Page::Home };
+        if saved.profile != self.profiles.current || saved.pages.first() != Some(&root)
+            || (self.kids && saved.pages.as_slice() != [Page::Kids])
+        {
+            return false;
+        }
+        self.pages = saved.pages;
+        self.home_row = saved.home_row;
+        self.home_button = saved.home_button.min(HomeButton::ALL.len() - 1);
+        self.home_tile = saved.home_tile;
+        self.grid_tile = saved.grid_tile;
+        self.service_id = saved.service_id;
+        self.focus = saved.focus;
+        if self.pages.contains(&Page::ServiceDetails) || self.pages.contains(&Page::Services)
+            || self.settings.favorites.iter().any(|id| !self.apps.iter().any(|package| package.id() == id))
+        {
+            self.services.list = Some(self.library.services());
+        }
+        if self.pages.contains(&Page::ServiceDetails) && self.selected_service().is_none() {
+            self.pages.truncate(self.pages.iter().position(|page| *page == Page::ServiceDetails).unwrap_or(1));
+            self.service_id = None;
+        }
+        if self.kids {
+            let packages = self.kids_apps();
+            let home_tile = saved.home_id.as_deref().and_then(|id| packages.iter().position(|package| package.id() == id))
+                .unwrap_or_else(|| self.home_tile.min(packages.len().saturating_sub(1)));
+            let empty = packages.is_empty();
+            self.home_button = saved.home_button.min(KidsButton::ALL.len() - 1);
+            self.home_tile = home_tile;
+            if empty {
+                self.home_row = HomeRow::Buttons;
+            }
+        } else {
+            self.refocus_favorites(saved.home_id.as_deref());
+        }
+        if let Some(&page) = self.pages.iter().rev().find(|page| matches!(page, Page::Apps | Page::Services)) {
+            let index = saved.grid_id.as_deref()
+                .and_then(|id| self.grid_packages_on(page).position(|package| package.id() == id));
+            self.grid_tile = index.unwrap_or_else(|| self.grid_tile.min(self.grid_packages_on(page).count().saturating_sub(1)));
+        }
+        if let Some(store) = saved.store {
+            self.store.restore_state(store);
+        }
+        true
     }
 
     pub fn with_prefix(prefix: PathBuf, release: Option<String>) -> App {
@@ -1795,6 +1883,12 @@ impl App {
         if self.switching_profile() {
             return true;
         }
+        if self.page() == Page::Settings && input.pressed(Action::Home) {
+            self.keyboard = None;
+            self.dialog = None;
+            self.pages.pop();
+            return true;
+        }
         if self.keyboard.is_some() {
             self.keyboard_input(input);
             return true;
@@ -2023,8 +2117,12 @@ impl App {
     }
 
     pub fn grid_packages(&self) -> impl Iterator<Item = &apps::App> {
-        let apps = if self.page() == Page::Apps { self.apps.as_slice() } else { &[] };
-        let services = if self.page() == Page::Services { self.installed_services() } else { &[] };
+        self.grid_packages_on(self.page())
+    }
+
+    fn grid_packages_on(&self, page: Page) -> impl Iterator<Item = &apps::App> {
+        let apps = if page == Page::Apps { self.apps.as_slice() } else { &[] };
+        let services = if page == Page::Services { self.installed_services() } else { &[] };
         apps.iter().chain(services.iter().map(|service| &service.package))
     }
 
@@ -2405,7 +2503,7 @@ impl App {
                             self.focus.in_content = true;
                         }
                     }
-                    Action::B => {
+                    Action::B if !cfg!(feature = "gizlet-os") => {
                         self.pages.pop();
                         return;
                     }
@@ -3562,6 +3660,49 @@ pub fn store_error(lang: Language, error: &gizlet_launcher::store::Error) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn return_to_the_selected_app_even_after_the_grid_changes() {
+        let prefix = test_prefix("return-grid");
+        install_app(&prefix, "dev.example.first");
+        install_app(&prefix, "dev.example.selected");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.push(Page::Apps);
+        app.refocus_grid(Some("dev.example.selected"));
+        assert_eq!(app.grid_package().unwrap().id(), "dev.example.selected");
+        let before = app.grid_tile;
+        let snapshot = serde_json::to_vec(&app.return_page()).unwrap();
+
+        let mut restored = App::with_prefix(prefix.clone(), None);
+        restored.apps.reverse();
+        assert!(restored.restore_page(serde_json::from_slice(&snapshot).unwrap()));
+        assert_eq!(restored.page(), Page::Apps);
+        assert_ne!(restored.grid_tile, before);
+        assert_eq!(restored.grid_package().unwrap().id(), "dev.example.selected");
+
+        let mut snapshot = app.return_page();
+        snapshot.profile = Some("another-profile".into());
+        let mut fresh = App::with_prefix(prefix.clone(), None);
+        assert!(!fresh.restore_page(snapshot));
+        assert_eq!(fresh.page(), Page::Home);
+        std::fs::remove_dir_all(prefix).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "gizlet-os")]
+    fn settings_b_returns_to_the_sidebar_and_fn_leaves_settings() {
+        let prefix = test_prefix("settings-exit");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.push(Page::Settings);
+        app.focus.in_content = true;
+        app.handle_input(&press(Action::B), 0.01);
+        assert!(!app.focus.in_content);
+        app.handle_input(&press(Action::B), 0.01);
+        assert_eq!(app.page(), Page::Settings);
+        app.handle_input(&press(Action::Home), 0.01);
+        assert_eq!(app.page(), Page::Home);
+        std::fs::remove_dir_all(prefix).unwrap();
+    }
 
     #[test]
     fn grid_movement_respects_rows_and_incomplete_pages() {
