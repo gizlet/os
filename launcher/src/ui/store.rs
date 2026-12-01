@@ -3,7 +3,7 @@
 //! the gizlet's own colour; a card opens into its page.
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
-use super::home::{focus_color, focus_ring};
+use super::home::{comfort_focus, focus_color, focus_ring};
 use super::tile::Tile;
 use super::{approach, ease_out, Shape, Ui};
 use crate::app::{store_error, App, Page, GRID_COLUMNS};
@@ -27,13 +27,13 @@ const CELL_H: f32 = GRID_TILE + 58.0;
 /// From one grid row to the next.
 const GRID_ROW: f32 = CELL_H + 22.0;
 /// A row in the comfortable layout: its icon, name, a line of facts and its main action.
-const CARD_H: f32 = 112.0;
+const CARD_H: f32 = 76.0;
 /// Between comfortable rows.
-const CARD_GAP: f32 = 16.0;
+const CARD_GAP: f32 = 12.0;
 /// The widest a comfortable card gets on a wide screen.
 const CARD_W_MAX: f32 = 1100.0;
-const CARD_ICON: f32 = 84.0;
-const CARD_RADIUS: f32 = 22.0;
+const CARD_ICON: f32 = 56.0;
+const CARD_RADIUS: f32 = 17.0;
 /// The lists' names above the list shown.
 const TAB_H: f32 = 34.0;
 /// How long a list takes to slide in when L or R changes it.
@@ -64,8 +64,7 @@ impl Grid {
         let layout = app.settings.layout;
         match layout {
             Layout::Compact => Grid { layout, columns: layout.store_columns(), cell_h: CELL_H, row: GRID_ROW, tab_gap: 14.0 },
-            // The focused card's ring reaches past it; the page keeps it clear of the hints.
-            Layout::Comfort => Grid { layout, columns: layout.store_columns(), cell_h: CARD_H + 10.0, row: CARD_H + CARD_GAP, tab_gap: 26.0 },
+            Layout::Comfort => Grid { layout, columns: layout.store_columns(), cell_h: CARD_H + 6.0, row: CARD_H + CARD_GAP, tab_gap: 12.0 },
         }
     }
 
@@ -243,6 +242,10 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         chrome::hints(p, app, &hints);
         return;
     }
+    if app.settings.layout == Layout::Comfort {
+        comfort_home(ui, p, app, dt, hints);
+        return;
+    }
 
     // The hero card, and under it the list L and R choose as a grid. The page
     // scrolls no further than keeps the focused row in view, and the lists'
@@ -283,24 +286,93 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let slots = layout.visible_slots(store.rows[store.tab].slots(), grid_y - scroll, shown);
         if !slots.is_empty() {
             p.clip(0.0, shown.0, p.w, shown.1 - shown.0);
-            match layout.layout {
-                Layout::Compact => grid(ui, p, app, store.tab, grid_y - scroll, on, pop, shown, slots.clone()),
-                Layout::Comfort => cards(ui, p, app, layout, store.tab, grid_y - scroll, on, pop, slots.clone()),
-            }
+            grid(ui, p, app, store.tab, grid_y - scroll, on, pop, shown, slots.clone());
             p.unclip();
         }
         prefetch_icons(ui, app, &lists, slots, layout.columns);
         tabs(p, app, y, on, layout.layout);
         scroll_bar(p, top, bottom, scroll, max_scroll);
     }
-    if layout.layout == Layout::Comfort && lists.contains(&store.row) {
-        if let Some(offer) = store.focused().and_then(|g| app.card_offer(g)) {
-            hints.push(("START", app.t(offer_verb(&offer))));
-        }
-    }
-    let open = if layout.layout == Layout::Comfort { T::StoreDetails } else { T::Open };
-    hints.push(("A", app.t(if store.update_all_focused() { T::StoreUpdateAll } else { open })));
+    hints.push(("A", app.t(if store.update_all_focused() { T::StoreUpdateAll } else { T::Open })));
     chrome::hints(p, app, &hints);
+}
+
+fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, mut hints: Vec<(&str, &str)>) {
+    let store = &app.store;
+    let lists = store.lists();
+    let layout = Grid::of(app);
+    let has_hero = lists.start > 0;
+    let has_list = !lists.is_empty();
+    let top = if has_list { TOP_H + TAB_H + 10.0 } else { TOP_H + 10.0 };
+    let bottom = p.h - BOTTOM_H;
+    let hero_h = 110.0;
+    let grid_y = top + if has_hero { hero_h + 12.0 } else { 0.0 };
+    let count = if has_list { store.rows[store.tab].slots() } else { 0 };
+    let max_scroll = (grid_y + count.saturating_sub(1) as f32 * layout.row + layout.cell_h - bottom).max(0.0);
+    let on_list = lists.contains(&store.row);
+    let target = if on_list {
+        let row_top = grid_y + store.cols[store.row] as f32 * layout.row;
+        ui.store_y.0.max(row_top + layout.cell_h - bottom).min(row_top - top).clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    ui.store_y.0 = target;
+    ui.store_y.1 = approach(ui.store_y.1, target, 20.0, dt);
+    let scroll = ui.store_y.1;
+
+    if has_list {
+        if ui.store_tab.0 != store.tab {
+            ui.store_tab = (store.tab, app.time);
+        }
+        tabs(p, app, TOP_H - 2.0, on_list, Layout::Comfort);
+    }
+    p.clip(0.0, top - 5.0, p.w, bottom - top + 5.0);
+    if has_hero && top - scroll + hero_h >= top {
+        comfort_hero(ui, p, app, top - scroll, hero_h, !on_list);
+    }
+    if has_list {
+        let shown = (top, bottom);
+        let slots = layout.visible_slots(count, grid_y - scroll, shown);
+        cards(ui, p, app, layout, store.tab, grid_y - scroll, on_list, slots.clone());
+        prefetch_icons(ui, app, &lists, slots, layout.columns);
+    }
+    p.unclip();
+    scroll_bar(p, top, bottom - 8.0, scroll, max_scroll);
+    hints.push(("A", app.t(if store.update_all_focused() { T::StoreUpdateAll } else { T::StoreDetails })));
+    chrome::hints(p, app, &hints);
+}
+
+fn comfort_hero(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, height: f32, focused: bool) {
+    let pal = p.pal;
+    let cards = &app.store.rows[0].cards;
+    let index = app.store.cols[0];
+    let Some(card) = cards.get(index) else { return };
+    let width = p.w - MARGIN * 2.0;
+    let base = base_color(p, card);
+    p.rect(MARGIN, top, width, height, 19.0, mix(pal.surface, base, 0.28));
+    if focused {
+        p.outline(MARGIN, top, width, height, 19.0, 3.0, focus_color(p));
+        ui.card_rect = Some((MARGIN, top, width, height));
+    }
+    let size = 76.0;
+    tile(ui, p, app, card, &Tile { x: MARGIN + 16.0, y: top + (height - size) / 2.0, size }, false);
+    let x = MARGIN + 110.0;
+    let right = p.w - MARGIN - 22.0;
+    let position = format!("{} / {}", index + 1, cards.len());
+    let position_w = p.measure(&position, 17.0, Weight::Bold);
+    let text_w = right - x - position_w - 26.0;
+    p.text_mid(app.t(T::StoreFeatured), x, top + 25.0, 17.0, Weight::Bold, pal.accent);
+    let name = p.fit(card.name_for(app.lang_code()), text_w, 29.0, Weight::Display);
+    p.text_mid(&name, x, top + 54.0, 29.0, Weight::Display, pal.text);
+    if let Some(description) = card.description_for(app.lang_code()).and_then(|description| description.lines().next()) {
+        let line = p.fit(description, text_w, 19.0, Weight::Regular);
+        p.text_mid(&line, x, top + 82.0, 19.0, Weight::Regular, pal.dim);
+    }
+    if cards.len() > 1 {
+        p.text_right(&position, right, top + 76.0, 17.0, Weight::Bold, pal.dim);
+        icons::chevron(p, right - 6.0, top + 43.0, 14.0, true, if index + 1 < cards.len() { pal.text } else { pal.faint });
+        icons::chevron(p, right - 30.0, top + 43.0, 14.0, false, if index > 0 { pal.text } else { pal.faint });
+    }
 }
 
 fn prefetch_icons(ui: &mut Ui, app: &App, lists: &Range<usize>, slots: Range<usize>, columns: usize) {
@@ -457,7 +529,7 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool, layout: Layout) {
     let (lw, rw) = (icons::pill_width(p, &lg, 26.0), icons::pill_width(p, &rg, 26.0));
     let (left, right) = if many { (MARGIN + lw + 18.0, p.w - MARGIN - rw - 18.0) } else { (MARGIN, p.w - MARGIN) };
     if layout == Layout::Comfort {
-        comfort_tab(p, app, y, focused, (left, right), (&updates, badge_w));
+        comfort_tabs(p, app, y, (left, right), &updates);
         if many {
             let first = store.tab == lists.start;
             let last = store.tab + 1 == lists.end;
@@ -471,7 +543,7 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool, layout: Layout) {
     let widths = |p: &mut Painter, size: f32| -> Vec<f32> {
         names.iter().map(|(name, updates)| p.measure(name, size, Weight::Display) + if *updates { badge_w + 10.0 } else { 0.0 }).collect()
     };
-    let mut size = if layout == Layout::Comfort { 28.0 } else { 25.0 };
+    let mut size = 25.0;
     let mut ws = widths(p, size);
     while size > 19.0 && ws.iter().sum::<f32>() + gap * (ws.len() as f32 - 1.0) > right - left {
         size -= 1.0;
@@ -509,28 +581,30 @@ fn tabs(p: &mut Painter, app: &App, y: f32, focused: bool, layout: Layout) {
     }
 }
 
-/// In the comfortable layout, the name of the list shown, large, with where
-/// it is among the lists at the right, between the L and R that change it.
-fn comfort_tab(p: &mut Painter, app: &App, y: f32, focused: bool, (left, right): (f32, f32), (updates, badge_w): (&str, f32)) {
+fn comfort_tabs(p: &mut Painter, app: &App, y: f32, (left, right): (f32, f32), updates: &str) {
     let pal = p.pal;
-    let store = &app.store;
-    let lists = store.lists();
-    let cy = y + TAB_H / 2.0 - 2.0;
-    let row = &store.rows[store.tab];
-    let position = format!("{} / {}", store.tab - lists.start + 1, lists.len());
-    let position_w = p.measure(&position, 21.0, Weight::Regular);
-    p.text_right(&position, right, cy, 21.0, Weight::Regular, pal.dim);
-    let is_updates = row.kind == RowKind::Updates;
-    let name_w = right - position_w - 24.0 - left - if is_updates { badge_w + 10.0 } else { 0.0 };
-    let c = if focused { focus_color(p) } else { pal.text };
-    let name = p.fit(&list_title(app, row), name_w, 28.0, Weight::Display);
-    let tw = p.text_mid(&name, left, cy, 28.0, Weight::Display, c);
-    if is_updates {
-        let bx = left + tw + 10.0;
-        p.rect(bx, cy - 12.0, badge_w, 24.0, 12.0, pal.accent);
-        p.text_center(updates, bx + badge_w / 2.0, cy, 18.0, Weight::Bold, pal.on_accent);
+    let lists = app.store.lists();
+    let labels: Vec<_> = lists.clone().map(|index| {
+        let row = &app.store.rows[index];
+        let title = list_title(app, row);
+        if row.kind == RowKind::Updates { format!("{title} · {updates}") } else { title }
+    }).collect();
+    let widths: Vec<_> = labels.iter().map(|title| (p.measure(title, 17.0, Weight::Bold) + 26.0).min(right - left)).collect();
+    let gap = 6.0;
+    let selected = app.store.tab - lists.start;
+    let end = widths[..=selected].iter().sum::<f32>() + gap * selected as f32;
+    let mut x = left - (end - (right - left)).max(0.0);
+    p.clip(left, y, right - left, TAB_H);
+    for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
+        let on = index == selected;
+        if on {
+            p.rect(x, y + 1.0, width, 30.0, 15.0, pal.text);
+        }
+        let label = p.fit(label, width - 22.0, 17.0, Weight::Bold);
+        p.text_center(&label, x + width / 2.0, y + 16.0, 17.0, Weight::Bold, if on { pal.bg_bottom } else { pal.dim });
+        x += width + gap;
     }
-    p.rect(left, y + TAB_H - 2.0, tw, 4.0, 2.0, if focused { focus_color(p) } else { alpha(pal.text, 0.5) });
+    p.unclip();
 }
 
 /// The list shown as a grid of icons with a name and a line under each,
@@ -610,7 +684,7 @@ fn localized_title(app: &App, row: &crate::storefront::Row) -> String {
 /// The list shown in the comfortable layout: wide cards, `layout.columns`
 /// across, sliding in like the compact grid. Only rows within `shown` are drawn.
 #[allow(clippy::too_many_arguments)]
-fn cards(ui: &mut Ui, p: &mut Painter, app: &App, layout: Grid, r: usize, top: f32, focused: bool, pop: f32, slots: Range<usize>) {
+fn cards(ui: &mut Ui, p: &mut Painter, app: &App, layout: Grid, r: usize, top: f32, focused: bool, slots: Range<usize>) {
     let row = &app.store.rows[r];
     let updates = row.kind == RowKind::Updates;
     let (w, step) = layout.card_w(p);
@@ -622,18 +696,18 @@ fn cards(ui: &mut Ui, p: &mut Painter, app: &App, layout: Grid, r: usize, top: f
         let y = top + (slot / layout.columns) as f32 * layout.row;
         let on = focused && slot == col;
         match row.card(slot) {
-            Some(g) => comfort_card(ui, p, app, g, (x, y, w, CARD_H), on, pop, updates),
-            None => update_all_card(p, app, (x, y, w, CARD_H), on, pop),
+            Some(g) => comfort_card(ui, p, app, g, (x, y, w, CARD_H), on, updates),
+            None => update_all_card(p, app, (x, y, w, CARD_H), on),
         }
     }
 }
 
 /// A card's background, and its focus ring when focused.
-fn card_frame(p: &Painter, (x, y, w, h): Rect, on: bool, pop: f32) {
-    let pal = p.pal;
-    p.rect(x, y, w, h, CARD_RADIUS, if on { pal.surface_hi } else { alpha(pal.surface, 0.72) });
+fn card_frame(p: &Painter, (x, y, w, h): Rect, on: bool) {
     if on {
-        focus_ring(p, x, y, w, h, CARD_RADIUS, pop);
+        comfort_focus(p, x, y, w, h, CARD_RADIUS);
+    } else {
+        p.rect(x, y, w, h, CARD_RADIUS, alpha(p.pal.surface, 0.55));
     }
 }
 
@@ -642,10 +716,10 @@ fn card_frame(p: &Painter, (x, y, w, h): Rect, on: bool, pop: f32) {
 /// the Store is doing with it under it, and at the right its main action,
 /// which Start does.
 #[allow(clippy::too_many_arguments)]
-fn comfort_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, rect: Rect, on: bool, pop: f32, updates: bool) {
+fn comfort_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, rect: Rect, on: bool, updates: bool) {
     let pal = p.pal;
     let (x, y, w, h) = rect;
-    card_frame(p, rect, on, pop);
+    card_frame(p, rect, on);
     if on {
         ui.card_rect = Some(rect);
     }
@@ -660,9 +734,9 @@ fn comfort_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, rect: Rect
         text_end = action_pill(p, app, &offer, text_end, y + h / 2.0, on) - 18.0;
     }
     let text_w = (text_end - tx).max(40.0);
-    let name = p.fit(g.name_for(app.lang_code()), text_w, 28.0, Weight::Display);
-    p.text_mid(&name, tx, y + h / 2.0 - 16.0, 28.0, Weight::Display, pal.text);
-    card_facts(p, app, g, updates, tx, y + h / 2.0 + 20.0, text_w);
+    let name = p.fit(g.name_for(app.lang_code()), text_w, 23.0, Weight::Bold);
+    p.text_mid(&name, tx, y + h / 2.0 - 13.0, 23.0, Weight::Bold, pal.text);
+    card_facts(p, app, g, updates, tx, y + h / 2.0 + 13.0, text_w);
 }
 
 /// The line under a card's name: what the Store is doing with the gizlet,
@@ -671,7 +745,7 @@ fn comfort_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, rect: Rect
 #[allow(clippy::too_many_arguments)]
 fn card_facts(p: &mut Painter, app: &App, g: &Summary, updates: bool, x: f32, cy: f32, max_w: f32) {
     let pal = p.pal;
-    let size = 20.0;
+    let size = 18.0;
     let emphasis = if let Some((_, status)) = app.store.job_for(&g.repo) {
         Some(status.label(app.lang()))
     } else if updates {
@@ -683,6 +757,11 @@ fn card_facts(p: &mut Painter, app: &App, g: &Summary, updates: bool, x: f32, cy
     if let Some(line) = emphasis {
         let line = p.fit(&line, max_w, size, Weight::Bold);
         p.text_mid(&line, x, cy, size, Weight::Bold, pal.accent);
+        return;
+    }
+    if let Some(line) = g.description_for(app.lang_code()).and_then(|description| description.lines().find(|line| !line.trim().is_empty())) {
+        let line = p.fit(line.trim(), max_w, size, Weight::Regular);
+        p.text_mid(&line, x, cy, size, Weight::Regular, pal.dim);
         return;
     }
     let end = x + max_w;
@@ -711,33 +790,34 @@ fn card_facts(p: &mut Painter, app: &App, g: &Summary, updates: bool, x: f32, cy
 /// Returns the left edge of what it drew.
 fn action_pill(p: &mut Painter, app: &App, offer: &Offer, right: f32, cy: f32, on: bool) -> f32 {
     let pal = p.pal;
-    let (size, h) = (21.0, 44.0);
+    let (size, h) = (19.0, 40.0);
     let label = match offer {
         Offer::CancelDownload(_) => app.t(T::Cancel),
         other => app.t(offer_verb(other)),
     };
     let (bg, fg) = match offer {
+        Offer::Open | Offer::Manage if on => (pal.accent, pal.on_accent),
         Offer::Install | Offer::Update(_) => (pal.accent, pal.on_accent),
         Offer::CancelDownload(_) | Offer::Uninstall => (alpha(pal.danger, 0.16), pal.danger),
         Offer::Open | Offer::Manage => (alpha(pal.accent, 0.16), pal.accent),
     };
-    let w = (p.measure(label, size, Weight::Bold) + 40.0).max(124.0);
+    let glyph = "START";
+    let glyph_w = if on { icons::pill_width(p, glyph, 20.0) + 8.0 } else { 0.0 };
+    let w = (p.measure(label, size, Weight::Bold) + 28.0 + glyph_w).max(105.0);
     let x = right - w;
     p.rect(x, cy - h / 2.0, w, h, h / 2.0, bg);
-    p.text_center(label, x + w / 2.0, cy, size, Weight::Bold, fg);
-    let glyph = "START";
-    let gw = icons::pill_width(p, glyph, 26.0);
-    let gx = x - 12.0 - gw;
-    let hole = if on { pal.surface_hi } else { pal.surface };
-    icons::pill_glyph(p, glyph, gx + gw / 2.0, cy, 26.0, alpha(pal.dim, if on { 0.9 } else { 0.35 }), hole);
-    gx
+    if on {
+        icons::pill_glyph(p, glyph, x + 12.0 + (glyph_w - 8.0) / 2.0, cy, 20.0, fg, bg);
+    }
+    p.text_center(label, x + (w + glyph_w) / 2.0, cy, size, Weight::Bold, fg);
+    x
 }
 
 /// "Update all" in the comfortable layout: a row with the number of updates.
-fn update_all_card(p: &mut Painter, app: &App, rect: Rect, on: bool, pop: f32) {
+fn update_all_card(p: &mut Painter, app: &App, rect: Rect, on: bool) {
     let pal = p.pal;
     let (x, y, w, h) = rect;
-    card_frame(p, rect, on, pop);
+    card_frame(p, rect, on);
     let pad = (h - CARD_ICON) / 2.0;
     let shape = Tile { x: x + pad, y: y + pad, size: CARD_ICON };
     shape.background(p, pal.accent);
@@ -745,10 +825,10 @@ fn update_all_card(p: &mut Painter, app: &App, rect: Rect, on: bool, pop: f32) {
     let tx = shape.x + CARD_ICON + 20.0;
     let text_w = x + w - 20.0 - tx;
     let name = p.fit(app.t(T::StoreUpdateAll), text_w, 28.0, Weight::Display);
-    p.text_mid(&name, tx, y + h / 2.0 - 16.0, 28.0, Weight::Display, pal.text);
+    p.text_mid(&name, tx, y + h / 2.0 - 13.0, 23.0, Weight::Bold, pal.text);
     let count = app.store.updates.iter().filter(|u| u.has_update()).count().to_string();
     let line = p.fit(&T::StoreUpdatesAvailable.fmt(app.lang(), &[&count]), text_w, 20.0, Weight::Bold);
-    p.text_mid(&line, tx, y + h / 2.0 + 20.0, 20.0, Weight::Bold, pal.accent);
+    p.text_mid(&line, tx, y + h / 2.0 + 13.0, 18.0, Weight::Bold, pal.accent);
 }
 
 /// A thin bar at the right edge, while the page is longer than the screen,
@@ -1236,10 +1316,7 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 let slot = offset - first;
                 let x = left + (slot % layout.columns) as f32 * step;
                 let y = TOP_H + 14.0 + (slot / layout.columns) as f32 * layout.row;
-                comfort_card(ui, p, app, g, (x, y, w, CARD_H), offset == search.focus, pop, false);
-            }
-            if let Some(offer) = results.get(search.focus).and_then(|g| app.card_offer(g)) {
-                hints.push(("START", app.t(offer_verb(&offer))));
+                comfort_card(ui, p, app, g, (x, y, w, CARD_H), offset == search.focus, false);
             }
         }
     }

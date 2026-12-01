@@ -125,6 +125,13 @@ strings! {
     LayoutLabel => "界面布局", "Layout";
     LayoutCompact => "紧凑", "Compact";
     LayoutComfort => "舒适", "Comfort";
+    LayoutComfortBody => "舒适布局使用较大的文字、可滚动的应用列表和全宽设置。", "Comfort uses larger type, a scrolling app grid and full-width settings.";
+    HomeTest => "测试", "Test";
+    SettingsConnection => "连接", "Connection";
+    SettingsDevice => "设备", "Device";
+    SettingsGeneral => "通用", "General";
+    SettingsFamily => "家庭", "Family";
+    StoreFeatured => "精选推荐", "Featured";
     StoreMirrorInvalid => "请输入域名，例如 mirror.example.com", "Enter a domain like mirror.example.com";
     StoreMirrorReset => "恢复自动选择", "Restore automatic selection";
     StoreMirrorBusy => "请先等待或取消 Store 任务", "Finish or cancel Store tasks first";
