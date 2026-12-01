@@ -31,8 +31,6 @@ strings! {
 
     Apps => "应用", "Apps";
     Games => "游戏", "Games";
-    Learning => "学习", "Learning";
-    NoLearning => "还没有安装学习应用", "No learning apps installed";
     NoGames => "还没有安装游戏", "No games installed";
     CategoryEmptyBody => "前往商店浏览这个分类。", "Browse this category in the Store.";
     Favorites => "收藏", "Favorites";

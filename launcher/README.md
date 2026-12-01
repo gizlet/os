@@ -6,8 +6,8 @@ Pages are laid out in logical units: the screen is 720 units tall and at least 9
 
 | Page | What it does |
 | --- | --- |
-| Home | Starred apps and services, with Games, Apps, Learning, Services, Store, Button Test, Settings and Power icons below |
-| Games, Apps, Learning | Each grid shows installed programs in its category. Press A to launch the selected program. |
+| Home | Starred apps and services, with Games, Apps, Services, Store, Button Test, Settings and Power icons below |
+| Games, Apps | Each grid shows installed programs in its category. Press A to launch the selected program. |
 | Services | A grid of installed `.gzl` background services. Press A to see the selected service's status, running and start-at-boot controls. |
 | Store | Featured cards and lists from gizlet.io, updates, search (Y), lookup by GitHub repository or Short ID (X), and each gizlet's page |
 | Settings | Network, Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, printers, system information and updates, and profiles with optional parental controls |
@@ -66,7 +66,7 @@ The controls belong to the device, in `/data/device/settings/parental.ini`: the 
 
 Developers write `gizlet.toml` at the repository root. The store reads that file at the release tag, and the build generates `manifest.json` for each `.gzl`. The device reads the manifest from the package root, where `CHECKSUMS` lists the SHA-256 of every other file. The store also reads the manifest when it checks the package. [Gizlet format](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md) · [Package reader](src/apps.rs)
 
-The Launcher saves each Store app's category on the device. Opening the Store refreshes categories for previously installed apps during the update check. A sideloaded app can declare `category` in `manifest.json` as `game`, `app`, or `learning`. Packages without a known category appear under Apps.
+The Launcher saves each Store app's category on the device. Opening the Store refreshes categories for previously installed apps during the update check. A sideloaded app can declare `category` in `manifest.json` as `game` or `app`. Learning apps, including older installations with `category = "learning"`, appear under Apps even offline.
 
 ```json
 {

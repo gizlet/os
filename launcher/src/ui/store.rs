@@ -190,7 +190,6 @@ fn kind_label(app: &App, g: &Summary) -> &'static str {
     match (g.is_service(), g.category.as_deref()) {
         (true, _) => app.t(T::StoreService),
         (false, Some("game")) => app.t(T::StoreGame),
-        (false, Some("learning")) => app.t(T::Learning),
         _ => app.t(T::StoreApp),
     }
 }

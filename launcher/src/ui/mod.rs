@@ -396,7 +396,7 @@ impl Ui {
         match app.page() {
             Page::Home => home::draw(self, p, app, dt),
             Page::Kids => home::kids(self, p, app, dt),
-            Page::Games | Page::Apps | Page::Learning | Page::Services => home::grid(self, p, app, dt),
+            Page::Games | Page::Apps | Page::Services => home::grid(self, p, app, dt),
             Page::ServiceDetails | Page::ProfileDetails => settings::details(self, p, app, dt),
             Page::Settings => settings::draw(self, p, app, dt),
             Page::ButtonTest => test::draw(p, app, pad),

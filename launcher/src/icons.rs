@@ -48,16 +48,6 @@ pub fn grid(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     }
 }
 
-pub fn book(p: &Painter, cx: f32, cy: f32, size: f32, color: Color, _hole: Color) {
-    for side in [-1.0, 1.0] {
-        let edge = cx + side * size * 0.45;
-        p.line(cx, cy - size * 0.24, edge, cy - size * 0.35, 3.0, color);
-        p.line(edge, cy - size * 0.35, edge, cy + size * 0.24, 3.0, color);
-        p.line(edge, cy + size * 0.24, cx, cy + size * 0.35, 3.0, color);
-    }
-    p.line(cx, cy - size * 0.24, cx, cy + size * 0.35, 3.0, color);
-}
-
 pub fn bag(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
     let w = s * 0.78;
     let h = s * 0.6;

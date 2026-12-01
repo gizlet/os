@@ -99,7 +99,6 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         match b {
             HomeButton::Games => icons::gamepad(p, cx, cy, s, pal.accent, hole),
             HomeButton::Apps => icons::grid(p, cx, cy, s * 0.9, pal.accent),
-            HomeButton::Learning => icons::book(p, cx, cy, s, pal.accent, hole),
             HomeButton::Services => icons::chip(p, cx, cy, s * 0.9, pal.dim, hole),
             HomeButton::Store => icons::bag(p, cx, cy, s, pal.warm, hole),
             HomeButton::ButtonTest => icons::gamepad(p, cx, cy, s * 1.05, pal.success, hole),
@@ -174,7 +173,6 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
         match button {
             HomeButton::Games => icons::gamepad(p, center, cy, size, pal.accent, fill),
             HomeButton::Apps => icons::grid(p, center, cy, size, pal.accent),
-            HomeButton::Learning => icons::book(p, center, cy, size, pal.accent, fill),
             HomeButton::Services => icons::chip(p, center, cy, size, pal.dim, fill),
             HomeButton::Store => icons::bag(p, center, cy, size, pal.warm, fill),
             HomeButton::ButtonTest => icons::gamepad(p, center, cy, size, pal.success, fill),
@@ -286,7 +284,6 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.pal;
     let title = match app.page() {
         Page::Games => T::Games,
-        Page::Learning => T::Learning,
         Page::Services => T::Services,
         _ => T::Apps,
     };
@@ -308,7 +305,6 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 }
             }
             (true, _) => empty_card(p, app, T::NoServices, T::NoServicesBody, icons::chip),
-            _ if app.page() == Page::Learning => empty_card(p, app, T::NoLearning, T::CategoryEmptyBody, icons::book),
             _ if app.page() == Page::Games => empty_card(p, app, T::NoGames, T::CategoryEmptyBody, icons::gamepad),
             _ => empty_card(p, app, T::EmptyTitle, T::EmptyBody, icons::gamepad),
         }
