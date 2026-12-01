@@ -371,7 +371,8 @@ function Update-Card([string]$raw, $disk) {
     }
     $release = if ($env:GIZLET_RELEASE) { $env:GIZLET_RELEASE } else { 'https://github.com/gizlet/os/releases/latest/download' }
     $managedImage = $env:GIZLET_IMAGE_URL
-    $large = 256GB
+    # 256 GB as flash.sh counts it, not 256GB (GiB).
+    $large = 256000000000
 
     # --- language
     $lang = $env:GIZLET_LANG

@@ -46,13 +46,18 @@ main() {
         command -v jq >/dev/null || { printf '%s\n' 'Install jq to read the release metadata.' >&2; exit 1; }
         tag=$(curl -fsS --proto '=https' https://gizlet.io/api/v1/os/releases/latest | jq -er '.tag | select(type == "string")') ||
             { printf '%s\n' 'Cannot load the latest Gizlet OS release. / 无法加载最新的 Gizlet OS 版本。' >&2; exit 1; }
-        [[ "$tag" =~ ^v(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}$ ]] ||
+        [[ "${tag}" =~ ^v(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}$ ]] ||
             { printf '%s\n' 'Invalid Gizlet OS release tag.' >&2; exit 1; }
-        entry=$(curl -fsS --proto '=https' "https://gizlet.io/assets/releases/$tag/flash.sh") ||
+        entry=$(curl -fsS --proto '=https' "https://gizlet.io/assets/releases/${tag}/flash.sh") ||
             { printf '%s\n' 'Cannot load the Gizlet OS flash script.' >&2; exit 1; }
         if [ -n "${lang}" ]; then entry_args+=(--lang "${lang}"); fi
         bash -s -- "${entry_args[@]}" -- ${original_args[@]+"${original_args[@]}"} <<< "${entry}"
         return
+    fi
+    # The release flash script always passes the release image, which would
+    # replace the local one.
+    if [ -n "${image}" ] && [ -n "${GIZLET_IMAGE_URL:-}" ]; then
+        die "$(m "--image cannot be used through the release flash script; run this board's flash.sh directly" "--image 不能经由发布版写卡脚本使用，请直接运行这个设备的 flash.sh")"
     fi
     [ -r /dev/tty ] || { printf '%s\n' 'error: run this from a terminal / 请在终端里运行' >&2; exit 1; }
 
@@ -63,11 +68,15 @@ main() {
         *) die "$(m "unsupported system $(uname -s); on Windows use flash.ps1" "不支持 $(uname -s)；Windows 请用 flash.ps1")" ;;
     esac
     find_disks
-    [ -z "${dry_run}" ] || exit 0
+    if [ -n "${dry_run}" ]; then
+        # A disk given with --disk is checked as a real run would check it.
+        [ -z "${disk}" ] || choose_disk
+        exit 0
+    fi
     choose_disk
     choose_mode
     work=$(mktemp -d)
-    trap 'rm -rf "${work}"' EXIT
+    trap cleanup EXIT
     if [ "${mode}" = update ]; then confirm_update; else confirm_erase; fi
     get_image
     write_card
@@ -78,10 +87,20 @@ m() { if [ "${lang}" = zh ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
 say() { printf '%s\n' "$*" >&2; }
 die() {
     say "$(m error 错误): $*"
-    # An update stopped after it saved the boot partition's own files: they
-    # stay outside the work directory, which is removed on exit.
-    [ -z "${boot_backup:-}" ] || say "$(m "The boot partition's own files (authorized_keys, setup.ini) are kept in ${boot_backup}; copy them back after writing the card again." "启动分区上原有的文件（authorized_keys、setup.ini）保存在 ${boot_backup}，重新写卡后请自行复制回去。")"
     exit 1
+}
+# cleanup: the EXIT trap, run also on Ctrl-C or a closed terminal. It removes
+# the work directory, but first unmounts the boot partition, which Linux mounts
+# inside it: rm -rf would delete the card's own files. An update stopped after
+# it saved the boot partition's own files says where they are: they stay
+# outside the work directory.
+cleanup() {
+    if [ -z "${boot_mounted:-}" ] || as_root umount "${boot_dir}" 2>/dev/null || as_root umount -l "${boot_dir}" 2>/dev/null; then
+        rm -rf "${work}"
+    else
+        say "$(m "Warning: the boot partition is still mounted at ${boot_dir}; unmount it, then remove ${work}" "警告：启动分区仍挂载在 ${boot_dir}，请先卸载它，再删除 ${work}")"
+    fi
+    [ -z "${boot_backup:-}" ] || say "$(m "The boot partition's own files (authorized_keys, setup.ini) are kept in ${boot_backup}; copy them back after writing the card again." "启动分区上原有的文件（authorized_keys、setup.ini）保存在 ${boot_backup}，重新写卡后请自行复制回去。")"
 }
 # Questions read the terminal, since stdin is this script when piped from curl.
 ask() {
@@ -161,7 +180,8 @@ system_disk() {
         diskutil info / | sed -n 's/.*APFS Physical Store:[[:space:]]*\(disk[0-9]*\).*/\/dev\/\1/p'
     else
         source=$(findmnt -nvo SOURCE /)
-        lsblk -npso NAME,TYPE "${source}" 2>/dev/null | awk '$2 == "disk" {print $1}' | head -n 1
+        # -l: a tree would put └─ before the disk's name.
+        lsblk -lnpso NAME,TYPE "${source}" 2>/dev/null | awk '$2 == "disk" {print $1}' | head -n 1
     fi
 }
 
@@ -187,10 +207,15 @@ find_disks() {
             [ "${type}" = disk ] || continue
             [ "${dev}" = "${sys}" ] && continue
             case "${dev}" in /dev/mmcblk*) ;; *) [ "${rm}" = 1 ] || [ "${tran:-}" = usb ] || continue ;; esac
+            # An eMMC's hardware boot areas, and empty slots of card readers,
+            # which would sort first and be the default.
+            case "${dev}" in /dev/mmcblk*boot* | /dev/mmcblk*rpmb) continue ;; esac
+            dev_bytes=$(disk_bytes "${dev}")
+            [ "${dev_bytes:-0}" -gt 0 ] || continue
             model=$(lsblk -dno MODEL "${dev}" | xargs || true)
             volumes=$(lsblk -lno LABEL "${dev}" | xargs | tr ' ' ',' || true)
             disks+=("${dev}")
-            sizes+=("$(disk_bytes "${dev}")")
+            sizes+=("${dev_bytes}")
             labels+=("${size}  ${model}  [${volumes}]")
         done < <(lsblk -dpno NAME,TYPE,RM,SIZE,TRAN)
     fi
@@ -229,6 +254,8 @@ choose_disk() {
         choice=$(ask "$(m 'Which disk is the R36S card? Number [1]: ' '哪个是 R36S 的卡？输入编号 [1]：')")
         [ -n "${choice}" ] || choice=1
         case "${choice}" in *[!0-9]*) die "$(m 'answer with the number' '请输入编号')" ;; esac
+        # Decimal: $(( )) would read 010 as octal 8, and 08 not at all.
+        choice=$((10#${choice}))
         [ "${choice}" -ge 1 ] && [ "${choice}" -le ${#disks[@]} ] || die "$(m 'no such disk' '没有这个磁盘')"
         i=$((choice - 1))
         disk=${disks[$i]} label=${labels[$i]} bytes=${sizes[$i]}
@@ -355,9 +382,10 @@ write_card() {
         sudo -v || die "$(m 'no administrator rights (wrong password?); nothing was written' '没有获得管理员权限（密码错误？），没有写入任何内容')"
     fi
     if [ "${os}" = linux ]; then
-        lsblk -lnpo NAME,MOUNTPOINT "${disk}" | while read -r part mountpoint; do
-            [ -z "${mountpoint}" ] || ${sudo} umount "${part}"
-        done
+        # Unmounting needs root even when writing the disk does not.
+        while read -r part mountpoint; do
+            [ -z "${mountpoint}" ] || as_root umount "${part}" || die "$(m "cannot unmount ${part}; close any window or program using the card" "无法卸载 ${part}，请关闭正在使用这张卡的窗口或程序")"
+        done < <(lsblk -lnpo NAME,MOUNTPOINT "${disk}")
     fi
     # And while the password was asked for.
     check_same_disk
@@ -467,8 +495,9 @@ update_card() {
     start=$(u32 "${work}/image-mbr" 486)
     [ "${start}" -gt 2048 ] && [ $((start % 2048)) = 0 ] || die "$(m 'unexpected partition table in the image' '镜像的分区表不符合预期')"
     dd if="${raw}" of="${work}/image-super" bs=512 skip=$((start + 2)) count=2 2>/dev/null
-    ${sudo} dd if="${target}" of="${work}/card-mbr" bs=512 count=1 2>/dev/null
-    ${sudo} dd if="${target}" of="${work}/card-super" bs=512 skip=$((start + 2)) count=2 2>/dev/null
+    # The user's shell creates these, so they can read them under any umask.
+    ${sudo} dd if="${target}" bs=512 count=1 2>/dev/null > "${work}/card-mbr"
+    ${sudo} dd if="${target}" bs=512 skip=$((start + 2)) count=2 2>/dev/null > "${work}/card-super"
     updated_mbr "${work}/image-mbr" "${work}/card-mbr" "${work}/image-super" "${work}/card-super" "${work}/mbr" ||
         die "$(m "${disk} does not hold Gizlet OS laid out as this image, so it cannot be updated; nothing was written. Run this again and choose to erase it." "${disk} 上的 Gizlet OS 与这个镜像的分区布局不一致，无法只更新系统；没有写入任何内容。请重新运行并选择清空整张卡。")"
     save_boot_files
@@ -547,24 +576,29 @@ mount_boot() {
         as_root blockdev --flushbufs "${part}" 2>/dev/null || true
         boot_dir=${work}/boot
         mkdir -p "${boot_dir}"
-        as_root mount -t vfat -o "$1" "${part}" "${boot_dir}" 2>/dev/null || return 1
+        # Owned by the user, who reads the files: root's mount would take
+        # sudo's umask, which may hide them from the user.
+        as_root mount -t vfat -o "$1,uid=$(id -u),gid=$(id -g),umask=077" "${part}" "${boot_dir}" 2>/dev/null || return 1
+        boot_mounted=1
     fi
 }
 unmount_boot() {
     if [ "${os}" = mac ]; then diskutil unmount "${part}" >/dev/null
-    else as_root umount "${boot_dir}"
+    else as_root umount "${boot_dir}" || return 1; boot_mounted=''
     fi
 }
 
 # save_boot_files: copies the boot partition's own files to ${keep}, a
 # directory of its own outside ${work}, which is removed on exit: if a write
-# fails after the boot partition is overwritten, they stay there, and die and
-# restore_boot_files say where. ${boot_backup} names it once the copy is whole.
+# fails after the boot partition is overwritten, they stay there, and cleanup
+# and restore_boot_files say where. ${boot_backup} names it once the copy is
+# whole.
 save_boot_files() {
     kept='' boot_backup=''
     keep=$(mktemp -d "${TMPDIR:-/tmp}/gizlet-boot-files.XXXXXX") || die "$(m 'cannot create a temporary directory; nothing was written' '无法创建临时目录，没有写入任何内容')"
     # The update rewrites the boot partition, so its files must be kept first.
-    mount_boot ro || abort_save "$(m "cannot read the boot partition ${part} to keep its authorized_keys and setup.ini; nothing was written" "无法读取启动分区 ${part}，不能保留上面的 authorized_keys 和 setup.ini；没有写入任何内容")"
+    # A partition that cannot be listed would look as if it had none of them.
+    { mount_boot ro && [ -r "${boot_dir}" ] && [ -x "${boot_dir}" ]; } || abort_save "$(m "cannot read the boot partition ${part} to keep its authorized_keys and setup.ini; nothing was written" "无法读取启动分区 ${part}，不能保留上面的 authorized_keys 和 setup.ini；没有写入任何内容")"
     for file in ${BOOT_FILES}; do
         if [ -f "${boot_dir}/${file}" ]; then
             cp "${boot_dir}/${file}" "${keep}/${file}" || abort_save "$(m "cannot read ${file} on the boot partition; nothing was written" "无法读取启动分区上的 ${file}，没有写入任何内容")"
@@ -579,7 +613,7 @@ abort_save() { rm -rf "${keep}"; die "$@"; }
 
 restore_boot_files() {
     [ -n "${kept}" ] || return 0
-    # From here on, ${keep} is named by the message below, not by die's.
+    # From here on, ${keep} is named by the message below, not by cleanup's.
     boot_backup=''
     # macOS's cp -X leaves out extended attributes, which FAT would keep as ._ files.
     if mount_boot rw; then
@@ -805,5 +839,6 @@ crc_table() {
 crc32c() { local b; for b in "$@"; do c=$(( crc_t[(c ^ b) & 255] ^ c >> 8 )); done; }
 
 
-# GIZLET_FLASH_LIB=1 only defines the functions, for flash_test.sh to source.
-[ -n "${GIZLET_FLASH_LIB:-}" ] || main "$@"
+# Sourced (flash_test.sh), the script only defines its functions: return
+# succeeds only in a sourced script.
+(return 0 2>/dev/null) || main "$@"

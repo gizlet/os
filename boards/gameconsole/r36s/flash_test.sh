@@ -24,7 +24,7 @@ case "$1 ${2#/dev/}" in
 esac
 STUB
 chmod +x "${stub}/diskutil"
-GIZLET_FLASH_LIB=1 source "${script}"
+source "${script}"
 os=mac
 export PATH="${stub}:${PATH}"
 
@@ -39,6 +39,9 @@ fi
 echo "ok: a failing diskutil fails disk_identity"
 
 unset GIZLET_IMAGE_URL GIZLET_CHECKSUM_URL GIZLET_RELEASE
+# Neither flow may ask anything once the options answer it. A prompt is noted,
+# not failed: ask runs inside $( ), where exit would end only that.
+ask() { printf '%s\n' "$1" >> "${stub}/prompts"; }
 choose_language() { :; }
 find_disks() { :; }
 choose_disk() { :; }
@@ -56,5 +59,6 @@ for mode in update erase; do
     actual=$(GIZLET_IMAGE_URL="$release_image" main "--${mode}")
     expected=$(printf '%s\n' "$mode" "$release_image" write)
     [ "$actual" = "$expected" ] || { echo "FAIL: unexpected online ${mode} flow: ${actual}"; exit 1; }
+    [ ! -s "${stub}/prompts" ] || { echo "FAIL: unexpected prompt in ${mode}: $(cat "${stub}/prompts")"; exit 1; }
     echo "ok: local and online ${mode} reach the writer"
 done
