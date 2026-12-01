@@ -1078,6 +1078,32 @@ def check_printing(private, kernel, root):
         job_until(console, job, lambda r: r["state"] == "completed", "printed after its answer was lost")
         copies = [j for j in everywhere.jobs.values() if j["user"].startswith(f"gizlet-{job}-")]
         assert len(copies) == 1, copies
+        # Canceled while the printer has the whole job but has not answered yet:
+        # the worker finds the job on the printer and cancels it there.
+        everywhere.print_seconds = 300
+        everywhere.answer_delay = 15
+        _, report = guest_json(console, "gizlet print test-page --json")
+        job = report["id"]
+        received = len(everywhere.jobs)
+        job_until(console, job, lambda r: r["uncertain"] and len(everywhere.jobs) > received, "reached the printer")
+        remote = max(everywhere.jobs)
+        console.enter(f"gizlet print cancel {job}")
+        console.expect(f"\r\ncanceled print job {job}\r\n".encode(), 60)
+        console.expect(PROMPT)
+        assert remote in everywhere.canceled, everywhere.canceled
+        # The worker stops after the printer took a job but before it answered:
+        # the next worker finds the job there and does not send it again.
+        everywhere.print_seconds = 1
+        _, report = guest_json(console, "gizlet print test-page --json")
+        job = report["id"]
+        received = len(everywhere.jobs)
+        job_until(console, job, lambda r: r["uncertain"] and len(everywhere.jobs) > received, "reached the printer")
+        console.command("pkill -9 -f 'cli print worker'")
+        everywhere.answer_delay = 0
+        guest_json(console, "gizlet print test-page --wait --json")
+        job_until(console, job, lambda r: r["state"] == "completed", "printed after its worker stopped")
+        copies = [j for j in everywhere.jobs.values() if j["user"].startswith(f"gizlet-{job}-")]
+        assert len(copies) == 1, copies
         # An IPP/1.1 printer is added and printed to in IPP/1.1.
         old = ipp_printer.Printer(free_port(), "Old", "image/urf", ipp1=True).start()
         console.enter(f"gizlet print add ipp://10.0.2.2:{old.port}/ipp/print")

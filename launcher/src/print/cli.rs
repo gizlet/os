@@ -213,16 +213,22 @@ pub fn main(args: &[String]) -> Result<(), String> {
         }
         ["cancel", id] => {
             let id = job_id(id)?;
-            let job = spool.cancel(id)?;
+            let mut job = spool.cancel(id)?;
             if !job.state.finished() {
                 // The worker stops it within a moment.
-                let job = super::wait(prefix, id, Duration::from_secs(15))?;
+                job = super::wait(prefix, id, Duration::from_secs(15))?;
                 if !job.state.finished() {
                     return Err(format!("the printer has not confirmed canceling print job {id} yet; it is asked again until it does"));
                 }
             }
-            println!("canceled print job {id}");
-            Ok(())
+            match job.state {
+                super::spool::JobState::Canceled => {
+                    println!("canceled print job {id}");
+                    Ok(())
+                }
+                // The printer had finished it before it could be stopped.
+                state => Err(format!("print job {id} ended as {} before it could be canceled", state.word())),
+            }
         }
         _ => Err(format!("wrong arguments for print\nusage:\n{USAGE}")),
     }

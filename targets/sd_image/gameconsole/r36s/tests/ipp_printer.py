@@ -84,6 +84,8 @@ class Printer:
         self.ipp1 = ipp1
         # Print-Job requests to accept without answering, as when Wi-Fi drops the answer.
         self.drop_answers = 0
+        # Seconds to keep the answer to a Print-Job after accepting the job.
+        self.answer_delay = 0
         self.reasons = []
         self.jobs = {}
         self.canceled = []
@@ -199,6 +201,7 @@ class Printer:
                 if self.drop_answers > 0:
                     self.drop_answers -= 1
                     return None
+            time.sleep(self.answer_delay)
             return encode(OK, request_id, [operation_group, (0x02, self.job_attributes(job_id))])
         if operation == 0x000A:
             with self.lock:
@@ -208,6 +211,9 @@ class Printer:
         job_id = attributes.get("job-id", [0])[0]
         if job_id not in self.jobs:
             return encode(NOT_FOUND, request_id, [operation_group])
+        # Like many printers, it keeps a job to the user who sent it.
+        if attributes.get("requesting-user-name", [""])[0] != self.jobs[job_id]["user"]:
+            return encode(0x0401, request_id, [operation_group])
         if operation == 0x0009:
             return encode(OK, request_id, [operation_group, (0x02, self.job_attributes(job_id))])
         if operation == 0x0008:
