@@ -10,7 +10,7 @@ Pages are laid out in logical units: the screen is 720 units tall and at least 9
 | Games, Apps, Learning | Each grid shows installed programs in its category. Press A to launch the selected program. |
 | Services | A grid of installed `.gzl` background services. Press A to see the selected service's status, running and start-at-boot controls. |
 | Store | Featured cards and lists from gizlet.io, updates, search (Y), lookup by GitHub repository or Short ID (X), and each gizlet's page |
-| Settings | Network, Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, printers, system information and updates, parental controls, and profiles |
+| Settings | Network, Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, printers, system information and updates, and profiles with optional parental controls |
 | Button test | A handheld drawn from primitives that lights up with every button, stick and trigger; hold Back to leave |
 
 Use the direction buttons to move through either grid and L/R to change pages. Press X to star or unstar the selected package. The Launcher remembers these choices across restarts, in the current profile. A starred service opens its controls from Home.
@@ -51,14 +51,14 @@ Open **Settings → Profiles** to create, rename, switch and delete profiles, wi
 
 A child profile runs in kids mode, so a child can play on their own while a parent chooses which apps run. [Parental controls](src/parental.rs)
 
-1. Open **Settings → Parental Controls** and set a parent PIN of 4 to 8 digits, typed twice.
-2. Enter the PIN to unlock the page. It locks again when Settings closes. Turn on an existing profile under **Child Profiles**, or choose **New Child Profile**.
-3. Under **Apps NAME may open**, turn on each installed app the child may use. A new child profile, and every app installed later, starts turned off until a parent allows it.
-4. Choose **Start Kids Mode for NAME**, which switches to that profile and restarts the handheld.
+1. Open **Settings → Profiles** and choose a profile, including the current one. To create one first, choose **New Profile**.
+2. Turn on **Parental Controls**. The first time, choose a device-wide parent PIN of 4 to 8 digits and confirm it. For subsequent profiles, enter the existing PIN.
+3. Under **Allowed Apps**, turn on the apps this profile may use and choose **Done**. Each profile starts with an empty list. Apps installed later also need permission.
+4. The current profile uses kids mode as soon as controls are enabled. Another profile uses it when selected. To change the list later, open the profile, choose **Manage Allowed Apps** and enter the PIN. Leaving the editor locks it.
 
-Kids mode has its own page: a greeting, the allowed apps in one row, and four large buttons. **Brightness** and **Volume** show their level around the button. Press A, then Left and Right to change it, and A again when done. The volume keys work as usual. **Power** offers Sleep, Restart and Power Off but not Quit the Launcher, which would open the recovery shell. **Parent** asks for the PIN. It then lets a parent leave kids mode for a profile outside it, which restarts the handheld, or change the apps this child may open. Kids mode has no Store, Services, Button Test or other Settings, so only a parent installs and updates apps and services, and only a parent can reach the full Settings.
+Kids mode uses a green palette across the Launcher, a greeting and a shelf of allowed apps. **Brightness** and **Volume** show their level around the button. Press A, then Left and Right to change it, and A again when done. **Power** offers Sleep, Restart and Power Off. **Profiles** opens the profile list. Selecting any other profile, including another child profile, asks for the parent PIN before stopping services or changing the next boot. Cancelling or entering an incorrect PIN keeps the current profile active.
 
-Every launch checks the parent's choice: the Launcher, and `gizlet run` and `gizlet start`, which `start.sh` and ssh use, refuse an app or a service's settings program the current child profile may not open. Kids mode belongs to the profile, so the handheld returns to it when an app exits or fails, after sleep, and at every boot until a parent switches profiles. After five wrong PINs in a row, each further try waits 30 seconds, doubling up to ten minutes; restarting the Launcher resets the count.
+The Launcher, `gizlet run`, `gizlet start` and service settings check the current profile's allowed apps. The handheld returns to kids mode after an app exits, after sleep and at every boot until a parent switches profiles or turns off controls. After five wrong PINs, the next attempt waits 30 seconds. Further failures double the wait up to ten minutes. The Launcher and CLI share this retry limit across restarts.
 
 The controls belong to the device, in `/data/device/settings/parental.ini`: the PIN as a salted SHA-256, never the PIN itself, and each child profile with its allowed app IDs. They apply only while a PIN is set. A parent who forgets the PIN can delete that file over ssh or from the recovery shell, which removes the PIN and every child profile's limits. The profiles and their data stay.
 
@@ -138,7 +138,7 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet profile current` | Shows the current profile's ID and name |
 | `gizlet profile create NAME` | Creates an empty profile |
 | `gizlet profile rename PROFILE NAME` | Renames a profile, given by its ID or name |
-| `gizlet profile switch PROFILE` | Stops the current profile's services, then restarts into PROFILE |
+| `gizlet profile switch PROFILE [--pin-stdin]` | Stops the current profile's services, then restarts into PROFILE. To leave a controlled profile at the command line, supply the parent PIN from a pipe using `--pin-stdin`. |
 | `gizlet profile delete PROFILE --yes` | Deletes a profile other than the current one, with all its data; without `--yes` it says what would be deleted |
 | `gizlet system reload-runtime FILE.sqfs` | Activates a local runtime 1 image for new launches on Gizlet OS as root |
 | `gizlet print ...` | Adds printers, prints PDFs and follows or cancels jobs. See [Printing](#printing) |

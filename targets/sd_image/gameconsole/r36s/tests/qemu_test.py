@@ -1207,6 +1207,13 @@ def check_profiles(disk, kernel, root):
                               "test -e /run/gizlet/profile/launcher/settings.ini || echo no-settings",
                      b"0", b"no-settings")
         # The app installed there runs here, with this profile's save folder.
+        policy = "/data/device/settings/parental.ini"
+        digest = hashlib.sha256(b"test:2468").hexdigest()
+        console.command(f"mkdir -p /data/device/settings && printf 'pin = test:{digest}\\nchild = {second}\\n' > {policy}")
+        for command in ("run", "start"):
+            expect_lines(console, f"gizlet {command} {PROFILE_APP} || echo denied",
+                         f"gizlet: {PROFILE_APP} is not allowed in this profile. A parent can allow it in Settings → Profiles.".encode(), b"denied")
+        console.command(f"printf 'allow = {second} {PROFILE_APP}\\n' >> {policy}")
         expect_lines(console, f"gizlet run {PROFILE_APP}", f"profile-app /run/gizlet/profile/apps/{PROFILE_APP} 1".encode())
         # Uninstalling removes the packages for everyone and keeps every profile's data.
         console.command(f"gizlet uninstall {PROFILE_APP} && gizlet uninstall {PROFILE_SERVICE}")
@@ -1223,7 +1230,10 @@ def check_profiles(disk, kernel, root):
         console.expect(b"is the current profile; switch to another one first")
         console.expect(b"\r\nstatus-1\r\n")
         console.expect(PROMPT)
-        console.enter(f"gizlet profile switch {first}")
+        for switch in (f"gizlet profile switch {first}", f"printf '1111\\n' | gizlet profile switch {first} --pin-stdin"):
+            expect_lines(console, f"{switch} || echo refused; cat /data/device/boot-profile; systemctl is-active {PROFILE_UNIT}",
+                         b"refused", second.encode(), b"active")
+        console.enter(f"printf '2468\\n' | gizlet profile switch {first} --pin-stdin")
         console.expect(b"\r\nstopped the services; restarting into Default (")
         wait_restart(console)
     with boot(disk, kernel, root) as console:

@@ -51,6 +51,25 @@ pub struct Palette {
     pub scrim: Color,
 }
 
+pub fn kids_palette(theme: Theme) -> Palette {
+    let base = palette(theme);
+    if base.dark {
+        Palette {
+            bg_top: rgb(0x163d40), bg_bottom: rgb(0x122932),
+            surface: rgb(0x20484c), surface_hi: rgb(0x305b5d), line: rgb(0x42666a),
+            accent: rgb(0x68dfc3), accent_hi: rgb(0xaceddc), warm: rgb(0xffbb70),
+            ..base
+        }
+    } else {
+        Palette {
+            bg_top: rgb(0xe6f7ea), bg_bottom: rgb(0xcbeae4),
+            surface: rgb(0xf7fffa), surface_hi: rgb(0xe3f6ed), line: rgb(0xb2d5c8),
+            accent: rgb(0x087b6c), accent_hi: rgb(0x249380), warm: rgb(0xb95d16),
+            ..base
+        }
+    }
+}
+
 pub fn palette(theme: Theme) -> Palette {
     match theme {
         Theme::Dark => Palette {

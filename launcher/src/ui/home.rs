@@ -228,7 +228,7 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             KidsButton::Brightness => icons::sun(p, cx, cy, s, pal.warm),
             KidsButton::Volume => icons::speaker(p, cx, cy, s, pal.accent),
             KidsButton::Power => icons::power(p, cx, cy, s * 0.95, pal.dim),
-            KidsButton::Parent => icons::lock(p, cx, cy, s * 0.9, pal.dim),
+            KidsButton::Profiles => icons::person(p, cx, cy, s * 0.9, pal.accent),
         }
         // The level fills the button's rim, clockwise from the top.
         if let Some(level) = level {

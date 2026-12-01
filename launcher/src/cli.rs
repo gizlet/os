@@ -47,8 +47,9 @@ usage: gizlet <command>
   profile create NAME    create an empty profile
   profile rename PROFILE NAME
                          rename a profile
-  profile switch PROFILE stop the current profile's services and restart
-                         into PROFILE
+  profile switch PROFILE [--pin-stdin]
+                         switch profiles. Leaving a controlled profile
+                         requires the parent PIN from standard input
   profile delete PROFILE --yes
                          delete a profile other than the current one, with
                          all its data
@@ -196,8 +197,17 @@ fn profile(library: &Library, args: &[String]) -> Result<(), String> {
             println!("renamed {} to {}", p.id, p.label());
             Ok(())
         }
-        ["switch", key] => {
-            let p = profiles::prepare_switch(library, &profiles, key)?;
+        ["switch", key] | ["switch", key, "--pin-stdin"] => {
+            let mut pin = String::new();
+            let supplied = if args.len() == 3 {
+                use std::io::{self, BufRead, IsTerminal, Read};
+                if io::stdin().is_terminal() {
+                    return Err("use the Launcher's PIN keyboard or pipe the parent PIN to --pin-stdin".into());
+                }
+                io::stdin().lock().take(11).read_line(&mut pin).map_err(|error| error.to_string())?;
+                Some(pin.trim_end_matches(['\r', '\n']))
+            } else { None };
+            let p = profiles::prepare_switch(library, &profiles, key, supplied)?;
             if !profiles::switch_restarts() {
                 println!("switched to {} ({})", p.label(), p.id);
                 return Ok(());
@@ -464,8 +474,8 @@ fn start(library: &Library, id: &str) -> Result<(), String> {
     if !cfg!(feature = "gizlet-os") {
         return run(library, id, &[]);
     }
-    open_program(library, id)?;
     crate::parental::check_launch(library.prefix(), id)?;
+    open_program(library, id)?;
     if !launcher_running() {
         return Err(format!("no launcher is on the screen; use gizlet run {id}"));
     }
