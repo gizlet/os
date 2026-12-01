@@ -152,7 +152,7 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if let Some(level) = level {
             p.ring(cx, cy, r - 6.0, r - 2.0, 0.0, 360.0, alpha(pal.line, 0.9));
             if level > 0.0 {
-                p.ring(cx, cy, r - 6.0, r - 2.0, 180.0 - level * 360.0, 180.0, if *b == KidsButton::Brightness { pal.warm } else { pal.accent });
+                p.ring(cx, cy, r - 6.0, r - 2.0, -90.0, -90.0 + level * 360.0, if *b == KidsButton::Brightness { pal.warm } else { pal.accent });
             }
         }
         let adjusting = app.kids_adjust == Some(*b);
