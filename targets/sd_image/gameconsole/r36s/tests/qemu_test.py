@@ -267,7 +267,7 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.enter("/usr/lib/gizlet/launcher-release start --probe")
         console.expect(b"wifi: Ok(WifiState { on: true")
         console.expect(b'ssh: Ok(SshState { on: true, running: true, keys: Some(1), password: Some("gizlet test") })')
-        console.expect(b'clock: Ok(ClockState { zone: "Asia/Shanghai", automatic: false, synced: ')
+        console.expect(b'clock: Ok(ClockState { zone: "Asia/Shanghai", automatic: None, synced: ')
         console.expect(b'hostname: "r36s-test"')
         console.expect(PROMPT)
         console.stop()
@@ -301,7 +301,7 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.expect(PROMPT)
         console.enter("date +%Z | grep -qx -e EST -e EDT && echo restored-zone; /usr/lib/gizlet/launcher-release start --probe")
         console.expect(b"\r\nrestored-zone\r\n")
-        console.expect(b'clock: Ok(ClockState { zone: "America/New_York", automatic: true, synced: ')
+        console.expect(b'clock: Ok(ClockState { zone: "America/New_York", automatic: Some(Unavailable), synced: ')
         console.expect(PROMPT)
         console.enter("/usr/lib/gizlet/gizlet-switch timezone America/New_York && "
                       "test ! -L /data/device/settings/timezone && echo manual-zone")
