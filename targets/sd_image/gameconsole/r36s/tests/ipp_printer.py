@@ -88,6 +88,9 @@ class Printer:
         self.answer_delay = 0
         # Whether Get-Jobs lists the jobs; some printers forget them once printed.
         self.history = True
+        # Whether a job whose answer was dropped is forgotten, while others stay listed.
+        self.forget_dropped = False
+        self.forgotten = set()
         self.reasons = []
         self.jobs = {}
         self.canceled = []
@@ -202,13 +205,15 @@ class Printer:
                                      "done_at": time.monotonic() + self.print_seconds}
                 if self.drop_answers > 0:
                     self.drop_answers -= 1
+                    if self.forget_dropped:
+                        self.forgotten.add(job_id)
                     return None
             time.sleep(self.answer_delay)
             return encode(OK, request_id, [operation_group, (0x02, self.job_attributes(job_id))])
         if operation == 0x000A:
             with self.lock:
                 groups = [(0x02, [(INTEGER, "job-id", [job_id]), (NAME, "job-originating-user-name", [job["user"]])])
-                          for job_id, job in self.jobs.items() if self.history]
+                          for job_id, job in self.jobs.items() if self.history and job_id not in self.forgotten]
             return encode(OK, request_id, [operation_group, *groups])
         job_id = attributes.get("job-id", [0])[0]
         if job_id not in self.jobs:

@@ -1089,6 +1089,17 @@ def check_printing(private, kernel, root):
         copies = [j for j in everywhere.jobs.values() if j["user"].startswith(f"gizlet-{job}-")]
         assert len(copies) == 1, copies
         everywhere.history = True
+        # The printer forgets the job whose answer was lost but lists others:
+        # not finding it is no proof it did not print, so it is not sent again.
+        everywhere.drop_answers = 1
+        everywhere.forget_dropped = True
+        _, report = guest_json(console, "gizlet print test-page --json")
+        job = report["id"]
+        report = job_until(console, job, lambda r: r["state"] == "aborted", "ended unresolved")
+        assert "check it" in report["message"], report
+        copies = [j for j in everywhere.jobs.values() if j["user"].startswith(f"gizlet-{job}-")]
+        assert len(copies) == 1, copies
+        everywhere.forget_dropped = False
         # Canceled while the printer has the whole job but has not answered yet:
         # the worker finds the job on the printer and cancels it there.
         everywhere.print_seconds = 300

@@ -566,10 +566,14 @@ impl Spool {
                     })?;
                     return self.follow(id, &printer, Some(remote), &submitter(&job), started);
                 }
-                Lookup::Absent => {
-                    job = self.update(id, |job| job.uncertain = false)?;
-                }
                 Lookup::Unreachable(error) => return self.retry(job, "offline-report", &error),
+                // Not listed: the printer may still have printed it and
+                // forgotten it, so it is never sent again on a guess. A job
+                // being canceled has nothing left to cancel there.
+                Lookup::Absent if canceled() => return self.finish_canceled(id),
+                Lookup::Absent => {
+                    return Err("the printer may have received the job but no longer lists it; check it, then print again".into());
+                }
                 Lookup::Unknown(error) => {
                     return Err(format!("the printer may have received the job but does not list its jobs ({error}); check it, then print again"));
                 }

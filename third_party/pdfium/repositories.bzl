@@ -7,6 +7,9 @@ the notices of the libraries built into it under `licenses/` become one file,
 
 _TAG = "chromium/8193"
 
+def _basename(path):
+    return path.basename
+
 def _pdfium_impl(ctx):
     ctx.download_and_extract(
         url = "https://github.com/bblanchon/pdfium-binaries/releases/download/%s/pdfium-linux-arm64.tgz" % _TAG,
@@ -14,7 +17,7 @@ def _pdfium_impl(ctx):
         output = "dist",
     )
     notice = ["PDFium %s, built by https://github.com/bblanchon/pdfium-binaries\n\n" % _TAG, ctx.read("dist/LICENSE")]
-    for path in sorted(ctx.path("dist/licenses").readdir(), key = lambda p: p.basename):
+    for path in sorted(ctx.path("dist/licenses").readdir(), key = _basename):
         notice.append("\n\n==> licenses/%s <==\n\n" % path.basename)
         notice.append(ctx.read(path))
     ctx.file("copyright", "".join(notice))
