@@ -4,6 +4,7 @@ pub mod apps;
 pub mod cli;
 pub mod network;
 pub mod ota;
+pub mod parental;
 pub mod profiles;
 pub mod services;
 pub mod settings;

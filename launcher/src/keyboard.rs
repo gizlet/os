@@ -40,6 +40,19 @@ pub enum StoreLink {
     ShortId,
 }
 
+/// What a parent PIN is typed for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pin {
+    /// Opens Parental Controls in Settings.
+    Unlock,
+    /// Opens the parent's choices in kids mode.
+    Parent,
+    /// A new PIN, to be typed again.
+    New,
+    /// The new PIN typed again, which must match this one.
+    Confirm(String),
+}
+
 /// What the typed text is for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Purpose {
@@ -56,6 +69,9 @@ pub enum Purpose {
     StoreMirror,
     /// A profile's name: of the profile with this ID, or of a new one.
     ProfileName(Option<String>),
+    /// The name of a new child profile.
+    ChildName,
+    ParentPin(Pin),
 }
 
 pub enum Outcome {
@@ -129,6 +145,15 @@ impl Keyboard {
         let mut kb = Keyboard::ssh_password(title, current);
         kb.purpose = Purpose::ProfileName(profile);
         kb.max_len = gizlet_launcher::profiles::MAX_NAME_CHARS;
+        kb
+    }
+
+    /// A parent PIN, hidden, starting on the digits.
+    pub fn pin(title: String, pin: Pin) -> Keyboard {
+        let mut kb = Keyboard::passphrase(title, String::new());
+        kb.purpose = Purpose::ParentPin(pin);
+        kb.row = 0;
+        kb.max_len = gizlet_launcher::parental::PIN_DIGITS.1;
         kb
     }
 

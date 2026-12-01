@@ -77,6 +77,7 @@ fn category_icon(p: &Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Color,
         Category::Storage => icons::storage(p, cx, cy, s, c, hole),
         Category::System => icons::chip(p, cx, cy, s, c, hole),
         Category::Store => icons::globe(p, cx, cy, s, c),
+        Category::Parental => icons::lock(p, cx, cy, s, c),
         Category::Profiles => icons::person(p, cx, cy, s, c),
     }
 }
@@ -94,7 +95,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let list_top = TOP_H + 14.0;
     let view = p.h - BOTTOM_H - 6.0 - list_top;
-    let count = Category::ALL.len() as f32;
+    let count = app.categories().len() as f32;
     // The categories close up to fit above the hints, down to the shortest
     // row; past that the sidebar scrolls, keeping a neighbor of the focus in view.
     let cat_h = CAT_H.min(view / count).max(MIN_CAT_H);
@@ -134,7 +135,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         p.rect(hl_x, hl_y + 4.0, hl_w, cat_h - 8.0, 12.0, pal.surface_hi);
         p.rect(hl_x + 8.0, hl_y + 18.0, 5.0, cat_h - 36.0, 2.5, focus_color(p));
     }
-    for (i, cat) in Category::ALL.iter().enumerate() {
+    for (i, cat) in app.categories().iter().enumerate() {
         let cy = list_top + i as f32 * cat_h + cat_h / 2.0 - scroll;
         if cy + cat_h < list_top || cy - cat_h > list_top + view {
             continue;
