@@ -123,6 +123,19 @@ gizlet_qemu_test(
     target_compatible_with = _R36S,
 )
 
+# Prints to fake IPP Everywhere, AirPrint and IPP/1.1 printers over QEMU's
+# user network: faults, cancellation, restarts and lost answers.
+gizlet_qemu_test(
+    name = "print_test",
+    size = "medium",
+    timeout = "eternal",
+    flash = _BOARD + "flash.sh",
+    image = ":gizlet-os-r36s",
+    printing = True,
+    tags = ["manual"],
+    target_compatible_with = _R36S,
+)
+
 gizlet_qemu_test(
     name = "ota_test",
     size = "medium",

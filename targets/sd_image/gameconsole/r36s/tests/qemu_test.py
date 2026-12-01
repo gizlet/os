@@ -197,7 +197,8 @@ def check_ssh(private, boot_offset, kernel, root, work):
             console.expect(line)
         console.expect(PROMPT)
         # setup.ini is imported once: renamed, without the passphrase and password.
-        console.enter("mount -o ro /dev/vda1 /mnt && cat /mnt/setup.ini.done; ls /mnt/setup.ini; umount /mnt")
+        # Under the system's lock, as the late boot log may hold the partition mounted.
+        console.enter("flock /run/gizlet-bootfs.lock sh -c 'mount -o ro /dev/vda1 /mnt && cat /mnt/setup.ini.done; ls /mnt/setup.ini; umount /mnt'")
         console.expect(b"wifi_ssid=Test Net!\r\nssh=on\r\ntimezone=Asia/Shanghai\r\n")
         console.expect(b"No such file")
         console.expect(PROMPT)
@@ -1530,6 +1531,18 @@ echo custom-entry-uses-ota
     print("signed OTA verifies HTTPS downloads, activates a matching runtime, Launcher and CLI, and preserves user data after rollback")
 
 
+def print_scenarios(image, kernel_name, flash, flash_card, work):
+    """Prints on a card written as flash.sh writes it, apart from the other
+    scenarios so each test stays within its time on a slow runner."""
+    parts, signature = card.partitions(image)
+    root = f"PARTUUID={signature:08x}-{parts['root'][0]:02x}"
+    kernel = work / "kernel"
+    subprocess.run(["mcopy", "-i", f"{image}@@{parts['boot'][1]}", "::" + kernel_name, kernel], check=True)
+    private = work / "private.img"
+    subprocess.run(["bash", flash_card, flash, image, private, str(4 << 30)], check=True)
+    check_printing(private, kernel, root)
+
+
 def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     parts, signature = card.partitions(image)
     root = f"PARTUUID={signature:08x}-{parts['root'][0]:02x}"
@@ -1676,7 +1689,6 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.stop()
     check_profiles(private, kernel, root)
     check_ssh(private, parts["boot"][1], kernel, root, work)
-    check_printing(private, kernel, root)
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
         check_services_gone(console)
@@ -1737,7 +1749,9 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=os.environ.get("TEST_TMPDIR")) as temp:
         common = (Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3], sys.argv[4], Path(sys.argv[5]))
-        if len(sys.argv) == 7:
+        if len(sys.argv) == 7 and sys.argv[6] == "print":
+            print_scenarios(*common[:4], Path(temp))
+        elif len(sys.argv) == 7:
             ota_scenarios(*common, Path(sys.argv[6]), Path(temp))
         else:
             scenarios(*common, Path(temp))

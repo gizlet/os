@@ -21,10 +21,11 @@ def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, **kwargs
         **kwargs
     )
 
-def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, **kwargs):
+def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, printing = False, **kwargs):
     """Boots the card on QEMU virt: recovery, installation, persistence, invalid entries and ssh.
 
-    The card is written as `flash`, the card writer, writes it.
+    The card is written as `flash`, the card writer, writes it. `ota` runs the
+    system update scenarios instead, and `printing` the printing scenarios.
     """
     vm_test(
         name = name,
@@ -38,7 +39,7 @@ def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, **kwargs
             "$(rootpath %s)" % flash,
             "$(rootpath %s)" % Label(":flash_card.sh"),
             "$(rootpath %s)" % Label("//launcher:pack_release.sh"),
-        ] + (["$(rootpath %s)" % Label(":ota_fixture.sh")] if ota else []),
+        ] + (["$(rootpath %s)" % Label(":ota_fixture.sh")] if ota else []) + (["print"] if printing else []),
         **kwargs
     )
 
