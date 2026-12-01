@@ -297,6 +297,7 @@ fn simulated() -> (Vec<Shown>, Vec<Job>) {
         sent_after: None,
         done_after: None,
         worker_peak_kib: None,
+        offline_since: None,
     };
     let jobs = vec![
         job(12, "Canon PIXMA G3010", "Animal Words worksheet", JobState::Processing, (1, 2)),

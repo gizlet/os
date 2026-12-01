@@ -218,7 +218,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 // The worker stops it within a moment.
                 let job = super::wait(prefix, id, Duration::from_secs(15))?;
                 if !job.state.finished() {
-                    return Err(format!("print job {id} is still stopping"));
+                    return Err(format!("the printer has not confirmed canceling print job {id} yet; it is asked again until it does"));
                 }
             }
             println!("canceled print job {id}");

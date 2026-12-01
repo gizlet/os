@@ -822,6 +822,10 @@ impl App {
             kids_adjust: None,
         };
         app.enter_mode();
+        // Print jobs left unfinished go on, as when the launcher starts after an update.
+        if let Err(error) = gizlet_launcher::print::spool::Spool::new(&app.prefix).resume() {
+            eprintln!("Gizlet launcher: cannot resume printing: {error}");
+        }
         app
     }
 

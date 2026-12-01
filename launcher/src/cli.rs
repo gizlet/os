@@ -369,6 +369,10 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
         }
         // Run by gizlet-services.service at boot.
         ["boot"] => {
+            // Print jobs left from before the restart go on.
+            if let Err(error) = crate::print::spool::Spool::new(library.prefix()).resume() {
+                eprintln!("gizlet: cannot resume printing: {error}");
+            }
             let started = library.boot_services()?;
             if !started.is_empty() {
                 println!("started {}", started.join(" "));

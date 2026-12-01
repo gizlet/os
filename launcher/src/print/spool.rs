@@ -32,6 +32,8 @@ const IDLE: Duration = Duration::from_secs(20);
 /// How often a job whose printer does not answer is tried again, and for how long.
 const RETRY: i64 = 15;
 const GIVE_UP: i64 = 3600;
+/// How long a printer may keep a job unfinished before the worker stops following it.
+const FOLLOW_LIMIT: Duration = Duration::from_secs(24 * 3600);
 /// How often the printer is asked about a job it has.
 const FOLLOW: Duration = Duration::from_secs(2);
 /// The largest document accepted.
@@ -127,6 +129,9 @@ pub struct Job {
     /// The worker's peak memory, in KiB, when the job finished.
     #[serde(default)]
     pub worker_peak_kib: Option<u64>,
+    /// When the printer stopped answering, while it does not.
+    #[serde(default)]
+    pub offline_since: Option<i64>,
 }
 
 /// This process's peak resident memory, in KiB.
@@ -331,6 +336,7 @@ impl Spool {
                 sent_after: None,
                 done_after: None,
                 worker_peak_kib: None,
+                offline_since: None,
             };
             write_atomic(&self.file(id, "pdf"), pdf).map_err(|e| format!("cannot queue the document: {e}"))?;
             self.save(&job)?;
@@ -434,18 +440,48 @@ impl Spool {
         command.spawn().map(|_| ()).map_err(|e| format!("cannot start the print service: {e}"))
     }
 
+    /// Starts a worker when jobs are left unfinished, as after a restart.
+    /// Returns whether there were any.
+    pub fn resume(&self) -> Result<bool, String> {
+        if self.jobs(false).is_empty() {
+            return Ok(false);
+        }
+        self.ensure_worker()?;
+        Ok(true)
+    }
+
+    /// Follows a job the printer accepted before the worker stopped, instead of sending it again.
+    fn follow_again(&self, job: Job) -> Result<(), String> {
+        let printer = self.printer(&job.printer).ok_or_else(|| format!("the printer {} was removed", job.printer))?;
+        self.follow(job.id, &printer, job.printer_job, Instant::now())
+    }
+
     /// Runs the worker until the queue has been empty for a while.
     pub fn serve(&self) -> Result<(), String> {
         fs::create_dir_all(self.jobs_dir()).map_err(|e| e.to_string())?;
         let Some(worker) = Lock::try_take(&self.worker_lock()).map_err(|e| e.to_string())? else {
             return Ok(());
         };
-        // A worker that stopped mid-job leaves it processing: it starts again.
+        // A worker that stopped mid-job leaves it processing. One the printer
+        // had accepted is followed there; any other starts again. Each worker
+        // gives an offline printer its own hour.
+        let mut accepted = Vec::new();
         {
             let _lock = self.lock()?;
-            for mut job in self.jobs(false).into_iter().filter(|j| j.state == JobState::Processing) {
-                job.state = JobState::Pending;
+            for mut job in self.jobs(false) {
+                job.offline_since = None;
+                if job.state == JobState::Processing && job.printer_job.is_some() {
+                    accepted.push(job.clone());
+                } else {
+                    job.state = JobState::Pending;
+                }
                 let _ = self.save(&job);
+            }
+        }
+        for job in accepted {
+            let id = job.id;
+            if let Err(error) = self.follow_again(job) {
+                self.fail(id, &error);
             }
         }
         let mut idle_since = Instant::now();
@@ -484,19 +520,23 @@ impl Spool {
                 Some(job) => {
                     let id = job.id;
                     if let Err(error) = self.process(job) {
-                        eprintln!("gizlet print worker: job {id}: {error}");
-                        let _ = self.update(id, |job| {
-                            if !job.state.finished() {
-                                finish(job, JobState::Aborted, "aborted-by-system", &error);
-                            }
-                        });
-                        self.remove_documents(id);
+                        self.fail(id, &error);
                     }
                     idle_since = Instant::now();
                 }
                 None => std::thread::sleep(Duration::from_millis(500)),
             }
         }
+    }
+
+    fn fail(&self, id: u32, error: &str) {
+        eprintln!("gizlet print worker: job {id}: {error}");
+        let _ = self.update(id, |job| {
+            if !job.state.finished() {
+                finish(job, JobState::Aborted, "aborted-by-system", error);
+            }
+        });
+        self.remove_documents(id);
     }
 
     /// Prepares, sends and follows one job, leaving it finished or waiting to be tried again.
@@ -598,6 +638,7 @@ impl Spool {
         let sent_after = started.elapsed().as_secs_f32();
         self.update(id, |job| {
             job.printer_job = printer_job;
+            job.offline_since = None;
             job.sent_after = Some(sent_after);
             job.reasons = vec!["job-printing".into()];
             job.message.clear();
@@ -606,13 +647,16 @@ impl Spool {
         self.follow(id, printer, printer_job, started)
     }
 
-    /// Puts a job back to wait for its printer, or gives up after an hour.
+    /// Puts a job back to wait for its printer, or gives up once it has not
+    /// answered for an hour.
     fn retry(&self, job: Job, reason: &str, error: &str) -> Result<(), String> {
         let _ = fs::remove_file(self.file(job.id, "send"));
-        if now() - job.created > GIVE_UP {
+        let since = job.offline_since.unwrap_or_else(now);
+        if now() - since > GIVE_UP {
             return Err(format!("the printer did not answer for an hour: {error}"));
         }
         self.update(job.id, |job| {
+            job.offline_since = Some(since);
             job.state = JobState::Pending;
             job.reasons = vec![reason.into()];
             job.message = error.into();
@@ -626,16 +670,33 @@ impl Spool {
     fn follow(&self, id: u32, printer: &Printer, printer_job: Option<i32>, started: Instant) -> Result<(), String> {
         let mut failures = 0;
         let follow_started = Instant::now();
+        let mut unreachable_since: Option<Instant> = None;
+        // Set once the printer refused to cancel, as for a job it has finished.
+        let mut cancel_refused = false;
         loop {
             std::thread::sleep(FOLLOW);
-            if self.cancel_asked(id) {
-                if let Some(remote) = printer_job {
-                    let _ = remote_job(&printer.uri, ipp::OP_CANCEL_JOB, remote);
+            let mut canceling = None;
+            if self.cancel_asked(id) && !cancel_refused {
+                let Some(remote) = printer_job else { return self.finish_canceled(id) };
+                match remote_job(&printer.uri, ipp::OP_CANCEL_JOB, remote) {
+                    Ok(response) if response.ok() => return self.finish_canceled(id),
+                    // The printer has finished it, or forgotten it: its state below says how it ended.
+                    Ok(_) => cancel_refused = true,
+                    // Not reached: the request stays and is sent again.
+                    Err(error) => canceling = Some(format!("canceling: {error}")),
                 }
-                return self.finish_canceled(id);
             }
             let state = device::state(&printer.uri, super::QUERY_TIMEOUT);
-            let job_state = printer_job.map(|remote| remote_job(&printer.uri, ipp::OP_GET_JOB_ATTRIBUTES, remote));
+            let job_state = printer_job.map(|remote| remote_job(&printer.uri, ipp::OP_GET_JOB_ATTRIBUTES, remote).and_then(|r| if r.ok() { Ok(r) } else { Err(r.status_text()) }));
+            let reached = state.is_ok() || matches!(job_state, Some(Ok(_)));
+            match (reached, unreachable_since) {
+                (true, _) => unreachable_since = None,
+                (false, None) => unreachable_since = Some(Instant::now()),
+                (false, Some(since)) if since.elapsed() > Duration::from_secs(GIVE_UP as u64) => {
+                    return Err("lost contact with the printer for an hour after sending the job; check whether it printed".into());
+                }
+                _ => {}
+            }
             let (state_code, job_reasons, job_message) = match job_state {
                 Some(Ok(response)) => {
                     failures = 0;
@@ -693,13 +754,20 @@ impl Spool {
                 }
                 _ => {}
             }
-            // A printer that does not report jobs: done once it is idle again.
+            // A printer that does not report jobs, or no longer reports this
+            // one: done once it is idle again without an error.
             let idle = matches!(&state, Ok(d) if d.state == Some(device::PrinterState::Idle) && d.reasons.iter().all(|r| !r.ends_with("-error")));
             let untracked = printer_job.is_none() || failures >= 3;
-            if (untracked && idle && follow_started.elapsed() > FOLLOW * 2) || follow_started.elapsed() > Duration::from_secs(3600) {
+            if untracked && idle && follow_started.elapsed() > FOLLOW * 2 {
                 self.update(id, |job| done(job, JobState::Completed, "job-completed-successfully"))?;
                 self.remove_documents(id);
                 return Ok(());
+            }
+            if follow_started.elapsed() > FOLLOW_LIMIT {
+                return Err("the printer did not finish the job in a day; check the printer".into());
+            }
+            if let Some(canceling) = canceling {
+                message = canceling;
             }
             self.update(id, |job| {
                 job.reasons = if reasons.is_empty() { vec!["job-printing".into()] } else { reasons.clone() };
@@ -716,7 +784,8 @@ fn finish(job: &mut Job, state: JobState, reason: &str, message: &str) {
     job.finished = Some(now());
 }
 
-/// Asks the printer about, or cancels, its job `remote`.
+/// Asks the printer about, or cancels, its job `remote`. An error means the
+/// printer was not reached or did not answer IPP; its answer may still refuse.
 fn remote_job(uri: &str, operation: u16, remote: i32) -> Result<Message, String> {
     let mut request = Message::request(operation, "printer-uri", uri);
     request.add_int(GROUP_OPERATION, ipp::TAG_INTEGER, "job-id", remote);
@@ -726,9 +795,6 @@ fn remote_job(uri: &str, operation: u16, remote: i32) -> Result<Message, String>
     }
     let body = transport::remote(uri, &request.encode(), super::QUERY_TIMEOUT)?;
     let (response, _) = Message::decode(&body).map_err(|e| e.to_string())?;
-    if !response.ok() {
-        return Err(response.status_text());
-    }
     Ok(response)
 }
 
@@ -811,6 +877,7 @@ mod tests {
             sent_after: None,
             done_after: None,
             worker_peak_kib: None,
+            offline_since: None,
         };
         spool.save(&job(1, JobState::Pending)).unwrap();
         fs::write(spool.file(1, "pdf"), b"%PDF-1.4").unwrap();

@@ -1005,7 +1005,7 @@ def check_printing(private, kernel, root):
     reads only Apple raster. Adds both by address, prints the test page and,
     from the installed Print Worksheet app, its worksheet. Then the printer runs
     out of paper and gets it back, a job is canceled while the printer prints
-    it, and a job waits for a printer that is off until it is back."""
+    it, and a job waits for a printer that is off, through a restart, until it is back."""
     everywhere = ipp_printer.Printer(free_port(), "Everywhere", "image/pwg-raster").start()
     airprint = ipp_printer.Printer(free_port(), "AirPrint", "image/urf").start()
     example = Path(__file__).resolve().parents[5] / "examples" / "print-worksheet"
@@ -1069,17 +1069,24 @@ def check_printing(private, kernel, root):
         console.expect(f"\r\ncanceled print job {job}\r\n".encode())
         console.expect(PROMPT)
         assert everywhere.canceled == [report["printer_job"]], everywhere.canceled
-        # A printer that is off: the job waits as offline and prints once it is back.
+        # A printer that is off: the job waits as offline, through a restart,
+        # and prints once the printer is back.
         airprint.stop()
         _, report = guest_json(console, "gizlet print test-page AirPrint --json")
         job = report["id"]
         report = job_until(console, job, lambda r: r["status"] == "offline", "reported the printer offline")
         assert report["state"] == "pending", report
+        console.stop()
+    with boot(private, kernel, root, ssh_port=free_port()) as console:
+        console.expect(PROMPT)
+        console.command("ip addr add 10.0.2.15/24 dev eth0 && ip link set eth0 up")
         airprint.start()
-        job_until(console, job, lambda r: r["state"] == "completed", "printed once the printer was back")
+        job_until(console, job, lambda r: r["state"] == "completed", "printed once the printer was back after a restart")
         console.enter("gizlet print jobs --all")
         console.expect(f"\r\n{job}\tAirPrint\tcompleted\tGizlet OS test page\r\n".encode())
         console.expect(PROMPT)
+        # The printer received it once.
+        assert len(airprint.jobs) == 2, airprint.jobs.keys()
         console.stop()
     everywhere.stop()
     airprint.stop()
