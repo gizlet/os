@@ -26,6 +26,10 @@ const PAD: f32 = 22.0;
 const BODY_SIZE: f32 = 21.0;
 const BODY_LINE: f32 = 30.0;
 
+fn settings_exit_key() -> &'static str {
+    if cfg!(feature = "gizlet-os") { "Fn" } else { "B" }
+}
+
 fn body_lines(p: &mut Painter, body: &str, w: f32) -> Vec<String> {
     p.wrap(body, w - PAD * 2.0 - 46.0, BODY_SIZE, Weight::Regular).into_iter().take(5).collect()
 }
@@ -100,11 +104,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let sel = focus.item.min(items.len().saturating_sub(1));
     rows(ui, p, app, &items, in_content.then_some(sel), dt);
 
-    let mut hints: Vec<(&str, &str)> = if cfg!(feature = "gizlet-os") {
-        vec![("Fn", app.t(T::Back))]
-    } else {
-        vec![("B", app.t(T::Back))]
-    };
+    let back = if app.settings.layout == Layout::Comfort { "B" } else { settings_exit_key() };
+    let mut hints = vec![(back, app.t(T::Back))];
     if in_content {
         match items.get(sel).map(|i| (&i.id, &i.value)) {
             Some((ItemId::StoreCancel(_), _)) => hints.push(("A", app.t(T::StoreCancelDownload))),
@@ -290,7 +291,7 @@ fn comfort_categories(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     p.unclip();
     ui.settings_scroll = 0.0;
     scroll_indicator(p, top, view, ui.sidebar_scroll, offset);
-    chrome::hints(p, app, &[("B", app.t(T::Back)), ("A", app.t(T::Open))]);
+    chrome::hints(p, app, &[(settings_exit_key(), app.t(T::Back)), ("A", app.t(T::Open))]);
 }
 
 pub fn service_details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
