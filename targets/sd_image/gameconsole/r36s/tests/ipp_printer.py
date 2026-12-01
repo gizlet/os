@@ -86,6 +86,8 @@ class Printer:
         self.drop_answers = 0
         # Seconds to keep the answer to a Print-Job after accepting the job.
         self.answer_delay = 0
+        # Whether Get-Jobs lists the jobs; some printers forget them once printed.
+        self.history = True
         self.reasons = []
         self.jobs = {}
         self.canceled = []
@@ -206,7 +208,7 @@ class Printer:
         if operation == 0x000A:
             with self.lock:
                 groups = [(0x02, [(INTEGER, "job-id", [job_id]), (NAME, "job-originating-user-name", [job["user"]])])
-                          for job_id, job in self.jobs.items()]
+                          for job_id, job in self.jobs.items() if self.history]
             return encode(OK, request_id, [operation_group, *groups])
         job_id = attributes.get("job-id", [0])[0]
         if job_id not in self.jobs:

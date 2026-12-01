@@ -888,6 +888,11 @@ fn find_submitted(printer: &Printer, user: &str) -> Lookup {
         Ok((response, _)) => return Lookup::Unknown(response.status_text()),
         Err(error) => return Lookup::Unknown(error.to_string()),
     };
+    // A printer that lists no jobs at all may have printed this one and
+    // forgotten it: its absence proves nothing.
+    if response.each(GROUP_JOB).next().is_none() {
+        return Lookup::Unknown("the printer keeps no job history".into());
+    }
     for group in response.each(GROUP_JOB) {
         let owner = group.attributes.iter().find(|a| a.name == "job-originating-user-name").and_then(|a| a.text());
         let id = group.attributes.iter().find(|a| a.name == "job-id").and_then(|a| a.int());

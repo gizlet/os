@@ -180,7 +180,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
             if *file == "-" {
                 std::io::stdin().take(super::spool::MAX_DOCUMENT as u64 + 1).read_to_end(&mut pdf).map_err(|e| e.to_string())?;
             } else {
-                pdf = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+                let opened = std::fs::File::open(file).map_err(|e| format!("{file}: {e}"))?;
+                opened.take(super::spool::MAX_DOCUMENT as u64 + 1).read_to_end(&mut pdf).map_err(|e| format!("{file}: {e}"))?;
             }
             let job = super::submit(prefix, &pdf, &request)?;
             finish_job(prefix, job, wait, as_json)
