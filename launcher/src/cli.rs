@@ -399,28 +399,37 @@ fn print_status(library: &Library, service: &Service) {
     println!("state folder: {} (this profile's)", library.service_data(id).display());
     println!("runtime folder: {}", library.service_runtime(id).display());
     println!("log: gizlet service logs {id}");
-    match services::settings_problem(&service.package) {
-        None => println!("settings: {} (gizlet start {id})", service.package.manifest.settings.as_deref().unwrap_or_default()),
-        Some(problem) => println!("settings: none: {problem}"),
+    match services::settings_program(m, &service.package.dir) {
+        Ok(_) => println!("settings: {} (gizlet start {id})", m.settings.as_deref().unwrap_or_default()),
+        Err(problem) => println!("settings: none: {problem}"),
     }
 }
 
-/// Runs the app in the foreground with the launcher's language and A/B choice.
+/// The app, or the service whose settings program runs, for `gizlet run` and
+/// `start`, with its lock held shared until dropped.
+fn open_program(library: &Library, id: &str) -> Result<(apps::App, std::fs::File), String> {
+    if library.is_service(id) {
+        library.open_settings(id)
+    } else {
+        library.open_for_run(id)
+    }
+}
+
+/// Runs the app, or a service's settings program, in the foreground with
+/// the launcher's language and A/B choice.
 fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
     // Every launch, from the launcher's start script too, asks the parental controls.
     crate::parental::check_launch(library.prefix(), id)?;
     let settings = settings::current();
+    let (lang, swap_ab) = (settings.language.app_code(), settings.swap_ab);
     // Held until the program exits, so `gizlet install` and `uninstall` refuse meanwhile.
-    let (program, mut cmd, running) = if library.is_service(id) {
-        let (package, held) = library.open_settings(id)?;
-        let cmd = library.settings_command(&package, settings.language.app_code(), settings.swap_ab, args)?;
-        (package.settings().unwrap_or_default(), cmd, held)
+    let (package, running) = open_program(library, id)?;
+    let (program, mut cmd) = if package.manifest.kind() == Kind::Service {
+        (package.settings().unwrap_or_default(), library.settings_command(&package, lang, swap_ab, args)?)
     } else {
-        let (app, held) = library.open_for_run(id)?;
-        let cmd = apps::command(library, &app, settings.language.app_code(), settings.swap_ab, args)
-            .map_err(|e| format!("cannot prepare {id}: {e}"))?;
+        let cmd = apps::command(library, &package, lang, swap_ab, args).map_err(|e| format!("cannot prepare {id}: {e}"))?;
         library.record_played(id);
-        (app.entry(), cmd, held)
+        (package.entry(), cmd)
     };
     #[cfg(unix)]
     {
@@ -447,11 +456,7 @@ fn start(library: &Library, id: &str) -> Result<(), String> {
     if !cfg!(feature = "gizlet-os") {
         return run(library, id, &[]);
     }
-    if library.is_service(id) {
-        library.open_settings(id)?;
-    } else {
-        library.open_for_run(id)?;
-    }
+    open_program(library, id)?;
     crate::parental::check_launch(library.prefix(), id)?;
     if !launcher_running() {
         return Err(format!("no launcher is on the screen; use gizlet run {id}"));

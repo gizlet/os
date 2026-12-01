@@ -641,22 +641,19 @@ impl ProfilesUi {
 
 /// Two services for working on the page with `GIZLET_FAKE_DEVICES=1`, one without settings.
 fn simulated_services() -> Vec<Service> {
-    let service = |id: &str, name: &str, zh: &str, state, boot| {
-        let mut manifest = serde_json::json!({
+    let service = |id: &str, name: &str, zh: &str, state, boot, settings: bool| {
+        let manifest = serde_json::json!({
             "schema": 2, "kind": "service", "id": id, "name": name, "names": { "zh-CN": zh }, "version": "1.0.0",
-            "target": apps::device_target(), "tier": "lite", "entry": "bin/service", "settings": "bin/settings",
+            "target": apps::device_target(), "tier": "lite", "entry": "bin/service", "settings": settings.then_some("bin/settings"),
         });
-        // Clock Sync is an old version made before services had to provide settings.
-        if id == "dev.example.clock-sync" {
-            manifest.as_object_mut().expect("an object").remove("settings");
-        }
         let manifest = apps::Manifest::parse(&manifest.to_string()).expect("a valid manifest");
         let package = apps::App { dir: PathBuf::from("/data/device/packages/services").join(id), manifest, installed: std::time::SystemTime::UNIX_EPOCH };
         Service { package, boot, state, pid: None }
     };
     vec![
-        service("io.gizlet.tailscale", "Tailscale", "Tailscale", services::State::Running, true),
-        service("dev.example.clock-sync", "Clock Sync", "时钟同步", services::State::Failed("exit-code".into()), false),
+        service("io.gizlet.tailscale", "Tailscale", "Tailscale", services::State::Running, true, true),
+        // Clock Sync is an old version made before services had to provide settings.
+        service("dev.example.clock-sync", "Clock Sync", "时钟同步", services::State::Failed("exit-code".into()), false, false),
     ]
 }
 
@@ -1057,6 +1054,23 @@ impl App {
             self.toast(T::KidsNotAllowed.fmt(self.lang(), &[&name]));
             return;
         }
+        self.hand_screen(id, &name);
+    }
+
+    /// Hands the screen to a service's settings program, as to an app: `gizlet run ID` runs it.
+    fn open_service_settings(&mut self, id: &str) {
+        let Some(service) = self.installed_services().iter().find(|s| s.id() == id) else { return };
+        let name = service.package.manifest.name_for(self.lang_code()).to_string();
+        if self.services.simulated {
+            self.toast(T::Failed.fmt(self.lang(), &["simulated services have no settings program"]));
+            return;
+        }
+        self.hand_screen(id, &name);
+    }
+
+    /// Runs `id` with `gizlet run` in place of the launcher, or beside it on
+    /// a computer, and says so with its `name`.
+    fn hand_screen(&mut self, id: &str, name: &str) {
         let result = if cfg!(feature = "gizlet-os") {
             apps::request_launch(id).map(|()| self.leave = true)
         } else {
@@ -1067,26 +1081,7 @@ impl App {
             })
         };
         match result {
-            Ok(()) => self.toast(T::Starting.fmt(self.lang(), &[&name])),
-            Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e.to_string()])),
-        }
-    }
-
-    /// Hands the screen to a service's settings program, as to an app: `gizlet run ID` runs it.
-    fn open_service_settings(&mut self, id: &str) {
-        let Some(service) = self.installed_services().iter().find(|s| s.id() == id) else { return };
-        let name = service.package.manifest.name_for(self.lang_code()).to_string();
-        let result = if self.services.simulated {
-            Err(std::io::Error::other("simulated services have no settings program"))
-        } else if cfg!(feature = "gizlet-os") {
-            apps::request_launch(id).map(|()| self.leave = true)
-        } else {
-            std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["run", id]).spawn()).map(|mut child| {
-                std::thread::spawn(move || child.wait());
-            })
-        };
-        match result {
-            Ok(()) => self.toast(T::Starting.fmt(self.lang(), &[&name])),
+            Ok(()) => self.toast(T::Starting.fmt(self.lang(), &[name])),
             Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e.to_string()])),
         }
     }
@@ -2689,8 +2684,7 @@ impl App {
             submit = Some(text);
         }
         if cancel {
-            let purpose = self.keyboard.take().map(|keyboard| keyboard.purpose);
-            if let Some(keyboard::Purpose::StoreLink(mode)) = purpose {
+            if let Some(Keyboard { purpose: keyboard::Purpose::StoreLink(mode), .. }) = self.keyboard.take() {
                 self.store_link_dialog(mode);
             }
         } else if let Some(text) = submit {

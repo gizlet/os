@@ -532,9 +532,7 @@ impl Library {
     /// holds it. An app's lock file stays when it is removed: a run waiting
     /// on it must lock the same file an install will try.
     pub(crate) fn hold_running(&self, root: &Path, id: &str) -> io::Result<File> {
-        let file = File::options().create(true).truncate(false).write(true).open(self.running_in(root, id))?;
-        file.lock_shared()?;
-        Ok(file)
+        lock_shared(&self.running_in(root, id))
     }
 
     pub(crate) fn running_in(&self, root: &Path, id: &str) -> PathBuf {
@@ -544,13 +542,7 @@ impl Library {
     /// Excludes runs of `id` in `root` until dropped, or says it is running:
     /// an update or removal must not change files a running program still reads.
     pub(crate) fn not_running(&self, root: &Path, id: &str) -> Result<File, String> {
-        let path = self.running_in(root, id);
-        let file = File::options().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => Err(format!("{id} is running; quit it first")),
-            Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
-        }
+        lock_exclusive(&self.running_in(root, id), || format!("{id} is running; quit it first"))
     }
 
     fn install_staged(&self, package: &Path, staging: &Path, expected: Option<(&str, Kind)>) -> Result<App, String> {
@@ -611,7 +603,7 @@ impl Library {
         if unfinished {
             return self.finish_uninstall(id, None).map(|()| Kind::Service);
         }
-        if is_valid_id(id) && !self.apps_dir().join(id).is_dir() && self.services_dir().join(id).is_dir() {
+        if self.is_service(id) {
             return self.remove_service(id, None).map(|()| Kind::Service);
         }
         let app = self.find(id)?;
@@ -1000,6 +992,25 @@ pub fn command(library: &Library, app: &App, lang: &str, swap_ab: bool, args: &[
         .env("GIZLET_LANG", lang)
         .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" });
     Ok(cmd)
+}
+
+/// Opens the lock file at `path`, creating it, and holds it shared until
+/// dropped, waiting while something holds it exclusively.
+pub(crate) fn lock_shared(path: &Path) -> io::Result<File> {
+    let file = File::options().create(true).truncate(false).write(true).open(path)?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+/// Holds the lock file at `path` exclusively until dropped, or says `busy`
+/// while something holds it.
+pub(crate) fn lock_exclusive(path: &Path, busy: impl FnOnce() -> String) -> Result<File, String> {
+    let file = File::options().create(true).truncate(false).write(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(busy()),
+        Err(fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 /// The command that runs a package's entry: through Gizlet runtime 1's

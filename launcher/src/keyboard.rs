@@ -34,6 +34,7 @@ pub const COLUMNS: f32 = 10.0;
 const LETTERS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl@", "zxcvbnm.-_"];
 const SYMBOLS: [&str; 4] = ["1234567890", "!@#$%^&*()", "`~=+[]{}\\|", ";:'\",./<>?"];
 
+/// How a Store lookup names the gizlet to open.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StoreLink {
     Github,
@@ -64,7 +65,7 @@ pub enum Purpose {
     Hostname,
     /// Words to search the Store for.
     StoreSearch,
-    /// A short link or GitHub address to open in the Store.
+    /// A GitHub `owner/repo` or a Short ID to open in the Store.
     StoreLink(StoreLink),
     StoreMirror,
     /// A profile's name: of the profile with this ID, or of a new one.
