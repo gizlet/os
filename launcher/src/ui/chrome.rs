@@ -113,26 +113,49 @@ pub fn hints(p: &mut Painter, app: &App, items: &[(&str, &str)]) {
     let cy = top + BOTTOM_H / 2.0;
     let hole = mix(pal.bg_bottom, pal.bg_top, 0.5);
 
-    icons::gamepad(p, MARGIN + 18.0, cy, 34.0, pal.dim, hole);
-    if !app.gamepads.is_empty() {
-        p.text_mid(&format!("× {}", app.gamepads.len()), MARGIN + 44.0, cy, 21.0, Weight::Regular, pal.dim);
+    let r = 14.0;
+    let glyph_w = |p: &mut Painter, g: &str| {
+        if g.chars().count() == 1 && g.chars().all(|c| c.is_ascii_alphabetic()) {
+            r * 2.0
+        } else {
+            icons::pill_width(p, g, r * 2.0)
+        }
+    };
+    let width = |p: &mut Painter, size: f32, gap: f32| -> f32 {
+        items.iter().map(|(g, label)| p.measure(label, size, Weight::Regular) + 8.0 + glyph_w(p, glyph(app, g)) + gap).sum::<f32>() - gap
+    };
+    let controllers = if app.gamepads.is_empty() { String::new() } else { format!("× {}", app.gamepads.len()) };
+    let controllers_end = MARGIN + 44.0 + p.measure(&controllers, 21.0, Weight::Regular) + 24.0;
+    // Hints close up, then shrink, to keep clear of the controllers at the
+    // left; past that the controllers make way.
+    let room = p.w - MARGIN - controllers_end;
+    let (mut size, mut gap) = (24.0, 30.0);
+    while width(p, size, gap) > room && (gap > 16.0 || size > 19.0) {
+        if gap > 16.0 {
+            gap -= 2.0;
+        } else {
+            size -= 1.0;
+        }
+    }
+    if width(p, size, gap) <= room {
+        icons::gamepad(p, MARGIN + 18.0, cy, 34.0, pal.dim, hole);
+        if !controllers.is_empty() {
+            p.text_mid(&controllers, MARGIN + 44.0, cy, 21.0, Weight::Regular, pal.dim);
+        }
     }
 
-    let (size, r) = (24.0, 14.0);
     let mut x = p.w - MARGIN;
     for (g, label) in items.iter().rev() {
         let g = glyph(app, g);
         x -= p.measure(label, size, Weight::Regular);
         p.text_mid(label, x, cy, size, Weight::Regular, pal.text);
         x -= 8.0;
+        let gw = glyph_w(p, g);
         if g.chars().count() == 1 && g.chars().all(|c| c.is_ascii_alphabetic()) {
             icons::button_glyph(p, g, x - r, cy, r, pal.text, hole);
-            x -= r * 2.0;
         } else {
-            let gw = icons::pill_width(p, g, r * 2.0);
             icons::pill_glyph(p, g, x - gw / 2.0, cy, r * 2.0, pal.text, hole);
-            x -= gw;
         }
-        x -= 30.0;
+        x -= gw + gap;
     }
 }

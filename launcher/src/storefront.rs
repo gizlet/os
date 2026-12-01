@@ -5,7 +5,9 @@
 //! apps and services. A short link or GitHub address can also open an
 //! unlisted gizlet. Pages in `ui::store` only draw this.
 
-use crate::app::{grid_step, GRID_COLUMNS};
+use crate::app::grid_step_by;
+#[cfg(test)]
+use crate::app::GRID_COLUMNS;
 use crate::i18n::T;
 use crate::input::Action;
 use crate::settings::Language;
@@ -86,6 +88,11 @@ pub struct DetailView {
     pub focus: DetailFocus,
     /// The screenshot shown full screen.
     pub viewer: Option<usize>,
+    /// How far Down has scrolled through the description and controls while
+    /// they are focused, a step at a time.
+    pub about_step: usize,
+    /// The steps the page needs to show the end of them, as last drawn.
+    pub about_steps: std::cell::Cell<usize>,
 }
 
 impl DetailView {
@@ -572,9 +579,9 @@ impl Storefront {
     }
 
     /// The home page scrolls: the hero card above, one list below it as a
-    /// grid. Up and Down move through the grid's rows, Up from its first to
-    /// the hero card; L and R change the list.
-    pub fn move_home(&mut self, action: Action) {
+    /// grid of `columns` across. Up and Down move through the grid's rows, Up
+    /// from its first to the hero card; L and R change the list.
+    pub fn move_home(&mut self, action: Action, columns: usize) {
         if self.rows.is_empty() {
             return;
         }
@@ -583,8 +590,8 @@ impl Storefront {
         let slots = self.rows[self.row].slots();
         let col = &mut self.cols[self.row];
         match action {
-            Action::Up if in_list && *col < GRID_COLUMNS && lists.start > 0 => self.row = 0,
-            Action::Left | Action::Right | Action::Up | Action::Down if in_list => *col = grid_step(*col, slots, action),
+            Action::Up if in_list && *col < columns && lists.start > 0 => self.row = 0,
+            Action::Left | Action::Right | Action::Up | Action::Down if in_list => *col = grid_step_by(*col, slots, action, columns, columns),
             Action::Left => *col = col.saturating_sub(1),
             Action::Right => *col = (*col + 1).min(slots.saturating_sub(1)),
             Action::Down if !lists.is_empty() => self.row = self.tab,
@@ -632,7 +639,15 @@ impl Storefront {
     /// Opens a gizlet's page; `preview` is what a list showed of it.
     pub fn open(&mut self, repo: &str, preview: Option<Summary>) {
         self.resolving = None;
-        self.detail = Some(DetailView { repo: repo.to_string(), preview, data: Load::Loading, focus: DetailFocus::Actions(0), viewer: None });
+        self.detail = Some(DetailView {
+            repo: repo.to_string(),
+            preview,
+            data: Load::Loading,
+            focus: DetailFocus::Actions(0),
+            viewer: None,
+            about_step: 0,
+            about_steps: std::cell::Cell::new(0),
+        });
         self.want_detail_art();
         let repo = repo.to_string();
         self.spawn(move |store| {
@@ -687,6 +702,22 @@ impl Storefront {
         detail.summary().is_some_and(|s| self.origins.get(&s.id).is_none_or(|o| !o.repo.eq_ignore_ascii_case(&detail.repo)))
     }
 
+    /// The main thing a list offers for a gizlet, given what kind of gizlet
+    /// with its ID is installed: cancelling its download, updating it from its
+    /// repository, opening it or its service controls, or installing it. None
+    /// while its download can no longer be cancelled.
+    pub fn primary_offer(&self, g: &Summary, installed: Option<Kind>) -> Option<Offer> {
+        if let Some((job, _)) = self.job_for(&g.repo) {
+            return (job.can_cancel && !job.cancelling).then(|| Offer::CancelDownload(job.id.clone()));
+        }
+        let Some(kind) = installed else { return Some(Offer::Install) };
+        let from_here = self.origins.get(&g.id).is_some_and(|o| o.repo.eq_ignore_ascii_case(&g.repo));
+        if let Some(update) = self.update_for(&g.id).filter(|_| from_here) {
+            return Some(Offer::Update(update.version.clone().unwrap_or_default()));
+        }
+        Some(if kind == Kind::Service { Offer::Manage } else { Offer::Open })
+    }
+
     /// Keeps focus on a button the page still has, after an install or removal changes them.
     pub fn clamp_detail(&mut self, offers: usize) {
         if let Some(DetailView { focus: DetailFocus::Actions(i), .. }) = self.detail.as_mut() {
@@ -697,6 +728,19 @@ impl Storefront {
     pub fn move_detail(&mut self, action: Action, offers: usize) {
         let Some(detail) = self.detail.as_mut() else { return };
         let shots = detail.data.ready().map_or(0, |d| d.device_screenshots.len());
+        // Within the description and controls, Up and Down scroll before leaving them.
+        match (detail.focus, action) {
+            (DetailFocus::About, Action::Down) => {
+                detail.about_step = (detail.about_step + 1).min(detail.about_steps.get());
+                return;
+            }
+            (DetailFocus::About, Action::Up) if detail.about_step > 0 => {
+                detail.about_step -= 1;
+                return;
+            }
+            _ => {}
+        }
+        detail.about_step = 0;
         detail.focus = match (detail.focus, action) {
             (DetailFocus::Actions(i), Action::Left) => DetailFocus::Actions(i.saturating_sub(1)),
             (DetailFocus::Actions(i), Action::Right) => DetailFocus::Actions((i + 1).min(offers.saturating_sub(1))),
@@ -826,8 +870,8 @@ mod tests {
         })).unwrap());
         s.rebuild();
         assert_eq!(s.rows.iter().map(|r| r.kind).collect::<Vec<_>>(), [RowKind::Hero, RowKind::Shelf]);
-        s.move_home(Action::Down);
-        s.move_home(Action::Right);
+        s.move_home(Action::Down, GRID_COLUMNS);
+        s.move_home(Action::Right, GRID_COLUMNS);
         assert_eq!(s.focused().unwrap().repo, "b");
         // An update arrives: a row is added above, and focus stays on b.
         s.updates = vec![serde_json::from_value(serde_json::json!({
@@ -840,15 +884,15 @@ mod tests {
         assert_eq!(s.focused().unwrap().repo, "b");
         assert_eq!(s.tab, 2, "the list shown stays");
         // L shows the updates instead; Up goes to the hero card and Down back to that list.
-        s.move_home(Action::L);
+        s.move_home(Action::L, GRID_COLUMNS);
         assert!(s.update_all_focused());
-        s.move_home(Action::Up);
+        s.move_home(Action::Up, GRID_COLUMNS);
         assert_eq!(s.focused().unwrap().repo, "h");
-        s.move_home(Action::Down);
-        s.move_home(Action::Right);
+        s.move_home(Action::Down, GRID_COLUMNS);
+        s.move_home(Action::Right, GRID_COLUMNS);
         assert_eq!(s.focused().unwrap().repo, "a");
-        s.move_home(Action::R);
-        s.move_home(Action::R);
+        s.move_home(Action::R, GRID_COLUMNS);
+        s.move_home(Action::R, GRID_COLUMNS);
         assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (2, "b"));
     }
 
@@ -864,20 +908,20 @@ mod tests {
         s.rebuild();
         assert_eq!(s.rows[1].slots(), count, "a list is not cut to one row");
         let focused = |s: &Storefront| s.focused().unwrap().repo.clone();
-        s.move_home(Action::Down);
-        s.move_home(Action::Right);
-        s.move_home(Action::Down);
+        s.move_home(Action::Down, GRID_COLUMNS);
+        s.move_home(Action::Right, GRID_COLUMNS);
+        s.move_home(Action::Down, GRID_COLUMNS);
         assert_eq!(focused(&s), format!("g{}", 1 + GRID_COLUMNS));
-        s.move_home(Action::Down);
+        s.move_home(Action::Down, GRID_COLUMNS);
         assert_eq!(focused(&s), format!("g{}", count - 1), "Down to a shorter last row stops at its end");
-        s.move_home(Action::Down);
-        s.move_home(Action::Right);
+        s.move_home(Action::Down, GRID_COLUMNS);
+        s.move_home(Action::Right, GRID_COLUMNS);
         assert_eq!(focused(&s), format!("g{}", count - 1));
-        s.move_home(Action::Up);
-        s.move_home(Action::Up);
-        s.move_home(Action::Up);
+        s.move_home(Action::Up, GRID_COLUMNS);
+        s.move_home(Action::Up, GRID_COLUMNS);
+        s.move_home(Action::Up, GRID_COLUMNS);
         assert_eq!(focused(&s), "h", "Up from the first row goes to the hero card");
-        s.move_home(Action::Down);
+        s.move_home(Action::Down, GRID_COLUMNS);
         assert_eq!(focused(&s), format!("g{}", count - 1 - 2 * GRID_COLUMNS));
     }
 
@@ -892,6 +936,50 @@ mod tests {
         }
         assert!(s.art.values().all(|a| matches!(a, Art::Loading)));
         assert_eq!(s.art_queue, ["u/failed", "u/evicted"]);
+    }
+
+    #[test]
+    fn the_description_and_controls_scroll_a_step_at_a_time() {
+        let mut s = front();
+        s.open("owner/rocket", Some(card("owner/rocket")));
+        let view = |s: &Storefront| s.detail.as_ref().map(|d| (d.focus, d.about_step)).unwrap();
+        s.move_detail(Action::Down, 1);
+        assert_eq!(view(&s), (DetailFocus::About, 0));
+        s.detail.as_ref().unwrap().about_steps.set(2);
+        s.move_detail(Action::Down, 1);
+        s.move_detail(Action::Down, 1);
+        s.move_detail(Action::Down, 1);
+        assert_eq!(view(&s), (DetailFocus::About, 2), "Down scrolls to the end of the description and controls");
+        s.move_detail(Action::Up, 1);
+        assert_eq!(view(&s), (DetailFocus::About, 1), "Up scrolls back before leaving them");
+        s.move_detail(Action::Up, 1);
+        s.move_detail(Action::Up, 1);
+        assert_eq!(view(&s), (DetailFocus::Actions(0), 0));
+    }
+
+    #[test]
+    fn a_comfortable_list_moves_two_cards_across() {
+        let mut s = front();
+        let gizlets: Vec<_> = (0..5).map(|i| serde_json::json!({ "repo": format!("g{i}"), "id": format!("dev.g{i}"), "name": format!("G{i}") })).collect();
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
+            "hero": [{ "repo": "h", "id": "dev.h", "name": "H" }],
+            "sections": [{ "id": "all", "title": "All", "gizlets": gizlets }],
+        })).unwrap());
+        s.rebuild();
+        let focused = |s: &Storefront| s.focused().unwrap().repo.clone();
+        s.move_home(Action::Down, 2);
+        s.move_home(Action::Right, 2);
+        s.move_home(Action::Right, 2);
+        assert_eq!(focused(&s), "g1", "a row holds two cards");
+        s.move_home(Action::Down, 2);
+        assert_eq!(focused(&s), "g3");
+        s.move_home(Action::Down, 2);
+        assert_eq!(focused(&s), "g4", "Down to a shorter last row stops at its end");
+        s.move_home(Action::Up, 2);
+        s.move_home(Action::Up, 2);
+        assert_eq!(focused(&s), "g0");
+        s.move_home(Action::Up, 2);
+        assert_eq!(focused(&s), "h", "Up from the first row goes to the hero card");
     }
 
     #[test]

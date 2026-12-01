@@ -19,15 +19,24 @@ pub fn toasts(p: &mut Painter, app: &App) {
         let fade_in = ease_out(toast.age / 0.2);
         let fade_out = ((TOAST_SECONDS - toast.age) / 0.3).clamp(0.0, 1.0);
         let a = fade_in.min(fade_out);
-        let text = p.fit(&toast.text, p.w * 0.8, 23.0, Weight::Regular);
-        let tw = p.measure(&text, 23.0, Weight::Regular);
-        let (w, h) = (tw + 48.0, 50.0);
+        // A long message takes more lines rather than being cut short.
+        let mut lines = p.wrap(&toast.text, p.w * 0.8, 23.0, Weight::Regular);
+        if lines.len() > 3 {
+            let rest = lines[2..].join(" ");
+            lines.truncate(2);
+            lines.push(p.fit(&rest, p.w * 0.8, 23.0, Weight::Regular));
+        }
+        let tw = lines.iter().map(|line| p.measure(line, 23.0, Weight::Regular)).fold(0.0, f32::max);
+        let (w, h) = (tw + 48.0, 20.0 + lines.len().max(1) as f32 * 30.0);
         let x = p.w / 2.0 - w / 2.0;
         let ty = y - h + (1.0 - fade_in) * 14.0;
         let bg = if pal.dark { rgb(0x3a404c) } else { rgb(0x262a32) };
-        p.shadow(x, ty, w, h, h / 2.0, 10.0, a * 0.8);
-        p.rect(x, ty, w, h, h / 2.0, alpha(bg, a * 0.97));
-        p.text_center(&text, p.w / 2.0, ty + h / 2.0, 23.0, Weight::Regular, alpha(rgb(0xf3f5f8), a));
+        let radius = 25.0;
+        p.shadow(x, ty, w, h, radius, 10.0, a * 0.8);
+        p.rect(x, ty, w, h, radius, alpha(bg, a * 0.97));
+        for (index, line) in lines.iter().enumerate() {
+            p.text_center(line, p.w / 2.0, ty + 25.0 + index as f32 * 30.0, 23.0, Weight::Regular, alpha(rgb(0xf3f5f8), a));
+        }
         y -= h + 12.0;
     }
 }
@@ -99,14 +108,28 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let rows = kb.rows();
     let (key_h, gap) = (58.0, 8.0);
     let unit = ((p.w - 120.0 + gap) / COLUMNS - gap).min(76.0);
-    let panel_h = 150.0 + rows.len() as f32 * (key_h + gap) + 70.0;
+    // A title too long for one line takes two, in smaller type.
+    let mut title_size = 24.0;
+    let mut title = vec![kb.title.clone()];
+    if p.measure(&kb.title, title_size, Weight::Display) > p.w - 120.0 {
+        title_size = 21.0;
+        title = p.wrap(&kb.title, p.w - 120.0, title_size, Weight::Display);
+        if title.len() > 2 {
+            let rest = title[1..].join(" ");
+            title.truncate(1);
+            title.push(p.fit(&rest, p.w - 120.0, title_size, Weight::Display));
+        }
+    }
+    let extra = (title.len() as f32 - 1.0) * 28.0;
+    let panel_h = 150.0 + extra + rows.len() as f32 * (key_h + gap) + 70.0;
     let top = p.h - panel_h;
     p.rect(0.0, top, p.w, panel_h + 30.0, 26.0, pal.surface);
 
     // Title and field.
-    let title = p.fit(&kb.title, p.w - 120.0, 24.0, Weight::Display);
-    p.text_mid(&title, 60.0, top + 42.0, 24.0, Weight::Display, pal.text);
-    let (fx, fw, fy) = (60.0, p.w - 120.0, top + 70.0);
+    for (index, line) in title.iter().enumerate() {
+        p.text_mid(line, 60.0, top + 42.0 + index as f32 * 28.0, title_size, Weight::Display, pal.text);
+    }
+    let (fx, fw, fy) = (60.0, p.w - 120.0, top + 70.0 + extra);
     p.rect(fx, fy, fw, 58.0, 14.0, pal.surface_hi);
     let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
     let tw = p.text_mid(&shown, fx + 20.0, fy + 29.0, 26.0, Weight::Regular, pal.text);
