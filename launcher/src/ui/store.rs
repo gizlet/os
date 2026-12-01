@@ -441,7 +441,6 @@ fn tab_title(app: &App, kind: RowKind) -> &'static str {
         RowKind::Featured => T::StoreFeatured,
         RowKind::Games => T::Games,
         RowKind::Apps => T::Apps,
-        RowKind::Learning => T::Learning,
         RowKind::Services => T::Services,
         RowKind::Updates => T::StoreUpdates,
     })
