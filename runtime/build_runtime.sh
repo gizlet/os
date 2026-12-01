@@ -5,7 +5,7 @@
 # /in/libraries (raylib and FFmpeg), laid out as
 #
 #   lib/                 glibc with its loader, libglvnd, Mesa, libdrm, ALSA's libasound, raylib,
-#                        GStreamer, FFmpeg, libsoup and their dependencies
+#                        GStreamer, FFmpeg, libsoup, PDFium and their dependencies
 #   lib/dri, lib/gbm     Mesa's drivers and GBM backend
 #   lib/gstreamer-1.0/   GStreamer's plugins
 #   lib/gio/modules/     GIO's TLS module, GnuTLS
@@ -76,7 +76,7 @@ for notice in /in/notices/*; do
     cp "$notice" "$runtime/share/doc/${notice##*/}/copyright"
 done
 
-# Libraries built for the runtime (raylib and FFmpeg), under their SONAMEs.
+# Libraries built or pinned for the runtime (raylib, FFmpeg and PDFium), under their SONAMEs.
 for library in /in/libraries/*; do
     [ -f "$library" ] || continue
     soname=$(readelf -dW "$library" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
@@ -94,7 +94,7 @@ missing=$(find "$runtime/lib" -type f -name '*.so*' | sort | while read -r file;
 done)
 [ -z "$missing" ] || { echo "runtime lacks libraries:" >&2; echo "$missing" >&2; exit 1; }
 
-for required in ld-linux-aarch64.so.1 libc.so.6 libasound.so.2 libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libgbm.so.1 libdrm.so.2; do
+for required in ld-linux-aarch64.so.1 libc.so.6 libasound.so.2 libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 libpdfium.so; do
     [ -e "$runtime/lib/$required" ] || { echo "runtime lacks $required" >&2; exit 1; }
 done
 [ -f "$runtime/share/alsa/alsa.conf" ] || { echo "runtime lacks ALSA's alsa.conf" >&2; exit 1; }

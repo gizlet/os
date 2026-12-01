@@ -73,6 +73,8 @@ pub enum Purpose {
     /// The name of a new child profile.
     ChildName,
     ParentPin(Pin),
+    /// An `ipp://` or `ipps://` printer address.
+    PrinterAddress,
 }
 
 pub enum Outcome {
@@ -122,7 +124,7 @@ impl Keyboard {
 
     /// Whether the text can be hidden: everything but Store searches and links.
     pub fn hideable(&self) -> bool {
-        !matches!(self.purpose, Purpose::StoreSearch | Purpose::StoreLink(_) | Purpose::StoreMirror)
+        !matches!(self.purpose, Purpose::StoreSearch | Purpose::StoreLink(_) | Purpose::StoreMirror | Purpose::PrinterAddress)
     }
 
     /// Plain text in the clear, starting from `current`.

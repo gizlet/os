@@ -79,6 +79,7 @@ fn category_icon(p: &Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Color,
         Category::Store => icons::globe(p, cx, cy, s, c),
         Category::Parental => icons::lock(p, cx, cy, s, c),
         Category::Profiles => icons::person(p, cx, cy, s, c),
+        Category::Printers => icons::printer(p, cx, cy, s, c, hole),
     }
 }
 
@@ -172,7 +173,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if in_content {
         match items.get(sel).map(|i| (&i.id, &i.value)) {
             Some((ItemId::StoreCancel(_), _)) => hints.push(("A", app.t(T::StoreCancelDownload))),
-            Some((_, ItemValue::Slider(_))) | Some((ItemId::Theme | ItemId::Layout | ItemId::SleepAfter, _)) => hints.push(("←→", app.t(T::Change))),
+            Some((_, ItemValue::Slider(_))) | Some((ItemId::Theme | ItemId::Layout | ItemId::SleepAfter | ItemId::PrintPaper, _)) => hints.push(("←→", app.t(T::Change))),
             Some((ItemId::None, _)) | None => {}
             Some((ItemId::WifiNetwork(_), ItemValue::Network { status: Some(_), .. })) => {
                 hints.push(("X", app.t(T::WifiForget)));

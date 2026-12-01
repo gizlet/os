@@ -29,7 +29,8 @@ def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, **kwargs
     vm_test(
         name = name,
         src = Label(":qemu_test.py"),
-        data = [image, flash, Label(":card.py"), Label(":flash_card.sh"), Label("//launcher:pack_release.sh")] +
+        data = [image, flash, Label(":card.py"), Label(":flash_card.sh"), Label(":ipp_printer.py"), Label("//launcher:pack_release.sh"),
+                Label("//examples/print-worksheet:manifest.json"), Label("//examples/print-worksheet:worksheet.js")] +
                ([Label(":ota_fixture.sh")] if ota else []),
         guest_args = [
             "$(rootpath %s)" % image,

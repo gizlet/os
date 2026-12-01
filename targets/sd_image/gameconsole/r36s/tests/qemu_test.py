@@ -27,6 +27,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).parent))
 import card  # noqa: E402
+import ipp_printer  # noqa: E402
 
 PROMPT = b"recovery# "
 # Downloading, verifying and staging a Runtime and Launcher under QEMU's
@@ -976,6 +977,115 @@ def wait_active(unit):
     return f"for i in $(seq 60); do systemctl -q is-active {unit} && break; sleep 1; done; systemctl is-active {unit}"
 
 
+def guest_json(console, command, timeout=600):
+    """Runs COMMAND in the guest and returns its exit status and the JSON it printed."""
+    # The format keeps the marker out of the echoed command line.
+    console.enter(f"{command} > /tmp/out.json; printf 'J%sN:%s:%s\\n' S $? \"$(base64 -w0 /tmp/out.json)\"")
+    console.expect(b"JSN:", timeout)
+    status, data = console.expect(b"\r\n").decode().split(":", 1)
+    console.expect(PROMPT)
+    return int(status), json.loads(base64.b64decode(data)) if data.strip() else None
+
+
+def job_until(console, job, ready, what, timeout=180):
+    """Asks for JOB's status until READY accepts it."""
+    deadline = time.monotonic() + timeout
+    while True:
+        _, report = guest_json(console, f"gizlet print status {job} --json")
+        if ready(report):
+            return report
+        if time.monotonic() > deadline:
+            raise AssertionError(f"print job {job} never {what}: {report}")
+        time.sleep(2)
+
+
+def check_printing(private, kernel, root):
+    """Prints over QEMU's user network to two printers this test runs: an IPP
+    Everywhere printer that reads only PWG raster and an AirPrint printer that
+    reads only Apple raster. Adds both by address, prints the test page and,
+    from the installed Print Worksheet app, its worksheet. Then the printer runs
+    out of paper and gets it back, a job is canceled while the printer prints
+    it, and a job waits for a printer that is off until it is back."""
+    everywhere = ipp_printer.Printer(free_port(), "Everywhere", "image/pwg-raster").start()
+    airprint = ipp_printer.Printer(free_port(), "AirPrint", "image/urf").start()
+    example = Path(__file__).resolve().parents[5] / "examples" / "print-worksheet"
+    manifest = json.loads((example / "manifest.json").read_text())
+    worksheet = gzl({"manifest.json": ((example / "manifest.json").read_bytes(), 0o644),
+                     manifest["entry"]: ((example / "worksheet.js").read_bytes(), 0o755)})
+    a4 = [(2480, 3508, 24, 300)]
+    with boot(private, kernel, root, ssh_port=free_port()) as console:
+        console.expect(PROMPT)
+        console.command("ip addr add 10.0.2.15/24 dev eth0 && ip link set eth0 up")
+        console.enter("test -f /data/device/runtime/1/lib/libpdfium.so && echo pdfium-ok")
+        console.expect(b"\r\npdfium-ok\r\n")
+        console.expect(PROMPT)
+        console.enter(f"gizlet print add ipp://10.0.2.2:{everywhere.port}/ipp/print")
+        console.expect(f"\r\nadded Everywhere at ipp://10.0.2.2:{everywhere.port}/ipp/print\r\n".encode())
+        console.expect(PROMPT)
+        console.enter(f"gizlet print add ipp://10.0.2.2:{airprint.port}/ipp/print --name AirPrint")
+        console.expect(b"\r\nadded AirPrint at ")
+        console.expect(PROMPT)
+        # The first printer added is the profile's default.
+        console.enter("gizlet print default; gizlet print printers")
+        console.expect(b"\r\nEverywhere\r\n")
+        console.expect(b"Everywhere\tready\t")
+        console.expect(PROMPT)
+        # The test page, drawn by PDFium as PWG raster.
+        status, report = guest_json(console, "gizlet print test-page --wait --json")
+        assert status == 0 and report["state"] == "completed", report
+        assert ipp_printer.raster_pages(everywhere.jobs[1]["document"]) == a4
+        assert everywhere.jobs[1]["attributes"]["media"] == ["iso_a4_210x297mm"]
+        print(f"test page: sent after {report['sent_after']:.1f} s, printed after {report['done_after']:.1f} s, "
+              f"worker peak {report['worker_peak_kib']} KiB")
+        # An app prints the worksheet with pictures through the same interface.
+        send(console, worksheet, "/tmp/worksheet.gzl")
+        console.command("gizlet install /tmp/worksheet.gzl")
+        console.enter("gizlet run io.gizlet.print-worksheet --printer AirPrint; echo status-$?")
+        # It exits with status 0 once its job has printed.
+        console.expect(b"\r\nstatus-0\r\n", 600)
+        console.expect(PROMPT)
+        assert ipp_printer.raster_pages(airprint.jobs[1]["document"]) == a4
+        assert airprint.jobs[1]["attributes"]["job-name"] == ["My First Words worksheet"]
+        _, report = guest_json(console, "gizlet print status 2 --json")
+        assert report["app"] == "io.gizlet.print-worksheet", report
+        print(f"worksheet: sent after {report['sent_after']:.1f} s, printed after {report['done_after']:.1f} s, "
+              f"worker peak {report['worker_peak_kib']} KiB")
+        # Out of paper: the job waits and says why, and prints once there is paper.
+        everywhere.reasons = ["media-empty-error"]
+        status, report = guest_json(console, "gizlet print test-page --json")
+        job = report["id"]
+        job_until(console, job, lambda r: r["status"] == "out-of-paper", "reported the empty tray")
+        console.enter("gizlet print printers")
+        console.expect(b"Everywhere\tout-of-paper\t")
+        console.expect(PROMPT)
+        everywhere.reasons = []
+        job_until(console, job, lambda r: r["state"] == "completed", "printed after the paper came back")
+        # Canceled while the printer prints it: the printer cancels it too.
+        everywhere.print_seconds = 300
+        _, report = guest_json(console, "gizlet print test-page --json")
+        job = report["id"]
+        report = job_until(console, job, lambda r: r["printer_job"] is not None, "reached the printer")
+        console.enter(f"gizlet print cancel {job}")
+        console.expect(f"\r\ncanceled print job {job}\r\n".encode())
+        console.expect(PROMPT)
+        assert everywhere.canceled == [report["printer_job"]], everywhere.canceled
+        # A printer that is off: the job waits as offline and prints once it is back.
+        airprint.stop()
+        _, report = guest_json(console, "gizlet print test-page AirPrint --json")
+        job = report["id"]
+        report = job_until(console, job, lambda r: r["status"] == "offline", "reported the printer offline")
+        assert report["state"] == "pending", report
+        airprint.start()
+        job_until(console, job, lambda r: r["state"] == "completed", "printed once the printer was back")
+        console.enter("gizlet print jobs --all")
+        console.expect(f"\r\n{job}\tAirPrint\tcompleted\tGizlet OS test page\r\n".encode())
+        console.expect(PROMPT)
+        console.stop()
+    everywhere.stop()
+    airprint.stop()
+    print("prints to IPP Everywhere and AirPrint raster printers, reports and recovers from faults, cancels and retries")
+
+
 def check_profiles(disk, kernel, root):
     """Two profiles on one card: each keeps its own saves, favorites, home folder, service state and start at
     boot choice, while installed apps and services are shared. A switch stops the current profile's services
@@ -1493,6 +1603,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.stop()
     check_profiles(private, kernel, root)
     check_ssh(private, parts["boot"][1], kernel, root, work)
+    check_printing(private, kernel, root)
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
         check_services_gone(console)
