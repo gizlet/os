@@ -51,21 +51,19 @@ pub enum RowKind {
     Featured,
     Games,
     Apps,
-    Learning,
     Services,
     /// Installed gizlets with an update, after an "Update all" button; shown with none.
     Updates,
 }
 
 impl RowKind {
-    pub const ALL: [RowKind; 6] = [Self::Featured, Self::Games, Self::Apps, Self::Learning, Self::Services, Self::Updates];
+    pub const ALL: [RowKind; 5] = [Self::Featured, Self::Games, Self::Apps, Self::Services, Self::Updates];
 
     /// The gizlet.io section that lists this tab's gizlets first.
     fn section(self) -> Option<&'static str> {
         match self {
             Self::Games => Some("games"),
             Self::Apps => Some("apps"),
-            Self::Learning => Some("learning"),
             Self::Services => Some("services"),
             Self::Featured | Self::Updates => None,
         }
@@ -78,7 +76,6 @@ impl RowKind {
         }
         match g.category.as_deref() {
             Some("game") => Self::Games,
-            Some("learning") => Self::Learning,
             _ => Self::Apps,
         }
     }
@@ -995,10 +992,9 @@ mod tests {
         assert_eq!(s.rows.iter().map(|r| r.kind).collect::<Vec<_>>(), RowKind::ALL);
         assert_eq!(repos(&s, RowKind::Featured), ["h", "t"], "the hero cards, then the staff picks not among them");
         assert_eq!(repos(&s, RowKind::Games), ["b", "h"], "the games section first, then other games");
-        assert_eq!(repos(&s, RowKind::Apps), ["a"]);
-        assert_eq!(repos(&s, RowKind::Learning), ["l"]);
+        assert_eq!(repos(&s, RowKind::Apps), ["a", "l"]);
         assert_eq!(repos(&s, RowKind::Services), ["t"]);
-        assert_eq!(s.rows[5].slots(), 0, "Updates shows without any update");
+        assert_eq!(s.rows.last().unwrap().slots(), 0, "Updates shows without any update");
         assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (0, "h"));
         // Featured is one row: Down goes nowhere, Right goes to the next card.
         s.move_home(Action::Down, GRID_COLUMNS);
@@ -1013,14 +1009,13 @@ mod tests {
             "package": { "file": "a.gzl", "target": "t", "tier": "lite", "size": 1, "sha256": null, "url": null },
         })).unwrap()];
         s.rebuild();
-        assert_eq!(s.rows[5].slots(), 2);
+        assert_eq!(s.rows.last().unwrap().slots(), 2);
         assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (1, "h"));
         for _ in 0..6 {
             s.move_home(Action::R, GRID_COLUMNS);
         }
-        assert_eq!(s.tab, 5, "R stops at the last tab");
+        assert_eq!(s.tab, RowKind::ALL.len() - 1, "R stops at the last tab");
         assert!(s.update_all_focused());
-        s.move_home(Action::L, GRID_COLUMNS);
         s.move_home(Action::L, GRID_COLUMNS);
         s.move_home(Action::L, GRID_COLUMNS);
         s.move_home(Action::L, GRID_COLUMNS);

@@ -30,8 +30,8 @@ pub const TEST_EXIT_SECONDS: f32 = 1.2;
 pub enum Page {
     Home,
     Games,
+    #[serde(alias = "Learning")]
     Apps,
-    Learning,
     Services,
     ServiceDetails,
     /// The Store's home: featured lists and updates.
@@ -51,11 +51,10 @@ pub enum HomeRow {
     Buttons,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeButton {
     Games,
     Apps,
-    Learning,
     Services,
     Store,
     ButtonTest,
@@ -64,14 +63,13 @@ pub enum HomeButton {
 }
 
 impl HomeButton {
-    pub const ALL: [HomeButton; 8] =
-        [Self::Games, Self::Apps, Self::Learning, Self::Services, Self::Store, Self::ButtonTest, Self::Settings, Self::Power];
+    pub const ALL: [HomeButton; 7] =
+        [Self::Games, Self::Apps, Self::Services, Self::Store, Self::ButtonTest, Self::Settings, Self::Power];
 
     pub fn title(self) -> T {
         match self {
             HomeButton::Games => T::Games,
             HomeButton::Apps => T::Apps,
-            HomeButton::Learning => T::Learning,
             HomeButton::Services => T::Services,
             HomeButton::Store => T::Store,
             HomeButton::ButtonTest => T::ButtonTest,
@@ -307,6 +305,8 @@ pub struct ReturnPage {
     pages: Vec<Page>,
     home_row: HomeRow,
     home_button: usize,
+    #[serde(default)]
+    home_shortcut: Option<HomeButton>,
     home_tile: usize,
     home_id: Option<String>,
     grid_tile: usize,
@@ -784,11 +784,12 @@ impl App {
             pages: self.pages.iter().copied().take_while(|page| *page != Page::ProfileDetails).collect(),
             home_row: self.home_row,
             home_button: self.home_button,
+            home_shortcut: HomeButton::ALL.get(self.home_button).copied().filter(|_| !self.kids),
             home_tile: self.home_tile,
             home_id,
             grid_tile: self.grid_tile,
             grid_id: self.pages.iter().rev()
-                .find(|page| matches!(page, Page::Games | Page::Apps | Page::Learning | Page::Services))
+                .find(|page| matches!(page, Page::Games | Page::Apps | Page::Services))
                 .and_then(|page| self.grid_packages_on(*page).nth(self.grid_tile))
                 .map(|package| package.id().to_owned()),
             service_id: self.service_id.clone(),
@@ -807,7 +808,9 @@ impl App {
         }
         self.pages = saved.pages;
         self.home_row = saved.home_row;
-        self.home_button = saved.home_button.min(HomeButton::ALL.len() - 1);
+        let legacy_button = if saved.home_button >= 2 { saved.home_button - 1 } else { saved.home_button };
+        self.home_button = saved.home_shortcut.and_then(|button| HomeButton::ALL.iter().position(|item| *item == button))
+            .unwrap_or_else(|| legacy_button.min(HomeButton::ALL.len() - 1));
         self.home_tile = saved.home_tile;
         self.grid_tile = saved.grid_tile;
         self.service_id = saved.service_id;
@@ -834,7 +837,7 @@ impl App {
         } else {
             self.refocus_favorites(saved.home_id.as_deref());
         }
-        if let Some(&page) = self.pages.iter().rev().find(|page| matches!(page, Page::Games | Page::Apps | Page::Learning | Page::Services)) {
+        if let Some(&page) = self.pages.iter().rev().find(|page| matches!(page, Page::Games | Page::Apps | Page::Services)) {
             let index = saved.grid_id.as_deref()
                 .and_then(|id| self.grid_packages_on(page).position(|package| package.id() == id));
             self.grid_tile = index.unwrap_or_else(|| self.grid_tile.min(self.grid_packages_on(page).count().saturating_sub(1)));
@@ -1094,7 +1097,7 @@ impl App {
         self.apps = self.library.scan();
         self.revision += 1;
         self.refocus_favorites(focused.as_deref());
-        if matches!(self.page(), Page::Games | Page::Apps | Page::Learning) {
+        if matches!(self.page(), Page::Games | Page::Apps) {
             self.refocus_grid(grid_id.as_deref());
         }
     }
@@ -1936,7 +1939,7 @@ impl App {
         }
         match self.page() {
             Page::Home => self.home_input(input),
-            Page::Games | Page::Apps | Page::Learning | Page::Services => self.grid_input(input),
+            Page::Games | Page::Apps | Page::Services => self.grid_input(input),
             Page::Settings => self.settings_input(input),
             Page::ServiceDetails | Page::ProfileDetails => self.details_input(input),
             Page::Store => self.store_input(input),
@@ -2125,13 +2128,9 @@ impl App {
                 }
                 (Action::A, HomeRow::Buttons) => {
                     match HomeButton::ALL[self.home_button] {
-                        button @ (HomeButton::Games | HomeButton::Apps | HomeButton::Learning) => {
+                        button @ (HomeButton::Games | HomeButton::Apps) => {
                             self.grid_tile = 0;
-                            self.push(match button {
-                                HomeButton::Games => Page::Games,
-                                HomeButton::Learning => Page::Learning,
-                                _ => Page::Apps,
-                            });
+                            self.push(if button == HomeButton::Games { Page::Games } else { Page::Apps });
                         }
                         HomeButton::Services => {
                             self.grid_tile = 0;
@@ -2161,7 +2160,6 @@ impl App {
             let category = origin.and_then(|origin| origin.category.as_deref()).or(package.manifest.category.as_deref());
             page == match category {
                 Some("game") => Page::Games,
-                Some("learning") => Page::Learning,
                 _ => Page::Apps,
             }
         });
@@ -2239,7 +2237,7 @@ impl App {
         if changed {
             self.revision += 1;
             self.refocus(focused);
-            if matches!(self.page(), Page::Games | Page::Learning | Page::Apps) {
+            if matches!(self.page(), Page::Games | Page::Apps) {
                 self.refocus_grid(None);
             }
         }
@@ -4222,9 +4220,18 @@ mod tests {
             "repo": "github.com/idy/my-pocket-library", "category": "learning",
             "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
         })).unwrap());
-        assert_eq!(&HomeButton::ALL[..4], &[HomeButton::Games, HomeButton::Apps, HomeButton::Learning, HomeButton::Services]);
+        assert_eq!(&HomeButton::ALL[..3], &[HomeButton::Games, HomeButton::Apps, HomeButton::Services]);
+        assert_eq!(serde_json::from_str::<Page>("\"Learning\"").unwrap(), Page::Apps);
+        let mut old = serde_json::to_value(app.return_page()).unwrap();
+        old.as_object_mut().unwrap().remove("home_shortcut");
+        old["home_button"] = 2.into();
+        old["pages"] = serde_json::json!(["Home", "Learning"]);
+        assert!(app.restore_page(serde_json::from_value(old).unwrap()));
+        assert_eq!(app.page(), Page::Apps);
+        assert_eq!(HomeButton::ALL[app.home_button], HomeButton::Apps);
+        app.grid_input(&press(Action::B));
         app.home_row = HomeRow::Buttons;
-        for (index, (page, expected)) in [(Page::Games, vec![puzzle]), (Page::Apps, vec![legacy]), (Page::Learning, vec![library]), (Page::Services, vec![])].into_iter().enumerate() {
+        for (index, (page, expected)) in [(Page::Games, vec![puzzle]), (Page::Apps, vec![legacy, library]), (Page::Services, vec![])].into_iter().enumerate() {
             app.home_button = index;
             app.home_input(&press(Action::A));
             assert_eq!(app.page(), page);
