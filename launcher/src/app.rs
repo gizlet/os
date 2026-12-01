@@ -196,6 +196,7 @@ pub enum ItemId {
     Clock24,
     TimeZone(String),
     Hostname,
+    RefreshPublicIp,
     RefreshMirror,
     CheckUpdate,
     InstallUpdate,
@@ -889,9 +890,11 @@ impl App {
             || self.page() == Page::ButtonTest
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
-            || (self.page() == Page::Settings
-                && self.focused_category() == Category::System
-                && self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.source_work.is_some()))
+            || (self.page() == Page::Settings && match self.focused_category() {
+                Category::Network => self.source_work.is_some(),
+                Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.source_work.is_some()),
+                _ => false,
+            })
             || self.wifi.scanning
             || self.wifi.connecting.is_some()
             || self.wifi.switching.is_some()
@@ -1210,6 +1213,13 @@ impl App {
         updates.state = UpdateState::Idle;
         updates.source = None;
         self.lookup_source(network::key(&snapshot.network), true);
+    }
+
+    fn refresh_public_ip(&mut self) {
+        let Some(snapshot) = &self.snapshot else { return };
+        if self.source_work.is_none() && (!snapshot.network.is_empty() || !network::SUPPORTED) {
+            self.lookup_source(network::key(&snapshot.network), true);
+        }
     }
 
     /// Reads the services while their page is open, and takes in
@@ -2460,6 +2470,7 @@ impl App {
             }
             ItemId::ParentalEnter(id) if self.parent_unlocked && self.profiles.switching.is_none() => self.ask_switch(id.clone()),
             ItemId::ParentalPin | ItemId::ParentalChild(_) | ItemId::ParentalApp(..) | ItemId::ParentalNewChild | ItemId::ParentalEnter(_) => {}
+            ItemId::RefreshPublicIp => self.refresh_public_ip(),
             ItemId::RefreshMirror => self.refresh_update_mirror(),
             ItemId::CheckUpdate => {
                 if self.source_work.is_none() {
@@ -2805,16 +2816,21 @@ impl App {
 
     fn public_ip_items(&self, items: &mut Vec<Item>) {
         items.push(Item::section(self.t(T::NetworkInternet)));
-        let (ip, country) = match &self.source {
+        let (ip, region) = match &self.source {
             Some(source) => {
                 let unavailable = self.t(T::SourceUnavailable);
                 let ip = source.ip.map(|ip| ip.to_string()).unwrap_or_else(|| unavailable.into());
-                (ip, source.country.as_deref().unwrap_or(unavailable))
+                (ip, source.region.as_deref().unwrap_or(unavailable))
             }
             None => (self.t(T::SourceDetecting).into(), self.t(T::SourceDetecting)),
         };
         items.push(Item::new(ItemId::None, self.t(T::PublicIp), ItemValue::WideInfo(ip)));
-        items.push(Item::new(ItemId::None, self.t(T::IpCountry), ItemValue::WideInfo(country.into())));
+        items.push(Item::new(ItemId::None, self.t(T::IpRegion), ItemValue::WideInfo(region.into())));
+        if self.source_work.is_some() {
+            items.push(Item::new(ItemId::None, self.t(T::PublicIpRefreshing), ItemValue::Busy));
+        } else {
+            items.push(Item::new(ItemId::RefreshPublicIp, self.t(T::PublicIpRefresh), ItemValue::Button));
+        }
     }
 
     fn store_job_result<Done>(&mut self, result: Result<Done, gizlet_launcher::store::Error>) {
@@ -3536,6 +3552,19 @@ mod tests {
             assert!(items.contains(&Item::new(ItemId::None, app.t(label), ItemValue::WideInfo(address.into()))));
         }
         assert!(items.iter().any(|item| item.label == app.t(T::PublicIp)));
+        assert!(items.iter().any(|item| item.label == app.t(T::IpRegion)));
+        let refresh = Item::new(ItemId::RefreshPublicIp, app.t(T::PublicIpRefresh), ItemValue::Button);
+        assert!(items.contains(&refresh));
+        let (send, work) = mpsc::channel();
+        app.source_work = Some(work);
+        app.activate(&refresh);
+        let busy = Item::new(ItemId::None, app.t(T::PublicIpRefreshing), ItemValue::Busy);
+        let items = app.settings_items(Category::Network);
+        assert!(items.contains(&busy));
+        assert!(!items.contains(&refresh));
+        drop(send);
+        app.update_source();
+        assert!(app.settings_items(Category::Network).contains(&refresh));
         assert_eq!(app.snapshot.as_ref().unwrap().ip().as_deref(), Some("10.0.0.2"));
         for category in [Category::System, Category::Store, Category::Wifi] {
             assert!(!app.settings_items(category).iter().any(|item| item.label == app.t(T::PublicIp)), "{category:?}");

@@ -206,7 +206,9 @@ strings! {
     LinkCellular => "移动网络", "Cellular";
     LinkOther => "其他网络", "Other";
     PublicIp => "公网 IP", "Public IP";
-    IpCountry => "IP 国家或地区", "IP country/region";
+    IpRegion => "IP 地区", "IP region";
+    PublicIpRefresh => "刷新公网 IP 和地区", "Refresh public IP and region";
+    PublicIpRefreshing => "正在查询公网 IP 和地区…", "Looking up public IP and region…";
     OtaMirror => "更新镜像", "Update mirror";
     OtaMirrorRefresh => "刷新镜像", "Refresh mirror";
     OtaMirrorRefreshing => "正在查询镜像…", "Looking up mirror…";
