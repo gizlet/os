@@ -1919,16 +1919,6 @@ impl App {
         if self.switching_profile() {
             return true;
         }
-        if self.page() == Page::ProfileDetails && input.pressed(Action::Home) {
-            self.close_profile();
-            return true;
-        }
-        if self.page() == Page::Settings && input.pressed(Action::Home) {
-            self.keyboard = None;
-            self.dialog = None;
-            self.pages.pop();
-            return true;
-        }
         if self.keyboard.is_some() {
             self.keyboard_input(input);
             return true;
@@ -2570,7 +2560,7 @@ impl App {
                             self.focus.in_content = true;
                         }
                     }
-                    Action::B if !cfg!(feature = "gizlet-os") => {
+                    Action::B => {
                         self.pages.pop();
                         return;
                     }
@@ -3728,18 +3718,26 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "gizlet-os")]
-    fn settings_b_returns_to_the_sidebar_and_fn_leaves_settings() {
+    fn settings_b_returns_one_level_at_a_time() {
         let prefix = test_prefix("settings-exit");
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.push(Page::Settings);
-        app.focus.in_content = true;
-        app.handle_input(&press(Action::B), 0.01);
-        assert!(!app.focus.in_content);
-        app.handle_input(&press(Action::B), 0.01);
-        assert_eq!(app.page(), Page::Settings);
-        app.handle_input(&press(Action::Home), 0.01);
-        assert_eq!(app.page(), Page::Home);
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+        for layout in [Layout::Compact, Layout::Comfort] {
+            app.settings.layout = layout;
+            app.handle_input(&press(Action::Start), 0.01);
+            app.focus.category = app.categories().iter().position(|category| *category == Category::Display).unwrap();
+            app.handle_input(&press(Action::A), 0.01);
+            app.handle_input(&press(Action::Home), 0.01);
+            assert_eq!(app.page(), Page::Settings);
+            assert!(app.focus.in_content);
+            app.handle_input(&press(Action::B), 0.01);
+            assert_eq!(app.page(), Page::Settings);
+            assert!(!app.focus.in_content);
+            app.handle_input(&press(Action::Home), 0.01);
+            assert_eq!(app.page(), Page::Settings);
+            app.handle_input(&press(Action::B), 0.01);
+            assert_eq!(app.page(), Page::Home);
+        }
         std::fs::remove_dir_all(prefix).unwrap();
     }
 

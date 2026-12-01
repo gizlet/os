@@ -108,7 +108,7 @@ An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLE
 
 The launcher hands the screen to an app by writing its ID to `/run/gizlet-launch` and quitting. [start.sh](start.sh), the boot entry, then runs the app and starts the launcher again when it exits. On a computer the app opens beside the launcher.
 
-Press Home (the R36S's Fn key) to close the foreground program and return to its caller. The Launcher restores the page, selection, and scroll position from before the handoff. Press Fn to leave system or service settings. B goes back or cancels inside settings. When an app opens another with `gizlet run`, Fn ends the inner run first.
+Press B to go back one level in Launcher Settings. From the category list, B returns to the page that opened Settings. Press Home (the R36S's Fn key) to close a foreground program, including a service's separate settings program, and return to its caller. The Launcher restores the page, selection, and scroll position from before the handoff. When an app opens another with `gizlet run`, Fn ends the inner run first.
 
 `gizlet run` sends the foreground app SIGTERM, then SIGKILL after three seconds if it is still running. Select and Start belong to the app. `gizlet run` listens for Home presses and also checks the device's held keys at least every 20 ms under normal scheduling. If an app exclusively grabs a device, a tap shorter than the polling interval may be missed. If Home is down when the app starts, release it before pressing again. Apps that keep progress should save it on SIGTERM. [Exit](src/supervise.rs)
 
