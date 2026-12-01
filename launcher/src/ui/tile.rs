@@ -2,13 +2,16 @@
 
 use super::home::focus_color;
 use crate::painter::Painter;
-use crate::theme::alpha;
-use raylib_sys::{self as ffi, Color, Vector2};
+use crate::theme::{alpha, rgb};
+use raylib_sys::{self as ffi, Color, Rectangle, Vector2};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 const CORNER_SPAN: f32 = 0.381_966;
 const CORNER_STEPS: usize = 24;
 const PERIMETER_POINTS: usize = 4 * (CORNER_STEPS + 1) + 1;
+const MASK_SCALE: usize = 2;
+const MASK_PAD: usize = 12;
 
 #[derive(Clone, Copy)]
 struct Vertex {
@@ -90,6 +93,121 @@ pub(super) struct Tile {
     pub size: f32,
 }
 
+#[derive(Default)]
+pub(super) struct TileMasks {
+    loaded: HashMap<(usize, u8), ffi::Texture2D>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TileMask(ffi::Texture2D);
+
+fn mask_side(size: usize) -> usize {
+    (size + MASK_PAD * 2) * MASK_SCALE
+}
+
+impl TileMasks {
+    pub fn get(&mut self, size: usize, shadow_alpha: u8) -> Option<TileMask> {
+        let texture = *self.loaded.entry((size, shadow_alpha)).or_insert_with(|| {
+            let side = mask_side(size) as i32;
+            let mut pixels = mask_pixels(size, shadow_alpha);
+            let image = ffi::Image {
+                data: pixels.as_mut_ptr().cast(),
+                width: side,
+                height: side * 3,
+                mipmaps: 1,
+                format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
+            };
+            unsafe {
+                let texture = ffi::LoadTextureFromImage(image);
+                if texture.id != 0 {
+                    ffi::SetTextureFilter(texture, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
+                }
+                texture
+            }
+        });
+        (texture.id != 0).then_some(TileMask(texture))
+    }
+}
+
+impl Drop for TileMasks {
+    fn drop(&mut self) {
+        for texture in self.loaded.values().filter(|texture| texture.id != 0) {
+            unsafe { ffi::UnloadTexture(*texture) };
+        }
+    }
+}
+
+fn mask_pixels(size: usize, shadow_alpha: u8) -> Vec<Color> {
+    let side = mask_side(size);
+    let layer_len = side * side;
+    let mut pixels = vec![alpha(rgb(0xffffff), 0.0); layer_len * 3];
+    let shape = Tile { x: MASK_PAD as f32, y: MASK_PAD as f32, size: size as f32 };
+    let shadow = Tile { y: shape.y + 3.5, ..shape };
+    for step in 1..=4 {
+        let offset = step as f32 * 2.0;
+        let opacity = alpha(Color { a: shadow_alpha, ..rgb(0xffffff) }, 0.2 * (1.0 - offset / 10.0)).a;
+        raster_mask(&shadow, side, offset, |index, coverage| {
+            let pixel = &mut pixels[index];
+            let over = coverage * f32::from(opacity);
+            pixel.a = (over + f32::from(pixel.a) * (1.0 - over / 255.0)).round() as u8;
+        });
+    }
+    raster_mask(&shape, side, 0.0, |index, coverage| {
+        let opacity = (coverage * 255.0).round() as u8;
+        pixels[layer_len + index].a = opacity;
+        pixels[2 * layer_len + index].a = opacity;
+    });
+    raster_mask(&shape, side, -2.0, |index, coverage| {
+        let pixel = &mut pixels[2 * layer_len + index];
+        pixel.a = pixel.a.saturating_sub((coverage * 255.0).round() as u8);
+    });
+    pixels
+}
+
+fn raster_mask(shape: &Tile, side: usize, offset: f32, mut put: impl FnMut(usize, f32)) {
+    let points = contour().map(|vertex| shape.point(vertex, offset, MASK_SCALE as f32));
+    for row in 0..side {
+        let height = row as f32 + 0.5;
+        let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+        for edge in points.windows(2) {
+            let (start, end) = (edge[0], edge[1]);
+            if (start.y <= height && height < end.y) || (end.y <= height && height < start.y) {
+                let x = start.x + (height - start.y) * (end.x - start.x) / (end.y - start.y);
+                left = left.min(x);
+                right = right.max(x);
+            }
+        }
+        for column in left.floor() as usize..(right.ceil() as usize).min(side) {
+            let start = column as f32;
+            put(row * side + column, (right.min(start + 1.0) - left.max(start)).clamp(0.0, 1.0));
+        }
+    }
+}
+
+impl TileMask {
+    fn draw(self, p: &Painter, shape: &Tile, layer: usize, tint: Color) {
+        let width = self.0.width as f32;
+        let source = Rectangle { x: 0.0, y: width * layer as f32, width, height: width };
+        let padding = MASK_PAD as f32;
+        let side = (shape.size + 2.0 * padding) * p.scale;
+        let dest = Rectangle { x: (shape.x - padding) * p.scale, y: (shape.y - padding) * p.scale, width: side, height: side };
+        unsafe { ffi::DrawTexturePro(self.0, source, dest, Vector2 { x: 0.0, y: 0.0 }, 0.0, tint) };
+    }
+
+    pub fn background(self, p: &Painter, shape: &Tile, color: Color) {
+        self.draw(p, shape, 0, Color { a: 255, ..p.pal.shadow });
+        self.draw(p, shape, 1, color);
+    }
+
+    pub fn border(self, p: &Painter, shape: &Tile) {
+        self.draw(p, shape, 2, alpha(p.pal.line, 0.5));
+    }
+
+    pub fn shade(self, p: &Painter, shape: &Tile, color: Color) {
+        self.draw(p, shape, 1, color);
+    }
+}
+
 impl Tile {
     fn point(&self, vertex: Vertex, offset: f32, scale: f32) -> Vector2 {
         Vector2 {
@@ -152,6 +270,20 @@ impl Tile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reusable_mask_has_transparent_padding_and_an_inside_border() {
+        let size = 124;
+        let side = mask_side(size);
+        let pixels = mask_pixels(size, 150);
+        let center = side / 2 * side + side / 2;
+        let inside_top = MASK_PAD * MASK_SCALE * side + side / 2;
+        assert_eq!(pixels[0].a, 0);
+        assert!(pixels[center].a > 0);
+        assert_eq!(pixels[side * side + center].a, 255);
+        assert_eq!(pixels[2 * side * side + center].a, 0);
+        assert_eq!(pixels[2 * side * side + inside_top].a, 255);
+    }
 
     #[test]
     fn store_badge_leaves_room_for_the_tile_border() {

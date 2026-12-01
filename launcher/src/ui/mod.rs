@@ -1,5 +1,6 @@
 //! Draws the launcher's state. Only animation state lives here; every decision is in `app`.
 
+mod art;
 mod chrome;
 mod home;
 mod overlays;
@@ -12,6 +13,7 @@ use crate::app::{App, Page};
 use crate::input::RawPad;
 use crate::painter::Painter;
 use crate::theme;
+use art::{ArtCache, Shape};
 use raylib_sys as ffi;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -65,15 +67,32 @@ impl Icons {
 }
 
 fn load(path: &Path) -> ffi::Texture2D {
-    let empty = ffi::Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 };
-    let Ok(c) = CString::new(path.to_string_lossy().as_bytes()) else {
-        return empty;
-    };
+    let Some(image) = prepare_icon(path) else { return art::empty_texture() };
+    let mut tex = unsafe { ffi::LoadTextureFromImage(image.0) };
+    if tex.id != 0 {
+        unsafe {
+            ffi::GenTextureMipmaps(&mut tex);
+            ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_TRILINEAR as i32);
+        }
+    }
+    tex
+}
+
+struct Image(ffi::Image);
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        unsafe { ffi::UnloadImage(self.0) }
+    }
+}
+
+fn prepare_icon(path: &Path) -> Option<Image> {
+    let c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
     unsafe {
-        let mut image = ffi::LoadImage(c.as_ptr());
-        if !ffi::IsImageValid(image) {
-            ffi::UnloadImage(image);
-            return empty;
+        let mut owned = Image(ffi::LoadImage(c.as_ptr()));
+        let image = &mut owned.0;
+        if !ffi::IsImageValid(*image) {
+            return None;
         }
         let side = image.width.min(image.height);
         if image.width != image.height {
@@ -83,29 +102,21 @@ fn load(path: &Path) -> ffi::Texture2D {
                 width: side as f32,
                 height: side as f32,
             };
-            ffi::ImageCrop(&mut image, crop);
+            ffi::ImageCrop(image, crop);
         }
         let size = side.clamp(128, 512);
         if image.width != size || image.height != size {
-            ffi::ImageResize(&mut image, size, size);
+            ffi::ImageResize(image, size, size);
         }
         let rgba = ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32;
-        ffi::ImageFormat(&mut image, rgba);
-        if !ffi::IsImageValid(image) || image.format != rgba || image.width != size || image.height != size {
-            ffi::UnloadImage(image);
-            return empty;
+        ffi::ImageFormat(image, rgba);
+        if !ffi::IsImageValid(*image) || image.format != rgba || image.width != size || image.height != size {
+            return None;
         }
         let size = size as usize;
         let pixels = std::slice::from_raw_parts_mut(image.data.cast::<ffi::Color>(), size * size);
         tile::clip_icon(pixels, size);
-        let mut tex = ffi::LoadTextureFromImage(image);
-        ffi::UnloadImage(image);
-        if tex.id != 0 {
-            // Icons are drawn far smaller than they are stored.
-            ffi::GenTextureMipmaps(&mut tex);
-            ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_TRILINEAR as i32);
-        }
-        tex
+        Some(owned)
     }
 }
 
@@ -131,105 +142,36 @@ fn round_rect_corners(pixels: &mut [ffi::Color], width: usize, height: usize, ra
     }
 }
 
-/// How Store art is cut: a square icon, or a frame of an aspect ratio whose
-/// corners are rounded by a share of its height, darkened for text when `scrim`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Shape {
-    Icon,
-    Frame { aspect_milli: u32, radius_milli: u32, scrim: bool },
-}
-
-impl Shape {
-    pub fn frame(aspect: f32, radius: f32, scrim: bool) -> Shape {
-        Shape::Frame { aspect_milli: (aspect * 1000.0) as u32, radius_milli: (radius * 1000.0) as u32, scrim }
-    }
-}
-
-/// Store art: icons, covers and screenshots, loaded once per shape and
-/// unloaded when not drawn for a while. Each knows when it arrived, to fade in.
-#[derive(Default)]
-pub struct ArtCache {
-    loaded: HashMap<(PathBuf, Shape), (ffi::Texture2D, f64, f64)>,
-}
-
-/// How long new art takes to fade in, and how long art not drawn stays loaded.
-const ART_FADE: f64 = 0.3;
-const ART_KEEP: f64 = 20.0;
-
-impl ArtCache {
-    /// The art at `path` in `shape`, and how far it has faded in.
-    pub fn get(&mut self, path: &Path, shape: Shape, now: f64) -> Option<(ffi::Texture2D, f32)> {
-        let key = (path.to_path_buf(), shape);
-        if let Some((tex, born, used)) = self.loaded.get_mut(&key) {
-            *used = now;
-            return (tex.id != 0).then(|| (*tex, ((now - *born) / ART_FADE).min(1.0) as f32));
-        }
-        let tex = match shape {
-            Shape::Icon => load(path),
-            Shape::Frame { aspect_milli, radius_milli, scrim } => {
-                load_frame(path, aspect_milli as f32 / 1000.0, radius_milli as f32 / 1000.0, scrim)
-            }
-        };
-        self.loaded.insert(key, (tex, now, now));
-        (tex.id != 0).then_some((tex, 0.0))
-    }
-
-    /// Art still fading in.
-    pub fn fading(&self, now: f64) -> bool {
-        self.loaded.values().any(|(tex, born, _)| tex.id != 0 && now - born < ART_FADE)
-    }
-
-    pub fn prune(&mut self, now: f64) {
-        self.loaded.retain(|_, (tex, _, used)| {
-            let keep = now - *used < ART_KEEP;
-            if !keep && tex.id != 0 {
-                unsafe { ffi::UnloadTexture(*tex) };
-            }
-            keep
-        });
-    }
-}
-
-impl Drop for ArtCache {
-    fn drop(&mut self) {
-        for (tex, _, _) in self.loaded.values().filter(|(t, _, _)| t.id != 0) {
-            unsafe { ffi::UnloadTexture(*tex) };
-        }
-    }
-}
-
 /// An image cut to `aspect` around its center, at most 960 wide, with its
 /// corners rounded by `radius` of its height, and darkened to the left and
 /// bottom for text over it when `scrim`.
-fn load_frame(path: &Path, aspect: f32, radius: f32, scrim: bool) -> ffi::Texture2D {
-    let empty = ffi::Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 };
-    let Ok(c) = CString::new(path.to_string_lossy().as_bytes()) else {
-        return empty;
-    };
+fn prepare_frame(path: &Path, aspect: f32, radius: f32, scrim: bool) -> Option<Image> {
+    let c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
     unsafe {
-        let mut image = ffi::LoadImage(c.as_ptr());
-        if !ffi::IsImageValid(image) || image.width < 2 || image.height < 2 {
-            ffi::UnloadImage(image);
-            return empty;
+        let mut owned = Image(ffi::LoadImage(c.as_ptr()));
+        let image = &mut owned.0;
+        if !ffi::IsImageValid(*image) || image.width < 2 || image.height < 2 || aspect <= 0.0 {
+            return None;
         }
         let (w, h) = (image.width as f32, image.height as f32);
         let crop = if w / h > aspect {
-            let cw = (h * aspect).round();
+            let cw = (h * aspect).round().max(1.0);
             ffi::Rectangle { x: ((w - cw) / 2.0).floor(), y: 0.0, width: cw, height: h }
         } else {
-            let ch = (w / aspect).round();
+            let ch = (w / aspect).round().max(1.0);
             ffi::Rectangle { x: 0.0, y: ((h - ch) / 2.0).floor(), width: w, height: ch }
         };
-        ffi::ImageCrop(&mut image, crop);
-        if image.width > 960 {
-            let height = (960.0 / aspect).round() as i32;
-            ffi::ImageResize(&mut image, 960, height.max(1));
+        ffi::ImageCrop(image, crop);
+        let scale = (960.0 / image.width.max(image.height) as f32).min(1.0);
+        if scale < 1.0 {
+            let width = (image.width as f32 * scale).round().max(1.0) as i32;
+            let height = (image.height as f32 * scale).round().max(1.0) as i32;
+            ffi::ImageResize(image, width, height);
         }
         let rgba = ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32;
-        ffi::ImageFormat(&mut image, rgba);
-        if !ffi::IsImageValid(image) || image.format != rgba {
-            ffi::UnloadImage(image);
-            return empty;
+        ffi::ImageFormat(image, rgba);
+        if !ffi::IsImageValid(*image) || image.format != rgba {
+            return None;
         }
         let (width, height) = (image.width as usize, image.height as usize);
         let pixels = std::slice::from_raw_parts_mut(image.data.cast::<ffi::Color>(), width * height);
@@ -237,13 +179,7 @@ fn load_frame(path: &Path, aspect: f32, radius: f32, scrim: bool) -> ffi::Textur
             darken_for_text(pixels, width, height);
         }
         round_rect_corners(pixels, width, height, radius * height as f32);
-        let mut tex = ffi::LoadTextureFromImage(image);
-        ffi::UnloadImage(image);
-        if tex.id != 0 {
-            ffi::GenTextureMipmaps(&mut tex);
-            ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_TRILINEAR as i32);
-        }
-        tex
+        Some(owned)
     }
 }
 
@@ -358,6 +294,7 @@ pub struct Ui {
     shelf_x: f32,
     /// Store art, and where the Store's pages are scrolled to.
     art: ArtCache,
+    store_tiles: tile::TileMasks,
     /// The list shown under the Store's hero card, and since when.
     store_tab: (usize, f64),
     /// How far the Store's home is scrolled down: where it is going, and where it is.
@@ -407,6 +344,7 @@ impl Ui {
             self.page_since += dt;
         }
 
+        self.art.begin_frame(app.time);
         chrome::background(p);
         match app.page() {
             Page::Home => home::draw(self, p, app, dt),
@@ -419,7 +357,7 @@ impl Ui {
             Page::StoreDetail => store::detail(self, p, app, dt),
             Page::StoreSearch => store::search(self, p, app, dt),
         }
-        self.art.prune(app.time);
+        self.art.end_frame(app.time);
 
         let fade = 1.0 - ease_out(self.page_since / 0.2);
         if fade > 0.0 {
@@ -436,7 +374,7 @@ impl Ui {
         }
 
         before != (self.shelf_x, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.shots_x.to_bits())
-            || self.art.fading(app.time)
+            || self.art.animating(app.time)
             || store::expanding(self, app)
             || app.time - self.store_tab.1 < 0.3
             || self.page_since < 0.2

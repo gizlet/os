@@ -16,6 +16,7 @@ use crate::storefront::{DetailFocus, JobStatus, Load, Offer, RowKind};
 use crate::theme::{alpha, mix, rgb};
 use gizlet_launcher::store::{Error, Summary};
 use raylib_sys::Color;
+use std::ops::Range;
 
 const WHITE: Color = rgb(0xffffff);
 const GRID_TILE: f32 = 124.0;
@@ -41,6 +42,7 @@ const HEADER_H: f32 = 300.0;
 /// How far each Down scrolls through a gizlet's description and controls.
 const ABOUT_STEP: f32 = 160.0;
 const EXPAND: f32 = 0.3;
+const HERO_OVERHANG: f32 = 20.0;
 
 /// A rectangle: x, y, width, height.
 pub type Rect = (f32, f32, f32, f32);
@@ -78,10 +80,35 @@ impl Grid {
         let w = ((p.w - MARGIN * 2.0 - gaps) / self.columns as f32).min(CARD_W_MAX);
         (w, w + CARD_GAP)
     }
+
+    fn visible_slots(self, count: usize, top: f32, shown: (f32, f32)) -> Range<usize> {
+        if shown.1 <= shown.0 {
+            return 0..0;
+        }
+        let cell_h = if self.layout == Layout::Compact { self.cell_h } else { CARD_H };
+        let first = ((shown.0 - top - cell_h) / self.row).ceil().max(0.0) as usize;
+        let last = ((shown.1 - top + 20.0) / self.row).floor();
+        let end = (last + 1.0).max(0.0) as usize;
+        first.saturating_mul(self.columns).min(count)..end.saturating_mul(self.columns).min(count)
+    }
 }
 
 fn tint(a: f32) -> Color {
     alpha(WHITE, a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_slots_keep_partial_rows_and_clamp_to_the_list() {
+        let grid = Grid { layout: Layout::Compact, columns: GRID_COLUMNS, cell_h: CELL_H, row: GRID_ROW, tab_gap: 14.0 };
+        assert_eq!(grid.visible_slots(11, 100.0, (290.0, 400.0)), 5..10);
+        assert_eq!(grid.visible_slots(11, 100.0, (300.0, 500.0)), 5..11);
+        assert!(grid.visible_slots(11, 100.0, (700.0, 750.0)).is_empty());
+        assert!(grid.visible_slots(11, 100.0, (50.0, 60.0)).is_empty());
+    }
 }
 
 fn base_color(p: &Painter, g: &Summary) -> Color {
@@ -96,7 +123,16 @@ fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, prog
     let Tile { x, y, size } = *shape;
     let base = base_color(p, g);
     let status = app.store.job_for(&g.repo).filter(|_| progress).map(|(_, status)| status);
-    shape.background(p, base);
+    let mask = if size == GRID_TILE || size == CARD_ICON {
+        ui.store_tiles.get(size as usize, p.pal.shadow.a)
+    } else {
+        None
+    };
+    if let Some(mask) = mask {
+        mask.background(p, shape, base);
+    } else {
+        shape.background(p, base);
+    }
     let art = app.store.art_path(g.device_icon_url.as_deref()).and_then(|path| ui.art.get(path, Shape::Icon, app.time));
     let shown = art.map_or(0.0, |(_, fade)| ease_out(fade));
     if shown < 1.0 && status.is_none() {
@@ -110,9 +146,18 @@ fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, prog
     if let Some((texture, _)) = art {
         p.texture(texture, x, y, size, size, tint(shown));
     }
-    shape.border(p);
+    if let Some(mask) = mask {
+        mask.border(p, shape);
+    } else {
+        shape.border(p);
+    }
     let Some(status) = status else { return false };
-    shape.shade(p, alpha(rgb(0x000000), 0.55));
+    let shade = alpha(rgb(0x000000), 0.55);
+    if let Some(mask) = mask {
+        mask.shade(p, shape, shade);
+    } else {
+        shape.shade(p, shade);
+    }
     progress_pie(p, x + size / 2.0, y + size / 2.0, size * 0.2, status);
     true
 }
@@ -220,9 +265,11 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     ui.store_y.1 = approach(ui.store_y.1, ui.store_y.0, 18.0, dt);
     let scroll = ui.store_y.1;
     let line = p.h - BOTTOM_H;
-    if lists.start > 0 {
-        p.clip(0.0, TOP_H - 6.0, p.w, line - TOP_H + 6.0);
-        hero(ui, p, app, &store.rows[0].cards, store.cols[0], top - scroll, hero_h, store.row == 0, pop);
+    let hero_top = top - scroll;
+    let hero_clip = TOP_H - 6.0;
+    if lists.start > 0 && hero_top + hero_h + HERO_OVERHANG >= hero_clip {
+        p.clip(0.0, hero_clip, p.w, line - hero_clip);
+        hero(ui, p, app, &store.rows[0].cards, store.cols[0], hero_top, hero_h, store.row == 0, pop);
         p.unclip();
     }
     if !lists.is_empty() {
@@ -232,12 +279,16 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             ui.store_tab = (store.tab, app.time);
         }
         let shown = (y + TAB_H, line);
-        p.clip(0.0, shown.0, p.w, shown.1 - shown.0);
-        match layout.layout {
-            Layout::Compact => grid(ui, p, app, store.tab, grid_y - scroll, on, pop, shown),
-            Layout::Comfort => cards(ui, p, app, layout, store.tab, grid_y - scroll, on, pop, shown),
+        let slots = layout.visible_slots(store.rows[store.tab].slots(), grid_y - scroll, shown);
+        if !slots.is_empty() {
+            p.clip(0.0, shown.0, p.w, shown.1 - shown.0);
+            match layout.layout {
+                Layout::Compact => grid(ui, p, app, store.tab, grid_y - scroll, on, pop, shown, slots.clone()),
+                Layout::Comfort => cards(ui, p, app, layout, store.tab, grid_y - scroll, on, pop, slots.clone()),
+            }
+            p.unclip();
         }
-        p.unclip();
+        prefetch_icons(ui, app, &lists, slots, layout.columns);
         tabs(p, app, y, on, layout.layout);
         scroll_bar(p, top, bottom, scroll, max_scroll);
     }
@@ -249,6 +300,25 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let open = if layout.layout == Layout::Comfort { T::StoreDetails } else { T::Open };
     hints.push(("A", app.t(if store.update_all_focused() { T::StoreUpdateAll } else { open })));
     chrome::hints(p, app, &hints);
+}
+
+fn prefetch_icons(ui: &mut Ui, app: &App, lists: &Range<usize>, slots: Range<usize>, columns: usize) {
+    let store = &app.store;
+    let mut prefetch = |tab: usize, range: Range<usize>| {
+        let row = &store.rows[tab];
+        for slot in range.start..range.end.min(row.slots()) {
+            let url = row.card(slot).and_then(|card| card.device_icon_url.as_deref());
+            if let Some(path) = store.art_path(url) {
+                ui.art.prefetch(path, Shape::Icon, app.time);
+            }
+        }
+    };
+    prefetch(store.tab, slots.start..slots.end + columns);
+    prefetch(store.tab, slots.start.saturating_sub(columns)..slots.start);
+    for tab in [store.tab.checked_sub(1), Some(store.tab + 1)].into_iter().flatten().filter(|tab| lists.contains(tab)) {
+        let focus = store.cols[tab] / columns * columns;
+        prefetch(tab, focus..focus + 2 * columns);
+    }
 }
 
 /// What the home shows without lists: loading, offline or unreachable.
@@ -466,7 +536,7 @@ fn comfort_tab(p: &mut Painter, app: &App, y: f32, focused: bool, (left, right):
 /// sliding in from the side L or R came from. Only rows within `shown`, the
 /// top and bottom of what shows, are drawn.
 #[allow(clippy::too_many_arguments)]
-fn grid(ui: &mut Ui, p: &mut Painter, app: &App, r: usize, top: f32, focused: bool, pop: f32, shown: (f32, f32)) {
+fn grid(ui: &mut Ui, p: &mut Painter, app: &App, r: usize, top: f32, focused: bool, pop: f32, shown: (f32, f32), slots: Range<usize>) {
     let pal = p.pal;
     let row = &app.store.rows[r];
     let updates = row.kind == RowKind::Updates;
@@ -475,31 +545,38 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, r: usize, top: f32, focused: bo
     let col = app.store.cols[r];
     let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
     let x0 = MARGIN + slide * 40.0;
-    for slot in 0..row.slots() {
+    for slot in slots {
         let x = x0 + (slot % GRID_COLUMNS) as f32 * step;
         let ty = top + (slot / GRID_COLUMNS) as f32 * GRID_ROW;
-        if ty + CELL_H < shown.0 || ty - 20.0 > shown.1 {
-            continue;
-        }
         let on = focused && slot == col;
+        let overhang = if on { 14.0 } else { 8.0 };
+        let tile_visible = ty - overhang < shown.1 && ty + size + 12.0 > shown.0;
         let label_c = if on { pal.text } else { pal.dim };
         let shape = Tile { x, y: ty, size };
         let Some(g) = row.card(slot) else {
             // "Update all": a button the size of a tile.
-            shape.background(p, pal.accent);
-            icons::restart(p, x + size / 2.0, ty + size / 2.0, size * 0.42, pal.on_accent);
-            if on {
-                shape.focus(p, pop);
+            if tile_visible {
+                if let Some(mask) = ui.store_tiles.get(size as usize, pal.shadow.a) {
+                    mask.background(p, &shape, pal.accent);
+                } else {
+                    shape.background(p, pal.accent);
+                }
+                icons::restart(p, x + size / 2.0, ty + size / 2.0, size * 0.42, pal.on_accent);
+                if on {
+                    shape.focus(p, pop);
+                }
             }
             let label = p.fit(app.t(T::StoreUpdateAll), step - 6.0, 21.0, Weight::Regular);
             p.text_center(&label, x + size / 2.0, ty + size + 24.0, 21.0, Weight::Regular, label_c);
             continue;
         };
-        if !tile(ui, p, app, g, &shape, true) {
+        if tile_visible && !tile(ui, p, app, g, &shape, true) {
             badge(p, app, g, &shape);
         }
         if on {
-            shape.focus(p, pop);
+            if tile_visible {
+                shape.focus(p, pop);
+            }
             ui.card_rect = Some((x, ty, size, size));
         }
         let name = p.fit(g.name_for(app.lang_code()), step - 6.0, 21.0, if on { Weight::Bold } else { Weight::Regular });
@@ -532,19 +609,16 @@ fn localized_title(app: &App, row: &crate::storefront::Row) -> String {
 /// The list shown in the comfortable layout: wide cards, `layout.columns`
 /// across, sliding in like the compact grid. Only rows within `shown` are drawn.
 #[allow(clippy::too_many_arguments)]
-fn cards(ui: &mut Ui, p: &mut Painter, app: &App, layout: Grid, r: usize, top: f32, focused: bool, pop: f32, shown: (f32, f32)) {
+fn cards(ui: &mut Ui, p: &mut Painter, app: &App, layout: Grid, r: usize, top: f32, focused: bool, pop: f32, slots: Range<usize>) {
     let row = &app.store.rows[r];
     let updates = row.kind == RowKind::Updates;
     let (w, step) = layout.card_w(p);
     let col = app.store.cols[r];
     let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
     let x0 = MARGIN + slide * 40.0;
-    for slot in 0..row.slots() {
+    for slot in slots {
         let x = x0 + (slot % layout.columns) as f32 * step;
         let y = top + (slot / layout.columns) as f32 * layout.row;
-        if y + CARD_H < shown.0 || y - 20.0 > shown.1 {
-            continue;
-        }
         let on = focused && slot == col;
         match row.card(slot) {
             Some(g) => comfort_card(ui, p, app, g, (x, y, w, CARD_H), on, pop, updates),
