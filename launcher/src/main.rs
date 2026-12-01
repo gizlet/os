@@ -23,6 +23,7 @@ mod icons;
 mod input;
 mod keyboard;
 mod painter;
+mod printers;
 mod script;
 mod sound;
 mod storefront;

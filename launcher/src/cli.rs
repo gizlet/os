@@ -95,7 +95,7 @@ pub fn main(args: &[String]) -> i32 {
     let library = Library::open();
     let status = match (command, rest) {
         ("help" | "--help" | "-h", _) => {
-            println!("{USAGE}");
+            println!("{USAGE}\n\nPrinting:\n{}", crate::print::cli::USAGE);
             if cfg!(feature = "gizlet-os") {
                 println!("\nOn Gizlet OS:\n  update FILE|HTTPS_URL  install a signed Launcher and CLI update\n  system reload-runtime FILE.sqfs\n                         activate a local runtime image for new launches\n  system ota status|check|install TAG\n                         check or stage an official device update");
             }
@@ -116,6 +116,7 @@ pub fn main(args: &[String]) -> i32 {
         ("service" | "services", rest) => service(&library, rest),
         ("store", rest) => store_command(&library, rest),
         ("profile" | "profiles", rest) => profile(&library, rest),
+        ("print", rest) => crate::print::cli::main(rest),
         ("install" | "uninstall" | "remove" | "list" | "run" | "start" | "target", _) => {
             Err(format!("wrong arguments for {command}\n{USAGE}"))
         }
@@ -368,6 +369,10 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
         }
         // Run by gizlet-services.service at boot.
         ["boot"] => {
+            // Print jobs left from before the restart go on.
+            if let Err(error) = crate::print::spool::Spool::new(library.prefix()).resume() {
+                eprintln!("gizlet: cannot resume printing: {error}");
+            }
             let started = library.boot_services()?;
             if !started.is_empty() {
                 println!("started {}", started.join(" "));

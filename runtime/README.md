@@ -4,13 +4,15 @@ A Gizlet runtime is the set of libraries that launchers and apps run against, se
 
 Runtime 1 holds Debian trixie's own builds of glibc, Mesa 25.0, libdrm and their dependencies, locked in [packages.lock.json](packages.lock.json) from [packages.json](packages.json) with `"required": false`, so it carries libraries only. Mesa brings every Gallium driver Debian builds, Panfrost among them, and llvmpipe, which renders on the CPU where no GPU driver is available. llvmpipe compiles shaders with LLVM at run time, so the runtime carries libLLVM 19.
 
+The runtime carries PDFium from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) `chromium/8193`, built without V8 and XFA. The Launcher's CLI loads it to print. Its license and those of the libraries built into it are in `share/doc/pdfium/copyright`. [Manifest](../third_party/pdfium/repositories.bzl)
+
 The runtime provides raylib 6.0 as `libraylib.so.600`, built for DRM with OpenGL ES 3.0 through EGL and GBM. It uses the launcher's vendored raylib-sys sources and presents frames by flipping scanout buffers. Apps can link against the runtime library with `-l:libraylib.so.600` and run through `gizlet-run`. [raylib build](build_raylib.sh)
 
 A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read-only SquashFS image that every profile shares. `gizlet-mount-data` mounts every `runtime/*.sqfs` beside its file, so runtime 1 appears at `/data/device/runtime/1`:
 
 | Path | Contents |
 | --- | --- |
-| `lib/` | glibc with its loader `ld-linux-aarch64.so.1`, libglvnd's `libEGL.so.1` and `libGLESv2.so.2`, Mesa's `libEGL_mesa.so.0`, `libgbm.so.1` and `libgallium`, libdrm, LLVM, raylib |
+| `lib/` | glibc with its loader `ld-linux-aarch64.so.1`, libglvnd's `libEGL.so.1` and `libGLESv2.so.2`, Mesa's `libEGL_mesa.so.0`, `libgbm.so.1` and `libgallium`, libdrm, LLVM, raylib, and PDFium's `libpdfium.so`, which draws PDF pages for printers that read only raster |
 | `lib/dri/`, `lib/gbm/` | Mesa's drivers and its GBM backend |
 | `share/glvnd/egl_vendor.d/` | The EGL vendor file naming Mesa |
 | `share/doc/PACKAGE/copyright` | Each package's copyright and license |

@@ -1,0 +1,14 @@
+{
+  "schema": 2,
+  "kind": "app",
+  "id": "io.gizlet.print-worksheet",
+  "name": "Print Worksheet",
+  "names": { "zh-CN": "单词练习纸" },
+  "version": "0.1.0",
+  "runtime": 1,
+  "target": "aarch64-unknown-linux-gnu",
+  "tier": "lite",
+  "entry": "bin/worksheet.js",
+  "color": "#3d7cc8",
+  "description": "Prints an A4 vocabulary worksheet with pictures, to test printing."
+}

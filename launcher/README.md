@@ -10,7 +10,7 @@ Pages are laid out in logical units: the screen is 720 units tall and at least 9
 | Apps | A grid of installed apps. Press A to launch the selected app. |
 | Services | A grid of installed `.gzl` background services. Press A to see the selected service's status, running and start-at-boot controls. |
 | Store | Featured cards and lists from gizlet.io, updates, search (Y), lookup by GitHub repository or Short ID (X), and each gizlet's page |
-| Settings | Network, Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, system information and updates, parental controls, and profiles |
+| Settings | Network, Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, printers, system information and updates, parental controls, and profiles |
 | Button test | A handheld drawn from primitives that lights up with every button, stick and trigger; hold Back to leave |
 
 Use the direction buttons to move through either grid and L/R to change pages. Press X to star or unstar the selected package. The Launcher remembers these choices across restarts, in the current profile. A starred service opens its controls from Home.
@@ -137,6 +137,7 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet profile switch PROFILE` | Stops the current profile's services, then restarts into PROFILE |
 | `gizlet profile delete PROFILE --yes` | Deletes a profile other than the current one, with all its data; without `--yes` it says what would be deleted |
 | `gizlet system reload-runtime FILE.sqfs` | Activates a local runtime 1 image for new launches on Gizlet OS as root |
+| `gizlet print ...` | Adds printers, prints PDFs and follows or cancels jobs. See [Printing](#printing) |
 
 See [Activating a new build](../runtime/README.md#activating-a-new-build) for runtime updates.
 
@@ -205,6 +206,53 @@ Every service provides a settings program, its own full-screen interface for sig
 ### Uninstalling
 
 `gizlet uninstall ID` first turns off start at boot in the current profile, then stops the service and every process in its control group and checks that none remain. It then removes the unit and deletes the package and the runtime folder. Every profile keeps its state folder and boot choice, so installing the service again goes on from there. Apps, their saves, other services and system services are untouched. If a step fails, it stops there and says what is left and what to do. If the service cannot be stopped, nothing is deleted, and it no longer starts at boot: restart the device, then uninstall again. If a file cannot be deleted, the service is already stopped, unregistered and no longer listed: fix the file and uninstall again. Until then it cannot be installed again. If an update is cut short before its new version is confirmed to start, the next `gizlet` command or boot puts the previous version back, and starts it again if it was running earlier in the same boot. A new service whose first start was cut short is removed again before boot could start it, and an uninstall cut short is finished.
+
+## Printing
+
+Gizlet OS prints to printers on the local network that support IPP Everywhere or AirPrint, without drivers. Printing lives in the Launcher's CLI and Gizlet runtime 1, so a system update brings it. [Printing](src/print/mod.rs) · [Queue](src/print/spool.rs)
+
+### Settings → Printers
+
+- **Printers** lists the printers added and what each reports: Ready, Printing, Offline, Out of paper, Paper jam, Cover open, or Out of ink or toner. Select one to print a test page, make it this profile's default printer or remove it. Removing a printer cancels its waiting jobs.
+- **Default paper** sets this profile's paper: A4, Letter, A5, B5 (JIS), Legal or 4×6 in photo. Press Left or Right, or A, to change it.
+- **Print queue** shows the jobs not yet finished and the last three that did. Select a waiting or printing job to cancel it.
+- **Nearby printers** lists the printers that answer a multicast DNS search for `_ipp._tcp` and `_ipps._tcp` on every network interface. Select one to add it. **Search again** repeats the search. **Add by address** takes an `ipp://` or `ipps://` address, such as `ipp://192.168.1.20/ipp/print`, for a printer that does not announce itself.
+
+Adding a printer asks it for its attributes, which must offer PDF, PWG raster (IPP Everywhere) or Apple raster (AirPrint). An encrypted `ipps://` address is preferred, then the printer's `.local` name, then its IPv4 address. Printers sign their own certificates, so the connection is encrypted without checking the certificate. The first printer added becomes the default of a profile without one. Without a default, a profile prints to the printer added first, so a child profile, which cannot open Settings, can always print.
+
+### Printing from apps
+
+Apps print a PDF with `gizlet print submit`. The job takes the current profile's default printer and paper unless the app names others, and the app's `GIZLET_APP_ID` is recorded with it. Kids mode allows printing; each app decides when to offer it. Add `--json` to any listing for a machine-readable answer. [Commands](src/print/cli.rs) · [Example app](../examples/print-worksheet)
+
+| Command | Does |
+| --- | --- |
+| `gizlet print submit FILE.pdf\|- [OPTIONS] [--wait] [--json]` | Queues a PDF of up to 64 MB and prints the job's ID. `--printer NAME`, `--title TEXT`, `--copies 1-99`, `--media` (a PWG name such as `iso_a4_210x297mm`, or `A4`), `--sides one-sided\|two-sided-long-edge\|two-sided-short-edge`, `--color color\|monochrome` and `--quality draft\|normal\|high`. `--wait` returns when the job ends and fails unless it printed |
+| `gizlet print status JOB [--json]` | The job's state (`pending`, `processing`, `completed`, `canceled` or `aborted`), pages prepared, the printer's job ID and, while unfinished, `status`: `ready`, `printing`, `offline`, `out-of-paper`, `jam`, `door-open`, `out-of-ink` or `stopped` |
+| `gizlet print jobs [--all] [--json]` | The jobs not finished, or the 20 most recent too |
+| `gizlet print cancel JOB` | Cancels a job: at once while it waits, and on the printer too once it has it |
+| `gizlet print printers [--json]` | The printers added, with their state and the default |
+| `gizlet print discover [--json]` | Searches the network for printers |
+| `gizlet print add NAME\|URI [--name NAME]` | Adds a printer found nearby by its name, or at an address |
+| `gizlet print remove PRINTER` | Removes a printer and cancels its jobs |
+| `gizlet print default [PRINTER]`, `gizlet print paper [MEDIA]` | Shows or sets this profile's default printer or paper |
+| `gizlet print test-page [PRINTER] [--wait]` | Prints the test page |
+
+### How jobs print
+
+The printers belong to the device, like Wi-Fi networks, and the defaults to the profile:
+
+| Path | Holds |
+| --- | --- |
+| `/data/device/print/printers.json` | The printers added, with what each said it supports |
+| `/data/device/print/jobs/<id>.json` | A job: printer, options, state, reasons, pages, and how long it took |
+| `/data/device/print/jobs/<id>.pdf` | Its document until it prints, is canceled or fails |
+| `/run/gizlet/profile/print.ini` | The profile's default printer and paper |
+
+A job starts a worker, `gizlet print worker`, which systemd runs as a transient `gizlet-print-*` unit, so printing goes on while an app has the screen. The worker sends one job at a time and stops after 20 seconds with nothing to do. A printer that reads PDF gets the document as it is. Otherwise PDFium, from runtime 1, draws each page at the printer's resolution nearest above 300 dpi, 256 rows at a time, in color or gray as the printer and the job allow. The pages go out as PWG raster or Apple raster, turned for the back of the sheet as the printer asks when printing on both sides. Pages are shrunk to fit the paper and centered, never enlarged, and a landscape page turns.
+
+After sending a job, the worker asks the printer about it every two seconds and records the printer's state reasons on it, so an app or Settings sees an empty tray, a jam or an open cover while the job waits. A printer that does not answer leaves the job waiting as offline; it is tried every 15 seconds until the printer has not answered for an hour. A job whose answer is lost after the printer has received all of it is not sent again blindly: each job goes out with its own `requesting-user-name`, and the worker looks for it in the printer's job list first. If the printer does not list the job, it may still have printed it and forgotten it, so the job is never sent again on a guess: it ends with a message to check the printer and print again, or as canceled if it was being canceled. The IPP version a printer answers, 2.0 or 1.1, is kept with it and used for every request. Jobs go on after a restart: at boot `gizlet service boot`, and the Launcher when it starts, start a worker for unfinished jobs, and a job the printer had already accepted is followed there rather than sent again. Canceling a job the printer has sends Cancel-Job, again on each check until the printer confirms; if the printer has finished it already, the job ends as the printer reports. A job ends as failed, with a message to check the printer, when the printer keeps it unfinished for a day or stops answering for an hour after accepting it. Each finished job records the seconds until the printer had it (`sent_after`) and until it finished (`done_after`), and the worker's peak memory (`worker_peak_kib`).
+
+On a computer the queue is under the launcher's data folder, and the worker runs as a child process of its own. Set `GIZLET_PDFIUM` to a PDFium library, such as one from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries), to print to raster printers.
 
 ## Updating the Launcher and CLI
 

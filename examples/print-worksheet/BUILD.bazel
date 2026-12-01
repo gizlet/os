@@ -1,0 +1,7 @@
+package(default_visibility = ["//visibility:public"])
+
+# Print Worksheet, which the QEMU test installs to print through an app.
+exports_files([
+    "manifest.json",
+    "worksheet.js",
+])

@@ -17,6 +17,7 @@ Cards made before local profiles require a full image write. Back up any files y
 - **Kids mode.** A parent sets a PIN, marks a profile as a child's and chooses the apps that child may open. A child profile gets its own page with large Brightness, Volume, Power and Parent buttons, and no Store, Services or other Settings. [Kids mode](launcher/README.md#kids-mode)
 - **Handheld power controls.** See battery charge and estimated time remaining, set separate idle sleep timers for battery and charging, and suspend from the Power menu.
 - **Local profiles.** Everyone who plays on the handheld can have a profile with their own Launcher settings, favorites, saves, service state and home folder, while installed apps and services are shared. Switch profiles from Settings; the handheld restarts into the new one.
+- **Network printing.** Find IPP Everywhere and AirPrint printers on the network from **Settings → Printers**, or add one by its `ipp://` address. Set each profile's default printer and paper, print a test page, follow and cancel jobs, and see when a printer is offline, out of paper or jammed. Apps print PDFs with `gizlet print`.
 - **Two-card storage.** The read-only system runs from TF1, and the data partition keeps installed apps, profiles, and settings. TF2 mounts at `/media/tf2` for user files such as games. Settings → Storage shows the capacity and usage of both data volumes.
 - **Signed Launcher, Runtime and system updates.** Updates download in the background, even while an app runs. Check the signature, then restart from Settings to try the new pair. If the new Launcher fails to start, the system restores the previous pair.
 
@@ -109,6 +110,7 @@ Desktop captures use the R36S's 4:3 layout. The Launcher uses a sample app libra
 - `services/` — The session, audio-jack and power programs and their systemd units
 - `runtime/` — The versioned environment for running Gizlet apps
 - `launcher/` — The Gizlet launcher
+- `examples/` — Example apps, such as Print Worksheet, which tests printing
 - `targets/` — Card image assembly, service selection and per-image tests
 - `third_party/` — Pinned upstream sources and licenses
 - `devops/` — Bazel rules and build VM, release scripts and encrypted release credentials
