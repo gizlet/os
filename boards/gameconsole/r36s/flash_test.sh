@@ -24,12 +24,12 @@ case "$1 ${2#/dev/}" in
 esac
 STUB
 chmod +x "${stub}/diskutil"
-eval "$(sed -n '/^disk_identity()/,/^}/p' "${script}")"
+GIZLET_FLASH_LIB=1 source "${script}"
 os=mac
 export PATH="${stub}:${PATH}"
 
 identity=$(disk_identity /dev/disk9)
-case "${identity}" in *168BB977*disk9s3* | *disk9s3*168BB977*) ;; *) echo "FAIL: incomplete identity: ${identity}"; exit 1 ;; esac
+case "${identity}" in *disk9s3*168BB977*) ;; *) echo "FAIL: incomplete identity: ${identity}"; exit 1 ;; esac
 echo "ok: a card ending in an ext4 partition without a UUID"
 
 if identity=$(DISKUTIL_FAIL=1 disk_identity /dev/disk9); then
@@ -38,7 +38,6 @@ if identity=$(DISKUTIL_FAIL=1 disk_identity /dev/disk9); then
 fi
 echo "ok: a failing diskutil fails disk_identity"
 
-eval "$(sed -n '/^main()/,/^}/p' "${script}")"
 unset GIZLET_IMAGE_URL GIZLET_CHECKSUM_URL GIZLET_RELEASE
 choose_language() { :; }
 find_disks() { :; }
@@ -57,5 +56,5 @@ for mode in update erase; do
     actual=$(GIZLET_IMAGE_URL="$release_image" main "--${mode}")
     expected=$(printf '%s\n' "$mode" "$release_image" write)
     [ "$actual" = "$expected" ] || { echo "FAIL: unexpected online ${mode} flow: ${actual}"; exit 1; }
-    echo "ok: local and online ${mode} reach the writer without a display prompt"
+    echo "ok: local and online ${mode} reach the writer"
 done

@@ -107,11 +107,13 @@ choose_language() {
 # disk_bytes DEVICE: the size of a whole disk in bytes.
 disk_bytes() {
     if [ "${os}" = mac ]; then
-        diskutil info "$1" | sed -n 's/.*Disk Size:.*(\([0-9]*\) Bytes).*/\1/p'
+        diskutil info "$1" | info_bytes
     else
         lsblk -dbno SIZE "$1"
     fi
 }
+# info_bytes: the disk size in bytes from diskutil info's output on stdin.
+info_bytes() { sed -n 's/.*Disk Size:.*(\([0-9]*\) Bytes).*/\1/p'; }
 
 # whole_disk DEVICE: succeeds for a whole disk, not one of its partitions.
 whole_disk() {
@@ -176,7 +178,7 @@ find_disks() {
             media=$(printf '%s\n' "${info}" | awk -F': *' '/Media Name/ {print $2; exit}')
             volumes=$(diskutil list "${d}" | awk '$1 ~ /^[0-9]+:$/ {n = ""; for (i = 3; i < NF - 2; i++) n = n (n == "" ? "" : " ") $i; if (n != "") printf "%s,", n}')
             disks+=("${d}")
-            sizes+=("$(disk_bytes "${d}")")
+            sizes+=("$(printf '%s\n' "${info}" | info_bytes)")
             labels+=("${size}  ${media}  [${volumes%,}]")
         done
     else
@@ -267,7 +269,12 @@ confirm_update() {
     say ''
     say "$(m 'Selected:' '已选择：') ${disk}  ${label}"
     say "$(m 'Gizlet OS on this card will be updated. Its boot and system partitions are replaced; the data partition, with installed programs, saves, Wi-Fi networks and settings, is kept.' '将更新这张卡上的 Gizlet OS：替换启动分区和系统分区，保留数据分区，包括已安装的程序、存档、Wi-Fi 网络和设置。')"
-    case "$(ask "$(m 'Update it? [y/N]: ' '确定更新？[y/N]：')")" in
+    confirm "$(m 'Update it? [y/N]: ' '确定更新？[y/N]：')"
+}
+
+# confirm PROMPT: goes on after a yes, and cancels otherwise.
+confirm() {
+    case "$(ask "$1")" in
         y | Y | yes | YES) ;;
         *) die "$(m 'cancelled' '已取消')" ;;
     esac
@@ -285,10 +292,7 @@ confirm_erase() {
         *ROMS*) say "$(m 'WARNING: this looks like a stock ArkOS card. Its games will be lost; keep it as a backup if you can.' '警告：这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。建议保留它作备份，换一张卡。')" ;;
     esac
     say "$(m 'ALL DATA on this disk will be ERASED and cannot be recovered.' '这个磁盘上的所有数据都会被清除，无法恢复。')"
-    case "$(ask "$(m 'Erase it? [y/N]: ' '确定清除？[y/N]：')")" in
-        y | Y | yes | YES) ;;
-        *) die "$(m 'cancelled' '已取消')" ;;
-    esac
+    confirm "$(m 'Erase it? [y/N]: ' '确定清除？[y/N]：')"
     say ''
     say "$(m "To confirm, type the disk name: ${disk_name}" "请输入磁盘名称以确认：${disk_name}")"
     [ "$(ask '> ')" = "${disk_name}" ] || die "$(m 'the name does not match; cancelled' '名称不一致，已取消')"
@@ -382,7 +386,7 @@ write_card() {
 grown_mbr() {
     entry=478 # partition 3 of the four at byte 446
     head -c 512 "$1" > "$3.orig"
-    start=$(od -An -tu4 -j $((entry + 8)) -N 4 "$3.orig" | tr -d ' ')
+    start=$(u32 "$3.orig" $((entry + 8)))
     type=$(od -An -tu1 -j $((entry + 4)) -N 1 "$3.orig" | tr -d ' ')
     sectors=$(( ($2 / 512) / 2048 * 2048 - start ))
     [ $((start + sectors)) -le 4294967295 ] || sectors=$((4294967295 - start))
@@ -460,7 +464,7 @@ card_dd() {
 # user's own on the boot partition are put back.
 update_card() {
     head -c 512 "${raw}" > "${work}/image-mbr"
-    start=$(od -An -tu4 -j 486 -N 4 "${work}/image-mbr" | tr -d ' ')
+    start=$(u32 "${work}/image-mbr" 486)
     [ "${start}" -gt 2048 ] && [ $((start % 2048)) = 0 ] || die "$(m 'unexpected partition table in the image' '镜像的分区表不符合预期')"
     dd if="${raw}" of="${work}/image-super" bs=512 skip=$((start + 2)) count=2 2>/dev/null
     ${sudo} dd if="${target}" of="${work}/card-mbr" bs=512 count=1 2>/dev/null
@@ -483,6 +487,8 @@ update_card() {
 
 # mbr_bytes FILE OFFSET COUNT: the bytes in hex.
 mbr_bytes() { od -An -tx1 -v -j "$2" -N "$3" "$1" | tr -d ' \n'; }
+# u32 FILE OFFSET: the 32-bit little-endian number at OFFSET.
+u32() { od -An -tu4 -j "$2" -N 4 "$1" | tr -d ' '; }
 
 # updated_mbr IMAGE_MBR CARD_MBR IMAGE_SUPER CARD_SUPER OUT: writes to OUT the
 # image's first sector with the card's own partition 3 entry, which the card
@@ -558,25 +564,23 @@ save_boot_files() {
     kept='' boot_backup=''
     keep=$(mktemp -d "${TMPDIR:-/tmp}/gizlet-boot-files.XXXXXX") || die "$(m 'cannot create a temporary directory; nothing was written' '无法创建临时目录，没有写入任何内容')"
     # The update rewrites the boot partition, so its files must be kept first.
-    if ! mount_boot ro; then
-        rm -rf "${keep}"
-        die "$(m "cannot read the boot partition ${part} to keep its authorized_keys and setup.ini; nothing was written" "无法读取启动分区 ${part}，不能保留上面的 authorized_keys 和 setup.ini；没有写入任何内容")"
-    fi
+    mount_boot ro || abort_save "$(m "cannot read the boot partition ${part} to keep its authorized_keys and setup.ini; nothing was written" "无法读取启动分区 ${part}，不能保留上面的 authorized_keys 和 setup.ini；没有写入任何内容")"
     for file in ${BOOT_FILES}; do
         if [ -f "${boot_dir}/${file}" ]; then
-            if ! cp "${boot_dir}/${file}" "${keep}/${file}"; then
-                rm -rf "${keep}"
-                die "$(m "cannot read ${file} on the boot partition; nothing was written" "无法读取启动分区上的 ${file}，没有写入任何内容")"
-            fi
+            cp "${boot_dir}/${file}" "${keep}/${file}" || abort_save "$(m "cannot read ${file} on the boot partition; nothing was written" "无法读取启动分区上的 ${file}，没有写入任何内容")"
             kept="${kept} ${file}"
         fi
     done
-    unmount_boot || { rm -rf "${keep}"; die "$(m "cannot unmount ${part}; nothing was written" "无法卸载 ${part}，没有写入任何内容")"; }
+    unmount_boot || abort_save "$(m "cannot unmount ${part}; nothing was written" "无法卸载 ${part}，没有写入任何内容")"
     if [ -n "${kept}" ]; then boot_backup=${keep}; else rmdir "${keep}"; fi
 }
+# abort_save MESSAGE: removes the partial copy, then stops with MESSAGE.
+abort_save() { rm -rf "${keep}"; die "$@"; }
 
 restore_boot_files() {
     [ -n "${kept}" ] || return 0
+    # From here on, ${keep} is named by the message below, not by die's.
+    boot_backup=''
     # macOS's cp -X leaves out extended attributes, which FAT would keep as ._ files.
     if mount_boot rw; then
         copied=yes
@@ -589,11 +593,9 @@ restore_boot_files() {
         unmount_boot || true
         if [ -n "${copied}" ]; then
             rm -rf "${keep}"
-            boot_backup=''
             return 0
         fi
     fi
-    boot_backup=''
     say "$(m "Warning: cannot put the boot partition's own files back; copy them from ${keep}" "警告：无法把启动分区上原有的文件放回去，请自行从 ${keep} 复制回去")"
 }
 
@@ -613,11 +615,12 @@ restore_boot_files() {
 # its filesystem instead.
 grown_data() {
     local start sectors base pad i n p g k at ov bb hs gd free flags csum_lo csum_hi
-    local seed bpg ipg itb meta groups part last blocks old_blocks free_add over_add
+    local seed bpg ipg itb meta groups part last blocks old_blocks free_add over_add bitmap_at
     : > "$3/list"
     : > "$3/blocks"
-    start=$(od -An -tu4 -j 486 -N 4 "$2" | tr -d ' ')
-    sectors=$(od -An -tu4 -j 490 -N 4 "$2" | tr -d ' ')
+    grow_n=0
+    start=$(u32 "$2" 486)
+    sectors=$(u32 "$2" 490)
     [ $((start % 8)) = 0 ] || return 0
     base=$((start / 8))
     dd if="$1" of="$3/head" bs=4096 skip="${base}" count=2 2>/dev/null
@@ -677,6 +680,7 @@ grown_data() {
         if [ "${g}" = $((groups - 1)) ]; then
             free=$((last - ov)) flags=1          # INODE_UNINIT; e2fsck wants the last block bitmap written
             block_bitmap "${ov}" "${last}" "$3/bitmap"
+            bitmap_at=${bb}
             c=${seed}; crc32c "${grow_d[@]}"
             csum_lo=$((c & 0xFFFF)) csum_hi=$((c >> 16))
         else
@@ -690,8 +694,8 @@ grown_data() {
         c=${seed}; crc32c $((g & 255)) $((g >> 8 & 255)) $((g >> 16 & 255)) $((g >> 24 & 255)) "${grow_d[@]}"
         put 30 2 $((c & 0xFFFF))
         printf -v p '\\%03o' "${grow_d[@]}"
-        printf "${p}" >> "$3/gdt"
-    done
+        printf "${p}"
+    done >> "$3/gdt"
     pad=$(( (64 - groups % 64) % 64 ))
     [ "${pad}" = 0 ] || dd if=/dev/zero bs=64 count="${pad}" 2>/dev/null >> "$3/gdt"
     # Each descriptor block where the groups that hold it keep it.
@@ -709,10 +713,8 @@ grown_data() {
             done
         fi
     done
-    if [ -f "$3/bitmap" ]; then
-        group_overhead $((groups - 1)) "${meta}" "${itb}"
-        block_at $(( (groups - 1) * bpg + grow_hs + grow_gd )) "$3/bitmap" 0 "$3"
-    fi
+    # The last group's block bitmap, written in the loop's last pass.
+    block_at "${bitmap_at}" "$3/bitmap" 0 "$3"
     # The superblock: sizes and counts, its backups in the groups that keep one.
     grow_d=("${grow_sb[@]}")
     get 0x08 4; put 0x08 4 $((r * blocks / old_blocks)); put 0x154 4 0
@@ -739,9 +741,6 @@ grown_data() {
             block_at $((g * bpg)) "$3/super" 0 "$3"
         fi
     done
-    # Card blocks from filesystem blocks.
-    while read -r at i; do echo "$((base + at)) ${i}"; done < "$3/list" > "$3/list.card"
-    mv "$3/list.card" "$3/list"
 }
 
 # get OFFSET SIZE: r is the little-endian number at OFFSET of the superblock.
@@ -783,12 +782,13 @@ block_bitmap() {
     printf "${v}" > "$3"
 }
 
-# block_at FS_BLOCK FILE INDEX DIR: lists block INDEX of FILE for FS_BLOCK.
+# block_at FS_BLOCK FILE INDEX DIR: lists block INDEX of FILE for FS_BLOCK, as
+# the card block ${base} (grown_data's partition start) blocks further on;
+# grow_n counts the blocks in DIR/blocks.
 block_at() {
-    local n
-    n=$(( $(wc -c < "$4/blocks") / 4096 ))
     dd if="$2" bs=4096 skip="$3" count=1 2>/dev/null >> "$4/blocks"
-    echo "$1 ${n}" >> "$4/list"
+    echo "$((base + $1)) ${grow_n}" >> "$4/list"
+    grow_n=$((grow_n + 1))
 }
 
 # crc_table: crc_t is the CRC-32C (Castagnoli) table.
@@ -805,4 +805,5 @@ crc_table() {
 crc32c() { local b; for b in "$@"; do c=$(( crc_t[(c ^ b) & 255] ^ c >> 8 )); done; }
 
 
-main "$@"
+# GIZLET_FLASH_LIB=1 only defines the functions, for flash_test.sh to source.
+[ -n "${GIZLET_FLASH_LIB:-}" ] || main "$@"
