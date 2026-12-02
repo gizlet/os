@@ -51,14 +51,16 @@ struct Grid {
     columns: usize,
     cell_h: f32,
     row: f32,
-    /// From the lists' names to the first row: room for the focus ring.
+    /// From the bottom of the lists' names to the Featured card or the first
+    /// row: room for the focus ring, which reaches 14 units outside a card,
+    /// and clear space above it.
     tab_gap: f32,
 }
 
 impl Grid {
     fn of(app: &App) -> Grid {
         let layout = app.settings.layout;
-        let tab_gap = if layout == Layout::Compact { 14.0 } else { 12.0 };
+        let tab_gap = if layout == Layout::Compact { 28.0 } else { 30.0 };
         Grid { layout, columns: layout.store_columns(), cell_h: CELL_H, row: GRID_ROW, tab_gap }
     }
 
@@ -83,7 +85,7 @@ mod tests {
 
     #[test]
     fn visible_slots_keep_partial_rows_and_clamp_to_the_list() {
-        let grid = Grid { layout: Layout::Compact, columns: Layout::Compact.store_columns(), cell_h: CELL_H, row: GRID_ROW, tab_gap: 14.0 };
+        let grid = Grid { layout: Layout::Compact, columns: Layout::Compact.store_columns(), cell_h: CELL_H, row: GRID_ROW, tab_gap: 28.0 };
         assert_eq!(grid.visible_slots(11, 100.0, (290.0, 400.0)), 5..10);
         assert_eq!(grid.visible_slots(11, 100.0, (300.0, 500.0)), 5..11);
         assert!(grid.visible_slots(11, 100.0, (700.0, 750.0)).is_empty());
@@ -229,11 +231,8 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let comfort = app.settings.layout == Layout::Comfort;
     let layout = Grid::of(app);
     let Some(row) = store.shown() else { return };
-    let (tabs_y, top, bottom) = if comfort {
-        (TOP_H - 2.0, TOP_H + TAB_H + 28.0, p.h - BOTTOM_H - 8.0)
-    } else {
-        (TOP_H, TOP_H + TAB_H + layout.tab_gap, p.h - BOTTOM_H - 12.0)
-    };
+    let (tabs_y, bottom) = if comfort { (TOP_H - 2.0, p.h - BOTTOM_H - 8.0) } else { (TOP_H, p.h - BOTTOM_H - 12.0) };
+    let top = tabs_y + TAB_H + layout.tab_gap;
     let switched = ui.store_tab.0 != store.tab;
     if switched {
         ui.store_tab = (store.tab, app.time);
