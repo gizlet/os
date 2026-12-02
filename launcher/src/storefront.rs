@@ -434,8 +434,33 @@ impl Storefront {
         });
     }
 
-    pub fn site_changed(&mut self) {
+    pub fn site_changed(&mut self, browsing: Option<f64>) {
+        (self.send, self.work) = mpsc::channel();
+        self.home = Load::Loading;
+        self.saved = false;
         self.home_asked = f64::NEG_INFINITY;
+        self.home_pending = false;
+        self.updates.clear();
+        self.resolving = None;
+        self.art.clear();
+        self.art_queue.clear();
+        self.art_running = 0;
+        let search = self.search.take();
+        let detail = self.detail.take();
+        self.rebuild();
+        if let Some(now) = browsing {
+            self.enter(now);
+            if let Some(search) = search {
+                if search.results.is_some() {
+                    self.search(search.query);
+                } else {
+                    self.search = Some(search);
+                }
+            }
+            if let Some(detail) = detail {
+                self.open(&detail.repo, None);
+            }
+        }
     }
 
     pub fn cancel(&mut self, id: &str) -> Result<(), Error> {
@@ -968,6 +993,32 @@ mod tests {
         // Nothing listens there: the pages' requests fail without reaching gizlet.io.
         let store = Store::with_api(&Library::new(dir.clone()), "http://127.0.0.1:9");
         Storefront::with_store(store.clone(), dir.clone(), Jobs::Local(Queue::new(dir, Some(store))))
+    }
+
+    #[test]
+    fn a_site_change_discards_catalog_results_and_keeps_the_download_queue() {
+        let mut store = front();
+        let old = Featured { hero: vec![card("old")], ..Featured::default() };
+        store.home = Load::Ready(old.clone());
+        store.rebuild();
+        store.home_pending = true;
+        store.queue.push(Job {
+            id: "dev.fixture.app".into(),
+            repo: "github.com/fixture/app".into(),
+            name: "App".into(),
+            progress: None,
+            can_cancel: true,
+            cancelling: false,
+            removing: false,
+        });
+        let stale_sender = store.send.clone();
+        stale_sender.send(Done::Home(Ok(old.clone()))).unwrap();
+        store.site_changed(None);
+        assert!(stale_sender.send(Done::Home(Ok(old))).is_err());
+        assert!(matches!(store.home, Load::Loading));
+        assert!(store.rows.is_empty());
+        assert!(!store.home_pending);
+        assert_eq!(store.queue[0].id, "dev.fixture.app");
     }
 
     #[test]

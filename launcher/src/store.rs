@@ -386,11 +386,18 @@ impl Store {
     }
 
     fn api(&self) -> Cow<'_, str> {
+        self.api_source().0
+    }
+
+    fn api_source(&self) -> (Cow<'_, str>, bool) {
         if let Some(api) = self.api.as_deref() {
-            return Cow::Borrowed(api);
+            return (Cow::Borrowed(api), true);
         }
         let site = sites::current(&self.prefix);
-        self.custom_api(&site.preferences).unwrap_or_else(|| Cow::Owned(format!("{}/api", site.origin())))
+        match self.custom_api(&site.preferences) {
+            Some(api) => (api, true),
+            None => (Cow::Owned(format!("{}/api", site.origin())), false),
+        }
     }
 
     fn asset_url<'a>(&self, url: &'a str) -> Cow<'a, str> {
@@ -418,7 +425,11 @@ impl Store {
     fn featured_path(&self) -> PathBuf {
         let mirrors = sites::MirrorTable::cached(&self.prefix);
         let preferences = sites::Preferences::load(&self.prefix, &mirrors);
-        match self.custom_api(&preferences).as_deref() {
+        self.featured_path_for(self.custom_api(&preferences).as_deref())
+    }
+
+    fn featured_path_for(&self, custom_api: Option<&str>) -> PathBuf {
+        match custom_api {
             None | Some(API) => self.dir.join("featured.json"),
             Some(api) => self.dir.join(format!("featured-{}.json", sha256_hex(api.as_bytes()))),
         }
@@ -431,7 +442,8 @@ impl Store {
     /// The home lists, saved for when the device is offline: of every target
     /// this device runs (the API matches targets exactly), its own first.
     pub fn featured(&self) -> Result<Featured, Error> {
-        let api = self.api();
+        let (api, custom) = self.api_source();
+        let cache = self.featured_path_for(custom.then_some(api.as_ref()));
         let mut featured = Featured::default();
         for (i, target) in apps::device_targets().iter().enumerate() {
             let got = get(&format!("{api}/v1/featured?{}", Store::query(target)), JSON_LIMIT)
@@ -444,7 +456,7 @@ impl Store {
             }
         }
         if let Ok(body) = serde_json::to_vec(&featured) {
-            let _ = write_atomic(&self.featured_path(), &body);
+            let _ = write_atomic(&cache, &body);
         }
         Ok(featured)
     }

@@ -1311,9 +1311,14 @@ impl App {
         self.site_preferences = sites::Preferences::load(&self.prefix, &self.site_mirrors);
         self.source = source;
         if old_host != self.site_host() || old_store != self.site_preferences.store_mirror {
-            self.store.site_changed();
+            self.refresh_store_site();
         }
         self.revision += 1;
+    }
+
+    fn refresh_store_site(&mut self) {
+        let browsing = matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch);
+        self.store.site_changed(browsing.then_some(self.time));
     }
 
     fn lookup_source(&mut self, network: u64, refresh: sites::Refresh) {
@@ -3223,6 +3228,8 @@ impl App {
     }
 
     fn change_site(&mut self, change: impl FnOnce(&mut sites::Preferences)) {
+        let old_host = self.site_host().to_owned();
+        let old_store = self.site_preferences.store_mirror.clone();
         let mut preferences = self.site_preferences.clone();
         change(&mut preferences);
         if let Err(error) = preferences.save(&self.prefix) {
@@ -3230,7 +3237,9 @@ impl App {
             return;
         }
         self.site_preferences = preferences;
-        self.store.site_changed();
+        if old_host != self.site_host() || old_store != self.site_preferences.store_mirror {
+            self.refresh_store_site();
+        }
         self.sync_update_site();
         self.revision += 1;
     }

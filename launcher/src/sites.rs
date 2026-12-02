@@ -90,29 +90,58 @@ impl Preferences {
 
     pub fn load(prefix: &Path, mirrors: &MirrorTable) -> Self {
         match fs::read(Self::path(prefix)) {
-            Ok(bytes) => {
-                let mut saved: Self = serde_json::from_slice(&bytes).unwrap_or_default();
-                saved.region = saved.region.as_deref()
-                    .filter(|code| regions().any(|(known, _, _)| known.eq_ignore_ascii_case(code)))
-                    .map(str::to_ascii_lowercase);
-                saved.mirror = saved.mirror.as_deref().and_then(saved_domain);
-                saved.store_mirror = saved.store_mirror.as_deref().and_then(saved_domain);
-                saved
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let ota = read_domain(&prefix.join("device/settings/ota-mirror"));
-                let store = read_domain(&prefix.join("device/store/mirror"));
-                let mirror = ota.filter(|host| mirrors.is_official(host))
-                    .or_else(|| store.clone().filter(|host| mirrors.is_official(host)));
-                let store_mirror = store.filter(|host| !mirrors.is_official(host));
-                Self { mirror, store_mirror, ..Self::default() }
-            }
+            Ok(bytes) => Self::parse(&bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::migrate(prefix, mirrors),
             Err(_) => Self::default(),
         }
     }
 
+    fn parse(bytes: &[u8]) -> Self {
+        let mut saved: Self = serde_json::from_slice(bytes).unwrap_or_default();
+        saved.region = saved.region.as_deref()
+            .filter(|code| regions().any(|(known, _, _)| known.eq_ignore_ascii_case(code)))
+            .map(str::to_ascii_lowercase);
+        saved.mirror = saved.mirror.as_deref().and_then(saved_domain);
+        saved.store_mirror = saved.store_mirror.as_deref().and_then(saved_domain);
+        saved
+    }
+
+    fn migrate(prefix: &Path, mirrors: &MirrorTable) -> Self {
+        let ota = read_domain(&prefix.join("device/settings/ota-mirror"));
+        let store = read_domain(&prefix.join("device/store/mirror"));
+        if ota.is_none() && store.is_none() {
+            return Self::default();
+        }
+        let pending = !mirrors.discovered && ota.iter().chain(&store).any(|host| host != DEFAULT_HOST);
+        let mirror = ota.filter(|host| mirrors.is_official(host))
+            .or_else(|| store.clone().filter(|host| mirrors.is_official(host)));
+        let store_mirror = store.filter(|host| !mirrors.is_official(host));
+        let preferences = Self { mirror, store_mirror, ..Self::default() };
+        if pending {
+            return preferences;
+        }
+        let path = Self::path(prefix);
+        let result = (|| {
+            let _guard = lock_file(&path.with_extension("lock"))?;
+            match fs::read(&path) {
+                Ok(bytes) => Ok(Self::parse(&bytes)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    crate::write_atomic(&path, &serde_json::to_vec(&preferences)?)?;
+                    Ok(preferences.clone())
+                }
+                Err(error) => Err(error),
+            }
+        })();
+        result.unwrap_or_else(|error| {
+            eprintln!("Gizlet site preferences migration: {error}");
+            preferences
+        })
+    }
+
     pub fn save(&self, prefix: &Path) -> io::Result<()> {
-        crate::write_atomic(&Self::path(prefix), &serde_json::to_vec(self)?)
+        let path = Self::path(prefix);
+        let _guard = lock_file(&path.with_extension("lock"))?;
+        crate::write_atomic(&path, &serde_json::to_vec(self)?)
     }
 
     pub fn effective_region<'a>(&'a self, selection: Option<&'a Selection>) -> Option<&'a str> {
@@ -142,6 +171,13 @@ fn read_domain(path: &Path) -> Option<String> {
 
 fn saved_domain(domain: &str) -> Option<String> {
     mirror_domain(domain).filter(|host| !host.is_empty())
+}
+
+fn lock_file(path: &Path) -> io::Result<fs::File> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    let file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// A Gizlet HTTPS origin usable by authenticated first-party clients.
@@ -205,12 +241,7 @@ pub fn selection_on(prefix: &Path, network: u64, refresh: Refresh) -> Selection 
         return selection;
     }
     let path = Selection::path(prefix);
-    let lock = path.with_file_name("site-location.lock");
-    let _guard = fs::create_dir_all(lock.parent().unwrap()).and_then(|()| {
-        let file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(lock)?;
-        file.lock()?;
-        Ok(file)
-    });
+    let _guard = lock_file(&path.with_extension("lock"));
     if let Some(selection) = (refresh == Refresh::Cached).then(|| cached_on(prefix, network)).flatten() {
         return selection;
     }
@@ -418,6 +449,7 @@ struct Answer {
 
 #[derive(Clone, Default)]
 pub struct MirrorTable {
+    discovered: bool,
     text: String,
     domains: BTreeMap<String, String>,
 }
@@ -435,7 +467,7 @@ impl MirrorTable {
                 return None;
             }
         }
-        Some(Self { text, domains })
+        Some(Self { discovered: true, text, domains })
     }
 
     fn host(&self, region: Option<&str>) -> &str {
@@ -486,6 +518,9 @@ impl MirrorTable {
             return (cached, true);
         }
         let Some(table) = discover() else { return (cached, false) };
+        if cached.discovered {
+            Preferences::load(prefix, &cached);
+        }
         if let Err(error) = crate::write_atomic(&path, table.text.as_bytes()) {
             eprintln!("Gizlet mirror cache: {error}");
         }
@@ -579,8 +614,15 @@ mod tests {
         let saved = Preferences::load(&prefix, &table);
         assert_eq!(saved.host(&table, None), "gizlet.cc");
         assert_eq!(saved.store_mirror, None);
+        assert_eq!(Preferences::load(&prefix, &mirrors("jp: jp.gizlet.io")).host(&table, None), "gizlet.cc");
+        fs::remove_file(Preferences::path(&prefix)).unwrap();
         fs::remove_file(&ota).unwrap();
         assert_eq!(Preferences::load(&prefix, &table).host(&table, None), "jp.gizlet.io");
+        let retired_table = mirrors("cn: gizlet.cc");
+        let saved = Preferences::load(&prefix, &retired_table);
+        assert_eq!(saved.host(&retired_table, None), DEFAULT_HOST);
+        assert_eq!(saved.store_mirror, None);
+        fs::remove_file(Preferences::path(&prefix)).unwrap();
         crate::write_atomic(&ota, b"retired.example").unwrap();
         crate::write_atomic(&store, b"Custom.Example").unwrap();
         let mut saved = Preferences::load(&prefix, &table);
@@ -597,6 +639,21 @@ mod tests {
         assert_eq!(loaded.host(&table, None), DEFAULT_HOST);
         Preferences::default().save(&prefix).unwrap();
         assert_eq!(Preferences::load(&prefix, &table).store_mirror, None);
+        let _ = fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn classified_legacy_store_pin_survives_replacement_of_the_cached_table() {
+        let prefix = crate::apps::tests::temp("legacy-site-refresh");
+        crate::write_atomic(&prefix.join("device/store/mirror"), b"mirror.test").unwrap();
+        assert_eq!(Preferences::load(&prefix, &MirrorTable::default()).store_mirror.as_deref(), Some("mirror.test"));
+        assert!(!Preferences::path(&prefix).exists());
+        crate::write_atomic(&MirrorTable::path(&prefix), b"cn: mirror.test").unwrap();
+        let (new, _) = MirrorTable::refresh(&prefix, true, || Some(mirrors("")));
+        let saved = Preferences::load(&prefix, &new);
+        assert_eq!(saved.mirror.as_deref(), Some("mirror.test"));
+        assert_eq!(saved.host(&new, None), DEFAULT_HOST);
+        assert_eq!(saved.store_mirror, None);
         let _ = fs::remove_dir_all(prefix);
     }
 
