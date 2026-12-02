@@ -7,14 +7,14 @@
 
 use crate::network;
 use serde::Deserialize;
-use std::net::IpAddr;
+use std::{collections::BTreeMap, fs, net::IpAddr, path::{Path, PathBuf}};
 use std::process::Command;
 use std::sync::{mpsc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) const CANONICAL: &str = "https://gizlet.io";
-const DEFAULT_HOST: &str = "gizlet.io";
+pub const DEFAULT_HOST: &str = "gizlet.io";
 const TXT_HOST: &str = "sites.gizlet.io";
 const IPIP: &str = "https://myip.ipip.net/json";
 const MYIP: &str = "https://api.myip.la/en?json";
@@ -22,6 +22,7 @@ const MYIP: &str = "https://api.myip.la/en?json";
 pub const RETRY: Duration = Duration::from_secs(30);
 /// How long a complete lookup holds on the same network.
 pub const MAX_AGE: Duration = Duration::from_secs(60 * 60);
+const MIRRORS_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const RESOLVERS: [&str; 2] = [
     "https://doh.pub/dns-query?name=sites.gizlet.io&type=TXT",
     "https://cloudflare-dns.com/dns-query?name=sites.gizlet.io&type=TXT",
@@ -34,7 +35,7 @@ pub struct Selection {
     pub ip: Option<IpAddr>,
     pub region: Option<String>,
     pub time_zone: Option<String>,
-    mirror: Option<String>,
+    mirrors: MirrorTable,
     /// The [`network::key`] of the network this was looked up on.
     network: u64,
     /// The IP, its location and the mirror table were all found.
@@ -44,7 +45,11 @@ pub struct Selection {
 
 impl Selection {
     pub fn host(&self) -> &str {
-        self.mirror.as_deref().unwrap_or(DEFAULT_HOST)
+        self.mirrors.host(self.region.as_deref())
+    }
+
+    pub fn mirrors(&self) -> &MirrorTable {
+        &self.mirrors
     }
 
     /// Was looked up on the network `network` identifies.
@@ -64,35 +69,32 @@ impl Selection {
 
 /// The selection for the network the device is on now.
 pub fn selection() -> Selection {
-    selection_on(network::key(&network::links()))
+    selection_on(&crate::apps::prefix(), network::key(&network::links()), Refresh::Cached)
 }
 
-/// The selection for the network `network` identifies, looked up only when
-/// the last one was for another network or incomplete.
-pub fn selection_on(network: u64) -> Selection {
-    select_on(network, false)
-}
-
-pub fn refresh_on(network: u64) -> Selection {
-    select_on(network, true)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Refresh {
+    Cached,
+    Address,
+    Mirrors,
 }
 
 pub fn cached_on(network: u64) -> Option<Selection> {
     CURRENT.lock().unwrap().as_ref().filter(|selection| selection.holds_on(network)).cloned()
 }
 
-fn select_on(network: u64, refresh: bool) -> Selection {
-    refresh_selection(network, refresh, || {
-        let address = race_addresses(
-            || request::<IpipResponse>(IPIP, "application/json").and_then(IpipResponse::address),
-            || request::<MyIpAddress>(MYIP, "application/json").map(MyIpAddress::address),
-        );
-        let (time_zone, mirror) = thread::scope(|scope| {
-            let time_zone = scope.spawn(|| address.ip.and_then(time_zone_for));
-            let mirror = address.country_code.as_deref().and_then(discover_mirror);
-            (time_zone.join().unwrap(), mirror)
-        });
-        select(address, network, time_zone, mirror)
+pub fn selection_on(prefix: &Path, network: u64, refresh: Refresh) -> Selection {
+    refresh_selection(network, refresh != Refresh::Cached, || {
+        thread::scope(|scope| {
+            let mirrors = scope.spawn(|| MirrorTable::refresh(prefix, refresh == Refresh::Mirrors, discover_mirrors));
+            let address = race_addresses(
+                || request::<IpipResponse>(IPIP, "application/json").and_then(IpipResponse::address),
+                || request::<MyIpAddress>(MYIP, "application/json").map(MyIpAddress::address),
+            );
+            let time_zone = address.ip.and_then(time_zone_for);
+            let (mirrors, mirrors_current) = mirrors.join().unwrap();
+            select(address, network, time_zone, mirrors, mirrors_current)
+        })
     })
 }
 
@@ -110,11 +112,10 @@ pub(crate) fn origin() -> String {
     selection().origin()
 }
 
-fn select(address: Address, network: u64, time_zone: Option<String>, mirror: Option<Option<String>>) -> Selection {
-    let complete = address.ip.is_some() && mirror.is_some() && time_zone.is_some();
-    let mirror = mirror.flatten();
+fn select(address: Address, network: u64, time_zone: Option<String>, mirrors: MirrorTable, mirrors_current: bool) -> Selection {
+    let complete = address.ip.is_some() && address.country_code.is_some() && mirrors_current && time_zone.is_some();
     let region = address.country_code.map(|code| code.to_ascii_lowercase());
-    Selection { ip: address.ip, region, time_zone, mirror, network, complete, checked: Instant::now() }
+    Selection { ip: address.ip, region, time_zone, mirrors, network, complete, checked: Instant::now() }
 }
 
 fn race_addresses(
@@ -142,11 +143,8 @@ fn race_addresses(
     fallback
 }
 
-fn discover_mirror(country: &str) -> Option<Option<String>> {
-    let response = RESOLVERS.into_iter()
-        .find_map(|url| request::<DnsResponse>(url, "application/dns-json")
-            .filter(|response| response.status == 0 && !response.truncated))?;
-    response.mirror(country)
+fn discover_mirrors() -> Option<MirrorTable> {
+    RESOLVERS.into_iter().find_map(|url| request::<DnsResponse>(url, "application/dns-json")?.mirrors())
 }
 
 #[derive(Deserialize)]
@@ -300,10 +298,84 @@ struct Answer {
     data: String,
 }
 
+#[derive(Clone, Default)]
+pub struct MirrorTable {
+    text: String,
+    domains: BTreeMap<String, String>,
+}
+
+impl MirrorTable {
+    fn parse(text: String) -> Option<Self> {
+        let mut domains = BTreeMap::new();
+        for entry in text.split([',', ';', '\n']).map(str::trim).filter(|entry| !entry.is_empty()) {
+            let (code, domain) = entry.split_once(':')?;
+            let code = code.trim().to_ascii_lowercase();
+            if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_lowercase()) {
+                return None;
+            }
+            if domains.insert(code, mirror_domain(domain)?).is_some() {
+                return None;
+            }
+        }
+        Some(Self { text, domains })
+    }
+
+    fn host(&self, region: Option<&str>) -> &str {
+        region.and_then(|region| self.domains.get(region)).map(String::as_str)
+            .filter(|host| !host.is_empty()).unwrap_or(DEFAULT_HOST)
+    }
+
+    pub fn hosts(&self) -> Vec<&str> {
+        let mut hosts: Vec<_> = self.domains.values().map(String::as_str)
+            .filter(|host| !host.is_empty() && *host != DEFAULT_HOST).collect();
+        hosts.sort_unstable();
+        hosts.dedup();
+        hosts.insert(0, DEFAULT_HOST);
+        hosts
+    }
+
+    fn path(prefix: &Path) -> PathBuf {
+        prefix.join("device/settings/mirrors.txt")
+    }
+
+    fn read(path: &Path) -> Option<(Self, bool)> {
+        use std::io::Read;
+
+        let file = fs::File::open(path).ok()?;
+        let fresh = file.metadata().ok().and_then(|meta| meta.modified().ok())
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age < MIRRORS_MAX_AGE);
+        let mut text = String::new();
+        file.take(32_769).read_to_string(&mut text).ok()?;
+        if text.len() > 32_768 {
+            return None;
+        }
+        Some((Self::parse(text)?, fresh))
+    }
+
+    pub fn cached(prefix: &Path) -> Self {
+        Self::read(&Self::path(prefix)).map(|(table, _)| table).unwrap_or_default()
+    }
+
+    fn refresh(prefix: &Path, force: bool, discover: impl FnOnce() -> Option<Self>) -> (Self, bool) {
+        let path = Self::path(prefix);
+        let (cached, fresh) = Self::read(&path).unwrap_or_default();
+        if fresh && !force {
+            return (cached, true);
+        }
+        let Some(table) = discover() else { return (cached, false) };
+        if let Err(error) = crate::write_atomic(&path, table.text.as_bytes()) {
+            eprintln!("Gizlet mirror cache: {error}");
+        }
+        (table, true)
+    }
+}
+
 impl DnsResponse {
-    /// The country's mirror, Some(None) when the table has no entry for it,
-    /// or None when the table is missing, malformed or ambiguous.
-    fn mirror(&self, country: &str) -> Option<Option<String>> {
+    fn mirrors(&self) -> Option<MirrorTable> {
+        if self.status != 0 || self.truncated {
+            return None;
+        }
         let mut records = self.answers.iter().filter(|answer| {
             answer.kind == 16 && answer.name.trim_end_matches('.').eq_ignore_ascii_case(TXT_HOST)
         });
@@ -328,15 +400,7 @@ impl DnsResponse {
         } else {
             record.clone()
         };
-        let mut matches = table.split([',', ';', '\n']).filter_map(|entry| {
-            let (code, domain) = entry.split_once(':')?;
-            code.trim().eq_ignore_ascii_case(country).then_some(domain)
-        });
-        let Some(domain) = matches.next() else { return Some(None) };
-        if matches.next().is_some() {
-            return None;
-        }
-        mirror_domain(domain).map(|domain| Some(domain).filter(|domain| !domain.is_empty()))
+        MirrorTable::parse(table)
     }
 }
 
@@ -359,14 +423,18 @@ pub fn mirror_domain(input: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn mirrors(text: &str) -> MirrorTable {
+        MirrorTable::parse(text.into()).unwrap()
+    }
+
     #[test]
     fn the_clock_can_read_the_shared_zone_without_waiting_for_a_lookup() {
         let network = 42;
         let address = || Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()) };
-        refresh_selection(network, false, || select(address(), network, Some("Asia/Shanghai".into()), Some(None)));
+        refresh_selection(network, false, || select(address(), network, Some("Asia/Shanghai".into()), mirrors(""), true));
         let selection = refresh_selection(network, true, || {
             assert_eq!(cached_on(network).unwrap().time_zone.as_deref(), Some("Asia/Shanghai"));
-            select(address(), network, Some("Asia/Shanghai".into()), Some(Some("gizlet.cc".into())))
+            select(address(), network, Some("Asia/Shanghai".into()), mirrors("cn: gizlet.cc"), true)
         });
         assert_eq!(selection.host(), "gizlet.cc");
         assert_eq!(refresh_selection(network, false, || panic!("should use cache")).host(), "gizlet.cc");
@@ -397,7 +465,7 @@ mod tests {
         let address: MyIpAddress = serde_json::from_str(r#"{
             "ip":"2001:db8::42","location":{"country_code":"jp","country_name":"Japan"}
         }"#).unwrap();
-        let selection = select(address.address(), 1, Some("Asia/Tokyo".into()), Some(None));
+        let selection = select(address.address(), 1, Some("Asia/Tokyo".into()), mirrors("cn: gizlet.cc"), true);
         assert_eq!(selection.ip, "2001:db8::42".parse().ok());
         assert_eq!(selection.region.as_deref(), Some("jp"));
         assert_eq!(selection.host(), "gizlet.io");
@@ -414,7 +482,7 @@ mod tests {
     #[test]
     fn uses_region_code_without_name_and_ignores_names_without_a_valid_code() {
         let address: MyIpAddress = serde_json::from_str(r#"{"ip":"not an IP","location":{"country_code":"CN"}}"#).unwrap();
-        let selection = select(address.address(), 1, None, Some(Some("gizlet.cc".into())));
+        let selection = select(address.address(), 1, None, mirrors("cn: gizlet.cc"), true);
         assert_eq!(selection.ip, None);
         assert_eq!(selection.region.as_deref(), Some("cn"));
         assert_eq!(selection.host(), "gizlet.cc");
@@ -425,7 +493,7 @@ mod tests {
             r#"{"ip":"203.0.113.42","location":{"country_code":"invalid","country_name":"China"}}"#,
         ] {
             let address: MyIpAddress = serde_json::from_str(response).unwrap();
-            let selection = select(address.address(), 1, None, None);
+            let selection = select(address.address(), 1, None, MirrorTable::default(), false);
             assert_eq!(selection.ip, "203.0.113.42".parse().ok());
             assert_eq!(selection.region, None);
             assert_eq!(selection.host(), "gizlet.io");
@@ -437,7 +505,7 @@ mod tests {
     #[test]
     fn looks_up_again_when_the_mirror_table_was_unreadable() {
         let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()) };
-        let mut selection = select(address, 7, Some("Asia/Shanghai".into()), None);
+        let mut selection = select(address, 7, Some("Asia/Shanghai".into()), MirrorTable::default(), false);
         assert_eq!(selection.host(), "gizlet.io");
         assert_eq!(selection.origin(), "https://gizlet.io");
         assert!(selection.holds_on(7));
@@ -448,7 +516,7 @@ mod tests {
     #[test]
     fn retries_an_unknown_zone_without_losing_the_ip_or_mirror() {
         let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("US".into()) };
-        let mut selection = select(address, 7, None, Some(Some("mirror.test".into())));
+        let mut selection = select(address, 7, None, mirrors("us: mirror.test"), true);
         assert_eq!(selection.ip, "192.0.2.1".parse().ok());
         assert_eq!(selection.host(), "mirror.test");
         assert!(selection.holds_on(7));
@@ -469,7 +537,7 @@ mod tests {
             let response: IpipResponse = serde_json::from_str(&format!(
                 r#"{{"ret":"ok","data":{{"ip":"2001:db8::42","location":{location}}}}}"#
             )).unwrap();
-            let selection = select(response.address().unwrap(), 1, None, Some(Some("mirror.test".into())));
+            let selection = select(response.address().unwrap(), 1, None, mirrors(&format!("{expected}: mirror.test")), true);
             assert_eq!(selection.ip, "2001:db8::42".parse().ok());
             assert_eq!(selection.region.as_deref(), Some(expected));
             assert_eq!(selection.host(), "mirror.test");
@@ -512,10 +580,11 @@ mod tests {
         let response: DnsResponse = serde_json::from_str(r#"{
             "Status":0,"Answer":[{"type":16,"name":"sites.gizlet.io.","data":"\"cn: giz\" \"let.cc, jp: jp.gizlet.io\""}]
         }"#).unwrap();
-        assert_eq!(response.mirror("CN"), Some(Some("gizlet.cc".into())));
-        assert_eq!(response.mirror("JP"), Some(Some("jp.gizlet.io".into())));
-        assert_eq!(response.mirror("HK"), Some(None), "no entry: the default origin");
-        assert_eq!(response.mirror("TW"), Some(None));
+        let table = response.mirrors().unwrap();
+        assert_eq!(table.host(Some("cn")), "gizlet.cc");
+        assert_eq!(table.host(Some("jp")), "jp.gizlet.io");
+        assert_eq!(table.host(Some("hk")), DEFAULT_HOST);
+        assert_eq!(table.host(None), DEFAULT_HOST);
     }
 
     #[test]
@@ -525,11 +594,41 @@ mod tests {
             truncated: false,
             answers: vec![Answer { name: "other.example".into(), kind: 16, data: "cn: other.example".into() }],
         };
-        assert_eq!(response.mirror("CN"), None, "no table: looked up again");
+        assert!(response.mirrors().is_none());
         response.answers[0].name = TXT_HOST.into();
         response.answers[0].data = "cn: user@mirror.example".into();
-        assert_eq!(response.mirror("CN"), None);
+        assert!(response.mirrors().is_none());
         response.answers[0].data = "cn: mirror.example, CN: other.example".into();
-        assert_eq!(response.mirror("CN"), None);
+        assert!(response.mirrors().is_none());
+    }
+
+    #[test]
+    fn reuses_the_cached_table_for_new_regions_and_keeps_it_when_refresh_fails() {
+        let prefix = crate::apps::tests::temp("mirror-catalog");
+        let (table, fresh) = MirrorTable::refresh(&prefix, false, || {
+            Some(mirrors("CN: Gizlet.CC, jp: jp.gizlet.io, hk: JP.GIZLET.IO, us: gizlet.io"))
+        });
+        assert!(fresh);
+        assert_eq!(table.hosts(), [DEFAULT_HOST, "gizlet.cc", "jp.gizlet.io"]);
+
+        let source = |country: &str, table, fresh| select(
+            Address { ip: "203.0.113.42".parse().ok(), country_code: Some(country.into()) },
+            7, Some("Asia/Tokyo".into()), table, fresh,
+        );
+        assert_eq!(source("CN", table, fresh).host(), "gizlet.cc");
+        let (table, fresh) = MirrorTable::refresh(&prefix, false, || panic!("should use disk cache"));
+        assert!(fresh);
+        assert_eq!(source("JP", table, fresh).host(), "jp.gizlet.io");
+        let (table, fresh) = MirrorTable::refresh(&prefix, true, || None);
+        assert!(!fresh);
+        assert_eq!(table.host(Some("jp")), "jp.gizlet.io");
+
+        let path = MirrorTable::path(&prefix);
+        fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::now() - MIRRORS_MAX_AGE).unwrap();
+        let (table, fresh) = MirrorTable::refresh(&prefix, false, || Some(mirrors("jp: new.example")));
+        assert!(fresh);
+        assert_eq!(table.host(Some("jp")), "new.example");
+        assert_eq!(MirrorTable::cached(&prefix).hosts(), [DEFAULT_HOST, "new.example"]);
+        let _ = fs::remove_dir_all(prefix);
     }
 }

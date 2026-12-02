@@ -254,6 +254,8 @@ strings! {
     PublicIpRefresh => "刷新公网 IP 和地区", "Refresh public IP and region";
     PublicIpRefreshing => "正在查询公网 IP 和地区…", "Looking up public IP and region…";
     OtaMirror => "更新镜像", "Update mirror";
+    OtaChooseMirror => "选择镜像", "Choose mirror";
+    OtaMirrorAutomatic => "自动（按地区）", "Automatic (by region)";
     OtaMirrorRefresh => "刷新镜像", "Refresh mirror";
     OtaMirrorRefreshing => "正在查询镜像…", "Looking up mirror…";
     SourceDetecting => "检测中…", "Detecting…";

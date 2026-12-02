@@ -319,12 +319,34 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<Option<Of
     }))
 }
 
-pub fn check(current: &Installed) -> Result<Option<Offer>, String> {
-    check_with_source(current, &sites::selection())
+fn mirror_path(prefix: &Path) -> PathBuf {
+    prefix.join("device/settings/ota-mirror")
 }
 
-pub fn check_with_source(current: &Installed, source: &sites::Selection) -> Result<Option<Offer>, String> {
-    check_at(current, &source.origin())
+pub fn mirror(prefix: &Path) -> Option<String> {
+    let domain = fs::read_to_string(mirror_path(prefix)).ok()?;
+    sites::mirror_domain(&domain).filter(|host| !host.is_empty())
+}
+
+pub fn save_mirror(prefix: &Path, host: Option<&str>) -> io::Result<()> {
+    let domain = sites::mirror_domain(host.unwrap_or_default())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid update mirror domain"))?;
+    crate::write_atomic(&mirror_path(prefix), domain.as_bytes())
+}
+
+pub fn check(current: &Installed) -> Result<Option<Offer>, String> {
+    if let Some(host) = mirror(&crate::apps::prefix()) {
+        check_with_host(current, &host)
+    } else {
+        check_with_host(current, sites::selection().host())
+    }
+}
+
+pub fn check_with_host(current: &Installed, host: &str) -> Result<Option<Offer>, String> {
+    if host.is_empty() || sites::mirror_domain(host).as_deref() != Some(host) {
+        return Err("Invalid update mirror domain".into());
+    }
+    check_at(current, &format!("https://{host}"))
 }
 
 fn check_at(current: &Installed, origin: &str) -> Result<Option<Offer>, String> {
