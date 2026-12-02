@@ -52,7 +52,10 @@ pub fn dialog(p: &mut Painter, app: &App) {
     let pad = 36.0;
     let title_lines = p.wrap(&d.title, w - pad * 2.0, 28.0, Weight::Display);
     let head_h = title_lines.len() as f32 * 36.0;
-    let buttons_h = d.buttons.len() as f32 * 64.0 + 16.0;
+    let visible = (((p.h - chrome::BOTTOM_H * 2.0 - pad * 1.7 - head_h - 16.0) / 64.0) as usize)
+        .clamp(1, d.buttons.len().max(1));
+    let first = d.focus.saturating_sub(visible / 2).min(d.buttons.len().saturating_sub(visible));
+    let buttons_h = visible as f32 * 64.0 + 16.0;
     let h = pad + head_h + pad * 0.7 + buttons_h;
     let x = p.w / 2.0 - w / 2.0;
     let y = p.h / 2.0 - h / 2.0 + (1.0 - t) * 24.0;
@@ -67,8 +70,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
 
     let by = y + h - buttons_h;
     p.rect(x, by, w, 1.5, 0.0, alpha(pal.line, 0.9));
-    for (i, (label, action)) in d.buttons.iter().enumerate() {
-        let ry = by + 8.0 + i as f32 * 64.0;
+    for (i, (label, action)) in d.buttons.iter().enumerate().skip(first).take(visible) {
+        let ry = by + 8.0 + (i - first) as f32 * 64.0;
         let focused = i == d.focus;
         if focused {
             p.rect(x + 12.0, ry + 4.0, w - 24.0, 56.0, 12.0, pal.surface_hi);
@@ -84,7 +87,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             }
             DialogAction::Power(PowerAction::Reboot) => icons::restart(p, icon_x, cy, 26.0, ic),
             DialogAction::Power(PowerAction::PowerOff) | DialogAction::Quit => icons::power(p, icon_x, cy, 26.0, ic),
-            DialogAction::InstallUpdate | DialogAction::StoreLink(_) | DialogAction::StoreInstall { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
+            DialogAction::InstallUpdate | DialogAction::UpdateMirror(_) | DialogAction::StoreLink(_) | DialogAction::StoreInstall { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) => icons::restart(p, icon_x, cy, 26.0, ic),
             DialogAction::PrinterTestPage(_) => icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_hi } else { pal.surface }),
             DialogAction::PrinterDefault(_) => icons::check(p, icon_x, cy, 26.0, ic),
@@ -94,7 +97,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
             }
         }
         let weight = if focused { Weight::Bold } else { Weight::Regular };
-        p.text_mid(label, x + pad + 34.0, cy, 24.0, weight, c);
+        let label = p.fit(label, w - pad * 2.0 - 34.0, 24.0, weight);
+        p.text_mid(&label, x + pad + 34.0, cy, 24.0, weight, c);
     }
     // The page's hints would show through the scrim under these.
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.bg_bottom);

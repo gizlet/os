@@ -206,6 +206,7 @@ pub enum ItemId {
     Hostname,
     RefreshPublicIp,
     RefreshMirror,
+    ChooseUpdateMirror,
     CheckUpdate,
     InstallUpdate,
     CancelUpdate,
@@ -323,6 +324,7 @@ pub enum DialogAction {
     WifiDisconnect,
     WifiForget(String),
     InstallUpdate,
+    UpdateMirror(Option<String>),
     StoreLink(keyboard::StoreLink),
     /// Install a service from the Store, after saying what a service may do.
     StoreInstall { repo: String, id: String, name: String },
@@ -371,7 +373,6 @@ enum UpdateState {
 
 enum UpdateEvent {
     Installed(ota::Installed),
-    Source(String),
     Checked(Result<Option<ota::Offer>, String>),
 }
 
@@ -396,27 +397,22 @@ impl Updates {
         Some(Self { work: Some(work), ..Self::default() })
     }
 
-    fn check(&mut self) {
+    fn check(&mut self, host: String) {
         if self.work.is_some() || self.installing() { return; }
         let Some(installed) = self.installed.clone() else { return };
         let (send, work) = mpsc::channel();
         self.state = UpdateState::Checking;
-        self.source = None;
+        self.source = Some(host.clone());
         self.work = Some(work);
         std::thread::spawn(move || {
-            let source = sites::selection();
-            let _ = send.send(UpdateEvent::Source(source.host().into()));
-            let _ = send.send(UpdateEvent::Checked(ota::check_with_source(&installed, &source)));
+            let _ = send.send(UpdateEvent::Checked(ota::check_with_host(&installed, &host)));
         });
     }
 
-    fn active_source(&self) -> Option<&str> {
-        if self.installing() {
-            return self.job.as_ref().map(|job| job.host.as_str());
-        }
-        match self.state {
-            UpdateState::Checking | UpdateState::Available(_) => self.source.as_deref(),
-            _ => None,
+    fn reset_check(&mut self) {
+        if self.source.take().is_some() {
+            self.state = UpdateState::Idle;
+            self.work = None;
         }
     }
 
@@ -534,10 +530,6 @@ impl Updates {
             UpdateEvent::Installed(installed) => {
                 self.installed = Some(installed);
                 UpdateState::Idle
-            }
-            UpdateEvent::Source(source) => {
-                self.source = Some(source);
-                return true;
             }
             UpdateEvent::Checked(Ok(Some(offer))) => UpdateState::Available(offer),
             UpdateEvent::Checked(Ok(None)) => UpdateState::Current,
@@ -731,6 +723,7 @@ pub struct App {
     pub snapshot: Option<Snapshot>,
     system: System,
     updates: Option<Updates>,
+    update_mirror: Option<String>,
     source: Option<sites::Selection>,
     source_work: Option<Receiver<sites::Selection>>,
     /// The restart or power off chosen during an update's download, sent
@@ -868,6 +861,7 @@ impl App {
             release,
             system: System::start(prefix.clone()),
             updates: None,
+            update_mirror: ota::mirror(&prefix),
             source: None,
             source_work: None,
             power_after_update: None,
@@ -1255,9 +1249,10 @@ impl App {
         }
         self.auto_scan();
 
+        self.update_source();
+        self.sync_update_mirror();
         let before = self.place();
         let keep = self.handle_input(input, dt);
-        self.update_source();
         self.hear(&before, input);
         keep
     }
@@ -1295,17 +1290,17 @@ impl App {
                 _ => false,
             };
         if (shown || automatic) && online && !self.source.as_ref().is_some_and(|source| source.holds_on(network)) {
-            self.lookup_source(network, false);
+            self.lookup_source(network, sites::Refresh::Cached);
         }
     }
 
-    fn lookup_source(&mut self, network: u64, refresh: bool) {
+    fn lookup_source(&mut self, network: u64, refresh: sites::Refresh) {
         let (send, work) = mpsc::channel();
         self.source_work = Some(work);
         self.revision += 1;
+        let prefix = self.prefix.clone();
         std::thread::spawn(move || {
-            let selection = if refresh { sites::refresh_on(network) } else { sites::selection_on(network) };
-            let _ = send.send(selection);
+            let _ = send.send(sites::selection_on(&prefix, network, refresh));
         });
     }
 
@@ -1315,15 +1310,14 @@ impl App {
         if self.source_work.is_some() || updates.work.is_some() || updates.installing() {
             return;
         }
-        updates.state = UpdateState::Idle;
-        updates.source = None;
-        self.lookup_source(network::key(&snapshot.network), true);
+        updates.reset_check();
+        self.lookup_source(network::key(&snapshot.network), sites::Refresh::Mirrors);
     }
 
     fn refresh_public_ip(&mut self) {
         let Some(snapshot) = &self.snapshot else { return };
         if self.source_work.is_none() && (!snapshot.network.is_empty() || !network::SUPPORTED) {
-            self.lookup_source(network::key(&snapshot.network), true);
+            self.lookup_source(network::key(&snapshot.network), sites::Refresh::Address);
         }
     }
 
@@ -2807,9 +2801,11 @@ impl App {
                 self.keyboard = Some(Keyboard::text(self.t(T::PrintAddressTitle).into(), keyboard::Purpose::PrinterAddress, "ipp://"));
             }
             ItemId::RefreshMirror => self.refresh_update_mirror(),
+            ItemId::ChooseUpdateMirror => self.choose_update_mirror(),
             ItemId::CheckUpdate => {
-                if self.source_work.is_none() {
-                    if let Some(updates) = &mut self.updates { updates.check(); }
+                if !self.waiting_for_update_mirror() {
+                    let host = self.update_mirror_host().to_owned();
+                    if let Some(updates) = &mut self.updates { updates.check(host); }
                 }
             }
             ItemId::InstallUpdate => {
@@ -2947,9 +2943,11 @@ impl App {
                             self.system.send(Request::WifiForget(ssid));
                             self.wifi.networks = None;
                         }
-                        DialogAction::InstallUpdate => {
+                        DialogAction::InstallUpdate if !self.waiting_for_update_mirror() => {
                             if let Some(updates) = &mut self.updates { updates.install(); }
                         }
+                        DialogAction::InstallUpdate => {}
+                        DialogAction::UpdateMirror(host) => self.set_update_mirror(host),
                         DialogAction::StoreLink(mode) => {
                             let title = match mode {
                                 keyboard::StoreLink::Github => T::StoreLinkGithubPrompt,
@@ -3145,6 +3143,60 @@ impl App {
 
     fn automatic_mirror(&self) -> &str {
         self.source.as_ref().map(sites::Selection::host).unwrap_or_else(|| self.t(T::SourceDetecting))
+    }
+
+    fn update_mirror_host(&self) -> &str {
+        self.update_mirror.as_deref().or_else(|| self.source.as_ref().map(sites::Selection::host))
+            .unwrap_or(sites::DEFAULT_HOST)
+    }
+
+    fn waiting_for_update_mirror(&self) -> bool {
+        self.update_mirror.is_none() && self.source_work.is_some()
+    }
+
+    fn sync_update_mirror(&mut self) {
+        let host = self.update_mirror_host();
+        if self.updates.as_ref().is_some_and(|updates| {
+            !updates.installing() && updates.source.as_deref().is_some_and(|source| source != host)
+        }) {
+            let focused = self.focused_item();
+            self.updates.as_mut().unwrap().reset_check();
+            self.revision += 1;
+            self.refocus(focused);
+        }
+    }
+
+    fn choose_update_mirror(&mut self) {
+        let cached;
+        let table = if let Some(source) = &self.source {
+            source.mirrors()
+        } else {
+            cached = sites::MirrorTable::cached(&self.prefix);
+            &cached
+        };
+        let mut buttons = vec![(self.t(T::OtaMirrorAutomatic).into(), DialogAction::UpdateMirror(None))];
+        buttons.extend(table.hosts().into_iter().map(|host| {
+            (host.into(), DialogAction::UpdateMirror(Some(host.into())))
+        }));
+        let selected = DialogAction::UpdateMirror(self.update_mirror.clone());
+        let focus = buttons.iter().position(|(_, action)| action == &selected).unwrap_or_else(|| {
+            buttons.push((self.update_mirror_host().into(), selected));
+            buttons.len() - 1
+        });
+        self.dialog = Some(Dialog { title: self.t(T::OtaChooseMirror).into(), buttons, focus, opened: self.time });
+    }
+
+    fn set_update_mirror(&mut self, host: Option<String>) {
+        if host == self.update_mirror {
+            return;
+        }
+        if let Err(error) = ota::save_mirror(&self.prefix, host.as_deref()) {
+            self.toast(T::Failed.fmt(self.lang(), &[&error.to_string()]));
+            return;
+        }
+        self.update_mirror = host;
+        self.sync_update_mirror();
+        self.revision += 1;
     }
 
     fn public_ip_items(&self, items: &mut Vec<Item>) {
@@ -3504,7 +3556,8 @@ impl App {
         let unknown = t(T::Unknown);
         items.push(Item::info(t(T::OtaRuntime), installed.runtime_tag.as_deref().unwrap_or(unknown)));
         items.push(Item::info(t(T::OtaLauncher), launcher_tag.as_deref().unwrap_or(unknown)));
-        let mirror = updates.active_source().unwrap_or_else(|| self.automatic_mirror());
+        let mirror = updates.job.as_ref().filter(|_| updates.installing())
+            .map_or_else(|| self.update_mirror_host(), |job| job.host.as_str());
         items.push(Item::new(ItemId::None, t(T::OtaMirror), ItemValue::WideInfo(mirror.into())));
         if let Some((phase, cancelling)) = updates.phase() {
             match phase {
@@ -3532,6 +3585,7 @@ impl App {
             return;
         }
         if updates.work.is_none() {
+            items.push(Item::new(ItemId::ChooseUpdateMirror, t(T::OtaChooseMirror), ItemValue::Button));
             if self.source_work.is_some() {
                 items.push(Item::new(ItemId::None, t(T::OtaMirrorRefreshing), ItemValue::Busy));
             } else {
@@ -3557,14 +3611,16 @@ impl App {
                 };
                 let size = human_size(offer.bytes());
                 items.push(Item::notice(T::OtaAvailable.fmt(lang, &[&offer.tag]), format!("{} · {}", t(component), size)));
-                items.push(Item::new(ItemId::InstallUpdate, t(T::OtaDownload), ItemValue::Button));
+                if !self.waiting_for_update_mirror() {
+                    items.push(Item::new(ItemId::InstallUpdate, t(T::OtaDownload), ItemValue::Button));
+                }
             }
             UpdateState::Failed(install) => items.push(Item::notice(
                 t(if *install { T::OtaInstallFailed } else { T::OtaCheckFailed }),
                 t(T::OtaRetry),
             )),
         }
-        if self.source_work.is_none() {
+        if !self.waiting_for_update_mirror() {
             items.push(Item::new(ItemId::CheckUpdate, t(T::OtaCheck), ItemValue::Button));
         }
     }
@@ -4076,6 +4132,59 @@ mod tests {
         let items = app.settings_items(Category::System);
         assert!(items.contains(&refresh));
         assert!(items.contains(&check));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn automatic_mirror_change_discards_checks_from_the_previous_host() {
+        let prefix = test_prefix("obsolete-ota-check");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
+        let (send, work) = mpsc::channel();
+        app.updates = Some(Updates {
+            installed: Some(installed()),
+            state: UpdateState::Checking,
+            source: Some("gizlet.cc".into()),
+            work: Some(work),
+            ..Updates::default()
+        });
+
+        app.sync_update_mirror();
+        let updates = app.updates.as_ref().unwrap();
+        assert!(updates.work.is_none());
+        assert!(matches!(updates.state, UpdateState::Idle));
+        assert!(send.send(UpdateEvent::Checked(Ok(None))).is_err());
+        assert!(app.settings_items(Category::System).contains(&Item::new(
+            ItemId::None, app.t(T::OtaMirror), ItemValue::WideInfo(sites::DEFAULT_HOST.into()),
+        )));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn can_choose_a_cached_update_mirror_and_restore_automatic_selection() {
+        let prefix = test_prefix("ota-mirror-picker");
+        let path = prefix.join("device/settings/mirrors.txt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "cn: gizlet.cc").unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.choose_update_mirror();
+        let dialog = app.dialog.as_mut().unwrap();
+        assert_eq!(dialog.buttons[dialog.focus].1, DialogAction::UpdateMirror(None));
+        dialog.focus = dialog.buttons.iter().position(|(_, action)| {
+            *action == DialogAction::UpdateMirror(Some("gizlet.cc".into()))
+        }).unwrap();
+        let confirm = Input { pressed: vec![Action::A], ..Input::default() };
+        app.dialog_input(&confirm);
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app.update_mirror_host(), "gizlet.cc");
+        app.choose_update_mirror();
+        let dialog = app.dialog.as_mut().unwrap();
+        assert_eq!(dialog.buttons[dialog.focus].0, "gizlet.cc");
+        dialog.focus = 0;
+        app.dialog_input(&confirm);
+        assert_eq!(ota::mirror(&prefix), None);
+        assert_eq!(app.update_mirror_host(), sites::DEFAULT_HOST);
         let _ = std::fs::remove_dir_all(prefix);
     }
 

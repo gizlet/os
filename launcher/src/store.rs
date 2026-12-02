@@ -15,6 +15,7 @@
 use crate::apps::{self, App, Kind, Library};
 use crate::sites;
 pub use crate::sites::mirror_domain;
+use crate::write_atomic;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -1001,17 +1002,6 @@ fn request(url: &str, mut curl: Command, body: Option<&str>, limit: u64) -> Resu
         Err(_) if status >= 500 || status == 0 => Err(Error::Offline),
         Err(_) => Err(Error::Api { status, code: "http".into(), message: format!("gizlet.io answered {status}") }),
     }
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
