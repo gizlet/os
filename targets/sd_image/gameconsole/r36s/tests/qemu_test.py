@@ -465,7 +465,7 @@ Bun.serve({
     appendFileSync(`${root}/requests.log`, `${req.method} ${host}${path} range=${req.headers.get("range") ?? "-"}\n`);
     const version = await state("version");
     if (path === "/healthz") return new Response("ready");
-    if (host !== "gizlet.io") return new Response("Not found", { status: 404 });
+    if (host !== "gizlet.io" && host !== "mirror.test") return new Response("Not found", { status: 404 });
     if (path.startsWith("/assets/pkg/")) {
       const file = Bun.file(`${root}${path.slice("/assets".length)}`);
       if (!(await file.exists())) return new Response("Not found", { status: 404 });
@@ -611,13 +611,13 @@ client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
 
 
 def check_store(console):
-    """`gizlet store` against the default site: search, a page, installing an app and a service
+    """`gizlet store` against the default and regional sites: search, a page, installing an app and a service
     by short link or GitHub repository, refusing the same app ID from another repository or a new
     repository at the old path, concurrent installs, an update whose download is cut and resumed,
     uninstalling, and no network."""
     console.command("mkdir -p /tmp/store/pkg /tmp/store/bin && cd /tmp/store && "
                     "openssl req -x509 -newkey ed25519 -nodes -days 1 -subj /CN=gizlet.io "
-                    "-addext subjectAltName=DNS:gizlet.io -keyout tls.key -out tls.crt 2>/dev/null")
+                    "-addext subjectAltName=DNS:gizlet.io,DNS:mirror.test -keyout tls.key -out tls.crt 2>/dev/null")
     send(console, STORE_SERVER.encode(), "/tmp/store/serve.js")
     send(console, store_app(STORE_APP, "1.0.0"), "/tmp/store/pkg/store-1.0.0.gzl")
     send(console, store_app(STORE_APP, "1.1.0"), "/tmp/store/pkg/store-1.1.0.gzl")
@@ -637,6 +637,7 @@ def check_store(console):
                   b"    esac\n"
                   b"done\n"
                   b"exec /usr/bin/curl --connect-to gizlet.io:443:127.0.0.1:8445 "
+                  b"--connect-to mirror.test:443:127.0.0.1:8445 "
                   b"--noproxy '*' \"$@\"\n", "/tmp/store/bin/curl")
     send(console, b"#!/bin/sh\nPATH=/tmp/store/bin:$PATH CURL_CA_BUNDLE=/tmp/store/tls.crt exec gizlet \"$@\"\n", "/tmp/store/gz")
     console.command("chmod 755 /tmp/store/bin/curl /tmp/store/gz && echo 1.0.0 > version && : > fault && "
@@ -644,6 +645,9 @@ def check_store(console):
     console.enter("timeout 15 sh -c 'until /tmp/store/bin/curl --cacert tls.crt -qfsS https://gizlet.io/healthz; do sleep 1; done' "
                   "&& echo; echo store-https-ready")
     console.expect(b"ready\r\nstore-https-ready\r\n")
+    console.expect(PROMPT)
+    console.enter("./gz network site")
+    console.expect(b"\r\nhttps://gizlet.io\r\n")
     console.expect(PROMPT)
     console.enter("./gz store search store")
     console.expect(b"\r\ngithub.com/fixture/store-test\t1.0.0\tStore Test\r\n")
@@ -701,21 +705,28 @@ def check_store(console):
     console.expect(PROMPT)
     console.command(": > renamed")
     # A new release, and the connection drops halfway through its download.
-    console.command("echo 1.1.0 > version && echo drop > fault && : > requests.log")
+    console.command("""printf '%s\\n' 'cn: mirror.test' > /data/device/settings/mirrors.txt && """
+                    """printf '%s\\n' '{"region":"cn"}' > /data/device/settings/site.json && """
+                    "echo 1.1.0 > version && echo drop > fault && : > requests.log")
+    console.enter("./gz network site")
+    console.expect(b"\r\nhttps://mirror.test\r\n")
+    console.expect(PROMPT)
     console.enter("./gz store updates")
     console.expect(b"\r\ndev.gizlet.test-store\t1.0.0 -> 1.1.0\tStore Test\r\n")
     console.expect(PROMPT)
     console.enter("./gz store upgrade")
     console.expect(b"updated dev.gizlet.test-store 1.0.0 -> 1.1.0\r\n")
     console.expect(PROMPT)
-    console.enter("grep -c 'GET gizlet.io/assets/pkg/store-1.1.0.gzl range=-' requests.log; "
-                  "grep -c 'GET gizlet.io/assets/pkg/store-1.1.0.gzl range=bytes=[1-9]' requests.log; "
+    console.enter("grep -q 'POST mirror.test/api/v1/updates ' requests.log && echo mirror-api-used; "
+                  "grep -c 'GET mirror.test/assets/pkg/store-1.1.0.gzl range=-' requests.log; "
+                  "grep -c 'GET mirror.test/assets/pkg/store-1.1.0.gzl range=bytes=[1-9]' requests.log; "
                   "gizlet run dev.gizlet.test-store; ls /data/device/store/downloads | wc -l")
-    console.expect(b"\r\n1\r\n1\r\nstore-app 1.1.0\r\n0\r\n")
+    console.expect(b"\r\nmirror-api-used\r\n1\r\n1\r\nstore-app 1.1.0\r\n0\r\n")
     console.expect(PROMPT)
     console.enter("./gz store upgrade")
     console.expect(b"\r\neverything from the Store is up to date\r\n")
     console.expect(PROMPT)
+    console.command("rm /data/device/settings/site.json")
     check_background_store(console)
     # Uninstalling forgets where it came from.
     console.enter("gizlet uninstall dev.gizlet.test-store && grep -c test-store /data/device/store/origins.json")
@@ -1428,6 +1439,9 @@ client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
 
 def stage_ota_updates(console, pack_release, ota_fixture):
     start_ota_fixture(console, pack_release, ota_fixture, "v2.0.0")
+    console.enter("gizlet network site")
+    console.expect(b"\r\nhttps://mirror.test\r\n")
+    console.expect(PROMPT)
     for fault, message, action in (
         ("signature", b"Release signature verification failed", "check"),
         ("interrupt", b"Download failed", "install v2.0.0"),

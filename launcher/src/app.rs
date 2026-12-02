@@ -205,8 +205,8 @@ pub enum ItemId {
     TimeZone(String),
     Hostname,
     RefreshPublicIp,
-    RefreshMirror,
-    ChooseUpdateMirror,
+    SiteRegion,
+    SiteMirror,
     CheckUpdate,
     InstallUpdate,
     CancelUpdate,
@@ -324,7 +324,8 @@ pub enum DialogAction {
     WifiDisconnect,
     WifiForget(String),
     InstallUpdate,
-    UpdateMirror(Option<String>),
+    SiteRegion(Option<String>),
+    SiteMirror(Option<String>),
     StoreLink(keyboard::StoreLink),
     /// Install a service from the Store, after saying what a service may do.
     StoreInstall { repo: String, id: String, name: String },
@@ -723,7 +724,9 @@ pub struct App {
     pub snapshot: Option<Snapshot>,
     system: System,
     updates: Option<Updates>,
-    update_mirror: Option<String>,
+    site_preferences: sites::Preferences,
+    site_mirrors: sites::MirrorTable,
+    source_network: Option<u64>,
     source: Option<sites::Selection>,
     source_work: Option<Receiver<sites::Selection>>,
     /// The restart or power off chosen during an update's download, sent
@@ -846,6 +849,7 @@ impl App {
         let settings_path = crate::settings::settings_path(library.profile());
         let settings = Settings::load(&settings_path);
         let store = Storefront::new(&library, prefix.clone());
+        let site_mirrors = sites::MirrorTable::cached(&prefix);
         let apps_stamp = library.stamp();
         let apps = library.scan();
         let home_row = if apps.iter().any(|app| settings.favorites.iter().any(|id| id == app.id())) {
@@ -861,7 +865,9 @@ impl App {
             release,
             system: System::start(prefix.clone()),
             updates: None,
-            update_mirror: ota::mirror(&prefix),
+            site_preferences: sites::Preferences::load(&prefix, &site_mirrors),
+            site_mirrors,
+            source_network: None,
             source: None,
             source_work: None,
             power_after_update: None,
@@ -995,7 +1001,7 @@ impl App {
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::Settings && match self.focused_category() {
                 Category::Network => self.source_work.is_some(),
-                Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.source_work.is_some()),
+                Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site()),
                 _ => false,
             })
             || self.wifi.scanning
@@ -1250,7 +1256,7 @@ impl App {
         self.auto_scan();
 
         self.update_source();
-        self.sync_update_mirror();
+        self.sync_update_site();
         let before = self.place();
         let keep = self.handle_input(input, dt);
         self.hear(&before, input);
@@ -1265,14 +1271,15 @@ impl App {
             || snapshot.clock.as_ref().is_ok_and(|clock| clock.automatic.is_some()),
             |zone| zone == AUTO_TIME_ZONE,
         );
-        if self.source.as_ref().is_some_and(|source| !source.is_on(network)) {
-            self.source = None;
-            self.revision += 1;
+        if self.source_network != Some(network) {
+            self.source_network = Some(network);
+            let source = online.then(|| sites::cached_on(&self.prefix, network)).flatten();
+            self.apply_source(source);
         }
         if let Some(work) = &self.source_work {
             match work.try_recv() {
                 Ok(source) if source.is_on(network) => {
-                    self.source = Some(source);
+                    self.apply_source(Some(source));
                     if automatic {
                         self.system.send(Request::Refresh);
                     }
@@ -1285,13 +1292,33 @@ impl App {
         }
         let shown = self.page() == Page::Settings
             && match self.focused_category() {
-                Category::Network | Category::Store => true,
+                Category::Network => true,
                 Category::System => self.updates.is_some(),
                 _ => false,
             };
-        if (shown || automatic) && online && !self.source.as_ref().is_some_and(|source| source.holds_on(network)) {
+        if (cfg!(feature = "gizlet-os") || shown || automatic)
+            && online && !self.source.as_ref().is_some_and(|source| source.holds_on(network))
+        {
             self.lookup_source(network, sites::Refresh::Cached);
         }
+    }
+
+    fn apply_source(&mut self, source: Option<sites::Selection>) {
+        let old_host = self.site_host().to_owned();
+        let old_store = self.site_preferences.store_mirror.clone();
+        self.site_mirrors = source.as_ref().map(|source| source.mirrors().clone())
+            .unwrap_or_else(|| sites::MirrorTable::cached(&self.prefix));
+        self.site_preferences = sites::Preferences::load(&self.prefix, &self.site_mirrors);
+        self.source = source;
+        if old_host != self.site_host() || old_store != self.site_preferences.store_mirror {
+            self.refresh_store_site();
+        }
+        self.revision += 1;
+    }
+
+    fn refresh_store_site(&mut self) {
+        let browsing = self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreDetail | Page::StoreSearch));
+        self.store.site_changed(browsing.then_some(self.time));
     }
 
     fn lookup_source(&mut self, network: u64, refresh: sites::Refresh) {
@@ -1304,20 +1331,10 @@ impl App {
         });
     }
 
-    fn refresh_update_mirror(&mut self) {
-        let Some(snapshot) = &self.snapshot else { return };
-        let Some(updates) = &mut self.updates else { return };
-        if self.source_work.is_some() || updates.work.is_some() || updates.installing() {
-            return;
-        }
-        updates.reset_check();
-        self.lookup_source(network::key(&snapshot.network), sites::Refresh::Mirrors);
-    }
-
     fn refresh_public_ip(&mut self) {
         let Some(snapshot) = &self.snapshot else { return };
         if self.source_work.is_none() && (!snapshot.network.is_empty() || !network::SUPPORTED) {
-            self.lookup_source(network::key(&snapshot.network), sites::Refresh::Address);
+            self.lookup_source(network::key(&snapshot.network), sites::Refresh::Mirrors);
         }
     }
 
@@ -2743,7 +2760,7 @@ impl App {
         };
         match &item.id {
             ItemId::StoreMirror if !self.store.busy() => {
-                let current = self.store.mirror_label();
+                let current = self.site_preferences.store_mirror.as_deref().unwrap_or_default();
                 let mut keyboard = Keyboard::text(self.t(T::StoreMirror).into(), keyboard::Purpose::StoreMirror, current);
                 keyboard.max_len = 253;
                 self.keyboard = Some(keyboard);
@@ -2809,11 +2826,11 @@ impl App {
             ItemId::PrinterAddress => {
                 self.keyboard = Some(Keyboard::text(self.t(T::PrintAddressTitle).into(), keyboard::Purpose::PrinterAddress, "ipp://"));
             }
-            ItemId::RefreshMirror => self.refresh_update_mirror(),
-            ItemId::ChooseUpdateMirror => self.choose_update_mirror(),
+            ItemId::SiteRegion => self.choose_site_region(),
+            ItemId::SiteMirror => self.choose_site_mirror(),
             ItemId::CheckUpdate => {
-                if !self.waiting_for_update_mirror() {
-                    let host = self.update_mirror_host().to_owned();
+                if !self.waiting_for_site() {
+                    let host = self.site_host().to_owned();
                     if let Some(updates) = &mut self.updates { updates.check(host); }
                 }
             }
@@ -2924,10 +2941,13 @@ impl App {
     fn dialog_input(&mut self, input: &Input) -> bool {
         let Some(d) = self.dialog.as_mut() else { return true };
         let n = d.buttons.len().max(1);
+        let region_picker = matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None))));
         for &a in &input.pressed {
             match a {
                 Action::Up | Action::Left => d.focus = (d.focus + n - 1) % n,
                 Action::Down | Action::Right => d.focus = (d.focus + 1) % n,
+                Action::L if region_picker => d.focus = d.focus.saturating_sub(10),
+                Action::R if region_picker => d.focus = (d.focus + 10).min(n - 1),
                 Action::B => {
                     self.dialog = None;
                     return true;
@@ -2952,11 +2972,12 @@ impl App {
                             self.system.send(Request::WifiForget(ssid));
                             self.wifi.networks = None;
                         }
-                        DialogAction::InstallUpdate if !self.waiting_for_update_mirror() => {
+                        DialogAction::InstallUpdate if !self.waiting_for_site() => {
                             if let Some(updates) = &mut self.updates { updates.install(); }
                         }
                         DialogAction::InstallUpdate => {}
-                        DialogAction::UpdateMirror(host) => self.set_update_mirror(host),
+                        DialogAction::SiteRegion(region) => self.change_site(|preferences| preferences.region = region),
+                        DialogAction::SiteMirror(host) => self.change_site(|preferences| preferences.mirror = host),
                         DialogAction::StoreLink(mode) => {
                             let title = match mode {
                                 keyboard::StoreLink::Github => T::StoreLinkGithubPrompt,
@@ -3145,26 +3166,30 @@ impl App {
 
     /// The rows of a settings category, from the current state.
     fn set_store_mirror(&mut self, domain: &str) {
-        if let Err(error) = self.store.set_mirror(domain) {
-            self.toast(store_error(self.lang(), &error));
+        let Some(domain) = sites::mirror_domain(domain) else {
+            self.toast(self.t(T::StoreMirrorInvalid));
+            return;
+        };
+        if !domain.is_empty() && self.site_mirrors.is_official(&domain) {
+            self.change_site(|preferences| {
+                preferences.mirror = Some(domain);
+                preferences.store_mirror = None;
+            });
+        } else {
+            self.change_site(|preferences| preferences.store_mirror = (!domain.is_empty()).then_some(domain));
         }
     }
 
-    fn automatic_mirror(&self) -> &str {
-        self.source.as_ref().map(sites::Selection::host).unwrap_or_else(|| self.t(T::SourceDetecting))
+    fn site_host(&self) -> &str {
+        self.site_preferences.host(&self.site_mirrors, self.source.as_ref())
     }
 
-    fn update_mirror_host(&self) -> &str {
-        self.update_mirror.as_deref().or_else(|| self.source.as_ref().map(sites::Selection::host))
-            .unwrap_or(sites::DEFAULT_HOST)
+    fn waiting_for_site(&self) -> bool {
+        self.site_preferences.mirror.is_none() && self.source_work.is_some()
     }
 
-    fn waiting_for_update_mirror(&self) -> bool {
-        self.update_mirror.is_none() && self.source_work.is_some()
-    }
-
-    fn sync_update_mirror(&mut self) {
-        let host = self.update_mirror_host();
+    fn sync_update_site(&mut self) {
+        let host = self.site_host();
         if self.updates.as_ref().is_some_and(|updates| {
             !updates.installing() && updates.source.as_deref().is_some_and(|source| source != host)
         }) {
@@ -3175,36 +3200,47 @@ impl App {
         }
     }
 
-    fn choose_update_mirror(&mut self) {
-        let cached;
-        let table = if let Some(source) = &self.source {
-            source.mirrors()
-        } else {
-            cached = sites::MirrorTable::cached(&self.prefix);
-            &cached
-        };
-        let mut buttons = vec![(self.t(T::OtaMirrorAutomatic).into(), DialogAction::UpdateMirror(None))];
-        buttons.extend(table.hosts().into_iter().map(|host| {
-            (host.into(), DialogAction::UpdateMirror(Some(host.into())))
+    fn choose_site_mirror(&mut self) {
+        let mut buttons = vec![(self.t(T::SiteMirrorAutomatic).into(), DialogAction::SiteMirror(None))];
+        buttons.extend(self.site_mirrors.hosts().into_iter().map(|host| {
+            (host.into(), DialogAction::SiteMirror(Some(host.into())))
         }));
-        let selected = DialogAction::UpdateMirror(self.update_mirror.clone());
-        let focus = buttons.iter().position(|(_, action)| action == &selected).unwrap_or_else(|| {
-            buttons.push((self.update_mirror_host().into(), selected));
-            buttons.len() - 1
-        });
-        self.dialog = Some(Dialog { title: self.t(T::OtaChooseMirror).into(), buttons, focus, opened: self.time });
+        let selected = DialogAction::SiteMirror(self.site_preferences.mirror.clone());
+        let focus = buttons.iter().position(|(_, action)| action == &selected).unwrap_or(0);
+        self.dialog = Some(Dialog { title: self.t(T::SiteMirror).into(), buttons, focus, opened: self.time });
     }
 
-    fn set_update_mirror(&mut self, host: Option<String>) {
-        if host == self.update_mirror {
-            return;
-        }
-        if let Err(error) = ota::save_mirror(&self.prefix, host.as_deref()) {
+    fn region_name(&self, chinese: &'static str, english: &'static str) -> &'static str {
+        if self.lang() == Language::ZhCn { chinese } else { english }
+    }
+
+    fn choose_site_region(&mut self) {
+        let mut buttons = vec![(self.t(T::SiteRegionAutomatic).into(), DialogAction::SiteRegion(None))];
+        let mut regions: Vec<_> = sites::regions().map(|(code, chinese, english)| {
+            let label = format!("{} · {}", code.to_ascii_uppercase(), self.region_name(chinese, english));
+            (label, DialogAction::SiteRegion(Some(code.to_ascii_lowercase())))
+        }).collect();
+        regions.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        buttons.extend(regions);
+        let selected = DialogAction::SiteRegion(self.site_preferences.region.clone());
+        let focus = buttons.iter().position(|(_, action)| action == &selected).unwrap_or(0);
+        self.dialog = Some(Dialog { title: self.t(T::SiteRegion).into(), buttons, focus, opened: self.time });
+    }
+
+    fn change_site(&mut self, change: impl FnOnce(&mut sites::Preferences)) {
+        let old_host = self.site_host().to_owned();
+        let old_store = self.site_preferences.store_mirror.clone();
+        let mut preferences = self.site_preferences.clone();
+        change(&mut preferences);
+        if let Err(error) = preferences.save(&self.prefix) {
             self.toast(T::Failed.fmt(self.lang(), &[&error.to_string()]));
             return;
         }
-        self.update_mirror = host;
-        self.sync_update_mirror();
+        self.site_preferences = preferences;
+        if old_host != self.site_host() || old_store != self.site_preferences.store_mirror {
+            self.refresh_store_site();
+        }
+        self.sync_update_site();
         self.revision += 1;
     }
 
@@ -3235,13 +3271,7 @@ impl App {
 
     fn store_settings(&self) -> Vec<Item> {
         let lang = self.lang();
-        let mirror = self.store.mirror_label();
-        let mirror = if mirror.is_empty() { self.automatic_mirror() } else { mirror };
-        let mut items = vec![
-            Item::new(ItemId::StoreMirror, self.t(T::StoreMirror), ItemValue::WideInfo(mirror.into())),
-            Item::new(ItemId::StoreMirrorReset, self.t(T::StoreMirrorReset), ItemValue::Button),
-        ];
-        items.push(Item::section(self.t(T::StoreDownloadCenter)));
+        let mut items = vec![Item::section(self.t(T::StoreDownloadCenter))];
         if !self.store.busy() {
             items.push(Item::notice(self.t(T::StoreNoDownloads), ""));
         }
@@ -3565,9 +3595,9 @@ impl App {
         let unknown = t(T::Unknown);
         items.push(Item::info(t(T::OtaRuntime), installed.runtime_tag.as_deref().unwrap_or(unknown)));
         items.push(Item::info(t(T::OtaLauncher), launcher_tag.as_deref().unwrap_or(unknown)));
-        let mirror = updates.job.as_ref().filter(|_| updates.installing())
-            .map_or_else(|| self.update_mirror_host(), |job| job.host.as_str());
-        items.push(Item::new(ItemId::None, t(T::OtaMirror), ItemValue::WideInfo(mirror.into())));
+        if let Some(job) = updates.job.as_ref().filter(|_| updates.installing()) {
+            items.push(Item::info(t(T::OtaMirror), &job.host));
+        }
         if let Some((phase, cancelling)) = updates.phase() {
             match phase {
                 _ if cancelling => items.push(Item::new(ItemId::None, t(T::OtaCancelling), ItemValue::Busy)),
@@ -3593,13 +3623,8 @@ impl App {
             items.push(Item::new(ItemId::RestartUpdate, t(T::OtaRestart), ItemValue::Button));
             return;
         }
-        if updates.work.is_none() {
-            items.push(Item::new(ItemId::ChooseUpdateMirror, t(T::OtaChooseMirror), ItemValue::Button));
-            if self.source_work.is_some() {
-                items.push(Item::new(ItemId::None, t(T::OtaMirrorRefreshing), ItemValue::Busy));
-            } else {
-                items.push(Item::new(ItemId::RefreshMirror, t(T::OtaMirrorRefresh), ItemValue::Button));
-            }
+        if updates.work.is_none() && self.waiting_for_site() {
+            items.push(Item::new(ItemId::None, t(T::PublicIpRefreshing), ItemValue::Busy));
         }
         match &updates.state {
             UpdateState::Idle => {
@@ -3620,7 +3645,7 @@ impl App {
                 };
                 let size = human_size(offer.bytes());
                 items.push(Item::notice(T::OtaAvailable.fmt(lang, &[&offer.tag]), format!("{} · {}", t(component), size)));
-                if !self.waiting_for_update_mirror() {
+                if !self.waiting_for_site() {
                     items.push(Item::new(ItemId::InstallUpdate, t(T::OtaDownload), ItemValue::Button));
                 }
             }
@@ -3629,7 +3654,7 @@ impl App {
                 t(T::OtaRetry),
             )),
         }
-        if !self.waiting_for_update_mirror() {
+        if !self.waiting_for_site() {
             items.push(Item::new(ItemId::CheckUpdate, t(T::OtaCheck), ItemValue::Button));
         }
     }
@@ -3640,6 +3665,7 @@ impl App {
         if network::SUPPORTED {
             if snap.network.is_empty() {
                 items.push(Item::notice(T::NetworkOffline.get(l), T::NetworkOfflineBody.get(l)));
+                self.site_items(items);
                 return;
             }
             items.push(Item::info(T::BatteryState.get(l), T::WifiConnected.get(l)));
@@ -3657,7 +3683,28 @@ impl App {
                 items.push(Item::new(ItemId::None, label, ItemValue::WideInfo(address)));
             }
         }
+        self.site_items(items);
         self.public_ip_items(items);
+    }
+
+    fn site_items(&self, items: &mut Vec<Item>) {
+        items.push(Item::section(self.t(T::SiteSection)));
+        let region = self.site_preferences.region.as_deref().map(|code| code.to_ascii_uppercase())
+            .unwrap_or_else(|| self.t(T::SiteRegionAutomatic).into());
+        items.push(Item::new(ItemId::SiteRegion, self.t(T::SiteRegion), ItemValue::Choice(region)));
+        let effective = self.site_preferences.effective_region(self.source.as_ref())
+            .map(str::to_ascii_uppercase).unwrap_or_else(|| {
+                self.t(if self.source_work.is_some() { T::SourceDetecting } else { T::SourceUnavailable }).into()
+            });
+        items.push(Item::info(self.t(T::SiteEffectiveRegion), effective));
+        let mirror = self.site_preferences.mirror.as_deref().unwrap_or_else(|| self.t(T::SiteMirrorAutomatic));
+        items.push(Item::new(ItemId::SiteMirror, self.t(T::SiteMirror), ItemValue::Choice(mirror.into())));
+        items.push(Item::new(ItemId::None, self.t(T::SiteEffective), ItemValue::WideInfo(self.site_host().into())));
+        let custom = self.site_preferences.store_mirror.as_deref().unwrap_or_else(|| self.t(T::StoreMirrorDefault));
+        items.push(Item::new(ItemId::StoreMirror, self.t(T::StoreMirror), ItemValue::WideInfo(custom.into())));
+        if self.site_preferences.store_mirror.is_some() {
+            items.push(Item::new(ItemId::StoreMirrorReset, self.t(T::StoreMirrorReset), ItemValue::Button));
+        }
     }
 
     fn wifi_items(&self, w: &crate::system::WifiState, items: &mut Vec<Item>) {
@@ -4020,7 +4067,8 @@ mod tests {
         snapshot.network = Vec::new();
         app.snapshot = Some(snapshot);
         let items = app.settings_items(Category::Network);
-        assert_eq!(items, [Item::notice(app.t(T::NetworkOffline), app.t(T::NetworkOfflineBody))]);
+        assert!(items.contains(&Item::notice(app.t(T::NetworkOffline), app.t(T::NetworkOfflineBody))));
+        assert!(items.iter().any(|item| item.id == ItemId::SiteRegion));
 
         let link = |name: &str, kind, address: &str| crate::system::Link {
             name: name.into(), kind, addresses: vec![address.parse().unwrap()], connection: 1,
@@ -4098,19 +4146,17 @@ mod tests {
     }
 
     #[test]
-    fn settings_show_the_ota_download_source_and_store_override_independently() {
+    fn network_site_can_change_without_interrupting_the_ota_download() {
         let prefix = test_prefix("settings-sources");
         let mut app = App::with_prefix(prefix.clone(), None);
         downloading_update(&mut app, ota::Progress::Runtime(10));
         app.set_store_mirror("custom.example");
 
-        assert!(app.settings_items(Category::System).contains(&Item::new(
-            ItemId::None, app.t(T::OtaMirror), ItemValue::WideInfo("gizlet.cc".into()),
-        )));
-        assert!(!app.settings_items(Category::System).iter().any(|item| item.id == ItemId::RefreshMirror));
-        assert!(app.settings_items(Category::Store).contains(&Item::new(
+        assert!(app.settings_items(Category::System).contains(&Item::info(app.t(T::OtaMirror), "gizlet.cc")));
+        assert!(app.settings_items(Category::Network).contains(&Item::new(
             ItemId::StoreMirror, app.t(T::StoreMirror), ItemValue::WideInfo("custom.example".into()),
         )));
+        assert_eq!(app.site_host(), sites::DEFAULT_HOST);
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -4123,23 +4169,19 @@ mod tests {
             installed: Some(installed()),
             ..Updates::default()
         });
-        let refresh = Item::new(ItemId::RefreshMirror, app.t(T::OtaMirrorRefresh), ItemValue::Button);
         let check = Item::new(ItemId::CheckUpdate, app.t(T::OtaCheck), ItemValue::Button);
         let items = app.settings_items(Category::System);
-        assert!(items.contains(&refresh));
         assert!(items.contains(&check));
 
         let (send, work) = mpsc::channel();
         app.source_work = Some(work);
         let items = app.settings_items(Category::System);
-        assert!(!items.contains(&refresh));
         assert!(!items.contains(&check));
-        assert!(items.contains(&Item::new(ItemId::None, app.t(T::OtaMirrorRefreshing), ItemValue::Busy)));
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::PublicIpRefreshing), ItemValue::Busy)));
 
         drop(send);
         app.update_source();
         let items = app.settings_items(Category::System);
-        assert!(items.contains(&refresh));
         assert!(items.contains(&check));
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -4158,42 +4200,76 @@ mod tests {
             ..Updates::default()
         });
 
-        app.sync_update_mirror();
+        app.sync_update_site();
         let updates = app.updates.as_ref().unwrap();
         assert!(updates.work.is_none());
         assert!(matches!(updates.state, UpdateState::Idle));
         assert!(send.send(UpdateEvent::Checked(Ok(None))).is_err());
-        assert!(app.settings_items(Category::System).contains(&Item::new(
-            ItemId::None, app.t(T::OtaMirror), ItemValue::WideInfo(sites::DEFAULT_HOST.into()),
+        assert!(app.settings_items(Category::Network).contains(&Item::new(
+            ItemId::None, app.t(T::SiteEffective), ItemValue::WideInfo(sites::DEFAULT_HOST.into()),
         )));
         let _ = std::fs::remove_dir_all(prefix);
     }
 
     #[test]
-    fn can_choose_a_cached_update_mirror_and_restore_automatic_selection() {
-        let prefix = test_prefix("ota-mirror-picker");
+    fn network_pickers_save_a_region_and_site_and_restore_automatic_selection() {
+        let prefix = test_prefix("network-site-picker");
         let path = prefix.join("device/settings/mirrors.txt");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "cn: gizlet.cc").unwrap();
+        std::fs::write(path, "cn: gizlet.cc, jp: jp.gizlet.io").unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.choose_update_mirror();
-        let dialog = app.dialog.as_mut().unwrap();
-        assert_eq!(dialog.buttons[dialog.focus].1, DialogAction::UpdateMirror(None));
-        dialog.focus = dialog.buttons.iter().position(|(_, action)| {
-            *action == DialogAction::UpdateMirror(Some("gizlet.cc".into()))
-        }).unwrap();
         let confirm = Input { pressed: vec![Action::A], ..Input::default() };
+        app.choose_site_region();
+        let dialog = app.dialog.as_mut().unwrap();
+        dialog.focus = dialog.buttons.iter().position(|(_, action)| {
+            *action == DialogAction::SiteRegion(Some("cn".into()))
+        }).unwrap();
+        app.dialog_input(&confirm);
+        assert_eq!(app.site_host(), "gizlet.cc");
+        app.choose_site_mirror();
+        let dialog = app.dialog.as_mut().unwrap();
+        assert_eq!(dialog.buttons[dialog.focus].1, DialogAction::SiteMirror(None));
+        dialog.focus = dialog.buttons.iter().position(|(_, action)| {
+            *action == DialogAction::SiteMirror(Some("jp.gizlet.io".into()))
+        }).unwrap();
         app.dialog_input(&confirm);
 
         let mut app = App::with_prefix(prefix.clone(), None);
-        assert_eq!(app.update_mirror_host(), "gizlet.cc");
-        app.choose_update_mirror();
+        assert_eq!(app.site_host(), "jp.gizlet.io");
+        assert_eq!(app.site_preferences.region.as_deref(), Some("cn"));
+        app.choose_site_mirror();
         let dialog = app.dialog.as_mut().unwrap();
-        assert_eq!(dialog.buttons[dialog.focus].0, "gizlet.cc");
+        assert_eq!(dialog.buttons[dialog.focus].0, "jp.gizlet.io");
         dialog.focus = 0;
         app.dialog_input(&confirm);
-        assert_eq!(ota::mirror(&prefix), None);
-        assert_eq!(app.update_mirror_host(), sites::DEFAULT_HOST);
+        assert_eq!(app.site_host(), "gizlet.cc");
+        app.choose_site_region();
+        app.dialog.as_mut().unwrap().focus = 0;
+        app.dialog_input(&confirm);
+        assert_eq!(App::with_prefix(prefix.clone(), None).site_host(), sites::DEFAULT_HOST);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn changing_sites_reloads_a_store_detail_beneath_settings() {
+        let prefix = test_prefix("suspended-store-site");
+        sites::Preferences { store_mirror: Some("localhost.invalid".into()), ..Default::default() }
+            .save(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.push(Page::Store);
+        app.push(Page::StoreDetail);
+        app.store.open("github.com/fixture/service", None);
+        app.push(Page::Settings);
+
+        app.refresh_store_site();
+        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.store.detail.as_ref().map(|detail| detail.repo.as_str()), Some("github.com/fixture/service"));
+        assert!(matches!(app.store.detail.as_ref().unwrap().data, storefront::Load::Loading));
+        let back = Input { pressed: vec![Action::B], ..Input::default() };
+        app.settings_input(&back);
+        assert_eq!(app.page(), Page::StoreDetail);
+        app.store_detail_input(&back);
+        assert_eq!(app.page(), Page::Store);
         let _ = std::fs::remove_dir_all(prefix);
     }
 

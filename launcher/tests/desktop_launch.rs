@@ -48,6 +48,95 @@ fn cli(root: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(child.stdout).unwrap()
 }
 
+#[test]
+fn first_party_clients_follow_the_device_site() {
+    use gizlet_launcher::{apps, ota, sites, store::Store};
+
+    if std::env::var_os("GIZLET_TEST_SITE_CLIENT").is_some() {
+        let current = ota::installed();
+        assert!(ota::check(&current).unwrap().is_none());
+        let library = apps::Library::open();
+        let store = Store::new(&library);
+        assert!(store.image("https://gizlet.io/assets/fixture.png").unwrap().exists());
+        let error = store.install(&library, "github.com/fixture/test", &mut |_| {}).err().unwrap();
+        assert!(error.to_string().contains("no zip directory"), "{error}");
+        return;
+    }
+    let root = TestDir(std::env::temp_dir().join(format!("gizlet-site-cli-{}", std::process::id())));
+    let bin = root.0.join("bin");
+    let settings = root.0.join("device/settings");
+    let requests = root.0.join("requests");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&settings).unwrap();
+    let curl = bin.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+output=
+for argument do
+    if [ "${save_next:-}" = yes ]; then output=$argument; save_next=no; continue; fi
+    case "$argument" in
+        -o|--output) save_next=yes ;;
+        https://*) url=$argument ;;
+    esac
+done
+printf '%s\n' "$url" >> "$GIZLET_TEST_SITE_REQUESTS"
+case "$url" in
+    https://myip.ipip.net/*) exit 22 ;;
+    https://api.myip.la/*) printf '%s\n' '{"ip":"192.0.2.1","location":{"country_code":"JP"}}' ;;
+    https://ip.guide/*) printf '%s\n' '{"ip":"192.0.2.1","location":{"timezone":"Asia/Tokyo"}}' ;;
+    https://doh.pub/*) printf '%s\n' '{"Status":0,"Answer":[{"name":"sites.gizlet.io.","type":16,"data":"cn: mirror.test,jp: tokyo.test"}]}' ;;
+    */api/v1/os/releases/latest) printf '%s\n' '{"tag":"v1.2.3","manifest_url":"https://gizlet.io/assets/releases/v1.2.3/manifest.json"}' > "$output" ;;
+    */assets/releases/v1.2.3/manifest.json) printf '%s\n' '{"tag":"v1.2.3","schema_version":1}' > "$output" ;;
+    */api/v1/gizlets\?*) printf '%s\n200' '{"gizlets":[]}' ;;
+    */api/v1/gizlets/github.com/fixture/test/install\?*)
+        printf '%s\n200' '{"repo":"github.com/fixture/test","id":"dev.fixture.test","name":"Fixture","kind":"app","version":"1.0.0","tag":"v1.0.0","package":{"file":"fixture.gzl","target":"aarch64-unknown-linux-gnu","tier":"lite","url":"https://tokyo.test/assets/fixture.gzl","size":21,"sha256":"62c3bfd19c287e570ef0c3062a195961eb2ba198d61dbb2abaaf0629cbcb22ba"}}'
+        ;;
+    */assets/fixture.png) printf '\211PNG\r\n\032\n' > "$output" ;;
+    */assets/fixture.gzl) printf 'fixture package bytes' > "$output" ;;
+    *) exit 22 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let env = |command: &mut Command| {
+        command.env("GIZLET_PREFIX", &root.0)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("GIZLET_TEST_SITE_REQUESTS", &requests)
+            .env_remove("GIZLET_STORE_API");
+    };
+    let cli = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
+        env(child.args(args));
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let auto_host = if gizlet_launcher::network::links().is_empty() {
+        "gizlet.io"
+    } else {
+        "tokyo.test"
+    };
+    assert_eq!(cli(&["network", "site"]), format!("https://{auto_host}\n"));
+    fs::write(settings.join("mirrors.txt"), "cn: mirror.test,jp: tokyo.test").unwrap();
+    let mut preferences = sites::Preferences { region: Some("cn".into()), ..sites::Preferences::default() };
+    preferences.save(&root.0).unwrap();
+    assert_eq!(cli(&["network", "site"]), "https://mirror.test\n");
+    cli(&["store", "search", "fixture"]);
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    env(child.args(["--exact", "first_party_clients_follow_the_device_site"])
+        .env("GIZLET_TEST_SITE_CLIENT", "1"));
+    let output = child.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let seen = fs::read_to_string(&requests).unwrap();
+    for path in ["/api/v1/gizlets?", "/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json", "/assets/fixture.png", "/assets/fixture.gzl"] {
+        assert!(seen.lines().any(|url| url.starts_with(&format!("https://mirror.test{path}"))), "{seen}");
+    }
+    preferences.mirror = Some("gizlet.io".into());
+    preferences.store_mirror = Some("custom.test".into());
+    preferences.save(&root.0).unwrap();
+    assert_eq!(cli(&["network", "site"]), "https://gizlet.io\n");
+    cli(&["store", "search", "fixture"]);
+    assert!(fs::read_to_string(&requests).unwrap().contains("https://custom.test/api/v1/gizlets?"));
+}
+
 fn current_profile(root: &std::path::Path) -> PathBuf {
     gizlet_launcher::profiles::Profiles::new(root.to_path_buf()).current_dir().unwrap()
 }

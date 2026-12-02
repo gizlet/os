@@ -87,7 +87,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             }
             DialogAction::Power(PowerAction::Reboot) => icons::restart(p, icon_x, cy, 26.0, ic),
             DialogAction::Power(PowerAction::PowerOff) | DialogAction::Quit => icons::power(p, icon_x, cy, 26.0, ic),
-            DialogAction::InstallUpdate | DialogAction::UpdateMirror(_) | DialogAction::StoreLink(_) | DialogAction::StoreInstall { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
+            DialogAction::InstallUpdate | DialogAction::SiteRegion(_) | DialogAction::SiteMirror(_) | DialogAction::StoreLink(_) | DialogAction::StoreInstall { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) => icons::restart(p, icon_x, cy, 26.0, ic),
             DialogAction::PrinterTestPage(_) => icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_hi } else { pal.surface }),
             DialogAction::PrinterDefault(_) => icons::check(p, icon_x, cy, 26.0, ic),
@@ -103,7 +103,11 @@ pub fn dialog(p: &mut Painter, app: &App) {
     // The page's hints would show through the scrim under these.
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.bg_bottom);
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
-    chrome::hints(p, app, &[("B", app.t(T::Back)), ("A", app.t(T::Ok))]);
+    if matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None)))) {
+        chrome::hints(p, app, &[("L/R", app.t(T::SiteRegionJump)), ("B", app.t(T::Back)), ("A", app.t(T::Ok))]);
+    } else {
+        chrome::hints(p, app, &[("B", app.t(T::Back)), ("A", app.t(T::Ok))]);
+    }
 }
 
 pub fn keyboard(p: &mut Painter, app: &App) {

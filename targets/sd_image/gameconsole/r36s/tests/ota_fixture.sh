@@ -6,6 +6,8 @@ mkdir -p "$work/bin"
 base=/usr/lib/gizlet/launcher
 printf 'launcher namespaces="gizlet-launcher" %s\n' "$(cat test-key.pub)" > "$work/allowed_signers"
 mount --bind "$work/allowed_signers" "$base/allowed_signers"
+printf '%s\n' 'cn: mirror.test' > /data/device/settings/mirrors.txt
+printf '%s\n' '{"region":"cn"}' > /data/device/settings/site.json
 cat > "$work/bin/curl" <<'EOF'
 #!/bin/sh
 for arg do
@@ -16,6 +18,10 @@ for arg do
             ;;
         https://api.myip.la/*)
             exit 22
+            ;;
+        https://ip.guide/*)
+            printf '%s\n' '{"ip":"192.0.2.1","location":{"timezone":"Asia/Shanghai"}}'
+            exit
             ;;
         https://doh.pub/dns-query*)
             printf '%s\n' '{"Status":0,"Answer":[{"type":16,"name":"sites.gizlet.io.","data":"\"cn: mirror.test\""}]}'
