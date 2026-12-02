@@ -62,6 +62,14 @@ fn main() {
             probe();
             return;
         }
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        Some("--volume-keys") if args.len() == 2 => {
+            if let Err(error) = system::volume_keys::listen(&args[1]) {
+                eprintln!("volume keys: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some(other) => {
             eprintln!("usage: gizlet-launcher [--probe | --version]\nunknown option {other}");
             std::process::exit(2);
@@ -165,6 +173,8 @@ fn run(release: Option<String>) {
 
     let mut painter = painter::Painter::new(fonts::Fonts::new(seed(&app).iter().map(String::as_str)), theme::palette(app.settings.theme));
     let mut controls = input::Controls::default();
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    let volume_feedback = system::volume_keys::feedback_socket().ok();
     let mut player = sound::Player::default();
     let mut script = script::Script::from_env();
     let mut frame: u64 = 0;
@@ -207,6 +217,10 @@ fn run(release: Option<String>) {
         }
         if !app.update(&input, dt) {
             break;
+        }
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        if let Some(step) = volume_feedback.as_ref().and_then(system::volume_keys::latest_step) {
+            app.hardware_volume(step);
         }
         for sfx in app.take_sounds() {
             player.play(sfx, app.sound_gain(), app.time);

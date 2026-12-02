@@ -117,6 +117,7 @@ struct Device {
     fd: OwnedFd,
     name: String,
     gamepad: bool,
+    system_volume: bool,
     keys: Vec<bool>,
     abs: [Abs; ABS_CNT],
     has_abs: [bool; ABS_CNT],
@@ -164,7 +165,10 @@ impl Device {
         let mut held = [0u8; KEY_CNT / 8];
         unsafe { libc::ioctl(raw, eviocg(0x18, held.len()) as _, held.as_mut_ptr()) };
         let keys = (0..KEY_CNT).map(|k| bit(&held, k)).collect();
-        Some(Device { path: path.to_string(), fd, name, gamepad, keys, abs, has_abs })
+        let system_volume = std::env::var("GIZLET_VOLUME_KEYS_DEVICE").is_ok_and(|device| device == path)
+            || std::fs::canonicalize("/dev/input/gizlet-volume-keys")
+                .is_ok_and(|device| device == std::path::Path::new(path));
+        Some(Device { path: path.to_string(), fd, name, gamepad, system_volume, keys, abs, has_abs })
     }
 
     /// Applies pending events. False when the device is gone.
@@ -194,10 +198,14 @@ impl Device {
         }
     }
 
-    fn apply(&self, pad: &mut RawPad) {
+    fn apply(&self, pad: &mut RawPad, display_only: &mut RawPad) {
         for (code, b) in MAP {
             if self.keys[code] {
-                pad.set(b);
+                if self.system_volume && matches!(b, Button::VolumeUp | Button::VolumeDown) {
+                    display_only.set(b);
+                } else {
+                    pad.set(b);
+                }
             }
         }
         if self.has_abs[ABS_HAT0X] {
@@ -266,9 +274,9 @@ impl Evdev {
     }
 
     /// Adds the devices' state to `pad`; true when a gamepad is among them.
-    pub fn state(&self, pad: &mut RawPad) -> bool {
+    pub fn state(&self, pad: &mut RawPad, display_only: &mut RawPad) -> bool {
         for d in &self.devices {
-            d.apply(pad);
+            d.apply(pad, display_only);
             if d.gamepad && pad.name.is_none() {
                 pad.name = Some(d.name.clone());
             }

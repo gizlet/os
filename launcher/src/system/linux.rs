@@ -149,7 +149,7 @@ impl Level for SysfsBacklight {
     }
 }
 
-struct Amixer {
+pub(super) struct Amixer {
     control: String,
     /// The decibels the volume runs along, from the control's range; without
     /// one, it is set by percentage.
@@ -195,7 +195,7 @@ impl Curve {
 impl Amixer {
     const PREFERRED: [&'static str; 6] = ["Master", "Playback", "PCM", "Speaker", "Headphone", "DAC"];
 
-    fn detect() -> Result<Amixer, Missing> {
+    pub(super) fn detect() -> Result<Amixer, Missing> {
         let cards = read_trim(Path::new("/proc/asound/cards")).unwrap_or_default();
         if cards.is_empty() || cards.contains("no soundcards") {
             return Err(Missing::NoHardware);

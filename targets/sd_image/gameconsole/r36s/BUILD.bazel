@@ -31,6 +31,8 @@ debian_base(
         "//services/audio-jack:gizlet-audio-jack.service": "usr/lib/systemd/system/gizlet-audio-jack.service",
         "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
         "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",
+        "//services/volume-keys:gizlet-volume-keys@.service": "usr/lib/systemd/system/gizlet-volume-keys@.service",
+        _BOARD + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
         _BOARD + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/r36s.conf",
         _BOARD + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
         _BOARD + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/r36s.conf",

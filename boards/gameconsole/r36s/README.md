@@ -108,6 +108,8 @@ The R36S has no Bluetooth radio of its own. A standard USB Bluetooth controller 
 
 ## Audio
 
+When the `gpio-keys-vol` input device appears, udev starts `gizlet-volume-keys@` for its event node. The service changes the RK817 master volume in 5% steps on a press or hold. It stays active across foreground app changes and custom boot entries. On an older card updated over the air, starting the updated Launcher starts the same listener in a transient system service for the session and its games. [Input rule](config/80-gizlet-volume-keys.rules) · [Service](../../../services/volume-keys/gizlet-volume-keys@.service)
+
 The R36S image enables `gizlet-audio-jack.service` with its RK817 mixer settings. On startup and on each jack change, the service sets `Playback Mux` to `HP` for headphones or `SPK` for the speaker. [Board settings](config/gizlet-audio-jack.conf) · [Service](../../../services/audio-jack/gizlet-audio-jack.service)
 
 ## Sleep

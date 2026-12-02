@@ -169,6 +169,12 @@ def main():
     for tool in ("gizlet-audio-jack", "gizlet-power"):
         assert (root / "usr/lib/gizlet" / tool).stat().st_mode & 0o111, f"{tool} is executable"
     units = root / "usr/lib/systemd/system"
+    volume = (units / "gizlet-volume-keys@.service").read_text()
+    assert "ExecStart=/usr/lib/gizlet/launcher/start --volume-keys /dev/input/%I" in volume
+    rule = (root / "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules").read_text()
+    for setting in ('ATTRS{name}=="gpio-keys-vol"', 'SYMLINK+="input/gizlet-volume-keys"',
+                    'TAG+="systemd"', 'ENV{SYSTEMD_WANTS}+="gizlet-volume-keys@%k.service"'):
+        assert setting in rule, f"R36S volume keys lack {setting}"
     audio = (units / "gizlet-audio-jack.service.d/r36s.conf").read_text()
     for setting in ("GIZLET_AUDIO_CONTROL=Playback Mux", "GIZLET_AUDIO_HEADPHONE=HP", "GIZLET_AUDIO_SPEAKER=SPK"):
         assert setting in audio, f"R36S audio routing lacks {setting}"
