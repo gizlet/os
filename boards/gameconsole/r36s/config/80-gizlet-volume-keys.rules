@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="gpio-keys-vol", SYMLINK+="input/gizlet-volume-keys", TAG+="systemd", ENV{SYSTEMD_WANTS}+="gizlet-volume-keys@%k.service"

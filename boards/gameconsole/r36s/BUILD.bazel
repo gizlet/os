@@ -25,6 +25,7 @@ platform(
 exports_files([
     "boot/boot.cmd",
     "boot/trust.sha256",
+    "config/80-gizlet-volume-keys.rules",
     "config/gizlet-audio-jack.conf",
     "config/gizlet-cpufreq.conf",
     "config/gizlet-power.conf",

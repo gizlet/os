@@ -2049,6 +2049,15 @@ impl App {
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    pub fn hardware_volume(&mut self, step: u8) {
+        if let Some(snapshot) = self.snapshot.as_mut() {
+            snapshot.volume = Ok(f32::from(step) / 20.0);
+        }
+        self.sounds.push(Sfx::Volume);
+        self.revision += 1;
+    }
+
     pub fn push(&mut self, page: Page) {
         self.pages.push(page);
         if matches!(page, Page::Settings | Page::ServiceDetails) {

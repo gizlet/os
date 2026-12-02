@@ -30,6 +30,21 @@ runtime_runner() {
 }
 # Options such as --probe pass straight through.
 [ $# -eq 0 ] || exec "$(runtime_runner)" "$launcher" "$@"
+if [ ! -e /usr/lib/systemd/system/gizlet-volume-keys@.service ]; then
+    for device in /sys/class/input/event*; do
+        [ -r "$device/device/name" ] || continue
+        read -r name < "$device/device/name"
+        [ "$name" = gpio-keys-vol ] || continue
+        node=/dev/input/${device##*/}
+        if systemctl is-active --quiet gizlet-ota-volume-keys.service ||
+            systemd-run --quiet --collect --unit=gizlet-ota-volume-keys \
+                --property=Restart=on-failure --property=RestartSec=2 \
+                "$dir/start" --volume-keys "$node"; then
+            export GIZLET_VOLUME_KEYS_DEVICE="$node"
+        fi
+        break
+    done
+fi
 printf '\033[2J\033[H\033[?25l' 2>/dev/null > /dev/tty1 || :
 rm -f /run/gizlet-launcher-return.json
 while :; do

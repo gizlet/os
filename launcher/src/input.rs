@@ -344,9 +344,11 @@ impl Controls {
         // The handheld's own devices replace raylib's view of the same gamepad.
         let mut pad = RawPad::default();
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        let mut display_only = RawPad::default();
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         let own = {
             self.evdev.poll(time);
-            self.evdev.state(&mut pad)
+            self.evdev.state(&mut pad, &mut display_only)
         };
         #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
         let own = {
@@ -387,6 +389,8 @@ impl Controls {
         self.held_for = held_for;
 
         let mut raw = pad;
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        raw.merge(&display_only);
         raw.merge(&keys);
         (input, raw)
     }

@@ -12,6 +12,8 @@ mod info;
 mod load;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+pub mod volume_keys;
 #[cfg(not(target_os = "linux"))]
 mod other;
 #[cfg(any(target_os = "linux", all(test, unix)))]
