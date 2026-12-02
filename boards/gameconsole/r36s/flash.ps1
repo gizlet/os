@@ -245,7 +245,7 @@ function Get-BootDrive([int]$number) {
 
 # Files of the user's own on the boot partition that an update keeps: the ssh
 # public keys, and a setup file not yet imported.
-$GizletBootFiles = 'authorized_keys', 'setup.ini'
+$GizletBootFiles = 'authorized_keys', 'setup.ini', 'force-r36s'
 
 # Updates Gizlet OS on disk $disk from the image $raw: writes everything before
 # the data partition, the boot code, U-Boot and the boot and system
@@ -296,7 +296,7 @@ function Update-Card([string]$raw, $disk) {
             }
         } else {
             # The update rewrites the boot partition, so its files must be kept first.
-            throw (M "Cannot read the boot partition of $diskName to keep its authorized_keys and setup.ini; nothing was written." "无法读取 $diskName 的启动分区，不能保留上面的 authorized_keys 和 setup.ini；没有写入任何内容。")
+            throw (M "Cannot read $diskName to preserve your boot partition files." "无法读取 $diskName 来保留启动分区的个人文件。")
         }
         # Windows blocks writes under a mounted volume: the disk goes offline
         # where it can, or the boot partition's volume is locked and dismounted.
@@ -331,7 +331,7 @@ function Update-Card([string]$raw, $disk) {
         # $keep is outside the work directory, which is removed, so the copies stay.
         if ($kept) {
             Write-Host ''
-            Write-Host ((M 'The boot partition''s own files (authorized_keys, setup.ini) are kept in' '启动分区上原有的文件（authorized_keys、setup.ini）保存在') + " $keep" + (M '; copy them back after writing the card again.' '，重新写卡后请自行复制回去。'))
+            Write-Host ((M 'Your boot partition files are in' '启动分区的个人文件保存在') + " $keep" + (M '. Copy them back after writing the card again.' '，重新写卡后请复制回去。'))
         }
         throw
     } finally {

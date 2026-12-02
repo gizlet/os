@@ -68,6 +68,7 @@ _CARD_FILES = {
     _BOARD + "boot.scr": "boot.scr",
     _BOARD + "Image": "Image",
     _BOARD + "r36s.dtb": "r36s.dtb",
+    _BOARD + "r36max-1024.dtb": "r36max-1024.dtb",
     ":parts/rootfs.sqfs": "rootfs.sqfs",
     "//runtime:gizlet-runtime-1": "gizlet-runtime-1.sqfs",
 } | {

@@ -39,6 +39,13 @@ mount_card() {
         say "/dev/$name is on the system card"
         return 0
     fi
+    case ${disk##*/} in
+        mmcblk*)
+            case $(cat "$disk/device/type") in
+                SD|SDcombo) ;;
+                *) return 0 ;;
+            esac ;;
+    esac
     best= best_size=0
     for candidate in "$disk" "$disk/${disk##*/}"*; do
         [ -f "$candidate/size" ] || continue

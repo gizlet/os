@@ -100,7 +100,7 @@ cleanup() {
     else
         say "$(m "Warning: the boot partition is still mounted at ${boot_dir}; unmount it, then remove ${work}" "警告：启动分区仍挂载在 ${boot_dir}，请先卸载它，再删除 ${work}")"
     fi
-    [ -z "${boot_backup:-}" ] || say "$(m "The boot partition's own files (authorized_keys, setup.ini) are kept in ${boot_backup}; copy them back after writing the card again." "启动分区上原有的文件（authorized_keys、setup.ini）保存在 ${boot_backup}，重新写卡后请自行复制回去。")"
+    [ -z "${boot_backup:-}" ] || say "$(m "Your boot partition files are in ${boot_backup}. Copy them back after writing the card again." "启动分区的个人文件保存在 ${boot_backup}，重新写卡后请复制回去。")"
 }
 # Questions read the terminal, since stdin is this script when piped from curl.
 ask() {
@@ -549,7 +549,7 @@ updated_mbr() {
 
 # Files of the user's own on the boot partition that an update keeps: the ssh
 # public keys, and a setup file not yet imported.
-BOOT_FILES='authorized_keys setup.ini'
+BOOT_FILES='authorized_keys setup.ini force-r36s'
 
 # boot_partition: partition 1 of ${disk}, the FAT boot partition.
 boot_partition() {
@@ -598,7 +598,7 @@ save_boot_files() {
     keep=$(mktemp -d "${TMPDIR:-/tmp}/gizlet-boot-files.XXXXXX") || die "$(m 'cannot create a temporary directory; nothing was written' '无法创建临时目录，没有写入任何内容')"
     # The update rewrites the boot partition, so its files must be kept first.
     # A partition that cannot be listed would look as if it had none of them.
-    { mount_boot ro && [ -r "${boot_dir}" ] && [ -x "${boot_dir}" ]; } || abort_save "$(m "cannot read the boot partition ${part} to keep its authorized_keys and setup.ini; nothing was written" "无法读取启动分区 ${part}，不能保留上面的 authorized_keys 和 setup.ini；没有写入任何内容")"
+    { mount_boot ro && [ -r "${boot_dir}" ] && [ -x "${boot_dir}" ]; } || abort_save "$(m "cannot read ${part} to preserve your boot partition files" "无法读取 ${part} 来保留启动分区的个人文件")"
     for file in ${BOOT_FILES}; do
         if [ -f "${boot_dir}/${file}" ]; then
             cp "${boot_dir}/${file}" "${keep}/${file}" || abort_save "$(m "cannot read ${file} on the boot partition; nothing was written" "无法读取启动分区上的 ${file}，没有写入任何内容")"

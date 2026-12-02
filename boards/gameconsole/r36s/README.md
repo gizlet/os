@@ -28,6 +28,12 @@ Build `//targets/sd_image/gameconsole/r36s:gizlet-os-r36s` with `--config=r36s` 
 
 ## Display support
 
+TF1 carries a single Linux kernel and root filesystem for the R36S and the observed 1024×768 R36S Max. The stock U-Boot reads SARADC channel 0 before running `boot.scr`. The tested R36S reports `hwrev=r33s` and uses `r36s.dtb`. The tested Max reports `hwrev=rg351v` and uses `r36max-1024.dtb`. `uboot.log` on TF1 records both the reading's name and the selected tree. Selection uses files on TF1 and works independently of the firmware stored in eMMC.
+
+The Max profile comes from the `rk3326-evb-lp3-v12-linux.dtb` selected by the unit's factory `extlinux.conf`. It drives a four-lane DSI panel at 62 MHz, powers it on GPIO3_A3, and resets it on GPIO3_D3. It also registers the active-low motor on GPIO0_B7 and the gamepad RGB LEDs on GPIO2_A2/A1/A0. The image test reconstructs the factory DCS packets from the built tree and checks their SHA-256, including order and delays. On hardware, check for a visible launcher, the idle motor and the old R36S display with the same TF1 card.
+
+Other boards can share the `rg351v` ADC range. On a unit in that range which needs the original R36S display, place an empty `force-r36s` file on `GIZLETBOOT`. The stock label describes a voltage range. Additional panel variants need a verified hardware identifier before they can share that range automatically.
+
 The image includes the [original ST7703 profile](kernel/panels/r36s-panel0.dtsi) and [V30 NV3051D profile](kernel/panels/r36s-v30-panel4.dtsi). The ST7703 timings and initialization sequence come from the pinned ROCKNIX R36S driver.
 
 The kernel reads the display ID with DCS `04` before it advertises the display modes. The ST7703 profile matches both IDs listed in the [ST7703 data sheet](https://files.pine64.org/doc/datasheet/pinephone/ST7703_DS_v01_20160128.pdf), `38 21 1F` in section 6.2.3 and `83 12 F1` in the command table. Boot falls back to the NV3051D profile when no ID matches. The detected ID and selected profile appear in `gizlet.log`. ST7703 auto-detection is unverified on physical hardware.
@@ -51,7 +57,7 @@ The 464 MiB MBR image has disk signature `36335030`. Sector sizes are 512 bytes.
 | 64 | IDB, DDR initializer and miniloader | RK3326 BootROM |
 | 16384 | U-Boot `LOADER` copies | U-Boot loads from `mmc 1:1` |
 | 24576 | BL31 `BL3X` copies | Secure firmware |
-| 32768 | Partition 1, 64 MiB FAT16 | `boot.scr`, `Image` and `r36s.dtb` |
+| 32768 | Partition 1, 64 MiB FAT16 | `boot.scr`, `Image`, `r36s.dtb` and `r36max-1024.dtb` |
 | 163840 | Partition 2, 256 MiB allocation | `root=PARTUUID=36335030-02`, the read-only Debian base (SquashFS) |
 | 688128 | Partition 3, ext4, `GIZLETDATA`: 128 MiB in the image, extended to the end of the card, filesystem included, by the card writers, or on first boot | Writable installation and user storage, with Gizlet runtime 1 |
 

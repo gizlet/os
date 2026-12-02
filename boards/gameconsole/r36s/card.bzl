@@ -35,6 +35,7 @@ R36S_CARD = {
     "idbloader": {"sha256": "2fc42ada721b84d8bd40a9a3486abde92d869a5124cad14789743205b1168384", "size": 176452},
     "boot_files": {"script": "boot.scr", "kernel": "Image", "dtb": "r36s.dtb"},
     "dtb_copies": R36S_UBOOT_DTB_NAMES,
+    "max_dtb": "r36max-1024.dtb",
     "device_tree": {
         "properties": [
             ["/", "model", "Game Console R36S"],

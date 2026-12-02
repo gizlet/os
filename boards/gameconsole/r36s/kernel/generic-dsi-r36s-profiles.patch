@@ -52,7 +52,19 @@
              handle_line(buf, dsi, ctx);
              kfree(buf);
          }
-@@ -407,6 +411,8 @@
+@@ -376,6 +380,11 @@
+             ret = mipi_dsi_dcs_write(dsi, iseq->dcs, iseq->data, iseq->len);
+             dev_dbg(dev, "iseq %02x len=%d -> %d\n", iseq->dcs, iseq->len, ret);
+         }
++        if (!iseq->read && ret < 0 &&
++            of_property_read_bool(dev->of_node, "gizlet,full-panel-init")) {
++            dev_err(dev, "DSI initialization write failed: %d\n", ret);
++            return ret;
++        }
+         if (iseq->wait) {
+             msleep(iseq->wait);
+         }
+@@ -407,6 +416,8 @@
      if (ret < 0)
          dev_err(ctx->dev, "failed to enter sleep mode: %d\n", ret);
  
@@ -61,7 +73,7 @@
      if (ctx->enable_gpio) { gpiod_set_value_cansleep(ctx->enable_gpio, 0); }
      gpiod_set_value_cansleep(ctx->reset_gpio, 1);
  
-@@ -455,16 +461,18 @@
+@@ -455,16 +466,19 @@
          goto disable_iovcc;
      }
  
@@ -75,7 +87,8 @@
 -    if (ret < 0) {
 -        dev_err(ctx->dev, "Failed to exit sleep mode: %d\n", ret);
 -        goto disable_iovcc;
-+    if (!ctx->profile_selected) {
++    if (!ctx->profile_selected &&
++        !of_property_read_bool(ctx->dev->of_node, "gizlet,full-panel-init")) {
 +        ret = mipi_dsi_dcs_set_display_on(dsi);
 +        if (ret < 0) {
 +            dev_err(ctx->dev, "Failed to set display on: %d\n", ret);
@@ -90,7 +103,7 @@
      }
  
      msleep(ctx->delays.enable);
-@@ -480,6 +488,92 @@
+@@ -480,6 +494,92 @@
  disable_vdd:
      regulator_disable(ctx->vdd);
      return ret;

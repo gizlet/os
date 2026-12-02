@@ -102,6 +102,7 @@ filegroup(
     name = "rocknix_dts",
     srcs = [
         _ROCKNIX_DTS + "rk3326-device-group-r36.dtsi",
+        _ROCKNIX_DTS + "rk3326-gameconsole-eeclone.dts",
         _ROCKNIX_DTS + "rk3326-gameconsole-r36s.dts",
         _ROCKNIX_DTS + "rk3326-gameconsole-r3xs.dtsi",
         _ROCKNIX_DTS + "rk3326.dtsi",
@@ -135,10 +136,13 @@ rockchip_linux_kernel(
     dtb_target = "rockchip/gizlet-r36s.dtb",
     dts_dirs = {":rocknix_dts": "rockchip"},
     dts_files = {
+        "kernel/gizlet-r36max-1024.dts": "rockchip/gizlet-r36max-1024.dts",
         "kernel/gizlet-r36s.dts": "rockchip/gizlet-r36s.dts",
         "kernel/panels/r36s-panel0.dtsi": "rockchip/r36s-panel0.dtsi",
         "kernel/panels/r36s-v30-panel4.dtsi": "rockchip/r36s-v30-panel4.dtsi",
     },
+    extra_dtb_targets = ["rockchip/gizlet-r36max-1024.dtb"],
+    extra_dtbs = ["r36max-1024.dtb"],
     image = "Image",
     # ROCKNIX applies this set with plain `patch -p1`, whose default fuzz is 2.
     patch_fuzz = 2,

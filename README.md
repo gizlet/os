@@ -4,6 +4,8 @@ Gizlet OS builds the Linux base system and TF1 system card for the RK3326 Game C
 
 The base includes Bun at `/usr/bin/bun`. Run `bun /home/hello.js` from SSH or the recovery shell. A JavaScript file with `#!/usr/bin/bun` and executable permissions can also serve as a `.gzl` app entry or the `boot.ini` entry.
 
+The same TF1 image includes a preview profile for the 1024×768 R36S Max. U-Boot selects the profile using the board-revision ADC. [Display support and validation](boards/gameconsole/r36s/README.md#display-support)
+
 Cards made before local profiles require a full image write. Back up any files you want to keep before flashing the card.
 
 ## Features

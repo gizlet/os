@@ -14,7 +14,6 @@ The BootROM stages sit at the legacy offsets: IDB at sector 64, U-Boot at
 import hashlib
 import json
 from pathlib import Path
-import shlex
 import struct
 import subprocess
 import sys
@@ -152,6 +151,74 @@ def check_device_tree(dtb, config):
     print(f"Device tree matches {len(config.get('properties', []))} properties and {len(config.get('links', []))} links")
 
 
+def check_max_display(dtb):
+    panel = "/dsi@ff450000/panel@0"
+    encoded = fdt(dtb, panel, "panel_description", "bx")
+    lines = bytes(int(part, 16) for part in encoded.split()).rstrip(b"\0").decode().split("\0")
+    assert lines[:2] == [
+        "G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xa03",
+        "M clock=62000 horizontal=1024,90,80,80 vertical=768,16,8,8 default=1",
+    ]
+    packets = bytearray()
+    for line in lines[2:]:
+        assert line.startswith("I seq=")
+        command, *delay = line.removeprefix("I seq=").split()
+        data = bytes.fromhex(command)
+        assert 1 <= len(data) <= 2
+        assert not delay or (len(delay) == 1 and delay[0].startswith("wait="))
+        wait_ms = int(delay[0].removeprefix("wait="), 16) if delay else 0
+        packet_type = {1: 0x05, 2: 0x15}[len(data)]
+        packets.extend((packet_type, wait_ms, len(data)))
+        packets.extend(data)
+    assert hashlib.sha256(packets).hexdigest() == "cdd83d9a745d7804a39316113685d6a239a930e3d7b99bea45bb75f3bde1ca1e"
+    assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
+    assert fdt(dtb, "/aliases", "mmc1") == "/mmc@ff370000"
+    assert fdt(dtb, "/backlight", "default-brightness-level", "u") == "200"
+    for node, prop, controller, pin, polarity in [
+        (panel, "reset-gpios", "gpio@ff270000", 27, 1),
+        ("/vcc18-lcd0", "gpio", "gpio@ff270000", 3, 0),
+        ("/vibrator", "enable-gpios", "gpio@ff040000", 15, 1),
+        ("/gpio-leds/gamepad-red", "gpios", "gpio@ff260000", 2, 0),
+        ("/gpio-leds/gamepad-green", "gpios", "gpio@ff260000", 1, 0),
+        ("/gpio-leds/gamepad-blue", "gpios", "gpio@ff260000", 0, 0),
+    ]:
+        phandle = fdt(dtb, "/pinctrl/" + controller, "phandle", "u")
+        assert fdt(dtb, node, prop, "u") == f"{phandle} {pin} {polarity}", (node, prop)
+
+
+def check_boot_selection(commands, work, files, max_dtb, root_option):
+    shell = """
+setenv() { export "$1=$2"; }
+env() { :; }
+save() { [ "$1 $2" = "mmc 1:1" ] || exit 1; }
+test() {
+    if [ "$1" != -e ]; then [ "$@" ]; return; fi
+    [ "$2 $3" = "mmc 1:1" ] || exit 1
+    case "$4" in
+        force-r36s) [ "$override" = on ] ;;
+        *) [ "$available" = yes ] && [ -f "$4" ] ;;
+    esac
+}
+fatload() { [ "$1 $2" = "mmc 1:1" ] && [ -f "$4" ] || exit 1; echo "load $3 $4"; }
+booti() { echo "boot $bootargs"; exit 0; }
+hwrev=$1; override=$2; available=$3
+"""
+    for hwrev, override, available, tree, root in [
+        ("r33s", "off", "yes", files["dtb"], root_option),
+        ("rg351v", "off", "yes", max_dtb, "root=/dev/mmcblk1p2"),
+        ("rg351v", "on", "yes", files["dtb"], root_option),
+        ("rg351v", "off", "no", files["dtb"], root_option),
+        ("v00", "off", "yes", files["dtb"], root_option),
+        ("", "off", "yes", files["dtb"], root_option),
+    ]:
+        result = subprocess.run(["sh", "-c", shell + commands.decode(), "boot", hwrev, override, available],
+                                cwd=work, check=True, capture_output=True, text=True)
+        assert result.stdout.splitlines()[-3:] == [
+            f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {tree}",
+            f"boot console=tty0 console=ttyS2,1500000n8 {root} rootfstype=squashfs rootwait ro",
+        ], (hwrev, override, result.stdout)
+
+
 def main():
     image, bl31, trust_pin, boot_cmd, config = sys.argv[1:]
     image, bl31, trust_pin, boot_cmd = map(Path, (image, bl31, trust_pin, boot_cmd))
@@ -200,10 +267,10 @@ def main():
     check_trust(trust, segments, golden)
     script, commands = (work / files["script"]).read_bytes(), boot_cmd.read_bytes()
     check_script(script, commands)
-    settings = [shlex.split(line) for line in commands.decode().splitlines()]
-    bootargs, = [line[2] for line in settings if line[:2] == ["setenv", "bootargs"]]
-    assert [arg for arg in bootargs.split() if arg.startswith("root=")] == [root_option], "boot root must match MBR"
-    assert {"rootfstype=squashfs", "ro"}.issubset(bootargs.split()), "read-only SquashFS boot"
+    max_dtb = config["max_dtb"]
+    run("mcopy", "-i", work / "boot.vfat", "::" + max_dtb, work / max_dtb)
+    check_max_display(str(work / max_dtb))
+    check_boot_selection(commands, work, files, max_dtb, root_option)
     print(f"Active root {root_option}")
     print(f"BL31 primary and backup match ELF PT_LOAD segments and pinned digest {golden}")
     for i, (_, addr, data) in enumerate(segments):
