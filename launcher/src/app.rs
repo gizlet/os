@@ -1317,7 +1317,7 @@ impl App {
     }
 
     fn refresh_store_site(&mut self) {
-        let browsing = matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch);
+        let browsing = self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreDetail | Page::StoreSearch));
         self.store.site_changed(browsing.then_some(self.time));
     }
 
@@ -4247,6 +4247,29 @@ mod tests {
         app.dialog.as_mut().unwrap().focus = 0;
         app.dialog_input(&confirm);
         assert_eq!(App::with_prefix(prefix.clone(), None).site_host(), sites::DEFAULT_HOST);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn changing_sites_reloads_a_store_detail_beneath_settings() {
+        let prefix = test_prefix("suspended-store-site");
+        sites::Preferences { store_mirror: Some("localhost.invalid".into()), ..Default::default() }
+            .save(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.push(Page::Store);
+        app.push(Page::StoreDetail);
+        app.store.open("github.com/fixture/service", None);
+        app.push(Page::Settings);
+
+        app.refresh_store_site();
+        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.store.detail.as_ref().map(|detail| detail.repo.as_str()), Some("github.com/fixture/service"));
+        assert!(matches!(app.store.detail.as_ref().unwrap().data, storefront::Load::Loading));
+        let back = Input { pressed: vec![Action::B], ..Input::default() };
+        app.settings_input(&back);
+        assert_eq!(app.page(), Page::StoreDetail);
+        app.store_detail_input(&back);
+        assert_eq!(app.page(), Page::Store);
         let _ = std::fs::remove_dir_all(prefix);
     }
 
