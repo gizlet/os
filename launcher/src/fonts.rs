@@ -31,6 +31,21 @@ pub enum Weight {
 }
 
 impl Weight {
+    /// Whether the Runtime's Gizlet Sans, with its Phosphor icons, is available.
+    pub fn has_shared() -> bool {
+        Weight::Regular.shared().is_some()
+    }
+
+    /// The shared font's baseline as a fraction of the size it is drawn at.
+    pub fn shared_baseline() -> Option<f32> {
+        Weight::Regular.shared().map(baseline)
+    }
+
+    /// The shared font's em as a fraction of the size it is drawn at.
+    pub fn shared_em() -> Option<f32> {
+        Weight::Regular.shared().and_then(em)
+    }
+
     fn shared(self) -> Option<&'static [u8]> {
         static REGULAR: OnceLock<Option<Vec<u8>>> = OnceLock::new();
         static BOLD: OnceLock<Option<Vec<u8>>> = OnceLock::new();
@@ -71,6 +86,24 @@ fn baseline(font: &[u8]) -> f32 {
         }
     }
     0.8
+}
+
+/// The em as a fraction of the pixel height raylib scales a face to:
+/// unitsPerEm / (ascender - descender).
+fn em(font: &[u8]) -> Option<f32> {
+    let u16_at = |o: usize| font.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| font.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let table = |tag: &[u8]| {
+        (0..u16_at(4)? as usize)
+            .map(|i| 12 + i * 16)
+            .find(|&entry| font.get(entry..entry + 4) == Some(tag))
+            .and_then(|entry| u32_at(entry + 8))
+            .map(|offset| offset as usize)
+    };
+    let units = u16_at(table(b"head")? + 18)? as f32;
+    let hhea = table(b"hhea")?;
+    let height = u16_at(hhea + 4)? as i16 as f32 - u16_at(hhea + 6)? as i16 as f32;
+    (height > 0.0).then(|| units / height)
 }
 
 /// The glyphs of `codepoints` from `font`, rasterized at `px`, moved out of raylib's array.

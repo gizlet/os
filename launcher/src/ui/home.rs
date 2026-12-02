@@ -134,7 +134,7 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
         };
         p.text_mid(&heading, MARGIN, 102.0, 21.0, Weight::Bold, pal.dim);
         let mut left = MARGIN + 8.0;
-        let baseline = bottom - 218.0;
+        let baseline = bottom - 186.0;
         let pop = ui.tile_pop.update((2, selected), dt);
         for (offset, package) in favorites[first..end].iter().enumerate() {
             let focused = on_tiles && first + offset == selected;
@@ -146,31 +146,44 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
             }
             left += size + 22.0;
         }
-        let package = favorites[selected];
-        let name = p.fit(package.manifest.name_for(app.lang_code()), width, 32.0, Weight::Display);
-        let kind = app.t(if package.manifest.kind() == Kind::Service { T::StoreService } else { T::StoreApp });
-        let detail = p.fit(&format!("{kind}  ·  {}", package.manifest.version), width, 20.0, Weight::Regular);
-        p.text_mid(&name, MARGIN, baseline + 39.0, 32.0, Weight::Display, pal.text);
-        p.text_mid(&detail, MARGIN, baseline + 69.0, 20.0, Weight::Regular, pal.dim);
+        if on_tiles {
+            let package = favorites[selected];
+            let name = p.fit(package.manifest.name_for(app.lang_code()), width, 32.0, Weight::Display);
+            p.text_mid(&name, MARGIN, baseline + 39.0, 32.0, Weight::Display, pal.text);
+        }
+    }
+    if !on_tiles {
+        let button = HomeButton::ALL[app.home_button.min(HomeButton::ALL.len() - 1)];
+        let label = if button == HomeButton::ButtonTest { T::HomeTest } else { button.title() };
+        let name = p.fit(app.t(label), width, 32.0, Weight::Display);
+        p.text_mid(&name, MARGIN, bottom - 147.0, 32.0, Weight::Display, pal.text);
     }
 
     let dock_margin = 44.0;
     let gap = 10.0;
     let cell = (p.w - dock_margin * 2.0 - gap * (HomeButton::ALL.len() - 1) as f32) / HomeButton::ALL.len() as f32;
-    let top = bottom - 101.0;
+    let pop = ui.button_pop.update((1, app.home_button), dt);
     for (index, button) in HomeButton::ALL.iter().enumerate() {
-        let left = dock_margin + index as f32 * (cell + gap);
+        let center = dock_margin + index as f32 * (cell + gap) + cell / 2.0;
         let focused = !on_tiles && app.home_button == index;
-        let fill = if focused { pal.surface_hi } else { pal.surface };
+        let cy = bottom - 54.0;
+        let (r, fill, size) = if focused { (36.0 + pop * 3.0, pal.surface_hi, 36.0) } else { (30.0, pal.surface, 30.0) };
         if focused {
-            comfort_focus(p, left, top, cell, 83.0, 18.0);
-        } else {
-            p.rect(left, top, cell, 83.0, 18.0, fill);
+            p.shadow(center - r, cy - r, r * 2.0, r * 2.0, r, 8.0, 0.5);
         }
-        let center = left + cell / 2.0;
-        let cy = top + 29.0;
-        let size = 30.0;
-        match button {
+        p.circle(center, cy, r, fill);
+        if Weight::has_shared() {
+            let (glyph, color) = match button {
+                HomeButton::Games => ('\u{e26e}', pal.accent),
+                HomeButton::Apps => ('\u{e464}', pal.accent),
+                HomeButton::Services => ('\u{e610}', pal.dim),
+                HomeButton::Store => ('\u{e416}', pal.warm),
+                HomeButton::ButtonTest => ('\u{ea5e}', pal.success),
+                HomeButton::Settings => ('\u{e272}', pal.dim),
+                HomeButton::Power => ('\u{e3da}', pal.dim),
+            };
+            p.icon(glyph, center, cy, size * 1.15, Weight::Bold, color);
+        } else { match button {
             HomeButton::Games => icons::gamepad(p, center, cy, size, pal.accent, fill),
             HomeButton::Apps => icons::grid(p, center, cy, size, pal.accent),
             HomeButton::Services => icons::chip(p, center, cy, size, pal.dim, fill),
@@ -178,10 +191,7 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
             HomeButton::ButtonTest => icons::gamepad(p, center, cy, size, pal.success, fill),
             HomeButton::Settings => icons::gear(p, center, cy, size, pal.dim, fill),
             HomeButton::Power => icons::power(p, center, cy, size, pal.dim),
-        }
-        let label = if *button == HomeButton::ButtonTest { T::HomeTest } else { button.title() };
-        let title = p.fit(app.t(label), cell - 8.0, 17.0, Weight::Bold);
-        p.text_center(&title, center, top + 60.0, 17.0, Weight::Bold, if focused { pal.text } else { pal.dim });
+        } }
     }
     chrome::hints(p, app, &[("A", app.t(if on_tiles { T::Open } else { T::Ok }))]);
 }
@@ -358,8 +368,7 @@ fn comfort_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, count: usize, 
     let columns = app.settings.layout.grid_columns();
     let gap = 12.0;
     let width = (p.w - MARGIN * 2.0 - gap * (columns - 1) as f32) / columns as f32;
-    let step = 196.0;
-    let height = 181.0;
+    let step = 170.0;
     let top = chrome::TOP_H + 2.0;
     let view = p.h - chrome::BOTTOM_H - top;
     let rows = count.div_ceil(columns);
@@ -382,31 +391,30 @@ fn comfort_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, count: usize, 
 
     let first = (scroll / step).floor() as usize * columns;
     let end = (((scroll + view) / step).ceil() as usize * columns).min(count);
+    let pop = ui.tile_pop.update((if app.page() == Page::Services { 21 } else { 20 }, app.grid_tile), dt);
     p.clip(0.0, top, p.w, view);
     for (offset, package) in app.grid_packages().skip(first).take(end.saturating_sub(first)).enumerate() {
         let index = first + offset;
         let x = MARGIN + (index % columns) as f32 * (width + gap);
         let y = top + 6.0 + (index / columns) as f32 * step - scroll;
         let center = x + width / 2.0;
-        if index == app.grid_tile {
-            comfort_focus(p, x, y, width, height, 18.0);
-        }
-        let tile = Tile { x: center - 50.0, y: y + 14.0, size: 100.0 };
+        let focused = index == app.grid_tile;
+        let tile = Tile { x: center - 50.0, y: y + 18.0, size: 100.0 };
         package_tile(ui, p, app, package, &tile);
+        if focused {
+            tile.focus(p, pop);
+        }
         if app.starred(package.id()) {
             let (cx, cy) = tile.badge_center(14.0);
             icons::star_badge(p, cx, cy, 12.0);
         }
         let name = package.manifest.name_for(app.lang_code());
         let lines = p.wrap(name, width - 14.0, 20.0, Weight::Bold);
+        let color = if focused { pal.text } else { pal.dim };
         for (line_index, line) in lines.iter().take(2).enumerate() {
             let clipped = if line_index == 1 && lines.len() > 2 { lines[1..].join(" ") } else { line.clone() };
             let fitted = p.fit(&clipped, width - 14.0, 20.0, Weight::Bold);
-            p.text_center(&fitted, center, y + 132.0 + line_index as f32 * 23.0, 20.0, Weight::Bold, pal.text);
-        }
-        if lines.len() < 2 {
-            let version = p.fit(&package.manifest.version, width - 14.0, 17.0, Weight::Regular);
-            p.text_center(&version, center, y + 156.0, 17.0, Weight::Regular, pal.dim);
+            p.text_center(&fitted, center, y + 146.0 + line_index as f32 * 23.0, 20.0, Weight::Bold, color);
         }
     }
     p.unclip();

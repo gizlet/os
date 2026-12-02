@@ -23,20 +23,18 @@ const WHITE: Color = rgb(0xffffff);
 const GRID_TILE: f32 = 124.0;
 /// The most a grid's columns spread apart on a wide screen.
 const GRID_STEP_MAX: f32 = 200.0;
-/// A grid cell: its tile, and a name and a line under it.
-const CELL_H: f32 = GRID_TILE + 58.0;
+/// A grid cell: its tile and a name under it.
+const CELL_H: f32 = GRID_TILE + 36.0;
 /// From one grid row to the next.
 const GRID_ROW: f32 = CELL_H + 22.0;
 /// The tabs' names above the tab shown.
-const TAB_H: f32 = 34.0;
+const TAB_H: f32 = 40.0;
 /// How long a tab takes to slide in when L or R changes it.
 const TAB_SLIDE: f64 = 0.25;
-/// Between Featured's large cards, side by side.
-const FEATURE_GAP: f32 = 22.0;
-/// How much of the next large card shows at the right of the focused one.
-const GALLERY_PEEK: f32 = 72.0;
+/// The corners of Featured's large card.
+const FEATURE_RADIUS: f32 = 26.0;
 /// Under the gallery: a dot for each card.
-const GALLERY_DOTS: f32 = 34.0;
+const GALLERY_DOTS: f32 = 46.0;
 const HEADER_H: f32 = 300.0;
 /// How far each Down scrolls through a gizlet's description and controls.
 const ABOUT_STEP: f32 = 160.0;
@@ -232,7 +230,7 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let layout = Grid::of(app);
     let Some(row) = store.shown() else { return };
     let (tabs_y, top, bottom) = if comfort {
-        (TOP_H - 2.0, TOP_H + TAB_H + 10.0, p.h - BOTTOM_H - 8.0)
+        (TOP_H - 2.0, TOP_H + TAB_H + 28.0, p.h - BOTTOM_H - 8.0)
     } else {
         (TOP_H, TOP_H + TAB_H + layout.tab_gap, p.h - BOTTOM_H - 12.0)
     };
@@ -277,34 +275,35 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     chrome::hints(p, app, &hints);
 }
 
-/// Featured: large cards side by side between `top` and `bottom`, the next
-/// peeking in at the right, sliding across to keep the focused one in view
-/// and in like the grids when L or R shows it, with a dot for each card under
-/// them. Only cards on screen are drawn.
+/// Featured: one large card frame that stays in place while the cards'
+/// contents slide through it, in like the grids when L or R shows the tab,
+/// with a dot for each card under it. Only cards in the frame are drawn.
 fn gallery(ui: &mut Ui, p: &mut Painter, app: &App, (top, bottom): (f32, f32), pop: f32, switched: bool, dt: f32) {
     let pal = p.pal;
     let store = &app.store;
     let Some(row) = store.shown() else { return };
     let (count, col) = (row.cards.len(), store.col());
-    let span = p.w - MARGIN * 2.0;
-    let w = if count > 1 { span - GALLERY_PEEK } else { span };
-    let step = w + FEATURE_GAP;
+    let w = p.w - MARGIN * 2.0;
     let dots = if count > 1 { GALLERY_DOTS } else { 0.0 };
     let h = (bottom - top - dots).min(w * 0.5).max(160.0);
-    let target = (col as f32 * step).min(((count - 1) as f32 * step + w - span).max(0.0));
+    let target = col as f32 * w;
     ui.store_x = if switched { target } else { approach(ui.store_x, target, 18.0, dt) };
     let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
-    let left = MARGIN + slide * 40.0 - ui.store_x;
+    let frame = MARGIN + slide * 40.0;
+    p.clip(frame, top, w, h);
     for (i, g) in row.cards.iter().enumerate() {
-        let x = left + i as f32 * step;
-        if x + w + 20.0 > 0.0 && x - 20.0 < p.w {
-            feature_card(ui, p, app, g, (x, top, w, h), i == col, pop);
+        let x = frame + i as f32 * w - ui.store_x;
+        if x + w > frame && x < frame + w {
+            feature_card(ui, p, app, g, (x, top, w, h), false, pop);
         }
     }
+    p.unclip();
+    focus_ring(p, frame, top, w, h, FEATURE_RADIUS, pop);
+    ui.card_rect = Some((frame, top, w, h));
     if count > 1 {
         let (dot, gap, wide) = (8.0, 8.0, 24.0);
         let mut x = (p.w - (count - 1) as f32 * (dot + gap) - wide) / 2.0;
-        let cy = top + h + dots / 2.0 + 2.0;
+        let cy = top + h + dots / 2.0 + 6.0;
         for i in 0..count {
             let dw = if i == col { wide } else { dot };
             let c = if i == col { focus_color(p) } else { alpha(pal.dim, 0.4) };
@@ -388,7 +387,7 @@ fn state_card(p: &mut Painter, app: &App, home: &Load<gizlet_launcher::store::Fe
 /// right, under what it is, its name, description and rating.
 fn feature_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, (x, y, w, h): Rect, focused: bool, pop: f32) {
     let pal = p.pal;
-    let radius = 26.0;
+    let radius = FEATURE_RADIUS;
     let base = base_color(p, g);
     p.shadow(x, y, w, h, radius, 16.0, 0.6);
     p.rect(x, y, w, h, radius, mix(base, pal.bg_bottom, 0.35));
@@ -517,7 +516,7 @@ fn comfort_tabs(p: &mut Painter, app: &App, y: f32, (left, right): (f32, f32), u
         let title = tab_title(app, row.kind);
         if row.kind == RowKind::Updates && updates > 0 { format!("{title} · {updates}") } else { title.to_string() }
     }).collect();
-    let widths: Vec<_> = labels.iter().map(|title| (p.measure(title, 17.0, Weight::Bold) + 26.0).min(right - left)).collect();
+    let widths: Vec<_> = labels.iter().map(|title| (p.measure(title, 21.0, Weight::Bold) + 30.0).min(right - left)).collect();
     let gap = 6.0;
     let selected = app.store.tab;
     let end = widths[..=selected].iter().sum::<f32>() + gap * selected as f32;
@@ -526,10 +525,10 @@ fn comfort_tabs(p: &mut Painter, app: &App, y: f32, (left, right): (f32, f32), u
     for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
         let on = index == selected;
         if on {
-            p.rect(x, y + 1.0, width, 30.0, 15.0, pal.text);
+            p.rect(x, y + 2.0, width, TAB_H - 4.0, (TAB_H - 4.0) / 2.0, pal.text);
         }
-        let label = p.fit(label, width - 22.0, 17.0, Weight::Bold);
-        p.text_center(&label, x + width / 2.0, y + 16.0, 17.0, Weight::Bold, if on { pal.bg_bottom } else { pal.dim });
+        let label = p.fit(label, width - 26.0, 21.0, Weight::Bold);
+        p.text_center(&label, x + width / 2.0, y + TAB_H / 2.0, 21.0, Weight::Bold, if on { pal.bg_bottom } else { pal.dim });
         x += width + gap;
     }
     p.unclip();
@@ -541,7 +540,6 @@ fn comfort_tabs(p: &mut Painter, app: &App, y: f32, (left, right): (f32, f32), u
 fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32, f32), slots: Range<usize>) {
     let pal = p.pal;
     let Some(row) = app.store.shown() else { return };
-    let updates = row.kind == RowKind::Updates;
     let size = GRID_TILE;
     let columns = app.settings.layout.store_columns();
     let step = ((p.w - MARGIN * 2.0 - size) / (columns - 1) as f32).min(GRID_STEP_MAX);
@@ -582,24 +580,14 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
             }
             ui.card_rect = Some((x, ty, size, size));
         }
-        let name = p.fit(g.name_for(app.lang_code()), step - 6.0, 21.0, if on { Weight::Bold } else { Weight::Regular });
-        p.text_center(&name, x + size / 2.0, ty + size + 24.0, 21.0, if on { Weight::Bold } else { Weight::Regular }, label_c);
-        // Below the name: what the Store is doing with it, the new version for an update, else the rating or kind.
-        let meta_y = ty + size + 48.0;
-        if let Some((_, status)) = app.store.job_for(&g.repo) {
-            let line = p.fit(&status.label(app.lang()), step - 6.0, 18.0, Weight::Regular);
-            p.text_center(&line, x + size / 2.0, meta_y, 18.0, Weight::Regular, pal.accent);
-        } else if updates {
-            let installed = app.store.update_for(&g.id).map(|u| u.installed.clone()).unwrap_or_default();
-            let line = format!("{installed} → {}", g.version.as_deref().unwrap_or(""));
-            let line = p.fit(&line, step - 6.0, 18.0, Weight::Regular);
-            p.text_center(&line, x + size / 2.0, meta_y, 18.0, Weight::Regular, pal.accent);
-        } else if g.rating.count > 0 {
-            let w = 15.0 + 4.0 + p.measure(&format!("{:.1}", g.rating.average.unwrap_or(0.0)), 18.0, Weight::Bold);
-            stars(p, g, x + size / 2.0 - w / 2.0, meta_y, 15.0, pal.dim);
-        } else {
-            p.text_center(kind_label(app, g), x + size / 2.0, meta_y, 18.0, Weight::Regular, alpha(pal.dim, 0.8));
-        }
+        // The name, or what the Store is doing with it while it downloads or installs.
+        let weight = if on { Weight::Bold } else { Weight::Regular };
+        let (label, color) = match app.store.job_for(&g.repo) {
+            Some((_, status)) => (status.label(app.lang()), pal.accent),
+            None => (g.name_for(app.lang_code()).to_string(), label_c),
+        };
+        let label = p.fit(&label, step - 6.0, 21.0, weight);
+        p.text_center(&label, x + size / 2.0, ty + size + 24.0, 21.0, weight, color);
     }
 }
 

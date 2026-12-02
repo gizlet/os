@@ -18,6 +18,16 @@ pub const MIN_W: f32 = 960.0;
 /// Fraction of the font size from the top of a line to the middle of its glyphs.
 const MIDLINE: f32 = 0.56;
 
+/// Where the middle of a line's capitals and Han characters sits, as a
+/// fraction of the size it is drawn at, from the top. Gizlet Sans's capitals
+/// and Han characters are centered about 0.375 em above the baseline.
+fn midline() -> f32 {
+    match (Weight::shared_baseline(), Weight::shared_em()) {
+        (Some(baseline), Some(em)) => baseline - 0.375 * em,
+        _ => MIDLINE,
+    }
+}
+
 pub struct Painter {
     pub scale: f32,
     pub dpi: f32,
@@ -254,19 +264,29 @@ impl Painter {
 
     /// Left-aligned text centered vertically on `cy`.
     pub fn text_mid(&mut self, text: &str, x: f32, cy: f32, size: f32, weight: Weight, c: Color) -> f32 {
-        self.text(text, x, cy - size * MIDLINE, size, weight, c)
+        self.text(text, x, cy - size * midline(), size, weight, c)
     }
 
     /// Text centered on (cx, cy).
     pub fn text_center(&mut self, text: &str, cx: f32, cy: f32, size: f32, weight: Weight, c: Color) -> f32 {
         let w = self.measure(text, size, weight);
-        self.text(text, cx - w / 2.0, cy - size * MIDLINE, size, weight, c)
+        self.text(text, cx - w / 2.0, cy - size * midline(), size, weight, c)
+    }
+
+    /// A Phosphor icon from the shared font, centered on (cx, cy). Phosphor
+    /// icons are centered 0.437 em above the baseline.
+    pub fn icon(&mut self, glyph: char, cx: f32, cy: f32, size: f32, weight: Weight, c: Color) {
+        let baseline = Weight::shared_baseline().unwrap_or(0.76);
+        let em = Weight::shared_em().unwrap_or(0.76);
+        let text = glyph.to_string();
+        let w = self.measure(&text, size, weight);
+        self.text(&text, cx - w / 2.0, cy - size * (baseline - 0.437 * em), size, weight, c);
     }
 
     /// Right-aligned text ending at `right`, centered vertically on `cy`.
     pub fn text_right(&mut self, text: &str, right: f32, cy: f32, size: f32, weight: Weight, c: Color) -> f32 {
         let w = self.measure(text, size, weight);
-        self.text(text, right - w, cy - size * MIDLINE, size, weight, c)
+        self.text(text, right - w, cy - size * midline(), size, weight, c)
     }
 
     /// `text` shortened with an ellipsis to fit `max_w`.
