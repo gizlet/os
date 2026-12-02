@@ -1025,7 +1025,7 @@ pub(crate) fn lock_exclusive(path: &Path, busy: impl FnOnce() -> String) -> Resu
 /// `gizlet-run` when it is dynamically linked, as it is otherwise.
 pub(crate) fn entry_command(library: &Library, entry: &Path) -> io::Result<std::process::Command> {
     let mut cmd = std::process::Command::new(entry);
-    if cfg!(target_os = "linux") && needs_loader(entry) {
+    if cfg!(target_os = "linux") {
         let runtime = library.device_dir().join("runtime");
         let loader = if cfg!(feature = "gizlet-os") {
             fs::canonicalize("/run/gizlet-ota-runtime/bin/gizlet-run")
@@ -1034,11 +1034,25 @@ pub(crate) fn entry_command(library: &Library, entry: &Path) -> io::Result<std::
         } else {
             runtime.join("1/bin/gizlet-run")
         };
-        if loader.is_file() {
-            cmd = std::process::Command::new(loader);
-            cmd.arg(entry);
-        } else if cfg!(feature = "gizlet-os") {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "Gizlet runtime 1 is not mounted"));
+        if needs_loader(entry) {
+            if loader.is_file() {
+                cmd = std::process::Command::new(&loader);
+                cmd.arg(entry);
+            } else if cfg!(feature = "gizlet-os") {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "Gizlet runtime 1 is not mounted"));
+            }
+        }
+        if let Some(root) = loader.parent().and_then(Path::parent) {
+            let fonts = root.join("share/fonts");
+            match fonts.canonicalize() {
+                Ok(fonts) if fonts.is_dir() => {
+                    cmd.env("GIZLET_FONT_DIR", fonts);
+                }
+                _ if cfg!(feature = "gizlet-os") => {
+                    cmd.env_remove("GIZLET_FONT_DIR");
+                }
+                _ => {}
+            }
         }
     }
     Ok(cmd)

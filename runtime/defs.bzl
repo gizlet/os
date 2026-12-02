@@ -85,7 +85,10 @@ def _gizlet_runtime_impl(ctx):
         ctx.file._script: "build_runtime.sh",
         ctx.file._run: "gizlet-run",
         ctx.file._gl_info: "gl-info.c",
+        ctx.file._font_builder: "build_fonts.py",
     }
+    for font_input in ctx.files.font_inputs:
+        inputs[font_input] = "font-inputs/" + font_input.basename
     for deb in ctx.files.debs:
         inputs[deb] = "debs/" + deb.basename
     for deb in ctx.files.standalone_debs:
@@ -122,11 +125,13 @@ gizlet_runtime = rule(
     attrs = KRUN_ATTRS | {
         "debs": attr.label(mandatory = True, allow_files = [".deb"], doc = "The runtime's Debian libraries."),
         "standalone_debs": attr.label(allow_files = [".deb"], doc = "Debian packages locked without their dependencies; the build takes chosen files from them."),
+        "font_inputs": attr.label(mandatory = True, allow_files = True),
         "libraries": attr.label_list(allow_files = True, doc = "Shared libraries built here, installed in lib/ under their SONAMEs."),
         "notices": attr.label_keyed_string_dict(allow_files = True, doc = "Copyright notices of the built libraries -> name of their share/doc directory."),
         "out": attr.output(mandatory = True),
         "source_date_epoch": attr.int(default = 1704067200),
         "_gl_info": attr.label(default = Label(":gl-info.c"), allow_single_file = True),
+        "_font_builder": attr.label(default = Label(":build_fonts.py"), allow_single_file = True),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
         "_run": attr.label(default = Label(":gizlet-run"), allow_single_file = True),
         "_script": attr.label(default = Label(":build_runtime.sh"), allow_single_file = True),

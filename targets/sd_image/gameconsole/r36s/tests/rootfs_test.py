@@ -141,7 +141,10 @@ def main():
     listing = output("unsquashfs", "-l", runtime)
     for path in ("lib/ld-linux-aarch64.so.1", "lib/libEGL.so.1", "lib/libGLESv2.so.2", "lib/libgbm.so.1",
                  "lib/libraylib.so.600", "lib/dri/rockchip_dri.so",
-                 "share/glvnd/egl_vendor.d/50_mesa.json", "bin/gizlet-run", "bin/gizlet-gl-info"):
+                 "share/glvnd/egl_vendor.d/50_mesa.json", "bin/gizlet-run", "bin/gizlet-gl-info",
+                 "share/fonts/GizletSans-Regular.ttf", "share/fonts/GizletSans-Bold.ttf",
+                 "share/fonts/phosphor-icons.json", "share/fonts/NOTICE.txt",
+                 "share/fonts/Atkinson-OFL.txt", "share/fonts/Noto-OFL.txt", "share/fonts/Phosphor-MIT.txt"):
         assert f"squashfs-root/{path}\n" in listing, f"runtime 1 lacks {path}"
     assert any("_dri.so" in line and "panfrost" in line for line in listing.splitlines()), "runtime 1 lacks Panfrost"
 

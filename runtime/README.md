@@ -22,6 +22,14 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 
 Fresh cards include the runtime built with the image. The card writer's `--update` mode preserves the existing runtime on the data partition.
 
+## Shared Fonts
+
+Gizlet Sans combines Atkinson Hyperlegible Next, Noto Sans CJK SC, and Phosphor Icons in that order. Han characters shared by more than one language use the default Simplified Chinese form. Bazel pins the source files and FontTools by SHA-256 and builds the two static TrueType faces for the Runtime.
+
+Gizlet OS sets `GIZLET_FONT_DIR` to the selected Runtime generation's `share/fonts` directory for the Launcher and for packages. Applications can load `GizletSans-Regular.ttf` or `GizletSans-Bold.ttf` with raylib `LoadFontEx`, passing the codepoints they need. `phosphor-icons.json` maps icon names to integer codepoints. The OFL and MIT notices are in the same directory. An older Runtime can leave the variable unset, so cross-version packages should provide a fallback or tell users how to update.
+
+Local Runtime reloads and signed OTA select fonts together with the rest of the Runtime. New launches see the selected generation and running processes retain their original font directory.
+
 ## Activating a new build
 
 Copy a trusted runtime 1 image to the device and run this command as root:

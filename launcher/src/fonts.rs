@@ -1,10 +1,8 @@
 //! Font atlases holding exactly the characters the interface has shown.
 //!
-//! Latin text uses Inter for body text and Space Grotesk for titles (both SIL
-//! Open Font License); Chinese, Japanese and Korean come from Droid Sans
-//! Fallback (Apache 2.0), which has one weight. raylib reads one font file per
-//! atlas, so each atlas is assembled here: glyphs below U+2E80 come from the
-//! Latin face, the rest from Droid, shifted onto the Latin face's baseline.
+//! Gizlet Sans supplies text and icons in one file per weight. Desktop builds
+//! and older Runtime images can still use the bundled Inter, Space Grotesk,
+//! and Droid Sans Fallback fonts.
 //!
 //! raylib rasterizes only the codepoints it is given, so each atlas holds the
 //! characters seen so far; a new character drops the atlases, and they are
@@ -12,6 +10,8 @@
 
 use raylib_sys::{self as ffi, GlyphInfo, Rectangle};
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 static INTER_REGULAR: &[u8] = include_bytes!("../fonts/Inter-Regular.ttf");
 static INTER_SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.ttf");
@@ -31,6 +31,19 @@ pub enum Weight {
 }
 
 impl Weight {
+    fn shared(self) -> Option<&'static [u8]> {
+        static REGULAR: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        static BOLD: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        let (cache, filename) = match self {
+            Weight::Regular => (&REGULAR, "GizletSans-Regular.ttf"),
+            Weight::Bold | Weight::Display => (&BOLD, "GizletSans-Bold.ttf"),
+        };
+        cache.get_or_init(|| {
+            let dir = PathBuf::from(std::env::var_os("GIZLET_FONT_DIR")?);
+            std::fs::read(dir.join(filename)).ok()
+        }).as_deref()
+    }
+
     fn latin(self) -> &'static [u8] {
         match self {
             Weight::Regular => INTER_REGULAR,
@@ -86,8 +99,7 @@ fn glyphs(font: &[u8], px: i32, codepoints: &[i32]) -> Vec<GlyphInfo> {
     }
 }
 
-/// One raylib font with the Latin face's glyphs and the CJK face's.
-fn build(weight: Weight, px: i32, codepoints: &BTreeSet<i32>) -> ffi::Font {
+fn bundled_glyphs(weight: Weight, px: i32, codepoints: &BTreeSet<i32>) -> Vec<GlyphInfo> {
     let (latin, cjk): (Vec<i32>, Vec<i32>) = codepoints.iter().partition(|&&c| c < CJK_START);
     let mut all = glyphs(weight.latin(), px, &latin);
     let shift = ((baseline(weight.latin()) - baseline(DROID_FALLBACK)) * px as f32).round() as i32;
@@ -95,6 +107,14 @@ fn build(weight: Weight, px: i32, codepoints: &BTreeSet<i32>) -> ffi::Font {
         g.offsetY += shift;
         all.push(g);
     }
+    all
+}
+
+fn build(weight: Weight, px: i32, codepoints: &BTreeSet<i32>) -> ffi::Font {
+    let all = weight.shared()
+        .map(|font| glyphs(font, px, &codepoints.iter().copied().collect::<Vec<_>>()))
+        .filter(|glyphs| !glyphs.is_empty())
+        .unwrap_or_else(|| bundled_glyphs(weight, px, codepoints));
     unsafe {
         let size = std::mem::size_of::<GlyphInfo>() * all.len().max(1);
         let array = ffi::MemAlloc(size as u32) as *mut GlyphInfo;
