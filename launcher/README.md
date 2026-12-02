@@ -310,4 +310,4 @@ On the card the launcher draws with OpenGL ES 3.0 through Gizlet runtime 1's ray
 
 ## Fonts
 
-Titles use Space Grotesk and text uses Inter, both under the SIL Open Font License; Chinese comes from Droid Sans Fallback under the Apache License 2.0. Their licenses are in [fonts](fonts) and installed under `/usr/share/licenses/gizlet-launcher`.
+On Gizlet OS the Launcher uses the Runtime's [Gizlet Sans](../runtime/README.md#shared-fonts) for all text. Desktop builds and older Runtime generations can use the bundled Space Grotesk, Inter, and Droid Sans Fallback fonts. Their licenses are in [fonts](fonts) and installed under `/usr/share/licenses/gizlet-launcher`.

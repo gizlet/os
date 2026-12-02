@@ -107,6 +107,7 @@ absolute=$(find "$runtime" -type l -lname '/*')
 
 install -m 0755 /in/gizlet-run "$runtime/bin/gizlet-run"
 gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-gl-info" /in/gl-info.c
+python3 -IB /in/build_fonts.py /in/font-inputs "$runtime/share/fonts"
 
 if [ -n "${GIZLET_RELEASE_VERSION:-}" ]; then
     printf 'v%s\n' "$GIZLET_RELEASE_VERSION" > "$runtime/release-tag"

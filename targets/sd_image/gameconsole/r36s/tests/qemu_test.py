@@ -1310,6 +1310,9 @@ def check_runtime_reload(console):
     console.enter("gizlet run dev.gizlet.test-runtime ALSA_CONFIG_DIR")
     console.expect(b"\r\n/data/device/runtime/1/share/alsa\r\n")
     console.expect(PROMPT)
+    console.enter("gizlet run dev.gizlet.test-runtime GIZLET_FONT_DIR")
+    console.expect(b"\r\n/data/device/runtime/1/share/fonts\r\n")
+    console.expect(PROMPT)
     console.command("runtime=/data/device/runtime")
     console.enter('gizlet system reload-runtime "$runtime/1.sqfs"')
     console.expect(b"\r\nRuntime 1 activated.")
@@ -1320,7 +1323,8 @@ def check_runtime_reload(console):
     console.expect(PROMPT)
     console.command('"$runtime/1-current/bin/gizlet-run" /bin/sh -c '
                     '\'touch /tmp/runtime-running; while [ ! -f /tmp/runtime-continue ]; do sleep .1; done; '
-                    'test -r "$ALSA_CONFIG_PATH" && echo "$ALSA_CONFIG_DIR" > /tmp/pinned-runtime\' & '
+                    'test -r "$ALSA_CONFIG_PATH" && test -r "$GIZLET_FONT_DIR/GizletSans-Regular.ttf" '
+                    '&& echo "$GIZLET_FONT_DIR" > /tmp/pinned-runtime\' & '
                     'old_runtime_pid=$!')
     console.enter("timeout 15 sh -c 'while [ ! -f /tmp/runtime-running ]; do sleep .1; done' && echo runtime-running")
     console.expect(b"\r\nruntime-running\r\n")
@@ -1330,8 +1334,9 @@ def check_runtime_reload(console):
     console.expect(PROMPT)
     console.command('second=$(readlink -e "$runtime/1-current") && touch /tmp/runtime-continue')
     console.enter('wait "$old_runtime_pid" && test "$first" != "$second" && mountpoint -q "$first" '
-                  '&& test "$(cat /tmp/pinned-runtime)" = "$first/share/alsa" '
+                  '&& test "$(cat /tmp/pinned-runtime)" = "$first/share/fonts" '
                   '&& test "$(gizlet run dev.gizlet.test-runtime ALSA_CONFIG_DIR)" = "$second/share/alsa" '
+                  '&& test "$(gizlet run dev.gizlet.test-runtime GIZLET_FONT_DIR)" = "$second/share/fonts" '
                   '&& echo runtime-pinned')
     console.expect(b"\r\nruntime-pinned\r\n")
     console.expect(PROMPT)
@@ -1349,6 +1354,7 @@ def check_runtime_after_reboot(console):
     console.enter('runtime=/data/device/runtime; active=$(cat /home/active-runtime) '
                   '&& mountpoint -q "$active" && test "$(ls -d "$runtime"/.runtime-1.* | wc -l)" -eq 1 '
                   '&& test "$(gizlet run dev.gizlet.test-runtime ALSA_CONFIG_DIR)" = "$active/share/alsa" '
+                  '&& test "$(gizlet run dev.gizlet.test-runtime GIZLET_FONT_DIR)" = "$active/share/fonts" '
                   '&& echo runtime-restored')
     console.expect(b"\r\nruntime-restored\r\n")
     console.expect(PROMPT)
@@ -1450,7 +1456,9 @@ def check_ota_after_boot(console, pack_release, ota_fixture):
                   "/run/gizlet-ota-runtime/bin/gizlet-run /run/gizlet-ota-launcher/bin/gizlet-launcher --version && "
                   "mountpoint -q \"/data/device/ota/$current/root\" && gizlet target && "
                   "test \"$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)\" = "
-                  "\"/data/device/ota/$current/root/share/alsa\" && echo ota-runtime-in-use")
+                  "\"/data/device/ota/$current/root/share/alsa\" && "
+                  "test \"$(gizlet run dev.gizlet.ota-test GIZLET_FONT_DIR)\" = "
+                  "\"/data/device/ota/$current/root/share/fonts\" && echo ota-runtime-in-use")
     console.expect(b"\r\nLauncher: v2.0.0\r\n")
     console.expect(b"\r\nv2.0.0\r\ngizlet-launcher v2.0.0\r\naarch64-unknown-linux-gnu lite\r\nota-runtime-in-use\r\n")
     console.expect(PROMPT)
@@ -1498,6 +1506,7 @@ set -eu
 gizlet system ota status
 current=$(readlink /data/device/ota/current)
 test "$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)" = "/data/device/ota/$current/root/share/alsa"
+test "$(gizlet run dev.gizlet.ota-test GIZLET_FONT_DIR)" = "/data/device/ota/$current/root/share/fonts"
 test ! -L /data/device/ota/attempt
 echo custom-entry-uses-ota
 """, "/data/device/bin/ota-check")
@@ -1518,7 +1527,9 @@ echo custom-entry-uses-ota
                       "cat /home/check /run/gizlet/profile/apps/dev.gizlet.ota-test/kept; "
                       "/usr/lib/gizlet/gizlet-switch timezone; "
                       "test \"$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)\" = "
-                      "\"/data/device/ota/$current/root/share/alsa\" && echo ota-runtime-in-use")
+                      "\"/data/device/ota/$current/root/share/alsa\" && "
+                      "test \"$(gizlet run dev.gizlet.ota-test GIZLET_FONT_DIR)\" = "
+                      "\"/data/device/ota/$current/root/share/fonts\" && echo ota-runtime-in-use")
         console.expect(b"\r\nLauncher: v2.0.0\r\n")
         console.expect(b"\r\nRolled back: v2.0.1\r\nv2.0.0\r\npersistent-user-file\r\nkept\r\n"
                        b"America/New_York\r\nota-runtime-in-use\r\n")
