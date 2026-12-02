@@ -319,27 +319,8 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<Option<Of
     }))
 }
 
-fn mirror_path(prefix: &Path) -> PathBuf {
-    prefix.join("device/settings/ota-mirror")
-}
-
-pub fn mirror(prefix: &Path) -> Option<String> {
-    let domain = fs::read_to_string(mirror_path(prefix)).ok()?;
-    sites::mirror_domain(&domain).filter(|host| !host.is_empty())
-}
-
-pub fn save_mirror(prefix: &Path, host: Option<&str>) -> io::Result<()> {
-    let domain = sites::mirror_domain(host.unwrap_or_default())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid update mirror domain"))?;
-    crate::write_atomic(&mirror_path(prefix), domain.as_bytes())
-}
-
 pub fn check(current: &Installed) -> Result<Option<Offer>, String> {
-    if let Some(host) = mirror(&crate::apps::prefix()) {
-        check_with_host(current, &host)
-    } else {
-        check_with_host(current, sites::selection().host())
-    }
+    check_at(current, &sites::current(&crate::apps::prefix()).origin())
 }
 
 pub fn check_with_host(current: &Installed, host: &str) -> Result<Option<Offer>, String> {

@@ -104,6 +104,8 @@ The bottom row opens **Apps**, **Services**, **Button Test**, **Settings**, and 
 
 Desktop captures use the R36S's 4:3 layout. The Launcher uses a sample app library and simulated device and service states. See [The Little Prince](https://github.com/li3g/little-prince) and [Emulation Center](https://github.com/gizlet/emulation-center) for more app screenshots, and the repositories above for the other apps.
 
+**Settings → Network → Gizlet services** sets the handheld's region and official site for the Store and system updates. Services can read the effective HTTPS origin with `gizlet network site`. See [Gizlet site settings](launcher/README.md#gizlet-site) for details.
+
 ## Repository layout
 
 - `boards/` — Per-device kernel and boot settings, card layout and hardware-specific service configuration

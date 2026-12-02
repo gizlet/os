@@ -434,14 +434,8 @@ impl Storefront {
         });
     }
 
-    pub fn mirror_label(&self) -> &str {
-        self.store.mirror_label()
-    }
-
-    pub fn set_mirror(&mut self, domain: &str) -> Result<(), Error> {
-        self.store.save_mirror(domain)?;
-        *self = Self::new(&Library::new(self.prefix.clone()), self.prefix.clone());
-        Ok(())
+    pub fn site_changed(&mut self) {
+        self.home_asked = f64::NEG_INFINITY;
     }
 
     pub fn cancel(&mut self, id: &str) -> Result<(), Error> {

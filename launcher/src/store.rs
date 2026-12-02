@@ -360,6 +360,7 @@ impl DownloadControl {
 #[derive(Clone)]
 pub struct Store {
     api: Option<String>,
+    prefix: PathBuf,
     dir: PathBuf,
     control: Option<DownloadControl>,
 }
@@ -367,43 +368,42 @@ pub struct Store {
 impl Store {
     /// The Store for `library`; `GIZLET_STORE_API` points it at another API.
     pub fn new(library: &Library) -> Store {
-        let saved = fs::read_to_string(library.device_dir().join("store/mirror")).ok();
-        let api = saved.as_deref().and_then(mirror_domain)
-            .filter(|domain| !domain.is_empty())
-            .map(|domain| format!("https://{domain}/api"))
-            .or_else(|| std::env::var("GIZLET_STORE_API").ok().filter(|api| !api.is_empty()));
-        Store { api: api.map(|api| api.trim_end_matches('/').into()), dir: library.device_dir().join("store"), control: None }
+        Store { api: None, prefix: library.prefix().into(), dir: library.device_dir().join("store"), control: None }
     }
 
     pub fn with_api(library: &Library, api: &str) -> Store {
-        Store { api: Some(api.trim_end_matches('/').into()), dir: library.device_dir().join("store"), control: None }
+        Store { api: Some(api.trim_end_matches('/').into()), ..Self::new(library) }
     }
 
-    pub fn mirror_label(&self) -> &str {
-        let api = self.api.as_deref().unwrap_or_default();
-        api.strip_prefix("https://").and_then(|api| api.strip_suffix("/api")).unwrap_or(api)
+    fn custom_api(&self, preferences: &sites::Preferences) -> Option<Cow<'_, str>> {
+        if let Some(api) = self.api.as_deref() {
+            return Some(Cow::Borrowed(api));
+        }
+        preferences.store_mirror.as_ref().map(|domain| format!("https://{domain}/api"))
+            .or_else(|| std::env::var("GIZLET_STORE_API").ok().filter(|api| !api.is_empty())
+                .map(|api| api.trim_end_matches('/').into()))
+            .map(Cow::Owned)
     }
 
     fn api(&self) -> Cow<'_, str> {
-        match &self.api {
-            Some(api) => Cow::Borrowed(api),
-            None => Cow::Owned(format!("{}/api", sites::origin())),
+        if let Some(api) = self.api.as_deref() {
+            return Cow::Borrowed(api);
         }
+        let site = sites::current(&self.prefix);
+        self.custom_api(&site.preferences).unwrap_or_else(|| Cow::Owned(format!("{}/api", site.origin())))
     }
 
     fn asset_url<'a>(&self, url: &'a str) -> Cow<'a, str> {
-        if self.api.is_none() {
-            if let Some(path) = url.strip_prefix(sites::CANONICAL).filter(|path| path.starts_with("/assets/")) {
-                return Cow::Owned(format!("{}{path}", sites::origin()));
+        if self.api.is_some() || !url.starts_with("https://") {
+            return Cow::Borrowed(url);
+        }
+        let site = sites::current(&self.prefix);
+        if self.custom_api(&site.preferences).is_none() {
+            if let Some(path) = site.asset_path(url) {
+                return Cow::Owned(format!("{}{path}", site.origin()));
             }
         }
         Cow::Borrowed(url)
-    }
-
-    pub fn save_mirror(&self, domain: &str) -> Result<(), Error> {
-        let domain = mirror_domain(domain).ok_or_else(|| Error::Other("invalid mirror domain".into()))?;
-        fs::create_dir_all(&self.dir).map_err(other)?;
-        write_atomic(&self.dir.join("mirror"), domain.as_bytes()).map_err(other)
     }
 
     pub fn with_control(mut self, control: DownloadControl) -> Self {
@@ -416,7 +416,9 @@ impl Store {
     }
 
     fn featured_path(&self) -> PathBuf {
-        match self.api.as_deref() {
+        let mirrors = sites::MirrorTable::cached(&self.prefix);
+        let preferences = sites::Preferences::load(&self.prefix, &mirrors);
+        match self.custom_api(&preferences).as_deref() {
             None | Some(API) => self.dir.join("featured.json"),
             Some(api) => self.dir.join(format!("featured-{}.json", sha256_hex(api.as_bytes()))),
         }
@@ -1068,17 +1070,14 @@ mod tests {
         let dir = crate::apps::tests::temp("store-mirror");
         let library = Library::new(dir.clone());
         let official = Store::with_api(&library, API);
-        for invalid in ["https://host.example", "host.example/api", "host.example:443", "user@host.example", "-host.example", "127.0.0.1"] {
-            assert!(official.save_mirror(invalid).is_err(), "{invalid}");
-        }
-        official.save_mirror(" Mirror.Example ").unwrap();
         let mirror = Store::new(&library);
-        assert_eq!(mirror.api.as_deref(), Some("https://mirror.example/api"));
+        let mut preferences = sites::Preferences { store_mirror: Some("mirror.example".into()), ..sites::Preferences::default() };
+        preferences.save(&dir).unwrap();
+        assert_eq!(mirror.custom_api(&preferences).as_deref(), Some("https://mirror.example/api"));
         assert_ne!(mirror.featured_path(), official.featured_path());
-        mirror.save_mirror("").unwrap();
-        let automatic = Store::new(&library);
-        assert!(automatic.mirror_label().is_empty());
-        assert_eq!(automatic.featured_path(), official.featured_path());
+        preferences.store_mirror = None;
+        preferences.save(&dir).unwrap();
+        assert_eq!(mirror.featured_path(), official.featured_path());
         let _ = fs::remove_dir_all(dir);
     }
 

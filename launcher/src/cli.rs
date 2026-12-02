@@ -22,6 +22,7 @@ usage: gizlet <command>
   start ID               hand the screen from the launcher to an app, or to
                          a service's settings
   target                 print this device's target triple and tier
+  network site           print this device's official Gizlet HTTPS origin
 
   store search [WORDS]   search the Gizlet Store for compatible apps and services
   store info LINK        show an app's page: a short link such as
@@ -64,6 +65,14 @@ the current profile is mounted at /run/gizlet/profile.";
 /// Runs a subcommand and returns its exit status.
 pub fn main(args: &[String]) -> i32 {
     let (command, rest) = args.split_first().map_or(("help", &[][..]), |(command, rest)| (command.as_str(), rest));
+    if command == "network" {
+        if rest == ["site"] {
+            println!("{}", crate::sites::current(&apps::prefix()).origin());
+            return 0;
+        }
+        eprintln!("usage: gizlet network site");
+        return 2;
+    }
     if cfg!(feature = "gizlet-os") && command == "ota" {
         return match crate::ota::command(rest) {
             Ok(()) => 0,

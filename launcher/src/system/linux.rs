@@ -597,7 +597,7 @@ impl GizletClock {
         if network.is_empty() {
             return AutoTimeZone::Unavailable;
         }
-        let Some(selection) = sites::cached_on(network::key(network)) else {
+        let Some(selection) = sites::cached_on(&gizlet_launcher::apps::prefix(), network::key(network)) else {
             return AutoTimeZone::Detecting;
         };
         let directory = Path::new(ZONE_INFO);
