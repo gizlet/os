@@ -1,6 +1,6 @@
 # R36MAX2
 
-The tested R36MAX2 reports `hwrev=rg351v` and boots `r36max-1024.dtb`. [Panel profile](panels/r36-max2-panel.dtsi)
+The tested R36MAX2 reports `hwrev=rg351v` and boots `r36max-1024.dtb`. [Panel profile](r36-max2-panel.dtsi)
 
 The Max profile comes from the `rk3326-evb-lp3-v12-linux.dtb` selected by the unit's factory `extlinux.conf`. It drives a four-lane DSI panel at 62 MHz, powers it on GPIO3_A3, and resets it on GPIO3_D3. The image test reconstructs the factory DCS packets from the built tree and checks their SHA-256, including order and delays. With the default framebuffer console, the tested Max showed the launcher and shutdown screen after brief corruption during cold boot. A subsequent test with `fbcon=map:1` and serial-only console output left the screen black.
 
