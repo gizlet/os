@@ -65,5 +65,5 @@ case "$type" in
     exfat) options=$options,fmask=0022,dmask=0022,iocharset=utf8,errors=remount-ro ;;
 esac
 if findmnt -rn --source "/dev/$name" >/dev/null || mountpoint -q "$target"; then exit 0; fi
-exec systemd-mount --no-ask-password --collect --bind-device --automount=no --fsck=no \
+exec systemd-mount --no-ask-password --collect --bind-device --automount=no --fsck=no --property=LazyUnmount=yes \
     --type="$type" --options="$options" "/dev/$name" "$target"

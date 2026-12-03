@@ -51,6 +51,7 @@ mount_disk() { /bin/sh "$script" "$1" "$FIXTURE/map" "$FIXTURE/legacy-map"; }
 mount_disk mmcblk2p2 > "$FIXTURE/args"
 grep -qx /media/tf2 "$FIXTURE/args"
 grep -qx /dev/mmcblk2p2 "$FIXTURE/args"
+grep -qx -- '--property=LazyUnmount=yes' "$FIXTURE/args"
 grep -qx -- '--options=nosuid,nodev,noexec,noatime' "$FIXTURE/args"
 mount_disk mmcblk0p1 > "$FIXTURE/args"
 grep -qx /media/emmc/p1 "$FIXTURE/args"
