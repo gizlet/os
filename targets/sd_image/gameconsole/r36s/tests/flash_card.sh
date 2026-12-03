@@ -11,11 +11,7 @@ set -euo pipefail
 update=''
 if [ "$1" = --update ]; then update=yes; shift; fi
 flash=$1 image=$2 card=$3 bytes=${4:-}
-m() { printf '%s' "$1"; }
-say() { printf '%s\n' "$*" >&2; }
-die() { echo "error: $*" >&2; exit 1; }
-# The writer's own functions, from grown_mbr to the end of the script.
-eval "$(sed -n '/^# grown_mbr IMAGE/,$p' "${flash}" | sed '$d')"
+source "${flash}"
 work=$(mktemp -d)
 trap 'rm -rf "${work}"' EXIT
 sudo=''

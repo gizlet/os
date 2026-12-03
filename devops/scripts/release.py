@@ -30,19 +30,10 @@ def assemble(tag, commit, build, output, signing_key):
     checksum = BOARD / "SHA256SUMS"
     runtime = Path("runtime/gizlet-runtime-1.sqfs")
     launcher = Path(f"launcher/gizlet-launcher-{version}.gizlet")
-    board_scripts = {"macos_linux": BOARD / "flash.sh", "windows": BOARD / "flash.ps1"}
     for relative_path in (image, runtime, launcher):
         (output / relative_path).parent.mkdir(parents=True, exist_ok=True)
     for relative_path in (image, runtime):
         shutil.copyfile(build / relative_path.name, output / relative_path)
-    for relative_path in board_scripts.values():
-        shutil.copyfile(ROOT / relative_path, output / relative_path)
-    for filename in ("flash.sh", "flash.ps1"):
-        contents = (ROOT / filename).read_text().replace("@RELEASE_TAG@", tag, 1)
-        encoding = "utf-8-sig" if filename.endswith(".ps1") else "utf-8"
-        (output / filename).write_text(contents, encoding=encoding)
-    windows_script = output / board_scripts["windows"]
-    windows_script.write_text(windows_script.read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
     packed = artifact(output, image)
     (output / checksum).write_text(f"{packed['sha256']}  {image.name}\n")
 
@@ -55,7 +46,6 @@ def assemble(tag, commit, build, output, signing_key):
                 "r36s": {
                     "image": {"path": image.as_posix(), "checksum": checksum.as_posix(),
                               "sha256": packed["sha256"], "bytes": packed["bytes"]},
-                    "flash_scripts": {platform: path.as_posix() for platform, path in board_scripts.items()},
                 },
             },
         },
@@ -121,7 +111,7 @@ def publish(tag, output, credentials):
         key = prefix + path.relative_to(output).as_posix()
         if path.name == "manifest.json":
             content_type = "application/json"
-        elif path.name == "SHA256SUMS" or path.suffix in (".sh", ".ps1"):
+        elif path.name == "SHA256SUMS":
             content_type = "text/plain; charset=utf-8"
         else:
             content_type = "application/octet-stream"
