@@ -7,6 +7,9 @@ use raylib_sys::{self as ffi, Color, Rectangle, Vector2};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+/// The corners' radius as a fraction of the side: 1/φ², the golden-section
+/// split. Each straight edge between two corners is then 1/φ³ of the side,
+/// and radius : straight edge = φ.
 const CORNER_SPAN: f32 = 0.381_966;
 const CORNER_STEPS: usize = 24;
 const PERIMETER_POINTS: usize = 4 * (CORNER_STEPS + 1) + 1;
@@ -19,23 +22,18 @@ struct Vertex {
     normal: Vector2,
 }
 
-/// A quartic Bézier starting at the golden-section split, with curvature
-/// falling to zero where it joins each straight edge.
+/// A square whose corners are quarter circles of radius [`CORNER_SPAN`],
+/// starting at the golden-section split of each edge.
 fn contour() -> &'static [Vertex; PERIMETER_POINTS] {
     static CONTOUR: OnceLock<[Vertex; PERIMETER_POINTS]> = OnceLock::new();
     CONTOUR.get_or_init(|| {
         let corner: [Vertex; CORNER_STEPS + 1] = std::array::from_fn(|index| {
-            let progress = index as f32 / CORNER_STEPS as f32;
-            let remaining = 1.0 - progress;
-            let dx = -remaining.powi(2) * (1.0 + 2.0 * progress);
-            let dy = progress.powi(2) * (1.0 + 2.0 * remaining);
-            let length = dx.hypot(dy);
+            // From the top edge to the left edge, around the center (CORNER_SPAN, CORNER_SPAN).
+            let angle = index as f32 / CORNER_STEPS as f32 * std::f32::consts::FRAC_PI_2;
+            let (sin, cos) = angle.sin_cos();
             Vertex {
-                position: Vector2 {
-                    x: CORNER_SPAN * remaining.powi(3) * (1.0 + progress),
-                    y: CORNER_SPAN * progress.powi(3) * (1.0 + remaining),
-                },
-                normal: Vector2 { x: -dy / length, y: dx / length },
+                position: Vector2 { x: CORNER_SPAN * (1.0 - sin), y: CORNER_SPAN * (1.0 - cos) },
+                normal: Vector2 { x: -sin, y: -cos },
             }
         });
         std::array::from_fn(|index| {
