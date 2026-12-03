@@ -5,12 +5,19 @@
 //! Its lists and search show apps and services. A GitHub repository or a short
 //! link id (`gizlet.io/<id>`) also opens gizlets that do not appear in the lists.
 //!
-//! Nobody signs in: every request is to the public API. Requests and
-//! downloads go through `curl`, like system updates. A package is downloaded
-//! beside the library, resumed after a dropped connection, checked against
-//! the sha256 the API named, and installed by [`Library::install`]. The
-//! repository it came from is recorded in `<prefix>/device/store/origins.json`, and
-//! only that repository, with the same app ID, may update it later.
+//! Browsing needs no account: every request is to the public API. Package
+//! downloads from the official site name the device, and once it signs in to
+//! gizlet.io, its account too, so they count toward that account's Fame
+//! ([`account`]). Requests and downloads go through `curl`, like system
+//! updates. A package is downloaded beside the library, resumed after a
+//! dropped connection, checked against the sha256 the API named, and
+//! installed by [`Library::install`]. The repository it came from is recorded
+//! in `<prefix>/device/store/origins.json`, and only that repository, with
+//! the same app ID, may update it later.
+
+mod account;
+
+pub use account::{is_device_id, Account, DeviceCode, CLIENT_ID};
 
 use crate::apps::{self, App, Kind, Library};
 use crate::sites;
@@ -623,6 +630,9 @@ impl Store {
         if fs::metadata(&part).is_ok_and(|m| m.len() > size) {
             let _ = fs::remove_file(&part);
         }
+        let official = self.official();
+        // Set once the site sent the download elsewhere: it goes on there without the device's credentials.
+        let mut anonymous = false;
         let mut tries = 0;
         loop {
             if self.cancelled() {
@@ -639,6 +649,7 @@ impl Store {
             }
             tries += 1;
             let mut curl = curl(url);
+            let credentials = !anonymous && self.identify(&mut curl, url, &official);
             curl.args(["-f", "--max-time", "3600", "--speed-limit", "1024", "--speed-time", "30", "--max-filesize", &size.to_string(), "-o"]).arg(&part);
             if have > 0 {
                 curl.args(["-C", "-"]);
@@ -663,6 +674,12 @@ impl Store {
                 continue;
             }
             let code = output.status.code().unwrap_or(-1);
+            // curl's "too many redirects": a redirect, which credentials never follow.
+            if code == 47 && credentials {
+                anonymous = true;
+                tries -= 1;
+                continue;
+            }
             eprintln!("gizlet store: {}", String::from_utf8_lossy(&output.stderr).trim());
             // Some bytes arrived: try again from where it stopped, a few times.
             let grew = fs::metadata(&part).map_or(0, |m| m.len()) > have;
@@ -978,7 +995,37 @@ fn post(url: &str, body: &str, limit: u64) -> Result<Vec<u8>, Error> {
 }
 
 /// Runs a JSON request; the status code follows the body on its own line.
-fn request(url: &str, mut curl: Command, body: Option<&str>, limit: u64) -> Result<Vec<u8>, Error> {
+fn request(url: &str, curl: Command, body: Option<&str>, limit: u64) -> Result<Vec<u8>, Error> {
+    let (status, out) = exchange(url, curl, body, limit)?;
+    if (200..300).contains(&status) {
+        return Ok(out);
+    }
+    #[derive(Deserialize)]
+    struct Problem {
+        code: String,
+        message: String,
+    }
+    #[derive(Deserialize)]
+    struct Wrapped {
+        error: Problem,
+    }
+    match serde_json::from_slice::<Wrapped>(&out) {
+        Ok(w) => Err(Error::Api { status, code: w.error.code, message: w.error.message }),
+        Err(_) => Err(unexplained(status)),
+    }
+}
+
+/// An answer without the API's error: the server is down, or answered something else.
+fn unexplained(status: u16) -> Error {
+    if status >= 500 || status == 0 {
+        Error::Offline
+    } else {
+        Error::Api { status, code: "http".into(), message: format!("gizlet.io answered {status}") }
+    }
+}
+
+/// Runs a request and returns its status and body, whatever the status.
+fn exchange(url: &str, mut curl: Command, body: Option<&str>, limit: u64) -> Result<(u16, Vec<u8>), Error> {
     curl.args(["--max-time", "30", "--max-filesize", &limit.to_string(), "-H", "accept: application/json", "-w", "\n%{http_code}", "--", url]);
     let mut child = curl
         .stdin(if body.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -999,23 +1046,7 @@ fn request(url: &str, mut curl: Command, body: Option<&str>, limit: u64) -> Resu
     let split = out.iter().rposition(|&b| b == b'\n').ok_or_else(|| Error::Other("no answer".into()))?;
     let status: u16 = std::str::from_utf8(&out[split + 1..]).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
     out.truncate(split);
-    if (200..300).contains(&status) {
-        return Ok(out);
-    }
-    #[derive(Deserialize)]
-    struct Problem {
-        code: String,
-        message: String,
-    }
-    #[derive(Deserialize)]
-    struct Wrapped {
-        error: Problem,
-    }
-    match serde_json::from_slice::<Wrapped>(&out) {
-        Ok(w) => Err(Error::Api { status, code: w.error.code, message: w.error.message }),
-        Err(_) if status >= 500 || status == 0 => Err(Error::Offline),
-        Err(_) => Err(Error::Api { status, code: "http".into(), message: format!("gizlet.io answered {status}") }),
-    }
+    Ok((status, out))
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
