@@ -1,92 +1,42 @@
 #!/usr/bin/env bash
-# Writes Gizlet OS to a TF card for the Game Console R36S, on macOS or Linux.
-#
-#   curl -fsSL https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36s/flash.sh | bash
-#
-# It asks for a language and the card's disk, downloads the R36S image from
-# the latest release and verifies its SHA-256 before writing. An update replaces
-# the boot and system partitions and keeps the data partition, with the
-# installed programs, saves, Wi-Fi networks and settings, is kept. Otherwise
-# everything on the card is erased, which takes three confirmations: the disk
-# number, a yes, and the disk's name typed out.
-#
-# Options (when piped: `| bash -s -- OPTIONS`):
-#   --lang en|zh                  skip the language question
-#   --image FILE                  write a local .img or .img.gz instead of downloading
-#   --disk DEVICE                 write this whole disk instead of choosing from the list
-#   --update | --erase            skip the question for a card with Gizlet OS
-#   --dry-run                     list the disks and stop before writing
-#
-# Variables are written ${name} throughout: macOS's bash 3.2 reads the first
-# byte of an adjacent Chinese character as part of a bare $name.
 set -euo pipefail
 
 main() {
-    RELEASE=${GIZLET_RELEASE:-https://github.com/gizlet/os/releases/latest/download}
-    local original_args=("$@")
-    # Disks larger than this are listed, but flagged as unlikely to be a TF card.
-    LARGE=$((256 * 1000 * 1000 * 1000))
-
-    lang='' image='' disk='' dry_run='' mode=''
+    image='' disk='' mode=''
+    usage='usage: flash.sh --image FILE --disk DEVICE (--update|--erase)'
     while [ $# -gt 0 ]; do
         case "$1" in
-            --lang) lang=${2:?--lang needs en or zh}; shift 2 ;;
             --image) image=${2:?--image needs a file}; shift 2 ;;
-            --disk) disk=${2:?--disk needs a device}; shift 2 ;;
-            --update) mode=update; shift ;;
-            --erase) mode=erase; shift ;;
-            --dry-run) dry_run=1; shift ;;
-            -h | --help) printf '%s\n' 'usage: flash.sh [--lang en|zh] [--image FILE] [--disk DEVICE] [--update|--erase] [--dry-run]'; exit 0 ;;
-            *) printf 'error: unknown option %s\n' "$1" >&2; exit 1 ;;
+            --disk) disk=${2:?--disk needs a whole disk}; shift 2 ;;
+            --update | --erase) [ -z "$mode" ] || die "$usage"; mode=${1#--}; shift ;;
+            -h | --help) printf '%s\n' "$usage"; return ;;
+            *) die "$usage" ;;
         esac
     done
-    if [ -z "${image}${dry_run}${GIZLET_IMAGE_URL:-}${GIZLET_RELEASE:-}" ]; then
-        local entry tag
-        local entry_args=(--board gameconsole.r36s)
-        command -v jq >/dev/null || { printf '%s\n' 'Install jq to read the release metadata.' >&2; exit 1; }
-        tag=$(curl -fsS --proto '=https' https://gizlet.io/api/v1/os/releases/latest | jq -er '.tag | select(type == "string")') ||
-            { printf '%s\n' 'Cannot load the latest Gizlet OS release. / 无法加载最新的 Gizlet OS 版本。' >&2; exit 1; }
-        [[ "${tag}" =~ ^v(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}$ ]] ||
-            { printf '%s\n' 'Invalid Gizlet OS release tag.' >&2; exit 1; }
-        entry=$(curl -fsS --proto '=https' "https://gizlet.io/assets/releases/${tag}/flash.sh") ||
-            { printf '%s\n' 'Cannot load the Gizlet OS flash script.' >&2; exit 1; }
-        if [ -n "${lang}" ]; then entry_args+=(--lang "${lang}"); fi
-        bash -s -- "${entry_args[@]}" -- ${original_args[@]+"${original_args[@]}"} <<< "${entry}"
-        return
-    fi
-    # The release flash script always passes the release image, which would
-    # replace the local one.
-    if [ -n "${image}" ] && [ -n "${GIZLET_IMAGE_URL:-}" ]; then
-        die "$(m "--image cannot be used through the release flash script; run this board's flash.sh directly" "--image 不能经由发布版写卡脚本使用，请直接运行这个设备的 flash.sh")"
-    fi
-    [ -r /dev/tty ] || { printf '%s\n' 'error: run this from a terminal / 请在终端里运行' >&2; exit 1; }
-
-    choose_language
+    [ -n "$image" ] && [ -n "$disk" ] && [ -n "$mode" ] || die "$usage"
+    [ -f "$image" ] && [ -r "$image" ] || die "cannot read image: $image"
     case "$(uname -s)" in
         Darwin) os=mac ;;
         Linux) os=linux ;;
-        *) die "$(m "unsupported system $(uname -s); on Windows use flash.ps1" "不支持 $(uname -s)；Windows 请用 flash.ps1")" ;;
+        *) die "unsupported system $(uname -s)" ;;
     esac
-    find_disks
-    if [ -n "${dry_run}" ]; then
-        # A disk given with --disk is checked as a real run would check it.
-        [ -z "${disk}" ] || choose_disk
-        exit 0
-    fi
-    choose_disk
-    choose_mode
+    check_target
     work=$(mktemp -d)
     trap cleanup EXIT
-    if [ "${mode}" = update ]; then confirm_update; else confirm_erase; fi
     get_image
+    say "$mode $disk ($bytes bytes) from $image"
+    if [ "$mode" = erase ]; then
+        say 'All data on the disk will be erased.'
+    else
+        say 'Boot and system will be replaced. The data partition will be kept.'
+    fi
+    [ "$(ask "Type $disk to continue: ")" = "$disk" ] || die 'cancelled'
     write_card
 }
 
-# m EN ZH: the message in the chosen language.
-m() { if [ "${lang}" = zh ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
 say() { printf '%s\n' "$*" >&2; }
 die() {
-    say "$(m error 错误): $*"
+    say "error: $*"
     exit 1
 }
 # cleanup: the EXIT trap, run also on Ctrl-C or a closed terminal. It removes
@@ -98,29 +48,14 @@ cleanup() {
     if [ -z "${boot_mounted:-}" ] || as_root umount "${boot_dir}" 2>/dev/null || as_root umount -l "${boot_dir}" 2>/dev/null; then
         rm -rf "${work}"
     else
-        say "$(m "Warning: the boot partition is still mounted at ${boot_dir}; unmount it, then remove ${work}" "警告：启动分区仍挂载在 ${boot_dir}，请先卸载它，再删除 ${work}")"
+        say "Warning: the boot partition is still mounted at ${boot_dir}; unmount it, then remove ${work}"
     fi
-    [ -z "${boot_backup:-}" ] || say "$(m "The boot partition's own files (authorized_keys, setup.ini) are kept in ${boot_backup}; copy them back after writing the card again." "启动分区上原有的文件（authorized_keys、setup.ini）保存在 ${boot_backup}，重新写卡后请自行复制回去。")"
+    [ -z "${boot_backup:-}" ] || say "The boot partition's own files (authorized_keys, setup.ini) are kept in ${boot_backup}; copy them back after writing the card again."
 }
-# Questions read the terminal, since stdin is this script when piped from curl.
 ask() {
     printf '%s' "$1" >&2
     IFS= read -r answer </dev/tty || answer=''
     printf '%s' "${answer}"
-}
-
-choose_language() {
-    if [ -z "${lang}" ]; then
-        say 'Language / 语言:'
-        say '  1) English'
-        say '  2) 中文'
-        case "$(ask '[1]: ')" in
-            '' | 1) lang=en ;;
-            2) lang=zh ;;
-            *) say 'error: answer 1 or 2 / 请输入 1 或 2'; exit 1 ;;
-        esac
-    fi
-    case "${lang}" in en | zh) ;; *) say 'error: --lang must be en or zh'; exit 1 ;; esac
 }
 
 # disk_bytes DEVICE: the size of a whole disk in bytes.
@@ -170,207 +105,66 @@ disk_identity() {
 
 # Refuses to go on when the chosen disk now holds another card.
 check_same_disk() {
-    [ "$(disk_identity "${disk}" 2>/dev/null)" = "${identity}" ] || die "$(m "${disk} changed since it was chosen (another card?); cancelled, nothing was written" "${disk} 在选择之后发生了变化（换了卡？），已取消，没有写入任何内容")"
+    [ "$(disk_identity "${disk}" 2>/dev/null)" = "${identity}" ] || die "${disk} changed since it was chosen (another card?); cancelled, nothing was written"
 }
 
 # The disk that holds the running system, which is never offered.
 system_disk() {
     if [ "${os}" = mac ]; then
-        # The physical disk behind the APFS container that holds /.
-        diskutil info / | sed -n 's/.*APFS Physical Store:[[:space:]]*\(disk[0-9]*\).*/\/dev\/\1/p'
+        local container
+        container=$(diskutil info / | awk '/APFS Container:/ {print $NF}') || return 1
+        [ -n "$container" ] || return 1
+        diskutil apfs list "$container" | sed -n 's/.*APFS Physical Store Disk:[[:space:]]*\(disk[0-9]*\).*/\/dev\/\1/p'
     else
-        source=$(findmnt -nvo SOURCE /)
-        # -l: a tree would put └─ before the disk's name.
-        lsblk -lnpso NAME,TYPE "${source}" 2>/dev/null | awk '$2 == "disk" {print $1}' | head -n 1
+        local mountpoint source
+        for mountpoint in / /boot /boot/efi; do
+            [ -e "$mountpoint" ] || continue
+            source=$(findmnt -nvo SOURCE --target "$mountpoint") || return 1
+            lsblk -lnpso NAME,TYPE "${source%%\[*}" | awk '$2 == "disk" {found=1; print $1} END {exit !found}' || return 1
+        done
     fi
 }
 
-# Lists external and removable disks (built-in SD readers count as removable).
-find_disks() {
-    disks=() labels=() sizes=()
-    sys=$(system_disk || true)
-    if [ "${os}" = mac ]; then
-        for d in $(diskutil list physical | awk '/^\/dev\/disk[0-9]+/ {print $1}'); do
-            [ "${d}" = "${sys}" ] && continue
-            info=$(diskutil info "${d}")
-            case "${info}" in *'Device Location:'*External* | *'Removable Media:'*Removable*) ;; *) continue ;; esac
-            size=$(printf '%s\n' "${info}" | awk -F': *' '/Disk Size/ {sub(/ \(.*/, "", $2); print $2; exit}')
-            media=$(printf '%s\n' "${info}" | awk -F': *' '/Media Name/ {print $2; exit}')
-            volumes=$(diskutil list "${d}" | awk '$1 ~ /^[0-9]+:$/ {n = ""; for (i = 3; i < NF - 2; i++) n = n (n == "" ? "" : " ") $i; if (n != "") printf "%s,", n}')
-            disks+=("${d}")
-            sizes+=("$(printf '%s\n' "${info}" | info_bytes)")
-            labels+=("${size}  ${media}  [${volumes%,}]")
-        done
+check_target() {
+    if [ "$os" = linux ]; then
+        disk=$(readlink -f -- "$disk") || die 'cannot resolve the target disk'
+    fi
+    [ -b "$disk" ] && whole_disk "$disk" || die "expected a whole disk: $disk"
+    if [ "$os" = mac ]; then
+        diskutil list physical | awk '{print $1}' | grep -Fx "$disk" >/dev/null || die 'expected a physical disk'
+        diskutil info "$disk" | grep -E '^[[:space:]]*(Device Location:[[:space:]]+External|Removable Media:[[:space:]]+Removable)' >/dev/null || die 'expected an external or removable disk'
     else
-        # TRAN is last because it is empty for SD readers on mmcblk.
-        while read -r dev type rm size tran; do
-            [ "${type}" = disk ] || continue
-            [ "${dev}" = "${sys}" ] && continue
-            case "${dev}" in /dev/mmcblk*) ;; *) [ "${rm}" = 1 ] || [ "${tran:-}" = usb ] || continue ;; esac
-            # An eMMC's hardware boot areas, and empty slots of card readers,
-            # which would sort first and be the default.
-            case "${dev}" in /dev/mmcblk*boot* | /dev/mmcblk*rpmb) continue ;; esac
-            dev_bytes=$(disk_bytes "${dev}")
-            [ "${dev_bytes:-0}" -gt 0 ] || continue
-            model=$(lsblk -dno MODEL "${dev}" | xargs || true)
-            volumes=$(lsblk -lno LABEL "${dev}" | xargs | tr ' ' ',' || true)
-            disks+=("${dev}")
-            sizes+=("${dev_bytes}")
-            labels+=("${size}  ${model}  [${volumes}]")
-        done < <(lsblk -dpno NAME,TYPE,RM,SIZE,TRAN)
+        case "$disk" in /dev/mmcblk*boot* | /dev/mmcblk*rpmb) die 'refusing an eMMC hardware partition' ;; esac
+        [ "$(lsblk -dno RM "$disk")" = 1 ] || [ "$(lsblk -dno TRAN "$disk")" = usb ] ||
+            [ "$(cat "/sys/class/block/${disk##*/}/device/type" 2>/dev/null)" = SD ] || die 'expected an external or removable disk'
     fi
-    if [ -n "${disk}" ]; then
-        return
-    fi
-    [ ${#disks[@]} -gt 0 ] || die "$(m 'no TF card found; insert it and try again' '没有找到 TF 卡，请插入后重试')"
-    # Smallest first: the TF card is usually the smallest disk, and number 1 is the default.
-    if [ ${#disks[@]} -gt 1 ]; then
-        order=$(for i in "${!disks[@]}"; do printf '%s\t%s\n' "${sizes[$i]:-0}" "${i}"; done | sort -n -k1,1 | cut -f2)
-        old_disks=("${disks[@]}") old_labels=("${labels[@]}") old_sizes=("${sizes[@]}")
-        disks=() labels=() sizes=()
-        for i in ${order}; do
-            disks+=("${old_disks[$i]}") labels+=("${old_labels[$i]}") sizes+=("${old_sizes[$i]}")
-        done
-    fi
-    say ''
-    say "$(m 'Removable and external disks:' '可移动和外接磁盘：')"
-    for i in "${!disks[@]}"; do
-        note=''
-        [ "${sizes[$i]:-0}" -gt "${LARGE}" ] && note="  $(m '<- over 256 GB, probably not a TF card' '<- 超过 256 GB，可能不是 TF 卡')"
-        say "  $((i + 1))) ${disks[$i]}  ${labels[$i]}${note}"
-    done
-}
-
-# Confirmation 1: the disk number (or --disk).
-choose_disk() {
-    if [ -n "${disk}" ]; then
-        [ -b "${disk}" ] || die "$(m "no such disk ${disk}" "没有这个磁盘：${disk}")"
-        # A partition would take the whole card's image inside it.
-        whole_disk "${disk}" || die "$(m "${disk} is a partition or not a plain disk; give the whole disk, such as /dev/disk4 or /dev/sdb" "${disk} 是分区或不是普通磁盘，请指定整个磁盘，例如 /dev/disk4 或 /dev/sdb")"
-        [ "${disk}" != "${sys}" ] || die "$(m 'that is the system disk' '这是系统盘')"
-        label=$(m '(given with --disk)' '（由 --disk 指定）')
-        bytes=$(disk_bytes "${disk}")
-    else
-        choice=$(ask "$(m 'Which disk is the R36S card? Number [1]: ' '哪个是 R36S 的卡？输入编号 [1]：')")
-        [ -n "${choice}" ] || choice=1
-        case "${choice}" in *[!0-9]*) die "$(m 'answer with the number' '请输入编号')" ;; esac
-        # Decimal: $(( )) would read 010 as octal 8, and 08 not at all.
-        choice=$((10#${choice}))
-        [ "${choice}" -ge 1 ] && [ "${choice}" -le ${#disks[@]} ] || die "$(m 'no such disk' '没有这个磁盘')"
-        i=$((choice - 1))
-        disk=${disks[$i]} label=${labels[$i]} bytes=${sizes[$i]}
-    fi
+    local system
+    system=$(system_disk) || die 'cannot identify the system disk'
+    [ -n "$system" ] || die 'cannot identify the system disk'
+    if printf '%s\n' "$system" | grep -Fx "$disk" >/dev/null; then die 'refusing the system disk'; fi
+    bytes=$(disk_bytes "$disk")
     disk_name=${disk##*/}
     # The card as it was chosen and confirmed; checked again before writing.
-    identity=$(disk_identity "${disk}" 2>/dev/null) && [ -n "${identity}" ] || die "$(m "cannot read ${disk}" "无法读取 ${disk}")"
+    identity=$(disk_identity "${disk}" 2>/dev/null) && [ -n "${identity}" ] || die "cannot read ${disk}"
 }
 
-# has_gizlet_boot DISK: succeeds when DISK has Gizlet OS's boot partition.
-has_gizlet_boot() {
-    if [ "${os}" = mac ]; then
-        diskutil list "$1" 2>/dev/null | grep -q ' GIZLETBOOT '
-    else
-        lsblk -lno LABEL "$1" 2>/dev/null | grep -qx GIZLETBOOT
-    fi
-}
-
-# Update or erase (or --update, --erase): a card that has Gizlet OS can keep
-# its data partition. The card is checked again before an update is written.
-choose_mode() {
-    [ -z "${mode}" ] || return 0
-    mode=erase
-    has_gizlet_boot "${disk}" || return 0
-    say ''
-    say "$(m 'This card already has Gizlet OS. What should be written?' '这张卡上已经有 Gizlet OS。要怎么写？')"
-    say "$(m '  1) Update the system only, keeping installed programs, saves, Wi-Fi networks and settings' '  1) 只更新系统，保留已安装的程序、存档、Wi-Fi 网络和设置')"
-    say "$(m '  2) Erase the whole card and start again' '  2) 清空整张卡，重新开始')"
-    case "$(ask '[1]: ')" in
-        '' | 1) mode=update ;;
-        2) mode=erase ;;
-        *) die "$(m 'answer 1 or 2' '请输入 1 或 2')" ;;
-    esac
-}
-
-# Confirmation 2 of an update: yes.
-confirm_update() {
-    say ''
-    say "$(m 'Selected:' '已选择：') ${disk}  ${label}"
-    say "$(m 'Gizlet OS on this card will be updated. Its boot and system partitions are replaced; the data partition, with installed programs, saves, Wi-Fi networks and settings, is kept.' '将更新这张卡上的 Gizlet OS：替换启动分区和系统分区，保留数据分区，包括已安装的程序、存档、Wi-Fi 网络和设置。')"
-    confirm "$(m 'Update it? [y/N]: ' '确定更新？[y/N]：')"
-}
-
-# confirm PROMPT: goes on after a yes, and cancels otherwise.
-confirm() {
-    case "$(ask "$1")" in
-        y | Y | yes | YES) ;;
-        *) die "$(m 'cancelled' '已取消')" ;;
-    esac
-}
-
-# Confirmations 2 and 3: yes after the warnings, then the disk's name, as
-# GitHub asks for a repository's name before deleting it.
-confirm_erase() {
-    say ''
-    say "$(m 'Selected:' '已选择：') ${disk}  ${label}"
-    if [ "${bytes:-0}" -gt "${LARGE}" ]; then
-        say "$(m 'WARNING: this disk is over 256 GB. TF cards are rarely this large; it may be an external drive.' '警告：这个磁盘超过 256 GB，TF 卡很少这么大，它可能是移动硬盘。')"
-    fi
-    case "${label}" in
-        *ROMS*) say "$(m 'WARNING: this looks like a stock ArkOS card. Its games will be lost; keep it as a backup if you can.' '警告：这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。建议保留它作备份，换一张卡。')" ;;
-    esac
-    say "$(m 'ALL DATA on this disk will be ERASED and cannot be recovered.' '这个磁盘上的所有数据都会被清除，无法恢复。')"
-    confirm "$(m 'Erase it? [y/N]: ' '确定清除？[y/N]：')"
-    say ''
-    say "$(m "To confirm, type the disk name: ${disk_name}" "请输入磁盘名称以确认：${disk_name}")"
-    [ "$(ask '> ')" = "${disk_name}" ] || die "$(m 'the name does not match; cancelled' '名称不一致，已取消')"
-}
-
-# Downloads and verifies the image, and decompresses it before the card is
-# touched: a raw disk takes whole sectors, which a pipe does not guarantee.
 get_image() {
-    if [ -n "${GIZLET_IMAGE_URL:-}" ]; then
-        source_url=${GIZLET_IMAGE_URL}
-        sums_url=${GIZLET_CHECKSUM_URL:?missing release checksum URL}
-        verify_image
-    elif [ -n "${image}" ]; then
-        [ -f "${image}" ] || die "$(m "no such file ${image}" "文件不存在：${image}")"
-    else
-        source_url=${RELEASE}/gizlet-os-r36s.img.gz
-        sums_url=${RELEASE}/SHA256SUMS
-        verify_image
-    fi
     case "${image}" in
         *.gz)
-            say "$(m 'Unpacking the image ...' '正在解压镜像……')"
-            gzip -dc "${image}" > "${work}/card.img" || die "$(m 'the image is corrupt' '镜像文件已损坏')"
+            say 'Unpacking the image ...'
+            gzip -dc "${image}" > "${work}/card.img" || die 'the image is corrupt'
             raw=${work}/card.img ;;
         *) raw=${image} ;;
     esac
     image_bytes=$(wc -c < "${raw}" | tr -d ' ')
-    # The card may have been swapped while the image downloaded.
     check_same_disk
-    [ "${bytes}" -ge "${image_bytes}" ] || die "$(m 'the card is smaller than the image' '这张卡比镜像还小')"
-}
-
-verify_image() {
-    local filename expected actual
-    filename=${source_url##*/}
-    image=${work}/${filename}
-    say "$(m 'Downloading' '正在下载') ${filename} ..."
-    curl -fL --proto '=https' --proto-redir '=https' --progress-bar -o "${image}" "${source_url}" ||
-        die "$(m 'download failed:' '下载失败：') ${source_url}"
-    curl -fsSL --proto '=https' --proto-redir '=https' -o "${work}/SHA256SUMS" "${sums_url}" ||
-        die "$(m 'cannot download SHA256SUMS' '无法下载 SHA256SUMS')"
-    expected=$(awk -v f="${filename}" '$2 == f || $2 == "*" f {print $1}' "${work}/SHA256SUMS")
-    if command -v sha256sum >/dev/null; then actual=$(sha256sum "${image}" | cut -d' ' -f1)
-    else actual=$(shasum -a 256 "${image}" | cut -d' ' -f1); fi
-    [ "${actual}" = "${expected}" ] || die "$(m 'the download is corrupt (SHA-256 mismatch)' '下载的文件已损坏（SHA-256 不一致）')"
+    [ "${bytes}" -ge "${image_bytes}" ] || die 'the card is smaller than the image'
 }
 
 write_card() {
     if [ "${os}" = mac ]; then
         target=/dev/r${disk_name}
-        diskutil unmountDisk "${disk}" >/dev/null || die "$(m "cannot unmount ${disk}; close any window or program using the card" "无法卸载 ${disk}，请关闭正在使用这张卡的窗口或程序")"
+        diskutil unmountDisk "${disk}" >/dev/null || die "cannot unmount ${disk}; close any window or program using the card"
     else
         target=${disk}
     fi
@@ -378,13 +172,13 @@ write_card() {
     if [ -w "${target}" ]; then
         sudo=''
     else
-        say "$(m 'Writing needs administrator rights (sudo); enter your computer password if asked.' '写卡需要管理员权限（sudo），如有提示请输入电脑的登录密码。')"
-        sudo -v || die "$(m 'no administrator rights (wrong password?); nothing was written' '没有获得管理员权限（密码错误？），没有写入任何内容')"
+        say 'Writing needs administrator rights (sudo); enter your computer password if asked.'
+        sudo -v || die 'no administrator rights (wrong password?); nothing was written'
     fi
     if [ "${os}" = linux ]; then
         # Unmounting needs root even when writing the disk does not.
         while read -r part mountpoint; do
-            [ -z "${mountpoint}" ] || as_root umount "${part}" || die "$(m "cannot unmount ${part}; close any window or program using the card" "无法卸载 ${part}，请关闭正在使用这张卡的窗口或程序")"
+            [ -z "${mountpoint}" ] || as_root umount "${part}" || die "cannot unmount ${part}; close any window or program using the card"
         done < <(lsblk -lnpo NAME,MOUNTPOINT "${disk}")
     fi
     # And while the password was asked for.
@@ -398,9 +192,9 @@ write_card() {
     [ "${os}" != mac ] || diskutil eject "${disk}" >/dev/null 2>&1 || true
     say ''
     if [ "${mode}" = update ]; then
-        say "$(m 'Done: Gizlet OS is updated and the data partition kept. Put the card in the R36S and switch it on.' '完成：Gizlet OS 已更新，数据分区保留。把卡插进 R36S 开机。')"
+        say 'Done: Gizlet OS is updated and the data partition kept. Put the card in the R36S and switch it on.'
     else
-        say "$(m 'Done. Put the card in the R36S and switch it on.' '完成。把卡插进 R36S 开机。')"
+        say 'Done. Put the card in the R36S and switch it on.'
     fi
 }
 
@@ -418,14 +212,14 @@ grown_mbr() {
     type=$(od -An -tu1 -j $((entry + 4)) -N 1 "$3.orig" | tr -d ' ')
     sectors=$(( ($2 / 512) / 2048 * 2048 - start ))
     [ $((start + sectors)) -le 4294967295 ] || sectors=$((4294967295 - start))
-    [ "${type}" = 131 ] && [ "${start}" -gt 0 ] && [ "${sectors}" -gt 0 ] || die "$(m 'unexpected partition table in the image' '镜像的分区表不符合预期')"
+    [ "${type}" = 131 ] && [ "${start}" -gt 0 ] && [ "${sectors}" -gt 0 ] || die 'unexpected partition table in the image'
     {
         head -c $((entry + 12)) "$3.orig"
         # The 32-bit little-endian sector count.
         printf "\\$(printf %03o $((sectors & 255)))\\$(printf %03o $((sectors >> 8 & 255)))\\$(printf %03o $((sectors >> 16 & 255)))\\$(printf %03o $((sectors >> 24 & 255)))"
         tail -c $((512 - entry - 16)) "$3.orig"
     } > "$3"
-    [ "$(wc -c < "$3" | tr -d ' ')" = 512 ] || die "$(m 'cannot prepare the partition table' '无法生成分区表')"
+    [ "$(wc -c < "$3" | tr -d ' ')" = 512 ] || die 'cannot prepare the partition table'
 }
 
 # erase_card: writes the image ${raw} over the whole card ${target} of
@@ -441,7 +235,7 @@ erase_card() {
     grown_data "${raw}" "${work}/mbr" "${work}"
     image_bytes=$(wc -c < "${raw}" | tr -d ' ')
     patched=${work}/card.img
-    [ "${raw}" = "${patched}" ] || cp "${raw}" "${patched}" || die "$(m 'cannot copy the image' '无法复制镜像')"
+    [ "${raw}" = "${patched}" ] || cp "${raw}" "${patched}" || die 'cannot copy the image'
     dd if="${work}/mbr" of="${patched}" bs=512 count=1 conv=notrunc 2>/dev/null
     : > "${work}/past"
     while read -r at index <&3; do
@@ -454,7 +248,7 @@ erase_card() {
     while read -r at index <&3; do
         card_dd quiet if="${work}/blocks" of="${target}" bs=4096 skip="${index}" seek="${at}" count=1 conv=notrunc
     done 3< "${work}/past"
-    say "$(m "Writing ${target}, about a minute ..." "正在写入 ${target}，大约一分钟……")"
+    say "Writing ${target}, about a minute ..."
     if [ "${os}" = mac ]; then
         card_dd loud if="${patched}" of="${target}" bs=4194304 conv=notrunc
     else
@@ -481,7 +275,7 @@ card_dd() {
         sleep 1
     done
     [ -z "${error}" ] || say "${error}"
-    die "$(m "cannot write ${target}; write the card again before using it" "无法写入 ${target}；请重新写卡后再使用")"
+    die "cannot write ${target}; write the card again before using it"
 }
 
 # update_card: updates Gizlet OS on ${target} from the image ${raw}. It writes
@@ -493,16 +287,16 @@ card_dd() {
 update_card() {
     head -c 512 "${raw}" > "${work}/image-mbr"
     start=$(u32 "${work}/image-mbr" 486)
-    [ "${start}" -gt 2048 ] && [ $((start % 2048)) = 0 ] || die "$(m 'unexpected partition table in the image' '镜像的分区表不符合预期')"
+    [ "${start}" -gt 2048 ] && [ $((start % 2048)) = 0 ] || die 'unexpected partition table in the image'
     dd if="${raw}" of="${work}/image-super" bs=512 skip=$((start + 2)) count=2 2>/dev/null
     # The user's shell creates these, so they can read them under any umask.
     ${sudo} dd if="${target}" bs=512 count=1 2>/dev/null > "${work}/card-mbr"
     ${sudo} dd if="${target}" bs=512 skip=$((start + 2)) count=2 2>/dev/null > "${work}/card-super"
     updated_mbr "${work}/image-mbr" "${work}/card-mbr" "${work}/image-super" "${work}/card-super" "${work}/mbr" ||
-        die "$(m "${disk} does not hold Gizlet OS laid out as this image, so it cannot be updated; nothing was written. Run this again and choose to erase it." "${disk} 上的 Gizlet OS 与这个镜像的分区布局不一致，无法只更新系统；没有写入任何内容。请重新运行并选择清空整张卡。")"
+        die "${disk} does not hold Gizlet OS laid out as this image, so it cannot be updated; nothing was written. Use --erase only to replace the whole card."
     save_boot_files
     { cat "${work}/mbr"; dd if="${raw}" bs=512 skip=1 count=2047 2>/dev/null; } > "${work}/first"
-    say "$(m "Updating ${target} ..." "正在更新 ${target}……")"
+    say "Updating ${target} ..."
     if [ "${os}" = mac ]; then
         card_dd loud if="${raw}" of="${target}" bs=1048576 skip=1 seek=1 count=$((start / 2048 - 1)) conv=notrunc
         card_dd quiet if="${work}/first" of="${target}" bs=1048576 count=1 conv=notrunc
@@ -595,17 +389,17 @@ unmount_boot() {
 # whole.
 save_boot_files() {
     kept='' boot_backup=''
-    keep=$(mktemp -d "${TMPDIR:-/tmp}/gizlet-boot-files.XXXXXX") || die "$(m 'cannot create a temporary directory; nothing was written' '无法创建临时目录，没有写入任何内容')"
+    keep=$(mktemp -d "${TMPDIR:-/tmp}/gizlet-boot-files.XXXXXX") || die 'cannot create a temporary directory; nothing was written'
     # The update rewrites the boot partition, so its files must be kept first.
     # A partition that cannot be listed would look as if it had none of them.
-    { mount_boot ro && [ -r "${boot_dir}" ] && [ -x "${boot_dir}" ]; } || abort_save "$(m "cannot read the boot partition ${part} to keep its authorized_keys and setup.ini; nothing was written" "无法读取启动分区 ${part}，不能保留上面的 authorized_keys 和 setup.ini；没有写入任何内容")"
+    { mount_boot ro && [ -r "${boot_dir}" ] && [ -x "${boot_dir}" ]; } || abort_save "cannot read the boot partition ${part} to keep its authorized_keys and setup.ini; nothing was written"
     for file in ${BOOT_FILES}; do
         if [ -f "${boot_dir}/${file}" ]; then
-            cp "${boot_dir}/${file}" "${keep}/${file}" || abort_save "$(m "cannot read ${file} on the boot partition; nothing was written" "无法读取启动分区上的 ${file}，没有写入任何内容")"
+            cp "${boot_dir}/${file}" "${keep}/${file}" || abort_save "cannot read ${file} on the boot partition; nothing was written"
             kept="${kept} ${file}"
         fi
     done
-    unmount_boot || abort_save "$(m "cannot unmount ${part}; nothing was written" "无法卸载 ${part}，没有写入任何内容")"
+    unmount_boot || abort_save "cannot unmount ${part}; nothing was written"
     if [ -n "${kept}" ]; then boot_backup=${keep}; else rmdir "${keep}"; fi
 }
 # abort_save MESSAGE: removes the partial copy, then stops with MESSAGE.
@@ -630,7 +424,7 @@ restore_boot_files() {
             return 0
         fi
     fi
-    say "$(m "Warning: cannot put the boot partition's own files back; copy them from ${keep}" "警告：无法把启动分区上原有的文件放回去，请自行从 ${keep} 复制回去")"
+    say "Warning: cannot put the boot partition's own files back; copy them from ${keep}"
 }
 
 # grown_data IMAGE MBR DIR: grows the image's ext4 data filesystem, offline, to
@@ -839,6 +633,4 @@ crc_table() {
 crc32c() { local b; for b in "$@"; do c=$(( crc_t[(c ^ b) & 255] ^ c >> 8 )); done; }
 
 
-# Sourced (flash_test.sh), the script only defines its functions: return
-# succeeds only in a sourced script.
-(return 0 2>/dev/null) || main "$@"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

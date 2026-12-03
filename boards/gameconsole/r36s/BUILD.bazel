@@ -1,4 +1,3 @@
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//devops/bazel/rockchip:defs.bzl", "rockchip_legacy_uboot", "rockchip_linux_kernel")
 
 package(default_visibility = ["//visibility:public"])
@@ -29,7 +28,6 @@ exports_files([
     "config/gizlet-audio-jack.conf",
     "config/gizlet-cpufreq.conf",
     "config/gizlet-power.conf",
-    "flash.sh",
     "sdcard.cfg",
 ])
 
@@ -183,14 +181,4 @@ rockchip_legacy_uboot(
 alias(
     name = "uboot_defconfig",
     actual = _ROCKNIX_UBOOT + "sources/configs/rocknix_rk3326_defconfig",
-)
-
-# flash.sh's card identity against a stub diskutil: a card ending in an ext4
-# partition without a UUID, and a failing diskutil; and that local and online
-# updates and erases reach the writer. Runs on any computer.
-sh_test(
-    name = "flash_test",
-    srcs = ["flash_test.sh"],
-    args = ["$(rootpath flash.sh)"],
-    data = ["flash.sh"],
 )

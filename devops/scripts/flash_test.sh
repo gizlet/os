@@ -38,27 +38,26 @@ if identity=$(DISKUTIL_FAIL=1 disk_identity /dev/disk9); then
 fi
 echo "ok: a failing diskutil fails disk_identity"
 
-unset GIZLET_IMAGE_URL GIZLET_CHECKSUM_URL GIZLET_RELEASE
-# Neither flow may ask anything once the options answer it. A prompt is noted,
-# not failed: ask runs inside $( ), where exit would end only that.
-ask() { printf '%s\n' "$1" >> "${stub}/prompts"; }
-choose_language() { :; }
-find_disks() { :; }
-choose_disk() { :; }
-choose_mode() { :; }
-confirm_update() { printf '%s\n' update; }
-confirm_erase() { printf '%s\n' erase; }
-get_image() { printf '%s\n' "${GIZLET_IMAGE_URL:-$image}"; }
-write_card() { printf '%s\n' write; }
-
-for mode in update erase; do
-    actual=$(main --image "${stub}/gizlet-os-r36s.img" "--${mode}")
-    expected=$(printf '%s\n' "$mode" "${stub}/gizlet-os-r36s.img" write)
-    [ "$actual" = "$expected" ] || { echo "FAIL: unexpected local ${mode} flow: ${actual}"; exit 1; }
-    release_image=https://example.invalid/gizlet-os-r36s.img.gz
-    actual=$(GIZLET_IMAGE_URL="$release_image" main "--${mode}")
-    expected=$(printf '%s\n' "$mode" "$release_image" write)
-    [ "$actual" = "$expected" ] || { echo "FAIL: unexpected online ${mode} flow: ${actual}"; exit 1; }
-    [ ! -s "${stub}/prompts" ] || { echo "FAIL: unexpected prompt in ${mode}: $(cat "${stub}/prompts")"; exit 1; }
-    echo "ok: local and online ${mode} reach the writer"
+touch "$stub/local.img"
+check_target() { bytes=1024; identity=stub; }
+disk_identity() { echo stub; }
+write_card() { printf '%s\n' "$mode $raw $disk"; }
+ask() { echo "$1" >> "$stub/prompts"; echo "${answer:-}"; }
+args=(--image "$stub/local.img" --disk /dev/stub)
+for operation in update erase; do
+    actual=$(answer=/dev/stub main "${args[@]}" "--$operation")
+    [ "$actual" = "$operation $stub/local.img /dev/stub" ]
 done
+[ "$(wc -l < "$stub/prompts")" -eq 2 ]
+for invalid in none both wrong_disk; do
+    case $invalid in
+        none) options=("${args[@]}") ;;
+        both) options=("${args[@]}" --update --erase) ;;
+        wrong_disk) options=("${args[@]}" --erase) ;;
+    esac
+    if (answer=/dev/other main "${options[@]}"); then
+        echo "FAIL: accepted $invalid"
+        exit 1
+    fi
+done
+echo "ok: update and erase require an explicit mode and the exact target confirmation"
