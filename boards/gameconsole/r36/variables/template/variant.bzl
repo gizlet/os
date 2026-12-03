@@ -2,7 +2,7 @@
 
 VARIANT = struct(
     name = "example-model",
-    hwrev = "replace-with-observed-hwrev",
+    detect = {"hwrev": "replace-with-observed-hwrev"},
     root = "PARTUUID=36335030-02",
     dtb = "example-model.dtb",
     dts = "board.dts",

@@ -31,7 +31,7 @@ R36_CARD = {
     "idbloader": {"sha256": "2fc42ada721b84d8bd40a9a3486abde92d869a5124cad14789743205b1168384", "size": 176452},
     "boot_files": {"script": "boot.scr", "kernel": "Image", "dtb": VARIANTS[0].dtb},
     "dtb_copies": R36_UBOOT_DTB_NAMES,
-    "profiles": [{"name": p.name, "hwrev": p.hwrev, "dtb": p.dtb, "root": p.root} for p in VARIANTS],
+    "profiles": [{"name": p.name, "detect": p.detect, "dtb": p.dtb, "root": p.root} for p in VARIANTS],
 }
 
 # Filesystem UUID of the data partition, set in sdcard.cfg and checked by rcS.

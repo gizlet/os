@@ -18,21 +18,31 @@ _render = rule(
 
 def image_templates(profiles, aliases):
     fallback = profiles[0]
-    selection = []
-    for profile in profiles[1:]:
-        selection.append("""if test "${{hwrev}}" = {hwrev} && test -e mmc 1:1 {dtb}; then
-    if test -e mmc 1:1 force-{boot_id}; then
-        echo Using {fallback} display override
-    else
-        setenv gizlet_dtb {dtb}
-        setenv gizlet_root {root}
-    fi
-fi""".format(hwrev = profile.hwrev, dtb = profile.dtb, fallback = fallback.name, boot_id = fallback.dtb.removesuffix(".dtb"), root = profile.root))
+    branches = []
+    for profile in profiles:
+        conditions = [
+            "test \"${%s}\" = '%s'" % (key, value)
+            for key, value in profile.detect.items()
+        ] + ["test -e mmc 1:1 " + profile.dtb]
+        branches.append("""elif {conditions}; then
+    setenv gizlet_selection {name}
+    setenv gizlet_dtb {dtb}
+    setenv gizlet_root {root}""".format(
+            conditions = " && ".join(conditions),
+            name = profile.name,
+            dtb = profile.dtb,
+            root = profile.root,
+        ))
     _render(
         name = "boot_commands",
         template = "boot/boot.cmd.in",
         out = "boot/boot.cmd",
-        substitutions = {"@DTB@": fallback.dtb, "@ROOT@": fallback.root, "@SELECTION@": "\n".join(selection)},
+        substitutions = {
+            "@DTB@": fallback.dtb,
+            "@ROOT@": fallback.root,
+            "@OVERRIDE@": "force-" + fallback.dtb.removesuffix(".dtb"),
+            "@DETECT@": "\n".join(branches),
+        },
     )
     _render(
         name = "card_layout",

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 /*
- * R36S V30 with Panel 4. ROCKNIX's generic DSI driver initializes this panel
+ * ROCKNIX's generic DSI driver initializes the R36S V30 panel
  * from the description below, converted with ROCKNIX's importpanel.py from the
- * stock ArkOS-clone rk3326-r36s-v30-linux.dtb ("v30 panel4" profile).
+ * stock ArkOS-clone rk3326-r36s-v30-linux.dtb.
  *
  * The controller is a NewVision NV3051D: the sequence starts with its page
  * select, FF 30, FF 52, FF 01.

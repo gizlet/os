@@ -4,10 +4,21 @@ load(":variables/r36-max2/variant.bzl", MAX2 = "VARIANT")
 load(":variables/r36s-v30/variant.bzl", V30 = "VARIANT")
 
 def _registered(profiles):
-    for field in ["name", "hwrev", "dtb"]:
+    for field in ["name", "dtb"]:
         values = [getattr(profile, field) for profile in profiles]
         if len(values) != len(depset(values).to_list()):
             fail("Duplicate R36 profile " + field)
+    earlier = []
+    for profile in profiles:
+        if not profile.detect:
+            fail("Missing boot detection for " + profile.name)
+        for key, value in profile.detect.items():
+            if key not in ["hwrev", "dtb_name"] or not value or "'" in value or "\n" in value:
+                fail("Invalid U-Boot detection field or value for %s: %s" % (profile.name, key))
+        for previous in earlier:
+            if all([profile.detect.get(key) == value for key, value in previous.detect.items()]):
+                fail("%s would always match before %s" % (previous.name, profile.name))
+        earlier.append(profile)
     for field in ["panels", "disk_rules"]:
         paths = [path for profile in profiles for path in getattr(profile, field)]
         if len(paths) != len(depset(paths).to_list()):

@@ -1,10 +1,12 @@
 # R36 family
 
-The R36 image contains two tested boards. R36S V30 uses Panel 4 and R36MAX2 uses its 1024×768 panel. They share a kernel and select their device tree at boot. [R36S V30 tree](variables/r36s-v30/gizlet-r36s-v30.dts) · [R36MAX2 tree](variables/r36-max2/gizlet-r36max-1024.dts)
+The R36 image supports two tested boards, R36S V30 and R36MAX2. They share a kernel and select their device tree at boot. [R36S V30 tree](variables/r36s-v30/gizlet-r36s-v30.dts) · [R36MAX2 tree](variables/r36-max2/gizlet-r36max-1024.dts)
 
 Each model owns its boot revision, device tree, panel profiles, disk rules and hardware checks under `variables/`. The family build packages the registered profiles into one TF1 image. [New model template](variables/template/README.md) · [Profile registry](variables/registry.bzl)
 
 ## Writing a card
+
+For an R36S with an ST7703 display, keep the earlier image that includes its panel initialization sequence.
 
 Install the [Gizlet desktop app](https://gizlet.io/install) for macOS or Windows. Download the R36 image in the app and use Flash to write a spare microSD card. Keep the stock TF1 as a backup. A full write erases the selected card. For a compatible Gizlet OS card, choose the update that keeps the data partition. [Display support](#display-support)
 
@@ -26,7 +28,7 @@ On Linux use the whole device reported by `lsblk`. On Windows, use the disk numb
 
 ## Display support
 
-U-Boot reads the board-revision ADC on SARADC channel 0. The generated TF1 script selects the matching device tree and records its choice in `uboot.log`. Legacy U-Boot loads a revision-specific filename before running the script, so the image carries copies of the fallback tree under the expected names. [Card facts](card.bzl)
+U-Boot reads the board-revision ADC on SARADC channel 0. The TF1 script checks each model's `detect` values in registry order and selects the first match with an available device tree. `uboot.log` records the model name, `override` or `fallback` in `gizlet_selection`, alongside the selected DTB. Legacy U-Boot loads a revision-specific filename before running the script, so the image carries copies of the fallback tree under the expected names. [Card facts](card.bzl)
 
 The model guides describe each board’s revision, wiring and panel. [R36S V30](variables/r36s-v30/README.md) · [R36MAX2](variables/r36-max2/README.md)
 

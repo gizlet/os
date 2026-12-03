@@ -157,33 +157,36 @@ def check_boot_selection(commands, work, files, profiles, root_option):
 setenv() { export "$1=$2"; }
 env() { :; }
 save() { [ "$1 $2" = "mmc 1:1" ] || exit 1; }
+available() { [ "$1" != "$missing" ] && [ -f "$1" ]; }
 test() {
     if [ "$1" != -e ]; then [ "$@" ]; return; fi
     [ "$2 $3" = "mmc 1:1" ] || exit 1
     case "$4" in
         force-r36s) [ "$override" = on ] ;;
-        *) [ "$available" = yes ] && [ -f "$4" ] ;;
+        *) available "$4" ;;
     esac
 }
-fatload() { [ "$1 $2" = "mmc 1:1" ] && [ -f "$4" ] || exit 1; echo "load $3 $4"; }
-booti() { echo "boot $bootargs"; exit 0; }
-hwrev=$1; override=$2; available=$3
+fatload() { [ "$1 $2" = "mmc 1:1" ] || exit 1; available "$4" || return 1; echo "load $3 $4"; }
+booti() { echo "boot $gizlet_selection $bootargs"; exit 0; }
+override=$1; missing=$2
 """
     fallback = profiles[0]
     assert "root=" + fallback["root"] == root_option
-    cases = [(rev, "off", "yes", fallback["dtb"], root_option) for rev in ("unknown", "")]
+    cases = [({"hwrev": rev}, "off", "", fallback, "fallback") for rev in ("unknown", "")]
     for profile in profiles:
-        cases.append((profile["hwrev"], "off", "yes", profile["dtb"], "root=" + profile["root"]))
-        if profile != fallback:
-            cases.extend([(profile["hwrev"], "on", "yes", fallback["dtb"], root_option),
-                          (profile["hwrev"], "off", "no", fallback["dtb"], root_option)])
-    for hwrev, override, available, tree, root in cases:
-        result = subprocess.run(["sh", "-c", shell + commands.decode(), "boot", hwrev, override, available],
-                                cwd=work, check=True, capture_output=True, text=True)
+        cases.extend([(profile["detect"], "off", "", profile, profile["name"]),
+                      (profile["detect"], "on", "", fallback, "override"),
+                      (profile["detect"], "off", profile["dtb"], fallback, "fallback")])
+    for signals, override, missing, profile, selection in cases:
+        result = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", override, missing],
+                                cwd=work, env=signals, check=True, capture_output=True, text=True)
+        if missing == fallback["dtb"]:
+            assert result.stdout.splitlines() == [f"load 0x09000000 {files['kernel']}", "load-failed"], result.stdout
+            continue
         assert result.stdout.splitlines()[-3:] == [
-            f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {tree}",
-            f"boot console=tty0 console=ttyS2,1500000n8 {root} rootfstype=squashfs rootwait ro",
-        ], (hwrev, override, result.stdout)
+            f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {profile['dtb']}",
+            f"boot {selection} console=tty0 console=ttyS2,1500000n8 root={profile['root']} rootfstype=squashfs rootwait ro",
+        ], (signals, override, result.stdout)
 
 
 def main():
