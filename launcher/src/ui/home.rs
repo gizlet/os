@@ -87,7 +87,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let n = HomeButton::ALL.len() as f32;
     let gap = ((p.w - MARGIN * 2.0 - n * BUTTON_D) / (n - 1.0)).clamp(0.0, BUTTON_GAP);
     let row_w = n * BUTTON_D + (n - 1.0) * gap;
-    let cy = metrics(p, app).buttons_cy;
+    let Metrics { tiles_y, tile, buttons_cy: cy } = metrics(p, app);
     let pop = ui.button_pop.update((1, app.home_button), dt);
     for (i, b) in HomeButton::ALL.iter().enumerate() {
         let cx = p.w / 2.0 - row_w / 2.0 + BUTTON_D / 2.0 + i as f32 * (BUTTON_D + gap);
@@ -107,7 +107,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         if focused {
             shape.focus(p, pop);
-            p.text_center(app.t(b.title()), cx, cy + BUTTON_D / 2.0 + 34.0, 23.0, Weight::Regular, pal.text);
+            // Between the favorites and the buttons, where a focused favorite's name shows, as in Comfort.
+            p.text_center(app.t(b.title()), cx, tiles_y + tile + 30.0, 24.0, Weight::Display, pal.text);
         }
     }
 
@@ -164,15 +165,14 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
         let center = dock_margin + index as f32 * (cell + gap) + cell / 2.0;
         let focused = !on_tiles && app.home_button == index;
         let cy = bottom - 54.0;
-        // In the app icons' shape; the focused button grows and lifts.
-        let (side, fill, size) = if focused { (72.0 + pop * 6.0, pal.surface_hi, 36.0) } else { (60.0, pal.surface, 30.0) };
+        // In the app icons' shape, with their focus ring around the focused one.
+        let (side, fill, size) = (60.0, pal.surface, 30.0);
         let shape = Tile { x: center - side / 2.0, y: cy - side / 2.0, size: side };
-        if focused {
-            shape.background(p, fill);
-        } else {
-            shape.shade(p, fill);
-        }
+        shape.shade(p, fill);
         shape.border(p);
+        if focused {
+            shape.focus(p, pop);
+        }
         if Weight::has_shared() {
             let (glyph, color) = match button {
                 HomeButton::Games => ('\u{e26e}', pal.accent),

@@ -215,8 +215,9 @@ mod tests {
         for index in [size / 2, size * (size / 2), size * (size / 2) + size / 2] {
             assert_eq!(pixels[index].a, 180);
         }
-        assert_eq!(pixels[8 * size + 8].a, 0);
-        assert_eq!(pixels[10 * size + 10].a, 180);
+        // The corner's apex is 0.382 × 128 × (1 - 1/√2) ≈ 14.3 pixels in from each edge.
+        assert_eq!(pixels[12 * size + 12].a, 0);
+        assert_eq!(pixels[16 * size + 16].a, 180);
         for row in 0..size {
             for column in 0..row {
                 assert_eq!(pixels[row * size + column].a, pixels[column * size + row].a);
