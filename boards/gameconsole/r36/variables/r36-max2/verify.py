@@ -2,6 +2,16 @@ import hashlib
 
 
 def check(dtb, fdt, check_device_tree):
+    card = "/rk817-sound-amplified"
+    assert fdt(dtb, card, "status") == "okay"
+    assert fdt(dtb, "/rk817-sound-simple", "status") == "disabled"
+    assert fdt(dtb, card, "simple-audio-card,name") == "R36MAX2"
+    assert fdt(dtb, card, "simple-audio-card,aux-devs", "u") == fdt(dtb, "/audio-amplifier", "phandle", "u")
+    assert fdt(dtb, card, "simple-audio-card,pin-switches") == "Internal Speakers"
+    assert fdt(dtb, card + "/simple-audio-card,cpu", "sound-dai", "u") == fdt(dtb, "/i2s@ff070000", "phandle", "u")
+    assert fdt(dtb, card + "/simple-audio-card,codec", "sound-dai", "u") == fdt(dtb, "/i2c@ff180000/pmic@20", "phandle", "u")
+    assert fdt(dtb, "/r36-usb-route", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
+    assert fdt(dtb, "/usb@ff300000", "dr_mode") == "host"
     panel = "/dsi@ff450000/panel@0"
     encoded = fdt(dtb, panel, "panel_description", "bx")
     lines = bytes(int(part, 16) for part in encoded.split()).rstrip(b"\0").decode().split("\0")
@@ -33,6 +43,9 @@ def check(dtb, fdt, check_device_tree):
         ("/vcc18-lcd0", "gpio", "gpio@ff270000", 3, 0),
         ("/vibrator", "enable-gpios", "gpio@ff040000", 15, 0),
         ("/vbus-wifi-regulator", "gpio", "gpio@ff040000", 1, 1),
+        ("/r36-usb-route", "select-gpios", "gpio@ff040000", 7, 0),
+        ("/audio-amplifier", "enable-gpios", "gpio@ff270000", 7, 0),
+        (card, "simple-audio-card,hp-det-gpios", "gpio@ff260000", 22, 0),
         ("/joypad", "amux-en-gpios", "gpio@ff260000", 11, 1),
         ("/joypad", "amux-a-gpios", "gpio@ff260000", 16, 1),
         ("/joypad", "amux-b-gpios", "gpio@ff260000", 15, 1),

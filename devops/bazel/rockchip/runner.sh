@@ -145,6 +145,11 @@ linux_kernel() {
     done
     IFS=$old_ifs
     make -s -j"$jobs" Image "$@"
+    packager=$(entries module_packager)
+    if [ -n "$packager" ]; then
+        /bin/sh "$in/$packager" "$in/$(param module_archive)" "$PWD/modules.tar" "$jobs"
+        results=$results${nl}modules.tar
+    fi
 }
 
 legacy_uboot() {

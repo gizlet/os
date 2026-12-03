@@ -32,6 +32,13 @@ install_tree() {
 for directory in $directories; do mkdir -p "$root/$directory"; done
 install_tree /in/files 0644
 install_tree /in/executables 0755
+if [ -f /in/kernel-modules.tar ]; then
+    tar -xf /in/kernel-modules.tar -C "$root"
+    for order in "$root"/usr/lib/modules/*/modules.order; do
+        release=$(basename "$(dirname "$order")")
+        chroot "$root" depmod -a "$release"
+    done
+fi
 for link in $symlinks; do
     path=${link%%:*} target=${link#*:}
     mkdir -p "$root/$(dirname "$path")"

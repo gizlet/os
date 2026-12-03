@@ -30,6 +30,13 @@ VARIANTS = _registered([V30, MAX2])
 def variant_file(profile, filename):
     return "variables/%s/%s" % (profile.name, filename)
 
+def variant_paths(field):
+    return {
+        "//boards/gameconsole/r36:" + variant_file(profile, name): destination
+        for profile in VARIANTS
+        for name, destination in getattr(profile, field, {}).items()
+    }
+
 DISK_RULES = {
     "//boards/gameconsole/r36:" + variant_file(profile, filename): "usr/lib/udev/rules.d/" + filename
     for profile in VARIANTS

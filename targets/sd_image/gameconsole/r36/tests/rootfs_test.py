@@ -236,6 +236,16 @@ def main():
         assert (root / installed).is_file(), f"/{installed}"
     for installed, source in zip(config["disk_rules"], sys.argv[6:], strict=True):
         assert (root / installed).read_bytes() == Path(source).read_bytes(), installed
+    loader, = (root / "usr/lib/modules").glob("*/extra/aic_load_fw.ko")
+    release = loader.parent.parent.name
+    alias = "usb:vA69Cp88DCd0000dc00dsc00dp00icFFiscFFipFFin00"
+    resolved = output("modprobe", "-d", root, "-S", release, "--show-depends", alias)
+    assert resolved.index("aic_load_fw.ko") < resolved.index("aic8800_fdrv.ko")
+    firmware = root / "usr/lib/firmware/aic8800"
+    assert (firmware / "fmacfw_patch_8800dc_u02.bin").resolve() == (firmware / "aic8800DC/fmacfw_patch_8800dc_u02.bin")
+    assert (firmware / "fmacfw_patch_8800dc_u02.bin").stat().st_size > 0
+    for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2"):
+        assert os.access(root / installed, os.X_OK), installed
     for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint"):
         assert (root / tool).exists(), f"/{tool}"
     for notice in config["licenses"]:

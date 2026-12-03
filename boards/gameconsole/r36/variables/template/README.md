@@ -7,3 +7,5 @@
 5. Load the profile in `../registry.bzl` and add it to `VARIANTS`. U-Boot tries the profiles in list order and selects the first match whose DTB exists. If none matches, or the card carries the fallback override file, it uses the first profile. The build generates the boot selector, FAT file list and kernel DTB targets from this registry.
 
 Run `bazel test --config=r36 //boards/gameconsole/r36:storage_test //targets/sd_image/gameconsole/r36:image_test //targets/sd_image/gameconsole/r36:rootfs_test` and verify the selected DTB in `uboot.log` on the handheld.
+
+For board-specific drivers, map each local source file to its kernel source-tree location in `builtin_sources`. The optional `files` and `executables` dictionaries map files from the variant directory to their installation paths in the root filesystem.

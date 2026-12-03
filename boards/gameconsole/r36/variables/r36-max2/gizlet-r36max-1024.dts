@@ -6,6 +6,17 @@
 	model = "R36MAX2 (1024x768)";
 	compatible = "gameconsole,r36max-1024", "gameconsole,eeclone", "rockchip,rk3326";
 
+	rk817-sound-amplified {
+		simple-audio-card,name = "R36MAX2";
+		status = "okay";
+	};
+
+	r36-usb-route {
+		compatible = "gameconsole,r36max2-usb-route";
+		select-gpios = <&gpio0 RK_PA7 GPIO_ACTIVE_HIGH>;
+		vbus-supply = <&vcc_host>;
+	};
+
 	vbus-wifi-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "vbus_wifi";
@@ -52,6 +63,11 @@
 &dsi {
 	#address-cells = <1>;
 	#size-cells = <0>;
+};
+
+&usb20_otg {
+	dr_mode = "host";
+	/delete-property/ vbus-supply;
 };
 
 &internal_display {

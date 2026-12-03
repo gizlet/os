@@ -47,6 +47,9 @@ use_repo(rocknix_joypad, "rocknix_joypad")
 linux_firmware = use_extension("//third_party/linux-firmware:repositories.bzl", "linux_firmware")
 use_repo(linux_firmware, "linux_firmware")
 
+aic8800dc = use_extension("//third_party/aic8800dc:repositories.bzl", "aic8800dc")
+use_repo(aic8800dc, "aic8800dc")
+
 bun = use_extension("//third_party/bun:repositories.bzl", "bun")
 use_repo(bun, "bun")
 
