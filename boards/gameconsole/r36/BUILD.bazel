@@ -1,5 +1,8 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//devops/bazel/rockchip:defs.bzl", "rockchip_legacy_uboot", "rockchip_linux_kernel")
+load(":card.bzl", "R36_UBOOT_DTB_NAMES")
+load(":image_templates.bzl", "image_templates")
+load(":variables/registry.bzl", "VARIANTS", "variant_file")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -23,20 +26,18 @@ platform(
 )
 
 exports_files([
-    "boot/boot.cmd",
     "boot/trust.sha256",
     "config/80-gizlet-volume-keys.rules",
     "config/gizlet-audio-jack.conf",
     "config/gizlet-cpufreq.conf",
     "config/gizlet-power.conf",
     "flash.sh",
-    "sdcard.cfg",
-    "storage/90-r36s-disks.rules",
-    "storage/90-r36-max2-disks.rules",
     "storage/media.mount",
     "storage/r36-disk@.service",
     "storage/r36-mount-disk",
-])
+] + [variant_file(p, filename) for p in VARIANTS for filename in p.disk_rules + ["verify.py"]])
+
+image_templates(VARIANTS, R36_UBOOT_DTB_NAMES)
 
 _EPOCH = 1704067200
 
@@ -97,28 +98,21 @@ filegroup(
         _ROCKNIX_RK3326 + "036-px30-dmc-devfreq.patch",
         _ROCKNIX_RK3326 + "037-px30-dmc-pass-dram-settings-to-bl31.patch",
         _ROCKNIX_RK3326 + "039-drm-rockchip-vop-add-afbc-support-for-px30.patch",
-        "kernel/r36s-display-probe.patch",
-    ],
+    ] + [variant_file(p, patch) for p in VARIANTS for patch in p.patches],
 )
 
 # ROCKNIX's RK3326 device trees that gizlet-r36s.dts builds on. rk3326.dtsi
 # replaces the mainline one, as ROCKNIX's build copies the whole directory.
 filegroup(
     name = "rocknix_dts",
-    srcs = [
-        _ROCKNIX_DTS + "rk3326-device-group-r36.dtsi",
-        _ROCKNIX_DTS + "rk3326-gameconsole-eeclone.dts",
-        _ROCKNIX_DTS + "rk3326-gameconsole-r36s.dts",
-        _ROCKNIX_DTS + "rk3326-gameconsole-r3xs.dtsi",
-        _ROCKNIX_DTS + "rk3326.dtsi",
-    ],
+    srcs = [_ROCKNIX_DTS + base for base in depset(["rk3326.dtsi"] + [base for p in VARIANTS for base in p.bases]).to_list()],
 )
 
 genrule(
-    name = "r36s_panel_driver",
-    srcs = [_GENERIC_DSI, "kernel/generic-dsi-r36s-profiles.patch"],
+    name = "panel_driver",
+    srcs = [_GENERIC_DSI, "kernel/generic-dsi-profiles.patch"],
     outs = ["parts/panel-generic-dsi.c"],
-    cmd = "cp $(location %s) $@ && chmod u+w $@ && patch -s $@ < $(location kernel/generic-dsi-r36s-profiles.patch)" % _GENERIC_DSI,
+    cmd = "cp $(location %s) $@ && chmod u+w $@ && patch -s $@ < $(location kernel/generic-dsi-profiles.patch)" % _GENERIC_DSI,
     target_compatible_with = [":r36"],
 )
 
@@ -130,25 +124,26 @@ rockchip_linux_kernel(
     # device tree, the joypad driver of the upstream R36S tree, and the
     # firmware of the on-board RTL8188EU WiFi (and the RTL8188FU of other units).
     builtin_sources = {
-        ":r36s_panel_driver": "drivers/gpu/drm/panel/panel-generic-dsi.c",
+        ":panel_driver": "drivers/gpu/drm/panel/panel-generic-dsi.c",
         "@rocknix_joypad//:rocknix-singleadc-joypad.c": "drivers/input/joystick/rocknix-singleadc-joypad.c",
         "@rocknix_joypad//:rocknix-joypad.h": "drivers/input/joystick/rocknix-joypad.h",
         "@linux_firmware//:rtl8188eufw.bin": "firmware/rtlwifi/rtl8188eufw.bin",
         "@linux_firmware//:rtl8188fufw.bin": "firmware/rtlwifi/rtl8188fufw.bin",
     },
     config = "kernel/kernel.config",
-    dtb = "r36s.dtb",
-    dtb_target = "rockchip/gizlet-r36s.dtb",
+    dtb = VARIANTS[0].dtb,
+    dtb_target = "rockchip/" + VARIANTS[0].dtb,
     dts_dirs = {":rocknix_dts": "rockchip"},
     dts_files = {
-        "kernel/gizlet-r36max-1024.dts": "rockchip/gizlet-r36max-1024.dts",
-        "kernel/gizlet-r36s.dts": "rockchip/gizlet-r36s.dts",
-        "kernel/panels/r36-max2-panel.dtsi": "rockchip/r36-max2-panel.dtsi",
-        "kernel/panels/r36s-panel0.dtsi": "rockchip/r36s-panel0.dtsi",
-        "kernel/panels/r36s-v30-panel4.dtsi": "rockchip/r36s-v30-panel4.dtsi",
+        variant_file(p, p.dts): "rockchip/" + p.dtb.removesuffix(".dtb") + ".dts"
+        for p in VARIANTS
+    } | {
+        variant_file(p, source): "rockchip/" + source
+        for p in VARIANTS
+        for source in p.panels
     },
-    extra_dtb_targets = ["rockchip/gizlet-r36max-1024.dtb"],
-    extra_dtbs = ["r36max-1024.dtb"],
+    extra_dtb_targets = ["rockchip/" + p.dtb for p in VARIANTS[1:]],
+    extra_dtbs = [p.dtb for p in VARIANTS[1:]],
     image = "Image",
     # ROCKNIX applies this set with plain `patch -p1`, whose default fuzz is 2.
     patch_fuzz = 2,

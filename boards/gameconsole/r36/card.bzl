@@ -1,10 +1,6 @@
 """Facts about the R36S card that the image tests check."""
 
-_PMIC = "/i2c@ff180000/pmic@20"
-
-_OTG = "/usb@ff300000"
-
-_OTG_PHY = "/syscon@ff2c0000/usb2phy@100/otg-port"
+load(":variables/registry.bzl", "VARIANTS")
 
 # The legacy U-Boot reads a board revision from SARADC channel 0 during
 # board_init and loads a kernel device tree of the matching name from the FAT
@@ -33,31 +29,9 @@ R36_CARD = {
     ],
     # LBA 64 through the last byte of the pinned miniloader.
     "idbloader": {"sha256": "2fc42ada721b84d8bd40a9a3486abde92d869a5124cad14789743205b1168384", "size": 176452},
-    "boot_files": {"script": "boot.scr", "kernel": "Image", "dtb": "r36s.dtb"},
+    "boot_files": {"script": "boot.scr", "kernel": "Image", "dtb": VARIANTS[0].dtb},
     "dtb_copies": R36_UBOOT_DTB_NAMES,
-    "max_dtb": "r36max-1024.dtb",
-    "device_tree": {
-        "properties": [
-            ["/", "model", "Game Console R36S"],
-            ["/dsi@ff450000/panel@0", "compatible", "rocknix,generic-dsi"],
-            ["/dsi@ff450000/panel@0", "gizlet,r36s-display-probe", ""],
-            ["/dsi@ff450000/panel@0/panel-profiles/st7703", "gizlet,display-ids", "56 33 31 131 18 241"],
-            ["/aliases", "mmc1", "/mmc@ff370000"],
-            ["/mmc@ff370000", "status", "okay"],
-            ["/aliases", "serial2", "/serial@ff160000"],
-            ["/serial@ff160000", "status", "okay"],
-            [_OTG, "status", "okay"],
-            [_OTG, "dr_mode", "host"],
-            [_PMIC + "/regulators/LDO_REG9", "regulator-name", "vcc_wifi"],
-            [_OTG_PHY, "status", "okay"],
-            ["/usb@ff340000", "status", "okay"],
-            ["/usb@ff350000", "status", "okay"],
-        ],
-        "links": [
-            [_OTG, "phys", _OTG_PHY],
-            [_PMIC, "vcc9-supply", _PMIC + "/regulators/BOOST"],
-        ],
-    },
+    "profiles": [{"name": p.name, "hwrev": p.hwrev, "dtb": p.dtb, "root": p.root} for p in VARIANTS],
 }
 
 # Filesystem UUID of the data partition, set in sdcard.cfg and checked by rcS.

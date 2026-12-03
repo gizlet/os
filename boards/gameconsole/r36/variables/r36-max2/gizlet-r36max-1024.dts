@@ -60,7 +60,7 @@
 	reset-gpios = <&gpio3 RK_PD3 GPIO_ACTIVE_LOW>;
 };
 
-#include "r36-max2-panel.dtsi"
+#include "panels/r36-max2-panel.dtsi"
 
 &lcd_rst {
 	rockchip,pins = <3 RK_PD3 RK_FUNC_GPIO &pcfg_pull_none>;

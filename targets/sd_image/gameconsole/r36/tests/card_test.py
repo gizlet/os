@@ -14,6 +14,7 @@ The BootROM stages sit at the legacy offsets: IDB at sector 64, U-Boot at
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import sys
@@ -151,64 +152,7 @@ def check_device_tree(dtb, config):
     print(f"Device tree matches {len(config.get('properties', []))} properties and {len(config.get('links', []))} links")
 
 
-def check_max_display(dtb):
-    panel = "/dsi@ff450000/panel@0"
-    encoded = fdt(dtb, panel, "panel_description", "bx")
-    lines = bytes(int(part, 16) for part in encoded.split()).rstrip(b"\0").decode().split("\0")
-    assert lines[:2] == [
-        "G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xa03",
-        "M clock=62000 horizontal=1024,90,80,80 vertical=768,16,8,8 default=1",
-    ]
-    packets = bytearray()
-    for line in lines[2:]:
-        assert line.startswith("I seq=")
-        command, *delay = line.removeprefix("I seq=").split()
-        data = bytes.fromhex(command)
-        assert 1 <= len(data) <= 2
-        assert not delay or (len(delay) == 1 and delay[0].startswith("wait="))
-        wait_ms = int(delay[0].removeprefix("wait="), 16) if delay else 0
-        packet_type = {1: 0x05, 2: 0x15}[len(data)]
-        packets.extend((packet_type, wait_ms, len(data)))
-        packets.extend(data)
-    assert hashlib.sha256(packets).hexdigest() == "cdd83d9a745d7804a39316113685d6a239a930e3d7b99bea45bb75f3bde1ca1e"
-    assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
-    assert fdt(dtb, "/aliases", "mmc1") == "/mmc@ff370000"
-    serial = fdt(dtb, "/aliases", "serial2")
-    assert serial == "/serial@ff178000"
-    assert fdt(dtb, serial, "pinctrl-0", "u") == fdt(dtb, "/pinctrl/uart5/uart5-xfer", "phandle", "u")
-    assert fdt(dtb, "/backlight", "default-brightness-level", "u") == "200"
-    assert fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u") == "2867000"
-    for node, prop, controller, pin, polarity in [
-        (panel, "reset-gpios", "gpio@ff270000", 27, 1),
-        ("/vcc18-lcd0", "gpio", "gpio@ff270000", 3, 0),
-        ("/vibrator", "enable-gpios", "gpio@ff040000", 15, 0),
-        ("/vbus-wifi-regulator", "gpio", "gpio@ff040000", 1, 1),
-        ("/joypad", "amux-en-gpios", "gpio@ff260000", 11, 1),
-        ("/joypad", "amux-a-gpios", "gpio@ff260000", 16, 1),
-        ("/joypad", "amux-b-gpios", "gpio@ff260000", 15, 1),
-        ("/gpio-leds/gamepad-red", "gpios", "gpio@ff260000", 2, 0),
-        ("/gpio-leds/gamepad-green", "gpios", "gpio@ff260000", 1, 0),
-        ("/gpio-leds/gamepad-blue", "gpios", "gpio@ff260000", 0, 0),
-    ]:
-        phandle = fdt(dtb, "/pinctrl/" + controller, "phandle", "u")
-        assert fdt(dtb, node, prop, "u") == f"{phandle} {pin} {polarity}", (node, prop)
-    saradc = fdt(dtb, "/saradc@ff288000", "phandle", "u")
-    assert fdt(dtb, "/vbus-wifi-regulator", "regulator-always-on") == ""
-    assert fdt(dtb, "/vbus-wifi-regulator", "regulator-min-microvolt", "u") == "3300000"
-    assert fdt(dtb, "/joypad", "io-channels", "u") == f"{saradc} 1"
-    assert fdt(dtb, "/joypad", "amux-channel-mapping", "u") == "3 2 0 1"
-    for prop in ["invert-absx", "invert-absry"]:
-        assert fdt(dtb, "/joypad", prop) == ""
-    volume = "/gpio-keys-vol"
-    assert fdt(dtb, volume, "compatible") == "adc-keys"
-    assert fdt(dtb, volume, "io-channels", "u") == f"{saradc} 2"
-    assert fdt(dtb, volume, "autorepeat") == ""
-    for child, code, threshold in [("button-vol-up", 115, 15000), ("button-vol-down", 114, 295000), ("button-mute", 113, 800000)]:
-        assert fdt(dtb, f"{volume}/{child}", "linux,code", "u") == str(code)
-        assert fdt(dtb, f"{volume}/{child}", "press-threshold-microvolt", "u") == str(threshold)
-
-
-def check_boot_selection(commands, work, files, max_dtb, root_option):
+def check_boot_selection(commands, work, files, profiles, root_option):
     shell = """
 setenv() { export "$1=$2"; }
 env() { :; }
@@ -217,7 +161,7 @@ test() {
     if [ "$1" != -e ]; then [ "$@" ]; return; fi
     [ "$2 $3" = "mmc 1:1" ] || exit 1
     case "$4" in
-        force-r36s) [ "$override" = on ] ;;
+        force-*) [ "$override" = on ] ;;
         *) [ "$available" = yes ] && [ -f "$4" ] ;;
     esac
 }
@@ -225,14 +169,15 @@ fatload() { [ "$1 $2" = "mmc 1:1" ] && [ -f "$4" ] || exit 1; echo "load $3 $4";
 booti() { echo "boot $bootargs"; exit 0; }
 hwrev=$1; override=$2; available=$3
 """
-    for hwrev, override, available, tree, root in [
-        ("r33s", "off", "yes", files["dtb"], root_option),
-        ("rg351v", "off", "yes", max_dtb, "root=/dev/mmcblk1p2"),
-        ("rg351v", "on", "yes", files["dtb"], root_option),
-        ("rg351v", "off", "no", files["dtb"], root_option),
-        ("v00", "off", "yes", files["dtb"], root_option),
-        ("", "off", "yes", files["dtb"], root_option),
-    ]:
+    fallback = profiles[0]
+    assert "root=" + fallback["root"] == root_option
+    cases = [(rev, "off", "yes", fallback["dtb"], root_option) for rev in ("unknown", "")]
+    for profile in profiles:
+        cases.append((profile["hwrev"], "off", "yes", profile["dtb"], "root=" + profile["root"]))
+        if profile != fallback:
+            cases.extend([(profile["hwrev"], "on", "yes", fallback["dtb"], root_option),
+                          (profile["hwrev"], "off", "no", fallback["dtb"], root_option)])
+    for hwrev, override, available, tree, root in cases:
         result = subprocess.run(["sh", "-c", shell + commands.decode(), "boot", hwrev, override, available],
                                 cwd=work, check=True, capture_output=True, text=True)
         assert result.stdout.splitlines()[-3:] == [
@@ -242,7 +187,7 @@ hwrev=$1; override=$2; available=$3
 
 
 def main():
-    image, bl31, trust_pin, boot_cmd, config = sys.argv[1:]
+    image, bl31, trust_pin, boot_cmd, config, *validators = sys.argv[1:]
     image, bl31, trust_pin, boot_cmd = map(Path, (image, bl31, trust_pin, boot_cmd))
     config = json.loads(config)
     work = Path(tempfile.mkdtemp(prefix="card-test-"))
@@ -289,16 +234,18 @@ def main():
     check_trust(trust, segments, golden)
     script, commands = (work / files["script"]).read_bytes(), boot_cmd.read_bytes()
     check_script(script, commands)
-    max_dtb = config["max_dtb"]
-    run("mcopy", "-i", work / "boot.vfat", "::" + max_dtb, work / max_dtb)
-    check_max_display(str(work / max_dtb))
-    check_boot_selection(commands, work, files, max_dtb, root_option)
+    profiles = config["profiles"]
+    for profile, validator in zip(profiles, validators, strict=True):
+        tree = profile["dtb"]
+        if tree != files["dtb"]:
+            run("mcopy", "-i", work / "boot.vfat", "::" + tree, work / tree)
+        runpy.run_path(validator)["check"](str(work / tree), fdt, check_device_tree)
+    check_boot_selection(commands, work, files, profiles, root_option)
     print(f"Active root {root_option}")
     print(f"BL31 primary and backup match ELF PT_LOAD segments and pinned digest {golden}")
     for i, (_, addr, data) in enumerate(segments):
         print(f"  BL31[{i}] physical={addr:#010x} bytes={len(data)}")
     check_regressions(trust, segments, golden, script, commands)
-    check_device_tree(str(work / files["dtb"]), config.get("device_tree", {}))
     for overlay in config.get("overlays", []):
         name = overlay["file"]
         run("mcopy", "-i", work / "boot.vfat", "::" + name, work / name)

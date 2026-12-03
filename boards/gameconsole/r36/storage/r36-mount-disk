@@ -33,8 +33,9 @@ fi
 type=$(fs_type "$node") || exit 0
 case "$type" in vfat|exfat|ext2|ext3|ext4) ;; *) exit 0 ;; esac
 options=nosuid,nodev,noexec,noatime
-case "$disk" in
-    */ff380000.mmc/mmc_host/*)
+role=$(udevadm info --query=property --property=R36_DISK_ROLE --value "$node") || exit 0
+case "$role" in
+    tf2)
         best=
         best_size=0
         for candidate in "$disk" "${disk}/${disk##*/}"p*; do
@@ -50,7 +51,7 @@ case "$disk" in
         [ "$best" = "$node" ] || exit 0
         target=$tf2
         ;;
-    */ff390000.mmc/mmc_host/*)
+    emmc)
         [ -f "$node/partition" ] || exit 0
         read -r partition < "$node/partition"
         target=$emmc/p$partition

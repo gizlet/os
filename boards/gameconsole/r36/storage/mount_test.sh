@@ -16,6 +16,7 @@ case ${0##*/} in
         [ -f "$FIXTURE/types/$device" ] && cat "$FIXTURE/types/$device"
         exit ;;
     mountpoint) exit 1 ;;
+    udevadm) cat "$FIXTURE/roles/${5##*/}"; exit ;;
     systemd-mount) printf '%s\n' "$@"; exit ;;
 esac
 
@@ -23,16 +24,17 @@ script=$1
 FIXTURE=$(mktemp -d)
 export FIXTURE
 trap 'rm -rf "$FIXTURE"' EXIT
-mkdir -p "$FIXTURE/bin" "$FIXTURE/types"
-for tool in readlink findmnt blkid mountpoint systemd-mount; do
+mkdir -p "$FIXTURE/bin" "$FIXTURE/types" "$FIXTURE/roles"
+for tool in readlink findmnt blkid mountpoint udevadm systemd-mount; do
     ln -s "$(cd "$(dirname "$0")" && pwd)/${0##*/}" "$FIXTURE/bin/$tool"
 done
 PATH=$FIXTURE/bin:$PATH
 ROOT_PART=mmcblk1p2
 export ROOT_PART PATH
-for pair in ff370000:mmcblk1 ff380000:mmcblk2 ff390000:mmcblk0; do
-    disk=$FIXTURE/controllers/${pair%:*}.mmc/mmc_host/mmc/${pair#*:}
+for pair in system:mmcblk1 tf2:mmcblk2 emmc:mmcblk0; do
+    disk=$FIXTURE/controllers/${pair#*:}
     mkdir -p "$disk"
+    echo "${pair%:*}" > "$FIXTURE/roles/${pair#*:}"
     echo 8192 > "$disk/size"
     for partition in 1 2; do
         name=${pair#*:}p$partition
@@ -40,6 +42,7 @@ for pair in ff370000:mmcblk1 ff380000:mmcblk2 ff390000:mmcblk0; do
         echo "$partition" > "$disk/$name/partition"
         echo "$((partition * 1024))" > "$disk/$name/size"
         echo ext4 > "$FIXTURE/types/$name"
+        echo "${pair%:*}" > "$FIXTURE/roles/$name"
     done
 done
 mount_disk() { /bin/sh "$script" "$1" "$FIXTURE/map" "$FIXTURE/legacy-map"; }

@@ -1,4 +1,5 @@
 load("//boards/gameconsole/r36:card.bzl", "R36_CARD", "R36_DATA_UUID", "R36_UBOOT_DTB_NAMES")
+load("//boards/gameconsole/r36:variables/registry.bzl", "DISK_RULES", "VARIANTS", "variant_file")
 load("//devops/bazel/debian:defs.bzl", "debian_base")
 load("//devops/bazel/rockchip:defs.bzl", "rockchip_sd_image")
 load("//rootfs:rootfs.bzl", "ROOTFS_DEBS", "ROOTFS_DIRECTORIES", "ROOTFS_DISABLE", "ROOTFS_ENABLE", "ROOTFS_EXECUTABLES", "ROOTFS_FILES", "ROOTFS_LICENSES", "ROOTFS_MASK", "ROOTFS_SUITE", "ROOTFS_SYMLINKS")
@@ -28,9 +29,7 @@ debian_base(
         "//services/audio-jack:audio-jack": "usr/lib/gizlet/gizlet-audio-jack",
         "//services/power:power": "usr/lib/gizlet/gizlet-power",
     },
-    files = ROOTFS_FILES | {
-        _BOARD + "storage/90-r36s-disks.rules": "usr/lib/udev/rules.d/90-r36s-disks.rules",
-        _BOARD + "storage/90-r36-max2-disks.rules": "usr/lib/udev/rules.d/90-r36-max2-disks.rules",
+    files = ROOTFS_FILES | DISK_RULES | {
         _BOARD + "storage/media.mount": "usr/lib/systemd/system/media.mount",
         _BOARD + "storage/r36-disk@.service": "usr/lib/systemd/system/r36-disk@.service",
         "//services/audio-jack:gizlet-audio-jack.service": "usr/lib/systemd/system/gizlet-audio-jack.service",
@@ -60,7 +59,7 @@ debian_base(
 # revision-dependent name the legacy U-Boot loads; see card.bzl.
 [genrule(
     name = "uboot_" + dtb_name.removesuffix(".dtb"),
-    srcs = [_BOARD + "r36s.dtb"],
+    srcs = [_BOARD + VARIANTS[0].dtb],
     outs = ["parts/" + dtb_name],
     cmd = "cp $< $@",
     target_compatible_with = _R36,
@@ -72,11 +71,9 @@ _CARD_FILES = {
     _BOARD + "trust.img": "trust.img",
     _BOARD + "boot.scr": "boot.scr",
     _BOARD + "Image": "Image",
-    _BOARD + "r36s.dtb": "r36s.dtb",
-    _BOARD + "r36max-1024.dtb": "r36max-1024.dtb",
     ":parts/rootfs.sqfs": "rootfs.sqfs",
     "//runtime:gizlet-runtime-1": "gizlet-runtime-1.sqfs",
-} | {
+} | {_BOARD + p.dtb: p.dtb for p in VARIANTS} | {
     ":parts/" + dtb_name: dtb_name
     for dtb_name in R36_UBOOT_DTB_NAMES
 }
@@ -96,6 +93,7 @@ rockchip_card_test(
     bl31 = _BOARD + "bl31",
     boot_command = _BOARD + "boot/boot.cmd",
     card = R36_CARD,
+    validators = [_BOARD + variant_file(p, "verify.py") for p in VARIANTS],
     image = ":gizlet-os-r36",
     tags = ["manual"],
     target_compatible_with = _R36,
@@ -106,6 +104,7 @@ gizlet_rootfs_test(
     name = "rootfs_test",
     booter = "//services/session:booter",
     data_uuid = R36_DATA_UUID,
+    disk_rules = DISK_RULES,
     flash = _BOARD + "flash.sh",
     image = ":gizlet-os-r36",
     licenses = ROOTFS_LICENSES + [

@@ -2,7 +2,7 @@
 
 load("//devops/bazel/krun:defs.bzl", "vm_test")
 
-def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, **kwargs):
+def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, disk_rules, **kwargs):
     """Checks the root and data filesystems, the installed Booter and license notices.
 
     `flash` is the card writer whose offline growth of the data filesystem is checked.
@@ -10,14 +10,14 @@ def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, **kwargs
     vm_test(
         name = name,
         src = Label(":rootfs_test.py"),
-        data = [image, booter, flash, Label(":card.py"), Label(":flash_card.sh")],
+        data = [image, booter, flash, Label(":card.py"), Label(":flash_card.sh")] + disk_rules.keys(),
         guest_args = [
             "$(rootpath %s)" % image,
             "$(rootpath %s)" % booter,
-            json.encode({"data_uuid": data_uuid, "licenses": licenses}),
+            json.encode({"data_uuid": data_uuid, "licenses": licenses, "disk_rules": disk_rules.values()}),
             "$(rootpath %s)" % flash,
             "$(rootpath %s)" % Label(":flash_card.sh"),
-        ],
+        ] + ["$(rootpath %s)" % src for src in disk_rules],
         **kwargs
     )
 
@@ -43,7 +43,7 @@ def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, printing
         **kwargs
     )
 
-def rockchip_card_test(name, image, bl31, trust_checksum, boot_command, card, **kwargs):
+def rockchip_card_test(name, image, bl31, trust_checksum, boot_command, card, validators, **kwargs):
     """Checks a legacy-boot card image in the build VM.
 
     `card` is a dict with `disk_signature`, `size_mib`, `partitions`,
@@ -52,13 +52,13 @@ def rockchip_card_test(name, image, bl31, trust_checksum, boot_command, card, **
     vm_test(
         name = name,
         src = Label(":card_test.py"),
-        data = [image, bl31, trust_checksum, boot_command],
+        data = [image, bl31, trust_checksum, boot_command] + validators,
         guest_args = [
             "$(rootpath %s)" % image,
             "$(rootpath %s)" % bl31,
             "$(rootpath %s)" % trust_checksum,
             "$(rootpath %s)" % boot_command,
             json.encode(card),
-        ],
+        ] + ["$(rootpath %s)" % src for src in validators],
         **kwargs
     )
