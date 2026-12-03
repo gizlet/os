@@ -1,5 +1,5 @@
 [Unit]
-Description=R36S removable and internal disk mount points
+Description=R36 family disk mount points
 
 [Mount]
 What=tmpfs

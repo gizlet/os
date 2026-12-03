@@ -69,9 +69,11 @@ The 464 MiB MBR image has disk signature `36335030`. Sector sizes are 512 bytes.
 
 ## Additional disks
 
-The [R36S storage rules](storage/90-r36s-disks.rules) identify disks by their RK3326 controller. On both handhelds, the second card slot uses `ff380000.mmc`. Its largest FAT, exFAT or ext2/3/4 filesystem mounts at `/media/tf2`. On the Max, `ff390000.mmc` connects the internal eMMC. Its supported filesystem partitions mount read-only at `/media/emmc/p<number>`, with journal replay disabled for ext3/4. On the tested factory layout, `p3` holds EmuELEC and `p4` holds its data. The running system disk is excluded.
+The second card slot uses `ff380000.mmc` on both handhelds. Its largest FAT, exFAT or ext2/3/4 filesystem mounts at `/media/tf2`. [R36 card slot rule](storage/90-r36-disks.rules)
 
-To map these disks to other directories, create `/data/device/settings/r36s-disks.conf` with the desired entries and reboot. Each path is a direct child of `/media`. Use distinct names made of letters, digits, hyphens and underscores.
+The R36MAX2 also has internal eMMC on `ff390000.mmc`. Its supported partitions mount read-only at `/media/emmc/p<number>`, with journal replay disabled for ext3/4. On the tested factory layout, `p3` holds EmuELEC and `p4` holds its data. Both rules exclude the running system disk through the shared mount helper. [R36MAX2 eMMC rule](storage/90-r36-max2-disks.rules)
+
+To map these disks to other directories, create `/data/device/settings/r36-disks.conf` with the desired entries and reboot. The helper also accepts the earlier `r36s-disks.conf` when the new file is absent. Each path is a direct child of `/media`. Use distinct names made of letters, digits, hyphens and underscores.
 
 ```ini
 tf2=/media/games

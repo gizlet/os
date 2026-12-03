@@ -1,0 +1,1 @@
+ACTION=="add|change", SUBSYSTEM=="block", KERNELS=="ff390000.mmc", ENV{DEVTYPE}=="partition", ENV{ID_FS_USAGE}=="filesystem", ENV{ID_FS_TYPE}=="vfat|exfat|ext2|ext3|ext4", TAG+="systemd", ENV{SYSTEMD_WANTS}+="r36-disk@%k.service"

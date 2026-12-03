@@ -42,7 +42,7 @@ for pair in ff370000:mmcblk1 ff380000:mmcblk2 ff390000:mmcblk0; do
         echo ext4 > "$FIXTURE/types/$name"
     done
 done
-mount_disk() { /bin/sh "$script" "$1" "$FIXTURE/map"; }
+mount_disk() { /bin/sh "$script" "$1" "$FIXTURE/map" "$FIXTURE/legacy-map"; }
 [ -z "$(mount_disk mmcblk1p1)" ]
 [ -z "$(mount_disk mmcblk2p1)" ]
 mount_disk mmcblk2p2 > "$FIXTURE/args"
@@ -52,6 +52,8 @@ grep -qx -- '--options=nosuid,nodev,noexec,noatime' "$FIXTURE/args"
 mount_disk mmcblk0p1 > "$FIXTURE/args"
 grep -qx /media/emmc/p1 "$FIXTURE/args"
 grep -qx -- '--options=nosuid,nodev,noexec,noatime,ro,noload' "$FIXTURE/args"
+echo 'tf2=/media/previous' > "$FIXTURE/legacy-map"
+mount_disk mmcblk2p2 | grep -qx /media/previous
 echo 'tf2=/media/games' > "$FIXTURE/map"
 echo 'emmc=/media/internal' >> "$FIXTURE/map"
 mount_disk mmcblk2p2 | grep -qx /media/games

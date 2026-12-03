@@ -31,10 +31,11 @@ exports_files([
     "config/gizlet-power.conf",
     "flash.sh",
     "sdcard.cfg",
-    "storage/90-r36s-disks.rules",
+    "storage/90-r36-disks.rules",
+    "storage/90-r36-max2-disks.rules",
     "storage/media.mount",
-    "storage/r36s-disk@.service",
-    "storage/r36s-mount-disk",
+    "storage/r36-disk@.service",
+    "storage/r36-mount-disk",
 ])
 
 _EPOCH = 1704067200
@@ -207,6 +208,6 @@ sh_test(
 sh_test(
     name = "storage_test",
     srcs = ["storage/mount_test.sh"],
-    args = ["$(rootpath storage/r36s-mount-disk)"],
-    data = ["storage/r36s-mount-disk"],
+    args = ["$(rootpath storage/r36-mount-disk)"],
+    data = ["storage/r36-mount-disk"],
 )

@@ -16,6 +16,7 @@ fs_type() {
 tf2=/media/tf2
 emmc=/media/emmc
 config=$2
+if [ ! -e "$config" ] && [ -n "${3:-}" ]; then config=$3; fi
 if [ -f "$config" ]; then
     while IFS='=' read -r key value || [ -n "$key" ]; do
         case "$key" in tf2|emmc) ;; *) continue ;; esac
