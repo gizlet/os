@@ -37,10 +37,10 @@ ROOTFS_FILES = {
     "@bun//:LICENSE.md": "usr/share/licenses/bun/LICENSE.md",
     "//third_party/glibc:LGPL-2.1": "usr/share/licenses/glibc-LGPL-2.1",
     "//launcher:UNICODE-LICENSE.txt": "usr/share/licenses/gizlet-launcher/UNICODE-LICENSE.txt",
-    # Fonts built into the launcher.
-    "//launcher:fonts/DroidSansFallback-LICENSE.txt": "usr/share/licenses/gizlet-launcher/DroidSansFallback-LICENSE.txt",
-    "//launcher:fonts/Inter-OFL.txt": "usr/share/licenses/gizlet-launcher/Inter-OFL.txt",
-    "//launcher:fonts/SpaceGrotesk-OFL.txt": "usr/share/licenses/gizlet-launcher/SpaceGrotesk-OFL.txt",
+    # Fonts built into the launcher, from the rayui release it locks.
+    "@launcher_crates//:rayui/fonts/DroidSansFallback-LICENSE.txt": "usr/share/licenses/gizlet-launcher/DroidSansFallback-LICENSE.txt",
+    "@launcher_crates//:rayui/fonts/Inter-OFL.txt": "usr/share/licenses/gizlet-launcher/Inter-OFL.txt",
+    "@launcher_crates//:rayui/fonts/SpaceGrotesk-OFL.txt": "usr/share/licenses/gizlet-launcher/SpaceGrotesk-OFL.txt",
 }
 
 ROOTFS_EXECUTABLES = {

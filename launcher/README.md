@@ -1,6 +1,6 @@
 # Gizlet launcher
 
-The launcher on a Gizlet OS card: a home screen with the installed apps, settings and a button test, written in Rust with raylib. Its program also carries the `gizlet` command that installs and runs apps and installs and controls background services. Its design follows [gizlet/gizlet](https://github.com/gizlet/gizlet)'s frontend.
+The launcher on a Gizlet OS card: a home screen with the installed apps, settings and a button test, written in Rust and drawn with [rayui](https://github.com/gizlet/rayui) on raylib. Its program also carries the `gizlet` command that installs and runs apps and installs and controls background services. Its design follows [gizlet/gizlet](https://github.com/gizlet/gizlet)'s frontend.
 
 Pages are laid out in logical units: the screen is 720 units tall and at least 960 wide, so one layout fits the R36S's 640×480 panel, a 1280×720 window and a 4K monitor; wider screens get more width. [Painter](src/painter.rs)
 
@@ -303,7 +303,13 @@ GIZLET_FAKE_DEVICES=1 cargo run --release
 
 Apps installed into the launcher's data folder (`GIZLET_PREFIX` to choose another) appear in Apps; its `profiles/` holds the profiles, the first made at the first start. `GIZLET_TARGET=aarch64-unknown-linux-gnu` lets a Mac install a handheld package to see its tile.
 
-Keys: arrows, Enter or K (A), Escape or J (B), I (X), U (Y), Q/E (L/R), = (Start), - (Select). `GIZLET_WINDOW=640x480` sets the window size, `GIZLET_FAKE_DEVICES=1` simulates the battery, backlight, volume, Wi-Fi and ssh, and `GIZLET_SCRIPT` drives it from a script (see [script.rs](src/script.rs)).
+Keys: arrows, Enter or K (A), Escape or J (B), I (X), U (Y), Q/E (L/R), = (Start), - (Select). `GIZLET_WINDOW=640x480` sets the window size, `GIZLET_FAKE_DEVICES=1` simulates the battery, backlight, volume, Wi-Fi and ssh, and `GIZLET_SCRIPT` drives it from a script (see [script.rs](src/script.rs)). Set `GIZLET_FONT_DIR` to a Runtime's `share/fonts` to draw with Gizlet Sans as on the card.
+
+The first build fetches rayui from GitHub at the release tag in [Cargo.toml](Cargo.toml); the other crates come from crates.io.
+
+## Drawing and controls
+
+The Launcher's pages draw themselves with [rayui](https://github.com/gizlet/rayui)'s `Painter` rather than its declarative components. rayui provides what every page shares: drawing in logical units with the Comfort layout's zoom, text measuring, fitting, wrapping and clipping, the font atlases, vector icons and Gizlet Sans's Phosphor icons, the dark and light color schemes, interface sounds, and the physical controls, including the handheld's evdev devices. The Launcher keeps its page layouts, its kids-mode colors ([theme.rs](src/theme.rs)), and its button actions with their auto-repeat ([input.rs](src/input.rs)), which it builds from rayui's raw controls so the button test can show every button as it is.
 
 ## Building for the card
 
@@ -311,8 +317,10 @@ Keys: arrows, Enter or K (A), Escape or J (B), I (X), U (Y), Q/E (L/R), = (Start
 bazel build --config=r36 //launcher:gizlet-launcher //launcher:gizlet-cli
 ```
 
+The build VM has no network, so Bazel vendors every crate of [Cargo.lock](Cargo.lock) first: crates.io packages by their checksums, and rayui from GitHub's archive of the locked commit, whose SHA-256 is pinned in [repositories.bzl](../devops/bazel/cargo/repositories.bzl). When moving to another rayui tag, update `Cargo.toml` and `Cargo.lock`, then that commit and hash. Cargo builds with `--offline --locked`.
+
 On the card the launcher draws with OpenGL ES 3.0 through Gizlet runtime 1's raylib and Mesa: Panfrost on the R36S's GPU, llvmpipe on the CPU where there is no GPU driver. It links the runtime's `libraylib.so` (`//runtime:raylib`, built from the same vendored raylib-sys sources as its bindings), and [start.sh](start.sh), installed as its boot entry, runs it through the runtime's `gizlet-run`. It draws 60 frames a second while anything moves. Four seconds after the last input the focus stops pulsing and the screen stands still: it is drawn again only for input, a device report or the clock, about once a second, so an idle launcher leaves the CPU and GPU asleep. On the R36S this cut the idle draw from about 790 to 530 mA. [Build](build_card.sh) · [Runtime](../runtime/README.md)
 
 ## Fonts
 
-On Gizlet OS the Launcher uses the Runtime's [Gizlet Sans](../runtime/README.md#shared-fonts) for all text. Desktop builds and older Runtime generations can use the bundled Space Grotesk, Inter, and Droid Sans Fallback fonts. Their licenses are in [fonts](fonts) and installed under `/usr/share/licenses/gizlet-launcher`.
+On Gizlet OS the Launcher uses the Runtime's [Gizlet Sans](../runtime/README.md#shared-fonts) for all text, and its Phosphor icons on the home screen's buttons. Desktop builds and older Runtime generations use the Space Grotesk, Inter, and Droid Sans Fallback fonts that rayui bundles, with vector icons. Their licenses come from rayui's [fonts](https://github.com/gizlet/rayui/tree/main/fonts) directory of the locked release and are installed under `/usr/share/licenses/gizlet-launcher`.

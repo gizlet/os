@@ -11,10 +11,11 @@ mod tile;
 
 use crate::app::{App, Page};
 use crate::input::RawPad;
-use crate::painter::Painter;
 use crate::theme;
 use art::{ArtCache, Shape};
-use raylib_sys as ffi;
+use rayui::ffi;
+use rayui::paint::Painter;
+use rayui::theme::{alpha, mix};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -368,7 +369,7 @@ impl Ui {
     /// the caller keeps drawing every frame until it settles.
     pub fn draw(&mut self, p: &mut Painter, app: &App, pad: &RawPad, dt: f32) -> bool {
         let before = (self.shelf_x, self.grid_scroll.1, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits());
-        p.pal = if app.kids { theme::kids_palette(app.settings.theme) } else { theme::palette(app.settings.theme) };
+        p.theme.colors = theme::colors(app.settings.theme, app.kids);
         let paths: Vec<_> = app.apps.iter()
             .chain(app.installed_services().iter().map(|service| &service.package))
             .filter_map(|package| package.manifest.icon.as_ref().map(|icon| package.dir.join(icon)))
@@ -409,8 +410,8 @@ impl Ui {
 
         let fade = 1.0 - ease_out(self.page_since / 0.2);
         if fade > 0.0 {
-            let c = theme::mix(p.pal.bg_top, p.pal.bg_bottom, 0.5);
-            p.rect(0.0, 0.0, p.w, p.h, 0.0, theme::alpha(c, fade));
+            let c = mix(p.theme.colors.background_top, p.theme.colors.background_bottom, 0.5);
+            p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(c, fade));
         }
 
         overlays::toasts(p, app);

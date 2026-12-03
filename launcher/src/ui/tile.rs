@@ -1,9 +1,8 @@
 //! One icon contour for artwork, placeholders, shadows, and focus rings.
 
-use super::home::focus_color;
-use crate::painter::Painter;
-use crate::theme::{alpha, rgb};
-use raylib_sys::{self as ffi, Color, Rectangle, Vector2};
+use rayui::ffi::{self, Color, Rectangle, Vector2};
+use rayui::paint::Painter;
+use rayui::theme::{alpha, rgb};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -193,12 +192,12 @@ impl TileMask {
     }
 
     pub fn background(self, p: &Painter, shape: &Tile, color: Color) {
-        self.draw(p, shape, 0, Color { a: 255, ..p.pal.shadow });
+        self.draw(p, shape, 0, Color { a: 255, ..p.theme.colors.shadow });
         self.draw(p, shape, 1, color);
     }
 
     pub fn border(self, p: &Painter, shape: &Tile) {
-        self.draw(p, shape, 2, alpha(p.pal.line, 0.5));
+        self.draw(p, shape, 2, alpha(p.theme.colors.outline, 0.5));
     }
 
     pub fn shade(self, p: &Painter, shape: &Tile, color: Color) {
@@ -243,13 +242,13 @@ impl Tile {
         let shadow = Tile { y: self.y + 3.5, ..*self };
         for step in 1..=4 {
             let offset = step as f32 * 2.0;
-            shadow.fill(p, offset, alpha(p.pal.shadow, 0.2 * (1.0 - offset / 10.0)));
+            shadow.fill(p, offset, alpha(p.theme.colors.shadow, 0.2 * (1.0 - offset / 10.0)));
         }
         self.fill(p, 0.0, color);
     }
 
     pub fn border(&self, p: &Painter) {
-        self.stroke(p, -2.0, 0.0, alpha(p.pal.line, 0.5));
+        self.stroke(p, -2.0, 0.0, alpha(p.theme.colors.outline, 0.5));
     }
 
     /// Covers the tile, within its contour, with `color`.
@@ -259,7 +258,7 @@ impl Tile {
 
     pub fn focus(&self, p: &Painter, pop: f32) {
         let gap = 2.5 + pop * 2.0;
-        let color = focus_color(p);
+        let color = p.focus_color();
         self.stroke(p, gap + 3.0, gap + 9.0, alpha(color, 0.18));
         self.stroke(p, gap, gap + 5.0, color);
     }

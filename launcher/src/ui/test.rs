@@ -1,15 +1,14 @@
 //! Button test: a handheld drawn from primitives whose parts light up with the raw controls.
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
-use super::home::focus_color;
 use crate::app::{App, TEST_EXIT_SECONDS};
-use crate::fonts::Weight;
 use crate::i18n::T;
-use crate::icons;
 use crate::input::{Button, RawPad};
-use crate::painter::Painter;
-use crate::theme::{alpha, mix, rgb};
-use raylib_sys::Color;
+use rayui::ffi::Color;
+use rayui::icons;
+use rayui::paint::Painter;
+use rayui::platform::fonts::Weight;
+use rayui::theme::{alpha, mix, rgb};
 
 const BODY_W: f32 = 880.0;
 const BODY_H: f32 = 360.0;
@@ -44,38 +43,38 @@ struct Look {
 
 impl Look {
     fn new(p: &Painter) -> Look {
-        let pal = p.pal;
+        let pal = p.colors();
         let black = rgb(0x000000);
         if pal.dark {
-            let shell = mix(pal.surface, pal.surface_hi, 0.45);
-            let key = mix(pal.surface_hi, pal.text, 0.07);
+            let shell = mix(pal.surface, pal.surface_variant, 0.45);
+            let key = mix(pal.surface_variant, pal.on_surface, 0.07);
             Look {
                 shell,
                 lip: mix(shell, black, 0.45),
                 edge: alpha(rgb(0xffffff), 0.07),
-                well: mix(shell, pal.bg_bottom, 0.4),
+                well: mix(shell, pal.background_bottom, 0.4),
                 deep: mix(shell, black, 0.45),
                 key,
-                key_back: mix(key, pal.bg_bottom, 0.3),
-                label: mix(pal.dim, pal.text, 0.3),
+                key_back: mix(key, pal.background_bottom, 0.3),
+                label: mix(pal.on_surface_variant, pal.on_surface, 0.3),
                 drop: alpha(black, 0.4),
-                on: focus_color(p),
-                ink: pal.on_accent,
+                on: p.focus_color(),
+                ink: pal.on_primary,
             }
         } else {
-            let key = mix(pal.line, pal.text, 0.62);
+            let key = mix(pal.outline, pal.on_surface, 0.62);
             Look {
                 shell: pal.surface,
-                lip: mix(pal.line, pal.dim, 0.12),
-                edge: pal.line,
-                well: mix(pal.surface_hi, pal.line, 0.45),
-                deep: mix(pal.line, pal.dim, 0.2),
+                lip: mix(pal.outline, pal.on_surface_variant, 0.12),
+                edge: pal.outline,
+                well: mix(pal.surface_variant, pal.outline, 0.45),
+                deep: mix(pal.outline, pal.on_surface_variant, 0.2),
                 key,
-                key_back: mix(key, pal.line, 0.35),
+                key_back: mix(key, pal.outline, 0.35),
                 label: alpha(pal.surface, 0.95),
                 drop: alpha(pal.shadow, 0.6),
-                on: focus_color(p),
-                ink: pal.on_accent,
+                on: p.focus_color(),
+                ink: pal.on_primary,
             }
         }
     }
@@ -98,7 +97,7 @@ impl Look {
 }
 
 pub fn draw(p: &mut Painter, app: &App, pad: &RawPad) {
-    let pal = p.pal;
+    let pal = p.colors();
     chrome::page_title(p, app.t(T::TestTitle));
     chrome::status(p, app);
     let look = Look::new(p);
@@ -139,8 +138,8 @@ pub fn draw(p: &mut Painter, app: &App, pad: &RawPad) {
         let vw = p.measure(&values, size, Weight::Regular);
         let tx = x - (lw + 12.0 + vw) / 2.0;
         let ty = by + bh + 30.0;
-        p.text_mid(label, tx, ty, size, Weight::Regular, pal.dim);
-        p.text_mid(&values, tx + lw + 12.0, ty, size, Weight::Regular, pal.text);
+        p.text_mid(label, tx, ty, size, Weight::Regular, pal.on_surface_variant);
+        p.text_mid(&values, tx + lw + 12.0, ty, size, Weight::Regular, pal.on_surface);
     }
 
     // The hint on the left of the bottom bar, progress toward leaving on the right.
@@ -152,15 +151,15 @@ pub fn draw(p: &mut Painter, app: &App, pad: &RawPad) {
     let label = T::TestExit.fmt(app.lang(), &[back]);
     let lw = p.measure(&label, 23.0, Weight::Regular);
     let ex = p.w - MARGIN - lw;
-    p.text_mid(&label, ex, ey, 23.0, Weight::Regular, pal.text);
+    p.text_mid(&label, ex, ey, 23.0, Weight::Regular, pal.on_surface);
     let gx = ex - 26.0;
-    p.ring(gx, ey, 15.0, 18.0, 0.0, 360.0, alpha(pal.line, 0.8));
+    p.ring(gx, ey, 15.0, 18.0, 0.0, 360.0, alpha(pal.outline, 0.8));
     if progress > 0.0 {
-        p.ring(gx, ey, 14.0, 19.0, -90.0, -90.0 + 360.0 * progress, pal.accent);
+        p.ring(gx, ey, 14.0, 19.0, -90.0, -90.0 + 360.0 * progress, pal.primary);
     }
-    p.text_center(back, gx, ey + 1.0, 19.0, Weight::Bold, pal.text);
+    p.text_center(back, gx, ey + 1.0, 19.0, Weight::Bold, pal.on_surface);
     let hint = p.fit(app.t(T::TestHint), gx - 18.0 - 32.0 - MARGIN, 21.0, Weight::Regular);
-    p.text_mid(&hint, MARGIN, ey, 21.0, Weight::Regular, pal.dim);
+    p.text_mid(&hint, MARGIN, ey, 21.0, Weight::Regular, pal.on_surface_variant);
 }
 
 /// The bumpers along the top edge, with the triggers behind them filling as they are pulled.
@@ -175,9 +174,9 @@ fn shoulders(p: &mut Painter, look: &Look, pad: &RawPad, bx: f32, by: f32, bw: f
         p.rect(tx, ty, tw, th, r, look.key_back);
         if pull > 0.0 {
             let fill = tw * pull;
-            p.clip(if left { tx } else { tx + tw - fill }, ty, fill, th);
+            p.push_clip(rayui::geom::Rect::new(if left { tx } else { tx + tw - fill }, ty, fill, th));
             p.rect(tx, ty, tw, th, r, look.on);
-            p.unclip();
+            p.pop_clip();
         }
         p.text_center(trigger_name, tx + tw / 2.0, ty + 15.0, 18.0, Weight::Bold, look.ink(pull > 0.5));
 
@@ -204,10 +203,10 @@ fn volume_keys(p: &mut Painter, look: &Look, pad: &RawPad, cx: f32, by: f32) {
 
 /// The screen, showing the controller's name.
 fn screen(p: &mut Painter, app: &App, pad: &RawPad, x: f32, y: f32) {
-    let pal = p.pal;
+    let pal = p.colors();
     let (w, h) = (SCREEN_W, SCREEN_H);
     p.rect(x - BEZEL, y - BEZEL, w + BEZEL * 2.0, h + BEZEL * 2.0, 22.0, rgb(0x15181e));
-    p.rect(x, y, w, h, 10.0, mix(rgb(0x10151c), pal.accent, 0.07));
+    p.rect(x, y, w, h, 10.0, mix(rgb(0x10151c), pal.primary, 0.07));
     // A faint reflection across the glass.
     p.triangle((x + 4.0, y + 4.0), (x + w * 0.62, y + 4.0), (x + 4.0, y + h * 0.78), alpha(rgb(0xffffff), 0.035));
 
@@ -216,7 +215,7 @@ fn screen(p: &mut Painter, app: &App, pad: &RawPad, x: f32, y: f32) {
     let lines = &lines[..lines.len().min(3)];
     let (logo, gap, line_h) = (46.0, 20.0, 26.0);
     let top = y + (h - logo - gap - line_h * lines.len() as f32) / 2.0;
-    icons::logo(p, x + w / 2.0, top + logo / 2.0, logo, pal.accent, pal.on_accent);
+    icons::logo(p, x + w / 2.0, top + logo / 2.0, logo, pal.primary, pal.on_primary);
     for (i, line) in lines.iter().enumerate() {
         let ly = top + logo + gap + line_h * (i as f32 + 0.5);
         p.text_center(line, x + w / 2.0, ly, 19.0, Weight::Regular, rgb(0xe6eaf0));

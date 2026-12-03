@@ -1,9 +1,10 @@
 #!/bin/sh
 # build.sh BINARY OUT FEATURES: cargo_binary's build in the build VM (see
-# defs.bzl). Inputs under /in: crate/ (the crate), vendor/ (its crates),
-# rust/ (the toolchain) and, for programs that draw, raylib/libraylib.so,
-# Gizlet runtime 1's raylib for DRM with OpenGL ES 3.0, which the program then
-# links. FEATURES is a comma-separated list, possibly empty.
+# defs.bzl). Inputs under /in: crate/ (the crate), vendor/ (its crates) with
+# cargo-sources.toml (which points its git dependencies at vendor/), rust/
+# (the toolchain) and, for programs that draw, raylib/libraylib.so, Gizlet
+# runtime 1's raylib for DRM with OpenGL ES 3.0, which the program then links.
+# FEATURES is a comma-separated list, possibly empty.
 set -eu
 binary=$1
 out=$2
@@ -38,7 +39,9 @@ directory = "/in/vendor"
 
 [net]
 offline = true
+
 EOF
+[ ! -f /in/cargo-sources.toml ] || cat /in/cargo-sources.toml >> /tmp/src/.cargo/config.toml
 cd /tmp/src
 export RUSTFLAGS="--remap-path-prefix=/tmp/src=. --remap-path-prefix=/in/vendor=vendor --remap-path-prefix=$CARGO_HOME=cargo"
 cargo build --offline --locked --release --bin "$binary" ${features:+--features "$features"}

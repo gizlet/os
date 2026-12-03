@@ -1,7 +1,7 @@
 //! Store art is prepared by a worker. The drawing thread uploads at most one image per frame.
 
 use super::{prepare_frame, prepare_icon};
-use raylib_sys as ffi;
+use rayui::ffi;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};

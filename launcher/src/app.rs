@@ -3,11 +3,10 @@
 use crate::apps::{self, Library};
 use crate::clock;
 use crate::i18n::{human_size, T};
-use crate::input::{Action, Input, TextEvent};
-use crate::printers::{self, PrintersUi};
+use crate::input::{Action, Input, TextInput};
 use crate::keyboard::{self, Keyboard};
+use crate::printers::{self, PrintersUi};
 use crate::settings::{Language, Layout, Power, Settings, Theme};
-use crate::sound::Sfx;
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork, AUTO_TIME_ZONE};
 use crate::zones::{Zone, ZONES};
@@ -18,6 +17,7 @@ use gizlet_launcher::print;
 use gizlet_launcher::profiles::{self, Profile, Profiles};
 use gizlet_launcher::services::{self, Service};
 use gizlet_launcher::sites;
+use rayui::platform::sound::Sfx;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -1078,7 +1078,7 @@ impl App {
         let closed = after.depth < before.depth
             || (after.dialog.is_none() && before.dialog.is_some())
             || (after.keyboard.is_none() && before.keyboard.is_some());
-        let chose = input.pressed(Action::A) || input.pressed(Action::Start) || input.text.contains(&TextEvent::Submit);
+        let chose = input.pressed(Action::A) || input.pressed(Action::Start) || input.text.contains(&TextInput::Submit);
         let sfx = if opened || (closed && chose) {
             Sfx::Confirm
         } else if closed || input.pressed(Action::B) {
@@ -3052,10 +3052,10 @@ impl App {
         let mut cancel = false;
         for e in &input.text {
             match e {
-                TextEvent::Char(c) => kb.type_char(*c),
-                TextEvent::Backspace => kb.backspace(),
-                TextEvent::Submit => submit = Some(kb.text.clone()),
-                TextEvent::Cancel => cancel = true,
+                TextInput::Char(c) => kb.type_char(*c),
+                TextInput::Backspace => kb.backspace(),
+                TextInput::Submit => submit = Some(kb.text.clone()),
+                TextInput::Cancel => cancel = true,
             }
         }
         for &a in &input.pressed {
@@ -4026,7 +4026,7 @@ mod tests {
         let mut app = App::with_prefix(prefix.clone(), None);
         let purpose = keyboard::Purpose::StoreLink(keyboard::StoreLink::Github);
         app.keyboard = Some(Keyboard::text(app.t(T::StoreLinkGithubPrompt).into(), purpose, "overeaten"));
-        app.keyboard_input(&Input { text: vec![TextEvent::Submit], ..Input::default() });
+        app.keyboard_input(&Input { text: vec![TextInput::Submit], ..Input::default() });
         assert!(app.keyboard.is_some(), "the keyboard stays open to add the owner");
         assert_eq!(app.store.resolving, None, "nothing is looked up");
         assert_eq!(app.toasts.last().map(|toast| toast.text.as_str()), Some(app.t(T::StoreLinkGithubPrompt)));
@@ -4484,7 +4484,7 @@ mod tests {
     /// Types `text` into the open keyboard and submits it.
     fn submit(app: &mut App, text: &str) {
         app.keyboard.as_mut().expect("a keyboard is open").text = text.into();
-        app.update(&Input { text: vec![TextEvent::Submit], ..Input::default() }, 0.01);
+        app.update(&Input { text: vec![TextInput::Submit], ..Input::default() }, 0.01);
     }
 
     fn install_app(prefix: &std::path::Path, id: &str) {
