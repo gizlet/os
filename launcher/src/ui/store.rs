@@ -254,17 +254,21 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     ui.store_y.1 = if switched { target } else { approach(ui.store_y.1, target, 18.0, dt) };
     let scroll = ui.store_y.1;
     let shown = (tabs_y + TAB_H, p.h - BOTTOM_H);
-    p.push_clip(rayui::geom::Rect::new(0.0, shown.0, p.w, shown.1 - shown.0));
-    if slots == 0 {
-        empty_tab(p, app, row.kind, top, bottom);
-    } else if featured {
+    if slots > 0 && featured {
+        // The gallery clips its cards to their frame; its focus ring and
+        // dots reach below the area the grids scroll in.
         gallery(ui, p, app, (top, bottom), pop, switched, dt);
     } else {
-        let visible = layout.visible_slots(slots, top - scroll, shown);
-        grid(ui, p, app, top - scroll, pop, shown, visible.clone());
-        prefetch_icons(ui, app, visible, layout.columns);
+        p.push_clip(rayui::geom::Rect::new(0.0, shown.0, p.w, shown.1 - shown.0));
+        if slots == 0 {
+            empty_tab(p, app, row.kind, top, bottom);
+        } else {
+            let visible = layout.visible_slots(slots, top - scroll, shown);
+            grid(ui, p, app, top - scroll, pop, shown, visible.clone());
+            prefetch_icons(ui, app, visible, layout.columns);
+        }
+        p.pop_clip();
     }
-    p.pop_clip();
     tabs(p, app, tabs_y, layout.layout);
     scroll_bar(p, top, bottom, scroll, max_scroll);
     if slots > 0 {
