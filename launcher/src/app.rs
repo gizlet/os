@@ -852,7 +852,9 @@ impl App {
         let library = Library::new(prefix.clone());
         let settings_path = crate::settings::settings_path(library.profile());
         let settings = Settings::load(&settings_path);
-        let store = Storefront::new(&library, prefix.clone());
+        let mut store = Storefront::new(&library, prefix.clone());
+        // At start: whether the session is still good, and ending those a sign-out left offline.
+        store.check_account(0.0);
         let site_mirrors = sites::MirrorTable::cached(&prefix);
         let apps_stamp = library.stamp();
         let apps = library.scan();
@@ -3969,7 +3971,7 @@ mod tests {
         assert!(app.settings_items(Category::Store).contains(&sign_in));
 
         // Approved.
-        let mae = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into() };
+        let mae = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), expires_at: None };
         let account = mae.clone();
         app.store.sign_in_with(move |_, show, _| {
             show(code);

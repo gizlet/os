@@ -40,6 +40,10 @@ pub struct Account {
     pub name: String,
     #[serde(default)]
     pub email: String,
+    /// When the session ends unless the site extends it (Unix seconds), as
+    /// the site last said; the site extends a session that is used.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
 }
 
 impl Account {
@@ -92,7 +96,40 @@ pub(super) fn origin_of(url: &str) -> &str {
 enum Answer {
     Pending,
     SlowDown,
-    Session(String),
+    /// The session, and how many seconds it lasts.
+    Session(String, Option<u64>),
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// Unix seconds of an ISO 8601 time in UTC, as the site writes them: `2026-12-10T08:00:00.000Z`.
+fn unix_time(iso: &str) -> Option<u64> {
+    let b = iso.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || !iso.ends_with('Z') {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| iso.get(range)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
+/// A file only for this process and moment, beside the session: `session.<pid>-<nanos>.<what>`.
+fn session_aside(dir: &Path, what: &str) -> PathBuf {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    dir.join(format!("session.{}-{nanos}.{what}", std::process::id()))
 }
 
 impl Store {
@@ -132,12 +169,23 @@ impl Store {
         Ok(id)
     }
 
-    /// The account the device is signed in to, if it is.
+    /// Held while the session and the account change, so a sign-in, a
+    /// sign-out and a check of the session never mix theirs.
+    fn account_lock(&self) -> Result<fs::File, Error> {
+        fs::create_dir_all(&self.dir).map_err(other)?;
+        let lock = fs::File::options().create(true).truncate(false).write(true).open(self.dir.join(".account.lock")).map_err(other)?;
+        lock.lock().map_err(other)?;
+        Ok(lock)
+    }
+
+    /// The account the device is signed in to, if it is and its session has
+    /// not run out.
     pub fn account(&self) -> Option<Account> {
         if !self.session_path().is_file() {
             return None;
         }
-        serde_json::from_slice(&fs::read(self.account_path()).ok()?).ok()
+        let account: Account = serde_json::from_slice(&fs::read(self.account_path()).ok()?).ok()?;
+        account.expires_at.is_none_or(|t| t > unix_now()).then_some(account)
     }
 
     /// curl's argument that sends the session: the file it reads the header from.
@@ -208,21 +256,58 @@ impl Store {
                 // A dropped connection is asked again until the code expires.
                 Ok(Answer::Pending) | Err(Error::Offline) => {}
                 Ok(Answer::SlowDown) => interval += 5,
-                Ok(Answer::Session(session)) => break session,
+                Ok(Answer::Session(session, lasts)) => break (session, lasts),
                 Err(error) => return Err(error),
             }
         };
-        self.keep_session(&session)?;
-        match self.whoami(&origin) {
-            Ok(account) => {
-                crate::write_atomic(&self.account_path(), &serde_json::to_vec_pretty(&account).unwrap_or_default()).map_err(other)?;
-                Ok(account)
+        // This sign-in's own session until it is the device's: another sign-in meanwhile keeps its own.
+        let pending = session_aside(&self.dir, "pending");
+        write_private(&pending, header(&session.0)?.as_bytes()).map_err(other)?;
+        let account = match self.whoami(&origin, &pending) {
+            Ok(Some(account)) => account,
+            Ok(None) => {
+                let _ = fs::remove_file(&pending);
+                return Err(Error::Other("gizlet.io did not accept the new session".into()));
             }
             Err(error) => {
-                self.forget();
-                Err(error)
+                self.set_aside(&pending);
+                return Err(error);
+            }
+        };
+        let account = Account { expires_at: account.expires_at.or(session.1.map(|s| unix_now() + s)), ..account };
+        let _lock = self.account_lock()?;
+        if cancelled() {
+            self.set_aside(&pending);
+            return Err(Error::Cancelled);
+        }
+        fs::rename(&pending, self.session_path()).map_err(other)?;
+        crate::write_atomic(&self.account_path(), &serde_json::to_vec_pretty(&account).unwrap_or_default()).map_err(other)?;
+        Ok(account)
+    }
+
+    /// Asks the site whether the session is still good: one it no longer
+    /// knows is forgotten, and a good one brings the account's name and when
+    /// it ends up to date. Then ends the sessions set aside to end. Offline,
+    /// nothing changes. Whether the device is signed in after.
+    pub fn check_account(&self) -> bool {
+        let session = self.session_path();
+        if let Ok(used) = fs::read(&session) {
+            let answer = self.whoami(&self.official(), &session);
+            if let Ok(_lock) = self.account_lock() {
+                // Only for the session asked about: a sign-in or sign-out meanwhile stands.
+                if fs::read(&session).is_ok_and(|now| now == used) {
+                    match answer {
+                        Ok(Some(account)) => {
+                            let _ = crate::write_atomic(&self.account_path(), &serde_json::to_vec_pretty(&account).unwrap_or_default());
+                        }
+                        Ok(None) | Err(Error::Api { status: 401, .. }) => self.forget(),
+                        Err(_) => {}
+                    }
+                }
             }
         }
+        self.end_detached_sessions();
+        self.account().is_some()
     }
 
     /// Asks once whether `code` was approved, naming the device, whose
@@ -231,6 +316,8 @@ impl Store {
         #[derive(Deserialize)]
         struct Granted {
             access_token: String,
+            #[serde(default)]
+            expires_in: Option<u64>,
         }
         #[derive(Deserialize)]
         struct Refused {
@@ -248,7 +335,7 @@ impl Store {
         let (status, body) = exchange(&url, c, Some(&body), JSON_LIMIT)?;
         if (200..300).contains(&status) {
             let granted: Granted = serde_json::from_slice(&body).map_err(other)?;
-            return Ok(Answer::Session(granted.access_token));
+            return Ok(Answer::Session(granted.access_token, granted.expires_in));
         }
         match serde_json::from_slice::<Refused>(&body) {
             Ok(refused) if refused.error == "authorization_pending" => Ok(Answer::Pending),
@@ -259,18 +346,24 @@ impl Store {
     }
 
     /// Keeps the session where curl reads it: a header, readable only by its owner.
+    #[cfg(test)]
     fn keep_session(&self, session: &str) -> Result<(), Error> {
-        if session.is_empty() || !session.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(Error::Other("gizlet.io sent an invalid session".into()));
-        }
-        write_private(&self.session_path(), format!("authorization: Bearer {session}\n").as_bytes()).map_err(other)
+        write_private(&self.session_path(), header(session)?.as_bytes()).map_err(other)
     }
 
-    /// The account the kept session belongs to.
-    fn whoami(&self, origin: &str) -> Result<Account, Error> {
+    /// The account the session in `header_file` belongs to, and when it
+    /// ends; None when the site does not know the session.
+    fn whoami(&self, origin: &str, header_file: &Path) -> Result<Option<Account>, Error> {
         #[derive(Deserialize)]
-        struct Me {
+        struct Found {
+            session: Session,
             user: User,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Session {
+            #[serde(default)]
+            expires_at: Option<String>,
         }
         #[derive(Deserialize)]
         struct User {
@@ -279,11 +372,16 @@ impl Store {
             #[serde(default)]
             email: String,
         }
-        let url = format!("{origin}/api/v1/me");
+        let url = format!("{origin}/api/v1/auth/get-session");
         let mut c = Self::official_curl(&url);
-        c.arg("-H").arg(self.session_header());
-        let me: Me = serde_json::from_slice(&request(&url, c, None, JSON_LIMIT)?).map_err(other)?;
-        Ok(Account { origin: origin.into(), name: me.user.name, email: me.user.email })
+        c.arg("-H").arg(format!("@{}", header_file.display()));
+        let found: Option<Found> = serde_json::from_slice(&request(&url, c, None, JSON_LIMIT)?).map_err(other)?;
+        Ok(found.map(|f| Account { origin: origin.into(), name: f.user.name, email: f.user.email, expires_at: f.session.expires_at.as_deref().and_then(unix_time) }))
+    }
+
+    /// Keeps a session aside to end it on the site (`session.*.ending`).
+    fn set_aside(&self, session: &Path) {
+        let _ = fs::rename(session, session_aside(&self.dir, "ending"));
     }
 
     /// Signs the device out: it forgets the session at once, and the official
@@ -297,22 +395,27 @@ impl Store {
     /// end it on the site: downloads and the account no longer use it, and a
     /// new sign-in meanwhile keeps its own.
     pub fn detach_session(&self) {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let _ = fs::rename(self.session_path(), self.dir.join(format!("session.{}-{nanos}.ending", std::process::id())));
+        let _lock = self.account_lock();
+        self.set_aside(&self.session_path());
         let _ = fs::remove_file(self.account_path());
     }
 
     /// Asks the official site to end every session set aside, including ones
     /// a launcher that quit meanwhile left; each is deleted once the site
-    /// answered, or after a day, when it has expired anyway.
+    /// answered, or after a week, when it has expired anyway. A sign-in that
+    /// stopped before it finished leaves a `.pending` one: after an hour it
+    /// is ended too.
     pub fn end_detached_sessions(&self) {
-        let origin = self.official();
+        let mut origin = None;
         for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !(name.starts_with("session.") && name.ends_with(".ending")) {
+            let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+            let stale_pending = name.ends_with(".pending") && age > Duration::from_secs(3600);
+            if !(name.starts_with("session.") && (name.ends_with(".ending") || stale_pending)) {
                 continue;
             }
             let path = entry.path();
+            let origin = origin.get_or_insert_with(|| self.official());
             let url = format!("{origin}/api/v1/auth/sign-out");
             let mut c = Self::official_curl(&url);
             c.args(["-H", "content-type: application/json", "-H", &format!("origin: {origin}"), "--data-binary", "@-"]);
@@ -324,8 +427,7 @@ impl Store {
                     false
                 }
             };
-            let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(86_400));
-            if ended || old {
+            if ended || age > Duration::from_secs(8 * 86_400) {
                 let _ = fs::remove_file(&path);
             }
         }
@@ -335,6 +437,14 @@ impl Store {
         let _ = fs::remove_file(self.session_path());
         let _ = fs::remove_file(self.account_path());
     }
+}
+
+/// The header curl sends a session in, from a file.
+fn header(session: &str) -> Result<String, Error> {
+    if session.is_empty() || !session.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::Other("gizlet.io sent an invalid session".into()));
+    }
+    Ok(format!("authorization: Bearer {session}\n"))
 }
 
 /// Writes a file only its owner can read, replacing it whole.
@@ -393,7 +503,7 @@ mod tests {
     fn signing_out_forgets_the_session_at_once_and_spares_a_newer_one() {
         let dir = crate::apps::tests::temp("store-detach");
         let store = Store::with_api(&Library::new(dir.clone()), "https://gizlet.io/api");
-        let account = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into() };
+        let account = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), expires_at: None };
         store.keep_session("old.session").unwrap();
         crate::write_atomic(&store.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
         store.detach_session();
@@ -405,6 +515,32 @@ mod tests {
         // A sign-in while the old session ends keeps its own.
         store.keep_session("new.session").unwrap();
         assert_eq!(fs::read_to_string(store.session_path()).unwrap(), "authorization: Bearer new.session\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_the_sites_times() {
+        assert_eq!(unix_time("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(unix_time("2026-12-10T08:00:00.000Z"), Some(1_796_889_600));
+        assert_eq!(unix_time("2024-02-29T23:59:59Z"), Some(1_709_251_199));
+        assert_eq!(unix_time("2026-12-10 08:00:00"), None);
+        assert_eq!(unix_time("2026-13-10T08:00:00.000Z"), None);
+    }
+
+    #[test]
+    fn a_session_past_its_end_is_not_used() {
+        let dir = crate::apps::tests::temp("store-expired");
+        let store = Store::with_api(&Library::new(dir.clone()), "https://gizlet.io/api");
+        store.keep_session("old.session").unwrap();
+        let mut account = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), expires_at: Some(unix_now() - 1) };
+        crate::write_atomic(&store.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
+        assert_eq!(store.account(), None);
+        let mut c = Command::new("curl");
+        store.identify(&mut c, "https://gizlet.io/assets/a.gzl", "https://gizlet.io");
+        assert!(!c.get_args().any(|a| a.to_string_lossy().starts_with('@')), "no session on downloads");
+        account.expires_at = Some(unix_now() + 3600);
+        crate::write_atomic(&store.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
+        assert_eq!(store.account(), Some(account));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -441,7 +577,7 @@ mod tests {
         assert!(args("https://mirror.example/assets/a.gzl").is_empty());
 
         store.keep_session("abc.def").unwrap();
-        let account = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into() };
+        let account = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), expires_at: None };
         crate::write_atomic(&store.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
         assert_eq!(store.account(), Some(account));
         let session = format!("@{}", store.session_path().display());

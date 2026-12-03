@@ -339,7 +339,7 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ["login"] => {
-            if let Some(account) = store.account() {
+            if let Some(account) = store.check_account().then(|| store.account()).flatten() {
                 println!("signed in to {} as {}; `gizlet store logout` first to change", account.origin, account.label());
                 return Ok(());
             }

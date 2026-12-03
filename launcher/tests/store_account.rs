@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct TestDir(PathBuf);
@@ -31,6 +32,8 @@ struct Seen {
 }
 
 const PACKAGE: &[u8] = b"not really a package";
+/// The site forgot the first session (it expired, say): it gives out a second one.
+static FORGOTTEN: AtomicBool = AtomicBool::new(false);
 
 /// Answers as gizlet.io would; approves the sign-in on the second time it is asked.
 fn answer(seen: &[Seen], request: &Seen, port: u16) -> (u16, Vec<u8>) {
@@ -46,12 +49,17 @@ fn answer(seen: &[Seen], request: &Seen, port: u16) -> (u16, Vec<u8>) {
             if seen.iter().filter(|s| s.path == "/api/v1/auth/device/token").count() < 2 {
                 json(400, serde_json::json!({ "error": "authorization_pending", "error_description": "waiting" }))
             } else {
-                json(200, serde_json::json!({ "access_token": "session-1", "token_type": "Bearer", "expires_in": 86400 }))
+                let session = if FORGOTTEN.load(Ordering::SeqCst) { "session-2" } else { "session-1" };
+                json(200, serde_json::json!({ "access_token": session, "token_type": "Bearer", "expires_in": 86400 }))
             }
         }
-        ("GET", "/api/v1/me") if request.headers.get("authorization").map(String::as_str) == Some("Bearer session-1") => {
-            json(200, serde_json::json!({ "user": { "name": "Mae", "email": "mae@example.com" } }))
-        }
+        ("GET", "/api/v1/auth/get-session") => match request.headers.get("authorization").map(String::as_str) {
+            Some("Bearer session-1") if !FORGOTTEN.load(Ordering::SeqCst) => {
+                json(200, serde_json::json!({ "session": { "expiresAt": "2099-01-02T03:04:05.000Z" }, "user": { "name": "Mae", "email": "mae@example.com" } }))
+            }
+            Some("Bearer session-2") => json(200, serde_json::json!({ "session": { "expiresAt": "2099-01-02T03:04:05.000Z" }, "user": { "name": "Mae", "email": "mae@example.com" } })),
+            _ => (200, b"null".to_vec()),
+        },
         ("POST", "/api/v1/auth/sign-out") => json(200, serde_json::json!({ "success": true })),
         ("GET", "/api/v1/resolve") => {
             let repo = request.path.split("url=").nth(1).unwrap().replace("%2F", "/");
@@ -194,6 +202,7 @@ fn signing_in_names_the_device_and_its_downloads() {
     }
     let account: serde_json::Value = serde_json::from_slice(&fs::read(store.join("account.json")).unwrap()).unwrap();
     assert_eq!(account["origin"], "https://gizlet.io");
+    assert_eq!(account["expires_at"], 4_071_006_245u64, "when the site said the session ends");
     let again = cli(&dir.0, &["store", "login"], &[]);
     assert!(String::from_utf8_lossy(&again.stdout).contains("signed in to https://gizlet.io as Mae"), "{again:?}");
     assert_eq!(requests("/api/v1/auth/device/code").len(), 1);
@@ -208,7 +217,7 @@ fn signing_in_names_the_device_and_its_downloads() {
     let carries = |seen: &Seen| (seen.headers.get("x-gizlet-device").cloned(), seen.headers.get("authorization").cloned());
     let both = (Some(id.clone()), Some("Bearer session-1".to_string()));
     let on_site = requests("/assets/github.com/fixture/b/");
-    assert_eq!(on_site.iter().map(carries).collect::<Vec<_>>(), [both.clone()]);
+    assert_eq!(on_site.iter().map(carries).collect::<Vec<_>>(), std::slice::from_ref(&both));
     let elsewhere = requests("/elsewhere/assets/github.com/fixture/c/");
     assert_eq!(elsewhere.iter().map(carries).collect::<Vec<_>>(), [(None, None)]);
     // Sent on by the official site: asked again without them, and fetched where it was sent.
@@ -232,4 +241,15 @@ fn signing_in_names_the_device_and_its_downloads() {
     let last = requests("/assets/github.com/fixture/b/").pop().unwrap();
     assert_eq!(last.headers.get("x-gizlet-device"), Some(&id));
     assert_eq!(last.headers.get("authorization"), None);
+
+    // Signed in again; then the site forgets the session: the device finds out and signs in afresh.
+    let login = cli(&dir.0, &["store", "login"], &[]);
+    assert!(String::from_utf8_lossy(&login.stdout).contains("signed in as Mae"), "{login:?}");
+    FORGOTTEN.store(true, Ordering::SeqCst);
+    let again = cli(&dir.0, &["store", "login"], &[]);
+    let out = String::from_utf8_lossy(&again.stdout);
+    assert!(out.contains("enter the code ABCD2345") && out.contains("signed in as Mae"), "{again:?}");
+    assert_eq!(requests("/api/v1/auth/device/code").len(), 3);
+    assert_eq!(fs::read_to_string(&session).unwrap(), "authorization: Bearer session-2\n");
+    assert!(fs::read_dir(&store).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".pending")));
 }

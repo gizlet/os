@@ -283,6 +283,8 @@ enum Done {
     /// A link looked up: which lookup, and the repository it leads to.
     Resolved(u64, Result<String, Error>),
     Art(String, Result<PathBuf, Error>),
+    /// The site was asked whether the session is still good.
+    AccountChecked,
     /// The code a sign-in shows, by which sign-in.
     SignInCode(u64, DeviceCode),
     /// A sign-in that ended, approved or not.
@@ -348,6 +350,8 @@ pub struct Storefront {
     pub account: Option<Account>,
     pub signing_in: Option<SigningIn>,
     sign_ins: u64,
+    /// When the site was last asked whether the session is still good.
+    account_asked: f64,
 }
 
 impl Storefront {
@@ -452,6 +456,7 @@ impl Storefront {
             art_running: 0,
             signing_in: None,
             sign_ins: 0,
+            account_asked: f64::NEG_INFINITY,
         }
     }
 
@@ -570,6 +575,9 @@ impl Storefront {
     /// The Store opens: the lists, unless read a moment ago, and the updates.
     pub fn enter(&mut self, now: f64) {
         self.refresh_origins();
+        if now - self.account_asked >= HOME_FRESH {
+            self.check_account(now);
+        }
         let stale = now - self.home_asked >= HOME_FRESH || !matches!(self.home, Load::Ready(_)) || self.saved;
         if stale {
             self.reload(now);
@@ -577,6 +585,16 @@ impl Storefront {
         self.check_updates();
         // Art that failed last time, offline say, is asked for again.
         self.want_shown();
+    }
+
+    /// Asks the site in the background whether the session is still good, and
+    /// ends sessions a sign-out could not end while offline.
+    pub fn check_account(&mut self, now: f64) {
+        self.account_asked = now;
+        self.spawn(|store| {
+            store.check_account();
+            Done::AccountChecked
+        });
     }
 
     /// Reads the lists again; the saved ones show meanwhile, as when offline.
@@ -689,17 +707,23 @@ impl Storefront {
                         self.signing_in = None;
                     }
                     match result {
-                        // Approved as it was cancelled: the device is signed in all the same.
-                        Ok(account) => {
+                        Ok(account) if waited => {
                             notes.push(Note::SignedIn(account.label().into()));
                             self.account = Some(account);
                         }
+                        // Approved as it was cancelled: the device is signed in as the newest sign-in left it.
+                        Ok(_) => self.account = self.store.account(),
                         Err(Error::Cancelled) => {}
                         Err(error) if waited => notes.push(Note::SignInFailed(error)),
                         Err(_) => {}
                     }
                 }
                 Done::SignedOut => notes.push(Note::SignedOut),
+                Done::AccountChecked => {
+                    if self.signing_in.is_none() {
+                        self.account = self.store.account();
+                    }
+                }
             }
         }
         changed |= self.poll_jobs(&mut notes);
