@@ -25,7 +25,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The client gizlet.io knows Gizlet OS by.
 pub const CLIENT_ID: &str = "gizlet-os";
@@ -108,12 +108,22 @@ impl Store {
         self.dir.join("session")
     }
 
-    /// This device's id, made the first time it is asked for.
+    fn saved_device_id(&self) -> Option<String> {
+        let id = fs::read_to_string(self.device_id_path()).ok()?;
+        is_device_id(id.trim()).then(|| id.trim().into())
+    }
+
+    /// This device's id, made the first time it is asked for: under a lock, so
+    /// a download and a sign-in asking at once get the same one.
     pub fn device_id(&self) -> Result<String, Error> {
-        if let Ok(id) = fs::read_to_string(self.device_id_path()) {
-            if is_device_id(id.trim()) {
-                return Ok(id.trim().into());
-            }
+        if let Some(id) = self.saved_device_id() {
+            return Ok(id);
+        }
+        fs::create_dir_all(&self.dir).map_err(other)?;
+        let lock = fs::File::options().create(true).truncate(false).write(true).open(self.dir.join(".device-id.lock")).map_err(other)?;
+        lock.lock().map_err(other)?;
+        if let Some(id) = self.saved_device_id() {
+            return Ok(id);
         }
         let mut bytes = [0u8; 16];
         fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut bytes)).map_err(other)?;
@@ -276,20 +286,49 @@ impl Store {
         Ok(Account { origin: origin.into(), name: me.user.name, email: me.user.email })
     }
 
-    /// Signs the device out: the official site ends the session when it can
-    /// be reached, and the device forgets it either way.
+    /// Signs the device out: it forgets the session at once, and the official
+    /// site ends it when it can be reached.
     pub fn sign_out(&self) {
-        if self.account().is_some() {
-            let origin = self.official();
+        self.detach_session();
+        self.end_detached_sessions();
+    }
+
+    /// Forgets the session now, keeping it aside (`session.*.ending`) only to
+    /// end it on the site: downloads and the account no longer use it, and a
+    /// new sign-in meanwhile keeps its own.
+    pub fn detach_session(&self) {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let _ = fs::rename(self.session_path(), self.dir.join(format!("session.{}-{nanos}.ending", std::process::id())));
+        let _ = fs::remove_file(self.account_path());
+    }
+
+    /// Asks the official site to end every session set aside, including ones
+    /// a launcher that quit meanwhile left; each is deleted once the site
+    /// answered, or after a day, when it has expired anyway.
+    pub fn end_detached_sessions(&self) {
+        let origin = self.official();
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("session.") && name.ends_with(".ending")) {
+                continue;
+            }
+            let path = entry.path();
             let url = format!("{origin}/api/v1/auth/sign-out");
             let mut c = Self::official_curl(&url);
             c.args(["-H", "content-type: application/json", "-H", &format!("origin: {origin}"), "--data-binary", "@-"]);
-            c.arg("-H").arg(self.session_header());
-            if let Err(error) = request(&url, c, Some("{}"), JSON_LIMIT) {
-                eprintln!("gizlet store: signing out of {origin}: {error}");
+            c.arg("-H").arg(format!("@{}", path.display()));
+            let ended = match request(&url, c, Some("{}"), JSON_LIMIT) {
+                Ok(_) | Err(Error::Api { status: 401, .. }) => true,
+                Err(error) => {
+                    eprintln!("gizlet store: signing out of {origin}: {error}");
+                    false
+                }
+            };
+            let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(86_400));
+            if ended || old {
+                let _ = fs::remove_file(&path);
             }
         }
-        self.forget();
     }
 
     fn forget(&self) {
@@ -329,6 +368,43 @@ mod tests {
         fs::write(store.device_id_path(), "short").unwrap();
         let made = store.device_id().unwrap();
         assert!(is_device_id(&made) && made != id);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_device_id_asked_for_at_once_is_one_id() {
+        let dir = crate::apps::tests::temp("store-device-id-race");
+        let store = Store::with_api(&Library::new(dir.clone()), "https://gizlet.io/api");
+        let ids: Vec<String> = (0..8)
+            .map(|_| {
+                let store = store.clone();
+                std::thread::spawn(move || store.device_id().unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+        assert_eq!(store.device_id().unwrap(), ids[0]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn signing_out_forgets_the_session_at_once_and_spares_a_newer_one() {
+        let dir = crate::apps::tests::temp("store-detach");
+        let store = Store::with_api(&Library::new(dir.clone()), "https://gizlet.io/api");
+        let account = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into() };
+        store.keep_session("old.session").unwrap();
+        crate::write_atomic(&store.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
+        store.detach_session();
+        assert_eq!(store.account(), None);
+        assert!(!store.session_path().exists());
+        let ending: Vec<_> = fs::read_dir(&store.dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".ending")).collect();
+        assert_eq!(ending.len(), 1, "{ending:?}");
+        assert_eq!(fs::read_to_string(store.dir.join(&ending[0])).unwrap(), "authorization: Bearer old.session\n");
+        // A sign-in while the old session ends keeps its own.
+        store.keep_session("new.session").unwrap();
+        assert_eq!(fs::read_to_string(store.session_path()).unwrap(), "authorization: Bearer new.session\n");
         let _ = fs::remove_dir_all(dir);
     }
 

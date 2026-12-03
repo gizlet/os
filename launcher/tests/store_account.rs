@@ -224,6 +224,7 @@ fn signing_in_names_the_device_and_its_downloads() {
     assert_eq!(out.headers.get("authorization").map(String::as_str), Some("Bearer session-1"));
     assert_eq!(out.headers.get("origin").map(String::as_str), Some("https://gizlet.io"));
     assert!(!session.exists() && !store.join("account.json").exists());
+    assert!(fs::read_dir(&store).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".ending")), "the session set aside was ended and deleted");
     assert_eq!(fs::read_to_string(store.join("device-id")).unwrap(), id);
 
     let after = cli(&dir.0, &["store", "install", "github.com/fixture/b"], &[]);

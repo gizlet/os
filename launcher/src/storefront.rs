@@ -461,6 +461,9 @@ impl Storefront {
         self.start_sign_in(|store, show, cancelled| {
             let code = store.sign_in_code()?;
             show(code.clone());
+            // Sessions a sign-out set aside while the site could not be reached end now.
+            let leftovers = store.clone();
+            std::thread::spawn(move || leftovers.end_detached_sessions());
             store.sign_in(&code, cancelled)
         });
     }
@@ -501,11 +504,13 @@ impl Storefront {
         }
     }
 
+    /// Forgets the session at once, then ends it on the site in the background.
     pub fn sign_out(&mut self) {
         self.cancel_sign_in();
         self.account = None;
+        self.store.detach_session();
         self.spawn(|store| {
-            store.sign_out();
+            store.end_detached_sessions();
             Done::SignedOut
         });
     }
