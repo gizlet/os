@@ -24,10 +24,14 @@ debian_base(
         "gizlet-power.service",
     ],
     executables = ROOTFS_EXECUTABLES | {
+        _BOARD + "storage/r36s-mount-disk": "usr/lib/gizlet/r36s-mount-disk",
         "//services/audio-jack:audio-jack": "usr/lib/gizlet/gizlet-audio-jack",
         "//services/power:power": "usr/lib/gizlet/gizlet-power",
     },
     files = ROOTFS_FILES | {
+        _BOARD + "storage/90-r36s-disks.rules": "usr/lib/udev/rules.d/90-r36s-disks.rules",
+        _BOARD + "storage/media.mount": "usr/lib/systemd/system/media.mount",
+        _BOARD + "storage/r36s-disk@.service": "usr/lib/systemd/system/r36s-disk@.service",
         "//services/audio-jack:gizlet-audio-jack.service": "usr/lib/systemd/system/gizlet-audio-jack.service",
         "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
         "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",

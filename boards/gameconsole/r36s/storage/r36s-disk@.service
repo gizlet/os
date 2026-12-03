@@ -1,0 +1,10 @@
+[Unit]
+Description=Mount R36S disk %I
+BindsTo=dev-%i.device
+Requires=media.mount
+Wants=gizlet-data.service
+After=dev-%i.device media.mount gizlet-data.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/gizlet/r36s-mount-disk %I /data/device/settings/r36s-disks.conf

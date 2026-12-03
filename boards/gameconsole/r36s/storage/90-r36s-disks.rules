@@ -1,0 +1,7 @@
+ACTION!="add|change", GOTO="r36s_disks_end"
+SUBSYSTEM!="block", GOTO="r36s_disks_end"
+ENV{ID_FS_USAGE}!="filesystem", GOTO="r36s_disks_end"
+ENV{ID_FS_TYPE}!="vfat|exfat|ext2|ext3|ext4", GOTO="r36s_disks_end"
+KERNELS=="ff380000.mmc", TAG+="systemd", ENV{SYSTEMD_WANTS}+="r36s-disk@%k.service"
+ENV{DEVTYPE}=="partition", KERNELS=="ff390000.mmc", TAG+="systemd", ENV{SYSTEMD_WANTS}+="r36s-disk@%k.service"
+LABEL="r36s_disks_end"

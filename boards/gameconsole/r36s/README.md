@@ -65,6 +65,17 @@ The 464 MiB MBR image has disk signature `36335030`. Sector sizes are 512 bytes.
 
 `gizlet-data.service` identifies the mounted root device through `/proc/self/mountinfo` and sysfs. It mounts ext4 partition 3 of that same disk, with the image's filesystem UUID `cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f`, at `/data`. Its `device/` directory holds what every local profile shares: installed packages, runtimes, Launcher releases, and in `settings/` the ssh host key, iwd's networks, BlueZ's pairings and the other device settings. `profiles/` holds one directory per [profile](../../../launcher/README.md#profiles). The profile named in `device/boot-profile`, the oldest one without it, or a new one on a fresh card, is bind-mounted at `/run/gizlet/profile`, and its `home/` at `/home`. `/run` and `/tmp` live in RAM, and `/var` is the image's `/var` with a RAM overlay. Boot-time setup only mounts existing filesystems. Formatting and creation of `device/` and `profiles/` happen while building the image; the first boot creates the first profile. The filesystem uses `meta_bg` without `resize_inode` ([sdcard.cfg](sdcard.cfg)), so growing it only adds metadata in the new groups and never moves a block. An unmountable, read-only, mismatched or incomplete data partition results in local recovery. `gizlet.log` lists the seconds since boot at each step of the data mount (`gizlet-mount-data steps:`). [Data mounts](../../../rootfs/usr/lib/gizlet/gizlet-mount-data) · [Units](../../../rootfs/usr/lib/systemd/system)
 
+## Additional disks
+
+The [R36S storage rules](storage/90-r36s-disks.rules) identify disks by their RK3326 controller. On both handhelds, the second card slot uses `ff380000.mmc`. Its largest FAT, exFAT or ext2/3/4 filesystem mounts at `/media/tf2`. On the Max, `ff390000.mmc` connects the internal eMMC. Its supported filesystem partitions mount read-only at `/media/emmc/p<number>`, with journal replay disabled for ext3/4. On the tested factory layout, `p3` holds EmuELEC and `p4` holds its data. The running system disk is excluded.
+
+To map these disks to other directories, create `/data/device/settings/r36s-disks.conf` with the desired entries and reboot. Each path is a direct child of `/media`. Use distinct names made of letters, digits, hyphens and underscores.
+
+```ini
+tf2=/media/games
+emmc=/media/internal
+```
+
 ## Installing apps
 
 Apps come as `.gzl` packages. Copy one to the handheld and install it over ssh; it appears on the launcher's home screen, where A starts it. Packages, where apps live and how they run are described in the [launcher](../../../launcher/README.md#apps).

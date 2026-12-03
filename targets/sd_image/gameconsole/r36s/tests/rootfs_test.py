@@ -228,7 +228,12 @@ def main():
         assert (root / directory).is_dir(), f"/{directory}"
     for removed in ("media/tf2", "usr/lib/gizlet/gizlet-tf2", "usr/lib/udev/rules.d/90-gizlet-tf2.rules",
                     "usr/lib/systemd/system/gizlet-tf2@.service"):
-        assert not (root / removed).exists(), f"unexpected board-specific mount policy: /{removed}"
+        assert not (root / removed).exists(), f"unexpected legacy automounter: /{removed}"
+    for installed in ("usr/lib/gizlet/r36s-mount-disk", "usr/bin/systemd-mount"):
+        assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
+    for installed in ("usr/lib/udev/rules.d/90-r36s-disks.rules", "usr/lib/systemd/system/r36s-disk@.service",
+                      "usr/lib/systemd/system/media.mount"):
+        assert (root / installed).is_file(), f"/{installed}"
     for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint"):
         assert (root / tool).exists(), f"/{tool}"
     for notice in config["licenses"]:
