@@ -52,10 +52,10 @@ get_image() { printf '%s\n' "${GIZLET_IMAGE_URL:-$image}"; }
 write_card() { printf '%s\n' write; }
 
 for mode in update erase; do
-    actual=$(main --image "${stub}/gizlet-os-r36s.img" "--${mode}")
-    expected=$(printf '%s\n' "$mode" "${stub}/gizlet-os-r36s.img" write)
+    actual=$(main --image "${stub}/gizlet-os-r36.img" "--${mode}")
+    expected=$(printf '%s\n' "$mode" "${stub}/gizlet-os-r36.img" write)
     [ "$actual" = "$expected" ] || { echo "FAIL: unexpected local ${mode} flow: ${actual}"; exit 1; }
-    release_image=https://example.invalid/gizlet-os-r36s.img.gz
+    release_image=https://example.invalid/gizlet-os-r36.img.gz
     actual=$(GIZLET_IMAGE_URL="$release_image" main "--${mode}")
     expected=$(printf '%s\n' "$mode" "$release_image" write)
     [ "$actual" = "$expected" ] || { echo "FAIL: unexpected online ${mode} flow: ${actual}"; exit 1; }

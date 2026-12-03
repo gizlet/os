@@ -9,14 +9,14 @@ package(default_visibility = ["//visibility:public"])
 constraint_setting(name = "board")
 
 constraint_value(
-    name = "r36s",
+    name = "r36",
     constraint_setting = ":board",
 )
 
 platform(
-    name = "r36s_platform",
+    name = "r36_platform",
     constraint_values = [
-        ":r36s",
+        ":r36",
         "@platforms//cpu:aarch64",
         "@platforms//os:linux",
     ],
@@ -118,7 +118,7 @@ genrule(
     srcs = [_GENERIC_DSI, "kernel/generic-dsi-r36s-profiles.patch"],
     outs = ["parts/panel-generic-dsi.c"],
     cmd = "cp $(location %s) $@ && chmod u+w $@ && patch -s $@ < $(location kernel/generic-dsi-r36s-profiles.patch)" % _GENERIC_DSI,
-    target_compatible_with = [":r36s"],
+    target_compatible_with = [":r36"],
 )
 
 rockchip_linux_kernel(
@@ -142,6 +142,7 @@ rockchip_linux_kernel(
     dts_files = {
         "kernel/gizlet-r36max-1024.dts": "rockchip/gizlet-r36max-1024.dts",
         "kernel/gizlet-r36s.dts": "rockchip/gizlet-r36s.dts",
+        "kernel/panels/r36-max2-panel.dtsi": "rockchip/r36-max2-panel.dtsi",
         "kernel/panels/r36s-panel0.dtsi": "rockchip/r36s-panel0.dtsi",
         "kernel/panels/r36s-v30-panel4.dtsi": "rockchip/r36s-v30-panel4.dtsi",
     },
@@ -152,7 +153,7 @@ rockchip_linux_kernel(
     patch_fuzz = 2,
     patches = [":kernel_patches"],
     source_date_epoch = _EPOCH,
-    target_compatible_with = [":r36s"],
+    target_compatible_with = [":r36"],
 )
 
 # Rockchip RK3326 legacy firmware: DDR 333 MHz v2.11, miniloader v1.40 and BL31 v1.34.
@@ -178,9 +179,9 @@ rockchip_legacy_uboot(
         "boot/rk3326_trust.patch",
     ],
     script = "boot.scr",
-    script_name = "Gizlet R36S",
+    script_name = "Gizlet R36",
     source_date_epoch = _EPOCH,
-    target_compatible_with = [":r36s"],
+    target_compatible_with = [":r36"],
     trust = "trust.img",
     trust_checksum = "boot/trust.sha256",
     trust_ini = "boot/trust.ini",

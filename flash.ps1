@@ -49,6 +49,12 @@ param(
         }
         $Board = $boards[$selected - 1].Id
     }
+    if ($boards.Id -cnotcontains $Board) {
+        switch -CaseSensitive ($Board) {
+            'gameconsole.r36s' { $Board = 'gameconsole.r36' }
+            'gameconsole.r36' { $Board = 'gameconsole.r36s' }
+        }
+    }
     $entry = $boards | Where-Object Id -CEQ $Board | Select-Object -First 1
     if (-not $entry) { throw 'Invalid board / 无效设备' }
     function Get-AssetUrl([string]$Path) {

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Writes Gizlet OS to a TF card for the Game Console R36S, on macOS or Linux.
+# Writes Gizlet OS to a TF card for the R36 family, on macOS or Linux.
 #
 #   curl -fsSL https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36/flash.sh | bash
 #
-# It asks for a language and the card's disk, downloads the R36S image from
+# It asks for a language and the card's disk, downloads the R36 image from
 # the latest release and verifies its SHA-256 before writing. An update replaces
 # the boot and system partitions and keeps the data partition, with the
 # installed programs, saves, Wi-Fi networks and settings, is kept. Otherwise
@@ -251,7 +251,7 @@ choose_disk() {
         label=$(m '(given with --disk)' '（由 --disk 指定）')
         bytes=$(disk_bytes "${disk}")
     else
-        choice=$(ask "$(m 'Which disk is the R36S card? Number [1]: ' '哪个是 R36S 的卡？输入编号 [1]：')")
+        choice=$(ask "$(m 'Which disk is the R36 card? Number [1]: ' '哪个是 R36 系列的卡？输入编号 [1]：')")
         [ -n "${choice}" ] || choice=1
         case "${choice}" in *[!0-9]*) die "$(m 'answer with the number' '请输入编号')" ;; esac
         # Decimal: $(( )) would read 010 as octal 8, and 08 not at all.
@@ -335,7 +335,7 @@ get_image() {
     elif [ -n "${image}" ]; then
         [ -f "${image}" ] || die "$(m "no such file ${image}" "文件不存在：${image}")"
     else
-        source_url=${RELEASE}/gizlet-os-r36s.img.gz
+        source_url=${RELEASE}/gizlet-os-r36.img.gz
         sums_url=${RELEASE}/SHA256SUMS
         verify_image
     fi
@@ -398,9 +398,9 @@ write_card() {
     [ "${os}" != mac ] || diskutil eject "${disk}" >/dev/null 2>&1 || true
     say ''
     if [ "${mode}" = update ]; then
-        say "$(m 'Done: Gizlet OS is updated and the data partition kept. Put the card in the R36S and switch it on.' '完成：Gizlet OS 已更新，数据分区保留。把卡插进 R36S 开机。')"
+        say "$(m 'Done: Gizlet OS is updated and the data partition kept. Put the card in the handheld and switch it on.' '完成：Gizlet OS 已更新，数据分区保留。把卡插进掌机 开机。')"
     else
-        say "$(m 'Done. Put the card in the R36S and switch it on.' '完成。把卡插进 R36S 开机。')"
+        say "$(m 'Done. Put the card in the handheld and switch it on.' '完成。把卡插进掌机 开机。')"
     fi
 }
 

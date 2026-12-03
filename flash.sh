@@ -64,6 +64,12 @@ if [ -z "$board" ]; then
     board=$(awk -v selected="${selected:-1}" 'NR == selected { print; exit }' "$work/boards")
 fi
 [[ "$board" =~ ^[a-z0-9-]+\.[a-z0-9-]+$ ]] || fail "$(message 'Invalid board.' '无效设备。')"
+if ! grep -Fxq "$board" "$work/boards"; then
+    case "$board" in
+        gameconsole.r36s) board=gameconsole.r36 ;;
+        gameconsole.r36) board=gameconsole.r36s ;;
+    esac
+fi
 
 asset() {
     local asset_path

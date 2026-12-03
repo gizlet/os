@@ -1,3 +1,4 @@
 # Select the R36 family. Native stages run in the libkrun build VM.
-build:r36s --platforms=//boards/gameconsole/r36:r36s_platform
-build:r36s --extra_toolchains=//devops/bazel/platforms:host_test_toolchain
+build:r36 --platforms=//boards/gameconsole/r36:r36_platform
+build:r36 --extra_toolchains=//devops/bazel/platforms:host_test_toolchain
+build:r36s --config=r36

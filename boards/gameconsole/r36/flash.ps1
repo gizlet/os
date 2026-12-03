@@ -1,9 +1,9 @@
-# Writes Gizlet OS to a TF card for the Game Console R36S, on Windows.
+# Writes Gizlet OS to a TF card for the R36 family, on Windows.
 #
 # In PowerShell opened as Administrator:
 #   irm https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36/flash.ps1 | iex
 #
-# It asks for a language and the card's disk, downloads the R36S image from
+# It asks for a language and the card's disk, downloads the R36 image from
 # the latest release and verifies its SHA-256 before writing. An update replaces
 # the boot and system partitions and keeps the data partition, with the
 # installed programs, saves, Wi-Fi networks and settings, is kept. Otherwise
@@ -411,7 +411,7 @@ function Update-Card([string]$raw, $disk) {
     }
 
     # --- confirmation 1: the disk number
-    $choice = Read-Host (M 'Which disk is the R36S card? Number [1]' '哪个是 R36S 的卡？输入编号 [1]')
+    $choice = Read-Host (M 'Which disk is the R36 card? Number [1]' '哪个是 R36 系列的卡？输入编号 [1]')
     if (-not $choice) { $choice = '1' }
     if ($choice -notmatch '^\d+$' -or [int]$choice -lt 1 -or [int]$choice -gt $disks.Count) { throw (M 'No such disk.' '没有这个磁盘。') }
     $disk = $disks[[int]$choice - 1]
@@ -469,7 +469,7 @@ function Update-Card([string]$raw, $disk) {
             # .NET resolves relative paths against the process's directory, not PowerShell's.
             $image = (Resolve-Path -LiteralPath $image).ProviderPath
         } else {
-            $imageUrl = if ($managedImage) { $managedImage } else { "$release/gizlet-os-r36s.img.gz" }
+            $imageUrl = if ($managedImage) { $managedImage } else { "$release/gizlet-os-r36.img.gz" }
             $sumsUrl = if ($managedImage) { $env:GIZLET_CHECKSUM_URL } else { "$release/SHA256SUMS" }
             $file = ([uri]$imageUrl).Segments[-1]
             $image = Join-Path $work $file
@@ -599,8 +599,8 @@ public static class GizletRawDisk {
     }
     Write-Host ''
     if ($mode -eq 'update') {
-        Write-Host (M 'Done: Gizlet OS is updated and the data partition kept. Eject the card, put it in the R36S and switch it on.' '完成：Gizlet OS 已更新，数据分区保留。弹出卡，插进 R36S 开机。')
+        Write-Host (M 'Done: Gizlet OS is updated and the data partition kept. Eject the card, put it in the handheld and switch it on.' '完成：Gizlet OS 已更新，数据分区保留。弹出卡，插进掌机 开机。')
     } else {
-        Write-Host (M 'Done. Eject the card, put it in the R36S and switch it on.' '完成。弹出卡，插进 R36S 开机。')
+        Write-Host (M 'Done. Eject the card, put it in the handheld and switch it on.' '完成。弹出卡，插进掌机 开机。')
     }
 }

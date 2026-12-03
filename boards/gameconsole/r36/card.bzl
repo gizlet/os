@@ -11,7 +11,7 @@ _OTG_PHY = "/syscon@ff2c0000/usb2phy@100/otg-port"
 # partition (cmd/hwrev.c). Without it, U-Boot writes error.log and halts in an
 # LED loop before running boot.scr. The card carries the R36S tree under every
 # name the revision check can choose.
-R36S_UBOOT_DTB_NAMES = [
+R36_UBOOT_DTB_NAMES = [
     "rk3326-odroidgo2-linux-v11.dtb",
     "rk3326-odroidgo2-linux.dtb",
     "rk3326-odroidgo3-linux.dtb",
@@ -22,7 +22,7 @@ R36S_UBOOT_DTB_NAMES = [
 ]
 
 # Layout and boot chain, matching sdcard.cfg and the pinned ROCKNIX 20261101-a IDB.
-R36S_CARD = {
+R36_CARD = {
     "disk_signature": "36335030",
     "size_mib": 464,
     # [boot flag, MBR type, first sector, sectors]
@@ -34,7 +34,7 @@ R36S_CARD = {
     # LBA 64 through the last byte of the pinned miniloader.
     "idbloader": {"sha256": "2fc42ada721b84d8bd40a9a3486abde92d869a5124cad14789743205b1168384", "size": 176452},
     "boot_files": {"script": "boot.scr", "kernel": "Image", "dtb": "r36s.dtb"},
-    "dtb_copies": R36S_UBOOT_DTB_NAMES,
+    "dtb_copies": R36_UBOOT_DTB_NAMES,
     "max_dtb": "r36max-1024.dtb",
     "device_tree": {
         "properties": [
@@ -61,4 +61,4 @@ R36S_CARD = {
 }
 
 # Filesystem UUID of the data partition, set in sdcard.cfg and checked by rcS.
-R36S_DATA_UUID = "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"
+R36_DATA_UUID = "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"

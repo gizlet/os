@@ -4,7 +4,7 @@ This package supports the R36S and the R36MAX2 (R36 Max 2). They share one syste
 
 ## Writing a card
 
-Each release publishes one R36S image, `gizlet-os-r36s.img.gz`. The writers ask for a language (English or 中文) and the target disk, then download the image and verify it against `SHA256SUMS` before writing. The image contains the display configuration and works on a blank card. [Display support](#display-support) · [macOS and Linux writer](flash.sh) · [Windows writer](flash.ps1)
+Each release publishes one R36 family image, `gizlet-os-r36.img.gz`. The writers ask for a language (English or 中文) and the target disk, then download the image and verify it against `SHA256SUMS` before writing. The image contains the display configuration and works on a blank card. [Display support](#display-support) · [macOS and Linux writer](flash.sh) · [Windows writer](flash.ps1)
 
 The writers list external disks from smallest to largest, offer the smallest as the default, and flag disks over 256 GB. A full write erases all data after you select the disk, answer `y`, and type its name. Keep the stock card as a backup.
 
@@ -24,7 +24,7 @@ irm https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36/flas
 
 ## Local images and display validation
 
-Build `//targets/sd_image/gameconsole/r36s:gizlet-os-r36s` with `--config=r36s` to produce `gizlet-os-r36s.img`. Run this board's `flash.sh --image FILE` to write a local `.img` or `.img.gz`, or set `GIZLET_IMAGE` for `flash.ps1`. To validate the display, write the standard image to a blank TF1 card and cold boot to the Launcher.
+Build `//targets/sd_image/gameconsole/r36:gizlet-os-r36` with `--config=r36` to produce `gizlet-os-r36.img`. Run this board's `flash.sh --image FILE` to write a local `.img` or `.img.gz`, or set `GIZLET_IMAGE` for `flash.ps1`. To validate the display, write the standard image to a blank TF1 card and cold boot to the Launcher.
 
 ## Display support
 
@@ -34,9 +34,11 @@ The Max profile comes from the `rk3326-evb-lp3-v12-linux.dtb` selected by the un
 
 The factory kernel's `ff_play` drives GPIO0_B7 high to run the motor and low to stop it. Its `jk_keys_poll` reads SARADC1 for both sticks. With select lines GPIO2_C0 and GPIO2_B7 in that order, physical levels `00`, `01`, `10`, and `11` select left Y, left X, right X, and right Y. Left X and right Y are inverted. The independent volume ladder uses SARADC2 and registers as `gpio-keys-vol` for the system volume service. The gamepad RGB LEDs use GPIO2_A2/A1/A0.
 
+The R36MAX2 uses UART5 TX and RX for its serial console. GPIO3_A3 powers the panel, so the UART leaves CTS unclaimed. The factory battery profile specifies 2867 mAh, which matches the full-charge capacity reported by the tested unit's RK817 gauge.
+
 Other boards can share the `rg351v` ADC range. On a unit in that range which needs the original R36S display, place an empty `force-r36s` file on `GIZLETBOOT`. The stock label describes a voltage range. Additional panel variants need a verified hardware identifier before they can share that range automatically.
 
-The image includes the [original ST7703 profile](kernel/panels/r36s-panel0.dtsi) and [V30 NV3051D profile](kernel/panels/r36s-v30-panel4.dtsi). The ST7703 timings and initialization sequence come from the pinned ROCKNIX R36S driver.
+The R36S uses the original ST7703 or V30 NV3051D profile. The R36MAX2 board tree includes its 1024×768 profile directly. [ST7703](kernel/panels/r36s-panel0.dtsi) · [NV3051D](kernel/panels/r36s-v30-panel4.dtsi) · [R36MAX2](kernel/panels/r36-max2-panel.dtsi)
 
 The kernel reads the display ID with DCS `04` before it advertises the display modes. The ST7703 profile matches both IDs listed in the [ST7703 data sheet](https://files.pine64.org/doc/datasheet/pinephone/ST7703_DS_v01_20160128.pdf), `38 21 1F` in section 6.2.3 and `83 12 F1` in the command table. Boot falls back to the NV3051D profile when no ID matches. The detected ID and selected profile appear in `gizlet.log`. ST7703 auto-detection is unverified on physical hardware.
 
@@ -52,7 +54,7 @@ On an existing card, use the card writer's update mode to install the kernel, th
 
 ## TF1 storage
 
-The 464 MiB MBR image has disk signature `36335030`. Sector sizes are 512 bytes. The boot stages, kernel load address, device tree, UART2 and OTG VBUS configuration follow the reviewed R36S boot chain. The kernel includes its ext4 driver for the data partition. The CPU scales from 600 MHz at 0.95 V to 1.296 GHz with schedutil and the GPU from 200 to 560 MHz with devfreq, along the steps of the upstream `px30.dtsi` that ROCKNIX drops, and idle cores and the cluster power down through PSCI on a tickless kernel. The R36S image limits schedutil to one clock change every 10 ms, as each change sets `vdd_arm` over the PMIC's I2C bus. [Rate limit](config/gizlet-cpufreq.conf) [Layout](sdcard.cfg) · [Linux configuration](kernel/kernel.config) · [U-Boot commands](boot/boot.cmd)
+The 464 MiB MBR image has disk signature `36335030`. Sector sizes are 512 bytes. The boot stages, kernel load address, device tree, UART2 and OTG VBUS configuration follow the reviewed R36S boot chain. The kernel includes its ext4 driver for the data partition. The CPU scales from 600 MHz at 0.95 V to 1.296 GHz with schedutil and the GPU from 200 to 560 MHz with devfreq, along the steps of the upstream `px30.dtsi` that ROCKNIX drops, and idle cores and the cluster power down through PSCI on a tickless kernel. The R36 image limits schedutil to one clock change every 10 ms, as each change sets `vdd_arm` over the PMIC's I2C bus. [Rate limit](config/gizlet-cpufreq.conf) [Layout](sdcard.cfg) · [Linux configuration](kernel/kernel.config) · [U-Boot commands](boot/boot.cmd)
 
 | Start sector | Contents | Use |
 | ---: | --- | --- |
@@ -125,7 +127,7 @@ The R36S has no Bluetooth radio of its own. A standard USB Bluetooth controller 
 
 When the `gpio-keys-vol` input device appears, udev starts `gizlet-volume-keys@` for its event node. The service changes the RK817 master volume in 5% steps on a press or hold. It stays active across foreground app changes and custom boot entries. On an older card updated over the air, starting the updated Launcher starts the same listener in a transient system service for the session and its games. [Input rule](config/80-gizlet-volume-keys.rules) · [Service](../../../services/volume-keys/gizlet-volume-keys@.service)
 
-The R36S image enables `gizlet-audio-jack.service` with its RK817 mixer settings. On startup and on each jack change, the service sets `Playback Mux` to `HP` for headphones or `SPK` for the speaker. [Board settings](config/gizlet-audio-jack.conf) · [Service](../../../services/audio-jack/gizlet-audio-jack.service)
+The R36 image enables `gizlet-audio-jack.service` with its RK817 mixer settings. On startup and on each jack change, the service sets `Playback Mux` to `HP` for headphones or `SPK` for the speaker. [Board settings](config/gizlet-audio-jack.conf) · [Service](../../../services/audio-jack/gizlet-audio-jack.service)
 
 ## Sleep
 

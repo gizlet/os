@@ -173,7 +173,11 @@ def check_max_display(dtb):
     assert hashlib.sha256(packets).hexdigest() == "cdd83d9a745d7804a39316113685d6a239a930e3d7b99bea45bb75f3bde1ca1e"
     assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
     assert fdt(dtb, "/aliases", "mmc1") == "/mmc@ff370000"
+    serial = fdt(dtb, "/aliases", "serial2")
+    assert serial == "/serial@ff178000"
+    assert fdt(dtb, serial, "pinctrl-0", "u") == fdt(dtb, "/pinctrl/uart5/uart5-xfer", "phandle", "u")
     assert fdt(dtb, "/backlight", "default-brightness-level", "u") == "200"
+    assert fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u") == "2867000"
     for node, prop, controller, pin, polarity in [
         (panel, "reset-gpios", "gpio@ff270000", 27, 1),
         ("/vcc18-lcd0", "gpio", "gpio@ff270000", 3, 0),

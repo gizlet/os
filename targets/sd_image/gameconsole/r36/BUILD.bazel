@@ -1,8 +1,8 @@
-load("//boards/gameconsole/r36:card.bzl", "R36S_CARD", "R36S_DATA_UUID", "R36S_UBOOT_DTB_NAMES")
+load("//boards/gameconsole/r36:card.bzl", "R36_CARD", "R36_DATA_UUID", "R36_UBOOT_DTB_NAMES")
 load("//devops/bazel/debian:defs.bzl", "debian_base")
 load("//devops/bazel/rockchip:defs.bzl", "rockchip_sd_image")
 load("//rootfs:rootfs.bzl", "ROOTFS_DEBS", "ROOTFS_DIRECTORIES", "ROOTFS_DISABLE", "ROOTFS_ENABLE", "ROOTFS_EXECUTABLES", "ROOTFS_FILES", "ROOTFS_LICENSES", "ROOTFS_MASK", "ROOTFS_SUITE", "ROOTFS_SYMLINKS")
-load("//targets/sd_image/gameconsole/r36s/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_test", "rockchip_card_test")
+load("//targets/sd_image/gameconsole/r36/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_test", "rockchip_card_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -10,7 +10,7 @@ _BOARD = "//boards/gameconsole/r36:"
 
 _EPOCH = 1704067200
 
-_R36S = [_BOARD + "r36s"]
+_R36 = [_BOARD + "r36"]
 
 # The shared Debian base with the R36S's optional services, configuration and notices.
 debian_base(
@@ -52,7 +52,7 @@ debian_base(
     source_date_epoch = _EPOCH,
     suite = ROOTFS_SUITE,
     symlinks = ROOTFS_SYMLINKS,
-    target_compatible_with = _R36S,
+    target_compatible_with = _R36,
 )
 
 # The card carries the R36S tree as r36s.dtb for boot.scr, and under every
@@ -62,8 +62,8 @@ debian_base(
     srcs = [_BOARD + "r36s.dtb"],
     outs = ["parts/" + dtb_name],
     cmd = "cp $< $@",
-    target_compatible_with = _R36S,
-) for dtb_name in R36S_UBOOT_DTB_NAMES]
+    target_compatible_with = _R36,
+) for dtb_name in R36_UBOOT_DTB_NAMES]
 
 _CARD_FILES = {
     _BOARD + "idbloader.img": "idbloader.img",
@@ -77,36 +77,36 @@ _CARD_FILES = {
     "//runtime:gizlet-runtime-1": "gizlet-runtime-1.sqfs",
 } | {
     ":parts/" + dtb_name: dtb_name
-    for dtb_name in R36S_UBOOT_DTB_NAMES
+    for dtb_name in R36_UBOOT_DTB_NAMES
 }
 
 rockchip_sd_image(
-    name = "gizlet-os-r36s",
-    out = "gizlet-os-r36s.img",
+    name = "gizlet-os-r36",
+    out = "gizlet-os-r36.img",
     inputs = _CARD_FILES,
     layout = _BOARD + "sdcard.cfg",
     layout_image = "sdcard.img",
     source_date_epoch = _EPOCH,
-    target_compatible_with = _R36S,
+    target_compatible_with = _R36,
 )
 
 rockchip_card_test(
     name = "image_test",
     bl31 = _BOARD + "bl31",
     boot_command = _BOARD + "boot/boot.cmd",
-    card = R36S_CARD,
-    image = ":gizlet-os-r36s",
+    card = R36_CARD,
+    image = ":gizlet-os-r36",
     tags = ["manual"],
-    target_compatible_with = _R36S,
+    target_compatible_with = _R36,
     trust_checksum = _BOARD + "boot/trust.sha256",
 )
 
 gizlet_rootfs_test(
     name = "rootfs_test",
     booter = "//services/session:booter",
-    data_uuid = R36S_DATA_UUID,
+    data_uuid = R36_DATA_UUID,
     flash = _BOARD + "flash.sh",
-    image = ":gizlet-os-r36s",
+    image = ":gizlet-os-r36",
     licenses = ROOTFS_LICENSES + [
         "linux-firmware/LICENCE.rtlwifi_firmware.txt",
         "linux/COPYING",
@@ -117,7 +117,7 @@ gizlet_rootfs_test(
         "u-boot/gpl-2.0.txt",
     ],
     tags = ["manual"],
-    target_compatible_with = _R36S,
+    target_compatible_with = _R36,
 )
 
 gizlet_qemu_test(
@@ -125,9 +125,9 @@ gizlet_qemu_test(
     size = "medium",
     timeout = "long",
     flash = _BOARD + "flash.sh",
-    image = ":gizlet-os-r36s",
+    image = ":gizlet-os-r36",
     tags = ["manual"],
-    target_compatible_with = _R36S,
+    target_compatible_with = _R36,
 )
 
 # Prints to fake IPP Everywhere, AirPrint and IPP/1.1 printers over QEMU's
@@ -137,10 +137,10 @@ gizlet_qemu_test(
     size = "medium",
     timeout = "eternal",
     flash = _BOARD + "flash.sh",
-    image = ":gizlet-os-r36s",
+    image = ":gizlet-os-r36",
     printing = True,
     tags = ["manual"],
-    target_compatible_with = _R36S,
+    target_compatible_with = _R36,
 )
 
 gizlet_qemu_test(
@@ -148,24 +148,24 @@ gizlet_qemu_test(
     size = "medium",
     timeout = "long",
     flash = _BOARD + "flash.sh",
-    image = ":gizlet-os-r36s",
+    image = ":gizlet-os-r36",
     ota = True,
     tags = ["manual"],
-    target_compatible_with = _R36S,
+    target_compatible_with = _R36,
 )
 
 genrule(
-    name = "gizlet-os-r36s_gz",
-    srcs = [":gizlet-os-r36s"],
-    outs = ["release/gizlet-os-r36s.img.gz"],
+    name = "gizlet-os-r36_gz",
+    srcs = [":gizlet-os-r36"],
+    outs = ["release/gizlet-os-r36.img.gz"],
     cmd = "gzip -9 -n -c $< > $@",
-    target_compatible_with = _R36S,
+    target_compatible_with = _R36,
 )
 
 genrule(
     name = "release",
-    srcs = [":gizlet-os-r36s_gz"],
+    srcs = [":gizlet-os-r36_gz"],
     outs = ["release/SHA256SUMS"],
     cmd = "(cd $$(dirname $<) && shasum -a 256 $$(basename $<)) > $@",
-    target_compatible_with = _R36S,
+    target_compatible_with = _R36,
 )

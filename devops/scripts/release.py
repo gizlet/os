@@ -13,8 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}"
-BOARD_ASSETS = Path("boards/gameconsole/r36s")
-BOARD_SOURCE = ROOT / "boards/gameconsole/r36"
+BOARD_ASSETS = Path("boards/gameconsole/r36")
 
 
 def artifact(output, path):
@@ -27,7 +26,7 @@ def artifact(output, path):
 
 def assemble(tag, commit, build, output, signing_key):
     version = tag[1:]
-    image = BOARD_ASSETS / "gizlet-os-r36s.img.gz"
+    image = BOARD_ASSETS / "gizlet-os-r36.img.gz"
     checksum = BOARD_ASSETS / "SHA256SUMS"
     runtime = Path("runtime/gizlet-runtime-1.sqfs")
     launcher = Path(f"launcher/gizlet-launcher-{version}.gizlet")
@@ -37,7 +36,7 @@ def assemble(tag, commit, build, output, signing_key):
     for relative_path in (image, runtime):
         shutil.copyfile(build / relative_path.name, output / relative_path)
     for relative_path in board_scripts.values():
-        shutil.copyfile(BOARD_SOURCE / relative_path.name, output / relative_path)
+        shutil.copyfile(ROOT / relative_path, output / relative_path)
     for filename in ("flash.sh", "flash.ps1"):
         contents = (ROOT / filename).read_text().replace("@RELEASE_TAG@", tag, 1)
         encoding = "utf-8-sig" if filename.endswith(".ps1") else "utf-8"
@@ -53,7 +52,7 @@ def assemble(tag, commit, build, output, signing_key):
         "commit": commit,
         "boards": {
             "gameconsole": {
-                "r36s": {
+                "r36": {
                     "image": {"path": image.as_posix(), "checksum": checksum.as_posix(),
                               "sha256": packed["sha256"], "bytes": packed["bytes"]},
                     "flash_scripts": {platform: path.as_posix() for platform, path in board_scripts.items()},
