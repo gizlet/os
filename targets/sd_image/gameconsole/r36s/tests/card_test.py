@@ -177,13 +177,31 @@ def check_max_display(dtb):
     for node, prop, controller, pin, polarity in [
         (panel, "reset-gpios", "gpio@ff270000", 27, 1),
         ("/vcc18-lcd0", "gpio", "gpio@ff270000", 3, 0),
-        ("/vibrator", "enable-gpios", "gpio@ff040000", 15, 1),
+        ("/vibrator", "enable-gpios", "gpio@ff040000", 15, 0),
+        ("/vbus-wifi-regulator", "gpio", "gpio@ff040000", 1, 1),
+        ("/joypad", "amux-en-gpios", "gpio@ff260000", 11, 1),
+        ("/joypad", "amux-a-gpios", "gpio@ff260000", 16, 1),
+        ("/joypad", "amux-b-gpios", "gpio@ff260000", 15, 1),
         ("/gpio-leds/gamepad-red", "gpios", "gpio@ff260000", 2, 0),
         ("/gpio-leds/gamepad-green", "gpios", "gpio@ff260000", 1, 0),
         ("/gpio-leds/gamepad-blue", "gpios", "gpio@ff260000", 0, 0),
     ]:
         phandle = fdt(dtb, "/pinctrl/" + controller, "phandle", "u")
         assert fdt(dtb, node, prop, "u") == f"{phandle} {pin} {polarity}", (node, prop)
+    saradc = fdt(dtb, "/saradc@ff288000", "phandle", "u")
+    assert fdt(dtb, "/vbus-wifi-regulator", "regulator-always-on") == ""
+    assert fdt(dtb, "/vbus-wifi-regulator", "regulator-min-microvolt", "u") == "3300000"
+    assert fdt(dtb, "/joypad", "io-channels", "u") == f"{saradc} 1"
+    assert fdt(dtb, "/joypad", "amux-channel-mapping", "u") == "3 2 0 1"
+    for prop in ["invert-absx", "invert-absry"]:
+        assert fdt(dtb, "/joypad", prop) == ""
+    volume = "/gpio-keys-vol"
+    assert fdt(dtb, volume, "compatible") == "adc-keys"
+    assert fdt(dtb, volume, "io-channels", "u") == f"{saradc} 2"
+    assert fdt(dtb, volume, "autorepeat") == ""
+    for child, code, threshold in [("button-vol-up", 115, 15000), ("button-vol-down", 114, 295000), ("button-mute", 113, 800000)]:
+        assert fdt(dtb, f"{volume}/{child}", "linux,code", "u") == str(code)
+        assert fdt(dtb, f"{volume}/{child}", "press-threshold-microvolt", "u") == str(threshold)
 
 
 def check_boot_selection(commands, work, files, max_dtb, root_option):
