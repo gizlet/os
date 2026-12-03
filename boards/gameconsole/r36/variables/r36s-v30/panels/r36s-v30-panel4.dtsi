@@ -10,8 +10,7 @@
  * Before it, the panel is asked for its identification (DCS 04, then the ID
  * registers DA, DB and DC), which the driver logs in order as read[N] lines
  * in dmesg, or "failed to read" when the panel does not answer; either way
- * initialization goes on. These reads are the evidence for telling panels
- * apart at boot.
+ * initialization goes on.
  */
 
 &internal_display {

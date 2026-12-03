@@ -1,6 +1,6 @@
 # R36 family
 
-This package supports the R36S and the R36MAX2 (R36 Max 2). They share one system image and select their own device tree at boot. [R36S tree](variables/r36s/gizlet-r36s.dts) · [R36MAX2 tree](variables/r36-max2/gizlet-r36max-1024.dts)
+The R36 image contains two tested boards. R36S V30 uses Panel 4 and R36MAX2 uses its 1024×768 panel. They share a kernel and select their device tree at boot. [R36S V30 tree](variables/r36s-v30/gizlet-r36s-v30.dts) · [R36MAX2 tree](variables/r36-max2/gizlet-r36max-1024.dts)
 
 Each model owns its boot revision, device tree, panel profiles, disk rules and hardware checks under `variables/`. The family build packages the registered profiles into one TF1 image. [New model template](variables/template/README.md) · [Profile registry](variables/registry.bzl)
 
@@ -28,7 +28,7 @@ On Linux use the whole device reported by `lsblk`. On Windows, use the disk numb
 
 U-Boot reads the board-revision ADC on SARADC channel 0. The generated TF1 script selects the matching device tree and records its choice in `uboot.log`. Legacy U-Boot loads a revision-specific filename before running the script, so the image carries copies of the fallback tree under the expected names. [Card facts](card.bzl)
 
-The model guides describe each board’s revision, wiring and panel identification. [R36S](variables/r36s/README.md) · [R36MAX2](variables/r36-max2/README.md)
+The model guides describe each board’s revision, wiring and panel. [R36S V30](variables/r36s-v30/README.md) · [R36MAX2](variables/r36-max2/README.md)
 
 ## Video playback
 
@@ -53,7 +53,7 @@ The 464 MiB MBR image has disk signature `36335030`. Sector sizes are 512 bytes.
 
 ## Additional disks
 
-The R36S storage rule matches the R36S device tree and its second card slot on `ff380000.mmc`. The largest FAT, exFAT or ext2/3/4 filesystem mounts at `/media/tf2`. [R36S disk rule](variables/r36s/90-r36s-disks.rules)
+The R36S V30 storage rule matches its device tree and second card slot on `ff380000.mmc`. The largest FAT, exFAT or ext2/3/4 filesystem mounts at `/media/tf2`. [R36S V30 disk rule](variables/r36s-v30/90-r36s-v30-disks.rules)
 
 The R36MAX2 storage rules match its device tree and handle both the second card slot on `ff380000.mmc` and internal eMMC on `ff390000.mmc`. The second card mounts at `/media/tf2`. Supported eMMC partitions mount read-only at `/media/emmc/p<number>`, with journal replay disabled for ext3/4. On the tested factory layout, `p3` holds EmuELEC and `p4` holds its data. Both models use the same mount helper to exclude the running system disk. [R36MAX2 disk rules](variables/r36-max2/90-r36-max2-disks.rules)
 
@@ -117,6 +117,6 @@ The R36 image enables `gizlet-audio-jack.service` with its RK817 mixer settings.
 
 ## Sleep
 
-`gizlet-power` suspends the R36S to RAM (`deep`, through PSCI) after the launcher's Sleep on Battery or Sleep While Charging time without input (`sleep_after` and `sleep_after_charging` in `power.ini`, 5 minutes and never by default; plugging in or unplugging counts as use), dimming the screen 15 s before, on a press of the power key, or from the power menu's Sleep. The power key wakes it. It arms `/sys/power/wakeup_count` first, so a wakeup event while it gets ready cancels the sleep and turns the screen back on. Both card slots are powered from the RK817's LDO6 (`vcc_sd`), and the card-detect line of an empty TF2 slot is pulled up to that rail. When TF1's controller suspended, it switched the rail off. The line fell, the MMC core took that for an inserted card and held a wakeup event, and every sleep was cancelled. The board tree therefore keeps `vcc_sd` on, as the PMIC already does in sleep. Wi-Fi does not stay connected across sleep: `rtl8xxxu` has no suspend support, so the USB core unbinds it on suspend and binds it again on resume. iwd then reconnects to the network within about a second, and ssh sessions open across a sleep are dropped. `vcc_wifi` stays on. On a V30 board, the battery gauge's counter falls by about 20 mA while asleep, against several hundred milliamps awake. [Power](../../../services/power/power.c) · [Board tree](variables/r36s/gizlet-r36s.dts)
+`gizlet-power` suspends the R36S to RAM (`deep`, through PSCI) after the launcher's Sleep on Battery or Sleep While Charging time without input (`sleep_after` and `sleep_after_charging` in `power.ini`, 5 minutes and never by default; plugging in or unplugging counts as use), dimming the screen 15 s before, on a press of the power key, or from the power menu's Sleep. The power key wakes it. It arms `/sys/power/wakeup_count` first, so a wakeup event while it gets ready cancels the sleep and turns the screen back on. Both card slots are powered from the RK817's LDO6 (`vcc_sd`), and the card-detect line of an empty TF2 slot is pulled up to that rail. When TF1's controller suspended, it switched the rail off. The line fell, the MMC core took that for an inserted card and held a wakeup event, and every sleep was cancelled. The board tree therefore keeps `vcc_sd` on, as the PMIC already does in sleep. Wi-Fi does not stay connected across sleep: `rtl8xxxu` has no suspend support, so the USB core unbinds it on suspend and binds it again on resume. iwd then reconnects to the network within about a second, and ssh sessions open across a sleep are dropped. `vcc_wifi` stays on. On a V30 board, the battery gauge's counter falls by about 20 mA while asleep, against several hundred milliamps awake. [Power](../../../services/power/power.c) · [Board tree](variables/r36s-v30/gizlet-r36s-v30.dts)
 
 The RK817 reports its charger offline and the battery `Not charging` while it charges. The R36S power service configuration treats `Not charging` as external power. The launcher uses the battery current to distinguish charging from plugged in. [Board settings](config/gizlet-power.conf)

@@ -1,7 +1,7 @@
 """Hardware profiles included in the R36 image, with the fallback first."""
 
 load(":variables/r36-max2/variant.bzl", MAX2 = "VARIANT")
-load(":variables/r36s/variant.bzl", R36S = "VARIANT")
+load(":variables/r36s-v30/variant.bzl", V30 = "VARIANT")
 
 def _registered(profiles):
     for field in ["name", "hwrev", "dtb"]:
@@ -14,7 +14,7 @@ def _registered(profiles):
             fail("R36 profiles need distinct " + field + " paths")
     return profiles
 
-VARIANTS = _registered([R36S, MAX2])
+VARIANTS = _registered([V30, MAX2])
 
 def variant_file(profile, filename):
     return "variables/%s/%s" % (profile.name, filename)

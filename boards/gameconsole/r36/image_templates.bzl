@@ -21,13 +21,13 @@ def image_templates(profiles, aliases):
     selection = []
     for profile in profiles[1:]:
         selection.append("""if test "${{hwrev}}" = {hwrev} && test -e mmc 1:1 {dtb}; then
-    if test -e mmc 1:1 force-{fallback}; then
+    if test -e mmc 1:1 force-{boot_id}; then
         echo Using {fallback} display override
     else
         setenv gizlet_dtb {dtb}
         setenv gizlet_root {root}
     fi
-fi""".format(hwrev = profile.hwrev, dtb = profile.dtb, fallback = fallback.name, root = profile.root))
+fi""".format(hwrev = profile.hwrev, dtb = profile.dtb, fallback = fallback.name, boot_id = fallback.dtb.removesuffix(".dtb"), root = profile.root))
     _render(
         name = "boot_commands",
         template = "boot/boot.cmd.in",

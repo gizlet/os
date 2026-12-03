@@ -161,7 +161,7 @@ test() {
     if [ "$1" != -e ]; then [ "$@" ]; return; fi
     [ "$2 $3" = "mmc 1:1" ] || exit 1
     case "$4" in
-        force-*) [ "$override" = on ] ;;
+        force-r36s) [ "$override" = on ] ;;
         *) [ "$available" = yes ] && [ -f "$4" ] ;;
     esac
 }

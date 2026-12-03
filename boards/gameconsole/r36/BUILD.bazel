@@ -100,7 +100,7 @@ filegroup(
     ] + [variant_file(p, patch) for p in VARIANTS for patch in p.patches],
 )
 
-# ROCKNIX's RK3326 device trees that gizlet-r36s.dts builds on. rk3326.dtsi
+# ROCKNIX's RK3326 device trees that the board profiles build on. rk3326.dtsi
 # replaces the mainline one, as ROCKNIX's build copies the whole directory.
 filegroup(
     name = "rocknix_dts",
@@ -109,9 +109,9 @@ filegroup(
 
 genrule(
     name = "panel_driver",
-    srcs = [_GENERIC_DSI, "kernel/generic-dsi-profiles.patch"],
+    srcs = [_GENERIC_DSI, "kernel/generic-dsi-full-init.patch"],
     outs = ["parts/panel-generic-dsi.c"],
-    cmd = "cp $(location %s) $@ && chmod u+w $@ && patch -s $@ < $(location kernel/generic-dsi-profiles.patch)" % _GENERIC_DSI,
+    cmd = "cp $(location %s) $@ && chmod u+w $@ && patch -s $@ < $(location kernel/generic-dsi-full-init.patch)" % _GENERIC_DSI,
     target_compatible_with = [":r36"],
 )
 

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 #include "rk3326-gameconsole-r36s.dts"
-#include "panels/r36s-panel0.dtsi"
 #include "panels/r36s-v30-panel4.dtsi"
 
-&internal_display {
-	gizlet,r36s-display-probe;
+/ {
+	model = "Game Console R36S V30";
+	compatible = "gameconsole,r36s-v30", "gameconsole,r35s", "gameconsole,r36s", "rockchip,rk3326";
 };
 
 /*

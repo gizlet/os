@@ -6,10 +6,8 @@ _OTG_PHY = "/syscon@ff2c0000/usb2phy@100/otg-port"
 
 _TREE = {
     "properties": [
-        ["/", "model", "Game Console R36S"],
+        ["/", "model", "Game Console R36S V30"],
         ["/dsi@ff450000/panel@0", "compatible", "rocknix,generic-dsi"],
-        ["/dsi@ff450000/panel@0", "gizlet,r36s-display-probe", ""],
-        ["/dsi@ff450000/panel@0/panel-profiles/st7703", "gizlet,display-ids", "56 33 31 131 18 241"],
         ["/aliases", "mmc1", "/mmc@ff370000"],
         ["/mmc@ff370000", "status", "okay"],
         ["/aliases", "serial2", "/serial@ff160000"],
@@ -30,3 +28,7 @@ _TREE = {
 
 def check(dtb, fdt, check_device_tree):
     check_device_tree(dtb, _TREE)
+    assert fdt(dtb, "/", "compatible", "s").split()[0] == "gameconsole,r36s-v30"
+    description = fdt(dtb, "/dsi@ff450000/panel@0", "panel_description", "s")
+    assert "M clock=58870 horizontal=640,300,202,300 vertical=480,17,12,13 default=1" in description
+    assert "I seq=ff30 I seq=ff52 I seq=ff01" in description

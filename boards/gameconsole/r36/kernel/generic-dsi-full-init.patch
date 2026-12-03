@@ -1,0 +1,50 @@
+--- a/panel-generic-dsi.c
++++ b/panel-generic-dsi.c
+@@ -301 +301 @@
+-        size_t linescnt, i;
++        int linescnt, i;
+@@ -305 +305 @@
+-            dev_err(dev, "failed to read panel_description from device tree %ld\n", linescnt);
++            dev_err(dev, "failed to read panel_description from device tree %d\n", linescnt);
+@@ -312 +312 @@
+-                dev_err(dev, "failed to read panel_description[%ld] from device tree %d\n", i, ret);
++                dev_err(dev, "failed to read panel_description[%d] from device tree %d\n", i, ret);
+@@ -321 +321 @@
+-            dev_dbg(dev, "desc[%ld]: %s", i, line);
++            dev_dbg(dev, "desc[%d]: %s", i, line);
+@@ -376,6 +376,11 @@
+             ret = mipi_dsi_dcs_write(dsi, iseq->dcs, iseq->data, iseq->len);
+             dev_dbg(dev, "iseq %02x len=%d -> %d\n", iseq->dcs, iseq->len, ret);
+         }
++        if (!iseq->read && ret < 0 &&
++            of_property_read_bool(dev->of_node, "gizlet,full-panel-init")) {
++            dev_err(dev, "DSI initialization write failed: %d\n", ret);
++            return ret;
++        }
+         if (iseq->wait) {
+             msleep(iseq->wait);
+         }
+@@ -458,11 +463,13 @@
+-    ret = mipi_dsi_dcs_set_display_on(dsi);
+-    if (ret < 0) {
+-        dev_err(ctx->dev, "Failed to set display on: %d\n", ret);
+-        goto disable_iovcc;
+-    }
+-
+-    ret = mipi_dsi_dcs_exit_sleep_mode(dsi);
+-    if (ret < 0) {
+-        dev_err(ctx->dev, "Failed to exit sleep mode: %d\n", ret);
+-        goto disable_iovcc;
++    if (!of_property_read_bool(ctx->dev->of_node, "gizlet,full-panel-init")) {
++        ret = mipi_dsi_dcs_set_display_on(dsi);
++        if (ret < 0) {
++            dev_err(ctx->dev, "Failed to set display on: %d\n", ret);
++            goto disable_iovcc;
++        }
++
++        ret = mipi_dsi_dcs_exit_sleep_mode(dsi);
++        if (ret < 0) {
++            dev_err(ctx->dev, "Failed to exit sleep mode: %d\n", ret);
++            goto disable_iovcc;
++        }
+     }
