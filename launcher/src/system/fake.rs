@@ -5,7 +5,6 @@ use std::thread::sleep;
 use std::time::Instant;
 
 pub const STORAGE: Storage = Storage { total: 58 << 30, used: 21 << 30, available: 34 << 30 };
-pub const TF2_STORAGE: Storage = Storage { total: 119 << 30, used: 112 << 30, available: 7 << 30 };
 
 /// A USB Ethernet adapter, and Wi-Fi while it is connected.
 pub fn network(wifi: &Result<WifiState, Missing>) -> Vec<Link> {

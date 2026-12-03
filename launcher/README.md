@@ -19,7 +19,7 @@ On Gizlet OS it reads the handheld's controls straight from evdev (BTN_EAST is A
 
 In **Settings → Date & Time → Time Zone**, choose **Automatic (Public IP)** to have the Launcher look up the IANA time zone for your public IP using `ip.guide`. It looks up the time zone again when the device's network connections or addresses change or after an hour, retries a failed lookup after 30 seconds, and keeps the last time zone while the device is offline. Select a time zone in the list to switch back to manual mode.
 
-**Settings → Storage** shows the percentage used, used and total capacity, and available space for the TF1 data partition and the TF2 expansion card. The values refresh while the Launcher runs. A card with less than 10% available uses a warning color, and the TF2 row shows its mount status when no card is mounted.
+**Settings → Storage** shows the percentage used, used and total capacity, and available space for the data partition. The values refresh while the Launcher runs. The usage bar uses a warning color when less than 10% is available.
 
 Brightness and volume change on screen at once and reach the device on the system worker. A device report read before the latest change keeps the value shown, so a slider does not jump back while the device catches up.
 

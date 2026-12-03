@@ -21,7 +21,7 @@ Cards made before local profiles require a full image write. Back up any files y
 - **Handheld power controls.** See battery charge and estimated time remaining, set separate idle sleep timers for battery and charging, and suspend from the Power menu.
 - **Local profiles.** Everyone who plays on the handheld can have a profile with their own Launcher settings, favorites, saves, service state and home folder, while installed apps and services are shared. Switch profiles from Settings; the handheld restarts into the new one.
 - **Network printing.** Find IPP Everywhere and AirPrint printers on the network from **Settings → Printers**, or add one by its `ipp://` address. Set each profile's default printer and paper, print a test page, follow and cancel jobs, and see when a printer is offline, out of paper or jammed. Apps print PDFs with `gizlet print`.
-- **Two-card storage.** The read-only system runs from TF1, and the data partition keeps installed apps, profiles, and settings. TF2 mounts at `/media/tf2` for user files such as games. Settings → Storage shows the capacity and usage of both data volumes.
+- **System storage.** The data partition holds installed apps, profiles and settings. Settings → Storage shows its capacity and usage. Boards define any additional storage mounts they need.
 - **Signed Launcher, Runtime and system updates.** Updates download in the background, even while an app runs. Check the signature, then restart from Settings to try the new pair. If the new Launcher fails to start, the system restores the previous pair.
 
 ## Apps and services
@@ -37,7 +37,7 @@ Install these from the Launcher's Store, or open a Store page below on gizlet.io
 | [Bud Office · 牛马办公室](https://gizlet.io/github.com/gizlet/bud-office) ([source](https://github.com/gizlet/bud-office)) | A pixel office that shows what the Codex and Claude Code sessions on your paired computer are doing |
 | [Gizlet Live](https://gizlet.io/github.com/gizlet/live) ([source](https://github.com/gizlet/live)) | Live TV and radio with preset channels and your own HLS, MP3 or AAC streams. A Flutter example |
 | [Browser](https://gizlet.io/github.com/gizlet/browser) ([source](https://github.com/gizlet/browser)) | A single-page WPE WebKit browser with a gamepad-driven pointer and keyboard |
-| [Emulation Center](https://gizlet.io/github.com/gizlet/emulation-center) ([source](https://github.com/gizlet/emulation-center)) | Installs, updates and opens the emulators below, and points them at the games on TF2 |
+| [Emulation Center](https://gizlet.io/github.com/gizlet/emulation-center) ([source](https://github.com/gizlet/emulation-center)) | Installs, updates and opens the emulators below |
 | [RetroArch](https://gizlet.io/github.com/gizlet/retroarch) ([source](https://github.com/gizlet/retroarch)) | RetroArch with free libretro cores. It ships no games or BIOS files |
 | [PPSSPP](https://gizlet.io/github.com/gizlet/ppsspp) ([source](https://github.com/gizlet/ppsspp)) | PPSSPP built from upstream source. It ships no games or BIOS files |
 

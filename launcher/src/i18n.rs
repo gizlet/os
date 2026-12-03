@@ -394,10 +394,8 @@ strings! {
     LocalAddress => "局域网地址", "Local Address";
     Storage => "存储空间", "Storage";
     StorageTf1 => "TF1 数据分区", "TF1 Data Partition";
-    StorageTf2 => "TF2 扩展卡", "TF2 Expansion Card";
     StorageUsed => "已用 / 总容量", "Used / Total";
     StorageAvailable => "可用空间", "Available";
-    StorageNotMounted => "未挂载", "Not mounted";
     StorageUnavailable => "无法读取容量", "Capacity unavailable";
     Simulated => "模拟设备", "Simulated Devices";
     SimulatedOn => "已开启（GIZLET_FAKE_DEVICES）", "On (GIZLET_FAKE_DEVICES)";
