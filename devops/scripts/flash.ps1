@@ -248,7 +248,7 @@ function Get-BootDrive([int]$number) {
 
 # Files of the user's own on the boot partition that an update keeps: the ssh
 # public keys, and a setup file not yet imported.
-$GizletBootFiles = 'authorized_keys', 'setup.ini'
+$GizletBootFiles = 'authorized_keys', 'setup.ini', 'force-r36s'
 
 # Updates Gizlet OS on disk $disk from the image $raw: writes everything before
 # the data partition, the boot code, U-Boot and the boot and system
@@ -262,6 +262,8 @@ function Update-Card([string]$raw, $disk) {
     $imageSuper = New-Object byte[] 1024
     $cardMbr = New-Object byte[] 512
     $cardSuper = New-Object byte[] 1024
+    $imageModels = New-Object byte[] 512
+    $cardModels = New-Object byte[] 512
     $source = [IO.File]::OpenRead($raw)
     $target = $null
     $lock = $null
@@ -270,6 +272,7 @@ function Update-Card([string]$raw, $disk) {
     $keep = Join-Path ([IO.Path]::GetTempPath()) ('gizlet-boot-files-' + [guid]::NewGuid())
     try {
         [void]$source.Read($imageMbr, 0, 512)
+        if ($source.Read($imageModels, 0, 512) -ne 512) { throw 'Incomplete image header.' }
         $start = [long][BitConverter]::ToUInt32($imageMbr, 486)
         $head = $start * 512
         if ($head -le 0 -or $head % 1MB -ne 0 -or $head + 2048 -gt $source.Length) {
@@ -280,6 +283,7 @@ function Update-Card([string]$raw, $disk) {
         $probe = [IO.FileStream]::new([GizletRawDisk]::Open("\\.\PhysicalDrive$number"), [IO.FileAccess]::ReadWrite)
         try {
             [void]$probe.Read($cardMbr, 0, 512)
+            if ($probe.Read($cardModels, 0, 512) -ne 512) { throw 'Incomplete card header.' }
             [void]$probe.Seek($head + 1024, [IO.SeekOrigin]::Begin)
             [void]$probe.Read($cardSuper, 0, 1024)
         } finally { $probe.Dispose() }
@@ -290,6 +294,18 @@ function Update-Card([string]$raw, $disk) {
         # The user's own files on the boot partition, put back after the write.
         $drive = Get-BootDrive $number
         if ($drive) {
+            $models = [Text.Encoding]::ASCII.GetString($imageModels).TrimEnd([char]0) -split "`n"
+            if ($models[0] -ceq 'GIZLET-UPDATE-MODELS-1' -and
+                [Convert]::ToBase64String($imageModels) -cne [Convert]::ToBase64String($cardModels)) {
+                $log = Join-Path "$drive\" 'gizlet.log'
+                $observed = @(if (Test-Path -LiteralPath $log -PathType Leaf) {
+                    Select-String -LiteralPath $log -CaseSensitive -Pattern '^\[\s*[0-9.]+\] Machine model: (.+)$' |
+                        ForEach-Object { $_.Matches[0].Groups[1].Value }
+                })
+                if ($observed.Count -ne 1 -or ($models | Select-Object -Skip 1) -cnotcontains $observed[0]) {
+                    throw "Cannot verify that this image supports this card's board and display. Keep this card and use a spare card for a fresh installation."
+                }
+            }
             foreach ($file in $GizletBootFiles) {
                 if (Test-Path -LiteralPath "$drive\$file" -PathType Leaf) {
                     if (-not $kept) { New-Item -ItemType Directory $keep | Out-Null }

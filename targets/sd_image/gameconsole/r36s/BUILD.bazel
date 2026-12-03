@@ -1,166 +1,17 @@
-load("//boards/gameconsole/r36s:card.bzl", "R36S_CARD", "R36S_DATA_UUID", "R36S_UBOOT_DTB_NAMES")
-load("//devops/bazel/debian:defs.bzl", "debian_base")
-load("//devops/bazel/rockchip:defs.bzl", "rockchip_sd_image")
-load("//rootfs:rootfs.bzl", "ROOTFS_DEBS", "ROOTFS_DIRECTORIES", "ROOTFS_DISABLE", "ROOTFS_ENABLE", "ROOTFS_EXECUTABLES", "ROOTFS_FILES", "ROOTFS_LICENSES", "ROOTFS_MASK", "ROOTFS_SUITE", "ROOTFS_SYMLINKS")
-load("//targets/sd_image/gameconsole/r36s/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_test", "rockchip_card_test")
-
 package(default_visibility = ["//visibility:public"])
 
-_BOARD = "//boards/gameconsole/r36s:"
-
-_EPOCH = 1704067200
-
-_R36S = [_BOARD + "r36s"]
-
-# The shared Debian base with the R36S's optional services, configuration and notices.
-debian_base(
-    name = "rootfs",
-    out = "parts/rootfs.sqfs",
-    debs = ROOTFS_DEBS,
-    directories = ROOTFS_DIRECTORIES,
-    disable = ROOTFS_DISABLE,
-    enable = ROOTFS_ENABLE + [
-        "gizlet-audio-jack.service",
-        "gizlet-power.service",
-    ],
-    executables = ROOTFS_EXECUTABLES | {
-        "//services/audio-jack:audio-jack": "usr/lib/gizlet/gizlet-audio-jack",
-        "//services/power:power": "usr/lib/gizlet/gizlet-power",
-    },
-    files = ROOTFS_FILES | {
-        "//services/audio-jack:gizlet-audio-jack.service": "usr/lib/systemd/system/gizlet-audio-jack.service",
-        "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
-        "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",
-        "//services/volume-keys:gizlet-volume-keys@.service": "usr/lib/systemd/system/gizlet-volume-keys@.service",
-        _BOARD + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
-        _BOARD + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/r36s.conf",
-        _BOARD + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
-        _BOARD + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/r36s.conf",
-        "@linux_firmware//:LICENCE.rtlwifi_firmware.txt": "usr/share/licenses/linux-firmware/LICENCE.rtlwifi_firmware.txt",
-        "@rkbin//:LICENSE": "usr/share/licenses/rockchip-rkbin",
-        "//third_party/linux:COPYING": "usr/share/licenses/linux/COPYING",
-        "//third_party/linux:GPL-2.0": "usr/share/licenses/linux/LICENSES/preferred/GPL-2.0",
-        "//third_party/linux:Linux-syscall-note": "usr/share/licenses/linux/LICENSES/exceptions/Linux-syscall-note",
-        "//third_party/u-boot:README": "usr/share/licenses/u-boot/README",
-        "//third_party/u-boot:gpl-2.0.txt": "usr/share/licenses/u-boot/gpl-2.0.txt",
-    },
-    mask = ROOTFS_MASK,
-    source_date_epoch = _EPOCH,
-    suite = ROOTFS_SUITE,
-    symlinks = ROOTFS_SYMLINKS,
-    target_compatible_with = _R36S,
-)
-
-# The card carries the R36S tree as r36s.dtb for boot.scr, and under every
-# revision-dependent name the legacy U-Boot loads; see card.bzl.
-[genrule(
-    name = "uboot_" + dtb_name.removesuffix(".dtb"),
-    srcs = [_BOARD + "r36s.dtb"],
-    outs = ["parts/" + dtb_name],
-    cmd = "cp $< $@",
-    target_compatible_with = _R36S,
-) for dtb_name in R36S_UBOOT_DTB_NAMES]
-
-_CARD_FILES = {
-    _BOARD + "idbloader.img": "idbloader.img",
-    _BOARD + "uboot.img": "uboot.img",
-    _BOARD + "trust.img": "trust.img",
-    _BOARD + "boot.scr": "boot.scr",
-    _BOARD + "Image": "Image",
-    _BOARD + "r36s.dtb": "r36s.dtb",
-    ":parts/rootfs.sqfs": "rootfs.sqfs",
-    "//runtime:gizlet-runtime-1": "gizlet-runtime-1.sqfs",
-} | {
-    ":parts/" + dtb_name: dtb_name
-    for dtb_name in R36S_UBOOT_DTB_NAMES
-}
-
-rockchip_sd_image(
+alias(
     name = "gizlet-os-r36s",
-    out = "gizlet-os-r36s.img",
-    inputs = _CARD_FILES,
-    layout = _BOARD + "sdcard.cfg",
-    layout_image = "sdcard.img",
-    source_date_epoch = _EPOCH,
-    target_compatible_with = _R36S,
+    actual = "//targets/sd_image/gameconsole/r36:gizlet-os-r36",
 )
 
-rockchip_card_test(
-    name = "image_test",
-    bl31 = _BOARD + "bl31",
-    boot_command = _BOARD + "boot/boot.cmd",
-    card = R36S_CARD,
-    image = ":gizlet-os-r36s",
-    tags = ["manual"],
-    target_compatible_with = _R36S,
-    trust_checksum = _BOARD + "boot/trust.sha256",
-)
-
-gizlet_rootfs_test(
-    name = "rootfs_test",
-    booter = "//services/session:booter",
-    data_uuid = R36S_DATA_UUID,
-    flash = "//devops/scripts:flash.sh",
-    image = ":gizlet-os-r36s",
-    licenses = ROOTFS_LICENSES + [
-        "linux-firmware/LICENCE.rtlwifi_firmware.txt",
-        "linux/COPYING",
-        "linux/LICENSES/exceptions/Linux-syscall-note",
-        "linux/LICENSES/preferred/GPL-2.0",
-        "rockchip-rkbin",
-        "u-boot/README",
-        "u-boot/gpl-2.0.txt",
-    ],
-    tags = ["manual"],
-    target_compatible_with = _R36S,
-)
-
-gizlet_qemu_test(
-    name = "boot_test",
-    size = "medium",
-    timeout = "long",
-    flash = "//devops/scripts:flash.sh",
-    image = ":gizlet-os-r36s",
-    tags = ["manual"],
-    target_compatible_with = _R36S,
-)
-
-# Prints to fake IPP Everywhere, AirPrint and IPP/1.1 printers over QEMU's
-# user network: faults, cancellation, restarts and lost answers.
-gizlet_qemu_test(
-    name = "print_test",
-    size = "medium",
-    timeout = "eternal",
-    flash = "//devops/scripts:flash.sh",
-    image = ":gizlet-os-r36s",
-    printing = True,
-    tags = ["manual"],
-    target_compatible_with = _R36S,
-)
-
-gizlet_qemu_test(
-    name = "ota_test",
-    size = "medium",
-    timeout = "long",
-    flash = "//devops/scripts:flash.sh",
-    image = ":gizlet-os-r36s",
-    ota = True,
-    tags = ["manual"],
-    target_compatible_with = _R36S,
-)
-
-genrule(
-    name = "gizlet-os-r36s_gz",
-    srcs = [":gizlet-os-r36s"],
-    outs = ["release/gizlet-os-r36s.img.gz"],
-    cmd = "gzip -9 -n -c $< > $@",
-    target_compatible_with = _R36S,
-)
-
-genrule(
-    name = "release",
-    srcs = [":gizlet-os-r36s_gz"],
-    outs = ["release/SHA256SUMS"],
-    cmd = "(cd $$(dirname $<) && shasum -a 256 $$(basename $<)) > $@",
-    target_compatible_with = _R36S,
-)
+[test_suite(
+    name = target,
+    tests = ["//targets/sd_image/gameconsole/r36:" + target],
+) for target in [
+    "image_test",
+    "rootfs_test",
+    "boot_test",
+    "ota_test",
+    "print_test",
+]]

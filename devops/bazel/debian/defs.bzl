@@ -79,6 +79,8 @@ def _single(target, what):
 
 def _debian_base_impl(ctx):
     inputs = {ctx.file._script: "build_base.sh"}
+    if ctx.file.kernel_modules:
+        inputs[ctx.file.kernel_modules] = "kernel-modules.tar"
     for deb in ctx.files.debs:
         inputs[deb] = "debs/" + deb.basename
     for attr, prefix in ((ctx.attr.files, "files/"), (ctx.attr.executables, "executables/")):
@@ -131,6 +133,7 @@ machine ID are removed, so every boot of a card creates its own.
         "enable": attr.string_list(),
         "executables": attr.label_keyed_string_dict(allow_files = True),
         "files": attr.label_keyed_string_dict(allow_files = True),
+        "kernel_modules": attr.label(allow_single_file = [".tar"]),
         "mask": attr.string_list(),
         "out": attr.output(mandatory = True),
         "source_date_epoch": attr.int(default = 1704067200),

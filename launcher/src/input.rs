@@ -347,7 +347,9 @@ impl Controls {
         let mut display_only = RawPad::default();
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         let own = {
-            self.evdev.poll(time);
+            let mut presses = RawPad::default();
+            self.evdev.poll(time, &mut presses);
+            actions_of(&presses, swap_ab, &mut input.pressed);
             self.evdev.state(&mut pad, &mut display_only)
         };
         #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
@@ -364,13 +366,26 @@ impl Controls {
         let mut down = Vec::new();
         actions_of(&pad, swap_ab, &mut down);
         actions_of(&keys, false, &mut down);
+        self.update_buttons(&mut input, &down, dt);
 
+        let mut raw = pad;
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        raw.merge(&display_only);
+        raw.merge(&keys);
+        (input, raw)
+    }
+
+    fn update_buttons(&mut self, input: &mut Input, down: &[Action], dt: f32) {
         let mut held_for = Vec::new();
         for a in Action::ALL {
             if !down.contains(&a) {
                 continue;
             }
             input.held.push(a);
+            if input.pressed(a) {
+                held_for.push((a, 0.0, REPEAT_DELAY));
+                continue;
+            }
             match self.held_for.iter().find(|(h, _, _)| *h == a) {
                 None => {
                     input.pressed.push(a);
@@ -387,18 +402,45 @@ impl Controls {
             }
         }
         self.held_for = held_for;
-
-        let mut raw = pad;
-        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-        raw.merge(&display_only);
-        raw.merge(&keys);
-        (input, raw)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_pad_taps_type_without_a_held_frame() {
+        let mut controls = Controls::default();
+        let mut keyboard = crate::keyboard::Keyboard::passphrase("Wi-Fi".into(), "test".into());
+        for frame in 0..2 {
+            let mut presses = RawPad::default();
+            presses.set(Button::B);
+            let mut input = Input::default();
+            actions_of(&presses, true, &mut input.pressed);
+            controls.update_buttons(&mut input, &[], 0.05);
+            assert_eq!(input.pressed, [Action::A]);
+            assert!(input.held.is_empty());
+            keyboard.a_input(input.pressed(Action::A), input.held(Action::A), frame as f64 * 0.05);
+        }
+        assert_eq!(keyboard.text, "qq");
+    }
+
+    #[test]
+    fn captured_press_and_held_state_start_one_repeat_timer() {
+        let mut controls = Controls::default();
+        let mut input = Input { pressed: vec![Action::Right], ..Input::default() };
+        controls.update_buttons(&mut input, &[Action::Right], 0.1);
+        assert_eq!(input.pressed, [Action::Right]);
+        let mut held = Input::default();
+        controls.update_buttons(&mut held, &[Action::Right], 0.2);
+        assert!(held.pressed.is_empty());
+        controls.update_buttons(&mut Input::default(), &[], 0.05);
+        let mut tapped = Input { pressed: vec![Action::Right], ..Input::default() };
+        controls.update_buttons(&mut tapped, &[], 0.05);
+        assert_eq!(tapped.pressed, [Action::Right]);
+        assert!(tapped.held.is_empty());
+    }
 
     #[test]
     fn keys_type_in_text_mode_except_the_arrows() {

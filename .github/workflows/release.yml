@@ -36,7 +36,7 @@ jobs:
           printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
 
   publish:
-    name: Build, test and publish release (R36S)
+    name: Build, test and publish release (R36)
     needs: verify
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
@@ -60,18 +60,18 @@ jobs:
           disk-cache: release-arm64
       - name: Build, test and stage unsigned artifacts
         run: |
-          board=//targets/sd_image/gameconsole/r36s
+          board=//targets/sd_image/gameconsole/r36
           # One test at a time: QEMU guests running side by side on the hosted
           # runner's four cores are slowed past the tests' own waits.
-          bazel test --config=r36s --test_output=errors --local_test_jobs=1 \
+          bazel test --config=r36 --test_output=errors --local_test_jobs=1 \
             "$board:image_test" "$board:rootfs_test" "$board:boot_test" "$board:ota_test" \
             "$board:print_test" //devops/scripts:flash_test
-          bazel build --config=r36s --define "gizlet_release_version=${GITHUB_REF_NAME#v}" \
-            "$board:gizlet-os-r36s_gz" //runtime:gizlet-runtime-1 \
+          bazel build --config=r36 --define "gizlet_release_version=${GITHUB_REF_NAME#v}" \
+            "$board:gizlet-os-r36_gz" //runtime:gizlet-runtime-1 \
             //launcher:gizlet-launcher //launcher:gizlet-cli
           test "$(unsquashfs -cat bazel-bin/runtime/gizlet-runtime-1.sqfs release-tag)" = "$GITHUB_REF_NAME"
           mkdir -p "$RUNNER_TEMP/os-build"
-          cp -L bazel-bin/targets/sd_image/gameconsole/r36s/release/gizlet-os-r36s.img.gz \
+          cp -L bazel-bin/targets/sd_image/gameconsole/r36/release/gizlet-os-r36.img.gz \
             bazel-bin/runtime/gizlet-runtime-1.sqfs \
             bazel-bin/launcher/gizlet-launcher bazel-bin/launcher/gizlet-cli \
             "$RUNNER_TEMP/os-build/"

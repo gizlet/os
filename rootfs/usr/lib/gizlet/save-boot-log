@@ -43,6 +43,12 @@ late_state() {
     echo '== Gizlet OS state 15 s after boot'
     echo '== input devices'
     cat /proc/bus/input/devices
+    echo '== sound cards'
+    cat /proc/asound/cards /proc/asound/pcm 2>/dev/null
+    for card in /proc/asound/card[0-9]*; do
+        [ -r "$card/id" ] || continue
+        amixer -c "${card##*card}" scontents 2>/dev/null
+    done
     echo '== usb devices'
     for d in /sys/bus/usb/devices/*; do
         [ -e "$d/idVendor" ] || continue

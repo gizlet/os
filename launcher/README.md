@@ -19,7 +19,7 @@ On Gizlet OS it reads the handheld's controls straight from evdev (BTN_EAST is A
 
 In **Settings → Date & Time → Time Zone**, choose **Automatic (Public IP)** to have the Launcher look up the IANA time zone for your public IP using `ip.guide`. It looks up the time zone again when the device's network connections or addresses change or after an hour, retries a failed lookup after 30 seconds, and keeps the last time zone while the device is offline. Select a time zone in the list to switch back to manual mode.
 
-**Settings → Storage** shows the percentage used, used and total capacity, and available space for the TF1 data partition and the TF2 expansion card. The values refresh while the Launcher runs. A card with less than 10% available uses a warning color, and the TF2 row shows its mount status when no card is mounted.
+**Settings → Storage** shows the percentage used, used and total capacity, and available space for the data partition. The values refresh while the Launcher runs. The usage bar uses a warning color when less than 10% is available.
 
 Brightness and volume change on screen at once and reach the device on the system worker. A device report read before the latest change keeps the value shown, so a slider does not jump back while the device catches up.
 
@@ -278,7 +278,7 @@ A Launcher release contains the UI, its start script, and `bin/cli`. On boot, Gi
 Build both card binaries and use an OpenSSH release signing key to pack them:
 
 ```sh
-bazel build --config=r36s //launcher:gizlet-launcher //launcher:gizlet-cli
+bazel build --config=r36 //launcher:gizlet-launcher //launcher:gizlet-cli
 ./launcher/pack_release.sh 0.2.0 /path/to/signing-key bazel-bin/launcher/gizlet-launcher bazel-bin/launcher/gizlet-cli gizlet-launcher-0.2.0.gizlet
 ```
 
@@ -306,7 +306,7 @@ Keys: arrows, Enter or K (A), Escape or J (B), I (X), U (Y), Q/E (L/R), = (Start
 ## Building for the card
 
 ```sh
-bazel build --config=r36s //launcher:gizlet-launcher //launcher:gizlet-cli
+bazel build --config=r36 //launcher:gizlet-launcher //launcher:gizlet-cli
 ```
 
 On the card the launcher draws with OpenGL ES 3.0 through Gizlet runtime 1's raylib and Mesa: Panfrost on the R36S's GPU, llvmpipe on the CPU where there is no GPU driver. It links the runtime's `libraylib.so` (`//runtime:raylib`, built from the same vendored raylib-sys sources as its bindings), and [start.sh](start.sh), installed as its boot entry, runs it through the runtime's `gizlet-run`. It draws 60 frames a second while anything moves. Four seconds after the last input the focus stops pulsing and the screen stands still: it is drawn again only for input, a device report or the clock, about once a second, so an idle launcher leaves the CPU and GPU asleep. On the R36S this cut the idle draw from about 790 to 530 mA. [Build](build_card.sh) · [Runtime](../runtime/README.md)

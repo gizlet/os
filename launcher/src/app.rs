@@ -3486,13 +3486,6 @@ impl App {
                 } else {
                     items.push(Item::info(t(primary), t(T::StorageUnavailable)));
                 }
-                if handheld {
-                    match snap.tf2_storage {
-                        Ok(storage) => self.storage_items(&mut items, T::StorageTf2, storage),
-                        Err(Missing::NoHardware) => items.push(Item::info(t(T::StorageTf2), t(T::StorageNotMounted))),
-                        Err(_) => items.push(Item::info(t(T::StorageTf2), t(T::StorageUnavailable))),
-                    }
-                }
             }
             Category::System => {
                 self.update_items(&mut items);
@@ -4014,27 +4007,21 @@ mod tests {
     }
 
     #[test]
-    fn storage_settings_show_when_tf2_is_unmounted() {
+    fn storage_settings_show_data_partition_usage() {
         let prefix = test_prefix("storage");
         let mut app = App::with_prefix(prefix.clone(), None);
         let mut snapshot = crate::system::probe(std::env::temp_dir());
         snapshot.simulated = true;
         snapshot.storage = Some(Storage { total: 10 << 30, used: 5 << 30, available: 4 << 30 });
-        snapshot.tf2_storage = Ok(Storage { total: 20 << 30, used: 19 << 30, available: 1 << 30 });
         app.snapshot = Some(snapshot);
         let items = app.settings_items(Category::Storage);
         assert!(items.contains(&Item::info(app.t(T::StorageUsed), "5.0 GB / 10.0 GB")));
         assert!(items.contains(&Item::info(app.t(T::StorageAvailable), "4.0 GB")));
         assert!(items.contains(&Item::new(
             ItemId::None,
-            app.t(T::StorageTf2),
-            ItemValue::Bar { value: "95%".into(), fraction: 0.95, warn: true },
+            app.t(T::StorageTf1),
+            ItemValue::Bar { value: "50%".into(), fraction: 0.5, warn: false },
         )));
-
-        app.snapshot.as_mut().unwrap().tf2_storage = Err(Missing::NoHardware);
-        let items = app.settings_items(Category::Storage);
-        assert!(items.contains(&Item::info(app.t(T::StorageTf2), app.t(T::StorageNotMounted))));
-        assert!(!items.contains(&Item::info(app.t(T::StorageAvailable), "1.0 GB")));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

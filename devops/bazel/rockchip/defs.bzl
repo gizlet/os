@@ -95,6 +95,12 @@ def _kernel(ctx):
         fail("extra_dtb_targets and extra_dtbs must have the same length")
     inputs = [ctx.file.archive, ctx.file.config] + ctx.files.patches + ctx.files.dts_files + ctx.files.dts_dirs + ctx.files.builtin_sources
     outputs = [ctx.outputs.image, ctx.outputs.dtb] + ctx.outputs.extra_dtbs
+    if ctx.outputs.modules_tar or ctx.file.module_archive or ctx.file.module_packager:
+        if not (ctx.outputs.modules_tar and ctx.file.module_archive and ctx.file.module_packager):
+            fail("Set module_archive, module_packager and modules_tar together")
+        inputs += [ctx.file.module_archive, ctx.file.module_packager]
+        params += [["module_archive", ctx.file.module_archive.path], ["module_packager", ctx.file.module_packager.path]]
+        outputs.append(ctx.outputs.modules_tar)
     return _stage(ctx, "Kernel", inputs, outputs, params)
 
 rockchip_linux_kernel = rule(
@@ -110,6 +116,9 @@ rockchip_linux_kernel = rule(
         "image": attr.output(mandatory = True),
         "dtb": attr.output(mandatory = True),
         "extra_dtbs": attr.output_list(),
+        "module_archive": attr.label(allow_single_file = True),
+        "module_packager": attr.label(allow_single_file = True),
+        "modules_tar": attr.output(),
     },
 )
 

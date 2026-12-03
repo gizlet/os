@@ -51,5 +51,5 @@ This command accepts local images and requires a compatible runtime 1 build. Ins
 The probe requests an OpenGL ES 3.0 context. The R36S should report `Mali-G31 (Panfrost)` on `/dev/dri/renderD128`. QEMU, without a render node, reports llvmpipe on EGL's surfaceless platform. [Build](build_runtime.sh) · [Probe](gl-info.c)
 
 ```sh
-bazel build --config=r36s //runtime:gizlet-runtime-1
+bazel build --config=r36 //runtime:gizlet-runtime-1
 ```

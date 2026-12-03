@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}"
-BOARD = Path("boards/gameconsole/r36s")
+BOARD = Path("boards/gameconsole/r36")
 
 
 def artifact(output, path):
@@ -26,7 +26,7 @@ def artifact(output, path):
 
 def assemble(tag, commit, build, output, signing_key):
     version = tag[1:]
-    image = BOARD / "gizlet-os-r36s.img.gz"
+    image = BOARD / "gizlet-os-r36.img.gz"
     checksum = BOARD / "SHA256SUMS"
     runtime = Path("runtime/gizlet-runtime-1.sqfs")
     launcher = Path(f"launcher/gizlet-launcher-{version}.gizlet")
@@ -43,7 +43,7 @@ def assemble(tag, commit, build, output, signing_key):
         "commit": commit,
         "boards": {
             "gameconsole": {
-                "r36s": {
+                "r36": {
                     "image": {"path": image.as_posix(), "checksum": checksum.as_posix(),
                               "sha256": packed["sha256"], "bytes": packed["bytes"]},
                 },

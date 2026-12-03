@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+amixer -q sset 'Playback Mux' HP
+exec /usr/lib/gizlet/gizlet-audio-jack 'Internal Speakers' off on

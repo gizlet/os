@@ -1,5 +1,6 @@
 //! What the System and Storage pages show about the machine.
 
+#[cfg(target_os = "linux")]
 use super::Missing;
 use std::path::Path;
 
@@ -117,14 +118,6 @@ pub fn storage(_root: &Path) -> Option<Storage> {
     None
 }
 
-pub fn tf2_storage() -> Result<Storage, Missing> {
-    #[cfg(target_os = "linux")]
-    if cfg!(feature = "gizlet-os") {
-        return mounted_storage("/media/tf2");
-    }
-    Err(Missing::NoHardware)
-}
-
 #[cfg(target_os = "linux")]
 fn mounted_storage(path: &str) -> Result<Storage, Missing> {
     use std::os::fd::AsRawFd;
@@ -188,15 +181,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn rejects_the_root_filesystem_when_the_card_is_unmounted() {
+    fn requires_the_data_directory_to_be_a_mount_point() {
         let mounts = "21 1 179:2 / / ro - ext4 /dev/mmcblk0p2 ro\n\
-            38 21 179:3 / /data rw - ext4 /dev/mmcblk0p3 rw\n\
-            42 21 179:9 / /media/tf2 rw - exfat /dev/mmcblk1p1 rw";
+            38 21 179:3 / /data rw - ext4 /dev/mmcblk0p3 rw";
         assert!(is_mounted_at(mounts, "/data", "38"));
-        assert!(is_mounted_at(mounts, "/media/tf2", "42"));
-        assert!(!is_mounted_at(mounts, "/media/tf2", "21"));
         assert!(!is_mounted_at(mounts, "/data", "21"));
-        assert!(!is_mounted_at(mounts, "/media/tf2/roms", "42"));
+        assert!(!is_mounted_at(mounts, "/data/device", "38"));
         assert!(mounted_storage("/").is_ok());
     }
 }

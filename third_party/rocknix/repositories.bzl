@@ -14,6 +14,7 @@ _RAW = "https://raw.githubusercontent.com/gizlet/rocknix/%s/" % _COMMIT
 
 _FILES = {
     "projects/ROCKNIX/devices/RK3326/linux/dts/rockchip/rk3326-device-group-r36.dtsi": "c10b8c5eb2e0e030f4ee11562044f5348f5de62285f24de5b500ba11729dcbe6",
+    "projects/ROCKNIX/devices/RK3326/linux/dts/rockchip/rk3326-gameconsole-eeclone.dts": "0cd0839c221683d92b85c34ed07519186bed55af5435979e1d987c3b52769aaf",
     "projects/ROCKNIX/devices/RK3326/linux/dts/rockchip/rk3326-gameconsole-r36s.dts": "4062ff07b3371d33eecbd9673285d7c03c6c256b2d9cc043f9f7144bd3dbd3df",
     "projects/ROCKNIX/devices/RK3326/linux/dts/rockchip/rk3326-gameconsole-r3xs.dtsi": "505ca1a7e213dd15d10630b895db2a044f892d913f146d7d0a5a5ead00a4d771",
     "projects/ROCKNIX/devices/RK3326/linux/dts/rockchip/rk3326.dtsi": "f8efedadd2d9df56c558f1815836d99c333d9fad9b5d7b048b958fbc1f5c5e7e",

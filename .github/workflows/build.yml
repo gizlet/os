@@ -46,8 +46,8 @@ jobs:
       pull_request_number: ${{ inputs.pull_request_number }}
       head_sha: ${{ inputs.head_sha }}
 
-  r36s:
-    name: Bazel (R36S)
+  r36:
+    name: Bazel (R36)
     needs: start
     if: >-
       !cancelled() && (
@@ -123,28 +123,29 @@ jobs:
           } >> "$HOME/.bazelrc"
 
       - name: Build the system card image
-        run: bazel build --config=r36s //targets/sd_image/gameconsole/r36s:gizlet-os-r36s
+        run: bazel build --config=r36 //targets/sd_image/gameconsole/r36:gizlet-os-r36
 
       - name: Test the image and boot it in QEMU
         run: >-
-          bazel test --config=r36s --test_output=errors
-          //targets/sd_image/gameconsole/r36s:image_test
-          //targets/sd_image/gameconsole/r36s:boot_test
-          //targets/sd_image/gameconsole/r36s:ota_test
-          //targets/sd_image/gameconsole/r36s:print_test
+          bazel test --config=r36 --test_output=errors
+          //boards/gameconsole/r36:storage_test
           //devops/scripts:flash_test
+          //targets/sd_image/gameconsole/r36:image_test
+          //targets/sd_image/gameconsole/r36:boot_test
+          //targets/sd_image/gameconsole/r36:ota_test
+          //targets/sd_image/gameconsole/r36:print_test
 
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bazel-testlogs
-          path: bazel-testlogs/targets/sd_image/gameconsole/r36s/*/test.log
+          path: bazel-testlogs/targets/sd_image/gameconsole/r36/*/test.log
           if-no-files-found: ignore
           retention-days: 7
 
   finish:
-    needs: [start, r36s]
+    needs: [start, r36]
     if: always() && needs.start.outputs.run == 'true'
     permissions:
       checks: write
@@ -154,4 +155,4 @@ jobs:
     with:
       check_run_id: ${{ needs.start.outputs.check_run_id }}
       comment_id: ${{ needs.start.outputs.comment_id }}
-      result: ${{ needs.r36s.result }}
+      result: ${{ needs.r36.result }}

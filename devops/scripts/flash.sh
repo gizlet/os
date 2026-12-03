@@ -294,6 +294,17 @@ update_card() {
     ${sudo} dd if="${target}" bs=512 skip=$((start + 2)) count=2 2>/dev/null > "${work}/card-super"
     updated_mbr "${work}/image-mbr" "${work}/card-mbr" "${work}/image-super" "${work}/card-super" "${work}/mbr" ||
         die "${disk} does not hold Gizlet OS laid out as this image, so it cannot be updated; nothing was written. Use --erase only to replace the whole card."
+    dd if="${raw}" of="${work}/image-models" bs=512 skip=1 count=1 2>/dev/null
+    ${sudo} dd if="${target}" bs=512 skip=1 count=1 2>/dev/null > "${work}/card-models"
+    if LC_ALL=C grep -aqx 'GIZLET-UPDATE-MODELS-1' "${work}/image-models" && ! cmp -s "${work}/image-models" "${work}/card-models"; then
+        mount_boot ro || die 'Cannot read the installed board model. The card was left untouched.'
+        local model
+        model=$(LC_ALL=C sed -n 's/^\[[[:space:]]*[0-9.]*\] Machine model: //p' "$boot_dir/gizlet.log") || model=''
+        unmount_boot || die 'Cannot unmount the boot partition. The card was left untouched.'
+        if [ -z "$model" ] || [[ $model == *$'\n'* ]] || ! tr -d '\000' < "${work}/image-models" | tail -n +2 | grep -Fx -- "$model" >/dev/null; then
+            die "Cannot verify that this image supports this card's board and display. Keep this card and use a spare card for a fresh installation."
+        fi
+    fi
     save_boot_files
     { cat "${work}/mbr"; dd if="${raw}" bs=512 skip=1 count=2047 2>/dev/null; } > "${work}/first"
     say "Updating ${target} ..."
@@ -343,7 +354,7 @@ updated_mbr() {
 
 # Files of the user's own on the boot partition that an update keeps: the ssh
 # public keys, and a setup file not yet imported.
-BOOT_FILES='authorized_keys setup.ini'
+BOOT_FILES='authorized_keys setup.ini force-r36s'
 
 # boot_partition: partition 1 of ${disk}, the FAT boot partition.
 boot_partition() {
