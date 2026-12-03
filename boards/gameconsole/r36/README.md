@@ -8,6 +8,8 @@ Each model owns its boot revision, device tree, panel profiles, disk rules and h
 
 For an R36S with an ST7703 display, keep the earlier image that includes its panel initialization sequence.
 
+Use the card writers from this release for local updates. They compare the supported model list in the image with the one on the card. For a legacy card they check the machine model recorded by Linux in `gizlet.log` on the boot partition. An older image that reports only “Game Console R36S” can run several panels, so the writer refuses the update. To try the release on a known V30 in that situation, use a spare card and keep the original.
+
 Install the [Gizlet desktop app](https://gizlet.io/install) for macOS or Windows. Download the R36 image in the app and use Flash to write a spare microSD card. Keep the stock TF1 as a backup. A full write erases the selected card. For a compatible Gizlet OS card, choose the update that keeps the data partition. [Display support](#display-support)
 
 ## Local images and display validation

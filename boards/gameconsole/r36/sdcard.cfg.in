@@ -35,6 +35,12 @@ image sdcard.img {
         disk-signature = 0x36335030
         fill = true
     }
+    partition update-models {
+        in-partition-table = false
+        offset = 512
+        size = 512
+        image = "update-models"
+    }
     partition loader {
         in-partition-table = false
         offset = 32K

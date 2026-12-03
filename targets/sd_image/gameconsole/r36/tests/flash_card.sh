@@ -17,6 +17,14 @@ trap 'rm -rf "${work}"' EXIT
 sudo=''
 if [ -n "${update}" ]; then
     raw=${image} target=${card} disk=${card} os=linux
+    mount_boot() {
+        boot_dir="$work/boot"
+        mkdir -p "$boot_dir"
+        local boot_start
+        boot_start=$(u32 "$work/card-mbr" 454)
+        mcopy -i "$target@@$((boot_start * 512))" ::gizlet.log "$boot_dir/" 2>/dev/null || :
+    }
+    unmount_boot() { :; }
     save_boot_files() { kept=''; }
     restore_boot_files() { :; }
     update_card

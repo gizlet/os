@@ -27,6 +27,7 @@ platform(
 
 exports_files([
     "boot/trust.sha256",
+    "boot/update-models",
     "config/80-gizlet-volume-keys.rules",
     "config/gizlet-audio-jack.conf",
     "config/route-audio",

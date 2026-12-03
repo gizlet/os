@@ -196,6 +196,9 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="card-test-"))
     with image.open("rb") as card:
         mbr = check_mbr(card, config)
+        card.seek(SECTOR)
+        marker = card.read(SECTOR).rstrip(b"\0").decode("ascii").splitlines()
+        assert marker[0] == "GIZLET-UPDATE-MODELS-1"
         disk_id, = struct.unpack_from("<I", mbr, 440)
         # The immutable system and the mutable data filesystem may both use MBR type 0x83.
         # Identify the actual SquashFS by its on-card superblock at the listed partition offset.
@@ -238,11 +241,14 @@ def main():
     script, commands = (work / files["script"]).read_bytes(), boot_cmd.read_bytes()
     check_script(script, commands)
     profiles = config["profiles"]
+    models = []
     for profile, validator in zip(profiles, validators, strict=True):
         tree = profile["dtb"]
         if tree != files["dtb"]:
             run("mcopy", "-i", work / "boot.vfat", "::" + tree, work / tree)
         runpy.run_path(validator)["check"](str(work / tree), fdt, check_device_tree)
+        models.append(fdt(str(work / tree), "/", "model"))
+    assert marker[1:] == models, "card update allowlist differs from the installed device trees"
     check_boot_selection(commands, work, files, profiles, root_option)
     print(f"Active root {root_option}")
     print(f"BL31 primary and backup match ELF PT_LOAD segments and pinned digest {golden}")

@@ -68,6 +68,7 @@ debian_base(
 ) for dtb_name in R36_UBOOT_DTB_NAMES]
 
 _CARD_FILES = {
+    _BOARD + "boot/update-models": "update-models",
     _BOARD + "idbloader.img": "idbloader.img",
     _BOARD + "uboot.img": "uboot.img",
     _BOARD + "trust.img": "trust.img",
