@@ -1,20 +1,23 @@
-# Writes Gizlet OS to a TF card for the R36 family, on Windows.
-#
-# In PowerShell opened as Administrator:
-#   irm https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36/flash.ps1 | iex
-#
-# It asks for a language and the card's disk, downloads the R36 image from
-# the latest release and verifies its SHA-256 before writing. An update replaces
-# the boot and system partitions and keeps the data partition, with the
-# installed programs, saves, Wi-Fi networks and settings, is kept. Otherwise
-# everything on the card is erased, which takes three confirmations: the disk
-# number, a yes, and the disk's name typed out.
-#
-# Optional environment variables:
-#   GIZLET_LANG      en or zh, to skip the language question
-#   GIZLET_IMAGE     a local .img or .img.gz to write instead of downloading
-#   GIZLET_MODE      update or erase, to skip the question for a Gizlet OS card
-#   GIZLET_RELEASE   another release download URL
+[CmdletBinding(PositionalBinding=$false)]
+param(
+    [string]$Image,
+    [Nullable[uint32]]$DiskNumber,
+    [ValidateSet('update', 'erase')][string]$Mode
+)
+
+if (-not $Image -or $null -eq $DiskNumber -or -not $Mode) {
+    throw 'Usage: flash.ps1 -Image FILE -DiskNumber N -Mode update|erase'
+}
+
+function Assert-TargetDisk($disk) {
+    $now = Get-Disk -Number $disk.Number
+    if ($now.IsBoot -or $now.IsSystem -or $now.BusType -notin 'USB', 'SD', 'MMC') {
+        throw 'Expected an external or removable data disk.'
+    }
+    if ($now.BusType -ne $disk.BusType -or $now.Size -ne $disk.Size -or $now.UniqueId -ne $disk.UniqueId) {
+        throw "Disk $($disk.Number) changed since it was selected."
+    }
+}
 
 # Extends partition 3 of the image's MBR in $mbr, the data partition and the
 # last one, to the end of a disk of $diskBytes (aligned down to 1 MiB; MBR
@@ -25,7 +28,7 @@ function Grow-DataPartition([byte[]]$mbr, [long]$diskBytes) {
     $sectors = [long][math]::Floor($diskBytes / 512 / 2048) * 2048 - $start
     if ($start + $sectors -gt 4294967295) { $sectors = 4294967295 - $start }
     if ($mbr[$entry + 4] -ne 0x83 -or $start -le 0 -or $sectors -le 0) {
-        throw 'Unexpected partition table in the image. / 镜像的分区表不符合预期。'
+        throw 'Unexpected partition table in the image.'
     }
     [Array]::Copy([BitConverter]::GetBytes([uint32]$sectors), 0, $mbr, $entry + 12, 4)
 }
@@ -270,7 +273,7 @@ function Update-Card([string]$raw, $disk) {
         $start = [long][BitConverter]::ToUInt32($imageMbr, 486)
         $head = $start * 512
         if ($head -le 0 -or $head % 1MB -ne 0 -or $head + 2048 -gt $source.Length) {
-            throw (M 'Unexpected partition table in the image.' '镜像的分区表不符合预期。')
+            throw 'Unexpected partition table in the image.'
         }
         [void]$source.Seek($head + 1024, [IO.SeekOrigin]::Begin)
         [void]$source.Read($imageSuper, 0, 1024)
@@ -282,7 +285,7 @@ function Update-Card([string]$raw, $disk) {
         } finally { $probe.Dispose() }
         $mbr = Get-UpdatedMbr $imageMbr $cardMbr $imageSuper $cardSuper
         if (-not $mbr) {
-            throw (M "$diskName does not hold Gizlet OS laid out as this image, so it cannot be updated; nothing was written. Run this again and choose to erase it." "$diskName 上的 Gizlet OS 与这个镜像的分区布局不一致，无法只更新系统；没有写入任何内容。请重新运行并选择清空整张卡。")
+            throw "$diskName does not hold Gizlet OS laid out as this image, so it cannot be updated; nothing was written. Use -Mode erase only to replace the whole card."
         }
         # The user's own files on the boot partition, put back after the write.
         $drive = Get-BootDrive $number
@@ -296,10 +299,11 @@ function Update-Card([string]$raw, $disk) {
             }
         } else {
             # The update rewrites the boot partition, so its files must be kept first.
-            throw (M "Cannot read $diskName to preserve your boot partition files." "无法读取 $diskName 来保留启动分区的个人文件。")
+            throw "Cannot read the boot partition of $diskName to keep its authorized_keys and setup.ini; nothing was written."
         }
         # Windows blocks writes under a mounted volume: the disk goes offline
         # where it can, or the boot partition's volume is locked and dismounted.
+        Assert-TargetDisk $disk
         Set-Disk -Number $number -IsReadOnly $false
         try { Set-Disk -Number $number -IsOffline $true; $offline = $true } catch { }
         if (-not $offline -and $drive) { $lock = [GizletRawDisk]::LockVolume($drive) }
@@ -307,13 +311,13 @@ function Update-Card([string]$raw, $disk) {
         $buffer = New-Object byte[] (4MB)
         [void]$source.Seek(0, [IO.SeekOrigin]::Begin)
         $written = 0L
-        Write-Host (M "Updating $diskName ..." "正在更新 $diskName……")
+        Write-Host "Updating $diskName ..."
         while ($written -lt $head) {
             $want = [int][math]::Min($buffer.Length, $head - $written)
             $filled = 0
             while ($filled -lt $want) {
                 $n = $source.Read($buffer, $filled, $want - $filled)
-                if ($n -le 0) { throw (M 'The image is cut short.' '镜像文件不完整。') }
+                if ($n -le 0) { throw 'The image is cut short.' }
                 $filled += $n
             }
             # Sector 0, the partition table, is written last.
@@ -331,7 +335,7 @@ function Update-Card([string]$raw, $disk) {
         # $keep is outside the work directory, which is removed, so the copies stay.
         if ($kept) {
             Write-Host ''
-            Write-Host ((M 'Your boot partition files are in' '启动分区的个人文件保存在') + " $keep" + (M '. Copy them back after writing the card again.' '，重新写卡后请复制回去。'))
+            Write-Host ('The boot partition''s own files (authorized_keys, setup.ini) are kept in' + " $keep" + '; copy them back after writing the card again.')
         }
         throw
     } finally {
@@ -347,161 +351,41 @@ function Update-Card([string]$raw, $disk) {
             foreach ($file in $kept) { Copy-Item -LiteralPath (Join-Path $keep $file) -Destination "$drive\$file" -Force }
             Remove-Item -Recurse -Force $keep -ErrorAction SilentlyContinue
         } else {
-            Write-Host ((M 'Warning: cannot put the boot partition''s own files back; copy them from' '警告：无法把启动分区上原有的文件放回去，请自行从这里复制回去：') + " $keep")
+            Write-Host ('Warning: cannot put the boot partition''s own files back; copy them from' + " $keep")
         }
     }
 }
 
 & {
     $ErrorActionPreference = 'Stop'
-    $ProgressPreference = 'SilentlyContinue'
-    # Windows PowerShell 5.1 on older Windows 10 does not offer TLS 1.2 by default; GitHub needs it.
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    if (-not ($env:GIZLET_IMAGE -or $env:GIZLET_IMAGE_URL -or $env:GIZLET_RELEASE)) {
-        $entryPath = Join-Path ([IO.Path]::GetTempPath()) "gizlet-entry-$([guid]::NewGuid()).ps1"
-        try {
-            $latest = Invoke-RestMethod -Uri 'https://gizlet.io/api/v1/os/releases/latest' -MaximumRedirection 0
-            if ($latest.tag -cnotmatch '\Av(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}\z') { throw 'Invalid Gizlet OS release tag.' }
-            Invoke-WebRequest -UseBasicParsing -Uri "https://gizlet.io/assets/releases/$($latest.tag)/flash.ps1" -MaximumRedirection 0 -OutFile $entryPath
-            & ([scriptblock]::Create([IO.File]::ReadAllText($entryPath))) -Board gameconsole.r36s
-        } finally {
-            Remove-Item -LiteralPath $entryPath -Force -ErrorAction SilentlyContinue
-        }
-        return
-    }
-    $release = if ($env:GIZLET_RELEASE) { $env:GIZLET_RELEASE } else { 'https://github.com/gizlet/os/releases/latest/download' }
-    $managedImage = $env:GIZLET_IMAGE_URL
-    # 256 GB as flash.sh counts it, not 256GB (GiB).
-    $large = 256000000000
-
-    # --- language
-    $lang = $env:GIZLET_LANG
-    if (-not $lang) {
-        Write-Host 'Language / 语言:'
-        Write-Host '  1) English'
-        Write-Host '  2) 中文'
-        switch (Read-Host '[1]') {
-            { $_ -in '', '1' } { $lang = 'en' }
-            '2' { $lang = 'zh' }
-            default { throw 'Answer 1 or 2 / 请输入 1 或 2' }
-        }
-    }
-    if ($lang -notin 'en', 'zh') { throw 'GIZLET_LANG must be en or zh.' }
-    function M([string]$en, [string]$zh) { if ($lang -eq 'zh') { $zh } else { $en } }
-
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
-    if (-not $admin) { throw (M 'Open PowerShell as Administrator and run this again.' '请以管理员身份打开 PowerShell 后重新运行。') }
+    if (-not $admin) { throw 'Open PowerShell as Administrator and run this again.' }
 
-    # --- disks: USB or card readers, never the boot or system disk
-    # Smallest first: the TF card is usually the smallest disk, and number 1 is the default.
-    $disks = @(Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem -and $_.BusType -in 'USB', 'SD', 'MMC' } |
-        Sort-Object Size, Number)
-    if ($disks.Count -eq 0) { throw (M 'No external disk found. Insert the TF card and try again.' '没有找到外接磁盘，请插入 TF 卡后重试。') }
-    Write-Host ''
-    Write-Host (M 'External disks:' '外接磁盘：')
-    $labels = @{}
-    for ($i = 0; $i -lt $disks.Count; $i++) {
-        $d = $disks[$i]
-        $volumes = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue |
-            Get-Volume -ErrorAction SilentlyContinue | ForEach-Object { $_.FileSystemLabel } | Where-Object { $_ })
-        $labels[$i] = '{0:N1} GB  {1}  [{2}]' -f ($d.Size / 1e9), $d.FriendlyName, ($volumes -join ',')
-        $note = if ($d.Size -gt $large) { '  ' + (M '<- over 256 GB, probably not a TF card' '<- 超过 256 GB，可能不是 TF 卡') } else { '' }
-        Write-Host ('  {0}) Disk {1}  {2}{3}' -f ($i + 1), $d.Number, $labels[$i], $note)
-    }
-
-    # --- confirmation 1: the disk number
-    $choice = Read-Host (M 'Which disk is the R36 card? Number [1]' '哪个是 R36 系列的卡？输入编号 [1]')
-    if (-not $choice) { $choice = '1' }
-    if ($choice -notmatch '^\d+$' -or [int]$choice -lt 1 -or [int]$choice -gt $disks.Count) { throw (M 'No such disk.' '没有这个磁盘。') }
-    $disk = $disks[[int]$choice - 1]
-    $label = $labels[[int]$choice - 1]
-    $diskName = "Disk $($disk.Number)"
-
-    # --- update or erase: a card with Gizlet OS can keep its data partition
-    $mode = $env:GIZLET_MODE
-    if (-not $mode) {
-        $mode = 'erase'
-        if ($label -match 'GIZLETBOOT') {
-            Write-Host ''
-            Write-Host (M 'This card already has Gizlet OS. What should be written?' '这张卡上已经有 Gizlet OS。要怎么写？')
-            Write-Host (M '  1) Update the system only, keeping installed programs, saves, Wi-Fi networks and settings' '  1) 只更新系统，保留已安装的程序、存档、Wi-Fi 网络和设置')
-            Write-Host (M '  2) Erase the whole card and start again' '  2) 清空整张卡，重新开始')
-            switch (Read-Host '[1]') {
-                { $_ -in '', '1' } { $mode = 'update' }
-                '2' { $mode = 'erase' }
-                default { throw (M 'Answer 1 or 2.' '请输入 1 或 2。') }
-            }
-        }
-    }
-    if ($mode -notin 'update', 'erase') { throw 'GIZLET_MODE must be update or erase.' }
-
-    Write-Host ''
-    Write-Host ((M 'Selected:' '已选择：') + " $diskName  $label")
-    if ($mode -eq 'update') {
-        # --- confirmation 2 of an update: yes. The card is checked again before writing.
-        Write-Host (M 'Gizlet OS on this card will be updated. Its boot and system partitions are replaced; the data partition, with installed programs, saves, Wi-Fi networks and settings, is kept.' '将更新这张卡上的 Gizlet OS：替换启动分区和系统分区，保留数据分区，包括已安装的程序、存档、Wi-Fi 网络和设置。')
-        if ((Read-Host (M 'Update it? [y/N]' '确定更新？[y/N]')) -notin 'y', 'Y', 'yes', 'YES') { throw (M 'Cancelled.' '已取消。') }
-    } else {
-        # --- confirmation 2: yes, after the warnings
-        if ($disk.Size -gt $large) {
-            Write-Host (M 'WARNING: this disk is over 256 GB. TF cards are rarely this large; it may be an external drive.' '警告：这个磁盘超过 256 GB，TF 卡很少这么大，它可能是移动硬盘。')
-        }
-        if ($label -match 'ROMS') {
-            Write-Host (M 'WARNING: this looks like a stock ArkOS card. Its games will be lost; keep it as a backup if you can.' '警告：这看起来是原厂 ArkOS 卡，上面的游戏会全部丢失。建议保留它作备份，换一张卡。')
-        }
-        Write-Host (M 'ALL DATA on this disk will be ERASED and cannot be recovered.' '这个磁盘上的所有数据都会被清除，无法恢复。')
-        if ((Read-Host (M 'Erase it? [y/N]' '确定清除？[y/N]')) -notin 'y', 'Y', 'yes', 'YES') { throw (M 'Cancelled.' '已取消。') }
-
-        # --- confirmation 3: type the disk's name, as GitHub asks for a repository's name
-        Write-Host ''
-        Write-Host ((M 'To confirm, type the disk name:' '请输入磁盘名称以确认：') + " $diskName")
-        if ((Read-Host '>').Trim() -ne $diskName) { throw (M 'The name does not match; cancelled.' '名称不一致，已取消。') }
-    }
-
-    # --- image
+    if (-not (Test-Path -LiteralPath $Image -PathType Leaf)) { throw "No such image: $Image" }
+    $image = (Resolve-Path -LiteralPath $Image).ProviderPath
+    $disk = Get-Disk -Number $DiskNumber
+    Assert-TargetDisk $disk
+    $diskName = "Disk $DiskNumber"
+    Write-Host "$Mode $diskName ($($disk.FriendlyName), $($disk.Size) bytes) from $image"
+    if ($Mode -eq 'erase') { Write-Host 'All data on the disk will be erased.' }
+    else { Write-Host 'Boot and system will be replaced. The data partition will be kept.' }
+    if ((Read-Host "Type $diskName to continue") -ne $diskName) { throw 'Cancelled.' }
     $work = Join-Path ([IO.Path]::GetTempPath()) ('gizlet-' + [guid]::NewGuid())
     New-Item -ItemType Directory $work | Out-Null
     try {
-        $image = $env:GIZLET_IMAGE
-        if ($image -and -not $managedImage) {
-            if (-not (Test-Path -LiteralPath $image -PathType Leaf)) { throw (M "No such file $image." "文件不存在：$image。") }
-            # .NET resolves relative paths against the process's directory, not PowerShell's.
-            $image = (Resolve-Path -LiteralPath $image).ProviderPath
-        } else {
-            $imageUrl = if ($managedImage) { $managedImage } else { "$release/gizlet-os-r36.img.gz" }
-            $sumsUrl = if ($managedImage) { $env:GIZLET_CHECKSUM_URL } else { "$release/SHA256SUMS" }
-            $file = ([uri]$imageUrl).Segments[-1]
-            $image = Join-Path $work $file
-            Write-Host ((M 'Downloading' '正在下载') + " $file ...")
-            $downloadOptions = if ($managedImage) { @{ MaximumRedirection = 0 } } else { @{} }
-            Invoke-WebRequest -UseBasicParsing -Uri $imageUrl -OutFile $image @downloadOptions
-            $sums = (Invoke-WebRequest -UseBasicParsing -Uri $sumsUrl @downloadOptions).Content
-            if ($sums -is [byte[]]) { $sums = [Text.Encoding]::ASCII.GetString($sums) }
-            $line = $sums -split "`n" | Where-Object { $_ -match "^([0-9a-f]{64}) +\*?$([regex]::Escape($file))\s*$" } | Select-Object -First 1
-            if (-not $line) { throw (M "SHA256SUMS does not list $file." "SHA256SUMS 里没有 $file。") }
-            $expected = ($line -split ' ')[0]
-            if ((Get-FileHash -Algorithm SHA256 $image).Hash -ne $expected.ToUpperInvariant()) {
-                throw (M 'The download is corrupt (SHA-256 mismatch).' '下载的文件已损坏（SHA-256 不一致）。')
-            }
-        }
-
         # Unpack before the card is touched, so a corrupt image changes nothing.
         $raw = $image
         if ($image -like '*.gz') {
-            Write-Host (M 'Unpacking the image ...' '正在解压镜像……')
+            Write-Host 'Unpacking the image ...'
             $raw = Join-Path $work 'card.img'
             $gz = [IO.Compression.GZipStream]::new([IO.File]::OpenRead($image), [IO.Compression.CompressionMode]::Decompress)
             $out = [IO.File]::Create($raw)
             try { $gz.CopyTo($out) } finally { $out.Dispose(); $gz.Dispose() }
         }
         $imageBytes = (Get-Item -LiteralPath $raw).Length
-        # The card may have been swapped while the image downloaded.
-        $now = Get-Disk -Number $disk.Number -ErrorAction SilentlyContinue
-        if (-not $now -or $now.Size -ne $disk.Size -or $now.UniqueId -ne $disk.UniqueId) {
-            throw (M "$diskName changed since it was chosen; cancelled." "$diskName 在选择之后发生了变化，已取消。")
-        }
-        if ($disk.Size -lt $imageBytes) { throw (M 'The card is smaller than the image.' '这张卡比镜像还小。') }
+        Assert-TargetDisk $disk
+        if ($disk.Size -lt $imageBytes) { throw 'The card is smaller than the image.' }
 
         # Windows PowerShell's FileStream refuses \\.\ device paths; open the disk with CreateFile.
         if (-not ('GizletRawDisk' -as [type])) {
@@ -557,13 +441,14 @@ public static class GizletRawDisk {
                 # --- write. Windows blocks writes over a mounted volume, and often will not take a
                 # removable disk offline, so the partition table is cleared first: then no volume
                 # holds the disk. Offline is tried as well where it is supported.
+                Assert-TargetDisk $disk
                 Set-Disk -Number $disk.Number -IsReadOnly $false
                 if ($disk.PartitionStyle -ne 'RAW') { Clear-Disk -Number $disk.Number -RemoveData -RemoveOEM -Confirm:$false }
                 try { Set-Disk -Number $disk.Number -IsOffline $true; $offline = $true } catch { }
                 $target = [IO.FileStream]::new([GizletRawDisk]::Open("\\.\PhysicalDrive$($disk.Number)"), [IO.FileAccess]::ReadWrite)
                 $buffer = New-Object byte[] (4MB)
                 $written = 0L
-                Write-Host (M "Writing $diskName, about a minute ..." "正在写入 $diskName，大约一分钟……")
+                Write-Host "Writing $diskName, about a minute ..."
                 while ($true) {
                     # Fill the whole buffer: writes to a disk must be whole sectors.
                     $filled = 0
@@ -599,8 +484,8 @@ public static class GizletRawDisk {
     }
     Write-Host ''
     if ($mode -eq 'update') {
-        Write-Host (M 'Done: Gizlet OS is updated and the data partition kept. Eject the card, put it in the handheld and switch it on.' '完成：Gizlet OS 已更新，数据分区保留。弹出卡，插进掌机 开机。')
+        Write-Host 'Done: Gizlet OS is updated and the data partition kept. Eject the card, put it in the R36S and switch it on.'
     } else {
-        Write-Host (M 'Done. Eject the card, put it in the handheld and switch it on.' '完成。弹出卡，插进掌机 开机。')
+        Write-Host 'Done. Eject the card, put it in the R36S and switch it on.'
     }
 }

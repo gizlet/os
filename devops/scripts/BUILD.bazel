@@ -1,0 +1,10 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+exports_files(["flash.sh"])
+
+sh_test(
+    name = "flash_test",
+    srcs = ["flash_test.sh"],
+    args = ["$(rootpath flash.sh)"],
+    data = ["flash.sh"],
+)

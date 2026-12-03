@@ -6,27 +6,23 @@ Each model owns its boot revision, device tree, panel profiles, disk rules and h
 
 ## Writing a card
 
-Each release publishes one R36 family image, `gizlet-os-r36.img.gz`. The writers ask for a language (English or 中文) and the target disk, then download the image and verify it against `SHA256SUMS` before writing. The image contains the display configuration and works on a blank card. [Display support](#display-support) · [macOS and Linux writer](flash.sh) · [Windows writer](flash.ps1)
-
-The writers list external disks from smallest to largest, offer the smallest as the default, and flag disks over 256 GB. A full write erases all data after you select the disk, answer `y`, and type its name. Keep the stock card as a backup.
-
-A card with Gizlet OS can be updated using `--update` or `GIZLET_MODE=update` on Windows. After confirmation, the writer replaces the boot code, U-Boot and partitions 1 and 2 while keeping partition 3 with installed programs, every profile, Wi-Fi networks and settings. It also keeps `authorized_keys` and an unimported `setup.ini` on the boot partition. The writer checks that partitions 1 and 2 match the image and that partition 3 starts at the expected sector and holds the data filesystem before writing. It writes the partition table last. On the next boot, the system selects the newest compatible Launcher and CLI on the data partition, or uses the factory pair. Gizlet runtime 1 stays on the data partition.
-
-The update mode requires a card with the local profiles layout. Cards made before local profiles require a full image write. The writers can extend the data partition and grow its ext4 filesystem to fill the card offline. A card written with another tool starts with the image's 128 MiB data partition and grows it on first boot.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36/flash.sh | bash
-```
-
-In PowerShell opened as Administrator:
-
-```powershell
-irm https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36/flash.ps1 | iex
-```
+Install the [Gizlet desktop app](https://gizlet.io/install) for macOS or Windows. Download the R36 image in the app and use Flash to write a spare microSD card. Keep the stock TF1 as a backup. A full write erases the selected card. For a compatible Gizlet OS card, choose the update that keeps the data partition. [Display support](#display-support)
 
 ## Local images and display validation
 
-Build `//targets/sd_image/gameconsole/r36:gizlet-os-r36` with `--config=r36` to produce `gizlet-os-r36.img`. Run this board's `flash.sh --image FILE` to write a local `.img` or `.img.gz`, or set `GIZLET_IMAGE` for `flash.ps1`. To validate the display, write the standard image to a blank TF1 card and cold boot to the Launcher.
+Build `//targets/sd_image/gameconsole/r36:gizlet-os-r36` with `--config=r36`. From the source checkout, pass the local `.img` or `.img.gz`, the whole disk, and the operation explicitly:
+
+```sh
+devops/scripts/flash.sh --image gizlet-os-r36.img --disk /dev/diskN --update
+```
+
+On Linux use the whole device reported by `lsblk`. On Windows, use the disk number reported by `Get-Disk` in an elevated PowerShell:
+
+```powershell
+.\devops\scripts\flash.ps1 -Image .\gizlet-os-r36.img -DiskNumber N -Mode update
+```
+
+`--update` / `-Mode update` replaces the boot and system partitions after checking the layout, keeping the data partition, `authorized_keys` and `setup.ini`. Use `--erase` / `-Mode erase` for a fresh card. Confirm the displayed target before writing. To validate the display, insert the card in TF1 and cold boot to the Launcher.
 
 ## Display support
 

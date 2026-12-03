@@ -83,7 +83,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         shelf(ui, p, app, &favorites, app.t(T::Favorites), on_tiles, dt);
     }
 
-    // System buttons, centered.
+    // System buttons, centered, in the app icons' shape.
     let n = HomeButton::ALL.len() as f32;
     let gap = ((p.w - MARGIN * 2.0 - n * BUTTON_D) / (n - 1.0)).clamp(0.0, BUTTON_GAP);
     let row_w = n * BUTTON_D + (n - 1.0) * gap;
@@ -92,9 +92,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     for (i, b) in HomeButton::ALL.iter().enumerate() {
         let cx = p.w / 2.0 - row_w / 2.0 + BUTTON_D / 2.0 + i as f32 * (BUTTON_D + gap);
         let focused = !on_tiles && app.home_button == i;
-        let r = BUTTON_D / 2.0;
-        p.shadow(cx - r, cy - r, BUTTON_D, BUTTON_D, r, 8.0, 0.5);
-        p.circle(cx, cy, r, pal.surface);
+        let shape = Tile { x: cx - BUTTON_D / 2.0, y: cy - BUTTON_D / 2.0, size: BUTTON_D };
+        shape.background(p, pal.surface);
+        shape.border(p);
         let (hole, s) = (pal.surface, 38.0);
         match b {
             HomeButton::Games => icons::gamepad(p, cx, cy, s, pal.accent, hole),
@@ -106,11 +106,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             HomeButton::Power => icons::power(p, cx, cy, s * 0.95, pal.dim),
         }
         if focused {
-            let g = 5.0 + pop * 3.0;
-            let c = focus_color(p);
-            p.ring(cx, cy, r + g, r + g + 5.0, 0.0, 360.0, c);
-            p.ring(cx, cy, r + g + 5.0, r + g + 10.0, 0.0, 360.0, alpha(c, 0.18));
-            p.text_center(app.t(b.title()), cx, cy + r + 34.0, 23.0, Weight::Regular, pal.text);
+            shape.focus(p, pop);
+            p.text_center(app.t(b.title()), cx, cy + BUTTON_D / 2.0 + 34.0, 23.0, Weight::Regular, pal.text);
         }
     }
 
@@ -167,11 +164,15 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
         let center = dock_margin + index as f32 * (cell + gap) + cell / 2.0;
         let focused = !on_tiles && app.home_button == index;
         let cy = bottom - 54.0;
-        let (r, fill, size) = if focused { (36.0 + pop * 3.0, pal.surface_hi, 36.0) } else { (30.0, pal.surface, 30.0) };
+        // In the app icons' shape; the focused button grows and lifts.
+        let (side, fill, size) = if focused { (72.0 + pop * 6.0, pal.surface_hi, 36.0) } else { (60.0, pal.surface, 30.0) };
+        let shape = Tile { x: center - side / 2.0, y: cy - side / 2.0, size: side };
         if focused {
-            p.shadow(center - r, cy - r, r * 2.0, r * 2.0, r, 8.0, 0.5);
+            shape.background(p, fill);
+        } else {
+            shape.shade(p, fill);
         }
-        p.circle(center, cy, r, fill);
+        shape.border(p);
         if Weight::has_shared() {
             let (glyph, color) = match button {
                 HomeButton::Games => ('\u{e26e}', pal.accent),

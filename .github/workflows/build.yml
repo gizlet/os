@@ -129,6 +129,7 @@ jobs:
         run: >-
           bazel test --config=r36 --test_output=errors
           //boards/gameconsole/r36:storage_test
+          //devops/scripts:flash_test
           //targets/sd_image/gameconsole/r36:image_test
           //targets/sd_image/gameconsole/r36:boot_test
           //targets/sd_image/gameconsole/r36:ota_test
