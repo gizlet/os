@@ -2,22 +2,22 @@
 
 use crate::app::App;
 use crate::clock;
-use crate::fonts::Weight;
-use crate::icons;
-use crate::painter::Painter;
 use crate::settings::Language;
-use crate::theme::{alpha, mix};
+use rayui::icons;
+use rayui::paint::Painter;
+use rayui::platform::fonts::Weight;
+use rayui::theme::{alpha, mix};
 
 pub const TOP_H: f32 = 92.0;
 pub const BOTTOM_H: f32 = 72.0;
 pub const MARGIN: f32 = 64.0;
 
 pub fn background(p: &mut Painter) {
-    let pal = p.pal;
-    p.gradient_v(0.0, 0.0, p.w, p.h, pal.bg_top, pal.bg_bottom);
+    let pal = p.colors();
+    p.gradient_v(0.0, 0.0, p.w, p.h, pal.background_top, pal.background_bottom);
     // A faint glow behind the content keeps large dark areas from looking flat.
-    let glow = alpha(pal.accent, if pal.dark { 0.09 } else { 0.1 });
-    p.circle_gradient(p.w * 0.5, -p.h * 0.15, p.h * 0.95, glow, alpha(pal.accent, 0.0));
+    let glow = alpha(pal.primary, if pal.dark { 0.09 } else { 0.1 });
+    p.circle_gradient(p.w * 0.5, -p.h * 0.15, p.h * 0.95, glow, alpha(pal.primary, 0.0));
 }
 
 /// The controller button for a hint. Hints name the confirm button "A" and
@@ -32,7 +32,7 @@ pub fn glyph<'a>(app: &App, g: &'a str) -> &'a str {
 
 /// The clock, Wi-Fi, ssh and battery at the top right. Returns the left edge used.
 pub fn status(p: &mut Painter, app: &App) -> f32 {
-    let pal = p.pal;
+    let pal = p.colors();
     let cy = TOP_H / 2.0;
     let mut x = p.w - MARGIN;
     let snap = app.snapshot.as_ref();
@@ -43,15 +43,15 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
         let fill = if b.charging() {
             pal.success
         } else if b.percent <= 15 {
-            pal.danger
+            pal.error
         } else {
-            pal.text
+            pal.on_surface
         };
-        icons::battery(p, x, cy, h, b.percent, b.charging(), pal.text, fill);
+        icons::battery(p, x, cy, h, b.percent, b.charging(), pal.on_surface, fill);
         if app.settings.battery_percent {
             let label = format!("{}%", b.percent);
             x -= p.measure(&label, 24.0, Weight::Regular) + 10.0;
-            p.text_mid(&label, x, cy, 24.0, Weight::Regular, pal.text);
+            p.text_mid(&label, x, cy, 24.0, Weight::Regular, pal.on_surface);
         }
         x -= 26.0;
     }
@@ -64,7 +64,7 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
                 (true, None) => 4,
             };
             x -= 28.0;
-            icons::wifi(p, x + 14.0, cy, 28.0, bars, pal.text, alpha(pal.text, 0.25));
+            icons::wifi(p, x + 14.0, cy, 28.0, bars, pal.on_surface, alpha(pal.on_surface, 0.25));
             x -= 22.0;
         }
     }
@@ -72,46 +72,46 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
     if let Some(Ok(s)) = snap.map(|s| &s.ssh) {
         if s.running {
             x -= 28.0;
-            icons::terminal(p, x + 14.0, cy, 28.0, pal.success, mix(pal.bg_top, pal.bg_bottom, 0.3));
+            icons::terminal(p, x + 14.0, cy, 28.0, pal.success, mix(pal.background_top, pal.background_bottom, 0.3));
             x -= 22.0;
         }
     }
 
     let time = clock::now().time(app.settings.clock_24h);
     x -= p.measure(&time, 28.0, Weight::Display);
-    p.text_mid(&time, x, cy, 28.0, Weight::Display, pal.text);
+    p.text_mid(&time, x, cy, 28.0, Weight::Display, pal.on_surface);
     x
 }
 
 /// Gizlet's mark and today's date at the top left.
 pub fn brand(p: &mut Painter, app: &App) {
-    let pal = p.pal;
+    let pal = p.colors();
     let cy = TOP_H / 2.0;
-    icons::logo(p, MARGIN + 20.0, cy, 40.0, pal.accent, pal.on_accent);
+    icons::logo(p, MARGIN + 20.0, cy, 40.0, pal.primary, pal.on_primary);
     let x = MARGIN + 54.0;
-    p.text_mid("Gizlet", x, cy - 11.0, 25.0, Weight::Display, pal.text);
+    p.text_mid("Gizlet", x, cy - 11.0, 25.0, Weight::Display, pal.on_surface);
     let date = clock::now().date(app.lang() == Language::ZhCn);
-    p.text_mid(&date, x, cy + 14.0, 20.0, Weight::Regular, pal.dim);
+    p.text_mid(&date, x, cy + 14.0, 20.0, Weight::Regular, pal.on_surface_variant);
 }
 
 /// A page title at the top left.
 pub fn page_title(p: &mut Painter, title: &str) {
-    let pal = p.pal;
-    p.text_mid(title, MARGIN, TOP_H / 2.0 + 2.0, 34.0, Weight::Display, pal.text);
+    let pal = p.colors();
+    p.text_mid(title, MARGIN, TOP_H / 2.0 + 2.0, 34.0, Weight::Display, pal.on_surface);
 }
 
 pub fn divider(p: &mut Painter, y: f32) {
-    let pal = p.pal;
-    p.rect(MARGIN * 0.5, y, p.w - MARGIN, 1.5, 0.0, mix(pal.line, pal.bg_bottom, 0.2));
+    let pal = p.colors();
+    p.rect(MARGIN * 0.5, y, p.w - MARGIN, 1.5, 0.0, mix(pal.outline, pal.background_bottom, 0.2));
 }
 
 /// Button hints along the bottom right, listed left to right, and the controllers on the left.
 pub fn hints(p: &mut Painter, app: &App, items: &[(&str, &str)]) {
-    let pal = p.pal;
+    let pal = p.colors();
     let top = p.h - BOTTOM_H;
     divider(p, top);
     let cy = top + BOTTOM_H / 2.0;
-    let hole = mix(pal.bg_bottom, pal.bg_top, 0.5);
+    let hole = mix(pal.background_bottom, pal.background_top, 0.5);
 
     let r = 14.0;
     let glyph_w = |p: &mut Painter, g: &str| {
@@ -138,9 +138,9 @@ pub fn hints(p: &mut Painter, app: &App, items: &[(&str, &str)]) {
         }
     }
     if width(p, size, gap) <= room {
-        icons::gamepad(p, MARGIN + 18.0, cy, 34.0, pal.dim, hole);
+        icons::gamepad(p, MARGIN + 18.0, cy, 34.0, pal.on_surface_variant, hole);
         if !controllers.is_empty() {
-            p.text_mid(&controllers, MARGIN + 44.0, cy, 21.0, Weight::Regular, pal.dim);
+            p.text_mid(&controllers, MARGIN + 44.0, cy, 21.0, Weight::Regular, pal.on_surface_variant);
         }
     }
 
@@ -148,13 +148,13 @@ pub fn hints(p: &mut Painter, app: &App, items: &[(&str, &str)]) {
     for (g, label) in items.iter().rev() {
         let g = glyph(app, g);
         x -= p.measure(label, size, Weight::Regular);
-        p.text_mid(label, x, cy, size, Weight::Regular, pal.text);
+        p.text_mid(label, x, cy, size, Weight::Regular, pal.on_surface);
         x -= 8.0;
         let gw = glyph_w(p, g);
         if g.chars().count() == 1 && g.chars().all(|c| c.is_ascii_alphabetic()) {
-            icons::button_glyph(p, g, x - r, cy, r, pal.text, hole);
+            icons::button_glyph(p, g, x - r, cy, r, pal.on_surface, hole);
         } else {
-            icons::pill_glyph(p, g, x - gw / 2.0, cy, r * 2.0, pal.text, hole);
+            icons::pill_glyph(p, g, x - gw / 2.0, cy, r * 2.0, pal.on_surface, hole);
         }
         x -= gw + gap;
     }

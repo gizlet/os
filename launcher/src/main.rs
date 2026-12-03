@@ -1,6 +1,6 @@
 //! The Gizlet launcher: a home screen, settings and a button test, drawn with
-//! raylib in logical units so one layout fits the R36S's 640×480 panel, a
-//! desktop window and anything between.
+//! rayui's painter in logical units so one layout fits the R36S's 640×480
+//! panel, a desktop window and anything between.
 //!
 //! Options: `--probe` prints what the device reports and exits; `--version`.
 //!
@@ -15,17 +15,11 @@
 
 mod app;
 mod clock;
-#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-mod evdev;
-mod fonts;
 mod i18n;
-mod icons;
 mod input;
 mod keyboard;
-mod painter;
 mod printers;
 mod script;
-mod sound;
 mod storefront;
 mod system;
 mod theme;
@@ -33,7 +27,10 @@ mod ui;
 mod zones;
 
 use gizlet_launcher::{apps, ota, settings};
-use raylib_sys::{self as ffi, ConfigFlags as F};
+use rayui::ffi::{self, ConfigFlags as F};
+use rayui::paint::{Painter, MIN_LONG_SIDE, SHORT_SIDE};
+use rayui::platform::{fonts::Fonts, sound};
+use rayui::theme::Theme;
 use std::ffi::CString;
 
 /// Without a window system: raylib's DRM platform on the whole panel.
@@ -87,6 +84,18 @@ fn main() {
         let _ = std::fs::remove_file(apps::LAUNCHER_PID);
     }
     println!("Leaving the launcher.");
+}
+
+/// rayui gives a portrait window 720 units across. The Launcher's pages are
+/// laid out for at least 960, as on its landscape screens, so in a portrait
+/// window it draws smaller to keep that width: `zoom` adjusted so rayui's
+/// scale is (height / 720).min(width / 960) × `zoom` in every window.
+fn landscape_zoom(zoom: f32) -> f32 {
+    let (w, h) = unsafe { (ffi::GetScreenWidth().max(1) as f32, ffi::GetScreenHeight().max(1) as f32) };
+    let (short, long) = (w.min(h), w.max(h));
+    let landscape = (h / SHORT_SIDE).min(w / MIN_LONG_SIDE);
+    let rayui = (short / SHORT_SIDE).min(long / MIN_LONG_SIDE);
+    zoom * landscape / rayui
 }
 
 fn has_display() -> bool {
@@ -171,7 +180,8 @@ fn run(release: Option<String>) {
         }
     }
 
-    let mut painter = painter::Painter::new(fonts::Fonts::new(seed(&app).iter().map(String::as_str)), theme::palette(app.settings.theme));
+    let fonts = Fonts::new(seed(&app).iter().map(String::as_str));
+    let mut painter = Painter::new(fonts, Theme::with_colors(theme::colors(app.settings.theme, app.kids)));
     let mut controls = input::Controls::default();
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     let volume_feedback = system::volume_keys::feedback_socket().ok();
@@ -190,9 +200,10 @@ fn run(release: Option<String>) {
         let dt = ((now - last) as f32).min(0.1);
         last = now;
         // The button test draws its handheld at one size in every layout.
-        painter.zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { app.settings.layout.zoom() };
+        let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { app.settings.layout.zoom() };
+        painter.zoom = landscape_zoom(zoom);
         painter.resize();
-        painter.fonts.rebuild_if_needed();
+        painter.begin_frame();
         let (mut input, mut pad) = controls.read(dt, app.time, app.text_input_active(), app.settings.swap_ab);
         home_released |= !pad.down(input::Button::Home);
         if !home_released {
@@ -252,7 +263,7 @@ fn run(release: Option<String>) {
         painter.time = app.time;
         unsafe {
             ffi::BeginDrawing();
-            ffi::ClearBackground(painter.pal.bg_bottom);
+            ffi::ClearBackground(painter.theme.colors.background_bottom);
         }
         settling = ui.draw(&mut painter, &app, &pad, draw_dt);
         unsafe { ffi::EndDrawing() };

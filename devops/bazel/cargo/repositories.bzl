@@ -1,5 +1,6 @@
 """Cargo inputs for programs built in the build VM: crates vendored from a
-Cargo.lock by checksum, and the Rust toolchain that runs there.
+Cargo.lock by checksum or pinned git archive, and the Rust toolchain that runs
+there.
 
 The build VM is AArch64 Linux, so its Rust is the official aarch64-unknown-linux-gnu
 release, pinned like the host toolchain in MODULE.bazel.
@@ -19,6 +20,13 @@ _RUST_COMPONENTS = {
 _CRATES = "https://static.crates.io/crates/{name}/{name}-{version}.crate"
 _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
+# The Launcher's git dependencies: repository URL -> (commit, SHA-256 of
+# GitHub's archive of that commit). Cargo.lock names the commit of each git
+# dependency; a dependency missing here, or locked to another commit, fails.
+_LAUNCHER_GIT = {
+    "https://github.com/gizlet/rayui": ("adf1a1aa49df832906829733757c31bad9e455e1", "97af052cb0f40e7547b3273db635abe94aa0dc905e775ad47d910181df878350"),
+}
+
 def cargo_lock_packages(text):
     """Returns the [[package]] tables of a Cargo.lock as dicts of string fields."""
     packages = []
@@ -35,11 +43,28 @@ def cargo_lock_packages(text):
             current[key] = value.strip("\"")
     return packages
 
+def _git_source(source):
+    """Splits `git+URL?KIND=VALUE#COMMIT` into (URL, KIND, VALUE, COMMIT)."""
+    url, _, commit = source.removeprefix("git+").partition("#")
+    url, _, query = url.partition("?")
+    kind, _, value = query.partition("=")
+    return url, kind, value, commit
+
 def _vendored_crates_impl(ctx):
     pending = []
+    git = []
+    sources = {}
     for package in cargo_lock_packages(ctx.read(ctx.attr.lock)):
         source = package.get("source")
         if source == None:
+            continue
+        if source.startswith("git+"):
+            url, kind, value, commit = _git_source(source)
+            pinned = ctx.attr.git.get(url, "").split(" ")
+            if pinned[0] != commit or len(pinned) != 2:
+                fail("Unpinned git dependency %s at %s: add its commit and archive SHA-256 to repositories.bzl" % (url, commit))
+            git.append((package["name"], package["version"], url, commit, pinned[1]))
+            sources[source.partition("#")[0]] = (url, kind, value)
             continue
         if source != _REGISTRY or "checksum" not in package:
             fail("Unsupported Cargo.lock source for %s: %s" % (package["name"], source))
@@ -56,19 +81,67 @@ def _vendored_crates_impl(ctx):
         ctx.extract(archive, output = "vendor/" + directory, strip_prefix = directory, type = "tar.gz")
         ctx.file("vendor/%s/.cargo-checksum.json" % directory, json.encode({"files": {}, "package": checksum}))
         ctx.delete(archive)
+
+    # A git dependency is the crate at the root of its repository, at the
+    # commit Cargo.lock names. Cargo reads it from the same directory through
+    # the source replacement in cargo-sources.toml.
+    for name, version, url, commit, sha256 in git:
+        owner_repo = url.removeprefix("https://github.com/").removesuffix(".git")
+        if owner_repo == url:
+            fail("Only GitHub git dependencies are supported: %s" % url)
+        directory = "vendor/%s-%s" % (name, version)
+        ctx.download_and_extract(
+            url = "https://codeload.github.com/%s/tar.gz/%s" % (owner_repo, commit),
+            output = directory,
+            sha256 = sha256,
+            type = "tar.gz",
+            strip_prefix = "%s-%s" % (owner_repo.split("/")[1], commit),
+        )
+        if not ctx.path(directory + "/Cargo.toml").exists:
+            fail("%s has no crate at its root" % url)
+        ctx.file(directory + "/.cargo-checksum.json", json.encode({"files": {}, "package": None}))
+    config = []
+    for source, (url, kind, value) in sorted(sources.items()):
+        config.append('[source."%s"]\ngit = "%s"\n' % (source, url))
+        if kind:
+            config.append('%s = "%s"\n' % (kind, value))
+        config.append('replace-with = "vendored"\n\n')
+    ctx.file("cargo-sources.toml", "".join(config))
+
+    # Files of git crates that a build installs, such as font licenses, under
+    # names that stay the same across versions: CRATE/DIRECTORY/FILE.
+    exported = []
+    for name, version, _, _, _ in git:
+        subdirectory = ctx.attr.exports.get(name)
+        if subdirectory:
+            for f in ctx.path("vendor/%s-%s/%s" % (name, version, subdirectory)).readdir():
+                path = "%s/%s/%s" % (name, subdirectory, f.basename)
+                ctx.symlink(f, path)
+                exported.append(path)
     ctx.file("BUILD.bazel", """\
 package(default_visibility = ["//visibility:public"])
 
+exports_files(%s)
+
 filegroup(
     name = "vendor",
-    srcs = glob(["vendor/**"]),
+    srcs = glob(["vendor/**"]) + ["cargo-sources.toml"],
 )
-""")
+""" % json.encode(sorted(exported)))
 
 vendored_crates = repository_rule(
     implementation = _vendored_crates_impl,
-    doc = "Downloads every crates.io package of a Cargo.lock by checksum into vendor/, for Cargo's directory source.",
-    attrs = {"lock": attr.label(mandatory = True, allow_single_file = True)},
+    doc = """Downloads every package of a Cargo.lock into vendor/, for Cargo's directory source.
+
+crates.io packages are checked against the lock's checksums, and git packages
+against the archive SHA-256 in `git`. cargo-sources.toml points their git
+sources at the same directory: append it to a Cargo configuration whose
+`vendored` source is that directory.""",
+    attrs = {
+        "lock": attr.label(mandatory = True, allow_single_file = True),
+        "git": attr.string_dict(doc = "Git repository URL -> \"COMMIT SHA256\" of GitHub's archive of the commit."),
+        "exports": attr.string_dict(doc = "Git crate name -> a directory of it whose files to export as CRATE/DIRECTORY/FILE."),
+    },
 )
 
 def _rust_linux_impl(ctx):
@@ -95,7 +168,13 @@ rust_linux = repository_rule(
 )
 
 def _cargo_impl(module_ctx):
-    vendored_crates(name = "launcher_crates", lock = Label("//launcher:Cargo.lock"))
+    vendored_crates(
+        name = "launcher_crates",
+        lock = Label("//launcher:Cargo.lock"),
+        git = {url: "%s %s" % pin for url, pin in _LAUNCHER_GIT.items()},
+        # rayui's bundled fonts, whose licenses ship with the Launcher.
+        exports = {"rayui": "fonts"},
+    )
     rust_linux(name = "rust_aarch64_linux")
     return module_ctx.extension_metadata(reproducible = True)
 

@@ -77,8 +77,9 @@ python3 package.py dist
 ```
 
 The package contains a static ARM64 Linux gateway, the settings program, which
-loads Gizlet runtime 1's raylib when it starts, the launcher's fonts it draws
-with, and the licenses of everything it links. It can be installed without
+loads Gizlet runtime 1's raylib when it starts, the fonts it draws with (the
+Launcher's, from the rayui release its Cargo.lock names), and the licenses of
+everything it links. It can be installed without
 reflashing a card. To try the settings program on a desktop, see
 [gizlet/tailscale's README](https://github.com/gizlet/tailscale#the-settings-page):
 the same `GIZLET_RAYLIB` and `TAILSCALE_SETTINGS_SCRIPT` apply. Use `sdk-smoke.mjs` with the official JavaScript `openai`

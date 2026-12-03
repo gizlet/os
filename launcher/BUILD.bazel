@@ -8,7 +8,7 @@ exports_files([
     "build_card.sh",
     "pack_release.sh",
     "start.sh",
-] + glob(["fonts/*.txt"]))
+])
 
 # The Gizlet launcher for the card: home, settings and the button test. It
 # links Gizlet runtime 1's raylib, and start.sh runs it against the runtime.
@@ -22,8 +22,5 @@ gizlet_launcher(
         "Cargo.lock",
         "Cargo.toml",
         "build.rs",
-    ] + glob([
-        "fonts/**",
-        "src/**",
-    ]),
+    ] + glob(["src/**"]),
 )

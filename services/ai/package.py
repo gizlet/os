@@ -16,6 +16,16 @@ FONTS = {"Inter-Regular.ttf": "Inter-OFL.txt", "Inter-SemiBold.ttf": "Inter-OFL.
 LICENSE_NAME = re.compile(r"(?i)^(licen[cs]e|copying|notice|unlicense)([.\-_][A-Za-z0-9.\-_]*)?$")
 
 
+def launcher_fonts(source):
+    """The fonts directory of the rayui release the Launcher locks, which
+    bundles the fonts the Launcher draws with and their licenses."""
+    meta = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--quiet", "--locked", "--format-version", "1"],
+        cwd=source.parent.parent / "launcher"))
+    rayui = next(package for package in meta["packages"] if package["name"] == "rayui")
+    return Path(rayui["manifest_path"]).parent / "fonts"
+
+
 def settings_program(source, path):
     """The settings program the launcher opens (settings/, Rust and raylib) at
     PATH, the launcher's fonts it draws with, and the licenses of what it links:
@@ -28,7 +38,7 @@ def settings_program(source, path):
                    cwd=crate, env=env, check=True)
     files = {path: ((crate / "target" / RUST_TARGET / "release" / "gizlet-ai-settings").read_bytes(), 0o755),
              "licenses/gizlet-ai-settings.txt": ((crate / "LICENSE").read_bytes(), 0o644)}
-    fonts = source.parent.parent / "launcher" / "fonts"
+    fonts = launcher_fonts(source)
     for font, license_file in FONTS.items():
         files[f"share/gizlet-ai-settings/{font}"] = ((fonts / font).read_bytes(), 0o644)
         files[f"licenses/fonts/{license_file}"] = ((fonts / license_file).read_bytes(), 0o644)

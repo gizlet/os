@@ -2,18 +2,18 @@
 
 use super::chrome::{self, BOTTOM_H};
 use super::ease_out;
-use super::home::{focus_color, focus_ring};
+use super::home::focus_ring;
 use crate::app::{App, DialogAction, TOAST_SECONDS};
-use crate::fonts::Weight;
 use crate::i18n::T;
-use crate::icons;
 use crate::keyboard::{key_center, Key, COLUMNS};
-use crate::painter::Painter;
 use crate::system::PowerAction;
-use crate::theme::{alpha, rgb};
+use rayui::icons;
+use rayui::paint::Painter;
+use rayui::platform::fonts::Weight;
+use rayui::theme::{alpha, rgb};
 
 pub fn toasts(p: &mut Painter, app: &App) {
-    let pal = p.pal;
+    let pal = p.colors();
     let mut y = p.h - BOTTOM_H - 26.0;
     for toast in app.toasts.iter().rev() {
         let fade_in = ease_out(toast.age / 0.2);
@@ -44,7 +44,7 @@ pub fn toasts(p: &mut Painter, app: &App) {
 /// A menu of choices, such as the power options.
 pub fn dialog(p: &mut Painter, app: &App) {
     let Some(d) = &app.dialog else { return };
-    let pal = p.pal;
+    let pal = p.colors();
     let t = ease_out(((app.time - d.opened) as f32) / 0.18);
     p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(pal.scrim, t));
 
@@ -64,32 +64,32 @@ pub fn dialog(p: &mut Painter, app: &App) {
     p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
     let mut ty = y + pad;
     for line in &title_lines {
-        p.text(line, x + pad, ty, 28.0, Weight::Display, pal.text);
+        p.text(line, x + pad, ty, 28.0, Weight::Display, pal.on_surface);
         ty += 38.0;
     }
 
     let by = y + h - buttons_h;
-    p.rect(x, by, w, 1.5, 0.0, alpha(pal.line, 0.9));
+    p.rect(x, by, w, 1.5, 0.0, alpha(pal.outline, 0.9));
     for (i, (label, action)) in d.buttons.iter().enumerate().skip(first).take(visible) {
         let ry = by + 8.0 + (i - first) as f32 * 64.0;
         let focused = i == d.focus;
         if focused {
-            p.rect(x + 12.0, ry + 4.0, w - 24.0, 56.0, 12.0, pal.surface_hi);
+            p.rect(x + 12.0, ry + 4.0, w - 24.0, 56.0, 12.0, pal.surface_variant);
             focus_ring(p, x + 16.0, ry + 8.0, w - 32.0, 48.0, 8.0, -3.0);
         }
         let danger = matches!(action, DialogAction::WifiForget(_) | DialogAction::WifiDisconnect | DialogAction::ProfileDelete(_) | DialogAction::StoreRemove { .. } | DialogAction::PrinterRemoveAsk(_) | DialogAction::PrinterRemove(_) | DialogAction::PrintCancel(_));
-        let c = if danger { pal.danger } else { pal.text };
-        let ic = if danger { pal.danger } else { pal.dim };
+        let c = if danger { pal.error } else { pal.on_surface };
+        let ic = if danger { pal.error } else { pal.on_surface_variant };
         let (icon_x, cy) = (x + pad + 6.0, ry + 32.0);
         match action {
             DialogAction::Power(PowerAction::Sleep) => {
-                icons::moon(p, icon_x, cy, 26.0, ic, if focused { pal.surface_hi } else { pal.surface })
+                icons::moon(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface })
             }
             DialogAction::Power(PowerAction::Reboot) => icons::restart(p, icon_x, cy, 26.0, ic),
             DialogAction::Power(PowerAction::PowerOff) | DialogAction::Quit => icons::power(p, icon_x, cy, 26.0, ic),
             DialogAction::InstallUpdate | DialogAction::SiteRegion(_) | DialogAction::SiteMirror(_) | DialogAction::StoreLink(_) | DialogAction::StoreInstall { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) => icons::restart(p, icon_x, cy, 26.0, ic),
-            DialogAction::PrinterTestPage(_) => icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_hi } else { pal.surface }),
+            DialogAction::PrinterTestPage(_) => icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface }),
             DialogAction::PrinterDefault(_) => icons::check(p, icon_x, cy, 26.0, ic),
             DialogAction::PrinterRemoveAsk(_) | DialogAction::PrinterRemove(_) | DialogAction::PrintCancel(_) => icons::cross_circle(p, icon_x, cy, 26.0, ic),
             DialogAction::WifiForget(_) | DialogAction::WifiDisconnect | DialogAction::ProfileDelete(_) | DialogAction::StoreRemove { .. } | DialogAction::Close => {
@@ -101,7 +101,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
         p.text_mid(&label, x + pad + 34.0, cy, 24.0, weight, c);
     }
     // The page's hints would show through the scrim under these.
-    p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.bg_bottom);
+    p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.background_bottom);
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
     if matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None)))) {
         chrome::hints(p, app, &[("L/R", app.t(T::SiteRegionJump)), ("B", app.t(T::Back)), ("A", app.t(T::Ok))]);
@@ -112,7 +112,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
 
 pub fn keyboard(p: &mut Painter, app: &App) {
     let Some(kb) = &app.keyboard else { return };
-    let pal = p.pal;
+    let pal = p.colors();
     p.rect(0.0, 0.0, p.w, p.h, 0.0, pal.scrim);
 
     let rows = kb.rows();
@@ -137,20 +137,20 @@ pub fn keyboard(p: &mut Painter, app: &App) {
 
     // Title and field.
     for (index, line) in title.iter().enumerate() {
-        p.text_mid(line, 60.0, top + 42.0 + index as f32 * 28.0, title_size, Weight::Display, pal.text);
+        p.text_mid(line, 60.0, top + 42.0 + index as f32 * 28.0, title_size, Weight::Display, pal.on_surface);
     }
     let (fx, fw, fy) = (60.0, p.w - 120.0, top + 70.0 + extra);
-    p.rect(fx, fy, fw, 58.0, 14.0, pal.surface_hi);
+    p.rect(fx, fy, fw, 58.0, 14.0, pal.surface_variant);
     let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
-    let tw = p.text_mid(&shown, fx + 20.0, fy + 29.0, 26.0, Weight::Regular, pal.text);
+    let tw = p.text_mid(&shown, fx + 20.0, fy + 29.0, 26.0, Weight::Regular, pal.on_surface);
     if (app.time * 2.0) as i64 % 2 == 0 {
-        p.rect(fx + 22.0 + tw, fy + 14.0, 2.5, 30.0, 1.0, pal.accent);
+        p.rect(fx + 22.0 + tw, fy + 14.0, 2.5, 30.0, 1.0, pal.primary);
     }
     if kb.hideable() {
         let toggle = app.t(if kb.masked { T::KbShow } else { T::KbHide });
         let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
-        p.text_right(toggle, fx + fw - 20.0, fy + 29.0, 21.0, Weight::Regular, pal.dim);
-        icons::button_glyph(p, "X", fx + fw - 38.0 - toggle_w, fy + 29.0, 11.0, pal.dim, pal.surface_hi);
+        p.text_right(toggle, fx + fw - 20.0, fy + 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
+        icons::button_glyph(p, "X", fx + fw - 38.0 - toggle_w, fy + 29.0, 11.0, pal.on_surface_variant, pal.surface_variant);
     }
 
     let grid_top = fy + 80.0;
@@ -162,17 +162,17 @@ pub fn keyboard(p: &mut Painter, app: &App) {
             let focused = r == kb.row && c == kb.col;
             let special = !matches!(key, Key::Char(_) | Key::Space);
             let bg = if focused {
-                focus_color(p)
+                p.focus_color()
             } else if matches!(key, Key::Done) {
-                alpha(pal.accent, 0.85)
+                alpha(pal.primary, 0.85)
             } else if special {
-                pal.surface_hi
+                pal.surface_variant
             } else if pal.dark {
                 alpha(rgb(0xffffff), 0.08)
             } else {
                 rgb(0xe9ecf1)
             };
-            let fg = if focused || matches!(key, Key::Done) { pal.on_accent } else { pal.text };
+            let fg = if focused || matches!(key, Key::Done) { pal.on_primary } else { pal.on_surface };
             p.rect(center - kw / 2.0, ky, kw, key_h, 12.0, bg);
             let cy = ky + key_h / 2.0;
             match key {
@@ -183,7 +183,7 @@ pub fn keyboard(p: &mut Painter, app: &App) {
                     p.text_center(app.t(T::KbSpace), center, cy, 22.0, Weight::Regular, fg);
                 }
                 Key::Backspace => icons::backspace(p, center, cy, 30.0, fg),
-                Key::Shift => icons::shift(p, center, cy, 26.0, kb.shift, if kb.shift { pal.accent } else { fg }),
+                Key::Shift => icons::shift(p, center, cy, 26.0, kb.shift, if kb.shift { pal.primary } else { fg }),
                 Key::Symbols => {
                     p.text_center(if kb.symbols { "ABC" } else { "#+=" }, center, cy, 22.0, Weight::Bold, fg);
                 }
@@ -201,8 +201,8 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     for (g, label) in [("Y", app.t(T::KbSpace)), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
         let g = chrome::glyph(app, g);
         x -= p.measure(label, 22.0, Weight::Regular);
-        p.text_mid(label, x, hy, 22.0, Weight::Regular, pal.dim);
-        icons::button_glyph(p, g, x - 20.0, hy, 12.0, pal.dim, pal.surface);
+        p.text_mid(label, x, hy, 22.0, Weight::Regular, pal.on_surface_variant);
+        icons::button_glyph(p, g, x - 20.0, hy, 12.0, pal.on_surface_variant, pal.surface);
         x -= 60.0;
     }
 }

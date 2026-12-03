@@ -1,9 +1,10 @@
 #!/bin/sh
 # Builds the launcher for Gizlet OS in the build VM (see defs.bzl), with inputs
-# under /in: launcher/ (this crate), vendor/ (its crates), rust/ (the
-# toolchain) and raylib/libraylib.so, Gizlet runtime 1's raylib for DRM with
-# OpenGL ES 3.0. The launcher links that library and runs against the runtime
-# through gizlet-run. The CLI uses the base system's libraries.
+# under /in: launcher/ (this crate), vendor/ (its crates, rayui among them)
+# with cargo-sources.toml (which points its git dependencies at vendor/),
+# rust/ (the toolchain) and raylib/libraylib.so, Gizlet runtime 1's raylib for
+# DRM with OpenGL ES 3.0. The launcher links that library and runs against the
+# runtime through gizlet-run. The CLI uses the base system's libraries.
 set -eu
 launcher_out=$1
 cli_out=$2
@@ -35,7 +36,9 @@ directory = "/in/vendor"
 
 [net]
 offline = true
+
 EOF
+cat /in/cargo-sources.toml >> /tmp/src/.cargo/config.toml
 cd /tmp/src
 export RUSTFLAGS="--remap-path-prefix=/tmp/src=. --remap-path-prefix=/in/vendor=vendor --remap-path-prefix=$CARGO_HOME=cargo"
 cargo build --offline --locked --release --features gizlet-os

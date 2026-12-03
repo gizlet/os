@@ -5,13 +5,13 @@ use super::tile::Tile;
 use super::{approach, Ui};
 use crate::app::{App, HomeButton, HomeRow, KidsButton, Page};
 use crate::apps::{App as Package, Kind};
-use crate::fonts::Weight;
 use crate::i18n::T;
-use crate::icons;
-use crate::painter::Painter;
 use crate::settings::Layout;
-use crate::theme::{alpha, mix};
-use raylib_sys::Color;
+use rayui::ffi::Color;
+use rayui::icons;
+use rayui::paint::Painter;
+use rayui::platform::fonts::Weight;
+use rayui::theme::{alpha, mix};
 
 const GAP: f32 = 22.0;
 /// Where Home's shelf starts, how large its tiles are, and the middle of the
@@ -35,25 +35,19 @@ const BUTTON_D: f32 = 76.0;
 const BUTTON_GAP: f32 = 30.0;
 
 pub(super) fn comfort_focus(p: &Painter, x: f32, y: f32, width: f32, height: f32, radius: f32) {
-    p.rect(x, y, width, height, radius, p.pal.surface_hi);
-    p.outline(x - 4.0, y - 4.0, width + 8.0, height + 8.0, radius + 4.0, 5.0, alpha(focus_color(p), 0.18));
-    p.outline(x, y, width, height, radius, 3.0, focus_color(p));
-}
-
-/// The pulsing focus color; it settles midway as the pulse fades.
-pub fn focus_color(p: &Painter) -> Color {
-    let wave = (p.time * 3.2).sin() as f32 / 2.0;
-    mix(p.pal.accent, p.pal.accent_hi, (0.5 + wave * p.pulse) * 0.75)
+    p.rect(x, y, width, height, radius, p.theme.colors.surface_variant);
+    p.outline(x - 4.0, y - 4.0, width + 8.0, height + 8.0, radius + 4.0, 5.0, alpha(p.focus_color(), 0.18));
+    p.outline(x, y, width, height, radius, 3.0, p.focus_color());
 }
 
 /// The focus ring around a rounded rectangle, with a short pop when focus arrives.
 pub fn focus_ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, radius: f32, pop: f32) {
     let gap = 5.0 + pop * 4.0;
     let thick = 5.0;
-    let c = focus_color(p);
+    let c = p.focus_color();
     if gap > 0.0 {
         // Cover the shadow inside the gap so the ring reads as separate.
-        let bg = mix(p.pal.bg_top, p.pal.bg_bottom, 0.5);
+        let bg = mix(p.theme.colors.background_top, p.theme.colors.background_bottom, 0.5);
         p.outline(x - gap, y - gap, w + 2.0 * gap, h + 2.0 * gap, radius + gap, gap + 0.5, bg);
     }
     let (x, y, w, h, r) = (
@@ -68,7 +62,7 @@ pub fn focus_ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, radius: f32, pop:
 }
 
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let pal = p.pal;
+    let pal = p.colors();
     chrome::brand(p, app);
     chrome::status(p, app);
     let on_tiles = app.home_row == HomeRow::Tiles;
@@ -97,18 +91,18 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         shape.border(p);
         let (hole, s) = (pal.surface, 38.0);
         match b {
-            HomeButton::Games => icons::gamepad(p, cx, cy, s, pal.accent, hole),
-            HomeButton::Apps => icons::grid(p, cx, cy, s * 0.9, pal.accent),
-            HomeButton::Services => icons::chip(p, cx, cy, s * 0.9, pal.dim, hole),
-            HomeButton::Store => icons::bag(p, cx, cy, s, pal.warm, hole),
+            HomeButton::Games => icons::gamepad(p, cx, cy, s, pal.primary, hole),
+            HomeButton::Apps => icons::grid(p, cx, cy, s * 0.9, pal.primary),
+            HomeButton::Services => icons::chip(p, cx, cy, s * 0.9, pal.on_surface_variant, hole),
+            HomeButton::Store => icons::bag(p, cx, cy, s, pal.warning, hole),
             HomeButton::ButtonTest => icons::gamepad(p, cx, cy, s * 1.05, pal.success, hole),
-            HomeButton::Settings => icons::gear(p, cx, cy, s, pal.dim, hole),
-            HomeButton::Power => icons::power(p, cx, cy, s * 0.95, pal.dim),
+            HomeButton::Settings => icons::gear(p, cx, cy, s, pal.on_surface_variant, hole),
+            HomeButton::Power => icons::power(p, cx, cy, s * 0.95, pal.on_surface_variant),
         }
         if focused {
             shape.focus(p, pop);
             // Between the favorites and the buttons, where a focused favorite's name shows, as in Comfort.
-            p.text_center(app.t(b.title()), cx, tiles_y + tile + 30.0, 24.0, Weight::Display, pal.text);
+            p.text_center(app.t(b.title()), cx, tiles_y + tile + 30.0, 24.0, Weight::Display, pal.on_surface);
         }
     }
 
@@ -116,7 +110,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 }
 
 fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package], on_tiles: bool, dt: f32) {
-    let pal = p.pal;
+    let pal = p.colors();
     let width = p.w - MARGIN * 2.0;
     let bottom = p.h - chrome::BOTTOM_H;
     if favorites.is_empty() {
@@ -130,7 +124,7 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
         } else {
             format!("{}  ·  {}", app.t(T::Favorites), favorites.len())
         };
-        p.text_mid(&heading, MARGIN, 102.0, 21.0, Weight::Bold, pal.dim);
+        p.text_mid(&heading, MARGIN, 102.0, 21.0, Weight::Bold, pal.on_surface_variant);
         let mut left = MARGIN + 8.0;
         let baseline = bottom - 186.0;
         let pop = ui.tile_pop.update((2, selected), dt);
@@ -147,14 +141,14 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
         if on_tiles {
             let package = favorites[selected];
             let name = p.fit(package.manifest.name_for(app.lang_code()), width, 32.0, Weight::Display);
-            p.text_mid(&name, MARGIN, baseline + 39.0, 32.0, Weight::Display, pal.text);
+            p.text_mid(&name, MARGIN, baseline + 39.0, 32.0, Weight::Display, pal.on_surface);
         }
     }
     if !on_tiles {
         let button = HomeButton::ALL[app.home_button.min(HomeButton::ALL.len() - 1)];
         let label = if button == HomeButton::ButtonTest { T::HomeTest } else { button.title() };
         let name = p.fit(app.t(label), width, 32.0, Weight::Display);
-        p.text_mid(&name, MARGIN, bottom - 147.0, 32.0, Weight::Display, pal.text);
+        p.text_mid(&name, MARGIN, bottom - 147.0, 32.0, Weight::Display, pal.on_surface);
     }
 
     let dock_margin = 44.0;
@@ -173,25 +167,25 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
         if focused {
             shape.focus(p, pop);
         }
-        if Weight::has_shared() {
+        if p.fonts.has_phosphor() {
             let (glyph, color) = match button {
-                HomeButton::Games => ('\u{e26e}', pal.accent),
-                HomeButton::Apps => ('\u{e464}', pal.accent),
-                HomeButton::Services => ('\u{e610}', pal.dim),
-                HomeButton::Store => ('\u{e416}', pal.warm),
+                HomeButton::Games => ('\u{e26e}', pal.primary),
+                HomeButton::Apps => ('\u{e464}', pal.primary),
+                HomeButton::Services => ('\u{e610}', pal.on_surface_variant),
+                HomeButton::Store => ('\u{e416}', pal.warning),
                 HomeButton::ButtonTest => ('\u{ea5e}', pal.success),
-                HomeButton::Settings => ('\u{e272}', pal.dim),
-                HomeButton::Power => ('\u{e3da}', pal.dim),
+                HomeButton::Settings => ('\u{e272}', pal.on_surface_variant),
+                HomeButton::Power => ('\u{e3da}', pal.on_surface_variant),
             };
-            p.icon(glyph, center, cy, size * 1.15, Weight::Bold, color);
+            p.phosphor(glyph, center, cy, size * 1.15, Weight::Bold, color);
         } else { match button {
-            HomeButton::Games => icons::gamepad(p, center, cy, size, pal.accent, fill),
-            HomeButton::Apps => icons::grid(p, center, cy, size, pal.accent),
-            HomeButton::Services => icons::chip(p, center, cy, size, pal.dim, fill),
-            HomeButton::Store => icons::bag(p, center, cy, size, pal.warm, fill),
+            HomeButton::Games => icons::gamepad(p, center, cy, size, pal.primary, fill),
+            HomeButton::Apps => icons::grid(p, center, cy, size, pal.primary),
+            HomeButton::Services => icons::chip(p, center, cy, size, pal.on_surface_variant, fill),
+            HomeButton::Store => icons::bag(p, center, cy, size, pal.warning, fill),
             HomeButton::ButtonTest => icons::gamepad(p, center, cy, size, pal.success, fill),
-            HomeButton::Settings => icons::gear(p, center, cy, size, pal.dim, fill),
-            HomeButton::Power => icons::power(p, center, cy, size, pal.dim),
+            HomeButton::Settings => icons::gear(p, center, cy, size, pal.on_surface_variant, fill),
+            HomeButton::Power => icons::power(p, center, cy, size, pal.on_surface_variant),
         } }
     }
     chrome::hints(p, app, &[("A", app.t(if on_tiles { T::Open } else { T::Ok }))]);
@@ -200,7 +194,7 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
 /// Kids mode: a greeting, the allowed apps, and big buttons for brightness,
 /// volume, power and the parent.
 pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let pal = p.pal;
+    let pal = p.colors();
     let status_left = chrome::status(p, app);
     let hello = T::KidsHello.fmt(app.lang(), &[&app.current_profile_label()]);
     let hello = p.fit(&hello, status_left - MARGIN - 24.0, 34.0, Weight::Display);
@@ -234,32 +228,32 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         };
         let s = 40.0;
         match b {
-            KidsButton::Brightness => icons::sun(p, cx, cy, s, pal.warm),
-            KidsButton::Volume => icons::speaker(p, cx, cy, s, pal.accent),
-            KidsButton::Power => icons::power(p, cx, cy, s * 0.95, pal.dim),
-            KidsButton::Profiles => icons::person(p, cx, cy, s * 0.9, pal.accent),
+            KidsButton::Brightness => icons::sun(p, cx, cy, s, pal.warning),
+            KidsButton::Volume => icons::speaker(p, cx, cy, s, pal.primary),
+            KidsButton::Power => icons::power(p, cx, cy, s * 0.95, pal.on_surface_variant),
+            KidsButton::Profiles => icons::person(p, cx, cy, s * 0.9, pal.primary),
         }
         // The level fills the button's rim, clockwise from the top.
         if let Some(level) = level {
-            p.ring(cx, cy, r - 6.0, r - 2.0, 0.0, 360.0, alpha(pal.line, 0.9));
+            p.ring(cx, cy, r - 6.0, r - 2.0, 0.0, 360.0, alpha(pal.outline, 0.9));
             if level > 0.0 {
-                p.ring(cx, cy, r - 6.0, r - 2.0, -90.0, -90.0 + level * 360.0, if *b == KidsButton::Brightness { pal.warm } else { pal.accent });
+                p.ring(cx, cy, r - 6.0, r - 2.0, -90.0, -90.0 + level * 360.0, if *b == KidsButton::Brightness { pal.warning } else { pal.primary });
             }
         }
         let adjusting = app.kids_adjust == Some(*b);
         if focused {
             let g = 5.0 + pop * 3.0;
-            let c = focus_color(p);
+            let c = p.focus_color();
             p.ring(cx, cy, r + g, r + g + 5.0, 0.0, 360.0, c);
             p.ring(cx, cy, r + g + 5.0, r + g + 10.0, 0.0, 360.0, alpha(c, 0.18));
             let label = match level {
                 Some(level) => format!("{} {}%", app.t(b.title()), (level * 100.0).round()),
                 None => app.t(b.title()).to_string(),
             };
-            p.text_center(&label, cx, cy + r + 34.0, 23.0, Weight::Regular, pal.text);
+            p.text_center(&label, cx, cy + r + 34.0, 23.0, Weight::Regular, pal.on_surface);
         }
         if adjusting {
-            let c = focus_color(p);
+            let c = p.focus_color();
             icons::chevron(p, cx - r - 30.0, cy, 18.0, false, c);
             icons::chevron(p, cx + r + 30.0, cy, 18.0, true, c);
         }
@@ -273,26 +267,26 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 }
 
 fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, f32, f32, f32, Color, Color)) {
-    let pal = p.pal;
+    let pal = p.colors();
     let Metrics { tiles_y: y, tile, .. } = metrics(p, app);
     let card_h = tile.max(220.0);
     let w = (256.0 * 2.0 + GAP).min(p.w - MARGIN * 2.0);
     let x = (p.w - w) / 2.0;
     let radius = 28.0;
     p.rect(x, y, w, card_h, radius, alpha(pal.surface, 0.7));
-    p.outline(x, y, w, card_h, radius, 2.0, alpha(pal.line, 0.8));
+    p.outline(x, y, w, card_h, radius, 2.0, alpha(pal.outline, 0.8));
     let mid = y + card_h / 2.0;
-    icon(p, x + w / 2.0, mid - 46.0, 84.0, alpha(pal.dim, 0.8), pal.surface);
-    p.text_center(app.t(title), x + w / 2.0, mid + 26.0, 26.0, Weight::Display, pal.text);
+    icon(p, x + w / 2.0, mid - 46.0, 84.0, alpha(pal.on_surface_variant, 0.8), pal.surface);
+    p.text_center(app.t(title), x + w / 2.0, mid + 26.0, 26.0, Weight::Display, pal.on_surface);
     let lines = p.wrap(app.t(body), w - 60.0, 21.0, Weight::Regular);
     for (i, line) in lines.iter().take(2).enumerate() {
-        p.text_center(line, x + w / 2.0, mid + 62.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.dim);
+        p.text_center(line, x + w / 2.0, mid + 62.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
     }
 }
 
 pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let services = app.page() == Page::Services;
-    let pal = p.pal;
+    let pal = p.colors();
     let title = match app.page() {
         Page::Games => T::Games,
         Page::Services => T::Services,
@@ -306,13 +300,13 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if count == 0 {
         match (services, &app.services.list) {
             (true, None) => {
-                icons::spinner(p, p.w / 2.0, tiles_y + 80.0, 18.0, 4.0, pal.accent);
-                p.text_center(app.t(T::ServicesReading), p.w / 2.0, tiles_y + 142.0, 26.0, Weight::Display, pal.text);
+                icons::spinner(p, p.w / 2.0, tiles_y + 80.0, 18.0, 4.0, pal.primary);
+                p.text_center(app.t(T::ServicesReading), p.w / 2.0, tiles_y + 142.0, 26.0, Weight::Display, pal.on_surface);
             }
             (true, Some(Err(error))) => {
-                p.text_center(app.t(T::ServicesUnavailable), p.w / 2.0, tiles_y + 80.0, 26.0, Weight::Display, pal.text);
+                p.text_center(app.t(T::ServicesUnavailable), p.w / 2.0, tiles_y + 80.0, 26.0, Weight::Display, pal.on_surface);
                 for (index, line) in p.wrap(error, p.w - MARGIN * 2.0, 21.0, Weight::Regular).iter().take(4).enumerate() {
-                    p.text_center(line, p.w / 2.0, tiles_y + 125.0 + index as f32 * 26.0, 21.0, Weight::Regular, pal.dim);
+                    p.text_center(line, p.w / 2.0, tiles_y + 125.0 + index as f32 * 26.0, 21.0, Weight::Regular, pal.on_surface_variant);
                 }
             }
             (true, _) => empty_card(p, app, T::NoServices, T::NoServicesBody, icons::chip),
@@ -350,13 +344,13 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if starred {
             icons::star_badge(p, x + tile - 18.0, top + 18.0, 13.0);
         }
-        let color = if focused { pal.text } else { pal.dim };
+        let color = if focused { pal.on_surface } else { pal.on_surface_variant };
         let name = p.fit(package.manifest.name_for(app.lang_code()), column_width - 14.0, 22.0, Weight::Regular);
         p.text_center(&name, center, top + tile + 25.0, 22.0, Weight::Regular, color);
     }
     if pages > 1 {
         let current = format!("{} / {pages}", page + 1);
-        p.text_center(&current, p.w / 2.0, p.h - chrome::BOTTOM_H - 18.0, 21.0, Weight::Regular, pal.dim);
+        p.text_center(&current, p.w / 2.0, p.h - chrome::BOTTOM_H - 18.0, 21.0, Weight::Regular, pal.on_surface_variant);
         hints.push(("L/R", app.t(T::ChangePage)));
     }
     hints.push(("X", app.t(if selected_starred { T::Unstar } else { T::Star })));
@@ -365,7 +359,7 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 }
 
 fn comfort_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, count: usize, title: T) {
-    let pal = p.pal;
+    let pal = p.colors();
     let columns = app.settings.layout.grid_columns();
     let gap = 12.0;
     let width = (p.w - MARGIN * 2.0 - gap * (columns - 1) as f32) / columns as f32;
@@ -388,12 +382,12 @@ fn comfort_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, count: usize, 
     let counter_x = MARGIN + p.measure(title, 34.0, Weight::Display) + 14.0;
     let counter_w = p.measure(&count_label, 18.0, Weight::Bold) + 22.0;
     p.rect(counter_x, 31.0, counter_w, 30.0, 15.0, pal.surface);
-    p.text_center(&count_label, counter_x + counter_w / 2.0, 46.0, 18.0, Weight::Bold, pal.dim);
+    p.text_center(&count_label, counter_x + counter_w / 2.0, 46.0, 18.0, Weight::Bold, pal.on_surface_variant);
 
     let first = (scroll / step).floor() as usize * columns;
     let end = (((scroll + view) / step).ceil() as usize * columns).min(count);
     let pop = ui.tile_pop.update((if app.page() == Page::Services { 21 } else { 20 }, app.grid_tile), dt);
-    p.clip(0.0, top, p.w, view);
+    p.push_clip(rayui::geom::Rect::new(0.0, top, p.w, view));
     for (offset, package) in app.grid_packages().skip(first).take(end.saturating_sub(first)).enumerate() {
         let index = first + offset;
         let x = MARGIN + (index % columns) as f32 * (width + gap);
@@ -411,14 +405,14 @@ fn comfort_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, count: usize, 
         }
         let name = package.manifest.name_for(app.lang_code());
         let lines = p.wrap(name, width - 14.0, 20.0, Weight::Bold);
-        let color = if focused { pal.text } else { pal.dim };
+        let color = if focused { pal.on_surface } else { pal.on_surface_variant };
         for (line_index, line) in lines.iter().take(2).enumerate() {
             let clipped = if line_index == 1 && lines.len() > 2 { lines[1..].join(" ") } else { line.clone() };
             let fitted = p.fit(&clipped, width - 14.0, 20.0, Weight::Bold);
             p.text_center(&fitted, center, y + 146.0 + line_index as f32 * 23.0, 20.0, Weight::Bold, color);
         }
     }
-    p.unclip();
+    p.pop_clip();
     scroll_indicator(p, top, view, scroll, view + last_first_row as f32 * step);
     let starred = app.grid_packages().nth(app.grid_tile).is_some_and(|package| app.starred(package.id()));
     let mut hints = vec![("B", app.t(T::Back))];
@@ -433,14 +427,14 @@ pub(super) fn scroll_indicator(p: &Painter, top: f32, view: f32, scroll: f32, to
     if total > view {
         let x = p.w - MARGIN / 2.0;
         let scale = view / total;
-        p.rect(x, top, 4.0, view, 2.0, p.pal.line);
-        p.rect(x, top + scroll * scale, 4.0, view * scale, 2.0, p.pal.faint);
+        p.rect(x, top, 4.0, view, 2.0, p.theme.colors.outline);
+        p.rect(x, top + scroll * scale, 4.0, view * scale, 2.0, p.theme.colors.faint);
     }
 }
 
 /// Favorites as square tiles in one row, scrolled to keep focus in view.
 fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], heading: &str, on_tiles: bool, dt: f32) {
-    let pal = p.pal;
+    let pal = p.colors();
     let Metrics { tiles_y: y, tile: size, .. } = metrics(p, app);
     let n = packages.len();
     let step = size + GAP;
@@ -457,7 +451,7 @@ fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], heading
     let pop = ui.tile_pop.update((2, app.home_tile), dt);
     let lang = app.lang_code();
 
-    p.text_mid(heading, MARGIN, y - 32.0, 30.0, Weight::Display, if on_tiles { focus_color(p) } else { pal.dim });
+    p.text_mid(heading, MARGIN, y - 32.0, 30.0, Weight::Display, if on_tiles { p.focus_color() } else { pal.on_surface_variant });
     for (i, a) in packages.iter().enumerate() {
         let x = ui.shelf_x + i as f32 * step;
         if x + size < 0.0 || x > p.w {
@@ -469,23 +463,23 @@ fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], heading
         if focused {
             shape.focus(p, pop);
             let name = p.fit(a.manifest.name_for(lang), (size + GAP * 2.0).max(320.0), 24.0, Weight::Display);
-            p.text_center(&name, x + size / 2.0, y + size + 30.0, 24.0, Weight::Display, pal.text);
+            p.text_center(&name, x + size / 2.0, y + size + 30.0, 24.0, Weight::Display, pal.on_surface);
         }
     }
 }
 
 fn package_tile(ui: &mut Ui, p: &mut Painter, app: &App, package: &Package, shape: &Tile) {
-    let pal = p.pal;
+    let pal = p.colors();
     let Tile { x, y, size } = *shape;
     let base = package.manifest.rgb().map_or(pal.surface, |[r, g, b]| Color { r, g, b, a: 255 });
     shape.background(p, base);
     if let Some(texture) = package.icon().and_then(|path| ui.icons.get(&path)) {
         p.texture(texture, x, y, size, size, Color { r: 255, g: 255, b: 255, a: 255 });
     } else if package.manifest.kind() == Kind::Service {
-        icons::chip(p, x + size / 2.0, y + size / 2.0, size * 0.48, pal.text, base);
+        icons::chip(p, x + size / 2.0, y + size / 2.0, size * 0.48, pal.on_surface, base);
     } else {
         let initial: String = package.manifest.name_for(app.lang_code()).chars().take(1).collect();
-        p.text_center(&initial, x + size / 2.0, y + size / 2.0, size * 0.47, Weight::Display, pal.text);
+        p.text_center(&initial, x + size / 2.0, y + size / 2.0, size * 0.47, Weight::Display, pal.on_surface);
     }
     shape.border(p);
 }

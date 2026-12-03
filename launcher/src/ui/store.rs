@@ -4,19 +4,19 @@
 //! colour; a card opens into its page.
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
-use super::home::{focus_color, focus_ring};
+use super::home::focus_ring;
 use super::tile::Tile;
 use super::{approach, ease_out, Shape, Ui};
 use crate::app::{store_error, App, Page};
-use crate::fonts::Weight;
 use crate::i18n::{human_size, T};
-use crate::icons;
-use crate::painter::Painter;
 use crate::settings::Layout;
 use crate::storefront::{DetailFocus, JobStatus, Load, Offer, RowKind};
-use crate::theme::{alpha, mix, rgb};
 use gizlet_launcher::store::{Error, Summary};
-use raylib_sys::Color;
+use rayui::ffi::Color;
+use rayui::icons;
+use rayui::paint::Painter;
+use rayui::platform::fonts::Weight;
+use rayui::theme::{alpha, mix, rgb};
 use std::ops::Range;
 
 const WHITE: Color = rgb(0xffffff);
@@ -94,7 +94,7 @@ mod tests {
 }
 
 fn base_color(p: &Painter, g: &Summary) -> Color {
-    g.rgb().map_or(p.pal.surface_hi, |[r, g, b]| Color { r, g, b, a: 255 })
+    g.rgb().map_or(p.theme.colors.surface_variant, |[r, g, b]| Color { r, g, b, a: 255 })
 }
 
 
@@ -106,7 +106,7 @@ fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, prog
     let base = base_color(p, g);
     let status = app.store.job_for(&g.repo).filter(|_| progress).map(|(_, status)| status);
     let mask = if size == GRID_TILE {
-        ui.store_tiles.get(size as usize, p.pal.shadow.a)
+        ui.store_tiles.get(size as usize, p.theme.colors.shadow.a)
     } else {
         None
     };
@@ -159,18 +159,18 @@ fn progress_pie(p: &Painter, cx: f32, cy: f32, r: f32, status: JobStatus) {
 
 /// An installed or update badge at a tile's top right corner.
 fn badge(p: &mut Painter, app: &App, g: &Summary, shape: &Tile) {
-    let pal = p.pal;
+    let pal = p.colors();
     let r = 13.0;
     let outer_radius = r + 2.0;
     let (cx, cy) = shape.badge_center(outer_radius);
     if app.store.update_for(&g.id).is_some() && app.installed_kind(&g.id).is_some() {
         p.circle(cx, cy, outer_radius, alpha(rgb(0x000000), 0.35));
-        p.circle(cx, cy, r, pal.accent);
+        p.circle(cx, cy, r, pal.primary);
         // An arrow up: a newer version.
         let (t, s) = (2.4, 6.0);
-        p.line(cx, cy + s, cx, cy - s, t, pal.on_accent);
-        p.line(cx - s * 0.8, cy - s * 0.2, cx, cy - s, t, pal.on_accent);
-        p.line(cx + s * 0.8, cy - s * 0.2, cx, cy - s, t, pal.on_accent);
+        p.line(cx, cy + s, cx, cy - s, t, pal.on_primary);
+        p.line(cx - s * 0.8, cy - s * 0.2, cx, cy - s, t, pal.on_primary);
+        p.line(cx + s * 0.8, cy - s * 0.2, cx, cy - s, t, pal.on_primary);
     } else if app.installed_kind(&g.id).is_some() {
         p.circle(cx, cy, outer_radius, alpha(rgb(0x000000), 0.35));
         p.circle(cx, cy, r, pal.success);
@@ -203,15 +203,15 @@ fn chip(p: &mut Painter, text: &str, x: f32, cy: f32, bg: Color, fg: Color) -> f
 }
 
 pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let pal = p.pal;
+    let pal = p.colors();
     chrome::page_title(p, app.t(T::Store));
     let left = chrome::status(p, app);
     if app.store.saved {
         let note = app.t(T::StoreSaved);
         let w = p.measure(note, 19.0, Weight::Regular) + 26.0;
         let x = (left - 24.0 - w).max(MARGIN + 140.0);
-        p.rect(x, TOP_H / 2.0 - 15.0, w, 30.0, 15.0, alpha(pal.warm, 0.18));
-        p.text_center(note, x + w / 2.0, TOP_H / 2.0, 19.0, Weight::Regular, pal.warm);
+        p.rect(x, TOP_H / 2.0 - 15.0, w, 30.0, 15.0, alpha(pal.warning, 0.18));
+        p.text_center(note, x + w / 2.0, TOP_H / 2.0, 19.0, Weight::Regular, pal.warning);
     }
     let mut hints = vec![("B", app.t(T::Back)), ("X", app.t(T::StoreLink)), ("Y", app.t(T::Search))];
     let store = &app.store;
@@ -254,7 +254,7 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     ui.store_y.1 = if switched { target } else { approach(ui.store_y.1, target, 18.0, dt) };
     let scroll = ui.store_y.1;
     let shown = (tabs_y + TAB_H, p.h - BOTTOM_H);
-    p.clip(0.0, shown.0, p.w, shown.1 - shown.0);
+    p.push_clip(rayui::geom::Rect::new(0.0, shown.0, p.w, shown.1 - shown.0));
     if slots == 0 {
         empty_tab(p, app, row.kind, top, bottom);
     } else if featured {
@@ -264,7 +264,7 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         grid(ui, p, app, top - scroll, pop, shown, visible.clone());
         prefetch_icons(ui, app, visible, layout.columns);
     }
-    p.unclip();
+    p.pop_clip();
     tabs(p, app, tabs_y, layout.layout);
     scroll_bar(p, top, bottom, scroll, max_scroll);
     if slots > 0 {
@@ -278,7 +278,7 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 /// contents slide through it, in like the grids when L or R shows the tab,
 /// with a dot for each card under it. Only cards in the frame are drawn.
 fn gallery(ui: &mut Ui, p: &mut Painter, app: &App, (top, bottom): (f32, f32), pop: f32, switched: bool, dt: f32) {
-    let pal = p.pal;
+    let pal = p.colors();
     let store = &app.store;
     let Some(row) = store.shown() else { return };
     let (count, col) = (row.cards.len(), store.col());
@@ -289,14 +289,14 @@ fn gallery(ui: &mut Ui, p: &mut Painter, app: &App, (top, bottom): (f32, f32), p
     ui.store_x = if switched { target } else { approach(ui.store_x, target, 18.0, dt) };
     let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
     let frame = MARGIN + slide * 40.0;
-    p.clip(frame, top, w, h);
+    p.push_clip(rayui::geom::Rect::new(frame, top, w, h));
     for (i, g) in row.cards.iter().enumerate() {
         let x = frame + i as f32 * w - ui.store_x;
         if x + w > frame && x < frame + w {
             feature_card(ui, p, app, g, (x, top, w, h), false, pop);
         }
     }
-    p.unclip();
+    p.pop_clip();
     focus_ring(p, frame, top, w, h, FEATURE_RADIUS, pop);
     ui.card_rect = Some((frame, top, w, h));
     if count > 1 {
@@ -305,7 +305,7 @@ fn gallery(ui: &mut Ui, p: &mut Painter, app: &App, (top, bottom): (f32, f32), p
         let cy = top + h + dots / 2.0 + 6.0;
         for i in 0..count {
             let dw = if i == col { wide } else { dot };
-            let c = if i == col { focus_color(p) } else { alpha(pal.dim, 0.4) };
+            let c = if i == col { p.focus_color() } else { alpha(pal.on_surface_variant, 0.4) };
             p.rect(x, cy - dot / 2.0, dw, dot, dot / 2.0, c);
             x += dw + gap;
         }
@@ -315,19 +315,19 @@ fn gallery(ui: &mut Ui, p: &mut Painter, app: &App, (top, bottom): (f32, f32), p
 /// A tab with nothing in it: Updates while everything is up to date, or a
 /// category the Store lists nothing in yet.
 fn empty_tab(p: &mut Painter, app: &App, kind: RowKind, top: f32, bottom: f32) {
-    let pal = p.pal;
+    let pal = p.colors();
     let (cx, cy) = (p.w / 2.0, (top + bottom) / 2.0 - 50.0);
     let (title, body) = if kind == RowKind::Updates {
         icons::check(p, cx, cy, 64.0, pal.success);
         (T::StoreUpToDate, T::StoreUpToDateBody)
     } else {
-        icons::bag(p, cx, cy, 64.0, alpha(pal.dim, 0.8), mix(pal.bg_bottom, pal.bg_top, 0.5));
+        icons::bag(p, cx, cy, 64.0, alpha(pal.on_surface_variant, 0.8), mix(pal.background_bottom, pal.background_top, 0.5));
         (T::StoreEmptyTab, T::StoreEmptyTabBody)
     };
-    p.text_center(app.t(title), cx, cy + 74.0, 28.0, Weight::Display, pal.text);
+    p.text_center(app.t(title), cx, cy + 74.0, 28.0, Weight::Display, pal.on_surface);
     let w = (p.w - MARGIN * 2.0).min(640.0);
     for (i, line) in p.wrap(app.t(body), w, 21.0, Weight::Regular).iter().take(2).enumerate() {
-        p.text_center(line, cx, cy + 114.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.dim);
+        p.text_center(line, cx, cy + 114.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
     }
 }
 
@@ -352,44 +352,44 @@ fn prefetch_icons(ui: &mut Ui, app: &App, slots: Range<usize>, columns: usize) {
 
 /// What the home shows without lists: loading, offline or unreachable.
 fn state_card(p: &mut Painter, app: &App, home: &Load<gizlet_launcher::store::Featured>) {
-    let pal = p.pal;
+    let pal = p.colors();
     let w = 560.0f32.min(p.w - MARGIN * 2.0);
     let (x, y, h) = ((p.w - w) / 2.0, TOP_H + 70.0, 300.0);
     p.rect(x, y, w, h, 28.0, alpha(pal.surface, 0.75));
-    p.outline(x, y, w, h, 28.0, 2.0, alpha(pal.line, 0.8));
+    p.outline(x, y, w, h, 28.0, 2.0, alpha(pal.outline, 0.8));
     let cx = x + w / 2.0;
     let (title, body) = match home {
         Load::Loading => {
-            icons::spinner(p, cx, y + 100.0, 22.0, 5.0, pal.accent);
+            icons::spinner(p, cx, y + 100.0, 22.0, 5.0, pal.primary);
             (app.t(T::StoreLoading).to_string(), String::new())
         }
         Load::Failed(Error::Offline) => {
-            icons::wifi(p, cx, y + 100.0, 72.0, 0, pal.dim, alpha(pal.dim, 0.3));
+            icons::wifi(p, cx, y + 100.0, 72.0, 0, pal.on_surface_variant, alpha(pal.on_surface_variant, 0.3));
             (app.t(T::StoreOffline).to_string(), app.t(T::StoreOfflineBody).to_string())
         }
         Load::Failed(error) => {
-            icons::bag(p, cx, y + 100.0, 72.0, alpha(pal.dim, 0.8), pal.surface);
+            icons::bag(p, cx, y + 100.0, 72.0, alpha(pal.on_surface_variant, 0.8), pal.surface);
             (app.t(T::StoreUnreachable).to_string(), error.to_string())
         }
         Load::Ready(_) => {
-            icons::bag(p, cx, y + 100.0, 72.0, alpha(pal.dim, 0.8), pal.surface);
+            icons::bag(p, cx, y + 100.0, 72.0, alpha(pal.on_surface_variant, 0.8), pal.surface);
             (app.t(T::StoreNoResults).to_string(), String::new())
         }
     };
-    p.text_center(&title, cx, y + 178.0, 28.0, Weight::Display, pal.text);
+    p.text_center(&title, cx, y + 178.0, 28.0, Weight::Display, pal.on_surface);
     for (i, line) in p.wrap(&body, w - 80.0, 21.0, Weight::Regular).iter().take(3).enumerate() {
-        p.text_center(line, cx, y + 218.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.dim);
+        p.text_center(line, cx, y + 218.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
     }
 }
 
 /// A large card in Featured: the gizlet's cover, or its icon large at the
 /// right, under what it is, its name, description and rating.
 fn feature_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, (x, y, w, h): Rect, focused: bool, pop: f32) {
-    let pal = p.pal;
+    let pal = p.colors();
     let radius = FEATURE_RADIUS;
     let base = base_color(p, g);
     p.shadow(x, y, w, h, radius, 16.0, 0.6);
-    p.rect(x, y, w, h, radius, mix(base, pal.bg_bottom, 0.35));
+    p.rect(x, y, w, h, radius, mix(base, pal.background_bottom, 0.35));
     let cover = app.store.art_path(g.device_cover_url.as_deref());
     let shape = Shape::frame(w / h, radius / h, true);
     let tx = x + 40.0;
@@ -411,7 +411,7 @@ fn feature_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, (x, y, w, 
     let mut cx = tx;
     cx += chip(p, kind_label(app, g), cx, y + 46.0, tint(0.2), WHITE) + 10.0;
     if let Some((_, status)) = app.store.job_for(&g.repo) {
-        chip(p, &status.label(app.lang()), cx, y + 46.0, alpha(pal.accent, 0.9), pal.on_accent);
+        chip(p, &status.label(app.lang()), cx, y + 46.0, alpha(pal.primary, 0.9), pal.on_primary);
     } else if app.installed_kind(&g.id).is_some() {
         chip(p, app.t(T::StoreInstalledChip), cx, y + 46.0, alpha(pal.success, 0.85), WHITE);
     }
@@ -448,11 +448,11 @@ fn tab_title(app: &App, kind: RowKind) -> &'static str {
 /// that go through them; Updates carries how many there are. Names shrink to
 /// fit; past that, the strip keeps the shown one in view.
 fn tabs(p: &mut Painter, app: &App, y: f32, layout: Layout) {
-    let pal = p.pal;
+    let pal = p.colors();
     let store = &app.store;
     let lists = 0..store.rows.len();
     let cy = y + TAB_H / 2.0 - 2.0;
-    let hole = mix(pal.bg_bottom, pal.bg_top, 0.5);
+    let hole = mix(pal.background_bottom, pal.background_top, 0.5);
     let count = store.updates.iter().filter(|u| u.has_update()).count();
     let updates = count.to_string();
     let badge_w = p.measure(&updates, 18.0, Weight::Bold).max(8.0) + 16.0;
@@ -465,8 +465,8 @@ fn tabs(p: &mut Painter, app: &App, y: f32, layout: Layout) {
         if many {
             let first = store.tab == lists.start;
             let last = store.tab + 1 == lists.end;
-            icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 26.0, alpha(pal.dim, if first { 0.35 } else { 0.9 }), hole);
-            icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 26.0, alpha(pal.dim, if last { 0.35 } else { 0.9 }), hole);
+            icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if first { 0.35 } else { 0.9 }), hole);
+            icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if last { 0.35 } else { 0.9 }), hole);
         }
         return;
     }
@@ -484,33 +484,33 @@ fn tabs(p: &mut Painter, app: &App, y: f32, layout: Layout) {
     let shown = store.tab - lists.start;
     let end_of_shown: f32 = ws[..=shown].iter().sum::<f32>() + gap * shown as f32;
     let shift = (end_of_shown - (right - left)).max(0.0);
-    p.clip(left - 4.0, y - 6.0, right - left + 8.0, TAB_H + 12.0);
+    p.push_clip(rayui::geom::Rect::new(left - 4.0, y - 6.0, right - left + 8.0, TAB_H + 12.0));
     let mut x = left - shift;
     for (i, ((name, is_updates), w)) in names.iter().zip(&ws).enumerate() {
         let on = i == shown;
-        let c = if on { focus_color(p) } else { alpha(pal.dim, 0.85) };
+        let c = if on { p.focus_color() } else { alpha(pal.on_surface_variant, 0.85) };
         let tw = p.text_mid(name, x, cy, size, Weight::Display, c);
         if *is_updates {
             let bx = x + tw + 10.0;
-            p.rect(bx, cy - 12.0, badge_w, 24.0, 12.0, pal.accent);
-            p.text_center(&updates, bx + badge_w / 2.0, cy, 18.0, Weight::Bold, pal.on_accent);
+            p.rect(bx, cy - 12.0, badge_w, 24.0, 12.0, pal.primary);
+            p.text_center(&updates, bx + badge_w / 2.0, cy, 18.0, Weight::Bold, pal.on_primary);
         }
         if on {
-            p.rect(x, y + TAB_H - 4.0, *w, 4.0, 2.0, focus_color(p));
+            p.rect(x, y + TAB_H - 4.0, *w, 4.0, 2.0, p.focus_color());
         }
         x += w + gap;
     }
-    p.unclip();
+    p.pop_clip();
     if many {
         let first = store.tab == lists.start;
         let last = store.tab + 1 == lists.end;
-        icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 26.0, alpha(pal.dim, if first { 0.35 } else { 0.9 }), hole);
-        icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 26.0, alpha(pal.dim, if last { 0.35 } else { 0.9 }), hole);
+        icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if first { 0.35 } else { 0.9 }), hole);
+        icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if last { 0.35 } else { 0.9 }), hole);
     }
 }
 
 fn comfort_tabs(p: &mut Painter, app: &App, y: f32, (left, right): (f32, f32), updates: usize) {
-    let pal = p.pal;
+    let pal = p.colors();
     let labels: Vec<_> = app.store.rows.iter().map(|row| {
         let title = tab_title(app, row.kind);
         if row.kind == RowKind::Updates && updates > 0 { format!("{title} · {updates}") } else { title.to_string() }
@@ -520,24 +520,24 @@ fn comfort_tabs(p: &mut Painter, app: &App, y: f32, (left, right): (f32, f32), u
     let selected = app.store.tab;
     let end = widths[..=selected].iter().sum::<f32>() + gap * selected as f32;
     let mut x = left - (end - (right - left)).max(0.0);
-    p.clip(left, y, right - left, TAB_H);
+    p.push_clip(rayui::geom::Rect::new(left, y, right - left, TAB_H));
     for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
         let on = index == selected;
         if on {
-            p.rect(x, y + 2.0, width, TAB_H - 4.0, (TAB_H - 4.0) / 2.0, pal.text);
+            p.rect(x, y + 2.0, width, TAB_H - 4.0, (TAB_H - 4.0) / 2.0, pal.on_surface);
         }
         let label = p.fit(label, width - 26.0, 21.0, Weight::Bold);
-        p.text_center(&label, x + width / 2.0, y + TAB_H / 2.0, 21.0, Weight::Bold, if on { pal.bg_bottom } else { pal.dim });
+        p.text_center(&label, x + width / 2.0, y + TAB_H / 2.0, 21.0, Weight::Bold, if on { pal.background_bottom } else { pal.on_surface_variant });
         x += width + gap;
     }
-    p.unclip();
+    p.pop_clip();
 }
 
 /// The tab shown as a grid of icons with a name and a line under each, as
 /// many across as the layout has, sliding in from the side L or R came from.
 /// Only rows within `shown`, the top and bottom of what shows, are drawn.
 fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32, f32), slots: Range<usize>) {
-    let pal = p.pal;
+    let pal = p.colors();
     let Some(row) = app.store.shown() else { return };
     let size = GRID_TILE;
     let columns = app.settings.layout.store_columns();
@@ -551,17 +551,17 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
         let on = slot == col;
         let overhang = if on { 14.0 } else { 8.0 };
         let tile_visible = ty - overhang < shown.1 && ty + size + 12.0 > shown.0;
-        let label_c = if on { pal.text } else { pal.dim };
+        let label_c = if on { pal.on_surface } else { pal.on_surface_variant };
         let shape = Tile { x, y: ty, size };
         let Some(g) = row.card(slot) else {
             // "Update all": a button the size of a tile.
             if tile_visible {
                 if let Some(mask) = ui.store_tiles.get(size as usize, pal.shadow.a) {
-                    mask.background(p, &shape, pal.accent);
+                    mask.background(p, &shape, pal.primary);
                 } else {
-                    shape.background(p, pal.accent);
+                    shape.background(p, pal.primary);
                 }
-                icons::restart(p, x + size / 2.0, ty + size / 2.0, size * 0.42, pal.on_accent);
+                icons::restart(p, x + size / 2.0, ty + size / 2.0, size * 0.42, pal.on_primary);
                 if on {
                     shape.focus(p, pop);
                 }
@@ -582,7 +582,7 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
         // The name, or what the Store is doing with it while it downloads or installs.
         let weight = if on { Weight::Bold } else { Weight::Regular };
         let (label, color) = match app.store.job_for(&g.repo) {
-            Some((_, status)) => (status.label(app.lang()), pal.accent),
+            Some((_, status)) => (status.label(app.lang()), pal.primary),
             None => (g.name_for(app.lang_code()).to_string(), label_c),
         };
         let label = p.fit(&label, step - 6.0, 21.0, weight);
@@ -596,15 +596,15 @@ fn scroll_bar(p: &mut Painter, top: f32, bottom: f32, scroll: f32, max: f32) {
     if max <= 0.0 {
         return;
     }
-    let pal = p.pal;
+    let pal = p.colors();
     let (x, w, h) = (p.w - MARGIN / 2.0 - 2.0, 4.0, bottom - top);
     let thumb = (h * h / (h + max)).max(40.0);
-    p.rect(x, top, w, h, w / 2.0, alpha(pal.dim, 0.15));
-    p.rect(x, top + (h - thumb) * (scroll / max).clamp(0.0, 1.0), w, thumb, w / 2.0, alpha(pal.dim, 0.6));
+    p.rect(x, top, w, h, w / 2.0, alpha(pal.on_surface_variant, 0.15));
+    p.rect(x, top + (h - thumb) * (scroll / max).clamp(0.0, 1.0), w, thumb, w / 2.0, alpha(pal.on_surface_variant, 0.6));
 }
 
 fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: f32, opacity: f32, dt: f32) -> f32 {
-    let pal = p.pal;
+    let pal = p.colors();
     let mut x = MARGIN;
     let Some(view) = &app.store.detail else { return x };
     let focused = match view.focus {
@@ -618,15 +618,15 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
         const BUTTON: f32 = 56.0;
         let (cx, cy) = (x + BUTTON / 2.0, y + BUTTON / 2.0);
         let cancellable = matches!(offers.first(), Some(Offer::CancelDownload(_)));
-        p.circle(cx, cy, BUTTON / 2.0, alpha(pal.surface_hi, opacity));
-        p.ring(cx, cy, 20.0, 24.0, 0.0, 360.0, alpha(pal.line, opacity));
+        p.circle(cx, cy, BUTTON / 2.0, alpha(pal.surface_variant, opacity));
+        p.ring(cx, cy, 20.0, 24.0, 0.0, 360.0, alpha(pal.outline, opacity));
         if let Some(fraction) = status.fraction() {
-            p.ring(cx, cy, 20.0, 24.0, -90.0, -90.0 + fraction * 360.0, alpha(pal.accent, opacity));
+            p.ring(cx, cy, 20.0, 24.0, -90.0, -90.0 + fraction * 360.0, alpha(pal.primary, opacity));
         } else if status.spinning() {
-            icons::spinner(p, cx, cy, 24.0, 4.0, alpha(pal.accent, opacity));
+            icons::spinner(p, cx, cy, 24.0, 4.0, alpha(pal.primary, opacity));
         }
         if cancellable {
-            p.rect(cx - 8.0, cy - 8.0, 16.0, 16.0, 3.0, alpha(pal.accent, opacity));
+            p.rect(cx - 8.0, cy - 8.0, 16.0, 16.0, 3.0, alpha(pal.primary, opacity));
             if focused == Some(0) {
                 focus_ring(p, x, y, BUTTON, BUTTON, BUTTON / 2.0, pop);
             }
@@ -638,9 +638,9 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
             _ => None,
         };
         let label_y = if detail.is_some() { cy - 13.0 } else { cy };
-        let mut width = p.text_mid(&label, x, label_y, 23.0, Weight::Bold, alpha(pal.text, opacity));
+        let mut width = p.text_mid(&label, x, label_y, 23.0, Weight::Bold, alpha(pal.on_surface, opacity));
         if let Some(detail) = &detail {
-            width = width.max(p.text_mid(detail, x, cy + 15.0, 19.0, Weight::Regular, alpha(pal.dim, opacity)));
+            width = width.max(p.text_mid(detail, x, cy + 15.0, 19.0, Weight::Regular, alpha(pal.on_surface_variant, opacity)));
         }
         return x + width + 18.0;
     }
@@ -652,9 +652,9 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
         let primary = index == 0;
         let width = (p.measure(&label, 24.0, Weight::Bold) + 56.0).max(if primary { 210.0 } else { 150.0 });
         let (bg, fg) = match offer {
-            Offer::Uninstall => (pal.surface_hi, pal.danger),
-            _ if primary => (pal.accent, pal.on_accent),
-            _ => (pal.surface_hi, pal.text),
+            Offer::Uninstall => (pal.surface_variant, pal.error),
+            _ if primary => (pal.primary, pal.on_primary),
+            _ => (pal.surface_variant, pal.on_surface),
         };
         p.rect(x, y, width, 56.0, 28.0, alpha(bg, opacity));
         p.text_center(&label, x + width / 2.0, y + 28.0, 24.0, Weight::Bold, alpha(fg, opacity));
@@ -668,7 +668,7 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
 
 /// A gizlet's page: its cover, what it is, what can be done, and more about it.
 pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let pal = p.pal;
+    let pal = p.colors();
     let Some(view) = &app.store.detail else { return };
     let offers = app.store_offers();
     let Some(g) = view.summary() else {
@@ -718,7 +718,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // it, which reads as a soft backdrop in the gizlet's colours.
     let base = base_color(p, g);
     let header_y = hy + sy;
-    p.rect(hx, header_y, hw, hh, 22.0 * (1.0 - opened), mix(base, pal.bg_bottom, 0.45));
+    p.rect(hx, header_y, hw, hh, 22.0 * (1.0 - opened), mix(base, pal.background_bottom, 0.45));
     let shape = Shape::frame(p.w / HEADER_H, 0.0, true);
     let backdrop = match app.store.art_path(g.device_cover_url.as_deref()) {
         Some(cover) => ui.art.get(cover, shape, app.time).map(|(t, fade)| (t, ease_out(fade))),
@@ -728,12 +728,12 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         p.texture(texture, hx, header_y, hw, hh, tint(shown));
     }
     if opened >= 1.0 {
-        p.gradient_v(0.0, header_y + hh - 110.0, p.w, 110.0, alpha(pal.bg_top, 0.0), mix(pal.bg_top, pal.bg_bottom, 0.25));
+        p.gradient_v(0.0, header_y + hh - 110.0, p.w, 110.0, alpha(pal.background_top, 0.0), mix(pal.background_top, pal.background_bottom, 0.25));
     }
 
     let a = content;
-    let fg = alpha(pal.text, a);
-    let dim = alpha(pal.dim, a);
+    let fg = alpha(pal.on_surface, a);
+    let dim = alpha(pal.on_surface_variant, a);
     // Icon, name and what it is.
     let icon = 116.0;
     let (ix, iy) = (MARGIN, header_y + HEADER_H - icon * 0.62);
@@ -750,13 +750,13 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let mut cx = nx;
         let cy = header_y + HEADER_H + 40.0;
         if g.is_unlisted() {
-            cx += chip(p, app.t(T::StoreUnlisted), cx, cy, alpha(pal.warm, 0.2 * a), alpha(pal.warm, a)) + 10.0;
+            cx += chip(p, app.t(T::StoreUnlisted), cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 10.0;
         }
         if g.is_service() {
-            cx += chip(p, app.t(T::StoreService), cx, cy, alpha(pal.accent, 0.2 * a), alpha(pal.accent, a)) + 10.0;
+            cx += chip(p, app.t(T::StoreService), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 10.0;
         }
         if let Some(license) = &g.license {
-            chip(p, license, cx, cy, alpha(pal.surface_hi, a), dim);
+            chip(p, license, cx, cy, alpha(pal.surface_variant, a), dim);
         }
     }
 
@@ -804,7 +804,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let value = p.fit(value, col_w - 20.0, 25.0, Weight::Display);
         p.text_center(&value, cx, fy + 56.0, 25.0, Weight::Display, fg);
         if i > 0 {
-            p.rect(MARGIN + col_w * i as f32, fy + 18.0, 1.5, 48.0, 0.0, alpha(pal.line, 0.8 * a));
+            p.rect(MARGIN + col_w * i as f32, fy + 18.0, 1.5, 48.0, 0.0, alpha(pal.outline, 0.8 * a));
         }
     }
 
@@ -812,7 +812,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let mut y = fy + 124.0;
     ui.shots_span = (y - 16.0 + ui.detail_y, y + 30.0 + 216.0 + ui.detail_y);
     if !shots.is_empty() {
-        p.text_mid(app.t(T::StoreScreenshots), MARGIN, y, 26.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { focus_color(p) } else { fg });
+        p.text_mid(app.t(T::StoreScreenshots), MARGIN, y, 26.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { p.focus_color() } else { fg });
         let (sw, sh) = (288.0, 216.0);
         let step = sw + 22.0;
         let focus = match view.focus { DetailFocus::Shots(i) => i, _ => 0 };
@@ -831,7 +831,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::frame(4.0 / 3.0, 16.0 / sh, false), app.time));
             match art {
                 Some((texture, fade)) => p.texture(texture, x, sy, sw, sh, tint(ease_out(fade) * a)),
-                None => icons::spinner(p, x + sw / 2.0, sy + sh / 2.0, 14.0, 3.0, alpha(pal.dim, 0.6 * a)),
+                None => icons::spinner(p, x + sw / 2.0, sy + sh / 2.0, 14.0, 3.0, alpha(pal.on_surface_variant, 0.6 * a)),
             }
             if view.focus == DetailFocus::Shots(i) && view.viewer.is_none() {
                 focus_ring(p, x, sy, sw, sh, 16.0, pop);
@@ -844,7 +844,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     // About and controls: side by side in the compact layout, the controls
     // under the description in the comfortable one. Long lines wrap.
-    let about_c = if view.focus == DetailFocus::About { focus_color(p) } else { fg };
+    let about_c = if view.focus == DetailFocus::About { p.focus_color() } else { fg };
     let stacked = app.settings.layout == Layout::Comfort;
     let full = p.w - MARGIN * 2.0;
     let half = if stacked { full } else { (full - 40.0) / 2.0 };
@@ -864,7 +864,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             if tx + w > MARGIN + half {
                 break;
             }
-            p.rect(tx, ty - 5.0, w, 28.0, 14.0, alpha(pal.surface_hi, a));
+            p.rect(tx, ty - 5.0, w, 28.0, 14.0, alpha(pal.surface_variant, a));
             p.text_center(&label, tx + w / 2.0, ty + 9.0, 18.0, Weight::Regular, dim);
             tx += w + 8.0;
         }
@@ -874,7 +874,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if let Some(controls) = data.map(|d| &d.controls).filter(|c| !c.is_empty()) {
         let (cx, top) = if stacked { (MARGIN, ty + 30.0) } else { (MARGIN + half + 40.0, y) };
         p.text_mid(app.t(T::StoreControls), cx, top, 26.0, Weight::Display, about_c);
-        let hole = mix(pal.bg_bottom, pal.bg_top, 0.5);
+        let hole = mix(pal.background_bottom, pal.background_top, 0.5);
         let glyph_w = controls.iter().take(8).map(|c| {
             let label = control_glyph(app, &c.button);
             if label.chars().count() == 1 { 30.0 } else { icons::pill_width(p, &label, 28.0) }
@@ -885,10 +885,10 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         for control in controls.iter().take(8) {
             let label = control_glyph(app, &control.button);
             if label.chars().count() == 1 {
-                icons::button_glyph(p, &label, cx + 15.0, cy, 15.0, alpha(pal.text, a), hole);
+                icons::button_glyph(p, &label, cx + 15.0, cy, 15.0, alpha(pal.on_surface, a), hole);
             } else {
                 let gw = icons::pill_width(p, &label, 28.0);
-                icons::pill_glyph(p, &label, cx + gw / 2.0, cy, 28.0, alpha(pal.text, a), hole);
+                icons::pill_glyph(p, &label, cx + gw / 2.0, cy, 28.0, alpha(pal.on_surface, a), hole);
             }
             let lines = p.wrap(control.action_for(lang), action_w, 22.0, Weight::Regular);
             for (index, line) in lines.iter().enumerate() {
@@ -899,16 +899,16 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         end = end.max(cy - 38.0 + 16.0);
     }
     if let Load::Failed(error) = &view.data {
-        p.text_mid(&store_error(app.lang(), error), MARGIN, y + 38.0, 21.0, Weight::Regular, pal.danger);
+        p.text_mid(&store_error(app.lang(), error), MARGIN, y + 38.0, 21.0, Weight::Regular, pal.error);
     }
     ui.detail_end = end + ui.detail_y;
     // The hint bar covers what scrolls under it.
-    p.rect(0.0, p.h - BOTTOM_H, p.w, BOTTOM_H, 0.0, pal.bg_bottom);
+    p.rect(0.0, p.h - BOTTOM_H, p.w, BOTTOM_H, 0.0, pal.background_bottom);
 
     // Scrolled: the status bar gets a backdrop, fading in as the header leaves.
     let covered = (ui.detail_y / 80.0).clamp(0.0, 1.0);
     if covered > 0.0 {
-        let top = mix(pal.bg_top, pal.bg_bottom, 0.1);
+        let top = mix(pal.background_top, pal.background_bottom, 0.1);
         p.rect(0.0, 0.0, p.w, TOP_H - 10.0, 0.0, alpha(top, covered));
         p.gradient_v(0.0, TOP_H - 10.0, p.w, 30.0, alpha(top, covered), alpha(top, 0.0));
     }
@@ -947,7 +947,7 @@ fn offer_verb(offer: &Offer) -> T {
 
 /// A screenshot over the whole screen.
 fn viewer(ui: &mut Ui, p: &mut Painter, app: &App, shots: &[String], index: usize) {
-    let pal = p.pal;
+    let pal = p.colors();
     p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
     let (max_w, max_h) = (p.w - 120.0, p.h - 150.0);
     let (w, h) = if max_w / max_h > 4.0 / 3.0 { (max_h * 4.0 / 3.0, max_h) } else { (max_w, max_w * 3.0 / 4.0) };
@@ -956,7 +956,7 @@ fn viewer(ui: &mut Ui, p: &mut Painter, app: &App, shots: &[String], index: usiz
         let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::frame(4.0 / 3.0, 12.0 / 216.0, false), app.time));
         match art {
             Some((texture, _)) => p.texture(texture, x, y, w, h, WHITE),
-            None => icons::spinner(p, p.w / 2.0, y + h / 2.0, 20.0, 4.0, pal.accent),
+            None => icons::spinner(p, p.w / 2.0, y + h / 2.0, 20.0, 4.0, pal.primary),
         }
     }
     let n = shots.len();
@@ -974,16 +974,16 @@ fn viewer(ui: &mut Ui, p: &mut Painter, app: &App, shots: &[String], index: usiz
 }
 
 fn failed_or_loading(p: &mut Painter, app: &App, data: &Load<gizlet_launcher::store::Detail>) {
-    let pal = p.pal;
+    let pal = p.colors();
     let cy = p.h / 2.0 - 40.0;
     match data {
         Load::Failed(error) => {
-            p.text_center(app.t(T::StorePageFailed), p.w / 2.0, cy, 28.0, Weight::Display, pal.text);
+            p.text_center(app.t(T::StorePageFailed), p.w / 2.0, cy, 28.0, Weight::Display, pal.on_surface);
             for (i, line) in p.wrap(&store_error(app.lang(), error), p.w - MARGIN * 4.0, 21.0, Weight::Regular).iter().take(3).enumerate() {
-                p.text_center(line, p.w / 2.0, cy + 44.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.dim);
+                p.text_center(line, p.w / 2.0, cy + 44.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
             }
         }
-        _ => icons::spinner(p, p.w / 2.0, cy, 22.0, 5.0, pal.accent),
+        _ => icons::spinner(p, p.w / 2.0, cy, 22.0, 5.0, pal.primary),
     }
 }
 
@@ -1013,7 +1013,7 @@ fn compact(n: u64) -> String {
 
 /// Search results as a grid of icons, as many across as the layout has.
 pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let pal = p.pal;
+    let pal = p.colors();
     let Some(search) = &app.store.search else { return };
     let title = if search.query.is_empty() { app.t(T::StoreAll).to_string() } else { T::StoreResults.fmt(app.lang(), &[&search.query]) };
     let title = p.fit(&title, p.w - MARGIN * 2.0 - 260.0, 34.0, Weight::Display);
@@ -1023,18 +1023,18 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let results = match &search.results {
         Some(Load::Ready(found)) if !found.is_empty() => found,
         Some(Load::Ready(_)) => {
-            p.text_center(app.t(T::StoreNoResults), p.w / 2.0, p.h / 2.0 - 40.0, 28.0, Weight::Display, pal.text);
-            p.text_center(app.t(T::StoreNoResultsBody), p.w / 2.0, p.h / 2.0, 21.0, Weight::Regular, pal.dim);
+            p.text_center(app.t(T::StoreNoResults), p.w / 2.0, p.h / 2.0 - 40.0, 28.0, Weight::Display, pal.on_surface);
+            p.text_center(app.t(T::StoreNoResultsBody), p.w / 2.0, p.h / 2.0, 21.0, Weight::Regular, pal.on_surface_variant);
             chrome::hints(p, app, &hints);
             return;
         }
         Some(Load::Failed(error)) => {
-            p.text_center(&store_error(app.lang(), error), p.w / 2.0, p.h / 2.0 - 40.0, 24.0, Weight::Display, pal.text);
+            p.text_center(&store_error(app.lang(), error), p.w / 2.0, p.h / 2.0 - 40.0, 24.0, Weight::Display, pal.on_surface);
             chrome::hints(p, app, &hints);
             return;
         }
         _ => {
-            icons::spinner(p, p.w / 2.0, p.h / 2.0 - 40.0, 22.0, 5.0, pal.accent);
+            icons::spinner(p, p.w / 2.0, p.h / 2.0 - 40.0, 22.0, 5.0, pal.primary);
             chrome::hints(p, app, &hints);
             return;
         }
@@ -1063,10 +1063,10 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             ui.card_rect = Some((x, top, size, size));
         }
         let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, 22.0, Weight::Regular);
-        p.text_center(&name, center, top + size + 25.0, 22.0, Weight::Regular, if focused { pal.text } else { pal.dim });
+        p.text_center(&name, center, top + size + 25.0, 22.0, Weight::Regular, if focused { pal.on_surface } else { pal.on_surface_variant });
     }
     if pages > 1 {
-        p.text_center(&format!("{} / {pages}", page + 1), p.w / 2.0, p.h - BOTTOM_H - 18.0, 21.0, Weight::Regular, pal.dim);
+        p.text_center(&format!("{} / {pages}", page + 1), p.w / 2.0, p.h - BOTTOM_H - 18.0, 21.0, Weight::Regular, pal.on_surface_variant);
         hints.push(("L/R", app.t(T::ChangePage)));
     }
     hints.push(("A", app.t(T::StoreDetails)));
