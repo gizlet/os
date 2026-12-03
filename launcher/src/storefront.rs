@@ -1,9 +1,11 @@
 //! The Store pages' state: what gizlet.io lists for this device, the gizlet
-//! open, a search, what is being installed, and the art on its way. Every
-//! request runs on a worker thread through [`Store`]; [`Storefront::poll`]
-//! takes in what they finished. Nobody signs in. The lists and search show
-//! apps and services. A short link or GitHub address can also open an
-//! unlisted gizlet. Pages in `ui::store` only draw this.
+//! open, a search, what is being installed, the art on its way, and the
+//! account the device is signed in to. Every request runs on a worker thread
+//! through [`Store`]; [`Storefront::poll`] takes in what they finished.
+//! Browsing needs no account; signing in (Settings → Store) lets downloads
+//! count toward one's Fame. The lists and search show apps and services. A
+//! short link or GitHub address can also open an unlisted gizlet. Pages in
+//! `ui::store` only draw this.
 
 use crate::app::grid_step_by;
 #[cfg(test)]
@@ -12,13 +14,15 @@ use crate::i18n::T;
 use crate::input::Action;
 use crate::settings::Language;
 use gizlet_launcher::apps::{Kind, Library};
-use gizlet_launcher::store::{Detail, Error, Featured, Origin, Progress, Store, Summary, UpdateStatus};
+use gizlet_launcher::store::{Account, Detail, DeviceCode, Error, Featured, Origin, Progress, Store, Summary, UpdateStatus};
 use gizlet_launcher::store_jobs::{Job, Operation, Request, Snapshot};
 #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
 use gizlet_launcher::store_jobs::Queue;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Art downloads at once.
@@ -279,6 +283,21 @@ enum Done {
     /// A link looked up: which lookup, and the repository it leads to.
     Resolved(u64, Result<String, Error>),
     Art(String, Result<PathBuf, Error>),
+    /// The site was asked whether the session is still good.
+    AccountChecked,
+    /// The code a sign-in shows, by which sign-in.
+    SignInCode(u64, DeviceCode),
+    /// A sign-in that ended, approved or not.
+    SignedIn(u64, Result<Account, Error>),
+    SignedOut,
+}
+
+/// A sign-in waiting for its code, then for someone to approve it.
+pub struct SigningIn {
+    /// The code to show and where to enter it; None while it is asked for.
+    pub code: Option<DeviceCode>,
+    seq: u64,
+    cancel: Arc<AtomicBool>,
 }
 
 /// What the launcher should do or say about what finished.
@@ -289,6 +308,10 @@ pub enum Note {
     Failed(Error),
     /// A link led to this repository: open its page.
     Open(String),
+    /// The device signed in, as this name or email.
+    SignedIn(String),
+    SignInFailed(Error),
+    SignedOut,
 }
 
 pub struct Storefront {
@@ -323,6 +346,12 @@ pub struct Storefront {
     pub art: HashMap<String, Art>,
     art_queue: VecDeque<String>,
     art_running: usize,
+    /// The account downloads count for, if the device is signed in.
+    pub account: Option<Account>,
+    pub signing_in: Option<SigningIn>,
+    sign_ins: u64,
+    /// When the site was last asked whether the session is still good.
+    account_asked: f64,
 }
 
 impl Storefront {
@@ -400,6 +429,7 @@ impl Storefront {
         let (send, work) = mpsc::channel();
         Storefront {
             origins: store.origins(),
+            account: store.account(),
             store,
             prefix,
             send,
@@ -424,7 +454,70 @@ impl Storefront {
             art: HashMap::new(),
             art_queue: VecDeque::new(),
             art_running: 0,
+            signing_in: None,
+            sign_ins: 0,
+            account_asked: f64::NEG_INFINITY,
         }
+    }
+
+    /// Starts signing the device in: asks for a code, then waits until it is
+    /// approved, it expires or [`Storefront::cancel_sign_in`].
+    pub fn sign_in(&mut self) {
+        self.start_sign_in(|store, show, cancelled| {
+            let code = store.sign_in_code()?;
+            show(code.clone());
+            // Sessions a sign-out set aside while the site could not be reached end now.
+            let leftovers = store.clone();
+            std::thread::spawn(move || leftovers.end_detached_sessions());
+            store.sign_in(&code, cancelled)
+        });
+    }
+
+    /// Runs a sign-in on a worker: `work` shows its code, and stops once cancelled.
+    fn start_sign_in<W>(&mut self, work: W)
+    where
+        W: FnOnce(&Store, &dyn Fn(DeviceCode), &dyn Fn() -> bool) -> Result<Account, Error> + Send + 'static,
+    {
+        if self.signing_in.is_some() {
+            return;
+        }
+        self.sign_ins += 1;
+        let seq = self.sign_ins;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.signing_in = Some(SigningIn { code: None, seq, cancel: cancel.clone() });
+        let (store, send) = (self.store.clone(), self.send.clone());
+        std::thread::spawn(move || {
+            let show = |code: DeviceCode| {
+                let _ = send.send(Done::SignInCode(seq, code));
+            };
+            let result = work(&store, &show, &|| cancel.load(Ordering::Acquire));
+            let _ = send.send(Done::SignedIn(seq, result));
+        });
+    }
+
+    #[cfg(test)]
+    pub fn sign_in_with<W>(&mut self, work: W)
+    where
+        W: FnOnce(&Store, &dyn Fn(DeviceCode), &dyn Fn() -> bool) -> Result<Account, Error> + Send + 'static,
+    {
+        self.start_sign_in(work);
+    }
+
+    pub fn cancel_sign_in(&mut self) {
+        if let Some(signing_in) = self.signing_in.take() {
+            signing_in.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    /// Forgets the session at once, then ends it on the site in the background.
+    pub fn sign_out(&mut self) {
+        self.cancel_sign_in();
+        self.account = None;
+        self.store.detach_session();
+        self.spawn(|store| {
+            store.end_detached_sessions();
+            Done::SignedOut
+        });
     }
 
     fn spawn(&self, work: impl FnOnce(&Store) -> Done + Send + 'static) {
@@ -435,6 +528,8 @@ impl Storefront {
     }
 
     pub fn site_changed(&mut self, browsing: Option<f64>) {
+        // A sign-in asks the site it started with: start it again on the new one.
+        self.cancel_sign_in();
         (self.send, self.work) = mpsc::channel();
         self.home = Load::Loading;
         self.saved = false;
@@ -480,6 +575,9 @@ impl Storefront {
     /// The Store opens: the lists, unless read a moment ago, and the updates.
     pub fn enter(&mut self, now: f64) {
         self.refresh_origins();
+        if now - self.account_asked >= HOME_FRESH {
+            self.check_account(now);
+        }
         let stale = now - self.home_asked >= HOME_FRESH || !matches!(self.home, Load::Ready(_)) || self.saved;
         if stale {
             self.reload(now);
@@ -487,6 +585,16 @@ impl Storefront {
         self.check_updates();
         // Art that failed last time, offline say, is asked for again.
         self.want_shown();
+    }
+
+    /// Asks the site in the background whether the session is still good, and
+    /// ends sessions a sign-out could not end while offline.
+    pub fn check_account(&mut self, now: f64) {
+        self.account_asked = now;
+        self.spawn(|store| {
+            store.check_account();
+            Done::AccountChecked
+        });
     }
 
     /// Reads the lists again; the saved ones show meanwhile, as when offline.
@@ -587,6 +695,34 @@ impl Storefront {
                     self.art_running -= 1;
                     // Art this evicted from the disk cache is fetched again when a page next asks for it.
                     self.art.insert(url, result.map_or(Art::Failed, Art::Ready));
+                }
+                Done::SignInCode(seq, code) => {
+                    if let Some(signing_in) = self.signing_in.as_mut().filter(|s| s.seq == seq) {
+                        signing_in.code = Some(code);
+                    }
+                }
+                Done::SignedIn(seq, result) => {
+                    let waited = self.signing_in.as_ref().is_some_and(|s| s.seq == seq);
+                    if waited {
+                        self.signing_in = None;
+                    }
+                    match result {
+                        Ok(account) if waited => {
+                            notes.push(Note::SignedIn(account.label().into()));
+                            self.account = Some(account);
+                        }
+                        // Approved as it was cancelled: the device is signed in as the newest sign-in left it.
+                        Ok(_) => self.account = self.store.account(),
+                        Err(Error::Cancelled) => {}
+                        Err(error) if waited => notes.push(Note::SignInFailed(error)),
+                        Err(_) => {}
+                    }
+                }
+                Done::SignedOut => notes.push(Note::SignedOut),
+                Done::AccountChecked => {
+                    if self.signing_in.is_none() {
+                        self.account = self.store.account();
+                    }
                 }
             }
         }

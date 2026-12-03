@@ -31,6 +31,9 @@ usage: gizlet <command>
                          or GitHub repository
   store updates          list updates for what the Store installed
   store upgrade [ID...]  install those updates, all of them without IDs
+  store login            sign this device in to gizlet.io: its downloads,
+                         earlier ones too, count toward the account's Fame
+  store logout           sign this device out
 
   service list           list installed services: ID, version, state,
                          whether it starts at boot, and name
@@ -244,7 +247,8 @@ fn list(library: &Library) {
     }
 }
 
-/// `gizlet store ...`: the Gizlet Store, without signing in.
+/// `gizlet store ...`: the Gizlet Store, which needs no account; signing in
+/// lets downloads count toward one.
 fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
     let store = Store::new(library);
     let lang = settings::current().language.app_code();
@@ -332,6 +336,22 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
                 eprintln!();
                 println!("updated {} {} -> {}", app.manifest.id, u.installed, app.manifest.version);
             }
+            Ok(())
+        }
+        ["login"] => {
+            if let Some(account) = store.check_account().then(|| store.account()).flatten() {
+                println!("signed in to {} as {}; `gizlet store logout` first to change", account.origin, account.label());
+                return Ok(());
+            }
+            let code = store.sign_in_code().map_err(fail)?;
+            println!("open {} and enter the code {}", code.verification_uri, code.user_code);
+            let account = store.sign_in(&code, &|| false).map_err(fail)?;
+            println!("signed in as {} <{}>", account.label(), account.email);
+            Ok(())
+        }
+        ["logout"] => {
+            store.sign_out();
+            println!("signed out");
             Ok(())
         }
         _ => Err(format!("wrong arguments for store\n{USAGE}")),

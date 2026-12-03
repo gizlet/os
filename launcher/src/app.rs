@@ -214,6 +214,10 @@ pub enum ItemId {
     StoreMirror,
     StoreMirrorReset,
     StoreCancel(String),
+    /// Signs the device in to gizlet.io, so its downloads count toward the account's Fame.
+    StoreSignIn,
+    StoreSignInCancel,
+    StoreSignOut,
     /// Whether the service runs now.
     ServiceRunning(String),
     /// Whether the service starts at boot.
@@ -848,7 +852,9 @@ impl App {
         let library = Library::new(prefix.clone());
         let settings_path = crate::settings::settings_path(library.profile());
         let settings = Settings::load(&settings_path);
-        let store = Storefront::new(&library, prefix.clone());
+        let mut store = Storefront::new(&library, prefix.clone());
+        // At start: whether the session is still good, and ending those a sign-out left offline.
+        store.check_account(0.0);
         let site_mirrors = sites::MirrorTable::cached(&prefix);
         let apps_stamp = library.stamp();
         let apps = library.scan();
@@ -2281,6 +2287,13 @@ impl App {
                     self.toast(T::StoreRemoved.fmt(l, &[&name]));
                 }
                 Note::Failed(error) => self.toast(store_error(l, &error)),
+                Note::SignedIn(who) => self.toast(T::StoreSignedIn.fmt(l, &[&who])),
+                Note::SignInFailed(error) => self.toast(match error.code() {
+                    Some("expired_token") => T::StoreSignInExpired.get(l).to_string(),
+                    Some("access_denied") => T::StoreSignInDenied.get(l).to_string(),
+                    _ => store_error(l, &error),
+                }),
+                Note::SignedOut => self.toast(T::StoreSignedOut.get(l).to_string()),
                 // A link opens its page from where it was entered: the Store or its search.
                 Note::Open(repo) if matches!(self.page(), Page::Store | Page::StoreSearch) => {
                     self.store.open(&repo, None);
@@ -2771,6 +2784,9 @@ impl App {
                 let result = self.store.cancel(id);
                 self.store_job_result(result);
             }
+            ItemId::StoreSignIn => self.store.sign_in(),
+            ItemId::StoreSignInCancel => self.store.cancel_sign_in(),
+            ItemId::StoreSignOut => self.store.sign_out(),
             ItemId::WifiPower => {
                 self.wifi.switching = Some(!current);
                 self.system.send(Request::WifiPower(!current));
@@ -3271,7 +3287,32 @@ impl App {
 
     fn store_settings(&self) -> Vec<Item> {
         let lang = self.lang();
-        let mut items = vec![Item::section(self.t(T::StoreDownloadCenter))];
+        let mut items = vec![Item::section(self.t(T::StoreAccount))];
+        match (&self.store.signing_in, &self.store.account) {
+            (Some(signing_in), _) => {
+                match &signing_in.code {
+                    None => items.push(Item::new(ItemId::None, self.t(T::StoreSignInStarting), ItemValue::Busy)),
+                    Some(code) => {
+                        items.push(Item::new(ItemId::None, self.t(T::StoreSignInOpen), ItemValue::WideInfo(code.address().into())));
+                        items.push(Item::new(ItemId::None, self.t(T::StoreSignInCode), ItemValue::WideInfo(code.user_code.clone())));
+                        items.push(Item::new(ItemId::None, self.t(T::StoreSignInWaiting), ItemValue::Busy));
+                    }
+                }
+                items.push(Item::new(ItemId::StoreSignInCancel, self.t(T::StoreSignInCancel), ItemValue::Button));
+            }
+            (None, Some(account)) => {
+                items.push(Item::new(ItemId::None, self.t(T::StoreSignedInAs), ItemValue::WideInfo(account.label().into())));
+                if !account.name.trim().is_empty() && !account.email.is_empty() {
+                    items.push(Item::new(ItemId::None, self.t(T::StoreAccountEmail), ItemValue::WideInfo(account.email.clone())));
+                }
+                items.push(Item::new(ItemId::StoreSignOut, self.t(T::StoreSignOut), ItemValue::Button));
+            }
+            (None, None) => {
+                items.push(Item::notice(self.t(T::StoreSignInWhy), self.t(T::StoreSignInWhyBody)));
+                items.push(Item::new(ItemId::StoreSignIn, self.t(T::StoreSignIn), ItemValue::Button));
+            }
+        }
+        items.push(Item::section(self.t(T::StoreDownloadCenter)));
         if !self.store.busy() {
             items.push(Item::notice(self.t(T::StoreNoDownloads), ""));
         }
@@ -3874,6 +3915,76 @@ mod tests {
     }
 
     /// A data root of its own, so a test never touches the user's launcher folder.
+    #[test]
+    fn settings_store_signs_the_device_in_and_out() {
+        use gizlet_launcher::store::{Account, DeviceCode, Error};
+
+        let prefix = test_prefix("store-account");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let wait_for = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            for _ in 0..200 {
+                app.update_store();
+                if done(app) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the sign-in worker never reported: {:?}", app.settings_items(Category::Store));
+        };
+        let sign_in = Item::new(ItemId::StoreSignIn, app.t(T::StoreSignIn), ItemValue::Button);
+        let cancel = Item::new(ItemId::StoreSignInCancel, app.t(T::StoreSignInCancel), ItemValue::Button);
+        let code = DeviceCode {
+            device_code: "secret".into(),
+            user_code: "ABCD2345".into(),
+            verification_uri: "https://gizlet.io/device".into(),
+            verification_uri_complete: None,
+            interval: 5,
+            expires_in: 900,
+        };
+        assert!(app.settings_items(Category::Store).contains(&sign_in));
+
+        // Cancelled while it waits for approval.
+        let shown = code.clone();
+        app.store.sign_in_with(move |_, show, cancelled| {
+            show(shown);
+            while !cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(Error::Cancelled)
+        });
+        let starting = Item::new(ItemId::None, app.t(T::StoreSignInStarting), ItemValue::Busy);
+        let items = app.settings_items(Category::Store);
+        assert!(items.contains(&starting) && items.contains(&cancel) && !items.contains(&sign_in));
+        let code_row = Item::new(ItemId::None, app.t(T::StoreSignInCode), ItemValue::WideInfo("ABCD2345".into()));
+        wait_for(&mut app, &|app| app.settings_items(Category::Store).contains(&code_row));
+        let items = app.settings_items(Category::Store);
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::StoreSignInOpen), ItemValue::WideInfo("gizlet.io/device".into()))));
+        assert!(!items.iter().any(|item| matches!(&item.value, ItemValue::WideInfo(v) | ItemValue::Info(v) if v.contains("secret"))));
+        app.activate(&cancel);
+        assert!(app.settings_items(Category::Store).contains(&sign_in));
+
+        // Approved.
+        let mae = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), expires_at: None };
+        let account = mae.clone();
+        app.store.sign_in_with(move |_, show, _| {
+            show(code);
+            Ok(account)
+        });
+        wait_for(&mut app, &|app| app.store.account.is_some());
+        assert_eq!(app.store.account, Some(mae));
+        let items = app.settings_items(Category::Store);
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::StoreSignedInAs), ItemValue::WideInfo("Mae".into()))));
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::StoreAccountEmail), ItemValue::WideInfo("mae@example.com".into()))));
+        let sign_out = Item::new(ItemId::StoreSignOut, app.t(T::StoreSignOut), ItemValue::Button);
+        assert!(items.contains(&sign_out));
+        assert!(items.contains(&Item::section(app.t(T::StoreDownloadCenter))));
+
+        app.activate(&sign_out);
+        assert!(app.store.account.is_none());
+        assert!(app.settings_items(Category::Store).contains(&sign_in));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
     fn test_prefix(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("gizlet-app-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
