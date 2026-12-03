@@ -1,0 +1,17 @@
+package(default_visibility = ["//visibility:public"])
+
+alias(
+    name = "gizlet-os-r36s",
+    actual = "//targets/sd_image/gameconsole/r36:gizlet-os-r36",
+)
+
+[test_suite(
+    name = target,
+    tests = ["//targets/sd_image/gameconsole/r36:" + target],
+) for target in [
+    "image_test",
+    "rootfs_test",
+    "boot_test",
+    "ota_test",
+    "print_test",
+]]
