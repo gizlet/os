@@ -1,6 +1,6 @@
-# Game Console R36S
+# R36 family
 
-This board builds on ROCKNIX's `rk3326-gameconsole-r36s.dts`. [Board tree](kernel/gizlet-r36s.dts)
+This package supports the R36S and the R36MAX2 (R36 Max 2). They share one system image and select their own device tree at boot. [R36S tree](kernel/gizlet-r36s.dts) · [R36MAX2 tree](kernel/gizlet-r36max-1024.dts)
 
 ## Writing a card
 
@@ -13,13 +13,13 @@ A card with Gizlet OS can be updated using `--update` or `GIZLET_MODE=update` on
 The update mode requires a card with the local profiles layout. Cards made before local profiles require a full image write. The writers can extend the data partition and grow its ext4 filesystem to fill the card offline. A card written with another tool starts with the image's 128 MiB data partition and grows it on first boot.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36s/flash.sh | bash
+curl -fsSL https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36/flash.sh | bash
 ```
 
 In PowerShell opened as Administrator:
 
 ```powershell
-irm https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36s/flash.ps1 | iex
+irm https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36/flash.ps1 | iex
 ```
 
 ## Local images and display validation
@@ -28,7 +28,7 @@ Build `//targets/sd_image/gameconsole/r36s:gizlet-os-r36s` with `--config=r36s` 
 
 ## Display support
 
-TF1 carries a single Linux kernel and root filesystem for the R36S and the observed 1024×768 R36S Max. The stock U-Boot reads SARADC channel 0 before running `boot.scr`. The tested R36S reports `hwrev=r33s` and uses `r36s.dtb`. The tested Max reports `hwrev=rg351v` and uses `r36max-1024.dtb`. `uboot.log` on TF1 records both the reading's name and the selected tree. Selection uses files on TF1 and works independently of the firmware stored in eMMC.
+TF1 carries a single Linux kernel and root filesystem for the R36S and the observed 1024×768 R36MAX2. The stock U-Boot reads SARADC channel 0 before running `boot.scr`. The tested R36S reports `hwrev=r33s` and uses `r36s.dtb`. The tested R36MAX2 reports `hwrev=rg351v` and uses `r36max-1024.dtb`. `uboot.log` on TF1 records both the reading's name and the selected tree. Selection uses files on TF1 and works independently of the firmware stored in eMMC.
 
 The Max profile comes from the `rk3326-evb-lp3-v12-linux.dtb` selected by the unit's factory `extlinux.conf`. It drives a four-lane DSI panel at 62 MHz, powers it on GPIO3_A3, and resets it on GPIO3_D3. The image test reconstructs the factory DCS packets from the built tree and checks their SHA-256, including order and delays. With the default framebuffer console, the tested Max showed the launcher and shutdown screen after brief corruption during cold boot. A subsequent test with `fbcon=map:1` and serial-only console output left the screen black.
 

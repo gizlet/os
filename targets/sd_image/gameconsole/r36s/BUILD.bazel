@@ -1,4 +1,4 @@
-load("//boards/gameconsole/r36s:card.bzl", "R36S_CARD", "R36S_DATA_UUID", "R36S_UBOOT_DTB_NAMES")
+load("//boards/gameconsole/r36:card.bzl", "R36S_CARD", "R36S_DATA_UUID", "R36S_UBOOT_DTB_NAMES")
 load("//devops/bazel/debian:defs.bzl", "debian_base")
 load("//devops/bazel/rockchip:defs.bzl", "rockchip_sd_image")
 load("//rootfs:rootfs.bzl", "ROOTFS_DEBS", "ROOTFS_DIRECTORIES", "ROOTFS_DISABLE", "ROOTFS_ENABLE", "ROOTFS_EXECUTABLES", "ROOTFS_FILES", "ROOTFS_LICENSES", "ROOTFS_MASK", "ROOTFS_SUITE", "ROOTFS_SYMLINKS")
@@ -6,7 +6,7 @@ load("//targets/sd_image/gameconsole/r36s/tests:defs.bzl", "gizlet_qemu_test", "
 
 package(default_visibility = ["//visibility:public"])
 
-_BOARD = "//boards/gameconsole/r36s:"
+_BOARD = "//boards/gameconsole/r36:"
 
 _EPOCH = 1704067200
 

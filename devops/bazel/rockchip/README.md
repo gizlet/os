@@ -12,7 +12,7 @@ Every rule takes `source_date_epoch`. Patches apply with GNU `patch -p1` in list
 
 Each stage runs [runner.sh](runner.sh) in the libkrun build VM on its read-only Debian root. Inputs are staged into the guest, and the source trees and build directories live on the guest's case-sensitive tmpfs. All tools are Bazel inputs, so the stages cache and rebuild like ordinary actions. [Build VM](../krun/README.md)
 
-The R36S image target's `rockchip_card_test` checks the finished card in the same VM, including the MBR, card size, IDB digest, both U-Boot and BL31 copies, the boot script and the board's device tree expectations. [Card test](../../../targets/sd_image/gameconsole/r36s/tests/card_test.py) · [R36S facts](../../../boards/gameconsole/r36s/card.bzl)
+The R36S image target's `rockchip_card_test` checks the finished card in the same VM, including the MBR, card size, IDB digest, both U-Boot and BL31 copies, the boot script and the board's device tree expectations. [Card test](../../../targets/sd_image/gameconsole/r36s/tests/card_test.py) · [R36 family facts](../../../boards/gameconsole/r36/card.bzl)
 
 ```sh
 bazel test //devops/bazel/rockchip:runner_test

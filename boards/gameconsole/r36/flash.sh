@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Writes Gizlet OS to a TF card for the Game Console R36S, on macOS or Linux.
 #
-#   curl -fsSL https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36s/flash.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36/flash.sh | bash
 #
 # It asks for a language and the card's disk, downloads the R36S image from
 # the latest release and verifies its SHA-256 before writing. An update replaces

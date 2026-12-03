@@ -3,7 +3,7 @@
 /delete-node/ &adc_keys;
 
 / {
-	model = "R36S Max (1024x768)";
+	model = "R36MAX2 (1024x768)";
 	compatible = "gameconsole,r36max-1024", "gameconsole,eeclone", "rockchip,rk3326";
 
 	vbus-wifi-regulator {

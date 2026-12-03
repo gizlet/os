@@ -3,7 +3,7 @@ load("//devops/bazel/rockchip:defs.bzl", "rockchip_legacy_uboot", "rockchip_linu
 
 package(default_visibility = ["//visibility:public"])
 
-# The Game Console R36S. This package builds the board's kernel, device trees
+# The R36 family. This package builds its kernel, device trees
 # and boot chain from the pins in third_party; targets/ composes the card.
 
 constraint_setting(name = "board")

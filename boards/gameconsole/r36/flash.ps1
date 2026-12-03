@@ -1,7 +1,7 @@
 # Writes Gizlet OS to a TF card for the Game Console R36S, on Windows.
 #
 # In PowerShell opened as Administrator:
-#   irm https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36s/flash.ps1 | iex
+#   irm https://raw.githubusercontent.com/gizlet/os/main/boards/gameconsole/r36/flash.ps1 | iex
 #
 # It asks for a language and the card's disk, downloads the R36S image from
 # the latest release and verifies its SHA-256 before writing. An update replaces
