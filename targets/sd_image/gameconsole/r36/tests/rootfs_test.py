@@ -231,14 +231,17 @@ def main():
         assert not (root / removed).exists(), f"unexpected legacy automounter: /{removed}"
     for installed in ("usr/lib/gizlet/r36-mount-disk", "usr/bin/systemd-mount"):
         assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
-    for installed in ("usr/lib/udev/rules.d/90-r36-disks.rules", "usr/lib/udev/rules.d/90-r36-max2-disks.rules",
+    for installed in ("usr/bin/grep", "usr/lib/udev/rules.d/90-r36s-disks.rules", "usr/lib/udev/rules.d/90-r36-max2-disks.rules",
                       "usr/lib/systemd/system/r36-disk@.service",
                       "usr/lib/systemd/system/media.mount"):
         assert (root / installed).is_file(), f"/{installed}"
     rules = root / "usr/lib/udev/rules.d"
-    for filename, controller in [("90-r36-disks.rules", "ff380000.mmc"), ("90-r36-max2-disks.rules", "ff390000.mmc")]:
+    for filename, compatible in [("90-r36s-disks.rules", "gameconsole,r36s"),
+                                 ("90-r36-max2-disks.rules", "gameconsole,r36max-1024")]:
         rule = (rules / filename).read_text()
-        assert f'KERNELS=="{controller}"' in rule and 'ENV{SYSTEMD_WANTS}+="r36-disk@%k.service"' in rule, filename
+        assert f"grep -zFxq {compatible} /sys/firmware/devicetree/base/compatible" in rule, filename
+        assert 'KERNELS=="ff380000.mmc"' in rule and 'ENV{SYSTEMD_WANTS}+="r36-disk@%k.service"' in rule, filename
+        assert ('KERNELS=="ff390000.mmc"' in rule) == (compatible == "gameconsole,r36max-1024"), filename
     for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint"):
         assert (root / tool).exists(), f"/{tool}"
     for notice in config["licenses"]:

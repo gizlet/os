@@ -29,7 +29,7 @@ debian_base(
         "//services/power:power": "usr/lib/gizlet/gizlet-power",
     },
     files = ROOTFS_FILES | {
-        _BOARD + "storage/90-r36-disks.rules": "usr/lib/udev/rules.d/90-r36-disks.rules",
+        _BOARD + "storage/90-r36s-disks.rules": "usr/lib/udev/rules.d/90-r36s-disks.rules",
         _BOARD + "storage/90-r36-max2-disks.rules": "usr/lib/udev/rules.d/90-r36-max2-disks.rules",
         _BOARD + "storage/media.mount": "usr/lib/systemd/system/media.mount",
         _BOARD + "storage/r36-disk@.service": "usr/lib/systemd/system/r36-disk@.service",
