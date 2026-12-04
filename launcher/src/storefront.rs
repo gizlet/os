@@ -110,6 +110,8 @@ pub enum DetailFocus {
     Actions(usize),
     Shots(usize),
     About,
+    /// A link to follow from a phone (`Detail::follow_links`), whose QR code the page shows.
+    Links(usize),
 }
 
 pub struct DetailView {
@@ -125,6 +127,8 @@ pub struct DetailView {
     pub about_step: usize,
     /// The steps the page needs to show the end of them, as last drawn.
     pub about_steps: std::cell::Cell<usize>,
+    /// The link whose QR code is shown full screen.
+    pub qr: Option<usize>,
 }
 
 impl DetailView {
@@ -407,6 +411,7 @@ impl Storefront {
                     data: detail.data,
                     focus: detail.focus,
                     viewer: None,
+                    qr: None,
                     about_step: detail.about_step,
                     about_steps: std::cell::Cell::new(0),
                 });
@@ -906,6 +911,7 @@ impl Storefront {
             data: Load::Loading,
             focus: DetailFocus::Actions(0),
             viewer: None,
+            qr: None,
             about_step: 0,
             about_steps: std::cell::Cell::new(0),
         });
@@ -926,6 +932,7 @@ impl Storefront {
         }
         if let Some(d) = detail.data.ready() {
             urls.extend(d.device_screenshots.iter().cloned());
+            urls.extend(d.developer.as_ref().and_then(|dev| dev.avatar_url.clone()));
         }
         for url in urls {
             self.want(&url);
@@ -973,9 +980,11 @@ impl Storefront {
     pub fn move_detail(&mut self, action: Action, offers: usize) {
         let Some(detail) = self.detail.as_mut() else { return };
         let shots = detail.data.ready().map_or(0, |d| d.device_screenshots.len());
-        // Within the description and controls, Up and Down scroll before leaving them.
+        let links = detail.data.ready().map_or(0, |d| d.follow_links().len());
+        // Within the description and controls, Up and Down scroll before leaving
+        // them; at their end, Down goes on to the developer's links.
         match (detail.focus, action) {
-            (DetailFocus::About, Action::Down) => {
+            (DetailFocus::About, Action::Down) if links == 0 || detail.about_step < detail.about_steps.get() => {
                 detail.about_step = (detail.about_step + 1).min(detail.about_steps.get());
                 return;
             }
@@ -997,6 +1006,14 @@ impl Storefront {
             (DetailFocus::Shots(_), Action::Down) => DetailFocus::About,
             (DetailFocus::About, Action::Up) if shots > 0 => DetailFocus::Shots(0),
             (DetailFocus::About, Action::Up) => DetailFocus::Actions(0),
+            (DetailFocus::About, Action::Down) if links > 0 => DetailFocus::Links(0),
+            (DetailFocus::Links(i), Action::Left) => DetailFocus::Links(i.saturating_sub(1)),
+            (DetailFocus::Links(i), Action::Right) => DetailFocus::Links((i + 1).min(links.saturating_sub(1))),
+            // Back up to the end of the description, where Down left it.
+            (DetailFocus::Links(_), Action::Up) => {
+                detail.about_step = detail.about_steps.get();
+                DetailFocus::About
+            }
             (focus, _) => focus,
         };
         if let DetailFocus::Actions(i) = detail.focus {
@@ -1373,6 +1390,25 @@ mod tests {
         s.move_detail(Action::Right, 3);
         assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Actions(2));
         s.move_detail(Action::Down, 3);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::About);
+        // Nothing to follow until the page says where.
+        s.move_detail(Action::Down, 3);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::About);
+        let mut page: Detail = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/o/a", "id": "dev.a", "name": "A", "description": null, "category": "game", "color": null, "license": null,
+            "device_icon_url": null, "device_cover_url": null, "version": "1.0.0", "updated_at": null,
+            "share_url": "https://gizlet.io/github.com/o/a", "links": { "x": "https://x.com/a" },
+        }))
+        .unwrap();
+        page.developer = Some(gizlet_launcher::store::Developer { login: "o".into(), github_url: "https://github.com/o".into(), ..Default::default() });
+        s.detail.as_mut().unwrap().data = Load::Ready(page);
+        s.move_detail(Action::Down, 3);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Links(0));
+        for _ in 0..5 {
+            s.move_detail(Action::Right, 3);
+        }
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Links(2));
+        s.move_detail(Action::Up, 3);
         assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::About);
     }
 

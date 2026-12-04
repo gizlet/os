@@ -308,13 +308,18 @@ pub struct Ui {
     card_rect: Option<store::Rect>,
     expand: Option<(store::Rect, f64)>,
     detail_y: f32,
-    /// Where the open Store page's content ends, unscrolled, as drawn last frame.
+    /// Where the open Store page's content ends, unscrolled, as drawn last frame, and where its
+    /// description and controls end.
     detail_end: f32,
     /// Where the open Store page's About heading is, unscrolled, as drawn last frame.
     about_top: f32,
+    /// Where the open Store page's description and controls end, unscrolled, as drawn last frame.
+    about_end: f32,
     /// Where the open Store page's screenshots begin and end, unscrolled, as drawn last frame.
     shots_span: (f32, f32),
     shots_x: f32,
+    /// The QR code of the link the open Store page shows.
+    qr: Option<crate::qr::Qr>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

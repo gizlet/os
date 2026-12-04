@@ -1058,7 +1058,7 @@ impl App {
                 self.store.tab,
                 self.store.col(),
                 self.store.detail.as_ref().map(|d| d.focus),
-                self.store.detail.as_ref().and_then(|d| d.viewer),
+                self.store.detail.as_ref().and_then(|d| d.viewer.or(d.qr.map(|link| link + 1000))),
                 self.store.search.as_ref().map_or(0, |s| s.focus),
             ),
         }
@@ -2375,6 +2375,19 @@ impl App {
         let offers = self.store_offers();
         for &action in &input.pressed {
             let Some(detail) = self.store.detail.as_mut() else { return };
+            if let Some(link) = detail.qr {
+                let links = detail.data.ready().map_or(0, |d| d.follow_links().len());
+                match action {
+                    Action::Left | Action::L => detail.qr = Some(link.saturating_sub(1)),
+                    Action::Right | Action::R => detail.qr = Some((link + 1).min(links.saturating_sub(1))),
+                    Action::A | Action::B => detail.qr = None,
+                    _ => {}
+                }
+                if let Some(link) = detail.qr {
+                    detail.focus = DetailFocus::Links(link);
+                }
+                continue;
+            }
             if let Some(shot) = detail.viewer {
                 let shots = detail.data.ready().map_or(0, |d| d.device_screenshots.len());
                 match action {
@@ -2405,6 +2418,7 @@ impl App {
                         }
                         return;
                     }
+                    DetailFocus::Links(i) => detail.qr = Some(i),
                     DetailFocus::About => {}
                 },
                 _ => {}
@@ -3803,6 +3817,8 @@ impl App {
 pub fn store_error(lang: Language, error: &gizlet_launcher::store::Error) -> String {
     match error {
         gizlet_launcher::store::Error::Offline => T::StoreOffline.get(lang).to_string(),
+        error if error.code() == Some("unpublished") => T::StoreTakenDown.get(lang).to_string(),
+        error if error.code() == Some("blocked") => T::StoreBlocked.get(lang).to_string(),
         error => T::Failed.fmt(lang, &[&error.to_string()]),
     }
 }

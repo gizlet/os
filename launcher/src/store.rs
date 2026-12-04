@@ -119,6 +119,17 @@ pub struct Summary {
     pub marks: Vec<String>,
     #[serde(default)]
     pub rating: Rating,
+    /// How many people like it, and comments on its page on the web.
+    #[serde(default)]
+    pub likes: u64,
+    #[serde(default)]
+    pub comments: u64,
+    /// Its fame: downloads, plus 10 a like and 5 a comment; servers before 2.3 do not say.
+    #[serde(default)]
+    pub fame: u64,
+    /// Its page on the web, where people like it and comment on it.
+    #[serde(default)]
+    pub share_url: Option<String>,
     #[serde(default = "listed")]
     pub visibility: String,
 }
@@ -205,6 +216,16 @@ pub struct Detail {
     pub controls: Vec<Control>,
     #[serde(default)]
     pub packages: Vec<Package>,
+    /// Who made it, as GitHub describes them; servers before 2.3 do not say.
+    #[serde(default)]
+    pub developer: Option<Developer>,
+    /// Its own links (gizlet.toml `[links]`), by kind: website, x, discord, ...
+    #[serde(default)]
+    pub links: BTreeMap<String, String>,
+    #[serde(default)]
+    pub github_url: Option<String>,
+    #[serde(default)]
+    pub private: bool,
 }
 
 impl Detail {
@@ -212,6 +233,110 @@ impl Detail {
     pub fn package_here(&self) -> Option<&Package> {
         package_for(&self.packages, &apps::device_target(), &apps::device_tier())
     }
+
+    /// Where to follow it from a phone: its page on the web (to like it and comment), its
+    /// developer on GitHub, its own links and then its developer's, each once.
+    pub fn follow_links(&self) -> Vec<Link> {
+        let mut out: Vec<Link> = Vec::new();
+        if let Some(url) = self.summary.share_url.as_ref().filter(|u| !u.is_empty()) {
+            out.push(Link { kind: "community".into(), name: String::new(), url: url.clone(), shown: shown(url) });
+        }
+        if let Some(d) = &self.developer {
+            out.push(Link { kind: "github".into(), name: "GitHub".into(), url: d.github_url.clone(), shown: shown(&d.github_url) });
+        }
+        // The gizlet's website first, then its other links in the order the store shows them.
+        for kind in LINK_ORDER {
+            if let Some(url) = self.links.get(*kind) {
+                out.push(Link { kind: (*kind).into(), name: link_name(kind).into(), url: url.clone(), shown: shown(url) });
+            }
+        }
+        out.extend(self.developer.iter().flat_map(|d| d.links.iter().cloned()));
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|l| seen.insert(same_url(&l.url)));
+        out.truncate(MAX_FOLLOW_LINKS);
+        out
+    }
+}
+
+const MAX_FOLLOW_LINKS: usize = 8;
+
+/// The kinds of links gizlet.toml names, in the order the store shows them.
+const LINK_ORDER: &[&str] = &[
+    "website", "x", "bluesky", "mastodon", "youtube", "twitch", "discord", "bilibili", "weibo", "xiaohongshu", "itch", "steam", "patreon", "kofi", "afdian",
+];
+
+fn link_name(kind: &str) -> &'static str {
+    match kind {
+        "x" => "X",
+        "bluesky" => "Bluesky",
+        "mastodon" => "Mastodon",
+        "youtube" => "YouTube",
+        "twitch" => "Twitch",
+        "discord" => "Discord",
+        "bilibili" => "Bilibili",
+        "weibo" => "Weibo",
+        "xiaohongshu" => "小红书",
+        "itch" => "itch.io",
+        "steam" => "Steam",
+        "patreon" => "Patreon",
+        "kofi" => "Ko-fi",
+        "afdian" => "爱发电",
+        _ => "Website",
+    }
+}
+
+/// A URL as people read it: no scheme, `www.` or trailing slash.
+fn shown(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let rest = match rest.get(..4) {
+        Some(www) if www.eq_ignore_ascii_case("www.") => &rest[4..],
+        _ => rest,
+    };
+    rest.trim_end_matches('/').to_string()
+}
+
+/// A URL as two links to the same place share it: its host in lowercase, its path and query as they are.
+fn same_url(url: &str) -> String {
+    let url = shown(url);
+    match url.split_once('/') {
+        Some((host, rest)) => format!("{}/{rest}", host.to_lowercase()),
+        None => url.to_lowercase(),
+    }
+}
+
+/// Who made a gizlet: the owner of its repository, as their GitHub profile describes them.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Developer {
+    pub login: String,
+    pub name: Option<String>,
+    pub bio: Option<String>,
+    /// `user` or `organization`.
+    pub kind: Option<String>,
+    pub followers: Option<u64>,
+    pub github_url: String,
+    pub page_url: Option<String>,
+    /// A 128×128 PNG.
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub links: Vec<Link>,
+}
+
+impl Developer {
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&self.login)
+    }
+}
+
+/// A link to follow: what it is (`website`, `x`, ..., or `community` for the gizlet's own page,
+/// to like it and comment), its name, where it goes and that shortened for reading.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub shown: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1240,5 +1365,45 @@ mod tests {
         store.set_origin("dev.a.b", None).unwrap();
         assert!(store.origins().is_empty());
         let _ = fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn a_page_names_its_developer_and_where_to_follow_them() {
+        let d: Detail = serde_json::from_str(r##"{
+            "repo": "github.com/o/b", "id": "dev.o.b", "name": "B", "description": null, "kind": "app", "category": "game",
+            "color": null, "license": null, "device_icon_url": null, "device_cover_url": null, "version": "1.0.0", "updated_at": null,
+            "likes": 12, "comments": 3, "share_url": "https://gizlet.io/github.com/o/b", "visibility": "published",
+            "owner": "o", "links": { "discord": "https://discord.gg/b", "website": "https://b.example/" },
+            "developer": { "login": "o", "name": "O Games", "bio": "Small games.", "kind": "organization", "followers": 7,
+                "github_url": "https://github.com/o", "page_url": "https://gizlet.io/github.com/o", "avatar_url": "https://gizlet.io/assets/developers/github.com/o/0123456789abcdef.png",
+                "links": [{ "kind": "website", "name": "Website", "url": "https://www.b.example", "shown": "b.example" }, { "kind": "x", "name": "X", "url": "https://x.com/o", "shown": "x.com/o" }] }
+        }"##).unwrap();
+        assert_eq!((d.summary.likes, d.summary.comments), (12, 3));
+        assert!(d.summary.is_unlisted());
+        let dev = d.developer.as_ref().unwrap();
+        assert_eq!(dev.display_name(), "O Games");
+        let links = d.follow_links();
+        let kinds: Vec<&str> = links.iter().map(|l| l.kind.as_str()).collect();
+        // Its page first, then GitHub, its own links in the store's order, then the developer's
+        // that it does not repeat (www. and a trailing slash are the same site).
+        assert_eq!(kinds, ["community", "github", "website", "discord", "x"]);
+        assert_eq!(links[0].url, "https://gizlet.io/github.com/o/b");
+        assert_eq!(links[2].shown, "b.example");
+
+        // Hosts are compared without case, paths with it: /Game and /game can be different pages.
+        let mut cased = d.clone();
+        cased.links = BTreeMap::from([("website".into(), "https://WWW.Example.com/Game".into())]);
+        cased.developer.as_mut().unwrap().links = vec![
+            Link { kind: "website".into(), url: "https://example.com/Game/".into(), ..Default::default() },
+            Link { kind: "itch".into(), url: "https://example.com/game".into(), ..Default::default() },
+        ];
+        let urls: Vec<String> = cased.follow_links().into_iter().map(|l| l.url).collect();
+        assert_eq!(urls[2..], ["https://WWW.Example.com/Game".to_string(), "https://example.com/game".to_string()]);
+
+        // A server from before developers: the page still parses, and offers what it has.
+        let old: Detail = serde_json::from_str(r##"{"repo": "github.com/o/c", "id": "dev.o.c", "name": "C", "description": null, "category": null,
+            "color": null, "license": null, "device_icon_url": null, "device_cover_url": null, "version": null, "updated_at": null}"##).unwrap();
+        assert!(old.developer.is_none());
+        assert!(old.follow_links().is_empty());
     }
 }
