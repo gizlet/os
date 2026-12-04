@@ -1,5 +1,6 @@
 //! The launcher's state and what each control does. Pages in `ui` only draw it.
 
+use crate::ai_ui::{AiUi, Provider};
 use crate::apps::{self, Library};
 use crate::clock;
 use crate::i18n::{human_size, T};
@@ -138,13 +139,14 @@ pub enum Category {
     Time,
     Storage,
     System,
+    Account,
     Store,
     Profiles,
     Printers,
 }
 
 impl Category {
-    pub const ALL: [Category; 14] = [
+    pub const ALL: [Category; 15] = [
         Category::Network,
         Category::Wifi,
         Category::Ssh,
@@ -157,6 +159,7 @@ impl Category {
         Category::Storage,
         Category::Printers,
         Category::System,
+        Category::Account,
         Category::Store,
         Category::Profiles,
     ];
@@ -174,6 +177,7 @@ impl Category {
             Category::Time => T::CatTime,
             Category::Storage => T::Storage,
             Category::System => T::CatSystem,
+            Category::Account => T::StoreAccount,
             Category::Store => T::Store,
             Category::Profiles => T::CatProfiles,
             Category::Printers => T::CatPrinters,
@@ -216,6 +220,8 @@ pub enum ItemId {
     StoreSignIn,
     StoreSignInCancel,
     StoreSignOut,
+    AiEnabled,
+    AiTest,
     /// Whether the service runs now.
     ServiceRunning(String),
     /// Whether the service starts at boot.
@@ -737,6 +743,7 @@ pub struct App {
     pub services: ServicesUi,
     pub printers: PrintersUi,
     pub store: Storefront,
+    pub ai: AiUi,
     pub profiles: ProfilesUi,
     pub wifi: WifiUi,
     pub ssh_switching: Option<bool>,
@@ -877,6 +884,7 @@ impl App {
             power_after_update: None,
             services: ServicesUi::new(prefix.clone()),
             printers: PrintersUi::new(prefix.clone()),
+            ai: AiUi::new(prefix.clone()),
             profiles: ProfilesUi::read(&prefix),
             store,
             pages: vec![Page::Home],
@@ -1005,6 +1013,7 @@ impl App {
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::Settings && match self.focused_category() {
                 Category::Network => self.source_work.is_some(),
+                Category::Account => self.ai.busy() || self.store.signing_in.is_some(),
                 Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site()),
                 _ => false,
             })
@@ -1237,6 +1246,7 @@ impl App {
         self.update_services();
         self.update_printers();
         self.update_store();
+        self.update_ai();
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
             self.power_after_update = None;
             if self.updates.as_ref().and_then(|updates| updates.job.as_ref()).is_some_and(|job| job.state == jobs::State::Cancelled) {
@@ -2791,6 +2801,14 @@ impl App {
             ItemId::StoreSignIn => self.store.sign_in(),
             ItemId::StoreSignInCancel => self.store.cancel_sign_in(),
             ItemId::StoreSignOut => self.store.sign_out(),
+            ItemId::AiEnabled => match self.ai.set_enabled(!current) {
+                Ok(()) => self.revision += 1,
+                Err(error) => self.toast(T::Failed.fmt(self.lang(), &[&error.to_string()])),
+            },
+            ItemId::AiTest => {
+                self.ai.start_test(self.lang());
+                self.revision += 1;
+            }
             ItemId::WifiPower => {
                 self.wifi.switching = Some(!current);
                 self.system.send(Request::WifiPower(!current));
@@ -3276,8 +3294,9 @@ impl App {
         }
     }
 
-    fn store_settings(&self) -> Vec<Item> {
-        let lang = self.lang();
+    /// Settings → Gizlet Account: the handheld's account, which the Store,
+    /// apps' AI and cloud sync share, and whether apps may use AI.
+    fn account_settings(&self) -> Vec<Item> {
         let mut items = vec![Item::section(self.t(T::StoreAccount))];
         match (&self.store.signing_in, &self.store.account) {
             (Some(signing_in), _) => {
@@ -3303,7 +3322,68 @@ impl App {
                 items.push(Item::new(ItemId::StoreSignIn, self.t(T::StoreSignIn), ItemValue::Button));
             }
         }
-        items.push(Item::section(self.t(T::StoreDownloadCenter)));
+        self.ai_items(&mut items);
+        items
+    }
+
+    fn ai_items(&self, items: &mut Vec<Item>) {
+        let lang = self.lang();
+        items.push(Item::section(self.t(T::AiSection)));
+        items.push(Item::new(ItemId::AiEnabled, self.t(T::AiAllow), ItemValue::Toggle(self.ai.enabled)));
+        let provider = match self.ai.provider() {
+            None | Some(Provider::Checking) => None,
+            Some(Provider::Connected) => Some(T::AiProviderConnected),
+            Some(Provider::Unlinked) => Some(T::AiProviderUnlinked),
+            Some(Provider::SignedOut) => Some(T::AiProviderSignedOut),
+            Some(Provider::Unknown) => Some(T::AiProviderUnknown),
+        };
+        match provider {
+            None => items.push(Item::new(ItemId::None, self.t(T::AiProviderChecking), ItemValue::Busy)),
+            Some(value) => items.push(Item::new(ItemId::None, self.t(T::AiProvider), ItemValue::Info(self.t(value).into()))),
+        }
+        if self.ai.provider() == Some(Provider::Unlinked) {
+            let address = format!("{}/account", self.site_host());
+            items.push(Item::notice(self.t(T::AiConnect), T::AiConnectBody.fmt(lang, &[&address])));
+        }
+        if self.ai.testing() {
+            items.push(Item::new(ItemId::None, self.t(T::AiTesting), ItemValue::Busy));
+        } else {
+            items.push(Item::new(ItemId::AiTest, self.t(T::AiTest), ItemValue::Button));
+        }
+        if let Some(why) = &self.ai.failure {
+            items.push(Item::notice(self.t(T::AiTestFailed), why.clone()));
+        }
+        items.push(Item::new(ItemId::None, self.t(T::AiGateway), ItemValue::WideInfo(gizlet_launcher::ai::BASE_URL.into())));
+    }
+
+    /// While Settings → Gizlet Account is shown, keeps the AI rows current.
+    fn update_ai(&mut self) {
+        if self.page() == Page::Settings && self.focused_category() == Category::Account {
+            let signed_in = self.store.account.is_some();
+            self.ai.refresh(self.store.store(), signed_in, self.time);
+        }
+        let (changed, passed) = self.ai.poll();
+        if changed {
+            self.revision += 1;
+        }
+        if passed {
+            self.toast(self.t(T::AiTestPassed));
+        }
+    }
+
+    /// The AI test's speech, for the main loop to play on the speaker.
+    pub fn take_clip(&mut self) -> Option<gizlet_launcher::ai::check::Clip> {
+        self.ai.take_clip()
+    }
+
+    /// The speaker could not play the AI test's speech.
+    pub fn speaker_busy(&mut self) {
+        self.toast(self.t(T::AiSpeakerBusy));
+    }
+
+    fn store_settings(&self) -> Vec<Item> {
+        let lang = self.lang();
+        let mut items = vec![Item::section(self.t(T::StoreDownloadCenter))];
         if !self.store.busy() {
             items.push(Item::notice(self.t(T::StoreNoDownloads), ""));
         }
@@ -3315,6 +3395,9 @@ impl App {
     }
 
     pub fn settings_items(&self, cat: Category) -> Vec<Item> {
+        if cat == Category::Account {
+            return self.account_settings();
+        }
         if cat == Category::Store {
             return self.store_settings();
         }
@@ -3336,7 +3419,7 @@ impl App {
             return items;
         };
         match cat {
-            Category::Store => unreachable!(),
+            Category::Store | Category::Account => unreachable!(),
             Category::Network => self.network_items(snap, &mut items),
             Category::Wifi => {
                 match &snap.wifi {
@@ -3904,7 +3987,7 @@ mod tests {
 
     /// A data root of its own, so a test never touches the user's launcher folder.
     #[test]
-    fn settings_store_signs_the_device_in_and_out() {
+    fn settings_account_signs_the_device_in_and_out() {
         use gizlet_launcher::store::{Account, DeviceCode, Error};
 
         let prefix = test_prefix("store-account");
@@ -3917,7 +4000,7 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            panic!("the sign-in worker never reported: {:?}", app.settings_items(Category::Store));
+            panic!("the sign-in worker never reported: {:?}", app.settings_items(Category::Account));
         };
         let sign_in = Item::new(ItemId::StoreSignIn, app.t(T::StoreSignIn), ItemValue::Button);
         let cancel = Item::new(ItemId::StoreSignInCancel, app.t(T::StoreSignInCancel), ItemValue::Button);
@@ -3929,7 +4012,7 @@ mod tests {
             interval: 5,
             expires_in: 900,
         };
-        assert!(app.settings_items(Category::Store).contains(&sign_in));
+        assert!(app.settings_items(Category::Account).contains(&sign_in));
 
         // Cancelled while it waits for approval.
         let shown = code.clone();
@@ -3941,15 +4024,15 @@ mod tests {
             Err(Error::Cancelled)
         });
         let starting = Item::new(ItemId::None, app.t(T::StoreSignInStarting), ItemValue::Busy);
-        let items = app.settings_items(Category::Store);
+        let items = app.settings_items(Category::Account);
         assert!(items.contains(&starting) && items.contains(&cancel) && !items.contains(&sign_in));
         let code_row = Item::new(ItemId::None, app.t(T::StoreSignInCode), ItemValue::WideInfo("ABCD2345".into()));
-        wait_for(&mut app, &|app| app.settings_items(Category::Store).contains(&code_row));
-        let items = app.settings_items(Category::Store);
+        wait_for(&mut app, &|app| app.settings_items(Category::Account).contains(&code_row));
+        let items = app.settings_items(Category::Account);
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::StoreSignInOpen), ItemValue::WideInfo("gizlet.io/device".into()))));
         assert!(!items.iter().any(|item| matches!(&item.value, ItemValue::WideInfo(v) | ItemValue::Info(v) if v.contains("secret"))));
         app.activate(&cancel);
-        assert!(app.settings_items(Category::Store).contains(&sign_in));
+        assert!(app.settings_items(Category::Account).contains(&sign_in));
 
         // Approved.
         let mae = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), expires_at: None };
@@ -3960,16 +4043,50 @@ mod tests {
         });
         wait_for(&mut app, &|app| app.store.account.is_some());
         assert_eq!(app.store.account, Some(mae));
-        let items = app.settings_items(Category::Store);
+        let items = app.settings_items(Category::Account);
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::StoreSignedInAs), ItemValue::WideInfo("Mae".into()))));
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::StoreAccountEmail), ItemValue::WideInfo("mae@example.com".into()))));
         let sign_out = Item::new(ItemId::StoreSignOut, app.t(T::StoreSignOut), ItemValue::Button);
         assert!(items.contains(&sign_out));
-        assert!(items.contains(&Item::section(app.t(T::StoreDownloadCenter))));
+        let store = app.settings_items(Category::Store);
+        assert!(store.contains(&Item::section(app.t(T::StoreDownloadCenter))));
+        assert!(!store.iter().any(|item| item.id == ItemId::StoreSignOut), "the account has its own page");
 
         app.activate(&sign_out);
         assert!(app.store.account.is_none());
-        assert!(app.settings_items(Category::Store).contains(&sign_in));
+        assert!(app.settings_items(Category::Account).contains(&sign_in));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn settings_account_lets_apps_use_ai_for_the_whole_handheld() {
+        let prefix = test_prefix("account-ai");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let off = Item::new(ItemId::AiEnabled, app.t(T::AiAllow), ItemValue::Toggle(false));
+        let items = app.settings_items(Category::Account);
+        assert!(items.contains(&off), "off until turned on");
+        assert!(items.contains(&Item::new(ItemId::AiTest, app.t(T::AiTest), ItemValue::Button)));
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::AiGateway), ItemValue::WideInfo("http://127.0.0.1:8766/v1".into()))));
+        app.activate(&off);
+        assert!(gizlet_launcher::ai::AiSettings::load(&prefix).enabled, "a device setting the gateway reads");
+        assert!(app.settings_items(Category::Account).contains(&Item::new(ItemId::AiEnabled, app.t(T::AiAllow), ItemValue::Toggle(true))));
+        assert!(App::with_prefix(prefix.clone(), None).ai.enabled, "kept across a restart");
+
+        // Signed out, the page says so rather than asking the site.
+        app.push(Page::Settings);
+        app.focus.category = app.categories().iter().position(|category| *category == Category::Account).unwrap();
+        app.update_ai();
+        assert!(app.settings_items(Category::Account).contains(&Item::new(ItemId::None, app.t(T::AiProvider), ItemValue::Info(app.t(T::AiProviderSignedOut).into()))));
+        assert!(!app.settings_items(Category::Account).iter().any(|item| item.label == app.t(T::AiConnect)));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn kids_mode_has_no_account_page() {
+        let prefix = test_prefix("kids-account");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.kids = true;
+        assert!(!app.categories().contains(&Category::Account));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

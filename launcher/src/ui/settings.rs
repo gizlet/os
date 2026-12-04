@@ -92,6 +92,7 @@ fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Co
         Category::Time => icons::clock(p, cx, cy, s, c),
         Category::Storage => icons::storage(p, cx, cy, s, c, hole),
         Category::System => icons::chip(p, cx, cy, s, c, hole),
+        Category::Account => icons::logo(p, cx, cy, s * 0.9, c, hole),
         Category::Store => icons::globe(p, cx, cy, s, c),
         Category::Profiles => icons::person(p, cx, cy, s, c),
         Category::Printers => icons::printer(p, cx, cy, s, c, hole),

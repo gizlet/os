@@ -307,7 +307,7 @@ pub fn system_manager() -> Box<dyn Manager> {
 }
 
 /// Characters a path may have to be written into a unit file as it is.
-fn unit_safe(path: &Path) -> Option<&str> {
+pub(crate) fn unit_safe(path: &Path) -> Option<&str> {
     let text = path.to_str()?;
     (text.starts_with('/') && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b))).then_some(text)
 }
@@ -315,7 +315,7 @@ fn unit_safe(path: &Path) -> Option<&str> {
 /// The command a unit runs: `/usr/bin/gizlet` on Gizlet OS, which runs the
 /// CLI of the Launcher release selected at boot; elsewhere this program,
 /// the CLI or the launcher, which both take `service exec ID`.
-fn cli_path() -> Result<PathBuf, String> {
+pub(crate) fn cli_path() -> Result<PathBuf, String> {
     if cfg!(feature = "gizlet-os") {
         return Ok(PathBuf::from("/usr/bin/gizlet"));
     }

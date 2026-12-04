@@ -15,8 +15,8 @@ Cards made before local profiles require a full image write. Back up any files y
 - **Automatic time zone.** By default, Gizlet OS selects the time zone from the public IP region shown in Network, keeping the current zone while offline or unknown. You can still choose a fixed time zone in Date & Time settings.
 - **Network, Wi-Fi and SSH from Settings.** See whether the handheld is online over Wi-Fi, Ethernet or a cellular modem, with its local and public IP. Scan for networks, enter a Wi-Fi password with the on-screen keyboard, and see the SSH login commands for the device's `.local` name and IP address.
 - **Apps and background services.** Install `.gzl` packages with `gizlet` and browse them in Apps and Services. Star a package with X to add it to Home. Open a service such as Tailscale to start or stop it, or open its settings: every service brings its own full-screen settings program, such as Tailscale's sign-in with a QR code.
-- **Store.** Browse, search, install and update apps and services from [gizlet.io](https://gizlet.io) without an account. Press X to look one up by GitHub repository (`owner/repo`) or Short ID. Sign in under Settings → Store to have your downloads count toward your Fame on gizlet.io.
-- **Local AI gateway.** Install [Gizlet AI](services/ai/README.md) to give apps access to OpenAI chat and speech through a loopback API.
+- **Store.** Browse, search, install and update apps and services from [gizlet.io](https://gizlet.io) without an account. Press X to look one up by GitHub repository (`owner/repo`) or Short ID. Sign in under Settings → Gizlet Account to have your downloads count toward your Fame on gizlet.io.
+- **Built-in AI for apps.** Apps reach chat, speech, voices and transcription through an OpenAI-compatible API at `http://127.0.0.1:8766/v1`, with no key of their own. The handheld's Gizlet account pays through the OpenRouter account it connected on gizlet.io; turn it on under Settings → Gizlet Account. [AI gateway](launcher/README.md#ai-for-apps)
 - **Kids mode.** In Settings → Profiles, choose a profile, turn on parental controls and select its apps. The profile gets a dedicated Launcher with its allowed apps. Switching from it to any other profile requires the parent PIN. [Kids mode](launcher/README.md#kids-mode)
 - **Handheld power controls.** See battery charge and estimated time remaining, set separate idle sleep timers for battery and charging, and suspend from the Power menu. Apps can keep the handheld awake while they play, or turn the screen off without sleeping, through [gizlet-power's socket](launcher/README.md#apps).
 - **Local profiles.** Everyone who plays on the handheld can have a profile with their own Launcher settings, favorites, saves, service state and home folder, while installed apps and services are shared. Switch profiles from Settings; the handheld restarts into the new one.
@@ -46,7 +46,6 @@ Services run in the background and bring their own settings program under **Serv
 | Name | What it is |
 | --- | --- |
 | [Tailscale](https://gizlet.io/github.com/gizlet/tailscale) ([source](https://github.com/gizlet/tailscale)) | The open-source Tailscale client, so the handheld joins your tailnet for `ssh`, `scp` and Taildrop. An unofficial build |
-| [Gizlet AI](services/ai/README.md) | A local, OpenAI-compatible gateway for chat and speech. You enter your API key once; apps only get a local token |
 
 ### Related repositories
 
