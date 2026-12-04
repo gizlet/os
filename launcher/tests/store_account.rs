@@ -158,7 +158,7 @@ exec {} "$@"
 fn cli(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap_or_default());
     let mut command = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
-    command.args(args).env("GIZLET_PREFIX", root).env("PATH", path).env_remove("GIZLET_STORE_API");
+    command.args(args).env("GIZLET_PREFIX", root).env("PATH", path).env_remove("GIZLET_MIRROR");
     command.envs(env.iter().copied()).output().unwrap()
 }
 
@@ -176,8 +176,7 @@ fn signing_in_names_the_device_and_its_downloads() {
     let requests = |path: &str| seen.lock().unwrap().iter().filter(|s| s.path.starts_with(path)).cloned().collect::<Vec<_>>();
     let store = dir.0.join("device/store");
 
-    // Signing in asks the official site, never a Store-only API.
-    let login = cli(&dir.0, &["store", "login"], &[("GIZLET_STORE_API", "https://mirror.test/api")]);
+    let login = cli(&dir.0, &["store", "login"], &[]);
     let out = String::from_utf8_lossy(&login.stdout);
     assert!(login.status.success(), "{login:?}");
     assert!(out.contains("open https://gizlet.io/device and enter the code ABCD2345"), "{out}");
@@ -252,4 +251,47 @@ fn signing_in_names_the_device_and_its_downloads() {
     assert_eq!(requests("/api/v1/auth/device/code").len(), 3);
     assert_eq!(fs::read_to_string(&session).unwrap(), "authorization: Bearer session-2\n");
     assert!(fs::read_dir(&store).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".pending")));
+}
+
+#[test]
+fn gizlet_mirror_allows_local_http_for_account_and_downloads() {
+    let dir = TestDir(std::env::temp_dir().join(format!("gizlet-store-mirror-http-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&dir.0);
+    fs::create_dir_all(&dir.0).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || serve(listener, log));
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let run_cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gizlet-cli"))
+            .args(args)
+            .env("GIZLET_PREFIX", &dir.0)
+            .env("GIZLET_MIRROR", &origin)
+            .output()
+            .unwrap()
+    };
+
+    FORGOTTEN.store(false, Ordering::SeqCst);
+    let login = run_cli(&["store", "login"]);
+    assert!(login.status.success(), "{login:?}");
+    let out = String::from_utf8_lossy(&login.stdout);
+    assert!(out.contains("signed in as Mae <mae@example.com>"), "{out}");
+
+    let install = run_cli(&["store", "install", "github.com/fixture/b"]);
+    assert!(!install.status.success(), "{install:?}");
+    let error = String::from_utf8_lossy(&install.stderr);
+    assert!(!error.contains("cannot reach") && !error.contains("download failed"), "{error}");
+
+    let id = fs::read_to_string(dir.0.join("device/store/device-id")).unwrap();
+    let requests = seen.lock().unwrap();
+    let download = requests.iter().find(|s| s.path.starts_with("/assets/github.com/fixture/b/")).unwrap();
+    assert_eq!(download.headers.get("x-gizlet-device"), Some(&id));
+    assert_eq!(download.headers.get("authorization").map(String::as_str), Some("Bearer session-1"));
+    drop(requests);
+
+    let logout = run_cli(&["store", "logout"]);
+    assert!(logout.status.success(), "{logout:?}");
 }

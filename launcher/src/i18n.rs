@@ -126,8 +126,6 @@ strings! {
     StoreSignedOut => "已退出登录", "Signed out";
     StoreSignInExpired => "登录码已过期，请重新登录", "The code expired; sign in again";
     StoreSignInDenied => "登录请求被拒绝了", "The sign-in was declined";
-    StoreMirror => "商店专用镜像", "Store-only mirror";
-    StoreMirrorDefault => "使用 Gizlet 站点", "Use Gizlet site";
     LayoutLabel => "界面布局", "Layout";
     LayoutCompact => "紧凑", "Compact";
     LayoutComfort => "舒适", "Comfort";
@@ -138,9 +136,6 @@ strings! {
     SettingsGeneral => "通用", "General";
     SettingsFamily => "家庭", "Family";
     StoreFeatured => "精选", "Featured";
-    StoreMirrorInvalid => "请输入域名，例如 mirror.example.com", "Enter a domain like mirror.example.com";
-    StoreMirrorReset => "清除商店专用镜像", "Clear Store-only mirror";
-    StoreMirrorBusy => "请先等待或取消 Store 任务", "Finish or cancel Store tasks first";
     StoreCancelDownload => "取消下载", "Cancel download";
     StoreCancelling => "正在取消", "Cancelling";
     StoreCancelled => "已取消 {}", "Cancelled {}";

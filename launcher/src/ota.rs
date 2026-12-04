@@ -240,7 +240,8 @@ fn download(
     progress: Option<(&mut dyn FnMut(u8), &AtomicBool)>,
 ) -> Result<(), String> {
     let mut curl = Command::new("curl");
-    curl.args(["-q", "-fsS", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
+    let proto = if sites::allow_plain_http(url) { "=http,https" } else { "=https" };
+    curl.args(["-q", "-fsS", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "15",
         "--max-time", if max_bytes <= 64 * 1024 { "30" } else { "1200" }, "--speed-limit", "1024", "--speed-time", "30",
         "--retry", "2", "--retry-all-errors", "--retry-max-time", "20",
         "--max-filesize", &max_bytes.to_string()]);
@@ -323,11 +324,22 @@ pub fn check(current: &Installed) -> Result<Option<Offer>, String> {
     check_at(current, &sites::current(&crate::apps::prefix()).origin())
 }
 
-pub fn check_with_host(current: &Installed, host: &str) -> Result<Option<Offer>, String> {
-    if host.is_empty() || sites::mirror_domain(host).as_deref() != Some(host) {
+pub(crate) fn origin_for_target(target: &str) -> Result<String, String> {
+    if let Some(origin) = sites::parse_mirror_origin(target) {
+        if origin.starts_with("https://") || sites::env_override().as_deref() == Some(origin.as_str()) {
+            return Ok(origin);
+        }
+        return Err("Invalid update mirror origin".into());
+    }
+    if target.is_empty() || sites::mirror_domain(target).as_deref() != Some(target) {
         return Err("Invalid update mirror domain".into());
     }
-    check_at(current, &format!("https://{host}"))
+    Ok(format!("https://{target}"))
+}
+
+pub fn check_with_host(current: &Installed, host: &str) -> Result<Option<Offer>, String> {
+    let origin = origin_for_target(host)?;
+    check_at(current, &origin)
 }
 
 fn check_at(current: &Installed, origin: &str) -> Result<Option<Offer>, String> {

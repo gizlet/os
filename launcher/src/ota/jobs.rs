@@ -59,13 +59,21 @@ fn send<Response: DeserializeOwned>(request: Request) -> Result<Response, String
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 pub fn start(offer: &Offer, host: &str) -> Result<Job, String> {
     if !Path::new(SOCKET).exists() {
-        let output = std::process::Command::new("/usr/bin/systemd-run").args([
+        let mut command = std::process::Command::new("/usr/bin/systemd-run");
+        command.args([
             "--quiet", "--service-type=exec", "--unit=gizlet-ota-jobs",
             "--property=Nice=10", "--property=IOSchedulingClass=idle",
             "--socket-property=SocketMode=0600", "--socket-property=RemoveOnStop=yes",
             "--socket-property=ListenStream=/run/gizlet-ota-jobs.sock",
-            "/usr/bin/gizlet", "ota-worker",
-        ]).output().map_err(|error| format!("Cannot start update service: {error}"))?;
+            "--expand-environment=no",
+        ]);
+        if let Some(mirror) = std::env::var_os(crate::sites::MIRROR_ENV) {
+            let mut assignment = std::ffi::OsString::from("--setenv=GIZLET_MIRROR=");
+            assignment.push(mirror);
+            command.arg(assignment);
+        }
+        let output = command.args(["/usr/bin/gizlet", "ota-worker"])
+            .output().map_err(|error| format!("Cannot start update service: {error}"))?;
         if !output.status.success() && !Path::new(SOCKET).exists() {
             return Err(format!("Cannot start update service: {}", String::from_utf8_lossy(&output.stderr).trim()));
         }
@@ -151,7 +159,7 @@ impl Worker {
         if super::pointer("pending").is_some() {
             return Err("Restart to finish the pending update".into());
         }
-        if !super::valid_tag(&tag) || host.is_empty() || crate::sites::mirror_domain(&host).as_deref() != Some(host.as_str()) {
+        if !super::valid_tag(&tag) || super::origin_for_target(&host).is_err() {
             return Err("Invalid update release or mirror".into());
         }
         self.cancel.store(false, std::sync::atomic::Ordering::Release);
@@ -177,7 +185,7 @@ impl Worker {
 
         let stage = || {
             let current = super::installed();
-            let origin = format!("https://{}", input.host);
+            let origin = super::origin_for_target(&input.host)?;
             let work = super::Temp::new(Path::new("/tmp/gizlet-ota.XXXXXX"))?;
             let offer = super::read_offer(&current, &origin, &input.tag, &work, true)?
                 .ok_or("That release is no longer an update")?;

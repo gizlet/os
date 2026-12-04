@@ -75,7 +75,7 @@ for argument do
     if [ "${save_next:-}" = yes ]; then output=$argument; save_next=no; continue; fi
     case "$argument" in
         -o|--output) save_next=yes ;;
-        https://*) url=$argument ;;
+        http://*|https://*) url=$argument ;;
     esac
 done
 printf '%s\n' "$url" >> "$GIZLET_TEST_SITE_REQUESTS"
@@ -99,7 +99,7 @@ esac
         command.env("GIZLET_PREFIX", &root.0)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("GIZLET_TEST_SITE_REQUESTS", &requests)
-            .env_remove("GIZLET_STORE_API");
+            .env_remove("GIZLET_MIRROR");
     };
     let cli = |args: &[&str]| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
@@ -120,7 +120,7 @@ esac
         assert_eq!(cached.time_zone(), Some("Asia/Tokyo"));
     }
     fs::write(settings.join("mirrors.txt"), "cn: mirror.test,jp: tokyo.test").unwrap();
-    let mut preferences = sites::Preferences { region: Some("cn".into()), ..sites::Preferences::default() };
+    let preferences = sites::Preferences { region: Some("cn".into()), ..sites::Preferences::default() };
     preferences.save(&root.0).unwrap();
     assert_eq!(cli(&["network", "site"]), "https://mirror.test\n");
     cli(&["store", "search", "fixture"]);
@@ -134,12 +134,34 @@ esac
     for path in ["/api/v1/gizlets?", "/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json", "/assets/fixture.png", "/assets/fixture.gzl"] {
         assert!(seen.lines().any(|url| url.starts_with(&format!("https://mirror.test{path}"))), "{seen}");
     }
-    preferences.mirror = Some("gizlet.io".into());
-    preferences.store_mirror = Some("custom.test".into());
-    preferences.save(&root.0).unwrap();
-    assert_eq!(cli(&["network", "site"]), "https://gizlet.io\n");
-    cli(&["store", "search", "fixture"]);
-    assert!(fs::read_to_string(&requests).unwrap().contains("https://custom.test/api/v1/gizlets?"));
+    for (raw, expected) in [
+        ("https://override.test/", "https://override.test"),
+        ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+    ] {
+        fs::write(&requests, "").unwrap();
+        let _ = fs::remove_dir_all(root.0.join("device/store/cache"));
+        let mut site_cmd = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
+        env(site_cmd.args(["network", "site"]));
+        let site_out = site_cmd.env("GIZLET_MIRROR", raw).output().unwrap();
+        assert!(site_out.status.success(), "{site_out:?}");
+        assert_eq!(String::from_utf8(site_out.stdout).unwrap(), format!("{expected}\n"));
+
+        let mut search_cmd = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
+        env(search_cmd.args(["store", "search", "fixture"]));
+        assert!(search_cmd.env("GIZLET_MIRROR", raw).output().unwrap().status.success());
+
+        let mut client_cmd = Command::new(std::env::current_exe().unwrap());
+        env(client_cmd.args(["--exact", "first_party_clients_follow_the_device_site"])
+            .env("GIZLET_TEST_SITE_CLIENT", "1"));
+        let client_out = client_cmd.env("GIZLET_MIRROR", raw).output().unwrap();
+        assert!(client_out.status.success(), "{raw}: {client_out:?}");
+
+        let seen = fs::read_to_string(&requests).unwrap();
+        assert!(!seen.contains("doh.pub") && !seen.contains("myip"), "{raw}: {seen}");
+        for path in ["/api/v1/gizlets?", "/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json", "/assets/fixture.png", "/assets/fixture.gzl"] {
+            assert!(seen.lines().any(|url| url.starts_with(&format!("{expected}{path}"))), "{raw}: {seen}");
+        }
+    }
 }
 
 fn current_profile(root: &std::path::Path) -> PathBuf {
@@ -220,6 +242,20 @@ fn shelf_worker_runs_app() {
     let child = run(&root.0, id);
     assert_eq!(String::from_utf8(child.stdout).unwrap(), format!("{id}\n{}\n", ann.join("apps").join(id).display()));
     assert!(cli(&root.0, &["profile", "list"]).lines().any(|l| l.ends_with("\tAnn\tcurrent")));
+    // `GIZLET_MIRROR` is stripped from launched child apps.
+    let mirror_id = "dev.gizlet.mirror-env";
+    place(&root.0, mirror_id, serde_json::json!({ "schema": 2, "kind": "app" }));
+    let mirror_entry = root.0.join("device/packages/apps").join(mirror_id).join("hello");
+    fs::write(&mirror_entry, "#!/bin/sh\nprintf '%s' \"${GIZLET_MIRROR:-unset}\"\n").unwrap();
+    fs::set_permissions(&mirror_entry, fs::Permissions::from_mode(0o755)).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_gizlet-launcher"))
+        .args(["run", mirror_id])
+        .env("GIZLET_PREFIX", &root.0)
+        .env("GIZLET_MIRROR", "http://127.0.0.1:8080")
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    assert_eq!(String::from_utf8(child.stdout).unwrap(), "unset");
     // A service is not started as an app.
     let id = "dev.gizlet.desktop-service";
     place(&root.0, id, serde_json::json!({ "schema": 2, "kind": "service" }));

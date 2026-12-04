@@ -1025,6 +1025,7 @@ pub(crate) fn lock_exclusive(path: &Path, busy: impl FnOnce() -> String) -> Resu
 /// `gizlet-run` when it is dynamically linked, as it is otherwise.
 pub(crate) fn entry_command(library: &Library, entry: &Path) -> io::Result<std::process::Command> {
     let mut cmd = std::process::Command::new(entry);
+    cmd.env_remove(crate::sites::MIRROR_ENV);
     if cfg!(target_os = "linux") {
         let runtime = library.device_dir().join("runtime");
         let loader = if cfg!(feature = "gizlet-os") {
@@ -1037,6 +1038,7 @@ pub(crate) fn entry_command(library: &Library, entry: &Path) -> io::Result<std::
         if needs_loader(entry) {
             if loader.is_file() {
                 cmd = std::process::Command::new(&loader);
+                cmd.env_remove(crate::sites::MIRROR_ENV);
                 cmd.arg(entry);
             } else if cfg!(feature = "gizlet-os") {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "Gizlet runtime 1 is not mounted"));

@@ -92,9 +92,9 @@ mod systemd {
                 let mut prefix = std::ffi::OsString::from("--setenv=GIZLET_PREFIX=");
                 prefix.push(&self.prefix);
                 start.arg(prefix);
-                if let Some(api) = std::env::var_os("GIZLET_STORE_API") {
-                    let mut assignment = std::ffi::OsString::from("--setenv=GIZLET_STORE_API=");
-                    assignment.push(api);
+                if let Some(mirror) = std::env::var_os(crate::sites::MIRROR_ENV) {
+                    let mut assignment = std::ffi::OsString::from("--setenv=GIZLET_MIRROR=");
+                    assignment.push(mirror);
                     start.arg(assignment);
                 }
                 let output = start.args(["/usr/bin/gizlet", "store", "worker"]).output()
