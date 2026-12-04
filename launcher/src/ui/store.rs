@@ -715,11 +715,14 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             (first + view.about_step as f32 * ABOUT_STEP).min(end.max(first))
         }
         // The developer and their links, at the end of the page: far enough
-        // to show the QR code and the chosen chip, but never past the
-        // Developer heading, so a tall section keeps its QR code in view.
+        // to show the QR code and the chosen chip, and no further than the
+        // Developer heading when that is enough; a section taller than the
+        // screen scrolls on to the chosen chip, which always stays in view.
         DetailFocus::Links(_) => {
-            let (top, end) = ui.links_span;
-            (end - (p.h - BOTTOM_H - 16.0)).min(top - (TOP_H + 10.0)).max(0.0)
+            let (top, qr_end, chip_end) = ui.links_span;
+            let bottom = p.h - BOTTOM_H - 16.0;
+            let section = (qr_end.max(chip_end) - bottom).min(top - (TOP_H + 10.0));
+            section.max(chip_end - bottom).max(0.0)
         }
     };
     ui.detail_y = approach(ui.detail_y, scroll_target, 12.0, dt);
@@ -1052,8 +1055,8 @@ fn developer_section(ui: &mut Ui, p: &mut Painter, app: &App, d: &Detail, links:
     }
 
     // The links as chips, wrapping; the gizlet's page, to like it and comment, in the accent colour.
-    // Where the section starts and the chosen chip ends, unscrolled, for the page to scroll to them.
-    ui.links_span = (y - 16.0 + ui.detail_y, y + 12.0 + qr_side + 78.0 + ui.detail_y);
+    // Where the section starts, its QR code ends and the chosen chip ends, unscrolled, for the page to scroll to them.
+    ui.links_span = (y - 16.0 + ui.detail_y, y + 12.0 + qr_side + 78.0 + ui.detail_y, 0.0);
     let pop = ui.tile_pop.update((43, chosen.unwrap_or(99)), dt);
     let h = 46.0;
     let (mut cx, mut cy) = (MARGIN, ly + 18.0 + h / 2.0);
@@ -1071,7 +1074,7 @@ fn developer_section(ui: &mut Ui, p: &mut Painter, app: &App, d: &Detail, links:
         link_icon(p, link, cx + 26.0, cy, 20.0, alpha(text_c, a), alpha(bg, a));
         p.text_mid(&label, cx + 46.0, cy, 20.0, Weight::Bold, alpha(text_c, a));
         if chosen == Some(i) {
-            ui.links_span.1 = ui.links_span.1.max(cy + h / 2.0 + ui.detail_y);
+            ui.links_span.2 = cy + h / 2.0 + ui.detail_y;
             if view.qr.is_none() {
                 focus_ring(p, cx, cy - h / 2.0, w, h, h / 2.0, pop);
             }

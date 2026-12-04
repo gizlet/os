@@ -317,9 +317,9 @@ pub struct Ui {
     about_end: f32,
     /// Where the open Store page's screenshots begin and end, unscrolled, as drawn last frame.
     shots_span: (f32, f32),
-    /// Where the open Store page's Developer section begins, and where its QR code or its
-    /// chosen link ends, whichever is lower, unscrolled, as drawn last frame.
-    links_span: (f32, f32),
+    /// Where the open Store page's Developer section begins, its QR code ends and its
+    /// chosen link ends, unscrolled, as drawn last frame.
+    links_span: (f32, f32, f32),
     shots_x: f32,
     /// The QR code of the link the open Store page shows.
     qr: Option<crate::qr::Qr>,
@@ -340,7 +340,7 @@ pub struct ReturnScroll {
     about_end: f32,
     shots_span: (f32, f32),
     #[serde(default)]
-    links_span: (f32, f32),
+    links_span: (f32, f32, f32),
     shots: Option<f32>,
 }
 
