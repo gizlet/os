@@ -12,7 +12,7 @@ Cards made before local profiles require a full image write. Back up any files y
 
 - **Gamepad-first Launcher.** Browse the app shelf, test buttons and sticks, and adjust brightness, volume, theme, a compact or comfortable layout, language, and A/B mapping from the handheld.
 - **System volume keys.** Adjust speaker or headphone volume while playing any game, using an app, or browsing the Launcher. Tap for a 5% step or hold to repeat.
-- **Automatic time zone.** Time settings can use the zone for the same public IP shown in Network. The current zone stays in effect while the location is unknown.
+- **Automatic time zone.** By default, Gizlet OS selects the time zone from the public IP region shown in Network, keeping the current zone while offline or unknown. You can still choose a fixed time zone in Date & Time settings.
 - **Network, Wi-Fi and SSH from Settings.** See whether the handheld is online over Wi-Fi, Ethernet or a cellular modem, with its local and public IP. Scan for networks, enter a Wi-Fi password with the on-screen keyboard, and see the SSH login commands for the device's `.local` name and IP address.
 - **Apps and background services.** Install `.gzl` packages with `gizlet` and browse them in Apps and Services. Star a package with X to add it to Home. Open a service such as Tailscale to start or stop it, or open its settings: every service brings its own full-screen settings program, such as Tailscale's sign-in with a QR code.
 - **Store.** Browse, search, install and update apps and services from [gizlet.io](https://gizlet.io) without an account. Press X to look one up by GitHub repository (`owner/repo`) or Short ID. Sign in under Settings → Store to have your downloads count toward your Fame on gizlet.io.

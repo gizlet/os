@@ -402,9 +402,9 @@ strings! {
     TimeSynced => "已同步", "Synchronized";
     TimeNotSynced => "未同步，联网后自动校准", "Not yet, sets itself once online";
     TimeZone => "时区", "Time Zone";
-    TimeZoneAuto => "自动（按公网 IP）", "Automatic (Public IP)";
+    TimeZoneAuto => "自动（按 IP 地区）", "Automatic (IP Region)";
     TimeZoneCurrent => "当前时区", "Current Time Zone";
-    TimeZoneLookup => "公网 IP 时区", "Public IP Time Zone";
+    TimeZoneLookup => "IP 地区时区", "IP Region Time Zone";
     TimeZoneApplyFailed => "无法应用自动时区", "Could not apply the automatic time zone";
     About => "关于本机", "About";
     Version => "Launcher 版本", "Launcher Version";

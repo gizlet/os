@@ -22,7 +22,7 @@ pub fn devices() -> Devices {
         volume: Ok(Box::new(FakeLevel(0.45))),
         wifi: Ok(Box::new(FakeWifi { on: true, connected: Some("Gizlet Lab".into()), known: vec!["Gizlet Lab".into()] })),
         ssh: Ok(Box::new(FakeSsh { on: false, password: None })),
-        clock: Ok(Box::new(FakeClock { zone: "Asia/Shanghai".into(), automatic: false })),
+        clock: Ok(Box::new(FakeClock { zone: "Asia/Shanghai".into(), automatic: true })),
         host: Some(Box::new(FakeHost { name: None })),
         power: Some(Box::new(FakePower)),
         simulated: true,
