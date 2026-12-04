@@ -601,11 +601,14 @@ impl GizletClock {
             return AutoTimeZone::Detecting;
         };
         let directory = Path::new(ZONE_INFO);
-        let Some(zone) = selection.time_zone.as_deref().filter(|zone| valid_zone(directory, zone)) else {
+        let Some(zone) = selection.time_zone().filter(|zone| valid_zone(directory, zone)) else {
             return AutoTimeZone::Unavailable;
         };
         let applied = fs::read_link(LOCAL_TIME).is_ok_and(|path| path == directory.join(zone));
-        if stored != zone {
+        if stored != zone || !self.auto.is_linked() {
+            if !Path::new("/run/gizlet-data.ready").is_file() {
+                return AutoTimeZone::Failed("the data partition is not mounted".into());
+            }
             match self.auto.update(zone) {
                 Ok(true) => {}
                 Ok(false) => return AutoTimeZone::Unavailable,

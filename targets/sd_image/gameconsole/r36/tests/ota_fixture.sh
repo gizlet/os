@@ -19,10 +19,6 @@ for arg do
         https://api.myip.la/*)
             exit 22
             ;;
-        https://ip.guide/*)
-            printf '%s\n' '{"ip":"192.0.2.1","location":{"timezone":"Asia/Shanghai"}}'
-            exit
-            ;;
         https://doh.pub/dns-query*)
             printf '%s\n' '{"Status":0,"Answer":[{"type":16,"name":"sites.gizlet.io.","data":"\"cn: mirror.test\""}]}'
             exit

@@ -6,6 +6,7 @@
 //! incomplete one, as while the network comes up, is looked up again after [`RETRY`].
 
 use crate::network;
+pub use crate::region_timezones::time_zone_for_region;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, net::IpAddr, path::{Path, PathBuf}};
 use std::process::Command;
@@ -33,7 +34,6 @@ const TERRITORIES: &str = include_str!("territories.tsv");
 pub struct Selection {
     pub ip: Option<IpAddr>,
     pub region: Option<String>,
-    pub time_zone: Option<String>,
     #[serde(skip)]
     mirrors: MirrorTable,
     /// The [`network::key`] of the network this was looked up on.
@@ -46,6 +46,11 @@ pub struct Selection {
 impl Selection {
     pub fn mirrors(&self) -> &MirrorTable {
         &self.mirrors
+    }
+
+    /// The IANA time zone for the detected IP region, when known.
+    pub fn time_zone(&self) -> Option<&'static str> {
+        self.region.as_deref().and_then(time_zone_for_region)
     }
 
     /// Was looked up on the network `network` identifies.
@@ -251,9 +256,8 @@ pub fn selection_on(prefix: &Path, network: u64, refresh: Refresh) -> Selection 
             || request::<IpipResponse>(IPIP, "application/json").and_then(IpipResponse::address),
             || request::<MyIpAddress>(MYIP, "application/json").map(MyIpAddress::address),
         );
-        let time_zone = address.ip.and_then(time_zone_for);
         let (mirrors, mirrors_current) = mirrors.join().unwrap();
-        select(address, network, time_zone, mirrors, mirrors_current)
+        select(address, network, mirrors, mirrors_current)
     });
     if let Err(error) = serde_json::to_vec(&selection).map_err(io::Error::from)
         .and_then(|bytes| crate::write_atomic(&path, &bytes))
@@ -263,10 +267,10 @@ pub fn selection_on(prefix: &Path, network: u64, refresh: Refresh) -> Selection 
     selection
 }
 
-fn select(address: Address, network: u64, time_zone: Option<String>, mirrors: MirrorTable, mirrors_current: bool) -> Selection {
-    let complete = address.ip.is_some() && address.country_code.is_some() && mirrors_current && time_zone.is_some();
+fn select(address: Address, network: u64, mirrors: MirrorTable, mirrors_current: bool) -> Selection {
     let region = address.country_code.map(|code| code.to_ascii_lowercase());
-    Selection { ip: address.ip, region, time_zone, mirrors, network, complete, checked: SystemTime::now() }
+    let complete = address.ip.is_some() && region.is_some() && mirrors_current;
+    Selection { ip: address.ip, region, mirrors, network, complete, checked: SystemTime::now() }
 }
 
 fn race_addresses(
@@ -296,27 +300,6 @@ fn race_addresses(
 
 fn discover_mirrors() -> Option<MirrorTable> {
     RESOLVERS.into_iter().find_map(|url| request::<DnsResponse>(url, "application/dns-json")?.mirrors())
-}
-
-#[derive(Deserialize)]
-struct IpGuideAddress {
-    ip: IpAddr,
-    location: IpGuideLocation,
-}
-
-#[derive(Deserialize)]
-struct IpGuideLocation {
-    timezone: Option<String>,
-}
-
-impl IpGuideAddress {
-    fn time_zone(self, ip: IpAddr) -> Option<String> {
-        (self.ip == ip).then_some(self.location.timezone).flatten()
-    }
-}
-
-fn time_zone_for(ip: IpAddr) -> Option<String> {
-    request::<IpGuideAddress>(&format!("https://ip.guide/{ip}"), "application/json")?.time_zone(ip)
 }
 
 fn request<T: serde::de::DeserializeOwned>(url: &str, accept: &str) -> Option<T> {
@@ -590,13 +573,19 @@ mod tests {
         let network = 42;
         let (table, fresh) = MirrorTable::refresh(&prefix, true, || Some(mirrors("cn: gizlet.cc")));
         let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()) };
-        let mut selection = select(address, network, Some("Asia/Shanghai".into()), table, fresh);
+        let mut selection = select(address, network, table, fresh);
         let path = Selection::path(&prefix);
         crate::write_atomic(&path, &serde_json::to_vec(&selection).unwrap()).unwrap();
         let cached = cached_on(&prefix, network).unwrap();
-        assert_eq!(cached.time_zone.as_deref(), Some("Asia/Shanghai"));
+        assert_eq!(cached.time_zone(), Some("Asia/Shanghai"));
         assert_eq!(cached.host(), "gizlet.cc");
         assert!(cached_on(&prefix, network + 1).is_none());
+        // Legacy cache entries written with an explicit `time_zone: null` field
+        // still deserialize and derive the zone from `region`.
+        let mut legacy: serde_json::Value = serde_json::to_value(&selection).unwrap();
+        legacy["time_zone"] = serde_json::Value::Null;
+        crate::write_atomic(&path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(cached_on(&prefix, network).unwrap().time_zone(), Some("Asia/Shanghai"));
         selection.checked -= MAX_AGE;
         crate::write_atomic(&path, &serde_json::to_vec(&selection).unwrap()).unwrap();
         assert!(cached_on(&prefix, network).is_none());
@@ -658,17 +647,59 @@ mod tests {
     }
 
     #[test]
-    fn takes_the_zone_only_from_the_same_ip() {
-        let ip = "2001:db8::42".parse().unwrap();
-        let parse = || serde_json::from_str::<IpGuideAddress>(r#"{
-            "ip":"2001:db8:0:0::42","location":{"timezone":"America/Los_Angeles"}
-        }"#).unwrap();
-        assert_eq!(parse().time_zone(ip).as_deref(), Some("America/Los_Angeles"));
-        assert_eq!(parse().time_zone("192.0.2.1".parse().unwrap()), None);
-        let unknown: IpGuideAddress = serde_json::from_str(r#"{
-            "ip":"2001:db8::42","location":{"timezone":null}
-        }"#).unwrap();
-        assert_eq!(unknown.time_zone(ip), None);
+    fn maps_ip_regions_to_valid_iana_time_zones() {
+        use std::io::Read;
+
+        for (region, expected) in [
+            ("cn", Some("Asia/Shanghai")),
+            ("CN", Some("Asia/Shanghai")),
+            (" hk ", Some("Asia/Hong_Kong")),
+            ("mo", Some("Asia/Macau")),
+            ("tw", Some("Asia/Taipei")),
+            ("jp", Some("Asia/Tokyo")),
+            ("kr", Some("Asia/Seoul")),
+            ("sg", Some("Asia/Singapore")),
+            ("us", Some("America/New_York")),
+            ("ca", Some("America/Toronto")),
+            ("gb", Some("Europe/London")),
+            ("de", Some("Europe/Berlin")),
+            ("fr", Some("Europe/Paris")),
+            ("au", Some("Australia/Sydney")),
+            ("ru", Some("Europe/Moscow")),
+            ("br", Some("America/Sao_Paulo")),
+            ("ua", Some("Europe/Kyiv")),
+            ("uz", Some("Asia/Tashkent")),
+            ("eu", None),
+            ("un", None),
+            ("", None),
+            ("invalid", None),
+        ] {
+            assert_eq!(time_zone_for_region(region), expected, "{region}");
+        }
+
+        let table = crate::region_timezones::REGION_TIME_ZONES;
+        assert!(table.windows(2).all(|pair| pair[0].0 < pair[1].0), "region table must be strictly sorted");
+        let known: std::collections::HashSet<_> = regions().map(|(code, _, _)| code.to_ascii_lowercase()).collect();
+        let zoneinfo = Path::new("/usr/share/zoneinfo");
+        for &(code, zone) in table {
+            assert_eq!(code.len(), 2, "{code}");
+            assert!(code.bytes().all(|byte| byte.is_ascii_lowercase()), "{code}");
+            assert!(known.contains(code), "{code} missing from territories.tsv");
+            assert_eq!(time_zone_for_region(code), Some(zone));
+            if zoneinfo.is_dir() {
+                let mut header = [0; 4];
+                fs::File::open(zoneinfo.join(zone))
+                    .and_then(|mut file| file.read_exact(&mut header))
+                    .unwrap_or_else(|error| panic!("{code} -> {zone}: {error}"));
+                assert_eq!(&header, b"TZif", "{code} -> {zone} is not TZif");
+            }
+        }
+        if let Ok(tab) = fs::read_to_string(zoneinfo.join("zone.tab")) {
+            for line in tab.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+                let code = line.split('\t').next().unwrap();
+                assert!(time_zone_for_region(code).is_some(), "{code} from zone.tab has no mapped zone");
+            }
+        }
     }
 
     #[test]
@@ -676,9 +707,10 @@ mod tests {
         let address: MyIpAddress = serde_json::from_str(r#"{
             "ip":"2001:db8::42","location":{"country_code":"jp","country_name":"Japan"}
         }"#).unwrap();
-        let selection = select(address.address(), 1, Some("Asia/Tokyo".into()), mirrors("cn: gizlet.cc"), true);
+        let selection = select(address.address(), 1, mirrors("cn: gizlet.cc"), true);
         assert_eq!(selection.ip, "2001:db8::42".parse().ok());
         assert_eq!(selection.region.as_deref(), Some("jp"));
+        assert_eq!(selection.time_zone(), Some("Asia/Tokyo"));
         assert_eq!(selection.host(), "gizlet.io");
         assert_eq!(selection.origin(), "https://gizlet.io");
         assert!(selection.holds_on(1), "a complete answer holds while the network stays");
@@ -693,9 +725,10 @@ mod tests {
     #[test]
     fn uses_region_code_without_name_and_ignores_names_without_a_valid_code() {
         let address: MyIpAddress = serde_json::from_str(r#"{"ip":"not an IP","location":{"country_code":"CN"}}"#).unwrap();
-        let selection = select(address.address(), 1, None, mirrors("cn: gizlet.cc"), true);
+        let selection = select(address.address(), 1, mirrors("cn: gizlet.cc"), true);
         assert_eq!(selection.ip, None);
         assert_eq!(selection.region.as_deref(), Some("cn"));
+        assert_eq!(selection.time_zone(), Some("Asia/Shanghai"));
         assert_eq!(selection.host(), "gizlet.cc");
         assert_eq!(selection.origin(), "https://gizlet.cc");
 
@@ -704,9 +737,10 @@ mod tests {
             r#"{"ip":"203.0.113.42","location":{"country_code":"invalid","country_name":"China"}}"#,
         ] {
             let address: MyIpAddress = serde_json::from_str(response).unwrap();
-            let selection = select(address.address(), 1, None, MirrorTable::default(), false);
+            let selection = select(address.address(), 1, MirrorTable::default(), false);
             assert_eq!(selection.ip, "203.0.113.42".parse().ok());
             assert_eq!(selection.region, None);
+            assert_eq!(selection.time_zone(), None);
             assert_eq!(selection.host(), "gizlet.io");
             assert_eq!(selection.origin(), "https://gizlet.io");
             assert!(!selection.complete, "found again after RETRY");
@@ -716,7 +750,8 @@ mod tests {
     #[test]
     fn looks_up_again_when_the_mirror_table_was_unreadable() {
         let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()) };
-        let mut selection = select(address, 7, Some("Asia/Shanghai".into()), MirrorTable::default(), false);
+        let mut selection = select(address, 7, MirrorTable::default(), false);
+        assert_eq!(selection.time_zone(), Some("Asia/Shanghai"));
         assert_eq!(selection.host(), "gizlet.io");
         assert_eq!(selection.origin(), "https://gizlet.io");
         assert!(selection.holds_on(7));
@@ -725,32 +760,34 @@ mod tests {
     }
 
     #[test]
-    fn retries_an_unknown_zone_without_losing_the_ip_or_mirror() {
-        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("US".into()) };
-        let mut selection = select(address, 7, None, mirrors("us: mirror.test"), true);
+    fn retries_an_unknown_region_without_losing_the_ip() {
+        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: None };
+        let mut selection = select(address, 7, mirrors("us: mirror.test"), true);
         assert_eq!(selection.ip, "192.0.2.1".parse().ok());
-        assert_eq!(selection.host(), "mirror.test");
+        assert_eq!(selection.time_zone(), None);
+        assert_eq!(selection.host(), DEFAULT_HOST);
         assert!(selection.holds_on(7));
         selection.checked -= RETRY;
         assert!(!selection.holds_on(7));
     }
 
     #[test]
-    fn maps_ipip_locations_to_mirror_codes() {
-        for (location, expected) in [
-            (r#"["中国","北京","北京","","联通"]"#, "cn"),
-            (r#"["中国香港","香港"]"#, "hk"),
-            (r#"["中国","澳门"]"#, "mo"),
-            (r#"["台湾"]"#, "tw"),
-            (r#"["日本","东京"]"#, "jp"),
-            (r#"["美国","加利福尼亚"]"#, "us"),
+    fn maps_ipip_locations_to_mirror_codes_and_time_zones() {
+        for (location, expected, zone) in [
+            (r#"["中国","北京","北京","","联通"]"#, "cn", "Asia/Shanghai"),
+            (r#"["中国香港","香港"]"#, "hk", "Asia/Hong_Kong"),
+            (r#"["中国","澳门"]"#, "mo", "Asia/Macau"),
+            (r#"["台湾"]"#, "tw", "Asia/Taipei"),
+            (r#"["日本","东京"]"#, "jp", "Asia/Tokyo"),
+            (r#"["美国","加利福尼亚"]"#, "us", "America/New_York"),
         ] {
             let response: IpipResponse = serde_json::from_str(&format!(
                 r#"{{"ret":"ok","data":{{"ip":"2001:db8::42","location":{location}}}}}"#
             )).unwrap();
-            let selection = select(response.address().unwrap(), 1, None, mirrors(&format!("{expected}: mirror.test")), true);
+            let selection = select(response.address().unwrap(), 1, mirrors(&format!("{expected}: mirror.test")), true);
             assert_eq!(selection.ip, "2001:db8::42".parse().ok());
             assert_eq!(selection.region.as_deref(), Some(expected));
+            assert_eq!(selection.time_zone(), Some(zone));
             assert_eq!(selection.host(), "mirror.test");
         }
     }
@@ -824,7 +861,7 @@ mod tests {
 
         let source = |country: &str, table, fresh| select(
             Address { ip: "203.0.113.42".parse().ok(), country_code: Some(country.into()) },
-            7, Some("Asia/Tokyo".into()), table, fresh,
+            7, table, fresh,
         );
         assert_eq!(source("CN", table, fresh).host(), "gizlet.cc");
         let (table, fresh) = MirrorTable::refresh(&prefix, false, || panic!("should use disk cache"));

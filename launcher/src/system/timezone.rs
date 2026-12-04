@@ -1,5 +1,8 @@
 //! Keeps auto mode compatible with the installed base: gizlet-switch reads
 //! the normal timezone path at boot and replaces it on a manual selection.
+//! When no timezone file exists yet (a fresh card), auto mode is enabled by
+//! default and materializes the `timezone -> timezone-auto` link once a region
+//! is detected.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -18,12 +21,20 @@ impl AutoZone {
         Self { settings }
     }
 
-    pub(super) fn enabled(&self) -> bool {
+    pub(super) fn is_linked(&self) -> bool {
         fs::read_link(self.settings.join(EFFECTIVE)).is_ok_and(|target| target == Path::new(AUTOMATIC))
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        match fs::read_link(self.settings.join(EFFECTIVE)) {
+            Ok(target) => target == Path::new(AUTOMATIC),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+
     pub(super) fn enable(&self, current: &str) -> io::Result<()> {
-        if self.enabled() {
+        if self.is_linked() {
             return Ok(());
         }
         self.save(current)?;
@@ -43,14 +54,26 @@ impl AutoZone {
     }
 
     pub(super) fn update(&self, zone: &str) -> io::Result<bool> {
+        if self.is_linked() {
+            self.save(zone)?;
+            return Ok(self.is_linked());
+        }
         if !self.enabled() {
             return Ok(false);
         }
         self.save(zone)?;
-        Ok(self.enabled())
+        match symlink(AUTOMATIC, self.settings.join(EFFECTIVE)) {
+            Ok(()) => {
+                File::open(&self.settings)?.sync_all()?;
+                Ok(self.is_linked())
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(self.is_linked()),
+            Err(error) => Err(error),
+        }
     }
 
     fn save(&self, zone: &str) -> io::Result<()> {
+        fs::create_dir_all(&self.settings)?;
         let temporary = self.settings.join(format!(".{AUTOMATIC}.{}", std::process::id()));
         let result = (|| {
             let mut file = File::create(&temporary)?;
@@ -83,29 +106,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_zone_survives_restart_and_a_manual_write_disables_it() {
+    fn auto_zone_is_default_when_unset_and_a_manual_write_disables_it() {
         let directory = std::env::temp_dir().join(format!("gizlet-timezone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
         fs::create_dir(&directory).unwrap();
         let zone = AutoZone::new(directory.clone());
-        fs::write(directory.join(EFFECTIVE), "Asia/Shanghai\n").unwrap();
-        zone.enable("Asia/Shanghai").unwrap();
+
+        // Fresh settings directory: automatic mode is active by default and
+        // materializes the symlink on the first detected zone.
+        assert!(zone.enabled());
+        assert!(!zone.is_linked());
+        assert!(zone.update("Asia/Shanghai").unwrap());
+        assert!(zone.is_linked());
         assert_eq!(fs::read_to_string(directory.join(EFFECTIVE)).unwrap(), "Asia/Shanghai\n");
 
+        // A manual regular file disables automatic mode and resists updates.
+        fs::write(directory.join("timezone.new"), "America/New_York\n").unwrap();
+        fs::rename(directory.join("timezone.new"), directory.join(EFFECTIVE)).unwrap();
+        assert!(!zone.enabled());
+        assert!(!zone.is_linked());
+        assert!(!zone.update("Asia/Tokyo").unwrap());
+        assert_eq!(fs::read_to_string(directory.join(EFFECTIVE)).unwrap(), "America/New_York\n");
+
+        // Explicitly re-enabling auto mode preserves the current zone and survives restart.
+        zone.enable("America/New_York").unwrap();
+        assert_eq!(fs::read_to_string(directory.join(EFFECTIVE)).unwrap(), "America/New_York\n");
         let restarted = AutoZone::new(directory.clone());
         assert!(restarted.enabled());
-        assert!(restarted.update("America/New_York").unwrap());
-        assert_eq!(fs::read_to_string(directory.join(EFFECTIVE)).unwrap(), "America/New_York\n");
+        assert!(restarted.is_linked());
+        assert!(restarted.update("Asia/Tokyo").unwrap());
+        assert_eq!(fs::read_to_string(directory.join(EFFECTIVE)).unwrap(), "Asia/Tokyo\n");
+
         assert!(!valid_zone(&directory, "America/New_York"));
         fs::create_dir(directory.join("America")).unwrap();
         fs::write(directory.join("America/New_York"), b"TZif").unwrap();
         assert!(valid_zone(&directory, "America/New_York"));
         assert!(!valid_zone(&directory, "America/../America/New_York"));
 
-        fs::write(directory.join("timezone.new"), "America/New_York\n").unwrap();
-        fs::rename(directory.join("timezone.new"), directory.join(EFFECTIVE)).unwrap();
-        assert!(!restarted.enabled());
-        assert!(!restarted.update("Asia/Tokyo").unwrap());
-        assert_eq!(fs::read_to_string(directory.join(EFFECTIVE)).unwrap(), "America/New_York\n");
         fs::remove_dir_all(directory).unwrap();
     }
 }

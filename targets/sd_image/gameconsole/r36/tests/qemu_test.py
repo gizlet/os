@@ -219,6 +219,29 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.expect(b'clock: Ok(ClockState { zone: "Asia/Shanghai", automatic: None, synced: ')
         console.expect(b'hostname: "r36s-test"')
         console.expect(PROMPT)
+        # Without a manual timezone file, automatic mode is enabled by default
+        # and chooses the timezone directly from the public IP's region.
+        console.command("rm -f /data/device/settings/timezone /data/device/settings/timezone-auto "
+                        "/data/device/settings/site-location.json && mkdir -p /tmp/tz-bin")
+        send(console, b"#!/bin/sh\n"
+                      b"for arg do\n"
+                      b"    case \"$arg\" in\n"
+                      b"        https://myip.ipip.net/json) exit 22;;\n"
+                      b"        https://api.myip.la/*) echo '{\"ip\":\"192.0.2.1\",\"location\":{\"country_code\":\"JP\"}}'; exit;;\n"
+                      b"        https://doh.pub/dns-query*) echo '{\"Status\":0,\"Answer\":[{\"type\":16,"
+                      b"\"name\":\"sites.gizlet.io.\",\"data\":\"cn: mirror.test\"}]}'; exit;;\n"
+                      b"    esac\n"
+                      b"done\n"
+                      b"exit 22\n", "/tmp/tz-bin/curl")
+        console.command("chmod 755 /tmp/tz-bin/curl && PATH=/tmp/tz-bin:$PATH gizlet network site >/dev/null")
+        console.enter("/usr/lib/gizlet/launcher-release start --probe")
+        console.expect(b'clock: Ok(ClockState { zone: "Asia/Tokyo", automatic: Some(Applied), synced: ')
+        console.expect(PROMPT)
+        console.enter("date +%Z; /usr/lib/gizlet/gizlet-switch timezone; readlink /data/device/settings/timezone")
+        console.expect(b"\r\nJST\r\nAsia/Tokyo\r\ntimezone-auto\r\n")
+        console.expect(PROMPT)
+        console.command("rm -rf /tmp/tz-bin /data/device/settings/site-location.json /data/device/settings/mirrors.txt "
+                        "/data/device/settings/timezone-auto && /usr/lib/gizlet/gizlet-switch timezone Asia/Shanghai")
         console.stop()
     # Both switches survive a reboot, and turning them off stops the services.
     with boot(private, kernel, root) as console:
@@ -1562,10 +1585,11 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.enter("/usr/lib/gizlet/launcher-release start --probe")
         for line in (b"battery: Err(NoHardware)", b"brightness: Err(NoHardware)", b"volume: Err(NoHardware)",
                      b"wifi: Ok(WifiState { on: false, adapter: false", b"ssh: Ok(SshState { on: false, running: false",
+                     b'clock: Ok(ClockState { zone: "Etc/UTC", automatic: Some(Unavailable), synced: ',
                      b"power: [Reboot, PowerOff]"):
             console.expect(line)
         console.expect(PROMPT)
-        # A fresh card keeps UTC until a time zone is chosen; network time runs without a network.
+        # A fresh card starts in UTC while offline (automatic mode enabled); network time runs without a network.
         # systemd-resolved waits for Wi-Fi, and nothing scrubs ext4.
         console.enter("date +%Z; /usr/lib/gizlet/gizlet-switch timezone; systemctl is-active systemd-timesyncd systemd-resolved e2scrub_reap")
         console.expect(b"\r\nUTC\r\nEtc/UTC\r\nactive\r\ninactive\r\ninactive\r\n")

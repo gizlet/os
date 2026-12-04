@@ -82,7 +82,6 @@ printf '%s\n' "$url" >> "$GIZLET_TEST_SITE_REQUESTS"
 case "$url" in
     https://myip.ipip.net/*) exit 22 ;;
     https://api.myip.la/*) printf '%s\n' '{"ip":"192.0.2.1","location":{"country_code":"JP"}}' ;;
-    https://ip.guide/*) printf '%s\n' '{"ip":"192.0.2.1","location":{"timezone":"Asia/Tokyo"}}' ;;
     https://doh.pub/*) printf '%s\n' '{"Status":0,"Answer":[{"name":"sites.gizlet.io.","type":16,"data":"cn: mirror.test,jp: tokyo.test"}]}' ;;
     */api/v1/os/releases/latest) printf '%s\n' '{"tag":"v1.2.3","manifest_url":"https://gizlet.io/assets/releases/v1.2.3/manifest.json"}' > "$output" ;;
     */assets/releases/v1.2.3/manifest.json) printf '%s\n' '{"tag":"v1.2.3","schema_version":1}' > "$output" ;;
@@ -109,12 +108,17 @@ esac
         assert!(output.status.success(), "{args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
-    let auto_host = if gizlet_launcher::network::links().is_empty() {
+    let links = gizlet_launcher::network::links();
+    let auto_host = if links.is_empty() {
         "gizlet.io"
     } else {
         "tokyo.test"
     };
     assert_eq!(cli(&["network", "site"]), format!("https://{auto_host}\n"));
+    if !links.is_empty() {
+        let cached = sites::cached_on(&root.0, gizlet_launcher::network::key(&links)).unwrap();
+        assert_eq!(cached.time_zone(), Some("Asia/Tokyo"));
+    }
     fs::write(settings.join("mirrors.txt"), "cn: mirror.test,jp: tokyo.test").unwrap();
     let mut preferences = sites::Preferences { region: Some("cn".into()), ..sites::Preferences::default() };
     preferences.save(&root.0).unwrap();
@@ -126,6 +130,7 @@ esac
     let output = child.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let seen = fs::read_to_string(&requests).unwrap();
+    assert!(!seen.contains("https://ip.guide/"), "{seen}");
     for path in ["/api/v1/gizlets?", "/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json", "/assets/fixture.png", "/assets/fixture.gzl"] {
         assert!(seen.lines().any(|url| url.starts_with(&format!("https://mirror.test{path}"))), "{seen}");
     }
