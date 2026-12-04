@@ -51,6 +51,8 @@
 
 #define MAX_DEVICES 32
 #define MAX_CLIENTS 8
+/* recv() calls per client in one pass of the loop: 4 KiB. */
+#define CLIENT_READS 16
 #define SOCKET_PATH "/run/gizlet/power.sock"
 #define DIM_SECONDS 15
 #define DEFAULT_SLEEP_AFTER 300
@@ -348,12 +350,15 @@ static void notify(const char *line, int (*lease_filter)(enum lease)) {
     }
 }
 
-/* Reads what client I sent. False when it hung up. */
+/* Reads what client I sent, at most CLIENT_READS buffers a pass, so a client
+ * that never stops writing cannot hold the loop away from the power key, the
+ * battery and the other clients; poll() reports the rest on the next pass.
+ * False when it hung up. */
 static int read_client(int i) {
     struct client *c = &clients[i];
     char buf[256];
-    ssize_t n;
-    while ((n = recv(c->fd, buf, sizeof buf, MSG_DONTWAIT)) > 0) {
+    ssize_t n = 0;
+    for (int reads = 0; reads < CLIENT_READS && (n = recv(c->fd, buf, sizeof buf, MSG_DONTWAIT)) > 0; reads++) {
         for (ssize_t k = 0; k < n; k++) {
             if (buf[k] != '\n') {
                 /* An overlong line is dropped whole. */
