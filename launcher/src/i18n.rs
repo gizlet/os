@@ -153,8 +153,8 @@ strings! {
     StoreServiceInstalled => "已安装服务 {}，正在运行", "Installed the service {}; it's running";
     StoreUpdated => "已更新 {}", "Updated {}";
     StoreRemoved => "已卸载 {}", "Removed {}";
-    StoreUnlisted => "未上架", "Unlisted";
-    StoreUnlistedNote => "通过链接打开，尚未经过 Gizlet 编辑审核。", "Opened by link; not reviewed by Gizlet's editors.";
+    StoreUnlisted => "仅链接", "Link Only";
+    StoreUnlistedNote => "通过链接打开，尚未被选进商店。", "Opened by link; not picked for the Store yet.";
     StoreService => "后台服务", "Background Service";
     StoreGame => "游戏", "Game";
     StoreApp => "应用", "App";
@@ -175,6 +175,19 @@ strings! {
     StoreFullScreen => "全屏", "Full Screen";
     StoreMore => "更多", "More";
     StorePageFailed => "打不开这个页面", "This page can't be opened";
+    StoreTakenDown => "这个 gizlet 已被下架。", "This gizlet was taken down.";
+    StoreBlocked => "这个 gizlet 含有恶意软件，已被删除。", "This gizlet was removed because it contained malware.";
+    StoreFame => "声望", "Fame";
+    StoreLikes => "点赞", "Likes";
+    StoreComments => "评论", "Comments";
+    StoreDeveloper => "开发者", "Developer";
+    StoreOrganization => "组织", "Organization";
+    StoreFollowers => "{} 位关注者", "{} followers";
+    StoreLikeComment => "点赞和评论", "Like & Comment";
+    StoreWebsite => "网站", "Website";
+    StoreFollowNote => "喜欢的话，用手机扫码去网页点赞、评论，或关注开发者。", "Like it? Scan with your phone to like it and comment on the web, or follow its developer.";
+    StoreScanPhone => "用手机扫码打开", "Scan with your phone";
+    StoreShowQr => "放大二维码", "Show QR Code";
 
     PowerTitle => "电源选项", "Power Options";
     Sleep => "睡眠", "Sleep";

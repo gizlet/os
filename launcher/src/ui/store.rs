@@ -11,7 +11,7 @@ use crate::app::{store_error, App, Page};
 use crate::i18n::{human_size, T};
 use crate::settings::Layout;
 use crate::storefront::{DetailFocus, JobStatus, Load, Offer, RowKind};
-use gizlet_launcher::store::{Error, Summary};
+use gizlet_launcher::store::{Detail, Developer, Error, Link, Summary};
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -707,12 +707,22 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         // The About heading at the top, or as far as shows the end when it
         // all fits; past that Down scrolls a step at a time to the end.
         DetailFocus::About => {
-            let end = (ui.detail_end - (p.h - BOTTOM_H - 16.0)).max(0.0);
+            let end = (ui.about_end - (p.h - BOTTOM_H - 16.0)).max(0.0);
             let start = (ui.about_top - (TOP_H + 10.0)).max(0.0);
             let base = if shots.is_empty() { 250.0f32 } else { 520.0 };
             let first = if end <= start { end.max(base.min(start)) } else { start };
             view.about_steps.set(((end - first) / ABOUT_STEP).ceil().max(0.0) as usize);
             (first + view.about_step as f32 * ABOUT_STEP).min(end.max(first))
+        }
+        // The developer and their links, at the end of the page: far enough
+        // to show the QR code and the chosen chip, and no further than the
+        // Developer heading when that is enough; a section taller than the
+        // screen scrolls on to the chosen chip, which always stays in view.
+        DetailFocus::Links(_) => {
+            let (top, qr_end, chip_end) = ui.links_span;
+            let bottom = p.h - BOTTOM_H - 16.0;
+            let section = (qr_end.max(chip_end) - bottom).min(top - (TOP_H + 10.0));
+            section.max(chip_end - bottom).max(0.0)
         }
     };
     ui.detail_y = approach(ui.detail_y, scroll_target, 12.0, dt);
@@ -746,10 +756,21 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let nx = ix + icon + 28.0;
         let name = p.fit(g.name_for(lang), p.w - nx - MARGIN, 42.0, Weight::Display);
         p.text_mid(&name, nx, header_y + HEADER_H - 46.0, 42.0, Weight::Display, tint(a));
-        let by = data.map(|d| d.owner.clone()).filter(|o| !o.is_empty()).unwrap_or_else(|| owner_of(&view.repo));
+        // Who made it: their picture and name, then what it is.
+        let developer = data.and_then(|d| d.developer.as_ref());
+        let by = developer
+            .map(|d| d.display_name().to_string())
+            .or_else(|| data.map(|d| d.owner.clone()).filter(|o| !o.is_empty()))
+            .unwrap_or_else(|| owner_of(&view.repo));
         let version = g.version.as_deref().map(|v| format!(" · {v}")).unwrap_or_default();
-        let line = format!("{by} · {}{version}", kind_label(app, g));
-        p.text_mid(&line, nx, header_y + HEADER_H + 4.0, 22.0, Weight::Regular, dim);
+        let ly = header_y + HEADER_H + 4.0;
+        let mut lx = nx;
+        if let Some(dev) = developer {
+            lx += avatar(ui, p, app, dev, lx, ly, 28.0, a) + 10.0;
+        }
+        let by = p.fit(&by, (p.w - lx - MARGIN) * 0.6, 22.0, Weight::Bold);
+        lx += p.text_mid(&by, lx, ly, 22.0, Weight::Bold, alpha(pal.on_surface, 0.9 * a));
+        p.text_mid(&format!(" · {}{version}", kind_label(app, g)), lx, ly, 22.0, Weight::Regular, dim);
         // Chips: unlisted, service, and where the installed copy came from.
         let mut cx = nx;
         let cy = header_y + HEADER_H + 40.0;
@@ -793,20 +814,27 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // Facts in a strip.
     let fy = ay + 96.0 + below;
     let size = data.and_then(|d| d.package_here()).and_then(|p| p.size).map(human_size);
-    let rating = g.rating.average.filter(|_| g.rating.count > 0).map(|v| format!("★ {v:.1}  ({})", g.rating.count));
+    // Fame first, with its flame: downloads, likes and comments together.
     let facts: Vec<(T, String)> = vec![
-        (T::StoreRating, rating.unwrap_or_else(|| app.t(T::StoreNoRating).into())),
+        (T::StoreFame, compact(g.fame.max(g.downloads))),
+        (T::StoreLikes, compact(g.likes)),
+        (T::StoreComments, compact(g.comments)),
         (T::StoreVersion, g.version.clone().unwrap_or_else(|| "—".into())),
         (T::StoreSize, size.unwrap_or_else(|| "—".into())),
-        (T::StoreDownloads, compact(g.downloads)),
     ];
     let col_w = (p.w - MARGIN * 2.0) / facts.len() as f32;
     p.rect(MARGIN, fy, p.w - MARGIN * 2.0, 84.0, 18.0, alpha(pal.surface, 0.7 * a));
     for (i, (label, value)) in facts.iter().enumerate() {
         let cx = MARGIN + col_w * (i as f32 + 0.5);
         p.text_center(app.t(*label), cx, fy + 26.0, 18.0, Weight::Regular, dim);
-        let value = p.fit(value, col_w - 20.0, 25.0, Weight::Display);
-        p.text_center(&value, cx, fy + 56.0, 25.0, Weight::Display, fg);
+        let value = p.fit(value, col_w - 50.0, 25.0, Weight::Display);
+        if *label == T::StoreFame {
+            let w = p.measure(&value, 25.0, Weight::Display);
+            flame(p, cx - w / 2.0 - 4.0, fy + 55.0, 26.0, alpha(FLAME, a), alpha(FLAME_CORE, a));
+            p.text_center(&value, cx + 12.0, fy + 56.0, 25.0, Weight::Display, fg);
+        } else {
+            p.text_center(&value, cx, fy + 56.0, 25.0, Weight::Display, fg);
+        }
         if i > 0 {
             p.rect(MARGIN + col_w * i as f32, fy + 18.0, 1.5, 48.0, 0.0, alpha(pal.outline, 0.8 * a));
         }
@@ -905,6 +933,12 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if let Load::Failed(error) = &view.data {
         p.text_mid(&store_error(app.lang(), error), MARGIN, y + 38.0, 21.0, Weight::Regular, pal.error);
     }
+    ui.about_end = end + ui.detail_y;
+    // Who made it and where to follow them, with a QR code for a phone.
+    let links = data.map(|d| d.follow_links()).unwrap_or_default();
+    if let Some(d) = data.filter(|_| !links.is_empty()) {
+        end = developer_section(ui, p, app, d, &links, end + 56.0, a, dt);
+    }
     ui.detail_end = end + ui.detail_y;
     // The hint bar covers what scrolls under it.
     p.rect(0.0, p.h - BOTTOM_H, p.w, BOTTOM_H, 0.0, pal.background_bottom);
@@ -923,13 +957,179 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if let Some(index) = view.viewer {
         viewer(ui, p, app, shots, index);
     }
+    if let Some(index) = view.qr {
+        qr_viewer(ui, p, app, &links, index);
+    }
 }
+
+const FLAME: Color = rgb(0xf2541b);
+const FLAME_CORE: Color = rgb(0xffc23d);
+
+/// A flame: a gizlet's fame, from its downloads, likes and comments.
+fn flame(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, core: Color) {
+    let (r, base) = (s * 0.3, cy + s * 0.17);
+    p.circle(cx, base, r, c);
+    p.triangle((cx - r * 0.98, base - r * 0.2), (cx + r * 0.2, cy - s * 0.5), (cx + r * 0.98, base - r * 0.2), c);
+    let (cr, cb) = (r * 0.5, base + r * 0.25);
+    p.circle(cx, cb, cr, core);
+    p.triangle((cx - cr * 0.95, cb - cr * 0.25), (cx + cr * 0.1, cb - cr * 2.3), (cx + cr * 0.95, cb - cr * 0.25), core);
+}
+
+/// A developer's picture as a disc `size` wide at (x, cy), or their initial until it arrives. Returns its width.
+#[allow(clippy::too_many_arguments)]
+fn avatar(ui: &mut Ui, p: &mut Painter, app: &App, dev: &Developer, x: f32, cy: f32, size: f32, a: f32) -> f32 {
+    let pal = p.colors();
+    let r = size / 2.0;
+    p.circle(x + r, cy, r, alpha(mix(pal.primary, pal.surface_variant, 0.5), a));
+    let art = app.store.art_path(dev.avatar_url.as_deref()).and_then(|path| ui.art.get(path, Shape::frame(1.0, 0.5, false), app.time));
+    let shown = art.map_or(0.0, |(_, fade)| ease_out(fade));
+    if shown < 1.0 {
+        let initial: String = dev.display_name().chars().take(1).flat_map(char::to_uppercase).collect();
+        p.text_center(&initial, x + r, cy, size * 0.5, Weight::Display, tint(a * (1.0 - shown)));
+    }
+    if let Some((texture, _)) = art {
+        p.texture(texture, x, cy - r, size, size, tint(shown * a));
+    }
+    size
+}
+
+/// What a link is called on its chip: the gizlet's page is where to like it and comment.
+fn link_label(app: &App, link: &Link) -> String {
+    match link.kind.as_str() {
+        "community" => app.t(T::StoreLikeComment).into(),
+        "website" => app.t(T::StoreWebsite).into(),
+        _ if link.name.is_empty() => link.shown.clone(),
+        _ => link.name.clone(),
+    }
+}
+
+fn link_icon(p: &Painter, link: &Link, cx: f32, cy: f32, s: f32, c: Color, bg: Color) {
+    match link.kind.as_str() {
+        "community" => flame(p, cx, cy, s * 1.1, c, bg),
+        "github" => icons::person(p, cx, cy, s, c),
+        _ => icons::globe(p, cx, cy, s, c),
+    }
+}
+
+/// The developer's picture, name and bio, the links to follow (one chosen with Left and Right),
+/// and a QR code for the chosen one, or the gizlet's page, for a phone to open. Returns where it ends.
+#[allow(clippy::too_many_arguments)]
+fn developer_section(ui: &mut Ui, p: &mut Painter, app: &App, d: &Detail, links: &[Link], y: f32, a: f32, dt: f32) -> f32 {
+    let pal = p.colors();
+    let Some(view) = &app.store.detail else { return y };
+    let (fg, dim) = (alpha(pal.on_surface, a), alpha(pal.on_surface_variant, a));
+    let chosen = match view.focus {
+        DetailFocus::Links(i) => Some(i.min(links.len() - 1)),
+        _ => None,
+    };
+    p.text_mid(app.t(T::StoreDeveloper), MARGIN, y, 26.0, Weight::Display, if chosen.is_some() { p.focus_color() } else { fg });
+    let qr_side = 212.0;
+    let right = p.w - MARGIN - qr_side - 48.0;
+    let mut ly = y + 40.0;
+    if let Some(dev) = &d.developer {
+        avatar(ui, p, app, dev, MARGIN, ly + 32.0, 64.0, a);
+        let nx = MARGIN + 82.0;
+        let name = p.fit(dev.display_name(), right - nx, 28.0, Weight::Display);
+        p.text_mid(&name, nx, ly + 16.0, 28.0, Weight::Display, fg);
+        let mut facts = vec![format!("@{}", dev.login)];
+        if dev.kind.as_deref() == Some("organization") {
+            facts.push(app.t(T::StoreOrganization).into());
+        }
+        if let Some(n) = dev.followers {
+            facts.push(T::StoreFollowers.fmt(app.lang(), &[&compact(n)]));
+        }
+        let line = p.fit(&facts.join(" · "), right - nx, 20.0, Weight::Regular);
+        p.text_mid(&line, nx, ly + 48.0, 20.0, Weight::Regular, dim);
+        ly += 82.0;
+        if let Some(bio) = dev.bio.as_deref().filter(|b| !b.trim().is_empty()) {
+            for line in p.wrap(bio, right - MARGIN, 21.0, Weight::Regular).iter().take(2) {
+                p.text_mid(line, MARGIN, ly + 12.0, 21.0, Weight::Regular, fg);
+                ly += 30.0;
+            }
+            ly += 6.0;
+        }
+    }
+    for line in p.wrap(app.t(T::StoreFollowNote), right - MARGIN, 20.0, Weight::Regular).iter().take(2) {
+        p.text_mid(line, MARGIN, ly + 12.0, 20.0, Weight::Regular, dim);
+        ly += 28.0;
+    }
+
+    // The links as chips, wrapping; the gizlet's page, to like it and comment, in the accent colour.
+    // Where the section starts, its QR code ends and the chosen chip ends, unscrolled, for the page to scroll to them.
+    ui.links_span = (y - 16.0 + ui.detail_y, y + 12.0 + qr_side + 78.0 + ui.detail_y, 0.0);
+    let pop = ui.tile_pop.update((43, chosen.unwrap_or(99)), dt);
+    let h = 46.0;
+    let (mut cx, mut cy) = (MARGIN, ly + 18.0 + h / 2.0);
+    for (i, link) in links.iter().enumerate() {
+        let label = link_label(app, link);
+        let label = p.fit(&label, right - MARGIN - 60.0, 20.0, Weight::Bold);
+        let w = p.measure(&label, 20.0, Weight::Bold) + 64.0;
+        if cx + w > right && cx > MARGIN {
+            cx = MARGIN;
+            cy += h + 12.0;
+        }
+        let page = link.kind == "community";
+        let (bg, text_c) = if page { (pal.primary, pal.on_primary) } else { (pal.surface_variant, pal.on_surface) };
+        p.rect(cx, cy - h / 2.0, w, h, h / 2.0, alpha(bg, a));
+        link_icon(p, link, cx + 26.0, cy, 20.0, alpha(text_c, a), alpha(bg, a));
+        p.text_mid(&label, cx + 46.0, cy, 20.0, Weight::Bold, alpha(text_c, a));
+        if chosen == Some(i) {
+            ui.links_span.2 = cy + h / 2.0 + ui.detail_y;
+            if view.qr.is_none() {
+                focus_ring(p, cx, cy - h / 2.0, w, h, h / 2.0, pop);
+            }
+        }
+        cx += w + 12.0;
+    }
+    let chips_end = cy + h / 2.0;
+
+    // The chosen link's QR code; the gizlet's page until one is chosen.
+    let link = &links[chosen.unwrap_or(0)];
+    let (qx, qy) = (p.w - MARGIN - qr_side, y + 12.0);
+    p.rect(qx - 14.0, qy - 14.0, qr_side + 28.0, qr_side + 92.0, 22.0, alpha(pal.surface, 0.8 * a));
+    if a > 0.5 {
+        if let Some(code) = crate::qr::cached(&mut ui.qr, &link.url) {
+            code.draw(p, qx, qy, qr_side);
+        }
+    }
+    let label = p.fit(&link_label(app, link), qr_side + 16.0, 20.0, Weight::Bold);
+    p.text_center(&label, qx + qr_side / 2.0, qy + qr_side + 26.0, 20.0, Weight::Bold, fg);
+    let shown = p.fit(&link.shown, qr_side + 16.0, 16.0, Weight::Regular);
+    p.text_center(&shown, qx + qr_side / 2.0, qy + qr_side + 54.0, 16.0, Weight::Regular, dim);
+    chips_end.max(qy + qr_side + 78.0)
+}
+
+/// A link's QR code over the whole screen, big enough to scan from across a table.
+fn qr_viewer(ui: &mut Ui, p: &mut Painter, app: &App, links: &[Link], index: usize) {
+    let pal = p.colors();
+    p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
+    let Some(link) = links.get(index) else { return };
+    let side = (p.h - BOTTOM_H - 170.0).min(p.w - 240.0);
+    let (x, y) = ((p.w - side) / 2.0, 36.0);
+    if let Some(code) = crate::qr::cached(&mut ui.qr, &link.url) {
+        code.draw(p, x, y, side);
+    }
+    let label = format!("{} · {}", link_label(app, link), app.t(T::StoreScanPhone));
+    let label = p.fit(&label, p.w - MARGIN * 2.0, 26.0, Weight::Display);
+    p.text_center(&label, p.w / 2.0, y + side + 34.0, 26.0, Weight::Display, WHITE);
+    let shown = p.fit(&link.shown, p.w - MARGIN * 2.0, 20.0, Weight::Regular);
+    p.text_center(&shown, p.w / 2.0, y + side + 68.0, 20.0, Weight::Regular, pal.on_surface_variant);
+    if index > 0 {
+        icons::chevron(p, x - 40.0, y + side / 2.0, 30.0, false, tint(0.8));
+    }
+    if index + 1 < links.len() {
+        icons::chevron(p, x + side + 40.0, y + side / 2.0, 30.0, true, tint(0.8));
+    }
+    chrome::hints(p, app, &[("B", app.t(T::Close))]);
+}
+
 
 fn detail_hints(p: &mut Painter, app: &App, focus: DetailFocus, offers: &[Offer]) {
     let mut hints = vec![("B", app.t(T::Back))];
     let verb = match focus {
         DetailFocus::Actions(index) => offers.get(index).map(offer_verb),
         DetailFocus::Shots(_) => Some(T::StoreFullScreen),
+        DetailFocus::Links(_) => Some(T::StoreShowQr),
         DetailFocus::About => None,
     };
     if let Some(verb) = verb {
@@ -1082,6 +1282,7 @@ pub fn opened(ui: &mut Ui, app: &App, page: Page) {
     ui.expand = None;
     ui.detail_y = 0.0;
     ui.detail_end = 0.0;
+    ui.about_end = 0.0;
     ui.shots_x = f32::NAN;
     if page == Page::StoreDetail {
         if let Some(rect) = ui.card_rect.take() {

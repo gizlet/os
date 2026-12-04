@@ -19,6 +19,7 @@ mod i18n;
 mod input;
 mod keyboard;
 mod printers;
+mod qr;
 mod script;
 mod storefront;
 mod system;

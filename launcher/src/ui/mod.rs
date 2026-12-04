@@ -308,13 +308,21 @@ pub struct Ui {
     card_rect: Option<store::Rect>,
     expand: Option<(store::Rect, f64)>,
     detail_y: f32,
-    /// Where the open Store page's content ends, unscrolled, as drawn last frame.
+    /// Where the open Store page's content ends, unscrolled, as drawn last frame, and where its
+    /// description and controls end.
     detail_end: f32,
     /// Where the open Store page's About heading is, unscrolled, as drawn last frame.
     about_top: f32,
+    /// Where the open Store page's description and controls end, unscrolled, as drawn last frame.
+    about_end: f32,
     /// Where the open Store page's screenshots begin and end, unscrolled, as drawn last frame.
     shots_span: (f32, f32),
+    /// Where the open Store page's Developer section begins, its QR code ends and its
+    /// chosen link ends, unscrolled, as drawn last frame.
+    links_span: (f32, f32, f32),
     shots_x: f32,
+    /// The QR code of the link the open Store page shows.
+    qr: Option<crate::qr::Qr>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -328,7 +336,11 @@ pub struct ReturnScroll {
     detail: f32,
     detail_end: f32,
     about_top: f32,
+    #[serde(default)]
+    about_end: f32,
     shots_span: (f32, f32),
+    #[serde(default)]
+    links_span: (f32, f32, f32),
     shots: Option<f32>,
 }
 
@@ -343,7 +355,9 @@ impl Ui {
             detail: self.detail_y,
             detail_end: self.detail_end,
             about_top: self.about_top,
+            about_end: self.about_end,
             shots_span: self.shots_span,
+            links_span: self.links_span,
             shots: self.shots_x.is_finite().then_some(self.shots_x),
         }
     }
@@ -360,7 +374,9 @@ impl Ui {
         self.detail_y = scroll.detail;
         self.detail_end = scroll.detail_end;
         self.about_top = scroll.about_top;
+        self.about_end = scroll.about_end;
         self.shots_span = scroll.shots_span;
+        self.links_span = scroll.links_span;
         self.shots_x = scroll.shots.unwrap_or(f32::NAN);
     }
 
