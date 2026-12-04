@@ -57,6 +57,8 @@ pub struct Offer {
     pub launcher_changed: bool,
     #[cfg(target_os = "linux")]
     origin: String,
+    #[cfg(target_os = "linux")]
+    allow_http: bool,
     runtime: Artifact,
     launcher: Artifact,
 }
@@ -239,8 +241,18 @@ fn download(
     max_bytes: u64,
     progress: Option<(&mut dyn FnMut(u8), &AtomicBool)>,
 ) -> Result<(), String> {
+    download_with_http(url, destination, max_bytes, progress, sites::allow_plain_http(url))
+}
+
+fn download_with_http(
+    url: &str,
+    destination: &Path,
+    max_bytes: u64,
+    progress: Option<(&mut dyn FnMut(u8), &AtomicBool)>,
+    allow_http: bool,
+) -> Result<(), String> {
     let mut curl = Command::new("curl");
-    let proto = if sites::allow_plain_http(url) { "=http,https" } else { "=https" };
+    let proto = if allow_http { "=http,https" } else { "=https" };
     curl.args(["-q", "-fsS", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "15",
         "--max-time", if max_bytes <= 64 * 1024 { "30" } else { "1200" }, "--speed-limit", "1024", "--speed-time", "30",
         "--retry", "2", "--retry-all-errors", "--retry-max-time", "20",
@@ -315,6 +327,8 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<Option<Of
         launcher_changed,
         #[cfg(target_os = "linux")]
         origin: sites::CANONICAL.into(),
+        #[cfg(target_os = "linux")]
+        allow_http: false,
         runtime: ota.runtime,
         launcher: ota.launcher,
     }))
@@ -325,8 +339,15 @@ pub fn check(current: &Installed) -> Result<Option<Offer>, String> {
 }
 
 pub(crate) fn origin_for_target(target: &str) -> Result<String, String> {
+    origin_for_target_with_override(target, sites::env_override().as_deref())
+}
+
+pub(crate) fn origin_for_target_with_override(target: &str, mirror_override: Option<&str>) -> Result<String, String> {
     if let Some(origin) = sites::parse_mirror_origin(target) {
-        if origin.starts_with("https://") || sites::env_override().as_deref() == Some(origin.as_str()) {
+        let effective = mirror_override
+            .and_then(sites::parse_mirror_origin)
+            .or_else(sites::env_override);
+        if origin.starts_with("https://") || effective.as_deref() == Some(origin.as_str()) {
             return Ok(origin);
         }
         return Err("Invalid update mirror origin".into());
@@ -357,26 +378,34 @@ fn check_at(current: &Installed, origin: &str) -> Result<Option<Offer>, String> 
     }
     let signature_path = format!("{manifest_path}.sig");
     let has_signature = release.signature_url.as_deref().is_some_and(|url| matches(url, &signature_path));
-    read_offer(current, origin, tag, &work, has_signature)
+    read_offer_with_http(current, origin, tag, &work, has_signature, sites::allow_plain_http(origin))
 }
 
-fn read_offer(current: &Installed, origin: &str, tag: &str, work: &Temp, has_signature: bool) -> Result<Option<Offer>, String> {
+fn read_offer_with_http(
+    current: &Installed,
+    origin: &str,
+    tag: &str,
+    work: &Temp,
+    has_signature: bool,
+    allow_http: bool,
+) -> Result<Option<Offer>, String> {
     let manifest_path = format!("/assets/releases/{tag}/manifest.json");
     let manifest_file = work.0.join("manifest.json");
-    download(&format!("{origin}{manifest_path}"), &manifest_file, 64 * 1024, None)?;
+    download_with_http(&format!("{origin}{manifest_path}"), &manifest_file, 64 * 1024, None, allow_http)?;
     let manifest: Manifest = serde_json::from_reader(File::open(&manifest_file).map_err(error)?).map_err(error)?;
     if manifest.ota.is_some() {
         if !has_signature {
             return Err("Invalid release signature URL".into());
         }
         let signature = work.0.join("manifest.json.sig");
-        download(&format!("{origin}{manifest_path}.sig"), &signature, 4096, None)?;
+        download_with_http(&format!("{origin}{manifest_path}.sig"), &signature, 4096, None, allow_http)?;
         verify_manifest(&manifest_file, &signature)?;
     }
     let offer = offer(manifest, tag, current)?;
     #[cfg(target_os = "linux")]
     let offer = offer.map(|mut offer| {
         offer.origin = origin.into();
+        offer.allow_http = allow_http;
         offer
     });
     Ok(offer)
@@ -399,7 +428,7 @@ fn fetch_artifact(
     mut progress: impl FnMut(u8),
 ) -> Result<(), String> {
     let url = format!("{}/assets/releases/{}/{}", offer.origin, offer.tag, artifact.path);
-    download(&url, path, artifact.bytes, Some((&mut progress, cancel)))?;
+    download_with_http(&url, path, artifact.bytes, Some((&mut progress, cancel)), offer.allow_http)?;
     verify_file(artifact, path)
 }
 

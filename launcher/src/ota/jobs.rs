@@ -27,7 +27,12 @@ pub enum State {
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 #[derive(Deserialize, Serialize)]
 enum Request {
-    Start { tag: String, host: String },
+    Start {
+        tag: String,
+        host: String,
+        #[serde(default)]
+        mirror: Option<String>,
+    },
     Cancel,
     Snapshot,
 }
@@ -78,7 +83,11 @@ pub fn start(offer: &Offer, host: &str) -> Result<Job, String> {
             return Err(format!("Cannot start update service: {}", String::from_utf8_lossy(&output.stderr).trim()));
         }
     }
-    send::<Result<Job, String>>(Request::Start { tag: offer.tag.clone(), host: host.into() })?
+    send::<Result<Job, String>>(Request::Start {
+        tag: offer.tag.clone(),
+        host: host.into(),
+        mirror: crate::sites::env_override(),
+    })?
 }
 
 #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
@@ -145,13 +154,13 @@ impl Worker {
         deadlines(&stream)?;
         let request = serde_json::from_reader(io::BufReader::new(&stream))?;
         match request {
-            Request::Start { tag, host } => write(&mut stream, &self.start(tag, host)),
+            Request::Start { tag, host, mirror } => write(&mut stream, &self.start(tag, host, mirror)),
             Request::Cancel => write(&mut stream, &self.cancel()),
             Request::Snapshot => write(&mut stream, &*self.job.lock().unwrap()),
         }
     }
 
-    fn start(&self, tag: String, host: String) -> Result<Job, String> {
+    fn start(&self, tag: String, host: String, mirror: Option<String>) -> Result<Job, String> {
         let mut slot = self.job.lock().unwrap();
         if slot.as_ref().is_some_and(|job| matches!(job.state, State::Working { .. })) {
             return Err("An update is already in progress".into());
@@ -159,7 +168,7 @@ impl Worker {
         if super::pointer("pending").is_some() {
             return Err("Restart to finish the pending update".into());
         }
-        if !super::valid_tag(&tag) || super::origin_for_target(&host).is_err() {
+        if !super::valid_tag(&tag) || super::origin_for_target_with_override(&host, mirror.as_deref()).is_err() {
             return Err("Invalid update release or mirror".into());
         }
         self.cancel.store(false, std::sync::atomic::Ordering::Release);
@@ -167,7 +176,7 @@ impl Worker {
         *slot = Some(job.clone());
         let worker = self.clone();
         let input = job.clone();
-        std::thread::spawn(move || worker.run(&input));
+        std::thread::spawn(move || worker.run(&input, mirror));
         Ok(job)
     }
 
@@ -180,14 +189,15 @@ impl Worker {
         true
     }
 
-    fn run(&self, input: &Job) {
+    fn run(&self, input: &Job, mirror: Option<String>) {
         use std::sync::atomic::Ordering;
 
         let stage = || {
             let current = super::installed();
-            let origin = super::origin_for_target(&input.host)?;
+            let origin = super::origin_for_target_with_override(&input.host, mirror.as_deref())?;
+            let allow_http = origin.starts_with("http://");
             let work = super::Temp::new(Path::new("/tmp/gizlet-ota.XXXXXX"))?;
-            let offer = super::read_offer(&current, &origin, &input.tag, &work, true)?
+            let offer = super::read_offer_with_http(&current, &origin, &input.tag, &work, true, allow_http)?
                 .ok_or("That release is no longer an update")?;
             super::install(&offer, &self.cancel, |progress| {
                 let mut slot = self.job.lock().unwrap();

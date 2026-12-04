@@ -61,10 +61,16 @@ mod systemd {
     impl Remote {
         pub fn new(library: &apps::Library) -> Self {
             let prefix = library.prefix().to_owned();
-            let unit = if prefix == Path::new("/data") {
+            let mirror = crate::sites::env_override();
+            let unit = if prefix == Path::new("/data") && mirror.is_none() {
                 "gizlet-store-jobs".into()
             } else {
-                format!("gizlet-store-jobs-{}", sha256_hex(prefix.as_os_str().as_encoded_bytes()))
+                let mut key = prefix.as_os_str().as_encoded_bytes().to_vec();
+                if let Some(origin) = mirror {
+                    key.push(0);
+                    key.extend_from_slice(origin.as_bytes());
+                }
+                format!("gizlet-store-jobs-{}", sha256_hex(&key))
             };
             let socket = PathBuf::from(format!("/run/{unit}.sock"));
             Self { prefix, unit, socket }
