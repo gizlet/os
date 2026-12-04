@@ -6,6 +6,12 @@ name: PR triage
 # The gated workflows listen to comments and start from it; a writer's comment
 # with the same command runs one again. Runs on a GitHub-hosted runner and
 # never checks out pull-request code.
+#
+# GitHub blocks pull_request_target on public repositories unless an Actions
+# policy allows it. The gizlet organization's "Allow PR triage on
+# pull_request_target" policy allows it for this file, by its path, in every
+# repository; without it every run ends in startup_failure. Keep this file at
+# .github/workflows/triage.yml.
 
 on:
   pull_request_target:
