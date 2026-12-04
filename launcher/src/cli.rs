@@ -445,7 +445,7 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             }
             // The AI gateway runs whatever services are installed.
             if cfg!(feature = "gizlet-os") {
-                if let Err(error) = crate::ai::boot(library.prefix()) {
+                if let Err(error) = crate::ai::ensure_running(library.prefix()) {
                     eprintln!("gizlet: cannot start the AI gateway: {error}");
                 }
             }

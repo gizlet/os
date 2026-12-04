@@ -181,6 +181,20 @@ async fn answers_only_its_own_host_routes_and_methods() {
 }
 
 #[tokio::test]
+async fn refuses_what_a_browser_sends_for_a_web_page() {
+    let site = Site::default();
+    let origin = site.start().await;
+    let (base, _) = gateway(prefix("origin", true, true), &origin, |_| {}).await;
+    let upload = || app().post(format!("{base}/audio/transcriptions")).header("content-type", "multipart/form-data; boundary=x").body("x");
+    for (name, value) in [("origin", "https://evil.example"), ("origin", "null"), ("sec-fetch-site", "cross-site")] {
+        let (status, code, _) = error_code(upload().header(name, value).send().await.unwrap()).await;
+        assert_eq!((status, code.as_str()), (403, "forbidden_origin"), "{name}: {value}");
+    }
+    assert!(site.seen.lock().unwrap().is_empty());
+    assert_eq!(upload().header("sec-fetch-site", "none").send().await.unwrap().status(), 200, "typed by the user, not a page");
+}
+
+#[tokio::test]
 async fn needs_the_switch_and_a_session() {
     let site = Site::default();
     let origin = site.start().await;

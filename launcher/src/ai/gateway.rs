@@ -2,7 +2,8 @@
 //! official site with reqwest, on one tokio thread.
 //!
 //! - Only requests addressed to [`HOST`] are answered, so a web page cannot
-//!   reach the gateway through DNS rebinding. Apps' `Authorization` is ignored.
+//!   reach the gateway through DNS rebinding, and none that a browser sent
+//!   for a page (`Origin`, `Sec-Fetch-Site`). Apps' `Authorization` is ignored.
 //! - Streams pass through as they arrive, both ways: SSE replies chunk by
 //!   chunk, a transcription's upload as the app sends it.
 //! - When an app disconnects, its request's future is dropped and with it the
@@ -238,6 +239,13 @@ impl Gateway {
         let host = request.headers().get(header::HOST).and_then(|v| v.to_str().ok());
         if host != Some(self.config.host.as_str()) {
             return self.fail(StatusCode::FORBIDDEN, "forbidden_host", "", 0);
+        }
+        // A web page can still address loopback directly, and a multipart
+        // upload needs no CORS preflight: browsers name the page in `Origin`
+        // and `Sec-Fetch-Site`, apps' HTTP clients do not.
+        let site_header = request.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok());
+        if request.headers().contains_key(header::ORIGIN) || site_header.is_some_and(|s| s != "none") {
+            return self.fail(StatusCode::FORBIDDEN, "forbidden_origin", "", 0);
         }
         let Some(route) = Route::of(request.uri().path()) else {
             return self.fail(StatusCode::NOT_FOUND, "not_found", "", 0);

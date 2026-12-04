@@ -197,6 +197,14 @@ fn run(release: Option<String>) {
     let volume_feedback = system::volume_keys::feedback_socket().ok();
     let mut player = sound::Player::default();
     let mut speech = Speech::default();
+    // After an update selects this Launcher, boot may have run an older CLI
+    // that did not start the AI gateway.
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    std::thread::spawn(|| {
+        if let Err(error) = gizlet_launcher::ai::ensure_running(&apps::prefix()) {
+            eprintln!("Gizlet launcher: cannot start the AI gateway: {error}");
+        }
+    });
     let mut script = script::Script::from_env();
     let mut frame_log = frame_log::FrameLog::from_env();
     let mut frame: u64 = 0;

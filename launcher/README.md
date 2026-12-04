@@ -217,9 +217,10 @@ Errors come in OpenAI's format, `{"error": {"type", "code", "message"}}`, with a
 | 503 | `offline` | gizlet.io cannot be reached |
 | 502 | `upstream_error` | gizlet.io failed otherwise |
 | 413 | `request_too_large` | The body passed its limit |
+| 403 | `forbidden_origin` | A browser sent it for a web page |
 | 400–499 | as gizlet.io said | The request itself was wrong, such as an unknown model: passed on as it came |
 
-The gateway listens on `127.0.0.1` only and answers only requests whose `Host` is `127.0.0.1:8766`, so other devices and web pages cannot use it. Every program on the handheld can, and spends from the account's OpenRouter credits. It is `gizlet ai serve`, run by `gizlet-ai.service`, which `gizlet service boot` writes to `/run/systemd/system` at every boot, so it updates with the Launcher release. It reads the switch and the session on every request: signing in or turning AI on takes effect at once.
+The gateway listens on `127.0.0.1` only and answers only requests whose `Host` is `127.0.0.1:8766`, so other devices cannot use it, and refuses any request a browser sends for a web page (one with `Origin`, or `Sec-Fetch-Site` other than `none`), so pages cannot spend the credits either. Web apps on the handheld cannot call it. Every program on the handheld can, and spends from the account's OpenRouter credits. It is `gizlet ai serve`, run as the transient unit `gizlet-ai.service`, which `gizlet service boot` and the Launcher start with `systemd-run` when it is not running, so it updates with the Launcher release. It reads the switch and the session on every request: signing in or turning AI on takes effect at once.
 
 ## Gizlet Site
 
