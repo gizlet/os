@@ -12,9 +12,11 @@
 //! - `GIZLET_PREFIX`: the data root, with `device/` and `profiles/` (see
 //!   `gizlet_launcher::profiles`); `/data` on Gizlet OS.
 //! - `GIZLET_SCRIPT`: scripted input, see `script.rs`.
+//! - `GIZLET_FRAME_LOG`: path to write per-frame microsecond timings (CSV) on exit.
 
 mod app;
 mod clock;
+mod frame_log;
 mod i18n;
 mod input;
 mod keyboard;
@@ -134,6 +136,9 @@ fn window_size() -> (i32, i32) {
         .unwrap_or((1280, 720))
 }
 
+/// Phosphor icon codepoints used on Home and Settings when Gizlet Sans is active.
+const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e472}\u{e4c2}\u{e4ea}\u{e610}\u{ea5e}\u{eae8}\u{edde}";
+
 /// Every interface string in the current language, so the first frames need no atlas rebuild.
 fn seed(app: &app::App) -> Vec<String> {
     let mut seed: Vec<String> = i18n::T::ALL.iter().map(|t| t.get(app.lang()).to_string()).collect();
@@ -181,13 +186,17 @@ fn run(release: Option<String>) {
         }
     }
 
-    let fonts = Fonts::new(seed(&app).iter().map(String::as_str));
+    let mut fonts = Fonts::new(seed(&app).iter().map(String::as_str));
+    if fonts.has_phosphor() {
+        fonts.ensure(PHOSPHOR_SEED);
+    }
     let mut painter = Painter::new(fonts, Theme::with_colors(theme::colors(app.settings.theme, app.kids)));
     let mut controls = input::Controls::default();
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     let volume_feedback = system::volume_keys::feedback_socket().ok();
     let mut player = sound::Player::default();
     let mut script = script::Script::from_env();
+    let mut frame_log = frame_log::FrameLog::from_env();
     let mut frame: u64 = 0;
     let mut last = unsafe { ffi::GetTime() };
     let mut active_at = 0.0;
@@ -196,9 +205,11 @@ fn run(release: Option<String>) {
     let mut home_released = !KMS;
 
     while !app.can_leave() || !unsafe { ffi::WindowShouldClose() } {
+        let mut timer = frame_log.is_some().then(frame_log::FrameTimer::start);
         // Measured here rather than by raylib, which counts drawn frames only.
         let now = unsafe { ffi::GetTime() };
-        let dt = ((now - last) as f32).min(0.1);
+        let raw_dt = (now - last).max(0.0);
+        let dt = (raw_dt as f32).min(0.1);
         last = now;
         // The button test draws its handheld at one size in every layout.
         let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { app.settings.layout.zoom() };
@@ -210,6 +221,9 @@ fn run(release: Option<String>) {
         if !home_released {
             input.pressed.retain(|action| *action != input::Action::Home);
         }
+        if let Some(t) = timer.as_mut() {
+            t.mark_input();
+        }
         if frame % 30 == 0 {
             app.gamepads = controls.gamepads();
             app.refresh_apps();
@@ -218,7 +232,11 @@ fn run(release: Option<String>) {
                 break;
             }
         }
+        let current_frame = frame;
         frame += 1;
+        if let Some(t) = timer.as_mut() {
+            t.mark_refresh();
+        }
 
         let mut shot = None;
         match script.step(&mut input, &mut pad) {
@@ -238,6 +256,9 @@ fn run(release: Option<String>) {
             player.play(sfx, app.sound_gain(), app.time);
         }
         player.tick(app.time);
+        if let Some(t) = timer.as_mut() {
+            t.mark_update();
+        }
         // Every frame is drawn while the user acts and transitions run. Then
         // the focus pulse settles and the screen stands still: it is drawn
         // again only for a device report, a resize or the clock, and the
@@ -267,7 +288,13 @@ fn run(release: Option<String>) {
             ffi::ClearBackground(painter.theme.colors.background_bottom);
         }
         settling = ui.draw(&mut painter, &app, &pad, draw_dt);
+        if let Some(t) = timer.as_mut() {
+            t.mark_draw();
+        }
         unsafe { ffi::EndDrawing() };
+        if let (Some(log), Some(t)) = (frame_log.as_mut(), timer) {
+            log.push(t.finish(current_frame, (raw_dt * 1_000_000.0).round() as u64));
+        }
         if KMS && first_draw {
             if std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok() {
                 let confirmed = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot")

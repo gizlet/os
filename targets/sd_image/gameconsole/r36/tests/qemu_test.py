@@ -1618,6 +1618,10 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
                       b" /data/device/runtime/1 squashfs ro,"):
             console.expect(mount)
         console.expect(PROMPT)
+        # High-resolution timers keep joypad mux sleeps and frame sleeps off 4 ms jiffies.
+        console.enter("head -n 20 /proc/timer_list")
+        console.expect(b".resolution: 1 nsecs")
+        console.expect(PROMPT)
         # Gizlet runtime 1 creates an ES 3 context with llvmpipe, since QEMU has no GPU.
         console.enter("/data/device/runtime/1/bin/gizlet-run /data/device/runtime/1/bin/gizlet-gl-info")
         for line in (b"platform: surfaceless", b"renderer: llvmpipe", b"version: OpenGL ES 3.", b"render: ok"):

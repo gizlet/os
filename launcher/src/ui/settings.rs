@@ -59,7 +59,27 @@ fn row_height(p: &mut Painter, app: &App, item: &Item, w: f32) -> f32 {
     }
 }
 
-fn category_icon(p: &Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+    if p.fonts.has_phosphor() {
+        let glyph = match cat {
+            Category::Network => '\u{edde}',
+            Category::Wifi => '\u{e4ea}',
+            Category::Ssh => '\u{eae8}',
+            Category::Display => '\u{e472}',
+            Category::Sound => '\u{e44a}',
+            Category::Battery => '\u{e0c2}',
+            Category::Controls => '\u{e26e}',
+            Category::Language => '\u{e288}',
+            Category::Time => '\u{e19a}',
+            Category::Storage => '\u{e29e}',
+            Category::System => '\u{e610}',
+            Category::Store => '\u{e416}',
+            Category::Profiles => '\u{e4c2}',
+            Category::Printers => '\u{e3dc}',
+        };
+        p.phosphor(glyph, cx, cy, s * 1.15, Weight::Bold, c);
+        return;
+    }
     match cat {
         Category::Network => icons::network(p, cx, cy, s, c),
         Category::Wifi => icons::wifi(p, cx, cy + s * 0.04, s, 4, c, c),
