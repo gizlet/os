@@ -253,12 +253,9 @@ impl Gateway {
         if request.method() != route.method() {
             return self.fail(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "", 0);
         }
-        if !AiSettings::load(&self.config.prefix).enabled {
-            return self.fail(StatusCode::FORBIDDEN, "ai_disabled", "", 0);
+        if let Err(refused) = self.allowed() {
+            return refused;
         }
-        let Some(token) = self.store.session_token() else {
-            return self.fail(StatusCode::UNAUTHORIZED, "account_required", "", 0);
-        };
         let limit = if route == Route::Transcriptions { self.config.upload_limit } else { self.config.json_limit };
         let length = request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         if length.is_some_and(|n| n > limit) {
@@ -268,6 +265,12 @@ impl Gateway {
         let site = self.site().await;
         let Ok(permit) = self.calls.clone().acquire_owned().await else {
             return self.fail(StatusCode::SERVICE_UNAVAILABLE, "offline", &site, 0);
+        };
+        // Asked again once its turn comes: AI may have been turned off, or
+        // the handheld signed out, while it waited behind other calls.
+        let token = match self.allowed() {
+            Ok(token) => token,
+            Err(refused) => return refused,
         };
         let path = &request.uri().path()["/v1".len()..];
         let query = request.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
@@ -305,6 +308,14 @@ impl Gateway {
         }
         drop(permit);
         self.site_error(response, &site).await
+    }
+
+    /// The session to send, if apps may use AI now and the handheld is signed in.
+    fn allowed(&self) -> Result<String, Response<Body>> {
+        if !AiSettings::load(&self.config.prefix).enabled {
+            return Err(self.fail(StatusCode::FORBIDDEN, "ai_disabled", "", 0));
+        }
+        self.store.session_token().ok_or_else(|| self.fail(StatusCode::UNAUTHORIZED, "account_required", "", 0))
     }
 
     /// An answer from the site that is not a success, as the app gets it.

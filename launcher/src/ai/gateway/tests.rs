@@ -319,6 +319,27 @@ async fn a_stream_keeps_its_place_until_it_ends() {
 }
 
 #[tokio::test]
+async fn a_queued_request_is_refused_once_ai_is_turned_off() {
+    let site = Site::default();
+    let origin = site.start().await;
+    let root = prefix("queued-off", true, true);
+    let (base, _) = gateway(root.clone(), &origin, |config| config.max_calls = 1).await;
+    let first = app().post(format!("{base}/chat/completions")).body("forever").header("content-type", "application/json").send().await.unwrap();
+    let mut stream = first.bytes_stream();
+    stream.next().await.unwrap().unwrap();
+    let waiting = tokio::spawn({
+        let base = base.clone();
+        async move { error_code(app().get(format!("{base}/models")).send().await.unwrap()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    AiSettings { enabled: false }.save(&root).unwrap();
+    drop(stream);
+    let (status, code, _) = waiting.await.unwrap();
+    assert_eq!((status, code.as_str()), (403, "ai_disabled"));
+    assert_eq!(site.started.load(Ordering::SeqCst), 1, "the queued request never reached the site");
+}
+
+#[tokio::test]
 async fn stops_taking_requests_when_told_to() {
     install_tls();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
