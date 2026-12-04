@@ -14,6 +14,7 @@
 //! - `GIZLET_SCRIPT`: scripted input, see `script.rs`.
 //! - `GIZLET_FRAME_LOG`: path to write per-frame microsecond timings (CSV) on exit.
 
+mod ai_ui;
 mod app;
 mod clock;
 mod frame_log;
@@ -137,7 +138,7 @@ fn window_size() -> (i32, i32) {
 }
 
 /// Phosphor icon codepoints used on Home and Settings when Gizlet Sans is active.
-const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e472}\u{e4c2}\u{e4ea}\u{e610}\u{ea5e}\u{eae8}\u{edde}";
+const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e472}\u{e4c2}\u{e4c4}\u{e4ea}\u{e610}\u{ea5e}\u{eae8}\u{edde}";
 
 /// Every interface string in the current language, so the first frames need no atlas rebuild.
 fn seed(app: &app::App) -> Vec<String> {
@@ -195,6 +196,15 @@ fn run(release: Option<String>) {
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     let volume_feedback = system::volume_keys::feedback_socket().ok();
     let mut player = sound::Player::default();
+    let mut speech = Speech::default();
+    // After an update selects this Launcher, boot may have run an older CLI
+    // that did not start the AI gateway.
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    std::thread::spawn(|| {
+        if let Err(error) = gizlet_launcher::ai::ensure_running(&apps::prefix()) {
+            eprintln!("Gizlet launcher: cannot start the AI gateway: {error}");
+        }
+    });
     let mut script = script::Script::from_env();
     let mut frame_log = frame_log::FrameLog::from_env();
     let mut frame: u64 = 0;
@@ -255,7 +265,16 @@ fn run(release: Option<String>) {
         for sfx in app.take_sounds() {
             player.play(sfx, app.sound_gain(), app.time);
         }
-        player.tick(app.time);
+        if let Some(clip) = app.take_clip() {
+            if !speech.play(&mut player, clip, app.time) {
+                app.speaker_busy();
+            }
+        }
+        speech.tick();
+        // The interface sounds' player would close the device under the speech.
+        if !speech.playing() {
+            player.tick(app.time);
+        }
         if let Some(t) = timer.as_mut() {
             t.mark_update();
         }
@@ -340,4 +359,56 @@ fn run(release: Option<String>) {
 struct ReturnState {
     page: app::ReturnPage,
     scroll: ui::ReturnScroll,
+}
+
+/// The AI test's speech, played on raylib's audio device beside the
+/// interface sounds, whose player opens the device and closes it when idle.
+#[derive(Default)]
+struct Speech {
+    sound: Option<ffi::Sound>,
+}
+
+impl Speech {
+    /// Starts playing `clip`; false when the device cannot be opened.
+    fn play(&mut self, player: &mut sound::Player, clip: gizlet_launcher::ai::check::Clip, now: f64) -> bool {
+        self.stop();
+        // Opens the device through the interface sounds' player, silently.
+        player.play(sound::Sfx::Move, 0.0, now);
+        if !unsafe { ffi::IsAudioDeviceReady() } {
+            return false;
+        }
+        let mut samples = clip.samples;
+        let wave = ffi::Wave {
+            frameCount: (samples.len() / usize::from(clip.channels.max(1))) as u32,
+            sampleRate: clip.rate,
+            sampleSize: 16,
+            channels: u32::from(clip.channels),
+            data: samples.as_mut_ptr().cast(),
+        };
+        // raylib copies the samples into its own buffer.
+        let sound = unsafe { ffi::LoadSoundFromWave(wave) };
+        unsafe { ffi::PlaySound(sound) };
+        self.sound = Some(sound);
+        true
+    }
+
+    fn playing(&self) -> bool {
+        self.sound.is_some_and(|sound| unsafe { ffi::IsSoundPlaying(sound) })
+    }
+
+    /// Frees the speech once it has played.
+    fn tick(&mut self) {
+        if self.sound.is_some() && !self.playing() {
+            self.stop();
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(sound) = self.sound.take() {
+            unsafe {
+                ffi::StopSound(sound);
+                ffi::UnloadSound(sound);
+            }
+        }
+    }
 }

@@ -1274,6 +1274,19 @@ def install_launcher_updates(console, pack_release):
     console.expect(PROMPT)
 
 
+def check_ai_gateway(console):
+    """The AI gateway runs from boot and answers apps on loopback: off until turned on, then asking for the
+    handheld's Gizlet sign-in, and never for a page addressed to another host."""
+    ask = "curl -qsS --max-time 5 {host}http://127.0.0.1:8766/v1/models | grep -o '\"code\":\"[a-z_]*\"'"
+    expect_lines(console, "timeout 15 sh -c 'until systemctl is-active -q gizlet-ai.service; do sleep 1; done'; "
+                          "systemctl is-active gizlet-ai.service; " + ask.format(host=""),
+                 b"active", b'"code":"ai_disabled"')
+    expect_lines(console, "gizlet ai enable && " + ask.format(host="") + "; " + ask.format(host="-H 'Host: evil.example' "),
+                 b"apps may use AI: on", b'"code":"account_required"', b'"code":"forbidden_host"')
+    expect_lines(console, "gizlet ai disable && cat /data/device/settings/ai.json && echo", b"apps may use AI: off", b'{"enabled":false}')
+    print("the AI gateway runs from boot on 127.0.0.1:8766, follows the device's switch and refuses other hosts")
+
+
 def check_runtime_reload(console):
     """New apps use the active mount and a running process keeps its own runtime path."""
     manifest = {
@@ -1630,6 +1643,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         check_apps(console)
         check_store(console)
         check_services(console)
+        check_ai_gateway(console)
         check_runtime_reload(console)
         console.command("mkdir /data/device/bin")
         console.command("printf '%s\\n' '#!/bin/sh' 'echo hello-from-card' > /data/device/bin/hello && chmod 755 /data/device/bin/hello")

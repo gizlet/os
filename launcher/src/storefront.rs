@@ -465,6 +465,11 @@ impl Storefront {
         }
     }
 
+    /// The Store and its files, as the device's account lives beside them.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
     /// Starts signing the device in: asks for a code, then waits until it is
     /// approved, it expires or [`Storefront::cancel_sign_in`].
     pub fn sign_in(&mut self) {

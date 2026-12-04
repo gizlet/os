@@ -21,12 +21,20 @@ path = "src/cli_main.rs"
 gizlet-os = ["rayui/gizlet-os"]
 
 [dependencies]
+bytes = "1"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+futures-util = { version = "0.3", default-features = false }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-graceful", "http1"] }
 qrcodegen = "1.8"
 rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.2.1" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11.1", default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "signal"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

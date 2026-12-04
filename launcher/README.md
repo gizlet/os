@@ -10,7 +10,7 @@ Pages are laid out in logical units: the screen is 720 units tall and at least 9
 | Games, Apps | Each grid shows installed programs in its category. Press A to launch the selected program. |
 | Services | A grid of installed `.gzl` background services. Press A to see the selected service's status, running and start-at-boot controls. |
 | Store | Featured cards and lists from gizlet.io, updates, search (Y), lookup by GitHub repository or Short ID (X), and each gizlet's page |
-| Settings | Network, Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, printers, system information and updates, and profiles with optional parental controls |
+| Settings | Network, Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, printers, system information and updates, the Gizlet account and apps' AI, and profiles with optional parental controls |
 | Button test | A handheld drawn from primitives that lights up with every button, stick and trigger; hold Back to leave |
 
 Use the direction buttons to move through either grid and L/R to change pages. Press X to star or unstar the selected package. The Launcher remembers these choices across restarts, in the current profile. A starred service opens its controls from Home.
@@ -137,6 +137,9 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet start ID` | Asks the launcher on the screen to quit and run it, then come back |
 | `gizlet target` | Prints the target triple and tier packages must match |
 | `gizlet network site` | Prints the device's effective official Gizlet HTTPS origin |
+| `gizlet ai status` | Shows whether apps may use AI and the account they use |
+| `gizlet ai enable`, `gizlet ai disable` | Lets every app use AI through `http://127.0.0.1:8766/v1`, or not |
+| `gizlet ai serve` | Runs the AI gateway; `gizlet-ai.service` runs it at boot |
 | `gizlet store search [WORDS]` | Searches the Gizlet Store for listed apps this device runs |
 | `gizlet store info LINK` | Shows an app's page from a short link (`rocket`, `gizlet.io/rocket`) or a GitHub repository, listed or not |
 | `gizlet store install LINK` | Installs an app or a service from its short link or GitHub repository, listed or not |
@@ -162,9 +165,9 @@ See [Activating a new build](../runtime/README.md#activating-a-new-build) for ru
 
 The Store installs from [gizlet.io](https://gizlet.io) without an account, through its public API, with `curl` like system updates. Its lists and search show compatible apps and services. A short link ID (`rocket`, `gizlet.io/rocket`) or a GitHub repository also lets you install an unlisted app or service. A package downloads into `/data/device/store/downloads`, resumes after a dropped connection, must match the size and SHA-256 the API named, and installs like `gizlet install`. Updates are only ever installed when asked for. [Store](src/store.rs)
 
-**Settings → Store → Gizlet Account** signs the handheld in to gizlet.io. This is optional: browsing and installing never need an account. The page shows an address and a code. Open the address on a phone or computer signed in to gizlet.io, enter the code and approve it. Signed in, the handheld's downloads count toward the account's [Fame](https://gizlet.io/blog/earn-fame), and so do the downloads it made before. Every package download from the official site sends `X-Gizlet-Device` with a random ID kept in `/data/device/store/device-id`. After sign-in it also sends the session, kept in `/data/device/store/session` and readable only by root. curl reads it from that file, so it never appears on a command line. Like other device credentials, the ID and the session go only to the [current site](#gizlet-site). A request that carries them follows no redirect: when the site sends a download elsewhere, it continues there without them. The session lasts as long as gizlet.io keeps it, which extends it while it is used. When the Launcher starts and when the Store opens, the handheld asks the site whether the session is still good, and forgets it if not. **Sign Out** forgets the session at once and ends it on gizlet.io as soon as the site can be reached, at the latest the next time the Launcher starts or the Store opens online; the device ID stays. `gizlet store login` and `gizlet store logout` do the same from a shell. [Account](src/store/account.rs)
+Signing in to gizlet.io, which the Store's Fame uses, is under [Gizlet Account](#gizlet-account).
 
-**Settings → Store** also shows queued and active Store downloads. Select a task to cancel it before installation starts. On Gizlet OS an on-demand systemd service runs the queue. You can open an installed game during a download and see the remaining jobs and results when you return to the Launcher. The queue lives for the current boot. The package manager refuses to replace a game while it is running.
+**Settings → Store** shows queued and active Store downloads. Select a task to cancel it before installation starts. On Gizlet OS an on-demand systemd service runs the queue. You can open an installed game during a download and see the remaining jobs and results when you return to the Launcher. The queue lives for the current boot. The package manager refuses to replace a game while it is running.
 
 Each app or service installed from the Store is recorded in `/data/device/store/origins.json` with its repository and GitHub's id for it. Only that repository, with the same ID and kind, updates it, and a package is checked against both before anything installed is replaced: another repository declaring the same ID, or a new repository at a renamed one's path, never replaces it or reaches its saves. Installing a file with `gizlet install` or uninstalling forgets the record. Store installs, updates and removals take `/data/device/store/.lock`, so two commands at once take turns. Store art is cached as PNGs in `/data/device/store/cache`, the least recently used first out beyond 32 MiB. `GIZLET_MIRROR` overrides the site origin for all first-party requests during development and testing (see [Gizlet Site](#gizlet-site)).
 
@@ -175,6 +178,49 @@ Choose **Compact** or **Comfort** under **Settings → Display → Layout**. Com
 In both layouts, the Store's tabs are Featured, Games, Apps, Services and Updates. L and R switch between them. Featured is a gallery of large cards that Left and Right scroll through. The other tabs and search results are icon grids, four across in Comfort and five in Compact. Press A to open a gizlet's details, X for Direct Lookup or Y for keyword search. The layout applies immediately and is saved in the current profile.
 
 Search (Y) finds apps and services. Press X to open a gizlet's page, including unlisted ones. Choose **GitHub Repository** and enter `owner/repo` (for example, `gizlet/overeaten`), or choose **Short ID** and enter an ID such as `rocket`. The Store asks for confirmation before installing a service because it runs as root and may start at boot. While a gizlet downloads or installs, its card shows progress. On its page, press A on the stop button to cancel a queued or active download before installation starts. Without a network, the Store shows the last saved lists. [Store pages](src/ui/store.rs) · [Store state](src/storefront.rs)
+
+## Gizlet Account
+
+**Settings → Gizlet Account** signs the handheld in to gizlet.io. This is optional: browsing and installing never need an account. One account serves the whole handheld, every profile included: the Store's Fame, apps' [AI](#ai-for-apps) and, later, cloud sync use it. Kids mode has no Settings, so a child cannot change it. The page shows an address and a code. Open the address on a phone or computer signed in to gizlet.io, enter the code and approve it. Signed in, the handheld's downloads count toward the account's [Fame](https://gizlet.io/blog/earn-fame), and so do the downloads it made before. Every package download from the official site sends `X-Gizlet-Device` with a random ID kept in `/data/device/store/device-id`. After sign-in it also sends the session, kept in `/data/device/store/session` and readable only by root. curl reads it from that file, so it never appears on a command line. Like other device credentials, the ID and the session go only to the [current site](#gizlet-site). A request that carries them follows no redirect: when the site sends a download elsewhere, it continues there without them. The session does not expire with time: it lasts until the handheld signs out, the account page on gizlet.io signs it out, or the account is deleted. When the Launcher starts and when the Store opens, the handheld asks the site whether the session is still good, and forgets it if not. **Sign Out** forgets the session at once and ends it on gizlet.io as soon as the site can be reached, at the latest the next time the Launcher starts or the Store opens online; the device ID stays. `gizlet store login` and `gizlet store logout` do the same from a shell. [Account](src/store/account.rs)
+
+## AI for apps
+
+Apps on the handheld reach chat, speech, voices and transcription through one OpenAI-compatible API at `http://127.0.0.1:8766/v1`, with no key of their own: point an OpenAI SDK there and pass any non-empty key. The gateway forwards each request to the [official site](#gizlet-site) with the handheld's Gizlet session, and gizlet.io completes it with the OpenRouter account that Gizlet account connected at `<site>/account`. [AI gateway](src/ai/mod.rs)
+
+```js
+import OpenAI from "openai";
+const client = new OpenAI({ baseURL: "http://127.0.0.1:8766/v1", apiKey: "gizlet" });
+```
+
+| Endpoint | Gives |
+| --- | --- |
+| `GET /v1/models` | The models the account can use. Each has `types`: `chat`, `speech` and/or `transcription` |
+| `POST /v1/chat/completions` | A reply as JSON, or as SSE chunk by chunk with `stream: true` |
+| `GET /v1/audio/voices?model=author/slug` | The voices a speech model takes |
+| `POST /v1/audio/speech` | Audio in the requested format |
+| `POST /v1/audio/transcriptions` | Text from a multipart recording |
+
+Apps choose their own models and voices from these lists; the gateway passes names through. The model `gizlet/test` answers every endpoint with fixed content at no cost, even before OpenRouter is connected: use it while building an app. Request bodies take up to 1 MiB, a transcription's recording up to 26 MiB. When an app disconnects, the request to gizlet.io ends with it, also before the first token.
+
+**Settings → Gizlet Account → Allow Apps to Use AI** turns AI on for every app in every profile; it is off until turned on, and kept in `/data/device/settings/ai.json`. The page shows whether the account connected an AI provider and, if not, where to connect one. **Test Chat and Speech** asks the gateway for a streamed reply and speech from `gizlet/test`, which checks the gateway, the site or mirror and the session, and plays the speech on the speaker. `gizlet ai status`, `gizlet ai enable` and `gizlet ai disable` do the same from a shell.
+
+Errors come in OpenAI's format, `{"error": {"type", "code", "message"}}`, with a `message` in the current profile's language that apps can show as it is:
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 403 | `ai_disabled` | Allow Apps to Use AI is off |
+| 401 | `account_required` | The handheld is not signed in to Gizlet |
+| 401 | `account_expired` | gizlet.io no longer knows the session: it was signed out on the account page, or the account was deleted |
+| 403 | `openrouter_unlinked` | The account connected no AI provider; `message` says to open `<site>/account` and connect OpenRouter |
+| 402 | `insufficient_credits` | The OpenRouter account is out of credits |
+| 429 | `rate_limited` | OpenRouter's rate limit |
+| 503 | `offline` | gizlet.io cannot be reached |
+| 502 | `upstream_error` | gizlet.io failed otherwise |
+| 413 | `request_too_large` | The body passed its limit |
+| 403 | `forbidden_origin` | A browser sent it for a web page |
+| 400–499 | as gizlet.io said | The request itself was wrong, such as an unknown model: passed on as it came |
+
+The gateway listens on `127.0.0.1` only and answers only requests whose `Host` is `127.0.0.1:8766`, so other devices cannot use it, and refuses any request a browser sends for a web page (one with `Origin`, or `Sec-Fetch-Site` other than `none`), so pages cannot spend the credits either. Web apps on the handheld cannot call it. Every program on the handheld can, and spends from the account's OpenRouter credits. It is `gizlet ai serve`, run as the transient unit `gizlet-ai.service`, which `gizlet service boot` and the Launcher start with `systemd-run` when it is not running, so it updates with the Launcher release. It reads the switch and the session on every request: signing in or turning AI on takes effect at once.
 
 ## Gizlet Site
 

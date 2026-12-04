@@ -1,5 +1,6 @@
 //! App management and settings shared by the launcher and its command line.
 
+pub mod ai;
 pub mod apps;
 pub mod cli;
 pub mod network;

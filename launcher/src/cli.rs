@@ -32,8 +32,14 @@ usage: gizlet <command>
   store updates          list updates for what the Store installed
   store upgrade [ID...]  install those updates, all of them without IDs
   store login            sign this device in to gizlet.io: its downloads,
-                         earlier ones too, count toward the account's Fame
+                         earlier ones too, count toward the account's Fame,
+                         and apps' AI uses its account
   store logout           sign this device out
+
+  ai status              show whether apps may use AI and the account
+  ai enable|disable      let apps use AI through http://127.0.0.1:8766/v1,
+                         for every profile, or not
+  ai serve               run the AI gateway here (gizlet-ai.service does)
 
   service list           list installed services: ID, version, state,
                          whether it starts at boot, and name
@@ -127,6 +133,7 @@ pub fn main(args: &[String]) -> i32 {
             Ok(())
         }
         ("service" | "services", rest) => service(&library, rest),
+        ("ai", rest) => ai(&library, rest),
         ("store", rest) => store_command(&library, rest),
         ("profile" | "profiles", rest) => profile(&library, rest),
         ("print", rest) => crate::print::cli::main(rest),
@@ -144,6 +151,30 @@ pub fn main(args: &[String]) -> i32 {
             eprintln!("gizlet: {e}");
             1
         }
+    }
+}
+
+/// `gizlet ai ...`: the AI gateway apps reach at http://127.0.0.1:8766/v1.
+fn ai(library: &Library, args: &[String]) -> Result<(), String> {
+    use crate::ai::{gateway, AiSettings, BASE_URL};
+    let prefix = library.prefix();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["status"] => {
+            let on = if AiSettings::load(prefix).enabled { "on" } else { "off" };
+            let account = Store::new(library).account().map_or_else(|| "not signed in".to_string(), |a| format!("signed in as {}", a.label()));
+            println!("apps may use AI: {on}\ngizlet.io: {account}\ngateway: {BASE_URL}");
+            Ok(())
+        }
+        ["enable" | "disable"] => {
+            let enabled = args[0] == "enable";
+            AiSettings { enabled }.save(prefix).map_err(|e| format!("{}: {e}", AiSettings::path(prefix).display()))?;
+            println!("apps may use AI: {}", if enabled { "on" } else { "off" });
+            Ok(())
+        }
+        // The ExecStart of gizlet-ai.service.
+        ["serve"] => gateway::serve(gateway::Config::new(prefix.to_path_buf())),
+        _ => Err(format!("usage: gizlet ai status|enable|disable|serve\n{USAGE}")),
     }
 }
 
@@ -411,6 +442,12 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             // Print jobs left from before the restart go on.
             if let Err(error) = crate::print::spool::Spool::new(library.prefix()).resume() {
                 eprintln!("gizlet: cannot resume printing: {error}");
+            }
+            // The AI gateway runs whatever services are installed.
+            if cfg!(feature = "gizlet-os") {
+                if let Err(error) = crate::ai::ensure_running(library.prefix()) {
+                    eprintln!("gizlet: cannot start the AI gateway: {error}");
+                }
             }
             let started = library.boot_services()?;
             if !started.is_empty() {

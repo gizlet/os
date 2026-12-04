@@ -187,6 +187,17 @@ impl Store {
         account.expires_at.is_none_or(|t| t > unix_now()).then_some(account)
     }
 
+    /// The session's token while the device is signed in: what the AI
+    /// gateway ([`crate::ai`]) sends the official site as its bearer token.
+    pub fn session_token(&self) -> Option<String> {
+        self.account()?;
+        let text = fs::read_to_string(self.session_path()).ok()?;
+        let (name, value) = text.trim().split_once(':')?;
+        let token = value.trim().strip_prefix("Bearer ")?.trim();
+        (name.trim().eq_ignore_ascii_case("authorization") && !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()))
+            .then(|| token.to_string())
+    }
+
     /// curl's argument that sends the session: the file it reads the header from.
     fn session_header(&self) -> String {
         format!("@{}", self.session_path().display())
@@ -376,6 +387,25 @@ impl Store {
         c.arg("-H").arg(format!("@{}", header_file.display()));
         let found: Option<Found> = serde_json::from_slice(&request(&url, c, None, JSON_LIMIT)?).map_err(other)?;
         Ok(found.map(|f| Account { origin: origin.into(), name: f.user.name, email: f.user.email, expires_at: f.session.expires_at.as_deref().and_then(unix_time) }))
+    }
+
+    /// Whether the signed-in account has connected an AI provider (OpenRouter)
+    /// on the site, which the AI gateway's requests are billed to. A session
+    /// the site no longer knows is an `Api` error with status 401.
+    pub fn ai_provider_connected(&self) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct Connection {
+            #[serde(default)]
+            connected_at: Option<String>,
+        }
+        if self.account().is_none() {
+            return Err(Error::Api { status: 401, code: "unauthorized".into(), message: "not signed in".into() });
+        }
+        let url = format!("{}/api/v1/me/openrouter", self.official());
+        let mut c = Self::official_curl(&url);
+        c.arg("-H").arg(self.session_header());
+        let connection: Connection = serde_json::from_slice(&request(&url, c, None, JSON_LIMIT)?).map_err(other)?;
+        Ok(connection.connected_at.is_some())
     }
 
     /// Keeps a session aside to end it on the site (`session.*.ending`).
