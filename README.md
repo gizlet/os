@@ -18,7 +18,7 @@ Cards made before local profiles require a full image write. Back up any files y
 - **Store.** Browse, search, install and update apps and services from [gizlet.io](https://gizlet.io) without an account. Press X to look one up by GitHub repository (`owner/repo`) or Short ID. Sign in under Settings → Store to have your downloads count toward your Fame on gizlet.io.
 - **Local AI gateway.** Install [Gizlet AI](services/ai/README.md) to give apps access to OpenAI chat and speech through a loopback API.
 - **Kids mode.** In Settings → Profiles, choose a profile, turn on parental controls and select its apps. The profile gets a dedicated Launcher with its allowed apps. Switching from it to any other profile requires the parent PIN. [Kids mode](launcher/README.md#kids-mode)
-- **Handheld power controls.** See battery charge and estimated time remaining, set separate idle sleep timers for battery and charging, and suspend from the Power menu.
+- **Handheld power controls.** See battery charge and estimated time remaining, set separate idle sleep timers for battery and charging, and suspend from the Power menu. Apps can keep the handheld awake while they play, or turn the screen off without sleeping, through [gizlet-power's socket](launcher/README.md#apps).
 - **Local profiles.** Everyone who plays on the handheld can have a profile with their own Launcher settings, favorites, saves, service state and home folder, while installed apps and services are shared. Switch profiles from Settings; the handheld restarts into the new one.
 - **Network printing.** Find IPP Everywhere and AirPrint printers on the network from **Settings → Printers**, or add one by its `ipp://` address. Set each profile's default printer and paper, print a test page, follow and cancel jobs, and see when a printer is offline, out of paper or jammed. Apps print PDFs with `gizlet print`.
 - **System storage.** The data partition holds installed apps, profiles and settings. Settings → Storage shows its capacity and usage. Boards define any additional storage mounts they need.
@@ -127,7 +127,7 @@ Install Bazel 9.3.3 on an Apple silicon Mac. No other build tools are needed. li
 ```sh
 bazel build --config=r36 //targets/sd_image/gameconsole/r36:gizlet-os-r36
 bazel test --config=r36 --test_output=errors //targets/sd_image/gameconsole/r36:image_test //targets/sd_image/gameconsole/r36:rootfs_test //targets/sd_image/gameconsole/r36:boot_test //targets/sd_image/gameconsole/r36:print_test
-bazel test //devops/bazel/rockchip:runner_test //services/power:idle_test
+bazel test //devops/bazel/rockchip:runner_test //services/power:idle_test //services/power:lease_test
 ```
 
 The build produces one card image, `bazel-bin/targets/sd_image/gameconsole/r36/gizlet-os-r36.img`. The release workflow compresses this same image for distribution. The board guide covers [local images and display validation](boards/gameconsole/r36/README.md#local-images-and-display-validation).

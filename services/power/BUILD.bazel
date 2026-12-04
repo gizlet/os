@@ -15,6 +15,7 @@ debian_cc_binary(
     name = "power",
     srcs = [
         "idle.h",
+        "lease.h",
         "power.c",
     ],
     copts = [
@@ -32,5 +33,14 @@ cc_test(
     srcs = [
         "idle.h",
         "idle_test.c",
+    ],
+)
+
+# What apps ask through the socket (lease.h), on the computer running Bazel.
+cc_test(
+    name = "lease_test",
+    srcs = [
+        "lease.h",
+        "lease_test.c",
     ],
 )

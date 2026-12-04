@@ -1,0 +1,93 @@
+/*
+ * What apps ask of gizlet-power through its socket, kept apart so it can be
+ * tested without a device.
+ *
+ * Each connection holds one lease, set by the lines it sends:
+ *
+ *   awake       No dimming and no idle sleep, with the screen on. The power
+ *               key still sleeps the device. For video and read-along audio.
+ *   screen off  No sleep, with the backlight off and the inputs left to the
+ *               app. The power key does not sleep the device; the app gets a
+ *               "power" line instead. For listening with the screen locked.
+ *   screen on   The backlight on again, still without sleep, and the power
+ *               key still the app's, as when a locked screen lights up.
+ *   release     Back to the idle timer, as when the connection closes.
+ *   sleep       Sleep now, as the launcher's Sleep does.
+ *
+ * gizlet-power sends "power" while a lease takes the power key, and
+ * "battery-low" when the battery is nearly empty, after which it drops every
+ * lease so the device sleeps as usual.
+ */
+#ifndef GIZLET_POWER_LEASE_H
+#define GIZLET_POWER_LEASE_H
+
+#include <string.h>
+
+/* In order of how much they hold the device: combining takes the most. */
+enum lease { LEASE_NONE, LEASE_AWAKE, LEASE_LIT, LEASE_DARK };
+
+enum request { REQUEST_UNKNOWN, REQUEST_AWAKE, REQUEST_SCREEN_OFF, REQUEST_SCREEN_ON, REQUEST_RELEASE, REQUEST_SLEEP };
+
+/* Battery percentage at or below which the leases end. */
+#define LEASE_BATTERY_LOW 3
+
+/* Reads one line, without its line ending and surrounding blanks. */
+static inline enum request lease_parse(const char *line) {
+    while (*line == ' ' || *line == '\t') line++;
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ' || line[n - 1] == '\t')) n--;
+    static const struct {
+        const char *word;
+        enum request request;
+    } words[] = {
+        {"awake", REQUEST_AWAKE},     {"screen off", REQUEST_SCREEN_OFF}, {"screen on", REQUEST_SCREEN_ON},
+        {"release", REQUEST_RELEASE}, {"sleep", REQUEST_SLEEP},
+    };
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
+        if (strlen(words[i].word) == n && strncmp(line, words[i].word, n) == 0) return words[i].request;
+    }
+    return REQUEST_UNKNOWN;
+}
+
+/* The lease after REQUEST; sleep and unknown lines leave it as it was. */
+static inline enum lease lease_apply(enum lease current, enum request request) {
+    switch (request) {
+    case REQUEST_AWAKE:
+        return LEASE_AWAKE;
+    case REQUEST_SCREEN_OFF:
+        return LEASE_DARK;
+    case REQUEST_SCREEN_ON:
+        return LEASE_LIT;
+    case REQUEST_RELEASE:
+        return LEASE_NONE;
+    default:
+        return current;
+    }
+}
+
+static inline enum lease lease_combine(enum lease a, enum lease b) {
+    return a > b ? a : b;
+}
+
+/* Whether the idle timer stops. */
+static inline int lease_keeps_awake(enum lease l) {
+    return l != LEASE_NONE;
+}
+
+/* Whether the backlight is off. */
+static inline int lease_blanks(enum lease l) {
+    return l == LEASE_DARK;
+}
+
+/* Whether the power key goes to the app instead of sleeping the device. */
+static inline int lease_takes_power_key(enum lease l) {
+    return l == LEASE_LIT || l == LEASE_DARK;
+}
+
+/* Whether the leases end for a nearly empty battery: on battery, with a known
+ * charge at or below the threshold. */
+static inline int lease_battery_low(int external, int percent) {
+    return !external && percent >= 0 && percent <= LEASE_BATTERY_LOW;
+}
+
+#endif

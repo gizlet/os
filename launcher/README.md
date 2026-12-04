@@ -106,6 +106,18 @@ The installer accepts stored or deflated entries with canonical relative names. 
 
 An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR` (its folder in the current profile), `GIZLET_LANG` (`zh-CN` or `en`, from the profile's language) and `GIZLET_SWAP_AB` (`1` or `0`). A dynamically linked entry runs through Gizlet runtime 1's `gizlet-run`, so it gets the runtime's glibc, raylib and Mesa; scripts and static executables run as they are.
 
+An app that plays for a long time without input can hold the device through gizlet-power's socket, `/run/gizlet/power.sock`. It connects and sends one request per line; the request holds until the next one or until the connection closes, so an app that exits or crashes gives the device back to its idle timer. Any user may connect.
+
+| Request | Holds |
+| --- | --- |
+| `awake` | No dimming and no idle sleep, with the screen on; the power key still sleeps the device. For video or read-along audio. |
+| `screen off` | No sleep, with the backlight off. Inputs still reach the app, and the power key does not sleep the device: gizlet-power sends the line `power` instead. For listening with the screen locked. |
+| `screen on` | The backlight on again, still without sleep and still sending `power`, as when a locked screen lights up. Send `awake` to give the power key back. |
+| `release` | Nothing: the idle timer runs again from now. |
+| `sleep` | Nothing held; the device sleeps now, as the Power menu's Sleep does. |
+
+When the battery falls to 3 % on battery power, gizlet-power sends `battery-low` and ends every lease, so the device sleeps as usual. Unknown lines are ignored. [lease.h](../services/power/lease.h)
+
 The launcher hands the screen to an app by writing its ID to `/run/gizlet-launch` and quitting. [start.sh](start.sh), the boot entry, then runs the app and starts the launcher again when it exits. On a computer the app opens beside the launcher.
 
 Press B to go back one level in Launcher Settings. From the category list, B returns to the page that opened Settings. Press Home (the R36S's Fn key) to close a foreground program, including a service's separate settings program, and return to its caller. The Launcher restores the page, selection, and scroll position from before the handoff. When an app opens another with `gizlet run`, Fn ends the inner run first.
