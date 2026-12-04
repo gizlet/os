@@ -13,10 +13,9 @@
 //! the session from that file, so it never appears in a command line.
 //!
 //! The id and the session are device credentials: like every first-party
-//! client's, they go only to the official site (`gizlet network site`), never
-//! to a Store-only mirror or `GIZLET_STORE_API`, and a request that carries
-//! them follows no redirect. A download the site sends elsewhere goes on
-//! there without them.
+//! client's, they go only to the current Gizlet site (`gizlet network site`),
+//! and a request that carries them follows no redirect. A download the site
+//! sends elsewhere goes on there without them.
 
 use super::{curl, exchange, other, request, unexplained, Error, Store, JSON_LIMIT};
 use crate::sites;
@@ -562,9 +561,9 @@ mod tests {
     }
 
     #[test]
-    fn credentials_go_only_to_the_official_site_and_follow_no_redirect() {
+    fn credentials_go_only_to_the_current_site_and_follow_no_redirect() {
         let dir = crate::apps::tests::temp("store-identify");
-        let store = Store::with_api(&Library::new(dir.clone()), "https://mirror.example/api");
+        let store = Store::new(&Library::new(dir.clone()));
         let args = |url: &str| {
             let mut c = Command::new("curl");
             let carried = store.identify(&mut c, url, "https://gizlet.io");
@@ -574,7 +573,6 @@ mod tests {
         let id = store.device_id().unwrap();
         let named = vec!["--max-redirs".to_string(), "0".into(), "-H".into(), format!("x-gizlet-device: {id}")];
         assert_eq!(args("https://gizlet.io/assets/a.gzl"), named);
-        assert!(args("https://mirror.example/assets/a.gzl").is_empty());
 
         store.keep_session("abc.def").unwrap();
         let account = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), expires_at: None };

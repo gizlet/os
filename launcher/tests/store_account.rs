@@ -32,11 +32,9 @@ struct Seen {
 }
 
 const PACKAGE: &[u8] = b"not really a package";
-/// The site forgot the first session (it expired, say): it gives out a second one.
-static FORGOTTEN: AtomicBool = AtomicBool::new(false);
 
 /// Answers as gizlet.io would; approves the sign-in on the second time it is asked.
-fn answer(seen: &[Seen], request: &Seen, port: u16) -> (u16, Vec<u8>) {
+fn answer(seen: &[Seen], request: &Seen, port: u16, forgotten: &AtomicBool) -> (u16, Vec<u8>) {
     let json = |status: u16, value: serde_json::Value| (status, value.to_string().into_bytes());
     let sha: String = Sha256::digest(PACKAGE).iter().map(|b| format!("{b:02x}")).collect();
     let path = request.path.split('?').next().unwrap();
@@ -49,12 +47,12 @@ fn answer(seen: &[Seen], request: &Seen, port: u16) -> (u16, Vec<u8>) {
             if seen.iter().filter(|s| s.path == "/api/v1/auth/device/token").count() < 2 {
                 json(400, serde_json::json!({ "error": "authorization_pending", "error_description": "waiting" }))
             } else {
-                let session = if FORGOTTEN.load(Ordering::SeqCst) { "session-2" } else { "session-1" };
+                let session = if forgotten.load(Ordering::SeqCst) { "session-2" } else { "session-1" };
                 json(200, serde_json::json!({ "access_token": session, "token_type": "Bearer", "expires_in": 86400 }))
             }
         }
         ("GET", "/api/v1/auth/get-session") => match request.headers.get("authorization").map(String::as_str) {
-            Some("Bearer session-1") if !FORGOTTEN.load(Ordering::SeqCst) => {
+            Some("Bearer session-1") if !forgotten.load(Ordering::SeqCst) => {
                 json(200, serde_json::json!({ "session": { "expiresAt": "2099-01-02T03:04:05.000Z" }, "user": { "name": "Mae", "email": "mae@example.com" } }))
             }
             Some("Bearer session-2") => json(200, serde_json::json!({ "session": { "expiresAt": "2099-01-02T03:04:05.000Z" }, "user": { "name": "Mae", "email": "mae@example.com" } })),
@@ -83,15 +81,15 @@ fn answer(seen: &[Seen], request: &Seen, port: u16) -> (u16, Vec<u8>) {
     }
 }
 
-fn serve(listener: TcpListener, seen: Arc<Mutex<Vec<Seen>>>) {
+fn serve(listener: TcpListener, seen: Arc<Mutex<Vec<Seen>>>, forgotten: Arc<AtomicBool>) {
     let port = listener.local_addr().unwrap().port();
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let _ = handle(stream, &seen, port);
+        let _ = handle(stream, &seen, port, &forgotten);
     }
 }
 
-fn handle(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, port: u16) -> std::io::Result<()> {
+fn handle(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, port: u16, forgotten: &AtomicBool) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -116,7 +114,7 @@ fn handle(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, port: u16) -> std::io:
     let (status, reply) = {
         let mut seen = seen.lock().unwrap();
         seen.push(request.clone());
-        answer(&seen, &request, port)
+        answer(&seen, &request, port, forgotten)
     };
     if status == 302 {
         let location = String::from_utf8(reply).unwrap();
@@ -158,7 +156,7 @@ exec {} "$@"
 fn cli(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap_or_default());
     let mut command = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
-    command.args(args).env("GIZLET_PREFIX", root).env("PATH", path).env_remove("GIZLET_STORE_API");
+    command.args(args).env("GIZLET_PREFIX", root).env("PATH", path).env_remove("GIZLET_MIRROR");
     command.envs(env.iter().copied()).output().unwrap()
 }
 
@@ -171,13 +169,14 @@ fn signing_in_names_the_device_and_its_downloads() {
     let port = listener.local_addr().unwrap().port();
     fake_curl(&dir.0.join("bin"), port);
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let forgotten = Arc::new(AtomicBool::new(false));
     let log = seen.clone();
-    std::thread::spawn(move || serve(listener, log));
+    let server_forgotten = forgotten.clone();
+    std::thread::spawn(move || serve(listener, log, server_forgotten));
     let requests = |path: &str| seen.lock().unwrap().iter().filter(|s| s.path.starts_with(path)).cloned().collect::<Vec<_>>();
     let store = dir.0.join("device/store");
 
-    // Signing in asks the official site, never a Store-only API.
-    let login = cli(&dir.0, &["store", "login"], &[("GIZLET_STORE_API", "https://mirror.test/api")]);
+    let login = cli(&dir.0, &["store", "login"], &[]);
     let out = String::from_utf8_lossy(&login.stdout);
     assert!(login.status.success(), "{login:?}");
     assert!(out.contains("open https://gizlet.io/device and enter the code ABCD2345"), "{out}");
@@ -245,11 +244,54 @@ fn signing_in_names_the_device_and_its_downloads() {
     // Signed in again; then the site forgets the session: the device finds out and signs in afresh.
     let login = cli(&dir.0, &["store", "login"], &[]);
     assert!(String::from_utf8_lossy(&login.stdout).contains("signed in as Mae"), "{login:?}");
-    FORGOTTEN.store(true, Ordering::SeqCst);
+    forgotten.store(true, Ordering::SeqCst);
     let again = cli(&dir.0, &["store", "login"], &[]);
     let out = String::from_utf8_lossy(&again.stdout);
     assert!(out.contains("enter the code ABCD2345") && out.contains("signed in as Mae"), "{again:?}");
     assert_eq!(requests("/api/v1/auth/device/code").len(), 3);
     assert_eq!(fs::read_to_string(&session).unwrap(), "authorization: Bearer session-2\n");
     assert!(fs::read_dir(&store).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".pending")));
+}
+
+#[test]
+fn gizlet_mirror_allows_local_http_for_account_and_downloads() {
+    let dir = TestDir(std::env::temp_dir().join(format!("gizlet-store-mirror-http-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&dir.0);
+    fs::create_dir_all(&dir.0).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let forgotten = Arc::new(AtomicBool::new(false));
+    let log = seen.clone();
+    std::thread::spawn(move || serve(listener, log, forgotten));
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let run_cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gizlet-cli"))
+            .args(args)
+            .env("GIZLET_PREFIX", &dir.0)
+            .env("GIZLET_MIRROR", &origin)
+            .output()
+            .unwrap()
+    };
+
+    let login = run_cli(&["store", "login"]);
+    assert!(login.status.success(), "{login:?}");
+    let out = String::from_utf8_lossy(&login.stdout);
+    assert!(out.contains("signed in as Mae <mae@example.com>"), "{out}");
+
+    let install = run_cli(&["store", "install", "github.com/fixture/b"]);
+    assert!(!install.status.success(), "{install:?}");
+    let error = String::from_utf8_lossy(&install.stderr);
+    assert!(!error.contains("cannot reach") && !error.contains("download failed"), "{error}");
+
+    let id = fs::read_to_string(dir.0.join("device/store/device-id")).unwrap();
+    let requests = seen.lock().unwrap();
+    let download = requests.iter().find(|s| s.path.starts_with("/assets/github.com/fixture/b/")).unwrap();
+    assert_eq!(download.headers.get("x-gizlet-device"), Some(&id));
+    assert_eq!(download.headers.get("authorization").map(String::as_str), Some("Bearer session-1"));
+    drop(requests);
+
+    let logout = run_cli(&["store", "logout"]);
+    assert!(logout.status.success(), "{logout:?}");
 }

@@ -211,8 +211,6 @@ pub enum ItemId {
     InstallUpdate,
     CancelUpdate,
     RestartUpdate,
-    StoreMirror,
-    StoreMirrorReset,
     StoreCancel(String),
     /// Signs the device in to gizlet.io, so its downloads count toward the account's Fame.
     StoreSignIn,
@@ -871,7 +869,7 @@ impl App {
             release,
             system: System::start(prefix.clone()),
             updates: None,
-            site_preferences: sites::Preferences::load(&prefix, &site_mirrors),
+            site_preferences: sites::Preferences::load(&prefix),
             site_mirrors,
             source_network: None,
             source: None,
@@ -1302,7 +1300,8 @@ impl App {
                 Category::System => self.updates.is_some(),
                 _ => false,
             };
-        if (cfg!(feature = "gizlet-os") || shown || automatic)
+        if sites::env_override().is_none()
+            && (cfg!(feature = "gizlet-os") || shown || automatic)
             && online && !self.source.as_ref().is_some_and(|source| source.holds_on(network))
         {
             self.lookup_source(network, sites::Refresh::Cached);
@@ -1310,13 +1309,12 @@ impl App {
     }
 
     fn apply_source(&mut self, source: Option<sites::Selection>) {
-        let old_host = self.site_host().to_owned();
-        let old_store = self.site_preferences.store_mirror.clone();
+        let old_target = self.site_target();
         self.site_mirrors = source.as_ref().map(|source| source.mirrors().clone())
             .unwrap_or_else(|| sites::MirrorTable::cached(&self.prefix));
-        self.site_preferences = sites::Preferences::load(&self.prefix, &self.site_mirrors);
+        self.site_preferences = sites::Preferences::load(&self.prefix);
         self.source = source;
-        if old_host != self.site_host() || old_store != self.site_preferences.store_mirror {
+        if old_target != self.site_target() {
             self.refresh_store_site();
         }
         self.revision += 1;
@@ -2786,14 +2784,6 @@ impl App {
             _ => false,
         };
         match &item.id {
-            ItemId::StoreMirror if !self.store.busy() => {
-                let current = self.site_preferences.store_mirror.as_deref().unwrap_or_default();
-                let mut keyboard = Keyboard::text(self.t(T::StoreMirror).into(), keyboard::Purpose::StoreMirror, current);
-                keyboard.max_len = 253;
-                self.keyboard = Some(keyboard);
-            }
-            ItemId::StoreMirrorReset if !self.store.busy() => self.set_store_mirror(""),
-            ItemId::StoreMirror | ItemId::StoreMirrorReset => self.toast(self.t(T::StoreMirrorBusy)),
             ItemId::StoreCancel(id) => {
                 let result = self.store.cancel(id);
                 self.store_job_result(result);
@@ -2860,8 +2850,8 @@ impl App {
             ItemId::SiteMirror => self.choose_site_mirror(),
             ItemId::CheckUpdate => {
                 if !self.waiting_for_site() {
-                    let host = self.site_host().to_owned();
-                    if let Some(updates) = &mut self.updates { updates.check(host); }
+                    let target = self.site_target();
+                    if let Some(updates) = &mut self.updates { updates.check(target); }
                 }
             }
             ItemId::InstallUpdate => {
@@ -3106,10 +3096,6 @@ impl App {
                 self.toast(self.t(T::PrintAddressInvalid));
                 return;
             }
-            if purpose == keyboard::Purpose::StoreMirror && gizlet_launcher::store::mirror_domain(&text).is_none() {
-                self.toast(self.t(T::StoreMirrorInvalid));
-                return;
-            }
             // A lookup by GitHub repository needs its owner too; the prompt says how.
             if let keyboard::Purpose::StoreLink(mode) = &purpose {
                 let link = text.trim();
@@ -3160,7 +3146,6 @@ impl App {
                     self.store.resolve(link);
                     self.toast(self.t(T::StoreOpening));
                 }
-                keyboard::Purpose::StoreMirror => self.set_store_mirror(&text),
                 keyboard::Purpose::PrinterAddress => {
                     let uri = text.trim().to_string();
                     let label = T::PrintAdding.fmt(self.lang(), &[&uri]);
@@ -3195,33 +3180,26 @@ impl App {
     }
 
     /// The rows of a settings category, from the current state.
-    fn set_store_mirror(&mut self, domain: &str) {
-        let Some(domain) = sites::mirror_domain(domain) else {
-            self.toast(self.t(T::StoreMirrorInvalid));
-            return;
-        };
-        if !domain.is_empty() && self.site_mirrors.is_official(&domain) {
-            self.change_site(|preferences| {
-                preferences.mirror = Some(domain);
-                preferences.store_mirror = None;
-            });
-        } else {
-            self.change_site(|preferences| preferences.store_mirror = (!domain.is_empty()).then_some(domain));
-        }
+    fn site_target(&self) -> String {
+        sites::env_override().unwrap_or_else(|| {
+            self.site_preferences.host(&self.site_mirrors, self.source.as_ref()).to_owned()
+        })
     }
 
-    fn site_host(&self) -> &str {
-        self.site_preferences.host(&self.site_mirrors, self.source.as_ref())
+    fn site_host(&self) -> String {
+        sites::env_override()
+            .map(|origin| origin.strip_prefix("https://").map(str::to_owned).unwrap_or(origin))
+            .unwrap_or_else(|| self.site_preferences.host(&self.site_mirrors, self.source.as_ref()).to_owned())
     }
 
     fn waiting_for_site(&self) -> bool {
-        self.site_preferences.mirror.is_none() && self.source_work.is_some()
+        sites::env_override().is_none() && self.site_preferences.mirror.is_none() && self.source_work.is_some()
     }
 
     fn sync_update_site(&mut self) {
-        let host = self.site_host();
+        let target = self.site_target();
         if self.updates.as_ref().is_some_and(|updates| {
-            !updates.installing() && updates.source.as_deref().is_some_and(|source| source != host)
+            !updates.installing() && updates.source.as_deref().is_some_and(|source| source != target)
         }) {
             let focused = self.focused_item();
             self.updates.as_mut().unwrap().reset_check();
@@ -3258,8 +3236,7 @@ impl App {
     }
 
     fn change_site(&mut self, change: impl FnOnce(&mut sites::Preferences)) {
-        let old_host = self.site_host().to_owned();
-        let old_store = self.site_preferences.store_mirror.clone();
+        let old_target = self.site_target();
         let mut preferences = self.site_preferences.clone();
         change(&mut preferences);
         if let Err(error) = preferences.save(&self.prefix) {
@@ -3267,7 +3244,7 @@ impl App {
             return;
         }
         self.site_preferences = preferences;
-        if old_host != self.site_host() || old_store != self.site_preferences.store_mirror {
+        if old_target != self.site_target() {
             self.refresh_store_site();
         }
         self.sync_update_site();
@@ -3747,12 +3724,7 @@ impl App {
         items.push(Item::info(self.t(T::SiteEffectiveRegion), effective));
         let mirror = self.site_preferences.mirror.as_deref().unwrap_or_else(|| self.t(T::SiteMirrorAutomatic));
         items.push(Item::new(ItemId::SiteMirror, self.t(T::SiteMirror), ItemValue::Choice(mirror.into())));
-        items.push(Item::new(ItemId::None, self.t(T::SiteEffective), ItemValue::WideInfo(self.site_host().into())));
-        let custom = self.site_preferences.store_mirror.as_deref().unwrap_or_else(|| self.t(T::StoreMirrorDefault));
-        items.push(Item::new(ItemId::StoreMirror, self.t(T::StoreMirror), ItemValue::WideInfo(custom.into())));
-        if self.site_preferences.store_mirror.is_some() {
-            items.push(Item::new(ItemId::StoreMirrorReset, self.t(T::StoreMirrorReset), ItemValue::Button));
-        }
+        items.push(Item::new(ItemId::None, self.t(T::SiteEffective), ItemValue::WideInfo(self.site_host())));
     }
 
     fn wifi_items(&self, w: &crate::system::WifiState, items: &mut Vec<Item>) {
@@ -4262,15 +4234,18 @@ mod tests {
     #[test]
     fn network_site_can_change_without_interrupting_the_ota_download() {
         let prefix = test_prefix("settings-sources");
+        let path = prefix.join("device/settings/mirrors.txt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "cn: gizlet.cc, jp: jp.gizlet.io").unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         downloading_update(&mut app, ota::Progress::Runtime(10));
-        app.set_store_mirror("custom.example");
+        app.change_site(|preferences| preferences.mirror = Some("jp.gizlet.io".into()));
 
         assert!(app.settings_items(Category::System).contains(&Item::info(app.t(T::OtaMirror), "gizlet.cc")));
         assert!(app.settings_items(Category::Network).contains(&Item::new(
-            ItemId::StoreMirror, app.t(T::StoreMirror), ItemValue::WideInfo("custom.example".into()),
+            ItemId::None, app.t(T::SiteEffective), ItemValue::WideInfo("jp.gizlet.io".into()),
         )));
-        assert_eq!(app.site_host(), sites::DEFAULT_HOST);
+        assert_eq!(app.site_host(), "jp.gizlet.io");
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -4367,7 +4342,10 @@ mod tests {
     #[test]
     fn changing_sites_reloads_a_store_detail_beneath_settings() {
         let prefix = test_prefix("suspended-store-site");
-        sites::Preferences { store_mirror: Some("localhost.invalid".into()), ..Default::default() }
+        let path = prefix.join("device/settings/mirrors.txt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "cn: localhost.invalid").unwrap();
+        sites::Preferences { mirror: Some("localhost.invalid".into()), ..Default::default() }
             .save(&prefix).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         app.push(Page::Store);

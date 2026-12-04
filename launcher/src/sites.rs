@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 
 pub(crate) const CANONICAL: &str = "https://gizlet.io";
 pub const DEFAULT_HOST: &str = "gizlet.io";
+pub const MIRROR_ENV: &str = "GIZLET_MIRROR";
 const TXT_HOST: &str = "sites.gizlet.io";
 const IPIP: &str = "https://myip.ipip.net/json";
 const MYIP: &str = "https://api.myip.la/en?json";
@@ -79,13 +80,12 @@ impl Selection {
     }
 }
 
-/// Device-wide region and site choices, with an optional public Store override.
+/// Device-wide region and official site choices.
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
     pub region: Option<String>,
     pub mirror: Option<String>,
-    pub store_mirror: Option<String>,
 }
 
 impl Preferences {
@@ -93,10 +93,9 @@ impl Preferences {
         prefix.join("device/settings/site.json")
     }
 
-    pub fn load(prefix: &Path, mirrors: &MirrorTable) -> Self {
+    pub fn load(prefix: &Path) -> Self {
         match fs::read(Self::path(prefix)) {
             Ok(bytes) => Self::parse(&bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::migrate(prefix, mirrors),
             Err(_) => Self::default(),
         }
     }
@@ -107,40 +106,7 @@ impl Preferences {
             .filter(|code| regions().any(|(known, _, _)| known.eq_ignore_ascii_case(code)))
             .map(str::to_ascii_lowercase);
         saved.mirror = saved.mirror.as_deref().and_then(saved_domain);
-        saved.store_mirror = saved.store_mirror.as_deref().and_then(saved_domain);
         saved
-    }
-
-    fn migrate(prefix: &Path, mirrors: &MirrorTable) -> Self {
-        let ota = read_domain(&prefix.join("device/settings/ota-mirror"));
-        let store = read_domain(&prefix.join("device/store/mirror"));
-        if ota.is_none() && store.is_none() {
-            return Self::default();
-        }
-        let pending = !mirrors.discovered && ota.iter().chain(&store).any(|host| host != DEFAULT_HOST);
-        let mirror = ota.filter(|host| mirrors.is_official(host))
-            .or_else(|| store.clone().filter(|host| mirrors.is_official(host)));
-        let store_mirror = store.filter(|host| !mirrors.is_official(host));
-        let preferences = Self { mirror, store_mirror, ..Self::default() };
-        if pending {
-            return preferences;
-        }
-        let path = Self::path(prefix);
-        let result = (|| {
-            let _guard = lock_file(&path.with_extension("lock"))?;
-            match fs::read(&path) {
-                Ok(bytes) => Ok(Self::parse(&bytes)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    crate::write_atomic(&path, &serde_json::to_vec(&preferences)?)?;
-                    Ok(preferences.clone())
-                }
-                Err(error) => Err(error),
-            }
-        })();
-        result.unwrap_or_else(|error| {
-            eprintln!("Gizlet site preferences migration: {error}");
-            preferences
-        })
     }
 
     pub fn save(&self, prefix: &Path) -> io::Result<()> {
@@ -170,12 +136,81 @@ pub fn regions() -> impl Iterator<Item = (&'static str, &'static str, &'static s
     })
 }
 
-fn read_domain(path: &Path) -> Option<String> {
-    saved_domain(&fs::read_to_string(path).ok()?)
-}
-
 fn saved_domain(domain: &str) -> Option<String> {
     mirror_domain(domain).filter(|host| !host.is_empty())
+}
+
+/// Parses an `http://` or `https://` site origin without path, query, fragment or userinfo.
+pub fn parse_mirror_origin(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let (scheme, rest) = if let Some(rest) = trimmed.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")).map(|_| &trimmed[8..]) {
+        ("https", rest)
+    } else if let Some(rest) = trimmed.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &trimmed[7..]) {
+        ("http", rest)
+    } else {
+        return None;
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.bytes().any(|b| b <= 0x20 || b >= 0x7f || b"/?#@".contains(&b)) {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        let parsed: std::net::Ipv6Addr = addr.parse().ok()?;
+        let port = match tail {
+            "" => None,
+            t => Some(parse_port(t.strip_prefix(':')?)?),
+        };
+        (format!("[{parsed}]"), port)
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(parse_port(p)?)),
+            None => (authority, None),
+        };
+        let host = host.to_ascii_lowercase();
+        if host.is_empty() || host.len() > 253 {
+            return None;
+        }
+        if host.parse::<std::net::Ipv4Addr>().is_err()
+            && !host.split('.').all(|label| {
+                !label.is_empty() && label.len() <= 63
+                    && !label.starts_with('-') && !label.ends_with('-')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+        (host, port)
+    };
+    Some(match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+fn parse_port(text: &str) -> Option<u16> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = text.parse().ok()?;
+    (port != 0).then_some(port)
+}
+
+/// The site override from `GIZLET_MIRROR`, when set to a valid `http://` or `https://` origin.
+pub fn env_override() -> Option<String> {
+    std::env::var(MIRROR_ENV).ok().and_then(|value| parse_mirror_origin(&value))
+}
+
+/// The scheme, host and port of a URL: `https://gizlet.io` of `https://gizlet.io/api`.
+pub(crate) fn origin_of(url: &str) -> &str {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |i| start + i);
+    &url[..end]
+}
+
+/// Whether `url` may use plain HTTP: only when `GIZLET_MIRROR` itself is an `http://` origin and matches `url`.
+pub(crate) fn allow_plain_http(url: &str) -> bool {
+    env_override().is_some_and(|origin| origin.starts_with("http://") && origin_of(url) == origin)
 }
 
 fn lock_file(path: &Path) -> io::Result<fs::File> {
@@ -185,20 +220,19 @@ fn lock_file(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-/// A Gizlet HTTPS origin usable by authenticated first-party clients.
+/// A Gizlet site origin usable by first-party clients.
 pub struct OfficialSite {
-    host: String,
+    origin: String,
     mirrors: MirrorTable,
-    pub(crate) preferences: Preferences,
 }
 
 impl OfficialSite {
     pub fn host(&self) -> &str {
-        &self.host
+        self.origin.strip_prefix("https://").unwrap_or(&self.origin)
     }
 
     pub fn origin(&self) -> String {
-        format!("https://{}", self.host)
+        self.origin.clone()
     }
 
     pub(crate) fn asset_path<'a>(&self, url: &'a str) -> Option<&'a str> {
@@ -211,14 +245,17 @@ impl OfficialSite {
 }
 
 pub fn current(prefix: &Path) -> OfficialSite {
+    if let Some(origin) = env_override() {
+        return OfficialSite { origin, mirrors: MirrorTable::cached(prefix) };
+    }
     let links = network::links();
     let selection = (!links.is_empty() || !network::SUPPORTED)
         .then(|| selection_on(prefix, network::key(&links), Refresh::Cached));
     let mirrors = selection.as_ref().map(|source| source.mirrors().clone())
         .unwrap_or_else(|| MirrorTable::cached(prefix));
-    let preferences = Preferences::load(prefix, &mirrors);
-    let host = preferences.host(&mirrors, selection.as_ref()).into();
-    OfficialSite { host, mirrors, preferences }
+    let preferences = Preferences::load(prefix);
+    let host = preferences.host(&mirrors, selection.as_ref());
+    OfficialSite { origin: format!("https://{host}"), mirrors }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -432,7 +469,6 @@ struct Answer {
 
 #[derive(Clone, Default)]
 pub struct MirrorTable {
-    discovered: bool,
     text: String,
     domains: BTreeMap<String, String>,
 }
@@ -450,7 +486,7 @@ impl MirrorTable {
                 return None;
             }
         }
-        Some(Self { discovered: true, text, domains })
+        Some(Self { text, domains })
     }
 
     fn host(&self, region: Option<&str>) -> &str {
@@ -501,9 +537,6 @@ impl MirrorTable {
             return (cached, true);
         }
         let Some(table) = discover() else { return (cached, false) };
-        if cached.discovered {
-            Preferences::load(prefix, &cached);
-        }
         if let Err(error) = crate::write_atomic(&path, table.text.as_bytes()) {
             eprintln!("Gizlet mirror cache: {error}");
         }
@@ -593,57 +626,59 @@ mod tests {
     }
 
     #[test]
-    fn migrates_official_pins_and_keeps_custom_store_hosts_out_of_site_selection() {
-        let prefix = crate::apps::tests::temp("legacy-sites");
+    fn preferences_ignore_legacy_files_and_unknown_fields() {
+        let prefix = crate::apps::tests::temp("site-prefs");
         let table = mirrors("cn: gizlet.cc, jp: jp.gizlet.io");
-        let ota = prefix.join("device/settings/ota-mirror");
-        let store = prefix.join("device/store/mirror");
-        crate::write_atomic(&ota, b"gizlet.cc").unwrap();
-        crate::write_atomic(&store, b"jp.gizlet.io").unwrap();
-        let saved = Preferences::load(&prefix, &table);
-        assert_eq!(saved.host(&table, None), "gizlet.cc");
-        assert_eq!(saved.store_mirror, None);
-        assert_eq!(Preferences::load(&prefix, &mirrors("jp: jp.gizlet.io")).host(&table, None), "gizlet.cc");
-        fs::remove_file(Preferences::path(&prefix)).unwrap();
-        fs::remove_file(&ota).unwrap();
-        assert_eq!(Preferences::load(&prefix, &table).host(&table, None), "jp.gizlet.io");
-        let retired_table = mirrors("cn: gizlet.cc");
-        let saved = Preferences::load(&prefix, &retired_table);
-        assert_eq!(saved.host(&retired_table, None), DEFAULT_HOST);
-        assert_eq!(saved.store_mirror, None);
-        fs::remove_file(Preferences::path(&prefix)).unwrap();
-        crate::write_atomic(&ota, b"retired.example").unwrap();
-        crate::write_atomic(&store, b"Custom.Example").unwrap();
-        let mut saved = Preferences::load(&prefix, &table);
-        assert_eq!(saved.host(&table, None), DEFAULT_HOST);
-        assert_eq!(saved.store_mirror.as_deref(), Some("custom.example"));
-        saved.region = Some("cn".into());
-        saved.save(&prefix).unwrap();
-        let mut loaded = Preferences::load(&prefix, &table);
-        assert_eq!(loaded.host(&table, None), "gizlet.cc");
-        loaded.mirror = Some("jp.gizlet.io".into());
+        crate::write_atomic(&prefix.join("device/settings/ota-mirror"), b"gizlet.cc").unwrap();
+        crate::write_atomic(&prefix.join("device/store/mirror"), b"custom.example").unwrap();
+        let loaded = Preferences::load(&prefix);
+        assert_eq!(loaded.region, None);
+        assert_eq!(loaded.mirror, None);
+        assert_eq!(loaded.host(&table, None), DEFAULT_HOST);
+
+        // Legacy `store_mirror` in site.json is ignored without failing to load.
+        crate::write_atomic(
+            &Preferences::path(&prefix),
+            br#"{"region":"CN","mirror":"jp.gizlet.io","store_mirror":"custom.example"}"#,
+        ).unwrap();
+        let mut loaded = Preferences::load(&prefix);
+        assert_eq!(loaded.region.as_deref(), Some("cn"));
+        assert_eq!(loaded.mirror.as_deref(), Some("jp.gizlet.io"));
         assert_eq!(loaded.host(&table, None), "jp.gizlet.io");
         assert_eq!(loaded.host(&mirrors("cn: gizlet.cc"), None), DEFAULT_HOST);
         loaded.mirror = Some("custom.example".into());
         assert_eq!(loaded.host(&table, None), DEFAULT_HOST);
-        Preferences::default().save(&prefix).unwrap();
-        assert_eq!(Preferences::load(&prefix, &table).store_mirror, None);
+        loaded.mirror = None;
+        assert_eq!(loaded.host(&table, None), "gizlet.cc");
         let _ = fs::remove_dir_all(prefix);
     }
 
     #[test]
-    fn classified_legacy_store_pin_survives_replacement_of_the_cached_table() {
-        let prefix = crate::apps::tests::temp("legacy-site-refresh");
-        crate::write_atomic(&prefix.join("device/store/mirror"), b"mirror.test").unwrap();
-        assert_eq!(Preferences::load(&prefix, &MirrorTable::default()).store_mirror.as_deref(), Some("mirror.test"));
-        assert!(!Preferences::path(&prefix).exists());
-        crate::write_atomic(&MirrorTable::path(&prefix), b"cn: mirror.test").unwrap();
-        let (new, _) = MirrorTable::refresh(&prefix, true, || Some(mirrors("")));
-        let saved = Preferences::load(&prefix, &new);
-        assert_eq!(saved.mirror.as_deref(), Some("mirror.test"));
-        assert_eq!(saved.host(&new, None), DEFAULT_HOST);
-        assert_eq!(saved.store_mirror, None);
-        let _ = fs::remove_dir_all(prefix);
+    fn parses_gizlet_mirror_origins() {
+        assert_eq!(parse_mirror_origin("https://Staging.Gizlet.IO/").as_deref(), Some("https://staging.gizlet.io"));
+        assert_eq!(parse_mirror_origin("HTTP://LOCALHOST:8787").as_deref(), Some("http://localhost:8787"));
+        assert_eq!(parse_mirror_origin("  http://127.0.0.1:8765/  ").as_deref(), Some("http://127.0.0.1:8765"));
+        assert_eq!(parse_mirror_origin("http://[::1]:8787/").as_deref(), Some("http://[::1]:8787"));
+        assert_eq!(parse_mirror_origin("https://[::1]").as_deref(), Some("https://[::1]"));
+        for bad in [
+            "",
+            "   ",
+            "gizlet.cc",
+            "ftp://gizlet.cc",
+            "https://gizlet.cc/api",
+            "https://gizlet.cc//",
+            "https://gizlet.cc?x=1",
+            "https://gizlet.cc#x",
+            "https://user@gizlet.cc",
+            "https://gizlet.cc:0",
+            "https://gizlet.cc:70000",
+            "https://gizlet.cc:",
+            "https://-bad.example",
+            "https://a..b",
+            "http://[::1:8787",
+        ] {
+            assert_eq!(parse_mirror_origin(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

@@ -61,10 +61,16 @@ mod systemd {
     impl Remote {
         pub fn new(library: &apps::Library) -> Self {
             let prefix = library.prefix().to_owned();
-            let unit = if prefix == Path::new("/data") {
+            let mirror = crate::sites::env_override();
+            let unit = if prefix == Path::new("/data") && mirror.is_none() {
                 "gizlet-store-jobs".into()
             } else {
-                format!("gizlet-store-jobs-{}", sha256_hex(prefix.as_os_str().as_encoded_bytes()))
+                let mut key = prefix.as_os_str().as_encoded_bytes().to_vec();
+                if let Some(origin) = mirror {
+                    key.push(0);
+                    key.extend_from_slice(origin.as_bytes());
+                }
+                format!("gizlet-store-jobs-{}", sha256_hex(&key))
             };
             let socket = PathBuf::from(format!("/run/{unit}.sock"));
             Self { prefix, unit, socket }
@@ -92,9 +98,9 @@ mod systemd {
                 let mut prefix = std::ffi::OsString::from("--setenv=GIZLET_PREFIX=");
                 prefix.push(&self.prefix);
                 start.arg(prefix);
-                if let Some(api) = std::env::var_os("GIZLET_STORE_API") {
-                    let mut assignment = std::ffi::OsString::from("--setenv=GIZLET_STORE_API=");
-                    assignment.push(api);
+                if let Some(mirror) = std::env::var_os(crate::sites::MIRROR_ENV) {
+                    let mut assignment = std::ffi::OsString::from("--setenv=GIZLET_MIRROR=");
+                    assignment.push(mirror);
                     start.arg(assignment);
                 }
                 let output = start.args(["/usr/bin/gizlet", "store", "worker"]).output()

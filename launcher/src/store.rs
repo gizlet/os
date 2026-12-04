@@ -21,7 +21,6 @@ pub use account::{is_device_id, Account, DeviceCode, CLIENT_ID};
 
 use crate::apps::{self, App, Kind, Library};
 use crate::sites;
-pub use crate::sites::mirror_domain;
 use crate::write_atomic;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,7 +33,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
 use std::time::{Duration, SystemTime};
 
-const API: &str = "https://gizlet.io/api";
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
 const IMAGE_LIMIT: u64 = 4 * 1024 * 1024;
 const PACKAGE_LIMIT: u64 = 1024 * 1024 * 1024;
@@ -498,38 +496,21 @@ pub struct Store {
 }
 
 impl Store {
-    /// The Store for `library`; `GIZLET_STORE_API` points it at another API.
+    /// The Store for `library`; uses the device's current site (`sites::current`).
     pub fn new(library: &Library) -> Store {
         Store { api: None, prefix: library.prefix().into(), dir: library.device_dir().join("store"), control: None }
     }
 
+    #[doc(hidden)]
     pub fn with_api(library: &Library, api: &str) -> Store {
         Store { api: Some(api.trim_end_matches('/').into()), ..Self::new(library) }
     }
 
-    fn custom_api(&self, preferences: &sites::Preferences) -> Option<Cow<'_, str>> {
-        if let Some(api) = self.api.as_deref() {
-            return Some(Cow::Borrowed(api));
-        }
-        preferences.store_mirror.as_ref().map(|domain| format!("https://{domain}/api"))
-            .or_else(|| std::env::var("GIZLET_STORE_API").ok().filter(|api| !api.is_empty())
-                .map(|api| api.trim_end_matches('/').into()))
-            .map(Cow::Owned)
-    }
-
     fn api(&self) -> Cow<'_, str> {
-        self.api_source().0
-    }
-
-    fn api_source(&self) -> (Cow<'_, str>, bool) {
         if let Some(api) = self.api.as_deref() {
-            return (Cow::Borrowed(api), true);
+            return Cow::Borrowed(api);
         }
-        let site = sites::current(&self.prefix);
-        match self.custom_api(&site.preferences) {
-            Some(api) => (api, true),
-            None => (Cow::Owned(format!("{}/api", site.origin())), false),
-        }
+        Cow::Owned(format!("{}/api", sites::current(&self.prefix).origin()))
     }
 
     fn asset_url<'a>(&self, url: &'a str) -> Cow<'a, str> {
@@ -537,10 +518,8 @@ impl Store {
             return Cow::Borrowed(url);
         }
         let site = sites::current(&self.prefix);
-        if self.custom_api(&site.preferences).is_none() {
-            if let Some(path) = site.asset_path(url) {
-                return Cow::Owned(format!("{}{path}", site.origin()));
-            }
+        if let Some(path) = site.asset_path(url) {
+            return Cow::Owned(format!("{}{path}", site.origin()));
         }
         Cow::Borrowed(url)
     }
@@ -555,16 +534,7 @@ impl Store {
     }
 
     fn featured_path(&self) -> PathBuf {
-        let mirrors = sites::MirrorTable::cached(&self.prefix);
-        let preferences = sites::Preferences::load(&self.prefix, &mirrors);
-        self.featured_path_for(self.custom_api(&preferences).as_deref())
-    }
-
-    fn featured_path_for(&self, custom_api: Option<&str>) -> PathBuf {
-        match custom_api {
-            None | Some(API) => self.dir.join("featured.json"),
-            Some(api) => self.dir.join(format!("featured-{}.json", sha256_hex(api.as_bytes()))),
-        }
+        self.dir.join("featured.json")
     }
 
     fn query(target: &str) -> String {
@@ -574,8 +544,8 @@ impl Store {
     /// The home lists, saved for when the device is offline: of every target
     /// this device runs (the API matches targets exactly), its own first.
     pub fn featured(&self) -> Result<Featured, Error> {
-        let (api, custom) = self.api_source();
-        let cache = self.featured_path_for(custom.then_some(api.as_ref()));
+        let api = self.api();
+        let cache = self.featured_path();
         let mut featured = Featured::default();
         for (i, target) in apps::device_targets().iter().enumerate() {
             let got = get(&format!("{api}/v1/featured?{}", Store::query(target)), JSON_LIMIT)
@@ -1101,10 +1071,10 @@ fn offline(code: i32) -> bool {
     matches!(code, 5 | 6 | 7 | 28 | 35 | 52 | 55 | 56)
 }
 
-/// HTTPS only, unless the API was pointed at a plain HTTP test server.
+/// HTTPS only, unless `GIZLET_MIRROR` itself points at a plain HTTP origin.
 fn curl(url: &str) -> Command {
     let mut curl = Command::new("curl");
-    let proto = if url.starts_with("http://") && std::env::var_os("GIZLET_STORE_API").is_some() { "=http,https" } else { "=https" };
+    let proto = if sites::allow_plain_http(url) { "=http,https" } else { "=https" };
     curl.args(["-q", "-sS", "-L", "--max-redirs", "3", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "10", "-A", "gizlet-launcher"]);
     curl
 }
@@ -1234,18 +1204,11 @@ mod tests {
     }
 
     #[test]
-    fn mirror_is_persisted_and_can_be_reset_without_reusing_cached_lists() {
-        let dir = crate::apps::tests::temp("store-mirror");
+    fn featured_cache_uses_one_file_and_rewrites_official_assets() {
+        let dir = crate::apps::tests::temp("store-site");
         let library = Library::new(dir.clone());
-        let official = Store::with_api(&library, API);
-        let mirror = Store::new(&library);
-        let mut preferences = sites::Preferences { store_mirror: Some("mirror.example".into()), ..sites::Preferences::default() };
-        preferences.save(&dir).unwrap();
-        assert_eq!(mirror.custom_api(&preferences).as_deref(), Some("https://mirror.example/api"));
-        assert_ne!(mirror.featured_path(), official.featured_path());
-        preferences.store_mirror = None;
-        preferences.save(&dir).unwrap();
-        assert_eq!(mirror.featured_path(), official.featured_path());
+        let store = Store::new(&library);
+        assert_eq!(store.featured_path(), dir.join("device/store/featured.json"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1266,7 +1229,7 @@ mod tests {
     fn can_cancel_while_another_store_process_holds_the_lock() {
         let dir = crate::apps::tests::temp("store-lock-cancel");
         let library = Library::new(dir.clone());
-        let store = Store::with_api(&library, API);
+        let store = Store::with_api(&library, "https://gizlet.io/api");
         let held = store.lock(&library).unwrap();
         let control = DownloadControl::default();
         let waiting = store.with_control(control.clone());
@@ -1361,7 +1324,7 @@ mod tests {
         let store = Store::with_api(&library, "http://127.0.0.1:9");
         let origin = Origin { repo: "github.com/a/b".into(), category: None, repository_id: Some(42), version: "1.0.0".into(), tag: "v1.0.0".into(), sha256: "0".repeat(64) };
         store.set_origin("dev.a.b", Some(origin.clone())).unwrap();
-        assert_eq!(Store::with_api(&library, API).origin("dev.a.b"), Some(origin));
+        assert_eq!(Store::with_api(&library, "https://gizlet.io/api").origin("dev.a.b"), Some(origin));
         store.set_origin("dev.a.b", None).unwrap();
         assert!(store.origins().is_empty());
         let _ = fs::remove_dir_all(&prefix);
