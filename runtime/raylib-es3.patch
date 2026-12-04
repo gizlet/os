@@ -3,36 +3,167 @@ renderable type on DRM.
 
 Close DRM descriptors when a child execs so the next program can take the display.
 
+Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
+
 --- a/src/platforms/rcore_drm.c
 +++ b/src/platforms/rcore_drm.c
-@@ -1149,3 +1149,3 @@
+@@ -712,6 +712,27 @@
+     // Buffers are released after the flip completes (via page_flip_handler), ensuring they're no longer in use
+     // Prevents the GPU from writing to a buffer being scanned out
+     if (boToRelease) gbm_surface_release_buffer(platform.gbmSurface, boToRelease);
++}
++
++static int drmStatsEnabled = -1;
++static int drmSwapCnt = 0;
++static int drmErrCnt[5] = { 0 };
++
++static void LogDrmStats(bool force)
++{
++    if (drmStatsEnabled < 0)
++    {
++        const char *env = getenv("GIZLET_DRM_STATS");
++        drmStatsEnabled = (env != NULL) && (env[0] == '1');
++    }
++    if (!drmStatsEnabled) return;
++    if ((force && drmSwapCnt > 0) || (drmSwapCnt >= 120))
++    {
++        TRACELOG(LOG_INFO, "DISPLAY: DRM: Stats swaps=%d skip_pending=%d lock_fail=%d fb_fail=%d ebusy=%d flip_fail=%d",
++            drmSwapCnt, drmErrCnt[0], drmErrCnt[1], drmErrCnt[2], drmErrCnt[3], drmErrCnt[4]);
++        for (int i = 0; i < 5; i++) drmErrCnt[i] = 0;
++        drmSwapCnt = 0;
++    }
+ }
+ 
+ // Swap implementation with proper caching
+@@ -719,9 +740,7 @@
+ {
+     if (!crtcSet || !platform.gbmSurface) return;
+ 
+-    static int loopCnt = 0;
+-    static int errCnt[5] = { 0 };
+-    loopCnt++;
++    drmSwapCnt++;
+ 
+     // Call this only, if pendingFlip is not set
+     eglSwapBuffers(platform.device, platform.surface);
+@@ -740,7 +759,8 @@
+     // Skip if previous flip pending
+     if (pendingFlip)
+     {
+-        errCnt[0]++; // Skip frame: flip pending
++        drmErrCnt[0]++; // Skip frame: flip pending
++        LogDrmStats(false);
+         return;
+     }
+ 
+@@ -748,7 +768,8 @@
+     struct gbm_bo *nextBO = gbm_surface_lock_front_buffer(platform.gbmSurface);
+     if (!nextBO) // Failed to lock front buffer
+     {
+-        errCnt[1]++;
++        drmErrCnt[1]++;
++        LogDrmStats(false);
+         return;
+     }
+ 
+@@ -757,7 +778,8 @@
+     if (!fbId)
+     {
+         gbm_surface_release_buffer(platform.gbmSurface, nextBO);
+-        errCnt[2]++;
++        drmErrCnt[2]++;
++        LogDrmStats(false);
+         return;
+     }
+ 
+@@ -769,26 +791,18 @@
+     // Simply call modeset_draw_dev() then so the next frame is rendered... returns immediately
+     if (drmModePageFlip(platform.fd, platform.crtc->crtc_id, fbId, DRM_MODE_PAGE_FLIP_EVENT, platform.prevBO))
+     {
+-        if (errno == EBUSY) errCnt[3]++; // Display busy - skip flip
+-        else errCnt[4]++; // Page flip failed
++        if (errno == EBUSY) drmErrCnt[3]++; // Display busy - skip flip
++        else drmErrCnt[4]++; // Page flip failed
+ 
+         gbm_surface_release_buffer(platform.gbmSurface, nextBO);
++        LogDrmStats(false);
+         return;
+     }
+ 
+     // Success: update state
+     pendingFlip = true;
+     platform.prevBO = nextBO;
+-
+-/*
+-    // Some benchmarking code
+-    if (loopCnt >= 600)
+-    {
+-        TRACELOG(LOG_INFO, "DRM: Error counters: %d, %d, %d, %d, %d, %d", errCnt[0], errCnt[1], errCnt[2], errCnt[3], errCnt[4], loopCnt);
+-        for (int i = 0; i < 5; i++) errCnt[i] = 0;
+-        loopCnt = 0;
+-    }
+-*/
++    LogDrmStats(false);
+ }
+ 
+ #else // !SUPPORT_DRM_CACHE
+@@ -1147,11 +1161,11 @@
+     FLAG_SET(CORE.Window.flags, FLAG_FULLSCREEN_MODE);
+ 
  #if defined(DEFAULT_GRAPHIC_DEVICE_DRM)
 -    platform.fd = open(DEFAULT_GRAPHIC_DEVICE_DRM, O_RDWR);
 +    platform.fd = open(DEFAULT_GRAPHIC_DEVICE_DRM, O_RDWR | O_CLOEXEC);
      if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: Default graphic device DRM opened successfully");
-@@ -1153,3 +1153,3 @@
+ #else
      TRACELOG(LOG_WARNING, "DISPLAY: No graphic card set, trying platform-gpu-card");
 -    platform.fd = open("/dev/dri/by-path/platform-gpu-card", O_RDWR); // VideoCore VI (Raspberry Pi 4)
 +    platform.fd = open("/dev/dri/by-path/platform-gpu-card", O_RDWR | O_CLOEXEC); // VideoCore VI (Raspberry Pi 4)
      if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: platform-gpu-card opened successfully");
-@@ -1161,3 +1161,3 @@
+ 
+     drmModeRes *res = NULL;
+@@ -1159,7 +1173,7 @@
+     {
+         if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open platform-gpu-card, trying card1");
 -        platform.fd = open("/dev/dri/card1", O_RDWR); // Other Embedded
 +        platform.fd = open("/dev/dri/card1", O_RDWR | O_CLOEXEC); // Other Embedded
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card1 opened successfully");
-@@ -1169,3 +1169,3 @@
+     }
+ 
+@@ -1167,7 +1181,7 @@
+     {
+         if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open graphic card1, trying card0");
 -        platform.fd = open("/dev/dri/card0", O_RDWR); // VideoCore IV (Raspberry Pi 1-3)
 +        platform.fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC); // VideoCore IV (Raspberry Pi 1-3)
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card0 opened successfully");
-@@ -1177,3 +1177,3 @@
+     }
+ 
+@@ -1175,7 +1189,7 @@
+     {
+         if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open graphic card0, trying card2");
 -        platform.fd = open("/dev/dri/card2", O_RDWR);
 +        platform.fd = open("/dev/dri/card2", O_RDWR | O_CLOEXEC);
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card2 opened successfully");
-@@ -1405,4 +1405,4 @@
+     }
+ #endif
+@@ -1403,7 +1417,7 @@
+     };
+ 
      const EGLint contextAttribs[] = {
 -        EGL_CONTEXT_CLIENT_VERSION, 2,
 +        EGL_CONTEXT_CLIENT_VERSION, (rlGetVersion() == RL_OPENGL_ES_30)? 3 : 2,
          EGL_NONE
      };
+ 
+@@ -1640,6 +1654,9 @@
+ // Close platform
+ void ClosePlatform(void)
+ {
++#if defined(SUPPORT_DRM_CACHE)
++    LogDrmStats(true);
++#endif
+     if (platform.prevFB)
+     {
+         drmModeRmFB(platform.fd, platform.prevFB);

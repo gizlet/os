@@ -106,7 +106,7 @@ fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, prog
     let base = base_color(p, g);
     let status = app.store.job_for(&g.repo).filter(|_| progress).map(|(_, status)| status);
     let mask = if size == GRID_TILE {
-        ui.store_tiles.get(size as usize, p.theme.colors.shadow.a)
+        ui.tiles.get(size as usize, p.theme.colors.shadow.a)
     } else {
         None
     };
@@ -560,7 +560,7 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
         let Some(g) = row.card(slot) else {
             // "Update all": a button the size of a tile.
             if tile_visible {
-                if let Some(mask) = ui.store_tiles.get(size as usize, pal.shadow.a) {
+                if let Some(mask) = ui.tiles.get(size as usize, pal.shadow.a) {
                     mask.background(p, &shape, pal.primary);
                 } else {
                     shape.background(p, pal.primary);

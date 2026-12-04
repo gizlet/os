@@ -297,7 +297,7 @@ pub struct Ui {
     grid_scroll: (usize, f32),
     /// Store art, and where the Store's pages are scrolled to.
     art: ArtCache,
-    store_tiles: tile::TileMasks,
+    tiles: tile::TileMasks,
     /// The Store tab shown, and since when.
     store_tab: (usize, f64),
     /// How far the Store's home is scrolled down: where it is going, and where it is.

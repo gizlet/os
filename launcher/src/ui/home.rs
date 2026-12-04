@@ -61,6 +61,32 @@ pub fn focus_ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, radius: f32, pop:
     p.outline(x, y, w, h, r, thick, c);
 }
 
+fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, hole: Color) {
+    let pal = p.colors();
+    if p.fonts.has_phosphor() {
+        let (glyph, color) = match button {
+            HomeButton::Games => ('\u{e26e}', pal.primary),
+            HomeButton::Apps => ('\u{e464}', pal.primary),
+            HomeButton::Services => ('\u{e610}', pal.on_surface_variant),
+            HomeButton::Store => ('\u{e416}', pal.warning),
+            HomeButton::ButtonTest => ('\u{ea5e}', pal.success),
+            HomeButton::Settings => ('\u{e272}', pal.on_surface_variant),
+            HomeButton::Power => ('\u{e3da}', pal.on_surface_variant),
+        };
+        p.phosphor(glyph, cx, cy, size * 1.15, Weight::Bold, color);
+    } else {
+        match button {
+            HomeButton::Games => icons::gamepad(p, cx, cy, size, pal.primary, hole),
+            HomeButton::Apps => icons::grid(p, cx, cy, size * 0.9, pal.primary),
+            HomeButton::Services => icons::chip(p, cx, cy, size * 0.9, pal.on_surface_variant, hole),
+            HomeButton::Store => icons::bag(p, cx, cy, size, pal.warning, hole),
+            HomeButton::ButtonTest => icons::gamepad(p, cx, cy, size * 1.05, pal.success, hole),
+            HomeButton::Settings => icons::gear(p, cx, cy, size, pal.on_surface_variant, hole),
+            HomeButton::Power => icons::power(p, cx, cy, size * 0.95, pal.on_surface_variant),
+        }
+    }
+}
+
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     chrome::brand(p, app);
@@ -83,22 +109,19 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let row_w = n * BUTTON_D + (n - 1.0) * gap;
     let Metrics { tiles_y, tile, buttons_cy: cy } = metrics(p, app);
     let pop = ui.button_pop.update((1, app.home_button), dt);
+    let dock_mask = ui.tiles.get(BUTTON_D as usize, pal.shadow.a);
     for (i, b) in HomeButton::ALL.iter().enumerate() {
         let cx = p.w / 2.0 - row_w / 2.0 + BUTTON_D / 2.0 + i as f32 * (BUTTON_D + gap);
         let focused = !on_tiles && app.home_button == i;
         let shape = Tile { x: cx - BUTTON_D / 2.0, y: cy - BUTTON_D / 2.0, size: BUTTON_D };
-        shape.background(p, pal.surface);
-        shape.border(p);
-        let (hole, s) = (pal.surface, 38.0);
-        match b {
-            HomeButton::Games => icons::gamepad(p, cx, cy, s, pal.primary, hole),
-            HomeButton::Apps => icons::grid(p, cx, cy, s * 0.9, pal.primary),
-            HomeButton::Services => icons::chip(p, cx, cy, s * 0.9, pal.on_surface_variant, hole),
-            HomeButton::Store => icons::bag(p, cx, cy, s, pal.warning, hole),
-            HomeButton::ButtonTest => icons::gamepad(p, cx, cy, s * 1.05, pal.success, hole),
-            HomeButton::Settings => icons::gear(p, cx, cy, s, pal.on_surface_variant, hole),
-            HomeButton::Power => icons::power(p, cx, cy, s * 0.95, pal.on_surface_variant),
+        if let Some(mask) = dock_mask {
+            mask.background(p, &shape, pal.surface);
+            mask.border(p, &shape);
+        } else {
+            shape.background(p, pal.surface);
+            shape.border(p);
         }
+        dock_icon(p, *b, cx, cy, 38.0, pal.surface);
         if focused {
             shape.focus(p, pop);
             // Between the favorites and the buttons, where a focused favorite's name shows, as in Comfort.
@@ -155,38 +178,25 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
     let gap = 10.0;
     let cell = (p.w - dock_margin * 2.0 - gap * (HomeButton::ALL.len() - 1) as f32) / HomeButton::ALL.len() as f32;
     let pop = ui.button_pop.update((1, app.home_button), dt);
+    let (side, fill, size) = (60.0, pal.surface, 30.0);
+    let dock_mask = ui.tiles.get(side as usize, pal.shadow.a);
     for (index, button) in HomeButton::ALL.iter().enumerate() {
         let center = dock_margin + index as f32 * (cell + gap) + cell / 2.0;
         let focused = !on_tiles && app.home_button == index;
         let cy = bottom - 54.0;
         // In the app icons' shape, with their focus ring around the focused one.
-        let (side, fill, size) = (60.0, pal.surface, 30.0);
         let shape = Tile { x: center - side / 2.0, y: cy - side / 2.0, size: side };
-        shape.shade(p, fill);
-        shape.border(p);
+        if let Some(mask) = dock_mask {
+            mask.shade(p, &shape, fill);
+            mask.border(p, &shape);
+        } else {
+            shape.shade(p, fill);
+            shape.border(p);
+        }
         if focused {
             shape.focus(p, pop);
         }
-        if p.fonts.has_phosphor() {
-            let (glyph, color) = match button {
-                HomeButton::Games => ('\u{e26e}', pal.primary),
-                HomeButton::Apps => ('\u{e464}', pal.primary),
-                HomeButton::Services => ('\u{e610}', pal.on_surface_variant),
-                HomeButton::Store => ('\u{e416}', pal.warning),
-                HomeButton::ButtonTest => ('\u{ea5e}', pal.success),
-                HomeButton::Settings => ('\u{e272}', pal.on_surface_variant),
-                HomeButton::Power => ('\u{e3da}', pal.on_surface_variant),
-            };
-            p.phosphor(glyph, center, cy, size * 1.15, Weight::Bold, color);
-        } else { match button {
-            HomeButton::Games => icons::gamepad(p, center, cy, size, pal.primary, fill),
-            HomeButton::Apps => icons::grid(p, center, cy, size, pal.primary),
-            HomeButton::Services => icons::chip(p, center, cy, size, pal.on_surface_variant, fill),
-            HomeButton::Store => icons::bag(p, center, cy, size, pal.warning, fill),
-            HomeButton::ButtonTest => icons::gamepad(p, center, cy, size, pal.success, fill),
-            HomeButton::Settings => icons::gear(p, center, cy, size, pal.on_surface_variant, fill),
-            HomeButton::Power => icons::power(p, center, cy, size, pal.on_surface_variant),
-        } }
+        dock_icon(p, *button, center, cy, size, fill);
     }
     chrome::hints(p, app, &[("A", app.t(if on_tiles { T::Open } else { T::Ok }))]);
 }
@@ -472,7 +482,12 @@ fn package_tile(ui: &mut Ui, p: &mut Painter, app: &App, package: &Package, shap
     let pal = p.colors();
     let Tile { x, y, size } = *shape;
     let base = package.manifest.rgb().map_or(pal.surface, |[r, g, b]| Color { r, g, b, a: 255 });
-    shape.background(p, base);
+    let mask = ui.tiles.get(size.round() as usize, pal.shadow.a);
+    if let Some(mask) = mask {
+        mask.background(p, shape, base);
+    } else {
+        shape.background(p, base);
+    }
     if let Some(texture) = package.icon().and_then(|path| ui.icons.get(&path)) {
         p.texture(texture, x, y, size, size, Color { r: 255, g: 255, b: 255, a: 255 });
     } else if package.manifest.kind() == Kind::Service {
@@ -481,5 +496,9 @@ fn package_tile(ui: &mut Ui, p: &mut Painter, app: &App, package: &Package, shap
         let initial: String = package.manifest.name_for(app.lang_code()).chars().take(1).collect();
         p.text_center(&initial, x + size / 2.0, y + size / 2.0, size * 0.47, Weight::Display, pal.on_surface);
     }
-    shape.border(p);
+    if let Some(mask) = mask {
+        mask.border(p, shape);
+    } else {
+        shape.border(p);
+    }
 }
