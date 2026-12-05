@@ -461,7 +461,7 @@ strings! {
     ServiceAtBoot => "开机启动", "Start at boot";
     ServiceSettings => "打开设置", "Open settings";
     ServiceNeedsUpdate => "需要更新", "Needs an update";
-    ServiceNeedsUpdateBody => "这个版本没有设置程序，与当前 Gizlet OS 不兼容。请在商店里更新它。", "This version has no settings program, so it does not work with this Gizlet OS. Update it from the Store.";
+    ServiceNeedsUpdateBody => "这个版本没有设置程序，与当前质子 OS 不兼容。请在商店里更新它。", "This version has no settings program, so it does not work with this Gizlet OS. Update it from the Store.";
     ServiceStarting => "正在启动", "Starting";
     ServiceStopping => "正在停止", "Stopping";
     ServiceStopped => "已停止", "Stopped";
