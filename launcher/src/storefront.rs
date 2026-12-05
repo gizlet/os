@@ -1055,7 +1055,8 @@ impl Storefront {
     /// gizlet that has only development releases, else stable.
     pub fn detail_channel(&self) -> Channel {
         let Some(detail) = &self.detail else { return Channel::Stable };
-        let dev_only = detail.data.ready().is_some_and(|d| d.summary.dev_only());
+        // The list's card says so too, before the page arrives.
+        let dev_only = detail.summary().is_some_and(Summary::dev_only);
         if dev_only {
             return Channel::Dev;
         }
@@ -1156,9 +1157,11 @@ impl Storefront {
         self.spawn(move |store| Done::Resolved(seq, store.resolve(&link)));
     }
 
-    /// Installs the gizlet on the open page, after what is installing now, from `channel`.
+    /// Installs the gizlet on the open page, after what is installing now: from dev when chosen,
+    /// else as the Store decides, stable unless the gizlet has only development releases.
     pub fn install(&mut self, repo: &str, id: &str, name: &str, kind: Kind, channel: Channel) -> Result<usize, Error> {
-        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Install(kind), channel: Some(channel) }])
+        let channel = (channel == Channel::Dev).then_some(Channel::Dev);
+        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Install(kind), channel }])
     }
 
     /// Makes the Store follow `channel` for the installed gizlet `id`; its updates are checked again once it does.
@@ -1616,9 +1619,15 @@ mod tests {
         s.install("github.com/o/a", "dev.a", "A", Kind::App, s.detail_channel()).unwrap();
         assert_eq!(s.queue.len(), 1);
 
-        // A gizlet with only development releases says so, and installs them.
+        // A gizlet with only development releases says so, and installs them: from the list's card
+        // while its page loads, or if it does not.
         let mut s = front();
-        s.open("github.com/o/a", Some(card("a")));
+        let mut preview = card("a");
+        preview.channels = Some(serde_json::from_value(serde_json::json!({ "stable": null, "dev": { "version": "0.1.0-dev.12" } })).unwrap());
+        s.open("github.com/o/a", Some(preview));
+        assert_eq!(s.offers(None), [Offer::Install(Channel::Dev)]);
+        s.detail.as_mut().unwrap().data = Load::Failed(Error::Offline);
+        assert_eq!(s.detail_channel(), Channel::Dev);
         s.detail.as_mut().unwrap().data = Load::Ready(page(serde_json::json!({ "stable": null, "dev": { "version": "0.1.0-dev.12" } })));
         assert_eq!(s.offers(None), [Offer::Install(Channel::Dev), Offer::Channel(None)]);
         s.switch_detail_channel(None, "A").unwrap();
