@@ -2673,10 +2673,10 @@ impl App {
                 }
                 Action::B => return self.close_details(),
                 // Through the information below the controls too, as in Settings, so the page scrolls to it.
+                // Up from the first control leaves the focus on the heading, and the page
+                // scrolls back to what is above it, such as a long description.
                 Action::Up => {
-                    if let Some(index) = (0..self.focus.item.min(items.len())).rev().find(|&index| items[index].focusable()) {
-                        self.focus.item = index;
-                    }
+                    self.focus.item = (0..self.focus.item.min(items.len())).rev().find(|&index| items[index].focusable()).unwrap_or(0);
                 }
                 Action::Down => {
                     if let Some(index) = (self.focus.item + 1..items.len()).find(|&index| items[index].focusable()) {
@@ -4894,6 +4894,12 @@ mod tests {
             app.handle_input(&press(Action::Down), 0.01);
         }
         assert_eq!(app.app_items()[app.focus.item].label, app.t(T::PackageId), "Down reaches the information at the end");
+        for _ in 0..12 {
+            app.handle_input(&press(Action::Up), 0.01);
+        }
+        assert_eq!(app.focus.item, 0, "Up past Open leaves the page at its top, above any description");
+        app.handle_input(&press(Action::Down), 0.01);
+        assert_eq!(app.app_items()[app.focus.item].id, ItemId::PackageOpen(stored.into()));
         app.handle_input(&press(Action::B), 0.01);
         assert_eq!(app.page(), Page::Games);
         assert_eq!(app.grid_package().unwrap().id(), stored);
