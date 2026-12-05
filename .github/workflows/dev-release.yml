@@ -5,6 +5,11 @@ name: Dev release
 # tag or GitHub Release. Its version is the next patch after the newest
 # vMAJOR.MINOR.PATCH tag reachable from the commit, plus -dev.<run number>.
 # R2 keeps only the newest dev release. Stable releases stay in release.yml.
+#
+# Nothing installs these yet, by design. The Store's releases/latest, which
+# devices, desktop launchers and app CI read, returns stable releases only, and
+# today's devices refuse -dev.N versions before changing anything (see
+# launcher/pack_release.sh). Device support for the dev channel lands later.
 
 on:
   push:
