@@ -21,32 +21,7 @@ pub struct Storage {
     pub available: u64,
 }
 
-fn read_trim(path: &str) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '\0').to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// The name the system has now.
-pub fn hostname() -> String {
-    #[cfg(unix)]
-    return uname().2;
-    #[cfg(windows)]
-    return std::env::var("COMPUTERNAME").unwrap_or_default();
-    #[cfg(not(any(unix, windows)))]
-    return String::new();
-}
-
-#[cfg(unix)]
-fn uname() -> (String, String, String) {
-    let mut u: libc::utsname = unsafe { std::mem::zeroed() };
-    if unsafe { libc::uname(&mut u) } != 0 {
-        return Default::default();
-    }
-    let s = |f: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(f.as_ptr()) }.to_string_lossy().into_owned();
-    (s(&u.sysname), s(&u.release), s(&u.nodename))
-}
+pub use gizlet_launcher::machine::hostname;
 
 #[cfg(target_os = "macos")]
 fn sysctl(name: &str) -> Option<String> {
@@ -60,15 +35,10 @@ impl Info {
             cpus: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
             ..Info::default()
         };
-        #[cfg(unix)]
-        {
-            let (sysname, release, _) = uname();
-            info.kernel = format!("{sysname} {release}");
-        }
+        info.kernel = gizlet_launcher::machine::kernel();
+        info.model = gizlet_launcher::machine::model();
         #[cfg(target_os = "linux")]
         {
-            info.model = read_trim("/sys/firmware/devicetree/base/model")
-                .or_else(|| read_trim("/sys/class/dmi/id/product_name"));
             info.os = std::fs::read_to_string("/etc/os-release")
                 .ok()
                 .and_then(|t| {
@@ -84,7 +54,6 @@ impl Info {
         }
         #[cfg(target_os = "macos")]
         {
-            info.model = sysctl("hw.model");
             info.os = super::util::run("sw_vers", &["-productVersion"])
                 .map(|v| format!("macOS {}", v.trim()))
                 .unwrap_or_else(|_| "macOS".into());
@@ -94,7 +63,6 @@ impl Info {
         {
             info.os = "Windows".into();
         }
-        let _ = read_trim;
         info
     }
 }
