@@ -7,7 +7,7 @@ use crate::i18n::{human_size, T};
 use crate::input::{Action, Input, TextInput};
 use crate::keyboard::{self, Keyboard};
 use crate::printers::{self, PrintersUi};
-use crate::settings::{Language, Layout, Power, Settings, Theme};
+use crate::settings::{Language, Power, Settings, Theme};
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork, AUTO_TIME_ZONE};
 use crate::zones::{Zone, ZONES};
@@ -82,8 +82,14 @@ impl HomeButton {
     }
 }
 
-#[cfg(test)]
-pub const GRID_COLUMNS: usize = 5;
+/// The packages in a row of the Apps and Services grids.
+pub const GRID_COLUMNS: usize = 4;
+/// How far L and R move in the Apps and Services grids: two rows.
+pub const GRID_PAGE_SIZE: usize = GRID_COLUMNS * 2;
+/// The gizlets in a row of a Store list or of search results.
+pub const STORE_COLUMNS: usize = 4;
+/// The search results on one page, and how far L and R move through them.
+pub const STORE_PAGE_SIZE: usize = STORE_COLUMNS * 2;
 
 /// The buttons under the apps in kids mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,14 +112,6 @@ impl KidsButton {
         }
     }
 }
-#[cfg(test)]
-pub const GRID_PAGE_SIZE: usize = GRID_COLUMNS * 3;
-
-#[cfg(test)]
-pub fn grid_step(index: usize, count: usize, action: Action) -> usize {
-    grid_step_by(index, count, action, GRID_COLUMNS, GRID_PAGE_SIZE)
-}
-
 /// Moves through a grid of `columns` across whose L and R go a `page` at a time.
 pub fn grid_step_by(index: usize, count: usize, action: Action, columns: usize, page: usize) -> usize {
     let last = count - 1;
@@ -198,7 +196,6 @@ pub enum ItemId {
     SshPassword,
     Brightness,
     Theme,
-    Layout,
     SleepAfter,
     SleepAfterCharging,
     Volume,
@@ -2307,8 +2304,7 @@ impl App {
                     return;
                 }
                 Action::Left | Action::Right | Action::Up | Action::Down | Action::L | Action::R if count > 0 => {
-                    let layout = self.settings.layout;
-                    self.grid_tile = grid_step_by(self.grid_tile, count, action, layout.grid_columns(), layout.grid_page_size());
+                    self.grid_tile = grid_step_by(self.grid_tile, count, action, GRID_COLUMNS, GRID_PAGE_SIZE);
                 }
                 Action::X | Action::Y | Action::A => {
                     if let Some(package) = self.grid_package() {
@@ -2438,7 +2434,7 @@ impl App {
                 Action::Y => return self.store_search_keyboard(),
                 Action::X => return self.store_link_dialog(keyboard::StoreLink::Github),
                 Action::Up | Action::Down | Action::Left | Action::Right | Action::L | Action::R => {
-                    self.store.move_home(action, self.settings.layout.store_columns())
+                    self.store.move_home(action, STORE_COLUMNS)
                 }
                 Action::A if self.store.update_all_focused() => {
                     match self.store.upgrade_all(self.lang_code()) {
@@ -2596,7 +2592,6 @@ impl App {
 
     fn store_search_input(&mut self, input: &Input) {
         let count = self.store.search.as_ref().and_then(|s| s.results.as_ref()).and_then(storefront::Load::ready).map_or(0, Vec::len);
-        let layout = self.settings.layout;
         for &action in &input.pressed {
             let focused = || self.store.search.as_ref().and_then(|s| s.results.as_ref()?.ready()?.get(s.focus).cloned());
             match action {
@@ -2608,7 +2603,7 @@ impl App {
                 Action::X => return self.store_link_dialog(keyboard::StoreLink::Github),
                 Action::Left | Action::Right | Action::Up | Action::Down | Action::L | Action::R if count > 0 => {
                     if let Some(search) = self.store.search.as_mut() {
-                        search.focus = grid_step_by(search.focus, count, action, layout.store_columns(), layout.store_page_size());
+                        search.focus = grid_step_by(search.focus, count, action, STORE_COLUMNS, STORE_PAGE_SIZE);
                     }
                 }
                 Action::A => {
@@ -2794,13 +2789,9 @@ impl App {
                     Action::Up => self.focus.category = (self.focus.category + n - 1) % n,
                     Action::Down => self.focus.category = (self.focus.category + 1) % n,
                     Action::A | Action::Right => {
-                        if let Some(i) = items.iter().position(Item::focusable) {
-                            self.focus.item = i;
-                            self.focus.in_content = true;
-                        } else if self.settings.layout == Layout::Comfort {
-                            self.focus.item = 0;
-                            self.focus.in_content = true;
-                        }
+                        // A category opens even with nothing to focus, to show what it says.
+                        self.focus.item = items.iter().position(Item::focusable).unwrap_or(0);
+                        self.focus.in_content = true;
                     }
                     Action::B => {
                         self.pages.pop();
@@ -2826,21 +2817,10 @@ impl App {
                     let step = if a == Action::Left { -1.0 } else { 1.0 };
                     match item.as_ref().map(|i| (&i.id, &i.value)) {
                         Some((id, ItemValue::Slider(v))) => self.slide(id, *v + step * 0.05),
-                        Some((ItemId::Theme, _)) if self.settings.layout == Layout::Comfort => {
+                        Some((ItemId::Theme, _)) => {
                             let theme = if a == Action::Left { Theme::Dark } else { Theme::Light };
                             if self.settings.theme != theme {
                                 self.toggle_theme();
-                                self.ui_sound(Sfx::Move);
-                            }
-                        }
-                        Some((ItemId::Theme, _)) => {
-                            self.toggle_theme();
-                            self.ui_sound(Sfx::Move);
-                        }
-                        Some((ItemId::Layout, _)) => {
-                            let layout = if a == Action::Left { Layout::Compact } else { Layout::Comfort };
-                            if self.settings.layout != layout {
-                                self.toggle_layout();
                                 self.ui_sound(Sfx::Move);
                             }
                         }
@@ -2863,7 +2843,6 @@ impl App {
                             self.cycle_sleep_after(true, step as i32);
                             self.ui_sound(Sfx::Move);
                         }
-                        _ if a == Action::Left && self.settings.layout == Layout::Compact => self.focus.in_content = false,
                         _ => {}
                     }
                 }
@@ -2899,11 +2878,7 @@ impl App {
             if !items.get(self.focus.item).is_some_and(Item::focusable) {
                 let sel = self.focus.item;
                 let best = (0..items.len()).filter(|&i| items[i].focusable()).min_by_key(|&i| i.abs_diff(sel));
-                match best {
-                    Some(i) => self.focus.item = i,
-                    None if self.settings.layout == Layout::Comfort => self.focus.item = 0,
-                    None => self.focus.in_content = false,
-                }
+                self.focus.item = best.unwrap_or(0);
             }
         }
     }
@@ -2983,25 +2958,6 @@ impl App {
             Theme::Light => Theme::Dark,
         };
         self.save();
-    }
-
-    /// Switches the Launcher between its compact and comfortable layouts, at
-    /// once and for the next start.
-    fn toggle_layout(&mut self) {
-        self.settings.layout = match self.settings.layout {
-            Layout::Compact => Layout::Comfort,
-            Layout::Comfort => Layout::Compact,
-        };
-        self.save();
-    }
-
-    /// The layout choice in Settings → Display.
-    fn layout_item(&self) -> Item {
-        let layout = match self.settings.layout {
-            Layout::Compact => T::LayoutCompact,
-            Layout::Comfort => T::LayoutComfort,
-        };
-        Item::new(ItemId::Layout, self.t(T::LayoutLabel), ItemValue::Choice(self.t(layout).into()))
     }
 
     fn activate(&mut self, item: &Item) {
@@ -3159,7 +3115,6 @@ impl App {
             ItemId::WifiDisconnect => self.system.send(Request::WifiDisconnect),
             ItemId::WifiNetwork(ssid) => self.choose_network(ssid),
             ItemId::Theme => self.toggle_theme(),
-            ItemId::Layout => self.toggle_layout(),
             ItemId::SleepAfter => self.cycle_sleep_after(false, 1),
             ItemId::SleepAfterCharging => self.cycle_sleep_after(true, 1),
             ItemId::BatteryPercent => {
@@ -3722,7 +3677,6 @@ impl App {
                     Theme::Light => t(T::ThemeLight),
                 };
                 items.push(Item::new(ItemId::Theme, t(T::ThemeLabel), ItemValue::Choice(theme)));
-                items.push(self.layout_item());
             }
             Category::Sound => {
                 match &snap.volume {
@@ -4286,74 +4240,63 @@ mod tests {
         let prefix = test_prefix("settings-exit");
         let mut app = App::with_prefix(prefix.clone(), None);
         app.snapshot = Some(crate::system::probe(prefix.clone()));
-        for layout in [Layout::Compact, Layout::Comfort] {
-            app.settings.layout = layout;
-            app.handle_input(&press(Action::Start), 0.01);
-            app.focus.category = app.categories().iter().position(|category| *category == Category::Display).unwrap();
-            app.handle_input(&press(Action::A), 0.01);
-            app.handle_input(&press(Action::Home), 0.01);
-            assert_eq!(app.page(), Page::Settings);
-            assert!(app.focus.in_content);
-            app.handle_input(&press(Action::B), 0.01);
-            assert_eq!(app.page(), Page::Settings);
-            assert!(!app.focus.in_content);
-            app.handle_input(&press(Action::Home), 0.01);
-            assert_eq!(app.page(), Page::Settings);
-            app.handle_input(&press(Action::B), 0.01);
-            assert_eq!(app.page(), Page::Home);
-        }
+        app.handle_input(&press(Action::Start), 0.01);
+        app.focus.category = app.categories().iter().position(|category| *category == Category::Display).unwrap();
+        app.handle_input(&press(Action::A), 0.01);
+        app.handle_input(&press(Action::Home), 0.01);
+        assert_eq!(app.page(), Page::Settings);
+        assert!(app.focus.in_content);
+        app.handle_input(&press(Action::B), 0.01);
+        assert_eq!(app.page(), Page::Settings);
+        assert!(!app.focus.in_content);
+        app.handle_input(&press(Action::Home), 0.01);
+        assert_eq!(app.page(), Page::Settings);
+        app.handle_input(&press(Action::B), 0.01);
+        assert_eq!(app.page(), Page::Home);
         std::fs::remove_dir_all(prefix).unwrap();
     }
 
     #[test]
-    fn grid_movement_respects_rows_and_incomplete_pages() {
-        assert_eq!(grid_step(4, 17, Action::Right), 4);
-        assert_eq!(grid_step(5, 17, Action::Left), 5);
-        assert_eq!(grid_step(14, 17, Action::Down), 16);
-        assert_eq!(grid_step(4, 17, Action::R), 16);
-        assert_eq!(grid_step(16, 17, Action::R), 16);
-        assert_eq!(grid_step(16, 17, Action::L), 1);
+    fn grids_move_four_across_and_two_rows_at_a_time() {
+        let grid = |index, count, action| grid_step_by(index, count, action, GRID_COLUMNS, GRID_PAGE_SIZE);
+        assert_eq!(grid(3, 11, Action::Right), 3, "the fourth tile ends its row");
+        assert_eq!(grid(4, 11, Action::Left), 4, "the fifth starts the next");
+        assert_eq!(grid(3, 11, Action::Down), 7);
+        assert_eq!(grid(7, 11, Action::Down), 10, "Down to a shorter last row stops at its end");
+        assert_eq!(grid(7, 11, Action::Up), 3);
+        assert_eq!(grid(1, 11, Action::R), 9);
+        assert_eq!(grid(9, 11, Action::R), 9, "R past the last two rows stays");
+        assert_eq!(grid(9, 11, Action::L), 1);
+        assert_eq!(grid(2, 17, Action::R), 10);
+        assert_eq!(grid(10, 17, Action::R), 16, "into a shorter last page stops at its end");
+        let store = |index, count, action| grid_step_by(index, count, action, STORE_COLUMNS, STORE_PAGE_SIZE);
+        assert_eq!(store(3, 11, Action::Right), 3, "a Store grid row holds four gizlets");
+        assert_eq!(store(1, 11, Action::Down), 5);
+        assert_eq!(store(1, 11, Action::R), 9);
     }
 
     #[test]
-    fn layouts_move_through_their_own_columns() {
-        assert_eq!(Layout::Compact.grid_columns(), GRID_COLUMNS);
-        assert_eq!(Layout::Compact.grid_page_size(), GRID_PAGE_SIZE);
-        assert_eq!(Layout::Compact.store_columns(), GRID_COLUMNS);
-        assert_eq!(Layout::Compact.store_page_size(), GRID_PAGE_SIZE);
-        let (columns, page) = (Layout::Comfort.grid_columns(), Layout::Comfort.grid_page_size());
-        assert_eq!(grid_step_by(3, 11, Action::Right, columns, page), 3, "the fourth tile ends its row");
-        assert_eq!(grid_step_by(3, 11, Action::Down, columns, page), 7);
-        assert_eq!(grid_step_by(7, 11, Action::Down, columns, page), 10, "Down to a shorter last row stops at its end");
-        assert_eq!(grid_step_by(1, 11, Action::R, columns, page), 9);
-        assert_eq!(grid_step_by(9, 11, Action::L, columns, page), 1);
-        let (columns, page) = (Layout::Comfort.store_columns(), Layout::Comfort.store_page_size());
-        assert_eq!(grid_step_by(3, 11, Action::Right, columns, page), 3, "a Store grid row holds four gizlets");
-        assert_eq!(grid_step_by(1, 11, Action::Down, columns, page), 5);
-        assert_eq!(grid_step_by(1, 11, Action::R, columns, page), 9);
-    }
-
-    #[test]
-    fn the_layout_changes_from_settings_at_once_and_after_a_restart() {
-        let prefix = test_prefix("layout");
+    fn display_has_brightness_and_theme_and_left_and_right_choose_the_theme() {
+        let prefix = test_prefix("display");
         let mut app = App::with_prefix(prefix.clone(), None);
-        assert_eq!(app.settings.layout, Layout::Compact, "compact by default");
-        assert!(!app.settings_items(Category::Store).iter().any(|item| item.id == ItemId::Layout), "not a Store setting");
-        assert_eq!(app.layout_item().value, ItemValue::Choice(app.t(T::LayoutCompact).into()));
-
         app.snapshot = Some(crate::system::probe(prefix.clone()));
+        let ids: Vec<ItemId> = app.settings_items(Category::Display).into_iter().map(|item| item.id).filter(|id| *id != ItemId::None).collect();
+        assert!(ids == [ItemId::Brightness, ItemId::Theme] || ids == [ItemId::Theme], "{ids:?}");
+
         app.focus.category = app.categories().iter().position(|category| *category == Category::Display).unwrap();
         app.focus.in_content = true;
-        app.focus.item = app.settings_items(Category::Display).iter().position(|item| item.id == ItemId::Layout).unwrap();
-        app.settings_input(&press(Action::Right));
-        assert_eq!(app.settings.layout, Layout::Comfort);
-        assert_eq!(app.layout_item().value, ItemValue::Choice(app.t(T::LayoutComfort).into()));
-        assert_eq!(App::with_prefix(prefix.clone(), None).settings.layout, Layout::Comfort, "kept across a restart");
-
-        app.settings_input(&press(Action::Right));
-        assert_eq!(app.settings.layout, Layout::Comfort);
+        app.focus.item = app.settings_items(Category::Display).iter().position(|item| item.id == ItemId::Theme).unwrap();
+        assert_eq!(app.settings.theme, Theme::Dark);
         app.settings_input(&press(Action::Left));
-        assert_eq!(App::with_prefix(prefix.clone(), None).settings.layout, Layout::Compact);
+        assert_eq!(app.settings.theme, Theme::Dark, "Left is dark");
+        app.settings_input(&press(Action::Right));
+        assert_eq!(app.settings.theme, Theme::Light, "Right is light");
+        app.settings_input(&press(Action::Right));
+        assert_eq!(app.settings.theme, Theme::Light);
+        assert_eq!(App::with_prefix(prefix.clone(), None).settings.theme, Theme::Light, "kept across a restart");
+        app.settings_input(&press(Action::Left));
+        assert_eq!(App::with_prefix(prefix.clone(), None).settings.theme, Theme::Dark);
+        assert!(app.focus.in_content, "Left changes the focused row, it does not close the category");
         let _ = std::fs::remove_dir_all(prefix);
     }
 

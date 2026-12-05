@@ -46,6 +46,10 @@ const PULSE_FOR_SECONDS: f64 = 3.0;
 const PULSE_FADE_SECONDS: f32 = 1.0;
 /// A still screen is redrawn this often, for the clock.
 const STILL_REDRAW_SECONDS: f64 = 1.0;
+/// How much larger than rayui's logical units the Launcher draws every page
+/// but the button test: the screen holds this much fewer units, so type and
+/// targets read comfortably on the R36S's 640×480 panel.
+const ZOOM: f32 = 1.2;
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -231,8 +235,8 @@ fn run(release: Option<String>) {
         let raw_dt = (now - last).max(0.0);
         let dt = (raw_dt as f32).min(0.1);
         last = now;
-        // The button test draws its handheld at one size in every layout.
-        let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { app.settings.layout.zoom() };
+        // The button test draws its handheld at rayui's own size.
+        let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { ZOOM };
         painter.zoom = landscape_zoom(zoom);
         painter.resize();
         painter.begin_frame();

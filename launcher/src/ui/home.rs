@@ -1,12 +1,11 @@
-//! Home: the shelf of installed apps above the system buttons.
+//! Home, the Games, Apps and Services grids, and kids mode's Home.
 
 use super::chrome::{self, MARGIN};
 use super::tile::Tile;
 use super::{approach, Ui};
-use crate::app::{App, HomeButton, HomeRow, KidsButton, Page};
+use crate::app::{App, HomeButton, HomeRow, KidsButton, Page, GRID_COLUMNS, GRID_PAGE_SIZE};
 use crate::apps::{App as Package, Kind};
 use crate::i18n::T;
-use crate::settings::Layout;
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -15,7 +14,7 @@ use rayui::theme::{alpha, mix};
 
 const GAP: f32 = 22.0;
 /// Where Home's shelf starts, how large its tiles are, and the middle of the
-/// system buttons under it: as large as fit above the hints, up to the compact size.
+/// kids mode's buttons under it: as large as fit above the hints, up to 256 units.
 #[derive(Clone, Copy)]
 struct Metrics {
     tiles_y: f32,
@@ -23,18 +22,16 @@ struct Metrics {
     buttons_cy: f32,
 }
 
-fn metrics(p: &Painter, app: &App) -> Metrics {
-    let tiles_y: f32 = match app.settings.layout {
-        Layout::Compact => 182.0,
-        Layout::Comfort => 140.0,
-    };
+fn metrics(p: &Painter) -> Metrics {
+    let tiles_y: f32 = 140.0;
     let buttons_cy = (tiles_y + 256.0 + 94.0).min(p.h - chrome::BOTTOM_H - 108.0);
     Metrics { tiles_y, tile: buttons_cy - 94.0 - tiles_y, buttons_cy }
 }
 const BUTTON_D: f32 = 76.0;
 const BUTTON_GAP: f32 = 30.0;
 
-pub(super) fn comfort_focus(p: &Painter, x: f32, y: f32, width: f32, height: f32, radius: f32) {
+/// The focused row of a list: a card with a ring around it.
+pub(super) fn focus_card(p: &Painter, x: f32, y: f32, width: f32, height: f32, radius: f32) {
     p.rect(x, y, width, height, radius, p.theme.colors.surface_variant);
     p.outline(x - 4.0, y - 4.0, width + 8.0, height + 8.0, radius + 4.0, 5.0, alpha(p.focus_color(), 0.18));
     p.outline(x, y, width, height, radius, 3.0, p.focus_color());
@@ -87,51 +84,6 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
     }
 }
 
-pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let pal = p.colors();
-    chrome::brand(p, app);
-    chrome::status(p, app);
-    let on_tiles = app.home_row == HomeRow::Tiles;
-
-    let favorites = app.favorites();
-    if app.settings.layout == Layout::Comfort {
-        return comfort_home(ui, p, app, &favorites, on_tiles, dt);
-    }
-    if favorites.is_empty() {
-        empty_card(p, app, T::NoFavorites, T::NoFavoritesBody, icons::gamepad);
-    } else {
-        shelf(ui, p, app, &favorites, app.t(T::Favorites), on_tiles, dt);
-    }
-
-    // System buttons, centered, in the app icons' shape.
-    let n = HomeButton::ALL.len() as f32;
-    let gap = ((p.w - MARGIN * 2.0 - n * BUTTON_D) / (n - 1.0)).clamp(0.0, BUTTON_GAP);
-    let row_w = n * BUTTON_D + (n - 1.0) * gap;
-    let Metrics { tiles_y, tile, buttons_cy: cy } = metrics(p, app);
-    let pop = ui.button_pop.update((1, app.home_button), dt);
-    let dock_mask = ui.tiles.get(BUTTON_D as usize, pal.shadow.a);
-    for (i, b) in HomeButton::ALL.iter().enumerate() {
-        let cx = p.w / 2.0 - row_w / 2.0 + BUTTON_D / 2.0 + i as f32 * (BUTTON_D + gap);
-        let focused = !on_tiles && app.home_button == i;
-        let shape = Tile { x: cx - BUTTON_D / 2.0, y: cy - BUTTON_D / 2.0, size: BUTTON_D };
-        if let Some(mask) = dock_mask {
-            mask.background(p, &shape, pal.surface);
-            mask.border(p, &shape);
-        } else {
-            shape.background(p, pal.surface);
-            shape.border(p);
-        }
-        dock_icon(p, *b, cx, cy, 38.0, pal.surface);
-        if focused {
-            shape.focus(p, pop);
-            // Between the favorites and the buttons, where a focused favorite's name shows, as in Comfort.
-            p.text_center(app.t(b.title()), cx, tiles_y + tile + 30.0, 24.0, Weight::Display, pal.on_surface);
-        }
-    }
-
-    tile_hints(p, app, on_tiles && !favorites.is_empty());
-}
-
 /// Home's hints: Y opens a focused favorite's details, A opens it.
 fn tile_hints(p: &mut Painter, app: &App, on_tiles: bool) {
     if on_tiles {
@@ -141,8 +93,14 @@ fn tile_hints(p: &mut Painter, app: &App, on_tiles: bool) {
     }
 }
 
-fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package], on_tiles: bool, dt: f32) {
+/// Home: favorites four at a time, the focused one larger with its name under
+/// the row, and the system buttons in a row along the bottom.
+pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
+    chrome::brand(p, app);
+    chrome::status(p, app);
+    let on_tiles = app.home_row == HomeRow::Tiles;
+    let favorites = app.favorites();
     let width = p.w - MARGIN * 2.0;
     let bottom = p.h - chrome::BOTTOM_H;
     if favorites.is_empty() {
@@ -231,7 +189,7 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let d = BUTTON_D * 1.1;
     let gap = BUTTON_GAP * 1.6;
     let row_w = n * d + (n - 1.0) * gap;
-    let cy = metrics(p, app).buttons_cy;
+    let cy = metrics(p).buttons_cy;
     let pop = ui.button_pop.update((3, app.home_button), dt);
     let snapshot = app.snapshot.as_ref();
     for (i, b) in KidsButton::ALL.iter().enumerate() {
@@ -287,7 +245,7 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
 fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, f32, f32, f32, Color, Color)) {
     let pal = p.colors();
-    let Metrics { tiles_y: y, tile, .. } = metrics(p, app);
+    let Metrics { tiles_y: y, tile, .. } = metrics(p);
     let card_h = tile.max(220.0);
     let w = (256.0 * 2.0 + GAP).min(p.w - MARGIN * 2.0);
     let x = (p.w - w) / 2.0;
@@ -313,9 +271,8 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     };
     chrome::page_title(p, app.t(title));
     chrome::status(p, app);
-    let mut hints = vec![("B", app.t(T::Back))];
     let count = app.grid_packages().count();
-    let tiles_y = metrics(p, app).tiles_y;
+    let tiles_y = metrics(p).tiles_y;
     if count == 0 {
         match (services, &app.services.list) {
             (true, None) => {
@@ -332,55 +289,12 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             _ if app.page() == Page::Games => empty_card(p, app, T::NoGames, T::CategoryEmptyBody, icons::gamepad),
             _ => empty_card(p, app, T::EmptyTitle, T::EmptyBody, icons::gamepad),
         }
-        chrome::hints(p, app, &hints);
+        chrome::hints(p, app, &[("B", app.t(T::Back))]);
         return;
     }
 
-    let layout = app.settings.layout;
-    if layout == Layout::Comfort {
-        return comfort_grid(ui, p, app, dt, count, title);
-    }
-    let (columns, page_size) = (layout.grid_columns(), layout.grid_page_size());
-    let (tile, column_width, row_height) = (108.0, 168.0, 168.0);
-    let page = app.grid_tile / page_size;
-    let first = page * page_size;
-    let pages = count.div_ceil(page_size);
-    let left = (p.w - column_width * columns as f32) / 2.0;
-    let pop = ui.tile_pop.update((if services { 21 } else { 20 }, app.grid_tile), dt);
-    let mut selected_starred = false;
-    for (offset, package) in app.grid_packages().skip(first).take(page_size).enumerate() {
-        let center = left + (offset % columns) as f32 * column_width + column_width / 2.0;
-        let top = 118.0 + (offset / columns) as f32 * row_height;
-        let x = center - tile / 2.0;
-        let focused = first + offset == app.grid_tile;
-        let starred = app.starred(package.id());
-        let shape = Tile { x, y: top, size: tile };
-        package_tile(ui, p, app, package, &shape);
-        if focused {
-            selected_starred = starred;
-            shape.focus(p, pop);
-        }
-        if starred {
-            icons::star_badge(p, x + tile - 18.0, top + 18.0, 13.0);
-        }
-        let color = if focused { pal.on_surface } else { pal.on_surface_variant };
-        let name = p.fit(package.manifest.name_for(app.lang_code()), column_width - 14.0, 22.0, Weight::Regular);
-        p.text_center(&name, center, top + tile + 25.0, 22.0, Weight::Regular, color);
-    }
-    if pages > 1 {
-        let current = format!("{} / {pages}", page + 1);
-        p.text_center(&current, p.w / 2.0, p.h - chrome::BOTTOM_H - 18.0, 21.0, Weight::Regular, pal.on_surface_variant);
-        hints.push(("L/R", app.t(T::ChangePage)));
-    }
-    hints.push(("Y", app.t(T::StoreDetails)));
-    hints.push(("X", app.t(if selected_starred { T::Unstar } else { T::Star })));
-    hints.push(("A", app.t(T::Open)));
-    chrome::hints(p, app, &hints);
-}
-
-fn comfort_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, count: usize, title: T) {
-    let pal = p.colors();
-    let columns = app.settings.layout.grid_columns();
+    // Four across, scrolling a row at a time to keep the focus in view.
+    let columns = GRID_COLUMNS;
     let gap = 12.0;
     let width = (p.w - MARGIN * 2.0 - gap * (columns - 1) as f32) / columns as f32;
     let step = 170.0;
@@ -406,7 +320,7 @@ fn comfort_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, count: usize, 
 
     let first = (scroll / step).floor() as usize * columns;
     let end = (((scroll + view) / step).ceil() as usize * columns).min(count);
-    let pop = ui.tile_pop.update((if app.page() == Page::Services { 21 } else { 20 }, app.grid_tile), dt);
+    let pop = ui.tile_pop.update((if services { 21 } else { 20 }, app.grid_tile), dt);
     p.push_clip(rayui::geom::Rect::new(0.0, top, p.w, view));
     for (offset, package) in app.grid_packages().skip(first).take(end.saturating_sub(first)).enumerate() {
         let index = first + offset;
@@ -436,7 +350,7 @@ fn comfort_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, count: usize, 
     scroll_indicator(p, top, view, scroll, view + last_first_row as f32 * step);
     let starred = app.grid_packages().nth(app.grid_tile).is_some_and(|package| app.starred(package.id()));
     let mut hints = vec![("B", app.t(T::Back))];
-    if count > app.settings.layout.grid_page_size() {
+    if count > GRID_PAGE_SIZE {
         hints.push(("L/R", app.t(T::ChangePage)));
     }
     hints.extend([("Y", app.t(T::StoreDetails)), ("X", app.t(if starred { T::Unstar } else { T::Star })), ("A", app.t(T::Open))]);
@@ -455,7 +369,7 @@ pub(super) fn scroll_indicator(p: &Painter, top: f32, view: f32, scroll: f32, to
 /// Favorites as square tiles in one row, scrolled to keep focus in view.
 fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], heading: &str, on_tiles: bool, dt: f32) {
     let pal = p.colors();
-    let Metrics { tiles_y: y, tile: size, .. } = metrics(p, app);
+    let Metrics { tiles_y: y, tile: size, .. } = metrics(p);
     let n = packages.len();
     let step = size + GAP;
     let row_w = n as f32 * step - GAP;
