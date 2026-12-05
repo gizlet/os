@@ -52,6 +52,29 @@ impl Account {
     }
 }
 
+/// What the device tells its account it is (`PUT /api/v1/me/device`), which
+/// the account page on gizlet.io lists it by: its hostname, its model and
+/// the Gizlet OS release it runs, as Settings → System shows them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DeviceInfo {
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub os_version: Option<String>,
+}
+
+impl DeviceInfo {
+    /// This device, now. A development build has no release to name.
+    pub fn detect() -> DeviceInfo {
+        let name = crate::machine::hostname();
+        let name = name.trim();
+        DeviceInfo {
+            name: (!name.is_empty()).then(|| name.to_string()),
+            model: crate::machine::model(),
+            os_version: crate::ota::launcher_release_tag().map(|tag| tag.trim_start_matches('v').to_string()),
+        }
+    }
+}
+
 /// A sign-in waiting for approval: the code to show, and where to enter it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCode {
@@ -284,6 +307,8 @@ impl Store {
                 return Err(error);
             }
         };
+        // The account lists the device by what it says it is; saying it is not part of signing in.
+        self.report_device_with(&origin, &pending);
         let account = Account { expires_at: account.expires_at.or(session.1.map(|s| unix_now() + s)), ..account };
         let _lock = self.account_lock()?;
         if cancelled() {
@@ -297,27 +322,61 @@ impl Store {
 
     /// Asks the site whether the session is still good: one it no longer
     /// knows is forgotten, and a good one brings the account's name and when
-    /// it ends up to date. Then ends the sessions set aside to end. Offline,
-    /// nothing changes. Whether the device is signed in after.
+    /// it ends up to date, and hears what the device is now. Then ends the
+    /// sessions set aside to end. Offline, nothing changes. Whether the device
+    /// is signed in after.
     pub fn check_account(&self) -> bool {
         let session = self.session_path();
         if let Ok(used) = fs::read(&session) {
-            let answer = self.whoami(&self.official(), &session);
+            let origin = self.official();
+            let answer = self.whoami(&origin, &session);
+            let mut good = false;
             if let Ok(_lock) = self.account_lock() {
                 // Only for the session asked about: a sign-in or sign-out meanwhile stands.
                 if fs::read(&session).is_ok_and(|now| now == used) {
                     match answer {
                         Ok(Some(account)) => {
                             let _ = crate::write_atomic(&self.account_path(), &serde_json::to_vec_pretty(&account).unwrap_or_default());
+                            good = true;
                         }
                         Ok(None) | Err(Error::Api { status: 401, .. }) => self.forget(),
                         Err(_) => {}
                     }
                 }
             }
+            if good {
+                self.report_device_with(&origin, &session);
+            }
         }
         self.end_detached_sessions();
         self.account().is_some()
+    }
+
+    /// Tells the account what the device is now, as after its hostname
+    /// changed: only while it is signed in, and only the official site.
+    pub fn report_device(&self) {
+        if self.account().is_some() {
+            self.report_device_with(&self.official(), &self.session_path());
+        }
+    }
+
+    /// Tells `origin` what this device is, with the session in `header_file`.
+    /// The site lists the device by it; a failure only waits for the next
+    /// time, so it is noted on stderr and nothing more.
+    fn report_device_with(&self, origin: &str, header_file: &Path) {
+        if let Err(error) = self.put_device(origin, header_file, &DeviceInfo::detect()) {
+            if !matches!(error, Error::Offline) {
+                eprintln!("gizlet store: telling {origin} what this device is: {error}");
+            }
+        }
+    }
+
+    fn put_device(&self, origin: &str, header_file: &Path, info: &DeviceInfo) -> Result<(), Error> {
+        let url = format!("{origin}/api/v1/me/device");
+        let mut c = Self::official_curl(&url);
+        c.args(["-X", "PUT", "-H", "content-type: application/json", "--data-binary", "@-"]);
+        c.arg("-H").arg(format!("@{}", header_file.display()));
+        request(&url, c, Some(&serde_json::to_string(info).map_err(other)?), JSON_LIMIT).map(|_| ())
     }
 
     /// Asks once whether `code` was approved, naming the device, whose

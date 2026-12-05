@@ -2094,6 +2094,10 @@ impl App {
                         self.zone_switching = None;
                     }
                 }
+                // The account lists the device by its hostname: tell it a new one.
+                if self.snapshot.as_ref().is_some_and(|old| old.hostname != s.hostname) {
+                    self.store.report_device();
+                }
                 self.snapshot = Some(*s);
             }
             Event::Volume => self.sounds.push(Sfx::Volume),

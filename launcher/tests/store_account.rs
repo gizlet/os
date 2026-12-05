@@ -34,7 +34,8 @@ struct Seen {
 const PACKAGE: &[u8] = b"not really a package";
 
 /// Answers as gizlet.io would; approves the sign-in on the second time it is asked.
-fn answer(seen: &[Seen], request: &Seen, port: u16, forgotten: &AtomicBool) -> (u16, Vec<u8>) {
+/// An `old` site does not know `PUT /api/v1/me/device` yet.
+fn answer(seen: &[Seen], request: &Seen, port: u16, forgotten: &AtomicBool, old: &AtomicBool) -> (u16, Vec<u8>) {
     let json = |status: u16, value: serde_json::Value| (status, value.to_string().into_bytes());
     let sha: String = Sha256::digest(PACKAGE).iter().map(|b| format!("{b:02x}")).collect();
     let path = request.path.split('?').next().unwrap();
@@ -59,6 +60,10 @@ fn answer(seen: &[Seen], request: &Seen, port: u16, forgotten: &AtomicBool) -> (
             _ => (200, b"null".to_vec()),
         },
         ("POST", "/api/v1/auth/sign-out") => json(200, serde_json::json!({ "success": true })),
+        ("PUT", "/api/v1/me/device") if !old.load(Ordering::SeqCst) => {
+            let said: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+            json(200, serde_json::json!({ "id": "s1", "client_id": "gizlet-os", "name": said["name"], "model": said["model"], "os_version": said["os_version"] }))
+        }
         ("GET", "/api/v1/resolve") => {
             let repo = request.path.split("url=").nth(1).unwrap().replace("%2F", "/");
             json(200, serde_json::json!({ "repo": repo }))
@@ -81,15 +86,15 @@ fn answer(seen: &[Seen], request: &Seen, port: u16, forgotten: &AtomicBool) -> (
     }
 }
 
-fn serve(listener: TcpListener, seen: Arc<Mutex<Vec<Seen>>>, forgotten: Arc<AtomicBool>) {
+fn serve(listener: TcpListener, seen: Arc<Mutex<Vec<Seen>>>, forgotten: Arc<AtomicBool>, old: Arc<AtomicBool>) {
     let port = listener.local_addr().unwrap().port();
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let _ = handle(stream, &seen, port, &forgotten);
+        let _ = handle(stream, &seen, port, &forgotten, &old);
     }
 }
 
-fn handle(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, port: u16, forgotten: &AtomicBool) -> std::io::Result<()> {
+fn handle(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, port: u16, forgotten: &AtomicBool, old: &AtomicBool) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -114,7 +119,7 @@ fn handle(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, port: u16, forgotten: 
     let (status, reply) = {
         let mut seen = seen.lock().unwrap();
         seen.push(request.clone());
-        answer(&seen, &request, port, forgotten)
+        answer(&seen, &request, port, forgotten, old)
     };
     if status == 302 {
         let location = String::from_utf8(reply).unwrap();
@@ -172,7 +177,7 @@ fn signing_in_names_the_device_and_its_downloads() {
     let forgotten = Arc::new(AtomicBool::new(false));
     let log = seen.clone();
     let server_forgotten = forgotten.clone();
-    std::thread::spawn(move || serve(listener, log, server_forgotten));
+    std::thread::spawn(move || serve(listener, log, server_forgotten, Arc::new(AtomicBool::new(false))));
     let requests = |path: &str| seen.lock().unwrap().iter().filter(|s| s.path.starts_with(path)).cloned().collect::<Vec<_>>();
     let store = dir.0.join("device/store");
 
@@ -202,9 +207,22 @@ fn signing_in_names_the_device_and_its_downloads() {
     let account: serde_json::Value = serde_json::from_slice(&fs::read(store.join("account.json")).unwrap()).unwrap();
     assert_eq!(account["origin"], "https://gizlet.io");
     assert_eq!(account["expires_at"], 4_071_006_245u64, "when the site said the session ends");
+    // Signed in, the device tells its account what it is, as Settings → System shows it.
+    let this_device = serde_json::to_value(gizlet_launcher::store::DeviceInfo::detect()).unwrap();
+    assert_eq!(this_device["name"], gizlet_launcher::machine::hostname().trim());
+    let reports = || {
+        requests("/api/v1/me/device").iter().map(|r| {
+            assert_eq!(r.method, "PUT");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&r.body).unwrap(), this_device);
+            r.headers.get("authorization").cloned().unwrap_or_default()
+        }).collect::<Vec<_>>()
+    };
+    assert_eq!(reports(), ["Bearer session-1"]);
     let again = cli(&dir.0, &["store", "login"], &[]);
     assert!(String::from_utf8_lossy(&again.stdout).contains("signed in to https://gizlet.io as Mae"), "{again:?}");
     assert_eq!(requests("/api/v1/auth/device/code").len(), 1);
+    // Checking the session tells it again.
+    assert_eq!(reports(), ["Bearer session-1"; 2]);
 
     // The packages are not ones, so installing fails after the download, which is what this is about.
     for repo in ["github.com/fixture/b", "github.com/fixture/c", "github.com/fixture/d"] {
@@ -234,6 +252,7 @@ fn signing_in_names_the_device_and_its_downloads() {
     assert!(!session.exists() && !store.join("account.json").exists());
     assert!(fs::read_dir(&store).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".ending")), "the session set aside was ended and deleted");
     assert_eq!(fs::read_to_string(store.join("device-id")).unwrap(), id);
+    assert_eq!(reports().len(), 2, "signed out, the device says nothing");
 
     let after = cli(&dir.0, &["store", "install", "github.com/fixture/b"], &[]);
     assert!(!after.status.success(), "{after:?}");
@@ -250,6 +269,8 @@ fn signing_in_names_the_device_and_its_downloads() {
     assert!(out.contains("enter the code ABCD2345") && out.contains("signed in as Mae"), "{again:?}");
     assert_eq!(requests("/api/v1/auth/device/code").len(), 3);
     assert_eq!(fs::read_to_string(&session).unwrap(), "authorization: Bearer session-2\n");
+    // A session the site forgot says nothing; the new one does.
+    assert_eq!(reports(), ["Bearer session-1", "Bearer session-1", "Bearer session-1", "Bearer session-2"]);
     assert!(fs::read_dir(&store).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".pending")));
 }
 
@@ -263,7 +284,8 @@ fn gizlet_mirror_allows_local_http_for_account_and_downloads() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let forgotten = Arc::new(AtomicBool::new(false));
     let log = seen.clone();
-    std::thread::spawn(move || serve(listener, log, forgotten));
+    // A site from before devices said what they are: signing in works all the same.
+    std::thread::spawn(move || serve(listener, log, forgotten, Arc::new(AtomicBool::new(true))));
     let origin = format!("http://127.0.0.1:{port}");
 
     let run_cli = |args: &[&str]| {
@@ -279,6 +301,8 @@ fn gizlet_mirror_allows_local_http_for_account_and_downloads() {
     assert!(login.status.success(), "{login:?}");
     let out = String::from_utf8_lossy(&login.stdout);
     assert!(out.contains("signed in as Mae <mae@example.com>"), "{out}");
+    assert!(String::from_utf8_lossy(&login.stderr).contains(&format!("telling {origin} what this device is")), "{login:?}");
+    assert!(dir.0.join("device/store/session").exists());
 
     let install = run_cli(&["store", "install", "github.com/fixture/b"]);
     assert!(!install.status.success(), "{install:?}");

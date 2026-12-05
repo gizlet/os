@@ -299,6 +299,8 @@ enum Done {
     Art(String, Result<PathBuf, Error>),
     /// The site was asked whether the session is still good.
     AccountChecked,
+    /// The account was told what the device is now.
+    DeviceReported,
     /// The code a sign-in shows, by which sign-in.
     SignInCode(u64, DeviceCode),
     /// A sign-in that ended, approved or not.
@@ -636,6 +638,15 @@ impl Storefront {
         });
     }
 
+    /// Tells the account in the background what the device is now, after its
+    /// hostname changed; nothing while signed out.
+    pub fn report_device(&mut self) {
+        self.spawn(|store| {
+            store.report_device();
+            Done::DeviceReported
+        });
+    }
+
     /// Reads the lists again; the saved ones show meanwhile, as when offline.
     pub fn reload(&mut self, now: f64) {
         if self.home_pending {
@@ -795,6 +806,7 @@ impl Storefront {
                         self.account = self.store.account();
                     }
                 }
+                Done::DeviceReported => {}
             }
         }
         changed |= self.poll_jobs(&mut notes);
