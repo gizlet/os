@@ -321,12 +321,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "gizlet-device-input"
+version = "1.4.2"
+source = "git+https://github.com/gizlet/device-input?tag=v1.4.2#e02811147e741d05b693f9f9082a602999cc44ac"
+dependencies = [
+ "libc",
+ "raylib-sys",
+ "serde_json",
+]
+
+[[package]]
 name = "gizlet-launcher"
 version = "0.0.0"
 dependencies = [
  "bytes",
  "flate2",
  "futures-util",
+ "gizlet-device-input",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -812,9 +823,10 @@ dependencies = [
 
 [[package]]
 name = "rayui"
-version = "0.2.1"
-source = "git+https://github.com/gizlet/rayui?tag=v0.2.1#adf1a1aa49df832906829733757c31bad9e455e1"
+version = "0.4.1"
+source = "git+https://github.com/gizlet/rayui?tag=v0.4.1#a2e2a924963e0e9280d523cbea361307732d744d"
 dependencies = [
+ "gizlet-device-input",
  "libc",
  "raylib-sys",
  "ttf-parser",

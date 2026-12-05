@@ -23,6 +23,10 @@ usage: gizlet <command>
                          a service's settings
   target                 print this device's target triple and tier
   network site           print this device's official Gizlet HTTPS origin
+  input resolve [--json | --sh]
+                         print the resolved Gizlet input mapping from
+                         GIZLET_INPUT_CONFIG and GIZLET_SWAP_AB as JSON
+                         (default) or POSIX shell KEY=VALUE assignments
 
   store search [WORDS]   search the Gizlet Store for compatible apps and services
   store info LINK        show an app's page: a short link such as
@@ -90,6 +94,9 @@ pub fn main(args: &[String]) -> i32 {
         }
         eprintln!("usage: gizlet network site");
         return 2;
+    }
+    if command == "input" {
+        return crate::input_resolve::run(rest);
     }
     if cfg!(feature = "gizlet-os") && command == "ota" {
         return match crate::ota::command(rest) {

@@ -46,5 +46,9 @@ launcher=/tmp/target/release/gizlet-launcher
 cli=/tmp/target/release/gizlet-cli
 soname=$(readelf -dW /in/raylib/libraylib.so | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
 readelf -dW "$launcher" | grep -qF "Shared library: [$soname]" || { echo "the launcher does not link $soname" >&2; exit 1; }
+if readelf -dW "$cli" | grep -qF "Shared library: [$soname]"; then
+    echo "the CLI must not link $soname" >&2
+    exit 1
+fi
 cp "$launcher" "/out/$launcher_out"
 cp "$cli" "/out/$cli_out"
