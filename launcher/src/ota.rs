@@ -1,4 +1,12 @@
+//! Gizlet OS system updates: the Launcher with its CLI, and runtime 1, from
+//! gizlet.io's signed releases. A device follows the system update channel in
+//! `<prefix>/device/settings/system-channel`: `stable` (`vX.Y.Z` releases, the
+//! default) or `dev` (`vX.Y.Z-dev.N` too). Only a card whose boot scripts
+//! choose a Launcher by that channel has `/usr/lib/gizlet/features/system-channel`;
+//! elsewhere the device follows stable.
+
 use crate::sites;
+pub use crate::store::Channel;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -15,6 +23,8 @@ const RUNTIME_LIMIT: u64 = 512 * 1024 * 1024;
 const LAUNCHER_LIMIT: u64 = 64 * 1024 * 1024;
 /// The error [`install`] returns when its download is cancelled.
 pub const CANCELLED: &str = "Update download cancelled";
+/// Present on a card whose boot scripts follow the system update channel.
+const CHANNEL_FEATURE: &str = "/usr/lib/gizlet/features/system-channel";
 
 fn factory_version() -> Option<&'static str> {
     option_env!("GIZLET_RELEASE_VERSION").filter(|text| version(text).is_some())
@@ -40,6 +50,9 @@ struct Metadata {
 struct Manifest {
     schema_version: u32,
     tag: String,
+    /// `dev` for a development release, which has no card image; stable ones do not say.
+    #[serde(default)]
+    channel: Option<String>,
     ota: Option<Metadata>,
 }
 
@@ -91,21 +104,100 @@ pub enum Progress {
     Verify,
 }
 
-fn version(text: &str) -> Option<[u32; 3]> {
-    let mut fields = text.split('.');
+/// A Gizlet OS release: `MAJOR.MINOR.PATCH`, or `MAJOR.MINOR.PATCH-dev.N` from the dev
+/// channel, which ranks below the release it leads to and above the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    core: [u32; 3],
+    dev: Option<u32>,
+}
+
+impl Version {
+    pub fn channel(self) -> Channel {
+        if self.dev.is_some() { Channel::Dev } else { Channel::Stable }
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // A release ranks above its development builds: None above every Some.
+        self.core.cmp(&other.core).then_with(|| match (self.dev, other.dev) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(a), Some(b)) => a.cmp(&b),
+        })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A number as release versions write it: 1 to 9 digits, no leading zero.
+fn number(field: &str) -> Option<u32> {
+    if field.is_empty() || field.len() > 9 || (field.len() > 1 && field.starts_with('0')) || !field.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    field.parse().ok()
+}
+
+pub fn version(text: &str) -> Option<Version> {
+    let (core, dev) = match text.split_once('-') {
+        Some((core, build)) => (core, Some(number(build.strip_prefix("dev.")?)?)),
+        None => (text, None),
+    };
+    let mut fields = core.split('.');
     let mut parts = [0; 3];
     for part in &mut parts {
-        let field = fields.next()?;
-        if field.len() > 9 || (field.len() > 1 && field.starts_with('0')) || !field.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        *part = field.parse().ok()?;
+        *part = number(fields.next()?)?;
     }
-    fields.next().is_none().then_some(parts)
+    fields.next().is_none().then_some(Version { core: parts, dev })
 }
 
 fn valid_tag(tag: &str) -> bool {
     tag.strip_prefix('v').and_then(version).is_some()
+}
+
+/// Whether this card's boot scripts choose the Launcher by the system update channel; only
+/// then can the device follow dev.
+pub fn channel_supported() -> bool {
+    cfg!(feature = "gizlet-os") && Path::new(CHANNEL_FEATURE).is_file()
+}
+
+fn channel_path(prefix: &Path) -> PathBuf {
+    prefix.join("device/settings/system-channel")
+}
+
+/// The system update channel this device follows: stable unless set to dev on a card that supports it.
+pub fn channel() -> Channel {
+    if !channel_supported() {
+        return Channel::Stable;
+    }
+    read_channel(&crate::apps::prefix())
+}
+
+fn read_channel(prefix: &Path) -> Channel {
+    fs::read_to_string(channel_path(prefix)).ok().and_then(|text| Channel::parse(text.trim())).unwrap_or_default()
+}
+
+/// Makes the device follow `channel` for system updates. The next boot runs the newest
+/// installed Launcher on it: back on stable, the newest stable one installed.
+pub fn set_channel(channel: Channel) -> Result<(), String> {
+    if !channel_supported() {
+        return Err("This card does not support system update channels; update the card first".into());
+    }
+    write_channel(&crate::apps::prefix(), channel)
+}
+
+fn write_channel(prefix: &Path, channel: Channel) -> Result<(), String> {
+    let path = channel_path(prefix);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(error)?;
+    }
+    crate::write_atomic(&path, format!("{channel}\n").as_bytes()).map_err(error)
 }
 
 fn tag_from_version(release: &str) -> Option<String> {
@@ -306,6 +398,11 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<Option<Of
     if manifest.schema_version != 1 || manifest.tag != tag || !valid_tag(tag) {
         return Err("Unexpected release manifest".into());
     }
+    // A development release says so, and only one does.
+    let dev = tag.contains('-');
+    if dev != (manifest.channel.as_deref() == Some("dev")) || manifest.channel.as_deref().is_some_and(|c| c != "dev" && c != "stable") {
+        return Err("Unexpected release manifest".into());
+    }
     let Some(ota) = manifest.ota else { return Ok(None) };
     let launcher_version = &tag[1..];
     if ota.protocol != 2 || ota.arch != "aarch64" || ota.runtime_abi != 1 ||
@@ -335,7 +432,7 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<Option<Of
 }
 
 pub fn check(current: &Installed) -> Result<Option<Offer>, String> {
-    check_at(current, &sites::current(&crate::apps::prefix()).origin())
+    check_at(current, &sites::current(&crate::apps::prefix()).origin(), channel())
 }
 
 pub(crate) fn origin_for_target(target: &str) -> Result<String, String> {
@@ -358,22 +455,33 @@ pub(crate) fn origin_for_target_with_override(target: &str, mirror_override: Opt
     Ok(format!("https://{target}"))
 }
 
+/// Checks the system update channel for a newer release, from `host`.
 pub fn check_with_host(current: &Installed, host: &str) -> Result<Option<Offer>, String> {
     let origin = origin_for_target(host)?;
-    check_at(current, &origin)
+    check_at(current, &origin, channel())
 }
 
-fn check_at(current: &Installed, origin: &str) -> Result<Option<Offer>, String> {
+/// Where the newest release on `channel` is described: stable as before channels.
+fn latest_url(origin: &str, channel: Channel) -> String {
+    match channel {
+        Channel::Stable => format!("{origin}/api/v1/os/releases/latest"),
+        Channel::Dev => format!("{origin}/api/v1/os/releases/latest?channel=dev"),
+    }
+}
+
+fn check_at(current: &Installed, origin: &str, channel: Channel) -> Result<Option<Offer>, String> {
     let work = Temp::new(Path::new("/tmp/gizlet-ota.XXXXXX"))?;
     let latest_file = work.0.join("latest.json");
-    download(&format!("{origin}/api/v1/os/releases/latest"), &latest_file, 4096, None)?;
+    download(&latest_url(origin, channel), &latest_file, 4096, None)?;
     let release: LatestRelease = serde_json::from_reader(File::open(&latest_file).map_err(error)?).map_err(error)?;
     let tag = release.tag.as_str();
     let base = format!("/assets/releases/{tag}");
     let manifest_path = format!("{base}/manifest.json");
     let matches = |url: &str, path: &str| [origin, sites::CANONICAL].into_iter()
         .any(|host| url.strip_prefix(host) == Some(path));
-    if !valid_tag(tag) || !matches(&release.manifest_url, &manifest_path) {
+    // Stable never offers a development release, whatever the server says.
+    let on_channel = tag.strip_prefix('v').and_then(version).is_some_and(|v| channel == Channel::Dev || v.channel() == Channel::Stable);
+    if !valid_tag(tag) || !on_channel || !matches(&release.manifest_url, &manifest_path) {
         return Err("Invalid release URL".into());
     }
     let signature_path = format!("{manifest_path}.sig");
@@ -461,12 +569,14 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     fs::create_dir_all(store).map_err(error)?;
     let current = pointer("current");
     let previous = pointer("previous");
+    // The newest stable release stays too, so a device back on stable starts it without a download.
+    let stable = newest_stable_generation(store);
     for entry in fs::read_dir(store).map_err(error)? {
         let entry = entry.map_err(error)?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if (valid_generation(name) || name.starts_with(".stage.")) && entry.file_type().map_err(error)?.is_dir()
-            && Some(name) != current.as_deref() && Some(name) != previous.as_deref()
+            && Some(name) != current.as_deref() && Some(name) != previous.as_deref() && Some(name) != stable.as_deref()
             && !Command::new("mountpoint").arg("-q").arg(entry.path().join("root"))
                 .status().map_err(error)?.success()
         {
@@ -521,6 +631,23 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     persist(store)
 }
 
+/// The installed generation of the newest stable release in `store` whose Launcher started
+/// (gizlet-ota-boot marks it `confirmed`; a rolled-back one has no mark), by its directory name.
+#[cfg(any(target_os = "linux", test))]
+fn newest_stable_generation(store: &Path) -> Option<String> {
+    fs::read_dir(store).ok()?.flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.path().join("confirmed").is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| valid_generation(name))
+        .filter_map(|name| {
+            let release = version(name.rsplit_once('.')?.0.strip_prefix('v')?)?;
+            (release.channel() == Channel::Stable).then_some((release, name))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, name)| name)
+}
+
 fn runtime_image_path(root: &Path) -> PathBuf {
     if root.ends_with("root") { root.with_file_name("image.sqfs") } else { root.with_extension("sqfs") }
 }
@@ -539,12 +666,19 @@ pub fn command(args: &[String]) -> Result<(), String> {
     match args {
         [action] if action == "status" => {
             let launcher = current.launcher_tag();
-            println!("Launcher: {}\nRuntime 1: {}\nRuntime release: {}",
+            println!("Launcher: {}\nRuntime 1: {}\nRuntime release: {}\nChannel: {}",
                 launcher.as_deref().unwrap_or(&current.launcher),
                 current.runtime.as_deref().unwrap_or("unknown"),
-                current.runtime_tag.as_deref().unwrap_or("unknown"));
+                current.runtime_tag.as_deref().unwrap_or("unknown"),
+                channel());
             if let Some(tag) = current.pending { println!("Pending restart: {tag}"); }
             if let Some(tag) = current.failed { println!("Rolled back: {tag}"); }
+        }
+        [action] if action == "channel" => println!("{}", channel()),
+        [action, name] if action == "channel" => {
+            let to = Channel::parse(name).ok_or("The system update channel is stable or dev")?;
+            set_channel(to)?;
+            println!("System updates follow the {to} channel; the next boot starts the newest Launcher installed on it");
         }
         [action] if action == "check" => {
             match check(&current)? {
@@ -562,7 +696,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
             })?;
             println!("Restart to finish installing {tag}");
         }
-        _ => return Err("usage: gizlet system ota status|check|install TAG".into()),
+        _ => return Err("usage: gizlet system ota status|check|install TAG|channel [stable|dev]".into()),
     }
     Ok(())
 }
@@ -575,6 +709,7 @@ mod tests {
         Manifest {
             schema_version: 1,
             tag: "v1.0.10".into(),
+            channel: None,
             ota: Some(Metadata {
                 protocol: 2,
                 arch: "aarch64".into(),
@@ -643,6 +778,109 @@ mod tests {
         wrong.ota.as_mut().unwrap().runtime_abi = 2;
         assert!(offer(wrong, "v1.0.10", &current()).is_err());
         assert!(offer(manifest(), "v1.0.11", &current()).is_err());
+    }
+
+    /// A development release's manifest: `channel: "dev"`, no card image.
+    fn dev_manifest(tag: &str) -> Manifest {
+        let mut dev = manifest();
+        dev.tag = tag.into();
+        dev.channel = Some("dev".into());
+        dev.ota.as_mut().unwrap().launcher.path = format!("launcher/gizlet-launcher-{}.gizlet", &tag[1..]);
+        dev
+    }
+
+    #[test]
+    fn orders_development_releases_below_the_release_they_lead_to() {
+        let v = |text: &str| version(text).unwrap();
+        assert!(v("0.4.58") < v("0.4.59-dev.1"));
+        assert!(v("0.4.59-dev.1") < v("0.4.59-dev.2"));
+        assert!(v("0.4.59-dev.2") < v("0.4.59-dev.10"));
+        assert!(v("0.4.59-dev.10") < v("0.4.59"));
+        assert!(v("0.4.59") < v("0.4.60-dev.1"));
+        assert_eq!(v("0.4.59-dev.3").channel(), Channel::Dev);
+        assert_eq!(v("0.4.59").channel(), Channel::Stable);
+        for wrong in ["0.4", "0.4.59-rc.1", "0.4.59-dev", "0.4.59-dev.01", "0.4.059", "0.4.59-dev.1.2", "v0.4.59"] {
+            assert_eq!(version(wrong), None, "{wrong}");
+        }
+        assert!(valid_tag("v0.4.59-dev.2") && valid_generation("v0.4.59-dev.2.a1B2c3"));
+        assert_eq!(tag_from_version("0.4.59-dev.2").as_deref(), Some("v0.4.59-dev.2"));
+    }
+
+    #[test]
+    fn reads_development_bundles_and_runtime_tags() {
+        let work = Temp::new(&std::env::temp_dir().join("gizlet-dev-tags.XXXXXX")).unwrap();
+        fs::write(work.0.join("release-tag"), "v0.4.59-dev.2\n").unwrap();
+        assert_eq!(runtime_release_tag(&work.0).as_deref(), Some("v0.4.59-dev.2"));
+        fs::write(work.0.join("manifest"), "gizlet-launcher-2 0.4.59-dev.2 aarch64-unknown-linux-gnu runtime-1\n").unwrap();
+        assert_eq!(launcher_bundle_version(&work.0).as_deref(), Some("0.4.59-dev.2"));
+    }
+
+    #[test]
+    fn offers_development_releases_by_semver() {
+        let mut installed = current();
+        installed.launcher = "1.0.9".into();
+        let update = offer(dev_manifest("v1.0.10-dev.4"), "v1.0.10-dev.4", &installed).unwrap().unwrap();
+        assert!(update.launcher_changed);
+        installed.launcher = "1.0.10-dev.4".into();
+        assert!(offer(dev_manifest("v1.0.10-dev.4"), "v1.0.10-dev.4", &installed).unwrap().is_none());
+        // The stable release a dev build led to is newer; an older dev build is not.
+        assert!(offer(manifest(), "v1.0.10", &installed).unwrap().unwrap().launcher_changed);
+        installed.launcher = "1.0.10".into();
+        assert!(offer(dev_manifest("v1.0.10-dev.9"), "v1.0.10-dev.9", &installed).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_release_says_whether_it_is_a_development_one() {
+        // A dev tag needs the dev manifest, and a stable one must not claim to be dev.
+        let mut unlabelled = dev_manifest("v1.0.10-dev.4");
+        unlabelled.channel = None;
+        assert!(offer(unlabelled, "v1.0.10-dev.4", &current()).is_err());
+        let mut relabelled = manifest();
+        relabelled.channel = Some("dev".into());
+        assert!(offer(relabelled, "v1.0.10", &current()).is_err());
+        let mut stable = manifest();
+        stable.channel = Some("stable".into());
+        assert!(offer(stable, "v1.0.10", &current()).is_ok());
+        // The dev manifest as dev-release.yml writes it: a channel and no boards.
+        let written: Manifest = serde_json::from_str(r#"{"schema_version":1,"tag":"v0.4.59-dev.2","channel":"dev","commit":"0123456789abcdef0123456789abcdef01234567",
+            "runtime":{"arm64":"runtime/gizlet-runtime-1.sqfs"},"launcher":{"arm64":"launcher/gizlet-launcher-0.4.59-dev.2.gizlet"},
+            "ota":{"protocol":2,"arch":"aarch64","runtime_abi":1,
+              "runtime":{"path":"runtime/gizlet-runtime-1.sqfs","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":1},
+              "launcher":{"path":"launcher/gizlet-launcher-0.4.59-dev.2.gizlet","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","bytes":1}}}"#).unwrap();
+        let mut installed = current();
+        installed.launcher = "0.4.58".into();
+        assert_eq!(offer(written, "v0.4.59-dev.2", &installed).unwrap().unwrap().tag, "v0.4.59-dev.2");
+    }
+
+    #[test]
+    fn asks_for_development_releases_only_on_dev() {
+        assert_eq!(latest_url("https://gizlet.io", Channel::Stable), "https://gizlet.io/api/v1/os/releases/latest");
+        assert_eq!(latest_url("https://gizlet.cc", Channel::Dev), "https://gizlet.cc/api/v1/os/releases/latest?channel=dev");
+    }
+
+    #[test]
+    fn keeps_the_newest_stable_generation() {
+        let work = Temp::new(&std::env::temp_dir().join("gizlet-generations.XXXXXX")).unwrap();
+        assert_eq!(newest_stable_generation(&work.0), None);
+        for name in ["v0.4.57.aaaaaa", "v0.4.58.bbbbbb", "v0.4.59-dev.3.cccccc", "v0.4.59-dev.4.dddddd", ".stage.eeeeee", "v0.4.99.bad"] {
+            fs::create_dir(work.0.join(name)).unwrap();
+            fs::write(work.0.join(name).join("confirmed"), "").unwrap();
+        }
+        fs::write(work.0.join("v0.5.0.ffffff"), "a file, not a generation").unwrap();
+        // A newer stable release that was rolled back has no mark: never the one to go back to.
+        fs::create_dir(work.0.join("v0.4.60.gggggg")).unwrap();
+        assert_eq!(newest_stable_generation(&work.0).as_deref(), Some("v0.4.58.bbbbbb"));
+    }
+
+    #[test]
+    fn the_system_channel_is_stable_unless_set_to_dev() {
+        let work = Temp::new(&std::env::temp_dir().join("gizlet-channel.XXXXXX")).unwrap();
+        assert_eq!(read_channel(&work.0), Channel::Stable);
+        write_channel(&work.0, Channel::Dev).unwrap();
+        assert_eq!(fs::read_to_string(work.0.join("device/settings/system-channel")).unwrap(), "dev\n");
+        assert_eq!(read_channel(&work.0), Channel::Dev);
+        fs::write(work.0.join("device/settings/system-channel"), "beta\n").unwrap();
+        assert_eq!(read_channel(&work.0), Channel::Stable);
     }
 
     #[test]

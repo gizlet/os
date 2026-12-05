@@ -14,7 +14,7 @@ use crate::i18n::T;
 use crate::input::Action;
 use crate::settings::Language;
 use gizlet_launcher::apps::{Kind, Library};
-use gizlet_launcher::store::{Account, Detail, DeviceCode, Error, Featured, Origin, Progress, Store, Summary, UpdateStatus};
+use gizlet_launcher::store::{Account, Channel, Channels, Detail, DeviceCode, Error, Featured, Origin, Progress, Store, Summary, UpdateStatus};
 use gizlet_launcher::store_jobs::{Job, Operation, Request, Snapshot};
 #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
 use gizlet_launcher::store_jobs::Queue;
@@ -129,6 +129,8 @@ pub struct DetailView {
     pub about_steps: std::cell::Cell<usize>,
     /// The link whose QR code is shown full screen.
     pub qr: Option<usize>,
+    /// The channel Install installs from, chosen on the page before it is installed.
+    pub channel: Option<Channel>,
 }
 
 impl DetailView {
@@ -172,12 +174,17 @@ struct ReturnSearch {
 /// What the gizlet page offers, by what is installed and what the Store does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Offer {
-    Install,
-    Update(String),
+    /// Installs it from this channel.
+    Install(Channel),
+    /// Updates it to this version; back to an older stable one when the flag says so.
+    Update(String, bool),
     Open,
     Manage,
     Uninstall,
     CancelDownload(String),
+    /// The update channel the Store follows for it: A switches it. None for a gizlet that has
+    /// only development releases, which nothing can switch.
+    Channel(Option<Channel>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,8 +288,11 @@ pub enum Art {
 /// What a worker finished.
 enum Done {
     Home(Result<Featured, Error>),
-    Updates(Result<Vec<UpdateStatus>, Error>),
+    /// Which check, and what it found: a check older than the last one asked is dropped.
+    Updates(u64, Result<Vec<UpdateStatus>, Error>),
     Detail(String, Result<Box<Detail>, Error>),
+    /// What each channel offers of the gizlet from this repository, for its menu.
+    Channels(String, Result<Option<Channels>, Error>),
     Search(String, Result<Vec<Summary>, Error>),
     /// A link looked up: which lookup, and the repository it leads to.
     Resolved(u64, Result<String, Error>),
@@ -308,6 +318,8 @@ pub struct SigningIn {
 pub enum Note {
     Cancelled(String),
     Installed { name: String, kind: Kind, updated: bool },
+    /// The Store follows this channel for it now; its updates are being checked.
+    ChannelSet { name: String, channel: Channel },
     Removed(String),
     Failed(Error),
     /// A link led to this repository: open its page.
@@ -330,7 +342,13 @@ pub struct Storefront {
     /// The lists are being read: one request at a time writes the saved copy.
     home_pending: bool,
     pub updates: Vec<UpdateStatus>,
+    /// Updates are being checked.
+    pub checking: bool,
+    /// The last update check asked for; one that finishes after a newer was asked is dropped.
+    updates_asked: u64,
     pub origins: BTreeMap<String, Origin>,
+    /// What each channel offers of installed gizlets, by repository, as their menus ask.
+    pub channels: HashMap<String, Load<Option<Channels>>>,
     /// The tabs, every one of [`RowKind::ALL`] once the lists are read.
     pub rows: Vec<Row>,
     /// The focused slot in each tab.
@@ -414,6 +432,7 @@ impl Storefront {
                     qr: None,
                     about_step: detail.about_step,
                     about_steps: std::cell::Cell::new(0),
+                    channel: None,
                 });
             }
         }
@@ -444,6 +463,9 @@ impl Storefront {
             home_asked: f64::NEG_INFINITY,
             home_pending: false,
             updates: Vec::new(),
+            checking: false,
+            updates_asked: 0,
+            channels: HashMap::new(),
             rows: Vec::new(),
             cols: Vec::new(),
             tab: 0,
@@ -546,6 +568,8 @@ impl Storefront {
         self.home_asked = f64::NEG_INFINITY;
         self.home_pending = false;
         self.updates.clear();
+        self.checking = false;
+        self.channels.clear();
         self.resolving = None;
         self.art.clear();
         self.art_queue.clear();
@@ -635,9 +659,29 @@ impl Storefront {
         self.origins = self.store.origins();
     }
 
-    fn check_updates(&self) {
-        let prefix = self.prefix.clone();
-        self.spawn(move |store| Done::Updates(store.updates(&Library::new(prefix))));
+    /// Checks every installed gizlet from the Store for an update on its channel.
+    pub fn check_updates(&mut self) {
+        self.checking = true;
+        self.updates_asked += 1;
+        let (seq, prefix) = (self.updates_asked, self.prefix.clone());
+        self.spawn(move |store| Done::Updates(seq, store.updates(&Library::new(prefix))));
+    }
+
+    /// Asks what each channel offers of the gizlet from `repo`, unless that is on its way; what
+    /// was known shows meanwhile.
+    pub fn want_channels(&mut self, repo: &str) {
+        match self.channels.get(repo) {
+            Some(Load::Loading) => return,
+            Some(Load::Ready(_)) => {}
+            _ => {
+                self.channels.insert(repo.to_string(), Load::Loading);
+            }
+        }
+        let repo = repo.to_string();
+        self.spawn(move |store| {
+            let got = store.detail(&repo).map(|d| d.summary.channels);
+            Done::Channels(repo, got)
+        });
     }
 
     pub fn loading(&self) -> bool {
@@ -669,12 +713,24 @@ impl Storefront {
                         self.home = Load::Failed(error);
                     }
                 }
-                Done::Updates(Ok(updates)) => {
+                // A check asked before a channel switch answers for the channel followed then.
+                Done::Updates(seq, _) if seq != self.updates_asked => {}
+                Done::Updates(_, Ok(updates)) => {
+                    self.checking = false;
                     self.refresh_origins();
                     self.updates = updates;
                     self.rebuild();
                 }
-                Done::Updates(Err(_)) => {}
+                Done::Updates(_, Err(_)) => self.checking = false,
+                Done::Channels(repo, result) => match result {
+                    Ok(channels) => {
+                        self.channels.insert(repo, Load::Ready(channels));
+                    }
+                    Err(_) if matches!(self.channels.get(&repo), Some(Load::Ready(_))) => {}
+                    Err(error) => {
+                        self.channels.insert(repo, Load::Failed(error));
+                    }
+                },
                 Done::Detail(repo, result) => {
                     if let Some(detail) = self.detail.as_mut().filter(|d| d.repo == repo) {
                         detail.data = match result {
@@ -775,6 +831,7 @@ impl Storefront {
                 }
                 notes.push(match done.result {
                     Ok(_) if done.job.removing => Note::Removed(done.job.name),
+                    Ok(_) if done.job.switching.is_some() => Note::ChannelSet { name: done.job.name, channel: done.job.switching.unwrap_or_default() },
                     Ok(kind) => Note::Installed { name: done.job.name, kind, updated: done.updated },
                     Err(Error::Cancelled) => Note::Cancelled(done.job.name),
                     Err(error) => Note::Failed(error),
@@ -924,6 +981,7 @@ impl Storefront {
             qr: None,
             about_step: 0,
             about_steps: std::cell::Cell::new(0),
+            channel: None,
         });
         self.want_detail_art();
         let repo = repo.to_string();
@@ -960,18 +1018,70 @@ impl Storefront {
             };
         }
         let Some(summary) = detail.summary() else { return Vec::new() };
+        // Servers from before channels do not say what each offers: the page then offers none.
+        let channels = detail.data.ready().and_then(|d| d.summary.channels.as_ref());
+        let dev_only = channels.is_some_and(|c| c.dev_only());
         let Some(kind) = installed else {
+            // The page describes the newest stable release, else the newest dev one: a newer dev
+            // release may have a package for this device when that one does not, so the channel
+            // can still be chosen and Install asks the Store on dev.
             let available = detail.data.ready().is_none_or(|d| d.package_here().is_some());
-            return if available { vec![Offer::Install] } else { Vec::new() };
+            let dev_newer = channels.is_some_and(|c| c.dev.is_some() && !c.dev_only());
+            let channel = self.detail_channel();
+            let mut offers = Vec::new();
+            if available || (dev_newer && channel == Channel::Dev) {
+                offers.push(Offer::Install(channel));
+            }
+            if channels.is_some() && (available || dev_newer) {
+                offers.push(Offer::Channel((!dev_only).then_some(channel)));
+            }
+            return offers;
         };
         let mut offers = Vec::new();
-        let from_here = self.origins.get(&summary.id).is_some_and(|o| o.repo.eq_ignore_ascii_case(&detail.repo));
-        if let Some(update) = self.updates.iter().find(|u| u.id == summary.id && u.has_update()).filter(|_| from_here) {
-            offers.push(Offer::Update(update.version.clone().unwrap_or_default()));
+        let origin = self.origins.get(&summary.id).filter(|o| o.repo.eq_ignore_ascii_case(&detail.repo));
+        if let Some(update) = self.updates.iter().find(|u| u.id == summary.id && u.has_update()).filter(|_| origin.is_some()) {
+            offers.push(Offer::Update(update.version.clone().unwrap_or_default(), update.is_downgrade()));
         }
         offers.push(if kind == Kind::Service { Offer::Manage } else { Offer::Open });
         offers.push(Offer::Uninstall);
+        if let Some(origin) = origin.filter(|_| channels.is_some()) {
+            // One that has only development releases still switches: to wait for its first stable one.
+            offers.push(Offer::Channel(Some(origin.channel)));
+        }
         offers
+    }
+
+    /// The channel Install on the open page installs from: the one chosen there, else dev for a
+    /// gizlet that has only development releases, else stable.
+    pub fn detail_channel(&self) -> Channel {
+        let Some(detail) = &self.detail else { return Channel::Stable };
+        // The list's card says so too, before the page arrives.
+        let dev_only = detail.summary().is_some_and(Summary::dev_only);
+        if dev_only {
+            return Channel::Dev;
+        }
+        detail.channel.unwrap_or_default()
+    }
+
+    /// Switches the channel on the open page: before installing, what Install installs; once
+    /// installed from it, the channel the Store follows for it.
+    pub fn switch_detail_channel(&mut self, installed: Option<Kind>, name: &str) -> Result<usize, Error> {
+        let Some(detail) = &self.detail else { return Ok(0) };
+        let Some(summary) = detail.summary().cloned() else { return Ok(0) };
+        let repo = detail.repo.clone();
+        if installed.is_some() {
+            let Some(origin) = self.origins.get(&summary.id).filter(|o| o.repo.eq_ignore_ascii_case(&repo)) else { return Ok(0) };
+            let to = other_channel(origin.channel);
+            return self.set_channel(&repo, &summary.id, name, to);
+        }
+        if summary.dev_only() {
+            return Ok(0);
+        }
+        let to = other_channel(self.detail_channel());
+        if let Some(detail) = self.detail.as_mut() {
+            detail.channel = Some(to);
+        }
+        Ok(0)
     }
 
     /// The gizlet on the open page is installed from somewhere else than its repository.
@@ -1047,9 +1157,21 @@ impl Storefront {
         self.spawn(move |store| Done::Resolved(seq, store.resolve(&link)));
     }
 
-    /// Installs the gizlet on the open page, after what is installing now.
-    pub fn install(&mut self, repo: &str, id: &str, name: &str, kind: Kind) -> Result<usize, Error> {
-        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Install(kind) }])
+    /// Installs the gizlet on the open page, after what is installing now: from dev when chosen,
+    /// else as the Store decides, stable unless the gizlet has only development releases.
+    pub fn install(&mut self, repo: &str, id: &str, name: &str, kind: Kind, channel: Channel) -> Result<usize, Error> {
+        let channel = (channel == Channel::Dev).then_some(Channel::Dev);
+        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Install(kind), channel }])
+    }
+
+    /// Makes the Store follow `channel` for the installed gizlet `id`; its updates are checked again once it does.
+    pub fn set_channel(&mut self, repo: &str, id: &str, name: &str, channel: Channel) -> Result<usize, Error> {
+        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Channel(channel), channel: None }])
+    }
+
+    /// The channel the Store follows for the installed gizlet `id`, when it came from the Store.
+    pub fn channel_of(&self, id: &str) -> Option<Channel> {
+        self.origins.get(id).map(|o| o.channel)
     }
 
     /// Something is installing, updating or removing, or waits to.
@@ -1071,7 +1193,7 @@ impl Storefront {
     }
 
     pub fn remove(&mut self, repo: &str, id: &str, name: &str) -> Result<usize, Error> {
-        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Remove }])
+        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Remove, channel: None }])
     }
 
     /// Queues every update not queued yet; how many were.
@@ -1099,8 +1221,15 @@ impl Storefront {
     }
 }
 
+pub fn other_channel(channel: Channel) -> Channel {
+    match channel {
+        Channel::Stable => Channel::Dev,
+        Channel::Dev => Channel::Stable,
+    }
+}
+
 fn upgrade_request(update: &UpdateStatus, name: &str) -> Request {
-    Request { repo: update.repo.clone(), id: update.id.clone(), name: name.into(), operation: Operation::Upgrade(Box::new(update.clone())) }
+    Request { repo: update.repo.clone(), id: update.id.clone(), name: name.into(), operation: Operation::Upgrade(Box::new(update.clone())), channel: None }
 }
 
 /// An update as a card on the home page.
@@ -1173,6 +1302,7 @@ mod tests {
             can_cancel: true,
             cancelling: false,
             removing: false,
+            switching: None,
         });
         let stale_sender = store.send.clone();
         stale_sender.send(Done::Home(Ok(old.clone()))).unwrap();
@@ -1384,7 +1514,7 @@ mod tests {
     fn the_page_offers_what_fits_what_is_installed() {
         let mut s = front();
         s.open("github.com/o/a", Some(card("a")));
-        assert_eq!(s.offers(None), [Offer::Install]);
+        assert_eq!(s.offers(None), [Offer::Install(Channel::Stable)]);
         // Installed from a file: open it or remove it, but no update from here.
         assert_eq!(s.offers(Some(Kind::App)), [Offer::Open, Offer::Uninstall]);
         assert!(s.other_source(Some(Kind::App)));
@@ -1393,7 +1523,7 @@ mod tests {
             "repo": "github.com/o/a", "id": "dev.a", "installed": "1.0.0", "status": "update", "version": "1.1.0",
             "package": { "file": "a.gzl", "target": "t", "tier": "lite", "size": 1, "sha256": null, "url": null },
         })).unwrap()];
-        assert_eq!(s.offers(Some(Kind::Service)), [Offer::Update("1.1.0".into()), Offer::Manage, Offer::Uninstall]);
+        assert_eq!(s.offers(Some(Kind::Service)), [Offer::Update("1.1.0".into(), false), Offer::Manage, Offer::Uninstall]);
         assert!(!s.other_source(Some(Kind::Service)));
         s.move_detail(Action::Right, 3);
         s.move_detail(Action::Right, 3);
@@ -1431,6 +1561,7 @@ mod tests {
             id: "dev.a".into(),
             name: "A".into(),
             operation: Operation::Install(Kind::App),
+            channel: None,
         });
         let cancel = [Offer::CancelDownload(job.id.clone())];
         store.queue.push(job.clone());
@@ -1463,6 +1594,97 @@ mod tests {
         assert!(store.offers(None).is_empty());
 
         store.job = None;
-        assert_eq!(store.offers(None), [Offer::Install]);
+        assert_eq!(store.offers(None), [Offer::Install(Channel::Stable)]);
+    }
+
+    fn page(channels: serde_json::Value) -> Detail {
+        serde_json::from_value(serde_json::json!({
+            "repo": "github.com/o/a", "id": "dev.a", "name": "A", "description": null, "category": "game", "color": null, "license": null,
+            "device_icon_url": null, "device_cover_url": null, "version": "0.2.2", "updated_at": null, "channels": channels,
+            "packages": [{ "file": "a.gzl", "target": gizlet_launcher::apps::device_target(), "tier": "lite", "size": 1, "sha256": null, "url": null }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_page_chooses_the_channel_to_install_from() {
+        let mut s = front();
+        s.open("github.com/o/a", Some(card("a")));
+        s.detail.as_mut().unwrap().data = Load::Ready(page(serde_json::json!({ "stable": { "version": "0.2.2" }, "dev": { "version": "0.2.3-dev.41" } })));
+        assert_eq!(s.offers(None), [Offer::Install(Channel::Stable), Offer::Channel(Some(Channel::Stable))]);
+        // Before it is installed, the channel only changes what Install installs.
+        assert_eq!(s.switch_detail_channel(None, "A").unwrap(), 0);
+        assert!(s.queue.is_empty());
+        assert_eq!(s.offers(None), [Offer::Install(Channel::Dev), Offer::Channel(Some(Channel::Dev))]);
+        s.install("github.com/o/a", "dev.a", "A", Kind::App, s.detail_channel()).unwrap();
+        assert_eq!(s.queue.len(), 1);
+
+        // A gizlet with only development releases says so, and installs them: from the list's card
+        // while its page loads, or if it does not.
+        let mut s = front();
+        let mut preview = card("a");
+        preview.channels = Some(serde_json::from_value(serde_json::json!({ "stable": null, "dev": { "version": "0.1.0-dev.12" } })).unwrap());
+        s.open("github.com/o/a", Some(preview));
+        assert_eq!(s.offers(None), [Offer::Install(Channel::Dev)]);
+        s.detail.as_mut().unwrap().data = Load::Failed(Error::Offline);
+        assert_eq!(s.detail_channel(), Channel::Dev);
+        s.detail.as_mut().unwrap().data = Load::Ready(page(serde_json::json!({ "stable": null, "dev": { "version": "0.1.0-dev.12" } })));
+        assert_eq!(s.offers(None), [Offer::Install(Channel::Dev), Offer::Channel(None)]);
+        s.switch_detail_channel(None, "A").unwrap();
+        assert_eq!(s.detail_channel(), Channel::Dev, "nothing switches it");
+
+        // A server from before channels: no channel to choose.
+        let mut s = front();
+        s.open("github.com/o/a", Some(card("a")));
+        s.detail.as_mut().unwrap().data = Load::Ready(page(serde_json::Value::Null));
+        assert_eq!(s.offers(None), [Offer::Install(Channel::Stable)]);
+    }
+
+    #[test]
+    fn an_update_check_older_than_the_last_asked_is_dropped() {
+        let mut s = front();
+        s.updates_asked = 2;
+        s.checking = true;
+        let stale = vec![serde_json::from_value::<UpdateStatus>(serde_json::json!({
+            "repo": "github.com/o/a", "id": "dev.a", "installed": "0.2.3-dev.41", "status": "current", "channel": "dev",
+        })).unwrap()];
+        s.send.send(Done::Updates(1, Ok(stale))).unwrap();
+        s.poll();
+        assert!(s.updates.is_empty() && s.checking, "the answer for the channel followed before is dropped");
+        s.send.send(Done::Updates(2, Ok(Vec::new()))).unwrap();
+        s.poll();
+        assert!(!s.checking);
+    }
+
+    #[test]
+    fn a_dev_release_with_a_package_here_can_be_chosen_when_the_stable_one_has_none() {
+        let mut s = front();
+        s.open("github.com/o/a", Some(card("a")));
+        let mut stable_elsewhere = page(serde_json::json!({ "stable": { "version": "0.2.2" }, "dev": { "version": "0.3.0-dev.4" } }));
+        stable_elsewhere.packages[0].target = "riscv64gc-unknown-linux-gnu".into();
+        s.detail.as_mut().unwrap().data = Load::Ready(stable_elsewhere);
+        assert_eq!(s.offers(None), [Offer::Channel(Some(Channel::Stable))]);
+        s.switch_detail_channel(None, "A").unwrap();
+        assert_eq!(s.offers(None), [Offer::Install(Channel::Dev), Offer::Channel(Some(Channel::Dev))]);
+    }
+
+    #[test]
+    fn an_installed_gizlet_switches_channel_through_the_queue() {
+        let mut s = front();
+        s.open("github.com/o/a", Some(card("a")));
+        s.detail.as_mut().unwrap().data = Load::Ready(page(serde_json::json!({ "stable": { "version": "0.2.2" }, "dev": { "version": "0.2.3-dev.41" } })));
+        s.origins.insert("dev.a".into(), serde_json::from_value(serde_json::json!({ "repo": "github.com/o/a", "version": "0.2.3-dev.41", "tag": "v0.2.3-dev.41", "sha256": "0", "channel": "dev" })).unwrap());
+        assert_eq!(s.channel_of("dev.a"), Some(Channel::Dev));
+        // Back on stable, the update the Store offers is older: the page says so.
+        s.updates = vec![serde_json::from_value(serde_json::json!({
+            "repo": "github.com/o/a", "id": "dev.a", "installed": "0.2.3-dev.41", "status": "update", "version": "0.2.2", "downgrade": true,
+            "package": { "file": "a.gzl", "target": "t", "tier": "lite", "size": 1, "sha256": null, "url": null },
+        })).unwrap()];
+        assert_eq!(s.offers(Some(Kind::App)), [Offer::Update("0.2.2".into(), true), Offer::Open, Offer::Uninstall, Offer::Channel(Some(Channel::Dev))]);
+        // Switching is a job for the Store's queue, which writes origins.json under its lock.
+        s.switch_detail_channel(Some(Kind::App), "A").unwrap();
+        assert_eq!(s.queue.len(), 1);
+        assert_eq!(s.queue[0].switching, Some(Channel::Stable));
+        assert!(!s.queue[0].can_cancel);
     }
 }

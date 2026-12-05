@@ -3,21 +3,63 @@
 set -eu
 export LC_ALL=C
 umask 077
-# Each installed release is a version folder here. The device setting
-# allowed_signers trusts another signing key.
+# Each installed release is a version folder here: MAJOR.MINOR.PATCH, or
+# MAJOR.MINOR.PATCH-dev.N from the dev channel. The device setting
+# allowed_signers trusts another signing key, and system-channel (stable or
+# dev, stable when missing) chooses which releases the boot may select.
 releases=/data/device/launcher-releases
 factory=/usr/lib/gizlet/launcher
 active=/run/gizlet-launcher-release
 ready=/run/gizlet-data.ready
 runtime=/data/device/runtime
 trusted=/data/device/settings/allowed_signers
+channel_setting=/data/device/settings/system-channel
 namespace=gizlet-launcher
 max_bytes=67108864
 
 fail() { printf 'gizlet: %s\n' "$*" >&2; exit 1; }
 valid_version() {
-    case $1 in ''|*[!0-9.]*) return 1 ;; esac
-    printf '%s\n' "$1" | grep -Exq '(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}'
+    case $1 in ''|*[!0-9.dev-]*) return 1 ;; esac
+    printf '%s\n' "$1" | grep -Exq '(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}(-dev\.(0|[1-9][0-9]{0,8}))?'
+}
+stable_version() {
+    case $1 in *-*) return 1 ;; esac
+    valid_version "$1"
+}
+# The system update channel: dev only when the setting says so.
+system_channel() {
+    if [ -f "$channel_setting" ] && [ "$(head -c 16 "$channel_setting" | tr -d '\n')" = dev ]; then
+        echo dev
+    else
+        echo stable
+    fi
+}
+on_channel() {
+    [ "$2" = dev ] || stable_version "$1"
+}
+# A fixed-width key that sorts valid versions as SemVer orders them: a
+# release above its dev builds, which sort by N. sort -V puts 0.4.58-dev.1
+# after 0.4.58, so it cannot order them.
+version_key() {
+    core=${1%%-*}
+    major=${core%%.*}
+    minor=${core#*.}
+    patch=${minor#*.}
+    minor=${minor%%.*}
+    case $1 in
+        *-dev.*) printf '%09d.%09d.%09d.0.%09d\n' "$major" "$minor" "$patch" "${1##*-dev.}" ;;
+        *) printf '%09d.%09d.%09d.1.%09d\n' "$major" "$minor" "$patch" 0 ;;
+    esac
+}
+# Prints the valid versions read from standard input, newest first.
+sort_versions() {
+    while IFS= read -r line; do
+        printf '%s %s\n' "$(version_key "$line")" "$line"
+    done | sort -r | cut -d ' ' -f 2
+}
+# Whether version $1 is newer than version $2.
+newer_version() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort_versions | head -n 1)" = "$1" ]
 }
 manifest() { printf 'gizlet-launcher-2 %s aarch64-unknown-linux-gnu runtime-1\n' "$1"; }
 regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
@@ -30,24 +72,35 @@ EOF
         regular "$1/$file" && [ -x "$1/$file" ] || return 1
     done
 }
+# The complete releases installed, newest first: on the channel $1 (stable
+# or dev), or every one without it.
 installed_versions() {
     for dir in "$releases"/*; do
         version=${dir##*/}
-        if valid_version "$version" && release_ready "$dir" "$version"; then
+        if valid_version "$version" && { [ "$#" -eq 0 ] || on_channel "$version" "$1"; } &&
+            release_ready "$dir" "$version"; then
             printf '%s\n' "$version"
         fi
-    done | sort -Vr
+    done | sort_versions
 }
 lock_releases() {
     [ -f "$ready" ] || fail 'the data partition is not mounted'
     exec 9>/run/gizlet-launcher.lock
     flock -x 9
 }
+# Keeps the three newest releases on the system update channel, the newest
+# stable one, so a device back on stable starts it without a download, and
+# the active release $1.
 prune() {
+    channel=$(system_channel)
+    newest_stable=$(installed_versions stable | head -n 1)
     count=0
     for old_version in $(installed_versions); do
-        count=$((count + 1))
-        if [ "$count" -gt 3 ] && [ "$old_version" != "$1" ]; then
+        if on_channel "$old_version" "$channel"; then
+            count=$((count + 1))
+            [ "$count" -le 3 ] && continue
+        fi
+        if [ "$old_version" != "$1" ] && [ "$old_version" != "$newest_stable" ]; then
             rm -rf -- "${releases:?}/${old_version:?}"
         fi
     done
@@ -57,11 +110,10 @@ select_release() {
     [ ! -e "$active" ] || return 0
     version=factory
     if [ -x "$runtime/1-current/bin/gizlet-run" ] || [ -x "$runtime/1/bin/gizlet-run" ]; then
-        newest=$(installed_versions | head -n 1)
+        newest=$(installed_versions "$(system_channel)" | head -n 1)
         if [ -n "$newest" ]; then
             factory_version=$("$factory/bin/cli" ota factory-version)
-            if ! valid_version "$factory_version" ||
-                [ "$(printf '%s\n' "$factory_version" "$newest" | sort -V | tail -n 1)" = "$newest" ]; then
+            if ! valid_version "$factory_version" || ! newer_version "$factory_version" "$newest"; then
                 version=$newest
             fi
         fi

@@ -511,4 +511,8 @@ fn package_tile(ui: &mut Ui, p: &mut Painter, app: &App, package: &Package, shap
     } else {
         shape.border(p);
     }
+    // Kids mode leaves out what only the gizlet's menu changes.
+    if app.page() != Page::Kids && app.follows_dev(package.id()) {
+        shape.label_badge(p, "DEV");
+    }
 }

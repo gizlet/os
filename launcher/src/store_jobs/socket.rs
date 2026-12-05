@@ -174,8 +174,8 @@ mod tests {
         lock.lock().unwrap();
         let store = Store::with_api(&library, "http://127.0.0.1:9");
         let queue = Queue::new(prefix.clone(), Some(store));
-        let install = || Request { repo: "github.com/test/active".into(), id: "dev.test.active".into(), name: "Active".into(), operation: Operation::Install(Kind::App) };
-        let remove = Request { repo: "github.com/test/next".into(), id: "dev.test.next".into(), name: "Next".into(), operation: Operation::Remove };
+        let install = || Request { repo: "github.com/test/active".into(), id: "dev.test.active".into(), name: "Active".into(), operation: Operation::Install(Kind::App), channel: None };
+        let remove = Request { repo: "github.com/test/next".into(), id: "dev.test.next".into(), name: "Next".into(), operation: Operation::Remove, channel: None };
         let accepted: Vec<crate::store_jobs::Job> = send(&queue, Command::Submit(vec![remove, install(), install()]));
         assert_eq!(accepted.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(), ["dev.test.next", "dev.test.active"]);
         let deadline = Instant::now() + Duration::from_secs(3);
