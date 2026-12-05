@@ -1288,6 +1288,10 @@ pub fn opened(ui: &mut Ui, app: &App, page: Page) {
         if let Some(rect) = ui.card_rect.take() {
             ui.expand = Some((rect, app.time));
         }
+    } else if !matches!(page, Page::Store | Page::StoreSearch) {
+        // Away from the Store, its last card is gone: a page opened from an
+        // installed gizlet's details does not grow out of it.
+        ui.card_rect = None;
     }
 }
 

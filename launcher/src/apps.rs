@@ -193,6 +193,11 @@ impl Manifest {
         localized(&self.names, lang).unwrap_or(&self.name)
     }
 
+    /// The description in `lang`, else the default one, unless there is none.
+    pub fn description_for(&self, lang: &str) -> Option<&str> {
+        localized(&self.descriptions, lang).or(self.description.as_deref()).filter(|text| !text.trim().is_empty())
+    }
+
     /// `#RRGGBB` as RGB.
     pub fn rgb(&self) -> Option<[u8; 3]> {
         let hex = self.color.as_deref()?.strip_prefix('#')?;
@@ -215,6 +220,16 @@ pub fn kind_word(kind: Kind) -> &'static str {
 
 pub fn not_an_app(manifest: &Manifest) -> String {
     format!("{0} is a service, not an app; start it with `gizlet service start {0}`", manifest.id)
+}
+
+/// The bytes of every file under `dir`, links not followed. What cannot be read counts nothing.
+pub fn disk_size(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    entries.flatten().map(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => disk_size(&entry.path()),
+        Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |meta| meta.len()),
+        _ => 0,
+    }).sum()
 }
 
 fn localized<'a>(map: &'a BTreeMap<String, String>, lang: &str) -> Option<&'a str> {

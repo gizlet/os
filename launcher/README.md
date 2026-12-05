@@ -7,13 +7,15 @@ Pages are laid out in logical units: the screen is 720 units tall and at least 9
 | Page | What it does |
 | --- | --- |
 | Home | Starred apps and services, with Games, Apps, Services, Store, Button Test, Settings and Power icons below |
-| Games, Apps | Each grid shows installed programs in its category. Press A to launch the selected program. |
-| Services | A grid of installed `.gzl` background services. Press A to see the selected service's status, running and start-at-boot controls. |
+| Games, Apps | Each grid shows installed programs in its category. Press A to launch the selected program, or Y for its details. |
+| Services | A grid of installed `.gzl` background services. Press A or Y to see the selected service's status, running and start-at-boot controls, and its details. |
 | Store | Featured cards and lists from gizlet.io, updates, search (Y), lookup by GitHub repository or Short ID (X), and each gizlet's page |
 | Settings | Network, Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, printers, system information and updates, the Gizlet account and apps' AI, and profiles with optional parental controls |
 | Button test | A handheld drawn from primitives that lights up with every button, stick and trigger; hold Back to leave |
 
 Use the direction buttons to move through either grid and L/R to change pages. Press X to star or unstar the selected package. The Launcher remembers these choices across restarts, in the current profile. A starred service opens its controls from Home.
+
+Press Y on a package in Games, Apps or Services, or on a starred one on Home, for its details: its name, version and description, whether it is a game, an app or a service, where it came from (its Store repository, or a file installed with `gizlet install`), its size and its ID. An app's details open it, a service's are its controls. Both open its page in the Store when it came from there, and **Uninstall** removes it after asking, as `gizlet uninstall` does: every profile keeps its saves or a service's state. The removal goes through the Store's queue, so the page shows its progress and closes once the package is gone. [Details](src/app.rs)
 
 On Gizlet OS it reads the handheld's controls straight from evdev (BTN_EAST is A, BTN_SOUTH is B), and the volume keys change the volume. **Settings → Network** shows whether the device is online and lists each connection, Wi-Fi, Ethernet or a cellular modem, with its address; **Settings → Wi-Fi** finds and joins wireless networks. Wi-Fi and ssh are switched and the time zone and hostname are set with `gizlet-switch`, which keeps the choice across reboots; the clock redraws in a new zone at once. Missing hardware or drivers are shown as such, as for the R36S's battery and sound today. [System](src/system/linux.rs) · [Controls](src/evdev.rs)
 

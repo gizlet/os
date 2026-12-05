@@ -35,6 +35,8 @@ pub enum Page {
     Apps,
     Services,
     ServiceDetails,
+    /// An installed app's details: what it is, where it came from, opening and uninstalling it.
+    AppDetails,
     /// The Store's home: featured lists and updates.
     Store,
     /// One gizlet's page in the Store.
@@ -228,6 +230,12 @@ pub enum ItemId {
     ServiceBoot(String),
     /// Opens the service's own settings program, which takes the screen.
     ServiceSettings(String),
+    /// Opens the installed app with this ID.
+    PackageOpen(String),
+    /// Opens the Store's page of the repository an installed gizlet came from.
+    PackageStorePage(String),
+    /// Asks before uninstalling the app or service with this ID.
+    PackageUninstall(String),
     /// A profile, by ID: opens what can be done with it.
     Profile(String),
     ProfileCreate,
@@ -321,6 +329,8 @@ pub struct ReturnPage {
     grid_tile: usize,
     grid_id: Option<String>,
     service_id: Option<String>,
+    #[serde(default)]
+    app_id: Option<String>,
     focus: SettingsFocus,
     store: Option<storefront::ReturnStore>,
 }
@@ -724,6 +734,11 @@ pub struct App {
     pub home_tile: usize,
     pub grid_tile: usize,
     service_id: Option<String>,
+    /// The app whose details are open.
+    app_id: Option<String>,
+    /// The package folder of the open details and its size, once a worker has measured it.
+    package_size: Option<(PathBuf, Option<u64>)>,
+    size_work: Option<Receiver<(PathBuf, u64)>>,
     library: Library,
     apps_stamp: Option<std::time::SystemTime>,
     /// Set when the launcher should quit, as when it hands the screen to an app.
@@ -798,6 +813,7 @@ impl App {
                 .and_then(|page| self.grid_packages_on(*page).nth(self.grid_tile))
                 .map(|package| package.id().to_owned()),
             service_id: self.service_id.clone(),
+            app_id: self.app_id.clone(),
             focus: self.focus.clone(),
             store: self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreSearch | Page::StoreDetail))
                 .then(|| self.store.return_state()),
@@ -819,6 +835,7 @@ impl App {
         self.home_tile = saved.home_tile;
         self.grid_tile = saved.grid_tile;
         self.service_id = saved.service_id;
+        self.app_id = saved.app_id;
         self.focus = saved.focus;
         if self.pages.contains(&Page::ServiceDetails) || self.pages.contains(&Page::Services)
             || self.settings.favorites.iter().any(|id| !self.apps.iter().any(|package| package.id() == id))
@@ -828,6 +845,10 @@ impl App {
         if self.pages.contains(&Page::ServiceDetails) && self.selected_service().is_none() {
             self.pages.truncate(self.pages.iter().position(|page| *page == Page::ServiceDetails).unwrap_or(1));
             self.service_id = None;
+        }
+        if self.pages.contains(&Page::AppDetails) && self.selected_app().is_none() {
+            self.pages.truncate(self.pages.iter().position(|page| *page == Page::AppDetails).unwrap_or(1));
+            self.app_id = None;
         }
         if self.kids {
             let packages = self.kids_apps();
@@ -894,6 +915,9 @@ impl App {
             home_tile: 0,
             grid_tile: 0,
             service_id: None,
+            app_id: None,
+            package_size: None,
+            size_work: None,
             library,
             apps_stamp,
             leave: false,
@@ -1246,6 +1270,7 @@ impl App {
         self.update_services();
         self.update_printers();
         self.update_store();
+        self.update_details();
         self.update_ai();
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
             self.power_after_update = None;
@@ -1966,7 +1991,7 @@ impl App {
             Page::Home => self.home_input(input),
             Page::Games | Page::Apps | Page::Services => self.grid_input(input),
             Page::Settings => self.settings_input(input),
-            Page::ServiceDetails | Page::ProfileDetails => self.details_input(input),
+            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails => self.details_input(input),
             Page::Store => self.store_input(input),
             Page::StoreDetail => self.store_detail_input(input),
             Page::StoreSearch => self.store_search_input(input),
@@ -2150,12 +2175,13 @@ impl App {
                 (Action::Right, HomeRow::Tiles) if tiles > 0 => self.home_tile = (self.home_tile + 1).min(tiles - 1),
                 (Action::Left, HomeRow::Buttons) => self.home_button = (self.home_button + n - 1) % n,
                 (Action::Right, HomeRow::Buttons) => self.home_button = (self.home_button + 1) % n,
-                (Action::A, HomeRow::Tiles) if tiles > 0 => {
+                (Action::A | Action::Y, HomeRow::Tiles) if tiles > 0 => {
                     if let Some(package) = self.favorites().get(self.home_tile) {
-                        let id = package.id().to_owned();
-                        match package.manifest.kind() {
-                            apps::Kind::App => self.launch(&id),
-                            apps::Kind::Service => self.open_service(id),
+                        let (id, kind) = (package.id().to_owned(), package.manifest.kind());
+                        match (a, kind) {
+                            (Action::Y, _) => self.open_details(id, kind),
+                            (_, apps::Kind::App) => self.launch(&id),
+                            (_, apps::Kind::Service) => self.open_service(id),
                         }
                     }
                     return;
@@ -2189,16 +2215,22 @@ impl App {
     }
 
     fn grid_packages_on(&self, page: Page) -> impl Iterator<Item = &apps::App> {
-        let apps = self.apps.iter().filter(move |package| {
-            let origin = self.store.origins.get(package.id());
-            let category = origin.and_then(|origin| origin.category.as_deref()).or(package.manifest.category.as_deref());
-            page == match category {
-                Some("game") => Page::Games,
-                _ => Page::Apps,
-            }
-        });
+        let apps = self.apps.iter().filter(move |package| self.library_page(package) == page);
         let services = if page == Page::Services { self.installed_services() } else { &[] };
         apps.chain(services.iter().map(|service| &service.package))
+    }
+
+    /// Where the library lists `package`: Games, Apps or Services. The Store's
+    /// category for it wins over its manifest's.
+    pub fn library_page(&self, package: &apps::App) -> Page {
+        if package.manifest.kind() == apps::Kind::Service {
+            return Page::Services;
+        }
+        let origin = self.store.origins.get(package.id());
+        match origin.and_then(|origin| origin.category.as_deref()).or(package.manifest.category.as_deref()) {
+            Some("game") => Page::Games,
+            _ => Page::Apps,
+        }
     }
 
     fn grid_package(&self) -> Option<&apps::App> {
@@ -2225,11 +2257,12 @@ impl App {
                     let layout = self.settings.layout;
                     self.grid_tile = grid_step_by(self.grid_tile, count, action, layout.grid_columns(), layout.grid_page_size());
                 }
-                Action::X | Action::A => {
+                Action::X | Action::Y | Action::A => {
                     if let Some(package) = self.grid_package() {
-                        let id = package.id().to_owned();
+                        let (id, kind) = (package.id().to_owned(), package.manifest.kind());
                         match (action, self.page()) {
                             (Action::X, _) => self.toggle_star(id),
+                            (Action::Y, _) => self.open_details(id, kind),
                             (_, Page::Services) => self.open_service(id),
                             _ => self.launch(&id),
                         }
@@ -2479,16 +2512,21 @@ impl App {
             }
             Offer::Open => self.launch(&id),
             Offer::Manage => self.open_service(id),
-            Offer::Uninstall => {
-                let title = if service { T::StoreUninstallServiceConfirm } else { T::StoreUninstallConfirm };
-                let buttons = vec![
-                    (self.t(T::StoreUninstall).into(), DialogAction::StoreRemove { repo, id, name: name.clone() }),
-                    (self.t(T::Cancel).into(), DialogAction::Close),
-                ];
-                self.dialog = Some(Dialog { title: title.fmt(l, &[&name]), buttons, focus: 1, opened: self.time });
-            }
+            Offer::Uninstall => self.ask_uninstall(repo, id, name, service),
             Offer::CancelDownload(_) => unreachable!(),
         }
+    }
+
+    /// Asks before uninstalling, with Cancel focused. `repo` is the
+    /// repository it came from, empty for a gizlet installed from a file.
+    fn ask_uninstall(&mut self, repo: String, id: String, name: String, service: bool) {
+        let title = if service { T::StoreUninstallServiceConfirm } else { T::StoreUninstallConfirm };
+        let title = title.fmt(self.lang(), &[&name]);
+        let buttons = vec![
+            (self.t(T::StoreUninstall).into(), DialogAction::StoreRemove { repo, id, name }),
+            (self.t(T::Cancel).into(), DialogAction::Close),
+        ];
+        self.dialog = Some(Dialog { title, buttons, focus: 1, opened: self.time });
     }
 
     fn store_search_input(&mut self, input: &Input) {
@@ -2524,13 +2562,102 @@ impl App {
         self.focus.item = self.service_items().iter().position(|item| item.id != ItemId::None).unwrap_or(1);
     }
 
+    /// The details of the installed app or service `id`, which Y opens on its tile.
+    fn open_details(&mut self, id: String, kind: apps::Kind) {
+        if kind == apps::Kind::Service {
+            return self.open_service(id);
+        }
+        self.app_id = Some(id);
+        self.push(Page::AppDetails);
+        self.focus.item = self.app_items().iter().position(|item| item.id != ItemId::None).unwrap_or(1);
+    }
+
     pub fn selected_service(&self) -> Option<&Service> {
         let id = self.service_id.as_deref()?;
         self.installed_services().iter().find(|service| service.id() == id)
     }
 
+    pub fn selected_app(&self) -> Option<&apps::App> {
+        let id = self.app_id.as_deref()?;
+        self.apps.iter().find(|app| app.id() == id)
+    }
+
+    /// The installed app or service whose details are open.
+    fn details_package(&self) -> Option<&apps::App> {
+        match self.page() {
+            Page::AppDetails => self.selected_app(),
+            Page::ServiceDetails => self.selected_service().map(|service| &service.package),
+            _ => None,
+        }
+    }
+
     pub fn detail_items(&self) -> Vec<Item> {
-        if self.page() == Page::ProfileDetails { self.profile_details() } else { self.service_items() }
+        match self.page() {
+            Page::ProfileDetails => self.profile_details(),
+            Page::AppDetails => self.app_items(),
+            _ => self.service_items(),
+        }
+    }
+
+    /// Closes an app's or service's details, focusing its tile where they were opened from.
+    fn close_details(&mut self) {
+        let id = match self.pages.pop() {
+            Some(Page::AppDetails) => self.app_id.clone(),
+            _ => self.service_id.clone(),
+        };
+        // A service's details opened again from its Store page keep it for the ones beneath.
+        if !self.pages.contains(&Page::ServiceDetails) {
+            self.service_id = None;
+        }
+        if !self.pages.contains(&Page::AppDetails) {
+            self.app_id = None;
+        }
+        self.package_size = None;
+        self.size_work = None;
+        match self.page() {
+            Page::Games | Page::Apps | Page::Services => self.refocus_grid(id.as_deref()),
+            Page::Home => self.refocus_favorites(id.as_deref()),
+            _ => {}
+        }
+    }
+
+    /// Measures the open details' package off the UI thread, takes in the
+    /// size, and closes details whose gizlet is no longer installed, as
+    /// once it is uninstalled.
+    fn update_details(&mut self) {
+        if let Some(work) = &self.size_work {
+            match work.try_recv() {
+                Ok((dir, size)) => {
+                    self.size_work = None;
+                    if let Some((_, slot)) = self.package_size.as_mut().filter(|(measured, _)| *measured == dir) {
+                        *slot = Some(size);
+                    }
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.size_work = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let gone = match self.page() {
+            Page::AppDetails => self.selected_app().is_none(),
+            // A list that cannot be read says so on the page instead.
+            Page::ServiceDetails => matches!(self.services.list, Some(Ok(_))) && self.selected_service().is_none(),
+            _ => return,
+        };
+        if gone {
+            return self.close_details();
+        }
+        let Some(dir) = self.details_package().map(|package| package.dir.clone()) else { return };
+        if self.package_size.as_ref().is_some_and(|(measured, _)| *measured == dir) {
+            return;
+        }
+        let (send, work) = mpsc::channel();
+        self.package_size = Some((dir.clone(), None));
+        self.size_work = Some(work);
+        std::thread::spawn(move || {
+            let size = apps::disk_size(&dir);
+            let _ = send.send((dir, size));
+        });
     }
 
     fn details_input(&mut self, input: &Input) {
@@ -2544,21 +2671,15 @@ impl App {
                     self.close_profile();
                     return;
                 }
-                Action::B => {
-                    self.pages.pop();
-                    let id = self.service_id.take();
-                    if self.page() == Page::Services {
-                        self.refocus_grid(id.as_deref());
-                    }
-                    return;
-                }
+                Action::B => return self.close_details(),
+                // Through the information below the controls too, as in Settings, so the page scrolls to it.
                 Action::Up => {
-                    if let Some(index) = (0..self.focus.item.min(items.len())).rev().find(|&index| items[index].id != ItemId::None) {
+                    if let Some(index) = (0..self.focus.item.min(items.len())).rev().find(|&index| items[index].focusable()) {
                         self.focus.item = index;
                     }
                 }
                 Action::Down => {
-                    if let Some(index) = (self.focus.item + 1..items.len()).find(|&index| items[index].id != ItemId::None) {
+                    if let Some(index) = (self.focus.item + 1..items.len()).find(|&index| items[index].focusable()) {
                         self.focus.item = index;
                     }
                 }
@@ -2818,6 +2939,22 @@ impl App {
                 self.system.send(Request::Ssh(!current));
             }
             ItemId::ServiceSettings(id) => self.open_service_settings(id),
+            ItemId::PackageOpen(id) => self.launch(id),
+            ItemId::PackageStorePage(repo) => {
+                self.store.enter(self.time);
+                self.store.open(repo, None);
+                self.push(Page::StoreDetail);
+            }
+            ItemId::PackageUninstall(id) => {
+                let installed = self.apps.iter().chain(self.installed_services().iter().map(|service| &service.package))
+                    .find(|package| package.id() == id);
+                if let Some(package) = installed {
+                    let name = package.manifest.name_for(self.lang_code()).to_string();
+                    let service = package.manifest.kind() == apps::Kind::Service;
+                    let repo = self.store.origins.get(id).map(|origin| origin.repo.clone()).unwrap_or_default();
+                    self.ask_uninstall(repo, id.clone(), name, service);
+                }
+            }
             ItemId::ServiceRunning(id) | ItemId::ServiceBoot(id) if !self.services.busy() => {
                 let op = match &item.id {
                     ItemId::ServiceRunning(_) => ServiceOp::Run(id.clone(), !current),
@@ -3663,18 +3800,21 @@ impl App {
             _ => now,
         };
         let manifest = &service.package.manifest;
-        items.push(Item::section(format!("{} · {}", manifest.name_for(self.lang_code()), manifest.version)));
-        if manifest.settings.is_some() {
-            items.push(Item::new(ItemId::ServiceSettings(manifest.id.clone()), t(T::ServiceSettings), ItemValue::Button));
-        } else {
-            items.push(Item::notice(t(T::ServiceNeedsUpdate), t(T::ServiceNeedsUpdateBody)));
-        }
+        self.package_heading(&mut items, &service.package);
         let running = ItemId::ServiceRunning(manifest.id.clone());
         let on = switched(&running, service.state.on());
-        items.push(Item::new(running, t(T::ServiceRunning), ItemValue::Toggle(on)));
-        let boot = ItemId::ServiceBoot(manifest.id.clone());
-        let at_boot = switched(&boot, service.boot);
-        items.push(Item::new(boot, t(T::ServiceAtBoot), ItemValue::Toggle(at_boot)));
+        // While the Store updates or removes it, the service is not started or stopped from here.
+        if self.store.job_for_id(&manifest.id).is_none() {
+            if manifest.settings.is_some() {
+                items.push(Item::new(ItemId::ServiceSettings(manifest.id.clone()), t(T::ServiceSettings), ItemValue::Button));
+            } else {
+                items.push(Item::notice(t(T::ServiceNeedsUpdate), t(T::ServiceNeedsUpdateBody)));
+            }
+            items.push(Item::new(running, t(T::ServiceRunning), ItemValue::Toggle(on)));
+            let boot = ItemId::ServiceBoot(manifest.id.clone());
+            let at_boot = switched(&boot, service.boot);
+            items.push(Item::new(boot, t(T::ServiceAtBoot), ItemValue::Toggle(at_boot)));
+        }
         let state = match &service.state {
             _ if matches!(self.services.switching, Some((ItemId::ServiceRunning(ref id), _)) if *id == manifest.id) => {
                 if on { t(T::ServiceStarting) } else { t(T::ServiceStopping) }
@@ -3687,7 +3827,62 @@ impl App {
             services::State::Failed(why) => T::ServiceFailed.fmt(l, &[why]),
         };
         items.push(Item::info(t(T::BatteryState), state));
+        self.package_items(&mut items, &service.package);
         items
+    }
+
+    /// An installed app's details: opening it, its Store page, uninstalling
+    /// it, and what it is and where it came from.
+    pub fn app_items(&self) -> Vec<Item> {
+        let Some(package) = self.selected_app() else { return Vec::new() };
+        let mut items = Vec::new();
+        self.package_heading(&mut items, package);
+        if self.store.job_for_id(package.id()).is_none() {
+            items.push(Item::new(ItemId::PackageOpen(package.id().into()), self.t(T::Open), ItemValue::Button));
+        }
+        self.package_items(&mut items, package);
+        items
+    }
+
+    /// An installed gizlet's name and version, then its description if it has one.
+    fn package_heading(&self, items: &mut Vec<Item>, package: &apps::App) {
+        let manifest = &package.manifest;
+        items.push(Item::section(format!("{} · {}", manifest.name_for(self.lang_code()), manifest.version)));
+        if let Some(description) = manifest.description_for(self.lang_code()) {
+            items.push(Item::notice(description, ""));
+        }
+    }
+
+    /// What every installed gizlet's details end with: its Store page and
+    /// uninstalling, or the Store's work on it, then its kind, source, size and ID.
+    fn package_items(&self, items: &mut Vec<Item>, package: &apps::App) {
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+        let id = package.id();
+        let origin = self.store.origins.get(id);
+        if let Some((_, status)) = self.store.job_for_id(id) {
+            items.push(Item::new(ItemId::None, status.label(l), ItemValue::Busy));
+        } else {
+            // Details opened from the Store go back to its page with B instead.
+            if let Some(origin) = origin.filter(|_| !self.pages.contains(&Page::StoreDetail)) {
+                items.push(Item::new(ItemId::PackageStorePage(origin.repo.clone()), t(T::StorePage), ItemValue::Button));
+            }
+            items.push(Item::new(ItemId::PackageUninstall(id.into()), t(T::StoreUninstall), ItemValue::Button));
+        }
+        items.push(Item::section(t(T::PackageAbout)));
+        let kind = match self.library_page(package) {
+            Page::Services => T::StoreService,
+            Page::Games => T::StoreGame,
+            _ => T::StoreApp,
+        };
+        items.push(Item::info(t(T::PackageKind), t(kind)));
+        let source = origin.map_or_else(|| t(T::PackageFromFile), |origin| {
+            origin.repo.strip_prefix("github.com/").unwrap_or(&origin.repo).to_string()
+        });
+        items.push(Item::info(t(T::PackageSource), source));
+        let size = self.package_size.as_ref().filter(|(dir, _)| *dir == package.dir).and_then(|(_, size)| *size);
+        items.push(Item::info(t(T::StoreSize), size.map_or_else(|| "…".into(), human_size)));
+        items.push(Item::info(t(T::PackageId), id));
     }
 
     fn update_items(&self, items: &mut Vec<Item>) {
@@ -4641,6 +4836,167 @@ mod tests {
             assert_eq!(app.grid_packages().map(|package| package.id()).collect::<Vec<_>>(), expected);
             app.grid_input(&press(Action::B));
         }
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    /// The value of the details row labeled `label`.
+    fn info(app: &App, items: &[Item], label: T) -> Option<String> {
+        items.iter().find(|item| item.label == app.t(label)).and_then(|item| match &item.value {
+            ItemValue::Info(value) => Some(value.clone()),
+            _ => None,
+        })
+    }
+
+    /// Runs frames until `done`, for up to three seconds.
+    fn wait_for(app: &mut App, done: impl Fn(&App) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !done(app) {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.update(&Input::default(), 0.01);
+        }
+    }
+
+    #[test]
+    fn y_shows_an_installed_apps_details_and_uninstalls_it() {
+        let prefix = test_prefix("app-details");
+        let (stored, sideloaded) = ("dev.example.stored", "dev.example.sideloaded");
+        install_app(&prefix, stored);
+        install_app(&prefix, sideloaded);
+        std::fs::write(prefix.join("device/packages/apps").join(stored).join("data.bin"), [0; 3000]).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.store.origins.insert(stored.into(), serde_json::from_value(serde_json::json!({
+            "repo": "github.com/example/stored", "category": "game",
+            "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
+        })).unwrap());
+
+        // A game from the Store: Y shows where it came from and links its Store page.
+        app.push(Page::Games);
+        app.grid_input(&press(Action::Y));
+        assert_eq!(app.page(), Page::AppDetails);
+        assert_eq!(app.selected_app().unwrap().id(), stored);
+        let items = app.app_items();
+        let actions: Vec<_> = items.iter().map(|item| item.id.clone()).filter(|id| *id != ItemId::None).collect();
+        assert_eq!(actions, [
+            ItemId::PackageOpen(stored.into()),
+            ItemId::PackageStorePage("github.com/example/stored".into()),
+            ItemId::PackageUninstall(stored.into()),
+        ]);
+        assert_eq!(items[app.focus.item].id, ItemId::PackageOpen(stored.into()), "focus starts on Open");
+        assert_eq!(info(&app, &items, T::PackageKind).as_deref(), Some(app.t(T::StoreGame)));
+        assert_eq!(info(&app, &items, T::PackageSource).as_deref(), Some("example/stored"));
+        assert_eq!(info(&app, &items, T::PackageId).as_deref(), Some(stored));
+        wait_for(&mut app, |app| app.package_size.as_ref().is_some_and(|(_, size)| size.is_some()));
+        let size = apps::disk_size(&app.selected_app().unwrap().dir);
+        assert!(size >= 3000);
+        assert_eq!(info(&app, &app.app_items(), T::StoreSize), Some(human_size(size)), "measured off the UI thread");
+        for _ in 0..12 {
+            app.handle_input(&press(Action::Down), 0.01);
+        }
+        assert_eq!(app.app_items()[app.focus.item].label, app.t(T::PackageId), "Down reaches the information at the end");
+        app.handle_input(&press(Action::B), 0.01);
+        assert_eq!(app.page(), Page::Games);
+        assert_eq!(app.grid_package().unwrap().id(), stored);
+        assert!(app.package_size.is_none(), "measured again next time");
+
+        // An app installed from a file has no Store page, and uninstalls from its details.
+        app.handle_input(&press(Action::B), 0.01);
+        app.push(Page::Apps);
+        app.grid_input(&press(Action::Y));
+        assert_eq!(app.selected_app().unwrap().id(), sideloaded);
+        let items = app.app_items();
+        assert!(!items.iter().any(|item| matches!(item.id, ItemId::PackageStorePage(_))));
+        assert_eq!(info(&app, &items, T::PackageSource).as_deref(), Some(app.t(T::PackageFromFile)));
+        assert_eq!(info(&app, &items, T::PackageKind).as_deref(), Some(app.t(T::StoreApp)));
+        app.focus.item = items.iter().position(|item| item.id == ItemId::PackageUninstall(sideloaded.into())).unwrap();
+        app.handle_input(&press(Action::A), 0.01);
+        let dialog = app.dialog.as_ref().expect("uninstalling asks first");
+        assert_eq!(dialog.title, T::StoreUninstallConfirm.fmt(app.lang(), &[sideloaded]));
+        let remove = DialogAction::StoreRemove { repo: String::new(), id: sideloaded.into(), name: sideloaded.into() };
+        assert_eq!(dialog.buttons.iter().map(|button| button.1.clone()).collect::<Vec<_>>(), [remove, DialogAction::Close]);
+        assert_eq!(dialog.focus, 1, "Cancel is focused");
+
+        // Held by another Store command, the removal waits, and the page says so instead of offering anything.
+        let store_dir = Library::new(prefix.clone()).device_dir().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let lock = std::fs::File::create(store_dir.join(".lock")).unwrap();
+        lock.lock().unwrap();
+        app.handle_input(&press(Action::Left), 0.01);
+        app.handle_input(&press(Action::A), 0.01);
+        assert!(app.dialog.is_none());
+        let items = app.app_items();
+        assert!(items.iter().all(|item| item.id == ItemId::None), "{items:?}");
+        assert!(items.iter().any(|item| item.value == ItemValue::Busy));
+        drop(lock);
+        wait_for(&mut app, |app| !app.store.busy());
+        app.apps_stamp = None;
+        app.refresh_apps();
+        app.update(&Input::default(), 0.01);
+        assert_eq!(app.page(), Page::Apps, "the details close once it is gone");
+        assert!(!prefix.join("device/packages/apps").join(sideloaded).exists());
+        assert!(app.toasts.iter().any(|toast| toast.text == T::StoreRemoved.fmt(app.lang(), &[sideloaded])));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn y_on_a_favorite_or_a_service_opens_its_details() {
+        let prefix = test_prefix("favorite-details");
+        let id = "dev.example.favorite";
+        install_app(&prefix, id);
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.settings.favorites = vec![id.into()];
+        app.home_row = HomeRow::Tiles;
+        app.home_input(&press(Action::Y));
+        assert_eq!(app.page(), Page::AppDetails);
+        assert_eq!(app.selected_app().unwrap().id(), id);
+
+        // After an app opened from here quits, its details come back, unless it is gone by then.
+        let saved = serde_json::to_vec(&app.return_page()).unwrap();
+        let mut restored = App::with_prefix(prefix.clone(), None);
+        assert!(restored.restore_page(serde_json::from_slice(&saved).unwrap()));
+        assert_eq!(restored.page(), Page::AppDetails);
+        assert_eq!(restored.selected_app().unwrap().id(), id);
+        let mut old = serde_json::to_value(app.return_page()).unwrap();
+        old.as_object_mut().unwrap().remove("app_id");
+        old["pages"] = serde_json::json!(["Home"]);
+        assert!(App::with_prefix(prefix.clone(), None).restore_page(serde_json::from_value(old).unwrap()), "an earlier launcher's page");
+        std::fs::remove_dir_all(prefix.join("device/packages/apps").join(id)).unwrap();
+        let mut restored = App::with_prefix(prefix.clone(), None);
+        assert!(restored.restore_page(serde_json::from_slice(&saved).unwrap()));
+        assert_eq!(restored.page(), Page::Home);
+
+        app.handle_input(&press(Action::B), 0.01);
+        assert_eq!(app.page(), Page::Home);
+
+        // A service's details are its controls, which now also uninstall it.
+        app.services.list = Some(Ok(simulated_services()));
+        app.push(Page::Services);
+        app.grid_tile = 0;
+        app.grid_input(&press(Action::Y));
+        assert_eq!(app.page(), Page::ServiceDetails);
+        let items = app.service_items();
+        assert!(!items.iter().any(|item| matches!(item.id, ItemId::PackageStorePage(_))), "not from the Store");
+        assert_eq!(info(&app, &items, T::PackageKind).as_deref(), Some(app.t(T::StoreService)));
+        app.focus.item = items.iter().position(|item| item.id == ItemId::PackageUninstall("io.gizlet.tailscale".into())).unwrap();
+        app.handle_input(&press(Action::A), 0.01);
+        assert_eq!(app.dialog.as_ref().unwrap().title, T::StoreUninstallServiceConfirm.fmt(app.lang(), &["Tailscale"]));
+        app.dialog = None;
+
+        // From the Store, its page links back instead; Manage there opens the details again, and going back keeps both.
+        let tailscale = "io.gizlet.tailscale";
+        app.store.origins.insert(tailscale.into(), serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/tailscale", "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
+        })).unwrap());
+        assert!(app.service_items().contains(&Item::new(ItemId::PackageStorePage("github.com/gizlet/tailscale".into()), app.t(T::StorePage), ItemValue::Button)));
+        app.push(Page::StoreDetail);
+        app.open_service(tailscale.into());
+        assert!(!app.service_items().iter().any(|item| matches!(item.id, ItemId::PackageStorePage(_))));
+        app.handle_input(&press(Action::B), 0.01);
+        assert_eq!(app.page(), Page::StoreDetail);
+        app.pages.pop();
+        assert_eq!(app.selected_service().map(Service::id), Some(tailscale));
+        app.update(&Input::default(), 0.01);
+        assert_eq!(app.page(), Page::ServiceDetails, "still installed, so still open");
         let _ = std::fs::remove_dir_all(prefix);
     }
 

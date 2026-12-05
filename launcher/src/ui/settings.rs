@@ -312,14 +312,19 @@ fn comfort_categories(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
 pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let status_left = chrome::status(p, app);
-    let title = if app.page() == Page::ProfileDetails { app.edited_profile_label() } else { app.t(T::Services).into() };
+    let title = match app.page() {
+        Page::ProfileDetails => app.edited_profile_label(),
+        Page::AppDetails if app.selected_app().is_some_and(|package| app.library_page(package) == Page::Games) => app.t(T::Games).into(),
+        Page::AppDetails => app.t(T::Apps).into(),
+        _ => app.t(T::Services).into(),
+    };
     let title = p.fit(&title, status_left - MARGIN - 24.0, 34.0, Weight::Display);
     chrome::page_title(p, &title);
     let items = app.detail_items();
     let mut hints = vec![("B", app.t(T::Back))];
-    let focused = items.get(app.focus.item).filter(|item| item.id != ItemId::None);
+    let focused = items.get(app.focus.item).filter(|item| item.focusable());
     rows(ui, p, app, &items, focused.map(|_| app.focus.item), dt);
-    if focused.is_some() {
+    if focused.is_some_and(|item| item.id != ItemId::None) {
         hints.push(("A", app.t(T::Select)));
     }
     chrome::hints(p, app, &hints);
@@ -327,7 +332,7 @@ pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
 fn rows(ui: &mut Ui, p: &mut Painter, app: &App, items: &[Item], selected: Option<usize>, dt: f32) {
     let comfort = app.settings.layout == Layout::Comfort;
-    let full_width = matches!(app.page(), Page::ServiceDetails | Page::ProfileDetails) || comfort;
+    let full_width = matches!(app.page(), Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails) || comfort;
     let clip_left = if full_width { 0.0 } else { SIDEBAR_W };
     let left = if full_width { MARGIN } else { SIDEBAR_W + 40.0 };
     let right = p.w - MARGIN;
@@ -458,7 +463,7 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             }
         }
         ItemValue::Button => {
-            let c = if item.id == ItemId::WifiDisconnect { pal.error } else { pal.primary };
+            let c = if matches!(item.id, ItemId::WifiDisconnect | ItemId::PackageUninstall(_)) { pal.error } else { pal.primary };
             p.text_mid(&item.label, label_x, cy, size, Weight::Bold, c);
             icons::chevron(p, right - 8.0, cy, 22.0, true, alpha(pal.on_surface_variant, 0.8));
         }
