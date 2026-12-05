@@ -235,6 +235,10 @@ def main():
                    "launcher/bin/gizlet-launcher", "launcher/bin/cli"):
         assert (root / "usr/lib/gizlet" / script).stat().st_mode & 0o111, f"/usr/lib/gizlet/{script} is executable"
     assert os.readlink(root / "usr/bin/gizlet") == "/usr/lib/gizlet/launcher-release"
+    # The Launcher offers the system update channel only on a card whose boot scripts follow it.
+    assert (root / "usr/lib/gizlet/features/system-channel").is_file(), "boot scripts follow the system update channel"
+    for script in ("launcher-release", "gizlet-ota-boot"):
+        assert "/data/device/settings/system-channel" in (root / "usr/lib/gizlet" / script).read_text(), f"{script} reads the system channel"
     assert (root / "usr/bin/bun").stat().st_mode & 0o111, "/usr/bin/bun is executable"
     # After boot the kernel keeps its messages off the LCD's console, which shows between apps.
     assert "kernel.printk = 3 " in (root / "usr/lib/sysctl.d/gizlet.conf").read_text(), "quiet console sysctl"

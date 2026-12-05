@@ -58,7 +58,7 @@ fn first_party_clients_follow_the_device_site() {
         let library = apps::Library::open();
         let store = Store::new(&library);
         assert!(store.image("https://gizlet.io/assets/fixture.png").unwrap().exists());
-        let error = store.install(&library, "github.com/fixture/test", &mut |_| {}).err().unwrap();
+        let error = store.install(&library, "github.com/fixture/test", None, &mut |_| {}).err().unwrap();
         assert!(error.to_string().contains("no zip directory"), "{error}");
         return;
     }

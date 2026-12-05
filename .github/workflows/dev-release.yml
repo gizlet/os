@@ -6,10 +6,10 @@ name: Dev release
 # vMAJOR.MINOR.PATCH tag reachable from the commit, plus -dev.<run number>.
 # R2 keeps only the newest dev release. Stable releases stay in release.yml.
 #
-# Nothing installs these yet, by design. The Store's releases/latest, which
-# devices, desktop launchers and app CI read, returns stable releases only, and
-# today's devices refuse -dev.N versions before changing anything (see
-# launcher/pack_release.sh). Device support for the dev channel lands later.
+# Devices on the dev system update channel install these: they ask the Store's
+# releases/latest with ?channel=dev. Without it, releases/latest, which desktop
+# launchers, app CI and devices on stable read, returns stable releases only.
+# Cards from before the channel refuse -dev.N versions before changing anything.
 
 on:
   push:

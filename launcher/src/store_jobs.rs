@@ -2,7 +2,7 @@
 //! owns it, so the launcher can quit while another app has the screen.
 
 use crate::apps::{Kind, Library};
-use crate::store::{DownloadControl, Error, Progress, Store, UpdateStatus};
+use crate::store::{Channel, DownloadControl, Error, Progress, Store, UpdateStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -10,9 +10,12 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Deserialize, Serialize)]
 pub enum Operation {
-    Install(Kind),
+    /// Installs it from a channel: the one named, else as [`Store::install`] chooses.
+    Install(Kind, Option<Channel>),
     Upgrade(Box<UpdateStatus>),
     Remove,
+    /// Makes the Store follow this channel for it.
+    Channel(Channel),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -32,19 +35,27 @@ pub struct Job {
     pub can_cancel: bool,
     pub cancelling: bool,
     pub progress: Option<Progress>,
+    /// The channel it switches to, when that is the job.
+    #[serde(default)]
+    pub switching: Option<Channel>,
 }
 
 impl From<&Request> for Job {
     fn from(request: &Request) -> Self {
         let removing = matches!(request.operation, Operation::Remove);
+        let switching = match request.operation {
+            Operation::Channel(channel) => Some(channel),
+            _ => None,
+        };
         Self {
             repo: request.repo.clone(),
             id: request.id.clone(),
             name: request.name.clone(),
             removing,
-            can_cancel: !removing,
+            can_cancel: !removing && switching.is_none(),
             cancelling: false,
             progress: None,
+            switching,
         }
     }
 }
@@ -110,7 +121,7 @@ impl Queue {
 
     pub fn cancel(&self, id: &str) {
         let mut state = self.state.lock().unwrap();
-        if let Some(active) = state.active.as_ref().filter(|active| active.job.id == id && !active.job.removing) {
+        if let Some(active) = state.active.as_ref().filter(|active| active.job.id == id && active.job.can_cancel) {
             active.control.cancel();
         } else if let Some(index) = state.waiting.iter().position(|job| job.id == id && !matches!(job.operation, Operation::Remove)) {
             if let Some(request) = state.waiting.remove(index) {
@@ -123,7 +134,7 @@ impl Queue {
         let mut state = self.state.lock().unwrap();
         let active = state.active.as_ref().map(|active| {
             let mut job = active.job.clone();
-            job.can_cancel = !job.removing && active.control.can_cancel();
+            job.can_cancel = job.can_cancel && active.control.can_cancel();
             job.cancelling = active.control.cancelled();
             job
         });
@@ -156,10 +167,11 @@ impl Queue {
             };
             let updated = matches!(request.operation, Operation::Upgrade(_));
             let result = match request.operation {
-                Operation::Install(kind) => store.install_expecting(&library, &request.repo, &request.id, kind, &mut progress)
+                Operation::Install(kind, channel) => store.install_expecting(&library, &request.repo, &request.id, kind, channel, &mut progress)
                     .map(|app| app.manifest.kind()),
                 Operation::Upgrade(update) => store.upgrade(&library, &update, &mut progress).map(|app| app.manifest.kind()),
                 Operation::Remove => store.uninstall(&library, &request.id),
+                Operation::Channel(channel) => store.set_channel(&library, &request.id, channel),
             };
             let mut state = self.state.lock().unwrap();
             let result = if control.cancelled() { Err(Error::Cancelled) } else { result };

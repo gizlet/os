@@ -214,6 +214,8 @@ pub enum ItemId {
     SiteRegion,
     SiteMirror,
     CheckUpdate,
+    /// Switches the system update channel: the Launcher and runtime, for the whole device.
+    SystemChannel,
     InstallUpdate,
     CancelUpdate,
     RestartUpdate,
@@ -236,6 +238,10 @@ pub enum ItemId {
     PackageStorePage(String),
     /// Asks before uninstalling the app or service with this ID.
     PackageUninstall(String),
+    /// Makes the Store follow this channel for the installed gizlet with this ID.
+    PackageChannel(String, gizlet_launcher::store::Channel),
+    /// Installs the update the Store offers for the gizlet with this ID.
+    PackageUpdate(String),
     /// A profile, by ID: opens what can be done with it.
     Profile(String),
     ProfileCreate,
@@ -346,7 +352,7 @@ pub enum DialogAction {
     SiteMirror(Option<String>),
     StoreLink(keyboard::StoreLink),
     /// Install a service from the Store, after saying what a service may do.
-    StoreInstall { repo: String, id: String, name: String },
+    StoreInstall { repo: String, id: String, name: String, channel: gizlet_launcher::store::Channel },
     StoreRemove { repo: String, id: String, name: String },
     ProfileSwitch(String),
     ProfileDelete(String),
@@ -397,6 +403,8 @@ enum UpdateEvent {
 
 #[derive(Default)]
 struct Updates {
+    /// The system update channel, on a card whose boot follows it.
+    channel: Option<ota::Channel>,
     installed: Option<ota::Installed>,
     work: Option<Receiver<UpdateEvent>>,
     state: UpdateState,
@@ -413,7 +421,26 @@ impl Updates {
         }
         let (send, work) = mpsc::channel();
         std::thread::spawn(move || { let _ = send.send(UpdateEvent::Installed(ota::installed())); });
-        Some(Self { work: Some(work), ..Self::default() })
+        let channel = ota::channel_supported().then(ota::channel);
+        Some(Self { work: Some(work), channel, ..Self::default() })
+    }
+
+    /// Follows the other system update channel from now on; what it offers is checked again.
+    fn switch_channel(&mut self) -> Result<(), String> {
+        let Some(channel) = self.channel else { return Ok(()) };
+        if self.installing() {
+            return Ok(());
+        }
+        let to = storefront::other_channel(channel);
+        ota::set_channel(to)?;
+        self.channel = Some(to);
+        // A check of the other channel finishing now is dropped, as after a site change.
+        self.state = UpdateState::Idle;
+        self.source = None;
+        if matches!(self.installed, Some(_)) {
+            self.work = None;
+        }
+        Ok(())
     }
 
     fn check(&mut self, host: String) {
@@ -1188,6 +1215,11 @@ impl App {
 
     pub fn starred(&self, id: &str) -> bool {
         self.settings.favorites.iter().any(|favorite| favorite == id)
+    }
+
+    /// The Store updates the installed gizlet `id` from development releases.
+    pub fn follows_dev(&self, id: &str) -> bool {
+        self.store.channel_of(id) == Some(gizlet_launcher::store::Channel::Dev)
     }
 
     fn toggle_star(&mut self, id: String) {
@@ -2342,6 +2374,13 @@ impl App {
                     self.services.asked = f64::NEG_INFINITY;
                     self.toast(T::StoreRemoved.fmt(l, &[&name]));
                 }
+                Note::ChannelSet { name, channel } => {
+                    let key = match channel {
+                        gizlet_launcher::store::Channel::Stable => T::ChannelNowStable,
+                        gizlet_launcher::store::Channel::Dev => T::ChannelNowDev,
+                    };
+                    self.toast(key.fmt(l, &[&name]));
+                }
                 Note::Failed(error) => self.toast(store_error(l, &error)),
                 Note::SignedIn(who) => self.toast(T::StoreSignedIn.fmt(l, &[&who])),
                 Note::SignInFailed(error) => self.toast(match error.code() {
@@ -2508,18 +2547,23 @@ impl App {
         let service = self.installed_kind(&id).map_or(summary.is_service(), |kind| kind == apps::Kind::Service);
         let l = self.lang();
         match offer {
-            Offer::Install if service => {
+            Offer::Install(channel) if service => {
                 let buttons = vec![
-                    (self.t(T::StoreInstall).into(), DialogAction::StoreInstall { repo, id, name: name.clone() }),
+                    (self.t(T::StoreInstall).into(), DialogAction::StoreInstall { repo, id, name: name.clone(), channel }),
                     (self.t(T::Cancel).into(), DialogAction::Close),
                 ];
                 self.dialog = Some(Dialog { title: T::StoreServiceConfirm.fmt(l, &[&name]), buttons, focus: 1, opened: self.time });
             }
-            Offer::Install => {
-                let result = self.store.install(&repo, &id, &name, apps::Kind::App);
+            Offer::Install(channel) => {
+                let result = self.store.install(&repo, &id, &name, apps::Kind::App, channel);
                 self.store_job_result(result);
             }
-            Offer::Update(_) => {
+            Offer::Channel(_) => {
+                let installed = self.installed_kind(&id);
+                let result = self.store.switch_detail_channel(installed, &name);
+                self.store_job_result(result);
+            }
+            Offer::Update(..) => {
                 if let Some(update) = self.store.update_for(&id).cloned() {
                     let result = self.store.upgrade(&update, &name);
                     self.store_job_result(result);
@@ -2572,9 +2616,34 @@ impl App {
     }
 
     fn open_service(&mut self, id: String) {
+        self.ask_channels(&id);
         self.service_id = Some(id);
         self.push(Page::ServiceDetails);
         self.focus.item = self.service_items().iter().position(|item| item.id != ItemId::None).unwrap_or(1);
+    }
+
+    /// Switches the system update channel, then checks what it offers.
+    fn switch_system_channel(&mut self) {
+        let Some(updates) = &mut self.updates else { return };
+        if let Err(message) = updates.switch_channel() {
+            eprintln!("Gizlet OTA: {message}");
+            self.toast(message);
+            return;
+        }
+        if !self.waiting_for_site() {
+            let target = self.site_target();
+            if let Some(updates) = &mut self.updates { updates.check(target); }
+        }
+    }
+
+    /// For the details of a gizlet installed from the Store: what each channel offers of it,
+    /// and whether there is an update on the one it follows.
+    fn ask_channels(&mut self, id: &str) {
+        let Some(repo) = self.store.origins.get(id).map(|origin| origin.repo.clone()) else { return };
+        self.store.want_channels(&repo);
+        if !self.store.checking {
+            self.store.check_updates();
+        }
     }
 
     /// The details of the installed app or service `id`, which Y opens on its tile.
@@ -2582,6 +2651,7 @@ impl App {
         if kind == apps::Kind::Service {
             return self.open_service(id);
         }
+        self.ask_channels(&id);
         self.app_id = Some(id);
         self.push(Page::AppDetails);
         self.focus.item = self.app_items().iter().position(|item| item.id != ItemId::None).unwrap_or(1);
@@ -2776,6 +2846,13 @@ impl App {
                             self.cycle_sleep_after(false, step as i32);
                             self.ui_sound(Sfx::Move);
                         }
+                        Some((ItemId::SystemChannel, _)) => {
+                            let wanted = if a == Action::Left { ota::Channel::Stable } else { ota::Channel::Dev };
+                            if self.updates.as_ref().and_then(|u| u.channel).is_some_and(|c| c != wanted) {
+                                self.switch_system_channel();
+                                self.ui_sound(Sfx::Move);
+                            }
+                        }
                         Some((ItemId::SleepAfterCharging, _)) => {
                             self.cycle_sleep_after(true, step as i32);
                             self.ui_sound(Sfx::Move);
@@ -2960,6 +3037,25 @@ impl App {
                 self.store.open(repo, None);
                 self.push(Page::StoreDetail);
             }
+            ItemId::PackageChannel(id, channel) => {
+                let origin = self.store.origins.get(id).cloned();
+                let name = self.apps.iter().chain(self.installed_services().iter().map(|service| &service.package))
+                    .find(|package| package.id() == id).map(|package| package.manifest.name_for(self.lang_code()).to_string());
+                if let (Some(origin), Some(name)) = (origin, name) {
+                    if origin.channel != *channel {
+                        let result = self.store.set_channel(&origin.repo, id, &name, *channel);
+                        self.store_job_result(result);
+                    }
+                }
+            }
+            ItemId::PackageUpdate(id) => {
+                let name = self.apps.iter().chain(self.installed_services().iter().map(|service| &service.package))
+                    .find(|package| package.id() == id).map(|package| package.manifest.name_for(self.lang_code()).to_string());
+                if let (Some(update), Some(name)) = (self.store.update_for(id).cloned(), name) {
+                    let result = self.store.upgrade(&update, &name);
+                    self.store_job_result(result);
+                }
+            }
             ItemId::PackageUninstall(id) => {
                 let installed = self.apps.iter().chain(self.installed_services().iter().map(|service| &service.package))
                     .find(|package| package.id() == id);
@@ -3018,6 +3114,7 @@ impl App {
             }
             ItemId::SiteRegion => self.choose_site_region(),
             ItemId::SiteMirror => self.choose_site_mirror(),
+            ItemId::SystemChannel => self.switch_system_channel(),
             ItemId::CheckUpdate => {
                 if !self.waiting_for_site() {
                     let target = self.site_target();
@@ -3175,8 +3272,8 @@ impl App {
                             };
                             self.keyboard = Some(Keyboard::text(self.t(title).into(), keyboard::Purpose::StoreLink(mode), ""));
                         }
-                        DialogAction::StoreInstall { repo, id, name } => {
-                            let result = self.store.install(&repo, &id, &name, apps::Kind::Service);
+                        DialogAction::StoreInstall { repo, id, name, channel } => {
+                            let result = self.store.install(&repo, &id, &name, apps::Kind::Service, channel);
                             self.store_job_result(result);
                         }
                         DialogAction::StoreRemove { repo, id, name } => {
@@ -3878,6 +3975,9 @@ impl App {
         if let Some((_, status)) = self.store.job_for_id(id) {
             items.push(Item::new(ItemId::None, status.label(l), ItemValue::Busy));
         } else {
+            if let Some(origin) = origin.filter(|_| !self.kids) {
+                self.channel_items(items, package, origin);
+            }
             // Details opened from the Store go back to its page with B instead.
             if let Some(origin) = origin.filter(|_| !self.pages.contains(&Page::StoreDetail)) {
                 items.push(Item::new(ItemId::PackageStorePage(origin.repo.clone()), t(T::StorePage), ItemValue::Button));
@@ -3900,6 +4000,46 @@ impl App {
         items.push(Item::info(t(T::PackageId), id));
     }
 
+    /// An installed gizlet's update channel: each channel with the version it offers, A choosing
+    /// one, then what the Store offers on the one followed, as checked once it was chosen.
+    fn channel_items(&self, items: &mut Vec<Item>, package: &apps::App, origin: &gizlet_launcher::store::Origin) {
+        use gizlet_launcher::store::{Channel, Channels};
+        let l = self.lang();
+        let id = package.id();
+        items.push(Item::section(T::UpdateChannel.get(l)));
+        let channels: Option<&Channels> = match self.store.channels.get(&origin.repo) {
+            Some(storefront::Load::Ready(channels)) => channels.as_ref(),
+            _ => None,
+        };
+        for channel in [Channel::Stable, Channel::Dev] {
+            let version = channels.map(|c| match channel {
+                Channel::Stable => c.stable.as_ref().map(|r| r.version.as_str()),
+                Channel::Dev => c.version(Channel::Dev),
+            });
+            let label = match (channel, version) {
+                (Channel::Stable, Some(None)) => format!("{} · {}", T::ChannelStable.get(l), T::ChannelNoStable.get(l)),
+                (Channel::Stable, Some(Some(v))) => T::ChannelStableVersion.fmt(l, &[v]),
+                (Channel::Dev, Some(Some(v))) => T::ChannelDevVersion.fmt(l, &[v]),
+                (Channel::Stable, _) => T::ChannelStable.get(l).into(),
+                (Channel::Dev, _) => T::ChannelDev.get(l).into(),
+            };
+            items.push(Item::new(ItemId::PackageChannel(id.into(), channel), label, ItemValue::Radio(origin.channel == channel)));
+        }
+        if self.store.checking {
+            items.push(Item::new(ItemId::None, T::OtaChecking.get(l), ItemValue::Busy));
+            return;
+        }
+        let Some(status) = self.store.updates.iter().find(|u| u.id == id) else { return };
+        if status.has_update() {
+            let version = status.version.as_deref().unwrap_or_default();
+            let label = if status.is_downgrade() { T::StoreBackToStableTo } else { T::StoreUpdateTo };
+            items.push(Item::new(ItemId::PackageUpdate(id.into()), label.fmt(l, &[version]), ItemValue::Button));
+        } else if status.status == "current" {
+            let keeps_dev = origin.channel == Channel::Stable && Channel::of(&package.manifest.version) == Channel::Dev;
+            items.push(Item::notice(T::get(if keeps_dev { T::ChannelKeepsDev } else { T::ChannelLatest }, l), ""));
+        }
+    }
+
     fn update_items(&self, items: &mut Vec<Item>) {
         let Some(updates) = &self.updates else { return };
         let lang = self.lang();
@@ -3913,6 +4053,21 @@ impl App {
         let unknown = t(T::Unknown);
         items.push(Item::info(t(T::OtaRuntime), installed.runtime_tag.as_deref().unwrap_or(unknown)));
         items.push(Item::info(t(T::OtaLauncher), launcher_tag.as_deref().unwrap_or(unknown)));
+        if let Some(channel) = updates.channel {
+            let name = match channel {
+                ota::Channel::Stable => T::ChannelStable,
+                ota::Channel::Dev => T::ChannelDev,
+            };
+            let id = if updates.installing() { ItemId::None } else { ItemId::SystemChannel };
+            items.push(Item::new(id, t(T::SystemChannel), ItemValue::Choice(t(name).into())));
+            // Back on stable, a development Launcher runs until the next boot starts the newest stable one.
+            let running_dev = ota::version(&installed.launcher).is_some_and(|v| v.channel() == ota::Channel::Dev);
+            if channel == ota::Channel::Stable && running_dev && installed.pending.is_none() {
+                items.push(Item::notice(t(T::SystemChannelRestart), ""));
+                items.push(Item::new(ItemId::RestartUpdate, t(T::OtaRestart), ItemValue::Button));
+                return;
+            }
+        }
         if let Some(job) = updates.job.as_ref().filter(|_| updates.installing()) {
             items.push(Item::info(t(T::OtaMirror), &job.host));
         }
@@ -4873,17 +5028,60 @@ mod tests {
     }
 
     #[test]
+    fn y_switches_the_update_channel_of_a_gizlet_from_the_store() {
+        use gizlet_launcher::store::Channel;
+        let prefix = test_prefix("app-channel");
+        let stored = "dev.example.stored";
+        install_app(&prefix, stored);
+        std::fs::create_dir_all(prefix.join("device/store")).unwrap();
+        std::fs::write(prefix.join("device/store/origins.json"), serde_json::json!({ stored: {
+            "repo": "github.com/example/stored", "category": "game", "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
+        } }).to_string()).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.push(Page::Games);
+        app.grid_input(&press(Action::Y));
+        let radios = |app: &App| -> Vec<(Channel, bool)> {
+            app.app_items().iter().filter_map(|item| match (&item.id, &item.value) {
+                (ItemId::PackageChannel(_, channel), ItemValue::Radio(on)) => Some((*channel, *on)),
+                _ => None,
+            }).collect()
+        };
+        // A file from before channels follows stable, with no DEV badge.
+        assert_eq!(radios(&app), [(Channel::Stable, true), (Channel::Dev, false)]);
+        assert!(!app.follows_dev(stored));
+        app.focus.item = app.app_items().iter().position(|item| item.id == ItemId::PackageChannel(stored.into(), Channel::Dev)).unwrap();
+        app.handle_input(&press(Action::A), 0.01);
+        wait_for(&mut app, |app| app.follows_dev(stored));
+        assert_eq!(radios(&app), [(Channel::Stable, false), (Channel::Dev, true)]);
+        let origins: serde_json::Value = serde_json::from_slice(&std::fs::read(prefix.join("device/store/origins.json")).unwrap()).unwrap();
+        assert_eq!(origins[stored]["channel"], "dev", "for every profile, beside where it came from");
+        assert_eq!(origins[stored]["version"], "1.0.0", "what is installed stays until an update replaces it");
+        assert!(app.toasts.iter().any(|toast| toast.text == T::ChannelNowDev.fmt(app.lang(), &[stored])));
+        // A gizlet installed from a file has no channel.
+        let sideloaded = "dev.example.sideloaded";
+        install_app(&prefix, sideloaded);
+        app.handle_input(&press(Action::B), 0.01);
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.push(Page::Apps);
+        app.grid_input(&press(Action::Y));
+        assert_eq!(app.selected_app().unwrap().id(), sideloaded);
+        assert!(radios(&app).is_empty());
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
     fn y_shows_an_installed_apps_details_and_uninstalls_it() {
         let prefix = test_prefix("app-details");
         let (stored, sideloaded) = ("dev.example.stored", "dev.example.sideloaded");
         install_app(&prefix, stored);
         install_app(&prefix, sideloaded);
         std::fs::write(prefix.join("device/packages/apps").join(stored).join("data.bin"), [0; 3000]).unwrap();
+        // Where it came from is on the card: the Store reads it again after checking for updates.
+        std::fs::create_dir_all(prefix.join("device/store")).unwrap();
+        std::fs::write(prefix.join("device/store/origins.json"), serde_json::json!({ stored: {
+            "repo": "github.com/example/stored", "category": "game", "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
+        } }).to_string()).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.store.origins.insert(stored.into(), serde_json::from_value(serde_json::json!({
-            "repo": "github.com/example/stored", "category": "game",
-            "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
-        })).unwrap());
 
         // A game from the Store: Y shows where it came from and links its Store page.
         app.push(Page::Games);
@@ -4894,6 +5092,8 @@ mod tests {
         let actions: Vec<_> = items.iter().map(|item| item.id.clone()).filter(|id| *id != ItemId::None).collect();
         assert_eq!(actions, [
             ItemId::PackageOpen(stored.into()),
+            ItemId::PackageChannel(stored.into(), gizlet_launcher::store::Channel::Stable),
+            ItemId::PackageChannel(stored.into(), gizlet_launcher::store::Channel::Dev),
             ItemId::PackageStorePage("github.com/example/stored".into()),
             ItemId::PackageUninstall(stored.into()),
         ]);

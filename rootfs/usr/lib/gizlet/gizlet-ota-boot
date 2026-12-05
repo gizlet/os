@@ -7,12 +7,60 @@ runtime=/run/gizlet-ota-runtime
 trial=/run/gizlet-ota-trial
 healthy=/run/gizlet-ota-healthy
 runtime_helper=/usr/lib/gizlet/gizlet-runtime
+channel_setting=/data/device/settings/system-channel
+# A generation: the release's tag, vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-dev.N
+# from the dev channel, then a dot and six letters or digits.
+generation_pattern='v(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}(-dev\.(0|[1-9][0-9]{0,8}))?\.[a-zA-Z0-9]{6}'
+
+generation() {
+    printf '%s\n' "$1" | grep -Exq "$generation_pattern"
+}
 
 pointer() {
     target=$(readlink "$store/$1") || return 1
-    printf '%s\n' "$target" | grep -Exq 'v(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}\.[a-zA-Z0-9]{6}' || return 1
+    generation "$target" || return 1
     [ -d "$store/$target" ] && [ ! -L "$store/$target" ] || return 1
     printf '%s\n' "$target"
+}
+
+# The system update channel: dev only when the setting says so.
+system_channel() {
+    if [ -f "$channel_setting" ] && [ "$(head -c 16 "$channel_setting" | tr -d '\n')" = dev ]; then
+        echo dev
+    else
+        echo stable
+    fi
+}
+
+# Whether the generation $1 is a development release, which only the dev channel starts.
+dev_generation() {
+    case ${1%.*} in *-dev.*) return 0 ;; esac
+    return 1
+}
+
+# A fixed-width key that sorts versions as SemVer orders them: a release
+# above its dev builds, which sort by N.
+version_key() {
+    core=${1%%-*}
+    major=${core%%.*}
+    minor=${core#*.}
+    patch=${minor#*.}
+    minor=${minor%%.*}
+    case $1 in
+        *-dev.*) printf '%09d.%09d.%09d.0.%09d\n' "$major" "$minor" "$patch" "${1##*-dev.}" ;;
+        *) printf '%09d.%09d.%09d.1.%09d\n' "$major" "$minor" "$patch" 0 ;;
+    esac
+}
+
+# The newest complete stable generation, which a device back on stable starts.
+newest_stable() {
+    for dir in "$store"/v*; do
+        name=${dir##*/}
+        generation "$name" && ! dev_generation "$name" || continue
+        [ -d "$dir" ] && [ ! -L "$dir" ] && [ -d "$dir/launcher" ] && [ -f "$dir/image.sqfs" ] || continue
+        tag=${name%.*}
+        printf '%s %s\n' "$(version_key "${tag#v}")" "$name"
+    done | sort -r | head -n 1 | cut -d ' ' -f 2
 }
 
 set_pointer() {
@@ -35,14 +83,40 @@ mount_candidate() {
     ln -sfnT -- "$store/$1/launcher" "$launcher"
 }
 
+# Whether version $1 is newer than version $2; never the factory Launcher's "factory".
 newer() {
     [ "$1" != factory ] && [ "$1" != "$2" ] &&
-        [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
+        [ "$(printf '%s\n%s\n' "$(version_key "$1")" "$(version_key "$2")" | sort | tail -n 1)" = "$(version_key "$1")" ]
+}
+
+# Back on the stable channel, a development release is no longer started: the
+# newest stable generation becomes the current one, else the base system's
+# Launcher runs, and OTA brings the newest stable release from there.
+leave_dev() {
+    [ "$(system_channel)" = stable ] || return 0
+    committed=$(pointer current || :)
+    if [ -n "$committed" ] && dev_generation "$committed"; then
+        stable=$(newest_stable)
+        if [ -n "$stable" ]; then
+            set_pointer current "$stable"
+        else
+            rm -f "$store/current"
+            sync -f "$store"
+        fi
+        printf 'Gizlet OS: stable channel, leaving %s\n' "${committed%.*}"
+    fi
+    # A previous generation to fall back to is a stable one other than the current one.
+    previous=$(pointer previous || :)
+    if [ -n "$previous" ] && { dev_generation "$previous" || [ "$previous" = "$(pointer current || :)" ]; }; then
+        rm -f "$store/previous"
+        sync -f "$store"
+    fi
 }
 
 restore() {
     legacy_version=$1
     rm -f "$launcher" "$runtime"
+    leave_dev
     committed=$(pointer current || :)
     [ -n "$committed" ] || return 0
     if ! mount_candidate "$committed"; then
@@ -110,7 +184,8 @@ run() {
     if [ -n "$pending" ]; then
         attempt=$(pointer attempt || :)
         pending_version=${pending%.*}
-        if [ "$pending" = "$current" ] || newer "$legacy_version" "${pending_version#v}"; then
+        if [ "$pending" = "$current" ] || newer "$legacy_version" "${pending_version#v}" ||
+            { [ "$(system_channel)" = stable ] && dev_generation "$pending"; }; then
             rm -f "$store/pending" "$store/attempt"
             sync -f "$store"
         elif [ "$pending" = "$attempt" ]; then

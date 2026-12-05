@@ -478,6 +478,23 @@ strings! {
     PackageSource => "来源", "Source";
     PackageFromFile => "从文件安装", "Installed from a file";
     PackageId => "ID", "ID";
+
+    UpdateChannel => "更新通道", "Update channel";
+    ChannelStable => "稳定版", "Stable";
+    ChannelDev => "开发版", "Dev";
+    ChannelStableVersion => "稳定版 {}", "Stable {}";
+    ChannelDevVersion => "开发版 {}", "Dev {}";
+    ChannelNoStable => "还没有稳定版", "No stable release yet";
+    ChannelDevOnly => "只有开发版", "Dev only";
+    ChannelNowStable => "{} 已切换到稳定版", "{} now follows stable releases";
+    ChannelNowDev => "{} 已切换到开发版", "{} now follows dev releases";
+    ChannelLatest => "已是最新", "Up to date";
+    ChannelKeepsDev => "还没有稳定版，保留已装的开发版", "No stable release yet: the dev version stays";
+    StoreInstallDev => "安装开发版", "Install Dev";
+    StoreBackToStable => "切回稳定版", "Back to Stable";
+    StoreBackToStableTo => "切回稳定版 {}", "Back to Stable {}";
+    SystemChannel => "系统更新通道", "System update channel";
+    SystemChannelRestart => "重启后使用已安装的稳定版", "Restart to use the installed stable release";
 }
 
 impl T {

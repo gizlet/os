@@ -15,7 +15,7 @@ Pages are laid out in logical units: the screen is 720 units tall and at least 9
 
 Use the direction buttons to move through either grid and L/R to change pages. Press X to star or unstar the selected package. The Launcher remembers these choices across restarts, in the current profile. A starred service opens its controls from Home.
 
-Press Y on a package in Games, Apps or Services, or on a starred one on Home, for its details: its name, version and description, whether it is a game, an app or a service, where it came from (its Store repository, or a file installed with `gizlet install`), its size and its ID. An app's details open it, a service's are its controls. Both open its page in the Store when it came from there, and **Uninstall** removes it after asking, as `gizlet uninstall` does: every profile keeps its saves or a service's state. The removal goes through the Store's queue, so the page shows its progress and closes once the package is gone. [Details](src/app.rs)
+Press Y on a package in Games, Apps or Services, or on a starred one on Home, for its details: its name, version and description, whether it is a game, an app or a service, where it came from (its Store repository, or a file installed with `gizlet install`), its size and its ID. An app's details open it, a service's are its controls. Both open its page in the Store when it came from there, and **Uninstall** removes it after asking, as `gizlet uninstall` does: every profile keeps its saves or a service's state. The removal goes through the Store's queue, so the page shows its progress and closes once the package is gone. A gizlet from the Store also shows its **Update channel**: stable and dev, each with the version it offers, and the one followed. See [Update channels](#update-channels). Kids mode has no details. [Details](src/app.rs)
 
 On Gizlet OS it reads the handheld's controls straight from evdev (BTN_EAST is A, BTN_SOUTH is B), and the volume keys change the volume. **Settings → Network** shows whether the device is online and lists each connection, Wi-Fi, Ethernet or a cellular modem, with its address; **Settings → Wi-Fi** finds and joins wireless networks. Wi-Fi and ssh are switched and the time zone and hostname are set with `gizlet-switch`, which keeps the choice across reboots; the clock redraws in a new zone at once. Missing hardware or drivers are shown as such, as for the R36S's battery and sound today. [System](src/system/linux.rs) · [Controls](src/evdev.rs)
 
@@ -144,8 +144,9 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet ai serve` | Runs the AI gateway; `gizlet-ai.service` runs it at boot |
 | `gizlet store search [WORDS]` | Searches the Gizlet Store for listed apps this device runs |
 | `gizlet store info LINK` | Shows an app's page from a short link (`rocket`, `gizlet.io/rocket`) or a GitHub repository, listed or not |
-| `gizlet store install LINK` | Installs an app or a service from its short link or GitHub repository, listed or not |
-| `gizlet store updates` | Lists updates for the apps and services installed from the Store |
+| `gizlet store install LINK [--dev]` | Installs an app or a service from its short link or GitHub repository, listed or not: its stable release, or with `--dev` its development releases too. A gizlet with only development releases follows dev anyway |
+| `gizlet store channel ID [stable\|dev]` | Shows or sets the [update channel](#update-channels) the Store follows for an installed gizlet, for every profile, and checks it at once |
+| `gizlet store updates` | Lists updates for the apps and services installed from the Store, each on its own channel; one back to an older stable release says so |
 | `gizlet store upgrade [ID...]` | Installs those updates, all of them without IDs |
 | `gizlet service list` | Lists installed services: ID, version, state, `enabled` or `disabled` at boot, and name |
 | `gizlet service status ID` | Shows a service's state and process, whether it starts at boot, its unit and its folders |
@@ -180,6 +181,18 @@ Choose **Compact** or **Comfort** under **Settings → Display → Layout**. Com
 In both layouts, the Store's tabs are Featured, Games, Apps, Services and Updates. L and R switch between them. Featured is a gallery of large cards that Left and Right scroll through. The other tabs and search results are icon grids, four across in Comfort and five in Compact. Press A to open a gizlet's details, X for Direct Lookup or Y for keyword search. The layout applies immediately and is saved in the current profile.
 
 Search (Y) finds apps and services. Press X to open a gizlet's page, including unlisted ones. Choose **GitHub Repository** and enter `owner/repo` (for example, `gizlet/overeaten`), or choose **Short ID** and enter an ID such as `rocket`. The Store asks for confirmation before installing a service because it runs as root and may start at boot. While a gizlet downloads or installs, its card shows progress. On its page, press A on the stop button to cancel a queued or active download before installation starts. Without a network, the Store shows the last saved lists. [Store pages](src/ui/store.rs) · [Store state](src/storefront.rs)
+
+### Update channels
+
+Each gizlet from the Store follows one of two channels, for the whole device and every profile: **Stable**, its stable releases, or **Dev**, its development releases too. A development release has a prerelease part in its version, such as `0.2.3-dev.41`; gizlet.io's CI publishes one on every merge to a gizlet's main branch. The channel is recorded on the gizlet's entry in `/data/device/store/origins.json` as `"channel": "stable"` or `"dev"`; an entry without one, as written before channels, follows stable. Launchers from before channels ignore the field and update from stable.
+
+- A new install follows stable. A gizlet that has no stable release yet says **Dev only** on its Store page, its button installs the development release, and it follows dev.
+- Press Y on a gizlet for its details and choose its channel under **Update channel**. On its Store page, the **Update channel** button does the same, and before it is installed, chooses what **Install** installs.
+- Switching checks that gizlet's updates at once. A different version shows as **Update to** that version in its details and in the Store's Updates tab. Back on stable after a development release, the stable release may be older: that update says **Back to Stable**, and installing it replaces the development release, keeping every profile's saves. Without a stable release yet, the installed development release stays.
+- A gizlet that follows dev has a **DEV** badge at the top left of its tile on Home, in Games, Apps and Services, and on its installed Store card. Store cards of gizlets with only development releases say **Dev** there.
+- The Store's lists and search ask for `channel=dev`, so gizlets with only development releases appear. Installs ask for the gizlet's channel; update checks name each gizlet's channel, and gizlet.io answers with `downgrade` for an older stable release. Gizlet versions compare as the Store's `compareVersions` does: any number of numeric parts, then a release above its prereleases.
+
+From a shell, `gizlet store channel ID` shows the channel, `gizlet store channel ID stable|dev` sets it and checks for an update, and `gizlet store updates` and `gizlet store upgrade` follow each gizlet's own channel. `gizlet store install LINK --dev` installs a development release. [Store](src/store.rs)
 
 ## Gizlet Account
 
@@ -331,11 +344,23 @@ On an OTA-capable card, open **Settings → System → System updates**. It show
 
 OTA updates the Runtime and Launcher on the data partition. The card writer updates the base, kernel and boot files. With a custom `boot.ini`, the update trial waits until the default Launcher entry runs.
 
-Use `gizlet system ota status`, `gizlet system ota check`, and `gizlet system ota install TAG` for the same flow over SSH. The status command also shows the running Runtime image's SHA-256.
+Use `gizlet system ota status`, `gizlet system ota check`, and `gizlet system ota install TAG` for the same flow over SSH. The status command also shows the running Runtime image's SHA-256 and the system update channel.
+
+### System update channel
+
+**Settings → System → System updates → System update channel** chooses which releases of the Launcher and Runtime the device installs, for the whole device: **Stable**, `vX.Y.Z` releases, or **Dev**, also the `vX.Y.Z-dev.N` development releases that gizlet/os publishes on every merge to main. It does not change any gizlet's [update channel](#update-channels). The setting lives in `/data/device/settings/system-channel` (`stable` or `dev`; stable when missing). On dev, the update check asks gizlet.io for `/api/v1/os/releases/latest?channel=dev`, the higher of the newest stable and development releases. A development release carries no card image; it is signed with the same key and installed the same way. The Launcher and Runtime rows show full versions, such as `v0.4.59-dev.7`.
+
+The base system chooses the Launcher at boot (`/usr/lib/gizlet/launcher-release` and `/usr/lib/gizlet/gizlet-ota-boot`), so only a card whose scripts follow the setting offers it: such a card has `/usr/lib/gizlet/features/system-channel`, and Settings shows no channel without it. An older card gets it once the card is updated from the desktop Launcher. Versions order as SemVer does: `0.4.59-dev.2` comes after `0.4.58` and before `0.4.59`.
+
+- On dev, the boot starts the newest of the installed stable and development releases.
+- Back on stable, the running development release stays until the next boot. That boot drops a staged development release and starts the newest stable release installed, else the base system's Launcher, and the update check then offers the newest stable release: that is how the system goes back. Settings says so until the restart.
+- OTA keeps the current and previous releases, and the newest stable one, so going back needs no download. Under `/data/device/launcher-releases` the boot keeps the three newest releases on the channel, the newest stable one, and the running one.
+
+`gizlet system ota channel` shows the channel and `gizlet system ota channel stable|dev` sets it.
 
 ### Manual Launcher bundles
 
-A Launcher release contains the UI, its start script, and `bin/cli`. On boot, Gizlet OS picks the highest complete, compatible `MAJOR.MINOR.PATCH` release under `/data/device/launcher-releases`, or the factory release from the read-only rootfs. The selection lasts for that boot. A custom `boot.ini` still controls the boot entry. `gizlet` uses the selected CLI in either case.
+A Launcher release contains the UI, its start script, and `bin/cli`. On boot, Gizlet OS picks the highest complete, compatible release under `/data/device/launcher-releases` on the [system update channel](#system-update-channel), `MAJOR.MINOR.PATCH`, or on dev also `MAJOR.MINOR.PATCH-dev.N`, or the factory release from the read-only rootfs when that is newer. The selection lasts for that boot. A custom `boot.ini` still controls the boot entry. `gizlet` uses the selected CLI in either case.
 
 Build both card binaries and use an OpenSSH release signing key to pack them:
 
@@ -352,7 +377,7 @@ Copy the signed `.gizlet` file to the device with `scp` and pass its path to `gi
 gizlet update /home/gizlet-launcher-0.2.0.gizlet
 ```
 
-The installer verifies the signature and architecture and runtime requirements, then publishes the complete release with a rename. Restart to use the newest release. The system keeps the three most recent complete releases, plus the running release until the next boot if needed. Apps, profiles and settings live outside these releases.
+The installer verifies the signature and architecture and runtime requirements, then publishes the complete release with a rename. Restart to use the newest release. The system keeps the three most recent complete releases on the system update channel, the newest stable release, and the running release until the next boot if needed; on stable, a development bundle is removed at once. Apps, profiles and settings live outside these releases.
 
 ## Running on a computer
 

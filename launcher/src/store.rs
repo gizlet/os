@@ -14,6 +14,11 @@
 //! installed by [`Library::install`]. The repository it came from is recorded
 //! in `<prefix>/device/store/origins.json`, and only that repository, with
 //! the same app ID, may update it later.
+//!
+//! Each gizlet from the Store follows a [`Channel`], recorded with its origin
+//! for the whole device: stable releases, or development ones (a version with a
+//! prerelease part, such as `0.2.3-dev.41`) too. Installs, update checks and
+//! the lists name it; switching back to stable may offer an older version.
 
 mod account;
 
@@ -82,6 +87,157 @@ fn other(e: impl std::fmt::Display) -> Error {
     Error::Other(e.to_string())
 }
 
+/// Which releases of a gizlet the device follows. Stable is the default, and
+/// what every request names when it names none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Stable,
+    /// Development releases too: the highest version, a stable one when it is higher.
+    Dev,
+}
+
+impl Channel {
+    /// The channel of a release by its version: a prerelease part (after `-`, before any `+build`) is dev.
+    pub fn of(version: &str) -> Channel {
+        let version = version.strip_prefix('v').unwrap_or(version);
+        if version.split('+').next().unwrap_or(version).contains('-') { Channel::Dev } else { Channel::Stable }
+    }
+
+    pub fn parse(text: &str) -> Option<Channel> {
+        match text {
+            "stable" => Some(Channel::Stable),
+            "dev" => Some(Channel::Dev),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Channel::Stable => "stable",
+            Channel::Dev => "dev",
+        }
+    }
+
+    /// The query parameter that asks for it; none for stable, as before channels.
+    fn query(self) -> &'static str {
+        match self {
+            Channel::Stable => "",
+            Channel::Dev => "&channel=dev",
+        }
+    }
+}
+
+impl std::fmt::Display for Channel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A channel another launcher may name in a way this one does not know reads as stable,
+/// so the file it is in still reads.
+impl<'de> Deserialize<'de> for Channel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(value.as_str().and_then(Channel::parse).unwrap_or_default())
+    }
+}
+
+/// Orders two gizlet versions as the Store does (`compareVersions` in gizlet.io's
+/// `src/schema.ts`): any number of numeric parts, then a release above its
+/// prereleases, whose identifiers compare as SemVer's do. A leading `v` and
+/// `+build` are ignored.
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn split(v: &str) -> (Vec<u64>, Option<Vec<&str>>) {
+        let v = v.strip_prefix('v').unwrap_or(v);
+        let v = v.split('+').next().unwrap_or(v);
+        let (core, pre) = match v.split_once('-') {
+            Some((core, pre)) => (core, Some(pre.split('.').collect())),
+            None => (v, None),
+        };
+        // Like JavaScript's parseInt: the leading digits, or 0.
+        let number = |part: &str| {
+            let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().unwrap_or(if digits.is_empty() { 0 } else { u64::MAX })
+        };
+        (core.split('.').map(number).collect(), pre)
+    }
+    let (x_core, x_pre) = split(a);
+    let (y_core, y_pre) = split(b);
+    for i in 0..x_core.len().max(y_core.len()) {
+        match x_core.get(i).unwrap_or(&0).cmp(y_core.get(i).unwrap_or(&0)) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    // A release ranks above its prereleases.
+    let (x_pre, y_pre) = match (x_pre, y_pre) {
+        (None, None) => return Ordering::Equal,
+        (None, Some(_)) => return Ordering::Greater,
+        (Some(_), None) => return Ordering::Less,
+        (Some(x), Some(y)) => (x, y),
+    };
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    for i in 0..x_pre.len().max(y_pre.len()) {
+        let (Some(p), Some(q)) = (x_pre.get(i), y_pre.get(i)) else {
+            return if x_pre.len() < y_pre.len() { Ordering::Less } else { Ordering::Greater };
+        };
+        if p == q {
+            continue;
+        }
+        // Numeric identifiers compare as numbers and rank below alphanumeric ones.
+        return match (numeric(p), numeric(q)) {
+            (true, true) => {
+                let (p_trim, q_trim) = (p.trim_start_matches('0'), q.trim_start_matches('0'));
+                p_trim.len().cmp(&q_trim.len()).then_with(|| p_trim.cmp(q_trim)).then_with(|| p.cmp(q))
+            }
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => p.cmp(q),
+        };
+    }
+    Ordering::Equal
+}
+
+/// A gizlet's newest release on one channel.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRelease {
+    pub version: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub published_at: Option<String>,
+}
+
+/// What each channel offers of a gizlet; servers before 2.5 do not say.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channels {
+    /// Its newest stable release, if it has one.
+    #[serde(default)]
+    pub stable: Option<ChannelRelease>,
+    /// Its newest development release, while it is newer than every stable one.
+    #[serde(default)]
+    pub dev: Option<ChannelRelease>,
+}
+
+impl Channels {
+    /// It has development releases and no stable one yet.
+    pub fn dev_only(&self) -> bool {
+        self.stable.is_none() && self.dev.is_some()
+    }
+
+    /// The version `channel` installs: the newest stable one, or on dev the highest of both.
+    pub fn version(&self, channel: Channel) -> Option<&str> {
+        let stable = self.stable.as_ref().map(|r| r.version.as_str());
+        match channel {
+            Channel::Stable => stable,
+            Channel::Dev => self.dev.as_ref().map(|r| r.version.as_str()).or(stable),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Rating {
     pub average: Option<f32>,
@@ -130,6 +286,9 @@ pub struct Summary {
     pub share_url: Option<String>,
     #[serde(default = "listed")]
     pub visibility: String,
+    /// What each channel offers; the lists say so when they are asked for dev too.
+    #[serde(default)]
+    pub channels: Option<Channels>,
 }
 
 fn app_kind() -> String {
@@ -156,6 +315,11 @@ impl Summary {
     /// Installable by link, but not approved for the lists.
     pub fn is_unlisted(&self) -> bool {
         self.visibility != "listed"
+    }
+
+    /// It has only development releases: installing it follows the dev channel.
+    pub fn dev_only(&self) -> bool {
+        self.channels.as_ref().is_some_and(Channels::dev_only)
     }
 
     pub fn rgb(&self) -> Option<[u8; 3]> {
@@ -395,6 +559,12 @@ pub struct UpdateStatus {
     pub color: Option<String>,
     pub device_icon_url: Option<String>,
     pub package: Option<Package>,
+    /// The update is older than what is installed: back to stable from a development release.
+    #[serde(default)]
+    pub downgrade: bool,
+    /// The channel it was asked on, which the server echoes; servers before 2.5 do not.
+    #[serde(default)]
+    pub channel: Option<Channel>,
 }
 
 impl UpdateStatus {
@@ -402,13 +572,19 @@ impl UpdateStatus {
         self.status == "update" && self.package.is_some()
     }
 
+    /// The update goes back to an older, stable release.
+    pub fn is_downgrade(&self) -> bool {
+        self.downgrade
+            || self.version.as_deref().is_some_and(|v| compare_versions(v, &self.installed) == std::cmp::Ordering::Less)
+    }
+
     pub fn name_for(&self, lang: &str) -> &str {
         localized(&self.names, lang).or(self.name.as_deref()).unwrap_or(&self.id)
     }
 }
 
-/// Where an installed app came from.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// Where an installed app came from, and the channel it follows.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Origin {
     pub repo: String,
     pub category: Option<String>,
@@ -418,6 +594,12 @@ pub struct Origin {
     pub version: String,
     pub tag: String,
     pub sha256: String,
+    /// The channel the device follows for it, for every profile; files from before channels have none: stable.
+    #[serde(default)]
+    pub channel: Channel,
+    /// Fields a newer launcher wrote, kept as they are when this one rewrites the file.
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
 }
 
 /// An install whose package may be committed before its origin record is
@@ -450,6 +632,8 @@ struct Source<'a> {
     replaces: Option<&'a str>,
     version: &'a str,
     tag: &'a str,
+    /// The channel it was offered on, which the origin records.
+    channel: Channel,
 }
 
 /// Progress of an install: downloading (bytes so far, of total), then installing.
@@ -537,8 +721,10 @@ impl Store {
         self.dir.join("featured.json")
     }
 
+    /// What the lists and search ask for: this device's packages, and gizlets with only
+    /// development releases too, since each gizlet can follow the dev channel.
     fn query(target: &str) -> String {
-        format!("target={}&tier={}", encode(target), encode(&apps::device_tier()))
+        format!("target={}&tier={}{}", encode(target), encode(&apps::device_tier()), Channel::Dev.query())
     }
 
     /// The home lists, saved for when the device is offline: of every target
@@ -609,14 +795,13 @@ impl Store {
         serde_json::from_slice(&get(&format!("{}/v1/gizlets/{}", self.api(), repo_path(repo)?), JSON_LIMIT)?).map_err(other)
     }
 
-    /// The package this device would install.
-    /// The package this device would install: for its own target, else a static musl one.
-    pub fn offer(&self, repo: &str) -> Result<Offer, Error> {
+    /// The package this device would install from `channel`: for its own target, else a static musl one.
+    pub fn offer(&self, repo: &str, channel: Channel) -> Result<Offer, Error> {
         let repo = repo_path(repo)?;
         let api = self.api();
         let mut answer = Err(Error::Other("this device has no target".into()));
         for target in apps::device_targets() {
-            let url = format!("{api}/v1/gizlets/{repo}/install?target={}&tier={}", encode(&target), encode(&apps::device_tier()));
+            let url = format!("{api}/v1/gizlets/{repo}/install?target={}&tier={}{}", encode(&target), encode(&apps::device_tier()), channel.query());
             answer = get(&url, JSON_LIMIT).and_then(|body| serde_json::from_slice(&body).map_err(other));
             if !matches!(&answer, Err(e) if e.code() == Some("no_compatible_package")) {
                 break;
@@ -625,27 +810,47 @@ impl Store {
         answer
     }
 
-    /// Installs or updates what `repo` holds, an app or a service.
-    pub fn install(&self, library: &Library, repo: &str, progress: &mut dyn FnMut(Progress)) -> Result<App, Error> {
-        let offer = self.offer(repo)?;
+    /// The package to install from `repo`, and the channel it is on: `channel` when named; else the
+    /// one recorded for what is installed from it, else stable, or dev for a gizlet that has only
+    /// development releases.
+    fn offer_on(&self, repo: &str, channel: Option<Channel>) -> Result<(Offer, Channel), Error> {
+        let recorded = self.origins().into_values().find(|o| o.repo.eq_ignore_ascii_case(repo)).map(|o| o.channel);
+        if let Some(channel) = channel.or(recorded) {
+            return Ok((self.offer(repo, channel)?, channel));
+        }
+        match self.offer(repo, Channel::Stable) {
+            Err(e) if e.code() == Some("not_found") => {
+                let dev_only = self.detail(repo).ok().is_some_and(|d| d.summary.dev_only());
+                if !dev_only {
+                    return Err(e);
+                }
+                Ok((self.offer(repo, Channel::Dev)?, Channel::Dev))
+            }
+            offer => Ok((offer?, Channel::Stable)),
+        }
+    }
+
+    /// Installs or updates what `repo` holds, an app or a service, from its channel (see `offer_on`).
+    pub fn install(&self, library: &Library, repo: &str, channel: Option<Channel>, progress: &mut dyn FnMut(Progress)) -> Result<App, Error> {
+        let (offer, channel) = self.offer_on(repo, channel)?;
         let kind = kind_of(&offer.kind)?;
-        let source = Source { repo: &offer.repo, category: offer.category.as_deref(), repository_id: offer.repository_id, id: &offer.id, kind, replaces: None, version: &offer.version, tag: &offer.tag };
+        let source = Source { repo: &offer.repo, category: offer.category.as_deref(), repository_id: offer.repository_id, id: &offer.id, kind, replaces: None, version: &offer.version, tag: &offer.tag, channel };
         self.install_package(library, source, &offer.package, progress)
     }
 
     /// Installs `repo` only while it offers what was asked for: `id`, as `kind`. A page shown from
     /// saved lists may be out of date, and a service is only installed after asking.
-    pub fn install_expecting(&self, library: &Library, repo: &str, id: &str, kind: Kind, progress: &mut dyn FnMut(Progress)) -> Result<App, Error> {
-        let offer = self.offer(repo)?;
+    pub fn install_expecting(&self, library: &Library, repo: &str, id: &str, kind: Kind, channel: Option<Channel>, progress: &mut dyn FnMut(Progress)) -> Result<App, Error> {
+        let (offer, channel) = self.offer_on(repo, channel)?;
         let offered = kind_of(&offer.kind)?;
         if offer.id != id || offered != kind {
             return Err(Error::Other(format!("{repo} now offers {} as {}; open its page again", offer.id, apps::kind_word(offered))));
         }
-        let source = Source { repo: &offer.repo, category: offer.category.as_deref(), repository_id: offer.repository_id, id: &offer.id, kind, replaces: None, version: &offer.version, tag: &offer.tag };
+        let source = Source { repo: &offer.repo, category: offer.category.as_deref(), repository_id: offer.repository_id, id: &offer.id, kind, replaces: None, version: &offer.version, tag: &offer.tag, channel };
         self.install_package(library, source, &offer.package, progress)
     }
 
-    /// Installs the update `/v1/updates` offered.
+    /// Installs the update `/v1/updates` offered, an older stable release too after switching back to stable.
     pub fn upgrade(&self, library: &Library, update: &UpdateStatus, progress: &mut dyn FnMut(Progress)) -> Result<App, Error> {
         let (Some(package), Some(version), Some(tag)) = (&update.package, &update.version, &update.tag) else {
             return Err(Error::Other(format!("{} has no update", update.id)));
@@ -655,10 +860,32 @@ impl Store {
         if kind_of(update.kind.as_deref().unwrap_or("app"))? != kind {
             return Err(Error::Other(format!("{} is no longer {}; uninstall it and install it again", update.id, apps::kind_word(kind))));
         }
+        let origin = self.origin(&update.id);
+        // An update found for the channel it followed then: not once it follows another.
+        let channel = origin.as_ref().map(|o| o.channel).unwrap_or_default();
+        if update.channel.is_some_and(|asked| asked != channel) {
+            return Err(Error::Other(format!("{} now follows the {channel} channel; check for updates again", update.id)));
+        }
         // The repository it came from, by GitHub's id when the API knows it now and did not then.
-        let repository_id = update.repository_id.or_else(|| self.origin(&update.id).and_then(|o| o.repository_id));
-        let source = Source { repo: &update.repo, category: update.category.as_deref(), repository_id, id: &update.id, kind, replaces: Some(&update.installed), version, tag };
+        let repository_id = update.repository_id.or_else(|| origin.and_then(|o| o.repository_id));
+        let source = Source { repo: &update.repo, category: update.category.as_deref(), repository_id, id: &update.id, kind, replaces: Some(&update.installed), version, tag, channel };
         self.install_package(library, source, package, progress)
+    }
+
+    /// Makes the Store follow `channel` for the installed gizlet `id`, from now on. It is
+    /// installed from the Store; what is installed stays until an update replaces it.
+    pub fn set_channel(&self, library: &Library, id: &str, channel: Channel) -> Result<Kind, Error> {
+        let _lock = self.lock(library)?;
+        let kind = library.get(id).map_err(Error::Other)?.manifest.kind();
+        let mut origins = self.origins();
+        let Some(origin) = origins.get_mut(id) else {
+            return Err(Error::OtherSource { id: id.into(), from: None });
+        };
+        if origin.channel != channel {
+            origin.channel = channel;
+            self.write_origins(&origins).map_err(other)?;
+        }
+        Ok(kind)
     }
 
     fn install_package(&self, library: &Library, source: Source<'_>, package: &Package, progress: &mut dyn FnMut(Progress)) -> Result<App, Error> {
@@ -703,7 +930,18 @@ impl Store {
             }
         }
         progress(Progress::Installing);
-        let origin = Origin { repo: repo.into(), category: source.category.map(str::to_owned), repository_id: source.repository_id, version: source.version.into(), tag: source.tag.into(), sha256: sha256.clone() };
+        // What a newer launcher recorded about it stays, for that launcher.
+        let kept = self.origin(id).filter(|o| o.repo == repo).map(|o| o.other).unwrap_or_default();
+        let origin = Origin {
+            repo: repo.into(),
+            category: source.category.map(str::to_owned),
+            repository_id: source.repository_id,
+            version: source.version.into(),
+            tag: source.tag.into(),
+            sha256: sha256.clone(),
+            channel: source.channel,
+            other: kept,
+        };
         let installed = self.install_recorded(library, id, Some(origin), || library.install_as(&file, id, source.kind).map_err(Error::Other));
         let _ = fs::remove_file(&file);
         installed
@@ -887,7 +1125,9 @@ impl Store {
             .chain(services)
             .filter_map(|app| {
                 let origin = origins.get(app.id())?;
-                Some(serde_json::json!({ "repo": origin.repo, "repository_id": origin.repository_id, "id": app.id(), "version": app.manifest.version }))
+                // Each on its own channel: stable is named too, so a development release installed
+                // before switching back is offered the stable one, older or not.
+                Some(serde_json::json!({ "repo": origin.repo, "repository_id": origin.repository_id, "id": app.id(), "version": app.manifest.version, "channel": origin.channel }))
             })
             .collect();
         if installed.is_empty() {
@@ -927,7 +1167,7 @@ impl Store {
             }
         }
         if changed {
-            write_atomic(&self.dir.join("origins.json"), &serde_json::to_vec_pretty(&current).map_err(other)?).map_err(other)?;
+            self.write_origins(&current).map_err(other)?;
         }
         Ok(statuses)
     }
@@ -941,13 +1181,22 @@ impl Store {
         self.origins().remove(id)
     }
 
+    /// The channel the Store follows for the installed gizlet `id`.
+    pub fn channel(&self, id: &str) -> Channel {
+        self.origin(id).map(|o| o.channel).unwrap_or_default()
+    }
+
     fn set_origin(&self, id: &str, origin: Option<Origin>) -> std::io::Result<()> {
         let mut origins = self.origins();
         match origin {
             Some(origin) => origins.insert(id.into(), origin),
             None => origins.remove(id),
         };
-        write_atomic(&self.dir.join("origins.json"), &serde_json::to_vec_pretty(&origins).unwrap_or_default())
+        self.write_origins(&origins)
+    }
+
+    fn write_origins(&self, origins: &BTreeMap<String, Origin>) -> std::io::Result<()> {
+        write_atomic(&self.dir.join("origins.json"), &serde_json::to_vec_pretty(origins).unwrap_or_default())
     }
 
     /// A PNG of store art on the card, downloading it the first time; the
@@ -1286,7 +1535,7 @@ mod tests {
         let library = Library::new(dir.join("prefix"));
         let store = Store::with_api(&library, "http://127.0.0.1:9");
         let id = "dev.example.hello";
-        let origin = |version: &str| Origin { repo: "github.com/a/b".into(), category: None, repository_id: Some(7), version: version.into(), tag: format!("v{version}"), sha256: "0".repeat(64) };
+        let origin = |version: &str| Origin { repo: "github.com/a/b".into(), category: None, repository_id: Some(7), version: version.into(), tag: format!("v{version}"), sha256: "0".repeat(64), ..Origin::default() };
         let journal = |origin: Option<Origin>| {
             let before = install_stamp(&library, id);
             write_atomic(&store.pending_path(), &serde_json::to_vec(&Pending { id: id.into(), origin, before }).unwrap()).unwrap();
@@ -1322,12 +1571,137 @@ mod tests {
         let _ = fs::remove_dir_all(&prefix);
         let library = Library::new(prefix.clone());
         let store = Store::with_api(&library, "http://127.0.0.1:9");
-        let origin = Origin { repo: "github.com/a/b".into(), category: None, repository_id: Some(42), version: "1.0.0".into(), tag: "v1.0.0".into(), sha256: "0".repeat(64) };
+        let origin = Origin { repo: "github.com/a/b".into(), category: None, repository_id: Some(42), version: "1.0.0".into(), tag: "v1.0.0".into(), sha256: "0".repeat(64), ..Origin::default() };
         store.set_origin("dev.a.b", Some(origin.clone())).unwrap();
         assert_eq!(Store::with_api(&library, "https://gizlet.io/api").origin("dev.a.b"), Some(origin));
         store.set_origin("dev.a.b", None).unwrap();
         assert!(store.origins().is_empty());
         let _ = fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn compares_versions_as_the_store_does() {
+        use std::cmp::Ordering;
+        // gizlet.io's own cases (tests/unit/schema.test.ts and channels.test.ts).
+        let ordered = [
+            "0.9.9", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11",
+            "1.0.0-rc.1", "1.0.0-rc.2", "1.0.0-rc.10", "1.0.0", "1.0.1", "1.2.0", "1.10.0",
+        ];
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                assert_eq!(compare_versions(a, b), i.cmp(&j), "{a} vs {b}");
+            }
+        }
+        assert_eq!(compare_versions("v1.2.3", "1.2.3"), Ordering::Equal);
+        assert_eq!(compare_versions("1.2.3+build.5", "1.2.3+build.9"), Ordering::Equal);
+        assert_eq!(compare_versions("1.2", "1.2.0"), Ordering::Equal);
+        assert_eq!(compare_versions("1.0.0-rc-2", "1.0.0-rc-10"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0.0-x-y.1", "1.0.0-x-y"), Ordering::Greater);
+        assert_eq!(compare_versions("0.4.1", "0.4.1-dev.20"), Ordering::Greater);
+        assert_eq!(compare_versions("0.4.2-dev.17", "0.4.1"), Ordering::Greater);
+        assert_eq!(compare_versions("0.4.2-dev.17", "0.4.2-dev.9"), Ordering::Greater);
+        // Any number of parts: an upstream version plus a packaging revision.
+        assert_eq!(compare_versions("1.20.4.4", "1.20.4.10"), Ordering::Less);
+        assert_eq!(compare_versions("1.22.2.5", "1.22.2"), Ordering::Greater);
+    }
+
+    #[test]
+    fn a_prerelease_part_makes_a_development_release() {
+        assert_eq!(Channel::of("0.2.3-dev.41"), Channel::Dev);
+        assert_eq!(Channel::of("v1.0.0-rc.1+build.2"), Channel::Dev);
+        assert_eq!(Channel::of("1.0.0+build-7"), Channel::Stable);
+        assert_eq!(Channel::of("1.20.4.4"), Channel::Stable);
+        assert_eq!(Channel::parse("dev"), Some(Channel::Dev));
+        assert_eq!(Channel::parse("beta"), None);
+    }
+
+    #[test]
+    fn origins_carry_the_channel_and_what_a_newer_launcher_wrote() {
+        let dir = crate::apps::tests::temp("store-origin-channel");
+        let library = Library::new(dir.clone());
+        let store = Store::with_api(&library, "http://127.0.0.1:9");
+        fs::create_dir_all(dir.join("device/store")).unwrap();
+        // From before channels: stable. Then dev, a channel this launcher does not know (stable),
+        // and a field it does not know, which stays when it writes the file again.
+        fs::write(dir.join("device/store/origins.json"), r#"{
+            "dev.a.old": {"repo": "github.com/a/old", "category": "game", "version": "1.0.0", "tag": "v1.0.0", "sha256": "00"},
+            "dev.a.dev": {"repo": "github.com/a/dev", "category": null, "repository_id": 3, "version": "0.2.3-dev.41", "tag": "v0.2.3-dev.41", "sha256": "11", "channel": "dev"},
+            "dev.a.new": {"repo": "github.com/a/new", "category": null, "version": "2.0.0", "tag": "v2.0.0", "sha256": "22", "channel": "beta", "pinned": {"until": "3.0.0"}}
+        }"#).unwrap();
+        let origins = store.origins();
+        assert_eq!(origins.len(), 3, "one entry a newer launcher wrote does not lose the others");
+        assert_eq!(origins["dev.a.old"].channel, Channel::Stable);
+        assert_eq!(origins["dev.a.dev"].channel, Channel::Dev);
+        assert_eq!(origins["dev.a.new"].channel, Channel::Stable);
+        assert_eq!(store.channel("dev.a.dev"), Channel::Dev);
+        assert_eq!(store.channel("dev.a.missing"), Channel::Stable);
+        store.set_origin("dev.a.old", origins.get("dev.a.old").cloned()).unwrap();
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("device/store/origins.json")).unwrap()).unwrap();
+        assert_eq!(written["dev.a.new"]["pinned"]["until"], "3.0.0");
+        assert_eq!(written["dev.a.dev"]["channel"], "dev");
+        assert_eq!(written["dev.a.old"]["channel"], "stable");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The launchers released before channels read origins.json with this struct (gizlet/os
+    /// v0.4.58): serde ignores the fields they do not know, so a file this launcher writes,
+    /// with each gizlet's channel, still reads there, and they update from stable as before.
+    #[test]
+    fn launchers_from_before_channels_read_the_origins_this_one_writes() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OriginBeforeChannels {
+            repo: String,
+            category: Option<String>,
+            #[serde(default)]
+            repository_id: Option<u64>,
+            version: String,
+            tag: String,
+            sha256: String,
+        }
+        let origin = |channel| Origin {
+            repo: "github.com/a/b".into(),
+            category: Some("game".into()),
+            repository_id: Some(42),
+            version: "0.2.3-dev.41".into(),
+            tag: "v0.2.3-dev.41".into(),
+            sha256: "0".repeat(64),
+            channel,
+            other: BTreeMap::new(),
+        };
+        let written = serde_json::to_vec_pretty(&BTreeMap::from([("dev.a.b", origin(Channel::Dev)), ("dev.a.c", origin(Channel::Stable))])).unwrap();
+        assert!(String::from_utf8_lossy(&written).contains(r#""channel": "dev""#));
+        let old: BTreeMap<String, OriginBeforeChannels> = serde_json::from_slice(&written).unwrap();
+        assert_eq!(old.len(), 2);
+        assert_eq!((old["dev.a.b"].repo.as_str(), old["dev.a.b"].repository_id, old["dev.a.b"].version.as_str()), ("github.com/a/b", Some(42), "0.2.3-dev.41"));
+    }
+
+    #[test]
+    fn updates_say_when_they_go_back_to_stable() {
+        let status = |installed: &str, version: &str, downgrade: bool| -> UpdateStatus {
+            serde_json::from_value(serde_json::json!({ "repo": "github.com/a/b", "repository_id": 1, "id": "dev.a.b", "installed": installed,
+                "status": "update", "version": version, "tag": format!("v{version}"), "downgrade": downgrade, "channel": "stable" })).unwrap()
+        };
+        assert!(status("0.3.0-dev.2", "0.2.2", true).is_downgrade());
+        // Servers that do not say: by the versions.
+        assert!(status("0.3.0-dev.2", "0.2.2", false).is_downgrade());
+        assert!(!status("0.3.0-dev.2", "0.3.0", false).is_downgrade());
+        assert_eq!(status("0.3.0-dev.2", "0.3.0", false).channel, Some(Channel::Stable));
+        // Before 2.5 there is neither field.
+        let old: UpdateStatus = serde_json::from_str(r#"{"repo":"github.com/a/b","repository_id":1,"id":"dev.a.b","installed":"1.0.0","status":"current"}"#).unwrap();
+        assert!(!old.downgrade && old.channel.is_none());
+    }
+
+    #[test]
+    fn lists_ask_for_development_releases_too() {
+        assert!(Store::query("aarch64-unknown-linux-gnu").ends_with("&channel=dev"));
+        assert_eq!(Channel::Stable.query(), "");
+        let channels: Channels = serde_json::from_str(r#"{"stable": null, "dev": {"version": "0.1.0-dev.12", "tag": "v0.1.0-dev.12", "published_at": "2026-12-05T00:00:00Z"}}"#).unwrap();
+        assert!(channels.dev_only());
+        assert_eq!(channels.version(Channel::Stable), None);
+        assert_eq!(channels.version(Channel::Dev), Some("0.1.0-dev.12"));
+        let both = Channels { stable: Some(ChannelRelease { version: "0.2.2".into(), ..Default::default() }), dev: None };
+        assert_eq!(both.version(Channel::Dev), Some("0.2.2"), "dev installs the stable release while it is the newest");
     }
 
     #[test]

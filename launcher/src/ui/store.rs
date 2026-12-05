@@ -11,7 +11,7 @@ use crate::app::{store_error, App, Page};
 use crate::i18n::{human_size, T};
 use crate::settings::Layout;
 use crate::storefront::{DetailFocus, JobStatus, Load, Offer, RowKind};
-use gizlet_launcher::store::{Detail, Developer, Error, Link, Summary};
+use gizlet_launcher::store::{Channel, Detail, Developer, Error, Link, Summary};
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -157,20 +157,41 @@ fn progress_pie(p: &Painter, cx: f32, cy: f32, r: f32, status: JobStatus) {
     }
 }
 
+/// The version a gizlet's page shows: what its channel installs, the one the Store follows for it
+/// once installed from it, else the one chosen on the page.
+fn shown_version(app: &App, g: &Summary) -> Option<String> {
+    let Some(channels) = &g.channels else { return g.version.clone() };
+    let channel = app.store.channel_of(&g.id).filter(|_| app.installed_kind(&g.id).is_some()).unwrap_or_else(|| app.store.detail_channel());
+    channels.version(channel).map(str::to_owned).or_else(|| g.version.clone())
+}
+
+/// At a Store card's top left: DEV on a gizlet installed from it whose development releases the
+/// Store follows, and "Dev" on one not installed that has only development releases.
+fn channel_badge(p: &mut Painter, app: &App, g: &Summary, shape: &Tile) {
+    if app.installed_kind(&g.id).is_some() {
+        if app.follows_dev(&g.id) {
+            shape.label_badge(p, "DEV");
+        }
+    } else if g.dev_only() {
+        shape.label_badge(p, app.t(T::ChannelDev));
+    }
+}
+
 /// An installed or update badge at a tile's top right corner.
 fn badge(p: &mut Painter, app: &App, g: &Summary, shape: &Tile) {
     let pal = p.colors();
     let r = 13.0;
     let outer_radius = r + 2.0;
     let (cx, cy) = shape.badge_center(outer_radius);
-    if app.store.update_for(&g.id).is_some() && app.installed_kind(&g.id).is_some() {
+    if let Some(update) = app.store.update_for(&g.id).filter(|_| app.installed_kind(&g.id).is_some()) {
         p.circle(cx, cy, outer_radius, alpha(rgb(0x000000), 0.35));
         p.circle(cx, cy, r, pal.primary);
-        // An arrow up: a newer version.
+        // An arrow up: a newer version; down: back to an older stable one.
         let (t, s) = (2.4, 6.0);
-        p.line(cx, cy + s, cx, cy - s, t, pal.on_primary);
-        p.line(cx - s * 0.8, cy - s * 0.2, cx, cy - s, t, pal.on_primary);
-        p.line(cx + s * 0.8, cy - s * 0.2, cx, cy - s, t, pal.on_primary);
+        let tip = if update.is_downgrade() { -s } else { s };
+        p.line(cx, cy + tip, cx, cy - tip, t, pal.on_primary);
+        p.line(cx - s * 0.8, cy - tip * 0.2, cx, cy - tip, t, pal.on_primary);
+        p.line(cx + s * 0.8, cy - tip * 0.2, cx, cy - tip, t, pal.on_primary);
     } else if app.installed_kind(&g.id).is_some() {
         p.circle(cx, cy, outer_radius, alpha(rgb(0x000000), 0.35));
         p.circle(cx, cy, r, pal.success);
@@ -576,6 +597,7 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
         };
         if tile_visible && !tile(ui, p, app, g, &shape, true) {
             badge(p, app, g, &shape);
+            channel_badge(p, app, g, &shape);
         }
         if on {
             if tile_visible {
@@ -591,6 +613,13 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
         };
         let label = p.fit(&label, step - 6.0, 21.0, weight);
         p.text_center(&label, x + size / 2.0, ty + size + 24.0, 21.0, weight, color);
+        // An update back to an older stable release says so under the name.
+        let back = row.kind == RowKind::Updates && app.store.job_for(&g.repo).is_none()
+            && app.store.update_for(&g.id).is_some_and(|u| u.is_downgrade());
+        if back {
+            let note = p.fit(app.t(T::StoreBackToStable), step - 6.0, 17.0, Weight::Regular);
+            p.text_center(&note, x + size / 2.0, ty + size + 46.0, 17.0, Weight::Regular, pal.warning);
+        }
     }
 }
 
@@ -649,10 +678,7 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
         return x + width + 18.0;
     }
     for (index, offer) in offers.iter().enumerate() {
-        let label = match offer {
-            Offer::Update(version) => T::StoreUpdateTo.fmt(app.lang(), &[version]),
-            _ => app.t(offer_verb(offer)).into(),
-        };
+        let label = offer_label(app, offer);
         let primary = index == 0;
         let width = (p.measure(&label, 24.0, Weight::Bold) + 56.0).max(if primary { 210.0 } else { 150.0 });
         let (bg, fg) = match offer {
@@ -780,6 +806,17 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if g.is_service() {
             cx += chip(p, app.t(T::StoreService), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 10.0;
         }
+        // What the dev channel offers: only that, or a newer release than the stable one.
+        if let Some(channels) = &g.channels {
+            let label = match &channels.dev {
+                _ if channels.dev_only() => Some(app.t(T::ChannelDevOnly).to_string()),
+                Some(dev) => Some(T::ChannelDevVersion.fmt(app.lang(), &[&dev.version])),
+                None => None,
+            };
+            if let Some(label) = label {
+                cx += chip(p, &label, cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 10.0;
+            }
+        }
         if let Some(license) = &g.license {
             chip(p, license, cx, cy, alpha(pal.surface_variant, a), dim);
         }
@@ -819,7 +856,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         (T::StoreFame, compact(g.fame.max(g.downloads))),
         (T::StoreLikes, compact(g.likes)),
         (T::StoreComments, compact(g.comments)),
-        (T::StoreVersion, g.version.clone().unwrap_or_else(|| "—".into())),
+        (T::StoreVersion, shown_version(app, g).unwrap_or_else(|| "—".into())),
         (T::StoreSize, size.unwrap_or_else(|| "—".into())),
     ];
     let col_w = (p.w - MARGIN * 2.0) / facts.len() as f32;
@@ -1140,12 +1177,38 @@ fn detail_hints(p: &mut Painter, app: &App, focus: DetailFocus, offers: &[Offer]
 
 fn offer_verb(offer: &Offer) -> T {
     match offer {
-        Offer::Install => T::StoreInstall,
-        Offer::Update(_) => T::StoreUpdate,
+        Offer::Install(Channel::Dev) => T::StoreInstallDev,
+        Offer::Install(Channel::Stable) => T::StoreInstall,
+        Offer::Update(_, true) => T::StoreBackToStable,
+        Offer::Update(_, false) => T::StoreUpdate,
         Offer::Open => T::Open,
         Offer::Manage => T::StoreManage,
         Offer::Uninstall => T::StoreUninstall,
         Offer::CancelDownload(_) => T::StoreCancelDownload,
+        Offer::Channel(_) => T::Change,
+    }
+}
+
+/// What a button on a gizlet's page says.
+fn offer_label(app: &App, offer: &Offer) -> String {
+    let lang = app.lang();
+    match offer {
+        Offer::Update(version, false) => T::StoreUpdateTo.fmt(lang, &[version]),
+        Offer::Update(version, true) => T::StoreBackToStableTo.fmt(lang, &[version]),
+        // "Update channel: Dev", or "Dev only" for a gizlet nothing can switch yet.
+        Offer::Channel(Some(channel)) => {
+            let colon = if lang == crate::settings::Language::ZhCn { "：" } else { ": " };
+            format!("{}{colon}{}", app.t(T::UpdateChannel), app.t(channel_name(*channel)))
+        }
+        Offer::Channel(None) => app.t(T::ChannelDevOnly).into(),
+        _ => app.t(offer_verb(offer)).into(),
+    }
+}
+
+pub(super) fn channel_name(channel: Channel) -> T {
+    match channel {
+        Channel::Stable => T::ChannelStable,
+        Channel::Dev => T::ChannelDev,
     }
 }
 
@@ -1261,6 +1324,7 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let shape = Tile { x, y: top, size };
         if !tile(ui, p, app, g, &shape, true) {
             badge(p, app, g, &shape);
+            channel_badge(p, app, g, &shape);
         }
         if focused {
             shape.focus(p, pop);

@@ -9,12 +9,10 @@ if [ "$#" -ne 5 ]; then
 fi
 version=$1
 case $version in ''|*[!0-9.dev-]*) exit 2 ;; esac
-# A stable MAJOR.MINOR.PATCH, or MAJOR.MINOR.PATCH-dev.N from the dev channel.
-# Devices do not install dev bundles yet, by design: launcher-release, the OTA
-# client and the boot helper accept only MAJOR.MINOR.PATCH and refuse a dev
-# bundle before changing anything, and the Store's releases/latest, which
-# devices read, returns stable releases only. Device support for the dev
-# channel is a separate change.
+# A stable MAJOR.MINOR.PATCH, or MAJOR.MINOR.PATCH-dev.N from the dev channel,
+# which devices install on the dev system update channel. Cards whose
+# launcher-release predates that channel accept only MAJOR.MINOR.PATCH and
+# refuse a dev bundle before changing anything.
 printf '%s\n' "$version" | grep -Exq '(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}(-dev\.(0|[1-9][0-9]{0,8}))?' || {
     printf 'expected MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-dev.N\n' >&2
     exit 2

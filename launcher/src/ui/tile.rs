@@ -2,6 +2,7 @@
 
 use rayui::ffi::{self, Color, Rectangle, Vector2};
 use rayui::paint::Painter;
+use rayui::platform::fonts::Weight;
 use rayui::theme::{alpha, rgb};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -218,6 +219,23 @@ impl Tile {
         let top_right = contour()[3 * (CORNER_STEPS + 1) + CORNER_STEPS / 2];
         let center = self.point(top_right, -(outer_radius + 4.0), 1.0);
         (center.x, center.y)
+    }
+
+    /// A label badge inside the top-left curve, opposite the star: "DEV" on a gizlet the Store
+    /// updates from development releases, or "Dev" on a Store card that has only those.
+    pub fn label_badge(&self, p: &mut Painter, text: &str) {
+        let size = (self.size * 0.15).clamp(14.0, 19.0);
+        let height = size + 9.0;
+        let width = (p.measure(text, size, Weight::Bold) + 14.0).max(height);
+        // The top-left curve's middle, as the star's top-right one, then the pill grows rightwards.
+        let (right_x, y) = self.badge_center(height / 2.0);
+        let x = 2.0 * self.x + self.size - right_x - height / 2.0;
+        let top = y - height / 2.0;
+        let black = Color { r: 0, g: 0, b: 0, a: 255 };
+        p.rect(x - 1.0, top - 1.0 + height * 0.1, width + 2.0, height + 2.0, height / 2.0 + 1.0, alpha(black, 0.25));
+        p.rect(x - 1.0, top - 1.0, width + 2.0, height + 2.0, height / 2.0 + 1.0, alpha(black, 0.35));
+        p.rect(x, top, width, height, height / 2.0, rgb(0xff7a1a));
+        p.text_center(text, x + width / 2.0, y, size, Weight::Bold, rgb(0xffffff));
     }
 
     fn fill(&self, p: &Painter, offset: f32, color: Color) {

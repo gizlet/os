@@ -27,10 +27,19 @@ usage: gizlet <command>
   store search [WORDS]   search the Gizlet Store for compatible apps and services
   store info LINK        show an app's page: a short link such as
                          gizlet.io/rocket, or a GitHub repository
-  store install LINK     install an app or a service from its short link
-                         or GitHub repository
-  store updates          list updates for what the Store installed
-  store upgrade [ID...]  install those updates, all of them without IDs
+  store install LINK [--dev]
+                         install an app or a service from its short link
+                         or GitHub repository: its stable releases, or with
+                         --dev its development ones too (a gizlet with only
+                         development releases follows dev anyway)
+  store channel ID [stable|dev]
+                         show or set the update channel the Store follows
+                         for an installed gizlet, for every profile
+  store updates          list updates for what the Store installed, each
+                         from its own channel
+  store upgrade [ID...]  install those updates, all of them without IDs; back
+                         on stable, an older stable release replaces a
+                         development one
   store login            sign this device in to gizlet.io: its downloads,
                          earlier ones too, count toward the account's Fame,
                          and apps' AI uses its account
@@ -116,7 +125,7 @@ pub fn main(args: &[String]) -> i32 {
         ("help" | "--help" | "-h", _) => {
             println!("{USAGE}\n\nPrinting:\n{}", crate::print::cli::USAGE);
             if cfg!(feature = "gizlet-os") {
-                println!("\nOn Gizlet OS:\n  update FILE|HTTPS_URL  install a signed Launcher and CLI update\n  system reload-runtime FILE.sqfs\n                         activate a local runtime image for new launches\n  system ota status|check|install TAG\n                         check or stage an official device update");
+                println!("\nOn Gizlet OS:\n  update FILE|HTTPS_URL  install a signed Launcher and CLI update\n  system reload-runtime FILE.sqfs\n                         activate a local runtime image for new launches\n  system ota status|check|install TAG\n                         check or stage an official device update\n  system ota channel [stable|dev]\n                         show or set the system update channel (cards\n                         with /usr/lib/gizlet/features/system-channel)");
             }
             Ok(())
         }
@@ -292,7 +301,8 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
                 println!("no apps or services found");
             }
             for g in found {
-                println!("{}\t{}\t{}", g.repo, g.version.as_deref().unwrap_or("-"), g.name_for(lang));
+                let dev = if g.dev_only() { "\tdev only" } else { "" };
+                println!("{}\t{}\t{}{dev}", g.repo, g.version.as_deref().unwrap_or("-"), g.name_for(lang));
             }
             Ok(())
         }
@@ -315,14 +325,22 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
             } else {
                 println!("no package for {} ({})", apps::device_target(), apps::device_tier());
             }
+            if let Some(channels) = &g.channels {
+                let stable = channels.stable.as_ref().map_or("none yet", |r| r.version.as_str());
+                println!("stable: {stable}");
+                if let Some(dev) = &channels.dev {
+                    println!("dev: {}", dev.version);
+                }
+            }
             if let Some(origin) = store.origin(&g.id) {
-                println!("installed: {} from {}", origin.version, origin.repo);
+                println!("installed: {} from {}, on the {} channel", origin.version, origin.repo, origin.channel);
             }
             Ok(())
         }
-        ["install", link] => {
+        ["install", link] | ["install", link, "--dev"] | ["install", "--dev", link] => {
             let repo = store.resolve(link).map_err(fail)?;
-            let app = store.install(library, &repo, &mut progress()).map_err(fail)?;
+            let channel = args.contains(&"--dev").then_some(store::Channel::Dev);
+            let app = store.install(library, &repo, channel, &mut progress()).map_err(fail)?;
             eprintln!();
             let m = &app.manifest;
             if m.kind() == Kind::Service {
@@ -347,7 +365,32 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
                 println!("everything from the Store is up to date");
             }
             for u in updates {
-                println!("{}\t{} -> {}\t{}", u.id, u.installed, u.version.as_deref().unwrap_or("-"), u.name_for(lang));
+                let back = if u.is_downgrade() { "\tback to stable" } else { "" };
+                println!("{}\t{} -> {}\t{}{back}", u.id, u.installed, u.version.as_deref().unwrap_or("-"), u.name_for(lang));
+            }
+            Ok(())
+        }
+        ["channel", id] => {
+            let origin = store.origin(id).ok_or_else(|| format!("{id} is not installed from the Store"))?;
+            println!("{}", origin.channel);
+            Ok(())
+        }
+        ["channel", id, channel] => {
+            let channel = store::Channel::parse(channel).ok_or_else(|| format!("{channel} is not a channel: stable or dev"))?;
+            store.set_channel(library, id, channel).map_err(fail)?;
+            println!("{id} follows the {channel} channel");
+            // Checked at once: what the channel offers now.
+            match store.updates(library).map_err(fail)?.into_iter().find(|u| u.id == *id) {
+                Some(u) if u.has_update() => {
+                    let version = u.version.as_deref().unwrap_or("-");
+                    let what = if u.is_downgrade() { "back to stable" } else { "an update" };
+                    println!("{what}: {} -> {version}; run `gizlet store upgrade {id}`", u.installed);
+                }
+                Some(u) if u.status == "current" && channel == store::Channel::Stable && store::Channel::of(&u.installed) == store::Channel::Dev => {
+                    println!("it has no stable release yet: {} stays until one is published", u.installed);
+                }
+                Some(u) if u.status == "current" => println!("{} is the newest on this channel", u.installed),
+                _ => {}
             }
             Ok(())
         }

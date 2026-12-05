@@ -32,14 +32,25 @@ cd "$work"
 openssl req -x509 -newkey ed25519 -nodes -days 1 -subj /CN=mirror.test \
     -addext subjectAltName=DNS:mirror.test -keyout tls.key -out tls.crt
 cp ../pack.sh pack.sh
-for version in 2.0.0 2.0.1; do
+# 2.0.1 fails to start. The dev releases, on the dev channel only, keep 2.0.0's
+# runtime, so a device running 2.0.0 stages them without downloading it again.
+for version in 2.0.0 2.0.1 2.0.2-dev.5 2.0.2-dev.6; do
     dir=$work/assets/releases/v$version
     mkdir -p "$dir/runtime" "$dir/launcher"
     runtime=$dir/runtime/gizlet-runtime-1.sqfs
     bundle=$dir/launcher/gizlet-launcher-$version.gizlet
-    cp /data/device/runtime/1.sqfs "$runtime"
-    printf '%s\n' "$version" >> "$runtime"
-    if [ "$version" = 2.0.0 ]; then
+    channel=
+    case $version in
+        *-dev.*)
+            ln "$work/assets/releases/v2.0.0/runtime/gizlet-runtime-1.sqfs" "$runtime"
+            channel='"channel":"dev",'
+            ;;
+        *)
+            cp /data/device/runtime/1.sqfs "$runtime"
+            printf '%s\n' "$version" >> "$runtime"
+            ;;
+    esac
+    if [ "$version" != 2.0.1 ]; then
         cat > start.sh <<'EOF'
 #!/bin/sh
 if [ -L /run/gizlet-ota-trial ]; then
@@ -54,7 +65,7 @@ EOF
     runtime_sha=$(sha256sum "$runtime")
     bundle_sha=$(sha256sum "$bundle")
     cat > "$dir/manifest.json" <<EOF
-{"schema_version":1,"tag":"v$version","ota":{"protocol":2,"arch":"aarch64","runtime_abi":1,
+{"schema_version":1,"tag":"v$version",$channel"ota":{"protocol":2,"arch":"aarch64","runtime_abi":1,
 "runtime":{"path":"runtime/gizlet-runtime-1.sqfs","bytes":$(stat -c %s "$runtime"),"sha256":"${runtime_sha%% *}"},
 "launcher":{"path":"launcher/gizlet-launcher-$version.gizlet","bytes":$(stat -c %s "$bundle"),"sha256":"${bundle_sha%% *}"}}}
 EOF
@@ -70,7 +81,9 @@ const server = Bun.serve({
     const path = new URL(request.url).pathname;
     if (path === "/") return new Response("ready");
     if (path === "/api/v1/os/releases/latest") {
-      const tag = (await Bun.file("latest").text()).trim();
+      // The dev channel: the highest of the stable and dev releases, as gizlet.io answers.
+      const channel = new URL(request.url).searchParams.get("channel");
+      const tag = (await Bun.file(channel === "dev" ? "latest-dev" : "latest").text()).trim();
       const manifest_url = `https://gizlet.io/assets/releases/${tag}/manifest.json`;
       return Response.json({ tag, manifest_url, signature_url: `${manifest_url}.sig` });
     }
@@ -120,4 +133,5 @@ const server = Bun.serve({
 console.log(server.url.href);
 EOF
 printf 'v2.0.0\n' > latest
+printf 'v2.0.0\n' > latest-dev
 : > fault
