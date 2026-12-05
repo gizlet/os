@@ -631,11 +631,13 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     persist(store)
 }
 
-/// The installed generation of the newest stable release in `store`, by its directory name.
+/// The installed generation of the newest stable release in `store` whose Launcher started
+/// (gizlet-ota-boot marks it `confirmed`; a rolled-back one has no mark), by its directory name.
 #[cfg(any(target_os = "linux", test))]
 fn newest_stable_generation(store: &Path) -> Option<String> {
     fs::read_dir(store).ok()?.flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.path().join("confirmed").is_file())
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| valid_generation(name))
         .filter_map(|name| {
@@ -862,8 +864,11 @@ mod tests {
         assert_eq!(newest_stable_generation(&work.0), None);
         for name in ["v0.4.57.aaaaaa", "v0.4.58.bbbbbb", "v0.4.59-dev.3.cccccc", "v0.4.59-dev.4.dddddd", ".stage.eeeeee", "v0.4.99.bad"] {
             fs::create_dir(work.0.join(name)).unwrap();
+            fs::write(work.0.join(name).join("confirmed"), "").unwrap();
         }
         fs::write(work.0.join("v0.5.0.ffffff"), "a file, not a generation").unwrap();
+        // A newer stable release that was rolled back has no mark: never the one to go back to.
+        fs::create_dir(work.0.join("v0.4.60.gggggg")).unwrap();
         assert_eq!(newest_stable_generation(&work.0).as_deref(), Some("v0.4.58.bbbbbb"));
     }
 

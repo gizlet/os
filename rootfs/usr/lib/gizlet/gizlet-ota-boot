@@ -9,7 +9,8 @@ healthy=/run/gizlet-ota-healthy
 runtime_helper=/usr/lib/gizlet/gizlet-runtime
 channel_setting=/data/device/settings/system-channel
 # A generation: the release's tag, vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-dev.N
-# from the dev channel, then a dot and six letters or digits.
+# from the dev channel, then a dot and six letters or digits. One that has
+# started its Launcher holds the file `confirmed`; a rolled-back one does not.
 generation_pattern='v(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}(-dev\.(0|[1-9][0-9]{0,8}))?\.[a-zA-Z0-9]{6}'
 
 generation() {
@@ -52,12 +53,22 @@ version_key() {
     esac
 }
 
-# The newest complete stable generation, which a device back on stable starts.
+# Marks the generation $1 as one whose Launcher started.
+# Not being able to write it only costs a later fallback, never this boot.
+mark_confirmed() {
+    if [ ! -f "$store/$1/confirmed" ]; then
+        touch "$store/$1/confirmed" && sync -f "$store/$1" || :
+    fi
+}
+
+# The newest stable generation that started, which a device back on stable
+# starts: never one that was rolled back.
 newest_stable() {
     for dir in "$store"/v*; do
         name=${dir##*/}
         generation "$name" && ! dev_generation "$name" || continue
-        [ -d "$dir" ] && [ ! -L "$dir" ] && [ -d "$dir/launcher" ] && [ -f "$dir/image.sqfs" ] || continue
+        [ -d "$dir" ] && [ ! -L "$dir" ] && [ -d "$dir/launcher" ] && [ -f "$dir/image.sqfs" ] &&
+            [ -f "$dir/confirmed" ] || continue
         tag=${name%.*}
         printf '%s %s\n' "$(version_key "${tag#v}")" "$name"
     done | sort -r | head -n 1 | cut -d ' ' -f 2
@@ -70,6 +81,7 @@ set_pointer() {
 }
 
 rollback() {
+    rm -f "$store/$1/confirmed"
     printf '%s\n' "${1%.*}" > "$store/failed.new"
     mv -fT "$store/failed.new" "$store/failed"
     rm -f "$store/pending" "$store/attempt"
@@ -132,6 +144,8 @@ restore() {
             return 0
         fi
     fi
+    # The current generation started once; ones confirmed before the marker existed get it here.
+    mark_confirmed "$committed"
     manual_runtime=$(readlink /data/device/runtime/1-current || :)
     if [ "$(cat "$store/$committed/legacy-runtime")" != "$manual_runtime" ]; then
         rm -f "$runtime"
@@ -147,7 +161,9 @@ confirm() {
     [ "$(pointer pending)" = "$candidate" ]
     [ "$(pointer attempt)" = "$candidate" ]
     current=$(pointer current || :)
+    mark_confirmed "$candidate"
     if [ -n "$current" ] && [ "$current" != "$candidate" ]; then
+        mark_confirmed "$current"
         set_pointer previous "$current"
     fi
     set_pointer current "$candidate"

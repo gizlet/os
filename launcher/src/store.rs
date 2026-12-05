@@ -903,6 +903,11 @@ impl Store {
                 return Err(Error::Other(format!("{id} changed while waiting to update; check for updates again")));
             }
         }
+        // An update found for the channel it followed then, which a channel switch since has changed:
+        // checked again here, under the lock that switch takes too.
+        if source.replaces.is_some() && self.channel(id) != source.channel {
+            return Err(Error::Other(format!("{id} now follows the {} channel; check for updates again", self.channel(id))));
+        }
         if let Some(installed) = current {
             if installed.manifest.kind() != source.kind {
                 return Err(Error::Other(format!("{id} is installed as {}; uninstall it first", apps::kind_word(installed.manifest.kind()))));
@@ -1690,6 +1695,25 @@ mod tests {
         // Before 2.5 there is neither field.
         let old: UpdateStatus = serde_json::from_str(r#"{"repo":"github.com/a/b","repository_id":1,"id":"dev.a.b","installed":"1.0.0","status":"current"}"#).unwrap();
         assert!(!old.downgrade && old.channel.is_none());
+    }
+
+    #[test]
+    fn an_update_for_the_channel_followed_before_a_switch_is_refused_under_the_lock() {
+        use crate::apps::tests::{manifest, package, temp};
+        let dir = temp("store-channel-race");
+        let library = Library::new(dir.join("prefix"));
+        let store = Store::with_api(&library, "http://127.0.0.1:9");
+        let id = "dev.example.hello";
+        library.install(&package(&dir, &manifest(id, &apps::device_target()), &[])).unwrap();
+        let origin = Origin { repo: "github.com/a/b".into(), repository_id: Some(7), version: "0.1.0".into(), tag: "v0.1.0".into(), sha256: "0".repeat(64), channel: Channel::Dev, ..Origin::default() };
+        store.set_origin(id, Some(origin)).unwrap();
+        // Found on stable, then the gizlet was switched to dev before the update took the lock.
+        let source = Source { repo: "github.com/a/b", category: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable };
+        let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()) };
+        let error = store.install_package(&library, source, &package, &mut |_| {}).unwrap_err();
+        assert!(error.to_string().contains("now follows the dev channel"), "{error}");
+        assert_eq!(store.channel(id), Channel::Dev);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -353,8 +353,8 @@ Use `gizlet system ota status`, `gizlet system ota check`, and `gizlet system ot
 The base system chooses the Launcher at boot (`/usr/lib/gizlet/launcher-release` and `/usr/lib/gizlet/gizlet-ota-boot`), so only a card whose scripts follow the setting offers it: such a card has `/usr/lib/gizlet/features/system-channel`, and Settings shows no channel without it. An older card gets it once the card is updated from the desktop Launcher. Versions order as SemVer does: `0.4.59-dev.2` comes after `0.4.58` and before `0.4.59`.
 
 - On dev, the boot starts the newest of the installed stable and development releases.
-- Back on stable, the running development release stays until the next boot. That boot drops a staged development release and starts the newest stable release installed, else the base system's Launcher, and the update check then offers the newest stable release: that is how the system goes back. Settings says so until the restart.
-- OTA keeps the current and previous releases, and the newest stable one, so going back needs no download. Under `/data/device/launcher-releases` the boot keeps the three newest releases on the channel, the newest stable one, and the running one.
+- Back on stable, the running development release stays until the next boot. That boot drops a staged development release and starts the newest stable release installed whose Launcher has started before (never one that was rolled back), else the base system's Launcher, and the update check then offers the newest stable release: that is how the system goes back. Settings says so until the restart.
+- OTA keeps the current and previous releases, and the newest stable one that started, so going back needs no download. A release that starts its Launcher is marked `confirmed` in its directory under `/data/device/ota`; a rolled-back one is not. Under `/data/device/launcher-releases` the boot keeps the three newest releases on the channel, the newest stable one, and the running one.
 
 `gizlet system ota channel` shows the channel and `gizlet system ota channel stable|dev` sets it.
 
