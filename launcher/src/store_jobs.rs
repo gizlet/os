@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Deserialize, Serialize)]
 pub enum Operation {
-    /// Installs it from a channel: the one named, else as [`Store::install`] chooses.
-    Install(Kind, Option<Channel>),
+    /// Installs it from [`Request::channel`], else as [`Store::install`] chooses.
+    Install(Kind),
     Upgrade(Box<UpdateStatus>),
     Remove,
     /// Makes the Store follow this channel for it.
@@ -24,6 +24,9 @@ pub struct Request {
     pub id: String,
     pub name: String,
     pub operation: Operation,
+    /// The channel an install is from; absent before channels, as on the socket then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Channel>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -167,7 +170,7 @@ impl Queue {
             };
             let updated = matches!(request.operation, Operation::Upgrade(_));
             let result = match request.operation {
-                Operation::Install(kind, channel) => store.install_expecting(&library, &request.repo, &request.id, kind, channel, &mut progress)
+                Operation::Install(kind) => store.install_expecting(&library, &request.repo, &request.id, kind, request.channel, &mut progress)
                     .map(|app| app.manifest.kind()),
                 Operation::Upgrade(update) => store.upgrade(&library, &update, &mut progress).map(|app| app.manifest.kind()),
                 Operation::Remove => store.uninstall(&library, &request.id),
@@ -186,3 +189,24 @@ mod socket;
 
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 pub use socket::{serve, Remote};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_keep_the_format_from_before_channels() {
+        // What clients of the socket sent before channels still reads, as an install from no channel in particular.
+        let old: Request = serde_json::from_str(r#"{"repo": "github.com/fixture/static", "id": "dev.gizlet.test-static", "name": "Static", "operation": {"Install": "App"}}"#).unwrap();
+        assert!(matches!(old.operation, Operation::Install(Kind::App)) && old.channel.is_none());
+        // An install from dev names it beside the operation; one without a channel is written as before.
+        let dev = Request { repo: "github.com/a/b".into(), id: "dev.a.b".into(), name: "B".into(), operation: Operation::Install(Kind::App), channel: Some(Channel::Dev) };
+        let written = serde_json::to_value(&dev).unwrap();
+        assert_eq!(written["operation"], serde_json::json!({ "Install": "App" }));
+        assert_eq!(written["channel"], "dev");
+        let plain = Request { channel: None, ..dev };
+        assert!(serde_json::to_value(&plain).unwrap().get("channel").is_none());
+        let switch: Request = serde_json::from_value(serde_json::json!({ "repo": "github.com/a/b", "id": "dev.a.b", "name": "B", "operation": { "Channel": "stable" } })).unwrap();
+        assert_eq!(Job::from(&switch).switching, Some(Channel::Stable));
+    }
+}

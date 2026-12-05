@@ -1158,12 +1158,12 @@ impl Storefront {
 
     /// Installs the gizlet on the open page, after what is installing now, from `channel`.
     pub fn install(&mut self, repo: &str, id: &str, name: &str, kind: Kind, channel: Channel) -> Result<usize, Error> {
-        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Install(kind, Some(channel)) }])
+        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Install(kind), channel: Some(channel) }])
     }
 
     /// Makes the Store follow `channel` for the installed gizlet `id`; its updates are checked again once it does.
     pub fn set_channel(&mut self, repo: &str, id: &str, name: &str, channel: Channel) -> Result<usize, Error> {
-        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Channel(channel) }])
+        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Channel(channel), channel: None }])
     }
 
     /// The channel the Store follows for the installed gizlet `id`, when it came from the Store.
@@ -1190,7 +1190,7 @@ impl Storefront {
     }
 
     pub fn remove(&mut self, repo: &str, id: &str, name: &str) -> Result<usize, Error> {
-        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Remove }])
+        self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Remove, channel: None }])
     }
 
     /// Queues every update not queued yet; how many were.
@@ -1226,7 +1226,7 @@ pub fn other_channel(channel: Channel) -> Channel {
 }
 
 fn upgrade_request(update: &UpdateStatus, name: &str) -> Request {
-    Request { repo: update.repo.clone(), id: update.id.clone(), name: name.into(), operation: Operation::Upgrade(Box::new(update.clone())) }
+    Request { repo: update.repo.clone(), id: update.id.clone(), name: name.into(), operation: Operation::Upgrade(Box::new(update.clone())), channel: None }
 }
 
 /// An update as a card on the home page.
@@ -1557,7 +1557,8 @@ mod tests {
             repo: "github.com/O/A".into(),
             id: "dev.a".into(),
             name: "A".into(),
-            operation: Operation::Install(Kind::App, None),
+            operation: Operation::Install(Kind::App),
+            channel: None,
         });
         let cancel = [Offer::CancelDownload(job.id.clone())];
         store.queue.push(job.clone());
