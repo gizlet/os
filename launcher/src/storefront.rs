@@ -288,7 +288,8 @@ pub enum Art {
 /// What a worker finished.
 enum Done {
     Home(Result<Featured, Error>),
-    Updates(Result<Vec<UpdateStatus>, Error>),
+    /// Which check, and what it found: a check older than the last one asked is dropped.
+    Updates(u64, Result<Vec<UpdateStatus>, Error>),
     Detail(String, Result<Box<Detail>, Error>),
     /// What each channel offers of the gizlet from this repository, for its menu.
     Channels(String, Result<Option<Channels>, Error>),
@@ -343,6 +344,8 @@ pub struct Storefront {
     pub updates: Vec<UpdateStatus>,
     /// Updates are being checked.
     pub checking: bool,
+    /// The last update check asked for; one that finishes after a newer was asked is dropped.
+    updates_asked: u64,
     pub origins: BTreeMap<String, Origin>,
     /// What each channel offers of installed gizlets, by repository, as their menus ask.
     pub channels: HashMap<String, Load<Option<Channels>>>,
@@ -461,6 +464,7 @@ impl Storefront {
             home_pending: false,
             updates: Vec::new(),
             checking: false,
+            updates_asked: 0,
             channels: HashMap::new(),
             rows: Vec::new(),
             cols: Vec::new(),
@@ -658,8 +662,9 @@ impl Storefront {
     /// Checks every installed gizlet from the Store for an update on its channel.
     pub fn check_updates(&mut self) {
         self.checking = true;
-        let prefix = self.prefix.clone();
-        self.spawn(move |store| Done::Updates(store.updates(&Library::new(prefix))));
+        self.updates_asked += 1;
+        let (seq, prefix) = (self.updates_asked, self.prefix.clone());
+        self.spawn(move |store| Done::Updates(seq, store.updates(&Library::new(prefix))));
     }
 
     /// Asks what each channel offers of the gizlet from `repo`, unless that is on its way; what
@@ -708,13 +713,15 @@ impl Storefront {
                         self.home = Load::Failed(error);
                     }
                 }
-                Done::Updates(Ok(updates)) => {
+                // A check asked before a channel switch answers for the channel followed then.
+                Done::Updates(seq, _) if seq != self.updates_asked => {}
+                Done::Updates(_, Ok(updates)) => {
                     self.checking = false;
                     self.refresh_origins();
                     self.updates = updates;
                     self.rebuild();
                 }
-                Done::Updates(Err(_)) => self.checking = false,
+                Done::Updates(_, Err(_)) => self.checking = false,
                 Done::Channels(repo, result) => match result {
                     Ok(channels) => {
                         self.channels.insert(repo, Load::Ready(channels));
@@ -1015,13 +1022,17 @@ impl Storefront {
         let channels = detail.data.ready().and_then(|d| d.summary.channels.as_ref());
         let dev_only = channels.is_some_and(|c| c.dev_only());
         let Some(kind) = installed else {
+            // The page describes the newest stable release, else the newest dev one: a newer dev
+            // release may have a package for this device when that one does not, so the channel
+            // can still be chosen and Install asks the Store on dev.
             let available = detail.data.ready().is_none_or(|d| d.package_here().is_some());
-            if !available {
-                return Vec::new();
-            }
+            let dev_newer = channels.is_some_and(|c| c.dev.is_some() && !c.dev_only());
             let channel = self.detail_channel();
-            let mut offers = vec![Offer::Install(channel)];
-            if channels.is_some() {
+            let mut offers = Vec::new();
+            if available || (dev_newer && channel == Channel::Dev) {
+                offers.push(Offer::Install(channel));
+            }
+            if channels.is_some() && (available || dev_newer) {
                 offers.push(Offer::Channel((!dev_only).then_some(channel)));
             }
             return offers;
@@ -1617,6 +1628,34 @@ mod tests {
         s.open("github.com/o/a", Some(card("a")));
         s.detail.as_mut().unwrap().data = Load::Ready(page(serde_json::Value::Null));
         assert_eq!(s.offers(None), [Offer::Install(Channel::Stable)]);
+    }
+
+    #[test]
+    fn an_update_check_older_than_the_last_asked_is_dropped() {
+        let mut s = front();
+        s.updates_asked = 2;
+        s.checking = true;
+        let stale = vec![serde_json::from_value::<UpdateStatus>(serde_json::json!({
+            "repo": "github.com/o/a", "id": "dev.a", "installed": "0.2.3-dev.41", "status": "current", "channel": "dev",
+        })).unwrap()];
+        s.send.send(Done::Updates(1, Ok(stale))).unwrap();
+        s.poll();
+        assert!(s.updates.is_empty() && s.checking, "the answer for the channel followed before is dropped");
+        s.send.send(Done::Updates(2, Ok(Vec::new()))).unwrap();
+        s.poll();
+        assert!(!s.checking);
+    }
+
+    #[test]
+    fn a_dev_release_with_a_package_here_can_be_chosen_when_the_stable_one_has_none() {
+        let mut s = front();
+        s.open("github.com/o/a", Some(card("a")));
+        let mut stable_elsewhere = page(serde_json::json!({ "stable": { "version": "0.2.2" }, "dev": { "version": "0.3.0-dev.4" } }));
+        stable_elsewhere.packages[0].target = "riscv64gc-unknown-linux-gnu".into();
+        s.detail.as_mut().unwrap().data = Load::Ready(stable_elsewhere);
+        assert_eq!(s.offers(None), [Offer::Channel(Some(Channel::Stable))]);
+        s.switch_detail_channel(None, "A").unwrap();
+        assert_eq!(s.offers(None), [Offer::Install(Channel::Dev), Offer::Channel(Some(Channel::Dev))]);
     }
 
     #[test]
