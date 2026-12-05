@@ -688,6 +688,18 @@ impl ProfilesUi {
     }
 }
 
+/// The most of a description that details show: the Store's limit, which
+/// fits on one screen. A longer one, from a package installed from a file,
+/// is cut there, so none of it is out of reach.
+const DESCRIPTION_CHARS: usize = 500;
+
+fn short_description(text: &str) -> String {
+    match text.char_indices().nth(DESCRIPTION_CHARS - 1) {
+        Some((end, _)) if text[end..].chars().nth(1).is_some() => format!("{}…", text[..end].trim_end()),
+        _ => text.to_string(),
+    }
+}
+
 /// Two services for working on the page with `GIZLET_FAKE_DEVICES=1`, one without settings.
 fn simulated_services() -> Vec<Service> {
     let service = |id: &str, name: &str, zh: &str, state, boot, settings: bool| {
@@ -3849,7 +3861,7 @@ impl App {
         let manifest = &package.manifest;
         items.push(Item::section(format!("{} · {}", manifest.name_for(self.lang_code()), manifest.version)));
         if let Some(description) = manifest.description_for(self.lang_code()) {
-            items.push(Item::notice(description, ""));
+            items.push(Item::notice(short_description(description), ""));
         }
     }
 
@@ -4942,6 +4954,16 @@ mod tests {
         assert!(!prefix.join("device/packages/apps").join(sideloaded).exists());
         assert!(app.toasts.iter().any(|toast| toast.text == T::StoreRemoved.fmt(app.lang(), &[sideloaded])));
         let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn details_cut_a_description_longer_than_the_stores_limit() {
+        let fits = "吃".repeat(DESCRIPTION_CHARS);
+        assert_eq!(short_description(&fits), fits);
+        let cut = short_description(&format!("{fits}更多"));
+        assert_eq!(cut.chars().count(), DESCRIPTION_CHARS);
+        assert!(cut.ends_with("吃…"));
+        assert_eq!(short_description("Short."), "Short.");
     }
 
     #[test]
