@@ -283,8 +283,7 @@ impl Pop {
 #[derive(Default)]
 pub struct Ui {
     settings_scroll: f32,
-    sidebar_y: f32,
-    sidebar_scroll: f32,
+    categories_scroll: f32,
     button_pop: Pop,
     tile_pop: Pop,
     list_pop: Pop,
@@ -328,6 +327,8 @@ pub struct Ui {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ReturnScroll {
     settings: f32,
+    /// The Settings categories' scroll; the name is kept from when they were a sidebar,
+    /// so a scroll saved by an older Launcher still reads.
     sidebar: f32,
     shelf: f32,
     store: (f32, f32),
@@ -348,7 +349,7 @@ impl Ui {
     pub fn return_scroll(&self) -> ReturnScroll {
         ReturnScroll {
             settings: self.settings_scroll,
-            sidebar: self.sidebar_scroll,
+            sidebar: self.categories_scroll,
             shelf: self.shelf_x,
             store: self.store_y,
             store_x: self.store_x,
@@ -366,7 +367,7 @@ impl Ui {
         self.page_key = (Some(app.page()), app.depth());
         self.page_since = 1.0;
         self.settings_scroll = scroll.settings;
-        self.sidebar_scroll = scroll.sidebar;
+        self.categories_scroll = scroll.sidebar;
         self.shelf_x = scroll.shelf;
         self.store_y = scroll.store;
         self.store_x = scroll.store_x;
@@ -384,7 +385,7 @@ impl Ui {
     /// layout (the shelf, the settings list, a focus pop or a page fade), so
     /// the caller keeps drawing every frame until it settles.
     pub fn draw(&mut self, p: &mut Painter, app: &App, pad: &RawPad, dt: f32) -> bool {
-        let before = (self.shelf_x, self.grid_scroll.1, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits());
+        let before = (self.shelf_x, self.grid_scroll.1, self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits());
         p.theme.colors = theme::colors(app.settings.theme, app.kids);
         let paths: Vec<_> = app.apps.iter()
             .chain(app.installed_services().iter().map(|service| &service.package))
@@ -438,7 +439,7 @@ impl Ui {
             overlays::keyboard(p, app);
         }
 
-        before != (self.shelf_x, self.grid_scroll.1, self.sidebar_y, self.sidebar_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits())
+        before != (self.shelf_x, self.grid_scroll.1, self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits())
             || self.art.animating(app.time)
             || store::expanding(self, app)
             || app.time - self.store_tab.1 < 0.3

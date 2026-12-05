@@ -142,10 +142,6 @@ strings! {
     StoreSignedOut => "已退出登录", "Signed out";
     StoreSignInExpired => "登录码已过期，请重新登录", "The code expired; sign in again";
     StoreSignInDenied => "登录请求被拒绝了", "The sign-in was declined";
-    LayoutLabel => "界面布局", "Layout";
-    LayoutCompact => "紧凑", "Compact";
-    LayoutComfort => "舒适", "Comfort";
-    LayoutComfortBody => "舒适布局使用较大的文字、可滚动的应用列表和全宽设置。", "Comfort uses larger type, a scrolling app grid and full-width settings.";
     HomeTest => "测试", "Test";
     SettingsConnection => "连接", "Connection";
     SettingsDevice => "设备", "Device";

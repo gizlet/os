@@ -9,7 +9,7 @@
 
 use crate::app::grid_step_by;
 #[cfg(test)]
-use crate::app::GRID_COLUMNS;
+use crate::app::STORE_COLUMNS;
 use crate::i18n::T;
 use crate::input::Action;
 use crate::settings::Language;
@@ -1335,11 +1335,11 @@ mod tests {
         assert_eq!(s.rows.last().unwrap().slots(), 0, "Updates shows without any update");
         assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (0, "h"));
         // Featured is one row: Down goes nowhere, Right goes to the next card.
-        s.move_home(Action::Down, GRID_COLUMNS);
-        s.move_home(Action::Right, GRID_COLUMNS);
+        s.move_home(Action::Down, STORE_COLUMNS);
+        s.move_home(Action::Right, STORE_COLUMNS);
         assert_eq!(s.focused().unwrap().repo, "t");
-        s.move_home(Action::R, GRID_COLUMNS);
-        s.move_home(Action::Right, GRID_COLUMNS);
+        s.move_home(Action::R, STORE_COLUMNS);
+        s.move_home(Action::Right, STORE_COLUMNS);
         assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (1, "h"));
         // An update arrives: Updates gets it after "Update all", and focus stays.
         s.updates = vec![serde_json::from_value(serde_json::json!({
@@ -1350,43 +1350,43 @@ mod tests {
         assert_eq!(s.rows.last().unwrap().slots(), 2);
         assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (1, "h"));
         for _ in 0..6 {
-            s.move_home(Action::R, GRID_COLUMNS);
+            s.move_home(Action::R, STORE_COLUMNS);
         }
         assert_eq!(s.tab, RowKind::ALL.len() - 1, "R stops at the last tab");
         assert!(s.update_all_focused());
-        s.move_home(Action::L, GRID_COLUMNS);
-        s.move_home(Action::L, GRID_COLUMNS);
-        s.move_home(Action::L, GRID_COLUMNS);
+        s.move_home(Action::L, STORE_COLUMNS);
+        s.move_home(Action::L, STORE_COLUMNS);
+        s.move_home(Action::L, STORE_COLUMNS);
         assert_eq!((s.tab, s.focused().unwrap().repo.as_str()), (1, "h"), "each tab keeps its focus");
     }
 
     #[test]
     fn a_category_shows_every_gizlet_in_a_grid() {
         let mut s = front();
-        let count = GRID_COLUMNS * 2 + 2;
+        let count = STORE_COLUMNS * 2 + 2;
         let gizlets: Vec<_> = (0..count).map(|i| serde_json::json!({ "repo": format!("g{i}"), "id": format!("dev.g{i}"), "name": format!("G{i}") })).collect();
         s.home = Load::Ready(serde_json::from_value(serde_json::json!({
             "hero": [{ "repo": "h", "id": "dev.h", "name": "H", "category": "game" }],
             "sections": [{ "id": "apps", "title": "Apps", "gizlets": gizlets }],
         })).unwrap());
         s.rebuild();
-        s.move_home(Action::R, GRID_COLUMNS);
-        s.move_home(Action::R, GRID_COLUMNS);
+        s.move_home(Action::R, STORE_COLUMNS);
+        s.move_home(Action::R, STORE_COLUMNS);
         assert_eq!(s.shown().unwrap().kind, RowKind::Apps);
         assert_eq!(s.shown().unwrap().slots(), count, "a list is not cut to one row");
         let focused = |s: &Storefront| s.focused().unwrap().repo.clone();
-        s.move_home(Action::Right, GRID_COLUMNS);
-        s.move_home(Action::Down, GRID_COLUMNS);
-        assert_eq!(focused(&s), format!("g{}", 1 + GRID_COLUMNS));
-        s.move_home(Action::Down, GRID_COLUMNS);
+        s.move_home(Action::Right, STORE_COLUMNS);
+        s.move_home(Action::Down, STORE_COLUMNS);
+        assert_eq!(focused(&s), format!("g{}", 1 + STORE_COLUMNS));
+        s.move_home(Action::Down, STORE_COLUMNS);
         assert_eq!(focused(&s), format!("g{}", count - 1), "Down to a shorter last row stops at its end");
-        s.move_home(Action::Down, GRID_COLUMNS);
-        s.move_home(Action::Right, GRID_COLUMNS);
+        s.move_home(Action::Down, STORE_COLUMNS);
+        s.move_home(Action::Right, STORE_COLUMNS);
         assert_eq!(focused(&s), format!("g{}", count - 1));
-        s.move_home(Action::Up, GRID_COLUMNS);
-        s.move_home(Action::Up, GRID_COLUMNS);
-        s.move_home(Action::Up, GRID_COLUMNS);
-        assert_eq!(focused(&s), format!("g{}", count - 1 - 2 * GRID_COLUMNS), "Up stops at the first row");
+        s.move_home(Action::Up, STORE_COLUMNS);
+        s.move_home(Action::Up, STORE_COLUMNS);
+        s.move_home(Action::Up, STORE_COLUMNS);
+        assert_eq!(focused(&s), format!("g{}", count - 1 - 2 * STORE_COLUMNS), "Up stops at the first row");
     }
 
     #[test]
@@ -1458,13 +1458,13 @@ mod tests {
         s.rebuild();
         let focused = |s: &Storefront| s.focused().unwrap().repo.clone();
         for _ in 0..4 {
-            s.move_home(Action::Right, GRID_COLUMNS);
+            s.move_home(Action::Right, STORE_COLUMNS);
         }
         assert_eq!(focused(&s), "h2", "Right stops at the last card, however many columns a grid has");
-        s.move_home(Action::Down, GRID_COLUMNS);
-        s.move_home(Action::Up, GRID_COLUMNS);
+        s.move_home(Action::Down, STORE_COLUMNS);
+        s.move_home(Action::Up, STORE_COLUMNS);
         assert_eq!(focused(&s), "h2", "Up and Down stay in the row");
-        s.move_home(Action::Left, GRID_COLUMNS);
+        s.move_home(Action::Left, STORE_COLUMNS);
         assert_eq!(focused(&s), "h1");
 
         s.home = Load::Ready(serde_json::from_value(serde_json::json!({ "sections": [] })).unwrap());

@@ -2,7 +2,7 @@
 
 The launcher on a Gizlet OS card: a home screen with the installed apps, settings and a button test, written in Rust and drawn with [rayui](https://github.com/gizlet/rayui) on raylib. Its program also carries the `gizlet` command that installs and runs apps and installs and controls background services. Its design follows [gizlet/gizlet](https://github.com/gizlet/gizlet)'s frontend.
 
-Pages are laid out in logical units: the screen is 720 units tall and at least 960 wide, so one layout fits the R36S's 640×480 panel, a 1280×720 window and a 4K monitor; wider screens get more width. [Painter](src/painter.rs)
+Pages are laid out in logical units. rayui makes the screen 720 units tall and at least 960 wide, and the Launcher draws every page but the button test 1.2 times that size, so type and targets read comfortably on the R36S: a page is 600 units tall and at least 800 wide. One layout fits the R36S's 640×480 panel, a 1280×720 window and a 4K monitor; wider screens get more width. [Painter](src/painter.rs)
 
 | Page | What it does |
 | --- | --- |
@@ -13,7 +13,9 @@ Pages are laid out in logical units: the screen is 720 units tall and at least 9
 | Settings | Network, Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, printers, system information and updates, the Gizlet account and apps' AI, and profiles with optional parental controls |
 | Button test | A handheld drawn from primitives that lights up with every button, stick and trigger; hold Back to leave |
 
-Use the direction buttons to move through either grid and L/R to change pages. Press X to star or unstar the selected package. The Launcher remembers these choices across restarts, in the current profile. A starred service opens its controls from Home.
+Home shows the starred packages four at a time, the focused one larger with its name under the row, and the system buttons along the bottom, each named when focused. Games, Apps and Services are grids four across that scroll with focus: use the direction buttons to move and L/R to jump two rows. Press X to star or unstar the selected package. The Launcher remembers these choices across restarts, in the current profile. A starred service opens its controls from Home.
+
+Settings lists the categories in groups with their current values, such as the Wi-Fi network and volume. Press A to open a category in a full-width list and B to return. Under **Settings → Display**, Left and Right choose the Dark or Light theme.
 
 Press Y on a package in Games, Apps or Services, or on a starred one on Home, for its details: its name, version and description, whether it is a game, an app or a service, where it came from (its Store repository, or a file installed with `gizlet install`), its size and its ID. An app's details open it, a service's are its controls. Both open its page in the Store when it came from there, and **Uninstall** removes it after asking, as `gizlet uninstall` does: every profile keeps its saves or a service's state. The removal goes through the Store's queue, so the page shows its progress and closes once the package is gone. A gizlet from the Store also shows its **Update channel**: stable and dev, each with the version it offers, and the one followed. See [Update channels](#update-channels). Kids mode has no details. [Details](src/app.rs)
 
@@ -31,7 +33,7 @@ Moving the focus, opening or closing a page, menu or keyboard, and changing a se
 
 ## Profiles
 
-A handheld can have several local profiles, one for each person who plays on it. They need no account or sign-in. The apps and services installed with `gizlet` are shared by every profile. Each profile keeps its own Launcher settings (theme, layout, language, A/B, clock, battery percentage, interface sounds and the starred apps on Home), the shelf's recently played order, each app's saves and settings, each service's state, the services it starts at boot, and its home folder. Wi-Fi, Bluetooth, ssh, brightness, volume, sleep, the time zone and the hostname belong to the device. [Profiles](src/profiles.rs)
+A handheld can have several local profiles, one for each person who plays on it. They need no account or sign-in. The apps and services installed with `gizlet` are shared by every profile. Each profile keeps its own Launcher settings (theme, language, A/B, clock, battery percentage, interface sounds and the starred apps on Home), the shelf's recently played order, each app's saves and settings, each service's state, the services it starts at boot, and its home folder. Wi-Fi, Bluetooth, ssh, brightness, volume, sleep, the time zone and the hostname belong to the device. [Profiles](src/profiles.rs)
 
 | Path | Holds |
 | --- | --- |
@@ -177,9 +179,7 @@ Each app or service installed from the Store is recorded in `/data/device/store/
 
 The Store page shows featured cards on top and category grids below. Left and Right move through the featured cards, and L and R switch categories. Switch to Services to browse compatible background services. The page scrolls down as focus moves through the grid, keeping the category names under the title. Up from the first row returns to the featured cards. Installed gizlets with an update have their own category with an Update All button. Opening a card shows its developer, its actions and facts (its fame, a flame for downloads, likes and comments together, then likes, comments, version and size), screenshots, description and controls. Press A on a screenshot to see it full screen. At the end of the page come the developer, with their GitHub profile, and the links to follow: the gizlet's page on the web, where people like it and comment on it, its developer on GitHub, and the gizlet's and its developer's own sites and accounts. Left and Right choose a link, the page shows it as a QR code for a phone, and A shows the code full screen. [QR codes](src/qr.rs)
 
-Choose **Compact** or **Comfort** under **Settings → Display → Layout**. Compact is the default and fits more on screen. Comfort uses larger type, labeled shortcuts on Home, and four-column installed shelves that scroll with focus. L and R jump two rows. The full-width Settings list shows current values such as the Wi-Fi network and volume. Press A to open a category and B to return.
-
-In both layouts, the Store's tabs are Featured, Games, Apps, Services and Updates. L and R switch between them. Featured is a gallery of large cards that Left and Right scroll through. The other tabs and search results are icon grids, four across in Comfort and five in Compact. Press A to open a gizlet's details, X for Direct Lookup or Y for keyword search. The layout applies immediately and is saved in the current profile.
+The Store's tabs are Featured, Games, Apps, Services and Updates. L and R switch between them. Featured is a gallery of large cards that Left and Right scroll through. The other tabs and search results are icon grids, four across. Press A to open a gizlet's details, X for Direct Lookup or Y for keyword search. A gizlet's page shows its description, then its controls under it.
 
 Search (Y) finds apps and services. Press X to open a gizlet's page, including unlisted ones. Choose **GitHub Repository** and enter `owner/repo` (for example, `gizlet/overeaten`), or choose **Short ID** and enter an ID such as `rocket`. The Store asks for confirmation before installing a service because it runs as root and may start at boot. While a gizlet downloads or installs, its card shows progress. On its page, press A on the stop button to cancel a queued or active download before installation starts. Without a network, the Store shows the last saved lists. [Store pages](src/ui/store.rs) · [Store state](src/storefront.rs)
 
@@ -408,7 +408,7 @@ Engine ports whose launch scripts run on the host before `pivot_root` or `chroot
 
 ## Drawing and controls
 
-The Launcher's pages draw themselves with [rayui](https://github.com/gizlet/rayui)'s `Painter` rather than its declarative components. rayui provides what every page shares: drawing in logical units with the Comfort layout's zoom, text measuring, fitting, wrapping and clipping, the font atlases, vector icons and Gizlet Sans's Phosphor icons, the dark and light color schemes, off-thread interface sounds, and the controls through [gizlet-device-input](https://github.com/gizlet/device-input), including the handheld's evdev devices and `GIZLET_INPUT_CONFIG` / A/B swap resolution. The Launcher keeps its page layouts, its kids-mode colors ([theme.rs](src/theme.rs)), and its button actions with their auto-repeat ([input.rs](src/input.rs)), which it builds from rayui's `Controls::read_raw` so the button test shows every Gizlet button as computed by `gizlet-device-input`.
+The Launcher's pages draw themselves with [rayui](https://github.com/gizlet/rayui)'s `Painter` rather than its declarative components. rayui provides what every page shares: drawing in logical units at the Launcher's 1.2 zoom, text measuring, fitting, wrapping and clipping, the font atlases, vector icons and Gizlet Sans's Phosphor icons, the dark and light color schemes, off-thread interface sounds, and the controls through [gizlet-device-input](https://github.com/gizlet/device-input), including the handheld's evdev devices and `GIZLET_INPUT_CONFIG` / A/B swap resolution. The Launcher keeps its page layouts, its kids-mode colors ([theme.rs](src/theme.rs)), and its button actions with their auto-repeat ([input.rs](src/input.rs)), which it builds from rayui's `Controls::read_raw` so the button test shows every Gizlet button as computed by `gizlet-device-input`.
 
 ## Building for the card
 

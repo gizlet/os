@@ -7,9 +7,8 @@ use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use super::home::focus_ring;
 use super::tile::Tile;
 use super::{approach, ease_out, Shape, Ui};
-use crate::app::{store_error, App, Page};
+use crate::app::{store_error, App, Page, STORE_COLUMNS, STORE_PAGE_SIZE};
 use crate::i18n::{human_size, T};
-use crate::settings::Layout;
 use crate::storefront::{DetailFocus, JobStatus, Load, Offer, RowKind};
 use gizlet_launcher::store::{Channel, Detail, Developer, Error, Link, Summary};
 use rayui::ffi::Color;
@@ -43,11 +42,10 @@ const EXPAND: f32 = 0.3;
 /// A rectangle: x, y, width, height.
 pub type Rect = (f32, f32, f32, f32);
 
-/// How a layout places a list's gizlets: so many across, each so tall, a row
-/// from the next so far.
+/// How a list's gizlets are placed: so many across, each so tall, a row from
+/// the next so far.
 #[derive(Clone, Copy)]
 struct Grid {
-    layout: Layout,
     columns: usize,
     cell_h: f32,
     row: f32,
@@ -57,13 +55,10 @@ struct Grid {
     tab_gap: f32,
 }
 
-impl Grid {
-    fn of(app: &App) -> Grid {
-        let layout = app.settings.layout;
-        let tab_gap = if layout == Layout::Compact { 28.0 } else { 30.0 };
-        Grid { layout, columns: layout.store_columns(), cell_h: CELL_H, row: GRID_ROW, tab_gap }
-    }
+/// The Store's lists, four across.
+const GRID: Grid = Grid { columns: STORE_COLUMNS, cell_h: CELL_H, row: GRID_ROW, tab_gap: 30.0 };
 
+impl Grid {
     fn visible_slots(self, count: usize, top: f32, shown: (f32, f32)) -> Range<usize> {
         if shown.1 <= shown.0 {
             return 0..0;
@@ -85,9 +80,9 @@ mod tests {
 
     #[test]
     fn visible_slots_keep_partial_rows_and_clamp_to_the_list() {
-        let grid = Grid { layout: Layout::Compact, columns: Layout::Compact.store_columns(), cell_h: CELL_H, row: GRID_ROW, tab_gap: 28.0 };
-        assert_eq!(grid.visible_slots(11, 100.0, (290.0, 400.0)), 5..10);
-        assert_eq!(grid.visible_slots(11, 100.0, (300.0, 500.0)), 5..11);
+        let grid = GRID;
+        assert_eq!(grid.visible_slots(11, 100.0, (290.0, 400.0)), 4..8);
+        assert_eq!(grid.visible_slots(11, 100.0, (300.0, 500.0)), 4..11);
         assert!(grid.visible_slots(11, 100.0, (700.0, 750.0)).is_empty());
         assert!(grid.visible_slots(11, 100.0, (50.0, 60.0)).is_empty());
     }
@@ -249,11 +244,10 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // The tabs under the title, and the one shown under them: Featured as a
     // gallery of large cards, the rest as a grid of icons. A grid scrolls
     // down no further than keeps the focused row in view.
-    let comfort = app.settings.layout == Layout::Comfort;
-    let layout = Grid::of(app);
+    let cells = GRID;
     let Some(row) = store.shown() else { return };
-    let (tabs_y, bottom) = if comfort { (TOP_H - 2.0, p.h - BOTTOM_H - 8.0) } else { (TOP_H, p.h - BOTTOM_H - 12.0) };
-    let top = tabs_y + TAB_H + layout.tab_gap;
+    let (tabs_y, bottom) = (TOP_H - 2.0, p.h - BOTTOM_H - 8.0);
+    let top = tabs_y + TAB_H + cells.tab_gap;
     let switched = ui.store_tab.0 != store.tab;
     if switched {
         ui.store_tab = (store.tab, app.time);
@@ -266,8 +260,8 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let (focus_top, item_h, max_scroll) = if featured {
         (0.0, room, 0.0)
     } else {
-        let max = (slots.div_ceil(layout.columns).saturating_sub(1) as f32 * layout.row + layout.cell_h - room).max(0.0);
-        ((col / layout.columns) as f32 * layout.row, layout.cell_h, max)
+        let max = (slots.div_ceil(cells.columns).saturating_sub(1) as f32 * cells.row + cells.cell_h - room).max(0.0);
+        ((col / cells.columns) as f32 * cells.row, cells.cell_h, max)
     };
     let target = ui.store_y.0.max(focus_top + item_h - room).min(focus_top).clamp(0.0, max_scroll);
     ui.store_y.0 = target;
@@ -284,13 +278,13 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if slots == 0 {
             empty_tab(p, app, row.kind, top, bottom);
         } else {
-            let visible = layout.visible_slots(slots, top - scroll, shown);
+            let visible = cells.visible_slots(slots, top - scroll, shown);
             grid(ui, p, app, top - scroll, pop, shown, visible.clone());
-            prefetch_icons(ui, app, visible, layout.columns);
+            prefetch_icons(ui, app, visible, cells.columns);
         }
         p.pop_clip();
     }
-    tabs(p, app, tabs_y, layout.layout);
+    tabs(p, app, tabs_y);
     scroll_bar(p, top, bottom, scroll, max_scroll);
     if slots > 0 {
         let open = if store.update_all_focused() { T::StoreUpdateAll } else { T::StoreDetails };
@@ -472,77 +466,24 @@ fn tab_title(app: &App, kind: RowKind) -> &'static str {
 /// The tabs' names in a strip, the one shown underlined, between the L and R
 /// that go through them; Updates carries how many there are. Names shrink to
 /// fit; past that, the strip keeps the shown one in view.
-fn tabs(p: &mut Painter, app: &App, y: f32, layout: Layout) {
+fn tabs(p: &mut Painter, app: &App, y: f32) {
     let pal = p.colors();
     let store = &app.store;
     let lists = 0..store.rows.len();
     let cy = y + TAB_H / 2.0 - 2.0;
     let hole = mix(pal.background_bottom, pal.background_top, 0.5);
-    let count = store.updates.iter().filter(|u| u.has_update()).count();
-    let updates = count.to_string();
-    let badge_w = p.measure(&updates, 18.0, Weight::Bold).max(8.0) + 16.0;
+    let updates = store.updates.iter().filter(|u| u.has_update()).count();
     let many = lists.len() > 1;
     let (lg, rg) = (chrome::glyph(app, "L").to_string(), chrome::glyph(app, "R").to_string());
     let (lw, rw) = (icons::pill_width(p, &lg, 26.0), icons::pill_width(p, &rg, 26.0));
     let (left, right) = if many { (MARGIN + lw + 18.0, p.w - MARGIN - rw - 18.0) } else { (MARGIN, p.w - MARGIN) };
-    if layout == Layout::Comfort {
-        comfort_tabs(p, app, y, (left, right), count);
-        if many {
-            let first = store.tab == lists.start;
-            let last = store.tab + 1 == lists.end;
-            icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if first { 0.35 } else { 0.9 }), hole);
-            icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if last { 0.35 } else { 0.9 }), hole);
-        }
-        return;
-    }
-    let gap = 30.0;
-    let names: Vec<(&str, bool)> = store.rows.iter().map(|r| (tab_title(app, r.kind), r.kind == RowKind::Updates && count > 0)).collect();
-    let widths = |p: &mut Painter, size: f32| -> Vec<f32> {
-        names.iter().map(|(name, updates)| p.measure(name, size, Weight::Display) + if *updates { badge_w + 10.0 } else { 0.0 }).collect()
-    };
-    let mut size = 25.0;
-    let mut ws = widths(p, size);
-    while size > 19.0 && ws.iter().sum::<f32>() + gap * (ws.len() as f32 - 1.0) > right - left {
-        size -= 1.0;
-        ws = widths(p, size);
-    }
-    let shown = store.tab - lists.start;
-    let end_of_shown: f32 = ws[..=shown].iter().sum::<f32>() + gap * shown as f32;
-    let shift = (end_of_shown - (right - left)).max(0.0);
-    p.push_clip(rayui::geom::Rect::new(left - 4.0, y - 6.0, right - left + 8.0, TAB_H + 12.0));
-    let mut x = left - shift;
-    for (i, ((name, is_updates), w)) in names.iter().zip(&ws).enumerate() {
-        let on = i == shown;
-        let c = if on { p.focus_color() } else { alpha(pal.on_surface_variant, 0.85) };
-        let tw = p.text_mid(name, x, cy, size, Weight::Display, c);
-        if *is_updates {
-            let bx = x + tw + 10.0;
-            p.rect(bx, cy - 12.0, badge_w, 24.0, 12.0, pal.primary);
-            p.text_center(&updates, bx + badge_w / 2.0, cy, 18.0, Weight::Bold, pal.on_primary);
-        }
-        if on {
-            p.rect(x, y + TAB_H - 4.0, *w, 4.0, 2.0, p.focus_color());
-        }
-        x += w + gap;
-    }
-    p.pop_clip();
-    if many {
-        let first = store.tab == lists.start;
-        let last = store.tab + 1 == lists.end;
-        icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if first { 0.35 } else { 0.9 }), hole);
-        icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if last { 0.35 } else { 0.9 }), hole);
-    }
-}
-
-fn comfort_tabs(p: &mut Painter, app: &App, y: f32, (left, right): (f32, f32), updates: usize) {
-    let pal = p.colors();
-    let labels: Vec<_> = app.store.rows.iter().map(|row| {
+    let labels: Vec<_> = store.rows.iter().map(|row| {
         let title = tab_title(app, row.kind);
         if row.kind == RowKind::Updates && updates > 0 { format!("{title} · {updates}") } else { title.to_string() }
     }).collect();
     let widths: Vec<_> = labels.iter().map(|title| (p.measure(title, 21.0, Weight::Bold) + 30.0).min(right - left)).collect();
     let gap = 6.0;
-    let selected = app.store.tab;
+    let selected = store.tab;
     let end = widths[..=selected].iter().sum::<f32>() + gap * selected as f32;
     let mut x = left - (end - (right - left)).max(0.0);
     p.push_clip(rayui::geom::Rect::new(left, y, right - left, TAB_H));
@@ -556,16 +497,22 @@ fn comfort_tabs(p: &mut Painter, app: &App, y: f32, (left, right): (f32, f32), u
         x += width + gap;
     }
     p.pop_clip();
+    if many {
+        let first = store.tab == lists.start;
+        let last = store.tab + 1 == lists.end;
+        icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if first { 0.35 } else { 0.9 }), hole);
+        icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if last { 0.35 } else { 0.9 }), hole);
+    }
 }
 
-/// The tab shown as a grid of icons with a name and a line under each, as
-/// many across as the layout has, sliding in from the side L or R came from.
+/// The tab shown as a grid of icons with a name and a line under each,
+/// four across, sliding in from the side L or R came from.
 /// Only rows within `shown`, the top and bottom of what shows, are drawn.
 fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32, f32), slots: Range<usize>) {
     let pal = p.colors();
     let Some(row) = app.store.shown() else { return };
     let size = GRID_TILE;
-    let columns = app.settings.layout.store_columns();
+    let columns = STORE_COLUMNS;
     let step = ((p.w - MARGIN * 2.0 - size) / (columns - 1) as f32).min(GRID_STEP_MAX);
     let col = app.store.col();
     let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
@@ -724,8 +671,8 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let scroll_target = match view.focus {
         DetailFocus::Actions(_) => 0.0,
-        // Far enough to show the whole screenshot row above the hints, as
-        // the compact layout always did, without hiding its heading.
+        // Far enough to show the whole screenshot row above the hints,
+        // without hiding its heading.
         DetailFocus::Shots(_) => {
             let (top, end) = ui.shots_span;
             250.0f32.max(end - (p.h - BOTTOM_H - 16.0)).min((top - (TOP_H + 10.0)).max(0.0))
@@ -911,17 +858,14 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         ui.shots_x = f32::NAN;
     }
 
-    // About and controls: side by side in the compact layout, the controls
-    // under the description in the comfortable one. Long lines wrap.
+    // About, then the controls under the description. Long lines wrap.
     let about_c = if view.focus == DetailFocus::About { p.focus_color() } else { fg };
-    let stacked = app.settings.layout == Layout::Comfort;
     let full = p.w - MARGIN * 2.0;
-    let half = if stacked { full } else { (full - 40.0) / 2.0 };
     p.text_mid(app.t(T::StoreAbout), MARGIN, y, 26.0, Weight::Display, about_c);
     ui.about_top = y - 16.0 + ui.detail_y;
     let description = g.description_for(lang).unwrap_or("");
     let mut ty = y + 38.0;
-    for line in p.wrap(description, half, 22.0, Weight::Regular).iter() {
+    for line in p.wrap(description, full, 22.0, Weight::Regular).iter() {
         p.text_mid(line, MARGIN, ty, 22.0, Weight::Regular, fg);
         ty += 31.0;
     }
@@ -930,7 +874,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         for tag in g.tags.iter().take(6) {
             let label = format!("#{tag}");
             let w = p.measure(&label, 18.0, Weight::Regular) + 20.0;
-            if tx + w > MARGIN + half {
+            if tx + w > MARGIN + full {
                 break;
             }
             p.rect(tx, ty - 5.0, w, 28.0, 14.0, alpha(pal.surface_variant, a));
@@ -941,7 +885,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
     let mut end = ty;
     if let Some(controls) = data.map(|d| &d.controls).filter(|c| !c.is_empty()) {
-        let (cx, top) = if stacked { (MARGIN, ty + 30.0) } else { (MARGIN + half + 40.0, y) };
+        let (cx, top) = (MARGIN, ty + 30.0);
         p.text_mid(app.t(T::StoreControls), cx, top, 26.0, Weight::Display, about_c);
         let hole = mix(pal.background_bottom, pal.background_top, 0.5);
         let glyph_w = controls.iter().take(8).map(|c| {
@@ -949,7 +893,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             if label.chars().count() == 1 { 30.0 } else { icons::pill_width(p, &label, 28.0) }
         }).fold(30.0, f32::max);
         let action_x = cx + glyph_w + 18.0;
-        let action_w = cx + half - action_x;
+        let action_w = cx + full - action_x;
         let mut cy = top + 42.0;
         for control in controls.iter().take(8) {
             let label = control_glyph(app, &control.button);
@@ -1278,7 +1222,7 @@ fn compact(n: u64) -> String {
     }
 }
 
-/// Search results as a grid of icons, as many across as the layout has.
+/// Search results as a grid of icons, four across.
 pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     let Some(search) = &app.store.search else { return };
@@ -1306,19 +1250,19 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             return;
         }
     };
-    let layout = Grid::of(app);
-    let page_size = layout.layout.store_page_size();
+    let cells = GRID;
+    let page_size = STORE_PAGE_SIZE;
     let page = search.focus / page_size;
     let first = page * page_size;
     let pages = results.len().div_ceil(page_size);
     let pop = ui.tile_pop.update((50, search.focus), dt);
     let size = 108.0;
-    let (column_w, row_h) = (((p.w - MARGIN * 2.0) / layout.columns as f32).min(168.0), 176.0);
-    let left = (p.w - column_w * layout.columns as f32) / 2.0;
+    let (column_w, row_h) = (((p.w - MARGIN * 2.0) / cells.columns as f32).min(168.0), 176.0);
+    let left = (p.w - column_w * cells.columns as f32) / 2.0;
     for (offset, g) in results.iter().enumerate().skip(first).take(page_size) {
         let slot = offset - first;
-        let center = left + (slot % layout.columns) as f32 * column_w + column_w / 2.0;
-        let top = 118.0 + (slot / layout.columns) as f32 * row_h;
+        let center = left + (slot % cells.columns) as f32 * column_w + column_w / 2.0;
+        let top = 118.0 + (slot / cells.columns) as f32 * row_h;
         let x = center - size / 2.0;
         let focused = offset == search.focus;
         let shape = Tile { x, y: top, size };

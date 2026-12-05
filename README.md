@@ -10,7 +10,7 @@ Cards made before local profiles require a full image write. Back up any files y
 
 ## Features
 
-- **Gamepad-first Launcher.** Browse the app shelf, test buttons and sticks, and adjust brightness, volume, theme, a compact or comfortable layout, language, and A/B mapping from the handheld.
+- **Gamepad-first Launcher.** Browse the app shelf, test buttons and sticks, and adjust brightness, volume, theme, language, and A/B mapping from the handheld.
 - **System volume keys.** Adjust speaker or headphone volume while playing any game, using an app, or browsing the Launcher. Tap for a 5% step or hold to repeat.
 - **Automatic time zone.** By default, Gizlet OS selects the time zone from the public IP region shown in Network, keeping the current zone while offline or unknown. You can still choose a fixed time zone in Date & Time settings.
 - **Network, Wi-Fi and SSH from Settings.** See whether the handheld is online over Wi-Fi, Ethernet or a cellular modem, with its local and public IP. Scan for networks, enter a Wi-Fi password with the on-screen keyboard, and see the SSH login commands for the device's `.local` name and IP address.
@@ -60,16 +60,16 @@ Services run in the background and bring their own settings program under **Serv
 
 ### Launcher
 
-The bottom row opens **Apps**, **Services**, **Button Test**, **Settings**, and **Power**. **Store** browses, searches, installs and updates apps and services from gizlet.io without an account. Use X in the Apps or Services grid to add or remove a shortcut on Home.
+The bottom row opens **Games**, **Apps**, **Services**, **Store**, **Button Test**, **Settings**, and **Power**. **Store** browses, searches, installs and updates apps and services from gizlet.io without an account. Use X in the Apps or Services grid to add or remove a shortcut on Home.
 
 <p align="center">
-  <img src="docs/screenshots/launcher-home.png" width="48%" alt="Gizlet Launcher home with three starred apps above the bottom icon row">&nbsp;
-  <img src="docs/screenshots/launcher-apps.png" width="48%" alt="Apps arranged in a grid">
+  <img src="docs/screenshots/launcher-home.png" width="48%" alt="Gizlet Launcher home with three favorites, the focused one larger and named, above the row of system buttons">&nbsp;
+  <img src="docs/screenshots/launcher-apps.png" width="48%" alt="Apps four across, each with its name">
   <br><sub>Home and Apps</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/launcher-services.png" width="48%" alt="Services arranged in a grid with Tailscale starred">&nbsp;
+  <img src="docs/screenshots/launcher-services.png" width="48%" alt="Services in a grid: Tailscale and Clock Sync">&nbsp;
   <img src="docs/screenshots/launcher-button-test.png" width="48%" alt="Button Test with a controller diagram and stick readings">
   <br><sub>Services and Button Test</sub>
 </p>
@@ -84,15 +84,15 @@ The bottom row opens **Apps**, **Services**, **Button Test**, **Settings**, and 
 
 <p align="center">
   <img src="docs/screenshots/launcher-ssh.png" width="48%" alt="SSH enabled with example login commands for the hostname and IP address">&nbsp;
-  <img src="docs/screenshots/launcher-display.png" width="48%" alt="Display settings showing the brightness slider and theme">
+  <img src="docs/screenshots/launcher-display.png" width="48%" alt="Display settings with the brightness slider and the Dark and Light theme choice">
   <br><sub>SSH and Display</sub>
 </p>
 
 ### Power
 
 <p align="center">
-  <img src="docs/screenshots/launcher-battery.png" width="48%" alt="Battery settings showing power draw, estimated time left, and separate sleep timers">&nbsp;
-  <img src="docs/screenshots/launcher-power.png" width="48%" alt="Power menu with Sleep, Restart, and Power Off">
+  <img src="docs/screenshots/launcher-battery.png" width="48%" alt="Battery settings showing the charge, power draw, estimated time left, and separate sleep timers">&nbsp;
+  <img src="docs/screenshots/launcher-power.png" width="48%" alt="Power menu with Sleep, Restart, Power Off, and Quit the Launcher">
   <br><sub>Battery settings and Power menu</sub>
 </p>
 
