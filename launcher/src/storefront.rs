@@ -582,6 +582,11 @@ impl Storefront {
         self.jobs().find(|(job, _)| job.repo.eq_ignore_ascii_case(repo))
     }
 
+    /// The queued or active job for the gizlet with this ID, wherever it was asked for.
+    pub fn job_for_id(&self, id: &str) -> Option<(&Job, JobStatus)> {
+        self.jobs().find(|(job, _)| job.id == id)
+    }
+
     /// The Store opens: the lists, unless read a moment ago, and the updates.
     pub fn enter(&mut self, now: f64) {
         self.refresh_origins();

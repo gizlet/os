@@ -471,6 +471,13 @@ strings! {
     ServiceStopped => "已停止", "Stopped";
     ServiceRestarting => "正在重启（{}）", "Restarting ({})";
     ServiceFailed => "出错（{}）", "Failed ({})";
+
+    StorePage => "商店页面", "Store page";
+    PackageAbout => "关于", "About";
+    PackageKind => "类型", "Type";
+    PackageSource => "来源", "Source";
+    PackageFromFile => "从文件安装", "Installed from a file";
+    PackageId => "ID", "ID";
 }
 
 impl T {

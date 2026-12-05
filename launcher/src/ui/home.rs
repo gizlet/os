@@ -129,7 +129,16 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
     }
 
-    chrome::hints(p, app, &[("A", app.t(T::Ok))]);
+    tile_hints(p, app, on_tiles && !favorites.is_empty());
+}
+
+/// Home's hints: Y opens a focused favorite's details, A opens it.
+fn tile_hints(p: &mut Painter, app: &App, on_tiles: bool) {
+    if on_tiles {
+        chrome::hints(p, app, &[("Y", app.t(T::StoreDetails)), ("A", app.t(T::Open))]);
+    } else {
+        chrome::hints(p, app, &[("A", app.t(T::Ok))]);
+    }
 }
 
 fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package], on_tiles: bool, dt: f32) {
@@ -198,7 +207,7 @@ fn comfort_home(ui: &mut Ui, p: &mut Painter, app: &App, favorites: &[&Package],
         }
         dock_icon(p, *button, center, cy, size, fill);
     }
-    chrome::hints(p, app, &[("A", app.t(if on_tiles { T::Open } else { T::Ok }))]);
+    tile_hints(p, app, on_tiles && !favorites.is_empty());
 }
 
 /// Kids mode: a greeting, the allowed apps, and big buttons for brightness,
@@ -363,6 +372,7 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         p.text_center(&current, p.w / 2.0, p.h - chrome::BOTTOM_H - 18.0, 21.0, Weight::Regular, pal.on_surface_variant);
         hints.push(("L/R", app.t(T::ChangePage)));
     }
+    hints.push(("Y", app.t(T::StoreDetails)));
     hints.push(("X", app.t(if selected_starred { T::Unstar } else { T::Star })));
     hints.push(("A", app.t(T::Open)));
     chrome::hints(p, app, &hints);
@@ -429,7 +439,7 @@ fn comfort_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, count: usize, 
     if count > app.settings.layout.grid_page_size() {
         hints.push(("L/R", app.t(T::ChangePage)));
     }
-    hints.extend([("X", app.t(if starred { T::Unstar } else { T::Star })), ("A", app.t(T::Open))]);
+    hints.extend([("Y", app.t(T::StoreDetails)), ("X", app.t(if starred { T::Unstar } else { T::Star })), ("A", app.t(T::Open))]);
     chrome::hints(p, app, &hints);
 }
 
