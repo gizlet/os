@@ -8,9 +8,10 @@ if [ "$#" -ne 5 ]; then
     exit 2
 fi
 version=$1
-case $version in ''|*[!0-9.]*) exit 2 ;; esac
-printf '%s\n' "$version" | grep -Exq '(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}' || {
-    printf 'expected a numeric MAJOR.MINOR.PATCH version\n' >&2
+case $version in ''|*[!0-9.dev-]*) exit 2 ;; esac
+# A stable MAJOR.MINOR.PATCH, or MAJOR.MINOR.PATCH-dev.N from the dev channel.
+printf '%s\n' "$version" | grep -Exq '(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}(-dev\.(0|[1-9][0-9]{0,8}))?' || {
+    printf 'expected MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-dev.N\n' >&2
     exit 2
 }
 key=$2

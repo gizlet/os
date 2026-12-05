@@ -12,7 +12,10 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}"
+NUMBER = r"(?:0|[1-9][0-9]{0,8})"
+VERSION = rf"{NUMBER}(?:\.{NUMBER}){{2}}"
+# A dev release: vMAJOR.MINOR.PATCH-dev.N, published on every push to main.
+DEV_TAG = re.compile(rf"v({NUMBER})\.({NUMBER})\.({NUMBER})-dev\.({NUMBER})")
 BOARD = Path("boards/gameconsole/r36")
 
 
@@ -24,34 +27,36 @@ def artifact(output, path):
     return {"path": path.as_posix(), "sha256": digest.hexdigest(), "bytes": (output / path).stat().st_size}
 
 
-def assemble(tag, commit, build, output, signing_key):
+def assemble(tag, commit, build, output, signing_key, channel="stable"):
     version = tag[1:]
     image = BOARD / "gizlet-os-r36.img.gz"
     checksum = BOARD / "SHA256SUMS"
     runtime = Path("runtime/gizlet-runtime-1.sqfs")
     launcher = Path(f"launcher/gizlet-launcher-{version}.gizlet")
-    for relative_path in (image, runtime, launcher):
+    # A dev release is a system update only: no card image.
+    copied = (runtime,) if channel == "dev" else (image, runtime)
+    for relative_path in (*copied, launcher):
         (output / relative_path).parent.mkdir(parents=True, exist_ok=True)
-    for relative_path in (image, runtime):
+    for relative_path in copied:
         shutil.copyfile(build / relative_path.name, output / relative_path)
-    packed = artifact(output, image)
-    (output / checksum).write_text(f"{packed['sha256']}  {image.name}\n")
 
-    manifest = {
-        "schema_version": 1,
-        "tag": tag,
-        "commit": commit,
-        "boards": {
+    manifest = {"schema_version": 1, "tag": tag}
+    if channel == "dev":
+        manifest["channel"] = "dev"
+    manifest["commit"] = commit
+    if channel != "dev":
+        packed = artifact(output, image)
+        (output / checksum).write_text(f"{packed['sha256']}  {image.name}\n")
+        manifest["boards"] = {
             "gameconsole": {
                 "r36": {
                     "image": {"path": image.as_posix(), "checksum": checksum.as_posix(),
                               "sha256": packed["sha256"], "bytes": packed["bytes"]},
                 },
             },
-        },
-        "runtime": {"arm64": runtime.as_posix()},
-        "launcher": {"arm64": launcher.as_posix()},
-    }
+        }
+    manifest["runtime"] = {"arm64": runtime.as_posix()}
+    manifest["launcher"] = {"arm64": launcher.as_posix()}
     with tempfile.TemporaryDirectory() as key_dir:
         key = Path(key_dir) / "launcher"
         key.touch(mode=0o600)
@@ -77,7 +82,7 @@ def assemble(tag, commit, build, output, signing_key):
         subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", "gizlet-launcher", manifest_path], check=True)
 
 
-def publish(tag, output, credentials):
+def publish(tag, output, credentials, channel="stable"):
     endpoint = credentials["R2_ENDPOINT"]
     bucket = credentials["R2_BUCKET"]
     if not re.fullmatch(r"https://[a-f0-9]{32}(?:\.(?:eu|fedramp))?\.r2\.cloudflarestorage\.com", endpoint):
@@ -105,6 +110,12 @@ def publish(tag, output, credentials):
         raise ValueError(f"{manifest_key} already exists")
     if "(404)" not in manifest.stderr and "(NotFound)" not in manifest.stderr:
         raise RuntimeError("Could not check for an existing release in R2")
+    if channel == "dev":
+        # A re-run of an older dev build must not replace a newer one.
+        newer = [other for other, keys in dev_releases(command, environment, bucket).items()
+                 if dev_order(other) > dev_order(tag) and f"releases/{other}/manifest.json" in keys]
+        if newer:
+            raise ValueError(f"A newer dev release is already published: {', '.join(newer)}")
 
     assets = sorted(path for path in output.rglob("*") if path.is_file() and path.name != "manifest.json")
     for path in [*assets, output / "manifest.json"]:
@@ -122,6 +133,40 @@ def publish(tag, output, credentials):
         subprocess.run(args, env=environment, stdout=subprocess.DEVNULL, check=True)
         print(f"Uploaded {key}", flush=True)
 
+    if channel == "dev":
+        # R2 keeps only the newest dev release. This also removes directories
+        # without a manifest that cancelled runs left behind.
+        for other, keys in dev_releases(command, environment, bucket).items():
+            if other == tag:
+                continue
+            # The manifest goes first, so a directory being removed never looks complete.
+            for key in sorted(keys, key=lambda key: not key.endswith("/manifest.json")):
+                subprocess.run([*command, "delete-object", "--bucket", bucket, "--key", key],
+                               env=environment, stdout=subprocess.DEVNULL, check=True)
+            print(f"Deleted releases/{other}/", flush=True)
+
+
+def dev_order(tag):
+    return tuple(int(number) for number in DEV_TAG.fullmatch(tag).groups())
+
+
+def dev_releases(command, environment, bucket):
+    """Maps each dev release directory in R2, complete or not, to its object keys."""
+    def list_objects(*args):
+        listing = subprocess.run(
+            [*command, "list-objects-v2", "--bucket", bucket, *args, "--output", "json"],
+            env=environment, stdout=subprocess.PIPE, text=True, check=True,
+        ).stdout
+        return json.loads(listing) if listing.strip() else {}
+
+    releases = {}
+    for common in list_objects("--prefix", "releases/v", "--delimiter", "/").get("CommonPrefixes") or []:
+        name = common["Prefix"].removeprefix("releases/").removesuffix("/")
+        if DEV_TAG.fullmatch(name):
+            contents = list_objects("--prefix", f"releases/{name}/").get("Contents") or []
+            releases[name] = [entry["Key"] for entry in contents]
+    return releases
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -130,14 +175,19 @@ def main():
     parser.add_argument("build", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--assemble-only", action="store_true")
+    parser.add_argument("--channel", choices=("stable", "dev"), default="stable",
+                        help="dev: a vMAJOR.MINOR.PATCH-dev.N system update without a card image")
     args = parser.parse_args()
-    if not re.fullmatch(f"v{VERSION}", args.tag) or not re.fullmatch(r"[0-9a-f]{40}", args.commit):
+    if args.channel == "dev":
+        if not DEV_TAG.fullmatch(args.tag) or not re.fullmatch(r"[0-9a-f]{40}", args.commit):
+            parser.error("expected vMAJOR.MINOR.PATCH-dev.N and a full commit SHA")
+    elif not re.fullmatch(f"v{VERSION}", args.tag) or not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         parser.error("expected vMAJOR.MINOR.PATCH and a full commit SHA")
     credentials = json.load(sys.stdin)
     args.output.mkdir(parents=True, exist_ok=False)
-    assemble(args.tag, args.commit, args.build, args.output, credentials["LAUNCHER_SIGNING_KEY"])
+    assemble(args.tag, args.commit, args.build, args.output, credentials["LAUNCHER_SIGNING_KEY"], args.channel)
     if not args.assemble_only:
-        publish(args.tag, args.output, credentials)
+        publish(args.tag, args.output, credentials, args.channel)
 
 
 if __name__ == "__main__":
