@@ -154,4 +154,10 @@ Each version lives under `releases/<tag>/`. CI uploads `manifest.json` last. All
 
 The release signs `manifest.json` with the same key as the Launcher bundle. Its `ota` field records the protocol, architecture, Runtime ABI, and the exact sizes and SHA-256 hashes of both artifacts. After publishing to R2, CI attaches the same `manifest.json` and `manifest.json.sig` to the matching GitHub Release. `GET https://gizlet.io/api/v1/os/releases/latest` returns the completed release's tag and versioned manifest and signature URLs. Resolve artifact paths against `https://gizlet.io/assets/releases/<tag>/`. The Launcher verifies the detached signature and uses only files from that version.
 
+### Development releases
+
+Every push to `main` runs the Dev release workflow, which publishes a development system update: the Runtime and the Launcher with its CLI, without a card image. Its version is the next patch after the newest `vMAJOR.MINOR.PATCH` tag reachable from the commit, followed by `-dev.<run number>`. For example, after `v0.4.57` it is `v0.4.58-dev.212`. The runtime's `release-tag` and the Launcher bundle carry the same version. A newer push cancels a run still in progress.
+
+The workflow runs the same tests as a release and calls `devops/scripts/release.py --channel dev`, which signs with the same key and uploads to `releases/<tag>/`, manifest last. The manifest has `"channel": "dev"` and no `boards`. Once the manifest is uploaded, the workflow deletes every other `releases/v*-dev.*/` directory, so R2 holds only the newest development release. Development releases get no Git tag and no GitHub Release. `GET https://gizlet.io/api/v1/os/releases/latest` returns only stable releases; development releases are fetched with `?channel=dev`.
+
 Use the [Gizlet desktop app](https://gizlet.io/install) on macOS or Windows to write or update a system card. For development builds, see [writing a local R36 image](boards/gameconsole/r36/README.md#local-images-and-display-validation).
