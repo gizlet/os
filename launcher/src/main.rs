@@ -143,8 +143,11 @@ const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{
 /// Every interface string in the current language, so the first frames need no atlas rebuild.
 fn seed(app: &app::App) -> Vec<String> {
     let mut seed: Vec<String> = i18n::T::ALL.iter().map(|t| t.get(app.lang()).to_string()).collect();
-    seed.push("0123456789:%+-·×←→•一二三四五六日月星期简体中文".into());
+    seed.push("0123456789:%+-·×←→•：一二三四五六日月星期简体中文".into());
     seed.extend(zones::ZONES.iter().map(|z| z.label(app.lang())));
+    let lang = app.lang_code();
+    seed.extend(app.apps.iter().map(|a| a.manifest.name_for(lang).to_string()));
+    seed.extend(app.installed_services().iter().map(|s| s.package.manifest.name_for(lang).to_string()));
     seed
 }
 
@@ -191,8 +194,15 @@ fn run(release: Option<String>) {
     if fonts.has_phosphor() {
         fonts.ensure(PHOSPHOR_SEED);
     }
+    // Multi-buffer render batch prevents Panfrost mid-frame VBO sync stalls
+    // whenever scissor or texture switches flush a batch mid-frame.
+    let mut device_batch = KMS.then(|| Box::new(unsafe { ffi::rlLoadRenderBatch(24, 4096) }));
+    if let Some(batch) = &mut device_batch {
+        unsafe { ffi::rlSetRenderBatchActive(batch.as_mut()) };
+    }
     let mut painter = Painter::new(fonts, Theme::with_colors(theme::colors(app.settings.theme, app.kids)));
     let mut controls = input::Controls::default();
+    app.swap_ab_hints = controls.swap_ab_hints(app.settings.swap_ab);
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     let volume_feedback = system::volume_keys::feedback_socket().ok();
     let mut player = sound::Player::default();
@@ -258,21 +268,24 @@ fn run(release: Option<String>) {
         if !app.update(&input, dt) {
             break;
         }
+        app.swap_ab_hints = controls.swap_ab_hints(app.settings.swap_ab);
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         if let Some(step) = volume_feedback.as_ref().and_then(system::volume_keys::latest_step) {
             app.hardware_volume(step);
         }
-        for sfx in app.take_sounds() {
-            player.play(sfx, app.sound_gain(), app.time);
-        }
+        let sounds = app.take_sounds();
         if let Some(clip) = app.take_clip() {
-            if !speech.play(&mut player, clip, app.time) {
+            if !speech.play(&mut player, clip) {
                 app.speaker_busy();
             }
         }
         speech.tick();
-        // The interface sounds' player would close the device under the speech.
-        if !speech.playing() {
+        // While speech holds the audio device, skip interface sounds so the
+        // background audio worker does not touch raylib's audio state.
+        if !speech.active() {
+            for sfx in sounds {
+                player.play(sfx, app.sound_gain(), app.time);
+            }
             player.tick(app.time);
         }
         if let Some(t) = timer.as_mut() {
@@ -351,8 +364,15 @@ fn run(release: Option<String>) {
     }
     drop(ui);
     drop(painter);
+    drop(speech);
     drop(player);
-    unsafe { ffi::CloseWindow() };
+    unsafe {
+        if let Some(batch) = device_batch {
+            ffi::rlSetRenderBatchActive(std::ptr::null_mut());
+            ffi::rlUnloadRenderBatch(*batch);
+        }
+        ffi::CloseWindow();
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -361,22 +381,30 @@ struct ReturnState {
     scroll: ui::ReturnScroll,
 }
 
-/// The AI test's speech, played on raylib's audio device beside the
-/// interface sounds, whose player opens the device and closes it when idle.
+/// The AI test's speech, played on raylib's audio device while interface sounds
+/// are paused so `rayui::platform::sound::Player`'s background worker never
+/// races on audio device open/close.
 #[derive(Default)]
 struct Speech {
     sound: Option<ffi::Sound>,
+    owned_device: bool,
 }
 
 impl Speech {
     /// Starts playing `clip`; false when the device cannot be opened.
-    fn play(&mut self, player: &mut sound::Player, clip: gizlet_launcher::ai::check::Clip, now: f64) -> bool {
+    fn play(&mut self, player: &mut sound::Player, clip: gizlet_launcher::ai::check::Clip) -> bool {
         self.stop();
-        // Opens the device through the interface sounds' player, silently.
-        player.play(sound::Sfx::Move, 0.0, now);
+        // Shut down the background UI sound worker before touching raylib's
+        // audio device from the main thread.
+        *player = sound::Player::default();
+        let already_ready = unsafe { ffi::IsAudioDeviceReady() };
+        if !already_ready {
+            unsafe { ffi::InitAudioDevice() };
+        }
         if !unsafe { ffi::IsAudioDeviceReady() } {
             return false;
         }
+        self.owned_device = !already_ready;
         let mut samples = clip.samples;
         let wave = ffi::Wave {
             frameCount: (samples.len() / usize::from(clip.channels.max(1))) as u32,
@@ -390,6 +418,10 @@ impl Speech {
         unsafe { ffi::PlaySound(sound) };
         self.sound = Some(sound);
         true
+    }
+
+    fn active(&self) -> bool {
+        self.sound.is_some()
     }
 
     fn playing(&self) -> bool {
@@ -410,5 +442,15 @@ impl Speech {
                 ffi::UnloadSound(sound);
             }
         }
+        if self.owned_device {
+            unsafe { ffi::CloseAudioDevice() };
+            self.owned_device = false;
+        }
+    }
+}
+
+impl Drop for Speech {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

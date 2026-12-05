@@ -812,6 +812,10 @@ pub struct App {
     pub test_hold: f32,
     pub time: f64,
     pub gamepads: Vec<String>,
+    /// Whether the effective resolved gamepad mapping swaps A and B, used by
+    /// button hints so labels stay aligned when `GIZLET_INPUT_CONFIG` overrides
+    /// `settings.swap_ab`.
+    pub swap_ab_hints: bool,
     pub can_quit: bool,
     /// Counts the device reports received, so the screen is redrawn after one.
     pub revision: u64,
@@ -931,6 +935,7 @@ impl App {
         } else {
             HomeRow::Buttons
         };
+        let swap_ab_hints = settings.swap_ab;
         let mut app = App {
             prefix: prefix.clone(),
             settings,
@@ -974,6 +979,7 @@ impl App {
             test_hold: 0.0,
             time: 0.0,
             gamepads: Vec::new(),
+            swap_ab_hints,
             can_quit: true,
             revision: 0,
             sounds: Vec::new(),
@@ -3170,6 +3176,7 @@ impl App {
             ItemId::ButtonTest => self.push(Page::ButtonTest),
             ItemId::SwapAb => {
                 self.settings.swap_ab = !self.settings.swap_ab;
+                self.swap_ab_hints = self.settings.swap_ab;
                 self.save();
             }
             ItemId::Language(lang) => {

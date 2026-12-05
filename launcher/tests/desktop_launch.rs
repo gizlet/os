@@ -330,3 +330,81 @@ fn service_exec_runs_the_entry_with_its_folders() {
     let child = Command::new(env!("CARGO_BIN_EXE_gizlet-cli")).args(["service", "exec", "dev.gizlet.none"]).env("GIZLET_PREFIX", &root.0).output().unwrap();
     assert!(!child.status.success() && String::from_utf8_lossy(&child.stderr).contains("not installed"), "{child:?}");
 }
+
+/// `gizlet input resolve` resolves `GIZLET_INPUT_CONFIG` and `GIZLET_SWAP_AB`
+/// through `gizlet-device-input` as JSON (default/`--json`) or POSIX shell
+/// `KEY=VALUE` lines (`--sh`) for engine-port launch scripts.
+#[test]
+fn input_resolve_cli_outputs_json_and_posix_shell_assignments() {
+    let cli = env!("CARGO_BIN_EXE_gizlet-cli");
+
+    // Defaults (no env vars): JSON default and --json match.
+    let out = Command::new(cli).args(["input", "resolve"]).env_remove("GIZLET_INPUT_CONFIG").env_remove("GIZLET_SWAP_AB").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json_default: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json_default["version"], 1);
+    assert_eq!(json_default["from_file"], false);
+    assert_eq!(json_default["swap_ab"], false);
+    assert_eq!(json_default["gamepad"]["a"], serde_json::json!(["east"]));
+    assert_eq!(json_default["gamepad"]["b"], serde_json::json!(["south"]));
+
+    let out_flag = Command::new(cli).args(["input", "resolve", "--json"]).env_remove("GIZLET_INPUT_CONFIG").env_remove("GIZLET_SWAP_AB").output().unwrap();
+    assert!(out_flag.status.success(), "{out_flag:?}");
+    assert_eq!(out_flag.stdout, out.stdout);
+
+    // GIZLET_SWAP_AB=1 swaps controller A/B without touching keyboard keys.
+    let swapped = Command::new(cli)
+        .args(["input", "resolve", "--sh"])
+        .env_remove("GIZLET_INPUT_CONFIG")
+        .env("GIZLET_SWAP_AB", "1")
+        .output()
+        .unwrap();
+    assert!(swapped.status.success(), "{swapped:?}");
+    let sh_text = String::from_utf8(swapped.stdout).unwrap();
+    assert!(sh_text.lines().any(|l| l == "GIZLET_SWAP_AB_RESOLVED=1"), "{sh_text}");
+    assert!(sh_text.lines().any(|l| l == "GIZLET_GAMEPAD_A=south"), "{sh_text}");
+    assert!(sh_text.lines().any(|l| l == "GIZLET_GAMEPAD_B=east"), "{sh_text}");
+    assert!(sh_text.lines().any(|l| l == "GIZLET_KEYBOARD_A=Space,Enter,KeyK"), "{sh_text}");
+
+    // Verify POSIX /bin/sh -eu can `eval` --sh output directly (as app/session scripts do).
+    let eval_check = Command::new("/bin/sh")
+        .args(["-eu", "-c", "eval \"$(\"$1\" input resolve --sh)\"; printf '%s|%s|%s|%s|%s\\n' \"$GIZLET_SWAP_AB_RESOLVED\" \"$GIZLET_GAMEPAD_A\" \"$GIZLET_GAMEPAD_B\" \"$GIZLET_DEADZONE_LEFT\" \"$GIZLET_KEYBOARD_L3\"", "sh", cli])
+        .env_remove("GIZLET_INPUT_CONFIG")
+        .env("GIZLET_SWAP_AB", "1")
+        .output()
+        .unwrap();
+    assert!(eval_check.status.success(), "{eval_check:?}");
+    assert_eq!(String::from_utf8(eval_check.stdout).unwrap(), "1|south|east|0.2|\n");
+
+    // GIZLET_INPUT_CONFIG overrides GIZLET_SWAP_AB=1 per device-input rules.
+    let dir = std::env::temp_dir().join(format!("gizlet-input-resolve-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let dir = TestDir(dir);
+    let cfg_path = dir.0.join("input.json");
+    fs::write(
+        &cfg_path,
+        r#"{"version":1,"gamepad":{"a":["east"],"b":["south","west"]},"sticks":{"left":{"deadzone":0.35}}}"#,
+    )
+    .unwrap();
+    let from_file = Command::new(cli)
+        .args(["input", "resolve", "--sh"])
+        .env("GIZLET_INPUT_CONFIG", &cfg_path)
+        .env("GIZLET_SWAP_AB", "1")
+        .output()
+        .unwrap();
+    assert!(from_file.status.success(), "{from_file:?}");
+    let sh_file = String::from_utf8(from_file.stdout).unwrap();
+    assert!(sh_file.lines().any(|l| l == "GIZLET_INPUT_FROM_FILE=1"), "{sh_file}");
+    assert!(sh_file.lines().any(|l| l == "GIZLET_SWAP_AB_RESOLVED=0"), "{sh_file}");
+    assert!(sh_file.lines().any(|l| l == "GIZLET_GAMEPAD_A=east"), "{sh_file}");
+    assert!(sh_file.lines().any(|l| l == "GIZLET_GAMEPAD_B=south,west"), "{sh_file}");
+    assert!(sh_file.lines().any(|l| l == "GIZLET_DEADZONE_LEFT=0.35"), "{sh_file}");
+
+    // Bad arguments exit with status 2 and print usage.
+    for bad in [&["input"][..], &["input", "other"], &["input", "resolve", "--bogus"], &["input", "resolve", "--json", "--sh"]] {
+        let out = Command::new(cli).args(bad).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage: gizlet input resolve"), "{bad:?}: {out:?}");
+    }
+}
+

@@ -1,4 +1,5 @@
-//! Button test: a handheld drawn from primitives whose parts light up with the raw controls.
+//! Button test: a handheld drawn from primitives whose parts light up with the
+//! Gizlet buttons computed by `gizlet-device-input`.
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use crate::app::{App, TEST_EXIT_SECONDS};

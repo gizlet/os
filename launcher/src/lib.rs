@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod apps;
 pub mod cli;
+pub mod input_resolve;
 pub mod network;
 pub mod ota;
 pub mod parental;

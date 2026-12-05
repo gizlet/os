@@ -1,11 +1,12 @@
 //! Buttons and actions.
 //!
-//! rayui collects the physical state of every button each frame from the
+//! `gizlet-device-input` (through `rayui::platform::input::Controls`) reads the
 //! keyboard, raylib's gamepads and, on Gizlet OS, the handheld's own evdev
-//! devices. The button test draws that state as it is; the pages get
-//! [`Action`]s, with auto-repeat for held directions and the A/B swap applied
-//! to controller buttons (the keyboard's Enter and Escape keep their meaning).
-//! A button pressed and released between two frames still counts as a press.
+//! devices, applying `GIZLET_INPUT_CONFIG` and the A/B swap setting on
+//! controllers (the keyboard keeps its own mapping). The button test displays
+//! the resulting Gizlet buttons directly; the pages get [`Action`]s with
+//! auto-repeat for held directions. A button pressed and released between two
+//! frames still counts as a press.
 
 pub use rayui::platform::input::{Button, RawPad, TextInput};
 
@@ -80,16 +81,15 @@ const REPEAT_DELAY: f32 = 0.38;
 const REPEAT_EVERY: f32 = 0.075;
 const STICK: f32 = 0.55;
 
-fn actions_of(pad: &RawPad, swap_ab: bool, out: &mut Vec<Action>) {
+fn actions_of(pad: &RawPad, stick: f32, out: &mut Vec<Action>) {
     let (lx, ly) = (pad.axes[0], pad.axes[1]);
-    let (a, b) = if swap_ab { (Button::B, Button::A) } else { (Button::A, Button::B) };
     let pairs = [
-        (Action::Up, pad.down(Button::Up) || ly < -STICK),
-        (Action::Down, pad.down(Button::Down) || ly > STICK),
-        (Action::Left, pad.down(Button::Left) || lx < -STICK),
-        (Action::Right, pad.down(Button::Right) || lx > STICK),
-        (Action::A, pad.down(a)),
-        (Action::B, pad.down(b)),
+        (Action::Up, pad.down(Button::Up) || ly < -stick),
+        (Action::Down, pad.down(Button::Down) || ly > stick),
+        (Action::Left, pad.down(Button::Left) || lx < -stick),
+        (Action::Right, pad.down(Button::Right) || lx > stick),
+        (Action::A, pad.down(Button::A)),
+        (Action::B, pad.down(Button::B)),
         (Action::X, pad.down(Button::X)),
         (Action::Y, pad.down(Button::Y)),
         (Action::L, pad.down(Button::L1)),
@@ -167,16 +167,32 @@ impl Controls {
         self.raw.gamepads()
     }
 
+    /// Whether the effective gamepad mapping swaps A and B, for button hints.
+    ///
+    /// A mapping loaded from `GIZLET_INPUT_CONFIG` decides A and B itself
+    /// (`device-input` ignores `swap_ab`), so hints follow the resolved file
+    /// mapping rather than `swap_ab`.
+    pub fn swap_ab_hints(&self, swap_ab: bool) -> bool {
+        let config = self.raw.config();
+        if config.from_file {
+            gizlet_launcher::input_resolve::swap_ab_resolved(config)
+        } else {
+            swap_ab
+        }
+    }
+
     /// Reads this frame's controls. While `text_mode` is on, the keyboard types
     /// instead of pressing buttons, except for the arrow keys.
     pub fn read(&mut self, dt: f32, time: f64, text_mode: bool, swap_ab: bool) -> (Input, RawPad) {
+        self.raw.swap_ab = swap_ab;
         let raw = self.raw.read_raw(time, text_mode);
+        let stick = STICK.max(self.raw.config().deadzone[0]);
         let mut input = Input { text: raw.text.clone(), ..Input::default() };
         let mut presses = Vec::new();
-        actions_of(self.raw.presses(), swap_ab, &mut presses);
+        actions_of(self.raw.presses(), stick, &mut presses);
         let mut down = Vec::new();
-        actions_of(&raw.pad, swap_ab, &mut down);
-        actions_of(&raw.keys, false, &mut down);
+        actions_of(&raw.pad, stick, &mut down);
+        actions_of(&raw.keys, stick, &mut down);
         self.repeater.step(&presses, &down, dt, &mut input);
         (input, raw.merged())
     }
@@ -185,17 +201,58 @@ impl Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gizlet_device_input::{InputConfig, Pad, Raw};
 
     #[test]
-    fn swapping_a_and_b_applies_to_controllers_only() {
+    fn swapping_a_and_b_is_resolved_by_device_input_for_controllers_only() {
+        let mut east = Pad::default();
+        east.buttons[gizlet_device_input::position_index("east").unwrap()] = true;
+        let mut raw_pad_input = Raw { keys: 0, pads: vec![east] };
+
+        let mut swapped = InputConfig::default();
+        swapped.swap_ab(true);
+        let mapped = swapped.resolve(&raw_pad_input);
+        assert!(mapped.down(gizlet_device_input::Button::B));
+        assert!(!mapped.down(gizlet_device_input::Button::A));
+
         let mut pad = RawPad::default();
-        pad.set(Button::A);
+        pad.set(Button::B);
         let mut down = Vec::new();
-        actions_of(&pad, true, &mut down);
+        actions_of(&pad, STICK, &mut down);
         assert_eq!(down, [Action::B]);
-        down.clear();
-        actions_of(&pad, false, &mut down);
-        assert_eq!(down, [Action::A]);
+
+        // Keyboard A keeps its meaning when swap_ab is enabled.
+        raw_pad_input.pads.clear();
+        raw_pad_input.set_key("Enter");
+        let mapped_keys = swapped.resolve(&raw_pad_input);
+        assert!(mapped_keys.down(gizlet_device_input::Button::A));
+        assert!(!mapped_keys.down(gizlet_device_input::Button::B));
+    }
+
+    #[test]
+    fn swap_ab_hints_follow_resolved_mapping_when_loaded_from_file() {
+        let default_controls = Controls {
+            repeater: Repeater::default(),
+            raw: rayui::platform::input::Controls::with_config(InputConfig::default()),
+        };
+        assert!(!default_controls.swap_ab_hints(false));
+        assert!(default_controls.swap_ab_hints(true));
+
+        let file_default = InputConfig::parse(r#"{"version":1,"gamepad":{"a":["east"],"b":["south"]}}"#).unwrap();
+        let file_default_controls = Controls {
+            repeater: Repeater::default(),
+            raw: rayui::platform::input::Controls::with_config(file_default),
+        };
+        assert!(!file_default_controls.swap_ab_hints(false));
+        assert!(!file_default_controls.swap_ab_hints(true));
+
+        let file_swapped = InputConfig::parse(r#"{"version":1,"gamepad":{"a":["south"],"b":["east"]}}"#).unwrap();
+        let file_swapped_controls = Controls {
+            repeater: Repeater::default(),
+            raw: rayui::platform::input::Controls::with_config(file_swapped),
+        };
+        assert!(file_swapped_controls.swap_ab_hints(false));
+        assert!(file_swapped_controls.swap_ab_hints(true));
     }
 
     #[test]
@@ -219,10 +276,11 @@ mod tests {
         let mut repeater = Repeater::default();
         let mut keyboard = crate::keyboard::Keyboard::passphrase("Wi-Fi".into(), "test".into());
         for frame in 0..2 {
+            // device-input already resolved the physical tap into Gizlet Button::A.
             let mut taps = RawPad::default();
-            taps.set(Button::B);
+            taps.set(Button::A);
             let mut presses = Vec::new();
-            actions_of(&taps, true, &mut presses);
+            actions_of(&taps, STICK, &mut presses);
             let mut input = Input::default();
             repeater.step(&presses, &[], 0.05, &mut input);
             assert_eq!(input.pressed, [Action::A]);

@@ -17,7 +17,7 @@ Use the direction buttons to move through either grid and L/R to change pages. P
 
 Press Y on a package in Games, Apps or Services, or on a starred one on Home, for its details: its name, version and description, whether it is a game, an app or a service, where it came from (its Store repository, or a file installed with `gizlet install`), its size and its ID. An app's details open it, a service's are its controls. Both open its page in the Store when it came from there, and **Uninstall** removes it after asking, as `gizlet uninstall` does: every profile keeps its saves or a service's state. The removal goes through the Store's queue, so the page shows its progress and closes once the package is gone. A gizlet from the Store also shows its **Update channel**: stable and dev, each with the version it offers, and the one followed. See [Update channels](#update-channels). Kids mode has no details. [Details](src/app.rs)
 
-On Gizlet OS it reads the handheld's controls straight from evdev (BTN_EAST is A, BTN_SOUTH is B), and the volume keys change the volume. **Settings → Network** shows whether the device is online and lists each connection, Wi-Fi, Ethernet or a cellular modem, with its address; **Settings → Wi-Fi** finds and joins wireless networks. Wi-Fi and ssh are switched and the time zone and hostname are set with `gizlet-switch`, which keeps the choice across reboots; the clock redraws in a new zone at once. Missing hardware or drivers are shown as such, as for the R36S's battery and sound today. [System](src/system/linux.rs) · [Controls](src/evdev.rs)
+On Gizlet OS it reads the handheld's controls straight from evdev through [gizlet-device-input](https://github.com/gizlet/device-input) (`BTN_EAST` is A, `BTN_SOUTH` is B), and the volume keys change the volume. **Settings → Network** shows whether the device is online and lists each connection, Wi-Fi, Ethernet or a cellular modem, with its address; **Settings → Wi-Fi** finds and joins wireless networks. Wi-Fi and ssh are switched and the time zone and hostname are set with `gizlet-switch`, which keeps the choice across reboots; the clock redraws in a new zone at once. Missing hardware or drivers are shown as such, as for the R36S's battery and sound today. [System](src/system/linux.rs) · [Controls](src/input.rs)
 
 In **Settings → Date & Time → Time Zone**, **Automatic (IP Region)** is enabled by default until a manual time zone is selected. It chooses the IANA time zone for the public IP region detected in Network (using the shared IPIP.NET and MyIP.LA lookup, cached per network for an hour and retried after 30 seconds on incomplete results), and keeps the last time zone while the device is offline. Select a time zone in the list to switch to manual mode.
 
@@ -139,6 +139,7 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet start ID` | Asks the launcher on the screen to quit and run it, then come back |
 | `gizlet target` | Prints the target triple and tier packages must match |
 | `gizlet network site` | Prints the device's effective official Gizlet HTTPS origin |
+| `gizlet input resolve [--json \| --sh]` | Prints the effective Gizlet input mapping resolved from `GIZLET_INPUT_CONFIG` and `GIZLET_SWAP_AB` as JSON (default) or POSIX shell `KEY=VALUE` lines |
 | `gizlet ai status` | Shows whether apps may use AI and the account they use |
 | `gizlet ai enable`, `gizlet ai disable` | Lets every app use AI through `http://127.0.0.1:8766/v1`, or not |
 | `gizlet ai serve` | Runs the AI gateway; `gizlet-ai.service` runs it at boot |
@@ -388,13 +389,26 @@ GIZLET_FAKE_DEVICES=1 cargo run --release
 
 Apps installed into the launcher's data folder (`GIZLET_PREFIX` to choose another) appear in Apps; its `profiles/` holds the profiles, the first made at the first start. `GIZLET_TARGET=aarch64-unknown-linux-gnu` lets a Mac install a handheld package to see its tile.
 
-Keys: arrows, Enter or K (A), Escape or J (B), I (X), U (Y), Q/E (L/R), = (Start), - (Select). `GIZLET_WINDOW=640x480` sets the window size, `GIZLET_FAKE_DEVICES=1` simulates the battery, backlight, volume, Wi-Fi and ssh, and `GIZLET_SCRIPT` drives it from a script (see [script.rs](src/script.rs)). Set `GIZLET_FONT_DIR` to a Runtime's `share/fonts` to draw with Gizlet Sans as on the card.
+Keys follow [gizlet-device-input](https://github.com/gizlet/device-input): arrows or WASD (D-pad), Space / Enter / K (A), Backspace / J (B), I (X), U (Y), Q / E (L1 / R1), Z / C (L2 / R2), O (Select), P (Start), R / F (right stick up / down), overridable with `GIZLET_INPUT_CONFIG`. `GIZLET_WINDOW=640x480` sets the window size, `GIZLET_FAKE_DEVICES=1` simulates the battery, backlight, volume, Wi-Fi and ssh, and `GIZLET_SCRIPT` drives it from a script (see [script.rs](src/script.rs)). Set `GIZLET_FONT_DIR` to a Runtime's `share/fonts` to draw with Gizlet Sans as on the card.
 
-The first build fetches rayui from GitHub at the release tag in [Cargo.toml](Cargo.toml); the other crates come from crates.io.
+The first build fetches rayui and gizlet-device-input from GitHub at the release tags in [Cargo.toml](Cargo.toml); the other crates come from crates.io.
+
+## Input resolution for engine ports
+
+Engine ports whose launch scripts run on the host before `pivot_root` or `chroot` (such as RetroArch, PPSSPP, and SuperTux) can query the resolved input mapping through `/usr/bin/gizlet input resolve` without needing `jq` or `python`. It delegates directly to `gizlet_device_input::InputConfig::load()`, applying `GIZLET_INPUT_CONFIG` and `GIZLET_SWAP_AB` with the exact same rules as `rayui` and `gizlet-device-input`. [Input resolve](src/input_resolve.rs)
+
+- `gizlet input resolve` / `gizlet input resolve --json` prints a pretty JSON object following the `gizlet/device-input` v1 schema (`version`, `keyboard`, `gamepad`, `sticks`) plus `from_file` (boolean) and `swap_ab` (boolean, true when the resolved gamepad maps `a` to `south` without `east` and `b` to `east` without `south`).
+- `gizlet input resolve --sh` prints POSIX-shell-safe `KEY=VALUE` assignments (no quotes or shell metacharacters, safe for both `eval "$(gizlet input resolve --sh)"` and `awk -F=`):
+  - `GIZLET_INPUT_VERSION=1`
+  - `GIZLET_INPUT_FROM_FILE=0|1`
+  - `GIZLET_SWAP_AB_RESOLVED=0|1`
+  - `GIZLET_GAMEPAD_<BUTTON>=<pos>[,<pos>...]` for every Gizlet button (`UP`, `DOWN`, `LEFT`, `RIGHT`, `A`, `B`, `X`, `Y`, `L1`, `R1`, `L2`, `R2`, `SELECT`, `START`, `L3`, `R3`), empty when unbound
+  - `GIZLET_KEYBOARD_<TARGET>=<key>[,<key>...]` for all 24 targets (`UP`..`R3`, `LEFT_STICK_UP`..`RIGHT_STICK_RIGHT`), empty when unbound
+  - `GIZLET_DEADZONE_LEFT=<0..0.9>`, `GIZLET_DEADZONE_RIGHT=<0..0.9>`
 
 ## Drawing and controls
 
-The Launcher's pages draw themselves with [rayui](https://github.com/gizlet/rayui)'s `Painter` rather than its declarative components. rayui provides what every page shares: drawing in logical units with the Comfort layout's zoom, text measuring, fitting, wrapping and clipping, the font atlases, vector icons and Gizlet Sans's Phosphor icons, the dark and light color schemes, interface sounds, and the physical controls, including the handheld's evdev devices. The Launcher keeps its page layouts, its kids-mode colors ([theme.rs](src/theme.rs)), and its button actions with their auto-repeat ([input.rs](src/input.rs)), which it builds from rayui's raw controls so the button test can show every button as it is.
+The Launcher's pages draw themselves with [rayui](https://github.com/gizlet/rayui)'s `Painter` rather than its declarative components. rayui provides what every page shares: drawing in logical units with the Comfort layout's zoom, text measuring, fitting, wrapping and clipping, the font atlases, vector icons and Gizlet Sans's Phosphor icons, the dark and light color schemes, off-thread interface sounds, and the controls through [gizlet-device-input](https://github.com/gizlet/device-input), including the handheld's evdev devices and `GIZLET_INPUT_CONFIG` / A/B swap resolution. The Launcher keeps its page layouts, its kids-mode colors ([theme.rs](src/theme.rs)), and its button actions with their auto-repeat ([input.rs](src/input.rs)), which it builds from rayui's `Controls::read_raw` so the button test shows every Gizlet button as computed by `gizlet-device-input`.
 
 ## Building for the card
 
@@ -402,7 +416,7 @@ The Launcher's pages draw themselves with [rayui](https://github.com/gizlet/rayu
 bazel build --config=r36 //launcher:gizlet-launcher //launcher:gizlet-cli
 ```
 
-The build VM has no network, so Bazel vendors every crate of [Cargo.lock](Cargo.lock) first: crates.io packages by their checksums, and rayui from GitHub's archive of the locked commit, whose SHA-256 is pinned in [repositories.bzl](../devops/bazel/cargo/repositories.bzl). When moving to another rayui tag, update `Cargo.toml` and `Cargo.lock`, then that commit and hash. Cargo builds with `--offline --locked`.
+The build VM has no network, so Bazel vendors every crate of [Cargo.lock](Cargo.lock) first: crates.io packages by their checksums, and git crates (`rayui`, `gizlet-device-input`) from GitHub's archives of their locked commits, whose SHA-256s are pinned in [repositories.bzl](../devops/bazel/cargo/repositories.bzl). When moving to another tag, update `Cargo.toml` and `Cargo.lock`, then those commits and hashes. Cargo builds with `--offline --locked`.
 
 On the card the launcher draws with OpenGL ES 3.0 through Gizlet runtime 1's raylib and Mesa: Panfrost on the R36S's GPU, llvmpipe on the CPU where there is no GPU driver. It links the runtime's `libraylib.so` (`//runtime:raylib`, built from the same vendored raylib-sys sources as its bindings), and [start.sh](start.sh), installed as its boot entry, runs it through the runtime's `gizlet-run`. It draws 60 frames a second while anything moves. Four seconds after the last input the focus stops pulsing and the screen stands still: it is drawn again only for input, a device report or the clock, about once a second, so an idle launcher leaves the CPU and GPU asleep. On the R36S this cut the idle draw from about 790 to 530 mA. [Build](build_card.sh) · [Runtime](../runtime/README.md)
 

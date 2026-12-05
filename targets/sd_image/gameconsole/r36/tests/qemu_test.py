@@ -320,6 +320,9 @@ def check_apps(console):
     console.enter("/usr/lib/gizlet/launcher/bin/cli target")
     console.expect(b"\r\naarch64-unknown-linux-gnu lite\r\n")
     console.expect(PROMPT)
+    console.enter("eval \"$(GIZLET_SWAP_AB=1 gizlet input resolve --sh)\" && echo \"input=$GIZLET_SWAP_AB_RESOLVED:$GIZLET_GAMEPAD_A:$GIZLET_GAMEPAD_B\"")
+    console.expect(b"\r\ninput=1:south:east\r\n")
+    console.expect(PROMPT)
     manifest = {
         "schema": 1,
         "id": "dev.gizlet.test-hello",
