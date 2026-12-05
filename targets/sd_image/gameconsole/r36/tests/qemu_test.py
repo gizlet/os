@@ -1385,10 +1385,11 @@ def start_ota_fixture(console, pack_release, ota_fixture, tag, dev_tag=None):
     console.command(f"cd {work}/ota && echo {tag} > latest && echo {dev_tag or tag} > latest-dev && "
                     "(bun serve.js </dev/null >/tmp/ota-server.log 2>&1 &)")
     console.command("export CURL_CA_BUNDLE=$PWD/tls.crt PATH=$PWD/bin:$PATH")
-    console.enter("timeout 75 sh -c 'until curl -qfsS --max-time 5 -o /dev/null "
+    # Bun starts slowly under QEMU on a busy runner; the guest may get only a few tries a minute.
+    console.enter("timeout 300 sh -c 'until curl -qfsS --max-time 5 -o /dev/null "
                   "https://mirror.test/api/v1/os/releases/latest; do sleep 1; done' "
                   "&& echo ota-https-ready || cat /tmp/ota-server.log")
-    output = console.expect(PROMPT)
+    output = console.expect(PROMPT, timeout=330)
     assert b"\r\nota-https-ready\r\n" in output, output.decode(errors="replace")
 
 
