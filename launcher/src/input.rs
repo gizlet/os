@@ -167,6 +167,20 @@ impl Controls {
         self.raw.gamepads()
     }
 
+    /// Whether the effective gamepad mapping swaps A and B, for button hints.
+    ///
+    /// A mapping loaded from `GIZLET_INPUT_CONFIG` decides A and B itself
+    /// (`device-input` ignores `swap_ab`), so hints follow the resolved file
+    /// mapping rather than `swap_ab`.
+    pub fn swap_ab_hints(&self, swap_ab: bool) -> bool {
+        let config = self.raw.config();
+        if config.from_file {
+            gizlet_launcher::input_resolve::swap_ab_resolved(config)
+        } else {
+            swap_ab
+        }
+    }
+
     /// Reads this frame's controls. While `text_mode` is on, the keyboard types
     /// instead of pressing buttons, except for the arrow keys.
     pub fn read(&mut self, dt: f32, time: f64, text_mode: bool, swap_ab: bool) -> (Input, RawPad) {
@@ -213,6 +227,32 @@ mod tests {
         let mapped_keys = swapped.resolve(&raw_pad_input);
         assert!(mapped_keys.down(gizlet_device_input::Button::A));
         assert!(!mapped_keys.down(gizlet_device_input::Button::B));
+    }
+
+    #[test]
+    fn swap_ab_hints_follow_resolved_mapping_when_loaded_from_file() {
+        let default_controls = Controls {
+            repeater: Repeater::default(),
+            raw: rayui::platform::input::Controls::with_config(InputConfig::default()),
+        };
+        assert!(!default_controls.swap_ab_hints(false));
+        assert!(default_controls.swap_ab_hints(true));
+
+        let file_default = InputConfig::parse(r#"{"version":1,"gamepad":{"a":["east"],"b":["south"]}}"#).unwrap();
+        let file_default_controls = Controls {
+            repeater: Repeater::default(),
+            raw: rayui::platform::input::Controls::with_config(file_default),
+        };
+        assert!(!file_default_controls.swap_ab_hints(false));
+        assert!(!file_default_controls.swap_ab_hints(true));
+
+        let file_swapped = InputConfig::parse(r#"{"version":1,"gamepad":{"a":["south"],"b":["east"]}}"#).unwrap();
+        let file_swapped_controls = Controls {
+            repeater: Repeater::default(),
+            raw: rayui::platform::input::Controls::with_config(file_swapped),
+        };
+        assert!(file_swapped_controls.swap_ab_hints(false));
+        assert!(file_swapped_controls.swap_ab_hints(true));
     }
 
     #[test]

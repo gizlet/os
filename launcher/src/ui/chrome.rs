@@ -21,9 +21,10 @@ pub fn background(p: &mut Painter) {
 }
 
 /// The controller button for a hint. Hints name the confirm button "A" and
-/// the back button "B"; with A/B swapped they are the other physical buttons.
+/// the back button "B"; when the resolved gamepad mapping swaps A and B they
+/// are the other physical buttons.
 pub fn glyph<'a>(app: &App, g: &'a str) -> &'a str {
-    match (app.settings.swap_ab, g) {
+    match (app.swap_ab_hints, g) {
         (true, "A") => "B",
         (true, "B") => "A",
         _ => g,

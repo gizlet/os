@@ -202,6 +202,7 @@ fn run(release: Option<String>) {
     }
     let mut painter = Painter::new(fonts, Theme::with_colors(theme::colors(app.settings.theme, app.kids)));
     let mut controls = input::Controls::default();
+    app.swap_ab_hints = controls.swap_ab_hints(app.settings.swap_ab);
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     let volume_feedback = system::volume_keys::feedback_socket().ok();
     let mut player = sound::Player::default();
@@ -267,6 +268,7 @@ fn run(release: Option<String>) {
         if !app.update(&input, dt) {
             break;
         }
+        app.swap_ab_hints = controls.swap_ab_hints(app.settings.swap_ab);
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         if let Some(step) = volume_feedback.as_ref().and_then(system::volume_keys::latest_step) {
             app.hardware_volume(step);
