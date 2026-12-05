@@ -693,10 +693,13 @@ impl ProfilesUi {
 /// is cut there, so none of it is out of reach.
 const DESCRIPTION_CHARS: usize = 500;
 
+/// A description as one paragraph, as the Store means it ("one or two
+/// sentences"), cut at [`DESCRIPTION_CHARS`]: line breaks would make it taller than the screen.
 fn short_description(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match text.char_indices().nth(DESCRIPTION_CHARS - 1) {
         Some((end, _)) if text[end..].chars().nth(1).is_some() => format!("{}…", text[..end].trim_end()),
-        _ => text.to_string(),
+        _ => text,
     }
 }
 
@@ -4964,6 +4967,7 @@ mod tests {
         assert_eq!(cut.chars().count(), DESCRIPTION_CHARS);
         assert!(cut.ends_with("吃…"));
         assert_eq!(short_description("Short."), "Short.");
+        assert_eq!(short_description("One\n\ntwo\n  three\n"), "One two three", "one paragraph");
     }
 
     #[test]
