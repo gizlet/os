@@ -4869,6 +4869,29 @@ mod tests {
     }
 
     #[test]
+    fn the_system_channel_shows_only_on_a_card_whose_boot_follows_it() {
+        let prefix = test_prefix("ota-channel");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
+        let row = |app: &App| app.settings_items(Category::System).into_iter().find(|item| item.label == app.t(T::SystemChannel));
+        // A card without /usr/lib/gizlet/features/system-channel: no channel to choose.
+        app.updates = Some(Updates { installed: Some(installed()), next_job_poll: f64::INFINITY, ..Updates::default() });
+        assert_eq!(row(&app), None);
+        app.updates.as_mut().unwrap().channel = Some(ota::Channel::Dev);
+        assert_eq!(row(&app), Some(Item::new(ItemId::SystemChannel, app.t(T::SystemChannel), ItemValue::Choice(app.t(T::ChannelDev).into()))));
+        // Back on stable while a development Launcher runs: the next boot goes back.
+        let updates = app.updates.as_mut().unwrap();
+        updates.channel = Some(ota::Channel::Stable);
+        updates.installed.as_mut().unwrap().launcher = "1.2.4-dev.7".into();
+        let items = app.settings_items(Category::System);
+        assert!(items.contains(&Item::notice(app.t(T::SystemChannelRestart), "")));
+        assert!(items.iter().any(|item| item.id == ItemId::RestartUpdate));
+        assert!(!items.iter().any(|item| item.id == ItemId::CheckUpdate));
+        assert!(items.contains(&Item::info(app.t(T::OtaLauncher), "v1.2.4-dev.7")), "the full development version");
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn ota_verification_cannot_be_cancelled() {
         let prefix = test_prefix("ota-verify");
         let mut app = App::with_prefix(prefix.clone(), None);
