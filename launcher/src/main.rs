@@ -340,6 +340,8 @@ fn run(release: Option<String>) {
                 if !confirmed {
                     std::process::exit(1);
                 }
+                // The system update is installed: desktop Launchers read what runs now.
+                gizlet_launcher::inbox::describe_device(&apps::prefix());
             }
             app.load_update_status();
         }

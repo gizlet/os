@@ -918,11 +918,8 @@ impl State {
         Some((finished.min(plan.changes.len()), plan.changes.len()))
     }
 
-    /// A program's name in `lang`, from its manifest when installed, else as the plan last saw it.
-    pub fn name(&self, library: &Library, id: &str, lang: &str) -> String {
-        if let Ok(app) = library.get(id) {
-            return app.manifest.name_for(lang).to_owned();
-        }
+    /// A program's name in `lang` as the latest plan saw it, or its ID.
+    pub fn name(&self, id: &str, lang: &str) -> String {
         self.names.get(id).map_or_else(|| id.to_owned(), |name| name.for_lang(lang).to_owned())
     }
 }

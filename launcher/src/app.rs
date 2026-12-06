@@ -2577,7 +2577,12 @@ impl App {
     fn inbox_item(&self, state: &inbox::State, op: &str, id: Option<&str>, version: Option<&str>, tag: Option<&str>, outcome: Option<&inbox::Outcome>) -> Item {
         use inbox::{Code, Status};
         let lang = self.lang();
-        let name = id.map(|id| state.name(&self.library, id, self.lang_code())).unwrap_or_default();
+        // Installed programs by their manifest as last scanned, never waiting for an install in progress.
+        let name = id.map(|id| {
+            self.apps.iter().chain(self.installed_services().iter().map(|service| &service.package))
+                .find(|package| package.id() == id)
+                .map_or_else(|| state.name(id, self.lang_code()), |package| package.manifest.name_for(self.lang_code()).to_owned())
+        }).unwrap_or_default();
         let label = match op {
             "install" => T::InboxInstall.fmt(lang, &[&[name.as_str(), version.unwrap_or("")].join(" ").trim_end().to_string()]),
             "uninstall" => T::InboxUninstall.fmt(lang, &[&name]),

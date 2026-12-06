@@ -229,7 +229,9 @@ fn applies_uninstalls_installs_and_a_system_update_in_order() {
     let state = state(&card.prefix());
     assert_eq!(state.pending, Pending::Nothing);
     assert!(state.this_boot && !state.applying);
-    assert_eq!(state.name(&card.library, HELLO, "zh-CN"), "你好", "the name of what was uninstalled");
+    assert_eq!(state.name(HELLO, "zh-CN"), "你好", "the name of what was uninstalled");
+    assert_eq!(state.name(SYNC, "en"), "Hello");
+    assert_eq!(state.name("io.gizlet.unknown", "en"), "io.gizlet.unknown");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -1652,9 +1652,34 @@ def install_change(name, app_id, version, data, kind="app", **more):
             "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), **more}
 
 
-def data_fs(private):
-    """The card's data filesystem as e2fsprogs addresses it inside the whole card image."""
-    return f"{private}?offset={card.partitions(private)[0]['data'][1]}"
+CHUNK = 4 << 20
+
+
+@contextmanager
+def data_partition(private, work):
+    """The card's data filesystem in a file of its own, written back where it changed. e2fsck
+    1.47.0 replays a journal at an offset in a whole card image (`image?offset=N`) but then
+    cannot open it again."""
+    _, offset, size = card.partitions(private)[0]["data"]
+    path = work / "data.ext4"
+    with open(private, "rb") as source, open(path, "wb") as copy:
+        source.seek(offset)
+        for at in range(0, size, CHUNK):
+            block = source.read(min(CHUNK, size - at))
+            if block.count(0) == len(block):
+                copy.seek(at + len(block))
+            else:
+                copy.write(block)
+        copy.truncate(size)
+    yield path
+    with open(private, "r+b") as target, open(path, "rb") as changed:
+        for at in range(0, size, CHUNK):
+            block = changed.read(min(CHUNK, size - at))
+            target.seek(offset + at)
+            if target.read(len(block)) != block:
+                target.seek(offset + at)
+                target.write(block)
+    path.unlink()
 
 
 def write_inbox(private, work, plan, files=None, dirs=None, results=None, leftovers=(), interrupt=False):
@@ -1663,7 +1688,11 @@ def write_inbox(private, work, plan, files=None, dirs=None, results=None, leftov
     private (files 0600, folders 0700), then plan.json. RESULTS stands for an earlier
     apply's results.json, LEFTOVERS for what a write cut short leaves, and INTERRUPT clears
     the superblock's valid bit, as a card pulled out mid-write has it."""
-    fs = data_fs(private)
+    with data_partition(private, work) as fs:
+        write_data(fs, work, plan, files, dirs, results, leftovers, interrupt)
+
+
+def write_data(fs, work, plan, files, dirs, results, leftovers, interrupt):
     check = subprocess.run(["e2fsck", "-fy", fs], capture_output=True, text=True)
     assert check.returncode <= 1, check.stdout + check.stderr
     host = work / "inbox-files"
@@ -1685,7 +1714,7 @@ def write_inbox(private, work, plan, files=None, dirs=None, results=None, leftov
     for name, data in (files or {}).items():
         put(f"/device/inbox/{name}", data, "0100600")
     for name, members in (dirs or {}).items():
-        commands += [f"mkdir /device/inbox/{name}", f"sif /device/inbox/{name} mode 040700"]
+        commands += [f"mkdir /device/inbox/{name}", f"sif /device/inbox/{name} mode 040700", f"sif /device/inbox/{name} uid 0", f"sif /device/inbox/{name} gid 0"]
         for member, data in members.items():
             put(f"/device/inbox/{name}/{member}", data, "0100600")
     for name in leftovers:
