@@ -49,11 +49,26 @@ The 464 MiB MBR image has disk signature `36335030`. Sector sizes are 512 bytes.
 | 64 | IDB, DDR initializer and miniloader | RK3326 BootROM |
 | 16384 | U-Boot `LOADER` copies | U-Boot loads from `mmc 1:1` |
 | 24576 | BL31 `BL3X` copies | Secure firmware |
-| 32768 | Partition 1, 64 MiB FAT16 | `boot.scr`, `Image`, `r36s.dtb` and `r36max-1024.dtb` |
+| 32768 | Partition 1, 64 MiB FAT16 | `boot.scr`, `Image`, `r36s.dtb`, `r36max-1024.dtb` and `features` |
 | 163840 | Partition 2, 256 MiB allocation | `root=PARTUUID=36335030-02`, the read-only Debian base (SquashFS) |
 | 688128 | Partition 3, ext4, `GIZLETDATA`: 128 MiB in the image, extended to the end of the card, filesystem included, by the card writers, or on first boot | Writable installation and user storage, with Gizlet runtime 1 |
 
 `gizlet-data.service` identifies the mounted root device through `/proc/self/mountinfo` and sysfs. It mounts ext4 partition 3 of that same disk, with the image's filesystem UUID `cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f`, at `/data`. Its `device/` directory holds what every local profile shares: installed packages, runtimes, Launcher releases, and in `settings/` the ssh host key, iwd's networks, BlueZ's pairings and the other device settings. `profiles/` holds one directory per [profile](../../../launcher/README.md#profiles). The profile named in `device/boot-profile`, the oldest one without it, or a new one on a fresh card, is bind-mounted at `/run/gizlet/profile`, and its `home/` at `/home`. `/run` and `/tmp` live in RAM, and `/var` is the image's `/var` with a RAM overlay. Boot-time setup only mounts existing filesystems. Formatting and creation of `device/` and `profiles/` happen while building the image; the first boot creates the first profile. The filesystem uses `meta_bg` without `resize_inode` ([sdcard.cfg](sdcard.cfg.in)), so growing it only adds metadata in the new groups and never moves a block. An unmountable, read-only, mismatched or incomplete data partition results in local recovery. `gizlet.log` lists the seconds since boot at each step of the data mount (`gizlet-mount-data steps:`). [Data mounts](../../../rootfs/usr/lib/gizlet/gizlet-mount-data) · [Units](../../../rootfs/usr/lib/systemd/system)
+
+### The card in a computer
+
+The desktop Launchers open a Gizlet OS card in a computer and read and write its data partition directly. The boot partition's `features` file, one name a line and replaced with the boot partition by any image write, says what they may do: this image writes `card-inbox`. A card without it can be viewed but not changed until the desktop writes a newer image. On the data partition a desktop writes only two places: `device/inbox/`, for changes to apps and the system, and each profile's `home/`, for files. It reads `device/info.json`, `device/inbox/results.json`, the installed packages' `manifest.json`, `device/store/origins.json` and each `profiles/<id>/profile.ini`, and touches nothing else.
+
+| Path | Written by | Holds |
+| --- | --- | --- |
+| `features` (boot partition) | The image | `card-inbox` |
+| `device/inbox/plan.json` | Desktop | The changes to make, in order: uninstalls, installs and updates, then at most one system update |
+| `device/inbox/<id>-<version>-<target>-<tier>.gzl` | Desktop | A package to install, named as the Store names release assets |
+| `device/inbox/system-<tag>/` | Desktop | An offline system update laid out as `<site>/assets/releases/<tag>/`: `manifest.json`, `manifest.json.sig`, the Runtime image and the Launcher bundle |
+| `device/inbox/results.json` | Handheld | How each change of the latest plan ended: `done`, `rejected` or `deferred` to the next boot, with a reason |
+| `device/info.json` | Handheld | The model, the targets and tier packages must match, the base, Launcher and Runtime release tags, the system update channel and the plan schema it applies |
+
+The inbox is root's and private: its files are mode 0600 and its folders 0700. While a desktop writes, it clears the valid bit (`EXT2_VALID_FS`) in the data filesystem's superblock and sets it again when done. `gizlet-mount-data` runs `e2fsck -p` before mounting a data filesystem without that bit or with the error bit (`EXT2_ERROR_FS`), as a card pulled out of a computer mid-write has it, and logs it in `gizlet.log` (`data filesystem checked …`, the `e2fsck:` lines and the `checked=` step). Exit 0 or 1 mounts it; anything else goes to local recovery. At every boot, once `/data` is mounted, `gizlet-inbox.service` makes the plan's changes beside the session, deletes what the plan does not name, and writes `device/info.json`. [Changes from a computer](../../../launcher/README.md#changes-from-a-computer) · [Inbox unit](../../../rootfs/usr/lib/systemd/system/gizlet-inbox.service)
 
 ## Additional disks
 

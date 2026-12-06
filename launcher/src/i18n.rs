@@ -491,6 +491,36 @@ strings! {
     StoreBackToStableTo => "切回稳定版 {}", "Back to Stable {}";
     SystemChannel => "系统更新通道", "System update channel";
     SystemChannelRestart => "重启后使用已安装的稳定版", "Restart to use the installed stable release";
+
+    InboxBannerApplying => "正在完成电脑上的更改 {} / {}", "Finishing changes from your computer {} / {}";
+    InboxBannerDone => "电脑上的更改都已完成 · 记录在 设置 → 商店", "Changes from your computer are done · see Settings → Store";
+    InboxBannerSome => "完成 {} 项，{} 项没完成 · 详见 设置 → 商店", "{} done, {} not done · see Settings → Store";
+    InboxSection => "电脑上的更改", "Changes from Your Computer";
+    InboxApplying => "正在完成 {} / {}", "Finishing {} of {}";
+    InboxSummaryDone => "已完成 {} 项更改", "Changes made: {}";
+    InboxSummarySome => "完成 {} 项，{} 项没完成", "Done: {} · Not done: {}";
+    InboxFrom => "来自 {}", "From {}";
+    InboxNeedsUpdate => "需要更新系统", "System update needed";
+    InboxNeedsUpdateBody => "电脑写入的更改需要更新版本的质子 OS 才能完成。", "The changes from your computer need a newer Gizlet OS.";
+    InboxInstall => "安装 {}", "Install {}";
+    InboxUninstall => "卸载 {}", "Uninstall {}";
+    InboxSystem => "系统更新 {}", "System update {}";
+    InboxStatusDone => "已完成", "Done";
+    InboxStatusRestart => "重启后生效", "After a restart";
+    InboxStatusCurrent => "已是最新", "Up to date";
+    InboxStatusDeferred => "下次开机再做", "At the next start";
+    InboxStatusWaiting => "等待中", "Waiting";
+    InboxCodeChecksum => "文件不完整", "Damaged file";
+    InboxCodeTarget => "这台掌机装不了", "Not for this handheld";
+    InboxCodeTier => "需要 full 档的设备", "Needs a full-tier device";
+    InboxCodeId => "包里不是这个应用", "Wrong package";
+    InboxCodeOrigin => "已从别的来源安装", "Installed from elsewhere";
+    InboxCodeSignature => "签名无效", "Invalid signature";
+    InboxCodeSpace => "空间不够", "Not enough space";
+    InboxCodeRunning => "正在使用", "In use";
+    InboxCodeInvalid => "无法执行", "Not possible";
+    InboxCodeMissing => "文件缺失", "File missing";
+    InboxCodeFailed => "失败", "Failed";
 }
 
 impl T {

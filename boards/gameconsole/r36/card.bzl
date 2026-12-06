@@ -30,6 +30,8 @@ R36_CARD = {
     # LBA 64 through the last byte of the pinned miniloader.
     "idbloader": {"sha256": "2fc42ada721b84d8bd40a9a3486abde92d869a5124cad14789743205b1168384", "size": 176452},
     "boot_files": {"script": "boot.scr", "kernel": "Image", "dtb": VARIANTS[0].dtb},
+    # The boot partition's features file: what desktop Launchers may do with the card.
+    "boot_features": ["card-inbox"],
     "dtb_copies": R36_UBOOT_DTB_NAMES,
     "profiles": [{"name": p.name, "detect": p.detect, "dtb": p.dtb, "root": p.root} for p in VARIANTS],
 }

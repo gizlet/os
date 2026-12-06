@@ -37,7 +37,7 @@ A handheld can have several local profiles, one for each person who plays on it.
 
 | Path | Holds |
 | --- | --- |
-| `/data/device/` | What every profile shares: `packages/apps/<id>/`, `packages/services/<id>/`, `runtime/`, `launcher-releases/`, `ota/`, `store/` and the device's `settings/` |
+| `/data/device/` | What every profile shares: `packages/apps/<id>/`, `packages/services/<id>/`, `runtime/`, `launcher-releases/`, `ota/`, `store/`, `inbox/`, `info.json` and the device's `settings/` |
 | `/data/device/boot-profile` | The ID of the profile the next boot mounts |
 | `/data/device/settings/parental.ini` | The parent PIN's salted hash, the child profiles and the apps each may open. See [Kids mode](#kids-mode) |
 | `/data/profiles/<id>/profile.ini` | The profile's name and when it was created |
@@ -163,6 +163,8 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet profile switch PROFILE [--pin-stdin]` | Stops the current profile's services, then restarts into PROFILE. To leave a controlled profile at the command line, supply the parent PIN from a pipe using `--pin-stdin`. |
 | `gizlet profile delete PROFILE --yes` | Deletes a profile other than the current one, with all its data; without `--yes` it says what would be deleted |
 | `gizlet system reload-runtime FILE.sqfs` | Activates a local runtime 1 image for new launches on Gizlet OS as root |
+| `gizlet inbox apply` | Makes the changes a computer left in `/data/device/inbox`, then writes `/data/device/info.json`; `gizlet-inbox.service` runs it at every boot. See [Changes from a computer](#changes-from-a-computer) |
+| `gizlet inbox status` | Shows the changes waiting there, whether they are being made, and how each change of the latest plan ended |
 | `gizlet print ...` | Adds printers, prints PDFs and follows or cancels jobs. See [Printing](#printing) |
 
 See [Activating a new build](../runtime/README.md#activating-a-new-build) for runtime updates.
@@ -173,7 +175,7 @@ The Store installs from [gizlet.io](https://gizlet.io) without an account, throu
 
 Signing in to gizlet.io, which the Store's Fame uses, is under [Gizlet Account](#gizlet-account).
 
-**Settings → Store** shows queued and active Store downloads. Select a task to cancel it before installation starts. On Gizlet OS an on-demand systemd service runs the queue. You can open an installed game during a download and see the remaining jobs and results when you return to the Launcher. The queue lives for the current boot. The package manager refuses to replace a game while it is running.
+**Settings → Store** shows queued and active Store downloads. Select a task to cancel it before installation starts. Below them it lists the changes from a computer, each with how it ended (see [Changes from a computer](#changes-from-a-computer)). On Gizlet OS an on-demand systemd service runs the queue. You can open an installed game during a download and see the remaining jobs and results when you return to the Launcher. The queue lives for the current boot. The package manager refuses to replace a game while it is running.
 
 Each app or service installed from the Store is recorded in `/data/device/store/origins.json` with its repository and GitHub's id for it. Only that repository, with the same ID and kind, updates it, and a package is checked against both before anything installed is replaced: another repository declaring the same ID, or a new repository at a renamed one's path, never replaces it or reaches its saves. Installing a file with `gizlet install` or uninstalling forgets the record. Store installs, updates and removals take `/data/device/store/.lock`, so two commands at once take turns. Store art is cached as PNGs in `/data/device/store/cache`, the least recently used first out beyond 32 MiB. `GIZLET_MIRROR` overrides the site origin for all first-party requests during development and testing (see [Gizlet Site](#gizlet-site)).
 
@@ -194,6 +196,49 @@ Each gizlet from the Store follows one of two channels, for the whole device and
 - The Store's lists and search ask for `channel=dev`, so gizlets with only development releases appear. Installs ask for the gizlet's channel; update checks name each gizlet's channel, and gizlet.io answers with `downgrade` for an older stable release. Gizlet versions compare as the Store's `compareVersions` does: any number of numeric parts, then a release above its prereleases.
 
 From a shell, `gizlet store channel ID` shows the channel, `gizlet store channel ID stable|dev` sets it and checks for an update, and `gizlet store updates` and `gizlet store upgrade` follow each gizlet's own channel. `gizlet store install LINK --dev` installs a development release. [Store](src/store.rs)
+
+## Changes from a computer
+
+Gizlet for macOS and the Gizlet Launcher for Windows manage a card in a computer: they read what is installed from the data partition and write the apps to install, update and uninstall, and system updates, into `/data/device/inbox/`. The handheld makes those changes at its next boot, offline, with its own installer. [Inbox](src/inbox.rs) · [Card layout](../boards/gameconsole/r36/README.md#the-card-in-a-computer)
+
+| Path | Holds |
+| --- | --- |
+| `/data/device/inbox/plan.json` | The changes to make, in order, written by the desktop |
+| `/data/device/inbox/*.gzl` | The packages the plan installs |
+| `/data/device/inbox/system-<tag>/` | A system update: `manifest.json`, `manifest.json.sig` and the Runtime image and Launcher bundle they name |
+| `/data/device/inbox/results.json` | How each change of the latest plan ended |
+| `/data/device/info.json` | What the handheld is and runs, for the desktop |
+| `/data/device/store/inbox-names.json` | The names of the programs the latest plan changed, for Settings after an uninstall |
+| `/data/profiles/<id>/launcher/inbox-stars` | The IDs the inbox asks the Launcher to star on that profile's Home, one a line, until the Launcher takes them in |
+
+At every boot, once `/data` is mounted and the installed services are registered, `gizlet-inbox.service` runs `gizlet inbox apply` beside the session, whatever `boot.ini` starts. It makes the changes in the plan's order:
+
+- **uninstall** removes the app or service as `gizlet uninstall` does: every profile keeps its saves or a service's state. One that is not installed counts as done.
+- **install** checks the file's size and SHA-256 against the plan, then everything `gizlet install` checks: `CHECKSUMS`, the ID, kind and version the plan names, and the target and tier. An install over an installed version updates it. A Store package, one whose change names `repo`, `repository_id` and `channel`, is installed as the Store installs: it replaces only what that repository installed, and `/data/device/store/origins.json` records it with that repository, GitHub's id and the channel, so the Store updates it later. Another repository's ID, or one installed from a file, is rejected. A package without them installs as a file. With `"favorite": true` the app or service is starred on the Home of the profile in `device/boot-profile`: the inbox adds its ID to that profile's `launcher/inbox-stars`, written through a temporary file, and never writes the Launcher's `settings.ini`. The change counts as done once the ID is there. Services were confirmed on the computer, so the handheld does not ask again; a new service starts and starts at boot, as from `gizlet install`.
+- **system** verifies `manifest.json.sig` with the built-in Launcher signing key, never `/data/device/settings/allowed_signers`, and the sizes and SHA-256 hashes of the Runtime image and Launcher bundle, then stages them as a downloaded system update is staged, linking the files rather than copying them. It takes effect at the next restart, with the same trial and rollback. A release that is already running, or older than what runs, counts as done; a development release on the stable system update channel is rejected.
+
+Each change ends as `done`, `rejected`, never tried again, or `deferred`, tried again at the next boot: an app that is running, or a service whose settings program is open, waits, and so does a system update while another is staged for the restart. A rejected or deferred change has a `code` (`checksum`, `target`, `tier`, `id`, `origin`, `signature`, `space`, `running`, `invalid`, `missing` or `failed`) and a `message`. A change this Gizlet OS cannot read is rejected as `invalid` and the others are still made. As each change finishes, `results.json` records it and its file is deleted, so an apply cut short by a power loss goes on at the next boot with the changes left. `finished` stays null while changes remain. Once every change has finished, `plan.json` and every package and system update go, and `results.json` keeps the plan's results until the next plan. At every boot, inbox entries the plan does not name, such as the parts a desktop write cut short left, are deleted. A plan with a newer `schema` than this Gizlet OS applies is left as it is; a `plan.json` that cannot be read at all is deleted with the rest of the inbox, and the journal says why (`journalctl -u gizlet-inbox`).
+
+`device/info.json` is written at every boot after the inbox, after every install, update or uninstall, and once the Launcher of a system update starts:
+
+```json
+{
+  "schema": 1,
+  "updated": "2026-12-07T09:41:00Z",
+  "model": "R36S V30",
+  "targets": ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"],
+  "tier": "lite",
+  "base": "v0.5.0",
+  "launcher": "v0.5.0",
+  "runtime": "v0.5.0",
+  "system_channel": "stable",
+  "inbox": 1
+}
+```
+
+`model` is the device tree's model without its leading `Game Console`, `base` the read-only base system's release tag, `launcher` and `runtime` the ones this boot runs (null where a build carries none), and `inbox` the highest `plan.json` schema this Gizlet OS applies.
+
+While the changes are made, Home shows a banner beside the favorites with how many have finished. Afterwards it says they are done, or how many were not, for twelve seconds on Home, once a boot; Settings → Store lists every change of the latest plan with how it ended, and the desktop app that wrote it. The Launcher is the only writer of its settings: when it starts, and whenever it sees the inbox change, it renames `inbox-stars` to a name of its own, adds those IDs to the favorites, saves them and only then deletes the file. A star the inbox adds meanwhile goes into a new `inbox-stars`, and one that a Launcher stopping before its save left behind is taken again. While a custom `boot.ini` entry runs instead of the Launcher, the stars wait for its next start.
 
 ## Gizlet Account
 

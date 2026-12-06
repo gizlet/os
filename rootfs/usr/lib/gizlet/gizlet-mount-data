@@ -50,14 +50,15 @@ done
 [ -b "$data_dev" ] || { say 'data partition missing'; exit 1; }
 # The ext4 superblock starts 1024 bytes in. Little-endian fields: the block
 # count at 0x04 (cards stay far below the 2^32 blocks that need its high
-# half), the block size as 1024 << the value at 0x18, the magic ef53 at 0x38
-# and the UUID at 0x68.
-blocks= log_block= magic= uuid= i=0
+# half), the block size as 1024 << the value at 0x18, the magic ef53 at 0x38,
+# the state at 0x3a and the UUID at 0x68.
+blocks= log_block= magic= state= uuid= i=0
 for byte in $(od -An -v -tx1 -j 1024 -N 120 "$data_dev"); do
     case $i in
         [4-7]) blocks=$byte$blocks ;;
         2[4-7]) log_block=$byte$log_block ;;
         5[67]) magic=$byte$magic ;;
+        5[89]) state=$byte$state ;;
         10[4-9] | 11[0-9])
             uuid=$uuid$byte
             case $i in 107 | 109 | 111 | 113) uuid=$uuid- ;; esac
@@ -71,6 +72,22 @@ if [ "$magic" != ef53 ] || [ "$uuid" != cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f ]; 
 fi
 fs_bytes=$(( 0x$blocks << (10 + 0x$log_block) ))
 step identified
+# A desktop Launcher clears the state's valid bit (EXT2_VALID_FS, 1) while it
+# writes to the card and sets it again when it is done, so a card pulled out
+# of a computer mid-write lacks it; the error bit (EXT2_ERROR_FS, 2) marks
+# errors found. Either is checked and repaired before the mount: e2fsck -p
+# exits 0 or 1 for a filesystem now clean, anything else goes to local recovery.
+if [ $(( 0x$state & 3 )) -ne 1 ]; then
+    status=0
+    e2fsck -p "$data_dev" > /run/gizlet-e2fsck.log 2>&1 || status=$?
+    sed 's/^/e2fsck: /' /run/gizlet-e2fsck.log >> /run/gizlet-boot.log
+    step checked
+    if [ "$status" -gt 1 ]; then
+        say "data filesystem check failed (e2fsck -p exit $status, state 0x$state)"
+        exit 1
+    fi
+    say "data filesystem checked after an unfinished write or errors (e2fsck -p exit $status, state 0x$state)"
+fi
 # Grow partition 3 in the MBR when the card has unused space after it.
 disk_sys=${sysroot%/*}
 disk=/dev/${disk_sys##*/}

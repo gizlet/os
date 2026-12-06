@@ -72,6 +72,9 @@ pub struct Offer {
     origin: String,
     #[cfg(target_os = "linux")]
     allow_http: bool,
+    /// The release's folder on the device, laid out as on the site, instead of the site.
+    #[cfg(target_os = "linux")]
+    local: Option<PathBuf>,
     runtime: Artifact,
     launcher: Artifact,
 }
@@ -161,6 +164,11 @@ fn valid_tag(tag: &str) -> bool {
     tag.strip_prefix('v').and_then(version).is_some()
 }
 
+/// Whether `tag` names a Gizlet OS release: `vMAJOR.MINOR.PATCH`, or `vMAJOR.MINOR.PATCH-dev.N`.
+pub fn is_release_tag(tag: &str) -> bool {
+    valid_tag(tag)
+}
+
 /// Whether this card's boot scripts choose the Launcher by the system update channel; only
 /// then can the device follow dev.
 pub fn channel_supported() -> bool {
@@ -173,10 +181,15 @@ fn channel_path(prefix: &Path) -> PathBuf {
 
 /// The system update channel this device follows: stable unless set to dev on a card that supports it.
 pub fn channel() -> Channel {
+    channel_in(&crate::apps::prefix())
+}
+
+/// The system update channel of the data root `prefix`, as [`channel`] reads it.
+pub fn channel_in(prefix: &Path) -> Channel {
     if !channel_supported() {
         return Channel::Stable;
     }
-    read_channel(&crate::apps::prefix())
+    read_channel(prefix)
 }
 
 fn read_channel(prefix: &Path) -> Channel {
@@ -277,13 +290,34 @@ fn runtime_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/data/device/runtime/1"))
 }
 
-pub fn installed() -> Installed {
+/// The version of the Launcher this boot runs, or `factory` when the base system's says none.
+fn running_launcher() -> String {
     let running = std::env::var("GIZLET_RUNNING_LAUNCHER").ok();
     let active = launcher_bundle_version(Path::new("/run/gizlet-ota-launcher"));
     let selected = fs::read_to_string("/run/gizlet-launcher-release").ok().map(|text| text.trim().to_owned());
-    let launcher = running.or(active).or(selected).filter(|text| version(text).is_some())
+    running.or(active).or(selected).filter(|text| version(text).is_some())
         .or_else(|| factory_version().map(str::to_owned))
-        .unwrap_or_else(|| "factory".into());
+        .unwrap_or_else(|| "factory".into())
+}
+
+/// The release tags of the Launcher and of the Runtime this boot runs, when they carry one,
+/// without reading the Runtime's image as [`installed`] does.
+pub fn running_tags() -> (Option<String>, Option<String>) {
+    (tag_from_version(&running_launcher()), runtime_release_tag(&runtime_root()))
+}
+
+/// The release tag of the read-only base system: what its own CLI was built as.
+pub fn base_tag() -> Option<String> {
+    if !cfg!(feature = "gizlet-os") {
+        return None;
+    }
+    let output = Command::new("/usr/lib/gizlet/launcher/bin/cli").args(["ota", "factory-version"]).output().ok()?;
+    let release = String::from_utf8(output.stdout).ok()?;
+    output.status.success().then(|| tag_from_version(release.trim())).flatten()
+}
+
+pub fn installed() -> Installed {
+    let launcher = running_launcher();
     let failed = fs::read_to_string(Path::new(STORE).join("failed")).ok()
         .map(|text| text.trim().to_owned()).filter(|tag| valid_tag(tag));
     let pending = pointer("pending").and_then(|generation| generation.rsplit_once('.').map(|(tag, _)| tag.to_owned()));
@@ -426,6 +460,8 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<Option<Of
         origin: sites::CANONICAL.into(),
         #[cfg(target_os = "linux")]
         allow_http: false,
+        #[cfg(target_os = "linux")]
+        local: None,
         runtime: ota.runtime,
         launcher: ota.launcher,
     }))
@@ -535,6 +571,15 @@ fn fetch_artifact(
     cancel: &AtomicBool,
     mut progress: impl FnMut(u8),
 ) -> Result<(), String> {
+    // A release on the device is linked into the stage, on the same filesystem, or else copied.
+    if let Some(dir) = &offer.local {
+        let source = dir.join(&artifact.path);
+        if fs::hard_link(&source, path).is_err() {
+            fs::copy(&source, path).map_err(|err| format!("{}: {err}", artifact.path))?;
+        }
+        progress(100);
+        return verify_file(artifact, path);
+    }
     let url = format!("{}/assets/releases/{}/{}", offer.origin, offer.tag, artifact.path);
     download_with_http(&url, path, artifact.bytes, Some((&mut progress, cancel)), offer.allow_http)?;
     verify_file(artifact, path)
@@ -628,7 +673,86 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     }
     symlink(&generation, &next).map_err(error)?;
     fs::rename(next, store.join("pending")).map_err(error)?;
-    persist(store)
+    persist(store)?;
+    crate::inbox::describe_device(&crate::apps::prefix());
+    Ok(())
+}
+
+/// Why a release on the device was not staged by [`stage_local`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalFailure {
+    /// The manifest's signature does not verify with the built-in key, or the Launcher bundle's does not.
+    Signature,
+    /// Not a release this device can install.
+    Invalid,
+    /// A file does not have the size and SHA-256 the manifest names.
+    Checksum,
+    /// The data partition is full.
+    Space,
+    /// Another update is being staged, or one is staged for the next restart.
+    Busy,
+    Failed,
+}
+
+/// What [`stage_local`] did with a release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalStaged {
+    /// It is staged for the next restart.
+    Staged,
+    /// This release or a newer one already runs: nothing to do. Says which.
+    Current(String),
+}
+
+/// Stages the release `tag` from `dir`, a folder on the data partition laid out as
+/// `<site>/assets/releases/<tag>/` (`manifest.json`, `manifest.json.sig` and the two files its
+/// `ota` field names), for the next restart, as [`install`] stages a download: the manifest's
+/// signature must verify with the built-in key, and the Runtime image and Launcher bundle must
+/// match its sizes and SHA-256 hashes. The Launcher keeps the previous pair until the new one
+/// starts, as for any system update.
+#[cfg(target_os = "linux")]
+pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, String)> {
+    let manifest_file = dir.join("manifest.json");
+    let signature = dir.join("manifest.json.sig");
+    for (file, limit) in [(&manifest_file, 64 * 1024), (&signature, 4096)] {
+        match fs::symlink_metadata(file) {
+            Ok(meta) if meta.is_file() && meta.len() <= limit => {}
+            _ => return Err((LocalFailure::Invalid, format!("the update has no valid {}", file.file_name().unwrap_or_default().to_string_lossy()))),
+        }
+    }
+    verify_manifest(&manifest_file, &signature).map_err(|_| (LocalFailure::Signature, "the update's signature does not verify".to_string()))?;
+    let manifest: Manifest = File::open(&manifest_file).map_err(error).and_then(|file| serde_json::from_reader(file).map_err(error))
+        .map_err(|err| (LocalFailure::Invalid, format!("the update's manifest is invalid: {err}")))?;
+    let dev = version(tag.strip_prefix('v').unwrap_or("")).is_some_and(|release| release.channel() == Channel::Dev);
+    if dev && channel() == Channel::Stable {
+        return Err((LocalFailure::Invalid, format!("{tag} is a development release; this device follows stable system updates")));
+    }
+    let current = installed();
+    // Staged by an apply cut short before it recorded so.
+    if current.pending.as_deref() == Some(tag) {
+        return Ok(LocalStaged::Staged);
+    }
+    let Some(mut offer) = offer(manifest, tag, &current).map_err(|err| (LocalFailure::Invalid, err))? else {
+        let running = current.launcher_tag().unwrap_or(current.launcher);
+        return Ok(LocalStaged::Current(format!("{running} already runs")));
+    };
+    // Staging checks each file against the manifest as it takes it.
+    offer.local = Some(dir.to_path_buf());
+    install(&offer, &AtomicBool::new(false), |_| {}).map_err(|err| {
+        let kind = match err.as_str() {
+            "An update is already in progress" | "Restart to finish the pending update" => LocalFailure::Busy,
+            "Launcher bundle verification failed" => LocalFailure::Signature,
+            "Update file checksum mismatch" => LocalFailure::Checksum,
+            _ if err.contains("No space left on device") || err.contains("os error 28") => LocalFailure::Space,
+            _ => LocalFailure::Failed,
+        };
+        (kind, err)
+    })?;
+    Ok(LocalStaged::Staged)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn stage_local(_: &Path, _: &str) -> Result<LocalStaged, (LocalFailure, String)> {
+    Err((LocalFailure::Failed, "system updates need Gizlet OS".into()))
 }
 
 /// The installed generation of the newest stable release in `store` whose Launcher started

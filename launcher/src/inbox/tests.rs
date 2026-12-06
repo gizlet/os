@@ -1,0 +1,583 @@
+use super::*;
+use crate::apps::tests::{manifest_v, package, temp};
+use crate::services::tests::{library, Units};
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
+
+const LIVE: &str = "io.gizlet.live";
+const HELLO: &str = "io.gizlet.hello";
+const SYNC: &str = "io.gizlet.sync";
+const REPO: &str = "github.com/gizlet/live";
+
+/// A data root whose services run under the test stand-in for systemd, and its inbox.
+struct Card {
+    dir: PathBuf,
+    library: Library,
+    units: Arc<Mutex<Units>>,
+}
+
+impl Card {
+    fn new(name: &str) -> Card {
+        let dir = temp(&format!("inbox-{name}"));
+        let (library, units) = library(&dir);
+        fs::create_dir_all(dir.join("prefix/device/inbox")).unwrap();
+        Card { dir, library, units }
+    }
+
+    fn prefix(&self) -> PathBuf {
+        self.dir.join("prefix")
+    }
+
+    fn inbox(&self) -> PathBuf {
+        dir(&self.prefix())
+    }
+
+    /// A package of `id` at `version` as `kind`, built for `target`, as bytes.
+    fn package(&self, id: &str, version: &str, kind: &str, target: &str, tier: &str) -> Vec<u8> {
+        let work = self.dir.join(format!("pkg-{id}-{version}-{target}-{tier}"));
+        fs::create_dir_all(&work).unwrap();
+        let mut manifest: Value = serde_json::from_str(&manifest_v(id, Some(2), Some(kind))).unwrap();
+        manifest["version"] = version.into();
+        manifest["target"] = target.into();
+        manifest["tier"] = tier.into();
+        fs::read(package(&work, &manifest.to_string(), &[])).unwrap()
+    }
+
+    /// Puts `bytes` in the inbox as `name` and returns the install change for it.
+    fn stage(&self, name: &str, id: &str, version: &str, kind: &str, bytes: &[u8]) -> Value {
+        fs::write(self.inbox().join(name), bytes).unwrap();
+        serde_json::json!({ "op": "install", "file": name, "id": id, "version": version, "kind": kind,
+            "size": bytes.len(), "sha256": crate::store::sha256_hex(bytes) })
+    }
+
+    fn app(&self, id: &str, version: &str) -> Vec<u8> {
+        self.package(id, version, "app", &apps::device_target(), "lite")
+    }
+
+    fn plan(&self, id: &str, changes: Vec<Value>) {
+        let plan = serde_json::json!({ "schema": 1, "id": id, "from": "Gizlet for macOS 0.2.0", "created": "2026-12-07T09:30:12Z", "changes": changes });
+        fs::write(self.inbox().join(PLAN), serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
+    }
+
+    fn apply(&self, system: &dyn SystemUpdates) -> Applied {
+        apply(&self.library, system, &mut |_| {}).unwrap()
+    }
+
+    fn results(&self) -> Results {
+        read_results(&self.inbox()).expect("results.json")
+    }
+
+    /// The inbox's entries, sorted.
+    fn entries(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.inbox()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// The boot profile's folder.
+    fn profile(&self) -> PathBuf {
+        let profiles = crate::profiles::Profiles::new(self.prefix());
+        profiles.dir().join(profiles.next_id().unwrap())
+    }
+
+    /// The stars the inbox asked for in the boot profile, for the Launcher to take in.
+    fn stars(&self) -> Vec<String> {
+        read_stars(&stars_path(&self.profile()))
+    }
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Stands in for the OTA staging: records what it was asked and answers as told.
+struct FakeSystem {
+    asked: RefCell<Vec<(PathBuf, String)>>,
+    answer: Result<Staged, Failure>,
+}
+
+impl FakeSystem {
+    fn answering(answer: Result<Staged, Failure>) -> FakeSystem {
+        FakeSystem { asked: RefCell::new(Vec::new()), answer }
+    }
+}
+
+impl SystemUpdates for FakeSystem {
+    fn stage(&self, dir: &Path, tag: &str) -> Result<Staged, Failure> {
+        assert!(dir.join("manifest.json").is_file(), "the update's folder is still there while it is staged");
+        self.asked.borrow_mut().push((dir.to_path_buf(), tag.into()));
+        self.answer.clone()
+    }
+}
+
+fn staged() -> FakeSystem {
+    FakeSystem::answering(Ok(Staged::Staged))
+}
+
+fn statuses(results: &Results) -> Vec<(String, Status, Option<Code>)> {
+    results.results.iter().map(|o| (format!("{} {}", o.op, o.id.as_deref().or(o.tag.as_deref()).unwrap_or("")), o.status, o.code)).collect()
+}
+
+#[test]
+fn reads_a_plan_as_the_desktops_write_it() {
+    let sha = "a".repeat(64);
+    let text = format!(r#"{{
+        "schema": 1, "id": "20261207T093012Z-7f3a", "from": "Gizlet for macOS 0.2.0", "created": "2026-12-07T09:30:12Z",
+        "changes": [
+            {{ "op": "uninstall", "id": "io.gizlet.hello", "kind": "app" }},
+            {{ "op": "install", "file": "io.gizlet.live-0.9.1-aarch64-unknown-linux-gnu-lite.gzl",
+              "id": "io.gizlet.live", "version": "0.9.1", "kind": "app", "size": 43201856, "sha256": "{sha}",
+              "repo": "github.com/gizlet/live", "repository_id": 901234567, "channel": "stable", "favorite": true }},
+            {{ "op": "install", "file": "local.gzl", "id": "io.gizlet.local", "version": "1.0", "kind": "service", "size": 5, "sha256": "{sha}" }},
+            {{ "op": "system", "tag": "v0.5.1", "dir": "system-v0.5.1" }},
+            {{ "op": "install", "file": "half.gzl", "id": "io.gizlet.half", "version": "1", "kind": "app", "size": 5, "sha256": "{sha}", "repo": "github.com/a/b" }},
+            {{ "op": "install", "file": "../escape.gzl", "id": "io.gizlet.escape", "version": "1", "kind": "app", "size": 5, "sha256": "{sha}" }},
+            {{ "op": "install", "file": "upper.gzl", "id": "io.gizlet.upper", "version": "1", "kind": "app", "size": 5, "sha256": "{}" }},
+            {{ "op": "system", "tag": "v0.5.1", "dir": "../system-v0.5.1" }},
+            {{ "op": "rename", "id": "io.gizlet.hello" }},
+            {{ "op": "uninstall", "id": "io.gizlet.hello" }}
+        ]
+    }}"#, "A".repeat(64));
+    let Pending::Plan(plan) = parse_plan(text.as_bytes()) else { panic!("the plan reads") };
+    assert_eq!((plan.id.as_str(), plan.from.as_str(), plan.created.as_deref()), ("20261207T093012Z-7f3a", "Gizlet for macOS 0.2.0", Some("2026-12-07T09:30:12Z")));
+    assert_eq!(plan.changes[0], Change::Uninstall { id: HELLO.into(), kind: Kind::App });
+    assert_eq!(plan.changes[1], Change::Install(Install {
+        file: "io.gizlet.live-0.9.1-aarch64-unknown-linux-gnu-lite.gzl".into(), id: LIVE.into(), version: "0.9.1".into(), kind: Kind::App,
+        size: 43201856, sha256: sha.clone(), favorite: true,
+        source: Some(Source { repo: REPO.into(), repository_id: 901234567, channel: Channel::Stable }),
+    }));
+    let Change::Install(local) = &plan.changes[2] else { panic!() };
+    assert_eq!((local.kind, local.source.is_none(), local.favorite), (Kind::Service, true, false), "a local file, not starred");
+    assert_eq!(plan.changes[3], Change::System { tag: "v0.5.1".into(), dir: "system-v0.5.1".into() });
+    // Each change this handheld cannot read is rejected on its own; the others still run.
+    for (i, why) in [(4, "come together"), (5, "not a package"), (6, "sha256"), (7, "not a system update"), (8, "cannot"), (9, "no kind")] {
+        match &plan.changes[i] {
+            Change::Invalid { message, .. } => assert!(message.contains(why), "change {i}: {message}"),
+            other => panic!("change {i} reads as {other:?}"),
+        }
+    }
+    assert_eq!(plan.changes[8].op(), "rename");
+    assert_eq!(plan.changes[8].id(), Some(HELLO));
+    assert_eq!(plan.changes.iter().filter_map(Change::entry).collect::<Vec<_>>(),
+               ["io.gizlet.live-0.9.1-aarch64-unknown-linux-gnu-lite.gzl", "local.gzl", "system-v0.5.1"]);
+
+    assert_eq!(parse_plan(br#"{"schema": 2, "id": "x-1", "changes": []}"#), Pending::Newer { id: "x-1".into(), schema: 2 });
+    for bad in [&b"not json"[..], b"[]", br#"{"id": "x", "changes": []}"#, br#"{"schema": 1, "changes": []}"#, br#"{"schema": 1, "id": "x"}"#, br#"{"schema": 1, "id": "../x", "changes": []}"#] {
+        assert!(matches!(parse_plan(bad), Pending::Unreadable(_)), "{}", String::from_utf8_lossy(bad));
+    }
+}
+
+#[test]
+fn applies_uninstalls_installs_and_a_system_update_in_order() {
+    let card = Card::new("order");
+    let hello = card.app(HELLO, "0.1.0");
+    fs::write(card.dir.join("hello.gzl"), &hello).unwrap();
+    card.library.install(&card.dir.join("hello.gzl")).unwrap();
+    fs::create_dir_all(card.library.saves(HELLO)).unwrap();
+    fs::write(card.library.saves(HELLO).join("save"), "kept").unwrap();
+
+    let live_bytes = card.app(LIVE, "0.9.1");
+    let mut live = card.stage("io.gizlet.live-0.9.1-aarch64-unknown-linux-gnu-lite.gzl", LIVE, "0.9.1", "app", &live_bytes);
+    live["repo"] = REPO.into();
+    live["repository_id"] = 901234567.into();
+    live["channel"] = "dev".into();
+    live["favorite"] = true.into();
+    let sync_bytes = card.package(SYNC, "1.0.3", "service", &apps::device_target(), "lite");
+    let mut sync = card.stage("io.gizlet.sync-1.0.3.gzl", SYNC, "1.0.3", "service", &sync_bytes);
+    sync["favorite"] = true.into();
+    fs::create_dir_all(card.inbox().join("system-v0.5.1/runtime")).unwrap();
+    fs::write(card.inbox().join("system-v0.5.1/manifest.json"), "{}").unwrap();
+    card.plan("20261207T093012Z-7f3a", vec![
+        serde_json::json!({ "op": "uninstall", "id": HELLO, "kind": "app" }),
+        live,
+        sync,
+        serde_json::json!({ "op": "system", "tag": "v0.5.1", "dir": "system-v0.5.1" }),
+    ]);
+    let system = staged();
+    let mut seen = Vec::new();
+    let applied = apply(&card.library, &system, &mut |outcome| seen.push(outcome.line())).unwrap();
+    assert_eq!(seen, [
+        "uninstall io.gizlet.hello: done",
+        "install io.gizlet.live 0.9.1: done",
+        "install io.gizlet.sync 1.0.3: done",
+        "system v0.5.1: done",
+    ]);
+    assert_eq!((applied.done, applied.rejected, applied.deferred, applied.finished), (4, 0, 0, true));
+    assert_eq!(system.asked.borrow().as_slice(), [(card.inbox().join("system-v0.5.1"), "v0.5.1".to_string())]);
+
+    // The uninstalled app is gone and its saves stay; the Store package is recorded as the Store's.
+    assert!(card.library.get(HELLO).is_err());
+    assert_eq!(fs::read_to_string(card.library.saves(HELLO).join("save")).unwrap(), "kept");
+    let store = Store::new(&card.library);
+    let origin = store.origin(LIVE).expect("the Store's origin");
+    assert_eq!((origin.repo.as_str(), origin.repository_id, origin.version.as_str(), origin.channel), (REPO, Some(901234567), "0.9.1", Channel::Dev));
+    assert_eq!(origin.sha256, crate::store::sha256_hex(&live_bytes));
+    assert!(store.origin(SYNC).is_none(), "a local file has no origin");
+    // The service runs and starts at boot; both are starred on the boot profile's Home.
+    assert!(card.units.lock().unwrap().active.contains(&crate::services::unit_name(SYNC)));
+    assert!(card.library.enabled().contains(SYNC));
+    assert_eq!(card.stars(), [LIVE, SYNC]);
+    assert!(!crate::settings::settings_path(&card.profile()).exists(), "the Launcher alone writes its settings");
+
+    // Every change is recorded; the plan and its files are gone.
+    let results = card.results();
+    assert_eq!((results.schema, results.plan.as_str(), results.from.as_str()), (1, "20261207T093012Z-7f3a", "Gizlet for macOS 0.2.0"));
+    assert!(results.finished.is_some());
+    assert_eq!(card.entries(), [RESULTS]);
+    let written: Value = serde_json::from_slice(&fs::read(card.inbox().join(RESULTS)).unwrap()).unwrap();
+    assert_eq!(written["results"][1], serde_json::json!({ "op": "install", "id": LIVE, "version": "0.9.1", "status": "done", "at": written["results"][1]["at"] }));
+    assert_eq!(written["results"][3]["tag"], "v0.5.1");
+    assert!(written["results"][3].get("id").is_none());
+    // The handheld says what it is now, and the names stay for Settings.
+    assert!(info_path(&card.prefix()).is_file());
+    let state = state(&card.prefix());
+    assert_eq!(state.pending, Pending::Nothing);
+    assert!(state.this_boot && !state.applying);
+    assert_eq!(state.name(HELLO, "zh-CN"), "你好", "the name of what was uninstalled");
+    assert_eq!(state.name(SYNC, "en"), "Hello");
+    assert_eq!(state.name("io.gizlet.unknown", "en"), "io.gizlet.unknown");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(card.inbox().join(RESULTS)).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(info_path(&card.prefix())).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+}
+
+#[test]
+fn rejects_what_gizlet_install_and_the_store_refuse() {
+    let card = Card::new("reject");
+    // Installed from a file, then from a repository: neither is replaced by another repository's package.
+    fs::write(card.dir.join("file.gzl"), card.app("io.gizlet.file", "1.0.0")).unwrap();
+    card.library.install(&card.dir.join("file.gzl")).unwrap();
+    let store = Store::new(&card.library);
+    let theirs = card.app("io.gizlet.theirs", "1.0.0");
+    fs::write(card.dir.join("theirs.gzl"), &theirs).unwrap();
+    let source = |id| LocalSource { repo: "github.com/them/theirs", repository_id: 7, version: "1.0.0", sha256: id, channel: Channel::Stable };
+    store.install_local(&card.library, &card.dir.join("theirs.gzl"), "io.gizlet.theirs", Kind::App, Some(source(&crate::store::sha256_hex(&theirs)))).unwrap();
+
+    let gnu = apps::device_target();
+    let store_change = |mut change: Value, repo: &str, repository_id: u64| {
+        change["repo"] = repo.into();
+        change["repository_id"] = repository_id.into();
+        change["channel"] = "stable".into();
+        change
+    };
+    let good = card.app("io.gizlet.good", "1.0.0");
+    let mut tampered = card.stage("tampered.gzl", "io.gizlet.good", "1.0.0", "app", &good);
+    tampered["sha256"] = "0".repeat(64).into();
+    let mut short = card.stage("short.gzl", "io.gizlet.good", "1.0.0", "app", &good);
+    short["size"] = (good.len() + 1).into();
+    let other_id = card.stage("other-id.gzl", "io.gizlet.claimed", "1.0.0", "app", &good);
+    let x86 = card.stage("x86.gzl", "io.gizlet.x86", "1.0.0", "app", &card.package("io.gizlet.x86", "1.0.0", "app", "x86_64-unknown-linux-gnu", "lite"));
+    let full = card.stage("full.gzl", "io.gizlet.full", "1.0.0", "app", &card.package("io.gizlet.full", "1.0.0", "app", &gnu, "full"));
+    let over_file = store_change(card.stage("over-file.gzl", "io.gizlet.file", "1.1.0", "app", &card.app("io.gizlet.file", "1.1.0")), "github.com/a/file", 1);
+    let other_repo = store_change(card.stage("other-repo.gzl", "io.gizlet.theirs", "1.1.0", "app", &card.app("io.gizlet.theirs", "1.1.0")), "github.com/me/theirs", 8);
+    let renamed = store_change(card.stage("renamed.gzl", "io.gizlet.theirs", "1.1.0", "app", &card.app("io.gizlet.theirs", "1.1.0")), "github.com/them/theirs", 9);
+    let kind = card.stage("kind.gzl", "io.gizlet.good", "1.0.0", "service", &good);
+    let mut missing = card.stage("missing.gzl", "io.gizlet.good", "1.0.0", "app", &good);
+    missing["file"] = "gone.gzl".into();
+    let damaged = card.stage("damaged.gzl", "io.gizlet.good", "1.0.0", "app", b"not a zip");
+    card.plan("20261207T100000Z-0001", vec![
+        tampered, short, other_id, x86, full, over_file, other_repo, renamed, kind, missing, damaged,
+        serde_json::json!({ "op": "system", "tag": "v0.5.1", "dir": "system-v0.5.1" }),
+        serde_json::json!({ "op": "teleport" }),
+    ]);
+    let applied = card.apply(&staged());
+    assert_eq!((applied.done, applied.rejected, applied.deferred, applied.finished), (0, 13, 0, true));
+    let codes: Vec<Option<Code>> = card.results().results.iter().map(|o| o.code).collect();
+    use Code::*;
+    assert_eq!(codes, [Checksum, Checksum, Id, Target, Tier, Origin, Origin, Origin, Invalid, Missing, Invalid, Missing, Invalid].map(Some));
+    assert!(card.results().results.iter().all(|o| o.status == Status::Rejected && o.message.is_some()));
+    // Nothing changed what was installed, and nothing is left in the inbox.
+    assert_eq!(card.library.get("io.gizlet.file").unwrap().manifest.version, "1.0.0");
+    assert_eq!(store.origin("io.gizlet.theirs").unwrap().repository_id, Some(7));
+    for id in ["io.gizlet.good", "io.gizlet.claimed", "io.gizlet.x86", "io.gizlet.full"] {
+        assert!(card.library.get(id).is_err(), "{id} is not installed");
+    }
+    assert_eq!(card.entries(), [RESULTS]);
+}
+
+#[test]
+fn updates_from_the_same_repository_and_files_replace_store_installs() {
+    let card = Card::new("update");
+    let store = Store::new(&card.library);
+    let first = card.app(LIVE, "0.9.0");
+    fs::write(card.dir.join("first.gzl"), &first).unwrap();
+    let sum = crate::store::sha256_hex(&first);
+    store.install_local(&card.library, &card.dir.join("first.gzl"), LIVE, Kind::App,
+        Some(LocalSource { repo: REPO, repository_id: 5, version: "0.9.0", sha256: &sum, channel: Channel::Stable })).unwrap();
+    let mut update = card.stage("update.gzl", LIVE, "0.9.1", "app", &card.app(LIVE, "0.9.1"));
+    update["repo"] = REPO.into();
+    update["repository_id"] = 5.into();
+    update["channel"] = "stable".into();
+    card.plan("p-1", vec![update]);
+    assert_eq!(card.apply(&staged()).done, 1);
+    assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "0.9.1");
+    assert_eq!(store.origin(LIVE).unwrap().version, "0.9.1");
+    assert!(card.stars().is_empty(), "not starred unless asked");
+    // A .gzl file replaces it, as `gizlet install` does, and the Store no longer updates it.
+    let file = card.stage("file.gzl", LIVE, "1.0.0", "app", &card.app(LIVE, "1.0.0"));
+    card.plan("p-2", vec![file]);
+    assert_eq!(card.apply(&staged()).done, 1);
+    assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "1.0.0");
+    assert!(store.origin(LIVE).is_none());
+    assert_eq!(card.results().plan, "p-2", "only the latest plan's results stay");
+    assert_eq!(card.results().results.len(), 1);
+}
+
+#[test]
+fn a_running_app_waits_for_the_next_boot() {
+    let card = Card::new("running");
+    fs::write(card.dir.join("live.gzl"), card.app(LIVE, "0.9.0")).unwrap();
+    card.library.install(&card.dir.join("live.gzl")).unwrap();
+    fs::write(card.dir.join("hello.gzl"), card.app(HELLO, "0.1.0")).unwrap();
+    card.library.install(&card.dir.join("hello.gzl")).unwrap();
+    let update = card.stage("live-0.9.1.gzl", LIVE, "0.9.1", "app", &card.app(LIVE, "0.9.1"));
+    card.plan("p-running", vec![update, serde_json::json!({ "op": "uninstall", "id": HELLO, "kind": "app" })]);
+    {
+        let _running = card.library.open_for_run(LIVE).unwrap();
+        let applied = card.apply(&staged());
+        assert_eq!((applied.done, applied.deferred, applied.finished), (1, 1, false));
+        let results = card.results();
+        assert_eq!(statuses(&results), [
+            (format!("install {LIVE}"), Status::Deferred, Some(Code::Running)),
+            (format!("uninstall {HELLO}"), Status::Done, None),
+        ]);
+        assert!(results.finished.is_none());
+        // The plan and the deferred package stay for the next boot.
+        assert_eq!(card.entries(), ["live-0.9.1.gzl", PLAN, RESULTS]);
+        assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "0.9.0");
+    }
+    // The next boot makes it, and leaves the finished change alone.
+    let applied = card.apply(&staged());
+    assert_eq!((applied.done, applied.earlier, applied.deferred, applied.finished), (1, 1, 0, true));
+    assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "0.9.1");
+    assert_eq!(statuses(&card.results()).iter().map(|s| s.1).collect::<Vec<_>>(), [Status::Done, Status::Done]);
+    assert_eq!(card.entries(), [RESULTS]);
+}
+
+#[test]
+fn an_open_service_settings_program_defers_its_update_and_uninstall() {
+    let card = Card::new("settings-open");
+    let service = card.package(SYNC, "1.0.0", "service", &apps::device_target(), "lite");
+    fs::write(card.dir.join("sync.gzl"), &service).unwrap();
+    card.library.install(&card.dir.join("sync.gzl")).unwrap();
+    card.plan("p-svc", vec![serde_json::json!({ "op": "uninstall", "id": SYNC, "kind": "service" })]);
+    let open = card.library.open_settings(SYNC).unwrap();
+    assert_eq!(card.apply(&staged()).deferred, 1);
+    assert!(card.library.is_service(SYNC));
+    drop(open);
+    assert_eq!(card.apply(&staged()).done, 1);
+    assert!(!card.library.is_service(SYNC));
+    assert!(!card.units.lock().unwrap().text.contains_key(&crate::services::unit_name(SYNC)), "its unit is gone");
+}
+
+#[test]
+fn an_apply_cut_short_goes_on_where_it_stopped() {
+    let card = Card::new("resume");
+    let a = card.stage("a.gzl", "io.gizlet.a", "1.0.0", "app", &card.app("io.gizlet.a", "1.0.0"));
+    let b = card.stage("b.gzl", "io.gizlet.b", "1.0.0", "app", &card.app("io.gizlet.b", "1.0.0"));
+    card.plan("p-resume", vec![a, b]);
+    // Power was lost after the first change was recorded, before its file was deleted.
+    fs::write(card.dir.join("a.gzl"), card.app("io.gizlet.a", "1.0.0")).unwrap();
+    card.library.install(&card.dir.join("a.gzl")).unwrap();
+    let earlier = Results {
+        schema: 1, plan: "p-resume".into(), from: "Gizlet for macOS 0.2.0".into(), started: "2026-12-07T09:41:02Z".into(), finished: None,
+        results: vec![Outcome { op: "install".into(), id: Some("io.gizlet.a".into()), version: Some("1.0.0".into()), tag: None, status: Status::Done, code: None, message: None, at: "2026-12-07T09:41:10Z".into() }],
+    };
+    write_results(&card.inbox(), &earlier).unwrap();
+    let mut seen = Vec::new();
+    let applied = apply(&card.library, &staged(), &mut |outcome| seen.push(outcome.line())).unwrap();
+    assert_eq!(seen, ["install io.gizlet.b 1.0.0: done"]);
+    assert_eq!((applied.earlier, applied.done, applied.finished), (1, 1, true));
+    let results = card.results();
+    assert_eq!(results.started, "2026-12-07T09:41:02Z", "the same apply, started at the earlier boot");
+    assert_eq!(results.results[0], earlier.results[0]);
+    assert_eq!(card.entries(), [RESULTS]);
+
+    // Results of another plan, or ones that do not match this plan's changes, are started afresh.
+    let c = card.stage("c.gzl", "io.gizlet.c", "1.0.0", "app", &card.app("io.gizlet.c", "1.0.0"));
+    card.plan("p-next", vec![c]);
+    let mut mismatched = earlier.clone();
+    mismatched.plan = "p-next".into();
+    write_results(&card.inbox(), &mismatched).unwrap();
+    let applied = card.apply(&staged());
+    assert_eq!((applied.earlier, applied.done), (0, 1));
+    assert_eq!(card.results().results.len(), 1);
+    assert_eq!(card.results().results[0].id.as_deref(), Some("io.gizlet.c"));
+}
+
+#[test]
+fn an_uninstall_cut_short_or_already_done_finishes() {
+    let card = Card::new("uninstall");
+    fs::write(card.dir.join("svc.gzl"), card.package(SYNC, "1.0.0", "service", &apps::device_target(), "lite")).unwrap();
+    card.library.install(&card.dir.join("svc.gzl")).unwrap();
+    card.plan("p-un", vec![
+        serde_json::json!({ "op": "uninstall", "id": HELLO, "kind": "app" }),
+        serde_json::json!({ "op": "uninstall", "id": SYNC, "kind": "app" }),
+    ]);
+    card.apply(&staged());
+    let results = card.results();
+    assert_eq!(statuses(&results), [
+        (format!("uninstall {HELLO}"), Status::Done, None),
+        (format!("uninstall {SYNC}"), Status::Rejected, Some(Code::Invalid)),
+    ]);
+    assert!(results.results[0].message.as_deref().unwrap().contains("not installed"));
+    assert!(card.library.is_service(SYNC), "a service is not removed as an app");
+}
+
+#[test]
+fn leftovers_are_deleted_and_named_entries_kept() {
+    let card = Card::new("clean");
+    let inbox = card.inbox();
+    // A desktop write cut short: no plan, only parts and strays.
+    for name in [".io.gizlet.live-0.9.1.gzl.part", "stray.gzl", "plan.json.new"] {
+        fs::write(inbox.join(name), "x").unwrap();
+    }
+    fs::create_dir_all(inbox.join("system-v9.9.9/runtime")).unwrap();
+    fs::write(inbox.join("system-v9.9.9/runtime/gizlet-runtime-1.sqfs"), "x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(card.prefix().join("device"), inbox.join("link")).unwrap();
+    fs::write(inbox.join(RESULTS), "{}").unwrap();
+    assert_eq!(card.apply(&staged()), Applied::default());
+    assert_eq!(card.entries(), [RESULTS], "results stay");
+    assert!(card.prefix().join("device/inbox").is_dir(), "a link is removed, never followed");
+
+    // With a plan: what it names stays until its turn, everything else goes first.
+    let keep = card.stage("keep.gzl", "io.gizlet.keep", "1.0.0", "app", &card.app("io.gizlet.keep", "1.0.0"));
+    fs::write(inbox.join("stray.gzl"), "x").unwrap();
+    fs::create_dir_all(inbox.join("system-v0.5.1")).unwrap();
+    fs::write(inbox.join("system-v0.5.1/manifest.json"), "{}").unwrap();
+    card.plan("p-clean", vec![keep.clone(), serde_json::json!({ "op": "system", "tag": "v0.5.1", "dir": "system-v0.5.1" })]);
+    let system = FakeSystem::answering(Err(Failure::deferred(Code::Failed, "Restart to finish the pending update")));
+    let applied = card.apply(&system);
+    assert_eq!((applied.done, applied.deferred), (1, 1));
+    assert_eq!(card.entries(), [PLAN, RESULTS, "system-v0.5.1"], "the deferred update's folder stays, the rest goes");
+}
+
+#[test]
+fn system_updates_are_rejected_or_wait_as_the_staging_says() {
+    let card = Card::new("system");
+    let inbox = card.inbox();
+    let plan = |card: &Card, id: &str| {
+        fs::create_dir_all(inbox.join("system-v0.5.1")).unwrap();
+        fs::write(inbox.join("system-v0.5.1/manifest.json"), "{}").unwrap();
+        card.plan(id, vec![serde_json::json!({ "op": "system", "tag": "v0.5.1", "dir": "system-v0.5.1" })]);
+    };
+    plan(&card, "p-sig");
+    card.apply(&FakeSystem::answering(Err(Failure::rejected(Code::Signature, "the update's signature does not verify"))));
+    assert_eq!(statuses(&card.results()), [("system v0.5.1".to_string(), Status::Rejected, Some(Code::Signature))]);
+    assert_eq!(card.entries(), [RESULTS]);
+    plan(&card, "p-current");
+    card.apply(&FakeSystem::answering(Ok(Staged::Current("v0.5.2 already runs".into()))));
+    let results = card.results();
+    assert_eq!((results.results[0].status, results.results[0].message.as_deref()), (Status::Done, Some("v0.5.2 already runs")));
+    // Its folder missing: rejected.
+    card.plan("p-missing", vec![serde_json::json!({ "op": "system", "tag": "v0.5.1", "dir": "system-v0.5.1" })]);
+    card.apply(&staged());
+    assert_eq!(card.results().results[0].code, Some(Code::Missing));
+}
+
+#[test]
+fn a_plan_for_a_newer_system_or_an_unreadable_one() {
+    let card = Card::new("newer");
+    let inbox = card.inbox();
+    fs::write(inbox.join(PLAN), br#"{"schema": 2, "id": "p-2", "changes": [{"op": "install", "file": "x.gzl"}]}"#).unwrap();
+    fs::write(inbox.join("x.gzl"), "x").unwrap();
+    let applied = card.apply(&staged());
+    assert_eq!(applied.newer, Some(2));
+    assert_eq!(card.entries(), [PLAN, "x.gzl"], "left for a newer Gizlet OS");
+    assert!(matches!(state(&card.prefix()).pending, Pending::Newer { schema: 2, .. }));
+    fs::write(inbox.join(PLAN), b"{\"schema\": 1, \"id\": \"p-1\", \"changes\": [").unwrap();
+    card.apply(&staged());
+    assert!(card.entries().is_empty(), "an unreadable plan goes with its files");
+}
+
+#[test]
+fn progress_counts_the_finished_changes_while_applying() {
+    let card = Card::new("progress");
+    let a = card.stage("a.gzl", "io.gizlet.a", "1.0.0", "app", &card.app("io.gizlet.a", "1.0.0"));
+    card.plan("p-progress", vec![a, serde_json::json!({ "op": "uninstall", "id": HELLO, "kind": "app" })]);
+    let _apply = lock(&card.prefix()).unwrap();
+    let mut state = state(&card.prefix());
+    assert!(state.applying, "the lock says an apply runs");
+    assert_eq!(state.progress(), Some((0, 2)));
+    state.results = Some(Results { schema: 1, plan: "p-progress".into(), from: String::new(), started: String::new(), finished: None,
+        results: vec![Outcome { op: "install".into(), id: Some("io.gizlet.a".into()), version: None, tag: None, status: Status::Done, code: None, message: None, at: String::new() }] });
+    assert_eq!(state.progress(), Some((1, 2)));
+    state.applying = false;
+    assert_eq!(state.progress(), None);
+}
+
+#[test]
+fn info_json_says_what_the_handheld_is() {
+    let card = Card::new("info");
+    write_info(&card.prefix()).unwrap();
+    let info: Value = serde_json::from_slice(&fs::read(info_path(&card.prefix())).unwrap()).unwrap();
+    let keys: Vec<&str> = info.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys.len(), 10);
+    for key in ["schema", "updated", "model", "targets", "tier", "base", "launcher", "runtime", "system_channel", "inbox"] {
+        assert!(info.get(key).is_some(), "{key}");
+    }
+    assert_eq!((info["schema"].as_u64(), info["inbox"].as_u64(), info["system_channel"].as_str()), (Some(1), Some(SCHEMA), Some("stable")));
+    assert_eq!(info["targets"][0], apps::device_target());
+    assert_eq!(info["tier"], "lite");
+    assert!(info["updated"].as_str().unwrap().ends_with('Z'));
+    // Installing and uninstalling write it again.
+    fs::remove_file(info_path(&card.prefix())).unwrap();
+    fs::write(card.dir.join("a.gzl"), card.app("io.gizlet.a", "1.0.0")).unwrap();
+    Store::new(&card.library).install_file(&card.library, &card.dir.join("a.gzl")).unwrap();
+    assert!(info_path(&card.prefix()).is_file());
+    fs::remove_file(info_path(&card.prefix())).unwrap();
+    Store::new(&card.library).uninstall(&card.library, "io.gizlet.a").unwrap();
+    assert!(info_path(&card.prefix()).is_file());
+}
+
+#[test]
+fn times_are_utc_rfc3339() {
+    assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+    assert_eq!(rfc3339(1_796_636_462), "2026-12-07T09:41:02Z");
+    assert_eq!(rfc3339(951_868_799), "2000-02-29T23:59:59Z");
+}
+
+#[test]
+fn outcomes_read_as_lines() {
+    let outcome = Outcome { op: "system".into(), id: None, version: None, tag: Some("v0.5.1".into()), status: Status::Rejected,
+        code: Some(Code::Signature), message: Some("bundle signature does not verify".into()), at: String::new() };
+    assert_eq!(outcome.line(), "system v0.5.1: rejected (signature): bundle signature does not verify");
+    let written = serde_json::to_value(&outcome).unwrap();
+    assert_eq!(written["code"], "signature");
+    assert_eq!(written["status"], "rejected");
+}
+
+#[test]
+fn the_launcher_takes_the_stars_without_losing_one_added_meanwhile() {
+    let card = Card::new("stars");
+    let prefix = card.prefix();
+    star(&prefix, LIVE).unwrap();
+    star(&prefix, SYNC).unwrap();
+    star(&prefix, LIVE).unwrap();
+    assert_eq!(card.stars(), [LIVE, SYNC], "each once, in order");
+    let taken = take_stars(&card.profile());
+    assert_eq!(taken.ids, [LIVE, SYNC]);
+    assert!(!stars_path(&card.profile()).exists(), "taken under a name of its own");
+    // The inbox stars another while the Launcher saves: it waits in a new file.
+    star(&prefix, HELLO).unwrap();
+    taken.finish();
+    assert_eq!(card.stars(), [HELLO]);
+    // A Launcher that stopped before saving leaves its taken file, and the next one takes it again.
+    let unfinished = take_stars(&card.profile());
+    assert_eq!(unfinished.ids, [HELLO]);
+    drop(unfinished);
+    star(&prefix, "io.gizlet.next").unwrap();
+    let again = take_stars(&card.profile());
+    assert_eq!(again.ids, [HELLO, "io.gizlet.next"]);
+    again.finish();
+    assert!(take_stars(&card.profile()).ids.is_empty());
+    let leftovers: Vec<String> = fs::read_dir(card.profile().join("launcher")).unwrap().flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with(STARS)).collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}

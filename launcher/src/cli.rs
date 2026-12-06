@@ -78,6 +78,12 @@ usage: gizlet <command>
                          all its data
 PROFILE is a profile's ID or name.
 
+  inbox apply            make the changes a computer left on the card in
+                         <prefix>/device/inbox (gizlet-inbox.service does at
+                         every boot) and write <prefix>/device/info.json
+  inbox status           show the changes waiting there and how the latest
+                         ones went
+
 Apps install in <prefix>/device/packages/apps/<ID> and services in
 <prefix>/device/packages/services/<ID>, for every profile. Each profile keeps
 an app's files in <profile>/apps/<ID> and a service's state in
@@ -152,6 +158,7 @@ pub fn main(args: &[String]) -> i32 {
         ("ai", rest) => ai(&library, rest),
         ("store", rest) => store_command(&library, rest),
         ("profile" | "profiles", rest) => profile(&library, rest),
+        ("inbox", rest) => inbox(&library, rest),
         ("print", rest) => crate::print::cli::main(rest),
         ("install" | "uninstall" | "remove" | "list" | "run" | "start" | "target", _) => {
             Err(format!("wrong arguments for {command}\n{USAGE}"))
@@ -284,6 +291,62 @@ fn profile(library: &Library, args: &[String]) -> Result<(), String> {
             Err(format!("this deletes {} ({}) with its settings, saves, service state and home folder; run `gizlet profile delete {} --yes`", p.label(), p.id, p.id))
         }
         _ => Err(format!("wrong arguments for profile\n{USAGE}")),
+    }
+}
+
+/// `gizlet inbox ...`: the changes a desktop Launcher left on the card.
+fn inbox(library: &Library, args: &[String]) -> Result<(), String> {
+    use crate::inbox::{self, Pending, Status};
+    let prefix = library.prefix();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        // Run by gizlet-inbox.service at every boot, beside the Launcher.
+        ["apply"] => {
+            let applied = inbox::apply(library, &inbox::OtaUpdates, &mut |outcome| println!("{}", outcome.line()));
+            // What the handheld is, after the changes, whether they could be made or not.
+            let described = inbox::write_info(prefix).map_err(|e| format!("cannot write {}: {e}", inbox::info_path(prefix).display()));
+            let applied = applied?;
+            match (&applied.plan, applied.newer) {
+                (_, Some(schema)) => println!("the changes waiting need a newer Gizlet OS (plan schema {schema})"),
+                (None, None) => println!("no changes waiting"),
+                (Some(plan), None) => {
+                    let earlier = if applied.earlier > 0 { format!(", {} at an earlier boot", applied.earlier) } else { String::new() };
+                    let left = if applied.finished { String::new() } else { format!("; {} wait for the next boot", applied.deferred) };
+                    println!("plan {plan}: {} done, {} rejected{earlier}{left}", applied.done, applied.rejected);
+                }
+            }
+            described
+        }
+        ["status"] => {
+            let state = inbox::state(prefix);
+            match &state.pending {
+                Pending::Nothing => println!("no changes waiting"),
+                Pending::Plan(plan) => {
+                    let from = if plan.from.is_empty() { String::new() } else { format!(" from {}", plan.from) };
+                    let created = plan.created.as_deref().map(|at| format!(", written {at}")).unwrap_or_default();
+                    println!("plan {}{from}{created}: {} changes", plan.id, plan.changes.len());
+                }
+                Pending::Newer { id, schema } => println!("plan {id} needs a newer Gizlet OS (schema {schema})"),
+                Pending::Unreadable(problem) => println!("unreadable plan: {problem}"),
+            }
+            if state.applying {
+                match state.progress() {
+                    Some((done, total)) => println!("applying now: {done} of {total} finished"),
+                    None => println!("applying now"),
+                }
+            }
+            if let Some(results) = &state.results {
+                let finished = results.finished.as_deref().map_or_else(|| "not finished".to_string(), |at| format!("finished {at}"));
+                let from = if results.from.is_empty() { String::new() } else { format!(" from {}", results.from) };
+                println!("latest results: plan {}{from}, started {}, {finished}: {} done, {} rejected, {} deferred",
+                         results.plan, results.started, results.count(Status::Done), results.count(Status::Rejected), results.count(Status::Deferred));
+                for outcome in &results.results {
+                    println!("  {}", outcome.line());
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!("wrong arguments for inbox\n{USAGE}")),
     }
 }
 

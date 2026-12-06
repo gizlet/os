@@ -26,6 +26,7 @@ platform(
 )
 
 exports_files([
+    "boot/features",
     "boot/trust.sha256",
     "boot/update-models",
     "config/80-gizlet-volume-keys.rules",

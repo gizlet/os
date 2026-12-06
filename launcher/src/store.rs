@@ -636,6 +636,17 @@ struct Source<'a> {
     channel: Channel,
 }
 
+/// The Store package a file on the device is, for [`Store::install_local`]: a desktop
+/// Launcher downloaded it from the Store and left it in the card's inbox.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalSource<'a> {
+    pub repo: &'a str,
+    pub repository_id: u64,
+    pub version: &'a str,
+    pub sha256: &'a str,
+    pub channel: Channel,
+}
+
 /// Progress of an install: downloading (bytes so far, of total), then installing.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Progress {
@@ -908,19 +919,7 @@ impl Store {
         if source.replaces.is_some() && self.channel(id) != source.channel {
             return Err(Error::Other(format!("{id} now follows the {} channel; check for updates again", self.channel(id))));
         }
-        if let Some(installed) = current {
-            if installed.manifest.kind() != source.kind {
-                return Err(Error::Other(format!("{id} is installed as {}; uninstall it first", apps::kind_word(installed.manifest.kind()))));
-            }
-            match self.origin(id) {
-                Some(origin) if origin.repo != repo => return Err(Error::OtherSource { id: id.into(), from: Some(origin.repo) }),
-                Some(origin) if origin.repository_id.is_some() && origin.repository_id != source.repository_id => {
-                    return Err(Error::RepositoryChanged { id: id.into(), repo: repo.into() });
-                }
-                None => return Err(Error::OtherSource { id: id.into(), from: None }),
-                Some(_) => {}
-            }
-        }
+        self.check_replace(current.as_ref(), id, source.kind, repo, source.repository_id)?;
         let (Some(url), Some(sha256), Some(size)) = (&package.url, &package.sha256, package.size) else {
             return Err(Error::Other("the package is still being checked; try again in a minute".into()));
         };
@@ -950,6 +949,58 @@ impl Store {
         let installed = self.install_recorded(library, id, Some(origin), || library.install_as(&file, id, source.kind).map_err(Error::Other));
         let _ = fs::remove_file(&file);
         installed
+    }
+
+    /// Whether `installed`, the installed `id`, may be replaced by `kind` from `repo`: only by the
+    /// repository it came from, the same path and GitHub's id for it when known then, which a new
+    /// repository at a renamed one's path lacks. The caller holds the Store's lock.
+    fn check_replace(&self, installed: Option<&App>, id: &str, kind: Kind, repo: &str, repository_id: Option<u64>) -> Result<(), Error> {
+        let Some(installed) = installed else { return Ok(()) };
+        if installed.manifest.kind() != kind {
+            return Err(Error::Other(format!("{id} is installed as {}; uninstall it first", apps::kind_word(installed.manifest.kind()))));
+        }
+        match self.origin(id) {
+            Some(origin) if origin.repo != repo => Err(Error::OtherSource { id: id.into(), from: Some(origin.repo) }),
+            Some(origin) if origin.repository_id.is_some() && origin.repository_id != repository_id => {
+                Err(Error::RepositoryChanged { id: id.into(), repo: repo.into() })
+            }
+            None => Err(Error::OtherSource { id: id.into(), from: None }),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Installs `file`, a package already on the device that must hold `id` as `kind`. With
+    /// `source` it is that repository's Store package: it replaces only what the same repository
+    /// installed, under the same rules as a Store install, and its origin is recorded, so the
+    /// Store updates it later. Without, it installs as a file, as [`Store::install_file`] does.
+    pub fn install_local(&self, library: &Library, file: &Path, id: &str, kind: Kind, source: Option<LocalSource<'_>>) -> Result<App, Error> {
+        if !apps::is_valid_id(id) {
+            return Err(Error::Other(format!("{id:?} is not an app ID")));
+        }
+        let _lock = self.lock(library)?;
+        let origin = match source {
+            None => None,
+            Some(source) => {
+                repo_path(source.repo)?;
+                if !is_sha256(source.sha256) {
+                    return Err(Error::Other("the package's SHA-256 is invalid".into()));
+                }
+                self.check_replace(library.get(id).ok().as_ref(), id, kind, source.repo, Some(source.repository_id))?;
+                // What the Store and a newer launcher recorded about it stays, as long as the repository does.
+                let previous = self.origin(id).filter(|o| o.repo == source.repo);
+                Some(Origin {
+                    repo: source.repo.into(),
+                    category: previous.as_ref().and_then(|o| o.category.clone()),
+                    repository_id: Some(source.repository_id),
+                    version: source.version.into(),
+                    tag: format!("v{}", source.version),
+                    sha256: source.sha256.into(),
+                    channel: source.channel,
+                    other: previous.map(|o| o.other).unwrap_or_default(),
+                })
+            }
+        };
+        self.install_recorded(library, id, origin, || library.install_as(file, id, kind).map_err(Error::Other))
     }
 
     /// Downloads a package into `store/downloads`, resuming a partial file
@@ -1097,6 +1148,7 @@ impl Store {
             let _ = fs::remove_file(self.pending_path());
         }
         let app = installed?;
+        crate::inbox::describe_device(&self.prefix);
         recorded.transpose().map_err(other)?;
         Ok(app)
     }
@@ -1114,6 +1166,7 @@ impl Store {
     pub fn uninstall(&self, library: &Library, id: &str) -> Result<Kind, Error> {
         let _lock = self.lock(library)?;
         let kind = library.remove(id).map_err(Error::Other)?;
+        crate::inbox::describe_device(&self.prefix);
         self.set_origin(id, None).map_err(other)?;
         Ok(kind)
     }
@@ -1297,10 +1350,15 @@ fn kind_of(kind: &str) -> Result<Kind, Error> {
 }
 
 fn repo_path(repo: &str) -> Result<&str, Error> {
-    let ok = repo.starts_with("github.com/")
+    if is_repo(repo) { Ok(repo) } else { Err(Error::Other(format!("{repo:?} is not a repository"))) }
+}
+
+/// Whether `repo` is a GitHub repository as the Store names one: `github.com/<owner>/<repo>`.
+pub fn is_repo(repo: &str) -> bool {
+    repo.starts_with("github.com/")
         && repo.split('/').count() == 3
-        && repo.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
-    if ok { Ok(repo) } else { Err(Error::Other(format!("{repo:?} is not a repository"))) }
+        && repo.split('/').all(|part| !part.is_empty())
+        && repo.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
 }
 
 fn is_sha256(s: &str) -> bool {
