@@ -138,6 +138,10 @@ Without a serial cable, `uboot.log` and `gizlet.log` on the FAT boot partition s
 
 The board guide covers the storage contract, local recovery and application setup. Keep the original TF1 and back up an existing data partition before writing a full image. A whole-card write replaces all three partitions. Qualification of DDR, TF1, display, UART and physical controls requires a matching handheld. [R36 family guide](boards/gameconsole/r36/README.md) · [Sources and licensing](third_party/README.md)
 
+## License
+
+Gizlet licenses its original code in this repository, including the launcher, build tools and scripts, under the [Apache License 2.0](LICENSE), unless a file states otherwise. Third-party components in the system image, including Linux, U-Boot and glibc, and patches derived from them retain their respective upstream licenses. See [Sources and licensing](third_party/README.md) for component details.
+
 ## CI and code review
 
 Pull requests to `main` must pass two checks. Whenever a pull request from a branch in this repository is opened, pushed to, reopened or marked ready, `.github/workflows/triage.yml` has gizlet-bot comment `/ci` and `/codex-review` for its head, and `build.yml` and `codex-review.yml` start from that comment; drafts wait until they are ready. To run one again, a user with write access comments `/ci`, `/codex-review`, or both on their own lines (👀 on the comment). Fork pull requests are refused and never built.
