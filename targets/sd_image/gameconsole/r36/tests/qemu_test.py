@@ -1323,11 +1323,23 @@ def check_runtime_reload(console):
     console.enter("gizlet run dev.gizlet.test-runtime GIZLET_FONT_DIR")
     console.expect(b"\r\n/data/device/runtime/1/share/fonts\r\n")
     console.expect(PROMPT)
+    console.enter("gizlet run dev.gizlet.test-runtime XDG_CACHE_HOME")
+    console.expect(b"\r\n/data/device/cache\r\n")
+    console.expect(PROMPT)
+    console.enter("gizlet run dev.gizlet.test-runtime MESA_SHADER_CACHE_DIR")
+    console.expect(b"\r\n/data/device/cache/mesa\r\n")
+    console.expect(PROMPT)
+    console.enter("test -d /data/device/cache/mesa && test -d /data/device/cache/gstreamer-1.0 "
+                  "&& test \"$(gizlet run dev.gizlet.test-runtime GST_REGISTRY_1_0)\" "
+                  "= /data/device/cache/gstreamer-1.0/registry-1.bin && echo cache-ok")
+    console.expect(b"\r\ncache-ok\r\n")
+    console.expect(PROMPT)
     console.command("runtime=/data/device/runtime")
     console.enter('gizlet system reload-runtime "$runtime/1.sqfs"')
     console.expect(b"\r\nRuntime 1 activated.")
     console.expect(PROMPT)
     console.command('first=$(readlink -e "$runtime/1-current")')
+    console.command('first_gst=$(gizlet run dev.gizlet.test-runtime GST_REGISTRY_1_0)')
     console.enter('test "$(gizlet run dev.gizlet.test-runtime ALSA_CONFIG_DIR)" = "$first/share/alsa" && echo first-runtime')
     console.expect(b"\r\nfirst-runtime\r\n")
     console.expect(PROMPT)
@@ -1347,6 +1359,7 @@ def check_runtime_reload(console):
                   '&& test "$(cat /tmp/pinned-runtime)" = "$first/share/fonts" '
                   '&& test "$(gizlet run dev.gizlet.test-runtime ALSA_CONFIG_DIR)" = "$second/share/alsa" '
                   '&& test "$(gizlet run dev.gizlet.test-runtime GIZLET_FONT_DIR)" = "$second/share/fonts" '
+                  '&& test "$first_gst" != "$(gizlet run dev.gizlet.test-runtime GST_REGISTRY_1_0)" '
                   '&& echo runtime-pinned')
     console.expect(b"\r\nruntime-pinned\r\n")
     console.expect(PROMPT)
