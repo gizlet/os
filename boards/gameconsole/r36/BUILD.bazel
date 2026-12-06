@@ -122,14 +122,11 @@ rockchip_linux_kernel(
     archive = "@linux//:linux-7.1.2.tar.xz",
     build_user = "gizlet",
     # Built in: ROCKNIX's panel driver that reads its init sequence from the
-    # device tree, the joypad driver of the upstream R36S tree, and the
-    # firmware of the on-board RTL8188EU WiFi (and the RTL8188FU of other units).
+    # device tree and the joypad driver of the upstream R36S tree.
     builtin_sources = variant_paths("builtin_sources") | {
         ":panel_driver": "drivers/gpu/drm/panel/panel-generic-dsi.c",
         "@rocknix_joypad//:rocknix-singleadc-joypad.c": "drivers/input/joystick/rocknix-singleadc-joypad.c",
         "@rocknix_joypad//:rocknix-joypad.h": "drivers/input/joystick/rocknix-joypad.h",
-        "@linux_firmware//:rtl8188eufw.bin": "firmware/rtlwifi/rtl8188eufw.bin",
-        "@linux_firmware//:rtl8188fufw.bin": "firmware/rtlwifi/rtl8188fufw.bin",
     },
     config = "kernel/kernel.config",
     module_archive = "@aic8800dc//:aic8800dc.tar.gz",

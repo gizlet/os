@@ -266,6 +266,61 @@ def main():
     firmware = root / "usr/lib/firmware/aic8800"
     assert (firmware / "fmacfw_patch_8800dc_u02.bin").resolve() == (firmware / "aic8800DC/fmacfw_patch_8800dc_u02.bin")
     assert (firmware / "fmacfw_patch_8800dc_u02.bin").stat().st_size > 0
+    # In-tree Wi-Fi (including all RTL8723 variants), USB Ethernet and Bluetooth modules resolve cleanly.
+    expected_modules = (
+        ("usb:v0BDAp0179d0000dc00dsc00dp00icFFiscFFipFFin00", "rtl8xxxu.ko"),
+        ("usb:v0BDApB720d0000dc00dsc00dp00icFFiscFFipFFin00", "rtl8xxxu.ko"),
+        ("usb:v0BDApD723d0000dc00dsc00dp00icFFiscFFipFFin00", "rtw88_8723du.ko"),
+        ("sdio:c07v024CdD723", "rtw88_8723ds.ko"),
+        ("sdio:c07v024CdB703", "rtw88_8723cs.ko"),
+        ("sdio:c07v024CdB723", "r8723bs.ko"),
+        ("usb:v0BDApC811d0000dc00dsc00dp00icFFiscFFipFFin00", "rtw88_8821cu.ko"),
+        ("usb:v0BDApB851d0000dc00dsc00dp00icFFiscFFipFFin00", "rtw89_8851bu.ko"),
+        ("usb:v148Fp7601d0000dc00dsc00dp00ic00isc00ip00in00", "mt7601u.ko"),
+        ("usb:v0E8Dp7612d0000dc00dsc00dp00ic00isc00ip00in00", "mt76x2u.ko"),
+        ("usb:v0E8Dp7961d0000dc00dsc00dp00icFFiscFFipFFin00", "mt7921u.ko"),
+        ("usb:v148Fp5370d0000dc00dsc00dp00ic00isc00ip00in00", "rt2800usb.ko"),
+        ("usb:v0CF3p9271d0000dc00dsc00dp00ic00isc00ip00in00", "ath9k_htc.ko"),
+        ("usb:v0BDAp8153d0000dc00dsc00dp00ic00isc00ip00in00", "r8152.ko"),
+        ("usb:v303Ap40E0d0000dcE0dsc01dp01icE0isc01ip01in00", "btusb.ko"),
+    )
+    for modalias, module_name in expected_modules:
+        deps = output("modprobe", "-d", root, "-S", release, "--show-depends", modalias)
+        assert f"/{module_name}" in deps, f"{modalias} did not resolve to {module_name}: {deps}"
+    # Every declared firmware file of in-tree wireless and r8152 modules is installed and non-empty
+    # (ignoring PCIe-only mt7610e.bin shared with mt76x0u and non-existent legacy rtl8723bu_bt.bin).
+    fw_root = (root / "usr/lib/firmware").resolve()
+    ignored_firmware = {"mediatek/mt7610e.bin", "rtlwifi/rtl8723bu_bt.bin"}
+    checked_modules = list((root / "usr/lib/modules" / release / "kernel/drivers/net/wireless").rglob("*.ko"))
+    checked_modules.append(root / "usr/lib/modules" / release / "kernel/drivers/net/usb/r8152.ko")
+    assert checked_modules, "no in-tree wireless modules installed"
+    for module in checked_modules:
+        declared = output("modinfo", "-F", "firmware", module).splitlines()
+        for fw_rel in declared:
+            if not fw_rel or fw_rel in ignored_firmware:
+                continue
+            fw_path = fw_root / fw_rel
+            resolved_fw = fw_path.resolve()
+            assert resolved_fw.is_relative_to(fw_root), f"{module.name} firmware escapes /usr/lib/firmware: {fw_rel}"
+            assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"{module.name} missing firmware {fw_rel}"
+    # Staging r8723bs has no MODULE_FIRMWARE macro, and Bluetooth firmware is selected dynamically.
+    for fw_rel in (
+        "rtlwifi/rtl8723bs_nic.bin",
+        "rtl_bt/rtl8723b_fw.bin",
+        "rtl_bt/rtl8723b_config.bin",
+        "rtl_bt/rtl8723d_fw.bin",
+        "rtl_bt/rtl8723d_config.bin",
+        "rtl_bt/rtl8761bu_fw.bin",
+        "rtl_bt/rtl8761bu_config.bin",
+        "rtl_bt/rtl8821c_fw.bin",
+        "rtl_bt/rtl8821c_config.bin",
+        "rtl_bt/rtl8852bu_fw.bin",
+        "rtl_bt/rtl8852bu_config.bin",
+        "mediatek/BT_RAM_CODE_MT7961_1_2_hdr.bin",
+    ):
+        resolved_fw = (fw_root / fw_rel).resolve()
+        assert resolved_fw.is_relative_to(fw_root), f"firmware escapes /usr/lib/firmware: {fw_rel}"
+        assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"missing firmware {fw_rel}"
     for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2"):
         assert os.access(root / installed, os.X_OK), installed
     for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint"):
