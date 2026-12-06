@@ -16,7 +16,7 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 | `lib/dri/`, `lib/gbm/` | Mesa's drivers and its GBM backend |
 | `share/glvnd/egl_vendor.d/` | The EGL vendor file naming Mesa |
 | `share/doc/PACKAGE/copyright` | Each package's copyright and license |
-| `bin/gizlet-run` | Runs a program with the runtime's loader, libraries and drivers |
+| `bin/gizlet-run` | Runs a program with the runtime's loader, libraries, drivers and writable cache directories (`XDG_CACHE_HOME`, `MESA_SHADER_CACHE_DIR`, per-runtime `GST_REGISTRY_1_0`) |
 | `bin/gizlet-gl-info` | Prints the OpenGL ES renderer and checks an off-screen render |
 | `release-tag` | The Git release tag, present in published Runtime images |
 
