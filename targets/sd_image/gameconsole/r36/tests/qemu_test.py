@@ -1806,13 +1806,16 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         # The plan, its files and the leftovers are gone; the results stay, private.
         expect_lines(console, "LC_ALL=C ls -1A /data/device/inbox; stat -c %a /data/device/inbox/results.json", b"results.json", b"600")
         # Every profile keeps the uninstalled app's saves; the Store app runs, is recorded as the
-        # Store's and starred on Home; the service runs and starts at boot.
+        # Store's and waits in the boot profile's inbox-stars for the Launcher to star it on Home,
+        # whose settings the inbox never writes; the service runs and starts at boot.
         expect_lines(console, f"gizlet list | grep -c {INBOX_GONE}; cat /run/gizlet/profile/apps/{INBOX_GONE}/save; gizlet run {INBOX_APP}; "
                               "bun -e 'const o = (await Bun.file(\"/data/device/store/origins.json\").json())[\"" + INBOX_APP + "\"]; "
                               "console.log(o.repo, o.repository_id, o.channel, o.version)'; "
-                              f"grep -c '^favorite = {INBOX_APP}$' /run/gizlet/profile/launcher/settings.ini; "
+                              "cat /run/gizlet/profile/launcher/inbox-stars; "
+                              f"grep -c '^favorite = {INBOX_APP}$' /run/gizlet/profile/launcher/settings.ini 2>/dev/null || echo not-in-settings; "
                               f"systemctl is-active gizlet-service-{INBOX_SERVICE}.service; gizlet service list | grep {INBOX_SERVICE} | cut -f4",
-                     b"0", b"kept", b"inbox-app 1.0.0", f"{INBOX_REPO} 4242 stable 1.0.0".encode(), b"1", b"active", b"enabled")
+                     b"0", b"kept", b"inbox-app 1.0.0", f"{INBOX_REPO} 4242 stable 1.0.0".encode(), INBOX_APP.encode(),
+                     b"not-in-settings", b"active", b"enabled")
         expect_lines(console, "gizlet inbox status | head -n 2",
                      b"no changes waiting")
         # A running app's update waits for the next apply, which makes it once the app has quit.

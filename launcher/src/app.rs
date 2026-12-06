@@ -690,8 +690,6 @@ pub struct InboxUi {
     checked: f64,
     /// When Home first showed the summary in this Launcher.
     summary_since: Option<f64>,
-    /// The changes finished at the last check, to notice new ones.
-    finished: usize,
 }
 
 /// How often the inbox is read again.
@@ -1018,6 +1016,11 @@ impl App {
             profile_editor: None,
             kids_adjust: None,
         };
+        // Stars the inbox left while the Launcher was not running, before Home is laid out.
+        app.take_inbox_stars();
+        if app.home_row == HomeRow::Buttons && !app.favorites().is_empty() {
+            app.home_row = HomeRow::Tiles;
+        }
         app.enter_mode();
         // Print jobs left unfinished go on, as when the launcher starts after an update.
         if let Err(error) = gizlet_launcher::print::spool::Spool::new(&app.prefix).resume() {
@@ -1683,6 +1686,7 @@ impl App {
         self.library = Library::new(self.prefix.clone());
         self.settings_path = crate::settings::settings_path(self.library.profile());
         self.settings = Settings::load(&self.settings_path);
+        self.take_inbox_stars();
         self.apps_stamp = self.library.stamp();
         self.apps = self.library.scan();
         self.services = ServicesUi::new(self.prefix.clone());
@@ -2445,13 +2449,8 @@ impl App {
             let state = inbox::state(&self.prefix);
             let seen = inbox::summary_seen(&self.prefix);
             if self.inbox.state.as_ref() != Some(&state) || self.inbox.seen != seen {
-                let finished = state.results.as_ref()
-                    .map_or(0, |results| results.count(inbox::Status::Done) + results.count(inbox::Status::Rejected));
                 let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
-                if finished != self.inbox.finished {
-                    self.inbox.finished = finished;
-                    self.adopt_inbox_changes();
-                }
+                self.adopt_inbox_changes();
                 self.inbox.state = Some(state);
                 self.inbox.seen = seen;
                 self.revision += 1;
@@ -2469,19 +2468,35 @@ impl App {
         }
     }
 
-    /// Takes in what the inbox changed: the stars it added to this profile's Home, kept with
-    /// any made here meanwhile, and the services it installed or removed.
+    /// Takes in what the inbox changed: the stars it asked for on this profile's Home, and the
+    /// apps and services it installed or removed.
     fn adopt_inbox_changes(&mut self) {
         let focused = self.favorite_at_focus();
-        let starred = Settings::load(&self.settings_path).favorites;
-        for id in starred {
-            if !self.starred(&id) {
-                self.settings.favorites.push(id);
-            }
-        }
+        self.take_inbox_stars();
         self.services.asked = f64::NEG_INFINITY;
         self.refresh_apps();
         self.refocus_favorites(focused.as_deref());
+    }
+
+    /// Adds the stars the inbox left in this profile (`launcher/inbox-stars`) to the favorites
+    /// and saves them; the Launcher alone writes its settings. The stars file goes only once
+    /// they are saved, so a failed save tries again at the next start or inbox change.
+    fn take_inbox_stars(&mut self) {
+        let stars = inbox::take_stars(self.library.profile());
+        let previous = self.settings.favorites.clone();
+        for id in &stars.ids {
+            if !self.starred(id) {
+                self.settings.favorites.push(id.clone());
+            }
+        }
+        if self.settings.favorites != previous {
+            if let Err(error) = self.settings.save(&self.settings_path) {
+                eprintln!("Gizlet launcher: cannot save the inbox's stars: {error}");
+                self.settings.favorites = previous;
+                return;
+            }
+        }
+        stars.finish();
     }
 
     fn dismiss_inbox_summary(&mut self) {
@@ -4798,10 +4813,9 @@ mod tests {
         let items = app.settings_items(Category::Store);
         assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.live 1.0.0"]), app.t(T::InboxStatusDone))));
         assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.pixel 0.2.0"]), app.t(T::InboxStatusWaiting))));
-        // It finishes, one change rejected, after starring the app on this profile's Home.
-        let mut starred = Settings::load(&app.settings_path);
-        starred.favorites.push("io.gizlet.live".into());
-        starred.save(&app.settings_path).unwrap();
+        // It finishes, one change rejected, after asking for the app to be starred on this profile's Home.
+        let stars = inbox::stars_path(app.library.profile());
+        std::fs::write(&stars, "io.gizlet.live\n").unwrap();
         std::fs::write(dir.join(inbox::RESULTS), results(Some("2026-12-07T09:42:31Z"), vec![
             outcome("io.gizlet.live", "1.0.0", "done", None), outcome("io.gizlet.pixel", "0.2.0", "rejected", Some("tier"))])).unwrap();
         std::fs::remove_file(dir.join(inbox::PLAN)).unwrap();
@@ -4809,7 +4823,9 @@ mod tests {
         app.update(&Input::default(), 1.0);
         assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 1, failed: 1, waiting: 0 }));
         assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerSome.fmt(app.lang(), &["1", "1"]), None, true)));
-        assert!(app.starred("io.gizlet.live"), "the star the inbox added is on Home");
+        assert!(app.starred("io.gizlet.live"), "the star the inbox asked for is on Home");
+        assert_eq!(Settings::load(&app.settings_path).favorites, ["io.gizlet.live"], "saved by the Launcher");
+        assert!(!stars.exists());
         let items = app.settings_items(Category::Store);
         assert!(items.contains(&Item::section(app.t(T::InboxSection))));
         assert!(items.contains(&Item::notice(T::InboxSummarySome.fmt(app.lang(), &["1", "1"]), T::InboxFrom.fmt(app.lang(), &["Gizlet for macOS 0.2.0"]))));
@@ -4822,6 +4838,26 @@ mod tests {
         again.update(&Input::default(), 0.01);
         assert_eq!(again.inbox_banner(), None);
         assert!(again.settings_items(Category::Store).contains(&Item::section(again.t(T::InboxSection))), "Settings keeps the list");
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn the_launcher_starts_with_the_stars_the_inbox_left() {
+        let prefix = test_prefix("inbox-stars");
+        install_app(&prefix, "io.gizlet.live");
+        install_app(&prefix, "io.gizlet.emu");
+        // A custom boot.ini entry ran instead of the Launcher while the inbox starred both.
+        let profile = Library::new(prefix.clone()).profile().to_path_buf();
+        let mut settings = Settings { theme: Theme::Light, ..Settings::default() };
+        settings.favorites.push("io.gizlet.emu".into());
+        settings.save(&crate::settings::settings_path(&profile)).unwrap();
+        std::fs::write(inbox::stars_path(&profile), "io.gizlet.live\nio.gizlet.emu\n").unwrap();
+        let app = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app.settings.favorites, ["io.gizlet.emu", "io.gizlet.live"]);
+        assert_eq!(app.home_row, HomeRow::Tiles);
+        let saved = Settings::load(&crate::settings::settings_path(&profile));
+        assert_eq!((saved.favorites.as_slice(), saved.theme), (&["io.gizlet.emu".to_string(), "io.gizlet.live".to_string()][..], Theme::Light));
+        assert!(!inbox::stars_path(&profile).exists());
         let _ = std::fs::remove_dir_all(prefix);
     }
 

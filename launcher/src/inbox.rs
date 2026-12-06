@@ -15,7 +15,8 @@
 //!   `gizlet install` checks. A Store package, one that names its `repo`,
 //!   `repository_id` and `channel`, replaces only what that repository
 //!   installed and is recorded as installed from it, as a Store install is.
-//!   With `favorite` it is starred on the Home of the profile the boot mounts;
+//!   With `favorite` it is starred on the Home of the profile the boot mounts,
+//!   through that profile's `launcher/inbox-stars`, which the Launcher takes in;
 //! - a system update must verify with the built-in key and is staged as a
 //!   downloaded one is, for the next restart.
 //!
@@ -860,17 +861,90 @@ fn classify(error: &store::Error) -> Failure {
     }
 }
 
-/// Stars `id` on the Home of the profile the boot mounts (`device/boot-profile`).
+/// The stars the inbox leaves in a profile for the Launcher, one ID a line: `launcher/inbox-stars`.
+/// The Launcher is the only writer of its settings, so the inbox never writes `settings.ini`.
+pub const STARS: &str = "inbox-stars";
+
+/// `<profile>/launcher/inbox-stars`.
+pub fn stars_path(profile: &Path) -> PathBuf {
+    profile.join("launcher").join(STARS)
+}
+
+/// Asks for `id` to be starred on the Home of the profile the boot mounts (`device/boot-profile`):
+/// it is added to that profile's `inbox-stars`, written through a temporary file, which the
+/// Launcher takes in when it starts or sees the inbox change ([`take_stars`]).
 fn star(prefix: &Path, id: &str) -> Result<(), String> {
     let profiles = crate::profiles::Profiles::new(prefix.to_path_buf());
     let profile = profiles.next_id().or_else(|| profiles.current_id().ok()).ok_or("there is no profile")?;
-    let path = crate::settings::settings_path(&profiles.dir().join(profile));
-    let mut settings = crate::settings::Settings::load(&path);
-    if !settings.favorites.iter().any(|favorite| favorite == id) {
-        settings.favorites.push(id.into());
-        settings.save(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let path = stars_path(&profiles.dir().join(profile));
+    let mut ids = read_stars(&path);
+    if !ids.iter().any(|starred| starred == id) {
+        ids.push(id.into());
+        let text: String = ids.iter().map(|id| format!("{id}\n")).collect();
+        crate::write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
+}
+
+/// The valid IDs in a stars file, each once, in order.
+fn read_stars(path: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for line in fs::read_to_string(path).unwrap_or_default().lines().map(str::trim) {
+        if apps::is_valid_id(line) && !ids.iter().any(|id| id == line) {
+            ids.push(line.to_owned());
+        }
+    }
+    ids
+}
+
+/// Stars the inbox asked for, taken from a profile by the Launcher: it adds `ids` to its
+/// settings, saves them, then calls [`Stars::finish`]. Until then the files stay, so stars
+/// survive a Launcher that stops before saving.
+#[derive(Debug, Default)]
+pub struct Stars {
+    pub ids: Vec<String>,
+    files: Vec<PathBuf>,
+}
+
+impl Stars {
+    /// Deletes the stars files taken, once the settings holding them are saved.
+    pub fn finish(self) {
+        for file in self.files {
+            if let Err(e) = fs::remove_file(&file) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    eprintln!("gizlet: cannot delete {}: {e}", file.display());
+                }
+            }
+        }
+    }
+}
+
+/// Takes the stars the inbox left in `profile`. The file is first renamed to a name of its
+/// own, so a star the inbox adds meanwhile goes into a new `inbox-stars` for the next time,
+/// never lost; files an earlier Launcher took but did not finish are taken again.
+pub fn take_stars(profile: &Path) -> Stars {
+    let dir = profile.join("launcher");
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    let taken = dir.join(format!("{STARS}.taken-{}-{}", std::process::id(), since.as_nanos()));
+    if let Err(e) = fs::rename(stars_path(profile), &taken) {
+        if e.kind() != io::ErrorKind::NotFound {
+            eprintln!("gizlet: cannot take {}: {e}", stars_path(profile).display());
+        }
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir).into_iter().flatten().flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&format!("{STARS}.taken-")))
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    let mut ids: Vec<String> = Vec::new();
+    for file in &files {
+        for id in read_stars(file) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    Stars { ids, files }
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
