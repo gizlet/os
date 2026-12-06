@@ -4,6 +4,7 @@ load("//devops/bazel/debian:defs.bzl", "debian_base")
 load("//devops/bazel/rockchip:defs.bzl", "rockchip_sd_image")
 load("//rootfs:rootfs.bzl", "ROOTFS_DEBS", "ROOTFS_DIRECTORIES", "ROOTFS_DISABLE", "ROOTFS_ENABLE", "ROOTFS_EXECUTABLES", "ROOTFS_FILES", "ROOTFS_LICENSES", "ROOTFS_MASK", "ROOTFS_SUITE", "ROOTFS_SYMLINKS")
 load("//targets/sd_image/gameconsole/r36/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_test", "rockchip_card_test")
+load("//third_party/linux-firmware:firmware.bzl", "FIRMWARE_FILES", "FIRMWARE_LICENSES", "FIRMWARE_LICENSE_NAMES", "FIRMWARE_SYMLINKS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -31,7 +32,7 @@ debian_base(
         "//services/audio-jack:audio-jack": "usr/lib/gizlet/gizlet-audio-jack",
         "//services/power:power": "usr/lib/gizlet/gizlet-power",
     },
-    files = ROOTFS_FILES | DISK_RULES | variant_paths("files") | {
+    files = ROOTFS_FILES | DISK_RULES | variant_paths("files") | FIRMWARE_FILES | FIRMWARE_LICENSES | {
         _BOARD + "storage/media.mount": "usr/lib/systemd/system/media.mount",
         _BOARD + "storage/r36-disk@.service": "usr/lib/systemd/system/r36-disk@.service",
         "//services/audio-jack:gizlet-audio-jack.service": "usr/lib/systemd/system/gizlet-audio-jack.service",
@@ -42,7 +43,6 @@ debian_base(
         _BOARD + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/r36s.conf",
         _BOARD + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
         _BOARD + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/r36s.conf",
-        "@linux_firmware//:LICENCE.rtlwifi_firmware.txt": "usr/share/licenses/linux-firmware/LICENCE.rtlwifi_firmware.txt",
         "@rkbin//:LICENSE": "usr/share/licenses/rockchip-rkbin",
         "//third_party/linux:COPYING": "usr/share/licenses/linux/COPYING",
         "//third_party/linux:GPL-2.0": "usr/share/licenses/linux/LICENSES/preferred/GPL-2.0",
@@ -53,7 +53,7 @@ debian_base(
     mask = ROOTFS_MASK,
     source_date_epoch = _EPOCH,
     suite = ROOTFS_SUITE,
-    symlinks = ROOTFS_SYMLINKS,
+    symlinks = ROOTFS_SYMLINKS | FIRMWARE_SYMLINKS,
     target_compatible_with = _R36,
 )
 
@@ -110,9 +110,8 @@ gizlet_rootfs_test(
     disk_rules = DISK_RULES,
     flash = "//devops/scripts:flash.sh",
     image = ":gizlet-os-r36",
-    licenses = ROOTFS_LICENSES + [
+    licenses = ROOTFS_LICENSES + FIRMWARE_LICENSE_NAMES + [
         "aic8800dc/LICENSE",
-        "linux-firmware/LICENCE.rtlwifi_firmware.txt",
         "linux/COPYING",
         "linux/LICENSES/exceptions/Linux-syscall-note",
         "linux/LICENSES/preferred/GPL-2.0",

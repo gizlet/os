@@ -8,13 +8,14 @@ source_dir="$work/drivers/aic8800"
 root="$work/package"
 modules="$root/usr/lib/modules/$release"
 make -s -j"$jobs" modules
+make -s INSTALL_MOD_PATH="$root/usr" INSTALL_MOD_STRIP=--strip-debug DEPMOD=true modules_install
+rm -f "$modules/build" "$modules/source"
 make -s -j"$jobs" M="$source_dir" modules
 mkdir -p "$modules/extra"
 for name in aic_load_fw aic8800_fdrv; do
     install -m 0644 "$source_dir/$name/$name.ko" "$modules/extra/"
     "${CROSS_COMPILE}strip" --strip-debug "$modules/extra/$name.ko"
 done
-cp modules.builtin modules.builtin.modinfo modules.order "$modules/"
 firmware="$root/usr/lib/firmware/aic8800"
 mkdir -p "$firmware" "$root/usr/lib/modprobe.d" "$root/usr/share/licenses/aic8800dc"
 cp -r "$work/fw/aic8800DC" "$firmware/"
