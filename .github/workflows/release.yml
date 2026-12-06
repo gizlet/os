@@ -65,7 +65,7 @@ jobs:
           # runner's four cores are slowed past the tests' own waits.
           bazel test --config=r36 --test_output=errors --local_test_jobs=1 \
             "$board:image_test" "$board:rootfs_test" "$board:boot_test" "$board:ota_test" \
-            "$board:print_test" //devops/scripts:flash_test
+            "$board:print_test" "$board:inbox_test" //devops/scripts:flash_test
           bazel build --config=r36 --define "gizlet_release_version=${GITHUB_REF_NAME#v}" \
             "$board:gizlet-os-r36_gz" //runtime:gizlet-runtime-1 \
             //launcher:gizlet-launcher //launcher:gizlet-cli

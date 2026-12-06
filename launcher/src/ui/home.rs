@@ -103,6 +103,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let favorites = app.favorites();
     let width = p.w - MARGIN * 2.0;
     let bottom = p.h - chrome::BOTTOM_H;
+    let mut heading_end = MARGIN;
     if favorites.is_empty() {
         empty_card(p, app, T::NoFavorites, T::NoFavoritesBody, icons::gamepad);
     } else {
@@ -115,6 +116,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             format!("{}  ·  {}", app.t(T::Favorites), favorites.len())
         };
         p.text_mid(&heading, MARGIN, 102.0, 21.0, Weight::Bold, pal.on_surface_variant);
+        heading_end = MARGIN + p.measure(&heading, 21.0, Weight::Bold);
         let mut left = MARGIN + 8.0;
         let baseline = bottom - 186.0;
         let pop = ui.tile_pop.update((2, selected), dt);
@@ -165,7 +167,42 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         dock_icon(p, *button, center, cy, size, fill);
     }
+    inbox_banner(p, app, heading_end);
     tile_hints(p, app, on_tiles && !favorites.is_empty());
+}
+
+/// The changes a computer left on the card, beside the favorites' heading: how far they are
+/// while they are made, then a short summary.
+fn inbox_banner(p: &mut Painter, app: &App, heading_end: f32) {
+    let Some((text, progress, warn)) = app.inbox_banner_text() else { return };
+    let pal = p.colors();
+    let (size, h, cy) = (20.0, 40.0, 102.0);
+    let right = p.w - MARGIN;
+    let room = right - heading_end - 24.0;
+    let icon = 34.0;
+    let text = p.fit(&text, room - icon - 26.0, size, Weight::Regular);
+    let w = (p.measure(&text, size, Weight::Regular) + icon + 26.0).min(room);
+    let (x, y) = (right - w, cy - h / 2.0);
+    let accent = if warn { pal.warning } else { pal.primary };
+    p.rect(x, y, w, h, h / 2.0, alpha(pal.surface, 0.92));
+    if let Some(fraction) = progress {
+        p.rect(x, y, (w * fraction.clamp(0.0, 1.0)).max(h), h, h / 2.0, alpha(pal.primary, 0.2));
+    }
+    p.outline(x, y, w, h, h / 2.0, 1.5, alpha(accent, 0.7));
+    let (icx, r) = (x + 10.0 + icon / 2.0, 9.0);
+    match progress {
+        // A still ring that fills as changes finish: Home is not redrawn for an animation.
+        Some(fraction) => {
+            p.ring(icx, cy, r - 3.0, r, 0.0, 360.0, alpha(pal.outline, 0.9));
+            p.ring(icx, cy, r - 3.0, r, -90.0, -90.0 + fraction.clamp(0.02, 1.0) * 360.0, pal.primary);
+        }
+        None if warn => {
+            p.circle(icx, cy, r + 2.0, alpha(pal.warning, 0.22));
+            p.text_center("!", icx, cy, 18.0, Weight::Bold, pal.warning);
+        }
+        None => icons::check(p, icx, cy, 20.0, pal.success),
+    }
+    p.text_mid(&text, x + 10.0 + icon + 6.0, cy, size, Weight::Regular, pal.on_surface);
 }
 
 /// Kids mode: a greeting, the allowed apps, and big buttons for brightness,

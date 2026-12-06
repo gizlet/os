@@ -562,6 +562,18 @@ impl Library {
         lock_exclusive(&self.running_in(root, id), || format!("{id} is running; quit it first"))
     }
 
+    /// Whether the installed `id` is in use, so updating or removing it now
+    /// would be refused: the app running, or a service's settings program open.
+    pub fn in_use(&self, id: &str) -> bool {
+        if !is_valid_id(id) {
+            return false;
+        }
+        if self.is_service(id) {
+            return self.settings_closed(id).is_err();
+        }
+        self.apps_dir().join(id).is_dir() && self.not_running(&self.apps_dir(), id).is_err()
+    }
+
     fn install_staged(&self, package: &Path, staging: &Path, expected: Option<(&str, Kind)>) -> Result<App, String> {
         let manifest = unpack(package, staging)?;
         if let Some((id, kind)) = expected {
@@ -834,6 +846,12 @@ fn hex(bytes: &[u8]) -> String {
 /// The ID in `package`'s manifest, read without unpacking it; installing
 /// checks the package in full.
 pub fn package_id(package: &Path) -> Result<String, String> {
+    package_manifest(package).map(|manifest| manifest.id)
+}
+
+/// `package`'s manifest, read without unpacking it; installing checks the
+/// package in full.
+pub fn package_manifest(package: &Path) -> Result<Manifest, String> {
     let what = package.display();
     let mut file = File::open(package).map_err(|e| format!("{what}: {e}"))?;
     let list = entries(&mut file).map_err(|e| format!("{what} {e}"))?;
@@ -860,7 +878,7 @@ pub fn package_id(package: &Path) -> Result<String, String> {
     if read.is_err() || text.len() as u64 != e.size {
         return Err(damaged());
     }
-    Ok(Manifest::parse(&String::from_utf8_lossy(&text))?.id)
+    Manifest::parse(&String::from_utf8_lossy(&text))
 }
 
 /// Extracts `package` into the new folder `dest`, checks every file against

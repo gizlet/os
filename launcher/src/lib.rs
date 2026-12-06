@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod apps;
 pub mod cli;
+pub mod inbox;
 pub mod input_resolve;
 pub mod machine;
 pub mod network;

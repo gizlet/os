@@ -226,6 +226,12 @@ def main():
     files = config["boot_files"]
     for name in files.values():
         run("mcopy", "-i", work / "boot.vfat", "::" + name, work / name)
+    # Desktop Launchers read the features file from a card in a computer, one name a line.
+    if "boot_features" in config:
+        run("mcopy", "-i", work / "boot.vfat", "::features", work / "features")
+        features = (work / "features").read_text("ascii").splitlines()
+        assert features == config["boot_features"], f"boot partition features {features}"
+        print(f"The boot partition's features: {' '.join(features)}")
     dtb = (work / files["dtb"]).read_bytes()
     for name in config.get("dtb_copies", []):
         run("mcopy", "-i", work / "boot.vfat", "::" + name, work / name)

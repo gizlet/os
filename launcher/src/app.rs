@@ -11,6 +11,7 @@ use crate::settings::{Language, Power, Settings, Theme};
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork, AUTO_TIME_ZONE};
 use crate::zones::{Zone, ZONES};
+use gizlet_launcher::inbox;
 use gizlet_launcher::network::{self, Kind as LinkKind};
 use gizlet_launcher::ota::{self, jobs};
 use gizlet_launcher::parental::{self, Parental};
@@ -678,6 +679,34 @@ impl ServicesUi {
 }
 
 /// The profiles as the Profiles page shows them, read again after each change.
+/// The changes a computer left on the card ([`gizlet_launcher::inbox`]), as the Launcher shows
+/// them: a banner on Home while `gizlet-inbox.service` makes them and a short summary after,
+/// and each change in Settings → Store.
+#[derive(Default)]
+pub struct InboxUi {
+    pub state: Option<inbox::State>,
+    /// The plan whose summary Home has shown long enough, or Settings → Store has listed.
+    seen: Option<String>,
+    checked: f64,
+    /// When Home first showed the summary in this Launcher.
+    summary_since: Option<f64>,
+    /// The changes finished at the last check, to notice new ones.
+    finished: usize,
+}
+
+/// How often the inbox is read again.
+const INBOX_REFRESH: f64 = 1.0;
+/// How long Home shows the summary once the changes are made.
+const INBOX_SUMMARY_SECONDS: f64 = 12.0;
+
+/// What Home's banner says about the changes from a computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxBanner {
+    Applying { done: usize, total: usize },
+    /// Made this boot: done, rejected, and waiting for the next boot.
+    Finished { done: usize, failed: usize, waiting: usize },
+}
+
 pub struct ProfilesUi {
     pub list: Vec<Profile>,
     pub current: Option<String>,
@@ -799,6 +828,7 @@ pub struct App {
     pub store: Storefront,
     pub ai: AiUi,
     pub profiles: ProfilesUi,
+    pub inbox: InboxUi,
     pub wifi: WifiUi,
     pub ssh_switching: Option<bool>,
     /// The time zone being set, until the device reports it.
@@ -951,6 +981,7 @@ impl App {
             printers: PrintersUi::new(prefix.clone()),
             ai: AiUi::new(prefix.clone()),
             profiles: ProfilesUi::read(&prefix),
+            inbox: InboxUi::default(),
             store,
             pages: vec![Page::Home],
             home_row,
@@ -1320,6 +1351,7 @@ impl App {
         self.update_services();
         self.update_printers();
         self.update_store();
+        self.update_inbox();
         self.update_details();
         self.update_ai();
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
@@ -2403,6 +2435,178 @@ impl App {
                 Note::Open(_) => {}
             }
         }
+    }
+
+    /// Reads the inbox again: the changes from a computer that `gizlet-inbox.service` makes
+    /// beside the Launcher at boot, which Home's banner and Settings → Store show.
+    fn update_inbox(&mut self) {
+        if self.inbox.state.is_none() || self.time - self.inbox.checked >= INBOX_REFRESH {
+            self.inbox.checked = self.time;
+            let state = inbox::state(&self.prefix);
+            let seen = inbox::summary_seen(&self.prefix);
+            if self.inbox.state.as_ref() != Some(&state) || self.inbox.seen != seen {
+                let finished = state.results.as_ref()
+                    .map_or(0, |results| results.count(inbox::Status::Done) + results.count(inbox::Status::Rejected));
+                let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
+                if finished != self.inbox.finished {
+                    self.inbox.finished = finished;
+                    self.adopt_inbox_changes();
+                }
+                self.inbox.state = Some(state);
+                self.inbox.seen = seen;
+                self.revision += 1;
+                self.refocus(focused);
+            }
+        }
+        // Settings → Store lists what the summary says; Home shows it for a while.
+        if self.page() == Page::Settings && self.focused_category() == Category::Store {
+            self.dismiss_inbox_summary();
+        } else if self.page() == Page::Home && matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
+            let since = *self.inbox.summary_since.get_or_insert(self.time);
+            if self.time - since >= INBOX_SUMMARY_SECONDS {
+                self.dismiss_inbox_summary();
+            }
+        }
+    }
+
+    /// Takes in what the inbox changed: the stars it added to this profile's Home, kept with
+    /// any made here meanwhile, and the services it installed or removed.
+    fn adopt_inbox_changes(&mut self) {
+        let focused = self.favorite_at_focus();
+        let starred = Settings::load(&self.settings_path).favorites;
+        for id in starred {
+            if !self.starred(&id) {
+                self.settings.favorites.push(id);
+            }
+        }
+        self.services.asked = f64::NEG_INFINITY;
+        self.refresh_apps();
+        self.refocus_favorites(focused.as_deref());
+    }
+
+    fn dismiss_inbox_summary(&mut self) {
+        let Some(plan) = self.inbox.state.as_ref().and_then(|state| state.results.as_ref()).map(|results| results.plan.clone()) else { return };
+        if self.inbox.seen.as_deref() == Some(plan.as_str()) || !matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
+            return;
+        }
+        if let Err(error) = inbox::mark_summary_seen(&self.prefix, &plan) {
+            eprintln!("Gizlet launcher: {error}");
+        }
+        self.inbox.seen = Some(plan);
+        self.inbox.summary_since = None;
+        self.revision += 1;
+    }
+
+    /// What Home's banner says about the changes from a computer, if anything: their progress
+    /// while they are made, then a summary until it has been shown.
+    pub fn inbox_banner(&self) -> Option<InboxBanner> {
+        let state = self.inbox.state.as_ref()?;
+        if let Some((done, total)) = state.progress() {
+            return Some(InboxBanner::Applying { done, total });
+        }
+        let results = state.results.as_ref()?;
+        if !state.this_boot || state.applying || self.inbox.seen.as_deref() == Some(results.plan.as_str()) {
+            return None;
+        }
+        use inbox::Status;
+        Some(InboxBanner::Finished { done: results.count(Status::Done), failed: results.count(Status::Rejected), waiting: results.count(Status::Deferred) })
+    }
+
+    /// The text of Home's banner, how far the changes are, and whether some were not made.
+    pub fn inbox_banner_text(&self) -> Option<(String, Option<f32>, bool)> {
+        let lang = self.lang();
+        Some(match self.inbox_banner()? {
+            InboxBanner::Applying { done, total } => {
+                (T::InboxBannerApplying.fmt(lang, &[&done.to_string(), &total.to_string()]), Some(done as f32 / total.max(1) as f32), false)
+            }
+            InboxBanner::Finished { failed: 0, waiting: 0, .. } => (self.t(T::InboxBannerDone).to_string(), None, false),
+            InboxBanner::Finished { done, failed, waiting } => {
+                (T::InboxBannerSome.fmt(lang, &[&done.to_string(), &(failed + waiting).to_string()]), None, true)
+            }
+        })
+    }
+
+    /// Settings → Store: each change from a computer and how it ended.
+    fn inbox_items(&self, items: &mut Vec<Item>) {
+        let Some(state) = &self.inbox.state else { return };
+        let plan = state.plan();
+        let newer = matches!(state.pending, inbox::Pending::Newer { .. });
+        if state.results.is_none() && plan.is_none() && !newer {
+            return;
+        }
+        let lang = self.lang();
+        items.push(Item::section(self.t(T::InboxSection)));
+        if newer {
+            items.push(Item::notice(self.t(T::InboxNeedsUpdate), self.t(T::InboxNeedsUpdateBody)));
+        }
+        let results = state.results.as_ref();
+        let from = results.map(|results| results.from.as_str()).or(plan.map(|plan| plan.from.as_str())).filter(|from| !from.is_empty());
+        let from = from.map(|from| T::InboxFrom.fmt(lang, &[from])).unwrap_or_default();
+        if let Some((done, total)) = state.progress() {
+            items.push(Item::new(ItemId::None, T::InboxApplying.fmt(lang, &[&done.to_string(), &total.to_string()]), ItemValue::Busy));
+        } else if let Some(results) = results {
+            use inbox::Status;
+            let (done, not) = (results.count(Status::Done), results.count(Status::Rejected) + results.count(Status::Deferred));
+            if not == 0 {
+                items.push(Item::notice(T::InboxSummaryDone.fmt(lang, &[&done.to_string()]), from.clone()));
+            } else {
+                items.push(Item::notice(T::InboxSummarySome.fmt(lang, &[&done.to_string(), &not.to_string()]), from.clone()));
+            }
+        }
+        // The waiting plan's changes when the results are its own, else the results'.
+        let outcomes = results.map(|results| results.results.as_slice()).unwrap_or_default();
+        match plan.filter(|plan| results.is_none_or(|results| results.plan == plan.id)) {
+            Some(plan) => {
+                for (i, change) in plan.changes.iter().enumerate() {
+                    let (version, tag) = match change {
+                        inbox::Change::Install(install) => (Some(install.version.as_str()), None),
+                        inbox::Change::System { tag, .. } => (None, Some(tag.as_str())),
+                        _ => (None, None),
+                    };
+                    items.push(self.inbox_item(state, change.op(), change.id(), version, tag, outcomes.get(i)));
+                }
+            }
+            None => {
+                for outcome in outcomes {
+                    items.push(self.inbox_item(state, &outcome.op, outcome.id.as_deref(), outcome.version.as_deref(), outcome.tag.as_deref(), Some(outcome)));
+                }
+            }
+        }
+    }
+
+    fn inbox_item(&self, state: &inbox::State, op: &str, id: Option<&str>, version: Option<&str>, tag: Option<&str>, outcome: Option<&inbox::Outcome>) -> Item {
+        use inbox::{Code, Status};
+        let lang = self.lang();
+        let name = id.map(|id| state.name(&self.library, id, self.lang_code())).unwrap_or_default();
+        let label = match op {
+            "install" => T::InboxInstall.fmt(lang, &[&[name.as_str(), version.unwrap_or("")].join(" ").trim_end().to_string()]),
+            "uninstall" => T::InboxUninstall.fmt(lang, &[&name]),
+            "system" => T::InboxSystem.fmt(lang, &[tag.unwrap_or("")]),
+            other => [other, name.as_str()].join(" ").trim().to_string(),
+        };
+        let value = match outcome {
+            None => T::InboxStatusWaiting,
+            Some(outcome) => match (outcome.status, outcome.code) {
+                (Status::Done, _) if op == "system" && outcome.message.is_none() => T::InboxStatusRestart,
+                (Status::Done, _) if op == "system" => T::InboxStatusCurrent,
+                (Status::Done, _) => T::InboxStatusDone,
+                (Status::Deferred, _) => T::InboxStatusDeferred,
+                (Status::Rejected, code) => match code.unwrap_or(Code::Failed) {
+                    Code::Checksum => T::InboxCodeChecksum,
+                    Code::Target => T::InboxCodeTarget,
+                    Code::Tier => T::InboxCodeTier,
+                    Code::Id => T::InboxCodeId,
+                    Code::Origin => T::InboxCodeOrigin,
+                    Code::Signature => T::InboxCodeSignature,
+                    Code::Space => T::InboxCodeSpace,
+                    Code::Running => T::InboxCodeRunning,
+                    Code::Invalid => T::InboxCodeInvalid,
+                    Code::Missing => T::InboxCodeMissing,
+                    Code::Failed => T::InboxCodeFailed,
+                },
+            },
+        };
+        Item::info(label, self.t(value))
     }
 
     fn store_search_keyboard(&mut self) {
@@ -3606,6 +3810,7 @@ impl App {
             let id = if job.can_cancel { ItemId::StoreCancel(job.id.clone()) } else { ItemId::None };
             items.push(Item::new(id, job.name.clone(), ItemValue::Info(status.label(lang))));
         }
+        self.inbox_items(&mut items);
         items
     }
 
@@ -4557,6 +4762,61 @@ mod tests {
             app.t(T::StorageTf1),
             ItemValue::Bar { value: "50%".into(), fraction: 0.5, warn: false },
         )));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn home_shows_the_changes_from_a_computer_and_settings_lists_them() {
+        let prefix = test_prefix("inbox");
+        install_app(&prefix, "io.gizlet.live");
+        let dir = inbox::dir(&prefix);
+        let boot = inbox::runtime_dir(&prefix);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&boot).unwrap();
+        let change = |id: &str, version: &str| serde_json::json!({ "op": "install", "file": format!("{id}.gzl"), "id": id, "version": version,
+            "kind": "app", "size": 1, "sha256": "0".repeat(64) });
+        std::fs::write(dir.join(inbox::PLAN), serde_json::json!({ "schema": 1, "id": "p-1", "from": "Gizlet for macOS 0.2.0",
+            "changes": [change("io.gizlet.live", "1.0.0"), change("io.gizlet.pixel", "0.2.0")] }).to_string()).unwrap();
+        let outcome = |id: &str, version: &str, status: &str, code: Option<&str>| serde_json::json!({ "op": "install", "id": id, "version": version,
+            "status": status, "code": code, "message": code.map(|_| "it needs a full-tier device"), "at": "2026-12-07T09:41:10Z" });
+        let results = |finished: Option<&str>, outcomes: Vec<serde_json::Value>| serde_json::json!({ "schema": 1, "plan": "p-1",
+            "from": "Gizlet for macOS 0.2.0", "started": "2026-12-07T09:41:02Z", "finished": finished, "results": outcomes }).to_string();
+        std::fs::write(dir.join(inbox::RESULTS), results(None, vec![outcome("io.gizlet.live", "1.0.0", "done", None)])).unwrap();
+        std::fs::write(boot.join("applied"), "p-1\n").unwrap();
+        // gizlet-inbox.service runs beside the Launcher: Home shows how far it is.
+        let apply = std::fs::File::create(boot.join("lock")).unwrap();
+        apply.lock().unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.update(&Input::default(), 0.01);
+        assert_eq!(app.inbox_banner(), Some(InboxBanner::Applying { done: 1, total: 2 }));
+        assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerApplying.fmt(app.lang(), &["1", "2"]), Some(0.5), false)));
+        let items = app.settings_items(Category::Store);
+        assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.live 1.0.0"]), app.t(T::InboxStatusDone))));
+        assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.pixel 0.2.0"]), app.t(T::InboxStatusWaiting))));
+        // It finishes, one change rejected, after starring the app on this profile's Home.
+        let mut starred = Settings::load(&app.settings_path);
+        starred.favorites.push("io.gizlet.live".into());
+        starred.save(&app.settings_path).unwrap();
+        std::fs::write(dir.join(inbox::RESULTS), results(Some("2026-12-07T09:42:31Z"), vec![
+            outcome("io.gizlet.live", "1.0.0", "done", None), outcome("io.gizlet.pixel", "0.2.0", "rejected", Some("tier"))])).unwrap();
+        std::fs::remove_file(dir.join(inbox::PLAN)).unwrap();
+        drop(apply);
+        app.update(&Input::default(), 1.0);
+        assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 1, failed: 1, waiting: 0 }));
+        assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerSome.fmt(app.lang(), &["1", "1"]), None, true)));
+        assert!(app.starred("io.gizlet.live"), "the star the inbox added is on Home");
+        let items = app.settings_items(Category::Store);
+        assert!(items.contains(&Item::section(app.t(T::InboxSection))));
+        assert!(items.contains(&Item::notice(T::InboxSummarySome.fmt(app.lang(), &["1", "1"]), T::InboxFrom.fmt(app.lang(), &["Gizlet for macOS 0.2.0"]))));
+        assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.pixel 0.2.0"]), app.t(T::InboxCodeTier))));
+        // Home shows the summary for a while; then it is gone for this boot, in a new Launcher too.
+        app.update(&Input::default(), INBOX_SUMMARY_SECONDS as f32 + 1.0);
+        assert_eq!(app.inbox_banner(), None);
+        assert_eq!(inbox::summary_seen(&prefix).as_deref(), Some("p-1"));
+        let mut again = App::with_prefix(prefix.clone(), None);
+        again.update(&Input::default(), 0.01);
+        assert_eq!(again.inbox_banner(), None);
+        assert!(again.settings_items(Category::Store).contains(&Item::section(again.t(T::InboxSection))), "Settings keeps the list");
         let _ = std::fs::remove_dir_all(prefix);
     }
 

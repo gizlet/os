@@ -28,6 +28,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-boot-log.service": "usr/lib/systemd/system/gizlet-boot-log.service",
     "//rootfs:usr/lib/systemd/system/gizlet-data.service": "usr/lib/systemd/system/gizlet-data.service",
     "//rootfs:usr/lib/systemd/system/gizlet-hostname.service": "usr/lib/systemd/system/gizlet-hostname.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-inbox.service": "usr/lib/systemd/system/gizlet-inbox.service",
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.service": "usr/lib/systemd/system/gizlet-late-log.service",
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.timer": "usr/lib/systemd/system/gizlet-late-log.timer",
     "//services/session:gizlet-session.service": "usr/lib/systemd/system/gizlet-session.service",
@@ -75,6 +76,8 @@ ROOTFS_ENABLE = [
     "gizlet-boot-log.service",
     "gizlet-data.service",
     "gizlet-hostname.service",
+    # The changes a computer left on the card, and device/info.json, at every boot.
+    "gizlet-inbox.service",
     "gizlet-late-log.timer",
     # The services installed with `gizlet install` that start at boot.
     "gizlet-services.service",

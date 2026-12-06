@@ -68,6 +68,7 @@ debian_base(
 ) for dtb_name in R36_UBOOT_DTB_NAMES]
 
 _CARD_FILES = {
+    _BOARD + "boot/features": "features",
     _BOARD + "boot/update-models": "update-models",
     _BOARD + "idbloader.img": "idbloader.img",
     _BOARD + "uboot.img": "uboot.img",
@@ -153,6 +154,20 @@ gizlet_qemu_test(
     flash = "//devops/scripts:flash.sh",
     image = ":gizlet-os-r36",
     ota = True,
+    tags = ["manual"],
+    target_compatible_with = _R36,
+)
+
+# Changes a computer leaves in device/inbox/, written with debugfs while the
+# card is off: installs, updates, uninstalls, a system update, rejections,
+# resuming, cleanup and a card pulled out mid-write.
+gizlet_qemu_test(
+    name = "inbox_test",
+    size = "medium",
+    timeout = "eternal",
+    flash = "//devops/scripts:flash.sh",
+    image = ":gizlet-os-r36",
+    inbox = True,
     tags = ["manual"],
     target_compatible_with = _R36,
 )

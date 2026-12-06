@@ -3,7 +3,9 @@ image boot.vfat {
     vfat {
         label = "GIZLETBOOT"
         extraargs = "--invariant -F 16 -i 36335030 -h 32768"
-        files = { "boot.scr", "Image", @TREES@ }
+        # features: what this Gizlet OS supports, one name a line, read by the
+        # desktop Launchers from a card in a computer (card-inbox: device/inbox/).
+        files = { "boot.scr", "Image", "features", @TREES@ }
     }
     size = 64M
 }

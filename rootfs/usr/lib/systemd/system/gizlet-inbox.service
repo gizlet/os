@@ -1,0 +1,15 @@
+[Unit]
+Description=Make the changes a computer left on the card (device/inbox) and describe the handheld (device/info.json)
+# Once /data is mounted and the installed services are registered, beside the
+# session: nothing waits for it, so the Launcher starts as usual and shows its
+# progress. A custom boot.ini entry does not stop it. See launcher/src/inbox.rs.
+After=gizlet-data.service gizlet-services.service
+Requires=gizlet-data.service
+ConditionPathExists=/run/gizlet-data.ready
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/gizlet inbox apply
+
+[Install]
+WantedBy=multi-user.target
