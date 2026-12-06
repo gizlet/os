@@ -1712,6 +1712,13 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.enter("head -n 20 /proc/timer_list")
         console.expect(b".resolution: 1 nsecs")
         console.expect(PROMPT)
+        # Services that route traffic, such as TailSplit, create a TUN interface and
+        # add ip rules into their own table (2022, from preference 9000), for IPv4 and IPv6.
+        expect_lines(console, "test -c /dev/net/tun && echo tun-device; "
+                              "ip tuntap add dev tstest mode tun && ip link del tstest && echo tun-interface; "
+                              "ip rule add pref 9000 lookup 2022 && ip rule del pref 9000 lookup 2022 && echo rule-ipv4; "
+                              "ip -6 rule add pref 9000 lookup 2022 && ip -6 rule del pref 9000 lookup 2022 && echo rule-ipv6",
+                     b"tun-device", b"tun-interface", b"rule-ipv4", b"rule-ipv6")
         # Gizlet runtime 1 creates an ES 3 context with llvmpipe, since QEMU has no GPU.
         console.enter("/data/device/runtime/1/bin/gizlet-run /data/device/runtime/1/bin/gizlet-gl-info")
         for line in (b"platform: surfaceless", b"renderer: llvmpipe", b"version: OpenGL ES 3.", b"render: ok"):
