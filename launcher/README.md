@@ -199,7 +199,7 @@ From a shell, `gizlet store channel ID` shows the channel, `gizlet store channel
 
 ## Changes from a computer
 
-Gizlet for macOS and the Gizlet Launcher for Windows manage a card in a computer: they read what is installed from the data partition and write the apps to install, update and uninstall, and system updates, into `/data/device/inbox/`. The handheld makes those changes at its next boot, offline, with its own installer. [Inbox](src/inbox.rs) · [Card layout](../boards/gameconsole/r36/README.md#the-card-in-a-computer)
+Gizlet for macOS and the Gizlet Launcher for Windows manage a card in a computer: they read what is installed from the data partition, install, update and uninstall apps on it directly, and write services and system updates into `/data/device/inbox/`, which the handheld installs at its next boot, offline, with its own installer. Desktop apps from before direct installs put apps in the inbox too, which the handheld still installs. [Inbox](src/inbox.rs) · [Card layout](../boards/gameconsole/r36/README.md#the-card-in-a-computer)
 
 | Path | Holds |
 | --- | --- |
@@ -209,9 +209,26 @@ Gizlet for macOS and the Gizlet Launcher for Windows manage a card in a computer
 | `/data/device/inbox/results.json` | How each change of the latest plan ended |
 | `/data/device/info.json` | What the handheld is and runs, for the desktop |
 | `/data/device/store/inbox-names.json` | The names of the programs the latest plan changed, for Settings after an uninstall |
-| `/data/profiles/<id>/launcher/inbox-stars` | The IDs the inbox asks the Launcher to star on that profile's Home, one a line, until the Launcher takes them in |
+| `/data/profiles/<id>/launcher/inbox-stars` | The IDs the inbox or a computer asks the Launcher to star on that profile's Home, one a line, until the Launcher takes them in |
+| `/data/device/inbox-stars` | The IDs a computer asks to star on a card with no profile yet; the first boot moves them into the profile it mounts |
+| `/data/device/store/pending.json` | The origin an install is about to record, while it replaces the installed version |
 
-At every boot, once `/data` is mounted and the installed services are registered, `gizlet-inbox.service` runs `gizlet inbox apply` beside the session, whatever `boot.ini` starts. It makes the changes in the plan's order:
+### Apps installed on a computer
+
+On a card whose boot partition's `features` says `card-install` (Gizlet OS 0.5.2 and later), the desktop's `gizlet-card` installs an app the way `gizlet install` and the Store install it here, writing the same files through the same intermediate names, so the handheld's own recovery finishes an install the computer could not:
+
+1. It checks everything `gizlet install` checks (the package's checksums, its `CHECKSUMS`, its ID, that it is an app, its target and tier, a static musl entry), and for a Store package the Store's rule: it replaces only what the same repository installed.
+2. It writes the origin it is about to record to `/data/device/store/pending.json`, with the installed version's stamp (its `manifest.json`'s modification time), unpacks the package into `/data/device/packages/apps/.install-…`, moves the installed version aside as `.old-<id>`, puts the new one in its place and deletes the old one.
+3. It records the origin in `/data/device/store/origins.json`, or forgets it for a `.gzl` file, and deletes `pending.json`.
+4. A starred app is added to the `launcher/inbox-stars` of the profile the next boot mounts, or to `/data/device/inbox-stars` on a card with no profile yet, as a freshly written one.
+
+The files are as the handheld writes them: folders 0700, since every `gizlet` command runs under umask 077, package files 0755 when their zip mode is executable and 0644 otherwise, the entry 0755, all root's; `origins.json`, `pending.json` and the stars files 0600. An uninstall moves the app's folder aside as `.remove-…`, deletes it and forgets its origin; every profile keeps its saves.
+
+At every boot, `gizlet inbox apply` first finishes whatever an install or removal cut short, as every `gizlet` command that changes apps does: it deletes staging and removal folders, puts `.old-<id>` back when `<id>` is missing and deletes it otherwise, then records the origin in `pending.json` if the installed `manifest.json` is no longer the one it names, and drops it if it is. A card pulled out of the computer mid-install therefore boots with the version it had or the new one, each with its origin, never between the two. It then moves `/data/device/inbox-stars` into the profile the boot mounted.
+
+### The inbox
+
+At every boot, once `/data` is mounted and the installed services are registered, `gizlet-inbox.service` runs `gizlet inbox apply` beside the session, whatever `boot.ini` starts. After finishing what an install cut short (see above), it makes the plan's changes in its order:
 
 - **uninstall** removes the app or service as `gizlet uninstall` does: every profile keeps its saves or a service's state. One that is not installed counts as done.
 - **install** checks the file's size and SHA-256 against the plan, then everything `gizlet install` checks: `CHECKSUMS`, the ID, kind and version the plan names, and the target and tier. An install over an installed version updates it. A Store package, one whose change names `repo`, `repository_id` and `channel`, is installed as the Store installs: it replaces only what that repository installed, and `/data/device/store/origins.json` records it with that repository, GitHub's id and the channel, so the Store updates it later. Another repository's ID, or one installed from a file, is rejected. A package without them installs as a file. With `"favorite": true` the app or service is starred on the Home of the profile in `device/boot-profile`: the inbox adds its ID to that profile's `launcher/inbox-stars`, written through a temporary file, and never writes the Launcher's `settings.ini`. The change counts as done once the ID is there. When the ID cannot be written there, the package stays installed and the change is still done, never tried again, but with the code `star` and a message saying why. Services were confirmed on the computer, so the handheld does not ask again; a new service starts and starts at boot, as from `gizlet install`.
@@ -238,7 +255,7 @@ Each change ends as `done`, `rejected`, never tried again, or `deferred`, tried 
 
 `model` is the device tree's model without its leading `Game Console`, `base` the read-only base system's release tag, `launcher` and `runtime` the ones this boot runs (null where a build carries none), and `inbox` the highest `plan.json` schema this Gizlet OS applies.
 
-While the changes are made, Home shows a banner beside the favorites with how many have finished. Afterwards it says they are done, or how many were not, or else how many installs could not be starred, for twelve seconds on Home, once a boot; Settings → Store lists every change of the latest plan with how it ended, and the desktop app that wrote it. The Launcher is the only writer of its settings: when it starts, and whenever it sees the inbox change, it renames `inbox-stars` to a name of its own, adds those IDs to the favorites, saves them and only then deletes the file. A star the inbox adds meanwhile goes into a new `inbox-stars`, and one that a Launcher stopping before its save left behind is taken again. While a custom `boot.ini` entry runs instead of the Launcher, the stars wait for its next start.
+While the changes are made, Home shows a banner beside the favorites with how many have finished. Afterwards it says they are done, or how many were not, or else how many installs could not be starred, for twelve seconds on Home, once a boot; Settings → Store lists every change of the latest plan with how it ended, and the desktop app that wrote it. The Launcher is the only writer of its settings: when it starts, when it sees the inbox change, and within a second of a stars file appearing, it renames its profile's `inbox-stars` and `/data/device/inbox-stars` to names of their own, adds those IDs to the favorites, saves them and only then deletes the files. A star added meanwhile goes into a new `inbox-stars`, and one that a Launcher stopping before its save left behind is taken again; a save that fails is tried again a minute later. While a custom `boot.ini` entry runs instead of the Launcher, the stars wait for its next start.
 
 ## Gizlet Account
 
