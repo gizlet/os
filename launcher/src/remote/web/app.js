@@ -8,8 +8,9 @@ const NAVLANG = navigator.language || 'en';
 const ZH = /^zh/i.test(NAVLANG);
 const LOC = ZH || /^en/i.test(NAVLANG) ? NAVLANG : 'en-US';
 const pl = (n, w) => n + ' ' + (n === 1 ? w : w + 's');
-/* Which uploads are this page's, so asking again after a lost answer finds them. */
-const CLIENT = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => (b < 16 ? '0' : '') + b.toString(16)).join('');
+const rid = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), b => (b < 16 ? '0' : '') + b.toString(16)).join('');
+/* Which uploads are this page's; each upload also has a token, so asking again after a lost answer finds it. */
+const CLIENT = rid();
 
 /* ---------- every string on the page ---------- */
 const STR = {
@@ -47,7 +48,7 @@ const STR = {
     sVersions: '版本', sBase: '基础系统', sLauncher: 'Launcher', sRuntime: 'Runtime', sChannel: '系统更新通道', sHost: '主机名', sModel: '型号', sKernel: '内核',
     rLocal: '本地镜像', sStorage: '存储', sData: '数据分区', sTf2: 'TF2 卡', sFree: '{free} 可用 / {total}',
     sRuntimeT: '更新 Runtime', sRuntimeB: '上传 runtime 1 镜像（.sqfs），执行 gizlet system reload-runtime。之后打开的 app 用它，正在运行的不受影响，重启后保持。', pickSqfs: '选择 .sqfs',
-    sLauncherT: '更新 Launcher', sLauncherB: '上传签过名的 Launcher 包（.gizlet），执行 gizlet update。重启 Launcher 后用新版本。', pickGizlet: '选择 .gizlet',
+    sLauncherT: '更新 Launcher', sLauncherB: '上传签过名的 Launcher 包（.gizlet），执行 gizlet update。掌机每次开机时选 Launcher 版本，所以重启掌机后用新版本。', pickGizlet: '选择 .gizlet',
     sPowerT: '电源', sPowerB: '都先确认。重启掌机时网页会断开，掌机回来后自动重新连上。', restartL: '重启 Launcher', reboot: '重启掌机',
     rlTitle: '重启 Launcher？', rlBody: '掌机上正在运行的 app 会被关掉。', rbTitle: '重启掌机？', rbBody: '网页会断开一会儿，掌机回来后自动重新连上。', restart: '重启',
     rlDone: 'Launcher 正在重启', onlyOs: '只有在掌机上才能这样做', uploading: '正在上传 {name}…', running: '正在执行…',
@@ -96,7 +97,7 @@ const STR = {
     sVersions: 'Versions', sBase: 'Base system', sLauncher: 'Launcher', sRuntime: 'Runtime', sChannel: 'Update channel', sHost: 'Host name', sModel: 'Model', sKernel: 'Kernel',
     rLocal: 'local image', sStorage: 'Storage', sData: 'Data partition', sTf2: 'TF2 card', sFree: '{free} free of {total}',
     sRuntimeT: 'Update the runtime', sRuntimeB: 'Uploads a runtime 1 image (.sqfs) and runs gizlet system reload-runtime. Apps opened afterwards use it; running ones are unaffected. It stays after a restart.', pickSqfs: 'Choose .sqfs',
-    sLauncherT: 'Update the Launcher', sLauncherB: 'Uploads a signed Launcher bundle (.gizlet) and runs gizlet update. The new version runs after the Launcher restarts.', pickGizlet: 'Choose .gizlet',
+    sLauncherT: 'Update the Launcher', sLauncherB: 'Uploads a signed Launcher bundle (.gizlet) and runs gizlet update. The handheld chooses its Launcher when it starts, so the new version runs after the handheld restarts.', pickGizlet: 'Choose .gizlet',
     sPowerT: 'Power', sPowerB: 'Both ask first. While the handheld restarts this page waits, then reconnects by itself.', restartL: 'Restart Launcher', reboot: 'Restart handheld',
     rlTitle: 'Restart the Launcher?', rlBody: 'Any app running on the handheld closes.', rbTitle: 'Restart the handheld?', rbBody: 'This page loses the connection for a while and reconnects when the handheld is back.', restart: 'Restart',
     rlDone: 'The Launcher is restarting', onlyOs: 'This works only on the handheld', uploading: 'Uploading {name}…', running: 'Running…',
@@ -793,7 +794,7 @@ function enqueue(list, base, then, replace) {
   base = (base || S.path).slice();
   list.forEach(x => {
     const segs = base.concat(x.rel.split('/').filter(s => s && s !== '.' && s !== '..'));
-    ups.push({id: ++upSeq, file: x.file, size: x.file.size, name: segs[segs.length - 1], dir: segs.slice(0, -1), path: abs(segs),
+    ups.push({id: ++upSeq, token: rid(), file: x.file, size: x.file.size, name: segs[segs.length - 1], dir: segs.slice(0, -1), path: abs(segs),
       state: 'queued', sent: 0, prog: 0, batch, samples: [], then});
   });
   trayMin = false;
@@ -829,7 +830,7 @@ async function run(u) {
     let replace = u.batch.dup === 'replace', d;
     for (;;) {
       try {
-        d = await api('POST', '/api/uploads', {path: u.path, size: u.size, replace});
+        d = await api('POST', '/api/uploads', {path: u.path, size: u.size, replace, token: u.token});
         break;
       } catch (e) {
         if (u.canceled) return;

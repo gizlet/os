@@ -2,13 +2,16 @@
 //! installs and commands on blocking threads.
 //!
 //! There is no sign-in: while the switch is on, anyone on the network may use
-//! every request. A request that changes something and names another page as
-//! its `Origin` is refused, so a web page someone visits cannot reach it;
-//! `curl` and other tools send no `Origin` and are served.
+//! every request. Web pages elsewhere cannot:
+//! - `Host` must name the handheld as no other site can: an IP address,
+//!   `localhost`, or its own name, alone or with `.local` (421 otherwise), so
+//!   a site that points its own name at the handheld (DNS rebinding) is refused.
+//! - A request that changes something and names another page as its
+//!   `Origin` is refused; `curl` and other tools send no `Origin` and are served.
 
 use super::awake::Awake;
 use super::fs::{self, FsError, Root};
-use super::upload::{Uploads, WriteError, CHUNK};
+use super::upload::{Uploads, WriteError, ABANDONED, CHUNK};
 use super::zip::ZipWriter;
 use super::{logs, programs, system, Notice, NoticeEvent, Status};
 use crate::apps::Library;
@@ -86,7 +89,12 @@ pub fn serve(prefix: PathBuf) -> Result<(), String> {
                         drop(permit);
                     });
                 }
-                _ = tick.tick() => server.awake.tick(),
+                _ = tick.tick() => {
+                    server.awake.tick();
+                    for id in server.uploads.expire(ABANDONED) {
+                        eprintln!("gizlet remote: cancelled the upload {id}, which nothing came for");
+                    }
+                }
                 () = &mut stop => break,
             }
         }
@@ -206,6 +214,10 @@ impl Server {
     }
 
     async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
+        let host = request.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+        if !trusted_host(host, &crate::machine::hostname()) {
+            return json_response(StatusCode::MISDIRECTED_REQUEST, json!({ "code": "host", "message": "open the handheld at its address or NAME.local" }));
+        }
         let path = request.uri().path().to_string();
         let method = request.method().clone();
         match (&method, path.as_str()) {
@@ -437,13 +449,16 @@ impl Server {
             size: u64,
             #[serde(default)]
             replace: bool,
+            /// What the page calls this upload, to find it again when it asks twice.
+            #[serde(default)]
+            token: String,
         }
         let start: Start = match read_json(request, 64 * 1024).await {
             Ok(start) => start,
             Err(response) => return response,
         };
         let server = self.clone();
-        let created = blocking(move || server.uploads.create(&server.root, &start.path, start.size, start.replace, client)).await;
+        let created = blocking(move || server.uploads.create(&server.root, &start.path, start.size, start.replace, client, &start.token)).await;
         let created = match created {
             Ok(created) => created,
             Err(e) => return fs_error(&e),
@@ -466,7 +481,10 @@ impl Server {
             };
         };
         match *request.method() {
-            Method::GET => json_response(StatusCode::OK, json!({ "offset": upload.offset() })),
+            Method::GET => {
+                upload.touch();
+                json_response(StatusCode::OK, json!({ "offset": upload.offset() }))
+            }
             Method::DELETE => {
                 self.uploads.cancel(id);
                 empty(StatusCode::NO_CONTENT)
@@ -481,8 +499,11 @@ impl Server {
                 }
                 let length = end - start + 1;
                 let busy = self.awake.hold();
-                let awake = self.awake.clone();
-                let data = match read_body(request.into_body(), length, move |_| awake.touch()).await {
+                let (awake, arriving) = (self.awake.clone(), upload.clone());
+                let data = match read_body(request.into_body(), length, move |_| {
+                    awake.touch();
+                    arriving.touch();
+                }).await {
                     Some(data) => data,
                     None => return fs_error(&FsError::Invalid("the chunk did not arrive whole".into())),
                 };
@@ -796,6 +817,31 @@ impl Server {
         }
         response
     }
+}
+
+/// Whether `host` (a `Host` header) names the handheld as no other site can:
+/// an IP address, `localhost`, or `hostname`, alone or with `.local`.
+fn trusted_host(host: &str, hostname: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let port_ok = |port: &str| port.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = host.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((ip, "")) => ip.parse::<std::net::Ipv6Addr>().is_ok(),
+            Some((ip, port)) => port.strip_prefix(':').is_some_and(port_ok) && ip.parse::<std::net::Ipv6Addr>().is_ok(),
+            None => false,
+        };
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port_ok(port) => name,
+        Some(_) => return false,
+        None => host.as_str(),
+    };
+    let name = name.trim_end_matches('.');
+    if name.parse::<std::net::Ipv4Addr>().is_ok() || name == "localhost" {
+        return true;
+    }
+    let own = hostname.trim().to_ascii_lowercase();
+    !own.is_empty() && (name == own || name.strip_suffix(".local") == Some(own.as_str()))
 }
 
 /// Whether a request that changes something comes from the service's own
@@ -1133,6 +1179,17 @@ mod tests {
         assert_eq!(media_type("page.html"), "application/octet-stream");
         assert_eq!(media_type("icon.SVG"), "application/octet-stream");
         assert_eq!(media_type("trip.MP4"), "video/mp4");
+    }
+
+    #[test]
+    fn only_names_no_other_site_can_have_reach_the_handheld() {
+        for host in ["192.168.1.23", "192.168.1.23:8080", "[2001:db8::23]", "[fe80::1]:80", "localhost:8851", "gizlet-a1b2.local", "Gizlet-A1B2.LOCAL:80", "gizlet-a1b2", "gizlet-a1b2.local."] {
+            assert!(trusted_host(host, "gizlet-a1b2"), "{host}");
+        }
+        for host in ["", "evil.example", "evil.example:80", "gizlet-a1b2.evil.example", "other.local", "2001:db8::23", "[2001:db8::23]x", "192.168.1.23:http", "local"] {
+            assert!(!trusted_host(host, "gizlet-a1b2"), "{host}");
+        }
+        assert!(!trusted_host(".local", ""), "a handheld with no name");
     }
 
     #[test]

@@ -75,7 +75,10 @@ impl Reply {
 fn request(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8], cut: Option<usize>) -> Option<Reply> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\nX-Gizlet-Client: 1a2b\r\n", body.len());
+    let mut head = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\nX-Gizlet-Client: 1a2b\r\n", body.len());
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        head.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+    }
     for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -198,6 +201,12 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     assert_eq!(places, ["home", "profile", "device", "root"]);
     assert_eq!(info["uploads"].as_str().unwrap(), prefix.join("device/remote-uploads").to_str().unwrap());
     assert!(info["system"]["storage"][0]["total"].as_u64().unwrap() > 0);
+
+    // A site that points its own name at the handheld is refused, whatever it asks; its own names are not.
+    let rebound = [("Host", "evil.example"), ("Origin", "http://evil.example")];
+    assert_eq!(request(port, "GET", "/api/info", &rebound, b"", None).unwrap().status, 421);
+    assert_eq!(request(port, "POST", "/api/mkdir", &rebound, br#"{"path":"/tmp/evil"}"#, None).unwrap().status, 421);
+    assert_eq!(request(port, "GET", "/", &[("Host", &format!("localhost:{port}"))], b"", None).unwrap().status, 200);
 
     // Absolute paths, links shown with where they point, and a path that is not absolute.
     let list = request(port, "GET", &format!("/api/list?path={}", enc(&home)), &[], b"", None).unwrap().json();

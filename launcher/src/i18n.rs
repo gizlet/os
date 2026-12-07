@@ -222,7 +222,7 @@ strings! {
     RemoteUpdated => "已更新 {}", "Updated {}";
     RemoteUninstalled => "已卸载 {}", "Uninstalled {}";
     RemoteRuntime => "Runtime 已更新，之后打开的 app 用它", "The runtime is updated for apps opened from now";
-    RemoteLauncher => "Launcher {} 已安装，重启 Launcher 后使用", "Launcher {} is installed; restart the Launcher to use it";
+    RemoteLauncher => "Launcher {} 已安装，重启掌机后使用", "Launcher {} is installed; restart the handheld to use it";
     CatDisplay => "显示", "Display";
     CatSound => "声音", "Sound";
     CatBattery => "电池", "Battery";

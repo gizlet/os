@@ -196,6 +196,7 @@ mod tests {
         ui.status = Some(Status { port: 80, pid: 1 });
         assert_eq!(ui.addresses(Some("192.168.1.23"), Some("Gizlet-A1B2")), ["http://192.168.1.23", "http://gizlet-a1b2.local"]);
         assert!(ui.addresses(None, Some("gizlet")).is_empty(), "no address until a network connects");
+        assert_eq!(ui.addresses(Some("2001:db8::23"), None), ["http://[2001:db8::23]"], "an IPv6-only network");
         let _ = std::fs::remove_dir_all(&prefix);
     }
 

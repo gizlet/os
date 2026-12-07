@@ -96,8 +96,9 @@ impl Status {
         alive(status.pid).then_some(status)
     }
 
-    /// `http://HOST`, with the port unless it is 80.
+    /// `http://HOST`, with the port unless it is 80; an IPv6 address in brackets.
     pub fn url(&self, host: &str) -> String {
+        let host = if host.parse::<std::net::Ipv6Addr>().is_ok() { format!("[{host}]") } else { host.to_string() };
         if self.port == 80 { format!("http://{host}") } else { format!("http://{host}:{}", self.port) }
     }
 }
@@ -231,7 +232,7 @@ pub fn urls(status: &Status, hostname: &str) -> (Vec<String>, Option<String>) {
         for ip in link.addresses {
             match ip {
                 std::net::IpAddr::V4(ip) if !ip.is_loopback() => v4.push(status.url(&ip.to_string())),
-                std::net::IpAddr::V6(ip) if !ip.is_loopback() && ip.segments()[0] & 0xffc0 != 0xfe80 => v6.push(status.url(&format!("[{ip}]"))),
+                std::net::IpAddr::V6(ip) if !ip.is_loopback() && ip.segments()[0] & 0xffc0 != 0xfe80 => v6.push(status.url(&ip.to_string())),
                 _ => {}
             }
         }
@@ -329,6 +330,8 @@ mod tests {
         assert_eq!(Status::read(&prefix), Some(mine));
         assert_eq!(mine.url("192.168.1.23"), "http://192.168.1.23:8080");
         assert_eq!(Status { port: 80, pid: 1 }.url("gizlet-a1b2.local"), "http://gizlet-a1b2.local");
+        assert_eq!(Status { port: 80, pid: 1 }.url("2001:db8::23"), "http://[2001:db8::23]");
+        assert_eq!(mine.url("2001:db8::23"), "http://[2001:db8::23]:8080");
         std::fs::write(Status::path(&prefix), br#"{"port":80,"pid":0}"#).unwrap();
         assert_eq!(Status::read(&prefix), None);
         let _ = std::fs::remove_dir_all(&prefix);

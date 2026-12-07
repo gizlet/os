@@ -304,10 +304,10 @@ def check_remote(console):
     web = "http://10.0.2.15"
     curl = "curl -qsS --max-time 60 -H 'Content-Type: application/json'"
     status = "-o /dev/null -w '%{http_code}\\n'"
-    expect_lines(console, f"curl -qsS {status} {web}/; "
+    expect_lines(console, f"curl -qsS {status} {web}/; curl -qsS {status} -H 'Host: evil.example' {web}/api/info; "
                           f"{curl} '{web}/api/list?path=%2Fdata%2Fdevice%2Fsettings' | grep -o '\"name\":\"remote.json\"'; "
                           f"{curl} {status} -H 'Origin: http://evil.example' -d '{{\"path\":\"/home/evil\"}}' {web}/api/mkdir",
-                 b"200", b'"name":"remote.json"', b"403")
+                 b"200", b"421", b'"name":"remote.json"', b"403")
     manifest = {
         "schema": 1, "id": "dev.gizlet.test-remote", "name": "Remote", "version": "0.1.0", "runtime": 1,
         "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/hello.sh",
@@ -334,13 +334,14 @@ def check_remote(console):
 
 
 def check_remote_after_reboot(console):
-    """Remote Connection was left on, so boot started it again; turning it off stops it, and it stays off."""
+    """Remote Connection was left on, so boot started it again; turning it off stops it, and it stays off.
+    This boot has no network adapter, so the page is reached on loopback."""
     expect_lines(console, "for i in $(seq 60); do systemctl -q is-active gizlet-remote.service && [ -s /run/gizlet/remote.json ] && break; "
                           "sleep 1; done; systemctl is-active gizlet-remote.service; "
-                          "curl -qsS --max-time 10 -o /dev/null -w '%{http_code}\\n' http://10.0.2.15/api/info",
+                          "curl -qsS --max-time 10 -o /dev/null -w '%{http_code}\\n' http://127.0.0.1/api/info",
                  b"active", b"200")
     expect_lines(console, "gizlet remote off; systemctl is-active gizlet-remote.service; cat /data/device/settings/remote.json; echo; "
-                          "curl -qsS --max-time 5 http://10.0.2.15/ >/dev/null 2>&1 || echo refused",
+                          "curl -qsS --max-time 5 http://127.0.0.1/ >/dev/null 2>&1 || echo refused",
                  b"web remote: off", b"inactive", b'{"enabled":false}', b"refused")
     print("Remote Connection, left on, starts again at boot, and stops when turned off")
 
