@@ -7,7 +7,7 @@
 //! while its last chunk is written never names its file. Everything that would make an upload fail is checked before it
 //! starts: the name, FAT32's 4 GiB limit, and the room left.
 
-use super::fs::{self, FsError, Place, PlaceId, Result};
+use super::fs::{self, FsError, Result, Root};
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -23,9 +23,11 @@ const KEEP_DONE: std::time::Duration = std::time::Duration::from_secs(60);
 pub struct Upload {
     pub id: String,
     pub client: u64,
-    pub place: PlaceId,
+    /// Absolute.
     pub path: String,
     key: Key,
+    /// The device ID of its filesystem.
+    dev: u64,
     /// What its filesystem keeps free for the system, which no chunk may take.
     reserve: u64,
     pub size: u64,
@@ -64,8 +66,8 @@ impl Upload {
         let Some(file) = slot.take() else { return Err(WriteError::Fs(FsError::NotFound("the upload is finished".into()))) };
         let upload = self.clone();
         let (file, result) = tokio::task::spawn_blocking(move || {
-            // Other writers, such as the Launcher staging a package, share the
-            // partition: the reserve is checked again before every chunk.
+            // Other writers share the partition: the reserve is checked again
+            // before every chunk.
             let room = if upload.reserve == 0 {
                 Ok(())
             } else {
@@ -108,7 +110,7 @@ impl Upload {
         }
         let _names = fs::NAMES.lock().unwrap();
         let dir = self.dir.as_raw_fd();
-        match fs::stat_at(dir, &self.name) {
+        match fs::stat_follow(dir, &self.name) {
             Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{} is a folder", self.path))),
             Ok(_) if !self.replace => return Err(FsError::Exists(format!("{} already exists", self.path))),
             _ => {}
@@ -135,18 +137,18 @@ pub enum WriteError {
 
 /// Where an upload goes, as the filesystem tells names apart: FAT32, exFAT
 /// and NTFS take `A.gba` and `a.gba` for the same file.
-pub type Key = (PlaceId, String);
+pub type Key = String;
 
-pub fn key(place: PlaceId, kind: fs::FsKind, path: &str) -> Key {
-    (place, if kind.windows_names() { path.to_lowercase() } else { path.to_string() })
+pub fn key(kind: fs::FsKind, path: &str) -> Key {
+    if kind.windows_names() { path.to_lowercase() } else { path.to_string() }
 }
 
 #[derive(Default)]
 struct Table {
     uploads: HashMap<String, Arc<Upload>>,
-    /// Destinations an upload is being set up for, and its size: taken
-    /// before any file is touched, so two requests never share one.
-    reserved: HashMap<Key, u64>,
+    /// Destinations an upload is being set up for, their filesystem and
+    /// size: taken before any file is touched, so two requests never share one.
+    reserved: HashMap<Key, (u64, u64)>,
     /// Counts [`Uploads::cancel_all`], so an upload set up meanwhile is thrown away.
     epoch: u64,
 }
@@ -180,16 +182,21 @@ pub struct Created {
 }
 
 impl Uploads {
-    /// Checks and starts an upload of `size` bytes to `path` in `place`, for `client`.
-    pub fn create(&self, place: &Place, path: &str, size: u64, replace: bool, client: u64) -> Result<Created> {
+    /// Checks and starts an upload of `size` bytes to the absolute `path`, for `client`.
+    pub fn create(&self, root: &Root, path: &str, size: u64, replace: bool, client: u64) -> Result<Created> {
         let parts = fs::split(path)?;
         let Some((name, folder)) = parts.split_last() else { return Err(FsError::Invalid("no file named".into())) };
-        let space = place.space()?;
+        let path = fs::shown(&parts);
+        // The folders still to be made are on the filesystem of the last one there.
+        let near = root.nearest_dir(folder)?;
+        let space = fs::space_of(near.as_raw_fd()).map_err(|e| FsError::from_io(e, &path))?;
+        drop(near);
         fs::check_name(space.kind, name)?;
         if let Some(max) = space.kind.max_file().filter(|max| size > *max) {
-            return Err(FsError::TooLarge(format!("the {} is {}: files can be at most {} bytes", place.id.word(), space.kind.label(), max)));
+            return Err(FsError::TooLarge(format!("{path} is on {}: files can be at most {max} bytes", space.kind.label())));
         }
-        let key = key(place.id, space.kind, path);
+        let reserve = root.reserve_for(space.dev);
+        let key = key(space.kind, &path);
         let epoch = {
             let mut table = self.table.lock().unwrap();
             // The same browser asking again, as when the answer to its first request was
@@ -205,22 +212,22 @@ impl Uploads {
             if table.reserved.contains_key(&key) || table.uploads.values().any(|u| u.key == key) {
                 return Err(FsError::Exists(format!("{path} is being uploaded already")));
             }
-            let uploading: u64 = table.uploads.values().filter(|u| u.place == place.id).map(|u| u.remaining()).sum();
-            let reserved: u64 = table.reserved.iter().filter(|(k, _)| k.0 == place.id).map(|(_, size)| *size).sum();
+            let uploading: u64 = table.uploads.values().filter(|u| u.dev == space.dev).map(|u| u.remaining()).sum();
+            let reserved: u64 = table.reserved.values().filter(|(dev, _)| *dev == space.dev).map(|(_, size)| *size).sum();
             let pending = uploading.saturating_add(reserved);
-            if size.saturating_add(pending).saturating_add(place.reserve) > space.free {
-                let free = space.free.saturating_sub(place.reserve).saturating_sub(pending);
+            if size.saturating_add(pending).saturating_add(reserve) > space.free {
+                let free = space.free.saturating_sub(reserve).saturating_sub(pending);
                 return Err(FsError::Space(format!("{path} needs {size} bytes and {free} are free")));
             }
-            table.reserved.insert(key.clone(), size);
+            table.reserved.insert(key.clone(), (space.dev, size));
             table.epoch
         };
-        let created = Self::start(place, path, name, folder, size, replace, client, key.clone());
+        let created = Self::start(root, &path, name, folder, size, replace, client, key.clone(), space.dev, reserve);
         let mut table = self.table.lock().unwrap();
         table.reserved.remove(&key);
         let created = created?;
         if table.epoch != epoch && !created.done {
-            // X was pressed, or the service is stopping: the browser that asked is signed out.
+            // The service is stopping.
             created.upload.discard();
             return Err(FsError::NotFound(format!("the upload of {path} was cancelled")));
         }
@@ -232,9 +239,9 @@ impl Uploads {
 
     /// Makes the part file for an upload whose destination is reserved.
     #[allow(clippy::too_many_arguments)]
-    fn start(place: &Place, path: &str, name: &str, folder: &[String], size: u64, replace: bool, client: u64, key: Key) -> Result<Created> {
-        let dir = place.make_dirs(folder)?;
-        match fs::stat_at(dir.as_raw_fd(), name) {
+    fn start(root: &Root, path: &str, name: &str, folder: &[String], size: u64, replace: bool, client: u64, key: Key, dev: u64, reserve: u64) -> Result<Created> {
+        let dir = root.make_dirs(folder)?;
+        match fs::stat_follow(dir.as_raw_fd(), name) {
             Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{path} is a folder"))),
             Ok(_) if !replace => return Err(FsError::Exists(format!("{path} already exists"))),
             _ => {}
@@ -252,10 +259,10 @@ impl Uploads {
         let upload = Arc::new(Upload {
             id,
             client,
-            place: place.id,
             path: path.to_string(),
             key,
-            reserve: place.reserve,
+            dev,
+            reserve,
             size,
             replace,
             name: name.to_string(),
@@ -319,7 +326,7 @@ mod tests {
     use bytes::Bytes;
 
     fn temp(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("gizlet-files-up-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("gizlet-remote-up-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -332,10 +339,9 @@ mod tests {
     #[test]
     fn chunks_resume_from_the_offset_kept_and_the_file_appears_when_complete() {
         let root = temp("resume");
-        let mut place = Place::new(PlaceId::Home, root.clone());
-        place.reserve = 0;
+        let place = Root::new(root.clone());
         let uploads = Uploads::default();
-        let created = uploads.create(&place, "roms/gba/a.gba", 6, false, 1).unwrap();
+        let created = uploads.create(&place, "/roms/gba/a.gba", 6, false, 1).unwrap();
         assert!(!created.done);
         let upload = created.upload;
         let part = root.join(format!("roms/gba/.a.gba.{}.gizlet-part", upload.id));
@@ -356,21 +362,21 @@ mod tests {
     fn checks_names_existing_files_and_room_before_starting() {
         let root = temp("checks");
         std::fs::write(root.join("song.mp3"), "old").unwrap();
-        let mut place = Place::new(PlaceId::Home, root.clone());
-        place.reserve = 0;
+        let mut place = Root::new(root.clone());
         let uploads = Uploads::default();
-        assert_eq!(uploads.create(&place, "song.mp3", 3, false, 1).err().unwrap().code(), "exists");
-        assert_eq!(uploads.create(&place, "../x", 3, false, 1).err().unwrap().code(), "forbidden");
-        assert_eq!(uploads.create(&place, "huge.iso", u64::MAX / 2, false, 1).err().unwrap().code(), "space");
+        assert_eq!(uploads.create(&place, "/song.mp3", 3, false, 1).err().unwrap().code(), "exists");
+        assert_eq!(uploads.create(&place, "/../x", 3, false, 1).err().unwrap().code(), "invalid");
+        assert_eq!(uploads.create(&place, "/huge.iso", u64::MAX / 2, false, 1).err().unwrap().code(), "space");
         // A reserve that takes the whole disk leaves no room for one byte.
         place.reserve = u64::MAX / 4;
-        assert_eq!(uploads.create(&place, "one.bin", 1, false, 1).err().unwrap().code(), "space");
+        place.reserve_dev = Some(std::fs::metadata(&root).map(|m| std::os::unix::fs::MetadataExt::dev(&m)).unwrap());
+        assert_eq!(uploads.create(&place, "/one.bin", 1, false, 1).err().unwrap().code(), "space");
         place.reserve = 0;
-        let replacing = uploads.create(&place, "song.mp3", 3, true, 1).unwrap().upload;
-        assert_eq!(uploads.create(&place, "song.mp3", 3, true, 2).err().unwrap().code(), "exists", "already being uploaded");
+        let replacing = uploads.create(&place, "/song.mp3", 3, true, 1).unwrap().upload;
+        assert_eq!(uploads.create(&place, "/song.mp3", 3, true, 2).err().unwrap().code(), "exists", "already being uploaded");
         runtime().block_on(async { replacing.write(0, Bytes::from_static(b"new")).await.unwrap() });
         assert_eq!(std::fs::read(root.join("song.mp3")).unwrap(), b"new");
-        let empty = uploads.create(&place, "empty.txt", 0, false, 1).unwrap();
+        let empty = uploads.create(&place, "/empty.txt", 0, false, 1).unwrap();
         assert!(empty.done && root.join("empty.txt").is_file());
         let _ = std::fs::remove_dir_all(root);
     }
@@ -378,11 +384,10 @@ mod tests {
     #[test]
     fn two_requests_for_one_destination_never_share_a_part_file() {
         let root = temp("race");
-        let mut place = Place::new(PlaceId::Home, root.clone());
-        place.reserve = 0;
+        let place = Root::new(root.clone());
         let uploads = Arc::new(Uploads::default());
         for round in 0..20 {
-            let path = format!("roms/r{round}/a.gba");
+            let path = format!("/roms/r{round}/a.gba");
             let barrier = Arc::new(std::sync::Barrier::new(4));
             // Four browsers: one asking again would get its own upload back, by design.
             let made: Vec<bool> = (0..4).map(|client| {
@@ -398,27 +403,26 @@ mod tests {
         std::fs::create_dir_all(root.join("stale")).unwrap();
         std::fs::write(root.join("stale/.b.bin.u0123456789ab.gizlet-part"), "old bytes").unwrap();
         std::fs::write(root.join("stale/.b.bin.notes.gizlet-part"), "kept").unwrap();
-        let fresh = uploads.create(&place, "stale/b.bin", 3, false, 1).unwrap().upload;
+        let fresh = uploads.create(&place, "/stale/b.bin", 3, false, 1).unwrap().upload;
         runtime().block_on(async { fresh.write(0, Bytes::from_static(b"new")).await.unwrap() });
         assert_eq!(std::fs::read(root.join("stale/b.bin")).unwrap(), b"new");
         assert!(!root.join("stale/.b.bin.u0123456789ab.gizlet-part").exists(), "a stale part file goes");
         assert!(root.join("stale/.b.bin.notes.gizlet-part").exists(), "only part files of uploads");
         // FAT32, exFAT and NTFS take names whatever their case.
-        assert_eq!(key(PlaceId::Tf2, fs::FsKind::Fat32, "Roms/A.gba"), key(PlaceId::Tf2, fs::FsKind::Fat32, "roms/a.GBA"));
-        assert_ne!(key(PlaceId::Home, fs::FsKind::Ext4, "A.gba"), key(PlaceId::Home, fs::FsKind::Ext4, "a.gba"));
+        assert_eq!(key(fs::FsKind::Fat32, "/media/tf2/Roms/A.gba"), key(fs::FsKind::Fat32, "/media/tf2/roms/a.GBA"));
+        assert_ne!(key(fs::FsKind::Ext4, "/home/A.gba"), key(fs::FsKind::Ext4, "/home/a.gba"));
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn an_upload_cancelled_while_its_last_chunk_is_written_never_names_its_file() {
         let root = temp("cancel-race");
-        let mut place = Place::new(PlaceId::Home, root.clone());
-        place.reserve = 0;
+        let place = Root::new(root.clone());
         let uploads = Uploads::default();
-        let old = uploads.create(&place, "a.bin", 3, true, 1).unwrap().upload;
+        let old = uploads.create(&place, "/a.bin", 3, true, 1).unwrap().upload;
         // Cancelled: its destination is free, and another upload takes it at once.
         uploads.cancel(&old.id);
-        let new = uploads.create(&place, "a.bin", 3, true, 1).unwrap().upload;
+        let new = uploads.create(&place, "/a.bin", 3, true, 1).unwrap().upload;
         assert_ne!(part_name("a.bin", &old.id), part_name("a.bin", &new.id), "never the same part file");
         runtime().block_on(async {
             new.write(0, Bytes::from_static(b"new")).await.unwrap();
@@ -434,17 +438,16 @@ mod tests {
     #[test]
     fn asking_again_gets_the_same_upload_and_cancelling_all_ends_those_being_made() {
         let root = temp("again");
-        let mut place = Place::new(PlaceId::Home, root.clone());
-        place.reserve = 0;
+        let place = Root::new(root.clone());
         let uploads = Uploads::default();
-        let first = uploads.create(&place, "a.bin", 6, false, 1).unwrap().upload;
+        let first = uploads.create(&place, "/a.bin", 6, false, 1).unwrap().upload;
         runtime().block_on(async { first.write(0, Bytes::from_static(b"abc")).await.unwrap() });
         // The answer was lost: the browser asks again and goes on from where it was.
-        let again = uploads.create(&place, "a.bin", 6, false, 1).unwrap().upload;
+        let again = uploads.create(&place, "/a.bin", 6, false, 1).unwrap().upload;
         assert_eq!((again.id.as_str(), again.offset()), (first.id.as_str(), 3));
-        assert_eq!(uploads.create(&place, "a.bin", 6, true, 2).err().unwrap().code(), "exists", "another browser");
+        assert_eq!(uploads.create(&place, "/a.bin", 6, true, 2).err().unwrap().code(), "exists", "another browser");
         // A file of another size from the same browser starts over.
-        let other = uploads.create(&place, "a.bin", 9, false, 1).unwrap().upload;
+        let other = uploads.create(&place, "/a.bin", 9, false, 1).unwrap().upload;
         assert_ne!(other.id, first.id);
         assert!(uploads.get(&first.id).is_none());
         // An upload being set up while every upload is cancelled is not kept.
@@ -457,10 +460,9 @@ mod tests {
     #[test]
     fn a_chunk_that_would_take_the_system_reserve_is_refused() {
         let root = temp("reserve");
-        let mut place = Place::new(PlaceId::Home, root.clone());
-        place.reserve = 0;
+        let place = Root::new(root.clone());
         let uploads = Uploads::default();
-        let upload = uploads.create(&place, "a.bin", 3, false, 1).unwrap().upload;
+        let upload = uploads.create(&place, "/a.bin", 3, false, 1).unwrap().upload;
         // Someone else filled the disk since the upload started.
         let squeezed = Arc::new(Upload { reserve: u64::MAX / 4, ..clone_for_test(&upload) });
         let error = runtime().block_on(async { squeezed.write(0, Bytes::from_static(b"abc")).await }).unwrap_err();
@@ -473,9 +475,9 @@ mod tests {
         Upload {
             id: upload.id.clone(),
             client: upload.client,
-            place: upload.place,
             path: upload.path.clone(),
             key: upload.key.clone(),
+            dev: upload.dev,
             reserve: upload.reserve,
             size: upload.size,
             replace: upload.replace,
@@ -491,11 +493,10 @@ mod tests {
     #[test]
     fn cancelling_deletes_the_part_file() {
         let root = temp("cancel");
-        let mut place = Place::new(PlaceId::Home, root.clone());
-        place.reserve = 0;
+        let place = Root::new(root.clone());
         let uploads = Uploads::default();
-        let a = uploads.create(&place, "a.bin", 10, false, 1).unwrap().upload;
-        let c = uploads.create(&place, "b/c.bin", 10, false, 1).unwrap().upload;
+        let a = uploads.create(&place, "/a.bin", 10, false, 1).unwrap().upload;
+        let c = uploads.create(&place, "/b/c.bin", 10, false, 1).unwrap().upload;
         assert!(uploads.cancel(&a.id).is_some());
         assert!(!root.join(format!(".a.bin.{}.gizlet-part", a.id)).exists());
         assert_eq!(uploads.cancel_all().len(), 1);

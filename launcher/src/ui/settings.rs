@@ -101,6 +101,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         categories(ui, p, app, dt);
         return;
     }
+    if app.remote.qr {
+        remote_qr(ui, p, app);
+        return;
+    }
     p.text_mid(app.t(T::Settings), MARGIN, 27.0, 17.0, Weight::Bold, pal.on_surface_variant);
     p.text_mid(app.t(app.focused_category().title()), MARGIN, 59.0, 32.0, Weight::Display, pal.on_surface);
     chrome::status(p, app);
@@ -145,8 +149,11 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
         Category::Network => snapshot?.ip(),
         Category::Wifi => snapshot?.wifi.as_ref().ok()?.link.ssid.clone(),
         Category::Ssh => {
-            let running = snapshot?.ssh.as_ref().ok()?.running;
-            Some(app.t(if running { T::SshRunning } else { T::SshStopped }).into())
+            let web = app.t(if app.remote.running() { T::RemoteWebOn } else { T::RemoteWebOff });
+            match snapshot.and_then(|s| s.ssh.as_ref().ok()) {
+                Some(ssh) => Some(format!("{web} · {}", app.t(if ssh.running { T::RemoteSshOn } else { T::RemoteSshOff }))),
+                None => Some(web.into()),
+            }
         }
         Category::Display => Some(app.t(if app.settings.theme == Theme::Dark { T::ThemeDark } else { T::ThemeLight }).into()),
         Category::Sound => Some(format!("{:.0}%", *snapshot?.volume.as_ref().ok()? * 100.0)),
@@ -450,4 +457,23 @@ fn switch(p: &Painter, x: f32, cy: f32, on: bool) {
     p.rect(x, cy - h / 2.0, w, h, h / 2.0, if on { pal.primary } else { mix(pal.outline, pal.on_surface_variant, 0.35) });
     let kx = if on { x + w - h / 2.0 } else { x + h / 2.0 };
     p.circle(kx, cy, h / 2.0 - 4.0, rgb(0xffffff));
+}
+
+/// Remote Connection's first address as a QR code over the whole screen,
+/// big enough to scan from across a table.
+fn remote_qr(ui: &mut Ui, p: &mut Painter, app: &App) {
+    let pal = p.colors();
+    p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
+    let addresses = app.remote_addresses();
+    let Some(address) = addresses.first() else { return };
+    let side = (p.h - BOTTOM_H - 170.0).min(p.w - 240.0);
+    let (x, y) = ((p.w - side) / 2.0, 36.0);
+    if let Some(code) = crate::qr::cached(&mut ui.remote_qr, address) {
+        code.draw(p, x, y, side);
+    }
+    let shown = p.fit(address, p.w - MARGIN * 2.0, 28.0, Weight::Display);
+    p.text_center(&shown, p.w / 2.0, y + side + 36.0, 28.0, Weight::Display, rgb(0xffffff));
+    let scan = p.fit(app.t(T::RemoteScan), p.w - MARGIN * 2.0, 20.0, Weight::Regular);
+    p.text_center(&scan, p.w / 2.0, y + side + 70.0, 20.0, Weight::Regular, pal.on_surface_variant);
+    chrome::hints(p, app, &[("B", app.t(T::Close))]);
 }

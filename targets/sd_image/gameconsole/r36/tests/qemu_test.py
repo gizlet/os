@@ -213,6 +213,7 @@ def check_ssh(private, boot_offset, kernel, root, work):
                        stdin=subprocess.DEVNULL, check=True, timeout=30)
         assert back.read_bytes() == payload.read_bytes(), "scp round trip changed the file"
         console.command("rm /home/payload")
+        check_remote(console)
         console.enter("/usr/lib/gizlet/launcher-release start --probe")
         console.expect(b"wifi: Ok(WifiState { on: true")
         console.expect(b'ssh: Ok(SshState { on: true, running: true, keys: Some(1), password: Some("gizlet test") })')
@@ -255,7 +256,7 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.enter("for i in $(seq 30); do [ \"$(hostname)\" = r36s-test ] && break; sleep 1; done; echo \"[$(hostname)]\"")
         console.expect(b"\r\n[r36s-test]\r\n")
         console.expect(PROMPT)
-        check_files(console)
+        check_remote_after_reboot(console)
         # Once imported, the switches stay as the launcher leaves them.
         console.command("/usr/lib/gizlet/gizlet-switch ssh off && /usr/lib/gizlet/gizlet-switch wifi off")
         console.enter("systemctl is-active ssh iwd; /usr/lib/gizlet/gizlet-switch ssh")
@@ -272,6 +273,8 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.enter("sleep 5; systemctl is-active ssh iwd; /usr/lib/gizlet/gizlet-switch timezone")
         console.expect(b"\r\ninactive\r\ninactive\r\nAmerica/New_York\r\n")
         console.expect(PROMPT)
+        # Remote Connection, turned off, stays off.
+        expect_lines(console, "systemctl is-active gizlet-remote.service; gizlet remote", b"inactive", b"web remote: off", b"service: not running")
         console.enter("date +%Z | grep -qx -e EST -e EDT && echo restored-zone; /usr/lib/gizlet/launcher-release start --probe")
         console.expect(b"\r\nrestored-zone\r\n")
         console.expect(b'clock: Ok(ClockState { zone: "America/New_York", automatic: Some(Unavailable), synced: ')
@@ -289,64 +292,57 @@ def check_ssh(private, boot_offset, kernel, root, work):
           "also after a reboot; mDNS runs with Wi-Fi; key and password logins and scp work")
 
 
-def start_files(console, cli):
-    """Starts Wi-Fi Transfer's service with CLI, in the sandbox the Launcher uses, its input on fd 9 of the shell."""
-    console.command("rm -f /tmp/files.in /tmp/files.out; mkfifo /tmp/files.in")
-    console.command(f"({cli} files start < /tmp/files.in > /tmp/files.out 2> /tmp/files.err &); exec 9> /tmp/files.in")
-    console.command("""echo '{"hello":{"device":"r36s-test","profile":"Default","home":"/home"}}' >&9""")
-    expect_lines(console, "for i in $(seq 30); do grep -q ready /tmp/files.out && break; sleep 1; done; "
-                          "grep -o '\"urls\":\\[[^]]*\\]' /tmp/files.out | head -n 1; systemctl is-active gizlet-files.service",
-                 b'"urls":["http://10.0.2.15"]', b"active")
-    console.command("pid=$(systemctl show -p MainPID --value gizlet-files.service); "
-                    "code=$(sed -n 's/.*\"code\":\"\\([0-9]*\\)\".*/\\1/p' /tmp/files.out | tail -n 1)")
-
-
-def stop_files(console):
-    """Closes the service's input: it deletes unfinished uploads and exits, and its unit goes."""
-    expect_lines(console, "exec 9>&-; for i in $(seq 15); do systemctl -q is-active gizlet-files.service || break; sleep 1; done; "
-                          "systemctl is-active gizlet-files.service; cat /tmp/files.err",
-                 b"inactive")
-
-
-def check_files(console):
-    """Wi-Fi Transfer's service in its sandbox: it sees the home folder and nothing else of /data or the
-    profile, answers only its own addresses, pairs with the access code, takes an upload into /home,
-    and deletes an unfinished one when its input closes. From a release under /data, it sees only that release."""
-    start_files(console, "gizlet")
-    expect_lines(console, "ls -A /proc/$pid/root/data | wc -l; test -d /data/device/settings && echo data-here; "
-                          "test -s /run/gizlet/profile.id && test ! -e /proc/$pid/root/run/gizlet/profile.id && echo profile-hidden; "
-                          "test -d /proc/$pid/root/home && echo home-seen; "
-                          "grep -q '^CapBnd:.*' /proc/$pid/status && "
-                          "[ $(( 0x$(sed -n 's/^CapBnd:[[:space:]]*//p' /proc/$pid/status) >> 19 & 1 )) = 0 ] && echo no-ptrace",
-                 b"0", b"data-here", b"profile-hidden", b"home-seen", b"no-ptrace")
+def check_remote(console):
+    """Remote Connection: `gizlet remote on` starts its web page as root on port 80 at the device's
+    address. It lists any folder, refuses a change from another page, takes an upload, installs a
+    package uploaded to be installed and tells the Launcher, uninstalls it, and serves its own log.
+    It is left on for check_remote_after_reboot."""
+    expect_lines(console, "gizlet remote on; for i in $(seq 30); do systemctl -q is-active gizlet-remote.service && "
+                          "[ -s /run/gizlet/remote.json ] && break; sleep 1; done; systemctl is-active gizlet-remote.service; "
+                          "cat /data/device/settings/remote.json; echo; gizlet remote | grep -x 'address: http://10.0.2.15'",
+                 b"active", b'{"enabled":true}', b"address: http://10.0.2.15")
     web = "http://10.0.2.15"
-    curl = f"curl -qsS --max-time 10 -b /tmp/jar -c /tmp/jar -H 'Origin: {web}' -H 'Content-Type: application/json'"
+    curl = "curl -qsS --max-time 60 -H 'Content-Type: application/json'"
     status = "-o /dev/null -w '%{http_code}\\n'"
-    expect_lines(console, f"rm -f /tmp/jar; curl -qsS {status} -H 'Host: evil.example' {web}/api/places; "
-                          f"curl -qsS {status} {web}/api/places; "
-                          f"{curl} {status} -d '{{\"code\":\"wrong\"}}' {web}/api/pair; "
-                          f"{curl} {status} -d '{{\"code\":\"'$code'\"}}' {web}/api/pair; "
-                          f"curl -qsS -b /tmp/jar {status} '{web}/api/list?place=home&path=..%2F..'",
-                 b"421", b"401", b"401", b"204", b"403")
-    expect_lines(console, f"id=$({curl} -d '{{\"place\":\"home\",\"path\":\"Music/qemu.txt\",\"size\":6}}' {web}/api/uploads "
+    expect_lines(console, f"curl -qsS {status} {web}/; "
+                          f"{curl} '{web}/api/list?path=%2Fdata%2Fdevice%2Fsettings' | grep -o '\"name\":\"remote.json\"'; "
+                          f"{curl} {status} -H 'Origin: http://evil.example' -d '{{\"path\":\"/home/evil\"}}' {web}/api/mkdir",
+                 b"200", b'"name":"remote.json"', b"403")
+    manifest = {
+        "schema": 1, "id": "dev.gizlet.test-remote", "name": "Remote", "version": "0.1.0", "runtime": 1,
+        "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/hello.sh",
+    }
+    send(console, gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644), "bin/hello.sh": (b"#!/bin/sh\necho remote\n", 0o755)}),
+         "/tmp/remote.gzl")
+    package = "/data/device/remote-uploads/remote.gzl"
+    expect_lines(console, "size=$(stat -c %s /tmp/remote.gzl); "
+                          f"id=$({curl} -d '{{\"path\":\"{package}\",\"size\":'$size',\"replace\":true}}' {web}/api/uploads "
                           "| sed -n 's/.*\"id\":\"\\([a-z0-9]*\\)\".*/\\1/p'); "
-                          f"printf 'hello!' | {curl} -X PUT -H 'Content-Range: bytes 0-5/6' --data-binary @- {web}/api/uploads/$id | grep -o '\"done\":true'; "
-                          "cat /home/Music/qemu.txt; echo; "
-                          f"{curl} {status} -d '{{\"place\":\"home\",\"path\":\"half.bin\",\"size\":100}}' {web}/api/uploads; "
-                          "ls -A /home | grep -q '^\\.half\\.bin\\..*\\.gizlet-part$' && echo part-kept",
-                 b'"done":true', b"hello!", b"201", b"part-kept")
-    stop_files(console)
-    expect_lines(console, "ls -A /home | grep -q 'gizlet-part' || echo part-gone; rm -r /home/Music", b"part-gone")
-    # An updated Launcher runs from /data: its release, and nothing else there, is in the sandbox.
-    console.command("mkdir -p /data/device/files-test/bin && cp /usr/lib/gizlet/launcher/bin/cli /data/device/files-test/bin/")
-    start_files(console, "/data/device/files-test/bin/cli")
-    expect_lines(console, "ls -A /proc/$pid/root/data; ls -A /proc/$pid/root/data/device; "
-                          "test -x /proc/$pid/root/data/device/files-test/bin/cli && echo release-seen",
-                 b"device", b"files-test", b"release-seen")
-    stop_files(console)
-    console.command("rm -r /data/device/files-test /tmp/jar /tmp/files.in /tmp/files.out /tmp/files.err")
-    print("Wi-Fi Transfer's service runs sandboxed: /data and the profile hidden, only its own addresses and pairs answered, "
-          "an upload lands in /home and an unfinished one goes when its input closes")
+                          f"{curl} -X PUT -H \"Content-Range: bytes 0-$((size - 1))/$size\" --data-binary @/tmp/remote.gzl {web}/api/uploads/$id "
+                          "| grep -o '\"done\":true'; "
+                          f"{curl} -d '{{\"path\":\"{package}\"}}' {web}/api/install | grep -o '\"id\":\"dev.gizlet.test-remote\"'; "
+                          f"gizlet list | cut -f1 | grep -x dev.gizlet.test-remote; test -e {package} || echo upload-gone; "
+                          "grep -o '\"event\":\"installed\"' /run/gizlet/remote-notice.json",
+                 b'"done":true', b'"id":"dev.gizlet.test-remote"', b"dev.gizlet.test-remote", b"upload-gone", b'"event":"installed"')
+    expect_lines(console, f"{curl} -X POST {web}/api/apps/dev.gizlet.test-remote/uninstall | grep -o '\"removed\":\"Remote\"'; "
+                          "gizlet list | grep -c test-remote; "
+                          f"{curl} '{web}/api/logs?unit=gizlet-remote.service&download=1' | grep -c 'installed dev.gizlet.test-remote 0.1.0'",
+                 b'"removed":"Remote"', b"0", b"1")
+    console.command("rm /tmp/remote.gzl")
+    print("Remote Connection serves the whole file system on port 80 once turned on, installs a package uploaded to it, "
+          "uninstalls it, tells the Launcher and serves its log")
+
+
+def check_remote_after_reboot(console):
+    """Remote Connection was left on, so boot started it again; turning it off stops it, and it stays off."""
+    expect_lines(console, "for i in $(seq 60); do systemctl -q is-active gizlet-remote.service && [ -s /run/gizlet/remote.json ] && break; "
+                          "sleep 1; done; systemctl is-active gizlet-remote.service; "
+                          "curl -qsS --max-time 10 -o /dev/null -w '%{http_code}\\n' http://10.0.2.15/api/info",
+                 b"active", b"200")
+    expect_lines(console, "gizlet remote off; systemctl is-active gizlet-remote.service; cat /data/device/settings/remote.json; echo; "
+                          "curl -qsS --max-time 5 http://10.0.2.15/ >/dev/null 2>&1 || echo refused",
+                 b"web remote: off", b"inactive", b'{"enabled":false}', b"refused")
+    print("Remote Connection, left on, starts again at boot, and stops when turned off")
 
 
 def gzl(files, listed=None):

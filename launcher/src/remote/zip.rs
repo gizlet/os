@@ -224,7 +224,7 @@ fn dos_time(mtime: i64) -> (u16, u16) {
         return (0, (1 << 5) | 1);
     }
     let rest = mtime.rem_euclid(86_400);
-    let time = ((rest / 3600) << 11 | (rest % 3600 / 60) << 5 | (rest % 60) / 2) as u16;
+    let time = ((rest / 3600) << 11 | (rest % 3600 / 60) << 5 | ((rest % 60) / 2)) as u16;
     let date = (((y - 1980).min(127) as u32) << 9 | m << 5 | d) as u16;
     (time, date)
 }

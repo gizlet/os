@@ -1,10 +1,10 @@
-//! The two places Wi-Fi Transfer reaches, and every way into them.
+//! The handheld's files, as the web page reaches them: every path is
+//! absolute, from the service's root (`/` on Gizlet OS).
 //!
-//! A path is relative to its place's root, `/`-separated, with no empty,
-//! `.` or `..` component. Each component is opened from the one before with
-//! `O_NOFOLLOW`, so a symbolic link anywhere in a path is refused instead of
-//! followed, and nothing outside the root is reachable. Listings show only
-//! folders and regular files.
+//! A path is `/`-separated with no empty, `.` or `..` component. Each
+//! component is opened from the one before, following symbolic links as a
+//! shell does. Deleting never follows a link, and never descends into another
+//! filesystem mounted below the folder deleted.
 
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -13,9 +13,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The data partition keeps this much free for the system: the home folder
-/// shares it with `/data/device`.
-pub const HOME_RESERVE: u64 = 256 << 20;
+/// The data partition keeps this much free for the system.
+pub const DATA_RESERVE: u64 = 256 << 20;
 /// FAT32's largest file.
 pub const FAT32_MAX_FILE: u64 = (4 << 30) - 1;
 /// The longest name most filesystems take, in bytes.
@@ -25,12 +24,10 @@ pub const PART_SUFFIX: &str = ".gizlet-part";
 /// A folder's items are counted up to this.
 const COUNT_LIMIT: u32 = 10_000;
 
-pub use super::PlaceId;
-
-/// Why an operation on a place failed, as the web page's error codes.
+/// Why an operation failed, as the web page's error codes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsError {
-    /// Outside the place, through a symbolic link, or not a folder or regular file.
+    /// Not permitted, on a read-only filesystem, or not a folder or regular file.
     Forbidden(String),
     NotFound(String),
     Exists(String),
@@ -68,14 +65,16 @@ impl FsError {
     /// An error from the system, for `what`.
     pub fn from_io(error: io::Error, what: &str) -> FsError {
         match error.raw_os_error() {
-            Some(libc::ENOENT) | Some(libc::ENOTDIR) => FsError::NotFound(format!("{what} does not exist")),
-            Some(libc::ELOOP) | Some(libc::EMLINK) => FsError::Forbidden(format!("{what} is a symbolic link")),
+            Some(libc::ENOENT) => FsError::NotFound(format!("{what} does not exist")),
+            Some(libc::ENOTDIR) => FsError::NotFound(format!("{what} is not a folder")),
+            Some(libc::ELOOP) => FsError::Forbidden(format!("{what}: too many symbolic links")),
             Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => FsError::Exists(format!("{what} already exists")),
             Some(libc::ENOSPC) | Some(libc::EDQUOT) => FsError::Space(format!("no room for {what}")),
             Some(libc::EFBIG) => FsError::TooLarge(format!("{what} is too large for this filesystem")),
             Some(libc::ENAMETOOLONG) => FsError::Name(format!("the name of {what} is too long")),
             Some(libc::EINVAL) | Some(libc::EILSEQ) => FsError::Name(format!("the filesystem does not take the name of {what}")),
-            Some(libc::EACCES) | Some(libc::EPERM) | Some(libc::EROFS) => FsError::Forbidden(format!("{what}: {error}")),
+            Some(libc::EROFS) => FsError::Forbidden(format!("{what}: read-only file system")),
+            Some(libc::EACCES) | Some(libc::EPERM) | Some(libc::EBUSY) | Some(libc::EXDEV) => FsError::Forbidden(format!("{what}: {error}")),
             _ => FsError::Io(format!("{what}: {error}")),
         }
     }
@@ -83,7 +82,7 @@ impl FsError {
 
 pub type Result<T> = std::result::Result<T, FsError>;
 
-/// The kind of filesystem a place is on, for its limits.
+/// The kind of filesystem a folder is on, for its limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsKind {
     Ext4,
@@ -114,80 +113,84 @@ impl FsKind {
     }
 }
 
-/// A place: its root, and how much of its filesystem stays free.
+/// Where paths start, and which filesystem keeps room for the system.
 #[derive(Clone, Debug)]
-pub struct Place {
-    pub id: PlaceId,
-    pub root: PathBuf,
+pub struct Root {
+    pub path: PathBuf,
+    /// Bytes the filesystem with the device ID `reserve_dev` keeps free.
     pub reserve: u64,
+    pub reserve_dev: Option<u64>,
 }
 
-/// Free and total bytes, and the filesystem.
+/// Free and total bytes, the filesystem, and its device ID.
 #[derive(Clone, Copy, Debug)]
 pub struct Space {
     pub free: u64,
     pub total: u64,
     pub kind: FsKind,
+    pub dev: u64,
 }
 
-impl Place {
-    pub fn new(id: PlaceId, root: PathBuf) -> Place {
-        let reserve = if id == PlaceId::Home { HOME_RESERVE } else { 0 };
-        Place { id, root, reserve }
+impl Root {
+    pub fn new(path: PathBuf) -> Root {
+        Root { path, reserve: 0, reserve_dev: None }
     }
 
-    /// Whether the place is there: the home folder always, the TF2 card while mounted.
-    pub fn present(&self) -> bool {
-        match self.id {
-            PlaceId::Home => self.root.is_dir(),
-            PlaceId::Tf2 => mounted(&self.root),
+    /// The filesystem holding `data` keeps [`DATA_RESERVE`] free.
+    pub fn reserving(mut self, data: &Path) -> Root {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(data) {
+            self.reserve = DATA_RESERVE;
+            self.reserve_dev = Some(meta.dev());
         }
+        self
+    }
+
+    /// What the filesystem with the device ID `dev` keeps free.
+    pub fn reserve_for(&self, dev: u64) -> u64 {
+        if self.reserve_dev == Some(dev) { self.reserve } else { 0 }
     }
 
     pub fn open_root(&self) -> Result<OwnedFd> {
-        if !self.present() {
-            return Err(FsError::NotFound(format!("the {} is not there", self.label())));
-        }
-        open_path(None, &self.root, libc::O_DIRECTORY).map_err(|e| FsError::from_io(e, self.label()))
+        open_path(None, &self.path, libc::O_DIRECTORY).map_err(|e| FsError::from_io(e, "/"))
     }
 
-    fn label(&self) -> &'static str {
-        match self.id {
-            PlaceId::Home => "home folder",
-            PlaceId::Tf2 => "TF2 card",
-        }
-    }
-
-    pub fn space(&self) -> Result<Space> {
-        let root = self.open_root()?;
-        space_of(root.as_raw_fd()).map_err(|e| FsError::from_io(e, self.label()))
-    }
-
-    /// The folder at `parts`, opened from the root without following links.
+    /// The folder at `parts`.
     pub fn open_dir(&self, parts: &[String]) -> Result<OwnedFd> {
         let mut dir = self.open_root()?;
         for (i, part) in parts.iter().enumerate() {
-            dir = open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .map_err(|e| refused(dir.as_raw_fd(), part, e, &shown(&parts[..=i])))?;
+            dir = open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY).map_err(|e| FsError::from_io(e, &shown(&parts[..=i])))?;
+        }
+        Ok(dir)
+    }
+
+    /// The deepest folder of `parts` that exists: where a new path's room is.
+    pub fn nearest_dir(&self, parts: &[String]) -> Result<OwnedFd> {
+        let mut dir = self.open_root()?;
+        for (i, part) in parts.iter().enumerate() {
+            match open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY) {
+                Ok(next) => dir = next,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
+                Err(e) => return Err(FsError::from_io(e, &shown(&parts[..=i]))),
+            }
         }
         Ok(dir)
     }
 
     /// The folder at `parts`, creating the folders missing on the way.
     pub fn make_dirs(&self, parts: &[String]) -> Result<OwnedFd> {
-        let kind = self.space()?.kind;
         let mut dir = self.open_root()?;
         for (i, part) in parts.iter().enumerate() {
             let what = shown(&parts[..=i]);
-            dir = match open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY | libc::O_NOFOLLOW) {
+            dir = match open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY) {
                 Ok(next) => next,
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-                    check_name(kind, part)?;
+                    check_name(space_of(dir.as_raw_fd()).map(|s| s.kind).unwrap_or(FsKind::Other), part)?;
                     mkdir_at(dir.as_raw_fd(), part).or_else(|e| if e.raw_os_error() == Some(libc::EEXIST) { Ok(()) } else { Err(e) })
                         .map_err(|e| FsError::from_io(e, &what))?;
-                    open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| FsError::from_io(e, &what))?
+                    open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY).map_err(|e| FsError::from_io(e, &what))?
                 }
-                Err(e) => return Err(refused(dir.as_raw_fd(), part, e, &what)),
+                Err(e) => return Err(FsError::from_io(e, &what)),
             };
         }
         Ok(dir)
@@ -199,7 +202,7 @@ impl Place {
         let dir = self.open_dir(folder)?;
         let what = shown(parts);
         // Not blocking, so a FIFO is refused rather than waited on.
-        let fd = open_at(dir.as_raw_fd(), name, libc::O_NOFOLLOW | libc::O_NONBLOCK).map_err(|e| refused(dir.as_raw_fd(), name, e, &what))?;
+        let fd = open_at(dir.as_raw_fd(), name, libc::O_NONBLOCK).map_err(|e| FsError::from_io(e, &what))?;
         let stat = fstat(fd.as_raw_fd()).map_err(|e| FsError::from_io(e, &what))?;
         if !stat.file {
             return Err(FsError::Forbidden(format!("{what} is not a regular file")));
@@ -208,32 +211,19 @@ impl Place {
     }
 }
 
-/// Why `name` in `dir` could not be opened: a symbolic link is refused
-/// (systems differ in the error they give for one), anything else as it failed.
-fn refused(dir: RawFd, name: &str, error: io::Error, what: &str) -> FsError {
-    let link = {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        c_name(name).is_ok_and(|c| unsafe { libc::fstatat(dir, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0
-            && st.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFLNK as u32)
-    };
-    if link {
-        FsError::Forbidden(format!("{what} is a symbolic link"))
-    } else if error.raw_os_error() == Some(libc::ENOTDIR) {
-        FsError::NotFound(format!("{what} is not a folder"))
-    } else {
-        FsError::from_io(error, what)
-    }
-}
-
-/// Splits a path from the web page into its components.
+/// Splits an absolute path from the web page into its components.
 pub fn split(path: &str) -> Result<Vec<String>> {
-    if path.is_empty() {
+    let Some(rest) = path.strip_prefix('/') else {
+        return Err(FsError::Invalid(format!("{path:?} is not an absolute path")));
+    };
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() {
         return Ok(Vec::new());
     }
     let mut parts = Vec::new();
-    for part in path.split('/') {
+    for part in rest.split('/') {
         if part.is_empty() || part == "." || part == ".." {
-            return Err(FsError::Forbidden(format!("{path} leaves its place")));
+            return Err(FsError::Invalid(format!("{path} has an empty, . or .. component")));
         }
         if part.contains('\0') {
             return Err(FsError::Invalid("a path cannot hold NUL".into()));
@@ -246,9 +236,9 @@ pub fn split(path: &str) -> Result<Vec<String>> {
     Ok(parts)
 }
 
-/// How a path reads to people: its components joined with `/`.
+/// How a path reads to people: absolute.
 pub fn shown(parts: &[String]) -> String {
-    parts.join("/")
+    format!("/{}", parts.join("/"))
 }
 
 /// Whether `name` can be created on a `kind` filesystem.
@@ -270,11 +260,12 @@ pub fn check_name(kind: FsKind, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// What `fstat` says of a file.
+/// What `stat` says of a file.
 #[derive(Clone, Copy, Debug)]
 pub struct Stat {
     pub dir: bool,
     pub file: bool,
+    pub link: bool,
     pub size: u64,
     pub modified: SystemTime,
     pub dev: u64,
@@ -283,9 +274,6 @@ pub struct Stat {
 
 fn stat_of(st: &libc::stat) -> Stat {
     let kind = st.st_mode as u32 & libc::S_IFMT as u32;
-    #[cfg(target_os = "linux")]
-    let (secs, nanos) = (st.st_mtime, st.st_mtime_nsec);
-    #[cfg(not(target_os = "linux"))]
     let (secs, nanos) = (st.st_mtime, st.st_mtime_nsec);
     let modified = if secs >= 0 {
         UNIX_EPOCH + Duration::new(secs as u64, nanos.clamp(0, 999_999_999) as u32)
@@ -295,6 +283,7 @@ fn stat_of(st: &libc::stat) -> Stat {
     Stat {
         dir: kind == libc::S_IFDIR as u32,
         file: kind == libc::S_IFREG as u32,
+        link: kind == libc::S_IFLNK as u32,
         size: st.st_size.max(0) as u64,
         modified,
         dev: st.st_dev as u64,
@@ -310,14 +299,35 @@ pub fn fstat(fd: RawFd) -> io::Result<Stat> {
     Ok(stat_of(&st))
 }
 
-/// `name` in the folder `dir`, without following a link.
+/// `name` in the folder `dir`, the link itself where it is one.
 pub fn stat_at(dir: RawFd, name: &str) -> io::Result<Stat> {
+    stat_flags(dir, name, libc::AT_SYMLINK_NOFOLLOW)
+}
+
+/// `name` in the folder `dir`, or what it links to.
+pub fn stat_follow(dir: RawFd, name: &str) -> io::Result<Stat> {
+    stat_flags(dir, name, 0)
+}
+
+fn stat_flags(dir: RawFd, name: &str, flags: i32) -> io::Result<Stat> {
     let name = c_name(name)?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(dir, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+    if unsafe { libc::fstatat(dir, name.as_ptr(), &mut st, flags) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(stat_of(&st))
+}
+
+/// Where the link `name` in `dir` points.
+pub fn read_link_at(dir: RawFd, name: &str) -> Option<String> {
+    let name = c_name(name).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe { libc::readlinkat(dir, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn c_name(name: &str) -> io::Result<CString> {
@@ -397,15 +407,12 @@ pub fn rename_noreplace_at(dir: RawFd, from: &str, to: &str) -> io::Result<()> {
     rename_at(dir, from, to)
 }
 
-/// Renames the folder or regular file `old` in `dir` to `new`, never over
-/// another item. Changing only the case of a name on a card that ignores case
-/// finds the item itself under the new name, which is allowed.
+/// Renames `old` in `dir` to `new`, never over another item. Changing only
+/// the case of a name on a card that ignores case finds the item itself under
+/// the new name, which is allowed.
 pub fn rename_entry(dir: RawFd, old: &str, new: &str, what: &str) -> Result<()> {
     let _names = NAMES.lock().unwrap();
     let source = stat_at(dir, old).map_err(|e| FsError::from_io(e, what))?;
-    if !source.dir && !source.file {
-        return Err(FsError::Forbidden(format!("{what} is not a folder or a regular file")));
-    }
     match stat_at(dir, new) {
         Ok(existing) if (existing.dev, existing.ino) == (source.dev, source.ino) => rename_at(dir, old, new),
         Ok(_) => return Err(FsError::Exists(format!("{new} already exists"))),
@@ -458,8 +465,9 @@ pub fn names(dir: RawFd) -> io::Result<Vec<String>> {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Entry {
     pub name: String,
+    /// A folder, or a link to one.
     pub dir: bool,
-    /// A file's size.
+    /// A regular file's size, or that of the file it links to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
     /// How many visible items a folder holds, up to [`COUNT_LIMIT`].
@@ -467,51 +475,65 @@ pub struct Entry {
     pub items: Option<u32>,
     /// RFC 3339, UTC.
     pub modified: String,
+    /// Where a symbolic link points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// Neither a folder nor a regular file: a device, socket, FIFO or broken link.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub special: bool,
 }
 
-/// The folders and regular files in `dir`, unfinished uploads left out.
+/// Everything in `dir`, links shown as what they point to; unfinished uploads left out.
 pub fn list(dir: RawFd) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for name in names(dir)? {
         if name.ends_with(PART_SUFFIX) {
             continue;
         }
-        let Ok(stat) = stat_at(dir, &name) else { continue };
+        let Ok(own) = stat_at(dir, &name) else { continue };
+        let link = own.link.then(|| read_link_at(dir, &name)).flatten();
+        let stat = if own.link { stat_follow(dir, &name).unwrap_or(own) } else { own };
+        let modified = rfc3339(stat.modified);
         if stat.dir {
-            let items = open_at(dir, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW).ok()
+            let items = open_at(dir, &name, libc::O_DIRECTORY).ok()
                 .and_then(|sub| names(sub.as_raw_fd()).ok())
                 .map(|names| names.iter().filter(|n| !n.starts_with('.')).take(COUNT_LIMIT as usize).count() as u32);
-            entries.push(Entry { name, dir: true, size: None, items: Some(items.unwrap_or(0)), modified: rfc3339(stat.modified) });
+            entries.push(Entry { name, dir: true, size: None, items, modified, link, special: false });
         } else if stat.file {
-            entries.push(Entry { name, dir: false, size: Some(stat.size), items: None, modified: rfc3339(stat.modified) });
+            entries.push(Entry { name, dir: false, size: Some(stat.size), items: None, modified, link, special: false });
+        } else {
+            entries.push(Entry { name, dir: false, size: None, items: None, modified, link, special: true });
         }
     }
     Ok(entries)
 }
 
 /// Deletes `name` in `dir`, with everything in it if it is a folder. Links
-/// are removed themselves, never followed.
+/// are removed themselves, never followed, and a filesystem mounted below is
+/// refused rather than emptied.
 pub fn remove(dir: RawFd, name: &str) -> io::Result<()> {
     let stat = stat_at(dir, name)?;
-    if stat.dir {
-        let sub = open_at(dir, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-        for child in names(sub.as_raw_fd())? {
-            remove(sub.as_raw_fd(), &child)?;
-        }
-        unlink_at(dir, name, true)
-    } else {
-        unlink_at(dir, name, false)
+    if !stat.dir {
+        return unlink_at(dir, name, false);
     }
+    if stat.dev != fstat(dir)?.dev {
+        return Err(io::Error::from_raw_os_error(libc::EBUSY));
+    }
+    let sub = open_at(dir, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+    for child in names(sub.as_raw_fd())? {
+        remove(sub.as_raw_fd(), &child)?;
+    }
+    unlink_at(dir, name, true)
 }
 
-/// Free and total bytes of the filesystem holding `fd`, and its kind.
+/// Free and total bytes of the filesystem holding `fd`, its kind and device ID.
 pub fn space_of(fd: RawFd) -> io::Result<Space> {
     let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatvfs(fd, &mut vfs) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let unit = vfs.f_frsize as u64;
-    Ok(Space { free: vfs.f_bavail as u64 * unit, total: vfs.f_blocks as u64 * unit, kind: fs_kind(fd) })
+    Ok(Space { free: vfs.f_bavail as u64 * unit, total: vfs.f_blocks as u64 * unit, kind: fs_kind(fd), dev: fstat(fd)?.dev })
 }
 
 #[cfg(target_os = "linux")]
@@ -545,7 +567,7 @@ fn fs_kind(fd: RawFd) -> FsKind {
 }
 
 /// Whether a filesystem is mounted at `path` itself, not just the folder under it.
-fn mounted(path: &Path) -> bool {
+pub fn mounted(path: &Path) -> bool {
     let (Ok(here), Some(parent)) = (std::fs::symlink_metadata(path), path.parent()) else { return false };
     let Ok(above) = std::fs::metadata(parent) else { return false };
     use std::os::unix::fs::MetadataExt;
@@ -578,7 +600,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("gizlet-files-fs-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("gizlet-remote-fs-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -589,37 +611,40 @@ mod tests {
     }
 
     #[test]
-    fn paths_stay_inside_their_place() {
-        assert_eq!(split("").unwrap(), Vec::<String>::new());
-        assert_eq!(split("roms/gba/a.gba").unwrap(), ["roms", "gba", "a.gba"]);
-        for bad in ["/etc", "a//b", "a/../b", "..", "./a", "a/"] {
-            assert_eq!(split(bad).unwrap_err().code(), "forbidden", "{bad}");
+    fn paths_are_absolute_and_plain() {
+        assert_eq!(split("/").unwrap(), Vec::<String>::new());
+        assert_eq!(split("/media/tf2/roms/").unwrap(), ["media", "tf2", "roms"]);
+        for bad in ["etc", "", "/a//b", "/a/../b", "/..", "/./a"] {
+            assert_eq!(split(bad).unwrap_err().code(), "invalid", "{bad}");
         }
-        assert_eq!(split(&"x".repeat(256)).unwrap_err().code(), "name");
+        assert_eq!(split(&format!("/{}", "x".repeat(256))).unwrap_err().code(), "name");
+        assert_eq!(shown(&parts("/data/device")), "/data/device");
+        assert_eq!(shown(&[]), "/");
     }
 
     #[test]
-    fn symbolic_links_are_refused_anywhere_in_a_path() {
+    fn links_are_followed_and_listed_with_their_target() {
         let root = temp("links");
-        let outside = temp("links-outside");
-        std::fs::write(outside.join("secret"), "x").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
-        std::os::unix::fs::symlink(outside.join("secret"), root.join("secret")).unwrap();
         std::fs::create_dir(root.join("music")).unwrap();
         std::fs::write(root.join("music/a.mp3"), "abc").unwrap();
-        let place = Place::new(PlaceId::Home, root.clone());
-        assert_eq!(place.open_dir(&parts("out")).unwrap_err().code(), "forbidden");
-        assert_eq!(place.open_file(&parts("out/secret")).unwrap_err().code(), "forbidden");
-        assert_eq!(place.open_file(&parts("secret")).unwrap_err().code(), "forbidden");
-        assert_eq!(place.open_file(&parts("music")).unwrap_err().code(), "forbidden");
-        assert_eq!(place.open_file(&parts("missing")).unwrap_err().code(), "not_found");
-        let (_, stat) = place.open_file(&parts("music/a.mp3")).unwrap();
+        std::os::unix::fs::symlink("music", root.join("tunes")).unwrap();
+        std::os::unix::fs::symlink("music/a.mp3", root.join("song")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("broken")).unwrap();
+        let r = Root::new(root.clone());
+        let (_, stat) = r.open_file(&parts("/tunes/a.mp3")).unwrap();
         assert_eq!(stat.size, 3);
-        // Links, like other special files, are not listed.
-        let names: Vec<String> = list(place.open_root().unwrap().as_raw_fd()).unwrap().into_iter().map(|e| e.name).collect();
-        assert_eq!(names, ["music"]);
+        assert_eq!(r.open_file(&parts("/song")).unwrap().1.size, 3);
+        assert_eq!(r.open_file(&parts("/music")).unwrap_err().code(), "forbidden");
+        assert_eq!(r.open_file(&parts("/missing")).unwrap_err().code(), "not_found");
+        let mut entries = list(r.open_root().unwrap().as_raw_fd()).unwrap();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let shown: Vec<(&str, bool, Option<&str>, bool)> = entries.iter().map(|e| (e.name.as_str(), e.dir, e.link.as_deref(), e.special)).collect();
+        assert_eq!(shown, [("broken", false, Some("missing"), true), ("music", true, None, false), ("song", false, Some("music/a.mp3"), false), ("tunes", true, Some("music"), false)]);
+        assert_eq!(entries[2].size, Some(3));
+        // Deleting a link deletes the link, not what it points to.
+        remove(r.open_root().unwrap().as_raw_fd(), "tunes").unwrap();
+        assert!(root.join("music/a.mp3").exists());
         let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(outside);
     }
 
     #[test]
@@ -627,8 +652,10 @@ mod tests {
         let root = temp("fifo");
         let path = CString::new(root.join("pipe").to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
-        let place = Place::new(PlaceId::Home, root.clone());
-        assert_eq!(place.open_file(&parts("pipe")).unwrap_err().code(), "forbidden");
+        let r = Root::new(root.clone());
+        assert_eq!(r.open_file(&parts("/pipe")).unwrap_err().code(), "forbidden");
+        let entries = list(r.open_root().unwrap().as_raw_fd()).unwrap();
+        assert!(entries[0].special);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -640,7 +667,7 @@ mod tests {
         std::fs::write(root.join("music/.b"), "b").unwrap();
         std::fs::write(root.join(".a.gba.gizlet-part"), "").unwrap();
         std::fs::write(root.join(".hidden"), "h").unwrap();
-        let mut entries = list(Place::new(PlaceId::Home, root.clone()).open_root().unwrap().as_raw_fd()).unwrap();
+        let mut entries = list(Root::new(root.clone()).open_root().unwrap().as_raw_fd()).unwrap();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, [".hidden", "music"]);
@@ -652,12 +679,13 @@ mod tests {
     #[test]
     fn make_dirs_creates_the_missing_folders_and_remove_deletes_trees() {
         let root = temp("dirs");
-        let place = Place::new(PlaceId::Home, root.clone());
-        place.make_dirs(&parts("a/b/c")).unwrap();
+        let r = Root::new(root.clone());
+        assert_eq!(r.nearest_dir(&parts("/a/b/c")).map(|fd| fstat(fd.as_raw_fd()).unwrap().ino).unwrap(), fstat(r.open_root().unwrap().as_raw_fd()).unwrap().ino);
+        r.make_dirs(&parts("/a/b/c")).unwrap();
         assert!(root.join("a/b/c").is_dir());
         std::fs::write(root.join("a/b/c/f"), "f").unwrap();
         std::os::unix::fs::symlink("/", root.join("a/b/root")).unwrap();
-        remove(place.open_root().unwrap().as_raw_fd(), "a").unwrap();
+        remove(r.open_root().unwrap().as_raw_fd(), "a").unwrap();
         assert!(!root.join("a").exists());
         let _ = std::fs::remove_dir_all(root);
     }
@@ -665,15 +693,15 @@ mod tests {
     #[test]
     fn two_renames_to_one_name_never_replace_each_other() {
         let root = temp("rename-race");
-        let place = Place::new(PlaceId::Home, root.clone());
+        let r = Root::new(root.clone());
         for round in 0..30 {
             std::fs::write(root.join("a.txt"), "a").unwrap();
             std::fs::write(root.join("b.txt"), "b").unwrap();
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
             let results: Vec<_> = ["a.txt", "b.txt"].map(|old| {
-                let (place, barrier) = (place.clone(), barrier.clone());
+                let (r, barrier) = (r.clone(), barrier.clone());
                 std::thread::spawn(move || {
-                    let dir = place.open_root().unwrap();
+                    let dir = r.open_root().unwrap();
                     barrier.wait();
                     rename_entry(dir.as_raw_fd(), old, "c.txt", old).map_err(|e| e.code())
                 })
@@ -688,7 +716,7 @@ mod tests {
         }
         // Renaming to the same name is not a collision with itself.
         std::fs::write(root.join("x.txt"), "x").unwrap();
-        let dir = place.open_root().unwrap();
+        let dir = r.open_root().unwrap();
         assert!(rename_entry(dir.as_raw_fd(), "x.txt", "x.txt", "x.txt").is_ok());
         let _ = std::fs::remove_dir_all(root);
     }
@@ -702,6 +730,17 @@ mod tests {
         assert!(check_name(FsKind::Fat32, "小王子 第1章.mp3").is_ok());
         assert_eq!(FsKind::Fat32.max_file(), Some(4294967295));
         assert_eq!(FsKind::Exfat.max_file(), None);
+    }
+
+    #[test]
+    fn the_reserve_belongs_to_one_filesystem() {
+        let root = temp("reserve");
+        let r = Root::new(root.clone()).reserving(&root);
+        let dev = space_of(r.open_root().unwrap().as_raw_fd()).unwrap().dev;
+        assert_eq!(r.reserve_for(dev), DATA_RESERVE);
+        assert_eq!(r.reserve_for(dev.wrapping_add(1)), 0);
+        assert_eq!(Root::new(root.clone()).reserve_for(dev), 0);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

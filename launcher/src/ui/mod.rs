@@ -8,7 +8,6 @@ mod settings;
 mod store;
 mod test;
 mod tile;
-mod transfer;
 
 use crate::app::{App, Page};
 use crate::input::RawPad;
@@ -323,8 +322,8 @@ pub struct Ui {
     shots_x: f32,
     /// The QR code of the link the open Store page shows.
     qr: Option<crate::qr::Qr>,
-    /// Wi-Fi Transfer's QR code: its address and key.
-    transfer_qr: Option<crate::qr::Qr>,
+    /// The QR code of Remote Connection's web page.
+    remote_qr: Option<crate::qr::Qr>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -425,7 +424,6 @@ impl Ui {
             Page::Store => store::home(self, p, app, dt),
             Page::StoreDetail => store::detail(self, p, app, dt),
             Page::StoreSearch => store::search(self, p, app, dt),
-            Page::Transfer => transfer::draw(self, p, app),
         }
         self.art.end_frame(app.time);
 

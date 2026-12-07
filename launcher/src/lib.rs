@@ -3,7 +3,6 @@
 pub mod ai;
 pub mod apps;
 pub mod cli;
-pub mod files;
 pub mod inbox;
 pub mod input_resolve;
 pub mod machine;
@@ -13,6 +12,7 @@ pub mod parental;
 pub mod print;
 pub mod profiles;
 mod region_timezones;
+pub mod remote;
 pub mod services;
 pub mod settings;
 pub mod sites;
