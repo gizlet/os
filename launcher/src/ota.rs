@@ -197,12 +197,21 @@ fn read_channel(prefix: &Path) -> Channel {
 }
 
 /// Makes the device follow `channel` for system updates. The next boot runs the newest
-/// installed Launcher on it: back on stable, the newest stable one installed.
+/// installed Launcher on it: back on stable, the newest stable one installed. Settings and
+/// `gizlet system ota channel` both come here.
 pub fn set_channel(channel: Channel) -> Result<(), String> {
     if !channel_supported() {
         return Err("This card does not support system update channels; update the card first".into());
     }
-    write_channel(&crate::apps::prefix(), channel)
+    follow_channel(&crate::apps::prefix(), channel)
+}
+
+/// Writes the system update channel of the data root `prefix`, then `device/info.json`, which
+/// tells desktop Launchers the channel: a card taken out before the next boot says it too.
+fn follow_channel(prefix: &Path, channel: Channel) -> Result<(), String> {
+    write_channel(prefix, channel)?;
+    crate::inbox::describe_device_on(prefix, channel);
+    Ok(())
 }
 
 fn write_channel(prefix: &Path, channel: Channel) -> Result<(), String> {
@@ -1005,6 +1014,17 @@ mod tests {
         assert_eq!(read_channel(&work.0), Channel::Dev);
         fs::write(work.0.join("device/settings/system-channel"), "beta\n").unwrap();
         assert_eq!(read_channel(&work.0), Channel::Stable);
+    }
+
+    #[test]
+    fn switching_the_system_channel_rewrites_info_json() {
+        let work = Temp::new(&std::env::temp_dir().join("gizlet-channel-info.XXXXXX")).unwrap();
+        let info = || -> serde_json::Value { serde_json::from_slice(&fs::read(crate::inbox::info_path(&work.0)).unwrap()).unwrap() };
+        follow_channel(&work.0, Channel::Dev).unwrap();
+        assert_eq!(read_channel(&work.0), Channel::Dev);
+        assert_eq!(info()["system_channel"], "dev", "desktop Launchers read the new channel before the next boot");
+        follow_channel(&work.0, Channel::Stable).unwrap();
+        assert_eq!(info()["system_channel"], "stable");
     }
 
     #[test]

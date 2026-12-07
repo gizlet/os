@@ -17,6 +17,7 @@
 //!   installed and is recorded as installed from it, as a Store install is.
 //!   With `favorite` it is starred on the Home of the profile the boot mounts,
 //!   through that profile's `launcher/inbox-stars`, which the Launcher takes in;
+//!   an install that cannot be starred is done with the code `star`;
 //! - a system update must verify with the built-in key and is staged as a
 //!   downloaded one is, for the next restart.
 //!
@@ -83,7 +84,7 @@ pub enum Status {
     Deferred,
 }
 
-/// Why a change was rejected or deferred.
+/// Why a change was rejected or deferred, or what of a done one was not: [`Code::Star`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Code {
@@ -108,6 +109,8 @@ pub enum Code {
     /// Its file is not in the inbox.
     Missing,
     Failed,
+    /// Installed, but not starred on Home as the plan asked: the change is done.
+    Star,
 }
 
 impl Code {
@@ -124,6 +127,7 @@ impl Code {
             Code::Invalid => "invalid",
             Code::Missing => "missing",
             Code::Failed => "failed",
+            Code::Star => "star",
         }
     }
 }
@@ -251,6 +255,11 @@ impl Results {
     pub fn count(&self, status: Status) -> usize {
         self.results.iter().filter(|outcome| outcome.status == status).count()
     }
+
+    /// Installs done but not starred on Home as asked.
+    pub fn unstarred(&self) -> usize {
+        self.results.iter().filter(|outcome| outcome.status == Status::Done && outcome.code == Some(Code::Star)).count()
+    }
 }
 
 /// How one change ended.
@@ -287,7 +296,7 @@ impl Outcome {
     }
 }
 
-/// Why a change was not made.
+/// Why a change was not made, or not wholly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub status: Status,
@@ -302,6 +311,11 @@ impl Failure {
 
     pub fn deferred(code: Code, message: impl Into<String>) -> Failure {
         Failure { status: Status::Deferred, code, message: message.into() }
+    }
+
+    /// Installed, but not starred on Home: done, never tried again, with the code `star`.
+    pub fn unstarred(message: impl Into<String>) -> Failure {
+        Failure { status: Status::Done, code: Code::Star, message: message.into() }
     }
 }
 
@@ -814,9 +828,7 @@ impl Applier<'_> {
         });
         self.store.install_local(self.library, &path, id, install.kind, source).map_err(|e| classify(&e))?;
         if install.favorite {
-            if let Err(e) = star(&self.prefix, id) {
-                return Ok(Some(format!("installed, but not starred: {e}")));
-            }
+            star(&self.prefix, id).map_err(|e| Failure::unstarred(format!("installed, but not starred: {e}")))?;
         }
         Ok(None)
     }
@@ -1034,6 +1046,11 @@ pub fn model() -> Option<String> {
 /// Writes `device/info.json` under `prefix`: what the handheld is and runs, and the inbox
 /// schema it applies, for desktop Launchers.
 pub fn write_info(prefix: &Path) -> io::Result<()> {
+    write_info_on(prefix, crate::ota::channel_in(prefix))
+}
+
+/// [`write_info`] for a device that follows `system_channel` for system updates.
+fn write_info_on(prefix: &Path, system_channel: Channel) -> io::Result<()> {
     let (launcher, runtime) = crate::ota::running_tags();
     let info = Info {
         schema: 1,
@@ -1044,7 +1061,7 @@ pub fn write_info(prefix: &Path) -> io::Result<()> {
         base: crate::ota::base_tag(),
         launcher,
         runtime,
-        system_channel: crate::ota::channel_in(prefix),
+        system_channel,
         inbox: SCHEMA,
     };
     let path = info_path(prefix);
@@ -1057,10 +1074,16 @@ pub fn write_info(prefix: &Path) -> io::Result<()> {
 /// Writes `device/info.json` after a change to what is installed or runs, when the data root
 /// has a `device/` folder; a failure is only logged.
 pub fn describe_device(prefix: &Path) {
+    describe_device_on(prefix, crate::ota::channel_in(prefix));
+}
+
+/// [`describe_device`] once the device follows `system_channel` for system updates, so a
+/// desktop Launcher reads the channel Settings or `gizlet system ota channel` just set.
+pub fn describe_device_on(prefix: &Path, system_channel: Channel) {
     if !prefix.join("device").is_dir() {
         return;
     }
-    if let Err(e) = write_info(prefix) {
+    if let Err(e) = write_info_on(prefix, system_channel) {
         eprintln!("gizlet: cannot write {}: {e}", info_path(prefix).display());
     }
 }
