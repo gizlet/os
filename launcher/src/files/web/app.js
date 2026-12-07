@@ -38,7 +38,8 @@ const STR = {
     pairLead: '输入掌机屏幕上显示的 6 位访问码。', codeLabel: '访问码', connect: '连接', pairing: '正在连接…',
     pairHint: '用手机扫描掌机屏幕上的二维码，不用输码就能进入。',
     pairWrong: v => v.n == null ? '访问码不对。' : '访问码不对，还能再试 ' + v.n + ' 次。',
-    pairReset: '输错太多次，掌机已经换了一个新的访问码。请看掌机屏幕，输入新的访问码。',
+    pairReset: v => '输错太多次，掌机已经换了一个新的访问码。请等 ' + (v.s || 30) + ' 秒，再输入掌机屏幕上的新访问码。',
+    pairWait: v => '输错太多次，请等 ' + (v.s || 30) + ' 秒再输入掌机屏幕上的访问码。也可以扫掌机屏幕上的二维码。',
     pairKey: '这个二维码已经失效。请扫描掌机屏幕上的新二维码，或者输入访问码。',
     pairLost: '连接已断开：掌机上按了 X 断开所有设备，或者「无线传输」重新打开过。请输入掌机屏幕上的访问码。',
     offTitle: '连不上掌机', offBody: '掌机上的「无线传输」已经关闭，或者这台设备和掌机不在同一个网络。请在掌机上重新打开「无线传输」，然后点重试。',
@@ -76,7 +77,8 @@ const STR = {
     pairLead: 'Enter the 6-digit access code shown on the handheld’s screen.', codeLabel: 'Access code', connect: 'Connect', pairing: 'Connecting…',
     pairHint: 'Or scan the QR code on the handheld’s screen with your phone to skip the code.',
     pairWrong: v => v.n == null ? 'That code is wrong.' : 'That code is wrong. ' + pl(v.n, 'try') + ' left.',
-    pairReset: 'Too many wrong tries, so the handheld now shows a new access code. Look at its screen and enter the new code.',
+    pairReset: v => 'Too many wrong tries, so the handheld now shows a new access code. Wait ' + (v.s || 30) + ' seconds, then enter the new code from its screen.',
+    pairWait: v => 'Too many wrong tries. Wait ' + (v.s || 30) + ' seconds, then enter the code on the handheld’s screen, or scan its QR code.',
     pairKey: 'This QR code has expired. Scan the new one on the handheld’s screen, or enter the access code.',
     pairLost: 'You were disconnected: someone pressed X on the handheld, or Wi-Fi Transfer was reopened. Enter the code shown on its screen.',
     offTitle: 'Can’t reach the handheld', offBody: 'Wi-Fi Transfer on the handheld has closed, or this device isn’t on the same network. Open Wi-Fi Transfer on the handheld again, then retry.',
@@ -353,7 +355,10 @@ async function submitCode(ev) {
     await start();
   } catch (e) {
     if (e instanceof NetError) { pairMsg(''); return; }
-    if (e.code === 'pair_reset') { c.value = ''; pairMsg(t('pairReset'), 'warn'); }
+    if (e.code === 'pair_reset' || e.code === 'pair_wait') {
+      c.value = '';
+      pairMsg(t(e.code === 'pair_reset' ? 'pairReset' : 'pairWait', {s: e.body && e.body.retry_after}), 'warn');
+    }
     else if (e.code === 'pair') { pairMsg(t('pairWrong', {n: e.body.tries_left}), 'err'); shake(c); }
     else pairMsg(errText(e), 'err');
   } finally {

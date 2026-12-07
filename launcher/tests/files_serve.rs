@@ -197,7 +197,8 @@ fn a_browser_pairs_uploads_downloads_and_the_service_cleans_up() {
     let start = request(port, "POST", "/api/uploads", &auth, format!(r#"{{"place":"home","path":"Music/new/big.bin","size":{size},"replace":false,"queued":{{"files":2,"bytes":99}}}}"#).as_bytes(), None).unwrap();
     assert_eq!(start.status, 201, "{}", String::from_utf8_lossy(&start.body));
     let id = start.json()["id"].as_str().unwrap().to_string();
-    assert!(home.join("Music/new/.big.bin.gizlet-part").is_file());
+    let part = home.join(format!("Music/new/.big.bin.{id}.gizlet-part"));
+    assert!(part.is_file());
     let first = 8 << 20;
     let range1 = format!("bytes 0-{}/{size}", first - 1);
     let put = |range: &str, body: &[u8], cut| request(port, "PUT", &format!("/api/uploads/{id}"), &[auth[0], auth[1], ("Content-Range", range)], body, cut);
@@ -213,7 +214,7 @@ fn a_browser_pairs_uploads_downloads_and_the_service_cleans_up() {
     let done = put(&range2, &data[first..], None).unwrap().json();
     assert_eq!(done["done"], true);
     assert_eq!(sha(&std::fs::read(home.join("Music/new/big.bin")).unwrap()), sha(&data));
-    assert!(!home.join("Music/new/.big.bin.gizlet-part").exists());
+    assert!(!part.exists());
     // A page whose reply to the last chunk was lost asks again, and learns it is done.
     let asked = request(port, "GET", &format!("/api/uploads/{id}"), &auth, b"", None).unwrap().json();
     assert_eq!((asked["offset"].as_u64(), asked["done"].as_bool()), (Some(size as u64), Some(true)));
@@ -280,6 +281,11 @@ fn a_browser_pairs_uploads_downloads_and_the_service_cleans_up() {
     assert_eq!(last.unwrap().json()["code"], "pair_reset");
     let fresh = service.wait_for("ready");
     assert_ne!(fresh["key"], serde_json::Value::String(key.clone()));
+    // Even the new code is refused for a while, so guessing stays slow.
+    let new_code = fresh["code"].as_str().unwrap();
+    let locked = request(port, "POST", "/api/pair", &[("Origin", &origin)], format!(r#"{{"code":"{new_code}"}}"#).as_bytes(), None).unwrap();
+    assert_eq!((locked.status, locked.json()["code"].as_str()), (429, Some("pair_wait")));
+    assert!((1..=30).contains(&locked.json()["retry_after"].as_u64().unwrap()));
     let stale = request(port, "POST", "/api/pair", &[("Origin", &origin)], format!(r#"{{"key":"{key}"}}"#).as_bytes(), None).unwrap();
     assert_eq!(stale.status, 401, "the old QR code no longer pairs");
     // The session paired before still works until X on the handheld.
@@ -298,13 +304,14 @@ fn a_browser_pairs_uploads_downloads_and_the_service_cleans_up() {
     let auth = [("Cookie", cookie.as_str()), ("Origin", origin.as_str())];
     let started = request(port, "POST", "/api/uploads", &auth, br#"{"place":"home","path":"half.bin","size":100}"#, None).unwrap();
     assert_eq!(started.status, 201);
-    assert!(home.join(".half.bin.gizlet-part").exists());
+    let half = home.join(format!(".half.bin.{}.gizlet-part", started.json()["id"].as_str().unwrap()));
+    assert!(half.exists());
     drop(service.stdin.take());
     let deadline = Instant::now() + Duration::from_secs(5);
     while service.child.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline, "the service did not exit");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!home.join(".half.bin.gizlet-part").exists());
+    assert!(!half.exists());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the address no longer answers");
 }

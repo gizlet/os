@@ -9,10 +9,16 @@
 //! [`FromServer`]); the service exits as soon as its input closes, so it
 //! lives only while the Launcher's page is open.
 
+// The service and the filesystem code use Unix's descriptors; elsewhere
+// Wi-Fi Transfer reports that it cannot run.
+#[cfg(unix)]
 pub mod fs;
+#[cfg(unix)]
 mod http;
 pub mod link;
+#[cfg(unix)]
 mod upload;
+#[cfg(unix)]
 mod zip;
 
 pub use link::{Link, LinkEvent};
@@ -20,6 +26,31 @@ pub use link::{Link, LinkEvent};
 use serde::{Deserialize, Serialize};
 use std::io::BufRead;
 use std::path::PathBuf;
+
+/// The places Wi-Fi Transfer reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceId {
+    Home,
+    Tf2,
+}
+
+impl PlaceId {
+    pub fn parse(text: &str) -> Option<PlaceId> {
+        match text {
+            "home" => Some(PlaceId::Home),
+            "tf2" => Some(PlaceId::Tf2),
+            _ => None,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            PlaceId::Home => "home",
+            PlaceId::Tf2 => "tf2",
+        }
+    }
+}
 
 /// The systemd unit the service runs as on Gizlet OS.
 pub const UNIT: &str = "gizlet-files.service";
@@ -121,7 +152,7 @@ pub enum Direction {
 pub struct Transfer {
     pub id: String,
     pub dir: Direction,
-    pub place: fs::PlaceId,
+    pub place: PlaceId,
     pub path: String,
     pub done: u64,
     pub total: u64,
@@ -130,7 +161,7 @@ pub struct Transfer {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Received {
-    pub place: fs::PlaceId,
+    pub place: PlaceId,
     pub path: String,
     pub size: u64,
 }
@@ -139,7 +170,7 @@ pub struct Received {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InstallRequest {
     pub id: String,
-    pub place: fs::PlaceId,
+    pub place: PlaceId,
     pub path: String,
     pub client: u64,
 }
@@ -175,9 +206,16 @@ pub fn serve() -> Result<(), String> {
         Err(_) if first.is_empty() => return Err("standard input closed before the hello".into()),
         Err(e) => return Err(format!("cannot read the Launcher's hello: {e}")),
     };
-    http::serve(hello)
+    #[cfg(unix)]
+    return http::serve(hello);
+    #[cfg(not(unix))]
+    {
+        let _ = hello;
+        Err("Wi-Fi Transfer runs on Gizlet OS, Linux and macOS".into())
+    }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 /// `bytes` random bytes from the system.
 fn random(bytes: usize) -> Vec<u8> {
     use std::io::Read;
@@ -186,6 +224,7 @@ fn random(bytes: usize) -> Vec<u8> {
     out
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 /// URL-safe base64 without padding.
 fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -199,10 +238,12 @@ fn base64url(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 /// Six random digits, evenly spread.
 fn access_code() -> String {
     loop {

@@ -1,8 +1,10 @@
 //! Uploads in 8 MiB chunks that go on after a dropped connection.
 //!
-//! Until its last chunk is written and synced, a file is `.NAME.gizlet-part`
-//! beside where it goes, which listings never show; then it is renamed to
-//! its name. Everything that would make an upload fail is checked before it
+//! Until its last chunk is written and synced, a file is
+//! `.NAME.ID.gizlet-part` beside where it goes, which listings never show;
+//! then it is renamed to its name. Each upload has its own part file, and
+//! cancelling one and naming it exclude each other, so an upload cancelled
+//! while its last chunk is written never names its file. Everything that would make an upload fail is checked before it
 //! starts: the name, FAT32's 4 GiB limit, and the room left.
 
 use super::fs::{self, FsError, Place, PlaceId, Result};
@@ -33,6 +35,8 @@ pub struct Upload {
     offset: AtomicU64,
     /// The part file, held by the request writing a chunk.
     file: tokio::sync::Mutex<Option<File>>,
+    /// Set once cancelled, under the lock that naming the file takes too.
+    cancelled: Mutex<bool>,
 }
 
 impl Upload {
@@ -80,6 +84,10 @@ impl Upload {
     }
 
     fn name_it(&self) -> Result<()> {
+        let cancelled = self.cancelled.lock().unwrap();
+        if *cancelled {
+            return Err(FsError::NotFound(format!("the upload of {} was cancelled", self.path)));
+        }
         let dir = self.dir.as_raw_fd();
         match fs::stat_at(dir, &self.name) {
             Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{} is a folder", self.path))),
@@ -92,6 +100,8 @@ impl Upload {
     }
 
     fn discard(&self) {
+        let mut cancelled = self.cancelled.lock().unwrap();
+        *cancelled = true;
         let _ = fs::unlink_at(self.dir.as_raw_fd(), &self.part, false);
     }
 }
@@ -117,6 +127,20 @@ struct Table {
     /// Destinations an upload is being set up for, and its size: taken
     /// before any file is touched, so two requests never share one.
     reserved: HashMap<Key, u64>,
+}
+
+/// `.NAME.ID.gizlet-part`, or `.ID.gizlet-part` for a name too long for that.
+fn part_name(name: &str, id: &str) -> String {
+    let part = format!(".{name}.{id}{}", fs::PART_SUFFIX);
+    if part.len() <= 255 { part } else { format!(".{id}{}", fs::PART_SUFFIX) }
+}
+
+/// Whether `file` is a part file of an upload to `name`.
+fn is_part_of(file: &str, name: &str) -> bool {
+    let Some(id) = file.strip_prefix('.').and_then(|f| f.strip_prefix(name)).and_then(|f| f.strip_prefix(".u")).and_then(|f| f.strip_suffix(fs::PART_SUFFIX)) else {
+        return false;
+    };
+    id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The uploads in progress, and those finished in the last minute.
@@ -178,10 +202,14 @@ impl Uploads {
             _ => {}
         }
         let id = format!("u{}", super::hex(&super::random(6)));
-        let part = if name.len() + 1 + fs::PART_SUFFIX.len() <= 255 { format!(".{name}{}", fs::PART_SUFFIX) } else { format!(".{id}{}", fs::PART_SUFFIX) };
-        // No upload of this service owns it (the destination is reserved): one
-        // left by a service that lost power goes, and the new one is made afresh.
-        let _ = fs::unlink_at(dir.as_raw_fd(), &part, false);
+        let part = part_name(name, &id);
+        // Part files a service that lost power left for this name go; no running
+        // upload names them (the destination is reserved, a cancelled one never names its file).
+        if let Ok(names) = fs::names(dir.as_raw_fd()) {
+            for stale in names.iter().filter(|n| is_part_of(n, name)) {
+                let _ = fs::unlink_at(dir.as_raw_fd(), stale, false);
+            }
+        }
         let file = fs::create_new_at(dir.as_raw_fd(), &part).map_err(|e| FsError::from_io(e, path))?;
         let upload = Arc::new(Upload {
             id,
@@ -196,6 +224,7 @@ impl Uploads {
             dir,
             offset: AtomicU64::new(0),
             file: tokio::sync::Mutex::new(Some(file)),
+            cancelled: Mutex::new(false),
         });
         if size == 0 {
             if let Err(error) = upload.name_it() {
@@ -266,7 +295,8 @@ mod tests {
         let created = uploads.create(&place, "roms/gba/a.gba", 6, false, 1).unwrap();
         assert!(!created.done);
         let upload = created.upload;
-        assert!(root.join("roms/gba/.a.gba.gizlet-part").is_file());
+        let part = root.join(format!("roms/gba/.a.gba.{}.gizlet-part", upload.id));
+        assert!(part.is_file());
         runtime().block_on(async {
             assert_eq!(upload.write(0, Bytes::from_static(b"abc")).await.unwrap(), (3, false));
             // A chunk sent again after a dropped answer is refused with where to go on from.
@@ -275,7 +305,7 @@ mod tests {
             assert_eq!(upload.write(3, Bytes::from_static(b"def")).await.unwrap(), (6, true));
         });
         assert_eq!(std::fs::read(root.join("roms/gba/a.gba")).unwrap(), b"abcdef");
-        assert!(!root.join("roms/gba/.a.gba.gizlet-part").exists());
+        assert!(!part.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -322,13 +352,38 @@ mod tests {
         }
         // A part file a service that lost power left is replaced, not shared.
         std::fs::create_dir_all(root.join("stale")).unwrap();
-        std::fs::write(root.join("stale/.b.bin.gizlet-part"), "old bytes").unwrap();
+        std::fs::write(root.join("stale/.b.bin.u0123456789ab.gizlet-part"), "old bytes").unwrap();
+        std::fs::write(root.join("stale/.b.bin.notes.gizlet-part"), "kept").unwrap();
         let fresh = uploads.create(&place, "stale/b.bin", 3, false, 1).unwrap().upload;
         runtime().block_on(async { fresh.write(0, Bytes::from_static(b"new")).await.unwrap() });
         assert_eq!(std::fs::read(root.join("stale/b.bin")).unwrap(), b"new");
+        assert!(!root.join("stale/.b.bin.u0123456789ab.gizlet-part").exists(), "a stale part file goes");
+        assert!(root.join("stale/.b.bin.notes.gizlet-part").exists(), "only part files of uploads");
         // FAT32, exFAT and NTFS take names whatever their case.
         assert_eq!(key(PlaceId::Tf2, fs::FsKind::Fat32, "Roms/A.gba"), key(PlaceId::Tf2, fs::FsKind::Fat32, "roms/a.GBA"));
         assert_ne!(key(PlaceId::Home, fs::FsKind::Ext4, "A.gba"), key(PlaceId::Home, fs::FsKind::Ext4, "a.gba"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_upload_cancelled_while_its_last_chunk_is_written_never_names_its_file() {
+        let root = temp("cancel-race");
+        let mut place = Place::new(PlaceId::Home, root.clone());
+        place.reserve = 0;
+        let uploads = Uploads::default();
+        let old = uploads.create(&place, "a.bin", 3, true, 1).unwrap().upload;
+        // Cancelled: its destination is free, and another upload takes it at once.
+        uploads.cancel(&old.id);
+        let new = uploads.create(&place, "a.bin", 3, true, 1).unwrap().upload;
+        assert_ne!(part_name("a.bin", &old.id), part_name("a.bin", &new.id), "never the same part file");
+        runtime().block_on(async {
+            new.write(0, Bytes::from_static(b"new")).await.unwrap();
+            // The old request's last chunk lands after: it cannot name its file over the new one.
+            assert!(old.write(0, Bytes::from_static(b"old")).await.is_err());
+        });
+        assert_eq!(std::fs::read(root.join("a.bin")).unwrap(), b"new");
+        let names: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(names, ["a.bin"], "no part file left");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -339,11 +394,11 @@ mod tests {
         place.reserve = 0;
         let uploads = Uploads::default();
         let a = uploads.create(&place, "a.bin", 10, false, 1).unwrap().upload;
-        uploads.create(&place, "b/c.bin", 10, false, 1).unwrap();
+        let c = uploads.create(&place, "b/c.bin", 10, false, 1).unwrap().upload;
         assert!(uploads.cancel(&a.id).is_some());
-        assert!(!root.join(".a.bin.gizlet-part").exists());
+        assert!(!root.join(format!(".a.bin.{}.gizlet-part", a.id)).exists());
         assert_eq!(uploads.cancel_all().len(), 1);
-        assert!(!root.join("b/.c.bin.gizlet-part").exists());
+        assert!(!root.join(format!("b/.c.bin.{}.gizlet-part", c.id)).exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }

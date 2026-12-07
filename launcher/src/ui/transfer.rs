@@ -6,7 +6,7 @@ use crate::app::App;
 use crate::i18n::{human_size, T};
 use crate::transfer::{Moving, Pending, Phase};
 use gizlet_launcher::apps::Kind;
-use gizlet_launcher::files::fs::PlaceId;
+use gizlet_launcher::files::PlaceId;
 use gizlet_launcher::files::Direction;
 use rayui::icons;
 use rayui::paint::Painter;

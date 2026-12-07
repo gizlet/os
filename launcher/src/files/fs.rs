@@ -25,29 +25,7 @@ pub const PART_SUFFIX: &str = ".gizlet-part";
 /// A folder's items are counted up to this.
 const COUNT_LIMIT: u32 = 10_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlaceId {
-    Home,
-    Tf2,
-}
-
-impl PlaceId {
-    pub fn parse(text: &str) -> Option<PlaceId> {
-        match text {
-            "home" => Some(PlaceId::Home),
-            "tf2" => Some(PlaceId::Tf2),
-            _ => None,
-        }
-    }
-
-    pub fn word(self) -> &'static str {
-        match self {
-            PlaceId::Home => "home",
-            PlaceId::Tf2 => "tf2",
-        }
-    }
-}
+pub use super::PlaceId;
 
 /// Why an operation on a place failed, as the web page's error codes.
 #[derive(Debug, Clone, PartialEq, Eq)]

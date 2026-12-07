@@ -7,13 +7,24 @@
 //! that copy: a browser cannot swap the file between the question and the answer.
 
 use gizlet_launcher::apps::{self, Kind, Library, Manifest};
-use gizlet_launcher::files::fs::{self, Place, PlaceId};
-use gizlet_launcher::files::{Client, FromServer, Hello, InstallPhase, InstallRequest, InstallState, Link, LinkEvent, Ready, Received, ToServer, Transfer};
+#[cfg(unix)]
+use gizlet_launcher::files::fs::{self, Place};
+use gizlet_launcher::files::{Client, PlaceId, FromServer, Hello, InstallPhase, InstallRequest, InstallState, Link, LinkEvent, Ready, Received, ToServer, Transfer};
 use gizlet_launcher::network::{Kind as LinkKind, Link as NetLink};
 use gizlet_launcher::store::Store;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+
+/// The awake lease on gizlet-power's socket, held while the page is open.
+#[cfg(unix)]
+type Lease = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type Lease = ();
+/// The data partition keeps this much free for the system, staged packages included.
+const SYSTEM_RESERVE: u64 = 256 << 20;
 
 /// The page closes after this long with no request, transfer or install.
 pub const IDLE_SECONDS: f64 = 600.0;
@@ -78,7 +89,7 @@ pub struct TransferUi {
     pub pending: VecDeque<Pending>,
     /// The install running, and its answer to come.
     pub installing: Option<(Pending, Receiver<Result<Kind, String>>)>,
-    lease: Option<std::os::unix::net::UnixStream>,
+    lease: Option<Lease>,
     last_activity: f64,
     home: PathBuf,
     tf2: Option<PathBuf>,
@@ -88,6 +99,8 @@ pub struct TransferUi {
     /// for a page since closed is thrown away.
     generation: u64,
     staged: (Sender<Staged>, Receiver<Staged>),
+    /// Bytes being copied into the staging folder, which free space does not show yet.
+    staging: Arc<AtomicU64>,
 }
 
 impl Default for TransferUi {
@@ -108,6 +121,7 @@ impl Default for TransferUi {
             prefix: PathBuf::new(),
             generation: 0,
             staged: mpsc::channel(),
+            staging: Arc::default(),
         }
     }
 }
@@ -128,26 +142,45 @@ fn staging_dir(prefix: &Path) -> PathBuf {
     prefix.join("device/files-staging")
 }
 
-/// Copies the package at `path` in `place` into `dir` and reads its manifest.
-fn stage(place: &Place, path: &str, dir: &Path, name: &str) -> Result<(PathBuf, Manifest, u64), String> {
+/// Copies the package at `path` under the place `root` into `dir` and reads
+/// its manifest. The copy must leave the data partition its system reserve,
+/// counting the copies other workers are making (`staging`).
+#[cfg(unix)]
+fn stage(root: PathBuf, id: PlaceId, path: &str, dir: &Path, name: &str, staging: &AtomicU64) -> Result<(PathBuf, Manifest, u64), String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let place = Place::new(id, root);
     let parts = fs::split(path).map_err(|e| e.message().to_string())?;
-    let (mut source, _) = place.open_file(&parts).map_err(|e| e.message().to_string())?;
+    let (source, stat) = place.open_file(&parts).map_err(|e| e.message().to_string())?;
+    let size = stat.size;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let staged = dir.join(name);
-    let copied = (|| {
-        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&staged)?;
-        std::io::copy(&mut source, &mut out)
-    })()
-    .map_err(|e| format!("cannot copy {path}: {e}"));
-    let manifest = copied.and_then(|size| apps::package_manifest(&staged).map(|manifest| (manifest, size)));
-    match manifest {
-        Ok((manifest, size)) => Ok((staged, manifest, size)),
-        Err(error) => {
-            let _ = std::fs::remove_file(&staged);
-            Err(error)
+    let free = std::fs::File::open(dir).and_then(|d| fs::space_of(d.as_raw_fd())).map_err(|e| format!("{}: {e}", dir.display()))?.free;
+    let before = staging.fetch_add(size, Ordering::SeqCst);
+    let copied = if before.saturating_add(size).saturating_add(SYSTEM_RESERVE) > free {
+        Err(format!("the handheld has no room to check this {} package", crate::i18n::human_size(size)))
+    } else {
+        let staged = dir.join(name);
+        let copy = (|| {
+            let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&staged)?;
+            // As much as the file held when opened, even if it grows meanwhile.
+            std::io::copy(&mut source.take(size), &mut out)
+        })();
+        match copy.map_err(|e| format!("cannot copy {path}: {e}")).and_then(|copied| apps::package_manifest(&staged).map(|manifest| (manifest, copied))) {
+            Ok((manifest, copied)) => Ok((staged, manifest, copied)),
+            Err(error) => {
+                let _ = std::fs::remove_file(&staged);
+                Err(error)
+            }
         }
-    }
+    };
+    staging.fetch_sub(size, Ordering::SeqCst);
+    copied
+}
+
+#[cfg(not(unix))]
+fn stage(_: PathBuf, _: PlaceId, _: &str, _: &Path, _: &str, _: &AtomicU64) -> Result<(PathBuf, Manifest, u64), String> {
+    Err("Wi-Fi Transfer runs on Gizlet OS, Linux and macOS".into())
 }
 
 impl TransferUi {
@@ -157,7 +190,10 @@ impl TransferUi {
 
     /// Whether the TF2 card the browser sees is mounted.
     pub fn tf2_present(&self) -> bool {
-        self.tf2.as_ref().is_some_and(|root| Place::new(PlaceId::Tf2, root.clone()).present())
+        #[cfg(unix)]
+        return self.tf2.as_ref().is_some_and(|root| Place::new(PlaceId::Tf2, root.clone()).present());
+        #[cfg(not(unix))]
+        false
     }
 
     /// Starts the service for `profile`'s home folder; `prefix` is the data root.
@@ -208,10 +244,13 @@ impl TransferUi {
         if !cfg!(feature = "gizlet-os") || self.lease.is_some() {
             return;
         }
-        use std::io::Write;
-        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect("/run/gizlet/power.sock") {
-            if stream.write_all(b"awake\n").is_ok() {
-                self.lease = Some(stream);
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            if let Ok(mut stream) = Lease::connect("/run/gizlet/power.sock") {
+                if stream.write_all(b"awake\n").is_ok() {
+                    self.lease = Some(stream);
+                }
             }
         }
     }
@@ -331,10 +370,10 @@ impl TransferUi {
     }
 
     /// The place's root on this side, where the Launcher reads packages from.
-    fn place(&self, id: PlaceId) -> Option<Place> {
+    fn place(&self, id: PlaceId) -> Option<PathBuf> {
         match id {
-            PlaceId::Home => Some(Place::new(id, self.home.clone())),
-            PlaceId::Tf2 => self.tf2.clone().map(|root| Place::new(id, root)),
+            PlaceId::Home => Some(self.home.clone()),
+            PlaceId::Tf2 => self.tf2.clone(),
         }
     }
 
@@ -342,14 +381,14 @@ impl TransferUi {
     /// browsers' reach, through the same checks as the service makes, and
     /// the copy's manifest is shown for A or B.
     fn asked(&mut self, request: InstallRequest) {
-        let Some(place) = self.place(request.place) else {
+        let Some(root) = self.place(request.place) else {
             self.answer(&request.id, InstallPhase::Rejected, Some("that place is not there".into()));
             return;
         };
-        let (tx, generation, dir) = (self.staged.0.clone(), self.generation, staging_dir(&self.prefix));
+        let (tx, generation, dir, staging) = (self.staged.0.clone(), self.generation, staging_dir(&self.prefix), self.staging.clone());
         std::thread::spawn(move || {
             let name = format!("{generation}-{}.gzl", request.id);
-            let result = stage(&place, &request.path, &dir, &name);
+            let result = stage(root, request.place, &request.path, &dir, &name, &staging);
             let _ = tx.send(Staged { generation, request, result });
         });
     }
@@ -391,7 +430,7 @@ impl TransferUi {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use gizlet_launcher::files::Direction;
@@ -515,6 +554,13 @@ mod tests {
         let file = pending.file.clone();
         ui.decline();
         assert!(!file.exists(), "B deletes the copy");
+        // A package that would eat into the system's reserve is refused before it is copied.
+        ui.staging.store(u64::MAX / 4, Ordering::SeqCst);
+        ui.asked(InstallRequest { id: "i2".into(), place: PlaceId::Home, path: "t.gzl".into(), client: 1 });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        ui.poll(0.0);
+        assert!(ui.pending.is_empty());
+        assert_eq!(std::fs::read_dir(staging_dir(&dir)).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

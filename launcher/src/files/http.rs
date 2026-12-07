@@ -47,8 +47,14 @@ const SCRIPT: &str = include_str!("web/app.js");
 const STYLE: &str = include_str!("web/style.css");
 
 const COOKIE: &str = "gizlet_files";
-/// Wrong keys and codes in a row before both change.
+/// Wrong access codes in a row before the code and key change.
 const PAIR_TRIES: u32 = 5;
+/// How long codes are refused after the code changed for wrong tries: 30
+/// seconds, doubling each time up to ten minutes, until a code pairs or X is
+/// pressed on the handheld. A wrong key does not count: it cannot be guessed.
+fn lockout(times: u32) -> Duration {
+    Duration::from_secs((30u64 << times.saturating_sub(1).min(5)).min(600))
+}
 /// A browser with no request for this long no longer counts as connected.
 const CONNECTED_FOR: Duration = Duration::from_secs(60);
 /// How often the service tells the Launcher the page is in use.
@@ -129,12 +135,16 @@ async fn bind() -> Result<(TcpListener, u16), String> {
     let ports = chosen.as_ref().map(std::slice::from_ref).unwrap_or(ports);
     let mut last = None;
     for &port in ports {
-        match TcpListener::bind(("0.0.0.0", port)).await {
-            Ok(listener) => {
-                let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-                return Ok((listener, port));
+        // Both families on one socket where the system has IPv6 (Linux and macOS
+        // accept IPv4 on it as mapped addresses), IPv4 alone where it has not.
+        for any in ["::", "0.0.0.0"] {
+            match TcpListener::bind((any, port)).await {
+                Ok(listener) => {
+                    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+                    return Ok((listener, port));
+                }
+                Err(error) => last = Some(error),
             }
-            Err(error) => last = Some(error),
         }
     }
     Err(format!("cannot listen: {}", last.map(|e| e.to_string()).unwrap_or_default()))
@@ -194,6 +204,9 @@ struct State {
     code: String,
     key: String,
     failures: u32,
+    /// How many times wrong codes changed the code since one last paired, and until when codes are refused.
+    lockouts: u32,
+    locked_until: Option<Instant>,
     /// Session cookie → client.
     sessions: HashMap<String, u64>,
     clients: HashMap<u64, ClientState>,
@@ -230,6 +243,8 @@ impl Server {
                 code: fixed_code().unwrap_or_else(access_code),
                 key: base64url(&random(32)),
                 failures: 0,
+                lockouts: 0,
+                locked_until: None,
                 sessions: HashMap::new(),
                 clients: HashMap::new(),
                 next_client: 1,
@@ -270,18 +285,19 @@ impl Server {
             return;
         }
         let mut hosts = HashSet::new();
-        let mut urls = Vec::new();
+        let (mut v4, mut v6) = (Vec::new(), Vec::new());
         for ip in &ips {
             let host = match ip {
                 IpAddr::V4(v4) => v4.to_string(),
                 IpAddr::V6(v6) => format!("[{v6}]"),
             };
-            if ip.is_ipv4() {
-                urls.push(format!("http://{}", self.with_port(&host)));
-            }
+            let url = format!("http://{}", self.with_port(&host));
+            if ip.is_ipv4() { v4.push(url) } else { v6.push(url) }
             hosts.insert(self.with_port(&host));
             hosts.insert(format!("{host}:{}", self.port));
         }
+        // IPv4 is what people type; an IPv6-only network gets its IPv6 addresses.
+        let urls = if v4.is_empty() { v6 } else { v4 };
         let name = self.hello.device.to_ascii_lowercase();
         let local = (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then(|| {
             hosts.insert(self.with_port(&format!("{name}.local")));
@@ -303,6 +319,8 @@ impl Server {
     }
 
     fn accepts(&self, ip: IpAddr) -> bool {
+        // An IPv4 connection to the dual-stack socket arrives as ::ffff:a.b.c.d.
+        let ip = ip.to_canonical();
         (!cfg!(feature = "gizlet-os") && ip.is_loopback()) || self.state.lock().unwrap().ips.contains(&ip)
     }
 
@@ -324,6 +342,9 @@ impl Server {
                     let mut state = self.state.lock().unwrap();
                     state.sessions.clear();
                     state.clients.clear();
+                    // Someone at the handheld chose a new code: it may be entered at once.
+                    state.lockouts = 0;
+                    state.locked_until = None;
                     Self::rekey(&mut state)
                 };
                 for id in self.uploads.cancel_all() {
@@ -444,35 +465,60 @@ impl Server {
             Ok(pair) => pair,
             Err(response) => return response,
         };
-        let (token, rekeyed) = {
+        enum Outcome {
+            Paired(String),
+            Wrong(Option<u32>),
+            Rekeyed(Ready, u64),
+            Wait(u64),
+        }
+        let outcome = {
             let mut state = self.state.lock().unwrap();
-            let right = match (&pair.key, &pair.code) {
-                (Some(key), _) => same(key.as_bytes(), state.key.as_bytes()),
-                (None, Some(code)) => same(code.trim().replace(' ', "").as_bytes(), state.code.as_bytes()),
-                _ => false,
+            let now = Instant::now();
+            let wait = state.locked_until.filter(|until| *until > now).map(|until| until.duration_since(now).as_secs().max(1));
+            let right = match (&pair.key, &pair.code, wait) {
+                (Some(key), _, _) => Some(same(key.as_bytes(), state.key.as_bytes())),
+                (None, Some(_), Some(_)) => None,
+                (None, Some(code), None) => Some(same(code.trim().replace(' ', "").as_bytes(), state.code.as_bytes())),
+                (None, None, _) => Some(false),
             };
-            if right {
-                state.failures = 0;
-                let token = hex(&random(16));
-                let id = state.next_client;
-                state.next_client += 1;
-                if state.sessions.len() >= MAX_SESSIONS {
-                    let oldest = state.sessions.iter().min_by_key(|(_, id)| **id).map(|(t, _)| t.clone());
-                    if let Some(oldest) = oldest {
-                        let id = state.sessions.remove(&oldest);
-                        id.and_then(|id| state.clients.remove(&id));
+            match right {
+                None => Outcome::Wait(wait.unwrap_or(1)),
+                Some(true) => {
+                    // Someone who can see the screen: wrong tries start over.
+                    state.failures = 0;
+                    if pair.key.is_none() {
+                        state.lockouts = 0;
+                    }
+                    let token = hex(&random(16));
+                    let id = state.next_client;
+                    state.next_client += 1;
+                    if state.sessions.len() >= MAX_SESSIONS {
+                        let oldest = state.sessions.iter().min_by_key(|(_, id)| **id).map(|(t, _)| t.clone());
+                        if let Some(oldest) = oldest {
+                            let id = state.sessions.remove(&oldest);
+                            id.and_then(|id| state.clients.remove(&id));
+                        }
+                    }
+                    state.sessions.insert(token.clone(), id);
+                    state.clients.insert(id, ClientState { agent, last: Instant::now(), queued: (0, 0) });
+                    Outcome::Paired(token)
+                }
+                Some(false) if pair.key.is_some() => Outcome::Wrong(None),
+                Some(false) => {
+                    state.failures += 1;
+                    if state.failures >= PAIR_TRIES {
+                        state.lockouts += 1;
+                        let wait = lockout(state.lockouts);
+                        state.locked_until = Some(now + wait);
+                        Outcome::Rekeyed(Self::rekey(&mut state), wait.as_secs())
+                    } else {
+                        Outcome::Wrong(Some(PAIR_TRIES - state.failures))
                     }
                 }
-                state.sessions.insert(token.clone(), id);
-                state.clients.insert(id, ClientState { agent, last: Instant::now(), queued: (0, 0) });
-                (Some(token), None)
-            } else {
-                state.failures += 1;
-                if state.failures >= PAIR_TRIES { (None, Some(Self::rekey(&mut state))) } else { (None, None) }
             }
         };
-        match (token, rekeyed) {
-            (Some(token), _) => {
+        match outcome {
+            Outcome::Paired(token) => {
                 self.report_clients();
                 self.activity();
                 let mut response = empty(StatusCode::NO_CONTENT);
@@ -480,13 +526,21 @@ impl Server {
                 response.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
                 response
             }
-            (None, Some(ready)) => {
+            Outcome::Rekeyed(ready, wait) => {
                 self.emit(&FromServer::Ready(ready));
-                json_response(StatusCode::UNAUTHORIZED, json!({ "code": "pair_reset", "message": "too many wrong tries: the handheld shows a new code" }))
+                json_response(StatusCode::UNAUTHORIZED, json!({ "code": "pair_reset", "message": "too many wrong tries: the handheld shows a new code", "retry_after": wait }))
             }
-            (None, None) => {
-                let left = PAIR_TRIES - self.state.lock().unwrap().failures;
-                json_response(StatusCode::UNAUTHORIZED, json!({ "code": "pair", "message": "wrong code", "tries_left": left }))
+            Outcome::Wait(wait) => {
+                let mut response = json_response(StatusCode::TOO_MANY_REQUESTS, json!({ "code": "pair_wait", "message": "too many wrong tries: wait, then enter the code on the handheld's screen", "retry_after": wait }));
+                response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
+                response
+            }
+            Outcome::Wrong(left) => {
+                let mut body = json!({ "code": "pair", "message": if left.is_some() { "wrong code" } else { "this QR code is no longer valid" } });
+                if let Some(left) = left {
+                    body["tries_left"] = json!(left);
+                }
+                json_response(StatusCode::UNAUTHORIZED, body)
             }
         }
     }
@@ -1278,6 +1332,12 @@ mod tests {
         assert_eq!(parse_range("bytes=0-0,5-6", 1000), Some((0, 1000)));
         assert_eq!(parse_content_range("bytes 8388608-16777215/16777216"), Some((8_388_608, 16_777_215, 16_777_216)));
         assert_eq!(parse_content_range("bytes */100"), None);
+    }
+
+    #[test]
+    fn wrong_codes_wait_longer_each_time_up_to_ten_minutes() {
+        let waits: Vec<u64> = (1..=8).map(|n| lockout(n).as_secs()).collect();
+        assert_eq!(waits, [30, 60, 120, 240, 480, 600, 600, 600]);
     }
 
     #[test]

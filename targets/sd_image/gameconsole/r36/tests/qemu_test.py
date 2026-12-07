@@ -333,10 +333,10 @@ def check_files(console):
                           f"printf 'hello!' | {curl} -X PUT -H 'Content-Range: bytes 0-5/6' --data-binary @- {web}/api/uploads/$id | grep -o '\"done\":true'; "
                           "cat /home/Music/qemu.txt; echo; "
                           f"{curl} {status} -d '{{\"place\":\"home\",\"path\":\"half.bin\",\"size\":100}}' {web}/api/uploads; "
-                          "test -e /home/.half.bin.gizlet-part && echo part-kept",
+                          "ls -A /home | grep -q '^\\.half\\.bin\\..*\\.gizlet-part$' && echo part-kept",
                  b'"done":true', b"hello!", b"201", b"part-kept")
     stop_files(console)
-    expect_lines(console, "test ! -e /home/.half.bin.gizlet-part && echo part-gone; rm -r /home/Music", b"part-gone")
+    expect_lines(console, "ls -A /home | grep -q 'gizlet-part' || echo part-gone; rm -r /home/Music", b"part-gone")
     # An updated Launcher runs from /data: its release, and nothing else there, is in the sandbox.
     console.command("mkdir -p /data/device/files-test/bin && cp /usr/lib/gizlet/launcher/bin/cli /data/device/files-test/bin/")
     start_files(console, "/data/device/files-test/bin/cli")
