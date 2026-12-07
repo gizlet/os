@@ -999,9 +999,22 @@ pub fn take_device_stars(prefix: &Path) -> Stars {
     take_stars_from(&device_stars_path(prefix))
 }
 
-/// Whether stars wait in `profile` or for the device, for the Launcher to take in.
+/// Whether stars wait in `profile` or for the device, for the Launcher to take in: a stars
+/// file, or one taken under a name of its own and not finished, as after a failed save.
 pub fn stars_waiting(prefix: &Path, profile: &Path) -> bool {
-    stars_path(profile).exists() || device_stars_path(prefix).exists()
+    stars_left(&stars_path(profile)) || stars_left(&device_stars_path(prefix))
+}
+
+/// Whether the stars file `path` exists, or a taken copy of it beside it.
+fn stars_left(path: &Path) -> bool {
+    if path.exists() {
+        return true;
+    }
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|name| name.to_string_lossy().into_owned())) else {
+        return false;
+    };
+    let taken = format!("{name}.taken-");
+    fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(&taken))
 }
 
 /// Takes the stars in the file `path`. It is first renamed to a name of its own beside it, so

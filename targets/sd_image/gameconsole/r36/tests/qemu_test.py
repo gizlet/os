@@ -2022,6 +2022,9 @@ def direct_install_scenarios(image, kernel_name, flash, flash_card, work):
     what the handheld's own `gizlet install` writes. A card pulled out mid-install, before the
     new version took the old one's place, boots with the old version and its origin; one pulled
     out after, with the new version and its origin."""
+    # A folder of its own: the inbox scenarios before it leave their kernel and card in WORK.
+    work = work / "direct"
+    work.mkdir()
     parts, signature = card.partitions(image)
     root = f"PARTUUID={signature:08x}-{parts['root'][0]:02x}"
     kernel = work / "kernel"

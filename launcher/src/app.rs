@@ -4939,6 +4939,33 @@ mod tests {
     }
 
     #[test]
+    fn stars_whose_save_failed_are_saved_on_a_later_try() {
+        let prefix = test_prefix("stars-retry");
+        install_app(&prefix, "io.gizlet.live");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let profile = app.library.profile().to_path_buf();
+        let settings = crate::settings::settings_path(&profile);
+        // The settings cannot be saved: a folder in their place, as a full partition would refuse them.
+        let _ = std::fs::remove_file(&settings);
+        std::fs::create_dir_all(settings.join("blocked")).unwrap();
+        std::fs::write(inbox::stars_path(&profile), "io.gizlet.live\n").unwrap();
+        app.update(&Input::default(), 0.01);
+        app.update(&Input::default(), 1.0);
+        assert!(!app.starred("io.gizlet.live"));
+        assert!(!inbox::stars_path(&profile).exists(), "taken under a name of its own");
+        assert!(inbox::stars_waiting(&prefix, &profile), "the taken file still waits");
+        // Not tried again at once, then tried again once the minute has passed and the save works.
+        std::fs::remove_dir_all(&settings).unwrap();
+        app.update(&Input::default(), 1.0);
+        assert!(!app.starred("io.gizlet.live"));
+        app.update(&Input::default(), STARS_RETRY_SECONDS as f32);
+        assert!(app.starred("io.gizlet.live"));
+        assert_eq!(Settings::load(&settings).favorites, ["io.gizlet.live"]);
+        assert!(!inbox::stars_waiting(&prefix, &profile));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn system_settings_show_one_launcher_version() {
         let prefix = test_prefix("one-version");
         let mut app = App::with_prefix(prefix.clone(), Some("v1.2.3".into()));
