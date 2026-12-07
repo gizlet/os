@@ -57,18 +57,28 @@ The 464 MiB MBR image has disk signature `36335030`. Sector sizes are 512 bytes.
 
 ### The card in a computer
 
-The desktop Launchers open a Gizlet OS card in a computer and read and write its data partition directly. The boot partition's `features` file, one name a line and replaced with the boot partition by any image write, says what they may do: this image writes `card-inbox`. A card without it can be viewed but not changed until the desktop writes a newer image. On the data partition a desktop writes only two places: `device/inbox/`, for changes to apps and the system, and each profile's `home/`, for files. It reads `device/info.json`, `device/inbox/results.json`, the installed packages' `manifest.json`, `device/store/origins.json` and each `profiles/<id>/profile.ini`, and touches nothing else.
+The desktop Launchers open a Gizlet OS card in a computer and read and write its data partition directly. The boot partition's `features` file, one name a line and replaced with the boot partition by any image write, says what they may do. This image writes `card-inbox`, for changes in `device/inbox/` (Gizlet OS 0.5.0), and `card-install`, for apps installed directly and `device/inbox-stars` (0.5.2). A card without `card-inbox` can be viewed but not changed until the desktop writes a newer image. On the data partition a desktop writes only:
+
+- apps, installed, updated and uninstalled through the handheld's own installer's steps: `device/packages/apps/<id>/` and its intermediate names (`.install-…`, `.old-<id>`, `.remove-…`), `device/store/origins.json`, `device/store/pending.json` while it replaces an app, and the stars it asks for, in the `launcher/inbox-stars` of the profile the next boot mounts or in `device/inbox-stars` on a card with no profile yet;
+- `device/inbox/`, for services and system updates, which need the handheld to install them, and for apps from desktop apps made before direct installs;
+- each profile's `home/`, for files.
+
+It reads `device/info.json`, `device/inbox/results.json`, the installed packages, `device/store/origins.json`, `device/boot-profile` and each `profiles/<id>/profile.ini`, and touches nothing else.
 
 | Path | Written by | Holds |
 | --- | --- | --- |
-| `features` (boot partition) | The image | `card-inbox` |
+| `features` (boot partition) | The image | `card-inbox` and `card-install` |
+| `device/packages/apps/<id>/` | Desktop or handheld | An installed app: folders 0700, files 0755 when executable and 0644 otherwise, the entry 0755, all root's |
+| `device/store/origins.json` | Desktop or handheld | The Store repository, GitHub's id for it, the version and channel of each app or service installed from the Store |
+| `device/store/pending.json` | Desktop or handheld | The origin an install is about to record and the replaced version's stamp, until the install is finished |
+| `profiles/<id>/launcher/inbox-stars`, `device/inbox-stars` | Desktop or inbox | The IDs to star on Home, one a line, which the Launcher takes into the profile's settings |
 | `device/inbox/plan.json` | Desktop | The changes to make, in order: uninstalls, installs and updates, then at most one system update |
 | `device/inbox/<id>-<version>-<target>-<tier>.gzl` | Desktop | A package to install, named as the Store names release assets |
 | `device/inbox/system-<tag>/` | Desktop | An offline system update laid out as `<site>/assets/releases/<tag>/`: `manifest.json`, `manifest.json.sig`, the Runtime image and the Launcher bundle |
 | `device/inbox/results.json` | Handheld | How each change of the latest plan ended: `done`, `rejected` or `deferred` to the next boot, with a reason; an install done but not starred on Home has the code `star` |
 | `device/info.json` | Handheld | The model, the targets and tier packages must match, the base, Launcher and Runtime release tags, the system update channel and the plan schema it applies |
 
-The inbox is root's and private: its files are mode 0600 and its folders 0700. While a desktop writes, it clears the valid bit (`EXT2_VALID_FS`) in the data filesystem's superblock and sets it again when done. `gizlet-mount-data` runs `e2fsck -p` before mounting a data filesystem without that bit or with the error bit (`EXT2_ERROR_FS`), as a card pulled out of a computer mid-write has it, and logs it in `gizlet.log` (`data filesystem checked …`, the `e2fsck:` lines and the `checked=` step). Exit 0 or 1 mounts it; anything else goes to local recovery. At every boot, once `/data` is mounted, `gizlet-inbox.service` makes the plan's changes beside the session, deletes what the plan does not name, and writes `device/info.json`. [Changes from a computer](../../../launcher/README.md#changes-from-a-computer) · [Inbox unit](../../../rootfs/usr/lib/systemd/system/gizlet-inbox.service)
+The inbox is root's and private: its files are mode 0600 and its folders 0700. While a desktop writes, it clears the valid bit (`EXT2_VALID_FS`) in the data filesystem's superblock and sets it again when done. `gizlet-mount-data` runs `e2fsck -p` before mounting a data filesystem without that bit or with the error bit (`EXT2_ERROR_FS`), as a card pulled out of a computer mid-write has it, and logs it in `gizlet.log` (`data filesystem checked …`, the `e2fsck:` lines and the `checked=` step). Exit 0 or 1 mounts it; anything else goes to local recovery. At every boot, once `/data` is mounted, `gizlet-inbox.service` first finishes what an install or removal cut short, as `gizlet` does before any change to apps: it deletes staging and removal folders, puts back or deletes `.old-<id>`, and records or drops the origin in `pending.json` by whether the installed `manifest.json` is still the one it names. A card pulled out of a computer mid-install thus boots with the old version or the new one, each with its origin. It then moves `device/inbox-stars` into the profile the boot mounted, makes the plan's changes beside the session, deletes what the plan does not name, and writes `device/info.json`. The files a desktop writes are root's, as the handheld's are: every `gizlet` command runs under umask 077, so folders are 0700 and `origins.json`, `pending.json` and the stars files 0600. [Changes from a computer](../../../launcher/README.md#changes-from-a-computer) · [Inbox unit](../../../rootfs/usr/lib/systemd/system/gizlet-inbox.service)
 
 ## Additional disks
 
