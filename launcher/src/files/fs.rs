@@ -127,7 +127,7 @@ impl FsKind {
     }
 
     /// Whether names follow Windows' rules: FAT32, exFAT and NTFS.
-    fn windows_names(self) -> bool {
+    pub fn windows_names(self) -> bool {
         matches!(self, FsKind::Fat32 | FsKind::Exfat | FsKind::Ntfs)
     }
 
@@ -366,11 +366,11 @@ pub fn open_at(dir: RawFd, name: &str, flags: i32) -> io::Result<OwnedFd> {
     open_path(Some(dir), Path::new(name), flags)
 }
 
-/// Creates or truncates `name` in `dir` for writing, never through a link.
-pub fn create_at(dir: RawFd, name: &str) -> io::Result<File> {
+/// Creates `name` in `dir` for writing; fails if anything is there already.
+pub fn create_new_at(dir: RawFd, name: &str) -> io::Result<File> {
     let name = c_name(name)?;
     let fd = unsafe {
-        libc::openat(dir, name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o644 as libc::c_uint)
+        libc::openat(dir, name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o644 as libc::c_uint)
     };
     if fd < 0 {
         return Err(io::Error::last_os_error());

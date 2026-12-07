@@ -6,7 +6,7 @@ use crate::app::App;
 use crate::i18n::{human_size, T};
 use crate::transfer::{Moving, Pending, Phase};
 use gizlet_launcher::apps::Kind;
-use gizlet_launcher::files::fs::{Place, PlaceId};
+use gizlet_launcher::files::fs::PlaceId;
 use gizlet_launcher::files::Direction;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -134,7 +134,7 @@ fn waiting(p: &mut Painter, app: &App, qr: Option<&crate::qr::Qr>, address: &str
 fn places(p: &mut Painter, app: &App, x: f32, cy: f32, w: f32) {
     let pal = p.colors();
     let mut labels = vec![T::TransferHome.fmt(app.lang(), &[&app.current_profile_label()])];
-    if cfg!(feature = "gizlet-os") && Place::new(PlaceId::Tf2, gizlet_launcher::files::link::TF2.into()).present() {
+    if app.transfer.tf2_present() {
         labels.push(app.t(T::TransferTf2).to_string());
     }
     let mut cx = x;

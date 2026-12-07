@@ -2772,7 +2772,7 @@ impl App {
             home
         };
         let profile = self.current_profile_label();
-        self.transfer.start(&device, &profile, home, self.time);
+        self.transfer.start(&device, &profile, home, self.prefix.clone(), self.time);
     }
 
     fn transfer_input(&mut self, input: &Input) {

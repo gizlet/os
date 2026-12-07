@@ -213,18 +213,60 @@ pub fn sandbox(cli: &Path, release: &Path) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-/// Where the TF2 card is mounted on Gizlet OS.
+/// Where the TF2 card is mounted on Gizlet OS unless the disk settings say otherwise.
 pub const TF2: &str = "/media/tf2";
 
+/// Where r36-mount-disk mounts the TF2 card: `tf2=/media/NAME` in
+/// `<prefix>/device/settings/r36-disks.conf`, or in `r36s-disks.conf` when
+/// that file is missing, else [`TF2`]. A setting the mount script refuses
+/// leaves the card unmounted, so it is not looked for elsewhere.
+pub fn tf2_mount(prefix: &Path) -> Option<PathBuf> {
+    let settings = prefix.join("device/settings");
+    let config = ["r36-disks.conf", "r36s-disks.conf"].iter().map(|name| settings.join(name)).find(|path| path.exists());
+    let Some(config) = config else { return Some(PathBuf::from(TF2)) };
+    let Ok(text) = std::fs::read_to_string(&config) else { return Some(PathBuf::from(TF2)) };
+    let (mut tf2, mut emmc) = (TF2.to_string(), "/media/emmc".to_string());
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if key != "tf2" && key != "emmc" {
+            continue;
+        }
+        let name = value.strip_prefix("/media/")?;
+        if name.is_empty() || name.starts_with('.') || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return None;
+        }
+        if key == "tf2" { tf2 = value.to_string() } else { emmc = value.to_string() }
+    }
+    (tf2 != emmc).then(|| PathBuf::from(tf2))
+}
+
 /// The places the Launcher offers: the current profile's home folder, and
-/// on Gizlet OS the TF2 card.
-pub fn places(home: PathBuf) -> (PathBuf, Option<PathBuf>) {
-    (home, cfg!(feature = "gizlet-os").then(|| PathBuf::from(TF2)))
+/// on Gizlet OS the TF2 card where its disk settings mount it.
+pub fn places(home: PathBuf, prefix: &Path) -> (PathBuf, Option<PathBuf>) {
+    (home, if cfg!(feature = "gizlet-os") { tf2_mount(prefix) } else { None })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tf2_card_is_where_the_disk_settings_mount_it() {
+        let prefix = std::env::temp_dir().join(format!("gizlet-files-tf2-{}", std::process::id()));
+        let settings = prefix.join("device/settings");
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&settings).unwrap();
+        assert_eq!(tf2_mount(&prefix), Some(PathBuf::from("/media/tf2")));
+        std::fs::write(settings.join("r36s-disks.conf"), "tf2=/media/games\n").unwrap();
+        assert_eq!(tf2_mount(&prefix), Some(PathBuf::from("/media/games")), "the older name");
+        std::fs::write(settings.join("r36-disks.conf"), "# cards\nemmc=/media/inside\ntf2=/media/roms_2\n").unwrap();
+        assert_eq!(tf2_mount(&prefix), Some(PathBuf::from("/media/roms_2")), "the newer name wins");
+        for bad in ["tf2=/mnt/roms", "tf2=/media/.x", "tf2=/media/a/b", "tf2=/media/emmc"] {
+            std::fs::write(settings.join("r36-disks.conf"), bad).unwrap();
+            assert_eq!(tf2_mount(&prefix), None, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(prefix);
+    }
 
     #[test]
     fn the_sandbox_sees_only_its_release_under_data() {
