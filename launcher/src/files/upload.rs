@@ -26,6 +26,8 @@ pub struct Upload {
     pub place: PlaceId,
     pub path: String,
     key: Key,
+    /// What its filesystem keeps free for the system, which no chunk may take.
+    reserve: u64,
     pub size: u64,
     replace: bool,
     name: String,
@@ -62,6 +64,22 @@ impl Upload {
         let Some(file) = slot.take() else { return Err(WriteError::Fs(FsError::NotFound("the upload is finished".into()))) };
         let upload = self.clone();
         let (file, result) = tokio::task::spawn_blocking(move || {
+            // Other writers, such as the Launcher staging a package, share the
+            // partition: the reserve is checked again before every chunk.
+            let room = if upload.reserve == 0 {
+                Ok(())
+            } else {
+                fs::space_of(upload.dir.as_raw_fd()).map_err(|e| FsError::from_io(e, &upload.path)).and_then(|space| {
+                    if space.free < data.len() as u64 + upload.reserve {
+                        Err(FsError::Space(format!("no room left for {} on the handheld", upload.path)))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            if let Err(error) = room {
+                return (file, Err(error));
+            }
             let result = file.write_all_at(&data, start).map(|()| start + data.len() as u64).map_err(|e| FsError::from_io(e, &upload.path));
             let result = result.and_then(|end| if end == upload.size { upload.finish(&file).map(|()| end) } else { Ok(end) });
             (file, result)
@@ -237,6 +255,7 @@ impl Uploads {
             place: place.id,
             path: path.to_string(),
             key,
+            reserve: place.reserve,
             size,
             replace,
             name: name.to_string(),
@@ -365,11 +384,12 @@ mod tests {
         for round in 0..20 {
             let path = format!("roms/r{round}/a.gba");
             let barrier = Arc::new(std::sync::Barrier::new(4));
-            let made: Vec<bool> = (0..4).map(|_| {
+            // Four browsers: one asking again would get its own upload back, by design.
+            let made: Vec<bool> = (0..4).map(|client| {
                 let (uploads, place, path, barrier) = (uploads.clone(), place.clone(), path.clone(), barrier.clone());
                 std::thread::spawn(move || {
                     barrier.wait();
-                    uploads.create(&place, &path, 4, true, 1).is_ok()
+                    uploads.create(&place, &path, 4, true, client).is_ok()
                 })
             }).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect();
             assert_eq!(made.iter().filter(|ok| **ok).count(), 1, "round {round}: {made:?}");
@@ -432,6 +452,40 @@ mod tests {
         uploads.cancel_all();
         assert_eq!(uploads.table.lock().unwrap().epoch, epoch + 1);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_chunk_that_would_take_the_system_reserve_is_refused() {
+        let root = temp("reserve");
+        let mut place = Place::new(PlaceId::Home, root.clone());
+        place.reserve = 0;
+        let uploads = Uploads::default();
+        let upload = uploads.create(&place, "a.bin", 3, false, 1).unwrap().upload;
+        // Someone else filled the disk since the upload started.
+        let squeezed = Arc::new(Upload { reserve: u64::MAX / 4, ..clone_for_test(&upload) });
+        let error = runtime().block_on(async { squeezed.write(0, Bytes::from_static(b"abc")).await }).unwrap_err();
+        assert!(matches!(error, WriteError::Fs(FsError::Space(_))), "{error:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn clone_for_test(upload: &Upload) -> Upload {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        Upload {
+            id: upload.id.clone(),
+            client: upload.client,
+            place: upload.place,
+            path: upload.path.clone(),
+            key: upload.key.clone(),
+            reserve: upload.reserve,
+            size: upload.size,
+            replace: upload.replace,
+            name: upload.name.clone(),
+            part: upload.part.clone(),
+            dir: upload.dir.try_clone().unwrap(),
+            offset: AtomicU64::new(0),
+            file: tokio::sync::Mutex::new(Some(file)),
+            cancelled: Mutex::new(false),
+        }
     }
 
     #[test]

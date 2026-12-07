@@ -162,9 +162,22 @@ fn stage(root: PathBuf, id: PlaceId, path: &str, dir: &Path, name: &str, staging
     } else {
         let staged = dir.join(name);
         let copy = (|| {
+            use std::io::Write;
             let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&staged)?;
-            // As much as the file held when opened, even if it grows meanwhile.
-            std::io::copy(&mut source.take(size), &mut out)
+            // As much as the file held when opened, even if it grows meanwhile, a
+            // block at a time; uploads share the partition, so the reserve is checked before each.
+            let (mut source, mut copied, mut block) = (source.take(size), 0u64, vec![0u8; 4 << 20]);
+            loop {
+                let n = source.read(&mut block)?;
+                if n == 0 {
+                    return Ok(copied);
+                }
+                if fs::space_of(out.as_raw_fd())?.free < n as u64 + SYSTEM_RESERVE {
+                    return Err(std::io::Error::other("the handheld ran out of room"));
+                }
+                out.write_all(&block[..n])?;
+                copied += n as u64;
+            }
         })();
         match copy.map_err(|e| format!("cannot copy {path}: {e}")).and_then(|copied| apps::package_manifest(&staged).map(|manifest| (manifest, copied))) {
             Ok((manifest, copied)) => Ok((staged, manifest, copied)),

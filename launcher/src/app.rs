@@ -1096,7 +1096,8 @@ impl App {
     }
 
     pub fn can_leave(&self) -> bool {
-        !self.switching_profile() && !self.store.holds_launcher()
+        // An install Wi-Fi Transfer was told to make runs in this process: it finishes first.
+        !self.switching_profile() && !self.store.holds_launcher() && self.transfer.installing.is_none()
     }
 
     pub fn t(&self, t: T) -> &'static str {
@@ -4797,6 +4798,23 @@ mod tests {
         assert_eq!(app.page(), Page::Home);
         assert!(!app.transfer.open());
         assert!(app.toasts.iter().any(|t| t.text == app.t(T::TransferClosed)));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn the_launcher_stays_until_an_install_from_wi_fi_transfer_finishes() {
+        let prefix = test_prefix("transfer-install");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        assert!(app.can_leave());
+        let manifest = apps::Manifest::parse(r#"{"id":"io.gizlet.t","name":"T","version":"1","tier":"lite","target":"aarch64-unknown-linux-gnu","entry":"t"}"#).unwrap();
+        let request = gizlet_launcher::files::InstallRequest { id: "i1".into(), place: gizlet_launcher::files::PlaceId::Home, path: "t.gzl".into(), client: 1 };
+        let pending = transfer::Pending { request, file: prefix.join("t.gzl"), manifest, size: 1, agent: String::new() };
+        let (tx, rx) = mpsc::channel();
+        app.transfer.installing = Some((pending, rx));
+        assert!(!app.can_leave(), "an install runs in the Launcher");
+        tx.send(Ok(apps::Kind::App)).unwrap();
+        app.transfer.poll(0.0);
+        assert!(app.can_leave());
         let _ = std::fs::remove_dir_all(prefix);
     }
 
