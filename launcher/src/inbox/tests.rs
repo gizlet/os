@@ -329,6 +329,35 @@ fn updates_from_the_same_repository_and_files_replace_store_installs() {
 }
 
 #[test]
+fn an_install_that_cannot_be_starred_is_done_with_the_code_star() {
+    let card = Card::new("unstarred");
+    // The boot profile's launcher folder cannot be made: a file has its name.
+    let launcher = card.profile().join("launcher");
+    let _ = fs::remove_dir_all(&launcher);
+    fs::write(&launcher, "not a folder").unwrap();
+    let mut live = card.stage("live.gzl", LIVE, "0.9.1", "app", &card.app(LIVE, "0.9.1"));
+    live["favorite"] = true.into();
+    let hello = card.stage("hello.gzl", HELLO, "0.1.0", "app", &card.app(HELLO, "0.1.0"));
+    card.plan("p-unstarred", vec![live, hello]);
+    let mut seen = Vec::new();
+    let applied = apply(&card.library, &staged(), &mut |outcome| seen.push(outcome.line())).unwrap();
+    // Installed, so done and never tried again, but not as asked: the code says what is missing.
+    assert_eq!((applied.done, applied.rejected, applied.deferred, applied.finished), (2, 0, 0, true));
+    assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "0.9.1");
+    let results = card.results();
+    assert_eq!(statuses(&results), [
+        (format!("install {LIVE}"), Status::Done, Some(Code::Star)),
+        (format!("install {HELLO}"), Status::Done, None),
+    ]);
+    assert_eq!((results.count(Status::Done), results.unstarred()), (2, 1));
+    assert!(results.results[0].message.as_deref().unwrap().starts_with("installed, but not starred: "));
+    assert!(seen[0].starts_with("install io.gizlet.live 0.9.1: done (star): installed, but not starred: "), "{}", seen[0]);
+    let written: Value = serde_json::from_slice(&fs::read(card.inbox().join(RESULTS)).unwrap()).unwrap();
+    assert_eq!((&written["results"][0]["status"], &written["results"][0]["code"]), (&Value::from("done"), &Value::from("star")));
+    assert_eq!(card.entries(), [RESULTS], "its file goes with the plan, as for any finished change");
+}
+
+#[test]
 fn a_running_app_waits_for_the_next_boot() {
     let card = Card::new("running");
     fs::write(card.dir.join("live.gzl"), card.app(LIVE, "0.9.0")).unwrap();
@@ -551,6 +580,8 @@ fn outcomes_read_as_lines() {
     let written = serde_json::to_value(&outcome).unwrap();
     assert_eq!(written["code"], "signature");
     assert_eq!(written["status"], "rejected");
+    let unstarred: Outcome = serde_json::from_str(r#"{"op": "install", "id": "io.gizlet.live", "status": "done", "code": "star", "at": ""}"#).unwrap();
+    assert_eq!((unstarred.status, unstarred.code, Code::Star.word()), (Status::Done, Some(Code::Star), "star"));
 }
 
 #[test]

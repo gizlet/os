@@ -701,8 +701,9 @@ const INBOX_SUMMARY_SECONDS: f64 = 12.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboxBanner {
     Applying { done: usize, total: usize },
-    /// Made this boot: done, rejected, and waiting for the next boot.
-    Finished { done: usize, failed: usize, waiting: usize },
+    /// Made this boot: done, rejected, and waiting for the next boot, and of those done the
+    /// installs that could not be starred on Home.
+    Finished { done: usize, failed: usize, waiting: usize, unstarred: usize },
 }
 
 pub struct ProfilesUi {
@@ -2524,7 +2525,12 @@ impl App {
             return None;
         }
         use inbox::Status;
-        Some(InboxBanner::Finished { done: results.count(Status::Done), failed: results.count(Status::Rejected), waiting: results.count(Status::Deferred) })
+        Some(InboxBanner::Finished {
+            done: results.count(Status::Done),
+            failed: results.count(Status::Rejected),
+            waiting: results.count(Status::Deferred),
+            unstarred: results.unstarred(),
+        })
     }
 
     /// The text of Home's banner, how far the changes are, and whether some were not made.
@@ -2534,8 +2540,11 @@ impl App {
             InboxBanner::Applying { done, total } => {
                 (T::InboxBannerApplying.fmt(lang, &[&done.to_string(), &total.to_string()]), Some(done as f32 / total.max(1) as f32), false)
             }
-            InboxBanner::Finished { failed: 0, waiting: 0, .. } => (self.t(T::InboxBannerDone).to_string(), None, false),
-            InboxBanner::Finished { done, failed, waiting } => {
+            InboxBanner::Finished { failed: 0, waiting: 0, unstarred: 0, .. } => (self.t(T::InboxBannerDone).to_string(), None, false),
+            InboxBanner::Finished { done, failed: 0, waiting: 0, unstarred } => {
+                (T::InboxBannerUnstarred.fmt(lang, &[&done.to_string(), &unstarred.to_string()]), None, true)
+            }
+            InboxBanner::Finished { done, failed, waiting, .. } => {
                 (T::InboxBannerSome.fmt(lang, &[&done.to_string(), &(failed + waiting).to_string()]), None, true)
             }
         })
@@ -2562,8 +2571,11 @@ impl App {
         } else if let Some(results) = results {
             use inbox::Status;
             let (done, not) = (results.count(Status::Done), results.count(Status::Rejected) + results.count(Status::Deferred));
-            if not == 0 {
+            let unstarred = results.unstarred();
+            if not == 0 && unstarred == 0 {
                 items.push(Item::notice(T::InboxSummaryDone.fmt(lang, &[&done.to_string()]), from.clone()));
+            } else if not == 0 {
+                items.push(Item::notice(T::InboxSummaryUnstarred.fmt(lang, &[&done.to_string(), &unstarred.to_string()]), from.clone()));
             } else {
                 items.push(Item::notice(T::InboxSummarySome.fmt(lang, &[&done.to_string(), &not.to_string()]), from.clone()));
             }
@@ -2607,6 +2619,7 @@ impl App {
         let value = match outcome {
             None => T::InboxStatusWaiting,
             Some(outcome) => match (outcome.status, outcome.code) {
+                (Status::Done, Some(Code::Star)) => T::InboxStatusNotStarred,
                 (Status::Done, _) if op == "system" && outcome.message.is_none() => T::InboxStatusRestart,
                 (Status::Done, _) if op == "system" => T::InboxStatusCurrent,
                 (Status::Done, _) => T::InboxStatusDone,
@@ -2622,7 +2635,7 @@ impl App {
                     Code::Running => T::InboxCodeRunning,
                     Code::Invalid => T::InboxCodeInvalid,
                     Code::Missing => T::InboxCodeMissing,
-                    Code::Failed => T::InboxCodeFailed,
+                    Code::Failed | Code::Star => T::InboxCodeFailed,
                 },
             },
         };
@@ -4821,7 +4834,7 @@ mod tests {
         std::fs::remove_file(dir.join(inbox::PLAN)).unwrap();
         drop(apply);
         app.update(&Input::default(), 1.0);
-        assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 1, failed: 1, waiting: 0 }));
+        assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 1, failed: 1, waiting: 0, unstarred: 0 }));
         assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerSome.fmt(app.lang(), &["1", "1"]), None, true)));
         assert!(app.starred("io.gizlet.live"), "the star the inbox asked for is on Home");
         assert_eq!(Settings::load(&app.settings_path).favorites, ["io.gizlet.live"], "saved by the Launcher");
@@ -4838,6 +4851,33 @@ mod tests {
         again.update(&Input::default(), 0.01);
         assert_eq!(again.inbox_banner(), None);
         assert!(again.settings_items(Category::Store).contains(&Item::section(again.t(T::InboxSection))), "Settings keeps the list");
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn an_install_the_inbox_could_not_star_says_so() {
+        let prefix = test_prefix("inbox-unstarred");
+        install_app(&prefix, "io.gizlet.live");
+        install_app(&prefix, "io.gizlet.pixel");
+        let dir = inbox::dir(&prefix);
+        let boot = inbox::runtime_dir(&prefix);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&boot).unwrap();
+        let outcome = |id: &str, code: Option<&str>| serde_json::json!({ "op": "install", "id": id, "version": "1.0.0", "status": "done",
+            "code": code, "message": code.map(|_| "installed, but not starred: no space"), "at": "2026-12-07T09:41:10Z" });
+        std::fs::write(dir.join(inbox::RESULTS), serde_json::json!({ "schema": 1, "plan": "p-1", "from": "Gizlet for Windows 0.2.1",
+            "started": "2026-12-07T09:41:02Z", "finished": "2026-12-07T09:42:31Z",
+            "results": [outcome("io.gizlet.live", Some("star")), outcome("io.gizlet.pixel", None)] }).to_string()).unwrap();
+        std::fs::write(boot.join("applied"), "p-1\n").unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.update(&Input::default(), 0.01);
+        // Both are installed; Home says one is not starred, as a warning.
+        assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 2, failed: 0, waiting: 0, unstarred: 1 }));
+        assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerUnstarred.fmt(app.lang(), &["2", "1"]), None, true)));
+        let items = app.settings_items(Category::Store);
+        assert!(items.contains(&Item::notice(T::InboxSummaryUnstarred.fmt(app.lang(), &["2", "1"]), T::InboxFrom.fmt(app.lang(), &["Gizlet for Windows 0.2.1"]))));
+        assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.live 1.0.0"]), app.t(T::InboxStatusNotStarred))), "{items:?}");
+        assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.pixel 1.0.0"]), app.t(T::InboxStatusDone))));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

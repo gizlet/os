@@ -1604,11 +1604,15 @@ def ota_channel_scenarios(private, kernel, root, pack_release, ota_fixture):
         expect_lines(console, "gizlet system ota status | grep -e '^Launcher:' -e '^Channel:'; "
                               "for p in current previous; do t=$(readlink /data/device/ota/$p); echo \"$p ${t%.*}\"; done",
                      b"Launcher: v2.0.2-dev.5", b"Channel: dev", b"current v2.0.2-dev.5", b"previous v2.0.0")
+        channel_in_info = "grep -o '\"system_channel\": *\"[a-z]*\"' /data/device/info.json"
+        expect_lines(console, channel_in_info, b'"system_channel": "dev"')
         start_ota_fixture(console, pack_release, ota_fixture, "v2.0.0", "v2.0.2-dev.6")
         console.enter("gizlet system ota install v2.0.2-dev.6 && gizlet system ota channel stable || cat /tmp/ota-server.log")
         output = console.expect(PROMPT, timeout=OTA_INSTALL_SECONDS)
         assert b"\r\nRestart to finish installing v2.0.2-dev.6\r\n" in output, output.decode(errors="replace")
         assert b"System updates follow the stable channel" in output, output.decode(errors="replace")
+        # A card taken to a computer before the next boot tells the desktop the channel set.
+        expect_lines(console, channel_in_info, b'"system_channel": "stable"')
         console.stop()
     with boot(private, kernel, root) as console:
         # Back on stable: v2.0.0 starts from its own generation, and the staged dev release is dropped.
