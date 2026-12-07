@@ -9,6 +9,7 @@ use crate::keyboard::{self, Keyboard};
 use crate::printers::{self, PrintersUi};
 use crate::settings::{Language, Power, Settings, Theme};
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
+use crate::transfer::{self, Installed, Phase as TransferPhase, TransferUi};
 use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork, AUTO_TIME_ZONE};
 use crate::zones::{Zone, ZONES};
 use gizlet_launcher::inbox;
@@ -47,6 +48,8 @@ pub enum Page {
     ProfileDetails,
     ButtonTest,
     Kids,
+    /// Wi-Fi Transfer: the files of the home folder and the TF2 card, from a browser.
+    Transfer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,14 +64,15 @@ pub enum HomeButton {
     Apps,
     Services,
     Store,
+    Transfer,
     ButtonTest,
     Settings,
     Power,
 }
 
 impl HomeButton {
-    pub const ALL: [HomeButton; 7] =
-        [Self::Games, Self::Apps, Self::Services, Self::Store, Self::ButtonTest, Self::Settings, Self::Power];
+    pub const ALL: [HomeButton; 8] =
+        [Self::Games, Self::Apps, Self::Services, Self::Store, Self::Transfer, Self::ButtonTest, Self::Settings, Self::Power];
 
     pub fn title(self) -> T {
         match self {
@@ -76,6 +80,7 @@ impl HomeButton {
             HomeButton::Apps => T::Apps,
             HomeButton::Services => T::Services,
             HomeButton::Store => T::Store,
+            HomeButton::Transfer => T::Transfer,
             HomeButton::ButtonTest => T::ButtonTest,
             HomeButton::Settings => T::Settings,
             HomeButton::Power => T::Power,
@@ -829,6 +834,8 @@ pub struct App {
     pub profiles: ProfilesUi,
     pub inbox: InboxUi,
     pub wifi: WifiUi,
+    /// Wi-Fi Transfer's service and what it reports.
+    pub transfer: TransferUi,
     pub ssh_switching: Option<bool>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
@@ -873,7 +880,8 @@ impl App {
         };
         ReturnPage {
             profile: self.profiles.current.clone(),
-            pages: self.pages.iter().copied().take_while(|page| *page != Page::ProfileDetails).collect(),
+            // Wi-Fi Transfer stops with the Launcher, so it is not reopened.
+            pages: self.pages.iter().copied().take_while(|page| !matches!(page, Page::ProfileDetails | Page::Transfer)).collect(),
             home_row: self.home_row,
             home_button: self.home_button,
             home_shortcut: HomeButton::ALL.get(self.home_button).copied().filter(|_| !self.kids),
@@ -998,6 +1006,7 @@ impl App {
             focus: SettingsFocus::default(),
             snapshot: None,
             wifi: WifiUi::default(),
+            transfer: TransferUi::default(),
             ssh_switching: None,
             zone_switching: None,
             dialog: None,
@@ -1113,6 +1122,8 @@ impl App {
             || self.keyboard.is_some()
             || !self.toasts.is_empty()
             || self.page() == Page::ButtonTest
+            || (self.page() == Page::Transfer && (matches!(self.transfer.phase, TransferPhase::Starting)
+                || self.transfer.installing.is_some() || self.transfer.asking().is_some() || !self.transfer.moving.is_empty()))
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::Settings && match self.focused_category() {
@@ -1358,6 +1369,7 @@ impl App {
         self.update_inbox();
         self.update_details();
         self.update_ai();
+        self.update_transfer();
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
             self.power_after_update = None;
             if self.updates.as_ref().and_then(|updates| updates.job.as_ref()).is_some_and(|job| job.state == jobs::State::Cancelled) {
@@ -2083,6 +2095,7 @@ impl App {
             Page::StoreDetail => self.store_detail_input(input),
             Page::StoreSearch => self.store_search_input(input),
             Page::Kids => self.kids_input(input),
+            Page::Transfer => self.transfer_input(input),
             Page::ButtonTest => {
                 if input.held(Action::B) {
                     self.test_hold += dt;
@@ -2289,6 +2302,7 @@ impl App {
                             self.push(Page::Services);
                         }
                         HomeButton::Store => self.open_store(),
+                        HomeButton::Transfer => self.open_transfer(),
                         HomeButton::ButtonTest => self.push(Page::ButtonTest),
                         HomeButton::Settings => self.push(Page::Settings),
                         HomeButton::Power => self.power_dialog(),
@@ -2700,6 +2714,99 @@ impl App {
                     return;
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn open_transfer(&mut self) {
+        self.transfer.phase = TransferPhase::Offline;
+        self.push(Page::Transfer);
+    }
+
+    /// Wi-Fi Transfer's service runs while its page is open and the device
+    /// has a Wi-Fi or Ethernet connection, and stops when the page closes.
+    fn update_transfer(&mut self) {
+        if !self.pages.contains(&Page::Transfer) {
+            if self.transfer.open() || self.transfer.ready.is_some() {
+                self.transfer.stop();
+                self.revision += 1;
+            }
+            return;
+        }
+        let online = self.snapshot.as_ref().is_some_and(|s| transfer::online(&s.network));
+        if self.page() == Page::Transfer && !self.transfer.open() && matches!(self.transfer.phase, TransferPhase::Offline) && online {
+            self.start_transfer();
+            self.revision += 1;
+        }
+        let (changed, finished) = self.transfer.poll(self.time);
+        if changed {
+            self.revision += 1;
+        }
+        match finished {
+            Some(Installed::App(name)) => {
+                self.toast(T::StoreInstalled.fmt(self.lang(), &[&name]));
+                self.refresh_apps();
+            }
+            Some(Installed::Service(name)) => {
+                self.toast(T::StoreServiceInstalled.fmt(self.lang(), &[&name]));
+                self.services.list = Some(self.library.services());
+                self.refresh_apps();
+            }
+            Some(Installed::Failed(error)) => self.toast(T::Failed.fmt(self.lang(), &[&error])),
+            None => {}
+        }
+        if self.page() == Page::Transfer && self.transfer.idle(self.time) {
+            self.transfer.stop();
+            self.pages.pop();
+            self.toast(self.t(T::TransferClosed));
+        }
+    }
+
+    fn start_transfer(&mut self) {
+        let device = self.snapshot.as_ref().map(|s| s.hostname.clone()).filter(|h| !h.is_empty()).unwrap_or_else(|| "gizlet".into());
+        let home = if cfg!(feature = "gizlet-os") {
+            PathBuf::from("/home")
+        } else {
+            let home = self.library.profile().join("home");
+            let _ = std::fs::create_dir_all(&home);
+            home
+        };
+        let profile = self.current_profile_label();
+        self.transfer.start(&device, &profile, home, self.time);
+    }
+
+    fn transfer_input(&mut self, input: &Input) {
+        if input.pressed.is_empty() {
+            return;
+        }
+        self.transfer.touched(self.time);
+        if self.transfer.installing.is_some() {
+            return;
+        }
+        if self.transfer.asking().is_some() {
+            if input.pressed(Action::A) {
+                self.transfer.accept(self.prefix.clone());
+            } else if input.pressed(Action::B) {
+                self.transfer.decline();
+            }
+            return;
+        }
+        if input.pressed(Action::B) || input.pressed(Action::Home) {
+            self.transfer.stop();
+            self.pages.pop();
+            return;
+        }
+        let serving = matches!(self.transfer.phase, TransferPhase::Running) && self.transfer.ready.as_ref().is_some_and(|r| !r.urls.is_empty());
+        if serving {
+            if input.pressed(Action::X) {
+                self.transfer.reset();
+                self.toast(self.t(T::TransferResetDone));
+            }
+        } else if input.pressed(Action::A) {
+            match self.transfer.phase {
+                TransferPhase::Failed(_) => self.transfer.phase = TransferPhase::Offline,
+                TransferPhase::Offline | TransferPhase::Running => self.open_wifi_settings(),
+                TransferPhase::Starting => {}
             }
         }
     }
@@ -4644,6 +4751,52 @@ mod tests {
         let mut app = App::with_prefix(prefix.clone(), None);
         app.kids = true;
         assert!(!app.categories().contains(&Category::Account));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn wifi_transfer_opens_from_home_and_closes_with_b() {
+        let prefix = test_prefix("transfer");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+        app.home_row = HomeRow::Buttons;
+        app.home_button = HomeButton::ALL.iter().position(|b| *b == HomeButton::Transfer).unwrap();
+        assert_eq!(HomeButton::ALL[app.home_button - 1], HomeButton::Store, "right after the Store");
+        app.handle_input(&press(Action::A), 0.01);
+        assert_eq!(app.page(), Page::Transfer);
+        // A test program cannot run the service: the page says why instead of hanging.
+        for _ in 0..200 {
+            app.update(&Input::default(), 0.01);
+            if matches!(app.transfer.phase, TransferPhase::Failed(_) | TransferPhase::Offline) && !app.transfer.open() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.transfer.open() || matches!(app.transfer.phase, TransferPhase::Starting));
+        // Wi-Fi Transfer is never reopened after the Launcher comes back from an app.
+        assert!(!app.return_page().pages.contains(&Page::Transfer));
+        app.handle_input(&press(Action::B), 0.01);
+        assert_eq!(app.page(), Page::Home);
+        app.update(&Input::default(), 0.01);
+        assert!(!app.transfer.open());
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn wifi_transfer_closes_itself_after_ten_idle_minutes() {
+        let prefix = test_prefix("transfer-idle");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.push(Page::Transfer);
+        app.transfer.phase = TransferPhase::Running;
+        app.transfer.touched(0.0);
+        app.time = transfer::IDLE_SECONDS - 1.0;
+        app.update(&Input::default(), 0.0);
+        assert_eq!(app.page(), Page::Transfer, "nine minutes and a bit");
+        app.time = transfer::IDLE_SECONDS + 1.0;
+        app.update(&Input::default(), 0.0);
+        assert_eq!(app.page(), Page::Home);
+        assert!(!app.transfer.open());
+        assert!(app.toasts.iter().any(|t| t.text == app.t(T::TransferClosed)));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

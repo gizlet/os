@@ -255,6 +255,7 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.enter("for i in $(seq 30); do [ \"$(hostname)\" = r36s-test ] && break; sleep 1; done; echo \"[$(hostname)]\"")
         console.expect(b"\r\n[r36s-test]\r\n")
         console.expect(PROMPT)
+        check_files(console)
         # Once imported, the switches stay as the launcher leaves them.
         console.command("/usr/lib/gizlet/gizlet-switch ssh off && /usr/lib/gizlet/gizlet-switch wifi off")
         console.enter("systemctl is-active ssh iwd; /usr/lib/gizlet/gizlet-switch ssh")
@@ -286,6 +287,66 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.stop()
     print("setup.ini (imported once) and the launcher's switches start sshd and iwd and set the time zone and hostname, "
           "also after a reboot; mDNS runs with Wi-Fi; key and password logins and scp work")
+
+
+def start_files(console, cli):
+    """Starts Wi-Fi Transfer's service with CLI, in the sandbox the Launcher uses, its input on fd 9 of the shell."""
+    console.command("rm -f /tmp/files.in /tmp/files.out; mkfifo /tmp/files.in")
+    console.command(f"({cli} files start < /tmp/files.in > /tmp/files.out 2> /tmp/files.err &); exec 9> /tmp/files.in")
+    console.command("""echo '{"hello":{"device":"r36s-test","profile":"Default","home":"/home"}}' >&9""")
+    expect_lines(console, "for i in $(seq 30); do grep -q ready /tmp/files.out && break; sleep 1; done; "
+                          "grep -o '\"urls\":\\[[^]]*\\]' /tmp/files.out | head -n 1; systemctl is-active gizlet-files.service",
+                 b'"urls":["http://10.0.2.15"]', b"active")
+    console.command("pid=$(systemctl show -p MainPID --value gizlet-files.service); "
+                    "code=$(sed -n 's/.*\"code\":\"\\([0-9]*\\)\".*/\\1/p' /tmp/files.out | tail -n 1)")
+
+
+def stop_files(console):
+    """Closes the service's input: it deletes unfinished uploads and exits, and its unit goes."""
+    expect_lines(console, "exec 9>&-; for i in $(seq 15); do systemctl -q is-active gizlet-files.service || break; sleep 1; done; "
+                          "systemctl is-active gizlet-files.service; cat /tmp/files.err",
+                 b"inactive")
+
+
+def check_files(console):
+    """Wi-Fi Transfer's service in its sandbox: it sees the home folder and nothing else of /data or the
+    profile, answers only its own addresses, pairs with the access code, takes an upload into /home,
+    and deletes an unfinished one when its input closes. From a release under /data, it sees only that release."""
+    start_files(console, "gizlet")
+    expect_lines(console, "ls -A /proc/$pid/root/data | wc -l; test -d /data/device/settings && echo data-here; "
+                          "test -s /run/gizlet/profile.id && test ! -e /proc/$pid/root/run/gizlet/profile.id && echo profile-hidden; "
+                          "test -d /proc/$pid/root/home && echo home-seen; "
+                          "grep -q '^CapBnd:.*' /proc/$pid/status && "
+                          "[ $(( 0x$(sed -n 's/^CapBnd:[[:space:]]*//p' /proc/$pid/status) >> 19 & 1 )) = 0 ] && echo no-ptrace",
+                 b"0", b"data-here", b"profile-hidden", b"home-seen", b"no-ptrace")
+    web = "http://10.0.2.15"
+    curl = f"curl -qsS --max-time 10 -b /tmp/jar -c /tmp/jar -H 'Origin: {web}' -H 'Content-Type: application/json'"
+    status = "-o /dev/null -w '%{http_code}\\n'"
+    expect_lines(console, f"rm -f /tmp/jar; curl -qsS {status} -H 'Host: evil.example' {web}/api/places; "
+                          f"curl -qsS {status} {web}/api/places; "
+                          f"{curl} {status} -d '{{\"code\":\"wrong\"}}' {web}/api/pair; "
+                          f"{curl} {status} -d '{{\"code\":\"'$code'\"}}' {web}/api/pair; "
+                          f"curl -qsS -b /tmp/jar {status} '{web}/api/list?place=home&path=..%2F..'",
+                 b"421", b"401", b"401", b"204", b"403")
+    expect_lines(console, f"id=$({curl} -d '{{\"place\":\"home\",\"path\":\"Music/qemu.txt\",\"size\":6}}' {web}/api/uploads "
+                          "| sed -n 's/.*\"id\":\"\\([a-z0-9]*\\)\".*/\\1/p'); "
+                          f"printf 'hello!' | {curl} -X PUT -H 'Content-Range: bytes 0-5/6' --data-binary @- {web}/api/uploads/$id | grep -o '\"done\":true'; "
+                          "cat /home/Music/qemu.txt; echo; "
+                          f"{curl} {status} -d '{{\"place\":\"home\",\"path\":\"half.bin\",\"size\":100}}' {web}/api/uploads; "
+                          "test -e /home/.half.bin.gizlet-part && echo part-kept",
+                 b'"done":true', b"hello!", b"201", b"part-kept")
+    stop_files(console)
+    expect_lines(console, "test ! -e /home/.half.bin.gizlet-part && echo part-gone; rm -r /home/Music", b"part-gone")
+    # An updated Launcher runs from /data: its release, and nothing else there, is in the sandbox.
+    console.command("mkdir -p /data/device/files-test/bin && cp /usr/lib/gizlet/launcher/bin/cli /data/device/files-test/bin/")
+    start_files(console, "/data/device/files-test/bin/cli")
+    expect_lines(console, "ls -A /proc/$pid/root/data; ls -A /proc/$pid/root/data/device; "
+                          "test -x /proc/$pid/root/data/device/files-test/bin/cli && echo release-seen",
+                 b"device", b"files-test", b"release-seen")
+    stop_files(console)
+    console.command("rm -r /data/device/files-test /tmp/jar /tmp/files.in /tmp/files.out /tmp/files.err")
+    print("Wi-Fi Transfer's service runs sandboxed: /data and the profile hidden, only its own addresses and pairs answered, "
+          "an upload lands in /home and an unfinished one goes when its input closes")
 
 
 def gzl(files, listed=None):

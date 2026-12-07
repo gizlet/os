@@ -6,10 +6,11 @@ Pages are laid out in logical units. rayui makes the screen 720 units tall and a
 
 | Page | What it does |
 | --- | --- |
-| Home | Starred apps and services, with Games, Apps, Services, Store, Button Test, Settings and Power icons below |
+| Home | Starred apps and services, with Games, Apps, Services, Store, Wi-Fi Transfer, Button Test, Settings and Power icons below |
 | Games, Apps | Each grid shows installed programs in its category. Press A to launch the selected program, or Y for its details. |
 | Services | A grid of installed `.gzl` background services. Press A or Y to see the selected service's status, running and start-at-boot controls, and its details. |
 | Store | Featured cards and lists from gizlet.io, updates, search (Y), lookup by GitHub repository or Short ID (X), and each gizlet's page |
+| Wi-Fi Transfer | A web page on the local network for the home folder and the TF2 card, while this page is open. See [Wi-Fi Transfer](#wi-fi-transfer) |
 | Settings | Network, Wi-Fi, SSH, display, sound, battery, controls, language, date and time, storage, printers, system information and updates, the Gizlet account and apps' AI, and profiles with optional parental controls |
 | Button test | A handheld drawn from primitives that lights up with every button, stick and trigger; hold Back to leave |
 
@@ -166,6 +167,8 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet inbox apply` | Makes the changes a computer left in `/data/device/inbox`, then writes `/data/device/info.json`; `gizlet-inbox.service` runs it at every boot. See [Changes from a computer](#changes-from-a-computer) |
 | `gizlet inbox status` | Shows the changes waiting there, whether they are being made, and how each change of the latest plan ended |
 | `gizlet print ...` | Adds printers, prints PDFs and follows or cancels jobs. See [Printing](#printing) |
+| `gizlet files serve` | Runs [Wi-Fi Transfer](#wi-fi-transfer)'s web page, reading its hello from standard input; the Launcher starts it while the page is open |
+| `gizlet files start` | Runs it as the Launcher does, in the sandboxed unit `gizlet-files.service`, with this shell's standard input and output |
 
 See [Activating a new build](../runtime/README.md#activating-a-new-build) for runtime updates.
 
@@ -239,6 +242,32 @@ Each change ends as `done`, `rejected`, never tried again, or `deferred`, tried 
 `model` is the device tree's model without its leading `Game Console`, `base` the read-only base system's release tag, `launcher` and `runtime` the ones this boot runs (null where a build carries none), and `inbox` the highest `plan.json` schema this Gizlet OS applies.
 
 While the changes are made, Home shows a banner beside the favorites with how many have finished. Afterwards it says they are done, or how many were not, or else how many installs could not be starred, for twelve seconds on Home, once a boot; Settings → Store lists every change of the latest plan with how it ended, and the desktop app that wrote it. The Launcher is the only writer of its settings: when it starts, and whenever it sees the inbox change, it renames `inbox-stars` to a name of its own, adds those IDs to the favorites, saves them and only then deletes the file. A star the inbox adds meanwhile goes into a new `inbox-stars`, and one that a Launcher stopping before its save left behind is taken again. While a custom `boot.ini` entry runs instead of the Launcher, the stars wait for its next start.
+
+## Wi-Fi Transfer
+
+**Wi-Fi Transfer** on Home, right after the Store, puts the current profile's home folder and the TF2 card on a web page that a phone or computer on the same network opens. Kids mode has no Wi-Fi Transfer. [Page](src/transfer.rs) · [Service](src/files/mod.rs)
+
+Open it and the page shows a QR code, the address (`http://IP`, and `http://NAME.local` below it) and a six-digit access code. Scanning the QR code opens the files at once: it carries a one-time key after `#`, which the browser never sends and the page removes from the address bar once paired. A browser that types the address asks for the access code instead. After five wrong keys or codes in a row, from any browser, the code and key change on screen. While browsers are connected, the page shows which, the transfer that moved last with its speed and time left, the files queued, and the last five files received. X signs every browser out and changes the code and key; B or Home closes the page.
+
+The service runs only while the page is open. Leaving it, or handing the screen to an app, closes the service's standard input: it deletes the uploads it did not finish and exits, and every session ends with it. While the page is open the handheld does not dim or sleep on its own, through an `awake` lease on `/run/gizlet/power.sock`; the power key still sleeps it. After ten minutes without a request, a transfer or an install, the page closes itself and Home says so. Without a Wi-Fi or Ethernet connection the page says to join one, and A opens Settings → Wi-Fi.
+
+| On the page | On the handheld | |
+| --- | --- | --- |
+| Home folder | `/home`, the current profile's `home/` | Read and write |
+| TF2 card | `/media/tf2`, while a card is mounted | Read and write |
+| Anything else | Other profiles, apps' saves, `/data/device`, the system | Not shown |
+
+The web page lists, uploads (files, whole folders, or dropped onto the page), downloads, renames, creates folders and deletes. Folders and selections download as an uncompressed zip, streamed as it is made, with ZIP64 past 4 GiB or 65,535 entries; single files support `Range`. Uploads go in 8 MiB chunks to `.NAME.gizlet-part` beside where they go, which listings never show, and take their name once the last chunk is written and synced. A dropped connection goes on from the last whole chunk. An upload that cannot succeed is refused before it starts: a name taken (the page asks whether to replace it), FAT32's 4 GiB - 1 byte, a name the card's filesystem refuses (FAT32, exFAT and NTFS take no `\ : * ? " < > |`), or too little room; the data partition keeps 256 MiB free for the system. Each browser uploads two files at a time. **Install on handheld** beside a `.gzl` asks on the handheld's screen, with the package's name, kind, version, size and ID and which browser asked; A installs it as `gizlet install` does, B declines, and the web page follows the answer.
+
+Security:
+
+- The Launcher runs as root and can read the handheld's Gizlet session, so it never faces the network itself. It starts `gizlet files serve` with `systemd-run --pipe` as `gizlet-files.service`, where the system is read-only, only `/home` and `/media` are writable, `/data` is an empty read-only folder but for the running Launcher release, `/run/gizlet` is hidden, and the capabilities are limited to binding port 80 and handling files. The two talk in JSON lines over the service's standard input and output; installs are checked again and made by the Launcher.
+- Paths are relative to their place and opened one component at a time with `O_NOFOLLOW`: `..`, absolute paths and symbolic links anywhere in a path are refused, and only folders and regular files are listed.
+- The service listens on port 80 (8080, or any free port, when taken) and closes connections that do not arrive on a Wi-Fi or Ethernet address. `Host` must be one of those addresses or `NAME.local` (421 otherwise), and requests that change anything need `Origin` to be the page's own (403 otherwise).
+- A session is the `gizlet_files` cookie, `HttpOnly; SameSite=Strict`, kept in memory only. The page loads nothing from the internet, and its Content Security Policy allows only its own scripts. Files opened in the browser are served sandboxed, and HTML or SVG never inline.
+- The page is plain HTTP: browsers trust no certificate for a local address, and pairing needs someone at the handheld.
+
+On a computer the Launcher runs the service as a child process for the profile's home folder, from port 8080. `GIZLET_FILES_PORT` chooses the port (0 for any) and `GIZLET_FILES_CODE` a fixed first access code; with `GIZLET_FAKE_DEVICES=1` the page shows the simulated Wi-Fi address. The web page's files are [src/files/web](src/files/web), built into the program.
 
 ## Gizlet Account
 
@@ -434,7 +463,7 @@ GIZLET_FAKE_DEVICES=1 cargo run --release
 
 Apps installed into the launcher's data folder (`GIZLET_PREFIX` to choose another) appear in Apps; its `profiles/` holds the profiles, the first made at the first start. `GIZLET_TARGET=aarch64-unknown-linux-gnu` lets a Mac install a handheld package to see its tile.
 
-Keys follow [gizlet-device-input](https://github.com/gizlet/device-input): arrows or WASD (D-pad), Space / Enter / K (A), Backspace / J (B), I (X), U (Y), Q / E (L1 / R1), Z / C (L2 / R2), O (Select), P (Start), R / F (right stick up / down), overridable with `GIZLET_INPUT_CONFIG`. `GIZLET_WINDOW=640x480` sets the window size, `GIZLET_FAKE_DEVICES=1` simulates the battery, backlight, volume, Wi-Fi and ssh, and `GIZLET_SCRIPT` drives it from a script (see [script.rs](src/script.rs)). Set `GIZLET_FONT_DIR` to a Runtime's `share/fonts` to draw with Gizlet Sans as on the card.
+Keys follow [gizlet-device-input](https://github.com/gizlet/device-input): arrows or WASD (D-pad), Space / Enter / K (A), Backspace / J (B), I (X), U (Y), Q / E (L1 / R1), Z / C (L2 / R2), O (Select), P (Start), R / F (right stick up / down), overridable with `GIZLET_INPUT_CONFIG`. `GIZLET_WINDOW=640x480` sets the window size, `GIZLET_HIDDEN=1` keeps the window hidden and the app in the background for scripted screenshots, `GIZLET_FAKE_DEVICES=1` simulates the battery, backlight, volume, Wi-Fi and ssh, and `GIZLET_SCRIPT` drives it from a script (see [script.rs](src/script.rs)). Set `GIZLET_FONT_DIR` to a Runtime's `share/fonts` to draw with Gizlet Sans as on the card.
 
 The first build fetches rayui and gizlet-device-input from GitHub at the release tags in [Cargo.toml](Cargo.toml); the other crates come from crates.io.
 

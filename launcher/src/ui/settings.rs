@@ -66,7 +66,7 @@ fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Co
             Category::Storage => '\u{e29e}',
             Category::System => '\u{e610}',
             Category::Account => '\u{e4c4}',
-            Category::Store => '\u{e416}',
+            Category::Store => '\u{e470}',
             Category::Profiles => '\u{e4c2}',
             Category::Printers => '\u{e3dc}',
         };

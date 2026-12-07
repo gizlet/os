@@ -58,6 +58,16 @@ pub fn focus_ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, radius: f32, pop:
     p.outline(x, y, w, h, r, thick, c);
 }
 
+/// Wi-Fi Transfer's icon without Phosphor: an arrow up beside an arrow down.
+fn arrows(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let (t, head, half) = (s * 0.11, s * 0.24, s * 0.17);
+    let (up, down) = (cx - s * 0.19, cx + s * 0.19);
+    p.line(up, cy - s * 0.24, up, cy + s * 0.38, t, c);
+    p.triangle((up, cy - s * 0.42), (up - half, cy - s * 0.42 + head), (up + half, cy - s * 0.42 + head), c);
+    p.line(down, cy - s * 0.38, down, cy + s * 0.24, t, c);
+    p.triangle((down, cy + s * 0.42), (down + half, cy + s * 0.42 - head), (down - half, cy + s * 0.42 - head), c);
+}
+
 fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, hole: Color) {
     let pal = p.colors();
     if p.fonts.has_phosphor() {
@@ -65,7 +75,8 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
             HomeButton::Games => ('\u{e26e}', pal.primary),
             HomeButton::Apps => ('\u{e464}', pal.primary),
             HomeButton::Services => ('\u{e610}', pal.on_surface_variant),
-            HomeButton::Store => ('\u{e416}', pal.warning),
+            HomeButton::Store => ('\u{e470}', pal.warning),
+            HomeButton::Transfer => ('\u{e098}', pal.primary),
             HomeButton::ButtonTest => ('\u{ea5e}', pal.success),
             HomeButton::Settings => ('\u{e272}', pal.on_surface_variant),
             HomeButton::Power => ('\u{e3da}', pal.on_surface_variant),
@@ -77,6 +88,7 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
             HomeButton::Apps => icons::grid(p, cx, cy, size * 0.9, pal.primary),
             HomeButton::Services => icons::chip(p, cx, cy, size * 0.9, pal.on_surface_variant, hole),
             HomeButton::Store => icons::bag(p, cx, cy, size, pal.warning, hole),
+            HomeButton::Transfer => arrows(p, cx, cy, size, pal.primary),
             HomeButton::ButtonTest => icons::gamepad(p, cx, cy, size * 1.05, pal.success, hole),
             HomeButton::Settings => icons::gear(p, cx, cy, size, pal.on_surface_variant, hole),
             HomeButton::Power => icons::power(p, cx, cy, size * 0.95, pal.on_surface_variant),

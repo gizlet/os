@@ -84,6 +84,11 @@ PROFILE is a profile's ID or name.
   inbox status           show the changes waiting there and how the latest
                          ones went
 
+  files serve            run Wi-Fi Transfer's web page on the local network
+                         (the Launcher starts it while its page is open)
+  files start            run it in the sandbox the Launcher uses, reading
+                         its hello from standard input
+
 Apps install in <prefix>/device/packages/apps/<ID> and services in
 <prefix>/device/packages/services/<ID>, for every profile. Each profile keeps
 an app's files in <profile>/apps/<ID> and a service's state in
@@ -103,6 +108,30 @@ pub fn main(args: &[String]) -> i32 {
     }
     if command == "input" {
         return crate::input_resolve::run(rest);
+    }
+    // Wi-Fi Transfer's service, which the Launcher starts and stops.
+    if command == "files" {
+        #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+        if rest == ["start"] {
+            // In the Launcher's sandbox, with this shell's input and output.
+            use std::os::unix::process::CommandExt;
+            let error = std::env::current_exe().map_err(|e| e.to_string())
+                .and_then(|cli| crate::files::link::sandboxed(&cli))
+                .map(|mut command| command.exec().to_string());
+            eprintln!("gizlet files: {}", error.unwrap_or_else(|e| e));
+            return 1;
+        }
+        if rest != ["serve"] {
+            eprintln!("usage: gizlet files serve | start");
+            return 2;
+        }
+        return match crate::files::serve() {
+            Ok(()) => 0,
+            Err(message) => {
+                eprintln!("gizlet files: {message}");
+                1
+            }
+        };
     }
     if cfg!(feature = "gizlet-os") && command == "ota" {
         return match crate::ota::command(rest) {
