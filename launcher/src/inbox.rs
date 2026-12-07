@@ -1,13 +1,18 @@
 //! Changes a desktop Launcher leaves on the card for the handheld, and what
 //! the handheld tells the desktop about itself.
 //!
-//! While the card is in a computer, Gizlet for macOS or Windows writes
-//! `<prefix>/device/inbox/` on the data partition: packages, named as the
+//! While the card is in a computer, Gizlet for macOS or Windows installs apps
+//! on it directly, through the same steps and intermediate names as
+//! [`Store::install_local`], and writes `<prefix>/device/inbox/` on the data
+//! partition for what needs the handheld: packages, named as the
 //! Store names release assets (`<id>-<version>-<target>-<tier>.gzl`), offline
 //! system updates laid out as a release on gizlet.io (`system-<tag>/`), and
 //! `plan.json`, the changes to make, in order. At every boot, once `/data` is
-//! mounted, `gizlet inbox apply` (`gizlet-inbox.service`) makes them, beside
-//! the Launcher:
+//! mounted, `gizlet inbox apply` (`gizlet-inbox.service`) first finishes an
+//! app install or removal cut short, by the computer or here, and moves the
+//! stars a computer left for the device (`device/inbox-stars`, on a card with
+//! no profile yet) into the profile the boot mounted; then it makes the
+//! plan's changes, beside the Launcher:
 //!
 //! - an uninstall removes the app or service as `gizlet uninstall` does, and
 //!   every profile keeps its data of it;
@@ -645,6 +650,10 @@ pub fn apply(library: &Library, system: &dyn SystemUpdates, report: &mut dyn FnM
     let prefix = library.prefix().to_path_buf();
     let dir = dir(&prefix);
     let _lock = lock(&prefix)?;
+    settle(library);
+    if let Err(e) = adopt_device_stars(&prefix) {
+        eprintln!("gizlet inbox: cannot move the stars left for the device: {e}");
+    }
     if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
         return Ok(Applied::default());
     }
@@ -662,6 +671,18 @@ pub fn apply(library: &Library, system: &dyn SystemUpdates, report: &mut dyn FnM
             Ok(Applied::default())
         }
         Pending::Plan(plan) => Applier { library, store: Store::new(library), prefix, dir, system }.run(&plan, report),
+    }
+}
+
+/// Finishes what an install, update or removal cut short left, as every `gizlet` command that
+/// changes apps does first: the apps' folders (`Library::recover`), then where a Store install
+/// came from (`device/store/pending.json`). A desktop Launcher installs apps on the card in a
+/// computer through the same steps, so a write it could not finish is settled at the first boot,
+/// before anything else reads what is installed.
+fn settle(library: &Library) {
+    library.recover_if_free();
+    if let Err(e) = Store::new(library).settle(library) {
+        eprintln!("gizlet inbox: cannot finish an install cut short: {e}");
     }
 }
 
@@ -873,8 +894,9 @@ fn classify(error: &store::Error) -> Failure {
     }
 }
 
-/// The stars the inbox leaves in a profile for the Launcher, one ID a line: `launcher/inbox-stars`.
-/// The Launcher is the only writer of its settings, so the inbox never writes `settings.ini`.
+/// The stars left for the Launcher, one ID a line: a profile's `launcher/inbox-stars`, and
+/// `device/inbox-stars` for whichever profile boots first. The Launcher is the only writer of
+/// its settings, so neither the inbox nor a computer writes `settings.ini`.
 pub const STARS: &str = "inbox-stars";
 
 /// `<profile>/launcher/inbox-stars`.
@@ -882,19 +904,44 @@ pub fn stars_path(profile: &Path) -> PathBuf {
     profile.join("launcher").join(STARS)
 }
 
+/// `<prefix>/device/inbox-stars`: the stars a computer asks for on a card that has no profile
+/// yet, as a freshly written one. The first boot moves them into the profile it mounts.
+pub fn device_stars_path(prefix: &Path) -> PathBuf {
+    prefix.join("device").join(STARS)
+}
+
 /// Asks for `id` to be starred on the Home of the profile the boot mounts (`device/boot-profile`):
-/// it is added to that profile's `inbox-stars`, written through a temporary file, which the
-/// Launcher takes in when it starts or sees the inbox change ([`take_stars`]).
+/// it is added to that profile's `inbox-stars`, which the Launcher takes in ([`take_stars`]).
 fn star(prefix: &Path, id: &str) -> Result<(), String> {
     let profiles = crate::profiles::Profiles::new(prefix.to_path_buf());
     let profile = profiles.next_id().or_else(|| profiles.current_id().ok()).ok_or("there is no profile")?;
-    let path = stars_path(&profiles.dir().join(profile));
-    let mut ids = read_stars(&path);
+    add_star(&stars_path(&profiles.dir().join(profile)), id)
+}
+
+/// Adds `id` to the stars file at `path`, once: the valid IDs, each once, in order, each on a
+/// line of its own, written through a temporary file only when `id` is not there yet.
+fn add_star(path: &Path, id: &str) -> Result<(), String> {
+    let mut ids = read_stars(path);
     if !ids.iter().any(|starred| starred == id) {
         ids.push(id.into());
         let text: String = ids.iter().map(|id| format!("{id}\n")).collect();
-        crate::write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::write_atomic(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
+    Ok(())
+}
+
+/// Moves the stars a computer left in `device/inbox-stars` into the profile this boot mounted,
+/// for its Launcher; with a custom boot entry they wait there for the Launcher's next start.
+fn adopt_device_stars(prefix: &Path) -> Result<(), String> {
+    let stars = take_device_stars(prefix);
+    if stars.files.is_empty() {
+        return Ok(());
+    }
+    let profile = crate::profiles::Profiles::new(prefix.to_path_buf()).current_dir()?;
+    for id in &stars.ids {
+        add_star(&stars_path(&profile), id)?;
+    }
+    stars.finish();
     Ok(())
 }
 
@@ -909,9 +956,9 @@ fn read_stars(path: &Path) -> Vec<String> {
     ids
 }
 
-/// Stars the inbox asked for, taken from a profile by the Launcher: it adds `ids` to its
-/// settings, saves them, then calls [`Stars::finish`]. Until then the files stay, so stars
-/// survive a Launcher that stops before saving.
+/// Stars taken from a stars file by the Launcher: it adds `ids` to its settings, saves them,
+/// then calls [`Stars::finish`]. Until then the files stay, so stars survive a Launcher that
+/// stops before saving.
 #[derive(Debug, Default)]
 pub struct Stars {
     pub ids: Vec<String>,
@@ -919,6 +966,17 @@ pub struct Stars {
 }
 
 impl Stars {
+    /// These stars and `other`'s, each ID once.
+    pub fn and(mut self, other: Stars) -> Stars {
+        for id in other.ids {
+            if !self.ids.contains(&id) {
+                self.ids.push(id);
+            }
+        }
+        self.files.extend(other.files);
+        self
+    }
+
     /// Deletes the stars files taken, once the settings holding them are saved.
     pub fn finish(self) {
         for file in self.files {
@@ -931,20 +989,38 @@ impl Stars {
     }
 }
 
-/// Takes the stars the inbox left in `profile`. The file is first renamed to a name of its
-/// own, so a star the inbox adds meanwhile goes into a new `inbox-stars` for the next time,
-/// never lost; files an earlier Launcher took but did not finish are taken again.
+/// Takes the stars left in `profile` ([`stars_path`]), as `take_stars_from` describes.
 pub fn take_stars(profile: &Path) -> Stars {
-    let dir = profile.join("launcher");
+    take_stars_from(&stars_path(profile))
+}
+
+/// Takes the stars a computer left for the device ([`device_stars_path`]), as `take_stars_from` describes.
+pub fn take_device_stars(prefix: &Path) -> Stars {
+    take_stars_from(&device_stars_path(prefix))
+}
+
+/// Whether stars wait in `profile` or for the device, for the Launcher to take in.
+pub fn stars_waiting(prefix: &Path, profile: &Path) -> bool {
+    stars_path(profile).exists() || device_stars_path(prefix).exists()
+}
+
+/// Takes the stars in the file `path`. It is first renamed to a name of its own beside it, so
+/// a star added meanwhile goes into a new file for the next time, never lost; files an earlier
+/// taker took but did not finish are taken again.
+fn take_stars_from(path: &Path) -> Stars {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|name| name.to_string_lossy().into_owned())) else {
+        return Stars::default();
+    };
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-    let taken = dir.join(format!("{STARS}.taken-{}-{}", std::process::id(), since.as_nanos()));
-    if let Err(e) = fs::rename(stars_path(profile), &taken) {
+    let taken = dir.join(format!("{name}.taken-{}-{}", std::process::id(), since.as_nanos()));
+    if let Err(e) = fs::rename(path, &taken) {
         if e.kind() != io::ErrorKind::NotFound {
-            eprintln!("gizlet: cannot take {}: {e}", stars_path(profile).display());
+            eprintln!("gizlet: cannot take {}: {e}", path.display());
         }
     }
-    let mut files: Vec<PathBuf> = fs::read_dir(&dir).into_iter().flatten().flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&format!("{STARS}.taken-")))
+    let prefix = format!("{name}.taken-");
+    let mut files: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
         .map(|entry| entry.path())
         .collect();
     files.sort();

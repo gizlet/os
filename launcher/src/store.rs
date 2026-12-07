@@ -1110,6 +1110,15 @@ impl Store {
         Ok(file)
     }
 
+    /// Finishes a Store install cut short (`Store::recover`), waiting for the Store's lock;
+    /// nothing to do on a device whose Store folder does not exist.
+    pub fn settle(&self, library: &Library) -> Result<(), Error> {
+        if self.dir.is_dir() {
+            drop(self.lock(library)?);
+        }
+        Ok(())
+    }
+
     fn pending_path(&self) -> PathBuf {
         self.dir.join("pending.json")
     }

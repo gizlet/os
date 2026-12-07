@@ -690,10 +690,14 @@ pub struct InboxUi {
     checked: f64,
     /// When Home first showed the summary in this Launcher.
     summary_since: Option<f64>,
+    /// When to try again to save stars that could not be saved.
+    stars_retry: f64,
 }
 
 /// How often the inbox is read again.
 const INBOX_REFRESH: f64 = 1.0;
+/// How long stars that could not be saved wait before the next try.
+const STARS_RETRY_SECONDS: f64 = 60.0;
 /// How long Home shows the summary once the changes are made.
 const INBOX_SUMMARY_SECONDS: f64 = 12.0;
 
@@ -2456,6 +2460,12 @@ impl App {
                 self.inbox.seen = seen;
                 self.revision += 1;
                 self.refocus(focused);
+            } else if self.time >= self.inbox.stars_retry && inbox::stars_waiting(&self.prefix, self.library.profile()) {
+                // Stars the boot's inbox apply moved into this profile, or a computer left for the device.
+                let focused = self.favorite_at_focus();
+                self.take_inbox_stars();
+                self.refocus_favorites(focused.as_deref());
+                self.revision += 1;
             }
         }
         // Settings → Store lists what the summary says; Home shows it for a while.
@@ -2479,11 +2489,12 @@ impl App {
         self.refocus_favorites(focused.as_deref());
     }
 
-    /// Adds the stars the inbox left in this profile (`launcher/inbox-stars`) to the favorites
-    /// and saves them; the Launcher alone writes its settings. The stars file goes only once
-    /// they are saved, so a failed save tries again at the next start or inbox change.
+    /// Adds the stars left for this profile (`launcher/inbox-stars`) and for the device
+    /// (`device/inbox-stars`, from a computer that wrote a card with no profile yet) to the
+    /// favorites and saves them; the Launcher alone writes its settings. The stars files go only
+    /// once they are saved, so a failed save tries again a minute later or at the next start.
     fn take_inbox_stars(&mut self) {
-        let stars = inbox::take_stars(self.library.profile());
+        let stars = inbox::take_device_stars(&self.prefix).and(inbox::take_stars(self.library.profile()));
         let previous = self.settings.favorites.clone();
         for id in &stars.ids {
             if !self.starred(id) {
@@ -2494,6 +2505,7 @@ impl App {
             if let Err(error) = self.settings.save(&self.settings_path) {
                 eprintln!("Gizlet launcher: cannot save the inbox's stars: {error}");
                 self.settings.favorites = previous;
+                self.inbox.stars_retry = self.time + STARS_RETRY_SECONDS;
                 return;
             }
         }
@@ -4898,6 +4910,31 @@ mod tests {
         let saved = Settings::load(&crate::settings::settings_path(&profile));
         assert_eq!((saved.favorites.as_slice(), saved.theme), (&["io.gizlet.emu".to_string(), "io.gizlet.live".to_string()][..], Theme::Light));
         assert!(!inbox::stars_path(&profile).exists());
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn the_launcher_takes_the_stars_a_computer_left_for_the_device() {
+        let prefix = test_prefix("device-stars");
+        for id in ["io.gizlet.live", "io.gizlet.emu", "io.gizlet.pixel"] {
+            install_app(&prefix, id);
+        }
+        // A computer installed two apps on a freshly written card, which had no profile to star them in.
+        std::fs::create_dir_all(prefix.join("device")).unwrap();
+        std::fs::write(inbox::device_stars_path(&prefix), "io.gizlet.live\nio.gizlet.emu\n").unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let profile = app.library.profile().to_path_buf();
+        assert_eq!(app.settings.favorites, ["io.gizlet.live", "io.gizlet.emu"]);
+        assert_eq!(app.home_row, HomeRow::Tiles);
+        assert_eq!(Settings::load(&crate::settings::settings_path(&profile)).favorites, ["io.gizlet.live", "io.gizlet.emu"]);
+        assert!(!inbox::device_stars_path(&prefix).exists());
+        // A star that appears while it runs, as the boot's inbox apply moves one into the profile, is taken within a second.
+        app.update(&Input::default(), 0.01);
+        std::fs::write(inbox::stars_path(&profile), "io.gizlet.pixel\n").unwrap();
+        app.update(&Input::default(), 1.0);
+        assert!(app.starred("io.gizlet.pixel"));
+        assert_eq!(Settings::load(&crate::settings::settings_path(&profile)).favorites, ["io.gizlet.live", "io.gizlet.emu", "io.gizlet.pixel"]);
+        assert!(!inbox::stars_waiting(&prefix, &profile));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

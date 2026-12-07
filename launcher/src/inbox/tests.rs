@@ -612,3 +612,82 @@ fn the_launcher_takes_the_stars_without_losing_one_added_meanwhile() {
         .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with(STARS)).collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+/// The stamp `Store` records as `before`: the installed manifest's mtime, to the nanosecond.
+fn stamp(card: &Card, id: &str) -> String {
+    let since = fs::metadata(card.library.apps_dir().join(id).join(apps::MANIFEST)).unwrap().modified().unwrap()
+        .duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    format!("{}.{:09}", since.as_secs(), since.subsec_nanos())
+}
+
+/// What a computer's direct install of `version` writes to `device/store/pending.json` before it replaces `id`.
+fn pending(card: &Card, id: &str, version: &str, before: &str) {
+    let pending = serde_json::json!({ "id": id, "before": before, "origin": { "repo": REPO, "category": null, "repository_id": 5,
+        "version": version, "tag": format!("v{version}"), "sha256": "a".repeat(64), "channel": "stable" } });
+    fs::write(card.prefix().join("device/store/pending.json"), pending.to_string()).unwrap();
+}
+
+#[test]
+fn a_direct_install_cut_short_is_settled_at_the_next_apply() {
+    let card = Card::new("cut-install");
+    let store = Store::new(&card.library);
+    let old = card.app(LIVE, "0.9.0");
+    fs::write(card.dir.join("old.gzl"), &old).unwrap();
+    let sum = crate::store::sha256_hex(&old);
+    store.install_local(&card.library, &card.dir.join("old.gzl"), LIVE, Kind::App,
+        Some(LocalSource { repo: REPO, repository_id: 5, version: "0.9.0", sha256: &sum, channel: Channel::Stable })).unwrap();
+    let apps_dir = card.library.apps_dir();
+    // Cut after the installed version was moved aside, before the new one took its place.
+    let before = stamp(&card, LIVE);
+    pending(&card, LIVE, "0.9.1", &before);
+    fs::rename(apps_dir.join(LIVE), apps_dir.join(format!(".old-{LIVE}"))).unwrap();
+    fs::create_dir_all(apps_dir.join(".install-gizlet-card/bin")).unwrap();
+    fs::write(apps_dir.join(".install-gizlet-card/bin/half"), "cut").unwrap();
+    card.apply(&staged());
+    assert_eq!(card.library.load(&apps_dir.join(LIVE)).unwrap().manifest.version, "0.9.0", "the old version is back");
+    assert_eq!(stamp(&card, LIVE), before);
+    assert_eq!(store.origins()[LIVE].version, "0.9.0", "with its origin");
+    assert!(!card.prefix().join("device/store/pending.json").exists());
+    let leftovers: Vec<String> = fs::read_dir(&apps_dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".old-") || name.starts_with(".install-")).collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // Cut after the new version took its place, before its origin was recorded: it is recorded now.
+    let before = stamp(&card, LIVE);
+    pending(&card, LIVE, "0.9.1", &before);
+    fs::rename(apps_dir.join(LIVE), apps_dir.join(format!(".old-{LIVE}"))).unwrap();
+    let new = card.dir.join("new.gzl");
+    fs::write(&new, card.app(LIVE, "0.9.1")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    apps::unpack(&new, &apps_dir.join(LIVE)).unwrap();
+    card.apply(&staged());
+    assert_eq!(card.library.load(&apps_dir.join(LIVE)).unwrap().manifest.version, "0.9.1");
+    let origin = store.origins()[LIVE].clone();
+    assert_eq!((origin.version.as_str(), origin.tag.as_str(), origin.repository_id), ("0.9.1", "v0.9.1", Some(5)));
+    assert!(!apps_dir.join(format!(".old-{LIVE}")).exists());
+    assert!(!card.prefix().join("device/store/pending.json").exists());
+}
+
+#[test]
+fn the_boot_moves_the_stars_left_for_the_device_into_its_profile() {
+    let card = Card::new("device-stars");
+    let device = device_stars_path(&card.prefix());
+    // A computer wrote a fresh card: no profile yet, so the stars are the device's. An earlier
+    // boot took some and stopped before it moved them.
+    fs::write(&device, format!("{LIVE}\n../bad\n{SYNC}\n{LIVE}\n")).unwrap();
+    fs::write(device.with_file_name(format!("{STARS}.taken-0-0")), format!("{HELLO}\n")).unwrap();
+    fs::write(stars_path(&card.profile()), format!("{SYNC}\n")).unwrap();
+    assert!(stars_waiting(&card.prefix(), &card.profile()));
+    card.apply(&staged());
+    assert_eq!(card.stars(), [SYNC, HELLO, LIVE], "added after what the profile had, each once");
+    let left: Vec<String> = fs::read_dir(card.prefix().join("device")).unwrap().flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with(STARS)).collect();
+    assert!(left.is_empty(), "{left:?}");
+    // Nothing waits for the device; the profile's stars wait for the Launcher.
+    assert!(take_device_stars(&card.prefix()).ids.is_empty());
+    assert!(stars_waiting(&card.prefix(), &card.profile()));
+    let taken = take_device_stars(&card.prefix()).and(take_stars(&card.profile()));
+    assert_eq!(taken.ids, [SYNC, HELLO, LIVE]);
+    taken.finish();
+    assert!(!stars_waiting(&card.prefix(), &card.profile()));
+}

@@ -158,9 +158,10 @@ gizlet_qemu_test(
     target_compatible_with = _R36,
 )
 
-# Changes a computer leaves in device/inbox/, written with debugfs while the
-# card is off: installs, updates, uninstalls, a system update, rejections,
-# resuming, cleanup and a card pulled out mid-write.
+# Changes a computer leaves on the card, written with debugfs while the card
+# is off: in device/inbox/ installs, updates, uninstalls, a system update,
+# rejections, resuming, cleanup and a card pulled out mid-write; and apps
+# installed directly, with their origin and star, and cut mid-install.
 gizlet_qemu_test(
     name = "inbox_test",
     size = "medium",
