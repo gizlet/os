@@ -158,6 +158,17 @@ fn a_browser_pairs_uploads_downloads_and_the_service_cleans_up() {
     std::fs::write(home.join("game.gzl"), b"PK not really").unwrap();
     let mut service = Service::start(&home);
     let port = service.port;
+    // A pairing request whose body never comes is answered and closed, not kept.
+    let stalled = std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let head = format!("POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: 100\r\n\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        let started = Instant::now();
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        (started.elapsed(), String::from_utf8_lossy(&answer).into_owned())
+    });
     let host = service.host();
     let origin = format!("http://{host}");
     let code = service.ready["code"].as_str().unwrap().to_string();
@@ -294,6 +305,9 @@ fn a_browser_pairs_uploads_downloads_and_the_service_cleans_up() {
     let after = service.wait_for("ready");
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(request(port, "GET", "/api/places", &auth, b"", None).unwrap().status, 401, "X signs every browser out");
+
+    let (waited, answer) = stalled.join().unwrap();
+    assert!(answer.starts_with("HTTP/1.1 400") && waited < Duration::from_secs(20), "{waited:?} {answer}");
 
     // An upload left unfinished goes when the Launcher closes the service's input.
     let paired = request(port, "POST", "/api/pair", &[("Origin", &origin)], format!(r#"{{"key":"{}"}}"#, fresh["key"].as_str().unwrap()).as_bytes(), None);

@@ -88,13 +88,15 @@ impl Upload {
         if *cancelled {
             return Err(FsError::NotFound(format!("the upload of {} was cancelled", self.path)));
         }
+        let _names = fs::NAMES.lock().unwrap();
         let dir = self.dir.as_raw_fd();
         match fs::stat_at(dir, &self.name) {
             Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{} is a folder", self.path))),
             Ok(_) if !self.replace => return Err(FsError::Exists(format!("{} already exists", self.path))),
             _ => {}
         }
-        fs::rename_at(dir, &self.part, &self.name).map_err(|e| FsError::from_io(e, &self.path))?;
+        let named = if self.replace { fs::rename_at(dir, &self.part, &self.name) } else { fs::rename_noreplace_at(dir, &self.part, &self.name) };
+        named.map_err(|e| FsError::from_io(e, &self.path))?;
         unsafe { libc::fsync(dir) };
         Ok(())
     }
@@ -127,6 +129,8 @@ struct Table {
     /// Destinations an upload is being set up for, and its size: taken
     /// before any file is touched, so two requests never share one.
     reserved: HashMap<Key, u64>,
+    /// Counts [`Uploads::cancel_all`], so an upload set up meanwhile is thrown away.
+    epoch: u64,
 }
 
 /// `.NAME.ID.gizlet-part`, or `.ID.gizlet-part` for a name too long for that.
@@ -168,8 +172,18 @@ impl Uploads {
             return Err(FsError::TooLarge(format!("the {} is {}: files can be at most {} bytes", place.id.word(), space.kind.label(), max)));
         }
         let key = key(place.id, space.kind, path);
-        {
+        let epoch = {
             let mut table = self.table.lock().unwrap();
+            // The same browser asking again, as when the answer to its first request was
+            // lost, gets the upload it started; a file of another size replaces it.
+            let mine = table.uploads.values().find(|u| u.key == key && u.client == client).cloned();
+            if let Some(mine) = mine {
+                if mine.size == size {
+                    return Ok(Created { upload: mine, done: false });
+                }
+                table.uploads.remove(&mine.id);
+                mine.discard();
+            }
             if table.reserved.contains_key(&key) || table.uploads.values().any(|u| u.key == key) {
                 return Err(FsError::Exists(format!("{path} is being uploaded already")));
             }
@@ -181,11 +195,17 @@ impl Uploads {
                 return Err(FsError::Space(format!("{path} needs {size} bytes and {free} are free")));
             }
             table.reserved.insert(key.clone(), size);
-        }
+            table.epoch
+        };
         let created = Self::start(place, path, name, folder, size, replace, client, key.clone());
         let mut table = self.table.lock().unwrap();
         table.reserved.remove(&key);
         let created = created?;
+        if table.epoch != epoch && !created.done {
+            // X was pressed, or the service is stopping: the browser that asked is signed out.
+            created.upload.discard();
+            return Err(FsError::NotFound(format!("the upload of {path} was cancelled")));
+        }
         if !created.done {
             table.uploads.insert(created.upload.id.clone(), created.upload.clone());
         }
@@ -262,7 +282,11 @@ impl Uploads {
 
     /// Stops every upload, deleting their part files; returns their IDs.
     pub fn cancel_all(&self) -> Vec<String> {
-        let uploads: Vec<Arc<Upload>> = self.table.lock().unwrap().uploads.drain().map(|(_, u)| u).collect();
+        let uploads: Vec<Arc<Upload>> = {
+            let mut table = self.table.lock().unwrap();
+            table.epoch += 1;
+            table.uploads.drain().map(|(_, u)| u).collect()
+        };
         uploads.iter().map(|upload| {
             upload.discard();
             upload.id.clone()
@@ -384,6 +408,29 @@ mod tests {
         assert_eq!(std::fs::read(root.join("a.bin")).unwrap(), b"new");
         let names: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         assert_eq!(names, ["a.bin"], "no part file left");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn asking_again_gets_the_same_upload_and_cancelling_all_ends_those_being_made() {
+        let root = temp("again");
+        let mut place = Place::new(PlaceId::Home, root.clone());
+        place.reserve = 0;
+        let uploads = Uploads::default();
+        let first = uploads.create(&place, "a.bin", 6, false, 1).unwrap().upload;
+        runtime().block_on(async { first.write(0, Bytes::from_static(b"abc")).await.unwrap() });
+        // The answer was lost: the browser asks again and goes on from where it was.
+        let again = uploads.create(&place, "a.bin", 6, false, 1).unwrap().upload;
+        assert_eq!((again.id.as_str(), again.offset()), (first.id.as_str(), 3));
+        assert_eq!(uploads.create(&place, "a.bin", 6, true, 2).err().unwrap().code(), "exists", "another browser");
+        // A file of another size from the same browser starts over.
+        let other = uploads.create(&place, "a.bin", 9, false, 1).unwrap().upload;
+        assert_ne!(other.id, first.id);
+        assert!(uploads.get(&first.id).is_none());
+        // An upload being set up while every upload is cancelled is not kept.
+        let epoch = uploads.table.lock().unwrap().epoch;
+        uploads.cancel_all();
+        assert_eq!(uploads.table.lock().unwrap().epoch, epoch + 1);
         let _ = std::fs::remove_dir_all(root);
     }
 

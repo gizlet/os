@@ -66,6 +66,9 @@ const MAX_CONNECTIONS: usize = 64;
 const MAX_INSTALLS: usize = 32;
 /// How long a chunk's body may pause before the request is dropped.
 const BODY_IDLE: Duration = Duration::from_secs(30);
+/// How long a JSON request's body may take, so requests that never send one,
+/// pairing ones included, cannot hold the connections.
+const JSON_BODY: Duration = Duration::from_secs(10);
 const READ_BLOCK: usize = 256 * 1024;
 
 /// Serves until standard input closes or SIGTERM, then deletes unfinished uploads.
@@ -797,8 +800,9 @@ impl Server {
             self.emit(&FromServer::Received(Received { place: upload.place, path: upload.path.clone(), size: 0 }));
             return json_response(StatusCode::CREATED, json!({ "id": upload.id, "offset": 0, "done": true }));
         }
-        self.progress(Transfer { id: upload.id.clone(), dir: Direction::Up, place: upload.place, path: upload.path.clone(), done: 0, total: upload.size, client }, true);
-        json_response(StatusCode::CREATED, json!({ "id": upload.id, "offset": 0 }))
+        let offset = upload.offset();
+        self.progress(Transfer { id: upload.id.clone(), dir: Direction::Up, place: upload.place, path: upload.path.clone(), done: offset, total: upload.size, client }, true);
+        json_response(StatusCode::CREATED, json!({ "id": upload.id, "offset": offset }))
     }
 
     async fn upload(self: &Arc<Self>, request: Request<Incoming>, client: u64) -> Response<Body> {
@@ -922,17 +926,7 @@ impl Server {
             if *old == body.name {
                 return Ok(());
             }
-            let source = fs::stat_at(dir.as_raw_fd(), old).map_err(|e| FsError::from_io(e, &body.path))?;
-            if !source.dir && !source.file {
-                return Err(FsError::Forbidden(format!("{} is not a folder or a regular file", body.path)));
-            }
-            // A case-insensitive card finds the file itself under its new case.
-            if let Ok(existing) = fs::stat_at(dir.as_raw_fd(), &body.name) {
-                if (existing.dev, existing.ino) != (source.dev, source.ino) {
-                    return Err(FsError::Exists(format!("{} already exists", body.name)));
-                }
-            }
-            fs::rename_at(dir.as_raw_fd(), old, &body.name).map_err(|e| FsError::from_io(e, &body.path))
+            fs::rename_entry(dir.as_raw_fd(), old, &body.name, &body.path)
         })
         .await;
         match result {
@@ -1207,8 +1201,9 @@ async fn read_body(mut body: Incoming, length: u64, progress: impl Fn(u64)) -> O
 }
 
 async fn read_json<T: for<'de> Deserialize<'de>>(request: Request<Incoming>, limit: usize) -> Result<T, Response<Body>> {
-    let body = Limited::new(request.into_body(), limit).collect().await
-        .map_err(|_| fs_error(&FsError::Invalid("the request is too large or did not arrive".into())))?;
+    let body = tokio::time::timeout(JSON_BODY, Limited::new(request.into_body(), limit).collect()).await
+        .map_err(|_| closing(fs_error(&FsError::Invalid("the request's body did not arrive in time".into()))))?
+        .map_err(|_| closing(fs_error(&FsError::Invalid("the request is too large or did not arrive".into()))))?;
     serde_json::from_slice(&body.to_bytes()).map_err(|e| fs_error(&FsError::Invalid(format!("cannot read the request: {e}"))))
 }
 
@@ -1247,6 +1242,12 @@ fn page(body: &'static str, kind: &'static str) -> Response<Body> {
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
     );
+    response
+}
+
+/// The response, and the connection closed after it: its request was not read whole.
+fn closing(mut response: Response<Body>) -> Response<Body> {
+    response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
     response
 }
 

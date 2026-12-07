@@ -372,6 +372,48 @@ pub fn rename_at(dir: RawFd, from: &str, to: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Held while a name is checked and taken, so two renames, or a rename and an
+/// upload taking its name, cannot both find a name free and one replace the other.
+pub static NAMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Renames `from` to `to` in `dir`, failing with `EEXIST` when `to` exists:
+/// atomically on Linux, else checked first (callers hold [`NAMES`]).
+pub fn rename_noreplace_at(dir: RawFd, from: &str, to: &str) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let (f, t) = (c_name(from)?, c_name(to)?);
+        if unsafe { libc::renameat2(dir, f.as_ptr(), dir, t.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // A filesystem without RENAME_NOREPLACE: checked below instead.
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) {
+            return Err(error);
+        }
+    }
+    if stat_at(dir, to).is_ok() {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    rename_at(dir, from, to)
+}
+
+/// Renames the folder or regular file `old` in `dir` to `new`, never over
+/// another item. Changing only the case of a name on a card that ignores case
+/// finds the item itself under the new name, which is allowed.
+pub fn rename_entry(dir: RawFd, old: &str, new: &str, what: &str) -> Result<()> {
+    let _names = NAMES.lock().unwrap();
+    let source = stat_at(dir, old).map_err(|e| FsError::from_io(e, what))?;
+    if !source.dir && !source.file {
+        return Err(FsError::Forbidden(format!("{what} is not a folder or a regular file")));
+    }
+    match stat_at(dir, new) {
+        Ok(existing) if (existing.dev, existing.ino) == (source.dev, source.ino) => rename_at(dir, old, new),
+        Ok(_) => return Err(FsError::Exists(format!("{new} already exists"))),
+        Err(_) => rename_noreplace_at(dir, old, new),
+    }
+    .map_err(|e| FsError::from_io(e, what))
+}
+
 pub fn unlink_at(dir: RawFd, name: &str, folder: bool) -> io::Result<()> {
     let name = c_name(name)?;
     let flags = if folder { libc::AT_REMOVEDIR } else { 0 };
@@ -617,6 +659,37 @@ mod tests {
         std::os::unix::fs::symlink("/", root.join("a/b/root")).unwrap();
         remove(place.open_root().unwrap().as_raw_fd(), "a").unwrap();
         assert!(!root.join("a").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn two_renames_to_one_name_never_replace_each_other() {
+        let root = temp("rename-race");
+        let place = Place::new(PlaceId::Home, root.clone());
+        for round in 0..30 {
+            std::fs::write(root.join("a.txt"), "a").unwrap();
+            std::fs::write(root.join("b.txt"), "b").unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let results: Vec<_> = ["a.txt", "b.txt"].map(|old| {
+                let (place, barrier) = (place.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let dir = place.open_root().unwrap();
+                    barrier.wait();
+                    rename_entry(dir.as_raw_fd(), old, "c.txt", old).map_err(|e| e.code())
+                })
+            }).into_iter().map(|t| t.join().unwrap()).collect();
+            assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "round {round}: {results:?}");
+            assert!(results.contains(&Err("exists")));
+            let left = ["a.txt", "b.txt"].iter().filter(|n| root.join(n).exists()).count();
+            assert_eq!(left, 1, "the other file is still there");
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                let _ = std::fs::remove_file(root.join(name));
+            }
+        }
+        // Renaming to the same name is not a collision with itself.
+        std::fs::write(root.join("x.txt"), "x").unwrap();
+        let dir = place.open_root().unwrap();
+        assert!(rename_entry(dir.as_raw_fd(), "x.txt", "x.txt", "x.txt").is_ok());
         let _ = std::fs::remove_dir_all(root);
     }
 
