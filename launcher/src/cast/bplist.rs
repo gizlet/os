@@ -252,6 +252,9 @@ pub fn decode(data: &[u8]) -> Result<Value, String> {
     if table_end > data.len() - 32 || top_object >= num_objects {
         return Err("bplist00 offset table out of range".into());
     }
+    if num_objects > MAX_DECODED_NODES {
+        return Err("bplist exceeds maximum object count".into());
+    }
 
     let mut offsets = Vec::with_capacity(num_objects);
     for i in 0..num_objects {
@@ -259,7 +262,8 @@ pub fn decode(data: &[u8]) -> Result<Value, String> {
         offsets.push(read_be_sized(&data[start..start + offset_size]) as usize);
     }
 
-    decode_object(data, &offsets, ref_size, top_object, 0)
+    let mut budget = DecodeBudget::new();
+    decode_object(data, &offsets, ref_size, top_object, 0, &mut budget)
 }
 
 fn read_be_sized(bytes: &[u8]) -> u64 {
@@ -288,10 +292,51 @@ fn read_len(data: &[u8], pos: usize, low: u8) -> Result<(usize, usize), String> 
     Ok((read_be_sized(slice) as usize, end))
 }
 
-fn decode_object(data: &[u8], offsets: &[usize], ref_size: usize, idx: usize, depth: usize) -> Result<Value, String> {
+const MAX_DECODED_NODES: usize = 16_384;
+const MAX_DECODED_BYTES: usize = 4 * 1024 * 1024;
+
+struct DecodeBudget {
+    nodes_left: usize,
+    bytes_left: usize,
+}
+
+impl DecodeBudget {
+    fn new() -> Self {
+        DecodeBudget {
+            nodes_left: MAX_DECODED_NODES,
+            bytes_left: MAX_DECODED_BYTES,
+        }
+    }
+
+    fn take_node(&mut self) -> Result<(), String> {
+        if self.nodes_left == 0 {
+            return Err("bplist exceeds maximum decoded node budget".into());
+        }
+        self.nodes_left -= 1;
+        Ok(())
+    }
+
+    fn take_bytes(&mut self, n: usize) -> Result<(), String> {
+        if n > self.bytes_left {
+            return Err("bplist exceeds maximum decoded byte budget".into());
+        }
+        self.bytes_left -= n;
+        Ok(())
+    }
+}
+
+fn decode_object(
+    data: &[u8],
+    offsets: &[usize],
+    ref_size: usize,
+    idx: usize,
+    depth: usize,
+    budget: &mut DecodeBudget,
+) -> Result<Value, String> {
     if depth > 64 {
         return Err("bplist nesting too deep".into());
     }
+    budget.take_node()?;
     let off = *offsets.get(idx).ok_or("bplist object ref out of range")?;
     let marker = *data.get(off).ok_or("bplist object offset out of range")?;
     let high = marker & 0xf0;
@@ -342,18 +387,21 @@ fn decode_object(data: &[u8], offsets: &[usize], ref_size: usize, idx: usize, de
         }
         0x40 => {
             let (len, start) = read_len(data, pos, low)?;
-            let slice = data.get(start..start + len).ok_or("truncated bplist data")?;
+            budget.take_bytes(len)?;
+            let slice = data.get(start..start.checked_add(len).ok_or("data len overflow")?).ok_or("truncated bplist data")?;
             Ok(Value::Data(slice.to_vec()))
         }
         0x50 => {
             let (len, start) = read_len(data, pos, low)?;
-            let slice = data.get(start..start + len).ok_or("truncated bplist ascii string")?;
+            budget.take_bytes(len)?;
+            let slice = data.get(start..start.checked_add(len).ok_or("string len overflow")?).ok_or("truncated bplist ascii string")?;
             Ok(Value::String(String::from_utf8_lossy(slice).into_owned()))
         }
         0x60 => {
             let (units, start) = read_len(data, pos, low)?;
             let byte_len = units.checked_mul(2).ok_or("utf16 length overflow")?;
-            let slice = data.get(start..start + byte_len).ok_or("truncated bplist utf16 string")?;
+            budget.take_bytes(byte_len)?;
+            let slice = data.get(start..start.checked_add(byte_len).ok_or("utf16 end overflow")?).ok_or("truncated bplist utf16 string")?;
             let code_units: Vec<u16> = slice.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
             Ok(Value::String(String::from_utf16_lossy(&code_units)))
         }
@@ -366,10 +414,10 @@ fn decode_object(data: &[u8], offsets: &[usize], ref_size: usize, idx: usize, de
             let (count, start) = read_len(data, pos, low)?;
             let mut items = Vec::with_capacity(count.min(1024));
             for i in 0..count {
-                let r_off = start + i * ref_size;
+                let r_off = start.checked_add(i.checked_mul(ref_size).ok_or("array ref overflow")?).ok_or("array ref overflow")?;
                 let r_slice = data.get(r_off..r_off + ref_size).ok_or("truncated bplist array ref")?;
                 let child = read_be_sized(r_slice) as usize;
-                items.push(decode_object(data, offsets, ref_size, child, depth + 1)?);
+                items.push(decode_object(data, offsets, ref_size, child, depth + 1, budget)?);
             }
             Ok(Value::Array(items))
         }
@@ -379,12 +427,13 @@ fn decode_object(data: &[u8], offsets: &[usize], ref_size: usize, idx: usize, de
             let vals_start = start.checked_add(keys_bytes).ok_or("dict vals overflow")?;
             let mut map = BTreeMap::new();
             for i in 0..count {
-                let k_off = start + i * ref_size;
-                let v_off = vals_start + i * ref_size;
+                let off_delta = i.checked_mul(ref_size).ok_or("dict ref overflow")?;
+                let k_off = start.checked_add(off_delta).ok_or("dict key ref overflow")?;
+                let v_off = vals_start.checked_add(off_delta).ok_or("dict val ref overflow")?;
                 let k_slice = data.get(k_off..k_off + ref_size).ok_or("truncated bplist dict key ref")?;
                 let v_slice = data.get(v_off..v_off + ref_size).ok_or("truncated bplist dict val ref")?;
-                let k_val = decode_object(data, offsets, ref_size, read_be_sized(k_slice) as usize, depth + 1)?;
-                let v_val = decode_object(data, offsets, ref_size, read_be_sized(v_slice) as usize, depth + 1)?;
+                let k_val = decode_object(data, offsets, ref_size, read_be_sized(k_slice) as usize, depth + 1, budget)?;
+                let v_val = decode_object(data, offsets, ref_size, read_be_sized(v_slice) as usize, depth + 1, budget)?;
                 if let Value::String(k) = k_val {
                     map.insert(k, v_val);
                 }
@@ -433,5 +482,34 @@ mod tests {
         let encoded = encode(&val);
         let decoded = decode(&encoded).unwrap();
         assert_eq!(decoded, val);
+    }
+
+    #[test]
+    fn rejects_dag_reference_amplification_bomb() {
+        // Construct a 31-object bplist where obj[i] = [obj[i+1], obj[i+1]] for i in 0..30,
+        // and obj[30] = true: only ~162 bytes on the wire, but 2^31 - 1 expanded nodes!
+        let mut out = b"bplist00".to_vec();
+        let mut offsets = Vec::new();
+        for i in 0..30u8 {
+            offsets.push(out.len() as u8);
+            out.push(0xA2); // Array of 2 items
+            out.push(i + 1);
+            out.push(i + 1);
+        }
+        offsets.push(out.len() as u8);
+        out.push(0x09); // Bool(true)
+        let offset_table_start = out.len() as u64;
+        out.extend_from_slice(&offsets);
+        // 32-byte trailer: 6 unused, off_size=1, ref_size=1, num_objs=31, top_obj=0, off_table_start
+        out.extend_from_slice(&[0u8; 6]);
+        out.push(1);
+        out.push(1);
+        out.extend_from_slice(&(offsets.len() as u64).to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.extend_from_slice(&offset_table_start.to_be_bytes());
+
+        assert!(out.len() < 200);
+        let err = decode(&out).expect_err("amplification DAG bomb must be rejected");
+        assert!(err.contains("budget"), "unexpected error: {err}");
     }
 }

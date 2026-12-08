@@ -452,14 +452,35 @@ fn stream_supervisor(
                 let (w, h) = quality.dimensions();
                 match airplay::connect(&prefix, &device, with_audio, w, h) {
                     Ok(ConnectOutcome::Connected(mut s)) => {
+                        let new_audio = s.has_audio();
+                        let (prev_audio, audio_mode) = {
+                            let guard = state.lock().unwrap();
+                            if guard.connect_gen != my_gen || stop.load(Ordering::Relaxed) {
+                                drop(guard);
+                                s.teardown();
+                                return;
+                            }
+                            (guard.status.audio_active, guard.status.audio_mode)
+                        };
+                        // Reconcile ALSA routing whenever reconnected audio availability changes.
+                        if new_audio {
+                            if let Err(e) = audio::apply_route(&device.name, audio_mode) {
+                                eprintln!("gizlet-castd: cannot write asound.conf on reconnect: {e}");
+                            }
+                        } else if prev_audio {
+                            audio::restore_route(&prefix.join("device"));
+                        }
                         let mut guard = state.lock().unwrap();
                         if guard.connect_gen != my_gen || stop.load(Ordering::Relaxed) {
                             drop(guard);
+                            if new_audio {
+                                audio::restore_route(&prefix.join("device"));
+                            }
                             s.teardown();
                             return;
                         }
                         guard.status.phase = CastPhase::Casting;
-                        guard.status.audio_active = s.has_audio();
+                        guard.status.audio_active = new_audio;
                         guard.publish_status();
                         s
                     }

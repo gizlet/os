@@ -1016,6 +1016,12 @@ impl TimingServer {
     }
 }
 
+impl Drop for TimingServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Current wall time encoded in 64-bit NTP format (32-bit seconds since 1900 + 32-bit fraction).
 pub fn ntp_now() -> u64 {
     let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();

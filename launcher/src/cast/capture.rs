@@ -161,7 +161,7 @@ pub mod linux {
     use super::*;
     use std::ffi::CString;
     use std::os::unix::io::RawFd;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -1008,7 +1008,6 @@ pub mod linux {
         gst_mini_object_unref: unsafe extern "C" fn(*mut libc::c_void),
         gst_object_unref: unsafe extern "C" fn(*mut libc::c_void),
         gst_app_src_push_buffer: unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> libc::c_int,
-        gst_app_src_end_of_stream: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
         gst_app_sink_pull_sample: unsafe extern "C" fn(*mut libc::c_void) -> *mut libc::c_void,
     }
 
@@ -1050,7 +1049,6 @@ pub mod linux {
                         gst_mini_object_unref: sym(hgst, "gst_mini_object_unref")?,
                         gst_object_unref: sym(hgst, "gst_object_unref")?,
                         gst_app_src_push_buffer: sym(happ, "gst_app_src_push_buffer")?,
-                        gst_app_src_end_of_stream: sym(happ, "gst_app_src_end_of_stream")?,
                         gst_app_sink_pull_sample: sym(happ, "gst_app_sink_pull_sample")?,
                     }
                 };
@@ -1063,10 +1061,13 @@ pub mod linux {
         }
     }
 
+    #[derive(Clone, Copy)]
     struct SendPtr(*mut libc::c_void);
     unsafe impl Send for SendPtr {}
+    unsafe impl Sync for SendPtr {}
 
-    /// Runs the DRM capture + Runtime 1 OpenH264 encoding loop until `stop` is
+    /// Encodes captured frames to H.264 Annex-B using Runtime 1's BSD
+    /// `libopenh264` (`openh264enc`) via `dlopen`'d GStreamer until `stop` is
     /// set or `on_au` returns `false`.
     pub fn stream_h264<F>(
         width: usize,
@@ -1111,6 +1112,12 @@ pub mod linux {
         let appsink = unsafe { (api.gst_bin_get_by_name)(pipeline, sink_name.as_ptr()) };
         if appsrc.is_null() || appsink.is_null() {
             unsafe {
+                if !appsrc.is_null() {
+                    (api.gst_object_unref)(appsrc);
+                }
+                if !appsink.is_null() {
+                    (api.gst_object_unref)(appsink);
+                }
                 (api.gst_element_set_state)(pipeline, 1);
                 (api.gst_object_unref)(pipeline);
             }
@@ -1120,71 +1127,77 @@ pub mod linux {
         // GST_STATE_PLAYING = 4; do not call blocking get_state before pushing frame 1.
         unsafe { (api.gst_element_set_state)(pipeline, 4) };
 
-        let sink_stop = stop.clone();
-        let sink_api = api.clone();
+        let pipe_ptr = SendPtr(pipeline);
+        let src_ptr = SendPtr(appsrc);
         let sink_ptr = SendPtr(appsink);
-        let pull_thread = std::thread::spawn(move || {
-            let sink_ptr = sink_ptr;
-            while !sink_stop.load(Ordering::Relaxed) {
-                let sample = unsafe { (sink_api.gst_app_sink_pull_sample)(sink_ptr.0) };
-                if sample.is_null() {
-                    break;
-                }
-                let buf = unsafe { (sink_api.gst_sample_get_buffer)(sample) };
-                let mut keep_going = true;
-                if !buf.is_null() {
-                    let mut mi: GstMapInfo = unsafe { std::mem::zeroed() };
-                    // GST_MAP_READ = 1
-                    if unsafe { (sink_api.gst_buffer_map)(buf, &mut mi, 1) } != 0 {
-                        let slice = unsafe { std::slice::from_raw_parts(mi.data, mi.size) };
-                        keep_going = on_au(slice);
-                        unsafe { (sink_api.gst_buffer_unmap)(buf, &mut mi) };
-                    }
-                }
-                unsafe { (sink_api.gst_mini_object_unref)(sample) };
-                if !keep_going {
-                    sink_stop.store(true, Ordering::Relaxed);
-                    break;
-                }
-            }
-        });
+        let api_flush = api.clone();
+        let api_push = api.clone();
+        let api_pull = api.clone();
 
         let mut i420 = vec![0u8; frame_bytes];
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
         let mut next_tick = Instant::now();
 
-        while !stop.load(Ordering::Relaxed) {
-            if !grabber.grab_i420(width, height, &mut i420) {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            let buf = unsafe { (api.gst_buffer_new_allocate)(std::ptr::null_mut(), frame_bytes, std::ptr::null_mut()) };
-            if buf.is_null() {
-                break;
-            }
-            unsafe {
-                (api.gst_buffer_fill)(buf, 0, i420.as_ptr().cast(), frame_bytes);
-            }
-            let rc = unsafe { (api.gst_app_src_push_buffer)(appsrc, buf) };
-            if rc != 0 {
-                break;
-            }
+        super::run_pipeline_io(
+            stop,
+            move || {
+                // GST_STATE_NULL (1) flushes both appsrc and appsink pads,
+                // immediately unblocking gst_app_src_push_buffer and
+                // gst_app_sink_pull_sample even when the receiver stalled.
+                let pipe = pipe_ptr;
+                unsafe {
+                    (api_flush.gst_element_set_state)(pipe.0, 1);
+                }
+            },
+            move || {
+                if !grabber.grab_i420(width, height, &mut i420) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    return true;
+                }
+                let buf = unsafe { (api_push.gst_buffer_new_allocate)(std::ptr::null_mut(), frame_bytes, std::ptr::null_mut()) };
+                if buf.is_null() {
+                    return false;
+                }
+                unsafe {
+                    (api_push.gst_buffer_fill)(buf, 0, i420.as_ptr().cast(), frame_bytes);
+                }
+                let src = src_ptr;
+                let rc = unsafe { (api_push.gst_app_src_push_buffer)(src.0, buf) };
+                if rc != 0 {
+                    return false;
+                }
+                next_tick += interval;
+                let now = Instant::now();
+                if next_tick > now {
+                    std::thread::sleep(next_tick - now);
+                } else {
+                    // Stay locked to real-time latest frame; never burst catch-up frames.
+                    next_tick = now;
+                }
+                true
+            },
+            move || {
+                let sink = sink_ptr;
+                let sample = unsafe { (api_pull.gst_app_sink_pull_sample)(sink.0) };
+                if sample.is_null() {
+                    return false;
+                }
+                let buf = unsafe { (api_pull.gst_sample_get_buffer)(sample) };
+                let mut keep_going = true;
+                if !buf.is_null() {
+                    let mut mi: GstMapInfo = unsafe { std::mem::zeroed() };
+                    // GST_MAP_READ = 1
+                    if unsafe { (api_pull.gst_buffer_map)(buf, &mut mi, 1) } != 0 {
+                        let slice = unsafe { std::slice::from_raw_parts(mi.data, mi.size) };
+                        keep_going = on_au(slice);
+                        unsafe { (api_pull.gst_buffer_unmap)(buf, &mut mi) };
+                    }
+                }
+                unsafe { (api_pull.gst_mini_object_unref)(sample) };
+                keep_going
+            },
+        );
 
-            next_tick += interval;
-            let now = Instant::now();
-            if next_tick > now {
-                std::thread::sleep(next_tick - now);
-            } else {
-                // Stay locked to real-time latest frame; never burst catch-up frames.
-                next_tick = now;
-            }
-        }
-
-        unsafe {
-            (api.gst_app_src_end_of_stream)(appsrc);
-            (api.gst_element_set_state)(pipeline, 1); // GST_STATE_NULL
-        }
-        let _ = pull_thread.join();
         unsafe {
             (api.gst_object_unref)(appsrc);
             (api.gst_object_unref)(appsink);
@@ -1192,6 +1205,78 @@ pub mod linux {
         }
         Ok(())
     }
+}
+
+/// Coordinates a blocking producer, a blocking consumer, and a once-only
+/// `flush_pipeline` cancellation hook so that consumer errors (e.g. a stalled
+/// receiver) or external `stop` signals flush the pipeline immediately without
+/// waiting for a blocked producer to return first.
+#[cfg(any(target_os = "linux", test))]
+fn run_pipeline_io<F, P, C>(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    flush_pipeline: F,
+    mut produce_one: P,
+    mut consume_one: C,
+) where
+    F: Fn() + Send + Sync + 'static,
+    P: FnMut() -> bool,
+    C: FnMut() -> bool + Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let shutdown_once = Arc::new(AtomicBool::new(false));
+    let flush = Arc::new(flush_pipeline);
+    let trigger_shutdown = {
+        let once = shutdown_once.clone();
+        let flush = flush.clone();
+        Arc::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                flush();
+            }
+        })
+    };
+
+    let watcher_done = Arc::new(AtomicBool::new(false));
+    let watcher_handle = {
+        let stop = stop.clone();
+        let done = watcher_done.clone();
+        let shutdown = trigger_shutdown.clone();
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) {
+                    shutdown();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })
+    };
+
+    let consumer_stop = stop.clone();
+    let consumer_shutdown = trigger_shutdown.clone();
+    let consumer_handle = std::thread::spawn(move || {
+        while !consumer_stop.load(Ordering::Relaxed) {
+            if !consume_one() {
+                consumer_stop.store(true, Ordering::SeqCst);
+                consumer_shutdown();
+                break;
+            }
+        }
+    });
+
+    while !stop.load(Ordering::Relaxed) {
+        if !produce_one() {
+            break;
+        }
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    trigger_shutdown();
+    watcher_done.store(true, Ordering::SeqCst);
+    let _ = watcher_handle.join();
+    let _ = consumer_handle.join();
 }
 
 #[cfg(test)]
@@ -1237,5 +1322,90 @@ mod tests {
         assert_eq!(&dst[..4], &[235, 235, 235, 235]);
         assert_eq!(dst[4], 128);
         assert_eq!(dst[5], 128);
+    }
+
+    #[test]
+    fn stalled_consumer_flushes_pipeline_and_unblocks_full_producer() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        // Bounded queue with capacity 2 modeling appsrc+appsink backpressure.
+        struct BoundedQueue {
+            inner: Mutex<(VecDeque<u32>, bool)>, // (items, flushed)
+            cv: Condvar,
+            cap: usize,
+        }
+        impl BoundedQueue {
+            fn push(&self, item: u32) -> bool {
+                let mut g = self.inner.lock().unwrap();
+                while g.0.len() >= self.cap && !g.1 {
+                    g = self.cv.wait(g).unwrap();
+                }
+                if g.1 {
+                    return false;
+                }
+                g.0.push_back(item);
+                self.cv.notify_all();
+                true
+            }
+            fn pop(&self) -> Option<u32> {
+                let mut g = self.inner.lock().unwrap();
+                while g.0.is_empty() && !g.1 {
+                    g = self.cv.wait(g).unwrap();
+                }
+                if g.1 {
+                    return None;
+                }
+                let v = g.0.pop_front();
+                self.cv.notify_all();
+                v
+            }
+            fn flush(&self) {
+                let mut g = self.inner.lock().unwrap();
+                g.1 = true;
+                g.0.clear();
+                self.cv.notify_all();
+            }
+        }
+
+        let q = Arc::new(BoundedQueue {
+            inner: Mutex::new((VecDeque::new(), false)),
+            cv: Condvar::new(),
+            cap: 2,
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let q_flush = q.clone();
+        let q_prod = q.clone();
+        let q_cons = q.clone();
+        let stop_run = stop.clone();
+        std::thread::spawn(move || {
+            let mut frame = 0u32;
+            run_pipeline_io(
+                stop_run,
+                move || q_flush.flush(),
+                move || {
+                    frame += 1;
+                    q_prod.push(frame)
+                },
+                move || {
+                    let Some(_pkt) = q_cons.pop() else { return false };
+                    // Simulate a stalled receiver: sleep long enough for the
+                    // producer to fill the bounded queue and block on push(),
+                    // then fail with a write timeout (return false).
+                    std::thread::sleep(Duration::from_millis(80));
+                    false
+                },
+            );
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stalled consumer error must flush pipeline and unblock producer");
+        assert!(stop.load(Ordering::Relaxed));
     }
 }
