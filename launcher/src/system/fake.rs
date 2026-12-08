@@ -15,6 +15,20 @@ pub fn network(wifi: &Result<WifiState, Missing>) -> Vec<Link> {
     links
 }
 
+/// A simulated ESP32-S31 ESP-Hosted Wi-Fi + dual-mode Bluetooth OTG adapter.
+pub fn usb_devices() -> Vec<UsbDevice> {
+    vec![UsbDevice {
+        bus_path: "1-1".into(),
+        vendor_id: "303a".into(),
+        product_id: "4002".into(),
+        manufacturer: Some("Espressif".into()),
+        product: Some("ESP-Hosted Wi-Fi Transport".into()),
+        speed_mbps: Some("480".into()),
+        drivers: vec!["esp_usb".into()],
+        interfaces: vec!["hci0".into(), "wlan0".into()],
+    }]
+}
+
 pub fn devices() -> Devices {
     Devices {
         battery: Box::new(FakeBattery { start: Instant::now() }),

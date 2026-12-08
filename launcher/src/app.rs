@@ -141,6 +141,7 @@ pub enum Category {
     Sound,
     Battery,
     Controls,
+    Usb,
     Language,
     Time,
     Storage,
@@ -152,7 +153,7 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 16] = [
+    pub const ALL: [Category; 17] = [
         Category::Network,
         Category::Wifi,
         Category::Bluetooth,
@@ -161,6 +162,7 @@ impl Category {
         Category::Sound,
         Category::Battery,
         Category::Controls,
+        Category::Usb,
         Category::Language,
         Category::Time,
         Category::Storage,
@@ -181,6 +183,7 @@ impl Category {
             Category::Sound => T::CatSound,
             Category::Battery => T::CatBattery,
             Category::Controls => T::CatControls,
+            Category::Usb => T::CatUsb,
             Category::Language => T::CatLanguage,
             Category::Time => T::CatTime,
             Category::Storage => T::Storage,
@@ -203,6 +206,7 @@ pub enum ItemId {
     BtDevice(String),
     BtNearby(String),
     BtScan,
+    UsbRefresh,
     Ssh,
     SshPassword,
     /// Remote Connection's web page, on or off.
@@ -3217,6 +3221,9 @@ impl App {
                 Action::Y if self.focused_category() == Category::Bluetooth => {
                     self.bt_scan();
                 }
+                Action::Y if self.focused_category() == Category::Usb => {
+                    self.system.send(Request::Refresh);
+                }
                 Action::X => {
                     if let Some(ItemId::WifiNetwork(ssid)) = item.as_ref().map(|i| &i.id) {
                         let saved = self.wifi.networks.iter().flatten().any(|n| &n.ssid == ssid && n.known);
@@ -3487,6 +3494,7 @@ impl App {
             ItemId::WifiDisconnect => self.system.send(Request::WifiDisconnect),
             ItemId::WifiNetwork(ssid) => self.choose_network(ssid),
             ItemId::BtScan => self.bt_scan(),
+            ItemId::UsbRefresh => self.system.send(Request::Refresh),
             ItemId::BtDevice(addr) => self.bt_menu(addr),
             ItemId::BtNearby(addr) => {
                 if self.bt.busy.is_none() {
@@ -4248,6 +4256,7 @@ impl App {
                     items.push(Item::info(format!("#{}", i + 1), name.clone()));
                 }
             }
+            Category::Usb => self.usb_items(snap, &mut items),
             Category::Language => {
                 for lang in Language::ALL {
                     let label = match lang {
@@ -4335,6 +4344,28 @@ impl App {
             }
         }
         items
+    }
+
+    fn usb_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
+        let t = |k: T| self.t(k).to_string();
+        if snap.usb.is_empty() {
+            items.push(Item::notice(t(T::UsbNoDevices), t(T::UsbNoDevicesBody)));
+        } else {
+            for dev in &snap.usb {
+                items.push(Item::section(dev.display_name()));
+                items.push(Item::new(ItemId::None, t(T::UsbId), ItemValue::WideInfo(dev.id_summary())));
+                let driver = if dev.drivers.is_empty() {
+                    t(T::UsbNoDriver)
+                } else {
+                    dev.drivers.join(", ")
+                };
+                items.push(Item::new(ItemId::None, t(T::UsbDriver), ItemValue::WideInfo(driver)));
+                if !dev.interfaces.is_empty() {
+                    items.push(Item::new(ItemId::None, t(T::UsbInterfaces), ItemValue::WideInfo(dev.interfaces.join(", "))));
+                }
+            }
+        }
+        items.push(Item::new(ItemId::UsbRefresh, t(T::Refresh), ItemValue::Button));
     }
 
     fn storage_items(&self, items: &mut Vec<Item>, label: T, storage: Storage) {
@@ -6275,6 +6306,69 @@ mod tests {
         app.settings_input(&press(Action::Y));
         assert!(app.bt.scanning);
         assert_eq!(requests.try_recv().ok(), Some(Request::BtScan));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn usb_devices_settings_list_devices_and_refresh() {
+        use crate::system::UsbDevice;
+
+        let prefix = test_prefix("usb-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, requests) = System::for_test();
+        app.system = system;
+        let mut snap = crate::system::probe(prefix.clone());
+
+        // 1. No USB devices attached -> empty notice + Refresh button.
+        snap.usb = vec![];
+        app.snapshot = Some(snap.clone());
+        let items = app.settings_items(Category::Usb);
+        assert!(items.contains(&Item::notice(app.t(T::UsbNoDevices), app.t(T::UsbNoDevicesBody))));
+        assert!(items.contains(&Item::new(ItemId::UsbRefresh, app.t(T::Refresh), ItemValue::Button)));
+
+        // 2. Bound ESP32-S31 + unbound unknown device.
+        snap.usb = vec![
+            UsbDevice {
+                bus_path: "1-1".into(),
+                vendor_id: "303a".into(),
+                product_id: "4002".into(),
+                manufacturer: Some("Espressif".into()),
+                product: Some("ESP-Hosted Wi-Fi Transport".into()),
+                speed_mbps: Some("480".into()),
+                drivers: vec!["esp_usb".into()],
+                interfaces: vec!["hci0".into(), "wlan0".into()],
+            },
+            UsbDevice {
+                bus_path: "1-2".into(),
+                vendor_id: "1234".into(),
+                product_id: "5678".into(),
+                manufacturer: None,
+                product: None,
+                speed_mbps: None,
+                drivers: vec![],
+                interfaces: vec![],
+            },
+        ];
+        app.snapshot = Some(snap);
+        let items = app.settings_items(Category::Usb);
+        assert!(items.contains(&Item::section("ESP-Hosted Wi-Fi Transport")));
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::UsbId), ItemValue::WideInfo("303a:4002 · 480M · 1-1".into()))));
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::UsbDriver), ItemValue::WideInfo("esp_usb".into()))));
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::UsbInterfaces), ItemValue::WideInfo("hci0, wlan0".into()))));
+        assert!(items.contains(&Item::section("USB 1234:5678")));
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::UsbDriver), ItemValue::WideInfo(app.t(T::UsbNoDriver).into()))));
+
+        // 3. Both Y shortcut and Refresh button trigger Request::Refresh.
+        app.push(Page::Settings);
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Usb).unwrap();
+        app.focus.in_content = true;
+        app.settings_input(&press(Action::Y));
+        assert_eq!(requests.try_recv().ok(), Some(Request::Refresh));
+
+        let refresh_btn = Item::new(ItemId::UsbRefresh, app.t(T::Refresh), ItemValue::Button);
+        app.activate(&refresh_btn);
+        assert_eq!(requests.try_recv().ok(), Some(Request::Refresh));
+
         let _ = std::fs::remove_dir_all(prefix);
     }
 }

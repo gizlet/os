@@ -364,6 +364,14 @@ strings! {
     WifiNoHardwareBody => "插入受支持的 USB 无线网卡后会自动识别。", "Plug in a supported USB Wi-Fi adapter and it will be detected.";
 
     CatBluetooth => "蓝牙", "Bluetooth";
+    CatUsb => "USB 外设", "USB Devices";
+    UsbNoDevices => "没有检测到 USB 外设", "No USB devices detected";
+    UsbNoDevicesBody => "把外设插到 OTG 口。R36S V30 和 R36MAX2 需先关掉 Wi-Fi 释放 OTG 总线。", "Plug a peripheral into the OTG port. On R36S V30 and R36MAX2, turn Wi-Fi off first to free the OTG bus.";
+    UsbCount => "{} 个设备", "{} devices";
+    UsbId => "设备 ID", "Device ID";
+    UsbDriver => "驱动", "Driver";
+    UsbNoDriver => "未绑定驱动", "No driver";
+    UsbInterfaces => "接口", "Interfaces";
     BtNoAdapter => "没有插蓝牙适配器", "No Bluetooth adapter detected";
     BtNoAdapterBody => "把 USB 蓝牙适配器插到 OTG 口。连音箱要用支持经典蓝牙的适配器，比如 Realtek 双模适配器或 ESP32-S31。", "Plug a USB Bluetooth adapter into the OTG port. Speakers need a dual-mode adapter such as a Realtek dongle or ESP32-S31.";
     BtLeOnly => "这个适配器只支持低功耗蓝牙", "This adapter supports Bluetooth LE only";

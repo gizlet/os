@@ -23,6 +23,7 @@ mod util;
 pub use info::{Info, Storage};
 pub use gizlet_launcher::bluetooth::{AdapterInfo, BtDevice, BtState, DeviceKind};
 pub use gizlet_launcher::network::{Kind as LinkKind, Link};
+pub use gizlet_launcher::usb::UsbDevice;
 pub use load::{Load, LoadMeter};
 
 use std::path::PathBuf;
@@ -227,6 +228,8 @@ pub struct Snapshot {
     pub can_rename: bool,
     /// The connected interfaces, physical ones first.
     pub network: Vec<Link>,
+    /// Connected USB peripherals, excluding internal root hubs.
+    pub usb: Vec<UsbDevice>,
     pub storage: Option<Storage>,
     pub simulated: bool,
     /// The `SetBrightness` and `SetVolume` requests the worker had received
@@ -399,6 +402,7 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         brightness: level(&mut dev.backlight),
         volume: level(&mut dev.volume),
         network,
+        usb: if dev.simulated { fake::usb_devices() } else { gizlet_launcher::usb::devices() },
         wifi,
         bluetooth,
         ssh: match &mut dev.ssh {

@@ -1,0 +1,275 @@
+//! Connected USB peripherals read from Linux sysfs (`/sys/bus/usb/devices`).
+//!
+//! Skips internal root hubs (`usb1`, `usb2`, …) and interface directories
+//! (`1-1:1.0`), collecting each attached device's USB ID, negotiated speed,
+//! bound kernel drivers and exposed network, Bluetooth, serial or printer
+//! interfaces so handheld users can verify OTG hardware at a glance.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// One USB device attached to a bus port, with its bound drivers and interfaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbDevice {
+    /// Sysfs port path such as `1-1` or `1-1.2`.
+    pub bus_path: String,
+    /// Lowercase 4-hex USB vendor ID (for example `303a`).
+    pub vendor_id: String,
+    /// Lowercase 4-hex USB product ID (for example `4002`).
+    pub product_id: String,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+    /// Raw speed string from sysfs in Mbps (for example `480`, `12`, `1.5`).
+    pub speed_mbps: Option<String>,
+    /// Kernel drivers bound to any of this device's interfaces (sorted, unique).
+    pub drivers: Vec<String>,
+    /// Exposed kernel interfaces such as `wlan0`, `hci0`, `ttyUSB0`, `lp0`.
+    pub interfaces: Vec<String>,
+}
+
+impl UsbDevice {
+    /// Canonical `vid:pid` string (for example `303a:4002`).
+    pub fn id(&self) -> String {
+        format!("{}:{}", self.vendor_id, self.product_id)
+    }
+
+    /// Best human-readable name for the device.
+    pub fn display_name(&self) -> String {
+        if let Some(name) = self.product.as_deref().filter(|s| !s.is_empty()) {
+            return name.to_string();
+        }
+        if let Some(vendor) = self.manufacturer.as_deref().filter(|s| !s.is_empty()) {
+            return vendor.to_string();
+        }
+        format!("USB {}", self.id())
+    }
+
+    /// Compact speed label (`480M`, `12M`, `1.5M`, `5G`, …).
+    pub fn speed_label(&self) -> Option<String> {
+        let raw = self.speed_mbps.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Ok(mbps) = raw.parse::<u32>() {
+            if mbps >= 1000 && mbps % 1000 == 0 {
+                return Some(format!("{}G", mbps / 1000));
+            }
+            return Some(format!("{mbps}M"));
+        }
+        Some(format!("{raw}M"))
+    }
+
+    /// Compact ID, speed and bus port summary (`303a:4002 · 480M · 1-1`).
+    pub fn id_summary(&self) -> String {
+        match self.speed_label() {
+            Some(speed) => format!("{} · {speed} · {}", self.id(), self.bus_path),
+            None => format!("{} · {}", self.id(), self.bus_path),
+        }
+    }
+}
+
+/// Lists connected USB peripherals on this machine.
+pub fn devices() -> Vec<UsbDevice> {
+    #[cfg(target_os = "linux")]
+    {
+        read_from(Path::new("/sys/bus/usb/devices"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Reads USB devices from a sysfs-shaped directory tree.
+pub fn read_from(root: &Path) -> Vec<UsbDevice> {
+    let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
+    let mut paths: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            Some((name, entry.path()))
+        })
+        .collect();
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut devices = Vec::new();
+    for (name, dev_dir) in &paths {
+        if name.starts_with("usb") || name.contains(':') {
+            continue;
+        }
+        let Some(vendor_id) = read_trim(&dev_dir.join("idVendor")).map(|s| s.to_ascii_lowercase()) else {
+            continue;
+        };
+        let Some(product_id) = read_trim(&dev_dir.join("idProduct")).map(|s| s.to_ascii_lowercase()) else {
+            continue;
+        };
+        let manufacturer = read_trim(&dev_dir.join("manufacturer")).filter(|s| !s.is_empty());
+        let product = read_trim(&dev_dir.join("product")).filter(|s| !s.is_empty());
+        let speed_mbps = read_trim(&dev_dir.join("speed")).filter(|s| !s.is_empty());
+
+        let mut drivers = BTreeSet::new();
+        let mut interfaces = BTreeSet::new();
+        collect_exposed(dev_dir, &mut interfaces);
+
+        let prefix = format!("{name}:");
+        let mut iface_dirs: Vec<PathBuf> = paths
+            .iter()
+            .filter(|(other, _)| other.starts_with(&prefix))
+            .map(|(_, p)| p.clone())
+            .collect();
+        if let Ok(children) = fs::read_dir(dev_dir) {
+            for child in children.flatten() {
+                if child.file_name().to_string_lossy().starts_with(&prefix) {
+                    let path = child.path();
+                    if !iface_dirs.iter().any(|existing| existing.file_name() == path.file_name()) {
+                        iface_dirs.push(path);
+                    }
+                }
+            }
+        }
+
+        for iface in iface_dirs {
+            if let Some(driver) = driver_name(&iface) {
+                drivers.insert(driver);
+            }
+            collect_exposed(&iface, &mut interfaces);
+        }
+
+        devices.push(UsbDevice {
+            bus_path: name.clone(),
+            vendor_id,
+            product_id,
+            manufacturer,
+            product,
+            speed_mbps,
+            drivers: drivers.into_iter().collect(),
+            interfaces: interfaces.into_iter().collect(),
+        });
+    }
+
+    devices.sort_by(|a, b| bus_sort_key(&a.bus_path).cmp(&bus_sort_key(&b.bus_path)).then_with(|| a.bus_path.cmp(&b.bus_path)));
+    devices
+}
+
+fn read_trim(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+fn driver_name(dir: &Path) -> Option<String> {
+    let target = fs::read_link(dir.join("driver")).ok()?;
+    target.file_name()?.to_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn collect_exposed(dir: &Path, out: &mut BTreeSet<String>) {
+    for sub in ["net", "tty", "usbmisc"] {
+        if let Ok(entries) = fs::read_dir(dir.join(sub)) {
+            for entry in entries.flatten() {
+                if let Ok(name) = entry.file_name().into_string() {
+                    if !name.is_empty() {
+                        out.insert(name);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(dir.join("bluetooth")) {
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                if name.starts_with("hci") {
+                    out.insert(name);
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                if name.starts_with("ttyUSB") || name.starts_with("ttyACM") {
+                    out.insert(name);
+                }
+            }
+        }
+    }
+}
+
+fn bus_sort_key(path: &str) -> Vec<u32> {
+    path.split(['-', '.']).map(|part| part.parse::<u32>().unwrap_or(u32::MAX)).collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn temp_sysfs(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gizlet-usb-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reads_usb_devices_drivers_and_interfaces() {
+        let root = temp_sysfs("devices");
+
+        // Root hub must be ignored.
+        let hub = root.join("usb1");
+        fs::create_dir_all(&hub).unwrap();
+        fs::write(hub.join("idVendor"), "1d6b\n").unwrap();
+        fs::write(hub.join("idProduct"), "0002\n").unwrap();
+        fs::write(hub.join("product"), "DWC OTG Controller\n").unwrap();
+
+        // ESP32-S31 ESP-Hosted USB Wi-Fi + dual-mode Bluetooth adapter.
+        let s31 = root.join("1-1");
+        fs::create_dir_all(s31.join("bluetooth/hci0")).unwrap();
+        fs::write(s31.join("idVendor"), "303A\n").unwrap();
+        fs::write(s31.join("idProduct"), "4002\n").unwrap();
+        fs::write(s31.join("manufacturer"), "Espressif\n").unwrap();
+        fs::write(s31.join("product"), "ESP-Hosted Wi-Fi Transport\n").unwrap();
+        fs::write(s31.join("speed"), "480\n").unwrap();
+        let s31_if = root.join("1-1:1.0");
+        fs::create_dir_all(s31_if.join("net/wlan0")).unwrap();
+        symlink("../../bus/usb/drivers/esp_usb", s31_if.join("driver")).unwrap();
+
+        // Serial adapter with unbound interface and direct ttyUSB0 child.
+        let uart = root.join("1-10");
+        fs::create_dir_all(&uart).unwrap();
+        fs::write(uart.join("idVendor"), "10c4\n").unwrap();
+        fs::write(uart.join("idProduct"), "ea60\n").unwrap();
+        fs::write(uart.join("speed"), "12\n").unwrap();
+        let uart_if = uart.join("1-10:1.0");
+        fs::create_dir_all(uart_if.join("ttyUSB0")).unwrap();
+        symlink("../../bus/usb/drivers/cp210x", uart_if.join("driver")).unwrap();
+
+        // Unbound peripheral (no driver, no product string).
+        let raw = root.join("1-2");
+        fs::create_dir_all(&raw).unwrap();
+        fs::write(raw.join("idVendor"), "1234\n").unwrap();
+        fs::write(raw.join("idProduct"), "5678\n").unwrap();
+        fs::write(raw.join("speed"), "5000\n").unwrap();
+
+        let list = read_from(&root);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].bus_path, "1-1");
+        assert_eq!(list[0].id(), "303a:4002");
+        assert_eq!(list[0].display_name(), "ESP-Hosted Wi-Fi Transport");
+        assert_eq!(list[0].id_summary(), "303a:4002 · 480M · 1-1");
+        assert_eq!(list[0].drivers, vec!["esp_usb"]);
+        assert_eq!(list[0].interfaces, vec!["hci0", "wlan0"]);
+
+        // Natural port sorting: 1-2 comes before 1-10.
+        assert_eq!(list[1].bus_path, "1-2");
+        assert_eq!(list[1].display_name(), "USB 1234:5678");
+        assert_eq!(list[1].id_summary(), "1234:5678 · 5G · 1-2");
+        assert!(list[1].drivers.is_empty());
+        assert!(list[1].interfaces.is_empty());
+
+        assert_eq!(list[2].bus_path, "1-10");
+        assert_eq!(list[2].id_summary(), "10c4:ea60 · 12M · 1-10");
+        assert_eq!(list[2].drivers, vec!["cp210x"]);
+        assert_eq!(list[2].interfaces, vec!["ttyUSB0"]);
+    }
+}
