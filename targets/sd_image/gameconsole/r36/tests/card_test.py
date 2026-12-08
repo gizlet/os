@@ -111,6 +111,19 @@ def check_script(script, commands):
     assert zlib.crc32(header[:4] + bytes(4) + header[8:]) == hcrc, "script header CRC"
     assert zlib.crc32(payload) == dcrc, "script data CRC"
     assert struct.unpack_from(">II", payload) == (len(commands), 0) and payload[8:] == commands, "boot.cmd contents"
+    # U-Boot defaults to CONFIG_SYS_MAXARGS=16; verify no simple command exceeds it.
+    import shlex
+    for line in commands.decode().splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for segment in stripped.split("&&"):
+            tokens = shlex.split(segment.strip().rstrip(";"))
+            if tokens and tokens[0] in ("if", "elif"):
+                tokens = tokens[1:]
+            if tokens and tokens[-1] == "then":
+                tokens = tokens[:-1]
+            assert len(tokens) <= 16, f"U-Boot command exceeds CONFIG_SYS_MAXARGS=16 ({len(tokens)} args): {segment!r}"
 
 
 def check_regressions(trust, segments, golden, script, commands):

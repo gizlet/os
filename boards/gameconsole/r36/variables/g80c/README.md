@@ -4,12 +4,13 @@ This profile targets R36S/K36 clone mainboards in the `G80C` / `G80CA` family (`
 
 ## Signal detection
 
-Like R36MAX2, `G80C` / `G80CA` boards use the `rg351v` U-Boot branch, but carry a single 1 GB LPDDR3 chip with no internal eMMC (`ff390000` disabled). U-Boot probes `mmc0` on every revision except `r33s` (leaving R36S V30 untouched) and sets `gizlet_emmc=yes` or `no`:
+Like R36MAX2 and R36S-V20, `G80C` / `G80CA` boards use the `rg351v` U-Boot branch, carry a single 1 GB LPDDR3 chip with no internal eMMC (`ff390000` disabled), and wire the joypad analog mux enable (`amux-en`) to `GPIO2_PB3` (Clone Type 2) rather than `GPIO2_PB4` (Clone Type 1). U-Boot probes `mmc0` and `amux-en` on every revision except `r33s` (leaving R36S V30 untouched):
 
 - `hwrev=rg351v` + `gizlet_emmc=yes` selects `r36max-1024.dtb` (R36MAX2).
-- `hwrev=rg351v` + `gizlet_emmc=no` selects `g80c.dtb` (G80C / G80CA).
+- `hwrev=rg351v` + `gizlet_emmc=no` + `gizlet_amux=b3` selects `g80c.dtb` (G80C / G80CA).
+- `hwrev=rg351v` + `gizlet_emmc=no` + `gizlet_amux=b4` selects `r36s-v20.dtb` (R36S-V20).
 
-Raw `SARADC0` (`gizlet_adc0`), `SARADC2` (`gizlet_adc2`), and `gizlet_emmc` are written to `uboot.log`. On a unit whose `SARADC0` divider falls outside `rg351v`, place an empty `force-g80c` file on `GIZLETBOOT` to select `g80c.dtb` directly.
+`gizlet_soc`, `gizlet_emmc`, `gizlet_amux`, and compact `gizlet_diag` (`adc0`, `adc2`, `grf`, `emmc_rc`, `emmc_mb`, and raw `SARADC1` `amux` samples) are written to `uboot.log`. On a unit whose signals fall outside `rg351v` / `b3`, place an empty `force-g80c` file on `GIZLETBOOT` to select `g80c.dtb` directly.
 
 ## Display panels
 

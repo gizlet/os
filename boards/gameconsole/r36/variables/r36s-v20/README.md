@@ -4,10 +4,10 @@ This profile targets R36S EmuELEC clone boards in the Clone Type 1 family (match
 
 ## Signal detection
 
-U-Boot records `gizlet_soc` (`px30` / `px30s`), `gizlet_adc0`, `gizlet_adc2`, `gizlet_emmc` (`yes` / `no`, skipped on `r33s`), and `SARADC1` `amux-en` probe readings (`gizlet_amux_off`, `gizlet_amux_b4`, `gizlet_amux_off2`, `gizlet_amux_b3`) into `uboot.log`:
+U-Boot records `gizlet_soc` (`px30` / `px30s`), `gizlet_emmc` (`yes` / `no`, skipped on `r33s`), `gizlet_amux` (`b4` / `b3` / `unknown` / `skipped`), and compact diagnostics (`gizlet_diag`, including `adc0`, `adc2`, `grf`, `emmc_rc`, `emmc_mb`, and raw `SARADC1` `amux` samples) into `uboot.log`:
 
-- The tested physical R36S-V20 reported `hwrev=rg351v`, `gizlet_adc0=508`, `gizlet_adc2=1020`, `gizlet_emmc=no` (`init:-95`), sharing `hwrev=rg351v` + `gizlet_emmc=no` with G80C / G80CA.
-- Place an empty `force-r36s-v20` file on `GIZLETBOOT` until the `amux-en` (`GPIO2_B4` vs `GPIO2_B3`) probe measurements are confirmed on physical Type 1 (V20) and Type 2 (MAX2) units and wired into automatic selection.
+- The tested physical R36S-V20 reported `hwrev=rg351v`, `adc0=508`, `adc2=1020`, `gizlet_emmc=no` (`init:-95`), sharing `hwrev=rg351v` + `gizlet_emmc=no` with G80C / G80CA.
+- U-Boot separates Clone Type 1 (`amux-en` on `GPIO2_PB4`, `gizlet_amux=b4`) from Clone Type 2 (`amux-en` on `GPIO2_PB3`, `gizlet_amux=b3`) automatically via `SARADC1`, so `hwrev=rg351v` + `gizlet_emmc=no` + `gizlet_amux=b4` selects `r36s-v20.dtb` with no manual override. Place an empty `force-r36s-v20` file on `GIZLETBOOT` only if a board falls outside those signals.
 
 ## Display panels
 
