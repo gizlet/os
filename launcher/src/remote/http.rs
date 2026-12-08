@@ -55,7 +55,7 @@ const LOG_KEEPALIVE: Duration = Duration::from_secs(15);
 /// Serves until SIGTERM, then deletes unfinished uploads.
 pub fn serve(prefix: PathBuf) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("cannot start: {e}"))?;
-    runtime.block_on(async move {
+    let server = runtime.block_on(async move {
         let (listener, port) = bind().await?;
         let server = Arc::new(Server::new(prefix, port));
         server.write_status()?;
@@ -101,9 +101,14 @@ pub fn serve(prefix: PathBuf) -> Result<(), String> {
             }
         }
         server.uploads.cancel_all();
-        server.remove_status();
-        Ok(())
-    })
+        Ok::<_, String>(server)
+    })?;
+    // Dropping the runtime waits for the installs and updates still running.
+    // Only then is the status gone, so no other page starts (and empties
+    // remote-uploads) while this one still uses it.
+    drop(runtime);
+    server.remove_status();
+    Ok(())
 }
 
 /// Port 80 where it can, so the address has no port; else 8080, else any.
@@ -948,10 +953,8 @@ fn add_item<W: Write>(zip: &mut ZipWriter<W>, dir: i32, name: &std::ffi::OsStr, 
     if stat.dir {
         zip.add_dir(zip_name, stat.modified)?;
         let sub = fs::open_at(dir, name, libc::O_DIRECTORY | nofollow)?;
-        let mut children = fs::names_raw(sub.as_raw_fd())?;
-        children.sort();
-        for child in children {
-            add_item(zip, sub.as_raw_fd(), &child, &format!("{zip_name}/{}", child.to_string_lossy()), report, false)?;
+        for (child, shown) in archive_names(fs::names_raw(sub.as_raw_fd())?) {
+            add_item(zip, sub.as_raw_fd(), &child, &format!("{zip_name}/{shown}"), report, false)?;
         }
     } else if stat.file {
         let fd = fs::open_at(dir, name, nofollow | libc::O_NONBLOCK)?;
@@ -969,6 +972,35 @@ fn add_item<W: Write>(zip: &mut ZipWriter<W>, dir: i32, name: &std::ffi::OsStr, 
         }
     }
     Ok(())
+}
+
+/// The names a folder's items take in an archive, sorted: its own for each
+/// UTF-8 name; for one that is not, U+FFFD for the bytes that are not, and
+/// `~N` before the extension where that would take another item's name.
+fn archive_names(mut children: Vec<std::ffi::OsString>) -> Vec<(std::ffi::OsString, String)> {
+    children.sort();
+    let mut taken: std::collections::HashSet<String> = children.iter().filter_map(|c| c.to_str().map(str::to_owned)).collect();
+    children.into_iter().map(|child| {
+        let shown = match child.to_str() {
+            Some(name) => name.to_owned(),
+            None => {
+                let lossy = child.to_string_lossy().into_owned();
+                let (stem, ext) = match lossy.rfind('.') {
+                    Some(i) if i > 0 => (lossy[..i].to_owned(), lossy[i..].to_owned()),
+                    _ => (lossy.clone(), String::new()),
+                };
+                let mut name = lossy;
+                let mut n = 1;
+                while taken.contains(&name) {
+                    name = format!("{stem}~{n}{ext}");
+                    n += 1;
+                }
+                taken.insert(name.clone());
+                name
+            }
+        };
+        (child, shown)
+    }).collect()
 }
 
 /// A writer that sends what it writes to a response body in blocks.
@@ -1241,6 +1273,16 @@ mod tests {
         assert_eq!(media_type("page.html"), "application/octet-stream");
         assert_eq!(media_type("icon.SVG"), "application/octet-stream");
         assert_eq!(media_type("trip.MP4"), "video/mp4");
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_never_take_another_item_s_name_in_an_archive() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = |b: &[u8]| std::ffi::OsStr::from_bytes(b).to_os_string();
+        let names = archive_names(vec![raw(b"save-\xff.srm"), raw("save-\u{fffd}.srm".as_bytes()), raw(b"save-\xfe.srm"), raw(b"a.txt"), raw(b"\xff")]);
+        let shown: Vec<&str> = names.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(shown, ["a.txt", "save-\u{fffd}.srm", "save-\u{fffd}~1.srm", "save-\u{fffd}~2.srm", "\u{fffd}"]);
+        assert_eq!(names[2].0, raw(b"save-\xfe.srm"), "each name stays with its own file");
     }
 
     #[test]
