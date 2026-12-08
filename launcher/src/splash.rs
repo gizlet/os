@@ -4,12 +4,17 @@
 //! way, and right before it opens the display it sends `finish`: the splash
 //! plays its last beat into black, clears the screen and closes the
 //! connection. Without a splash (a later start, an older card, a computer)
-//! there is nothing to connect to and nothing to wait for.
+//! there is nothing to connect to and nothing to wait for; off Unix, as in
+//! the Windows desktop Launcher, there never is one.
 
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::{
+    io::{ErrorKind, Read, Write},
+    os::unix::net::UnixStream,
+    time::Instant,
+};
 
 /// The splash's socket (see services/splash/splash.c).
 pub const SOCKET: &str = "/run/gizlet-splash.sock";
@@ -17,8 +22,25 @@ pub const SOCKET: &str = "/run/gizlet-splash.sock";
 pub const FINISH_WAIT: Duration = Duration::from_millis(800);
 
 /// A connection to a running boot splash.
+#[cfg(unix)]
 pub struct Splash(UnixStream);
 
+/// Off Unix there is no boot splash to connect to.
+#[cfg(not(unix))]
+pub struct Splash(std::convert::Infallible);
+
+#[cfg(not(unix))]
+impl Splash {
+    pub fn connect(_socket: &Path) -> Option<Splash> {
+        None
+    }
+
+    pub fn finish(self, _wait: Duration) -> bool {
+        match self.0 {}
+    }
+}
+
+#[cfg(unix)]
 impl Splash {
     /// Connects to the splash at `socket`, if one runs.
     pub fn connect(socket: &Path) -> Option<Splash> {
@@ -51,7 +73,7 @@ impl Splash {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::BufRead;
