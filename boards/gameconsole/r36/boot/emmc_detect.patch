@@ -1,8 +1,8 @@
-Probe internal eMMC, SoC silicon variant (PX30 vs PX30S), joypad analog mux
-enable wiring, and Clone Type 1 vs Type 2 GPIO pin pull-load signatures during
-do_hwrev() so boot.scr can distinguish eMMC-equipped boards (such as R36MAX2)
-from LPDDR3-only clones and separate Clone Type 1 (R36S-V20) from Clone Type 2
-(G80C / G80CA) while recording compact diagnostics in gizlet_diag for uboot.log.
+Probe internal eMMC and LCD reset pin pull-load wiring during do_hwrev() so
+boot.scr can distinguish eMMC-equipped boards (such as R36MAX2) from
+LPDDR3-only clones and separate Clone Type 1 (R36S-V20, LCD reset on
+GPIO3_PB7) from Clone Type 2 (G80C / G80CA, LCD reset on GPIO3_PD3) while
+recording compact diagnostics in gizlet_diag for uboot.log.
 
 With CONFIG_USING_KERNEL_DTB=y, U-Boot embeds dt-spl.dtb built by fdtgrep
 (-b u-boot,dm-pre-reloc) with pinctrl-0 stripped, so &emmc must retain
@@ -12,11 +12,14 @@ io_domain_init(), gizlet_probe_emmc() immediately unbinds mmc0 without probing
 or touching GRF on r33s, and on all other revisions temporarily muxes GPIO1
 pins to eMMC (FUNC_2) and VCCIO3 to 1.8 V, probes only mmc0, runs mmc_init(),
 records gizlet_emmc=yes|no, removes and unbinds mmc0, and restores GRF so the
-rest of U-Boot only sees TF1 (mmc1). On non-r33s boards, gizlet_probe_pins()
-briefly tests internal pull-up vs pull-down input levels (saving/restoring
-iomux, pull, and direction) on the 6 Type-1/Type-2 wiring pins (GPIO0_B5,
-GPIO3_A3, GPIO3_B7, GPIO3_D3, GPIO2_B4, GPIO2_B3), and gizlet_probe_amux()
-samples SARADC1 under active-low GPIO2_PB4 vs GPIO2_PB3.
+rest of U-Boot only sees TF1 (mmc1).
+
+On non-r33s boards, gizlet_probe_lcd_rst() briefly tests internal pull-up vs
+pull-down input levels (saving/restoring iomux, pull, and direction) on
+GPIO3_PB7 and GPIO3_PD3 while LCD power is still off: the pin wired to the
+unpowered panel's reset input clamps low ('L'), while the unconnected pin
+follows internal pull-up/pull-down ('F'), yielding gizlet_lcd_rst=b7 (Type 1)
+or gizlet_lcd_rst=d3 (Type 2).
 
 --- a/arch/arm/dts/odroidgoa.dts
 +++ b/arch/arm/dts/odroidgoa.dts
@@ -40,7 +43,7 @@ samples SARADC1 under active-low GPIO2_PB4 vs GPIO2_PB3.
  &pwm1 {
 --- a/cmd/hwrev.c
 +++ b/cmd/hwrev.c
-@@ -7,12 +7,249 @@
+@@ -7,12 +7,162 @@
  #include <common.h>
  #include <command.h>
  #include <adc.h>
@@ -55,29 +58,9 @@ samples SARADC1 under active-low GPIO2_PB4 vs GPIO2_PB3.
 +#include <mmc.h>
  
  #define check_range(min,max,val) (val > 0 && val > min && val < max ? 1 : 0)
-+#define PX30_PMUGRF_BASE	0xff010000
-+#define PX30_GPIO0_BASE		0xff040000
 +#define PX30_GRF_BASE		0xff140000
-+#define PX30_GPIO2_BASE		0xff260000
 +#define PX30_GPIO3_BASE		0xff270000
-+#define PX30_DDR_GRF_CON1	0xff630004
 +#define PX30_IO_VSEL_VCCIO3	BIT(4)
-+
-+#define AMUX_PIN_B3		BIT(11)	/* GPIO2_PB3: Clone Type 2 (G80C / R36MAX2) */
-+#define AMUX_PIN_B4		BIT(12)	/* GPIO2_PB4: Clone Type 1 (R36S-V20) */
-+#define AMUX_PIN_B7		BIT(15)	/* GPIO2_PB7: amux-b */
-+#define AMUX_PIN_C0		BIT(16)	/* GPIO2_PC0: amux-a */
-+#define AMUX_PIN_MASK		(AMUX_PIN_B3 | AMUX_PIN_B4 | AMUX_PIN_B7 | AMUX_PIN_C0)
-+#define AMUX_IS_MID(v)		((v) >= 200 && (v) <= 850)
-+#define AMUX_ABS_DIFF(a, b)	((a) > (b) ? (a) - (b) : (b) - (a))
-+
-+static u32 gizlet_probe_soc(void)
-+{
-+	u32 val = readl((void *)PX30_DDR_GRF_CON1);
-+
-+	env_set("gizlet_soc", (((val >> 14) & 0x3) == 0x3) ? "px30s" : "px30");
-+	return val;
-+}
 +
 +static char gizlet_probe_pin_bias(struct rockchip_gpio_regs *gpio, u32 bit,
 +				  void *iomux_reg, u32 iomux_mask,
@@ -114,96 +97,31 @@ samples SARADC1 under active-low GPIO2_PB4 vs GPIO2_PB3.
 +	return '?';
 +}
 +
-+static void gizlet_probe_pins(const char *hwrev, char *pins_buf, size_t len)
++static void gizlet_probe_lcd_rst(const char *hwrev, char *rst_buf, size_t len)
 +{
-+	struct px30_pmugrf * const pmugrf = (void *)PX30_PMUGRF_BASE;
 +	struct px30_grf * const grf = (void *)PX30_GRF_BASE;
-+	struct rockchip_gpio_regs * const gpio0 = (void *)PX30_GPIO0_BASE;
-+	struct rockchip_gpio_regs * const gpio2 = (void *)PX30_GPIO2_BASE;
 +	struct rockchip_gpio_regs * const gpio3 = (void *)PX30_GPIO3_BASE;
++	char pb7, pd3;
++	const char *rst = "unknown";
 +
 +	if (!hwrev || !strcmp(hwrev, "r33s")) {
-+		snprintf(pins_buf, len, "skip");
++		env_set("gizlet_lcd_rst", "skipped");
++		snprintf(rst_buf, len, "skip");
 +		return;
 +	}
 +
-+	/* Order: Type1/Type2 pairs: 0B5/3A3 (LCD pwr), 3B7/3D3 (LCD rst), 2B4/2B3 (amux-en) */
-+	snprintf(pins_buf, len, "%c%c%c%c%c%c",
-+		 gizlet_probe_pin_bias(gpio0, 13, &pmugrf->gpio0bl_iomux, 0x3U << 10, &pmugrf->gpio0b_p, 10),
-+		 gizlet_probe_pin_bias(gpio3, 3, &grf->gpio3al_iomux, 0xf000, &grf->gpio3a_p, 6),
-+		 gizlet_probe_pin_bias(gpio3, 15, &grf->gpio3bh_iomux, 0xf000, &grf->gpio3b_p, 14),
-+		 gizlet_probe_pin_bias(gpio3, 27, &grf->gpio3dl_iomux, 0xf000, &grf->gpio3d_p, 6),
-+		 gizlet_probe_pin_bias(gpio2, 12, &grf->gpio2bh_iomux, 0x000f, &grf->gpio2b_p, 8),
-+		 gizlet_probe_pin_bias(gpio2, 11, &grf->gpio2bl_iomux, 0xf000, &grf->gpio2b_p, 6));
-+}
++	/* GPIO3_PB7 (Type 1 lcd_rst) vs GPIO3_PD3 (Type 2 lcd_rst) */
++	pb7 = gizlet_probe_pin_bias(gpio3, 15, &grf->gpio3bh_iomux, 0xf000,
++				    &grf->gpio3b_p, 14);
++	pd3 = gizlet_probe_pin_bias(gpio3, 27, &grf->gpio3dl_iomux, 0xf000,
++				    &grf->gpio3d_p, 6);
++	snprintf(rst_buf, len, "%c%c", pb7, pd3);
 +
-+static void gizlet_probe_amux(const char *hwrev, char *raw_buf, size_t raw_len)
-+{
-+	struct px30_grf * const grf = (void *)PX30_GRF_BASE;
-+	struct rockchip_gpio_regs * const gpio2 = (void *)PX30_GPIO2_BASE;
-+	u32 saved_2bl, saved_2bh, saved_2cl, saved_dr, saved_ddr, base_dr;
-+	unsigned int v_off = 0, v_b4 = 0, v_off2 = 0, v_b3 = 0;
-+	int ok_off, ok_b4, ok_off2, ok_b3;
-+	int b4_active, b3_active;
-+	const char *amux = "unknown";
-+
-+	if (!hwrev || !strcmp(hwrev, "r33s")) {
-+		env_set("gizlet_amux", "skipped");
-+		snprintf(raw_buf, raw_len, "skipped");
-+		return;
-+	}
-+
-+	saved_2bl = readl(&grf->gpio2bl_iomux);
-+	saved_2bh = readl(&grf->gpio2bh_iomux);
-+	saved_2cl = readl(&grf->gpio2cl_iomux);
-+	saved_dr = readl(&gpio2->swport_dr);
-+	saved_ddr = readl(&gpio2->swport_ddr);
-+
-+	rk_clrsetreg(&grf->gpio2bl_iomux, 0xf000, 0);
-+	rk_clrsetreg(&grf->gpio2bh_iomux, 0xf00f, 0);
-+	rk_clrsetreg(&grf->gpio2cl_iomux, 0x000f, 0);
-+
-+	base_dr = saved_dr & ~AMUX_PIN_MASK;
-+	writel(base_dr | AMUX_PIN_B3 | AMUX_PIN_B4, &gpio2->swport_dr);
-+	writel(saved_ddr | AMUX_PIN_MASK, &gpio2->swport_ddr);
-+
-+	udelay(5000);
-+	ok_off = !adc_channel_single_shot("saradc", 1, &v_off);
-+
-+	writel(base_dr | AMUX_PIN_B3, &gpio2->swport_dr);
-+	udelay(5000);
-+	ok_b4 = !adc_channel_single_shot("saradc", 1, &v_b4);
-+
-+	writel(base_dr | AMUX_PIN_B3 | AMUX_PIN_B4, &gpio2->swport_dr);
-+	udelay(5000);
-+	ok_off2 = !adc_channel_single_shot("saradc", 1, &v_off2);
-+
-+	writel(base_dr | AMUX_PIN_B4, &gpio2->swport_dr);
-+	udelay(5000);
-+	ok_b3 = !adc_channel_single_shot("saradc", 1, &v_b3);
-+
-+	writel(saved_dr, &gpio2->swport_dr);
-+	writel(saved_ddr, &gpio2->swport_ddr);
-+	rk_clrsetreg(&grf->gpio2bl_iomux, 0xf000, saved_2bl & 0xf000);
-+	rk_clrsetreg(&grf->gpio2bh_iomux, 0xf00f, saved_2bh & 0xf00f);
-+	rk_clrsetreg(&grf->gpio2cl_iomux, 0x000f, saved_2cl & 0x000f);
-+
-+	snprintf(raw_buf, raw_len, "%u,%u,%u,%u", v_off, v_b4, v_off2, v_b3);
-+	if (ok_off && ok_b4 && ok_off2 && ok_b3) {
-+		b4_active = AMUX_IS_MID(v_b4) &&
-+			    (!AMUX_IS_MID(v_off) || AMUX_ABS_DIFF(v_b4, v_off) >= 80);
-+		b3_active = AMUX_IS_MID(v_b3) &&
-+			    (!AMUX_IS_MID(v_off2) || AMUX_ABS_DIFF(v_b3, v_off2) >= 80);
-+		if (b4_active && !b3_active)
-+			amux = "b4";
-+		else if (b3_active && !b4_active)
-+			amux = "b3";
-+		else if (AMUX_IS_MID(v_b4) && !AMUX_IS_MID(v_b3))
-+			amux = "b4";
-+		else if (AMUX_IS_MID(v_b3) && !AMUX_IS_MID(v_b4))
-+			amux = "b3";
-+	}
-+	env_set("gizlet_amux", amux);
++	if (pb7 == 'L' && pd3 == 'F')
++		rst = "b7";
++	else if (pb7 == 'F' && pd3 == 'L')
++		rst = "d3";
++	env_set("gizlet_lcd_rst", rst);
 +}
  
 +static void gizlet_probe_emmc(const char *hwrev, char *rc_buf, size_t rc_len,
@@ -280,36 +198,32 @@ samples SARADC1 under active-low GPIO2_PB4 vs GPIO2_PB3.
  {
  	unsigned int hwrev_adc;
 +	unsigned int adc2 = 0;
-+	u32 ddr_grf;
 +	ulong emmc_mb = 0;
 +	char emmc_rc[24];
-+	char amux_raw[32];
-+	char pins_buf[12];
-+	char diag_buf[160];
++	char rst_raw[8];
++	char diag_buf[128];
 +	const char *hwrev;
  
  	if (adc_channel_single_shot("saradc", 0, &hwrev_adc)) {
  		printf("board hw rev failed\n");
-@@ -60,8 +297,22 @@
+@@ -60,8 +210,20 @@
  		env_set("dtb_name", "rk3326-odroidgo2-linux.dtb");
  	}
  
 -	printf("adc0 (hw rev) %d\n", hwrev_adc);
 +	adc_channel_single_shot("saradc", 2, &adc2);
 +	hwrev = env_get("hwrev");
-+	ddr_grf = gizlet_probe_soc();
 +	gizlet_probe_emmc(hwrev, emmc_rc, sizeof(emmc_rc), &emmc_mb);
-+	gizlet_probe_pins(hwrev, pins_buf, sizeof(pins_buf));
-+	gizlet_probe_amux(hwrev, amux_raw, sizeof(amux_raw));
++	gizlet_probe_lcd_rst(hwrev, rst_raw, sizeof(rst_raw));
 +
 +	snprintf(diag_buf, sizeof(diag_buf),
-+		 "adc0=%u adc2=%u grf=%08x emmc_rc=%s emmc_mb=%lu pins=%s amux=%s",
-+		 hwrev_adc, adc2, ddr_grf, emmc_rc, emmc_mb, pins_buf, amux_raw);
++		 "adc0=%u adc2=%u emmc_rc=%s emmc_mb=%lu lcd_rst=%s",
++		 hwrev_adc, adc2, emmc_rc, emmc_mb, rst_raw);
 +	env_set("gizlet_diag", diag_buf);
  
-+	printf("adc0 (hw rev) %d, soc=%s, emmc=%s (%s), pins=%s, amux=%s (%s)\n",
-+	       hwrev_adc, env_get("gizlet_soc"), env_get("gizlet_emmc"),
-+	       emmc_rc, pins_buf, env_get("gizlet_amux"), amux_raw);
++	printf("adc0 (hw rev) %d, emmc=%s (%s), lcd_rst=%s (%s)\n",
++	       hwrev_adc, env_get("gizlet_emmc"), emmc_rc,
++	       env_get("gizlet_lcd_rst"), rst_raw);
 +
  	return CMD_RET_SUCCESS;
  }

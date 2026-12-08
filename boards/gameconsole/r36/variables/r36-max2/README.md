@@ -1,6 +1,6 @@
 # R36MAX2
 
-The tested R36MAX2 reports `hwrev=rg351v` (`gizlet_adc0=510`, `gizlet_adc2=1020`, MIPI DSI `display ID 70 02 01`) with internal eMMC (`gizlet_emmc=yes`) and boots `r36max-1024.dtb`. [Panel profile](r36-max2-panel.dtsi)
+The tested R36MAX2 reports `hwrev=rg351v` (`adc0=510`, `adc2=1020`, `emmc_mb=3776`, `lcd_rst=FL`, MIPI DSI `display ID 70 02 01`) with internal eMMC (`gizlet_emmc=yes`) and boots `r36max-1024.dtb`. [Panel profile](r36-max2-panel.dtsi)
 
 The internal AIC8800DC enumerated as `a69c:88dc` and scanned nearby networks on the test card. Its Bluetooth interfaces are LE-only in hardware (usable with `btusb` for BLE gamepads and keyboards, not Classic/A2DP speakers). The production image packages the USB modules and firmware for both boards. On Max 2, starting iwd selects the internal USB path on GPIO0_A7 and turns off external VBUS unless an external wireless adapter (such as an ESP32-S31 ESP-Hosted module) is already present on OTG. Stopping iwd reconnects the external OTG socket. The board stays in USB host mode on both paths.
 

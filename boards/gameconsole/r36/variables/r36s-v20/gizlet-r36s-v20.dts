@@ -35,8 +35,9 @@
 };
 
 /*
- * Diagnostic OPP cap to isolate cpufreq-dt freeze on R36S-V20: keep only
- * 816 MHz @ 1.10 V and 1008 MHz @ 1.15 V (within both RK3326 and PX30S specs).
+ * Real R36S-V20 RK3326 clone boards crash (undefined instruction oops / boot
+ * freeze) when cpufreq-dt scales down to 600 MHz @ 0.95 V or up to 1296 MHz @
+ * 1.35 V. Cap the CPU OPP table to 816 MHz @ 1.10 V and 1008 MHz @ 1.15 V.
  */
 &cpu0_opp_table {
 	/delete-node/ opp-1296000000;
@@ -101,12 +102,12 @@
 };
 
 /*
- * Both stock rf3536k3ka.dtb and southoz-v20 DTBs keep uart5 disabled on V20;
- * opening ff178000.serial as /dev/console stalls right after "forbid DMA for
- * kernel console". Leaving it disabled routes /dev/console cleanly to tty0.
+ * Keep uart5 (ttyS2) enabled with TX/RX only so /dev/console always has a
+ * backing device when bootargs omits console=tty0 for gizlet-splash.
  */
 &uart5 {
-	status = "disabled";
+	pinctrl-0 = <&uart5_xfer>;
+	status = "okay";
 };
 
 &backlight {

@@ -2,7 +2,7 @@
 
 VARIANT = struct(
     name = "r36s-v20",
-    detect = {"hwrev": "rg351v", "gizlet_emmc": "no", "gizlet_amux": "b4"},
+    detect = {"hwrev": "rg351v", "gizlet_emmc": "no", "gizlet_lcd_rst": "b7"},
     root = "PARTUUID=36335030-02",
     dtb = "r36s-v20.dtb",
     dts = "gizlet-r36s-v20.dts",

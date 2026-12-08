@@ -96,7 +96,8 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, "/aliases", "mmc1") == "/mmc@ff370000"
     serial = fdt(dtb, "/aliases", "serial2")
     assert serial == "/serial@ff178000"
-    assert fdt(dtb, serial, "status") == "disabled"
+    assert fdt(dtb, serial, "status") == "okay"
+    assert fdt(dtb, serial, "pinctrl-0", "u") == fdt(dtb, "/pinctrl/uart5/uart5-xfer", "phandle", "u")
     assert fdt(dtb, "/backlight", "default-brightness-level", "u") == "200"
     assert fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u") == "2808000"
 
