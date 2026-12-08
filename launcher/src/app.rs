@@ -1101,7 +1101,7 @@ impl App {
             time: 0.0,
             gamepads: Vec::new(),
             swap_ab_hints,
-            can_quit: true,
+            can_quit: !cfg!(feature = "gizlet-os"),
             revision: 0,
             sounds: Vec::new(),
             audio_reset: false,
@@ -2508,9 +2508,13 @@ impl App {
                 buttons.push((self.t(label).into(), DialogAction::Power(*a)));
             }
         }
-        // Quitting would leave a child at the recovery shell.
+        // On a desktop window, offer to close the Launcher (not in kids mode).
+        // Gizlet OS disables quitting, since nothing else owns the LCD.
         if self.can_quit && !self.kids {
             buttons.push((self.t(T::QuitLauncher).into(), DialogAction::Quit));
+        }
+        if buttons.is_empty() {
+            return;
         }
         let title = self.t(if downloading { T::OtaPowerCancels } else { T::PowerTitle });
         self.dialog = Some(Dialog { title: title.into(), buttons, focus: 0, opened: self.time });
@@ -3841,6 +3845,7 @@ impl App {
                         DialogAction::Power(PowerAction::Reboot | PowerAction::PowerOff) if self.store.busy() => {
                             self.toast(self.t(T::StoreWait));
                         }
+                        DialogAction::Quit if !self.can_quit => {}
                         DialogAction::Quit if self.store.holds_launcher() => {
                             self.toast(self.t(T::StoreWait));
                         }
@@ -5973,6 +5978,33 @@ mod tests {
     }
 
     #[test]
+    fn power_dialog_omits_quit_when_disabled() {
+        let prefix = test_prefix("power-no-quit");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.can_quit = false;
+
+        // Without system power actions yet, no empty dialog opens.
+        app.power_dialog();
+        assert!(app.dialog.is_none());
+
+        let mut snapshot = crate::system::probe(prefix.clone());
+        snapshot.power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
+        app.snapshot = Some(snapshot);
+        app.power_dialog();
+        let dialog = app.dialog.as_ref().expect("the power dialog opens with system power actions");
+        let actions: Vec<_> = dialog.buttons.iter().map(|button| button.1.clone()).collect();
+        assert_eq!(
+            actions,
+            [
+                DialogAction::Power(PowerAction::Sleep),
+                DialogAction::Power(PowerAction::Reboot),
+                DialogAction::Power(PowerAction::PowerOff),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn ota_verification_cannot_be_cancelled() {
         let prefix = test_prefix("ota-verify");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -5989,6 +6021,7 @@ mod tests {
     fn ota_download_allows_leaving_and_staging_offers_a_manual_restart() {
         let prefix = test_prefix("ota-background");
         let mut app = App::with_prefix(prefix.clone(), None);
+        app.can_quit = true;
         let (system, requests) = System::for_test();
         app.system = system;
         downloading_update(&mut app, ota::Progress::Runtime(40));
@@ -6017,6 +6050,7 @@ mod tests {
     fn power_off_after_ota_cancellation_does_not_interrupt_the_store() {
         let prefix = test_prefix("ota-power-off");
         let mut app = App::with_prefix(prefix.clone(), None);
+        app.can_quit = true;
         downloading_update(&mut app, ota::Progress::Runtime(40));
         app.snapshot.as_mut().unwrap().power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
         app.power_dialog();
@@ -6370,8 +6404,8 @@ mod tests {
             assert!(app.dialog.is_none() && app.keyboard.is_none());
         }
         app.power_dialog();
-        let buttons = app.dialog.take().unwrap().buttons;
-        assert!(!buttons.iter().any(|(_, action)| *action == DialogAction::Quit), "quitting would open the recovery shell");
+        let buttons = app.dialog.take().map(|dialog| dialog.buttons).unwrap_or_default();
+        assert!(!buttons.iter().any(|(_, action)| *action == DialogAction::Quit), "quitting would leave kids mode");
 
         app.launch("dev.example.other");
         let refused = T::KidsNotAllowed.fmt(app.lang(), &["dev.example.other"]);
