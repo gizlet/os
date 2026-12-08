@@ -678,7 +678,10 @@ pub fn apply(library: &Library, system: &dyn SystemUpdates, report: &mut dyn FnM
 /// changes apps does first: the apps' folders (`Library::recover`), then where a Store install
 /// came from (`device/store/pending.json`). A desktop Launcher installs apps on the card in a
 /// computer through the same steps, so a write it could not finish is settled at the first boot,
-/// before anything else reads what is installed.
+/// before anything else reads what is installed. Another command holding the library lock then
+/// (the Launcher beside it, scanning or installing) recovers the apps' folders itself; the
+/// Store's recovery reads the installed app under that lock, so it waits for that command and
+/// settles `pending.json` at this boot all the same, once the folders are.
 fn settle(library: &Library) {
     library.recover_if_free();
     if let Err(e) = Store::new(library).settle(library) {

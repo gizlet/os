@@ -2076,9 +2076,12 @@ def edit_data(private, work, edit, interrupt=False):
 
 
 def wait_for_boot_apply(console):
-    """Waits until this boot's gizlet-inbox.service has finished: it writes info.json last."""
-    expect_lines(console, "timeout 300 sh -c 'until find /data/device/info.json -newer /run/gizlet-data.ready 2>/dev/null | grep -q .; "
-                          "do sleep 1; done' && echo boot-apply-done", b"boot-apply-done")
+    """Waits until this boot's gizlet-inbox.service has exited, and checks that it succeeded.
+    systemd's record of the service is this boot's alone; file times are not: the guest has no
+    RTC, so every boot starts its clock at systemd's built-in epoch, and the info.json an earlier
+    boot wrote can be newer than this boot's /run/gizlet-data.ready before this boot's apply ran."""
+    expect_lines(console, "timeout 300 sh -c 'until [ \"$(systemctl show -P ExecMainExitTimestampMonotonic gizlet-inbox.service)\" != 0 ]; "
+                          "do sleep 1; done' && systemctl show -P Result gizlet-inbox.service", b"success")
 
 
 def direct_install_scenarios(image, kernel_name, flash, flash_card, work):
