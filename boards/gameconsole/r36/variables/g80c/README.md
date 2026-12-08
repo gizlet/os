@@ -4,7 +4,7 @@ This profile targets R36S/K36 clone mainboards in the `G80C` / `G80CA` family (`
 
 ## Signal detection
 
-Like R36MAX2, `G80C` / `G80CA` boards use the `rg351v` U-Boot branch, but carry a single 1 GB LPDDR3 chip with no internal eMMC (`ff390000` disabled). U-Boot probes `mmc0` only when `hwrev` is `rg351v` or `v00` (leaving `r33s` / V30 untouched) and sets `gizlet_emmc=yes` or `no`:
+Like R36MAX2, `G80C` / `G80CA` boards use the `rg351v` U-Boot branch, but carry a single 1 GB LPDDR3 chip with no internal eMMC (`ff390000` disabled). U-Boot probes `mmc0` on every revision except `r33s` (leaving R36S V30 untouched) and sets `gizlet_emmc=yes` or `no`:
 
 - `hwrev=rg351v` + `gizlet_emmc=yes` selects `r36max-1024.dtb` (R36MAX2).
 - `hwrev=rg351v` + `gizlet_emmc=no` selects `g80c.dtb` (G80C / G80CA).

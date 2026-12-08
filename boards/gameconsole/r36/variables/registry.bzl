@@ -2,6 +2,7 @@
 
 load(":variables/g80c/variant.bzl", G80C = "VARIANT")
 load(":variables/r36-max2/variant.bzl", MAX2 = "VARIANT")
+load(":variables/r36s-v20/variant.bzl", V20 = "VARIANT")
 load(":variables/r36s-v30/variant.bzl", V30 = "VARIANT")
 
 def _registered(profiles):
@@ -26,7 +27,7 @@ def _registered(profiles):
             fail("R36 profiles need distinct " + field + " paths")
     return profiles
 
-VARIANTS = _registered([V30, MAX2, G80C])
+VARIANTS = _registered([V30, MAX2, G80C, V20])
 
 def variant_file(profile, filename):
     return "variables/%s/%s" % (profile.name, filename)

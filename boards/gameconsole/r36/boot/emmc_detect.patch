@@ -1,15 +1,15 @@
 Probe internal eMMC directly through U-Boot's driver model during do_hwrev() so
-boot.scr can distinguish eMMC-equipped boards (such as R36MAX2) from LPDDR3-only
-clones (such as G80C) that share the rg351v SARADC0 voltage range, while
-recording raw SARADC0 and SARADC2 readings for uboot.log diagnostics.
+boot.scr can distinguish eMMC-equipped boards (such as R36MAX2 and R36S-V20)
+from LPDDR3-only clones (such as G80C) while recording raw SARADC0 and SARADC2
+readings for uboot.log diagnostics.
 
 The eMMC controller (ff390000) shares GPIO1 with R36S buttons, and leaving mmc0
 bound in U-Boot would risk probing GPIO1 on r33s or interfering with bootdev
 selection on eMMC-equipped boards. do_hwrev() therefore locates the unbound mmc0
 device via uclass_find_device_by_seq(), immediately unbinds it without probing
-on non-rg351v/v00 revisions, and on rg351v/v00 probes only mmc0, runs mmc_init(),
-records gizlet_emmc=yes|no, then removes and unbinds mmc0 so the rest of U-Boot
-only sees TF1 (mmc1).
+on r33s, and on all other revisions probes only mmc0, runs mmc_init(), records
+gizlet_emmc=yes|no, then removes and unbinds mmc0 so the rest of U-Boot only
+sees TF1 (mmc1).
 
 --- a/arch/arm/dts/odroidgoa.dts
 +++ b/arch/arm/dts/odroidgoa.dts
@@ -59,7 +59,7 @@ only sees TF1 (mmc1).
 +		return;
 +	}
 +
-+	if (!hwrev || (strcmp(hwrev, "rg351v") && strcmp(hwrev, "v00"))) {
++	if (!hwrev || !strcmp(hwrev, "r33s")) {
 +		env_set("gizlet_emmc", "skipped");
 +		device_unbind(dev);
 +		return;

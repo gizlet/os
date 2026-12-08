@@ -248,7 +248,7 @@ function Get-BootDrive([int]$number) {
 
 # Files of the user's own on the boot partition that an update keeps: the ssh
 # public keys, and a setup file not yet imported.
-$GizletBootFiles = 'authorized_keys', 'setup.ini', 'force-r36s', 'force-r36max-1024', 'force-g80c'
+$GizletBootFiles = 'authorized_keys', 'setup.ini', 'force-r36s', 'force-r36max-1024', 'force-g80c', 'force-r36s-v20'
 
 # Updates Gizlet OS on disk $disk from the image $raw: writes everything before
 # the data partition, the boot code, U-Boot and the boot and system

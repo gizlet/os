@@ -1,6 +1,6 @@
 # R36 family
 
-The R36 image supports R36S V30, R36MAX2, and the G80C / G80CA (Clone Type 2) family. They share a kernel and select their device tree at boot. [R36S V30 tree](variables/r36s-v30/gizlet-r36s-v30.dts) · [R36MAX2 tree](variables/r36-max2/gizlet-r36max-1024.dts) · [G80C tree](variables/g80c/gizlet-g80c.dts)
+The R36 image supports R36S V30, R36MAX2, G80C / G80CA (Clone Type 2), and R36S V20 (Clone Type 1). They share a kernel and select their device tree at boot. [R36S V30 tree](variables/r36s-v30/gizlet-r36s-v30.dts) · [R36MAX2 tree](variables/r36-max2/gizlet-r36max-1024.dts) · [G80C tree](variables/g80c/gizlet-g80c.dts) · [R36S V20 tree](variables/r36s-v20/gizlet-r36s-v20.dts)
 
 Each model owns its boot revision, device tree, panel profiles, disk rules and hardware checks under `variables/`. The family build packages the registered profiles into one TF1 image. [New model template](variables/template/README.md) · [Profile registry](variables/registry.bzl)
 
@@ -30,9 +30,9 @@ On Linux use the whole device reported by `lsblk`. On Windows, use the disk numb
 
 ## Display support
 
-U-Boot reads the board-revision ADC on SARADC channel 0 (`hwrev`, raw `gizlet_adc0`) and channel 2 (`gizlet_adc2`). On `rg351v` and unknown `v00` revisions it also probes internal eMMC (`ff390000`, `gizlet_emmc=yes|no`) to distinguish eMMC-equipped boards (R36MAX2) from LPDDR3-only clones (G80C / G80CA) without touching `r33s` button lines. The TF1 script checks any `force-<dtb>` override file first, then each model's `detect` values in registry order, and selects the first match with an available device tree. `uboot.log` records the ADC readings, `gizlet_emmc`, and the selected model and DTB. Legacy U-Boot loads a revision-specific filename before running the script, so the image carries copies of the fallback tree under the expected names. [Card facts](card.bzl)
+U-Boot reads the board-revision ADC on SARADC channel 0 (`hwrev`, raw `gizlet_adc0`) and channel 2 (`gizlet_adc2`). On every revision other than `r33s` it also probes internal eMMC (`ff390000`, `gizlet_emmc=yes|no`) and unbinds `mmc0` afterwards, distinguishing eMMC-equipped boards (R36MAX2, R36S V20) from LPDDR3-only clones (G80C / G80CA) without touching `r33s` button lines. The TF1 script checks any `force-<dtb>` override file first, then each model's `detect` values in registry order, and selects the first match with an available device tree. `uboot.log` records the ADC readings, `gizlet_emmc`, and the selected model and DTB. Legacy U-Boot loads a revision-specific filename before running the script, so the image carries copies of the fallback tree under the expected names. [Card facts](card.bzl)
 
-The model guides describe each board’s revision, wiring and panel. [R36S V30](variables/r36s-v30/README.md) · [R36MAX2](variables/r36-max2/README.md) · [G80C](variables/g80c/README.md)
+The model guides describe each board’s revision, wiring and panel. [R36S V30](variables/r36s-v30/README.md) · [R36MAX2](variables/r36-max2/README.md) · [G80C](variables/g80c/README.md) · [R36S V20](variables/r36s-v20/README.md)
 
 ## Video playback
 
@@ -49,7 +49,7 @@ The 464 MiB MBR image has disk signature `36335030`. Sector sizes are 512 bytes.
 | 64 | IDB, DDR initializer and miniloader | RK3326 BootROM |
 | 16384 | U-Boot `LOADER` copies | U-Boot loads from `mmc 1:1` |
 | 24576 | BL31 `BL3X` copies | Secure firmware |
-| 32768 | Partition 1, 64 MiB FAT16 | `boot.scr`, `Image`, `r36s.dtb`, `r36max-1024.dtb`, `g80c.dtb` and `features` |
+| 32768 | Partition 1, 64 MiB FAT16 | `boot.scr`, `Image`, `r36s.dtb`, `r36max-1024.dtb`, `g80c.dtb`, `r36s-v20.dtb` and `features` |
 | 163840 | Partition 2, 256 MiB allocation | `root=PARTUUID=36335030-02`, the read-only Debian base (SquashFS) |
 | 688128 | Partition 3, ext4, `GIZLETDATA`: 128 MiB in the image, extended to the end of the card, filesystem included, by the card writers, or on first boot | Writable installation and user storage, with Gizlet runtime 1 |
 
@@ -84,7 +84,7 @@ The inbox is root's and private: its files are mode 0600 and its folders 0700. W
 
 The R36S V30 and G80C storage rules match their device trees and second card slot on `ff380000.mmc`. The largest FAT, exFAT or ext2/3/4 filesystem mounts at `/media/tf2`. [R36S V30 disk rule](variables/r36s-v30/90-r36s-v30-disks.rules) · [G80C disk rule](variables/g80c/90-r36-g80c-disks.rules)
 
-The R36MAX2 storage rules match its device tree and handle both the second card slot on `ff380000.mmc` and internal eMMC on `ff390000.mmc`. The second card mounts at `/media/tf2`. Supported eMMC partitions mount read-only at `/media/emmc/p<number>`, with journal replay disabled for ext3/4. On the tested factory layout, `p3` holds EmuELEC and `p4` holds its data. Both models use the same mount helper to exclude the running system disk. [R36MAX2 disk rules](variables/r36-max2/90-r36-max2-disks.rules)
+The R36MAX2 and R36S V20 storage rules match their device trees and handle both the second card slot on `ff380000.mmc` and internal eMMC on `ff390000.mmc`. The second card mounts at `/media/tf2`. Supported eMMC partitions mount read-only at `/media/emmc/p<number>`, with journal replay disabled for ext3/4. On the tested R36MAX2 factory layout, `p3` holds EmuELEC and `p4` holds its data. All models use the same mount helper to exclude the running system disk. [R36MAX2 disk rules](variables/r36-max2/90-r36-max2-disks.rules) · [R36S V20 disk rules](variables/r36s-v20/90-r36-v20-disks.rules)
 
 To map these disks to other directories, create `/data/device/settings/r36-disks.conf` with the desired entries and reboot. The helper also accepts the earlier `r36s-disks.conf` when the new file is absent. Each path is a direct child of `/media`. Use distinct names made of letters, digits, hyphens and underscores.
 

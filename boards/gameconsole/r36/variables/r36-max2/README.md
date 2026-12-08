@@ -12,4 +12,4 @@ The factory kernel's `ff_play` drives GPIO0_B7 high to run the motor and low to 
 
 The R36MAX2 uses UART5 TX and RX for its serial console. GPIO3_A3 powers the panel, so the UART leaves CTS unclaimed. The factory battery profile specifies 2867 mAh, which matches the full-charge capacity reported by the tested unit's RK817 gauge.
 
-Other boards share the `rg351v` ADC range (such as `G80C` / `G80CA`, which have no internal eMMC and boot `g80c.dtb` when `gizlet_emmc=no`). Place an empty `force-r36s`, `force-r36max-1024`, or `force-g80c` file on `GIZLETBOOT` to override automatic detection.
+Other boards share the `rg351v` ADC range (such as `G80C` / `G80CA`, which have no internal eMMC and boot `g80c.dtb` when `gizlet_emmc=no`). Place an empty `force-r36s`, `force-r36max-1024`, `force-g80c`, or `force-r36s-v20` file on `GIZLETBOOT` to override automatic detection.

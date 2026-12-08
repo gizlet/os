@@ -173,7 +173,7 @@ override=$1; missing=$2
     fallback = profiles[0]
     fallback_override = "force-" + fallback["dtb"].removesuffix(".dtb")
     assert "root=" + fallback["root"] == root_option
-    cases = [({"hwrev": rev}, "", "", fallback, "fallback") for rev in ("unknown", "", "rg351v")]
+    cases = [({"hwrev": rev}, "", "", fallback, "fallback") for rev in ("unknown", "", "rg351v", "v00")]
     for profile in profiles:
         cases.extend([(profile["detect"], "", "", profile, profile["name"]),
                       (profile["detect"], fallback_override, "", fallback, "override"),
