@@ -157,15 +157,34 @@ def main():
     runtime = work / "runtime-1.sqfs"
     run("debugfs", "-R", f"dump /device/runtime/1.sqfs {runtime}", data)
     listing = output("unsquashfs", "-l", runtime)
-    for path in ("lib/ld-linux-aarch64.so.1", "lib/libEGL.so.1", "lib/libGLESv2.so.2", "lib/libgbm.so.1",
-                 "lib/libraylib.so.600", "lib/dri/rockchip_dri.so",
+    for path in ("lib/ld-linux-aarch64.so.1", "lib/libssl.so.3", "lib/libcrypto.so.3",
+                 "lib/libEGL.so.1", "lib/libGLESv2.so.2", "lib/libgbm.so.1",
+                 "lib/libvulkan.so.1", "lib/libvulkan_panfrost.so", "lib/libvulkan_lvp.so",
+                 "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/dri/rockchip_dri.so",
                  "lib/alsa-lib/libasound_module_pcm_bluealsa.so", "lib/alsa-lib/libasound_module_ctl_bluealsa.so",
-                 "share/glvnd/egl_vendor.d/50_mesa.json", "bin/gizlet-run", "bin/gizlet-gl-info",
+                 "share/glvnd/egl_vendor.d/50_mesa.json",
+                 "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/lvp_icd.json",
+                 "share/doc/raylib-6.2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
+                 "share/doc/libssl3t64/copyright",
+                 "bin/gizlet-run", "bin/gizlet-gl-info", "bin/gizlet-vk-info",
                  "share/fonts/GizletSans-Regular.ttf", "share/fonts/GizletSans-Bold.ttf",
                  "share/fonts/phosphor-icons.json", "share/fonts/NOTICE.txt",
                  "share/fonts/Atkinson-OFL.txt", "share/fonts/Noto-OFL.txt", "share/fonts/Phosphor-MIT.txt"):
         assert f"squashfs-root/{path}\n" in listing, f"runtime 1 lacks {path}"
     assert any("_dri.so" in line and "panfrost" in line for line in listing.splitlines()), "runtime 1 lacks Panfrost"
+    for icd, so in (("panfrost_icd.json", "libvulkan_panfrost.so"), ("lvp_icd.json", "libvulkan_lvp.so")):
+        manifest = json.loads(output("unsquashfs", "-cat", runtime, f"share/vulkan/icd.d/{icd}"))
+        assert manifest["ICD"]["library_path"] == f"../../../lib/{so}", f"{icd}: {manifest}"
+    raylib62_extract = work / "raylib62"
+    run("unsquashfs", "-no-progress", "-d", raylib62_extract, runtime, "lib/libraylib.so.620",
+        "share/doc/raylib-6.2/copyright", stdout=subprocess.DEVNULL)
+    raylib62_dyn = output("readelf", "-dW", raylib62_extract / "lib/libraylib.so.620")
+    assert "[libraylib.so.620]" in raylib62_dyn and "(SONAME)" in raylib62_dyn, raylib62_dyn
+    assert "libEGL.so.1" in raylib62_dyn, raylib62_dyn
+    raylib62_syms = output("readelf", "--dyn-syms", "-W", raylib62_extract / "lib/libraylib.so.620")
+    for sym in ("InitWindow", "CloseWindow", "rlGetVersion"):
+        assert f" {sym}\n" in raylib62_syms or f" {sym}@" in raylib62_syms, f"libraylib.so.620 lacks {sym}"
+    assert (raylib62_extract / "share/doc/raylib-6.2/copyright").stat().st_size > 0, "raylib 6.2 copyright empty"
 
     squashfs = work / "root.sqfs"
     extract(image, *parts["root"][1:], squashfs)

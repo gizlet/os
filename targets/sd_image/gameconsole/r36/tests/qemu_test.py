@@ -2312,6 +2312,20 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         for line in (b"platform: surfaceless", b"renderer: llvmpipe", b"version: OpenGL ES 3.", b"render: ok"):
             console.expect(line)
         console.expect(PROMPT)
+        # Runtime 1 exposes Vulkan via Lavapipe in QEMU (no GPU render node).
+        console.enter("/data/device/runtime/1/bin/gizlet-run /data/device/runtime/1/bin/gizlet-vk-info")
+        for line in (b"instance: VK_KHR_display=", b"device[0]: llvmpipe", b"type[0]: cpu", b"api[0]: 1.", b"vulkan: ok"):
+            console.expect(line)
+        console.expect(PROMPT)
+        # Both raylib 6.0 and raylib 6.2 resolve completely against Runtime 1's own libraries.
+        expect_lines(
+            console,
+            "/data/device/runtime/1/lib/ld-linux-aarch64.so.1 --library-path /data/device/runtime/1/lib "
+            "--list /data/device/runtime/1/lib/libraylib.so.620 > /tmp/rl62.ldd && "
+            "! grep -q 'not found' /tmp/rl62.ldd && grep -q '/data/device/runtime/1/lib/libEGL.so.1' /tmp/rl62.ldd && "
+            "echo raylib62-ldd-ok",
+            b"raylib62-ldd-ok",
+        )
         check_apps(console)
         check_store(console)
         check_services(console)
