@@ -153,11 +153,13 @@ done
 device=$store/device
 settings=$device/settings
 # These directories exist after the first boot, so mkdir need not start then.
-[ -d "$settings/ssh" ] && [ -d "$settings/iwd" ] && [ -d "$settings/bluetooth" ] ||
-    mkdir -p -m 0700 "$settings/ssh" "$settings/iwd" "$settings/bluetooth"
-[ -d /var/lib/iwd ] && [ -d /var/lib/bluetooth ] || mkdir -p /var/lib/iwd /var/lib/bluetooth
+[ -d "$settings/ssh" ] && [ -d "$settings/iwd" ] && [ -d "$settings/bluetooth" ] && [ -d "$settings/bluealsa" ] ||
+    mkdir -p -m 0700 "$settings/ssh" "$settings/iwd" "$settings/bluetooth" "$settings/bluealsa"
+[ -d /var/lib/iwd ] && [ -d /var/lib/bluetooth ] && [ -d /var/lib/bluealsa ] ||
+    mkdir -p /var/lib/iwd /var/lib/bluetooth /var/lib/bluealsa
 mount -o bind "$settings/iwd" /var/lib/iwd
 mount -o bind "$settings/bluetooth" /var/lib/bluetooth
+mount -o bind "$settings/bluealsa" /var/lib/bluealsa
 
 # The profile. An ID is 16 lowercase hexadecimal digits (launcher/src/profiles.rs).
 profiles=$store/profiles

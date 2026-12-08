@@ -10,7 +10,10 @@ use crate::printers::{self, PrintersUi};
 use crate::remote_ui::RemoteUi;
 use crate::settings::{Language, Power, Settings, Theme};
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
-use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork, AUTO_TIME_ZONE};
+use crate::system::{
+    valid_hostname, BtDevice, BtState, DeviceKind, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork,
+    AUTO_TIME_ZONE,
+};
 use crate::zones::{Zone, ZONES};
 use gizlet_launcher::inbox;
 use gizlet_launcher::network::{self, Kind as LinkKind};
@@ -132,6 +135,7 @@ pub fn grid_step_by(index: usize, count: usize, action: Action, columns: usize, 
 pub enum Category {
     Network,
     Wifi,
+    Bluetooth,
     Ssh,
     Display,
     Sound,
@@ -148,9 +152,10 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 15] = [
+    pub const ALL: [Category; 16] = [
         Category::Network,
         Category::Wifi,
+        Category::Bluetooth,
         Category::Ssh,
         Category::Display,
         Category::Sound,
@@ -170,6 +175,7 @@ impl Category {
         match self {
             Category::Network => T::CatNetwork,
             Category::Wifi => T::Wifi,
+            Category::Bluetooth => T::CatBluetooth,
             Category::Ssh => T::CatSsh,
             Category::Display => T::CatDisplay,
             Category::Sound => T::CatSound,
@@ -194,6 +200,9 @@ pub enum ItemId {
     WifiNetwork(String),
     WifiScan,
     WifiDisconnect,
+    BtDevice(String),
+    BtNearby(String),
+    BtScan,
     Ssh,
     SshPassword,
     /// Remote Connection's web page, on or off.
@@ -283,6 +292,8 @@ pub enum ItemValue {
     Radio(bool),
     Choice(String),
     Network { signal: u8, secured: bool, status: Option<String> },
+    /// A Bluetooth device row with its device-kind icon and connection status.
+    Bluetooth { kind: DeviceKind, status: String, highlight: bool, busy: bool },
     /// A level bar with its value written above it; not focusable.
     Bar { value: String, fraction: f32, warn: bool },
     /// A line with a spinner; not focusable.
@@ -350,6 +361,9 @@ pub enum DialogAction {
     Quit,
     WifiDisconnect,
     WifiForget(String),
+    BtConnect(String),
+    BtDisconnect(String),
+    BtForget(String),
     InstallUpdate,
     SiteRegion(Option<String>),
     SiteMirror(Option<String>),
@@ -387,6 +401,14 @@ pub struct WifiUi {
     pub connecting: Option<String>,
     /// Turning Wi-Fi on or off, until the device reports it.
     pub switching: Option<bool>,
+}
+
+#[derive(Default)]
+pub struct BtUi {
+    pub scanning: bool,
+    pub nearby: Option<Vec<BtDevice>>,
+    /// Address of a device being paired, connected, disconnected or forgotten.
+    pub busy: Option<String>,
 }
 
 #[derive(Default)]
@@ -840,6 +862,7 @@ pub struct App {
     pub profiles: ProfilesUi,
     pub inbox: InboxUi,
     pub wifi: WifiUi,
+    pub bt: BtUi,
     pub ssh_switching: Option<bool>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
@@ -858,6 +881,9 @@ pub struct App {
     pub revision: u64,
     /// Sounds to play, taken once a frame by [`App::take_sounds`].
     sounds: Vec<Sfx>,
+    /// Set when the active Bluetooth audio output changes, so the main loop
+    /// reopens the UI sound player against the new ALSA default device.
+    audio_reset: bool,
     /// The brightness and volume requests sent, to recognize a snapshot taken
     /// before the latest one reached the device.
     brightness_sent: u64,
@@ -1010,6 +1036,7 @@ impl App {
             focus: SettingsFocus::default(),
             snapshot: None,
             wifi: WifiUi::default(),
+            bt: BtUi::default(),
             ssh_switching: None,
             zone_switching: None,
             dialog: None,
@@ -1022,6 +1049,7 @@ impl App {
             can_quit: true,
             revision: 0,
             sounds: Vec::new(),
+            audio_reset: false,
             brightness_sent: 0,
             volume_sent: 0,
             parental: Parental::load(&Parental::path_in(&prefix)),
@@ -1137,6 +1165,8 @@ impl App {
             || self.wifi.scanning
             || self.wifi.connecting.is_some()
             || self.wifi.switching.is_some()
+            || self.bt.scanning
+            || self.bt.busy.is_some()
             || self.ssh_switching.is_some()
             || self.remote.switching.is_some()
             || self.zone_switching.is_some()
@@ -1153,6 +1183,12 @@ impl App {
     /// The sounds to play now.
     pub fn take_sounds(&mut self) -> Vec<Sfx> {
         std::mem::take(&mut self.sounds)
+    }
+
+    /// True once when the active Bluetooth audio speaker changes, so the main
+    /// loop closes the sound player and lets the next tone open the new output.
+    pub fn take_audio_reset(&mut self) -> bool {
+        std::mem::take(&mut self.audio_reset)
     }
 
     /// How loud sounds play: the simulated volume, as nothing else applies
@@ -2136,6 +2172,21 @@ impl App {
                         self.wifi.scanning = false;
                     }
                 }
+                if let Ok(b) = &s.bluetooth {
+                    if b.adapter.is_none() {
+                        self.bt.nearby = None;
+                        self.bt.scanning = false;
+                        self.bt.busy = None;
+                    }
+                    let old_pcm = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|old| old.bluetooth.as_ref().ok())
+                        .and_then(|old| old.active_pcm.as_deref());
+                    if old_pcm != b.active_pcm.as_deref() {
+                        self.audio_reset = true;
+                    }
+                }
                 if let Ok(ssh) = &s.ssh {
                     if self.ssh_switching == Some(ssh.on) {
                         self.ssh_switching = None;
@@ -2176,8 +2227,33 @@ impl App {
                     Err(e) => self.toast(T::WifiConnectFailed.fmt(l, &[&ssid, &e])),
                 }
             }
+            Event::BtNearby(result) => {
+                self.bt.scanning = false;
+                match result {
+                    Ok(devs) => self.bt.nearby = Some(devs),
+                    Err(e) => {
+                        self.bt.nearby.get_or_insert_with(Vec::new);
+                        self.toast(T::Failed.fmt(l, &[&e]));
+                    }
+                }
+            }
+            Event::BtAction { address, result } => {
+                if self.bt.busy.as_deref() == Some(address.as_str()) {
+                    self.bt.busy = None;
+                }
+                match result {
+                    Ok(()) => {
+                        if let Some(nearby) = &mut self.bt.nearby {
+                            nearby.retain(|d| !d.address.eq_ignore_ascii_case(&address));
+                        }
+                    }
+                    Err(e) => self.toast(T::Failed.fmt(l, &[&e])),
+                }
+            }
             Event::Failed(e) => {
                 self.wifi.switching = None;
+                self.bt.busy = None;
+                self.bt.scanning = false;
                 self.ssh_switching = None;
                 self.zone_switching = None;
                 self.toast(T::Failed.fmt(l, &[&e]));
@@ -2201,6 +2277,17 @@ impl App {
         if self.wifi_ready() && !self.wifi.scanning {
             self.wifi.scanning = true;
             self.system.send(Request::WifiScan);
+        }
+    }
+
+    pub fn bt_adapter_present(&self) -> bool {
+        matches!(self.snapshot.as_ref().map(|s| &s.bluetooth), Some(Ok(b)) if b.adapter.is_some())
+    }
+
+    fn bt_scan(&mut self) {
+        if self.bt_adapter_present() && !self.bt.scanning && self.bt.busy.is_none() {
+            self.bt.scanning = true;
+            self.system.send(Request::BtScan);
         }
     }
 
@@ -3127,6 +3214,9 @@ impl App {
                     self.wifi.networks = None;
                     self.scan();
                 }
+                Action::Y if self.focused_category() == Category::Bluetooth => {
+                    self.bt_scan();
+                }
                 Action::X => {
                     if let Some(ItemId::WifiNetwork(ssid)) = item.as_ref().map(|i| &i.id) {
                         let saved = self.wifi.networks.iter().flatten().any(|n| &n.ssid == ssid && n.known);
@@ -3396,6 +3486,14 @@ impl App {
             }
             ItemId::WifiDisconnect => self.system.send(Request::WifiDisconnect),
             ItemId::WifiNetwork(ssid) => self.choose_network(ssid),
+            ItemId::BtScan => self.bt_scan(),
+            ItemId::BtDevice(addr) => self.bt_menu(addr),
+            ItemId::BtNearby(addr) => {
+                if self.bt.busy.is_none() {
+                    self.bt.busy = Some(addr.clone());
+                    self.system.send(Request::BtPair(addr.clone()));
+                }
+            }
             ItemId::Theme => self.toggle_theme(),
             ItemId::SleepAfter => self.cycle_sleep_after(false, 1),
             ItemId::SleepAfterCharging => self.cycle_sleep_after(true, 1),
@@ -3469,6 +3567,32 @@ impl App {
         self.system.send(Request::WifiConnect { ssid: ssid.into(), passphrase });
     }
 
+    fn bt_menu(&mut self, address: &str) {
+        if self.bt.busy.is_some() {
+            return;
+        }
+        let Some(Ok(bt)) = self.snapshot.as_ref().map(|s| &s.bluetooth) else { return };
+        let Some(dev) = bt.devices.iter().find(|d| d.address == address) else { return };
+        let can_connect_audio = bt.adapter.as_ref().is_some_and(|a| a.br_edr) && bt.audio_ready;
+        let title = if dev.connected && dev.audio_output {
+            match self.snapshot.as_ref().and_then(|s| s.volume.as_ref().ok()) {
+                Some(v) => format!("{} · {} ({:.0}%)", dev.name, self.t(T::AudioOutput), v * 100.0),
+                None => format!("{} · {}", dev.name, self.t(T::AudioOutput)),
+            }
+        } else {
+            dev.name.clone()
+        };
+        let mut buttons = Vec::new();
+        if dev.connected {
+            buttons.push((self.t(T::WifiDisconnect).into(), DialogAction::BtDisconnect(dev.address.clone())));
+        } else if dev.kind != DeviceKind::Speaker || can_connect_audio {
+            buttons.push((self.t(T::BtConnect).into(), DialogAction::BtConnect(dev.address.clone())));
+        }
+        buttons.push((self.t(T::BtForget).into(), DialogAction::BtForget(dev.address.clone())));
+        buttons.push((self.t(T::Close).into(), DialogAction::Close));
+        self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+    }
+
     fn dialog_input(&mut self, input: &Input) -> bool {
         let Some(d) = self.dialog.as_mut() else { return true };
         let n = d.buttons.len().max(1);
@@ -3502,6 +3626,18 @@ impl App {
                         DialogAction::WifiForget(ssid) => {
                             self.system.send(Request::WifiForget(ssid));
                             self.wifi.networks = None;
+                        }
+                        DialogAction::BtConnect(addr) => {
+                            self.bt.busy = Some(addr.clone());
+                            self.system.send(Request::BtConnect(addr));
+                        }
+                        DialogAction::BtDisconnect(addr) => {
+                            self.bt.busy = Some(addr.clone());
+                            self.system.send(Request::BtDisconnect(addr));
+                        }
+                        DialogAction::BtForget(addr) => {
+                            self.bt.busy = Some(addr.clone());
+                            self.system.send(Request::BtForget(addr));
                         }
                         DialogAction::InstallUpdate if !self.waiting_for_site() => {
                             if let Some(updates) = &mut self.updates { updates.install(); }
@@ -3987,6 +4123,12 @@ impl App {
                     Ok(w) => self.wifi_items(w, &mut items),
                 }
             }
+            Category::Bluetooth => {
+                match &snap.bluetooth {
+                    Err(m) => items.push(self.missing(m, T::BtNoAdapter, Some(T::BtNoAdapterBody))),
+                    Ok(bt) => self.bluetooth_items(bt, &mut items),
+                }
+            }
             Category::Ssh => {
                 self.remote_items(snap, &mut items);
                 items.push(Item::section(t(T::SshSection)));
@@ -4030,6 +4172,11 @@ impl App {
                 items.push(Item::new(ItemId::Theme, t(T::ThemeLabel), ItemValue::Choice(theme)));
             }
             Category::Sound => {
+                if let Ok(bt) = &snap.bluetooth {
+                    if let Some(speaker) = bt.audio_speaker() {
+                        items.push(Item::info(t(T::AudioOutput), speaker.name.clone()));
+                    }
+                }
                 match &snap.volume {
                     Ok(v) => items.push(Item::new(ItemId::Volume, t(T::Volume), ItemValue::Slider(*v))),
                     Err(m) => items.push(self.missing(m, T::NoAudio, Some(T::NoAudioBody))),
@@ -4541,6 +4688,87 @@ impl App {
         } else if !self.wifi.scanning {
             items.push(Item::new(ItemId::WifiScan, t(T::WifiScan), ItemValue::Button));
         }
+    }
+
+    fn bluetooth_items(&self, bt: &BtState, items: &mut Vec<Item>) {
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+        let Some(adapter) = &bt.adapter else {
+            items.push(Item::notice(t(T::BtNoAdapter), t(T::BtNoAdapterBody)));
+            return;
+        };
+
+        if !adapter.br_edr && adapter.onboard_max2 {
+            items.push(Item::notice(t(T::BtMax2LeOnly), t(T::BtMax2LeOnlyBody)));
+        } else if !adapter.br_edr {
+            items.push(Item::notice(t(T::BtLeOnly), t(T::BtLeOnlyBody)));
+        } else if !bt.audio_ready {
+            items.push(Item::notice(t(T::BtNeedsReflash), t(T::BtNeedsReflashBody)));
+        }
+
+        if !bt.devices.is_empty() {
+            items.push(Item::section(t(T::BtMyDevices)));
+            for dev in &bt.devices {
+                let busy = self.bt.busy.as_deref() == Some(dev.address.as_str());
+                let (status, highlight) = if busy {
+                    (t(T::WifiConnecting), false)
+                } else if dev.connected && dev.audio_output {
+                    (t(T::BtConnectedAudio), true)
+                } else if dev.connected {
+                    (t(T::WifiConnected), true)
+                } else if dev.kind == DeviceKind::Speaker && !bt.audio_ready {
+                    (t(T::BtPairedReflash), false)
+                } else {
+                    (t(T::WifiNotConnected), false)
+                };
+                items.push(Item::new(
+                    ItemId::BtDevice(dev.address.clone()),
+                    dev.name.clone(),
+                    ItemValue::Bluetooth { kind: dev.kind, status, highlight, busy },
+                ));
+            }
+        }
+
+        items.push(Item::section(t(T::BtNearby)));
+        if self.bt.scanning {
+            items.push(Item::new(ItemId::None, t(T::BtScanning), ItemValue::Busy));
+        } else {
+            if let Some(nearby) = &self.bt.nearby {
+                let visible: Vec<&BtDevice> = nearby
+                    .iter()
+                    .filter(|n| !bt.devices.iter().any(|p| p.address.eq_ignore_ascii_case(&n.address)))
+                    .collect();
+                if visible.is_empty() {
+                    items.push(Item::notice(t(T::BtNoneNearby), ""));
+                }
+                for dev in visible {
+                    let busy = self.bt.busy.as_deref() == Some(dev.address.as_str());
+                    let kind_label = match dev.kind {
+                        DeviceKind::Speaker => t(T::BtKindSpeaker),
+                        DeviceKind::Gamepad => t(T::BtKindGamepad),
+                        DeviceKind::Keyboard => t(T::BtKindKeyboard),
+                        DeviceKind::Unknown => t(T::BtKindUnknown),
+                    };
+                    let status = if busy { t(T::WifiConnecting) } else { kind_label };
+                    items.push(Item::new(
+                        ItemId::BtNearby(dev.address.clone()),
+                        dev.name.clone(),
+                        ItemValue::Bluetooth { kind: dev.kind, status, highlight: false, busy },
+                    ));
+                }
+            }
+            let scan_label = if self.bt.nearby.is_some() { t(T::BtScanAgain) } else { t(T::BtScan) };
+            items.push(Item::new(ItemId::BtScan, scan_label, ItemValue::Button));
+        }
+
+        items.push(Item::section(t(T::BtAdapter)));
+        let adapter_label = if adapter.onboard_max2 {
+            format!("{} · {}", adapter.name, t(T::BtOnboard))
+        } else {
+            adapter.name.clone()
+        };
+        let mode = if adapter.br_edr { t(T::BtDualMode) } else { t(T::BtLeMode) };
+        items.push(Item::info(adapter_label, mode));
     }
 }
 
@@ -5956,6 +6184,97 @@ mod tests {
         choose_detail(&mut app, ItemId::ParentalUnlock);
         assert!(app.keyboard.is_none(), "the next try waits");
         assert!(parental::pin_wait_left(&prefix) > 0);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn bluetooth_settings_cover_adapter_modes_and_speaker_routing() {
+        use crate::system::AdapterInfo;
+
+        let prefix = test_prefix("bluetooth-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, requests) = System::for_test();
+        app.system = system;
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.volume = Ok(0.6);
+
+        // 1. No adapter
+        snap.bluetooth = Ok(BtState { adapter: None, audio_ready: true, active_pcm: None, devices: vec![] });
+        app.snapshot = Some(snap.clone());
+        let items = app.settings_items(Category::Bluetooth);
+        assert!(items.contains(&Item::notice(app.t(T::BtNoAdapter), app.t(T::BtNoAdapterBody))));
+
+        // 2. R36MAX2 onboard LE-only
+        snap.bluetooth = Ok(BtState {
+            adapter: Some(AdapterInfo { name: "AIC8800DC".into(), br_edr: false, onboard_max2: true, usb_id: Some(("a69c".into(), "88dc".into())) }),
+            audio_ready: true,
+            active_pcm: None,
+            devices: vec![],
+        });
+        app.snapshot = Some(snap.clone());
+        let items = app.settings_items(Category::Bluetooth);
+        assert!(items.contains(&Item::notice(app.t(T::BtMax2LeOnly), app.t(T::BtMax2LeOnlyBody))));
+        assert!(items.contains(&Item::info(format!("AIC8800DC · {}", app.t(T::BtOnboard)), app.t(T::BtLeMode))));
+
+        // 3. Old card (audio_ready = false) with paired speaker
+        let speaker = BtDevice {
+            address: "11:22:33:44:55:66".into(),
+            name: "Soundcore 2".into(),
+            kind: DeviceKind::Speaker,
+            paired: true,
+            connected: false,
+            trusted: true,
+            audio_output: false,
+        };
+        snap.bluetooth = Ok(BtState {
+            adapter: Some(AdapterInfo { name: "RTL8761B".into(), br_edr: true, onboard_max2: false, usb_id: None }),
+            audio_ready: false,
+            active_pcm: None,
+            devices: vec![speaker.clone()],
+        });
+        app.snapshot = Some(snap.clone());
+        let items = app.settings_items(Category::Bluetooth);
+        assert!(items.contains(&Item::notice(app.t(T::BtNeedsReflash), app.t(T::BtNeedsReflashBody))));
+        assert!(items.contains(&Item::new(
+            ItemId::BtDevice(speaker.address.clone()),
+            "Soundcore 2",
+            ItemValue::Bluetooth { kind: DeviceKind::Speaker, status: app.t(T::BtPairedReflash).into(), highlight: false, busy: false },
+        )));
+        app.bt_menu(&speaker.address);
+        let actions: Vec<DialogAction> = app.dialog.take().unwrap().buttons.into_iter().map(|b| b.1).collect();
+        assert_eq!(actions, [DialogAction::BtForget(speaker.address.clone()), DialogAction::Close]);
+
+        // 4. Dual-mode with connected speaker -> audio_reset on snapshot transition, Sound shows output, Y scans
+        let mut active_speaker = speaker;
+        active_speaker.connected = true;
+        active_speaker.audio_output = true;
+        snap.bluetooth = Ok(BtState {
+            adapter: Some(AdapterInfo { name: "RTL8761B".into(), br_edr: true, onboard_max2: false, usb_id: None }),
+            audio_ready: true,
+            active_pcm: Some("/org/bluealsa/hci0/dev_11_22_33_44_55_66/a2dpsrc/sink".into()),
+            devices: vec![active_speaker.clone()],
+        });
+        app.on_event(Event::Snapshot(Box::new(snap)));
+        assert!(app.take_audio_reset(), "switching to a Bluetooth speaker triggers sound player reset");
+        assert!(!app.take_audio_reset());
+
+        let sound_items = app.settings_items(Category::Sound);
+        assert!(sound_items.contains(&Item::info(app.t(T::AudioOutput), "Soundcore 2")));
+
+        app.bt_menu(&active_speaker.address);
+        let actions: Vec<DialogAction> = app.dialog.take().unwrap().buttons.into_iter().map(|b| b.1).collect();
+        assert_eq!(actions, [
+            DialogAction::BtDisconnect(active_speaker.address.clone()),
+            DialogAction::BtForget(active_speaker.address.clone()),
+            DialogAction::Close,
+        ]);
+
+        app.push(Page::Settings);
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Bluetooth).unwrap();
+        app.focus.in_content = true;
+        app.settings_input(&press(Action::Y));
+        assert!(app.bt.scanning);
+        assert_eq!(requests.try_recv().ok(), Some(Request::BtScan));
         let _ = std::fs::remove_dir_all(prefix);
     }
 }

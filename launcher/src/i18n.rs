@@ -363,6 +363,36 @@ strings! {
     WifiNoHardware => "未检测到无线网卡", "No Wi-Fi adapter detected";
     WifiNoHardwareBody => "插入受支持的 USB 无线网卡后会自动识别。", "Plug in a supported USB Wi-Fi adapter and it will be detected.";
 
+    CatBluetooth => "蓝牙", "Bluetooth";
+    BtNoAdapter => "没有插蓝牙适配器", "No Bluetooth adapter detected";
+    BtNoAdapterBody => "把 USB 蓝牙适配器插到 OTG 口。连音箱要用支持经典蓝牙的适配器，比如 Realtek 双模适配器或 ESP32-S31。", "Plug a USB Bluetooth adapter into the OTG port. Speakers need a dual-mode adapter such as a Realtek dongle or ESP32-S31.";
+    BtLeOnly => "这个适配器只支持低功耗蓝牙", "This adapter supports Bluetooth LE only";
+    BtLeOnlyBody => "能连手柄和键盘，连不了音箱。", "Works with gamepads and keyboards, not speakers.";
+    BtMax2LeOnly => "板载蓝牙只支持低功耗", "Onboard Bluetooth is LE-only";
+    BtMax2LeOnlyBody => "能连手柄和键盘，连不了音箱。连音箱要先关掉 Wi-Fi，再在 OTG 口插双模适配器。", "Works with gamepads and keyboards, not speakers. To use a speaker, turn off Wi-Fi and plug a dual-mode adapter into OTG.";
+    BtNeedsReflash => "这张卡的系统还不支持蓝牙音箱", "This card's system doesn't support Bluetooth speakers yet";
+    BtNeedsReflashBody => "用 Gizlet 桌面应用写卡更新（保留数据）后就能用。手柄和键盘现在就能连。", "Reflash with the Gizlet desktop app (keeping data) to enable speakers. Gamepads and keyboards already work.";
+    BtMyDevices => "我的设备", "My Devices";
+    BtNearby => "附近设备", "Nearby Devices";
+    BtAdapter => "适配器", "Adapter";
+    BtOnboard => "板载", "Onboard";
+    BtDualMode => "经典蓝牙 + 低功耗", "Classic + LE";
+    BtLeMode => "仅低功耗", "LE only";
+    BtScan => "搜索附近设备", "Search Nearby Devices";
+    BtScanAgain => "重新搜索", "Search Again";
+    BtScanning => "正在搜索附近设备…", "Searching for nearby devices…";
+    BtNoneNearby => "附近没有找到新设备", "No new devices found nearby";
+    BtConnectedAudio => "已连接 · 声音输出", "Connected · Audio output";
+    BtPairedReflash => "已配对 · 需要写卡更新", "Paired · Reflash needed";
+    BtConnect => "连接", "Connect";
+    BtPair => "配对", "Pair";
+    BtForget => "忘记这个设备", "Forget Device";
+    BtKindSpeaker => "音箱", "Speaker";
+    BtKindGamepad => "手柄", "Gamepad";
+    BtKindKeyboard => "键盘", "Keyboard";
+    BtKindUnknown => "未知设备", "Unknown device";
+    AudioOutput => "声音输出", "Audio Output";
+
     Ssh => "SSH 远程登录", "SSH Remote Login";
     SshRunning => "正在运行", "Running";
     SshStopped => "未运行", "Not running";

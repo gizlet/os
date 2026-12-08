@@ -71,6 +71,13 @@
    "version": "1.2.14-1+deb13u1"
   },
   {
+   "name": "libasound2-plugin-bluez",
+   "path": "pool/main/b/bluez-alsa/libasound2-plugin-bluez_4.3.1-3_arm64.deb",
+   "sha256": "99a3018d52b1f7491dd74b7b2737788dfe6698ece268ad0d078de486b80f5618",
+   "size": 52704,
+   "version": "4.3.1-3"
+  },
+  {
    "name": "libasound2t64",
    "path": "pool/main/a/alsa-lib/libasound2t64_1.2.14-1+deb13u1_arm64.deb",
    "sha256": "9c808d819ccddc37c793dd3186c2ecd858b2feb2474cebb883f70386e7890d39",
@@ -139,6 +146,13 @@
    "sha256": "1acba7e14a17a3f4b8008454e1a75840a5cdff4259d3c1d369092d82089ea0d8",
    "size": 24932,
    "version": "1.47.2-3+b12"
+  },
+  {
+   "name": "libdbus-1-3",
+   "path": "pool/main/d/dbus/libdbus-1-3_1.16.2-2_arm64.deb",
+   "sha256": "ca6bb5f2047ad58d274cb7d14216035a07d8e5aae6f6a0122c4f6293c9c39515",
+   "size": 169068,
+   "version": "1.16.2-2"
   },
   {
    "name": "libdrm-amdgpu1",
@@ -498,6 +512,13 @@
    "sha256": "6669b0c52a2e7c6af9adfdabce3ff6e286065cdfbc7b85280862b5f799daebee",
    "size": 637536,
    "version": "14.2.0-19"
+  },
+  {
+   "name": "libsystemd0",
+   "path": "pool/main/s/systemd/libsystemd0_257.13-1~deb13u1_arm64.deb",
+   "sha256": "d2f63c408549c29eaefb6f4c948393edce99f45ee8e43c991391bef63fb7d54b",
+   "size": 422500,
+   "version": "257.13-1~deb13u1"
   },
   {
    "name": "libtasn1-6",

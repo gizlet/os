@@ -9,5 +9,7 @@ VARIANT = struct(
     panels = ["r36s-v30-panel.dtsi"],
     bases = ["rk3326-device-group-r36.dtsi", "rk3326-gameconsole-r36s.dts", "rk3326-gameconsole-r3xs.dtsi"],
     patches = [],
+    builtin_sources = {"wifi-power.c": "drivers/usb/misc/r36s-v30-wifi-power.c"},
+    files = {"iwd-route.conf": "usr/lib/systemd/system/iwd.service.d/r36v30-route.conf"},
     disk_rules = ["90-r36s-v30-disks.rules"],
 )

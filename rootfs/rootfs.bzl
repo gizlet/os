@@ -19,6 +19,7 @@ ROOTFS_FILES = {
     # the system update channel, so Settings can offer it.
     "//rootfs:usr/lib/gizlet/features/system-channel": "usr/lib/gizlet/features/system-channel",
     "//rootfs:usr/lib/sysctl.d/gizlet.conf": "usr/lib/sysctl.d/gizlet.conf",
+    "//rootfs:usr/lib/systemd/system/bluealsa.service.d/gizlet.conf": "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/iwd.service.d/gizlet.conf": "usr/lib/systemd/system/iwd.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/ssh.service.d/gizlet.conf": "usr/lib/systemd/system/ssh.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/journald.conf.d/gizlet.conf": "usr/lib/systemd/journald.conf.d/gizlet.conf",
@@ -70,8 +71,9 @@ ROOTFS_EXECUTABLES = {
 }
 
 ROOTFS_ENABLE = [
-    # bluetoothd, wanted by bluetooth.target, which udev pulls in when a
-    # controller appears: it starts once one is plugged in, not at boot.
+    # bluetoothd and bluealsa, wanted by bluetooth.target, which udev pulls in
+    # when a controller appears: they start once one is plugged in, not at boot.
+    "bluealsa.service",
     "bluetooth.service",
     "gizlet-boot-log.service",
     "gizlet-data.service",
@@ -92,6 +94,7 @@ ROOTFS_ENABLE = [
 # `gizlet-switch apply-timezone` links the zone chosen in the launcher at boot
 # (gizlet-data.service). Until then, or without a data partition, it is UTC.
 ROOTFS_SYMLINKS = {
+    "etc/asound.conf": "/run/gizlet-asound.conf",
     "etc/localtime": "/run/gizlet-localtime",
     "usr/bin/gizlet": "/usr/lib/gizlet/launcher-release",
 }
@@ -100,6 +103,7 @@ ROOTFS_SYMLINKS = {
 # default. Debian enables sshd. systemd-resolved, which would otherwise start
 # beside gizlet-data.service and read the card with it, starts with iwd.
 ROOTFS_DISABLE = [
+    "bluealsa-aplay.service",
     "ssh.service",
     "systemd-resolved.service",
 ]

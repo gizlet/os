@@ -13,6 +13,7 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 | Path | Contents |
 | --- | --- |
 | `lib/` | glibc with its loader `ld-linux-aarch64.so.1`, libglvnd's `libEGL.so.1` and `libGLESv2.so.2`, Mesa's `libEGL_mesa.so.0`, `libgbm.so.1` and `libgallium`, libdrm, LLVM, raylib, and PDFium's `libpdfium.so`, which draws PDF pages for printers that read only raster |
+| `lib/alsa-lib/` | ALSA BlueALSA PCM and CTL plugins (`libasound2-plugin-bluez`) loaded automatically by Runtime 1's `libasound` when `/run/gizlet-asound.conf` routes sound to a Bluetooth speaker |
 | `lib/dri/`, `lib/gbm/` | Mesa's drivers and its GBM backend |
 | `share/glvnd/egl_vendor.d/` | The EGL vendor file naming Mesa |
 | `share/doc/PACKAGE/copyright` | Each package's copyright and license |

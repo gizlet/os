@@ -145,9 +145,17 @@ linux_kernel() {
     done
     IFS=$old_ifs
     make -s -j"$jobs" Image "$@"
-    packager=$(entries module_packager)
-    if [ -n "$packager" ]; then
-        /bin/sh "$in/$packager" "$in/$(param module_archive)" "$PWD/modules.tar" "$jobs"
+    if [ -n "$(entries build_modules)" ]; then
+        modroot="$work/modules-stage"
+        mkdir -p "$modroot/usr"
+        release=$(make -s kernelrelease)
+        make -s -j"$jobs" modules
+        make -s INSTALL_MOD_PATH="$modroot/usr" INSTALL_MOD_STRIP=--strip-debug DEPMOD=true modules_install
+        rm -f "$modroot/usr/lib/modules/$release/build" "$modroot/usr/lib/modules/$release/source"
+        entries extra_module | while IFS=$tab read -r packager archive; do
+            /bin/sh "$in/$packager" "$in/$archive" "$modroot" "$release" "$jobs"
+        done
+        tar --owner=0 --group=0 --sort=name --mtime="@$SOURCE_DATE_EPOCH" -cf "$PWD/modules.tar" -C "$modroot" usr
         results=$results${nl}modules.tar
     fi
 }

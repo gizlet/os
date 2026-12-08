@@ -5,6 +5,11 @@
 / {
 	model = "Game Console R36S V30";
 	compatible = "gameconsole,r36s-v30", "gameconsole,r35s", "gameconsole,r36s", "rockchip,rk3326";
+
+	r36-wifi-power {
+		compatible = "gameconsole,r36s-v30-wifi-power";
+		wifi-supply = <&r36s_vcc_wifi>;
+	};
 };
 
 /*
@@ -73,17 +78,17 @@
 };
 
 /*
- * The stock V30 tree names LDO9 vcc_wifi and keeps it on at 3.3 V; ROCKNIX
- * leaves it unused. The WiFi does not enumerate without it.
+ * The stock V30 tree names LDO9 vcc_wifi at 3.3 V; ROCKNIX leaves it unused.
+ * Because the onboard RTL8188EU shares usb20_otg with the external OTG port,
+ * r36s-v30-wifi-power enables LDO9 when iwd starts (unless an external wireless
+ * adapter is already on OTG) and disables it when iwd stops to free OTG.
  */
 &rk817 {
 	regulators {
-		LDO_REG9 {
+		r36s_vcc_wifi: LDO_REG9 {
 			regulator-name = "vcc_wifi";
 			regulator-min-microvolt = <3300000>;
 			regulator-max-microvolt = <3300000>;
-			regulator-always-on;
-			regulator-boot-on;
 		};
 	};
 };

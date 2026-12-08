@@ -19,8 +19,9 @@ pub fn devices() -> Devices {
     Devices {
         battery: Box::new(SysfsBattery),
         backlight: SysfsBacklight::detect().map(|b| Box::new(b) as Box<dyn Level>),
-        volume: Amixer::detect().map(|v| Box::new(v) as Box<dyn Level>),
+        volume: AudioVolume::detect().map(|v| Box::new(v) as Box<dyn Level>),
         wifi: Iwd::detect().map(|w| Box::new(w) as Box<dyn Wifi>),
+        bluetooth: Bluez::detect().map(|b| Box::new(b) as Box<dyn Bluetooth>),
         ssh: Sshd::detect().map(|s| Box::new(s) as Box<dyn Ssh>),
         clock: GizletClock::detect().map(|c| Box::new(c) as Box<dyn Clock>),
         host: GizletHost::detect().map(|h| Box::new(h) as Box<dyn Host>),
@@ -150,6 +151,7 @@ impl Level for SysfsBacklight {
 }
 
 pub(super) struct Amixer {
+    card: String,
     control: String,
     /// The decibels the volume runs along, from the control's range; without
     /// one, it is set by percentage.
@@ -203,7 +205,16 @@ impl Amixer {
         if !on_path("amixer") {
             return Err(Missing::NoService("alsa-utils"));
         }
-        let list = run("amixer", &["scontrols"]).map_err(Missing::Error)?;
+        let card = cards
+            .lines()
+            .find_map(|line| {
+                let first = line.split_whitespace().next()?;
+                first.bytes().all(|b| b.is_ascii_digit()).then(|| first.to_string())
+            })
+            .unwrap_or_else(|| "0".to_string());
+        // Always address the hardware card explicitly so `/run/gizlet-asound.conf`
+        // setting `ctl.!default "bluealsa"` never redirects hardware mixer calls.
+        let list = run("amixer", &["-c", &card, "scontrols"]).map_err(Missing::Error)?;
         let names: Vec<String> = list.lines().filter_map(|l| l.split('\'').nth(1).map(String::from)).collect();
         let control = Self::PREFERRED
             .iter()
@@ -213,9 +224,9 @@ impl Amixer {
             .ok_or(Missing::NoHardware)?;
         let curve = [format!("name={control} Playback Volume"), format!("name={control} Volume")]
             .iter()
-            .find_map(|id| run("amixer", &["cget", id]).ok().and_then(|out| db_range(&out)))
+            .find_map(|id| run("amixer", &["-c", &card, "cget", id]).ok().and_then(|out| db_range(&out)))
             .and_then(|(min, max)| Curve::new(min, max));
-        Ok(Amixer { control, curve })
+        Ok(Amixer { card, control, curve })
     }
 }
 
@@ -243,7 +254,7 @@ fn db_range(out: &str) -> Option<(f32, f32)> {
 
 impl Level for Amixer {
     fn get(&mut self) -> Option<f32> {
-        let out = run("amixer", &["sget", &self.control]).ok()?;
+        let out = run("amixer", &["-c", &self.card, "sget", &self.control]).ok()?;
         let pct = bracket(&out, "%]")?;
         match (self.curve, bracket(&out, "dB]")) {
             (Some(_), Some(_)) if pct == 0.0 => Some(0.0),
@@ -257,7 +268,59 @@ impl Level for Amixer {
             Some(curve) => format!("{:.2}dB", curve.db(value).unwrap_or(curve.top)),
             None => format!("{}%", (value * 100.0).round() as u32),
         };
-        run("amixer", &["-q", "--", "sset", &self.control, &level]).map(|_| ())
+        run("amixer", &["-q", "-c", &self.card, "--", "sset", &self.control, &level]).map(|_| ())
+    }
+}
+
+/// Output volume that follows the active audio target: BlueALSA A2DP volume
+/// while `/run/gizlet-asound.conf` routes sound to a connected Bluetooth
+/// speaker, otherwise the onboard ALSA hardware mixer.
+pub(super) struct AudioVolume {
+    hardware: Option<Amixer>,
+}
+
+impl AudioVolume {
+    pub(super) fn detect() -> Result<AudioVolume, Missing> {
+        match Amixer::detect() {
+            Ok(amixer) => Ok(AudioVolume { hardware: Some(amixer) }),
+            Err(missing) => {
+                if gizlet_launcher::bluetooth::active_routed_pcm().is_some() {
+                    Ok(AudioVolume { hardware: None })
+                } else {
+                    Err(missing)
+                }
+            }
+        }
+    }
+}
+
+impl Level for AudioVolume {
+    fn get(&mut self) -> Option<f32> {
+        if let Some(pcm) = gizlet_launcher::bluetooth::active_routed_pcm() {
+            if let Ok(out) = run_for(Duration::from_secs(3), gizlet_launcher::bluetooth::BLUEALSA_CLI, &["volume", &pcm.path]) {
+                if let Some(level) = gizlet_launcher::bluetooth::parse_bluealsa_volume(&out) {
+                    return Some(level);
+                }
+            }
+        }
+        self.hardware.as_mut()?.get()
+    }
+
+    fn set(&mut self, value: f32) -> Result<(), String> {
+        if let Some(pcm) = gizlet_launcher::bluetooth::active_routed_pcm() {
+            let cli = gizlet_launcher::bluetooth::BLUEALSA_CLI;
+            if value <= 0.0 {
+                let _ = run_for(Duration::from_secs(3), cli, &["volume", &pcm.path, "0"]);
+                return run_for(Duration::from_secs(3), cli, &["mute", &pcm.path, "on"]).map(|_| ());
+            }
+            let _ = run_for(Duration::from_secs(3), cli, &["mute", &pcm.path, "off"]);
+            let level = gizlet_launcher::bluetooth::format_bluealsa_volume(value).to_string();
+            return run_for(Duration::from_secs(3), cli, &["volume", &pcm.path, &level]).map(|_| ());
+        }
+        match self.hardware.as_mut() {
+            Some(hw) => hw.set(value),
+            None => Err("no audio device".into()),
+        }
     }
 }
 
@@ -534,6 +597,231 @@ impl Wifi for Iwd {
     fn forget(&mut self, ssid: &str) -> Result<(), String> {
         Self::station()?;
         Self::iwctl(&["known-networks", ssid, "forget"], 10).map(|_| ())
+    }
+}
+
+/// Bluetooth through BlueZ (`bluetoothctl` and `btmgmt`) and BlueALSA (`bluealsa-cli`).
+struct Bluez {
+    device_dir: PathBuf,
+}
+
+impl Bluez {
+    fn detect() -> Result<Bluez, Missing> {
+        if !on_path("bluetoothctl") {
+            return Err(Missing::NoService("bluez"));
+        }
+        let device_dir = gizlet_launcher::apps::Library::new(gizlet_launcher::apps::prefix()).device_dir().to_path_buf();
+        Ok(Bluez { device_dir })
+    }
+
+    fn running() -> bool {
+        !on_path("systemctl") || active("bluetooth")
+    }
+
+    fn bluetoothctl(args: &[&str], limit: u64) -> Result<String, String> {
+        run_for(Duration::from_secs(limit), "bluetoothctl", args).map(|s| strip_ansi(&s))
+    }
+
+    /// Reads the first `hciN` controller from sysfs and checks BR/EDR support via `btmgmt`.
+    fn read_adapter() -> Option<(usize, AdapterInfo)> {
+        let dir = class_dirs("bluetooth").into_iter().find(|d| {
+            d.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("hci"))
+        })?;
+        let hci_name = dir.file_name()?.to_string_lossy().into_owned();
+        let index = hci_name.strip_prefix("hci")?.parse::<usize>().ok()?;
+
+        // USB controllers expose idVendor/idProduct on either `device` (esp32_usb)
+        // or its parent `device/..` (btusb, where `device` is the USB interface).
+        let dev = fs::canonicalize(dir.join("device")).unwrap_or_else(|_| dir.join("device"));
+        let mut usb_candidates = vec![dev.clone()];
+        if let Some(parent) = dev.parent() {
+            usb_candidates.push(parent.to_path_buf());
+        }
+        let usb_dir = usb_candidates.into_iter().find(|p| p.join("idVendor").is_file() && p.join("idProduct").is_file());
+        let usb_id = usb_dir.as_ref().and_then(|p| {
+            let vid = read_trim(&p.join("idVendor"))?.to_ascii_lowercase();
+            let pid = read_trim(&p.join("idProduct"))?.to_ascii_lowercase();
+            Some((vid, pid))
+        });
+        let product = usb_dir.as_ref().and_then(|p| read_trim(&p.join("product"))).filter(|s| !s.is_empty());
+
+        let (max2_v, max2_p) = gizlet_launcher::bluetooth::MAX2_ONBOARD_USB;
+        let (esp_v, esp_p) = gizlet_launcher::bluetooth::ESP_HOSTED_USB;
+        let onboard_max2 = matches!(usb_id.as_ref(), Some((v, p)) if v == max2_v && p == max2_p);
+        let is_esp_hosted = matches!(usb_id.as_ref(), Some((v, p)) if v == esp_v && p == esp_p);
+
+        let name = if onboard_max2 {
+            "AIC8800DC".into()
+        } else if let Some(prod) = product {
+            prod
+        } else if is_esp_hosted {
+            "ESP32-S31 · ESP-Hosted".into()
+        } else if let Some((ref v, ref p)) = usb_id {
+            format!("{v}:{p}")
+        } else {
+            hci_name
+        };
+
+        let index_str = index.to_string();
+        let br_edr = if on_path("btmgmt") {
+            run_for(Duration::from_secs(3), "btmgmt", &["--index", &index_str, "info"])
+                .map(|out| gizlet_launcher::bluetooth::parse_btmgmt_br_edr(&out))
+                .unwrap_or(!onboard_max2)
+        } else {
+            !onboard_max2
+        };
+
+        Some((index, AdapterInfo { name, br_edr, onboard_max2, usb_id }))
+    }
+
+    fn device_info(address: &str, fallback_name: &str, paired_hint: bool) -> BtDevice {
+        match Self::bluetoothctl(&["info", address], 3) {
+            Ok(out) => {
+                let mut dev = gizlet_launcher::bluetooth::parse_bluetoothctl_info(&out, address);
+                if dev.name == dev.address && !fallback_name.is_empty() && fallback_name != address {
+                    dev.name = fallback_name.to_string();
+                }
+                dev
+            }
+            Err(_) => BtDevice {
+                address: address.to_ascii_uppercase(),
+                name: if fallback_name.is_empty() { address.to_ascii_uppercase() } else { fallback_name.to_string() },
+                kind: DeviceKind::Unknown,
+                paired: paired_hint,
+                connected: false,
+                trusted: false,
+                audio_output: false,
+            },
+        }
+    }
+
+    fn wait_for_audio_sync(&self, address: &str) {
+        if !gizlet_launcher::bluetooth::current_audio_ready(&self.device_dir) {
+            gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
+            return;
+        }
+        let info = Self::device_info(address, "", true);
+        if info.kind == DeviceKind::Speaker {
+            for _ in 0..10 {
+                if let Some(pcm) = gizlet_launcher::bluetooth::sync_audio_output_prefer(&self.device_dir, Some(address)) {
+                    if pcm.mac.eq_ignore_ascii_case(address) {
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+        gizlet_launcher::bluetooth::sync_audio_output_prefer(&self.device_dir, Some(address));
+    }
+}
+
+impl Bluetooth for Bluez {
+    fn state(&mut self) -> Result<BtState, String> {
+        let adapter = Self::read_adapter().map(|(_, info)| info);
+        let audio_ready = gizlet_launcher::bluetooth::current_audio_ready(&self.device_dir);
+        let active_pcm = gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
+        let Some(adapter) = adapter else {
+            return Ok(BtState {
+                adapter: None,
+                audio_ready,
+                active_pcm: active_pcm.map(|p| p.path),
+                devices: Vec::new(),
+            });
+        };
+        if !Self::running() {
+            return Ok(BtState {
+                adapter: Some(adapter),
+                audio_ready,
+                active_pcm: active_pcm.map(|p| p.path),
+                devices: Vec::new(),
+            });
+        }
+        let out = match Self::bluetoothctl(&["devices", "Paired"], 5) {
+            Ok(out) => out,
+            Err(_) => {
+                return Ok(BtState {
+                    adapter: Some(adapter),
+                    audio_ready,
+                    active_pcm: active_pcm.map(|p| p.path),
+                    devices: Vec::new(),
+                });
+            }
+        };
+        let mut devices: Vec<BtDevice> = gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
+            .into_iter()
+            .map(|(addr, fallback)| {
+                let mut dev = Self::device_info(&addr, &fallback, true);
+                dev.paired = true;
+                dev.audio_output = dev.connected
+                    && active_pcm.as_ref().is_some_and(|p| p.mac.eq_ignore_ascii_case(&dev.address));
+                dev
+            })
+            .collect();
+        devices.sort_by(|a, b| {
+            (!a.audio_output, !a.connected, a.kind != DeviceKind::Speaker, a.name.to_lowercase())
+                .cmp(&(!b.audio_output, !b.connected, b.kind != DeviceKind::Speaker, b.name.to_lowercase()))
+        });
+        Ok(BtState {
+            adapter: Some(adapter),
+            audio_ready,
+            active_pcm: active_pcm.map(|p| p.path),
+            devices,
+        })
+    }
+
+    fn scan(&mut self) -> Result<Vec<BtDevice>, String> {
+        let Some((_, adapter)) = Self::read_adapter() else {
+            return Err("no Bluetooth adapter".into());
+        };
+        if !Self::running() {
+            return Err("Bluetooth service is not running".into());
+        }
+        let _ = Self::bluetoothctl(&["power", "on"], 3);
+        let _ = Self::bluetoothctl(&["--timeout", "6", "scan", "on"], 12);
+        let out = Self::bluetoothctl(&["devices"], 5)?;
+        let mut nearby: Vec<BtDevice> = gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
+            .into_iter()
+            .map(|(addr, fallback)| Self::device_info(&addr, &fallback, false))
+            .filter(|dev| !dev.paired && (adapter.br_edr || dev.kind != DeviceKind::Speaker))
+            .collect();
+        nearby.sort_by(|a, b| {
+            (a.kind == DeviceKind::Unknown, a.name == a.address, a.name.to_lowercase())
+                .cmp(&(b.kind == DeviceKind::Unknown, b.name == b.address, b.name.to_lowercase()))
+        });
+        nearby.truncate(24);
+        Ok(nearby)
+    }
+
+    fn pair_and_connect(&mut self, address: &str) -> Result<(), String> {
+        let _ = Self::bluetoothctl(&["power", "on"], 3);
+        if let Err(err) = Self::bluetoothctl(&["--agent", "NoInputNoOutput", "pair", address], 20) {
+            if !err.contains("AlreadyExists") {
+                return Err(err);
+            }
+        }
+        Self::bluetoothctl(&["trust", address], 5)?;
+        Self::bluetoothctl(&["connect", address], 20)?;
+        self.wait_for_audio_sync(address);
+        Ok(())
+    }
+
+    fn connect(&mut self, address: &str) -> Result<(), String> {
+        let _ = Self::bluetoothctl(&["power", "on"], 3);
+        Self::bluetoothctl(&["connect", address], 20)?;
+        self.wait_for_audio_sync(address);
+        Ok(())
+    }
+
+    fn disconnect(&mut self, address: &str) -> Result<(), String> {
+        Self::bluetoothctl(&["disconnect", address], 10)?;
+        gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
+        Ok(())
+    }
+
+    fn forget(&mut self, address: &str) -> Result<(), String> {
+        Self::bluetoothctl(&["remove", address], 10)?;
+        gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
+        Ok(())
     }
 }
 

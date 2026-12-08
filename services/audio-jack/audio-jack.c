@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -25,7 +26,8 @@ static const char *control;
 static void route(int headphones, const char *item) {
     pid_t pid = fork();
     if (pid == 0) {
-        execlp("amixer", "amixer", "-q", "sset", control, item, (char *)NULL);
+        const char *card = getenv("ALSA_CARD");
+        execlp("amixer", "amixer", "-q", "-c", card && *card ? card : "0", "sset", control, item, (char *)NULL);
         _exit(127);
     }
     int status = 0;

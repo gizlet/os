@@ -7,6 +7,7 @@ use super::{approach, Ui};
 use crate::app::{App, Category, Item, ItemId, ItemValue, Page};
 use crate::i18n::T;
 use crate::settings::Theme;
+use crate::system::DeviceKind;
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -56,6 +57,7 @@ fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Co
         let glyph = match cat {
             Category::Network => '\u{edde}',
             Category::Wifi => '\u{e4ea}',
+            Category::Bluetooth => '\u{e0da}',
             Category::Ssh => '\u{eae8}',
             Category::Display => '\u{e472}',
             Category::Sound => '\u{e44a}',
@@ -76,6 +78,7 @@ fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Co
     match cat {
         Category::Network => icons::network(p, cx, cy, s, c),
         Category::Wifi => icons::wifi(p, cx, cy + s * 0.04, s, 4, c, c),
+        Category::Bluetooth => bluetooth_glyph(p, cx, cy, s, c),
         Category::Ssh => icons::terminal(p, cx, cy, s, c, hole),
         Category::Display => icons::sun(p, cx, cy, s, c),
         Category::Sound => icons::speaker(p, cx, cy, s, c),
@@ -123,10 +126,14 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 hints.push(("X", app.t(T::WifiForget)));
                 hints.push(("A", app.t(T::Select)));
             }
+            Some((ItemId::BtNearby(_), _)) => hints.push(("A", app.t(T::BtPair))),
             _ => hints.push(("A", app.t(T::Select))),
         }
         if cat == Category::Wifi && matches!(app.snapshot.as_ref().map(|s| &s.wifi), Some(Ok(w)) if w.on && w.adapter) {
             hints.insert(1, ("Y", app.t(T::Refresh)));
+        }
+        if cat == Category::Bluetooth && app.bt_adapter_present() {
+            hints.insert(1, ("Y", app.t(T::Search)));
         }
     } else {
         hints.push(("A", app.t(T::Select)));
@@ -136,7 +143,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
 fn category_group(category: Category) -> T {
     match category {
-        Category::Network | Category::Wifi | Category::Ssh => T::SettingsConnection,
+        Category::Network | Category::Wifi | Category::Bluetooth | Category::Ssh => T::SettingsConnection,
         Category::Display | Category::Sound | Category::Battery | Category::Controls => T::SettingsDevice,
         Category::Profiles => T::SettingsFamily,
         _ => T::SettingsGeneral,
@@ -148,6 +155,7 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
     match category {
         Category::Network => snapshot?.ip(),
         Category::Wifi => snapshot?.wifi.as_ref().ok()?.link.ssid.clone(),
+        Category::Bluetooth => snapshot?.bluetooth.as_ref().ok()?.summary_name().map(str::to_string),
         Category::Ssh => {
             let web = app.t(if app.remote.running() { T::RemoteWebOn } else { T::RemoteWebOff });
             match snapshot.and_then(|s| s.ssh.as_ref().ok()) {
@@ -447,7 +455,54 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             let name = p.fit(&item.label, name_right - name_x, size, Weight::Regular);
             p.text_mid(&name, name_x, cy, size, Weight::Regular, pal.on_surface);
         }
+        ItemValue::Bluetooth { kind, status, highlight, busy } => {
+            bt_device_icon(p, *kind, label_x + 14.0, cy, 24.0, pal.on_surface, pal.surface);
+            let name_x = label_x + 44.0;
+            let mut name_right = right;
+            if !status.is_empty() {
+                let c = if *highlight { pal.success } else { pal.on_surface_variant };
+                let sw = p.measure(status, 21.0, Weight::Regular);
+                p.text_mid(status, name_right - sw, cy, 21.0, Weight::Regular, c);
+                if *busy {
+                    icons::spinner(p, name_right - sw - 18.0, cy, 9.0, 2.5, pal.primary);
+                    name_right -= 24.0;
+                }
+                name_right -= sw + 20.0;
+            }
+            let name = p.fit(&item.label, (name_right - name_x).max(60.0), size, Weight::Regular);
+            p.text_mid(&name, name_x, cy, size, Weight::Regular, pal.on_surface);
+        }
         _ => {}
+    }
+}
+
+/// Vector fallback Bluetooth rune when Phosphor is not loaded.
+pub(super) fn bluetooth_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let w = s * 0.24;
+    let h = s * 0.42;
+    let t = (s * 0.085).max(1.8);
+    p.line(cx, cy - h, cx, cy + h, t, c);
+    p.line(cx, cy - h, cx + w, cy - h * 0.48, t, c);
+    p.line(cx + w, cy - h * 0.48, cx - w, cy + h * 0.42, t, c);
+    p.line(cx, cy + h, cx + w, cy + h * 0.48, t, c);
+    p.line(cx + w, cy + h * 0.48, cx - w, cy - h * 0.42, t, c);
+}
+
+fn bt_device_icon(p: &mut Painter, kind: DeviceKind, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+    if p.fonts.has_phosphor() {
+        let glyph = match kind {
+            DeviceKind::Speaker => '\u{ea08}',
+            DeviceKind::Gamepad => '\u{e26e}',
+            DeviceKind::Keyboard => '\u{e2d8}',
+            DeviceKind::Unknown => '\u{e0da}',
+        };
+        p.phosphor(glyph, cx, cy, s * 1.1, Weight::Bold, c);
+        return;
+    }
+    match kind {
+        DeviceKind::Speaker => icons::speaker(p, cx, cy, s, c),
+        DeviceKind::Gamepad => icons::gamepad(p, cx, cy, s * 1.05, c, hole),
+        DeviceKind::Keyboard | DeviceKind::Unknown => bluetooth_glyph(p, cx, cy, s, c),
     }
 }
 

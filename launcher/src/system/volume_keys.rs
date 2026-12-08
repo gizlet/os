@@ -1,4 +1,4 @@
-use super::{linux::Amixer, Level};
+use super::{linux::AudioVolume, Level};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -67,10 +67,14 @@ pub fn listen(path: &str) -> io::Result<()> {
             continue;
         }
         if mixer.is_none() {
-            mixer = Some(Amixer::detect().map_err(|missing| io::Error::other(format!("mixer: {missing:?}")))?);
+            mixer = Some(AudioVolume::detect().map_err(|missing| io::Error::other(format!("mixer: {missing:?}")))?);
         }
-        let step = adjust(mixer.as_mut().unwrap(), changes).map_err(io::Error::other)?;
-        let _ = sender.send_to_addr(&[step], &address);
+        match adjust(mixer.as_mut().unwrap(), changes) {
+            Ok(step) => {
+                let _ = sender.send_to_addr(&[step], &address);
+            }
+            Err(error) => eprintln!("volume keys: {error}"),
+        }
     }
 }
 

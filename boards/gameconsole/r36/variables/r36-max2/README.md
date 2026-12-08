@@ -2,7 +2,7 @@
 
 The tested R36MAX2 reports `hwrev=rg351v` and boots `r36max-1024.dtb`. [Panel profile](r36-max2-panel.dtsi)
 
-The internal AIC8800DC enumerated as `a69c:88dc` and scanned nearby networks on the test card. The production image packages the USB modules and firmware for both boards. On Max 2, starting iwd selects the internal USB path on GPIO0_A7 and turns off external VBUS. Stopping iwd reconnects the external OTG socket. The board stays in USB host mode on both paths.
+The internal AIC8800DC enumerated as `a69c:88dc` and scanned nearby networks on the test card. Its Bluetooth interfaces are LE-only in hardware (usable with `btusb` for BLE gamepads and keyboards, not Classic/A2DP speakers). The production image packages the USB modules and firmware for both boards. On Max 2, starting iwd selects the internal USB path on GPIO0_A7 and turns off external VBUS unless an external wireless adapter (such as an ESP32-S31 ESP-Hosted module) is already present on OTG. Stopping iwd reconnects the external OTG socket. The board stays in USB host mode on both paths.
 
 The amplified RK817 sound card uses I²S1. Both headphones and the external speaker amplifier take the codec's HP outputs. GPIO3_A7 enables the amplifier and GPIO2_C6 detects headphones. The jack service selects the HP playback mux and toggles the `Internal Speakers` switch on jack changes.
 

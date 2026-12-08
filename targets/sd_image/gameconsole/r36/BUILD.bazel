@@ -113,6 +113,7 @@ gizlet_rootfs_test(
     image = ":gizlet-os-r36",
     licenses = ROOTFS_LICENSES + FIRMWARE_LICENSE_NAMES + [
         "aic8800dc/LICENSE",
+        "esp-hosted/LICENSE",
         "linux/COPYING",
         "linux/LICENSES/exceptions/Linux-syscall-note",
         "linux/LICENSES/preferred/GPL-2.0",

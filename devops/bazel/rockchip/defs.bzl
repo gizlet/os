@@ -95,11 +95,15 @@ def _kernel(ctx):
         fail("extra_dtb_targets and extra_dtbs must have the same length")
     inputs = [ctx.file.archive, ctx.file.config] + ctx.files.patches + ctx.files.dts_files + ctx.files.dts_dirs + ctx.files.builtin_sources
     outputs = [ctx.outputs.image, ctx.outputs.dtb] + ctx.outputs.extra_dtbs
-    if ctx.outputs.modules_tar or ctx.file.module_archive or ctx.file.module_packager:
-        if not (ctx.outputs.modules_tar and ctx.file.module_archive and ctx.file.module_packager):
-            fail("Set module_archive, module_packager and modules_tar together")
-        inputs += [ctx.file.module_archive, ctx.file.module_packager]
-        params += [["module_archive", ctx.file.module_archive.path], ["module_packager", ctx.file.module_packager.path]]
+    if ctx.outputs.modules_tar or ctx.files.module_archives or ctx.files.module_packagers:
+        if not ctx.outputs.modules_tar:
+            fail("Set modules_tar when building kernel modules")
+        if len(ctx.files.module_archives) != len(ctx.files.module_packagers):
+            fail("module_archives and module_packagers must have the same length")
+        inputs += ctx.files.module_archives + ctx.files.module_packagers
+        params.append(["build_modules", "1"])
+        for packager, archive in zip(ctx.files.module_packagers, ctx.files.module_archives):
+            params.append(["extra_module", packager.path, archive.path])
         outputs.append(ctx.outputs.modules_tar)
     return _stage(ctx, "Kernel", inputs, outputs, params)
 
@@ -116,8 +120,8 @@ rockchip_linux_kernel = rule(
         "image": attr.output(mandatory = True),
         "dtb": attr.output(mandatory = True),
         "extra_dtbs": attr.output_list(),
-        "module_archive": attr.label(allow_single_file = True),
-        "module_packager": attr.label(allow_single_file = True),
+        "module_archives": attr.label_list(allow_files = True, doc = "Out-of-tree module source archives, paired in order with module_packagers."),
+        "module_packagers": attr.label_list(allow_files = True, doc = "Packager scripts called as `packager archive stage_root kernel_release jobs`."),
         "modules_tar": attr.output(),
     },
 )
