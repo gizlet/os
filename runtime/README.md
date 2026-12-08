@@ -15,7 +15,8 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 
 | Path | Contents |
 | --- | --- |
-| `lib/` | glibc with its loader `ld-linux-aarch64.so.1`, OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`), libglvnd's `libEGL.so.1` and `libGLESv2.so.2`, Mesa's `libEGL_mesa.so.0`, `libgbm.so.1` and `libgallium`, Vulkan loader `libvulkan.so.1` and ICDs (`libvulkan_panfrost.so`, `libvulkan_lvp.so`), libdrm, LLVM, raylib (`libraylib.so.600` and `libraylib.so.620`), FFmpeg 9.0.2, GStreamer, and PDFium's `libpdfium.so`, which draws PDF pages for printers that read only raster |
+| `lib/` | glibc with its loader `ld-linux-aarch64.so.1`, OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`), libglvnd's `libEGL.so.1` and `libGLESv2.so.2`, Mesa's `libEGL_mesa.so.0`, `libgbm.so.1` and `libgallium`, Vulkan loader `libvulkan.so.1` and ICDs (`libvulkan_panfrost.so`, `libvulkan_lvp.so`), libdrm, LLVM, raylib (`libraylib.so.600` and `libraylib.so.620`), GStreamer, and PDFium's `libpdfium.so`, which draws PDF pages for printers that read only raster |
+| `lib/gstreamer-1.0/` | Selected GStreamer playback/codec plugins (`libgstlibav.so`, `libgstv4l2codecs.so`, etc.); the runtime's minimal LGPL-only FFmpeg libraries (`libav*.so.*`) exist solely as private backing libraries for `libgstlibav.so` (matching Debian's `gstreamer1.0-libav` SONAME) and are not part of the public app ABI |
 | `lib/alsa-lib/` | ALSA BlueALSA PCM and CTL plugins (`libasound2-plugin-bluez`) loaded automatically by Runtime 1's `libasound` when `/run/gizlet-asound.conf` routes sound to a Bluetooth speaker |
 | `lib/dri/`, `lib/gbm/` | Mesa's Gallium drivers and its GBM backend |
 | `lib/ossl-modules/` | OpenSSL 3 provider modules |

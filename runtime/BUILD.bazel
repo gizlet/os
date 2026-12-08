@@ -30,8 +30,8 @@ filegroup(
     output_group = "copyright",
 )
 
-# FFmpeg's libraries for GStreamer's libav plugin: decoders and encoders that
-# need no other library.
+# Private LGPL-only FFmpeg backing libraries for Runtime 1's bundled
+# gstreamer1.0-libav plugin (not a public app ABI; apps use GStreamer).
 ffmpeg_libraries(name = "ffmpeg")
 
 filegroup(

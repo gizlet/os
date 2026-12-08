@@ -69,6 +69,10 @@ raylib_library = rule(
     },
 )
 
+# Private backing libraries for Runtime 1's bundled gstreamer1.0-libav plugin
+# (built with --disable-everything for only the decoders/encoders GStreamer
+# uses; not part of the public app-facing Runtime 1 ABI). SONAMEs track the
+# Debian suite's gstreamer1.0-libav package.
 _FFMPEG_LIBRARIES = ["libavcodec.so.63", "libavformat.so.63", "libavfilter.so.12", "libavutil.so.61"]
 
 def _ffmpeg_libraries_impl(ctx):
