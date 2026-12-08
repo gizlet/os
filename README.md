@@ -62,7 +62,7 @@ Services run in the background and bring their own settings program under **Serv
 
 ### Launcher
 
-The bottom row opens **Games**, **Apps**, **Services**, **Store**, **Button Test**, **Settings**, and **Power**. **Store** browses, searches, installs and updates apps and services from gizlet.io without an account. Use X in the Apps or Services grid to add or remove a shortcut on Home.
+The bottom row opens **Games**, **Apps**, **Services**, **Store**, **Settings**, and **Power** (**Button Test** is in **Settings → Controls**). **Store** browses, searches, installs and updates apps and services from gizlet.io without an account. Use X in the Apps or Services grid to add or remove a shortcut on Home.
 
 <p align="center">
   <img src="docs/screenshots/launcher-home.png" width="48%" alt="Gizlet Launcher home with three favorites, the focused one larger and named, above the row of system buttons">&nbsp;

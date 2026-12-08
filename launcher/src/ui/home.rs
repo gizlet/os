@@ -66,7 +66,6 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
             HomeButton::Apps => ('\u{e464}', pal.primary),
             HomeButton::Services => ('\u{e610}', pal.on_surface_variant),
             HomeButton::Store => ('\u{e470}', pal.warning),
-            HomeButton::ButtonTest => ('\u{ea5e}', pal.success),
             HomeButton::Settings => ('\u{e272}', pal.on_surface_variant),
             HomeButton::Power => ('\u{e3da}', pal.on_surface_variant),
         };
@@ -77,7 +76,6 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
             HomeButton::Apps => icons::grid(p, cx, cy, size * 0.9, pal.primary),
             HomeButton::Services => icons::chip(p, cx, cy, size * 0.9, pal.on_surface_variant, hole),
             HomeButton::Store => icons::bag(p, cx, cy, size, pal.warning, hole),
-            HomeButton::ButtonTest => icons::gamepad(p, cx, cy, size * 1.05, pal.success, hole),
             HomeButton::Settings => icons::gear(p, cx, cy, size, pal.on_surface_variant, hole),
             HomeButton::Power => icons::power(p, cx, cy, size * 0.95, pal.on_surface_variant),
         }
@@ -138,8 +136,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
     if !on_tiles {
         let button = HomeButton::ALL[app.home_button.min(HomeButton::ALL.len() - 1)];
-        let label = if button == HomeButton::ButtonTest { T::HomeTest } else { button.title() };
-        let name = p.fit(app.t(label), width, 32.0, Weight::Display);
+        let name = p.fit(app.t(button.title()), width, 32.0, Weight::Display);
         p.text_mid(&name, MARGIN, bottom - 147.0, 32.0, Weight::Display, pal.on_surface);
     }
 
