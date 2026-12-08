@@ -104,8 +104,8 @@ pub fn read_from(root: &Path) -> Vec<UsbDevice> {
         let Some(product_id) = read_trim(&dev_dir.join("idProduct")).map(|s| s.to_ascii_lowercase()) else {
             continue;
         };
-        let manufacturer = read_trim(&dev_dir.join("manufacturer")).filter(|s| !s.is_empty());
-        let product = read_trim(&dev_dir.join("product")).filter(|s| !s.is_empty());
+        let manufacturer = read_descriptor_string(&dev_dir.join("manufacturer"));
+        let product = read_descriptor_string(&dev_dir.join("product"));
         let speed_mbps = read_trim(&dev_dir.join("speed")).filter(|s| !s.is_empty());
 
         let mut drivers = BTreeSet::new();
@@ -154,6 +154,40 @@ pub fn read_from(root: &Path) -> Vec<UsbDevice> {
 
 fn read_trim(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+/// Reads a USB string descriptor file from sysfs (such as `product` or
+/// `manufacturer`) and strips unprogrammed EEPROM/eFuse padding and control
+/// characters.
+///
+/// Cheap USB peripherals (for example Realtek RTL8188EU `0bda:0179`) often
+/// leave unused tail bytes of fixed-length string slots at `0xFF`, which the
+/// Linux USB core decodes from UTF-16LE `0x00FF` into UTF-8 `ÿ` (`U+00FF`).
+pub fn read_descriptor_string(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let before_nul = bytes.split(|&b| b == 0).next().unwrap_or(&bytes);
+    sanitize_descriptor_string(&String::from_utf8_lossy(before_nul))
+}
+
+/// Cleans a decoded USB string descriptor, returning `None` if nothing
+/// human-readable remains.
+pub fn sanitize_descriptor_string(raw: &str) -> Option<String> {
+    let before_nul = raw.split('\0').next().unwrap_or(raw);
+    let mut cleaned = String::with_capacity(before_nul.len());
+    for c in before_nul.chars() {
+        if matches!(c, '\u{fffd}' | '\u{fffe}' | '\u{ffff}') {
+            continue;
+        }
+        if c.is_control() {
+            if c.is_whitespace() && !cleaned.ends_with(' ') {
+                cleaned.push(' ');
+            }
+            continue;
+        }
+        cleaned.push(c);
+    }
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '\u{00ff}');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn driver_name(dir: &Path) -> Option<String> {
@@ -271,5 +305,67 @@ mod tests {
         assert_eq!(list[2].id_summary(), "10c4:ea60 · 12M · 1-10");
         assert_eq!(list[2].drivers, vec!["cp210x"]);
         assert_eq!(list[2].interfaces, vec!["ttyUSB0"]);
+    }
+
+    #[test]
+    fn sanitizes_usb_descriptor_padding_and_garbage() {
+        let root = temp_sysfs("sanitize");
+
+        // Realtek RTL8188EU/ETV with 4 unprogrammed 0xFF eFuse bytes decoded by Linux as U+00FF (ÿ).
+        let rtl = root.join("3-1");
+        fs::create_dir_all(&rtl).unwrap();
+        fs::write(rtl.join("idVendor"), "0bda\n").unwrap();
+        fs::write(rtl.join("idProduct"), "0179\n").unwrap();
+        fs::write(rtl.join("manufacturer"), "Realtek\u{00ff}\u{00ff}\n").unwrap();
+        fs::write(rtl.join("product"), "802.11n\u{00ff}\u{00ff}\u{00ff}\u{00ff}\n").unwrap();
+
+        // Raw invalid UTF-8 0xFF tail bytes and NUL-terminated buffer with trailing garbage.
+        let raw_bytes = root.join("3-2");
+        fs::create_dir_all(&raw_bytes).unwrap();
+        fs::write(raw_bytes.join("idVendor"), "1111\n").unwrap();
+        fs::write(raw_bytes.join("idProduct"), "2222\n").unwrap();
+        fs::write(raw_bytes.join("manufacturer"), b"Vendor\x00garbage\xff\n").unwrap();
+        fs::write(raw_bytes.join("product"), b"Dongle\xff\xff\xff\n").unwrap();
+
+        // Completely unprogrammed product string falls back to cleaned manufacturer.
+        let blank_prod = root.join("3-3");
+        fs::create_dir_all(&blank_prod).unwrap();
+        fs::write(blank_prod.join("idVendor"), "3333\n").unwrap();
+        fs::write(blank_prod.join("idProduct"), "4444\n").unwrap();
+        fs::write(blank_prod.join("manufacturer"), "Acme\x01\r\nCorp\u{ffff}\u{fffe}\n").unwrap();
+        fs::write(blank_prod.join("product"), "\u{00ff}\u{00ff}\u{00ff}\u{00ff}\n").unwrap();
+
+        // Both product and manufacturer are only padding -> falls back to USB vid:pid.
+        let all_pad = root.join("3-4");
+        fs::create_dir_all(&all_pad).unwrap();
+        fs::write(all_pad.join("idVendor"), "5555\n").unwrap();
+        fs::write(all_pad.join("idProduct"), "6666\n").unwrap();
+        fs::write(all_pad.join("manufacturer"), b"\xff\xff\xff\n").unwrap();
+        fs::write(all_pad.join("product"), "\0ignored\n").unwrap();
+
+        let list = read_from(&root);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].manufacturer.as_deref(), Some("Realtek"));
+        assert_eq!(list[0].product.as_deref(), Some("802.11n"));
+        assert_eq!(list[0].display_name(), "802.11n");
+
+        assert_eq!(list[1].manufacturer.as_deref(), Some("Vendor"));
+        assert_eq!(list[1].product.as_deref(), Some("Dongle"));
+        assert_eq!(list[1].display_name(), "Dongle");
+
+        assert_eq!(list[2].manufacturer.as_deref(), Some("Acme Corp"));
+        assert_eq!(list[2].product, None);
+        assert_eq!(list[2].display_name(), "Acme Corp");
+
+        assert_eq!(list[3].manufacturer, None);
+        assert_eq!(list[3].product, None);
+        assert_eq!(list[3].display_name(), "USB 5555:6666");
+
+        assert_eq!(sanitize_descriptor_string("  802.11n \u{00ff}\u{00ff} \n"), Some("802.11n".into()));
+        assert_eq!(sanitize_descriptor_string("ESP-Hosted Wi-Fi Transport"), Some("ESP-Hosted Wi-Fi Transport".into()));
+        assert_eq!(sanitize_descriptor_string("无线网卡\u{00ff}\u{00ff}"), Some("无线网卡".into()));
+        assert_eq!(sanitize_descriptor_string("   \t\r\n  "), None);
     }
 }
