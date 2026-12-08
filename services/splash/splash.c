@@ -95,7 +95,9 @@ static int send_command(const char *command) {
     }
     char line[TL_COMMAND_MAX];
     int n = snprintf(line, sizeof(line), "%s\n", command);
-    if (write(fd, line, (size_t)n) != n) {
+    /* MSG_NOSIGNAL: a splash that exits after connect() is no error, and
+     * boot-session runs with SIGPIPE at its default. */
+    if (send(fd, line, (size_t)n, MSG_NOSIGNAL) != n) {
         close(fd);
         return 0;
     }

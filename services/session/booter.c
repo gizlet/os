@@ -26,7 +26,9 @@ static void stop_splash(void) {
         return;
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     strncpy(addr.sun_path, SPLASH_SOCKET, sizeof(addr.sun_path) - 1);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && write(fd, "stop\n", 5) == 5) {
+    /* MSG_NOSIGNAL: a splash that exits after connect() must not end the
+     * Booter with SIGPIPE, which the session does not ignore. */
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && send(fd, "stop\n", 5, MSG_NOSIGNAL) == 5) {
         struct pollfd p = {.fd = fd, .events = POLLIN};
         char buffer[64];
         for (int waited = 0; waited < 1000; waited += 100) {
