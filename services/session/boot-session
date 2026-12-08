@@ -22,6 +22,9 @@ if [ -f /run/gizlet-data.ready ]; then
 else
     echo 'Gizlet OS: data mounts unavailable'
 fi
+# A boot that ends here leaves the LCD black: the boot splash clears it and
+# exits (nothing happens when it has already finished).
+/usr/lib/gizlet/gizlet-splash stop || :
 stty sane || :
 printf 'Gizlet OS local recovery. Type exit to retry boot.ini.\n'
 export PS1='recovery# ' INPUTRC=/usr/lib/gizlet/inputrc

@@ -19,5 +19,9 @@ for file in "$firmware/aic8800DC/"*; do
     name=$(basename "$file")
     ln -s "aic8800DC/$name" "$firmware/$name"
 done
-echo 'options aic_load_fw aic_fw_path=/lib/firmware/aic8800' > "$root/usr/lib/modprobe.d/aic8800dc.conf"
+cat > "$root/usr/lib/modprobe.d/aic8800dc.conf" <<'EOF'
+options aic_load_fw aic_fw_path=/lib/firmware/aic8800
+# Disable driver power-save and 2.4 GHz HT40 to prevent periodic TX stalls and TCP RTOs during streaming.
+options aic8800_fdrv ps_on=0 use_2040=0
+EOF
 cp "$work/LICENSE" "$root/usr/share/licenses/aic8800dc/LICENSE"

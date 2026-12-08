@@ -5,14 +5,33 @@ package(default_visibility = ["//visibility:public"])
 exports_files(["packages.lock.json"])
 
 # raylib 6.0 for DRM with OpenGL ES 3.0 on the runtime's Mesa. The launcher
-# links it, and apps can too.
+# links it, and existing apps can too (SONAME libraylib.so.600).
 raylib_library(
     name = "raylib",
+    es3_patch = ":raylib-es3.patch",
     out = "libraylib.so",
+    soname_suffix = "600",
 )
 
-# FFmpeg's libraries for GStreamer's libav plugin: decoders and encoders that
-# need no other library.
+# raylib 6.2 for DRM with OpenGL ES 3.0 on the runtime's Mesa, installed
+# alongside 6.0 in Runtime 1 (SONAME libraylib.so.620).
+raylib_library(
+    name = "raylib62",
+    archive = "@raylib//:raylib-6.2.tar.gz",
+    copyright_out = "raylib62/raylib-6.2.copyright",
+    es3_patch = ":raylib62-es3.patch",
+    out = "raylib62/libraylib.so",
+    soname_suffix = "620",
+)
+
+filegroup(
+    name = "raylib62-copyright",
+    srcs = [":raylib62"],
+    output_group = "copyright",
+)
+
+# Private LGPL-only FFmpeg backing libraries for Runtime 1's bundled
+# gstreamer1.0-libav plugin (not a public app ABI; apps use GStreamer).
 ffmpeg_libraries(name = "ffmpeg")
 
 filegroup(
@@ -21,25 +40,28 @@ filegroup(
     output_group = "copyright",
 )
 
-# Gizlet runtime 1: Debian trixie's glibc, Mesa and libdrm, raylib,
-# GStreamer with FFmpeg, and PDFium for printing, for launchers and apps on
-# any arm64 device, independent of the read-only base.
+# Gizlet runtime 1: Debian forky's glibc, OpenSSL 3, Mesa (Panfrost + PanVK +
+# llvmpipe/Lavapipe) and libdrm, raylib 6.0 and 6.2, GStreamer with FFmpeg, and
+# PDFium for printing, for launchers and apps on any arm64 device, independent
+# of the read-only trixie base.
 # The card carries it as /data/device/runtime/1.sqfs on the data partition,
 # mounted at /data/device/runtime/1 at boot; programs start through
 # bin/gizlet-run.
 gizlet_runtime(
     name = "gizlet-runtime-1",
-    out = "gizlet-runtime-1.sqfs",
-    debs = "@debian_trixie_arm64_runtime//:debs",
+    debs = "@debian_forky_arm64_runtime//:debs",
     font_inputs = "@gizlet_font_sources//:inputs",
     libraries = [
         ":ffmpeg",
         ":raylib",
+        ":raylib62",
         "@pdfium//:libpdfium.so",
     ],
     notices = {
         ":ffmpeg-copyright": "ffmpeg",
+        ":raylib62-copyright": "raylib-6.2",
         "@pdfium//:copyright": "pdfium",
     },
-    standalone_debs = "@debian_trixie_arm64_runtime//:standalone_debs",
+    out = "gizlet-runtime-1.sqfs",
+    standalone_debs = "@debian_forky_arm64_runtime//:standalone_debs",
 )

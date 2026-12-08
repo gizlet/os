@@ -6,7 +6,10 @@ if test -e mmc 1:1 @OVERRIDE@; then
     setenv gizlet_selection override
 @DETECT@
 fi
-setenv bootargs "console=tty0 console=ttyS2,1500000n8 root=${gizlet_root} rootfstype=squashfs rootwait ro"
+# The kernel prints on UART2 only, and the LCD's console has no cursor, so the
+# boot splash (gizlet-splash) starts on a black screen. fbcon still binds fb0:
+# fbcon=map:1 skips the kernel's first modeset and leaves the R36MAX2 black.
+setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro"
 # Without a serial cable, uboot.log on this partition shows the last stage reached.
 setenv gizlet_log 0x08000000
 setenv gizlet_stage script

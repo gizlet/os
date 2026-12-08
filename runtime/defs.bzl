@@ -12,40 +12,68 @@ def _repo_relative(f):
 
 def _raylib_library_impl(ctx):
     out = ctx.outputs.out
+    copyright = ctx.outputs.copyright_out
     inputs = {
         ctx.file._script: "build_raylib.sh",
-        ctx.file._es3_patch: "raylib-es3.patch",
+        ctx.file.es3_patch: "raylib-es3.patch",
     }
-    for f in ctx.files._crates:
-        inputs[f] = _repo_relative(f)
+    archive_name = ""
+    if ctx.file.archive:
+        archive_name = ctx.file.archive.basename
+        inputs[ctx.file.archive] = archive_name
+    else:
+        for f in ctx.files._crates:
+            inputs[f] = _repo_relative(f)
+    outputs = [out]
+    copyright_arg = ""
+    if copyright:
+        outputs.append(copyright)
+        copyright_arg = _package_path(ctx, copyright)
     krun_action(
         ctx,
         root_disk = ctx.file._rootfs,
         inputs = inputs,
-        outputs = [out],
-        command = ["/bin/sh", "/in/build_raylib.sh", _package_path(ctx, out)],
+        outputs = outputs,
+        command = [
+            "/bin/sh",
+            "/in/build_raylib.sh",
+            _package_path(ctx, out),
+            ctx.attr.soname_suffix,
+            archive_name,
+            copyright_arg,
+        ],
         env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
         cpus = 4,
         mem = 4096,
         mnemonic = "RaylibDrm",
         progress_message = "Building %{output} in the build VM",
     )
-    return [DefaultInfo(files = depset([out]))]
+    providers = [DefaultInfo(files = depset([out]))]
+    if copyright:
+        providers.append(OutputGroupInfo(copyright = depset([copyright])))
+    return providers
 
 raylib_library = rule(
     implementation = _raylib_library_impl,
-    doc = "Builds raylib from the launcher's vendored raylib-sys sources as a shared library for DRM with OpenGL ES 3.0.",
+    doc = "Builds raylib as a shared library for DRM with OpenGL ES 3.0, either from the launcher's vendored raylib-sys sources or from a pinned upstream archive.",
     attrs = KRUN_ATTRS | {
+        "archive": attr.label(allow_single_file = True, doc = "Optional upstream raylib tarball; when omitted, uses the launcher's vendored raylib-sys sources."),
+        "copyright_out": attr.output(doc = "Optional copyright notice output file, also exposed via the copyright output group."),
+        "es3_patch": attr.label(default = Label(":raylib-es3.patch"), allow_single_file = True),
         "out": attr.output(mandatory = True),
+        "soname_suffix": attr.string(default = "600"),
         "source_date_epoch": attr.int(default = 1704067200),
         "_crates": attr.label(default = Label("@launcher_crates//:vendor")),
-        "_es3_patch": attr.label(default = Label(":raylib-es3.patch"), allow_single_file = True),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
         "_script": attr.label(default = Label(":build_raylib.sh"), allow_single_file = True),
     },
 )
 
-_FFMPEG_LIBRARIES = ["libavcodec.so.61", "libavformat.so.61", "libavfilter.so.10", "libavutil.so.59"]
+# Private backing libraries for Runtime 1's bundled gstreamer1.0-libav plugin
+# (built with --disable-everything for only the decoders/encoders GStreamer
+# uses; not part of the public app-facing Runtime 1 ABI). SONAMEs track the
+# Debian suite's gstreamer1.0-libav package.
+_FFMPEG_LIBRARIES = ["libavcodec.so.63", "libavformat.so.63", "libavfilter.so.12", "libavutil.so.61"]
 
 def _ffmpeg_libraries_impl(ctx):
     libraries = [ctx.actions.declare_file(ctx.attr.name + "/" + name) for name in _FFMPEG_LIBRARIES]
@@ -73,7 +101,7 @@ ffmpeg_libraries = rule(
     doc = "Builds FFmpeg's shared libraries with its LGPL decoders and encoders and no external libraries. The copyright output group holds the notice.",
     attrs = KRUN_ATTRS | {
         "source_date_epoch": attr.int(default = 1704067200),
-        "_archive": attr.label(default = Label("@ffmpeg//:ffmpeg-7.1.5.tar.xz"), allow_single_file = True),
+        "_archive": attr.label(default = Label("@ffmpeg//:ffmpeg-9.0.2.tar.xz"), allow_single_file = True),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
         "_script": attr.label(default = Label(":build_ffmpeg.sh"), allow_single_file = True),
     },
@@ -85,6 +113,7 @@ def _gizlet_runtime_impl(ctx):
         ctx.file._script: "build_runtime.sh",
         ctx.file._run: "gizlet-run",
         ctx.file._gl_info: "gl-info.c",
+        ctx.file._vk_info: "vk-info.c",
         ctx.file._font_builder: "build_fonts.py",
     }
     for font_input in ctx.files.font_inputs:
@@ -93,8 +122,8 @@ def _gizlet_runtime_impl(ctx):
         inputs[deb] = "debs/" + deb.basename
     for deb in ctx.files.standalone_debs:
         inputs[deb] = "standalone/" + deb.basename
-    for library in ctx.files.libraries:
-        inputs[library] = "libraries/" + library.basename
+    for i, library in enumerate(ctx.files.libraries):
+        inputs[library] = "libraries/%d/%s" % (i, library.basename)
     for target, package in ctx.attr.notices.items():
         files = target.files.to_list()
         if len(files) != 1 or "/" in package or package in ("", ".", ".."):
@@ -131,6 +160,7 @@ gizlet_runtime = rule(
         "out": attr.output(mandatory = True),
         "source_date_epoch": attr.int(default = 1704067200),
         "_gl_info": attr.label(default = Label(":gl-info.c"), allow_single_file = True),
+        "_vk_info": attr.label(default = Label(":vk-info.c"), allow_single_file = True),
         "_font_builder": attr.label(default = Label(":build_fonts.py"), allow_single_file = True),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
         "_run": attr.label(default = Label(":gizlet-run"), allow_single_file = True),

@@ -128,7 +128,7 @@ Press B to go back one level in Launcher Settings. From the category list, B ret
 
 `gizlet run` sends the foreground app SIGTERM, then SIGKILL after three seconds if it is still running. Select and Start belong to the app. `gizlet run` listens for Home presses and also checks the device's held keys at least every 20 ms under normal scheduling. If an app exclusively grabs a device, a tap shorter than the polling interval may be missed. If Home is down when the app starts, release it before pressing again. Apps that keep progress should save it on SIGTERM. [Exit](src/supervise.rs)
 
-While neither holds the display, the LCD shows the kernel's text console. start.sh clears it and hides its cursor, and after boot the kernel prints only critical messages there (`/usr/lib/sysctl.d/gizlet.conf`), so a switch shows black until the app draws its first frame.
+While neither holds the display, the LCD shows the kernel's text console. start.sh clears it and hides its cursor, and the kernel prints no messages there, so a switch shows black until the app draws its first frame. At boot the boot splash holds the LCD instead: the Launcher connects to `/run/gizlet-splash.sock` as it starts, sends `finish` right before it opens the display, waits up to 800 ms for the splash to end into black, and fades Home in from black over 220 ms. [Handoff](src/splash.rs)
 
 On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected at boot. On a computer, run `cargo run --release --bin gizlet-cli -- COMMAND` from `launcher/`. Set `GIZLET_PREFIX` to choose the data root that holds `device/` and `profiles/`; it is `/data` on Gizlet OS. [Commands](src/cli.rs)
 

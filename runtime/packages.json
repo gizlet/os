@@ -1,18 +1,23 @@
 {
- "snapshot": "20261120T000000Z",
- "suite": "trixie",
+ "snapshot": "20261208T000000Z",
+ "suite": "forky",
  "architecture": "arm64",
  "required": false,
  "packages": [
   "libasound2-plugin-bluez",
   "libasound2t64",
   "libc6",
+  "libdisplay-info3",
   "libdrm2",
   "libegl-mesa0",
   "libegl1",
   "libgbm1",
   "libgl1-mesa-dri",
   "libgles2",
+  "libssl3t64",
+  "libvulkan1",
+  "libwayland-client0",
+  "libxcb-shm0",
   "mesa-libgallium",
   "libgstreamer1.0-0",
   "libgstreamer-plugins-base1.0-0",
@@ -42,7 +47,8 @@
   "gstreamer1.0-plugins-base",
   "gstreamer1.0-plugins-good",
   "libgstreamer-plugins-bad1.0-0",
-  "libsoup-3.0-0"
+  "libsoup-3.0-0",
+  "mesa-vulkan-drivers"
  ],
  "prefer": {},
  "exclude": []

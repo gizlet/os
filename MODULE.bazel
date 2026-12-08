@@ -23,9 +23,9 @@ use_repo(krun, "libkrun", "libkrunfw", "rust_std_aarch64_unknown_linux_musl")
 cargo = use_extension("//devops/bazel/cargo:repositories.bzl", "cargo")
 use_repo(cargo, "launcher_crates", "rust_aarch64_linux")
 
-# Debian bookworm arm64 tools for the build VM, pinned by snapshot and SHA-256.
+# Debian bookworm arm64 tools for the build VM, trixie base, and forky runtime, pinned by snapshot and SHA-256.
 debian = use_extension("//devops/bazel/debian:repositories.bzl", "debian")
-use_repo(debian, "debian_bookworm_arm64", "debian_trixie_arm64_base", "debian_trixie_arm64_runtime")
+use_repo(debian, "debian_bookworm_arm64", "debian_trixie_arm64_base", "debian_forky_arm64_runtime")
 
 
 # Pinned upstream sources, one repository per upstream. Boards select from them.
@@ -58,6 +58,9 @@ use_repo(bun, "bun")
 
 ffmpeg = use_extension("//third_party/ffmpeg:repositories.bzl", "ffmpeg")
 use_repo(ffmpeg, "ffmpeg")
+
+raylib = use_extension("//third_party/raylib:repositories.bzl", "raylib")
+use_repo(raylib, "raylib")
 
 pdfium = use_extension("//third_party/pdfium:repositories.bzl", "pdfium")
 use_repo(pdfium, "pdfium")

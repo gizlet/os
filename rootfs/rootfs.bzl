@@ -18,6 +18,7 @@ ROOTFS_FILES = {
     # Its presence tells the Launcher that launcher-release and gizlet-ota-boot follow
     # the system update channel, so Settings can offer it.
     "//rootfs:usr/lib/gizlet/features/system-channel": "usr/lib/gizlet/features/system-channel",
+    "//rootfs:usr/lib/modprobe.d/gizlet-cast.conf": "usr/lib/modprobe.d/gizlet-cast.conf",
     "//rootfs:usr/lib/sysctl.d/gizlet.conf": "usr/lib/sysctl.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/bluealsa.service.d/gizlet.conf": "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/iwd.service.d/gizlet.conf": "usr/lib/systemd/system/iwd.service.d/gizlet.conf",
@@ -27,12 +28,16 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system.conf.d/gizlet.conf": "usr/lib/systemd/system.conf.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/timesyncd.conf.d/gizlet.conf": "usr/lib/systemd/timesyncd.conf.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/gizlet-boot-log.service": "usr/lib/systemd/system/gizlet-boot-log.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-castd.service": "usr/lib/systemd/system/gizlet-castd.service",
     "//rootfs:usr/lib/systemd/system/gizlet-data.service": "usr/lib/systemd/system/gizlet-data.service",
     "//rootfs:usr/lib/systemd/system/gizlet-hostname.service": "usr/lib/systemd/system/gizlet-hostname.service",
     "//rootfs:usr/lib/systemd/system/gizlet-inbox.service": "usr/lib/systemd/system/gizlet-inbox.service",
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.service": "usr/lib/systemd/system/gizlet-late-log.service",
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.timer": "usr/lib/systemd/system/gizlet-late-log.timer",
     "//services/session:gizlet-session.service": "usr/lib/systemd/system/gizlet-session.service",
+    "//services/splash:gizlet-splash.service": "usr/lib/systemd/system/gizlet-splash.service",
+    # Spleen, the bitmap font built into gizlet-splash.
+    "//services/splash:spleen-LICENSE": "usr/share/licenses/gizlet-splash/spleen-LICENSE",
     "//rootfs:usr/lib/systemd/system/gizlet-services.service": "usr/lib/systemd/system/gizlet-services.service",
     "//rootfs:usr/lib/systemd/system/gizlet-ssh.service": "usr/lib/systemd/system/gizlet-ssh.service",
     "//rootfs:usr/lib/systemd/system/gizlet-switches.service": "usr/lib/systemd/system/gizlet-switches.service",
@@ -68,6 +73,7 @@ ROOTFS_EXECUTABLES = {
     "//launcher:start.sh": "usr/lib/gizlet/launcher/start",
     "//rootfs:usr/lib/gizlet/launcher-release": "usr/lib/gizlet/launcher-release",
     "//services/session:booter": "usr/lib/gizlet/gizlet-booter",
+    "//services/splash:splash": "usr/lib/gizlet/gizlet-splash",
 }
 
 ROOTFS_ENABLE = [
@@ -84,6 +90,8 @@ ROOTFS_ENABLE = [
     # The services installed with `gizlet install` that start at boot.
     "gizlet-services.service",
     "gizlet-session.service",
+    # The boot splash, from early boot until the Launcher takes the display.
+    "gizlet-splash.service",
     "gizlet-switches.service",
     "gizlet-var.service",
     # The clock from the network once Wi-Fi is up; the RK817 RTC keeps it across reboots.
@@ -134,4 +142,5 @@ ROOTFS_LICENSES = [
     "gizlet-launcher/Inter-OFL.txt",
     "gizlet-launcher/SpaceGrotesk-OFL.txt",
     "gizlet-launcher/UNICODE-LICENSE.txt",
+    "gizlet-splash/spleen-LICENSE",
 ]

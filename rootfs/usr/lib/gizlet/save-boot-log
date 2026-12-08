@@ -72,12 +72,12 @@ late_state() {
     # Passwords passed on a command line are left out, as the log is shared.
     ps -eo pid,stat,etime,args 2>&1 | sed -E 's/(--passphrase).*/\1 [hidden]/; s/(ssh-password) .*/\1 [hidden]/'
     echo '== display devices'
-    ls -l /dev/dri 2>&1
+    ls -l /dev/dri /dev/fb* 2>&1
     echo '== ssh'
     ls -l /run/gizlet-ssh 2>&1
     mountpoint /etc/shadow 2>&1
     echo '== unit logs'
-    journalctl -b --no-pager -o short-monotonic -u gizlet-session -u gizlet-switches -u gizlet-ssh -u ssh -u iwd 2>&1 | tail -n 80
+    journalctl -b --no-pager -o short-monotonic -u gizlet-splash -u gizlet-session -u gizlet-switches -u gizlet-ssh -u ssh -u iwd 2>&1 | tail -n 80
     if mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || [ -d /sys/kernel/debug/regulator ]; then
         echo '== regulator summary'
         cat /sys/kernel/debug/regulator/regulator_summary 2>/dev/null

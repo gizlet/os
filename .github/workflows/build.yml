@@ -122,6 +122,13 @@ jobs:
             printf 'common --repository_cache="%s/repository"\n' "$BAZEL_CACHE_DIR"
           } >> "$HOME/.bazelrc"
 
+      # The boot splash's drawing and timeline, built for and run on the runner.
+      # This file runs from main, so a pull request from before the splash
+      # has no services/splash to test.
+      - name: Test the boot splash
+        if: hashFiles('services/splash/BUILD.bazel') != ''
+        run: bazel test --test_output=errors //services/splash:render_test //services/splash:timeline_test
+
       - name: Build the system card image
         run: bazel build --config=r36 //targets/sd_image/gameconsole/r36:gizlet-os-r36
 

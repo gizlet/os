@@ -164,15 +164,34 @@ def main():
     runtime = work / "runtime-1.sqfs"
     run("debugfs", "-R", f"dump /device/runtime/1.sqfs {runtime}", data)
     listing = output("unsquashfs", "-l", runtime)
-    for path in ("lib/ld-linux-aarch64.so.1", "lib/libEGL.so.1", "lib/libGLESv2.so.2", "lib/libgbm.so.1",
-                 "lib/libraylib.so.600", "lib/dri/rockchip_dri.so",
+    for path in ("lib/ld-linux-aarch64.so.1", "lib/libssl.so.3", "lib/libcrypto.so.3",
+                 "lib/libEGL.so.1", "lib/libGLESv2.so.2", "lib/libgbm.so.1",
+                 "lib/libvulkan.so.1", "lib/libvulkan_panfrost.so", "lib/libvulkan_lvp.so",
+                 "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/dri/rockchip_dri.so",
                  "lib/alsa-lib/libasound_module_pcm_bluealsa.so", "lib/alsa-lib/libasound_module_ctl_bluealsa.so",
-                 "share/glvnd/egl_vendor.d/50_mesa.json", "bin/gizlet-run", "bin/gizlet-gl-info",
+                 "share/glvnd/egl_vendor.d/50_mesa.json",
+                 "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/lvp_icd.json",
+                 "share/doc/raylib-6.2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
+                 "share/doc/libssl3t64/copyright",
+                 "bin/gizlet-run", "bin/gizlet-gl-info", "bin/gizlet-vk-info",
                  "share/fonts/GizletSans-Regular.ttf", "share/fonts/GizletSans-Bold.ttf",
                  "share/fonts/phosphor-icons.json", "share/fonts/NOTICE.txt",
                  "share/fonts/Atkinson-OFL.txt", "share/fonts/Noto-OFL.txt", "share/fonts/Phosphor-MIT.txt"):
         assert f"squashfs-root/{path}\n" in listing, f"runtime 1 lacks {path}"
     assert any("_dri.so" in line and "panfrost" in line for line in listing.splitlines()), "runtime 1 lacks Panfrost"
+    for icd, so in (("panfrost_icd.json", "libvulkan_panfrost.so"), ("lvp_icd.json", "libvulkan_lvp.so")):
+        manifest = json.loads(output("unsquashfs", "-cat", runtime, f"share/vulkan/icd.d/{icd}"))
+        assert manifest["ICD"]["library_path"] == f"../../../lib/{so}", f"{icd}: {manifest}"
+    raylib62_extract = work / "raylib62"
+    run("unsquashfs", "-no-progress", "-d", raylib62_extract, runtime, "lib/libraylib.so.620",
+        "share/doc/raylib-6.2/copyright", stdout=subprocess.DEVNULL)
+    raylib62_dyn = output("readelf", "-dW", raylib62_extract / "lib/libraylib.so.620")
+    assert "[libraylib.so.620]" in raylib62_dyn and "(SONAME)" in raylib62_dyn, raylib62_dyn
+    assert "libEGL.so.1" in raylib62_dyn, raylib62_dyn
+    raylib62_syms = output("readelf", "--dyn-syms", "-W", raylib62_extract / "lib/libraylib.so.620")
+    for sym in ("InitWindow", "CloseWindow", "rlGetVersion"):
+        assert f" {sym}\n" in raylib62_syms or f" {sym}@" in raylib62_syms, f"libraylib.so.620 lacks {sym}"
+    assert (raylib62_extract / "share/doc/raylib-6.2/copyright").stat().st_size > 0, "raylib 6.2 copyright empty"
 
     squashfs = work / "root.sqfs"
     extract(image, *parts["root"][1:], squashfs)
@@ -187,8 +206,14 @@ def main():
                   "multi-user.target.wants/gizlet-switches.service",
                   "multi-user.target.wants/gizlet-services.service",
                   "multi-user.target.wants/gizlet-inbox.service",
+                  "sysinit.target.wants/gizlet-splash.service",
                   "timers.target.wants/gizlet-late-log.timer"):
         assert (systemd / wants).is_symlink(), f"{wants} is enabled"
+    # The boot splash starts beside the early mounts and needs neither the data partition nor runtime 1.
+    splash_unit = (root / "usr/lib/systemd/system/gizlet-splash.service").read_text()
+    for setting in ("DefaultDependencies=no", "Before=gizlet-var.service gizlet-data.service", "Type=notify",
+                    "ExecStart=/usr/lib/gizlet/gizlet-splash", "WantedBy=sysinit.target"):
+        assert setting in splash_unit, f"gizlet-splash.service lacks {setting}"
     # WiFi and ssh start at boot only when turned on in the launcher (gizlet-switch).
     for wants in ("multi-user.target.wants/ssh.service", "multi-user.target.wants/iwd.service"):
         assert not (systemd / wants).is_symlink(), f"{wants} starts at boot"
@@ -224,6 +249,15 @@ def main():
         assert (root / tool).exists(), f"/{tool}"
     esp_conf = (root / "usr/lib/modprobe.d/esp-hosted.conf").read_text()
     assert "options esp32_usb radio_service=bt" in esp_conf, esp_conf
+    aic_conf = (root / "usr/lib/modprobe.d/aic8800dc.conf").read_text()
+    assert "options aic_load_fw aic_fw_path=/lib/firmware/aic8800" in aic_conf, aic_conf
+    assert "options aic8800_fdrv ps_on=0 use_2040=0" in aic_conf, aic_conf
+    cast_modprobe = (root / "usr/lib/modprobe.d/gizlet-cast.conf").read_text()
+    assert "options snd-aloop index=4 pcm_substreams=1" in cast_modprobe, cast_modprobe
+    castd_unit = (units / "gizlet-castd.service").read_text()
+    assert "ExecStart=/usr/lib/gizlet/launcher-release start --castd" in castd_unit, castd_unit
+    assert "Nice=10" in castd_unit, castd_unit
+    assert not (systemd / "multi-user.target.wants/gizlet-castd.service").is_symlink(), "gizlet-castd starts on demand"
     for route_conf in ("usr/lib/systemd/system/iwd.service.d/r36max2-route.conf",
                        "usr/lib/systemd/system/iwd.service.d/r36v30-route.conf"):
         route_text = (root / route_conf).read_text()
@@ -254,7 +288,7 @@ def main():
     assert not list((root / "etc/ssh").glob("ssh_host_*")), "the image carries ssh host keys"
     assert (root / "etc/machine-id").read_text() == "", "the image carries a machine ID"
     for script in ("boot-session", "gizlet-boot-device", "gizlet-mount-data", "gizlet-runtime", "gizlet-ssh", "gizlet-setup", "gizlet-switch",
-                   "gizlet-var", "save-boot-log", "gizlet-booter", "launcher-release", "launcher/start",
+                   "gizlet-var", "save-boot-log", "gizlet-booter", "gizlet-splash", "launcher-release", "launcher/start",
                    "launcher/bin/gizlet-launcher", "launcher/bin/cli"):
         assert (root / "usr/lib/gizlet" / script).stat().st_mode & 0o111, f"/usr/lib/gizlet/{script} is executable"
     assert os.readlink(root / "usr/bin/gizlet") == "/usr/lib/gizlet/launcher-release"
@@ -311,6 +345,8 @@ def main():
     for modalias, module_name in expected_modules:
         deps = output("modprobe", "-d", root, "-S", release, "--show-depends", modalias)
         assert f"/{module_name}" in deps, f"{modalias} did not resolve to {module_name}: {deps}"
+    aloop_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "snd-aloop")
+    assert "/snd-aloop.ko" in aloop_deps, f"snd-aloop missing: {aloop_deps}"
     # Every declared firmware file of in-tree wireless and r8152 modules is installed and non-empty
     # (ignoring PCIe-only mt7610e.bin shared with mt76x0u and non-existent legacy rtl8723bu_bt.bin).
     fw_root = (root / "usr/lib/firmware").resolve()
@@ -354,13 +390,13 @@ def main():
     for package in ("libc6", "systemd", "openssh-server", "iwd", "bluez", "bluez-alsa-utils", "libasound2-plugin-bluez"):
         assert (root / "usr/share/doc" / package / "copyright").stat().st_size > 0, f"{package} copyright notice"
     assert (root / "usr/lib/gizlet/gizlet-booter").read_bytes() == booter.read_bytes(), "installed Booter differs from the build"
-    for executable in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/launcher/bin/gizlet-launcher",
+    for executable in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/gizlet-splash", "usr/lib/gizlet/launcher/bin/gizlet-launcher",
                        "usr/lib/gizlet/launcher/bin/cli", "usr/bin/bun"):
         assert "AArch64" in output("readelf", "-h", root / executable), f"/{executable} is AArch64"
     cli_libraries = output("readelf", "-dW", root / "usr/lib/gizlet/launcher/bin/cli")
     assert "libraylib" not in cli_libraries, "the CLI runs without the launcher runtime"
-    booter_path = "usr/lib/gizlet/gizlet-booter"
-    assert "INTERP" not in output("readelf", "-lW", root / booter_path), f"/{booter_path} requires a dynamic loader"
+    for static in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/gizlet-splash"):
+        assert "INTERP" not in output("readelf", "-lW", root / static), f"/{static} requires a dynamic loader"
     # The launcher runs against runtime 1, which has every library it needs, raylib among them.
     needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", output("readelf", "-dW", root / "usr/lib/gizlet/launcher/bin/gizlet-launcher"))
     assert "libraylib.so.600" in needed, needed

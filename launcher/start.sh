@@ -12,7 +12,10 @@
 #
 # Between the two, the LCD shows the kernel's text console. It is cleared
 # once here, with its cursor hidden, so a switch shows black rather than old
-# boot messages; the kernel prints only serious ones after boot (sysctl.d).
+# boot messages; the kernel prints none there on cards whose boot.scr leaves
+# out tty0, and only serious ones after boot on older cards (sysctl.d).
+# While the boot splash runs (its socket exists) the console is the splash's:
+# it clears the console itself when the Launcher asks it to finish.
 dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
 launcher=$dir/bin/gizlet-launcher
 cli=$dir/bin/cli
@@ -45,7 +48,9 @@ if [ ! -e /usr/lib/systemd/system/gizlet-volume-keys@.service ]; then
         break
     done
 fi
-printf '\033[2J\033[H\033[?25l' 2>/dev/null > /dev/tty1 || :
+if [ ! -S /run/gizlet-splash.sock ]; then
+    printf '\033[2J\033[H\033[?25l' 2>/dev/null > /dev/tty1 || :
+fi
 rm -f /run/gizlet-launcher-return.json
 while :; do
     rm -f "$request"

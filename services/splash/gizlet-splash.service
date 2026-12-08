@@ -1,0 +1,23 @@
+[Unit]
+Description=Gizlet OS boot splash on the LCD until the Launcher takes over
+# Early and beside the mounts: it needs neither the data partition nor Gizlet
+# runtime 1. It is ready (Type=notify) as soon as /run/gizlet-splash.sock
+# exists, before it opens the framebuffer, so the units after it find the
+# socket without waiting for the display. It ends itself on finish or stop
+# over the socket, or after 45 s; see splash.c.
+DefaultDependencies=no
+After=systemd-journald.socket
+Before=gizlet-var.service gizlet-data.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/gizlet/gizlet-splash
+# Readiness takes milliseconds; a splash that never gets there holds up the
+# boot no longer than this.
+TimeoutStartSec=3
+# On SIGTERM it clears the screen and exits.
+TimeoutStopSec=3
+
+[Install]
+WantedBy=sysinit.target

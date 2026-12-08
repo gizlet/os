@@ -65,11 +65,42 @@ impl Found {
     }
 }
 
-/// The IPv4 addresses of the interfaces that are up and can multicast, but
-/// not loopback: a query goes out on each, as a printer may be on any of
-/// them while the default route leads elsewhere, as through a VPN.
+/// A generic service instance discovered over mDNS.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceInstance {
+    /// Service type (lowercase), e.g. `_airplay._tcp.local`.
+    pub service: String,
+    /// Instance label (display name), e.g. `MiProjA1-45791`.
+    pub name: String,
+    /// Target host name without trailing dot, e.g. `MiProjA1.local`.
+    pub host: String,
+    pub address: Option<Ipv4Addr>,
+    pub port: u16,
+    /// Lowercased TXT key -> raw value.
+    pub txt: BTreeMap<String, String>,
+}
+
 #[cfg(unix)]
-fn interfaces() -> Vec<Ipv4Addr> {
+fn is_tunnel_interface(name: &str) -> bool {
+    name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("tailscale")
+        || name.starts_with("utun")
+        || name.starts_with("wg")
+}
+
+/// Returns whether an IPv4 interface address is eligible for LAN multicast
+/// discovery. Preserves link-local (`169.254.0.0/16`) AutoIP links such as
+/// directly connected Ethernet printers without DHCP.
+fn is_eligible_multicast_ip(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified()
+}
+
+/// The IPv4 addresses of physical interfaces that are up and can multicast,
+/// excluding loopback and VPN/tunnel interfaces (`tun*`, `tap*`, `tailscale*`,
+/// `utun*`, `wg*`) so LAN mDNS queries never route into a VPN tunnel.
+#[cfg(unix)]
+pub(crate) fn physical_interfaces() -> Vec<Ipv4Addr> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills a list that freeifaddrs releases; entries are read only in between.
@@ -82,10 +113,22 @@ fn interfaces() -> Vec<Ipv4Addr> {
             let e = &*entry;
             let flags = e.ifa_flags as libc::c_int;
             let wanted = libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_MULTICAST;
-            if flags & wanted == wanted && flags & libc::IFF_LOOPBACK == 0 && !e.ifa_addr.is_null() && (*e.ifa_addr).sa_family as libc::c_int == libc::AF_INET {
+            let skip_flags = libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT;
+            let is_tunnel = if !e.ifa_name.is_null() {
+                let name = std::ffi::CStr::from_ptr(e.ifa_name).to_string_lossy();
+                is_tunnel_interface(&name)
+            } else {
+                false
+            };
+            if flags & wanted == wanted
+                && flags & skip_flags == 0
+                && !is_tunnel
+                && !e.ifa_addr.is_null()
+                && (*e.ifa_addr).sa_family as libc::c_int == libc::AF_INET
+            {
                 let address = &*(e.ifa_addr as *const libc::sockaddr_in);
                 let ip = Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));
-                if !found.contains(&ip) {
+                if is_eligible_multicast_ip(ip) && !found.contains(&ip) {
                     found.push(ip);
                 }
             }
@@ -97,7 +140,7 @@ fn interfaces() -> Vec<Ipv4Addr> {
 }
 
 #[cfg(not(unix))]
-fn interfaces() -> Vec<Ipv4Addr> {
+pub(crate) fn physical_interfaces() -> Vec<Ipv4Addr> {
     Vec::new()
 }
 
@@ -124,37 +167,55 @@ fn multicast_from(_socket: &UdpSocket, _address: &Ipv4Addr) -> std::io::Result<(
     Ok(())
 }
 
-/// Asks the network for IPP printers and returns those that answer within `wait`.
-pub fn browse(wait: Duration) -> Result<Vec<Found>, String> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("cannot search the network: {e}"))?;
-    let _ = socket.set_multicast_ttl_v4(255);
+/// Asks the local network for the given mDNS service types (e.g.
+/// `["_airplay._tcp.local"]`) across every physical non-tunnel IPv4 interface
+/// and returns all instances that answer within `wait`.
+pub fn browse_services(service_types: &[&str], wait: Duration) -> Result<Vec<ServiceInstance>, String> {
+    let wanted: BTreeSet<String> = service_types.iter().map(|s| s.to_lowercase()).collect();
     let destination = SocketAddrV4::new(GROUP, PORT);
-    let interfaces = interfaces();
-    // A query reaches the network on at least one interface.
+    let interfaces = physical_interfaces();
+
+    // Open one socket bound to each physical interface IP so both the outbound
+    // multicast source IP and unicast replies stay on the LAN interface even
+    // when a VPN / Tailscale tunnel holds the default route.
+    let mut sockets: Vec<UdpSocket> = Vec::new();
+    for ip in &interfaces {
+        if let Ok(sock) = UdpSocket::bind((*ip, 0)) {
+            let _ = sock.set_multicast_ttl_v4(255);
+            let _ = multicast_from(&sock, ip);
+            let _ = sock.set_nonblocking(true);
+            sockets.push(sock);
+        }
+    }
+    if sockets.is_empty() {
+        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("cannot search the network: {e}"))?;
+        let _ = sock.set_multicast_ttl_v4(255);
+        let _ = sock.set_nonblocking(true);
+        sockets.push(sock);
+    }
+
     let ask = |questions: &[(String, u16)]| -> Result<(), String> {
         let packet = query(questions);
         let mut last = None;
         let mut sent = false;
-        for interface in &interfaces {
-            let result = multicast_from(&socket, interface).and_then(|_| socket.send_to(&packet, destination));
-            match result {
+        for sock in &sockets {
+            match sock.send_to(&packet, destination) {
                 Ok(_) => sent = true,
                 Err(e) => last = Some(e),
             }
         }
         if !sent {
-            let result = socket.send_to(&packet, destination);
-            if let Err(e) = result {
-                return Err(format!("cannot search the network: {}", last.unwrap_or(e)));
+            if let Some(e) = last {
+                return Err(format!("cannot search the network: {e}"));
             }
         }
         Ok(())
     };
-    let services = [(IPP.to_string(), TYPE_PTR), (IPPS.to_string(), TYPE_PTR)];
-    let mut records = Records::default();
+
+    let services: Vec<(String, u16)> = service_types.iter().map(|s| ((*s).to_string(), TYPE_PTR)).collect();
+    let mut records = Records::for_services(wanted);
     let start = Instant::now();
     let mut buf = [0u8; 9000];
-    // Ask three times, as answers are lost on Wi-Fi, then ask for what is still missing.
     let mut asked = 0;
     let mut followed = false;
     loop {
@@ -175,13 +236,81 @@ pub fn browse(wait: Duration) -> Result<Vec<Found>, String> {
                 }
             }
         }
-        let left = wait.saturating_sub(start.elapsed()).min(Duration::from_millis(200)).max(Duration::from_millis(10));
-        let _ = socket.set_read_timeout(Some(left));
-        if let Ok((n, _)) = socket.recv_from(&mut buf) {
-            records.read(&buf[..n]);
+        let mut got_any = false;
+        for sock in &sockets {
+            while let Ok((n, _)) = sock.recv_from(&mut buf) {
+                records.read(&buf[..n]);
+                got_any = true;
+            }
+        }
+        if !got_any {
+            let left = wait.saturating_sub(start.elapsed()).min(Duration::from_millis(25));
+            if !left.is_zero() {
+                std::thread::sleep(left);
+            }
         }
     }
-    Ok(records.found())
+    Ok(records.instances_found())
+}
+
+/// Asks the network for IPP printers and returns those that answer within `wait`.
+pub fn browse(wait: Duration) -> Result<Vec<Found>, String> {
+    let raw = browse_services(&[IPP, IPPS], wait)?;
+    Ok(printers_from_instances(raw))
+}
+
+fn printers_from_instances(instances: Vec<ServiceInstance>) -> Vec<Found> {
+    let mut printers: Vec<Found> = Vec::new();
+    for inst in instances {
+        let secure = inst.service == IPPS;
+        let uuid = inst.txt.get("uuid").cloned().unwrap_or_default().to_lowercase();
+        let resource = inst.txt.get("rp").cloned().unwrap_or_else(|| "ipp/print".into());
+        let same = |p: &Found| {
+            if !uuid.is_empty() && !p.uuid.is_empty() {
+                p.uuid == uuid
+            } else {
+                p.host.eq_ignore_ascii_case(&inst.host) && p.resource == resource
+            }
+        };
+        let index = match printers.iter().position(same) {
+            Some(index) => index,
+            None => {
+                let formats: Vec<String> = inst
+                    .txt
+                    .get("pdl")
+                    .map(|p| p.split(',').map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty()).collect())
+                    .unwrap_or_default();
+                let flag = |key: &str| inst.txt.get(key).is_some_and(|v| v.eq_ignore_ascii_case("t"));
+                let urf = inst.txt.get("urf").is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
+                printers.push(Found {
+                    name: inst.name,
+                    host: inst.host,
+                    address: inst.address,
+                    resource,
+                    make_model: inst.txt.get("ty").cloned().unwrap_or_default(),
+                    uuid,
+                    airprint: urf || formats.iter().any(|f| f == "image/urf"),
+                    everywhere: formats.iter().any(|f| f == "image/pwg-raster"),
+                    formats,
+                    color: flag("color"),
+                    duplex: flag("duplex"),
+                    ..Found::default()
+                });
+                printers.len() - 1
+            }
+        };
+        let printer = &mut printers[index];
+        if printer.address.is_none() {
+            printer.address = inst.address;
+        }
+        if secure {
+            printer.ipps_port = Some(inst.port);
+        } else {
+            printer.ipp_port = Some(inst.port);
+        }
+    }
+    printers.sort_by_key(|p| p.name.to_lowercase());
+    printers
 }
 
 fn query(questions: &[(String, u16)]) -> Vec<u8> {
@@ -221,19 +350,37 @@ fn join_name(labels: &[String]) -> String {
     labels.iter().map(|l| l.replace('\\', "\\\\").replace('.', "\\.")).collect::<Vec<_>>().join(".")
 }
 
-#[derive(Default)]
 struct Records {
+    /// Service types accepted for PTR records (lowercase).
+    wanted_services: BTreeSet<String>,
     /// Instance names under each service type.
     instances: BTreeMap<String, BTreeSet<String>>,
     /// Instance → (host, port).
     srv: HashMap<String, (String, u16)>,
     txt: HashMap<String, BTreeMap<String, String>>,
     a: HashMap<String, Ipv4Addr>,
-    /// Lowercase name → the name as the printer wrote it.
+    /// Lowercase name → the name as the device wrote it.
     names: HashMap<String, String>,
 }
 
+impl Default for Records {
+    fn default() -> Self {
+        Self::for_services([IPP.to_string(), IPPS.to_string()].into_iter().collect())
+    }
+}
+
 impl Records {
+    fn for_services(wanted_services: BTreeSet<String>) -> Self {
+        Records {
+            wanted_services,
+            instances: BTreeMap::new(),
+            srv: HashMap::new(),
+            txt: HashMap::new(),
+            a: HashMap::new(),
+            names: HashMap::new(),
+        }
+    }
+
     fn key(&mut self, name: &str) -> String {
         let key = name.to_lowercase();
         self.names.entry(key.clone()).or_insert_with(|| name.to_string());
@@ -245,7 +392,7 @@ impl Records {
         for record in records {
             let owner = self.key(&record.name);
             match record.data {
-                Data::Ptr(target) if owner == IPP || owner == IPPS => {
+                Data::Ptr(target) if self.wanted_services.contains(&owner) => {
                     let target = self.key(&target);
                     self.instances.entry(owner).or_default().insert(target);
                 }
@@ -285,56 +432,29 @@ impl Records {
         questions
     }
 
-    fn found(&self) -> Vec<Found> {
-        let mut printers: Vec<Found> = Vec::new();
+    fn instances_found(&self) -> Vec<ServiceInstance> {
+        let mut out = Vec::new();
         for (service, instances) in &self.instances {
-            let secure = service == IPPS;
             for instance in instances {
                 let Some((host, port)) = self.srv.get(instance) else { continue };
                 let txt = self.txt.get(instance).cloned().unwrap_or_default();
                 let label = self.names.get(instance).map(|n| split_name(n)).and_then(|l| l.into_iter().next()).unwrap_or_default();
-                let uuid = txt.get("uuid").cloned().unwrap_or_default().to_lowercase();
-                let resource = txt.get("rp").cloned().unwrap_or_else(|| "ipp/print".into());
-                let same = |p: &Found| {
-                    if !uuid.is_empty() && !p.uuid.is_empty() {
-                        p.uuid == uuid
-                    } else {
-                        p.host.eq_ignore_ascii_case(host) && p.resource == resource
-                    }
-                };
-                let index = match printers.iter().position(same) {
-                    Some(index) => index,
-                    None => {
-                        let formats: Vec<String> = txt.get("pdl").map(|p| p.split(',').map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty()).collect()).unwrap_or_default();
-                        let flag = |key: &str| txt.get(key).is_some_and(|v| v.eq_ignore_ascii_case("t"));
-                        let urf = txt.get("urf").is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
-                        printers.push(Found {
-                            name: label.clone(),
-                            host: host.clone(),
-                            address: self.a.get(&host.to_lowercase()).copied(),
-                            resource: resource.clone(),
-                            make_model: txt.get("ty").cloned().unwrap_or_default(),
-                            uuid: uuid.clone(),
-                            airprint: urf || formats.iter().any(|f| f == "image/urf"),
-                            everywhere: formats.iter().any(|f| f == "image/pwg-raster"),
-                            formats,
-                            color: flag("color"),
-                            duplex: flag("duplex"),
-                            ..Found::default()
-                        });
-                        printers.len() - 1
-                    }
-                };
-                let printer = &mut printers[index];
-                if secure {
-                    printer.ipps_port = Some(*port);
-                } else {
-                    printer.ipp_port = Some(*port);
-                }
+                out.push(ServiceInstance {
+                    service: service.clone(),
+                    name: label,
+                    host: host.clone(),
+                    address: self.a.get(&host.to_lowercase()).copied(),
+                    port: *port,
+                    txt,
+                });
             }
         }
-        printers.sort_by_key(|p| p.name.to_lowercase());
-        printers
+        out
+    }
+
+    #[cfg(test)]
+    fn found(&self) -> Vec<Found> {
+        printers_from_instances(self.instances_found())
     }
 }
 
@@ -518,5 +638,22 @@ mod tests {
         let name = join_name(&["Office v2.1".into(), "_ipp".into(), "_tcp".into(), "local".into()]);
         assert_eq!(name, "Office v2\\.1._ipp._tcp.local");
         assert_eq!(split_name(&name), ["Office v2.1", "_ipp", "_tcp", "local"]);
+    }
+
+    #[test]
+    fn multicast_interface_filter_keeps_link_local_and_skips_loopback_and_tunnels() {
+        assert!(is_eligible_multicast_ip(Ipv4Addr::new(169, 254, 12, 34)));
+        assert!(is_eligible_multicast_ip(Ipv4Addr::new(192, 168, 1, 50)));
+        assert!(!is_eligible_multicast_ip(Ipv4Addr::LOCALHOST));
+        assert!(!is_eligible_multicast_ip(Ipv4Addr::UNSPECIFIED));
+        #[cfg(unix)]
+        {
+            assert!(is_tunnel_interface("tun0"));
+            assert!(is_tunnel_interface("tailscale0"));
+            assert!(is_tunnel_interface("wg0"));
+            assert!(is_tunnel_interface("utun4"));
+            assert!(!is_tunnel_interface("eth0"));
+            assert!(!is_tunnel_interface("wlan0"));
+        }
     }
 }

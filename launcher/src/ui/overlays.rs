@@ -206,3 +206,77 @@ pub fn keyboard(p: &mut Painter, app: &App) {
         x -= 60.0;
     }
 }
+
+/// 4-digit D-pad PIN prompt for AirPlay 2 screen pairing.
+pub fn cast_pin(p: &mut Painter, app: &App) {
+    let Some(pin) = &app.cast_pin else { return };
+    let pal = p.colors();
+    let t = ease_out(((app.time - pin.opened) as f32) / 0.18);
+    p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(pal.scrim, t));
+
+    let w = 560.0f32.min(p.w - 80.0);
+    let h = 336.0;
+    let x = p.w / 2.0 - w / 2.0;
+    let y = (p.h - chrome::BOTTOM_H) / 2.0 - h / 2.0 + (1.0 - t) * 24.0;
+
+    p.shadow(x, y, w, h, 22.0, 24.0, t);
+    p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
+
+    let cx = x + w / 2.0;
+    p.text_center(app.t(T::CastPinTitle), cx, y + 48.0, 28.0, Weight::Display, pal.on_surface);
+    let subtitle = T::CastPinBody.fmt(app.lang(), &[&pin.device_name]);
+    let subtitle = p.fit(&subtitle, w - 64.0, 21.0, Weight::Regular);
+    p.text_center(&subtitle, cx, y + 86.0, 21.0, Weight::Regular, pal.on_surface_variant);
+
+    // 4 digit boxes centered horizontally
+    let box_w = 78.0;
+    let box_h = 96.0;
+    let gap = 20.0;
+    let total_w = box_w * 4.0 + gap * 3.0;
+    let start_x = cx - total_w / 2.0;
+    let box_y = y + 132.0;
+    for i in 0..4 {
+        let bx = start_x + i as f32 * (box_w + gap);
+        let focused = !pin.submitting && i == pin.cursor;
+        let bg = if focused { pal.surface_variant } else { alpha(pal.outline, 0.35) };
+        p.rect(bx, box_y, box_w, box_h, 16.0, bg);
+        if focused {
+            focus_ring(p, bx, box_y, box_w, box_h, 16.0, -3.0);
+            let arrow_c = pal.primary;
+            let acx = bx + box_w / 2.0;
+            // Subtle up/down triangles indicating D-pad digit adjustment
+            p.line(acx - 7.0, box_y - 10.0, acx, box_y - 17.0, 2.5, arrow_c);
+            p.line(acx, box_y - 17.0, acx + 7.0, box_y - 10.0, 2.5, arrow_c);
+            p.line(acx - 7.0, box_y + box_h + 10.0, acx, box_y + box_h + 17.0, 2.5, arrow_c);
+            p.line(acx, box_y + box_h + 17.0, acx + 7.0, box_y + box_h + 10.0, 2.5, arrow_c);
+        }
+        let digit = pin.digits[i].to_string();
+        let fg = if focused { pal.primary } else { pal.on_surface };
+        p.text_center(&digit, bx + box_w / 2.0, box_y + box_h / 2.0, 42.0, Weight::Display, fg);
+    }
+
+    let footer_y = box_y + box_h + 52.0;
+    if pin.submitting {
+        let label = app.t(T::CastPinSubmitting);
+        let tw = p.measure(label, 22.0, Weight::Regular);
+        icons::spinner(p, cx - tw / 2.0 - 18.0, footer_y, 10.0, 2.5, pal.primary);
+        p.text_mid(label, cx - tw / 2.0, footer_y, 22.0, Weight::Regular, pal.on_surface_variant);
+    } else if let Some(err) = &pin.error {
+        let msg = p.fit(err, w - 64.0, 21.0, Weight::Bold);
+        p.text_center(&msg, cx, footer_y, 21.0, Weight::Bold, pal.error);
+    }
+
+    // Bottom hints
+    p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.background_bottom);
+    p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
+    chrome::hints(
+        p,
+        app,
+        &[
+            ("↑↓", app.t(T::CastPinDigitHint)),
+            ("←→", app.t(T::CastPinMoveHint)),
+            ("B", app.t(T::Cancel)),
+            ("A", app.t(T::Ok)),
+        ],
+    );
+}

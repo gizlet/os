@@ -122,7 +122,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if in_content {
         match items.get(sel).map(|i| (&i.id, &i.value)) {
             Some((ItemId::StoreCancel(_), _)) => hints.push(("A", app.t(T::StoreCancelDownload))),
-            Some((_, ItemValue::Slider(_))) | Some((ItemId::Theme | ItemId::SleepAfter | ItemId::PrintPaper, _)) => hints.push(("←→", app.t(T::Change))),
+            Some((_, ItemValue::Slider(_)))
+            | Some((ItemId::Theme | ItemId::SleepAfter | ItemId::PrintPaper | ItemId::CastQuality | ItemId::CastAudioMode, _)) => {
+                hints.push(("←→", app.t(T::Change)))
+            }
             Some((ItemId::None, _)) | None => {}
             Some((ItemId::WifiNetwork(_), ItemValue::Network { status: Some(_), .. })) => {
                 hints.push(("X", app.t(T::WifiForget)));
@@ -139,6 +142,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         if cat == Category::Usb {
             hints.insert(1, ("Y", app.t(T::Refresh)));
+        }
+        if cat == Category::Display && !app.cast.is_casting() && !app.cast.is_connecting() && !app.cast.scanning {
+            hints.insert(1, ("X", app.t(T::CastScan)));
         }
     } else {
         hints.push(("A", app.t(T::Select)));
@@ -168,7 +174,12 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
                 None => Some(web.into()),
             }
         }
-        Category::Display => Some(app.t(if app.settings.theme == Theme::Dark { T::ThemeDark } else { T::ThemeLight }).into()),
+        Category::Display => Some(
+            app.cast
+                .active_device()
+                .map(|dev| dev.name.clone())
+                .unwrap_or_else(|| app.t(if app.settings.theme == Theme::Dark { T::ThemeDark } else { T::ThemeLight }).into()),
+        ),
         Category::Sound => Some(format!("{:.0}%", *snapshot?.volume.as_ref().ok()? * 100.0)),
         Category::Battery if app.settings.battery_percent => Some(format!("{}%", snapshot?.battery.as_ref().ok()?.percent)),
         Category::Usb => {
@@ -382,7 +393,11 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             }
         }
         ItemValue::Button => {
-            let c = if matches!(item.id, ItemId::WifiDisconnect | ItemId::PackageUninstall(_)) { pal.error } else { pal.primary };
+            let c = if matches!(item.id, ItemId::WifiDisconnect | ItemId::PackageUninstall(_) | ItemId::CastDisconnect) {
+                pal.error
+            } else {
+                pal.primary
+            };
             p.text_mid(&item.label, label_x, cy, size, Weight::Bold, c);
             icons::chevron(p, right - 8.0, cy, 22.0, true, alpha(pal.on_surface_variant, 0.8));
         }
@@ -470,6 +485,25 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
         }
         ItemValue::Bluetooth { kind, status, highlight, busy } => {
             bt_device_icon(p, *kind, label_x + 14.0, cy, 24.0, pal.on_surface, pal.surface);
+            let name_x = label_x + 44.0;
+            let mut name_right = right;
+            if !status.is_empty() {
+                let c = if *highlight { pal.success } else { pal.on_surface_variant };
+                let sw = p.measure(status, 21.0, Weight::Regular);
+                p.text_mid(status, name_right - sw, cy, 21.0, Weight::Regular, c);
+                if *busy {
+                    icons::spinner(p, name_right - sw - 18.0, cy, 9.0, 2.5, pal.primary);
+                    name_right -= 24.0;
+                }
+                name_right -= sw + 20.0;
+            }
+            let name = p.fit(&item.label, (name_right - name_x).max(60.0), size, Weight::Regular);
+            p.text_mid(&name, name_x, cy, size, Weight::Regular, pal.on_surface);
+        }
+        ItemValue::CastDevice { status, highlight, busy } => {
+            let icon_bg = if focused { pal.surface_variant } else { pal.surface };
+            let icon_fg = if *highlight { pal.primary } else { pal.on_surface };
+            chrome::cast_glyph(p, label_x + 14.0, cy, 25.0, icon_fg, icon_bg);
             let name_x = label_x + 44.0;
             let mut name_right = right;
             if !status.is_empty() {

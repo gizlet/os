@@ -416,6 +416,13 @@ def check_apps(console):
     console.enter("cat /proc/sys/kernel/printk")
     console.expect(b"\r\n3\t4\t1\t7\r\n")
     console.expect(PROMPT)
+    # The kernel provides /dev/fb*, which the boot splash draws on (QEMU's virt machine has no display).
+    expect_lines(console, "awk '$2 == \"fb\" { print \"fb-major-\" $1 }' /proc/devices", b"fb-major-29")
+    # Without a framebuffer the boot splash exits at once, and stopping it then does nothing.
+    expect_lines(console, "systemctl show -P Result gizlet-splash; "
+                          "journalctl -b -o cat -u gizlet-splash | grep -x 'gizlet-splash: no framebuffer; nothing to show'; "
+                          "[ -e /run/gizlet-splash.sock ] || echo no-socket; /usr/lib/gizlet/gizlet-splash stop; echo status-$?",
+                 b"success", b"gizlet-splash: no framebuffer; nothing to show", b"no-socket", b"status-0")
     console.enter("bun -e 'process.stdout.write(String(6 * 7) + \"\\n\")'")
     console.expect(b"\r\n42\r\n")
     console.expect(PROMPT)
@@ -2069,9 +2076,12 @@ def edit_data(private, work, edit, interrupt=False):
 
 
 def wait_for_boot_apply(console):
-    """Waits until this boot's gizlet-inbox.service has finished: it writes info.json last."""
-    expect_lines(console, "timeout 300 sh -c 'until find /data/device/info.json -newer /run/gizlet-data.ready 2>/dev/null | grep -q .; "
-                          "do sleep 1; done' && echo boot-apply-done", b"boot-apply-done")
+    """Waits until this boot's gizlet-inbox.service has exited, and checks that it succeeded.
+    systemd's record of the service is this boot's alone; file times are not: the guest has no
+    RTC, so every boot starts its clock at systemd's built-in epoch, and the info.json an earlier
+    boot wrote can be newer than this boot's /run/gizlet-data.ready before this boot's apply ran."""
+    expect_lines(console, "timeout 300 sh -c 'until [ \"$(systemctl show -P ExecMainExitTimestampMonotonic gizlet-inbox.service)\" != 0 ]; "
+                          "do sleep 1; done' && systemctl show -P Result gizlet-inbox.service", b"success")
 
 
 def direct_install_scenarios(image, kernel_name, flash, flash_card, work):
@@ -2312,6 +2322,20 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         for line in (b"platform: surfaceless", b"renderer: llvmpipe", b"version: OpenGL ES 3.", b"render: ok"):
             console.expect(line)
         console.expect(PROMPT)
+        # Runtime 1 exposes Vulkan via Lavapipe in QEMU (no GPU render node).
+        console.enter("/data/device/runtime/1/bin/gizlet-run /data/device/runtime/1/bin/gizlet-vk-info")
+        for line in (b"instance: VK_KHR_display=", b"device[0]: llvmpipe", b"type[0]: cpu", b"api[0]: 1.", b"vulkan: ok"):
+            console.expect(line)
+        console.expect(PROMPT)
+        # Both raylib 6.0 and raylib 6.2 resolve completely against Runtime 1's own libraries.
+        expect_lines(
+            console,
+            "/data/device/runtime/1/lib/ld-linux-aarch64.so.1 --library-path /data/device/runtime/1/lib "
+            "--list /data/device/runtime/1/lib/libraylib.so.620 > /tmp/rl62.ldd && "
+            "! grep -q 'not found' /tmp/rl62.ldd && grep -q '/data/device/runtime/1/lib/libEGL.so.1' /tmp/rl62.ldd && "
+            "echo raylib62-ldd-ok",
+            b"raylib62-ldd-ok",
+        )
         check_apps(console)
         check_store(console)
         check_services(console)

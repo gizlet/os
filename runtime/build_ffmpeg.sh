@@ -3,10 +3,10 @@
 # the LGPL decoders and encoders that live TV, radio and common media use, with
 # no external libraries. They keep FFmpeg's SONAMEs and symbol versions, so
 # Debian's GStreamer libav plugin runs on them. The plugin's own release of
-# FFmpeg, 7.1.5, links dozens of codec libraries the runtime does not carry.
+# FFmpeg, 9.0.2, links dozens of codec libraries the runtime does not carry.
 set -eu
 out=$1
-version=7.1.5
+version=9.0.2
 
 mkdir -p "/out/$out"
 tar -xJf "/in/ffmpeg-$version.tar.xz" -C /tmp
@@ -22,7 +22,7 @@ cd "/tmp/ffmpeg-$version"
     { tail -n 40 /tmp/configure.log >&2; exit 1; }
 make -j4 install > /tmp/build.log 2>&1 || { tail -n 40 /tmp/build.log >&2; exit 1; }
 
-for library in libavcodec.so.61 libavformat.so.61 libavfilter.so.10 libavutil.so.59; do
+for library in libavcodec.so.63 libavformat.so.63 libavfilter.so.12 libavutil.so.61; do
     soname=$(readelf -dW "/tmp/ffmpeg/lib/$library" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
     [ "$soname" = "$library" ] || { echo "expected SONAME $library, got $soname" >&2; exit 1; }
     # Debian's plugin binds to the versioned symbols, such as LIBAVCODEC_61.
