@@ -1,0 +1,637 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] drm/rockchip: vop: reserve WIN1 for /dev/gizlet-osd hardware overlay
+
+Reserve the PX30 big VOP's OVERLAY window (WIN1) as a kernel-private
+premultiplied ARGB8888 hardware OSD plane and expose a root-only
+/dev/gizlet-osd character device for cross-application system overlays.
+
+Keeping WIN1 out of DRM userspace avoids DRM_MASTER conflicts and prevents
+atomic KMS clients (such as flutter-pi) from disabling the overlay while
+leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
+
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
+@@ -4,10 +4,18 @@
+  * Author:Mark Yao <mark.yao@rock-chips.com>
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/clk.h>
+ #include <linux/component.h>
+ #include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/fs.h>
+ #include <linux/iopoll.h>
++#include <linux/kref.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
+ #include <linux/kernel.h>
+ #include <linux/log2.h>
+ #include <linux/module.h>
+@@ -136,6 +144,56 @@
+ 	struct vop *vop;
+ };
+ 
++#define GIZLET_OSD_MAGIC		'G'
++#define GIZLET_OSD_MAX_W		448U
++#define GIZLET_OSD_MAX_H		128U
++#define GIZLET_OSD_BUF_COUNT		2U
++#define GIZLET_OSD_MAX_COORD		4096
++
++struct gizlet_osd_info {
++	__u32 crtc_w;
++	__u32 crtc_h;
++	__u32 max_w;
++	__u32 max_h;
++	__u32 stride;
++	__u32 buf_count;
++	__u32 buf_size;
++	__u32 format;
++};
++
++struct gizlet_osd_commit {
++	__u32 buf_idx;
++	__s32 x;
++	__s32 y;
++	__u32 w;
++	__u32 h;
++	__u8 alpha;
++	__u8 visible;
++	__u16 reserved;
++};
++
++#define GIZLET_OSD_IOC_GET_INFO	_IOR(GIZLET_OSD_MAGIC, 1, struct gizlet_osd_info)
++#define GIZLET_OSD_IOC_COMMIT	_IOW(GIZLET_OSD_MAGIC, 2, struct gizlet_osd_commit)
++
++struct vop_osd {
++	struct kref ref;
++	struct mutex lock;
++	struct miscdevice miscdev;
++	struct vop *vop;
++	struct file *owner;
++	struct rockchip_gem_object *rk_obj;
++	u32 stride;
++	u32 buf_size;
++	bool registered;
++};
++
++struct vop_osd_file {
++	struct vop_osd *osd;
++	struct rockchip_gem_object *rk_obj;
++};
++
++static atomic_t gizlet_osd_claimed = ATOMIC_INIT(0);
++
+ struct rockchip_rgb;
+ struct vop {
+ 	struct drm_crtc crtc;
+@@ -185,6 +243,23 @@
+ 	/* optional internal rgb encoder */
+ 	struct rockchip_rgb *rgb;
+ 
++	/* optional kernel-reserved hardware overlay window for /dev/gizlet-osd */
++	int osd_win_idx;
++	struct vop_osd *osd;
++	bool osd_visible;
++	dma_addr_t osd_dma_addr;
++	u32 osd_stride;
++	s32 osd_x;
++	s32 osd_y;
++	u32 osd_w;
++	u32 osd_h;
++	u16 osd_hdisplay;
++	u16 osd_vdisplay;
++	u16 osd_hact_st;
++	u16 osd_vact_st;
++	wait_queue_head_t osd_frame_wq;
++	atomic64_t osd_frame_seq;
++
+ 	struct vop_win win[];
+ };
+ 
+@@ -617,6 +692,65 @@
+ 	vop->win_enabled &= ~BIT(VOP_WIN_TO_INDEX(vop_win));
+ }
+ 
++static void vop_osd_apply_locked(struct vop *vop, bool commit)
++{
++	struct vop_win *vop_win;
++	const struct vop_win_data *win;
++	unsigned int dsp_stx, dsp_sty;
++	uint32_t dsp_info, dsp_st, val;
++
++	if (vop->osd_win_idx < 0 || !vop->is_enabled)
++		return;
++
++	vop_win = &vop->win[vop->osd_win_idx];
++	win = vop_win->data;
++
++	if (!vop->osd_visible || !vop->osd_dma_addr ||
++	    !vop->osd_hdisplay || !vop->osd_vdisplay ||
++	    !vop->osd_w || !vop->osd_h ||
++	    vop->osd_x < 0 || vop->osd_y < 0 ||
++	    (u64)vop->osd_x + vop->osd_w > vop->osd_hdisplay ||
++	    (u64)vop->osd_y + vop->osd_h > vop->osd_vdisplay) {
++		vop_win_disable(vop, vop_win);
++		if (commit)
++			vop_cfg_done(vop);
++		return;
++	}
++
++	dsp_info = ((vop->osd_h - 1) << 16) | ((vop->osd_w - 1) & 0xffff);
++	dsp_stx = (unsigned int)vop->osd_x + vop->osd_hact_st;
++	dsp_sty = (unsigned int)vop->osd_y + vop->osd_vact_st;
++	dsp_st = (dsp_sty << 16) | (dsp_stx & 0xffff);
++
++	VOP_WIN_SET(vop, win, format, VOP_FMT_ARGB8888);
++	VOP_WIN_SET(vop, win, fmt_10, 0);
++	VOP_WIN_SET(vop, win, rb_swap, 0);
++	VOP_WIN_SET(vop, win, uv_swap, 0);
++	VOP_WIN_SET(vop, win, yrgb_vir, DIV_ROUND_UP(vop->osd_stride, 4));
++	VOP_WIN_SET(vop, win, yrgb_mst, vop->osd_dma_addr);
++	VOP_WIN_SET(vop, win, act_info, dsp_info);
++	VOP_WIN_SET(vop, win, dsp_info, dsp_info);
++	VOP_WIN_SET(vop, win, dsp_st, dsp_st);
++
++	VOP_WIN_SET(vop, win, dst_alpha_ctl,
++		    DST_FACTOR_M0(ALPHA_SRC_INVERSE));
++	val = SRC_ALPHA_EN(1) | SRC_COLOR_M0(ALPHA_SRC_PRE_MUL) |
++		SRC_ALPHA_M0(ALPHA_STRAIGHT) |
++		SRC_BLEND_M0(ALPHA_PER_PIX) |
++		SRC_ALPHA_CAL_M0(ALPHA_NO_SATURATION) |
++		SRC_FACTOR_M0(ALPHA_ONE);
++	VOP_WIN_SET(vop, win, src_alpha_ctl, val);
++
++	VOP_WIN_SET(vop, win, alpha_pre_mul, ALPHA_SRC_PRE_MUL);
++	VOP_WIN_SET(vop, win, alpha_mode, ALPHA_PER_PIX);
++	VOP_WIN_SET(vop, win, alpha_en, 1);
++
++	VOP_WIN_SET(vop, win, enable, 1);
++	vop->win_enabled |= BIT(vop->osd_win_idx);
++	if (commit)
++		vop_cfg_done(vop);
++}
++
+ static int vop_enable(struct drm_crtc *crtc, struct drm_crtc_state *old_state)
+ {
+ 	struct vop *vop = to_vop(crtc);
+@@ -687,7 +821,7 @@
+ 	/*
+ 	 * At here, vop clock & iommu is enable, R/W vop regs would be safe.
+ 	 */
+-	vop->is_enabled = true;
++	WRITE_ONCE(vop->is_enabled, true);
+ 
+ 	spin_lock(&vop->reg_lock);
+ 
+@@ -765,7 +899,8 @@
+ 
+ 	vop_dsp_hold_valid_irq_disable(vop);
+ 
+-	vop->is_enabled = false;
++	WRITE_ONCE(vop->is_enabled, false);
++	wake_up_all(&vop->osd_frame_wq);
+ 
+ 	/*
+ 	 * vop standby complete, so iommu detach is safe.
+@@ -1491,6 +1626,16 @@
+ 	clk_set_rate(vop->dclk, adjusted_mode->clock * 1000);
+ 
+ 	VOP_REG_SET(vop, common, standby, 0);
++
++	spin_lock(&vop->reg_lock);
++	vop->osd_hdisplay = hdisplay;
++	vop->osd_vdisplay = vdisplay;
++	vop->osd_hact_st = hact_st;
++	vop->osd_vact_st = vact_st;
++	if (vop->osd_visible)
++		vop_osd_apply_locked(vop, false);
++	spin_unlock(&vop->reg_lock);
++
+ 	mutex_unlock(&vop->vop_lock);
+ 
+ 	/*
+@@ -1785,6 +1930,9 @@
+ 
+ 	if (test_and_clear_bit(VOP_PENDING_FB_UNREF, &vop->pending))
+ 		drm_flip_work_commit(&vop->fb_unref_work, system_dfl_wq);
++
++	atomic64_inc(&vop->osd_frame_seq);
++	wake_up_all(&vop->osd_frame_wq);
+ }
+ 
+ static irqreturn_t vop_isr(int irq, void *data)
+@@ -1934,6 +2082,12 @@
+ 		if (win_data->type != DRM_PLANE_TYPE_OVERLAY)
+ 			continue;
+ 
++		if (vop->osd_win_idx < 0 &&
++		    atomic_cmpxchg(&gizlet_osd_claimed, 0, 1) == 0) {
++			vop->osd_win_idx = i;
++			continue;
++		}
++
+ 		ret = drm_universal_plane_init(vop->drm_dev, &vop_win->base,
+ 					       possible_crtcs,
+ 					       &vop_plane_funcs,
+@@ -1963,6 +2117,8 @@
+ 
+ 	init_completion(&vop->dsp_hold_completion);
+ 	init_completion(&vop->line_flag_completion);
++	init_waitqueue_head(&vop->osd_frame_wq);
++	atomic64_set(&vop->osd_frame_seq, 0);
+ 	crtc->port = port;
+ 
+ 	ret = drm_self_refresh_helper_init(crtc);
+@@ -1976,6 +2132,10 @@
+ err_cleanup_crtc:
+ 	drm_crtc_cleanup(crtc);
+ err_cleanup_planes:
++	if (vop->osd_win_idx >= 0) {
++		atomic_set(&gizlet_osd_claimed, 0);
++		vop->osd_win_idx = -1;
++	}
+ 	list_for_each_entry_safe(plane, tmp, &drm_dev->mode_config.plane_list,
+ 				 head)
+ 		drm_plane_cleanup(plane);
+@@ -2193,7 +2353,345 @@
+ 	return ret;
+ }
+ EXPORT_SYMBOL(rockchip_drm_wait_vact_end);
++
++static void vop_osd_free(struct kref *ref)
++{
++	struct vop_osd *osd = container_of(ref, struct vop_osd, ref);
++
++	kfree(osd);
++}
++
++static int vop_osd_open(struct inode *inode, struct file *filp)
++{
++	struct vop_osd *osd = container_of(filp->private_data,
++					   struct vop_osd, miscdev);
++	struct vop_osd_file *osd_file;
++	struct rockchip_drm_private *private;
++	struct vop *vop;
++	int ret = 0;
++
++	osd_file = kzalloc(sizeof(*osd_file), GFP_KERNEL);
++	if (!osd_file)
++		return -ENOMEM;
++
++	mutex_lock(&osd->lock);
++	vop = osd->vop;
++	if (!vop || !vop->drm_dev || !vop->drm_dev->dev_private ||
++	    !vop->drm_dev->registered) {
++		ret = -ENODEV;
++		goto out;
++	}
++	private = vop->drm_dev->dev_private;
++	if (!IS_ERR_OR_NULL(private->iommu_dev) && !private->domain) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (osd->owner) {
++		ret = -EBUSY;
++		goto out;
++	}
++	if (!osd->rk_obj) {
++		unsigned int total = GIZLET_OSD_BUF_COUNT * osd->buf_size;
++		struct rockchip_gem_object *rk_obj;
++
++		rk_obj = rockchip_gem_create_object(vop->drm_dev, total, true);
++		if (IS_ERR(rk_obj)) {
++			ret = PTR_ERR(rk_obj);
++			goto out;
++		}
++		osd->rk_obj = rk_obj;
++	}
++	if (osd->rk_obj->kvaddr)
++		memset(osd->rk_obj->kvaddr, 0, osd->rk_obj->base.size);
++	drm_gem_object_get(&osd->rk_obj->base);
++	kref_get(&osd->ref);
++	osd->owner = filp;
++	osd_file->osd = osd;
++	osd_file->rk_obj = osd->rk_obj;
++	filp->private_data = osd_file;
++out:
++	mutex_unlock(&osd->lock);
++	if (ret)
++		kfree(osd_file);
++	return ret;
++}
++
++/*
++ * Wait for at least one frame-start interrupt after vop_cfg_done() so VOP has
++ * latched the new WIN1 registers and switched scanout away from the previous
++ * buffer before userspace can reuse or clear it.
++ */
++static void vop_osd_wait_latch(struct vop *vop, u64 frame_seq)
++{
++	wait_event_timeout(vop->osd_frame_wq,
++			   atomic64_read(&vop->osd_frame_seq) != frame_seq ||
++			   !READ_ONCE(vop->is_enabled),
++			   msecs_to_jiffies(50));
++	drm_crtc_vblank_put(&vop->crtc);
++}
++
++static void vop_osd_hide_and_wait(struct vop *vop)
++{
++	bool vblank_armed = false;
++	u64 frame_seq = 0;
++
++	mutex_lock(&vop->vop_lock);
++	if (vop->osd_visible && vop->is_enabled)
++		vblank_armed = (drm_crtc_vblank_get(&vop->crtc) == 0);
++
++	spin_lock(&vop->reg_lock);
++	vop->osd_visible = false;
++	vop_osd_apply_locked(vop, true);
++	spin_unlock(&vop->reg_lock);
++
++	if (vblank_armed) {
++		vop_wait_for_irq_handler(vop);
++		frame_seq = atomic64_read(&vop->osd_frame_seq);
++	}
++	mutex_unlock(&vop->vop_lock);
+ 
++	if (vblank_armed)
++		vop_osd_wait_latch(vop, frame_seq);
++}
++
++static int vop_osd_release(struct inode *inode, struct file *filp)
++{
++	struct vop_osd_file *osd_file = filp->private_data;
++	struct vop_osd *osd = osd_file->osd;
++	struct rockchip_gem_object *rk_obj = osd_file->rk_obj;
++	struct vop *vop;
++
++	mutex_lock(&osd->lock);
++	if (osd->owner == filp) {
++		vop = osd->vop;
++		if (vop)
++			vop_osd_hide_and_wait(vop);
++		osd->owner = NULL;
++	}
++	mutex_unlock(&osd->lock);
++
++	if (rk_obj)
++		drm_gem_object_put(&rk_obj->base);
++	kref_put(&osd->ref, vop_osd_free);
++	kfree(osd_file);
++	return 0;
++}
++
++static int vop_osd_mmap(struct file *filp, struct vm_area_struct *vma)
++{
++	struct vop_osd_file *osd_file = filp->private_data;
++	struct vop_osd *osd = osd_file->osd;
++	struct rockchip_gem_object *rk_obj = osd_file->rk_obj;
++	struct vop *vop;
++	int ret;
++
++	mutex_lock(&osd->lock);
++	vop = osd->vop;
++	if (!vop || !rk_obj || osd->owner != filp) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (vma->vm_pgoff != 0 ||
++	    !(vma->vm_flags & VM_SHARED) ||
++	    (vma->vm_end - vma->vm_start) != rk_obj->base.size) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	vm_flags_mod(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP, VM_PFNMAP);
++	vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
++	vma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot);
++
++	if (rk_obj->pages)
++		ret = vm_map_pages(vma, rk_obj->pages, rk_obj->num_pages);
++	else
++		ret = dma_mmap_attrs(vop->drm_dev->dev, vma, rk_obj->kvaddr,
++				     rk_obj->dma_addr, rk_obj->base.size,
++				     rk_obj->dma_attrs);
++out:
++	mutex_unlock(&osd->lock);
++	return ret;
++}
++
++static long vop_osd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	struct vop_osd_file *osd_file = filp->private_data;
++	struct vop_osd *osd = osd_file->osd;
++	struct rockchip_gem_object *rk_obj = osd_file->rk_obj;
++	struct vop *vop;
++	int ret = 0;
++
++	switch (cmd) {
++	case GIZLET_OSD_IOC_GET_INFO: {
++		struct gizlet_osd_info info = {
++			.max_w = GIZLET_OSD_MAX_W,
++			.max_h = GIZLET_OSD_MAX_H,
++			.stride = osd->stride,
++			.buf_count = GIZLET_OSD_BUF_COUNT,
++			.buf_size = osd->buf_size,
++			.format = DRM_FORMAT_ARGB8888,
++		};
++
++		mutex_lock(&osd->lock);
++		vop = osd->vop;
++		if (!vop || osd->owner != filp) {
++			mutex_unlock(&osd->lock);
++			return -ENODEV;
++		}
++		mutex_lock(&vop->vop_lock);
++		info.crtc_w = vop->osd_hdisplay;
++		info.crtc_h = vop->osd_vdisplay;
++		mutex_unlock(&vop->vop_lock);
++		mutex_unlock(&osd->lock);
++
++		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
++			return -EFAULT;
++		return 0;
++	}
++	case GIZLET_OSD_IOC_COMMIT: {
++		struct gizlet_osd_commit req;
++
++		if (copy_from_user(&req, (const void __user *)arg, sizeof(req)))
++			return -EFAULT;
++		if (req.reserved != 0 || req.visible > 1)
++			return -EINVAL;
++
++		mutex_lock(&osd->lock);
++		vop = osd->vop;
++		if (!vop || !rk_obj || osd->owner != filp) {
++			ret = -ENODEV;
++			goto out_commit;
++		}
++
++		if (!req.visible || req.alpha == 0) {
++			vop_osd_hide_and_wait(vop);
++			goto out_commit;
++		}
++
++		mutex_lock(&vop->vop_lock);
++		if (req.buf_idx >= GIZLET_OSD_BUF_COUNT ||
++		    req.w == 0 || req.h == 0 ||
++		    req.w > GIZLET_OSD_MAX_W || req.h > GIZLET_OSD_MAX_H ||
++		    (req.w & 3) || (req.h & 3) ||
++		    req.x < 0 || req.y < 0 ||
++		    req.x > GIZLET_OSD_MAX_COORD || req.y > GIZLET_OSD_MAX_COORD ||
++		    (vop->osd_hdisplay &&
++		     ((u64)req.x + req.w > vop->osd_hdisplay ||
++		      (u64)req.y + req.h > vop->osd_vdisplay))) {
++			mutex_unlock(&vop->vop_lock);
++			ret = -EINVAL;
++			goto out_commit;
++		}
++
++		/* Ensure write-combining pixels reach RAM before VOP scanout. */
++		wmb();
++
++		{
++			bool vblank_armed = false;
++			u64 frame_seq = 0;
++
++			if (vop->is_enabled)
++				vblank_armed = (drm_crtc_vblank_get(&vop->crtc) == 0);
++
++			spin_lock(&vop->reg_lock);
++			vop->osd_visible = true;
++			vop->osd_dma_addr = rk_obj->dma_addr +
++					    (dma_addr_t)req.buf_idx * osd->buf_size;
++			vop->osd_stride = osd->stride;
++			vop->osd_x = req.x;
++			vop->osd_y = req.y;
++			vop->osd_w = req.w;
++			vop->osd_h = req.h;
++			vop_osd_apply_locked(vop, true);
++			spin_unlock(&vop->reg_lock);
++
++			if (vblank_armed) {
++				vop_wait_for_irq_handler(vop);
++				frame_seq = atomic64_read(&vop->osd_frame_seq);
++			}
++			mutex_unlock(&vop->vop_lock);
++
++			if (vblank_armed)
++				vop_osd_wait_latch(vop, frame_seq);
++		}
++out_commit:
++		mutex_unlock(&osd->lock);
++		return ret;
++	}
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations gizlet_osd_fops = {
++	.owner		= THIS_MODULE,
++	.open		= vop_osd_open,
++	.release	= vop_osd_release,
++	.mmap		= vop_osd_mmap,
++	.unlocked_ioctl	= vop_osd_ioctl,
++	.compat_ioctl	= compat_ptr_ioctl,
++};
++
++static void vop_osd_init(struct vop *vop)
++{
++	struct vop_osd *osd;
++	int ret;
++
++	if (vop->osd_win_idx < 0)
++		return;
++
++	osd = kzalloc(sizeof(*osd), GFP_KERNEL);
++	if (!osd)
++		return;
++
++	kref_init(&osd->ref);
++	mutex_init(&osd->lock);
++	osd->vop = vop;
++	osd->stride = GIZLET_OSD_MAX_W * 4;
++	osd->buf_size = PAGE_ALIGN(osd->stride * GIZLET_OSD_MAX_H);
++	osd->miscdev.minor = MISC_DYNAMIC_MINOR;
++	osd->miscdev.name = "gizlet-osd";
++	osd->miscdev.fops = &gizlet_osd_fops;
++	osd->miscdev.mode = 0600;
++
++	ret = misc_register(&osd->miscdev);
++	if (ret) {
++		DRM_DEV_ERROR(vop->dev, "failed to register /dev/gizlet-osd: %d\n", ret);
++		kfree(osd);
++		return;
++	}
++	osd->registered = true;
++	vop->osd = osd;
++}
++
++static void vop_osd_fini(struct vop *vop)
++{
++	struct vop_osd *osd = vop->osd;
++
++	if (osd) {
++		struct rockchip_gem_object *rk_obj = NULL;
++
++		if (osd->registered) {
++			misc_deregister(&osd->miscdev);
++			osd->registered = false;
++		}
++		mutex_lock(&osd->lock);
++		osd->vop = NULL;
++		rk_obj = osd->rk_obj;
++		osd->rk_obj = NULL;
++		mutex_unlock(&osd->lock);
++
++		if (rk_obj)
++			drm_gem_object_put(&rk_obj->base);
++		vop->osd = NULL;
++		kref_put(&osd->ref, vop_osd_free);
++	}
++	if (vop->osd_win_idx >= 0) {
++		atomic_set(&gizlet_osd_claimed, 0);
++		vop->osd_win_idx = -1;
++	}
++}
++
+ static int vop_bind(struct device *dev, struct device *master, void *data)
+ {
+ 	struct platform_device *pdev = to_platform_device(dev);
+@@ -2216,6 +2714,7 @@
+ 	vop->dev = dev;
+ 	vop->data = vop_data;
+ 	vop->drm_dev = drm_dev;
++	vop->osd_win_idx = -1;
+ 	dev_set_drvdata(dev, vop);
+ 
+ 	vop_win_init(vop);
+@@ -2279,10 +2778,15 @@
+ 	}
+ 
+ 	rockchip_drm_dma_init_device(drm_dev, dev);
++	vop_osd_init(vop);
+ 
+ 	return 0;
+ 
+ err_disable_pm_runtime:
++	if (vop->osd_win_idx >= 0) {
++		atomic_set(&gizlet_osd_claimed, 0);
++		vop->osd_win_idx = -1;
++	}
+ 	pm_runtime_disable(&pdev->dev);
+ 	vop_destroy_crtc(vop);
+ 	return ret;
+@@ -2292,6 +2796,8 @@
+ {
+ 	struct vop *vop = dev_get_drvdata(dev);
+ 
++	vop_osd_fini(vop);
++
+ 	if (vop->rgb)
+ 		rockchip_rgb_fini(vop->rgb);
+ 
