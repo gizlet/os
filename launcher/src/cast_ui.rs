@@ -56,7 +56,7 @@ pub struct CastUi {
     scan_rx: Option<Receiver<Vec<CastDevice>>>,
     op_rx: Option<Receiver<OpResult>>,
     last_status_poll: f64,
-    last_audio_device: Option<String>,
+    last_audio_route: Option<(String, CastAudioMode)>,
     simulated: bool,
     sim_paired: HashSet<String>,
     prefix: PathBuf,
@@ -76,7 +76,9 @@ impl CastUi {
         } else {
             cast::read_status(&prefix).unwrap_or(default_status)
         };
-        let last_audio_device = status.active_audio_name().map(str::to_string);
+        let last_audio_route = status
+            .active_audio_name()
+            .map(|name| (name.to_string(), status.audio_mode));
         CastUi {
             status,
             config,
@@ -87,7 +89,7 @@ impl CastUi {
             scan_rx: None,
             op_rx: None,
             last_status_poll: f64::NEG_INFINITY,
-            last_audio_device,
+            last_audio_route,
             simulated,
             sim_paired: HashSet::new(),
             prefix,
@@ -441,9 +443,12 @@ impl CastUi {
             }
         }
 
-        let current_audio = self.status.active_audio_name().map(str::to_string);
-        if current_audio != self.last_audio_device {
-            self.last_audio_device = current_audio;
+        let current_audio = self
+            .status
+            .active_audio_name()
+            .map(|name| (name.to_string(), self.status.audio_mode));
+        if current_audio != self.last_audio_route {
+            self.last_audio_route = current_audio;
             out.audio_changed = true;
             out.changed = true;
         }

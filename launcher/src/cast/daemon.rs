@@ -34,6 +34,26 @@ impl ActiveStream {
     }
 }
 
+/// Shared daemon state with a strict two-lock hierarchy (`lifecycle` -> `state`):
+/// - `lifecycle` serializes stream teardown/ALSA/Wi-Fi cleanup (`stop_active`)
+///   against stream startup (`launch_stream`) so an older disconnect can never
+///   restore ALSA/Wi-Fi over a newer cast session.
+/// - `state` guards short in-memory status/generation updates and is NEVER held
+///   while joining threads or performing network handshakes.
+struct Daemon {
+    lifecycle: Mutex<()>,
+    state: Mutex<DaemonState>,
+}
+
+impl Daemon {
+    fn new(prefix: PathBuf) -> Arc<Self> {
+        Arc::new(Daemon {
+            lifecycle: Mutex::new(()),
+            state: Mutex::new(DaemonState::new(prefix)),
+        })
+    }
+}
+
 struct DaemonState {
     prefix: PathBuf,
     status: CastStatus,
@@ -82,11 +102,14 @@ impl DaemonState {
     }
 }
 
-/// Stops any active stream or pending PIN session without holding the state
-/// mutex while joining the supervisor thread (preventing deadlock).
-fn stop_active(state: &Arc<Mutex<DaemonState>>) -> CastStatus {
+/// Stops any active stream or pending PIN session. Holds `lifecycle` across
+/// thread join and ALSA/Wi-Fi restoration while releasing `state` before join
+/// so the supervisor can finish without deadlocking AND a concurrent Connect
+/// cannot install a new route until cleanup completes.
+fn stop_active(daemon: &Arc<Daemon>) -> CastStatus {
+    let _life = daemon.lifecycle.lock().unwrap();
     let (active, device_dir, wifi_iface, status) = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = daemon.state.lock().unwrap();
         guard.connect_gen = guard.connect_gen.wrapping_add(1);
         guard.pending_pin = None;
         let active = guard.active.take();
@@ -135,14 +158,14 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
         let listener = UnixListener::bind(&sock_path).map_err(|e| format!("cannot bind {}: {e}", sock_path.display()))?;
         let _ = listener.set_nonblocking(true);
 
-        let state = Arc::new(Mutex::new(DaemonState::new(prefix.clone())));
+        let daemon = Daemon::new(prefix.clone());
         let shutdown = Arc::new(AtomicBool::new(false));
         install_signal_handlers(&shutdown);
 
         // Background suspend detector: if the system suspends to RAM (CLOCK_BOOTTIME
         // jumps ahead of CLOCK_MONOTONIC) or backlight turns off while casting,
         // tear down the AirPlay session cleanly and restore audio routing.
-        let sleep_state = state.clone();
+        let sleep_daemon = daemon.clone();
         let sleep_stop = shutdown.clone();
         std::thread::spawn(move || {
             let mut last_delta = boottime_minus_monotonic_ms();
@@ -152,10 +175,10 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
                 let woke_from_suspend = delta.saturating_sub(last_delta) > 3000;
                 last_delta = delta;
                 if woke_from_suspend || backlight_blanked() {
-                    let is_active = sleep_state.lock().unwrap().status.is_active();
+                    let is_active = sleep_daemon.state.lock().unwrap().status.is_active();
                     if is_active {
                         eprintln!("gizlet-castd: sleep detected, disconnecting active cast session");
-                        stop_active(&sleep_state);
+                        stop_active(&sleep_daemon);
                     }
                 }
             }
@@ -164,8 +187,8 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let st = state.clone();
-                    std::thread::spawn(move || handle_client(stream, st));
+                    let d = daemon.clone();
+                    std::thread::spawn(move || handle_client(stream, d));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(40));
@@ -177,7 +200,7 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
             }
         }
 
-        stop_active(&state);
+        stop_active(&daemon);
         let _ = std::fs::remove_file(&sock_path);
         let _ = std::fs::remove_file(status_path(&prefix));
         Ok(())
@@ -185,7 +208,7 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn handle_client(mut stream: std::os::unix::net::UnixStream, state: Arc<Mutex<DaemonState>>) {
+fn handle_client(mut stream: std::os::unix::net::UnixStream, daemon: Arc<Daemon>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -197,7 +220,7 @@ fn handle_client(mut stream: std::os::unix::net::UnixStream, state: Arc<Mutex<Da
         return;
     }
     let resp = match serde_json::from_str::<CastRequest>(&line) {
-        Ok(req) => dispatch(req, &state),
+        Ok(req) => dispatch(req, &daemon),
         Err(e) => CastResponse::Error(format!("invalid request: {e}")),
     };
     if let Ok(mut out) = serde_json::to_vec(&resp) {
@@ -206,20 +229,21 @@ fn handle_client(mut stream: std::os::unix::net::UnixStream, state: Arc<Mutex<Da
     }
 }
 
-fn dispatch(req: CastRequest, state: &Arc<Mutex<DaemonState>>) -> CastResponse {
+fn dispatch(req: CastRequest, daemon: &Arc<Daemon>) -> CastResponse {
     match req {
         CastRequest::Status => {
-            let guard = state.lock().unwrap();
+            let guard = daemon.state.lock().unwrap();
             CastResponse::Status(guard.status.clone())
         }
         CastRequest::Scan => match discovery::scan(SCAN_TIMEOUT) {
             Ok(devices) => CastResponse::Devices(devices),
             Err(e) => CastResponse::Error(e),
         },
-        CastRequest::Disconnect | CastRequest::CancelPin => CastResponse::Status(stop_active(state)),
+        CastRequest::Disconnect | CastRequest::CancelPin => CastResponse::Status(stop_active(daemon)),
         CastRequest::SetOptions { quality, audio_mode } => {
             let restart_device = {
-                let mut guard = state.lock().unwrap();
+                let _life = daemon.lifecycle.lock().unwrap();
+                let mut guard = daemon.state.lock().unwrap();
                 let mut quality_changed = false;
                 let mut audio_changed = false;
                 if let Some(q) = quality {
@@ -252,20 +276,20 @@ fn dispatch(req: CastRequest, state: &Arc<Mutex<DaemonState>>) -> CastResponse {
                 }
             };
             if let Some(device) = restart_device {
-                return start_connect(device, state);
+                return start_connect(device, daemon);
             }
-            CastResponse::Status(state.lock().unwrap().status.clone())
+            CastResponse::Status(daemon.state.lock().unwrap().status.clone())
         }
-        CastRequest::Connect { device } => start_connect(device, state),
-        CastRequest::SubmitPin { device_id, pin } => finish_pin(&device_id, &pin, state),
+        CastRequest::Connect { device } => start_connect(device, daemon),
+        CastRequest::SubmitPin { device_id, pin } => finish_pin(&device_id, &pin, daemon),
     }
 }
 
-fn start_connect(device: CastDevice, state: &Arc<Mutex<DaemonState>>) -> CastResponse {
-    stop_active(state);
+fn start_connect(device: CastDevice, daemon: &Arc<Daemon>) -> CastResponse {
+    stop_active(daemon);
 
     let (prefix, quality, audio_mode, my_gen, with_audio) = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = daemon.state.lock().unwrap();
         // Reload persisted options so changes made while the daemon was idle take effect.
         let cfg = CastConfig::load(&guard.prefix);
         guard.status.quality = cfg.quality;
@@ -284,7 +308,7 @@ fn start_connect(device: CastDevice, state: &Arc<Mutex<DaemonState>>) -> CastRes
     let (w, h) = quality.dimensions();
     match airplay::connect(&prefix, &device, with_audio, w, h) {
         Ok(ConnectOutcome::PinRequired(pending)) => {
-            let mut guard = state.lock().unwrap();
+            let mut guard = daemon.state.lock().unwrap();
             if guard.connect_gen != my_gen {
                 return CastResponse::Status(guard.status.clone());
             }
@@ -295,11 +319,11 @@ fn start_connect(device: CastDevice, state: &Arc<Mutex<DaemonState>>) -> CastRes
             CastResponse::Status(guard.status.clone())
         }
         Ok(ConnectOutcome::Connected(session)) => {
-            let status = launch_stream(session, quality, audio_mode, my_gen, state);
+            let status = launch_stream(session, quality, audio_mode, my_gen, daemon);
             CastResponse::Status(status)
         }
         Err(err) => {
-            let mut guard = state.lock().unwrap();
+            let mut guard = daemon.state.lock().unwrap();
             if guard.connect_gen != my_gen {
                 return CastResponse::Status(guard.status.clone());
             }
@@ -311,9 +335,9 @@ fn start_connect(device: CastDevice, state: &Arc<Mutex<DaemonState>>) -> CastRes
     }
 }
 
-fn finish_pin(device_id: &str, pin: &str, state: &Arc<Mutex<DaemonState>>) -> CastResponse {
+fn finish_pin(device_id: &str, pin: &str, daemon: &Arc<Daemon>) -> CastResponse {
     let (pending, prefix, device, quality, audio_mode, my_gen) = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = daemon.state.lock().unwrap();
         let Some(pending) = guard.pending_pin.take() else {
             return CastResponse::Error("no pending PIN pairing".into());
         };
@@ -330,13 +354,13 @@ fn finish_pin(device_id: &str, pin: &str, state: &Arc<Mutex<DaemonState>>) -> Ca
 
     match pending.finish(pin) {
         Ok(session) => {
-            let status = launch_stream(session, quality, audio_mode, my_gen, state);
+            let status = launch_stream(session, quality, audio_mode, my_gen, daemon);
             CastResponse::Status(status)
         }
         Err(err) => {
             // Check whether the user cancelled while verification was in flight.
             {
-                let guard = state.lock().unwrap();
+                let guard = daemon.state.lock().unwrap();
                 if guard.connect_gen != my_gen {
                     return CastResponse::Status(guard.status.clone());
                 }
@@ -352,7 +376,7 @@ fn finish_pin(device_id: &str, pin: &str, state: &Arc<Mutex<DaemonState>>) -> Ca
                 }
                 Err(_) => None,
             };
-            let mut guard = state.lock().unwrap();
+            let mut guard = daemon.state.lock().unwrap();
             if guard.connect_gen != my_gen {
                 return CastResponse::Status(guard.status.clone());
             }
@@ -376,12 +400,15 @@ fn launch_stream(
     quality: CastQuality,
     audio_mode: CastAudioMode,
     my_gen: u64,
-    state: &Arc<Mutex<DaemonState>>,
+    daemon: &Arc<Daemon>,
 ) -> CastStatus {
     let device = session.device.clone();
     let audio_active = session.has_audio();
     let stale_status = {
-        let mut guard = state.lock().unwrap();
+        // Hold lifecycle lock while applying ALSA/Wi-Fi and spawning the worker
+        // so an in-progress `stop_active()` finishes cleanly first.
+        let _life = daemon.lifecycle.lock().unwrap();
+        let mut guard = daemon.state.lock().unwrap();
         if guard.connect_gen != my_gen {
             guard.status.clone()
         } else {
@@ -404,9 +431,9 @@ fn launch_stream(
             let prefix = guard.prefix.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let worker_stop = stop.clone();
-            let worker_state = state.clone();
+            let worker_daemon = daemon.clone();
             let handle = std::thread::spawn(move || {
-                stream_supervisor(prefix, device, session, quality, my_gen, worker_stop, worker_state);
+                stream_supervisor(prefix, device, session, quality, my_gen, worker_stop, worker_daemon);
             });
             guard.active = Some(ActiveStream {
                 stop,
@@ -427,7 +454,7 @@ fn stream_supervisor(
     quality: CastQuality,
     my_gen: u64,
     stop: Arc<AtomicBool>,
-    state: Arc<Mutex<DaemonState>>,
+    daemon: Arc<Daemon>,
 ) {
     let mut current = Some(initial_session);
     let mut attempt = 0usize;
@@ -437,7 +464,7 @@ fn stream_supervisor(
             Some(s) => s,
             None => {
                 {
-                    let mut guard = state.lock().unwrap();
+                    let mut guard = daemon.state.lock().unwrap();
                     if guard.connect_gen != my_gen {
                         return;
                     }
@@ -454,7 +481,7 @@ fn stream_supervisor(
                     Ok(ConnectOutcome::Connected(mut s)) => {
                         let new_audio = s.has_audio();
                         let (prev_audio, audio_mode) = {
-                            let guard = state.lock().unwrap();
+                            let guard = daemon.state.lock().unwrap();
                             if guard.connect_gen != my_gen || stop.load(Ordering::Relaxed) {
                                 drop(guard);
                                 s.teardown();
@@ -470,7 +497,7 @@ fn stream_supervisor(
                         } else if prev_audio {
                             audio::restore_route(&prefix.join("device"));
                         }
-                        let mut guard = state.lock().unwrap();
+                        let mut guard = daemon.state.lock().unwrap();
                         if guard.connect_gen != my_gen || stop.load(Ordering::Relaxed) {
                             drop(guard);
                             if new_audio {
@@ -485,7 +512,7 @@ fn stream_supervisor(
                         s
                     }
                     Ok(ConnectOutcome::PinRequired(_)) => {
-                        let mut guard = state.lock().unwrap();
+                        let mut guard = daemon.state.lock().unwrap();
                         if guard.connect_gen != my_gen {
                             return;
                         }
@@ -497,7 +524,7 @@ fn stream_supervisor(
                     Err(e) => {
                         attempt += 1;
                         if attempt > MAX_RECONNECTS {
-                            let mut guard = state.lock().unwrap();
+                            let mut guard = daemon.state.lock().unwrap();
                             if guard.connect_gen != my_gen {
                                 return;
                             }
@@ -520,7 +547,7 @@ fn stream_supervisor(
         attempt += 1;
         eprintln!("gizlet-castd: session interrupted ({:?}), reconnect attempt {attempt}/{MAX_RECONNECTS}", run_err);
         if attempt > MAX_RECONNECTS {
-            let mut guard = state.lock().unwrap();
+            let mut guard = daemon.state.lock().unwrap();
             if guard.connect_gen != my_gen {
                 return;
             }
@@ -535,7 +562,7 @@ fn stream_supervisor(
     // Only perform cleanup if this supervisor still owns the active generation.
     // When cancelled via `stop_active()`, the caller already restored audio/Wi-Fi.
     let wifi_iface = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = daemon.state.lock().unwrap();
         if guard.connect_gen != my_gen {
             return;
         }
@@ -572,10 +599,18 @@ fn run_one_session(
                 eprintln!("gizlet-castd: unable to open hw:Loopback,1,0 for audio capture");
                 return;
             };
+            let mut vol = audio::SystemVolumeTracker::new();
+            let mut gain = vol.read_gain();
+            let mut last_vol_poll = Instant::now();
             let mut pcm = [0u8; alac::PCM_BYTES_PER_PACKET];
             while !astop.load(Ordering::Relaxed) && !ostop.load(Ordering::Relaxed) {
+                if last_vol_poll.elapsed() >= Duration::from_millis(150) {
+                    gain = vol.read_gain();
+                    last_vol_poll = Instant::now();
+                }
                 match cap.read_frames(&mut pcm, alac::FRAMES_PER_PACKET) {
                     Ok(_) => {
+                        audio::scale_pcm_s16le(&mut pcm, gain);
                         let _ = tx.send_pcm(&pcm);
                     }
                     Err(_) => {
@@ -756,20 +791,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gizlet-castd-deadlock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let state = Arc::new(Mutex::new(DaemonState::new(dir.clone())));
+        let daemon = Daemon::new(dir.clone());
 
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
-        let worker_state = state.clone();
+        let worker_daemon = daemon.clone();
         let handle = std::thread::spawn(move || {
             while !worker_stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
             // Mirrors `stream_supervisor` locking `state` right before exiting.
-            let _guard = worker_state.lock().unwrap();
+            let _guard = worker_daemon.state.lock().unwrap();
         });
         {
-            let mut guard = state.lock().unwrap();
+            let mut guard = daemon.state.lock().unwrap();
             guard.status.phase = CastPhase::Casting;
             guard.active = Some(ActiveStream {
                 stop,
@@ -778,9 +813,9 @@ mod tests {
         }
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let stop_state = state.clone();
+        let stop_daemon = daemon.clone();
         std::thread::spawn(move || {
-            let status = stop_active(&stop_state);
+            let status = stop_active(&stop_daemon);
             let _ = done_tx.send(status);
         });
         let status = done_rx
@@ -795,8 +830,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gizlet-castd-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let state = Arc::new(Mutex::new(DaemonState::new(dir.clone())));
-        assert_eq!(state.lock().unwrap().status.quality, CastQuality::Smooth);
+        let daemon = Daemon::new(dir.clone());
+        assert_eq!(daemon.state.lock().unwrap().status.quality, CastQuality::Smooth);
 
         // Simulate Launcher writing updated options to disk while daemon is idle.
         let updated = CastConfig {
@@ -818,17 +853,17 @@ mod tests {
             protocol: CastProtocol::AirPlay1,
             requires_pin: false,
         };
-        let _ = start_connect(dev, &state);
+        let _ = start_connect(dev, &daemon);
         {
-            let guard = state.lock().unwrap();
+            let guard = daemon.state.lock().unwrap();
             assert_eq!(guard.status.quality, CastQuality::Standard);
             assert_eq!(guard.status.audio_mode, CastAudioMode::Both);
             assert!(guard.connect_gen >= 2);
         }
-        let gen_before = state.lock().unwrap().connect_gen;
-        let status = stop_active(&state);
+        let gen_before = daemon.state.lock().unwrap().connect_gen;
+        let status = stop_active(&daemon);
         assert_eq!(status.phase, CastPhase::Idle);
-        assert_eq!(state.lock().unwrap().connect_gen, gen_before + 1);
+        assert_eq!(daemon.state.lock().unwrap().connect_gen, gen_before + 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

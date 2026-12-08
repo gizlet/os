@@ -6725,8 +6725,10 @@ mod tests {
         let a_idx = display_casting.iter().position(|i| i.id == ItemId::CastAudioMode).unwrap();
         app.focus.item = a_idx;
         app.settings_input(&press(Action::Right));
+        app.update_cast();
         assert_eq!(app.cast.config.audio_mode, CastAudioMode::Both);
         assert_eq!(CastConfig::load(&prefix).audio_mode, CastAudioMode::Both);
+        assert!(app.take_audio_reset(), "switching cast audio mode resets open audio player");
 
         // 4. Disconnecting returns to idle and resets audio output back off cast.
         let disc_idx = display_casting.iter().position(|i| i.id == ItemId::CastDisconnect).unwrap();

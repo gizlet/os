@@ -278,6 +278,152 @@ impl LoopbackCapture {
     }
 }
 
+/// Scales signed 16-bit little-endian stereo PCM samples in place by `gain`
+/// (`0.0` = digital silence/mute, `1.0` = unity pass-through).
+pub fn scale_pcm_s16le(pcm: &mut [u8], gain: f32) {
+    let g = gain.clamp(0.0, 1.0);
+    if g <= 0.0 {
+        pcm.fill(0);
+        return;
+    }
+    if (g - 1.0).abs() < 1e-4 {
+        return;
+    }
+    for sample in pcm.chunks_exact_mut(2) {
+        let s = i16::from_le_bytes([sample[0], sample[1]]);
+        let scaled = (f32::from(s) * g).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        sample.copy_from_slice(&scaled.to_le_bytes());
+    }
+}
+
+/// Tracks the onboard hardware ALSA mixer level (matching `system::linux::Amixer`)
+/// so volume keys and `Settings → Sound` attenuate and mute cast audio sent to the TV.
+pub struct SystemVolumeTracker {
+    #[cfg(target_os = "linux")]
+    mixer: Option<(String, String, Option<(f32, f32)>)>,
+    last_gain: f32,
+}
+
+impl Default for SystemVolumeTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemVolumeTracker {
+    pub fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        let mixer = detect_hardware_mixer();
+        SystemVolumeTracker {
+            #[cfg(target_os = "linux")]
+            mixer,
+            last_gain: 1.0,
+        }
+    }
+
+    pub fn read_gain(&mut self) -> f32 {
+        #[cfg(target_os = "linux")]
+        if let Some((card, control, curve)) = &self.mixer {
+            if let Ok(out) = Command::new("amixer").args(["-c", card, "sget", control]).output() {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    if let Some(gain) = parse_amixer_gain(&text, *curve) {
+                        self.last_gain = gain;
+                    }
+                }
+            }
+        }
+        self.last_gain
+    }
+}
+
+/// Converts `amixer sget` output into a linear amplitude gain (`0.0..=1.0`),
+/// honoring mute (`[off]`), `0%`, and perceptual 40 dB volume curves.
+pub fn parse_amixer_gain(out: &str, curve: Option<(f32, f32)>) -> Option<f32> {
+    if out.contains("[off]") {
+        return Some(0.0);
+    }
+    let pct = bracket_num(out, "%]")?;
+    if pct <= 0.0 {
+        return Some(0.0);
+    }
+    if let (Some((top, span)), Some(db)) = (curve, bracket_num(out, "dB]")) {
+        let level = (1.0 - (top - db) / span).clamp(0.0, 1.0);
+        if level <= 0.0 {
+            return Some(0.0);
+        }
+        // Map perceptual 0..1 level back to a 40 dB linear amplitude curve (unity at level=1.0).
+        let atten_db = -span * (1.0 - level);
+        return Some(10.0f32.powf(atten_db / 20.0).clamp(0.0, 1.0));
+    }
+    let frac = (pct / 100.0).clamp(0.0, 1.0);
+    // Perceptual cubic taper when mixer has no dB metadata.
+    Some((frac * frac * frac).clamp(0.0, 1.0))
+}
+
+fn bracket_num(out: &str, suffix: &str) -> Option<f32> {
+    out.split('[')
+        .find_map(|p| p.split_once(suffix).map(|(n, _)| n))
+        .and_then(|n| n.parse().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn detect_hardware_mixer() -> Option<(String, String, Option<(f32, f32)>)> {
+    const PREFERRED: [&str; 6] = ["Master", "Playback", "PCM", "Speaker", "Headphone", "DAC"];
+    let cards = fs::read_to_string("/proc/asound/cards").ok()?;
+    let card = cards
+        .lines()
+        .find_map(|line| {
+            let first = line.split_whitespace().next()?;
+            // Skip our own Loopback card (card 4) when finding the onboard codec mixer.
+            if line.contains("Loopback") {
+                return None;
+            }
+            first.bytes().all(|b| b.is_ascii_digit()).then(|| first.to_string())
+        })
+        .unwrap_or_else(|| "0".to_string());
+    let out = Command::new("amixer").args(["-c", &card, "scontrols"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let list = String::from_utf8_lossy(&out.stdout);
+    let names: Vec<String> = list.lines().filter_map(|l| l.split('\'').nth(1).map(String::from)).collect();
+    let control = PREFERRED
+        .iter()
+        .find_map(|p| names.iter().find(|n| n.as_str() == *p))
+        .or_else(|| names.first())?
+        .clone();
+    let curve = [format!("name={control} Playback Volume"), format!("name={control} Volume")]
+        .iter()
+        .find_map(|id| {
+            let out = Command::new("amixer").args(["-c", &card, "cget", id]).output().ok()?;
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        })
+        .and_then(|s| parse_db_curve(&s));
+    Some((card, control, curve))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_db_curve(out: &str) -> Option<(f32, f32)> {
+    let field = |line: &str, key: &str| -> Option<f32> {
+        let rest = &line[line.find(key)? + key.len()..];
+        rest.split(|c| c == ',' || c == ' ').next()?.trim_end_matches("dB").parse().ok()
+    };
+    let db = out.lines().find(|l| l.contains("| dB"))?;
+    let min = field(db, "-min=")?;
+    let max = if db.contains("dBscale-") {
+        let raw = out.lines().find(|l| l.contains("type=INTEGER"))?;
+        let steps = field(raw, ",max=")? - field(raw, ",min=")?;
+        min + field(db, ",step=")? * steps
+    } else {
+        field(db, ",max=")?
+    };
+    // Matches `system::linux::Curve` (10 dB headroom, 40 dB span, 12 dB minimum).
+    let top = max - 10.0;
+    let span = 40.0f32.min(top - min);
+    (span >= 12.0).then_some((top, span))
+}
+
 #[cfg(target_os = "linux")]
 impl Drop for LoopbackCapture {
     fn drop(&mut self) {
@@ -317,5 +463,35 @@ mod tests {
         assert!(!is_cast_asound_conf(&bt));
         let cast = asound_conf_content("Apple TV", CastAudioMode::TvOnly);
         assert!(is_cast_asound_conf(&cast));
+    }
+
+    #[test]
+    fn scales_and_mutes_pcm_and_parses_amixer_volume() {
+        let mut pcm = Vec::new();
+        pcm.extend_from_slice(&10_000i16.to_le_bytes());
+        pcm.extend_from_slice(&(-10_000i16).to_le_bytes());
+
+        let mut unity = pcm.clone();
+        scale_pcm_s16le(&mut unity, 1.0);
+        assert_eq!(unity, pcm);
+
+        let mut half = pcm.clone();
+        scale_pcm_s16le(&mut half, 0.5);
+        assert_eq!(i16::from_le_bytes([half[0], half[1]]), 5_000);
+        assert_eq!(i16::from_le_bytes([half[2], half[3]]), -5_000);
+
+        let mut muted = pcm.clone();
+        scale_pcm_s16le(&mut muted, 0.0);
+        assert_eq!(muted, vec![0, 0, 0, 0]);
+
+        // Muted or 0% always yields exact 0.0 gain.
+        assert_eq!(parse_amixer_gain("Mono: Playback 0 [0%] [-95.00dB] [on]", Some((-10.0, 40.0))), Some(0.0));
+        assert_eq!(parse_amixer_gain("Mono: Playback 100 [50%] [-20.00dB] [off]", Some((-10.0, 40.0))), Some(0.0));
+        // Full level at curve top (-10 dB on RK817) yields unity 1.0 gain.
+        let full = parse_amixer_gain("Mono: Playback 200 [90%] [-10.00dB] [on]", Some((-10.0, 40.0))).unwrap();
+        assert!((full - 1.0).abs() < 1e-3);
+        // Midpoint (-30 dB, 20 dB below top) yields 0.1 amplitude (-20 dB).
+        let mid = parse_amixer_gain("Mono: Playback 120 [60%] [-30.00dB] [on]", Some((-10.0, 40.0))).unwrap();
+        assert!((mid - 0.1).abs() < 1e-2, "expected ~0.1 got {mid}");
     }
 }
