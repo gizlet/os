@@ -4,6 +4,6 @@ BindsTo=dev-input-%i.device
 After=dev-input-%i.device gizlet-data.service
 
 [Service]
-ExecStart=/usr/lib/gizlet/launcher/start --volume-keys /dev/input/%I
+ExecStart=/usr/lib/gizlet/launcher-release start --volume-keys /dev/input/%I
 Restart=on-failure
 RestartSec=2

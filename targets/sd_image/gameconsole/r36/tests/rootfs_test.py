@@ -222,7 +222,7 @@ def main():
         assert (root / "usr/lib/gizlet" / tool).stat().st_mode & 0o111, f"{tool} is executable"
     units = root / "usr/lib/systemd/system"
     volume = (units / "gizlet-volume-keys@.service").read_text()
-    assert "ExecStart=/usr/lib/gizlet/launcher/start --volume-keys /dev/input/%I" in volume
+    assert "ExecStart=/usr/lib/gizlet/launcher-release start --volume-keys /dev/input/%I" in volume
     rule = (root / "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules").read_text()
     for setting in ('ATTRS{name}=="gpio-keys-vol"', 'SYMLINK+="input/gizlet-volume-keys"',
                     'TAG+="systemd"', 'ENV{SYSTEMD_WANTS}+="gizlet-volume-keys@%k.service"'):

@@ -9,6 +9,7 @@ pub mod inbox;
 pub mod input_resolve;
 pub mod machine;
 pub mod network;
+pub mod osd;
 pub mod ota;
 pub mod parental;
 pub mod print;
