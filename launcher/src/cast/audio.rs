@@ -14,6 +14,30 @@ use std::process::Command;
 
 pub const CAST_ASOUND_MARKER: &str = "# Written by gizlet-castd:";
 const LOOPBACK_CARD_PROC: &str = "/proc/asound/Loopback";
+#[cfg(target_os = "linux")]
+const LOOPBACK_PLAYBACK_STATUS: &str = "/proc/asound/Loopback/pcm0p/sub0/status";
+
+/// Parses Linux `/proc/asound/.../status` contents and returns whether any
+/// playback client currently holds the substream open.
+pub fn is_pcm_status_open(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("closed")
+}
+
+/// Returns whether any running process (e.g. a game launched during `TvOnly`
+/// casting) still holds `hw:Loopback,0,0` open for playback.
+pub fn loopback_playback_open() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string(LOOPBACK_PLAYBACK_STATUS)
+            .map(|s| is_pcm_status_open(&s))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
 /// Returns whether the rendered `/run/gizlet-asound.conf` was written by `gizlet-castd`.
 pub fn is_cast_asound_conf(text: &str) -> bool {
@@ -156,12 +180,25 @@ pub struct LoopbackCapture {
     lib: *mut libc::c_void,
     pcm: *mut libc::c_void,
     snd_pcm_readi: unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, libc::c_ulong) -> libc::c_long,
+    snd_pcm_wait: unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int,
     snd_pcm_prepare: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
+    snd_pcm_resume: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
     snd_pcm_close: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
 }
 
 #[cfg(target_os = "linux")]
 unsafe impl Send for LoopbackCapture {}
+
+#[cfg(target_os = "linux")]
+unsafe fn load_alsa_sym<T>(lib: *mut libc::c_void, name: &str) -> Result<T, String> {
+    use std::ffi::CString;
+    let c = CString::new(name).unwrap();
+    let ptr = libc::dlsym(lib, c.as_ptr());
+    if ptr.is_null() {
+        return Err(format!("missing symbol {name} in libasound.so.2"));
+    }
+    Ok(std::mem::transmute_copy(&ptr))
+}
 
 #[cfg(target_os = "linux")]
 impl LoopbackCapture {
@@ -174,64 +211,39 @@ impl LoopbackCapture {
             return Err("cannot load libasound.so.2".into());
         }
 
-        unsafe fn load_sym<T>(lib: *mut libc::c_void, name: &str) -> Result<T, String> {
-            let c = CString::new(name).unwrap();
-            let ptr = libc::dlsym(lib, c.as_ptr());
-            if ptr.is_null() {
-                return Err(format!("missing symbol {name} in libasound.so.2"));
-            }
-            Ok(std::mem::transmute_copy(&ptr))
-        }
-
         type OpenFn = unsafe extern "C" fn(*mut *mut libc::c_void, *const libc::c_char, libc::c_int, libc::c_int) -> libc::c_int;
         type SetParamsFn = unsafe extern "C" fn(*mut libc::c_void, libc::c_int, libc::c_int, libc::c_uint, libc::c_uint, libc::c_int, libc::c_uint) -> libc::c_int;
         type ReadiFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, libc::c_ulong) -> libc::c_long;
+        type WaitFn = unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int;
         type PrepareFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+        type ResumeFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
         type CloseFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
 
-        let (snd_pcm_open, snd_pcm_set_params, snd_pcm_readi, snd_pcm_prepare, snd_pcm_close) = unsafe {
-            let open = match load_sym::<OpenFn>(lib, "snd_pcm_open") {
-                Ok(f) => f,
-                Err(e) => {
-                    libc::dlclose(lib);
-                    return Err(e);
-                }
-            };
-            let set_params = match load_sym::<SetParamsFn>(lib, "snd_pcm_set_params") {
-                Ok(f) => f,
-                Err(e) => {
-                    libc::dlclose(lib);
-                    return Err(e);
-                }
-            };
-            let readi = match load_sym::<ReadiFn>(lib, "snd_pcm_readi") {
-                Ok(f) => f,
-                Err(e) => {
-                    libc::dlclose(lib);
-                    return Err(e);
-                }
-            };
-            let prepare = match load_sym::<PrepareFn>(lib, "snd_pcm_prepare") {
-                Ok(f) => f,
-                Err(e) => {
-                    libc::dlclose(lib);
-                    return Err(e);
-                }
-            };
-            let close = match load_sym::<CloseFn>(lib, "snd_pcm_close") {
-                Ok(f) => f,
-                Err(e) => {
-                    libc::dlclose(lib);
-                    return Err(e);
-                }
-            };
-            (open, set_params, readi, prepare, close)
+        let loaded = unsafe {
+            (|| -> Result<_, String> {
+                Ok((
+                    load_alsa_sym::<OpenFn>(lib, "snd_pcm_open")?,
+                    load_alsa_sym::<SetParamsFn>(lib, "snd_pcm_set_params")?,
+                    load_alsa_sym::<ReadiFn>(lib, "snd_pcm_readi")?,
+                    load_alsa_sym::<WaitFn>(lib, "snd_pcm_wait")?,
+                    load_alsa_sym::<PrepareFn>(lib, "snd_pcm_prepare")?,
+                    load_alsa_sym::<ResumeFn>(lib, "snd_pcm_resume")?,
+                    load_alsa_sym::<CloseFn>(lib, "snd_pcm_close")?,
+                ))
+            })()
+        };
+        let (snd_pcm_open, snd_pcm_set_params, snd_pcm_readi, snd_pcm_wait, snd_pcm_prepare, snd_pcm_resume, snd_pcm_close) = match loaded {
+            Ok(syms) => syms,
+            Err(e) => {
+                unsafe { libc::dlclose(lib) };
+                return Err(e);
+            }
         };
 
         let dev = CString::new("hw:Loopback,1,0").unwrap();
         let mut pcm: *mut libc::c_void = std::ptr::null_mut();
-        // SND_PCM_STREAM_CAPTURE = 1, mode = 0 (blocking)
-        let rc = unsafe { snd_pcm_open(&mut pcm, dev.as_ptr(), 1, 0) };
+        // SND_PCM_STREAM_CAPTURE = 1, SND_PCM_NONBLOCK = 1 so stop signals wake within <= 40 ms.
+        let rc = unsafe { snd_pcm_open(&mut pcm, dev.as_ptr(), 1, 1) };
         if rc < 0 || pcm.is_null() {
             unsafe { libc::dlclose(lib) };
             return Err(format!("snd_pcm_open(hw:Loopback,1,0) failed ({rc})"));
@@ -251,19 +263,46 @@ impl LoopbackCapture {
             lib,
             pcm,
             snd_pcm_readi,
+            snd_pcm_wait,
             snd_pcm_prepare,
+            snd_pcm_resume,
             snd_pcm_close,
         })
     }
 
-    /// Reads `frames` stereo S16LE frames into `buf` (`buf.len() >= frames * 4`).
-    pub fn read_frames(&mut self, buf: &mut [u8], frames: usize) -> Result<usize, i32> {
+    /// Reads up to `frames` stereo S16LE frames into `buf` (`buf.len() >= frames * 4`),
+    /// waking within ~40 ms whenever `stop` is raised.
+    pub fn read_frames(&mut self, buf: &mut [u8], frames: usize, stop: &std::sync::atomic::AtomicBool) -> Result<usize, i32> {
+        use std::sync::atomic::Ordering;
+
         let mut done = 0usize;
-        while done < frames {
+        while done < frames && !stop.load(Ordering::Relaxed) {
             let ptr = unsafe { buf.as_mut_ptr().add(done * 4) } as *mut libc::c_void;
             let n = unsafe { (self.snd_pcm_readi)(self.pcm, ptr, (frames - done) as libc::c_ulong) };
+            if n == -(libc::EAGAIN as libc::c_long) {
+                let w = unsafe { (self.snd_pcm_wait)(self.pcm, 40) };
+                if w == -(libc::EPIPE as libc::c_int) {
+                    unsafe { (self.snd_pcm_prepare)(self.pcm) };
+                } else if w == -(libc::ESTRPIPE as libc::c_int) {
+                    let r = unsafe { (self.snd_pcm_resume)(self.pcm) };
+                    if r < 0 && r != -(libc::EAGAIN as libc::c_int) {
+                        unsafe { (self.snd_pcm_prepare)(self.pcm) };
+                    }
+                }
+                if w == 0 && done == 0 {
+                    return Ok(0);
+                }
+                continue;
+            }
             if n == -(libc::EPIPE as libc::c_long) {
                 unsafe { (self.snd_pcm_prepare)(self.pcm) };
+                continue;
+            }
+            if n == -(libc::ESTRPIPE as libc::c_long) {
+                let r = unsafe { (self.snd_pcm_resume)(self.pcm) };
+                if r < 0 && r != -(libc::EAGAIN as libc::c_int) {
+                    unsafe { (self.snd_pcm_prepare)(self.pcm) };
+                }
                 continue;
             }
             if n == -(libc::EINTR as libc::c_long) {
@@ -275,6 +314,226 @@ impl LoopbackCapture {
             done += n as usize;
         }
         Ok(done)
+    }
+}
+
+/// Linux ALSA local playback handle used by the post-cast fallback bridge so
+/// games that opened `hw:Loopback,0,0` during `TvOnly` casting keep playing on
+/// the handheld speaker (or restored Bluetooth speaker) after casting stops.
+#[cfg(target_os = "linux")]
+struct LocalPlayback {
+    lib: *mut libc::c_void,
+    pcm: *mut libc::c_void,
+    snd_pcm_writei: unsafe extern "C" fn(*mut libc::c_void, *const libc::c_void, libc::c_ulong) -> libc::c_long,
+    snd_pcm_wait: unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int,
+    snd_pcm_prepare: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
+    snd_pcm_resume: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
+    snd_pcm_close: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl LocalPlayback {
+    fn open() -> Result<Self, String> {
+        use std::ffi::CString;
+
+        let lib_name = CString::new("libasound.so.2").unwrap();
+        let lib = unsafe { libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if lib.is_null() {
+            return Err("cannot load libasound.so.2".into());
+        }
+
+        type OpenFn = unsafe extern "C" fn(*mut *mut libc::c_void, *const libc::c_char, libc::c_int, libc::c_int) -> libc::c_int;
+        type SetParamsFn = unsafe extern "C" fn(*mut libc::c_void, libc::c_int, libc::c_int, libc::c_uint, libc::c_uint, libc::c_int, libc::c_uint) -> libc::c_int;
+        type WriteiFn = unsafe extern "C" fn(*mut libc::c_void, *const libc::c_void, libc::c_ulong) -> libc::c_long;
+        type WaitFn = unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int;
+        type PrepareFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+        type ResumeFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+        type CloseFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+        type FreeCfgFn = unsafe extern "C" fn() -> libc::c_int;
+
+        let loaded = unsafe {
+            (|| -> Result<_, String> {
+                Ok((
+                    load_alsa_sym::<OpenFn>(lib, "snd_pcm_open")?,
+                    load_alsa_sym::<SetParamsFn>(lib, "snd_pcm_set_params")?,
+                    load_alsa_sym::<WriteiFn>(lib, "snd_pcm_writei")?,
+                    load_alsa_sym::<WaitFn>(lib, "snd_pcm_wait")?,
+                    load_alsa_sym::<PrepareFn>(lib, "snd_pcm_prepare")?,
+                    load_alsa_sym::<ResumeFn>(lib, "snd_pcm_resume")?,
+                    load_alsa_sym::<CloseFn>(lib, "snd_pcm_close")?,
+                    load_alsa_sym::<FreeCfgFn>(lib, "snd_config_update_free_global").ok(),
+                ))
+            })()
+        };
+        let (snd_pcm_open, snd_pcm_set_params, snd_pcm_writei, snd_pcm_wait, snd_pcm_prepare, snd_pcm_resume, snd_pcm_close, free_cfg) = match loaded {
+            Ok(syms) => syms,
+            Err(e) => {
+                unsafe { libc::dlclose(lib) };
+                return Err(e);
+            }
+        };
+
+        // Force libasound to re-read `/run/gizlet-asound.conf` after `restore_route()`.
+        if let Some(f) = free_cfg {
+            unsafe { f() };
+        }
+
+        // Guard against any audio feedback loop: never open `"default"` if
+        // `/run/gizlet-asound.conf` still targets `gizlet-castd` / Loopback.
+        let asound_is_cast = fs::read_to_string(ASOUND_CONF)
+            .map(|s| is_cast_asound_conf(&s))
+            .unwrap_or(false);
+        let candidates: &[&str] = if asound_is_cast {
+            &["plughw:0,0"]
+        } else {
+            &["default", "plughw:0,0"]
+        };
+
+        let mut pcm: *mut libc::c_void = std::ptr::null_mut();
+        for name in candidates {
+            let dev = CString::new(*name).unwrap();
+            // SND_PCM_STREAM_PLAYBACK = 0, SND_PCM_NONBLOCK = 1
+            let rc = unsafe { snd_pcm_open(&mut pcm, dev.as_ptr(), 0, 1) };
+            if rc >= 0 && !pcm.is_null() {
+                let prc = unsafe { snd_pcm_set_params(pcm, 2, 3, 2, 44_100, 1, 64_000) };
+                if prc >= 0 {
+                    return Ok(LocalPlayback {
+                        lib,
+                        pcm,
+                        snd_pcm_writei,
+                        snd_pcm_wait,
+                        snd_pcm_prepare,
+                        snd_pcm_resume,
+                        snd_pcm_close,
+                    });
+                }
+                unsafe { snd_pcm_close(pcm) };
+                pcm = std::ptr::null_mut();
+            }
+        }
+        unsafe { libc::dlclose(lib) };
+        Err("cannot open local playback PCM".into())
+    }
+
+    fn write_frames(&mut self, buf: &[u8], frames: usize, stop: &std::sync::atomic::AtomicBool) -> Result<usize, i32> {
+        use std::sync::atomic::Ordering;
+
+        let mut done = 0usize;
+        while done < frames && !stop.load(Ordering::Relaxed) {
+            let ptr = unsafe { buf.as_ptr().add(done * 4) } as *const libc::c_void;
+            let n = unsafe { (self.snd_pcm_writei)(self.pcm, ptr, (frames - done) as libc::c_ulong) };
+            if n == -(libc::EAGAIN as libc::c_long) {
+                let w = unsafe { (self.snd_pcm_wait)(self.pcm, 40) };
+                if w == -(libc::EPIPE as libc::c_int) {
+                    unsafe { (self.snd_pcm_prepare)(self.pcm) };
+                } else if w == -(libc::ESTRPIPE as libc::c_int) {
+                    let r = unsafe { (self.snd_pcm_resume)(self.pcm) };
+                    if r < 0 && r != -(libc::EAGAIN as libc::c_int) {
+                        unsafe { (self.snd_pcm_prepare)(self.pcm) };
+                    }
+                }
+                continue;
+            }
+            if n == -(libc::EPIPE as libc::c_long) {
+                unsafe { (self.snd_pcm_prepare)(self.pcm) };
+                continue;
+            }
+            if n == -(libc::ESTRPIPE as libc::c_long) {
+                let r = unsafe { (self.snd_pcm_resume)(self.pcm) };
+                if r < 0 && r != -(libc::EAGAIN as libc::c_int) {
+                    unsafe { (self.snd_pcm_prepare)(self.pcm) };
+                }
+                continue;
+            }
+            if n == -(libc::EINTR as libc::c_long) {
+                continue;
+            }
+            if n < 0 {
+                return Err(n as i32);
+            }
+            done += n as usize;
+        }
+        Ok(done)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LocalPlayback {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.pcm.is_null() {
+                (self.snd_pcm_close)(self.pcm);
+            }
+            if !self.lib.is_null() {
+                libc::dlclose(self.lib);
+            }
+        }
+    }
+}
+
+/// Bridges `hw:Loopback,1,0` to the active local ALSA output (`default` or
+/// `plughw:0,0`) until either `stop` is raised or every playback client has
+/// closed `hw:Loopback,0,0`.
+#[cfg(target_os = "linux")]
+pub fn run_local_loopback_bridge(stop: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let Ok(mut cap) = LoopbackCapture::open() else {
+        eprintln!("gizlet-castd: fallback bridge could not open hw:Loopback,1,0");
+        return;
+    };
+    let mut playback: Option<LocalPlayback> = None;
+    let mut last_asound: Option<String> = fs::read_to_string(ASOUND_CONF).ok();
+    let mut last_check = Instant::now();
+    let mut pcm = [0u8; crate::cast::alac::PCM_BYTES_PER_PACKET];
+
+    while !stop.load(Ordering::Relaxed) {
+        if last_check.elapsed() >= Duration::from_millis(200) {
+            last_check = Instant::now();
+            if !loopback_playback_open() {
+                break;
+            }
+            let cur_asound = fs::read_to_string(ASOUND_CONF).ok();
+            if cur_asound.as_deref().is_some_and(is_cast_asound_conf) {
+                break;
+            }
+            if cur_asound != last_asound {
+                last_asound = cur_asound;
+                playback = None;
+            }
+        }
+
+        match cap.read_frames(&mut pcm, crate::cast::alac::FRAMES_PER_PACKET, stop) {
+            Ok(0) => {
+                if !loopback_playback_open() {
+                    break;
+                }
+            }
+            Ok(n) => {
+                if playback.is_none() {
+                    match LocalPlayback::open() {
+                        Ok(p) => playback = Some(p),
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                    }
+                }
+                if let Some(pb) = playback.as_mut() {
+                    if pb.write_frames(&pcm[..n * 4], n, stop).is_err() {
+                        playback = None;
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+                if !loopback_playback_open() {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -493,5 +752,15 @@ mod tests {
         // Midpoint (-30 dB, 20 dB below top) yields 0.1 amplitude (-20 dB).
         let mid = parse_amixer_gain("Mono: Playback 120 [60%] [-30.00dB] [on]", Some((-10.0, 40.0))).unwrap();
         assert!((mid - 0.1).abs() < 1e-2, "expected ~0.1 got {mid}");
+    }
+
+    #[test]
+    fn parses_loopback_pcm_status_open_vs_closed() {
+        assert!(!is_pcm_status_open("closed\n"));
+        assert!(!is_pcm_status_open("CLOSED"));
+        assert!(!is_pcm_status_open("  \n"));
+        assert!(is_pcm_status_open("state: RUNNING\nowner_pid   : 1234\n"));
+        assert!(is_pcm_status_open("state: PREPARED\n"));
+        assert!(is_pcm_status_open("state: SUSPENDED\n"));
     }
 }
