@@ -18,6 +18,7 @@ ROOTFS_FILES = {
     # Its presence tells the Launcher that launcher-release and gizlet-ota-boot follow
     # the system update channel, so Settings can offer it.
     "//rootfs:usr/lib/gizlet/features/system-channel": "usr/lib/gizlet/features/system-channel",
+    "//rootfs:usr/lib/modprobe.d/gizlet-cast.conf": "usr/lib/modprobe.d/gizlet-cast.conf",
     "//rootfs:usr/lib/sysctl.d/gizlet.conf": "usr/lib/sysctl.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/bluealsa.service.d/gizlet.conf": "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/iwd.service.d/gizlet.conf": "usr/lib/systemd/system/iwd.service.d/gizlet.conf",
@@ -27,6 +28,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system.conf.d/gizlet.conf": "usr/lib/systemd/system.conf.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/timesyncd.conf.d/gizlet.conf": "usr/lib/systemd/timesyncd.conf.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/gizlet-boot-log.service": "usr/lib/systemd/system/gizlet-boot-log.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-castd.service": "usr/lib/systemd/system/gizlet-castd.service",
     "//rootfs:usr/lib/systemd/system/gizlet-data.service": "usr/lib/systemd/system/gizlet-data.service",
     "//rootfs:usr/lib/systemd/system/gizlet-hostname.service": "usr/lib/systemd/system/gizlet-hostname.service",
     "//rootfs:usr/lib/systemd/system/gizlet-inbox.service": "usr/lib/systemd/system/gizlet-inbox.service",

@@ -579,6 +579,36 @@ strings! {
     InboxCodeInvalid => "无法执行", "Not possible";
     InboxCodeMissing => "文件缺失", "File missing";
     InboxCodeFailed => "失败", "Failed";
+
+    CastSection => "投屏", "Screen Cast";
+    CastScanning => "正在扫描附近屏幕…", "Looking for screens…";
+    CastScan => "重新扫描", "Scan Again";
+    CastEmpty => "附近没有找到可投屏的大屏", "No AirPlay screens found nearby";
+    CastEmptyBody => "请确认大屏与掌机连接在同一 Wi-Fi，按 X 重新扫描。", "Make sure the TV and handheld are on the same Wi-Fi, then press X to scan again.";
+    CastDirect => "免密码直连", "Direct connect";
+    CastPinNeeded => "需要 4 位验证码", "4-digit PIN";
+    CastConnecting => "正在连接 {}", "Connecting to {}";
+    CastConnectingShort => "连接中…", "Connecting…";
+    CastCasting => "投屏中", "Casting";
+    CastReconnecting => "重连中…", "Reconnecting…";
+    CastConnected => "已投屏到 {}", "Casting to {}";
+    CastDisconnected => "已断开投屏", "Stopped casting";
+    CastDisconnect => "断开投屏", "Stop Casting";
+    CastCancelConnect => "取消连接", "Cancel";
+    CastQuality => "画质档位", "Quality";
+    CastQualitySmooth => "流畅 (512×384)", "Smooth (512×384)";
+    CastQualityStandard => "标准 (640×480)", "Standard (640×480)";
+    CastAudioMode => "声音输出", "Audio Output";
+    CastAudioTvOnly => "仅大屏", "TV Only";
+    CastAudioBoth => "掌机 + 大屏", "Handheld + TV";
+    CastVideoOnly => "仅画面", "Video only";
+    CastVideoOnlyHint => "更新系统卡镜像后支持声音同步", "Update card image for audio";
+    CastPinTitle => "输入屏幕上的验证码", "Enter the Code on Screen";
+    CastPinBody => "请在 {} 上查看 4 位数字", "Enter the 4-digit code shown on {}";
+    CastPinSubmitting => "正在验证…", "Verifying…";
+    CastPinWrong => "验证码不正确，请重新输入", "Wrong code, try again";
+    CastPinDigitHint => "调数字", "Digit";
+    CastPinMoveHint => "切换位", "Move";
 }
 
 impl T {

@@ -217,6 +217,15 @@ def main():
         assert (root / tool).exists(), f"/{tool}"
     esp_conf = (root / "usr/lib/modprobe.d/esp-hosted.conf").read_text()
     assert "options esp32_usb radio_service=bt" in esp_conf, esp_conf
+    aic_conf = (root / "usr/lib/modprobe.d/aic8800dc.conf").read_text()
+    assert "options aic_load_fw aic_fw_path=/lib/firmware/aic8800" in aic_conf, aic_conf
+    assert "options aic8800_fdrv ps_on=0 use_2040=0" in aic_conf, aic_conf
+    cast_modprobe = (root / "usr/lib/modprobe.d/gizlet-cast.conf").read_text()
+    assert "options snd-aloop index=4 pcm_substreams=1" in cast_modprobe, cast_modprobe
+    castd_unit = (units / "gizlet-castd.service").read_text()
+    assert "ExecStart=/usr/lib/gizlet/launcher-release start --castd" in castd_unit, castd_unit
+    assert "Nice=10" in castd_unit, castd_unit
+    assert not (systemd / "multi-user.target.wants/gizlet-castd.service").is_symlink(), "gizlet-castd starts on demand"
     for route_conf in ("usr/lib/systemd/system/iwd.service.d/r36max2-route.conf",
                        "usr/lib/systemd/system/iwd.service.d/r36v30-route.conf"):
         route_text = (root / route_conf).read_text()
@@ -304,6 +313,8 @@ def main():
     for modalias, module_name in expected_modules:
         deps = output("modprobe", "-d", root, "-S", release, "--show-depends", modalias)
         assert f"/{module_name}" in deps, f"{modalias} did not resolve to {module_name}: {deps}"
+    aloop_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "snd-aloop")
+    assert "/snd-aloop.ko" in aloop_deps, f"snd-aloop missing: {aloop_deps}"
     # Every declared firmware file of in-tree wireless and r8152 modules is installed and non-empty
     # (ignoring PCIe-only mt7610e.bin shared with mt76x0u and non-existent legacy rtl8723bu_bt.bin).
     fw_root = (root / "usr/lib/firmware").resolve()
