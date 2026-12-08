@@ -1,6 +1,7 @@
 //! Update channels from the shell, against a stand-in for gizlet.io that answers as the Store
 //! does since 2.5: `gizlet store install`, `channel`, `updates` and `upgrade`, switching a
 //! gizlet to dev and back to an older stable release, and one with only development releases.
+//! A hosted gizlet (`gizlet.io/<owner>/<slug>`) installs and updates the same way under its key.
 //! A `curl` first on PATH sends what is asked of https://gizlet.io to the test's server.
 #![cfg(all(unix, not(feature = "gizlet-os")))]
 
@@ -96,10 +97,15 @@ fn on_channel<'a>(releases: &'a [(String, Vec<u8>)], channel: &str) -> Option<&'
     releases.iter().rev().find(|(version, _)| channel == "dev" || !is_dev(version))
 }
 
+/// GitHub's id for a repository; Gizlet's, from 10^12 up, for a hosted gizlet.
+fn repository_id(repo: &str) -> u64 {
+    if repo.starts_with("gizlet.io/") { 1_000_000_000_042 } else { 7 }
+}
+
 fn offer(repo: &str, (version, data): &(String, Vec<u8>)) -> serde_json::Value {
     let name = repo.rsplit('/').next().unwrap();
     serde_json::json!({
-        "repo": repo, "repository_id": 7, "id": format!("dev.example.{name}"), "name": name, "kind": "app",
+        "repo": repo, "repository_id": repository_id(repo), "id": format!("dev.example.{name}"), "name": name, "kind": "app",
         "category": "game", "version": version, "tag": format!("v{version}"),
         "package": { "file": "x.gzl", "target": gizlet_launcher::apps::device_target(), "tier": "lite",
             "size": data.len(), "sha256": sha(data), "url": format!("https://gizlet.io/assets/{repo}/v{version}/x.gzl") },
@@ -156,7 +162,7 @@ fn answer(request: &Seen, releases: &Releases) -> (u16, Vec<u8>) {
                 let installed = one["version"].as_str().unwrap();
                 let channel = one["channel"].as_str().unwrap_or("stable");
                 let release = releases.get(repo).and_then(|r| on_channel(r, channel));
-                let mut status = serde_json::json!({ "repo": repo, "repository_id": 7, "id": one["id"], "installed": installed, "channel": channel });
+                let mut status = serde_json::json!({ "repo": repo, "repository_id": repository_id(repo), "id": one["id"], "installed": installed, "channel": channel });
                 match release {
                     Some(release) if release.0 != installed => {
                         let fields = offer(repo, release);
@@ -266,6 +272,22 @@ fn ok(output: Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// Starts the stand-in for gizlet.io with `releases` and a `curl` in `<root>/bin` that reaches it;
+/// what it was asked, as it is asked.
+fn serve(root: &Path, releases: Releases) -> Arc<Mutex<Vec<Seen>>> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fake_curl(&root.join("bin"), port);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle(stream, &log, &releases);
+        }
+    });
+    seen
+}
+
 #[test]
 fn each_gizlet_follows_its_own_channel() {
     let dir = TestDir(std::env::temp_dir().join(format!("gizlet-store-channels-{}", std::process::id())));
@@ -276,16 +298,7 @@ fn each_gizlet_follows_its_own_channel() {
     releases.insert(both.into(), ["1.0.0", "1.1.0-dev.3"].map(|v| (v.to_string(), package("dev.example.both", v))).to_vec());
     let early = "github.com/fixture/early";
     releases.insert(early.into(), vec![("0.1.0-dev.12".to_string(), package("dev.example.early", "0.1.0-dev.12"))]);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    fake_curl(&dir.0.join("bin"), port);
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = seen.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let _ = handle(stream, &log, &releases);
-        }
-    });
+    let seen = serve(&dir.0, releases);
     let requests = |path: &str| seen.lock().unwrap().iter().filter(|s| s.path.starts_with(path)).cloned().collect::<Vec<_>>();
     let origins = || -> serde_json::Value { serde_json::from_slice(&fs::read(dir.0.join("device/store/origins.json")).unwrap()).unwrap() };
     let version = |id: &str| -> String {
@@ -335,4 +348,43 @@ fn each_gizlet_follows_its_own_channel() {
     // A channel that is not one is refused, and so is a gizlet that is not from the Store.
     assert!(!cli(&dir.0, &["store", "channel", "dev.example.both", "beta"]).status.success());
     assert!(!cli(&dir.0, &["store", "channel", "dev.example.none", "dev"]).status.success());
+}
+
+#[test]
+fn a_hosted_gizlet_installs_and_updates_under_its_key() {
+    let dir = TestDir(std::env::temp_dir().join(format!("gizlet-store-hosted-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&dir.0);
+    fs::create_dir_all(&dir.0).unwrap();
+    let hosted = "gizlet.io/fixture-dev/rocket-snail";
+    let mut releases = Releases::new();
+    releases.insert(hosted.into(), ["0.1.0", "0.2.0-dev.9"].map(|v| (v.to_string(), package("dev.example.rocket-snail", v))).to_vec());
+    let seen = serve(&dir.0, releases);
+    let requests = |path: &str| seen.lock().unwrap().iter().filter(|s| s.path.starts_with(path)).cloned().collect::<Vec<_>>();
+    let origins = || -> serde_json::Value { serde_json::from_slice(&fs::read(dir.0.join("device/store/origins.json")).unwrap()).unwrap() };
+
+    // Search asks for hosted gizlets too, and lists this one under its key.
+    let found = ok(cli(&dir.0, &["store", "search", "snail"]));
+    assert!(found.contains(hosted), "{found}");
+    let asked = requests("/api/v1/gizlets?");
+    assert!(!asked.is_empty() && asked.iter().all(|r| r.path.split(['?', '&']).any(|kv| kv == "hosted=1")), "{asked:?}");
+
+    // Its page and its install go through the API under the key; the origin keeps it, with Gizlet's id.
+    let info = ok(cli(&dir.0, &["store", "info", hosted]));
+    assert!(info.contains(&format!("repository: {hosted}")), "{info}");
+    ok(cli(&dir.0, &["store", "install", hosted]));
+    assert!(!requests(&format!("/api/v1/gizlets/{hosted}/install")).is_empty());
+    assert!(!requests(&format!("/assets/{hosted}/v0.1.0/")).is_empty());
+    assert_eq!(origins()["dev.example.rocket-snail"]["repo"], hosted);
+    assert_eq!(origins()["dev.example.rocket-snail"]["repository_id"], 1_000_000_000_042u64);
+
+    // On dev, the update check sends the key unchanged, and the update installs from it.
+    let out = ok(cli(&dir.0, &["store", "channel", "dev.example.rocket-snail", "dev"]));
+    assert!(out.contains("an update: 0.1.0 -> 0.2.0-dev.9"), "{out}");
+    let body: serde_json::Value = serde_json::from_str(&requests("/api/v1/updates").pop().unwrap().body).unwrap();
+    assert_eq!(body["installed"][0]["repo"], hosted);
+    assert_eq!(body["installed"][0]["repository_id"], 1_000_000_000_042u64);
+    let out = ok(cli(&dir.0, &["store", "upgrade", "dev.example.rocket-snail"]));
+    assert!(out.contains("updated dev.example.rocket-snail 0.1.0 -> 0.2.0-dev.9"), "{out}");
+    assert_eq!(origins()["dev.example.rocket-snail"]["repo"], hosted);
+    assert_eq!(origins()["dev.example.rocket-snail"]["version"], "0.2.0-dev.9");
 }

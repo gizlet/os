@@ -170,6 +170,32 @@ fn reads_a_plan_as_the_desktops_write_it() {
 }
 
 #[test]
+fn reads_hosted_gizlets_in_a_plan() {
+    let sha = "b".repeat(64);
+    let text = format!(r#"{{
+        "schema": 1, "id": "20261208T010203Z-hosted", "from": "Gizlet for Windows 0.3.0",
+        "changes": [
+            {{ "op": "install", "file": "snail.gzl", "id": "io.gizlet.rocket-snail", "version": "0.2.0-dev.9", "kind": "app", "size": 9, "sha256": "{sha}",
+              "repo": "gizlet.io/idy/rocket-snail", "repository_id": 1000000000042, "channel": "dev" }},
+            {{ "op": "install", "file": "cased.gzl", "id": "io.gizlet.cased", "version": "1", "kind": "app", "size": 9, "sha256": "{sha}",
+              "repo": "gizlet.io/Idy/Rocket-Snail", "repository_id": 1000000000043, "channel": "stable" }},
+            {{ "op": "install", "file": "mirror.gzl", "id": "io.gizlet.mirror", "version": "1", "kind": "app", "size": 9, "sha256": "{sha}",
+              "repo": "gizlet.cc/idy/rocket-snail", "repository_id": 1000000000044, "channel": "stable" }}
+        ]
+    }}"#);
+    let Pending::Plan(plan) = parse_plan(text.as_bytes()) else { panic!("the plan reads") };
+    let Change::Install(install) = &plan.changes[0] else { panic!("{:?}", plan.changes[0]) };
+    assert_eq!(install.source, Some(Source { repo: "gizlet.io/idy/rocket-snail".into(), repository_id: 1_000_000_000_042, channel: Channel::Dev }));
+    // A key is always lower case and always gizlet.io, whichever site the desktop used.
+    for i in [1, 2] {
+        match &plan.changes[i] {
+            Change::Invalid { message, .. } => assert!(message.contains("hosted gizlet"), "change {i}: {message}"),
+            other => panic!("change {i} reads as {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn applies_uninstalls_installs_and_a_system_update_in_order() {
     let card = Card::new("order");
     let hello = card.app(HELLO, "0.1.0");
