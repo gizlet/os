@@ -40,7 +40,7 @@ def rk_crc32(payload):
     return crc
 
 
-def check_loader(loader):
+def check_loader(loader, work):
     primary = loader[:MIB]
     assert len(loader) == 4 * MIB and loader == primary * 4, "U-Boot copies"
     magic, version, reserved, addr, size, crc, digest_size = struct.unpack_from("<8s6I", primary)
@@ -49,6 +49,22 @@ def check_loader(loader):
     payload = primary[2048:2048 + size]
     assert rk_crc32(payload) == crc, "U-Boot CRC"
     assert hashlib.sha256(payload + primary[16:24] + primary[28:32]).digest() == primary[32:64], "U-Boot SHA-256"
+    # Verify U-Boot's embedded dt-spl.dtb retains &emmc so do_hwrev() can probe mmc0.
+    offset = 0
+    uboot_dtb = None
+    while True:
+        offset = payload.find(b"\xd0\x0d\xfe\xed", offset)
+        if offset < 0 or offset + 40 > len(payload):
+            break
+        _, totalsize, _, _, _, ver, *_ = struct.unpack_from(">10I", payload, offset)
+        if 1024 <= totalsize <= len(payload) - offset and ver == 17:
+            uboot_dtb = work / "uboot.dtb"
+            uboot_dtb.write_bytes(payload[offset:offset + totalsize])
+            break
+        offset += 4
+    assert uboot_dtb is not None, "embedded U-Boot FDT missing"
+    assert fdt(uboot_dtb, "/aliases", "mmc0") == "/dwmmc@ff390000", "U-Boot FDT missing mmc0 alias"
+    assert fdt(uboot_dtb, "/dwmmc@ff390000", "status") == "okay", "U-Boot FDT missing enabled &emmc"
 
 
 def elf_segments(elf):
@@ -222,7 +238,7 @@ def main():
         card.seek(64 * SECTOR)
         assert hashlib.sha256(card.read(idb["size"])).hexdigest() == idb["sha256"], "IDB, DDR or miniloader differs"
         card.seek(8 * MIB)
-        check_loader(card.read(4 * MIB))
+        check_loader(card.read(4 * MIB), work)
         trust = card.read(4 * MIB)
         boot_index = next(i for i, p in enumerate(config["partitions"]) if p[0] == 0x80)
         start, sectors = config["partitions"][boot_index][2:]

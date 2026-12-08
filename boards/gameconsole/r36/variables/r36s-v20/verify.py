@@ -33,17 +33,40 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, card + "/simple-audio-card,cpu", "sound-dai", "u") == fdt(dtb, "/i2s@ff070000", "phandle", "u")
     assert fdt(dtb, card + "/simple-audio-card,codec", "sound-dai", "u") == fdt(dtb, "/i2c@ff180000/pmic@20", "phandle", "u")
 
-    assert fdt(dtb, "/mmc@ff390000", "status") == "okay"
-    try:
-        fdt(dtb, "/mmc@ff390000", "mmc-hs200-1_8v")
-    except subprocess.CalledProcessError:
-        pass
-    else:
-        raise AssertionError("mmc-hs200-1_8v should be removed on /mmc@ff390000")
+    assert fdt(dtb, "/mmc@ff390000", "status") == "disabled"
+    assert fdt(dtb, "/opp-table-0/opp-816000000", "opp-microvolt", "u") == "1100000 1100000 1150000"
+    assert fdt(dtb, "/opp-table-0/opp-1008000000", "opp-microvolt", "u") == "1150000 1150000 1150000"
+    for removed_opp in ("opp-600000000", "opp-1200000000", "opp-1296000000", "opp-1416000000"):
+        try:
+            fdt(dtb, f"/opp-table-0/{removed_opp}", "opp-hz")
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError(f"{removed_opp} should be removed from /opp-table-0 on V20")
     assert fdt(dtb, "/usb@ff300000", "dr_mode") == "host"
     assert fdt(dtb, "/usb@ff300000", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
     assert fdt(dtb, "/vcc_host", "regulator-boot-on") == ""
-    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-always-on") == ""
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG5", "regulator-min-microvolt", "u") == "3300000"
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG5", "regulator-max-microvolt", "u") == "3300000"
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-min-microvolt", "u") == "3300000"
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-max-microvolt", "u") == "3300000"
+    try:
+        fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-always-on")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("vcc_sd must stay switchable so mmc_power_cycle can reset UHS-I cards")
+    assert fdt(dtb, "/mmc@ff370000", "max-frequency", "u") == "50000000"
+    assert fdt(dtb, "/mmc@ff370000", "non-removable") == ""
+    assert fdt(dtb, "/mmc@ff370000", "no-1-8-v") == ""
+    assert fdt(dtb, "/mmc@ff370000", "disable-wp") == ""
+    for prop in ("cd-gpios", "sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104"):
+        try:
+            fdt(dtb, "/mmc@ff370000", prop)
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError(f"{prop} should be removed on /mmc@ff370000")
 
     panel = "/dsi@ff450000/panel@0"
     assert fdt(dtb, panel, "compatible") == "rocknix,generic-dsi"
@@ -73,7 +96,7 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, "/aliases", "mmc1") == "/mmc@ff370000"
     serial = fdt(dtb, "/aliases", "serial2")
     assert serial == "/serial@ff178000"
-    assert fdt(dtb, serial, "pinctrl-0", "u") == fdt(dtb, "/pinctrl/uart5/uart5-xfer", "phandle", "u")
+    assert fdt(dtb, serial, "status") == "disabled"
     assert fdt(dtb, "/backlight", "default-brightness-level", "u") == "200"
     assert fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u") == "2808000"
 

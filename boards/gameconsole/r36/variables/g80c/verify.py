@@ -1,4 +1,5 @@
 import hashlib
+import subprocess
 
 
 def _decode_panel_lines(dtb, fdt, node):
@@ -36,7 +37,15 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, "/usb@ff300000", "dr_mode") == "host"
     assert fdt(dtb, "/usb@ff300000", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
     assert fdt(dtb, "/vcc_host", "regulator-boot-on") == ""
-    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-always-on") == ""
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-min-microvolt", "u") == "3300000"
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-max-microvolt", "u") == "3300000"
+    try:
+        fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-always-on")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("vcc_sd must stay switchable so mmc_power_cycle can reset UHS-I cards")
+    assert fdt(dtb, "/mmc@ff370000", "disable-wp") == ""
 
     panel = "/dsi@ff450000/panel@0"
     assert fdt(dtb, panel, "compatible") == "rocknix,generic-dsi"

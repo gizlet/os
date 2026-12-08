@@ -122,9 +122,17 @@
 	charge-full-design-microamp-hours = <3124000>;
 };
 
-/* Keep vcc_sd on across suspend so card-detect does not cancel sleep. */
+/*
+ * Keep vcc_sd switchable at 3.3 V so mmc_power_cycle can reset UHS-I cards
+ * on TF1; TF2 uses vcc3v0_dvp on eeclone boards, not vcc_sd.
+ */
 &vcc_sd {
-	regulator-always-on;
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+&sdmmc {
+	disable-wp;
 };
 
 /* G80C / G80CA boards use single-chip LPDDR3 with no internal eMMC. */

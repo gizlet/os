@@ -35,26 +35,23 @@
 };
 
 /*
- * ROCKNIX drops the low CPU and GPU OPP steps in rk3326.dtsi. Restore them so
- * schedutil and devfreq can idle at 600 MHz / 200 MHz on 0.95 V.
+ * Diagnostic OPP cap to isolate cpufreq-dt freeze on R36S-V20: keep only
+ * 816 MHz @ 1.10 V and 1008 MHz @ 1.15 V (within both RK3326 and PX30S specs).
  */
 &cpu0_opp_table {
-	opp-600000000 {
-		opp-hz = /bits/ 64 <600000000>;
-		opp-microvolt = <950000 950000 1350000>;
+	/delete-node/ opp-1296000000;
+	/delete-node/ opp-1416000000;
+
+	opp-816000000 {
+		opp-hz = /bits/ 64 <816000000>;
+		opp-microvolt = <1100000 1100000 1150000>;
 		clock-latency-ns = <40000>;
 		opp-suspend;
 	};
 
-	opp-816000000 {
-		opp-hz = /bits/ 64 <816000000>;
-		opp-microvolt = <1050000 1050000 1350000>;
-		clock-latency-ns = <40000>;
-	};
-
-	opp-1200000000 {
-		opp-hz = /bits/ 64 <1200000000>;
-		opp-microvolt = <1300000 1300000 1350000>;
+	opp-1008000000 {
+		opp-hz = /bits/ 64 <1008000000>;
+		opp-microvolt = <1150000 1150000 1150000>;
 		clock-latency-ns = <40000>;
 	};
 };
@@ -103,8 +100,13 @@
 	regulator-max-microvolt = <1800000>;
 };
 
+/*
+ * Both stock rf3536k3ka.dtb and southoz-v20 DTBs keep uart5 disabled on V20;
+ * opening ff178000.serial as /dev/console stalls right after "forbid DMA for
+ * kernel console". Leaving it disabled routes /dev/console cleanly to tty0.
+ */
 &uart5 {
-	pinctrl-0 = <&uart5_xfer>;
+	status = "disabled";
 };
 
 &backlight {
@@ -115,14 +117,40 @@
 	charge-full-design-microamp-hours = <2808000>;
 };
 
-/* Keep vcc_sd on across suspend so card-detect does not cancel sleep. */
-&vcc_sd {
-	regulator-always-on;
+/*
+ * Keep TF1 in 3.3 V High-Speed mode (50 MHz, no 1.8 V UHS-I CMD11 switch):
+ * real R36S-V20 hardware stalls in dw_mmc ("mmc busy") during 1.8 V switching
+ * or SDR104 tuning. TF2 uses vcc3v0_dvp on eeclone boards, not vcc_sd.
+ */
+&vccio_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
 };
 
-/* Keep eMMC in high-speed mode like R36MAX2 for stability across eMCP batches. */
+&vcc_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+&sdmmc {
+	/delete-property/ cd-gpios;
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	pinctrl-0 = <&sdmmc_clk &sdmmc_cmd &sdmmc_bus4>;
+	non-removable;
+	no-1-8-v;
+	max-frequency = <50000000>;
+	disable-wp;
+};
+
+/*
+ * Disable unpopulated internal eMMC (confirmed absent on tested R36S-V20,
+ * matching southoz-v20 community DTBs) to prevent dw_mmc busy stalls on mmc0.
+ */
 &emmc {
-	/delete-property/ mmc-hs200-1_8v;
+	status = "disabled";
 };
 
 &vcc_host {

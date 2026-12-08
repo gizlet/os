@@ -1,15 +1,21 @@
-Probe internal eMMC directly through U-Boot's driver model during do_hwrev() so
-boot.scr can distinguish eMMC-equipped boards (such as R36MAX2 and R36S-V20)
-from LPDDR3-only clones (such as G80C) while recording raw SARADC0 and SARADC2
-readings for uboot.log diagnostics.
+Probe internal eMMC, SoC silicon variant (PX30 vs PX30S), and joypad analog
+mux enable wiring during do_hwrev() so boot.scr can distinguish eMMC-equipped
+boards (such as R36MAX2) from LPDDR3-only clones (such as G80C and R36S-V20)
+while recording raw SARADC0, SARADC2, eMMC status/size, DDR_GRF SoC ID, and
+SARADC1 amux-en probe values in uboot.log.
 
-The eMMC controller (ff390000) shares GPIO1 with R36S buttons, and leaving mmc0
-bound in U-Boot would risk probing GPIO1 on r33s or interfering with bootdev
-selection on eMMC-equipped boards. do_hwrev() therefore locates the unbound mmc0
-device via uclass_find_device_by_seq(), immediately unbinds it without probing
-on r33s, and on all other revisions probes only mmc0, runs mmc_init(), records
-gizlet_emmc=yes|no, then removes and unbinds mmc0 so the rest of U-Boot only
-sees TF1 (mmc1).
+With CONFIG_USING_KERNEL_DTB=y, U-Boot embeds dt-spl.dtb built by fdtgrep
+(-b u-boot,dm-pre-reloc) with pinctrl-0 stripped, so &emmc must retain
+u-boot,dm-pre-reloc to stay present in u-boot.dtb. Because the eMMC controller
+(ff390000) shares GPIO1 with R36S buttons and do_hwrev() runs before
+io_domain_init(), gizlet_probe_emmc() immediately unbinds mmc0 without probing
+or touching GRF on r33s, and on all other revisions temporarily muxes GPIO1
+pins to eMMC (FUNC_2) and VCCIO3 to 1.8 V, probes only mmc0, runs mmc_init(),
+records gizlet_emmc / gizlet_emmc_rc / gizlet_emmc_mb, removes and unbinds
+mmc0, and restores GRF so the rest of U-Boot only sees TF1 (mmc1). On non-r33s
+boards, gizlet_probe_amux() also saves/restores GPIO2_B3/B4/B7/C0 while
+sampling SARADC1 under active-low GPIO2_B4 (Clone Type 1) vs GPIO2_B3 (Clone
+Type 2).
 
 --- a/arch/arm/dts/odroidgoa.dts
 +++ b/arch/arm/dts/odroidgoa.dts
@@ -18,7 +24,7 @@ sees TF1 (mmc1).
  
  &emmc {
 -	status = "disabled";
-+	/delete-property/ u-boot,dm-pre-reloc;
++	u-boot,dm-pre-reloc;
 +	bus-width = <8>;
 +	cap-mmc-highspeed;
 +	supports-emmc;
@@ -33,10 +39,14 @@ sees TF1 (mmc1).
  &pwm1 {
 --- a/cmd/hwrev.c
 +++ b/cmd/hwrev.c
-@@ -7,12 +7,50 @@
+@@ -7,12 +7,162 @@
  #include <common.h>
  #include <command.h>
  #include <adc.h>
++#include <asm/arch/gpio.h>
++#include <asm/arch/grf_px30.h>
++#include <asm/arch/hardware.h>
++#include <asm/io.h>
 +#include <dm.h>
 +#include <dm/device-internal.h>
 +#include <dm/uclass-internal.h>
@@ -44,10 +54,83 @@ sees TF1 (mmc1).
 +#include <mmc.h>
  
  #define check_range(min,max,val) (val > 0 && val > min && val < max ? 1 : 0)
++#define PX30_GRF_BASE		0xff140000
++#define PX30_GPIO2_BASE		0xff260000
++#define PX30_DDR_GRF_CON1	0xff630004
++#define PX30_IO_VSEL_VCCIO3	BIT(4)
++
++#define AMUX_PIN_B3		BIT(11)	/* GPIO2_PB3: Clone Type 2 (G80C / R36MAX2) */
++#define AMUX_PIN_B4		BIT(12)	/* GPIO2_PB4: Clone Type 1 (R36S-V20) */
++#define AMUX_PIN_B7		BIT(15)	/* GPIO2_PB7: amux-b */
++#define AMUX_PIN_C0		BIT(16)	/* GPIO2_PC0: amux-a */
++#define AMUX_PIN_MASK		(AMUX_PIN_B3 | AMUX_PIN_B4 | AMUX_PIN_B7 | AMUX_PIN_C0)
++
++static void gizlet_probe_soc(void)
++{
++	u32 val = readl((void *)PX30_DDR_GRF_CON1);
++
++	env_set("gizlet_soc", (((val >> 14) & 0x3) == 0x3) ? "px30s" : "px30");
++	env_set_hex("gizlet_ddr_grf", val);
++}
++
++static void gizlet_probe_amux(const char *hwrev)
++{
++	struct px30_grf * const grf = (void *)PX30_GRF_BASE;
++	struct rockchip_gpio_regs * const gpio2 = (void *)PX30_GPIO2_BASE;
++	u32 saved_2bl, saved_2bh, saved_2cl, saved_dr, saved_ddr, base_dr;
++	unsigned int v_off = 0, v_b4 = 0, v_off2 = 0, v_b3 = 0;
++
++	if (!hwrev || !strcmp(hwrev, "r33s")) {
++		env_set("gizlet_amux_off", "skipped");
++		return;
++	}
++
++	saved_2bl = readl(&grf->gpio2bl_iomux);
++	saved_2bh = readl(&grf->gpio2bh_iomux);
++	saved_2cl = readl(&grf->gpio2cl_iomux);
++	saved_dr = readl(&gpio2->swport_dr);
++	saved_ddr = readl(&gpio2->swport_ddr);
++
++	rk_clrsetreg(&grf->gpio2bl_iomux, 0xf000, 0);
++	rk_clrsetreg(&grf->gpio2bh_iomux, 0xf00f, 0);
++	rk_clrsetreg(&grf->gpio2cl_iomux, 0x000f, 0);
++
++	base_dr = saved_dr & ~AMUX_PIN_MASK;
++	writel(base_dr | AMUX_PIN_B3 | AMUX_PIN_B4, &gpio2->swport_dr);
++	writel(saved_ddr | AMUX_PIN_MASK, &gpio2->swport_ddr);
++
++	udelay(2000);
++	if (!adc_channel_single_shot("saradc", 1, &v_off))
++		env_set_ulong("gizlet_amux_off", v_off);
++
++	writel(base_dr | AMUX_PIN_B3, &gpio2->swport_dr);
++	udelay(2000);
++	if (!adc_channel_single_shot("saradc", 1, &v_b4))
++		env_set_ulong("gizlet_amux_b4", v_b4);
++
++	writel(base_dr | AMUX_PIN_B3 | AMUX_PIN_B4, &gpio2->swport_dr);
++	udelay(2000);
++	if (!adc_channel_single_shot("saradc", 1, &v_off2))
++		env_set_ulong("gizlet_amux_off2", v_off2);
++
++	writel(base_dr | AMUX_PIN_B4, &gpio2->swport_dr);
++	udelay(2000);
++	if (!adc_channel_single_shot("saradc", 1, &v_b3))
++		env_set_ulong("gizlet_amux_b3", v_b3);
++
++	writel(saved_dr, &gpio2->swport_dr);
++	writel(saved_ddr, &gpio2->swport_ddr);
++	rk_clrsetreg(&grf->gpio2bl_iomux, 0xf000, saved_2bl & 0xf000);
++	rk_clrsetreg(&grf->gpio2bh_iomux, 0xf00f, saved_2bh & 0xf00f);
++	rk_clrsetreg(&grf->gpio2cl_iomux, 0x000f, saved_2cl & 0x000f);
++}
  
 +static void gizlet_probe_emmc(const char *hwrev)
 +{
++	struct px30_grf * const grf = (void *)PX30_GRF_BASE;
 +	struct udevice *dev = NULL;
++	u32 saved_1al, saved_1ah, saved_1bl, saved_vsel;
++	char rc_buf[24];
 +	int ret;
 +
 +	if (env_get("gizlet_emmc"))
@@ -55,26 +138,61 @@ sees TF1 (mmc1).
 +
 +	ret = uclass_find_device_by_seq(UCLASS_MMC, 0, true, &dev);
 +	if (ret || !dev) {
++		snprintf(rc_buf, sizeof(rc_buf), "find:%d", ret);
 +		env_set("gizlet_emmc", "no");
++		env_set("gizlet_emmc_rc", rc_buf);
 +		return;
 +	}
 +
 +	if (!hwrev || !strcmp(hwrev, "r33s")) {
 +		env_set("gizlet_emmc", "skipped");
++		env_set("gizlet_emmc_rc", "skipped");
 +		device_unbind(dev);
 +		return;
 +	}
 +
++	/*
++	 * CONFIG_OF_SPL_REMOVE_PROPS strips pinctrl-0 from dt-spl.dtb, and
++	 * do_hwrev() runs before io_domain_init(). Temporarily mux GPIO1A0..A7,
++	 * GPIO1B1 (CLK), GPIO1B2 (CMD) to eMMC (FUNC_2) and set VCCIO3 to 1.8 V,
++	 * then restore them after removing and unbinding mmc0.
++	 */
++	saved_1al = readl(&grf->gpio1al_iomux);
++	saved_1ah = readl(&grf->gpio1ah_iomux);
++	saved_1bl = readl(&grf->gpio1bl_iomux);
++	saved_vsel = readl(&grf->io_vsel);
++
++	rk_clrsetreg(&grf->gpio1al_iomux, 0xffff, 0x2222);
++	rk_clrsetreg(&grf->gpio1ah_iomux, 0xffff, 0x2222);
++	rk_clrsetreg(&grf->gpio1bl_iomux, 0x0ff0, 0x0220);
++	rk_clrsetreg(&grf->io_vsel, PX30_IO_VSEL_VCCIO3, PX30_IO_VSEL_VCCIO3);
++
 +	ret = device_probe(dev);
-+	if (!ret) {
++	if (ret) {
++		snprintf(rc_buf, sizeof(rc_buf), "probe:%d", ret);
++	} else {
 +		struct mmc *mmc = mmc_get_mmc_dev(dev);
 +
 +		ret = mmc ? mmc_init(mmc) : -ENODEV;
++		if (ret) {
++			snprintf(rc_buf, sizeof(rc_buf), "init:%d", ret);
++		} else {
++			snprintf(rc_buf, sizeof(rc_buf), "0");
++			env_set_ulong("gizlet_emmc_mb",
++				      (ulong)(mmc->capacity >> 20));
++		}
 +	}
 +	env_set("gizlet_emmc", ret ? "no" : "yes");
++	env_set("gizlet_emmc_rc", rc_buf);
 +
 +	device_remove(dev, DM_REMOVE_NORMAL);
 +	device_unbind(dev);
++
++	rk_clrsetreg(&grf->gpio1al_iomux, 0xffff, saved_1al & 0xffff);
++	rk_clrsetreg(&grf->gpio1ah_iomux, 0xffff, saved_1ah & 0xffff);
++	rk_clrsetreg(&grf->gpio1bl_iomux, 0x0ff0, saved_1bl & 0x0ff0);
++	rk_clrsetreg(&grf->io_vsel, PX30_IO_VSEL_VCCIO3,
++		     saved_vsel & PX30_IO_VSEL_VCCIO3);
 +}
 +
  int do_hwrev(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
@@ -84,7 +202,7 @@ sees TF1 (mmc1).
  
  	if (adc_channel_single_shot("saradc", 0, &hwrev_adc)) {
  		printf("board hw rev failed\n");
-@@ -60,8 +98,13 @@
+@@ -60,8 +210,17 @@
  		env_set("dtb_name", "rk3326-odroidgo2-linux.dtb");
  	}
  
@@ -93,8 +211,12 @@ sees TF1 (mmc1).
 +	if (!adc_channel_single_shot("saradc", 2, &adc2))
 +		env_set_ulong("gizlet_adc2", adc2);
  
++	gizlet_probe_soc();
 +	gizlet_probe_emmc(env_get("hwrev"));
-+	printf("adc0 (hw rev) %d, emmc=%s\n", hwrev_adc, env_get("gizlet_emmc"));
++	gizlet_probe_amux(env_get("hwrev"));
++	printf("adc0 (hw rev) %d, soc=%s, emmc=%s (%s)\n", hwrev_adc,
++	       env_get("gizlet_soc"), env_get("gizlet_emmc"),
++	       env_get("gizlet_emmc_rc"));
 +
  	return CMD_RET_SUCCESS;
  }
