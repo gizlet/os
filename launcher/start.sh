@@ -6,7 +6,7 @@
 # /run/gizlet-launch and quits (so does `gizlet start ID` over ssh). This
 # script then runs the app with `bin/cli run ID` and starts the
 # launcher again when it exits. Without a request, the launcher's exit ends
-# the entry, as Power → Quit the Launcher does. While an app runs, pressing
+# the entry (and boot-session opens the serial recovery shell). While an app runs, pressing
 # Home (FN) ends it. Services are system units, not children of this script,
 # and keep running throughout.
 #
