@@ -41,7 +41,6 @@ strings! {
     Open => "打开", "Open";
     ChangePage => "翻页", "Page";
     Store => "商店", "Store";
-    ButtonTest => "按键测试", "Button Test";
     Settings => "设置", "Settings";
     Power => "电源", "Power";
     EmptyTitle => "还没有安装程序", "No apps installed yet";
@@ -142,7 +141,6 @@ strings! {
     StoreSignedOut => "已退出登录", "Signed out";
     StoreSignInExpired => "登录码已过期，请重新登录", "The code expired; sign in again";
     StoreSignInDenied => "登录请求被拒绝了", "The sign-in was declined";
-    HomeTest => "测试", "Test";
     SettingsConnection => "连接", "Connection";
     SettingsDevice => "设备", "Device";
     SettingsGeneral => "通用", "General";
