@@ -63,10 +63,27 @@ fn key_action(event: &libc::input_event) -> Option<KeyAction> {
     }
 }
 
-/// Tracks volume and remembered pre-mute step across key events.
+/// Tracks volume and remembered pre-mute step scoped to the active audio target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AudioTarget {
+    Speaker,
+    Headphone,
+    Bluetooth(String),
+}
+
+impl AudioTarget {
+    fn output_kind(&self) -> OutputKind {
+        match self {
+            Self::Speaker => OutputKind::Speaker,
+            Self::Headphone => OutputKind::Headphone,
+            Self::Bluetooth(_) => OutputKind::Bluetooth,
+        }
+    }
+}
+
 #[derive(Default)]
 struct VolumeState {
-    muted_step: Option<u8>,
+    muted: Option<(AudioTarget, u8)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,17 +99,21 @@ impl VolumeState {
     fn apply(
         &mut self,
         mixer: &mut dyn Level,
+        target: &AudioTarget,
         actions: impl IntoIterator<Item = KeyAction>,
     ) -> Result<Applied, String> {
         let current = mixer.get().ok_or("cannot read mixer level")?;
         let current_step = (current * 20.0).round().clamp(0.0, 20.0) as u8;
-        // If volume was raised externally (e.g. Launcher Settings), clear stale mute state.
-        if current_step > 0 && self.muted_step.is_some() {
-            self.muted_step = None;
+        // Clear remembered mute state if the routed audio output changed or if
+        // volume was raised externally (e.g. Launcher Settings).
+        if let Some((muted_target, _)) = &self.muted {
+            if muted_target != target || current_step > 0 {
+                self.muted = None;
+            }
         }
 
-        let mut step = self.muted_step.unwrap_or(current_step);
-        let mut muted = self.muted_step.is_some();
+        let mut step = self.muted.as_ref().map_or(current_step, |(_, s)| *s);
+        let mut muted = self.muted.is_some();
 
         for action in actions {
             match action {
@@ -114,7 +135,7 @@ impl VolumeState {
             }
         }
 
-        self.muted_step = muted.then_some(step);
+        self.muted = muted.then(|| (target.clone(), step));
         let mixer_step = if muted { 0 } else { step };
         mixer.set(f32::from(mixer_step) / 20.0)?;
         Ok(Applied { mixer_step, display_step: step, muted })
@@ -180,13 +201,13 @@ impl JackSwitch {
     }
 }
 
-fn detect_output(jack: &mut JackSwitch) -> OutputKind {
-    if gizlet_launcher::bluetooth::active_routed_pcm().is_some() {
-        OutputKind::Bluetooth
+fn detect_target(jack: &mut JackSwitch) -> AudioTarget {
+    if let Some(pcm) = gizlet_launcher::bluetooth::active_routed_pcm() {
+        AudioTarget::Bluetooth(pcm.path)
     } else if jack.headphones_inserted() {
-        OutputKind::Headphone
+        AudioTarget::Headphone
     } else {
-        OutputKind::Speaker
+        AudioTarget::Speaker
     }
 }
 
@@ -303,6 +324,7 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
         };
 
         let frame = anim.advance(now, cur_layout.slide_px);
+        let mut commit_elapsed = std::time::Duration::ZERO;
         if frame.visible {
             if let (Some(osd), Some(buf)) = (osd_state, canvas.as_mut()) {
                 let key = (cur_layout.win_w, cur_layout.win_h, osd);
@@ -314,12 +336,14 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
                 let dy = frame.offset_y.round() as i32;
                 let commit_key = (seen_seq, frame.alpha, dy);
                 if last_committed != Some(commit_key) {
+                    let started = Instant::now();
                     if let Err(error) = hw.present(&cur_layout, buf, frame.alpha, dy) {
                         eprintln!("volume keys: OSD commit failed: {error}");
                     } else {
                         hw_visible = true;
                         last_committed = Some(commit_key);
                     }
+                    commit_elapsed = started.elapsed();
                 }
             }
         } else if hw_visible {
@@ -329,10 +353,13 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
         }
 
         if let Some(wait) = frame.next_wait {
-            let (lock, cv) = &*shared;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.stop && guard.seq == seen_seq {
-                let _ = cv.wait_timeout(guard, wait);
+            let remaining = wait.saturating_sub(commit_elapsed);
+            if !remaining.is_zero() {
+                let (lock, cv) = &*shared;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.stop && guard.seq == seen_seq {
+                    let _ = cv.wait_timeout(guard, remaining);
+                }
             }
         }
     }
@@ -368,18 +395,18 @@ pub fn listen(path: &str) -> io::Result<()> {
         if mixer.is_none() {
             mixer = Some(AudioVolume::detect().map_err(|missing| io::Error::other(format!("mixer: {missing:?}")))?);
         }
-        match state.apply(mixer.as_mut().unwrap(), actions) {
+        let target = detect_target(&mut jack);
+        match state.apply(mixer.as_mut().unwrap(), &target, actions) {
             Ok(applied) => {
                 let _ = sender.send_to_addr(&[applied.mixer_step], &address);
                 if osd.is_none() && std::path::Path::new("/dev/gizlet-osd").exists() {
                     osd = OsdController::spawn();
                 }
                 if let Some(controller) = osd.as_ref() {
-                    let output = detect_output(&mut jack);
                     controller.show(VolumeOsd {
                         step: applied.display_step,
                         muted: applied.muted,
-                        output,
+                        output: target.output_kind(),
                     });
                 }
             }
@@ -413,23 +440,24 @@ mod tests {
     fn taps_and_repeats_move_only_the_system_volume() {
         let mut mixer = Mixer(0.452);
         let mut state = VolumeState::default();
+        let target = AudioTarget::Speaker;
         let events = [
             ev(EV_KEY, KEY_VOLUMEUP, 1), ev(EV_KEY, KEY_VOLUMEUP, 2), ev(EV_KEY, KEY_VOLUMEUP, 0),
             ev(EV_KEY, KEY_VOLUMEDOWN, 1), ev(EV_KEY, 116, 1), ev(0, KEY_VOLUMEUP, 1),
         ];
-        let applied = state.apply(&mut mixer, events.iter().filter_map(key_action)).unwrap();
+        let applied = state.apply(&mut mixer, &target, events.iter().filter_map(key_action)).unwrap();
         assert_eq!(applied, Applied { mixer_step: 10, display_step: 10, muted: false });
 
         mixer.0 = 1.0;
-        let applied = state.apply(&mut mixer, [KeyAction::Up, KeyAction::Up, KeyAction::Down]).unwrap();
+        let applied = state.apply(&mut mixer, &target, [KeyAction::Up, KeyAction::Up, KeyAction::Down]).unwrap();
         assert_eq!(applied.mixer_step, 19);
 
         mixer.0 = 0.05;
-        let applied = state.apply(&mut mixer, [KeyAction::Down, KeyAction::Down]).unwrap();
+        let applied = state.apply(&mut mixer, &target, [KeyAction::Down, KeyAction::Down]).unwrap();
         assert_eq!(applied, Applied { mixer_step: 0, display_step: 0, muted: false });
         assert_eq!(mixer.0, 0.0);
 
-        let applied = state.apply(&mut mixer, [KeyAction::Up]).unwrap();
+        let applied = state.apply(&mut mixer, &target, [KeyAction::Up]).unwrap();
         assert_eq!(applied, Applied { mixer_step: 1, display_step: 1, muted: false });
     }
 
@@ -437,28 +465,56 @@ mod tests {
     fn mute_remembers_volume_and_vol_up_unmutes() {
         let mut mixer = Mixer(0.65);
         let mut state = VolumeState::default();
+        let spk = AudioTarget::Speaker;
 
         // Mute press ignores repeat (`value = 2`) and remembers step 13 (65%).
         let events = [ev(EV_KEY, KEY_MUTE, 1), ev(EV_KEY, KEY_MUTE, 2), ev(EV_KEY, KEY_MUTE, 0)];
-        let muted = state.apply(&mut mixer, events.iter().filter_map(key_action)).unwrap();
+        let muted = state.apply(&mut mixer, &spk, events.iter().filter_map(key_action)).unwrap();
         assert_eq!(muted, Applied { mixer_step: 0, display_step: 13, muted: true });
         assert_eq!(mixer.0, 0.0);
 
         // Pressing Mute again restores step 13 (65%).
-        let unmuted = state.apply(&mut mixer, [KeyAction::Mute]).unwrap();
+        let unmuted = state.apply(&mut mixer, &spk, [KeyAction::Mute]).unwrap();
         assert_eq!(unmuted, Applied { mixer_step: 13, display_step: 13, muted: false });
         assert!((mixer.0 - 0.65).abs() < 1e-4);
 
         // Muting again, then pressing Vol+ unmutes and steps up to 14 (70%).
-        let _ = state.apply(&mut mixer, [KeyAction::Mute]).unwrap();
-        let raised = state.apply(&mut mixer, [KeyAction::Up]).unwrap();
+        let _ = state.apply(&mut mixer, &spk, [KeyAction::Mute]).unwrap();
+        let raised = state.apply(&mut mixer, &spk, [KeyAction::Up]).unwrap();
         assert_eq!(raised, Applied { mixer_step: 14, display_step: 14, muted: false });
         assert!((mixer.0 - 0.70).abs() < 1e-4);
 
         // If external Settings raises volume while muted, stale mute state clears.
-        let _ = state.apply(&mut mixer, [KeyAction::Mute]).unwrap();
+        let _ = state.apply(&mut mixer, &spk, [KeyAction::Mute]).unwrap();
         mixer.0 = 0.50;
-        let synced = state.apply(&mut mixer, [KeyAction::Up]).unwrap();
+        let synced = state.apply(&mut mixer, &spk, [KeyAction::Up]).unwrap();
         assert_eq!(synced, Applied { mixer_step: 11, display_step: 11, muted: false });
+    }
+
+    #[test]
+    fn switching_output_clears_remembered_mute_volume() {
+        let mut mixer = Mixer(0.65);
+        let mut state = VolumeState::default();
+        let spk = AudioTarget::Speaker;
+        let bt = AudioTarget::Bluetooth("bluealsa:DEV=AA:BB:CC:DD:EE:FF".into());
+
+        // Mute speaker at 65% (step 13).
+        let muted = state.apply(&mut mixer, &spk, [KeyAction::Mute]).unwrap();
+        assert_eq!(muted, Applied { mixer_step: 0, display_step: 13, muted: true });
+
+        // Switch to Bluetooth output whose current volume is 0%, then press Vol+.
+        // Must start from 0% -> 5% (step 1), never restoring speaker's 65% -> 70%.
+        mixer.0 = 0.0;
+        let bt_up = state.apply(&mut mixer, &bt, [KeyAction::Up]).unwrap();
+        assert_eq!(bt_up, Applied { mixer_step: 1, display_step: 1, muted: false });
+        assert!((mixer.0 - 0.05).abs() < 1e-4);
+
+        // Same across headphone jack insertion or a different Bluetooth speaker.
+        mixer.0 = 0.80;
+        let _ = state.apply(&mut mixer, &bt, [KeyAction::Mute]).unwrap();
+        let hp = AudioTarget::Headphone;
+        mixer.0 = 0.0;
+        let hp_up = state.apply(&mut mixer, &hp, [KeyAction::Up]).unwrap();
+        assert_eq!(hp_up, Applied { mixer_step: 1, display_step: 1, muted: false });
     }
 }

@@ -11,7 +11,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 
 --- a/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
 +++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
-@@ -4,10 +4,17 @@
+@@ -4,10 +4,18 @@
   * Author:Mark Yao <mark.yao@rock-chips.com>
   */
  
@@ -26,14 +26,14 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +#include <linux/miscdevice.h>
 +#include <linux/mm.h>
 +#include <linux/uaccess.h>
++#include <linux/wait.h>
  #include <linux/kernel.h>
  #include <linux/log2.h>
  #include <linux/module.h>
-@@ -135,6 +142,56 @@
- 	const struct vop_win_yuv2yuv_data *yuv2yuv_data;
+@@ -136,6 +144,56 @@
  	struct vop *vop;
  };
-+
+ 
 +#define GIZLET_OSD_MAGIC		'G'
 +#define GIZLET_OSD_MAX_W		448U
 +#define GIZLET_OSD_MAX_H		128U
@@ -83,10 +83,11 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +};
 +
 +static atomic_t gizlet_osd_claimed = ATOMIC_INIT(0);
- 
++
  struct rockchip_rgb;
  struct vop {
-@@ -185,6 +242,21 @@
+ 	struct drm_crtc crtc;
+@@ -185,6 +243,23 @@
  	/* optional internal rgb encoder */
  	struct rockchip_rgb *rgb;
  
@@ -104,16 +105,16 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +	u16 osd_vdisplay;
 +	u16 osd_hact_st;
 +	u16 osd_vact_st;
++	wait_queue_head_t osd_frame_wq;
++	atomic64_t osd_frame_seq;
 +
  	struct vop_win win[];
  };
  
-@@ -615,6 +687,65 @@
- 
- 	VOP_WIN_SET(vop, win, enable, 0);
+@@ -617,6 +692,65 @@
  	vop->win_enabled &= ~BIT(VOP_WIN_TO_INDEX(vop_win));
-+}
-+
+ }
+ 
 +static void vop_osd_apply_locked(struct vop *vop, bool commit)
 +{
 +	struct vop_win *vop_win;
@@ -171,10 +172,31 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +	vop->win_enabled |= BIT(vop->osd_win_idx);
 +	if (commit)
 +		vop_cfg_done(vop);
- }
- 
++}
++
  static int vop_enable(struct drm_crtc *crtc, struct drm_crtc_state *old_state)
-@@ -1491,6 +1622,16 @@
+ {
+ 	struct vop *vop = to_vop(crtc);
+@@ -687,7 +821,7 @@
+ 	/*
+ 	 * At here, vop clock & iommu is enable, R/W vop regs would be safe.
+ 	 */
+-	vop->is_enabled = true;
++	WRITE_ONCE(vop->is_enabled, true);
+ 
+ 	spin_lock(&vop->reg_lock);
+ 
+@@ -765,7 +899,8 @@
+ 
+ 	vop_dsp_hold_valid_irq_disable(vop);
+ 
+-	vop->is_enabled = false;
++	WRITE_ONCE(vop->is_enabled, false);
++	wake_up_all(&vop->osd_frame_wq);
+ 
+ 	/*
+ 	 * vop standby complete, so iommu detach is safe.
+@@ -1491,6 +1626,16 @@
  	clk_set_rate(vop->dclk, adjusted_mode->clock * 1000);
  
  	VOP_REG_SET(vop, common, standby, 0);
@@ -191,7 +213,17 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  	mutex_unlock(&vop->vop_lock);
  
  	/*
-@@ -1934,6 +2075,12 @@
+@@ -1785,6 +1930,9 @@
+ 
+ 	if (test_and_clear_bit(VOP_PENDING_FB_UNREF, &vop->pending))
+ 		drm_flip_work_commit(&vop->fb_unref_work, system_dfl_wq);
++
++	atomic64_inc(&vop->osd_frame_seq);
++	wake_up_all(&vop->osd_frame_wq);
+ }
+ 
+ static irqreturn_t vop_isr(int irq, void *data)
+@@ -1934,6 +2082,12 @@
  		if (win_data->type != DRM_PLANE_TYPE_OVERLAY)
  			continue;
  
@@ -204,7 +236,16 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  		ret = drm_universal_plane_init(vop->drm_dev, &vop_win->base,
  					       possible_crtcs,
  					       &vop_plane_funcs,
-@@ -1976,6 +2123,10 @@
+@@ -1963,6 +2117,8 @@
+ 
+ 	init_completion(&vop->dsp_hold_completion);
+ 	init_completion(&vop->line_flag_completion);
++	init_waitqueue_head(&vop->osd_frame_wq);
++	atomic64_set(&vop->osd_frame_seq, 0);
+ 	crtc->port = port;
+ 
+ 	ret = drm_self_refresh_helper_init(crtc);
+@@ -1976,6 +2132,10 @@
  err_cleanup_crtc:
  	drm_crtc_cleanup(crtc);
  err_cleanup_planes:
@@ -215,7 +256,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  	list_for_each_entry_safe(plane, tmp, &drm_dev->mode_config.plane_list,
  				 head)
  		drm_plane_cleanup(plane);
-@@ -2193,7 +2344,302 @@
+@@ -2193,7 +2353,345 @@
  	return ret;
  }
  EXPORT_SYMBOL(rockchip_drm_wait_vact_end);
@@ -282,6 +323,44 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +	return ret;
 +}
 +
++/*
++ * Wait for at least one frame-start interrupt after vop_cfg_done() so VOP has
++ * latched the new WIN1 registers and switched scanout away from the previous
++ * buffer before userspace can reuse or clear it.
++ */
++static void vop_osd_wait_latch(struct vop *vop, u64 frame_seq)
++{
++	wait_event_timeout(vop->osd_frame_wq,
++			   atomic64_read(&vop->osd_frame_seq) != frame_seq ||
++			   !READ_ONCE(vop->is_enabled),
++			   msecs_to_jiffies(50));
++	drm_crtc_vblank_put(&vop->crtc);
++}
++
++static void vop_osd_hide_and_wait(struct vop *vop)
++{
++	bool vblank_armed = false;
++	u64 frame_seq = 0;
++
++	mutex_lock(&vop->vop_lock);
++	if (vop->osd_visible && vop->is_enabled)
++		vblank_armed = (drm_crtc_vblank_get(&vop->crtc) == 0);
++
++	spin_lock(&vop->reg_lock);
++	vop->osd_visible = false;
++	vop_osd_apply_locked(vop, true);
++	spin_unlock(&vop->reg_lock);
++
++	if (vblank_armed) {
++		vop_wait_for_irq_handler(vop);
++		frame_seq = atomic64_read(&vop->osd_frame_seq);
++	}
++	mutex_unlock(&vop->vop_lock);
+ 
++	if (vblank_armed)
++		vop_osd_wait_latch(vop, frame_seq);
++}
++
 +static int vop_osd_release(struct inode *inode, struct file *filp)
 +{
 +	struct vop_osd_file *osd_file = filp->private_data;
@@ -292,18 +371,12 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +	mutex_lock(&osd->lock);
 +	if (osd->owner == filp) {
 +		vop = osd->vop;
-+		if (vop) {
-+			mutex_lock(&vop->vop_lock);
-+			spin_lock(&vop->reg_lock);
-+			vop->osd_visible = false;
-+			vop_osd_apply_locked(vop, true);
-+			spin_unlock(&vop->reg_lock);
-+			mutex_unlock(&vop->vop_lock);
-+		}
++		if (vop)
++			vop_osd_hide_and_wait(vop);
 +		osd->owner = NULL;
 +	}
 +	mutex_unlock(&osd->lock);
- 
++
 +	if (rk_obj)
 +		drm_gem_object_put(&rk_obj->base);
 +	kref_put(&osd->ref, vop_osd_free);
@@ -397,16 +470,12 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +			goto out_commit;
 +		}
 +
-+		mutex_lock(&vop->vop_lock);
 +		if (!req.visible || req.alpha == 0) {
-+			spin_lock(&vop->reg_lock);
-+			vop->osd_visible = false;
-+			vop_osd_apply_locked(vop, true);
-+			spin_unlock(&vop->reg_lock);
-+			mutex_unlock(&vop->vop_lock);
++			vop_osd_hide_and_wait(vop);
 +			goto out_commit;
 +		}
 +
++		mutex_lock(&vop->vop_lock);
 +		if (req.buf_idx >= GIZLET_OSD_BUF_COUNT ||
 +		    req.w == 0 || req.h == 0 ||
 +		    req.w > GIZLET_OSD_MAX_W || req.h > GIZLET_OSD_MAX_H ||
@@ -424,19 +493,34 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +		/* Ensure write-combining pixels reach RAM before VOP scanout. */
 +		wmb();
 +
-+		spin_lock(&vop->reg_lock);
-+		vop->osd_visible = true;
-+		vop->osd_dma_addr = rk_obj->dma_addr +
-+				    (dma_addr_t)req.buf_idx * osd->buf_size;
-+		vop->osd_stride = osd->stride;
-+		vop->osd_x = req.x;
-+		vop->osd_y = req.y;
-+		vop->osd_w = req.w;
-+		vop->osd_h = req.h;
-+		vop_osd_apply_locked(vop, true);
-+		spin_unlock(&vop->reg_lock);
++		{
++			bool vblank_armed = false;
++			u64 frame_seq = 0;
 +
-+		mutex_unlock(&vop->vop_lock);
++			if (vop->is_enabled)
++				vblank_armed = (drm_crtc_vblank_get(&vop->crtc) == 0);
++
++			spin_lock(&vop->reg_lock);
++			vop->osd_visible = true;
++			vop->osd_dma_addr = rk_obj->dma_addr +
++					    (dma_addr_t)req.buf_idx * osd->buf_size;
++			vop->osd_stride = osd->stride;
++			vop->osd_x = req.x;
++			vop->osd_y = req.y;
++			vop->osd_w = req.w;
++			vop->osd_h = req.h;
++			vop_osd_apply_locked(vop, true);
++			spin_unlock(&vop->reg_lock);
++
++			if (vblank_armed) {
++				vop_wait_for_irq_handler(vop);
++				frame_seq = atomic64_read(&vop->osd_frame_seq);
++			}
++			mutex_unlock(&vop->vop_lock);
++
++			if (vblank_armed)
++				vop_osd_wait_latch(vop, frame_seq);
++		}
 +out_commit:
 +		mutex_unlock(&osd->lock);
 +		return ret;
@@ -518,7 +602,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  static int vop_bind(struct device *dev, struct device *master, void *data)
  {
  	struct platform_device *pdev = to_platform_device(dev);
-@@ -2216,6 +2662,7 @@
+@@ -2216,6 +2714,7 @@
  	vop->dev = dev;
  	vop->data = vop_data;
  	vop->drm_dev = drm_dev;
@@ -526,7 +610,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  	dev_set_drvdata(dev, vop);
  
  	vop_win_init(vop);
-@@ -2279,10 +2726,15 @@
+@@ -2279,10 +2778,15 @@
  	}
  
  	rockchip_drm_dma_init_device(drm_dev, dev);
@@ -542,7 +626,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  	pm_runtime_disable(&pdev->dev);
  	vop_destroy_crtc(vop);
  	return ret;
-@@ -2292,6 +2744,8 @@
+@@ -2292,6 +2796,8 @@
  {
  	struct vop *vop = dev_get_drvdata(dev);
  
