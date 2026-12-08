@@ -574,6 +574,7 @@ fn connect_airplay1_raw(
         video_ctr: Aes128Ctr::new(&video_key, &video_iv),
         audio_tx,
         sent_avcc: false,
+        pending_avcc: None,
         last_sps: Vec::new(),
         last_pps: Vec::new(),
         width,
@@ -790,6 +791,7 @@ fn setup_airplay2_streams(
         video_ctr: Aes128Ctr::new(&vk, &viv),
         audio_tx,
         sent_avcc: false,
+        pending_avcc: None,
         last_sps: Vec::new(),
         last_pps: Vec::new(),
         width,
@@ -864,6 +866,7 @@ pub struct AirPlaySession {
     video_ctr: Aes128Ctr,
     audio_tx: Option<AudioUdpSender>,
     sent_avcc: bool,
+    pending_avcc: Option<Vec<u8>>,
     last_sps: Vec<u8>,
     last_pps: Vec<u8>,
     width: usize,
@@ -927,22 +930,32 @@ impl CastSink for AirPlaySession {
         if let (Some(sps), Some(pps)) = (parsed.sps, parsed.pps) {
             if !self.sent_avcc || sps != self.last_sps || pps != self.last_pps {
                 if let Some(avcc) = build_avcc(&sps, &pps) {
-                    let hdr = Self::mirroring_header(avcc.len(), 1, ntp_now(), self.width, self.height);
-                    self.video_sock.write_all(&hdr).map_err(|e| format!("video avcC header write: {e}"))?;
-                    self.video_sock.write_all(&avcc).map_err(|e| format!("video avcC write: {e}"))?;
+                    self.pending_avcc = Some(avcc);
                     self.last_sps = sps;
                     self.last_pps = pps;
-                    self.sent_avcc = true;
                 }
             }
         }
-        if !self.sent_avcc || parsed.avcc_payload.is_empty() {
+        if parsed.avcc_payload.is_empty() {
+            return Ok(());
+        }
+        // Share a single Unix-epoch Q32.32 timestamp across the `avcC` codec packet
+        // and its paired video frame so receivers (e.g. UxPlay) prepend SPS+PPS instead
+        // of discarding it on timestamp mismatch.
+        let ts = video_ntp_now();
+        if let Some(avcc) = self.pending_avcc.take() {
+            let hdr = Self::mirroring_header(avcc.len(), 1, ts, self.width, self.height);
+            self.video_sock.write_all(&hdr).map_err(|e| format!("video avcC header write: {e}"))?;
+            self.video_sock.write_all(&avcc).map_err(|e| format!("video avcC write: {e}"))?;
+            self.sent_avcc = true;
+        }
+        if !self.sent_avcc {
             return Ok(());
         }
         let ptype: u16 = if avcc_contains_idr(&parsed.avcc_payload) { 0x1000 } else { 0x0000 };
         let mut payload = parsed.avcc_payload;
         self.video_ctr.apply(&mut payload);
-        let hdr = Self::mirroring_header(payload.len(), ptype, ntp_now(), self.width, self.height);
+        let hdr = Self::mirroring_header(payload.len(), ptype, ts, self.width, self.height);
         self.video_sock.write_all(&hdr).map_err(|e| format!("video frame header write: {e}"))?;
         self.video_sock.write_all(&payload).map_err(|e| format!("video frame write: {e}"))?;
         Ok(())
@@ -1213,6 +1226,16 @@ impl Drop for TimingServer {
 pub fn ntp_now() -> u64 {
     let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = dur.as_secs() + 0x83aa_7e80;
+    let frac = ((u64::from(dur.subsec_nanos()) << 32) / 1_000_000_000) & 0xffff_ffff;
+    (secs << 32) | frac
+}
+
+/// Current wall time for AirPlay screen-mirroring packet headers (`bytes 8..16`):
+/// Q32.32 fixed-point seconds since the Unix epoch (omitting the 1900->1970
+/// `0x83aa_7e80` offset, which AirPlay receivers add during NTP alignment).
+pub fn video_ntp_now() -> u64 {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs();
     let frac = ((u64::from(dur.subsec_nanos()) << 32) / 1_000_000_000) & 0xffff_ffff;
     (secs << 32) | frac
 }
@@ -1609,6 +1632,10 @@ mod tests {
             let sz2 = u32::from_le_bytes(h2[0..4].try_into().unwrap()) as usize;
             assert_eq!(u16::from_le_bytes(h2[4..6].try_into().unwrap()), 0x1000);
             assert_eq!(u16::from_le_bytes(h2[6..8].try_into().unwrap()), 0x0000);
+            // avcC and its paired IDR frame MUST carry the exact same Unix-epoch Q32.32 timestamp.
+            assert_eq!(h1[8..16], h2[8..16]);
+            let ts_secs = u64::from_le_bytes(h2[8..16].try_into().unwrap()) >> 32;
+            assert!(ts_secs < 0x83aa_7e80, "video mirroring timestamp must omit 1900 NTP epoch offset");
             let mut enc_frame = vec![0u8; sz2];
             vs.read_exact(&mut enc_frame).unwrap();
 
