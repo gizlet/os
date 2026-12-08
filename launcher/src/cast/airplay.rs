@@ -28,10 +28,16 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const VIDEO_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+/// 250 ms audio playback buffer at 44.1 kHz (matches `latencyMin` advertised in SETUP).
+const AUDIO_LATENCY_FRAMES: u32 = 11_025;
+/// Emit an RTP-to-NTP Sync packet every ~1 s (125 * 352 / 44100 ≈ 0.998 s).
+const AUDIO_SYNC_INTERVAL_PACKETS: u32 = 125;
+/// Recent audio RTP packets cached to serve receiver PT=85 retransmit requests.
+const AUDIO_RESEND_RING: usize = 64;
 
 /// FairPlay SAP mode 3 wire initiation packet (M1, 16 bytes).
 const FP_SAP_M1: [u8; 16] = [
@@ -475,7 +481,7 @@ fn connect_airplay1_raw(
                 ("controlPort", Value::UInt(u64::from(ctrl_port))),
                 ("ct", Value::UInt(2)), // ALAC
                 ("latencyMax", Value::UInt(88200)),
-                ("latencyMin", Value::UInt(11025)),
+                ("latencyMin", Value::UInt(u64::from(AUDIO_LATENCY_FRAMES))),
                 ("spf", Value::UInt(alac::FRAMES_PER_PACKET as u64)),
                 ("sr", Value::UInt(u64::from(alac::SAMPLE_RATE))),
                 ("type", Value::UInt(96)),
@@ -488,8 +494,8 @@ fn connect_airplay1_raw(
             &setup_audio,
         ) {
             if r_sa.status == 200 {
-                if let Some(data_port) = extract_stream_data_port(&r_sa.body, 96) {
-                    if let Ok(tx) = AudioUdpSender::new_cbc(&device.address, data_port, eaeskey, eiv, ctrl_sock) {
+                if let Some((data_port, server_ctrl_port)) = extract_stream_ports(&r_sa.body, 96) {
+                    if let Ok(tx) = AudioUdpSender::new_cbc(&device.address, data_port, server_ctrl_port, eaeskey, eiv, ctrl_sock) {
                         audio_tx = Some(tx);
                     }
                 }
@@ -679,7 +685,7 @@ fn setup_airplay2_streams(
                 ("ct", Value::UInt(2)), // ALAC
                 ("isMedia", Value::Bool(true)),
                 ("latencyMax", Value::UInt(88200)),
-                ("latencyMin", Value::UInt(11025)),
+                ("latencyMin", Value::UInt(u64::from(AUDIO_LATENCY_FRAMES))),
                 ("shk", Value::Data(audio_shk.to_vec())),
                 ("spf", Value::UInt(alac::FRAMES_PER_PACKET as u64)),
                 ("sr", Value::UInt(u64::from(alac::SAMPLE_RATE))),
@@ -693,8 +699,8 @@ fn setup_airplay2_streams(
             &setup_audio,
         ) {
             if r_sa.status == 200 {
-                if let Some(data_port) = extract_stream_data_port(&r_sa.body, 96) {
-                    if let Ok(tx) = AudioUdpSender::new_chacha(&device.address, data_port, audio_shk, ctrl_sock) {
+                if let Some((data_port, server_ctrl_port)) = extract_stream_ports(&r_sa.body, 96) {
+                    if let Ok(tx) = AudioUdpSender::new_chacha(&device.address, data_port, server_ctrl_port, audio_shk, ctrl_sock) {
                         audio_tx = Some(tx);
                     }
                 }
@@ -771,24 +777,37 @@ fn connect_video_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
     Ok(stream)
 }
 
-fn extract_stream_data_port(body: &[u8], wanted_type: u64) -> Option<u16> {
+fn extract_stream_ports(body: &[u8], wanted_type: u64) -> Option<(u16, Option<u16>)> {
     let root = bplist::decode(body).ok()?;
     let streams = root.as_dict()?.get("streams")?.as_array()?;
+    let parse_dict = |dict: &std::collections::BTreeMap<String, Value>| -> Option<(u16, Option<u16>)> {
+        let data_port = dict.get("dataPort").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok())?;
+        let ctrl_port = dict
+            .get("controlPort")
+            .and_then(Value::as_u64)
+            .filter(|&p| p > 0)
+            .and_then(|p| u16::try_from(p).ok());
+        Some((data_port, ctrl_port))
+    };
     for item in streams {
         let dict = item.as_dict()?;
         if dict.get("type").and_then(Value::as_u64) == Some(wanted_type) {
-            if let Some(port) = dict.get("dataPort").and_then(Value::as_u64) {
-                return u16::try_from(port).ok();
+            if let Some(ports) = parse_dict(dict) {
+                return Some(ports);
             }
         }
     }
     // Fallback: first stream with dataPort
     for item in streams {
-        if let Some(port) = item.as_dict().and_then(|d| d.get("dataPort")).and_then(Value::as_u64) {
-            return u16::try_from(port).ok();
+        if let Some(ports) = item.as_dict().and_then(parse_dict) {
+            return Some(ports);
         }
     }
     None
+}
+
+fn extract_stream_data_port(body: &[u8], wanted_type: u64) -> Option<u16> {
+    extract_stream_ports(body, wanted_type).map(|(data_port, _)| data_port)
 }
 
 /// Active AirPlay 1 or 2 mirroring session implementing [`CastSink`].
@@ -893,15 +912,22 @@ impl Drop for AirPlaySession {
     }
 }
 
-/// Sends encrypted 44.1 kHz ALAC RTP packets over UDP to the AirPlay receiver.
+/// Sends encrypted 44.1 kHz ALAC RTP packets over UDP to the AirPlay receiver,
+/// together with initial and periodic RAOP RTP-to-NTP Sync packets (PT=84) and
+/// on-demand retransmit responses (PT=86) on the receiver's control port.
 pub struct AudioUdpSender {
     sock: UdpSocket,
     target: SocketAddr,
-    _ctrl_sock: Option<UdpSocket>,
+    ctrl_sock: Option<UdpSocket>,
+    ctrl_target: Option<SocketAddr>,
     cipher: AudioCipher,
     seq: u16,
     rtp_ts: u32,
     ssrc: u32,
+    synced: bool,
+    packets_since_sync: u32,
+    last_sync: Instant,
+    history: Vec<(u16, Vec<u8>)>,
 }
 
 enum AudioCipher {
@@ -910,45 +936,137 @@ enum AudioCipher {
 }
 
 impl AudioUdpSender {
-    fn new_cbc(host: &str, port: u16, key: [u8; 16], iv: [u8; 16], ctrl_sock: Option<UdpSocket>) -> Result<Self, String> {
+    fn new_common(
+        host: &str,
+        data_port: u16,
+        ctrl_port: Option<u16>,
+        ctrl_sock: Option<UdpSocket>,
+        cipher: AudioCipher,
+    ) -> Result<Self, String> {
         let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
-        let target: SocketAddr = format!("{host}:{port}").parse().map_err(|e| format!("audio addr: {e}"))?;
-        let mut r = [0u8; 4];
+        let target: SocketAddr = format!("{host}:{data_port}").parse().map_err(|e| format!("audio addr: {e}"))?;
+        let ctrl_target = ctrl_port
+            .map(|p| format!("{host}:{p}").parse::<SocketAddr>())
+            .transpose()
+            .map_err(|e| format!("audio control addr: {e}"))?;
+        if let Some(ref cs) = ctrl_sock {
+            let _ = cs.set_nonblocking(true);
+        }
+        let mut r = [0u8; 10];
         random_bytes(&mut r);
+        let seq = u16::from_be_bytes([r[0], r[1]]);
+        let rtp_ts = u32::from_be_bytes([r[2], r[3], r[4], r[5]]).max(1);
+        let ssrc = u32::from_be_bytes([r[6], r[7], r[8], r[9]]);
         Ok(AudioUdpSender {
             sock,
             target,
-            _ctrl_sock: ctrl_sock,
-            cipher: AudioCipher::AesCbc { key, iv },
-            seq: 1,
-            rtp_ts: 0,
-            ssrc: u32::from_be_bytes(r),
+            ctrl_sock,
+            ctrl_target,
+            cipher,
+            seq,
+            rtp_ts,
+            ssrc,
+            synced: false,
+            packets_since_sync: 0,
+            last_sync: Instant::now(),
+            history: Vec::with_capacity(AUDIO_RESEND_RING),
         })
     }
 
-    fn new_chacha(host: &str, port: u16, key: [u8; 32], ctrl_sock: Option<UdpSocket>) -> Result<Self, String> {
-        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
-        let target: SocketAddr = format!("{host}:{port}").parse().map_err(|e| format!("audio addr: {e}"))?;
-        let mut r = [0u8; 4];
-        random_bytes(&mut r);
-        Ok(AudioUdpSender {
-            sock,
-            target,
-            _ctrl_sock: ctrl_sock,
-            cipher: AudioCipher::ChaCha { key, nonce: 0 },
-            seq: 1,
-            rtp_ts: 0,
-            ssrc: u32::from_be_bytes(r),
-        })
+    fn new_cbc(
+        host: &str,
+        port: u16,
+        ctrl_port: Option<u16>,
+        key: [u8; 16],
+        iv: [u8; 16],
+        ctrl_sock: Option<UdpSocket>,
+    ) -> Result<Self, String> {
+        Self::new_common(host, port, ctrl_port, ctrl_sock, AudioCipher::AesCbc { key, iv })
+    }
+
+    fn new_chacha(
+        host: &str,
+        port: u16,
+        ctrl_port: Option<u16>,
+        key: [u8; 32],
+        ctrl_sock: Option<UdpSocket>,
+    ) -> Result<Self, String> {
+        Self::new_common(host, port, ctrl_port, ctrl_sock, AudioCipher::ChaCha { key, nonce: 0 })
+    }
+
+    /// Builds a 20-byte AirPlay / RAOP RTP-to-NTP Sync packet (PT=84 / `0xd4`).
+    ///
+    /// - `first`: sets the RTP extension bit (`0x90`) on the initial sync packet
+    ///   before audio starts; periodic sync packets use `0x80`.
+    /// - Bytes 4..8 carry `rtp_ts_next - latency_frames` (currently playing RTP time).
+    /// - Bytes 8..16 carry the 64-bit NTP wall timestamp matching `TimingServer`.
+    /// - Bytes 16..20 carry `rtp_ts_next` (RTP timestamp of the next audio packet).
+    pub fn build_sync_packet(first: bool, rtp_ts_next: u32, ntp_ts: u64, latency_frames: u32) -> [u8; 20] {
+        let mut pkt = [0u8; 20];
+        pkt[0] = if first { 0x90 } else { 0x80 };
+        pkt[1] = 0xd4; // Marker=1, PT=84 (Sync)
+        pkt[2] = 0x00;
+        pkt[3] = 0x07;
+        let rtp_now = rtp_ts_next.wrapping_sub(latency_frames);
+        pkt[4..8].copy_from_slice(&rtp_now.to_be_bytes());
+        pkt[8..16].copy_from_slice(&ntp_ts.to_be_bytes());
+        pkt[16..20].copy_from_slice(&rtp_ts_next.to_be_bytes());
+        pkt
+    }
+
+    fn send_sync(&mut self, first: bool) {
+        if let Some(ctrl_target) = self.ctrl_target {
+            let pkt = Self::build_sync_packet(first, self.rtp_ts, ntp_now(), AUDIO_LATENCY_FRAMES);
+            let sock = self.ctrl_sock.as_ref().unwrap_or(&self.sock);
+            let _ = sock.send_to(&pkt, ctrl_target);
+        }
+        self.synced = true;
+        self.packets_since_sync = 0;
+        self.last_sync = Instant::now();
+    }
+
+    fn service_retransmit_requests(&self) {
+        let Some(ctrl_sock) = self.ctrl_sock.as_ref() else {
+            return;
+        };
+        let mut req = [0u8; 16];
+        while let Ok((n, peer)) = ctrl_sock.recv_from(&mut req) {
+            // RAOP Retransmit Request: PT=85 (0x55 -> byte 1 = 0xd5), 8 bytes.
+            if n >= 8 && (req[1] & 0x7f) == 85 {
+                let first_seq = u16::from_be_bytes([req[4], req[5]]);
+                let count = u16::from_be_bytes([req[6], req[7]]).min(AUDIO_RESEND_RING as u16);
+                for offset in 0..count {
+                    let wanted = first_seq.wrapping_add(offset);
+                    if let Some((_, orig)) = self.history.iter().find(|(s, _)| *s == wanted) {
+                        let mut resp = Vec::with_capacity(4 + orig.len());
+                        resp.push(0x80);
+                        resp.push(0xd6); // Marker=1, PT=86 (Retransmit Response)
+                        resp.extend_from_slice(&wanted.to_be_bytes());
+                        resp.extend_from_slice(orig);
+                        let _ = ctrl_sock.send_to(&resp, peer);
+                    }
+                }
+            }
+        }
     }
 
     pub fn send_pcm(&mut self, pcm_s16le: &[u8]) -> Result<(), String> {
+        let first_pkt = !self.synced;
+        if first_pkt {
+            self.send_sync(true);
+        } else if self.packets_since_sync >= AUDIO_SYNC_INTERVAL_PACKETS
+            || self.last_sync.elapsed() >= Duration::from_secs(1)
+        {
+            self.send_sync(false);
+        }
+
         let mut alac_frame = alac::encode_stereo_s16le(pcm_s16le);
         let mut pkt = Vec::with_capacity(12 + alac_frame.len() + 24);
-        // RTP v2 header: V=2, PT=96 (0x60)
+        // RTP v2 header: V=2, PT=96 (0x60), Marker bit set on first packet after sync (0xe0).
         pkt.push(0x80);
-        pkt.push(0x60);
-        pkt.extend_from_slice(&self.seq.to_be_bytes());
+        pkt.push(if first_pkt { 0xe0 } else { 0x60 });
+        let cur_seq = self.seq;
+        pkt.extend_from_slice(&cur_seq.to_be_bytes());
         pkt.extend_from_slice(&self.rtp_ts.to_be_bytes());
         pkt.extend_from_slice(&self.ssrc.to_be_bytes());
 
@@ -966,9 +1084,15 @@ impl AudioUdpSender {
                 pkt.extend_from_slice(&n8);
             }
         }
+        self.sock.send_to(&pkt, self.target).map_err(|e| format!("audio UDP send: {e}"))?;
+        if self.history.len() == AUDIO_RESEND_RING {
+            self.history.remove(0);
+        }
+        self.history.push((cur_seq, pkt));
         self.seq = self.seq.wrapping_add(1);
         self.rtp_ts = self.rtp_ts.wrapping_add((pcm_s16le.len() / 4) as u32);
-        self.sock.send_to(&pkt, self.target).map_err(|e| format!("audio UDP send: {e}"))?;
+        self.packets_since_sync += 1;
+        self.service_retransmit_requests();
         Ok(())
     }
 }
@@ -1944,5 +2068,104 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn audio_transport_sends_initial_and_periodic_rtp_ntp_sync_and_handles_retransmits() {
+        // Verify SETUP bplist parsing extracts both dataPort and controlPort.
+        let setup_resp = bplist::encode(&bplist::dict([(
+            "streams",
+            Value::Array(vec![bplist::dict([
+                ("controlPort", Value::UInt(6001)),
+                ("dataPort", Value::UInt(6000)),
+                ("type", Value::UInt(96)),
+            ])]),
+        )]));
+        assert_eq!(extract_stream_ports(&setup_resp, 96), Some((6000, Some(6001))));
+
+        // Bind mock receiver audio data + control sockets and sender control socket.
+        let rx_data = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx_ctrl = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx_data.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        rx_ctrl.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let data_port = rx_data.local_addr().unwrap().port();
+        let ctrl_port = rx_ctrl.local_addr().unwrap().port();
+
+        let tx_ctrl = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx_ctrl_addr = tx_ctrl.local_addr().unwrap();
+        let key = [0x42u8; 32];
+        let mut sender = AudioUdpSender::new_chacha("127.0.0.1", data_port, Some(ctrl_port), key, Some(tx_ctrl)).unwrap();
+
+        let pcm = vec![0x11u8; alac::PCM_BYTES_PER_PACKET];
+        sender.send_pcm(&pcm).unwrap();
+
+        // 1. Initial 20-byte RAOP Sync packet (0x90, PT=84) must map RTP -> NTP before audio starts.
+        let mut sync_buf = [0u8; 64];
+        let (sn, _) = rx_ctrl.recv_from(&mut sync_buf).unwrap();
+        assert_eq!(sn, 20);
+        assert_eq!(sync_buf[0], 0x90, "initial sync must set RTP extension bit");
+        assert_eq!(sync_buf[1], 0xd4, "sync packet must use Marker=1, PT=84");
+        assert_eq!(&sync_buf[2..4], &[0x00, 0x07]);
+        let sync0_rtp_now = u32::from_be_bytes(sync_buf[4..8].try_into().unwrap());
+        let sync0_ntp = u64::from_be_bytes(sync_buf[8..16].try_into().unwrap());
+        let sync0_rtp_next = u32::from_be_bytes(sync_buf[16..20].try_into().unwrap());
+        assert_eq!(sync0_rtp_next.wrapping_sub(sync0_rtp_now), AUDIO_LATENCY_FRAMES);
+        assert!(sync0_ntp >> 32 > 0x83aa_7e80, "NTP seconds must be valid wall time");
+
+        // 2. First audio PT=96 packet must have Marker=1 (0xe0), matching RTP timestamp, and valid AEAD.
+        let mut audio_buf = [0u8; 4096];
+        let (an0, _) = rx_data.recv_from(&mut audio_buf).unwrap();
+        assert_eq!(audio_buf[0], 0x80);
+        assert_eq!(audio_buf[1], 0xe0, "first audio packet must set Marker=1, PT=96");
+        let seq0 = u16::from_be_bytes([audio_buf[2], audio_buf[3]]);
+        let ts0 = u32::from_be_bytes(audio_buf[4..8].try_into().unwrap());
+        assert_eq!(ts0, sync0_rtp_next, "initial sync RTP timestamp must match first audio packet");
+        let aad = &audio_buf[4..12];
+        let nonce: &[u8; 8] = audio_buf[an0 - 8..an0].try_into().unwrap();
+        let decrypted = chacha_open(&key, nonce, aad, &audio_buf[12..an0 - 8]).unwrap();
+        assert_eq!(decrypted, alac::encode_stereo_s16le(&pcm));
+
+        // 3. Subsequent packets clear Marker (0x60), advance RTP timestamp by 352, and emit periodic Sync at packet 125.
+        let mut saved_pkt_120 = Vec::new();
+        let mut seq_120 = 0u16;
+        for i in 1..=AUDIO_SYNC_INTERVAL_PACKETS {
+            sender.send_pcm(&pcm).unwrap();
+            let (an, _) = rx_data.recv_from(&mut audio_buf).unwrap();
+            assert_eq!(audio_buf[1], 0x60);
+            let ts = u32::from_be_bytes(audio_buf[4..8].try_into().unwrap());
+            assert_eq!(ts, ts0.wrapping_add(i * alac::FRAMES_PER_PACKET as u32));
+            if i == 120 {
+                seq_120 = u16::from_be_bytes([audio_buf[2], audio_buf[3]]);
+                saved_pkt_120 = audio_buf[..an].to_vec();
+            }
+        }
+        let (sn1, _) = rx_ctrl.recv_from(&mut sync_buf).unwrap();
+        assert_eq!(sn1, 20);
+        assert_eq!(sync_buf[0], 0x80, "periodic sync clears RTP extension bit");
+        assert_eq!(sync_buf[1], 0xd4);
+        let sync1_rtp_now = u32::from_be_bytes(sync_buf[4..8].try_into().unwrap());
+        let sync1_rtp_next = u32::from_be_bytes(sync_buf[16..20].try_into().unwrap());
+        assert_eq!(
+            sync1_rtp_next,
+            ts0.wrapping_add(AUDIO_SYNC_INTERVAL_PACKETS * alac::FRAMES_PER_PACKET as u32)
+        );
+        assert_eq!(sync1_rtp_next.wrapping_sub(sync1_rtp_now), AUDIO_LATENCY_FRAMES);
+
+        // 4. Retransmit request (PT=85) for seq_120 receives exact PT=86 retransmit reply.
+        let mut retx_req = [0u8; 8];
+        retx_req[0] = 0x80;
+        retx_req[1] = 0xd5;
+        retx_req[4..6].copy_from_slice(&seq_120.to_be_bytes());
+        retx_req[6..8].copy_from_slice(&1u16.to_be_bytes());
+        rx_ctrl.send_to(&retx_req, tx_ctrl_addr).unwrap();
+        sender.send_pcm(&pcm).unwrap();
+        let _ = rx_data.recv_from(&mut audio_buf).unwrap();
+        let mut retx_buf = [0u8; 4096];
+        let (rn, _) = rx_ctrl.recv_from(&mut retx_buf).unwrap();
+        assert_eq!(retx_buf[0], 0x80);
+        assert_eq!(retx_buf[1], 0xd6, "retransmit response must use PT=86");
+        assert_eq!(u16::from_be_bytes([retx_buf[2], retx_buf[3]]), seq_120);
+        assert_eq!(&retx_buf[4..rn], saved_pkt_120.as_slice());
+        assert_eq!(seq0.wrapping_add(120), seq_120);
     }
 }

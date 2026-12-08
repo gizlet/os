@@ -80,6 +80,22 @@ pub struct ServiceInstance {
     pub txt: BTreeMap<String, String>,
 }
 
+#[cfg(unix)]
+fn is_tunnel_interface(name: &str) -> bool {
+    name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("tailscale")
+        || name.starts_with("utun")
+        || name.starts_with("wg")
+}
+
+/// Returns whether an IPv4 interface address is eligible for LAN multicast
+/// discovery. Preserves link-local (`169.254.0.0/16`) AutoIP links such as
+/// directly connected Ethernet printers without DHCP.
+fn is_eligible_multicast_ip(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified()
+}
+
 /// The IPv4 addresses of physical interfaces that are up and can multicast,
 /// excluding loopback and VPN/tunnel interfaces (`tun*`, `tap*`, `tailscale*`,
 /// `utun*`, `wg*`) so LAN mDNS queries never route into a VPN tunnel.
@@ -100,11 +116,7 @@ pub(crate) fn physical_interfaces() -> Vec<Ipv4Addr> {
             let skip_flags = libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT;
             let is_tunnel = if !e.ifa_name.is_null() {
                 let name = std::ffi::CStr::from_ptr(e.ifa_name).to_string_lossy();
-                name.starts_with("tun")
-                    || name.starts_with("tap")
-                    || name.starts_with("tailscale")
-                    || name.starts_with("utun")
-                    || name.starts_with("wg")
+                is_tunnel_interface(&name)
             } else {
                 false
             };
@@ -116,7 +128,7 @@ pub(crate) fn physical_interfaces() -> Vec<Ipv4Addr> {
             {
                 let address = &*(e.ifa_addr as *const libc::sockaddr_in);
                 let ip = Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));
-                if !ip.is_loopback() && !ip.is_link_local() && !found.contains(&ip) {
+                if is_eligible_multicast_ip(ip) && !found.contains(&ip) {
                     found.push(ip);
                 }
             }
@@ -626,5 +638,22 @@ mod tests {
         let name = join_name(&["Office v2.1".into(), "_ipp".into(), "_tcp".into(), "local".into()]);
         assert_eq!(name, "Office v2\\.1._ipp._tcp.local");
         assert_eq!(split_name(&name), ["Office v2.1", "_ipp", "_tcp", "local"]);
+    }
+
+    #[test]
+    fn multicast_interface_filter_keeps_link_local_and_skips_loopback_and_tunnels() {
+        assert!(is_eligible_multicast_ip(Ipv4Addr::new(169, 254, 12, 34)));
+        assert!(is_eligible_multicast_ip(Ipv4Addr::new(192, 168, 1, 50)));
+        assert!(!is_eligible_multicast_ip(Ipv4Addr::LOCALHOST));
+        assert!(!is_eligible_multicast_ip(Ipv4Addr::UNSPECIFIED));
+        #[cfg(unix)]
+        {
+            assert!(is_tunnel_interface("tun0"));
+            assert!(is_tunnel_interface("tailscale0"));
+            assert!(is_tunnel_interface("wg0"));
+            assert!(is_tunnel_interface("utun4"));
+            assert!(!is_tunnel_interface("eth0"));
+            assert!(!is_tunnel_interface("wlan0"));
+        }
     }
 }
