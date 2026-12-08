@@ -2,8 +2,11 @@
 //! installing, updating and removing gizlets from it. Shared by the launcher's
 //! Store page and `gizlet store`.
 //!
-//! Its lists and search show apps and services. A GitHub repository or a short
-//! link id (`gizlet.io/<id>`) also opens gizlets that do not appear in the lists.
+//! Its lists and search show apps and services. A gizlet's key is a GitHub
+//! repository (`github.com/<owner>/<repo>`) or, for a hosted gizlet, which its
+//! developer publishes by uploading packages to gizlet.io, `gizlet.io/<owner>/<slug>`
+//! ([`is_repo`]). Either, or a short link id (`gizlet.io/<id>`), also opens gizlets
+//! that do not appear in the lists.
 //!
 //! Browsing needs no account: every request is to the public API. Package
 //! downloads from the official site name the device, and once it signs in to
@@ -11,7 +14,8 @@
 //! ([`account`]). Requests and downloads go through `curl`, like system
 //! updates. A package is downloaded beside the library, resumed after a
 //! dropped connection, checked against the sha256 the API named, and
-//! installed by [`Library::install`]. The repository it came from is recorded
+//! installed by [`Library::install`]. The repository it came from (its key,
+//! `gizlet.io/...` for a hosted gizlet whichever site the device uses) is recorded
 //! in `<prefix>/device/store/origins.json`, and only that repository, with
 //! the same app ID, may update it later.
 //!
@@ -295,6 +299,11 @@ fn app_kind() -> String {
     "app".into()
 }
 
+/// A string that may be null, as an empty one.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 fn listed() -> String {
     "listed".into()
 }
@@ -403,7 +412,7 @@ impl Detail {
         if let Some(url) = self.summary.share_url.as_ref().filter(|u| !u.is_empty()) {
             out.push(Link { kind: "community".into(), name: String::new(), url: url.clone(), shown: shown(url) });
         }
-        if let Some(d) = &self.developer {
+        if let Some(d) = self.developer.as_ref().filter(|d| !d.github_url.is_empty()) {
             out.push(Link { kind: "github".into(), name: "GitHub".into(), url: d.github_url.clone(), shown: shown(&d.github_url) });
         }
         // The gizlet's website first, then its other links in the order the store shows them.
@@ -475,6 +484,8 @@ pub struct Developer {
     /// `user` or `organization`.
     pub kind: Option<String>,
     pub followers: Option<u64>,
+    /// Empty for a hosted gizlet's developer without a GitHub profile.
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub github_url: String,
     pub page_url: Option<String>,
     /// A 128×128 PNG.
@@ -530,7 +541,8 @@ pub struct Featured {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Offer {
     pub repo: String,
-    /// GitHub's id for the repository, which a later owner of its path never has.
+    /// GitHub's id for the repository, which a later owner of its path never has; for a hosted
+    /// gizlet, Gizlet's, from 10^12 up.
     pub repository_id: Option<u64>,
     pub id: String,
     pub name: String,
@@ -732,10 +744,11 @@ impl Store {
         self.dir.join("featured.json")
     }
 
-    /// What the lists and search ask for: this device's packages, and gizlets with only
-    /// development releases too, since each gizlet can follow the dev channel.
+    /// What the lists and search ask for: this device's packages, gizlets with only
+    /// development releases too, since each gizlet can follow the dev channel, and hosted
+    /// gizlets, which the lists leave out for launchers that cannot install them.
     fn query(target: &str) -> String {
-        format!("target={}&tier={}{}", encode(target), encode(&apps::device_tier()), Channel::Dev.query())
+        format!("target={}&tier={}{}&hosted=1", encode(target), encode(&apps::device_tier()), Channel::Dev.query())
     }
 
     /// The home lists, saved for when the device is offline: of every target
@@ -784,8 +797,9 @@ impl Store {
         Ok(found)
     }
 
-    /// The repository a link names: a short link (`rocket`, `gizlet.io/rocket`)
-    /// or any way of writing a GitHub repository.
+    /// The repository a link names: a short link (`rocket`, `gizlet.io/rocket`), any way of
+    /// writing a GitHub repository, or a hosted gizlet's key or page (`gizlet.io/idy/rocket-snail`,
+    /// also on a mirror's host).
     pub fn resolve(&self, link: &str) -> Result<String, Error> {
         #[derive(Deserialize)]
         struct Resolved {
@@ -1362,12 +1376,39 @@ fn repo_path(repo: &str) -> Result<&str, Error> {
     if is_repo(repo) { Ok(repo) } else { Err(Error::Other(format!("{repo:?} is not a repository"))) }
 }
 
-/// Whether `repo` is a GitHub repository as the Store names one: `github.com/<owner>/<repo>`.
+/// Whether `repo` is a gizlet's key as the Store names one: a GitHub repository,
+/// `github.com/<owner>/<repo>`, or a hosted gizlet, `gizlet.io/<owner>/<slug>` ([`is_hosted`]).
 pub fn is_repo(repo: &str) -> bool {
-    repo.starts_with("github.com/")
-        && repo.split('/').count() == 3
-        && repo.split('/').all(|part| !part.is_empty())
-        && repo.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+    let Some(path) = repo.strip_prefix("github.com/") else { return is_hosted(repo) };
+    path.split_once('/').is_some_and(|(owner, name)| {
+        [owner, name].iter().all(|part| {
+            !part.is_empty() && !matches!(*part, "." | "..") && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    })
+}
+
+/// Whether `repo` is a hosted gizlet's key, `gizlet.io/<owner>/<slug>` in lower case: `owner` an
+/// account's handle (GitHub's user-name rules: letters, digits and single inner hyphens, at most
+/// 39), `slug` GitHub's repository-name rules (`[a-z0-9._-]`, at most 100, not `.` or `..`). The
+/// host names the gizlet, not where to reach it: a device on a mirror keeps the key, and asks the
+/// mirror's API about it.
+pub fn is_hosted(repo: &str) -> bool {
+    let Some((owner, slug)) = repo.strip_prefix("gizlet.io/").and_then(|path| path.split_once('/')) else { return false };
+    let handle = (1..=39).contains(&owner.len())
+        && owner.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !owner.starts_with('-')
+        && !owner.ends_with('-')
+        && !owner.contains("--");
+    let slug_ok = (1..=100).contains(&slug.len())
+        && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        && !matches!(slug, "." | "..");
+    handle && slug_ok
+}
+
+/// Where a gizlet comes from as the device shows it: `<owner>/<repo>` of a GitHub repository,
+/// `<owner>/<slug>` of a hosted gizlet.
+pub fn source_name(repo: &str) -> &str {
+    repo.strip_prefix("github.com/").or_else(|| repo.strip_prefix("gizlet.io/")).unwrap_or(repo)
 }
 
 fn is_sha256(s: &str) -> bool {
@@ -1522,6 +1563,55 @@ mod tests {
         assert!(repo_path("github.com/gizlet/../x").is_err());
         assert!(repo_path("github.com/gizlet").is_err());
         assert!(repo_path("github.com/a/b?x=1").is_err());
+        assert!(repo_path("github.com/gizlet/..").is_err());
+        assert!(repo_path("github.com/./x").is_err());
+    }
+
+    #[test]
+    fn accepts_hosted_gizlets() {
+        for key in ["gizlet.io/idy/rocket-snail", "gizlet.io/a-b/x.y_z-1", "gizlet.io/0/.hidden", &format!("gizlet.io/{}/{}", "a".repeat(39), "s".repeat(100))] {
+            assert!(is_repo(key) && is_hosted(key), "{key}");
+            assert_eq!(repo_path(key).unwrap(), key);
+        }
+        for key in [
+            "gizlet.io/idy", "gizlet.io/idy/", "gizlet.io//x", "gizlet.io/idy/rocket-snail/x", "gizlet.io/idy/..", "gizlet.io/idy/.",
+            "gizlet.io/Idy/rocket-snail", "gizlet.io/idy/Rocket-Snail", "gizlet.io/-idy/x", "gizlet.io/idy-/x", "gizlet.io/a--b/x",
+            "gizlet.io/a_b/x", "gizlet.io/a.b/x", "gizlet.io/idy/a b", "gizlet.io/idy/a?b", "https://gizlet.io/idy/x", "gizlet.cc/idy/x",
+            "www.gizlet.io/idy/x", "gizlet.io/rocket", &format!("gizlet.io/{}/x", "a".repeat(40)), &format!("gizlet.io/idy/{}", "s".repeat(101)),
+        ] {
+            assert!(!is_repo(key), "{key}");
+            assert!(repo_path(key).is_err(), "{key}");
+        }
+        assert!(!is_hosted("github.com/idy/rocket-snail"));
+        assert_eq!(source_name("github.com/gizlet/overeaten"), "gizlet/overeaten");
+        assert_eq!(source_name("gizlet.io/idy/rocket-snail"), "idy/rocket-snail");
+    }
+
+    /// A hosted gizlet's package from a desktop Launcher installs under its `gizlet.io/...` key and
+    /// Gizlet's repository id, and only that key and id replace it: not the GitHub repository with
+    /// the same owner and name.
+    #[test]
+    fn hosted_gizlets_install_and_are_replaced_under_their_key() {
+        use crate::apps::tests::{manifest, package, temp};
+        let dir = temp("store-hosted");
+        let library = Library::new(dir.join("prefix"));
+        let store = Store::with_api(&library, "http://127.0.0.1:9");
+        let (id, key, repository_id) = ("dev.example.hello", "gizlet.io/idy/rocket-snail", 1_000_000_000_042);
+        let pkg = package(&dir, &manifest(id, &apps::device_target()), &[]);
+        let sha256 = sha256_hex(&fs::read(&pkg).unwrap());
+        let source = |repo, repository_id| LocalSource { repo, repository_id, version: "0.1.0", sha256: &sha256, channel: Channel::Dev };
+        store.install_local(&library, &pkg, id, Kind::App, Some(source(key, repository_id))).unwrap();
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("prefix/device/store/origins.json")).unwrap()).unwrap();
+        assert_eq!(written[id]["repo"], key);
+        assert_eq!(written[id]["repository_id"], repository_id);
+        assert_eq!(written[id]["channel"], "dev");
+        let err = store.install_local(&library, &pkg, id, Kind::App, Some(source("github.com/idy/rocket-snail", repository_id))).unwrap_err();
+        assert_eq!(err, Error::OtherSource { id: id.into(), from: Some(key.into()) });
+        let err = store.install_local(&library, &pkg, id, Kind::App, Some(source(key, 7))).unwrap_err();
+        assert_eq!(err, Error::RepositoryChanged { id: id.into(), repo: key.into() });
+        store.install_local(&library, &pkg, id, Kind::App, Some(source(key, repository_id))).unwrap();
+        assert_eq!(store.origin(id).map(|o| o.repo), Some(key.to_string()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1784,8 +1874,10 @@ mod tests {
     }
 
     #[test]
-    fn lists_ask_for_development_releases_too() {
-        assert!(Store::query("aarch64-unknown-linux-gnu").ends_with("&channel=dev"));
+    fn lists_ask_for_development_releases_and_hosted_gizlets_too() {
+        let query = Store::query("aarch64-unknown-linux-gnu");
+        assert!(query.split('&').any(|kv| kv == "channel=dev"), "{query}");
+        assert!(query.split('&').any(|kv| kv == "hosted=1"), "{query}");
         assert_eq!(Channel::Stable.query(), "");
         let channels: Channels = serde_json::from_str(r#"{"stable": null, "dev": {"version": "0.1.0-dev.12", "tag": "v0.1.0-dev.12", "published_at": "2026-12-05T00:00:00Z"}}"#).unwrap();
         assert!(channels.dev_only());
@@ -1827,6 +1919,20 @@ mod tests {
         ];
         let urls: Vec<String> = cased.follow_links().into_iter().map(|l| l.url).collect();
         assert_eq!(urls[2..], ["https://WWW.Example.com/Game".to_string(), "https://example.com/game".to_string()]);
+
+        // A hosted gizlet's developer may have no GitHub profile: the page parses, without a GitHub link.
+        let hosted: Detail = serde_json::from_str(r##"{
+            "repo": "gizlet.io/idy/rocket-snail", "id": "io.gizlet.rocket-snail", "name": "Rocket Snail", "description": null, "category": "game",
+            "color": null, "license": null, "device_icon_url": null, "device_cover_url": null, "version": "0.2.0-dev.9", "updated_at": null,
+            "share_url": "https://gizlet.io/idy/rocket-snail", "owner": "idy", "github_url": null,
+            "developer": { "login": "idy", "name": "Idy", "github_url": null, "page_url": "https://gizlet.io/@idy" }
+        }"##).unwrap();
+        assert_eq!(hosted.developer.as_ref().unwrap().github_url, "");
+        let links = hosted.follow_links();
+        assert_eq!(links.iter().map(|l| l.kind.as_str()).collect::<Vec<_>>(), ["community"]);
+        assert_eq!(links[0].url, "https://gizlet.io/idy/rocket-snail");
+        let missing: Developer = serde_json::from_str(r#"{"login": "idy"}"#).unwrap();
+        assert_eq!(missing.github_url, "");
 
         // A server from before developers: the page still parses, and offers what it has.
         let old: Detail = serde_json::from_str(r##"{"repo": "github.com/o/c", "id": "dev.o.c", "name": "C", "description": null, "category": null,

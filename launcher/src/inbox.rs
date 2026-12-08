@@ -501,7 +501,7 @@ fn parse_install(object: &Map<String, Value>) -> Result<Change, String> {
     let source = match present {
         [false, false, false] => None,
         [true, true, true] => {
-            let repo = text(object, "repo").filter(|repo| store::is_repo(repo)).ok_or("repo is not a GitHub repository")?;
+            let repo = text(object, "repo").filter(|repo| store::is_repo(repo)).ok_or("repo is not a GitHub repository or a hosted gizlet")?;
             let repository_id = object.get("repository_id").and_then(Value::as_u64).ok_or("repository_id is not a number")?;
             let channel = text(object, "channel").and_then(Channel::parse).ok_or("channel is not stable or dev")?;
             Some(Source { repo: repo.into(), repository_id, channel })

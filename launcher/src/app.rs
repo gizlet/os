@@ -4303,9 +4303,8 @@ impl App {
             _ => T::StoreApp,
         };
         items.push(Item::info(t(T::PackageKind), t(kind)));
-        let source = origin.map_or_else(|| t(T::PackageFromFile), |origin| {
-            origin.repo.strip_prefix("github.com/").unwrap_or(&origin.repo).to_string()
-        });
+        // Its owner and name: a GitHub repository's, or a hosted gizlet's (gizlet.io/<owner>/<slug>).
+        let source = origin.map_or_else(|| t(T::PackageFromFile), |origin| gizlet_launcher::store::source_name(&origin.repo).to_string());
         items.push(Item::info(t(T::PackageSource), source));
         let size = self.package_size.as_ref().filter(|(dir, _)| *dir == package.dir).and_then(|(_, size)| *size);
         items.push(Item::info(t(T::StoreSize), size.map_or_else(|| "…".into(), human_size)));
