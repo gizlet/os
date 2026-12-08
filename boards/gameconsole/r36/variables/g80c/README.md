@@ -1,0 +1,29 @@
+# Game Console G80C / G80CA (Clone Type 2)
+
+This profile targets R36S/K36 clone mainboards in the `G80C` / `G80CA` family (`G80C-MB V1.1-20250319`, `G80CA-MB V1.2-20250422`, `G80CA-MB V1.2-20250423`, `G80CA-MB V1.3-20251212`, and `G80D-MB V1.0-20250609`), known in ArkOS4Clone as Clone Type 2 Without Amplifier. [Board tree](gizlet-g80c.dts) · [Panel 8 (ST7703)](g80c-panel8-st7703.dtsi) · [Panel 9 (NV3051D)](g80c-panel9-nv3051d.dtsi)
+
+## Signal detection
+
+Like R36MAX2, `G80C` / `G80CA` boards use the `rg351v` U-Boot branch, but carry a single 1 GB LPDDR3 chip with no internal eMMC (`ff390000` disabled). U-Boot probes `mmc0` only when `hwrev` is `rg351v` or `v00` (leaving `r33s` / V30 untouched) and sets `gizlet_emmc=yes` or `no`:
+
+- `hwrev=rg351v` + `gizlet_emmc=yes` selects `r36max-1024.dtb` (R36MAX2).
+- `hwrev=rg351v` + `gizlet_emmc=no` selects `g80c.dtb` (G80C / G80CA).
+
+Raw `SARADC0` (`gizlet_adc0`), `SARADC2` (`gizlet_adc2`), and `gizlet_emmc` are written to `uboot.log`. On a unit whose `SARADC0` divider falls outside `rg351v`, place an empty `force-g80c` file on `GIZLETBOOT` to select `g80c.dtb` directly.
+
+## Display panels
+
+Both `G80C` display variants share four-lane MIPI DSI, power on GPIO3_A3, reset on GPIO3_D3, and `pwm1` backlight. Before DRM registers modes, the kernel probes MIPI DCS `0x04` (falling back to `0xDA` / `0xDB` / `0xDC`) and logs the 3-byte ID in `gizlet.log`:
+
+- **Panel 8 (ST7703, default)**: 640×480 @ 30 MHz (58.50 Hz factory timing default, 60.02 Hz alternate).
+- **Panel 9 (NV3051D)**: 640×480 @ 23.04 MHz (60.00 Hz default; 59.97 Hz and 80.05 Hz alternates), selected automatically when the reported display ID matches `[30 52 01]`.
+
+## Hardware notes
+
+The board uses the RK817 PMIC with its internal speaker output (`SPKO`, no external amplifier) and headphone jack detect on GPIO2_C6, so the default `gizlet-audio-jack` `Playback Mux` routing applies directly. There is no onboard Wi-Fi chip; `usb20_otg` runs in host mode with VBUS enabled via GPIO3_A4 (`vcc_host`) for external USB Wi-Fi, Ethernet, or Bluetooth adapters.
+
+Controls follow the `eeclone` 17-GPIO button layout (FN on GPIO3_B2, R2 on GPIO3_B4, L2 on GPIO3_B6), `SARADC2` volume ladder (`gpio-keys-vol`), and `SARADC1` dual analog sticks with `amux-en` on GPIO2_B3, channel mapping `<2 3 1 0>`, and `invert-absx` / `invert-absy`. The second TF slot (`ff380000.mmc`, CD on GPIO0_A2) mounts via [90-r36-g80c-disks.rules](90-r36-g80c-disks.rules).
+
+## Hardware acceptance
+
+This profile is assembled from cross-verified community device trees (`arkos.bsp.5.10` Clone Type 2 and `dArkOSRE-R36` G80C/G80CA DTBs) and verified by Bazel device-tree, DCS packet digest, and boot-selection tests. Cold boot on physical G80C/G80CA hardware (confirming `uboot.log` `gizlet_adc0`/`gizlet_emmc` and Panel 8 / Panel 9 `gizlet.log` display IDs) remains to be verified on a real unit.

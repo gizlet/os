@@ -1,5 +1,6 @@
 """Hardware profiles included in the R36 image, with the fallback first."""
 
+load(":variables/g80c/variant.bzl", G80C = "VARIANT")
 load(":variables/r36-max2/variant.bzl", MAX2 = "VARIANT")
 load(":variables/r36s-v30/variant.bzl", V30 = "VARIANT")
 
@@ -13,7 +14,7 @@ def _registered(profiles):
         if not profile.detect:
             fail("Missing boot detection for " + profile.name)
         for key, value in profile.detect.items():
-            if key not in ["hwrev", "dtb_name"] or not value or "'" in value or "\n" in value:
+            if key not in ["hwrev", "dtb_name", "gizlet_emmc"] or not value or "'" in value or "\n" in value:
                 fail("Invalid U-Boot detection field or value for %s: %s" % (profile.name, key))
         for previous in earlier:
             if all([profile.detect.get(key) == value for key, value in previous.detect.items()]):
@@ -25,7 +26,7 @@ def _registered(profiles):
             fail("R36 profiles need distinct " + field + " paths")
     return profiles
 
-VARIANTS = _registered([V30, MAX2])
+VARIANTS = _registered([V30, MAX2, G80C])
 
 def variant_file(profile, filename):
     return "variables/%s/%s" % (profile.name, filename)

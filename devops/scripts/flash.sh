@@ -354,7 +354,7 @@ updated_mbr() {
 
 # Files of the user's own on the boot partition that an update keeps: the ssh
 # public keys, and a setup file not yet imported.
-BOOT_FILES='authorized_keys setup.ini force-r36s'
+BOOT_FILES='authorized_keys setup.ini force-r36s force-r36max-1024 force-g80c'
 
 # boot_partition: partition 1 of ${disk}, the FAT boot partition.
 boot_partition() {

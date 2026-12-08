@@ -1,6 +1,6 @@
 # R36MAX2
 
-The tested R36MAX2 reports `hwrev=rg351v` and boots `r36max-1024.dtb`. [Panel profile](r36-max2-panel.dtsi)
+The tested R36MAX2 reports `hwrev=rg351v` with internal eMMC (`gizlet_emmc=yes`) and boots `r36max-1024.dtb`. [Panel profile](r36-max2-panel.dtsi)
 
 The internal AIC8800DC enumerated as `a69c:88dc` and scanned nearby networks on the test card. Its Bluetooth interfaces are LE-only in hardware (usable with `btusb` for BLE gamepads and keyboards, not Classic/A2DP speakers). The production image packages the USB modules and firmware for both boards. On Max 2, starting iwd selects the internal USB path on GPIO0_A7 and turns off external VBUS unless an external wireless adapter (such as an ESP32-S31 ESP-Hosted module) is already present on OTG. Stopping iwd reconnects the external OTG socket. The board stays in USB host mode on both paths.
 
@@ -12,4 +12,4 @@ The factory kernel's `ff_play` drives GPIO0_B7 high to run the motor and low to 
 
 The R36MAX2 uses UART5 TX and RX for its serial console. GPIO3_A3 powers the panel, so the UART leaves CTS unclaimed. The factory battery profile specifies 2867 mAh, which matches the full-charge capacity reported by the tested unit's RK817 gauge.
 
-Other boards can share the `rg351v` ADC range. On a unit in that range which needs the original R36S display, place an empty `force-r36s` file on `GIZLETBOOT`. The stock label describes a voltage range. Additional panel variants need a verified hardware identifier before they can share that range automatically.
+Other boards share the `rg351v` ADC range (such as `G80C` / `G80CA`, which have no internal eMMC and boot `g80c.dtb` when `gizlet_emmc=no`). Place an empty `force-r36s`, `force-r36max-1024`, or `force-g80c` file on `GIZLETBOOT` to override automatic detection.

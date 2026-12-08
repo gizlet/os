@@ -1,0 +1,101 @@
+Probe internal eMMC directly through U-Boot's driver model during do_hwrev() so
+boot.scr can distinguish eMMC-equipped boards (such as R36MAX2) from LPDDR3-only
+clones (such as G80C) that share the rg351v SARADC0 voltage range, while
+recording raw SARADC0 and SARADC2 readings for uboot.log diagnostics.
+
+The eMMC controller (ff390000) shares GPIO1 with R36S buttons, and leaving mmc0
+bound in U-Boot would risk probing GPIO1 on r33s or interfering with bootdev
+selection on eMMC-equipped boards. do_hwrev() therefore locates the unbound mmc0
+device via uclass_find_device_by_seq(), immediately unbinds it without probing
+on non-rg351v/v00 revisions, and on rg351v/v00 probes only mmc0, runs mmc_init(),
+records gizlet_emmc=yes|no, then removes and unbinds mmc0 so the rest of U-Boot
+only sees TF1 (mmc1).
+
+--- a/arch/arm/dts/odroidgoa.dts
++++ b/arch/arm/dts/odroidgoa.dts
+@@ -368,7 +368,16 @@
+ };
+ 
+ &emmc {
+-	status = "disabled";
++	/delete-property/ u-boot,dm-pre-reloc;
++	bus-width = <8>;
++	cap-mmc-highspeed;
++	supports-emmc;
++	disable-wp;
++	non-removable;
++	num-slots = <1>;
++	pinctrl-names = "default";
++	pinctrl-0 = <&emmc_clk &emmc_cmd &emmc_bus8>;
++	status = "okay";
+ };
+ 
+ &pwm1 {
+--- a/cmd/hwrev.c
++++ b/cmd/hwrev.c
+@@ -7,12 +7,50 @@
+ #include <common.h>
+ #include <command.h>
+ #include <adc.h>
++#include <dm.h>
++#include <dm/device-internal.h>
++#include <dm/uclass-internal.h>
++#include <errno.h>
++#include <mmc.h>
+ 
+ #define check_range(min,max,val) (val > 0 && val > min && val < max ? 1 : 0)
+ 
++static void gizlet_probe_emmc(const char *hwrev)
++{
++	struct udevice *dev = NULL;
++	int ret;
++
++	if (env_get("gizlet_emmc"))
++		return;
++
++	ret = uclass_find_device_by_seq(UCLASS_MMC, 0, true, &dev);
++	if (ret || !dev) {
++		env_set("gizlet_emmc", "no");
++		return;
++	}
++
++	if (!hwrev || (strcmp(hwrev, "rg351v") && strcmp(hwrev, "v00"))) {
++		env_set("gizlet_emmc", "skipped");
++		device_unbind(dev);
++		return;
++	}
++
++	ret = device_probe(dev);
++	if (!ret) {
++		struct mmc *mmc = mmc_get_mmc_dev(dev);
++
++		ret = mmc ? mmc_init(mmc) : -ENODEV;
++	}
++	env_set("gizlet_emmc", ret ? "no" : "yes");
++
++	device_remove(dev, DM_REMOVE_NORMAL);
++	device_unbind(dev);
++}
++
+ int do_hwrev(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
+ {
+ 	unsigned int hwrev_adc;
++	unsigned int adc2;
+ 
+ 	if (adc_channel_single_shot("saradc", 0, &hwrev_adc)) {
+ 		printf("board hw rev failed\n");
+@@ -60,8 +98,13 @@
+ 		env_set("dtb_name", "rk3326-odroidgo2-linux.dtb");
+ 	}
+ 
+-	printf("adc0 (hw rev) %d\n", hwrev_adc);
++	env_set_ulong("gizlet_adc0", hwrev_adc);
++	if (!adc_channel_single_shot("saradc", 2, &adc2))
++		env_set_ulong("gizlet_adc2", adc2);
+ 
++	gizlet_probe_emmc(env_get("hwrev"));
++	printf("adc0 (hw rev) %d, emmc=%s\n", hwrev_adc, env_get("gizlet_emmc"));
++
+ 	return CMD_RET_SUCCESS;
+ }
+ 

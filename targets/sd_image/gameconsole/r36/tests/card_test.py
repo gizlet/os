@@ -162,7 +162,7 @@ test() {
     if [ "$1" != -e ]; then [ "$@" ]; return; fi
     [ "$2 $3" = "mmc 1:1" ] || exit 1
     case "$4" in
-        force-r36s) [ "$override" = on ] ;;
+        force-*) [ "$override" = "$4" ] ;;
         *) available "$4" ;;
     esac
 }
@@ -171,12 +171,19 @@ booti() { echo "boot $gizlet_selection $bootargs"; exit 0; }
 override=$1; missing=$2
 """
     fallback = profiles[0]
+    fallback_override = "force-" + fallback["dtb"].removesuffix(".dtb")
     assert "root=" + fallback["root"] == root_option
-    cases = [({"hwrev": rev}, "off", "", fallback, "fallback") for rev in ("unknown", "")]
+    cases = [({"hwrev": rev}, "", "", fallback, "fallback") for rev in ("unknown", "", "rg351v")]
     for profile in profiles:
-        cases.extend([(profile["detect"], "off", "", profile, profile["name"]),
-                      (profile["detect"], "on", "", fallback, "override"),
-                      (profile["detect"], "off", profile["dtb"], fallback, "fallback")])
+        cases.extend([(profile["detect"], "", "", profile, profile["name"]),
+                      (profile["detect"], fallback_override, "", fallback, "override"),
+                      (profile["detect"], "", profile["dtb"], fallback, "fallback")])
+        if profile is not fallback:
+            variant_override = "force-" + profile["dtb"].removesuffix(".dtb")
+            cases.extend([
+                ({"hwrev": "v00"}, variant_override, "", profile, "override-" + profile["name"]),
+                ({"hwrev": "v00"}, variant_override, profile["dtb"], fallback, "fallback"),
+            ])
     for signals, override, missing, profile, selection in cases:
         result = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", override, missing],
                                 cwd=work, env=signals, check=True, capture_output=True, text=True)
