@@ -241,7 +241,15 @@ impl CastUi {
                             OpResult::PinFailed(status.error.unwrap_or_else(|| "wrong PIN".into()))
                         }
                     }
-                    Ok(CastResponse::Error(message)) => OpResult::PinFailed(message),
+                    Ok(CastResponse::Error(message)) => {
+                        let retryable = cast::read_status(&prefix)
+                            .is_some_and(|s| s.phase == CastPhase::PinRequired);
+                        if retryable {
+                            OpResult::PinFailed(message)
+                        } else {
+                            OpResult::Failed(message)
+                        }
+                    }
                     Ok(_) => OpResult::PinFailed("unexpected daemon response".into()),
                     Err(e) => OpResult::PinFailed(e),
                 };
@@ -292,7 +300,7 @@ impl CastUi {
         self.op_rx = Some(rx);
     }
 
-    /// Updates quality preset, persists it, and applies it live when casting.
+    /// Updates quality preset, persists it, and applies it to a running daemon.
     pub fn set_quality(&mut self, quality: CastQuality) {
         if self.config.quality == quality {
             return;
@@ -300,12 +308,12 @@ impl CastUi {
         self.config.quality = quality;
         self.status.quality = quality;
         let _ = self.config.save(&self.prefix);
-        if self.is_casting() && !self.simulated && !self.busy {
+        if !self.simulated && !self.busy && (self.is_casting() || cast::read_status(&self.prefix).is_some()) {
             self.send_options(Some(quality), None);
         }
     }
 
-    /// Updates audio routing mode, persists it, and applies it live when casting.
+    /// Updates audio routing mode, persists it, and applies it to a running daemon.
     pub fn set_audio_mode(&mut self, audio_mode: CastAudioMode) {
         if self.config.audio_mode == audio_mode {
             return;
@@ -313,7 +321,7 @@ impl CastUi {
         self.config.audio_mode = audio_mode;
         self.status.audio_mode = audio_mode;
         let _ = self.config.save(&self.prefix);
-        if self.is_casting() && !self.simulated && !self.busy {
+        if !self.simulated && !self.busy && (self.is_casting() || cast::read_status(&self.prefix).is_some()) {
             self.send_options(None, Some(audio_mode));
         }
     }

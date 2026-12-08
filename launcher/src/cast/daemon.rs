@@ -40,6 +40,9 @@ struct DaemonState {
     pending_pin: Option<PendingPinSession>,
     active: Option<ActiveStream>,
     wifi_ps_disabled: Option<String>,
+    /// Monotonic generation bumped on every connect/disconnect/cancel so
+    /// in-flight handshakes and exiting supervisors never clobber newer state.
+    connect_gen: u64,
 }
 
 impl DaemonState {
@@ -62,6 +65,7 @@ impl DaemonState {
             pending_pin: None,
             active: None,
             wifi_ps_disabled: None,
+            connect_gen: 0,
         };
         st.publish_status();
         st
@@ -76,22 +80,33 @@ impl DaemonState {
     fn device_dir(&self) -> PathBuf {
         self.prefix.join("device")
     }
+}
 
-    fn stop_active(&mut self) {
-        self.pending_pin = None;
-        if let Some(mut active) = self.active.take() {
-            active.stop_and_join();
-        }
-        audio::restore_route(&self.device_dir());
-        if let Some(iface) = self.wifi_ps_disabled.take() {
-            set_wifi_power_save(&iface, true);
-        }
-        self.status.phase = CastPhase::Idle;
-        self.status.device = None;
-        self.status.audio_active = false;
-        self.status.error = None;
-        self.publish_status();
+/// Stops any active stream or pending PIN session without holding the state
+/// mutex while joining the supervisor thread (preventing deadlock).
+fn stop_active(state: &Arc<Mutex<DaemonState>>) -> CastStatus {
+    let (active, device_dir, wifi_iface, status) = {
+        let mut guard = state.lock().unwrap();
+        guard.connect_gen = guard.connect_gen.wrapping_add(1);
+        guard.pending_pin = None;
+        let active = guard.active.take();
+        let wifi_iface = guard.wifi_ps_disabled.take();
+        let device_dir = guard.device_dir();
+        guard.status.phase = CastPhase::Idle;
+        guard.status.device = None;
+        guard.status.audio_active = false;
+        guard.status.error = None;
+        guard.publish_status();
+        (active, device_dir, wifi_iface, guard.status.clone())
+    };
+    if let Some(mut active) = active {
+        active.stop_and_join();
     }
+    audio::restore_route(&device_dir);
+    if let Some(iface) = wifi_iface {
+        set_wifi_power_save(&iface, true);
+    }
+    status
 }
 
 /// Runs the `gizlet-castd` daemon until SIGTERM / SIGINT.
@@ -137,10 +152,10 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
                 let woke_from_suspend = delta.saturating_sub(last_delta) > 3000;
                 last_delta = delta;
                 if woke_from_suspend || backlight_blanked() {
-                    let mut guard = sleep_state.lock().unwrap();
-                    if guard.status.is_active() {
+                    let is_active = sleep_state.lock().unwrap().status.is_active();
+                    if is_active {
                         eprintln!("gizlet-castd: sleep detected, disconnecting active cast session");
-                        guard.stop_active();
+                        stop_active(&sleep_state);
                     }
                 }
             }
@@ -162,7 +177,7 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
             }
         }
 
-        state.lock().unwrap().stop_active();
+        stop_active(&state);
         let _ = std::fs::remove_file(&sock_path);
         let _ = std::fs::remove_file(status_path(&prefix));
         Ok(())
@@ -201,11 +216,7 @@ fn dispatch(req: CastRequest, state: &Arc<Mutex<DaemonState>>) -> CastResponse {
             Ok(devices) => CastResponse::Devices(devices),
             Err(e) => CastResponse::Error(e),
         },
-        CastRequest::Disconnect | CastRequest::CancelPin => {
-            let mut guard = state.lock().unwrap();
-            guard.stop_active();
-            CastResponse::Status(guard.status.clone())
-        }
+        CastRequest::Disconnect | CastRequest::CancelPin => CastResponse::Status(stop_active(state)),
         CastRequest::SetOptions { quality, audio_mode } => {
             let restart_device = {
                 let mut guard = state.lock().unwrap();
@@ -251,22 +262,32 @@ fn dispatch(req: CastRequest, state: &Arc<Mutex<DaemonState>>) -> CastResponse {
 }
 
 fn start_connect(device: CastDevice, state: &Arc<Mutex<DaemonState>>) -> CastResponse {
-    let (prefix, quality, audio_mode) = {
+    stop_active(state);
+
+    let (prefix, quality, audio_mode, my_gen, with_audio) = {
         let mut guard = state.lock().unwrap();
-        guard.stop_active();
+        // Reload persisted options so changes made while the daemon was idle take effect.
+        let cfg = CastConfig::load(&guard.prefix);
+        guard.status.quality = cfg.quality;
+        guard.status.audio_mode = cfg.audio_mode;
+        guard.connect_gen = guard.connect_gen.wrapping_add(1);
+        let my_gen = guard.connect_gen;
+        let with_audio = audio::ensure_loopback_available();
         guard.status.phase = CastPhase::Connecting;
         guard.status.device = Some(device.clone());
         guard.status.error = None;
-        guard.status.audio_supported = audio::ensure_loopback_available();
+        guard.status.audio_supported = with_audio;
         guard.publish_status();
-        (guard.prefix.clone(), guard.status.quality, guard.status.audio_mode)
+        (guard.prefix.clone(), guard.status.quality, guard.status.audio_mode, my_gen, with_audio)
     };
 
-    let with_audio = audio::ensure_loopback_available();
     let (w, h) = quality.dimensions();
     match airplay::connect(&prefix, &device, with_audio, w, h) {
         Ok(ConnectOutcome::PinRequired(pending)) => {
             let mut guard = state.lock().unwrap();
+            if guard.connect_gen != my_gen {
+                return CastResponse::Status(guard.status.clone());
+            }
             guard.pending_pin = Some(pending);
             guard.status.phase = CastPhase::PinRequired;
             guard.status.device = Some(device);
@@ -274,11 +295,14 @@ fn start_connect(device: CastDevice, state: &Arc<Mutex<DaemonState>>) -> CastRes
             CastResponse::Status(guard.status.clone())
         }
         Ok(ConnectOutcome::Connected(session)) => {
-            launch_stream(session, quality, audio_mode, state);
-            CastResponse::Status(state.lock().unwrap().status.clone())
+            let status = launch_stream(session, quality, audio_mode, my_gen, state);
+            CastResponse::Status(status)
         }
         Err(err) => {
             let mut guard = state.lock().unwrap();
+            if guard.connect_gen != my_gen {
+                return CastResponse::Status(guard.status.clone());
+            }
             guard.status.phase = CastPhase::Error;
             guard.status.error = Some(err.clone());
             guard.publish_status();
@@ -288,7 +312,7 @@ fn start_connect(device: CastDevice, state: &Arc<Mutex<DaemonState>>) -> CastRes
 }
 
 fn finish_pin(device_id: &str, pin: &str, state: &Arc<Mutex<DaemonState>>) -> CastResponse {
-    let (pending, quality, audio_mode) = {
+    let (pending, prefix, device, quality, audio_mode, my_gen) = {
         let mut guard = state.lock().unwrap();
         let Some(pending) = guard.pending_pin.take() else {
             return CastResponse::Error("no pending PIN pairing".into());
@@ -297,20 +321,50 @@ fn finish_pin(device_id: &str, pin: &str, state: &Arc<Mutex<DaemonState>>) -> Ca
             guard.pending_pin = Some(pending);
             return CastResponse::Error("PIN device mismatch".into());
         }
+        let device = pending.device.clone();
+        let my_gen = guard.connect_gen;
         guard.status.phase = CastPhase::Connecting;
         guard.publish_status();
-        (pending, guard.status.quality, guard.status.audio_mode)
+        (pending, guard.prefix.clone(), device, guard.status.quality, guard.status.audio_mode, my_gen)
     };
 
     match pending.finish(pin) {
         Ok(session) => {
-            launch_stream(session, quality, audio_mode, state);
-            CastResponse::Status(state.lock().unwrap().status.clone())
+            let status = launch_stream(session, quality, audio_mode, my_gen, state);
+            CastResponse::Status(status)
         }
         Err(err) => {
+            // Check whether the user cancelled while verification was in flight.
+            {
+                let guard = state.lock().unwrap();
+                if guard.connect_gen != my_gen {
+                    return CastResponse::Status(guard.status.clone());
+                }
+            }
+            // Re-establish a fresh pending PIN session so the user can retry without reconnecting.
+            let with_audio = audio::ensure_loopback_available();
+            let (w, h) = quality.dimensions();
+            let retry_pending = match airplay::connect(&prefix, &device, with_audio, w, h) {
+                Ok(ConnectOutcome::PinRequired(fresh)) => Some(fresh),
+                Ok(ConnectOutcome::Connected(mut unexpected)) => {
+                    unexpected.teardown();
+                    None
+                }
+                Err(_) => None,
+            };
             let mut guard = state.lock().unwrap();
-            guard.status.phase = CastPhase::Error;
-            guard.status.error = Some(err.clone());
+            if guard.connect_gen != my_gen {
+                return CastResponse::Status(guard.status.clone());
+            }
+            if let Some(fresh) = retry_pending {
+                guard.pending_pin = Some(fresh);
+                guard.status.phase = CastPhase::PinRequired;
+                guard.status.device = Some(device);
+                guard.status.error = Some(err.clone());
+            } else {
+                guard.status.phase = CastPhase::Error;
+                guard.status.error = Some(err.clone());
+            }
             guard.publish_status();
             CastResponse::Error(err)
         }
@@ -318,42 +372,52 @@ fn finish_pin(device_id: &str, pin: &str, state: &Arc<Mutex<DaemonState>>) -> Ca
 }
 
 fn launch_stream(
-    session: airplay::AirPlaySession,
+    mut session: airplay::AirPlaySession,
     quality: CastQuality,
     audio_mode: CastAudioMode,
+    my_gen: u64,
     state: &Arc<Mutex<DaemonState>>,
-) {
+) -> CastStatus {
     let device = session.device.clone();
     let audio_active = session.has_audio();
-    let prefix = {
+    let stale_status = {
         let mut guard = state.lock().unwrap();
-        if audio_active {
-            if let Err(e) = audio::apply_route(&device.name, audio_mode) {
-                eprintln!("gizlet-castd: cannot write asound.conf: {e}");
+        if guard.connect_gen != my_gen {
+            guard.status.clone()
+        } else {
+            if audio_active {
+                if let Err(e) = audio::apply_route(&device.name, audio_mode) {
+                    eprintln!("gizlet-castd: cannot write asound.conf: {e}");
+                }
             }
-        }
-        if let Some(iface) = primary_wifi_interface() {
-            if set_wifi_power_save(&iface, false) {
-                guard.wifi_ps_disabled = Some(iface);
+            if let Some(iface) = primary_wifi_interface() {
+                if set_wifi_power_save(&iface, false) {
+                    guard.wifi_ps_disabled = Some(iface);
+                }
             }
+            guard.status.phase = CastPhase::Casting;
+            guard.status.device = Some(device.clone());
+            guard.status.audio_active = audio_active;
+            guard.status.error = None;
+            guard.publish_status();
+
+            let prefix = guard.prefix.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_stop = stop.clone();
+            let worker_state = state.clone();
+            let handle = std::thread::spawn(move || {
+                stream_supervisor(prefix, device, session, quality, my_gen, worker_stop, worker_state);
+            });
+            guard.active = Some(ActiveStream {
+                stop,
+                handle: Some(handle),
+            });
+            return guard.status.clone();
         }
-        guard.status.phase = CastPhase::Casting;
-        guard.status.device = Some(device.clone());
-        guard.status.audio_active = audio_active;
-        guard.status.error = None;
-        guard.publish_status();
-        guard.prefix.clone()
     };
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker_stop = stop.clone();
-    let worker_state = state.clone();
-    let handle = std::thread::spawn(move || {
-        stream_supervisor(prefix, device, session, quality, worker_stop, worker_state);
-    });
-
-    let mut guard = state.lock().unwrap();
-    guard.active = Some(ActiveStream { stop, handle: Some(handle) });
+    // Cancelled before stream launched: cleanly tear down outside the lock.
+    session.teardown();
+    stale_status
 }
 
 fn stream_supervisor(
@@ -361,6 +425,7 @@ fn stream_supervisor(
     device: CastDevice,
     initial_session: airplay::AirPlaySession,
     quality: CastQuality,
+    my_gen: u64,
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<DaemonState>>,
 ) {
@@ -373,6 +438,9 @@ fn stream_supervisor(
             None => {
                 {
                     let mut guard = state.lock().unwrap();
+                    if guard.connect_gen != my_gen {
+                        return;
+                    }
                     guard.status.phase = CastPhase::Reconnecting;
                     guard.publish_status();
                 }
@@ -383,8 +451,13 @@ fn stream_supervisor(
                 let with_audio = audio::ensure_loopback_available();
                 let (w, h) = quality.dimensions();
                 match airplay::connect(&prefix, &device, with_audio, w, h) {
-                    Ok(ConnectOutcome::Connected(s)) => {
+                    Ok(ConnectOutcome::Connected(mut s)) => {
                         let mut guard = state.lock().unwrap();
+                        if guard.connect_gen != my_gen || stop.load(Ordering::Relaxed) {
+                            drop(guard);
+                            s.teardown();
+                            return;
+                        }
                         guard.status.phase = CastPhase::Casting;
                         guard.status.audio_active = s.has_audio();
                         guard.publish_status();
@@ -392,6 +465,9 @@ fn stream_supervisor(
                     }
                     Ok(ConnectOutcome::PinRequired(_)) => {
                         let mut guard = state.lock().unwrap();
+                        if guard.connect_gen != my_gen {
+                            return;
+                        }
                         guard.status.phase = CastPhase::Error;
                         guard.status.error = Some("receiver requested PIN again".into());
                         guard.publish_status();
@@ -401,6 +477,9 @@ fn stream_supervisor(
                         attempt += 1;
                         if attempt > MAX_RECONNECTS {
                             let mut guard = state.lock().unwrap();
+                            if guard.connect_gen != my_gen {
+                                return;
+                            }
                             guard.status.phase = CastPhase::Error;
                             guard.status.error = Some(e);
                             guard.status.audio_active = false;
@@ -421,6 +500,9 @@ fn stream_supervisor(
         eprintln!("gizlet-castd: session interrupted ({:?}), reconnect attempt {attempt}/{MAX_RECONNECTS}", run_err);
         if attempt > MAX_RECONNECTS {
             let mut guard = state.lock().unwrap();
+            if guard.connect_gen != my_gen {
+                return;
+            }
             guard.status.phase = CastPhase::Error;
             guard.status.error = run_err.err();
             guard.status.audio_active = false;
@@ -429,17 +511,26 @@ fn stream_supervisor(
         }
     }
 
+    // Only perform cleanup if this supervisor still owns the active generation.
+    // When cancelled via `stop_active()`, the caller already restored audio/Wi-Fi.
+    let wifi_iface = {
+        let mut guard = state.lock().unwrap();
+        if guard.connect_gen != my_gen {
+            return;
+        }
+        let iface = guard.wifi_ps_disabled.take();
+        if guard.status.phase != CastPhase::Error {
+            guard.status.phase = CastPhase::Idle;
+            guard.status.device = None;
+        }
+        guard.status.audio_active = false;
+        guard.publish_status();
+        iface
+    };
     audio::restore_route(&prefix.join("device"));
-    let mut guard = state.lock().unwrap();
-    if let Some(iface) = guard.wifi_ps_disabled.take() {
+    if let Some(iface) = wifi_iface {
         set_wifi_power_save(&iface, true);
     }
-    if guard.status.phase != CastPhase::Error {
-        guard.status.phase = CastPhase::Idle;
-        guard.status.device = None;
-    }
-    guard.status.audio_active = false;
-    guard.publish_status();
 }
 
 fn run_one_session(
@@ -631,5 +722,92 @@ fn install_signal_handlers(shutdown: &Arc<AtomicBool>) {
     unsafe {
         libc::signal(libc::SIGTERM, on_sig as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_sig as *const () as libc::sighandler_t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cast::CastProtocol;
+
+    #[test]
+    fn stop_active_joins_worker_that_acquires_state_lock_without_deadlock() {
+        let dir = std::env::temp_dir().join(format!("gizlet-castd-deadlock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(Mutex::new(DaemonState::new(dir.clone())));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker_state = state.clone();
+        let handle = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Mirrors `stream_supervisor` locking `state` right before exiting.
+            let _guard = worker_state.lock().unwrap();
+        });
+        {
+            let mut guard = state.lock().unwrap();
+            guard.status.phase = CastPhase::Casting;
+            guard.active = Some(ActiveStream {
+                stop,
+                handle: Some(handle),
+            });
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let stop_state = state.clone();
+        std::thread::spawn(move || {
+            let status = stop_active(&stop_state);
+            let _ = done_tx.send(status);
+        });
+        let status = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop_active must release mutex before joining supervisor");
+        assert_eq!(status.phase, CastPhase::Idle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_connect_reloads_idle_config_and_disconnect_bumps_generation() {
+        let dir = std::env::temp_dir().join(format!("gizlet-castd-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(Mutex::new(DaemonState::new(dir.clone())));
+        assert_eq!(state.lock().unwrap().status.quality, CastQuality::Smooth);
+
+        // Simulate Launcher writing updated options to disk while daemon is idle.
+        let updated = CastConfig {
+            quality: CastQuality::Standard,
+            audio_mode: CastAudioMode::Both,
+        };
+        updated.save(&dir).unwrap();
+
+        // Connecting to an unreachable local port immediately fails, but first reloads config.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dev = CastDevice {
+            id: "dead".into(),
+            name: "Dead TV".into(),
+            address: "127.0.0.1".into(),
+            port: dead_port,
+            model: String::new(),
+            protocol: CastProtocol::AirPlay1,
+            requires_pin: false,
+        };
+        let _ = start_connect(dev, &state);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.status.quality, CastQuality::Standard);
+            assert_eq!(guard.status.audio_mode, CastAudioMode::Both);
+            assert!(guard.connect_gen >= 2);
+        }
+        let gen_before = state.lock().unwrap().connect_gen;
+        let status = stop_active(&state);
+        assert_eq!(status.phase, CastPhase::Idle);
+        assert_eq!(state.lock().unwrap().connect_gen, gen_before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

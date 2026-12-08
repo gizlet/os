@@ -620,7 +620,16 @@ pub mod linux {
                     libc::close(self.prime_fd);
                 }
             }
-            *self = Self::empty();
+            // Reset fields directly rather than assigning `Self::empty()`, which
+            // would drop the previous `FbSlot` and recursively invoke `clear()`.
+            self.ino = 0;
+            self.prime_fd = -1;
+            self.map = std::ptr::null();
+            self.map_sz = 0;
+            self.w = 0;
+            self.h = 0;
+            self.stride = 0;
+            self.last_used = 0;
         }
     }
 
