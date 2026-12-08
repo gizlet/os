@@ -238,8 +238,11 @@ fn remote(library: &Library, args: &[String]) -> Result<(), String> {
             if cfg!(feature = "gizlet-os") {
                 remote::set_enabled(prefix, enabled)?;
             } else {
-                // A computer's Launcher starts and stops the page itself.
+                // A computer's Launcher starts the page while the switch is on; off stops it at once.
                 RemoteSettings { enabled }.save(prefix).map_err(|e| format!("{}: {e}", RemoteSettings::path(prefix).display()))?;
+                if !enabled {
+                    remote::stop_local(prefix);
+                }
             }
             println!("web remote: {}", if enabled { "on: anyone on this network can use it" } else { "off" });
             Ok(())

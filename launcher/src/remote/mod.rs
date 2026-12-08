@@ -220,6 +220,22 @@ pub fn set_enabled(prefix: &Path, enabled: bool) -> Result<(), String> {
     if enabled { ensure_running(prefix) } else { stop() }
 }
 
+/// On a computer: stops the page a Launcher runs there, and waits until it has gone.
+pub fn stop_local(prefix: &Path) {
+    #[cfg(unix)]
+    if let Some(status) = Status::read(prefix) {
+        unsafe { libc::kill(status.pid as libc::pid_t, libc::SIGTERM) };
+        for _ in 0..50 {
+            if Status::read(prefix).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = prefix;
+}
+
 /// The addresses the page is reached at: `http://ADDRESS[:PORT]` for each
 /// Wi-Fi and Ethernet connection's IPv4 address (IPv6 where a network has
 /// none), then `http://NAME.local[:PORT]`.

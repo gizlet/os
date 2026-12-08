@@ -104,7 +104,18 @@ impl RemoteUi {
             return polled;
         }
         self.checked = now;
+        // `gizlet remote on|off` may have changed the switch meanwhile.
+        if self.work.is_none() {
+            let saved = RemoteSettings::load(&self.prefix).enabled;
+            if saved != self.enabled {
+                self.enabled = saved;
+                polled.changed = true;
+            }
+        }
         if !cfg!(feature = "gizlet-os") {
+            if !self.enabled {
+                self.stop_child();
+            }
             self.mind_child();
         }
         let status = Status::read(&self.prefix);
@@ -197,6 +208,10 @@ mod tests {
         assert_eq!(ui.addresses(Some("192.168.1.23"), Some("Gizlet-A1B2")), ["http://192.168.1.23", "http://gizlet-a1b2.local"]);
         assert!(ui.addresses(None, Some("gizlet")).is_empty(), "no address until a network connects");
         assert_eq!(ui.addresses(Some("2001:db8::23"), None), ["http://[2001:db8::23]"], "an IPv6-only network");
+        // `gizlet remote off` from a shell: the Launcher follows the saved switch.
+        RemoteSettings { enabled: false }.save(&prefix).unwrap();
+        assert!(ui.poll(20.0).changed);
+        assert!(!ui.on() && ui.status.is_none());
         let _ = std::fs::remove_dir_all(&prefix);
     }
 

@@ -850,6 +850,7 @@ async function run(u) {
     }
     if (u.canceled) { if (d.id) api('DELETE', '/api/uploads/' + enc(d.id), undefined, {quiet: true}).catch(noop); return; }
     u.sid = d.id;
+    u.replace = replace;
     u.sent = u.prog = d.offset || 0;
     if (d.done) { u.sent = u.prog = u.size; return landedOk(u); }
     u.state = 'uploading'; u.samples = [];
@@ -952,7 +953,8 @@ async function recover(u) {
     } catch (e) {
       if (u.canceled) return false;
       if (e instanceof HttpError && e.status === 404) {
-        if (u.allSent && await landed(u)) { u.sent = u.prog = u.size; landedOk(u); }
+        /* A file of that name and size is this upload's only where none was there before: a replaced one may be the old file. */
+        if (u.allSent && !u.replace && await landed(u)) { u.sent = u.prog = u.size; landedOk(u); }
         else fail(u, t('qGone'));
         return false;
       }
@@ -1118,7 +1120,8 @@ async function loadApps() {
 function installFiles(files) {
   const good = [];
   files.forEach(f => { if (/\.gzl$/i.test(f.name)) good.push({file: f, rel: f.name}); else toast(t('notGzl', {name: f.name}), true); });
-  if (good.length) enqueue(good, uploadsSegs(), 'gzl', true);
+  /* Each in a folder of its own, so two packages of one name never take each other's place. */
+  good.forEach(g => enqueue([g], uploadsSegs().concat([rid()]), 'gzl', true));
 }
 
 function tile(p) {
@@ -1229,7 +1232,7 @@ function systemFile(file, kind) {
   const what = kind === 'sqfs' ? 'runtime' : 'launcher';
   SY[what] = {text: t('uploading', {name: file.name})};
   renderSystem();
-  enqueue([{file, rel: file.name}], uploadsSegs(), kind, true);
+  enqueue([{file, rel: file.name}], uploadsSegs().concat([rid()]), kind, true);
 }
 
 async function restartLauncher() {

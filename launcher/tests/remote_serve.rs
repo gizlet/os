@@ -285,7 +285,8 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     // A package uploaded to be installed: installed, the upload gone, the Launcher told.
     let uploads = prefix.join("device/remote-uploads");
     let pkg = package("dev.example.remote", "Remote Test", "1.0.0");
-    let path = uploads.join("remote-test.gzl");
+    // In a folder of its own, as the page puts each package it installs.
+    let path = uploads.join("a1b2c3").join("remote-test.gzl");
     let started = request(port, "POST", "/api/uploads", &[], format!(r#"{{"path":{},"size":{},"replace":true}}"#, serde_json::json!(path), pkg.len()).as_bytes(), None).unwrap().json();
     let up = started["id"].as_str().unwrap();
     let range = format!("bytes 0-{}/{}", pkg.len() - 1, pkg.len());
@@ -293,7 +294,7 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     let installed = request(port, "POST", "/api/install", &[], format!(r#"{{"path":{}}}"#, serde_json::json!(path)).as_bytes(), None).unwrap();
     assert_eq!(installed.status, 200, "{}", String::from_utf8_lossy(&installed.body));
     assert_eq!((installed.json()["id"].as_str(), installed.json()["updated"].as_bool()), (Some("dev.example.remote"), Some(false)));
-    assert!(!path.exists(), "the uploaded package goes once installed");
+    assert!(!path.exists() && !uploads.join("a1b2c3").exists(), "the uploaded package goes once installed, with its folder");
     assert!(prefix.join("device/packages/apps/dev.example.remote/manifest.json").is_file());
     let notice: serde_json::Value = serde_json::from_slice(&std::fs::read(prefix.join("run/remote-notice.json")).unwrap()).unwrap();
     assert_eq!((notice["event"].as_str(), notice["name"].as_str()), (Some("installed"), Some("Remote Test")));

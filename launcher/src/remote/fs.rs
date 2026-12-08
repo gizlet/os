@@ -270,6 +270,10 @@ pub struct Stat {
     pub modified: SystemTime,
     pub dev: u64,
     pub ino: u64,
+    /// Permission bits, and the owner.
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 fn stat_of(st: &libc::stat) -> Stat {
@@ -287,7 +291,21 @@ fn stat_of(st: &libc::stat) -> Stat {
         size: st.st_size.max(0) as u64,
         modified,
         dev: st.st_dev as u64,
-        ino: st.st_ino as u64,
+        ino: st.st_ino,
+        mode: st.st_mode as u32 & 0o7777,
+        uid: st.st_uid,
+        gid: st.st_gid,
+    }
+}
+
+/// Gives `name` in `dir` the owner and permissions of `like`, as far as the
+/// filesystem keeps them: a file replaced keeps being executable.
+pub fn take_owner_and_mode(dir: RawFd, name: &str, like: &Stat) {
+    let Ok(name) = c_name(name) else { return };
+    unsafe {
+        // The owner first: changing it may clear set-ID bits.
+        libc::fchownat(dir, name.as_ptr(), like.uid, like.gid, libc::AT_SYMLINK_NOFOLLOW);
+        libc::fchmodat(dir, name.as_ptr(), like.mode as libc::mode_t, 0);
     }
 }
 

@@ -59,6 +59,8 @@ pub fn serve(prefix: PathBuf) -> Result<(), String> {
         let (listener, port) = bind().await?;
         let server = Arc::new(Server::new(prefix, port));
         server.write_status()?;
+        // What a service before this one left on its way to being installed.
+        let _ = std::fs::remove_dir_all(super::uploads_dir(&server.prefix));
         eprintln!("gizlet remote: serving on port {port}");
         let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -641,10 +643,22 @@ impl Server {
         Ok(Path::new("/").join(parts.join("/")))
     }
 
-    /// Deletes `file` if it was uploaded only to be installed.
+    /// Deletes `file` if it was uploaded only to be installed, with the
+    /// folder of its own the page put it in.
     fn used(&self, file: &Path) {
-        if file.parent() == Some(super::uploads_dir(&self.prefix).as_path()) {
-            let _ = std::fs::remove_file(file);
+        let uploads = super::uploads_dir(&self.prefix);
+        let Ok(inside) = file.strip_prefix(&uploads) else { return };
+        match inside.components().count() {
+            1 => {
+                let _ = std::fs::remove_file(file);
+            }
+            2 => {
+                let _ = std::fs::remove_file(file);
+                if let Some(folder) = file.parent() {
+                    let _ = std::fs::remove_dir(folder);
+                }
+            }
+            _ => {}
         }
     }
 

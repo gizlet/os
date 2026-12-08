@@ -163,6 +163,7 @@ impl Upload {
         match fs::stat_follow(dir, &self.name) {
             Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{} is a folder", self.path))),
             Ok(_) if !self.replace => return Err(FsError::Exists(format!("{} already exists", self.path))),
+            Ok(existing) if existing.file => fs::take_owner_and_mode(dir, &self.part, &existing),
             _ => {}
         }
         let named = if self.replace { fs::rename_at(dir, &self.part, &self.name) } else { fs::rename_noreplace_at(dir, &self.part, &self.name) };
@@ -273,17 +274,31 @@ impl Uploads {
                 table.uploads.remove(&holder.id);
                 holder.discard();
             }
+            // The destination is this request's from here on, with no room counted yet.
+            table.reserved.insert(key.clone(), (space.dev, 0));
+            (table.epoch, table.uploads.keys().cloned().collect::<HashSet<String>>())
+        };
+        // Part files a service that lost power left for this name go first, so
+        // their bytes count as free; those of uploads in progress stay.
+        if let Ok(names) = fs::names(dir.as_raw_fd()) {
+            for stale in names.iter().filter(|n| part_id(n, name).is_some_and(|id| !active.contains(id))) {
+                let _ = fs::unlink_at(dir.as_raw_fd(), stale, false);
+            }
+        }
+        let free = fs::space_of(dir.as_raw_fd()).map(|s| s.free).unwrap_or(space.free);
+        {
+            let mut table = self.table.lock().unwrap();
             let uploading: u64 = table.uploads.values().filter(|u| u.dev == space.dev).map(|u| u.remaining()).sum();
-            let reserved: u64 = table.reserved.values().filter(|(dev, _)| *dev == space.dev).map(|(_, size)| *size).sum();
+            let reserved: u64 = table.reserved.iter().filter(|(k, (dev, _))| **k != key && *dev == space.dev).map(|(_, (_, size))| *size).sum();
             let pending = uploading.saturating_add(reserved);
-            if size.saturating_add(pending).saturating_add(reserve) > space.free {
-                let free = space.free.saturating_sub(reserve).saturating_sub(pending);
+            if size.saturating_add(pending).saturating_add(reserve) > free {
+                table.reserved.remove(&key);
+                let free = free.saturating_sub(reserve).saturating_sub(pending);
                 return Err(FsError::Space(format!("{path} needs {size} bytes and {free} are free")));
             }
             table.reserved.insert(key.clone(), (space.dev, size));
-            (table.epoch, table.uploads.keys().cloned().collect::<HashSet<String>>())
-        };
-        let created = Self::start(dir, &path, name, size, replace, (client, token), key.clone(), (space.dev, reserve), &active);
+        }
+        let created = Self::start(dir, &path, name, size, replace, (client, token), key.clone(), (space.dev, reserve));
         let mut table = self.table.lock().unwrap();
         table.reserved.remove(&key);
         let created = created?;
@@ -300,7 +315,7 @@ impl Uploads {
 
     /// Makes the part file in `dir` for an upload whose destination is reserved.
     #[allow(clippy::too_many_arguments)]
-    fn start(dir: OwnedFd, path: &str, name: &str, size: u64, replace: bool, (client, token): (u64, &str), key: Key, (dev, reserve): (u64, u64), active: &HashSet<String>) -> Result<Created> {
+    fn start(dir: OwnedFd, path: &str, name: &str, size: u64, replace: bool, (client, token): (u64, &str), key: Key, (dev, reserve): (u64, u64)) -> Result<Created> {
         match fs::stat_follow(dir.as_raw_fd(), name) {
             Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{path} is a folder"))),
             Ok(_) if !replace => return Err(FsError::Exists(format!("{path} already exists"))),
@@ -308,13 +323,6 @@ impl Uploads {
         }
         let id = format!("u{}", super::hex(&super::random(6)));
         let part = part_name(name, &id);
-        // Part files a service that lost power left for this name go; those of
-        // uploads in progress, such as one to another name the filesystem takes for this one, stay.
-        if let Ok(names) = fs::names(dir.as_raw_fd()) {
-            for stale in names.iter().filter(|n| part_id(n, name).is_some_and(|id| !active.contains(id))) {
-                let _ = fs::unlink_at(dir.as_raw_fd(), stale, false);
-            }
-        }
         let file = fs::create_new_at(dir.as_raw_fd(), &part).map_err(|e| FsError::from_io(e, path))?;
         let upload = Arc::new(Upload {
             id,
@@ -609,6 +617,20 @@ mod tests {
         *taken.last.lock().unwrap() -= ABANDONED;
         assert_eq!(uploads.expire(ABANDONED), [taken.id.clone()]);
         assert!(uploads.get(&taken.id).is_none() && parts_in(&root).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_file_replaced_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("mode");
+        std::fs::write(root.join("run.sh"), "old").unwrap();
+        std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let uploads = Uploads::default();
+        let upload = uploads.create(&Root::new(root.clone()), "/run.sh", 3, true, 1, "").unwrap().upload;
+        runtime().block_on(async { upload.write(0, Bytes::from_static(b"new")).await.unwrap() });
+        assert_eq!(std::fs::read(root.join("run.sh")).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(root.join("run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
         let _ = std::fs::remove_dir_all(root);
     }
 
