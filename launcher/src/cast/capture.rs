@@ -707,9 +707,39 @@ pub mod linux {
             }
 
             let mut fb2 = DrmModeFbCmd2 { fb_id, ..Default::default() };
-            if unsafe { libc::ioctl(self.drm_fd, DRM_IOCTL_MODE_GETFB2, &mut fb2) } < 0 || fb2.handles[0] == 0 {
+            if unsafe { libc::ioctl(self.drm_fd, DRM_IOCTL_MODE_GETFB2, &mut fb2) } < 0 {
                 return None;
             }
+            let close_handles = |drm_fd: RawFd, handles: &[u32; 4]| {
+                for i in 0..4 {
+                    let h = handles[i];
+                    if h != 0 && !handles[..i].contains(&h) {
+                        let gc = DrmGemClose { handle: h, pad: 0 };
+                        let _ = unsafe { libc::ioctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &gc) };
+                    }
+                }
+            };
+            if fb2.handles[0] == 0 {
+                close_handles(self.drm_fd, &fb2.handles);
+                return None;
+            }
+
+            // Validate linear 32-bit XRGB8888 / ARGB8888 framebuffer layout before
+            // reading rows as `width * 4` bytes (reject RGB565, tiled, or non-zero offset FBs).
+            const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+            const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+            const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
+            let linear_ok = (fb2.flags & DRM_MODE_FB_MODIFIERS) == 0 || fb2.modifier[0] == 0;
+            let format_ok = matches!(fb2.pixel_format, DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888);
+            let w = fb2.width as usize;
+            let h = fb2.height as usize;
+            let stride = fb2.pitches[0] as usize;
+            let required_sz = w.checked_mul(4).and_then(|row| (stride >= row).then_some(())).and_then(|()| stride.checked_mul(h));
+            if !format_ok || !linear_ok || fb2.offsets[0] != 0 || w == 0 || h == 0 || required_sz.is_none() {
+                close_handles(self.drm_fd, &fb2.handles);
+                return None;
+            }
+            let map_sz = required_sz.unwrap();
 
             let mut prime = DrmPrimeHandle {
                 handle: fb2.handles[0],
@@ -717,14 +747,13 @@ pub mod linux {
                 fd: -1,
             };
             let prime_rc = unsafe { libc::ioctl(self.drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut prime) };
-            let gc = DrmGemClose { handle: fb2.handles[0], pad: 0 };
-            let _ = unsafe { libc::ioctl(self.drm_fd, DRM_IOCTL_GEM_CLOSE, &gc) };
+            close_handles(self.drm_fd, &fb2.handles);
             if prime_rc < 0 || prime.fd < 0 {
                 return None;
             }
 
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(prime.fd, &mut st) } < 0 {
+            if unsafe { libc::fstat(prime.fd, &mut st) } < 0 || st.st_size < 0 || (st.st_size > 0 && (st.st_size as usize) < map_sz) {
                 unsafe { libc::close(prime.fd) };
                 return None;
             }
@@ -732,21 +761,16 @@ pub mod linux {
             self.use_seq += 1;
             let seq = self.use_seq;
             for i in 0..MAX_SLOTS {
-                if !self.slots[i].map.is_null() && self.slots[i].ino == st.st_ino {
+                if !self.slots[i].map.is_null() && self.slots[i].ino == st.st_ino && self.slots[i].map_sz >= map_sz {
                     unsafe { libc::close(prime.fd) };
-                    self.slots[i].w = fb2.width as usize;
-                    self.slots[i].h = fb2.height as usize;
-                    self.slots[i].stride = fb2.pitches[0] as usize;
+                    self.slots[i].w = w;
+                    self.slots[i].h = h;
+                    self.slots[i].stride = stride;
                     self.slots[i].last_used = seq;
                     return Some(i);
                 }
             }
 
-            let map_sz = (fb2.pitches[0] as usize).checked_mul(fb2.height as usize)?;
-            if map_sz == 0 {
-                unsafe { libc::close(prime.fd) };
-                return None;
-            }
             let ptr = unsafe { libc::mmap(std::ptr::null_mut(), map_sz, libc::PROT_READ, libc::MAP_SHARED, prime.fd, 0) };
             if ptr == libc::MAP_FAILED {
                 unsafe { libc::close(prime.fd) };

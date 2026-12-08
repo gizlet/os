@@ -650,7 +650,9 @@ impl Bluez {
             let pid = read_trim(&p.join("idProduct"))?.to_ascii_lowercase();
             Some((vid, pid))
         });
-        let product = usb_dir.as_ref().and_then(|p| read_trim(&p.join("product"))).filter(|s| !s.is_empty());
+        let product = usb_dir
+            .as_ref()
+            .and_then(|p| gizlet_launcher::usb::read_descriptor_string(&p.join("product")));
 
         let (max2_v, max2_p) = gizlet_launcher::bluetooth::MAX2_ONBOARD_USB;
         let (esp_v, esp_p) = gizlet_launcher::bluetooth::ESP_HOSTED_USB;

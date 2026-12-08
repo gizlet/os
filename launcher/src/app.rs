@@ -67,14 +67,14 @@ pub enum HomeButton {
     Apps,
     Services,
     Store,
-    ButtonTest,
+    #[serde(alias = "ButtonTest")]
     Settings,
     Power,
 }
 
 impl HomeButton {
-    pub const ALL: [HomeButton; 7] =
-        [Self::Games, Self::Apps, Self::Services, Self::Store, Self::ButtonTest, Self::Settings, Self::Power];
+    pub const ALL: [HomeButton; 6] =
+        [Self::Games, Self::Apps, Self::Services, Self::Store, Self::Settings, Self::Power];
 
     pub fn title(self) -> T {
         match self {
@@ -82,7 +82,6 @@ impl HomeButton {
             HomeButton::Apps => T::Apps,
             HomeButton::Services => T::Services,
             HomeButton::Store => T::Store,
-            HomeButton::ButtonTest => T::ButtonTest,
             HomeButton::Settings => T::Settings,
             HomeButton::Power => T::Power,
         }
@@ -984,9 +983,17 @@ impl App {
         }
         self.pages = saved.pages;
         self.home_row = saved.home_row;
-        let legacy_button = if saved.home_button >= 2 { saved.home_button - 1 } else { saved.home_button };
-        self.home_button = saved.home_shortcut.and_then(|button| HomeButton::ALL.iter().position(|item| *item == button))
-            .unwrap_or_else(|| legacy_button.min(HomeButton::ALL.len() - 1));
+        // Pre-home_shortcut Launchers had 8 buttons: Games, Apps, Learning, Services, Store, ButtonTest, Settings, Power.
+        let legacy_button = match saved.home_button {
+            0 => HomeButton::Games,
+            1 | 2 => HomeButton::Apps,
+            3 => HomeButton::Services,
+            4 => HomeButton::Store,
+            5 | 6 => HomeButton::Settings,
+            _ => HomeButton::Power,
+        };
+        let target = saved.home_shortcut.unwrap_or(legacy_button);
+        self.home_button = HomeButton::ALL.iter().position(|item| *item == target).unwrap();
         self.home_tile = saved.home_tile;
         self.grid_tile = saved.grid_tile;
         self.service_id = saved.service_id;
@@ -2556,7 +2563,6 @@ impl App {
                             self.push(Page::Services);
                         }
                         HomeButton::Store => self.open_store(),
-                        HomeButton::ButtonTest => self.push(Page::ButtonTest),
                         HomeButton::Settings => self.push(Page::Settings),
                         HomeButton::Power => self.power_dialog(),
                     }
@@ -4331,6 +4337,18 @@ impl App {
         let l = self.lang();
         let t = |k: T| k.get(l).to_string();
         let mut items = Vec::new();
+        if cat == Category::Controls {
+            items.push(Item::new(ItemId::ButtonTest, t(T::ButtonTestOpen), ItemValue::Button));
+            items.push(Item::new(ItemId::SwapAb, t(T::SwapAb), ItemValue::Toggle(self.settings.swap_ab)));
+            items.push(Item::section(t(T::Gamepads)));
+            if self.gamepads.is_empty() {
+                items.push(Item::notice(t(T::NoGamepads), ""));
+            }
+            for (i, name) in self.gamepads.iter().enumerate() {
+                items.push(Item::info(format!("#{}", i + 1), name.clone()));
+            }
+            return items;
+        }
         let Some(snap) = self.snapshot.as_ref() else {
             items.push(Item::new(ItemId::None, t(T::WifiScanning), ItemValue::Busy));
             return items;
@@ -4535,17 +4553,7 @@ impl App {
                     items.push(Item::info(t(T::GpuClock), format!("{mhz} MHz")));
                 }
             }
-            Category::Controls => {
-                items.push(Item::new(ItemId::ButtonTest, t(T::ButtonTestOpen), ItemValue::Button));
-                items.push(Item::new(ItemId::SwapAb, t(T::SwapAb), ItemValue::Toggle(self.settings.swap_ab)));
-                items.push(Item::section(t(T::Gamepads)));
-                if self.gamepads.is_empty() {
-                    items.push(Item::notice(t(T::NoGamepads), ""));
-                }
-                for (i, name) in self.gamepads.iter().enumerate() {
-                    items.push(Item::info(format!("#{}", i + 1), name.clone()));
-                }
-            }
+            Category::Controls => unreachable!(),
             Category::Usb => self.usb_items(snap, &mut items),
             Category::Language => {
                 for lang in Language::ALL {
@@ -6772,6 +6780,70 @@ mod tests {
         app.update_cast();
         assert!(app.cast_pin.is_none(), "paired AirPlay 2 screen reconnects without PIN");
         assert!(app.cast.is_casting());
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn button_test_opens_from_settings_controls_and_not_home_dock() {
+        let prefix = test_prefix("button-test-in-settings");
+        let mut app = App::with_prefix(prefix.clone(), None);
+
+        // Home dock no longer contains a dedicated Button Test button.
+        assert_eq!(
+            HomeButton::ALL,
+            [
+                HomeButton::Games,
+                HomeButton::Apps,
+                HomeButton::Services,
+                HomeButton::Store,
+                HomeButton::Settings,
+                HomeButton::Power,
+            ]
+        );
+
+        // Saved return pages from older Launchers pointing at ButtonTest map to Settings.
+        let mut saved = serde_json::to_value(app.return_page()).unwrap();
+        saved["home_shortcut"] = serde_json::json!("ButtonTest");
+        assert!(app.restore_page(serde_json::from_value(saved).unwrap()));
+        assert_eq!(HomeButton::ALL[app.home_button], HomeButton::Settings);
+
+        for (legacy_index, expected) in [
+            (0, HomeButton::Games),
+            (1, HomeButton::Apps),
+            (2, HomeButton::Apps),
+            (3, HomeButton::Services),
+            (4, HomeButton::Store),
+            (5, HomeButton::Settings),
+            (6, HomeButton::Settings),
+            (7, HomeButton::Power),
+            (99, HomeButton::Power),
+        ] {
+            let mut old = serde_json::to_value(app.return_page()).unwrap();
+            old.as_object_mut().unwrap().remove("home_shortcut");
+            old["home_button"] = legacy_index.into();
+            assert!(app.restore_page(serde_json::from_value(old).unwrap()));
+            assert_eq!(HomeButton::ALL[app.home_button], expected);
+        }
+
+        // Open Settings -> Controls -> Open Button Test, then hold Back to return to Controls.
+        app.push(Page::Settings);
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Controls).unwrap();
+        app.settings_input(&press(Action::A));
+        assert!(app.focus.in_content);
+        let items = app.settings_items(Category::Controls);
+        assert_eq!(items[app.focus.item].id, ItemId::ButtonTest);
+
+        app.settings_input(&press(Action::A));
+        assert_eq!(app.page(), Page::ButtonTest);
+
+        let hold_b = Input { held: vec![Action::B], ..Input::default() };
+        app.update(&hold_b, TEST_EXIT_SECONDS / 2.0);
+        assert_eq!(app.page(), Page::ButtonTest);
+        app.update(&hold_b, TEST_EXIT_SECONDS);
+        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.focused_category(), Category::Controls);
+        assert!(app.focus.in_content);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

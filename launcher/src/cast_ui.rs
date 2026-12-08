@@ -55,6 +55,8 @@ pub struct CastUi {
     pub busy: bool,
     scan_rx: Option<Receiver<Vec<CastDevice>>>,
     op_rx: Option<Receiver<OpResult>>,
+    /// Queued option change made while another IPC request was in flight.
+    pending_options: Option<(Option<CastQuality>, Option<CastAudioMode>)>,
     last_status_poll: f64,
     last_audio_route: Option<(String, CastAudioMode)>,
     simulated: bool,
@@ -88,6 +90,7 @@ impl CastUi {
             busy: false,
             scan_rx: None,
             op_rx: None,
+            pending_options: None,
             last_status_poll: f64::NEG_INFINITY,
             last_audio_route,
             simulated,
@@ -278,6 +281,7 @@ impl CastUi {
     /// Stops casting or cancels an in-progress connection.
     pub fn disconnect(&mut self) {
         self.connecting_id = None;
+        self.pending_options = None;
         if self.simulated {
             self.busy = false;
             self.op_rx = None;
@@ -310,8 +314,13 @@ impl CastUi {
         self.config.quality = quality;
         self.status.quality = quality;
         let _ = self.config.save(&self.prefix);
-        if !self.simulated && !self.busy && (self.is_casting() || cast::read_status(&self.prefix).is_some()) {
-            self.send_options(Some(quality), None);
+        if !self.simulated {
+            if self.busy {
+                let entry = self.pending_options.get_or_insert((None, None));
+                entry.0 = Some(quality);
+            } else if self.is_casting() || cast::read_status(&self.prefix).is_some() {
+                self.send_options(Some(quality), None);
+            }
         }
     }
 
@@ -323,8 +332,13 @@ impl CastUi {
         self.config.audio_mode = audio_mode;
         self.status.audio_mode = audio_mode;
         let _ = self.config.save(&self.prefix);
-        if !self.simulated && !self.busy && (self.is_casting() || cast::read_status(&self.prefix).is_some()) {
-            self.send_options(None, Some(audio_mode));
+        if !self.simulated {
+            if self.busy {
+                let entry = self.pending_options.get_or_insert((None, None));
+                entry.1 = Some(audio_mode);
+            } else if self.is_casting() || cast::read_status(&self.prefix).is_some() {
+                self.send_options(None, Some(audio_mode));
+            }
         }
     }
 
@@ -373,7 +387,15 @@ impl CastUi {
                     self.busy = false;
                     out.changed = true;
                     match res {
-                        OpResult::Connected(status) => {
+                        OpResult::Connected(mut status) => {
+                            if let Some((pq, pm)) = self.pending_options {
+                                if let Some(q) = pq {
+                                    status.quality = q;
+                                }
+                                if let Some(m) = pm {
+                                    status.audio_mode = m;
+                                }
+                            }
                             let name = status.device.as_ref().map(|d| d.name.clone()).unwrap_or_default();
                             self.status = status;
                             self.connecting_id = None;
@@ -386,12 +408,22 @@ impl CastUi {
                             out.open_pin = Some(device);
                         }
                         OpResult::Disconnected(status) => {
+                            self.pending_options = None;
                             self.status = status;
                             self.connecting_id = None;
                             out.close_pin = true;
                             out.toast = Some(CastToast::Disconnected);
                         }
-                        OpResult::OptionsUpdated(status) => {
+                        OpResult::OptionsUpdated(mut status) => {
+                            if let Some((pq, pm)) = self.pending_options {
+                                // Preserve newer queued choices until the follow-up sync finishes.
+                                if let Some(q) = pq {
+                                    status.quality = q;
+                                }
+                                if let Some(m) = pm {
+                                    status.audio_mode = m;
+                                }
+                            }
                             self.status = status;
                         }
                         OpResult::PinFailed(msg) => {
@@ -411,6 +443,15 @@ impl CastUi {
                     out.changed = true;
                 }
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        // Flush any option updates queued while an IPC request was in flight.
+        if !self.busy && !self.simulated {
+            if let Some((q, m)) = self.pending_options.take() {
+                if (q.is_some() || m.is_some()) && (self.is_casting() || cast::read_status(&self.prefix).is_some()) {
+                    self.send_options(q, m);
+                }
             }
         }
 
@@ -494,4 +535,106 @@ pub fn simulated_devices() -> Vec<CastDevice> {
             requires_pin: true,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn queued_options_flush_after_in_flight_ipc_completes() {
+        let dir = std::env::temp_dir().join(format!(
+            "gizlet-cast-ui-queue-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let sock_path = cast::socket_path(&dir);
+        std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = mpsc::channel::<(Option<CastQuality>, Option<CastAudioMode>)>();
+
+        let server = std::thread::spawn(move || {
+            let mut cur_q = CastQuality::Smooth;
+            let mut cur_m = CastAudioMode::TvOnly;
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: CastRequest = serde_json::from_str(&line).unwrap();
+                if idx == 0 {
+                    // Hold first response until UI queues additional option changes.
+                    let _ = release_rx.recv();
+                }
+                if let CastRequest::SetOptions { quality, audio_mode } = req {
+                    if let Some(q) = quality {
+                        cur_q = q;
+                    }
+                    if let Some(m) = audio_mode {
+                        cur_m = m;
+                    }
+                    let _ = seen_tx.send((quality, audio_mode));
+                }
+                let resp = CastResponse::Status(CastStatus {
+                    phase: CastPhase::Casting,
+                    quality: cur_q,
+                    audio_mode: cur_m,
+                    ..CastStatus::default()
+                });
+                let mut wire = serde_json::to_vec(&resp).unwrap();
+                wire.push(b'\n');
+                stream.write_all(&wire).unwrap();
+            }
+        });
+
+        let mut ui = CastUi::new(dir.clone());
+        ui.simulated = false;
+        ui.status.phase = CastPhase::Casting;
+
+        // First change starts IPC #1 (held open by server).
+        ui.set_quality(CastQuality::Standard);
+        assert!(ui.busy);
+
+        // Rapid follow-up changes while IPC #1 is in flight must be queued, not dropped.
+        ui.set_quality(CastQuality::Smooth);
+        ui.set_audio_mode(CastAudioMode::Both);
+        assert_eq!(ui.status.quality, CastQuality::Smooth);
+        assert_eq!(ui.status.audio_mode, CastAudioMode::Both);
+
+        // Release IPC #1; polling should finish #1, keep Smooth/Both visible, and flush #2.
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut received = Vec::new();
+        while received.len() < 2 && std::time::Instant::now() < deadline {
+            ui.poll(1.0, true);
+            while let Ok(item) = seen_rx.try_recv() {
+                received.push(item);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Drain final IPC #2 response.
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+        while ui.busy && std::time::Instant::now() < deadline2 {
+            ui.poll(2.0, true);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            received,
+            vec![
+                (Some(CastQuality::Standard), None),
+                (Some(CastQuality::Smooth), Some(CastAudioMode::Both)),
+            ]
+        );
+        assert_eq!(ui.status.quality, CastQuality::Smooth);
+        assert_eq!(ui.status.audio_mode, CastAudioMode::Both);
+    }
 }

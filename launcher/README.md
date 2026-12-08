@@ -6,12 +6,12 @@ Pages are laid out in logical units. rayui makes the screen 720 units tall and a
 
 | Page | What it does |
 | --- | --- |
-| Home | Starred apps and services, with Games, Apps, Services, Store, Button Test, Settings and Power icons below |
+| Home | Starred apps and services, with Games, Apps, Services, Store, Settings and Power icons below |
 | Games, Apps | Each grid shows installed programs in its category. Press A to launch the selected program, or Y for its details. |
 | Services | A grid of installed `.gzl` background services. Press A or Y to see the selected service's status, running and start-at-boot controls, and its details. |
 | Store | Featured cards and lists from gizlet.io, updates, search (Y), lookup by GitHub repository or Short ID (X), and each gizlet's page |
-| Settings | Network, Wi-Fi, Bluetooth, Remote Connection (a web page for debugging, and SSH), display, sound, battery, controls, USB devices, language, date and time, storage, printers, system information and updates, the Gizlet account and apps' AI, and profiles with optional parental controls |
-| Button test | A handheld drawn from primitives that lights up with every button, stick and trigger; hold Back to leave |
+| Settings | Network, Wi-Fi, Bluetooth, Remote Connection (a web page for debugging, and SSH), display, sound, battery, controls (including Button Test), USB devices, language, date and time, storage, printers, system information and updates, the Gizlet account and apps' AI, and profiles with optional parental controls |
+| Button test | Opened from Settings → Controls; a handheld drawn from primitives that lights up with every button, stick and trigger; hold Back to leave |
 
 Home shows the starred packages four at a time, the focused one larger with its name under the row, and the system buttons along the bottom, each named when focused. Games, Apps and Services are grids four across that scroll with focus: use the direction buttons to move and L/R to jump two rows. Press X to star or unstar the selected package. The Launcher remembers these choices across restarts, in the current profile. A starred service opens its controls from Home.
 

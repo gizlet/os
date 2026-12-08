@@ -1152,10 +1152,18 @@ impl RtspConn {
         wire.extend_from_slice(body);
         self.write_bytes(&wire)?;
 
-        // Read until "\r\n\r\n"
+        // Read until "\r\n\r\n" with bounded header buffer.
+        const MAX_RTSP_HEADER_BYTES: usize = 64 * 1024;
+        const MAX_RTSP_BODY_BYTES: usize = 4 * 1024 * 1024;
         let header_end = loop {
             if let Some(pos) = self.read_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                if pos > MAX_RTSP_HEADER_BYTES {
+                    return Err("RTSP response headers exceed 64 KiB limit".into());
+                }
                 break pos;
+            }
+            if self.read_buf.len() > MAX_RTSP_HEADER_BYTES {
+                return Err("RTSP response headers exceed 64 KiB limit".into());
             }
             self.fill_read_buf()?;
         };
@@ -1173,10 +1181,15 @@ impl RtspConn {
                 hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
             }
         }
-        let content_len = hdrs
-            .get("content-length")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
+        let content_len = match hdrs.get("content-length") {
+            Some(s) => s
+                .parse::<usize>()
+                .map_err(|_| format!("invalid RTSP Content-Length: {s}"))?,
+            None => 0,
+        };
+        if content_len > MAX_RTSP_BODY_BYTES {
+            return Err(format!("RTSP response body {content_len} bytes exceeds limit"));
+        }
         self.read_buf.drain(..header_end + 4);
         while self.read_buf.len() < content_len {
             self.fill_read_buf()?;
