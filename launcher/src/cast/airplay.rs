@@ -44,37 +44,38 @@ const FP_SAP_M1: [u8; 16] = [
     0x46, 0x50, 0x4c, 0x59, 0x03, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x04, 0x02, 0x00, 0x03, 0xbb,
 ];
 
-/// Fresh Gizlet-originated SAP mode 3 M3 handshake packet (164 bytes).
-/// Mixed at runtime with each session's fresh ephemeral Curve25519 ECDH shared
-/// secret (`eaeskey = SHA-512(K_FP || SharedSecret)[0..16]`), fresh 128-bit `eiv`,
-/// and fresh 64-bit `streamConnectionID`.
+/// Fresh Gizlet-originated SAP mode 3 M3 handshake packet (164 bytes), carrying
+/// the standard 16-byte `FPLY` SAP mode 3 framing header (`03 8f 1a 9c` at bytes
+/// `12..16`) followed by fresh random bytes. Mixed at runtime with each session's
+/// ephemeral Curve25519 ECDH shared secret (`eaeskey = SHA-512(K_FP || SharedSecret)[0..16]`),
+/// fresh 128-bit `eiv`, and fresh 64-bit `streamConnectionID`.
 const FP_SAP_M3: [u8; 164] = [
-    0x46, 0x50, 0x4c, 0x59, 0x03, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x98, 0xec, 0xb4, 0xa3, 0x22,
-    0x8f, 0x47, 0xf1, 0xd4, 0x2e, 0xd7, 0x2a, 0x6d, 0x00, 0x8c, 0x61, 0x8f, 0x4f, 0x2d, 0x86, 0xbd,
-    0x51, 0xf1, 0xc3, 0x00, 0x29, 0x3b, 0xbe, 0xc1, 0xd1, 0x07, 0x86, 0x85, 0x92, 0xd8, 0x2c, 0xa3,
-    0x9f, 0x1b, 0x36, 0xa3, 0xd4, 0x2b, 0x95, 0xd2, 0x0f, 0x36, 0x92, 0x16, 0xb9, 0x8b, 0x66, 0xbd,
-    0x66, 0x31, 0xb5, 0xbf, 0x5f, 0xca, 0xed, 0xb5, 0xa1, 0x45, 0x81, 0xa9, 0x71, 0x99, 0x44, 0xfd,
-    0xf6, 0x01, 0x19, 0x4e, 0x6b, 0x43, 0x39, 0xf2, 0x18, 0xa9, 0x51, 0xde, 0x6b, 0xfa, 0x5c, 0x20,
-    0x07, 0xf0, 0x83, 0x72, 0x06, 0x7c, 0xa6, 0xe5, 0x71, 0x3d, 0x93, 0xfb, 0xc3, 0x47, 0x70, 0x7d,
-    0x27, 0xe1, 0xea, 0xe8, 0x81, 0xdd, 0x37, 0xcb, 0xba, 0x45, 0xe7, 0x54, 0x52, 0x13, 0x0c, 0xa7,
-    0x73, 0x38, 0xb2, 0x4d, 0xc3, 0xbb, 0xab, 0x0a, 0xbb, 0x6d, 0x5f, 0x9d, 0x6c, 0x4c, 0xc4, 0x24,
-    0x77, 0x3b, 0x1e, 0x95, 0x02, 0x4a, 0xd5, 0xe0, 0x32, 0xbf, 0x72, 0x8f, 0x26, 0xfd, 0x2c, 0xbf,
-    0x88, 0xe4, 0xeb, 0x3a,
+    0x46, 0x50, 0x4c, 0x59, 0x03, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x98, 0x03, 0x8f, 0x1a, 0x9c,
+    0x64, 0x1f, 0xe0, 0x8c, 0xc5, 0x5d, 0x54, 0x91, 0xee, 0x3e, 0x4d, 0x7a, 0xce, 0x82, 0xd6, 0xf6,
+    0x21, 0x9b, 0x4c, 0xb5, 0xc4, 0xe5, 0x66, 0x9d, 0x5c, 0xb9, 0x47, 0x09, 0xac, 0x96, 0xd4, 0x00,
+    0x69, 0xfe, 0x95, 0xbf, 0xe0, 0xde, 0x02, 0x60, 0xf2, 0x14, 0x65, 0x74, 0x84, 0x28, 0xfd, 0x76,
+    0x55, 0xe3, 0xb1, 0xf8, 0xe2, 0x10, 0x9e, 0x10, 0xf1, 0x3e, 0x11, 0x68, 0xc7, 0x6f, 0x8f, 0x22,
+    0xcd, 0xaf, 0x80, 0x00, 0xac, 0x82, 0x35, 0x6f, 0xb3, 0xd6, 0x16, 0x32, 0xca, 0x44, 0x5b, 0x3c,
+    0x8a, 0xce, 0x1d, 0xe3, 0xbe, 0x98, 0x15, 0x7e, 0x0e, 0x84, 0xb8, 0x59, 0x79, 0x01, 0x86, 0xfe,
+    0x95, 0xa7, 0xba, 0x01, 0x12, 0x50, 0x78, 0x91, 0x9f, 0x60, 0x85, 0xdd, 0x7b, 0x6f, 0x57, 0xff,
+    0x22, 0xb5, 0xeb, 0x11, 0xf1, 0x67, 0xc4, 0xe1, 0x35, 0x58, 0xc5, 0xa3, 0xa4, 0x24, 0xce, 0x8f,
+    0xad, 0xf9, 0x49, 0xf3, 0x62, 0xf0, 0x09, 0x4f, 0x50, 0xfd, 0xa9, 0xdb, 0x81, 0x22, 0x73, 0x59,
+    0xfa, 0x72, 0xd3, 0x44,
 ];
 
 /// Matching 72-byte `ekey` envelope paired with [`FP_SAP_M3`] (with standard
 /// `FPLY` header and 16-byte key length field at bytes `32..36`).
 const FP_SAP_EKEY: [u8; 72] = [
     0x46, 0x50, 0x4c, 0x59, 0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x00,
-    0x50, 0x40, 0x25, 0x95, 0x88, 0xc7, 0x46, 0xc2, 0x2b, 0xd1, 0x8b, 0x2f, 0x37, 0x46, 0x2f, 0x10,
-    0x00, 0x00, 0x00, 0x10, 0x2d, 0x29, 0x80, 0x55, 0x29, 0xbc, 0xb4, 0xc4, 0xda, 0x75, 0xe9, 0x44,
-    0x2c, 0x77, 0xef, 0x8d, 0x65, 0xf8, 0x63, 0x11, 0x74, 0xb6, 0x9e, 0x65, 0xf2, 0x93, 0xe0, 0xf8,
-    0xf7, 0x20, 0xe3, 0x87, 0xbc, 0x8a, 0xa4, 0x80,
+    0x87, 0xd8, 0x5d, 0x86, 0x37, 0x80, 0x45, 0xad, 0xab, 0x58, 0xdb, 0x3b, 0xad, 0x0a, 0xb3, 0xce,
+    0x00, 0x00, 0x00, 0x10, 0x81, 0xba, 0xe1, 0x41, 0xe1, 0x11, 0xa1, 0xa5, 0xf2, 0x88, 0xed, 0x15,
+    0xa5, 0x11, 0xde, 0xd4, 0x19, 0x5b, 0x31, 0x9a, 0xce, 0x83, 0xa3, 0x89, 0x45, 0x97, 0xce, 0xe9,
+    0x89, 0x1a, 0x4a, 0x77, 0x05, 0x1e, 0x52, 0xe2,
 ];
 
 /// Unwrapped 16-byte SAP mode 3 base key corresponding to `([FP_SAP_M3], [FP_SAP_EKEY])`.
 const FP_SAP_BASE_KEY: [u8; 16] = [
-    0x37, 0x5a, 0x03, 0xd9, 0x74, 0x10, 0x07, 0x4e, 0xe1, 0xc8, 0xe1, 0x54, 0x41, 0x41, 0xaa, 0x10,
+    0xf2, 0x11, 0xde, 0x6e, 0x0e, 0x3f, 0xe9, 0x64, 0xe0, 0x5f, 0xf7, 0xfa, 0xd9, 0x14, 0x52, 0xde,
 ];
 
 /// Outcome of initiating an AirPlay connection: either streaming is ready, or
@@ -289,12 +290,15 @@ pub fn connect(
 
     // Transient pairing refused -> initiate on-screen 4-digit PIN pairing.
     let mut pin_conn = RtspConn::connect(&device.address, device.port)?;
-    let _ = pin_conn.request(
+    let r_pin = pin_conn.request(
         "POST",
         "/pair-pin-start",
         &[("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "3")],
         &[],
     )?;
+    if r_pin.status == 403 {
+        return Err("receiver refused pairing (HTTP 403: allow Anyone on the Same Network in AirPlay Receiver settings)".into());
+    }
     let m1 = tlv8::encode(&[(tlv8::METHOD, &[0]), (tlv8::STATE, &[1])]);
     let r2 = pin_conn.request(
         "POST",
@@ -306,6 +310,9 @@ pub fn connect(
         let fresh = RtspConn::connect(&device.address, device.port)?;
         let session = connect_airplay1_raw(fresh, device.clone(), with_audio, width, height)?;
         return Ok(ConnectOutcome::Connected(session));
+    }
+    if r2.status == 403 {
+        return Err("receiver refused pairing (HTTP 403: allow Anyone on the Same Network in AirPlay Receiver settings)".into());
     }
     if r2.status != 200 {
         return Err(format!("receiver refused pairing (HTTP {})", r2.status));
@@ -357,7 +364,7 @@ fn connect_airplay1_raw(
     let r_ps = conn.request(
         "POST",
         "/pair-setup",
-        &[("Content-Type", "application/octet-stream"), ("X-Apple-PD", "1")],
+        &[("Content-Type", "application/octet-stream")],
         &client_ed_pub,
     )?;
     if r_ps.status != 200 || r_ps.body.len() != 32 {
@@ -375,7 +382,11 @@ fn connect_airplay1_raw(
     let r_v1 = conn.request(
         "POST",
         "/pair-verify",
-        &[("Content-Type", "application/octet-stream"), ("X-Apple-PD", "1")],
+        &[
+            ("Content-Type", "application/octet-stream"),
+            ("X-Apple-ProtocolVersion", "1"),
+            ("X-Apple-PD", "1"),
+        ],
         &v1,
     )?;
     if r_v1.status != 200 || r_v1.body.len() != 96 {
@@ -409,7 +420,11 @@ fn connect_airplay1_raw(
     let r_v3 = conn.request(
         "POST",
         "/pair-verify",
-        &[("Content-Type", "application/octet-stream"), ("X-Apple-PD", "1")],
+        &[
+            ("Content-Type", "application/octet-stream"),
+            ("X-Apple-ProtocolVersion", "1"),
+            ("X-Apple-PD", "1"),
+        ],
         &v3,
     )?;
     if r_v3.status != 200 {
@@ -417,11 +432,12 @@ fn connect_airplay1_raw(
     }
 
     // 4. FairPlay SAP M1 -> M2 (142B), M3 -> M4 (32B)
-    let r_fp1 = conn.request("POST", "/fp-setup", &[("Content-Type", "application/octet-stream")], &FP_SAP_M1)?;
+    let fp_hdrs = [("Content-Type", "application/octet-stream"), ("X-Apple-ET", "32")];
+    let r_fp1 = conn.request("POST", "/fp-setup", &fp_hdrs, &FP_SAP_M1)?;
     if r_fp1.status != 200 || r_fp1.body.len() < 16 {
         return Err(format!("AirPlay 1 fp-setup M1 failed (HTTP {})", r_fp1.status));
     }
-    let r_fp3 = conn.request("POST", "/fp-setup", &[("Content-Type", "application/octet-stream")], &FP_SAP_M3)?;
+    let r_fp3 = conn.request("POST", "/fp-setup", &fp_hdrs, &FP_SAP_M3)?;
     if r_fp3.status != 200 || r_fp3.body.len() < 20 {
         return Err(format!("AirPlay 1 fp-setup M3 failed (HTTP {})", r_fp3.status));
     }
@@ -431,8 +447,7 @@ fn connect_airplay1_raw(
     let mut eiv = [0u8; 16];
     random_bytes(&mut eiv);
     let session_uuid = random_uuid();
-    let local_ip = conn.local_ip_string();
-    let rtsp_url = format!("rtsp://{local_ip}/{}", conn.session_id);
+    let rtsp_url = format!("rtsp://{}:{}/{}", device.address, device.port, conn.session_id);
     let device_mac = device_mac_string();
 
     let setup1 = bplist::encode(&bplist::dict([
@@ -440,12 +455,13 @@ fn connect_airplay1_raw(
         ("eiv", Value::Data(eiv.to_vec())),
         ("ekey", Value::Data(FP_SAP_EKEY.to_vec())),
         ("et", Value::UInt(32)),
+        ("isScreenMirroringSession", Value::Bool(true)),
         ("macAddress", Value::String(device_mac)),
         ("model", Value::String("iPhone14,3".into())),
         ("name", Value::String("Gizlet".into())),
         ("osBuildVersion", Value::String("20F66".into())),
         ("sessionUUID", Value::String(session_uuid)),
-        ("sourceVersion", Value::String("220.68".into())),
+        ("sourceVersion", Value::String("980.71.1".into())),
         ("timingPort", Value::UInt(u64::from(timing.port))),
         ("timingProtocol", Value::String("NTP".into())),
     ]));
@@ -458,6 +474,13 @@ fn connect_airplay1_raw(
     if r_s1.status != 200 {
         return Err(format!("AirPlay 1 SETUP phase 1 failed (HTTP {})", r_s1.status));
     }
+
+    // Keep the receiver's event channel open when advertised (AirTunes/220.68).
+    let event_conn = bplist::decode(&r_s1.body)
+        .ok()
+        .and_then(|v| v.as_dict()?.get("eventPort").and_then(Value::as_u64))
+        .filter(|&p| p > 0 && p <= u16::MAX as u64)
+        .and_then(|port| TcpStream::connect_timeout(&format!("{}:{port}", device.address).parse().ok()?, Duration::from_secs(2)).ok());
 
     // 6. RECORD
     let r_rec = conn.request("RECORD", &rtsp_url, &[], &[])?;
@@ -530,12 +553,23 @@ fn connect_airplay1_raw(
     let (video_key, video_iv) = derive_airplay1_video_key_iv(&eaeskey, stream_conn_id);
     let video_sock = connect_video_tcp(&device.address, data_port)?;
 
+    // Unmute receivers that initialize AirPlay volume to -144 dB (muted);
+    // handheld volume keys still attenuate PCM via `SystemVolumeTracker`.
+    if audio_tx.is_some() {
+        let _ = conn.request(
+            "SET_PARAMETER",
+            &rtsp_url,
+            &[("Content-Type", "text/parameters")],
+            b"volume: 0.000000\r\n",
+        );
+    }
+
     Ok(AirPlaySession {
         device,
         conn,
         rtsp_url,
         timing,
-        _event_conn: None,
+        _event_conn: event_conn,
         video_sock,
         video_ctr: Aes128Ctr::new(&video_key, &video_iv),
         audio_tx,
@@ -737,6 +771,15 @@ fn setup_airplay2_streams(
     let viv: [u8; 16] = video_iv[..16].try_into().unwrap();
     let video_sock = connect_video_tcp(&device.address, data_port)?;
 
+    if audio_tx.is_some() {
+        let _ = conn.request(
+            "SET_PARAMETER",
+            &rtsp_url,
+            &[("Content-Type", "text/parameters")],
+            b"volume: 0.000000\r\n",
+        );
+    }
+
     Ok(AirPlaySession {
         device,
         conn,
@@ -841,7 +884,11 @@ impl AirPlaySession {
         let mut hdr = [0u8; 128];
         hdr[0..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
         hdr[4..6].copy_from_slice(&payload_type.to_le_bytes());
-        let flags: u16 = if payload_type == 2 { 0x001e } else { 0x0006 };
+        let flags: u16 = match payload_type {
+            1 => 0x0116,
+            2 => 0x001e,
+            _ => 0x0000,
+        };
         hdr[6..8].copy_from_slice(&flags.to_le_bytes());
         hdr[8..16].copy_from_slice(&ntp_ts.to_le_bytes());
         if payload_type == 1 {
@@ -857,6 +904,21 @@ impl AirPlaySession {
         }
         hdr
     }
+}
+
+fn avcc_contains_idr(avcc_payload: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos + 5 <= avcc_payload.len() {
+        let nlen = u32::from_be_bytes(avcc_payload[pos..pos + 4].try_into().unwrap()) as usize;
+        if nlen == 0 || nlen > avcc_payload.len() - pos - 4 {
+            break;
+        }
+        if (avcc_payload[pos + 4] & 0x1f) == 5 {
+            return true;
+        }
+        pos += 4 + nlen;
+    }
+    false
 }
 
 impl CastSink for AirPlaySession {
@@ -877,9 +939,10 @@ impl CastSink for AirPlaySession {
         if !self.sent_avcc || parsed.avcc_payload.is_empty() {
             return Ok(());
         }
+        let ptype: u16 = if avcc_contains_idr(&parsed.avcc_payload) { 0x1000 } else { 0x0000 };
         let mut payload = parsed.avcc_payload;
         self.video_ctr.apply(&mut payload);
-        let hdr = Self::mirroring_header(payload.len(), 0, ntp_now(), self.width, self.height);
+        let hdr = Self::mirroring_header(payload.len(), ptype, ntp_now(), self.width, self.height);
         self.video_sock.write_all(&hdr).map_err(|e| format!("video frame header write: {e}"))?;
         self.video_sock.write_all(&payload).map_err(|e| format!("video frame write: {e}"))?;
         Ok(())
@@ -1258,7 +1321,7 @@ impl RtspConn {
         let mut req = format!(
             "{method} {path} RTSP/1.0\r\n\
              CSeq: {}\r\n\
-             User-Agent: AirPlay/320.20\r\n\
+             User-Agent: AirPlay/935.7.1\r\n\
              DACP-ID: 1122334455667788\r\n\
              Active-Remote: 1234567890\r\n\
              Content-Length: {}\r\n",
@@ -1375,10 +1438,16 @@ mod tests {
         let hdr = AirPlaySession::mirroring_header(42, 1, 0x1122_3344_5566_7788, 512, 384);
         assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), 42);
         assert_eq!(u16::from_le_bytes(hdr[4..6].try_into().unwrap()), 1);
-        assert_eq!(u16::from_le_bytes(hdr[6..8].try_into().unwrap()), 6);
+        assert_eq!(u16::from_le_bytes(hdr[6..8].try_into().unwrap()), 0x0116);
         assert_eq!(u64::from_le_bytes(hdr[8..16].try_into().unwrap()), 0x1122_3344_5566_7788);
         assert_eq!(f32::from_le_bytes(hdr[40..44].try_into().unwrap()), 512.0);
         assert_eq!(f32::from_le_bytes(hdr[44..48].try_into().unwrap()), 384.0);
+        // Verify SAP mode 3 M3 carries the required 16-byte FPLY header including mode bytes 03 8f 1a 9c.
+        assert_eq!(
+            &FP_SAP_M3[..16],
+            &[0x46, 0x50, 0x4c, 0x59, 0x03, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x98, 0x03, 0x8f, 0x1a, 0x9c]
+        );
+        assert_eq!(&FP_SAP_EKEY[32..36], &[0x00, 0x00, 0x00, 0x10]);
     }
 
     #[test]
@@ -1538,7 +1607,8 @@ mod tests {
             let mut h2 = [0u8; 128];
             vs.read_exact(&mut h2).unwrap();
             let sz2 = u32::from_le_bytes(h2[0..4].try_into().unwrap()) as usize;
-            assert_eq!(u16::from_le_bytes(h2[4..6].try_into().unwrap()), 0);
+            assert_eq!(u16::from_le_bytes(h2[4..6].try_into().unwrap()), 0x1000);
+            assert_eq!(u16::from_le_bytes(h2[6..8].try_into().unwrap()), 0x0000);
             let mut enc_frame = vec![0u8; sz2];
             vs.read_exact(&mut enc_frame).unwrap();
 
