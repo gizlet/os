@@ -1,6 +1,6 @@
 # R36 family
 
-The R36 image supports R36S V30, R36MAX2, G80C / G80CA (Clone Type 2), and R36S V20 (Clone Type 1). They share a kernel and select their device tree at boot. [R36S V30 tree](variables/r36s-v30/gizlet-r36s-v30.dts) · [R36MAX2 tree](variables/r36-max2/gizlet-r36max-1024.dts) · [G80C tree](variables/g80c/gizlet-g80c.dts) · [R36S V20 tree](variables/r36s-v20/gizlet-r36s-v20.dts)
+The R36 image supports R36S (V30 NV3051D and original Panel 0 ST7703 via MIPI DSI ID probing), R36MAX2, G80C / G80CA (Clone Type 2), and R36S V20 (Clone Type 1). They share a kernel and select their device tree at boot. [R36S tree](variables/r36s-v30/gizlet-r36s-v30.dts) · [R36MAX2 tree](variables/r36-max2/gizlet-r36max-1024.dts) · [G80C tree](variables/g80c/gizlet-g80c.dts) · [R36S V20 tree](variables/r36s-v20/gizlet-r36s-v20.dts)
 
 Each model owns its boot revision, device tree, panel profiles, disk rules and hardware checks under `variables/`. The family build packages the registered profiles into one TF1 image. [New model template](variables/template/README.md) · [Profile registry](variables/registry.bzl)
 
@@ -32,7 +32,7 @@ On Linux use the whole device reported by `lsblk`. On Windows, use the disk numb
 
 U-Boot reads the board-revision ADC on SARADC channel 0 (`hwrev`, raw `gizlet_adc0`) and channel 2 (`gizlet_adc2`). On every revision other than `r33s` it also probes internal eMMC (`ff390000`, `gizlet_emmc=yes|no`) and unbinds `mmc0` afterwards, distinguishing eMMC-equipped boards (R36MAX2, R36S V20) from LPDDR3-only clones (G80C / G80CA) without touching `r33s` button lines. The TF1 script checks any `force-<dtb>` override file first, then each model's `detect` values in registry order, and selects the first match with an available device tree. `uboot.log` records the ADC readings, `gizlet_emmc`, and the selected model and DTB. Legacy U-Boot loads a revision-specific filename before running the script, so the image carries copies of the fallback tree under the expected names. [Card facts](card.bzl)
 
-The model guides describe each board’s revision, wiring and panel. [R36S V30](variables/r36s-v30/README.md) · [R36MAX2](variables/r36-max2/README.md) · [G80C](variables/g80c/README.md) · [R36S V20](variables/r36s-v20/README.md)
+The model guides describe each board’s revision, wiring and panel. [R36S (V30 / ST7703)](variables/r36s-v30/README.md) · [R36MAX2](variables/r36-max2/README.md) · [G80C](variables/g80c/README.md) · [R36S V20](variables/r36s-v20/README.md)
 
 ## Video playback
 

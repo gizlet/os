@@ -34,7 +34,7 @@ R36_CARD = {
     # card-inbox: device/inbox/ (v0.5.0); card-install: apps installed directly and device/inbox-stars (v0.5.2).
     "boot_features": ["card-inbox", "card-install"],
     "dtb_copies": R36_UBOOT_DTB_NAMES,
-    "profiles": [{"name": p.name, "detect": p.detect, "dtb": p.dtb, "root": p.root} for p in VARIANTS],
+    "profiles": [{"name": p.name, "detect": p.detect, "dtb": p.dtb, "root": p.root, "legacy_models": getattr(p, "legacy_models", [])} for p in VARIANTS],
 }
 
 # Filesystem UUID of the data partition, set in sdcard.cfg and checked by rcS.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 #include "rk3326-gameconsole-r36s.dts"
 #include "r36s-v30-panel.dtsi"
+#include "r36s-panel0-st7703.dtsi"
 
 / {
 	model = "Game Console R36S V30";

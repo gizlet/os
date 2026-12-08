@@ -261,6 +261,7 @@ def main():
             run("mcopy", "-i", work / "boot.vfat", "::" + tree, work / tree)
         runpy.run_path(validator)["check"](str(work / tree), fdt, check_device_tree)
         models.append(fdt(str(work / tree), "/", "model"))
+        models.extend(profile.get("legacy_models", []))
     assert marker[1:] == models, "card update allowlist differs from the installed device trees"
     check_boot_selection(commands, work, files, profiles, root_option)
     print(f"Active root {root_option}")

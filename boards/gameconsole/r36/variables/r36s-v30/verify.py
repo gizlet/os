@@ -34,3 +34,9 @@ def check(dtb, fdt, check_device_tree):
     description = fdt(dtb, "/dsi@ff450000/panel@0", "panel_description", "s")
     assert "M clock=58870 horizontal=640,300,202,300 vertical=480,17,12,13 default=1" in description
     assert "I seq=ff30 I seq=ff52 I seq=ff01" in description
+    assert fdt(dtb, "/dsi@ff450000/panel@0", "gizlet,r36s-display-probe") == ""
+    st7703 = "/dsi@ff450000/panel@0/panel-profiles/st7703"
+    assert bytes(int(b, 16) for b in fdt(dtb, st7703, "gizlet,display-ids", "bx").split()) == bytes([0x38, 0x21, 0x1F, 0x83, 0x12, 0xF1])
+    st7703_desc = fdt(dtb, st7703, "panel_description", "s")
+    assert "M clock=50000 horizontal=640,450,70,450 vertical=480,17,5,13 default=1" in st7703_desc
+    assert "I seq=b9f11283" in st7703_desc

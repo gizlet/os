@@ -111,18 +111,25 @@ def check_flash_update(flash, flash_card, image, work):
     boot_offset = card.partitions(card_file)[0]["boot"][1]
     boot = f"{card_file}@@{boot_offset}"
     log = work / "gizlet.log"
-    for model in (None, "Game Console R36S"):
+    for model in (None, "Unknown Handheld"):
         if model:
-            log.write_text(f"[    0.000000] Machine model: {model}\n[    1.000000] display ID 38 21 1f matched st7703\n")
+            log.write_text(f"[    0.000000] Machine model: {model}\n")
             run("mcopy", "-o", "-i", boot, log, "::gizlet.log")
         before = digest(card_file, 0, offset + size)
         refused = subprocess.run(["bash", flash_card, "--update", flash, image, card_file], capture_output=True, text=True)
         assert refused.returncode != 0 and "board and display" in refused.stderr, refused.stderr
         assert digest(card_file, 0, offset + size) == before, "refused legacy update wrote to the card"
-    log.write_text("[    0.000000] Machine model: R36MAX2 (1024x768)\n")
-    run("mcopy", "-o", "-i", boot, log, "::gizlet.log")
-    run("bash", flash_card, "--update", flash, image, card_file)
-    assert digest(card_file, offset, size) == data, "legacy migration changed the data partition"
+    for log_text in (
+        "[    0.000000] Machine model: Game Console R36S\n[    1.000000] display ID 38 21 1f matched st7703\n",
+        "[    0.000000] Machine model: R36MAX2 (1024x768)\n",
+    ):
+        with card_file.open("r+b") as target:
+            target.seek(512)
+            target.write(bytes(512))
+        log.write_text(log_text)
+        run("mcopy", "-o", "-i", boot, log, "::gizlet.log")
+        run("bash", flash_card, "--update", flash, image, card_file)
+        assert digest(card_file, offset, size) == data, "legacy migration changed the data partition"
     # A card with the pre-profiles data UUID is refused before writing.
     with open(card_file, "r+b") as target:
         target.seek(offset + 1024 + 0x68)
