@@ -11,6 +11,7 @@ Cards made before local profiles require a full image write. Back up any files y
 ## Features
 
 - **Gamepad-first Launcher.** Browse the app shelf, test buttons and sticks, and adjust brightness, volume, theme, language, and A/B mapping from the handheld.
+- **Boot splash.** From power-on the LCD stays black instead of scrolling kernel messages, then the `g_` mark draws itself above a short typing animation and a bar that follows the real boot, and fades into the Launcher. The kernel still logs to the serial console (UART2), `dmesg` and `gizlet.log`. [Splash](services/splash/splash.c)
 - **System volume keys.** Adjust speaker, headphone or connected Bluetooth A2DP speaker volume while playing any game, using an app, or browsing the Launcher. Tap for a 5% step or hold to repeat.
 - **Automatic time zone.** By default, Gizlet OS selects the time zone from the public IP region shown in Network, keeping the current zone while offline or unknown. You can still choose a fixed time zone in Date & Time settings.
 - **Network, Wi-Fi, Bluetooth and SSH from Settings.** See whether the handheld is online over Wi-Fi, Ethernet or a cellular modem, with its local and public IP. Scan for networks, enter a Wi-Fi password with the on-screen keyboard, pair Bluetooth speakers (via BlueALSA on dual-mode USB adapters or ESP32-S31 ESP-Hosted OTG modules), gamepads and keyboards, and see the SSH login commands for the device's `.local` name and IP address.

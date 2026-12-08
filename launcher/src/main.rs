@@ -34,6 +34,7 @@ mod theme;
 mod ui;
 mod zones;
 
+use gizlet_launcher::splash::{self, Splash};
 use gizlet_launcher::{apps, ota, settings};
 use rayui::ffi::{self, ConfigFlags as F};
 use rayui::paint::{Painter, MIN_LONG_SIDE, SHORT_SIDE};
@@ -45,6 +46,8 @@ use std::ffi::CString;
 const KMS: bool = cfg!(feature = "gizlet-os");
 /// Frames per second while anything moves; controls are polled as often when idle.
 const ACTIVE_FPS: i32 = 60;
+/// After the boot splash, the first frames fade in from black over this long.
+const BOOT_FADE_SECONDS: f64 = 0.22;
 /// The focus pulses this long after the last input, then fades out.
 const PULSE_FOR_SECONDS: f64 = 3.0;
 const PULSE_FADE_SECONDS: f32 = 1.0;
@@ -99,8 +102,11 @@ fn main() {
         println!("Gizlet launcher: no display (/dev/dri/card0 is missing)");
         std::process::exit(1);
     }
+    // At boot the splash still holds the LCD. Connecting before the pid file
+    // appears tells it a Launcher that knows the handoff is starting.
+    let boot_splash = if KMS { Splash::connect(std::path::Path::new(splash::SOCKET)) } else { None };
     let pid_file = KMS.then(|| std::fs::write(apps::LAUNCHER_PID, format!("{}\n", std::process::id())).is_ok());
-    run(release);
+    run(release, boot_splash);
     if pid_file == Some(true) {
         let _ = std::fs::remove_file(apps::LAUNCHER_PID);
     }
@@ -170,7 +176,7 @@ fn seed(app: &app::App) -> Vec<String> {
     seed
 }
 
-fn run(release: Option<String>) {
+fn run(release: Option<String>, boot_splash: Option<Splash>) {
     let mut app = app::App::new(release);
     let mut ui = ui::Ui::default();
     if KMS {
@@ -201,6 +207,14 @@ fn run(release: Option<String>) {
             glfwInitHint(0x0005_1002, 0);
         }
     }
+    // The splash ends into black before the display opens; Home then fades in.
+    let mut boot_fade = boot_splash.is_some();
+    if let Some(boot_splash) = boot_splash {
+        if !boot_splash.finish(splash::FINISH_WAIT) {
+            println!("Gizlet launcher: the boot splash did not finish in time");
+        }
+    }
+    let mut boot_fade_started = None;
     unsafe {
         // On the card raylib's display warnings go to the boot logs; on a
         // computer only errors, as fonts warn about glyph sizes.
@@ -333,7 +347,7 @@ fn run(release: Option<String>) {
         // the focus pulse settles and the screen stands still: it is drawn
         // again only for a device report, a resize or the clock, and the
         // controls are polled in between without touching the GPU.
-        if !input.pressed.is_empty() || !input.held.is_empty() || !input.text.is_empty() || app.animating() || script.running() || settling {
+        if !input.pressed.is_empty() || !input.held.is_empty() || !input.text.is_empty() || app.animating() || script.running() || settling || boot_fade {
             active_at = app.time;
         }
         let quiet = (app.time - active_at - PULSE_FOR_SECONDS) as f32;
@@ -358,6 +372,17 @@ fn run(release: Option<String>) {
             ffi::ClearBackground(painter.theme.colors.background_bottom);
         }
         settling = ui.draw(&mut painter, &app, &pad, draw_dt);
+        if boot_fade {
+            let started = *boot_fade_started.get_or_insert(now);
+            let left = 1.0 - ((now - started) / BOOT_FADE_SECONDS).clamp(0.0, 1.0);
+            let alpha = (left * left * left * 255.0).round() as u8;
+            if alpha > 0 {
+                let black = ffi::Color { r: 0, g: 0, b: 0, a: alpha };
+                unsafe { ffi::DrawRectangle(0, 0, ffi::GetScreenWidth(), ffi::GetScreenHeight(), black) };
+            } else {
+                boot_fade = false;
+            }
+        }
         if let Some(t) = timer.as_mut() {
             t.mark_draw();
         }

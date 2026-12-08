@@ -199,8 +199,14 @@ def main():
                   "multi-user.target.wants/gizlet-switches.service",
                   "multi-user.target.wants/gizlet-services.service",
                   "multi-user.target.wants/gizlet-inbox.service",
+                  "sysinit.target.wants/gizlet-splash.service",
                   "timers.target.wants/gizlet-late-log.timer"):
         assert (systemd / wants).is_symlink(), f"{wants} is enabled"
+    # The boot splash starts beside the early mounts and needs neither the data partition nor runtime 1.
+    splash_unit = (root / "usr/lib/systemd/system/gizlet-splash.service").read_text()
+    for setting in ("DefaultDependencies=no", "Before=gizlet-var.service gizlet-data.service", "Type=notify",
+                    "ExecStart=/usr/lib/gizlet/gizlet-splash", "WantedBy=sysinit.target"):
+        assert setting in splash_unit, f"gizlet-splash.service lacks {setting}"
     # WiFi and ssh start at boot only when turned on in the launcher (gizlet-switch).
     for wants in ("multi-user.target.wants/ssh.service", "multi-user.target.wants/iwd.service"):
         assert not (systemd / wants).is_symlink(), f"{wants} starts at boot"
@@ -275,7 +281,7 @@ def main():
     assert not list((root / "etc/ssh").glob("ssh_host_*")), "the image carries ssh host keys"
     assert (root / "etc/machine-id").read_text() == "", "the image carries a machine ID"
     for script in ("boot-session", "gizlet-boot-device", "gizlet-mount-data", "gizlet-runtime", "gizlet-ssh", "gizlet-setup", "gizlet-switch",
-                   "gizlet-var", "save-boot-log", "gizlet-booter", "launcher-release", "launcher/start",
+                   "gizlet-var", "save-boot-log", "gizlet-booter", "gizlet-splash", "launcher-release", "launcher/start",
                    "launcher/bin/gizlet-launcher", "launcher/bin/cli"):
         assert (root / "usr/lib/gizlet" / script).stat().st_mode & 0o111, f"/usr/lib/gizlet/{script} is executable"
     assert os.readlink(root / "usr/bin/gizlet") == "/usr/lib/gizlet/launcher-release"
@@ -377,13 +383,13 @@ def main():
     for package in ("libc6", "systemd", "openssh-server", "iwd", "bluez", "bluez-alsa-utils", "libasound2-plugin-bluez"):
         assert (root / "usr/share/doc" / package / "copyright").stat().st_size > 0, f"{package} copyright notice"
     assert (root / "usr/lib/gizlet/gizlet-booter").read_bytes() == booter.read_bytes(), "installed Booter differs from the build"
-    for executable in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/launcher/bin/gizlet-launcher",
+    for executable in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/gizlet-splash", "usr/lib/gizlet/launcher/bin/gizlet-launcher",
                        "usr/lib/gizlet/launcher/bin/cli", "usr/bin/bun"):
         assert "AArch64" in output("readelf", "-h", root / executable), f"/{executable} is AArch64"
     cli_libraries = output("readelf", "-dW", root / "usr/lib/gizlet/launcher/bin/cli")
     assert "libraylib" not in cli_libraries, "the CLI runs without the launcher runtime"
-    booter_path = "usr/lib/gizlet/gizlet-booter"
-    assert "INTERP" not in output("readelf", "-lW", root / booter_path), f"/{booter_path} requires a dynamic loader"
+    for static in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/gizlet-splash"):
+        assert "INTERP" not in output("readelf", "-lW", root / static), f"/{static} requires a dynamic loader"
     # The launcher runs against runtime 1, which has every library it needs, raylib among them.
     needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", output("readelf", "-dW", root / "usr/lib/gizlet/launcher/bin/gizlet-launcher"))
     assert "libraylib.so.600" in needed, needed

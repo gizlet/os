@@ -2,16 +2,45 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define INSTALL_DIR "/data/device"
 #define CONFIG_FILE "boot.ini"
 #define RELEASE_MANAGER "/usr/lib/gizlet/launcher-release"
 #define MAX_CONFIG_SIZE 4096
+#define SPLASH_SOCKET "/run/gizlet-splash.sock"
+
+/* A custom entry gets the LCD at once: the boot splash (gizlet-splash)
+ * clears it and exits, and its connection closes once it has, waited for up
+ * to a second. Without a splash there is nothing to do. */
+static void stop_splash(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return;
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    strncpy(addr.sun_path, SPLASH_SOCKET, sizeof(addr.sun_path) - 1);
+    /* MSG_NOSIGNAL: a splash that exits after connect() must not end the
+     * Booter with SIGPIPE, which the session does not ignore. */
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && send(fd, "stop\n", 5, MSG_NOSIGNAL) == 5) {
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        char buffer[64];
+        for (int waited = 0; waited < 1000; waited += 100) {
+            int ready = poll(&p, 1, 100);
+            if (ready < 0 && errno != EINTR)
+                break;
+            if (ready > 0 && read(fd, buffer, sizeof(buffer)) <= 0)
+                break;
+        }
+    }
+    close(fd);
+}
 
 /* Paths are relative to the mounted installation directory. Open each component
  * without following symlinks and execute through the resulting file descriptor. */
@@ -141,6 +170,7 @@ int main(void) {
     char fd_path[64];
     snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", executable);
     char *const argv[] = {entry, NULL};
+    stop_splash();
     printf("Gizlet OS: starting %s/%s\n", INSTALL_DIR, entry);
     fflush(stdout);
     execv(fd_path, argv);
