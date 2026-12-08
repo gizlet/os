@@ -1,0 +1,18 @@
+[Unit]
+Description=Gizlet OS boot splash on the LCD until the Launcher takes over
+# Early and beside the mounts: it needs neither the data partition nor Gizlet
+# runtime 1, and as Type=simple it holds up nothing. It ends itself on finish
+# or stop over /run/gizlet-splash.sock, or after 45 s; see splash.c.
+DefaultDependencies=no
+After=systemd-journald.socket
+Before=gizlet-var.service gizlet-data.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/gizlet/gizlet-splash
+# On SIGTERM it clears the screen and exits.
+TimeoutStopSec=3
+
+[Install]
+WantedBy=sysinit.target

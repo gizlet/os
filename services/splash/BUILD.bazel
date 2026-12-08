@@ -1,0 +1,54 @@
+load("@rules_cc//cc:defs.bzl", "cc_test")
+load("//devops/bazel/debian:defs.bzl", "debian_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "gizlet-splash.service",
+    "spleen-LICENSE",
+])
+
+# The boot splash on /dev/fb0 until the Launcher takes the display; run by
+# gizlet-splash.service. Static, like the Booter: it starts before the data
+# partition and Gizlet runtime 1.
+debian_cc_binary(
+    name = "splash",
+    srcs = [
+        "font.h",
+        "render.h",
+        "splash.c",
+        "timeline.h",
+    ],
+    copts = [
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    linkopts = ["-lm"],
+)
+
+# Pixel formats, both panels' layouts, drawing and damage (render.h), on the
+# computer running Bazel.
+cc_test(
+    name = "render_test",
+    srcs = [
+        "font.h",
+        "render.h",
+        "render_test.c",
+        "timeline.h",
+    ],
+    linkopts = ["-lm"],
+)
+
+# The beats, the stream, the bar and the handoff over time (timeline.h), on the
+# computer running Bazel.
+cc_test(
+    name = "timeline_test",
+    srcs = [
+        "timeline.h",
+        "timeline_test.c",
+    ],
+    linkopts = ["-lm"],
+)

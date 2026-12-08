@@ -128,7 +128,7 @@ sync
 exit
 ```
 
-`gizlet-session.service` runs the configured application on the kernel console, on this board UART2 at 1500000 8N1; the launcher draws on the LCD's `tty1`. No getty runs. An invalid `boot.ini`, a failed exec or an application return prints a diagnostic and opens the local `recovery#` shell. Exiting that shell retries the configuration. Treat this root console and ssh as trusted development access. [Session unit](../../../services/session/gizlet-session.service) · [Boot session](../../../services/session/boot-session)
+`gizlet-session.service` runs the configured application on the kernel console, on this board UART2 at 1500000 8N1; the launcher draws on the LCD's `tty1`. No getty runs. The kernel prints on UART2 only (`boot.scr` leaves out `console=tty0` and sets `vt.global_cursor_default=0`; fbcon still binds the framebuffer, as `fbcon=map:1` leaves the R36MAX2 black). From early boot `gizlet-splash.service` draws the boot splash on `/dev/fb0`, holding `tty1` in graphics mode, until the Launcher asks it to finish over `/run/gizlet-splash.sock` right before it opens the display; a custom `boot.ini` entry and the recovery shell stop it first, and it ends by itself after 45 seconds. An invalid `boot.ini`, a failed exec or an application return prints a diagnostic and opens the local `recovery#` shell. Exiting that shell retries the configuration. Treat this root console and ssh as trusted development access. [Session unit](../../../services/session/gizlet-session.service) · [Boot session](../../../services/session/boot-session)
 
 ## Network
 

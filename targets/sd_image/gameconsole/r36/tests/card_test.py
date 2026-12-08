@@ -185,7 +185,7 @@ override=$1; missing=$2
             continue
         assert result.stdout.splitlines()[-3:] == [
             f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {profile['dtb']}",
-            f"boot {selection} console=tty0 console=ttyS2,1500000n8 root={profile['root']} rootfstype=squashfs rootwait ro",
+            f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={profile['root']} rootfstype=squashfs rootwait ro",
         ], (signals, override, result.stdout)
 
 

@@ -35,6 +35,9 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.service": "usr/lib/systemd/system/gizlet-late-log.service",
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.timer": "usr/lib/systemd/system/gizlet-late-log.timer",
     "//services/session:gizlet-session.service": "usr/lib/systemd/system/gizlet-session.service",
+    "//services/splash:gizlet-splash.service": "usr/lib/systemd/system/gizlet-splash.service",
+    # Spleen, the bitmap font built into gizlet-splash.
+    "//services/splash:spleen-LICENSE": "usr/share/licenses/gizlet-splash/spleen-LICENSE",
     "//rootfs:usr/lib/systemd/system/gizlet-services.service": "usr/lib/systemd/system/gizlet-services.service",
     "//rootfs:usr/lib/systemd/system/gizlet-ssh.service": "usr/lib/systemd/system/gizlet-ssh.service",
     "//rootfs:usr/lib/systemd/system/gizlet-switches.service": "usr/lib/systemd/system/gizlet-switches.service",
@@ -70,6 +73,7 @@ ROOTFS_EXECUTABLES = {
     "//launcher:start.sh": "usr/lib/gizlet/launcher/start",
     "//rootfs:usr/lib/gizlet/launcher-release": "usr/lib/gizlet/launcher-release",
     "//services/session:booter": "usr/lib/gizlet/gizlet-booter",
+    "//services/splash:splash": "usr/lib/gizlet/gizlet-splash",
 }
 
 ROOTFS_ENABLE = [
@@ -86,6 +90,8 @@ ROOTFS_ENABLE = [
     # The services installed with `gizlet install` that start at boot.
     "gizlet-services.service",
     "gizlet-session.service",
+    # The boot splash, from early boot until the Launcher takes the display.
+    "gizlet-splash.service",
     "gizlet-switches.service",
     "gizlet-var.service",
     # The clock from the network once Wi-Fi is up; the RK817 RTC keeps it across reboots.
@@ -136,4 +142,5 @@ ROOTFS_LICENSES = [
     "gizlet-launcher/Inter-OFL.txt",
     "gizlet-launcher/SpaceGrotesk-OFL.txt",
     "gizlet-launcher/UNICODE-LICENSE.txt",
+    "gizlet-splash/spleen-LICENSE",
 ]

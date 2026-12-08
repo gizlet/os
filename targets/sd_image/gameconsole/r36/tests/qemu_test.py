@@ -416,6 +416,11 @@ def check_apps(console):
     console.enter("cat /proc/sys/kernel/printk")
     console.expect(b"\r\n3\t4\t1\t7\r\n")
     console.expect(PROMPT)
+    # Without a framebuffer the boot splash exits at once, and stopping it then does nothing.
+    expect_lines(console, "systemctl show -P Result gizlet-splash; "
+                          "journalctl -b -o cat -u gizlet-splash | grep -x 'gizlet-splash: no framebuffer; nothing to show'; "
+                          "[ -e /run/gizlet-splash.sock ] || echo no-socket; /usr/lib/gizlet/gizlet-splash stop; echo status-$?",
+                 b"success", b"gizlet-splash: no framebuffer; nothing to show", b"no-socket", b"status-0")
     console.enter("bun -e 'process.stdout.write(String(6 * 7) + \"\\n\")'")
     console.expect(b"\r\n42\r\n")
     console.expect(PROMPT)
