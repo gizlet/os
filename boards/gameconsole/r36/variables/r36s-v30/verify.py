@@ -15,6 +15,7 @@ _TREE = {
         [_OTG, "status", "okay"],
         [_OTG, "dr_mode", "host"],
         [_PMIC + "/regulators/LDO_REG9", "regulator-name", "vcc_wifi"],
+        ["/r36-wifi-power", "compatible", "gameconsole,r36s-v30-wifi-power"],
         [_OTG_PHY, "status", "okay"],
         ["/usb@ff340000", "status", "okay"],
         ["/usb@ff350000", "status", "okay"],
@@ -22,6 +23,7 @@ _TREE = {
     "links": [
         [_OTG, "phys", _OTG_PHY],
         [_PMIC, "vcc9-supply", _PMIC + "/regulators/BOOST"],
+        ["/r36-wifi-power", "wifi-supply", _PMIC + "/regulators/LDO_REG9"],
     ],
 }
 

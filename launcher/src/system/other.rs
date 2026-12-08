@@ -9,6 +9,7 @@ pub fn devices() -> Devices {
         backlight: Err(Missing::ManagedBySystem),
         volume: Err(Missing::ManagedBySystem),
         wifi: Err(Missing::ManagedBySystem),
+        bluetooth: Err(Missing::ManagedBySystem),
         ssh: Err(Missing::ManagedBySystem),
         clock: Err(Missing::ManagedBySystem),
         host: None,

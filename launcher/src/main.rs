@@ -125,6 +125,7 @@ fn probe() {
     show("brightness", format!("{:?}", s.brightness));
     show("volume", format!("{:?}", s.volume));
     show("wifi", format!("{:?}", s.wifi));
+    show("bluetooth", format!("{:?}", s.bluetooth));
     show("ssh", format!("{:?}", s.ssh));
     show("clock", format!("{:?}", s.clock));
     show("power", format!("{:?}", s.power));
@@ -147,7 +148,7 @@ fn window_size() -> (i32, i32) {
 }
 
 /// Phosphor icon codepoints used on Home and Settings when Gizlet Sans is active.
-const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e472}\u{e4c2}\u{e4c4}\u{e4ea}\u{e610}\u{ea5e}\u{eae8}\u{edde}";
+const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e0da}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e2d8}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e472}\u{e4c2}\u{e4c4}\u{e4ea}\u{e610}\u{e956}\u{ea08}\u{ea5e}\u{eae8}\u{edde}";
 
 /// Every interface string in the current language, so the first frames need no atlas rebuild.
 fn seed(app: &app::App) -> Vec<String> {
@@ -308,6 +309,9 @@ fn run(release: Option<String>) {
         // While speech holds the audio device, skip interface sounds so the
         // background audio worker does not touch raylib's audio state.
         if !speech.active() {
+            if KMS && app.take_audio_reset() {
+                player = sound::Player::default();
+            }
             for sfx in sounds {
                 player.play(sfx, app.sound_gain(), app.time);
             }

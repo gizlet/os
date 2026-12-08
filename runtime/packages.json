@@ -4,6 +4,7 @@
  "architecture": "arm64",
  "required": false,
  "packages": [
+  "libasound2-plugin-bluez",
   "libasound2t64",
   "libc6",
   "libdrm2",

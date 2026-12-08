@@ -94,7 +94,7 @@ missing=$(find "$runtime/lib" -type f -name '*.so*' | sort | while read -r file;
 done)
 [ -z "$missing" ] || { echo "runtime lacks libraries:" >&2; echo "$missing" >&2; exit 1; }
 
-for required in ld-linux-aarch64.so.1 libc.so.6 libasound.so.2 libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 libpdfium.so; do
+for required in ld-linux-aarch64.so.1 libc.so.6 libasound.so.2 alsa-lib/libasound_module_pcm_bluealsa.so alsa-lib/libasound_module_ctl_bluealsa.so libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 libpdfium.so; do
     [ -e "$runtime/lib/$required" ] || { echo "runtime lacks $required" >&2; exit 1; }
 done
 [ -f "$runtime/share/alsa/alsa.conf" ] || { echo "runtime lacks ALSA's alsa.conf" >&2; exit 1; }

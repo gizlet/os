@@ -21,6 +21,7 @@ mod timezone;
 mod util;
 
 pub use info::{Info, Storage};
+pub use gizlet_launcher::bluetooth::{AdapterInfo, BtDevice, BtState, DeviceKind};
 pub use gizlet_launcher::network::{Kind as LinkKind, Link};
 pub use load::{Load, LoadMeter};
 
@@ -180,6 +181,11 @@ pub enum Request {
     WifiConnect { ssid: String, passphrase: Option<String> },
     WifiDisconnect,
     WifiForget(String),
+    BtScan,
+    BtPair(String),
+    BtConnect(String),
+    BtDisconnect(String),
+    BtForget(String),
     SetBrightness(f32),
     SetVolume(f32),
     Ssh(bool),
@@ -197,6 +203,8 @@ pub enum Event {
     Volume,
     WifiNetworks(Result<Vec<WifiNetwork>, String>),
     WifiConnect { ssid: String, result: Result<(), String> },
+    BtNearby(Result<Vec<BtDevice>, String>),
+    BtAction { address: String, result: Result<(), String> },
     Failed(String),
 }
 
@@ -207,6 +215,7 @@ pub struct Snapshot {
     pub brightness: Result<f32, Missing>,
     pub volume: Result<f32, Missing>,
     pub wifi: Result<WifiState, Missing>,
+    pub bluetooth: Result<BtState, Missing>,
     pub ssh: Result<SshState, Missing>,
     pub clock: Result<ClockState, Missing>,
     pub power: Vec<PowerAction>,
@@ -253,6 +262,15 @@ pub trait Wifi: Send {
     fn forget(&mut self, ssid: &str) -> Result<(), String>;
 }
 
+pub trait Bluetooth: Send {
+    fn state(&mut self) -> Result<BtState, String>;
+    fn scan(&mut self) -> Result<Vec<BtDevice>, String>;
+    fn pair_and_connect(&mut self, address: &str) -> Result<(), String>;
+    fn connect(&mut self, address: &str) -> Result<(), String>;
+    fn disconnect(&mut self, address: &str) -> Result<(), String>;
+    fn forget(&mut self, address: &str) -> Result<(), String>;
+}
+
 pub trait Ssh: Send {
     fn state(&mut self) -> Result<SshState, String>;
     fn set(&mut self, on: bool) -> Result<(), String>;
@@ -290,6 +308,7 @@ pub struct Devices {
     pub backlight: Result<Box<dyn Level>, Missing>,
     pub volume: Result<Box<dyn Level>, Missing>,
     pub wifi: Result<Box<dyn Wifi>, Missing>,
+    pub bluetooth: Result<Box<dyn Bluetooth>, Missing>,
     pub ssh: Result<Box<dyn Ssh>, Missing>,
     pub clock: Result<Box<dyn Clock>, Missing>,
     /// None where the system names itself.
@@ -364,6 +383,12 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         Ok(w) => w.state().map_err(Missing::Error),
         Err(m) => Err(m.clone()),
     };
+    // Read Bluetooth before volume so `/run/gizlet-asound.conf` reflects any
+    // speaker that connected or disconnected before we sample the output level.
+    let bluetooth = match &mut dev.bluetooth {
+        Ok(b) => b.state().map_err(Missing::Error),
+        Err(m) => Err(m.clone()),
+    };
     let network = if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() };
     let clock = match &mut dev.clock {
         Ok(c) => c.state(&network).map_err(Missing::Error),
@@ -375,6 +400,7 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         volume: level(&mut dev.volume),
         network,
         wifi,
+        bluetooth,
         ssh: match &mut dev.ssh {
             Ok(s) => s.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
@@ -473,6 +499,42 @@ fn worker(mut dev: Devices, storage_root: PathBuf, rx: Receiver<Request>, tx: Se
                 Request::WifiForget(ssid) => {
                     refresh = true;
                     dev.wifi.as_mut().ok().and_then(|w| failed(w.forget(&ssid)))
+                }
+                Request::BtScan => Some(Event::BtNearby(match &mut dev.bluetooth {
+                    Ok(b) => b.scan(),
+                    Err(m) => Err(unavailable(m)),
+                })),
+                Request::BtPair(address) => {
+                    refresh = true;
+                    let result = match &mut dev.bluetooth {
+                        Ok(b) => b.pair_and_connect(&address),
+                        Err(m) => Err(unavailable(m)),
+                    };
+                    Some(Event::BtAction { address, result })
+                }
+                Request::BtConnect(address) => {
+                    refresh = true;
+                    let result = match &mut dev.bluetooth {
+                        Ok(b) => b.connect(&address),
+                        Err(m) => Err(unavailable(m)),
+                    };
+                    Some(Event::BtAction { address, result })
+                }
+                Request::BtDisconnect(address) => {
+                    refresh = true;
+                    let result = match &mut dev.bluetooth {
+                        Ok(b) => b.disconnect(&address),
+                        Err(m) => Err(unavailable(m)),
+                    };
+                    Some(Event::BtAction { address, result })
+                }
+                Request::BtForget(address) => {
+                    refresh = true;
+                    let result = match &mut dev.bluetooth {
+                        Ok(b) => b.forget(&address),
+                        Err(m) => Err(unavailable(m)),
+                    };
+                    Some(Event::BtAction { address, result })
                 }
                 Request::Ssh(on) => {
                     refresh = true;

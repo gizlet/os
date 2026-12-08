@@ -1,4 +1,4 @@
 #!/bin/sh
 set -eu
-amixer -q sset 'Playback Mux' HP
+amixer -q -c "${ALSA_CARD:-0}" sset 'Playback Mux' HP
 exec /usr/lib/gizlet/gizlet-audio-jack 'Internal Speakers' off on

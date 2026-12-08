@@ -159,6 +159,7 @@ def main():
     listing = output("unsquashfs", "-l", runtime)
     for path in ("lib/ld-linux-aarch64.so.1", "lib/libEGL.so.1", "lib/libGLESv2.so.2", "lib/libgbm.so.1",
                  "lib/libraylib.so.600", "lib/dri/rockchip_dri.so",
+                 "lib/alsa-lib/libasound_module_pcm_bluealsa.so", "lib/alsa-lib/libasound_module_ctl_bluealsa.so",
                  "share/glvnd/egl_vendor.d/50_mesa.json", "bin/gizlet-run", "bin/gizlet-gl-info",
                  "share/fonts/GizletSans-Regular.ttf", "share/fonts/GizletSans-Bold.ttf",
                  "share/fonts/phosphor-icons.json", "share/fonts/NOTICE.txt",
@@ -202,10 +203,24 @@ def main():
     assert (root / "usr/lib/systemd/logind.conf.d/gizlet.conf").is_file(), "gizlet-power handles the power key"
     rate = (root / "usr/lib/tmpfiles.d/gizlet-cpufreq.conf").read_text()
     assert "w /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us - - - - 10000" in rate, "schedutil rate limit"
-    # bluetoothd starts when a USB controller appears (udev pulls in bluetooth.target).
+    # bluetoothd and bluealsa start when a USB controller appears (udev pulls in bluetooth.target).
     assert (systemd / "bluetooth.target.wants/bluetooth.service").is_symlink(), "bluetooth.service is enabled"
-    for tool in ("usr/libexec/bluetooth/bluetoothd", "usr/bin/bluetoothctl", "usr/bin/btmgmt"):
+    assert (systemd / "bluetooth.target.wants/bluealsa.service").is_symlink(), "bluealsa.service is enabled"
+    assert not (systemd / "bluetooth.target.wants/bluealsa-aplay.service").is_symlink(), "bluealsa-aplay.service is disabled"
+    assert not (systemd / "multi-user.target.wants/bluealsa-aplay.service").is_symlink(), "bluealsa-aplay.service is disabled"
+    bluealsa_dropin = (root / "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf").read_text()
+    assert "ExecStart=/usr/bin/bluealsa -S -p a2dp-source" in bluealsa_dropin, bluealsa_dropin
+    assert "a2dp-sink" not in bluealsa_dropin, bluealsa_dropin
+    assert os.readlink(root / "etc/asound.conf") == "/run/gizlet-asound.conf", "/etc/asound.conf points into /run"
+    for tool in ("usr/libexec/bluetooth/bluetoothd", "usr/bin/bluetoothctl", "usr/bin/btmgmt",
+                 "usr/bin/bluealsa", "usr/bin/bluealsa-cli", "usr/share/dbus-1/system.d/bluealsa.conf"):
         assert (root / tool).exists(), f"/{tool}"
+    esp_conf = (root / "usr/lib/modprobe.d/esp-hosted.conf").read_text()
+    assert "options esp32_usb radio_service=bt" in esp_conf, esp_conf
+    for route_conf in ("usr/lib/systemd/system/iwd.service.d/r36max2-route.conf",
+                       "usr/lib/systemd/system/iwd.service.d/r36v30-route.conf"):
+        route_text = (root / route_conf).read_text()
+        assert "303a" in route_text and "4002" in route_text, route_conf
     for unit in ("getty@.service", "serial-getty@.service", "systemd-firstboot.service",
                  "e2scrub_all.timer", "e2scrub_reap.service",
                  "systemd-journal-catalog-update.service", "systemd-update-done.service"):
@@ -284,6 +299,7 @@ def main():
         ("usb:v0CF3p9271d0000dc00dsc00dp00ic00isc00ip00in00", "ath9k_htc.ko"),
         ("usb:v0BDAp8153d0000dc00dsc00dp00ic00isc00ip00in00", "r8152.ko"),
         ("usb:v303Ap40E0d0000dcE0dsc01dp01icE0isc01ip01in00", "btusb.ko"),
+        ("usb:v303Ap4002d0000dc00dsc00dp00icFFisc00ip00in00", "esp32_usb.ko"),
     )
     for modalias, module_name in expected_modules:
         deps = output("modprobe", "-d", root, "-S", release, "--show-depends", modalias)
@@ -328,7 +344,7 @@ def main():
         assert (root / tool).exists(), f"/{tool}"
     for notice in config["licenses"]:
         assert (root / "usr/share/licenses" / notice).stat().st_size > 0, f"license notice {notice}"
-    for package in ("libc6", "systemd", "openssh-server", "iwd", "bluez"):
+    for package in ("libc6", "systemd", "openssh-server", "iwd", "bluez", "bluez-alsa-utils", "libasound2-plugin-bluez"):
         assert (root / "usr/share/doc" / package / "copyright").stat().st_size > 0, f"{package} copyright notice"
     assert (root / "usr/lib/gizlet/gizlet-booter").read_bytes() == booter.read_bytes(), "installed Booter differs from the build"
     for executable in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/launcher/bin/gizlet-launcher",

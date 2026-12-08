@@ -130,8 +130,14 @@ rockchip_linux_kernel(
         "@rocknix_joypad//:rocknix-joypad.h": "drivers/input/joystick/rocknix-joypad.h",
     },
     config = "kernel/kernel.config",
-    module_archive = "@aic8800dc//:aic8800dc.tar.gz",
-    module_packager = "//third_party/aic8800dc:package.sh",
+    module_archives = [
+        "@aic8800dc//:aic8800dc.tar.gz",
+        "@esp_hosted//:esp-hosted-linux.tar.gz",
+    ],
+    module_packagers = [
+        "//third_party/aic8800dc:package.sh",
+        "//third_party/esp_hosted:package.sh",
+    ],
     modules_tar = "parts/kernel-modules.tar",
     dtb = VARIANTS[0].dtb,
     dtb_target = "rockchip/" + VARIANTS[0].dtb,

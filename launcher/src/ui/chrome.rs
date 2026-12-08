@@ -70,6 +70,15 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
         }
     }
 
+    if let Some(Ok(bt)) = snap.map(|s| &s.bluetooth) {
+        if bt.summary_name().is_some() {
+            x -= 26.0;
+            let color = if bt.audio_speaker().is_some() { pal.primary } else { pal.on_surface };
+            bluetooth(p, x + 13.0, cy, 26.0, color);
+            x -= 20.0;
+        }
+    }
+
     // Remote Connection's web page: anyone on the network can use it while this shows.
     if app.remote.running() {
         x -= 28.0;
@@ -174,5 +183,14 @@ fn globe(p: &mut Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::Color) {
         p.phosphor('\u{e288}', cx, cy, s, Weight::Bold, c);
     } else {
         icons::globe(p, cx, cy, s, c);
+    }
+}
+
+/// Bluetooth mark: Phosphor's, else our vector rune.
+fn bluetooth(p: &mut Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::Color) {
+    if p.fonts.has_phosphor() {
+        p.phosphor('\u{e0da}', cx, cy, s, Weight::Bold, c);
+    } else {
+        super::settings::bluetooth_glyph(p, cx, cy, s, c);
     }
 }

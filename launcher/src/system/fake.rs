@@ -21,6 +21,7 @@ pub fn devices() -> Devices {
         backlight: Ok(Box::new(FakeLevel(0.7))),
         volume: Ok(Box::new(FakeLevel(0.45))),
         wifi: Ok(Box::new(FakeWifi { on: true, connected: Some("Gizlet Lab".into()), known: vec!["Gizlet Lab".into()] })),
+        bluetooth: Ok(Box::new(FakeBluetooth::new())),
         ssh: Ok(Box::new(FakeSsh { on: false, password: None })),
         clock: Ok(Box::new(FakeClock { zone: "Asia/Shanghai".into(), automatic: true })),
         host: Some(Box::new(FakeHost { name: None })),
@@ -130,6 +131,157 @@ impl Wifi for FakeWifi {
         if self.connected.as_deref() == Some(ssid) {
             self.connected = None;
         }
+        Ok(())
+    }
+}
+
+struct FakeBluetooth {
+    adapter: AdapterInfo,
+    devices: Vec<BtDevice>,
+    nearby: Vec<BtDevice>,
+}
+
+impl FakeBluetooth {
+    fn new() -> FakeBluetooth {
+        FakeBluetooth {
+            adapter: AdapterInfo {
+                name: "RTL8761B".into(),
+                br_edr: true,
+                onboard_max2: false,
+                usb_id: Some(("0bda".into(), "8771".into())),
+            },
+            devices: vec![
+                BtDevice {
+                    address: "11:22:33:44:55:66".into(),
+                    name: "Soundcore 2".into(),
+                    kind: DeviceKind::Speaker,
+                    paired: true,
+                    connected: true,
+                    trusted: true,
+                    audio_output: true,
+                },
+                BtDevice {
+                    address: "AA:BB:CC:DD:EE:FF".into(),
+                    name: "8BitDo Lite 2".into(),
+                    kind: DeviceKind::Gamepad,
+                    paired: true,
+                    connected: false,
+                    trusted: true,
+                    audio_output: false,
+                },
+            ],
+            nearby: vec![
+                BtDevice {
+                    address: "22:33:44:55:66:77".into(),
+                    name: "JBL Go 3".into(),
+                    kind: DeviceKind::Speaker,
+                    paired: false,
+                    connected: false,
+                    trusted: false,
+                    audio_output: false,
+                },
+                BtDevice {
+                    address: "33:44:55:66:77:88".into(),
+                    name: "Keyboard K380".into(),
+                    kind: DeviceKind::Keyboard,
+                    paired: false,
+                    connected: false,
+                    trusted: false,
+                    audio_output: false,
+                },
+                BtDevice {
+                    address: "44:55:66:77:88:99".into(),
+                    name: "Xbox Wireless Controller".into(),
+                    kind: DeviceKind::Gamepad,
+                    paired: false,
+                    connected: false,
+                    trusted: false,
+                    audio_output: false,
+                },
+                BtDevice {
+                    address: "4C:87:5D:1A:02:9E".into(),
+                    name: "4C:87:5D:1A:02:9E".into(),
+                    kind: DeviceKind::Unknown,
+                    paired: false,
+                    connected: false,
+                    trusted: false,
+                    audio_output: false,
+                },
+            ],
+        }
+    }
+}
+
+impl Bluetooth for FakeBluetooth {
+    fn state(&mut self) -> Result<BtState, String> {
+        let active_pcm = self
+            .devices
+            .iter()
+            .find(|d| d.connected && d.audio_output)
+            .map(|d| format!("/org/bluealsa/hci0/dev_{}/a2dpsrc/sink", d.address.replace(':', "_")));
+        Ok(BtState {
+            adapter: Some(self.adapter.clone()),
+            audio_ready: true,
+            active_pcm,
+            devices: self.devices.clone(),
+        })
+    }
+
+    fn scan(&mut self) -> Result<Vec<BtDevice>, String> {
+        sleep(Duration::from_millis(800));
+        Ok(self
+            .nearby
+            .iter()
+            .filter(|n| !self.devices.iter().any(|d| d.address == n.address))
+            .cloned()
+            .collect())
+    }
+
+    fn pair_and_connect(&mut self, address: &str) -> Result<(), String> {
+        sleep(Duration::from_millis(600));
+        if let Some(pos) = self.nearby.iter().position(|d| d.address == address) {
+            let mut dev = self.nearby.remove(pos);
+            dev.paired = true;
+            dev.trusted = true;
+            dev.connected = true;
+            if dev.kind == DeviceKind::Speaker {
+                for existing in &mut self.devices {
+                    existing.audio_output = false;
+                }
+                dev.audio_output = true;
+            }
+            self.devices.insert(0, dev);
+            return Ok(());
+        }
+        self.connect(address)
+    }
+
+    fn connect(&mut self, address: &str) -> Result<(), String> {
+        sleep(Duration::from_millis(400));
+        let is_speaker = self.devices.iter().find(|d| d.address == address).is_some_and(|d| d.kind == DeviceKind::Speaker);
+        if is_speaker {
+            for d in &mut self.devices {
+                d.audio_output = false;
+            }
+        }
+        if let Some(dev) = self.devices.iter_mut().find(|d| d.address == address) {
+            dev.connected = true;
+            dev.audio_output = is_speaker;
+            return Ok(());
+        }
+        Err(format!("unknown device {address}"))
+    }
+
+    fn disconnect(&mut self, address: &str) -> Result<(), String> {
+        if let Some(dev) = self.devices.iter_mut().find(|d| d.address == address) {
+            dev.connected = false;
+            dev.audio_output = false;
+        }
+        Ok(())
+    }
+
+    fn forget(&mut self, address: &str) -> Result<(), String> {
+        self.devices.retain(|d| d.address != address);
         Ok(())
     }
 }

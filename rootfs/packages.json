@@ -5,6 +5,7 @@
  "packages": [
   "alsa-utils",
   "bluez",
+  "bluez-alsa-utils",
   "ca-certificates",
   "curl",
   "dbus",

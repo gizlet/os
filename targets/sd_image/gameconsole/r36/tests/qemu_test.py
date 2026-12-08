@@ -2239,7 +2239,9 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         # No Sleep either: gizlet-power, which suspends, needs a backlight.
         console.enter("/usr/lib/gizlet/launcher-release start --probe")
         for line in (b"battery: Err(NoHardware)", b"brightness: Err(NoHardware)", b"volume: Err(NoHardware)",
-                     b"wifi: Ok(WifiState { on: false, adapter: false", b"ssh: Ok(SshState { on: false, running: false",
+                     b"wifi: Ok(WifiState { on: false, adapter: false",
+                     b"bluetooth: Ok(BtState { adapter: None, audio_ready: true, active_pcm: None, devices: [] })",
+                     b"ssh: Ok(SshState { on: false, running: false",
                      b'clock: Ok(ClockState { zone: "Etc/UTC", automatic: Some(Unavailable), synced: ',
                      b"power: [Reboot, PowerOff]"):
             console.expect(line)
@@ -2249,14 +2251,35 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.enter("date +%Z; /usr/lib/gizlet/gizlet-switch timezone; systemctl is-active systemd-timesyncd systemd-resolved e2scrub_reap")
         console.expect(b"\r\nUTC\r\nEtc/UTC\r\nactive\r\ninactive\r\ninactive\r\n")
         console.expect(PROMPT)
-        # The Bluetooth core is built in; with no controller plugged in, bluetoothd
-        # has not started. Started by hand it runs on the read-only base, keeps its
-        # state on the data partition and answers bluetoothctl.
-        console.enter("systemctl is-active bluetooth; systemctl start bluetooth; systemctl is-active bluetooth; "
-                      "findmnt -n -o SOURCE /var/lib/bluetooth; timeout 10 bluetoothctl show")
-        console.expect(b"\r\ninactive\r\nactive\r\n")
+        # The Bluetooth core is built in; with no controller plugged in, neither
+        # bluetoothd nor bluealsa has started. Started by hand they run on the
+        # read-only base, keep their state on the data partition and answer
+        # bluetoothctl and D-Bus. Runtime 1's libasound loads the BlueALSA plugin
+        # from the Runtime's own lib/alsa-lib/, never the base rootfs.
+        console.enter("systemctl is-active bluetooth bluealsa; systemctl start bluetooth bluealsa; "
+                      "systemctl is-active bluetooth bluealsa; "
+                      "findmnt -n -o SOURCE /var/lib/bluetooth; findmnt -n -o SOURCE /var/lib/bluealsa; "
+                      "busctl --system status org.bluealsa >/dev/null && echo bluealsa-dbus-ok; "
+                      "timeout 10 bluetoothctl show")
+        console.expect(b"\r\ninactive\r\ninactive\r\nactive\r\nactive\r\n")
         console.expect(b"[/device/settings/bluetooth]\r\n")
+        console.expect(b"[/device/settings/bluealsa]\r\n")
+        console.expect(b"bluealsa-dbus-ok\r\n")
         console.expect(b"No default controller available")
+        console.expect(PROMPT)
+        # Runtime 1 opens the bluealsa ALSA plugin from its own lib/alsa-lib/, not the base rootfs.
+        console.enter("LD_DEBUG=files /data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
+                      "-D bluealsa:DEV=00:00:00:00:00:00,PROFILE=a2dp -d 1 /dev/zero 2>&1 "
+                      "| grep libasound_module_pcm_bluealsa.so > /tmp/bluealsa-dl.log || true; "
+                      "grep -q '/data/device/runtime/1/lib/alsa-lib/libasound_module_pcm_bluealsa.so' /tmp/bluealsa-dl.log && echo rt-bluealsa-ok; "
+                      "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/bluealsa-dl.log && echo no-rootfs-plugin; "
+                      "rm -f /tmp/bluealsa-dl.log")
+        console.expect(b"\r\nrt-bluealsa-ok\r\nno-rootfs-plugin\r\n")
+        console.expect(PROMPT)
+        # Out-of-tree ESP-Hosted USB module (ESP32-S31 Wi-Fi + dual-mode Bluetooth) loads cleanly
+        # against this kernel and applies modprobe.d's radio_service=bt option.
+        console.enter("modprobe esp32_usb && cat /sys/module/esp32_usb/parameters/radio_service && echo esp32-usb-ok")
+        console.expect(b"\r\nbt\r\nesp32-usb-ok\r\n")
         console.expect(PROMPT)
         console.enter("[ $(df -k --output=size /data | tail -n 1) -gt 15000000 ] && echo data-full; grep -c grown /run/gizlet-boot.log")
         console.expect(b"\r\ndata-full\r\n0\r\n")
