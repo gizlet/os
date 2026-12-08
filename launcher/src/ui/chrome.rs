@@ -70,6 +70,13 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
         }
     }
 
+    // Remote Connection's web page: anyone on the network can use it while this shows.
+    if app.remote.running() {
+        x -= 28.0;
+        globe(p, x + 14.0, cy, 26.0, pal.primary);
+        x -= 22.0;
+    }
+
     if let Some(Ok(s)) = snap.map(|s| &s.ssh) {
         if s.running {
             x -= 28.0;
@@ -158,5 +165,14 @@ pub fn hints(p: &mut Painter, app: &App, items: &[(&str, &str)]) {
             icons::pill_glyph(p, g, x - gw / 2.0, cy, r * 2.0, pal.on_surface, hole);
         }
         x -= gw + gap;
+    }
+}
+
+/// A globe: Phosphor's, else rayui's.
+fn globe(p: &mut Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::Color) {
+    if p.fonts.has_phosphor() {
+        p.phosphor('\u{e288}', cx, cy, s, Weight::Bold, c);
+    } else {
+        icons::globe(p, cx, cy, s, c);
     }
 }

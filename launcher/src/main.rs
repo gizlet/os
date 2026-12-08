@@ -13,6 +13,8 @@
 //!   `gizlet_launcher::profiles`); `/data` on Gizlet OS.
 //! - `GIZLET_SCRIPT`: scripted input, see `script.rs`.
 //! - `GIZLET_FRAME_LOG`: path to write per-frame microsecond timings (CSV) on exit.
+//! - `GIZLET_HIDDEN=1`: on a computer, a hidden window that never takes the
+//!   focus, for scripted screenshots.
 
 mod ai_ui;
 mod app;
@@ -23,6 +25,7 @@ mod input;
 mod keyboard;
 mod printers;
 mod qr;
+mod remote_ui;
 mod script;
 mod storefront;
 mod system;
@@ -59,6 +62,8 @@ fn main() {
         Some("run") if !KMS => std::process::exit(gizlet_launcher::cli::main(&args)),
         // Systemd runs `service exec ID` with this program.
         Some("service") => std::process::exit(gizlet_launcher::cli::main(&args)),
+        // On a computer, Remote Connection runs this program as its service.
+        Some("remote") if !KMS => std::process::exit(gizlet_launcher::cli::main(&args)),
         Some("--version") => {
             println!("gizlet-launcher {}", ota::launcher_release_tag().as_deref().unwrap_or("development"));
             return;
@@ -173,6 +178,19 @@ fn run(release: Option<String>) {
     if !KMS {
         flags |= F::FLAG_MSAA_4X_HINT as u32 | F::FLAG_WINDOW_RESIZABLE as u32 | F::FLAG_WINDOW_HIGHDPI as u32;
     }
+    // Scripted screenshots on a computer someone is using: no window on
+    // screen, and on macOS never the active app.
+    if !KMS && std::env::var_os("GIZLET_HIDDEN").is_some_and(|v| v == "1") {
+        flags |= F::FLAG_WINDOW_HIDDEN as u32;
+        #[cfg(target_os = "macos")]
+        unsafe {
+            extern "C" {
+                fn glfwInitHint(hint: std::ffi::c_int, value: std::ffi::c_int);
+            }
+            // GLFW_COCOA_MENUBAR off: GLFW leaves the activation policy alone.
+            glfwInitHint(0x0005_1002, 0);
+        }
+    }
     unsafe {
         // On the card raylib's display warnings go to the boot logs; on a
         // computer only errors, as fonts warn about glyph sizes.
@@ -212,11 +230,14 @@ fn run(release: Option<String>) {
     let mut player = sound::Player::default();
     let mut speech = Speech::default();
     // After an update selects this Launcher, boot may have run an older CLI
-    // that did not start the AI gateway.
+    // that did not start the AI gateway or Remote Connection.
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     std::thread::spawn(|| {
         if let Err(error) = gizlet_launcher::ai::ensure_running(&apps::prefix()) {
             eprintln!("Gizlet launcher: cannot start the AI gateway: {error}");
+        }
+        if let Err(error) = gizlet_launcher::remote::ensure_running(&apps::prefix()) {
+            eprintln!("Gizlet launcher: cannot start Remote Connection: {error}");
         }
     });
     let mut script = script::Script::from_env();

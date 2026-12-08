@@ -322,6 +322,8 @@ pub struct Ui {
     shots_x: f32,
     /// The QR code of the link the open Store page shows.
     qr: Option<crate::qr::Qr>,
+    /// The QR code of Remote Connection's web page.
+    remote_qr: Option<crate::qr::Qr>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

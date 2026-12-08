@@ -65,7 +65,7 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
             HomeButton::Games => ('\u{e26e}', pal.primary),
             HomeButton::Apps => ('\u{e464}', pal.primary),
             HomeButton::Services => ('\u{e610}', pal.on_surface_variant),
-            HomeButton::Store => ('\u{e416}', pal.warning),
+            HomeButton::Store => ('\u{e470}', pal.warning),
             HomeButton::ButtonTest => ('\u{ea5e}', pal.success),
             HomeButton::Settings => ('\u{e272}', pal.on_surface_variant),
             HomeButton::Power => ('\u{e3da}', pal.on_surface_variant),

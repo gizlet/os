@@ -1,0 +1,96 @@
+//! The System tab: versions and storage, updating the runtime and the
+//! Launcher from a file, and restarting.
+
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::Command;
+
+/// The command that runs `gizlet update` and `gizlet system`, which only the
+/// base system's dispatcher knows.
+const GIZLET: &str = "/usr/bin/gizlet";
+/// What `systemctl restart` restarts for a new Launcher.
+const SESSION: &str = "gizlet-session.service";
+
+/// Versions, the update channel, the host name, and the storage of the data
+/// partition and the TF2 card.
+pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
+    let (launcher, runtime) = crate::ota::running_tags();
+    let launcher = launcher.or_else(crate::ota::launcher_release_tag).unwrap_or_else(|| "development".into());
+    let runtime = match runtime {
+        Some(tag) => tag,
+        None if cfg!(feature = "gizlet-os") => "local".into(),
+        None => "-".into(),
+    };
+    let os = std::fs::read_to_string("/etc/os-release").ok()
+        .and_then(|text| text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|v| v.trim_matches('"').to_string()));
+    let mut storage = Vec::new();
+    let data = if cfg!(feature = "gizlet-os") { Path::new(crate::profiles::DATA_ROOT).to_path_buf() } else { prefix.to_path_buf() };
+    if let Some(space) = space(&data) {
+        storage.push(json!({ "id": "data", "path": data, "fs": space.kind.label(), "free": space.free, "total": space.total }));
+    }
+    if let Some(card) = tf2.filter(|card| super::fs::mounted(card)) {
+        if let Some(space) = space(card) {
+            storage.push(json!({ "id": "tf2", "path": card, "fs": space.kind.label(), "free": space.free, "total": space.total }));
+        }
+    }
+    json!({
+        "base": crate::ota::base_tag(),
+        "launcher": launcher,
+        "runtime": runtime,
+        "channel": crate::ota::channel_in(prefix).to_string(),
+        "os": os,
+        "model": crate::machine::model(),
+        "kernel": crate::machine::kernel(),
+        "gizlet_os": cfg!(feature = "gizlet-os"),
+        "storage": storage,
+    })
+}
+
+fn space(path: &Path) -> Option<super::fs::Space> {
+    use std::os::fd::AsRawFd;
+    let dir = std::fs::File::open(path).ok()?;
+    super::fs::space_of(dir.as_raw_fd()).ok()
+}
+
+/// Runs `command`, and returns what it printed, or why it failed with what it printed.
+fn output(command: &mut Command) -> Result<String, String> {
+    let out = command.output().map_err(|e| format!("cannot run {:?}: {e}", command.get_program()))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let text = text.trim().to_string();
+    if out.status.success() {
+        Ok(text)
+    } else if text.is_empty() {
+        Err(format!("{:?} failed ({})", command.get_program(), out.status))
+    } else {
+        Err(text)
+    }
+}
+
+fn gizlet_os() -> Result<(), String> {
+    if cfg!(feature = "gizlet-os") { Ok(()) } else { Err("this works on Gizlet OS".into()) }
+}
+
+/// `gizlet system reload-runtime FILE.sqfs`: apps started after use it.
+pub fn reload_runtime(file: &Path) -> Result<String, String> {
+    gizlet_os()?;
+    output(Command::new(GIZLET).args(["system", "reload-runtime"]).arg(file))
+}
+
+/// `gizlet update FILE.gizlet`: the boot selects a Launcher release, so the
+/// signed one runs once the handheld restarts.
+pub fn update_launcher(file: &Path) -> Result<String, String> {
+    gizlet_os()?;
+    output(Command::new(GIZLET).arg("update").arg(file))
+}
+
+/// Restarts the session: the Launcher release this boot selected starts again.
+pub fn restart_launcher() -> Result<String, String> {
+    gizlet_os()?;
+    output(Command::new("systemctl").args(["restart", "--no-block", SESSION]))
+}
+
+pub fn reboot() -> Result<String, String> {
+    gizlet_os()?;
+    output(Command::new("systemctl").arg("reboot"))
+}

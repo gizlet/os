@@ -7,6 +7,7 @@ use crate::i18n::{human_size, T};
 use crate::input::{Action, Input, TextInput};
 use crate::keyboard::{self, Keyboard};
 use crate::printers::{self, PrintersUi};
+use crate::remote_ui::RemoteUi;
 use crate::settings::{Language, Power, Settings, Theme};
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{valid_hostname, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork, AUTO_TIME_ZONE};
@@ -195,6 +196,10 @@ pub enum ItemId {
     WifiDisconnect,
     Ssh,
     SshPassword,
+    /// Remote Connection's web page, on or off.
+    RemoteWeb,
+    /// Shows the web page's address as a QR code over the whole screen.
+    RemoteQr,
     Brightness,
     Theme,
     SleepAfter,
@@ -830,6 +835,8 @@ pub struct App {
     pub printers: PrintersUi,
     pub store: Storefront,
     pub ai: AiUi,
+    /// Remote Connection's web page.
+    pub remote: RemoteUi,
     pub profiles: ProfilesUi,
     pub inbox: InboxUi,
     pub wifi: WifiUi,
@@ -983,6 +990,7 @@ impl App {
             services: ServicesUi::new(prefix.clone()),
             printers: PrintersUi::new(prefix.clone()),
             ai: AiUi::new(prefix.clone()),
+            remote: RemoteUi::new(prefix.clone()),
             profiles: ProfilesUi::read(&prefix),
             inbox: InboxUi::default(),
             store,
@@ -1122,6 +1130,7 @@ impl App {
             || (self.page() == Page::Settings && match self.focused_category() {
                 Category::Network => self.source_work.is_some(),
                 Category::Account => self.ai.busy() || self.store.signing_in.is_some(),
+                Category::Ssh => self.remote.busy(),
                 Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site()),
                 _ => false,
             })
@@ -1129,6 +1138,7 @@ impl App {
             || self.wifi.connecting.is_some()
             || self.wifi.switching.is_some()
             || self.ssh_switching.is_some()
+            || self.remote.switching.is_some()
             || self.zone_switching.is_some()
             || self.profiles.switching.is_some()
     }
@@ -1362,6 +1372,7 @@ impl App {
         self.update_inbox();
         self.update_details();
         self.update_ai();
+        self.update_remote();
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
             self.power_after_update = None;
             if self.updates.as_ref().and_then(|updates| updates.job.as_ref()).is_some_and(|job| job.state == jobs::State::Cancelled) {
@@ -3034,6 +3045,14 @@ impl App {
     }
 
     fn settings_input(&mut self, input: &Input) {
+        // The web page's QR code covers the page until B or A.
+        if self.remote.qr {
+            if input.pressed(Action::B) || input.pressed(Action::A) || input.pressed(Action::Home) {
+                self.remote.qr = false;
+                self.revision += 1;
+            }
+            return;
+        }
         for &a in &input.pressed {
             let items = self.settings_items(self.focused_category());
             if !self.focus.in_content {
@@ -3244,6 +3263,16 @@ impl App {
             ItemId::Ssh => {
                 self.ssh_switching = Some(!current);
                 self.system.send(Request::Ssh(!current));
+            }
+            ItemId::RemoteWeb => {
+                self.remote.set(!current);
+                self.revision += 1;
+            }
+            ItemId::RemoteQr => {
+                if !self.remote_addresses().is_empty() {
+                    self.remote.qr = true;
+                    self.revision += 1;
+                }
             }
             ItemId::ServiceSettings(id) => self.open_service_settings(id),
             ItemId::PackageOpen(id) => self.launch(id),
@@ -3859,6 +3888,72 @@ impl App {
         items
     }
 
+    /// The web page's addresses: `http://ADDRESS[:PORT]`, then `http://NAME.local[:PORT]`
+    /// where the system announces its name.
+    pub fn remote_addresses(&self) -> Vec<String> {
+        let Some(snap) = self.snapshot.as_ref() else { return Vec::new() };
+        let ip = snap.ip();
+        let name = snap.can_rename.then_some(snap.hostname.as_str());
+        self.remote.addresses(ip.as_deref(), name)
+    }
+
+    /// Settings → Remote Connection's web page: the switch, then its state and addresses.
+    fn remote_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
+        let t = |k: T| self.t(k).to_string();
+        items.push(Item::section(t(T::RemoteSection)));
+        items.push(Item::new(ItemId::RemoteWeb, t(T::RemoteWeb), ItemValue::Toggle(self.remote.on())));
+        if !self.remote.on() {
+            items.push(Item::notice(t(T::RemoteAbout), ""));
+            return;
+        }
+        if self.remote.switching.is_some() || !self.remote.running() {
+            items.push(Item::new(ItemId::None, t(T::RemoteStarting), ItemValue::Busy));
+            return;
+        }
+        let addresses = self.remote_addresses();
+        if addresses.is_empty() {
+            items.push(Item::info(t(T::BatteryState), t(T::RemoteNoNetwork)));
+        } else {
+            items.push(Item::info(t(T::BatteryState), t(T::SshRunning)));
+            for (i, address) in addresses.iter().enumerate() {
+                items.push(Item::info(if i == 0 { t(T::RemoteAddress) } else { String::new() }, address.clone()));
+            }
+            items.push(Item::new(ItemId::RemoteQr, t(T::RemoteQr), ItemValue::Info(t(T::RemoteQrHint))));
+        }
+        let _ = snap;
+        items.push(Item::notice(t(T::RemoteWarning), ""));
+    }
+
+    /// Keeps the web page's state current, and tells what it installed or removed.
+    fn update_remote(&mut self) {
+        let polled = self.remote.poll(self.time);
+        if polled.changed {
+            self.revision += 1;
+        }
+        if let Some(error) = polled.failure {
+            self.toast(T::Failed.fmt(self.lang(), &[&error]));
+        }
+        if self.remote.qr && (self.page() != Page::Settings || self.remote_addresses().is_empty()) {
+            self.remote.qr = false;
+        }
+        if let Some(notice) = polled.notice {
+            use gizlet_launcher::remote::NoticeEvent;
+            let lang = self.lang();
+            let text = match notice.event {
+                NoticeEvent::Installed => T::StoreInstalled.fmt(lang, &[&notice.name]),
+                NoticeEvent::Updated => T::RemoteUpdated.fmt(lang, &[&notice.name]),
+                NoticeEvent::Uninstalled => T::RemoteUninstalled.fmt(lang, &[&notice.name]),
+                NoticeEvent::Runtime => self.t(T::RemoteRuntime).to_string(),
+                NoticeEvent::Launcher => T::RemoteLauncher.fmt(lang, &[&notice.name]),
+            };
+            self.toast(text);
+            if matches!(notice.event, NoticeEvent::Installed | NoticeEvent::Updated | NoticeEvent::Uninstalled) {
+                self.services.list = None;
+                self.revision += 1;
+            }
+        }
+    }
+
     pub fn settings_items(&self, cat: Category) -> Vec<Item> {
         if cat == Category::Account {
             return self.account_settings();
@@ -3893,6 +3988,8 @@ impl App {
                 }
             }
             Category::Ssh => {
+                self.remote_items(snap, &mut items);
+                items.push(Item::section(t(T::SshSection)));
                 match &snap.ssh {
                     Err(m) => items.push(self.missing(m, T::Ssh, None)),
                     Ok(s) => {
@@ -4983,6 +5080,59 @@ mod tests {
         app.updates.as_mut().unwrap().installed = Some(installed());
         assert_eq!(version_rows(&app), vec![Item::info(app.t(T::OtaLauncher), "v1.2.3")]);
         assert!(app.settings_items(Category::System).contains(&Item::info(app.t(T::OtaRuntime), "v1.2.2")));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn remote_connection_puts_the_web_page_above_ssh() {
+        let prefix = test_prefix("remote");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        // The system's own reports would replace the address this test gives.
+        let online = |app: &mut App| {
+            let mut snapshot = crate::system::probe(std::env::temp_dir());
+            snapshot.network = vec![crate::system::Link { name: "wlan0".into(), kind: LinkKind::Wifi, addresses: vec!["192.168.1.23".parse().unwrap()], connection: 1 }];
+            snapshot.hostname = "Gizlet-A1B2".into();
+            snapshot.can_rename = true;
+            app.snapshot = Some(snapshot);
+        };
+        online(&mut app);
+        assert_eq!(app.t(Category::Ssh.title()), "Remote Connection");
+        let items = app.settings_items(Category::Ssh);
+        let web = Item::new(ItemId::RemoteWeb, app.t(T::RemoteWeb), ItemValue::Toggle(false));
+        assert_eq!(items[..3], [Item::section(app.t(T::RemoteSection)), web.clone(), Item::notice(app.t(T::RemoteAbout), "")]);
+        assert_eq!(items[3], Item::section(app.t(T::SshSection)), "SSH follows, as it was");
+
+        // Turned on, it is saved for the whole device and shows its addresses once it runs.
+        app.activate(&web);
+        assert!(app.settings_items(Category::Ssh).contains(&Item::new(ItemId::None, app.t(T::RemoteStarting), ItemValue::Busy)));
+        app.update(&Input::default(), 0.01);
+        assert!(gizlet_launcher::remote::RemoteSettings::load(&prefix).enabled);
+        let run = gizlet_launcher::remote::run_dir(&prefix);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("remote.json"), format!(r#"{{"port":80,"pid":{}}}"#, std::process::id())).unwrap();
+        app.time += 2.0;
+        app.update(&Input::default(), 0.01);
+        online(&mut app);
+        assert!(app.remote.running());
+        let items = app.settings_items(Category::Ssh);
+        assert!(items.contains(&Item::info(app.t(T::RemoteAddress), "http://192.168.1.23")));
+        assert!(items.contains(&Item::info("", "http://gizlet-a1b2.local")));
+        assert!(items.contains(&Item::notice(app.t(T::RemoteWarning), "")));
+        let qr = items.iter().find(|item| item.id == ItemId::RemoteQr).unwrap().clone();
+
+        // A shows the address as a QR code over the page; B takes it away.
+        app.push(Page::Settings);
+        app.activate(&qr);
+        assert!(app.remote.qr);
+        app.handle_input(&press(Action::B), 0.01);
+        assert!(!app.remote.qr);
+        assert_eq!(app.page(), Page::Settings, "B closed only the QR code");
+
+        // What the page installs, the Launcher says.
+        std::fs::write(run.join("remote-notice.json"), r#"{"seq":5,"event":"updated","name":"Overeaten"}"#).unwrap();
+        app.time += 2.0;
+        app.update(&Input::default(), 0.01);
+        assert!(app.toasts.iter().any(|toast| toast.text == "Updated Overeaten"));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

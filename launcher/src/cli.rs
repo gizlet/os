@@ -84,6 +84,13 @@ PROFILE is a profile's ID or name.
   inbox status           show the changes waiting there and how the latest
                          ones went
 
+  remote                 show Remote Connection: the switch, the service
+                         and its addresses
+  remote on|off          turn the web page for debugging this device from
+                         a browser on the local network on or off; anyone
+                         there can use it while it is on, with no sign-in
+  remote serve           run the web page here (gizlet-remote.service does)
+
 Apps install in <prefix>/device/packages/apps/<ID> and services in
 <prefix>/device/packages/services/<ID>, for every profile. Each profile keeps
 an app's files in <profile>/apps/<ID> and a service's state in
@@ -156,6 +163,7 @@ pub fn main(args: &[String]) -> i32 {
         }
         ("service" | "services", rest) => service(&library, rest),
         ("ai", rest) => ai(&library, rest),
+        ("remote", rest) => remote(&library, rest),
         ("store", rest) => store_command(&library, rest),
         ("profile" | "profiles", rest) => profile(&library, rest),
         ("inbox", rest) => inbox(&library, rest),
@@ -198,6 +206,50 @@ fn ai(library: &Library, args: &[String]) -> Result<(), String> {
         // The ExecStart of gizlet-ai.service.
         ["serve"] => gateway::serve(gateway::Config::new(prefix.to_path_buf())),
         _ => Err(format!("usage: gizlet ai status|enable|disable|serve\n{USAGE}")),
+    }
+}
+
+/// `gizlet remote ...`: Remote Connection, the web page for debugging this device.
+fn remote(library: &Library, args: &[String]) -> Result<(), String> {
+    use crate::remote::{self, RemoteSettings, Status};
+    let prefix = library.prefix();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        [] | ["status"] => {
+            let on = RemoteSettings::load(prefix).enabled;
+            println!("web remote: {}", if on { "on" } else { "off" });
+            match Status::read(prefix) {
+                Some(status) => {
+                    println!("service: running, port {} (pid {})", status.port, status.pid);
+                    let (urls, local) = remote::urls(&status, &crate::machine::hostname());
+                    for url in urls.iter().chain(local.iter()) {
+                        println!("address: {url}");
+                    }
+                    if urls.is_empty() {
+                        println!("address: none until a network connects");
+                    }
+                }
+                None => println!("service: not running"),
+            }
+            Ok(())
+        }
+        ["on" | "off"] => {
+            let enabled = args[0] == "on";
+            if cfg!(feature = "gizlet-os") {
+                remote::set_enabled(prefix, enabled)?;
+            } else {
+                // A computer's Launcher starts the page while the switch is on; off stops it at once.
+                RemoteSettings { enabled }.save(prefix).map_err(|e| format!("{}: {e}", RemoteSettings::path(prefix).display()))?;
+                if !enabled {
+                    remote::stop_local(prefix);
+                }
+            }
+            println!("web remote: {}", if enabled { "on: anyone on this network can use it" } else { "off" });
+            Ok(())
+        }
+        // The ExecStart of gizlet-remote.service.
+        ["serve"] => remote::serve(prefix.to_path_buf()),
+        _ => Err(format!("usage: gizlet remote [status|on|off|serve]\n{USAGE}")),
     }
 }
 
@@ -556,10 +608,14 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             if let Err(error) = crate::print::spool::Spool::new(library.prefix()).resume() {
                 eprintln!("gizlet: cannot resume printing: {error}");
             }
-            // The AI gateway runs whatever services are installed.
+            // The AI gateway runs whatever services are installed, and Remote
+            // Connection whenever its switch is on.
             if cfg!(feature = "gizlet-os") {
                 if let Err(error) = crate::ai::ensure_running(library.prefix()) {
                     eprintln!("gizlet: cannot start the AI gateway: {error}");
+                }
+                if let Err(error) = crate::remote::ensure_running(library.prefix()) {
+                    eprintln!("gizlet: cannot start Remote Connection: {error}");
                 }
             }
             let started = library.boot_services()?;
@@ -649,7 +705,7 @@ fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
 
 /// Asks the launcher on the screen to quit and start the app; it comes back
 /// when the app exits.
-fn start(library: &Library, id: &str) -> Result<(), String> {
+pub(crate) fn start(library: &Library, id: &str) -> Result<(), String> {
     if !cfg!(feature = "gizlet-os") {
         return run(library, id, &[]);
     }

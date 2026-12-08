@@ -1,0 +1,138 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1d2026" media="(prefers-color-scheme: dark)">
+<meta name="referrer" content="no-referrer">
+<meta name="format-detection" content="telephone=no">
+<title>Gizlet</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%231c1f26'/%3E%3Ccircle cx='12' cy='12' r='6.5' fill='none' stroke='%238fb8ff' stroke-width='2'/%3E%3Cpath d='M5.5 12h13M12 5.5c2 2 2.8 4.2 2.8 6.5s-.8 4.5-2.8 6.5c-2-2-2.8-4.2-2.8-6.5s.8-4.5 2.8-6.5z' fill='none' stroke='%238fb8ff' stroke-width='1.6'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="boot" id="boot"><span class="spin big"></span></div>
+
+<div class="app" id="app" hidden>
+  <header class="head">
+    <div class="dev"><span class="logo" data-i="globe" data-s="17"></span><b id="devName"></b><small id="devSub"></small></div>
+    <nav class="tabs" id="tabs" role="tablist">
+      <button type="button" role="tab" data-tab="files" data-t="tabFiles"></button>
+      <button type="button" role="tab" data-tab="apps" data-t="tabApps"></button>
+      <button type="button" role="tab" data-tab="system" data-t="tabSystem"></button>
+      <button type="button" role="tab" data-tab="logs" data-t="tabLogs"></button>
+    </nav>
+    <div class="live"><i></i><span id="vers"></span></div>
+  </header>
+
+  <!-- files -->
+  <section class="pane" id="pFiles" data-pane="files">
+    <div class="ptop">
+      <nav class="pills" id="pills"></nav>
+    </div>
+    <div class="body">
+      <aside class="side">
+        <nav id="side"></nav>
+        <p class="hint" data-t="sideHint"></p>
+      </aside>
+      <main class="main">
+        <div class="tools" id="tools">
+          <button type="button" class="up" id="btnUp" data-ta="up"><span data-i="back" data-s="20"></span></button>
+          <nav class="crumbs" id="crumbs"></nav>
+          <input class="pathin" id="pathIn" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" enterkeyhint="go" data-ta="goTo" hidden>
+          <div class="acts-top">
+            <button type="button" class="fbtn sq" id="btnGo" data-ta="goTo"><span data-i="cursor"></span></button>
+            <button type="button" class="fbtn sq" id="btnMkdir" data-ta="newFolder"><span data-i="fnew"></span><span class="lbl" data-t="newFolder"></span></button>
+            <button type="button" class="fbtn sq" id="btnDir" data-ta="uploadFolder"><span data-i="fup"></span><span class="lbl" data-t="uploadFolder"></span></button>
+            <button type="button" class="fbtn pri" id="btnFiles"><span data-i="up"></span><span data-t="upload"></span></button>
+          </div>
+        </div>
+        <div class="opts">
+          <label class="all"><span class="ck"><input type="checkbox" id="selAll" data-ta="selectAll"></span><span id="count"></span></label>
+          <label class="hid"><input type="checkbox" id="showHidden"><span data-t="showHidden"></span></label>
+        </div>
+        <div class="list" id="list" role="list"></div>
+      </main>
+    </div>
+  </section>
+
+  <!-- programs -->
+  <section class="pane" id="pApps" data-pane="apps" hidden>
+    <div class="wrap">
+      <div class="adrop" id="aDrop">
+        <span class="adi" data-i="pkg" data-s="26"></span>
+        <div><b data-t="dropGzl"></b><small data-t="dropGzlSub"></small></div>
+        <button type="button" class="fbtn pri" id="btnGzl" data-t="pickGzl"></button>
+      </div>
+      <div id="aList"></div>
+    </div>
+  </section>
+
+  <!-- system -->
+  <section class="pane" id="pSystem" data-pane="system" hidden>
+    <div class="wrap"><div class="cards" id="sCards"></div></div>
+  </section>
+
+  <!-- logs -->
+  <section class="pane" id="pLogs" data-pane="logs" hidden>
+    <div class="lbar">
+      <select id="lUnit" data-ta="logSource"></select>
+      <input id="lFind" type="search" spellcheck="false" autocomplete="off" data-ta="search">
+      <span class="lstate" id="lState"></span>
+      <button type="button" class="fbtn" id="lPause"></button>
+      <a class="fbtn" id="lSave" download><span data-i="down"></span><span class="lbl" data-t="download"></span></a>
+    </div>
+    <div class="lout" id="lOut" role="log" aria-live="off"></div>
+  </section>
+</div>
+
+<div class="selbar" id="selbar" hidden>
+  <span id="selCount"></span>
+  <button type="button" id="selDl"><span data-i="down" data-s="17"></span><span data-t="download"></span></button>
+  <button type="button" id="selRm" class="dg"><span data-i="trash" data-s="17"></span><span data-t="delete"></span></button>
+  <button type="button" id="selX" class="x" data-ta="clearSel"><span data-i="x" data-s="17"></span></button>
+</div>
+
+<section class="tray" id="tray" hidden>
+  <div class="tray-hd">
+    <button type="button" class="tray-tg" id="trayTg" aria-controls="trayList"><span id="trayTitle"></span><span class="chev" data-i="chev" data-s="16"></span></button>
+    <button type="button" class="tray-clr" id="trayClr" data-t="clearDone"></button>
+  </div>
+  <div class="tray-pb" id="trayPb"><i></i></div>
+  <ul id="trayList"></ul>
+</section>
+
+<div class="drop" id="drop" hidden><div><span data-i="up" data-s="36"></span><b id="dropTo"></b><small id="dropHint"></small></div></div>
+
+<div class="modal" id="modal" hidden>
+  <div class="box" role="dialog" aria-modal="true" aria-labelledby="mTitle">
+    <h2 id="mTitle"></h2>
+    <p id="mBody"></p>
+    <label class="mall" id="mAllWrap"><input type="checkbox" id="mAll"><span data-t="dupAll"></span></label>
+    <div class="btns" id="mBtns"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<div class="screen over" id="offline" hidden>
+  <div class="card" role="alertdialog" aria-labelledby="offTitle">
+    <span class="offic" id="offIcon" data-i="globeoff" data-s="30"></span>
+    <h1 id="offTitle"></h1>
+    <p class="lead" id="offBody"></p>
+    <p class="lead small" id="offUp" data-t="offUploads" hidden></p>
+    <button type="button" class="fbtn pri big" id="retry" data-t="retry"></button>
+    <p class="phint" data-t="offAuto"></p>
+  </div>
+</div>
+
+<input class="vh" type="file" id="pickFiles" multiple tabindex="-1" aria-hidden="true">
+<input class="vh" type="file" id="pickDir" multiple webkitdirectory tabindex="-1" aria-hidden="true">
+<input class="vh" type="file" id="pickGzl" multiple accept=".gzl" tabindex="-1" aria-hidden="true">
+<input class="vh" type="file" id="pickSqfs" accept=".sqfs" tabindex="-1" aria-hidden="true">
+<input class="vh" type="file" id="pickGizlet" accept=".gizlet" tabindex="-1" aria-hidden="true">
+<script src="/app.js" defer></script>
+</body>
+</html>

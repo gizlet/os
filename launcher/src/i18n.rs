@@ -203,7 +203,26 @@ strings! {
     QuitLauncher => "退出 launcher", "Quit the Launcher";
 
     CatNetwork => "网络", "Network";
-    CatSsh => "SSH", "SSH";
+    CatSsh => "远程连接", "Remote Connection";
+    RemoteSection => "网页", "Web";
+    SshSection => "SSH", "SSH";
+    RemoteWeb => "网页远程管理", "Web Remote";
+    RemoteAbout => "打开后，同一网络里的电脑或手机用浏览器就能管理这台掌机：文件、程序、Runtime 和日志。为调试而设，不需要登录。", "Turn it on to manage this handheld from a browser on the same network: files, programs, the runtime and logs. It's for debugging, with no sign-in.";
+    RemoteStarting => "正在启动…", "Starting…";
+    RemoteNoNetwork => "等待网络", "Waiting for a network";
+    RemoteAddress => "地址", "Address";
+    RemoteQr => "手机扫码", "Scan with a Phone";
+    RemoteQrHint => "按 A 显示二维码", "A shows a QR code";
+    RemoteScan => "用同一网络里的手机扫一扫", "Scan with a phone on the same network";
+    RemoteWarning => "同一网络里任何人打开地址都能管理这台掌机，用完请关掉", "Anyone on this network can manage this handheld at the address. Turn it off when you're done.";
+    RemoteWebOn => "网页已开", "Web on";
+    RemoteWebOff => "网页关", "Web off";
+    RemoteSshOn => "SSH 开", "SSH on";
+    RemoteSshOff => "SSH 关", "SSH off";
+    RemoteUpdated => "已更新 {}", "Updated {}";
+    RemoteUninstalled => "已卸载 {}", "Uninstalled {}";
+    RemoteRuntime => "Runtime 已更新，之后打开的 app 用它", "The runtime is updated for apps opened from now";
+    RemoteLauncher => "Launcher {} 已安装，重启掌机后使用", "Launcher {} is installed; restart the handheld to use it";
     CatDisplay => "显示", "Display";
     CatSound => "声音", "Sound";
     CatBattery => "电池", "Battery";
