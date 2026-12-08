@@ -131,6 +131,7 @@ fn probe() {
     show("power", format!("{:?}", s.power));
     show("hostname", format!("{:?}", s.hostname));
     show("network", format!("{:?}", s.network));
+    show("usb", format!("{:?}", s.usb));
     show("model", format!("{:?}", s.info.model));
 }
 

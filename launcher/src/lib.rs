@@ -20,6 +20,7 @@ pub mod sites;
 pub mod store;
 pub mod store_jobs;
 mod supervise;
+pub mod usb;
 
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::{fs, io::Write};

@@ -539,12 +539,19 @@ impl Wifi for Iwd {
             return Err("this system starts Wi-Fi itself".into());
         }
         switch("wifi", on)?;
-        // Give iwd time to find the adapter before the next snapshot.
-        for _ in 0..20 {
-            if !on || Self::iwctl(&["station", "list"], 3).is_ok() {
-                break;
+        // Wait for USB Wi-Fi (for example R36S V30 LDO9 or R36MAX2 USB mux) to
+        // enumerate and for iwd to register the station before returning the
+        // next snapshot. `iwctl station list` exits 0 even with zero adapters.
+        if on {
+            for _ in 0..24 {
+                if Self::iface().is_some_and(|iface| {
+                    Self::dbus_station(&iface).is_some()
+                        || Self::iwctl(&["station", &iface, "show"], 3).is_ok()
+                }) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
             }
-            std::thread::sleep(Duration::from_millis(250));
         }
         Ok(())
     }

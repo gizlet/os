@@ -63,6 +63,7 @@ fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Co
             Category::Sound => '\u{e44a}',
             Category::Battery => '\u{e0c2}',
             Category::Controls => '\u{e26e}',
+            Category::Usb => '\u{e956}',
             Category::Language => '\u{e288}',
             Category::Time => '\u{e19a}',
             Category::Storage => '\u{e29e}',
@@ -84,6 +85,7 @@ fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Co
         Category::Sound => icons::speaker(p, cx, cy, s, c),
         Category::Battery => icons::battery(p, cx - s * 0.42, cy, s * 0.42, 70, false, c, c),
         Category::Controls => icons::gamepad(p, cx, cy, s * 1.1, c, hole),
+        Category::Usb => usb_glyph(p, cx, cy, s, c),
         Category::Language => icons::globe(p, cx, cy, s, c),
         Category::Time => icons::clock(p, cx, cy, s, c),
         Category::Storage => icons::storage(p, cx, cy, s, c, hole),
@@ -135,6 +137,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if cat == Category::Bluetooth && app.bt_adapter_present() {
             hints.insert(1, ("Y", app.t(T::Search)));
         }
+        if cat == Category::Usb {
+            hints.insert(1, ("Y", app.t(T::Refresh)));
+        }
     } else {
         hints.push(("A", app.t(T::Select)));
     }
@@ -144,7 +149,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 fn category_group(category: Category) -> T {
     match category {
         Category::Network | Category::Wifi | Category::Bluetooth | Category::Ssh => T::SettingsConnection,
-        Category::Display | Category::Sound | Category::Battery | Category::Controls => T::SettingsDevice,
+        Category::Display | Category::Sound | Category::Battery | Category::Controls | Category::Usb => T::SettingsDevice,
         Category::Profiles => T::SettingsFamily,
         _ => T::SettingsGeneral,
     }
@@ -166,6 +171,14 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
         Category::Display => Some(app.t(if app.settings.theme == Theme::Dark { T::ThemeDark } else { T::ThemeLight }).into()),
         Category::Sound => Some(format!("{:.0}%", *snapshot?.volume.as_ref().ok()? * 100.0)),
         Category::Battery if app.settings.battery_percent => Some(format!("{}%", snapshot?.battery.as_ref().ok()?.percent)),
+        Category::Usb => {
+            let usb = &snapshot?.usb;
+            match usb.len() {
+                0 => None,
+                1 => Some(usb[0].display_name()),
+                n => Some(T::UsbCount.fmt(app.lang(), &[&n.to_string()])),
+            }
+        }
         Category::Profiles => Some(app.current_profile_label()),
         _ => None,
     }
@@ -474,6 +487,23 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
         }
         _ => {}
     }
+}
+
+/// Vector fallback USB trident when Phosphor is not loaded.
+fn usb_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.085).max(1.8);
+    let top = cy - s * 0.42;
+    let bot = cy + s * 0.36;
+    p.line(cx, top, cx, bot, t, c);
+    p.circle(cx, bot, s * 0.11, c);
+    p.line(cx, top, cx - s * 0.12, top + s * 0.14, t, c);
+    p.line(cx, top, cx + s * 0.12, top + s * 0.14, t, c);
+    p.line(cx, cy + s * 0.12, cx - s * 0.28, cy - s * 0.06, t, c);
+    p.line(cx - s * 0.28, cy - s * 0.06, cx - s * 0.28, cy - s * 0.18, t, c);
+    p.circle(cx - s * 0.28, cy - s * 0.20, s * 0.075, c);
+    p.line(cx, cy + s * 0.02, cx + s * 0.28, cy - s * 0.14, t, c);
+    p.line(cx + s * 0.28, cy - s * 0.14, cx + s * 0.28, cy - s * 0.24, t, c);
+    p.rect(cx + s * 0.21, cy - s * 0.31, s * 0.14, s * 0.14, 1.5, c);
 }
 
 /// Vector fallback Bluetooth rune when Phosphor is not loaded.
