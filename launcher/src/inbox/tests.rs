@@ -694,6 +694,51 @@ fn a_direct_install_cut_short_is_settled_at_the_next_apply() {
     assert!(!card.prefix().join("device/store/pending.json").exists());
 }
 
+/// Another `gizlet` command holds the library lock as the boot's apply starts: the apply leaves
+/// the apps' folders to it, and the Store's recovery waits for it, so `pending.json` is still
+/// settled at that boot, once the folders are.
+#[test]
+fn a_direct_install_cut_short_is_settled_while_another_command_holds_the_library() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let card = Card::new("cut-install-locked");
+    let store = Store::new(&card.library);
+    let old = card.app(LIVE, "0.9.0");
+    fs::write(card.dir.join("old.gzl"), &old).unwrap();
+    let sum = crate::store::sha256_hex(&old);
+    store.install_local(&card.library, &card.dir.join("old.gzl"), LIVE, Kind::App,
+        Some(LocalSource { repo: REPO, repository_id: 5, version: "0.9.0", sha256: &sum, channel: Channel::Stable })).unwrap();
+    let apps_dir = card.library.apps_dir();
+    // Cut after the new version took its place, before its origin was recorded.
+    let journal = card.prefix().join("device/store/pending.json");
+    pending(&card, LIVE, "0.9.1", &stamp(&card, LIVE));
+    fs::rename(apps_dir.join(LIVE), apps_dir.join(format!(".old-{LIVE}"))).unwrap();
+    let new = card.dir.join("new.gzl");
+    fs::write(&new, card.app(LIVE, "0.9.1")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    apps::unpack(&new, &apps_dir.join(LIVE)).unwrap();
+
+    let held = card.library.lock_waiting().unwrap();
+    let released = Arc::new(AtomicBool::new(false));
+    let other = std::thread::spawn({
+        let (released, journal) = (Arc::clone(&released), journal.clone());
+        move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let settled_while_held = !journal.exists();
+            released.store(true, Ordering::SeqCst);
+            drop(held);
+            settled_while_held
+        }
+    });
+    card.apply(&staged());
+    assert!(released.load(Ordering::SeqCst), "the apply waits for the other command");
+    assert!(!other.join().unwrap(), "pending.json is settled only after the apps' folders");
+    assert_eq!(card.library.load(&apps_dir.join(LIVE)).unwrap().manifest.version, "0.9.1");
+    let origin = store.origins()[LIVE].clone();
+    assert_eq!((origin.version.as_str(), origin.tag.as_str(), origin.repository_id), ("0.9.1", "v0.9.1", Some(5)));
+    assert!(!apps_dir.join(format!(".old-{LIVE}")).exists());
+    assert!(!journal.exists());
+}
+
 #[test]
 fn the_boot_moves_the_stars_left_for_the_device_into_its_profile() {
     let card = Card::new("device-stars");
