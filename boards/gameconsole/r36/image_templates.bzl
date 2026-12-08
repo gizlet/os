@@ -19,6 +19,17 @@ _render = rule(
 def image_templates(profiles, aliases):
     fallback = profiles[0]
     branches = []
+    for profile in profiles[1:]:
+        override = "force-" + profile.dtb.removesuffix(".dtb")
+        branches.append("""elif test -e mmc 1:1 {override} && test -e mmc 1:1 {dtb}; then
+    setenv gizlet_selection override-{name}
+    setenv gizlet_dtb {dtb}
+    setenv gizlet_root {root}""".format(
+            override = override,
+            name = profile.name,
+            dtb = profile.dtb,
+            root = profile.root,
+        ))
     for profile in profiles:
         conditions = [
             "test \"${%s}\" = '%s'" % (key, value)

@@ -1,0 +1,13 @@
+"""R36S-V20 (Clone Type 1) image inputs and boot identification."""
+
+VARIANT = struct(
+    name = "r36s-v20",
+    detect = {"hwrev": "rg351v", "gizlet_emmc": "no", "gizlet_lcd_rst": "b7"},
+    root = "PARTUUID=36335030-02",
+    dtb = "r36s-v20.dtb",
+    dts = "gizlet-r36s-v20.dts",
+    panels = ["r36s-v20-panel8-st7703.dtsi", "r36s-v20-panel9-nv3051d.dtsi"],
+    bases = ["rk3326-gameconsole-eeclone.dts"],
+    patches = [],
+    disk_rules = ["90-r36-v20-disks.rules"],
+)

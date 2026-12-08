@@ -100,6 +100,7 @@ filegroup(
         _ROCKNIX_RK3326 + "036-px30-dmc-devfreq.patch",
         _ROCKNIX_RK3326 + "037-px30-dmc-pass-dram-settings-to-bl31.patch",
         _ROCKNIX_RK3326 + "039-drm-rockchip-vop-add-afbc-support-for-px30.patch",
+        "kernel/display-probe.patch",
     ] + [variant_file(p, patch) for p in VARIANTS for patch in p.patches],
 )
 
@@ -181,6 +182,7 @@ rockchip_legacy_uboot(
     patches = [
         _ROCKNIX_UBOOT + "patches/01-fix-building.patch",
         "boot/rk3326_trust.patch",
+        "boot/emmc_detect.patch",
     ],
     script = "boot.scr",
     script_name = "Gizlet R36",

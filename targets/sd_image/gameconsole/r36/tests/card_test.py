@@ -40,7 +40,7 @@ def rk_crc32(payload):
     return crc
 
 
-def check_loader(loader):
+def check_loader(loader, work):
     primary = loader[:MIB]
     assert len(loader) == 4 * MIB and loader == primary * 4, "U-Boot copies"
     magic, version, reserved, addr, size, crc, digest_size = struct.unpack_from("<8s6I", primary)
@@ -49,6 +49,22 @@ def check_loader(loader):
     payload = primary[2048:2048 + size]
     assert rk_crc32(payload) == crc, "U-Boot CRC"
     assert hashlib.sha256(payload + primary[16:24] + primary[28:32]).digest() == primary[32:64], "U-Boot SHA-256"
+    # Verify U-Boot's embedded dt-spl.dtb retains &emmc so do_hwrev() can probe mmc0.
+    offset = 0
+    uboot_dtb = None
+    while True:
+        offset = payload.find(b"\xd0\x0d\xfe\xed", offset)
+        if offset < 0 or offset + 40 > len(payload):
+            break
+        _, totalsize, _, _, _, ver, *_ = struct.unpack_from(">10I", payload, offset)
+        if 1024 <= totalsize <= len(payload) - offset and ver == 17:
+            uboot_dtb = work / "uboot.dtb"
+            uboot_dtb.write_bytes(payload[offset:offset + totalsize])
+            break
+        offset += 4
+    assert uboot_dtb is not None, "embedded U-Boot FDT missing"
+    assert fdt(uboot_dtb, "/aliases", "mmc0") == "/dwmmc@ff390000", "U-Boot FDT missing mmc0 alias"
+    assert fdt(uboot_dtb, "/dwmmc@ff390000", "status") == "okay", "U-Boot FDT missing enabled &emmc"
 
 
 def elf_segments(elf):
@@ -95,6 +111,19 @@ def check_script(script, commands):
     assert zlib.crc32(header[:4] + bytes(4) + header[8:]) == hcrc, "script header CRC"
     assert zlib.crc32(payload) == dcrc, "script data CRC"
     assert struct.unpack_from(">II", payload) == (len(commands), 0) and payload[8:] == commands, "boot.cmd contents"
+    # U-Boot defaults to CONFIG_SYS_MAXARGS=16; verify no simple command exceeds it.
+    import shlex
+    for line in commands.decode().splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for segment in stripped.split("&&"):
+            tokens = shlex.split(segment.strip().rstrip(";"))
+            if tokens and tokens[0] in ("if", "elif"):
+                tokens = tokens[1:]
+            if tokens and tokens[-1] == "then":
+                tokens = tokens[:-1]
+            assert len(tokens) <= 16, f"U-Boot command exceeds CONFIG_SYS_MAXARGS=16 ({len(tokens)} args): {segment!r}"
 
 
 def check_regressions(trust, segments, golden, script, commands):
@@ -162,7 +191,7 @@ test() {
     if [ "$1" != -e ]; then [ "$@" ]; return; fi
     [ "$2 $3" = "mmc 1:1" ] || exit 1
     case "$4" in
-        force-r36s) [ "$override" = on ] ;;
+        force-*) [ "$override" = "$4" ] ;;
         *) available "$4" ;;
     esac
 }
@@ -171,12 +200,19 @@ booti() { echo "boot $gizlet_selection $bootargs"; exit 0; }
 override=$1; missing=$2
 """
     fallback = profiles[0]
+    fallback_override = "force-" + fallback["dtb"].removesuffix(".dtb")
     assert "root=" + fallback["root"] == root_option
-    cases = [({"hwrev": rev}, "off", "", fallback, "fallback") for rev in ("unknown", "")]
+    cases = [({"hwrev": rev}, "", "", fallback, "fallback") for rev in ("unknown", "", "rg351v", "v00")]
     for profile in profiles:
-        cases.extend([(profile["detect"], "off", "", profile, profile["name"]),
-                      (profile["detect"], "on", "", fallback, "override"),
-                      (profile["detect"], "off", profile["dtb"], fallback, "fallback")])
+        cases.extend([(profile["detect"], "", "", profile, profile["name"]),
+                      (profile["detect"], fallback_override, "", fallback, "override"),
+                      (profile["detect"], "", profile["dtb"], fallback, "fallback")])
+        if profile is not fallback:
+            variant_override = "force-" + profile["dtb"].removesuffix(".dtb")
+            cases.extend([
+                ({"hwrev": "v00"}, variant_override, "", profile, "override-" + profile["name"]),
+                ({"hwrev": "v00"}, variant_override, profile["dtb"], fallback, "fallback"),
+            ])
     for signals, override, missing, profile, selection in cases:
         result = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", override, missing],
                                 cwd=work, env=signals, check=True, capture_output=True, text=True)
@@ -215,7 +251,7 @@ def main():
         card.seek(64 * SECTOR)
         assert hashlib.sha256(card.read(idb["size"])).hexdigest() == idb["sha256"], "IDB, DDR or miniloader differs"
         card.seek(8 * MIB)
-        check_loader(card.read(4 * MIB))
+        check_loader(card.read(4 * MIB), work)
         trust = card.read(4 * MIB)
         boot_index = next(i for i, p in enumerate(config["partitions"]) if p[0] == 0x80)
         start, sectors = config["partitions"][boot_index][2:]
@@ -254,6 +290,7 @@ def main():
             run("mcopy", "-i", work / "boot.vfat", "::" + tree, work / tree)
         runpy.run_path(validator)["check"](str(work / tree), fdt, check_device_tree)
         models.append(fdt(str(work / tree), "/", "model"))
+        models.extend(profile.get("legacy_models", []))
     assert marker[1:] == models, "card update allowlist differs from the installed device trees"
     check_boot_selection(commands, work, files, profiles, root_option)
     print(f"Active root {root_option}")
