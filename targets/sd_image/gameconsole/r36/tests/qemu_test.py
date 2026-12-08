@@ -306,8 +306,9 @@ def check_remote(console):
     status = "-o /dev/null -w '%{http_code}\\n'"
     expect_lines(console, f"curl -qsS {status} {web}/; curl -qsS {status} -H 'Host: evil.example' {web}/api/info; "
                           f"{curl} '{web}/api/list?path=%2Fdata%2Fdevice%2Fsettings' | grep -o '\"name\":\"remote.json\"'; "
-                          f"{curl} {status} -H 'Origin: http://evil.example' -d '{{\"path\":\"/home/evil\"}}' {web}/api/mkdir",
-                 b"200", b"421", b'"name":"remote.json"', b"403")
+                          f"{curl} {status} -H 'Origin: http://evil.example' -d '{{\"path\":\"/home/evil\"}}' {web}/api/mkdir; "
+                          f"{curl} '{web}/api/file?path=%2Fproc%2Fcpuinfo' | grep -q '^processor' && echo proc-read",
+                 b"200", b"421", b'"name":"remote.json"', b"403", b"proc-read")
     manifest = {
         "schema": 1, "id": "dev.gizlet.test-remote", "name": "Remote", "version": "0.1.0", "runtime": 1,
         "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/hello.sh",

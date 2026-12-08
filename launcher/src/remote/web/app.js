@@ -53,7 +53,7 @@ const STR = {
     rlTitle: '重启 Launcher？', rlBody: '掌机上正在运行的 app 会被关掉。', rbTitle: '重启掌机？', rbBody: '网页会断开一会儿，掌机回来后自动重新连上。', restart: '重启',
     rlDone: 'Launcher 正在重启', onlyOs: '只有在掌机上才能这样做', uploading: '正在上传 {name}…', running: '正在执行…',
     rebooting: '掌机正在重启', rebootingBody: '它回来后网页会自动重新连上。', back: '已重新连上 {name}',
-    lAll: '全部（本次开机）', lSession: 'Launcher 和 app', lRemote: '远程连接', lAi: 'AI 网关', lSvc: '服务 · {name}',
+    lAll: '全部（本次开机）', lSession: 'Launcher 和 app（控制台）', lRemote: '远程连接', lAi: 'AI 网关', lSvc: '服务 · {name}',
     search: '搜索', pause: '暂停', resume: '继续', lLive: '实时', lPaused: '已暂停', lNone: '没有匹配的行。', lWait: '正在读取日志…', lNoJournal: '读不到日志：{msg}',
     offTitle: '连不上掌机', offBody: '掌机上的远程连接可能已经关掉，或者这台设备和掌机不在同一个网络。',
     offUploads: '没传完的文件会在连上后接着传。', offAuto: '连上后这里会自动消失。', retry: '重试', retrying: '正在重试…',
@@ -102,7 +102,7 @@ const STR = {
     rlTitle: 'Restart the Launcher?', rlBody: 'Any app running on the handheld closes.', rbTitle: 'Restart the handheld?', rbBody: 'This page loses the connection for a while and reconnects when the handheld is back.', restart: 'Restart',
     rlDone: 'The Launcher is restarting', onlyOs: 'This works only on the handheld', uploading: 'Uploading {name}…', running: 'Running…',
     rebooting: 'The handheld is restarting', rebootingBody: 'This page reconnects by itself when it’s back.', back: 'Reconnected to {name}',
-    lAll: 'Everything (this boot)', lSession: 'Launcher and apps', lRemote: 'Remote Connection', lAi: 'AI gateway', lSvc: 'Service · {name}',
+    lAll: 'Everything (this boot)', lSession: 'Launcher and apps (console)', lRemote: 'Remote Connection', lAi: 'AI gateway', lSvc: 'Service · {name}',
     search: 'Search', pause: 'Pause', resume: 'Resume', lLive: 'Live', lPaused: 'Paused', lNone: 'No matching lines.', lWait: 'Reading the log…', lNoJournal: 'Can’t read the log: {msg}',
     offTitle: 'Can’t reach the handheld', offBody: 'Remote Connection may be off on the handheld, or this device isn’t on the same network.',
     offUploads: 'Unfinished uploads continue once it’s reachable.', offAuto: 'This goes away by itself once the handheld is reachable.', retry: 'Retry', retrying: 'Retrying…',
@@ -1254,7 +1254,7 @@ async function reboot() {
 const L_ = {unit: '*', lines: [], paused: false, query: '', es: null, opened: 0, error: ''};
 
 function units() {
-  const list = [['*', t('lAll')], ['gizlet-session.service', t('lSession')], ['gizlet-remote.service', t('lRemote')], ['gizlet-ai.service', t('lAi')]];
+  const list = [['*', t('lAll')], ['session', t('lSession')], ['gizlet-remote.service', t('lRemote')], ['gizlet-ai.service', t('lAi')]];
   (P.list || []).filter(p => p.kind === 'service' && p.unit).forEach(p => list.push([p.unit, t('lSvc', {name: p.name})]));
   if (!list.some(u => u[0] === L_.unit)) list.push([L_.unit, L_.unit]);
   return list;
@@ -1321,7 +1321,7 @@ function renderLogs() {
   if (!shown.length) { out.append(h('div', {class: 'lmsg'}, L_.lines.length ? t('lNone') : t('lWait'))); return; }
   const frag = document.createDocumentFragment();
   shown.forEach(l => {
-    const d = new Date(l.t);
+    const d = l.t ? new Date(l.t) : null;
     const msg = h('span', {class: 'm'});
     if (q) {
       let s = l.m || '', i;
@@ -1329,7 +1329,7 @@ function renderLogs() {
       msg.append(s);
     } else msg.textContent = l.m || '';
     frag.append(h('div', {class: 'll' + (l.p <= 3 ? ' e' : l.p === 4 ? ' w' : '')},
-      h('span', {class: 't'}, p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()) + ' '),
+      h('span', {class: 't'}, d ? p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()) + ' ' : ''),
       h('span', {class: 'u'}, (l.id || '?') + (l.pid ? '[' + l.pid + ']' : '') + ' '), msg));
   });
   out.append(frag);
@@ -1357,6 +1357,8 @@ function walk(entry, prefix, out) {
 
 async function handleDrop(dt) {
   if (S.tab === 'apps') return installFiles(Array.from(dt.files || []));
+  /* Where it was dropped, even if the page moves on while folders are read. */
+  const base = S.path.slice();
   const out = [], entries = [], items = dt.items;
   if (items && items.length && typeof items[0].webkitGetAsEntry === 'function') {
     for (let i = 0; i < items.length; i++) {
@@ -1368,7 +1370,7 @@ async function handleDrop(dt) {
   } else Array.prototype.forEach.call(dt.files || [], f => out.push({file: f, rel: f.name}));
   if (entries.some(e => e.isDirectory)) toast(t('reading'));
   for (const en of entries) await walk(en, '', out);
-  enqueue(out);
+  enqueue(out, base);
 }
 
 /* ---------- start ---------- */

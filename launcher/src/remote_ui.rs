@@ -26,6 +26,8 @@ pub struct RemoteUi {
     notice: Option<u64>,
     /// On a computer, the service the Launcher runs itself.
     child: Option<std::process::Child>,
+    /// A page it did not start is being stopped.
+    stopping: bool,
 }
 
 /// What [`RemoteUi::poll`] found.
@@ -48,6 +50,7 @@ impl RemoteUi {
             checked: f64::NEG_INFINITY,
             work: None,
             child: None,
+            stopping: false,
         }
     }
 
@@ -115,6 +118,14 @@ impl RemoteUi {
         if !cfg!(feature = "gizlet-os") {
             if !self.enabled {
                 self.stop_child();
+                // One a Launcher before this one started, still running: stopped through its status.
+                if Status::read(&self.prefix).is_some() && !self.stopping {
+                    self.stopping = true;
+                    let prefix = self.prefix.clone();
+                    std::thread::spawn(move || remote::stop_local(&prefix));
+                }
+            } else {
+                self.stopping = false;
             }
             self.mind_child();
         }
@@ -212,6 +223,26 @@ mod tests {
         RemoteSettings { enabled: false }.save(&prefix).unwrap();
         assert!(ui.poll(20.0).changed);
         assert!(!ui.on() && ui.status.is_none());
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn off_stops_a_page_an_earlier_launcher_left_running() {
+        let prefix = std::env::temp_dir().join(format!("gizlet-remote-orphan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(remote::run_dir(&prefix)).unwrap();
+        // A page the Launcher that crashed started: only its status says it runs.
+        let mut page = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::write(Status::path(&prefix), format!(r#"{{"port":8080,"pid":{}}}"#, page.id())).unwrap();
+        RemoteSettings { enabled: false }.save(&prefix).unwrap();
+        let mut ui = RemoteUi::new(prefix.clone());
+        ui.poll(10.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while page.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the page still runs");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let _ = std::fs::remove_dir_all(&prefix);
     }
 

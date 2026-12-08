@@ -330,10 +330,28 @@ impl Server {
             move || root.open_file(&parts)
         })
         .await;
-        let (file, stat) = match opened {
+        let (mut file, stat) = match opened {
             Ok(opened) => opened,
             Err(e) => return fs_error(&e),
         };
+        let name = parts.last().cloned().unwrap_or_default();
+        let inline = query.get("inline") == "1";
+        // `/proc` and `/sys` files report 0 or 4096 bytes whatever they hold: read whole, served as read.
+        if fs::size_unknown(&file, &stat) {
+            let shown = fs::shown(&parts);
+            let data = match blocking(move || fs::read_whole(&mut file).map_err(|e| FsError::from_io(e, &shown))).await {
+                Ok(data) => data,
+                Err(e) => return fs_error(&e),
+            };
+            let mut response = Response::new(full(data));
+            let h = response.headers_mut();
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(if inline { media_type(&name) } else { "application/octet-stream" }));
+            h.insert(header::CONTENT_DISPOSITION, disposition(if inline { "inline" } else { "attachment" }, &name));
+            h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"));
+            return response;
+        }
         let size = stat.size;
         let range = headers.get(header::RANGE).and_then(|r| r.to_str().ok()).map(|r| parse_range(r, size));
         let (start, end, status) = match range {
@@ -345,8 +363,6 @@ impl Server {
                 return response;
             }
         };
-        let name = parts.last().cloned().unwrap_or_default();
-        let inline = query.get("inline") == "1";
         let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
         let busy = self.awake.hold();
         std::thread::spawn(move || {
@@ -770,6 +786,9 @@ impl Server {
         let download = query.get("download") == "1";
         let follow = !download && query.get("follow") == "1";
         let lines = query.get("lines").parse().unwrap_or(if download { logs::MAX_LINES } else { logs::DEFAULT_LINES });
+        if unit.as_deref() == Some(logs::SESSION) {
+            return session_log(lines, follow, download);
+        }
         let mut child = match logs::journal(unit.as_deref(), lines, follow, !download) {
             Ok(child) => child,
             Err(e) => return json_response(StatusCode::SERVICE_UNAVAILABLE, json!({ "code": "unavailable", "message": format!("cannot run journalctl: {e}") })),
@@ -831,6 +850,26 @@ impl Server {
         }
         response
     }
+}
+
+/// The Launcher's and its apps' console, which boot-session copies to a file
+/// rather than the journal: its last `lines` lines, then followed.
+fn session_log(lines: u32, follow: bool, download: bool) -> Response<Body> {
+    let path = logs::session_log();
+    let Ok(file) = std::fs::File::open(&path) else {
+        return json_response(StatusCode::SERVICE_UNAVAILABLE, json!({ "code": "unavailable", "message": format!("{} is not here: Gizlet OS copies the Launcher's console there", path.display()) }));
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+    std::thread::spawn(move || logs::follow_file(file, lines, follow, download, &tx));
+    let mut response = stream_response(StatusCode::OK, rx);
+    let h = response.headers_mut();
+    if download {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        h.insert(header::CONTENT_DISPOSITION, disposition("attachment", "gizlet-session.txt"));
+    } else {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    }
+    response
 }
 
 /// Whether `host` (a `Host` header) names the handheld as no other site can:
@@ -918,7 +957,13 @@ fn add_item<W: Write>(zip: &mut ZipWriter<W>, dir: i32, name: &str, zip_name: &s
             return Ok(());
         }
         let mut file = std::fs::File::from(fd);
-        zip.add_file(zip_name, opened.modified, opened.size, &mut file, report)?;
+        if fs::size_unknown(&file, &opened) {
+            // A `/proc` or `/sys` file: as much as reading it gives.
+            let data = fs::read_whole(&mut file)?;
+            zip.add_file(zip_name, opened.modified, data.len() as u64, &mut data.as_slice(), report)?;
+        } else {
+            zip.add_file(zip_name, opened.modified, opened.size, &mut file, report)?;
+        }
     }
     Ok(())
 }

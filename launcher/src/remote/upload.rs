@@ -211,11 +211,27 @@ fn part_name(name: &str, id: &str) -> String {
     if part.len() <= 255 { part } else { format!(".{id}{}", fs::PART_SUFFIX) }
 }
 
-/// The upload ID in `file` if it is a part file of an upload to `name`.
-fn part_id<'a>(file: &'a str, name: &str) -> Option<&'a str> {
-    let id = file.strip_prefix('.')?.strip_prefix(name)?.strip_prefix('.')?.strip_suffix(fs::PART_SUFFIX)?;
-    (id.len() == 13 && id.starts_with('u') && id[1..].bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+/// Whether `id` is an upload ID: `u` and twelve hexadecimal digits.
+fn is_id(id: &str) -> bool {
+    id.len() == 13 && id.starts_with('u') && id[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
+
+/// The upload ID in `file` if it is a part file of an upload to `name`:
+/// `.NAME.ID.gizlet-part`, or `.ID.gizlet-part` where `name` is too long for
+/// that, which any upload with a name that long in the folder may have made.
+fn part_id<'a>(file: &'a str, name: &str) -> Option<&'a str> {
+    let inner = file.strip_prefix('.')?.strip_suffix(fs::PART_SUFFIX)?;
+    let id = if part_name(name, "u000000000000").starts_with(&format!(".{name}.")) {
+        inner.strip_prefix(name)?.strip_prefix('.')?
+    } else {
+        inner
+    };
+    is_id(id).then_some(id)
+}
+
+/// A part file only that old is left by a service that stopped: one of a
+/// short name may be another long-named upload's being set up just now.
+const STALE_SHORT: Duration = Duration::from_secs(120);
 
 /// The uploads in progress, and those finished in the last minute.
 #[derive(Default)]
@@ -281,7 +297,10 @@ impl Uploads {
         // Part files a service that lost power left for this name go first, so
         // their bytes count as free; those of uploads in progress stay.
         if let Ok(names) = fs::names(dir.as_raw_fd()) {
-            for stale in names.iter().filter(|n| part_id(n, name).is_some_and(|id| !active.contains(id))) {
+            let long = !part_name(name, "u000000000000").starts_with(&format!(".{name}."));
+            let old = |file: &str| fs::stat_at(dir.as_raw_fd(), file).ok()
+                .and_then(|st| st.modified.elapsed().ok()).is_some_and(|age| age >= STALE_SHORT);
+            for stale in names.iter().filter(|n| part_id(n, name).is_some_and(|id| !active.contains(id)) && (!long || old(n))) {
                 let _ = fs::unlink_at(dir.as_raw_fd(), stale, false);
             }
         }
@@ -528,6 +547,27 @@ mod tests {
         let dir = fs::fstat(place.open_root().unwrap().as_raw_fd()).unwrap();
         assert_eq!(key(fs::FsKind::Fat32, &dir, "A.gba"), key(fs::FsKind::Fat32, &dir, "a.GBA"));
         assert_ne!(key(fs::FsKind::Ext4, &dir, "A.gba"), key(fs::FsKind::Ext4, &dir, "a.gba"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_long_name_s_short_part_file_is_cleaned_once_old() {
+        let root = temp("long");
+        let place = Root::new(root.clone());
+        let uploads = Uploads::default();
+        let long = format!("{}.bin", "x".repeat(240));
+        let stale = root.join(".u0123456789ab.gizlet-part");
+        let fresh = root.join(".u0123456789cd.gizlet-part");
+        std::fs::write(&stale, "old bytes").unwrap();
+        std::fs::write(&fresh, "being set up").unwrap();
+        let old = std::time::SystemTime::now() - STALE_SHORT - Duration::from_secs(1);
+        std::fs::File::options().write(true).open(&stale).unwrap().set_modified(old).unwrap();
+        let upload = uploads.create(&place, &format!("/{long}"), 3, false, 1, "").unwrap().upload;
+        assert!(!stale.exists(), "left by a service that stopped");
+        assert!(fresh.exists(), "maybe another upload's, just made");
+        assert!(root.join(format!(".{}.gizlet-part", upload.id)).exists());
+        assert_eq!(part_id(".u0123456789ab.gizlet-part", &long), Some("u0123456789ab"));
+        assert_eq!(part_id(".u0123456789ab.gizlet-part", "a.bin"), None, "a short name's parts carry it");
         let _ = std::fs::remove_dir_all(root);
     }
 

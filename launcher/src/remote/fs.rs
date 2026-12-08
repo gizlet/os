@@ -584,6 +584,40 @@ fn fs_kind(fd: RawFd) -> FsKind {
     }
 }
 
+/// Whether the file at `fd` is on a filesystem the kernel makes up as it is
+/// read, such as `/proc` and `/sys`, whose sizes say nothing of what reads give.
+#[cfg(target_os = "linux")]
+pub fn virtual_fs(fd: RawFd) -> bool {
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd, &mut fs) } != 0 {
+        return false;
+    }
+    // proc, sysfs, debugfs, tracefs, configfs, securityfs, cgroup, cgroup2, pstore, bpf
+    matches!(fs.f_type as i64, 0x9fa0 | 0x6265_6572 | 0x6462_6720 | 0x7472_6163 | 0x6265_6570 | 0x7363_6673 | 0x0027_e0eb | 0x6367_7270 | 0x6165_676c | 0xcafe_4a11)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn virtual_fs(_fd: RawFd) -> bool {
+    false
+}
+
+/// Files read whole, when their size cannot be trusted, up to this much.
+pub const WHOLE_MAX: u64 = 32 << 20;
+
+/// Whether `file`'s size cannot be trusted for how much reading gives: it
+/// reports none, or its filesystem makes it up as it is read.
+pub fn size_unknown(file: &File, stat: &Stat) -> bool {
+    stat.size == 0 || virtual_fs(file.as_raw_fd())
+}
+
+/// Reads `file` to its end, up to [`WHOLE_MAX`].
+pub fn read_whole(file: &mut File) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    file.take(WHOLE_MAX).read_to_end(&mut data)?;
+    Ok(data)
+}
+
 /// Whether a filesystem is mounted at `path` itself, not just the folder under it.
 pub fn mounted(path: &Path) -> bool {
     let (Ok(here), Some(parent)) = (std::fs::symlink_metadata(path), path.parent()) else { return false };
@@ -759,6 +793,15 @@ mod tests {
         assert_eq!(r.reserve_for(dev.wrapping_add(1)), 0);
         assert_eq!(Root::new(root.clone()).reserve_for(dev), 0);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_the_kernel_makes_up_are_read_to_their_end() {
+        let mut file = File::open("/proc/self/status").unwrap();
+        let stat = fstat(file.as_raw_fd()).unwrap();
+        assert!(size_unknown(&file, &stat));
+        assert!(String::from_utf8_lossy(&read_whole(&mut file).unwrap()).contains("Name:"));
     }
 
     #[test]

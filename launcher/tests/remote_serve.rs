@@ -40,6 +40,7 @@ impl Service {
             .env("GIZLET_PREFIX", prefix)
             .env("GIZLET_REMOTE_PORT", "0")
             .env("GIZLET_REMOTE_HOST", "127.0.0.1")
+            .env("GIZLET_SESSION_LOG", prefix.join("session.log"))
             .spawn()
             .unwrap();
         // The service says where it listens once it does.
@@ -187,6 +188,8 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     std::fs::create_dir_all(home.join("Music")).unwrap();
     std::fs::write(home.join("Music/old.mp3"), b"0123456789").unwrap();
     std::os::unix::fs::symlink("Music", home.join("tunes")).unwrap();
+    std::fs::create_dir_all(&prefix).unwrap();
+    std::fs::write(prefix.join("session.log"), "Gizlet launcher v0.5.1 starting\r\n\u{1b}[31moops\u{1b}[0m\r\n").unwrap();
     let service = Service::start(&prefix);
     let port = service.port;
     let home = home.canonicalize().unwrap();
@@ -324,6 +327,9 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     assert_eq!((runtime.status, runtime.json()["message"].as_str()), (422, Some("this works on Gizlet OS")));
     assert_eq!(request(port, "POST", "/api/system/reboot", &[], b"", None).unwrap().status, 422);
     assert_eq!(request(port, "GET", "/api/logs?unit=--since%3Dtoday", &[], b"", None).unwrap().status, 400);
+    // The Launcher's console, which goes to a file rather than the journal, without its terminal escapes.
+    let console = request(port, "GET", "/api/logs?unit=session&download=1", &[], b"", None).unwrap();
+    assert_eq!((console.status, String::from_utf8_lossy(&console.body).as_ref()), (200, "Gizlet launcher v0.5.1 starting\noops\n"));
 
     // An upload left unfinished goes when the service stops, and so does its status.
     let started = request(port, "POST", "/api/uploads", &[], format!(r#"{{"path":{},"size":100}}"#, serde_json::json!(at("half.bin"))).as_bytes(), None).unwrap();
