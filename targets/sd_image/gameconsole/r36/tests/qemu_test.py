@@ -416,6 +416,8 @@ def check_apps(console):
     console.enter("cat /proc/sys/kernel/printk")
     console.expect(b"\r\n3\t4\t1\t7\r\n")
     console.expect(PROMPT)
+    # The kernel provides /dev/fb*, which the boot splash draws on (QEMU's virt machine has no display).
+    expect_lines(console, "awk '$2 == \"fb\" { print \"fb-major-\" $1 }' /proc/devices", b"fb-major-29")
     # Without a framebuffer the boot splash exits at once, and stopping it then does nothing.
     expect_lines(console, "systemctl show -P Result gizlet-splash; "
                           "journalctl -b -o cat -u gizlet-splash | grep -x 'gizlet-splash: no framebuffer; nothing to show'; "
