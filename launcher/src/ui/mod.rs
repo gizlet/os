@@ -437,6 +437,9 @@ impl Ui {
         if app.dialog.is_some() {
             overlays::dialog(p, app);
         }
+        if app.cast_pin.is_some() {
+            overlays::cast_pin(p, app);
+        }
         if app.keyboard.is_some() {
             overlays::keyboard(p, app);
         }

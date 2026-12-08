@@ -360,8 +360,18 @@ pub fn choose_a2dp_pcm(pcms: &[BluealsaPcm], preferred_mac: Option<&str>, existi
 /// Refreshes `/run/gizlet-asound.conf` to match a connected BlueALSA A2DP
 /// speaker (preferring `preferred_mac`, then the already-routed speaker, then
 /// the first connected sink) or deletes it when no speaker is connected or the
-/// card lacks BlueALSA audio support.
+/// card lacks BlueALSA audio support. Preserves the file while screen casting
+/// actively owns system audio routing.
 pub fn sync_audio_output_prefer(device_dir: &Path, preferred_mac: Option<&str>) -> Option<BluealsaPcm> {
+    if crate::cast::audio_owns_asound_conf(device_dir) {
+        return None;
+    }
+    sync_audio_output_force(device_dir, preferred_mac)
+}
+
+/// Unconditionally refreshes `/run/gizlet-asound.conf` to match Bluetooth or
+/// onboard audio (called by `gizlet-castd` when tearing down cast audio).
+pub fn sync_audio_output_force(device_dir: &Path, preferred_mac: Option<&str>) -> Option<BluealsaPcm> {
     if !current_audio_ready(device_dir) {
         let _ = sync_asound_conf_at(Path::new(ASOUND_CONF), None);
         return None;
@@ -539,6 +549,13 @@ Device 22:33:44:55:66:77 (public)
         assert_eq!(choose_a2dp_pcm(&pcms, None, Some("22:22:22:22:22:22")).unwrap().mac, "22:22:22:22:22:22");
         assert_eq!(choose_a2dp_pcm(&pcms, None, Some("33:33:33:33:33:33")).unwrap().mac, "11:11:11:11:11:11");
         assert_eq!(choose_a2dp_pcm(&[], None, None), None);
+
+        // Cast audio ownership arbitration: while gizlet-castd owns gizlet-asound.conf,
+        // bluetooth sync_audio_output_prefer must preserve it rather than clobbering it.
+        let cast_conf = crate::cast::audio::asound_conf_content("客厅的小米电视 S85", crate::cast::CastAudioMode::TvOnly);
+        fs::write(&conf, &cast_conf).unwrap();
+        assert!(crate::cast::audio::is_cast_asound_conf(&cast_conf));
+        assert_eq!(parse_asound_conf_mac(&cast_conf), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

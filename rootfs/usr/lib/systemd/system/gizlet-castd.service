@@ -1,0 +1,12 @@
+[Unit]
+Description=Gizlet screen casting daemon
+After=gizlet-data.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/gizlet/launcher-release start --castd
+Nice=10
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+SyslogIdentifier=gizlet-castd

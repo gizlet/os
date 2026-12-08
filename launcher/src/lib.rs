@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod apps;
 pub mod bluetooth;
+pub mod cast;
 pub mod cli;
 pub mod inbox;
 pub mod input_resolve;

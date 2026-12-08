@@ -2,6 +2,7 @@
 
 use crate::ai_ui::{AiUi, Provider};
 use crate::apps::{self, Library};
+use crate::cast_ui::{CastToast, CastUi};
 use crate::clock;
 use crate::i18n::{human_size, T};
 use crate::input::{Action, Input, TextInput};
@@ -15,6 +16,7 @@ use crate::system::{
     AUTO_TIME_ZONE,
 };
 use crate::zones::{Zone, ZONES};
+use gizlet_launcher::cast::{CastAudioMode, CastDevice, CastPhase, CastQuality};
 use gizlet_launcher::inbox;
 use gizlet_launcher::network::{self, Kind as LinkKind};
 use gizlet_launcher::ota::{self, jobs};
@@ -279,6 +281,11 @@ pub enum ItemId {
     PrinterAdd(String),
     PrinterSearch,
     PrinterAddress,
+    CastDevice(String),
+    CastScan,
+    CastDisconnect,
+    CastQuality,
+    CastAudioMode,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -298,6 +305,8 @@ pub enum ItemValue {
     Network { signal: u8, secured: bool, status: Option<String> },
     /// A Bluetooth device row with its device-kind icon and connection status.
     Bluetooth { kind: DeviceKind, status: String, highlight: bool, busy: bool },
+    /// An AirPlay screen row with a display-cast icon and status text.
+    CastDevice { status: String, highlight: bool, busy: bool },
     /// A level bar with its value written above it; not focusable.
     Bar { value: String, fraction: f32, warn: bool },
     /// A line with a spinner; not focusable.
@@ -808,6 +817,36 @@ fn simulated_services() -> Vec<Service> {
     ]
 }
 
+/// 4-digit D-pad PIN prompt shown when pairing with an AirPlay 2 receiver.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastPinModal {
+    pub device_id: String,
+    pub device_name: String,
+    pub digits: [u8; 4],
+    pub cursor: usize,
+    pub opened: f64,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+impl CastPinModal {
+    fn new(device: CastDevice, opened: f64) -> Self {
+        CastPinModal {
+            device_id: device.id,
+            device_name: device.name,
+            digits: [0; 4],
+            cursor: 0,
+            opened,
+            submitting: false,
+            error: None,
+        }
+    }
+
+    pub fn code(&self) -> String {
+        format!("{}{}{}{}", self.digits[0], self.digits[1], self.digits[2], self.digits[3])
+    }
+}
+
 /// Where the focus is, to hear it move.
 #[derive(Clone, Debug, PartialEq)]
 struct Place {
@@ -818,6 +857,7 @@ struct Place {
     dialog: Option<usize>,
     /// The keyboard's key and layout, and how much is typed.
     keyboard: Option<(usize, usize, bool, bool, usize)>,
+    cast_pin: Option<(usize, [u8; 4])>,
     store: (usize, usize, Option<DetailFocus>, Option<usize>, usize),
 }
 
@@ -859,6 +899,8 @@ pub struct App {
     power_after_update: Option<PowerAction>,
     pub services: ServicesUi,
     pub printers: PrintersUi,
+    pub cast: CastUi,
+    pub cast_pin: Option<CastPinModal>,
     pub store: Storefront,
     pub ai: AiUi,
     /// Remote Connection's web page.
@@ -1019,6 +1061,8 @@ impl App {
             power_after_update: None,
             services: ServicesUi::new(prefix.clone()),
             printers: PrintersUi::new(prefix.clone()),
+            cast: CastUi::new(prefix.clone()),
+            cast_pin: None,
             ai: AiUi::new(prefix.clone()),
             remote: RemoteUi::new(prefix.clone()),
             profiles: ProfilesUi::read(&prefix),
@@ -1155,6 +1199,7 @@ impl App {
     pub fn animating(&self) -> bool {
         self.dialog.is_some()
             || self.keyboard.is_some()
+            || self.cast_pin.is_some()
             || !self.toasts.is_empty()
             || self.page() == Page::ButtonTest
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
@@ -1163,6 +1208,7 @@ impl App {
                 Category::Network => self.source_work.is_some(),
                 Category::Account => self.ai.busy() || self.store.signing_in.is_some(),
                 Category::Ssh => self.remote.busy(),
+                Category::Display => self.cast.scanning || self.cast.busy || self.cast.is_connecting() || self.cast.status.phase == CastPhase::Reconnecting,
                 Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site()),
                 _ => false,
             })
@@ -1219,6 +1265,7 @@ impl App {
             settings: (self.focus.category, self.focus.item, self.focus.in_content),
             dialog: self.dialog.as_ref().map(|d| d.focus),
             keyboard: self.keyboard.as_ref().map(|k| (k.row, k.col, k.shift, k.symbols, k.text.chars().count())),
+            cast_pin: self.cast_pin.as_ref().map(|p| (p.cursor, p.digits)),
             store: (
                 self.store.tab,
                 self.store.col(),
@@ -1239,10 +1286,12 @@ impl App {
         }
         let opened = after.depth > before.depth
             || (after.dialog.is_some() && before.dialog.is_none())
-            || (after.keyboard.is_some() && before.keyboard.is_none());
+            || (after.keyboard.is_some() && before.keyboard.is_none())
+            || (after.cast_pin.is_some() && before.cast_pin.is_none());
         let closed = after.depth < before.depth
             || (after.dialog.is_none() && before.dialog.is_some())
-            || (after.keyboard.is_none() && before.keyboard.is_some());
+            || (after.keyboard.is_none() && before.keyboard.is_some())
+            || (after.cast_pin.is_none() && before.cast_pin.is_some());
         let chose = input.pressed(Action::A) || input.pressed(Action::Start) || input.text.contains(&TextInput::Submit);
         let sfx = if opened || (closed && chose) {
             Sfx::Confirm
@@ -1408,6 +1457,7 @@ impl App {
         }
         self.update_services();
         self.update_printers();
+        self.update_cast();
         self.update_store();
         self.update_inbox();
         self.update_details();
@@ -1569,6 +1619,113 @@ impl App {
         if changed {
             self.revision += 1;
             self.refocus(focused);
+        }
+    }
+
+    /// Keeps Settings → Display screen-cast state current and handles daemon replies.
+    fn update_cast(&mut self) {
+        let display_open = self.page() == Page::Settings && self.focus.in_content && self.focused_category() == Category::Display;
+        if display_open && !self.cast.is_casting() && !self.cast.is_connecting() && self.cast.devices.is_none() && !self.cast.scanning {
+            self.cast.scan();
+        }
+        let focused = if display_open { self.focused_item() } else { None };
+        let poll = self.cast.poll(self.time, display_open);
+        if poll.audio_changed {
+            self.audio_reset = true;
+        }
+        if let Some(dev) = poll.open_pin {
+            self.cast_pin = Some(CastPinModal::new(dev, self.time));
+        }
+        if poll.close_pin {
+            self.cast_pin = None;
+        }
+        if poll.pin_error.is_some() {
+            let err_text = self.t(T::CastPinWrong).to_string();
+            if let Some(pin) = &mut self.cast_pin {
+                pin.submitting = false;
+                pin.error = Some(err_text);
+            }
+        }
+        if let Some(toast) = poll.toast {
+            let l = self.lang();
+            let text = match toast {
+                CastToast::Connected(name) => T::CastConnected.fmt(l, &[&name]),
+                CastToast::Disconnected => self.t(T::CastDisconnected).into(),
+                CastToast::Failed(error) => T::Failed.fmt(l, &[&error]),
+            };
+            self.toast(text);
+        }
+        if poll.changed {
+            self.revision += 1;
+            self.refocus(focused);
+        }
+    }
+
+    fn cast_pin_input(&mut self, input: &Input) {
+        let mut submit_code = None;
+        let mut cancel = false;
+        if let Some(pin) = &mut self.cast_pin {
+            if pin.submitting {
+                if input.pressed(Action::B) {
+                    cancel = true;
+                }
+            } else {
+                for &a in &input.pressed {
+                    match a {
+                        Action::Up => {
+                            pin.digits[pin.cursor] = (pin.digits[pin.cursor] + 1) % 10;
+                            pin.error = None;
+                        }
+                        Action::Down => {
+                            pin.digits[pin.cursor] = (pin.digits[pin.cursor] + 9) % 10;
+                            pin.error = None;
+                        }
+                        Action::Left => {
+                            pin.cursor = pin.cursor.saturating_sub(1);
+                        }
+                        Action::Right => {
+                            pin.cursor = (pin.cursor + 1).min(3);
+                        }
+                        Action::A | Action::Start => {
+                            pin.submitting = true;
+                            pin.error = None;
+                            submit_code = Some((pin.device_id.clone(), pin.code()));
+                        }
+                        Action::B => {
+                            cancel = true;
+                        }
+                        _ => {}
+                    }
+                }
+                for text in &input.text {
+                    match text {
+                        TextInput::Char(ch) if ch.is_ascii_digit() => {
+                            pin.digits[pin.cursor] = (*ch as u8) - b'0';
+                            pin.cursor = (pin.cursor + 1).min(3);
+                            pin.error = None;
+                        }
+                        TextInput::Backspace => {
+                            pin.digits[pin.cursor] = 0;
+                            pin.cursor = pin.cursor.saturating_sub(1);
+                            pin.error = None;
+                        }
+                        TextInput::Submit => {
+                            pin.submitting = true;
+                            pin.error = None;
+                            submit_code = Some((pin.device_id.clone(), pin.code()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if cancel {
+            self.cast_pin = None;
+            self.cast.cancel_pin();
+            self.revision += 1;
+        } else if let Some((device_id, code)) = submit_code {
+            self.cast.submit_pin(device_id, code);
+            self.revision += 1;
         }
     }
 
@@ -2117,6 +2274,10 @@ impl App {
         }
         if self.keyboard.is_some() {
             self.keyboard_input(input);
+            return true;
+        }
+        if self.cast_pin.is_some() {
+            self.cast_pin_input(input);
             return true;
         }
         if self.dialog.is_some() {
@@ -3187,6 +3348,22 @@ impl App {
                                 self.ui_sound(Sfx::Move);
                             }
                         }
+                        Some((ItemId::CastQuality, _)) => {
+                            let quality = if a == Action::Left { CastQuality::Smooth } else { CastQuality::Standard };
+                            if self.cast.config.quality != quality {
+                                self.cast.set_quality(quality);
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Move);
+                            }
+                        }
+                        Some((ItemId::CastAudioMode, _)) => {
+                            let mode = if a == Action::Left { CastAudioMode::TvOnly } else { CastAudioMode::Both };
+                            if self.cast.config.audio_mode != mode {
+                                self.cast.set_audio_mode(mode);
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Move);
+                            }
+                        }
                         Some((ItemId::PrintPaper, _)) => {
                             self.cycle_paper(step as i32);
                             self.ui_sound(Sfx::Move);
@@ -3223,6 +3400,12 @@ impl App {
                 }
                 Action::Y if self.focused_category() == Category::Usb => {
                     self.system.send(Request::Refresh);
+                }
+                Action::X if self.focused_category() == Category::Display => {
+                    if !self.cast.is_casting() && !self.cast.is_connecting() && !self.cast.scanning {
+                        self.cast.scan();
+                        self.revision += 1;
+                    }
                 }
                 Action::X => {
                     if let Some(ItemId::WifiNetwork(ssid)) = item.as_ref().map(|i| &i.id) {
@@ -3503,6 +3686,36 @@ impl App {
                 }
             }
             ItemId::Theme => self.toggle_theme(),
+            ItemId::CastDevice(id) => {
+                if let Some(dev) = self.cast.devices.iter().flatten().find(|d| &d.id == id).cloned() {
+                    self.cast.connect(dev);
+                    self.revision += 1;
+                }
+            }
+            ItemId::CastScan => {
+                self.cast.scan();
+                self.revision += 1;
+            }
+            ItemId::CastDisconnect => {
+                self.cast.disconnect();
+                self.revision += 1;
+            }
+            ItemId::CastQuality => {
+                let next = match self.cast.config.quality {
+                    CastQuality::Smooth => CastQuality::Standard,
+                    CastQuality::Standard => CastQuality::Smooth,
+                };
+                self.cast.set_quality(next);
+                self.revision += 1;
+            }
+            ItemId::CastAudioMode => {
+                let next = match self.cast.config.audio_mode {
+                    CastAudioMode::TvOnly => CastAudioMode::Both,
+                    CastAudioMode::Both => CastAudioMode::TvOnly,
+                };
+                self.cast.set_audio_mode(next);
+                self.revision += 1;
+            }
             ItemId::SleepAfter => self.cycle_sleep_after(false, 1),
             ItemId::SleepAfterCharging => self.cycle_sleep_after(true, 1),
             ItemId::BatteryPercent => {
@@ -4178,9 +4391,86 @@ impl App {
                     Theme::Light => t(T::ThemeLight),
                 };
                 items.push(Item::new(ItemId::Theme, t(T::ThemeLabel), ItemValue::Choice(theme)));
+
+                items.push(Item::section(t(T::CastSection)));
+                let quality_label = match self.cast.config.quality {
+                    CastQuality::Smooth => t(T::CastQualitySmooth),
+                    CastQuality::Standard => t(T::CastQualityStandard),
+                };
+                let audio_label = match self.cast.config.audio_mode {
+                    CastAudioMode::TvOnly => t(T::CastAudioTvOnly),
+                    CastAudioMode::Both => t(T::CastAudioBoth),
+                };
+                if let Some(dev) = self.cast.active_device() {
+                    let reconnecting = self.cast.status.phase == CastPhase::Reconnecting;
+                    let status = if reconnecting { t(T::CastReconnecting) } else { t(T::CastCasting) };
+                    items.push(Item::new(
+                        ItemId::None,
+                        dev.name.clone(),
+                        ItemValue::CastDevice {
+                            status: status.into(),
+                            highlight: !reconnecting,
+                            busy: reconnecting,
+                        },
+                    ));
+                    if !self.cast.status.audio_active {
+                        items.push(Item::info(t(T::CastVideoOnly), t(T::CastVideoOnlyHint)));
+                    }
+                    items.push(Item::new(ItemId::CastQuality, t(T::CastQuality), ItemValue::Choice(quality_label.into())));
+                    items.push(Item::new(ItemId::CastAudioMode, t(T::CastAudioMode), ItemValue::Choice(audio_label.into())));
+                    items.push(Item::new(ItemId::CastDisconnect, t(T::CastDisconnect), ItemValue::Button));
+                } else if self.cast.is_connecting() {
+                    let name = self
+                        .cast
+                        .connecting_id
+                        .as_deref()
+                        .and_then(|id| self.cast.devices.iter().flatten().find(|d| d.id == id))
+                        .map(|d| d.name.as_str())
+                        .or_else(|| self.cast.status.device.as_ref().map(|d| d.name.as_str()))
+                        .unwrap_or("AirPlay");
+                    items.push(Item::new(ItemId::None, T::CastConnecting.fmt(l, &[name]), ItemValue::Busy));
+                    items.push(Item::new(ItemId::CastDisconnect, t(T::CastCancelConnect), ItemValue::Button));
+                } else {
+                    if self.cast.scanning {
+                        items.push(Item::new(ItemId::None, t(T::CastScanning), ItemValue::Busy));
+                    }
+                    match &self.cast.devices {
+                        Some(list) if !list.is_empty() => {
+                            for dev in list {
+                                let status = if self.cast.connecting_id.as_deref() == Some(dev.id.as_str()) {
+                                    t(T::CastConnectingShort)
+                                } else if dev.requires_pin && !self.cast.is_paired(dev) {
+                                    t(T::CastPinNeeded)
+                                } else {
+                                    t(T::CastDirect)
+                                };
+                                items.push(Item::new(
+                                    ItemId::CastDevice(dev.id.clone()),
+                                    dev.name.clone(),
+                                    ItemValue::CastDevice {
+                                        status: status.into(),
+                                        highlight: false,
+                                        busy: self.cast.connecting_id.as_deref() == Some(dev.id.as_str()),
+                                    },
+                                ));
+                            }
+                        }
+                        Some(_) if !self.cast.scanning => {
+                            items.push(Item::notice(t(T::CastEmpty), t(T::CastEmptyBody)));
+                        }
+                        _ => {}
+                    }
+                    if !self.cast.scanning {
+                        items.push(Item::new(ItemId::CastScan, t(T::CastScan), ItemValue::Button));
+                    }
+                    items.push(Item::new(ItemId::CastQuality, t(T::CastQuality), ItemValue::Choice(quality_label.into())));
+                    items.push(Item::new(ItemId::CastAudioMode, t(T::CastAudioMode), ItemValue::Choice(audio_label.into())));
+                }
             }
             Category::Sound => {
-                if let Ok(bt) = &snap.bluetooth {
+                if let Some(cast_name) = self.cast.active_audio_name() {
+                    items.push(Item::info(t(T::AudioOutput), cast_name.to_string()));
+                } else if let Ok(bt) = &snap.bluetooth {
                     if let Some(speaker) = bt.audio_speaker() {
                         items.push(Item::info(t(T::AudioOutput), speaker.name.clone()));
                     }
@@ -4890,7 +5180,23 @@ mod tests {
         let mut app = App::with_prefix(prefix.clone(), None);
         app.snapshot = Some(crate::system::probe(prefix.clone()));
         let ids: Vec<ItemId> = app.settings_items(Category::Display).into_iter().map(|item| item.id).filter(|id| *id != ItemId::None).collect();
-        assert!(ids == [ItemId::Brightness, ItemId::Theme] || ids == [ItemId::Theme], "{ids:?}");
+        let expected_with_brightness = vec![
+            ItemId::Brightness,
+            ItemId::Theme,
+            ItemId::CastScan,
+            ItemId::CastQuality,
+            ItemId::CastAudioMode,
+        ];
+        let expected_without_brightness = vec![
+            ItemId::Theme,
+            ItemId::CastScan,
+            ItemId::CastQuality,
+            ItemId::CastAudioMode,
+        ];
+        assert!(
+            ids == expected_with_brightness || ids == expected_without_brightness,
+            "{ids:?}"
+        );
 
         app.focus.category = app.categories().iter().position(|category| *category == Category::Display).unwrap();
         app.focus.in_content = true;
@@ -6368,6 +6674,102 @@ mod tests {
         let refresh_btn = Item::new(ItemId::UsbRefresh, app.t(T::Refresh), ItemValue::Button);
         app.activate(&refresh_btn);
         assert_eq!(requests.try_recv().ok(), Some(Request::Refresh));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn screen_cast_ui_handles_scan_connect_pin_quality_and_sound_output() {
+        use gizlet_launcher::cast::CastConfig;
+
+        let prefix = test_prefix("screen-cast");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+        app.cast.set_simulated_for_test(crate::cast_ui::simulated_devices());
+        app.push(Page::Settings);
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Display).unwrap();
+        app.focus.in_content = true;
+
+        // 1. Display shows Screen Cast section with AirPlay 1 (direct) & AirPlay 2 (PIN) screens.
+        let items = app.settings_items(Category::Display);
+        assert!(items.contains(&Item::section(app.t(T::CastSection))));
+        let tv_idx = items
+            .iter()
+            .position(|i| i.id == ItemId::CastDevice("11:22:33:44:55:66".into()))
+            .expect("Xiaomi TV listed in Display");
+        let mac_idx = items
+            .iter()
+            .position(|i| i.id == ItemId::CastDevice("AA:BB:CC:DD:EE:02".into()))
+            .expect("MacBook Pro listed in Display");
+        assert!(matches!(&items[tv_idx].value, ItemValue::CastDevice { status, .. } if status == app.t(T::CastDirect)));
+        assert!(matches!(&items[mac_idx].value, ItemValue::CastDevice { status, .. } if status == app.t(T::CastPinNeeded)));
+
+        // 2. Selecting AirPlay 1 connects immediately without PIN and routes Sound output to the TV.
+        app.focus.item = tv_idx;
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(app.cast.is_casting());
+        assert!(app.cast_pin.is_none());
+        assert!(app.take_audio_reset(), "cast audio start triggers sound player reset");
+        let sound_items = app.settings_items(Category::Sound);
+        assert!(sound_items.contains(&Item::info(app.t(T::AudioOutput), "客厅的小米电视 S85")));
+
+        // 3. Left/Right on CastQuality and CastAudioMode persist across restarts.
+        let display_casting = app.settings_items(Category::Display);
+        let q_idx = display_casting.iter().position(|i| i.id == ItemId::CastQuality).unwrap();
+        app.focus.item = q_idx;
+        app.settings_input(&press(Action::Right));
+        assert_eq!(app.cast.config.quality, CastQuality::Standard);
+        assert_eq!(CastConfig::load(&prefix).quality, CastQuality::Standard);
+
+        let a_idx = display_casting.iter().position(|i| i.id == ItemId::CastAudioMode).unwrap();
+        app.focus.item = a_idx;
+        app.settings_input(&press(Action::Right));
+        assert_eq!(app.cast.config.audio_mode, CastAudioMode::Both);
+        assert_eq!(CastConfig::load(&prefix).audio_mode, CastAudioMode::Both);
+
+        // 4. Disconnecting returns to idle and resets audio output back off cast.
+        let disc_idx = display_casting.iter().position(|i| i.id == ItemId::CastDisconnect).unwrap();
+        app.focus.item = disc_idx;
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(!app.cast.is_casting());
+        assert!(app.take_audio_reset(), "cast audio stop triggers sound player reset");
+
+        // 5. Selecting AirPlay 2 opens the 4-digit PIN modal; wrong code 0000 shows error; 1000 succeeds.
+        let items = app.settings_items(Category::Display);
+        app.focus.item = items.iter().position(|i| i.id == ItemId::CastDevice("AA:BB:CC:DD:EE:02".into())).unwrap();
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(app.cast_pin.is_some(), "AirPlay 2 opens 4-digit PIN modal");
+
+        // Submit default 0000 -> rejected in simulation
+        app.handle_input(&press(Action::A), 0.016);
+        app.update_cast();
+        assert!(app.cast_pin.as_ref().and_then(|p| p.error.as_ref()).is_some());
+        assert!(!app.cast.is_casting());
+
+        // Adjust first digit to 1 (1000) and confirm -> paired & casting!
+        app.handle_input(&press(Action::Up), 0.016);
+        assert_eq!(app.cast_pin.as_ref().unwrap().code(), "1000");
+        app.handle_input(&press(Action::A), 0.016);
+        app.update_cast();
+        assert!(app.cast_pin.is_none());
+        assert!(app.cast.is_casting());
+        assert_eq!(app.cast.active_device().unwrap().name, "idy's MacBook Pro");
+
+        // 6. Disconnect and reconnect to the same AirPlay 2 screen -> skips PIN modal!
+        app.cast.disconnect();
+        app.update_cast();
+        assert!(!app.cast.is_casting());
+        let items = app.settings_items(Category::Display);
+        let mac_idx = items.iter().position(|i| i.id == ItemId::CastDevice("AA:BB:CC:DD:EE:02".into())).unwrap();
+        assert!(matches!(&items[mac_idx].value, ItemValue::CastDevice { status, .. } if status == app.t(T::CastDirect)));
+        app.focus.item = mac_idx;
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(app.cast_pin.is_none(), "paired AirPlay 2 screen reconnects without PIN");
+        assert!(app.cast.is_casting());
 
         let _ = std::fs::remove_dir_all(prefix);
     }

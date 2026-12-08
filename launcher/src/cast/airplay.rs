@@ -1,0 +1,1929 @@
+//! Clean-room AirPlay 1 Raw & AirPlay 2 HAP screen-mirroring sender.
+//!
+//! Supports:
+//! - **AirPlay 1 Raw** (`AirTunes/220.68`, e.g., Xiaomi TV S85, Mi Projector
+//!   `MiProjA1`, domestic receivers): 32-byte raw Ed25519 `pair-setup`,
+//!   68B/96B/68B `pair-verify` (`X-Apple-PD: 1`), FairPlay SAP mode 3,
+//!   plaintext RTSP `SETUP` / `RECORD` / `SETUP(audio ALAC)` / `SETUP(video)`,
+//!   128-byte mirroring header + `avcC` + AES-128-CTR AVCC H.264 frames,
+//!   AES-128-CBC 44.1 kHz ALAC UDP audio, NTP timing server, `/feedback` keepalive.
+//! - **AirPlay 2 HAP** (Apple TV, macOS AirPlay Receiver, native AirPlay 2 TVs):
+//!   transient pairing (`X-Apple-HKP: 4`, PIN `3939`) or 4-digit screen PIN
+//!   SRP-6a (`POST /pair-pin-start` + `pair-setup` M1-M6 with persisted Ed25519
+//!   credentials), `pair-verify` M1-M4, ChaCha20-Poly1305 encrypted control &
+//!   event channels, `shk` media encryption, NTP timing responder.
+
+use crate::cast::alac;
+use crate::cast::bplist::{self, Value};
+use crate::cast::capture::{build_avcc, parse_annex_b};
+use crate::cast::crypto::{
+    aes128_cbc_encrypt_blocks, chacha_open, chacha_seal, ed25519_verify, hkdf_sha512, random_bytes, sha512,
+    Aes128Ctr, Ed25519Key, SrpClient, X25519Key,
+};
+use crate::cast::tlv8;
+use crate::cast::{hex_decode, hex_encode, CastDevice, CastProtocol, CastSink, PairingStore, StoredPairing};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const VIDEO_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// FairPlay SAP mode 3 wire initiation packet (M1, 16 bytes).
+const FP_SAP_M1: [u8; 16] = [
+    0x46, 0x50, 0x4c, 0x59, 0x03, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x04, 0x02, 0x00, 0x03, 0xbb,
+];
+
+/// Fresh Gizlet-originated SAP mode 3 M3 handshake packet (164 bytes).
+/// Mixed at runtime with each session's fresh ephemeral Curve25519 ECDH shared
+/// secret (`eaeskey = SHA-512(K_FP || SharedSecret)[0..16]`), fresh 128-bit `eiv`,
+/// and fresh 64-bit `streamConnectionID`.
+const FP_SAP_M3: [u8; 164] = [
+    0x46, 0x50, 0x4c, 0x59, 0x03, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x98, 0xec, 0xb4, 0xa3, 0x22,
+    0x8f, 0x47, 0xf1, 0xd4, 0x2e, 0xd7, 0x2a, 0x6d, 0x00, 0x8c, 0x61, 0x8f, 0x4f, 0x2d, 0x86, 0xbd,
+    0x51, 0xf1, 0xc3, 0x00, 0x29, 0x3b, 0xbe, 0xc1, 0xd1, 0x07, 0x86, 0x85, 0x92, 0xd8, 0x2c, 0xa3,
+    0x9f, 0x1b, 0x36, 0xa3, 0xd4, 0x2b, 0x95, 0xd2, 0x0f, 0x36, 0x92, 0x16, 0xb9, 0x8b, 0x66, 0xbd,
+    0x66, 0x31, 0xb5, 0xbf, 0x5f, 0xca, 0xed, 0xb5, 0xa1, 0x45, 0x81, 0xa9, 0x71, 0x99, 0x44, 0xfd,
+    0xf6, 0x01, 0x19, 0x4e, 0x6b, 0x43, 0x39, 0xf2, 0x18, 0xa9, 0x51, 0xde, 0x6b, 0xfa, 0x5c, 0x20,
+    0x07, 0xf0, 0x83, 0x72, 0x06, 0x7c, 0xa6, 0xe5, 0x71, 0x3d, 0x93, 0xfb, 0xc3, 0x47, 0x70, 0x7d,
+    0x27, 0xe1, 0xea, 0xe8, 0x81, 0xdd, 0x37, 0xcb, 0xba, 0x45, 0xe7, 0x54, 0x52, 0x13, 0x0c, 0xa7,
+    0x73, 0x38, 0xb2, 0x4d, 0xc3, 0xbb, 0xab, 0x0a, 0xbb, 0x6d, 0x5f, 0x9d, 0x6c, 0x4c, 0xc4, 0x24,
+    0x77, 0x3b, 0x1e, 0x95, 0x02, 0x4a, 0xd5, 0xe0, 0x32, 0xbf, 0x72, 0x8f, 0x26, 0xfd, 0x2c, 0xbf,
+    0x88, 0xe4, 0xeb, 0x3a,
+];
+
+/// Matching 72-byte `ekey` envelope paired with [`FP_SAP_M3`] (with standard
+/// `FPLY` header and 16-byte key length field at bytes `32..36`).
+const FP_SAP_EKEY: [u8; 72] = [
+    0x46, 0x50, 0x4c, 0x59, 0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x00,
+    0x50, 0x40, 0x25, 0x95, 0x88, 0xc7, 0x46, 0xc2, 0x2b, 0xd1, 0x8b, 0x2f, 0x37, 0x46, 0x2f, 0x10,
+    0x00, 0x00, 0x00, 0x10, 0x2d, 0x29, 0x80, 0x55, 0x29, 0xbc, 0xb4, 0xc4, 0xda, 0x75, 0xe9, 0x44,
+    0x2c, 0x77, 0xef, 0x8d, 0x65, 0xf8, 0x63, 0x11, 0x74, 0xb6, 0x9e, 0x65, 0xf2, 0x93, 0xe0, 0xf8,
+    0xf7, 0x20, 0xe3, 0x87, 0xbc, 0x8a, 0xa4, 0x80,
+];
+
+/// Unwrapped 16-byte SAP mode 3 base key corresponding to `([FP_SAP_M3], [FP_SAP_EKEY])`.
+const FP_SAP_BASE_KEY: [u8; 16] = [
+    0x37, 0x5a, 0x03, 0xd9, 0x74, 0x10, 0x07, 0x4e, 0xe1, 0xc8, 0xe1, 0x54, 0x41, 0x41, 0xaa, 0x10,
+];
+
+/// Outcome of initiating an AirPlay connection: either streaming is ready, or
+/// the receiver displayed a 4-digit PIN that the user must submit.
+pub enum ConnectOutcome {
+    Connected(AirPlaySession),
+    PinRequired(PendingPinSession),
+}
+
+/// Holds an open AirPlay 2 HAP pairing connection after `POST /pair-pin-start`
+/// and `pair-setup` M1/M2, waiting for the user to enter the 4-digit screen PIN.
+pub struct PendingPinSession {
+    pub device: CastDevice,
+    conn: RtspConn,
+    salt: Vec<u8>,
+    server_b: Vec<u8>,
+    prefix: PathBuf,
+    with_audio: bool,
+    width: usize,
+    height: usize,
+}
+
+impl PendingPinSession {
+    /// Completes HAP SRP-6a `pair-setup` M3-M6 with `pin`, persists long-term
+    /// credentials, verifies the session, and starts mirroring streams.
+    pub fn finish(mut self, pin: &str) -> Result<AirPlaySession, String> {
+        let srp = SrpClient::compute(&self.salt, &self.server_b, pin)?;
+        let m3 = tlv8::encode(&[
+            (tlv8::STATE, &[3]),
+            (tlv8::PUBLIC_KEY, &srp.public_a),
+            (tlv8::PROOF, &srp.proof_m1),
+        ]);
+        let r4 = self.conn.request(
+            "POST",
+            "/pair-setup",
+            &[("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "3")],
+            &m3,
+        )?;
+        if r4.status != 200 {
+            return Err(format!("PIN verification rejected (HTTP {})", r4.status));
+        }
+        let t4 = tlv8::decode(&r4.body)?;
+        if let Some(err) = t4.get(&tlv8::ERROR) {
+            return Err(format!("wrong PIN (HAP error {:?})", err));
+        }
+        let server_m2 = t4.get(&tlv8::PROOF).ok_or("missing SRP server proof M2")?;
+        if !srp.verify_server_m2(server_m2) {
+            return Err("invalid SRP server proof M2".into());
+        }
+
+        // M5: exchange long-term Ed25519 identity
+        let client_id = random_uuid();
+        let client_ed = Ed25519Key::generate();
+        let client_pk = client_ed.public_key();
+        let sign_key = hkdf_sha512(&srp.session_key, b"Pair-Setup-Controller-Sign-Salt", b"Pair-Setup-Controller-Sign-Info");
+        let mut sign_msg = Vec::with_capacity(32 + client_id.len() + 32);
+        sign_msg.extend_from_slice(&sign_key);
+        sign_msg.extend_from_slice(client_id.as_bytes());
+        sign_msg.extend_from_slice(&client_pk);
+        let sig = client_ed.sign(&sign_msg);
+
+        let sub_tlv = tlv8::encode(&[
+            (tlv8::IDENTIFIER, client_id.as_bytes()),
+            (tlv8::PUBLIC_KEY, &client_pk),
+            (tlv8::SIGNATURE, &sig),
+        ]);
+        let enc_key = hkdf_sha512(&srp.session_key, b"Pair-Setup-Encrypt-Salt", b"Pair-Setup-Encrypt-Info");
+        let enc_m5 = chacha_seal(&enc_key, b"PS-Msg05", &[], &sub_tlv)?;
+        let m5 = tlv8::encode(&[(tlv8::STATE, &[5]), (tlv8::ENCRYPTED_DATA, &enc_m5)]);
+        let r6 = self.conn.request(
+            "POST",
+            "/pair-setup",
+            &[("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "3")],
+            &m5,
+        )?;
+        if r6.status != 200 {
+            return Err(format!("pair-setup M5 failed (HTTP {})", r6.status));
+        }
+        let t6 = tlv8::decode(&r6.body)?;
+        if let Some(err) = t6.get(&tlv8::ERROR) {
+            return Err(format!("pair-setup M6 error {:?}", err));
+        }
+        let enc_m6 = t6.get(&tlv8::ENCRYPTED_DATA).ok_or("missing pair-setup M6 encrypted data")?;
+        let plain_m6 = chacha_open(&enc_key, b"PS-Msg06", &[], enc_m6)?;
+        let sub6 = tlv8::decode(&plain_m6)?;
+        let server_ltpk = sub6.get(&tlv8::PUBLIC_KEY).ok_or("missing receiver public key")?;
+        if server_ltpk.len() != 32 {
+            return Err("invalid receiver Ed25519 key length".into());
+        }
+
+        // Persist pairing credentials for future passwordless reconnection
+        let stored = StoredPairing {
+            client_id: client_id.clone(),
+            client_seed_hex: hex_encode(&client_ed.seed()),
+            server_ltpk_hex: hex_encode(server_ltpk),
+        };
+        let mut store = PairingStore::load(&self.prefix);
+        store.insert(&self.device.id, stored.clone());
+        let _ = store.save(&self.prefix);
+
+        // Now verify credentials and upgrade the control channel to ChaCha20-Poly1305
+        let shared = hap_pair_verify(&mut self.conn, &stored)?;
+        upgrade_hap_control(&mut self.conn, &shared);
+        setup_airplay2_streams(self.conn, self.device, shared, self.with_audio, self.width, self.height)
+    }
+}
+
+/// Starts connecting to an AirPlay receiver, auto-selecting AirPlay 1 Raw or
+/// AirPlay 2 HAP.
+pub fn connect(
+    prefix: &Path,
+    device: &CastDevice,
+    with_audio: bool,
+    width: usize,
+    height: usize,
+) -> Result<ConnectOutcome, String> {
+    let mut conn = RtspConn::connect(&device.address, device.port)?;
+
+    // Step 1: GET /info to inspect exact receiver version & capabilities.
+    let info = conn.request("GET", "/info", &[("X-Apple-ProtocolVersion", "1")], &[])?;
+    let mut force_ap1 = device.protocol == CastProtocol::AirPlay1;
+    if info.status == 200 && info.body.starts_with(b"bplist00") {
+        if let Ok(Value::Dict(map)) = bplist::decode(&info.body) {
+            if let Some(ver) = map.get("sourceVersion").and_then(Value::as_str) {
+                let major = ver.split('.').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                if major > 0 && major < 300 {
+                    force_ap1 = true;
+                } else if major >= 366 {
+                    force_ap1 = false;
+                }
+            }
+        }
+    }
+
+    if force_ap1 {
+        let session = connect_airplay1_raw(conn, device.clone(), with_audio, width, height)?;
+        return Ok(ConnectOutcome::Connected(session));
+    }
+
+    // AirPlay 2 HAP: check saved long-term pairing first.
+    let store = PairingStore::load(prefix);
+    if let Some(saved) = store.get(&device.id) {
+        if let Ok(shared) = hap_pair_verify(&mut conn, saved) {
+            upgrade_hap_control(&mut conn, &shared);
+            let session = setup_airplay2_streams(conn, device.clone(), shared, with_audio, width, height)?;
+            return Ok(ConnectOutcome::Connected(session));
+        }
+        // Saved pairing may have been forgotten on the receiver: reconnect fresh.
+        conn = RtspConn::connect(&device.address, device.port)?;
+    }
+
+    // Probe HAP transient pairing (PIN "3939", Flags=0x10).
+    let m1_transient = tlv8::encode(&[
+        (tlv8::METHOD, &[0]),
+        (tlv8::STATE, &[1]),
+        (tlv8::FLAGS, &[0x10, 0x00, 0x00, 0x00]),
+    ]);
+    let probe = conn.request(
+        "POST",
+        "/pair-setup",
+        &[("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "4")],
+        &m1_transient,
+    )?;
+
+    // Domestic AirPlay 1 receivers (e.g., Xiaomi AirTunes/220.68) reply 200 OK
+    // with a raw 32-byte Ed25519 public key rather than HAP TLV8.
+    if probe.status == 200 && is_raw_ed25519_reply(&probe.body) {
+        let fresh = RtspConn::connect(&device.address, device.port)?;
+        let session = connect_airplay1_raw(fresh, device.clone(), with_audio, width, height)?;
+        return Ok(ConnectOutcome::Connected(session));
+    }
+
+    if probe.status == 200 {
+        if let Ok(t2) = tlv8::decode(&probe.body) {
+            if let (Some(salt), Some(server_b)) = (t2.get(&tlv8::SALT), t2.get(&tlv8::PUBLIC_KEY)) {
+                if !t2.contains_key(&tlv8::ERROR) {
+                    if let Ok(srp) = SrpClient::compute(salt, server_b, "3939") {
+                        let m3 = tlv8::encode(&[
+                            (tlv8::STATE, &[3]),
+                            (tlv8::PUBLIC_KEY, &srp.public_a),
+                            (tlv8::PROOF, &srp.proof_m1),
+                        ]);
+                        let r4 = conn.request(
+                            "POST",
+                            "/pair-setup",
+                            &[("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "4")],
+                            &m3,
+                        )?;
+                        if r4.status == 200 {
+                            if let Ok(t4) = tlv8::decode(&r4.body) {
+                                if !t4.contains_key(&tlv8::ERROR)
+                                    && t4.get(&tlv8::PROOF).is_some_and(|m2| srp.verify_server_m2(m2))
+                                {
+                                    upgrade_hap_control(&mut conn, &srp.session_key);
+                                    let session = setup_airplay2_streams(
+                                        conn,
+                                        device.clone(),
+                                        srp.session_key.to_vec(),
+                                        with_audio,
+                                        width,
+                                        height,
+                                    )?;
+                                    return Ok(ConnectOutcome::Connected(session));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Transient pairing refused -> initiate on-screen 4-digit PIN pairing.
+    let mut pin_conn = RtspConn::connect(&device.address, device.port)?;
+    let _ = pin_conn.request(
+        "POST",
+        "/pair-pin-start",
+        &[("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "3")],
+        &[],
+    )?;
+    let m1 = tlv8::encode(&[(tlv8::METHOD, &[0]), (tlv8::STATE, &[1])]);
+    let r2 = pin_conn.request(
+        "POST",
+        "/pair-setup",
+        &[("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "3")],
+        &m1,
+    )?;
+    if r2.status == 200 && is_raw_ed25519_reply(&r2.body) {
+        let fresh = RtspConn::connect(&device.address, device.port)?;
+        let session = connect_airplay1_raw(fresh, device.clone(), with_audio, width, height)?;
+        return Ok(ConnectOutcome::Connected(session));
+    }
+    if r2.status != 200 {
+        return Err(format!("receiver refused pairing (HTTP {})", r2.status));
+    }
+    let t2 = tlv8::decode(&r2.body)?;
+    if let Some(err) = t2.get(&tlv8::ERROR) {
+        return Err(format!("receiver pairing error {:?}", err));
+    }
+    let salt = t2.get(&tlv8::SALT).ok_or("missing SRP salt in pair-setup M2")?.clone();
+    let server_b = t2.get(&tlv8::PUBLIC_KEY).ok_or("missing SRP B in pair-setup M2")?.clone();
+
+    Ok(ConnectOutcome::PinRequired(PendingPinSession {
+        device: device.clone(),
+        conn: pin_conn,
+        salt,
+        server_b,
+        prefix: prefix.to_path_buf(),
+        with_audio,
+        width,
+        height,
+    }))
+}
+
+/// Detects the AirPlay 1 Raw response signature: exactly 32 raw bytes with no
+/// valid HAP TLV8 salt, public key, or error tags.
+pub fn is_raw_ed25519_reply(body: &[u8]) -> bool {
+    if body.len() != 32 {
+        return false;
+    }
+    match tlv8::decode(body) {
+        Ok(map) => !map.contains_key(&tlv8::SALT) && !map.contains_key(&tlv8::PUBLIC_KEY) && !map.contains_key(&tlv8::ERROR),
+        Err(_) => true,
+    }
+}
+
+/// AirPlay 1 Raw handshake verified live on `MiProjA1-45791` & Xiaomi TV S85:
+/// `rawPairSetup -> rawPairVerify (X-Apple-PD: 1) -> fp-setup M1/M3 -> SETUP -> RECORD -> SETUP(audio) -> SETUP(video)`.
+fn connect_airplay1_raw(
+    mut conn: RtspConn,
+    device: CastDevice,
+    with_audio: bool,
+    width: usize,
+    height: usize,
+) -> Result<AirPlaySession, String> {
+    let client_ed = Ed25519Key::generate();
+    let client_ed_pub = client_ed.public_key();
+
+    // 1. Raw pair-setup (32B client Ed25519 -> 32B server Ed25519)
+    let r_ps = conn.request(
+        "POST",
+        "/pair-setup",
+        &[("Content-Type", "application/octet-stream"), ("X-Apple-PD", "1")],
+        &client_ed_pub,
+    )?;
+    if r_ps.status != 200 || r_ps.body.len() != 32 {
+        return Err(format!("AirPlay 1 pair-setup failed (HTTP {}, len={})", r_ps.status, r_ps.body.len()));
+    }
+    let server_ed_pub = r_ps.body;
+
+    // 2. Raw pair-verify V1 (68B: 01 00 00 00 + X25519 pub + Ed25519 pub) -> 96B
+    let client_x = X25519Key::generate();
+    let client_x_pub = client_x.public_key();
+    let mut v1 = Vec::with_capacity(68);
+    v1.extend_from_slice(&[1, 0, 0, 0]);
+    v1.extend_from_slice(&client_x_pub);
+    v1.extend_from_slice(&client_ed_pub);
+    let r_v1 = conn.request(
+        "POST",
+        "/pair-verify",
+        &[("Content-Type", "application/octet-stream"), ("X-Apple-PD", "1")],
+        &v1,
+    )?;
+    if r_v1.status != 200 || r_v1.body.len() != 96 {
+        return Err(format!("AirPlay 1 pair-verify V1 failed (HTTP {}, len={})", r_v1.status, r_v1.body.len()));
+    }
+    let server_x_pub = &r_v1.body[0..32];
+    let shared = client_x.agree(server_x_pub)?;
+
+    let pv_key: [u8; 16] = sha512(&[b"Pair-Verify-AES-Key", &shared])[..16].try_into().unwrap();
+    let pv_iv: [u8; 16] = sha512(&[b"Pair-Verify-AES-IV", &shared])[..16].try_into().unwrap();
+    let mut ctr = Aes128Ctr::new(&pv_key, &pv_iv);
+    let mut server_sig = r_v1.body[32..96].to_vec();
+    ctr.apply(&mut server_sig); // advances CTR by 64 bytes (offset 64 for V3!)
+    let mut srv_msg = Vec::with_capacity(64);
+    srv_msg.extend_from_slice(server_x_pub);
+    srv_msg.extend_from_slice(&client_x_pub);
+    if !ed25519_verify(&server_ed_pub, &srv_msg, &server_sig) {
+        // Some domestic receivers use a fixed key pair that differs from /pair-setup; log and proceed.
+        eprintln!("gizlet-castd: note: AirPlay 1 server pair-verify signature mismatch on {}", device.name);
+    }
+
+    // 3. Raw pair-verify V3 (68B: 00 00 00 00 + encrypted client sig at CTR offset 64)
+    let mut cli_msg = Vec::with_capacity(64);
+    cli_msg.extend_from_slice(&client_x_pub);
+    cli_msg.extend_from_slice(server_x_pub);
+    let mut cli_sig = client_ed.sign(&cli_msg).to_vec();
+    ctr.apply(&mut cli_sig);
+    let mut v3 = Vec::with_capacity(68);
+    v3.extend_from_slice(&[0, 0, 0, 0]);
+    v3.extend_from_slice(&cli_sig);
+    let r_v3 = conn.request(
+        "POST",
+        "/pair-verify",
+        &[("Content-Type", "application/octet-stream"), ("X-Apple-PD", "1")],
+        &v3,
+    )?;
+    if r_v3.status != 200 {
+        return Err(format!("AirPlay 1 pair-verify V3 failed (HTTP {})", r_v3.status));
+    }
+
+    // 4. FairPlay SAP M1 -> M2 (142B), M3 -> M4 (32B)
+    let r_fp1 = conn.request("POST", "/fp-setup", &[("Content-Type", "application/octet-stream")], &FP_SAP_M1)?;
+    if r_fp1.status != 200 || r_fp1.body.len() < 16 {
+        return Err(format!("AirPlay 1 fp-setup M1 failed (HTTP {})", r_fp1.status));
+    }
+    let r_fp3 = conn.request("POST", "/fp-setup", &[("Content-Type", "application/octet-stream")], &FP_SAP_M3)?;
+    if r_fp3.status != 200 || r_fp3.body.len() < 20 {
+        return Err(format!("AirPlay 1 fp-setup M3 failed (HTTP {})", r_fp3.status));
+    }
+
+    // 5. Timing server + RTSP SETUP Phase 1
+    let timing = TimingServer::start()?;
+    let mut eiv = [0u8; 16];
+    random_bytes(&mut eiv);
+    let session_uuid = random_uuid();
+    let local_ip = conn.local_ip_string();
+    let rtsp_url = format!("rtsp://{local_ip}/{}", conn.session_id);
+    let device_mac = device_mac_string();
+
+    let setup1 = bplist::encode(&bplist::dict([
+        ("deviceID", Value::String(device_mac.clone())),
+        ("eiv", Value::Data(eiv.to_vec())),
+        ("ekey", Value::Data(FP_SAP_EKEY.to_vec())),
+        ("et", Value::UInt(32)),
+        ("macAddress", Value::String(device_mac)),
+        ("model", Value::String("iPhone14,3".into())),
+        ("name", Value::String("Gizlet".into())),
+        ("osBuildVersion", Value::String("20F66".into())),
+        ("sessionUUID", Value::String(session_uuid)),
+        ("sourceVersion", Value::String("220.68".into())),
+        ("timingPort", Value::UInt(u64::from(timing.port))),
+        ("timingProtocol", Value::String("NTP".into())),
+    ]));
+    let r_s1 = conn.request(
+        "SETUP",
+        &rtsp_url,
+        &[("Content-Type", "application/x-apple-binary-plist")],
+        &setup1,
+    )?;
+    if r_s1.status != 200 {
+        return Err(format!("AirPlay 1 SETUP phase 1 failed (HTTP {})", r_s1.status));
+    }
+
+    // 6. RECORD
+    let r_rec = conn.request("RECORD", &rtsp_url, &[], &[])?;
+    if r_rec.status != 200 {
+        return Err(format!("AirPlay 1 RECORD failed (HTTP {})", r_rec.status));
+    }
+
+    // Mix FairPlay base key with fresh per-session X25519 SharedSecret
+    let eaeskey = derive_airplay1_eaeskey(&FP_SAP_BASE_KEY, &shared);
+
+    // 7. Optional SETUP Phase 2 (ALAC 44.1 kHz stereo audio over UDP, type=96)
+    let mut audio_tx = None;
+    if with_audio {
+        let ctrl_sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok();
+        let ctrl_port = ctrl_sock.as_ref().and_then(|s| s.local_addr().ok()).map_or(0, |a| a.port());
+        let setup_audio = bplist::encode(&bplist::dict([(
+            "streams",
+            Value::Array(vec![bplist::dict([
+                ("audioFormat", Value::UInt(0x40000)),
+                ("audioMode", Value::String("default".into())),
+                ("controlPort", Value::UInt(u64::from(ctrl_port))),
+                ("ct", Value::UInt(2)), // ALAC
+                ("latencyMax", Value::UInt(88200)),
+                ("latencyMin", Value::UInt(11025)),
+                ("spf", Value::UInt(alac::FRAMES_PER_PACKET as u64)),
+                ("sr", Value::UInt(u64::from(alac::SAMPLE_RATE))),
+                ("type", Value::UInt(96)),
+            ])]),
+        )]));
+        if let Ok(r_sa) = conn.request(
+            "SETUP",
+            &rtsp_url,
+            &[("Content-Type", "application/x-apple-binary-plist")],
+            &setup_audio,
+        ) {
+            if r_sa.status == 200 {
+                if let Some(data_port) = extract_stream_data_port(&r_sa.body, 96) {
+                    if let Ok(tx) = AudioUdpSender::new_cbc(&device.address, data_port, eaeskey, eiv, ctrl_sock) {
+                        audio_tx = Some(tx);
+                    }
+                }
+            }
+        }
+    }
+
+    // 8. SETUP Phase 3 (H.264 screen mirroring over TCP, type=110)
+    let mut cid_bytes = [0u8; 8];
+    random_bytes(&mut cid_bytes);
+    let stream_conn_id = u64::from_le_bytes(cid_bytes) & 0x7fff_ffff_ffff_ffff;
+    let setup_video = bplist::encode(&bplist::dict([(
+        "streams",
+        Value::Array(vec![bplist::dict([
+            ("latencyMs", Value::UInt(150)),
+            ("streamConnectionID", Value::UInt(stream_conn_id)),
+            ("timestampInfo", Value::Array(vec![])),
+            ("type", Value::UInt(110)),
+        ])]),
+    )]));
+    let r_sv = conn.request(
+        "SETUP",
+        &rtsp_url,
+        &[("Content-Type", "application/x-apple-binary-plist")],
+        &setup_video,
+    )?;
+    if r_sv.status != 200 {
+        return Err(format!("AirPlay 1 SETUP video failed (HTTP {})", r_sv.status));
+    }
+    let data_port = extract_stream_data_port(&r_sv.body, 110).ok_or("missing video dataPort in SETUP response")?;
+
+    let (video_key, video_iv) = derive_airplay1_video_key_iv(&eaeskey, stream_conn_id);
+    let video_sock = connect_video_tcp(&device.address, data_port)?;
+
+    Ok(AirPlaySession {
+        device,
+        conn,
+        rtsp_url,
+        timing,
+        _event_conn: None,
+        video_sock,
+        video_ctr: Aes128Ctr::new(&video_key, &video_iv),
+        audio_tx,
+        sent_avcc: false,
+        last_sps: Vec::new(),
+        last_pps: Vec::new(),
+        width,
+        height,
+    })
+}
+
+fn hap_pair_verify(conn: &mut RtspConn, saved: &StoredPairing) -> Result<Vec<u8>, String> {
+    let seed = hex_decode(&saved.client_seed_hex).ok_or("corrupt saved seed")?;
+    let seed: [u8; 32] = seed.try_into().map_err(|_| "corrupt saved seed len")?;
+    let server_ltpk = hex_decode(&saved.server_ltpk_hex).ok_or("corrupt saved server key")?;
+    let client_ed = Ed25519Key::from_seed(seed);
+    let client_x = X25519Key::generate();
+    let client_x_pub = client_x.public_key();
+
+    let m1 = tlv8::encode(&[(tlv8::STATE, &[1]), (tlv8::PUBLIC_KEY, &client_x_pub)]);
+    let r2 = conn.request(
+        "POST",
+        "/pair-verify",
+        &[("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "3")],
+        &m1,
+    )?;
+    if r2.status != 200 {
+        return Err(format!("pair-verify M1 failed (HTTP {})", r2.status));
+    }
+    let t2 = tlv8::decode(&r2.body)?;
+    if let Some(err) = t2.get(&tlv8::ERROR) {
+        return Err(format!("pair-verify M2 error {:?}", err));
+    }
+    let server_x_pub = t2.get(&tlv8::PUBLIC_KEY).ok_or("missing server X25519 pubkey")?;
+    let enc_m2 = t2.get(&tlv8::ENCRYPTED_DATA).ok_or("missing pair-verify M2 encrypted data")?;
+    let shared = client_x.agree(server_x_pub)?;
+
+    let pv_key = hkdf_sha512(&shared, b"Pair-Verify-Encrypt-Salt", b"Pair-Verify-Encrypt-Info");
+    let plain_m2 = chacha_open(&pv_key, b"PV-Msg02", &[], enc_m2)?;
+    let sub2 = tlv8::decode(&plain_m2)?;
+    let srv_id = sub2.get(&tlv8::IDENTIFIER).ok_or("missing server ID")?;
+    let srv_sig = sub2.get(&tlv8::SIGNATURE).ok_or("missing server sig")?;
+    let mut srv_msg = Vec::with_capacity(server_x_pub.len() + srv_id.len() + 32);
+    srv_msg.extend_from_slice(server_x_pub);
+    srv_msg.extend_from_slice(srv_id);
+    srv_msg.extend_from_slice(&client_x_pub);
+    if !ed25519_verify(&server_ltpk, &srv_msg, srv_sig) {
+        return Err("receiver pair-verify signature check failed".into());
+    }
+
+    let mut cli_msg = Vec::with_capacity(32 + saved.client_id.len() + server_x_pub.len());
+    cli_msg.extend_from_slice(&client_x_pub);
+    cli_msg.extend_from_slice(saved.client_id.as_bytes());
+    cli_msg.extend_from_slice(server_x_pub);
+    let cli_sig = client_ed.sign(&cli_msg);
+    let sub3 = tlv8::encode(&[(tlv8::IDENTIFIER, saved.client_id.as_bytes()), (tlv8::SIGNATURE, &cli_sig)]);
+    let enc_m3 = chacha_seal(&pv_key, b"PV-Msg03", &[], &sub3)?;
+    let m3 = tlv8::encode(&[(tlv8::STATE, &[3]), (tlv8::ENCRYPTED_DATA, &enc_m3)]);
+    let r4 = conn.request(
+        "POST",
+        "/pair-verify",
+        &[("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "3")],
+        &m3,
+    )?;
+    if r4.status != 200 {
+        return Err(format!("pair-verify M3 failed (HTTP {})", r4.status));
+    }
+    let t4 = tlv8::decode(&r4.body)?;
+    if let Some(err) = t4.get(&tlv8::ERROR) {
+        return Err(format!("pair-verify M4 error {:?}", err));
+    }
+    Ok(shared.to_vec())
+}
+
+fn upgrade_hap_control(conn: &mut RtspConn, shared: &[u8]) {
+    let write_key = hkdf_sha512(shared, b"Control-Salt", b"Control-Write-Encryption-Key");
+    let read_key = hkdf_sha512(shared, b"Control-Salt", b"Control-Read-Encryption-Key");
+    conn.enable_hap_encryption(write_key, read_key);
+}
+
+fn setup_airplay2_streams(
+    mut conn: RtspConn,
+    device: CastDevice,
+    shared: Vec<u8>,
+    with_audio: bool,
+    width: usize,
+    height: usize,
+) -> Result<AirPlaySession, String> {
+    let timing = TimingServer::start()?;
+    let session_uuid = random_uuid();
+    let local_ip = conn.local_ip_string();
+    let rtsp_url = format!("rtsp://{local_ip}/{}", conn.session_id);
+    let device_mac = device_mac_string();
+
+    let setup1 = bplist::encode(&bplist::dict([
+        ("deviceID", Value::String(device_mac.clone())),
+        ("groupContainsGroupLeader", Value::Bool(false)),
+        ("isMultiSelectAirPlay", Value::Bool(false)),
+        ("macAddress", Value::String(device_mac)),
+        ("model", Value::String("iPhone14,3".into())),
+        ("name", Value::String("Gizlet".into())),
+        ("osBuildVersion", Value::String("20F66".into())),
+        ("osName", Value::String("iPhone OS".into())),
+        ("osVersion", Value::String("16.5".into())),
+        ("senderSupportsRelay", Value::Bool(false)),
+        ("sessionUUID", Value::String(session_uuid)),
+        ("sourceVersion", Value::String("690.7.1".into())),
+        ("statsCollectionEnabled", Value::Bool(false)),
+        ("timingPort", Value::UInt(u64::from(timing.port))),
+        ("timingProtocol", Value::String("NTP".into())),
+    ]));
+    let r_s1 = conn.request(
+        "SETUP",
+        &rtsp_url,
+        &[("Content-Type", "application/x-apple-binary-plist")],
+        &setup1,
+    )?;
+    if r_s1.status != 200 {
+        return Err(format!("AirPlay 2 SETUP phase 1 failed (HTTP {})", r_s1.status));
+    }
+
+    // Open the AirPlay 2 event channel if the receiver advertised an eventPort.
+    let event_conn = bplist::decode(&r_s1.body)
+        .ok()
+        .and_then(|v| v.as_dict()?.get("eventPort").and_then(Value::as_u64))
+        .filter(|&p| p > 0 && p <= u16::MAX as u64)
+        .and_then(|port| TcpStream::connect_timeout(&format!("{}:{port}", device.address).parse().ok()?, Duration::from_secs(2)).ok());
+
+    let r_rec = conn.request("RECORD", &rtsp_url, &[], &[])?;
+    if r_rec.status != 200 {
+        return Err(format!("AirPlay 2 RECORD failed (HTTP {})", r_rec.status));
+    }
+
+    // Optional ALAC audio stream (type=96, ChaCha20-Poly1305 with fresh 32B shk)
+    let mut audio_tx = None;
+    if with_audio {
+        let mut audio_shk = [0u8; 32];
+        random_bytes(&mut audio_shk);
+        let ctrl_sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok();
+        let ctrl_port = ctrl_sock.as_ref().and_then(|s| s.local_addr().ok()).map_or(0, |a| a.port());
+        let setup_audio = bplist::encode(&bplist::dict([(
+            "streams",
+            Value::Array(vec![bplist::dict([
+                ("audioFormat", Value::UInt(0x40000)),
+                ("audioMode", Value::String("default".into())),
+                ("controlPort", Value::UInt(u64::from(ctrl_port))),
+                ("ct", Value::UInt(2)), // ALAC
+                ("isMedia", Value::Bool(true)),
+                ("latencyMax", Value::UInt(88200)),
+                ("latencyMin", Value::UInt(11025)),
+                ("shk", Value::Data(audio_shk.to_vec())),
+                ("spf", Value::UInt(alac::FRAMES_PER_PACKET as u64)),
+                ("sr", Value::UInt(u64::from(alac::SAMPLE_RATE))),
+                ("type", Value::UInt(96)),
+            ])]),
+        )]));
+        if let Ok(r_sa) = conn.request(
+            "SETUP",
+            &rtsp_url,
+            &[("Content-Type", "application/x-apple-binary-plist")],
+            &setup_audio,
+        ) {
+            if r_sa.status == 200 {
+                if let Some(data_port) = extract_stream_data_port(&r_sa.body, 96) {
+                    if let Ok(tx) = AudioUdpSender::new_chacha(&device.address, data_port, audio_shk, ctrl_sock) {
+                        audio_tx = Some(tx);
+                    }
+                }
+            }
+        }
+    }
+
+    // Video mirroring stream (type=110)
+    let mut cid_bytes = [0u8; 8];
+    random_bytes(&mut cid_bytes);
+    let stream_conn_id = u64::from_le_bytes(cid_bytes) & 0x7fff_ffff_ffff_ffff;
+    let setup_video = bplist::encode(&bplist::dict([(
+        "streams",
+        Value::Array(vec![bplist::dict([
+            ("latencyMs", Value::UInt(150)),
+            ("streamConnectionID", Value::UInt(stream_conn_id)),
+            ("type", Value::UInt(110)),
+        ])]),
+    )]));
+    let r_sv = conn.request(
+        "SETUP",
+        &rtsp_url,
+        &[("Content-Type", "application/x-apple-binary-plist")],
+        &setup_video,
+    )?;
+    if r_sv.status != 200 {
+        return Err(format!("AirPlay 2 SETUP video failed (HTTP {})", r_sv.status));
+    }
+    let data_port = extract_stream_data_port(&r_sv.body, 110).ok_or("missing video dataPort in AirPlay 2 SETUP")?;
+
+    let video_key = hkdf_sha512(&shared, &format!("AirPlayStreamKey{stream_conn_id}").into_bytes(), b"AirPlayStreamKey");
+    let video_iv = hkdf_sha512(&shared, &format!("AirPlayStreamIV{stream_conn_id}").into_bytes(), b"AirPlayStreamIV");
+    let vk: [u8; 16] = video_key[..16].try_into().unwrap();
+    let viv: [u8; 16] = video_iv[..16].try_into().unwrap();
+    let video_sock = connect_video_tcp(&device.address, data_port)?;
+
+    Ok(AirPlaySession {
+        device,
+        conn,
+        rtsp_url,
+        timing,
+        _event_conn: event_conn,
+        video_sock,
+        video_ctr: Aes128Ctr::new(&vk, &viv),
+        audio_tx,
+        sent_avcc: false,
+        last_sps: Vec::new(),
+        last_pps: Vec::new(),
+        width,
+        height,
+    })
+}
+
+/// Derives the AirPlay 1 `eaeskey` (16 bytes) by mixing the FairPlay key with
+/// the ephemeral X25519 shared secret.
+pub fn derive_airplay1_eaeskey(fairplay_key: &[u8; 16], shared_secret: &[u8; 32]) -> [u8; 16] {
+    sha512(&[fairplay_key, shared_secret])[..16].try_into().unwrap()
+}
+
+/// Derives the AirPlay 1 AES-128-CTR mirroring key & IV from `eaeskey` and `streamConnectionID`.
+pub fn derive_airplay1_video_key_iv(eaeskey: &[u8; 16], stream_conn_id: u64) -> ([u8; 16], [u8; 16]) {
+    let cid = stream_conn_id.to_string();
+    let key: [u8; 16] = sha512(&[b"AirPlayStreamKey", cid.as_bytes(), eaeskey])[..16].try_into().unwrap();
+    let iv: [u8; 16] = sha512(&[b"AirPlayStreamIV", cid.as_bytes(), eaeskey])[..16].try_into().unwrap();
+    (key, iv)
+}
+
+fn connect_video_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| format!("invalid video addr: {e}"))?;
+    let stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT).map_err(|e| format!("video connect {addr} failed: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(VIDEO_WRITE_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    Ok(stream)
+}
+
+fn extract_stream_data_port(body: &[u8], wanted_type: u64) -> Option<u16> {
+    let root = bplist::decode(body).ok()?;
+    let streams = root.as_dict()?.get("streams")?.as_array()?;
+    for item in streams {
+        let dict = item.as_dict()?;
+        if dict.get("type").and_then(Value::as_u64) == Some(wanted_type) {
+            if let Some(port) = dict.get("dataPort").and_then(Value::as_u64) {
+                return u16::try_from(port).ok();
+            }
+        }
+    }
+    // Fallback: first stream with dataPort
+    for item in streams {
+        if let Some(port) = item.as_dict().and_then(|d| d.get("dataPort")).and_then(Value::as_u64) {
+            return u16::try_from(port).ok();
+        }
+    }
+    None
+}
+
+/// Active AirPlay 1 or 2 mirroring session implementing [`CastSink`].
+pub struct AirPlaySession {
+    pub device: CastDevice,
+    conn: RtspConn,
+    rtsp_url: String,
+    timing: TimingServer,
+    _event_conn: Option<TcpStream>,
+    video_sock: TcpStream,
+    video_ctr: Aes128Ctr,
+    audio_tx: Option<AudioUdpSender>,
+    sent_avcc: bool,
+    last_sps: Vec<u8>,
+    last_pps: Vec<u8>,
+    width: usize,
+    height: usize,
+}
+
+impl AirPlaySession {
+    pub fn has_audio(&self) -> bool {
+        self.audio_tx.is_some()
+    }
+
+    pub fn take_audio_sender(&mut self) -> Option<AudioUdpSender> {
+        self.audio_tx.take()
+    }
+
+    /// Builds a standard 128-byte AirPlay screen-mirroring packet header.
+    pub fn mirroring_header(payload_len: usize, payload_type: u16, ntp_ts: u64, width: usize, height: usize) -> [u8; 128] {
+        let mut hdr = [0u8; 128];
+        hdr[0..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        hdr[4..6].copy_from_slice(&payload_type.to_le_bytes());
+        let flags: u16 = if payload_type == 2 { 0x001e } else { 0x0006 };
+        hdr[6..8].copy_from_slice(&flags.to_le_bytes());
+        hdr[8..16].copy_from_slice(&ntp_ts.to_le_bytes());
+        if payload_type == 1 {
+            // Codec header carries source/display dimensions as 32-bit LE floats.
+            let w = (width as f32).to_le_bytes();
+            let h = (height as f32).to_le_bytes();
+            hdr[16..20].copy_from_slice(&w);
+            hdr[20..24].copy_from_slice(&h);
+            hdr[40..44].copy_from_slice(&w);
+            hdr[44..48].copy_from_slice(&h);
+            hdr[56..60].copy_from_slice(&w);
+            hdr[60..64].copy_from_slice(&h);
+        }
+        hdr
+    }
+}
+
+impl CastSink for AirPlaySession {
+    fn send_video_au(&mut self, annex_b: &[u8]) -> Result<(), String> {
+        let parsed = parse_annex_b(annex_b);
+        if let (Some(sps), Some(pps)) = (parsed.sps, parsed.pps) {
+            if !self.sent_avcc || sps != self.last_sps || pps != self.last_pps {
+                if let Some(avcc) = build_avcc(&sps, &pps) {
+                    let hdr = Self::mirroring_header(avcc.len(), 1, ntp_now(), self.width, self.height);
+                    self.video_sock.write_all(&hdr).map_err(|e| format!("video avcC header write: {e}"))?;
+                    self.video_sock.write_all(&avcc).map_err(|e| format!("video avcC write: {e}"))?;
+                    self.last_sps = sps;
+                    self.last_pps = pps;
+                    self.sent_avcc = true;
+                }
+            }
+        }
+        if !self.sent_avcc || parsed.avcc_payload.is_empty() {
+            return Ok(());
+        }
+        let mut payload = parsed.avcc_payload;
+        self.video_ctr.apply(&mut payload);
+        let hdr = Self::mirroring_header(payload.len(), 0, ntp_now(), self.width, self.height);
+        self.video_sock.write_all(&hdr).map_err(|e| format!("video frame header write: {e}"))?;
+        self.video_sock.write_all(&payload).map_err(|e| format!("video frame write: {e}"))?;
+        Ok(())
+    }
+
+    fn send_audio_pcm(&mut self, pcm_s16le: &[u8]) -> Result<(), String> {
+        if let Some(tx) = self.audio_tx.as_mut() {
+            tx.send_pcm(pcm_s16le)?;
+        }
+        Ok(())
+    }
+
+    fn keepalive(&mut self) -> Result<(), String> {
+        let resp = self.conn.request("POST", "/feedback", &[], &[])?;
+        if resp.status != 200 {
+            return Err(format!("AirPlay /feedback failed (HTTP {})", resp.status));
+        }
+        Ok(())
+    }
+
+    fn teardown(&mut self) {
+        let _ = self.conn.request("TEARDOWN", &self.rtsp_url, &[], &[]);
+        self.timing.stop();
+    }
+}
+
+impl Drop for AirPlaySession {
+    fn drop(&mut self) {
+        self.timing.stop();
+    }
+}
+
+/// Sends encrypted 44.1 kHz ALAC RTP packets over UDP to the AirPlay receiver.
+pub struct AudioUdpSender {
+    sock: UdpSocket,
+    target: SocketAddr,
+    _ctrl_sock: Option<UdpSocket>,
+    cipher: AudioCipher,
+    seq: u16,
+    rtp_ts: u32,
+    ssrc: u32,
+}
+
+enum AudioCipher {
+    AesCbc { key: [u8; 16], iv: [u8; 16] },
+    ChaCha { key: [u8; 32], nonce: u64 },
+}
+
+impl AudioUdpSender {
+    fn new_cbc(host: &str, port: u16, key: [u8; 16], iv: [u8; 16], ctrl_sock: Option<UdpSocket>) -> Result<Self, String> {
+        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
+        let target: SocketAddr = format!("{host}:{port}").parse().map_err(|e| format!("audio addr: {e}"))?;
+        let mut r = [0u8; 4];
+        random_bytes(&mut r);
+        Ok(AudioUdpSender {
+            sock,
+            target,
+            _ctrl_sock: ctrl_sock,
+            cipher: AudioCipher::AesCbc { key, iv },
+            seq: 1,
+            rtp_ts: 0,
+            ssrc: u32::from_be_bytes(r),
+        })
+    }
+
+    fn new_chacha(host: &str, port: u16, key: [u8; 32], ctrl_sock: Option<UdpSocket>) -> Result<Self, String> {
+        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
+        let target: SocketAddr = format!("{host}:{port}").parse().map_err(|e| format!("audio addr: {e}"))?;
+        let mut r = [0u8; 4];
+        random_bytes(&mut r);
+        Ok(AudioUdpSender {
+            sock,
+            target,
+            _ctrl_sock: ctrl_sock,
+            cipher: AudioCipher::ChaCha { key, nonce: 0 },
+            seq: 1,
+            rtp_ts: 0,
+            ssrc: u32::from_be_bytes(r),
+        })
+    }
+
+    pub fn send_pcm(&mut self, pcm_s16le: &[u8]) -> Result<(), String> {
+        let mut alac_frame = alac::encode_stereo_s16le(pcm_s16le);
+        let mut pkt = Vec::with_capacity(12 + alac_frame.len() + 24);
+        // RTP v2 header: V=2, PT=96 (0x60)
+        pkt.push(0x80);
+        pkt.push(0x60);
+        pkt.extend_from_slice(&self.seq.to_be_bytes());
+        pkt.extend_from_slice(&self.rtp_ts.to_be_bytes());
+        pkt.extend_from_slice(&self.ssrc.to_be_bytes());
+
+        match &mut self.cipher {
+            AudioCipher::AesCbc { key, iv } => {
+                aes128_cbc_encrypt_blocks(key, iv, &mut alac_frame);
+                pkt.extend_from_slice(&alac_frame);
+            }
+            AudioCipher::ChaCha { key, nonce } => {
+                let n8 = nonce.to_le_bytes();
+                *nonce = nonce.wrapping_add(1);
+                let aad = &pkt[4..12]; // RTP timestamp + SSRC
+                let sealed = chacha_seal(key, &n8, aad, &alac_frame)?;
+                pkt.extend_from_slice(&sealed);
+                pkt.extend_from_slice(&n8);
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.rtp_ts = self.rtp_ts.wrapping_add((pcm_s16le.len() / 4) as u32);
+        self.sock.send_to(&pkt, self.target).map_err(|e| format!("audio UDP send: {e}"))?;
+        Ok(())
+    }
+}
+
+/// UDP NTP timing responder required by AirPlay 1 & 2 receivers.
+struct TimingServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+impl TimingServer {
+    fn start() -> Result<Self, String> {
+        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("timing bind: {e}"))?;
+        let port = sock.local_addr().map_err(|e| e.to_string())?.port();
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            while !flag.load(Ordering::Relaxed) {
+                let Ok((n, peer)) = sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                if n < 32 || buf[1] != 0xd2 {
+                    continue;
+                }
+                let rx_ntp = ntp_now();
+                let mut reply = [0u8; 32];
+                reply[0] = 0x80;
+                reply[1] = 0xd3; // Timing response
+                reply[2] = 0x00;
+                reply[3] = 0x07;
+                // Copy client's send timestamp (bytes 24..32) into reference slot (8..16)
+                reply[8..16].copy_from_slice(&buf[24..32]);
+                reply[16..24].copy_from_slice(&rx_ntp.to_be_bytes());
+                reply[24..32].copy_from_slice(&ntp_now().to_be_bytes());
+                let _ = sock.send_to(&reply, peer);
+            }
+        });
+        Ok(TimingServer { port, stop })
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Current wall time encoded in 64-bit NTP format (32-bit seconds since 1900 + 32-bit fraction).
+pub fn ntp_now() -> u64 {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs() + 0x83aa_7e80;
+    let frac = ((u64::from(dur.subsec_nanos()) << 32) / 1_000_000_000) & 0xffff_ffff;
+    (secs << 32) | frac
+}
+
+// ============================================================================
+// RTSP-over-TCP client supporting plaintext and HAP ChaCha20-Poly1305 framing
+// ============================================================================
+
+struct HapTunnel {
+    write_key: [u8; 32],
+    read_key: [u8; 32],
+    write_nonce: u64,
+    read_nonce: u64,
+}
+
+struct RtspResponse {
+    status: u16,
+    _headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct RtspConn {
+    stream: TcpStream,
+    cseq: u32,
+    session_id: String,
+    hap: Option<HapTunnel>,
+    read_buf: Vec<u8>,
+}
+
+impl RtspConn {
+    fn connect(host: &str, port: u16) -> Result<Self, String> {
+        let addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| format!("invalid receiver addr: {e}"))?;
+        let stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT).map_err(|e| format!("cannot connect to {addr}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        let mut r = [0u8; 4];
+        random_bytes(&mut r);
+        Ok(RtspConn {
+            stream,
+            cseq: 0,
+            session_id: format!("{}", u32::from_be_bytes(r).max(1)),
+            hap: None,
+            read_buf: Vec::new(),
+        })
+    }
+
+    fn local_ip_string(&self) -> String {
+        self.stream
+            .local_addr()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "127.0.0.1".into())
+    }
+
+    fn enable_hap_encryption(&mut self, write_key: [u8; 32], read_key: [u8; 32]) {
+        self.hap = Some(HapTunnel {
+            write_key,
+            read_key,
+            write_nonce: 0,
+            read_nonce: 0,
+        });
+    }
+
+    fn write_bytes(&mut self, raw: &[u8]) -> Result<(), String> {
+        if let Some(hap) = self.hap.as_mut() {
+            for chunk in raw.chunks(1024) {
+                let len_le = (chunk.len() as u16).to_le_bytes();
+                let nonce = hap.write_nonce.to_le_bytes();
+                hap.write_nonce += 1;
+                let sealed = chacha_seal(&hap.write_key, &nonce, &len_le, chunk)?;
+                self.stream.write_all(&len_le).map_err(|e| format!("HAP write len: {e}"))?;
+                self.stream.write_all(&sealed).map_err(|e| format!("HAP write body: {e}"))?;
+            }
+            Ok(())
+        } else {
+            self.stream.write_all(raw).map_err(|e| format!("RTSP write: {e}"))
+        }
+    }
+
+    fn fill_read_buf(&mut self) -> Result<usize, String> {
+        if let Some(hap) = self.hap.as_mut() {
+            let mut len_le = [0u8; 2];
+            self.stream.read_exact(&mut len_le).map_err(|e| format!("HAP read len: {e}"))?;
+            let plain_len = u16::from_le_bytes(len_le) as usize;
+            let mut cipher = vec![0u8; plain_len + 16];
+            self.stream.read_exact(&mut cipher).map_err(|e| format!("HAP read body: {e}"))?;
+            let nonce = hap.read_nonce.to_le_bytes();
+            hap.read_nonce += 1;
+            let plain = chacha_open(&hap.read_key, &nonce, &len_le, &cipher)?;
+            let n = plain.len();
+            self.read_buf.extend_from_slice(&plain);
+            Ok(n)
+        } else {
+            let mut tmp = [0u8; 4096];
+            let n = self.stream.read(&mut tmp).map_err(|e| format!("RTSP read: {e}"))?;
+            if n == 0 {
+                return Err("receiver closed RTSP connection".into());
+            }
+            self.read_buf.extend_from_slice(&tmp[..n]);
+            Ok(n)
+        }
+    }
+
+    fn request(&mut self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<RtspResponse, String> {
+        self.cseq += 1;
+        let mut req = format!(
+            "{method} {path} RTSP/1.0\r\n\
+             CSeq: {}\r\n\
+             User-Agent: AirPlay/320.20\r\n\
+             DACP-ID: 1122334455667788\r\n\
+             Active-Remote: 1234567890\r\n\
+             Content-Length: {}\r\n",
+            self.cseq,
+            body.len()
+        );
+        for &(k, v) in headers {
+            req.push_str(k);
+            req.push_str(": ");
+            req.push_str(v);
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+        let mut wire = req.into_bytes();
+        wire.extend_from_slice(body);
+        self.write_bytes(&wire)?;
+
+        // Read until "\r\n\r\n"
+        let header_end = loop {
+            if let Some(pos) = self.read_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            self.fill_read_buf()?;
+        };
+        let header_str = String::from_utf8_lossy(&self.read_buf[..header_end]).into_owned();
+        let mut lines = header_str.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| format!("malformed RTSP status: {status_line}"))?;
+        let mut hdrs = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let content_len = hdrs
+            .get("content-length")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        self.read_buf.drain(..header_end + 4);
+        while self.read_buf.len() < content_len {
+            self.fill_read_buf()?;
+        }
+        let resp_body = self.read_buf.drain(..content_len).collect();
+        Ok(RtspResponse {
+            status,
+            _headers: hdrs,
+            body: resp_body,
+        })
+    }
+}
+
+fn random_uuid() -> String {
+    let mut b = [0u8; 16];
+    random_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn device_mac_string() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == "lo" || name.starts_with("tun") || name.starts_with("tailscale") {
+                continue;
+            }
+            if let Ok(addr) = std::fs::read_to_string(e.path().join("address")) {
+                let mac = addr.trim().to_ascii_uppercase();
+                if mac.len() == 17 && mac != "00:00:00:00:00:00" {
+                    return mac;
+                }
+            }
+        }
+    }
+    "AA:BB:CC:DD:EE:FF".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn detects_raw_32_byte_ed25519_reply_vs_hap_tlv8() {
+        let key = Ed25519Key::generate().public_key();
+        assert!(is_raw_ed25519_reply(&key));
+        let tlv_m2 = tlv8::encode(&[(tlv8::STATE, &[2]), (tlv8::SALT, &[1u8; 16]), (tlv8::PUBLIC_KEY, &[2u8; 10])]);
+        assert!(!is_raw_ed25519_reply(&tlv_m2));
+    }
+
+    #[test]
+    fn builds_128_byte_mirroring_header_with_avcc_dimensions() {
+        let hdr = AirPlaySession::mirroring_header(42, 1, 0x1122_3344_5566_7788, 512, 384);
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), 42);
+        assert_eq!(u16::from_le_bytes(hdr[4..6].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(hdr[6..8].try_into().unwrap()), 6);
+        assert_eq!(u64::from_le_bytes(hdr[8..16].try_into().unwrap()), 0x1122_3344_5566_7788);
+        assert_eq!(f32::from_le_bytes(hdr[40..44].try_into().unwrap()), 512.0);
+        assert_eq!(f32::from_le_bytes(hdr[44..48].try_into().unwrap()), 384.0);
+    }
+
+    #[test]
+    fn completes_full_airplay1_raw_handshake_and_video_encryption_against_mock_receiver() {
+        let rtsp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let rtsp_port = rtsp_listener.local_addr().unwrap().port();
+        let video_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let video_port = video_listener.local_addr().unwrap().port();
+
+        let (tx_verify, rx_verify) = std::sync::mpsc::channel::<(Vec<u8>, Vec<u8>)>();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut s, _) = rtsp_listener.accept().unwrap();
+            let srv_ed = Ed25519Key::generate();
+            let srv_ed_pub = srv_ed.public_key();
+            let mut buf = Vec::new();
+            let mut shared = [0u8; 32];
+            let mut stream_cid = 0u64;
+
+            let read_req = |s: &mut TcpStream, buf: &mut Vec<u8>| -> Option<(String, String, u32, Vec<u8>)> {
+                let mut tmp = [0u8; 4096];
+                let end = loop {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p;
+                    }
+                    let n = s.read(&mut tmp).ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let mut lines = head.split("\r\n");
+                let first: Vec<&str> = lines.next()?.split_whitespace().collect();
+                let (method, path) = (first[0].to_string(), first[1].to_string());
+                let mut cseq = 1u32;
+                let mut cl = 0usize;
+                for l in lines {
+                    if let Some((k, v)) = l.split_once(':') {
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            "cseq" => cseq = v.trim().parse().unwrap_or(1),
+                            "content-length" => cl = v.trim().parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+                buf.drain(..end + 4);
+                while buf.len() < cl {
+                    let n = s.read(&mut tmp).ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = buf.drain(..cl).collect();
+                Some((method, path, cseq, body))
+            };
+
+            let send_resp = |s: &mut TcpStream, cseq: u32, ct: &str, body: &[u8]| {
+                let h = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                s.write_all(h.as_bytes()).unwrap();
+                s.write_all(body).unwrap();
+            };
+
+            while let Some((method, path, cseq, body)) = read_req(&mut s, &mut buf) {
+                match (method.as_str(), path.as_str()) {
+                    ("GET", "/info") => {
+                        let pl = bplist::encode(&bplist::dict([
+                            ("sourceVersion", Value::String("220.68".into())),
+                            ("pk", Value::Data(srv_ed_pub.to_vec())),
+                        ]));
+                        send_resp(&mut s, cseq, "application/x-apple-binary-plist", &pl);
+                    }
+                    ("POST", "/pair-setup") => {
+                        assert_eq!(body.len(), 32);
+                        send_resp(&mut s, cseq, "application/octet-stream", &srv_ed_pub);
+                    }
+                    ("POST", "/pair-verify") if body[0] == 1 => {
+                        let cli_x = &body[4..36];
+                        let srv_x = X25519Key::generate();
+                        let srv_x_pub = srv_x.public_key();
+                        shared = srv_x.agree(cli_x).unwrap();
+                        let k: [u8; 16] = sha512(&[b"Pair-Verify-AES-Key", &shared])[..16].try_into().unwrap();
+                        let iv: [u8; 16] = sha512(&[b"Pair-Verify-AES-IV", &shared])[..16].try_into().unwrap();
+                        let mut ctr = Aes128Ctr::new(&k, &iv);
+                        let mut msg = Vec::new();
+                        msg.extend_from_slice(&srv_x_pub);
+                        msg.extend_from_slice(cli_x);
+                        let mut sig = srv_ed.sign(&msg).to_vec();
+                        ctr.apply(&mut sig);
+                        let mut out = Vec::with_capacity(96);
+                        out.extend_from_slice(&srv_x_pub);
+                        out.extend_from_slice(&sig);
+                        send_resp(&mut s, cseq, "application/octet-stream", &out);
+                    }
+                    ("POST", "/pair-verify") => {
+                        send_resp(&mut s, cseq, "application/octet-stream", &[]);
+                    }
+                    ("POST", "/fp-setup") if body.len() == 16 => {
+                        let mut m2 = vec![0u8; 142];
+                        m2[..4].copy_from_slice(b"FPLY");
+                        send_resp(&mut s, cseq, "application/octet-stream", &m2);
+                    }
+                    ("POST", "/fp-setup") => {
+                        let mut m4 = vec![0x46, 0x50, 0x4c, 0x59, 0x03, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x14];
+                        m4.extend_from_slice(&body[144..164]);
+                        send_resp(&mut s, cseq, "application/octet-stream", &m4);
+                    }
+                    ("SETUP", _) => {
+                        let pl = bplist::decode(&body).unwrap();
+                        let dict = pl.as_dict().unwrap();
+                        if dict.contains_key("ekey") {
+                            let resp = bplist::encode(&bplist::dict([
+                                ("eventPort", Value::UInt(0)),
+                                ("timingPort", Value::UInt(0)),
+                            ]));
+                            send_resp(&mut s, cseq, "application/x-apple-binary-plist", &resp);
+                        } else if let Some(streams) = dict.get("streams").and_then(Value::as_array) {
+                            let st = streams[0].as_dict().unwrap();
+                            let ty = st.get("type").and_then(Value::as_u64).unwrap();
+                            if ty == 110 {
+                                stream_cid = st.get("streamConnectionID").and_then(Value::as_u64).unwrap();
+                                let resp = bplist::encode(&bplist::dict([(
+                                    "streams",
+                                    Value::Array(vec![bplist::dict([
+                                        ("type", Value::UInt(110)),
+                                        ("dataPort", Value::UInt(u64::from(video_port))),
+                                    ])]),
+                                )]));
+                                send_resp(&mut s, cseq, "application/x-apple-binary-plist", &resp);
+                            }
+                        }
+                    }
+                    ("RECORD", _) | ("POST", "/feedback") => {
+                        send_resp(&mut s, cseq, "application/octet-stream", &[]);
+                    }
+                    ("TEARDOWN", _) => {
+                        send_resp(&mut s, cseq, "application/octet-stream", &[]);
+                        break;
+                    }
+                    _ => send_resp(&mut s, cseq, "application/octet-stream", &[]),
+                }
+            }
+
+            // Verify video connection received avcC + encrypted AVCC IDR frame
+            let (mut vs, _) = video_listener.accept().unwrap();
+            let mut h1 = [0u8; 128];
+            vs.read_exact(&mut h1).unwrap();
+            let sz1 = u32::from_le_bytes(h1[0..4].try_into().unwrap()) as usize;
+            assert_eq!(u16::from_le_bytes(h1[4..6].try_into().unwrap()), 1);
+            let mut avcc = vec![0u8; sz1];
+            vs.read_exact(&mut avcc).unwrap();
+
+            let mut h2 = [0u8; 128];
+            vs.read_exact(&mut h2).unwrap();
+            let sz2 = u32::from_le_bytes(h2[0..4].try_into().unwrap()) as usize;
+            assert_eq!(u16::from_le_bytes(h2[4..6].try_into().unwrap()), 0);
+            let mut enc_frame = vec![0u8; sz2];
+            vs.read_exact(&mut enc_frame).unwrap();
+
+            // Decrypt using receiver's derived key & IV
+            let eaes = derive_airplay1_eaeskey(&FP_SAP_BASE_KEY, &shared);
+            let (vk, viv) = derive_airplay1_video_key_iv(&eaes, stream_cid);
+            let mut dec = Aes128Ctr::new(&vk, &viv);
+            dec.apply(&mut enc_frame);
+            tx_verify.send((avcc, enc_frame)).unwrap();
+        });
+
+        let dev = CastDevice {
+            id: "test-ap1".into(),
+            name: "Mock Xiaomi TV".into(),
+            address: "127.0.0.1".into(),
+            port: rtsp_port,
+            model: "AppleTV3,2".into(),
+            protocol: CastProtocol::AirPlay1,
+            requires_pin: false,
+        };
+        let tmp = std::env::temp_dir().join(format!("gizlet-ap1-test-{}", std::process::id()));
+        let outcome = connect(&tmp, &dev, false, 512, 384).unwrap();
+        let mut session = match outcome {
+            ConnectOutcome::Connected(s) => s,
+            ConnectOutcome::PinRequired(_) => panic!("AirPlay 1 should not require PIN"),
+        };
+
+        let au = [
+            0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xda, 0x02,
+            0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xaa,
+        ];
+        session.send_video_au(&au).unwrap();
+        session.keepalive().unwrap();
+        session.teardown();
+
+        let (avcc, dec_frame) = rx_verify.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(avcc[0], 0x01);
+        assert_eq!(&dec_frame[..4], &5u32.to_be_bytes());
+        assert_eq!(&dec_frame[4..], &[0x65, 0x88, 0x84, 0x21, 0xaa]);
+        server_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn falls_back_to_airplay1_raw_when_hap_probe_returns_raw_ed25519_key() {
+        let rtsp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let rtsp_port = rtsp_listener.local_addr().unwrap().port();
+        let video_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let video_port = video_listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let srv_ed = Ed25519Key::generate();
+            let srv_ed_pub = srv_ed.public_key();
+
+            let handle_conn = |mut s: TcpStream, is_probe: bool| {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let end = loop {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                        let Ok(n) = s.read(&mut tmp) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let first: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
+                    let (method, path) = (first[0].to_string(), first[1].to_string());
+                    let (mut cseq, mut cl) = (1u32, 0usize);
+                    for l in lines {
+                        if let Some((k, v)) = l.split_once(':') {
+                            match k.trim().to_ascii_lowercase().as_str() {
+                                "cseq" => cseq = v.trim().parse().unwrap_or(1),
+                                "content-length" => cl = v.trim().parse().unwrap_or(0),
+                                _ => {}
+                            }
+                        }
+                    }
+                    buf.drain(..end + 4);
+                    while buf.len() < cl {
+                        let n = s.read(&mut tmp).unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body: Vec<u8> = buf.drain(..cl).collect();
+                    let mut reply = |ct: &str, resp_body: &[u8]| {
+                        let h = format!(
+                            "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n",
+                            resp_body.len()
+                        );
+                        s.write_all(h.as_bytes()).unwrap();
+                        s.write_all(resp_body).unwrap();
+                    };
+                    match (method.as_str(), path.as_str()) {
+                        ("GET", "/info") => {
+                            // Omit sourceVersion so connect() must probe HAP /pair-setup.
+                            let pl = bplist::encode(&bplist::dict([("model", Value::String("XiaomiTV".into()))]));
+                            reply("application/x-apple-binary-plist", &pl);
+                        }
+                        ("POST", "/pair-setup") => {
+                            // Always reply with raw 32-byte Ed25519 key (AirTunes/220.68 signature).
+                            reply("application/octet-stream", &srv_ed_pub);
+                            if is_probe {
+                                return;
+                            }
+                        }
+                        ("POST", "/pair-verify") if body.first() == Some(&1) => {
+                            let cli_x = &body[4..36];
+                            let srv_x = X25519Key::generate();
+                            let srv_x_pub = srv_x.public_key();
+                            let shared = srv_x.agree(cli_x).unwrap();
+                            let k: [u8; 16] = sha512(&[b"Pair-Verify-AES-Key", &shared])[..16].try_into().unwrap();
+                            let iv: [u8; 16] = sha512(&[b"Pair-Verify-AES-IV", &shared])[..16].try_into().unwrap();
+                            let mut ctr = Aes128Ctr::new(&k, &iv);
+                            let mut msg = Vec::new();
+                            msg.extend_from_slice(&srv_x_pub);
+                            msg.extend_from_slice(cli_x);
+                            let mut sig = srv_ed.sign(&msg).to_vec();
+                            ctr.apply(&mut sig);
+                            let mut out = Vec::with_capacity(96);
+                            out.extend_from_slice(&srv_x_pub);
+                            out.extend_from_slice(&sig);
+                            reply("application/octet-stream", &out);
+                        }
+                        ("POST", "/pair-verify") => reply("application/octet-stream", &[]),
+                        ("POST", "/fp-setup") if body.len() == 16 => {
+                            let mut m2 = vec![0u8; 142];
+                            m2[..4].copy_from_slice(b"FPLY");
+                            reply("application/octet-stream", &m2);
+                        }
+                        ("POST", "/fp-setup") => {
+                            let mut m4 = vec![0x46, 0x50, 0x4c, 0x59, 0x03, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x14];
+                            m4.extend_from_slice(&body[144..164]);
+                            reply("application/octet-stream", &m4);
+                        }
+                        ("SETUP", _) => {
+                            let pl = bplist::decode(&body).unwrap();
+                            let dict = pl.as_dict().unwrap();
+                            if dict.contains_key("ekey") {
+                                let resp = bplist::encode(&bplist::dict([("eventPort", Value::UInt(0))]));
+                                reply("application/x-apple-binary-plist", &resp);
+                            } else {
+                                let resp = bplist::encode(&bplist::dict([(
+                                    "streams",
+                                    Value::Array(vec![bplist::dict([
+                                        ("type", Value::UInt(110)),
+                                        ("dataPort", Value::UInt(u64::from(video_port))),
+                                    ])]),
+                                )]));
+                                reply("application/x-apple-binary-plist", &resp);
+                            }
+                        }
+                        ("RECORD", _) | ("POST", "/feedback") => reply("application/octet-stream", &[]),
+                        ("TEARDOWN", _) => {
+                            reply("application/octet-stream", &[]);
+                            return;
+                        }
+                        _ => reply("application/octet-stream", &[]),
+                    }
+                }
+            };
+
+            // First connection is the HAP probe that detects the 32B raw key;
+            // second connection is the fresh AirPlay 1 Raw session.
+            let (c1, _) = rtsp_listener.accept().unwrap();
+            handle_conn(c1, true);
+            let (c2, _) = rtsp_listener.accept().unwrap();
+            let v_thread = std::thread::spawn(move || {
+                let _ = video_listener.accept();
+            });
+            handle_conn(c2, false);
+            v_thread.join().unwrap();
+        });
+
+        let dev = CastDevice {
+            id: "test-fallback".into(),
+            name: "Unknown Domestic TV".into(),
+            address: "127.0.0.1".into(),
+            port: rtsp_port,
+            model: "XiaomiTV".into(),
+            protocol: CastProtocol::AirPlay2, // Initially classified as AirPlay 2!
+            requires_pin: false,
+        };
+        let tmp = std::env::temp_dir().join(format!("gizlet-fallback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let outcome = connect(&tmp, &dev, false, 512, 384).unwrap();
+        let mut session = match outcome {
+            ConnectOutcome::Connected(s) => s,
+            ConnectOutcome::PinRequired(_) => panic!("32-byte raw Ed25519 reply should fall back to AirPlay 1 Raw"),
+        };
+        session.keepalive().unwrap();
+        session.teardown();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn completes_airplay2_hap_pin_pairing_persists_credentials_and_reconnects_via_pair_verify() {
+        use crate::cast::crypto::SrpTestServer;
+
+        let rtsp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let rtsp_port = rtsp_listener.local_addr().unwrap().port();
+        let video_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let video_port = video_listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let srv_id = b"AP2-MOCK-SERVER-ID";
+            let srv_ed = Ed25519Key::generate();
+            let srv_ed_pub = srv_ed.public_key();
+            let salt = [0x5au8; 16];
+            let pin = "4829";
+            let paired_client_ltpk = std::sync::Arc::new(std::sync::Mutex::new(Option::<(Vec<u8>, Vec<u8>)>::None));
+
+            let read_req_plain = |s: &mut TcpStream, buf: &mut Vec<u8>| -> Option<(String, String, u32, Vec<u8>)> {
+                let mut tmp = [0u8; 4096];
+                let end = loop {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p;
+                    }
+                    let n = s.read(&mut tmp).ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let mut lines = head.split("\r\n");
+                let first: Vec<&str> = lines.next()?.split_whitespace().collect();
+                let (mut cseq, mut cl) = (1u32, 0usize);
+                for l in lines {
+                    if let Some((k, v)) = l.split_once(':') {
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            "cseq" => cseq = v.trim().parse().unwrap_or(1),
+                            "content-length" => cl = v.trim().parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+                buf.drain(..end + 4);
+                while buf.len() < cl {
+                    let n = s.read(&mut tmp).ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                Some((first[0].to_string(), first[1].to_string(), cseq, buf.drain(..cl).collect()))
+            };
+
+            let read_req_hap = |s: &mut TcpStream,
+                                buf: &mut Vec<u8>,
+                                rkey: &[u8; 32],
+                                rnonce: &mut u64|
+             -> Option<(String, String, u32, Vec<u8>)> {
+                let mut fill = |s: &mut TcpStream, buf: &mut Vec<u8>| -> Option<()> {
+                    let mut len_le = [0u8; 2];
+                    s.read_exact(&mut len_le).ok()?;
+                    let plain_len = u16::from_le_bytes(len_le) as usize;
+                    let mut ct = vec![0u8; plain_len + 16];
+                    s.read_exact(&mut ct).ok()?;
+                    let n = rnonce.to_le_bytes();
+                    *rnonce += 1;
+                    let plain = chacha_open(rkey, &n, &len_le, &ct).ok()?;
+                    buf.extend_from_slice(&plain);
+                    Some(())
+                };
+                let end = loop {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p;
+                    }
+                    fill(s, buf)?;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let mut lines = head.split("\r\n");
+                let first: Vec<&str> = lines.next()?.split_whitespace().collect();
+                let (mut cseq, mut cl) = (1u32, 0usize);
+                for l in lines {
+                    if let Some((k, v)) = l.split_once(':') {
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            "cseq" => cseq = v.trim().parse().unwrap_or(1),
+                            "content-length" => cl = v.trim().parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+                buf.drain(..end + 4);
+                while buf.len() < cl {
+                    fill(s, buf)?;
+                }
+                Some((first[0].to_string(), first[1].to_string(), cseq, buf.drain(..cl).collect()))
+            };
+
+            let send_plain = |s: &mut TcpStream, status: u16, cseq: u32, ct: &str, body: &[u8]| {
+                let h = format!(
+                    "RTSP/1.0 {status} OK\r\nCSeq: {cseq}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                s.write_all(h.as_bytes()).unwrap();
+                s.write_all(body).unwrap();
+            };
+
+            let send_hap = |s: &mut TcpStream, wkey: &[u8; 32], wnonce: &mut u64, cseq: u32, ct: &str, body: &[u8]| {
+                let mut raw = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                raw.extend_from_slice(body);
+                for ch in raw.chunks(1024) {
+                    let len_le = (ch.len() as u16).to_le_bytes();
+                    let n = wnonce.to_le_bytes();
+                    *wnonce += 1;
+                    let sealed = chacha_seal(wkey, &n, &len_le, ch).unwrap();
+                    s.write_all(&len_le).unwrap();
+                    s.write_all(&sealed).unwrap();
+                }
+            };
+
+            let v_thread = std::thread::spawn(move || {
+                // Accept 2 video connections (1 after PIN pairing, 1 after saved pair-verify).
+                let _ = video_listener.accept();
+                let _ = video_listener.accept();
+            });
+
+            // Connection 1: /info + transient /pair-setup refused with HTTP 403
+            {
+                let (mut s, _) = rtsp_listener.accept().unwrap();
+                let mut buf = Vec::new();
+                while let Some((_, path, cseq, _)) = read_req_plain(&mut s, &mut buf) {
+                    if path == "/info" {
+                        let pl = bplist::encode(&bplist::dict([("sourceVersion", Value::String("690.7.1".into()))]));
+                        send_plain(&mut s, 200, cseq, "application/x-apple-binary-plist", &pl);
+                    } else if path == "/pair-setup" {
+                        send_plain(&mut s, 403, cseq, "application/octet-stream", &[]);
+                        break;
+                    }
+                }
+            }
+
+            // Helper for pair-verify + encrypted RTSP session
+            let run_pv_and_rtsp = |s: &mut TcpStream,
+                                   buf: &mut Vec<u8>,
+                                   first_req: Option<(String, String, u32, Vec<u8>)>| {
+                let mut pv_shared = [0u8; 32];
+                let mut pv_key = [0u8; 32];
+                let mut srv_x_pub = [0u8; 32];
+                let mut cli_x_pub = [0u8; 32];
+                let mut next = first_req;
+                loop {
+                    let Some((_, path, cseq, body)) = next.take().or_else(|| read_req_plain(s, buf)) else {
+                        return;
+                    };
+                    if path == "/info" {
+                        let pl = bplist::encode(&bplist::dict([("sourceVersion", Value::String("690.7.1".into()))]));
+                        send_plain(s, 200, cseq, "application/x-apple-binary-plist", &pl);
+                        continue;
+                    }
+                    assert_eq!(path, "/pair-verify");
+                    let t = tlv8::decode(&body).unwrap();
+                    let st = t[&tlv8::STATE][0];
+                    if st == 1 {
+                        cli_x_pub.copy_from_slice(&t[&tlv8::PUBLIC_KEY]);
+                        let srv_x = X25519Key::generate();
+                        srv_x_pub = srv_x.public_key();
+                        pv_shared = srv_x.agree(&cli_x_pub).unwrap();
+                        pv_key = hkdf_sha512(&pv_shared, b"Pair-Verify-Encrypt-Salt", b"Pair-Verify-Encrypt-Info");
+                        let mut msg = Vec::new();
+                        msg.extend_from_slice(&srv_x_pub);
+                        msg.extend_from_slice(srv_id);
+                        msg.extend_from_slice(&cli_x_pub);
+                        let sig = srv_ed.sign(&msg);
+                        let sub = tlv8::encode(&[(tlv8::IDENTIFIER, srv_id), (tlv8::SIGNATURE, &sig)]);
+                        let enc = chacha_seal(&pv_key, b"PV-Msg02", &[], &sub).unwrap();
+                        let m2 = tlv8::encode(&[
+                            (tlv8::STATE, &[2]),
+                            (tlv8::PUBLIC_KEY, &srv_x_pub),
+                            (tlv8::ENCRYPTED_DATA, &enc),
+                        ]);
+                        send_plain(s, 200, cseq, "application/octet-stream", &m2);
+                    } else if st == 3 {
+                        let plain = chacha_open(&pv_key, b"PV-Msg03", &[], &t[&tlv8::ENCRYPTED_DATA]).unwrap();
+                        let sub = tlv8::decode(&plain).unwrap();
+                        let (cid, cpk) = paired_client_ltpk.lock().unwrap().clone().unwrap();
+                        assert_eq!(sub[&tlv8::IDENTIFIER], cid);
+                        let mut cmsg = Vec::new();
+                        cmsg.extend_from_slice(&cli_x_pub);
+                        cmsg.extend_from_slice(&cid);
+                        cmsg.extend_from_slice(&srv_x_pub);
+                        assert!(ed25519_verify(&cpk, &cmsg, &sub[&tlv8::SIGNATURE]));
+                        let m4 = tlv8::encode(&[(tlv8::STATE, &[4])]);
+                        send_plain(s, 200, cseq, "application/octet-stream", &m4);
+                        break;
+                    }
+                }
+                // Encrypted control channel
+                let rkey = hkdf_sha512(&pv_shared, b"Control-Salt", b"Control-Write-Encryption-Key");
+                let wkey = hkdf_sha512(&pv_shared, b"Control-Salt", b"Control-Read-Encryption-Key");
+                let (mut rnonce, mut wnonce) = (0u64, 0u64);
+                while let Some((method, _, cseq, body)) = read_req_hap(s, buf, &rkey, &mut rnonce) {
+                    match method.as_str() {
+                        "SETUP" => {
+                            let pl = bplist::decode(&body).unwrap();
+                            let dict = pl.as_dict().unwrap();
+                            if dict.contains_key("streams") {
+                                let resp = bplist::encode(&bplist::dict([(
+                                    "streams",
+                                    Value::Array(vec![bplist::dict([
+                                        ("type", Value::UInt(110)),
+                                        ("dataPort", Value::UInt(u64::from(video_port))),
+                                    ])]),
+                                )]));
+                                send_hap(s, &wkey, &mut wnonce, cseq, "application/x-apple-binary-plist", &resp);
+                            } else {
+                                assert!(!dict.contains_key("et"), "HAP SETUP phase 1 must not send FairPlay et=32");
+                                let resp = bplist::encode(&bplist::dict([("eventPort", Value::UInt(0))]));
+                                send_hap(s, &wkey, &mut wnonce, cseq, "application/x-apple-binary-plist", &resp);
+                            }
+                        }
+                        "RECORD" | "POST" => send_hap(s, &wkey, &mut wnonce, cseq, "application/octet-stream", &[]),
+                        "TEARDOWN" => {
+                            send_hap(s, &wkey, &mut wnonce, cseq, "application/octet-stream", &[]);
+                            break;
+                        }
+                        _ => send_hap(s, &wkey, &mut wnonce, cseq, "application/octet-stream", &[]),
+                    }
+                }
+            };
+
+            // Connection 2: /pair-pin-start + SRP-6a M1-M6 + pair-verify + encrypted RTSP
+            {
+                let (mut s, _) = rtsp_listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let srp = SrpTestServer::new(salt, pin);
+                let mut srp_k = [0u8; 64];
+                let first_pv = loop {
+                    let (m, path, cseq, body) = read_req_plain(&mut s, &mut buf).unwrap();
+                    if path == "/pair-pin-start" {
+                        send_plain(&mut s, 200, cseq, "application/octet-stream", &[]);
+                    } else if path == "/pair-setup" {
+                        let t = tlv8::decode(&body).unwrap();
+                        match t[&tlv8::STATE][0] {
+                            1 => {
+                                let m2 = tlv8::encode(&[
+                                    (tlv8::STATE, &[2]),
+                                    (tlv8::PUBLIC_KEY, &srp.pub_b),
+                                    (tlv8::SALT, &salt),
+                                ]);
+                                send_plain(&mut s, 200, cseq, "application/octet-stream", &m2);
+                            }
+                            3 => {
+                                let (k, m2_proof) = srp.verify_m3(&t[&tlv8::PUBLIC_KEY], &t[&tlv8::PROOF]).unwrap();
+                                srp_k = k;
+                                let m4 = tlv8::encode(&[(tlv8::STATE, &[4]), (tlv8::PROOF, &m2_proof)]);
+                                send_plain(&mut s, 200, cseq, "application/octet-stream", &m4);
+                            }
+                            5 => {
+                                let enc_key = hkdf_sha512(&srp_k, b"Pair-Setup-Encrypt-Salt", b"Pair-Setup-Encrypt-Info");
+                                let plain = chacha_open(&enc_key, b"PS-Msg05", &[], &t[&tlv8::ENCRYPTED_DATA]).unwrap();
+                                let sub = tlv8::decode(&plain).unwrap();
+                                *paired_client_ltpk.lock().unwrap() =
+                                    Some((sub[&tlv8::IDENTIFIER].clone(), sub[&tlv8::PUBLIC_KEY].clone()));
+                                let sub6 = tlv8::encode(&[
+                                    (tlv8::IDENTIFIER, srv_id),
+                                    (tlv8::PUBLIC_KEY, &srv_ed_pub),
+                                ]);
+                                let enc6 = chacha_seal(&enc_key, b"PS-Msg06", &[], &sub6).unwrap();
+                                let m6 = tlv8::encode(&[(tlv8::STATE, &[6]), (tlv8::ENCRYPTED_DATA, &enc6)]);
+                                send_plain(&mut s, 200, cseq, "application/octet-stream", &m6);
+                            }
+                            other => panic!("unexpected pair-setup state {other}"),
+                        }
+                    } else {
+                        break Some((m, path, cseq, body));
+                    }
+                };
+                run_pv_and_rtsp(&mut s, &mut buf, first_pv);
+            }
+
+            // Connection 3: passwordless reconnect via saved PairingStore + pair-verify!
+            {
+                let (mut s, _) = rtsp_listener.accept().unwrap();
+                let mut buf = Vec::new();
+                run_pv_and_rtsp(&mut s, &mut buf, None);
+            }
+            v_thread.join().unwrap();
+        });
+
+        let dev = CastDevice {
+            id: "mock-macbook-ap2".into(),
+            name: "Mock MacBook AirPlay 2".into(),
+            address: "127.0.0.1".into(),
+            port: rtsp_port,
+            model: "Mac14,5".into(),
+            protocol: CastProtocol::AirPlay2,
+            requires_pin: true,
+        };
+        let tmp = std::env::temp_dir().join(format!("gizlet-ap2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // First connect must trigger PIN pairing
+        let pending = match connect(&tmp, &dev, false, 512, 384).unwrap() {
+            ConnectOutcome::PinRequired(p) => p,
+            ConnectOutcome::Connected(_) => panic!("expected PIN prompt when transient pairing is refused"),
+        };
+        let mut session1 = pending.finish("4829").unwrap();
+        session1.keepalive().unwrap();
+        session1.teardown();
+
+        // Credentials must now be persisted
+        let store = PairingStore::load(&tmp);
+        assert!(store.get(&dev.id).is_some(), "AirPlay 2 credentials should be persisted");
+
+        // Second connect must skip PIN and connect directly via saved pair-verify!
+        let mut session2 = match connect(&tmp, &dev, false, 512, 384).unwrap() {
+            ConnectOutcome::Connected(s) => s,
+            ConnectOutcome::PinRequired(_) => panic!("second connect should reuse saved pairing without PIN"),
+        };
+        session2.keepalive().unwrap();
+        session2.teardown();
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

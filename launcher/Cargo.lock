@@ -345,6 +345,7 @@ dependencies = [
  "qrcodegen",
  "rayui",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

@@ -79,6 +79,18 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
         }
     }
 
+    // Active AirPlay screen mirroring indicator.
+    if app.cast.is_casting() {
+        x -= 28.0;
+        let color = if app.cast.status.phase == gizlet_launcher::cast::CastPhase::Reconnecting {
+            pal.warning
+        } else {
+            pal.primary
+        };
+        cast_glyph(p, x + 14.0, cy, 26.0, color, mix(pal.background_top, pal.background_bottom, 0.3));
+        x -= 22.0;
+    }
+
     // Remote Connection's web page: anyone on the network can use it while this shows.
     if app.remote.running() {
         x -= 28.0;
@@ -193,4 +205,30 @@ fn bluetooth(p: &mut Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::Color) {
     } else {
         super::settings::bluetooth_glyph(p, cx, cy, s, c);
     }
+}
+
+/// Crisp vector screen-cast icon (TV frame + broadcast corner waves).
+pub(super) fn cast_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::Color, bg: rayui::ffi::Color) {
+    let w = s * 0.96;
+    let h = s * 0.72;
+    let x = cx - w / 2.0;
+    let y = cy - h / 2.0;
+    let t = (s * 0.09).max(2.0);
+    // Outer monitor frame
+    p.rect(x, y, w, h, s * 0.14, c);
+    p.rect(x + t, y + t, w - t * 2.0, h - t * 2.0, s * 0.08, bg);
+    // Cut bottom-left corner for broadcast waves
+    let cut_w = w * 0.56;
+    let cut_h = h * 0.62;
+    p.rect(x - 0.5, y + h - cut_h + 0.5, cut_w, cut_h, 0.0, bg);
+    // Broadcast dot + two diagonal wave bars radiating from bottom-left
+    let ox = x + t * 0.55;
+    let oy = y + h - t * 0.55;
+    p.circle(ox, oy, (s * 0.09).max(1.8), c);
+    let r1 = s * 0.25;
+    p.line(ox, oy - r1, ox + r1 * 0.72, oy - r1 * 0.72, t * 0.9, c);
+    p.line(ox + r1 * 0.72, oy - r1 * 0.72, ox + r1, oy, t * 0.9, c);
+    let r2 = s * 0.43;
+    p.line(ox, oy - r2, ox + r2 * 0.72, oy - r2 * 0.72, t * 0.9, c);
+    p.line(ox + r2 * 0.72, oy - r2 * 0.72, ox + r2, oy, t * 0.9, c);
 }

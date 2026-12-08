@@ -18,6 +18,7 @@
 
 mod ai_ui;
 mod app;
+mod cast_ui;
 mod clock;
 mod frame_log;
 mod i18n;
@@ -70,6 +71,13 @@ fn main() {
         }
         Some("--probe") => {
             probe();
+            return;
+        }
+        Some("--castd") if args.len() == 1 => {
+            if let Err(error) = gizlet_launcher::cast::daemon::run(apps::prefix()) {
+                eprintln!("gizlet-castd: {error}");
+                std::process::exit(1);
+            }
             return;
         }
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
@@ -154,7 +162,7 @@ const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e0da}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{
 /// Every interface string in the current language, so the first frames need no atlas rebuild.
 fn seed(app: &app::App) -> Vec<String> {
     let mut seed: Vec<String> = i18n::T::ALL.iter().map(|t| t.get(app.lang()).to_string()).collect();
-    seed.push("0123456789:%+-·×←→•：一二三四五六日月星期简体中文".into());
+    seed.push("0123456789:%+-·×←→↑↓•：一二三四五六日月星期简体中文".into());
     seed.extend(zones::ZONES.iter().map(|z| z.label(app.lang())));
     let lang = app.lang_code();
     seed.extend(app.apps.iter().map(|a| a.manifest.name_for(lang).to_string()));
