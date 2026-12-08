@@ -18,6 +18,11 @@
  * no connection 300 ms after it appears, the splash finishes by itself. After
  * 45 s it finishes in any case.
  *
+ * The socket exists before anything else happens, and only then is systemd
+ * told the splash is ready (Type=notify): the units after it, the session
+ * among them, always find it, and a stop sent while the splash still waits
+ * for the framebuffer ends it before it draws anything.
+ *
  * `gizlet-splash stop` and `gizlet-splash finish` send a command and wait for
  * the splash to end, up to a second; without a running splash they do nothing.
  * Without a framebuffer (QEMU) the splash exits at once with status 0. */
@@ -29,6 +34,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -349,25 +355,86 @@ static void copy_out(struct framebuffer *fb, const struct canvas *c, const struc
         blit(&fb->format, c, rects[i], fb->base, fb->w, fb->h, fb->stride);
 }
 
+/* Tells systemd the splash is ready, its socket in place (Type=notify). */
+static void notify_ready(void) {
+    const char *path = getenv("NOTIFY_SOCKET");
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    size_t len = path ? strlen(path) : 0;
+    if (!len || len >= sizeof(addr.sun_path) || (path[0] != '/' && path[0] != '@'))
+        return;
+    memcpy(addr.sun_path, path, len);
+    /* An abstract socket's name starts with a NUL byte. */
+    if (path[0] == '@')
+        addr.sun_path[0] = '\0';
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return;
+    if (sendto(fd, "READY=1", 7, MSG_NOSIGNAL, (struct sockaddr *)&addr,
+               (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len)) < 0)
+        say("cannot tell systemd the splash is ready: %s", strerror(errno));
+    close(fd);
+}
+
+struct server {
+    int listener;
+    struct client clients[MAX_CLIENTS];
+    int nclients;
+    /* Whether a Launcher (or anyone) has connected. */
+    bool connected;
+};
+
+/* Waits up to TIMEOUT ms for connections or commands, takes them, and
+ * returns the strongest command received. */
+static enum tl_command serve(struct server *sv, int timeout) {
+    struct pollfd fds[1 + MAX_CLIENTS];
+    int nfds = 0;
+    if (sv->listener >= 0)
+        fds[nfds++] = (struct pollfd){.fd = sv->listener, .events = POLLIN};
+    for (int i = 0; i < sv->nclients; i++)
+        fds[nfds++] = (struct pollfd){.fd = sv->clients[i].fd, .events = POLLIN};
+    if (poll(fds, (nfds_t)nfds, timeout) < 0 && errno != EINTR)
+        usleep(1000);
+    if (sv->listener >= 0 && (fds[0].revents & POLLIN)) {
+        int fd;
+        while ((fd = accept4(sv->listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
+            if (sv->nclients == MAX_CLIENTS) {
+                close(fd);
+                continue;
+            }
+            sv->clients[sv->nclients++] = (struct client){.fd = fd};
+            sv->connected = true;
+        }
+    }
+    enum tl_command result = TL_CMD_NONE;
+    for (int i = 0; i < sv->nclients;) {
+        bool gone;
+        enum tl_command command = read_client(&sv->clients[i], &gone);
+        if (command > result)
+            result = command;
+        if (gone) {
+            close(sv->clients[i].fd);
+            sv->clients[i] = sv->clients[--sv->nclients];
+        } else {
+            i++;
+        }
+    }
+    return result;
+}
+
+/* Removes the socket, then closes the connections: whoever waits on one
+ * sees the splash gone. */
+static void close_server(struct server *sv) {
+    if (sv->listener >= 0) {
+        close(sv->listener);
+        unlink(SOCKET_PATH);
+        sv->listener = -1;
+    }
+    for (int i = 0; i < sv->nclients; i++)
+        close(sv->clients[i].fd);
+    sv->nclients = 0;
+}
+
 static int run(void) {
-    if (!wait_for_framebuffer()) {
-        say("no framebuffer; nothing to show");
-        return 0;
-    }
-    char mode[24];
-    unsigned rate = refresh_rate();
-    struct framebuffer fb;
-    if (!open_framebuffer(&fb))
-        return 0;
-    if (rate)
-        snprintf(mode, sizeof(mode), "%dx%d@%u", fb.w, fb.h, rate);
-    else
-        snprintf(mode, sizeof(mode), "%dx%d", fb.w, fb.h);
-    struct canvas canvas = {calloc((size_t)fb.w * fb.h, sizeof(uint32_t)), fb.w, fb.h};
-    if (!canvas.px) {
-        say("out of memory");
-        return 0;
-    }
     /* No SA_RESTART: a signal wakes poll, and the screen is cleared before exit. */
     struct sigaction action = {.sa_handler = on_signal};
     sigemptyset(&action.sa_mask);
@@ -376,14 +443,36 @@ static int run(void) {
     sigaction(SIGHUP, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    struct console console;
-    take_console(&console);
-    int listener = listen_socket();
-    struct client clients[MAX_CLIENTS];
-    int nclients = 0;
-    bool connected = false, stop = false;
-    double pid_at = -1;
+    /* The socket first: a stop sent from now on reaches the splash. */
+    struct server sv = {.listener = listen_socket()};
+    notify_ready();
+    if (!wait_for_framebuffer()) {
+        say("no framebuffer; nothing to show");
+        close_server(&sv);
+        return 0;
+    }
+    char mode[24];
+    unsigned rate = refresh_rate();
+    struct framebuffer fb;
+    if (!open_framebuffer(&fb)) {
+        close_server(&sv);
+        return 0;
+    }
+    if (rate)
+        snprintf(mode, sizeof(mode), "%dx%d@%u", fb.w, fb.h, rate);
+    else
+        snprintf(mode, sizeof(mode), "%dx%d", fb.w, fb.h);
+    struct canvas canvas = {calloc((size_t)fb.w * fb.h, sizeof(uint32_t)), fb.w, fb.h};
+    if (!canvas.px) {
+        say("out of memory");
+        close_server(&sv);
+        munmap(fb.map, fb.map_len);
+        close(fb.fd);
+        return 0;
+    }
 
+    struct console console = {.fd = -1};
+    double pid_at = -1;
     struct layout layout;
     layout_init(&layout, fb.w, fb.h);
     struct timeline tl;
@@ -397,67 +486,40 @@ static int run(void) {
     const char *ended = "finished";
     for (;;) {
         double t = now() - start;
-        if (t < next) {
-            struct pollfd fds[1 + MAX_CLIENTS];
-            int nfds = 0;
-            if (listener >= 0)
-                fds[nfds++] = (struct pollfd){.fd = listener, .events = POLLIN};
-            for (int i = 0; i < nclients; i++)
-                fds[nfds++] = (struct pollfd){.fd = clients[i].fd, .events = POLLIN};
-            int timeout = (int)((next - t) * 1000) + 1;
-            if (poll(fds, (nfds_t)nfds, timeout) < 0 && errno != EINTR)
-                usleep(1000);
-            t = now() - start;
-            if (listener >= 0 && (fds[0].revents & POLLIN)) {
-                int fd;
-                while ((fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
-                    if (nclients == MAX_CLIENTS) {
-                        close(fd);
-                        continue;
-                    }
-                    clients[nclients++] = (struct client){.fd = fd};
-                    connected = true;
-                }
-            }
-            for (int i = 0; i < nclients;) {
-                bool gone;
-                enum tl_command command = read_client(&clients[i], &gone);
-                if (command == TL_CMD_STOP)
-                    stop = true;
-                else if (command == TL_CMD_FINISH && tl.handoff_at < 0) {
-                    tl_finish(&tl, t);
-                    say("finish at %.2f s", t);
-                }
-                if (gone) {
-                    close(clients[i].fd);
-                    clients[i] = clients[--nclients];
-                } else {
-                    i++;
-                }
-            }
-            if (stop || signalled) {
-                ended = stop ? "stopped" : "ended by a signal";
-                break;
-            }
-            continue;
+        /* Commands are read before every frame, the first one included: a
+         * stop sent while the splash waited for the framebuffer ends it
+         * before it draws. */
+        enum tl_command command = serve(&sv, t < next ? (int)((next - t) * 1000) + 1 : 0);
+        t = now() - start;
+        if (command == TL_CMD_STOP) {
+            ended = "stopped";
+            break;
+        }
+        if (command == TL_CMD_FINISH && tl.handoff_at < 0) {
+            tl_finish(&tl, t);
+            say("finish at %.2f s", t);
         }
         if (signalled) {
             ended = "ended by a signal";
             break;
         }
+        if (t < next)
+            continue;
         if (frame % 3 == 0) {
             for (int i = 0; i < TL_MILESTONES; i++) {
                 if (tl.milestone_at[i] < 0 && access(milestone_paths[i], F_OK) == 0)
                     tl_milestone(&tl, (enum tl_milestone)i, t);
             }
-            if (!connected && pid_at < 0 && access(LAUNCHER_PID, F_OK) == 0)
+            if (!sv.connected && pid_at < 0 && access(LAUNCHER_PID, F_OK) == 0)
                 pid_at = t;
         }
-        const char *why = tl.handoff_at < 0 ? tl_auto_finish(t, connected, pid_at) : NULL;
+        const char *why = tl.handoff_at < 0 ? tl_auto_finish(t, sv.connected, pid_at) : NULL;
         if (why) {
             tl_finish(&tl, t);
             say("%s; finishing at %.2f s", why, t);
         }
+        if (!drawn)
+            take_console(&console);
         tl_advance(&tl, t);
         tl_frame_at(&tl, t, &cur);
         struct rect rects[DAMAGE_RECTS];
@@ -474,15 +536,12 @@ static int run(void) {
     }
 
     /* Black, the console back in text mode, then the connections close: a
-     * Launcher waiting for that opens the display on a black screen. */
-    clear_framebuffer(&fb);
+     * Launcher waiting for that opens the display on a black screen. A splash
+     * stopped before its first frame leaves the screen to whoever has it. */
+    if (drawn)
+        clear_framebuffer(&fb);
     release_console(&console);
-    if (listener >= 0) {
-        close(listener);
-        unlink(SOCKET_PATH);
-    }
-    for (int i = 0; i < nclients; i++)
-        close(clients[i].fd);
+    close_server(&sv);
     munmap(fb.map, fb.map_len);
     close(fb.fd);
     free(canvas.px);

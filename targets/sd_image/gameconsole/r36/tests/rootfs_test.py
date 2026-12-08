@@ -185,7 +185,7 @@ def main():
         assert (systemd / wants).is_symlink(), f"{wants} is enabled"
     # The boot splash starts beside the early mounts and needs neither the data partition nor runtime 1.
     splash_unit = (root / "usr/lib/systemd/system/gizlet-splash.service").read_text()
-    for setting in ("DefaultDependencies=no", "Before=gizlet-var.service gizlet-data.service", "Type=simple",
+    for setting in ("DefaultDependencies=no", "Before=gizlet-var.service gizlet-data.service", "Type=notify",
                     "ExecStart=/usr/lib/gizlet/gizlet-splash", "WantedBy=sysinit.target"):
         assert setting in splash_unit, f"gizlet-splash.service lacks {setting}"
     # WiFi and ssh start at boot only when turned on in the launcher (gizlet-switch).
