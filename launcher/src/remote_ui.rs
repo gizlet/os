@@ -165,6 +165,8 @@ impl RemoteUi {
         }
     }
 
+    /// Asks the page this Launcher runs to stop, and reaps it on a worker:
+    /// it may first finish an install, which must not hold up the screen.
     fn stop_child(&mut self) {
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
@@ -173,7 +175,9 @@ impl RemoteUi {
             }
             #[cfg(not(unix))]
             let _ = child.kill();
-            let _ = child.wait();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
         self.status = None;
     }

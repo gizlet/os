@@ -934,21 +934,24 @@ fn failure(message: &str) -> Response<Body> {
 /// Adds `name` in `dir` to the archive as `zip_name`: a file, or a folder
 /// with everything in it. The item chosen may be a link; links inside are left out.
 fn add_tree<W: Write>(zip: &mut ZipWriter<W>, dir: i32, name: &str, zip_name: &str, report: &mut dyn FnMut(u64)) -> std::io::Result<()> {
-    add_item(zip, dir, name, zip_name, report, true)
+    add_item(zip, dir, std::ffi::OsStr::new(name), zip_name, report, true)
 }
 
-fn add_item<W: Write>(zip: &mut ZipWriter<W>, dir: i32, name: &str, zip_name: &str, report: &mut dyn FnMut(u64), top: bool) -> std::io::Result<()> {
-    if name.ends_with(fs::PART_SUFFIX) {
+/// Names inside go by what the filesystem has, so none is left out; one that
+/// is not UTF-8 is written into the archive with U+FFFD where it is not.
+fn add_item<W: Write>(zip: &mut ZipWriter<W>, dir: i32, name: &std::ffi::OsStr, zip_name: &str, report: &mut dyn FnMut(u64), top: bool) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    if name.as_bytes().ends_with(fs::PART_SUFFIX.as_bytes()) {
         return Ok(());
     }
     let (stat, nofollow) = if top { (fs::stat_follow(dir, name)?, 0) } else { (fs::stat_at(dir, name)?, libc::O_NOFOLLOW) };
     if stat.dir {
         zip.add_dir(zip_name, stat.modified)?;
         let sub = fs::open_at(dir, name, libc::O_DIRECTORY | nofollow)?;
-        let mut children = fs::names(sub.as_raw_fd())?;
+        let mut children = fs::names_raw(sub.as_raw_fd())?;
         children.sort();
         for child in children {
-            add_item(zip, sub.as_raw_fd(), &child, &format!("{zip_name}/{child}"), report, false)?;
+            add_item(zip, sub.as_raw_fd(), &child, &format!("{zip_name}/{}", child.to_string_lossy()), report, false)?;
         }
     } else if stat.file {
         let fd = fs::open_at(dir, name, nofollow | libc::O_NONBLOCK)?;

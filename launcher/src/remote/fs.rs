@@ -6,7 +6,7 @@
 //! shell does. Deleting never follows a link, and never descends into another
 //! filesystem mounted below the folder deleted.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -318,16 +318,16 @@ pub fn fstat(fd: RawFd) -> io::Result<Stat> {
 }
 
 /// `name` in the folder `dir`, the link itself where it is one.
-pub fn stat_at(dir: RawFd, name: &str) -> io::Result<Stat> {
+pub fn stat_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<Stat> {
     stat_flags(dir, name, libc::AT_SYMLINK_NOFOLLOW)
 }
 
 /// `name` in the folder `dir`, or what it links to.
-pub fn stat_follow(dir: RawFd, name: &str) -> io::Result<Stat> {
+pub fn stat_follow(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<Stat> {
     stat_flags(dir, name, 0)
 }
 
-fn stat_flags(dir: RawFd, name: &str, flags: i32) -> io::Result<Stat> {
+fn stat_flags(dir: RawFd, name: impl AsRef<OsStr>, flags: i32) -> io::Result<Stat> {
     let name = c_name(name)?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatat(dir, name.as_ptr(), &mut st, flags) } != 0 {
@@ -348,8 +348,9 @@ pub fn read_link_at(dir: RawFd, name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn c_name(name: &str) -> io::Result<CString> {
-    CString::new(name).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+fn c_name(name: impl AsRef<OsStr>) -> io::Result<CString> {
+    use std::os::unix::ffi::OsStrExt;
+    CString::new(name.as_ref().as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
 fn open_path(dir: Option<RawFd>, path: &Path, flags: i32) -> io::Result<OwnedFd> {
@@ -368,8 +369,8 @@ fn open_path(dir: Option<RawFd>, path: &Path, flags: i32) -> io::Result<OwnedFd>
 }
 
 /// Opens `name` in `dir` for reading.
-pub fn open_at(dir: RawFd, name: &str, flags: i32) -> io::Result<OwnedFd> {
-    open_path(Some(dir), Path::new(name), flags)
+pub fn open_at(dir: RawFd, name: impl AsRef<OsStr>, flags: i32) -> io::Result<OwnedFd> {
+    open_path(Some(dir), Path::new(name.as_ref()), flags)
 }
 
 /// Creates `name` in `dir` for writing; fails if anything is there already.
@@ -439,7 +440,7 @@ pub fn rename_entry(dir: RawFd, old: &str, new: &str, what: &str) -> Result<()> 
     .map_err(|e| FsError::from_io(e, what))
 }
 
-pub fn unlink_at(dir: RawFd, name: &str, folder: bool) -> io::Result<()> {
+pub fn unlink_at(dir: RawFd, name: impl AsRef<OsStr>, folder: bool) -> io::Result<()> {
     let name = c_name(name)?;
     let flags = if folder { libc::AT_REMOVEDIR } else { 0 };
     if unsafe { libc::unlinkat(dir, name.as_ptr(), flags) } != 0 {
@@ -448,9 +449,10 @@ pub fn unlink_at(dir: RawFd, name: &str, folder: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// The names in a folder, but `.` and `..`, and names that are not UTF-8,
-/// which the web page could not send back.
-pub fn names(dir: RawFd) -> io::Result<Vec<String>> {
+/// Every name in a folder but `.` and `..`, as the filesystem has it, for
+/// walking a tree whatever its names are.
+pub fn names_raw(dir: RawFd) -> io::Result<Vec<OsString>> {
+    use std::os::unix::ffi::OsStrExt;
     let copy = unsafe { libc::dup(dir) };
     if copy < 0 {
         return Err(io::Error::last_os_error());
@@ -469,14 +471,19 @@ pub fn names(dir: RawFd) -> io::Result<Vec<String>> {
         if entry.is_null() {
             break;
         }
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        let Ok(name) = name.to_str() else { continue };
-        if name != "." && name != ".." {
-            names.push(name.to_string());
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." {
+            names.push(OsStr::from_bytes(name).to_os_string());
         }
     }
     unsafe { libc::closedir(stream) };
     Ok(names)
+}
+
+/// The names in a folder that are UTF-8, which the web page can show and
+/// send back: a listing's.
+pub fn names(dir: RawFd) -> io::Result<Vec<String>> {
+    Ok(names_raw(dir)?.into_iter().filter_map(|name| name.into_string().ok()).collect())
 }
 
 /// An item in a listing.
@@ -529,7 +536,8 @@ pub fn list(dir: RawFd) -> io::Result<Vec<Entry>> {
 /// Deletes `name` in `dir`, with everything in it if it is a folder. Links
 /// are removed themselves, never followed, and a filesystem mounted below is
 /// refused rather than emptied.
-pub fn remove(dir: RawFd, name: &str) -> io::Result<()> {
+pub fn remove(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<()> {
+    let name = name.as_ref();
     let stat = stat_at(dir, name)?;
     if !stat.dir {
         return unlink_at(dir, name, false);
@@ -538,7 +546,7 @@ pub fn remove(dir: RawFd, name: &str) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(libc::EBUSY));
     }
     let sub = open_at(dir, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-    for child in names(sub.as_raw_fd())? {
+    for child in names_raw(sub.as_raw_fd())? {
         remove(sub.as_raw_fd(), &child)?;
     }
     unlink_at(dir, name, true)
@@ -792,6 +800,23 @@ mod tests {
         assert_eq!(r.reserve_for(dev), DATA_RESERVE);
         assert_eq!(r.reserve_for(dev.wrapping_add(1)), 0);
         assert_eq!(Root::new(root.clone()).reserve_for(dev), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn folders_with_names_that_are_not_utf8_are_deleted_whole() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = temp("raw-names");
+        std::fs::create_dir(root.join("saves")).unwrap();
+        std::fs::write(root.join("saves").join(OsStr::from_bytes(b"save-\xff.srm")), "x").unwrap();
+        std::fs::write(root.join("saves/ok.srm"), "y").unwrap();
+        let dir = Root::new(root.clone()).open_dir(&[]).unwrap();
+        let sub = open_at(dir.as_raw_fd(), "saves", libc::O_DIRECTORY).unwrap();
+        assert_eq!(names(sub.as_raw_fd()).unwrap(), ["ok.srm"], "a listing shows what the page can name");
+        assert_eq!(names_raw(sub.as_raw_fd()).unwrap().len(), 2);
+        remove(dir.as_raw_fd(), "saves").unwrap();
+        assert!(!root.join("saves").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
