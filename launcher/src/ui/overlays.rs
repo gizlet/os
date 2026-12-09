@@ -86,7 +86,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
                 icons::moon(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface })
             }
             DialogAction::Power(PowerAction::Reboot) => icons::restart(p, icon_x, cy, 26.0, ic),
-            DialogAction::Power(PowerAction::PowerOff) | DialogAction::Quit => icons::power(p, icon_x, cy, 26.0, ic),
+            DialogAction::Power(PowerAction::PowerOff) => icons::power(p, icon_x, cy, 26.0, ic),
             DialogAction::InstallUpdate | DialogAction::SiteRegion(_) | DialogAction::SiteMirror(_) | DialogAction::StoreLink(_) | DialogAction::StoreInstall { .. } | DialogAction::BtConnect(_) => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) => icons::restart(p, icon_x, cy, 26.0, ic),
             DialogAction::PrinterTestPage(_) => icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface }),
