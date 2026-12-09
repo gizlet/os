@@ -188,9 +188,6 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             }
         }
     }
-    // On Gizlet OS the Launcher is the only UI on the LCD; quitting would leave
-    // the screen black while boot-session's recovery shell runs on UART2.
-    app.can_quit = !KMS;
     let (w, h) = window_size();
     let mut flags = F::FLAG_VSYNC_HINT as u32;
     if !KMS {

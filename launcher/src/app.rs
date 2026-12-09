@@ -370,7 +370,6 @@ pub struct ReturnPage {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DialogAction {
     Power(PowerAction),
-    Quit,
     WifiDisconnect,
     WifiForget(String),
     BtConnect(String),
@@ -921,7 +920,6 @@ pub struct App {
     /// button hints so labels stay aligned when `GIZLET_INPUT_CONFIG` overrides
     /// `settings.swap_ab`.
     pub swap_ab_hints: bool,
-    pub can_quit: bool,
     /// Counts the device reports received, so the screen is redrawn after one.
     pub revision: u64,
     /// Sounds to play, taken once a frame by [`App::take_sounds`].
@@ -1101,7 +1099,6 @@ impl App {
             time: 0.0,
             gamepads: Vec::new(),
             swap_ab_hints,
-            can_quit: !cfg!(feature = "gizlet-os"),
             revision: 0,
             sounds: Vec::new(),
             audio_reset: false,
@@ -2288,7 +2285,8 @@ impl App {
             return true;
         }
         if self.dialog.is_some() {
-            return self.dialog_input(input);
+            self.dialog_input(input);
+            return true;
         }
         if self.page() != Page::ButtonTest {
             for (a, step) in [(Action::VolumeUp, 0.05), (Action::VolumeDown, -0.05)] {
@@ -2507,11 +2505,6 @@ impl App {
                 };
                 buttons.push((self.t(label).into(), DialogAction::Power(*a)));
             }
-        }
-        // On a desktop window, offer to close the Launcher (not in kids mode).
-        // Gizlet OS disables quitting, since nothing else owns the LCD.
-        if self.can_quit && !self.kids {
-            buttons.push((self.t(T::QuitLauncher).into(), DialogAction::Quit));
         }
         if buttons.is_empty() {
             return;
@@ -3824,8 +3817,8 @@ impl App {
         self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
     }
 
-    fn dialog_input(&mut self, input: &Input) -> bool {
-        let Some(d) = self.dialog.as_mut() else { return true };
+    fn dialog_input(&mut self, input: &Input) {
+        let Some(d) = self.dialog.as_mut() else { return };
         let n = d.buttons.len().max(1);
         let region_picker = matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None))));
         for &a in &input.pressed {
@@ -3836,7 +3829,7 @@ impl App {
                 Action::R if region_picker => d.focus = (d.focus + 10).min(n - 1),
                 Action::B => {
                     self.dialog = None;
-                    return true;
+                    return;
                 }
                 Action::A => {
                     let action = d.buttons.get(d.focus).map(|b| b.1.clone()).unwrap_or(DialogAction::Close);
@@ -3845,11 +3838,6 @@ impl App {
                         DialogAction::Power(PowerAction::Reboot | PowerAction::PowerOff) if self.store.busy() => {
                             self.toast(self.t(T::StoreWait));
                         }
-                        DialogAction::Quit if !self.can_quit => {}
-                        DialogAction::Quit if self.store.holds_launcher() => {
-                            self.toast(self.t(T::StoreWait));
-                        }
-                        DialogAction::Quit => return false,
                         DialogAction::Power(p @ (PowerAction::Reboot | PowerAction::PowerOff)) if self.installing_update() => {
                             self.power_after_download(p);
                         }
@@ -3921,12 +3909,11 @@ impl App {
                         DialogAction::PrintCancel(id) => self.print_op(printers::Op::Cancel(id), self.t(T::PrintCancelJob).into()),
                         DialogAction::Close => {}
                     }
-                    return true;
+                    return;
                 }
                 _ => {}
             }
         }
-        true
     }
 
     fn keyboard_input(&mut self, input: &Input) {
@@ -5357,7 +5344,7 @@ mod tests {
         app.profiles.switching = Some(ProfileSwitch { id: "0123456789abcdef".into(), work: Some(work) });
         app.dialog = Some(Dialog {
             title: String::new(),
-            buttons: vec![(String::new(), DialogAction::Quit)],
+            buttons: vec![(String::new(), DialogAction::Close)],
             focus: 0,
             opened: 0.0,
         });
@@ -5978,10 +5965,9 @@ mod tests {
     }
 
     #[test]
-    fn power_dialog_omits_quit_when_disabled() {
+    fn power_dialog_lists_only_system_power_actions() {
         let prefix = test_prefix("power-no-quit");
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.can_quit = false;
 
         // Without system power actions yet, no empty dialog opens.
         app.power_dialog();
@@ -6021,14 +6007,15 @@ mod tests {
     fn ota_download_allows_leaving_and_staging_offers_a_manual_restart() {
         let prefix = test_prefix("ota-background");
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.can_quit = true;
         let (system, requests) = System::for_test();
         app.system = system;
         downloading_update(&mut app, ota::Progress::Runtime(40));
+        app.snapshot.as_mut().unwrap().power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
         assert!(app.can_leave());
         assert!(!app.settings_items(Category::System).iter().any(|item| item.id == ItemId::RestartUpdate));
         app.power_dialog();
-        assert!(app.dialog.as_ref().unwrap().buttons.iter().any(|button| button.1 == DialogAction::Quit));
+        let actions: Vec<_> = app.dialog.as_ref().unwrap().buttons.iter().map(|button| button.1.clone()).collect();
+        assert_eq!(actions, [DialogAction::Power(PowerAction::Reboot), DialogAction::Power(PowerAction::PowerOff)]);
         app.dialog = None;
         let (send, work) = mpsc::channel();
         app.updates.as_mut().unwrap().job_work = Some(work);
@@ -6050,7 +6037,6 @@ mod tests {
     fn power_off_after_ota_cancellation_does_not_interrupt_the_store() {
         let prefix = test_prefix("ota-power-off");
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.can_quit = true;
         downloading_update(&mut app, ota::Progress::Runtime(40));
         app.snapshot.as_mut().unwrap().power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
         app.power_dialog();
@@ -6058,7 +6044,7 @@ mod tests {
         let dialog = app.dialog.as_ref().expect("the power dialog opens during a download");
         assert_eq!(dialog.title, title);
         let actions: Vec<_> = dialog.buttons.iter().map(|button| button.1.clone()).collect();
-        assert_eq!(actions, [DialogAction::Power(PowerAction::Reboot), DialogAction::Power(PowerAction::PowerOff), DialogAction::Quit]);
+        assert_eq!(actions, [DialogAction::Power(PowerAction::Reboot), DialogAction::Power(PowerAction::PowerOff)]);
 
         app.dialog = None;
         app.power_after_update = Some(PowerAction::PowerOff);
@@ -6405,7 +6391,7 @@ mod tests {
         }
         app.power_dialog();
         let buttons = app.dialog.take().map(|dialog| dialog.buttons).unwrap_or_default();
-        assert!(!buttons.iter().any(|(_, action)| *action == DialogAction::Quit), "quitting would leave kids mode");
+        assert!(buttons.iter().all(|(_, action)| matches!(action, DialogAction::Power(_))), "kids mode power dialog only offers system power actions");
 
         app.launch("dev.example.other");
         let refused = T::KidsNotAllowed.fmt(app.lang(), &["dev.example.other"]);

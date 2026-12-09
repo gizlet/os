@@ -198,7 +198,6 @@ strings! {
     Sleep => "睡眠", "Sleep";
     Reboot => "重新启动", "Restart";
     PowerOff => "关机", "Power Off";
-    QuitLauncher => "退出 launcher", "Quit the Launcher";
 
     CatNetwork => "网络", "Network";
     CatSsh => "远程连接", "Remote Connection";
