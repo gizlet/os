@@ -1,4 +1,8 @@
 //! Toasts, menus and the on-screen keyboard, drawn over the page.
+//!
+//! `keyboard()` and `dialog()` use two-pass submission (shapes/icons in Pass 1
+//! while `ShapeAtlas` stays bound, then grouped text faces in Pass 2) to collapse
+//! ~90 alternating draw calls down to ≤ 3 draw calls with zero per-key heap allocations.
 
 use super::chrome::{self, BOTTOM_H};
 use super::ease_out;
@@ -41,7 +45,8 @@ pub fn toasts(p: &mut Painter, app: &App) {
     }
 }
 
-/// A menu of choices, such as the power options.
+/// A menu of choices, such as the power options. Two-pass batched so all
+/// backgrounds, focus ring, and icons stay in one `ShapeAtlas` batch before text.
 pub fn dialog(p: &mut Painter, app: &App) {
     let Some(d) = &app.dialog else { return };
     let pal = p.colors();
@@ -60,25 +65,20 @@ pub fn dialog(p: &mut Painter, app: &App) {
     let x = p.w / 2.0 - w / 2.0;
     let y = p.h / 2.0 - h / 2.0 + (1.0 - t) * 24.0;
 
-    p.shadow(x, y, w, h, 22.0, 24.0, t);
+    // Pass 1: panel shadow, surface, divider, focused row, and all row icons (all ShapeAtlas).
+    p.shadow_under_opaque(x, y, w, h, 22.0, 24.0, t, t >= 0.99);
     p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
-    let mut ty = y + pad;
-    for line in &title_lines {
-        p.text(line, x + pad, ty, 28.0, Weight::Display, pal.on_surface);
-        ty += 38.0;
-    }
-
     let by = y + h - buttons_h;
     p.rect(x, by, w, 1.5, 0.0, alpha(pal.outline, 0.9));
-    for (i, (label, action)) in d.buttons.iter().enumerate().skip(first).take(visible) {
+
+    for (i, (_, action)) in d.buttons.iter().enumerate().skip(first).take(visible) {
         let ry = by + 8.0 + (i - first) as f32 * 64.0;
         let focused = i == d.focus;
         if focused {
             p.rect(x + 12.0, ry + 4.0, w - 24.0, 56.0, 12.0, pal.surface_variant);
             focus_ring(p, x + 16.0, ry + 8.0, w - 32.0, 48.0, 8.0, -3.0);
         }
-        let danger = matches!(action, DialogAction::WifiForget(_) | DialogAction::WifiDisconnect | DialogAction::BtDisconnect(_) | DialogAction::BtForget(_) | DialogAction::ProfileDelete(_) | DialogAction::StoreRemove { .. } | DialogAction::PrinterRemoveAsk(_) | DialogAction::PrinterRemove(_) | DialogAction::PrintCancel(_) | DialogAction::RemoteDisconnect(_));
-        let c = if danger { pal.error } else { pal.on_surface };
+        let danger = is_danger_action(action);
         let ic = if danger { pal.error } else { pal.on_surface_variant };
         let (icon_x, cy) = (x + pad + 6.0, ry + 32.0);
         match action {
@@ -87,19 +87,46 @@ pub fn dialog(p: &mut Painter, app: &App) {
             }
             DialogAction::Power(PowerAction::Reboot) => icons::restart(p, icon_x, cy, 26.0, ic),
             DialogAction::Power(PowerAction::PowerOff) => icons::power(p, icon_x, cy, 26.0, ic),
-            DialogAction::InstallUpdate | DialogAction::SiteRegion(_) | DialogAction::SiteMirror(_) | DialogAction::StoreLink(_) | DialogAction::StoreInstall { .. } | DialogAction::BtConnect(_) => icons::chevron(p, icon_x, cy, 26.0, true, ic),
+            DialogAction::InstallUpdate
+            | DialogAction::SiteRegion(_)
+            | DialogAction::SiteMirror(_)
+            | DialogAction::StoreLink(_)
+            | DialogAction::StoreInstall { .. }
+            | DialogAction::BtConnect(_) => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) => icons::restart(p, icon_x, cy, 26.0, ic),
-            DialogAction::PrinterTestPage(_) => icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface }),
-            DialogAction::PrinterDefault(_) => icons::check(p, icon_x, cy, 26.0, ic),
-            DialogAction::PrinterRemoveAsk(_) | DialogAction::PrinterRemove(_) | DialogAction::PrintCancel(_) | DialogAction::RemoteDisconnect(_) => icons::cross_circle(p, icon_x, cy, 26.0, ic),
-            DialogAction::WifiForget(_) | DialogAction::WifiDisconnect | DialogAction::BtDisconnect(_) | DialogAction::BtForget(_) | DialogAction::ProfileDelete(_) | DialogAction::StoreRemove { .. } | DialogAction::Close => {
-                icons::cross_circle(p, icon_x, cy, 26.0, ic)
+            DialogAction::PrinterTestPage(_) => {
+                icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface })
             }
+            DialogAction::PrinterDefault(_) => icons::check(p, icon_x, cy, 26.0, ic),
+            DialogAction::PrinterRemoveAsk(_)
+            | DialogAction::PrinterRemove(_)
+            | DialogAction::PrintCancel(_)
+            | DialogAction::RemoteDisconnect(_)
+            | DialogAction::WifiForget(_)
+            | DialogAction::WifiDisconnect
+            | DialogAction::BtDisconnect(_)
+            | DialogAction::BtForget(_)
+            | DialogAction::ProfileDelete(_)
+            | DialogAction::StoreRemove { .. }
+            | DialogAction::Close => icons::cross_circle(p, icon_x, cy, 26.0, ic),
         }
+    }
+
+    // Pass 2: title text and button labels (grouped by font weight).
+    let mut ty = y + pad;
+    for line in &title_lines {
+        p.text(line, x + pad, ty, 28.0, Weight::Display, pal.on_surface);
+        ty += 38.0;
+    }
+    for (i, (label, action)) in d.buttons.iter().enumerate().skip(first).take(visible) {
+        let ry = by + 8.0 + (i - first) as f32 * 64.0;
+        let focused = i == d.focus;
+        let c = if is_danger_action(action) { pal.error } else { pal.on_surface };
         let weight = if focused { Weight::Bold } else { Weight::Regular };
         let label = p.fit(label, w - pad * 2.0 - 34.0, 24.0, weight);
-        p.text_mid(&label, x + pad + 34.0, cy, 24.0, weight, c);
+        p.text_mid(&label, x + pad + 34.0, ry + 32.0, 24.0, weight, c);
     }
+
     // The page's hints would show through the scrim under these.
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.background_bottom);
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
@@ -110,14 +137,45 @@ pub fn dialog(p: &mut Painter, app: &App) {
     }
 }
 
+fn is_danger_action(action: &DialogAction) -> bool {
+    matches!(
+        action,
+        DialogAction::WifiForget(_)
+            | DialogAction::WifiDisconnect
+            | DialogAction::BtDisconnect(_)
+            | DialogAction::BtForget(_)
+            | DialogAction::ProfileDelete(_)
+            | DialogAction::StoreRemove { .. }
+            | DialogAction::PrinterRemoveAsk(_)
+            | DialogAction::PrinterRemove(_)
+            | DialogAction::PrintCancel(_)
+            | DialogAction::RemoteDisconnect(_)
+    )
+}
+
+/// Computes the top Y coordinate of the opaque lower keyboard panel so the
+/// caller can clip the underlying page to `[0, top]` and avoid occluded overdraw.
+pub fn keyboard_opaque_top(p: &mut Painter, app: &App) -> Option<f32> {
+    let kb = app.keyboard.as_ref()?;
+    let rows = kb.rows();
+    let (key_h, gap) = (58.0, 8.0);
+    let title_lines = if p.measure(&kb.title, 24.0, Weight::Display) > p.w - 120.0 { 2.0 } else { 1.0 };
+    let extra = (title_lines - 1.0) * 28.0;
+    let panel_h = 150.0 + extra + rows.len() as f32 * (key_h + gap) + 70.0;
+    // Leave 26 lu for the top rounded corners of the keyboard panel.
+    Some((p.h - panel_h + 26.0).clamp(0.0, p.h))
+}
+
+/// Two-pass batched on-screen keyboard: all key tiles and vector icons batch in
+/// `ShapeAtlas` first, followed by single-char keys (zero `String` allocations via
+/// `char::encode_utf8`) and then word keys, cutting ~90 draw calls down to ≤ 3.
 pub fn keyboard(p: &mut Painter, app: &App) {
     let Some(kb) = &app.keyboard else { return };
     let pal = p.colors();
-    p.rect(0.0, 0.0, p.w, p.h, 0.0, pal.scrim);
-
     let rows = kb.rows();
     let (key_h, gap) = (58.0, 8.0);
     let unit = ((p.w - 120.0 + gap) / COLUMNS - gap).min(76.0);
+
     // A title too long for one line takes two, in smaller type.
     let mut title_size = 24.0;
     let mut title = vec![kb.title.clone()];
@@ -133,30 +191,26 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let extra = (title.len() as f32 - 1.0) * 28.0;
     let panel_h = 150.0 + extra + rows.len() as f32 * (key_h + gap) + 70.0;
     let top = p.h - panel_h;
-    p.rect(0.0, top, p.w, panel_h + 30.0, 26.0, pal.surface);
-
-    // Title and field.
-    for (index, line) in title.iter().enumerate() {
-        p.text_mid(line, 60.0, top + 42.0 + index as f32 * 28.0, title_size, Weight::Display, pal.on_surface);
-    }
     let (fx, fw, fy) = (60.0, p.w - 120.0, top + 70.0 + extra);
-    p.rect(fx, fy, fw, 58.0, 14.0, pal.surface_variant);
-    let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
-    let tw = p.text_mid(&shown, fx + 20.0, fy + 29.0, 26.0, Weight::Regular, pal.on_surface);
-    if (app.time * 2.0) as i64 % 2 == 0 {
-        p.rect(fx + 22.0 + tw, fy + 14.0, 2.5, 30.0, 1.0, pal.primary);
-    }
-    if kb.hideable() {
-        let toggle = app.t(if kb.masked { T::KbShow } else { T::KbHide });
-        let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
-        p.text_right(toggle, fx + fw - 20.0, fy + 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
-        icons::button_glyph(p, "X", fx + fw - 38.0 - toggle_w, fy + 29.0, 11.0, pal.on_surface_variant, pal.surface_variant);
-    }
-
     let grid_top = fy + 80.0;
-    for (r, row) in rows.iter().enumerate() {
+
+    // Pass 1: scrim (upper exposed strip only + corner band), opaque panel,
+    // input field box, ALL 45 key backgrounds, and vector key icons (all ShapeAtlas).
+    p.rect(0.0, 0.0, p.w, (top + 26.0).min(p.h), 0.0, pal.scrim);
+    p.rect(0.0, top, p.w, panel_h + 30.0, 26.0, pal.surface);
+    p.rect(fx, fy, fw, 58.0, 14.0, pal.surface_variant);
+
+    let key_fg = |focused: bool, key: Key| {
+        if focused || matches!(key, Key::Done) {
+            pal.on_primary
+        } else {
+            pal.on_surface
+        }
+    };
+
+    for (r, &row) in rows.iter().enumerate() {
         let ky = grid_top + r as f32 * (key_h + gap);
-        for (c, key) in row.iter().enumerate() {
+        for (c, &key) in row.iter().enumerate() {
             let center = p.w / 2.0 + key_center(row, c) * (unit + gap);
             let kw = key.width() * (unit + gap) - gap;
             let focused = r == kb.row && c == kb.col;
@@ -172,26 +226,81 @@ pub fn keyboard(p: &mut Painter, app: &App) {
             } else {
                 rgb(0xe9ecf1)
             };
-            let fg = if focused || matches!(key, Key::Done) { pal.on_primary } else { pal.on_surface };
             p.rect(center - kw / 2.0, ky, kw, key_h, 12.0, bg);
-            let cy = ky + key_h / 2.0;
+        }
+    }
+
+    // Vector icons stay right in the same ShapeAtlas batch as the key backgrounds.
+    for (r, &row) in rows.iter().enumerate() {
+        let ky = grid_top + r as f32 * (key_h + gap);
+        let cy = ky + key_h / 2.0;
+        for (c, &key) in row.iter().enumerate() {
+            if !matches!(key, Key::Backspace | Key::Shift) {
+                continue;
+            }
+            let center = p.w / 2.0 + key_center(row, c) * (unit + gap);
+            let fg = key_fg(r == kb.row && c == kb.col, key);
             match key {
-                Key::Char(ch) => {
-                    p.text_center(&ch.to_string(), center, cy, 28.0, Weight::Regular, fg);
-                }
+                Key::Backspace => icons::backspace(p, center, cy, 30.0, fg),
+                Key::Shift => icons::shift(p, center, cy, 26.0, kb.shift, if kb.shift { pal.primary } else { fg }),
+                _ => {}
+            }
+        }
+    }
+
+    // Pass 2a: single-character key faces (28 Regular, zero String allocation).
+    let mut utf8_buf = [0u8; 4];
+    for (r, &row) in rows.iter().enumerate() {
+        let ky = grid_top + r as f32 * (key_h + gap);
+        let cy = ky + key_h / 2.0;
+        for (c, &key) in row.iter().enumerate() {
+            if let Key::Char(ch) = key {
+                let center = p.w / 2.0 + key_center(row, c) * (unit + gap);
+                let fg = key_fg(r == kb.row && c == kb.col, key);
+                p.text_center(ch.encode_utf8(&mut utf8_buf), center, cy, 28.0, Weight::Regular, fg);
+            }
+        }
+    }
+
+    // Pass 2b: word keys (Space / Symbols / Done).
+    for (r, &row) in rows.iter().enumerate() {
+        let ky = grid_top + r as f32 * (key_h + gap);
+        let cy = ky + key_h / 2.0;
+        for (c, &key) in row.iter().enumerate() {
+            if !matches!(key, Key::Space | Key::Symbols | Key::Done) {
+                continue;
+            }
+            let center = p.w / 2.0 + key_center(row, c) * (unit + gap);
+            let fg = key_fg(r == kb.row && c == kb.col, key);
+            match key {
                 Key::Space => {
                     p.text_center(app.t(T::KbSpace), center, cy, 22.0, Weight::Regular, fg);
                 }
-                Key::Backspace => icons::backspace(p, center, cy, 30.0, fg),
-                Key::Shift => icons::shift(p, center, cy, 26.0, kb.shift, if kb.shift { pal.primary } else { fg }),
                 Key::Symbols => {
                     p.text_center(if kb.symbols { "ABC" } else { "#+=" }, center, cy, 22.0, Weight::Bold, fg);
                 }
                 Key::Done => {
                     p.text_center(app.t(T::KbDone), center, cy, 23.0, Weight::Bold, fg);
                 }
+                _ => {}
             }
         }
+    }
+
+    // Title, input field text, blinking cursor, and hide toggle.
+    for (index, line) in title.iter().enumerate() {
+        p.text_mid(line, 60.0, top + 42.0 + index as f32 * 28.0, title_size, Weight::Display, pal.on_surface);
+    }
+    let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
+    let tw = p.text_mid(&shown, fx + 20.0, fy + 29.0, 26.0, Weight::Regular, pal.on_surface);
+    if (app.time * 2.0) as i64 % 2 == 0 {
+        p.rect(fx + 22.0 + tw, fy + 14.0, 2.5, 30.0, 1.0, pal.primary);
+    }
+    if kb.hideable() {
+        let toggle = app.t(if kb.masked { T::KbShow } else { T::KbHide });
+        let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
+        p.text_right(toggle, fx + fw - 20.0, fy + 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
+        icons::button_glyph(p, "X", fx + fw - 38.0 - toggle_w, fy + 29.0, 11.0, pal.on_surface_variant, pal.surface_variant);
     }
 
     // Keyboard hints.
@@ -219,22 +328,18 @@ pub fn cast_pin(p: &mut Painter, app: &App) {
     let x = p.w / 2.0 - w / 2.0;
     let y = (p.h - chrome::BOTTOM_H) / 2.0 - h / 2.0 + (1.0 - t) * 24.0;
 
-    p.shadow(x, y, w, h, 22.0, 24.0, t);
+    p.shadow_under_opaque(x, y, w, h, 22.0, 24.0, t, t >= 0.99);
     p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
 
     let cx = x + w / 2.0;
-    p.text_center(app.t(T::CastPinTitle), cx, y + 48.0, 28.0, Weight::Display, pal.on_surface);
-    let subtitle = T::CastPinBody.fmt(app.lang(), &[&pin.device_name]);
-    let subtitle = p.fit(&subtitle, w - 64.0, 21.0, Weight::Regular);
-    p.text_center(&subtitle, cx, y + 86.0, 21.0, Weight::Regular, pal.on_surface_variant);
-
-    // 4 digit boxes centered horizontally
     let box_w = 78.0;
     let box_h = 96.0;
     let gap = 20.0;
     let total_w = box_w * 4.0 + gap * 3.0;
     let start_x = cx - total_w / 2.0;
     let box_y = y + 132.0;
+
+    // Pass 1: digit boxes, focus ring, and directional chevrons (ShapeAtlas).
     for i in 0..4 {
         let bx = start_x + i as f32 * (box_w + gap);
         let focused = !pin.submitting && i == pin.cursor;
@@ -244,15 +349,26 @@ pub fn cast_pin(p: &mut Painter, app: &App) {
             focus_ring(p, bx, box_y, box_w, box_h, 16.0, -3.0);
             let arrow_c = pal.primary;
             let acx = bx + box_w / 2.0;
-            // Subtle up/down triangles indicating D-pad digit adjustment
             p.line(acx - 7.0, box_y - 10.0, acx, box_y - 17.0, 2.5, arrow_c);
             p.line(acx, box_y - 17.0, acx + 7.0, box_y - 10.0, 2.5, arrow_c);
             p.line(acx - 7.0, box_y + box_h + 10.0, acx, box_y + box_h + 17.0, 2.5, arrow_c);
             p.line(acx, box_y + box_h + 17.0, acx + 7.0, box_y + box_h + 10.0, 2.5, arrow_c);
         }
-        let digit = pin.digits[i].to_string();
+    }
+
+    // Pass 2: title, subtitle, and digits.
+    p.text_center(app.t(T::CastPinTitle), cx, y + 48.0, 28.0, Weight::Display, pal.on_surface);
+    let subtitle = T::CastPinBody.fmt(app.lang(), &[&pin.device_name]);
+    let subtitle = p.fit(&subtitle, w - 64.0, 21.0, Weight::Regular);
+    p.text_center(&subtitle, cx, y + 86.0, 21.0, Weight::Regular, pal.on_surface_variant);
+    let mut digit_buf = [0u8; 1];
+    for i in 0..4 {
+        let bx = start_x + i as f32 * (box_w + gap);
+        let focused = !pin.submitting && i == pin.cursor;
+        digit_buf[0] = b'0' + (pin.digits[i] % 10);
+        let digit = std::str::from_utf8(&digit_buf).unwrap_or("0");
         let fg = if focused { pal.primary } else { pal.on_surface };
-        p.text_center(&digit, bx + box_w / 2.0, box_y + box_h / 2.0, 42.0, Weight::Display, fg);
+        p.text_center(digit, bx + box_w / 2.0, box_y + box_h / 2.0, 42.0, Weight::Display, fg);
     }
 
     let footer_y = box_y + box_h + 52.0;

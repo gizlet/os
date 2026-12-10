@@ -1,20 +1,18 @@
-//! Home, the Games, Apps and Services grids, and kids mode's Home.
+//! Home, the Games, Apps and Services 3D carousels, and kids mode's Home.
 
 use super::chrome::{self, MARGIN};
 use super::tile::Tile;
-use super::{approach, ease_out, initial_font_size, Shape, Ui};
+use super::{approach, Ui};
 use crate::app::{App, HomeButton, HomeRow, KidsButton, Page, CAROUSEL_JUMP};
-use crate::apps::{App as Package, Kind};
 use crate::i18n::T;
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
-use rayui::theme::{alpha, mix};
+use rayui::theme::{alpha, mix, rgb};
 
 const GAP: f32 = 22.0;
-/// Where Home's shelf starts, how large its tiles are, and the middle of the
-/// kids mode's buttons under it: as large as fit above the hints, up to 256 units.
+
 #[derive(Clone, Copy)]
 struct Metrics {
     tiles_y: f32,
@@ -27,6 +25,7 @@ fn metrics(p: &Painter) -> Metrics {
     let buttons_cy = (tiles_y + 256.0 + 94.0).min(p.h - chrome::BOTTOM_H - 108.0);
     Metrics { tiles_y, tile: buttons_cy - 94.0 - tiles_y, buttons_cy }
 }
+
 const BUTTON_D: f32 = 76.0;
 const BUTTON_GAP: f32 = 30.0;
 
@@ -37,11 +36,13 @@ pub(super) fn focus_card(p: &Painter, x: f32, y: f32, width: f32, height: f32, r
     p.outline(x, y, width, height, radius, 3.0, p.focus_color());
 }
 
-/// The focus ring around a rounded rectangle, with a short pop when focus arrives.
+/// The focus ring around a rounded rectangle, with a short pop and one-shot
+/// arrival gleam when focus lands.
 pub fn focus_ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, radius: f32, pop: f32) {
     let gap = 5.0 + pop * 4.0;
     let thick = 5.0;
-    let c = p.focus_color();
+    let sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
+    let c = mix(p.focus_color(), rgb(0xffffff), sheen * 0.35);
     if gap > 0.0 {
         // Cover the shadow inside the gap so the ring reads as separate.
         let bg = mix(p.theme.colors.background_top, p.theme.colors.background_bottom, 0.5);
@@ -82,17 +83,23 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
     }
 }
 
-/// Home's hints: Y opens a focused favorite's details, A opens it.
-fn tile_hints(p: &mut Painter, app: &App, on_tiles: bool) {
-    if on_tiles {
-        chrome::hints(p, app, &[("Y", app.t(T::StoreDetails)), ("A", app.t(T::Open))]);
+/// Home's hints: L/R fast-jump when >4 favorites, Y details, A open.
+fn tile_hints(p: &mut Painter, app: &App, on_tiles: bool, count: usize) {
+    if on_tiles && count > 0 {
+        let mut hints = Vec::with_capacity(3);
+        if count > CAROUSEL_JUMP {
+            hints.push(("L/R", app.t(T::ChangePage)));
+        }
+        hints.push(("Y", app.t(T::StoreDetails)));
+        hints.push(("A", app.t(T::Open)));
+        chrome::hints(p, app, &hints);
     } else {
         chrome::hints(p, app, &[("A", app.t(T::Ok))]);
     }
 }
 
-/// Home: favorites four at a time, the focused one larger with its name under
-/// the row, and the system buttons in a row along the bottom.
+/// Home: compact `184²` SquareIcon 3D carousel for favorites with Dock focus yield,
+/// unified 32 lu title, and 6 spring-lifted Dock buttons along the bottom.
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     chrome::brand(p, app);
@@ -102,70 +109,71 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let width = p.w - MARGIN * 2.0;
     let bottom = p.h - chrome::BOTTOM_H;
     let mut heading_end = MARGIN;
+
+    let yield_target = if on_tiles && !favorites.is_empty() { 0.0 } else { 1.0 };
+    ui.dock_yield = approach(ui.dock_yield, yield_target, 16.0, dt);
+
+    let launch_zoom = app.launch_progress();
     if favorites.is_empty() {
         empty_card(p, app, T::NoFavorites, T::NoFavoritesBody, icons::gamepad);
     } else {
         let selected = app.home_tile.min(favorites.len() - 1);
-        let first = selected / 4 * 4;
-        let end = (first + 4).min(favorites.len());
-        let heading = if favorites.len() > 4 {
-            format!("{}  ·  {}–{} / {}", app.t(T::Favorites), first + 1, end, favorites.len())
-        } else {
-            format!("{}  ·  {}", app.t(T::Favorites), favorites.len())
-        };
+        let heading = format!("{}  ·  {} / {}", app.t(T::Favorites), selected + 1, favorites.len());
         p.text_mid(&heading, MARGIN, 102.0, 21.0, Weight::Bold, pal.on_surface_variant);
         heading_end = MARGIN + p.measure(&heading, 21.0, Weight::Bold);
-        let mut left = MARGIN + 8.0;
-        let baseline = bottom - 186.0;
+
         let pop = ui.tile_pop.update((2, selected), dt);
-        for (offset, package) in favorites[first..end].iter().enumerate() {
-            let focused = on_tiles && first + offset == selected;
-            let size = if focused { 162.0 } else { 120.0 };
-            let shape = Tile { x: left, y: baseline - size, size };
-            package_tile(ui, p, app, package, &shape);
-            if focused {
-                shape.focus(p, pop * 0.5);
-            }
-            left += size + 22.0;
-        }
+        ui.carousel.draw_with_fx(p, app, pop, ui.dock_yield, launch_zoom);
+
         if on_tiles {
             let package = favorites[selected];
             let name = p.fit(package.manifest.name_for(app.lang_code()), width, 32.0, Weight::Display);
-            p.text_mid(&name, MARGIN, baseline + 39.0, 32.0, Weight::Display, pal.on_surface);
+            p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
         }
     }
     if !on_tiles {
         let button = HomeButton::ALL[app.home_button.min(HomeButton::ALL.len() - 1)];
         let name = p.fit(app.t(button.title()), width, 32.0, Weight::Display);
-        p.text_mid(&name, MARGIN, bottom - 147.0, 32.0, Weight::Display, pal.on_surface);
+        p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
     }
 
+    // 6-button Dock with 1.14x magnetic spring lift + 4v focus ring sheen.
     let dock_margin = 44.0;
     let gap = 10.0;
     let cell = (p.w - dock_margin * 2.0 - gap * (HomeButton::ALL.len() - 1) as f32) / HomeButton::ALL.len() as f32;
     let pop = ui.button_pop.update((1, app.home_button), dt);
-    let (side, fill, size) = (60.0, pal.surface, 30.0);
-    let dock_mask = ui.tiles.get(side as usize);
+    let base_side = 60.0f32;
+    let fill = pal.surface;
+    let base_icon = 30.0f32;
+    let dock_mask = ui.tiles.get(base_side as usize);
     for (index, button) in HomeButton::ALL.iter().enumerate() {
-        let center = dock_margin + index as f32 * (cell + gap) + cell / 2.0;
+        let center = dock_margin + index as f32 * (cell + gap) + cell * 0.5;
         let focused = !on_tiles && app.home_button == index;
-        let cy = bottom - 54.0;
-        // In the app icons' shape, with their focus ring around the focused one.
-        let shape = Tile { x: center - side / 2.0, y: cy - side / 2.0, size: side };
+        let lift_target = if focused { 1.0 } else { 0.0 };
+        let lift = approach(ui.dock_lifts[index], lift_target, 18.0, dt);
+        ui.dock_lifts[index] = lift;
+
+        let scale = 1.0 + 0.14 * lift;
+        let side = base_side * scale;
+        let cy = bottom - 54.0 - 5.0 * lift;
+        let shape = Tile { x: center - side * 0.5, y: cy - side * 0.5, size: side };
         if let Some(mask) = dock_mask {
             mask.shade(p, &shape, fill);
             mask.border(p, &shape);
+            if focused {
+                mask.focus(p, &shape, pop);
+            }
         } else {
             shape.shade(p, fill);
             shape.border(p);
+            if focused {
+                shape.focus(p, pop);
+            }
         }
-        if focused {
-            shape.focus(p, pop);
-        }
-        dock_icon(p, *button, center, cy, size, fill);
+        dock_icon(p, *button, center, cy, base_icon * scale, fill);
     }
     inbox_banner(p, app, heading_end);
-    tile_hints(p, app, on_tiles && !favorites.is_empty());
+    tile_hints(p, app, on_tiles, favorites.len());
 }
 
 /// The changes a computer left on the card, beside the favorites' heading: how far they are
@@ -202,8 +210,8 @@ fn inbox_banner(p: &mut Painter, app: &App, heading_end: f32) {
     p.text_mid(&text, x + 10.0 + icon + 6.0, cy, size, Weight::Regular, pal.on_surface);
 }
 
-/// Kids mode: a greeting, the allowed apps, and big buttons for brightness,
-/// volume, power and the parent.
+/// Kids mode: a greeting, allowed apps in the unified `184²` 3D carousel, and
+/// big buttons for brightness, volume, power and the parent.
 pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     let status_left = chrome::status(p, app);
@@ -211,12 +219,23 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let hello = p.fit(&hello, status_left - MARGIN - 24.0, 34.0, Weight::Display);
     chrome::page_title(p, &hello);
     let on_tiles = app.home_row == HomeRow::Tiles;
+    let bottom = p.h - chrome::BOTTOM_H;
 
     let apps = app.kids_apps();
+    let yield_target = if on_tiles && !apps.is_empty() { 0.0 } else { 1.0 };
+    ui.dock_yield = approach(ui.dock_yield, yield_target, 16.0, dt);
+
+    let launch_zoom = app.launch_progress();
     if apps.is_empty() {
         empty_card(p, app, T::KidsEmptyTitle, T::KidsEmptyBody, icons::gamepad);
     } else {
-        shelf(ui, p, app, &apps, app.t(T::Apps), on_tiles, dt);
+        let selected = app.home_tile.min(apps.len() - 1);
+        let pop = ui.tile_pop.update((2, selected), dt);
+        ui.carousel.draw_with_fx(p, app, pop, ui.dock_yield, launch_zoom);
+        if on_tiles {
+            let name = p.fit(apps[selected].manifest.name_for(app.lang_code()), p.w - MARGIN * 2.0, 28.0, Weight::Display);
+            p.text_center(&name, p.w * 0.5, bottom - 178.0, 28.0, Weight::Display, pal.on_surface);
+        }
     }
 
     let n = KidsButton::ALL.len() as f32;
@@ -336,7 +355,7 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     p.text_center(&count_label, counter_x + counter_w / 2.0, 46.0, 18.0, Weight::Bold, pal.on_surface_variant);
 
     let pop = ui.tile_pop.update((if services { 21 } else { 20 }, focused), dt);
-    ui.carousel.draw(p, app, pop);
+    ui.carousel.draw_with_fx(p, app, pop, 0.0, app.launch_progress());
 
     let starred = app.grid_packages().nth(focused).is_some_and(|package| app.starred(package.id()));
     let mut hints = vec![("B", app.t(T::Back))];
@@ -357,84 +376,5 @@ pub(super) fn scroll_indicator(p: &Painter, top: f32, view: f32, scroll: f32, to
         let scale = view / total;
         p.rect(x, top, 4.0, view, 2.0, p.theme.colors.outline);
         p.rect(x, top + scroll * scale, 4.0, view * scale, 2.0, p.theme.colors.faint);
-    }
-}
-
-/// Favorites as square tiles in one row, scrolled to keep focus in view.
-fn shelf(ui: &mut Ui, p: &mut Painter, app: &App, packages: &[&Package], heading: &str, on_tiles: bool, dt: f32) {
-    let pal = p.colors();
-    let Metrics { tiles_y: y, tile: size, .. } = metrics(p);
-    let n = packages.len();
-    let step = size + GAP;
-    let row_w = n as f32 * step - GAP;
-    let view_w = p.w - MARGIN * 2.0;
-    // Centered when the row fits; otherwise the focused tile stays in view.
-    let target = if row_w <= view_w {
-        (p.w - row_w) / 2.0
-    } else {
-        let focus_x = app.home_tile as f32 * step;
-        MARGIN - (focus_x + size / 2.0 - view_w / 2.0).clamp(0.0, row_w - view_w)
-    };
-    ui.shelf_x = if ui.shelf_x == 0.0 { target } else { approach(ui.shelf_x, target, 14.0, dt) };
-    let pop = ui.tile_pop.update((2, app.home_tile), dt);
-    let lang = app.lang_code();
-
-    p.text_mid(heading, MARGIN, y - 32.0, 30.0, Weight::Display, if on_tiles { p.focus_color() } else { pal.on_surface_variant });
-    for (i, a) in packages.iter().enumerate() {
-        let x = ui.shelf_x + i as f32 * step;
-        if x + size < 0.0 || x > p.w {
-            continue;
-        }
-        let shape = Tile { x, y, size };
-        package_tile(ui, p, app, a, &shape);
-        let focused = on_tiles && app.home_tile == i;
-        if focused {
-            shape.focus(p, pop);
-            let name = p.fit(a.manifest.name_for(lang), (size + GAP * 2.0).max(320.0), 24.0, Weight::Display);
-            p.text_center(&name, x + size / 2.0, y + size + 30.0, 24.0, Weight::Display, pal.on_surface);
-        }
-    }
-}
-
-fn package_tile(ui: &mut Ui, p: &mut Painter, app: &App, package: &Package, shape: &Tile) {
-    let pal = p.colors();
-    let Tile { x, y, size } = *shape;
-    let base = package.manifest.rgb().map_or(pal.surface, |[r, g, b]| Color { r, g, b, a: 255 });
-    let mask = ui.tiles.get(size.round() as usize);
-    if let Some(mask) = mask {
-        mask.background(p, shape, base);
-    } else {
-        shape.background(p, base);
-    }
-    let art = package
-        .icon_ref()
-        .and_then(|(path, stamp)| ui.art.get_with_stamp(path, stamp, Shape::Icon, app.time));
-    let shown = art.map_or(0.0, |(_, fade)| ease_out(fade));
-    if shown < 1.0 {
-        if package.manifest.kind() == Kind::Service {
-            icons::chip(p, x + size / 2.0, y + size / 2.0, size * 0.48, alpha(pal.on_surface, 1.0 - shown), base);
-        } else {
-            let initial: String = package.manifest.name_for(app.lang_code()).chars().take(1).collect();
-            p.text_center(
-                &initial,
-                x + size / 2.0,
-                y + size / 2.0,
-                initial_font_size(size),
-                Weight::Display,
-                alpha(pal.on_surface, 1.0 - shown),
-            );
-        }
-    }
-    if let Some((texture, _)) = art {
-        p.texture(texture, x, y, size, size, alpha(Color { r: 255, g: 255, b: 255, a: 255 }, shown));
-    }
-    if let Some(mask) = mask {
-        mask.border(p, shape);
-    } else {
-        shape.border(p);
-    }
-    // Kids mode leaves out what only the gizlet's menu changes.
-    if app.page() != Page::Kids && app.follows_dev(package.id()) {
-        shape.label_badge(p, "DEV");
     }
 }

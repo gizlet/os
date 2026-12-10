@@ -177,6 +177,7 @@ fn seed(app: &app::App) -> Vec<String> {
 }
 
 fn run(release: Option<String>, boot_splash: Option<Splash>) {
+    let mut frame_log = frame_log::FrameLog::from_env();
     let mut app = app::App::new(release);
     let mut ui = ui::Ui::default();
     if KMS {
@@ -189,6 +190,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         }
     }
     app.prewarm();
+    if let Some(log) = frame_log.as_mut() {
+        log.mark_app_new();
+    }
     let (w, h) = window_size();
     let mut flags = F::FLAG_VSYNC_HINT as u32;
     if !KMS {
@@ -214,6 +218,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             println!("Gizlet launcher: the boot splash did not finish in time");
         }
     }
+    if let Some(log) = frame_log.as_mut() {
+        log.mark_splash_wait();
+    }
     let mut boot_fade_started = None;
     unsafe {
         // On the card raylib's display warnings go to the boot logs; on a
@@ -235,6 +242,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             }
         }
     }
+    if let Some(log) = frame_log.as_mut() {
+        log.mark_init_win();
+    }
 
     let mut fonts = Fonts::new(seed(&app).iter().map(String::as_str));
     if fonts.has_phosphor() {
@@ -247,6 +257,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         unsafe { ffi::rlSetRenderBatchActive(batch.as_mut()) };
     }
     let mut painter = Painter::new(fonts, Theme::with_colors(theme::colors(app.settings.theme, app.kids)));
+    if let Some(log) = frame_log.as_mut() {
+        log.mark_fonts();
+    }
     let mut controls = input::Controls::default();
     app.swap_ab_hints = controls.swap_ab_hints(app.settings.swap_ab);
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
@@ -265,11 +278,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         }
     });
     let mut script = script::Script::from_env();
-    let mut frame_log = frame_log::FrameLog::from_env();
+    app.set_scripted(script.running());
+    let mut last_lang = app.lang();
     let mut frame: u64 = 0;
     let mut last = unsafe { ffi::GetTime() };
     let mut active_at = 0.0;
-    let mut drawn: Option<(f64, u64)> = None;
+    let mut drawn: Option<(f64, u64, Option<i64>)> = None;
     let mut settling = false;
     let mut home_released = !KMS;
 
@@ -345,19 +359,27 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { ZOOM };
         painter.zoom = landscape_zoom(zoom);
         painter.resize();
+        if app.lang() != last_lang {
+            last_lang = app.lang();
+            painter.fonts.reset_seed(seed(&app).iter().map(String::as_str));
+            if painter.fonts.has_phosphor() {
+                painter.fonts.ensure(PHOSPHOR_SEED);
+            }
+        }
         // Every frame is drawn while the user acts and transitions run. Then
         // the focus pulse settles and the screen stands still: it is drawn
-        // again only for a device report, a resize or the clock, and the
-        // controls are polled in between without touching the GPU.
+        // again only for a device report, a resize, the 2 Hz keyboard caret,
+        // or the clock, and controls are polled in between without touching the GPU.
         let ui_busy = ui.has_pending() || painter.fonts.has_pending();
         if !input.pressed.is_empty() || !input.held.is_empty() || !input.text.is_empty() || app.animating() || script.running() || settling || boot_fade || ui_busy {
             active_at = app.time;
         }
         let quiet = (app.time - active_at - PULSE_FOR_SECONDS) as f32;
         painter.pulse = 1.0 - (quiet / PULSE_FADE_SECONDS).clamp(0.0, 1.0);
+        let caret_phase = app.keyboard.is_some().then(|| (app.time * 2.0) as i64);
         let still = painter.pulse == 0.0 && shot.is_none() && !ui_busy && !unsafe { ffi::IsWindowResized() };
-        if let Some((at, revision)) = drawn {
-            if still && revision == app.revision && app.time - at < STILL_REDRAW_SECONDS {
+        if let Some((at, revision, drawn_caret)) = drawn {
+            if still && revision == app.revision && caret_phase == drawn_caret && app.time - at < STILL_REDRAW_SECONDS {
                 unsafe { ffi::PollInputEvents() };
                 std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / ACTIVE_FPS as f64));
                 continue;
@@ -366,11 +388,14 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         // Easing advances by the time since the last drawn frame, which may be
         // a second on a still screen.
         let first_draw = drawn.is_none();
-        let draw_dt = drawn.map_or(dt, |(at, _)| ((app.time - at) as f32).min(0.1));
-        drawn = Some((app.time, app.revision));
+        let draw_dt = drawn.map_or(dt, |(at, _, _)| ((app.time - at) as f32).min(0.1));
+        drawn = Some((app.time, app.revision, caret_phase));
 
+        if let Some(t) = timer.as_mut() {
+            t.set_page(app.page().name());
+        }
         painter.time = app.time;
-        ui.prepare_frame(&mut painter, &mut app, draw_dt);
+        ui.prepare_frame(&mut painter, &mut app, draw_dt, timer.as_mut());
         unsafe {
             ffi::BeginDrawing();
             ffi::ClearBackground(painter.theme.colors.background_bottom);
@@ -391,7 +416,18 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             t.mark_draw();
         }
         unsafe { ffi::EndDrawing() };
+        if let Some(t) = timer.as_mut() {
+            t.mark_swap();
+        }
         painter.end_targets();
+        if let Some(t) = timer.as_mut() {
+            t.mark_end_targets();
+        }
+        if first_draw {
+            if let Some(log) = frame_log.as_mut() {
+                log.mark_first_frame();
+            }
+        }
         if let (Some(log), Some(t)) = (frame_log.as_mut(), timer) {
             log.push(t.finish(current_frame, (raw_dt * 1_000_000.0).round() as u64));
         }
@@ -432,6 +468,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             eprintln!("Gizlet launcher: could not save the return page: {error}");
         }
     }
+    player.shutdown_fast();
     drop(ui);
     drop(painter);
     drop(speech);
