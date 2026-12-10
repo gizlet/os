@@ -234,15 +234,18 @@ impl Profiles {
             for sub in ["launcher", "apps", "services", "home"] {
                 fs::create_dir_all(staging.join(sub))?;
             }
-            fs::write(staging.join("profile.ini"), profile.render())?;
-            crate::apps::sync();
-            fs::rename(&staging, dir.join(&id))
+            let ini_path = staging.join("profile.ini");
+            let mut file = File::create(&ini_path)?;
+            io::Write::write_all(&mut file, profile.render().as_bytes())?;
+            file.sync_all()?;
+            crate::sync_dir(&staging)?;
+            fs::rename(&staging, dir.join(&id))?;
+            crate::sync_dir(&dir)
         })();
         if let Err(e) = made {
             let _ = fs::remove_dir_all(&staging);
             return Err(format!("cannot create the profile in {}: {e}", dir.display()));
         }
-        crate::apps::sync();
         Ok(profile)
     }
 
@@ -283,16 +286,15 @@ impl Profiles {
         let dir = self.dir().join(&profile.id);
         let trash = self.dir().join(format!(".delete-{}", profile.id));
         fs::rename(&dir, &trash).map_err(|e| format!("{}: {e}", dir.display()))?;
-        crate::apps::sync();
+        let _ = crate::sync_dir(&self.dir());
         fs::remove_dir_all(&trash).map_err(|e| format!("{} is no longer listed, but {} cannot be deleted: {e}", profile.label(), trash.display()))?;
-        crate::apps::sync();
+        let _ = crate::sync_dir(&self.dir());
         Ok(profile)
     }
 
     fn write_next(&self, id: &str) -> Result<(), String> {
         let path = self.boot_file();
         write_atomic(&path, &format!("{id}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
-        crate::apps::sync();
         Ok(())
     }
 
@@ -360,12 +362,7 @@ pub fn restart() -> Result<(), String> {
 }
 
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("new");
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)
+    crate::write_atomic(path, text.as_bytes())
 }
 
 /// [`ID_LEN`] random lowercase hexadecimal digits.

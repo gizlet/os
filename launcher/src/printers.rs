@@ -90,18 +90,11 @@ impl PrintersUi {
             }
             return;
         }
-        let spool = Spool::new(&self.prefix);
-        // The queue is on the card: read it at once, then the printers' state.
-        let printers = spool.printers();
-        self.jobs = recent(spool.jobs(true));
-        let known: Vec<Shown> = printers
-            .iter()
-            .map(|p| Shown { printer: p.clone(), status: self.printers.iter().find(|s| s.printer.name == p.name).and_then(|s| s.status.clone()) })
-            .collect();
-        self.printers = known;
         let (send, receive) = mpsc::channel();
         let prefix = self.prefix.clone();
         std::thread::spawn(move || {
+            let spool = Spool::new(&prefix);
+            let printers = spool.printers();
             let shown = std::thread::scope(|scope| {
                 let asks: Vec<_> = printers
                     .iter()
@@ -109,9 +102,14 @@ impl PrintersUi {
                     .collect();
                 printers.iter().zip(asks).map(|(p, ask)| Shown { printer: p.clone(), status: ask.join().ok() }).collect()
             });
-            let _ = send.send(Refreshed { printers: shown, jobs: recent(Spool::new(&prefix).jobs(true)) });
+            let _ = send.send(Refreshed { printers: shown, jobs: recent(spool.jobs(true)) });
         });
         self.refresh = Some(receive);
+    }
+
+    #[cfg(test)]
+    pub fn refreshing(&self) -> bool {
+        self.refresh.is_some()
     }
 
     /// Looks for printers on the network.

@@ -990,9 +990,9 @@ impl Storefront {
                             self.art.insert(url, Art::Ready(path));
                         }
                         Err(_) => {
-                            self.art.insert(url, Art::Failed);
-                            // A failed Featured cover unlocks its fallback icon download immediately.
-                            self.want_shown();
+                            self.art.insert(url.clone(), Art::Failed);
+                            // A failed Featured cover unlocks its fallback icon without re-queuing the failed URL.
+                            self.want_featured_fallback_icons(&url);
                         }
                     }
                 }
@@ -1257,6 +1257,33 @@ impl Storefront {
             }
         }
         wanted
+    }
+
+    /// Queues fallback icons for any visible Featured card whose cover URL just failed,
+    /// without re-queuing the failed cover URL itself.
+    fn want_featured_fallback_icons(&mut self, failed_cover_url: &str) {
+        let Some(row) = self.rows.get(self.tab) else { return };
+        if row.kind != RowKind::Featured || row.cards.is_empty() {
+            return;
+        }
+        let focus = self.col().min(row.cards.len() - 1);
+        let mut fallback_icons = Vec::new();
+        for idx in [focus.checked_sub(1), Some(focus), (focus + 1 < row.cards.len()).then_some(focus + 1)]
+            .into_iter()
+            .flatten()
+        {
+            let card = &row.cards[idx];
+            if card.device_cover_url.as_deref() == Some(failed_cover_url) {
+                if let Some(icon_url) = card.device_icon_url.as_ref() {
+                    if !self.art.contains_key(icon_url) {
+                        fallback_icons.push(icon_url.clone());
+                    }
+                }
+            }
+        }
+        for url in fallback_icons {
+            self.want(&url);
+        }
     }
 
     /// Asks for the art of the currently visible view (active tab + neighbors,
@@ -2180,12 +2207,21 @@ mod tests {
         assert!(!s.art_queue.iter().any(|u| u.contains("h2-cover.png")), "non-adjacent featured card stays unqueued");
         assert!(!s.art_queue.iter().any(|u| u.contains("a0.png")), "off-screen tab stays unqueued");
 
-        // When a Featured cover fails to download via poll(), its fallback icon is queued immediately.
+        // When a Featured cover fails to download via poll(), its fallback icon is queued immediately
+        // while the failed cover stays dormant (not immediately re-queued).
         s.art_running = 1;
         s.send
             .send(Done::Art("https://gizlet.io/assets/h1-cover.png".into(), Err(Error::Offline)))
             .unwrap();
         let _ = s.poll();
+        assert!(
+            matches!(s.art.get("https://gizlet.io/assets/h1-cover.png"), Some(Art::Failed)),
+            "failed cover URL must remain Art::Failed instead of looping"
+        );
+        assert!(
+            !s.art_queue.iter().any(|u| u.contains("h1-cover.png")),
+            "failed cover URL must not be re-queued immediately"
+        );
         assert!(
             matches!(s.art.get("https://gizlet.io/assets/h1.png"), Some(Art::Loading))
                 || s.art_queue.iter().any(|u| u.contains("h1.png")),

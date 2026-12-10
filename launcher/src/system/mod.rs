@@ -174,9 +174,18 @@ pub enum PowerAction {
     PowerOff,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollTier {
+    /// Home / Games / Apps / Store: lightweight 4 s polling; heavy USB/SSH/Clock/Storage every 20 s.
+    Idle,
+    /// Settings open: full refresh on enter and every 4 s while active.
+    Settings,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     Refresh,
+    SetTier(PollTier),
     WifiPower(bool),
     WifiScan,
     WifiConnect { ssid: String, passphrase: Option<String> },
@@ -200,6 +209,10 @@ pub enum Request {
 #[derive(Clone, Debug)]
 pub enum Event {
     Snapshot(Box<Snapshot>),
+    /// Fast-lane brightness update without waiting on or triggering a slow radio snapshot.
+    Brightness { value: Result<f32, Missing>, sets: u64 },
+    /// Fast-lane volume update without waiting on or triggering a slow radio snapshot.
+    VolumeLevel { value: Result<f32, Missing>, sets: u64 },
     /// The output volume was just set, so a sound played now is heard at the new level.
     Volume,
     WifiNetworks(Result<Vec<WifiNetwork>, String>),
@@ -333,9 +346,36 @@ impl Devices {
     }
 }
 
-/// The handle to the device worker.
+use std::sync::{Arc, Mutex};
+
+enum FastCmd {
+    SetBrightness(f32),
+    SetVolume(f32),
+    /// Records an out-of-process volume change (e.g. hardware volume keys) in
+    /// `SharedLevels` without re-writing the mixer, keeping `volume_sets` in
+    /// lockstep with `App::volume_sent`.
+    ExternalVolume(f32),
+    Power(PowerAction),
+    SyncVolume,
+    /// Re-reads hardware backlight and volume into `SharedLevels` so external
+    /// changes (volume keys, SSH `amixer`, sysfs) never stay stale.
+    RefreshLevels,
+}
+
+enum Dispatch {
+    Dual {
+        fast: Sender<FastCmd>,
+        slow: Sender<Request>,
+    },
+    #[cfg(test)]
+    Test(Sender<Request>),
+}
+
+/// The handle to the dual-lane device workers:
+/// - **Fast Control Lane** (`system-fast`): backlight, volume, and power (< 1 ms, never blocked by radio scans).
+/// - **Slow Radio/Monitor Lane** (`system-slow`): Wi-Fi, Bluetooth, SSH, Clock, USB, Storage, Battery.
 pub struct System {
-    tx: Sender<Request>,
+    dispatch: Dispatch,
     rx: Receiver<Event>,
 }
 
@@ -344,22 +384,57 @@ impl System {
     pub fn for_test() -> (Self, Receiver<Request>) {
         let (tx, requests) = mpsc::channel();
         let (_, rx) = mpsc::channel();
-        (Self { tx, rx }, requests)
+        (Self { dispatch: Dispatch::Test(tx), rx }, requests)
     }
 
-    /// Detects devices and starts the worker. `storage_root` is the folder whose disk is reported.
+    /// Detects devices and starts both fast and slow workers. `storage_root` is the folder whose disk is reported.
     pub fn start(storage_root: PathBuf) -> System {
-        let (req_tx, req_rx) = mpsc::channel::<Request>();
+        let (fast_tx, fast_rx) = mpsc::channel::<FastCmd>();
+        let (slow_tx, slow_rx) = mpsc::channel::<Request>();
         let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let fast_tx_for_slow = fast_tx.clone();
         std::thread::Builder::new()
-            .name("system".into())
-            .spawn(move || worker(Devices::detect(), storage_root, req_rx, ev_tx))
-            .expect("spawn the system worker");
-        System { tx: req_tx, rx: ev_rx }
+            .name("system-init".into())
+            .spawn(move || start_workers(Devices::detect(), storage_root, fast_rx, slow_rx, fast_tx_for_slow, ev_tx))
+            .expect("spawn the system workers");
+        System { dispatch: Dispatch::Dual { fast: fast_tx, slow: slow_tx }, rx: ev_rx }
     }
 
     pub fn send(&self, request: Request) {
-        let _ = self.tx.send(request);
+        match &self.dispatch {
+            #[cfg(test)]
+            Dispatch::Test(tx) => {
+                let _ = tx.send(request);
+            }
+            Dispatch::Dual { fast, slow } => match request {
+                Request::SetBrightness(v) => {
+                    let _ = fast.send(FastCmd::SetBrightness(v));
+                }
+                Request::SetVolume(v) => {
+                    let _ = fast.send(FastCmd::SetVolume(v));
+                }
+                Request::Power(action) => {
+                    let _ = fast.send(FastCmd::Power(action));
+                }
+                other => {
+                    let _ = slow.send(other);
+                }
+            },
+        }
+    }
+
+    /// Synchronizes an out-of-process volume change (such as `gizlet-volume-keys`)
+    /// into the fast worker's cached `SharedLevels` so subsequent snapshots never
+    /// revert the slider to a stale level.
+    #[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+    pub fn sync_external_volume(&self, level: f32) {
+        match &self.dispatch {
+            Dispatch::Dual { fast, .. } => {
+                let _ = fast.send(FastCmd::ExternalVolume(level));
+            }
+            #[cfg(test)]
+            Dispatch::Test(_) => {}
+        }
     }
 
     pub fn poll(&self) -> Vec<Event> {
@@ -373,6 +448,55 @@ pub fn probe(storage_root: PathBuf) -> Snapshot {
 }
 
 const REFRESH: Duration = Duration::from_secs(4);
+/// On Idle pages, heavy subsystems (USB/SSH/Clock/Storage/Hostname) refresh every 5 ticks (20 s).
+const IDLE_HEAVY_TICKS: u32 = 5;
+
+struct SharedLevels {
+    brightness: Result<f32, Missing>,
+    volume: Result<f32, Missing>,
+    brightness_sets: u64,
+    volume_sets: u64,
+}
+
+struct FastDevices {
+    backlight: Result<Box<dyn Level>, Missing>,
+    volume: Result<Box<dyn Level>, Missing>,
+    power: Option<Box<dyn Power>>,
+}
+
+struct SlowDevices {
+    battery: Box<dyn BatterySource>,
+    wifi: Result<Box<dyn Wifi>, Missing>,
+    bluetooth: Result<Box<dyn Bluetooth>, Missing>,
+    ssh: Result<Box<dyn Ssh>, Missing>,
+    clock: Result<Box<dyn Clock>, Missing>,
+    host: Option<Box<dyn Host>>,
+    power_actions: Vec<PowerAction>,
+    simulated: bool,
+    load: LoadMeter,
+}
+
+struct CachedHeavy {
+    usb: Vec<UsbDevice>,
+    ssh: Result<SshState, Missing>,
+    clock: Result<ClockState, Missing>,
+    hostname: String,
+    storage: Option<Storage>,
+    populated: bool,
+}
+
+impl Default for CachedHeavy {
+    fn default() -> Self {
+        Self {
+            usb: Vec::new(),
+            ssh: Err(Missing::NoHardware),
+            clock: Err(Missing::NoHardware),
+            hostname: String::new(),
+            storage: None,
+            populated: false,
+        }
+    }
+}
 
 fn level(dev: &mut Result<Box<dyn Level>, Missing>) -> Result<f32, Missing> {
     match dev {
@@ -423,6 +547,63 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
     }
 }
 
+fn slow_snapshot(
+    dev: &mut SlowDevices,
+    info: &Info,
+    storage_root: &std::path::Path,
+    levels: &Arc<Mutex<SharedLevels>>,
+    heavy: &mut CachedHeavy,
+    full_heavy: bool,
+) -> Snapshot {
+    let wifi = match &mut dev.wifi {
+        Ok(w) => w.state().map_err(Missing::Error),
+        Err(m) => Err(m.clone()),
+    };
+    let bluetooth = match &mut dev.bluetooth {
+        Ok(b) => b.state().map_err(Missing::Error),
+        Err(m) => Err(m.clone()),
+    };
+    let network = if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() };
+    if full_heavy || !heavy.populated {
+        heavy.clock = match &mut dev.clock {
+            Ok(c) => c.state(&network).map_err(Missing::Error),
+            Err(m) => Err(m.clone()),
+        };
+        heavy.usb = if dev.simulated { fake::usb_devices() } else { gizlet_launcher::usb::devices() };
+        heavy.ssh = match &mut dev.ssh {
+            Ok(s) => s.state().map_err(Missing::Error),
+            Err(m) => Err(m.clone()),
+        };
+        heavy.hostname = dev.host.as_mut().map_or_else(info::hostname, |h| h.name());
+        heavy.storage = if dev.simulated { Some(fake::STORAGE) } else { info::storage(storage_root) };
+        heavy.populated = true;
+    }
+    let (brightness, volume, brightness_sets, volume_sets) = {
+        let g = levels.lock().unwrap_or_else(|e| e.into_inner());
+        (g.brightness.clone(), g.volume.clone(), g.brightness_sets, g.volume_sets)
+    };
+    Snapshot {
+        battery: dev.battery.read(),
+        brightness,
+        volume,
+        network,
+        usb: heavy.usb.clone(),
+        wifi,
+        bluetooth,
+        ssh: heavy.ssh.clone(),
+        clock: heavy.clock.clone(),
+        power: dev.power_actions.clone(),
+        info: info.clone(),
+        load: dev.load.read(dev.simulated),
+        hostname: heavy.hostname.clone(),
+        can_rename: dev.host.is_some(),
+        storage: heavy.storage,
+        simulated: dev.simulated,
+        brightness_sets,
+        volume_sets,
+    }
+}
+
 fn unavailable(m: &Missing) -> String {
     match m {
         Missing::NoService(s) => format!("{s} is missing"),
@@ -431,52 +612,232 @@ fn unavailable(m: &Missing) -> String {
     }
 }
 
-fn worker(mut dev: Devices, storage_root: PathBuf, rx: Receiver<Request>, tx: Sender<Event>) {
+fn start_workers(
+    mut dev: Devices,
+    storage_root: PathBuf,
+    fast_rx: Receiver<FastCmd>,
+    slow_rx: Receiver<Request>,
+    fast_tx: Sender<FastCmd>,
+    ev_tx: Sender<Event>,
+) {
+    let initial_brightness = level(&mut dev.backlight);
+    let initial_volume = level(&mut dev.volume);
+    let power_actions = dev.power.as_ref().map(|p| p.actions()).unwrap_or_default();
+    let levels = Arc::new(Mutex::new(SharedLevels {
+        brightness: initial_brightness,
+        volume: initial_volume,
+        brightness_sets: 0,
+        volume_sets: 0,
+    }));
+    let fast_dev = FastDevices {
+        backlight: dev.backlight,
+        volume: dev.volume,
+        power: dev.power,
+    };
+    let slow_dev = SlowDevices {
+        battery: dev.battery,
+        wifi: dev.wifi,
+        bluetooth: dev.bluetooth,
+        ssh: dev.ssh,
+        clock: dev.clock,
+        host: dev.host,
+        power_actions,
+        simulated: dev.simulated,
+        load: dev.load,
+    };
+    let fast_levels = Arc::clone(&levels);
+    let fast_ev = ev_tx.clone();
+    let _ = std::thread::Builder::new()
+        .name("system-fast".into())
+        .spawn(move || fast_worker(fast_dev, fast_rx, fast_levels, fast_ev));
+    slow_worker(slow_dev, storage_root, slow_rx, fast_tx, levels, ev_tx);
+}
+
+fn fast_worker(
+    mut dev: FastDevices,
+    rx: Receiver<FastCmd>,
+    levels: Arc<Mutex<SharedLevels>>,
+    tx: Sender<Event>,
+) {
+    loop {
+        let Ok(first) = rx.recv() else { return };
+        let mut batch = vec![first];
+        batch.extend(rx.try_iter());
+        let last_brightness = batch.iter().rposition(|r| matches!(r, FastCmd::SetBrightness(_)));
+        let last_volume = batch.iter().rposition(|r| matches!(r, FastCmd::SetVolume(_) | FastCmd::ExternalVolume(_)));
+        let b_inc = batch.iter().filter(|r| matches!(r, FastCmd::SetBrightness(_))).count() as u64;
+        let v_inc = batch.iter().filter(|r| matches!(r, FastCmd::SetVolume(_) | FastCmd::ExternalVolume(_))).count() as u64;
+        let (b_sets, v_sets) = {
+            let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
+            g.brightness_sets += b_inc;
+            g.volume_sets += v_inc;
+            (g.brightness_sets, g.volume_sets)
+        };
+        for (i, cmd) in batch.into_iter().enumerate() {
+            match cmd {
+                FastCmd::SetBrightness(v) if Some(i) == last_brightness => {
+                    let v = v.clamp(0.0, 1.0);
+                    let err = dev.backlight.as_mut().ok().and_then(|l| l.set(v).err());
+                    let actual = level(&mut dev.backlight);
+                    let report = if err.is_none() { actual.clone().or(Ok(v)) } else { actual };
+                    {
+                        let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
+                        g.brightness = report.clone();
+                    }
+                    if let Some(msg) = err {
+                        if tx.send(Event::Failed(msg)).is_err() {
+                            return;
+                        }
+                    }
+                    if tx.send(Event::Brightness { value: report, sets: b_sets }).is_err() {
+                        return;
+                    }
+                }
+                FastCmd::SetVolume(v) if Some(i) == last_volume => {
+                    let v = v.clamp(0.0, 1.0);
+                    let set_res = match dev.volume.as_mut() {
+                        Ok(l) => Some(l.set(v)),
+                        Err(_) => None,
+                    };
+                    let actual = level(&mut dev.volume);
+                    let report = match &set_res {
+                        Some(Ok(())) => actual.clone().or(Ok(v)),
+                        _ => actual,
+                    };
+                    {
+                        let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
+                        g.volume = report.clone();
+                    }
+                    if let Some(res) = set_res {
+                        let ev = res.map_or_else(Event::Failed, |()| Event::Volume);
+                        if tx.send(ev).is_err() {
+                            return;
+                        }
+                    }
+                    if tx.send(Event::VolumeLevel { value: report, sets: v_sets }).is_err() {
+                        return;
+                    }
+                }
+                FastCmd::ExternalVolume(v) if Some(i) == last_volume => {
+                    let v = v.clamp(0.0, 1.0);
+                    let report = Ok(v);
+                    {
+                        let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
+                        g.volume = report.clone();
+                    }
+                    if tx.send(Event::VolumeLevel { value: report, sets: v_sets }).is_err() {
+                        return;
+                    }
+                }
+                FastCmd::SetBrightness(_) | FastCmd::SetVolume(_) | FastCmd::ExternalVolume(_) => {}
+                FastCmd::SyncVolume => {
+                    let actual = level(&mut dev.volume);
+                    let sets = {
+                        let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
+                        g.volume = actual.clone();
+                        g.volume_sets
+                    };
+                    if tx.send(Event::VolumeLevel { value: actual, sets }).is_err() {
+                        return;
+                    }
+                }
+                FastCmd::RefreshLevels => {
+                    let b_actual = level(&mut dev.backlight);
+                    let v_actual = level(&mut dev.volume);
+                    let (b_changed, v_changed, cur_b_sets, cur_v_sets) = {
+                        let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
+                        let b_changed = g.brightness != b_actual;
+                        let v_changed = g.volume != v_actual;
+                        g.brightness = b_actual.clone();
+                        g.volume = v_actual.clone();
+                        (b_changed, v_changed, g.brightness_sets, g.volume_sets)
+                    };
+                    if b_changed && tx.send(Event::Brightness { value: b_actual, sets: cur_b_sets }).is_err() {
+                        return;
+                    }
+                    if v_changed && tx.send(Event::VolumeLevel { value: v_actual, sets: cur_v_sets }).is_err() {
+                        return;
+                    }
+                }
+                FastCmd::Power(action) => {
+                    let failed = match dev.power.as_mut() {
+                        Some(p) => p.run(action).err(),
+                        None => Some("power control is unavailable".into()),
+                    };
+                    if let Some(msg) = failed {
+                        if tx.send(Event::Failed(msg)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn slow_worker(
+    mut dev: SlowDevices,
+    storage_root: PathBuf,
+    rx: Receiver<Request>,
+    fast_tx: Sender<FastCmd>,
+    levels: Arc<Mutex<SharedLevels>>,
+    tx: Sender<Event>,
+) {
     let info = Info::detect();
-    if tx.send(Event::Snapshot(Box::new(snapshot(&mut dev, &info, &storage_root)))).is_err() {
+    let mut heavy = CachedHeavy::default();
+    let initial = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, true);
+    let mut last_bt_pcm = initial.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
+    if tx.send(Event::Snapshot(Box::new(initial))).is_err() {
         return;
     }
-    let (mut brightness_sets, mut volume_sets) = (0u64, 0u64);
-    let report = |dev: &mut Devices, brightness_sets: u64, volume_sets: u64| {
-        let mut s = snapshot(dev, &info, &storage_root);
-        s.brightness_sets = brightness_sets;
-        s.volume_sets = volume_sets;
-        Event::Snapshot(Box::new(s))
-    };
+    let mut tier = PollTier::Idle;
+    let mut tick: u32 = 0;
     loop {
         let first = match rx.recv_timeout(REFRESH) {
             Ok(r) => r,
-            Err(RecvTimeoutError::Timeout) => Request::Refresh,
+            Err(RecvTimeoutError::Timeout) => {
+                tick = tick.wrapping_add(1);
+                let full_heavy = tier == PollTier::Settings || tick % IDLE_HEAVY_TICKS == 0;
+                if full_heavy {
+                    let _ = fast_tx.send(FastCmd::RefreshLevels);
+                }
+                let s = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, full_heavy);
+                let pcm = s.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
+                if pcm != last_bt_pcm {
+                    last_bt_pcm = pcm;
+                    let _ = fast_tx.send(FastCmd::SyncVolume);
+                }
+                if tx.send(Event::Snapshot(Box::new(s))).is_err() {
+                    return;
+                }
+                continue;
+            }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        // Sliders send many values; only the latest of each kind matters.
         let mut batch = vec![first];
         batch.extend(rx.try_iter());
-        let last_brightness = batch.iter().rposition(|r| matches!(r, Request::SetBrightness(_)));
-        let last_volume = batch.iter().rposition(|r| matches!(r, Request::SetVolume(_)));
-        brightness_sets += batch.iter().filter(|r| matches!(r, Request::SetBrightness(_))).count() as u64;
-        volume_sets += batch.iter().filter(|r| matches!(r, Request::SetVolume(_))).count() as u64;
         let mut refresh = false;
-        for (i, req) in batch.into_iter().enumerate() {
+        let mut full_heavy = false;
+        for req in batch {
             let failed = |r: Result<(), String>| r.err().map(Event::Failed);
             let event = match req {
                 Request::Refresh => {
                     refresh = true;
+                    full_heavy = true;
+                    let _ = fast_tx.send(FastCmd::RefreshLevels);
                     None
                 }
-                Request::SetBrightness(v) if Some(i) == last_brightness => {
-                    refresh = true;
-                    dev.backlight.as_mut().ok().and_then(|l| failed(l.set(v.clamp(0.0, 1.0))))
-                }
-                Request::SetVolume(v) if Some(i) == last_volume => {
-                    refresh = true;
-                    let v = v.clamp(0.0, 1.0);
-                    match dev.volume.as_mut() {
-                        Ok(l) => Some(l.set(v).map_or_else(Event::Failed, |()| Event::Volume)),
-                        Err(_) => None,
+                Request::SetTier(next) => {
+                    let entering_settings = next == PollTier::Settings && tier != PollTier::Settings;
+                    tier = next;
+                    if entering_settings {
+                        refresh = true;
+                        full_heavy = true;
+                        let _ = fast_tx.send(FastCmd::RefreshLevels);
                     }
+                    None
                 }
-                Request::SetBrightness(_) | Request::SetVolume(_) => None,
+                Request::SetBrightness(_) | Request::SetVolume(_) | Request::Power(_) => None,
                 Request::WifiPower(on) => {
                     refresh = true;
                     match &mut dev.wifi {
@@ -542,6 +903,7 @@ fn worker(mut dev: Devices, storage_root: PathBuf, rx: Receiver<Request>, tx: Se
                 }
                 Request::Ssh(on) => {
                     refresh = true;
+                    full_heavy = true;
                     match &mut dev.ssh {
                         Ok(s) => failed(s.set(on)),
                         Err(m) => Some(Event::Failed(unavailable(m))),
@@ -549,6 +911,7 @@ fn worker(mut dev: Devices, storage_root: PathBuf, rx: Receiver<Request>, tx: Se
                 }
                 Request::SshPassword(password) => {
                     refresh = true;
+                    full_heavy = true;
                     match &mut dev.ssh {
                         Ok(s) => failed(s.set_password(&password)),
                         Err(m) => Some(Event::Failed(unavailable(m))),
@@ -556,6 +919,7 @@ fn worker(mut dev: Devices, storage_root: PathBuf, rx: Receiver<Request>, tx: Se
                 }
                 Request::TimeZone(zone) => {
                     refresh = true;
+                    full_heavy = true;
                     match &mut dev.clock {
                         Ok(c) => failed(c.set_zone(&zone)),
                         Err(m) => Some(Event::Failed(unavailable(m))),
@@ -563,15 +927,12 @@ fn worker(mut dev: Devices, storage_root: PathBuf, rx: Receiver<Request>, tx: Se
                 }
                 Request::Hostname(name) => {
                     refresh = true;
+                    full_heavy = true;
                     match dev.host.as_mut() {
                         Some(h) => failed(h.set_name(&name)),
                         None => Some(Event::Failed("the system names this device itself".into())),
                     }
                 }
-                Request::Power(action) => match dev.power.as_mut() {
-                    Some(p) => failed(p.run(action)),
-                    None => Some(Event::Failed("power control is unavailable".into())),
-                },
             };
             if let Some(event) = event {
                 if tx.send(event).is_err() {
@@ -579,8 +940,16 @@ fn worker(mut dev: Devices, storage_root: PathBuf, rx: Receiver<Request>, tx: Se
                 }
             }
         }
-        if refresh && tx.send(report(&mut dev, brightness_sets, volume_sets)).is_err() {
-            return;
+        if refresh {
+            let s = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, full_heavy);
+            let pcm = s.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
+            if pcm != last_bt_pcm {
+                last_bt_pcm = pcm;
+                let _ = fast_tx.send(FastCmd::SyncVolume);
+            }
+            if tx.send(Event::Snapshot(Box::new(s))).is_err() {
+                return;
+            }
         }
     }
 }
@@ -590,28 +959,115 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshots_count_the_level_requests_they_include() {
-        let (req_tx, req_rx) = mpsc::channel();
-        let (ev_tx, ev_rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || worker(fake::devices(), std::env::temp_dir(), req_rx, ev_tx));
-        for v in [0.3, 0.35, 0.4] {
-            req_tx.send(Request::SetBrightness(v)).unwrap();
+    fn fast_lane_coalesces_levels_and_does_not_block_behind_slow_scan() {
+        struct SlowBt;
+        impl Bluetooth for SlowBt {
+            fn state(&mut self) -> Result<BtState, String> {
+                Ok(BtState::default())
+            }
+            fn scan(&mut self) -> Result<Vec<BtDevice>, String> {
+                std::thread::sleep(Duration::from_millis(450));
+                Ok(Vec::new())
+            }
+            fn pair_and_connect(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+            fn connect(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+            fn disconnect(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+            fn forget(&mut self, _: &str) -> Result<(), String> { Ok(()) }
         }
-        req_tx.send(Request::SetVolume(0.6)).unwrap();
+
+        let mut dev = fake::devices();
+        dev.bluetooth = Ok(Box::new(SlowBt));
+        let (fast_tx, fast_rx) = mpsc::channel();
+        let (slow_tx, slow_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let fast_tx_for_slow = fast_tx.clone();
+        let sys_thread = std::thread::spawn(move || {
+            start_workers(dev, std::env::temp_dir(), fast_rx, slow_rx, fast_tx_for_slow, ev_tx);
+        });
+        // Wait for initial snapshot so workers are running.
+        assert!(matches!(ev_rx.recv_timeout(Duration::from_secs(5)), Ok(Event::Snapshot(_))));
+
+        // Start a 450 ms slow Bluetooth scan, then immediately adjust brightness & volume.
+        slow_tx.send(Request::BtScan).unwrap();
+        let started = std::time::Instant::now();
+        for v in [0.3, 0.35, 0.4] {
+            fast_tx.send(FastCmd::SetBrightness(v)).unwrap();
+        }
+        fast_tx.send(FastCmd::SetVolume(0.6)).unwrap();
+
+        let mut got_brightness = None;
+        let mut got_volume = None;
         let mut heard = false;
-        let last = loop {
-            match ev_rx.recv_timeout(Duration::from_secs(10)).expect("a report") {
+        while got_brightness != Some((Ok(0.4), 3)) || got_volume != Some((Ok(0.6), 1)) || !heard {
+            match ev_rx.recv_timeout(Duration::from_secs(5)).expect("fast lane event") {
+                Event::Brightness { value, sets } => got_brightness = Some((value, sets)),
+                Event::VolumeLevel { value, sets } => got_volume = Some((value, sets)),
                 Event::Volume => heard = true,
-                Event::Snapshot(s) if s.brightness_sets == 3 && s.volume_sets == 1 => break s,
-                Event::Snapshot(s) => assert!(s.brightness_sets <= 3 && s.volume_sets <= 1),
                 _ => {}
             }
-        };
-        assert_eq!(last.brightness, Ok(0.4), "the latest brightness is applied");
-        assert_eq!(last.volume, Ok(0.6));
-        assert!(heard, "the volume is reported once set");
-        drop(req_tx);
-        worker.join().unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "fast control lane must complete while slow BtScan is still running (took {:?})",
+            started.elapsed()
+        );
+        drop(fast_tx);
+        drop(slow_tx);
+        sys_thread.join().unwrap();
+    }
+
+    #[test]
+    fn external_volume_and_refresh_levels_keep_shared_cache_in_sync() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        struct AtomicLevel(Arc<AtomicU32>);
+        impl Level for AtomicLevel {
+            fn get(&mut self) -> Option<f32> {
+                Some(f32::from_bits(self.0.load(Ordering::Acquire)))
+            }
+            fn set(&mut self, value: f32) -> Result<(), String> {
+                self.0.store(value.to_bits(), Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let hw_vol = Arc::new(AtomicU32::new(0.5_f32.to_bits()));
+        let mut dev = fake::devices();
+        dev.volume = Ok(Box::new(AtomicLevel(Arc::clone(&hw_vol))));
+        let (fast_tx, fast_rx) = mpsc::channel();
+        let (slow_tx, slow_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let fast_tx_for_slow = fast_tx.clone();
+        let sys_thread = std::thread::spawn(move || {
+            start_workers(dev, std::env::temp_dir(), fast_rx, slow_rx, fast_tx_for_slow, ev_tx);
+        });
+        assert!(matches!(ev_rx.recv_timeout(Duration::from_secs(5)), Ok(Event::Snapshot(_))));
+
+        // Simulate hardware volume keys changing the mixer to 0.75 in another process.
+        hw_vol.store(0.75_f32.to_bits(), Ordering::Release);
+        fast_tx.send(FastCmd::ExternalVolume(0.75)).unwrap();
+        let ev = ev_rx.recv_timeout(Duration::from_secs(5)).expect("external volume event");
+        assert!(matches!(ev, Event::VolumeLevel { value: Ok(v), sets: 1 } if (v - 0.75).abs() < 1e-5));
+
+        // Subsequent slow snapshot must carry the updated 0.75 volume, never stale 0.50.
+        slow_tx.send(Request::Refresh).unwrap();
+        let mut saw_snap = false;
+        while !saw_snap {
+            if let Event::Snapshot(s) = ev_rx.recv_timeout(Duration::from_secs(5)).expect("snapshot") {
+                assert!(matches!(s.volume, Ok(v) if (v - 0.75).abs() < 1e-5), "got {:?}", s.volume);
+                assert_eq!(s.volume_sets, 1);
+                saw_snap = true;
+            }
+        }
+
+        // Simulate an external SSH `amixer` change to 0.25 with no volume-key IPC.
+        hw_vol.store(0.25_f32.to_bits(), Ordering::Release);
+        fast_tx.send(FastCmd::RefreshLevels).unwrap();
+        let ev = ev_rx.recv_timeout(Duration::from_secs(5)).expect("refreshed volume event");
+        assert!(matches!(ev, Event::VolumeLevel { value: Ok(v), .. } if (v - 0.25).abs() < 1e-5));
+
+        drop(fast_tx);
+        drop(slow_tx);
+        sys_thread.join().unwrap();
     }
 
     #[test]

@@ -5,8 +5,27 @@
 //! page installed or removed and who connected.
 
 use gizlet_launcher::remote::{self, lan::ClientInfo, Notice, RemoteSettings, Status};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::time::SystemTime;
+
+#[cfg(unix)]
+type FileStamp = (u64, SystemTime, u64);
+#[cfg(not(unix))]
+type FileStamp = (SystemTime, u64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let m = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.ino(), m.modified().ok()?, m.len()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((m.modified().ok()?, m.len()))
+    }
+}
 
 /// How often the Launcher looks at whether the service runs.
 const CHECK_SECONDS: f64 = 1.5;
@@ -38,6 +57,10 @@ pub struct RemoteUi {
     stopping: bool,
     /// When it last started the service again under systemd.
     retried: f64,
+    /// Cached file stamps so unchanged JSON files are not re-read every 1.5 s.
+    settings_stamp: Option<FileStamp>,
+    notice_stamp: Option<FileStamp>,
+    clients_stamp: Option<FileStamp>,
 }
 
 /// What [`RemoteUi::poll`] found.
@@ -50,11 +73,15 @@ pub struct Polled {
 
 impl RemoteUi {
     pub fn new(prefix: PathBuf) -> RemoteUi {
+        let settings_stamp = file_stamp(&RemoteSettings::path(&prefix));
+        let saved = if settings_stamp.is_some() { RemoteSettings::load(&prefix) } else { RemoteSettings::default() };
+        let notice_stamp = file_stamp(&Notice::path(&prefix));
+        let notice = if notice_stamp.is_some() { Notice::read(&prefix).map(|n| n.seq) } else { None };
         RemoteUi {
-            enabled: RemoteSettings::load(&prefix).enabled,
-            browsers: RemoteSettings::load(&prefix).browsers,
+            enabled: saved.enabled,
+            browsers: saved.browsers,
             status: Status::read(&prefix),
-            notice: Notice::read(&prefix).map(|n| n.seq),
+            notice,
             prefix,
             switching: None,
             qr: false,
@@ -64,6 +91,9 @@ impl RemoteUi {
             child: None,
             stopping: false,
             retried: 0.0,
+            settings_stamp,
+            notice_stamp,
+            clients_stamp: None,
         }
     }
 
@@ -113,26 +143,33 @@ impl RemoteUi {
             if let Err(error) = result {
                 polled.failure = Some(error);
             }
-            self.enabled = RemoteSettings::load(&self.prefix).enabled;
+            self.settings_stamp = file_stamp(&RemoteSettings::path(&self.prefix));
+            let saved = if self.settings_stamp.is_some() { RemoteSettings::load(&self.prefix) } else { RemoteSettings::default() };
+            (self.enabled, self.browsers) = (saved.enabled, saved.browsers);
             self.switching = None;
         }
         if now - self.checked < CHECK_SECONDS {
             return polled;
         }
         self.checked = now;
-        // `gizlet remote on|off` may have changed the switches meanwhile.
+        // `gizlet remote on|off` may have changed the switches meanwhile; only re-read when file stamp changes.
         if self.work.is_none() {
-            let saved = RemoteSettings::load(&self.prefix);
-            if saved.enabled != self.enabled || saved.browsers != self.browsers {
-                (self.enabled, self.browsers) = (saved.enabled, saved.browsers);
-                polled.changed = true;
+            let stamp = file_stamp(&RemoteSettings::path(&self.prefix));
+            if stamp != self.settings_stamp {
+                self.settings_stamp = stamp;
+                let saved = if stamp.is_some() { RemoteSettings::load(&self.prefix) } else { RemoteSettings::default() };
+                if saved.enabled != self.enabled || saved.browsers != self.browsers {
+                    (self.enabled, self.browsers) = (saved.enabled, saved.browsers);
+                    polled.changed = true;
+                }
             }
         }
+        let status = Status::read(&self.prefix);
         if !cfg!(feature = "gizlet-os") {
             if !self.enabled {
                 self.stop_child();
                 // One a Launcher before this one started, still running: stopped through its status.
-                if Status::read(&self.prefix).is_some() && !self.stopping {
+                if status.is_some() && !self.stopping {
                     self.stopping = true;
                     let prefix = self.prefix.clone();
                     std::thread::spawn(move || remote::stop_local(&prefix));
@@ -140,11 +177,11 @@ impl RemoteUi {
             } else {
                 self.stopping = false;
             }
-            self.mind_child();
+            self.mind_child(status.is_some());
         }
-        let status = Status::read(&self.prefix);
-        if status != self.status {
-            self.status = status;
+        let final_status = if !cfg!(feature = "gizlet-os") && !self.enabled { None } else { status };
+        if final_status != self.status {
+            self.status = final_status;
             polled.changed = true;
         }
         // Under systemd nothing else tries again: the session may have come back since the boot.
@@ -157,15 +194,29 @@ impl RemoteUi {
                 }
             });
         }
-        let clients = remote::clients(&self.prefix);
-        if clients != self.clients {
-            self.clients = clients;
+        if self.status.is_some() {
+            let clients_stamp = file_stamp(&remote::clients_path(&self.prefix));
+            if clients_stamp != self.clients_stamp {
+                self.clients_stamp = clients_stamp;
+                let clients = if clients_stamp.is_some() { remote::clients(&self.prefix) } else { Vec::new() };
+                if clients != self.clients {
+                    self.clients = clients;
+                    polled.changed = true;
+                }
+            }
+        } else if !self.clients.is_empty() || self.clients_stamp.is_some() {
+            self.clients.clear();
+            self.clients_stamp = None;
             polled.changed = true;
         }
-        if let Some(notice) = Notice::read(&self.prefix) {
-            if self.notice != Some(notice.seq) {
-                self.notice = Some(notice.seq);
-                polled.notice = Some(notice);
+        let notice_stamp = file_stamp(&Notice::path(&self.prefix));
+        if notice_stamp != self.notice_stamp {
+            self.notice_stamp = notice_stamp;
+            if let Some(notice) = notice_stamp.and_then(|_| Notice::read(&self.prefix)) {
+                if self.notice != Some(notice.seq) {
+                    self.notice = Some(notice.seq);
+                    polled.notice = Some(notice);
+                }
             }
         }
         polled
@@ -177,13 +228,13 @@ impl RemoteUi {
     }
 
     /// On a computer: runs this program's `remote serve` while the switch is on.
-    fn mind_child(&mut self) {
+    fn mind_child(&mut self, status_running: bool) {
         if let Some(child) = &mut self.child {
             if !matches!(child.try_wait(), Ok(None)) {
                 self.child = None;
             }
         }
-        if !self.enabled || self.child.is_some() || Status::read(&self.prefix).is_some() || !remote::signed_in(&self.prefix) {
+        if !self.enabled || self.child.is_some() || status_running || !remote::signed_in(&self.prefix) {
             return;
         }
         let Ok(exe) = std::env::current_exe() else { return };

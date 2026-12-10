@@ -680,7 +680,7 @@ impl Library {
                 if dest.exists() {
                     let _ = fs::remove_dir_all(e.path());
                 } else if fs::rename(e.path(), &dest).is_ok() {
-                    sync();
+                    let _ = crate::sync_dir(&root);
                 }
             }
         }
@@ -778,9 +778,10 @@ impl Library {
             }
             return Err(format!("{}: {e}", dest.display()));
         }
-        sync();
+        let _ = crate::sync_dir(&self.apps_dir());
         if had_old {
             let _ = fs::remove_dir_all(&old);
+            let _ = crate::sync_dir(&self.apps_dir());
         }
         self.load(&dest)
     }
@@ -803,9 +804,10 @@ impl Library {
         let not_running = self.not_running(&self.apps_dir(), id)?;
         let trash = self.apps_dir().join(format!(".remove-{}-{}", id, std::process::id()));
         fs::rename(&app.dir, &trash).map_err(|e| format!("{}: {e}", app.dir.display()))?;
+        let _ = crate::sync_dir(&self.apps_dir());
         fs::remove_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
         drop(not_running);
-        sync();
+        let _ = crate::sync_dir(&self.apps_dir());
         Ok(Kind::App)
     }
 
@@ -832,17 +834,8 @@ impl Library {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("new");
         let text: String = played.iter().map(|(id, t)| format!("{id} {t}\n")).collect();
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &path)
-    }
-}
-
-pub(crate) fn sync() {
-    #[cfg(unix)]
-    unsafe {
-        libc::sync();
+        crate::write_atomic(&path, text.as_bytes())
     }
 }
 

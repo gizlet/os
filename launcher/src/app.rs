@@ -4,6 +4,7 @@ use crate::ai_ui::{AiUi, Provider};
 use crate::apps::{self, Library};
 use crate::cast_ui::{CastToast, CastUi};
 use crate::clock;
+use crate::fs_watch::{AppsRefresh, FsEvent, FsWatcher, InboxPoll};
 use crate::i18n::{human_size, T};
 use crate::input::{Action, Input, TextInput};
 use crate::keyboard::{self, Keyboard};
@@ -12,7 +13,7 @@ use crate::remote_ui::RemoteUi;
 use crate::settings::{Language, Power, Settings, Theme};
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{
-    valid_hostname, BtDevice, BtState, DeviceKind, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork,
+    valid_hostname, BtDevice, BtState, DeviceKind, Event, Missing, PollTier, PowerAction, Request, Snapshot, Storage, System, WifiNetwork,
     AUTO_TIME_ZONE,
 };
 use crate::zones::{Zone, ZONES};
@@ -25,10 +26,12 @@ use gizlet_launcher::print;
 use gizlet_launcher::profiles::{self, Profile, Profiles};
 use gizlet_launcher::services::{self, Service};
 use gizlet_launcher::sites;
+use gizlet_launcher::BgWriter;
 use rayui::platform::sound::Sfx;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 pub const TOAST_SECONDS: f32 = 2.8;
 /// How long Back is held to leave the button test.
@@ -511,12 +514,33 @@ enum UpdateEvent {
     Checked(Result<Option<ota::Offer>, String>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateAction {
+    Starting,
+    Cancelling,
+    SwitchingChannel,
+}
+
+enum UpdateActionDone {
+    Started(Result<jobs::Job, String>),
+    Cancelled(Result<bool, String>),
+    ChannelSwitched(Result<ota::Channel, String>),
+}
+
+struct UpdatePoll {
+    changed: bool,
+    toast: Option<String>,
+    recheck: bool,
+}
+
 #[derive(Default)]
 struct Updates {
     /// The system update channel, on a card whose boot follows it.
     channel: Option<ota::Channel>,
     installed: Option<ota::Installed>,
     work: Option<Receiver<UpdateEvent>>,
+    action_busy: Option<UpdateAction>,
+    action_work: Option<Receiver<UpdateActionDone>>,
     state: UpdateState,
     source: Option<String>,
     job: Option<jobs::Job>,
@@ -536,26 +560,28 @@ impl Updates {
         Some(Self { installed: Some(installed), channel, ..Self::default() })
     }
 
-    /// Follows the other system update channel from now on; what it offers is checked again.
-    fn switch_channel(&mut self) -> Result<(), String> {
-        let Some(channel) = self.channel else { return Ok(()) };
-        if self.installing() {
-            return Ok(());
+    fn action_in_flight(&self) -> bool {
+        self.action_work.is_some()
+    }
+
+    /// Follows the other system update channel asynchronously; commits & rechecks only once persisted.
+    fn switch_channel(&mut self) -> bool {
+        let Some(channel) = self.channel else { return false };
+        if self.installing() || self.action_in_flight() {
+            return false;
         }
         let to = storefront::other_channel(channel);
-        ota::set_channel(to)?;
-        self.channel = Some(to);
-        // A check of the other channel finishing now is dropped, as after a site change.
-        self.state = UpdateState::Idle;
-        self.source = None;
-        if matches!(self.installed, Some(_)) {
-            self.work = None;
-        }
-        Ok(())
+        let (tx, rx) = mpsc::channel();
+        self.action_busy = Some(UpdateAction::SwitchingChannel);
+        self.action_work = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateActionDone::ChannelSwitched(ota::set_channel(to).map(|()| to)));
+        });
+        true
     }
 
     fn check(&mut self, host: String) {
-        if self.work.is_some() || self.installing() { return; }
+        if self.work.is_some() || self.installing() || self.action_in_flight() { return; }
         let Some(installed) = self.installed.clone() else { return };
         let (send, work) = mpsc::channel();
         self.state = UpdateState::Checking;
@@ -574,18 +600,19 @@ impl Updates {
     }
 
     fn install(&mut self) {
-        if self.work.is_some() || self.installing() { return; }
+        if self.work.is_some() || self.installing() || self.action_in_flight() { return; }
         let UpdateState::Available(offer) = &self.state else { return };
         let Some(host) = &self.source else { return };
-        match jobs::start(offer, host) {
-            Ok(job) => { self.apply_job(Some(job)); }
-            Err(message) => {
-                eprintln!("Gizlet OTA: {message}");
-                self.state = UpdateState::Failed(true);
-            }
-        }
+        let offer = offer.clone();
+        let host = host.clone();
+        let (tx, rx) = mpsc::channel();
+        self.action_busy = Some(UpdateAction::Starting);
+        self.action_work = Some(rx);
         self.job_work = None;
         self.next_job_poll = 0.0;
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateActionDone::Started(jobs::start(&offer, &host)));
+        });
     }
 
     fn phase(&self) -> Option<(ota::Progress, bool)> {
@@ -596,31 +623,26 @@ impl Updates {
     }
 
     fn installing(&self) -> bool {
-        self.phase().is_some()
+        self.phase().is_some() || self.action_busy == Some(UpdateAction::Starting)
     }
 
     /// Whether the install is still downloading, so it can be cancelled.
     fn downloading(&self) -> bool {
-        matches!(self.phase(), Some((ota::Progress::Runtime(_) | ota::Progress::Launcher(_), _)))
+        matches!(self.phase(), Some((ota::Progress::Runtime(_) | ota::Progress::Launcher(_), false)))
+            && !self.action_in_flight()
     }
 
     fn cancel(&mut self) -> bool {
         if !self.downloading() { return false; }
         self.job_work = None;
         self.next_job_poll = 0.0;
-        match jobs::cancel() {
-            Ok(true) => {
-                if let Some(jobs::Job { state: jobs::State::Working { cancelling, .. }, .. }) = &mut self.job {
-                    *cancelling = true;
-                }
-                true
-            }
-            Ok(false) => false,
-            Err(message) => {
-                eprintln!("Gizlet OTA: {message}");
-                false
-            }
-        }
+        let (tx, rx) = mpsc::channel();
+        self.action_busy = Some(UpdateAction::Cancelling);
+        self.action_work = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateActionDone::Cancelled(jobs::cancel()));
+        });
+        true
     }
 
     fn apply_job(&mut self, job: Option<jobs::Job>) -> bool {
@@ -658,7 +680,7 @@ impl Updates {
                 Err(mpsc::TryRecvError::Disconnected) => self.job_work = None,
             }
         }
-        if self.installed.is_some() && now >= self.next_job_poll {
+        if self.installed.is_some() && !self.action_in_flight() && now >= self.next_job_poll {
             let (send, work) = mpsc::channel();
             self.job_work = Some(work);
             self.next_job_poll = now + 0.5;
@@ -668,19 +690,73 @@ impl Updates {
     }
 
     fn has_spinner(&self) -> bool {
-        (self.work.is_some() && (self.installed.is_none() || matches!(self.state, UpdateState::Checking)))
+        self.action_busy.is_some()
+            || (self.work.is_some() && (self.installed.is_none() || matches!(self.state, UpdateState::Checking)))
             || matches!(self.phase(), Some((ota::Progress::Verify, _) | (_, true)))
     }
 
-    fn poll(&mut self) -> bool {
-        let Some(work) = &self.work else { return false };
+    fn poll(&mut self) -> UpdatePoll {
+        let mut out = UpdatePoll { changed: false, toast: None, recheck: false };
+        if let Some(rx) = &self.action_work {
+            match rx.try_recv() {
+                Ok(done) => {
+                    self.action_work = None;
+                    self.action_busy = None;
+                    out.changed = true;
+                    match done {
+                        UpdateActionDone::Started(Ok(job)) => {
+                            self.apply_job(Some(job));
+                            self.next_job_poll = 0.0;
+                        }
+                        UpdateActionDone::Started(Err(message)) => {
+                            eprintln!("Gizlet OTA: {message}");
+                            self.state = UpdateState::Failed(true);
+                        }
+                        UpdateActionDone::Cancelled(Ok(true)) => {
+                            if let Some(jobs::Job { state: jobs::State::Working { cancelling, .. }, .. }) = &mut self.job {
+                                *cancelling = true;
+                            }
+                            self.next_job_poll = 0.0;
+                        }
+                        UpdateActionDone::Cancelled(Ok(false)) => {
+                            self.next_job_poll = 0.0;
+                        }
+                        UpdateActionDone::Cancelled(Err(message)) => {
+                            eprintln!("Gizlet OTA: {message}");
+                            self.next_job_poll = 0.0;
+                        }
+                        UpdateActionDone::ChannelSwitched(Ok(to)) => {
+                            self.channel = Some(to);
+                            self.state = UpdateState::Idle;
+                            self.source = None;
+                            if self.installed.is_some() {
+                                self.work = None;
+                            }
+                            out.recheck = true;
+                        }
+                        UpdateActionDone::ChannelSwitched(Err(message)) => {
+                            eprintln!("Gizlet OTA: {message}");
+                            out.toast = Some(message);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.action_work = None;
+                    self.action_busy = None;
+                    out.changed = true;
+                }
+            }
+        }
+        let Some(work) = &self.work else { return out };
         let event = match work.try_recv() {
             Ok(event) => event,
-            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Empty) => return out,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.state = UpdateState::Failed(false);
                 self.work = None;
-                return true;
+                out.changed = true;
+                return out;
             }
         };
         self.state = match event {
@@ -692,7 +768,8 @@ impl Updates {
             }
         };
         self.work = None;
-        true
+        out.changed = true;
+        out
     }
 }
 
@@ -773,30 +850,40 @@ impl ServicesUi {
         self.work = Some(work);
     }
 
-    /// The finished work, if any.
-    fn poll(&mut self) -> Option<ServicesDone> {
+    /// The finished work, if any, along with whether the service list or switching state changed.
+    fn poll(&mut self) -> Option<(ServicesDone, bool, bool)> {
         let done = match self.work.as_ref()?.try_recv() {
             Ok(done) => done,
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => ServicesDone { failed: None, list: Err("the services worker stopped".into()) },
         };
         self.work = None;
-        self.switching = None;
-        self.list = Some(done.list.clone());
-        Some(done)
+        let was_switching = self.switching.take().is_some();
+        let list_changed = !services_result_eq(self.list.as_ref(), &done.list);
+        if list_changed {
+            self.list = Some(done.list.clone());
+        }
+        Some((done, list_changed, was_switching))
     }
 }
 
-struct InboxPoll {
-    state: inbox::State,
-    seen: Option<String>,
-    stars_waiting: bool,
-}
-
-struct AppsRefresh {
-    stamp: Option<std::time::SystemTime>,
-    apps: Vec<apps::App>,
-    origins: std::collections::BTreeMap<String, gizlet_launcher::store::Origin>,
+fn services_result_eq(prev: Option<&Result<Vec<Service>, String>>, next: &Result<Vec<Service>, String>) -> bool {
+    match (prev, next) {
+        (Some(Ok(a)), Ok(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(x, y)| {
+                    x.package.manifest == y.package.manifest
+                        && x.package.dir == y.package.dir
+                        && x.package.icon_path == y.package.icon_path
+                        && x.package.icon_stamp == y.package.icon_stamp
+                        && x.boot == y.boot
+                        && x.state == y.state
+                        && x.pid == y.pid
+                })
+        }
+        (Some(Err(a)), Err(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// The profiles as the Profiles page shows them, read again after each change.
@@ -813,7 +900,8 @@ pub struct InboxUi {
     summary_since: Option<f64>,
     /// When to try again to save stars that could not be saved.
     stars_retry: f64,
-    work: Option<Receiver<InboxPoll>>,
+    /// Present while an inbox check is in flight on the single resident `FsWatcher` thread.
+    work: Option<()>,
 }
 
 /// How often the inbox is read again.
@@ -832,12 +920,35 @@ pub enum InboxBanner {
     Finished { done: usize, failed: usize, waiting: usize, unstarred: usize },
 }
 
+struct ProfileOpDone {
+    result: Result<Profile, String>,
+    toast: T,
+    deleted: bool,
+    updated_parental: Option<Parental>,
+    refreshed: ProfilesUi,
+}
+
+struct ProfileOpWork {
+    label: String,
+    rx: Receiver<ProfileOpDone>,
+}
+
+struct ParentalSaveDone {
+    result: Result<Parental, String>,
+    profile_id: Option<String>,
+    toast_pin_saved: bool,
+}
+
 pub struct ProfilesUi {
     pub list: Vec<Profile>,
     pub current: Option<String>,
     pub next: Option<String>,
     /// The profile being switched to while the current one's services stop.
     switching: Option<ProfileSwitch>,
+    /// An in-flight create/rename/delete operation running off the UI thread.
+    op: Option<ProfileOpWork>,
+    /// Last timestamp when desktop external profile switch was checked (rate-limited to 1 Hz).
+    last_external_check: f64,
 }
 
 struct ProfileSwitch {
@@ -854,7 +965,18 @@ impl ProfilesUi {
     fn read(prefix: &std::path::Path) -> ProfilesUi {
         let profiles = Profiles::new(prefix.to_path_buf());
         let current = profiles.current_id().map_err(|e| eprintln!("gizlet: {e}")).ok();
-        ProfilesUi { list: profiles.list(), current, next: profiles.next_id(), switching: None }
+        ProfilesUi {
+            list: profiles.list(),
+            current,
+            next: profiles.next_id(),
+            switching: None,
+            op: None,
+            last_external_check: f64::NEG_INFINITY,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.switching.is_some() || self.op.is_some()
     }
 
     fn find(&self, id: &str) -> Option<&Profile> {
@@ -979,7 +1101,12 @@ pub struct App {
     size_work: Option<Receiver<(PathBuf, u64)>>,
     library: Library,
     apps_stamp: Option<std::time::SystemTime>,
-    apps_work: Option<Receiver<AppsRefresh>>,
+    apps_work: bool,
+    apps_gen: u64,
+    /// Single resident filesystem watcher (`inotify` on Linux, condvar elsewhere) replacing 3 OS threads/s.
+    fs_watch: FsWatcher,
+    /// Current slow-lane system polling tier (`Idle` vs `Settings`).
+    poll_tier: PollTier,
     /// Bumped whenever `apps` or `services.list` changes so `Ui` prunes local icons lazily.
     pub apps_revision: u64,
     /// Set when the launcher should quit, as when it hands the screen to an app.
@@ -1038,6 +1165,12 @@ pub struct App {
     volume_sent: u64,
     /// The device's parental controls.
     pub parental: Parental,
+    /// In-flight off-thread parental controls save (`fsync` confirmation).
+    parental_work: Option<Receiver<ParentalSaveDone>>,
+    /// Cached per-profile printing preferences (avoids 180 disk reads/s on Printers page).
+    print_prefs: print::Preferences,
+    /// Coalesced ordered background writer for lightweight preference files.
+    bg_writer: Arc<BgWriter>,
     /// Whether the current profile runs in kids mode.
     pub kids: bool,
     profile_editor: Option<ProfileEditor>,
@@ -1165,6 +1298,9 @@ impl App {
             HomeRow::Buttons
         };
         let swap_ab_hints = settings.swap_ab;
+        let print_prefs = print::Preferences::load(&print::Preferences::path(library.profile()));
+        let bg_writer = Arc::new(BgWriter::start());
+        let fs_watch = FsWatcher::start(prefix.clone(), library.profile().to_path_buf(), apps_stamp);
         let mut app = App {
             prefix: prefix.clone(),
             settings,
@@ -1181,9 +1317,9 @@ impl App {
             power_after_update: None,
             services: ServicesUi::new(prefix.clone()),
             printers: PrintersUi::new(prefix.clone()),
-            cast: CastUi::new(prefix.clone()),
+            cast: CastUi::with_writer(prefix.clone(), Some(Arc::clone(&bg_writer))),
             cast_pin: None,
-            ai: AiUi::new(prefix.clone()),
+            ai: AiUi::with_writer(prefix.clone(), Some(Arc::clone(&bg_writer))),
             remote: RemoteUi::new(prefix.clone()),
             profiles: ProfilesUi::read(&prefix),
             inbox: InboxUi::default(),
@@ -1201,7 +1337,10 @@ impl App {
             size_work: None,
             library,
             apps_stamp,
-            apps_work: None,
+            apps_work: false,
+            apps_gen: 1,
+            fs_watch,
+            poll_tier: PollTier::Idle,
             apps_revision: 0,
             leave: false,
             launching: None,
@@ -1225,6 +1364,9 @@ impl App {
             brightness_sent: 0,
             volume_sent: 0,
             parental: Parental::load(&Parental::path_in(&prefix)),
+            parental_work: None,
+            print_prefs,
+            bg_writer,
             kids: false,
             profile_editor: None,
             kids_adjust: None,
@@ -1369,6 +1511,7 @@ impl App {
                 Category::Account => self.ai.busy() || self.store.signing_in.is_some(),
                 Category::Ssh => self.remote.busy() && self.store.account.is_some(),
                 Category::Display => self.cast.scanning || self.cast.busy || self.cast.is_connecting() || self.cast.status.phase == CastPhase::Reconnecting,
+                Category::Printers => self.printers.busy() || self.printers.searching,
                 Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site()),
                 _ => false,
             })
@@ -1380,7 +1523,8 @@ impl App {
             || self.ssh_switching.is_some()
             || self.remote.switching.is_some()
             || self.zone_switching.is_some()
-            || self.profiles.switching.is_some()
+            || self.profiles.busy()
+            || self.parental_work.is_some()
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -1472,6 +1616,7 @@ impl App {
             return;
         }
         self.apps_stamp = stamp;
+        self.apps_gen += 1;
         let focused = self.favorite_at_focus();
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
         self.store.refresh_origins();
@@ -1484,48 +1629,76 @@ impl App {
         }
     }
 
-    /// Checks for installed/removed apps on a background thread so `library.stamp()`
-    /// and `library.scan()` never touch the filesystem on the UI thread.
+    /// Checks for installed/removed apps on the single resident watcher thread
+    /// so `library.stamp()` and `library.scan()` never touch disk on the UI thread.
     pub fn refresh_apps_async(&mut self) {
-        if self.apps_work.is_some() {
+        if self.apps_work {
             return;
         }
-        let (send, work) = mpsc::channel();
-        let prefix = self.prefix.clone();
-        let prev_stamp = self.apps_stamp;
-        std::thread::spawn(move || {
-            let library = Library::new(prefix);
-            let stamp = library.stamp();
-            if stamp == prev_stamp {
-                return;
-            }
-            let apps = library.scan();
-            let origins = gizlet_launcher::store::Store::new(&library).origins();
-            let _ = send.send(AppsRefresh { stamp, apps, origins });
-        });
-        self.apps_work = Some(work);
+        self.apps_work = true;
+        self.fs_watch.check_apps(self.apps_stamp, self.apps_gen);
     }
 
-    fn poll_apps_refresh(&mut self) {
-        let Some(work) = &self.apps_work else { return };
-        match work.try_recv() {
-            Ok(done) => {
-                self.apps_work = None;
-                self.apps_stamp = done.stamp;
-                let focused = self.favorite_at_focus();
-                let grid_id = self.grid_package().map(|package| package.id().to_owned());
-                self.store.origins = done.origins;
-                self.apps = done.apps;
-                self.apps_revision += 1;
-                self.revision += 1;
-                self.refocus_favorites(focused.as_deref());
-                if matches!(self.page(), Page::Games | Page::Apps) {
-                    self.refocus_grid(grid_id.as_deref());
-                }
+    fn apply_apps_refresh(&mut self, done: AppsRefresh) {
+        if let (Some(current), Some(incoming)) = (self.apps_stamp, done.stamp) {
+            if incoming <= current {
+                return;
             }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.apps_work = None;
+        }
+        self.apps_stamp = done.stamp;
+        let focused = self.favorite_at_focus();
+        let grid_id = self.grid_package().map(|package| package.id().to_owned());
+        self.store.origins = done.origins;
+        self.apps = done.apps;
+        self.apps_revision += 1;
+        self.revision += 1;
+        self.refocus_favorites(focused.as_deref());
+        if matches!(self.page(), Page::Games | Page::Apps) {
+            self.refocus_grid(grid_id.as_deref());
+        }
+    }
+
+    fn apply_inbox_poll(&mut self, poll: InboxPoll) {
+        self.inbox.work = None;
+        // Never let a stale worker result revert a summary we already dismissed for the same plan.
+        let plan_id = poll.state.results.as_ref().map(|r| r.plan.as_str());
+        let seen = match (&self.inbox.seen, poll.seen) {
+            (Some(existing), None) if plan_id == Some(existing.as_str()) => Some(existing.clone()),
+            (_, fresh) => fresh,
+        };
+        if self.inbox.state.as_ref() != Some(&poll.state) || self.inbox.seen != seen {
+            let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
+            self.adopt_inbox_changes();
+            self.inbox.state = Some(poll.state);
+            self.inbox.seen = seen;
+            self.revision += 1;
+            self.refocus(focused);
+        } else if self.time >= self.inbox.stars_retry && poll.stars_waiting {
+            // Stars the boot's inbox apply moved into this profile, or a computer left for the device.
+            let focused = self.favorite_at_focus();
+            self.take_inbox_stars();
+            self.refocus_favorites(focused.as_deref());
+            self.revision += 1;
+        }
+    }
+
+    fn poll_fs_watch(&mut self) {
+        for event in self.fs_watch.poll() {
+            match event {
+                FsEvent::AppsChecked { gen, refresh } => {
+                    if gen != 0 {
+                        self.apps_work = false;
+                        if gen < self.apps_gen {
+                            continue;
+                        }
+                    }
+                    if let Some(refresh) = refresh {
+                        self.apply_apps_refresh(refresh);
+                    }
+                }
+                FsEvent::InboxChecked(poll) => {
+                    self.apply_inbox_poll(poll);
+                }
             }
         }
     }
@@ -1579,17 +1752,14 @@ impl App {
 
     fn toggle_star(&mut self, id: String) {
         let focused = self.favorite_at_focus();
-        let previous = self.settings.favorites.clone();
         if self.starred(&id) {
             self.settings.favorites.retain(|favorite| favorite != &id);
         } else {
             self.settings.favorites.push(id);
         }
-        if let Err(error) = self.settings.save(&self.settings_path) {
-            self.settings.favorites = previous;
-            self.toast(T::Failed.fmt(self.lang(), &[&error.to_string()]));
-            return;
-        }
+        // Serialize every settings.json write through the single ordered BgWriter
+        // so queued preference saves can never overwrite favorites.
+        self.save();
         self.refocus_favorites(focused.as_deref());
         self.ui_sound(Sfx::Confirm);
     }
@@ -1651,10 +1821,17 @@ impl App {
     }
 
     fn save(&mut self) {
-        if let Err(e) = self.settings.save(&self.settings_path) {
-            let msg = T::Failed.fmt(self.lang(), &[&e.to_string()]);
-            self.toast(msg);
-        }
+        self.bg_writer.write_atomic(self.settings_path.clone(), self.settings.render().into_bytes());
+    }
+
+    #[cfg(test)]
+    pub fn flush_saves(&self) {
+        self.bg_writer.flush();
+    }
+
+    #[cfg(test)]
+    pub fn saving_parental(&self) -> bool {
+        self.parental_work.is_some()
     }
 
     pub fn focused_category(&self) -> Category {
@@ -1681,16 +1858,33 @@ impl App {
             t.age += dt;
         }
         self.toasts.retain(|t| t.age < TOAST_SECONDS);
+        for err in self.bg_writer.poll_errors() {
+            self.toast(T::Failed.fmt(self.lang(), &[&err]));
+        }
         let events = self.system.poll();
         if self.updates.is_some() {
             let focused = if self.focused_category() == Category::System { self.focused_item() } else { None };
             let now = self.time;
-            if self.updates.as_mut().is_some_and(|updates| updates.poll() | updates.poll_job(now)) {
+            let (poll, job_changed) = {
+                let updates = self.updates.as_mut().unwrap();
+                (updates.poll(), updates.poll_job(now))
+            };
+            if let Some(message) = poll.toast {
+                self.toast(message);
+            }
+            if poll.recheck && !self.waiting_for_site() {
+                let target = self.site_target();
+                if let Some(updates) = &mut self.updates {
+                    updates.check(target);
+                }
+            }
+            if poll.changed || job_changed {
                 self.revision += 1;
                 self.refocus(focused);
             }
         }
-        self.poll_apps_refresh();
+        self.poll_fs_watch();
+        self.poll_parental();
         self.update_services();
         self.update_printers();
         self.update_cast();
@@ -1726,6 +1920,11 @@ impl App {
         let before = self.place();
         let keep = self.handle_input(input, dt);
         self.hear(&before, input);
+        let next_tier = if self.page() == Page::Settings { PollTier::Settings } else { PollTier::Idle };
+        if next_tier != self.poll_tier {
+            self.poll_tier = next_tier;
+            self.system.send(Request::SetTier(next_tier));
+        }
         keep
     }
 
@@ -1819,15 +2018,20 @@ impl App {
         }
         let favorite = self.favorite_at_focus();
         let grid_id = if page == Page::Services { self.grid_package().map(|package| package.id().to_owned()) } else { None };
-        let Some(done) = self.services.poll() else { return };
+        let Some((done, list_changed, was_switching)) = self.services.poll() else { return };
         if let Some(error) = done.failed {
             self.toast(T::Failed.fmt(self.lang(), &[&error]));
+            self.revision += 1;
         }
-        self.apps_revision += 1;
-        self.revision += 1;
-        self.refocus_favorites(favorite.as_deref());
-        if page == Page::Services {
-            self.refocus_grid(grid_id.as_deref());
+        if list_changed {
+            self.apps_revision += 1;
+            self.revision += 1;
+            self.refocus_favorites(favorite.as_deref());
+            if page == Page::Services {
+                self.refocus_grid(grid_id.as_deref());
+            }
+        } else if was_switching {
+            self.revision += 1;
         }
     }
 
@@ -2002,13 +2206,15 @@ impl App {
     }
 
     fn print_preferences(&self) -> print::Preferences {
-        print::Preferences::load(&print::Preferences::path(self.library.profile()))
+        self.print_prefs.clone()
     }
 
     fn save_print_preferences(&mut self, preferences: &print::Preferences) {
-        if let Err(e) = preferences.save(&print::Preferences::path(self.library.profile())) {
-            self.toast(T::Failed.fmt(self.lang(), &[&e.to_string()]));
-        }
+        self.print_prefs = preferences.clone();
+        self.bg_writer.write_atomic(
+            print::Preferences::path(self.library.profile()),
+            preferences.render().into_bytes(),
+        );
         self.revision += 1;
     }
 
@@ -2094,11 +2300,41 @@ impl App {
         self.revision += 1;
     }
 
-    /// Takes in a finished switch: on Gizlet OS the device is restarting;
-    /// elsewhere the launcher reads the new profile's settings and data.
+    /// Takes in a finished switch or profile mutation: on Gizlet OS a switch
+    /// restarts the device; elsewhere the launcher reads the new profile's settings and data.
     fn update_profiles(&mut self) {
+        if let Some(op) = &self.profiles.op {
+            match op.rx.try_recv() {
+                Ok(done) => {
+                    self.profiles.op = None;
+                    let deleted = done.deleted && done.result.is_ok();
+                    if let Some(parental) = done.updated_parental {
+                        self.parental = parental;
+                    }
+                    self.profiles = done.refreshed;
+                    if deleted {
+                        self.close_profile();
+                    }
+                    match done.result {
+                        Ok(profile) => {
+                            let name = self.profile_label(&profile);
+                            self.toast(done.toast.fmt(self.lang(), &[&name]));
+                        }
+                        Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e])),
+                    }
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.profiles.op = None;
+                    self.profiles = ProfilesUi::read(&self.prefix);
+                    self.revision += 1;
+                }
+            }
+        }
         let Some(switch) = &mut self.profiles.switching else {
-            if !profiles::switch_restarts() {
+            if !profiles::switch_restarts() && self.profiles.op.is_none() && self.time - self.profiles.last_external_check >= 1.0 {
+                self.profiles.last_external_check = self.time;
                 let next = Profiles::new(self.prefix.clone()).next_id();
                 if next.is_some() && next != self.profiles.current {
                     self.reload_profile();
@@ -2136,10 +2372,13 @@ impl App {
         self.library = Library::new(self.prefix.clone());
         self.settings_path = crate::settings::settings_path(self.library.profile());
         self.settings = Settings::load(&self.settings_path);
+        self.print_prefs = print::Preferences::load(&print::Preferences::path(self.library.profile()));
         self.take_inbox_stars();
         self.apps_stamp = self.library.stamp();
         self.apps = self.library.scan();
-        self.apps_work = None;
+        self.apps_work = false;
+        self.apps_gen += 1;
+        self.fs_watch.set_profile(self.library.profile().to_path_buf());
         self.apps_revision += 1;
         self.services = ServicesUi::new(self.prefix.clone());
         self.services.send(ServiceOp::Refresh, self.time);
@@ -2147,6 +2386,7 @@ impl App {
         self.home_tile = 0;
         self.refocus_favorites(None);
         self.parental = Parental::load(&Parental::path_in(&self.prefix));
+        self.parental_work = None;
         self.enter_mode();
     }
 
@@ -2192,6 +2432,9 @@ impl App {
     }
 
     fn edit_profile(&mut self, item: &ItemId) {
+        if self.profiles.busy() || self.parental_work.is_some() {
+            return;
+        }
         let Some(editor) = &self.profile_editor else { return };
         let id = &editor.id;
         match item {
@@ -2214,7 +2457,7 @@ impl App {
             ItemId::ParentalApp(app) if editor.unlocked && self.parental.kids(id) => {
                 let mut next = self.parental.clone();
                 next.set_allowed(id, app, !self.parental.allowed(id, app));
-                self.save_parental(next);
+                self.start_parental_save(next, None, false);
             }
             _ => {}
         }
@@ -2223,7 +2466,7 @@ impl App {
     /// Stops the current profile's services on a worker thread, names the
     /// new profile for the next boot and, on Gizlet OS, restarts the device.
     fn switch_profile(&mut self, id: String, pin: Option<String>) {
-        if self.profiles.switching.is_some() {
+        if self.profiles.busy() || self.parental_work.is_some() {
             return;
         }
         if self.store.busy() {
@@ -2249,15 +2492,25 @@ impl App {
         self.profiles.switching = Some(ProfileSwitch { id, work: Some(work) });
     }
 
-    fn profile_changed(&mut self, result: Result<Profile, String>, done: T) {
-        self.profiles = ProfilesUi::read(&self.prefix);
-        match result {
-            Ok(profile) => {
-                let name = self.profile_label(&profile);
-                self.toast(done.fmt(self.lang(), &[&name]));
-            }
-            Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e])),
+    fn start_profile_op(
+        &mut self,
+        label: String,
+        toast: T,
+        deleted: bool,
+        work: impl FnOnce(PathBuf) -> (Result<Profile, String>, Option<Parental>) + Send + 'static,
+    ) {
+        if self.profiles.busy() {
+            return;
         }
+        let prefix = self.prefix.clone();
+        let (tx, rx) = mpsc::channel();
+        self.profiles.op = Some(ProfileOpWork { label, rx });
+        self.revision += 1;
+        std::thread::spawn(move || {
+            let (result, updated_parental) = work(prefix.clone());
+            let refreshed = ProfilesUi::read(&prefix);
+            let _ = tx.send(ProfileOpDone { result, toast, deleted, updated_parental, refreshed });
+        });
     }
 
     fn profile_items(&self, items: &mut Vec<Item>) {
@@ -2266,6 +2519,8 @@ impl App {
         if let Some(target) = self.profiles.switching_to() {
             let name = self.profile_label(target);
             items.push(Item::new(ItemId::None, T::ProfileSwitching.fmt(l, &[&name]), ItemValue::Busy));
+        } else if let Some(op) = &self.profiles.op {
+            items.push(Item::new(ItemId::None, op.label.clone(), ItemValue::Busy));
         }
         for profile in &self.profiles.list {
             let state = if self.profiles.current.as_deref() == Some(profile.id.as_str()) {
@@ -2402,9 +2657,7 @@ impl App {
                 if enabling {
                     next.set_child(&id, true);
                 }
-                if self.save_profile_controls(next, &id) {
-                    self.toast(self.t(T::PinSaved));
-                }
+                self.start_parental_save(next, Some(id), true);
             }
             keyboard::Pin::Unlock | keyboard::Pin::Toggle | keyboard::Pin::Switch(_) => {
                 if let Err(error) = self.parental.verify_pin(&self.prefix, &text) {
@@ -2433,38 +2686,58 @@ impl App {
         let id = editor.id.clone();
         let mut next = self.parental.clone();
         next.set_child(&id, !next.is_child(&id));
-        self.save_profile_controls(next, &id);
+        self.start_parental_save(next, Some(id), false);
     }
 
-    fn save_profile_controls(&mut self, next: Parental, id: &str) -> bool {
-        if !self.save_parental(next) {
-            return false;
+    /// Persists parental controls off the UI thread with file + dir `fsync`,
+    /// committing the new state and toast ONLY once durability succeeds.
+    fn start_parental_save(&mut self, next: Parental, profile_id: Option<String>, toast_pin_saved: bool) {
+        if self.parental_work.is_some() {
+            return;
         }
-        if self.profiles.current.as_deref() == Some(id) && self.kids != self.parental.kids(id) {
-            self.enter_mode();
-            if self.kids {
-                self.open_profile(id);
-            }
-        }
-        if let Some(editor) = &mut self.profile_editor {
-            editor.unlocked = true;
-        }
-        true
+        let path = Parental::path_in(&self.prefix);
+        let (tx, rx) = mpsc::channel();
+        self.parental_work = Some(rx);
+        self.revision += 1;
+        std::thread::spawn(move || {
+            let result = next.save(&path).map(|()| next).map_err(|e| e.to_string());
+            let _ = tx.send(ParentalSaveDone { result, profile_id, toast_pin_saved });
+        });
     }
 
-    /// Writes the parental controls, and uses them once written.
-    fn save_parental(&mut self, next: Parental) -> bool {
-        match next.save(&Parental::path_in(&self.prefix)) {
-            Ok(()) => {
-                self.parental = next;
+    fn poll_parental(&mut self) {
+        let Some(rx) = &self.parental_work else { return };
+        let done = match rx.try_recv() {
+            Ok(done) => done,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.parental_work = None;
                 self.revision += 1;
-                true
+                return;
             }
-            Err(e) => {
-                self.toast(T::Failed.fmt(self.lang(), &[&e.to_string()]));
-                false
+        };
+        self.parental_work = None;
+        match done.result {
+            Ok(next) => {
+                self.parental = next;
+                if let Some(id) = done.profile_id.as_deref() {
+                    if self.profiles.current.as_deref() == Some(id) && self.kids != self.parental.kids(id) {
+                        self.enter_mode();
+                        if self.kids {
+                            self.open_profile(id);
+                        }
+                    }
+                    if let Some(editor) = &mut self.profile_editor {
+                        editor.unlocked = true;
+                    }
+                }
+                if done.toast_pin_saved {
+                    self.toast(self.t(T::PinSaved));
+                }
             }
+            Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e])),
         }
+        self.revision += 1;
     }
 
     pub fn profile_details(&self) -> Vec<Item> {
@@ -2475,6 +2748,11 @@ impl App {
         let l = self.lang();
         let t = |k: T| k.get(l).to_string();
         let mut items = Vec::new();
+        if let Some(op) = &self.profiles.op {
+            items.push(Item::new(ItemId::None, op.label.clone(), ItemValue::Busy));
+        } else if self.parental_work.is_some() {
+            items.push(Item::new(ItemId::None, t(T::ParentalControls), ItemValue::Busy));
+        }
         if !current {
             items.push(Item::new(ItemId::ProfileSwitch, t(T::ProfileSwitch), ItemValue::Button));
         }
@@ -2606,6 +2884,10 @@ impl App {
                     }
                 }
                 if let Ok(c) = &s.clock {
+                    let old_zone = self.snapshot.as_ref().and_then(|old| old.clock.as_ref().ok()).map(|oc| oc.zone.as_str());
+                    if old_zone != Some(c.zone.as_str()) {
+                        clock::invalidate_tz();
+                    }
                     if self.zone_switching.as_deref() == Some(c.zone_selection()) {
                         self.zone_switching = None;
                     }
@@ -2615,6 +2897,22 @@ impl App {
                     self.store.report_device();
                 }
                 self.snapshot = Some(*s);
+            }
+            Event::Brightness { value, sets } => {
+                if let Some(snap) = &mut self.snapshot {
+                    if sets >= self.brightness_sent {
+                        snap.brightness = value;
+                        snap.brightness_sets = sets;
+                    }
+                }
+            }
+            Event::VolumeLevel { value, sets } => {
+                if let Some(snap) = &mut self.snapshot {
+                    if sets >= self.volume_sent {
+                        snap.volume = value;
+                        snap.volume_sets = sets;
+                    }
+                }
             }
             Event::Volume => self.sounds.push(Sfx::Volume),
             Event::WifiNetworks(result) => {
@@ -2713,9 +3011,12 @@ impl App {
 
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     pub fn hardware_volume(&mut self, step: u8) {
+        let level = f32::from(step) / 20.0;
+        self.volume_sent += 1;
         if let Some(snapshot) = self.snapshot.as_mut() {
-            snapshot.volume = Ok(f32::from(step) / 20.0);
+            snapshot.volume = Ok(level);
         }
+        self.system.sync_external_volume(level);
         self.sounds.push(Sfx::Volume);
         self.revision += 1;
     }
@@ -2981,42 +3282,12 @@ impl App {
         }
     }
 
-    /// Reads the inbox again on a background worker: the changes from a computer that
-    /// `gizlet-inbox.service` makes beside the Launcher at boot, which Home's banner and Settings → Store show.
+    /// Keeps inbox state current via the single resident `FsWatcher` thread.
+    /// On Linux, `inotify` pushes updates with zero idle polling; on desktop/tests
+    /// (or while an inbox plan is actively applying), checks run on the same resident thread.
     fn update_inbox(&mut self) {
-        if let Some(work) = &self.inbox.work {
-            match work.try_recv() {
-                Ok(poll) => {
-                    self.inbox.work = None;
-                    // Never let a stale worker result revert a summary we already dismissed for the same plan.
-                    let plan_id = poll.state.results.as_ref().map(|r| r.plan.as_str());
-                    let seen = match (&self.inbox.seen, poll.seen) {
-                        (Some(existing), None) if plan_id == Some(existing.as_str()) => Some(existing.clone()),
-                        (_, fresh) => fresh,
-                    };
-                    if self.inbox.state.as_ref() != Some(&poll.state) || self.inbox.seen != seen {
-                        let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
-                        self.adopt_inbox_changes();
-                        self.inbox.state = Some(poll.state);
-                        self.inbox.seen = seen;
-                        self.revision += 1;
-                        self.refocus(focused);
-                    } else if self.time >= self.inbox.stars_retry && poll.stars_waiting {
-                        // Stars the boot's inbox apply moved into this profile, or a computer left for the device.
-                        let focused = self.favorite_at_focus();
-                        self.take_inbox_stars();
-                        self.refocus_favorites(focused.as_deref());
-                        self.revision += 1;
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.inbox.work = None;
-                }
-            }
-        }
         // Settings → Store lists what the summary says; Home shows it for a while.
-        // Dismiss before spawning a new poll so the worker sees the updated `seen` marker.
+        // Dismiss before triggering a poll so the watcher sees the updated `seen` marker.
         if self.page() == Page::Settings && self.focused_category() == Category::Store {
             self.dismiss_inbox_summary();
         } else if self.page() == Page::Home && matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
@@ -3025,18 +3296,16 @@ impl App {
                 self.dismiss_inbox_summary();
             }
         }
-        if self.inbox.work.is_none() && (self.inbox.state.is_none() || self.time - self.inbox.checked >= INBOX_REFRESH) {
+        let periodic = if cfg!(target_os = "linux") && !cfg!(test) {
+            // Inotify handles idle updates; only re-poll slowly while actively applying.
+            matches!(self.inbox_banner(), Some(InboxBanner::Applying { .. })) && self.time - self.inbox.checked >= 5.0
+        } else {
+            self.time - self.inbox.checked >= INBOX_REFRESH
+        };
+        if self.inbox.work.is_none() && (self.inbox.state.is_none() || periodic) {
             self.inbox.checked = self.time;
-            let (send, work) = mpsc::channel();
-            let prefix = self.prefix.clone();
-            let profile = self.library.profile().to_path_buf();
-            std::thread::spawn(move || {
-                let state = inbox::state(&prefix);
-                let seen = inbox::summary_seen(&prefix);
-                let stars_waiting = inbox::stars_waiting(&prefix, &profile);
-                let _ = send.send(InboxPoll { state, seen, stars_waiting });
-            });
-            self.inbox.work = Some(work);
+            self.inbox.work = Some(());
+            self.fs_watch.check_inbox(self.library.profile().to_path_buf());
         }
     }
 
@@ -3063,6 +3332,9 @@ impl App {
             }
         }
         if self.settings.favorites != previous {
+            // Drain any queued async settings writes first so nothing in flight
+            // can overwrite these newly adopted favorites after inbox-stars is consumed.
+            self.bg_writer.flush();
             if let Err(error) = self.settings.save(&self.settings_path) {
                 eprintln!("Gizlet launcher: cannot save the inbox's stars: {error}");
                 self.settings.favorites = previous;
@@ -3438,17 +3710,11 @@ impl App {
         self.focus.item = self.service_items().iter().position(|item| item.id != ItemId::None).unwrap_or(1);
     }
 
-    /// Switches the system update channel, then checks what it offers.
+    /// Switches the system update channel off-thread; rechecks once persisted.
     fn switch_system_channel(&mut self) {
         let Some(updates) = &mut self.updates else { return };
-        if let Err(message) = updates.switch_channel() {
-            eprintln!("Gizlet OTA: {message}");
-            self.toast(message);
-            return;
-        }
-        if !self.waiting_for_site() {
-            let target = self.site_target();
-            if let Some(updates) = &mut self.updates { updates.check(target); }
+        if updates.switch_channel() {
+            self.revision += 1;
         }
     }
 
@@ -3596,6 +3862,9 @@ impl App {
     }
 
     fn settings_input(&mut self, input: &Input) {
+        if input.pressed.is_empty() {
+            return;
+        }
         // The web page's QR code covers the page until B or A.
         if self.remote.qr {
             if input.pressed(Action::B) || input.pressed(Action::A) || input.pressed(Action::Home) {
@@ -3604,6 +3873,7 @@ impl App {
             }
             return;
         }
+        self.revision += 1;
         for &a in &input.pressed {
             let items = self.settings_items(self.focused_category());
             if !self.focus.in_content {
@@ -3758,6 +4028,10 @@ impl App {
         };
         if let Some(i) = found {
             self.focus.item = i;
+        } else if !items.get(self.focus.item).is_some_and(Item::focusable) {
+            let sel = self.focus.item;
+            let best = (0..items.len()).filter(|&i| items[i].focusable()).min_by_key(|&i| i.abs_diff(sel));
+            self.focus.item = best.unwrap_or(0);
         }
     }
 
@@ -3789,10 +4063,10 @@ impl App {
 
     fn cycle_sleep_after(&mut self, charging: bool, step: i32) {
         self.power.cycle(charging, step);
-        if let Err(e) = self.power.save() {
-            let msg = T::Failed.fmt(self.lang(), &[&e.to_string()]);
-            self.toast(msg);
-        }
+        self.bg_writer.write_atomic(
+            self.power.file_path().to_path_buf(),
+            self.power.render().into_bytes(),
+        );
     }
 
     /// A sleep choice as shown: minutes, or never.
@@ -3926,8 +4200,8 @@ impl App {
                 let current = self.snapshot.as_ref().map(|s| s.hostname.clone()).unwrap_or_default();
                 self.keyboard = Some(Keyboard::hostname(self.t(T::HostnameTitle).into(), &current));
             }
-            ItemId::Profile(id) if self.profiles.switching.is_none() => self.open_profile(id),
-            ItemId::ProfileCreate if !self.kids && self.profiles.switching.is_none() => {
+            ItemId::Profile(id) if !self.profiles.busy() => self.open_profile(id),
+            ItemId::ProfileCreate if !self.kids && !self.profiles.busy() => {
                 self.keyboard = Some(Keyboard::profile_name(self.t(T::ProfileNameTitle).into(), None, ""));
             }
             ItemId::Profile(_) | ItemId::ProfileCreate => {}
@@ -4196,16 +4470,20 @@ impl App {
                         }
                         DialogAction::ProfileSwitch(id) => self.switch_profile(id, None),
                         DialogAction::ProfileDelete(id) => {
-                            let result = Profiles::new(self.prefix.clone()).delete(&id);
-                            if result.is_ok() {
-                                self.close_profile();
-                                if self.parental.is_child(&id) {
-                                    let mut next = self.parental.clone();
+                            let label = self.t(T::Delete).to_string();
+                            let parental = self.parental.clone();
+                            self.start_profile_op(label, T::ProfileDeleted, true, move |prefix| {
+                                let result = Profiles::new(prefix.clone()).delete(&id);
+                                let mut updated_parental = None;
+                                if result.is_ok() && parental.is_child(&id) {
+                                    let mut next = parental;
                                     next.set_child(&id, false);
-                                    self.save_parental(next);
+                                    if next.save(&Parental::path_in(&prefix)).is_ok() {
+                                        updated_parental = Some(next);
+                                    }
                                 }
-                            }
-                            self.profile_changed(result, T::ProfileDeleted);
+                                (result, updated_parental)
+                            });
                         }
                         DialogAction::PrinterTestPage(name) => self.print_op(printers::Op::TestPage(name), self.t(T::PrintTestPage).into()),
                         DialogAction::PrinterDefault(name) => {
@@ -4338,12 +4616,16 @@ impl App {
                     self.print_op(printers::Op::AddUri(uri), label);
                 }
                 keyboard::Purpose::ProfileName(None) => {
-                    let result = Profiles::new(self.prefix.clone()).create(&text);
-                    self.profile_changed(result, T::ProfileCreated);
+                    let label = self.t(T::ProfileCreate).to_string();
+                    self.start_profile_op(label, T::ProfileCreated, false, move |prefix| {
+                        (Profiles::new(prefix).create(&text), None)
+                    });
                 }
                 keyboard::Purpose::ProfileName(Some(id)) => {
-                    let result = Profiles::new(self.prefix.clone()).rename(&id, &text);
-                    self.profile_changed(result, T::ProfileRenamed);
+                    let label = self.t(T::ProfileRename).to_string();
+                    self.start_profile_op(label, T::ProfileRenamed, false, move |prefix| {
+                        (Profiles::new(prefix).rename(&id, &text), None)
+                    });
                 }
                 keyboard::Purpose::ParentPin(pin) => self.pin_entered(pin, text),
                 keyboard::Purpose::SshPassword if text.is_empty() => {}
@@ -4425,11 +4707,10 @@ impl App {
         let old_target = self.site_target();
         let mut preferences = self.site_preferences.clone();
         change(&mut preferences);
-        if let Err(error) = preferences.save(&self.prefix) {
-            self.toast(T::Failed.fmt(self.lang(), &[&error.to_string()]));
-            return;
-        }
-        self.site_preferences = preferences;
+        self.site_preferences = preferences.clone();
+        sites::invalidate_site_cache();
+        let prefix = self.prefix.clone();
+        self.bg_writer.run_job(move || preferences.save(&prefix));
         if old_target != self.site_target() {
             self.refresh_store_site();
         }
@@ -5207,15 +5488,24 @@ impl App {
                 ota::Channel::Stable => T::ChannelStable,
                 ota::Channel::Dev => T::ChannelDev,
             };
-            let id = if updates.installing() { ItemId::None } else { ItemId::SystemChannel };
+            let id = if updates.installing() || updates.action_in_flight() { ItemId::None } else { ItemId::SystemChannel };
             items.push(Item::new(id, t(T::SystemChannel), ItemValue::Choice(t(name).into())));
             // Back on stable, a development Launcher runs until the next boot starts the newest stable one.
             let running_dev = ota::version(&installed.launcher).is_some_and(|v| v.channel() == ota::Channel::Dev);
-            if channel == ota::Channel::Stable && running_dev && installed.pending.is_none() {
+            if channel == ota::Channel::Stable && running_dev && installed.pending.is_none() && !updates.action_in_flight() {
                 items.push(Item::notice(t(T::SystemChannelRestart), ""));
                 items.push(Item::new(ItemId::RestartUpdate, t(T::OtaRestart), ItemValue::Button));
                 return;
             }
+        }
+        if let Some(action) = updates.action_busy {
+            let busy_label = match action {
+                UpdateAction::Starting => t(T::OtaDownload),
+                UpdateAction::Cancelling => t(T::OtaCancelling),
+                UpdateAction::SwitchingChannel => t(T::OtaChecking),
+            };
+            items.push(Item::new(ItemId::None, busy_label, ItemValue::Busy));
+            return;
         }
         if let Some(job) = updates.job.as_ref().filter(|_| updates.installing()) {
             items.push(Item::info(t(T::OtaMirror), &job.host));
@@ -5657,8 +5947,10 @@ mod tests {
         assert_eq!(app.settings.theme, Theme::Light, "Right is light");
         app.settings_input(&press(Action::Right));
         assert_eq!(app.settings.theme, Theme::Light);
+        app.flush_saves();
         assert_eq!(App::with_prefix(prefix.clone(), None).settings.theme, Theme::Light, "kept across a restart");
         app.settings_input(&press(Action::Left));
+        app.flush_saves();
         assert_eq!(App::with_prefix(prefix.clone(), None).settings.theme, Theme::Dark);
         assert!(app.focus.in_content, "Left changes the focused row, it does not close the category");
         let _ = std::fs::remove_dir_all(prefix);
@@ -5747,6 +6039,7 @@ mod tests {
         assert!(items.contains(&Item::new(ItemId::AiTest, app.t(T::AiTest), ItemValue::Button)));
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::AiGateway), ItemValue::WideInfo("http://127.0.0.1:8766/v1".into()))));
         app.activate(&off);
+        app.flush_saves();
         assert!(gizlet_launcher::ai::AiSettings::load(&prefix).enabled, "a device setting the gateway reads");
         assert!(app.settings_items(Category::Account).contains(&Item::new(ItemId::AiEnabled, app.t(T::AiAllow), ItemValue::Toggle(true))));
         assert!(App::with_prefix(prefix.clone(), None).ai.enabled, "kept across a restart");
@@ -5855,7 +6148,7 @@ mod tests {
         assert!(app.animating());
         send.send(UpdateEvent::Checked(Ok(None))).unwrap();
         let updates = app.updates.as_mut().unwrap();
-        assert!(updates.poll());
+        assert!(updates.poll().changed);
         updates.apply_job(Some(ota_job(jobs::State::Working { phase: ota::Progress::Runtime(50), cancelling: false })));
         assert!(!app.animating());
         app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Working { phase: ota::Progress::Verify, cancelling: false })));
@@ -5877,6 +6170,12 @@ mod tests {
         let device = Device { name: "Office Laser".into(), formats: vec!["application/pdf".into()], ..Device::default() };
         Spool::new(&prefix).add_printer("Office Laser", "ipp://office.invalid:631/ipp/print", device).unwrap();
         app.printers.refresh(0.0, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.printers.refreshing() && std::time::Instant::now() < deadline {
+            app.printers.poll(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.printers.refreshing(), "async printer refresh finished");
         let items = app.settings_items(Category::Printers);
         let printer = items.iter().find(|i| i.id == ItemId::Printer("Office_Laser".into())).expect("the printer is listed");
         assert_eq!(printer.label, "Office Laser");
@@ -5886,6 +6185,7 @@ mod tests {
         let paper = items.iter().find(|i| i.id == ItemId::PrintPaper).unwrap().clone();
         assert_eq!(paper.value, ItemValue::Choice(print::media::label("iso_a4_210x297mm", zh)));
         app.activate(&paper);
+        app.flush_saves();
         let items = app.settings_items(Category::Printers);
         let paper = items.iter().find(|i| i.id == ItemId::PrintPaper).unwrap();
         assert_eq!(paper.value, ItemValue::Choice(print::media::label("na_letter_8.5x11in", zh)));
@@ -6426,6 +6726,7 @@ mod tests {
             *action == DialogAction::SiteMirror(Some("jp.gizlet.io".into()))
         }).unwrap();
         app.dialog_input(&confirm);
+        app.flush_saves();
 
         let mut app = App::with_prefix(prefix.clone(), None);
         assert_eq!(app.site_host(), "jp.gizlet.io");
@@ -6439,6 +6740,7 @@ mod tests {
         app.choose_site_region();
         app.dialog.as_mut().unwrap().focus = 0;
         app.dialog_input(&confirm);
+        app.flush_saves();
         assert_eq!(App::with_prefix(prefix.clone(), None).site_host(), sites::DEFAULT_HOST);
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -6724,7 +7026,7 @@ mod tests {
         assert!(!app.follows_dev(stored));
         app.focus.item = app.app_items().iter().position(|item| item.id == ItemId::PackageChannel(stored.into(), Channel::Dev)).unwrap();
         app.handle_input(&press(Action::A), 0.01);
-        wait_for(&mut app, |app| app.follows_dev(stored));
+        wait_for(&mut app, |app| app.follows_dev(stored) && !app.store.busy());
         assert_eq!(radios(&app), [(Channel::Stable, false), (Channel::Dev, true)]);
         let origins: serde_json::Value = serde_json::from_slice(&std::fs::read(prefix.join("device/store/origins.json")).unwrap()).unwrap();
         assert_eq!(origins[stored]["channel"], "dev", "for every profile, beside where it came from");
@@ -7004,10 +7306,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(prefix);
     }
 
+    fn drain_parental(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.saving_parental() && std::time::Instant::now() < deadline {
+            app.update(&Input::default(), 0.01);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.saving_parental(), "async parental fsync did not complete");
+    }
+
     fn choose_detail(app: &mut App, id: ItemId) {
         assert_eq!(app.page(), Page::ProfileDetails);
         app.focus.item = app.profile_details().iter().position(|item| item.id == id).unwrap();
         app.update(&press(Action::A), 0.01);
+        drain_parental(app);
     }
 
     #[cfg(not(feature = "gizlet-os"))]
@@ -7034,6 +7346,7 @@ mod tests {
         assert!(app.kids);
         choose_detail(&mut app, ItemId::ParentalEnabled);
         submit(&mut app, "2468");
+        drain_parental(&mut app);
         assert_eq!(app.page(), Page::Home);
         assert!(!Parental::load(&Parental::path_in(&prefix)).kids(&kid));
         let _ = std::fs::remove_dir_all(prefix);
@@ -7082,6 +7395,7 @@ mod tests {
         assert_eq!(app.keyboard.as_ref().map(|k| k.purpose.clone()), Some(keyboard::Purpose::ParentPin(keyboard::Pin::New)), "a mismatch starts again");
         submit(&mut app, "1357");
         submit(&mut app, "1357");
+        drain_parental(&mut app);
         assert!(app.parental.check_pin("1357"));
         assert!(Parental::load(&Parental::path_in(&prefix)).check_pin("1357"), "saved");
 
@@ -7298,6 +7612,7 @@ mod tests {
         let q_idx = display_casting.iter().position(|i| i.id == ItemId::CastQuality).unwrap();
         app.focus.item = q_idx;
         app.settings_input(&press(Action::Right));
+        app.flush_saves();
         assert_eq!(app.cast.config.quality, CastQuality::Standard);
         assert_eq!(CastConfig::load(&prefix).quality, CastQuality::Standard);
 
@@ -7305,6 +7620,7 @@ mod tests {
         app.focus.item = a_idx;
         app.settings_input(&press(Action::Right));
         app.update_cast();
+        app.flush_saves();
         assert_eq!(app.cast.config.audio_mode, CastAudioMode::Both);
         assert_eq!(CastConfig::load(&prefix).audio_mode, CastAudioMode::Both);
         assert!(app.take_audio_reset(), "switching cast audio mode resets open audio player");
