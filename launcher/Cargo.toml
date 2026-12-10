@@ -30,7 +30,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-graceful", "http1"] }
 qrcodegen = "1.8"
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.5.0" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.5.1" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -9,7 +9,9 @@ fi
 # The kernel prints on UART2 only, and the LCD's console has no cursor, so the
 # boot splash (gizlet-splash) starts on a black screen. fbcon still binds fb0:
 # fbcon=map:1 skips the kernel's first modeset and leaves the R36MAX2 black.
-setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro"
+# Power down RK817's audio path 150 ms after PCM close (Linux defaults to 5 s)
+# so idle DAC/amp noise stops quickly after short UI sounds or game exit.
+setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150"
 if test -e mmc 1:1 diag-safe; then
     setenv bootargs "${bootargs} initcall_blacklist=cpufreq_dt_platdev_init"
 fi

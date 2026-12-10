@@ -241,7 +241,7 @@ override=$1; missing=$2; diag_safe=$3
         assert result.stdout.splitlines() == [
             "save-emmc",
             f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {profile['dtb']}",
-            f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={profile['root']} rootfstype=squashfs rootwait ro",
+            f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={profile['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
         ], (signals, override, result.stdout)
     # diag-safe disables cpufreq-dt and locks TF1 (/mmc@ff370000) to 3.3 V before booti.
     safe = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "", "1"],
@@ -257,7 +257,7 @@ override=$1; missing=$2; diag_safe=$3
         "fdt rm /mmc@ff370000 sd-uhs-sdr25",
         "fdt rm /mmc@ff370000 sd-uhs-sdr12",
         "fdt set /mmc@ff370000 no-1-8-v",
-        f"boot {fallback['name']} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={fallback['root']} rootfstype=squashfs rootwait ro initcall_blacklist=cpufreq_dt_platdev_init",
+        f"boot {fallback['name']} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={fallback['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 initcall_blacklist=cpufreq_dt_platdev_init",
     ], safe.stdout
 
 
