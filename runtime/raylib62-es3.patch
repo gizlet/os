@@ -36,9 +36,10 @@ is set while keeping DISPLAY/DRM/EGL/ERROR diagnostics intact.
      va_list args;
      va_start(args, text);
  
+
 --- a/src/platforms/rcore_drm.c
 +++ b/src/platforms/rcore_drm.c
-@@ -733,6 +733,27 @@
+@@ -733,16 +733,62 @@
      // Buffers are released after the flip completes (via page_flip_handler), ensuring they're no longer in use
      // Prevents the GPU from writing to a buffer being scanned out
      if (boToRelease) gbm_surface_release_buffer(platform.gbmSurface, boToRelease);
@@ -66,7 +67,7 @@ is set while keeping DISPLAY/DRM/EGL/ERROR diagnostics intact.
  }
  
  // Swap implementation with proper caching
-@@ -740,9 +761,34 @@
+ void SwapScreenBuffer()
  {
 -    if (!crtcSet || !platform.gbmSurface) return;
 +    if (!platform.gbmSurface) return;
@@ -166,7 +167,8 @@ is set while keeping DISPLAY/DRM/EGL/ERROR diagnostics intact.
  }
  
  #else // !SUPPORT_DRM_CACHE
-@@ -1166,12 +1207,31 @@
+@@ -1165,20 +1206,39 @@
+     //----------------------------------------------------------------------------
      FLAG_SET(CORE.Window.flags, FLAG_FULLSCREEN_MODE);
  
 +    drmModeRes *res = NULL;
@@ -202,7 +204,6 @@ is set while keeping DISPLAY/DRM/EGL/ERROR diagnostics intact.
  
 -    drmModeRes *res = NULL;
      if ((platform.fd == -1) || ((res = drmModeGetResources(platform.fd)) == NULL))
-@@ -1178,7 +1238,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open platform-gpu-card, trying card1");
