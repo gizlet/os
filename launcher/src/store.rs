@@ -1225,6 +1225,10 @@ impl Store {
             None => Channel::Stable,
             Some(name) => Channel::parse(name).ok_or_else(|| Error::Other(format!("{name:?} is not a channel")))?,
         };
+        // The record says which release this is: only that release's bytes are recorded as it.
+        if sha256_file(file).map_err(other)? != sha256 {
+            return Err(Error::Other("the package does not match the SHA-256 its origin names".into()));
+        }
         let _lock = self.lock(library)?;
         let manifest = apps::package_manifest(file).map_err(Error::Other)?;
         if manifest.version != origin.version {
@@ -1949,6 +1953,7 @@ mod tests {
             FileOrigin { repo: "example.com/a/b".into(), ..mine.clone() },
             FileOrigin { sha256: "00".into(), ..mine.clone() },
             FileOrigin { channel: Some("nightly".into()), ..mine.clone() },
+            FileOrigin { sha256: "0".repeat(64), ..mine.clone() },
         ] {
             store.install_file_from(&library, &pkg, &bad).unwrap_err();
         }

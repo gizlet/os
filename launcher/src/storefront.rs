@@ -1532,6 +1532,12 @@ impl Storefront {
         self.origins.get(id).map(|o| o.channel)
     }
 
+    /// The channel the Store follows for `id` when the installed copy came from `repo`; none for a
+    /// copy from a file or another repository, which installing from `repo` would replace.
+    pub fn channel_from(&self, id: &str, repo: &str) -> Option<Channel> {
+        self.origins.get(id).filter(|o| o.repo.eq_ignore_ascii_case(repo)).map(|o| o.channel)
+    }
+
     /// Something is installing, updating or removing, or waits to.
     pub fn busy(&self) -> bool {
         self.job.is_some() || !self.queue.is_empty()
@@ -2044,6 +2050,8 @@ mod tests {
         assert!(s.queue.is_empty(), "the other repository's record is not switched");
         assert_eq!(s.offers(Some(Kind::App)), [Offer::Install(Channel::Dev), Offer::Open, Offer::Uninstall, Offer::Channel(Some(Channel::Dev))]);
         assert_eq!(s.origins["dev.a"].channel, Channel::Stable);
+        // The page shows this gizlet's versions for the channel chosen here, not the other copy's.
+        assert_eq!((s.channel_of("dev.a"), s.channel_from("dev.a", "github.com/o/a"), s.channel_from("dev.a", "github.com/Them/A")), (Some(Channel::Stable), None, Some(Channel::Stable)));
         // Installed as a service, which this app does not replace: nothing to choose.
         assert_eq!(s.offers(Some(Kind::Service)), [Offer::Manage, Offer::Uninstall]);
         s.switch_detail_channel(Some(Kind::Service), "A").unwrap();

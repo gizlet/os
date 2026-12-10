@@ -156,7 +156,9 @@ fn progress_pie(p: &Painter, cx: f32, cy: f32, r: f32, status: JobStatus) {
 /// once installed from it, else the one chosen on the page.
 fn shown_version(app: &App, g: &Summary) -> Option<String> {
     let Some(channels) = &g.channels else { return g.version.clone() };
-    let channel = app.store.channel_of(&g.id).filter(|_| app.installed_kind(&g.id).is_some()).unwrap_or_else(|| app.store.detail_channel());
+    // The channel followed for the copy installed from this gizlet; else, as for a copy from elsewhere
+    // that Install replaces, the one chosen on the page.
+    let channel = app.store.channel_from(&g.id, &g.repo).filter(|_| app.installed_kind(&g.id).is_some()).unwrap_or_else(|| app.store.detail_channel());
     channels.version(channel).map(str::to_owned).or_else(|| g.version.clone())
 }
 
