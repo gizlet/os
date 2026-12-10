@@ -660,6 +660,13 @@ impl Storefront {
         }
     }
 
+    /// The site no longer knows the device's session, as another part of the
+    /// Launcher found: it is signed out, with nothing to end.
+    pub fn forget_account(&mut self) {
+        self.account_seq += 1;
+        self.account = None;
+    }
+
     /// Forgets the session at once, then ends it on the site in the background.
     pub fn sign_out(&mut self) {
         self.cancel_sign_in();
@@ -2136,6 +2143,7 @@ mod tests {
             origin: "https://gizlet.io".into(),
             name: "Idy".into(),
             email: "idy@example.com".into(),
+            user_id: "u-idy".into(),
             expires_at: None,
         };
         s.account = Some(account.clone());

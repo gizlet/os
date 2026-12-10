@@ -209,16 +209,33 @@ fn signing_in_names_the_device_and_its_downloads() {
     assert_eq!(account["origin"], origin);
     assert_eq!(account["expires_at"], 4_071_006_245u64, "when the site said the session ends");
     // Signed in, the device tells its account what it is, as Settings → System shows it.
-    let this_device = serde_json::to_value(gizlet_launcher::store::DeviceInfo::detect()).unwrap();
+    let mut this_device = serde_json::to_value(gizlet_launcher::store::DeviceInfo::detect()).unwrap();
     assert_eq!(this_device["name"], gizlet_launcher::machine::hostname().trim());
+    this_device.as_object_mut().unwrap().remove("lan");
+    // And how computers of the account reach it over Wi-Fi: the LAN key made at sign-in, and the switch, off on a computer.
+    let key = gizlet_launcher::remote::lan::Identity::load(&dir.0).expect("a LAN key made at sign-in").key();
+    let reportable = gizlet_launcher::remote::lan::valid_host(&gizlet_launcher::remote::lan_host());
     let reports = || {
         requests("/api/v1/me/device").iter().map(|r| {
             assert_eq!(r.method, "PUT");
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&r.body).unwrap(), this_device);
+            let mut body = serde_json::from_str::<serde_json::Value>(&r.body).unwrap();
+            let lan = body.as_object_mut().unwrap().remove("lan").expect("lan, null or not");
+            assert_eq!(body, this_device);
+            if reportable {
+                let reported = lan["key"].as_str().unwrap_or("");
+                assert!(reported.len() == 64 && reported.bytes().all(|b| b.is_ascii_hexdigit()), "{lan}");
+                assert_eq!(lan["access"].as_bool(), Some(false), "{lan}");
+            } else {
+                assert!(lan.is_null(), "{lan}");
+            }
             r.headers.get("authorization").cloned().unwrap_or_default()
         }).collect::<Vec<_>>()
     };
     assert_eq!(reports(), ["Bearer session-1"]);
+    if reportable {
+        let first: serde_json::Value = serde_json::from_str(&requests("/api/v1/me/device")[0].body).unwrap();
+        assert_eq!(first["lan"]["key"].as_str(), Some(key.as_str()), "the key it keeps is the one it reported");
+    }
     let again = cli(&dir.0, &origin, &["store", "login"], &[]);
     assert!(String::from_utf8_lossy(&again.stdout).contains(&format!("signed in to {origin} as Mae")), "{again:?}");
     assert_eq!(requests("/api/v1/auth/device/code").len(), 1);

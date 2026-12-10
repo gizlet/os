@@ -84,12 +84,14 @@ PROFILE is a profile's ID or name.
   inbox status           show the changes waiting there and how the latest
                          ones went
 
-  remote                 show Remote Connection: the switch, the service
-                         and its addresses
-  remote on|off          turn the web page for debugging this device from
-                         a browser on the local network on or off; anyone
-                         there can use it while it is on, with no sign-in
-  remote serve           run the web page here (gizlet-remote.service does)
+  remote                 show Remote Connection's Wi-Fi Access: the switch,
+                         the account, the service, its addresses and the
+                         computers and browsers connected
+  remote on|off          turn Wi-Fi Access on or off: the web page and API
+                         for computers and browsers signed in to this
+                         device's Gizlet account (sign in first)
+  remote disconnect ID   end a connected computer's or browser's session
+  remote serve           run the service here (gizlet-remote.service does)
 
 Apps install in <prefix>/device/packages/apps/<ID> and services in
 <prefix>/device/packages/services/<ID>, for every profile. Each profile keeps
@@ -209,24 +211,42 @@ fn ai(library: &Library, args: &[String]) -> Result<(), String> {
     }
 }
 
-/// `gizlet remote ...`: Remote Connection, the web page for debugging this device.
+/// `gizlet remote ...`: Remote Connection's Wi-Fi Access, the web page and
+/// API for computers and browsers of the account this device is signed in to.
 fn remote(library: &Library, args: &[String]) -> Result<(), String> {
-    use crate::remote::{self, RemoteSettings, Status};
+    use crate::remote::{self, lan, RemoteSettings, Status};
     let prefix = library.prefix();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         [] | ["status"] => {
             let on = RemoteSettings::load(prefix).enabled;
-            println!("web remote: {}", if on { "on" } else { "off" });
+            println!("wi-fi access: {}", if on { "on" } else { "off" });
+            match remote::store(prefix).account() {
+                Some(account) => println!("account: {}", account.label()),
+                None => println!("account: signed out; `gizlet store login` to use Wi-Fi Access"),
+            }
+            if let Some(identity) = lan::Identity::load(prefix) {
+                println!("key: {}", identity.key());
+            }
             match Status::read(prefix) {
                 Some(status) => {
-                    println!("service: running, port {} (pid {})", status.port, status.pid);
+                    match status.tls_port {
+                        Some(tls) => println!("service: running, port {} and https {tls} (pid {})", status.port, status.pid),
+                        None => println!("service: running, port {} (pid {})", status.port, status.pid),
+                    }
                     let (urls, local) = remote::urls(&status, &crate::machine::hostname());
                     for url in urls.iter().chain(local.iter()) {
                         println!("address: {url}");
                     }
                     if urls.is_empty() {
                         println!("address: none until a network connects");
+                    }
+                    for client in remote::clients(prefix) {
+                        let kind = match client.kind {
+                            lan::ClientKind::Desktop => "computer",
+                            lan::ClientKind::Browser => "browser",
+                        };
+                        println!("client: {} {kind} {}", client.id, client.label());
                     }
                 }
                 None => println!("service: not running"),
@@ -235,6 +255,9 @@ fn remote(library: &Library, args: &[String]) -> Result<(), String> {
         }
         ["on" | "off"] => {
             let enabled = args[0] == "on";
+            if enabled && !remote::signed_in(prefix) {
+                return Err("sign in first: `gizlet store login`; Wi-Fi Access is only for this device's own Gizlet account".into());
+            }
             if cfg!(feature = "gizlet-os") {
                 remote::set_enabled(prefix, enabled)?;
             } else {
@@ -244,12 +267,20 @@ fn remote(library: &Library, args: &[String]) -> Result<(), String> {
                     remote::stop_local(prefix);
                 }
             }
-            println!("web remote: {}", if enabled { "on: anyone on this network can use it" } else { "off" });
+            println!("wi-fi access: {}", if enabled { "on: for computers and browsers signed in to this device's Gizlet account" } else { "off" });
+            Ok(())
+        }
+        ["disconnect", id] => {
+            if !remote::clients(prefix).iter().any(|c| c.id == *id) {
+                return Err(format!("no client {id} is connected; `gizlet remote` lists them"));
+            }
+            remote::disconnect(prefix, id)?;
+            println!("disconnected {id}");
             Ok(())
         }
         // The ExecStart of gizlet-remote.service.
         ["serve"] => remote::serve(prefix.to_path_buf()),
-        _ => Err(format!("usage: gizlet remote [status|on|off|serve]\n{USAGE}")),
+        _ => Err(format!("usage: gizlet remote [status|on|off|disconnect ID|serve]\n{USAGE}")),
     }
 }
 
@@ -543,10 +574,20 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
             println!("open {} and enter the code {}", code.verification_uri, code.user_code);
             let account = store.sign_in(&code, &|| false).map_err(fail)?;
             println!("signed in as {} <{}>", account.label(), account.email);
+            // Wi-Fi Access is on once signed in, until switched off.
+            if cfg!(feature = "gizlet-os") {
+                match crate::remote::set_enabled(library.prefix(), true) {
+                    Ok(()) => println!("wi-fi access: on"),
+                    Err(error) => eprintln!("gizlet: cannot start Wi-Fi Access: {error}"),
+                }
+            }
             Ok(())
         }
         ["logout"] => {
             store.sign_out();
+            if cfg!(feature = "gizlet-os") {
+                let _ = crate::remote::stop();
+            }
             println!("signed out");
             Ok(())
         }
@@ -609,7 +650,7 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
                 eprintln!("gizlet: cannot resume printing: {error}");
             }
             // The AI gateway runs whatever services are installed, and Remote
-            // Connection whenever its switch is on.
+            // Connection whenever the device is signed in and its switch is on.
             if cfg!(feature = "gizlet-os") {
                 if let Err(error) = crate::ai::ensure_running(library.prefix()) {
                     eprintln!("gizlet: cannot start the AI gateway: {error}");

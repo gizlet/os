@@ -91,7 +91,7 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
         x -= 22.0;
     }
 
-    // Remote Connection's web page: anyone on the network can use it while this shows.
+    // Wi-Fi Access: computers and browsers of the handheld's account can use it while this shows.
     if app.remote.running() {
         x -= 28.0;
         globe(p, x + 14.0, cy, 26.0, pal.primary);

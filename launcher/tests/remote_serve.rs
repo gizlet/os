@@ -1,17 +1,32 @@
 //! Remote Connection's service end to end, as a computer's Launcher runs it:
-//! `gizlet remote serve` on loopback with a scratch data root. Its status
-//! file, absolute paths and links, an upload that loses its connection and
-//! goes on, ranges, a folder as a zip, renaming, deleting, another page
-//! refused, installing and uninstalling a package with the Launcher told, a
-//! service's controls, and the unfinished upload deleted on SIGTERM.
+//! `gizlet remote serve` on loopback with a scratch data root, and a fake
+//! gizlet.io (`GIZLET_MIRROR`) that lists its ticket keys, knows the
+//! account and hears what the device says of itself.
+//!
+//! Wi-Fi Access: nothing without a session, a browser signed in through the
+//! site with its cookie, a computer over HTTPS pinned to the key the device
+//! reported, tickets for another handheld, account or client, used twice or
+//! unsigned refused, clients listed and disconnected, and a sign-out that
+//! stops the service. Then, signed in: its status file, absolute paths and
+//! links, an upload that loses its connection and goes on, ranges, a folder
+//! as a zip, renaming, deleting, another page refused, installing and
+//! uninstalling a package with the Launcher told, a service's controls, and
+//! the unfinished upload deleted on SIGTERM.
 #![cfg(all(unix, not(feature = "gizlet-os")))]
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// The browser session every request of the file and program part carries.
+static COOKIE: Mutex<Option<String>> = Mutex::new(None);
 
 struct TestDir(PathBuf);
 
@@ -24,6 +39,7 @@ impl Drop for TestDir {
 struct Service {
     child: Child,
     port: u16,
+    tls_port: u16,
 }
 
 impl Drop for Service {
@@ -34,21 +50,28 @@ impl Drop for Service {
 }
 
 impl Service {
-    fn start(prefix: &Path) -> Service {
-        let child = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"))
+    fn command(prefix: &Path, site: u16) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
+        command
             .args(["remote", "serve"])
             .env("GIZLET_PREFIX", prefix)
+            .env("GIZLET_MIRROR", format!("http://127.0.0.1:{site}"))
             .env("GIZLET_REMOTE_PORT", "0")
+            .env("GIZLET_REMOTE_TLS_PORT", "0")
             .env("GIZLET_REMOTE_HOST", "127.0.0.1")
-            .env("GIZLET_SESSION_LOG", prefix.join("session.log"))
-            .spawn()
-            .unwrap();
+            .env("GIZLET_SESSION_LOG", prefix.join("session.log"));
+        command
+    }
+
+    fn start(prefix: &Path, site: u16) -> Service {
+        let child = Service::command(prefix, site).spawn().unwrap();
         // The service says where it listens once it does.
         let status = prefix.join("run/remote.json");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(port) = std::fs::read(&status).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v["port"].as_u64()) {
-                return Service { child, port: port as u16 };
+            let ports = std::fs::read(&status).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| Some((v["port"].as_u64()?, v["tls_port"].as_u64()?)));
+            if let Some((port, tls_port)) = ports {
+                return Service { child, port: port as u16, tls_port: tls_port as u16 };
             }
             assert!(Instant::now() < deadline, "the service never wrote {}", status.display());
             std::thread::sleep(Duration::from_millis(50));
@@ -72,10 +95,40 @@ impl Reply {
     }
 }
 
-/// One request on its own connection; `cut` sends only that much of the body and hangs up.
+/// One request on its own connection, with the browser session once there
+/// is one; `cut` sends only that much of the body and hangs up.
 fn request(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8], cut: Option<usize>) -> Option<Reply> {
+    let cookie = COOKIE.lock().unwrap().clone();
+    let mut all: Vec<(&str, &str)> = headers.to_vec();
+    if let Some(cookie) = cookie.as_deref().filter(|_| !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie"))) {
+        all.push(("Cookie", cookie));
+    }
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    exchange(&mut stream, port, method, path, &all, body, cut)
+}
+
+/// One request over HTTPS, accepting only the certificate whose key is `key`, as computers do.
+#[allow(deprecated)]
+fn https(port: u16, key: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Reply, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(Pinned { key: key.to_string(), provider: provider.clone() });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into());
+    let connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut stream = rustls::StreamOwned::new(connection, socket);
+    stream.conn.complete_io(&mut stream.sock).map_err(|e| e.to_string())?;
+    Ok(exchange(&mut stream, port, method, path, headers, body, None).unwrap())
+}
+
+fn exchange(stream: &mut impl ReadWrite, port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8], cut: Option<usize>) -> Option<Reply> {
     let mut head = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\nX-Gizlet-Client: 1a2b\r\n", body.len());
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
         head.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
@@ -90,8 +143,18 @@ fn request(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: 
         return None;
     }
     stream.write_all(body).unwrap();
+    stream.flush().unwrap();
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
+    // A TLS peer that closes without close_notify still sent the whole answer.
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => panic!("reading the answer: {e}"),
+        }
+    }
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
     let head = String::from_utf8_lossy(&raw[..split]).into_owned();
     let mut body = raw[split + 4..].to_vec();
@@ -115,6 +178,192 @@ fn dechunk(mut data: &[u8]) -> Vec<u8> {
         }
         out.extend_from_slice(&data[..size]);
         data = &data[size + 2..];
+    }
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+/// Accepts the certificate whose SubjectPublicKeyInfo hashes to the key the
+/// handheld reported, and nothing else: no CA, no name, no dates.
+#[derive(Debug)]
+struct Pinned {
+    key: String,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if hex(&spki_of(end_entity)) == self.key {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("not the handheld's key".into()))
+        }
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// A DER element: its tag, content and the rest after it.
+fn der(data: &[u8]) -> (u8, &[u8], &[u8], &[u8]) {
+    let (len, at) = if data[1] < 0x80 {
+        (data[1] as usize, 2)
+    } else {
+        let n = (data[1] & 0x7f) as usize;
+        (data[2..2 + n].iter().fold(0usize, |l, b| l << 8 | *b as usize), 2 + n)
+    };
+    (data[0], &data[at..at + len], &data[at + len..], &data[..at + len])
+}
+
+/// The SubjectPublicKeyInfo of an X.509 certificate, whole: the seventh field of its TBSCertificate.
+fn spki_of(cert: &[u8]) -> Vec<u8> {
+    let (_, certificate, _, _) = der(cert);
+    let (_, mut tbs, _, _) = der(certificate);
+    let mut fields = Vec::new();
+    while !tbs.is_empty() {
+        let (_, _, rest, whole) = der(tbs);
+        fields.push(whole);
+        tbs = rest;
+    }
+    fields[6].to_vec()
+}
+
+/// gizlet.io's ticket key, as the site signs tickets.
+struct Signer {
+    pair: Ed25519KeyPair,
+    kid: String,
+}
+
+impl Signer {
+    fn new(kid: &str) -> Signer {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        Signer { pair: Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(), kid: kid.into() }
+    }
+
+    fn jwks(&self) -> String {
+        serde_json::json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": URL_SAFE_NO_PAD.encode(self.pair.public_key()), "kid": self.kid, "alg": "EdDSA", "use": "sig" }] }).to_string()
+    }
+
+    fn ticket(&self, sub: &str, aud: &str, nonce: &str, kind: &str, name: &str) -> String {
+        let head = URL_SAFE_NO_PAD.encode(serde_json::json!({ "alg": "EdDSA", "kid": self.kid, "typ": "JWT" }).to_string());
+        let claims = serde_json::json!({ "iss": "gizlet.io", "sub": sub, "aud": aud, "nonce": nonce, "client": { "kind": kind, "name": name }, "iat": 1, "exp": 2, "jti": "j" });
+        let signed = format!("{head}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        format!("{signed}.{}", URL_SAFE_NO_PAD.encode(self.pair.sign(signed.as_bytes())))
+    }
+}
+
+/// gizlet.io as the service asks it: what it heard, by method and path.
+struct Site {
+    port: u16,
+    heard: Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+}
+
+impl Site {
+    fn start(jwks: String) -> Site {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let log = heard.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (log, jwks) = (log.clone(), jwks.clone());
+                std::thread::spawn(move || Site::answer(stream, &log, &jwks));
+            }
+        });
+        Site { port, heard }
+    }
+
+    fn answer(mut stream: TcpStream, log: &Mutex<Vec<(String, String, Vec<u8>)>>, jwks: &str) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let split = loop {
+            let Ok(n) = stream.read(&mut buf) else { return };
+            if n == 0 {
+                return;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let mut words = head.split_whitespace();
+        let (method, path) = (words.next().unwrap_or("").to_string(), words.next().unwrap_or("").to_string());
+        let header = |name: &str| head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string());
+        let length: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        if header("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        let mut body = raw[split + 4..].to_vec();
+        while body.len() < length {
+            let Ok(n) = stream.read(&mut buf) else { return };
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        let answer = match (method.as_str(), path.as_str()) {
+            ("GET", "/api/v1/lan/keys") => jwks.to_string(),
+            ("GET", "/api/v1/auth/get-session") => r#"{"session":{"expiresAt":null},"user":{"id":"u-mae","name":"Mae","email":"mae@example.com"}}"#.to_string(),
+            ("PUT", "/api/v1/me/device") => "{}".to_string(),
+            _ => String::new(),
+        };
+        log.lock().unwrap().push((method, path, body));
+        let status = if answer.is_empty() { "404 Not Found" } else { "200 OK" };
+        let answer = if answer.is_empty() { "{}".to_string() } else { answer };
+        let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).as_bytes());
+    }
+
+    /// The body of the first request for `path` it heard, waiting for it.
+    fn heard(&self, method: &str, path: &str) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some((_, _, body)) = self.heard.lock().unwrap().iter().find(|(m, p, _)| m == method && p == path) {
+                return body.clone();
+            }
+            assert!(Instant::now() < deadline, "gizlet.io never heard {method} {path}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Signed in, as a Launcher from before Wi-Fi Access leaves it (no account
+/// id yet), with Wi-Fi Access on.
+fn sign_in(prefix: &Path) {
+    let store = prefix.join("device/store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("session"), "authorization: Bearer test-session\n").unwrap();
+    std::fs::write(store.join("account.json"), r#"{"origin":"https://gizlet.io","name":"Mae","email":"mae@example.com"}"#).unwrap();
+    std::fs::create_dir_all(prefix.join("device/settings")).unwrap();
+    std::fs::write(prefix.join("device/settings/remote.json"), r#"{"enabled":true}"#).unwrap();
+}
+
+fn set_cookie(reply: &Reply, name: &str) -> Option<String> {
+    reply.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).find_map(|(_, v)| v.strip_prefix(&format!("{name}=")).map(|v| v.split(';').next().unwrap_or("").to_string()))
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -190,10 +439,128 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     std::os::unix::fs::symlink("Music", home.join("tunes")).unwrap();
     std::fs::create_dir_all(&prefix).unwrap();
     std::fs::write(prefix.join("session.log"), "Gizlet launcher v0.5.1 starting\r\n\u{1b}[31moops\u{1b}[0m\r\n").unwrap();
-    let service = Service::start(&prefix);
-    let port = service.port;
+    let signer = Signer::new("test-key");
+    let site = Site::start(signer.jwks());
+    sign_in(&prefix);
+    let service = Service::start(&prefix, site.port);
+    let (port, tls_port) = (service.port, service.tls_port);
     let home = home.canonicalize().unwrap();
     let at = |p: &str| home.join(p);
+    let origin = format!("http://127.0.0.1:{port}");
+
+    // It asked gizlet.io whom it is signed in as, told it how computers reach it, and read the ticket keys.
+    site.heard("GET", "/api/v1/auth/get-session");
+    let account: serde_json::Value = serde_json::from_slice(&std::fs::read(prefix.join("device/store/account.json")).unwrap()).unwrap();
+    assert_eq!(account["user_id"], "u-mae");
+    let key = gizlet_launcher::remote::lan::Identity::load(&prefix).unwrap().key();
+    let told: serde_json::Value = serde_json::from_slice(&site.heard("PUT", "/api/v1/me/device")).unwrap();
+    if gizlet_launcher::remote::lan::valid_host(&gizlet_launcher::remote::lan_host()) {
+        assert_eq!((told["lan"]["key"].as_str(), told["lan"]["access"].as_bool()), (Some(key.as_str()), Some(true)), "{told}");
+        assert_eq!(told["lan"]["host"].as_str(), Some(gizlet_launcher::remote::lan_host().as_str()));
+        assert!(told["lan"]["addresses"].as_array().unwrap().len() <= 8);
+    } else {
+        assert!(told["lan"].is_null(), "a name gizlet.io would refuse is not reported: {told}");
+    }
+    site.heard("GET", "/api/v1/lan/keys");
+    wait_for("the site's ticket keys are kept", || prefix.join("device/store/lan-keys.json").exists());
+
+    // Without a session: the page that signs in, and nothing else.
+    let gate = request(port, "GET", "/", &[("Accept-Language", "en-US,en;q=0.9")], b"", None).unwrap();
+    assert_eq!(gate.status, 200);
+    let text = String::from_utf8_lossy(&gate.body).into_owned();
+    assert!(text.contains("Sign In with Gizlet") && text.contains("action=\"/lan/v1/login\"") && !text.contains("Mae"), "{text}");
+    let csp = gate.header("content-security-policy").unwrap();
+    assert!(csp.contains("default-src 'self'") && csp.contains(&format!("form-action 'self' http://127.0.0.1:{}", site.port)), "{csp}");
+    assert!(String::from_utf8_lossy(&request(port, "GET", "/", &[("Accept-Language", "zh-CN,zh;q=0.9")], b"", None).unwrap().body).contains("用 Gizlet 账号登录"));
+    for path in ["/api/info", "/api/list?path=%2F", "/api/apps", "/api/logs?unit=session&download=1", "/lan/v1/me"] {
+        let reply = request(port, "GET", path, &[], b"", None).unwrap();
+        assert_eq!((reply.status, reply.json()["code"].as_str()), (401, Some("unauthorized")), "{path}");
+    }
+    assert_eq!(request(port, "POST", "/api/mkdir", &[], br#"{"path":"/tmp/evil"}"#, None).unwrap().status, 401);
+    assert_eq!(request(port, "GET", "/lan.js", &[], b"", None).unwrap().status, 200);
+    assert_eq!(request(port, "GET", "/lan/callback", &[], b"", None).unwrap().status, 200);
+
+    // A browser: the handheld sends it to gizlet.io with a nonce and a cookie that holds it.
+    let login = |headers: &[(&str, &str)]| {
+        let reply = request(port, "POST", "/lan/v1/login", headers, b"", None).unwrap();
+        assert_eq!(reply.status, 303);
+        let to = reply.header("location").unwrap().to_string();
+        let nonce = set_cookie(&reply, "gizlet_lan_pending").unwrap();
+        (to, nonce)
+    };
+    let (to, nonce) = login(&[("Origin", &origin)]);
+    assert_eq!(to, format!("http://127.0.0.1:{}/device/lan?k={key}&n={nonce}&r=http%3A%2F%2F127.0.0.1%3A{port}", site.port));
+    assert_eq!(request(port, "POST", "/lan/v1/login", &[("Origin", "http://evil.example")], b"", None).unwrap().status, 403, "another page cannot start one");
+    let ticket = |aud: &str, sub: &str, nonce: &str, kind: &str| serde_json::json!({ "ticket": signer.ticket(sub, aud, nonce, kind, if kind == "browser" { "" } else { "Mae's MacBook" }) }).to_string();
+    let session = |body: &str, cookie: Option<&str>| {
+        let mut headers = vec![("Origin", origin.as_str()), ("User-Agent", "Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15")];
+        let cookie = cookie.map(|c| format!("gizlet_lan_pending={c}"));
+        headers.push(("Cookie", cookie.as_deref().unwrap_or("")));
+        request(port, "POST", "/lan/v1/session", &headers, body.as_bytes(), None).unwrap()
+    };
+    let code = |reply: Reply| (reply.status, reply.json()["code"].as_str().map(String::from));
+    // Without the cookie that holds the nonce, a ticket is refused, and the nonce is spent.
+    let first = ticket(&key, "u-mae", &nonce, "browser");
+    assert_eq!(code(session(&first, None)), (401, Some("client".into())));
+    assert_eq!(code(session(&first, Some(&nonce))), (401, Some("nonce".into())), "a nonce is good once");
+    // Tickets for another handheld, another account, a computer over HTTP, or signed by no key it trusts.
+    let (_, nonce) = login(&[]);
+    assert_eq!(code(session(&ticket(&"0".repeat(64), "u-mae", &nonce, "browser"), Some(&nonce))), (401, Some("audience".into())));
+    assert_eq!(code(session(&ticket(&key, "u-other", &nonce, "browser"), Some(&nonce))), (401, Some("account".into())));
+    assert_eq!(code(session(&ticket(&key, "u-mae", &nonce, "desktop"), Some(&nonce))), (401, Some("client".into())));
+    let stranger = Signer::new("test-key");
+    let (_, nonce) = login(&[]);
+    let forged = serde_json::json!({ "ticket": stranger.ticket("u-mae", &key, &nonce, "browser", "") }).to_string();
+    assert_eq!(code(session(&forged, Some(&nonce))), (401, Some("ticket".into())));
+    assert_eq!(code(session(r#"{"ticket":"not.a.ticket"}"#, Some(&nonce))), (401, Some("ticket".into())));
+    // The right one: a session cookie, HttpOnly and SameSite=Strict, and the console in place of the sign-in page.
+    let signed = session(&ticket(&key, "u-mae", &nonce, "browser"), Some(&nonce));
+    assert_eq!(signed.status, 200, "{}", String::from_utf8_lossy(&signed.body));
+    let set = signed.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.as_str()).find(|v| v.starts_with("gizlet_lan=")).unwrap();
+    assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict") && set.contains("Max-Age=43200"), "{set}");
+    let browser = format!("gizlet_lan={}", set_cookie(&signed, "gizlet_lan").unwrap());
+    *COOKIE.lock().unwrap() = Some(browser.clone());
+    let me = request(port, "GET", "/lan/v1/me", &[], b"", None).unwrap().json();
+    assert_eq!((me["account"].as_str(), me["client"]["kind"].as_str(), me["client"]["name"].as_str()), (Some("Mae"), Some("browser"), Some("Safari")));
+    assert!(me["expires_in"].as_u64().unwrap() > 43_000);
+    assert!(String::from_utf8_lossy(&request(port, "GET", "/", &[], b"", None).unwrap().body).contains("id=\"app\""), "the console");
+    let notice: serde_json::Value = serde_json::from_slice(&std::fs::read(prefix.join("run/remote-notice.json")).unwrap()).unwrap();
+    assert_eq!((notice["event"].as_str(), notice["name"].as_str()), (Some("connected"), Some("Safari · 127.0.0.1")));
+
+    // A computer, over HTTPS with the key it reported: a bearer token, good there only.
+    let nonce = https(tls_port, &key, "GET", "/lan/v1/challenge", &[], b"").unwrap().json()["nonce"].as_str().unwrap().to_string();
+    let signed = https(tls_port, &key, "POST", "/lan/v1/session", &[], ticket(&key, "u-mae", &nonce, "desktop").as_bytes()).unwrap();
+    assert_eq!(signed.status, 200, "{}", String::from_utf8_lossy(&signed.body));
+    assert_eq!(signed.json()["expires_in"].as_u64(), Some(43_200));
+    let token = signed.json()["token"].as_str().unwrap().to_string();
+    let bearer = format!("Bearer {token}");
+    let info = https(tls_port, &key, "GET", "/api/info", &[("Authorization", &bearer)], b"").unwrap();
+    assert_eq!(info.status, 200);
+    assert_eq!(request(port, "GET", "/api/info", &[("Authorization", &bearer), ("Cookie", "")], b"", None).unwrap().status, 401, "not over HTTP");
+    assert_eq!(https(tls_port, &key, "GET", "/api/info", &[("Cookie", &browser)], b"").unwrap().status, 401, "a browser's cookie is no computer's token");
+    let nonce = https(tls_port, &key, "GET", "/lan/v1/challenge", &[], b"").unwrap().json()["nonce"].as_str().unwrap().to_string();
+    let browser_over_tls = https(tls_port, &key, "POST", "/lan/v1/session", &[], ticket(&key, "u-mae", &nonce, "browser").as_bytes()).unwrap();
+    assert_eq!(browser_over_tls.status, 401);
+    assert!(https(tls_port, &"0".repeat(64), "GET", "/lan/v1/challenge", &[], b"").is_err(), "a computer accepts only the key gizlet.io knows");
+    assert_eq!(https(tls_port, &key, "GET", "/", &[], b"").unwrap().status, 307, "browsers sign in over HTTP");
+
+    // The Launcher lists both and disconnects one; the other stays.
+    let clients = || -> Vec<serde_json::Value> {
+        std::fs::read(prefix.join("run/remote-clients.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v["clients"].as_array().cloned()).unwrap_or_default()
+    };
+    wait_for("both clients are listed", || clients().len() == 2);
+    let mac = clients().into_iter().find(|c| c["kind"] == "desktop").unwrap();
+    assert_eq!((mac["name"].as_str(), mac["address"].as_str()), (Some("Mae's MacBook"), Some("127.0.0.1")));
+    assert!(!clients().iter().any(|c| c.to_string().contains(&token)), "the list never holds a token");
+    let id = mac["id"].as_str().unwrap().to_string();
+    let out = Command::new(env!("CARGO_BIN_EXE_gizlet-cli")).args(["remote", "disconnect", &id]).env("GIZLET_PREFIX", &prefix).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    wait_for("the computer is disconnected", || https(tls_port, &key, "GET", "/api/info", &[("Authorization", &bearer)], b"").unwrap().status == 401);
+    wait_for("the list follows", || clients().len() == 1);
+    assert_eq!(request(port, "GET", "/api/info", &[], b"", None).unwrap().status, 200, "the browser stays");
+    let status = Command::new(env!("CARGO_BIN_EXE_gizlet-cli")).arg("remote").env("GIZLET_PREFIX", &prefix).output().unwrap();
+    let status = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(status.contains("wi-fi access: on") && status.contains("account: Mae") && status.contains(&format!("key: {key}")) && status.contains("browser"), "{status}");
 
     // The page and what the handheld is.
     let page = request(port, "GET", "/", &[], b"", None).unwrap();
@@ -346,4 +713,45 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     assert!(!half.exists());
     assert!(!prefix.join("run/remote.json").exists());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the address no longer answers");
+}
+
+#[test]
+fn signed_out_nothing_listens_and_signing_out_stops_the_service() {
+    let dir = TestDir(std::env::temp_dir().join(format!("gizlet-remote-signout-{}", std::process::id())));
+    let prefix = dir.0.join("data");
+    std::fs::create_dir_all(&prefix).unwrap();
+    let site = Site::start(Signer::new("k").jwks());
+
+    // Signed out, the service serves nothing and says so.
+    let out = Service::command(&prefix, site.port).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not signed in"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!prefix.join("run/remote.json").exists());
+    let on = Command::new(env!("CARGO_BIN_EXE_gizlet-cli")).args(["remote", "on"]).env("GIZLET_PREFIX", &prefix).output().unwrap();
+    assert!(!on.status.success() && String::from_utf8_lossy(&on.stderr).contains("sign in first"));
+
+    // Signed in it serves; signed out, it stops by itself and forgets its key.
+    sign_in(&prefix);
+    let mut service = Service::start(&prefix, site.port);
+    let (port, tls_port) = (service.port, service.tls_port);
+    assert_eq!(request(port, "GET", "/api/info", &[], b"", None).unwrap().status, 401);
+    let logout = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"))
+        .args(["store", "logout"])
+        .env("GIZLET_PREFIX", &prefix)
+        .env("GIZLET_MIRROR", format!("http://127.0.0.1:{}", site.port))
+        .output()
+        .unwrap();
+    assert!(logout.status.success(), "{}", String::from_utf8_lossy(&logout.stderr));
+    assert!(gizlet_launcher::remote::lan::Identity::load(&prefix).is_none(), "the key goes with the session");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = service.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the service did not stop");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "a sign-out is no failure, so systemd does not start it again");
+    assert!(!prefix.join("run/remote.json").exists());
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err() && TcpStream::connect(("127.0.0.1", tls_port)).is_err(), "nothing listens");
 }

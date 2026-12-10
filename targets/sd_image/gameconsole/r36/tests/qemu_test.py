@@ -274,7 +274,7 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.expect(b"\r\ninactive\r\ninactive\r\nAmerica/New_York\r\n")
         console.expect(PROMPT)
         # Remote Connection, turned off, stays off.
-        expect_lines(console, "systemctl is-active gizlet-remote.service; gizlet remote", b"inactive", b"web remote: off", b"service: not running")
+        expect_lines(console, "systemctl is-active gizlet-remote.service; gizlet remote", b"inactive", b"wi-fi access: off", b"service: not running")
         console.enter("date +%Z | grep -qx -e EST -e EDT && echo restored-zone; /usr/lib/gizlet/launcher-release start --probe")
         console.expect(b"\r\nrestored-zone\r\n")
         console.expect(b'clock: Ok(ClockState { zone: "America/New_York", automatic: Some(Unavailable), synced: ')
@@ -292,23 +292,74 @@ def check_ssh(private, boot_offset, kernel, root, work):
           "also after a reboot; mDNS runs with Wi-Fi; key and password logins and scp work")
 
 
+# Signs Wi-Fi Access tickets as gizlet.io does, with a key the test makes and the handheld trusts
+# as one root added (/data/device/settings/lan-keys.json): `init`, then `ticket KEY NONCE KIND`.
+LAN_TICKETS = r"""
+import { generateKeyPairSync, createPrivateKey, sign } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+const [command, aud, nonce, kind] = process.argv.slice(2);
+const b64 = (data) => Buffer.from(data).toString("base64url");
+if (command === "init") {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  writeFileSync("/tmp/lan-key.pem", privateKey.export({ type: "pkcs8", format: "pem" }));
+  const x = b64(publicKey.export({ type: "spki", format: "der" }).subarray(-32));
+  writeFileSync("/data/device/settings/lan-keys.json", JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed25519", x, kid: "qemu-test", alg: "EdDSA" }] }));
+} else {
+  const head = b64(JSON.stringify({ alg: "EdDSA", kid: "qemu-test", typ: "JWT" }));
+  const body = b64(JSON.stringify({ iss: "gizlet.io", sub: "u-qemu", aud, nonce, client: { kind, name: "QEMU host" }, iat: 1, exp: 2, jti: nonce }));
+  const signature = sign(null, Buffer.from(`${head}.${body}`), createPrivateKey(readFileSync("/tmp/lan-key.pem")));
+  process.stdout.write(`${head}.${body}.${b64(signature)}\n`);
+}
+"""
+
+
 def check_remote(console):
-    """Remote Connection: `gizlet remote on` starts its web page as root on port 80 at the device's
-    address. It lists any folder, refuses a change from another page, takes an upload, installs a
-    package uploaded to be installed and tells the Launcher, uninstalls it, and serves its own log.
-    It is left on for check_remote_after_reboot."""
+    """Remote Connection's Wi-Fi Access. Signed out, `gizlet remote on` is refused and nothing listens.
+    Signed in (a session and account as a sign-in leaves them, and a ticket key trusted as gizlet.io's
+    would be), it starts the service as root on port 80 for browsers and 443 for computers, announced by
+    DNS-SD, with the LAN key `gizlet remote` shows. Without a session only the sign-in page answers. A
+    computer signs in with a ticket over HTTPS whose certificate carries that key, and the same ticket is
+    refused again. With its token it lists any folder, is refused a change naming another page, takes an
+    upload, installs a package uploaded to be installed and tells the Launcher, uninstalls it, and serves
+    its own log. It is left on and signed in for check_remote_after_reboot."""
+    status = "-o /dev/null -w '%{http_code}\\n'"
+    expect_lines(console, "gizlet remote on || echo refused; systemctl is-active gizlet-remote.service; "
+                          "curl -qsS --max-time 5 http://127.0.0.1/ >/dev/null 2>&1 || echo nothing-listens",
+                 b"refused", b"inactive", b"nothing-listens")
+    send(console, LAN_TICKETS.encode(), "/tmp/lan-tickets.js")
+    console.command("mkdir -p /data/device/store /data/device/settings && "
+                    "(umask 077 && printf 'authorization: Bearer qemu-test\\n' > /data/device/store/session) && "
+                    "printf '%s' '{\"origin\":\"https://gizlet.io\",\"name\":\"Tester\",\"email\":\"tester@example.com\",\"user_id\":\"u-qemu\"}' "
+                    "> /data/device/store/account.json && bun /tmp/lan-tickets.js init")
     expect_lines(console, "gizlet remote on; for i in $(seq 30); do systemctl -q is-active gizlet-remote.service && "
                           "[ -s /run/gizlet/remote.json ] && break; sleep 1; done; systemctl is-active gizlet-remote.service; "
-                          "cat /data/device/settings/remote.json; echo; gizlet remote | grep -x 'address: http://10.0.2.15'",
-                 b"active", b'{"enabled":true}', b"address: http://10.0.2.15")
-    web = "http://10.0.2.15"
-    curl = "curl -qsS --max-time 60 -H 'Content-Type: application/json'"
-    status = "-o /dev/null -w '%{http_code}\\n'"
-    expect_lines(console, f"curl -qsS {status} {web}/; curl -qsS {status} -H 'Host: evil.example' {web}/api/info; "
+                          "cat /data/device/settings/remote.json; echo; "
+                          "gizlet remote | grep -x -e 'account: Tester' -e 'address: http://10.0.2.15'; "
+                          "grep -c -e '^Type=_gizlet._tcp$' -e '^Port=443$' -e '^TxtText=v=1 k=[0-9a-f]\\{16\\}$' /run/systemd/dnssd/gizlet.dnssd",
+                 b"active", b'{"enabled":true}', b"account: Tester", b"address: http://10.0.2.15", b"3")
+    # The certificate computers get carries the key the handheld reports.
+    console.command("K=$(gizlet remote | sed -n 's/^key: //p')")
+    expect_lines(console, "printf 'key-%s\\n' ${#K}; "
+                          "openssl s_client -connect 10.0.2.15:443 </dev/null 2>/dev/null | openssl x509 -pubkey -noout "
+                          "| openssl pkey -pubin -outform der | sha256sum | cut -d' ' -f1 | grep -qx \"$K\" && echo pinned",
+                 b"key-64", b"pinned")
+    web = "https://10.0.2.15"
+    expect_lines(console, f"curl -qsS {status} http://10.0.2.15/; curl -qsS {status} http://10.0.2.15/api/info; "
+                          f"curl -qsSk {status} {web}/api/info; curl -qsS {status} -H 'Host: evil.example' http://10.0.2.15/api/info",
+                 b"200", b"401", b"401", b"421")
+    console.command(f"N=$(curl -qsSk {web}/lan/v1/challenge | sed -n 's/.*\"nonce\":\"\\([^\"]*\\)\".*/\\1/p'); "
+                    "J=$(bun /tmp/lan-tickets.js ticket \"$K\" \"$N\" desktop)")
+    expect_lines(console, f"T=$(curl -qsSk -H 'Content-Type: application/json' -d '{{\"ticket\":\"'$J'\"}}' {web}/lan/v1/session "
+                          "| sed -n 's/.*\"token\":\"\\([^\"]*\\)\".*/\\1/p'); printf 'token-%s\\n' ${#T}; "
+                          f"curl -qsSk {status} -H 'Content-Type: application/json' -d '{{\"ticket\":\"'$J'\"}}' {web}/lan/v1/session; "
+                          "grep -o '\"event\":\"connected\"' /run/gizlet/remote-notice.json",
+                 b"token-43", b"401", b'"event":"connected"')
+    curl = "curl -qsSk --max-time 60 -H 'Content-Type: application/json' -H \"Authorization: Bearer $T\""
+    expect_lines(console, f"{curl} {status} {web}/api/info; "
                           f"{curl} '{web}/api/list?path=%2Fdata%2Fdevice%2Fsettings' | grep -o '\"name\":\"remote.json\"'; "
-                          f"{curl} {status} -H 'Origin: http://evil.example' -d '{{\"path\":\"/home/evil\"}}' {web}/api/mkdir; "
+                          f"{curl} {status} -H 'Origin: https://evil.example' -d '{{\"path\":\"/home/evil\"}}' {web}/api/mkdir; "
                           f"{curl} '{web}/api/file?path=%2Fproc%2Fcpuinfo' | grep -q '^processor' && echo proc-read",
-                 b"200", b"421", b'"name":"remote.json"', b"403", b"proc-read")
+                 b"200", b'"name":"remote.json"', b"403", b"proc-read")
     manifest = {
         "schema": 1, "id": "dev.gizlet.test-remote", "name": "Remote", "version": "0.1.0", "runtime": 1,
         "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/hello.sh",
@@ -329,22 +380,34 @@ def check_remote(console):
                           "gizlet list | grep -c test-remote; "
                           f"{curl} '{web}/api/logs?unit=gizlet-remote.service&download=1' | grep -c 'installed dev.gizlet.test-remote 0.1.0'",
                  b'"removed":"Remote"', b"0", b"1")
-    console.command("rm /tmp/remote.gzl")
-    print("Remote Connection serves the whole file system on port 80 once turned on, installs a package uploaded to it, "
-          "uninstalls it, tells the Launcher and serves its log")
+    console.command("rm /tmp/remote.gzl; unset K N J T")
+    print("Wi-Fi Access serves nothing signed out; signed in, it serves browsers on port 80 and computers with a ticket "
+          "over HTTPS with the reported key on 443, and with a session the whole file system, installs a package "
+          "uploaded to it, uninstalls it, tells the Launcher and serves its log")
 
 
 def check_remote_after_reboot(console):
-    """Remote Connection was left on, so boot started it again; turning it off stops it, and it stays off.
-    This boot has no network adapter, so the page is reached on loopback."""
-    expect_lines(console, "for i in $(seq 60); do systemctl -q is-active gizlet-remote.service && [ -s /run/gizlet/remote.json ] && break; "
-                          "sleep 1; done; systemctl is-active gizlet-remote.service; "
-                          "curl -qsS --max-time 10 -o /dev/null -w '%{http_code}\\n' http://127.0.0.1/api/info",
-                 b"active", b"200")
+    """Wi-Fi Access was left on and the device signed in, so boot started it again, and the computer's
+    session ended with the restart. Turning it off stops it; signing out stops it too, and it cannot
+    be turned on again. This boot has no network adapter, so the service is reached on loopback."""
+    status = "-o /dev/null -w '%{http_code}\\n'"
+    wait = ("for i in $(seq 60); do systemctl -q is-active gizlet-remote.service && [ -s /run/gizlet/remote.json ] && break; "
+            "sleep 1; done; systemctl is-active gizlet-remote.service")
+    expect_lines(console, f"{wait}; curl -qsS --max-time 10 {status} http://127.0.0.1/api/info; "
+                          f"curl -qsSk --max-time 10 {status} https://127.0.0.1/api/info",
+                 b"active", b"401", b"401")
     expect_lines(console, "gizlet remote off; systemctl is-active gizlet-remote.service; cat /data/device/settings/remote.json; echo; "
                           "curl -qsS --max-time 5 http://127.0.0.1/ >/dev/null 2>&1 || echo refused",
-                 b"web remote: off", b"inactive", b'{"enabled":false}', b"refused")
-    print("Remote Connection, left on, starts again at boot, and stops when turned off")
+                 b"wi-fi access: off", b"inactive", b'{"enabled":false}', b"refused")
+    # Signed out (as the Launcher does: the session, the account and the LAN key go), the service stops by itself.
+    expect_lines(console, f"gizlet remote on >/dev/null; {wait}; "
+                          "rm /data/device/store/session /data/device/store/account.json /data/device/store/lan-key; "
+                          "for i in $(seq 20); do systemctl -q is-active gizlet-remote.service || break; sleep 1; done; "
+                          "systemctl is-active gizlet-remote.service; test -e /run/systemd/dnssd/gizlet.dnssd || echo withdrawn; "
+                          "gizlet remote on || echo refused",
+                 b"active", b"inactive", b"withdrawn", b"refused")
+    console.command("gizlet remote off >/dev/null; rm -f /data/device/settings/lan-keys.json /data/device/store/lan-keys.json /tmp/lan-key.pem")
+    print("Wi-Fi Access, left on, starts again at boot, stops when turned off, and stops when the device signs out")
 
 
 def gzl(files, listed=None):

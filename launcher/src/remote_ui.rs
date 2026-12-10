@@ -1,9 +1,10 @@
-//! Settings → Remote Connection's web page, as the Launcher shows and switches
-//! it. The page itself is `gizlet remote serve` (`gizlet_launcher::remote`):
-//! the Launcher turns it on and off, reads where it listens, and tells what
-//! the page installed or removed.
+//! Settings → Remote Connection's Wi-Fi Access, as the Launcher shows and
+//! switches it. The service itself is `gizlet remote serve`
+//! (`gizlet_launcher::remote`): the Launcher turns it on and off, reads where
+//! it listens and who is connected, disconnects a client, and tells what the
+//! page installed or removed and who connected.
 
-use gizlet_launcher::remote::{self, Notice, RemoteSettings, Status};
+use gizlet_launcher::remote::{self, lan::ClientInfo, Notice, RemoteSettings, Status};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
@@ -20,6 +21,8 @@ pub struct RemoteUi {
     pub status: Option<Status>,
     /// The QR code of the first address fills the screen.
     pub qr: bool,
+    /// The computers and browsers connected now, most recently used first.
+    pub clients: Vec<ClientInfo>,
     checked: f64,
     work: Option<Receiver<Result<(), String>>>,
     /// The last notice told, so one written before the Launcher started is not.
@@ -47,6 +50,7 @@ impl RemoteUi {
             prefix,
             switching: None,
             qr: false,
+            clients: Vec::new(),
             checked: f64::NEG_INFINITY,
             work: None,
             child: None,
@@ -134,6 +138,11 @@ impl RemoteUi {
             self.status = status;
             polled.changed = true;
         }
+        let clients = remote::clients(&self.prefix);
+        if clients != self.clients {
+            self.clients = clients;
+            polled.changed = true;
+        }
         if let Some(notice) = Notice::read(&self.prefix) {
             if self.notice != Some(notice.seq) {
                 self.notice = Some(notice.seq);
@@ -150,7 +159,7 @@ impl RemoteUi {
                 self.child = None;
             }
         }
-        if !self.enabled || self.child.is_some() || Status::read(&self.prefix).is_some() {
+        if !self.enabled || self.child.is_some() || Status::read(&self.prefix).is_some() || !remote::signed_in(&self.prefix) {
             return;
         }
         let Ok(exe) = std::env::current_exe() else { return };
@@ -180,6 +189,14 @@ impl RemoteUi {
             });
         }
         self.status = None;
+    }
+
+    /// Ends a client's session; it is gone from the list at once, and from
+    /// the service within a few seconds.
+    pub fn disconnect(&mut self, id: &str) -> Result<(), String> {
+        remote::disconnect(&self.prefix, id)?;
+        self.clients.retain(|c| c.id != id);
+        Ok(())
     }
 
     /// The addresses to show, from the device's address and name.
@@ -219,7 +236,7 @@ mod tests {
         assert!(polled.changed && polled.failure.is_none());
         assert!(ui.enabled && ui.switching.is_none());
         assert!(RemoteSettings::load(&prefix).enabled);
-        ui.status = Some(Status { port: 80, pid: 1 });
+        ui.status = Some(Status { port: 80, tls_port: Some(443), pid: 1 });
         assert_eq!(ui.addresses(Some("192.168.1.23"), Some("Gizlet-A1B2")), ["http://192.168.1.23", "http://gizlet-a1b2.local"]);
         assert!(ui.addresses(None, Some("gizlet")).is_empty(), "no address until a network connects");
         assert_eq!(ui.addresses(Some("2001:db8::23"), None), ["http://[2001:db8::23]"], "an IPv6-only network");
