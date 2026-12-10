@@ -1,0 +1,8 @@
+# Beat Debian's 73-usb-net-by-mac.link (which overrides 80-iwd.link) so USB
+# Wi-Fi adapters keep their kernel wlan* names instead of being renamed to
+# wlx<mac> while iwd is bringing them up.
+[Match]
+Type=wlan
+
+[Link]
+NamePolicy=keep kernel

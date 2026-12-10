@@ -269,8 +269,15 @@ def main():
     # systemd-resolved starts with iwd, not beside the data mount at boot.
     for link in ("sysinit.target.wants/systemd-resolved.service", "dbus-org.freedesktop.resolve1.service"):
         assert not os.path.lexists(systemd / link), f"systemd-resolved is enabled ({link})"
-    assert "Wants=systemd-resolved.service" in (root / "usr/lib/systemd/system/iwd.service.d/gizlet.conf").read_text(), \
-        "iwd.service starts systemd-resolved"
+    iwd_dropin = (root / "usr/lib/systemd/system/iwd.service.d/gizlet.conf").read_text()
+    assert "Wants=systemd-resolved.service" in iwd_dropin, "iwd.service starts systemd-resolved"
+    assert "TimeoutStopSec=15" in iwd_dropin, "iwd.service caps stop wait"
+    iwd_main = (root / "etc/iwd/main.conf").read_text()
+    for setting in ("EnableNetworkConfiguration=true", "UseDefaultInterface=true", "InitialTimeout=5"):
+        assert setting in iwd_main, f"/etc/iwd/main.conf lacks {setting}"
+    wlan_link = (root / "usr/lib/systemd/network/70-gizlet-wlan.link").read_text()
+    for setting in ("Type=wlan", "NamePolicy=keep kernel"):
+        assert setting in wlan_link, f"70-gizlet-wlan.link lacks {setting}"
     # It answers for the hostname by mDNS, which gizlet-hostname.service sets at
     # boot and when udev adds a network adapter.
     assert "MulticastDNS=yes" in (root / "usr/lib/systemd/resolved.conf.d/gizlet.conf").read_text(), "mDNS is on"
