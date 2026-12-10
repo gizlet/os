@@ -302,10 +302,12 @@ fn run_atvv_dbus_session(
         atvv_macs,
         cfg,
         device_dir,
-        None,
+        &mut capture,
         &mut aloop,
         &rx_tx,
         &mut audio_fd_stops,
+        &dictation_worker,
+        emit_event,
     );
 
     let mut need_rescan = false;
@@ -398,10 +400,12 @@ fn run_atvv_dbus_session(
                 atvv_macs,
                 cfg,
                 device_dir,
-                capture.as_ref().map(|c| c.mac.as_str()),
+                &mut capture,
                 &mut aloop,
                 &rx_tx,
                 &mut audio_fd_stops,
+                &dictation_worker,
+                emit_event,
             );
         }
 
@@ -473,10 +477,12 @@ fn refresh_atvv_objects(
     atvv_macs: &Arc<RwLock<HashSet<String>>>,
     cfg: &RemoteConfig,
     device_dir: &PathBuf,
-    active_capture_mac: Option<&str>,
+    capture: &mut Option<ActiveCapture>,
     aloop: &mut Option<(String, AloopWriter)>,
     rx_tx: &mpsc::Sender<RxEvent>,
     audio_fd_stops: &mut HashMap<String, Arc<AtomicBool>>,
+    dictation_worker: &DictationWorker,
+    emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
 ) {
     let Ok(reply) = conn.call(
         "org.bluez",
@@ -575,6 +581,10 @@ fn refresh_atvv_objects(
     if let Ok(mut set) = atvv_macs.write() {
         *set = active_macs.clone();
     }
+
+    // Finish any CTL- or PTT-started capture whose source remote disconnected or disabled voice.
+    finalize_capture_if_source_gone(devices, cfg, capture, aloop, dictation_worker, emit_event);
+    let active_capture_mac = capture.as_ref().map(|c| c.mac.as_str());
 
     path_to_role.clear();
     for (dp, dev) in devices.iter_mut() {
@@ -853,20 +863,12 @@ fn handle_audio_chunk(
     }
 }
 
-fn stop_capture(
-    conn: &mut Connection,
-    devices: &HashMap<String, GattChars>,
-    capture: &mut Option<ActiveCapture>,
+fn finish_capture_payload(
+    cap: ActiveCapture,
     aloop: &Option<(String, AloopWriter)>,
     dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
 ) {
-    let Some(cap) = capture.take() else {
-        return;
-    };
-    if let Some(dev) = devices.values().find(|d| d.mac == cap.mac) {
-        let _ = write_char(conn, &dev.tx_path, &dev.caps.mic_close_cmd());
-    }
     if let Some((_, writer)) = aloop {
         writer.finish_utterance();
     }
@@ -882,6 +884,42 @@ fn stop_capture(
             level: 0.0,
         });
     }
+}
+
+fn finalize_capture_if_source_gone(
+    devices: &HashMap<String, GattChars>,
+    cfg: &RemoteConfig,
+    capture: &mut Option<ActiveCapture>,
+    aloop: &Option<(String, AloopWriter)>,
+    dictation_worker: &DictationWorker,
+    emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+) {
+    let gone = capture.as_ref().is_some_and(|c| {
+        !devices.values().any(|d| d.mac == c.mac)
+            || cfg.get(&c.mac).is_some_and(|dc| !dc.enabled || dc.voice_mode == VoiceMode::Key)
+    });
+    if gone {
+        if let Some(cap) = capture.take() {
+            finish_capture_payload(cap, aloop, dictation_worker, emit_event);
+        }
+    }
+}
+
+fn stop_capture(
+    conn: &mut Connection,
+    devices: &HashMap<String, GattChars>,
+    capture: &mut Option<ActiveCapture>,
+    aloop: &Option<(String, AloopWriter)>,
+    dictation_worker: &DictationWorker,
+    emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+) {
+    let Some(cap) = capture.take() else {
+        return;
+    };
+    if let Some(dev) = devices.values().find(|d| d.mac == cap.mac) {
+        let _ = write_char(conn, &dev.tx_path, &dev.caps.mic_close_cmd());
+    }
+    finish_capture_payload(cap, aloop, dictation_worker, emit_event);
 }
 
 #[cfg(test)]
@@ -986,5 +1024,63 @@ mod tests {
             captured.last(),
             Some(DaemonEvent::VoiceState { state, .. }) if state == "idle"
         ));
+    }
+
+    #[test]
+    fn clears_ctl_capture_when_source_disconnects_so_reconnect_starts_fresh() {
+        let queue = Arc::new(Mutex::new(PcmQueue::default()));
+        let aloop = Some((
+            "66:77:88:99:AA:BB".to_string(),
+            AloopWriter::for_test(1, Arc::clone(&queue)),
+        ));
+        let events = Arc::new(Mutex::new(Vec::<DaemonEvent>::new()));
+        let events_cb = Arc::clone(&events);
+        let worker = DictationWorker::spawn(
+            "http://127.0.0.1:0".into(),
+            Arc::new(move |ev| events_cb.lock().unwrap().push(ev)),
+        );
+        let emit: Arc<dyn Fn(DaemonEvent) + Send + Sync> = {
+            let events_cb = Arc::clone(&events);
+            Arc::new(move |ev| events_cb.lock().unwrap().push(ev))
+        };
+        let cfg = RemoteConfig::default();
+
+        // Capture started by CTL_START_SEARCH (`ptt_held: false`) on remote `66:77:...`.
+        let mut capture = Some(ActiveCapture {
+            mac: "66:77:88:99:AA:BB".into(),
+            started_at: Instant::now(),
+            ptt_held: false,
+            dictate: false,
+            session_id: None,
+            decoder: AdpcmDecoder::new(20, 16_000),
+            dictation_pcm: Vec::new(),
+            last_level_emit: Instant::now(),
+        });
+
+        // While connected -> kept active.
+        let mut devices = HashMap::new();
+        devices.insert(
+            "/org/bluez/hci0/dev_66_77_88_99_AA_BB".into(),
+            GattChars {
+                mac: "66:77:88:99:AA:BB".into(),
+                name: "Remote".into(),
+                services_resolved: true,
+                ..GattChars::default()
+            },
+        );
+        finalize_capture_if_source_gone(&devices, &cfg, &mut capture, &aloop, &worker, &emit);
+        assert!(capture.is_some());
+
+        // Remote disconnects (`devices` no longer contains its MAC) -> capture must finish cleanly
+        // so reconnect `CTL_START_SEARCH` does not get blocked until the 30s timeout.
+        devices.clear();
+        finalize_capture_if_source_gone(&devices, &cfg, &mut capture, &aloop, &worker, &emit);
+        assert!(capture.is_none());
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::VoiceState { state, .. } if state == "idle")));
+        drop(worker);
     }
 }

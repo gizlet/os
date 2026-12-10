@@ -73,14 +73,9 @@ impl AtvvCaps {
     }
 
     pub fn mic_open_cmd(&self) -> Vec<u8> {
-        let codec = (self.preferred_codec() & 0xff) as u8;
-        if self.ver_major >= 1 {
-            // ATVV 1.0 MIC_OPEN: [0x0C, codec] (some stacks accept [0x0C, 0x00, codec];
-            // standard spec table encodes 0x0C + 1-byte stream/codec mode = 0x02 or [0x0C, 0x02]).
-            vec![CMD_MIC_OPEN, codec]
-        } else {
-            vec![CMD_MIC_OPEN, codec]
-        }
+        // ATVV encodes the selected codec as a two-byte big-endian bitmask: [0x0C, codec_hi, codec_lo].
+        let [hi, lo] = self.preferred_codec().to_be_bytes();
+        vec![CMD_MIC_OPEN, hi, lo]
     }
 
     pub fn mic_close_cmd(&self) -> Vec<u8> {
@@ -414,5 +409,23 @@ mod tests {
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
         assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 6);
         assert_eq!(wav.len(), 50);
+
+        // ATVV 1.0 exact TX command bytes
+        assert_eq!(get_caps_cmd(), [0x0A, 0x01, 0x00, 0x00, 0x03]);
+        let caps16 = AtvvCaps::default();
+        assert_eq!(caps16.mic_open_cmd(), vec![0x0C, 0x00, 0x02]);
+        assert_eq!(caps16.mic_close_cmd(), vec![0x0D, 0x00]);
+        let caps8 = AtvvCaps {
+            codecs: CODEC_ADPCM_8K,
+            ..AtvvCaps::default()
+        };
+        assert_eq!(caps8.mic_open_cmd(), vec![0x0C, 0x00, 0x01]);
+        let caps04 = AtvvCaps {
+            ver_major: 0,
+            ver_minor: 4,
+            ..caps16
+        };
+        assert_eq!(caps04.mic_open_cmd(), vec![0x0C, 0x00, 0x02]);
+        assert_eq!(caps04.mic_close_cmd(), vec![0x0D]);
     }
 }
