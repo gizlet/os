@@ -751,7 +751,9 @@ impl ArtCache {
     }
 
     /// Drops queued low-priority prefetches (e.g. when switching Store tabs) so stale
-    /// off-screen images do not starve the newly visible tab.
+    /// off-screen images do not starve the newly visible tab. Any ready item that was
+    /// already promoted to visible is preserved in `ready_high` so its pending entry
+    /// is never stranded.
     pub fn clear_low_priority(&mut self) {
         if let Some(pool) = &self.pool {
             for key in pool.clear_low() {
@@ -761,7 +763,9 @@ impl ArtCache {
             }
         }
         for decoded in self.ready_low.drain(..) {
-            if self.pending.get(&decoded.key).is_some_and(|p| !p.visible) {
+            if self.pending.get(&decoded.key).is_some_and(|p| p.visible) {
+                self.ready_high.push_back(decoded);
+            } else {
                 self.pending.remove(&decoded.key);
             }
         }
@@ -930,7 +934,11 @@ impl ArtCache {
             pending.visible |= visible;
             pending.local |= local;
             if visible && !was_visible {
-                if let Some(pool) = &self.pool {
+                if let Some(pos) = self.ready_low.iter().position(|d| d.key == key) {
+                    if let Some(decoded) = self.ready_low.remove(pos) {
+                        self.ready_high.push_back(decoded);
+                    }
+                } else if let Some(pool) = &self.pool {
                     pool.promote(&key);
                 }
             }
@@ -1041,6 +1049,28 @@ mod tests {
         assert_eq!(hit.pixels, prepared.pixels);
         assert!(read_cached_rgba(&dir, &key, (1_700_000_001, 123, 4096)).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_low_priority_retains_promoted_ready_items_and_clears_unpromoted_pending() {
+        let mut cache = ArtCache::with_cache_dir(None);
+        let promoted = ArtKey { path: PathBuf::from("/promoted.png"), stamp: None, shape: Shape::Frame };
+        let stale = ArtKey { path: PathBuf::from("/stale.png"), stamp: None, shape: Shape::Frame };
+        cache.pending.insert(promoted.clone(), Pending { visible: false, local: false });
+        cache.pending.insert(stale.clone(), Pending { visible: false, local: false });
+        cache.ready_low.push_back(Decoded { key: promoted.clone(), result: DecodeResult::Invalid });
+        cache.ready_low.push_back(Decoded { key: stale.clone(), result: DecodeResult::Invalid });
+
+        // Promote one ready_low entry to visible (e.g. card scrolled into view before upload),
+        // then clear low-priority prefetches on a tab switch.
+        cache.enqueue(promoted.clone(), false, true);
+        cache.clear_low_priority();
+
+        assert!(cache.ready_low.is_empty());
+        assert!(!cache.pending.contains_key(&stale), "discarded low item must clear its pending entry");
+        assert!(cache.pending.contains_key(&promoted), "promoted visible item must stay pending until uploaded");
+        assert_eq!(cache.ready_high.len(), 1);
+        assert_eq!(cache.ready_high[0].key, promoted);
     }
 
     #[test]

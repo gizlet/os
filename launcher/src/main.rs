@@ -292,7 +292,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     while !app.can_leave() || !unsafe { ffi::WindowShouldClose() } {
         if let Some(rx) = &ota_confirm_rx {
             match rx.try_recv() {
-                Ok(true) => ota_confirm_rx = None,
+                Ok(true) => {
+                    ota_confirm_rx = None;
+                    app.refresh_installed_ota();
+                }
                 Ok(false) => std::process::exit(1),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => ota_confirm_rx = None,

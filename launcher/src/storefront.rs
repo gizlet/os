@@ -991,6 +991,8 @@ impl Storefront {
                         }
                         Err(_) => {
                             self.art.insert(url, Art::Failed);
+                            // A failed Featured cover unlocks its fallback icon download immediately.
+                            self.want_shown();
                         }
                     }
                 }
@@ -2132,10 +2134,17 @@ mod tests {
         assert!(!s.art_queue.iter().any(|u| u.contains("h2-cover.png")), "non-adjacent featured card stays unqueued");
         assert!(!s.art_queue.iter().any(|u| u.contains("a0.png")), "off-screen tab stays unqueued");
 
-        // When a Featured cover fails to download, its icon is queued as fallback.
-        s.art.insert("https://gizlet.io/assets/h1-cover.png".into(), Art::Failed);
-        s.want_shown();
-        assert!(s.art_queue.iter().any(|u| u.contains("h1.png")), "icon queued as fallback when cover failed");
+        // When a Featured cover fails to download via poll(), its fallback icon is queued immediately.
+        s.art_running = 1;
+        s.send
+            .send(Done::Art("https://gizlet.io/assets/h1-cover.png".into(), Err(Error::Offline)))
+            .unwrap();
+        let _ = s.poll();
+        assert!(
+            matches!(s.art.get("https://gizlet.io/assets/h1.png"), Some(Art::Loading))
+                || s.art_queue.iter().any(|u| u.contains("h1.png")),
+            "icon scheduled automatically as fallback when cover fails in poll()"
+        );
 
         // Background art download does not force Storefront::loading() 60 FPS spin.
         s.art_running = 2;

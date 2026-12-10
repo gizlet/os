@@ -1302,6 +1302,21 @@ impl App {
         self.updates = Updates::new();
     }
 
+    /// Refreshes installed OTA metadata after background trial confirmation completes,
+    /// clearing stale `installed.pending` without discarding any in-flight check state.
+    pub fn refresh_installed_ota(&mut self) {
+        if let Some(updates) = &mut self.updates {
+            updates.installed = Some(ota::installed_fast());
+            updates.channel = ota::channel_supported().then(ota::channel);
+            self.revision += 1;
+        } else {
+            self.updates = Updates::new();
+            if self.updates.is_some() {
+                self.revision += 1;
+            }
+        }
+    }
+
     fn installing_update(&self) -> bool {
         self.updates.as_ref().is_some_and(Updates::installing)
     }
