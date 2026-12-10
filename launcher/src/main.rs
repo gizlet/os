@@ -47,8 +47,9 @@ use std::ffi::CString;
 const KMS: bool = cfg!(feature = "gizlet-os");
 /// Frames per second while anything moves; controls are polled as often when idle.
 const ACTIVE_FPS: i32 = 60;
-/// After the boot splash, the first frames fade in from black over this long.
-const BOOT_FADE_SECONDS: f64 = 0.22;
+/// After the boot splash finishes its 260 ms fade-out, Frame 0 fades in smoothly
+/// over this long (GPU textures and icons are already uploaded during the splash).
+const BOOT_FADE_SECONDS: f64 = 0.12;
 /// The focus pulses this long after the last input, then fades out.
 const PULSE_FOR_SECONDS: f64 = 3.0;
 const PULSE_FADE_SECONDS: f32 = 1.0;
@@ -86,7 +87,7 @@ fn main() {
         }
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         Some("--volume-keys") if args.len() == 2 => {
-            if let Err(error) = system::volume_keys::listen(&args[1]) {
+            if let Err(error) = gizlet_launcher::volume_keys::listen(&args[1]) {
                 eprintln!("volume keys: {error}");
                 std::process::exit(1);
             }
@@ -106,6 +107,14 @@ fn main() {
     // At boot the splash still holds the LCD. Connecting before the pid file
     // appears tells it a Launcher that knows the handoff is starting.
     let boot_splash = if KMS { Splash::connect(std::path::Path::new(splash::SOCKET)) } else { None };
+    if KMS {
+        // Set before spawning any worker threads so raylib silences noisy FONT/TEXTURE
+        // UART logs and (when a splash runs) defers drmModeSetCrtc until Frame 0 swap.
+        std::env::set_var("GIZLET_QUIET_LOGS", "1");
+        if boot_splash.is_some() {
+            std::env::set_var("GIZLET_DEFER_CRTC", "1");
+        }
+    }
     let pid_file = KMS.then(|| std::fs::write(apps::LAUNCHER_PID, format!("{}\n", std::process::id())).is_ok());
     run(release, boot_splash);
     if pid_file == Some(true) {
@@ -212,20 +221,15 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             glfwInitHint(0x0005_1002, 0);
         }
     }
-    // The splash ends into black before the display opens; Home then fades in.
+    // With GIZLET_DEFER_CRTC=1 on KMS, InitWindow + EGL + fonts + ShapeAtlas +
+    // TileMasks + visible Home icons all initialize while gizlet-splash keeps
+    // animating on /dev/fb0; we signal finish only once GPU textures are ready.
     let mut boot_fade = boot_splash.is_some();
-    if let Some(boot_splash) = boot_splash {
-        if !boot_splash.finish(splash::FINISH_WAIT) {
-            println!("Gizlet launcher: the boot splash did not finish in time");
-        }
-    }
-    if let Some(log) = frame_log.as_mut() {
-        log.mark_splash_wait();
-    }
     let mut boot_fade_started = None;
     unsafe {
-        // On the card raylib's display warnings go to the boot logs; on a
-        // computer only errors, as fonts warn about glyph sizes.
+        // On the card raylib's DISPLAY/DRM/EGL/ERROR logs go to the boot logs
+        // (routine FONT/TEXTURE chatter is filtered by GIZLET_QUIET_LOGS=1); on
+        // a computer only errors, as fonts warn about glyph sizes.
         let level = if KMS { ffi::TraceLogLevel::LOG_INFO } else { ffi::TraceLogLevel::LOG_ERROR };
         ffi::SetTraceLogLevel(level as i32);
         ffi::SetConfigFlags(flags);
@@ -262,12 +266,30 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     if let Some(log) = frame_log.as_mut() {
         log.mark_fonts();
     }
+    let mut boot_splash = boot_splash;
+    let splash_finishing = boot_splash.as_mut().is_some_and(Splash::begin_finish);
+    if boot_splash.is_some() {
+        // Overlap GPU icon/FBO prewarm + input/audio init with gizlet-splash's
+        // 260 ms Beat 3 fade-to-black (CRTC stays deferred until Frame 0).
+        let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { ZOOM };
+        painter.zoom = landscape_zoom(zoom);
+        painter.resize();
+        ui.prewarm_for_boot(&mut painter, &mut app);
+    }
     let mut controls = input::Controls::default();
     app.swap_ab_hints = controls.swap_ab_hints(app.settings.swap_ab);
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-    let volume_feedback = system::volume_keys::feedback_socket().ok();
+    let volume_feedback = gizlet_launcher::volume_keys::feedback_socket().ok();
     let mut player = sound::Player::default();
     let mut speech = Speech::default();
+    if let Some(boot_splash) = boot_splash {
+        if splash_finishing && !boot_splash.wait_finish(splash::FINISH_WAIT) {
+            println!("Gizlet launcher: the boot splash did not finish in time");
+        }
+    }
+    if let Some(log) = frame_log.as_mut() {
+        log.mark_splash_wait();
+    }
     // After an update selects this Launcher, boot may have run an older CLI
     // that did not start the AI gateway or Remote Connection.
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
@@ -353,7 +375,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         }
         app.swap_ab_hints = controls.swap_ab_hints(app.settings.swap_ab);
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-        if let Some(step) = volume_feedback.as_ref().and_then(system::volume_keys::latest_step) {
+        if let Some(step) = volume_feedback.as_ref().and_then(gizlet_launcher::volume_keys::latest_step) {
             app.hardware_volume(step);
         }
         let sounds = app.take_sounds();

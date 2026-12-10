@@ -393,6 +393,30 @@ pub fn choose_a2dp_pcm(pcms: &[BluealsaPcm], preferred_mac: Option<&str>, existi
     pcms.first().cloned()
 }
 
+/// Returns true when Linux sysfs shows at least one active Bluetooth ACL link
+/// (`/sys/class/bluetooth/hciN:HANDLE`), avoiding `bluealsa-cli` forks when an
+/// onboard adapter is present but idle with zero connected Bluetooth devices.
+fn has_active_acl_link() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/bluetooth") else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("hci") && n.contains(':'))
+    })
+}
+
+/// Fast-path audio output sync for app launches: skips spawning `bluealsa-cli`
+/// when `/run/gizlet-asound.conf` does not exist and no Bluetooth device is
+/// currently connected.
+pub fn sync_audio_output_if_needed(device_dir: &Path) -> Option<BluealsaPcm> {
+    if !Path::new(ASOUND_CONF).exists() && !has_active_acl_link() {
+        return None;
+    }
+    sync_audio_output_prefer(device_dir, None)
+}
+
 /// Refreshes `/run/gizlet-asound.conf` to match a connected BlueALSA A2DP
 /// speaker (preferring `preferred_mac`, then the already-routed speaker, then
 /// the first connected sink) or deletes it when no speaker is connected or the

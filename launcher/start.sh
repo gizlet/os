@@ -31,6 +31,11 @@ runtime_runner() {
         readlink -e /data/device/runtime/1-current/bin/gizlet-run ||
         printf '%s\n' /data/device/runtime/1/bin/gizlet-run
 }
+# Daemons run through the raylib/Mesa-free CLI while still resolving Runtime 1's
+# libasound / GStreamer when needed, saving 15–20 MiB RAM vs mapping Mesa.
+case ${1-} in
+    --castd|--volume-keys) exec "$(runtime_runner)" "$cli" "$@" ;;
+esac
 # Options such as --probe pass straight through.
 [ $# -eq 0 ] || exec "$(runtime_runner)" "$launcher" "$@"
 if [ ! -e /usr/lib/systemd/system/gizlet-volume-keys@.service ]; then

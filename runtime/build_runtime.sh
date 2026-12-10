@@ -133,7 +133,7 @@ ls "$runtime"/lib/dri/*panfrost* > /dev/null || { echo "runtime lacks Mesa's Pan
 absolute=$(find "$runtime" -type l -lname '/*')
 [ -z "$absolute" ] || { echo "absolute links: $absolute" >&2; exit 1; }
 
-install -m 0755 /in/gizlet-run "$runtime/bin/gizlet-run"
+gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-run" /in/gizlet-run.c
 gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-gl-info" /in/gl-info.c
 gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-vk-info" /in/vk-info.c
 python3 -IB /in/build_fonts.py /in/font-inputs "$runtime/share/fonts"
@@ -142,6 +142,36 @@ if [ -n "${GIZLET_RELEASE_VERSION:-}" ]; then
     printf 'v%s\n' "$GIZLET_RELEASE_VERSION" > "$runtime/release-tag"
 fi
 
+# Pack Launcher hot-path binaries, GLES/GBM/DRM/Mesa/LLVM libraries and fonts
+# contiguously at the front of the SquashFS (mksquashfs -sort places lower
+# numeric priorities first; default is 0). Cold libraries (PDFium, Vulkan ICDs,
+# FFmpeg, GStreamer plugins, raylib 6.2, docs) stay at the tail.
+sort_file=/tmp/runtime.sort
+: > "$sort_file"
+add_sort() {
+    prio=$1
+    shift
+    (
+        cd "$runtime"
+        for pat in "$@"; do
+            for f in $pat; do
+                [ -e "$f" ] && [ ! -d "$f" ] && printf '%s %s\n' "$f" "$prio"
+            done
+        done
+    ) >> "$sort_file"
+}
+add_sort -1000 \
+    'bin/gizlet-run' 'lib/ld-linux-aarch64.so.1' 'lib/libc.so.6' 'lib/libm.so.6' \
+    'lib/libgcc_s.so.1' 'lib/libdl.so.2' 'lib/libpthread.so.0' 'lib/librt.so.1'
+add_sort -900 \
+    'lib/libraylib.so.600' 'lib/libEGL*.so*' 'lib/libGLESv2*.so*' 'lib/libGLdispatch*.so*' \
+    'lib/libgbm*.so*' 'lib/libdrm*.so*' 'lib/libexpat*.so*' 'lib/libz*.so*' \
+    'lib/libelf*.so*' 'lib/libasound.so.2' 'share/glvnd/egl_vendor.d/*' 'share/alsa/alsa.conf'
+add_sort -800 \
+    'lib/dri/*' 'lib/gbm/*' 'lib/libgallium*.so*' 'lib/libglapi*.so*' 'lib/libLLVM*.so*'
+add_sort -700 \
+    'share/fonts/*'
+
 epoch=$SOURCE_DATE_EPOCH
 find "$runtime" -exec touch -h -d "@$epoch" {} +
 # mksquashfs refuses SOURCE_DATE_EPOCH together with explicit times.
@@ -149,5 +179,5 @@ find "$runtime" -exec touch -h -d "@$epoch" {} +
 # binaries well enough to stay inside the 128 MiB initial data.ext4 group
 # required by flash.sh's single-group filesystem grower.
 unset SOURCE_DATE_EPOCH
-mksquashfs "$runtime" "/out/$out" -comp zstd -b 1M -Xcompression-level 19 -all-root -noappend -no-xattrs -no-progress -quiet \
+mksquashfs "$runtime" "/out/$out" -comp zstd -b 1M -Xcompression-level 19 -sort "$sort_file" -all-root -noappend -no-xattrs -no-progress -quiet \
     -all-time "$epoch" -mkfs-time "$epoch"

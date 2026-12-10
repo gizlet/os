@@ -5,6 +5,37 @@ Close DRM descriptors when a child execs so the next program can take the displa
 
 Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
 
+Defer initial drmModeSetCrtc until the first SwapScreenBuffer when
+GIZLET_DEFER_CRTC=1 is set, so gizlet-splash keeps /dev/fb0 uninterrupted
+while the Launcher initializes EGL and uploads textures.
+
+Silence routine FONT/TEXTURE/IMAGE/VAO/SHADER logs when GIZLET_QUIET_LOGS=1
+is set while keeping DISPLAY/DRM/EGL/ERROR diagnostics intact.
+
+--- a/src/rcore.c
++++ b/src/rcore.c
+@@ -1881,6 +1881,21 @@
+     // Message has level below current threshold, don't emit
+     if ((logType < logTypeLevel) || (text == NULL)) return;
+ 
++    static int quietLogs = -1;
++    if (quietLogs < 0)
++    {
++        const char *env = getenv("GIZLET_QUIET_LOGS");
++        quietLogs = (env != NULL) && (env[0] == '1');
++    }
++    if (quietLogs && ((logType == LOG_INFO) || (logType == LOG_WARNING)))
++    {
++        if ((strncmp(text, "FONT: [", 7) == 0) ||
++            (strncmp(text, "TEXTURE: [", 10) == 0) ||
++            (strncmp(text, "IMAGE: ", 7) == 0) ||
++            (strncmp(text, "VAO: [", 6) == 0) ||
++            (strncmp(text, "SHADER: [", 9) == 0)) return;
++    }
++
+     va_list args;
+     va_start(args, text);
+ 
 --- a/src/platforms/rcore_drm.c
 +++ b/src/platforms/rcore_drm.c
 @@ -712,6 +712,27 @@
@@ -35,9 +66,37 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
  }
  
  // Swap implementation with proper caching
-@@ -719,9 +740,7 @@
+@@ -719,9 +740,34 @@
  {
-     if (!crtcSet || !platform.gbmSurface) return;
+-    if (!crtcSet || !platform.gbmSurface) return;
++    if (!platform.gbmSurface) return;
++    if (!crtcSet)
++    {
++        eglSwapBuffers(platform.device, platform.surface);
++        struct gbm_bo *bo = gbm_surface_lock_front_buffer(platform.gbmSurface);
++        if (!bo)
++        {
++            TRACELOG(LOG_ERROR, "DISPLAY: DRM: Failed to lock deferred initial swap buffer");
++            return;
++        }
++        uint32_t fbId = GetOrCreateFbForBo(bo);
++        if (!fbId)
++        {
++            gbm_surface_release_buffer(platform.gbmSurface, bo);
++            return;
++        }
++        if (drmModeSetCrtc(platform.fd, platform.crtc->crtc_id, fbId, 0, 0, &platform.connector->connector_id, 1, &platform.connector->modes[platform.modeIndex]))
++        {
++            TRACELOG(LOG_ERROR, "DISPLAY: DRM: Failed to initialize deferred CRTC setup. ERROR: %s", strerror(errno));
++            gbm_surface_release_buffer(platform.gbmSurface, bo);
++            return;
++        }
++        platform.prevBO = bo;
++        crtcSet = true;
++        drmSwapCnt++;
++        LogDrmStats(false);
++        return;
++    }
  
 -    static int loopCnt = 0;
 -    static int errCnt[5] = { 0 };
@@ -46,7 +105,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
  
      // Call this only, if pendingFlip is not set
      eglSwapBuffers(platform.device, platform.surface);
-@@ -740,7 +759,8 @@
+@@ -740,7 +786,8 @@
      // Skip if previous flip pending
      if (pendingFlip)
      {
@@ -56,7 +115,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          return;
      }
  
-@@ -748,7 +768,8 @@
+@@ -748,7 +795,8 @@
      struct gbm_bo *nextBO = gbm_surface_lock_front_buffer(platform.gbmSurface);
      if (!nextBO) // Failed to lock front buffer
      {
@@ -66,7 +125,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          return;
      }
  
-@@ -757,7 +778,8 @@
+@@ -757,7 +805,8 @@
      if (!fbId)
      {
          gbm_surface_release_buffer(platform.gbmSurface, nextBO);
@@ -76,7 +135,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          return;
      }
  
-@@ -769,26 +791,18 @@
+@@ -769,26 +818,18 @@
      // Simply call modeset_draw_dev() then so the next frame is rendered... returns immediately
      if (drmModePageFlip(platform.fd, platform.crtc->crtc_id, fbId, DRM_MODE_PAGE_FLIP_EVENT, platform.prevBO))
      {
@@ -107,9 +166,12 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
  }
  
  #else // !SUPPORT_DRM_CACHE
-@@ -1147,11 +1161,11 @@
+@@ -1147,11 +1188,14 @@
      FLAG_SET(CORE.Window.flags, FLAG_FULLSCREEN_MODE);
  
++#if defined(GIZLET_DRM_CARD0) && !defined(DEFAULT_GRAPHIC_DEVICE_DRM)
++#define DEFAULT_GRAPHIC_DEVICE_DRM "/dev/dri/card0"
++#endif
  #if defined(DEFAULT_GRAPHIC_DEVICE_DRM)
 -    platform.fd = open(DEFAULT_GRAPHIC_DEVICE_DRM, O_RDWR);
 +    platform.fd = open(DEFAULT_GRAPHIC_DEVICE_DRM, O_RDWR | O_CLOEXEC);
@@ -121,7 +183,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
      if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: platform-gpu-card opened successfully");
  
      drmModeRes *res = NULL;
-@@ -1159,7 +1173,7 @@
+@@ -1159,7 +1203,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open platform-gpu-card, trying card1");
@@ -130,7 +192,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card1 opened successfully");
      }
  
-@@ -1167,7 +1181,7 @@
+@@ -1167,7 +1211,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open graphic card1, trying card0");
@@ -139,7 +201,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card0 opened successfully");
      }
  
-@@ -1175,7 +1189,7 @@
+@@ -1175,7 +1219,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open graphic card0, trying card2");
@@ -148,7 +210,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card2 opened successfully");
      }
  #endif
-@@ -1403,7 +1417,7 @@
+@@ -1403,7 +1447,7 @@
      };
  
      const EGLint contextAttribs[] = {
@@ -157,7 +219,20 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          EGL_NONE
      };
  
-@@ -1640,6 +1654,9 @@
+@@ -1621,6 +1665,12 @@
+     //----------------------------------------------------------------------------
+ 
+ #if defined(SUPPORT_DRM_CACHE)
++    const char *deferCrtc = getenv("GIZLET_DEFER_CRTC");
++    if ((deferCrtc != NULL) && (deferCrtc[0] == '1'))
++    {
++        TRACELOG(LOG_INFO, "PLATFORM: DRM: Initialized successfully (CRTC deferred)");
++        return 0;
++    }
+     if (InitSwapScreenBuffer() == 0)
+     {
+         TRACELOG(LOG_INFO, "PLATFORM: DRM: Initialized successfully");
+@@ -1640,6 +1690,9 @@
  // Close platform
  void ClosePlatform(void)
  {

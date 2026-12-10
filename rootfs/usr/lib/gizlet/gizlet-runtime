@@ -21,6 +21,15 @@ check_runtime() {
         "$1/bin/gizlet-run" --list /usr/lib/gizlet/launcher/bin/gizlet-launcher >/dev/null
 }
 
+mount_confirmed() {
+    mount_runtime "$1" || fail 'cannot mount OTA runtime'
+    if [ ! -x "$1/root/bin/gizlet-run" ] || [ ! -x "$1/root/lib/ld-linux-aarch64.so.1" ] ||
+        [ ! -f "$1/root/lib/libraylib.so.600" ] || [ ! -f "$1/root/share/alsa/alsa.conf" ]; then
+        umount "$1/root" || :
+        fail 'OTA runtime is incomplete'
+    fi
+}
+
 check_trial() {
     mount_runtime "$1" || fail 'cannot mount OTA runtime'
     if ! check_runtime "$1/root" ||
@@ -89,6 +98,7 @@ exec 9>/run/gizlet-runtime.lock
 flock -x 9
 case ${1-} in
     restore) restore_runtime ;;
+    mount) mount_confirmed "$2" ;;
     trial) check_trial "$2" ;;
     reload)
         [ "$#" -eq 2 ] || fail 'usage: gizlet system reload-runtime FILE.sqfs'

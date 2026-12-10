@@ -105,15 +105,44 @@ prune() {
         fi
     done
 }
+factory_version_cache=/run/gizlet-factory-version
+# Reads the factory Launcher's version once per boot and caches it in /run so
+# boot scripts never cold-start `cli ota factory-version` repeatedly.
+factory_version() {
+    if [ -r "$factory_version_cache" ]; then
+        IFS= read -r cached < "$factory_version_cache" || cached=
+        if [ -n "$cached" ]; then
+            printf '%s\n' "$cached"
+            return 0
+        fi
+    fi
+    v=
+    if [ -r "$factory/manifest" ]; then
+        IFS=' ' read -r _ v _ < "$factory/manifest" || v=
+    fi
+    if [ -z "$v" ]; then
+        v=$("$factory/bin/cli" ota factory-version)
+    fi
+    if [ -n "$v" ] && [ -w /run ]; then
+        printf '%s\n' "$v" > "$factory_version_cache.new" 2>/dev/null &&
+            mv -fT "$factory_version_cache.new" "$factory_version_cache" 2>/dev/null || :
+    fi
+    printf '%s\n' "$v"
+}
+
 select_release() {
     lock_releases
     [ ! -e "$active" ] || return 0
     version=factory
-    if [ -x "$runtime/1-current/bin/gizlet-run" ] || [ -x "$runtime/1/bin/gizlet-run" ]; then
+    if [ -d "$releases" ] && {
+        [ -x "$runtime/1-current/bin/gizlet-run" ] ||
+        [ -x "$runtime/1/bin/gizlet-run" ] ||
+        [ -L /data/device/ota/current ]
+    }; then
         newest=$(installed_versions "$(system_channel)" | head -n 1)
         if [ -n "$newest" ]; then
-            factory_version=$("$factory/bin/cli" ota factory-version)
-            if ! valid_version "$factory_version" || ! newer_version "$factory_version" "$newest"; then
+            fv=$(factory_version)
+            if ! valid_version "$fv" || ! newer_version "$fv" "$newest"; then
                 version=$newest
             fi
         fi
@@ -126,7 +155,6 @@ select_release() {
             rm -rf -- "$staging"
         fi
     done
-    prune "$version"
 }
 active_version() {
     version=factory
@@ -139,7 +167,7 @@ active_version() {
 legacy_version() {
     selected=$(active_version)
     if [ "$selected" = factory ]; then
-        "$factory/bin/cli" ota factory-version
+        factory_version
     else
         printf '%s\n' "$selected"
     fi

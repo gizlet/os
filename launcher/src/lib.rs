@@ -2,6 +2,7 @@
 
 pub mod ai;
 pub mod apps;
+pub mod audio_volume;
 pub mod bluetooth;
 pub mod cast;
 pub mod cli;
@@ -24,6 +25,8 @@ pub mod store;
 pub mod store_jobs;
 mod supervise;
 pub mod usb;
+#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+pub mod volume_keys;
 
 /// Fsyncs a directory so renames, creations and removals inside it survive power loss
 /// without stalling the entire filesystem via global `libc::sync()`.
