@@ -272,25 +272,17 @@ fn applies_uninstalls_installs_and_a_system_update_in_order() {
     }
 }
 
-#[test]
-fn rejects_what_gizlet_install_and_the_store_refuse() {
-    let card = Card::new("reject");
-    // Installed from a file, then from a repository: neither is replaced by another repository's package.
-    fs::write(card.dir.join("file.gzl"), card.app("io.gizlet.file", "1.0.0")).unwrap();
-    card.library.install(&card.dir.join("file.gzl")).unwrap();
-    let store = Store::new(&card.library);
-    let theirs = card.app("io.gizlet.theirs", "1.0.0");
-    fs::write(card.dir.join("theirs.gzl"), &theirs).unwrap();
-    let source = |id| LocalSource { repo: "github.com/them/theirs", repository_id: 7, version: "1.0.0", sha256: id, channel: Channel::Stable };
-    store.install_local(&card.library, &card.dir.join("theirs.gzl"), "io.gizlet.theirs", Kind::App, Some(source(&crate::store::sha256_hex(&theirs)))).unwrap();
+fn store_change(mut change: Value, repo: &str, repository_id: u64) -> Value {
+    change["repo"] = repo.into();
+    change["repository_id"] = repository_id.into();
+    change["channel"] = "stable".into();
+    change
+}
 
+#[test]
+fn rejects_what_gizlet_install_refuses() {
+    let card = Card::new("reject");
     let gnu = apps::device_target();
-    let store_change = |mut change: Value, repo: &str, repository_id: u64| {
-        change["repo"] = repo.into();
-        change["repository_id"] = repository_id.into();
-        change["channel"] = "stable".into();
-        change
-    };
     let good = card.app("io.gizlet.good", "1.0.0");
     let mut tampered = card.stage("tampered.gzl", "io.gizlet.good", "1.0.0", "app", &good);
     tampered["sha256"] = "0".repeat(64).into();
@@ -299,30 +291,57 @@ fn rejects_what_gizlet_install_and_the_store_refuse() {
     let other_id = card.stage("other-id.gzl", "io.gizlet.claimed", "1.0.0", "app", &good);
     let x86 = card.stage("x86.gzl", "io.gizlet.x86", "1.0.0", "app", &card.package("io.gizlet.x86", "1.0.0", "app", "x86_64-unknown-linux-gnu", "lite"));
     let full = card.stage("full.gzl", "io.gizlet.full", "1.0.0", "app", &card.package("io.gizlet.full", "1.0.0", "app", &gnu, "full"));
-    let over_file = store_change(card.stage("over-file.gzl", "io.gizlet.file", "1.1.0", "app", &card.app("io.gizlet.file", "1.1.0")), "github.com/a/file", 1);
-    let other_repo = store_change(card.stage("other-repo.gzl", "io.gizlet.theirs", "1.1.0", "app", &card.app("io.gizlet.theirs", "1.1.0")), "github.com/me/theirs", 8);
-    let renamed = store_change(card.stage("renamed.gzl", "io.gizlet.theirs", "1.1.0", "app", &card.app("io.gizlet.theirs", "1.1.0")), "github.com/them/theirs", 9);
     let kind = card.stage("kind.gzl", "io.gizlet.good", "1.0.0", "service", &good);
     let mut missing = card.stage("missing.gzl", "io.gizlet.good", "1.0.0", "app", &good);
     missing["file"] = "gone.gzl".into();
     let damaged = card.stage("damaged.gzl", "io.gizlet.good", "1.0.0", "app", b"not a zip");
     card.plan("20261207T100000Z-0001", vec![
-        tampered, short, other_id, x86, full, over_file, other_repo, renamed, kind, missing, damaged,
+        tampered, short, other_id, x86, full, kind, missing, damaged,
         serde_json::json!({ "op": "system", "tag": "v0.5.1", "dir": "system-v0.5.1" }),
         serde_json::json!({ "op": "teleport" }),
     ]);
     let applied = card.apply(&staged());
-    assert_eq!((applied.done, applied.rejected, applied.deferred, applied.finished), (0, 13, 0, true));
+    assert_eq!((applied.done, applied.rejected, applied.deferred, applied.finished), (0, 10, 0, true));
     let codes: Vec<Option<Code>> = card.results().results.iter().map(|o| o.code).collect();
     use Code::*;
-    assert_eq!(codes, [Checksum, Checksum, Id, Target, Tier, Origin, Origin, Origin, Invalid, Missing, Invalid, Missing, Invalid].map(Some));
+    assert_eq!(codes, [Checksum, Checksum, Id, Target, Tier, Invalid, Missing, Invalid, Missing, Invalid].map(Some));
     assert!(card.results().results.iter().all(|o| o.status == Status::Rejected && o.message.is_some()));
-    // Nothing changed what was installed, and nothing is left in the inbox.
-    assert_eq!(card.library.get("io.gizlet.file").unwrap().manifest.version, "1.0.0");
-    assert_eq!(store.origin("io.gizlet.theirs").unwrap().repository_id, Some(7));
+    // Nothing was installed, and nothing is left in the inbox.
     for id in ["io.gizlet.good", "io.gizlet.claimed", "io.gizlet.x86", "io.gizlet.full"] {
         assert!(card.library.get(id).is_err(), "{id} is not installed");
     }
+    assert_eq!(card.entries(), [RESULTS]);
+}
+
+/// A Store package replaces what has its ID, from a file, another repository or a new repository at
+/// a renamed one's path, and is recorded over what was recorded; every profile keeps its saves.
+#[test]
+fn store_packages_replace_what_another_repository_or_a_file_installed() {
+    let card = Card::new("replace");
+    fs::write(card.dir.join("file.gzl"), card.app("io.gizlet.file", "1.0.0")).unwrap();
+    card.library.install(&card.dir.join("file.gzl")).unwrap();
+    let store = Store::new(&card.library);
+    let theirs = card.app("io.gizlet.theirs", "1.0.0");
+    fs::write(card.dir.join("theirs.gzl"), &theirs).unwrap();
+    let source = LocalSource { repo: "github.com/them/theirs", repository_id: 7, version: "1.0.0", sha256: &crate::store::sha256_hex(&theirs), channel: Channel::Dev };
+    store.install_local(&card.library, &card.dir.join("theirs.gzl"), "io.gizlet.theirs", Kind::App, Some(source)).unwrap();
+    fs::create_dir_all(card.library.saves("io.gizlet.theirs")).unwrap();
+    fs::write(card.library.saves("io.gizlet.theirs").join("save.dat"), b"theirs").unwrap();
+
+    let over_file = store_change(card.stage("over-file.gzl", "io.gizlet.file", "1.1.0", "app", &card.app("io.gizlet.file", "1.1.0")), "github.com/a/file", 1);
+    let other_repo = store_change(card.stage("other-repo.gzl", "io.gizlet.theirs", "1.1.0", "app", &card.app("io.gizlet.theirs", "1.1.0")), "github.com/me/theirs", 8);
+    let renamed = store_change(card.stage("renamed.gzl", "io.gizlet.theirs", "1.2.0", "app", &card.app("io.gizlet.theirs", "1.2.0")), "github.com/them/theirs", 9);
+    card.plan("20261207T100000Z-0002", vec![over_file, other_repo, renamed]);
+    let applied = card.apply(&staged());
+    assert_eq!((applied.done, applied.rejected, applied.deferred, applied.finished), (3, 0, 0, true));
+    assert!(card.results().results.iter().all(|o| o.status == Status::Done && o.code.is_none()));
+    assert_eq!(card.library.get("io.gizlet.file").unwrap().manifest.version, "1.1.0");
+    let file = store.origin("io.gizlet.file").unwrap();
+    assert_eq!((file.repo.as_str(), file.repository_id, file.version.as_str()), ("github.com/a/file", Some(1), "1.1.0"));
+    assert_eq!(card.library.get("io.gizlet.theirs").unwrap().manifest.version, "1.2.0");
+    let theirs = store.origin("io.gizlet.theirs").unwrap();
+    assert_eq!((theirs.repo.as_str(), theirs.repository_id, theirs.version.as_str(), theirs.channel), ("github.com/them/theirs", Some(9), "1.2.0", Channel::Stable));
+    assert_eq!(fs::read(card.library.saves("io.gizlet.theirs").join("save.dat")).unwrap(), b"theirs");
     assert_eq!(card.entries(), [RESULTS]);
 }
 

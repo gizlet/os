@@ -16,8 +16,14 @@
 //! dropped connection, checked against the sha256 the API named, and
 //! installed by [`Library::install`]. The repository it came from (its key,
 //! `gizlet.io/...` for a hosted gizlet whichever site the device uses) is recorded
-//! in `<prefix>/device/store/origins.json`, and only that repository, with
-//! the same app ID, may update it later.
+//! in `<prefix>/device/store/origins.json`, so update checks and the channel know
+//! which Store entry to ask.
+//!
+//! An install of an app ID that is already installed replaces it, whatever it
+//! came from: another repository, a file, or the same repository. Every
+//! profile's saves and data of it stay, and the install overwrites its origin
+//! record (a file install removes it). Only the kind must match: an app does not
+//! replace a service with its ID, or the reverse.
 //!
 //! Each gizlet from the Store follows a [`Channel`], recorded with its origin
 //! for the whole device: stable releases, or development ones (a version with a
@@ -65,10 +71,8 @@ pub enum Error {
     Offline,
     /// The API answered with an error: its code and message.
     Api { status: u16, code: String, message: String },
-    /// The app is installed from another repository or as a file.
+    /// The app is installed from another repository or as a file, so the Store does not follow a channel for it.
     OtherSource { id: String, from: Option<String> },
-    /// The repository the app came from was renamed or deleted, and another one has its path.
-    RepositoryChanged { id: String, repo: String },
     Other(String),
 }
 
@@ -79,8 +83,7 @@ impl std::fmt::Display for Error {
             Error::Offline => f.write_str("cannot reach gizlet.io; check the network"),
             Error::Api { message, .. } => f.write_str(message),
             Error::OtherSource { id, from: Some(repo) } => write!(f, "{id} is installed from {repo}"),
-            Error::OtherSource { id, from: None } => write!(f, "{id} is installed from a file; uninstall it first"),
-            Error::RepositoryChanged { id, repo } => write!(f, "{repo} is no longer the repository {id} came from; uninstall it first"),
+            Error::OtherSource { id, from: None } => write!(f, "{id} is installed from a file"),
             Error::Other(message) => f.write_str(message),
         }
     }
@@ -609,7 +612,7 @@ impl UpdateStatus {
 pub struct Origin {
     pub repo: String,
     pub category: Option<String>,
-    /// GitHub's id for `repo` when installed; updates must come from the same repository.
+    /// GitHub's id for `repo` when installed, which update checks send.
     #[serde(default)]
     pub repository_id: Option<u64>,
     pub version: String,
@@ -666,6 +669,24 @@ pub struct LocalSource<'a> {
     pub version: &'a str,
     pub sha256: &'a str,
     pub channel: Channel,
+}
+
+/// The Store release a desktop Launcher downloaded a package as, sent with it over Wi-Fi for
+/// [`Store::install_file_from`]: an entry of `origins.json`. `tag` is `v<version>` when not named,
+/// and `channel` stable.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct FileOrigin {
+    pub repo: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub repository_id: Option<u64>,
+    pub version: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    pub sha256: String,
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 /// Progress of an install: downloading (bytes so far, of total), then installing.
@@ -939,11 +960,15 @@ impl Store {
         }
         // One Store change at a time, across processes: downloads, installs and origins.
         let _lock = self.lock(library)?;
-        // An installed app is only replaced by the repository it came from: the same path, and
-        // GitHub's id for it when known then, which a new repository at a renamed one's path lacks.
         let current = library.get(id).ok();
         if let Some(expected) = source.replaces {
-            if current.as_ref().is_none_or(|app| app.manifest.version != expected) {
+            // An update is for the copy its repository installed: not for one another install put in its
+            // place since, from another repository or a file, even with the same version. Installing from
+            // there is the user's choice; an update found before it must not undo it.
+            let from_there = self.origin(id).is_some_and(|o| {
+                o.repo.eq_ignore_ascii_case(repo) && (o.repository_id.is_none() || source.repository_id.is_none() || o.repository_id == source.repository_id)
+            });
+            if !from_there || current.as_ref().is_none_or(|app| app.manifest.version != expected) {
                 return Err(Error::Other(format!("{id} changed while waiting to update; check for updates again")));
             }
         }
@@ -952,7 +977,7 @@ impl Store {
         if source.replaces.is_some() && self.channel(id) != source.channel {
             return Err(Error::Other(format!("{id} now follows the {} channel; check for updates again", self.channel(id))));
         }
-        self.check_replace(current.as_ref(), id, source.kind, repo, source.repository_id)?;
+        check_kind(current.as_ref(), id, source.kind)?;
         let (Some(url), Some(sha256), Some(size)) = (&package.url, &package.sha256, package.size) else {
             return Err(Error::Other("the package is still being checked; try again in a minute".into()));
         };
@@ -984,28 +1009,10 @@ impl Store {
         installed
     }
 
-    /// Whether `installed`, the installed `id`, may be replaced by `kind` from `repo`: only by the
-    /// repository it came from, the same path and GitHub's id for it when known then, which a new
-    /// repository at a renamed one's path lacks. The caller holds the Store's lock.
-    fn check_replace(&self, installed: Option<&App>, id: &str, kind: Kind, repo: &str, repository_id: Option<u64>) -> Result<(), Error> {
-        let Some(installed) = installed else { return Ok(()) };
-        if installed.manifest.kind() != kind {
-            return Err(Error::Other(format!("{id} is installed as {}; uninstall it first", apps::kind_word(installed.manifest.kind()))));
-        }
-        match self.origin(id) {
-            Some(origin) if origin.repo != repo => Err(Error::OtherSource { id: id.into(), from: Some(origin.repo) }),
-            Some(origin) if origin.repository_id.is_some() && origin.repository_id != repository_id => {
-                Err(Error::RepositoryChanged { id: id.into(), repo: repo.into() })
-            }
-            None => Err(Error::OtherSource { id: id.into(), from: None }),
-            Some(_) => Ok(()),
-        }
-    }
-
     /// Installs `file`, a package already on the device that must hold `id` as `kind`. With
-    /// `source` it is that repository's Store package: it replaces only what the same repository
-    /// installed, under the same rules as a Store install, and its origin is recorded, so the
-    /// Store updates it later. Without, it installs as a file, as [`Store::install_file`] does.
+    /// `source` it is that repository's Store package, and its origin is recorded, so the Store
+    /// updates it later. Without, it installs as a file, as [`Store::install_file`] does. Either
+    /// replaces what is installed with the ID, wherever that came from.
     pub fn install_local(&self, library: &Library, file: &Path, id: &str, kind: Kind, source: Option<LocalSource<'_>>) -> Result<App, Error> {
         if !apps::is_valid_id(id) {
             return Err(Error::Other(format!("{id:?} is not an app ID")));
@@ -1018,7 +1025,7 @@ impl Store {
                 if !is_sha256(source.sha256) {
                     return Err(Error::Other("the package's SHA-256 is invalid".into()));
                 }
-                self.check_replace(library.get(id).ok().as_ref(), id, kind, source.repo, Some(source.repository_id))?;
+                check_kind(library.get(id).ok().as_ref(), id, kind)?;
                 // What the Store and a newer launcher recorded about it stays, as long as the repository does.
                 let previous = self.origin(id).filter(|o| o.repo == source.repo);
                 Some(Origin {
@@ -1202,6 +1209,66 @@ impl Store {
         // The ID is known only once the package is read; it is the one recovery checks.
         let id = apps::package_id(file).map_err(Error::Other)?;
         self.install_recorded(library, &id, None, || library.install(file).map_err(Error::Other))
+    }
+
+    /// Installs a `.gzl` file as [`Store::install_file`] does, and records `origin` as where it came
+    /// from, replacing any earlier record: a desktop Launcher downloaded it from the Store and sent it
+    /// over Wi-Fi, and the Store updates it from there later. The record changes under the Store's
+    /// lock once the package is committed, recoverably, as a Store install's does.
+    pub fn install_file_from(&self, library: &Library, file: &Path, origin: &FileOrigin) -> Result<App, Error> {
+        repo_path(&origin.repo)?;
+        let sha256 = origin.sha256.to_ascii_lowercase();
+        if !is_sha256(&sha256) {
+            return Err(Error::Other("the origin's SHA-256 is invalid".into()));
+        }
+        let channel = match origin.channel.as_deref() {
+            None => Channel::Stable,
+            Some(name) => Channel::parse(name).ok_or_else(|| Error::Other(format!("{name:?} is not a channel")))?,
+        };
+        let _lock = self.lock(library)?;
+        // The record says which release this is: only that release's bytes are recorded as it. They are
+        // copied where only the Store writes, under its lock, and that copy is checked and installed, so
+        // a file replaced at `file` meanwhile (Files writes there too) is never installed as this release.
+        let dir = self.dir.join("downloads");
+        fs::create_dir_all(&dir).map_err(other)?;
+        // Copies an install cut short left (a power loss, the service stopped) go first; a Store
+        // download, which also holds the lock, deletes them too.
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("wifi-") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let copy = dir.join(format!("wifi-{sha256}.gzl"));
+        let installed = (|| {
+            if copy_hashed(file, &copy).map_err(other)? != sha256 {
+                return Err(Error::Other("the package does not match the SHA-256 its origin names".into()));
+            }
+            self.install_copy_from(library, &copy, origin, sha256.clone(), channel)
+        })();
+        let _ = fs::remove_file(&copy);
+        installed
+    }
+
+    /// The rest of [`Store::install_file_from`], with its lock held, from the checked `copy`.
+    fn install_copy_from(&self, library: &Library, copy: &Path, origin: &FileOrigin, sha256: String, channel: Channel) -> Result<App, Error> {
+        let file = copy;
+        let manifest = apps::package_manifest(file).map_err(Error::Other)?;
+        if manifest.version != origin.version {
+            return Err(Error::Other(format!("the package holds {} {}, not {}", manifest.id, manifest.version, origin.version)));
+        }
+        // What the Store and a newer launcher recorded about it stays, as long as the repository does.
+        let previous = self.origin(&manifest.id).filter(|o| o.repo == origin.repo);
+        let record = Origin {
+            repo: origin.repo.clone(),
+            category: origin.category.clone().or_else(|| previous.as_ref().and_then(|o| o.category.clone())),
+            repository_id: origin.repository_id,
+            version: origin.version.clone(),
+            tag: origin.tag.clone().filter(|tag| !tag.is_empty()).unwrap_or_else(|| format!("v{}", origin.version)),
+            sha256,
+            channel,
+            other: previous.map(|o| o.other).unwrap_or_default(),
+        };
+        self.install_recorded(library, &manifest.id, Some(record), || library.install(file).map_err(Error::Other))
     }
 
     /// Removes an app or a service, keeping every profile's data of it, and forgets its origin.
@@ -1428,6 +1495,17 @@ fn kind_of(kind: &str) -> Result<Kind, Error> {
         "app" => Ok(Kind::App),
         "service" => Ok(Kind::Service),
         other => Err(Error::Other(format!("this device cannot install a {other}"))),
+    }
+}
+
+/// Whether `kind` may replace `installed`, the installed `id`: an app only an app and a service
+/// only a service, which the library keeps apart. Where it came from does not matter.
+fn check_kind(installed: Option<&App>, id: &str, kind: Kind) -> Result<(), Error> {
+    match installed {
+        Some(installed) if installed.manifest.kind() != kind => {
+            Err(Error::Other(format!("{id} is installed as {}; uninstall it first", apps::kind_word(installed.manifest.kind()))))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1752,6 +1830,24 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Copies `from` to `to`, replacing it, and returns the SHA-256 of the bytes written: those of the copy.
+fn copy_hashed(from: &Path, to: &Path) -> std::io::Result<String> {
+    let mut source = File::open(from)?;
+    let mut target = File::create(to)?;
+    let mut digest = Sha256::new();
+    let mut block = vec![0u8; 128 * 1024];
+    loop {
+        let n = source.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&block[..n]);
+        target.write_all(&block[..n])?;
+    }
+    target.sync_all()?;
+    Ok(digest.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut digest = Sha256::new();
@@ -1830,8 +1926,8 @@ mod tests {
     }
 
     /// A hosted gizlet's package from a desktop Launcher installs under its `gizlet.io/...` key and
-    /// Gizlet's repository id, and only that key and id replace it: not the GitHub repository with
-    /// the same owner and name.
+    /// Gizlet's repository id. Another repository's package with its ID replaces it, as a renamed
+    /// repository's does, and each install overwrites the record; saves stay.
     #[test]
     fn hosted_gizlets_install_and_are_replaced_under_their_key() {
         use crate::apps::tests::{manifest, package, temp};
@@ -1847,12 +1943,72 @@ mod tests {
         assert_eq!(written[id]["repo"], key);
         assert_eq!(written[id]["repository_id"], repository_id);
         assert_eq!(written[id]["channel"], "dev");
-        let err = store.install_local(&library, &pkg, id, Kind::App, Some(source("github.com/idy/rocket-snail", repository_id))).unwrap_err();
-        assert_eq!(err, Error::OtherSource { id: id.into(), from: Some(key.into()) });
-        let err = store.install_local(&library, &pkg, id, Kind::App, Some(source(key, 7))).unwrap_err();
-        assert_eq!(err, Error::RepositoryChanged { id: id.into(), repo: key.into() });
+        let saves = library.saves(id);
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("slot1"), b"level 9").unwrap();
+        // The GitHub repository with the same owner and name replaces it.
+        store.install_local(&library, &pkg, id, Kind::App, Some(source("github.com/idy/rocket-snail", 7))).unwrap();
+        let origin = store.origin(id).unwrap();
+        assert_eq!((origin.repo.as_str(), origin.repository_id, origin.channel), ("github.com/idy/rocket-snail", Some(7), Channel::Dev));
+        // So does a new repository at the same path, and the hosted gizlet again.
+        store.install_local(&library, &pkg, id, Kind::App, Some(source("github.com/idy/rocket-snail", 8))).unwrap();
+        assert_eq!(store.origin(id).unwrap().repository_id, Some(8));
         store.install_local(&library, &pkg, id, Kind::App, Some(source(key, repository_id))).unwrap();
-        assert_eq!(store.origin(id).map(|o| o.repo), Some(key.to_string()));
+        assert_eq!(store.origin(id).map(|o| (o.repo, o.repository_id)), Some((key.to_string(), Some(repository_id))));
+        assert_eq!(fs::read(saves.join("slot1")).unwrap(), b"level 9");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A package a desktop Launcher sends over Wi-Fi with its Store origin replaces what is installed
+    /// with its ID, from a file or another repository, and its record replaces theirs.
+    #[test]
+    fn files_with_an_origin_replace_and_record_it() {
+        use crate::apps::tests::{manifest, package, temp};
+        let dir = temp("store-file-origin");
+        let library = Library::new(dir.join("prefix"));
+        let store = Store::with_api(&library, "http://127.0.0.1:9");
+        let id = "dev.example.hello";
+        let pkg = package(&dir, &manifest(id, &apps::device_target()), &[]);
+        let sha256 = sha256_hex(&fs::read(&pkg).unwrap());
+        let version = apps::package_manifest(&pkg).unwrap().version;
+        // From a file first: no record.
+        store.install_file(&library, &pkg).unwrap();
+        assert!(store.origin(id).is_none());
+        // What an install cut short left goes with the next one.
+        let downloads = dir.join("prefix/device/store/downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::write(downloads.join(format!("wifi-{}.gzl", "e".repeat(64))), b"left by a power loss").unwrap();
+        let theirs = FileOrigin { repo: "github.com/them/hello".into(), repository_id: Some(7), version: version.clone(), sha256: sha256.to_uppercase(), ..FileOrigin::default() };
+        store.install_file_from(&library, &pkg, &theirs).unwrap();
+        let origin = store.origin(id).unwrap();
+        assert_eq!((origin.repo.as_str(), origin.repository_id, origin.channel), ("github.com/them/hello", Some(7), Channel::Stable));
+        assert_eq!((origin.tag, origin.sha256), (format!("v{version}"), sha256.clone()));
+        // Another repository's release, on dev, replaces it and its record.
+        let mine = FileOrigin {
+            repo: "gizlet.io/me/hello".into(), category: Some("games".into()), repository_id: Some(1_000_000_000_001), version: version.clone(),
+            tag: Some(format!("v{version}")), sha256: sha256.clone(), channel: Some("dev".into()),
+        };
+        store.install_file_from(&library, &pkg, &mine).unwrap();
+        let origin = store.origin(id).unwrap();
+        assert_eq!((origin.repo.as_str(), origin.repository_id, origin.channel, origin.category.as_deref()), ("gizlet.io/me/hello", Some(1_000_000_000_001), Channel::Dev, Some("games")));
+        // What does not describe the package changes nothing.
+        for bad in [
+            FileOrigin { version: "9.9.9".into(), ..mine.clone() },
+            FileOrigin { repo: "example.com/a/b".into(), ..mine.clone() },
+            FileOrigin { sha256: "00".into(), ..mine.clone() },
+            FileOrigin { channel: Some("nightly".into()), ..mine.clone() },
+            FileOrigin { sha256: "0".repeat(64), ..mine.clone() },
+        ] {
+            store.install_file_from(&library, &pkg, &bad).unwrap_err();
+        }
+        assert_eq!(store.origin(id).unwrap().repo, "gizlet.io/me/hello");
+        // The checked copy it installs from goes, installed or not; the file sent stays where it was.
+        let left: Vec<_> = fs::read_dir(dir.join("prefix/device/store/downloads")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(pkg.is_file());
+        // A file without one takes the record away again.
+        store.install_file(&library, &pkg).unwrap();
+        assert!(store.origin(id).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2112,6 +2268,33 @@ mod tests {
         let error = store.install_package(&library, source, &package, &mut |_| {}).unwrap_err();
         assert!(error.to_string().contains("now follows the dev channel"), "{error}");
         assert_eq!(store.channel(id), Channel::Dev);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An update found for the copy one repository installed never replaces a copy another install put
+    /// in its place before the update took the lock, even one with the same version and channel.
+    #[test]
+    fn an_update_for_a_copy_since_replaced_from_elsewhere_is_refused_under_the_lock() {
+        use crate::apps::tests::{manifest, package, temp};
+        let dir = temp("store-replaced-race");
+        let library = Library::new(dir.join("prefix"));
+        let store = Store::with_api(&library, "http://127.0.0.1:9");
+        let id = "dev.example.hello";
+        library.install(&package(&dir, &manifest(id, &apps::device_target()), &[])).unwrap();
+        let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()) };
+        let update = Source { repo: "github.com/a/b", category: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable };
+        let origin = |repo: &str, repository_id| Origin { repo: repo.into(), repository_id, version: "0.1.0".into(), tag: "v0.1.0".into(), sha256: "0".repeat(64), ..Origin::default() };
+        // Another repository's copy, a new repository at the same path, and a file each took its place.
+        for replaced in [Some(origin("github.com/c/d", Some(9))), Some(origin("github.com/a/b", Some(8))), None] {
+            store.set_origin(id, replaced.clone()).unwrap();
+            let error = store.install_package(&library, update, &package, &mut |_| {}).unwrap_err();
+            assert!(error.to_string().contains("changed while waiting to update"), "{error}");
+            assert_eq!(store.origin(id), replaced);
+        }
+        // Still the copy it was found for, its repository named in another case: it goes on to download.
+        store.set_origin(id, Some(origin("github.com/A/B", Some(7)))).unwrap();
+        let error = store.install_package(&library, update, &package, &mut |_| {}).unwrap_err();
+        assert!(!error.to_string().contains("changed while waiting"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -2,7 +2,7 @@
 //! controlling it, as `gizlet install`, `uninstall`, `start` and `service` do.
 
 use crate::apps::{Kind, Library};
-use crate::store::Store;
+use crate::store::{FileOrigin, Store};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -62,8 +62,11 @@ pub struct Installed {
     pub updated: bool,
 }
 
-/// `gizlet install FILE.gzl`: an app or a service, for every profile.
-pub fn install(library: &Library, file: &Path) -> Result<Installed, String> {
+/// `gizlet install FILE.gzl`: an app or a service, for every profile. It replaces what has its ID,
+/// wherever that came from, and every profile keeps its saves. With `origin`, the Store release a
+/// desktop Launcher downloaded it as, the Store records that, so it updates it later; without, the
+/// Store no longer updates what it replaces.
+pub fn install(library: &Library, file: &Path, origin: Option<&FileOrigin>) -> Result<Installed, String> {
     if file.extension().is_none_or(|e| !e.eq_ignore_ascii_case("gzl")) {
         return Err(format!("{} is not a .gzl package", file.display()));
     }
@@ -71,8 +74,12 @@ pub fn install(library: &Library, file: &Path) -> Result<Installed, String> {
     let installed = |id: &str| packages.iter().any(|dir| dir.join(id).is_dir());
     let before: Vec<String> = packages.iter().flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
         .map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
-    // A file replaces what the Store installed; the Store no longer updates it.
-    let app = Store::new(library).install_file(library, file).map_err(|e| e.to_string())?;
+    let store = Store::new(library);
+    let app = match origin {
+        Some(origin) => store.install_file_from(library, file, origin),
+        None => store.install_file(library, file),
+    }
+    .map_err(|e| e.to_string())?;
     let m = app.manifest;
     let updated = before.contains(&m.id) && installed(&m.id);
     Ok(Installed { updated, kind: m.kind(), id: m.id, name: m.name, version: m.version })

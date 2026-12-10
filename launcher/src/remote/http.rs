@@ -21,6 +21,7 @@ use super::upload::{Uploads, WriteError, ABANDONED, CHUNK};
 use super::zip::ZipWriter;
 use super::{logs, programs, system, Notice, NoticeEvent, RemoteSettings, Status};
 use crate::apps::Library;
+use crate::store::FileOrigin;
 use bytes::Bytes;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -1168,7 +1169,12 @@ impl Server {
             path: String,
         }
         let body: Use = read_json(request, 64 * 1024).await?;
-        let parts = fs::split(&body.path).map_err(|e| fs_error(&e))?;
+        self.existing_file(&body.path).await
+    }
+
+    /// `path`, a file on the handheld, as a path, once it is there and may be read.
+    async fn existing_file(&self, path: &str) -> Result<PathBuf, Response<Body>> {
+        let parts = fs::split(path).map_err(|e| fs_error(&e))?;
         let root = self.root.clone();
         let checked = blocking({
             let parts = parts.clone();
@@ -1197,16 +1203,33 @@ impl Server {
         }
     }
 
+    /// Reads `{"path": "/...", "origin": {...}}`: a package on the handheld to install, which
+    /// replaces what has its ID, wherever that came from, and keeps every profile's saves. With
+    /// `origin`, the Store release a desktop Launcher downloaded it as (an entry of
+    /// `origins.json`), the Store records that as where it came from, over any earlier record;
+    /// without, it installs as a file and the record goes. The answer says `origin_recorded`.
     async fn install(self: &Arc<Self>, request: Request<Incoming>) -> Response<Body> {
-        let file = match self.file_to_use(request).await {
+        #[derive(Deserialize)]
+        struct Install {
+            path: String,
+            #[serde(default)]
+            origin: Option<FileOrigin>,
+        }
+        let body: Install = match read_json(request, 64 * 1024).await {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let file = match self.existing_file(&body.path).await {
             Ok(file) => file,
             Err(response) => return response,
         };
         let server = self.clone();
+        let origin = body.origin;
+        let recorded = origin.is_some();
         let result = blocking(move || {
             let _busy = server.awake.hold();
             let _job = server.jobs.lock().unwrap();
-            let result = programs::install(&server.library(), &file);
+            let result = programs::install(&server.library(), &file, origin.as_ref());
             server.used(&file);
             Ok(result)
         }).await;
@@ -1221,6 +1244,7 @@ impl Server {
                     "version": installed.version,
                     "kind": crate::apps::kind_word(installed.kind),
                     "updated": installed.updated,
+                    "origin_recorded": recorded,
                 }))
             }
             Ok(Err(message)) => failure(&message),
