@@ -24,9 +24,10 @@ check_runtime() {
 mount_confirmed() {
     mount_runtime "$1" || fail 'cannot mount OTA runtime'
     if [ ! -x "$1/root/bin/gizlet-run" ] || [ ! -x "$1/root/lib/ld-linux-aarch64.so.1" ] ||
-        [ ! -f "$1/root/lib/libraylib.so.600" ] || [ ! -f "$1/root/share/alsa/alsa.conf" ]; then
+        [ ! -f "$1/root/lib/libraylib.so.600" ] || [ ! -f "$1/root/share/alsa/alsa.conf" ] ||
+        ! "$1/root/bin/gizlet-run" --list "$1/launcher/bin/gizlet-launcher" >/dev/null; then
         umount "$1/root" || :
-        fail 'OTA runtime is incomplete'
+        fail 'OTA runtime failed validation'
     fi
 }
 

@@ -110,11 +110,11 @@ fn run_for(limit: Duration, program: &str, args: &[&str]) -> Result<String, Stri
 
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    for f in stdout.iter().chain(stderr.iter()) {
+    for fd in stdout.iter().map(AsRawFd::as_raw_fd).chain(stderr.iter().map(AsRawFd::as_raw_fd)) {
         unsafe {
-            let flags = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
+            let flags = libc::fcntl(fd, libc::F_GETFL);
             if flags >= 0 {
-                let _ = libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
         }
     }

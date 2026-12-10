@@ -166,24 +166,43 @@ is set while keeping DISPLAY/DRM/EGL/ERROR diagnostics intact.
  }
  
  #else // !SUPPORT_DRM_CACHE
-@@ -1147,11 +1188,14 @@
+@@ -1147,12 +1188,31 @@
      FLAG_SET(CORE.Window.flags, FLAG_FULLSCREEN_MODE);
  
++    drmModeRes *res = NULL;
 +#if defined(GIZLET_DRM_CARD0) && !defined(DEFAULT_GRAPHIC_DEVICE_DRM)
 +#define DEFAULT_GRAPHIC_DEVICE_DRM "/dev/dri/card0"
 +#endif
  #if defined(DEFAULT_GRAPHIC_DEVICE_DRM)
 -    platform.fd = open(DEFAULT_GRAPHIC_DEVICE_DRM, O_RDWR);
+-    if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: Default graphic device DRM opened successfully");
 +    platform.fd = open(DEFAULT_GRAPHIC_DEVICE_DRM, O_RDWR | O_CLOEXEC);
-     if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: Default graphic device DRM opened successfully");
++    if (platform.fd != -1)
++    {
++        res = drmModeGetResources(platform.fd);
++        if (res != NULL) TRACELOG(LOG_INFO, "DISPLAY: Default graphic device DRM opened successfully");
++    }
++    if ((platform.fd == -1) || (res == NULL))
++    {
++        if (platform.fd != -1) close(platform.fd);
++        platform.fd = open("/dev/dri/card1", O_RDWR | O_CLOEXEC);
++        if (platform.fd != -1) res = drmModeGetResources(platform.fd);
++    }
++    if ((platform.fd == -1) || (res == NULL))
++    {
++        if (platform.fd != -1) close(platform.fd);
++        platform.fd = open("/dev/dri/card2", O_RDWR | O_CLOEXEC);
++        if (platform.fd != -1) res = drmModeGetResources(platform.fd);
++    }
  #else
      TRACELOG(LOG_WARNING, "DISPLAY: No graphic card set, trying platform-gpu-card");
 -    platform.fd = open("/dev/dri/by-path/platform-gpu-card", O_RDWR); // VideoCore VI (Raspberry Pi 4)
 +    platform.fd = open("/dev/dri/by-path/platform-gpu-card", O_RDWR | O_CLOEXEC); // VideoCore VI (Raspberry Pi 4)
      if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: platform-gpu-card opened successfully");
  
-     drmModeRes *res = NULL;
-@@ -1159,7 +1203,7 @@
+-    drmModeRes *res = NULL;
+     if ((platform.fd == -1) || ((res = drmModeGetResources(platform.fd)) == NULL))
+@@ -1159,7 +1219,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open platform-gpu-card, trying card1");
@@ -192,7 +211,7 @@ is set while keeping DISPLAY/DRM/EGL/ERROR diagnostics intact.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card1 opened successfully");
      }
  
-@@ -1167,7 +1211,7 @@
+@@ -1167,7 +1227,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open graphic card1, trying card0");
@@ -201,7 +220,7 @@ is set while keeping DISPLAY/DRM/EGL/ERROR diagnostics intact.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card0 opened successfully");
      }
  
-@@ -1175,7 +1219,7 @@
+@@ -1175,7 +1235,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open graphic card0, trying card2");
@@ -210,7 +229,7 @@ is set while keeping DISPLAY/DRM/EGL/ERROR diagnostics intact.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card2 opened successfully");
      }
  #endif
-@@ -1403,7 +1447,7 @@
+@@ -1403,7 +1463,7 @@
      };
  
      const EGLint contextAttribs[] = {
@@ -219,7 +238,7 @@ is set while keeping DISPLAY/DRM/EGL/ERROR diagnostics intact.
          EGL_NONE
      };
  
-@@ -1621,6 +1665,12 @@
+@@ -1621,6 +1681,12 @@
      //----------------------------------------------------------------------------
  
  #if defined(SUPPORT_DRM_CACHE)
@@ -232,7 +251,7 @@ is set while keeping DISPLAY/DRM/EGL/ERROR diagnostics intact.
      if (InitSwapScreenBuffer() == 0)
      {
          TRACELOG(LOG_INFO, "PLATFORM: DRM: Initialized successfully");
-@@ -1640,6 +1690,9 @@
+@@ -1640,6 +1706,9 @@
  // Close platform
  void ClosePlatform(void)
  {
