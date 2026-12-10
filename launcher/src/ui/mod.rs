@@ -496,7 +496,9 @@ impl Ui {
             Page::Home => home::draw(self, p, app, dt),
             Page::Kids => home::kids(self, p, app, dt),
             Page::Games | Page::Apps | Page::Services => home::grid(self, p, app, dt),
-            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails => settings::details(self, p, app, dt),
+            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+                settings::details(self, p, app, dt)
+            }
             Page::Settings => settings::draw(self, p, app, dt),
             Page::ButtonTest => test::draw(p, app, pad),
             Page::Store => store::home(self, p, app, dt),
@@ -549,6 +551,15 @@ impl Ui {
         }
         if app.cast_pin.is_some() {
             overlays::cast_pin(p, app);
+        }
+        if app.bt_guided.is_some() {
+            overlays::bt_guided(p, app);
+        }
+        if app.bt_passkey.is_some() {
+            overlays::bt_passkey(p, app);
+        }
+        if app.bt_learn.is_some() {
+            overlays::bt_learn(p, app);
         }
         if app.keyboard.is_some() {
             overlays::keyboard(p, app);
@@ -668,7 +679,7 @@ fn prewarm_visible_text(
                 }
             }
         }
-        Page::AppDetails | Page::ServiceDetails | Page::ProfileDetails => {
+        Page::AppDetails | Page::ServiceDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
             for item in app.detail_items().iter().take(20) {
                 p.prewarm_text(&item.label, 24.0, Weight::Regular);
                 p.prewarm_text(&item.label, 24.0, Weight::Bold);
@@ -760,6 +771,26 @@ fn prewarm_visible_text(
         p.prewarm_text(app.t(T::CastPinTitle), 28.0, Weight::Display);
         p.prewarm_text(&pin.device_name, 21.0, Weight::Regular);
         p.prewarm_text("0123456789", 42.0, Weight::Display);
+    }
+    if let Some(pk) = &app.bt_passkey {
+        p.prewarm_text(app.t(T::BtPasskeyTitle), 26.0, Weight::Display);
+        p.prewarm_text(&pk.device_name, 20.0, Weight::Regular);
+        p.prewarm_text(&pk.passkey, 38.0, Weight::Display);
+        p.prewarm_text(app.t(T::BtPasskeyWaiting), 20.0, Weight::Regular);
+    }
+    if let Some(g) = &app.bt_guided {
+        p.prewarm_text(app.t(T::BtGuidedTitle), 26.0, Weight::Display);
+        p.prewarm_text(app.t(T::BtGuidedHint), 20.0, Weight::Regular);
+        for d in &g.devices {
+            p.prewarm_text(&d.name, 22.0, Weight::Bold);
+        }
+    }
+    if let Some(learn) = &app.bt_learn {
+        p.prewarm_text(&T::BtLearnTitle.fmt(app.lang(), &[&learn.slot_label]), 25.0, Weight::Display);
+        p.prewarm_text(&learn.device_name, 18.0, Weight::Regular);
+        if let Some(cap) = &learn.captured {
+            p.prewarm_text(&format!("{} ({}) 0123456789abcdef scan x", cap.name, cap.code), 23.0, Weight::Display);
+        }
     }
     for toast in &app.toasts {
         p.prewarm_text(&toast.text, 23.0, Weight::Regular);

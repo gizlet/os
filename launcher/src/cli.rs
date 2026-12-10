@@ -94,6 +94,7 @@ PROFILE is a profile's ID or name.
                          (off until turned on)
   remote disconnect ID   end a connected computer's or browser's session
   remote serve           run the service here (gizlet-remote.service does)
+  bt-remote serve        run Bluetooth remote UHID + ATVV voice daemon
 
 Apps install in <prefix>/device/packages/apps/<ID> and services in
 <prefix>/device/packages/services/<ID>, for every profile. Each profile keeps
@@ -187,6 +188,7 @@ pub fn main(args: &[String]) -> i32 {
         ("service" | "services", rest) => service(&library, rest),
         ("ai", rest) => ai(&library, rest),
         ("remote", rest) => remote(&library, rest),
+        ("bt-remote", rest) => bt_remote(library.device_dir(), rest),
         ("store", rest) => store_command(&library, rest),
         ("profile" | "profiles", rest) => profile(&library, rest),
         ("inbox", rest) => inbox(&library, rest),
@@ -209,6 +211,22 @@ pub fn main(args: &[String]) -> i32 {
 }
 
 /// `gizlet ai ...`: the AI gateway apps reach at http://127.0.0.1:8766/v1.
+fn bt_remote(device_dir: std::path::PathBuf, args: &[String]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        match args {
+            [sub] if sub == "serve" => crate::bt_remote::daemon::run_serve(device_dir)
+                .map_err(|e| format!("bt-remote serve: {e}")),
+            _ => Err("usage: gizlet bt-remote serve".into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (device_dir, args);
+        Err("gizlet bt-remote is only supported on Linux".into())
+    }
+}
+
 fn ai(library: &Library, args: &[String]) -> Result<(), String> {
     use crate::ai::{gateway, AiSettings, BASE_URL};
     let prefix = library.prefix();

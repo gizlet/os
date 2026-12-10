@@ -17,6 +17,13 @@ use crate::system::{
     AUTO_TIME_ZONE,
 };
 use crate::zones::{Zone, ZONES};
+use gizlet_launcher::bt_remote::{
+    config::{
+        canonical_mac, GamepadButton, PowerKeyAction, RemoteConfig, RemotePreset, RemoteTarget,
+        VoiceMode,
+    },
+    BtRemoteClient, DaemonCommand, DaemonEvent,
+};
 use gizlet_launcher::cast::{CastAudioMode, CastDevice, CastPhase, CastQuality};
 use gizlet_launcher::inbox;
 use gizlet_launcher::network::{self, Kind as LinkKind};
@@ -58,6 +65,7 @@ pub enum Page {
     StoreSearch,
     Settings,
     ProfileDetails,
+    BtRemoteConfig,
     ButtonTest,
     Kids,
 }
@@ -77,6 +85,7 @@ impl Page {
             Page::StoreSearch => "StoreSearch",
             Page::Settings => "Settings",
             Page::ProfileDetails => "ProfileDetails",
+            Page::BtRemoteConfig => "BtRemoteConfig",
             Page::ButtonTest => "ButtonTest",
             Page::Kids => "Kids",
         }
@@ -273,6 +282,13 @@ pub enum ItemId {
     BtDevice(String),
     BtNearby(String),
     BtScan,
+    BtPairRemote,
+    BtRemoteEnable,
+    BtRemotePreset,
+    BtRemotePowerAction,
+    BtRemoteVoiceMode,
+    BtRemoteSlot(GamepadButton),
+    BtRemoteResetOverrides,
     UsbRefresh,
     Ssh,
     SshPassword,
@@ -449,6 +465,7 @@ pub enum DialogAction {
     WifiDisconnect,
     WifiForget(String),
     BtConnect(String),
+    BtConfigureRemote(String),
     BtDisconnect(String),
     BtForget(String),
     InstallUpdate,
@@ -498,6 +515,50 @@ pub struct BtUi {
     pub nearby: Option<Vec<BtDevice>>,
     /// Address of a device being paired, connected, disconnected or forgotten.
     pub busy: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum BtVoiceUi {
+    #[default]
+    Idle,
+    Recording { level: f32 },
+    Transcribing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BtPasskeyModal {
+    pub address: String,
+    pub device_name: String,
+    pub passkey: String,
+    pub entered: u16,
+    pub opened: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BtGuidedModal {
+    pub scanning: bool,
+    pub devices: Vec<BtDevice>,
+    pub focus: usize,
+    pub busy: Option<String>,
+    pub opened: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtCapturedKey {
+    pub code: u16,
+    pub name: String,
+    pub scan: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BtLearnModal {
+    pub mac: String,
+    pub device_name: String,
+    pub slot: GamepadButton,
+    pub slot_label: String,
+    pub captured: Option<BtCapturedKey>,
+    pub button: usize,
+    pub opened: f64,
 }
 
 #[derive(Default)]
@@ -1139,6 +1200,15 @@ pub struct App {
     pub inbox: InboxUi,
     pub wifi: WifiUi,
     pub bt: BtUi,
+    pub bt_remotes: RemoteConfig,
+    pub bt_remote_mac: Option<String>,
+    pub bt_remote_ipc: BtRemoteClient,
+    bt_adapter_seen: bool,
+    bt_text_session: Option<u64>,
+    pub bt_voice: BtVoiceUi,
+    pub bt_passkey: Option<BtPasskeyModal>,
+    pub bt_guided: Option<BtGuidedModal>,
+    pub bt_learn: Option<BtLearnModal>,
     pub ssh_switching: Option<bool>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
@@ -1149,9 +1219,12 @@ pub struct App {
     pub time: f64,
     pub gamepads: Vec<String>,
     /// Whether the effective resolved gamepad mapping swaps A and B, used by
-    /// button hints so labels stay aligned when `GIZLET_INPUT_CONFIG` overrides
-    /// `settings.swap_ab`.
+    /// button hints and synchronized to `gizlet-bt-remote` so `GIZLET_INPUT_CONFIG`
+    /// overrides `settings.swap_ab`.
     pub swap_ab_hints: bool,
+    /// When `GIZLET_INPUT_CONFIG` loads from file, caches its resolved A/B swap
+    /// boolean so toggling `ItemId::SwapAb` keeps the file's precedence.
+    bt_input_swap_override: Option<bool>,
     /// Counts the device reports received, so the screen is redrawn after one.
     pub revision: u64,
     /// Sounds to play, taken once a frame by [`App::take_sounds`].
@@ -1191,7 +1264,7 @@ impl App {
         };
         ReturnPage {
             profile: self.profiles.current.clone(),
-            pages: self.pages.iter().copied().take_while(|page| *page != Page::ProfileDetails).collect(),
+            pages: self.pages.iter().copied().take_while(|page| !matches!(page, Page::ProfileDetails | Page::BtRemoteConfig)).collect(),
             home_row: self.home_row,
             home_button: self.home_button,
             home_shortcut: HomeButton::ALL.get(self.home_button).copied().filter(|_| !self.kids),
@@ -1283,6 +1356,16 @@ impl App {
     }
 
     pub fn with_prefix(prefix: PathBuf, release: Option<String>) -> App {
+        let input_config = gizlet_device_input::InputConfig::load();
+        Self::with_prefix_and_input(prefix, release, &input_config, BtRemoteClient::connect_background())
+    }
+
+    pub(crate) fn with_prefix_and_input(
+        prefix: PathBuf,
+        release: Option<String>,
+        input_config: &gizlet_device_input::InputConfig,
+        bt_remote_ipc: BtRemoteClient,
+    ) -> App {
         let library = Library::new(prefix.clone());
         let settings_path = crate::settings::settings_path(library.profile());
         let settings = Settings::load(&settings_path);
@@ -1297,10 +1380,15 @@ impl App {
         } else {
             HomeRow::Buttons
         };
-        let swap_ab_hints = settings.swap_ab;
+        let bt_input_swap_override =
+            input_config.from_file.then(|| gizlet_launcher::input_resolve::swap_ab_resolved(input_config));
+        let swap_ab_hints = gizlet_launcher::input_resolve::effective_swap_ab(input_config, settings.swap_ab);
         let print_prefs = print::Preferences::load(&print::Preferences::path(library.profile()));
         let bg_writer = Arc::new(BgWriter::start());
         let fs_watch = FsWatcher::start(prefix.clone(), library.profile().to_path_buf(), apps_stamp);
+        let bt_device_dir = library.device_dir();
+        let bt_remotes = RemoteConfig::load(&bt_device_dir);
+        bt_remote_ipc.send(DaemonCommand::SetSwapAb { swap_ab: swap_ab_hints });
         let mut app = App {
             prefix: prefix.clone(),
             settings,
@@ -1349,6 +1437,15 @@ impl App {
             snapshot: None,
             wifi: WifiUi::default(),
             bt: BtUi::default(),
+            bt_remotes,
+            bt_remote_mac: None,
+            bt_remote_ipc,
+            bt_adapter_seen: gizlet_launcher::bluetooth::has_adapter(),
+            bt_text_session: None,
+            bt_voice: BtVoiceUi::Idle,
+            bt_passkey: None,
+            bt_guided: None,
+            bt_learn: None,
             ssh_switching: None,
             zone_switching: None,
             dialog: None,
@@ -1358,6 +1455,7 @@ impl App {
             time: 0.0,
             gamepads: Vec::new(),
             swap_ab_hints,
+            bt_input_swap_override,
             revision: 0,
             sounds: Vec::new(),
             audio_reset: false,
@@ -1502,6 +1600,10 @@ impl App {
         self.launching.is_some()
             || self.dialog.as_ref().is_some_and(|d| self.time - d.opened < OVERLAY_ENTRANCE_SECONDS)
             || self.cast_pin.as_ref().is_some_and(|p| p.submitting || self.time - p.opened < OVERLAY_ENTRANCE_SECONDS)
+            || self.bt_passkey.as_ref().is_some_and(|_| true)
+            || self.bt_guided.as_ref().is_some_and(|g| g.scanning || self.time - g.opened < OVERLAY_ENTRANCE_SECONDS)
+            || self.bt_learn.as_ref().is_some_and(|l| self.time - l.opened < OVERLAY_ENTRANCE_SECONDS)
+            || self.bt_voice != BtVoiceUi::Idle
             || !self.toasts.is_empty()
             || self.page() == Page::ButtonTest
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
@@ -1820,6 +1922,14 @@ impl App {
         self.settings.language.app_code()
     }
 
+    /// Synchronizes the resolved A/B swap state for hints and `gizlet-bt-remote`.
+    pub fn sync_resolved_swap_ab(&mut self, resolved: bool) {
+        if self.swap_ab_hints != resolved {
+            self.swap_ab_hints = resolved;
+            self.bt_remote_ipc.send(DaemonCommand::SetSwapAb { swap_ab: resolved });
+        }
+    }
+
     fn save(&mut self) {
         self.bg_writer.write_atomic(self.settings_path.clone(), self.settings.render().into_bytes());
     }
@@ -1893,6 +2003,7 @@ impl App {
         self.update_details();
         self.update_ai();
         self.update_remote();
+        self.update_bt_remote();
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
             self.power_after_update = None;
             if self.updates.as_ref().and_then(|updates| updates.job.as_ref()).is_some_and(|job| job.state == jobs::State::Cancelled) {
@@ -2797,6 +2908,18 @@ impl App {
         if self.switching_profile() || self.launching.is_some() {
             return true;
         }
+        if self.bt_learn.is_some() {
+            self.bt_learn_input(input);
+            return true;
+        }
+        if self.bt_passkey.is_some() {
+            self.bt_passkey_input(input);
+            return true;
+        }
+        if self.bt_guided.is_some() {
+            self.bt_guided_input(input);
+            return true;
+        }
         if self.keyboard.is_some() {
             self.keyboard_input(input);
             return true;
@@ -2820,7 +2943,9 @@ impl App {
             Page::Home => self.home_input(input),
             Page::Games | Page::Apps | Page::Services => self.grid_input(input),
             Page::Settings => self.settings_input(input),
-            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails => self.details_input(input),
+            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+                self.details_input(input)
+            }
             Page::Store => self.store_input(input),
             Page::StoreDetail => self.store_detail_input(input),
             Page::StoreSearch => self.store_search_input(input),
@@ -2864,10 +2989,22 @@ impl App {
                     }
                 }
                 if let Ok(b) = &s.bluetooth {
-                    if b.adapter.is_none() {
+                    let has_adapter = b.adapter.is_some();
+                    if !has_adapter {
                         self.bt.nearby = None;
                         self.bt.scanning = false;
                         self.bt.busy = None;
+                    }
+                    if bt_remote_adapter_appeared(&mut self.bt_adapter_seen, has_adapter, s.simulated) {
+                        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+                        {
+                            let prefix = self.prefix.clone();
+                            std::thread::spawn(move || {
+                                if let Err(error) = gizlet_launcher::bt_remote::ensure_running(&prefix) {
+                                    eprintln!("Gizlet launcher: cannot start Bluetooth remote service: {error}");
+                                }
+                            });
+                        }
                     }
                     let old_pcm = self
                         .snapshot
@@ -2948,15 +3085,63 @@ impl App {
                     }
                 }
             }
+            Event::BtGuidedNearby { result, finished } => {
+                if let Some(g) = &mut self.bt_guided {
+                    if finished {
+                        g.scanning = false;
+                    }
+                    match result {
+                        Ok(devs) => {
+                            let prev_addr = g.devices.get(g.focus).map(|d| d.address.clone());
+                            g.devices = devs;
+                            g.focus = prev_addr
+                                .and_then(|a| g.devices.iter().position(|d| d.address == a))
+                                .unwrap_or(0)
+                                .min(g.devices.len().saturating_sub(1));
+                        }
+                        Err(e) => {
+                            g.scanning = false;
+                            self.toast(T::Failed.fmt(l, &[&e]));
+                        }
+                    }
+                }
+            }
+            Event::BtPasskey(pk) => {
+                self.bt_passkey = pk.map(|info| {
+                    let opened = self
+                        .bt_passkey
+                        .as_ref()
+                        .filter(|old| old.address == info.address && old.passkey == info.passkey)
+                        .map(|old| old.opened)
+                        .unwrap_or(self.time);
+                    BtPasskeyModal {
+                        address: info.address,
+                        device_name: info.name,
+                        passkey: info.passkey,
+                        entered: info.entered,
+                        opened,
+                    }
+                });
+            }
             Event::BtAction { address, result } => {
                 if self.bt.busy.as_deref() == Some(address.as_str()) {
                     self.bt.busy = None;
+                }
+                if let Some(g) = &mut self.bt_guided {
+                    if g.busy.as_deref() == Some(address.as_str()) {
+                        g.busy = None;
+                    }
                 }
                 match result {
                     Ok(()) => {
                         if let Some(nearby) = &mut self.bt.nearby {
                             nearby.retain(|d| !d.address.eq_ignore_ascii_case(&address));
                         }
+                        if self.bt_guided.as_ref().is_some() {
+                            self.bt_guided = None;
+                        }
+                        self.bt_remotes = RemoteConfig::load(&self.library.device_dir());
+                        self.bt_remote_ipc.send(DaemonCommand::Reload);
                     }
                     Err(e) => self.toast(T::Failed.fmt(l, &[&e])),
                 }
@@ -2999,6 +3184,402 @@ impl App {
         if self.bt_adapter_present() && !self.bt.scanning && self.bt.busy.is_none() {
             self.bt.scanning = true;
             self.system.send(Request::BtScan);
+        }
+    }
+
+    pub fn bt_has_atvv_mic(&self) -> bool {
+        matches!(
+            self.snapshot.as_ref().map(|s| &s.bluetooth),
+            Some(Ok(bt)) if bt.voice_mic().is_some()
+        )
+    }
+
+    pub fn bt_remote_config_title(&self) -> String {
+        let Some(mac) = self.bt_remote_mac.as_deref() else {
+            return self.t(T::BtRemoteTitle).into();
+        };
+        let dev_name = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.bluetooth.as_ref().ok())
+            .and_then(|bt| bt.devices.iter().find(|d| d.address.eq_ignore_ascii_case(mac)))
+            .map(|d| d.name.clone())
+            .or_else(|| self.bt_remotes.get(mac).map(|c| c.name.clone()).filter(|n| !n.is_empty()))
+            .unwrap_or_else(|| mac.to_string());
+        format!("{dev_name} · {}", self.t(T::BtRemoteTitle))
+    }
+
+    fn open_bt_remote_config(&mut self, mac: &str) {
+        let canonical = canonical_mac(mac);
+        let name = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.bluetooth.as_ref().ok())
+            .and_then(|bt| bt.devices.iter().find(|d| d.address.eq_ignore_ascii_case(&canonical)))
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        self.bt_remotes = RemoteConfig::load(&self.library.device_dir());
+        if self.bt_remotes.get(&canonical).is_none() {
+            let entry = self.bt_remotes.get_or_insert_mut(&canonical, &name);
+            entry.enabled = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.bluetooth.as_ref().ok())
+                .and_then(|bt| bt.devices.iter().find(|d| d.address.eq_ignore_ascii_case(&canonical)))
+                .is_some_and(|d| d.kind == DeviceKind::Remote);
+        }
+        self.bt_remote_mac = Some(canonical);
+        self.focus.item = 0;
+        self.push(Page::BtRemoteConfig);
+    }
+
+    fn save_bt_remotes(&mut self) {
+        if let Err(err) = self.bt_remotes.save(&self.library.device_dir()) {
+            self.toast(T::Failed.fmt(self.lang(), &[&err.to_string()]));
+            return;
+        }
+        self.bt_remote_ipc.send(DaemonCommand::Reload);
+        self.system.send(Request::Refresh);
+        self.revision += 1;
+    }
+
+    fn bt_slot_label(&self, slot: GamepadButton) -> &str {
+        self.t(match slot {
+            GamepadButton::DpadUp => T::BtSlotDpadUp,
+            GamepadButton::DpadDown => T::BtSlotDpadDown,
+            GamepadButton::DpadLeft => T::BtSlotDpadLeft,
+            GamepadButton::DpadRight => T::BtSlotDpadRight,
+            GamepadButton::A => T::BtSlotA,
+            GamepadButton::B => T::BtSlotB,
+            GamepadButton::X => T::BtSlotX,
+            GamepadButton::Y => T::BtSlotY,
+            GamepadButton::Start => T::BtSlotStart,
+            GamepadButton::Select => T::BtSlotSelect,
+            GamepadButton::Home => T::BtSlotHome,
+            GamepadButton::L1 => T::BtSlotL1,
+            GamepadButton::R1 => T::BtSlotR1,
+            _ => T::Unknown,
+        })
+    }
+
+    fn bt_remote_details(&self) -> Vec<Item> {
+        const SLOTS: [GamepadButton; 13] = [
+            GamepadButton::A,
+            GamepadButton::B,
+            GamepadButton::Home,
+            GamepadButton::Start,
+            GamepadButton::Select,
+            GamepadButton::DpadUp,
+            GamepadButton::DpadDown,
+            GamepadButton::DpadLeft,
+            GamepadButton::DpadRight,
+            GamepadButton::X,
+            GamepadButton::Y,
+            GamepadButton::L1,
+            GamepadButton::R1,
+        ];
+        let mut items = Vec::new();
+        let Some(mac) = self.bt_remote_mac.as_deref() else { return items };
+        let cfg = self.bt_remotes.get(mac).cloned().unwrap_or_default();
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+
+        items.push(Item::new(ItemId::BtRemoteEnable, t(T::BtRemoteEnable), ItemValue::Toggle(cfg.enabled)));
+        if !cfg.enabled {
+            return items;
+        }
+
+        let preset_label = match cfg.preset {
+            RemotePreset::Standard => t(T::BtRemotePresetStandard),
+            RemotePreset::Live => t(T::BtRemotePresetLive),
+            RemotePreset::Custom => t(T::BtRemotePresetCustom),
+        };
+        items.push(Item::new(ItemId::BtRemotePreset, t(T::BtRemotePreset), ItemValue::Choice(preset_label)));
+
+        let power_label = match cfg.power_action {
+            PowerKeyAction::ScreenToggle => t(T::BtRemotePowerScreen),
+            PowerKeyAction::Ignore => t(T::BtRemotePowerIgnore),
+            PowerKeyAction::Sleep => t(T::BtRemotePowerSleep),
+        };
+        items.push(Item::new(ItemId::BtRemotePowerAction, t(T::BtRemotePowerAction), ItemValue::Choice(power_label)));
+
+        let voice_label = match cfg.voice_mode {
+            VoiceMode::AtvvDictate => t(T::BtRemoteVoiceDictate),
+            VoiceMode::AtvvMic => t(T::BtRemoteVoiceMicOnly),
+            VoiceMode::Key => t(T::BtRemoteVoiceKeyOnly),
+        };
+        items.push(Item::new(ItemId::BtRemoteVoiceMode, t(T::BtRemoteVoiceMode), ItemValue::Choice(voice_label)));
+
+        items.push(Item::section(t(T::BtRemoteKeysSection)));
+        for slot in SLOTS {
+            let wanted = RemoteTarget::Gamepad(slot);
+            let override_str = cfg
+                .overrides
+                .iter()
+                .find(|(_, tgt)| **tgt == wanted)
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| t(T::BtRemotePresetTag));
+            items.push(Item::new(
+                ItemId::BtRemoteSlot(slot),
+                self.bt_slot_label(slot),
+                ItemValue::Choice(override_str),
+            ));
+        }
+        items.push(Item::new(ItemId::BtRemoteResetOverrides, t(T::BtRemoteResetOverrides), ItemValue::Button));
+        items
+    }
+
+    fn cycle_bt_remote_item(&mut self, id: &ItemId, step: i32) {
+        let Some(mac) = self.bt_remote_mac.clone() else { return };
+        let name = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.bluetooth.as_ref().ok())
+            .and_then(|bt| bt.devices.iter().find(|d| d.address.eq_ignore_ascii_case(&mac)))
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        let entry = self.bt_remotes.get_or_insert_mut(&mac, &name);
+        match id {
+            ItemId::BtRemoteEnable => entry.enabled = !entry.enabled,
+            ItemId::BtRemotePreset => {
+                entry.preset = if step >= 0 {
+                    entry.preset.next()
+                } else {
+                    entry.preset.next().next()
+                };
+            }
+            ItemId::BtRemotePowerAction => {
+                entry.power_action = if step >= 0 {
+                    entry.power_action.next()
+                } else {
+                    entry.power_action.next().next()
+                };
+            }
+            ItemId::BtRemoteVoiceMode => {
+                entry.voice_mode = if step >= 0 {
+                    entry.voice_mode.next()
+                } else {
+                    entry.voice_mode.next().next()
+                };
+            }
+            _ => return,
+        }
+        self.save_bt_remotes();
+    }
+
+    fn open_bt_learn_modal(&mut self, slot: GamepadButton) {
+        let Some(mac) = self.bt_remote_mac.clone() else { return };
+        let device_name = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.bluetooth.as_ref().ok())
+            .and_then(|bt| bt.devices.iter().find(|d| d.address.eq_ignore_ascii_case(&mac)))
+            .map(|d| d.name.clone())
+            .or_else(|| self.bt_remotes.get(&mac).map(|c| c.name.clone()))
+            .unwrap_or_else(|| mac.clone());
+        let slot_label = self.bt_slot_label(slot).to_string();
+        self.bt_learn = Some(BtLearnModal {
+            mac: mac.clone(),
+            device_name,
+            slot,
+            slot_label,
+            captured: None,
+            button: 2,
+            opened: self.time,
+        });
+        self.bt_remote_ipc.send(DaemonCommand::CaptureStart { mac });
+    }
+
+    fn reset_bt_remote_overrides(&mut self) {
+        let Some(mac) = self.bt_remote_mac.clone() else { return };
+        if let Some(entry) = self.bt_remotes.devices.get_mut(&mac) {
+            entry.overrides.clear();
+            if entry.preset == RemotePreset::Custom {
+                entry.preset = RemotePreset::Standard;
+            }
+        }
+        self.save_bt_remotes();
+        self.toast(self.t(T::BtRemoteResetDone));
+    }
+
+    fn update_bt_remote(&mut self) {
+        let text_session = self.keyboard.as_ref().map(|kb| kb.session_id);
+        if text_session != self.bt_text_session {
+            self.bt_text_session = text_session;
+            self.bt_remote_ipc.send(DaemonCommand::SetTextMode {
+                active: text_session.is_some(),
+                session_id: text_session.unwrap_or(0),
+            });
+        }
+        while let Some(ev) = self.bt_remote_ipc.try_recv() {
+            self.handle_bt_remote_event(ev);
+        }
+    }
+
+    fn handle_bt_remote_event(&mut self, ev: DaemonEvent) {
+        match ev {
+            DaemonEvent::Key { mac, code, name, scan } => {
+                if let Some(learn) = &mut self.bt_learn {
+                    if learn.mac.eq_ignore_ascii_case(&mac) {
+                        learn.captured = Some(BtCapturedKey { code, name, scan });
+                        learn.button = 0;
+                        self.revision += 1;
+                    }
+                }
+            }
+            DaemonEvent::VoiceState { state, level } => {
+                self.bt_voice = match state.as_str() {
+                    "recording" => BtVoiceUi::Recording { level },
+                    "transcribing" => BtVoiceUi::Transcribing,
+                    _ => BtVoiceUi::Idle,
+                };
+                self.revision += 1;
+            }
+            DaemonEvent::Dictation { text, session_id } => {
+                if let Some(kb) = &mut self.keyboard {
+                    if session_id.is_none_or(|sid| sid == 0 || sid == kb.session_id) {
+                        for ch in text.chars() {
+                            kb.type_char(ch);
+                        }
+                        self.revision += 1;
+                    }
+                }
+            }
+            DaemonEvent::DictationError { code, message, session_id } => {
+                if session_id.is_some_and(|sid| {
+                    sid != 0 && self.keyboard.as_ref().is_none_or(|kb| kb.session_id != sid)
+                }) {
+                    return;
+                }
+                let msg = match code.as_str() {
+                    "ai_disabled" | "account_required" | "offline" | "rate_limited" | "upstream_error" => {
+                        gizlet_launcher::ai::message(&code, self.lang(), "", 0)
+                    }
+                    _ => message,
+                };
+                self.toast(msg);
+                self.revision += 1;
+            }
+        }
+    }
+
+    fn bt_guided_input(&mut self, input: &Input) {
+        let Some(g) = &mut self.bt_guided else { return };
+        let mut pair_addr = None;
+        let mut rescan = false;
+        let mut close = false;
+        for &a in &input.pressed {
+            match a {
+                Action::B => close = true,
+                Action::Up if !g.devices.is_empty() => {
+                    let n = g.devices.len();
+                    g.focus = (g.focus + n - 1) % n;
+                }
+                Action::Down if !g.devices.is_empty() => {
+                    let n = g.devices.len();
+                    g.focus = (g.focus + 1) % n;
+                }
+                Action::Y if !g.scanning && g.busy.is_none() => rescan = true,
+                Action::A if g.busy.is_none() => {
+                    if g.devices.is_empty() && !g.scanning {
+                        rescan = true;
+                    } else if let Some(dev) = g.devices.get(g.focus) {
+                        pair_addr = Some(dev.address.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if close {
+            let cancel_pair = self.bt_guided.as_ref().is_some_and(|g| g.busy.is_some());
+            self.system.send(Request::BtGuidedScanStop);
+            if cancel_pair {
+                self.bt.busy = None;
+                self.system.send(Request::BtCancelPair);
+            }
+            self.bt_guided = None;
+        } else if let Some(addr) = pair_addr {
+            if let Some(g) = &mut self.bt_guided {
+                g.busy = Some(addr.clone());
+                g.scanning = false;
+            }
+            self.bt.busy = Some(addr.clone());
+            self.system.send(Request::BtGuidedScanStop);
+            self.system.send(Request::BtPair(addr));
+        } else if rescan {
+            if let Some(g) = &mut self.bt_guided {
+                g.devices.clear();
+                g.focus = 0;
+                g.scanning = true;
+            }
+            self.system.send(Request::BtGuidedScanStart);
+        }
+    }
+
+    fn bt_passkey_input(&mut self, input: &Input) {
+        if input.pressed(Action::B) {
+            self.bt_passkey = None;
+            self.bt.busy = None;
+            if let Some(g) = &mut self.bt_guided {
+                g.busy = None;
+            }
+            self.system.send(Request::BtCancelPair);
+        }
+    }
+
+    fn bt_learn_input(&mut self, input: &Input) {
+        let Some(learn) = &mut self.bt_learn else { return };
+        let mut action_idx = None;
+        let mut close = false;
+        for &a in &input.pressed {
+            match a {
+                Action::B => close = true,
+                Action::Left | Action::Up => learn.button = (learn.button + 2) % 3,
+                Action::Right | Action::Down => learn.button = (learn.button + 1) % 3,
+                Action::A => action_idx = Some(learn.button),
+                _ => {}
+            }
+        }
+        if close {
+            self.bt_learn = None;
+            self.bt_remote_ipc.send(DaemonCommand::CaptureStop);
+            return;
+        }
+        if let Some(btn) = action_idx {
+            let learn = self.bt_learn.take().unwrap();
+            self.bt_remote_ipc.send(DaemonCommand::CaptureStop);
+            match btn {
+                0 => {
+                    if let Some(cap) = learn.captured {
+                        let key = if let Some(ref scan) = cap.scan {
+                            format!("scan:{scan}")
+                        } else {
+                            format!("key:{}", cap.code)
+                        };
+                        let slot_name = learn.slot_label.clone();
+                        let entry = self.bt_remotes.get_or_insert_mut(&learn.mac, &learn.device_name);
+                        entry.overrides.insert(key.clone(), RemoteTarget::Gamepad(learn.slot));
+                        self.save_bt_remotes();
+                        let l = self.lang();
+                        self.toast(T::BtLearnSaved.fmt(l, &[&key, &slot_name]));
+                    } else {
+                        // Ignore Confirm if no key pressed yet; keep modal open.
+                        self.bt_learn = Some(learn);
+                        self.bt_remote_ipc.send(DaemonCommand::CaptureStart {
+                            mac: self.bt_remote_mac.clone().unwrap_or_default(),
+                        });
+                    }
+                }
+                1 => {
+                    let target = RemoteTarget::Gamepad(learn.slot);
+                    if let Some(entry) = self.bt_remotes.devices.get_mut(&learn.mac) {
+                        entry.overrides.retain(|_, v| *v != target);
+                    }
+                    self.save_bt_remotes();
+                    self.toast(self.t(T::BtLearnCleared));
+                }
+                _ => {}
+            }
         }
     }
 
@@ -3761,6 +4342,7 @@ impl App {
     pub fn detail_items(&self) -> Vec<Item> {
         match self.page() {
             Page::ProfileDetails => self.profile_details(),
+            Page::BtRemoteConfig => self.bt_remote_details(),
             Page::AppDetails => self.app_items(),
             _ => self.service_items(),
         }
@@ -3838,7 +4420,19 @@ impl App {
                     self.close_profile();
                     return;
                 }
+                Action::B if self.page() == Page::BtRemoteConfig => {
+                    self.pages.pop();
+                    self.focus.item = 0;
+                    return;
+                }
                 Action::B => return self.close_details(),
+                Action::Left | Action::Right if self.page() == Page::BtRemoteConfig => {
+                    let step = if action == Action::Right { 1 } else { -1 };
+                    if let Some(item) = items.get(self.focus.item) {
+                        self.cycle_bt_remote_item(&item.id, step);
+                    }
+                    return;
+                }
                 // Through the information below the controls too, as in Settings, so the page scrolls to it.
                 // Up from the first control leaves the focus on the heading, and the page
                 // scrolls back to what is above it, such as a long description.
@@ -4268,6 +4862,26 @@ impl App {
             ItemId::WifiDisconnect => self.system.send(Request::WifiDisconnect),
             ItemId::WifiNetwork(ssid) => self.choose_network(ssid),
             ItemId::BtScan => self.bt_scan(),
+            ItemId::BtPairRemote => {
+                if self.bt_adapter_present() && self.bt.busy.is_none() {
+                    self.bt_guided = Some(BtGuidedModal {
+                        scanning: true,
+                        devices: Vec::new(),
+                        focus: 0,
+                        busy: None,
+                        opened: self.time,
+                    });
+                    self.system.send(Request::BtGuidedScanStart);
+                }
+            }
+            ItemId::BtRemoteEnable
+            | ItemId::BtRemotePreset
+            | ItemId::BtRemotePowerAction
+            | ItemId::BtRemoteVoiceMode => {
+                self.cycle_bt_remote_item(&item.id, 1);
+            }
+            ItemId::BtRemoteSlot(slot) => self.open_bt_learn_modal(*slot),
+            ItemId::BtRemoteResetOverrides => self.reset_bt_remote_overrides(),
             ItemId::UsbRefresh => self.system.send(Request::Refresh),
             ItemId::BtDevice(addr) => self.bt_menu(addr),
             ItemId::BtNearby(addr) => {
@@ -4323,7 +4937,8 @@ impl App {
             ItemId::ButtonTest => self.push(Page::ButtonTest),
             ItemId::SwapAb => {
                 self.settings.swap_ab = !self.settings.swap_ab;
-                self.swap_ab_hints = self.settings.swap_ab;
+                let resolved = self.bt_input_swap_override.unwrap_or(self.settings.swap_ab);
+                self.sync_resolved_swap_ab(resolved);
                 self.save();
             }
             ItemId::Language(lang) => {
@@ -4400,6 +5015,9 @@ impl App {
         } else if dev.kind != DeviceKind::Speaker || can_connect_audio {
             buttons.push((self.t(T::BtConnect).into(), DialogAction::BtConnect(dev.address.clone())));
         }
+        if dev.kind != DeviceKind::Speaker {
+            buttons.push((self.t(T::BtConfigureRemote).into(), DialogAction::BtConfigureRemote(dev.address.clone())));
+        }
         buttons.push((self.t(T::BtForget).into(), DialogAction::BtForget(dev.address.clone())));
         buttons.push((self.t(T::Close).into(), DialogAction::Close));
         self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
@@ -4438,6 +5056,9 @@ impl App {
                         DialogAction::BtConnect(addr) => {
                             self.bt.busy = Some(addr.clone());
                             self.system.send(Request::BtConnect(addr));
+                        }
+                        DialogAction::BtConfigureRemote(addr) => {
+                            self.open_bt_remote_config(&addr);
                         }
                         DialogAction::BtDisconnect(addr) => {
                             self.bt.busy = Some(addr.clone());
@@ -5136,6 +5757,11 @@ impl App {
                         items.push(Item::info(t(T::AudioOutput), speaker.name.clone()));
                     }
                 }
+                if let Ok(bt) = &snap.bluetooth {
+                    if let Some(mic) = bt.voice_mic() {
+                        items.push(Item::info(t(T::SoundMicInput), format!("{} · ATVV 16 kHz", mic.name)));
+                    }
+                }
                 match &snap.volume {
                     Ok(v) => items.push(Item::new(ItemId::Volume, t(T::Volume), ItemValue::Slider(*v))),
                     Err(m) => items.push(self.missing(m, T::NoAudio, Some(T::NoAudioBody))),
@@ -5691,7 +6317,7 @@ impl App {
             items.push(Item::section(t(T::BtMyDevices)));
             for dev in &bt.devices {
                 let busy = self.bt.busy.as_deref() == Some(dev.address.as_str());
-                let (status, highlight) = if busy {
+                let (mut status, highlight) = if busy {
                     (t(T::WifiConnecting), false)
                 } else if dev.connected && dev.audio_output {
                     (t(T::BtConnectedAudio), true)
@@ -5702,6 +6328,14 @@ impl App {
                 } else {
                     (t(T::WifiNotConnected), false)
                 };
+                if !busy {
+                    if dev.has_voice_mic {
+                        status = format!("{status} · {}", t(T::BtMicOnline));
+                    }
+                    if let Some(batt) = dev.battery_percent {
+                        status = format!("{status} · {batt}%");
+                    }
+                }
                 items.push(Item::new(
                     ItemId::BtDevice(dev.address.clone()),
                     dev.name.clone(),
@@ -5711,6 +6345,7 @@ impl App {
         }
 
         items.push(Item::section(t(T::BtNearby)));
+        items.push(Item::new(ItemId::BtPairRemote, t(T::BtPairRemote), ItemValue::Button));
         if self.bt.scanning {
             items.push(Item::new(ItemId::None, t(T::BtScanning), ItemValue::Busy));
         } else {
@@ -5725,12 +6360,22 @@ impl App {
                 for dev in visible {
                     let busy = self.bt.busy.as_deref() == Some(dev.address.as_str());
                     let kind_label = match dev.kind {
+                        DeviceKind::Remote if dev.has_voice_mic => {
+                            format!("{} · {}", t(T::BtKindRemote), t(T::BtMicOnline))
+                        }
+                        DeviceKind::Remote => t(T::BtKindRemote),
                         DeviceKind::Speaker => t(T::BtKindSpeaker),
                         DeviceKind::Gamepad => t(T::BtKindGamepad),
                         DeviceKind::Keyboard => t(T::BtKindKeyboard),
+                        DeviceKind::Mouse => t(T::BtKindMouse),
                         DeviceKind::Unknown => t(T::BtKindUnknown),
                     };
-                    let status = if busy { t(T::WifiConnecting) } else { kind_label };
+                    let mut status = if busy { t(T::WifiConnecting) } else { kind_label };
+                    if !busy {
+                        if let Some(batt) = dev.battery_percent {
+                            status = format!("{status} · {batt}%");
+                        }
+                    }
                     items.push(Item::new(
                         ItemId::BtNearby(dev.address.clone()),
                         dev.name.clone(),
@@ -7455,6 +8100,8 @@ mod tests {
             connected: false,
             trusted: true,
             audio_output: false,
+            has_name: true,
+            ..BtDevice::default()
         };
         snap.bluetooth = Ok(BtState {
             adapter: Some(AdapterInfo { name: "RTL8761B".into(), br_edr: true, onboard_max2: false, usb_id: None }),
@@ -7734,4 +8381,262 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(prefix);
     }
+
+    #[test]
+    fn bluetooth_remote_guided_passkey_config_and_dictation_flows() {
+        let prefix = test_prefix("bt-remote-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, requests) = System::for_test();
+        app.system = system;
+        let mut snap = crate::system::probe(prefix.clone());
+
+        let remote = BtDevice {
+            address: "66:77:88:99:AA:BB".into(),
+            name: "小米蓝牙遥控器 2 Pro".into(),
+            kind: DeviceKind::Remote,
+            paired: true,
+            connected: true,
+            trusted: true,
+            has_voice_mic: true,
+            has_hog: true,
+            has_name: true,
+            battery_percent: Some(85),
+            appearance: Some(0x0180),
+            ..BtDevice::default()
+        };
+        snap.bluetooth = Ok(BtState {
+            adapter: Some(crate::system::AdapterInfo { name: "AIC8800DC".into(), br_edr: false, onboard_max2: true, usb_id: None }),
+            audio_ready: true,
+            active_pcm: None,
+            devices: vec![remote.clone()],
+        });
+        app.snapshot = Some(snap);
+
+        // Settings -> Bluetooth shows remote + Mic + battery 85% and + Pair TV Remote button.
+        let bt_items = app.settings_items(Category::Bluetooth);
+        assert!(bt_items.iter().any(|i| {
+            i.id == ItemId::BtDevice(remote.address.clone())
+                && matches!(&i.value, ItemValue::Bluetooth { kind: DeviceKind::Remote, status, .. }
+                    if status.contains("85%") && status.contains(app.t(T::BtMicOnline)))
+        }));
+        assert!(bt_items.iter().any(|i| i.id == ItemId::BtPairRemote));
+
+        // Settings -> Sound displays ATVV wireless microphone row.
+        let sound_items = app.settings_items(Category::Sound);
+        assert!(sound_items.contains(&Item::info(app.t(T::SoundMicInput), "小米蓝牙遥控器 2 Pro · ATVV 16 kHz")));
+
+        // Open remote configuration subpage from dialog menu and cycle options.
+        app.bt_menu(&remote.address);
+        assert!(app.dialog.as_ref().unwrap().buttons.iter().any(|(_, a)| matches!(a, DialogAction::BtConfigureRemote(_))));
+        app.open_bt_remote_config(&remote.address);
+        assert_eq!(app.page(), Page::BtRemoteConfig);
+        app.cycle_bt_remote_item(&ItemId::BtRemotePreset, 1);
+        app.cycle_bt_remote_item(&ItemId::BtRemotePowerAction, 1);
+        assert_eq!(app.bt_remotes.get(&remote.address).unwrap().preset, RemotePreset::Live);
+        assert_eq!(app.bt_remotes.get(&remote.address).unwrap().power_action, PowerKeyAction::Ignore);
+
+        // Key learning captures event and saves "scan:<hex>" override cleanly.
+        app.open_bt_learn_modal(GamepadButton::Start);
+        assert!(app.bt_learn.is_some());
+        if let Some(learn) = &mut app.bt_learn {
+            learn.captured = Some(BtCapturedKey { code: 139, name: "KEY_MENU".into(), scan: Some("c0040".into()) });
+            learn.button = 0;
+        }
+        app.bt_learn_input(&press(Action::A));
+        assert!(app.bt_learn.is_none());
+        assert_eq!(
+            app.bt_remotes.get(&remote.address).unwrap().overrides.get("scan:c0040"),
+            Some(&RemoteTarget::Gamepad(GamepadButton::Start))
+        );
+
+        // Guided remote pairing modal updates and triggers pairing on A.
+        while requests.try_recv().is_ok() {}
+        app.pages.pop();
+        app.push(Page::Settings);
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Bluetooth).unwrap();
+        app.focus.in_content = true;
+        app.activate(&Item::new(ItemId::BtPairRemote, "", ItemValue::Button));
+        assert!(app.bt_guided.is_some());
+        assert_eq!(requests.try_recv().ok(), Some(Request::BtGuidedScanStart));
+        app.on_event(Event::BtGuidedNearby { result: Ok(vec![remote.clone()]), finished: true });
+        app.bt_guided_input(&press(Action::A));
+        let _ = requests.try_recv(); // BtGuidedScanStop
+        assert_eq!(requests.try_recv().ok(), Some(Request::BtPair(remote.address.clone())));
+
+        // Guided pairing with >4 candidates navigates past index 3 and pairs the 6th device.
+        app.bt.busy = None;
+        app.bt_guided = None;
+        let mut many: Vec<BtDevice> = (0..6)
+            .map(|i| BtDevice {
+                address: format!("AA:BB:CC:DD:EE:{i:02}"),
+                name: format!("Remote {i}"),
+                kind: DeviceKind::Remote,
+                has_hog: true,
+                has_name: true,
+                ..BtDevice::default()
+            })
+            .collect();
+        app.activate(&Item::new(ItemId::BtPairRemote, "", ItemValue::Button));
+        let _ = requests.try_recv();
+        app.on_event(Event::BtGuidedNearby {
+            result: Ok(many.clone()),
+            finished: true,
+        });
+        for _ in 0..5 {
+            app.bt_guided_input(&press(Action::Down));
+        }
+        assert_eq!(app.bt_guided.as_ref().unwrap().focus, 5);
+        app.bt_guided_input(&press(Action::A));
+        let _ = requests.try_recv(); // BtGuidedScanStop
+        assert_eq!(
+            requests.try_recv().ok(),
+            Some(Request::BtPair(many.pop().unwrap().address))
+        );
+        // Pressing B while guided pairing is active cancels the queued/running pair cleanly.
+        assert!(app.bt.busy.is_some());
+        app.bt_guided_input(&press(Action::B));
+        assert!(app.bt_guided.is_none());
+        assert!(app.bt.busy.is_none());
+        assert_eq!(requests.try_recv().ok(), Some(Request::BtGuidedScanStop));
+        assert_eq!(requests.try_recv().ok(), Some(Request::BtCancelPair));
+
+        // Passkey modal started from guided pairing updates entered count and clears bt_guided.busy on cancel.
+        app.bt_guided = Some(BtGuidedModal {
+            devices: vec![remote.clone()],
+            focus: 0,
+            scanning: false,
+            busy: Some("33:44:55:66:77:88".into()),
+            opened: 0.0,
+        });
+        app.bt.busy = Some("33:44:55:66:77:88".into());
+        app.on_event(Event::BtPasskey(Some(crate::system::BtPasskey {
+            address: "33:44:55:66:77:88".into(),
+            name: "Keyboard K380".into(),
+            passkey: "482910".into(),
+            entered: 0,
+        })));
+        app.on_event(Event::BtPasskey(Some(crate::system::BtPasskey {
+            address: "33:44:55:66:77:88".into(),
+            name: "Keyboard K380".into(),
+            passkey: "482910".into(),
+            entered: 4,
+        })));
+        assert_eq!(app.bt_passkey.as_ref().unwrap().entered, 4);
+        app.bt_passkey_input(&press(Action::B));
+        assert!(app.bt_passkey.is_none());
+        assert!(app.bt.busy.is_none());
+        assert!(app.bt_guided.as_ref().unwrap().busy.is_none());
+        assert_eq!(requests.try_recv().ok(), Some(Request::BtCancelPair));
+        app.bt_guided = None;
+
+        // On-screen keyboard accepts voice dictation chars ONLY for matching keyboard session.
+        let kb_first = Keyboard::text("Search".to_string(), keyboard::Purpose::StoreSearch, "");
+        let first_session = kb_first.session_id;
+        app.keyboard = Some(kb_first);
+        app.bt_voice = BtVoiceUi::Recording { level: 0.7 };
+        app.handle_bt_remote_event(DaemonEvent::Dictation {
+            text: "超级马里奥".into(),
+            session_id: Some(first_session),
+        });
+        assert_eq!(app.keyboard.as_ref().unwrap().text, "超级马里奥");
+
+        // Delayed dictation result from previous session MUST NOT populate a newly opened field.
+        app.keyboard = Some(Keyboard::passphrase("Wi-Fi".into(), "HomeNet".into()));
+        app.handle_bt_remote_event(DaemonEvent::Dictation {
+            text: "stale search".into(),
+            session_id: Some(first_session),
+        });
+        assert_eq!(app.keyboard.as_ref().unwrap().text, "");
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn bt_remote_swap_ab_follows_resolved_input_config_over_saved_setting() {
+        let prefix = test_prefix("bt-remote-swap-override");
+        let lib = Library::new(prefix.clone());
+        let settings_path = crate::settings::settings_path(lib.profile());
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+
+        // Case 1: saved swap_ab=false, GIZLET_INPUT_CONFIG maps A->south, B->east (swapped).
+        Settings { swap_ab: false, ..Settings::default() }.save(&settings_path).unwrap();
+        let swapped_cfg = gizlet_device_input::InputConfig::parse(
+            r#"{"version":1,"gamepad":{"a":["south"],"b":["east"]}}"#,
+        )
+        .unwrap();
+        let (ipc1, rx1, _ev1) = BtRemoteClient::loopback_for_test();
+        let mut app1 = App::with_prefix_and_input(prefix.clone(), None, &swapped_cfg, ipc1);
+        assert!(app1.swap_ab_hints);
+        assert_eq!(rx1.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: true }));
+
+        // Toggling ItemId::SwapAb flips saved setting, while file mapping keeps override=true.
+        app1.activate(&Item::new(ItemId::SwapAb, "", ItemValue::Toggle(false)));
+        assert!(app1.settings.swap_ab);
+        assert!(app1.swap_ab_hints);
+        assert!(rx1.try_recv().is_err());
+
+        // Case 2: saved swap_ab=true, GIZLET_INPUT_CONFIG maps A->east, B->south (not swapped).
+        Settings { swap_ab: true, ..Settings::default() }.save(&settings_path).unwrap();
+        let default_order_cfg = gizlet_device_input::InputConfig::parse(
+            r#"{"version":1,"gamepad":{"a":["east"],"b":["south"]}}"#,
+        )
+        .unwrap();
+        let (ipc2, rx2, _ev2) = BtRemoteClient::loopback_for_test();
+        let mut app2 = App::with_prefix_and_input(prefix.clone(), None, &default_order_cfg, ipc2);
+        assert!(!app2.swap_ab_hints);
+        assert_eq!(rx2.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: false }));
+        app2.activate(&Item::new(ItemId::SwapAb, "", ItemValue::Toggle(true)));
+        assert!(!app2.settings.swap_ab);
+        assert!(!app2.swap_ab_hints);
+        assert!(rx2.try_recv().is_err());
+
+        // Case 3: default config without file override follows setting toggles and sync_resolved_swap_ab.
+        Settings { swap_ab: false, ..Settings::default() }.save(&settings_path).unwrap();
+        let no_file_cfg = gizlet_device_input::InputConfig::default();
+        let (ipc3, rx3, _ev3) = BtRemoteClient::loopback_for_test();
+        let mut app3 = App::with_prefix_and_input(prefix.clone(), None, &no_file_cfg, ipc3);
+        assert!(!app3.swap_ab_hints);
+        assert_eq!(rx3.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: false }));
+        app3.activate(&Item::new(ItemId::SwapAb, "", ItemValue::Toggle(false)));
+        assert!(app3.swap_ab_hints);
+        assert_eq!(rx3.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: true }));
+        app3.sync_resolved_swap_ab(false);
+        assert!(!app3.swap_ab_hints);
+        assert_eq!(rx3.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: false }));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn bt_remote_adapter_appeared_tracks_hotplug_transitions_and_ignores_simulated() {
+        let mut seen = false;
+        assert!(!bt_remote_adapter_appeared(&mut seen, false, false));
+        assert!(!seen);
+
+        // Hot-plugging a dongle triggers daemon startup once until unplugged.
+        assert!(bt_remote_adapter_appeared(&mut seen, true, false));
+        assert!(seen);
+        assert!(!bt_remote_adapter_appeared(&mut seen, true, false));
+        assert!(seen);
+
+        // Unplugging resets tracking so replugging triggers startup again.
+        assert!(!bt_remote_adapter_appeared(&mut seen, false, false));
+        assert!(!seen);
+        assert!(bt_remote_adapter_appeared(&mut seen, true, false));
+
+        // Simulated snapshots never start the Linux systemd service.
+        let mut sim_seen = false;
+        assert!(!bt_remote_adapter_appeared(&mut sim_seen, true, true));
+        assert!(sim_seen);
+    }
+}
+
+fn bt_remote_adapter_appeared(seen: &mut bool, has_adapter: bool, simulated: bool) -> bool {
+    if simulated {
+        *seen = has_adapter;
+        return false;
+    }
+    let appeared = has_adapter && !*seen;
+    *seen = has_adapter;
+    appeared
 }

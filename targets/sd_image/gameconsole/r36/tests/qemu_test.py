@@ -2369,6 +2369,17 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
                       "rm -f /tmp/bluealsa-dl.log")
         console.expect(b"\r\nrt-bluealsa-ok\r\nno-rootfs-plugin\r\n")
         console.expect(PROMPT)
+        # ATVV wireless mic capture routes through plughw:Loopback,1,1 in an asym default PCM;
+        # verify snd-aloop exposes substream 1 and ALSA opens the synthesized capture PCM.
+        expect_lines(
+            console,
+            "modprobe snd-aloop && test -e /proc/asound/Loopback/pcm0p/sub1 && echo aloop-sub1-ok; "
+            "printf 'pcm.!default {\\n  type asym\\n  playback.pcm \"null\"\\n  capture.pcm \"plughw:Loopback,1,1\"\\n}\\n' > /run/gizlet-asound.conf; "
+            "/data/device/runtime/1/bin/gizlet-run /usr/bin/arecord -D default -f S16_LE -r 16000 -c 1 --samples=160 -t raw /dev/null && echo alsa-asym-mic-ok; "
+            "rm -f /run/gizlet-asound.conf",
+            b"aloop-sub1-ok",
+            b"alsa-asym-mic-ok",
+        )
         # Out-of-tree ESP-Hosted USB module (ESP32-S31 Wi-Fi + dual-mode Bluetooth) loads cleanly
         # against this kernel and applies modprobe.d's radio_service=bt option.
         console.enter("modprobe esp32_usb && cat /sys/module/esp32_usb/parameters/radio_service && echo esp32-usb-ok")

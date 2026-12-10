@@ -173,6 +173,9 @@ impl FakeBluetooth {
                     connected: true,
                     trusted: true,
                     audio_output: true,
+                    has_name: true,
+                    battery_percent: Some(72),
+                    ..BtDevice::default()
                 },
                 BtDevice {
                     address: "AA:BB:CC:DD:EE:FF".into(),
@@ -181,45 +184,64 @@ impl FakeBluetooth {
                     paired: true,
                     connected: false,
                     trusted: true,
-                    audio_output: false,
+                    has_hog: true,
+                    has_name: true,
+                    battery_percent: Some(90),
+                    ..BtDevice::default()
                 },
             ],
             nearby: vec![
                 BtDevice {
-                    address: "22:33:44:55:66:77".into(),
-                    name: "JBL Go 3".into(),
-                    kind: DeviceKind::Speaker,
-                    paired: false,
-                    connected: false,
-                    trusted: false,
-                    audio_output: false,
+                    address: "66:77:88:99:AA:BB".into(),
+                    name: "小米蓝牙遥控器 2 Pro".into(),
+                    kind: DeviceKind::Remote,
+                    has_voice_mic: true,
+                    has_hog: true,
+                    has_name: true,
+                    appearance: Some(0x0180),
+                    battery_percent: Some(85),
+                    ..BtDevice::default()
                 },
                 BtDevice {
                     address: "33:44:55:66:77:88".into(),
                     name: "Keyboard K380".into(),
                     kind: DeviceKind::Keyboard,
-                    paired: false,
-                    connected: false,
-                    trusted: false,
-                    audio_output: false,
+                    has_hog: true,
+                    has_name: true,
+                    battery_percent: Some(64),
+                    ..BtDevice::default()
                 },
                 BtDevice {
                     address: "44:55:66:77:88:99".into(),
                     name: "Xbox Wireless Controller".into(),
                     kind: DeviceKind::Gamepad,
-                    paired: false,
-                    connected: false,
-                    trusted: false,
-                    audio_output: false,
+                    has_hog: true,
+                    has_name: true,
+                    battery_percent: Some(55),
+                    ..BtDevice::default()
+                },
+                BtDevice {
+                    address: "55:66:77:88:99:00".into(),
+                    name: "MX Anywhere 3S".into(),
+                    kind: DeviceKind::Mouse,
+                    has_hog: true,
+                    has_name: true,
+                    appearance: Some(0x03c2),
+                    battery_percent: Some(80),
+                    ..BtDevice::default()
+                },
+                BtDevice {
+                    address: "22:33:44:55:66:77".into(),
+                    name: "JBL Go 3".into(),
+                    kind: DeviceKind::Speaker,
+                    has_name: true,
+                    ..BtDevice::default()
                 },
                 BtDevice {
                     address: "4C:87:5D:1A:02:9E".into(),
                     name: "4C:87:5D:1A:02:9E".into(),
                     kind: DeviceKind::Unknown,
-                    paired: false,
-                    connected: false,
-                    trusted: false,
-                    audio_output: false,
+                    ..BtDevice::default()
                 },
             ],
         }
@@ -243,16 +265,103 @@ impl Bluetooth for FakeBluetooth {
 
     fn scan(&mut self) -> Result<Vec<BtDevice>, String> {
         sleep(Duration::from_millis(800));
-        Ok(self
+        let unpaired: Vec<BtDevice> = self
             .nearby
             .iter()
             .filter(|n| !self.devices.iter().any(|d| d.address == n.address))
             .cloned()
-            .collect())
+            .collect();
+        Ok(gizlet_launcher::bluetooth::filter_and_sort_nearby(
+            unpaired,
+            self.adapter.br_edr,
+        ))
     }
 
-    fn pair_and_connect(&mut self, address: &str) -> Result<(), String> {
-        sleep(Duration::from_millis(600));
+    fn scan_guided(
+        &mut self,
+        cancel: &AtomicBool,
+        on_update: &mut dyn FnMut(Vec<BtDevice>),
+    ) -> Result<Vec<BtDevice>, String> {
+        let filter_remotes = || -> Vec<BtDevice> {
+            let unpaired: Vec<BtDevice> = self
+                .nearby
+                .iter()
+                .filter(|n| {
+                    !self.devices.iter().any(|d| d.address == n.address)
+                        && n.kind != DeviceKind::Speaker
+                })
+                .cloned()
+                .collect();
+            gizlet_launcher::bluetooth::filter_and_sort_nearby(unpaired, self.adapter.br_edr)
+        };
+
+        for _ in 0..10 {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(Vec::new());
+            }
+            sleep(Duration::from_millis(50));
+        }
+        let initial = filter_remotes();
+        on_update(initial.clone());
+
+        for _ in 0..50 {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        Ok(initial)
+    }
+
+    fn pair_and_connect(
+        &mut self,
+        address: &str,
+        cancel: &AtomicBool,
+        on_passkey: &mut dyn FnMut(Option<BtPasskey>),
+    ) -> Result<(), String> {
+        let is_keyboard = self
+            .nearby
+            .iter()
+            .chain(self.devices.iter())
+            .find(|d| d.address == address)
+            .is_some_and(|d| d.kind == DeviceKind::Keyboard);
+
+        if is_keyboard {
+            let name = self
+                .nearby
+                .iter()
+                .find(|d| d.address == address)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| address.to_string());
+            for entered in 0..=6u16 {
+                if cancel.load(Ordering::Acquire) {
+                    on_passkey(None);
+                    return Err("cancelled".into());
+                }
+                on_passkey(Some(BtPasskey {
+                    address: address.to_string(),
+                    name: name.clone(),
+                    passkey: "482910".into(),
+                    entered,
+                }));
+                for _ in 0..6 {
+                    if cancel.load(Ordering::Acquire) {
+                        on_passkey(None);
+                        return Err("cancelled".into());
+                    }
+                    sleep(Duration::from_millis(50));
+                }
+            }
+            on_passkey(None);
+        } else {
+            for _ in 0..10 {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("cancelled".into());
+                }
+                sleep(Duration::from_millis(50));
+            }
+        }
+
         if let Some(pos) = self.nearby.iter().position(|d| d.address == address) {
             let mut dev = self.nearby.remove(pos);
             dev.paired = true;

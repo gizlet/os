@@ -277,7 +277,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         ui.prewarm_for_boot(&mut painter, &mut app);
     }
     let mut controls = input::Controls::default();
-    app.swap_ab_hints = controls.swap_ab_hints(app.settings.swap_ab);
+    app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     let volume_feedback = gizlet_launcher::volume_keys::feedback_socket().ok();
     let mut player = sound::Player::default();
@@ -299,6 +299,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         }
         if let Err(error) = gizlet_launcher::remote::ensure_running(&apps::prefix()) {
             eprintln!("Gizlet launcher: cannot start Remote Connection: {error}");
+        }
+        if gizlet_launcher::bluetooth::has_adapter() {
+            if let Err(error) = gizlet_launcher::bt_remote::ensure_running(&apps::prefix()) {
+                eprintln!("Gizlet launcher: cannot start Bluetooth remote service: {error}");
+            }
         }
     });
     let mut script = script::Script::from_env();
@@ -373,7 +378,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         if !app.update(&input, dt) {
             break;
         }
-        app.swap_ab_hints = controls.swap_ab_hints(app.settings.swap_ab);
+        app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         if let Some(step) = volume_feedback.as_ref().and_then(gizlet_launcher::volume_keys::latest_step) {
             app.hardware_volume(step);

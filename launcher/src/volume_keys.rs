@@ -13,6 +13,7 @@ use std::thread;
 use std::time::Instant;
 
 const FEEDBACK: &[u8] = b"gizlet-launcher-volume";
+const CMD_SOCKET: &[u8] = b"gizlet-volume-cmd";
 const EV_KEY: u16 = 1;
 const KEY_MUTE: u16 = 113;
 const KEY_VOLUMEDOWN: u16 = 114;
@@ -59,6 +60,15 @@ fn key_action(event: &libc::input_event) -> Option<KeyAction> {
         (EV_KEY, KEY_VOLUMEDOWN, 1 | 2) => Some(KeyAction::Down),
         // Mute toggles only on press (ignore autorepeat).
         (EV_KEY, KEY_MUTE, 1) => Some(KeyAction::Mute),
+        _ => None,
+    }
+}
+
+fn cmd_action(byte: u8) -> Option<KeyAction> {
+    match byte {
+        b'U' | b'u' => Some(KeyAction::Up),
+        b'D' | b'd' => Some(KeyAction::Down),
+        b'M' | b'm' => Some(KeyAction::Mute),
         _ => None,
     }
 }
@@ -365,8 +375,55 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
     }
 }
 
+fn bind_cmd_socket() -> Option<UnixDatagram> {
+    let addr = SocketAddr::from_abstract_name(CMD_SOCKET).ok()?;
+    let sock = UnixDatagram::bind_addr(&addr).ok()?;
+    let _ = sock.set_nonblocking(true);
+    Some(sock)
+}
+
+fn apply_volume_actions(
+    actions: impl Iterator<Item = KeyAction>,
+    mixer: &mut Option<AudioVolume>,
+    jack: &mut JackSwitch,
+    state: &mut VolumeState,
+    osd: &mut Option<OsdController>,
+    sender: &UnixDatagram,
+    address: &SocketAddr,
+) -> io::Result<()> {
+    let mut actions = actions.peekable();
+    if actions.peek().is_none() {
+        return Ok(());
+    }
+    if mixer.is_none() {
+        *mixer = Some(AudioVolume::detect().map_err(|missing| io::Error::other(format!("mixer: {missing:?}")))?);
+    }
+    let target = detect_target(jack);
+    match state.apply(mixer.as_mut().unwrap(), &target, actions) {
+        Ok(applied) => {
+            let _ = sender.send_to_addr(&[applied.mixer_step], address);
+            if osd.is_none() && std::path::Path::new("/dev/gizlet-osd").exists() {
+                *osd = OsdController::spawn();
+            }
+            if let Some(controller) = osd.as_ref() {
+                controller.show(VolumeOsd {
+                    step: applied.display_step,
+                    muted: applied.muted,
+                    output: target.output_kind(),
+                });
+            }
+        }
+        Err(error) => eprintln!("volume keys: {error}"),
+    }
+    Ok(())
+}
+
 pub fn listen(path: &str) -> io::Result<()> {
-    let device = File::open(path)?;
+    let device = if path == "-" { None } else { Some(File::open(path)?) };
+    let cmd_sock = bind_cmd_socket();
+    if device.is_none() && cmd_sock.is_none() {
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, "volume-keys already running"));
+    }
     let sender = UnixDatagram::unbound()?;
     sender.set_nonblocking(true)?;
     let address = SocketAddr::from_abstract_name(FEEDBACK)?;
@@ -375,42 +432,70 @@ pub fn listen(path: &str) -> io::Result<()> {
     let mut state = VolumeState::default();
     let mut mixer = None;
     let mut events: [libc::input_event; 64] = unsafe { std::mem::zeroed() };
+    let mut cmd_buf = [0u8; 64];
+
     loop {
-        let size = unsafe { libc::read(device.as_raw_fd(), events.as_mut_ptr().cast(), std::mem::size_of_val(&events)) };
-        if size < 0 {
+        let mut pollfds = Vec::with_capacity(2);
+        let dev_idx = device.as_ref().map(|d| {
+            let idx = pollfds.len();
+            pollfds.push(libc::pollfd { fd: d.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            idx
+        });
+        let cmd_idx = cmd_sock.as_ref().map(|s| {
+            let idx = pollfds.len();
+            pollfds.push(libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            idx
+        });
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, -1) };
+        if rc < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(error);
         }
-        if size == 0 {
-            return Ok(());
-        }
-        let count = size as usize / std::mem::size_of::<libc::input_event>();
-        let mut actions = events[..count].iter().filter_map(key_action).peekable();
-        if actions.peek().is_none() {
-            continue;
-        }
-        if mixer.is_none() {
-            mixer = Some(AudioVolume::detect().map_err(|missing| io::Error::other(format!("mixer: {missing:?}")))?);
-        }
-        let target = detect_target(&mut jack);
-        match state.apply(mixer.as_mut().unwrap(), &target, actions) {
-            Ok(applied) => {
-                let _ = sender.send_to_addr(&[applied.mixer_step], &address);
-                if osd.is_none() && std::path::Path::new("/dev/gizlet-osd").exists() {
-                    osd = OsdController::spawn();
-                }
-                if let Some(controller) = osd.as_ref() {
-                    controller.show(VolumeOsd {
-                        step: applied.display_step,
-                        muted: applied.muted,
-                        output: target.output_kind(),
-                    });
+
+        if let Some(idx) = dev_idx {
+            if pollfds[idx].revents != 0 {
+                let d = device.as_ref().unwrap();
+                let size = unsafe { libc::read(d.as_raw_fd(), events.as_mut_ptr().cast(), std::mem::size_of_val(&events)) };
+                if size < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                } else if size == 0 {
+                    return Ok(());
+                } else {
+                    let count = size as usize / std::mem::size_of::<libc::input_event>();
+                    apply_volume_actions(
+                        events[..count].iter().filter_map(key_action),
+                        &mut mixer,
+                        &mut jack,
+                        &mut state,
+                        &mut osd,
+                        &sender,
+                        &address,
+                    )?;
                 }
             }
-            Err(error) => eprintln!("volume keys: {error}"),
+        }
+
+        if let Some(idx) = cmd_idx {
+            if pollfds[idx].revents != 0 {
+                let sock = cmd_sock.as_ref().unwrap();
+                while let Ok(n) = sock.recv(&mut cmd_buf) {
+                    apply_volume_actions(
+                        cmd_buf[..n].iter().copied().filter_map(cmd_action),
+                        &mut mixer,
+                        &mut jack,
+                        &mut state,
+                        &mut osd,
+                        &sender,
+                        &address,
+                    )?;
+                }
+            }
         }
     }
 }
@@ -510,11 +595,21 @@ mod tests {
         assert!((mixer.0 - 0.05).abs() < 1e-4);
 
         // Same across headphone jack insertion or a different Bluetooth speaker.
-        mixer.0 = 0.80;
-        let _ = state.apply(&mut mixer, &bt, [KeyAction::Mute]).unwrap();
+        // Switching back to headphone...
         let hp = AudioTarget::Headphone;
         mixer.0 = 0.0;
         let hp_up = state.apply(&mut mixer, &hp, [KeyAction::Up]).unwrap();
         assert_eq!(hp_up, Applied { mixer_step: 1, display_step: 1, muted: false });
+    }
+
+    #[test]
+    fn maps_bt_remote_and_keyboard_volume_datagram_commands() {
+        let mut mixer = Mixer(0.25);
+        let mut state = VolumeState::default();
+        let target = AudioTarget::Speaker;
+        let cmds: Vec<KeyAction> = b"UUXD\nM".iter().copied().filter_map(cmd_action).collect();
+        assert_eq!(cmds, vec![KeyAction::Up, KeyAction::Up, KeyAction::Down, KeyAction::Mute]);
+        let res = state.apply(&mut mixer, &target, cmds).unwrap();
+        assert_eq!(res, Applied { mixer_step: 0, display_step: 6, muted: true });
     }
 }

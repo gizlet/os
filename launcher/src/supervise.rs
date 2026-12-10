@@ -22,6 +22,13 @@ const KILL_AFTER: Duration = Duration::from_secs(3);
 const INPUT_WAIT: Duration = Duration::from_millis(20);
 /// `BTN_MODE`, the R36S's FN key and a gamepad's Guide button.
 const HOME: u16 = 0x13c;
+/// `KEY_HOMEPAGE`, emitted by Xbox BLE and some standard BLE gamepads as Guide.
+const HOMEPAGE: u16 = 172;
+const KEY_A: u16 = 30;
+const BTN_SOUTH: u16 = 0x130;
+const BTN_THUMBR: u16 = 0x13e;
+const BTN_DPAD_UP: u16 = 0x220;
+const BTN_DPAD_RIGHT: u16 = 0x223;
 
 #[cfg(target_os = "linux")]
 const FOREGROUND_LOCK: &str = "GIZLET_SUPERVISOR_LOCK";
@@ -289,18 +296,31 @@ fn take_terminal() {
     }
 }
 
+fn bit_set(bits: &[u8], code: u16) -> bool {
+    let idx = code as usize;
+    bits.get(idx / 8).is_some_and(|b| b & (1 << (idx % 8)) != 0)
+}
+
+/// Whether an input device's `EV_KEY` capability bitmap represents a gamepad
+/// (has gamepad face/D-pad buttons and lacks alphabetic `KEY_A`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_gamepad_evbit(cap_bits: &[u8]) -> bool {
+    !bit_set(cap_bits, KEY_A)
+        && ((BTN_SOUTH..=BTN_THUMBR).any(|b| bit_set(cap_bits, b))
+            || (BTN_DPAD_UP..=BTN_DPAD_RIGHT).any(|b| bit_set(cap_bits, b)))
+}
+
 /// Whether Home is down in an `EVIOCGKEY` bitmap: one bit per key code.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn home_in_keys(bits: &[u8]) -> bool {
-    let code = HOME as usize;
-    bits.get(code / 8).is_some_and(|b| b & (1 << (code % 8)) != 0)
+fn home_in_keys(bits: &[u8], homepage_is_home: bool) -> bool {
+    bit_set(bits, HOME) || (homepage_is_home && bit_set(bits, HOMEPAGE))
 }
 
 /// Whether an input event is a Home press; key repeats and releases are not.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn presses_home(kind: u16, code: u16, value: i32) -> bool {
+fn presses_home(kind: u16, code: u16, value: i32, homepage_is_home: bool) -> bool {
     const EV_KEY: u16 = 1;
-    kind == EV_KEY && code == HOME && value == 1
+    kind == EV_KEY && value == 1 && (code == HOME || (homepage_is_home && code == HOMEPAGE))
 }
 
 #[cfg(target_os = "linux")]
@@ -329,15 +349,21 @@ mod pad {
         Some((meta.modified().ok()?, meta.ino()))
     }
 
-    fn supports_home(fd: libc::c_int) -> bool {
+    /// Returns `Some(homepage_is_home)` for input nodes able to emit Home
+    /// (`BTN_MODE`, or `KEY_HOMEPAGE` when `EV_KEY` capabilities look like a gamepad).
+    fn home_device_caps(fd: libc::c_int) -> Option<bool> {
         let mut bits = [0u8; KEY_BYTES];
         let rc = unsafe { libc::ioctl(fd, EVIOCGBIT_KEY as _, bits.as_mut_ptr()) };
-        rc >= 0 && super::home_in_keys(&bits)
+        if rc < 0 {
+            return None;
+        }
+        let homepage_is_home = super::is_gamepad_evbit(&bits);
+        super::home_in_keys(&bits, homepage_is_home).then_some(homepage_is_home)
     }
 
     #[derive(Default)]
     pub struct Pad {
-        devices: HashMap<PathBuf, File>,
+        devices: HashMap<PathBuf, (File, bool)>,
         ignored: HashSet<PathBuf>,
         dir_stamp: Option<(SystemTime, u64)>,
         scanned: Option<Instant>,
@@ -369,8 +395,8 @@ mod pad {
                     continue;
                 }
                 if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path) {
-                    if supports_home(file.as_raw_fd()) {
-                        self.devices.insert(path, file);
+                    if let Some(homepage_is_home) = home_device_caps(file.as_raw_fd()) {
+                        self.devices.insert(path, (file, homepage_is_home));
                     } else {
                         self.ignored.insert(path);
                     }
@@ -379,10 +405,10 @@ mod pad {
         }
 
         /// Waits up to `timeout` for input or child exit (`exit_fd`), then
-        /// returns what Home did on any `BTN_MODE`-capable device.
+        /// returns what Home did on any Home-capable device.
         pub fn wait(&mut self, timeout: Duration, exit_fd: Option<libc::c_int>) -> Home {
             let mut fds: Vec<libc::pollfd> = Vec::with_capacity(self.devices.len() + usize::from(exit_fd.is_some()));
-            for f in self.devices.values() {
+            for (f, _) in self.devices.values() {
                 fds.push(libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
             }
             if let Some(pfd) = exit_fd {
@@ -400,9 +426,9 @@ mod pad {
             }
             let mut home = Home::default();
             let mut gone = Vec::new();
-            for (path, file) in &self.devices {
+            for (path, (file, homepage_is_home)) in &self.devices {
                 let fd = file.as_raw_fd();
-                match pressed(fd) {
+                match pressed(fd, *homepage_is_home) {
                     Some(pressed) => home.pressed |= pressed,
                     None => {
                         gone.push(path.clone());
@@ -414,7 +440,7 @@ mod pad {
                     gone.push(path.clone());
                     continue;
                 }
-                home.down |= super::home_in_keys(&bits);
+                home.down |= super::home_in_keys(&bits, *homepage_is_home);
             }
             if !gone.is_empty() {
                 self.dir_stamp = None;
@@ -428,7 +454,7 @@ mod pad {
 
     /// Reads every waiting event from `fd`: whether one was a Home press, or
     /// None once the device is gone.
-    fn pressed(fd: libc::c_int) -> Option<bool> {
+    fn pressed(fd: libc::c_int, homepage_is_home: bool) -> Option<bool> {
         const N: usize = 64;
         let size = std::mem::size_of::<libc::input_event>();
         let mut events: [libc::input_event; N] = unsafe { std::mem::zeroed() };
@@ -440,7 +466,9 @@ mod pad {
                 return (err == Some(libc::EAGAIN) || err == Some(libc::EINTR)).then_some(press);
             }
             let count = bytes as usize / size;
-            press |= events[..count].iter().any(|event| super::presses_home(event.type_, event.code, event.value));
+            press |= events[..count]
+                .iter()
+                .any(|event| super::presses_home(event.type_, event.code, event.value, homepage_is_home));
             if count < N {
                 return Some(press);
             }
@@ -500,12 +528,17 @@ mod tests {
 
     #[test]
     fn only_home_presses_count() {
-        assert!(presses_home(1, 0x13c, 1));
-        assert!(!presses_home(1, 0x13c, 0), "a release");
-        assert!(!presses_home(1, 0x13c, 2), "a key repeat");
-        assert!(!presses_home(1, 0x13a, 1), "Select");
-        assert!(!presses_home(1, 0x13b, 1), "Start");
-        assert!(!presses_home(3, 0x13c, 1), "an axis");
+        assert!(presses_home(1, 0x13c, 1, false));
+        assert!(!presses_home(1, 0x13c, 0, false), "a release");
+        assert!(!presses_home(1, 0x13c, 2, false), "a key repeat");
+        assert!(!presses_home(1, 0x13a, 1, false), "Select");
+        assert!(!presses_home(1, 0x13b, 1, false), "Start");
+        assert!(!presses_home(3, 0x13c, 1, false), "an axis");
+
+        // Xbox BLE gamepad reports KEY_HOMEPAGE (172) for Guide; keyboard KEY_HOMEPAGE is ignored.
+        assert!(!presses_home(1, HOMEPAGE, 1, false));
+        assert!(presses_home(1, HOMEPAGE, 1, true));
+        assert!(!presses_home(1, HOMEPAGE, 0, true));
     }
 
     #[cfg(target_os = "linux")]
@@ -582,11 +615,24 @@ mod tests {
         let mut bits = [0u8; 0x300 / 8];
         bits[0x13a / 8] |= 1 << (0x13a % 8);
         bits[0x13b / 8] |= 1 << (0x13b % 8);
-        assert!(!home_in_keys(&bits), "Select and Start are the app's");
+        assert!(!home_in_keys(&bits, false), "Select and Start are the app's");
         bits[0x13c / 8] |= 1 << (0x13c % 8);
-        assert!(home_in_keys(&bits));
+        assert!(home_in_keys(&bits, false));
         // A short bitmap, as from a device without Home, does not hold it.
-        assert!(!home_in_keys(&bits[..8]));
+        assert!(!home_in_keys(&bits[..8], false));
+
+        // Gamepad capability bitmap with BTN_SOUTH and no KEY_A enables KEY_HOMEPAGE fallback.
+        let mut pad_caps = [0u8; 0x300 / 8];
+        pad_caps[BTN_SOUTH as usize / 8] |= 1 << (BTN_SOUTH as usize % 8);
+        assert!(is_gamepad_evbit(&pad_caps));
+        let mut kb_caps = pad_caps;
+        kb_caps[KEY_A as usize / 8] |= 1 << (KEY_A as usize % 8);
+        assert!(!is_gamepad_evbit(&kb_caps));
+
+        let mut hp_down = [0u8; 0x300 / 8];
+        hp_down[HOMEPAGE as usize / 8] |= 1 << (HOMEPAGE as usize % 8);
+        assert!(!home_in_keys(&hp_down, false));
+        assert!(home_in_keys(&hp_down, true));
     }
 
     #[cfg(unix)]

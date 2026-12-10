@@ -311,6 +311,7 @@ pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let status_left = chrome::status(p, app);
     let title = match app.page() {
         Page::ProfileDetails => app.edited_profile_label(),
+        Page::BtRemoteConfig => app.bt_remote_config_title(),
         Page::AppDetails if app.selected_app().is_some_and(|package| app.library_page(package) == Page::Games) => app.t(T::Games).into(),
         Page::AppDetails => app.t(T::Apps).into(),
         _ => app.t(T::Services).into(),
@@ -504,10 +505,15 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, layout: &RowLayout, x: f32,
         ItemValue::Choice(v) => {
             p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.on_surface);
             let vw = p.measure(v, size, Weight::Bold);
-            p.text_mid(v, right - 22.0 - vw, cy, size, Weight::Bold, pal.primary);
-            if focused {
-                icons::chevron(p, right - vw - 40.0, cy, 18.0, false, pal.on_surface_variant);
-                icons::chevron(p, right - 6.0, cy, 18.0, true, pal.on_surface_variant);
+            if matches!(item.id, ItemId::BtRemoteSlot(_)) {
+                p.text_mid(v, right - 22.0 - vw, cy, size, Weight::Bold, pal.primary);
+                icons::chevron(p, right - 6.0, cy, 18.0, true, alpha(pal.on_surface_variant, 0.8));
+            } else {
+                p.text_mid(v, right - 22.0 - vw, cy, size, Weight::Bold, pal.primary);
+                if focused {
+                    icons::chevron(p, right - vw - 40.0, cy, 18.0, false, pal.on_surface_variant);
+                    icons::chevron(p, right - 6.0, cy, 18.0, true, pal.on_surface_variant);
+                }
             }
         }
         ItemValue::Network { signal, secured, status } => {
@@ -618,21 +624,43 @@ pub(super) fn bluetooth_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     p.line(cx + w, cy + h * 0.48, cx - w, cy - h * 0.42, t, c);
 }
 
-fn bt_device_icon(p: &mut Painter, kind: DeviceKind, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
-    if p.fonts.has_phosphor() {
-        let glyph = match kind {
-            DeviceKind::Speaker => '\u{ea08}',
-            DeviceKind::Gamepad => '\u{e26e}',
-            DeviceKind::Keyboard => '\u{e2d8}',
-            DeviceKind::Unknown => '\u{e0da}',
-        };
-        p.phosphor(glyph, cx, cy, s * 1.1, Weight::Bold, c);
-        return;
-    }
+fn remote_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+    let w = s * 0.44;
+    let h = s * 0.96;
+    p.rect(cx - w / 2.0, cy - h / 2.0, w, h, w * 0.45, c);
+    p.circle(cx, cy - h * 0.16, w * 0.24, hole);
+    p.circle(cx, cy + h * 0.16, w * 0.11, hole);
+    p.circle(cx, cy + h * 0.32, w * 0.11, hole);
+}
+
+fn mouse_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+    let w = s * 0.56;
+    let h = s * 0.84;
+    p.rect(cx - w / 2.0, cy - h / 2.0, w, h, w * 0.48, c);
+    p.rect(cx - 1.5, cy - h * 0.30, 3.0, h * 0.22, 1.5, hole);
+}
+
+pub(super) fn bt_device_icon(p: &mut Painter, kind: DeviceKind, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
     match kind {
-        DeviceKind::Speaker => icons::speaker(p, cx, cy, s, c),
-        DeviceKind::Gamepad => icons::gamepad(p, cx, cy, s * 1.05, c, hole),
-        DeviceKind::Keyboard | DeviceKind::Unknown => bluetooth_glyph(p, cx, cy, s, c),
+        DeviceKind::Remote => remote_glyph(p, cx, cy, s, c, hole),
+        DeviceKind::Mouse => mouse_glyph(p, cx, cy, s, c, hole),
+        DeviceKind::Speaker | DeviceKind::Gamepad | DeviceKind::Keyboard | DeviceKind::Unknown => {
+            if p.fonts.has_phosphor() {
+                let glyph = match kind {
+                    DeviceKind::Speaker => '\u{ea08}',
+                    DeviceKind::Gamepad => '\u{e26e}',
+                    DeviceKind::Keyboard => '\u{e2d8}',
+                    _ => '\u{e0da}',
+                };
+                p.phosphor(glyph, cx, cy, s * 1.1, Weight::Bold, c);
+                return;
+            }
+            match kind {
+                DeviceKind::Speaker => icons::speaker(p, cx, cy, s, c),
+                DeviceKind::Gamepad => icons::gamepad(p, cx, cy, s * 1.05, c, hole),
+                _ => bluetooth_glyph(p, cx, cy, s, c),
+            }
+        }
     }
 }
 
