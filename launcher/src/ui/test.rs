@@ -11,7 +11,13 @@ use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
 use rayui::theme::{alpha, mix, rgb};
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 const BODY_W: f32 = 880.0;
+const CHASSIS_OWNER: u64 = 0x4254_4e54_4553_5401;
+const CHASSIS_KEY: (u64, u64) = (CHASSIS_OWNER, 1);
+const CHASSIS_PAD: f32 = 28.0;
 const BODY_H: f32 = 360.0;
 const BODY_R: f32 = 104.0;
 /// The darker lip under the body's face.
@@ -97,6 +103,55 @@ impl Look {
     }
 }
 
+/// Pre-bakes the static handheld chassis (body shadow, lip, shell, edge, screen
+/// bezel & reflection, D-pad/face wells, and stick recesses) into a cached FBO
+/// before `BeginDrawing()`, eliminating 6 per-frame `RL_TRIANGLES` degenerations.
+pub fn prepare_frame(p: &mut Painter) {
+    let pal = p.colors();
+    let look = Look::new(p);
+    let bw = BODY_W.min(p.w - 80.0);
+    let bh = BODY_H;
+    let px = p.scale * p.dpi;
+    let tw = ((bw + 2.0 * CHASSIS_PAD) * px).round().max(1.0) as u32;
+    let th = ((bh + 2.0 * CHASSIS_PAD) * px).round().max(1.0) as u32;
+    let mut h = DefaultHasher::new();
+    (
+        tw,
+        th,
+        px.to_bits(),
+        bw.to_bits(),
+        pal.dark,
+        [pal.surface.r, pal.surface.g, pal.surface.b],
+        [pal.surface_variant.r, pal.surface_variant.g, pal.surface_variant.b],
+        [pal.outline.r, pal.outline.g, pal.outline.b],
+        [pal.primary.r, pal.primary.g, pal.primary.b],
+    )
+        .hash(&mut h);
+    let sig = h.finish();
+    p.keep_target_owner(CHASSIS_OWNER);
+    p.paint_target_cached(CHASSIS_KEY, tw, th, Some(sig), (CHASSIS_PAD, CHASSIS_PAD), px, |p| {
+        let cx = bw / 2.0;
+        let side = (bw - SCREEN_W - BEZEL * 2.0) / 4.0 + 6.0;
+        let (lx, rx) = (side, bw - side);
+        let (upper, lower) = (112.0, 266.0);
+        p.shadow(0.0, 0.0, bw, bh, BODY_R, 24.0, 1.0);
+        p.rect(0.0, 0.0, bw, bh, BODY_R, look.lip);
+        p.rect(0.0, 0.0, bw, bh - LIP, BODY_R, look.shell);
+        p.outline(0.0, 0.0, bw, bh - LIP, BODY_R, 1.5, look.edge);
+        let (sx, sy) = (cx - SCREEN_W / 2.0, 24.0 + BEZEL);
+        p.rect(sx - BEZEL, sy - BEZEL, SCREEN_W + BEZEL * 2.0, SCREEN_H + BEZEL * 2.0, 22.0, rgb(0x15181e));
+        p.rect(sx, sy, SCREEN_W, SCREEN_H, 10.0, mix(rgb(0x10151c), pal.primary, 0.07));
+        p.triangle((sx + 4.0, sy + 4.0), (sx + SCREEN_W * 0.62, sy + 4.0), (sx + 4.0, sy + SCREEN_H * 0.78), alpha(rgb(0xffffff), 0.035));
+        p.circle(lx, upper, 76.0, look.well);
+        p.circle(rx, upper, 45.0 + 25.0 + 10.0, look.well);
+        for x in [lx, rx] {
+            p.circle(x, lower, 56.0, look.deep);
+            p.ring(x, lower, 53.0, 56.0, 0.0, 360.0, look.drop);
+        }
+    });
+    p.mark_target_prepared(CHASSIS_KEY);
+}
+
 pub fn draw(p: &mut Painter, app: &App, pad: &RawPad) {
     let pal = p.colors();
     chrome::page_title(p, app.t(T::TestTitle));
@@ -113,22 +168,26 @@ pub fn draw(p: &mut Painter, app: &App, pad: &RawPad) {
     shoulders(p, &look, pad, bx, by, bw);
     volume_keys(p, &look, pad, cx, by);
 
-    p.shadow(bx, by, bw, bh, BODY_R, 24.0, 1.0);
-    p.rect(bx, by, bw, bh, BODY_R, look.lip);
-    p.rect(bx, by, bw, bh - LIP, BODY_R, look.shell);
-    p.outline(bx, by, bw, bh - LIP, BODY_R, 1.5, look.edge);
-
     let sy = by + 24.0 + BEZEL;
-    screen(p, app, pad, cx - SCREEN_W / 2.0, sy);
+    let cached_chassis = p.take_prepared_target(CHASSIS_KEY);
+    if let Some(tex) = cached_chassis {
+        p.turned(tex, bx + bw / 2.0, by + bh / 2.0, bw + 2.0 * CHASSIS_PAD, bh + 2.0 * CHASSIS_PAD, 0.0, 1.0, 1000.0);
+    } else {
+        p.shadow(bx, by, bw, bh, BODY_R, 24.0, 1.0);
+        p.rect(bx, by, bw, bh, BODY_R, look.lip);
+        p.rect(bx, by, bw, bh - LIP, BODY_R, look.shell);
+        p.outline(bx, by, bw, bh - LIP, BODY_R, 1.5, look.edge);
+    }
+    screen(p, app, pad, cx - SCREEN_W / 2.0, sy, cached_chassis.is_none());
 
     // The D-pad over the left stick, the face buttons over the right one.
     let side = (bw - SCREEN_W - BEZEL * 2.0) / 4.0 + 6.0;
     let (lx, rx) = (bx + side, bx + bw - side);
     let (upper, lower) = (by + 112.0, by + 266.0);
-    dpad(p, &look, pad, lx, upper);
-    face_buttons(p, &look, pad, rx, upper);
-    stick(p, &look, lx, lower, (pad.axes[0], pad.axes[1]), pad.down(Button::L3));
-    stick(p, &look, rx, lower, (pad.axes[2], pad.axes[3]), pad.down(Button::R3));
+    dpad(p, &look, pad, lx, upper, cached_chassis.is_none());
+    face_buttons(p, &look, pad, rx, upper, cached_chassis.is_none());
+    stick(p, &look, lx, lower, (pad.axes[0], pad.axes[1]), pad.down(Button::L3), cached_chassis.is_none());
+    stick(p, &look, rx, lower, (pad.axes[2], pad.axes[3]), pad.down(Button::R3), cached_chassis.is_none());
     system_keys(p, &look, pad, cx, sy + SCREEN_H + BEZEL + 32.0);
 
     for (left, x, ax, ay) in [(true, lx, 0, 1), (false, rx, 2, 3)] {
@@ -203,13 +262,15 @@ fn volume_keys(p: &mut Painter, look: &Look, pad: &RawPad, cx: f32, by: f32) {
 }
 
 /// The screen, showing the controller's name.
-fn screen(p: &mut Painter, app: &App, pad: &RawPad, x: f32, y: f32) {
+fn screen(p: &mut Painter, app: &App, pad: &RawPad, x: f32, y: f32, draw_backdrop: bool) {
     let pal = p.colors();
     let (w, h) = (SCREEN_W, SCREEN_H);
-    p.rect(x - BEZEL, y - BEZEL, w + BEZEL * 2.0, h + BEZEL * 2.0, 22.0, rgb(0x15181e));
-    p.rect(x, y, w, h, 10.0, mix(rgb(0x10151c), pal.primary, 0.07));
-    // A faint reflection across the glass.
-    p.triangle((x + 4.0, y + 4.0), (x + w * 0.62, y + 4.0), (x + 4.0, y + h * 0.78), alpha(rgb(0xffffff), 0.035));
+    if draw_backdrop {
+        p.rect(x - BEZEL, y - BEZEL, w + BEZEL * 2.0, h + BEZEL * 2.0, 22.0, rgb(0x15181e));
+        p.rect(x, y, w, h, 10.0, mix(rgb(0x10151c), pal.primary, 0.07));
+        // A faint reflection across the glass.
+        p.triangle((x + 4.0, y + 4.0), (x + w * 0.62, y + 4.0), (x + 4.0, y + h * 0.78), alpha(rgb(0xffffff), 0.035));
+    }
 
     let name = pad.name.clone().unwrap_or_else(|| app.t(T::TestNoPad).to_string());
     let lines = p.wrap(&name, w - 48.0, 19.0, Weight::Regular);
@@ -223,10 +284,12 @@ fn screen(p: &mut Painter, app: &App, pad: &RawPad, x: f32, y: f32) {
     }
 }
 
-fn dpad(p: &mut Painter, look: &Look, pad: &RawPad, cx: f32, cy: f32) {
+fn dpad(p: &mut Painter, look: &Look, pad: &RawPad, cx: f32, cy: f32, draw_well: bool) {
     let (arm, thick, r) = (38.0, 42.0, 9.0);
     let reach = arm + thick / 2.0;
-    p.circle(cx, cy, 76.0, look.well);
+    if draw_well {
+        p.circle(cx, cy, 76.0, look.well);
+    }
     for (dy, c) in [(3.0, look.drop), (0.0, look.key)] {
         p.rect(cx - thick / 2.0, cy - reach + dy, thick, reach * 2.0, r, c);
         p.rect(cx - reach, cy - thick / 2.0 + dy, reach * 2.0, thick, r, c);
@@ -252,9 +315,11 @@ fn dpad(p: &mut Painter, look: &Look, pad: &RawPad, cx: f32, cy: f32) {
 }
 
 /// Face buttons by position: X top, A right, B bottom, Y left.
-fn face_buttons(p: &mut Painter, look: &Look, pad: &RawPad, cx: f32, cy: f32) {
+fn face_buttons(p: &mut Painter, look: &Look, pad: &RawPad, cx: f32, cy: f32, draw_well: bool) {
     let (d, r) = (45.0, 25.0);
-    p.circle(cx, cy, d + r + 10.0, look.well);
+    if draw_well {
+        p.circle(cx, cy, d + r + 10.0, look.well);
+    }
     for (b, label, ox, oy) in [
         (Button::X, "X", 0.0, -1.0),
         (Button::A, "A", 1.0, 0.0),
@@ -275,11 +340,13 @@ fn face_buttons(p: &mut Painter, look: &Look, pad: &RawPad, cx: f32, cy: f32) {
 
 /// A stick in its recess: the cap follows the axes and is ringed while pushed, and lights up
 /// when the stick is clicked.
-fn stick(p: &mut Painter, look: &Look, cx: f32, cy: f32, (vx, vy): (f32, f32), pressed: bool) {
+fn stick(p: &mut Painter, look: &Look, cx: f32, cy: f32, (vx, vy): (f32, f32), pressed: bool, draw_well: bool) {
     let (well, cap) = (56.0, 30.0);
     let travel = well - cap - 4.0;
-    p.circle(cx, cy, well, look.deep);
-    p.ring(cx, cy, well - 3.0, well, 0.0, 360.0, look.drop);
+    if draw_well {
+        p.circle(cx, cy, well, look.deep);
+        p.ring(cx, cy, well - 3.0, well, 0.0, 360.0, look.drop);
+    }
 
     let moved = vx.abs() > 0.15 || vy.abs() > 0.15;
     let len = (vx * vx + vy * vy).sqrt().max(1.0);

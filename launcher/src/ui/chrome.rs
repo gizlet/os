@@ -1,23 +1,241 @@
-//! The background, status bar, page titles and button hints shared by every page.
+//! The background, dual-tone ambient aura, status bar, page titles and button hints shared by every page.
 
-use crate::app::App;
+use crate::app::{App, Page};
 use crate::clock;
 use crate::settings::Language;
+use rayui::ffi::{self, Color, Texture2D};
 use rayui::icons;
 use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
-use rayui::theme::{alpha, mix};
+use rayui::theme::{alpha, mix, ColorScheme};
 
 pub const TOP_H: f32 = 92.0;
 pub const BOTTOM_H: f32 = 72.0;
 pub const MARGIN: f32 = 64.0;
 
-pub fn background(p: &mut Painter) {
-    let pal = p.colors();
-    p.gradient_v(0.0, 0.0, p.w, p.h, pal.background_top, pal.background_bottom);
-    // A faint glow behind the content keeps large dark areas from looking flat.
-    let glow = alpha(pal.primary, if pal.dark { 0.09 } else { 0.1 });
-    p.circle_gradient(p.w * 0.5, -p.h * 0.15, p.h * 0.95, glow, alpha(pal.primary, 0.0));
+const BG_TEX_W: usize = 320;
+const BG_TEX_H: usize = 240;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BgKey {
+    top: [u8; 4],
+    bottom: [u8; 4],
+    primary: [u8; 4],
+    dark: bool,
+}
+
+impl BgKey {
+    fn from_pal(pal: &ColorScheme) -> Self {
+        Self {
+            top: [pal.background_top.r, pal.background_top.g, pal.background_top.b, pal.background_top.a],
+            bottom: [pal.background_bottom.r, pal.background_bottom.g, pal.background_bottom.b, pal.background_bottom.a],
+            primary: [pal.primary.r, pal.primary.g, pal.primary.b, pal.primary.a],
+            dark: pal.dark,
+        }
+    }
+}
+
+/// Pre-baked opaque background texture (`320×240` bilinear RGB8) eliminating
+/// 1.5M blended pixels/frame of full-screen gradient + 730 px radial glow overdraw,
+/// paired with a smooth 0.35 s Dual-Tone Ambient Aura matching the focused app's
+/// `manifest.rgb()` (settles cleanly to 0 FPS idle sleep).
+pub(super) struct BackgroundCache {
+    key: Option<BgKey>,
+    tex: Texture2D,
+    aura_primary: [f32; 3],
+    aura_secondary: [f32; 3],
+    aura_strength: f32,
+    aura_init: bool,
+}
+
+impl Default for BackgroundCache {
+    fn default() -> Self {
+        Self {
+            key: None,
+            tex: Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 },
+            aura_primary: [0.0; 3],
+            aura_secondary: [0.0; 3],
+            aura_strength: 0.0,
+            aura_init: false,
+        }
+    }
+}
+
+impl Drop for BackgroundCache {
+    fn drop(&mut self) {
+        if self.tex.id != 0 && unsafe { ffi::IsWindowReady() } {
+            unsafe { ffi::UnloadTexture(self.tex) };
+        }
+    }
+}
+
+fn bake_bg_rgb(pal: &ColorScheme) -> Vec<u8> {
+    let mut buf = vec![0u8; BG_TEX_W * BG_TEX_H * 3];
+    let glow_a = if pal.dark { 0.09f32 } else { 0.10f32 };
+    let cx = BG_TEX_W as f32 * 0.5;
+    let cy = -(BG_TEX_H as f32) * 0.15;
+    let rad = BG_TEX_H as f32 * 0.95;
+    for y in 0..BG_TEX_H {
+        let vy = (y as f32 + 0.5) / BG_TEX_H as f32;
+        let br = pal.background_top.r as f32 + (pal.background_bottom.r as f32 - pal.background_top.r as f32) * vy;
+        let bg = pal.background_top.g as f32 + (pal.background_bottom.g as f32 - pal.background_top.g as f32) * vy;
+        let bb = pal.background_top.b as f32 + (pal.background_bottom.b as f32 - pal.background_top.b as f32) * vy;
+        let dy = y as f32 + 0.5 - cy;
+        for x in 0..BG_TEX_W {
+            let dx = x as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let t = (1.0 - dist / rad).clamp(0.0, 1.0);
+            let a = glow_a * t;
+            let r = (br * (1.0 - a) + pal.primary.r as f32 * a).round().clamp(0.0, 255.0) as u8;
+            let g = (bg * (1.0 - a) + pal.primary.g as f32 * a).round().clamp(0.0, 255.0) as u8;
+            let b = (bb * (1.0 - a) + pal.primary.b as f32 * a).round().clamp(0.0, 255.0) as u8;
+            let off = (y * BG_TEX_W + x) * 3;
+            buf[off] = r;
+            buf[off + 1] = g;
+            buf[off + 2] = b;
+        }
+    }
+    buf
+}
+
+fn derived_aura_pair(accent: [u8; 3], primary: Color) -> ([f32; 3], [f32; 3]) {
+    let a = [accent[0] as f32, accent[1] as f32, accent[2] as f32];
+    // Secondary complementary glow blends channel-shifted accent with theme primary.
+    let b = [
+        accent[2] as f32 * 0.45 + primary.r as f32 * 0.55,
+        accent[0] as f32 * 0.35 + primary.g as f32 * 0.65,
+        accent[1] as f32 * 0.45 + primary.b as f32 * 0.55,
+    ];
+    (a, b)
+}
+
+fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
+    match app.page() {
+        Page::Home => app.favorites().get(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
+        Page::Kids => app.kids_apps().get(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
+        Page::Games | Page::Apps | Page::Services => {
+            app.grid_packages().nth(app.grid_tile).and_then(|pkg| pkg.manifest.rgb())
+        }
+        Page::AppDetails => app.selected_app().and_then(|pkg| pkg.manifest.rgb()),
+        Page::ServiceDetails => app.selected_service().and_then(|svc| svc.package.manifest.rgb()),
+        _ => None,
+    }
+}
+
+impl BackgroundCache {
+    /// Ensures the static background texture matches `pal` (called BEFORE `BeginDrawing()`).
+    pub fn prepare(&mut self, pal: &ColorScheme) {
+        let key = BgKey::from_pal(pal);
+        if self.key == Some(key) && self.tex.id != 0 {
+            return;
+        }
+        if !unsafe { ffi::IsWindowReady() } {
+            return;
+        }
+        if self.tex.id != 0 {
+            unsafe { ffi::UnloadTexture(self.tex) };
+            self.tex.id = 0;
+        }
+        let mut pixels = bake_bg_rgb(pal);
+        let image = ffi::Image {
+            data: pixels.as_mut_ptr().cast(),
+            width: BG_TEX_W as i32,
+            height: BG_TEX_H as i32,
+            mipmaps: 1,
+            format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8 as i32,
+        };
+        let tex = unsafe {
+            let tex = ffi::LoadTextureFromImage(image);
+            if tex.id != 0 {
+                ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
+                ffi::SetTextureWrap(tex, ffi::TextureWrap::TEXTURE_WRAP_CLAMP as i32);
+            }
+            tex
+        };
+        self.tex = tex;
+        self.key = Some(key);
+    }
+
+    /// Draws the pre-baked opaque background and smoothly transitions the dual-tone
+    /// ambient aura (`0.35 s`) for carousel/detail pages. Returns true while the
+    /// aura is still easing toward its target color (false when settled → 0 FPS).
+    pub fn draw(&mut self, p: &mut Painter, app: &App, dt: f32) -> bool {
+        let pal = p.colors();
+        if self.tex.id != 0 {
+            p.texture(self.tex, 0.0, 0.0, p.w, p.h, Color { r: 255, g: 255, b: 255, a: 255 });
+        } else {
+            p.gradient_v(0.0, 0.0, p.w, p.h, pal.background_top, pal.background_bottom);
+            let glow = alpha(pal.primary, if pal.dark { 0.09 } else { 0.1 });
+            p.circle_gradient(p.w * 0.5, -p.h * 0.15, p.h * 0.95, glow, alpha(pal.primary, 0.0));
+        }
+
+        let target_rgb = focused_aura_rgb(app);
+        let target_strength = if target_rgb.is_some() { 1.0f32 } else { 0.0f32 };
+        let (target_a, target_b) = match target_rgb {
+            Some(rgb) => derived_aura_pair(rgb, pal.primary),
+            None => (
+                [pal.primary.r as f32, pal.primary.g as f32, pal.primary.b as f32],
+                [pal.primary.r as f32, pal.primary.g as f32, pal.primary.b as f32],
+            ),
+        };
+
+        let mut moving = false;
+        if !self.aura_init {
+            self.aura_primary = target_a;
+            self.aura_secondary = target_b;
+            self.aura_strength = target_strength;
+            self.aura_init = true;
+        } else {
+            // Rate ~10.0 converges >97% in 0.35 s, then snaps to exact target for 0 FPS sleep.
+            let step = 1.0 - (-10.0 * dt).exp();
+            for i in 0..3 {
+                let da = target_a[i] - self.aura_primary[i];
+                if da.abs() < 0.8 {
+                    self.aura_primary[i] = target_a[i];
+                } else {
+                    self.aura_primary[i] += da * step;
+                    moving = true;
+                }
+                let db = target_b[i] - self.aura_secondary[i];
+                if db.abs() < 0.8 {
+                    self.aura_secondary[i] = target_b[i];
+                } else {
+                    self.aura_secondary[i] += db * step;
+                    moving = true;
+                }
+            }
+            let ds = target_strength - self.aura_strength;
+            if ds.abs() < 0.008 {
+                self.aura_strength = target_strength;
+            } else {
+                self.aura_strength += ds * step;
+                moving = true;
+            }
+        }
+
+        if self.aura_strength > 0.005 {
+            let ca = Color {
+                r: self.aura_primary[0].round().clamp(0.0, 255.0) as u8,
+                g: self.aura_primary[1].round().clamp(0.0, 255.0) as u8,
+                b: self.aura_primary[2].round().clamp(0.0, 255.0) as u8,
+                a: 255,
+            };
+            let cb = Color {
+                r: self.aura_secondary[0].round().clamp(0.0, 255.0) as u8,
+                g: self.aura_secondary[1].round().clamp(0.0, 255.0) as u8,
+                b: self.aura_secondary[2].round().clamp(0.0, 255.0) as u8,
+                a: 255,
+            };
+            // Keep alpha subtle so dark/light text contrast stays crisp (dark 14%/10%, light 9%/6%).
+            let (a1, a2) = if pal.dark { (0.14, 0.10) } else { (0.09, 0.06) };
+            let r1 = (p.h * 0.42).min(240.0 / p.scale.max(0.25));
+            let r2 = (p.h * 0.36).min(220.0 / p.scale.max(0.25));
+            p.circle_gradient(p.w * 0.36, p.h * 0.36, r1, alpha(ca, a1 * self.aura_strength), alpha(ca, 0.0));
+            p.circle_gradient(p.w * 0.66, p.h * 0.44, r2, alpha(cb, a2 * self.aura_strength), alpha(cb, 0.0));
+        }
+
+        moving
+    }
 }
 
 /// The controller button for a hint. Hints name the confirm button "A" and

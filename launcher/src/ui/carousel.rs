@@ -1,9 +1,16 @@
-//! 3D Carousel for the installed library pages (`Page::Games`, `Page::Apps`, `Page::Services`).
+//! Unified 3D Carousel for Home Favorites, Kids Mode, and the installed library
+//! pages (`Page::Home`, `Page::Kids`, `Page::Games`, `Page::Apps`, `Page::Services`).
 //!
-//! Reuses `rayui`'s `Places::shelf()`, `Theme::motion` springs (`turn=(260,24)`, `swing=(180,11)`,
-//! `entrance=0.4s`), pre-baked off-screen FBO caching (`paint_target_cached` in `prepare_frame`
-//! BEFORE `BeginDrawing()`), and single-batch 3D perspective strip rendering (`turned_batch` +
-//! `turned_quads`) inside `BeginDrawing()`.
+//! Supports two card geometries:
+//! - `CardKind::SquareIcon` (`184×184 lu`, `s = 1.0`, no text inside FBO so font
+//!   changes never invalidate it): used by `Page::Home` and `Page::Kids`.
+//! - `CardKind::TallLibrary` (`220×280 lu`, per-bucket font generation): used by
+//!   `Page::Games`, `Page::Apps`, and `Page::Services`.
+//!
+//! Reuses `rayui`'s `Places::shelf()`, `Theme::motion` springs, depth-less
+//! Color-only FBOs with 20-slot cross-page LRU, `MAX_BAKES_PER_FRAME = 2`,
+//! specular foil sheen (`turned_quads_foil`), and Cover Flow stage floor
+//! reflections (`turned_reflection`).
 
 use super::art::ArtCache;
 use super::chrome::{BOTTOM_H, MARGIN, TOP_H};
@@ -24,13 +31,42 @@ use std::hash::{Hash, Hasher};
 
 const WHITE: Color = rgb(0xffffff);
 const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 };
-const CARD_W: f32 = 220.0;
-const CARD_H: f32 = 280.0;
+
+const TALL_W: f32 = 220.0;
+const TALL_H: f32 = 280.0;
+const SQUARE_W: f32 = 184.0;
+const SQUARE_H: f32 = 184.0;
+
 const CARD_PAD: f32 = 12.0;
-const CARD_RADIUS: f32 = 18.0;
+const TALL_RADIUS: f32 = 18.0;
+const SQUARE_RADIUS: f32 = 30.0;
 const CAPTION_H: f32 = 82.0;
 const ENTRANCE_FADE: f32 = 0.25;
 const VISIBLE_CUTOFF: f32 = 2.95;
+const MAX_BAKES_PER_FRAME: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CardKind {
+    SquareIcon,
+    TallLibrary,
+}
+
+impl CardKind {
+    fn dims(self) -> (f32, f32, f32) {
+        match self {
+            CardKind::SquareIcon => (SQUARE_W, SQUARE_H, SQUARE_RADIUS),
+            CardKind::TallLibrary => (TALL_W, TALL_H, TALL_RADIUS),
+        }
+    }
+}
+
+pub(super) fn page_card_kind(page: Page) -> Option<CardKind> {
+    match page {
+        Page::Home | Page::Kids => Some(CardKind::SquareIcon),
+        Page::Games | Page::Apps | Page::Services => Some(CardKind::TallLibrary),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Spring {
@@ -161,20 +197,32 @@ impl PageState {
     }
 }
 
+/// Snapshot of the focused carousel card's screen rectangle and color, used to
+/// anchor Hero Morph transitions (`Y` → details, `A` → launch ceremony).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FocusAnchor {
+    pub rect: (f32, f32, f32, f32),
+    pub radius: f32,
+    pub base: Color,
+}
+
 #[derive(Default)]
 pub(super) struct LibraryCarousel {
+    home: PageState,
+    kids: PageState,
     games: PageState,
     apps: PageState,
     services: PageState,
     last_page: Option<(Page, usize)>,
-}
-
-fn is_library_page(page: Page) -> bool {
-    matches!(page, Page::Games | Page::Apps | Page::Services)
+    pending_bakes: bool,
+    pub focus_anchor: Option<FocusAnchor>,
+    prewarmed_rev: u64,
 }
 
 fn owner_id(page: Page) -> Id {
     match page {
+        Page::Home => 0x484f_4d45_0000_0004,
+        Page::Kids => 0x4b49_4453_0000_0005,
         Page::Games => 0x4741_4d45_5300_0001,
         Page::Apps => 0x4150_5053_0000_0002,
         Page::Services => 0x5345_5256_0000_0003,
@@ -223,19 +271,66 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+#[derive(Clone, Copy)]
 struct Stage {
     mid_x: f32,
     mid_y: f32,
     caption_top: f32,
     s: f32,
+    card_w: f32,
+    card_h: f32,
+    radius: f32,
 }
 
-fn stage_metrics(p: &Painter) -> Stage {
-    let top = TOP_H + 2.0;
-    let caption_top = p.h - BOTTOM_H - CAPTION_H;
-    let stage_h = (caption_top - top).max(160.0);
-    let s = (stage_h / (CARD_H * CAROUSEL_ROOM)).clamp(0.5, 1.0);
-    Stage { mid_x: p.w / 2.0, mid_y: top + stage_h * 0.5, caption_top, s }
+fn stage_metrics(p: &Painter, page: Page) -> Stage {
+    match page {
+        Page::Home => {
+            // 4:3 (800x600 at ZOOM=1.2): heading ends ~118, title sits at bottom-150, dock below.
+            let top = 122.0;
+            let bottom = p.h - BOTTOM_H - 182.0;
+            let stage_h = (bottom - top).max(160.0);
+            let s = (stage_h / (SQUARE_H * CAROUSEL_ROOM)).clamp(0.65, 1.0);
+            Stage {
+                mid_x: p.w * 0.5,
+                mid_y: top + stage_h * 0.5 - 4.0,
+                caption_top: bottom,
+                s,
+                card_w: SQUARE_W,
+                card_h: SQUARE_H,
+                radius: SQUARE_RADIUS,
+            }
+        }
+        Page::Kids => {
+            let top = TOP_H + 14.0;
+            let bottom = p.h - BOTTOM_H - 196.0;
+            let stage_h = (bottom - top).max(160.0);
+            let s = (stage_h / (SQUARE_H * CAROUSEL_ROOM)).clamp(0.65, 1.0);
+            Stage {
+                mid_x: p.w * 0.5,
+                mid_y: top + stage_h * 0.5,
+                caption_top: bottom,
+                s,
+                card_w: SQUARE_W,
+                card_h: SQUARE_H,
+                radius: SQUARE_RADIUS,
+            }
+        }
+        _ => {
+            let top = TOP_H + 2.0;
+            let caption_top = p.h - BOTTOM_H - CAPTION_H;
+            let stage_h = (caption_top - top).max(160.0);
+            let s = (stage_h / (TALL_H * CAROUSEL_ROOM)).clamp(0.5, 1.0);
+            Stage {
+                mid_x: p.w * 0.5,
+                mid_y: top + stage_h * 0.5,
+                caption_top,
+                s,
+                card_w: TALL_W,
+                card_h: TALL_H,
+                radius: TALL_RADIUS,
+            }
+        }
+    }
 }
 
 fn color_bits(c: Color) -> u32 {
@@ -261,7 +356,7 @@ fn hash_colors(c: &ColorScheme, h: &mut DefaultHasher) {
     }
 }
 
-fn service_state_info(app: &App, service: &Service, pal: &ColorScheme) -> (u8, Color, String) {
+pub(super) fn service_state_info(app: &App, service: &Service, pal: &ColorScheme) -> (u8, Color, String) {
     let l = app.lang();
     let t = |k: T| k.get(l).to_string();
     let switching = match &app.services.switching {
@@ -282,9 +377,27 @@ fn service_state_info(app: &App, service: &Service, pal: &ColorScheme) -> (u8, C
     }
 }
 
+fn packages_for(app: &App, page: Page) -> Vec<&Package> {
+    match page {
+        Page::Home => app.favorites(),
+        Page::Kids => app.kids_apps(),
+        Page::Games | Page::Apps | Page::Services => app.grid_packages().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn selected_for(app: &App, page: Page) -> usize {
+    match page {
+        Page::Home | Page::Kids => app.home_tile,
+        _ => app.grid_tile,
+    }
+}
+
 impl LibraryCarousel {
     fn state(&self, page: Page) -> Option<&PageState> {
         match page {
+            Page::Home => Some(&self.home),
+            Page::Kids => Some(&self.kids),
             Page::Games => Some(&self.games),
             Page::Apps => Some(&self.apps),
             Page::Services => Some(&self.services),
@@ -294,6 +407,8 @@ impl LibraryCarousel {
 
     fn state_mut(&mut self, page: Page) -> Option<&mut PageState> {
         match page {
+            Page::Home => Some(&mut self.home),
+            Page::Kids => Some(&mut self.kids),
             Page::Games => Some(&mut self.games),
             Page::Apps => Some(&mut self.apps),
             Page::Services => Some(&mut self.services),
@@ -301,7 +416,27 @@ impl LibraryCarousel {
         }
     }
 
-    /// Snaps the active library page immediately to `selected` with settled entrance
+    pub fn has_pending(&self) -> bool {
+        self.pending_bakes
+    }
+
+    /// Visible indices around the active page's carousel position (for scoped
+    /// `±2` text prewarming without prewarming off-screen entries).
+    pub fn visible_indices(&self, app: &App) -> Vec<usize> {
+        let page = app.page();
+        let packages = packages_for(app, page);
+        let count = packages.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        let pos = self
+            .state(page)
+            .filter(|st| st.initialized && st.count == count)
+            .map_or(selected_for(app, page).min(count - 1) as f32, |st| st.pos.value);
+        visible_cards(pos, count, wraps(count)).into_iter().map(|(k, _)| k).collect()
+    }
+
+    /// Snaps the active carousel page immediately to `selected` with settled entrance
     /// animation (used by `ReturnPage` / `restore_scroll` when returning from an app).
     pub fn snap(&mut self, page: Page, selected: usize, count: usize, depth: usize, now: f64) {
         if let Some(st) = self.state_mut(page) {
@@ -313,17 +448,20 @@ impl LibraryCarousel {
     /// Runs strictly BEFORE `BeginDrawing()`:
     /// - handles page transitions and queued 1D carousel turns
     /// - steps `pos` and `swing` springs
-    /// - requests/prefetches async icons for visible and nearby cards
-    /// - pre-bakes dirty visible card FBOs via `Painter::paint_target_cached`
-    pub fn prepare_frame(&mut self, p: &mut Painter, app: &mut App, art: &mut ArtCache, dt: f32) {
+    /// - requests/prefetches async icons for visible, nearby, and top-5 library cards
+    /// - pre-bakes at most `MAX_BAKES_PER_FRAME = 2` dirty visible card FBOs (center first!)
+    /// Returns the number of FBOs baked this frame for `FrameLog v2`.
+    pub fn prepare_frame(&mut self, p: &mut Painter, app: &mut App, art: &mut ArtCache, dt: f32) -> u32 {
+        self.pending_bakes = false;
         let page = app.page();
         let depth = app.depth();
         let turns = app.take_grid_turns();
-        if !is_library_page(page) {
+        let Some(kind) = page_card_kind(page) else {
             self.last_page = Some((page, depth));
-            return;
-        }
-        let packages: Vec<&Package> = app.grid_packages().collect();
+            return 0;
+        };
+
+        let packages = packages_for(app, page);
         let count = packages.len();
         let prev = self.last_page;
         self.last_page = Some((page, depth));
@@ -332,17 +470,22 @@ impl LibraryCarousel {
                 st.count = 0;
                 st.initialized = false;
             }
-            return;
+            return 0;
         }
 
         let returning_from_child = prev.is_some_and(|(old_page, old_depth)| old_page != page && old_depth > depth);
         let opened_fresh = prev.is_none_or(|(old_page, _)| old_page != page) && !returning_from_child;
-        let selected = app.grid_tile.min(count - 1);
+        let selected = selected_for(app, page).min(count - 1);
         let motion = p.theme.motion;
         {
-            let st = self.state_mut(page).expect("library page");
+            let st = self.state_mut(page).expect("carousel page");
             if opened_fresh {
-                st.open(selected, count, app.time);
+                // On cold startup onto Home/Kids, snap cleanly instead of bouncing in from empty.
+                if prev.is_none() && matches!(page, Page::Home | Page::Kids) {
+                    st.snap(selected, count, app.time);
+                } else {
+                    st.open(selected, count, app.time);
+                }
             } else if returning_from_child {
                 st.snap(selected, count, app.time);
             }
@@ -361,16 +504,17 @@ impl LibraryCarousel {
             let _ = st.swing.settle();
         }
 
-        let st = *self.state(page).expect("library page");
+        let st = *self.state(page).expect("carousel page");
         let wrap = wraps(count);
         let shown = visible_cards(st.pos.value, count, wrap);
         let owner = owner_id(page);
         p.keep_target_owner(owner);
 
-        let stage = stage_metrics(p);
+        let stage = stage_metrics(p, page);
+        let (cw, ch, radius) = kind.dims();
         let px = p.scale * p.dpi * stage.s;
-        let tw = ((CARD_W + 2.0 * CARD_PAD) * px).round().max(1.0) as u32;
-        let th = ((CARD_H + 2.0 * CARD_PAD) * px).round().max(1.0) as u32;
+        let tw = ((cw + 2.0 * CARD_PAD) * px).round().max(1.0) as u32;
+        let th = ((ch + 2.0 * CARD_PAD) * px).round().max(1.0) as u32;
 
         // Low-priority prefetch for cards just outside the visible window (`|d| ∈ [2.95, 4.2)`).
         if count > shown.len() {
@@ -384,50 +528,149 @@ impl LibraryCarousel {
             }
         }
 
+        // On Home, once per `apps_revision`, low-priority prefetch the first 5
+        // local icons of Games and Apps so opening those carousels hits 0 placeholder bakes.
+        if page == Page::Home && self.prewarmed_rev != app.apps_revision {
+            self.prewarmed_rev = app.apps_revision;
+            let mut games_left = 5usize;
+            let mut apps_left = 5usize;
+            for pkg in &app.apps {
+                let cat = app.library_page(pkg);
+                let slot = match cat {
+                    Page::Games if games_left > 0 => {
+                        games_left -= 1;
+                        true
+                    }
+                    Page::Apps if apps_left > 0 => {
+                        apps_left -= 1;
+                        true
+                    }
+                    _ => false,
+                };
+                if slot {
+                    if let Some((path, stamp)) = pkg.icon_ref() {
+                        let _ = art.request_icon(path, stamp, false, app.time);
+                    }
+                }
+                if games_left == 0 && apps_left == 0 {
+                    break;
+                }
+            }
+        }
+
+        // Bake closest cards first so the focused center card is guaranteed fresh on Frame 1
+        // while outer wings spread across subsequent 60 FPS frames (`MAX_BAKES_PER_FRAME = 2`).
+        let mut bake_order = shown.clone();
+        bake_order.sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+
         let pal = p.colors();
         let lang = app.lang_code();
-        for &(k, _) in &shown {
+        let mut bakes = 0u32;
+
+        // Precompute per-bucket font generations only for TallLibrary cards (SquareIcon has no text).
+        let tall_font_gens = if kind == CardKind::TallLibrary {
+            let px19 = (19.0 * px).round().max(1.0) as u32;
+            let px15 = (15.0 * px).round().max(1.0) as u32;
+            let px13 = (13.0 * px).round().max(1.0) as u32;
+            let px44 = (initial_font_size(114.0) * px).round().max(1.0) as u32;
+            (
+                p.fonts.bucket_generation(Weight::Bold, px19),
+                p.fonts.bucket_generation(Weight::Regular, px15),
+                p.fonts.bucket_generation(Weight::Bold, px13),
+                p.fonts.bucket_generation(Weight::Display, px44),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+
+        for &(k, _) in &bake_order {
             let Some(&package) = packages.get(k) else { continue };
             let icon_tex = package
                 .icon_ref()
                 .and_then(|(path, stamp)| art.request_icon(path, stamp, true, app.time));
             let icon_tex_id = icon_tex.map_or(0, |t| t.id);
-            let starred = app.starred(package.id());
-            let follows_dev = app.follows_dev(package.id());
-            let service = (page == Page::Services)
+            let starred = kind == CardKind::TallLibrary && app.starred(package.id());
+            let follows_dev = page != Page::Kids && app.follows_dev(package.id());
+            let service = (package.manifest.kind() == Kind::Service)
                 .then(|| app.installed_services().iter().find(|s| s.id() == package.id()))
                 .flatten();
             let svc_info = service.map(|s| service_state_info(app, s, &pal));
             let name = package.manifest.name_for(lang);
-            let footer_text = match &svc_info {
-                Some((_, _, label)) => label.clone(),
-                None => format!("v{}", package.manifest.version),
+            let footer_text = if kind == CardKind::TallLibrary {
+                match &svc_info {
+                    Some((_, _, label)) => label.clone(),
+                    None => format!("v{}", package.manifest.version),
+                }
+            } else {
+                String::new()
             };
             let base_rgb = package.manifest.rgb();
             let base = base_rgb.map_or(pal.surface_variant, |[r, g, b]| Color { r, g, b, a: 255 });
 
             let mut h = DefaultHasher::new();
             (
+                kind as u8,
                 package.id(),
                 icon_tex_id,
                 starred,
                 follows_dev,
                 svc_info.as_ref().map(|(tag, _, _)| *tag),
-                name,
-                footer_text.as_str(),
                 base_rgb,
                 tw,
                 th,
                 px.to_bits(),
-                p.fonts.generation(),
             )
                 .hash(&mut h);
+            if kind == CardKind::TallLibrary {
+                (name, footer_text.as_str(), tall_font_gens.0, tall_font_gens.1).hash(&mut h);
+                if follows_dev {
+                    tall_font_gens.2.hash(&mut h);
+                }
+                if icon_tex_id == 0 {
+                    tall_font_gens.3.hash(&mut h);
+                }
+            } else {
+                // SquareIcon only uses fonts for a missing icon's initial letter or DEV badge.
+                if icon_tex_id == 0 {
+                    let px_init = (initial_font_size(124.0) * px).round().max(1.0) as u32;
+                    let initial = name.chars().next();
+                    (initial, p.fonts.bucket_generation(Weight::Display, px_init)).hash(&mut h);
+                }
+                if follows_dev {
+                    let px13 = (13.0 * px).round().max(1.0) as u32;
+                    p.fonts.bucket_generation(Weight::Bold, px13).hash(&mut h);
+                }
+            }
             hash_colors(&pal, &mut h);
             let sig = h.finish();
 
             let cid = card_id(package.id());
-            p.paint_target_cached((owner, cid), tw, th, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                paint_card(
+            let key = (owner, cid);
+            if p.has_cached_target(key, tw, th, sig) {
+                let _ = p.cached_target(key);
+                p.mark_target_prepared(key);
+                continue;
+            }
+            if bakes >= MAX_BAKES_PER_FRAME {
+                // Keep showing any existing version this frame and schedule remaining bakes next frame.
+                if p.cached_target(key).is_some() {
+                    p.mark_target_prepared(key);
+                }
+                self.pending_bakes = true;
+                continue;
+            }
+            p.paint_target_cached(key, tw, th, Some(sig), (CARD_PAD, CARD_PAD), px, |p| match kind {
+                CardKind::SquareIcon => paint_square_card(
+                    p,
+                    package,
+                    name,
+                    base,
+                    radius,
+                    icon_tex,
+                    follows_dev,
+                    svc_info.as_ref().map(|(_, dot, _)| *dot),
+                ),
+                CardKind::TallLibrary => paint_tall_card(
                     p,
                     package,
                     name,
@@ -437,19 +680,32 @@ impl LibraryCarousel {
                     starred,
                     follows_dev,
                     svc_info.as_ref().map(|(_, dot, _)| *dot),
-                );
+                ),
             });
-            p.mark_target_prepared((owner, cid));
+            p.mark_target_prepared(key);
+            bakes += 1;
         }
+        bakes
     }
 
-    /// Runs strictly INSIDE `BeginDrawing()`: draws the front card shadow, all visible
-    /// pre-baked cards in a single `turned_batch`, the front focus ring, and the bottom caption.
-    pub fn draw(&mut self, p: &mut Painter, app: &App, pop: f32) {
+    /// Draws the active page's 3D carousel inside `BeginDrawing()`.
+    /// `dock_yield` in `0.0..=1.0` smoothly scales down/dims the front card and
+    /// hides the carousel focus ring when focus drops onto Home/Kids Dock buttons.
+    /// `launch_zoom` in `0.0..=1.0` drives the `0.18 s` `A`-launch zoom ceremony.
+    pub fn draw_with_fx(
+        &mut self,
+        p: &mut Painter,
+        app: &App,
+        pop: f32,
+        dock_yield: f32,
+        launch_zoom: f32,
+    ) {
         let page = app.page();
-        let packages: Vec<&Package> = app.grid_packages().collect();
+        let Some(kind) = page_card_kind(page) else { return };
+        let packages = packages_for(app, page);
         let count = packages.len();
         if count == 0 {
+            self.focus_anchor = None;
             return;
         }
         let Some(&st) = self.state(page) else { return };
@@ -463,85 +719,150 @@ impl LibraryCarousel {
             let Some(&package) = packages.get(k) else { continue };
             let cid = card_id(package.id());
             if let Some(tex) = p.take_prepared_target((owner, cid)) {
-                faces.push((tex, d));
+                faces.push((k, tex, d));
             }
         }
 
-        let stage = stage_metrics(p);
+        let stage = stage_metrics(p, page);
         let places = Places::shelf();
         let age = (app.time - st.born).max(0.0) as f32;
         let appear = ease_out_back(age / p.theme.motion.entrance.max(0.01));
         let fade = ease_out_cubic(age / ENTRANCE_FADE);
         let grow = 0.86 + (1.0 - 0.86) * appear;
         let s = stage.s;
-        let radius = CARD_RADIUS * s;
+        let radius = stage.radius * s;
         let shadow = p.theme.elevation.level(2);
+        let pal = p.colors();
 
-        let box_of = |d: f32| {
+        let dy = dock_yield.clamp(0.0, 1.0);
+        let lz = launch_zoom.clamp(0.0, 1.0);
+
+        // Card scale/opacity helper factoring Dock focus yield and A-launch ceremony zoom.
+        let card_transform = |d: f32| {
             let pl = places.place(d);
-            let k = pl[1] * grow * s;
-            (stage.mid_x + pl[0] * CARD_W * s, CARD_W * k, CARD_H * k)
+            let near = (1.0 - d.abs()).max(0.0);
+            let yield_scale = 1.0 - 0.06 * dy * near;
+            let launch_scale = 1.0 + 0.18 * lz * near;
+            let k = pl[1] * grow * s * yield_scale * launch_scale;
+            let cx = stage.mid_x + pl[0] * stage.card_w * s * (1.0 + 0.14 * lz * (1.0 - near));
+            let w = stage.card_w * k;
+            let h = stage.card_h * k;
+            let yield_alpha = 1.0 - 0.25 * dy * near;
+            let launch_alpha = if near > 0.5 { 1.0 } else { 1.0 - lz * 0.9 };
+            let opacity = pl[3] * fade * yield_alpha * launch_alpha;
+            let angle = pl[2] + st.swing.value * near;
+            (cx, w, h, k, opacity, angle, near)
         };
 
+        // 1. Opaque-center-skipped shadow under the foreground card.
         for &(_, d) in &shown {
             let near = (1.0 - d.abs()).max(0.0);
             if near > 0.0 {
-                let (cx, w, h) = box_of(d);
-                p.shadow(
-                    cx - w / 2.0,
-                    stage.mid_y - h / 2.0,
+                let (cx, w, h, _, opacity, _, _) = card_transform(d);
+                p.shadow_under_opaque(
+                    cx - w * 0.5,
+                    stage.mid_y - h * 0.5,
                     w,
                     h,
                     radius,
                     shadow.spread,
-                    shadow.strength * near * fade,
+                    shadow.strength * near * opacity,
+                    opacity >= 0.99,
                 );
             }
         }
 
+        // 2. Single premultiplied batch: Cover Flow floor reflections + specular foil cards.
+        let refl_base_alpha = if pal.dark { 0.18 } else { 0.09 };
+        let pad_frac = CARD_PAD / (stage.card_h + 2.0 * CARD_PAD);
+        let distance = 3.8 * stage.card_w * s;
+        let arrival_sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
+        let arrival_sweep = -0.15 + (1.0 - pop.clamp(0.0, 1.0)) * 1.45;
+
         p.turned_batch(|p| {
-            for &(tex, d) in &faces {
-                let pl = places.place(d);
-                let near = (1.0 - d.abs()).max(0.0);
-                let k = pl[1] * grow * s;
-                let (cx, w, h) = (
-                    stage.mid_x + pl[0] * CARD_W * s,
-                    (CARD_W + 2.0 * CARD_PAD) * k,
-                    (CARD_H + 2.0 * CARD_PAD) * k,
-                );
-                p.turned_quads(
+            // Stage-floor reflections first so closer cards layer naturally over reflections.
+            let refl_height_frac = if kind == CardKind::TallLibrary { 0.16 } else { 0.22 };
+            for &(_, tex, d) in &faces {
+                let (cx, _, _, k, opacity, angle, _) = card_transform(d);
+                let full_w = (stage.card_w + 2.0 * CARD_PAD) * k;
+                let full_h = (stage.card_h + 2.0 * CARD_PAD) * k;
+                let refl_alpha = refl_base_alpha * opacity * (1.0 - lz);
+                p.turned_reflection(
                     tex,
                     cx,
                     stage.mid_y,
-                    w,
-                    h,
-                    pl[2] + st.swing.value * near,
-                    pl[3] * fade,
-                    3.8 * CARD_W * s,
+                    full_w,
+                    full_h,
+                    angle,
+                    refl_alpha,
+                    refl_height_frac,
+                    pad_frac,
+                    8.0 * s,
+                    distance,
                 );
+            }
+            // Cards with tilt-driven specular foil sheen + one-shot arrival highlight.
+            for &(_, tex, d) in &faces {
+                let (cx, _, _, k, opacity, angle, near) = card_transform(d);
+                let full_w = (stage.card_w + 2.0 * CARD_PAD) * k;
+                let full_h = (stage.card_h + 2.0 * CARD_PAD) * k;
+                let tilt_foil = (angle.abs() / 42.0).clamp(0.0, 1.0) * 0.22 * opacity;
+                let focus_foil = if near > 0.6 && dy < 0.5 { arrival_sheen * 0.28 * opacity } else { 0.0 };
+                let (sweep, foil_strength) = if focus_foil > tilt_foil {
+                    (arrival_sweep, focus_foil)
+                } else {
+                    ((0.54 - angle * 0.015).clamp(0.05, 1.05), tilt_foil)
+                };
+                p.turned_quads_foil(tex, cx, stage.mid_y, full_w, full_h, angle, opacity, distance, sweep, foil_strength);
             }
         });
 
-        if let Some(&(_, d)) = shown.iter().min_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) {
-            let ring = (1.0 - 2.5 * d.abs()).clamp(0.0, 1.0);
-            if ring > 0.0 {
-                let (cx, w, h) = box_of(d);
+        // 3. Focus ring (hidden smoothly when Dock has focus or during launch zoom) + record anchor.
+        if let Some(&(k, d)) = shown.iter().min_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) {
+            let (cx, w, h, _, _, _, _) = card_transform(d);
+            let card_rect = (cx - w * 0.5, stage.mid_y - h * 0.5, w, h);
+            let base = packages
+                .get(k)
+                .and_then(|pkg| pkg.manifest.rgb())
+                .map_or(pal.surface_variant, |[r, g, b]| Color { r, g, b, a: 255 });
+            self.focus_anchor = Some(FocusAnchor { rect: card_rect, radius, base });
+
+            let ring = (1.0 - 2.5 * d.abs()).clamp(0.0, 1.0) * (1.0 - dy) * (1.0 - lz);
+            if ring > 0.01 {
                 let before = p.opacity;
                 p.opacity *= ring * fade;
-                p.focus_ring(cx - w / 2.0, stage.mid_y - h / 2.0, w, h, radius, pop);
+                p.focus_ring(card_rect.0, card_rect.1, card_rect.2, card_rect.3, radius, pop);
+                // One-shot crisp arrival sheen highlight along the top of the focus ring.
+                if arrival_sheen > 0.02 {
+                    let gap = 3.0 + pop * 4.0 + 4.0;
+                    p.outline(
+                        card_rect.0 - gap,
+                        card_rect.1 - gap,
+                        card_rect.2 + 2.0 * gap,
+                        card_rect.3 + 2.0 * gap,
+                        radius + gap,
+                        2.5,
+                        alpha(WHITE, arrival_sheen * 0.55),
+                    );
+                }
                 p.opacity = before;
             }
         }
 
-        // Focused bottom caption: name + version/description (or service state + boot policy).
-        let focused_index = app.grid_tile.min(count - 1);
-        if let Some(&package) = packages.get(focused_index) {
-            draw_caption(p, app, page, package, stage.caption_top);
+        // 4. Bottom caption for library pages (Home/Kids draw their own unified 32 lu title).
+        if kind == CardKind::TallLibrary {
+            let focused_index = app.grid_tile.min(count - 1);
+            if let Some(&package) = packages.get(focused_index) {
+                draw_caption(p, app, page, package, stage.caption_top);
+            }
         }
     }
 
-    /// True while the active library page's springs or entrance animation have not settled.
+    /// True while the active carousel page's springs, entrance, or deferred FBO bakes haven't settled.
     pub fn moving(&self, page: Page, now: f64, theme: &Theme) -> bool {
+        if self.pending_bakes {
+            return true;
+        }
         let Some(st) = self.state(page) else { return false };
         if !st.initialized || st.count == 0 {
             return false;
@@ -553,8 +874,78 @@ impl LibraryCarousel {
     }
 }
 
+/// Compact `184×184 lu` icon-only card for Home Favorites & Kids Mode:
+/// crisp rounded background, 1 px top glass bevel rim, lossless `256²` icon,
+/// and optional DEV/service status indicator — zero text inside FBO.
 #[allow(clippy::too_many_arguments)]
-fn paint_card(
+fn paint_square_card(
+    p: &mut Painter,
+    package: &Package,
+    name: &str,
+    base: Color,
+    radius: f32,
+    icon_tex: Option<rayui::ffi::Texture2D>,
+    follows_dev: bool,
+    service_dot: Option<Color>,
+) {
+    let pal = p.colors();
+    let (w, h) = (SQUARE_W, SQUARE_H);
+    let top_tint = mix(base, WHITE, 0.14);
+    let bottom_tint = mix(base, BLACK, 0.16);
+    p.rect(0.0, 0.0, w, h, radius, top_tint);
+    p.gradient_v(0.0, radius, w, (h - radius * 2.0).max(1.0), top_tint, bottom_tint);
+    p.rect(0.0, h - radius * 2.0, w, radius * 2.0, radius, bottom_tint);
+
+    // Full-bleed lossless 256² icon (already corner-clipped) or frosted initial fallback.
+    if let Some(tex) = icon_tex {
+        let inset = 12.0;
+        let icon_s = w - inset * 2.0;
+        p.shadow_under_opaque(inset, inset, icon_s, icon_s, icon_s * 0.26, 7.0, 0.34, false);
+        p.texture(tex, inset, inset, icon_s, icon_s, WHITE);
+    } else {
+        let luma = 0.299 * base.r as f32 + 0.587 * base.g as f32 + 0.114 * base.b as f32;
+        let dark_bg = luma < 165.0;
+        let fg = if dark_bg { WHITE } else { pal.on_surface };
+        let glass_fill = if dark_bg { alpha(WHITE, 0.16) } else { alpha(BLACK, 0.06) };
+        let glass_line = if dark_bg { alpha(WHITE, 0.28) } else { alpha(BLACK, 0.14) };
+        let chip_inner = if dark_bg { mix(base, WHITE, 0.16) } else { mix(base, BLACK, 0.06) };
+        let box_s = 124.0;
+        let (bx, by) = ((w - box_s) * 0.5, (h - box_s) * 0.5);
+        p.rect(bx, by, box_s, box_s, 28.0, glass_fill);
+        p.outline(bx, by, box_s, box_s, 28.0, 1.5, glass_line);
+        if package.manifest.kind() == Kind::Service {
+            icons::chip(p, w * 0.5, h * 0.5, 60.0, fg, chip_inner);
+        } else {
+            let initial: String = name.chars().take(1).collect();
+            p.text_center(&initial, w * 0.5, h * 0.5, initial_font_size(box_s), Weight::Display, fg);
+        }
+    }
+
+    // Top-left DEV badge when following dev channel.
+    if follows_dev {
+        let size = 13.0;
+        let bh = 21.0;
+        let bw = (p.measure("DEV", size, Weight::Bold) + 12.0).max(bh);
+        let (bx, by) = (12.0, 12.0);
+        p.rect(bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, bh * 0.5 + 1.0, alpha(BLACK, 0.35));
+        p.rect(bx, by, bw, bh, bh * 0.5, rgb(0xff7a1a));
+        p.text_center("DEV", bx + bw * 0.5, by + bh * 0.5, size, Weight::Bold, WHITE);
+    }
+
+    // Top-right service running status dot.
+    if let Some(dot) = service_dot {
+        let (dx, dy) = (w - 20.0, 20.0);
+        p.circle(dx, dy, 8.5, alpha(BLACK, 0.4));
+        p.circle(dx, dy, 6.0, dot);
+    }
+
+    // 1 px top glass bevel rim + crisp outer contour.
+    p.rect(radius * 0.85, 1.5, w - radius * 1.7, 1.5, 0.75, alpha(WHITE, 0.28));
+    p.outline(0.0, 0.0, w, h, radius, 1.5, alpha(pal.outline, 0.6));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tall_card(
     p: &mut Painter,
     package: &Package,
     name: &str,
@@ -566,22 +957,21 @@ fn paint_card(
     service_dot: Option<Color>,
 ) {
     let pal = p.colors();
-    let art_h = CARD_H * 0.75;
+    let art_h = TALL_H * 0.75;
     let foot_bg = mix(pal.surface, pal.background_bottom, 0.22);
 
-    // Top 75% artwork zone: rounded top corners with a smooth top-to-bottom sheen
-    // that stays strictly inside the rounded silhouette (zero corner bleed in the FBO).
+    // Top 75% artwork zone: rounded top corners with a smooth top-to-bottom sheen.
     let top_tint = mix(base, WHITE, 0.10);
     let bottom_tint = mix(base, BLACK, 0.15);
-    p.rect(0.0, 0.0, CARD_W, CARD_RADIUS * 2.0, CARD_RADIUS, top_tint);
-    p.gradient_v(0.0, CARD_RADIUS, CARD_W, art_h - CARD_RADIUS, top_tint, bottom_tint);
+    p.rect(0.0, 0.0, TALL_W, TALL_RADIUS * 2.0, TALL_RADIUS, top_tint);
+    p.gradient_v(0.0, TALL_RADIUS, TALL_W, art_h - TALL_RADIUS, top_tint, bottom_tint);
 
     // Bottom 25% footer: square top meeting `art_h`, crisp rounded bottom corners.
-    p.rect(0.0, art_h, CARD_W, CARD_H - art_h, CARD_RADIUS, foot_bg);
-    p.rect(0.0, art_h, CARD_W, CARD_RADIUS, 0.0, foot_bg);
+    p.rect(0.0, art_h, TALL_W, TALL_H - art_h, TALL_RADIUS, foot_bg);
+    p.rect(0.0, art_h, TALL_W, TALL_RADIUS, 0.0, foot_bg);
 
     // Centered icon (async texture once decoded, else crisp frosted placeholder).
-    let (cx, cy) = (CARD_W * 0.5, art_h * 0.5);
+    let (cx, cy) = (TALL_W * 0.5, art_h * 0.5);
     if let Some(tex) = icon_tex {
         let size = 126.0;
         let (ix, iy) = (cx - size * 0.5, cy - size * 0.5);
@@ -619,13 +1009,13 @@ fn paint_card(
 
     // Top-right ★ star badge (baked into FBO).
     if starred {
-        icons::star_badge(p, CARD_W - 22.0, 22.0, 11.0);
+        icons::star_badge(p, TALL_W - 22.0, 22.0, 11.0);
     }
 
     // Bottom 25% footer: subtle separator, package name, and version / service status.
-    p.rect(0.0, art_h, CARD_W, 1.0, 0.0, alpha(pal.outline, 0.45));
+    p.rect(0.0, art_h, TALL_W, 1.0, 0.0, alpha(pal.outline, 0.45));
     let pad_x = 12.0;
-    let max_w = CARD_W - pad_x * 2.0;
+    let max_w = TALL_W - pad_x * 2.0;
     let fitted_name = p.fit(name, max_w, 19.0, Weight::Bold);
     p.text_mid(&fitted_name, pad_x, art_h + 24.0, 19.0, Weight::Bold, pal.on_surface);
 
@@ -639,8 +1029,9 @@ fn paint_card(
         p.text_mid(&fitted_sub, pad_x, sub_y, 15.0, Weight::Regular, pal.on_surface_variant);
     }
 
-    // Crisp outer card contour.
-    p.outline(0.0, 0.0, CARD_W, CARD_H, CARD_RADIUS, 1.5, alpha(pal.outline, 0.6));
+    // 1 px top glass bevel rim + crisp outer card contour.
+    p.rect(TALL_RADIUS, 1.5, TALL_W - TALL_RADIUS * 2.0, 1.5, 0.75, alpha(WHITE, 0.24));
+    p.outline(0.0, 0.0, TALL_W, TALL_H, TALL_RADIUS, 1.5, alpha(pal.outline, 0.6));
 }
 
 fn draw_caption(p: &mut Painter, app: &App, page: Page, package: &Package, caption_top: f32) {
@@ -729,5 +1120,8 @@ mod tests {
         carousel.snap(Page::Games, 5, 12, 2, 10.0);
         assert!(!carousel.moving(Page::Games, 10.0, &theme));
         assert_eq!(carousel.state(Page::Games).unwrap().pos.value, 5.0);
+        carousel.snap(Page::Home, 2, 6, 1, 10.0);
+        assert!(!carousel.moving(Page::Home, 10.0, &theme));
+        assert_eq!(carousel.state(Page::Home).unwrap().pos.value, 2.0);
     }
 }
