@@ -190,10 +190,49 @@ struct HeroMorph {
 const HERO_OPEN_SEC: f64 = 0.24;
 const HERO_CLOSE_SEC: f64 = 0.20;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SettingsItemsKey {
+    revision: u64,
+    apps_revision: u64,
+    category: crate::app::Category,
+    lang: gizlet_launcher::settings::Language,
+    kids: bool,
+    /// Minute bucket for `Category::Time` so live clock rollover invalidates automatically.
+    time_minute: Option<(u32, u32, u32, u32)>,
+}
+
+#[derive(Default)]
+struct SettingsItemsCache {
+    key: Option<SettingsItemsKey>,
+    items: Vec<crate::app::Item>,
+}
+
+impl SettingsItemsCache {
+    fn ensure(&mut self, app: &App, cat: crate::app::Category) {
+        let time_minute = (cat == crate::app::Category::Time).then(|| {
+            let now = crate::clock::now();
+            (now.month, now.day, now.hour, now.minute)
+        });
+        let key = SettingsItemsKey {
+            revision: app.revision,
+            apps_revision: app.apps_revision,
+            category: cat,
+            lang: app.lang(),
+            kids: app.kids,
+            time_minute,
+        };
+        if self.key != Some(key) {
+            self.items = app.settings_items(cat);
+            self.key = Some(key);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Ui {
     settings_scroll: f32,
     categories_scroll: f32,
+    settings_items_cache: SettingsItemsCache,
     button_pop: Pop,
     tile_pop: Pop,
     list_pop: Pop,
@@ -271,6 +310,10 @@ pub struct ReturnScroll {
 }
 
 impl Ui {
+    pub(super) fn ensure_settings_items(&mut self, app: &App, cat: crate::app::Category) {
+        self.settings_items_cache.ensure(app, cat);
+    }
+
     pub fn return_scroll(&self) -> ReturnScroll {
         ReturnScroll {
             settings: self.settings_scroll,
@@ -359,7 +402,7 @@ impl Ui {
         if let Some(t) = timer.as_deref_mut() {
             t.mark_prepare_art();
         }
-        prewarm_visible_text(p, app, &self.carousel);
+        prewarm_visible_text(p, app, &self.carousel, &mut self.settings_items_cache);
         p.begin_frame();
         if let Some(t) = timer.as_deref_mut() {
             t.mark_prepare_font();
@@ -528,7 +571,12 @@ impl Ui {
 
 /// Ensures text visible on the active page, overlays, dialogs, keyboard, and toasts
 /// is queued into the exact `(Weight, bucket_px)` font buckets before `Painter::begin_frame()`.
-fn prewarm_visible_text(p: &mut Painter, app: &App, carousel: &carousel::LibraryCarousel) {
+fn prewarm_visible_text(
+    p: &mut Painter,
+    app: &App,
+    carousel: &carousel::LibraryCarousel,
+    settings_cache: &mut SettingsItemsCache,
+) {
     let lang = app.lang_code();
     let pal = p.colors();
     match app.page() {
@@ -600,7 +648,9 @@ fn prewarm_visible_text(p: &mut Painter, app: &App, carousel: &carousel::Library
                 p.prewarm_text(app.t(cat.title()), 25.0, Weight::Bold);
             }
             if app.focus.in_content {
-                for item in app.settings_items(app.focused_category()).iter().take(24) {
+                let cat = app.focused_category();
+                settings_cache.ensure(app, cat);
+                for item in settings_cache.items.iter().take(24) {
                     p.prewarm_text(&item.label, 24.0, Weight::Regular);
                     p.prewarm_text(&item.label, 24.0, Weight::Bold);
                 }

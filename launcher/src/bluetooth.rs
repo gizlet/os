@@ -163,6 +163,42 @@ pub fn parse_bluetoothctl_info(out: &str, address: &str) -> BtDevice {
     }
 }
 
+/// Builds a [`BtDevice`] from BlueZ `org.bluez.Device1` D-Bus properties with
+/// the same naming and device-kind classification as [`parse_bluetoothctl_info`].
+pub fn from_dbus_properties(
+    address: &str,
+    name: Option<&str>,
+    alias: Option<&str>,
+    icon: Option<&str>,
+    paired: bool,
+    trusted: bool,
+    connected: bool,
+    uuids: &[String],
+) -> BtDevice {
+    let addr = address.to_ascii_uppercase();
+    let clean = |s: Option<&str>| {
+        s.map(str::trim)
+            .filter(|v| !v.is_empty() && !is_dashed_mac(v, &addr))
+            .map(str::to_string)
+    };
+    let has_audio_sink_uuid = uuids.iter().any(|u| {
+        let lower = u.to_ascii_lowercase();
+        lower.contains("audio sink") || lower.contains("0000110b")
+    });
+    let icon_lower = icon.map(|s| s.trim().to_ascii_lowercase());
+    let kind = classify_device(icon_lower.as_deref(), has_audio_sink_uuid);
+    let display = clean(name).or_else(|| clean(alias)).unwrap_or_else(|| addr.clone());
+    BtDevice {
+        address: addr,
+        name: display,
+        kind,
+        paired,
+        connected,
+        trusted,
+        audio_output: false,
+    }
+}
+
 fn classify_device(icon: Option<&str>, has_audio_sink_uuid: bool) -> DeviceKind {
     if has_audio_sink_uuid {
         return DeviceKind::Speaker;

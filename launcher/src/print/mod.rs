@@ -75,9 +75,7 @@ impl Preferences {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let tmp = path.with_extension("ini.new");
-        std::fs::write(&tmp, self.render())?;
-        std::fs::rename(&tmp, path)
+        crate::write_atomic(path, self.render().as_bytes())
     }
 
     /// The paper to use: the profile's, else A4.

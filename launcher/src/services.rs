@@ -361,12 +361,7 @@ impl Library {
         }
         let path = self.enabled_path();
         let text: String = enabled.iter().map(|id| format!("{id}\n")).collect();
-        let tmp = path.with_extension("new");
-        path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&tmp, text)).and_then(|()| fs::rename(&tmp, &path)).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("{}: {e}", path.display())
-        })?;
-        apps::sync();
+        crate::write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(())
     }
 
@@ -612,8 +607,10 @@ impl Library {
         let _restart = if was_running { Some(Flag::write(self.restart_flag(id))?) } else { None };
         let running = self.stop_verified(id).map_err(|e| format!("cannot stop {id} to update it: {e}; the installed version is unchanged"))?;
         if previous.is_none() {
-            fs::write(self.unconfirmed(id), "").map_err(|e| format!("{}: {e}", self.unconfirmed(id).display()))?;
-            apps::sync();
+            let marker = self.unconfirmed(id);
+            fs::write(&marker, "").map_err(|e| format!("{}: {e}", marker.display()))?;
+            let _ = crate::sync_file(&marker);
+            let _ = crate::sync_dir(&root);
         }
         let swapped = (|| {
             if previous.is_some() {
@@ -645,7 +642,7 @@ impl Library {
                 Err(again) => format!("{e}; the installed version is unchanged but did not start again: {again}"),
             });
         }
-        apps::sync();
+        let _ = crate::sync_dir(&root);
         let started = self.register(id).and_then(|()| {
             if previous.is_none() {
                 self.set_enabled(id, true)?;
@@ -666,11 +663,12 @@ impl Library {
         });
         let Err(problem) = committed else {
             if previous.is_some() {
-                apps::sync();
+                let _ = crate::sync_dir(&root);
                 let _ = fs::remove_dir_all(&trash);
+                let _ = crate::sync_dir(&root);
             } else {
                 let _ = fs::remove_file(self.unconfirmed(id));
-                apps::sync();
+                let _ = crate::sync_dir(&root);
             }
             return self.load(&dest);
         };
@@ -693,7 +691,7 @@ impl Library {
             let trash = root.join(format!(".remove-{id}-{}-new", std::process::id()));
             fs::rename(&dest, &trash).map_err(|e| format!("{}: {e}", dest.display()))?;
             fs::rename(&old, &dest).map_err(|e| format!("{}: {e}", old.display()))?;
-            apps::sync();
+            let _ = crate::sync_dir(&root);
             let _ = fs::remove_dir_all(&trash);
             drop(running);
             self.register(id)?;
@@ -741,7 +739,7 @@ impl Library {
         // the uninstall until everything is deleted, even across a power loss.
         let dir = root.join(id);
         fs::rename(&dir, self.uninstalling(id)).map_err(|e| format!("{id} is stopped and unregistered, but {}: {e}; {again}", dir.display()))?;
-        apps::sync();
+        let _ = crate::sync_dir(&root);
         self.finish_uninstall(id, Some(running))?;
         // Removed while held: a settings run waiting on it finds the service gone.
         let _ = fs::remove_file(self.settings_lock(id));
@@ -768,7 +766,7 @@ impl Library {
         let _ = fs::remove_file(self.running_in(&root, id));
         let package = self.uninstalling(id);
         remove_tree(&package).map_err(|e| format!("{id} is stopped and unregistered, but {} cannot be deleted: {e}; {again}", package.display()))?;
-        apps::sync();
+        let _ = crate::sync_dir(&root);
         Ok(())
     }
 
@@ -789,11 +787,11 @@ impl Library {
                 return;
             }
             let _ = fs::rename(backup, &dest);
-            apps::sync();
+            let _ = crate::sync_dir(&root);
             let _ = fs::remove_dir_all(&trash);
             drop(running);
         } else if fs::rename(backup, &dest).is_ok() {
-            apps::sync();
+            let _ = crate::sync_dir(&root);
         }
         // The update was cut short in this boot: the previous version ran, so it runs again.
         let flag = self.restart_flag(id);
@@ -811,7 +809,7 @@ impl Library {
             return;
         }
         let _ = fs::remove_file(self.unconfirmed(id));
-        apps::sync();
+        let _ = crate::sync_dir(&self.services_dir());
     }
 
     /// After a crash in the middle of an uninstall, with the library locked:

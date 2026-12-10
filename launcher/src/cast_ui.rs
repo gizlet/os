@@ -7,10 +7,30 @@ use gizlet_launcher::cast::{
     self, discovery, CastAudioMode, CastConfig, CastDevice, CastPhase, CastProtocol, CastQuality, CastRequest,
     CastResponse, CastStatus, PairingStore,
 };
+use gizlet_launcher::BgWriter;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+#[cfg(unix)]
+type FileStamp = (u64, SystemTime, u64);
+#[cfg(not(unix))]
+type FileStamp = (SystemTime, u64);
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let m = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.ino(), m.modified().ok()?, m.len()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((m.modified().ok()?, m.len()))
+    }
+}
 
 /// How often the Launcher polls `/run/gizlet/cast-status.json` while casting or on Display.
 const STATUS_POLL_ACTIVE: f64 = 1.0;
@@ -61,11 +81,20 @@ pub struct CastUi {
     last_audio_route: Option<(String, CastAudioMode)>,
     simulated: bool,
     sim_paired: HashSet<String>,
+    /// In-memory cache of saved AirPlay 2 pairings so `is_paired()` never reads TF card per frame.
+    paired: PairingStore,
+    paired_stamp: Option<FileStamp>,
+    writer: Option<Arc<BgWriter>>,
     prefix: PathBuf,
 }
 
 impl CastUi {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(prefix: PathBuf) -> Self {
+        Self::with_writer(prefix, None)
+    }
+
+    pub fn with_writer(prefix: PathBuf, writer: Option<Arc<BgWriter>>) -> Self {
         let simulated = std::env::var("GIZLET_FAKE_DEVICES").is_ok_and(|v| v == "1");
         let config = CastConfig::load(&prefix);
         let default_status = CastStatus {
@@ -81,6 +110,13 @@ impl CastUi {
         let last_audio_route = status
             .active_audio_name()
             .map(|name| (name.to_string(), status.audio_mode));
+        let (paired, paired_stamp) = if simulated {
+            (PairingStore::default(), None)
+        } else {
+            let stamp = file_stamp(&PairingStore::path(&prefix));
+            let store = if stamp.is_some() { PairingStore::load(&prefix) } else { PairingStore::default() };
+            (store, stamp)
+        };
         CastUi {
             status,
             config,
@@ -95,7 +131,35 @@ impl CastUi {
             last_audio_route,
             simulated,
             sim_paired: HashSet::new(),
+            paired,
+            paired_stamp,
+            writer,
             prefix,
+        }
+    }
+
+    fn persist_config(&self) {
+        if let Some(writer) = &self.writer {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&self.config) {
+                writer.write_atomic(CastConfig::path(&self.prefix), bytes);
+            }
+        } else {
+            let _ = self.config.save(&self.prefix);
+        }
+    }
+
+    fn refresh_paired_if_changed(&mut self, force: bool) {
+        if self.simulated {
+            return;
+        }
+        let stamp = file_stamp(&PairingStore::path(&self.prefix));
+        if force || stamp != self.paired_stamp {
+            self.paired_stamp = stamp;
+            self.paired = if stamp.is_some() {
+                PairingStore::load(&self.prefix)
+            } else {
+                PairingStore::default()
+            };
         }
     }
 
@@ -120,7 +184,7 @@ impl CastUi {
         if self.simulated {
             return self.sim_paired.contains(&device.id);
         }
-        PairingStore::load(&self.prefix).get(&device.id).is_some()
+        self.paired.get(&device.id).is_some()
     }
 
     /// Starts scanning `_airplay._tcp.local` on a background thread.
@@ -312,7 +376,7 @@ impl CastUi {
             return;
         }
         self.config.quality = quality;
-        let _ = self.config.save(&self.prefix);
+        self.persist_config();
         if self.simulated {
             self.status.quality = quality;
             return;
@@ -334,7 +398,7 @@ impl CastUi {
             return;
         }
         self.config.audio_mode = audio_mode;
-        let _ = self.config.save(&self.prefix);
+        self.persist_config();
         if self.simulated {
             self.status.audio_mode = audio_mode;
             return;
@@ -396,6 +460,7 @@ impl CastUi {
                             let name = status.device.as_ref().map(|d| d.name.clone()).unwrap_or_default();
                             self.status = status;
                             self.connecting_id = None;
+                            self.refresh_paired_if_changed(true);
                             out.close_pin = true;
                             out.toast = Some(CastToast::Connected(name));
                         }
@@ -453,6 +518,9 @@ impl CastUi {
         };
         if !self.simulated && !self.busy && now - self.last_status_poll >= interval {
             self.last_status_poll = now;
+            if display_open {
+                self.refresh_paired_if_changed(false);
+            }
             let live = cast::read_status(&self.prefix).unwrap_or_else(|| CastStatus {
                 quality: self.config.quality,
                 audio_mode: self.config.audio_mode,
