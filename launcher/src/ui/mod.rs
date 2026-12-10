@@ -79,48 +79,18 @@ fn prepare_icon(path: &Path) -> Option<Image> {
     }
 }
 
-/// Fades the corners of a `width`×`height` image outside a rounded rectangle of `radius`.
-fn round_rect_corners(pixels: &mut [ffi::Color], width: usize, height: usize, radius: f32) {
-    let corner = (radius.ceil() as usize).min(width / 2).min(height / 2);
-    for row in 0..corner {
-        for column in 0..corner {
-            let dx = radius - column as f32 - 0.5;
-            let dy = radius - row as f32 - 0.5;
-            let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
-            let opposite_row = height - 1 - row;
-            let opposite_column = width - 1 - column;
-            for index in [
-                row * width + column,
-                row * width + opposite_column,
-                opposite_row * width + column,
-                opposite_row * width + opposite_column,
-            ] {
-                pixels[index].a = (pixels[index].a as f32 * coverage).round() as u8;
-            }
-        }
-    }
-}
-
-/// An image cut to `aspect` around its center, at most 960 wide, with its
-/// corners rounded by `radius` of its height, and darkened to the left and
-/// bottom for text over it when `scrim`.
-fn prepare_frame(path: &Path, aspect: f32, radius: f32, scrim: bool) -> Option<Image> {
+/// Decodes an image into lossless RGBA8, scaled proportionally to at most 640 px
+/// on Gizlet OS (960 px on desktop). Cropping, rounded corners, and reading scrim
+/// run on the GPU via [`art::FrameShader`] so one GPU texture serves Featured covers,
+/// Detail headers, Screenshot thumbnails, and the Fullscreen viewer with zero CPU `powf`.
+fn prepare_frame(path: &Path) -> Option<Image> {
     let c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
     unsafe {
         let mut owned = Image(ffi::LoadImage(c.as_ptr()));
         let image = &mut owned.0;
-        if !ffi::IsImageValid(*image) || image.width < 2 || image.height < 2 || aspect <= 0.0 {
+        if !ffi::IsImageValid(*image) || image.width < 2 || image.height < 2 {
             return None;
         }
-        let (w, h) = (image.width as f32, image.height as f32);
-        let crop = if w / h > aspect {
-            let cw = (h * aspect).round().max(1.0);
-            ffi::Rectangle { x: ((w - cw) / 2.0).floor(), y: 0.0, width: cw, height: h }
-        } else {
-            let ch = (w / aspect).round().max(1.0);
-            ffi::Rectangle { x: 0.0, y: ((h - ch) / 2.0).floor(), width: w, height: ch }
-        };
-        ffi::ImageCrop(image, crop);
         let max_dim = if cfg!(feature = "gizlet-os") { 640.0 } else { 960.0 };
         let scale = (max_dim / image.width.max(image.height) as f32).min(1.0);
         if scale < 1.0 {
@@ -133,30 +103,7 @@ fn prepare_frame(path: &Path, aspect: f32, radius: f32, scrim: bool) -> Option<I
         if !ffi::IsImageValid(*image) || image.format != rgba {
             return None;
         }
-        let (width, height) = (image.width as usize, image.height as usize);
-        let pixels = std::slice::from_raw_parts_mut(image.data.cast::<ffi::Color>(), width * height);
-        if scrim {
-            darken_for_text(pixels, width, height);
-        }
-        round_rect_corners(pixels, width, height, radius * height as f32);
         Some(owned)
-    }
-}
-
-/// Darkens the left part and the bottom of an image, so white text over them reads.
-fn darken_for_text(pixels: &mut [ffi::Color], width: usize, height: usize) {
-    for row in 0..height {
-        let v = row as f32 / height as f32;
-        let bottom = 0.55 * ((v - 0.4) / 0.6).clamp(0.0, 1.0).powf(1.4);
-        for column in 0..width {
-            let u = column as f32 / width as f32;
-            let left = 0.8 * ((0.75 - u) / 0.75).clamp(0.0, 1.0).powf(1.2);
-            let keep = (1.0 - left) * (1.0 - bottom);
-            let pixel = &mut pixels[row * width + column];
-            pixel.r = (pixel.r as f32 * keep) as u8;
-            pixel.g = (pixel.g as f32 * keep) as u8;
-            pixel.b = (pixel.b as f32 * keep) as u8;
-        }
     }
 }
 
@@ -272,6 +219,12 @@ pub struct Ui {
     store_y: (f32, f32),
     /// How far Featured's gallery is scrolled across.
     store_x: f32,
+    /// `(focused_col, landed_time)` for `Store::Featured` `1.04→1.00` Ken Burns settle (`0.34 s`).
+    featured_landed: (Option<usize>, f64),
+    /// Cached description wrap lines per Featured card.
+    featured_wrap_cache: store::FeaturedWrapCache,
+    /// True once Frame 0 Home favorite icons have been enqueued for decode.
+    home_prefetched: bool,
     /// The focused Store card this frame, which a page opened from it grows out of.
     card_rect: Option<store::Rect>,
     expand: Option<(store::Rect, f64)>,
@@ -383,7 +336,22 @@ impl Ui {
                 .collect();
             self.art.prune_local_icons(&keep);
         }
-        self.art.prepare_frame(app.time);
+        if !self.home_prefetched {
+            self.home_prefetched = true;
+            for pkg in app.favorites().into_iter().take(6) {
+                if let Some((path, stamp)) = pkg.icon_ref() {
+                    let _ = self.art.request_icon(path, stamp, true, app.time);
+                }
+            }
+        }
+        let featured_sliding = app.page() == Page::Store
+            && app.store.shown().is_some_and(|row| row.kind == crate::storefront::RowKind::Featured)
+            && {
+                let card_w = (p.w - chrome::MARGIN * 2.0).max(1.0);
+                let target = app.store.col() as f32 * card_w;
+                (self.store_x - target).abs() > 2.0
+            };
+        self.art.prepare_frame(app.time, featured_sliding);
         let missing = self.art.take_missing_paths();
         if !missing.is_empty() {
             app.store.evict_missing(&missing);
@@ -549,6 +517,7 @@ impl Ui {
             || self.carousel.moving(app.page(), app.time, &p.theme)
             || self.art.animating(app.time)
             || store::expanding(self, app)
+            || store::ken_burns_moving(self, app)
             || app.time - self.store_tab.1 < 0.3
             || self.page_since < 0.2
             || self.button_pop.moving()

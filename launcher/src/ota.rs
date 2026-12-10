@@ -325,7 +325,66 @@ pub fn base_tag() -> Option<String> {
     output.status.success().then(|| tag_from_version(release.trim())).flatten()
 }
 
-pub fn installed() -> Installed {
+#[derive(Serialize, Deserialize)]
+struct CachedRuntimeHash {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    sha256: String,
+}
+
+fn runtime_image_stat(path: &Path) -> Option<(u64, u64, u64, u64, u32)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let dur = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    Some((dev, ino, meta.len(), dur.as_secs(), dur.subsec_nanos()))
+}
+
+fn runtime_hash_cache_path(prefix: &Path) -> PathBuf {
+    prefix.join("device/cache/launcher/runtime-hash-v1.json")
+}
+
+/// Computes the Runtime SquashFS SHA-256 once and caches it on disk keyed by
+/// `(dev, ino, size, mtime)` so subsequent checks and restarts skip hashing 80-250 MiB.
+pub(crate) fn runtime_hash_cached(prefix: &Path, image_path: &Path) -> Option<String> {
+    let (dev, ino, size, mtime_secs, mtime_nanos) = runtime_image_stat(image_path)?;
+    let cache_path = runtime_hash_cache_path(prefix);
+    if let Ok(bytes) = fs::read(&cache_path) {
+        if let Ok(cached) = serde_json::from_slice::<CachedRuntimeHash>(&bytes) {
+            if (cached.dev, cached.ino, cached.size, cached.mtime_secs, cached.mtime_nanos)
+                == (dev, ino, size, mtime_secs, mtime_nanos)
+                && cached.sha256.len() == 64
+                && cached.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Some(cached.sha256);
+            }
+        }
+    }
+    let sha256 = hash(image_path).ok()?;
+    let entry = CachedRuntimeHash { dev, ino, size, mtime_secs, mtime_nanos, sha256: sha256.clone() };
+    if let Ok(body) = serde_json::to_vec(&entry) {
+        if let Some(parent) = cache_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = crate::write_atomic(&cache_path, &body);
+    }
+    Some(sha256)
+}
+
+/// Fast startup version of [`installed`] that reads only release tags and OTA
+/// state without hashing the 80-250 MiB Runtime SquashFS image.
+pub fn installed_fast() -> Installed {
     let launcher = running_launcher();
     let failed = fs::read_to_string(Path::new(STORE).join("failed")).ok()
         .map(|text| text.trim().to_owned()).filter(|tag| valid_tag(tag));
@@ -333,11 +392,18 @@ pub fn installed() -> Installed {
     let root = runtime_root();
     Installed {
         launcher,
-        runtime: hash(&runtime_image_path(&root)).ok(),
+        runtime: None,
         runtime_tag: runtime_release_tag(&root),
         pending,
         failed,
     }
+}
+
+pub fn installed() -> Installed {
+    let mut info = installed_fast();
+    let root = runtime_root();
+    info.runtime = runtime_hash_cached(&crate::apps::prefix(), &runtime_image_path(&root));
+    info
 }
 
 fn run(command: &mut Command, error: &str) -> Result<(), String> {
@@ -501,9 +567,19 @@ pub(crate) fn origin_for_target_with_override(target: &str, mirror_override: Opt
 }
 
 /// Checks the system update channel for a newer release, from `host`.
+/// Lazily computes & caches the Runtime SquashFS SHA-256 if `current` was read via [`installed_fast`].
 pub fn check_with_host(current: &Installed, host: &str) -> Result<Option<Offer>, String> {
     let origin = origin_for_target(host)?;
-    check_at(current, &origin, channel())
+    let mut resolved;
+    let effective = if current.runtime.is_none() {
+        resolved = current.clone();
+        let root = runtime_root();
+        resolved.runtime = runtime_hash_cached(&crate::apps::prefix(), &runtime_image_path(&root));
+        &resolved
+    } else {
+        current
+    };
+    check_at(effective, &origin, channel())
 }
 
 /// Where the newest release on `channel` is described: stable as before channels.
@@ -1038,5 +1114,22 @@ mod tests {
         assert!(verify_file(&artifact, &path).is_err());
         fs::write(&path, b"corrupt!").unwrap();
         assert!(verify_file(&artifact, &path).is_err());
+    }
+
+    #[test]
+    fn runtime_hash_cache_hits_and_invalidates_on_file_change() {
+        let work = Temp::new(&std::env::temp_dir().join("gizlet-ota-hash-cache.XXXXXX")).unwrap();
+        let img = work.0.join("1.sqfs");
+        fs::write(&img, b"runtime-payload-v1").unwrap();
+        let expected1 = hash(&img).unwrap();
+        assert_eq!(runtime_hash_cached(&work.0, &img), Some(expected1.clone()));
+        let cache = runtime_hash_cache_path(&work.0);
+        assert!(cache.is_file());
+        // Second call hits cache with identical SHA-256.
+        assert_eq!(runtime_hash_cached(&work.0, &img), Some(expected1));
+        // Updating the image invalidates the cache and returns the new digest.
+        fs::write(&img, b"runtime-payload-v2-longer").unwrap();
+        let expected2 = hash(&img).unwrap();
+        assert_eq!(runtime_hash_cached(&work.0, &img), Some(expected2));
     }
 }

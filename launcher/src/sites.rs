@@ -10,9 +10,9 @@ pub use crate::region_timezones::time_zone_for_region;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, net::IpAddr, path::{Path, PathBuf}};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) const CANONICAL: &str = "https://gizlet.io";
 pub const DEFAULT_HOST: &str = "gizlet.io";
@@ -112,7 +112,9 @@ impl Preferences {
     pub fn save(&self, prefix: &Path) -> io::Result<()> {
         let path = Self::path(prefix);
         let _guard = lock_file(&path.with_extension("lock"))?;
-        crate::write_atomic(&path, &serde_json::to_vec(self)?)
+        let res = crate::write_atomic(&path, &serde_json::to_vec(self)?);
+        invalidate_site_cache();
+        res
     }
 
     pub fn effective_region<'a>(&'a self, selection: Option<&'a Selection>) -> Option<&'a str> {
@@ -221,6 +223,7 @@ fn lock_file(path: &Path) -> io::Result<fs::File> {
 }
 
 /// A Gizlet site origin usable by first-party clients.
+#[derive(Clone)]
 pub struct OfficialSite {
     origin: String,
     mirrors: MirrorTable,
@@ -244,18 +247,142 @@ impl OfficialSite {
     }
 }
 
+struct CachedSite {
+    prefix: PathBuf,
+    env_override: Option<String>,
+    online: bool,
+    network: u64,
+    stamps: [Option<(SystemTime, u64)>; 3],
+    checked_at: Instant,
+    /// Underlying selection / mirror freshness window `(not_before, expires_at)` in wall time.
+    /// `None` for env overrides or offline snapshots that have no timed selection.
+    valid_window: Option<(SystemTime, SystemTime)>,
+    site: OfficialSite,
+}
+
+impl CachedSite {
+    fn within_validity(&self, wall_now: SystemTime) -> bool {
+        match self.valid_window {
+            None => true,
+            Some((not_before, expires_at)) => wall_now >= not_before && wall_now < expires_at,
+        }
+    }
+}
+
+fn selection_valid_window(
+    selection: Option<&Selection>,
+    mirror_stamp: Option<(SystemTime, u64)>,
+) -> Option<(SystemTime, SystemTime)> {
+    let sel = selection?;
+    let ttl = if sel.complete { MAX_AGE } else { RETRY };
+    let sel_exp = sel.checked.checked_add(ttl)?;
+    let expires_at = if sel.complete {
+        match mirror_stamp.and_then(|(mtime, _)| mtime.checked_add(MIRRORS_MAX_AGE)) {
+            Some(mirror_exp) => sel_exp.min(mirror_exp),
+            None => SystemTime::UNIX_EPOCH,
+        }
+    } else {
+        sel_exp
+    };
+    Some((sel.checked, expires_at))
+}
+
+static SITE_CACHE: OnceLock<Mutex<Option<CachedSite>>> = OnceLock::new();
+const SITE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+pub fn invalidate_site_cache() {
+    if let Some(lock) = SITE_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn file_mtime_len(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+fn site_file_stamps(prefix: &Path) -> [Option<(SystemTime, u64)>; 3] {
+    [
+        file_mtime_len(&Preferences::path(prefix)),
+        file_mtime_len(&Selection::path(prefix)),
+        file_mtime_len(&MirrorTable::path(prefix)),
+    ]
+}
+
 pub fn current(prefix: &Path) -> OfficialSite {
-    if let Some(origin) = env_override() {
-        return OfficialSite { origin, mirrors: MirrorTable::cached(prefix) };
+    let env_url = env_override();
+    let stamps = site_file_stamps(prefix);
+    let now = Instant::now();
+    let wall_now = SystemTime::now();
+    let cache = SITE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.prefix == prefix
+                && entry.env_override == env_url
+                && entry.stamps == stamps
+                && now.duration_since(entry.checked_at) < SITE_CACHE_TTL
+                && entry.within_validity(wall_now)
+            {
+                return entry.site.clone();
+            }
+        }
+    }
+    if let Some(origin) = env_url.clone() {
+        let site = OfficialSite { origin, mirrors: MirrorTable::cached(prefix) };
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(CachedSite {
+                prefix: prefix.to_path_buf(),
+                env_override: env_url,
+                online: false,
+                network: 0,
+                stamps,
+                checked_at: now,
+                valid_window: None,
+                site: site.clone(),
+            });
+        }
+        return site;
     }
     let links = network::links();
-    let selection = (!links.is_empty() || !network::SUPPORTED)
-        .then(|| selection_on(prefix, network::key(&links), Refresh::Cached));
+    let online = !links.is_empty() || !network::SUPPORTED;
+    let net_key = network::key(&links);
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(entry) = guard.as_mut() {
+            if entry.prefix == prefix
+                && entry.env_override.is_none()
+                && entry.online == online
+                && entry.network == net_key
+                && entry.stamps == stamps
+                && entry.within_validity(wall_now)
+            {
+                entry.checked_at = now;
+                return entry.site.clone();
+            }
+        }
+    }
+    let selection = online.then(|| selection_on(prefix, net_key, Refresh::Cached));
     let mirrors = selection.as_ref().map(|source| source.mirrors().clone())
         .unwrap_or_else(|| MirrorTable::cached(prefix));
     let preferences = Preferences::load(prefix);
     let host = preferences.host(&mirrors, selection.as_ref());
-    OfficialSite { origin: format!("https://{host}"), mirrors }
+    let site = OfficialSite { origin: format!("https://{host}"), mirrors };
+    let stamps = site_file_stamps(prefix);
+    let valid_window = selection_valid_window(selection.as_ref(), stamps[2]);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedSite {
+            prefix: prefix.to_path_buf(),
+            env_override: None,
+            online,
+            network: net_key,
+            stamps,
+            checked_at: Instant::now(),
+            valid_window,
+            site: site.clone(),
+        });
+    }
+    site
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -300,6 +427,8 @@ pub fn selection_on(prefix: &Path, network: u64, refresh: Refresh) -> Selection 
         .and_then(|bytes| crate::write_atomic(&path, &bytes))
     {
         eprintln!("Gizlet network location cache: {error}");
+    } else {
+        invalidate_site_cache();
     }
     selection
 }
@@ -913,5 +1042,38 @@ mod tests {
         assert_eq!(table.host(Some("jp")), "new.example");
         assert_eq!(MirrorTable::cached(&prefix).hosts(), [DEFAULT_HOST, "new.example"]);
         let _ = fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn site_cache_validity_respects_retry_max_age_and_mirror_expiry() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let incomplete = Selection {
+            ip: None,
+            region: None,
+            mirrors: MirrorTable::default(),
+            network: 7,
+            complete: false,
+            checked: base,
+        };
+        let win = selection_valid_window(Some(&incomplete), Some((base, 10))).unwrap();
+        let entry = CachedSite {
+            prefix: PathBuf::from("/tmp/p"),
+            env_override: None,
+            online: true,
+            network: 7,
+            stamps: [None, None, None],
+            checked_at: Instant::now(),
+            valid_window: Some(win),
+            site: OfficialSite { origin: CANONICAL.into(), mirrors: MirrorTable::default() },
+        };
+        assert!(entry.within_validity(base + RETRY - Duration::from_secs(1)));
+        assert!(!entry.within_validity(base + RETRY), "incomplete lookup must expire at RETRY");
+
+        let complete = Selection { complete: true, ..incomplete };
+        let mirror_mtime = base - Duration::from_secs(600);
+        let win_complete = selection_valid_window(Some(&complete), Some((mirror_mtime, 10))).unwrap();
+        let entry_complete = CachedSite { valid_window: Some(win_complete), ..entry };
+        assert!(entry_complete.within_validity(mirror_mtime + MIRRORS_MAX_AGE - Duration::from_secs(1)));
+        assert!(!entry_complete.within_validity(mirror_mtime + MIRRORS_MAX_AGE), "complete lookup must expire when mirrors expire");
     }
 }
