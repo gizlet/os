@@ -1,0 +1,1645 @@
+Collect comprehensive single-boot hardware diagnostics into uboot.log v2 via
+dedicated U-Boot C commands (gizlet_log and gizlet_save_emmc), keeping every
+boot.cmd invocation well below Hardkernel U-Boot's CONFIG_SYS_MAXARGS=16 limit.
+
+During do_hwrev() (before regulators_enable_boot_on()):
+- Record [soc] (PX30 vs PX30S from DDR_GRF_CON1 0xff630004 bit[15:14], RAM size,
+  and PMUGRF os_reg[2..3]) and [adc] (SARADC channels 0..2).
+- On non-r33s boards with an internal eMMC, record CID, partition table summary,
+  and stage up to 4 unique factory DTBs (<= 256 KiB each) plus boot config
+  (boot.ini / extlinux.conf) from FAT, EXT4, Rockchip RSCE, or raw/Android
+  partitions into fixed DRAM at 0x04000000 before unbinding mmc0 and restoring
+  GRF. Summarize each staged DTB inline with libfdt ([emmc_dtb]).
+- Export gizlet_emmc_mb and gizlet_emmc_size (4g/8g/16g/...) so boot.scr can
+  distinguish eMMC capacity classes (e.g. 4 GB R36MAX2 vs 8 GB eMCP clones).
+- Sample cold-state GPIO pull-load fingerprints ([gpio]) across a strict GPIO0
+  whitelist (A2/B5/B7/C1, using verified PX30 PMUGRF offsets), GPIO1_PC2 only
+  when !r33s && !emmc, GPIO2 PA0..PC7 (skipping PB6 UART2_RXM1 and draining
+  UART2 TX FIFO around PB4), and GPIO3 PA0..PD7, restoring all registers.
+
+Add gizlet_log <addr> <stage> (samples PMIC ID/on/off/vbat_mv/dc_det and safe
+i2c0 scan once, writes # GIZLET UBOOT LOG v2 with backward-compatible top KV
+lines, sets filesize), gizlet_save_emmc (writes emmc-*.dtb and emmc-boot.txt
+to TF1 FAT once on first boot, 0 ms no-op thereafter), and low-battery
+fail-safe flush in board_check_power() before odroid_wait_pwrkey().
+
+diff --git a/board/rockchip/odroidgoa/odroidgoa_power.c b/board/rockchip/odroidgoa/odroidgoa_power.c
+index 4e3eb68..7382821 100644
+--- a/board/rockchip/odroidgoa/odroidgoa_power.c
++++ b/board/rockchip/odroidgoa/odroidgoa_power.c
+@@ -9,6 +9,7 @@
+ #include <asm/gpio.h>
+ #include <power/fuel_gauge.h>
+ #include <odroidgoa_status.h>
++#include <gizlet_diag.h>
+ 
+ #define MIN_VOL_LEVEL	3530	/* 3.53V */
+ 
+@@ -81,6 +82,9 @@ int board_check_power(void)
+ 		return 0;
+ 
+ 	debug("low battery (%d) without dc jack connected\n", battery);
++#ifdef CONFIG_CMD_ODROID_HWREV
++	gizlet_flush_log("low-battery");
++#endif
+ 	sprintf(str, "voltage level : %d.%dV", (battery / 1000), (battery % 1000));
+ 	odroid_display_status(LOGO_MODE_LOW_BATT, LOGO_STORAGE_ANYWHERE, str);
+ 	odroid_wait_pwrkey();
+diff --git a/cmd/Makefile b/cmd/Makefile
+index 103fe29..8774ce8 100644
+--- a/cmd/Makefile
++++ b/cmd/Makefile
+@@ -173,7 +173,7 @@ obj-$(CONFIG_CMD_ODROID_CFGLOAD) += cfgload.o
+ obj-$(CONFIG_CMD_ODROID_ADC) += adc.o
+ obj-$(CONFIG_CMD_ODROID_BATTERY) += battery.o
+ obj-$(CONFIG_CMD_ODROID_TEST) += odroidtest.o
+-obj-$(CONFIG_CMD_ODROID_HWREV) += hwrev.o
++obj-$(CONFIG_CMD_ODROID_HWREV) += hwrev.o gizlet_diag.o
+ 
+ endif # !CONFIG_SPL_BUILD
+ 
+diff --git a/cmd/gizlet_diag.c b/cmd/gizlet_diag.c
+new file mode 100644
+index 0000000..1b1a138
+--- /dev/null
++++ b/cmd/gizlet_diag.c
+@@ -0,0 +1,1476 @@
++/*
++ * Gizlet OS single-boot hardware diagnostic collector and uboot.log v2 writer.
++ *
++ * SPDX-License-Identifier: GPL-2.0+
++ */
++
++#include <common.h>
++#include <command.h>
++#include <adc.h>
++#include <dm.h>
++#include <errno.h>
++#include <ext4fs.h>
++#include <fat.h>
++#include <fs.h>
++#include <gizlet_diag.h>
++#include <i2c.h>
++#include <linux/ctype.h>
++#include <linux/libfdt.h>
++#include <malloc.h>
++#include <memalign.h>
++#include <mmc.h>
++#include <part.h>
++#include <power/fuel_gauge.h>
++#include <power/pmic.h>
++#include <power/rk8xx_pmic.h>
++#include <u-boot/crc.h>
++#include <asm/arch/gpio.h>
++#include <asm/arch/grf_px30.h>
++#include <asm/arch/hardware.h>
++#include <asm/io.h>
++#include <asm/unaligned.h>
++#include <stdarg.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++#define PX30_PMUGRF_BASE		0xff010000UL
++#define PX30_GPIO0_BASE			0xff040000UL
++#define PX30_GRF_BASE			0xff140000UL
++#define PX30_UART2_LSR			0xff160014UL
++#define PX30_GPIO1_BASE			0xff250000UL
++#define PX30_GPIO2_BASE			0xff260000UL
++#define PX30_GPIO3_BASE			0xff270000UL
++#define PX30_DDR_GRF_CON1		0xff630004UL
++
++/*
++ * Verified PX30 PMUGRF layout (note: Hardkernel's grf_px30.h swapped
++ * gpio0a_e and gpio0al_iomux in struct px30_pmugrf; use raw offsets here,
++ * matching drivers/pinctrl/pinctrl-rockchip.c and mainline U-Boot).
++ */
++#define PMUGRF_GPIO0_IOMUX(grp)		((void *)(PX30_PMUGRF_BASE + 0x00UL + (grp) * 4UL))
++#define PMUGRF_GPIO0_P(grp)		((void *)(PX30_PMUGRF_BASE + 0x10UL + (grp) * 4UL))
++#define PMUGRF_OS_REG(n)		((void *)(PX30_PMUGRF_BASE + 0x200UL + (n) * 4UL))
++
++/*
++ * Fixed DRAM staging region for factory DTBs and boot configs extracted from
++ * internal eMMC before mmc0 is unbound. Sits at 64 MiB..65.008 MiB, well above
++ * FDT (0x01f00000) and below uboot.log (0x08000000), kernel (0x09000000), and
++ * relocated U-Boot / malloc pool (even on 512 MiB boards).
++ */
++#define GIZLET_EMMC_STAGE_BASE		0x04000000UL
++#define GIZLET_EMMC_DTB_MAX_COUNT	4
++#define GIZLET_EMMC_DTB_MAX_SIZE	(256UL * 1024UL)
++#define GIZLET_EMMC_CFG_ADDR		(GIZLET_EMMC_STAGE_BASE + \
++					 GIZLET_EMMC_DTB_MAX_COUNT * \
++					 GIZLET_EMMC_DTB_MAX_SIZE)
++#define GIZLET_EMMC_CFG_MAX_SIZE	(8UL * 1024UL)
++#define GIZLET_EMMC_STAGE_MIN_RAM	(128UL << 20)
++
++#define GIZLET_LOG_DEFAULT_ADDR		0x08000000UL
++#define GIZLET_LOG_BUF_SIZE		8192U
++
++#define GIZLET_RSCE_MAGIC		"RSCE"
++#define GIZLET_RSCE_ENTRY_TAG		"ENTR"
++#define GIZLET_RSCE_NAME_LEN		256
++
++struct gizlet_rsce_hdr {
++	char magic[4];
++	u16 version;
++	u16 c_version;
++	u8 blks;
++	u8 c_offset;
++	u8 e_blks;
++	u32 e_nums;
++};
++
++struct gizlet_rsce_entry {
++	char tag[4];
++	char name[GIZLET_RSCE_NAME_LEN];
++	u32 f_offset;
++	u32 f_size;
++};
++
++struct gizlet_dtb_slot {
++	ulong addr;
++	u32 size;
++	u32 crc;
++	char src[80];
++	char model[96];
++	char panel_rst[16];
++	char panel_pwr[24];
++	char panel_seq[32];
++	char amux[16];
++	char ext_amp[20];
++};
++
++struct gizlet_hw_report {
++	int early_done;
++	int pmic_done;
++
++	/* [soc] */
++	u32 ddr_grf_con1;
++	int is_px30s;
++	ulong ram_mb;
++	u32 ddr_os2;
++	u32 ddr_os3;
++
++	/* [pmic] */
++	int pmic_found;
++	u16 pmic_id;
++	int on_src;
++	int off_src;
++	int vbat_mv;
++	int dc_det;
++	char i2c0_addrs[96];
++
++	/* [adc] */
++	unsigned int adc0;
++	int adc1;
++	unsigned int adc2;
++
++	/* [emmc] */
++	char emmc_present[16];
++	char emmc_rc[24];
++	ulong emmc_mb;
++	char emmc_cid[32];
++	char emmc_parts[192];
++	int emmc_dtb_count;
++	struct gizlet_dtb_slot dtbs[GIZLET_EMMC_DTB_MAX_COUNT];
++	u32 emmc_cfg_len;
++	char emmc_cfg_src[64];
++	char emmc_saved[80];
++
++	/* [gpio] */
++	char gpio0_a2;
++	char gpio0_b5;
++	char gpio0_b7;
++	char gpio0_c1;
++	char gpio1_c2;
++	char gpio2[24];
++	char gpio3[32];
++};
++
++static struct gizlet_hw_report g_report;
++
++struct gizlet_buf {
++	char *data;
++	size_t cap;
++	size_t len;
++};
++
++static void gbuf_printf(struct gizlet_buf *b, const char *fmt, ...)
++{
++	va_list ap;
++	int n;
++
++	if (!b || !b->data || b->len + 1 >= b->cap)
++		return;
++
++	va_start(ap, fmt);
++	n = vsnprintf(b->data + b->len, b->cap - b->len, fmt, ap);
++	va_end(ap);
++
++	if (n <= 0)
++		return;
++	if ((size_t)n >= b->cap - b->len)
++		b->len = b->cap - 1;
++	else
++		b->len += (size_t)n;
++	b->data[b->len] = '\0';
++}
++
++const char *gizlet_emmc_size_bucket(ulong mb)
++{
++	if (!mb)
++		return "none";
++	if (mb < 2048UL)
++		return "lt2g";
++	if (mb <= 5120UL)
++		return "4g";
++	if (mb <= 10240UL)
++		return "8g";
++	if (mb <= 20480UL)
++		return "16g";
++	return "gt16g";
++}
++
++static void gizlet_sanitize_str(char *dst, size_t dst_cap,
++				const char *src, int src_len)
++{
++	size_t out = 0;
++	int i;
++
++	if (!dst || !dst_cap)
++		return;
++	if (!src || src_len <= 0) {
++		dst[0] = '\0';
++		return;
++	}
++
++	for (i = 0; i < src_len && out + 1 < dst_cap; i++) {
++		unsigned char c = (unsigned char)src[i];
++
++		if (c == '\0')
++			break;
++		if (c < 0x20 || c >= 0x7f)
++			c = ' ';
++		dst[out++] = (char)c;
++	}
++	while (out > 0 && dst[out - 1] == ' ')
++		out--;
++	dst[out] = '\0';
++}
++
++static int gizlet_has_suffix_ci(const char *name, const char *suffix)
++{
++	size_t nlen = strlen(name);
++	size_t slen = strlen(suffix);
++	size_t i;
++
++	if (nlen < slen)
++		return 0;
++	name += nlen - slen;
++	for (i = 0; i < slen; i++) {
++		if (tolower((unsigned char)name[i]) !=
++		    tolower((unsigned char)suffix[i]))
++			return 0;
++	}
++	return 1;
++}
++
++static int gizlet_streq_ci(const char *a, const char *b)
++{
++	while (*a && *b) {
++		if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
++			return 0;
++		a++;
++		b++;
++	}
++	return *a == '\0' && *b == '\0';
++}
++
++/* ---------- FDT summary helpers ---------- */
++
++static int gizlet_fdt_node_enabled(const void *fdt, int off)
++{
++	int len = 0;
++	const char *st = fdt_getprop(fdt, off, "status", &len);
++
++	if (!st || len <= 0)
++		return 1;
++	if (len >= 8 && !strncmp(st, "disabled", 8))
++		return 0;
++	return 1;
++}
++
++static int gizlet_fdt_gpio_bank(const void *fdt, int gpio_off)
++{
++	const char *name;
++	const fdt32_t *reg;
++	int len = 0;
++	u64 addr = 0;
++
++	if (gpio_off < 0)
++		return -1;
++
++	name = fdt_get_name(fdt, gpio_off, NULL);
++	if (name) {
++		if (!strncmp(name, "gpio0", 5))
++			return 0;
++		if (!strncmp(name, "gpio1", 5))
++			return 1;
++		if (!strncmp(name, "gpio2", 5))
++			return 2;
++		if (!strncmp(name, "gpio3", 5))
++			return 3;
++	}
++
++	reg = fdt_getprop(fdt, gpio_off, "reg", &len);
++	if (reg && len >= 4) {
++		if (len >= 8 && fdt32_to_cpu(reg[0]) == 0)
++			addr = fdt32_to_cpu(reg[1]);
++		else
++			addr = fdt32_to_cpu(reg[0]);
++
++		if (addr == PX30_GPIO0_BASE)
++			return 0;
++		if (addr == PX30_GPIO1_BASE)
++			return 1;
++		if (addr == PX30_GPIO2_BASE)
++			return 2;
++		if (addr == PX30_GPIO3_BASE)
++			return 3;
++	}
++
++	return -1;
++}
++
++static int gizlet_fdt_format_gpio(const void *fdt, int node_off,
++				  const char *prop, int with_pol,
++				  char *out, size_t out_len)
++{
++	const fdt32_t *cells;
++	int len = 0;
++	int gpio_off, bank;
++	u32 phandle, pin, flags;
++
++	cells = fdt_getprop(fdt, node_off, prop, &len);
++	if (!cells || len < 12)
++		return -1;
++
++	phandle = fdt32_to_cpu(cells[0]);
++	pin = fdt32_to_cpu(cells[1]);
++	flags = fdt32_to_cpu(cells[2]);
++
++	if (pin >= 32)
++		return -1;
++
++	gpio_off = fdt_node_offset_by_phandle(fdt, phandle);
++	bank = gizlet_fdt_gpio_bank(fdt, gpio_off);
++	if (bank < 0)
++		return -1;
++
++	if (with_pol)
++		snprintf(out, out_len, "%d%c%u(%c)",
++			 bank, (char)('A' + (pin / 8)), pin % 8,
++			 (flags & 1U) ? 'L' : 'H');
++	else
++		snprintf(out, out_len, "%d%c%u",
++			 bank, (char)('A' + (pin / 8)), pin % 8);
++	return 0;
++}
++
++static void gizlet_summarize_fdt(struct gizlet_dtb_slot *slot)
++{
++	const void *fdt = (const void *)slot->addr;
++	const char *model;
++	int model_len = 0;
++	int off;
++	int panel_off = -1;
++	int amux_found = 0;
++	int amp_found = 0;
++
++	strlcpy(slot->model, "unknown", sizeof(slot->model));
++	strlcpy(slot->panel_rst, "none", sizeof(slot->panel_rst));
++	strlcpy(slot->panel_pwr, "none", sizeof(slot->panel_pwr));
++	strlcpy(slot->panel_seq, "none", sizeof(slot->panel_seq));
++	strlcpy(slot->amux, "none", sizeof(slot->amux));
++	strlcpy(slot->ext_amp, "no", sizeof(slot->ext_amp));
++
++	model = fdt_getprop(fdt, 0, "model", &model_len);
++	if (model && model_len > 0)
++		gizlet_sanitize_str(slot->model, sizeof(slot->model),
++				    model, model_len);
++
++	for (off = fdt_next_node(fdt, 0, NULL);
++	     off >= 0;
++	     off = fdt_next_node(fdt, off, NULL)) {
++		const char *name = fdt_get_name(fdt, off, NULL);
++		const char *compat;
++		int len = 0;
++
++		if (!gizlet_fdt_node_enabled(fdt, off))
++			continue;
++
++		if (panel_off < 0) {
++			if (fdt_getprop(fdt, off, "panel-init-sequence", NULL) ||
++			    fdt_getprop(fdt, off, "panel_description", NULL) ||
++			    (name && !strncmp(name, "panel", 5) &&
++			     fdt_getprop(fdt, off, "reset-gpios", NULL))) {
++				panel_off = off;
++			}
++		}
++
++		if (!amux_found &&
++		    fdt_getprop(fdt, off, "amux-en-gpios", NULL)) {
++			if (!gizlet_fdt_format_gpio(fdt, off, "amux-en-gpios",
++						    0, slot->amux,
++						    sizeof(slot->amux)))
++				amux_found = 1;
++		}
++
++		if (!amp_found) {
++			if (!gizlet_fdt_format_gpio(fdt, off, "spk-ctl-gpios",
++						    1, slot->ext_amp,
++						    sizeof(slot->ext_amp)) ||
++			    !gizlet_fdt_format_gpio(fdt, off, "amp-en-gpios",
++						    1, slot->ext_amp,
++						    sizeof(slot->ext_amp)) ||
++			    !gizlet_fdt_format_gpio(fdt, off, "ext-amp-gpios",
++						    1, slot->ext_amp,
++						    sizeof(slot->ext_amp))) {
++				amp_found = 1;
++			} else if (fdt_getprop(fdt, off, "use-ext-amplifier",
++					       NULL)) {
++				strlcpy(slot->ext_amp, "yes",
++					sizeof(slot->ext_amp));
++				amp_found = 1;
++			} else {
++				compat = fdt_getprop(fdt, off, "compatible",
++						     &len);
++				if (compat && len > 0) {
++					char cbuf[64];
++
++					gizlet_sanitize_str(cbuf, sizeof(cbuf),
++							    compat, len);
++					if (strstr(cbuf,
++						   "simple-audio-amplifier")) {
++						if (gizlet_fdt_format_gpio(
++							    fdt, off,
++							    "enable-gpios",
++							    1, slot->ext_amp,
++							    sizeof(slot->ext_amp)))
++							strlcpy(slot->ext_amp,
++								"yes",
++								sizeof(slot->ext_amp));
++						amp_found = 1;
++					}
++				}
++			}
++		}
++	}
++
++	if (panel_off >= 0) {
++		const void *seq;
++		int seq_len = 0;
++
++		gizlet_fdt_format_gpio(fdt, panel_off, "reset-gpios", 1,
++				       slot->panel_rst,
++				       sizeof(slot->panel_rst));
++
++		if (gizlet_fdt_format_gpio(fdt, panel_off, "enable-gpios", 1,
++					   slot->panel_pwr,
++					   sizeof(slot->panel_pwr))) {
++			const fdt32_t *sup;
++			int sup_len = 0;
++
++			sup = fdt_getprop(fdt, panel_off, "power-supply",
++					  &sup_len);
++			if (!sup || sup_len < 4)
++				sup = fdt_getprop(fdt, panel_off, "vdd-supply",
++						  &sup_len);
++			if (sup && sup_len >= 4) {
++				int reg_off = fdt_node_offset_by_phandle(
++					fdt, fdt32_to_cpu(sup[0]));
++
++				if (reg_off >= 0) {
++					if (gizlet_fdt_format_gpio(
++						    fdt, reg_off, "gpio", 1,
++						    slot->panel_pwr,
++						    sizeof(slot->panel_pwr)) &&
++					    gizlet_fdt_format_gpio(
++						    fdt, reg_off, "gpios", 1,
++						    slot->panel_pwr,
++						    sizeof(slot->panel_pwr))) {
++						const char *rn = fdt_get_name(
++							fdt, reg_off, NULL);
++						if (rn)
++							gizlet_sanitize_str(
++								slot->panel_pwr,
++								sizeof(slot->panel_pwr),
++								rn, strlen(rn));
++					}
++				}
++			}
++		}
++
++		seq = fdt_getprop(fdt, panel_off, "panel-init-sequence",
++				  &seq_len);
++		if (!seq || seq_len <= 0)
++			seq = fdt_getprop(fdt, panel_off, "panel_description",
++					  &seq_len);
++		if (seq && seq_len > 0) {
++			u32 scrc = crc32(0, seq, (uint)seq_len);
++
++			snprintf(slot->panel_seq, sizeof(slot->panel_seq),
++				 "%dB/crc=%08x", seq_len, scrc);
++		}
++	}
++}
++
++/* ---------- eMMC DTB and boot config staging ---------- */
++
++static int gizlet_stage_can_add_dtb(void)
++{
++	if (gd->ram_size < GIZLET_EMMC_STAGE_MIN_RAM)
++		return 0;
++	return g_report.emmc_dtb_count < GIZLET_EMMC_DTB_MAX_COUNT;
++}
++
++static ulong gizlet_stage_next_dtb_addr(void)
++{
++	return GIZLET_EMMC_STAGE_BASE +
++	       (ulong)g_report.emmc_dtb_count * GIZLET_EMMC_DTB_MAX_SIZE;
++}
++
++static void gizlet_commit_staged_dtb(const char *src, ulong addr, u32 read_len)
++{
++	const void *fdt = (const void *)addr;
++	u32 totalsize, crc;
++	int i;
++	struct gizlet_dtb_slot *slot;
++
++	if (!gizlet_stage_can_add_dtb())
++		return;
++	if (read_len < 40)
++		return;
++	if (fdt_check_header(fdt) != 0)
++		return;
++
++	totalsize = fdt_totalsize(fdt);
++	if (totalsize < 40 || totalsize > read_len ||
++	    totalsize > GIZLET_EMMC_DTB_MAX_SIZE)
++		return;
++
++	crc = crc32(0, (const unsigned char *)fdt, totalsize);
++	for (i = 0; i < g_report.emmc_dtb_count; i++) {
++		if (g_report.dtbs[i].size == totalsize &&
++		    g_report.dtbs[i].crc == crc)
++			return;
++	}
++
++	slot = &g_report.dtbs[g_report.emmc_dtb_count++];
++	slot->addr = addr;
++	slot->size = totalsize;
++	slot->crc = crc;
++	strlcpy(slot->src, src, sizeof(slot->src));
++	gizlet_summarize_fdt(slot);
++}
++
++/*
++ * Scan a FAT partition (already active via fat_set_blk_dev) across root and
++ * standard boot directories for *.dtb, boot.ini, and extlinux.conf.
++ */
++static void gizlet_scan_emmc_fat(int part_num)
++{
++	static const char * const dirs[] = {
++		"/", "/extlinux", "/dtb", "/boot"
++	};
++	int d;
++
++	for (d = 0; d < ARRAY_SIZE(dirs); d++) {
++		struct fs_dir_stream *ds = NULL;
++		struct fs_dirent *dent = NULL;
++		char dtb_names[8][64];
++		int n_dtb = 0;
++		char cfg_name[64];
++		int has_cfg = 0;
++		int entries = 0;
++		int i;
++
++		if (fat_opendir(dirs[d], &ds) != 0 || !ds)
++			continue;
++
++		while (entries < 256 && fat_readdir(ds, &dent) == 0 && dent) {
++			entries++;
++			if (dent->type != FS_DT_REG)
++				continue;
++
++			if (gizlet_has_suffix_ci(dent->name, ".dtb")) {
++				if (n_dtb < ARRAY_SIZE(dtb_names) &&
++				    dent->size >= 64 &&
++				    dent->size <= GIZLET_EMMC_DTB_MAX_SIZE) {
++					strlcpy(dtb_names[n_dtb], dent->name,
++						sizeof(dtb_names[n_dtb]));
++					n_dtb++;
++				}
++			} else if (!has_cfg && g_report.emmc_cfg_len == 0 &&
++				   (gizlet_streq_ci(dent->name, "boot.ini") ||
++				    gizlet_streq_ci(dent->name,
++						    "extlinux.conf"))) {
++				if (dent->size > 0) {
++					strlcpy(cfg_name, dent->name,
++						sizeof(cfg_name));
++					has_cfg = 1;
++				}
++			}
++		}
++		fat_closedir(ds);
++
++		if (has_cfg && g_report.emmc_cfg_len == 0 &&
++		    gd->ram_size >= GIZLET_EMMC_STAGE_MIN_RAM) {
++			char path[128], src[80];
++			loff_t actread = 0;
++
++			if (!strcmp(dirs[d], "/"))
++				snprintf(path, sizeof(path), "/%s", cfg_name);
++			else
++				snprintf(path, sizeof(path), "%s/%s",
++					 dirs[d], cfg_name);
++
++			if (file_fat_read_at(path, 0,
++					     (void *)GIZLET_EMMC_CFG_ADDR,
++					     GIZLET_EMMC_CFG_MAX_SIZE,
++					     &actread) == 0 &&
++			    actread > 0) {
++				snprintf(src, sizeof(src), "p%d:%s",
++					 part_num, path);
++				g_report.emmc_cfg_len = (u32)actread;
++				strlcpy(g_report.emmc_cfg_src, src,
++					sizeof(g_report.emmc_cfg_src));
++			}
++		}
++
++		for (i = 0; i < n_dtb && gizlet_stage_can_add_dtb(); i++) {
++			char path[128], src[80];
++			ulong dst = gizlet_stage_next_dtb_addr();
++			loff_t actread = 0;
++
++			if (!strcmp(dirs[d], "/"))
++				snprintf(path, sizeof(path), "/%s",
++					 dtb_names[i]);
++			else
++				snprintf(path, sizeof(path), "%s/%s",
++					 dirs[d], dtb_names[i]);
++
++			if (file_fat_read_at(path, 0, (void *)dst,
++					     GIZLET_EMMC_DTB_MAX_SIZE,
++					     &actread) == 0 &&
++			    actread >= 40) {
++				snprintf(src, sizeof(src), "p%d:%s",
++					 part_num, path);
++				gizlet_commit_staged_dtb(src, dst,
++							 (u32)actread);
++			}
++		}
++	}
++}
++
++static void gizlet_try_ext4_dtb(int part_num, const char *path)
++{
++	loff_t file_len = 0, actread = 0;
++	ulong dst;
++	char src[80];
++
++	if (!gizlet_stage_can_add_dtb())
++		return;
++	if (ext4fs_open(path, &file_len) < 0)
++		return;
++
++	if (file_len >= 40 && file_len <= GIZLET_EMMC_DTB_MAX_SIZE) {
++		dst = gizlet_stage_next_dtb_addr();
++		if (ext4fs_read((char *)dst, 0, file_len, &actread) == 0 &&
++		    actread >= 40) {
++			snprintf(src, sizeof(src), "p%d:%s", part_num, path);
++			gizlet_commit_staged_dtb(src, dst, (u32)actread);
++		}
++	}
++
++	if (ext4fs_file && ext4fs_root) {
++		ext4fs_free_node(ext4fs_file, &ext4fs_root->diropen);
++		ext4fs_file = NULL;
++	}
++}
++
++/*
++ * Parse any *.dtb path token referenced in an extlinux.conf / boot.ini buffer
++ * so EXT4 boot partitions with non-standard DTB filenames are also caught.
++ */
++static void gizlet_extract_ext4_dtbs_from_cfg(int part_num, const char *cfg,
++					      u32 len)
++{
++	u32 i = 0;
++
++	while (i < len && gizlet_stage_can_add_dtb()) {
++		char tok[96];
++		char path[112];
++		size_t t = 0;
++
++		while (i < len &&
++		       (cfg[i] <= ' ' || cfg[i] == '"' || cfg[i] == '\'' ||
++			cfg[i] == '='))
++			i++;
++		while (i < len && cfg[i] > ' ' &&
++		       cfg[i] != '"' && cfg[i] != '\'' && cfg[i] != ';') {
++			if (t + 1 < sizeof(tok))
++				tok[t++] = cfg[i];
++			i++;
++		}
++		tok[t] = '\0';
++
++		if (t >= 5 && gizlet_has_suffix_ci(tok, ".dtb") &&
++		    !strchr(tok, '$')) {
++			if (tok[0] == '/') {
++				gizlet_try_ext4_dtb(part_num, tok);
++			} else {
++				snprintf(path, sizeof(path), "/%s", tok);
++				gizlet_try_ext4_dtb(part_num, path);
++				snprintf(path, sizeof(path), "/boot/%s", tok);
++				gizlet_try_ext4_dtb(part_num, path);
++				snprintf(path, sizeof(path), "/dtb/%s", tok);
++				gizlet_try_ext4_dtb(part_num, path);
++			}
++		}
++	}
++}
++
++static void gizlet_scan_emmc_ext4(int part_num)
++{
++	static const char * const cfg_paths[] = {
++		"/extlinux/extlinux.conf",
++		"/boot/extlinux/extlinux.conf",
++		"/boot.ini",
++		"/boot/boot.ini",
++	};
++	static const char * const dtb_dirs[] = { "/", "/boot/", "/dtb/" };
++	static const char * const dtb_names[] = {
++		"rk3326-r36s-linux.dtb",
++		"rk3326-r36max-linux.dtb",
++		"rk3326-evb-lp3-v12-linux.dtb",
++		"rk3326-evb-lp3-v10-linux.dtb",
++		"rk3326-k36-linux.dtb",
++		"rk3326-gameconsole-r36s.dtb",
++		"rk3326-anbernic-rg351v.dtb",
++		"rk3326-odroidgo2-linux.dtb",
++		"rk-kernel.dtb",
++		"rf3536k3ka.dtb",
++		"rf3536k4ka.dtb",
++	};
++	int i, d;
++
++	for (i = 0; i < ARRAY_SIZE(cfg_paths); i++) {
++		loff_t file_len = 0, actread = 0;
++
++		if (ext4fs_open(cfg_paths[i], &file_len) < 0)
++			continue;
++		if (file_len > 0 && gd->ram_size >= GIZLET_EMMC_STAGE_MIN_RAM) {
++			loff_t to_read = file_len;
++
++			if (to_read > GIZLET_EMMC_CFG_MAX_SIZE)
++				to_read = GIZLET_EMMC_CFG_MAX_SIZE;
++			if (g_report.emmc_cfg_len == 0 &&
++			    ext4fs_read((char *)GIZLET_EMMC_CFG_ADDR, 0,
++					to_read, &actread) == 0 &&
++			    actread > 0) {
++				char src[64];
++
++				snprintf(src, sizeof(src), "p%d:%s",
++					 part_num, cfg_paths[i]);
++				g_report.emmc_cfg_len = (u32)actread;
++				strlcpy(g_report.emmc_cfg_src, src,
++					sizeof(g_report.emmc_cfg_src));
++				gizlet_extract_ext4_dtbs_from_cfg(
++					part_num,
++					(const char *)GIZLET_EMMC_CFG_ADDR,
++					(u32)actread);
++			}
++		}
++		if (ext4fs_file && ext4fs_root) {
++			ext4fs_free_node(ext4fs_file, &ext4fs_root->diropen);
++			ext4fs_file = NULL;
++		}
++	}
++
++	for (d = 0; d < ARRAY_SIZE(dtb_dirs) && gizlet_stage_can_add_dtb();
++	     d++) {
++		for (i = 0;
++		     i < ARRAY_SIZE(dtb_names) && gizlet_stage_can_add_dtb();
++		     i++) {
++			char path[80];
++
++			snprintf(path, sizeof(path), "%s%s",
++				 dtb_dirs[d], dtb_names[i]);
++			gizlet_try_ext4_dtb(part_num, path);
++		}
++	}
++}
++
++static void gizlet_scan_rsce_at(struct blk_desc *bdesc,
++				const disk_partition_t *info,
++				int part_num, lbaint_t rsce_lba,
++				const u8 *hdr_sec)
++{
++	struct gizlet_rsce_hdr hdr;
++	u32 e_nums, e_blks, c_off, i;
++	ALLOC_CACHE_ALIGN_BUFFER(u8, ent_buf, 512);
++
++	memcpy(&hdr, hdr_sec, sizeof(hdr));
++	if (memcmp(hdr.magic, GIZLET_RSCE_MAGIC, 4))
++		return;
++
++	e_nums = hdr.e_nums;
++	e_blks = hdr.e_blks;
++	c_off = hdr.c_offset;
++	if (!e_nums || !e_blks || e_blks > 4 || !c_off)
++		return;
++	if (e_nums > 64)
++		e_nums = 64;
++
++	for (i = 0; i < e_nums && gizlet_stage_can_add_dtb(); i++) {
++		struct gizlet_rsce_entry *ent;
++		char ename[GIZLET_RSCE_NAME_LEN];
++		lbaint_t ent_lba = rsce_lba + c_off + i * e_blks;
++		u32 blks;
++		ulong dst;
++		char src[80];
++
++		if (ent_lba >= info->start + info->size)
++			break;
++		if (blk_dread(bdesc, ent_lba, 1, ent_buf) != 1)
++			break;
++
++		ent = (struct gizlet_rsce_entry *)ent_buf;
++		if (memcmp(ent->tag, GIZLET_RSCE_ENTRY_TAG, 4))
++			continue;
++
++		memcpy(ename, ent->name, sizeof(ename) - 1);
++		ename[sizeof(ename) - 1] = '\0';
++
++		if (!gizlet_has_suffix_ci(ename, ".dtb"))
++			continue;
++		if (ent->f_size < 40 || ent->f_size > GIZLET_EMMC_DTB_MAX_SIZE)
++			continue;
++
++		blks = DIV_ROUND_UP(ent->f_size, 512);
++		if ((u64)rsce_lba + ent->f_offset + blks >
++		    (u64)info->start + info->size)
++			continue;
++
++		dst = gizlet_stage_next_dtb_addr();
++		if (blk_dread(bdesc, rsce_lba + ent->f_offset, blks,
++			      (void *)dst) == blks) {
++			snprintf(src, sizeof(src), "p%d:rsce/%s",
++				 part_num, ename);
++			gizlet_commit_staged_dtb(src, dst, ent->f_size);
++		}
++	}
++}
++
++static void gizlet_scan_raw_fdt_at(struct blk_desc *bdesc,
++				   const disk_partition_t *info,
++				   int part_num, lbaint_t lba,
++				   const u8 *hdr_sec, const char *tag)
++{
++	u32 fdt_sz, blks;
++	ulong dst;
++	char src[80];
++
++	if (!gizlet_stage_can_add_dtb())
++		return;
++	if (fdt_check_header(hdr_sec) != 0)
++		return;
++
++	fdt_sz = fdt_totalsize(hdr_sec);
++	if (fdt_sz < 40 || fdt_sz > GIZLET_EMMC_DTB_MAX_SIZE)
++		return;
++
++	blks = DIV_ROUND_UP(fdt_sz, 512);
++	if (lba + blks > info->start + info->size)
++		return;
++
++	dst = gizlet_stage_next_dtb_addr();
++	if (blk_dread(bdesc, lba, blks, (void *)dst) == blks) {
++		snprintf(src, sizeof(src), "p%d:%s", part_num, tag);
++		gizlet_commit_staged_dtb(src, dst, fdt_sz);
++	}
++}
++
++static void gizlet_scan_emmc_raw(struct blk_desc *bdesc,
++				 const disk_partition_t *info, int part_num)
++{
++	ALLOC_CACHE_ALIGN_BUFFER(u8, sec, 512);
++
++	if (info->size == 0 || info->blksz != 512)
++		return;
++	if (blk_dread(bdesc, info->start, 1, sec) != 1)
++		return;
++
++	if (!memcmp(sec, GIZLET_RSCE_MAGIC, 4)) {
++		gizlet_scan_rsce_at(bdesc, info, part_num, info->start, sec);
++		return;
++	}
++
++	if (fdt_check_header(sec) == 0) {
++		gizlet_scan_raw_fdt_at(bdesc, info, part_num, info->start,
++				       sec, "raw");
++		return;
++	}
++
++	/* Android boot image may carry Rockchip RSCE or DTB at second pos */
++	if (!memcmp(sec, "ANDROID!", 8)) {
++		u32 ksz = get_unaligned_le32(sec + 8);
++		u32 rsz = get_unaligned_le32(sec + 16);
++		u32 ssz = get_unaligned_le32(sec + 24);
++		u32 pgsz = get_unaligned_le32(sec + 36);
++
++		if (pgsz >= 512 && pgsz <= 16384 && !(pgsz & (pgsz - 1)) &&
++		    ssz >= 64) {
++			u64 off = (u64)pgsz + ALIGN((u64)ksz, (u64)pgsz) +
++				  ALIGN((u64)rsz, (u64)pgsz);
++
++			if (off / 512ULL < (u64)info->size) {
++				lbaint_t sec_lba = info->start +
++						   (lbaint_t)(off / 512ULL);
++
++				if (blk_dread(bdesc, sec_lba, 1, sec) == 1) {
++					if (!memcmp(sec, GIZLET_RSCE_MAGIC, 4))
++						gizlet_scan_rsce_at(bdesc, info,
++								    part_num,
++								    sec_lba,
++								    sec);
++					else if (fdt_check_header(sec) == 0)
++						gizlet_scan_raw_fdt_at(bdesc,
++								       info,
++								       part_num,
++								       sec_lba,
++								       sec,
++								       "boot2");
++				}
++			}
++		}
++	}
++}
++
++void gizlet_diag_record_emmc_status(const char *present, const char *rc,
++				    ulong mb)
++{
++	strlcpy(g_report.emmc_present, present ? present : "no",
++		sizeof(g_report.emmc_present));
++	strlcpy(g_report.emmc_rc, rc ? rc : "unknown",
++		sizeof(g_report.emmc_rc));
++	g_report.emmc_mb = mb;
++	if (!g_report.emmc_saved[0])
++		strlcpy(g_report.emmc_saved, "none",
++			sizeof(g_report.emmc_saved));
++}
++
++void gizlet_diag_capture_emmc(struct mmc *mmc, ulong mb)
++{
++	struct blk_desc *bdesc;
++	struct gizlet_buf pbuf;
++	char pnm[7];
++	u8 mid, prv;
++	int i, p, max_parts = 16;
++
++	gizlet_diag_record_emmc_status("yes", "0", mb);
++	if (!mmc)
++		return;
++
++	mid = (u8)(mmc->cid[0] >> 24);
++	pnm[0] = (char)(mmc->cid[0] & 0xff);
++	pnm[1] = (char)((mmc->cid[1] >> 24) & 0xff);
++	pnm[2] = (char)((mmc->cid[1] >> 16) & 0xff);
++	pnm[3] = (char)((mmc->cid[1] >> 8) & 0xff);
++	pnm[4] = (char)(mmc->cid[1] & 0xff);
++	pnm[5] = IS_SD(mmc) ? '\0' : (char)((mmc->cid[2] >> 24) & 0xff);
++	pnm[6] = '\0';
++	for (i = 0; i < 6 && pnm[i]; i++) {
++		unsigned char c = (unsigned char)pnm[i];
++
++		if (c < 0x21 || c >= 0x7f)
++			pnm[i] = '_';
++	}
++	prv = (u8)((mmc->cid[2] >> 16) & 0xff);
++	snprintf(g_report.emmc_cid, sizeof(g_report.emmc_cid),
++		 "%02x:%s:%02x", mid, pnm, prv);
++
++	bdesc = mmc_get_blk_desc(mmc);
++	if (!bdesc)
++		return;
++
++	if (bdesc->part_type == PART_TYPE_DOS)
++		max_parts = DOS_ENTRY_NUMBERS;
++
++	pbuf.data = g_report.emmc_parts;
++	pbuf.cap = sizeof(g_report.emmc_parts);
++	pbuf.len = 0;
++	pbuf.data[0] = '\0';
++
++	for (p = 1; p <= max_parts; p++) {
++		disk_partition_t info;
++		ulong pmib;
++		const char *ptype = "raw";
++		char pname[20];
++
++		memset(&info, 0, sizeof(info));
++		if (part_get_info(bdesc, p, &info) != 0 || info.size == 0)
++			continue;
++
++		pmib = (ulong)(((u64)info.size * (u64)info.blksz) >> 20);
++
++		if (fat_set_blk_dev(bdesc, &info) == 0) {
++			ptype = "fat";
++			gizlet_scan_emmc_fat(p);
++			fat_close();
++		} else if (ext4fs_probe(bdesc, &info) == 0) {
++			ptype = "ext4";
++			gizlet_scan_emmc_ext4(p);
++			ext4fs_close();
++		} else {
++			if (info.name[0]) {
++				gizlet_sanitize_str(pname, sizeof(pname),
++						    (const char *)info.name,
++						    PART_NAME_LEN);
++				if (pname[0])
++					ptype = pname;
++			}
++			gizlet_scan_emmc_raw(bdesc, &info, p);
++		}
++
++		gbuf_printf(&pbuf, "%sp%d:%s:%luM",
++			    pbuf.len ? "," : "", p, ptype, pmib);
++	}
++}
++
++/* ---------- Cold-state GPIO pull-load matrix ---------- */
++
++static char gizlet_probe_pin(struct rockchip_gpio_regs *gpio, u32 bit,
++			     void *iomux_reg, u32 iomux_mask,
++			     void *pull_reg, u32 pull_shift)
++{
++	u32 pull_mask = 0x3U << pull_shift;
++	u32 saved_iomux = readl(iomux_reg);
++	u32 saved_pull = readl(pull_reg);
++	u32 saved_ddr = readl(&gpio->swport_ddr);
++	int hi, lo;
++
++	rk_clrsetreg(iomux_reg, iomux_mask, 0);
++	writel(saved_ddr & ~BIT(bit), &gpio->swport_ddr);
++
++	/* PX30 default 3.0 V IO pull encoding: 1 = pull-up, 2 = pull-down */
++	rk_clrsetreg(pull_reg, pull_mask, 1U << pull_shift);
++	udelay(200);
++	hi = (readl(&gpio->ext_port) >> bit) & 1;
++
++	rk_clrsetreg(pull_reg, pull_mask, 2U << pull_shift);
++	udelay(200);
++	lo = (readl(&gpio->ext_port) >> bit) & 1;
++
++	rk_clrsetreg(pull_reg, pull_mask, saved_pull & pull_mask);
++	writel(saved_ddr, &gpio->swport_ddr);
++	rk_clrsetreg(iomux_reg, iomux_mask, saved_iomux & iomux_mask);
++
++	if (!hi && !lo)
++		return 'L';
++	if (hi && lo)
++		return 'H';
++	if (hi && !lo)
++		return 'F';
++	return '?';
++}
++
++static char gizlet_probe_gpio0_pin(u32 group, u32 pin)
++{
++	struct rockchip_gpio_regs * const gpio0 = (void *)PX30_GPIO0_BASE;
++	u32 bit = group * 8 + pin;
++	void *iomux = PMUGRF_GPIO0_IOMUX(group);
++	void *pull = PMUGRF_GPIO0_P(group);
++
++	return gizlet_probe_pin(gpio0, bit, iomux, 0x3U << (pin * 2),
++				pull, pin * 2);
++}
++
++static char gizlet_probe_grf_pin(u32 bank, u32 group, u32 pin)
++{
++	ulong gpio_addr = PX30_GPIO1_BASE + (bank - 1UL) * 0x10000UL;
++	ulong iomux_off = (bank - 1UL) * 0x20UL + group * 8UL +
++			  (pin >= 4 ? 4UL : 0UL);
++	ulong pull_off = 0x60UL + (bank - 1UL) * 0x10UL + group * 4UL;
++	u32 iomux_mask = 0xfU << ((pin & 3U) * 4U);
++	u32 bit = group * 8 + pin;
++
++	return gizlet_probe_pin((struct rockchip_gpio_regs *)gpio_addr, bit,
++				(void *)(PX30_GRF_BASE + iomux_off),
++				iomux_mask,
++				(void *)(PX30_GRF_BASE + pull_off),
++				pin * 2);
++}
++
++static void gizlet_wait_uart2_tx_empty(void)
++{
++	int i;
++
++	/* LSR bit 6 (TEMT): transmitter holding + shift registers empty */
++	for (i = 0; i < 10000; i++) {
++		if (readl((void *)PX30_UART2_LSR) & 0x40U)
++			break;
++		udelay(1);
++	}
++}
++
++void gizlet_diag_collect_early(const char *hwrev, unsigned int adc0,
++			       unsigned int adc2, int emmc_present)
++{
++	unsigned int adc1_val = 0;
++	int is_r33s = (!hwrev || !strcmp(hwrev, "r33s"));
++	u32 g, p;
++
++	if (g_report.early_done)
++		return;
++
++	/* [soc] */
++	g_report.ddr_grf_con1 = readl((void *)PX30_DDR_GRF_CON1);
++	g_report.is_px30s = (((g_report.ddr_grf_con1 >> 14) & 0x3U) == 0x3U);
++	g_report.ram_mb = (ulong)(gd->ram_size >> 20);
++	g_report.ddr_os2 = readl(PMUGRF_OS_REG(2));
++	g_report.ddr_os3 = readl(PMUGRF_OS_REG(3));
++
++	/* [adc] */
++	g_report.adc0 = adc0;
++	if (adc_channel_single_shot("saradc", 1, &adc1_val) == 0)
++		g_report.adc1 = (int)adc1_val;
++	else
++		g_report.adc1 = -1;
++	g_report.adc2 = adc2;
++
++	/*
++	 * [gpio] cold-state pull-load matrix (runs before regulators_enable_boot_on).
++	 *
++	 * GPIO0 strict whitelist: ONLY A2, B5, B7, C1. Never touch A0 (pmic_sleep),
++	 * A3 (sdmmc_det), A6 (tsadc_otp_out), B0/B1 (i2c0), B2 (pmic_int), B3 (dc_det).
++	 */
++	g_report.gpio0_a2 = gizlet_probe_gpio0_pin(0, 2);
++	g_report.gpio0_b5 = gizlet_probe_gpio0_pin(1, 5);
++	g_report.gpio0_b7 = gizlet_probe_gpio0_pin(1, 7);
++	g_report.gpio0_c1 = gizlet_probe_gpio0_pin(2, 1);
++
++	/* GPIO1: never blind scan (D2..D7 are TF1); probe 1C2 only if !r33s && !emmc */
++	if (!is_r33s && !emmc_present)
++		g_report.gpio1_c2 = gizlet_probe_grf_pin(1, 2, 2);
++	else
++		g_report.gpio1_c2 = '-';
++
++	/* GPIO2 PA0..PC7 (24 pins): skip PB6 (UART2_RXM1); drain UART2 around PB4 */
++	for (g = 0; g < 3; g++) {
++		for (p = 0; p < 8; p++) {
++			u32 idx = g * 8 + p;
++
++			if (g == 1 && p == 6) {
++				g_report.gpio2[idx] = '-';
++			} else if (g == 1 && p == 4) {
++				gizlet_wait_uart2_tx_empty();
++				g_report.gpio2[idx] = gizlet_probe_grf_pin(2, g, p);
++				udelay(20);
++			} else {
++				g_report.gpio2[idx] = gizlet_probe_grf_pin(2, g, p);
++			}
++		}
++	}
++
++	/* GPIO3 PA0..PD7 (32 pins) */
++	for (g = 0; g < 4; g++) {
++		for (p = 0; p < 8; p++)
++			g_report.gpio3[g * 8 + p] = gizlet_probe_grf_pin(3, g, p);
++	}
++
++	g_report.early_done = 1;
++}
++
++/* ---------- Live [pmic] & I2C0 sampling ---------- */
++
++static void gizlet_collect_pmic_once(void)
++{
++	struct udevice *pmic_dev = NULL;
++	struct udevice *fg_dev = NULL;
++	struct udevice *i2c_bus = NULL;
++	struct rockchip_gpio_regs * const gpio0 = (void *)PX30_GPIO0_BASE;
++	struct gizlet_buf ibuf;
++	int ret;
++
++	if (g_report.pmic_done)
++		return;
++
++	g_report.pmic_found = 0;
++	g_report.pmic_id = 0;
++	g_report.on_src = -1;
++	g_report.off_src = -1;
++	g_report.vbat_mv = -1;
++	g_report.dc_det = (int)((readl(&gpio0->ext_port) >> 11) & 1U);
++	strlcpy(g_report.i2c0_addrs, "none", sizeof(g_report.i2c0_addrs));
++
++	ret = uclass_get_device(UCLASS_PMIC, 0, &pmic_dev);
++	if (!ret && pmic_dev) {
++		int msb = pmic_reg_read(pmic_dev, RK817_ID_MSB);
++		int lsb = pmic_reg_read(pmic_dev, RK817_ID_LSB);
++
++		if (msb >= 0 && lsb >= 0) {
++			g_report.pmic_found = 1;
++			g_report.pmic_id = (u16)(((msb << 8) | lsb) & RK8XX_ID_MSK);
++			g_report.on_src = pmic_reg_read(pmic_dev,
++							RK817_ON_SOURCE);
++			g_report.off_src = pmic_reg_read(pmic_dev,
++							 RK817_OFF_SOURCE);
++		}
++		i2c_bus = dev_get_parent(pmic_dev);
++	}
++
++	ret = uclass_get_device(UCLASS_FG, 0, &fg_dev);
++	if (!ret && fg_dev)
++		g_report.vbat_mv = fuel_gauge_get_voltage(fg_dev);
++
++	if (!i2c_bus)
++		uclass_get_device_by_seq(UCLASS_I2C, 0, &i2c_bus);
++	if (!i2c_bus)
++		uclass_get_device(UCLASS_I2C, 0, &i2c_bus);
++
++	if (i2c_bus) {
++		ulong start = get_timer(0);
++		uint addr;
++
++		ibuf.data = g_report.i2c0_addrs;
++		ibuf.cap = sizeof(g_report.i2c0_addrs);
++		ibuf.len = 0;
++		ibuf.data[0] = '\0';
++
++		for (addr = 0x08; addr <= 0x77; addr++) {
++			struct udevice *chip = NULL;
++
++			if (get_timer(start) > 150) {
++				gbuf_printf(&ibuf, "%stimeout",
++					    ibuf.len ? "," : "");
++				break;
++			}
++			if (dm_i2c_probe(i2c_bus, addr, 0, &chip) == 0)
++				gbuf_printf(&ibuf, "%s0x%02x",
++					    ibuf.len ? "," : "", addr);
++		}
++		if (!ibuf.len)
++			strlcpy(g_report.i2c0_addrs, "none",
++				sizeof(g_report.i2c0_addrs));
++	}
++
++	g_report.pmic_done = 1;
++}
++
++/* ---------- Formatting uboot.log v2 ---------- */
++
++static void gizlet_emit_env(struct gizlet_buf *b, const char *key)
++{
++	const char *val = env_get(key);
++
++	if (val)
++		gbuf_printf(b, "%s=%s\n", key, val);
++}
++
++static size_t gizlet_format_log(char *dst, size_t cap, const char *stage)
++{
++	struct gizlet_buf b = { dst, cap, 0 };
++	int i;
++
++	if (!dst || cap < 2)
++		return 0;
++	dst[0] = '\0';
++
++	if (stage)
++		env_set("gizlet_stage", stage);
++
++	gizlet_collect_pmic_once();
++
++	gbuf_printf(&b, "# GIZLET UBOOT LOG v2\n");
++	gbuf_printf(&b, "gizlet_stage=%s\n", stage ? stage : "unknown");
++	gizlet_emit_env(&b, "hwrev");
++	gizlet_emit_env(&b, "dtb_name");
++	gizlet_emit_env(&b, "gizlet_emmc");
++	gizlet_emit_env(&b, "gizlet_emmc_mb");
++	gizlet_emit_env(&b, "gizlet_emmc_size");
++	gizlet_emit_env(&b, "gizlet_lcd_rst");
++	gizlet_emit_env(&b, "gizlet_selection");
++	gizlet_emit_env(&b, "gizlet_dtb");
++	gizlet_emit_env(&b, "gizlet_diag");
++	gizlet_emit_env(&b, "bootargs");
++
++	gbuf_printf(&b, "\n[soc]\n");
++	gbuf_printf(&b, "soc=%s ddr_grf_con1=0x%08x\n",
++		    g_report.is_px30s ? "px30s" : "px30",
++		    g_report.ddr_grf_con1);
++	gbuf_printf(&b, "ram_mb=%lu ddr_os2=0x%08x ddr_os3=0x%08x\n",
++		    g_report.ram_mb, g_report.ddr_os2, g_report.ddr_os3);
++
++	gbuf_printf(&b, "\n[pmic]\n");
++	if (g_report.pmic_found)
++		gbuf_printf(&b, "pmic_id=%04x ", g_report.pmic_id);
++	else
++		gbuf_printf(&b, "pmic_id=none ");
++
++	if (g_report.on_src >= 0)
++		gbuf_printf(&b, "on_src=0x%02x ", g_report.on_src & 0xff);
++	else
++		gbuf_printf(&b, "on_src=na ");
++
++	if (g_report.off_src >= 0)
++		gbuf_printf(&b, "off_src=0x%02x ", g_report.off_src & 0xff);
++	else
++		gbuf_printf(&b, "off_src=na ");
++
++	if (g_report.vbat_mv >= 0)
++		gbuf_printf(&b, "vbat_mv=%d ", g_report.vbat_mv);
++	else
++		gbuf_printf(&b, "vbat_mv=na ");
++
++	gbuf_printf(&b, "dc_det=%d\n", g_report.dc_det);
++	gbuf_printf(&b, "i2c0_addrs=%s\n", g_report.i2c0_addrs);
++
++	gbuf_printf(&b, "\n[adc]\n");
++	if (g_report.adc1 >= 0)
++		gbuf_printf(&b, "adc0=%u adc1=%d adc2=%u\n",
++			    g_report.adc0, g_report.adc1, g_report.adc2);
++	else
++		gbuf_printf(&b, "adc0=%u adc1=err adc2=%u\n",
++			    g_report.adc0, g_report.adc2);
++
++	gbuf_printf(&b, "\n[emmc]\n");
++	gbuf_printf(&b, "present=%s rc=%s mb=%lu",
++		    g_report.emmc_present[0] ? g_report.emmc_present : "no",
++		    g_report.emmc_rc[0] ? g_report.emmc_rc : "none",
++		    g_report.emmc_mb);
++	if (g_report.emmc_cid[0])
++		gbuf_printf(&b, " cid=%s", g_report.emmc_cid);
++	gbuf_printf(&b, "\n");
++	if (g_report.emmc_parts[0])
++		gbuf_printf(&b, "parts=%s\n", g_report.emmc_parts);
++	if (!strcmp(g_report.emmc_present, "yes"))
++		gbuf_printf(&b, "dtbs_found=%d saved=%s\n",
++			    g_report.emmc_dtb_count,
++			    g_report.emmc_saved[0] ? g_report.emmc_saved : "none");
++
++	if (g_report.early_done) {
++		gbuf_printf(&b, "\n[gpio]\n");
++		/*
++		 * rst: 3B7 3D3 3C0 0C1
++		 * pwr: 0B5 3A3 3B5 1C2
++		 * amux: 2B3 2B4 2C0 2B7
++		 * audio: 3A7 2C6
++		 * misc: 0A2 0B7 3B6 0C1
++		 */
++		gbuf_printf(&b, "rst=%c%c%c%c pwr=%c%c%c%c amux=%c%c%c%c audio=%c%c misc=%c%c%c%c\n",
++			    g_report.gpio3[15], g_report.gpio3[27],
++			    g_report.gpio3[16], g_report.gpio0_c1,
++			    g_report.gpio0_b5, g_report.gpio3[3],
++			    g_report.gpio3[13], g_report.gpio1_c2,
++			    g_report.gpio2[11], g_report.gpio2[12],
++			    g_report.gpio2[16], g_report.gpio2[15],
++			    g_report.gpio3[7], g_report.gpio2[22],
++			    g_report.gpio0_a2, g_report.gpio0_b7,
++			    g_report.gpio3[14], g_report.gpio0_c1);
++		gbuf_printf(&b, "gpio0_safe=A2:%c B5:%c B7:%c C1:%c\n",
++			    g_report.gpio0_a2, g_report.gpio0_b5,
++			    g_report.gpio0_b7, g_report.gpio0_c1);
++		gbuf_printf(&b, "gpio2_map=%.8s %.8s %.8s\n",
++			    &g_report.gpio2[0], &g_report.gpio2[8],
++			    &g_report.gpio2[16]);
++		gbuf_printf(&b, "gpio3_map=%.8s %.8s %.8s %.8s\n",
++			    &g_report.gpio3[0], &g_report.gpio3[8],
++			    &g_report.gpio3[16], &g_report.gpio3[24]);
++	}
++
++	for (i = 0; i < g_report.emmc_dtb_count; i++) {
++		const struct gizlet_dtb_slot *s = &g_report.dtbs[i];
++
++		if (i == 0)
++			gbuf_printf(&b, "\n[emmc_dtb]\n");
++		else
++			gbuf_printf(&b, "\n[emmc_dtb.%d]\n", i);
++		gbuf_printf(&b, "src=%s size=%u crc32=%08x\n",
++			    s->src, s->size, s->crc);
++		gbuf_printf(&b, "model=%s\n", s->model);
++		gbuf_printf(&b, "panel=rst:%s pwr:%s seq:%s amux:%s ext_amp:%s\n",
++			    s->panel_rst, s->panel_pwr, s->panel_seq,
++			    s->amux, s->ext_amp);
++	}
++
++	return b.len;
++}
++
++void gizlet_flush_log(const char *stage)
++{
++	size_t len;
++	loff_t actwrite = 0;
++
++	len = gizlet_format_log((char *)GIZLET_LOG_DEFAULT_ADDR,
++				GIZLET_LOG_BUF_SIZE, stage);
++	if (!len)
++		return;
++	if (fs_set_blk_dev("mmc", "1:1", FS_TYPE_FAT) != 0)
++		return;
++	fs_write("uboot.log", GIZLET_LOG_DEFAULT_ADDR, 0, len, &actwrite);
++}
++
++static int do_gizlet_log(cmd_tbl_t *cmdtp, int flag, int argc,
++			 char * const argv[])
++{
++	ulong addr;
++	size_t len;
++
++	if (argc != 3)
++		return CMD_RET_USAGE;
++
++	addr = simple_strtoul(argv[1], NULL, 16);
++	if (!addr)
++		return CMD_RET_FAILURE;
++
++	len = gizlet_format_log((char *)addr, GIZLET_LOG_BUF_SIZE, argv[2]);
++	env_set_hex("filesize", len);
++
++	return CMD_RET_SUCCESS;
++}
++
++static int do_gizlet_save_emmc(cmd_tbl_t *cmdtp, int flag, int argc,
++			       char * const argv[])
++{
++	struct gizlet_buf sbuf;
++	int i;
++
++	if (g_report.emmc_dtb_count == 0 && g_report.emmc_cfg_len == 0)
++		return CMD_RET_SUCCESS;
++
++	if (g_report.emmc_dtb_count > 0 &&
++	    file_exists("mmc", "1:1", "emmc-0.dtb", FS_TYPE_FAT)) {
++		strlcpy(g_report.emmc_saved, "emmc-0.dtb",
++			sizeof(g_report.emmc_saved));
++		return CMD_RET_SUCCESS;
++	}
++	if (g_report.emmc_dtb_count == 0 && g_report.emmc_cfg_len > 0 &&
++	    file_exists("mmc", "1:1", "emmc-boot.txt", FS_TYPE_FAT)) {
++		strlcpy(g_report.emmc_saved, "emmc-boot.txt",
++			sizeof(g_report.emmc_saved));
++		return CMD_RET_SUCCESS;
++	}
++
++	sbuf.data = g_report.emmc_saved;
++	sbuf.cap = sizeof(g_report.emmc_saved);
++	sbuf.len = 0;
++	sbuf.data[0] = '\0';
++
++	for (i = 0; i < g_report.emmc_dtb_count; i++) {
++		char fname[24];
++		loff_t actwrite = 0;
++
++		snprintf(fname, sizeof(fname), "emmc-%d.dtb", i);
++		if (fs_set_blk_dev("mmc", "1:1", FS_TYPE_FAT) == 0 &&
++		    fs_write(fname, g_report.dtbs[i].addr, 0,
++			     g_report.dtbs[i].size, &actwrite) == 0 &&
++		    actwrite == g_report.dtbs[i].size) {
++			gbuf_printf(&sbuf, "%s%s", sbuf.len ? "," : "", fname);
++		}
++	}
++
++	if (g_report.emmc_cfg_len > 0) {
++		loff_t actwrite = 0;
++
++		if (fs_set_blk_dev("mmc", "1:1", FS_TYPE_FAT) == 0 &&
++		    fs_write("emmc-boot.txt", GIZLET_EMMC_CFG_ADDR, 0,
++			     g_report.emmc_cfg_len, &actwrite) == 0 &&
++		    actwrite == g_report.emmc_cfg_len) {
++			gbuf_printf(&sbuf, "%s%s",
++				    sbuf.len ? "," : "", "emmc-boot.txt");
++		}
++	}
++
++	if (!sbuf.len)
++		strlcpy(g_report.emmc_saved, "err",
++			sizeof(g_report.emmc_saved));
++
++	return CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(
++	gizlet_log, 3, 0, do_gizlet_log,
++	"write uboot.log v2 to memory",
++	"<addr> <stage>"
++);
++
++U_BOOT_CMD(
++	gizlet_save_emmc, 1, 0, do_gizlet_save_emmc,
++	"save staged eMMC DTBs once",
++	""
++);
+diff --git a/cmd/hwrev.c b/cmd/hwrev.c
+index 14cb8cf..c42bf88 100644
+--- a/cmd/hwrev.c
++++ b/cmd/hwrev.c
+@@ -15,6 +15,7 @@
+ #include <dm/device-internal.h>
+ #include <dm/uclass-internal.h>
+ #include <errno.h>
++#include <gizlet_diag.h>
+ #include <mmc.h>
+ 
+ #define check_range(min,max,val) (val > 0 && val > min && val < max ? 1 : 0)
+@@ -90,11 +91,14 @@ static void gizlet_probe_emmc(const char *hwrev, char *rc_buf, size_t rc_len,
+ 	struct px30_grf * const grf = (void *)PX30_GRF_BASE;
+ 	struct udevice *dev = NULL;
+ 	u32 saved_1al, saved_1ah, saved_1bl, saved_vsel;
++	char mb_str[24];
+ 	int ret;
+ 
+ 	*mb_out = 0;
+ 	if (env_get("gizlet_emmc")) {
+ 		snprintf(rc_buf, rc_len, "cached");
++		gizlet_diag_record_emmc_status(env_get("gizlet_emmc"),
++					       rc_buf, 0);
+ 		return;
+ 	}
+ 
+@@ -102,12 +106,18 @@ static void gizlet_probe_emmc(const char *hwrev, char *rc_buf, size_t rc_len,
+ 	if (ret || !dev) {
+ 		snprintf(rc_buf, rc_len, "find:%d", ret);
+ 		env_set("gizlet_emmc", "no");
++		env_set("gizlet_emmc_mb", "0");
++		env_set("gizlet_emmc_size", "none");
++		gizlet_diag_record_emmc_status("no", rc_buf, 0);
+ 		return;
+ 	}
+ 
+ 	if (!hwrev || !strcmp(hwrev, "r33s")) {
+ 		snprintf(rc_buf, rc_len, "skipped");
+ 		env_set("gizlet_emmc", "skipped");
++		env_set("gizlet_emmc_mb", "0");
++		env_set("gizlet_emmc_size", "skipped");
++		gizlet_diag_record_emmc_status("skipped", rc_buf, 0);
+ 		device_unbind(dev);
+ 		return;
+ 	}
+@@ -131,18 +141,25 @@ static void gizlet_probe_emmc(const char *hwrev, char *rc_buf, size_t rc_len,
+ 	ret = device_probe(dev);
+ 	if (ret) {
+ 		snprintf(rc_buf, rc_len, "probe:%d", ret);
++		gizlet_diag_record_emmc_status("no", rc_buf, 0);
+ 	} else {
+ 		struct mmc *mmc = mmc_get_mmc_dev(dev);
+ 
+ 		ret = mmc ? mmc_init(mmc) : -ENODEV;
+ 		if (ret) {
+ 			snprintf(rc_buf, rc_len, "init:%d", ret);
++			gizlet_diag_record_emmc_status("no", rc_buf, 0);
+ 		} else {
+ 			snprintf(rc_buf, rc_len, "0");
+ 			*mb_out = (ulong)(mmc->capacity >> 20);
++			gizlet_diag_capture_emmc(mmc, *mb_out);
+ 		}
+ 	}
+ 	env_set("gizlet_emmc", ret ? "no" : "yes");
++	snprintf(mb_str, sizeof(mb_str), "%lu", *mb_out);
++	env_set("gizlet_emmc_mb", mb_str);
++	env_set("gizlet_emmc_size",
++		ret ? "none" : gizlet_emmc_size_bucket(*mb_out));
+ 
+ 	device_remove(dev, DM_REMOVE_NORMAL);
+ 	device_unbind(dev);
+@@ -214,6 +231,9 @@ int do_hwrev(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
+ 	hwrev = env_get("hwrev");
+ 	gizlet_probe_emmc(hwrev, emmc_rc, sizeof(emmc_rc), &emmc_mb);
+ 	gizlet_probe_lcd_rst(hwrev, rst_raw, sizeof(rst_raw));
++	gizlet_diag_collect_early(hwrev, hwrev_adc, adc2,
++				  env_get("gizlet_emmc") &&
++				  !strcmp(env_get("gizlet_emmc"), "yes"));
+ 
+ 	snprintf(diag_buf, sizeof(diag_buf),
+ 		 "adc0=%u adc2=%u emmc_rc=%s emmc_mb=%lu lcd_rst=%s",
+diff --git a/include/gizlet_diag.h b/include/gizlet_diag.h
+new file mode 100644
+index 0000000..5f91377
+--- /dev/null
++++ b/include/gizlet_diag.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __GIZLET_DIAG_H
++#define __GIZLET_DIAG_H
++
++struct mmc;
++
++const char *gizlet_emmc_size_bucket(ulong mb);
++void gizlet_diag_record_emmc_status(const char *present, const char *rc,
++				    ulong mb);
++void gizlet_diag_capture_emmc(struct mmc *mmc, ulong mb);
++void gizlet_diag_collect_early(const char *hwrev, unsigned int adc0,
++			       unsigned int adc2, int emmc_present);
++void gizlet_flush_log(const char *stage);
++
++#endif /* __GIZLET_DIAG_H */

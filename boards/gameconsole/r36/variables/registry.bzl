@@ -15,7 +15,7 @@ def _registered(profiles):
         if not profile.detect:
             fail("Missing boot detection for " + profile.name)
         for key, value in profile.detect.items():
-            if key not in ["hwrev", "dtb_name", "gizlet_emmc", "gizlet_lcd_rst"] or not value or "'" in value or "\n" in value:
+            if key not in ["hwrev", "dtb_name", "gizlet_emmc", "gizlet_emmc_mb", "gizlet_emmc_size", "gizlet_lcd_rst"] or not value or "'" in value or "\n" in value:
                 fail("Invalid U-Boot detection field or value for %s: %s" % (profile.name, key))
         for previous in earlier:
             if all([profile.detect.get(key) == value for key, value in previous.detect.items()]):

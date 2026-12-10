@@ -2,7 +2,7 @@
 
 VARIANT = struct(
     name = "r36-max2",
-    detect = {"hwrev": "rg351v", "gizlet_emmc": "yes"},
+    detect = {"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "4g", "gizlet_lcd_rst": "d3"},
     root = "/dev/mmcblk1p2",
     dtb = "r36max-1024.dtb",
     dts = "gizlet-r36max-1024.dts",

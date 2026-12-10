@@ -10,19 +10,29 @@ fi
 # boot splash (gizlet-splash) starts on a black screen. fbcon still binds fb0:
 # fbcon=map:1 skips the kernel's first modeset and leaves the R36MAX2 black.
 setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro"
+if test -e mmc 1:1 diag-safe; then
+    setenv bootargs "${bootargs} initcall_blacklist=cpufreq_dt_platdev_init"
+fi
 # Without a serial cable, uboot.log on this partition shows the last stage reached.
 setenv gizlet_log 0x08000000
-setenv gizlet_stage script
-env export -t ${gizlet_log} gizlet_stage hwrev dtb_name gizlet_emmc gizlet_lcd_rst gizlet_diag gizlet_selection gizlet_dtb bootargs
+gizlet_log ${gizlet_log} script
 save mmc 1:1 ${gizlet_log} uboot.log ${filesize}
+gizlet_save_emmc
 if fatload mmc 1:1 0x09000000 Image && fatload mmc 1:1 0x01f00000 ${gizlet_dtb}; then
-    setenv gizlet_stage booti
-    env export -t ${gizlet_log} gizlet_stage hwrev dtb_name gizlet_emmc gizlet_lcd_rst gizlet_diag gizlet_selection gizlet_dtb bootargs
+    if test -e mmc 1:1 diag-safe; then
+        fdt addr 0x01f00000
+        fdt resize 4096
+        fdt rm /mmc@ff370000 sd-uhs-sdr104
+        fdt rm /mmc@ff370000 sd-uhs-sdr50
+        fdt rm /mmc@ff370000 sd-uhs-sdr25
+        fdt rm /mmc@ff370000 sd-uhs-sdr12
+        fdt set /mmc@ff370000 no-1-8-v
+    fi
+    gizlet_log ${gizlet_log} booti
     save mmc 1:1 ${gizlet_log} uboot.log ${filesize}
     booti 0x09000000 - 0x01f00000
-    setenv gizlet_stage booti-returned
+    gizlet_log ${gizlet_log} booti-returned
 else
-    setenv gizlet_stage load-failed
+    gizlet_log ${gizlet_log} load-failed
 fi
-env export -t ${gizlet_log} gizlet_stage hwrev dtb_name gizlet_emmc gizlet_lcd_rst gizlet_diag gizlet_selection gizlet_dtb bootargs
 save mmc 1:1 ${gizlet_log} uboot.log ${filesize}

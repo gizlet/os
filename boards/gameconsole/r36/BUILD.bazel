@@ -184,6 +184,7 @@ rockchip_legacy_uboot(
         _ROCKNIX_UBOOT + "patches/01-fix-building.patch",
         "boot/rk3326_trust.patch",
         "boot/emmc_detect.patch",
+        "boot/gizlet_diag.patch",
     ],
     script = "boot.scr",
     script_name = "Gizlet R36",

@@ -21,12 +21,130 @@ write_log() {
     ) 9> /run/gizlet-bootfs.lock
 }
 
+# Leave credentials out of shared logs.
+redact_secrets() {
+    sed -E \
+        -e 's/(--passphrase)([= ][^[:space:]]*.*)/\1 [hidden]/g' \
+        -e 's/(ssh-password)([= ][^[:space:]]*.*)/\1 [hidden]/g' \
+        -e 's/([Pp][Ss][Kk]=)[^[:space:]]*/\1[hidden]/g' \
+        -e 's/([Pp]assphrase=)[^[:space:]]*/\1[hidden]/g' \
+        -e 's/([Pp]assword=)[^[:space:]]*/\1[hidden]/g'
+}
+
+diag_summary() {
+    os_ver=''
+    if [ -x /usr/lib/gizlet/launcher/bin/cli ]; then
+        fver=$(/usr/lib/gizlet/launcher/bin/cli ota factory-version 2>/dev/null | head -n 1)
+        [ -n "$fver" ] && os_ver="Gizlet OS v$fver"
+    fi
+    if [ -r /etc/os-release ]; then
+        pretty=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | head -n 1 | tr -d '"')
+        if [ -n "$pretty" ]; then
+            if [ -n "$os_ver" ]; then
+                os_ver="$os_ver ($pretty)"
+            else
+                os_ver="$pretty"
+            fi
+        fi
+    fi
+
+    model=''
+    [ -r /proc/device-tree/model ] && model=$(tr -d '\000\r\n' < /proc/device-tree/model 2>/dev/null)
+
+    compat=''
+    [ -r /proc/device-tree/compatible ] && compat=$(tr '\000' ',' < /proc/device-tree/compatible 2>/dev/null | sed 's/,$//')
+
+    soc=''
+    if [ -r /sys/devices/soc0/soc_id ]; then
+        soc=$(tr -d '\000\r\n' < /sys/devices/soc0/soc_id 2>/dev/null)
+    elif [ -r /sys/devices/soc0/family ]; then
+        soc=$(tr -d '\000\r\n' < /sys/devices/soc0/family 2>/dev/null)
+    fi
+    if [ -z "$soc" ] && [ -r /proc/cpuinfo ]; then
+        soc=$(awk -F': ' '/^Hardware/ { print $2; exit }' /proc/cpuinfo 2>/dev/null)
+    fi
+    if [ -z "$soc" ] && [ -n "$compat" ]; then
+        soc=${compat##*,}
+    fi
+
+    mem_kb=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null)
+
+    dsi_probe=$(dmesg 2>/dev/null | sed -n 's/.*panel-generic-dsi[^:]*: \(.*display ID.*\)/\1/p' | head -n 1)
+    if [ -z "$dsi_probe" ]; then
+        dsi_probe=$(dmesg 2>/dev/null | sed -n 's/.*\(display ID .*\)/\1/p' | head -n 1)
+    fi
+
+    drm_list=''
+    for d in /sys/class/drm/card*-*; do
+        [ -r "$d/status" ] || continue
+        conn=${d##*/}
+        conn=${conn#card*-}
+        st=$(tr -d '\r\n' < "$d/status" 2>/dev/null)
+        en=$(tr -d '\r\n' < "$d/enabled" 2>/dev/null)
+        item="${conn}:${st}(${en:-unknown})"
+        drm_list=${drm_list:+"$drm_list,"}$item
+    done
+
+    bl_list=''
+    for b in /sys/class/backlight/*; do
+        [ -r "$b/brightness" ] || continue
+        cur=$(tr -d '\r\n' < "$b/brightness" 2>/dev/null)
+        max=$(tr -d '\r\n' < "$b/max_brightness" 2>/dev/null)
+        item="${cur}/${max:-?}"
+        bl_list=${bl_list:+"$bl_list,"}$item
+    done
+
+    audio_list=''
+    for card in /proc/asound/card[0-9]*; do
+        [ -r "$card/id" ] || continue
+        cid=$(tr -d '\r\n' < "$card/id" 2>/dev/null)
+        item="${card##*/}:${cid}"
+        audio_list=${audio_list:+"$audio_list,"}$item
+    done
+
+    usb_list=''
+    for u in /sys/bus/usb/devices/*; do
+        [ -r "$u/idVendor" ] && [ -r "$u/idProduct" ] || continue
+        vid=$(tr -d '\r\n' < "$u/idVendor" 2>/dev/null)
+        [ "$vid" = '1d6b' ] && continue
+        pid=$(tr -d '\r\n' < "$u/idProduct" 2>/dev/null)
+        usb_list=${usb_list:+"$usb_list,"}"${vid}:${pid}"
+    done
+
+    input_list=''
+    for ev in /sys/class/input/event*/device/name; do
+        [ -r "$ev" ] || continue
+        nm=$(tr -d '\r\n' < "$ev" 2>/dev/null)
+        [ -n "$nm" ] || continue
+        input_list=${input_list:+"$input_list,"}$nm
+    done
+
+    failed=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{ printf "%s%s", (n++ ? "," : ""), $1 }')
+
+    echo '== Gizlet OS diag summary'
+    printf 'os_version=%s\n' "${os_ver:-unknown}"
+    printf 'machine_model=%s\n' "${model:-unknown}"
+    printf 'compatible=%s\n' "${compat:-unknown}"
+    printf 'soc=%s\n' "${soc:-unknown}"
+    printf 'mem_total_kb=%s\n' "${mem_kb:-unknown}"
+    printf 'dsi_probe=%s\n' "${dsi_probe:-none}"
+    printf 'drm=%s\n' "${drm_list:-none}"
+    printf 'backlight=%s\n' "${bl_list:-none}"
+    printf 'audio=%s\n' "${audio_list:-none}"
+    printf 'usb=%s\n' "${usb_list:-none}"
+    printf 'input=%s\n' "${input_list:-none}"
+    printf 'failed_units=%s\n' "${failed:-none}"
+}
+
 boot_state() {
+    diag_summary
     echo '== Gizlet OS boot log'
     uname -a
     cat /proc/cmdline
     echo '== Gizlet OS services'
-    cat /run/gizlet-boot.log 2>/dev/null
+    if [ -r /run/gizlet-boot.log ]; then
+        redact_secrets < /run/gizlet-boot.log
+    fi
     systemctl --failed --no-pager --plain 2>&1
     [ -f /run/gizlet-data.ready ] && echo 'data mounts ready' || echo 'data mounts unavailable'
     echo '== display and input'
@@ -63,21 +181,25 @@ late_state() {
     echo '== failed units'
     systemctl --failed --no-pager --plain 2>&1
     echo '== Gizlet OS services'
-    cat /run/gizlet-boot.log 2>/dev/null
+    if [ -r /run/gizlet-boot.log ]; then
+        redact_secrets < /run/gizlet-boot.log
+    fi
     echo '== boot partition check'
     cat /run/gizlet-bootfs.fsck 2>/dev/null
     echo '== session output'
-    cat /run/gizlet-session.log 2>/dev/null
+    if [ -r /run/gizlet-session.log ]; then
+        redact_secrets < /run/gizlet-session.log
+    fi
     echo '== processes'
     # Passwords passed on a command line are left out, as the log is shared.
-    ps -eo pid,stat,etime,args 2>&1 | sed -E 's/(--passphrase).*/\1 [hidden]/; s/(ssh-password) .*/\1 [hidden]/'
+    ps -eo pid,stat,etime,args 2>&1 | redact_secrets
     echo '== display devices'
     ls -l /dev/dri /dev/fb* 2>&1
     echo '== ssh'
     ls -l /run/gizlet-ssh 2>&1
     mountpoint /etc/shadow 2>&1
     echo '== unit logs'
-    journalctl -b --no-pager -o short-monotonic -u gizlet-splash -u gizlet-session -u gizlet-switches -u gizlet-ssh -u ssh -u iwd 2>&1 | tail -n 80
+    journalctl -b --no-pager -o short-monotonic -u gizlet-splash -u gizlet-session -u gizlet-switches -u gizlet-ssh -u ssh -u iwd 2>&1 | redact_secrets | tail -n 80
     if mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || [ -d /sys/kernel/debug/regulator ]; then
         echo '== regulator summary'
         cat /sys/kernel/debug/regulator/regulator_summary 2>/dev/null
