@@ -24,10 +24,12 @@ pmic@20, regulators, and battery stripped so U-Boot never alters PMIC rails or
 enters low-battery halt loops). Add gizlet_log <addr> <stage> (saves/sets/
 restores I2C0 pinmux, performs bounded read-only I2C0 scan + direct PMIC ID/
 on_src/off_src/plug_in/pwr_en/vbat_mv inspection for RK817/RK809 and legacy
-RK8xx chips, runs pull-up-gated I2C1/I2C2 scans when both bus pins read 'H',
-writes # GIZLET UBOOT LOG v2, and sets filesize), gizlet_save_emmc (writes
-emmc-*.dtb and emmc-boot.txt to TF1 FAT once on first boot), and low-battery
-fail-safe flush in board_check_power() before odroid_wait_pwrkey().
+RK8xx chips via raw bus ops->xfer() so failing mainline DT children like
+pmic@20 cannot mask 0x20, runs pull-up-gated I2C1/I2C2 scans when both bus
+pins read 'H', writes # GIZLET UBOOT LOG v2, and sets filesize),
+gizlet_save_emmc (writes emmc-*.dtb and emmc-boot.txt to TF1 FAT once on first
+boot), and low-battery fail-safe flush in board_check_power() before
+odroid_wait_pwrkey().
 
 diff --git a/arch/arm/dts/odroidgoa.dts b/arch/arm/dts/odroidgoa.dts
 index 9223dde..5c60b40 100644
@@ -95,7 +97,7 @@ new file mode 100644
 index 0000000..4e1cf47
 --- /dev/null
 +++ b/cmd/gizlet_diag.c
-@@ -0,0 +1,1657 @@
+@@ -0,0 +1,1775 @@
 +/*
 + * Gizlet OS single-boot hardware diagnostic collector and uboot.log v2 writer.
 + *
@@ -1300,46 +1302,107 @@ index 0000000..4e1cf47
 +
 +/* ---------- Live [pmic] & I2C0/I2C1/I2C2 sampling ---------- */
 +
-+static int gizlet_i2c_read16(struct udevice *chip, uint reg_h, uint reg_l)
++/*
++ * Raw bus-level I2C probe and register read via ops->xfer() directly.
++ *
++ * Do NOT call dm_i2c_probe() / i2c_get_chip(): after init_kernel_dtb() binds
++ * the mainline Linux DTB onto i2c0, regulators_enable_boot_on() probes that
++ * i2c0 (claiming seq=0) and then fails to probe its pmic@20 child because
++ * Hardkernel's irq-gpio-switch expects "gpio0@..." rather than mainline's
++ * "gpio@ff040000". Calling dm_i2c_probe(bus, 0x20, ...) then gets an ACK on
++ * the wire and immediately calls device_probe(pmic@20), failing with -EINVAL
++ * and hiding 0x20. Calling ops->xfer() directly tests only the I2C wire and
++ * performs read-only register reads without probing any child driver or
++ * mutating PMIC state.
++ */
++static int gizlet_i2c_bus_probe_addr(struct udevice *bus, uint addr)
 +{
-+	int hi = dm_i2c_reg_read(chip, reg_h);
-+	int lo = dm_i2c_reg_read(chip, reg_l);
++	struct dm_i2c_ops *ops = i2c_get_ops(bus);
++	struct i2c_msg msg;
++
++	if (!ops || !ops->xfer)
++		return -ENOSYS;
++
++	msg.addr = addr;
++	msg.flags = 0;
++	msg.len = 0;
++	msg.buf = NULL;
++
++	return ops->xfer(bus, &msg, 1);
++}
++
++static int gizlet_i2c_bus_reg_read(struct udevice *bus, uint addr, uint reg)
++{
++	struct dm_i2c_ops *ops = i2c_get_ops(bus);
++	struct i2c_msg msg[2];
++	u8 reg_buf = (u8)reg;
++	u8 val = 0;
++	int ret;
++
++	if (!ops || !ops->xfer)
++		return -ENOSYS;
++
++	msg[0].addr = addr;
++	msg[0].flags = 0;
++	msg[0].len = 1;
++	msg[0].buf = &reg_buf;
++
++	msg[1].addr = addr;
++	msg[1].flags = I2C_M_RD;
++	msg[1].len = 1;
++	msg[1].buf = &val;
++
++	ret = ops->xfer(bus, msg, 2);
++	if (ret < 0)
++		return ret;
++	return val;
++}
++
++static int gizlet_i2c_read16(struct udevice *bus, uint addr,
++			     uint reg_h, uint reg_l)
++{
++	int hi = gizlet_i2c_bus_reg_read(bus, addr, reg_h);
++	int lo = gizlet_i2c_bus_reg_read(bus, addr, reg_l);
 +
 +	if (hi < 0 || lo < 0)
 +		return -1;
 +	return ((hi & 0xff) << 8) | (lo & 0xff);
 +}
 +
-+static void gizlet_inspect_rk817_pmic(struct udevice *chip)
++static void gizlet_inspect_rk817_pmic(struct udevice *bus, int probed)
 +{
 +	int raw_id, vbat_raw, vcalib0, vcalib1, i;
++	const char *name = NULL;
 +	u16 family;
 +
-+	raw_id = gizlet_i2c_read16(chip, RK817_ID_MSB, RK817_ID_LSB);
++	raw_id = gizlet_i2c_read16(bus, 0x20, RK817_ID_MSB, RK817_ID_LSB);
 +	if (raw_id < 0)
++		return;
++
++	family = (u16)(raw_id & RK8XX_ID_MSK);
++	if (family == RK817_ID)
++		name = "rk817";
++	else if (family == RK809_ID)
++		name = "rk809";
++	else if (!probed)
 +		return;
 +
 +	g_report.pmic_found = 1;
 +	g_report.pmic_addr = 0x20;
 +	g_report.pmic_id = (u16)raw_id;
-+	family = (u16)(raw_id & RK8XX_ID_MSK);
-+
-+	if (family == RK817_ID)
-+		g_report.pmic_name = "rk817";
-+	else if (family == RK809_ID)
-+		g_report.pmic_name = "rk809";
-+	else
++	g_report.pmic_name = name;
++	if (!name)
 +		return;
 +
-+	g_report.on_src = dm_i2c_reg_read(chip, RK817_ON_SOURCE);
-+	g_report.off_src = dm_i2c_reg_read(chip, RK817_OFF_SOURCE);
-+	i = dm_i2c_reg_read(chip, GIZLET_RK817_SYS_STS);
++	g_report.on_src = gizlet_i2c_bus_reg_read(bus, 0x20, RK817_ON_SOURCE);
++	g_report.off_src = gizlet_i2c_bus_reg_read(bus, 0x20, RK817_OFF_SOURCE);
++	i = gizlet_i2c_bus_reg_read(bus, 0x20, GIZLET_RK817_SYS_STS);
 +	if (i >= 0)
 +		g_report.plug_in = (i & GIZLET_RK817_PLUG_IN_STS) ? 1 : 0;
 +
 +	g_report.has_pwr_en = 1;
 +	for (i = 0; i < 4; i++) {
-+		int v = dm_i2c_reg_read(chip, RK817_POWER_EN0 + i);
++		int v = gizlet_i2c_bus_reg_read(bus, 0x20, RK817_POWER_EN0 + i);
 +
 +		if (v < 0) {
 +			g_report.has_pwr_en = 0;
@@ -1348,18 +1411,18 @@ index 0000000..4e1cf47
 +		g_report.pwr_en[i] = (u8)v;
 +	}
 +
-+	vbat_raw = gizlet_i2c_read16(chip, GIZLET_RK817_BAT_VOL_H,
++	vbat_raw = gizlet_i2c_read16(bus, 0x20, GIZLET_RK817_BAT_VOL_H,
 +				     GIZLET_RK817_BAT_VOL_L);
 +	if (vbat_raw <= 0)
-+		vbat_raw = gizlet_i2c_read16(chip, GIZLET_RK817_PWRON_VOL_H,
++		vbat_raw = gizlet_i2c_read16(bus, 0x20, GIZLET_RK817_PWRON_VOL_H,
 +					     GIZLET_RK817_PWRON_VOL_L);
 +	if (vbat_raw >= 0)
 +		g_report.vbat_raw = vbat_raw;
 +
 +	if (family == RK817_ID && vbat_raw > 0) {
-+		vcalib0 = gizlet_i2c_read16(chip, GIZLET_RK817_VCALIB0_H,
++		vcalib0 = gizlet_i2c_read16(bus, 0x20, GIZLET_RK817_VCALIB0_H,
 +					    GIZLET_RK817_VCALIB0_L);
-+		vcalib1 = gizlet_i2c_read16(chip, GIZLET_RK817_VCALIB1_H,
++		vcalib1 = gizlet_i2c_read16(bus, 0x20, GIZLET_RK817_VCALIB1_H,
 +					    GIZLET_RK817_VCALIB1_L);
 +		if (vcalib0 >= 0 && vcalib1 > vcalib0) {
 +			s64 k = (s64)(4025 - 2300) * 1000 / (vcalib1 - vcalib0);
@@ -1372,13 +1435,13 @@ index 0000000..4e1cf47
 +	}
 +}
 +
-+static void gizlet_inspect_legacy_pmic(struct udevice *chip, u8 addr)
++static void gizlet_inspect_legacy_pmic(struct udevice *bus, u8 addr)
 +{
 +	int raw_id;
 +	u16 family;
 +	const char *name = NULL;
 +
-+	raw_id = gizlet_i2c_read16(chip, ID_MSB, ID_LSB);
++	raw_id = gizlet_i2c_read16(bus, addr, ID_MSB, ID_LSB);
 +	if (raw_id < 0)
 +		return;
 +
@@ -1399,43 +1462,71 @@ index 0000000..4e1cf47
 +	g_report.pmic_id = (u16)raw_id;
 +	g_report.pmic_name = name;
 +	if (family != RK808_ID) {
-+		g_report.on_src = dm_i2c_reg_read(chip, RK8XX_ON_SOURCE);
-+		g_report.off_src = dm_i2c_reg_read(chip, RK8XX_OFF_SOURCE);
++		g_report.on_src = gizlet_i2c_bus_reg_read(bus, addr,
++							  RK8XX_ON_SOURCE);
++		g_report.off_src = gizlet_i2c_bus_reg_read(bus, addr,
++							   RK8XX_OFF_SOURCE);
 +	}
 +}
 +
++static void gizlet_append_i2c_tag(char *out, size_t cap, const char *tag)
++{
++	size_t len;
++
++	if (!out || cap < 2 || !tag || !tag[0])
++		return;
++	if (!out[0] || !strcmp(out, "none")) {
++		strlcpy(out, tag, cap);
++		return;
++	}
++	len = strlen(out);
++	if (len + 1 < cap)
++		snprintf(out + len, cap - len, ",%s", tag);
++}
++
 +static void gizlet_scan_i2c_bus(int bus_seq, char *out, size_t cap,
-+				ulong timeout_ms, struct udevice **pmic20_out,
-+				struct udevice *legacy_out[3],
-+				u8 legacy_addrs[3], int *n_legacy_out)
++				ulong timeout_ms, struct udevice **bus_out,
++				int *found20_out, u8 legacy_addrs[3],
++				int *n_legacy_out)
 +{
 +	struct udevice *bus = NULL;
++	struct dm_i2c_ops *ops;
 +	struct gizlet_buf ibuf = { out, cap, 0 };
 +	ulong start = get_timer(0);
 +	uint addr;
++	int ret;
 +
 +	out[0] = '\0';
-+	if (uclass_get_device_by_seq(UCLASS_I2C, bus_seq, &bus) != 0 || !bus) {
-+		strlcpy(out, "none", cap);
++	if (bus_out)
++		*bus_out = NULL;
++	if (found20_out)
++		*found20_out = 0;
++	ret = uclass_get_device_by_seq(UCLASS_I2C, bus_seq, &bus);
++	if (ret != 0 || !bus) {
++		snprintf(out, cap, "err:%d", ret ? ret : -ENODEV);
 +		return;
 +	}
-+	for (addr = 0x08; addr <= 0x77; addr++) {
-+		struct udevice *chip = NULL;
++	ops = i2c_get_ops(bus);
++	if (!ops || !ops->xfer) {
++		snprintf(out, cap, "err:%d", -ENOSYS);
++		return;
++	}
++	if (bus_out)
++		*bus_out = bus;
 +
++	for (addr = 0x08; addr <= 0x77; addr++) {
 +		if (get_timer(start) > timeout_ms) {
 +			gbuf_printf(&ibuf, "%stimeout", ibuf.len ? "," : "");
 +			break;
 +		}
-+		if (dm_i2c_probe(bus, addr, 0, &chip) == 0) {
++		if (gizlet_i2c_bus_probe_addr(bus, addr) == 0) {
 +			gbuf_printf(&ibuf, "%s0x%02x",
 +				    ibuf.len ? "," : "", addr);
-+			if (pmic20_out && addr == 0x20)
-+				*pmic20_out = chip;
-+			if (legacy_out && n_legacy_out && *n_legacy_out < 3 &&
++			if (found20_out && addr == 0x20)
++				*found20_out = 1;
++			if (legacy_addrs && n_legacy_out && *n_legacy_out < 3 &&
 +			    (addr == 0x18 || addr == 0x1b || addr == 0x1c)) {
-+				legacy_out[*n_legacy_out] = chip;
-+				if (legacy_addrs)
-+					legacy_addrs[*n_legacy_out] = (u8)addr;
++				legacy_addrs[*n_legacy_out] = (u8)addr;
 +				(*n_legacy_out)++;
 +			}
 +		}
@@ -1448,8 +1539,8 @@ index 0000000..4e1cf47
 +{
 +	struct rockchip_gpio_regs * const gpio0 = (void *)PX30_GPIO0_BASE;
 +	struct px30_grf * const grf = (void *)PX30_GRF_BASE;
-+	struct udevice *pmic20 = NULL;
-+	struct udevice *pmic_legacy[3] = { NULL, NULL, NULL };
++	struct udevice *bus0 = NULL;
++	int found20 = 0;
 +	u8 legacy_addrs[3] = { 0, 0, 0 };
 +	int n_legacy = 0, i;
 +	u32 saved_mux;
@@ -1476,11 +1567,40 @@ index 0000000..4e1cf47
 +	}
 +	gizlet_scan_i2c_bus(0, g_report.i2c0_addrs,
 +			    sizeof(g_report.i2c0_addrs), 150,
-+			    &pmic20, pmic_legacy, legacy_addrs, &n_legacy);
-+	if (pmic20)
-+		gizlet_inspect_rk817_pmic(pmic20);
-+	for (i = 0; !g_report.pmic_name && i < n_legacy; i++)
-+		gizlet_inspect_legacy_pmic(pmic_legacy[i], legacy_addrs[i]);
++			    &bus0, &found20, legacy_addrs, &n_legacy);
++	if (bus0) {
++		/*
++		 * Always try read-only 0xED/0xEE at 0x20 even if a PMIC NACKs
++		 * zero-length quick-write probes, so RK817/RK809 is still
++		 * identified.
++		 */
++		gizlet_inspect_rk817_pmic(bus0, found20);
++		if (!found20 && g_report.pmic_found)
++			gizlet_append_i2c_tag(g_report.i2c0_addrs,
++					      sizeof(g_report.i2c0_addrs),
++					      "0x20(rd)");
++		for (i = 0; !g_report.pmic_name && i < n_legacy; i++)
++			gizlet_inspect_legacy_pmic(bus0, legacy_addrs[i]);
++		if (!g_report.pmic_name && n_legacy == 0) {
++			static const u8 fallback_legacy[2] = { 0x1b, 0x1c };
++
++			for (i = 0; !g_report.pmic_name && i < 2; i++) {
++				gizlet_inspect_legacy_pmic(bus0,
++							   fallback_legacy[i]);
++				if (g_report.pmic_name) {
++					char tag[12];
++
++					snprintf(tag, sizeof(tag),
++						 "0x%02x(rd)",
++						 fallback_legacy[i]);
++					gizlet_append_i2c_tag(
++						g_report.i2c0_addrs,
++						sizeof(g_report.i2c0_addrs),
++						tag);
++				}
++			}
++		}
++	}
 +	if ((saved_mux & 0x000fU) != 0x0005U)
 +		rk_clrsetreg(PMUGRF_GPIO0_IOMUX(1), 0x000fU,
 +			     saved_mux & 0x000fU);
