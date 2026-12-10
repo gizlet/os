@@ -985,7 +985,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    fn read_http_request(sock: &mut std::net::TcpStream) {
+    fn read_http_request(sock: &mut std::net::TcpStream) -> String {
         use std::io::Read;
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
@@ -1009,12 +1009,13 @@ mod tests {
                     }
                 }
             }
-            if let (Some(h_end), Some(len)) = (header_end, content_len) {
-                if buf.len() >= h_end + len {
+            if let Some(h_end) = header_end {
+                if buf.len() >= h_end + content_len.unwrap_or(0) {
                     break;
                 }
             }
         }
+        String::from_utf8_lossy(&buf).into_owned()
     }
 
     #[test]
@@ -1055,18 +1056,22 @@ mod tests {
         let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let req_count_srv = Arc::clone(&req_count);
         let server = thread::spawn(move || {
-            for stream in listener.incoming().take(2) {
+            for stream in listener.incoming().take(4) {
                 let Ok(mut s) = stream else { break };
-                let idx = req_count_srv.fetch_add(1, Ordering::AcqRel);
-                read_http_request(&mut s);
-                // Deliberately stall the FIRST transcription longer than the second.
-                if idx == 0 {
-                    thread::sleep(Duration::from_millis(80));
-                }
-                let json = if idx == 0 {
-                    r#"{"text":"first "}"#
+                let raw = read_http_request(&mut s);
+                let json = if raw.starts_with("GET /models ") {
+                    r#"{"object":"list","data":[{"id":"openai/whisper-1","types":["transcription"]}]}"#
                 } else {
-                    r#"{"text":"second"}"#
+                    let idx = req_count_srv.fetch_add(1, Ordering::AcqRel);
+                    // Deliberately stall the FIRST transcription longer than the second.
+                    if idx == 0 {
+                        thread::sleep(Duration::from_millis(80));
+                    }
+                    if idx == 0 {
+                        r#"{"text":"first "}"#
+                    } else {
+                        r#"{"text":"second"}"#
+                    }
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1239,9 +1244,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
-            if let Some(mut s) = listener.incoming().next().transpose().unwrap() {
-                read_http_request(&mut s);
-                let json = r#"{"text":"first remote"}"#;
+            for stream in listener.incoming().take(2) {
+                let Ok(mut s) = stream else { break };
+                let raw = read_http_request(&mut s);
+                let json = if raw.starts_with("GET /models ") {
+                    r#"{"object":"list","data":[{"id":"openai/whisper-1","types":["transcription"]}]}"#
+                } else {
+                    r#"{"text":"first remote"}"#
+                };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     json.len(),

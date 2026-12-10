@@ -473,21 +473,62 @@ fn ensure_compatible_volume_listener() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-pub fn send_volume_cmd(cmd: u8) {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(sock) = UnixDatagram::unbound() {
-            if let Ok(addr) = SocketAddr::from_abstract_name(VOLUME_CMD_SOCKET_NAME) {
-                if sock.send_to_addr(&[cmd], &addr).is_ok() {
-                    return;
-                }
-                if ensure_compatible_volume_listener() {
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VolumeSendStatus {
+    Sent,
+    QueueFull,
+    NoListener,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_volume_send(res: std::io::Result<usize>) -> VolumeSendStatus {
+    match res {
+        Ok(_) => VolumeSendStatus::Sent,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.raw_os_error() == Some(libc::ENOBUFS) =>
+        {
+            VolumeSendStatus::QueueFull
+        }
+        Err(_) => VolumeSendStatus::NoListener,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_volume_listener_recovery(cmd: u8) {
+    let _ = std::thread::Builder::new()
+        .name("gizlet-vol-recover".into())
+        .spawn(move || {
+            if ensure_compatible_volume_listener() {
+                if let (Ok(sock), Ok(addr)) = (
+                    UnixDatagram::unbound(),
+                    SocketAddr::from_abstract_name(VOLUME_CMD_SOCKET_NAME),
+                ) {
+                    let _ = sock.set_nonblocking(true);
                     for _ in 0..16 {
-                        if sock.send_to_addr(&[cmd], &addr).is_ok() {
+                        if matches!(
+                            classify_volume_send(sock.send_to_addr(&[cmd], &addr)),
+                            VolumeSendStatus::Sent | VolumeSendStatus::QueueFull
+                        ) {
                             return;
                         }
                         std::thread::sleep(Duration::from_millis(15));
                     }
+                }
+            }
+        });
+}
+
+pub fn send_volume_cmd(cmd: u8) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(sock) = UnixDatagram::unbound() {
+            let _ = sock.set_nonblocking(true);
+            if let Ok(addr) = SocketAddr::from_abstract_name(VOLUME_CMD_SOCKET_NAME) {
+                match classify_volume_send(sock.send_to_addr(&[cmd], &addr)) {
+                    VolumeSendStatus::Sent | VolumeSendStatus::QueueFull => {}
+                    VolumeSendStatus::NoListener => spawn_volume_listener_recovery(cmd),
                 }
             }
         }
@@ -1703,5 +1744,40 @@ mod tests {
             find_active_volume_service_from_units("  gizlet-bt-remote.service loaded active running\n"),
             None
         );
+    }
+
+    #[test]
+    fn nonblocking_volume_send_drops_cleanly_when_queue_full_or_missing() {
+        let dir = std::env::temp_dir().join(format!("gizlet-vol-nonblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("vol.sock");
+
+        // No listener bound -> reports NoListener immediately.
+        let sender = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        assert_eq!(
+            classify_volume_send(sender.send_to(b"U", &sock_path)),
+            VolumeSendStatus::NoListener
+        );
+
+        // Bind a receiver without draining -> fills queue quickly and returns QueueFull nonblockingly.
+        let _receiver = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
+        let mut saw_sent = false;
+        let mut saw_full = false;
+        let payload = [b'U'; 1024];
+        for _ in 0..4096 {
+            match classify_volume_send(sender.send_to(&payload, &sock_path)) {
+                VolumeSendStatus::Sent => saw_sent = true,
+                VolumeSendStatus::QueueFull => {
+                    saw_full = true;
+                    break;
+                }
+                VolumeSendStatus::NoListener => break,
+            }
+        }
+        assert!(saw_sent);
+        assert!(saw_full, "nonblocking datagram must yield QueueFull instead of blocking");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -496,12 +496,20 @@ impl System {
         )
     }
 
-    /// Detects devices and starts both fast and slow workers. `storage_root` is the folder whose disk is reported.
+    /// Detects devices on the initialization worker and starts both fast and slow workers. `storage_root` is the folder whose disk is reported.
     pub fn start(storage_root: PathBuf) -> System {
-        Self::start_with_devices(Devices::detect(), storage_root)
+        Self::start_with_detector(Devices::detect, storage_root)
     }
 
+    #[cfg(test)]
     fn start_with_devices(devices: Devices, storage_root: PathBuf) -> System {
+        Self::start_with_detector(move || devices, storage_root)
+    }
+
+    fn start_with_detector(
+        detect: impl FnOnce() -> Devices + Send + 'static,
+        storage_root: PathBuf,
+    ) -> System {
         let (fast_tx, fast_rx) = mpsc::channel::<FastCmd>();
         let (slow_tx, slow_rx) = mpsc::channel::<SlowEnvelope>();
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
@@ -511,7 +519,7 @@ impl System {
             .name("system-init".into())
             .spawn(move || {
                 start_workers_tagged(
-                    devices,
+                    detect(),
                     storage_root,
                     fast_rx,
                     slow_rx,
@@ -1567,5 +1575,25 @@ mod tests {
             Event::BtPasskey(Some(BtPasskey { address, passkey, .. }))
             if address == "AA:00:00:00:00:02" && passkey == "654321"
         )));
+    }
+
+    #[test]
+    fn start_runs_device_detection_on_worker_without_blocking_caller() {
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let started_worker = Arc::clone(&started);
+        let release_worker = Arc::clone(&release);
+        let sys = System::start_with_detector(
+            move || {
+                started_worker.wait();
+                release_worker.wait();
+                fake::devices()
+            },
+            std::env::temp_dir(),
+        );
+        // Caller reaches here BEFORE `detect()` finishes, proving UI startup is unblocked.
+        started.wait();
+        release.wait();
+        drop(sys);
     }
 }
