@@ -128,6 +128,7 @@ fn run_atvv_supervisor(
 ) {
     let mut text_session: Option<u64> = None;
     let mut screen_off = false;
+    let dictation_worker = DictationWorker::spawn(crate::ai::BASE_URL.to_string(), Arc::clone(&emit_event));
 
     loop {
         if drain_control_only(&cmd_rx, &mut cfg, &mut text_session, &mut screen_off) {
@@ -140,16 +141,21 @@ fn run_atvv_supervisor(
             &mut screen_off,
             &cmd_rx,
             &atvv_macs,
+            &dictation_worker,
             &emit_event,
         ) {
             if err == SessionExit::Shutdown {
+                drop(dictation_worker);
                 return;
             }
             if let Ok(mut set) = atvv_macs.write() {
                 set.clear();
             }
             match cmd_rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(AtvvCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Ok(AtvvCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    drop(dictation_worker);
+                    return;
+                }
                 Ok(AtvvCmd::ConfigChanged(c)) => cfg = c,
                 Ok(AtvvCmd::SetTextMode { active, session_id }) => {
                     text_session = active.then_some(session_id);
@@ -159,8 +165,80 @@ fn run_atvv_supervisor(
                 | Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         } else {
+            drop(dictation_worker);
             return;
         }
+    }
+}
+
+struct DictationJob {
+    samples: Vec<i16>,
+    session_id: Option<u64>,
+}
+
+struct DictationWorker {
+    tx: mpsc::Sender<DictationJob>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl DictationWorker {
+    fn spawn(base_url: String, emit: Arc<dyn Fn(DaemonEvent) + Send + Sync>) -> Self {
+        let (tx, rx) = mpsc::channel::<DictationJob>();
+        let join = thread::Builder::new()
+            .name("gizlet-bt-dictate".into())
+            .spawn(move || run_dictation_worker(&base_url, rx, emit))
+            .ok();
+        Self { tx, join }
+    }
+
+    fn enqueue(&self, samples: Vec<i16>, session_id: Option<u64>) {
+        let _ = self.tx.send(DictationJob { samples, session_id });
+    }
+}
+
+impl Drop for DictationWorker {
+    fn drop(&mut self) {
+        let (dummy_tx, _) = mpsc::channel();
+        let _ = std::mem::replace(&mut self.tx, dummy_tx);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn run_dictation_worker(
+    base_url: &str,
+    rx: mpsc::Receiver<DictationJob>,
+    emit: Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+) {
+    let mut pending: Option<DictationJob> = rx.recv().ok();
+    while let Some(job) = pending {
+        match dictation::transcribe_samples(base_url, &job.samples) {
+            Ok(text) if !text.is_empty() => {
+                emit(DaemonEvent::Dictation {
+                    text,
+                    session_id: job.session_id,
+                });
+            }
+            Ok(_) => {}
+            Err(err) => {
+                emit(DaemonEvent::DictationError {
+                    code: err.code,
+                    message: err.message,
+                    session_id: job.session_id,
+                });
+            }
+        }
+        pending = match rx.try_recv() {
+            Ok(next) => Some(next),
+            Err(_) => {
+                emit(DaemonEvent::VoiceState {
+                    state: "idle".into(),
+                    level: 0.0,
+                });
+                rx.recv().ok()
+            }
+        };
     }
 }
 
@@ -197,6 +275,7 @@ fn run_atvv_dbus_session(
     screen_off: &mut bool,
     cmd_rx: &mpsc::Receiver<AtvvCmd>,
     atvv_macs: &Arc<RwLock<HashSet<String>>>,
+    dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
 ) -> Result<(), SessionExit> {
     let mut conn = Connection::connect_system(true).map_err(|_| SessionExit::Reconnect)?;
@@ -252,7 +331,7 @@ fn run_atvv_dbus_session(
                 AtvvCmd::SetScreenOff(s) => {
                     *screen_off = s;
                     if s {
-                        stop_capture(&mut conn, &devices, &mut capture, &aloop, emit_event);
+                        stop_capture(&mut conn, &devices, &mut capture, &aloop, dictation_worker, emit_event);
                     }
                 }
                 AtvvCmd::KeyVoicePress { mac } => {
@@ -274,7 +353,7 @@ fn run_atvv_dbus_session(
                 AtvvCmd::KeyVoiceRelease { mac } => {
                     let mac = canonical_mac(&mac);
                     if capture.as_ref().is_some_and(|c| c.mac == mac && c.ptt_held) {
-                        stop_capture(&mut conn, &devices, &mut capture, &aloop, emit_event);
+                        stop_capture(&mut conn, &devices, &mut capture, &aloop, dictation_worker, emit_event);
                     }
                 }
             }
@@ -300,7 +379,7 @@ fn run_atvv_dbus_session(
 
         if let Some(ref c) = capture {
             if c.started_at.elapsed() >= Duration::from_secs(MAX_RECORD_SECS) {
-                stop_capture(&mut conn, &devices, &mut capture, &aloop, emit_event);
+                stop_capture(&mut conn, &devices, &mut capture, &aloop, dictation_worker, emit_event);
             }
         }
 
@@ -363,6 +442,7 @@ fn run_atvv_dbus_session(
                                             cfg,
                                             *text_session,
                                             *screen_off,
+                                            dictation_worker,
                                             emit_event,
                                         );
                                     }
@@ -669,6 +749,7 @@ fn handle_ctl_packet(
     cfg: &RemoteConfig,
     text_session: Option<u64>,
     screen_off: bool,
+    dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
 ) {
     let Some(ev) = parse_ctl_notification(data) else {
@@ -700,7 +781,7 @@ fn handle_ctl_packet(
         }
         CtlEvent::AudioStop { .. } => {
             if capture.as_ref().is_some_and(|c| c.mac == dev.mac) {
-                stop_capture(conn, devices, capture, aloop, emit_event);
+                stop_capture(conn, devices, capture, aloop, dictation_worker, emit_event);
             }
         }
         CtlEvent::MicOpenError(_) | CtlEvent::Unknown(_) => {}
@@ -777,6 +858,7 @@ fn stop_capture(
     devices: &HashMap<String, GattChars>,
     capture: &mut Option<ActiveCapture>,
     aloop: &Option<(String, AloopWriter)>,
+    dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
 ) {
     let Some(cap) = capture.take() else {
@@ -793,31 +875,7 @@ fn stop_capture(
             state: "transcribing".into(),
             level: 0.0,
         });
-        let emit = Arc::clone(emit_event);
-        let samples = cap.dictation_pcm;
-        let session_id = cap.session_id;
-        thread::Builder::new()
-            .name("gizlet-bt-dictate".into())
-            .spawn(move || {
-                match dictation::transcribe_samples(crate::ai::BASE_URL, &samples) {
-                    Ok(text) if !text.is_empty() => {
-                        emit(DaemonEvent::Dictation { text, session_id });
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        emit(DaemonEvent::DictationError {
-                            code: err.code,
-                            message: err.message,
-                            session_id,
-                        });
-                    }
-                }
-                emit(DaemonEvent::VoiceState {
-                    state: "idle".into(),
-                    level: 0.0,
-                });
-            })
-            .ok();
+        dictation_worker.enqueue(cap.dictation_pcm, cap.session_id);
     } else {
         emit_event(DaemonEvent::VoiceState {
             state: "idle".into(),
@@ -858,5 +916,75 @@ mod tests {
         // Second remote's ADPCM audio must be queued into the shared loopback writer.
         assert!(queue.lock().unwrap().next_frame(&mut out));
         assert!(out.iter().any(|&s| s != 0));
+    }
+
+    #[test]
+    fn preserves_utterance_order_across_overlapping_transcriptions() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        let server = thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut s) = stream else { break };
+                let idx = req_count_srv.fetch_add(1, Ordering::AcqRel);
+                let mut buf = [0u8; 4096];
+                let mut total = 0usize;
+                loop {
+                    let n = s.read(&mut buf[total..]).unwrap_or(0);
+                    total += n;
+                    if n == 0 || total >= buf.len() {
+                        break;
+                    }
+                    // Look for multipart terminator (`--`) past headers
+                    if buf[..total].windows(5).any(|w| w == b"--\r\n") {
+                        break;
+                    }
+                }
+                // Deliberately stall the FIRST transcription longer than the second.
+                if idx == 0 {
+                    thread::sleep(Duration::from_millis(80));
+                }
+                let json = if idx == 0 {
+                    r#"{"text":"first "}"#
+                } else {
+                    r#"{"text":"second"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let events = Arc::new(Mutex::new(Vec::<DaemonEvent>::new()));
+        let events_cb = Arc::clone(&events);
+        let worker = DictationWorker::spawn(
+            format!("http://127.0.0.1:{port}"),
+            Arc::new(move |ev| events_cb.lock().unwrap().push(ev)),
+        );
+        worker.enqueue(vec![100i16; 4000], Some(99));
+        worker.enqueue(vec![200i16; 4000], Some(99));
+        drop(worker); // joins worker cleanly until both finish
+        let _ = server.join();
+
+        let captured = events.lock().unwrap();
+        let texts: Vec<&str> = captured
+            .iter()
+            .filter_map(|e| match e {
+                DaemonEvent::Dictation { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["first", "second"]);
+        assert!(matches!(
+            captured.last(),
+            Some(DaemonEvent::VoiceState { state, .. }) if state == "idle"
+        ));
     }
 }

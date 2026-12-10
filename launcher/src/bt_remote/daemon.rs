@@ -377,12 +377,118 @@ fn volume_cmd_for_target(target: RemoteTarget, is_repeat: bool) -> Option<u8> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn find_active_volume_service_from_units(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let unit = line.split_whitespace().next()?;
+        (unit.starts_with("gizlet-volume-keys@") && unit.ends_with(".service"))
+            .then(|| unit.to_string())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn find_gpio_volume_keys_node() -> Option<String> {
+    for entry in fs::read_dir("/sys/class/input").ok()?.flatten() {
+        let fname = entry.file_name();
+        let Some(ev_name) = fname.to_str() else { continue };
+        if !ev_name.starts_with("event") {
+            continue;
+        }
+        let Ok(dev_name) = fs::read_to_string(entry.path().join("device/name")) else {
+            continue;
+        };
+        if dev_name.trim() == "gpio-keys-vol" {
+            return Some(format!("/dev/input/{ev_name}"));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_compatible_volume_listener() -> bool {
+    use std::process::{Command, Stdio};
+    static LAST_RECOVERY: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST_RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
+
+    // Prefer restarting the active udev-bound unit so `/usr/lib/gizlet/launcher-release start --volume-keys ...`
+    // re-execs with the OTA/trial candidate CLI that binds `@gizlet-volume-cmd`.
+    let active_unit = Command::new("systemctl")
+        .args(["list-units", "--type=service", "--state=active", "--no-legend", "--plain", "gizlet-volume-keys@*.service"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| find_active_volume_service_from_units(&String::from_utf8_lossy(&o.stdout)));
+
+    if let Some(unit) = active_unit {
+        let _ = Command::new("systemctl")
+            .args(["restart", &unit])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return true;
+    }
+
+    let ota_active = Command::new("systemctl")
+        .args(["is-active", "--quiet", "gizlet-ota-volume-keys.service"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if ota_active {
+        let _ = Command::new("systemctl")
+            .args(["restart", "gizlet-ota-volume-keys.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return true;
+    }
+
+    let node = find_gpio_volume_keys_node().unwrap_or_else(|| "-".into());
+    let release_runner = Path::new("/usr/lib/gizlet/launcher-release");
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
+        "--quiet",
+        "--collect",
+        "--unit=gizlet-ota-volume-keys",
+        "--property=Restart=on-failure",
+        "--property=RestartSec=2",
+    ]);
+    if release_runner.is_file() {
+        cmd.arg(release_runner).args(["start", "--volume-keys", &node]);
+    } else if let Ok(self_exe) = std::env::current_exe() {
+        cmd.arg(self_exe).args(["--volume-keys", &node]);
+    } else {
+        cmd.args(["/usr/bin/gizlet", "--volume-keys", &node]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn send_volume_cmd(cmd: u8) {
     #[cfg(target_os = "linux")]
     {
         if let Ok(sock) = UnixDatagram::unbound() {
             if let Ok(addr) = SocketAddr::from_abstract_name(VOLUME_CMD_SOCKET_NAME) {
-                let _ = sock.send_to_addr(&[cmd], &addr);
+                if sock.send_to_addr(&[cmd], &addr).is_ok() {
+                    return;
+                }
+                if ensure_compatible_volume_listener() {
+                    for _ in 0..16 {
+                        if sock.send_to_addr(&[cmd], &addr).is_ok() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                }
             }
         }
     }
@@ -1581,5 +1687,20 @@ mod tests {
         assert_eq!(role2, None);
         assert_eq!(grabs, vec![true, false, true, false]);
         assert!(eff2.is_empty());
+    }
+
+    #[test]
+    fn finds_active_udev_volume_keys_service_unit() {
+        let out = "\
+  gizlet-bt-remote.service loaded active running Gizlet Bluetooth remote\n\
+  gizlet-volume-keys@event1.service loaded active running Adjust system volume from event1\n";
+        assert_eq!(
+            find_active_volume_service_from_units(out).as_deref(),
+            Some("gizlet-volume-keys@event1.service")
+        );
+        assert_eq!(
+            find_active_volume_service_from_units("  gizlet-bt-remote.service loaded active running\n"),
+            None
+        );
     }
 }
