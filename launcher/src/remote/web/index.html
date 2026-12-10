@@ -25,6 +25,13 @@
       <button type="button" role="tab" data-tab="logs" data-t="tabLogs"></button>
     </nav>
     <div class="live"><i></i><span id="vers"></span></div>
+    <div class="acctw">
+      <button type="button" class="acct" id="acct" hidden aria-haspopup="menu" aria-expanded="false" aria-controls="amenu" data-ta="acctTitle"><span class="av" id="acctAv"></span><span class="an" id="acctName"></span><span data-i="chev" data-s="14"></span></button>
+      <div class="amenu" id="amenu" role="menu" hidden>
+        <div class="who"><b id="amWho"></b><span id="amWhen"></span></div>
+        <button type="button" class="mi" id="amOut" role="menuitem" data-t="disconnectBrowser"></button>
+      </div>
+    </div>
   </header>
 
   <!-- files -->
@@ -125,6 +132,15 @@
     <p class="lead small" id="offUp" data-t="offUploads" hidden></p>
     <button type="button" class="fbtn pri big" id="retry" data-t="retry"></button>
     <p class="phint" data-t="offAuto"></p>
+  </div>
+</div>
+
+<div class="screen over gone" id="gone" hidden>
+  <div class="card" role="alertdialog" aria-labelledby="goneTitle">
+    <span class="offic" data-i="globeoff" data-s="30"></span>
+    <h1 id="goneTitle" data-t="goneTitle"></h1>
+    <p class="lead" data-t="goneBody"></p>
+    <a class="fbtn pri big" id="goneAgain" href="/" data-t="signInAgain"></a>
   </div>
 </div>
 

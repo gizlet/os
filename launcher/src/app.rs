@@ -248,10 +248,16 @@ pub enum ItemId {
     UsbRefresh,
     Ssh,
     SshPassword,
-    /// Remote Connection's web page, on or off.
+    /// Remote Connection's Wi-Fi Access, on or off.
     RemoteWeb,
     /// Shows the web page's address as a QR code over the whole screen.
     RemoteQr,
+    /// A computer or browser connected over Wi-Fi, by the service's id: asks to disconnect it.
+    RemoteClient(String),
+    /// Goes to Settings → Wi-Fi, while Wi-Fi Access waits for a network.
+    RemoteWifi,
+    /// Browser Access: whether browsers may sign in too, over plain HTTP.
+    RemoteBrowsers,
     Brightness,
     Theme,
     SleepAfter,
@@ -428,6 +434,8 @@ pub enum DialogAction {
     PrinterRemoveAsk(String),
     PrinterRemove(String),
     PrintCancel(u32),
+    /// Ends the session of the computer or browser with this id.
+    RemoteDisconnect(String),
     Close,
 }
 
@@ -1286,7 +1294,7 @@ impl App {
             || (self.page() == Page::Settings && match self.focused_category() {
                 Category::Network => self.source_work.is_some(),
                 Category::Account => self.ai.busy() || self.store.signing_in.is_some(),
-                Category::Ssh => self.remote.busy(),
+                Category::Ssh => self.remote.busy() && self.store.account.is_some(),
                 Category::Display => self.cast.scanning || self.cast.busy || self.cast.is_connecting() || self.cast.status.phase == CastPhase::Reconnecting,
                 Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site()),
                 _ => false,
@@ -2834,7 +2842,13 @@ impl App {
                     self.toast(key.fmt(l, &[&name]));
                 }
                 Note::Failed(error) => self.toast(store_error(l, &error)),
-                Note::SignedIn(who) => self.toast(T::StoreSignedIn.fmt(l, &[&who])),
+                Note::SignedIn(who) => {
+                    self.toast(T::StoreSignedIn.fmt(l, &[&who]));
+                    // Wi-Fi Access is on once the handheld is signed in, until switched off.
+                    if cfg!(feature = "gizlet-os") {
+                        self.remote.set(true);
+                    }
+                }
                 Note::SignInFailed(error) => self.toast(match error.code() {
                     Some("expired_token") => T::StoreSignInExpired.get(l).to_string(),
                     Some("access_denied") => T::StoreSignInDenied.get(l).to_string(),
@@ -3723,6 +3737,24 @@ impl App {
                     self.revision += 1;
                 }
             }
+            ItemId::RemoteClient(id) => {
+                if let Some(client) = self.remote.clients.iter().find(|c| c.id == *id) {
+                    let title = T::RemoteDisconnectAsk.fmt(self.lang(), &[&client.label()]);
+                    let buttons = vec![(self.t(T::RemoteDisconnect).into(), DialogAction::RemoteDisconnect(id.clone())), (self.t(T::Cancel).into(), DialogAction::Close)];
+                    self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+                }
+            }
+            ItemId::RemoteBrowsers => {
+                if let Err(error) = self.remote.set_browsers(!current) {
+                    self.toast(T::Failed.fmt(self.lang(), &[&error]));
+                }
+                self.revision += 1;
+            }
+            ItemId::RemoteWifi => {
+                self.focus.category = self.categories().iter().position(|c| *c == Category::Wifi).unwrap_or(self.focus.category);
+                self.focus.item = 0;
+                self.revision += 1;
+            }
             ItemId::ServiceSettings(id) => self.open_service_settings(id),
             ItemId::PackageOpen(id) => self.launch(id),
             ItemId::PackageStorePage(repo) => {
@@ -4073,6 +4105,12 @@ impl App {
                         }
                         DialogAction::PrinterRemove(name) => self.print_op(printers::Op::Remove(name), self.t(T::PrintRemove).into()),
                         DialogAction::PrintCancel(id) => self.print_op(printers::Op::Cancel(id), self.t(T::PrintCancelJob).into()),
+                        DialogAction::RemoteDisconnect(id) => {
+                            if let Err(error) = self.remote.disconnect(&id) {
+                                self.toast(T::Failed.fmt(self.lang(), &[&error]));
+                            }
+                            self.revision += 1;
+                        }
                         DialogAction::Close => {}
                     }
                     return;
@@ -4313,17 +4351,7 @@ impl App {
     fn account_settings(&self) -> Vec<Item> {
         let mut items = vec![Item::section(self.t(T::StoreAccount))];
         match (&self.store.signing_in, &self.store.account) {
-            (Some(signing_in), _) => {
-                match &signing_in.code {
-                    None => items.push(Item::new(ItemId::None, self.t(T::StoreSignInStarting), ItemValue::Busy)),
-                    Some(code) => {
-                        items.push(Item::new(ItemId::None, self.t(T::StoreSignInOpen), ItemValue::WideInfo(code.address().into())));
-                        items.push(Item::new(ItemId::None, self.t(T::StoreSignInCode), ItemValue::WideInfo(code.user_code.clone())));
-                        items.push(Item::new(ItemId::None, self.t(T::StoreSignInWaiting), ItemValue::Busy));
-                    }
-                }
-                items.push(Item::new(ItemId::StoreSignInCancel, self.t(T::StoreSignInCancel), ItemValue::Button));
-            }
+            (Some(_), _) => self.sign_in_items(&mut items),
             (None, Some(account)) => {
                 items.push(Item::new(ItemId::None, self.t(T::StoreSignedInAs), ItemValue::WideInfo(account.label().into())));
                 if !account.name.trim().is_empty() && !account.email.is_empty() {
@@ -4338,6 +4366,21 @@ impl App {
         }
         self.ai_items(&mut items);
         items
+    }
+
+    /// A sign-in under way: where to enter the code, the code, and Cancel.
+    /// The same in Settings → Gizlet Account and Remote Connection.
+    fn sign_in_items(&self, items: &mut Vec<Item>) {
+        let Some(signing_in) = &self.store.signing_in else { return };
+        match &signing_in.code {
+            None => items.push(Item::new(ItemId::None, self.t(T::StoreSignInStarting), ItemValue::Busy)),
+            Some(code) => {
+                items.push(Item::new(ItemId::None, self.t(T::StoreSignInOpen), ItemValue::WideInfo(code.address().into())));
+                items.push(Item::new(ItemId::None, self.t(T::StoreSignInCode), ItemValue::WideInfo(code.user_code.clone())));
+                items.push(Item::new(ItemId::None, self.t(T::StoreSignInWaiting), ItemValue::Busy));
+            }
+        }
+        items.push(Item::new(ItemId::StoreSignInCancel, self.t(T::StoreSignInCancel), ItemValue::Button));
     }
 
     fn ai_items(&self, items: &mut Vec<Item>) {
@@ -4418,11 +4461,24 @@ impl App {
         self.remote.addresses(ip.as_deref(), name)
     }
 
-    /// Settings → Remote Connection's web page: the switch, then its state and addresses.
+    /// Settings → Remote Connection's Wi-Fi Access: signed out, a way to sign
+    /// in; signed in, the switch, the account, the addresses and who is connected.
     fn remote_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
         let t = |k: T| self.t(k).to_string();
+        let lang = self.lang();
         items.push(Item::section(t(T::RemoteSection)));
+        if self.store.signing_in.is_some() {
+            self.sign_in_items(items);
+            return;
+        }
+        let Some(account) = &self.store.account else {
+            items.push(Item::new(ItemId::StoreSignIn, t(T::StoreSignIn), ItemValue::Button));
+            items.push(Item::info(t(T::BatteryState), t(T::RemoteNeedsSignIn)));
+            items.push(Item::notice(t(T::RemoteAbout), ""));
+            return;
+        };
         items.push(Item::new(ItemId::RemoteWeb, t(T::RemoteWeb), ItemValue::Toggle(self.remote.on())));
+        items.push(Item::info(t(T::RemoteAccount), account.label().to_string()));
         if !self.remote.on() {
             items.push(Item::notice(t(T::RemoteAbout), ""));
             return;
@@ -4434,15 +4490,40 @@ impl App {
         let addresses = self.remote_addresses();
         if addresses.is_empty() {
             items.push(Item::info(t(T::BatteryState), t(T::RemoteNoNetwork)));
-        } else {
-            items.push(Item::info(t(T::BatteryState), t(T::SshRunning)));
+            items.push(Item::new(ItemId::RemoteWifi, t(T::StoreWifi), ItemValue::Button));
+            return;
+        }
+        // Computers find the handheld themselves; browsers, over plain HTTP, only once allowed.
+        items.push(Item::new(ItemId::RemoteBrowsers, t(T::RemoteBrowsers), ItemValue::Toggle(self.remote.browsers)));
+        if self.remote.browsers {
             for (i, address) in addresses.iter().enumerate() {
                 items.push(Item::info(if i == 0 { t(T::RemoteAddress) } else { String::new() }, address.clone()));
             }
             items.push(Item::new(ItemId::RemoteQr, t(T::RemoteQr), ItemValue::Info(t(T::RemoteQrHint))));
+            items.push(Item::notice(T::RemoteWarning.fmt(lang, &[account.label()]), t(T::RemoteBrowsersRisk)));
+        } else {
+            items.push(Item::notice(t(T::RemoteBrowsersOff), ""));
         }
         let _ = snap;
-        items.push(Item::notice(t(T::RemoteWarning), ""));
+        if !self.remote.clients.is_empty() {
+            items.push(Item::section(t(T::RemoteConnected)));
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            for client in &self.remote.clients {
+                let kind = match client.kind {
+                    gizlet_launcher::remote::lan::ClientKind::Desktop => t(T::RemoteComputer),
+                    gizlet_launcher::remote::lan::ClientKind::Browser => t(T::RemoteBrowser),
+                };
+                let ago = now.saturating_sub(client.last);
+                let when = if ago < 60 {
+                    t(T::RemoteJustNow)
+                } else if ago < 3600 {
+                    T::RemoteMinutesAgo.fmt(lang, &[&(ago / 60).to_string()])
+                } else {
+                    T::RemoteHoursAgo.fmt(lang, &[&(ago / 3600).to_string()])
+                };
+                items.push(Item::new(ItemId::RemoteClient(client.id.clone()), client.label(), ItemValue::Info(format!("{kind} · {when}"))));
+            }
+        }
     }
 
     /// Keeps the web page's state current, and tells what it installed or removed.
@@ -4454,7 +4535,7 @@ impl App {
         if let Some(error) = polled.failure {
             self.toast(T::Failed.fmt(self.lang(), &[&error]));
         }
-        if self.remote.qr && (self.page() != Page::Settings || self.remote_addresses().is_empty()) {
+        if self.remote.qr && (self.page() != Page::Settings || self.remote_addresses().is_empty() || !self.remote.browsers) {
             self.remote.qr = false;
         }
         if let Some(notice) = polled.notice {
@@ -4466,6 +4547,13 @@ impl App {
                 NoticeEvent::Uninstalled => T::RemoteUninstalled.fmt(lang, &[&notice.name]),
                 NoticeEvent::Runtime => self.t(T::RemoteRuntime).to_string(),
                 NoticeEvent::Launcher => T::RemoteLauncher.fmt(lang, &[&notice.name]),
+                NoticeEvent::Connected => T::RemoteClientConnected.fmt(lang, &[&notice.name]),
+                NoticeEvent::SignedOut => {
+                    // The service found gizlet.io signed the handheld out: so does the Launcher.
+                    self.store.forget_account();
+                    self.revision += 1;
+                    self.t(T::RemoteSignedOutOnSite).to_string()
+                }
             };
             self.toast(text);
             if matches!(notice.event, NoticeEvent::Installed | NoticeEvent::Updated | NoticeEvent::Uninstalled) {
@@ -5475,7 +5563,7 @@ mod tests {
         assert!(app.settings_items(Category::Account).contains(&sign_in));
 
         // Approved.
-        let mae = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), expires_at: None };
+        let mae = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), user_id: "u-mae".into(), expires_at: None };
         let account = mae.clone();
         app.store.sign_in_with(move |_, show, _| {
             show(code);
@@ -5889,7 +5977,8 @@ mod tests {
     }
 
     #[test]
-    fn remote_connection_puts_the_web_page_above_ssh() {
+    fn remote_connection_puts_wifi_access_above_ssh_for_the_signed_in_account() {
+        use gizlet_launcher::store::Account;
         let prefix = test_prefix("remote");
         let mut app = App::with_prefix(prefix.clone(), None);
         // The system's own reports would replace the address this test gives.
@@ -5902,10 +5991,27 @@ mod tests {
         };
         online(&mut app);
         assert_eq!(app.t(Category::Ssh.title()), "Remote Connection");
+
+        // Signed out: only a way to sign in, which is the Store's.
+        let items = app.settings_items(Category::Ssh);
+        let sign_in = Item::new(ItemId::StoreSignIn, app.t(T::StoreSignIn), ItemValue::Button);
+        assert_eq!(items[..4], [
+            Item::section(app.t(T::RemoteSection)),
+            sign_in,
+            Item::info(app.t(T::BatteryState), app.t(T::RemoteNeedsSignIn)),
+            Item::notice(app.t(T::RemoteAbout), ""),
+        ]);
+        assert_eq!(items[4], Item::section(app.t(T::SshSection)), "SSH follows, as it was");
+        assert!(!items.iter().any(|item| item.id == ItemId::RemoteWeb), "no switch while signed out");
+
+        // Signed in: the switch and the account; on a computer it is off until switched on.
+        let mae = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), user_id: "u-mae".into(), expires_at: None };
+        // As a sign-in leaves it: the check the Launcher started with no longer counts.
+        app.store.forget_account();
+        app.store.account = Some(mae);
         let items = app.settings_items(Category::Ssh);
         let web = Item::new(ItemId::RemoteWeb, app.t(T::RemoteWeb), ItemValue::Toggle(false));
-        assert_eq!(items[..3], [Item::section(app.t(T::RemoteSection)), web.clone(), Item::notice(app.t(T::RemoteAbout), "")]);
-        assert_eq!(items[3], Item::section(app.t(T::SshSection)), "SSH follows, as it was");
+        assert_eq!(items[1..4], [web.clone(), Item::info(app.t(T::RemoteAccount), "Mae"), Item::notice(app.t(T::RemoteAbout), "")]);
 
         // Turned on, it is saved for the whole device and shows its addresses once it runs.
         app.activate(&web);
@@ -5914,15 +6020,23 @@ mod tests {
         assert!(gizlet_launcher::remote::RemoteSettings::load(&prefix).enabled);
         let run = gizlet_launcher::remote::run_dir(&prefix);
         std::fs::create_dir_all(&run).unwrap();
-        std::fs::write(run.join("remote.json"), format!(r#"{{"port":80,"pid":{}}}"#, std::process::id())).unwrap();
+        std::fs::write(run.join("remote.json"), format!(r#"{{"port":80,"tls_port":443,"pid":{}}}"#, std::process::id())).unwrap();
         app.time += 2.0;
         app.update(&Input::default(), 0.01);
         online(&mut app);
         assert!(app.remote.running());
+        // Computers find it themselves; browsers, over plain HTTP, only once Browser Access is on.
+        let items = app.settings_items(Category::Ssh);
+        let browsers = Item::new(ItemId::RemoteBrowsers, app.t(T::RemoteBrowsers), ItemValue::Toggle(false));
+        assert!(items.contains(&browsers) && items.contains(&Item::notice(app.t(T::RemoteBrowsersOff), "")));
+        assert!(!items.iter().any(|item| item.id == ItemId::RemoteQr), "no address for browsers yet");
+        app.activate(&browsers);
+        assert!(gizlet_launcher::remote::RemoteSettings::load(&prefix).browsers);
         let items = app.settings_items(Category::Ssh);
         assert!(items.contains(&Item::info(app.t(T::RemoteAddress), "http://192.168.1.23")));
         assert!(items.contains(&Item::info("", "http://gizlet-a1b2.local")));
-        assert!(items.contains(&Item::notice(app.t(T::RemoteWarning), "")));
+        assert!(items.contains(&Item::notice("Only computers and browsers signed in as Mae can open these addresses.", app.t(T::RemoteBrowsersRisk))));
+        assert!(!items.contains(&Item::section(app.t(T::RemoteConnected))), "nobody is connected yet");
         let qr = items.iter().find(|item| item.id == ItemId::RemoteQr).unwrap().clone();
 
         // A shows the address as a QR code over the page; B takes it away.
@@ -5933,11 +6047,54 @@ mod tests {
         assert!(!app.remote.qr);
         assert_eq!(app.page(), Page::Settings, "B closed only the QR code");
 
-        // What the page installs, the Launcher says.
+        // What the page installs, and who connects, the Launcher says.
         std::fs::write(run.join("remote-notice.json"), r#"{"seq":5,"event":"updated","name":"Overeaten"}"#).unwrap();
         app.time += 2.0;
         app.update(&Input::default(), 0.01);
         assert!(app.toasts.iter().any(|toast| toast.text == "Updated Overeaten"));
+        std::fs::write(run.join("remote-notice.json"), r#"{"seq":6,"event":"connected","name":"Mae's MacBook"}"#).unwrap();
+        app.time += 2.0;
+        app.update(&Input::default(), 0.01);
+        assert!(app.toasts.iter().any(|toast| toast.text == "Mae's MacBook connected"));
+
+        // Each client connected is a row; A on one asks, and Disconnect asks the service to end it.
+        let now = gizlet_launcher::remote::lan::unix_now();
+        let clients = serde_json::json!({ "clients": [
+            { "id": "0a1b2c3d4e5f6a7b", "kind": "desktop", "name": "Mae's MacBook", "address": "10.0.8.41", "since": now - 10, "last": now - 10 },
+            { "id": "1122334455667788", "kind": "browser", "name": "Safari", "address": "10.0.8.42", "since": now - 400, "last": now - 300 },
+        ] });
+        std::fs::write(run.join("remote-clients.json"), clients.to_string()).unwrap();
+        app.time += 2.0;
+        app.update(&Input::default(), 0.01);
+        let items = app.settings_items(Category::Ssh);
+        assert!(items.contains(&Item::section(app.t(T::RemoteConnected))));
+        let mac = Item::new(ItemId::RemoteClient("0a1b2c3d4e5f6a7b".into()), "Mae's MacBook", ItemValue::Info("Computer · just now".into()));
+        assert!(items.contains(&mac), "{items:?}");
+        assert!(items.contains(&Item::new(ItemId::RemoteClient("1122334455667788".into()), "Safari · 10.0.8.42", ItemValue::Info("Browser · 5 min ago".into()))));
+        app.activate(&mac);
+        let dialog = app.dialog.as_ref().unwrap();
+        assert_eq!(dialog.title, "Disconnect Mae's MacBook? It has to confirm with gizlet.io again to reconnect.");
+        assert_eq!(dialog.buttons[0].1, DialogAction::RemoteDisconnect("0a1b2c3d4e5f6a7b".into()));
+        app.dialog_input(&Input { pressed: vec![Action::A], ..Input::default() });
+        assert!(gizlet_launcher::remote::disconnect_dir(&prefix).join("0a1b2c3d4e5f6a7b").exists(), "the service is asked to end it");
+        assert!(!app.settings_items(Category::Ssh).contains(&mac), "gone from the list at once");
+
+        // Without a network, the way to Wi-Fi.
+        let mut snapshot = app.snapshot.take().unwrap();
+        snapshot.network.clear();
+        app.snapshot = Some(snapshot);
+        let items = app.settings_items(Category::Ssh);
+        assert!(items.contains(&Item::info(app.t(T::BatteryState), app.t(T::RemoteNoNetwork))));
+        let wifi = items.iter().find(|item| item.id == ItemId::RemoteWifi).unwrap().clone();
+        app.activate(&wifi);
+        assert_eq!(app.focused_category(), Category::Wifi);
+
+        // gizlet.io signed the handheld out: the Launcher says so and is signed out too.
+        std::fs::write(run.join("remote-notice.json"), r#"{"seq":7,"event":"signed_out","name":""}"#).unwrap();
+        app.time += 2.0;
+        app.update(&Input::default(), 0.01);
+        assert!(app.toasts.iter().any(|toast| toast.text == "Signed out on gizlet.io; Wi-Fi Access is off"));
+        assert!(app.store.account.is_none());
         let _ = std::fs::remove_dir_all(prefix);
     }
 

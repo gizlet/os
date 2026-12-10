@@ -61,7 +61,10 @@ const STR = {
     e_forbidden: '不允许：{msg}', e_not_found: '找不到了，可能已经被移动或删除', e_exists: '已经有同名的文件或文件夹', e_space: '空间不够',
     e_spaceNeed: '空间不够：需要 {need}，剩余 {free}', e_too_large: '这里是 {fs}，单个文件不能超过 {max}',
     e_name: '名字里有这个文件系统不允许的字符', e_nameFat: '名字里有 {fs} 不允许的字符：\\ : * ? " < > |',
-    e_offset: '上传位置对不上', e_invalid: '请求无效：{msg}', e_generic: '出错了（{status}）'
+    e_offset: '上传位置对不上', e_invalid: '请求无效：{msg}', e_generic: '出错了（{status}）',
+    acctTitle: '账号', acctLeft: v => '这个浏览器已连接，' + (v.h >= 1 ? v.h + ' 小时' : v.m + ' 分钟') + '后需要重新登录',
+    disconnectBrowser: '断开这个浏览器', goneTitle: '这个浏览器已断开',
+    goneBody: '掌机在设置里断开了它，或者 12 小时到期、掌机重启、掌机退出了 Gizlet 账号。', signInAgain: '重新登录'
   },
   en: {
     title: 'Remote Connection', tabFiles: 'Files', tabApps: 'Programs', tabSystem: 'System', tabLogs: 'Logs',
@@ -110,7 +113,10 @@ const STR = {
     e_forbidden: 'Not allowed: {msg}', e_not_found: 'Not found: it may have been moved or deleted', e_exists: 'Something with that name already exists', e_space: 'Not enough free space',
     e_spaceNeed: 'Not enough space: needs {need}, {free} free', e_too_large: 'This is {fs}: single files can be at most {max}',
     e_name: 'The name has characters this file system doesn’t allow', e_nameFat: 'The name has characters {fs} doesn’t allow: \\ : * ? " < > |',
-    e_offset: 'Upload position mismatch', e_invalid: 'Invalid request: {msg}', e_generic: 'Something went wrong ({status})'
+    e_offset: 'Upload position mismatch', e_invalid: 'Invalid request: {msg}', e_generic: 'Something went wrong ({status})',
+    acctTitle: 'Account', acctLeft: v => 'This browser is connected; sign in again in ' + (v.h >= 1 ? pl(v.h, 'hour') : pl(v.m, 'minute')),
+    disconnectBrowser: 'Disconnect This Browser', goneTitle: 'This browser was disconnected',
+    goneBody: 'The handheld disconnected it in Settings, or 12 hours passed, or the handheld restarted or signed out of its Gizlet account.', signInAgain: 'Sign In Again'
   }
 };
 const L = ZH ? STR.zh : STR.en;
@@ -239,7 +245,7 @@ function eta(sec) {
 
 /* ---------- state ---------- */
 const S = {
-  ready: false, tab: 'files', device: '', places: [], uploads: '/data/device/remote-uploads', sys: null,
+  me: null, ready: false, tab: 'files', device: '', places: [], uploads: '/data/device/remote-uploads', sys: null,
   path: [], entries: [], info: {}, loaded: false, seq: 0,
   sel: new Set(), hidden: store('gz.hidden') !== '0',
   editing: null, creating: false, editValue: null, focusEd: null, dirty: false,
@@ -266,6 +272,8 @@ async function api(method, url, body, o) {
   try { res = await fetch(url, init); text = await res.text(); }
   catch (e) { if (!o.quiet) setOffline(true); throw new NetError((e && e.message) || 'network'); }
   if (!o.keepOffline) setOffline(false);
+  // The session ended: the handheld disconnected this browser, or it ran out.
+  if (res.status === 401) { setGone(); throw new NetError('unauthorized'); }
   let data = null;
   if (text) try { data = JSON.parse(text); } catch (e) { /* not JSON */ }
   if (!res.ok) throw new HttpError(res.status, data);
@@ -319,6 +327,40 @@ function modal(o) {
 }
 const confirm2 = (title, body, ok, cls) => modal({title, body, cancel: false, buttons: [[t('cancel'), false], [ok, true, cls || 'pri']]}).then(r => r.val);
 
+/* ---------- the account this browser is signed in as ---------- */
+let gone = false;
+function setGone() {
+  if (gone) return;
+  gone = true;
+  setOffline(false);
+  logsClose();
+  $('amenu').hidden = true;
+  $('boot').hidden = true;
+  $('gone').hidden = false;
+  $('goneAgain').focus();
+}
+async function loadMe() {
+  try { S.me = await api('GET', '/lan/v1/me', undefined, {quiet: true}); } catch (e) { return; }
+  const name = (S.me && S.me.account) || '';
+  $('acct').hidden = !name;
+  $('acctAv').textContent = name ? Array.from(name)[0].toUpperCase() : '';
+  $('acctName').textContent = name;
+  $('amWho').textContent = name;
+  const left = Math.max(0, +S.me.expires_in || 0);
+  $('amWhen').textContent = t('acctLeft', {h: left >= 3600 ? Math.round(left / 3600) : 0, m: Math.max(1, Math.round(left / 60))});
+}
+function toggleMenu(open) {
+  const m = $('amenu');
+  m.hidden = open == null ? !m.hidden : !open;
+  $('acct').setAttribute('aria-expanded', String(!m.hidden));
+  if (!m.hidden) { loadMe(); $('amOut').focus(); }
+}
+async function disconnectBrowser() {
+  toggleMenu(false);
+  try { await api('DELETE', '/lan/v1/session'); } catch (e) { if (gone) return; }
+  setGone();
+}
+
 /* ---------- reaching the handheld ---------- */
 let offT = 0, retrying = false, rebooting = false;
 
@@ -332,6 +374,7 @@ async function start() {
   if (!S.ready) {
     S.ready = true;
     $('boot').hidden = true; $('app').hidden = false;
+    loadMe();
     route('replace');
     renderTray();
     pump();
@@ -352,6 +395,7 @@ function renderHead() {
 
 function setOffline(on, reboot) {
   const el = $('offline');
+  if (gone) on = false;
   if (on) {
     $('offUp').hidden = !ups.some(isActive);
     $('offTitle').textContent = t(reboot || rebooting ? 'rebooting' : 'offTitle');
@@ -1386,6 +1430,10 @@ function init() {
 
   document.querySelectorAll('#tabs button').forEach(b => { b.onclick = () => showTab(b.getAttribute('data-tab')); });
   $('retry').onclick = () => retry(false);
+  $('acct').onclick = ev => { ev.stopPropagation(); toggleMenu(); };
+  $('amOut').onclick = disconnectBrowser;
+  document.addEventListener('click', ev => { if (!$('amenu').hidden && !$('amenu').contains(ev.target)) toggleMenu(false); });
+  document.addEventListener('keydown', ev => { if (ev.key === 'Escape' && !$('amenu').hidden) { toggleMenu(false); $('acct').focus(); } });
   $('btnFiles').onclick = () => $('pickFiles').click();
   $('btnDir').onclick = () => $('pickDir').click();
   $('btnMkdir').onclick = () => startCreate();

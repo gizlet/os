@@ -1,19 +1,25 @@
 //! The service's HTTP server: hyper on one tokio thread, with file work,
 //! installs and commands on blocking threads.
 //!
-//! There is no sign-in: while the switch is on, anyone on the network may use
-//! every request. Web pages elsewhere cannot:
+//! It serves computers over HTTPS with the LAN key, and browsers over HTTP
+//! once Browser Access is on, and only the account the handheld is signed
+//! in to ([`super::lan`]):
+//! without a session every `/api/` request is refused (401), and `/` is the
+//! page that signs a browser in through gizlet.io. Web pages elsewhere
+//! cannot use a session either:
 //! - `Host` must name the handheld as no other site can: an IP address,
 //!   `localhost`, or its own name, alone or with `.local` (421 otherwise), so
 //!   a site that points its own name at the handheld (DNS rebinding) is refused.
 //! - A request that changes something and names another page as its
 //!   `Origin` is refused; `curl` and other tools send no `Origin` and are served.
+//! - A browser's session is an `HttpOnly`, `SameSite=Strict` cookie.
 
 use super::awake::Awake;
 use super::fs::{self, FsError, Root};
+use super::lan::{self, ClientKind, Identity, Nonces, Refused, Sessions, TrustedKeys};
 use super::upload::{Uploads, WriteError, ABANDONED, CHUNK};
 use super::zip::ZipWriter;
-use super::{logs, programs, system, Notice, NoticeEvent, Status};
+use super::{logs, programs, system, Notice, NoticeEvent, RemoteSettings, Status};
 use crate::apps::Library;
 use bytes::Bytes;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited, StreamBody};
@@ -27,11 +33,13 @@ use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::io::{BufRead, Write};
+use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
@@ -41,6 +49,9 @@ type Body = UnsyncBoxBody<Bytes, Error>;
 const INDEX: &str = include_str!("web/index.html");
 const SCRIPT: &str = include_str!("web/app.js");
 const STYLE: &str = include_str!("web/style.css");
+const GATE: &str = include_str!("web/gate.html");
+const CALLBACK: &str = include_str!("web/callback.html");
+const LAN_SCRIPT: &str = include_str!("web/lan.js");
 
 const MAX_CONNECTIONS: usize = 64;
 /// How long a chunk's body may pause before the request is dropped.
@@ -51,74 +62,140 @@ const JSON_BODY: Duration = Duration::from_secs(10);
 const READ_BLOCK: usize = 256 * 1024;
 /// How often a followed log says it is still there when nothing is logged.
 const LOG_KEEPALIVE: Duration = Duration::from_secs(15);
+/// How long a TLS handshake may take.
+const HANDSHAKE: Duration = Duration::from_secs(10);
+/// How often the handheld asks gizlet.io whether it is still signed in.
+const ACCOUNT_CHECK: Duration = Duration::from_secs(600);
+/// How soon it asks again while it does not know its account's id yet, as
+/// after a boot before Wi-Fi connected on a device signed in before tickets.
+const ACCOUNT_RETRY: Duration = Duration::from_secs(30);
 
-/// Serves until SIGTERM, then deletes unfinished uploads.
+/// Why the service stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// SIGTERM, as systemd stops it.
+    Stopped,
+    /// The handheld signed out, here.
+    SignedOut,
+    /// gizlet.io no longer knows the handheld's session.
+    SignedOutOnSite,
+    SwitchedOff,
+    /// A new LAN key: the service starts again with it.
+    KeyChanged,
+}
+
+/// Serves until SIGTERM, a sign-out or the switch going off, then deletes
+/// unfinished uploads. Signed out, it serves nothing and returns at once.
 pub fn serve(prefix: PathBuf) -> Result<(), String> {
+    let Some(lan) = Lan::open(&prefix)? else {
+        eprintln!("gizlet remote: this device is not signed in to a Gizlet account, so Wi-Fi Access serves nothing");
+        return Ok(());
+    };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("cannot start: {e}"))?;
-    let server = runtime.block_on(async move {
-        let (listener, port) = bind().await?;
-        let server = Arc::new(Server::new(prefix, port));
+    let (server, end) = runtime.block_on(async move {
+        let (listener, port) = bind("GIZLET_REMOTE_PORT", if cfg!(feature = "gizlet-os") { &[80, 8080, 0] } else { &[8080, 8081, 0] }).await?;
+        let (tls, tls_port) = bind("GIZLET_REMOTE_TLS_PORT", if cfg!(feature = "gizlet-os") { &[443, 8443, 0] } else { &[8443, 8444, 0] }).await?;
+        let server = Arc::new(Server::new(prefix, port, Some(tls_port), lan));
         server.write_status()?;
         // What a service before this one left on its way to being installed.
         let _ = std::fs::remove_dir_all(super::uploads_dir(&server.prefix));
-        eprintln!("gizlet remote: serving on port {port}");
-        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
-        let stop = stopped();
-        tokio::pin!(stop);
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    };
-                    let Ok(permit) = connections.clone().try_acquire_owned() else {
-                        drop(stream);
-                        continue;
-                    };
-                    let server = server.clone();
-                    tokio::spawn(async move {
-                        let service = service_fn(move |request| {
-                            let server = server.clone();
-                            async move { Ok::<_, Infallible>(server.handle(request).await) }
-                        });
-                        let _ = http1::Builder::new()
-                            .timer(TokioTimer::new())
-                            .header_read_timeout(Duration::from_secs(30))
-                            .serve_connection(TokioIo::new(stream), service)
-                            .await;
-                        drop(permit);
-                    });
-                }
-                _ = tick.tick() => {
-                    server.awake.tick();
-                    for id in server.uploads.expire(ABANDONED) {
-                        eprintln!("gizlet remote: cancelled the upload {id}, which nothing came for");
-                    }
-                }
-                () = &mut stop => break,
-            }
-        }
+        eprintln!("gizlet remote: serving on port {port} and https {tls_port}, for {}", server.lan.account.lock().unwrap().label);
+        server.announce();
+        let end = run(server.clone(), listener, tls, stopped()).await;
         server.uploads.cancel_all();
-        Ok::<_, String>(server)
+        Ok::<_, String>((server, end))
     })?;
     // Dropping the runtime waits for the installs and updates still running.
     // Only then is the status gone, so no other page starts (and empties
     // remote-uploads) while this one still uses it.
     drop(runtime);
+    server.withdraw();
     server.remove_status();
-    Ok(())
+    match end {
+        End::KeyChanged => Err("the LAN key changed: starting again with the new one".into()),
+        End::SignedOutOnSite => {
+            eprintln!("gizlet remote: gizlet.io signed this device out, so Wi-Fi Access stopped");
+            server.notice(NoticeEvent::SignedOut, "");
+            Ok(())
+        }
+        End::SignedOut => {
+            eprintln!("gizlet remote: this device signed out, so Wi-Fi Access stopped");
+            Ok(())
+        }
+        End::SwitchedOff | End::Stopped => Ok(()),
+    }
 }
 
-/// Port 80 where it can, so the address has no port; else 8080, else any.
-/// `GIZLET_REMOTE_PORT` chooses one (0 for any free port), and
-/// `GIZLET_REMOTE_HOST` one address to listen on, such as `127.0.0.1` for
-/// tests and previews that should not reach the network.
-async fn bind() -> Result<(TcpListener, u16), String> {
-    let chosen: Option<u16> = std::env::var("GIZLET_REMOTE_PORT").ok().and_then(|p| p.parse().ok());
-    let ports: &[u16] = if cfg!(feature = "gizlet-os") { &[80, 8080, 0] } else { &[8080, 8081, 0] };
-    let ports = chosen.as_ref().map(std::slice::from_ref).unwrap_or(ports);
+/// Accepts connections on both ports until `stop`, or until the handheld
+/// signs out or the switch goes off.
+async fn run(server: Arc<Server>, http: TcpListener, tls: TcpListener, stop: impl std::future::Future<Output = ()>) -> End {
+    let acceptor = match server.lan.tls_config() {
+        Ok(config) => tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+        Err(error) => {
+            eprintln!("gizlet remote: cannot use the LAN key for HTTPS: {error}");
+            return End::KeyChanged;
+        }
+    };
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            accepted = http.accept() => {
+                let Ok((stream, peer)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
+                let conn = Conn { tls: false, peer: peer.ip().to_canonical() };
+                tokio::spawn(connection(server.clone(), TokioIo::new(stream), conn, permit));
+            }
+            accepted = tls.accept() => {
+                let Ok((stream, peer)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
+                let conn = Conn { tls: true, peer: peer.ip().to_canonical() };
+                let (server, acceptor) = (server.clone(), acceptor.clone());
+                tokio::spawn(async move {
+                    if let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
+                        connection(server, TokioIo::new(stream), conn, permit).await;
+                    }
+                });
+            }
+            _ = tick.tick() => {
+                server.awake.tick();
+                for id in server.uploads.expire(ABANDONED) {
+                    eprintln!("gizlet remote: cancelled the upload {id}, which nothing came for");
+                }
+                if let Some(end) = server.lan_tick() {
+                    break end;
+                }
+            }
+            () = &mut stop => break End::Stopped,
+        }
+    }
+}
+
+async fn connection<I>(server: Arc<Server>, io: TokioIo<I>, conn: Conn, permit: tokio::sync::OwnedSemaphorePermit)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(move |request| {
+        let server = server.clone();
+        async move { Ok::<_, Infallible>(server.handle(request, conn).await) }
+    });
+    let _ = http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(30)).serve_connection(io, service).await;
+    drop(permit);
+}
+
+/// One of `defaults` where it can, the first free; `env` chooses one (0 for
+/// any free port), and `GIZLET_REMOTE_HOST` one address to listen on, such
+/// as `127.0.0.1` for tests and previews that should not reach the network.
+async fn bind(env: &str, defaults: &[u16]) -> Result<(TcpListener, u16), String> {
+    let chosen: Option<u16> = std::env::var(env).ok().and_then(|p| p.parse().ok());
+    let ports = chosen.as_ref().map(std::slice::from_ref).unwrap_or(defaults);
     // Both families on one socket where the system has IPv6 (Linux and macOS
     // accept IPv4 on it as mapped addresses), IPv4 alone where it has not.
     let hosts = std::env::var("GIZLET_REMOTE_HOST").map(|host| vec![host]).unwrap_or_else(|_| vec!["::".into(), "0.0.0.0".into()]);
@@ -145,27 +222,255 @@ async fn stopped() {
     std::future::pending::<()>().await
 }
 
+/// How a request came: over HTTPS (a computer) or HTTP (a browser), from where.
+#[derive(Clone, Copy, Debug)]
+struct Conn {
+    tls: bool,
+    peer: IpAddr,
+}
+
+impl Conn {
+    fn kind(&self) -> ClientKind {
+        if self.tls { ClientKind::Desktop } else { ClientKind::Browser }
+    }
+
+    fn scheme(&self) -> &'static str {
+        if self.tls { "https" } else { "http" }
+    }
+}
+
+/// Who the handheld is signed in as, as the service last read it.
+struct AccountView {
+    user_id: String,
+    label: String,
+}
+
+/// Wi-Fi Access: the LAN key, the keys tickets are signed with, and the
+/// nonces and sessions given out.
+struct Lan {
+    identity: Identity,
+    /// The key file as the service started with it: it stops once that changes.
+    saved: Vec<u8>,
+    keys: Mutex<TrustedKeys>,
+    nonces: Mutex<Nonces>,
+    sessions: Mutex<Sessions>,
+    account: Mutex<AccountView>,
+    /// The official site, where browsers confirm.
+    site: String,
+    /// Whether to tell gizlet.io and ask it: off in tests.
+    online: bool,
+    checking: AtomicBool,
+    checked: Mutex<Instant>,
+    /// The account check found the session gone.
+    signed_out_on_site: AtomicBool,
+    /// The addresses last told to gizlet.io.
+    addresses: Mutex<Vec<String>>,
+    /// Browser Access, as the switch last said.
+    browsers: AtomicBool,
+}
+
+impl Lan {
+    /// Wi-Fi Access for the account the handheld is signed in to; None while
+    /// signed out. Signed in by a Launcher that did not keep the account's
+    /// id, the first tick asks gizlet.io for it.
+    fn open(prefix: &Path) -> Result<Option<Lan>, String> {
+        let Some(account) = super::store(prefix).account() else { return Ok(None) };
+        let identity = Identity::ensure(prefix, crate::machine::hostname().trim())?;
+        let saved = std::fs::read(Identity::path(prefix)).map_err(|e| format!("{}: {e}", Identity::path(prefix).display()))?;
+        let lan = Lan::new(identity, saved, TrustedKeys::load(prefix), &account.user_id, account.label(), crate::sites::current(prefix).origin(), true);
+        lan.browsers.store(RemoteSettings::load(prefix).browsers, Ordering::Release);
+        Ok(Some(lan))
+    }
+
+    fn new(identity: Identity, saved: Vec<u8>, keys: TrustedKeys, user_id: &str, label: &str, site: String, online: bool) -> Lan {
+        Lan {
+            identity,
+            saved,
+            keys: Mutex::new(keys),
+            nonces: Mutex::new(Nonces::default()),
+            sessions: Mutex::new(Sessions::default()),
+            account: Mutex::new(AccountView { user_id: user_id.to_string(), label: label.to_string() }),
+            site,
+            online,
+            checking: AtomicBool::new(false),
+            // Without the account's id, the first tick asks.
+            checked: Mutex::new(if user_id.is_empty() { Instant::now().checked_sub(ACCOUNT_CHECK).unwrap_or_else(Instant::now) } else { Instant::now() }),
+            signed_out_on_site: AtomicBool::new(false),
+            addresses: Mutex::new(super::lan_addresses()),
+            browsers: AtomicBool::new(false),
+        }
+    }
+
+    /// TLS through ring, as the AI gateway's (`crate::ai::gateway::install_tls`).
+    #[allow(deprecated)]
+    fn tls_config(&self) -> Result<rustls::ServerConfig, String> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(self.identity.cert().to_vec())], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.identity.pkcs8().to_vec())))
+            .map_err(|e| e.to_string())?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(config)
+    }
+}
+
 pub struct Server {
     prefix: PathBuf,
     root: Root,
     port: u16,
+    tls_port: Option<u16>,
     uploads: Uploads,
     awake: Arc<Awake>,
     /// Held by installs, removals and updates, which run one at a time.
     jobs: Mutex<()>,
+    lan: Lan,
 }
 
 impl Server {
-    fn new(prefix: PathBuf, port: u16) -> Server {
+    fn new(prefix: PathBuf, port: u16, tls_port: Option<u16>, lan: Lan) -> Server {
         let data = if cfg!(feature = "gizlet-os") { PathBuf::from(crate::profiles::DATA_ROOT) } else { prefix.clone() };
         Server {
             root: Root::new(PathBuf::from("/")).reserving(&data),
             prefix,
             port,
+            tls_port,
             uploads: Uploads::default(),
             awake: Arc::new(Awake::default()),
             jobs: Mutex::new(()),
+            lan,
         }
+    }
+
+    /// Tells gizlet.io the service is on and where, reads the keys it signs
+    /// tickets with, and has systemd-resolved announce the service.
+    fn announce(self: &Arc<Self>) {
+        if !self.lan.online {
+            return;
+        }
+        if cfg!(feature = "gizlet-os") {
+            if let Some(port) = self.tls_port {
+                let file = super::dnssd(port, &self.lan.identity.key());
+                let path = Path::new(super::DNSSD);
+                if path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) && crate::write_atomic(path, file.as_bytes()).is_ok() {
+                    reload_resolved();
+                }
+            }
+        }
+        let server = self.clone();
+        std::thread::spawn(move || {
+            let store = super::store(&server.prefix);
+            store.report_device();
+            server.refresh_keys(&store);
+        });
+    }
+
+    /// Stops announcing the service.
+    fn withdraw(&self) {
+        let _ = std::fs::remove_file(super::clients_path(&self.prefix));
+        let _ = std::fs::remove_dir_all(super::disconnect_dir(&self.prefix));
+        if self.lan.online && cfg!(feature = "gizlet-os") && std::fs::remove_file(super::DNSSD).is_ok() {
+            reload_resolved();
+        }
+    }
+
+    fn refresh_keys(&self, store: &crate::store::Store) {
+        match store.refresh_lan_keys() {
+            Ok(()) => *self.lan.keys.lock().unwrap() = TrustedKeys::load(&self.prefix),
+            Err(crate::store::Error::Offline) => {}
+            Err(error) => eprintln!("gizlet remote: reading gizlet.io's ticket keys: {error}"),
+        }
+    }
+
+    /// Every two seconds: whether to stop, the sessions and nonces that ran
+    /// out, clients the Launcher disconnected, the list it reads, and what
+    /// to tell gizlet.io.
+    fn lan_tick(self: &Arc<Self>) -> Option<End> {
+        let now = Instant::now();
+        let lan = &self.lan;
+        let store = super::store(&self.prefix);
+        let key = std::fs::read(Identity::path(&self.prefix)).ok();
+        match store.account() {
+            Some(account) if key.is_some() => {
+                let mut view = lan.account.lock().unwrap();
+                if !account.user_id.is_empty() {
+                    view.user_id = account.user_id.clone();
+                }
+                view.label = account.label().to_string();
+            }
+            _ => {
+                lan.sessions.lock().unwrap().clear();
+                return Some(if lan.signed_out_on_site.load(Ordering::Acquire) { End::SignedOutOnSite } else { End::SignedOut });
+            }
+        }
+        if key.as_deref() != Some(lan.saved.as_slice()) {
+            return Some(End::KeyChanged);
+        }
+        let settings = RemoteSettings::load(&self.prefix);
+        if !settings.enabled {
+            return Some(End::SwitchedOff);
+        }
+        lan.browsers.store(settings.browsers, Ordering::Release);
+        lan.nonces.lock().unwrap().expire(now);
+        let mut sessions = lan.sessions.lock().unwrap();
+        sessions.expire(now);
+        if !settings.browsers && sessions.end_kind(ClientKind::Browser) {
+            eprintln!("gizlet remote: Browser Access is off, so the browsers' sessions ended");
+        }
+        let gone = super::disconnect_dir(&self.prefix);
+        for entry in std::fs::read_dir(&gone).into_iter().flatten().flatten() {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if sessions.end_id(&id) {
+                eprintln!("gizlet remote: the handheld disconnected {id}");
+            }
+            let _ = std::fs::remove_file(entry.path());
+        }
+        if sessions.changed {
+            sessions.changed = false;
+            let path = super::clients_path(&self.prefix);
+            if let Ok(bytes) = serde_json::to_vec(&json!({ "clients": sessions.list() })) {
+                let _ = crate::write_atomic(&path, &bytes);
+            }
+        }
+        drop(sessions);
+        if !lan.online {
+            return None;
+        }
+        // A new network: gizlet.io hears the new addresses.
+        let addresses = super::lan_addresses();
+        let moved = {
+            let mut last = lan.addresses.lock().unwrap();
+            let moved = *last != addresses;
+            *last = addresses;
+            moved
+        };
+        if moved {
+            let prefix = self.prefix.clone();
+            std::thread::spawn(move || super::store(&prefix).report_device());
+        }
+        let since = now.saturating_duration_since(*lan.checked.lock().unwrap());
+        let unknown = lan.account.lock().unwrap().user_id.is_empty();
+        let due = since >= ACCOUNT_CHECK || (unknown && since >= ACCOUNT_RETRY);
+        if due && !lan.checking.swap(true, Ordering::AcqRel) {
+            *lan.checked.lock().unwrap() = now;
+            let server = self.clone();
+            std::thread::spawn(move || {
+                let store = super::store(&server.prefix);
+                let before = store.account().is_some();
+                if before && !store.check_account() {
+                    server.lan.signed_out_on_site.store(true, Ordering::Release);
+                } else {
+                    if let Some(account) = store.account().filter(|a| !a.user_id.is_empty()) {
+                        server.lan.account.lock().unwrap().user_id = account.user_id;
+                    }
+                    server.refresh_keys(&store);
+                }
+                server.lan.checking.store(false, Ordering::Release);
+            });
+        }
+        None
     }
 
     fn library(&self) -> Library {
@@ -174,7 +479,7 @@ impl Server {
 
     fn write_status(&self) -> Result<(), String> {
         let path = Status::path(&self.prefix);
-        let status = Status { port: self.port, pid: std::process::id() };
+        let status = Status { port: self.port, tls_port: self.tls_port, pid: std::process::id() };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -220,24 +525,50 @@ impl Server {
         places
     }
 
-    async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
-        let host = request.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-        if !trusted_host(host, &crate::machine::hostname()) {
-            return json_response(StatusCode::MISDIRECTED_REQUEST, json!({ "code": "host", "message": "open the handheld at its address or NAME.local" }));
+    /// Answers a request; what it streams to a session stops when the session ends.
+    async fn handle(self: Arc<Self>, request: Request<Incoming>, conn: Conn) -> Response<Body> {
+        let session = self.session_of(request.headers(), conn);
+        let ended = session.as_ref().map(|(_, s)| s.ended());
+        let response = self.route(request, conn, session).await;
+        match ended {
+            Some(ended) => response.map(|body| until_ended(body, ended)),
+            None => response,
+        }
+    }
+
+    async fn route(self: Arc<Self>, request: Request<Incoming>, conn: Conn, session: Option<(String, lan::Session)>) -> Response<Body> {
+        let host = request.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+        if !trusted_host(&host, &crate::machine::hostname()) {
+            return after_body(request, json_response(StatusCode::MISDIRECTED_REQUEST, json!({ "code": "host", "message": "open the handheld at its address or NAME.local" }))).await;
         }
         let path = request.uri().path().to_string();
         let method = request.method().clone();
         match (&method, path.as_str()) {
-            (&Method::GET, "/" | "/index.html") => return page(INDEX, "text/html; charset=utf-8"),
+            (&Method::GET, "/" | "/index.html") => {
+                if conn.tls {
+                    // Browsers sign in over HTTP; HTTPS is for computers.
+                    let port = if self.port == 80 { String::new() } else { format!(":{}", self.port) };
+                    return redirect(StatusCode::TEMPORARY_REDIRECT, &format!("http://{}{port}/", host_without_port(&host)));
+                }
+                return if session.is_some() { page(INDEX, "text/html; charset=utf-8") } else { self.gate(request.headers()) };
+            }
             (&Method::GET, "/app.js") => return page(SCRIPT, "text/javascript; charset=utf-8"),
             (&Method::GET, "/style.css") => return page(STYLE, "text/css; charset=utf-8"),
+            (&Method::GET, "/lan.js") => return page(LAN_SCRIPT, "text/javascript; charset=utf-8"),
+            (&Method::GET, "/lan/callback") => return page(CALLBACK, "text/html; charset=utf-8"),
             _ => {}
+        }
+        if path.starts_with("/lan/") {
+            return self.lan_request(request, conn, &host, session).await;
         }
         if !path.starts_with("/api/") {
             return fs_error(&FsError::NotFound("no such page".into()));
         }
-        if !matches!(method, Method::GET | Method::HEAD) && !same_origin(request.headers()) {
-            return fs_error(&FsError::Forbidden("requests that change something must come from the handheld's own page".into()));
+        if session.is_none() {
+            return after_body(request, refused(Refused::Unauthorized)).await;
+        }
+        if !matches!(method, Method::GET | Method::HEAD) && !same_origin(request.headers(), conn.scheme()) {
+            return after_body(request, fs_error(&FsError::Forbidden("requests that change something must come from the handheld's own page".into()))).await;
         }
         let client = request.headers().get("x-gizlet-client").and_then(|v| v.to_str().ok()).and_then(|v| u64::from_str_radix(v.trim(), 16).ok()).unwrap_or(0);
         let query = Query::parse(request.uri().query().unwrap_or(""));
@@ -283,11 +614,194 @@ impl Server {
         }
     }
 
+    /// The session a request carries, if it is one for how it came: a
+    /// computer's bearer token over HTTPS, a browser's cookie over HTTP.
+    fn session_of(&self, headers: &HeaderMap, conn: Conn) -> Option<(String, lan::Session)> {
+        if !conn.tls && !self.lan.browsers.load(Ordering::Acquire) {
+            return None;
+        }
+        let token = if conn.tls {
+            headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim)
+        } else {
+            headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).find_map(|v| lan::cookie(v, lan::SESSION_COOKIE))
+        }?;
+        let session = self.lan.sessions.lock().unwrap().check(token, conn.kind(), &conn.peer.to_string(), Instant::now())?;
+        Some((token.to_string(), session))
+    }
+
+    /// `/lan/...`: nonces, signing in with a ticket, who is signed in, signing out.
+    async fn lan_request(self: &Arc<Self>, request: Request<Incoming>, conn: Conn, host: &str, session: Option<(String, lan::Session)>) -> Response<Body> {
+        let path = request.uri().path().to_string();
+        let method = request.method().clone();
+        if !matches!(method, Method::GET | Method::HEAD) && !same_origin(request.headers(), conn.scheme()) {
+            return after_body(request, fs_error(&FsError::Forbidden("requests that change something must come from the handheld's own page".into()))).await;
+        }
+        match (&method, path.as_str()) {
+            (&Method::GET, "/lan/v1/challenge") => {
+                let nonce = self.lan.nonces.lock().unwrap().issue(&conn.peer.to_string(), Instant::now());
+                json_response(StatusCode::OK, json!({ "nonce": nonce }))
+            }
+            (&Method::POST, "/lan/v1/login") if !conn.tls && !self.lan.browsers.load(Ordering::Acquire) => {
+                after_body(request, json_response(StatusCode::FORBIDDEN, json!({ "code": Refused::BrowsersOff.code(), "message": Refused::BrowsersOff.message() }))).await
+            }
+            (&Method::POST, "/lan/v1/login") if !conn.tls => {
+                // The browser confirms on gizlet.io, which sends it back to /lan/callback with a ticket.
+                let nonce = self.lan.nonces.lock().unwrap().issue(&conn.peer.to_string(), Instant::now());
+                let back = format!("http://{}", host.trim().to_ascii_lowercase());
+                let query = form(&[("k", &self.lan.identity.key()), ("n", &nonce), ("r", &back)]);
+                let mut response = redirect(StatusCode::SEE_OTHER, &format!("{}/device/lan?{query}", self.lan.site));
+                set_cookie(&mut response, &format!("{}={nonce}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}", lan::PENDING_COOKIE, lan::NONCE_LIFE.as_secs()));
+                response
+            }
+            (&Method::POST, "/lan/v1/session") => {
+                #[derive(Deserialize)]
+                struct SignIn {
+                    ticket: String,
+                }
+                let pending = request.headers().get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).find_map(|v| lan::cookie(v, lan::PENDING_COOKIE)).map(str::to_string);
+                let agent = request.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let body: SignIn = match read_json(request, 16 * 1024).await {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
+                match self.sign_in(&body.ticket, conn, pending.as_deref(), &agent) {
+                    Ok((token, label)) => {
+                        eprintln!("gizlet remote: {label} connected from {}", conn.peer);
+                        self.notice(NoticeEvent::Connected, &label);
+                        let expires = lan::SESSION_LIFE.as_secs();
+                        if conn.tls {
+                            return json_response(StatusCode::OK, json!({ "token": token, "expires_in": expires }));
+                        }
+                        let mut response = json_response(StatusCode::OK, json!({ "expires_in": expires }));
+                        set_cookie(&mut response, &format!("{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={expires}", lan::SESSION_COOKIE));
+                        set_cookie(&mut response, &format!("{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0", lan::PENDING_COOKIE));
+                        response
+                    }
+                    Err(why) => {
+                        eprintln!("gizlet remote: refused a ticket from {}: {}", conn.peer, why.code());
+                        refused(why)
+                    }
+                }
+            }
+            (&Method::GET, "/lan/v1/me") => {
+                let Some((token, session)) = session else { return refused(Refused::Unauthorized) };
+                let left = self.lan.sessions.lock().unwrap().left(&token, Instant::now());
+                let account = self.lan.account.lock().unwrap().label.clone();
+                json_response(StatusCode::OK, json!({ "client": session.client, "account": account, "expires_in": left.as_secs() }))
+            }
+            (&Method::DELETE, "/lan/v1/session") => {
+                let Some((token, _)) = session else { return refused(Refused::Unauthorized) };
+                self.lan.sessions.lock().unwrap().end(&token);
+                let mut response = empty(StatusCode::NO_CONTENT);
+                if !conn.tls {
+                    set_cookie(&mut response, &format!("{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0", lan::SESSION_COOKIE));
+                }
+                response
+            }
+            _ => fs_error(&FsError::NotFound("no such request".into())),
+        }
+    }
+
+    /// Checks a ticket and opens a session for it: its token, and how the handheld lists the client.
+    fn sign_in(&self, ticket: &str, conn: Conn, pending: Option<&str>, agent: &str) -> Result<(String, String), Refused> {
+        let lan = &self.lan;
+        if !conn.tls && !lan.browsers.load(Ordering::Acquire) {
+            return Err(Refused::BrowsersOff);
+        }
+        let ticket = lan::read_ticket(ticket, &lan.keys.lock().unwrap())?;
+        if ticket.aud != lan.identity.key() {
+            return Err(Refused::Audience);
+        }
+        let user = lan.account.lock().unwrap().user_id.clone();
+        if user.is_empty() {
+            return Err(Refused::Unknown);
+        }
+        if ticket.sub != user {
+            return Err(Refused::Account);
+        }
+        let now = Instant::now();
+        if !lan.nonces.lock().unwrap().take(&ticket.nonce, &conn.peer.to_string(), now) {
+            return Err(Refused::Nonce);
+        }
+        if ticket.client.kind != conn.kind() || (!conn.tls && pending != Some(ticket.nonce.as_str())) {
+            return Err(Refused::Client);
+        }
+        let mut client = ticket.client;
+        if client.name.is_empty() {
+            client.name = if conn.tls { conn.peer.to_string() } else { lan::browser_name(agent).to_string() };
+        }
+        let address = conn.peer.to_string();
+        let label = lan::ClientInfo { id: String::new(), kind: client.kind, name: client.name.clone(), address: address.clone(), since: 0, last: 0 }.label();
+        let token = lan.sessions.lock().unwrap().open(client, &address, now);
+        Ok((token, label))
+    }
+
+    /// The page a browser without a session gets: who the handheld is, and
+    /// a button that signs in through gizlet.io, or while Browser Access is
+    /// off, where to turn it on. Nothing of the account.
+    fn gate(&self, headers: &HeaderMap) -> Response<Body> {
+        let browsers = self.lan.browsers.load(Ordering::Acquire);
+        let zh = headers.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("zh"));
+        let host = crate::machine::hostname();
+        let device = [crate::machine::model().unwrap_or_default(), host.trim().to_string()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let words: [(&str, &str); 6] = match (zh, browsers) {
+            (true, true) => [
+                ("lang", "zh-CN"),
+                ("title", "登录后访问这台掌机"),
+                ("heading", "登录后访问这台掌机"),
+                ("body", "这台掌机只对它登录的 Gizlet 账号开放。"),
+                ("button", "用 Gizlet 账号登录"),
+                ("foot", "登录在 gizlet.io 上完成，掌机不会接触你的密码。"),
+            ],
+            (false, true) => [
+                ("lang", "en"),
+                ("title", "Sign in to use this handheld"),
+                ("heading", "Sign in to use this handheld"),
+                ("body", "This handheld is open only to the Gizlet account it's signed in to."),
+                ("button", "Sign In with Gizlet"),
+                ("foot", "You sign in on gizlet.io; the handheld never sees your password."),
+            ],
+            (true, false) => [
+                ("lang", "zh-CN"),
+                ("title", "浏览器访问已关闭"),
+                ("heading", "浏览器访问已关闭"),
+                ("body", "在掌机的 设置 → 远程连接 里打开「浏览器访问」，再刷新这个页面。"),
+                ("button", ""),
+                ("foot", "macOS 和 Windows 版 Gizlet 不需要它，会自己找到这台掌机。"),
+            ],
+            (false, false) => [
+                ("lang", "en"),
+                ("title", "Browser Access is off"),
+                ("heading", "Browser Access is off"),
+                ("body", "Turn on Browser Access in the handheld's Settings → Remote Connection, then reload this page."),
+                ("button", ""),
+                ("foot", "The macOS and Windows Gizlet apps don't need it: they find this handheld on their own."),
+            ],
+        };
+        let action = if browsers {
+            format!(r#"<form method="post" action="/lan/v1/login"><button type="submit" class="fbtn pri big">{}</button></form>"#, escape(words[4].1))
+        } else {
+            String::new()
+        };
+        let mut html = GATE.replace("{{device}}", &escape(&device)).replace("{{action}}", &action);
+        for (key, value) in words {
+            html = html.replace(&format!("{{{{{key}}}}}"), &escape(value));
+        }
+        let mut response = page_owned(html, "text/html; charset=utf-8");
+        // The sign-in form goes on to the official site.
+        let site = if self.lan.site.bytes().all(|b| b.is_ascii_graphic() && b != b';' && b != b',') { self.lan.site.as_str() } else { "" };
+        let csp = format!("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self' {site}; frame-ancestors 'none'");
+        if let Ok(value) = HeaderValue::from_str(&csp) {
+            response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, value);
+        }
+        response
+    }
+
     async fn info(self: &Arc<Self>) -> Response<Body> {
         let server = self.clone();
         outcome(blocking(move || {
             let hostname = crate::machine::hostname();
-            let status = Status { port: server.port, pid: std::process::id() };
+            let status = Status { port: server.port, tls_port: server.tls_port, pid: std::process::id() };
             let (urls, local) = super::urls(&status, &hostname);
             Ok(json!({
                 "device": hostname,
@@ -904,10 +1418,54 @@ fn trusted_host(host: &str, hostname: &str) -> bool {
 
 /// Whether a request that changes something comes from the service's own
 /// page, or from a tool that names no page.
-fn same_origin(headers: &HeaderMap) -> bool {
+fn same_origin(headers: &HeaderMap, scheme: &str) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()) else { return true };
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    origin.eq_ignore_ascii_case(&format!("http://{host}"))
+    origin.eq_ignore_ascii_case(&format!("{scheme}://{host}"))
+}
+
+/// A `Host` header without its port: `10.0.8.23`, `[2001:db8::23]`, `gizlet-a1b2.local`.
+fn host_without_port(host: &str) -> &str {
+    let host = host.trim();
+    if host.starts_with('[') {
+        return host.split_once(']').map_or(host, |(ip, _)| &host[..ip.len() + 1]);
+    }
+    host.rsplit_once(':').map_or(host, |(name, _)| name)
+}
+
+/// A query string: each value percent-encoded.
+fn form(pairs: &[(&str, &str)]) -> String {
+    let enc = |v: &str| -> String {
+        v.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    };
+    pairs.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&")
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+fn refused(why: Refused) -> Response<Body> {
+    json_response(StatusCode::UNAUTHORIZED, json!({ "code": why.code(), "message": why.message() }))
+}
+
+fn redirect(status: StatusCode, to: &str) -> Response<Body> {
+    let mut response = empty(status);
+    if let Ok(value) = HeaderValue::from_str(to) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    response
+}
+
+fn set_cookie(response: &mut Response<Body>, cookie: &str) {
+    if let Ok(value) = HeaderValue::from_str(cookie) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+}
+
+/// Has systemd-resolved read the services it announces again.
+fn reload_resolved() {
+    let _ = std::process::Command::new("systemctl").args(["try-reload-or-restart", "systemd-resolved.service"]).stderr(std::process::Stdio::null()).status();
 }
 
 /// Whether the filesystem holding `fd` is mounted read-only.
@@ -1157,6 +1715,10 @@ fn empty(status: StatusCode) -> Response<Body> {
 }
 
 fn page(body: &'static str, kind: &'static str) -> Response<Body> {
+    page_owned(body.to_string(), kind)
+}
+
+fn page_owned(body: String, kind: &'static str) -> Response<Body> {
     let mut response = Response::new(full(body));
     let h = response.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
@@ -1169,6 +1731,15 @@ fn page(body: &'static str, kind: &'static str) -> Response<Body> {
         HeaderValue::from_static("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
     );
     response
+}
+
+/// A refusal sent once the request's body (up to 1 MiB) has arrived, then
+/// the connection closed: answered before the body was read, the client
+/// could see the connection reset instead of why, as an upload with a
+/// session that ended would.
+async fn after_body(request: Request<Incoming>, response: Response<Body>) -> Response<Body> {
+    let _ = tokio::time::timeout(JSON_BODY, Limited::new(request.into_body(), 1 << 20).collect()).await;
+    closing(response)
 }
 
 /// The response, and the connection closed after it: its request was not read whole.
@@ -1201,6 +1772,23 @@ fn fs_error(e: &FsError) -> Response<Body> {
         FsError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     error(status, e)
+}
+
+/// `body`, cut short once its session ends: a log followed, a file or a zip
+/// on its way stops, and what feeds it sees the channel close.
+fn until_ended(body: Body, ended: tokio::sync::watch::Receiver<bool>) -> Body {
+    let frames = futures_util::stream::unfold(Some((body, ended)), |state| async move {
+        let (mut body, mut ended) = state?;
+        if *ended.borrow() {
+            return None;
+        }
+        tokio::select! {
+            frame = body.frame() => frame.map(|frame| (frame, Some((body, ended)))),
+            // Ended, or gone with the session.
+            _ = ended.changed() => None,
+        }
+    });
+    BodyExt::boxed_unsync(StreamBody::new(frames))
 }
 
 fn stream_response(status: StatusCode, mut rx: tokio::sync::mpsc::Receiver<Bytes>) -> Response<Body> {
@@ -1300,12 +1888,18 @@ mod tests {
     fn only_the_page_itself_or_a_tool_may_change_things() {
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, HeaderValue::from_static("192.168.1.23"));
-        assert!(same_origin(&headers), "curl names no page");
+        assert!(same_origin(&headers, "http"), "curl names no page");
         headers.insert(header::ORIGIN, HeaderValue::from_static("http://192.168.1.23"));
-        assert!(same_origin(&headers));
+        assert!(same_origin(&headers, "http"));
+        assert!(!same_origin(&headers, "https"));
         headers.insert(header::ORIGIN, HeaderValue::from_static("https://example.com"));
-        assert!(!same_origin(&headers));
+        assert!(!same_origin(&headers, "http"));
         headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
-        assert!(!same_origin(&headers));
+        assert!(!same_origin(&headers, "http"));
+        assert_eq!(host_without_port("10.0.8.23:443"), "10.0.8.23");
+        assert_eq!(host_without_port("[2001:db8::23]:443"), "[2001:db8::23]");
+        assert_eq!(host_without_port("gizlet-a1b2.local"), "gizlet-a1b2.local");
+        assert_eq!(form(&[("r", "http://10.0.8.23"), ("n", "a_b-c")]), "r=http%3A%2F%2F10.0.8.23&n=a_b-c");
+        assert_eq!(escape("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
     }
 }
