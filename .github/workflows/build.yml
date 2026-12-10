@@ -129,6 +129,11 @@ jobs:
         if: hashFiles('services/splash/BUILD.bazel') != ''
         run: bazel test --test_output=errors //services/splash:render_test //services/splash:timeline_test
 
+      # Runtime 1's app client (gizlet_app.c), on the runner.
+      - name: Test the Runtime's app client
+        if: hashFiles('runtime/gizlet_app_test.c') != ''
+        run: bazel test --test_output=errors //runtime:gizlet_app_test
+
       - name: Build the system card image
         run: bazel build --config=r36 //targets/sd_image/gameconsole/r36:gizlet-os-r36
 

@@ -24,6 +24,8 @@ else
 fi
 
 patch --batch --fuzz=0 -d /tmp/raylib -p1 < /in/raylib-es3.patch
+# The patch includes the Gizlet app client at the end of rcore_drm.c.
+cp /in/gizlet_app.c /in/gizlet_app.h /tmp/raylib/src/platforms/
 # raylib is C only, but its project() also asks for a C++ compiler, which the build VM lacks.
 sed -i 's/^project(raylib)$/project(raylib C)/' /tmp/raylib/CMakeLists.txt
 grep -q '^project(raylib C)$' /tmp/raylib/CMakeLists.txt
@@ -46,6 +48,13 @@ actual_soname=$(printf '%s\n' "$dynamic" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p
 needed=$(printf '%s\n' "$dynamic" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
 echo "libraylib ($soname) needs: $needed"
 case " $needed" in *' libEGL.so.1 '*) ;; *) echo "libraylib does not use EGL" >&2; exit 1 ;; esac
+# Apps reach Gizlet OS through these (gizlet_app.h), so each must be exported.
+exported=$(readelf --dyn-syms -W "$library")
+for symbol in GizletMediaSetActions GizletMediaSetInfo GizletMediaSetList GizletMediaSetCurrent \
+    GizletMediaSetState GizletMediaEnd GizletMediaPollCommand GizletIsOtherAudioPlaying GizletGetMusicVolume; do
+    printf '%s\n' "$exported" | grep -q " GLOBAL  *DEFAULT  *[0-9][0-9]* $symbol\$" ||
+        { echo "libraylib does not export $symbol" >&2; exit 1; }
+done
 
 mkdir -p "$(dirname "/out/$out")"
 strip --strip-unneeded -o "/out/$out" "$library"

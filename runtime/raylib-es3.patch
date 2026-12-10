@@ -5,14 +5,34 @@ Close DRM descriptors when a child execs so the next program can take the displa
 
 Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
 
+Connect to Gizlet OS's system UI service (gizlet_app.c, copied beside
+rcore_drm.c): the FN menu's focus, giving the display up while the app plays
+in the background, the media session API of gizlet_app.h, and the player's
+music volume for the app, which multiplies the master volume.
+
 --- a/src/platforms/rcore_drm.c
 +++ b/src/platforms/rcore_drm.c
-@@ -712,6 +712,27 @@
-     // Buffers are released after the flip completes (via page_flip_handler), ensuring they're no longer in use
-     // Prevents the GPU from writing to a buffer being scanned out
-     if (boToRelease) gbm_surface_release_buffer(platform.gbmSurface, boToRelease);
-+}
+@@ -162,6 +162,16 @@
+ static bool crtcSet = false;
+ #endif
+ 
++// Gizlet OS app lifecycle: the hooks at the end of this file and gizlet_app.c
++static void GizletAppInit(void);
++static void GizletAppPoll(void);
++static void GizletAppClose(void);
++static bool GizletAppHidden(void);
++static void GizletAppHiddenFrame(void);
++static void GizletReleaseInput(void);
++static bool GizletDrmSuspend(void);
++static bool GizletDrmResume(void);
 +
+ //----------------------------------------------------------------------------------
+ // Global Variables Definition
+ //----------------------------------------------------------------------------------
+@@ -714,14 +724,41 @@
+     if (boToRelease) gbm_surface_release_buffer(platform.gbmSurface, boToRelease);
+ }
+ 
 +static int drmStatsEnabled = -1;
 +static int drmSwapCnt = 0;
 +static int drmErrCnt[5] = { 0 };
@@ -32,11 +52,19 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
 +        for (int i = 0; i < 5; i++) drmErrCnt[i] = 0;
 +        drmSwapCnt = 0;
 +    }
- }
- 
++}
++
  // Swap implementation with proper caching
-@@ -719,9 +740,7 @@
+ void SwapScreenBuffer()
  {
++    // Gizlet: in the background another program has the display
++    if (GizletAppHidden())
++    {
++        glFlush();
++        GizletAppHiddenFrame();
++        return;
++    }
++
      if (!crtcSet || !platform.gbmSurface) return;
  
 -    static int loopCnt = 0;
@@ -46,7 +74,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
  
      // Call this only, if pendingFlip is not set
      eglSwapBuffers(platform.device, platform.surface);
-@@ -740,7 +759,8 @@
+@@ -740,7 +777,8 @@
      // Skip if previous flip pending
      if (pendingFlip)
      {
@@ -56,7 +84,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          return;
      }
  
-@@ -748,7 +768,8 @@
+@@ -748,7 +786,8 @@
      struct gbm_bo *nextBO = gbm_surface_lock_front_buffer(platform.gbmSurface);
      if (!nextBO) // Failed to lock front buffer
      {
@@ -66,7 +94,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          return;
      }
  
-@@ -757,7 +778,8 @@
+@@ -757,7 +796,8 @@
      if (!fbId)
      {
          gbm_surface_release_buffer(platform.gbmSurface, nextBO);
@@ -76,7 +104,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          return;
      }
  
-@@ -769,26 +791,18 @@
+@@ -769,26 +809,18 @@
      // Simply call modeset_draw_dev() then so the next frame is rendered... returns immediately
      if (drmModePageFlip(platform.fd, platform.crtc->crtc_id, fbId, DRM_MODE_PAGE_FLIP_EVENT, platform.prevBO))
      {
@@ -107,7 +135,26 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
  }
  
  #else // !SUPPORT_DRM_CACHE
-@@ -1147,11 +1161,11 @@
+@@ -1059,6 +1091,8 @@
+ // Register all input events
+ void PollInputEvents(void)
+ {
++    GizletAppPoll();
++
+ #if SUPPORT_GESTURES_SYSTEM
+     // NOTE: Gestures update must be called every frame to reset gestures correctly
+     // because ProcessGestureEvent() is called on an event, not every frame
+@@ -1119,6 +1153,9 @@
+ 
+     // Handle the mouse/touch/gestures events:
+     PollMouseEvents();
++
++    // Gizlet: in the background, input is read and dropped
++    if (GizletAppHidden()) GizletReleaseInput();
+ }
+ 
+ //----------------------------------------------------------------------------------
+@@ -1147,11 +1184,11 @@
      FLAG_SET(CORE.Window.flags, FLAG_FULLSCREEN_MODE);
  
  #if defined(DEFAULT_GRAPHIC_DEVICE_DRM)
@@ -121,7 +168,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
      if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: platform-gpu-card opened successfully");
  
      drmModeRes *res = NULL;
-@@ -1159,7 +1173,7 @@
+@@ -1159,7 +1196,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open platform-gpu-card, trying card1");
@@ -130,7 +177,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card1 opened successfully");
      }
  
-@@ -1167,7 +1181,7 @@
+@@ -1167,7 +1204,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open graphic card1, trying card0");
@@ -139,7 +186,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card0 opened successfully");
      }
  
-@@ -1175,7 +1189,7 @@
+@@ -1175,7 +1212,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open graphic card0, trying card2");
@@ -148,7 +195,7 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card2 opened successfully");
      }
  #endif
-@@ -1403,7 +1417,7 @@
+@@ -1403,7 +1440,7 @@
      };
  
      const EGLint contextAttribs[] = {
@@ -157,13 +204,177 @@ Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
          EGL_NONE
      };
  
-@@ -1640,6 +1654,9 @@
+@@ -1624,6 +1661,7 @@
+     if (InitSwapScreenBuffer() == 0)
+     {
+         TRACELOG(LOG_INFO, "PLATFORM: DRM: Initialized successfully");
++        GizletAppInit();
+         return 0;
+     }
+     else
+@@ -1640,6 +1678,10 @@
  // Close platform
  void ClosePlatform(void)
  {
++    GizletAppClose();
 +#if defined(SUPPORT_DRM_CACHE)
 +    LogDrmStats(true);
 +#endif
      if (platform.prevFB)
      {
          drmModeRmFB(platform.fd, platform.prevFB);
+@@ -2727,4 +2769,76 @@
+     }
+ }
+ 
++//----------------------------------------------------------------------------------
++// Gizlet OS: app lifecycle (see gizlet_app.c)
++//----------------------------------------------------------------------------------
++// Clears what raylib holds down, so nothing stays pressed while the FN menu has
++// the controls or the app is in the background
++static void GizletReleaseInput(void)
++{
++    memset(CORE.Input.Keyboard.currentKeyState, 0, sizeof(CORE.Input.Keyboard.currentKeyState));
++    memset(CORE.Input.Keyboard.previousKeyState, 0, sizeof(CORE.Input.Keyboard.previousKeyState));
++    CORE.Input.Keyboard.keyPressedQueueCount = 0;
++    CORE.Input.Keyboard.charPressedQueueCount = 0;
++    memset(CORE.Input.Gamepad.currentButtonState, 0, sizeof(CORE.Input.Gamepad.currentButtonState));
++    memset(CORE.Input.Gamepad.previousButtonState, 0, sizeof(CORE.Input.Gamepad.previousButtonState));
++    for (int i = 0; i < MAX_GAMEPADS; i++)
++    {
++        for (int j = 0; j < MAX_GAMEPAD_AXES; j++)
++        {
++            bool trigger = (j == GAMEPAD_AXIS_LEFT_TRIGGER) || (j == GAMEPAD_AXIS_RIGHT_TRIGGER);
++            CORE.Input.Gamepad.axisState[i][j] = trigger? -1.0f : 0.0f;
++        }
++    }
++    memset(CORE.Input.Mouse.currentButtonState, 0, sizeof(CORE.Input.Mouse.currentButtonState));
++    memset(CORE.Input.Mouse.previousButtonState, 0, sizeof(CORE.Input.Mouse.previousButtonState));
++    memset(platform.currentButtonStateEvdev, 0, sizeof(platform.currentButtonStateEvdev));
++}
++
++// Gives the display up for the background: the frame in flight finishes, then
++// another program can become DRM master. The GBM and EGL surfaces stay, so the
++// app keeps its textures and comes back with its last frame.
++static bool GizletDrmSuspend(void)
++{
++#if defined(SUPPORT_DRM_CACHE) && !defined(GRAPHICS_API_OPENGL_SOFTWARE)
++    drmEventContext evctx = {
++        .version = DRM_EVENT_CONTEXT_VERSION,
++        .page_flip_handler = PageFlipHandler
++    };
++    for (int i = 0; pendingFlip && (i < 25); i++)
++    {
++        struct pollfd pfd = { .fd = platform.fd, .events = POLLIN };
++        if (poll(&pfd, 1, 20) > 0) drmHandleEvent(platform.fd, &evctx);
++    }
++    glFinish();
++    if (drmDropMaster(platform.fd) != 0) TRACELOG(LOG_WARNING, "DISPLAY: DRM: Gizlet: Failed to drop DRM master: %s", strerror(errno));
++    TRACELOG(LOG_INFO, "DISPLAY: DRM: Gizlet: Display given up for the background");
++    return true;
++#else
++    return false;
++#endif
++}
++
++// Takes the display back and shows the last frame again
++static bool GizletDrmResume(void)
++{
++#if defined(SUPPORT_DRM_CACHE) && !defined(GRAPHICS_API_OPENGL_SOFTWARE)
++    if (drmSetMaster(platform.fd) != 0) TRACELOG(LOG_WARNING, "DISPLAY: DRM: Gizlet: Failed to become DRM master: %s", strerror(errno));
++    if (!platform.prevBO || !platform.crtc || !platform.connector) return false;
++    uint32_t fbId = GetOrCreateFbForBo(platform.prevBO);
++    if (!fbId || drmModeSetCrtc(platform.fd, platform.crtc->crtc_id, fbId, 0, 0, &platform.connector->connector_id, 1, &platform.connector->modes[platform.modeIndex]))
++    {
++        TRACELOG(LOG_WARNING, "DISPLAY: DRM: Gizlet: Failed to take the display back: %s", strerror(errno));
++        return false;
++    }
++    crtcSet = true;
++    TRACELOG(LOG_INFO, "DISPLAY: DRM: Gizlet: Display taken back");
++    return true;
++#else
++    return false;
++#endif
++}
++
++#include "gizlet_app.c"
++
+ // EOF
+\ No newline at end of file
+--- a/src/raudio.c
++++ b/src/raudio.c
+@@ -461,6 +461,11 @@
+ //----------------------------------------------------------------------------------
+ 
+ // Initialize audio device
++// Gizlet: the music volume the player set for this app multiplies the app's own
++// master volume
++static float gizletAppVolume = 1.0f;
++static float gizletMusicVolume = 1.0f;
++
+ void InitAudioDevice(void)
+ {
+     // Init audio context
+@@ -524,6 +529,7 @@
+     TRACELOG(LOG_INFO, "    > Sample rate:   %d -> %d", AUDIO.System.device.sampleRate, AUDIO.System.device.playback.internalSampleRate);
+     TRACELOG(LOG_INFO, "    > Periods size:  %d", AUDIO.System.device.playback.internalPeriodSizeInFrames*AUDIO.System.device.playback.internalPeriods);
+ 
++    ma_device_set_master_volume(&AUDIO.System.device, gizletAppVolume*gizletMusicVolume);
+     AUDIO.System.isReady = true;
+ }
+ 
+@@ -555,15 +561,50 @@
+ // Set master volume (listener)
+ void SetMasterVolume(float volume)
+ {
+-    ma_device_set_master_volume(&AUDIO.System.device, volume);
++    gizletAppVolume = volume;
++    ma_device_set_master_volume(&AUDIO.System.device, gizletAppVolume*gizletMusicVolume);
++}
++
++// Gizlet: the player's music volume for this app, from gizlet_app.c
++__attribute__((visibility("hidden"))) void GizletAudioSetMusicVolume(float volume)
++{
++    gizletMusicVolume = volume;
++    if (AUDIO.System.isReady) ma_device_set_master_volume(&AUDIO.System.device, gizletAppVolume*gizletMusicVolume);
++}
++
++// Gizlet: the audio output changed (Bluetooth, headphones, casting). Opens the
++// default device again, so ALSA reads the new route; loaded sounds and music
++// streams stay.
++__attribute__((visibility("hidden"))) void GizletAudioReopen(void)
++{
++    if (!AUDIO.System.isReady) return;
++    ma_device_config config = ma_device_config_init(ma_device_type_playback);
++    config.playback.pDeviceID = NULL;
++    config.playback.format = AUDIO_DEVICE_FORMAT;
++    config.playback.channels = AUDIO_DEVICE_CHANNELS;
++    config.sampleRate = AUDIO_DEVICE_SAMPLE_RATE;
++    config.periodSizeInFrames = AUDIO_DEVICE_PERIOD_SIZE_IN_FRAMES;
++    config.dataCallback = OnSendAudioDataToDevice;
++    config.pUserData = NULL;
++    config.noPreSilencedOutputBuffer = true;
++    config.noFixedSizedCallback = true;
++
++    ma_device_uninit(&AUDIO.System.device);
++    if ((ma_device_init(&AUDIO.System.context, &config, &AUDIO.System.device) != MA_SUCCESS) ||
++        (ma_device_start(&AUDIO.System.device) != MA_SUCCESS))
++    {
++        TRACELOG(LOG_WARNING, "AUDIO: Gizlet: Failed to reopen the playback device");
++        AUDIO.System.isReady = false;
++        return;
++    }
++    ma_device_set_master_volume(&AUDIO.System.device, gizletAppVolume*gizletMusicVolume);
++    TRACELOG(LOG_INFO, "AUDIO: Gizlet: Playback device reopened for the new output");
+ }
+ 
+ // Get master volume (listener)
+ float GetMasterVolume(void)
+ {
+-    float volume = 0.0f;
+-    ma_device_get_master_volume(&AUDIO.System.device, &volume);
+-    return volume;
++    return gizletAppVolume;
+ }
+ 
+ //----------------------------------------------------------------------------------
