@@ -181,11 +181,10 @@ impl Controls {
         }
     }
 
-    /// Reads this frame's controls. While `text_mode` is on, the keyboard types
-    /// instead of pressing buttons, except for the arrow keys.
-    pub fn read(&mut self, dt: f32, time: f64, text_mode: bool, swap_ab: bool) -> (Input, RawPad) {
+    /// Reads this frame's controls.
+    pub fn read(&mut self, dt: f32, time: f64, swap_ab: bool) -> (Input, RawPad) {
         self.raw.swap_ab = swap_ab;
-        let raw = self.raw.read_raw(time, text_mode);
+        let raw = self.raw.read_raw(time);
         let stick = STICK.max(self.raw.config().deadzone[0]);
         let mut input = Input { text: raw.text.clone(), ..Input::default() };
         let mut presses = Vec::new();
