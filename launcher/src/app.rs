@@ -1483,10 +1483,6 @@ impl App {
         self.pages.len()
     }
 
-    pub fn text_input_active(&self) -> bool {
-        self.keyboard.is_some()
-    }
-
     pub fn set_scripted(&mut self, scripted: bool) {
         self.scripted = scripted;
     }

@@ -1,4 +1,5 @@
 import hashlib
+import subprocess
 
 
 def check(dtb, fdt, check_device_tree):
@@ -10,6 +11,34 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, card, "simple-audio-card,pin-switches") == "Internal Speakers"
     assert fdt(dtb, card + "/simple-audio-card,cpu", "sound-dai", "u") == fdt(dtb, "/i2s@ff070000", "phandle", "u")
     assert fdt(dtb, card + "/simple-audio-card,codec", "sound-dai", "u") == fdt(dtb, "/i2c@ff180000/pmic@20", "phandle", "u")
+    for opp, microvolt in [
+        ("opp-600000000", "950000 950000 1350000"),
+        ("opp-816000000", "1050000 1050000 1350000"),
+        ("opp-1008000000", "1175000 1175000 1350000"),
+        ("opp-1200000000", "1300000 1300000 1350000"),
+        ("opp-1296000000", "1350000 1350000 1350000"),
+    ]:
+        assert fdt(dtb, f"/opp-table-0/{opp}", "opp-microvolt", "u") == microvolt
+    assert fdt(dtb, "/opp-table-0/opp-600000000", "opp-suspend") == ""
+    try:
+        fdt(dtb, "/opp-table-0/opp-1416000000", "opp-hz")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("opp-1416000000 should be removed from /opp-table-0 on R36MAX2")
+    for opp, microvolt in [
+        ("opp-200000000", "950000"),
+        ("opp-300000000", "975000"),
+        ("opp-400000000", "1050000"),
+        ("opp-480000000", "1125000"),
+    ]:
+        assert fdt(dtb, f"/opp-table-1/{opp}", "opp-microvolt", "u") == microvolt
+    try:
+        fdt(dtb, "/opp-table-1/opp-560000000", "opp-hz")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("opp-560000000 should be removed from /opp-table-1 on R36MAX2")
     assert fdt(dtb, "/r36-usb-route", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
     assert fdt(dtb, "/usb@ff300000", "dr_mode") == "host"
     panel = "/dsi@ff450000/panel@0"

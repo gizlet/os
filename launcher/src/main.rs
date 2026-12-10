@@ -312,7 +312,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { ZOOM };
         painter.zoom = landscape_zoom(zoom);
         painter.resize();
-        let (mut input, mut pad) = controls.read(dt, app.time, app.text_input_active(), app.settings.swap_ab);
+        let (mut input, mut pad) = controls.read(dt, app.time, app.settings.swap_ab);
         home_released |= !pad.down(input::Button::Home);
         if !home_released {
             input.pressed.retain(|action| *action != input::Action::Home);

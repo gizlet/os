@@ -116,19 +116,46 @@ mod dbus {
         })
     }
 
+    /// Finds the best active iwd station `(station_path, iface_name, connected_network_path)`
+    /// in a single `GetManagedObjects` call, using `select_station` to prefer a connected
+    /// station when multiple wireless interfaces exist.
+    /// Returns `None` if D-Bus is unreachable, `Some(None)` if iwd has no stations yet.
+    pub fn iwd_active_station() -> Option<Option<(String, String, Option<String>)>> {
+        let objects = managed_objects(IWD_BUS)?;
+        let mut stations = Vec::new();
+        for (path, ifaces) in &objects {
+            let Some(dev) = ifaces.get("net.connman.iwd.Device") else { continue };
+            let Some(st) = ifaces.get("net.connman.iwd.Station") else { continue };
+            let Some(iface) = dev.get("Name").and_then(|v| <&str>::try_from(v).ok()) else { continue };
+            let Some(state) = st.get("State").and_then(|v| <&str>::try_from(v).ok()) else { continue };
+            stations.push((path.as_str().to_string(), iface.to_string(), state.to_string()));
+        }
+        let Some((station_path, iface)) = select_station(&stations) else {
+            return Some(None);
+        };
+        let connected = objects
+            .iter()
+            .find(|(p, _)| p.as_str() == station_path)
+            .and_then(|(_, ifaces)| ifaces.get("net.connman.iwd.Station"))
+            .and_then(|st| st.get("ConnectedNetwork"))
+            .and_then(|v| <&ObjectPath<'_>>::try_from(v).ok())
+            .map(|p| p.as_str().to_string());
+        Some(Some((station_path, iface, connected)))
+    }
+
     /// Finds the iwd station path for `iface` and its connected network path (if any)
     /// in a single `GetManagedObjects` call.
     pub fn iwd_station_info(iface: &str) -> Option<(String, Option<String>)> {
         let objects = managed_objects(IWD_BUS)?;
         for (path, ifaces) in &objects {
             let Some(dev) = ifaces.get("net.connman.iwd.Device") else { continue };
+            let Some(st) = ifaces.get("net.connman.iwd.Station") else { continue };
             let name = dev.get("Name").and_then(|v| <&str>::try_from(v).ok());
             if name != Some(iface) {
                 continue;
             }
-            let connected = ifaces
-                .get("net.connman.iwd.Station")
-                .and_then(|st| st.get("ConnectedNetwork"))
+            let connected = st
+                .get("ConnectedNetwork")
                 .and_then(|v| <&ObjectPath<'_>>::try_from(v).ok())
                 .map(|p| p.as_str().to_string());
             return Some((path.as_str().to_string(), connected));
@@ -784,7 +811,7 @@ impl Iwd {
         Ok(Iwd { switchable: Path::new(SWITCH).exists() })
     }
 
-    fn iface() -> Option<String> {
+    fn sysfs_iface() -> Option<String> {
         class_dirs("net")
             .into_iter()
             .find(|d| d.join("wireless").exists() || d.join("phy80211").exists())
@@ -804,13 +831,39 @@ impl Iwd {
         if !Self::running() {
             return Err("Wi-Fi is off".into());
         }
-        Self::iface().ok_or_else(|| "no Wi-Fi adapter".into())
+        match dbus::iwd_active_station() {
+            Some(Some((_, iface, _))) => return Ok(iface),
+            Some(None) => {}
+            None => {
+                if let Some((_, iface)) = Self::dbus_active_station() {
+                    return Ok(iface);
+                }
+            }
+        }
+        Self::sysfs_iface().ok_or_else(|| "no Wi-Fi adapter".into())
+    }
+
+    /// Best active iwd station as `(object path, interface name)`, preferring a
+    /// connected station when multiple wireless interfaces exist.
+    fn dbus_active_station() -> Option<(String, String)> {
+        let tree = busctl(&["--list", "tree", IWD_BUS]).ok()?;
+        let stations: Vec<(String, String, String)> = dbus_device_paths(&tree)
+            .into_iter()
+            .filter_map(|path| {
+                let state = busctl(&["get-property", IWD_BUS, path, "net.connman.iwd.Station", "State"]).ok()?;
+                let state = busctl_values(&state).get(1)?.clone();
+                let name = busctl(&["get-property", IWD_BUS, path, "net.connman.iwd.Device", "Name"]).ok()?;
+                let iface = busctl_values(&name).get(1)?.clone();
+                Some((path.to_string(), iface, state))
+            })
+            .collect();
+        select_station(&stations)
     }
 
     /// iwd's station object for `iface`, such as `/net/connman/iwd/0/4`.
     fn dbus_station(iface: &str) -> Option<String> {
         let tree = busctl(&["--list", "tree", IWD_BUS]).ok()?;
-        tree.lines().map(str::trim).filter(|p| p.split('/').filter(|c| !c.is_empty()).count() == 5).find_map(|path| {
+        dbus_device_paths(&tree).into_iter().find_map(|path| {
             let name = busctl(&["get-property", IWD_BUS, path, "net.connman.iwd.Device", "Name"]).ok()?;
             (busctl_values(&name).get(1).map(String::as_str) == Some(iface)).then(|| path.to_string())
         })
@@ -877,6 +930,42 @@ fn busctl_values(out: &str) -> Vec<String> {
         }
     }
     values
+}
+
+/// Device object paths in `busctl --list tree net.connman.iwd` (`/net/connman/iwd/<phy>/<dev>`).
+fn dbus_device_paths(tree: &str) -> Vec<&str> {
+    tree.lines()
+        .map(str::trim)
+        .filter(|p| {
+            let Some(rest) = p.strip_prefix("/net/connman/iwd/") else { return false };
+            let mut parts = rest.split('/');
+            matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(phy), Some(dev), None)
+                    if !phy.is_empty()
+                        && phy.bytes().all(|b| b.is_ascii_digit())
+                        && !dev.is_empty()
+                        && dev.bytes().all(|b| b.is_ascii_digit())
+            )
+        })
+        .collect()
+}
+
+/// Choose the preferred iwd station from `(object_path, iface_name, state)` tuples:
+/// connected first, then connecting/roaming, then alphabetically by interface name.
+fn select_station(stations: &[(String, String, String)]) -> Option<(String, String)> {
+    let rank = |state: &str| match state {
+        "connected" => 0u8,
+        "connecting" | "roaming" => 1u8,
+        _ => 2u8,
+    };
+    stations
+        .iter()
+        .filter(|(_, iface, _)| !iface.is_empty())
+        .min_by(|(_, iface_a, state_a), (_, iface_b, state_b)| {
+            rank(state_a).cmp(&rank(state_b)).then_with(|| iface_a.cmp(iface_b))
+        })
+        .map(|(path, iface, _)| (path.clone(), iface.clone()))
 }
 
 /// A network object `/net/connman/iwd/0/4/HEX_TYPE`: its SSID, exactly, from
@@ -950,25 +1039,37 @@ fn network_row(row: &str) -> Option<(String, String, String)> {
 impl Wifi for Iwd {
     fn state(&mut self) -> Result<WifiState, String> {
         let on = Self::running();
-        let iface = Self::iface();
-        let mut state = WifiState { on, adapter: iface.is_some(), link: WifiLink::default() };
-        let (true, Some(iface)) = (on, iface) else { return Ok(state) };
-        if let Some((station, connected)) = dbus::iwd_station_info(&iface) {
-            if let Some(path) = connected {
-                state.link.ssid = network_object(&path).map(|(ssid, _)| ssid);
-                let networks = dbus::iwd_ordered_networks(&station).unwrap_or_default();
-                state.link.signal = networks.iter().find(|(p, _)| *p == path).map(|(_, dbm)| signal_percent(*dbm));
-            }
-            return Ok(state);
+        if !on {
+            return Ok(WifiState { on, adapter: Self::sysfs_iface().is_some(), link: WifiLink::default() });
         }
-        if let Some(station) = Self::dbus_station(&iface) {
-            if let Some(path) = Self::dbus_connected(&station) {
-                state.link.ssid = network_object(&path).map(|(ssid, _)| ssid);
-                let networks = Self::dbus_networks(&station).unwrap_or_default();
-                state.link.signal = networks.iter().find(|(p, _)| *p == path).map(|(_, dbm)| signal_percent(*dbm));
+        match dbus::iwd_active_station() {
+            Some(Some((station, _, connected))) => {
+                let mut state = WifiState { on: true, adapter: true, link: WifiLink::default() };
+                if let Some(path) = connected {
+                    state.link.ssid = network_object(&path).map(|(ssid, _)| ssid);
+                    let networks = dbus::iwd_ordered_networks(&station)
+                        .or_else(|| Self::dbus_networks(&station))
+                        .unwrap_or_default();
+                    state.link.signal = networks.iter().find(|(p, _)| *p == path).map(|(_, dbm)| signal_percent(*dbm));
+                }
+                return Ok(state);
             }
-            return Ok(state);
+            Some(None) => {}
+            None => {
+                if let Some((station, _)) = Self::dbus_active_station() {
+                    let mut state = WifiState { on: true, adapter: true, link: WifiLink::default() };
+                    if let Some(path) = Self::dbus_connected(&station) {
+                        state.link.ssid = network_object(&path).map(|(ssid, _)| ssid);
+                        let networks = Self::dbus_networks(&station).unwrap_or_default();
+                        state.link.signal = networks.iter().find(|(p, _)| *p == path).map(|(_, dbm)| signal_percent(*dbm));
+                    }
+                    return Ok(state);
+                }
+            }
         }
+        let iface = Self::sysfs_iface();
+        let mut state = WifiState { on: true, adapter: iface.is_some(), link: WifiLink::default() };
+        let Some(iface) = iface else { return Ok(state) };
         // iwd needs a moment after starting before it lists the station.
         let Ok(out) = Self::iwctl(&["station", &iface, "show"], 5) else { return Ok(state) };
         for line in out.lines() {
@@ -998,11 +1099,14 @@ impl Wifi for Iwd {
         // next snapshot. `iwctl station list` exits 0 even with zero adapters.
         if on {
             for _ in 0..24 {
-                if Self::iface().is_some_and(|iface| {
-                    dbus::iwd_station_info(&iface).is_some()
-                        || Self::dbus_station(&iface).is_some()
-                        || Self::iwctl(&["station", &iface, "show"], 3).is_ok()
-                }) {
+                let ready = match dbus::iwd_active_station() {
+                    Some(Some(_)) => true,
+                    Some(None) => false,
+                    None => Self::dbus_active_station().is_some(),
+                };
+                if ready
+                    || Self::sysfs_iface().is_some_and(|iface| Self::iwctl(&["station", &iface, "show"], 3).is_ok())
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -1599,6 +1703,52 @@ mod tests {
         assert_eq!(v[3].parse::<i32>().unwrap() / 100, -51);
         assert_eq!(busctl_values(r#"s "a \"b\"""#), ["s", "a \"b\""]);
         assert_eq!(network_object("/net/connman/iwd/0/4"), None);
+    }
+
+    #[test]
+    fn selects_active_iwd_station_from_dbus_tree() {
+        let tree = "\
+/
+/net
+/net/connman
+/net/connman/iwd
+/net/connman/iwd/known_networks
+/net/connman/iwd/known_networks/686f6d65_psk
+/net/connman/iwd/0
+/net/connman/iwd/0/4
+/net/connman/iwd/0/4/686f6d65_psk
+/net/connman/iwd/1/7
+";
+        assert_eq!(dbus_device_paths(tree), vec!["/net/connman/iwd/0/4", "/net/connman/iwd/1/7"]);
+
+        let stations = vec![
+            ("/net/connman/iwd/0/4".to_string(), "wlan0".to_string(), "disconnected".to_string()),
+            ("/net/connman/iwd/1/7".to_string(), "wlan1".to_string(), "connected".to_string()),
+        ];
+        assert_eq!(
+            select_station(&stations),
+            Some(("/net/connman/iwd/1/7".to_string(), "wlan1".to_string()))
+        );
+
+        let connecting = vec![
+            ("/net/connman/iwd/0/4".to_string(), "wlan0".to_string(), "disconnected".to_string()),
+            ("/net/connman/iwd/1/7".to_string(), "wlan1".to_string(), "connecting".to_string()),
+        ];
+        assert_eq!(
+            select_station(&connecting),
+            Some(("/net/connman/iwd/1/7".to_string(), "wlan1".to_string()))
+        );
+
+        let tied = vec![
+            ("/net/connman/iwd/1/7".to_string(), "wlan1".to_string(), "disconnected".to_string()),
+            ("/net/connman/iwd/0/4".to_string(), "wlan0".to_string(), "disconnected".to_string()),
+            ("/net/connman/iwd/2/9".to_string(), String::new(), "connected".to_string()),
+        ];
+        assert_eq!(
+            select_station(&tied),
+            Some(("/net/connman/iwd/0/4".to_string(), "wlan0".to_string()))
+        );
+        assert_eq!(select_station(&[]), None);
     }
 
     #[test]
