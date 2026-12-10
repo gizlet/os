@@ -48,6 +48,25 @@ int main(void) {
     check(!lease_battery_low(1, 1), "charging");
     check(!lease_battery_low(0, -1), "unknown charge");
 
+    check(lease_parse("playing\n") == REQUEST_PLAYING, "playing");
+    check(lease_parse("not playing") == REQUEST_NOT_PLAYING, "not playing");
+    check(lease_parse("playing loud") == REQUEST_UNKNOWN, "playing with more words");
+    int playing = 0;
+    playing = lease_playing_apply(playing, REQUEST_PLAYING);
+    check(playing, "playing sets the flag");
+    check(lease_apply(LEASE_AWAKE, REQUEST_PLAYING) == LEASE_AWAKE, "playing leaves the lease");
+    check(lease_playing_apply(playing, REQUEST_AWAKE), "a lease word leaves the flag");
+    check(!lease_playing_apply(playing, REQUEST_NOT_PLAYING), "not playing clears it");
+    check(!lease_playing_apply(playing, REQUEST_RELEASE), "release clears it");
+
+    unsigned char keys[96] = {0};
+    check(!lease_volume_only(keys, sizeof keys), "no keys");
+    keys[114 / 8] |= 1u << (114 % 8);
+    keys[115 / 8] |= 1u << (115 % 8);
+    check(lease_volume_only(keys, sizeof keys), "volume down and up");
+    keys[116 / 8] |= 1u << (116 % 8);
+    check(!lease_volume_only(keys, sizeof keys), "with the power key");
+
     if (failures) return 1;
     puts("lease_test: ok");
     return 0;
