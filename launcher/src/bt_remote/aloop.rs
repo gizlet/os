@@ -15,9 +15,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-#[cfg(target_os = "linux")]
-use std::time::Instant;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const CHANNELS: u32 = 1;
@@ -119,6 +117,14 @@ enum Ctrl {
     Stop,
 }
 
+trait PlaybackSink: Send + 'static {
+    fn write_frame(&mut self, frame: &[i16; FRAME_SAMPLES]) -> Result<(), String>;
+    fn capture_open(&self) -> bool;
+    fn reopen(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 pub struct AloopWriter {
     pub substream: u8,
     pub(crate) queue: Arc<Mutex<PcmQueue>>,
@@ -131,31 +137,86 @@ pub struct AloopWriter {
 impl AloopWriter {
     pub fn start(mac: &str, name: &str, device_dir: PathBuf) -> Option<Self> {
         let sel = ensure_loopback_substream()?;
-        let route_path = PathBuf::from(BT_MIC_ROUTE_PATH);
-        let route = AtvvMicRoute {
-            mac: mac.to_string(),
-            name: name.to_string(),
-            substream: sel.substream,
-        };
-        let _ = bluetooth::write_atvv_mic_route_at(&route_path, Some(&route));
-        let _ = bluetooth::sync_audio_output_prefer(&device_dir, None);
+        let dev_name = sel.playback_device();
+        #[cfg(target_os = "linux")]
+        {
+            Self::start_with(
+                mac,
+                name,
+                sel.substream,
+                device_dir,
+                Some(PathBuf::from(BT_MIC_ROUTE_PATH)),
+                move || LinuxAlsaSink::open(dev_name),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dev_name;
+            Self::start_with(
+                mac,
+                name,
+                sel.substream,
+                device_dir,
+                Some(PathBuf::from(BT_MIC_ROUTE_PATH)),
+                || Ok(NullSink),
+            )
+        }
+    }
 
+    fn start_with<S, F>(
+        mac: &str,
+        name: &str,
+        substream: u8,
+        device_dir: PathBuf,
+        route_path: Option<PathBuf>,
+        open_initial: F,
+    ) -> Option<Self>
+    where
+        S: PlaybackSink,
+        F: FnOnce() -> Result<S, String> + Send + 'static,
+    {
         let queue = Arc::new(Mutex::new(PcmQueue::default()));
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let q = Arc::clone(&queue);
-        let dev_name = sel.playback_device();
+        let dev_name = LoopbackSelection { substream }.playback_device();
         let join = thread::Builder::new()
             .name("gizlet-bt-mic-pcm".into())
-            .spawn(move || run_writer_loop(&dev_name, q, ctrl_rx))
-            .ok();
+            .spawn(move || run_writer_loop_with(&dev_name, q, ctrl_rx, ready_tx, open_initial))
+            .ok()?;
+
+        // Configure 16 kHz loopback playback BEFORE advertising bt-mic.json so no
+        // capture client can lock snd-aloop at a conflicting rate first.
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("gizlet-bt-remote: loopback writer startup failed: {err}");
+                let _ = join.join();
+                return None;
+            }
+            Err(_) => {
+                let _ = join.join();
+                return None;
+            }
+        }
+
+        if let Some(ref rp) = route_path {
+            let route = AtvvMicRoute {
+                mac: mac.to_string(),
+                name: name.to_string(),
+                substream,
+            };
+            let _ = bluetooth::write_atvv_mic_route_at(rp, Some(&route));
+            let _ = bluetooth::sync_audio_output_prefer(&device_dir, None);
+        }
 
         Some(Self {
-            substream: sel.substream,
+            substream,
             queue,
             ctrl_tx,
-            join,
+            join: Some(join),
             device_dir,
-            route_path: Some(route_path),
+            route_path,
         })
     }
 
@@ -210,17 +271,28 @@ impl Drop for AloopWriter {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn run_writer_loop(device: &str, queue: Arc<Mutex<PcmQueue>>, ctrl_rx: mpsc::Receiver<Ctrl>) {
-    use std::ffi::CString;
-
-    let mut alsa = match AlsaPlayback::open(device) {
-        Ok(p) => Some(p),
+fn run_writer_loop_with<S, F>(
+    device: &str,
+    queue: Arc<Mutex<PcmQueue>>,
+    ctrl_rx: mpsc::Receiver<Ctrl>,
+    ready_tx: mpsc::SyncSender<Result<(), String>>,
+    open_initial: F,
+) where
+    S: PlaybackSink,
+    F: FnOnce() -> Result<S, String>,
+{
+    let mut sink = match open_initial() {
+        Ok(s) => {
+            let _ = ready_tx.send(Ok(()));
+            s
+        }
         Err(err) => {
             eprintln!("gizlet-bt-remote: unable to open {device}: {err}");
-            None
+            let _ = ready_tx.send(Err(err));
+            return;
         }
     };
+    let mut ready = true;
 
     let frame_dur = Duration::from_millis(16);
     let mut next_tick = Instant::now();
@@ -231,9 +303,9 @@ fn run_writer_loop(device: &str, queue: Arc<Mutex<PcmQueue>>, ctrl_rx: mpsc::Rec
         if ctrl_rx.try_recv().is_ok() {
             break;
         }
-        if alsa.is_none() && last_reopen.elapsed() >= Duration::from_secs(2) {
+        if !ready && last_reopen.elapsed() >= Duration::from_secs(2) {
             last_reopen = Instant::now();
-            alsa = AlsaPlayback::open(device).ok();
+            ready = sink.reopen().is_ok();
         }
 
         let had_speech = queue
@@ -241,14 +313,10 @@ fn run_writer_loop(device: &str, queue: Arc<Mutex<PcmQueue>>, ctrl_rx: mpsc::Rec
             .map(|mut q| q.next_frame(&mut frame))
             .unwrap_or(false);
 
-        if let Some(ref mut pcm) = alsa {
-            // Write silence only when capture stream is open or right after speech to prevent busy spinning;
-            // keeping continuous write when capture is active keeps timing exact without dropping samples.
-            if had_speech || loopback_capture_open_for(device) {
-                if let Err(err) = pcm.write_frame(&frame) {
-                    eprintln!("gizlet-bt-remote: loopback write error: {err}");
-                    alsa = None;
-                }
+        if ready && (had_speech || sink.capture_open()) {
+            if let Err(err) = sink.write_frame(&frame) {
+                eprintln!("gizlet-bt-remote: loopback write error: {err}");
+                ready = false;
             }
         }
 
@@ -260,17 +328,56 @@ fn run_writer_loop(device: &str, queue: Arc<Mutex<PcmQueue>>, ctrl_rx: mpsc::Rec
             next_tick = now;
         }
     }
-    let _ = CString::new(device); // keep unused CString import check clean
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_writer_loop(_device: &str, queue: Arc<Mutex<PcmQueue>>, ctrl_rx: mpsc::Receiver<Ctrl>) {
-    let mut frame = [0i16; FRAME_SAMPLES];
-    while ctrl_rx.try_recv().is_err() {
-        if let Ok(mut q) = queue.lock() {
-            q.next_frame(&mut frame);
+struct NullSink;
+
+#[cfg(not(target_os = "linux"))]
+impl PlaybackSink for NullSink {
+    fn write_frame(&mut self, _frame: &[i16; FRAME_SAMPLES]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn capture_open(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxAlsaSink {
+    device: String,
+    pcm: Option<AlsaPlayback>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxAlsaSink {
+    fn open(device: String) -> Result<Self, String> {
+        let pcm = AlsaPlayback::open(&device)?;
+        Ok(Self { device, pcm: Some(pcm) })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PlaybackSink for LinuxAlsaSink {
+    fn write_frame(&mut self, frame: &[i16; FRAME_SAMPLES]) -> Result<(), String> {
+        let Some(ref mut pcm) = self.pcm else {
+            return Err("loopback closed".into());
+        };
+        if let Err(err) = pcm.write_frame(frame) {
+            self.pcm = None;
+            return Err(err);
         }
-        thread::sleep(Duration::from_millis(16));
+        Ok(())
+    }
+
+    fn capture_open(&self) -> bool {
+        loopback_capture_open_for(&self.device)
+    }
+
+    fn reopen(&mut self) -> Result<(), String> {
+        self.pcm = Some(AlsaPlayback::open(&self.device)?);
+        Ok(())
     }
 }
 
@@ -487,5 +594,69 @@ mod tests {
             assert_eq!(frame, [0i16; FRAME_SAMPLES]);
         }
         assert!(!q.next_frame(&mut frame));
+    }
+
+    struct DummySink;
+    impl PlaybackSink for DummySink {
+        fn write_frame(&mut self, _frame: &[i16; FRAME_SAMPLES]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn capture_open(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn publishes_mic_route_only_after_alsa_writer_configures_loopback() {
+        let dir = std::env::temp_dir().join(format!("gizlet-aloop-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dev_dir = dir.join("device");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        let route_path = dir.join("bt-mic.json");
+        let route_during_open = route_path.clone();
+
+        let writer = AloopWriter::start_with(
+            "66:77:88:99:AA:BB",
+            "Remote Mic",
+            1,
+            dev_dir,
+            Some(route_path.clone()),
+            move || {
+                // Route file MUST NOT exist until initial ALSA configuration completes.
+                assert!(!route_during_open.exists());
+                Ok(DummySink)
+            },
+        );
+        assert!(writer.is_some());
+        assert!(route_path.exists());
+        let parsed = bluetooth::read_atvv_mic_route_at(&route_path).unwrap();
+        assert_eq!(parsed.mac, "66:77:88:99:AA:BB");
+        assert_eq!(parsed.substream, 1);
+
+        drop(writer);
+        assert!(!route_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn does_not_publish_mic_route_when_alsa_writer_fails_to_open() {
+        let dir = std::env::temp_dir().join(format!("gizlet-aloop-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dev_dir = dir.join("device");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        let route_path = dir.join("bt-mic.json");
+
+        let writer = AloopWriter::start_with(
+            "66:77:88:99:AA:BB",
+            "Remote Mic",
+            1,
+            dev_dir,
+            Some(route_path.clone()),
+            || Err::<DummySink, String>("48 kHz rate lock".into()),
+        );
+        assert!(writer.is_none());
+        assert!(!route_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

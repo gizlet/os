@@ -7,6 +7,7 @@ pub mod bluetooth;
 pub mod bt_remote;
 pub mod cast;
 pub mod cli;
+#[cfg(unix)]
 pub mod dbus;
 pub mod inbox;
 pub mod input_resolve;

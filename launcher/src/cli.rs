@@ -212,10 +212,18 @@ pub fn main(args: &[String]) -> i32 {
 
 /// `gizlet ai ...`: the AI gateway apps reach at http://127.0.0.1:8766/v1.
 fn bt_remote(device_dir: std::path::PathBuf, args: &[String]) -> Result<(), String> {
-    match args {
-        [sub] if sub == "serve" => crate::bt_remote::daemon::run_serve(device_dir)
-            .map_err(|e| format!("bt-remote serve: {e}")),
-        _ => Err("usage: gizlet bt-remote serve".into()),
+    #[cfg(unix)]
+    {
+        match args {
+            [sub] if sub == "serve" => crate::bt_remote::daemon::run_serve(device_dir)
+                .map_err(|e| format!("bt-remote serve: {e}")),
+            _ => Err("usage: gizlet bt-remote serve".into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (device_dir, args);
+        Err("gizlet bt-remote is only supported on Linux".into())
     }
 }
 

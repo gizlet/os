@@ -2,21 +2,30 @@
 //! wireless microphone, AI voice dictation, and Launcher IPC client.
 
 pub mod adpcm;
+#[cfg(unix)]
 pub mod aloop;
+#[cfg(unix)]
 pub mod atvv;
 pub mod config;
+#[cfg(unix)]
 pub mod daemon;
 pub mod dictation;
 pub mod keymap;
+#[cfg(unix)]
 pub mod uhid;
 
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::Duration;
 
 pub const UNIT: &str = "gizlet-bt-remote.service";
@@ -70,6 +79,19 @@ pub enum DaemonEvent {
 /// Ensures `gizlet-bt-remote.service` is running under systemd (using the baked
 /// unit on newer card images, or a transient `systemd-run` unit on older OTA cards).
 pub fn ensure_running(prefix: &Path) -> Result<(), String> {
+    #[cfg(not(unix))]
+    {
+        let _ = prefix;
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        ensure_running_unix(prefix)
+    }
+}
+
+#[cfg(unix)]
+fn ensure_running_unix(prefix: &Path) -> Result<(), String> {
     if !Path::new("/run/systemd/system").is_dir() {
         return Ok(());
     }
@@ -133,10 +155,15 @@ impl BtRemoteClient {
     pub fn connect_background() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<DaemonCommand>();
         let (event_tx, event_rx) = mpsc::channel::<DaemonEvent>();
-        thread::Builder::new()
-            .name("gizlet-bt-remote-ipc".into())
-            .spawn(move || run_ipc_client(SOCKET_PATH, cmd_rx, event_tx))
-            .ok();
+        #[cfg(unix)]
+        {
+            thread::Builder::new()
+                .name("gizlet-bt-remote-ipc".into())
+                .spawn(move || run_ipc_client(SOCKET_PATH, cmd_rx, event_tx))
+                .ok();
+        }
+        #[cfg(not(unix))]
+        let _ = (cmd_rx, event_tx);
         Self { cmd_tx, event_rx }
     }
 
@@ -158,15 +185,23 @@ impl BtRemoteClient {
 
 /// Sends a one-shot JSON-line command to `/run/gizlet/bt-remote.sock` if active.
 pub fn send_one_shot(cmd: &DaemonCommand) {
-    let Ok(mut stream) = UnixStream::connect(SOCKET_PATH) else {
-        return;
-    };
-    if let Ok(mut line) = serde_json::to_string(cmd) {
-        line.push('\n');
-        let _ = stream.write_all(line.as_bytes());
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(mut stream) = UnixStream::connect(SOCKET_PATH) else {
+            return;
+        };
+        if let Ok(mut line) = serde_json::to_string(cmd) {
+            line.push('\n');
+            let _ = stream.write_all(line.as_bytes());
+        }
     }
 }
 
+#[cfg(unix)]
 fn run_ipc_client(
     sock_path: &str,
     cmd_rx: mpsc::Receiver<DaemonCommand>,
@@ -261,13 +296,14 @@ fn run_ipc_client(
     }
 }
 
+#[cfg(unix)]
 fn write_cmd(stream: &mut UnixStream, cmd: &DaemonCommand) -> std::io::Result<()> {
     let mut line = serde_json::to_string(cmd).map_err(std::io::Error::other)?;
     line.push('\n');
     stream.write_all(line.as_bytes())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
