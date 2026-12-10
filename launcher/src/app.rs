@@ -1203,6 +1203,7 @@ pub struct App {
     pub bt_remotes: RemoteConfig,
     pub bt_remote_mac: Option<String>,
     pub bt_remote_ipc: BtRemoteClient,
+    bt_adapter_seen: bool,
     bt_text_session: Option<u64>,
     pub bt_voice: BtVoiceUi,
     pub bt_passkey: Option<BtPasskeyModal>,
@@ -1439,6 +1440,7 @@ impl App {
             bt_remotes,
             bt_remote_mac: None,
             bt_remote_ipc,
+            bt_adapter_seen: gizlet_launcher::bluetooth::has_adapter(),
             bt_text_session: None,
             bt_voice: BtVoiceUi::Idle,
             bt_passkey: None,
@@ -2987,10 +2989,22 @@ impl App {
                     }
                 }
                 if let Ok(b) = &s.bluetooth {
-                    if b.adapter.is_none() {
+                    let has_adapter = b.adapter.is_some();
+                    if !has_adapter {
                         self.bt.nearby = None;
                         self.bt.scanning = false;
                         self.bt.busy = None;
+                    }
+                    if bt_remote_adapter_appeared(&mut self.bt_adapter_seen, has_adapter, s.simulated) {
+                        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+                        {
+                            let prefix = self.prefix.clone();
+                            std::thread::spawn(move || {
+                                if let Err(error) = gizlet_launcher::bt_remote::ensure_running(&prefix) {
+                                    eprintln!("Gizlet launcher: cannot start Bluetooth remote service: {error}");
+                                }
+                            });
+                        }
                     }
                     let old_pcm = self
                         .snapshot
@@ -8592,4 +8606,37 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(prefix);
     }
+
+    #[test]
+    fn bt_remote_adapter_appeared_tracks_hotplug_transitions_and_ignores_simulated() {
+        let mut seen = false;
+        assert!(!bt_remote_adapter_appeared(&mut seen, false, false));
+        assert!(!seen);
+
+        // Hot-plugging a dongle triggers daemon startup once until unplugged.
+        assert!(bt_remote_adapter_appeared(&mut seen, true, false));
+        assert!(seen);
+        assert!(!bt_remote_adapter_appeared(&mut seen, true, false));
+        assert!(seen);
+
+        // Unplugging resets tracking so replugging triggers startup again.
+        assert!(!bt_remote_adapter_appeared(&mut seen, false, false));
+        assert!(!seen);
+        assert!(bt_remote_adapter_appeared(&mut seen, true, false));
+
+        // Simulated snapshots never start the Linux systemd service.
+        let mut sim_seen = false;
+        assert!(!bt_remote_adapter_appeared(&mut sim_seen, true, true));
+        assert!(sim_seen);
+    }
+}
+
+fn bt_remote_adapter_appeared(seen: &mut bool, has_adapter: bool, simulated: bool) -> bool {
+    if simulated {
+        *seen = has_adapter;
+        return false;
+    }
+    let appeared = has_adapter && !*seen;
+    *seen = has_adapter;
+    appeared
 }
