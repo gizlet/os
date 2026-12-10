@@ -140,6 +140,13 @@ impl BtRemoteClient {
         Self { cmd_tx, event_rx }
     }
 
+    #[doc(hidden)]
+    pub fn loopback_for_test() -> (Self, mpsc::Receiver<DaemonCommand>, mpsc::Sender<DaemonEvent>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        (Self { cmd_tx, event_rx }, cmd_rx, event_tx)
+    }
+
     pub fn send(&self, cmd: DaemonCommand) {
         let _ = self.cmd_tx.send(cmd);
     }

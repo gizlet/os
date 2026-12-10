@@ -49,6 +49,20 @@ pub fn swap_ab_resolved(config: &InputConfig) -> bool {
     a.contains(&south) && !a.contains(&east) && b.contains(&east) && !b.contains(&south)
 }
 
+/// Resolves the effective A/B swap boolean given an [`InputConfig`] and the
+/// saved `swap_ab` setting.
+///
+/// A mapping loaded from `GIZLET_INPUT_CONFIG` (`from_file == true`) decides A
+/// and B itself (`device-input` ignores `swap_ab`), so the file's resolved
+/// bindings take precedence even when they disagree with `setting_swap_ab`.
+pub fn effective_swap_ab(config: &InputConfig, setting_swap_ab: bool) -> bool {
+    if config.from_file {
+        swap_ab_resolved(config)
+    } else {
+        setting_swap_ab
+    }
+}
+
 fn normalize_deadzone(value: f32) -> f32 {
     if !value.is_finite() || value <= 0.0 {
         0.0
@@ -313,5 +327,20 @@ mod tests {
         assert_eq!(normalize_deadzone(0.95).to_string(), "0.9");
         assert_eq!(normalize_deadzone(0.2).to_string(), "0.2");
         assert_eq!(normalize_deadzone(0.18).to_string(), "0.18");
+    }
+
+    #[test]
+    fn effective_swap_ab_prefers_file_mapping_when_disagreeing_with_setting() {
+        let default_cfg = InputConfig::default();
+        assert!(!effective_swap_ab(&default_cfg, false));
+        assert!(effective_swap_ab(&default_cfg, true));
+
+        let file_swapped = InputConfig::parse(r#"{"version":1,"gamepad":{"a":["south"],"b":["east"]}}"#).unwrap();
+        assert!(effective_swap_ab(&file_swapped, false));
+        assert!(effective_swap_ab(&file_swapped, true));
+
+        let file_unswapped = InputConfig::parse(r#"{"version":1,"gamepad":{"a":["east"],"b":["south"]}}"#).unwrap();
+        assert!(!effective_swap_ab(&file_unswapped, false));
+        assert!(!effective_swap_ab(&file_unswapped, true));
     }
 }

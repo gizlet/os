@@ -1218,9 +1218,12 @@ pub struct App {
     pub time: f64,
     pub gamepads: Vec<String>,
     /// Whether the effective resolved gamepad mapping swaps A and B, used by
-    /// button hints so labels stay aligned when `GIZLET_INPUT_CONFIG` overrides
-    /// `settings.swap_ab`.
+    /// button hints and synchronized to `gizlet-bt-remote` so `GIZLET_INPUT_CONFIG`
+    /// overrides `settings.swap_ab`.
     pub swap_ab_hints: bool,
+    /// When `GIZLET_INPUT_CONFIG` loads from file, caches its resolved A/B swap
+    /// boolean so toggling `ItemId::SwapAb` keeps the file's precedence.
+    bt_input_swap_override: Option<bool>,
     /// Counts the device reports received, so the screen is redrawn after one.
     pub revision: u64,
     /// Sounds to play, taken once a frame by [`App::take_sounds`].
@@ -1352,6 +1355,16 @@ impl App {
     }
 
     pub fn with_prefix(prefix: PathBuf, release: Option<String>) -> App {
+        let input_config = gizlet_device_input::InputConfig::load();
+        Self::with_prefix_and_input(prefix, release, &input_config, BtRemoteClient::connect_background())
+    }
+
+    pub(crate) fn with_prefix_and_input(
+        prefix: PathBuf,
+        release: Option<String>,
+        input_config: &gizlet_device_input::InputConfig,
+        bt_remote_ipc: BtRemoteClient,
+    ) -> App {
         let library = Library::new(prefix.clone());
         let settings_path = crate::settings::settings_path(library.profile());
         let settings = Settings::load(&settings_path);
@@ -1366,14 +1379,15 @@ impl App {
         } else {
             HomeRow::Buttons
         };
-        let swap_ab_hints = settings.swap_ab;
+        let bt_input_swap_override =
+            input_config.from_file.then(|| gizlet_launcher::input_resolve::swap_ab_resolved(input_config));
+        let swap_ab_hints = gizlet_launcher::input_resolve::effective_swap_ab(input_config, settings.swap_ab);
         let print_prefs = print::Preferences::load(&print::Preferences::path(library.profile()));
         let bg_writer = Arc::new(BgWriter::start());
         let fs_watch = FsWatcher::start(prefix.clone(), library.profile().to_path_buf(), apps_stamp);
         let bt_device_dir = library.device_dir();
         let bt_remotes = RemoteConfig::load(&bt_device_dir);
-        let bt_remote_ipc = BtRemoteClient::connect_background();
-        bt_remote_ipc.send(DaemonCommand::SetSwapAb { swap_ab: settings.swap_ab });
+        bt_remote_ipc.send(DaemonCommand::SetSwapAb { swap_ab: swap_ab_hints });
         let mut app = App {
             prefix: prefix.clone(),
             settings,
@@ -1439,6 +1453,7 @@ impl App {
             time: 0.0,
             gamepads: Vec::new(),
             swap_ab_hints,
+            bt_input_swap_override,
             revision: 0,
             sounds: Vec::new(),
             audio_reset: false,
@@ -1903,6 +1918,14 @@ impl App {
     /// The language as apps get it in `GIZLET_LANG`.
     pub fn lang_code(&self) -> &'static str {
         self.settings.language.app_code()
+    }
+
+    /// Synchronizes the resolved A/B swap state for hints and `gizlet-bt-remote`.
+    pub fn sync_resolved_swap_ab(&mut self, resolved: bool) {
+        if self.swap_ab_hints != resolved {
+            self.swap_ab_hints = resolved;
+            self.bt_remote_ipc.send(DaemonCommand::SetSwapAb { swap_ab: resolved });
+        }
     }
 
     fn save(&mut self) {
@@ -4900,8 +4923,8 @@ impl App {
             ItemId::ButtonTest => self.push(Page::ButtonTest),
             ItemId::SwapAb => {
                 self.settings.swap_ab = !self.settings.swap_ab;
-                self.swap_ab_hints = self.settings.swap_ab;
-                self.bt_remote_ipc.send(DaemonCommand::SetSwapAb { swap_ab: self.settings.swap_ab });
+                let resolved = self.bt_input_swap_override.unwrap_or(self.settings.swap_ab);
+                self.sync_resolved_swap_ab(resolved);
                 self.save();
             }
             ItemId::Language(lang) => {
@@ -8510,6 +8533,62 @@ mod tests {
             session_id: Some(first_session),
         });
         assert_eq!(app.keyboard.as_ref().unwrap().text, "");
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn bt_remote_swap_ab_follows_resolved_input_config_over_saved_setting() {
+        let prefix = test_prefix("bt-remote-swap-override");
+        let lib = Library::new(prefix.clone());
+        let settings_path = crate::settings::settings_path(lib.profile());
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+
+        // Case 1: saved swap_ab=false, GIZLET_INPUT_CONFIG maps A->south, B->east (swapped).
+        Settings { swap_ab: false, ..Settings::default() }.save(&settings_path).unwrap();
+        let swapped_cfg = gizlet_device_input::InputConfig::parse(
+            r#"{"version":1,"gamepad":{"a":["south"],"b":["east"]}}"#,
+        )
+        .unwrap();
+        let (ipc1, rx1, _ev1) = BtRemoteClient::loopback_for_test();
+        let mut app1 = App::with_prefix_and_input(prefix.clone(), None, &swapped_cfg, ipc1);
+        assert!(app1.swap_ab_hints);
+        assert_eq!(rx1.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: true }));
+
+        // Toggling ItemId::SwapAb flips saved setting, while file mapping keeps override=true.
+        app1.activate(&Item::new(ItemId::SwapAb, "", ItemValue::Toggle(false)));
+        assert!(app1.settings.swap_ab);
+        assert!(app1.swap_ab_hints);
+        assert!(rx1.try_recv().is_err());
+
+        // Case 2: saved swap_ab=true, GIZLET_INPUT_CONFIG maps A->east, B->south (not swapped).
+        Settings { swap_ab: true, ..Settings::default() }.save(&settings_path).unwrap();
+        let default_order_cfg = gizlet_device_input::InputConfig::parse(
+            r#"{"version":1,"gamepad":{"a":["east"],"b":["south"]}}"#,
+        )
+        .unwrap();
+        let (ipc2, rx2, _ev2) = BtRemoteClient::loopback_for_test();
+        let mut app2 = App::with_prefix_and_input(prefix.clone(), None, &default_order_cfg, ipc2);
+        assert!(!app2.swap_ab_hints);
+        assert_eq!(rx2.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: false }));
+        app2.activate(&Item::new(ItemId::SwapAb, "", ItemValue::Toggle(true)));
+        assert!(!app2.settings.swap_ab);
+        assert!(!app2.swap_ab_hints);
+        assert!(rx2.try_recv().is_err());
+
+        // Case 3: default config without file override follows setting toggles and sync_resolved_swap_ab.
+        Settings { swap_ab: false, ..Settings::default() }.save(&settings_path).unwrap();
+        let no_file_cfg = gizlet_device_input::InputConfig::default();
+        let (ipc3, rx3, _ev3) = BtRemoteClient::loopback_for_test();
+        let mut app3 = App::with_prefix_and_input(prefix.clone(), None, &no_file_cfg, ipc3);
+        assert!(!app3.swap_ab_hints);
+        assert_eq!(rx3.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: false }));
+        app3.activate(&Item::new(ItemId::SwapAb, "", ItemValue::Toggle(false)));
+        assert!(app3.swap_ab_hints);
+        assert_eq!(rx3.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: true }));
+        app3.sync_resolved_swap_ab(false);
+        assert!(!app3.swap_ab_hints);
+        assert_eq!(rx3.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: false }));
 
         let _ = std::fs::remove_dir_all(prefix);
     }

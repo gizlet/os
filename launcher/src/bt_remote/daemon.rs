@@ -746,7 +746,8 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
     };
 
     let cfg = RemoteConfig::load(&device_dir);
-    let swap_ab = crate::settings::current().swap_ab;
+    let input_config = gizlet_device_input::InputConfig::load();
+    let swap_ab = crate::input_resolve::effective_swap_ab(&input_config, crate::settings::current().swap_ab);
     let mut router = KeyRouter::new(cfg.clone(), swap_ab);
     let atvv = atvv::spawn(device_dir.clone(), cfg, Arc::clone(&emit));
     let mut uhid = match UhidGamepad::create() {
