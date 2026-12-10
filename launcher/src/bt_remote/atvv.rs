@@ -591,7 +591,9 @@ fn refresh_atvv_objects(
     }
 
     // Finish any CTL- or PTT-started capture whose source remote disconnected or disabled voice.
-    finalize_capture_if_source_gone(devices, cfg, capture, aloop, dictation_worker, emit_event);
+    finalize_capture_if_source_gone(devices, cfg, capture, aloop, dictation_worker, emit_event, &mut |p, b| {
+        let _ = write_char(conn, p, b);
+    });
     let active_capture_mac = capture.as_ref().map(|c| c.mac.as_str());
 
     path_to_role.clear();
@@ -929,22 +931,21 @@ fn finish_capture_payload(
     }
 }
 
-fn finalize_capture_if_source_gone(
+fn finalize_capture_if_source_gone<F: FnMut(&str, &[u8])>(
     devices: &HashMap<String, GattChars>,
     cfg: &RemoteConfig,
     capture: &mut Option<ActiveCapture>,
     aloop: &Option<(String, AloopWriter)>,
     dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+    write_cmd: &mut F,
 ) {
     let gone = capture.as_ref().is_some_and(|c| {
         !devices.values().any(|d| d.mac == c.mac)
             || cfg.get(&c.mac).is_some_and(|dc| !dc.enabled || dc.voice_mode == VoiceMode::Key)
     });
     if gone {
-        if let Some(cap) = capture.take() {
-            finish_capture_payload(cap, aloop, dictation_worker, emit_event);
-        }
+        stop_capture_with(devices, capture, aloop, dictation_worker, emit_event, write_cmd);
     }
 }
 
@@ -1144,19 +1145,89 @@ mod tests {
                 ..GattChars::default()
             },
         );
-        finalize_capture_if_source_gone(&devices, &cfg, &mut capture, &aloop, &worker, &emit);
+        finalize_capture_if_source_gone(&devices, &cfg, &mut capture, &aloop, &worker, &emit, &mut |_, _| {});
         assert!(capture.is_some());
 
         // Remote disconnects (`devices` no longer contains its MAC) -> capture must finish cleanly
         // so reconnect `CTL_START_SEARCH` does not get blocked until the 30s timeout.
         devices.clear();
-        finalize_capture_if_source_gone(&devices, &cfg, &mut capture, &aloop, &worker, &emit);
+        finalize_capture_if_source_gone(&devices, &cfg, &mut capture, &aloop, &worker, &emit, &mut |_, _| {});
         assert!(capture.is_none());
         assert!(events
             .lock()
             .unwrap()
             .iter()
             .any(|e| matches!(e, DaemonEvent::VoiceState { state, .. } if state == "idle")));
+        drop(worker);
+    }
+
+    #[test]
+    fn disabling_voice_during_ctl_capture_sends_mic_close_and_clears_capture() {
+        let queue = Arc::new(Mutex::new(PcmQueue::default()));
+        let aloop = Some((
+            "66:77:88:99:AA:BB".to_string(),
+            AloopWriter::for_test(1, Arc::clone(&queue)),
+        ));
+        let events = Arc::new(Mutex::new(Vec::<DaemonEvent>::new()));
+        let worker = DictationWorker::spawn(
+            "http://127.0.0.1:0".into(),
+            Arc::new({
+                let events_cb = Arc::clone(&events);
+                move |ev| events_cb.lock().unwrap().push(ev)
+            }),
+        );
+        let emit: Arc<dyn Fn(DaemonEvent) + Send + Sync> = {
+            let events_cb = Arc::clone(&events);
+            Arc::new(move |ev| events_cb.lock().unwrap().push(ev))
+        };
+
+        let path = "/org/bluez/hci0/dev_66_77_88_99_AA_BB";
+        let mut devices = HashMap::new();
+        devices.insert(
+            path.into(),
+            GattChars {
+                mac: "66:77:88:99:AA:BB".into(),
+                name: "Remote".into(),
+                tx_path: format!("{path}/tx"),
+                services_resolved: true,
+                ..GattChars::default()
+            },
+        );
+
+        for disabled_by_mode in [true, false] {
+            let mut cfg = RemoteConfig::default();
+            let entry = cfg.get_or_insert_mut("66:77:88:99:AA:BB", "Remote");
+            if disabled_by_mode {
+                entry.voice_mode = VoiceMode::Key;
+            } else {
+                entry.enabled = false;
+            }
+            let mut capture = Some(ActiveCapture {
+                mac: "66:77:88:99:AA:BB".into(),
+                started_at: Instant::now(),
+                ptt_held: false,
+                dictate: false,
+                session_id: None,
+                decoder: AdpcmDecoder::new(20, 16_000),
+                dictation_pcm: Vec::new(),
+                last_level_emit: Instant::now(),
+            });
+            let mut sent: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut record_write = |p: &str, b: &[u8]| sent.push((p.to_string(), b.to_vec()));
+            finalize_capture_if_source_gone(
+                &devices,
+                &cfg,
+                &mut capture,
+                &aloop,
+                &worker,
+                &emit,
+                &mut record_write,
+            );
+            assert!(capture.is_none());
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, format!("{path}/tx"));
+            assert_eq!(sent[0].1, devices[path].caps.mic_close_cmd());
+        }
         drop(worker);
     }
 

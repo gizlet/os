@@ -247,7 +247,7 @@ def main():
         "AutoEnable = true",
         "FastConnectable = true",
         "Privacy = device",
-        "JustWorksRepairing = always",
+        "JustWorksRepairing = never",
         "MinConnectionInterval = 7",
         "MaxConnectionInterval = 9",
         "ConnectionLatency = 0",
