@@ -31,12 +31,13 @@ pub struct InboxPoll {
 }
 
 pub enum FsEvent {
-    AppsChecked(Option<AppsRefresh>),
+    /// `gen == 0` marks an unsolicited inotify scan; nonzero matches `check_apps(_, gen)`.
+    AppsChecked { gen: u64, refresh: Option<AppsRefresh> },
     InboxChecked(InboxPoll),
 }
 
 enum Cmd {
-    CheckApps(Option<SystemTime>),
+    CheckApps { prev_stamp: Option<SystemTime>, gen: u64 },
     CheckInbox(PathBuf),
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     SetProfile(PathBuf),
@@ -105,8 +106,8 @@ impl FsWatcher {
         }
     }
 
-    pub fn check_apps(&self, prev_stamp: Option<SystemTime>) {
-        self.send(Cmd::CheckApps(prev_stamp));
+    pub fn check_apps(&self, prev_stamp: Option<SystemTime>, gen: u64) {
+        self.send(Cmd::CheckApps { prev_stamp, gen });
     }
 
     pub fn check_inbox(&self, profile: PathBuf) {
@@ -165,19 +166,19 @@ fn condvar_loop(prefix: PathBuf, queue: Arc<(Mutex<SharedQueue>, Condvar)>, tx: 
             }
             std::mem::take(&mut guard.cmds)
         };
-        let mut check_apps: Option<Option<SystemTime>> = None;
+        let mut check_apps: Option<(Option<SystemTime>, u64)> = None;
         let mut check_inbox: Option<PathBuf> = None;
         for cmd in cmds {
             match cmd {
                 Cmd::Stop => return,
                 Cmd::SetProfile(_) => {}
-                Cmd::CheckApps(stamp) => check_apps = Some(stamp),
+                Cmd::CheckApps { prev_stamp, gen } => check_apps = Some((prev_stamp, gen)),
                 Cmd::CheckInbox(profile) => check_inbox = Some(profile),
             }
         }
-        if let Some(prev_stamp) = check_apps {
+        if let Some((prev_stamp, gen)) = check_apps {
             let res = scan_apps_if_changed(&prefix, prev_stamp);
-            if tx.send(FsEvent::AppsChecked(res)).is_err() {
+            if tx.send(FsEvent::AppsChecked { gen, refresh: res }).is_err() {
                 return;
             }
         }
@@ -209,32 +210,43 @@ fn linux_loop(
         if inotify_fd >= 0 {
             unsafe { libc::close(inotify_fd) };
         }
-        // Fallback cleanly to condvar loop if kernel limits block inotify/eventfd.
+        // Fallback cleanly to timed single-thread rescans if kernel limits block
+        // inotify/eventfd so external installs and inbox changes still appear.
         let (lock, cv) = &*queue;
+        let fallback_period = std::time::Duration::from_secs(2);
         loop {
-            let cmds = {
+            let (cmds, timed_out) = {
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while guard.cmds.is_empty() {
-                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                let mut timed_out = false;
+                if guard.cmds.is_empty() {
+                    let (g, res) = cv.wait_timeout(guard, fallback_period).unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                    timed_out = res.timed_out();
                 }
-                std::mem::take(&mut guard.cmds)
+                (std::mem::take(&mut guard.cmds), timed_out)
             };
-            let mut check_apps: Option<Option<SystemTime>> = None;
+            let mut check_apps: Option<(Option<SystemTime>, u64)> = None;
             let mut check_inbox: Option<PathBuf> = None;
             for cmd in cmds {
                 match cmd {
                     Cmd::Stop => return,
                     Cmd::SetProfile(p) => profile = p,
-                    Cmd::CheckApps(stamp) => check_apps = Some(stamp),
+                    Cmd::CheckApps { prev_stamp, gen } => check_apps = Some((prev_stamp, gen)),
                     Cmd::CheckInbox(p) => check_inbox = Some(p),
                 }
             }
-            if let Some(prev) = check_apps {
+            if timed_out && check_apps.is_none() {
+                check_apps = Some((last_stamp, 0));
+            }
+            if timed_out && check_inbox.is_none() {
+                check_inbox = Some(profile.clone());
+            }
+            if let Some((prev, gen)) = check_apps {
                 let res = scan_apps_if_changed(&prefix, prev);
                 if let Some(ref r) = res {
                     last_stamp = r.stamp;
                 }
-                if tx.send(FsEvent::AppsChecked(res)).is_err() {
+                if tx.send(FsEvent::AppsChecked { gen, refresh: res }).is_err() {
                     return;
                 }
             }
@@ -303,7 +315,7 @@ fn linux_loop(
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut guard.cmds)
         };
-        let mut check_apps: Option<Option<SystemTime>> = None;
+        let mut check_apps: Option<(Option<SystemTime>, u64)> = None;
         let mut check_inbox: Option<PathBuf> = None;
         for cmd in cmds {
             match cmd {
@@ -315,16 +327,16 @@ fn linux_loop(
                     profile = p;
                     register_watches(&mut watched, &profile);
                 }
-                Cmd::CheckApps(stamp) => check_apps = Some(stamp),
+                Cmd::CheckApps { prev_stamp, gen } => check_apps = Some((prev_stamp, gen)),
                 Cmd::CheckInbox(p) => check_inbox = Some(p),
             }
         }
-        if let Some(prev) = check_apps {
+        if let Some((prev, gen)) = check_apps {
             let res = scan_apps_if_changed(&prefix, prev);
             if let Some(ref r) = res {
                 last_stamp = r.stamp;
             }
-            if tx.send(FsEvent::AppsChecked(res)).is_err() {
+            if tx.send(FsEvent::AppsChecked { gen, refresh: res }).is_err() {
                 unsafe { libc::close(inotify_fd) };
                 return;
             }
@@ -365,7 +377,7 @@ fn linux_loop(
                 register_watches(&mut watched, &profile);
                 if let Some(refresh) = scan_apps_if_changed(&prefix, last_stamp) {
                     last_stamp = refresh.stamp;
-                    if tx.send(FsEvent::AppsChecked(Some(refresh))).is_err() {
+                    if tx.send(FsEvent::AppsChecked { gen: 0, refresh: Some(refresh) }).is_err() {
                         unsafe { libc::close(inotify_fd) };
                         return;
                     }

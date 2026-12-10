@@ -351,8 +351,15 @@ use std::sync::{Arc, Mutex};
 enum FastCmd {
     SetBrightness(f32),
     SetVolume(f32),
+    /// Records an out-of-process volume change (e.g. hardware volume keys) in
+    /// `SharedLevels` without re-writing the mixer, keeping `volume_sets` in
+    /// lockstep with `App::volume_sent`.
+    ExternalVolume(f32),
     Power(PowerAction),
     SyncVolume,
+    /// Re-reads hardware backlight and volume into `SharedLevels` so external
+    /// changes (volume keys, SSH `amixer`, sysfs) never stay stale.
+    RefreshLevels,
 }
 
 enum Dispatch {
@@ -413,6 +420,20 @@ impl System {
                     let _ = slow.send(other);
                 }
             },
+        }
+    }
+
+    /// Synchronizes an out-of-process volume change (such as `gizlet-volume-keys`)
+    /// into the fast worker's cached `SharedLevels` so subsequent snapshots never
+    /// revert the slider to a stale level.
+    #[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+    pub fn sync_external_volume(&self, level: f32) {
+        match &self.dispatch {
+            Dispatch::Dual { fast, .. } => {
+                let _ = fast.send(FastCmd::ExternalVolume(level));
+            }
+            #[cfg(test)]
+            Dispatch::Test(_) => {}
         }
     }
 
@@ -643,9 +664,9 @@ fn fast_worker(
         let mut batch = vec![first];
         batch.extend(rx.try_iter());
         let last_brightness = batch.iter().rposition(|r| matches!(r, FastCmd::SetBrightness(_)));
-        let last_volume = batch.iter().rposition(|r| matches!(r, FastCmd::SetVolume(_)));
+        let last_volume = batch.iter().rposition(|r| matches!(r, FastCmd::SetVolume(_) | FastCmd::ExternalVolume(_)));
         let b_inc = batch.iter().filter(|r| matches!(r, FastCmd::SetBrightness(_))).count() as u64;
-        let v_inc = batch.iter().filter(|r| matches!(r, FastCmd::SetVolume(_))).count() as u64;
+        let v_inc = batch.iter().filter(|r| matches!(r, FastCmd::SetVolume(_) | FastCmd::ExternalVolume(_))).count() as u64;
         let (b_sets, v_sets) = {
             let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
             g.brightness_sets += b_inc;
@@ -697,7 +718,18 @@ fn fast_worker(
                         return;
                     }
                 }
-                FastCmd::SetBrightness(_) | FastCmd::SetVolume(_) => {}
+                FastCmd::ExternalVolume(v) if Some(i) == last_volume => {
+                    let v = v.clamp(0.0, 1.0);
+                    let report = Ok(v);
+                    {
+                        let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
+                        g.volume = report.clone();
+                    }
+                    if tx.send(Event::VolumeLevel { value: report, sets: v_sets }).is_err() {
+                        return;
+                    }
+                }
+                FastCmd::SetBrightness(_) | FastCmd::SetVolume(_) | FastCmd::ExternalVolume(_) => {}
                 FastCmd::SyncVolume => {
                     let actual = level(&mut dev.volume);
                     let sets = {
@@ -706,6 +738,24 @@ fn fast_worker(
                         g.volume_sets
                     };
                     if tx.send(Event::VolumeLevel { value: actual, sets }).is_err() {
+                        return;
+                    }
+                }
+                FastCmd::RefreshLevels => {
+                    let b_actual = level(&mut dev.backlight);
+                    let v_actual = level(&mut dev.volume);
+                    let (b_changed, v_changed, cur_b_sets, cur_v_sets) = {
+                        let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
+                        let b_changed = g.brightness != b_actual;
+                        let v_changed = g.volume != v_actual;
+                        g.brightness = b_actual.clone();
+                        g.volume = v_actual.clone();
+                        (b_changed, v_changed, g.brightness_sets, g.volume_sets)
+                    };
+                    if b_changed && tx.send(Event::Brightness { value: b_actual, sets: cur_b_sets }).is_err() {
+                        return;
+                    }
+                    if v_changed && tx.send(Event::VolumeLevel { value: v_actual, sets: cur_v_sets }).is_err() {
                         return;
                     }
                 }
@@ -748,6 +798,9 @@ fn slow_worker(
             Err(RecvTimeoutError::Timeout) => {
                 tick = tick.wrapping_add(1);
                 let full_heavy = tier == PollTier::Settings || tick % IDLE_HEAVY_TICKS == 0;
+                if full_heavy {
+                    let _ = fast_tx.send(FastCmd::RefreshLevels);
+                }
                 let s = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, full_heavy);
                 let pcm = s.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
                 if pcm != last_bt_pcm {
@@ -771,6 +824,7 @@ fn slow_worker(
                 Request::Refresh => {
                     refresh = true;
                     full_heavy = true;
+                    let _ = fast_tx.send(FastCmd::RefreshLevels);
                     None
                 }
                 Request::SetTier(next) => {
@@ -779,6 +833,7 @@ fn slow_worker(
                     if entering_settings {
                         refresh = true;
                         full_heavy = true;
+                        let _ = fast_tx.send(FastCmd::RefreshLevels);
                     }
                     None
                 }
@@ -956,6 +1011,60 @@ mod tests {
             "fast control lane must complete while slow BtScan is still running (took {:?})",
             started.elapsed()
         );
+        drop(fast_tx);
+        drop(slow_tx);
+        sys_thread.join().unwrap();
+    }
+
+    #[test]
+    fn external_volume_and_refresh_levels_keep_shared_cache_in_sync() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        struct AtomicLevel(Arc<AtomicU32>);
+        impl Level for AtomicLevel {
+            fn get(&mut self) -> Option<f32> {
+                Some(f32::from_bits(self.0.load(Ordering::Acquire)))
+            }
+            fn set(&mut self, value: f32) -> Result<(), String> {
+                self.0.store(value.to_bits(), Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let hw_vol = Arc::new(AtomicU32::new(0.5_f32.to_bits()));
+        let mut dev = fake::devices();
+        dev.volume = Ok(Box::new(AtomicLevel(Arc::clone(&hw_vol))));
+        let (fast_tx, fast_rx) = mpsc::channel();
+        let (slow_tx, slow_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let fast_tx_for_slow = fast_tx.clone();
+        let sys_thread = std::thread::spawn(move || {
+            start_workers(dev, std::env::temp_dir(), fast_rx, slow_rx, fast_tx_for_slow, ev_tx);
+        });
+        assert!(matches!(ev_rx.recv_timeout(Duration::from_secs(5)), Ok(Event::Snapshot(_))));
+
+        // Simulate hardware volume keys changing the mixer to 0.75 in another process.
+        hw_vol.store(0.75_f32.to_bits(), Ordering::Release);
+        fast_tx.send(FastCmd::ExternalVolume(0.75)).unwrap();
+        let ev = ev_rx.recv_timeout(Duration::from_secs(5)).expect("external volume event");
+        assert!(matches!(ev, Event::VolumeLevel { value: Ok(v), sets: 1 } if (v - 0.75).abs() < 1e-5));
+
+        // Subsequent slow snapshot must carry the updated 0.75 volume, never stale 0.50.
+        slow_tx.send(Request::Refresh).unwrap();
+        let mut saw_snap = false;
+        while !saw_snap {
+            if let Event::Snapshot(s) = ev_rx.recv_timeout(Duration::from_secs(5)).expect("snapshot") {
+                assert!(matches!(s.volume, Ok(v) if (v - 0.75).abs() < 1e-5), "got {:?}", s.volume);
+                assert_eq!(s.volume_sets, 1);
+                saw_snap = true;
+            }
+        }
+
+        // Simulate an external SSH `amixer` change to 0.25 with no volume-key IPC.
+        hw_vol.store(0.25_f32.to_bits(), Ordering::Release);
+        fast_tx.send(FastCmd::RefreshLevels).unwrap();
+        let ev = ev_rx.recv_timeout(Duration::from_secs(5)).expect("refreshed volume event");
+        assert!(matches!(ev, Event::VolumeLevel { value: Ok(v), .. } if (v - 0.25).abs() < 1e-5));
+
         drop(fast_tx);
         drop(slow_tx);
         sys_thread.join().unwrap();

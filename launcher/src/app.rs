@@ -872,15 +872,13 @@ fn services_result_eq(prev: Option<&Result<Vec<Service>, String>>, next: &Result
         (Some(Ok(a)), Ok(b)) => {
             a.len() == b.len()
                 && a.iter().zip(b.iter()).all(|(x, y)| {
-                    x.id() == y.id()
+                    x.package.manifest == y.package.manifest
+                        && x.package.dir == y.package.dir
+                        && x.package.icon_path == y.package.icon_path
+                        && x.package.icon_stamp == y.package.icon_stamp
                         && x.boot == y.boot
                         && x.state == y.state
                         && x.pid == y.pid
-                        && x.package.dir == y.package.dir
-                        && x.package.manifest.version == y.package.manifest.version
-                        && x.package.manifest.name == y.package.manifest.name
-                        && x.package.icon_path == y.package.icon_path
-                        && x.package.icon_stamp == y.package.icon_stamp
                 })
         }
         (Some(Err(a)), Err(b)) => a == b,
@@ -1104,6 +1102,7 @@ pub struct App {
     library: Library,
     apps_stamp: Option<std::time::SystemTime>,
     apps_work: bool,
+    apps_gen: u64,
     /// Single resident filesystem watcher (`inotify` on Linux, condvar elsewhere) replacing 3 OS threads/s.
     fs_watch: FsWatcher,
     /// Current slow-lane system polling tier (`Idle` vs `Settings`).
@@ -1339,6 +1338,7 @@ impl App {
             library,
             apps_stamp,
             apps_work: false,
+            apps_gen: 1,
             fs_watch,
             poll_tier: PollTier::Idle,
             apps_revision: 0,
@@ -1620,6 +1620,7 @@ impl App {
             return;
         }
         self.apps_stamp = stamp;
+        self.apps_gen += 1;
         let focused = self.favorite_at_focus();
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
         self.store.refresh_origins();
@@ -1639,10 +1640,15 @@ impl App {
             return;
         }
         self.apps_work = true;
-        self.fs_watch.check_apps(self.apps_stamp);
+        self.fs_watch.check_apps(self.apps_stamp, self.apps_gen);
     }
 
     fn apply_apps_refresh(&mut self, done: AppsRefresh) {
+        if let (Some(current), Some(incoming)) = (self.apps_stamp, done.stamp) {
+            if incoming <= current {
+                return;
+            }
+        }
         self.apps_stamp = done.stamp;
         let focused = self.favorite_at_focus();
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
@@ -1683,9 +1689,14 @@ impl App {
     fn poll_fs_watch(&mut self) {
         for event in self.fs_watch.poll() {
             match event {
-                FsEvent::AppsChecked(done) => {
-                    self.apps_work = false;
-                    if let Some(refresh) = done {
+                FsEvent::AppsChecked { gen, refresh } => {
+                    if gen != 0 {
+                        self.apps_work = false;
+                        if gen < self.apps_gen {
+                            continue;
+                        }
+                    }
+                    if let Some(refresh) = refresh {
                         self.apply_apps_refresh(refresh);
                     }
                 }
@@ -1745,17 +1756,14 @@ impl App {
 
     fn toggle_star(&mut self, id: String) {
         let focused = self.favorite_at_focus();
-        let previous = self.settings.favorites.clone();
         if self.starred(&id) {
             self.settings.favorites.retain(|favorite| favorite != &id);
         } else {
             self.settings.favorites.push(id);
         }
-        if let Err(error) = self.settings.save(&self.settings_path) {
-            self.settings.favorites = previous;
-            self.toast(T::Failed.fmt(self.lang(), &[&error.to_string()]));
-            return;
-        }
+        // Serialize every settings.json write through the single ordered BgWriter
+        // so queued preference saves can never overwrite favorites.
+        self.save();
         self.refocus_favorites(focused.as_deref());
         self.ui_sound(Sfx::Confirm);
     }
@@ -2373,6 +2381,7 @@ impl App {
         self.apps_stamp = self.library.stamp();
         self.apps = self.library.scan();
         self.apps_work = false;
+        self.apps_gen += 1;
         self.fs_watch.set_profile(self.library.profile().to_path_buf());
         self.apps_revision += 1;
         self.services = ServicesUi::new(self.prefix.clone());
@@ -3006,9 +3015,12 @@ impl App {
 
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     pub fn hardware_volume(&mut self, step: u8) {
+        let level = f32::from(step) / 20.0;
+        self.volume_sent += 1;
         if let Some(snapshot) = self.snapshot.as_mut() {
-            snapshot.volume = Ok(f32::from(step) / 20.0);
+            snapshot.volume = Ok(level);
         }
+        self.system.sync_external_volume(level);
         self.sounds.push(Sfx::Volume);
         self.revision += 1;
     }
@@ -3324,6 +3336,9 @@ impl App {
             }
         }
         if self.settings.favorites != previous {
+            // Drain any queued async settings writes first so nothing in flight
+            // can overwrite these newly adopted favorites after inbox-stars is consumed.
+            self.bg_writer.flush();
             if let Err(error) = self.settings.save(&self.settings_path) {
                 eprintln!("Gizlet launcher: cannot save the inbox's stars: {error}");
                 self.settings.favorites = previous;
@@ -7015,7 +7030,7 @@ mod tests {
         assert!(!app.follows_dev(stored));
         app.focus.item = app.app_items().iter().position(|item| item.id == ItemId::PackageChannel(stored.into(), Channel::Dev)).unwrap();
         app.handle_input(&press(Action::A), 0.01);
-        wait_for(&mut app, |app| app.follows_dev(stored));
+        wait_for(&mut app, |app| app.follows_dev(stored) && !app.store.busy());
         assert_eq!(radios(&app), [(Channel::Stable, false), (Channel::Dev, true)]);
         let origins: serde_json::Value = serde_json::from_slice(&std::fs::read(prefix.join("device/store/origins.json")).unwrap()).unwrap();
         assert_eq!(origins[stored]["channel"], "dev", "for every profile, beside where it came from");
