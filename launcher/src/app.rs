@@ -256,6 +256,8 @@ pub enum ItemId {
     RemoteClient(String),
     /// Goes to Settings → Wi-Fi, while Wi-Fi Access waits for a network.
     RemoteWifi,
+    /// Browser Access: whether browsers may sign in too, over plain HTTP.
+    RemoteBrowsers,
     Brightness,
     Theme,
     SleepAfter,
@@ -3742,6 +3744,12 @@ impl App {
                     self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
                 }
             }
+            ItemId::RemoteBrowsers => {
+                if let Err(error) = self.remote.set_browsers(!current) {
+                    self.toast(T::Failed.fmt(self.lang(), &[&error]));
+                }
+                self.revision += 1;
+            }
             ItemId::RemoteWifi => {
                 self.focus.category = self.categories().iter().position(|c| *c == Category::Wifi).unwrap_or(self.focus.category);
                 self.focus.item = 0;
@@ -4485,11 +4493,17 @@ impl App {
             items.push(Item::new(ItemId::RemoteWifi, t(T::StoreWifi), ItemValue::Button));
             return;
         }
-        for (i, address) in addresses.iter().enumerate() {
-            items.push(Item::info(if i == 0 { t(T::RemoteAddress) } else { String::new() }, address.clone()));
+        // Computers find the handheld themselves; browsers, over plain HTTP, only once allowed.
+        items.push(Item::new(ItemId::RemoteBrowsers, t(T::RemoteBrowsers), ItemValue::Toggle(self.remote.browsers)));
+        if self.remote.browsers {
+            for (i, address) in addresses.iter().enumerate() {
+                items.push(Item::info(if i == 0 { t(T::RemoteAddress) } else { String::new() }, address.clone()));
+            }
+            items.push(Item::new(ItemId::RemoteQr, t(T::RemoteQr), ItemValue::Info(t(T::RemoteQrHint))));
+            items.push(Item::notice(T::RemoteWarning.fmt(lang, &[account.label()]), t(T::RemoteBrowsersRisk)));
+        } else {
+            items.push(Item::notice(t(T::RemoteBrowsersOff), ""));
         }
-        items.push(Item::new(ItemId::RemoteQr, t(T::RemoteQr), ItemValue::Info(t(T::RemoteQrHint))));
-        items.push(Item::notice(T::RemoteWarning.fmt(lang, &[account.label()]), ""));
         let _ = snap;
         if !self.remote.clients.is_empty() {
             items.push(Item::section(t(T::RemoteConnected)));
@@ -4521,7 +4535,7 @@ impl App {
         if let Some(error) = polled.failure {
             self.toast(T::Failed.fmt(self.lang(), &[&error]));
         }
-        if self.remote.qr && (self.page() != Page::Settings || self.remote_addresses().is_empty()) {
+        if self.remote.qr && (self.page() != Page::Settings || self.remote_addresses().is_empty() || !self.remote.browsers) {
             self.remote.qr = false;
         }
         if let Some(notice) = polled.notice {
@@ -6011,10 +6025,17 @@ mod tests {
         app.update(&Input::default(), 0.01);
         online(&mut app);
         assert!(app.remote.running());
+        // Computers find it themselves; browsers, over plain HTTP, only once Browser Access is on.
+        let items = app.settings_items(Category::Ssh);
+        let browsers = Item::new(ItemId::RemoteBrowsers, app.t(T::RemoteBrowsers), ItemValue::Toggle(false));
+        assert!(items.contains(&browsers) && items.contains(&Item::notice(app.t(T::RemoteBrowsersOff), "")));
+        assert!(!items.iter().any(|item| item.id == ItemId::RemoteQr), "no address for browsers yet");
+        app.activate(&browsers);
+        assert!(gizlet_launcher::remote::RemoteSettings::load(&prefix).browsers);
         let items = app.settings_items(Category::Ssh);
         assert!(items.contains(&Item::info(app.t(T::RemoteAddress), "http://192.168.1.23")));
         assert!(items.contains(&Item::info("", "http://gizlet-a1b2.local")));
-        assert!(items.contains(&Item::notice("Only computers and browsers signed in as Mae can open these addresses.", "")));
+        assert!(items.contains(&Item::notice("Only computers and browsers signed in as Mae can open these addresses.", app.t(T::RemoteBrowsersRisk))));
         assert!(!items.contains(&Item::section(app.t(T::RemoteConnected))), "nobody is connected yet");
         let qr = items.iter().find(|item| item.id == ItemId::RemoteQr).unwrap().clone();
 

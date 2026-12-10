@@ -90,6 +90,8 @@ PROFILE is a profile's ID or name.
   remote on|off          turn Wi-Fi Access on or off: the web page and API
                          for computers and browsers signed in to this
                          device's Gizlet account (sign in first)
+  remote browsers on|off let browsers sign in too, over plain HTTP, or not
+                         (off until turned on)
   remote disconnect ID   end a connected computer's or browser's session
   remote serve           run the service here (gizlet-remote.service does)
 
@@ -219,8 +221,9 @@ fn remote(library: &Library, args: &[String]) -> Result<(), String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         [] | ["status"] => {
-            let on = RemoteSettings::load(prefix).enabled;
-            println!("wi-fi access: {}", if on { "on" } else { "off" });
+            let settings = RemoteSettings::load(prefix);
+            println!("wi-fi access: {}", if settings.enabled { "on" } else { "off" });
+            println!("browser access: {}", if settings.browsers { "on" } else { "off" });
             match remote::store(prefix).account() {
                 Some(account) => println!("account: {}", account.label()),
                 None => println!("account: signed out; `gizlet store login` to use Wi-Fi Access"),
@@ -262,12 +265,17 @@ fn remote(library: &Library, args: &[String]) -> Result<(), String> {
                 remote::set_enabled(prefix, enabled)?;
             } else {
                 // A computer's Launcher starts the page while the switch is on; off stops it at once.
-                RemoteSettings { enabled }.save(prefix).map_err(|e| format!("{}: {e}", RemoteSettings::path(prefix).display()))?;
+                RemoteSettings { enabled, ..RemoteSettings::load(prefix) }.save(prefix).map_err(|e| format!("{}: {e}", RemoteSettings::path(prefix).display()))?;
                 if !enabled {
                     remote::stop_local(prefix);
                 }
             }
             println!("wi-fi access: {}", if enabled { "on: for computers and browsers signed in to this device's Gizlet account" } else { "off" });
+            Ok(())
+        }
+        ["browsers", on @ ("on" | "off")] => {
+            remote::set_browsers(prefix, *on == "on")?;
+            println!("browser access: {}", if *on == "on" { "on: browsers signed in to this device's account may use it, over plain HTTP" } else { "off" });
             Ok(())
         }
         ["disconnect", id] => {
@@ -280,7 +288,7 @@ fn remote(library: &Library, args: &[String]) -> Result<(), String> {
         }
         // The ExecStart of gizlet-remote.service.
         ["serve"] => remote::serve(prefix.to_path_buf()),
-        _ => Err(format!("usage: gizlet remote [status|on|off|disconnect ID|serve]\n{USAGE}")),
+        _ => Err(format!("usage: gizlet remote [status|on|off|browsers on|off|disconnect ID|serve]\n{USAGE}")),
     }
 }
 

@@ -206,6 +206,9 @@ strings! {
     RemoteWeb => "Wi-Fi 访问", "Wi-Fi Access";
     RemoteAbout => "登录 Gizlet 账号后，同一账号的电脑和浏览器可以通过 Wi-Fi 管理这台掌机：应用、文件、系统和日志。", "Sign in so computers and browsers using the same Gizlet account can manage this handheld over Wi-Fi: apps, files, system and logs.";
     RemoteNeedsSignIn => "需要先登录", "Sign in first";
+    RemoteBrowsers => "浏览器访问", "Browser Access";
+    RemoteBrowsersOff => "macOS 和 Windows 版 Gizlet 会自己找到这台掌机。要在网页浏览器里打开它，先打开「浏览器访问」。", "The macOS and Windows Gizlet apps find this handheld on their own. To open it in a web browser, turn on Browser Access.";
+    RemoteBrowsersRisk => "浏览器经未加密的 HTTP 连接：在不信任的网络里，别人可能篡改浏览器的连接。用完请关掉。", "Browsers connect over unencrypted HTTP: on a network you don't trust, someone could tamper with a browser's connection. Turn it off when you're done.";
     RemoteAccount => "账号", "Account";
     RemoteConnected => "已连接", "Connected";
     RemoteComputer => "桌面端", "Computer";

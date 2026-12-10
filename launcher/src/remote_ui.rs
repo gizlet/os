@@ -15,6 +15,8 @@ pub struct RemoteUi {
     prefix: PathBuf,
     /// The saved switch.
     pub enabled: bool,
+    /// Browser Access, as saved.
+    pub browsers: bool,
     /// The switch being changed, until the system has done it.
     pub switching: Option<bool>,
     /// The running service, if one runs.
@@ -45,6 +47,7 @@ impl RemoteUi {
     pub fn new(prefix: PathBuf) -> RemoteUi {
         RemoteUi {
             enabled: RemoteSettings::load(&prefix).enabled,
+            browsers: RemoteSettings::load(&prefix).browsers,
             status: Status::read(&prefix),
             notice: Notice::read(&prefix).map(|n| n.seq),
             prefix,
@@ -85,7 +88,7 @@ impl RemoteUi {
                 let _ = tx.send(remote::set_enabled(&prefix, on));
             });
         } else {
-            let saved = RemoteSettings { enabled: on }.save(&prefix).map_err(|e| e.to_string());
+            let saved = RemoteSettings { enabled: on, ..RemoteSettings::load(&prefix) }.save(&prefix).map_err(|e| e.to_string());
             if !on {
                 self.stop_child();
             }
@@ -111,11 +114,11 @@ impl RemoteUi {
             return polled;
         }
         self.checked = now;
-        // `gizlet remote on|off` may have changed the switch meanwhile.
+        // `gizlet remote on|off` may have changed the switches meanwhile.
         if self.work.is_none() {
-            let saved = RemoteSettings::load(&self.prefix).enabled;
-            if saved != self.enabled {
-                self.enabled = saved;
+            let saved = RemoteSettings::load(&self.prefix);
+            if saved.enabled != self.enabled || saved.browsers != self.browsers {
+                (self.enabled, self.browsers) = (saved.enabled, saved.browsers);
                 polled.changed = true;
             }
         }
@@ -191,6 +194,13 @@ impl RemoteUi {
         self.status = None;
     }
 
+    /// Switches Browser Access; the service follows within two seconds.
+    pub fn set_browsers(&mut self, on: bool) -> Result<(), String> {
+        remote::set_browsers(&self.prefix, on)?;
+        self.browsers = on;
+        Ok(())
+    }
+
     /// Ends a client's session; it is gone from the list at once, and from
     /// the service within a few seconds.
     pub fn disconnect(&mut self, id: &str) -> Result<(), String> {
@@ -241,7 +251,7 @@ mod tests {
         assert!(ui.addresses(None, Some("gizlet")).is_empty(), "no address until a network connects");
         assert_eq!(ui.addresses(Some("2001:db8::23"), None), ["http://[2001:db8::23]"], "an IPv6-only network");
         // `gizlet remote off` from a shell: the Launcher follows the saved switch.
-        RemoteSettings { enabled: false }.save(&prefix).unwrap();
+        RemoteSettings { enabled: false, browsers: false }.save(&prefix).unwrap();
         assert!(ui.poll(20.0).changed);
         assert!(!ui.on() && ui.status.is_none());
         let _ = std::fs::remove_dir_all(&prefix);
@@ -256,7 +266,7 @@ mod tests {
         // A page the Launcher that crashed started: only its status says it runs.
         let mut page = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         std::fs::write(Status::path(&prefix), format!(r#"{{"port":8080,"pid":{}}}"#, page.id())).unwrap();
-        RemoteSettings { enabled: false }.save(&prefix).unwrap();
+        RemoteSettings { enabled: false, browsers: false }.save(&prefix).unwrap();
         let mut ui = RemoteUi::new(prefix.clone());
         ui.poll(10.0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

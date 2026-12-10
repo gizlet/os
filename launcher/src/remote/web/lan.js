@@ -13,6 +13,7 @@ const T = ZH ? {
   audience: '这张凭据是给另一台掌机的。',
   nonce: '登录用了太久，或者已经用过。重新登录。',
   unknown_account: '掌机还没联系上 gizlet.io，过一会儿再试。',
+  browsers_off: '这台掌机关闭了浏览器访问。在掌机的 设置 → 远程连接 里打开它，再重新登录。',
   generic: '掌机拒绝了这次登录（{code}）。'
 } : {
   failed: 'Couldn’t sign in to this handheld',
@@ -23,6 +24,7 @@ const T = ZH ? {
   audience: 'This ticket is for another handheld.',
   nonce: 'Signing in took too long or was already used. Sign in again.',
   unknown_account: 'The handheld hasn’t reached gizlet.io yet. Try again in a moment.',
+  browsers_off: 'Browser Access is off on this handheld. Turn it on in its Settings → Remote Connection, then sign in again.',
   generic: 'The handheld refused this sign-in ({code}).'
 };
 

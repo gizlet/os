@@ -308,6 +308,8 @@ pub enum Refused {
     Client,
     /// The handheld does not know its account yet: it has not reached gizlet.io since it signed in.
     Unknown,
+    /// A browser, while Browser Access is off.
+    BrowsersOff,
 }
 
 impl Refused {
@@ -320,6 +322,7 @@ impl Refused {
             Refused::Nonce => "nonce",
             Refused::Client => "client",
             Refused::Unknown => "unknown_account",
+            Refused::BrowsersOff => "browsers_off",
         }
     }
 
@@ -332,6 +335,7 @@ impl Refused {
             Refused::Nonce => "the ticket's nonce is unknown, used or too old: ask for a new one",
             Refused::Client => "this kind of client signs in another way",
             Refused::Unknown => "the handheld has not reached gizlet.io since it signed in: try again in a moment",
+            Refused::BrowsersOff => "Browser Access is off: turn it on in the handheld's Settings → Remote Connection",
         }
     }
 }
@@ -612,6 +616,11 @@ impl Sessions {
         self.end_where(|t, _| t == token)
     }
 
+    /// Ends every session of this kind of client, as when Browser Access goes off.
+    pub fn end_kind(&mut self, kind: ClientKind) -> bool {
+        self.end_where(|_, s| s.client.kind == kind)
+    }
+
     /// Ends the session the Launcher knows by `id`.
     pub fn end_id(&mut self, id: &str) -> bool {
         self.end_where(|_, s| s.id == id)
@@ -880,7 +889,9 @@ pub mod tests {
         assert!(sessions.changed);
         assert!(*watching.borrow(), "what streams to it hears that it ended");
         assert!(sessions.check(&safari, ClientKind::Browser, "10.0.8.42", now).is_none());
-        assert!(sessions.end(&token));
+        assert!(!sessions.end_kind(ClientKind::Browser), "no browser left");
+        assert!(sessions.end_kind(ClientKind::Desktop));
+        assert!(sessions.check(&token, ClientKind::Desktop, "10.0.8.41", now).is_none());
         assert!(sessions.is_empty());
     }
 

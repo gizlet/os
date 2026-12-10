@@ -201,7 +201,7 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
         _: &[u8],
         _: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if hex(&spki_of(end_entity)) == self.key {
+        if sha256_hex(&spki_of(end_entity)) == self.key {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General("not the handheld's key".into()))
@@ -345,14 +345,14 @@ impl Site {
 }
 
 /// Signed in, as a Launcher from before Wi-Fi Access leaves it (no account
-/// id yet), with Wi-Fi Access on.
+/// id yet), with Wi-Fi Access and Browser Access on.
 fn sign_in(prefix: &Path) {
     let store = prefix.join("device/store");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("session"), "authorization: Bearer test-session\n").unwrap();
     std::fs::write(store.join("account.json"), r#"{"origin":"https://gizlet.io","name":"Mae","email":"mae@example.com"}"#).unwrap();
     std::fs::create_dir_all(prefix.join("device/settings")).unwrap();
-    std::fs::write(prefix.join("device/settings/remote.json"), r#"{"enabled":true}"#).unwrap();
+    std::fs::write(prefix.join("device/settings/remote.json"), r#"{"enabled":true,"browsers":true}"#).unwrap();
 }
 
 fn set_cookie(reply: &Reply, name: &str) -> Option<String> {
@@ -371,7 +371,8 @@ fn sha(data: &[u8]) -> Vec<u8> {
     Sha256::digest(data).to_vec()
 }
 
-fn hex(data: &[u8]) -> String {
+/// The SHA-256 of `data`, in lowercase hex.
+fn sha256_hex(data: &[u8]) -> String {
     sha(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -420,7 +421,7 @@ fn package(id: &str, name: &str, version: &str) -> Vec<u8> {
     }).to_string();
     let exe: &[u8] = b"#!/bin/sh\necho hello\n";
     let mut files: Vec<(&str, &[u8], u32)> = vec![("manifest.json", manifest.as_bytes(), 0o100644), ("bin/hello", exe, 0o100755)];
-    let sums: String = files.iter().map(|(n, d, _)| format!("{}  {n}\n", hex(d))).collect();
+    let sums: String = files.iter().map(|(n, d, _)| format!("{}  {n}\n", sha256_hex(d))).collect();
     files.push(("CHECKSUMS", sums.as_bytes(), 0o100644));
     zip(&files)
 }
@@ -722,6 +723,20 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     assert_eq!(started.status, 201);
     let half = at(&format!(".half.bin.{}.gizlet-part", started.json()["id"].as_str().unwrap()));
     assert!(half.exists());
+    // Browser Access off: the browser's session ends, the page says where to turn it on, and browsers cannot sign in.
+    let out = Command::new(env!("CARGO_BIN_EXE_gizlet-cli")).args(["remote", "browsers", "off"]).env("GIZLET_PREFIX", &prefix).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    wait_for("the browser's session ends", || request(port, "GET", "/api/info", &[], b"", None).unwrap().status == 401);
+    let off = request(port, "GET", "/", &[("Accept-Language", "en")], b"", None).unwrap();
+    let off = String::from_utf8_lossy(&off.body).into_owned();
+    assert!(off.contains("Browser Access is off") && !off.contains("/lan/v1/login"), "{off}");
+    let refused = request(port, "POST", "/lan/v1/login", &[], b"", None).unwrap();
+    assert_eq!((refused.status, refused.json()["code"].as_str()), (403, Some("browsers_off")));
+    let nonce = https(tls_port, &key, "GET", "/lan/v1/challenge", &[], b"").unwrap().json()["nonce"].as_str().unwrap().to_string();
+    let computer = https(tls_port, &key, "POST", "/lan/v1/session", &[], ticket(&key, "u-mae", &nonce, "desktop").as_bytes()).unwrap();
+    assert_eq!(computer.status, 200, "computers go on as before");
+    *COOKIE.lock().unwrap() = None;
+
     let mut service = service;
     unsafe { libc::kill(service.child.id() as libc::pid_t, libc::SIGTERM) };
     let deadline = Instant::now() + Duration::from_secs(5);

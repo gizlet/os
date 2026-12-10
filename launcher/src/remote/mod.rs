@@ -15,12 +15,14 @@
 //! [`UNIT`], which the switch, `gizlet service boot` and the Launcher start
 //! with `systemd-run` while the handheld is signed in and the switch is on,
 //! so it updates with the Launcher release. On a computer the Launcher runs
-//! it as a child process. It serves browsers over HTTP on port 80 and
-//! computers over HTTPS on port 443, with the handheld's LAN key.
+//! it as a child process. It serves computers over HTTPS on port 443, with
+//! the handheld's LAN key, and browsers over HTTP on port 80 once Browser
+//! Access is switched on too: a browser cannot check the LAN key, so on a
+//! network someone else controls its traffic could be changed.
 //!
 //! | Path | Holds |
 //! | --- | --- |
-//! | `<prefix>/device/settings/remote.json` | The switch (`{"enabled": true}`); on Gizlet OS on until switched off, on a computer off until switched on |
+//! | `<prefix>/device/settings/remote.json` | The switch (`{"enabled": true}`); on Gizlet OS on until switched off, on a computer off until switched on. `"browsers": true` lets browsers sign in too, over plain HTTP; off until switched on |
 //! | `<prefix>/device/store/lan-key` | The LAN key and its certificate, while signed in ([`lan::Identity`]) |
 //! | `/run/gizlet/remote.json` | Where the running service listens: `{"port": 80, "tls_port": 443, "pid": 1234}` |
 //! | `/run/gizlet/remote-notice.json` | What the page last installed, updated or removed, who connected, or that the account was signed out on gizlet.io, for the Launcher to tell |
@@ -55,11 +57,16 @@ pub const UNIT: &str = "gizlet-remote.service";
 /// Where the TF2 card is mounted unless the disk settings say otherwise.
 const TF2: &str = "/media/tf2";
 
-/// Whether Wi-Fi Access is on: one switch for the whole handheld.
+/// Whether Wi-Fi Access is on, and whether browsers may sign in: one pair
+/// of switches for the whole handheld.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSettings {
     #[serde(default = "on_by_default")]
     pub enabled: bool,
+    /// Browser Access: browsers connect over plain HTTP, so they may sign in
+    /// only once someone switches this on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browsers: bool,
 }
 
 /// On Gizlet OS, Wi-Fi Access is on once the handheld is signed in, until
@@ -70,7 +77,7 @@ fn on_by_default() -> bool {
 
 impl Default for RemoteSettings {
     fn default() -> RemoteSettings {
-        RemoteSettings { enabled: on_by_default() }
+        RemoteSettings { enabled: on_by_default(), browsers: false }
     }
 }
 
@@ -264,7 +271,7 @@ pub fn stop() -> Result<(), String> {
 /// service that starts tells gizlet.io it is on; turned off, the handheld
 /// tells gizlet.io here, so computers show it as off.
 pub fn set_enabled(prefix: &Path, enabled: bool) -> Result<(), String> {
-    RemoteSettings { enabled }.save(prefix).map_err(|e| format!("{}: {e}", RemoteSettings::path(prefix).display()))?;
+    RemoteSettings { enabled, ..RemoteSettings::load(prefix) }.save(prefix).map_err(|e| format!("{}: {e}", RemoteSettings::path(prefix).display()))?;
     if enabled {
         ensure_running(prefix)
     } else {
@@ -272,6 +279,12 @@ pub fn set_enabled(prefix: &Path, enabled: bool) -> Result<(), String> {
         store(prefix).report_device();
         stopped
     }
+}
+
+/// Switches Browser Access; the service follows within two seconds, ending
+/// the browsers' sessions when it goes off.
+pub fn set_browsers(prefix: &Path, browsers: bool) -> Result<(), String> {
+    RemoteSettings { browsers, ..RemoteSettings::load(prefix) }.save(prefix).map_err(|e| format!("{}: {e}", RemoteSettings::path(prefix).display()))
 }
 
 /// What the handheld tells gizlet.io about Wi-Fi Access (`lan` in
@@ -475,8 +488,14 @@ mod tests {
         let prefix = temp("switch");
         let default = cfg!(feature = "gizlet-os");
         assert_eq!(RemoteSettings::load(&prefix).enabled, default);
-        RemoteSettings { enabled: !default }.save(&prefix).unwrap();
+        RemoteSettings { enabled: !default, browsers: false }.save(&prefix).unwrap();
         assert_eq!(RemoteSettings::load(&prefix).enabled, !default);
+        assert_eq!(std::fs::read_to_string(RemoteSettings::path(&prefix)).unwrap(), format!(r#"{{"enabled":{}}}"#, !default));
+        // Browser Access is off until switched on, and switching keeps the other switch.
+        assert!(!RemoteSettings::load(&prefix).browsers);
+        set_browsers(&prefix, true).unwrap();
+        assert_eq!(RemoteSettings::load(&prefix), RemoteSettings { enabled: !default, browsers: true });
+        set_browsers(&prefix, false).unwrap();
         assert_eq!(std::fs::read_to_string(RemoteSettings::path(&prefix)).unwrap(), format!(r#"{{"enabled":{}}}"#, !default));
         std::fs::write(RemoteSettings::path(&prefix), b"not json").unwrap();
         assert_eq!(RemoteSettings::load(&prefix).enabled, default);
@@ -488,14 +507,14 @@ mod tests {
     #[test]
     fn the_service_runs_only_while_signed_in() {
         let prefix = temp("allowed");
-        RemoteSettings { enabled: true }.save(&prefix).unwrap();
+        RemoteSettings { enabled: true, browsers: false }.save(&prefix).unwrap();
         assert!(!allowed(&prefix), "signed out");
         let dir = prefix.join("device/store");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("session"), "authorization: Bearer s\n").unwrap();
         std::fs::write(dir.join("account.json"), r#"{"origin":"https://gizlet.io","name":"Mae","email":"","user_id":"u1"}"#).unwrap();
         assert!(allowed(&prefix));
-        RemoteSettings { enabled: false }.save(&prefix).unwrap();
+        RemoteSettings { enabled: false, browsers: false }.save(&prefix).unwrap();
         assert!(!allowed(&prefix), "switched off");
         let _ = std::fs::remove_dir_all(&prefix);
     }

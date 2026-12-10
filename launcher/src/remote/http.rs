@@ -1,8 +1,9 @@
 //! The service's HTTP server: hyper on one tokio thread, with file work,
 //! installs and commands on blocking threads.
 //!
-//! It serves browsers over HTTP and computers over HTTPS with the LAN key,
-//! and only the account the handheld is signed in to ([`super::lan`]):
+//! It serves computers over HTTPS with the LAN key, and browsers over HTTP
+//! once Browser Access is on, and only the account the handheld is signed
+//! in to ([`super::lan`]):
 //! without a session every `/api/` request is refused (401), and `/` is the
 //! page that signs a browser in through gizlet.io. Web pages elsewhere
 //! cannot use a session either:
@@ -264,6 +265,8 @@ struct Lan {
     signed_out_on_site: AtomicBool,
     /// The addresses last told to gizlet.io.
     addresses: Mutex<Vec<String>>,
+    /// Browser Access, as the switch last said.
+    browsers: AtomicBool,
 }
 
 impl Lan {
@@ -274,7 +277,9 @@ impl Lan {
         let Some(account) = super::store(prefix).account() else { return Ok(None) };
         let identity = Identity::ensure(prefix, crate::machine::hostname().trim())?;
         let saved = std::fs::read(Identity::path(prefix)).map_err(|e| format!("{}: {e}", Identity::path(prefix).display()))?;
-        Ok(Some(Lan::new(identity, saved, TrustedKeys::load(prefix), &account.user_id, account.label(), crate::sites::current(prefix).origin(), true)))
+        let lan = Lan::new(identity, saved, TrustedKeys::load(prefix), &account.user_id, account.label(), crate::sites::current(prefix).origin(), true);
+        lan.browsers.store(RemoteSettings::load(prefix).browsers, Ordering::Release);
+        Ok(Some(lan))
     }
 
     fn new(identity: Identity, saved: Vec<u8>, keys: TrustedKeys, user_id: &str, label: &str, site: String, online: bool) -> Lan {
@@ -292,6 +297,7 @@ impl Lan {
             checked: Mutex::new(if user_id.is_empty() { Instant::now().checked_sub(ACCOUNT_CHECK).unwrap_or_else(Instant::now) } else { Instant::now() }),
             signed_out_on_site: AtomicBool::new(false),
             addresses: Mutex::new(super::lan_addresses()),
+            browsers: AtomicBool::new(false),
         }
     }
 
@@ -402,12 +408,17 @@ impl Server {
         if key.as_deref() != Some(lan.saved.as_slice()) {
             return Some(End::KeyChanged);
         }
-        if !RemoteSettings::load(&self.prefix).enabled {
+        let settings = RemoteSettings::load(&self.prefix);
+        if !settings.enabled {
             return Some(End::SwitchedOff);
         }
+        lan.browsers.store(settings.browsers, Ordering::Release);
         lan.nonces.lock().unwrap().expire(now);
         let mut sessions = lan.sessions.lock().unwrap();
         sessions.expire(now);
+        if !settings.browsers && sessions.end_kind(ClientKind::Browser) {
+            eprintln!("gizlet remote: Browser Access is off, so the browsers' sessions ended");
+        }
         let gone = super::disconnect_dir(&self.prefix);
         for entry in std::fs::read_dir(&gone).into_iter().flatten().flatten() {
             let id = entry.file_name().to_string_lossy().into_owned();
@@ -606,6 +617,9 @@ impl Server {
     /// The session a request carries, if it is one for how it came: a
     /// computer's bearer token over HTTPS, a browser's cookie over HTTP.
     fn session_of(&self, headers: &HeaderMap, conn: Conn) -> Option<(String, lan::Session)> {
+        if !conn.tls && !self.lan.browsers.load(Ordering::Acquire) {
+            return None;
+        }
         let token = if conn.tls {
             headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim)
         } else {
@@ -626,6 +640,9 @@ impl Server {
             (&Method::GET, "/lan/v1/challenge") => {
                 let nonce = self.lan.nonces.lock().unwrap().issue(&conn.peer.to_string(), Instant::now());
                 json_response(StatusCode::OK, json!({ "nonce": nonce }))
+            }
+            (&Method::POST, "/lan/v1/login") if !conn.tls && !self.lan.browsers.load(Ordering::Acquire) => {
+                after_body(request, json_response(StatusCode::FORBIDDEN, json!({ "code": Refused::BrowsersOff.code(), "message": Refused::BrowsersOff.message() }))).await
             }
             (&Method::POST, "/lan/v1/login") if !conn.tls => {
                 // The browser confirms on gizlet.io, which sends it back to /lan/callback with a ticket.
@@ -688,6 +705,9 @@ impl Server {
     /// Checks a ticket and opens a session for it: its token, and how the handheld lists the client.
     fn sign_in(&self, ticket: &str, conn: Conn, pending: Option<&str>, agent: &str) -> Result<(String, String), Refused> {
         let lan = &self.lan;
+        if !conn.tls && !lan.browsers.load(Ordering::Acquire) {
+            return Err(Refused::BrowsersOff);
+        }
         let ticket = lan::read_ticket(ticket, &lan.keys.lock().unwrap())?;
         if ticket.aud != lan.identity.key() {
             return Err(Refused::Audience);
@@ -717,31 +737,53 @@ impl Server {
     }
 
     /// The page a browser without a session gets: who the handheld is, and
-    /// a button that signs in through gizlet.io. Nothing of the account.
+    /// a button that signs in through gizlet.io, or while Browser Access is
+    /// off, where to turn it on. Nothing of the account.
     fn gate(&self, headers: &HeaderMap) -> Response<Body> {
+        let browsers = self.lan.browsers.load(Ordering::Acquire);
         let zh = headers.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("zh"));
         let host = crate::machine::hostname();
         let device = [crate::machine::model().unwrap_or_default(), host.trim().to_string()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-        let words: [(&str, &str); 6] = if zh {
-            [
+        let words: [(&str, &str); 6] = match (zh, browsers) {
+            (true, true) => [
                 ("lang", "zh-CN"),
                 ("title", "登录后访问这台掌机"),
                 ("heading", "登录后访问这台掌机"),
                 ("body", "这台掌机只对它登录的 Gizlet 账号开放。"),
                 ("button", "用 Gizlet 账号登录"),
                 ("foot", "登录在 gizlet.io 上完成，掌机不会接触你的密码。"),
-            ]
-        } else {
-            [
+            ],
+            (false, true) => [
                 ("lang", "en"),
                 ("title", "Sign in to use this handheld"),
                 ("heading", "Sign in to use this handheld"),
                 ("body", "This handheld is open only to the Gizlet account it's signed in to."),
                 ("button", "Sign In with Gizlet"),
                 ("foot", "You sign in on gizlet.io; the handheld never sees your password."),
-            ]
+            ],
+            (true, false) => [
+                ("lang", "zh-CN"),
+                ("title", "浏览器访问已关闭"),
+                ("heading", "浏览器访问已关闭"),
+                ("body", "在掌机的 设置 → 远程连接 里打开「浏览器访问」，再刷新这个页面。"),
+                ("button", ""),
+                ("foot", "macOS 和 Windows 版 Gizlet 不需要它，会自己找到这台掌机。"),
+            ],
+            (false, false) => [
+                ("lang", "en"),
+                ("title", "Browser Access is off"),
+                ("heading", "Browser Access is off"),
+                ("body", "Turn on Browser Access in the handheld's Settings → Remote Connection, then reload this page."),
+                ("button", ""),
+                ("foot", "The macOS and Windows Gizlet apps don't need it: they find this handheld on their own."),
+            ],
         };
-        let mut html = GATE.replace("{{device}}", &escape(&device));
+        let action = if browsers {
+            format!(r#"<form method="post" action="/lan/v1/login"><button type="submit" class="fbtn pri big">{}</button></form>"#, escape(words[4].1))
+        } else {
+            String::new()
+        };
+        let mut html = GATE.replace("{{device}}", &escape(&device)).replace("{{action}}", &action);
         for (key, value) in words {
             html = html.replace(&format!("{{{{{key}}}}}"), &escape(value));
         }

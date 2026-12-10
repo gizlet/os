@@ -13,16 +13,14 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<!-- Wi-Fi Access: a browser without a session. The handheld fills in {{...}}; the form goes on to gizlet.io. -->
+<!-- Wi-Fi Access: a browser without a session. The handheld fills in the placeholders; its form goes on to gizlet.io. -->
 <main class="screen">
   <div class="card gate">
     <span class="logo big"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.6 3.6 5.6 3.6 9s-1 6.4-3.6 9c-2.6-2.6-3.6-5.6-3.6-9s1-6.4 3.6-9z"/></svg></span>
     <p class="gdev">{{device}}</p>
     <h1>{{heading}}</h1>
     <p class="lead">{{body}}</p>
-    <form method="post" action="/lan/v1/login">
-      <button type="submit" class="fbtn pri big">{{button}}</button>
-    </form>
+    {{action}}
     <p class="lead small">{{foot}}</p>
   </div>
 </main>
