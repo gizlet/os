@@ -70,6 +70,7 @@ pub fn parse_transcription_response(status: u16, body: &[u8]) -> Result<String, 
 
 /// Synchronously posts mono 16 kHz PCM samples to `{base_url}/audio/transcriptions`.
 pub fn transcribe_samples(base_url: &str, samples: &[i16]) -> Result<String, DictationError> {
+    crate::ai::gateway::install_tls();
     let wav = encode_wav_mono(samples, TARGET_SAMPLE_RATE);
     let boundary = format!("----gizlet-atvv-{}", std::process::id());
     let payload = build_multipart_wav_body(&wav, &boundary);

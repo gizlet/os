@@ -341,14 +341,22 @@ fn run_atvv_dbus_session(
                     if !*screen_off
                         && cfg.get(&mac).is_none_or(|d| d.enabled && d.voice_mode != VoiceMode::Key)
                     {
-                        if let Some(dev) = devices.values().find(|d| d.mac == mac) {
+                        if let Some(dev_path) = devices.iter().find(|(_, d)| d.mac == mac).map(|(p, _)| p.clone()) {
                             let session = text_session
                                 .filter(|_| cfg.get(&mac).is_none_or(|d| d.voice_mode == VoiceMode::AtvvDictate));
-                            if capture.as_ref().is_none_or(|c| c.mac != mac) {
-                                start_capture(&mut conn, dev, true, session, &mut capture, &mut aloop, emit_event);
-                            } else if let Some(ref mut c) = capture {
-                                c.ptt_held = true;
-                            }
+                            begin_capture_for_device(
+                                &dev_path,
+                                true,
+                                session,
+                                &devices,
+                                &mut capture,
+                                &mut aloop,
+                                dictation_worker,
+                                emit_event,
+                                &mut |p, b| {
+                                    let _ = write_char(&mut conn, p, b);
+                                },
+                            );
                         }
                     }
                 }
@@ -765,24 +773,41 @@ fn handle_ctl_packet(
     let Some(ev) = parse_ctl_notification(data) else {
         return;
     };
-    let Some(dev) = devices.get_mut(dev_path) else {
+    let Some(mac) = devices.get(dev_path).map(|d| d.mac.clone()) else {
         return;
     };
     match ev {
         CtlEvent::CapsResp(caps) => {
-            dev.caps = caps;
+            if let Some(dev) = devices.get_mut(dev_path) {
+                dev.caps = caps;
+            }
         }
         CtlEvent::StartSearch => {
-            if screen_off || cfg.get(&dev.mac).is_some_and(|c| !c.enabled || c.voice_mode == VoiceMode::Key) {
+            if screen_off || cfg.get(&mac).is_some_and(|c| !c.enabled || c.voice_mode == VoiceMode::Key) {
                 return;
             }
             let session =
-                text_session.filter(|_| cfg.get(&dev.mac).is_none_or(|c| c.voice_mode == VoiceMode::AtvvDictate));
-            if capture.as_ref().is_none_or(|c| c.mac != dev.mac) {
-                start_capture(conn, dev, false, session, capture, aloop, emit_event);
+                text_session.filter(|_| cfg.get(&mac).is_none_or(|c| c.voice_mode == VoiceMode::AtvvDictate));
+            if capture.as_ref().is_none_or(|c| c.mac != mac) {
+                begin_capture_for_device(
+                    dev_path,
+                    false,
+                    session,
+                    devices,
+                    capture,
+                    aloop,
+                    dictation_worker,
+                    emit_event,
+                    &mut |p, b| {
+                        let _ = write_char(conn, p, b);
+                    },
+                );
             }
         }
         CtlEvent::AudioStart { .. } => {
+            let Some(dev) = devices.get(dev_path) else {
+                return;
+            };
             if let Some(ref mut cap) = capture {
                 if cap.mac == dev.mac {
                     cap.decoder.reset(dev.caps.frame_bytes, dev.caps.sample_rate());
@@ -790,7 +815,7 @@ fn handle_ctl_packet(
             }
         }
         CtlEvent::AudioStop { .. } => {
-            if capture.as_ref().is_some_and(|c| c.mac == dev.mac) {
+            if capture.as_ref().is_some_and(|c| c.mac == mac) {
                 stop_capture(conn, devices, capture, aloop, dictation_worker, emit_event);
             }
         }
@@ -798,16 +823,34 @@ fn handle_ctl_packet(
     }
 }
 
-fn start_capture(
-    conn: &mut Connection,
-    dev: &GattChars,
+#[allow(clippy::too_many_arguments)]
+fn begin_capture_for_device<F: FnMut(&str, &[u8])>(
+    dev_path: &str,
     ptt_held: bool,
     session_id: Option<u64>,
+    devices: &HashMap<String, GattChars>,
     capture: &mut Option<ActiveCapture>,
     aloop: &mut Option<(String, AloopWriter)>,
+    dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+    write_cmd: &mut F,
 ) {
-    let _ = write_char(conn, &dev.tx_path, &dev.caps.mic_open_cmd());
+    let Some(target_mac) = devices.get(dev_path).map(|d| d.mac.clone()) else {
+        return;
+    };
+    if let Some(ref mut existing) = capture {
+        if existing.mac == target_mac {
+            if ptt_held {
+                existing.ptt_held = true;
+            }
+            return;
+        }
+        stop_capture_with(devices, capture, aloop, dictation_worker, emit_event, write_cmd);
+    }
+    let Some(dev) = devices.get(dev_path) else {
+        return;
+    };
+    write_cmd(&dev.tx_path, &dev.caps.mic_open_cmd());
     if let Some((ref mut aloop_mac, ref writer)) = aloop {
         if *aloop_mac != dev.mac {
             *aloop_mac = dev.mac.clone();
@@ -905,6 +948,23 @@ fn finalize_capture_if_source_gone(
     }
 }
 
+fn stop_capture_with<F: FnMut(&str, &[u8])>(
+    devices: &HashMap<String, GattChars>,
+    capture: &mut Option<ActiveCapture>,
+    aloop: &Option<(String, AloopWriter)>,
+    dictation_worker: &DictationWorker,
+    emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+    write_cmd: &mut F,
+) {
+    let Some(cap) = capture.take() else {
+        return;
+    };
+    if let Some(dev) = devices.values().find(|d| d.mac == cap.mac) {
+        write_cmd(&dev.tx_path, &dev.caps.mic_close_cmd());
+    }
+    finish_capture_payload(cap, aloop, dictation_worker, emit_event);
+}
+
 fn stop_capture(
     conn: &mut Connection,
     devices: &HashMap<String, GattChars>,
@@ -913,13 +973,9 @@ fn stop_capture(
     dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
 ) {
-    let Some(cap) = capture.take() else {
-        return;
-    };
-    if let Some(dev) = devices.values().find(|d| d.mac == cap.mac) {
-        let _ = write_char(conn, &dev.tx_path, &dev.caps.mic_close_cmd());
-    }
-    finish_capture_payload(cap, aloop, dictation_worker, emit_event);
+    stop_capture_with(devices, capture, aloop, dictation_worker, emit_event, &mut |p, b| {
+        let _ = write_char(conn, p, b);
+    });
 }
 
 #[cfg(test)]
@@ -927,6 +983,38 @@ mod tests {
     use super::super::aloop::PcmQueue;
     use super::*;
     use std::sync::Mutex;
+
+    fn read_http_request(sock: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut content_len = None;
+        let mut header_end = None;
+        loop {
+            let n = sock.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let h_end = pos + 4;
+                    header_end = Some(h_end);
+                    let hdr = String::from_utf8_lossy(&buf[..h_end]);
+                    for line in hdr.lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_len = v.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+            }
+            if let (Some(h_end), Some(len)) = (header_end, content_len) {
+                if buf.len() >= h_end + len {
+                    break;
+                }
+            }
+        }
+    }
 
     #[test]
     fn second_connected_remote_routes_audio_to_shared_aloop_writer() {
@@ -958,7 +1046,7 @@ mod tests {
 
     #[test]
     fn preserves_utterance_order_across_overlapping_transcriptions() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -969,19 +1057,7 @@ mod tests {
             for stream in listener.incoming().take(2) {
                 let Ok(mut s) = stream else { break };
                 let idx = req_count_srv.fetch_add(1, Ordering::AcqRel);
-                let mut buf = [0u8; 4096];
-                let mut total = 0usize;
-                loop {
-                    let n = s.read(&mut buf[total..]).unwrap_or(0);
-                    total += n;
-                    if n == 0 || total >= buf.len() {
-                        break;
-                    }
-                    // Look for multipart terminator (`--`) past headers
-                    if buf[..total].windows(5).any(|w| w == b"--\r\n") {
-                        break;
-                    }
-                }
+                read_http_request(&mut s);
                 // Deliberately stall the FIRST transcription longer than the second.
                 if idx == 0 {
                     thread::sleep(Duration::from_millis(80));
@@ -1082,5 +1158,124 @@ mod tests {
             .iter()
             .any(|e| matches!(e, DaemonEvent::VoiceState { state, .. } if state == "idle")));
         drop(worker);
+    }
+
+    #[test]
+    fn switching_capture_between_remotes_closes_and_transcribes_first_remote() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            if let Some(mut s) = listener.incoming().next().transpose().unwrap() {
+                read_http_request(&mut s);
+                let json = r#"{"text":"first remote"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let queue = Arc::new(Mutex::new(PcmQueue::default()));
+        let mut aloop = Some((
+            "11:22:33:44:55:66".to_string(),
+            AloopWriter::for_test(1, Arc::clone(&queue)),
+        ));
+        let events = Arc::new(Mutex::new(Vec::<DaemonEvent>::new()));
+        let events_cb = Arc::clone(&events);
+        let worker = DictationWorker::spawn(
+            format!("http://127.0.0.1:{port}"),
+            Arc::new(move |ev| events_cb.lock().unwrap().push(ev)),
+        );
+        let emit: Arc<dyn Fn(DaemonEvent) + Send + Sync> = {
+            let events_cb = Arc::clone(&events);
+            Arc::new(move |ev| events_cb.lock().unwrap().push(ev))
+        };
+
+        let mut devices = HashMap::new();
+        let path_a = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+        let path_b = "/org/bluez/hci0/dev_66_77_88_99_AA_BB";
+        devices.insert(
+            path_a.into(),
+            GattChars {
+                mac: "11:22:33:44:55:66".into(),
+                name: "Remote A".into(),
+                tx_path: format!("{path_a}/tx"),
+                services_resolved: true,
+                ..GattChars::default()
+            },
+        );
+        devices.insert(
+            path_b.into(),
+            GattChars {
+                mac: "66:77:88:99:AA:BB".into(),
+                name: "Remote B".into(),
+                tx_path: format!("{path_b}/tx"),
+                services_resolved: true,
+                ..GattChars::default()
+            },
+        );
+
+        let mut capture = None;
+        let mut sent: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut record_write = |p: &str, b: &[u8]| sent.push((p.to_string(), b.to_vec()));
+
+        // Remote A starts voice dictation and streams enough audio for transcription (>= MIN_DICTATION_SAMPLES).
+        begin_capture_for_device(
+            path_a,
+            true,
+            Some(77),
+            &devices,
+            &mut capture,
+            &mut aloop,
+            &worker,
+            &emit,
+            &mut record_write,
+        );
+        let frame_bytes = vec![0x22u8; 20];
+        for _ in 0..120 {
+            handle_audio_chunk("11:22:33:44:55:66", &frame_bytes, &mut capture, &aloop, &emit);
+        }
+
+        // Remote B starts recording while A is still active -> A must receive MIC_CLOSE and be transcribed.
+        begin_capture_for_device(
+            path_b,
+            true,
+            Some(77),
+            &devices,
+            &mut capture,
+            &mut aloop,
+            &worker,
+            &emit,
+            &mut record_write,
+        );
+
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0].0, format!("{path_a}/tx"));
+        assert_eq!(sent[0].1, devices[path_a].caps.mic_open_cmd());
+        assert_eq!(sent[1].0, format!("{path_a}/tx"));
+        assert_eq!(sent[1].1, devices[path_a].caps.mic_close_cmd());
+        assert_eq!(sent[2].0, format!("{path_b}/tx"));
+        assert_eq!(sent[2].1, devices[path_b].caps.mic_open_cmd());
+        assert_eq!(capture.as_ref().map(|c| c.mac.as_str()), Some("66:77:88:99:AA:BB"));
+        assert_eq!(aloop.as_ref().map(|(m, _)| m.as_str()), Some("66:77:88:99:AA:BB"));
+
+        // Delayed KeyVoiceRelease from remote A must not disturb B's capture.
+        let a_should_release = capture
+            .as_ref()
+            .is_some_and(|c| c.mac == "11:22:33:44:55:66" && c.ptt_held);
+        assert!(!a_should_release);
+
+        drop(worker);
+        let _ = server.join();
+        let captured = events.lock().unwrap();
+        assert!(captured.iter().any(|e| matches!(
+            e,
+            DaemonEvent::Dictation { text, session_id } if text == "first remote" && *session_id == Some(77)
+        )));
     }
 }
