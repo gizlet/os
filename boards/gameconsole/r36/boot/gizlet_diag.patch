@@ -60,10 +60,10 @@ index 103fe29..8774ce8 100644
  
 diff --git a/cmd/gizlet_diag.c b/cmd/gizlet_diag.c
 new file mode 100644
-index 0000000..1b1a138
+index 0000000..00f840f
 --- /dev/null
 +++ b/cmd/gizlet_diag.c
-@@ -0,0 +1,1476 @@
+@@ -0,0 +1,1524 @@
 +/*
 + * Gizlet OS single-boot hardware diagnostic collector and uboot.log v2 writer.
 + *
@@ -287,6 +287,7 @@ index 0000000..1b1a138
 +	dst[out] = '\0';
 +}
 +
++/* GIZLET_CFG_PARSER_BEGIN */
 +static int gizlet_has_suffix_ci(const char *name, const char *suffix)
 +{
 +	size_t nlen = strlen(name);
@@ -303,6 +304,56 @@ index 0000000..1b1a138
 +	}
 +	return 1;
 +}
++
++static int gizlet_cfg_is_delim(unsigned char c)
++{
++	return c <= ' ' || c >= 0x7f || c == '"' || c == '\'' ||
++	       c == '=' || c == ';' || c == '&' || c == '|' || c == '#';
++}
++
++/*
++ * Parse any *.dtb path token referenced in an extlinux.conf / boot.ini buffer
++ * so EXT4 boot partitions with non-standard DTB filenames are also caught.
++ * Both inner loops share gizlet_cfg_is_delim() and enforce strict progress of i.
++ */
++static void gizlet_parse_cfg_dtbs(const char *cfg, unsigned int len,
++				  int (*can_continue)(void *ctx),
++				  void (*on_dtb)(const char *tok, void *ctx),
++				  void *ctx)
++{
++	unsigned int i = 0;
++
++	while (i < len && (!can_continue || can_continue(ctx))) {
++		char tok[96];
++		unsigned int start;
++		size_t t = 0;
++		int overflow = 0;
++
++		while (i < len && gizlet_cfg_is_delim((unsigned char)cfg[i]))
++			i++;
++		if (i >= len)
++			break;
++
++		start = i;
++		while (i < len && !gizlet_cfg_is_delim((unsigned char)cfg[i])) {
++			if (t + 1 < sizeof(tok))
++				tok[t++] = cfg[i];
++			else
++				overflow = 1;
++			i++;
++		}
++		if (i == start) {
++			i++;
++			continue;
++		}
++		tok[t] = '\0';
++
++		if (!overflow && t >= 5 && gizlet_has_suffix_ci(tok, ".dtb") &&
++		    !strchr(tok, '$'))
++			on_dtb(tok, ctx);
++	}
++}
++/* GIZLET_CFG_PARSER_END */
 +
 +static int gizlet_streq_ci(const char *a, const char *b)
 +{
@@ -411,7 +462,7 @@ index 0000000..1b1a138
 +	const void *fdt = (const void *)slot->addr;
 +	const char *model;
 +	int model_len = 0;
-+	int off;
++	int off, nodes = 0;
 +	int panel_off = -1;
 +	int amux_found = 0;
 +	int amp_found = 0;
@@ -429,14 +480,15 @@ index 0000000..1b1a138
 +				    model, model_len);
 +
 +	for (off = fdt_next_node(fdt, 0, NULL);
-+	     off >= 0;
-+	     off = fdt_next_node(fdt, off, NULL)) {
++	     off > 0 && nodes < 2048;
++	     nodes++) {
++		int next;
 +		const char *name = fdt_get_name(fdt, off, NULL);
 +		const char *compat;
 +		int len = 0;
 +
 +		if (!gizlet_fdt_node_enabled(fdt, off))
-+			continue;
++			goto next_node;
 +
 +		if (panel_off < 0) {
 +			if (fdt_getprop(fdt, off, "panel-init-sequence", NULL) ||
@@ -494,6 +546,11 @@ index 0000000..1b1a138
 +				}
 +			}
 +		}
++next_node:
++		next = fdt_next_node(fdt, off, NULL);
++		if (next <= off)
++			break;
++		off = next;
 +	}
 +
 +	if (panel_off >= 0) {
@@ -728,46 +785,33 @@ index 0000000..1b1a138
 +	}
 +}
 +
-+/*
-+ * Parse any *.dtb path token referenced in an extlinux.conf / boot.ini buffer
-+ * so EXT4 boot partitions with non-standard DTB filenames are also caught.
-+ */
++static int gizlet_ext4_cfg_can_continue(void *ctx)
++{
++	return gizlet_stage_can_add_dtb();
++}
++
++static void gizlet_ext4_cfg_on_dtb(const char *tok, void *ctx)
++{
++	int part_num = *(int *)ctx;
++	char path[112];
++
++	if (tok[0] == '/') {
++		gizlet_try_ext4_dtb(part_num, tok);
++	} else {
++		snprintf(path, sizeof(path), "/%s", tok);
++		gizlet_try_ext4_dtb(part_num, path);
++		snprintf(path, sizeof(path), "/boot/%s", tok);
++		gizlet_try_ext4_dtb(part_num, path);
++		snprintf(path, sizeof(path), "/dtb/%s", tok);
++		gizlet_try_ext4_dtb(part_num, path);
++	}
++}
++
 +static void gizlet_extract_ext4_dtbs_from_cfg(int part_num, const char *cfg,
 +					      u32 len)
 +{
-+	u32 i = 0;
-+
-+	while (i < len && gizlet_stage_can_add_dtb()) {
-+		char tok[96];
-+		char path[112];
-+		size_t t = 0;
-+
-+		while (i < len &&
-+		       (cfg[i] <= ' ' || cfg[i] == '"' || cfg[i] == '\'' ||
-+			cfg[i] == '='))
-+			i++;
-+		while (i < len && cfg[i] > ' ' &&
-+		       cfg[i] != '"' && cfg[i] != '\'' && cfg[i] != ';') {
-+			if (t + 1 < sizeof(tok))
-+				tok[t++] = cfg[i];
-+			i++;
-+		}
-+		tok[t] = '\0';
-+
-+		if (t >= 5 && gizlet_has_suffix_ci(tok, ".dtb") &&
-+		    !strchr(tok, '$')) {
-+			if (tok[0] == '/') {
-+				gizlet_try_ext4_dtb(part_num, tok);
-+			} else {
-+				snprintf(path, sizeof(path), "/%s", tok);
-+				gizlet_try_ext4_dtb(part_num, path);
-+				snprintf(path, sizeof(path), "/boot/%s", tok);
-+				gizlet_try_ext4_dtb(part_num, path);
-+				snprintf(path, sizeof(path), "/dtb/%s", tok);
-+				gizlet_try_ext4_dtb(part_num, path);
-+			}
-+		}
-+	}
++	gizlet_parse_cfg_dtbs(cfg, len, gizlet_ext4_cfg_can_continue,
++			      gizlet_ext4_cfg_on_dtb, &part_num);
 +}
 +
 +static void gizlet_scan_emmc_ext4(int part_num)
@@ -796,6 +840,7 @@ index 0000000..1b1a138
 +
 +	for (i = 0; i < ARRAY_SIZE(cfg_paths); i++) {
 +		loff_t file_len = 0, actread = 0;
++		u32 cfg_read = 0;
 +
 +		if (ext4fs_open(cfg_paths[i], &file_len) < 0)
 +			continue;
@@ -815,15 +860,18 @@ index 0000000..1b1a138
 +				g_report.emmc_cfg_len = (u32)actread;
 +				strlcpy(g_report.emmc_cfg_src, src,
 +					sizeof(g_report.emmc_cfg_src));
-+				gizlet_extract_ext4_dtbs_from_cfg(
-+					part_num,
-+					(const char *)GIZLET_EMMC_CFG_ADDR,
-+					(u32)actread);
++				cfg_read = (u32)actread;
 +			}
 +		}
 +		if (ext4fs_file && ext4fs_root) {
 +			ext4fs_free_node(ext4fs_file, &ext4fs_root->diropen);
 +			ext4fs_file = NULL;
++		}
++		if (cfg_read > 0) {
++			gizlet_extract_ext4_dtbs_from_cfg(
++				part_num,
++				(const char *)GIZLET_EMMC_CFG_ADDR,
++				cfg_read);
 +		}
 +	}
 +

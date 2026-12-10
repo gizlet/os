@@ -253,7 +253,21 @@ override=$1; missing=$2; diag_safe=$3
 
 
 def main():
-    image, bl31, trust_pin, boot_cmd, config, *validators = sys.argv[1:]
+    image, bl31, trust_pin, boot_cmd, config, *rest = sys.argv[1:]
+    diag_test = None
+    diag_patch = None
+    validators = []
+    idx = 0
+    while idx < len(rest):
+        if rest[idx] == "--diag-test" and idx + 1 < len(rest):
+            diag_test = Path(rest[idx + 1])
+            idx += 2
+        elif rest[idx] == "--diag-patch" and idx + 1 < len(rest):
+            diag_patch = Path(rest[idx + 1])
+            idx += 2
+        else:
+            validators.append(rest[idx])
+            idx += 1
     image, bl31, trust_pin, boot_cmd = map(Path, (image, bl31, trust_pin, boot_cmd))
     config = json.loads(config)
     work = Path(tempfile.mkdtemp(prefix="card-test-"))
@@ -325,6 +339,18 @@ def main():
     for i, (_, addr, data) in enumerate(segments):
         print(f"  BL31[{i}] physical={addr:#010x} bytes={len(data)}")
     check_regressions(trust, segments, golden, script, commands)
+    if diag_test is not None and diag_patch is not None:
+        result = subprocess.run(
+            ["/bin/sh", str(diag_test), str(diag_patch)],
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, (
+            f"diag parser test failed (rc={result.returncode}):\n"
+            f"{result.stdout}{result.stderr}"
+        )
+        print(result.stdout.strip())
     for overlay in config.get("overlays", []):
         name = overlay["file"]
         run("mcopy", "-i", work / "boot.vfat", "::" + name, work / name)

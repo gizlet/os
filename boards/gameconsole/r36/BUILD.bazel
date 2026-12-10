@@ -26,7 +26,9 @@ platform(
 )
 
 exports_files([
+    "boot/diag_parser_test.sh",
     "boot/features",
+    "boot/gizlet_diag.patch",
     "boot/trust.sha256",
     "boot/update-models",
     "config/80-gizlet-volume-keys.rules",
@@ -207,4 +209,11 @@ sh_test(
     srcs = ["storage/mount_test.sh"],
     args = ["$(rootpath storage/r36-mount-disk)"],
     data = ["storage/r36-mount-disk"],
+)
+
+sh_test(
+    name = "diag_parser_test",
+    srcs = ["boot/diag_parser_test.sh"],
+    args = ["$(rootpath boot/gizlet_diag.patch)"],
+    data = ["boot/gizlet_diag.patch"],
 )
