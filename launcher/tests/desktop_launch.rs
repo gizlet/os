@@ -51,15 +51,27 @@ fn cli(root: &std::path::Path, args: &[&str]) -> String {
 #[test]
 fn first_party_clients_follow_the_device_site() {
     use gizlet_launcher::{apps, ota, sites, store::Store};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
 
-    if std::env::var_os("GIZLET_TEST_SITE_CLIENT").is_some() {
+    if let Ok(mode) = std::env::var("GIZLET_TEST_SITE_CLIENT") {
         let current = ota::installed();
         assert!(ota::check(&current).unwrap().is_none());
         let library = apps::Library::open();
         let store = Store::new(&library);
-        assert!(store.image("https://gizlet.io/assets/fixture.png").unwrap().exists());
-        let error = store.install(&library, "github.com/fixture/test", None, &mut |_| {}).err().unwrap();
-        assert!(error.to_string().contains("no zip directory"), "{error}");
+        if let Ok(expected) = std::env::var("GIZLET_TEST_EXPECTED_ORIGIN") {
+            assert_eq!(store.api_url(), format!("{expected}/api"));
+            assert_eq!(
+                store.resolved_asset_url("https://gizlet.io/assets/fixture.png"),
+                format!("{expected}/assets/fixture.png")
+            );
+        }
+        if mode == "http" {
+            assert!(store.image("https://gizlet.io/assets/fixture.png").unwrap().exists());
+            let error = store.install(&library, "github.com/fixture/test", None, &mut |_| {}).err().unwrap();
+            assert!(error.to_string().contains("no zip directory"), "{error}");
+        }
         return;
     }
     let root = TestDir(std::env::temp_dir().join(format!("gizlet-site-cli-{}", std::process::id())));
@@ -85,11 +97,6 @@ case "$url" in
     https://doh.pub/*) printf '%s\n' '{"Status":0,"Answer":[{"name":"sites.gizlet.io.","type":16,"data":"cn: mirror.test,jp: tokyo.test"}]}' ;;
     */api/v1/os/releases/latest) printf '%s\n' '{"tag":"v1.2.3","manifest_url":"https://gizlet.io/assets/releases/v1.2.3/manifest.json"}' > "$output" ;;
     */assets/releases/v1.2.3/manifest.json) printf '%s\n' '{"tag":"v1.2.3","schema_version":1}' > "$output" ;;
-    */api/v1/gizlets\?*) printf '%s\n200' '{"gizlets":[]}' ;;
-    */api/v1/gizlets/github.com/fixture/test/install\?*)
-        printf '%s\n200' '{"repo":"github.com/fixture/test","id":"dev.fixture.test","name":"Fixture","kind":"app","version":"1.0.0","tag":"v1.0.0","package":{"file":"fixture.gzl","target":"aarch64-unknown-linux-gnu","tier":"lite","url":"https://tokyo.test/assets/fixture.gzl","size":21,"sha256":"62c3bfd19c287e570ef0c3062a195961eb2ba198d61dbb2abaaf0629cbcb22ba"}}'
-        ;;
-    */assets/fixture.png) printf '\211PNG\r\n\032\n' > "$output" ;;
     */assets/fixture.gzl) printf 'fixture package bytes' > "$output" ;;
     *) exit 22 ;;
 esac
@@ -123,44 +130,106 @@ esac
     let preferences = sites::Preferences { region: Some("cn".into()), ..sites::Preferences::default() };
     preferences.save(&root.0).unwrap();
     assert_eq!(cli(&["network", "site"]), "https://mirror.test\n");
-    cli(&["store", "search", "fixture"]);
     let mut child = Command::new(std::env::current_exe().unwrap());
     env(child.args(["--exact", "first_party_clients_follow_the_device_site"])
-        .env("GIZLET_TEST_SITE_CLIENT", "1"));
+        .env("GIZLET_TEST_SITE_CLIENT", "resolve")
+        .env("GIZLET_TEST_EXPECTED_ORIGIN", "https://mirror.test"));
     let output = child.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let seen = fs::read_to_string(&requests).unwrap();
     assert!(!seen.contains("https://ip.guide/"), "{seen}");
-    for path in ["/api/v1/gizlets?", "/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json", "/assets/fixture.png", "/assets/fixture.gzl"] {
+    for path in ["/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json"] {
         assert!(seen.lines().any(|url| url.starts_with(&format!("https://mirror.test{path}"))), "{seen}");
     }
-    for (raw, expected) in [
-        ("https://override.test/", "https://override.test"),
-        ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
-    ] {
-        fs::write(&requests, "").unwrap();
-        let _ = fs::remove_dir_all(root.0.join("device/store/cache"));
-        let mut site_cmd = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
-        env(site_cmd.args(["network", "site"]));
-        let site_out = site_cmd.env("GIZLET_MIRROR", raw).output().unwrap();
-        assert!(site_out.status.success(), "{site_out:?}");
-        assert_eq!(String::from_utf8(site_out.stdout).unwrap(), format!("{expected}\n"));
 
-        let mut search_cmd = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
-        env(search_cmd.args(["store", "search", "fixture"]));
-        assert!(search_cmd.env("GIZLET_MIRROR", raw).output().unwrap().status.success());
+    // HTTPS override resolves all first-party URLs to the override origin without DNS/IP lookups.
+    fs::write(&requests, "").unwrap();
+    let mut site_cmd = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
+    env(site_cmd.args(["network", "site"]));
+    let site_out = site_cmd.env("GIZLET_MIRROR", "https://override.test/").output().unwrap();
+    assert!(site_out.status.success(), "{site_out:?}");
+    assert_eq!(String::from_utf8(site_out.stdout).unwrap(), "https://override.test\n");
+    let mut client_cmd = Command::new(std::env::current_exe().unwrap());
+    env(client_cmd.args(["--exact", "first_party_clients_follow_the_device_site"])
+        .env("GIZLET_TEST_SITE_CLIENT", "resolve")
+        .env("GIZLET_TEST_EXPECTED_ORIGIN", "https://override.test"));
+    let client_out = client_cmd.env("GIZLET_MIRROR", "https://override.test/").output().unwrap();
+    assert!(client_out.status.success(), "{client_out:?}");
+    let seen = fs::read_to_string(&requests).unwrap();
+    assert!(!seen.contains("doh.pub") && !seen.contains("myip"), "{seen}");
+    for path in ["/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json"] {
+        assert!(seen.lines().any(|url| url.starts_with(&format!("https://override.test{path}"))), "{seen}");
+    }
 
-        let mut client_cmd = Command::new(std::env::current_exe().unwrap());
-        env(client_cmd.args(["--exact", "first_party_clients_follow_the_device_site"])
-            .env("GIZLET_TEST_SITE_CLIENT", "1"));
-        let client_out = client_cmd.env("GIZLET_MIRROR", raw).output().unwrap();
-        assert!(client_out.status.success(), "{raw}: {client_out:?}");
-
-        let seen = fs::read_to_string(&requests).unwrap();
-        assert!(!seen.contains("doh.pub") && !seen.contains("myip"), "{raw}: {seen}");
-        for path in ["/api/v1/gizlets?", "/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json", "/assets/fixture.png", "/assets/fixture.gzl"] {
-            assert!(seen.lines().any(|url| url.starts_with(&format!("{expected}{path}"))), "{raw}: {seen}");
+    // Local HTTP GIZLET_MIRROR exercises real reqwest Store API/image requests + curl downloads end-to-end.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let local_origin = format!("http://127.0.0.1:{port}");
+    let http_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&http_seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+            }
+            log.lock().unwrap().push(path.clone());
+            let (status, content_type, body): (&str, &str, Vec<u8>) = if path.starts_with("/api/v1/gizlets/github.com/fixture/test/install?") {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"repo":"github.com/fixture/test","id":"dev.fixture.test","name":"Fixture","kind":"app","version":"1.0.0","tag":"v1.0.0","package":{"file":"fixture.gzl","target":"aarch64-unknown-linux-gnu","tier":"lite","url":"https://tokyo.test/assets/fixture.gzl","size":21,"sha256":"62c3bfd19c287e570ef0c3062a195961eb2ba198d61dbb2abaaf0629cbcb22ba"}}"#.as_bytes().to_vec(),
+                )
+            } else if path.starts_with("/api/v1/gizlets?") {
+                ("200 OK", "application/json", br#"{"gizlets":[]}"#.to_vec())
+            } else if path == "/assets/fixture.png" {
+                ("200 OK", "image/png", b"\x89PNG\r\n\x1a\n".to_vec())
+            } else {
+                ("404 Not Found", "text/plain", b"not found".to_vec())
+            };
+            let mut stream = reader.into_inner();
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
         }
+    });
+
+    fs::write(&requests, "").unwrap();
+    let _ = fs::remove_dir_all(root.0.join("device/store/cache"));
+    let mut site_cmd = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
+    env(site_cmd.args(["network", "site"]));
+    let site_out = site_cmd.env("GIZLET_MIRROR", &local_origin).output().unwrap();
+    assert!(site_out.status.success(), "{site_out:?}");
+    assert_eq!(String::from_utf8(site_out.stdout).unwrap(), format!("{local_origin}\n"));
+
+    let mut search_cmd = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
+    env(search_cmd.args(["store", "search", "fixture"]));
+    let search_out = search_cmd.env("GIZLET_MIRROR", &local_origin).output().unwrap();
+    assert!(search_out.status.success(), "{search_out:?}");
+
+    let mut client_cmd = Command::new(std::env::current_exe().unwrap());
+    env(client_cmd.args(["--exact", "first_party_clients_follow_the_device_site"])
+        .env("GIZLET_TEST_SITE_CLIENT", "http")
+        .env("GIZLET_TEST_EXPECTED_ORIGIN", &local_origin));
+    let client_out = client_cmd.env("GIZLET_MIRROR", &local_origin).output().unwrap();
+    assert!(client_out.status.success(), "{local_origin}: {client_out:?}");
+
+    let seen_curl = fs::read_to_string(&requests).unwrap();
+    assert!(!seen_curl.contains("doh.pub") && !seen_curl.contains("myip"), "{seen_curl}");
+    for path in ["/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json", "/assets/fixture.gzl"] {
+        assert!(seen_curl.lines().any(|url| url.starts_with(&format!("{local_origin}{path}"))), "{seen_curl}");
+    }
+    let seen_http = http_seen.lock().unwrap().clone();
+    for path in ["/api/v1/gizlets?", "/assets/fixture.png", "/api/v1/gizlets/github.com/fixture/test/install?"] {
+        assert!(seen_http.iter().any(|p| p.starts_with(path)), "{seen_http:?}");
     }
 }
 

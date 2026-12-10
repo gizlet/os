@@ -4,8 +4,10 @@ use rayui::ffi::{self, Color, Rectangle, Vector2};
 use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
 use rayui::theme::{alpha, rgb};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// The corners' radius as a fraction of the side: 1/φ², the golden-section
 /// split. Each straight edge between two corners is then 1/φ³ of the side,
@@ -91,9 +93,61 @@ pub(super) struct Tile {
     pub size: f32,
 }
 
-#[derive(Default)]
+const PREBAKE_SIZES: [usize; 4] = [60, 120, 124, 162];
+const MAX_MASK_UPLOADS_PER_FRAME: usize = 2;
+const MAX_MASK_UPLOAD_BUDGET: Duration = Duration::from_millis(2);
+
+struct BakedMask {
+    size: usize,
+    side: i32,
+    pixels: Vec<Color>,
+}
+
+struct MaskWorker {
+    send: Sender<usize>,
+    ready: Receiver<BakedMask>,
+}
+
+impl MaskWorker {
+    fn start() -> Option<Self> {
+        let (send, requests) = mpsc::channel::<usize>();
+        let (done, ready) = mpsc::channel::<BakedMask>();
+        std::thread::Builder::new()
+            .name("tile-masks".into())
+            .spawn(move || {
+                while let Ok(size) = requests.recv() {
+                    let side = mask_side(size) as i32;
+                    let pixels = mask_pixels(size);
+                    if done.send(BakedMask { size, side, pixels }).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { send, ready })
+    }
+}
+
 pub(super) struct TileMasks {
-    loaded: HashMap<(usize, u8), ffi::Texture2D>,
+    loaded: HashMap<usize, ffi::Texture2D>,
+    requested: HashSet<usize>,
+    ready_queue: VecDeque<BakedMask>,
+    worker: Option<MaskWorker>,
+}
+
+impl Default for TileMasks {
+    fn default() -> Self {
+        let mut masks = Self {
+            loaded: HashMap::new(),
+            requested: HashSet::new(),
+            ready_queue: VecDeque::new(),
+            worker: MaskWorker::start(),
+        };
+        for size in PREBAKE_SIZES {
+            masks.enqueue(size);
+        }
+        masks
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -104,38 +158,91 @@ fn mask_side(size: usize) -> usize {
 }
 
 impl TileMasks {
-    pub fn get(&mut self, size: usize, shadow_alpha: u8) -> Option<TileMask> {
-        let texture = *self.loaded.entry((size, shadow_alpha)).or_insert_with(|| {
-            let side = mask_side(size) as i32;
-            let mut pixels = mask_pixels(size, shadow_alpha);
+    fn enqueue(&mut self, size: usize) {
+        if self.loaded.contains_key(&size) || !self.requested.insert(size) {
+            return;
+        }
+        if self.worker.is_none() {
+            self.worker = MaskWorker::start();
+        }
+        if let Some(worker) = &self.worker {
+            if worker.send.send(size).is_err() {
+                self.worker = None;
+                self.requested.remove(&size);
+            }
+        } else {
+            self.requested.remove(&size);
+        }
+    }
+
+    /// Uploads pre-baked tile masks before `BeginDrawing()` (zero rasterization or upload in draw).
+    pub fn prepare_frame(&mut self) {
+        if let Some(worker) = &self.worker {
+            loop {
+                match worker.ready.try_recv() {
+                    Ok(baked) => self.ready_queue.push_back(baked),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.worker = None;
+                        self.requested.retain(|size| self.loaded.contains_key(size));
+                        break;
+                    }
+                }
+            }
+        }
+        let start = Instant::now();
+        let mut uploaded = 0usize;
+        while uploaded < MAX_MASK_UPLOADS_PER_FRAME {
+            if uploaded > 0 && start.elapsed() >= MAX_MASK_UPLOAD_BUDGET {
+                break;
+            }
+            let Some(mut baked) = self.ready_queue.pop_front() else { break };
             let image = ffi::Image {
-                data: pixels.as_mut_ptr().cast(),
-                width: side,
-                height: side * 3,
+                data: baked.pixels.as_mut_ptr().cast(),
+                width: baked.side,
+                height: baked.side * 3,
                 mipmaps: 1,
                 format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
             };
-            unsafe {
+            let texture = unsafe {
                 let texture = ffi::LoadTextureFromImage(image);
                 if texture.id != 0 {
                     ffi::SetTextureFilter(texture, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
                 }
                 texture
-            }
-        });
-        (texture.id != 0).then_some(TileMask(texture))
+            };
+            self.loaded.insert(baked.size, texture);
+            uploaded += 1;
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.ready_queue.is_empty() || self.requested.iter().any(|size| !self.loaded.contains_key(size))
+    }
+
+    /// Looks up the theme-shared mask for `size`. Never rasterizes or uploads on the render thread:
+    /// an uncached size is queued for the background worker and falls back to vector drawing until ready.
+    pub fn get(&mut self, size: usize) -> Option<TileMask> {
+        if let Some(&texture) = self.loaded.get(&size) {
+            return (texture.id != 0).then_some(TileMask(texture));
+        }
+        self.enqueue(size);
+        None
     }
 }
 
 impl Drop for TileMasks {
     fn drop(&mut self) {
+        self.worker = None;
         for texture in self.loaded.values().filter(|texture| texture.id != 0) {
             unsafe { ffi::UnloadTexture(*texture) };
         }
     }
 }
 
-fn mask_pixels(size: usize, shadow_alpha: u8) -> Vec<Color> {
+/// Bakes a 3-layer RGBA8 mask with unit shadow opacity (`shadow_alpha = 255`) so
+/// dark and light themes share the same texture and tint by `pal.shadow` at draw time.
+fn mask_pixels(size: usize) -> Vec<Color> {
     let side = mask_side(size);
     let layer_len = side * side;
     let mut pixels = vec![alpha(rgb(0xffffff), 0.0); layer_len * 3];
@@ -143,7 +250,7 @@ fn mask_pixels(size: usize, shadow_alpha: u8) -> Vec<Color> {
     let shadow = Tile { y: shape.y + 3.5, ..shape };
     for step in 1..=4 {
         let offset = step as f32 * 2.0;
-        let opacity = alpha(Color { a: shadow_alpha, ..rgb(0xffffff) }, 0.2 * (1.0 - offset / 10.0)).a;
+        let opacity = alpha(Color { a: 255, ..rgb(0xffffff) }, 0.2 * (1.0 - offset / 10.0)).a;
         raster_mask(&shadow, side, offset, |index, coverage| {
             let pixel = &mut pixels[index];
             let over = coverage * f32::from(opacity);
@@ -193,7 +300,7 @@ impl TileMask {
     }
 
     pub fn background(self, p: &Painter, shape: &Tile, color: Color) {
-        self.draw(p, shape, 0, Color { a: 255, ..p.theme.colors.shadow });
+        self.draw(p, shape, 0, p.theme.colors.shadow);
         self.draw(p, shape, 1, color);
     }
 
@@ -290,7 +397,7 @@ mod tests {
     fn reusable_mask_has_transparent_padding_and_an_inside_border() {
         let size = 124;
         let side = mask_side(size);
-        let pixels = mask_pixels(size, 150);
+        let pixels = mask_pixels(size);
         let center = side / 2 * side + side / 2;
         let inside_top = MASK_PAD * MASK_SCALE * side + side / 2;
         assert_eq!(pixels[0].a, 0);

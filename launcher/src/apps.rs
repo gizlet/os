@@ -268,6 +268,10 @@ fn name_problem(name: &str) -> Option<&'static str> {
     None
 }
 
+/// Which version of a file an icon was loaded from: an update or a
+/// reinstall writes a new file, with another time or size.
+pub type FileId = (SystemTime, u64);
+
 /// An installed package: an app, or a service under `services/`.
 #[derive(Clone, Debug)]
 pub struct App {
@@ -275,6 +279,10 @@ pub struct App {
     pub manifest: Manifest,
     /// When it was installed or updated.
     pub installed: SystemTime,
+    /// Resolved path of `manifest.icon` when it existed as a file at scan time.
+    pub icon_path: Option<PathBuf>,
+    /// File version `(modified, len)` recorded at scan time so rendering never calls `stat()`.
+    pub icon_stamp: Option<FileId>,
 }
 
 impl App {
@@ -292,7 +300,12 @@ impl App {
     }
 
     pub fn icon(&self) -> Option<PathBuf> {
-        self.manifest.icon.as_ref().map(|i| self.dir.join(i)).filter(|p| p.is_file())
+        self.icon_path.clone()
+    }
+
+    /// Cached icon path and version stamp from scan time (zero `stat()`).
+    pub fn icon_ref(&self) -> Option<(&Path, Option<FileId>)> {
+        self.icon_path.as_deref().map(|path| (path, self.icon_stamp))
     }
 }
 
@@ -400,7 +413,20 @@ impl Library {
             return Err(format!("{} holds {}", dir.display(), manifest.id));
         }
         let installed = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-        Ok(App { dir: dir.to_path_buf(), manifest, installed })
+        let (icon_path, icon_stamp) = manifest
+            .icon
+            .as_ref()
+            .map(|icon| dir.join(icon))
+            .and_then(|icon| {
+                let meta = fs::metadata(&icon).ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                let stamp = meta.modified().ok().map(|modified| (modified, meta.len()));
+                Some((icon, stamp))
+            })
+            .map_or((None, None), |(path, stamp)| (Some(path), stamp));
+        Ok(App { dir: dir.to_path_buf(), manifest, installed, icon_path, icon_stamp })
     }
 
     pub fn get(&self, id: &str) -> Result<App, String> {

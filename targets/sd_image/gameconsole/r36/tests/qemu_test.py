@@ -493,7 +493,7 @@ const others = {
 };
 const MUSL = "aarch64-unknown-linux-musl";
 Bun.serve({
-  port: 8445,
+  port: 443,
   hostname: "127.0.0.1",
   idleTimeout: 0,
   tls: { key: Bun.file(`${root}/tls.key`), cert: Bun.file(`${root}/tls.crt`) },
@@ -625,7 +625,8 @@ client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
     console.command("echo hold > fault && systemd-run --quiet --unit=gizlet-store-jobs --service-type=exec "
                     "--socket-property=ListenStream=/run/gizlet-store-jobs.sock --socket-property=SocketMode=0600 "
                     "--socket-property=RemoveOnStop=yes "
-                    "--setenv=PATH=/tmp/store/bin:/usr/bin:/usr/sbin --setenv=CURL_CA_BUNDLE=/tmp/store/tls.crt "
+                    "--setenv=PATH=/tmp/store/bin:/usr/bin:/usr/sbin --setenv=CURL_CA_BUNDLE=/tmp/store/ca.crt "
+                    "--setenv=SSL_CERT_FILE=/tmp/store/ca.crt "
                     "/usr/bin/gizlet store worker")
     requests = {"Submit": [
         {"repo": "github.com/fixture/static", "id": "dev.gizlet.test-static", "name": "Static",
@@ -655,8 +656,17 @@ def check_store(console):
     repository at the old path, concurrent installs, an update whose download is cut and resumed,
     uninstalling, and no network."""
     console.command("mkdir -p /tmp/store/pkg /tmp/store/bin && cd /tmp/store && "
-                    "openssl req -x509 -newkey ed25519 -nodes -days 1 -subj /CN=gizlet.io "
-                    "-addext subjectAltName=DNS:gizlet.io,DNS:mirror.test -keyout tls.key -out tls.crt 2>/dev/null")
+                    "openssl req -x509 -newkey ed25519 -nodes -days 1 -subj /CN=gizlet-test-ca "
+                    "-addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign "
+                    "-keyout ca.key -out ca.crt 2>/dev/null && "
+                    "openssl req -newkey ed25519 -nodes -subj /CN=gizlet.io "
+                    "-keyout tls.key -out tls.csr 2>/dev/null && "
+                    "printf 'basicConstraints=CA:FALSE\\nkeyUsage=critical,digitalSignature\\n"
+                    "extendedKeyUsage=serverAuth\\nsubjectAltName=DNS:gizlet.io,DNS:mirror.test\\n' > tls.ext && "
+                    "openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial "
+                    "-days 1 -extfile tls.ext -out tls.crt 2>/dev/null && "
+                    "{ cat /etc/hosts; printf '127.0.0.1 gizlet.io mirror.test\\n'; } > /tmp/store/hosts && "
+                    "mount --bind /tmp/store/hosts /etc/hosts")
     send(console, STORE_SERVER.encode(), "/tmp/store/serve.js")
     send(console, store_app(STORE_APP, "1.0.0"), "/tmp/store/pkg/store-1.0.0.gzl")
     send(console, store_app(STORE_APP, "1.1.0"), "/tmp/store/pkg/store-1.1.0.gzl")
@@ -675,13 +685,13 @@ def check_store(console):
                   b"\"name\":\"sites.gizlet.io.\",\"data\":\"cn: mirror.test\"}]}'; exit;;\n"
                   b"    esac\n"
                   b"done\n"
-                  b"exec /usr/bin/curl --connect-to gizlet.io:443:127.0.0.1:8445 "
-                  b"--connect-to mirror.test:443:127.0.0.1:8445 "
+                  b"exec /usr/bin/curl --connect-to gizlet.io:443:127.0.0.1:443 "
+                  b"--connect-to mirror.test:443:127.0.0.1:443 "
                   b"--noproxy '*' \"$@\"\n", "/tmp/store/bin/curl")
-    send(console, b"#!/bin/sh\nPATH=/tmp/store/bin:$PATH CURL_CA_BUNDLE=/tmp/store/tls.crt exec gizlet \"$@\"\n", "/tmp/store/gz")
+    send(console, b"#!/bin/sh\nPATH=/tmp/store/bin:$PATH CURL_CA_BUNDLE=/tmp/store/ca.crt SSL_CERT_FILE=/tmp/store/ca.crt exec gizlet \"$@\"\n", "/tmp/store/gz")
     console.command("chmod 755 /tmp/store/bin/curl /tmp/store/gz && echo 1.0.0 > version && : > fault && "
                     "(bun serve.js </dev/null >/tmp/store/server.log 2>&1 &)")
-    console.enter("timeout 15 sh -c 'until /tmp/store/bin/curl --cacert tls.crt -qfsS https://gizlet.io/healthz; do sleep 1; done' "
+    console.enter("timeout 15 sh -c 'until /tmp/store/bin/curl --cacert ca.crt -qfsS https://gizlet.io/healthz; do sleep 1; done' "
                   "&& echo; echo store-https-ready")
     console.expect(b"ready\r\nstore-https-ready\r\n")
     console.expect(PROMPT)
@@ -776,7 +786,7 @@ def check_store(console):
     console.expect(b"cannot reach gizlet.io; check the network")
     console.expect(b"\r\nstatus-1\r\n")
     console.expect(PROMPT)
-    console.command("cd / && rm -rf /tmp/store")
+    console.command("cd / && umount /etc/hosts && rm -rf /tmp/store")
     print("gizlet store searches, installs apps and services by short link or GitHub repository over HTTPS, "
           "updates them and resumes a cut download, refuses another repository's app with the same ID, "
           "serializes concurrent installs, and reports no network")

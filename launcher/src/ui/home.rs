@@ -2,8 +2,8 @@
 
 use super::chrome::{self, MARGIN};
 use super::tile::Tile;
-use super::{approach, Ui};
-use crate::app::{App, HomeButton, HomeRow, KidsButton, Page, GRID_COLUMNS, GRID_PAGE_SIZE};
+use super::{approach, ease_out, initial_font_size, Shape, Ui};
+use crate::app::{App, HomeButton, HomeRow, KidsButton, Page, CAROUSEL_JUMP};
 use crate::apps::{App as Package, Kind};
 use crate::i18n::T;
 use rayui::ffi::Color;
@@ -145,7 +145,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let cell = (p.w - dock_margin * 2.0 - gap * (HomeButton::ALL.len() - 1) as f32) / HomeButton::ALL.len() as f32;
     let pop = ui.button_pop.update((1, app.home_button), dt);
     let (side, fill, size) = (60.0, pal.surface, 30.0);
-    let dock_mask = ui.tiles.get(side as usize, pal.shadow.a);
+    let dock_mask = ui.tiles.get(side as usize);
     for (index, button) in HomeButton::ALL.iter().enumerate() {
         let center = dock_margin + index as f32 * (cell + gap) + cell / 2.0;
         let focused = !on_tiles && app.home_button == index;
@@ -327,67 +327,27 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         return;
     }
 
-    // Four across, scrolling a row at a time to keep the focus in view.
-    let columns = GRID_COLUMNS;
-    let gap = 12.0;
-    let width = (p.w - MARGIN * 2.0 - gap * (columns - 1) as f32) / columns as f32;
-    let step = 170.0;
-    let top = chrome::TOP_H + 2.0;
-    let view = p.h - chrome::BOTTOM_H - top;
-    let rows = count.div_ceil(columns);
-    let visible_rows = (view / step).floor().max(1.0) as usize;
-    let last_first_row = rows.saturating_sub(visible_rows);
-    let selected_row = app.grid_tile / columns;
-    ui.grid_scroll.0 = ui.grid_scroll.0
-        .clamp(selected_row.saturating_sub(visible_rows - 1), selected_row)
-        .min(last_first_row);
-    let target = ui.grid_scroll.0 as f32 * step;
-    ui.grid_scroll.1 = approach(ui.grid_scroll.1.min(last_first_row as f32 * step), target, 22.0, dt);
-    let scroll = ui.grid_scroll.1;
-
-    let title = app.t(title);
-    let count_label = count.to_string();
-    let counter_x = MARGIN + p.measure(title, 34.0, Weight::Display) + 14.0;
+    let title_str = app.t(title);
+    let focused = app.grid_tile.min(count - 1);
+    let count_label = format!("{} / {count}", focused + 1);
+    let counter_x = MARGIN + p.measure(title_str, 34.0, Weight::Display) + 14.0;
     let counter_w = p.measure(&count_label, 18.0, Weight::Bold) + 22.0;
     p.rect(counter_x, 31.0, counter_w, 30.0, 15.0, pal.surface);
     p.text_center(&count_label, counter_x + counter_w / 2.0, 46.0, 18.0, Weight::Bold, pal.on_surface_variant);
 
-    let first = (scroll / step).floor() as usize * columns;
-    let end = (((scroll + view) / step).ceil() as usize * columns).min(count);
-    let pop = ui.tile_pop.update((if services { 21 } else { 20 }, app.grid_tile), dt);
-    p.push_clip(rayui::geom::Rect::new(0.0, top, p.w, view));
-    for (offset, package) in app.grid_packages().skip(first).take(end.saturating_sub(first)).enumerate() {
-        let index = first + offset;
-        let x = MARGIN + (index % columns) as f32 * (width + gap);
-        let y = top + 6.0 + (index / columns) as f32 * step - scroll;
-        let center = x + width / 2.0;
-        let focused = index == app.grid_tile;
-        let tile = Tile { x: center - 50.0, y: y + 18.0, size: 100.0 };
-        package_tile(ui, p, app, package, &tile);
-        if focused {
-            tile.focus(p, pop);
-        }
-        if app.starred(package.id()) {
-            let (cx, cy) = tile.badge_center(14.0);
-            icons::star_badge(p, cx, cy, 12.0);
-        }
-        let name = package.manifest.name_for(app.lang_code());
-        let lines = p.wrap(name, width - 14.0, 20.0, Weight::Bold);
-        let color = if focused { pal.on_surface } else { pal.on_surface_variant };
-        for (line_index, line) in lines.iter().take(2).enumerate() {
-            let clipped = if line_index == 1 && lines.len() > 2 { lines[1..].join(" ") } else { line.clone() };
-            let fitted = p.fit(&clipped, width - 14.0, 20.0, Weight::Bold);
-            p.text_center(&fitted, center, y + 146.0 + line_index as f32 * 23.0, 20.0, Weight::Bold, color);
-        }
-    }
-    p.pop_clip();
-    scroll_indicator(p, top, view, scroll, view + last_first_row as f32 * step);
-    let starred = app.grid_packages().nth(app.grid_tile).is_some_and(|package| app.starred(package.id()));
+    let pop = ui.tile_pop.update((if services { 21 } else { 20 }, focused), dt);
+    ui.carousel.draw(p, app, pop);
+
+    let starred = app.grid_packages().nth(focused).is_some_and(|package| app.starred(package.id()));
     let mut hints = vec![("B", app.t(T::Back))];
-    if count > GRID_PAGE_SIZE {
+    if count > CAROUSEL_JUMP {
         hints.push(("L/R", app.t(T::ChangePage)));
     }
-    hints.extend([("Y", app.t(T::StoreDetails)), ("X", app.t(if starred { T::Unstar } else { T::Star })), ("A", app.t(T::Open))]);
+    hints.extend([
+        ("Y", app.t(T::StoreDetails)),
+        ("X", app.t(if starred { T::Unstar } else { T::Star })),
+        ("A", app.t(if services { T::StoreManage } else { T::Open })),
+    ]);
     chrome::hints(p, app, &hints);
 }
 
@@ -440,19 +400,33 @@ fn package_tile(ui: &mut Ui, p: &mut Painter, app: &App, package: &Package, shap
     let pal = p.colors();
     let Tile { x, y, size } = *shape;
     let base = package.manifest.rgb().map_or(pal.surface, |[r, g, b]| Color { r, g, b, a: 255 });
-    let mask = ui.tiles.get(size.round() as usize, pal.shadow.a);
+    let mask = ui.tiles.get(size.round() as usize);
     if let Some(mask) = mask {
         mask.background(p, shape, base);
     } else {
         shape.background(p, base);
     }
-    if let Some(texture) = package.icon().and_then(|path| ui.icons.get(&path)) {
-        p.texture(texture, x, y, size, size, Color { r: 255, g: 255, b: 255, a: 255 });
-    } else if package.manifest.kind() == Kind::Service {
-        icons::chip(p, x + size / 2.0, y + size / 2.0, size * 0.48, pal.on_surface, base);
-    } else {
-        let initial: String = package.manifest.name_for(app.lang_code()).chars().take(1).collect();
-        p.text_center(&initial, x + size / 2.0, y + size / 2.0, size * 0.47, Weight::Display, pal.on_surface);
+    let art = package
+        .icon_ref()
+        .and_then(|(path, stamp)| ui.art.get_with_stamp(path, stamp, Shape::Icon, app.time));
+    let shown = art.map_or(0.0, |(_, fade)| ease_out(fade));
+    if shown < 1.0 {
+        if package.manifest.kind() == Kind::Service {
+            icons::chip(p, x + size / 2.0, y + size / 2.0, size * 0.48, alpha(pal.on_surface, 1.0 - shown), base);
+        } else {
+            let initial: String = package.manifest.name_for(app.lang_code()).chars().take(1).collect();
+            p.text_center(
+                &initial,
+                x + size / 2.0,
+                y + size / 2.0,
+                initial_font_size(size),
+                Weight::Display,
+                alpha(pal.on_surface, 1.0 - shown),
+            );
+        }
+    }
+    if let Some((texture, _)) = art {
+        p.texture(texture, x, y, size, size, alpha(Color { r: 255, g: 255, b: 255, a: 255 }, shown));
     }
     if let Some(mask) = mask {
         mask.border(p, shape);

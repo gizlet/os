@@ -7,9 +7,7 @@
 //! short link or GitHub address can also open an unlisted gizlet. Pages in
 //! `ui::store` only draw this.
 
-use crate::app::grid_step_by;
-#[cfg(test)]
-use crate::app::STORE_COLUMNS;
+use crate::app::{grid_step_by, STORE_COLUMNS, STORE_PAGE_SIZE};
 use crate::i18n::T;
 use crate::input::Action;
 use crate::settings::Language;
@@ -18,15 +16,15 @@ use gizlet_launcher::store::{Account, Channel, Channels, Detail, DeviceCode, Err
 use gizlet_launcher::store_jobs::{Job, Operation, Request, Snapshot};
 #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
 use gizlet_launcher::store_jobs::Queue;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Art downloads at once.
-const ART_AT_ONCE: usize = 4;
+/// Art downloads at once: 2 on the handheld (saves CPU/TLS pressure), 4 on desktop.
+const ART_AT_ONCE: usize = if cfg!(feature = "gizlet-os") { 2 } else { 4 };
 /// The home lists are read again when the Store opens this long after.
 const HOME_FRESH: f64 = 300.0;
 /// The gizlet.io section whose gizlets follow the hero cards in Featured.
@@ -243,38 +241,100 @@ impl JobStatus {
     }
 }
 
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+enum RemoteCmd {
+    Snapshot,
+    Submit(Vec<Request>),
+    Cancel(String),
+}
+
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+enum RemoteReply {
+    Snapshot(Result<(Snapshot, Option<BTreeMap<String, Origin>>), Error>),
+    Submitted(Result<Vec<Job>, Error>),
+    Cancelled(Result<(), Error>),
+}
+
+/// Non-blocking IPC worker around [`gizlet_launcher::store_jobs::Remote`] so
+/// Unix socket connect/read/write and `systemd-run` never stall the UI thread.
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+struct RemoteWorker {
+    cmd_tx: Sender<RemoteCmd>,
+    reply_rx: Receiver<RemoteReply>,
+    snapshot_in_flight: bool,
+}
+
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+impl RemoteWorker {
+    fn start(remote: gizlet_launcher::store_jobs::Remote, store: Store) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let _ = std::thread::Builder::new().name("store-jobs-ipc".into()).spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                let reply = match cmd {
+                    RemoteCmd::Snapshot => RemoteReply::Snapshot(remote.snapshot().map(|snap| {
+                        let origins = (!snap.finished.is_empty()).then(|| store.origins());
+                        (snap, origins)
+                    })),
+                    RemoteCmd::Submit(requests) => RemoteReply::Submitted(remote.submit(requests)),
+                    RemoteCmd::Cancel(id) => RemoteReply::Cancelled(remote.cancel(&id)),
+                };
+                if reply_tx.send(reply).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { cmd_tx, reply_rx, snapshot_in_flight: false }
+    }
+}
+
 enum Jobs {
     #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
     Local(Queue),
     #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-    Remote(gizlet_launcher::store_jobs::Remote),
+    Remote(RemoteWorker),
 }
 
 impl Jobs {
-    fn submit(&self, requests: Vec<Request>) -> Result<Vec<Job>, Error> {
+    fn submit(&self, requests: Vec<Request>, active: Option<&Job>, queue: &[Job]) -> Result<Vec<Job>, Error> {
         match self {
             #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
-            Self::Local(queue) => Ok(queue.submit(requests)),
+            Self::Local(local) => {
+                let _ = (active, queue);
+                Ok(local.submit(requests))
+            }
             #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-            Self::Remote(remote) => remote.submit(requests),
+            Self::Remote(worker) => {
+                let mut accepted = Vec::new();
+                for request in &requests {
+                    if active.is_some_and(|job| job.id == request.id)
+                        || queue.iter().any(|job| job.id == request.id)
+                        || accepted.iter().any(|job: &Job| job.id == request.id)
+                    {
+                        continue;
+                    }
+                    accepted.push(Job::from(request));
+                }
+                if !accepted.is_empty() {
+                    worker
+                        .cmd_tx
+                        .send(RemoteCmd::Submit(requests))
+                        .map_err(|_| Error::Other("Store service worker stopped".into()))?;
+                }
+                Ok(accepted)
+            }
         }
     }
 
     fn cancel(&self, id: &str) -> Result<(), Error> {
         match self {
             #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
-            Self::Local(queue) => Ok(queue.cancel(id)),
+            Self::Local(local) => Ok(local.cancel(id)),
             #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-            Self::Remote(remote) => remote.cancel(id),
-        }
-    }
-
-    fn snapshot(&self) -> Result<Snapshot, Error> {
-        match self {
-            #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
-            Self::Local(queue) => Ok(queue.snapshot()),
-            #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-            Self::Remote(remote) => remote.snapshot(),
+            Self::Remote(worker) => worker
+                .cmd_tx
+                .send(RemoteCmd::Cancel(id.into()))
+                .map_err(|_| Error::Other("Store service worker stopped".into())),
         }
     }
 }
@@ -287,9 +347,15 @@ pub enum Art {
 
 /// What a worker finished.
 enum Done {
+    Preloaded {
+        origins: BTreeMap<String, Origin>,
+        featured: Option<Featured>,
+        cache: HashSet<PathBuf>,
+    },
+    Origins(BTreeMap<String, Origin>),
     Home(Result<Featured, Error>),
-    /// Which check, and what it found: a check older than the last one asked is dropped.
-    Updates(u64, Result<Vec<UpdateStatus>, Error>),
+    /// Which check, what it found, and fresh origins read off-thread.
+    Updates(u64, Result<Vec<UpdateStatus>, Error>, Option<BTreeMap<String, Origin>>),
     Detail(String, Result<Box<Detail>, Error>),
     /// What each channel offers of the gizlet from this repository, for its menu.
     Channels(String, Result<Option<Channels>, Error>),
@@ -297,14 +363,14 @@ enum Done {
     /// A link looked up: which lookup, and the repository it leads to.
     Resolved(u64, Result<String, Error>),
     Art(String, Result<PathBuf, Error>),
-    /// The site was asked whether the session is still good.
-    AccountChecked,
+    /// The site was asked whether the session is still good, with the updated account snapshot.
+    AccountChecked(u64, Option<Account>),
     /// The account was told what the device is now.
     DeviceReported,
     /// The code a sign-in shows, by which sign-in.
     SignInCode(u64, DeviceCode),
-    /// A sign-in that ended, approved or not.
-    SignedIn(u64, Result<Account, Error>),
+    /// A sign-in that ended, approved or not, plus the current account on disk.
+    SignedIn(u64, Result<Account, Error>, Option<Account>),
     SignedOut,
 }
 
@@ -370,10 +436,17 @@ pub struct Storefront {
     pub art: HashMap<String, Art>,
     art_queue: VecDeque<String>,
     art_running: usize,
+    /// In-memory index of PNG files currently cached under `<prefix>/device/store/cache`.
+    disk_cache: HashSet<PathBuf>,
+    /// Cached `featured.json` loaded in the background at startup so opening Store never reads disk.
+    saved_featured: Option<Featured>,
+    /// True once the Store has been entered, so background preload can populate an empty loading home.
+    browsing: bool,
     /// The account downloads count for, if the device is signed in.
     pub account: Option<Account>,
     pub signing_in: Option<SigningIn>,
     sign_ins: u64,
+    account_seq: u64,
     /// When the site was last asked whether the session is still good.
     account_asked: f64,
 }
@@ -445,7 +518,7 @@ impl Storefront {
     pub fn new(library: &Library, prefix: PathBuf) -> Storefront {
         let store = Store::new(library);
         #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-        let jobs = Jobs::Remote(gizlet_launcher::store_jobs::Remote::new(library));
+        let jobs = Jobs::Remote(RemoteWorker::start(gizlet_launcher::store_jobs::Remote::new(library), store.clone()));
         #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
         let jobs = Jobs::Local(Queue::new(prefix.clone(), Some(store.clone())));
         Storefront::with_store(store, prefix, jobs)
@@ -483,9 +556,51 @@ impl Storefront {
             art: HashMap::new(),
             art_queue: VecDeque::new(),
             art_running: 0,
+            disk_cache: HashSet::new(),
+            saved_featured: None,
+            browsing: false,
             signing_in: None,
             sign_ins: 0,
+            account_seq: 0,
             account_asked: f64::NEG_INFINITY,
+        }
+    }
+
+    /// Reads `origins.json`, `featured.json`, and the art cache directory on a
+    /// background worker right after startup so opening Store does zero main-thread disk I/O.
+    pub fn preload(&self) {
+        self.spawn(|store| Done::Preloaded {
+            origins: store.origins(),
+            featured: store.featured_saved(),
+            cache: store.scan_cache(),
+        });
+    }
+
+    /// Refreshes `origins.json` off the UI thread.
+    pub fn refresh_origins_async(&self) {
+        self.spawn(|store| Done::Origins(store.origins()));
+    }
+
+    /// Drops cache entries whose files were removed from disk (reported by the decode pool),
+    /// and re-queues visible artwork if needed.
+    pub fn evict_missing(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut affected = false;
+        for path in paths {
+            if self.disk_cache.remove(path) {
+                affected = true;
+            }
+            for state in self.art.values_mut() {
+                if matches!(state, Art::Ready(existing) if existing == path) {
+                    *state = Art::Failed;
+                    affected = true;
+                }
+            }
+        }
+        if affected {
+            self.want_shown();
         }
     }
 
@@ -516,6 +631,7 @@ impl Storefront {
             return;
         }
         self.sign_ins += 1;
+        self.account_seq += 1;
         let seq = self.sign_ins;
         let cancel = Arc::new(AtomicBool::new(false));
         self.signing_in = Some(SigningIn { code: None, seq, cancel: cancel.clone() });
@@ -525,7 +641,8 @@ impl Storefront {
                 let _ = send.send(Done::SignInCode(seq, code));
             };
             let result = work(&store, &show, &|| cancel.load(Ordering::Acquire));
-            let _ = send.send(Done::SignedIn(seq, result));
+            let disk_account = if result.is_ok() { store.account() } else { None };
+            let _ = send.send(Done::SignedIn(seq, result, disk_account));
         });
     }
 
@@ -546,6 +663,7 @@ impl Storefront {
     /// Forgets the session at once, then ends it on the site in the background.
     pub fn sign_out(&mut self) {
         self.cancel_sign_in();
+        self.account_seq += 1;
         self.account = None;
         self.store.detach_session();
         self.spawn(|store| {
@@ -576,6 +694,9 @@ impl Storefront {
         self.art.clear();
         self.art_queue.clear();
         self.art_running = 0;
+        if self.saved_featured.is_none() {
+            self.preload();
+        }
         let search = self.search.take();
         let detail = self.detail.take();
         self.rebuild();
@@ -595,6 +716,9 @@ impl Storefront {
     }
 
     pub fn cancel(&mut self, id: &str) -> Result<(), Error> {
+        if let Some(job) = self.job.as_mut().filter(|job| job.id == id && job.can_cancel) {
+            job.cancelling = true;
+        }
         self.next_job_poll = Some(Instant::now());
         self.jobs.cancel(id)
     }
@@ -615,7 +739,8 @@ impl Storefront {
 
     /// The Store opens: the lists, unless read a moment ago, and the updates.
     pub fn enter(&mut self, now: f64) {
-        self.refresh_origins();
+        self.browsing = true;
+        self.refresh_origins_async();
         if now - self.account_asked >= HOME_FRESH {
             self.check_account(now);
         }
@@ -632,9 +757,11 @@ impl Storefront {
     /// ends sessions a sign-out could not end while offline.
     pub fn check_account(&mut self, now: f64) {
         self.account_asked = now;
-        self.spawn(|store| {
+        self.account_seq += 1;
+        let seq = self.account_seq;
+        self.spawn(move |store| {
             store.check_account();
-            Done::AccountChecked
+            Done::AccountChecked(seq, store.account())
         });
     }
 
@@ -655,7 +782,7 @@ impl Storefront {
         self.home_pending = true;
         self.home_asked = now;
         if self.rows.is_empty() {
-            if let Some(saved) = self.store.featured_saved() {
+            if let Some(saved) = self.saved_featured.clone() {
                 self.home = Load::Ready(saved);
                 self.saved = true;
                 self.rebuild();
@@ -666,6 +793,7 @@ impl Storefront {
         self.spawn(|store| Done::Home(store.featured()));
     }
 
+    #[cfg(test)]
     pub fn refresh_origins(&mut self) {
         self.origins = self.store.origins();
     }
@@ -675,7 +803,11 @@ impl Storefront {
         self.checking = true;
         self.updates_asked += 1;
         let (seq, prefix) = (self.updates_asked, self.prefix.clone());
-        self.spawn(move |store| Done::Updates(seq, store.updates(&Library::new(prefix))));
+        self.spawn(move |store| {
+            let result = store.updates(&Library::new(prefix));
+            let origins = result.is_ok().then(|| store.origins());
+            Done::Updates(seq, result, origins)
+        });
     }
 
     /// Asks what each channel offers of the gizlet from `repo`, unless that is on its way; what
@@ -699,8 +831,12 @@ impl Storefront {
         matches!(self.home, Load::Loading)
             || self.resolving.is_some()
             || self.job.as_ref().is_some_and(|job| JobStatus::active(job).spinning())
-            || self.art_running > 0
-            || self.detail.as_ref().is_some_and(|d| matches!(d.data, Load::Loading))
+            || self.detail.as_ref().is_some_and(|d| {
+                matches!(d.data, Load::Loading)
+                    || d.data.ready().is_some_and(|data| {
+                        data.device_screenshots.iter().any(|url| matches!(self.art.get(url), Some(Art::Loading)))
+                    })
+            })
             || self.search.as_ref().is_some_and(|s| matches!(s.results, Some(Load::Loading)))
     }
 
@@ -711,8 +847,31 @@ impl Storefront {
         while let Ok(done) = self.work.try_recv() {
             changed = true;
             match done {
+                Done::Preloaded { origins, featured, cache } => {
+                    self.disk_cache.extend(cache);
+                    if self.origins.is_empty() && !origins.is_empty() {
+                        self.origins = origins;
+                    }
+                    if let Some(saved) = featured {
+                        if self.saved_featured.is_none() {
+                            self.saved_featured = Some(saved.clone());
+                        }
+                        if self.browsing
+                            && self.rows.is_empty()
+                            && !matches!(self.home, Load::Ready(_))
+                        {
+                            self.home = Load::Ready(saved);
+                            self.saved = true;
+                            self.rebuild();
+                        }
+                    }
+                }
+                Done::Origins(origins) => {
+                    self.origins = origins;
+                }
                 Done::Home(Ok(featured)) => {
                     self.home_pending = false;
+                    self.saved_featured = Some(featured.clone());
                     self.home = Load::Ready(featured);
                     self.saved = false;
                     self.rebuild();
@@ -725,14 +884,16 @@ impl Storefront {
                     }
                 }
                 // A check asked before a channel switch answers for the channel followed then.
-                Done::Updates(seq, _) if seq != self.updates_asked => {}
-                Done::Updates(_, Ok(updates)) => {
+                Done::Updates(seq, ..) if seq != self.updates_asked => {}
+                Done::Updates(_, Ok(updates), origins) => {
                     self.checking = false;
-                    self.refresh_origins();
+                    if let Some(origins) = origins {
+                        self.origins = origins;
+                    }
                     self.updates = updates;
                     self.rebuild();
                 }
-                Done::Updates(_, Err(_)) => self.checking = false,
+                Done::Updates(_, Err(_), _) => self.checking = false,
                 Done::Channels(repo, result) => match result {
                     Ok(channels) => {
                         self.channels.insert(repo, Load::Ready(channels));
@@ -758,10 +919,7 @@ impl Storefront {
                             Ok(found) => Load::Ready(found),
                             Err(error) => Load::Failed(error),
                         });
-                        let icons: Vec<String> = search.results.as_ref().and_then(Load::ready).into_iter().flatten().filter_map(|g| g.device_icon_url.clone()).collect();
-                        for url in icons {
-                            self.want(&url);
-                        }
+                        self.want_shown();
                     }
                 }
                 // Only the link still waited for: opening another page meanwhile drops it.
@@ -774,16 +932,23 @@ impl Storefront {
                 }
                 Done::Resolved(..) => {}
                 Done::Art(url, result) => {
-                    self.art_running -= 1;
-                    // Art this evicted from the disk cache is fetched again when a page next asks for it.
-                    self.art.insert(url, result.map_or(Art::Failed, Art::Ready));
+                    self.art_running = self.art_running.saturating_sub(1);
+                    match result {
+                        Ok(path) => {
+                            self.disk_cache.insert(path.clone());
+                            self.art.insert(url, Art::Ready(path));
+                        }
+                        Err(_) => {
+                            self.art.insert(url, Art::Failed);
+                        }
+                    }
                 }
                 Done::SignInCode(seq, code) => {
                     if let Some(signing_in) = self.signing_in.as_mut().filter(|s| s.seq == seq) {
                         signing_in.code = Some(code);
                     }
                 }
-                Done::SignedIn(seq, result) => {
+                Done::SignedIn(seq, result, disk_account) => {
                     let waited = self.signing_in.as_ref().is_some_and(|s| s.seq == seq);
                     if waited {
                         self.signing_in = None;
@@ -794,16 +959,16 @@ impl Storefront {
                             self.account = Some(account);
                         }
                         // Approved as it was cancelled: the device is signed in as the newest sign-in left it.
-                        Ok(_) => self.account = self.store.account(),
+                        Ok(_) => self.account = disk_account,
                         Err(Error::Cancelled) => {}
                         Err(error) if waited => notes.push(Note::SignInFailed(error)),
                         Err(_) => {}
                     }
                 }
                 Done::SignedOut => notes.push(Note::SignedOut),
-                Done::AccountChecked => {
-                    if self.signing_in.is_none() {
-                        self.account = self.store.account();
+                Done::AccountChecked(seq, account) => {
+                    if seq == self.account_seq && self.signing_in.is_none() {
+                        self.account = account;
                     }
                 }
                 Done::DeviceReported => {}
@@ -814,23 +979,14 @@ impl Storefront {
         (notes, changed)
     }
 
-    fn poll_jobs(&mut self, notes: &mut Vec<Note>) -> bool {
-        let now = Instant::now();
-        if self.next_job_poll.is_none_or(|next| now < next) {
-            return false;
-        }
-        let Snapshot { active, waiting, finished } = match self.jobs.snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                self.next_job_poll = Some(now + Duration::from_secs(3));
-                if self.jobs_error.as_ref() != Some(&error) {
-                    self.jobs_error = Some(error.clone());
-                    notes.push(Note::Failed(error));
-                    return true;
-                }
-                return false;
-            }
-        };
+    fn apply_snapshot(
+        &mut self,
+        snapshot: Snapshot,
+        origins: Option<BTreeMap<String, Origin>>,
+        now: Instant,
+        notes: &mut Vec<Note>,
+    ) -> bool {
+        let Snapshot { active, waiting, finished } = snapshot;
         self.jobs_error = None;
         let changed = self.job != active || self.queue != waiting || !finished.is_empty();
         self.job = active;
@@ -843,16 +999,101 @@ impl Storefront {
                 }
                 notes.push(match done.result {
                     Ok(_) if done.job.removing => Note::Removed(done.job.name),
-                    Ok(_) if done.job.switching.is_some() => Note::ChannelSet { name: done.job.name, channel: done.job.switching.unwrap_or_default() },
+                    Ok(_) if done.job.switching.is_some() => {
+                        Note::ChannelSet { name: done.job.name, channel: done.job.switching.unwrap_or_default() }
+                    }
                     Ok(kind) => Note::Installed { name: done.job.name, kind, updated: done.updated },
                     Err(Error::Cancelled) => Note::Cancelled(done.job.name),
                     Err(error) => Note::Failed(error),
                 });
             }
-            self.origins = self.store.origins();
+            if let Some(origins) = origins {
+                self.origins = origins;
+            } else {
+                self.refresh_origins_async();
+            }
             self.rebuild();
             if !self.busy() {
                 self.check_updates();
+            }
+        }
+        changed
+    }
+
+    fn poll_jobs(&mut self, notes: &mut Vec<Note>) -> bool {
+        let now = Instant::now();
+        match &mut self.jobs {
+            #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
+            Jobs::Local(queue) => {
+                if self.next_job_poll.is_none_or(|next| now < next) {
+                    return false;
+                }
+                let snapshot = queue.snapshot();
+                let origins = (!snapshot.finished.is_empty()).then(|| self.store.origins());
+                self.apply_snapshot(snapshot, origins, now, notes)
+            }
+            #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+            Jobs::Remote(_) => self.poll_remote_jobs(now, notes),
+        }
+    }
+
+    #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+    fn poll_remote_jobs(&mut self, now: Instant, notes: &mut Vec<Note>) -> bool {
+        let mut replies = Vec::new();
+        match &mut self.jobs {
+            Jobs::Remote(worker) => {
+                while let Ok(reply) = worker.reply_rx.try_recv() {
+                    if matches!(reply, RemoteReply::Snapshot(_)) {
+                        worker.snapshot_in_flight = false;
+                    }
+                    replies.push(reply);
+                }
+            }
+            #[cfg(test)]
+            Jobs::Local(_) => return false,
+        }
+        let mut changed = false;
+        let mut schedule_snapshot = false;
+        for reply in replies {
+            match reply {
+                RemoteReply::Snapshot(result) => match result {
+                    Ok((snapshot, origins)) => {
+                        changed |= self.apply_snapshot(snapshot, origins, now, notes);
+                    }
+                    Err(error) => {
+                        self.next_job_poll = Some(now + Duration::from_secs(3));
+                        if self.jobs_error.as_ref() != Some(&error) {
+                            self.jobs_error = Some(error.clone());
+                            notes.push(Note::Failed(error));
+                            changed = true;
+                        }
+                    }
+                },
+                RemoteReply::Submitted(Ok(_)) => {
+                    schedule_snapshot = true;
+                }
+                RemoteReply::Submitted(Err(error)) | RemoteReply::Cancelled(Err(error)) => {
+                    notes.push(Note::Failed(error));
+                    changed = true;
+                    schedule_snapshot = true;
+                }
+                RemoteReply::Cancelled(Ok(())) => {
+                    schedule_snapshot = true;
+                }
+            }
+        }
+        if schedule_snapshot {
+            self.next_job_poll = Some(now);
+        }
+        if self.next_job_poll.is_some_and(|next| now >= next) {
+            match &mut self.jobs {
+                Jobs::Remote(worker) => {
+                    if !worker.snapshot_in_flight && worker.cmd_tx.send(RemoteCmd::Snapshot).is_ok() {
+                        worker.snapshot_in_flight = true;
+                    }
+                }
+                #[cfg(test)]
+                Jobs::Local(_) => {}
             }
         }
         changed
@@ -886,24 +1127,99 @@ impl Storefront {
         self.want_shown();
     }
 
-    /// Asks for the art of everything shown: the home page, the page open and search results.
-    fn want_shown(&mut self) {
-        let mut wanted: Vec<String> = Vec::new();
-        for row in &self.rows {
-            for g in &row.cards {
-                wanted.extend(g.device_icon_url.clone());
-                if row.kind == RowKind::Featured {
-                    wanted.extend(g.device_cover_url.clone());
+    /// Collects the artwork URLs needed for the currently visible Store view
+    /// plus immediate neighbors, leaving off-screen tabs unloaded until visited.
+    fn visible_art_urls(&self) -> Vec<String> {
+        let mut wanted = Vec::new();
+        let mut push = |url: Option<&String>| {
+            if let Some(url) = url {
+                if !wanted.iter().any(|existing| existing == url) {
+                    wanted.push(url.clone());
+                }
+            }
+        };
+        if let Some(detail) = &self.detail {
+            if let Some(s) = detail.summary() {
+                push(s.device_icon_url.as_ref());
+                push(s.device_cover_url.as_ref());
+            }
+            if let Some(d) = detail.data.ready() {
+                for shot in &d.device_screenshots {
+                    push(Some(shot));
+                }
+                if let Some(dev) = &d.developer {
+                    push(dev.avatar_url.as_ref());
                 }
             }
         }
-        if let Some(found) = self.search.as_ref().and_then(|s| s.results.as_ref()).and_then(Load::ready) {
-            wanted.extend(found.iter().filter_map(|g| g.device_icon_url.clone()));
+        if let Some(search) = &self.search {
+            if let Some(found) = search.results.as_ref().and_then(Load::ready) {
+                let page_start = (search.focus / STORE_PAGE_SIZE) * STORE_PAGE_SIZE;
+                let end = (page_start + STORE_PAGE_SIZE + STORE_COLUMNS).min(found.len());
+                for g in &found[page_start..end] {
+                    push(g.device_icon_url.as_ref());
+                }
+            }
+        }
+        if let Some(row) = self.rows.get(self.tab) {
+            let col = self.col();
+            if row.kind == RowKind::Featured {
+                let len = row.cards.len();
+                if len > 0 {
+                    let focus = col.min(len - 1);
+                    let mut indices = vec![focus];
+                    if focus + 1 < len {
+                        indices.push(focus + 1);
+                    }
+                    if focus > 0 {
+                        indices.push(focus - 1);
+                    }
+                    for i in indices {
+                        let g = &row.cards[i];
+                        push(g.device_cover_url.as_ref());
+                        push(g.device_icon_url.as_ref());
+                    }
+                }
+            } else {
+                let slots = row.slots();
+                if slots > 0 {
+                    let focus_row = col.min(slots - 1) / STORE_COLUMNS;
+                    let start_row = focus_row.saturating_sub(1);
+                    let end_row = focus_row + 3;
+                    let start = start_row * STORE_COLUMNS;
+                    let end = (end_row * STORE_COLUMNS).min(slots);
+                    for slot in start..end {
+                        if let Some(g) = row.card(slot) {
+                            push(g.device_icon_url.as_ref());
+                        }
+                    }
+                }
+            }
+        }
+        wanted
+    }
+
+    /// Asks for the art of the currently visible view (active tab + neighbors,
+    /// current search page, or open detail), dropping stale queued off-screen URLs.
+    pub fn want_shown(&mut self) {
+        let wanted = self.visible_art_urls();
+        let wanted_set: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+        let mut stale = Vec::new();
+        self.art_queue.retain(|url| {
+            let keep = wanted_set.contains(url.as_str());
+            if !keep {
+                stale.push(url.clone());
+            }
+            keep
+        });
+        for url in stale {
+            if matches!(self.art.get(&url), Some(Art::Loading)) {
+                self.art.remove(&url);
+            }
         }
         for url in wanted {
             self.want(&url);
         }
-        self.want_detail_art();
     }
 
     /// The tab shown.
@@ -933,6 +1249,7 @@ impl Storefront {
         if self.rows.is_empty() {
             return;
         }
+        let before = (self.tab, self.col());
         match action {
             Action::L => self.tab = self.tab.saturating_sub(1),
             Action::R => self.tab = (self.tab + 1).min(self.rows.len() - 1),
@@ -946,14 +1263,22 @@ impl Storefront {
             }
             _ => {}
         }
+        if (self.tab, self.col()) != before {
+            self.want_shown();
+        }
     }
 
-    /// Asks for art not on hand: never asked for, failed before (offline, say), or evicted
-    /// from the disk cache since.
+    /// Asks for art not on hand: hits the in-memory disk cache index with zero
+    /// `stat()`, or queues a download if missing, failed, or evicted.
     pub fn want(&mut self, url: &str) {
+        let cached_path = self.store.cache_path(url);
+        if self.disk_cache.contains(&cached_path) {
+            self.art.insert(url.to_string(), Art::Ready(cached_path));
+            return;
+        }
         let wanted = match self.art.get(url) {
             None | Some(Art::Failed) => true,
-            Some(Art::Ready(path)) => !path.exists(),
+            Some(Art::Ready(path)) => !self.disk_cache.contains(path),
             Some(Art::Loading) => false,
         };
         if wanted {
@@ -1219,7 +1544,7 @@ impl Storefront {
         if requests.is_empty() {
             return Ok(0);
         }
-        let result = self.jobs.submit(requests);
+        let result = self.jobs.submit(requests, self.job.as_ref(), &self.queue);
         self.next_job_poll = Some(Instant::now());
         let accepted = result?;
         let count = accepted.len();
@@ -1660,10 +1985,10 @@ mod tests {
         let stale = vec![serde_json::from_value::<UpdateStatus>(serde_json::json!({
             "repo": "github.com/o/a", "id": "dev.a", "installed": "0.2.3-dev.41", "status": "current", "channel": "dev",
         })).unwrap()];
-        s.send.send(Done::Updates(1, Ok(stale))).unwrap();
+        s.send.send(Done::Updates(1, Ok(stale), None)).unwrap();
         s.poll();
         assert!(s.updates.is_empty() && s.checking, "the answer for the channel followed before is dropped");
-        s.send.send(Done::Updates(2, Ok(Vec::new()))).unwrap();
+        s.send.send(Done::Updates(2, Ok(Vec::new()), None)).unwrap();
         s.poll();
         assert!(!s.checking);
     }
@@ -1698,5 +2023,126 @@ mod tests {
         assert_eq!(s.queue.len(), 1);
         assert_eq!(s.queue[0].switching, Some(Channel::Stable));
         assert!(!s.queue[0].can_cancel);
+    }
+
+    #[test]
+    fn want_shown_requests_only_active_tab_and_hits_in_memory_disk_cache() {
+        let mut s = front();
+        let make = |repo: &str, cat: &str, icon: &str, cover: Option<&str>| {
+            serde_json::json!({
+                "repo": repo, "id": format!("dev.{repo}"), "name": repo,
+                "category": cat, "device_icon_url": icon, "device_cover_url": cover,
+            })
+        };
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
+            "hero": [
+                make("h0", "game", "https://gizlet.io/assets/h0.png", Some("https://gizlet.io/assets/h0-cover.png")),
+                make("h1", "game", "https://gizlet.io/assets/h1.png", Some("https://gizlet.io/assets/h1-cover.png")),
+                make("h2", "game", "https://gizlet.io/assets/h2.png", Some("https://gizlet.io/assets/h2-cover.png")),
+            ],
+            "sections": [
+                { "id": "apps", "title": "Apps", "gizlets": [
+                    make("a0", "app", "https://gizlet.io/assets/a0.png", None),
+                    make("a1", "app", "https://gizlet.io/assets/a1.png", None),
+                ] },
+            ],
+        })).unwrap());
+        let cached_h0_cover = s.store.cache_path("https://gizlet.io/assets/h0-cover.png");
+        s.disk_cache.insert(cached_h0_cover.clone());
+        s.rebuild();
+
+        // Active tab is Featured (focus=0): h0 + h1 are requested; h2 and off-screen Apps tab are NOT.
+        assert_eq!(s.art_path(Some("https://gizlet.io/assets/h0-cover.png")), Some(&cached_h0_cover), "disk_cache hit needs no queue");
+        assert!(!s.art_queue.iter().any(|u| u.contains("h0-cover.png")));
+        assert!(s.art_queue.iter().any(|u| u.contains("h0.png")));
+        assert!(s.art_queue.iter().any(|u| u.contains("h1-cover.png")));
+        assert!(!s.art_queue.iter().any(|u| u.contains("h2-cover.png")), "non-adjacent featured card stays unqueued");
+        assert!(!s.art_queue.iter().any(|u| u.contains("a0.png")), "off-screen tab stays unqueued");
+
+        // Background art download does not force Storefront::loading() 60 FPS spin.
+        s.art_running = 2;
+        assert!(!s.loading());
+
+        // Moving to Apps tab prunes stale Featured queue entries and queues Apps icons.
+        s.move_home(Action::R, STORE_COLUMNS);
+        s.move_home(Action::R, STORE_COLUMNS);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Apps);
+        assert!(s.art_queue.iter().any(|u| u.contains("a0.png")));
+        assert!(!s.art_queue.iter().any(|u| u.contains("h1-cover.png")), "stale off-screen tab entries pruned");
+    }
+
+    #[test]
+    fn late_preload_restores_offline_catalogue_after_network_failure() {
+        let saved: Featured = serde_json::from_value(serde_json::json!({
+            "hero": [card("saved-hero")],
+            "sections": [],
+        }))
+        .unwrap();
+
+        // Order 1: network fails BEFORE preload completes -> late preload still populates the Store.
+        let mut s = front();
+        s.browsing = true;
+        s.home = Load::Loading;
+        s.send.send(Done::Home(Err(Error::Offline))).unwrap();
+        let _ = s.poll();
+        assert!(matches!(s.home, Load::Failed(Error::Offline)));
+
+        s.send
+            .send(Done::Preloaded {
+                origins: BTreeMap::new(),
+                featured: Some(saved.clone()),
+                cache: HashSet::new(),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert!(matches!(s.home, Load::Ready(_)), "late preload should restore saved catalogue over Failed");
+        assert!(s.saved);
+        assert!(!s.rows.is_empty());
+
+        // Order 2: preload completes BEFORE network fails -> saved catalogue stays on screen.
+        let mut s2 = front();
+        s2.browsing = true;
+        s2.home = Load::Loading;
+        s2.send
+            .send(Done::Preloaded {
+                origins: BTreeMap::new(),
+                featured: Some(saved),
+                cache: HashSet::new(),
+            })
+            .unwrap();
+        let _ = s2.poll();
+        assert!(matches!(s2.home, Load::Ready(_)));
+        s2.send.send(Done::Home(Err(Error::Offline))).unwrap();
+        let _ = s2.poll();
+        assert!(matches!(s2.home, Load::Ready(_)), "failed network refresh must keep preloaded catalogue");
+        assert!(s2.saved);
+    }
+
+    #[test]
+    fn site_changed_retains_offline_catalogue_and_sign_out_ignores_stale_account_check() {
+        let saved: Featured = serde_json::from_value(serde_json::json!({
+            "hero": [card("saved-after-switch")],
+            "sections": [],
+        }))
+        .unwrap();
+        let mut s = front();
+        s.saved_featured = Some(saved);
+        s.site_changed(Some(100.0));
+        assert!(matches!(s.home, Load::Ready(_)), "site_changed keeps saved offline catalogue ready while reloading");
+        assert!(s.saved);
+
+        let stale_seq = s.account_seq;
+        let account = Account {
+            origin: "https://gizlet.io".into(),
+            name: "Idy".into(),
+            email: "idy@example.com".into(),
+            expires_at: None,
+        };
+        s.account = Some(account.clone());
+        s.sign_out();
+        assert!(s.account.is_none());
+        s.send.send(Done::AccountChecked(stale_seq, Some(account))).unwrap();
+        let _ = s.poll();
+        assert!(s.account.is_none(), "stale AccountChecked from before sign_out must not restore signed-in UI");
     }
 }

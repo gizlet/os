@@ -34,12 +34,15 @@ use crate::write_atomic;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+use std::sync::{
+    atomic::{AtomicU64, AtomicU8, Ordering},
+    Arc, OnceLock,
+};
 use std::time::{Duration, SystemTime};
 
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
@@ -47,6 +50,12 @@ const IMAGE_LIMIT: u64 = 4 * 1024 * 1024;
 const PACKAGE_LIMIT: u64 = 1024 * 1024 * 1024;
 /// Store art kept on the card; the least recently used goes first.
 const CACHE_LIMIT: u64 = 32 * 1024 * 1024;
+/// Run `prune()` on the first cached download per process (to enforce `CACHE_LIMIT`
+/// across restarts) and thereafter at most once per 4 MiB of newly cached Store art.
+const PRUNE_EVERY_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 3;
+
+static IMAGE_BYTES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(PRUNE_EVERY_BYTES);
 
 /// Why a store request failed.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -713,6 +722,16 @@ impl Store {
         Store { api: Some(api.trim_end_matches('/').into()), ..Self::new(library) }
     }
 
+    /// Resolved Store API base URL for this library's current site.
+    pub fn api_url(&self) -> String {
+        self.api().into_owned()
+    }
+
+    /// Resolved asset URL after rewriting official site asset paths to the active mirror.
+    pub fn resolved_asset_url(&self, url: &str) -> String {
+        self.asset_url(url).into_owned()
+    }
+
     fn api(&self) -> Cow<'_, str> {
         if let Some(api) = self.api.as_deref() {
             return Cow::Borrowed(api);
@@ -1280,34 +1299,74 @@ impl Store {
         write_atomic(&self.dir.join("origins.json"), &serde_json::to_vec_pretty(origins).unwrap_or_default())
     }
 
+    /// Folder holding cached Store PNG artwork.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.dir.join("cache")
+    }
+
+    /// Expected on-disk cache path for `url`.
+    pub fn cache_path(&self, url: &str) -> PathBuf {
+        self.cache_dir().join(format!("{}.png", &sha256_hex(url.as_bytes())[..32]))
+    }
+
+    /// Scans the art cache directory once into an in-memory set of cached PNG paths.
+    pub fn scan_cache(&self) -> HashSet<PathBuf> {
+        fs::read_dir(self.cache_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".png"))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
     /// A PNG of store art on the card, downloading it the first time; the
-    /// cache keeps the most recently used up to its limit.
+    /// cache keeps the most recently downloaded up to its limit.
     pub fn image(&self, url: &str) -> Result<PathBuf, Error> {
-        let dir = self.dir.join("cache");
-        let path = dir.join(format!("{}.png", &sha256_hex(url.as_bytes())[..32]));
-        if let Ok(file) = File::options().write(true).open(&path) {
-            let _ = file.set_modified(SystemTime::now());
+        let dir = self.cache_dir();
+        let path = self.cache_path(url);
+        if path.is_file() {
             return Ok(path);
         }
         let url = self.asset_url(url);
-        fs::create_dir_all(&dir).map_err(other)?;
-        let tmp = dir.join(format!(".{}-{:?}.tmp", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
-        let mut curl = curl(&url);
-        curl.args(["--max-time", "60", "--max-filesize", &IMAGE_LIMIT.to_string(), "-f", "-o"]).arg(&tmp).arg("--").arg(url.as_ref());
-        let output = curl.stdout(Stdio::null()).output().map_err(|e| Error::Other(format!("cannot run curl: {e}")))?;
-        if !output.status.success() {
-            let _ = fs::remove_file(&tmp);
-            let code = output.status.code().unwrap_or(-1);
-            return Err(if offline(code) { Error::Offline } else { Error::Other(format!("image download failed (curl {code})")) });
+        let (status, bytes) = http_get_image(&url, IMAGE_LIMIT)?;
+        if !(200..300).contains(&status) {
+            return Err(if status >= 500 {
+                Error::Offline
+            } else {
+                Error::Other(format!("image download failed (HTTP {status})"))
+            });
         }
-        let png = fs::read(&tmp).is_ok_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n"));
-        if !png {
-            let _ = fs::remove_file(&tmp);
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Err(Error::Other("not a PNG".into()));
         }
-        fs::rename(&tmp, &path).map_err(other)?;
-        prune(&dir, CACHE_LIMIT);
+        fs::create_dir_all(&dir).map_err(other)?;
+        let tmp = dir.join(format!(".{}-{:?}.tmp", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+        fs::write(&tmp, &bytes).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            other(e)
+        })?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(other(e));
+        }
+        maybe_prune(&IMAGE_BYTES_SINCE_PRUNE, &dir, bytes.len() as u64, CACHE_LIMIT);
         Ok(path)
+    }
+}
+
+/// Runs [`prune`] when `counter` crosses [`PRUNE_EVERY_BYTES`]. Starting `counter`
+/// at `PRUNE_EVERY_BYTES` ensures every fresh launcher process enforces `limit`
+/// on its first download while throttling subsequent prunes within a session.
+fn maybe_prune(counter: &AtomicU64, dir: &Path, added: u64, limit: u64) -> bool {
+    let prev = counter.fetch_add(added, Ordering::AcqRel);
+    if prev.saturating_add(added) >= PRUNE_EVERY_BYTES
+        && counter.swap(0, Ordering::AcqRel) >= PRUNE_EVERY_BYTES
+    {
+        prune(dir, limit);
+        true
+    } else {
+        false
     }
 }
 
@@ -1441,19 +1500,172 @@ fn curl(url: &str) -> Command {
     curl
 }
 
-fn get(url: &str, limit: u64) -> Result<Vec<u8>, Error> {
-    request(url, curl(url), None, limit)
+struct HttpJob {
+    method: reqwest::Method,
+    url: String,
+    accept: Option<&'static str>,
+    body: Option<String>,
+    limit: u64,
+    timeout: Duration,
+    reply: std::sync::mpsc::Sender<Result<(u16, Vec<u8>), Error>>,
 }
 
-fn post(url: &str, body: &str, limit: u64) -> Result<Vec<u8>, Error> {
-    let mut c = curl(url);
-    c.args(["-H", "content-type: application/json", "--data-binary", "@-"]);
-    request(url, c, Some(body), limit)
+struct StoreHttp {
+    tx: tokio::sync::mpsc::UnboundedSender<HttpJob>,
 }
 
-/// Runs a JSON request; the status code follows the body on its own line.
-fn request(url: &str, curl: Command, body: Option<&str>, limit: u64) -> Result<Vec<u8>, Error> {
-    let (status, out) = exchange(url, curl, body, limit)?;
+static STORE_HTTP: OnceLock<Result<StoreHttp, String>> = OnceLock::new();
+
+fn store_http() -> Result<&'static StoreHttp, Error> {
+    STORE_HTTP
+        .get_or_init(|| {
+            crate::ai::gateway::install_tls();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HttpJob>();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+            std::thread::Builder::new()
+                .name("store-http".into())
+                .spawn(move || {
+                    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!("cannot start store HTTP runtime: {e}")));
+                            return;
+                        }
+                    };
+                    let client = match reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(Duration::from_secs(10))
+                        .pool_idle_timeout(Duration::from_secs(60))
+                        .pool_max_idle_per_host(4)
+                        .user_agent("gizlet-launcher")
+                        .build()
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!("cannot build store HTTP client: {e}")));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+                    runtime.block_on(async move {
+                        while let Some(job) = rx.recv().await {
+                            let client = client.clone();
+                            tokio::spawn(async move {
+                                let res = run_http_job(client, &job).await;
+                                let _ = job.reply.send(res);
+                            });
+                        }
+                    });
+                })
+                .map_err(|e| format!("cannot spawn store HTTP thread: {e}"))?;
+            ready_rx
+                .recv()
+                .map_err(|_| "store HTTP worker exited early".to_string())??;
+            Ok(StoreHttp { tx })
+        })
+        .as_ref()
+        .map_err(|e| Error::Other(e.clone()))
+}
+
+fn check_http_scheme(url: &reqwest::Url, allow_http: bool) -> Result<(), Error> {
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if allow_http => Ok(()),
+        other => Err(Error::Other(format!("unsupported protocol {other}"))),
+    }
+}
+
+fn map_reqwest_error(e: reqwest::Error) -> Error {
+    if e.is_timeout() || e.is_connect() || e.is_request() || e.is_body() {
+        Error::Offline
+    } else {
+        Error::Other(format!("request failed: {e}"))
+    }
+}
+
+async fn run_http_job(client: reqwest::Client, job: &HttpJob) -> Result<(u16, Vec<u8>), Error> {
+    let allow_http = sites::allow_plain_http(&job.url);
+    let mut current = reqwest::Url::parse(&job.url).map_err(|e| Error::Other(format!("invalid URL: {e}")))?;
+    check_http_scheme(&current, allow_http)?;
+    let mut method = job.method.clone();
+    let mut body = job.body.clone();
+
+    let fut = async {
+        for hop in 0..=MAX_REDIRECTS {
+            let mut req = client.request(method.clone(), current.clone());
+            if let Some(accept) = job.accept {
+                req = req.header(reqwest::header::ACCEPT, accept);
+            }
+            if let Some(payload) = &body {
+                req = req
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(payload.clone());
+            }
+            let mut response = req.send().await.map_err(map_reqwest_error)?;
+            let status = response.status();
+            if status.is_redirection() {
+                if let Some(location) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    if hop == MAX_REDIRECTS {
+                        return Err(Error::Other("too many redirects".into()));
+                    }
+                    let next = current.join(location).map_err(|e| Error::Other(format!("bad redirect: {e}")))?;
+                    check_http_scheme(&next, sites::allow_plain_http(next.as_str()))?;
+                    if matches!(status.as_u16(), 301..=303) && method == reqwest::Method::POST {
+                        method = reqwest::Method::GET;
+                        body = None;
+                    }
+                    current = next;
+                    continue;
+                }
+            }
+            if response.content_length().is_some_and(|len| len > job.limit) {
+                return Err(Error::Other("response exceeds size limit".into()));
+            }
+            let mut out = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
+                if (out.len() as u64).saturating_add(chunk.len() as u64) > job.limit {
+                    return Err(Error::Other("response exceeds size limit".into()));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            return Ok((status.as_u16(), out));
+        }
+        Err(Error::Other("too many redirects".into()))
+    };
+
+    tokio::time::timeout(job.timeout, fut).await.unwrap_or(Err(Error::Offline))
+}
+
+fn http_exchange(
+    method: reqwest::Method,
+    url: &str,
+    accept: Option<&'static str>,
+    body: Option<String>,
+    limit: u64,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), Error> {
+    let allow_http = sites::allow_plain_http(url);
+    let parsed = reqwest::Url::parse(url).map_err(|e| Error::Other(format!("invalid URL: {e}")))?;
+    check_http_scheme(&parsed, allow_http)?;
+    let http = store_http()?;
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    http.tx
+        .send(HttpJob { method, url: url.to_string(), accept, body, limit, timeout, reply: reply_tx })
+        .map_err(|_| Error::Other("store HTTP worker unavailable".into()))?;
+    reply_rx
+        .recv()
+        .map_err(|_| Error::Other("store HTTP worker dropped request".into()))?
+}
+
+fn http_get_image(url: &str, limit: u64) -> Result<(u16, Vec<u8>), Error> {
+    http_exchange(reqwest::Method::GET, url, None, None, limit, Duration::from_secs(60))
+}
+
+fn json_status(status: u16, out: Vec<u8>) -> Result<Vec<u8>, Error> {
     if (200..300).contains(&status) {
         return Ok(out);
     }
@@ -1470,6 +1682,36 @@ fn request(url: &str, curl: Command, body: Option<&str>, limit: u64) -> Result<V
         Ok(w) => Err(Error::Api { status, code: w.error.code, message: w.error.message }),
         Err(_) => Err(unexplained(status)),
     }
+}
+
+fn get(url: &str, limit: u64) -> Result<Vec<u8>, Error> {
+    let (status, out) = http_exchange(
+        reqwest::Method::GET,
+        url,
+        Some("application/json"),
+        None,
+        limit,
+        Duration::from_secs(30),
+    )?;
+    json_status(status, out)
+}
+
+fn post(url: &str, body: &str, limit: u64) -> Result<Vec<u8>, Error> {
+    let (status, out) = http_exchange(
+        reqwest::Method::POST,
+        url,
+        Some("application/json"),
+        Some(body.to_string()),
+        limit,
+        Duration::from_secs(30),
+    )?;
+    json_status(status, out)
+}
+
+/// Runs a JSON request; the status code follows the body on its own line.
+fn request(url: &str, curl: Command, body: Option<&str>, limit: u64) -> Result<Vec<u8>, Error> {
+    let (status, out) = exchange(url, curl, body, limit)?;
+    json_status(status, out)
 }
 
 /// An answer without the API's error: the server is down, or answered something else.
@@ -1939,5 +2181,24 @@ mod tests {
             "color": null, "license": null, "device_icon_url": null, "device_cover_url": null, "version": null, "updated_at": null}"##).unwrap();
         assert!(old.developer.is_none());
         assert!(old.follow_links().is_empty());
+    }
+
+    #[test]
+    fn first_download_in_process_prunes_persistent_cache_then_throttles() {
+        let dir = std::env::temp_dir().join(format!("gizlet-store-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.png"), vec![0u8; 64]).unwrap();
+        fs::write(dir.join("b.png"), vec![0u8; 64]).unwrap();
+
+        let counter = AtomicU64::new(PRUNE_EVERY_BYTES);
+        assert!(maybe_prune(&counter, &dir, 16, 64), "first small download must still enforce CACHE_LIMIT across restarts");
+        let remaining: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(remaining.len(), 1, "cache trimmed down to limit on first download");
+
+        assert!(!maybe_prune(&counter, &dir, 16, 64), "subsequent small downloads in same process skip prune");
+        assert!(maybe_prune(&counter, &dir, PRUNE_EVERY_BYTES, 64), "crossing threshold triggers prune again");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

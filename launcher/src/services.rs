@@ -480,9 +480,13 @@ impl Library {
         Ok(states.pop().unwrap_or_default())
     }
 
-    fn status(&self, package: App, unit: &UnitState) -> Service {
-        let boot = self.enabled().contains(package.id());
+    fn status_with_enabled(package: App, unit: &UnitState, enabled: &BTreeSet<String>) -> Service {
+        let boot = enabled.contains(package.id());
         Service { boot, state: State::of(unit), pid: (unit.pid != 0).then_some(unit.pid), package }
+    }
+
+    fn status(&self, package: App, unit: &UnitState) -> Service {
+        Self::status_with_enabled(package, unit, &self.enabled())
     }
 
     /// The installed services and how each runs. Like the shelf's scan, it
@@ -497,7 +501,8 @@ impl Library {
         self.manager().available()?;
         let units: Vec<String> = packages.iter().map(|p| unit_name(p.id())).collect();
         let states = self.manager().states(&units)?;
-        Ok(packages.into_iter().zip(states.iter()).map(|(p, s)| self.status(p, s)).collect())
+        let enabled = self.enabled();
+        Ok(packages.into_iter().zip(states.iter()).map(|(p, s)| Self::status_with_enabled(p, s, &enabled)).collect())
     }
 
     pub fn service(&self, id: &str) -> Result<Service, String> {

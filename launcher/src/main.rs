@@ -163,13 +163,13 @@ fn window_size() -> (i32, i32) {
 }
 
 /// Phosphor icon codepoints used on Home and Settings when Gizlet Sans is active.
-const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e0da}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e2d8}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e472}\u{e4c2}\u{e4c4}\u{e4ea}\u{e610}\u{e956}\u{ea08}\u{ea5e}\u{eae8}\u{edde}";
+const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e0da}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e2d8}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e470}\u{e472}\u{e4c2}\u{e4c4}\u{e4ea}\u{e610}\u{e956}\u{ea08}\u{ea5e}\u{eae8}\u{edde}";
 
 /// Every interface string in the current language, so the first frames need no atlas rebuild.
+/// Timezone names are omitted from cold seed and added incrementally on demand when opened.
 fn seed(app: &app::App) -> Vec<String> {
     let mut seed: Vec<String> = i18n::T::ALL.iter().map(|t| t.get(app.lang()).to_string()).collect();
     seed.push("0123456789:%+-·×←→↑↓•：一二三四五六日月星期简体中文".into());
-    seed.extend(zones::ZONES.iter().map(|z| z.label(app.lang())));
     let lang = app.lang_code();
     seed.extend(app.apps.iter().map(|a| a.manifest.name_for(lang).to_string()));
     seed.extend(app.installed_services().iter().map(|s| s.package.manifest.name_for(lang).to_string()));
@@ -188,6 +188,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             }
         }
     }
+    app.prewarm();
     let (w, h) = window_size();
     let mut flags = F::FLAG_VSYNC_HINT as u32;
     if !KMS {
@@ -283,7 +284,6 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { ZOOM };
         painter.zoom = landscape_zoom(zoom);
         painter.resize();
-        painter.begin_frame();
         let (mut input, mut pad) = controls.read(dt, app.time, app.text_input_active(), app.settings.swap_ab);
         home_released |= !pad.down(input::Button::Home);
         if !home_released {
@@ -294,7 +294,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         }
         if frame % 30 == 0 {
             app.gamepads = controls.gamepads();
-            app.refresh_apps();
+            app.refresh_apps_async();
             // `gizlet start` asks over ssh: the start script runs the app next.
             if KMS && app.can_leave() && std::path::Path::new(apps::LAUNCH_REQUEST).exists() {
                 break;
@@ -342,16 +342,20 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         if let Some(t) = timer.as_mut() {
             t.mark_update();
         }
+        let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { ZOOM };
+        painter.zoom = landscape_zoom(zoom);
+        painter.resize();
         // Every frame is drawn while the user acts and transitions run. Then
         // the focus pulse settles and the screen stands still: it is drawn
         // again only for a device report, a resize or the clock, and the
         // controls are polled in between without touching the GPU.
-        if !input.pressed.is_empty() || !input.held.is_empty() || !input.text.is_empty() || app.animating() || script.running() || settling || boot_fade {
+        let ui_busy = ui.has_pending() || painter.fonts.has_pending();
+        if !input.pressed.is_empty() || !input.held.is_empty() || !input.text.is_empty() || app.animating() || script.running() || settling || boot_fade || ui_busy {
             active_at = app.time;
         }
         let quiet = (app.time - active_at - PULSE_FOR_SECONDS) as f32;
         painter.pulse = 1.0 - (quiet / PULSE_FADE_SECONDS).clamp(0.0, 1.0);
-        let still = painter.pulse == 0.0 && shot.is_none() && !unsafe { ffi::IsWindowResized() };
+        let still = painter.pulse == 0.0 && shot.is_none() && !ui_busy && !unsafe { ffi::IsWindowResized() };
         if let Some((at, revision)) = drawn {
             if still && revision == app.revision && app.time - at < STILL_REDRAW_SECONDS {
                 unsafe { ffi::PollInputEvents() };
@@ -366,6 +370,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         drawn = Some((app.time, app.revision));
 
         painter.time = app.time;
+        ui.prepare_frame(&mut painter, &mut app, draw_dt);
         unsafe {
             ffi::BeginDrawing();
             ffi::ClearBackground(painter.theme.colors.background_bottom);
@@ -386,6 +391,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             t.mark_draw();
         }
         unsafe { ffi::EndDrawing() };
+        painter.end_targets();
         if let (Some(log), Some(t)) = (frame_log.as_mut(), timer) {
             log.push(t.finish(current_frame, (raw_dt * 1_000_000.0).round() as u64));
         }
