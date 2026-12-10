@@ -1225,11 +1225,26 @@ impl Store {
             None => Channel::Stable,
             Some(name) => Channel::parse(name).ok_or_else(|| Error::Other(format!("{name:?} is not a channel")))?,
         };
-        // The record says which release this is: only that release's bytes are recorded as it.
-        if sha256_file(file).map_err(other)? != sha256 {
-            return Err(Error::Other("the package does not match the SHA-256 its origin names".into()));
-        }
         let _lock = self.lock(library)?;
+        // The record says which release this is: only that release's bytes are recorded as it. They are
+        // copied where only the Store writes, under its lock, and that copy is checked and installed, so
+        // a file replaced at `file` meanwhile (Files writes there too) is never installed as this release.
+        let dir = self.dir.join("downloads");
+        fs::create_dir_all(&dir).map_err(other)?;
+        let copy = dir.join(format!("wifi-{sha256}.gzl"));
+        let installed = (|| {
+            if copy_hashed(file, &copy).map_err(other)? != sha256 {
+                return Err(Error::Other("the package does not match the SHA-256 its origin names".into()));
+            }
+            self.install_copy_from(library, &copy, origin, sha256.clone(), channel)
+        })();
+        let _ = fs::remove_file(&copy);
+        installed
+    }
+
+    /// The rest of [`Store::install_file_from`], with its lock held, from the checked `copy`.
+    fn install_copy_from(&self, library: &Library, copy: &Path, origin: &FileOrigin, sha256: String, channel: Channel) -> Result<App, Error> {
+        let file = copy;
         let manifest = apps::package_manifest(file).map_err(Error::Other)?;
         if manifest.version != origin.version {
             return Err(Error::Other(format!("the package holds {} {}, not {}", manifest.id, manifest.version, origin.version)));
@@ -1808,6 +1823,24 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Copies `from` to `to`, replacing it, and returns the SHA-256 of the bytes written: those of the copy.
+fn copy_hashed(from: &Path, to: &Path) -> std::io::Result<String> {
+    let mut source = File::open(from)?;
+    let mut target = File::create(to)?;
+    let mut digest = Sha256::new();
+    let mut block = vec![0u8; 128 * 1024];
+    loop {
+        let n = source.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&block[..n]);
+        target.write_all(&block[..n])?;
+    }
+    target.sync_all()?;
+    Ok(digest.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut digest = Sha256::new();
@@ -1958,6 +1991,10 @@ mod tests {
             store.install_file_from(&library, &pkg, &bad).unwrap_err();
         }
         assert_eq!(store.origin(id).unwrap().repo, "gizlet.io/me/hello");
+        // The checked copy it installs from goes, installed or not; the file sent stays where it was.
+        let left: Vec<_> = fs::read_dir(dir.join("prefix/device/store/downloads")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(pkg.is_file());
         // A file without one takes the record away again.
         store.install_file(&library, &pkg).unwrap();
         assert!(store.origin(id).is_none());
