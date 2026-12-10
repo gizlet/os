@@ -21,14 +21,16 @@ write_log() {
     ) 9> /run/gizlet-bootfs.lock
 }
 
-# Leave credentials out of shared logs.
+# Leave credentials and MAC-derived interface names out of shared logs.
 redact_secrets() {
     sed -E \
         -e 's/(--passphrase)([= ][^[:space:]]*.*)/\1 [hidden]/g' \
         -e 's/(ssh-password)([= ][^[:space:]]*.*)/\1 [hidden]/g' \
         -e 's/([Pp][Ss][Kk]=)[^[:space:]]*/\1[hidden]/g' \
         -e 's/([Pp]assphrase=)[^[:space:]]*/\1[hidden]/g' \
-        -e 's/([Pp]assword=)[^[:space:]]*/\1[hidden]/g'
+        -e 's/([Pp]assword=)[^[:space:]]*/\1[hidden]/g' \
+        -e 's/(^|[^[:alnum:]_])(wlx|enx)[0-9a-fA-F]{12}([^[:alnum:]_]|$)/\1\2[hidden]\3/g' \
+        -e 's/(^|[^[:alnum:]_])(wlx|enx)[0-9a-fA-F]{12}([^[:alnum:]_]|$)/\1\2[hidden]\3/g'
 }
 
 diag_summary() {
@@ -95,11 +97,114 @@ diag_summary() {
     done
 
     audio_list=''
+    first_card=''
     for card in /proc/asound/card[0-9]*; do
         [ -r "$card/id" ] || continue
         cid=$(tr -d '\r\n' < "$card/id" 2>/dev/null)
         item="${card##*/}:${cid}"
         audio_list=${audio_list:+"$audio_list,"}$item
+        [ -z "$first_card" ] && first_card=${card##*card}
+    done
+
+    audio_route=''
+    if [ -n "$first_card" ] && command -v amixer >/dev/null 2>&1; then
+        audio_route=$(amixer -c "$first_card" scontents 2>/dev/null | awk '
+            /^Simple mixer control / {
+                ctrl = $0
+                sub(/^Simple mixer control \047/, "", ctrl)
+                sub(/\047.*$/, "", ctrl)
+                got = 0
+                next
+            }
+            got { next }
+            ctrl == "Playback Mux" || ctrl == "Playback Path" ||
+            ctrl == "Internal Speakers" || ctrl == "Speaker" ||
+            ctrl == "Master" || ctrl == "DAC" {
+                if ($0 ~ /Item0: \047/) {
+                    val = $0
+                    sub(/^.*Item0: \047/, "", val)
+                    sub(/\047.*$/, "", val)
+                    printf "%s%s=%s", (n++ ? "," : ""), ctrl, val
+                    got = 1
+                } else if (match($0, /\[[0-9]+%\]/)) {
+                    val = substr($0, RSTART + 1, RLENGTH - 2)
+                    if ($0 ~ /\[off\]/) val = val "(off)"
+                    printf "%s%s=%s", (n++ ? "," : ""), ctrl, val
+                    got = 1
+                } else if ($0 ~ /Playback \[(on|off)\]/) {
+                    val = ($0 ~ /\[on\]/) ? "on" : "off"
+                    printf "%s%s=%s", (n++ ? "," : ""), ctrl, val
+                    got = 1
+                }
+            }
+        ')
+    fi
+
+    pmic_info=''
+    for paddr in 0-0020 0-0018 0-001b 0-001c; do
+        pdev="/sys/bus/i2c/devices/$paddr"
+        [ -r "$pdev/name" ] || continue
+        pname=$(tr -d '\r\n' < "$pdev/name" 2>/dev/null)
+        pdrv=''
+        if [ -L "$pdev/driver" ]; then
+            pdrv=$(readlink "$pdev/driver" 2>/dev/null)
+            pdrv=${pdrv##*/}
+        fi
+        pmic_info="${paddr}:${pname}${pdrv:+"($pdrv)"}"
+        if [ "$paddr" = '0-0020' ] && [ -r /sys/kernel/debug/regmap/0-0020/registers ]; then
+            pid_hex=$(awk '
+                /^0*[eE][dD]:/ { hi = $2 }
+                /^0*[eE][eE]:/ { lo = $2 }
+                END { if (hi != "" && lo != "") printf "%s%s", hi, lo }
+            ' /sys/kernel/debug/regmap/0-0020/registers 2>/dev/null)
+            [ -n "$pid_hex" ] && pmic_info="${pmic_info}/id=${pid_hex}"
+        fi
+        break
+    done
+
+    i2c_list=''
+    for idev in /sys/bus/i2c/devices/[0-9]-*; do
+        [ -r "$idev/name" ] || continue
+        iname=$(tr -d '\r\n' < "$idev/name" 2>/dev/null)
+        i2c_list=${i2c_list:+"$i2c_list,"}"${idev##*/}:${iname}"
+    done
+
+    bat_info=''
+    for ps in /sys/class/power_supply/*; do
+        [ -r "$ps/type" ] || continue
+        [ "$(tr -d '\r\n' < "$ps/type" 2>/dev/null)" = 'Battery' ] || continue
+        uv=''
+        [ -r "$ps/voltage_now" ] && uv=$(tr -d '\r\n' < "$ps/voltage_now" 2>/dev/null)
+        case "$uv" in
+            ''|*[!0-9]*) mv='?' ;;
+            *) mv="$((uv / 1000))mV" ;;
+        esac
+        cap='?'
+        if [ -r "$ps/capacity" ]; then
+            cval=$(tr -d '\r\n' < "$ps/capacity" 2>/dev/null)
+            [ -n "$cval" ] && cap="${cval}%"
+        fi
+        bst='?'
+        if [ -r "$ps/status" ]; then
+            sval=$(tr -d '\r\n' < "$ps/status" 2>/dev/null)
+            [ -n "$sval" ] && bst=$sval
+        fi
+        bat_info="${mv}/${cap}/${bst}"
+        break
+    done
+
+    storage_list=''
+    for blk in /sys/block/mmcblk[0-9]*; do
+        [ -r "$blk/size" ] || continue
+        bname=${blk##*/}
+        btype='?'
+        [ -r "$blk/device/type" ] && btype=$(tr -d '\r\n' < "$blk/device/type" 2>/dev/null)
+        sectors=$(tr -d '\r\n' < "$blk/size" 2>/dev/null)
+        case "$sectors" in
+            ''|*[!0-9]*) bmib='?' ;;
+            *) bmib="$((sectors / 2048))M" ;;
+        esac
+        storage_list=${storage_list:+"$storage_list,"}"${bname}:${btype:-?}:${bmib}"
     done
 
     usb_list=''
@@ -108,7 +213,42 @@ diag_summary() {
         vid=$(tr -d '\r\n' < "$u/idVendor" 2>/dev/null)
         [ "$vid" = '1d6b' ] && continue
         pid=$(tr -d '\r\n' < "$u/idProduct" 2>/dev/null)
-        usb_list=${usb_list:+"$usb_list,"}"${vid}:${pid}"
+        prod=''
+        if [ -r "$u/product" ]; then
+            prod=$(tr -d '\000\r\n,()' < "$u/product" 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-24)
+        fi
+        if [ -n "$prod" ]; then
+            item="${vid}:${pid}(${prod})"
+        else
+            item="${vid}:${pid}"
+        fi
+        usb_list=${usb_list:+"$usb_list,"}$item
+    done
+
+    wifi_list=''
+    for net in /sys/class/net/*; do
+        [ -d "$net/wireless" ] || [ -d "$net/phy80211" ] || continue
+        ifname=$(printf '%s' "${net##*/}" | redact_secrets)
+        wdrv=''
+        if [ -L "$net/device/driver" ]; then
+            wdrv=$(readlink "$net/device/driver" 2>/dev/null)
+            wdrv=${wdrv##*/}
+        fi
+        wst='?'
+        [ -r "$net/operstate" ] && wst=$(tr -d '\r\n' < "$net/operstate" 2>/dev/null)
+        wifi_list=${wifi_list:+"$wifi_list,"}"${ifname}:${wdrv:-?}:${wst:-?}"
+    done
+    iwd_state=$(systemctl is-active iwd 2>/dev/null || true)
+    [ -z "$iwd_state" ] && iwd_state='unknown'
+    wifi_info="${wifi_list:-none}(iwd:${iwd_state})"
+
+    bt_list=''
+    for hci in /sys/class/bluetooth/hci*; do
+        [ -e "$hci" ] || continue
+        hname=${hci##*/}
+        htype=''
+        [ -r "$hci/type" ] && htype=$(tr -d '\r\n' < "$hci/type" 2>/dev/null)
+        bt_list=${bt_list:+"$bt_list,"}"${hname}${htype:+":$htype"}"
     done
 
     input_list=''
@@ -130,8 +270,15 @@ diag_summary() {
     printf 'dsi_probe=%s\n' "${dsi_probe:-none}"
     printf 'drm=%s\n' "${drm_list:-none}"
     printf 'backlight=%s\n' "${bl_list:-none}"
+    printf 'pmic=%s\n' "${pmic_info:-none}"
+    printf 'i2c=%s\n' "${i2c_list:-none}"
     printf 'audio=%s\n' "${audio_list:-none}"
+    printf 'audio_route=%s\n' "${audio_route:-none}"
+    printf 'battery=%s\n' "${bat_info:-none}"
+    printf 'storage=%s\n' "${storage_list:-none}"
     printf 'usb=%s\n' "${usb_list:-none}"
+    printf 'wifi=%s\n' "$wifi_info"
+    printf 'bt=%s\n' "${bt_list:-none}"
     printf 'input=%s\n' "${input_list:-none}"
     printf 'failed_units=%s\n' "${failed:-none}"
 }
@@ -153,7 +300,7 @@ boot_state() {
     done
     ls /dev/input
     echo '== dmesg'
-    dmesg
+    dmesg | redact_secrets
 }
 
 # Devices that take a while to appear, such as USB keyboards, show up here.
@@ -177,7 +324,7 @@ late_state() {
         echo "$(cat "$r/name"): state=$(cat "$r/state" 2>/dev/null) uV=$(cat "$r/microvolts" 2>/dev/null) users=$(cat "$r/num_users" 2>/dev/null)"
     done
     echo '== network'
-    ip addr 2>&1
+    ip addr 2>&1 | redact_secrets
     echo '== failed units'
     systemctl --failed --no-pager --plain 2>&1
     echo '== Gizlet OS services'
@@ -200,12 +347,29 @@ late_state() {
     mountpoint /etc/shadow 2>&1
     echo '== unit logs'
     journalctl -b --no-pager -o short-monotonic -u gizlet-splash -u gizlet-session -u gizlet-switches -u gizlet-ssh -u ssh -u iwd 2>&1 | redact_secrets | tail -n 80
-    if mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || [ -d /sys/kernel/debug/regulator ]; then
-        echo '== regulator summary'
-        cat /sys/kernel/debug/regulator/regulator_summary 2>/dev/null
+    if mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || [ -d /sys/kernel/debug/regulator ] || [ -r /sys/kernel/debug/gpio ]; then
+        if [ -r /sys/kernel/debug/regulator/regulator_summary ]; then
+            echo '== regulator summary'
+            cat /sys/kernel/debug/regulator/regulator_summary 2>/dev/null
+        fi
+        pmic_regmap=''
+        for rm_file in /sys/kernel/debug/regmap/0-0020/registers /sys/kernel/debug/regmap/0-0020*/registers; do
+            if [ -r "$rm_file" ]; then
+                pmic_regmap=$rm_file
+                break
+            fi
+        done
+        if [ -n "$pmic_regmap" ]; then
+            echo '== pmic & codec registers'
+            awk '/^0*(1[2-9a-fA-F]|[2-4][0-9a-fA-F]|[eE][d-fD-F]|[fF][0-6]):/' "$pmic_regmap" 2>/dev/null
+        fi
+        if [ -r /sys/kernel/debug/gpio ]; then
+            echo '== gpio state'
+            cat /sys/kernel/debug/gpio 2>/dev/null
+        fi
     fi
     echo '== dmesg'
-    dmesg
+    dmesg | redact_secrets
 }
 
 case "${1:-}" in
