@@ -50,11 +50,12 @@ const IMAGE_LIMIT: u64 = 4 * 1024 * 1024;
 const PACKAGE_LIMIT: u64 = 1024 * 1024 * 1024;
 /// Store art kept on the card; the least recently used goes first.
 const CACHE_LIMIT: u64 = 32 * 1024 * 1024;
-/// Run `prune()` at most once per 4 MiB of newly cached Store art instead of on every image.
+/// Run `prune()` on the first cached download per process (to enforce `CACHE_LIMIT`
+/// across restarts) and thereafter at most once per 4 MiB of newly cached Store art.
 const PRUNE_EVERY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 
-static IMAGE_BYTES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(0);
+static IMAGE_BYTES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(PRUNE_EVERY_BYTES);
 
 /// Why a store request failed.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -1349,13 +1350,23 @@ impl Store {
             let _ = fs::remove_file(&tmp);
             return Err(other(e));
         }
-        let added = bytes.len() as u64;
-        let prev = IMAGE_BYTES_SINCE_PRUNE.fetch_add(added, Ordering::AcqRel);
-        if prev.saturating_add(added) >= PRUNE_EVERY_BYTES {
-            IMAGE_BYTES_SINCE_PRUNE.store(0, Ordering::Release);
-            prune(&dir, CACHE_LIMIT);
-        }
+        maybe_prune(&IMAGE_BYTES_SINCE_PRUNE, &dir, bytes.len() as u64, CACHE_LIMIT);
         Ok(path)
+    }
+}
+
+/// Runs [`prune`] when `counter` crosses [`PRUNE_EVERY_BYTES`]. Starting `counter`
+/// at `PRUNE_EVERY_BYTES` ensures every fresh launcher process enforces `limit`
+/// on its first download while throttling subsequent prunes within a session.
+fn maybe_prune(counter: &AtomicU64, dir: &Path, added: u64, limit: u64) -> bool {
+    let prev = counter.fetch_add(added, Ordering::AcqRel);
+    if prev.saturating_add(added) >= PRUNE_EVERY_BYTES
+        && counter.swap(0, Ordering::AcqRel) >= PRUNE_EVERY_BYTES
+    {
+        prune(dir, limit);
+        true
+    } else {
+        false
     }
 }
 
@@ -2170,5 +2181,24 @@ mod tests {
             "color": null, "license": null, "device_icon_url": null, "device_cover_url": null, "version": null, "updated_at": null}"##).unwrap();
         assert!(old.developer.is_none());
         assert!(old.follow_links().is_empty());
+    }
+
+    #[test]
+    fn first_download_in_process_prunes_persistent_cache_then_throttles() {
+        let dir = std::env::temp_dir().join(format!("gizlet-store-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.png"), vec![0u8; 64]).unwrap();
+        fs::write(dir.join("b.png"), vec![0u8; 64]).unwrap();
+
+        let counter = AtomicU64::new(PRUNE_EVERY_BYTES);
+        assert!(maybe_prune(&counter, &dir, 16, 64), "first small download must still enforce CACHE_LIMIT across restarts");
+        let remaining: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(remaining.len(), 1, "cache trimmed down to limit on first download");
+
+        assert!(!maybe_prune(&counter, &dir, 16, 64), "subsequent small downloads in same process skip prune");
+        assert!(maybe_prune(&counter, &dir, PRUNE_EVERY_BYTES, 64), "crossing threshold triggers prune again");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

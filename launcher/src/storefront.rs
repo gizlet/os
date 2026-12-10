@@ -845,8 +845,13 @@ impl Storefront {
                         self.origins = origins;
                     }
                     if let Some(saved) = featured {
-                        self.saved_featured = Some(saved.clone());
-                        if self.browsing && self.rows.is_empty() && matches!(self.home, Load::Loading) {
+                        if self.saved_featured.is_none() {
+                            self.saved_featured = Some(saved.clone());
+                        }
+                        if self.browsing
+                            && self.rows.is_empty()
+                            && !matches!(self.home, Load::Ready(_))
+                        {
                             self.home = Load::Ready(saved);
                             self.saved = true;
                             self.rebuild();
@@ -1020,59 +1025,70 @@ impl Storefront {
                 self.apply_snapshot(snapshot, origins, now, notes)
             }
             #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+            Jobs::Remote(_) => self.poll_remote_jobs(now, notes),
+        }
+    }
+
+    #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+    fn poll_remote_jobs(&mut self, now: Instant, notes: &mut Vec<Note>) -> bool {
+        let mut replies = Vec::new();
+        match &mut self.jobs {
             Jobs::Remote(worker) => {
-                let mut changed = false;
-                let mut replies = Vec::new();
                 while let Ok(reply) = worker.reply_rx.try_recv() {
+                    if matches!(reply, RemoteReply::Snapshot(_)) {
+                        worker.snapshot_in_flight = false;
+                    }
                     replies.push(reply);
                 }
-                let mut schedule_snapshot = false;
-                for reply in replies {
-                    match reply {
-                        RemoteReply::Snapshot(result) => {
-                            worker.snapshot_in_flight = false;
-                            match result {
-                                Ok((snapshot, origins)) => {
-                                    changed |= self.apply_snapshot(snapshot, origins, now, notes);
-                                }
-                                Err(error) => {
-                                    self.next_job_poll = Some(now + Duration::from_secs(3));
-                                    if self.jobs_error.as_ref() != Some(&error) {
-                                        self.jobs_error = Some(error.clone());
-                                        notes.push(Note::Failed(error));
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                        RemoteReply::Submitted(Ok(_)) => {
-                            schedule_snapshot = true;
-                        }
-                        RemoteReply::Submitted(Err(error)) | RemoteReply::Cancelled(Err(error)) => {
+            }
+            #[cfg(test)]
+            Jobs::Local(_) => return false,
+        }
+        let mut changed = false;
+        let mut schedule_snapshot = false;
+        for reply in replies {
+            match reply {
+                RemoteReply::Snapshot(result) => match result {
+                    Ok((snapshot, origins)) => {
+                        changed |= self.apply_snapshot(snapshot, origins, now, notes);
+                    }
+                    Err(error) => {
+                        self.next_job_poll = Some(now + Duration::from_secs(3));
+                        if self.jobs_error.as_ref() != Some(&error) {
+                            self.jobs_error = Some(error.clone());
                             notes.push(Note::Failed(error));
                             changed = true;
-                            schedule_snapshot = true;
-                        }
-                        RemoteReply::Cancelled(Ok(())) => {
-                            schedule_snapshot = true;
                         }
                     }
+                },
+                RemoteReply::Submitted(Ok(_)) => {
+                    schedule_snapshot = true;
                 }
-                if schedule_snapshot {
-                    self.next_job_poll = Some(now);
+                RemoteReply::Submitted(Err(error)) | RemoteReply::Cancelled(Err(error)) => {
+                    notes.push(Note::Failed(error));
+                    changed = true;
+                    schedule_snapshot = true;
                 }
-                if self.next_job_poll.is_some_and(|next| now >= next) {
-                    if let Jobs::Remote(worker) = &mut self.jobs {
-                        if !worker.snapshot_in_flight {
-                            if worker.cmd_tx.send(RemoteCmd::Snapshot).is_ok() {
-                                worker.snapshot_in_flight = true;
-                            }
-                        }
-                    }
+                RemoteReply::Cancelled(Ok(())) => {
+                    schedule_snapshot = true;
                 }
-                changed
             }
         }
+        if schedule_snapshot {
+            self.next_job_poll = Some(now);
+        }
+        if self.next_job_poll.is_some_and(|next| now >= next) {
+            match &mut self.jobs {
+                Jobs::Remote(worker) => {
+                    if !worker.snapshot_in_flight && worker.cmd_tx.send(RemoteCmd::Snapshot).is_ok() {
+                        worker.snapshot_in_flight = true;
+                    }
+                }
+                #[cfg(test)]
+                Jobs::Local(_) => {}
+            }
+        }
+        changed
     }
 
     /// The tabs of the home page, once the lists are read: Featured, the
@@ -2045,5 +2061,52 @@ mod tests {
         assert_eq!(s.shown().unwrap().kind, RowKind::Apps);
         assert!(s.art_queue.iter().any(|u| u.contains("a0.png")));
         assert!(!s.art_queue.iter().any(|u| u.contains("h1-cover.png")), "stale off-screen tab entries pruned");
+    }
+
+    #[test]
+    fn late_preload_restores_offline_catalogue_after_network_failure() {
+        let saved: Featured = serde_json::from_value(serde_json::json!({
+            "hero": [card("saved-hero")],
+            "sections": [],
+        }))
+        .unwrap();
+
+        // Order 1: network fails BEFORE preload completes -> late preload still populates the Store.
+        let mut s = front();
+        s.browsing = true;
+        s.home = Load::Loading;
+        s.send.send(Done::Home(Err(Error::Offline))).unwrap();
+        let _ = s.poll();
+        assert!(matches!(s.home, Load::Failed(Error::Offline)));
+
+        s.send
+            .send(Done::Preloaded {
+                origins: BTreeMap::new(),
+                featured: Some(saved.clone()),
+                cache: HashSet::new(),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert!(matches!(s.home, Load::Ready(_)), "late preload should restore saved catalogue over Failed");
+        assert!(s.saved);
+        assert!(!s.rows.is_empty());
+
+        // Order 2: preload completes BEFORE network fails -> saved catalogue stays on screen.
+        let mut s2 = front();
+        s2.browsing = true;
+        s2.home = Load::Loading;
+        s2.send
+            .send(Done::Preloaded {
+                origins: BTreeMap::new(),
+                featured: Some(saved),
+                cache: HashSet::new(),
+            })
+            .unwrap();
+        let _ = s2.poll();
+        assert!(matches!(s2.home, Load::Ready(_)));
+        s2.send.send(Done::Home(Err(Error::Offline))).unwrap();
+        let _ = s2.poll();
+        assert!(matches!(s2.home, Load::Ready(_)), "failed network refresh must keep preloaded catalogue");
+        assert!(s2.saved);
     }
 }
