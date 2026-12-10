@@ -23,6 +23,8 @@ pub mod splash;
 pub mod store;
 pub mod store_jobs;
 mod supervise;
+#[cfg(unix)]
+pub mod system_ui;
 pub mod usb;
 
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
