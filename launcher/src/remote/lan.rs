@@ -16,8 +16,10 @@
 //!   lists at `/api/v1/lan/keys` (kept in `<prefix>/device/store/lan-keys.json`),
 //!   and keys root added to `<prefix>/device/settings/lan-keys.json` for
 //!   development and tests.
-//! - A **nonce** is good once, for [`NONCE_LIFE`] by the monotonic clock: the
-//!   handheld's wall clock may be wrong until it has synced.
+//! - A **nonce** is good once, for [`NONCE_LIFE`] by the monotonic clock (the
+//!   handheld's wall clock may be wrong until it has synced), and only from
+//!   the address that asked for it: a ticket and cookie copied off the
+//!   network cannot be redeemed from elsewhere.
 //! - A **session** is 32 random bytes the handheld keeps in memory for
 //!   [`SESSION_LIFE`]: a bearer token over HTTPS for computers, an `HttpOnly`
 //!   cookie over HTTP for browsers. It is good only from the address it was
@@ -457,25 +459,27 @@ pub fn read_ticket(jwt: &str, keys: &TrustedKeys) -> Result<Ticket, Refused> {
 
 // ---------- nonces ----------
 
-/// The nonces given out and not used yet.
+/// The nonces given out and not used yet, with the address each went to.
 #[derive(Default)]
-pub struct Nonces(VecDeque<(String, Instant)>);
+pub struct Nonces(VecDeque<(String, String, Instant)>);
 
 impl Nonces {
-    pub fn issue(&mut self, now: Instant) -> String {
+    /// A new nonce for the client at `address`.
+    pub fn issue(&mut self, address: &str, now: Instant) -> String {
         self.expire(now);
         while self.0.len() >= MAX_NONCES {
             self.0.pop_front();
         }
         let nonce = token(16);
-        self.0.push_back((nonce.clone(), now));
+        self.0.push_back((nonce.clone(), address.to_string(), now));
         nonce
     }
 
-    /// Whether `nonce` was given out and has not run out; it cannot be used again.
-    pub fn take(&mut self, nonce: &str, now: Instant) -> bool {
+    /// Whether `nonce` went to `address` and has not run out; it cannot be
+    /// used again. Asked from another address, it stays for its own.
+    pub fn take(&mut self, nonce: &str, address: &str, now: Instant) -> bool {
         self.expire(now);
-        match self.0.iter().position(|(n, _)| n == nonce) {
+        match self.0.iter().position(|(n, a, _)| n == nonce && a == address) {
             Some(i) => {
                 self.0.remove(i);
                 true
@@ -485,7 +489,7 @@ impl Nonces {
     }
 
     pub fn expire(&mut self, now: Instant) {
-        self.0.retain(|(_, at)| now.saturating_duration_since(*at) < NONCE_LIFE);
+        self.0.retain(|(_, _, at)| now.saturating_duration_since(*at) < NONCE_LIFE);
     }
 
     pub fn len(&self) -> usize {
@@ -830,19 +834,21 @@ pub mod tests {
     fn a_nonce_is_good_once_and_not_for_long() {
         let mut nonces = Nonces::default();
         let start = Instant::now();
-        let a = nonces.issue(start);
+        let here = "10.0.8.41";
+        let a = nonces.issue(here, start);
         assert!(a.len() >= 22 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{a}");
-        assert!(!nonces.take("made-up", start));
-        assert!(nonces.take(&a, start));
-        assert!(!nonces.take(&a, start), "used");
-        let b = nonces.issue(start);
-        assert!(!nonces.take(&b, start + NONCE_LIFE), "too old");
-        let first = nonces.issue(start);
+        assert!(!nonces.take("made-up", here, start));
+        assert!(!nonces.take(&a, "10.0.8.66", start), "copied to another address");
+        assert!(nonces.take(&a, here, start), "still good where it went");
+        assert!(!nonces.take(&a, here, start), "used");
+        let b = nonces.issue(here, start);
+        assert!(!nonces.take(&b, here, start + NONCE_LIFE), "too old");
+        let first = nonces.issue(here, start);
         for _ in 0..MAX_NONCES {
-            nonces.issue(start);
+            nonces.issue(here, start);
         }
         assert_eq!(nonces.len(), MAX_NONCES);
-        assert!(!nonces.take(&first, start), "the oldest made room");
+        assert!(!nonces.take(&first, here, start), "the oldest made room");
     }
 
     #[test]

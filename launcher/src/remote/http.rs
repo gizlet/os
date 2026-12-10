@@ -624,12 +624,12 @@ impl Server {
         }
         match (&method, path.as_str()) {
             (&Method::GET, "/lan/v1/challenge") => {
-                let nonce = self.lan.nonces.lock().unwrap().issue(Instant::now());
+                let nonce = self.lan.nonces.lock().unwrap().issue(&conn.peer.to_string(), Instant::now());
                 json_response(StatusCode::OK, json!({ "nonce": nonce }))
             }
             (&Method::POST, "/lan/v1/login") if !conn.tls => {
                 // The browser confirms on gizlet.io, which sends it back to /lan/callback with a ticket.
-                let nonce = self.lan.nonces.lock().unwrap().issue(Instant::now());
+                let nonce = self.lan.nonces.lock().unwrap().issue(&conn.peer.to_string(), Instant::now());
                 let back = format!("http://{}", host.trim().to_ascii_lowercase());
                 let query = form(&[("k", &self.lan.identity.key()), ("n", &nonce), ("r", &back)]);
                 let mut response = redirect(StatusCode::SEE_OTHER, &format!("{}/device/lan?{query}", self.lan.site));
@@ -700,7 +700,7 @@ impl Server {
             return Err(Refused::Account);
         }
         let now = Instant::now();
-        if !lan.nonces.lock().unwrap().take(&ticket.nonce, now) {
+        if !lan.nonces.lock().unwrap().take(&ticket.nonce, &conn.peer.to_string(), now) {
             return Err(Refused::Nonce);
         }
         if ticket.client.kind != conn.kind() || (!conn.tls && pending != Some(ticket.nonce.as_str())) {
