@@ -92,7 +92,7 @@ pub fn ensure_running(prefix: &Path) -> Result<(), String> {
 
 #[cfg(unix)]
 fn ensure_running_unix(prefix: &Path) -> Result<(), String> {
-    if !Path::new("/run/systemd/system").is_dir() {
+    if !Path::new("/run/systemd/system").is_dir() || !crate::bluetooth::has_adapter() {
         return Ok(());
     }
     let active = Command::new("systemctl")

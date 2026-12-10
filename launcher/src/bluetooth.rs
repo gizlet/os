@@ -631,19 +631,31 @@ pub fn sync_asound_conf_with_mic_at(
     }
 }
 
+/// Returns true when sysfs reports at least one Bluetooth controller (`hci0`, ...).
+pub fn has_adapter_at(sysfs_bt: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(sysfs_bt) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("hci") && !n.contains(':'))
+    })
+}
+
+/// Returns true when Linux sysfs shows at least one Bluetooth controller (`/sys/class/bluetooth/hci*`).
+pub fn has_adapter() -> bool {
+    has_adapter_at(Path::new("/sys/class/bluetooth"))
+}
+
 /// Queries `bluealsa-cli list-pcms` for connected A2DP playback sinks.
 pub fn list_a2dp_pcms() -> Vec<BluealsaPcm> {
     if !Path::new(BLUEALSA_CLI).is_file() {
         return Vec::new();
     }
     // Skip spawning bluealsa-cli when Linux reports zero Bluetooth controllers.
-    if let Ok(entries) = fs::read_dir("/sys/class/bluetooth") {
-        let has_hci = entries
-            .flatten()
-            .any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("hci")));
-        if !has_hci {
-            return Vec::new();
-        }
+    if Path::new("/sys/class/bluetooth").exists() && !has_adapter() {
+        return Vec::new();
     }
     let Ok(out) = Command::new(BLUEALSA_CLI).arg("list-pcms").output() else {
         return Vec::new();
@@ -1040,6 +1052,24 @@ Device 55:66:77:88:99:00 (random)
         assert!(cast_mic.contains("playback.pcm \"gizlet_cast_play\""));
         assert!(cast_mic.contains("capture.pcm \"plughw:Loopback,1,1\""));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_hci_adapter_only_when_controller_exists() {
+        let dir = std::env::temp_dir().join(format!("gizlet-bt-hci-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!has_adapter_at(&dir));
+
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!has_adapter_at(&dir));
+
+        // ACL handle entries alone do not count as a controller directory.
+        fs::create_dir_all(dir.join("hci0:12")).unwrap();
+        assert!(!has_adapter_at(&dir));
+
+        fs::create_dir_all(dir.join("hci0")).unwrap();
+        assert!(has_adapter_at(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
 }
