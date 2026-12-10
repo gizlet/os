@@ -364,7 +364,7 @@ enum Done {
     Resolved(u64, Result<String, Error>),
     Art(String, Result<PathBuf, Error>),
     /// The site was asked whether the session is still good, with the updated account snapshot.
-    AccountChecked(Option<Account>),
+    AccountChecked(u64, Option<Account>),
     /// The account was told what the device is now.
     DeviceReported,
     /// The code a sign-in shows, by which sign-in.
@@ -446,6 +446,7 @@ pub struct Storefront {
     pub account: Option<Account>,
     pub signing_in: Option<SigningIn>,
     sign_ins: u64,
+    account_seq: u64,
     /// When the site was last asked whether the session is still good.
     account_asked: f64,
 }
@@ -560,6 +561,7 @@ impl Storefront {
             browsing: false,
             signing_in: None,
             sign_ins: 0,
+            account_seq: 0,
             account_asked: f64::NEG_INFINITY,
         }
     }
@@ -629,6 +631,7 @@ impl Storefront {
             return;
         }
         self.sign_ins += 1;
+        self.account_seq += 1;
         let seq = self.sign_ins;
         let cancel = Arc::new(AtomicBool::new(false));
         self.signing_in = Some(SigningIn { code: None, seq, cancel: cancel.clone() });
@@ -660,6 +663,7 @@ impl Storefront {
     /// Forgets the session at once, then ends it on the site in the background.
     pub fn sign_out(&mut self) {
         self.cancel_sign_in();
+        self.account_seq += 1;
         self.account = None;
         self.store.detach_session();
         self.spawn(|store| {
@@ -690,7 +694,9 @@ impl Storefront {
         self.art.clear();
         self.art_queue.clear();
         self.art_running = 0;
-        self.saved_featured = None;
+        if self.saved_featured.is_none() {
+            self.preload();
+        }
         let search = self.search.take();
         let detail = self.detail.take();
         self.rebuild();
@@ -751,9 +757,11 @@ impl Storefront {
     /// ends sessions a sign-out could not end while offline.
     pub fn check_account(&mut self, now: f64) {
         self.account_asked = now;
-        self.spawn(|store| {
+        self.account_seq += 1;
+        let seq = self.account_seq;
+        self.spawn(move |store| {
             store.check_account();
-            Done::AccountChecked(store.account())
+            Done::AccountChecked(seq, store.account())
         });
     }
 
@@ -958,8 +966,8 @@ impl Storefront {
                     }
                 }
                 Done::SignedOut => notes.push(Note::SignedOut),
-                Done::AccountChecked(account) => {
-                    if self.signing_in.is_none() {
+                Done::AccountChecked(seq, account) => {
+                    if seq == self.account_seq && self.signing_in.is_none() {
                         self.account = account;
                     }
                 }
@@ -2108,5 +2116,33 @@ mod tests {
         let _ = s2.poll();
         assert!(matches!(s2.home, Load::Ready(_)), "failed network refresh must keep preloaded catalogue");
         assert!(s2.saved);
+    }
+
+    #[test]
+    fn site_changed_retains_offline_catalogue_and_sign_out_ignores_stale_account_check() {
+        let saved: Featured = serde_json::from_value(serde_json::json!({
+            "hero": [card("saved-after-switch")],
+            "sections": [],
+        }))
+        .unwrap();
+        let mut s = front();
+        s.saved_featured = Some(saved);
+        s.site_changed(Some(100.0));
+        assert!(matches!(s.home, Load::Ready(_)), "site_changed keeps saved offline catalogue ready while reloading");
+        assert!(s.saved);
+
+        let stale_seq = s.account_seq;
+        let account = Account {
+            origin: "https://gizlet.io".into(),
+            name: "Idy".into(),
+            email: "idy@example.com".into(),
+            expires_at: None,
+        };
+        s.account = Some(account.clone());
+        s.sign_out();
+        assert!(s.account.is_none());
+        s.send.send(Done::AccountChecked(stale_seq, Some(account))).unwrap();
+        let _ = s.poll();
+        assert!(s.account.is_none(), "stale AccountChecked from before sign_out must not restore signed-in UI");
     }
 }
