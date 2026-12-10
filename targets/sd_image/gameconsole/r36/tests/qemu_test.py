@@ -715,8 +715,8 @@ client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
 
 def check_store(console):
     """`gizlet store` against the default and regional sites: search, a page, installing an app and a service
-    by short link or GitHub repository, refusing the same app ID from another repository or a new
-    repository at the old path, concurrent installs, an update whose download is cut and resumed,
+    by short link or GitHub repository, replacing it with the same app ID from another repository or a
+    new repository at the old path (saves kept), concurrent installs, an update whose download is cut and resumed,
     uninstalling, and no network."""
     console.command("mkdir -p /tmp/store/pkg /tmp/store/bin && cd /tmp/store && "
                     "openssl req -x509 -newkey ed25519 -nodes -days 1 -subj /CN=gizlet-test-ca "
@@ -804,18 +804,28 @@ def check_store(console):
     console.enter("grep -c '\"repository_id\": 4242' /data/device/store/origins.json && gizlet run dev.gizlet.test-store && ./gz store updates")
     console.expect(b"\r\n1\r\nstore-app 1.0.0\r\neverything from the Store is up to date\r\n")
     console.expect(PROMPT)
-    # Another repository naming the same app ID never replaces it.
+    # Another repository naming the same app ID replaces it and its record; the profile keeps its saves.
+    saves = f"/run/gizlet/profile/apps/{STORE_APP}"
+    console.command(f"mkdir -p {saves} && echo kept > {saves}/save.txt")
     console.enter("./gz store install github.com/fixture/impostor; echo status-$?")
-    console.expect(b"dev.gizlet.test-store is installed from github.com/fixture/store-test")
-    console.expect(b"\r\nstatus-1\r\n")
+    console.expect(b"installed dev.gizlet.test-store 2.0.0 (Store Test) from github.com/fixture/impostor\r\nstatus-0\r\n")
     console.expect(PROMPT)
-    # The repository was renamed and another one took its path: it never replaces the app.
+    expect_lines(console, "grep -c '\"repo\": \"github.com/fixture/impostor\"' /data/device/store/origins.json; "
+                 f"gizlet run {STORE_APP}; cat {saves}/save.txt",
+                 b"1", b"store-app 2.0.0", b"kept")
+    # The repository was renamed and another one took its path: it replaces the app too, under its own id.
     console.command("echo 1 > renamed")
     console.enter("./gz store install storetest; echo status-$?")
-    console.expect(b"github.com/fixture/store-test is no longer the repository dev.gizlet.test-store came from")
-    console.expect(b"\r\nstatus-1\r\n")
+    console.expect(b"installed dev.gizlet.test-store 1.0.0 (Store Test) from github.com/fixture/store-test\r\nstatus-0\r\n")
     console.expect(PROMPT)
+    expect_lines(console, "grep -c '\"repository_id\": 9999' /data/device/store/origins.json; "
+                 f"grep -c impostor /data/device/store/origins.json; cat {saves}/save.txt",
+                 b"1", b"0", b"kept")
+    # And the repository it came from first takes it back.
     console.command(": > renamed")
+    console.enter("./gz store install storetest && grep -c '\"repository_id\": 4242' /data/device/store/origins.json")
+    console.expect(b"installed dev.gizlet.test-store 1.0.0 (Store Test) from github.com/fixture/store-test\r\n1\r\n")
+    console.expect(PROMPT)
     # A new release, and the connection drops halfway through its download.
     console.command("""printf '%s\\n' 'cn: mirror.test' > /data/device/settings/mirrors.txt && """
                     """printf '%s\\n' '{"region":"cn"}' > /data/device/settings/site.json && """
@@ -851,7 +861,7 @@ def check_store(console):
     console.expect(PROMPT)
     console.command("cd / && umount /etc/hosts && rm -rf /tmp/store")
     print("gizlet store searches, installs apps and services by short link or GitHub repository over HTTPS, "
-          "updates them and resumes a cut download, refuses another repository's app with the same ID, "
+          "updates them and resumes a cut download, lets another repository's app with the same ID replace it, saves kept, "
           "serializes concurrent installs, and reports no network")
 
 

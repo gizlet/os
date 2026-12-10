@@ -962,7 +962,13 @@ impl Store {
         let _lock = self.lock(library)?;
         let current = library.get(id).ok();
         if let Some(expected) = source.replaces {
-            if current.as_ref().is_none_or(|app| app.manifest.version != expected) {
+            // An update is for the copy its repository installed: not for one another install put in its
+            // place since, from another repository or a file, even with the same version. Installing from
+            // there is the user's choice; an update found before it must not undo it.
+            let from_there = self.origin(id).is_some_and(|o| {
+                o.repo.eq_ignore_ascii_case(repo) && (o.repository_id.is_none() || source.repository_id.is_none() || o.repository_id == source.repository_id)
+            });
+            if !from_there || current.as_ref().is_none_or(|app| app.manifest.version != expected) {
                 return Err(Error::Other(format!("{id} changed while waiting to update; check for updates again")));
             }
         }
@@ -2209,6 +2215,33 @@ mod tests {
         let error = store.install_package(&library, source, &package, &mut |_| {}).unwrap_err();
         assert!(error.to_string().contains("now follows the dev channel"), "{error}");
         assert_eq!(store.channel(id), Channel::Dev);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An update found for the copy one repository installed never replaces a copy another install put
+    /// in its place before the update took the lock, even one with the same version and channel.
+    #[test]
+    fn an_update_for_a_copy_since_replaced_from_elsewhere_is_refused_under_the_lock() {
+        use crate::apps::tests::{manifest, package, temp};
+        let dir = temp("store-replaced-race");
+        let library = Library::new(dir.join("prefix"));
+        let store = Store::with_api(&library, "http://127.0.0.1:9");
+        let id = "dev.example.hello";
+        library.install(&package(&dir, &manifest(id, &apps::device_target()), &[])).unwrap();
+        let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()) };
+        let update = Source { repo: "github.com/a/b", category: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable };
+        let origin = |repo: &str, repository_id| Origin { repo: repo.into(), repository_id, version: "0.1.0".into(), tag: "v0.1.0".into(), sha256: "0".repeat(64), ..Origin::default() };
+        // Another repository's copy, a new repository at the same path, and a file each took its place.
+        for replaced in [Some(origin("github.com/c/d", Some(9))), Some(origin("github.com/a/b", Some(8))), None] {
+            store.set_origin(id, replaced.clone()).unwrap();
+            let error = store.install_package(&library, update, &package, &mut |_| {}).unwrap_err();
+            assert!(error.to_string().contains("changed while waiting to update"), "{error}");
+            assert_eq!(store.origin(id), replaced);
+        }
+        // Still the copy it was found for, its repository named in another case: it goes on to download.
+        store.set_origin(id, Some(origin("github.com/A/B", Some(7)))).unwrap();
+        let error = store.install_package(&library, update, &package, &mut |_| {}).unwrap_err();
+        assert!(!error.to_string().contains("changed while waiting"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 

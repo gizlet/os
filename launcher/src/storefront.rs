@@ -1387,8 +1387,10 @@ impl Storefront {
         if let Some(update) = self.updates.iter().find(|u| u.id == summary.id && u.has_update()).filter(|_| origin.is_some()) {
             offers.push(Offer::Update(update.version.clone().unwrap_or_default(), update.is_downgrade()));
         }
-        // Installed from a file or another repository: installing from here replaces it, saves kept.
-        if origin.is_none() && installable && summary.is_service() == (kind == Kind::Service) {
+        // Installed from a file or another repository: installing from here replaces it, saves kept,
+        // from the channel chosen here, as before installing.
+        let replaceable = origin.is_none() && summary.is_service() == (kind == Kind::Service);
+        if replaceable && installable {
             offers.push(Offer::Install(channel));
         }
         offers.push(if kind == Kind::Service { Offer::Manage } else { Offer::Open });
@@ -1396,6 +1398,8 @@ impl Storefront {
         if let Some(origin) = origin.filter(|_| channels.is_some()) {
             // One that has only development releases still switches: to wait for its first stable one.
             offers.push(Offer::Channel(Some(origin.channel)));
+        } else if replaceable && channels.is_some() && (available || dev_newer) {
+            offers.push(Offer::Channel((!dev_only).then_some(channel)));
         }
         offers
     }
@@ -1412,16 +1416,21 @@ impl Storefront {
         detail.channel.unwrap_or_default()
     }
 
-    /// Switches the channel on the open page: before installing, what Install installs; once
-    /// installed from it, the channel the Store follows for it.
+    /// Switches the channel on the open page: before installing from it (nothing installed with its
+    /// ID, or a copy from a file or another repository, which Install replaces), what Install
+    /// installs; once installed from it, the channel the Store follows for it.
     pub fn switch_detail_channel(&mut self, installed: Option<Kind>, name: &str) -> Result<usize, Error> {
         let Some(detail) = &self.detail else { return Ok(0) };
         let Some(summary) = detail.summary().cloned() else { return Ok(0) };
         let repo = detail.repo.clone();
-        if installed.is_some() {
-            let Some(origin) = self.origins.get(&summary.id).filter(|o| o.repo.eq_ignore_ascii_case(&repo)) else { return Ok(0) };
-            let to = other_channel(origin.channel);
-            return self.set_channel(&repo, &summary.id, name, to);
+        if let Some(kind) = installed {
+            if let Some(origin) = self.origins.get(&summary.id).filter(|o| o.repo.eq_ignore_ascii_case(&repo)) {
+                let to = other_channel(origin.channel);
+                return self.set_channel(&repo, &summary.id, name, to);
+            }
+            if summary.is_service() != (kind == Kind::Service) {
+                return Ok(0);
+            }
         }
         if summary.dev_only() {
             return Ok(0);
@@ -2017,6 +2026,28 @@ mod tests {
         assert_eq!(s.offers(None), [Offer::Channel(Some(Channel::Stable))]);
         s.switch_detail_channel(None, "A").unwrap();
         assert_eq!(s.offers(None), [Offer::Install(Channel::Dev), Offer::Channel(Some(Channel::Dev))]);
+    }
+
+    /// A copy installed from a file or another repository is replaced by Install, from the channel chosen
+    /// on the page as before installing; the copy's own record is not touched.
+    #[test]
+    fn a_copy_from_elsewhere_is_replaced_from_the_channel_chosen_here() {
+        let mut s = front();
+        s.open("github.com/o/a", Some(card("a")));
+        let mut stable_elsewhere = page(serde_json::json!({ "stable": { "version": "0.2.2" }, "dev": { "version": "0.3.0-dev.4" } }));
+        stable_elsewhere.packages[0].target = "riscv64gc-unknown-linux-gnu".into();
+        s.detail.as_mut().unwrap().data = Load::Ready(stable_elsewhere);
+        s.origins.insert("dev.a".into(), serde_json::from_value(serde_json::json!({ "repo": "github.com/them/a", "version": "1.0.0", "tag": "v1.0.0", "sha256": "0", "channel": "stable" })).unwrap());
+        // Only the dev release has a package here: no Install until dev is chosen.
+        assert_eq!(s.offers(Some(Kind::App)), [Offer::Open, Offer::Uninstall, Offer::Channel(Some(Channel::Stable))]);
+        assert_eq!(s.switch_detail_channel(Some(Kind::App), "A").unwrap(), 0);
+        assert!(s.queue.is_empty(), "the other repository's record is not switched");
+        assert_eq!(s.offers(Some(Kind::App)), [Offer::Install(Channel::Dev), Offer::Open, Offer::Uninstall, Offer::Channel(Some(Channel::Dev))]);
+        assert_eq!(s.origins["dev.a"].channel, Channel::Stable);
+        // Installed as a service, which this app does not replace: nothing to choose.
+        assert_eq!(s.offers(Some(Kind::Service)), [Offer::Manage, Offer::Uninstall]);
+        s.switch_detail_channel(Some(Kind::Service), "A").unwrap();
+        assert_eq!(s.detail_channel(), Channel::Dev);
     }
 
     #[test]
