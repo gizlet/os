@@ -20,6 +20,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/gizlet/features/system-channel": "usr/lib/gizlet/features/system-channel",
     "//rootfs:usr/lib/modprobe.d/gizlet-cast.conf": "usr/lib/modprobe.d/gizlet-cast.conf",
     "//rootfs:usr/lib/sysctl.d/gizlet.conf": "usr/lib/sysctl.d/gizlet.conf",
+    "//rootfs:usr/lib/systemd/network/70-gizlet-wlan.link": "usr/lib/systemd/network/70-gizlet-wlan.link",
     "//rootfs:usr/lib/systemd/system/bluealsa.service.d/gizlet.conf": "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/iwd.service.d/gizlet.conf": "usr/lib/systemd/system/iwd.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/ssh.service.d/gizlet.conf": "usr/lib/systemd/system/ssh.service.d/gizlet.conf",

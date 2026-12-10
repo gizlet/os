@@ -65,16 +65,17 @@
          if (iseq->wait) {
              msleep(iseq->wait);
          }
-@@ -407,6 +417,8 @@
+@@ -407,6 +417,9 @@
      if (ret < 0)
          dev_err(ctx->dev, "failed to enter sleep mode: %d\n", ret);
  
-+    if (ctx->profile_selected)
++    if (ctx->profile_selected ||
++        of_property_read_bool(ctx->dev->of_node, "gizlet,full-panel-init"))
 +        msleep(120);
      if (ctx->enable_gpio) { gpiod_set_value_cansleep(ctx->enable_gpio, 0); }
      gpiod_set_value_cansleep(ctx->reset_gpio, 1);
  
-@@ -455,16 +467,19 @@
+@@ -455,16 +468,19 @@
          goto disable_iovcc;
      }
  
@@ -103,7 +104,7 @@
      }
  
      msleep(ctx->delays.enable);
-@@ -480,8 +495,111 @@
+@@ -480,8 +496,111 @@
  disable_vdd:
      regulator_disable(ctx->vdd);
      return ret;
