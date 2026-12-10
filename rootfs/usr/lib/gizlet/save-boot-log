@@ -174,7 +174,14 @@ diag_summary() {
         [ -r "$ps/type" ] || continue
         [ "$(tr -d '\r\n' < "$ps/type" 2>/dev/null)" = 'Battery' ] || continue
         uv=''
-        [ -r "$ps/voltage_now" ] && uv=$(tr -d '\r\n' < "$ps/voltage_now" 2>/dev/null)
+        for vfile in "$ps/voltage_now" "$ps/voltage_avg" "$ps/voltage_ocv"; do
+            [ -r "$vfile" ] || continue
+            uv=$(tr -d '\r\n' < "$vfile" 2>/dev/null)
+            case "$uv" in
+                ''|0|*[!0-9]*) uv='' ;;
+                *) break ;;
+            esac
+        done
         case "$uv" in
             ''|*[!0-9]*) mv='?' ;;
             *) mv="$((uv / 1000))mV" ;;
