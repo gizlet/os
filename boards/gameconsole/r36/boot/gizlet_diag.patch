@@ -60,7 +60,7 @@ index 103fe29..8774ce8 100644
  
 diff --git a/cmd/gizlet_diag.c b/cmd/gizlet_diag.c
 new file mode 100644
-index 0000000..00f840f
+index 0000000..02a545a
 --- /dev/null
 +++ b/cmd/gizlet_diag.c
 @@ -0,0 +1,1524 @@
@@ -123,6 +123,7 @@ index 0000000..00f840f
 + * FDT (0x01f00000) and below uboot.log (0x08000000), kernel (0x09000000), and
 + * relocated U-Boot / malloc pool (even on 512 MiB boards).
 + */
++#define GIZLET_EMMC_MAX_PARTS		16
 +#define GIZLET_EMMC_STAGE_BASE		0x04000000UL
 +#define GIZLET_EMMC_DTB_MAX_COUNT	4
 +#define GIZLET_EMMC_DTB_MAX_SIZE	(256UL * 1024UL)
@@ -1054,7 +1055,7 @@ index 0000000..00f840f
 +	struct gizlet_buf pbuf;
 +	char pnm[7];
 +	u8 mid, prv;
-+	int i, p, max_parts = 16;
++	int i, p;
 +
 +	gizlet_diag_record_emmc_status("yes", "0", mb);
 +	if (!mmc)
@@ -1082,15 +1083,12 @@ index 0000000..00f840f
 +	if (!bdesc)
 +		return;
 +
-+	if (bdesc->part_type == PART_TYPE_DOS)
-+		max_parts = DOS_ENTRY_NUMBERS;
-+
 +	pbuf.data = g_report.emmc_parts;
 +	pbuf.cap = sizeof(g_report.emmc_parts);
 +	pbuf.len = 0;
 +	pbuf.data[0] = '\0';
 +
-+	for (p = 1; p <= max_parts; p++) {
++	for (p = 1; p <= GIZLET_EMMC_MAX_PARTS; p++) {
 +		disk_partition_t info;
 +		ulong pmib;
 +		const char *ptype = "raw";
@@ -1099,6 +1097,8 @@ index 0000000..00f840f
 +		memset(&info, 0, sizeof(info));
 +		if (part_get_info(bdesc, p, &info) != 0 || info.size == 0)
 +			continue;
++		if (p > 1 && info.start == 0)
++			break;
 +
 +		pmib = (ulong)(((u64)info.size * (u64)info.blksz) >> 20);
 +
