@@ -210,11 +210,48 @@ printf '%s\n' "$profile" > /run/gizlet/profile.id
 step bound
 # Gizlet runtimes are read-only SquashFS images, each mounted beside its file:
 # runtime/1.sqfs at runtime/1. A runtime that fails to mount is left out.
+# When a confirmed OTA generation is active and will not be overridden, skip
+# pre-reading factory 1.sqfs (gizlet-ota-boot warms the OTA runtime instead).
+ota_runtime_active=
+if [ -L "$device/ota/current" ] && [ ! -L "$device/runtime/1-current" ]; then
+    ota_cur=$(readlink "$device/ota/current" 2>/dev/null || :)
+    if [ -n "$ota_cur" ] && [ -f "$device/ota/$ota_cur/confirmed" ] && [ -f "$device/ota/$ota_cur/image.sqfs" ]; then
+        ota_chan=stable
+        if [ -f "$settings/system-channel" ] && [ "$(head -c 16 "$settings/system-channel" | tr -d '\n')" = dev ]; then
+            ota_chan=dev
+        fi
+        case $ota_cur in
+            *-dev.*) [ "$ota_chan" = dev ] && ota_runtime_active=yes ;;
+            *) ota_runtime_active=yes ;;
+        esac
+    fi
+fi
 for image in "$device"/runtime/*.sqfs; do
     [ -f "$image" ] || continue
-    [ -d "${image%.sqfs}" ] || mkdir "${image%.sqfs}"
-    mount -t squashfs -o ro,nodev,nosuid "$image" "${image%.sqfs}" || say "cannot mount ${image##*/}"
+    target=${image%.sqfs}
+    [ -d "$target" ] || mkdir "$target"
+    if mount -t squashfs -o ro,nodev,nosuid "$image" "$target"; then
+        if [ -z "$ota_runtime_active" ] && [ "${image##*/}" = 1.sqfs ] && [ -d "$target/lib" ]; then
+            # 4-core parallel readahead of Launcher hot libraries while boot continues.
+            ( cat "$target/lib/libraylib.so.600" "$target/lib/libEGL.so.1" "$target/lib/libEGL_mesa.so.0" "$target/lib/libGLESv2.so.2" "$target/lib/libgbm.so.1" "$target/lib/libdrm.so.2" "$target/lib/libasound.so.2" ) </dev/null >/dev/null 2>&1 &
+            ( cat "$target/lib/libgallium"*.so* "$target/lib/dri/rockchip_dri.so" "$target/lib/dri/panfrost_dri.so" ) </dev/null >/dev/null 2>&1 &
+            ( cat "$target/lib/libLLVM"*.so* ) </dev/null >/dev/null 2>&1 &
+            ( cat "$target/lib/libc.so.6" "$target/lib/libm.so.6" "$target/lib/libz.so.1" "$target/lib/libzstd.so.1" "$target/lib/libexpat.so.1" ) </dev/null >/dev/null 2>&1 &
+        fi
+    else
+        say "cannot mount ${image##*/}"
+    fi
 done
-/usr/lib/gizlet/gizlet-runtime restore || say "cannot restore the selected runtime 1; using the card's runtime"
+need_restore_runtime=
+if [ -L "$device/runtime/1-current" ]; then
+    need_restore_runtime=yes
+else
+    for old_rt in "$device"/runtime/.runtime-1.??????; do
+        [ -d "$old_rt" ] && [ ! -L "$old_rt" ] && need_restore_runtime=yes && break
+    done
+fi
+if [ -n "$need_restore_runtime" ]; then
+    /usr/lib/gizlet/gizlet-runtime restore || say "cannot restore the selected runtime 1; using the card's runtime"
+fi
 : > /run/gizlet-data.ready
 step ready

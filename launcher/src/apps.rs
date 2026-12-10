@@ -692,6 +692,14 @@ impl Library {
     /// between reading its manifest and starting it; hand it to the app's
     /// process so it stays held until the app and its children exit.
     pub fn open_for_run(&self, id: &str) -> Result<(App, File), String> {
+        self.open_for_run_inner(id, true)
+    }
+
+    pub(crate) fn open_for_run_recovered(&self, id: &str) -> Result<(App, File), String> {
+        self.open_for_run_inner(id, false)
+    }
+
+    fn open_for_run_inner(&self, id: &str, recover: bool) -> Result<(App, File), String> {
         if !is_valid_id(id) {
             return Err(format!("{id:?} is not an app ID"));
         }
@@ -701,7 +709,9 @@ impl Library {
             }
         }
         let running = self.hold_running(&self.apps_dir(), id).map_err(|e| format!("cannot mark {id} running: {e}"))?;
-        self.recover_if_free();
+        if recover {
+            self.recover_if_free();
+        }
         let app = self.find(id).or_else(|_| self.get(id))?;
         if app.manifest.kind() != Kind::App {
             return Err(not_an_app(&app.manifest));
@@ -1218,7 +1228,7 @@ pub(crate) fn entry_command(library: &Library, entry: &Path) -> io::Result<std::
     cmd.env_remove(crate::sites::MIRROR_ENV);
     if cfg!(target_os = "linux") {
         if cfg!(feature = "gizlet-os") {
-            let _ = crate::bluetooth::sync_audio_output(&library.device_dir());
+            let _ = crate::bluetooth::sync_audio_output_if_needed(&library.device_dir());
         }
         let runtime = library.device_dir().join("runtime");
         let loader = if cfg!(feature = "gizlet-os") {

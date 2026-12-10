@@ -1,5 +1,5 @@
-use super::{linux::AudioVolume, Level};
-use gizlet_launcher::osd::{
+use crate::audio_volume::{AudioVolume, VolumeLevel};
+use crate::osd::{
     linux::HardwareOsd, Animator, Canvas, Layout, OutputKind, Phase, VolumeOsd,
 };
 use std::fs::{self, File};
@@ -98,7 +98,7 @@ struct Applied {
 impl VolumeState {
     fn apply(
         &mut self,
-        mixer: &mut dyn Level,
+        mixer: &mut dyn VolumeLevel,
         target: &AudioTarget,
         actions: impl IntoIterator<Item = KeyAction>,
     ) -> Result<Applied, String> {
@@ -202,7 +202,7 @@ impl JackSwitch {
 }
 
 fn detect_target(jack: &mut JackSwitch) -> AudioTarget {
-    if let Some(pcm) = gizlet_launcher::bluetooth::active_routed_pcm() {
+    if let Some(pcm) = crate::bluetooth::active_routed_pcm() {
         AudioTarget::Bluetooth(pcm.path)
     } else if jack.headphones_inserted() {
         AudioTarget::Headphone
@@ -329,7 +329,7 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
             if let (Some(osd), Some(buf)) = (osd_state, canvas.as_mut()) {
                 let key = (cur_layout.win_w, cur_layout.win_h, osd);
                 if rendered != Some(key) {
-                    gizlet_launcher::osd::render_volume_osd(buf, &cur_layout, osd);
+                    crate::osd::render_volume_osd(buf, &cur_layout, osd);
                     rendered = Some(key);
                     last_committed = None;
                 }
@@ -420,7 +420,7 @@ mod tests {
     use super::*;
 
     struct Mixer(f32);
-    impl Level for Mixer {
+    impl VolumeLevel for Mixer {
         fn get(&mut self) -> Option<f32> { Some(self.0) }
         fn set(&mut self, level: f32) -> Result<(), String> {
             self.0 = level;

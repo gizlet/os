@@ -108,6 +108,26 @@ impl Exit {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct PidFd(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl PidFd {
+    fn open(pid: u32) -> Option<Self> {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+        (fd >= 0).then(|| Self(fd as libc::c_int))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PidFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { libc::close(self.0) };
+        }
+    }
+}
+
 /// Runs `cmd` until it exits, ending it when the player asks.
 ///
 /// The app gets a process group of its own, in the terminal's foreground,
@@ -121,8 +141,14 @@ pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
     let foreground = Foreground::new(cmd)?;
     let _terminal = Terminal;
     let mut pad = pad::Pad::open();
-    let mut exit = Exit { armed: !pad.wait(Duration::ZERO).down };
+    let mut exit = Exit { armed: !pad.wait(Duration::ZERO, None).down };
     let mut child = spawn(cmd)?;
+    #[cfg(target_os = "linux")]
+    let pidfd = PidFd::open(child.id());
+    #[cfg(target_os = "linux")]
+    let exit_fd = pidfd.as_ref().map(|p| p.0);
+    #[cfg(not(target_os = "linux"))]
+    let exit_fd: Option<i32> = None;
     let mut termed: Option<Instant> = None;
     #[cfg(target_os = "linux")]
     let mut nested = false;
@@ -130,7 +156,10 @@ pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        let home = pad.wait(INPUT_WAIT);
+        let home = pad.wait(INPUT_WAIT, exit_fd);
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
         #[cfg(target_os = "linux")]
         {
             let was_nested = nested;
@@ -215,17 +244,23 @@ fn signal_group(child: &Child, signal: Signal) -> bool {
 }
 
 /// After the entry exits: ends what is left of its group, with SIGTERM, then
-/// SIGKILL once `KILL_AFTER` has passed since the first SIGTERM.
+/// SIGKILL once `KILL_AFTER` has passed since the first SIGTERM. Checks liveness
+/// immediately and backs off 5 → 10 → 20 ms to return to the Launcher fast.
 fn end_group(child: &Child, termed: Option<Instant>) {
     if !signal_group(child, Signal::Term) {
         return;
     }
+    if !alive(child) {
+        return;
+    }
     let deadline = termed.unwrap_or_else(Instant::now) + KILL_AFTER;
+    let mut backoff_ms: u64 = 5;
     while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(backoff_ms));
         if !alive(child) {
             return;
         }
+        backoff_ms = (backoff_ms * 2).min(20);
     }
     signal_group(child, Signal::Kill);
 }
@@ -270,62 +305,98 @@ fn presses_home(kind: u16, code: u16, value: i32) -> bool {
 
 #[cfg(target_os = "linux")]
 mod pad {
-    //! Every `/dev/input/event*` device, read for Home presses and asked
-    //! which buttons it holds down (`EVIOCGKEY`). An app that grabs a device
-    //! takes its events, so a tap shorter than the state polling interval
-    //! may be missed on that device. Devices are rescanned every two seconds
-    //! for hotplug.
+    //! `/dev/input/event*` devices capable of reporting `BTN_MODE` (Home), read
+    //! for Home presses and asked which buttons they hold down (`EVIOCGKEY`).
+    //! `/dev/input` directory `(mtime, ino)` is cached so gameplay incurs zero
+    //! periodic directory scans or unrelated `event*` opens; hotplug events
+    //! bump `/dev/input`'s mtime and trigger an immediate targeted rescan.
     use super::Home;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::PathBuf;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     const KEY_BYTES: usize = 0x300 / 8;
     /// `EVIOCGKEY(len)`: `_IOC(_IOC_READ, 'E', 0x18, len)`.
     const EVIOCGKEY: libc::c_ulong = (2 << 30) | ((KEY_BYTES as libc::c_ulong) << 16) | (0x45 << 8) | 0x18;
+    /// `EVIOCGBIT(EV_KEY, len)`: `_IOC(_IOC_READ, 'E', 0x20 + 1, len)`.
+    const EVIOCGBIT_KEY: libc::c_ulong = (2 << 30) | ((KEY_BYTES as libc::c_ulong) << 16) | (0x45 << 8) | 0x21;
+
+    fn dir_stamp() -> Option<(SystemTime, u64)> {
+        let meta = std::fs::metadata("/dev/input").ok()?;
+        Some((meta.modified().ok()?, meta.ino()))
+    }
+
+    fn supports_home(fd: libc::c_int) -> bool {
+        let mut bits = [0u8; KEY_BYTES];
+        let rc = unsafe { libc::ioctl(fd, EVIOCGBIT_KEY as _, bits.as_mut_ptr()) };
+        rc >= 0 && super::home_in_keys(&bits)
+    }
 
     #[derive(Default)]
     pub struct Pad {
         devices: HashMap<PathBuf, File>,
+        ignored: HashSet<PathBuf>,
+        dir_stamp: Option<(SystemTime, u64)>,
         scanned: Option<Instant>,
     }
 
     impl Pad {
         pub fn open() -> Pad {
             let mut pad = Pad::default();
-            pad.scan();
+            pad.scan(true);
             pad
         }
 
-        fn scan(&mut self) {
+        fn scan(&mut self, force: bool) {
             self.scanned = Some(Instant::now());
+            let stamp = dir_stamp();
+            if !force && stamp.is_some() && stamp == self.dir_stamp {
+                return;
+            }
+            self.dir_stamp = stamp;
+            self.ignored.clear();
             self.devices.retain(|path, _| path.exists());
             let Ok(dir) = std::fs::read_dir("/dev/input") else { return };
             for e in dir.flatten() {
                 let path = e.path();
-                if e.file_name().to_string_lossy().starts_with("event") && !self.devices.contains_key(&path) {
-                    if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path) {
+                if !e.file_name().to_string_lossy().starts_with("event")
+                    || self.devices.contains_key(&path)
+                    || self.ignored.contains(&path)
+                {
+                    continue;
+                }
+                if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path) {
+                    if supports_home(file.as_raw_fd()) {
                         self.devices.insert(path, file);
+                    } else {
+                        self.ignored.insert(path);
                     }
                 }
             }
         }
 
-        /// Waits up to `timeout` for input, then returns what Home did on
-        /// any device.
-        pub fn wait(&mut self, timeout: Duration) -> Home {
-            let mut fds: Vec<libc::pollfd> =
-                self.devices.values().map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
+        /// Waits up to `timeout` for input or child exit (`exit_fd`), then
+        /// returns what Home did on any `BTN_MODE`-capable device.
+        pub fn wait(&mut self, timeout: Duration, exit_fd: Option<libc::c_int>) -> Home {
+            let mut fds: Vec<libc::pollfd> = Vec::with_capacity(self.devices.len() + usize::from(exit_fd.is_some()));
+            for f in self.devices.values() {
+                fds.push(libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            }
+            if let Some(pfd) = exit_fd {
+                fds.push(libc::pollfd { fd: pfd, events: libc::POLLIN, revents: 0 });
+            }
             if fds.is_empty() {
-                std::thread::sleep(timeout);
+                if !timeout.is_zero() {
+                    std::thread::sleep(timeout);
+                }
             } else {
                 unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout.as_millis() as libc::c_int) };
             }
             if self.scanned.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-                self.scan();
+                self.scan(false);
             }
             let mut home = Home::default();
             let mut gone = Vec::new();
@@ -345,8 +416,11 @@ mod pad {
                 }
                 home.down |= super::home_in_keys(&bits);
             }
-            for path in gone {
-                self.devices.remove(&path);
+            if !gone.is_empty() {
+                self.dir_stamp = None;
+                for path in gone {
+                    self.devices.remove(&path);
+                }
             }
             home
         }
@@ -387,8 +461,10 @@ mod pad {
             Pad
         }
 
-        pub fn wait(&mut self, timeout: Duration) -> Home {
-            std::thread::sleep(timeout);
+        pub fn wait(&mut self, timeout: Duration, _exit_fd: Option<i32>) -> Home {
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout);
+            }
             Home::default()
         }
     }

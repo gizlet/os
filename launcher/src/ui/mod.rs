@@ -361,6 +361,18 @@ impl Ui {
         self.art.has_pending() || self.tiles.has_pending() || self.carousel.has_pending()
     }
 
+    /// Pre-uploads fonts, `ShapeAtlas`, `TileMasks`, visible Home icons, and
+    /// initial 3D carousel FBOs while `gizlet-splash` animates on `/dev/fb0`
+    /// under `GIZLET_DEFER_CRTC=1`, eliminating the post-splash black gap.
+    pub fn prewarm_for_boot(&mut self, p: &mut Painter, app: &mut App) {
+        self.prepare_frame(p, app, 0.0, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
+        while self.has_pending() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.prepare_frame(p, app, 0.0, None);
+        }
+    }
+
     /// Runs strictly BEFORE `BeginDrawing()`:
     /// 1. Prunes removed local icons when `app.apps_revision` changes and uploads ≤ 2 decoded textures.
     /// 2. Prewarms visible page & overlay text and flushes incremental font glyphs.

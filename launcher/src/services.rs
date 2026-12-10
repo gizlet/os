@@ -1110,9 +1110,19 @@ impl Library {
     /// dropped, for running its settings program; it waits while an update
     /// holds the lock, and refuses a service without settings.
     pub fn open_settings(&self, id: &str) -> Result<(App, File), String> {
+        self.open_settings_inner(id, true)
+    }
+
+    pub(crate) fn open_settings_recovered(&self, id: &str) -> Result<(App, File), String> {
+        self.open_settings_inner(id, false)
+    }
+
+    fn open_settings_inner(&self, id: &str, recover: bool) -> Result<(App, File), String> {
         // An update cut short is finished first, so its settings never run unconfirmed
         // and a service it moved aside is found again.
-        self.recover_if_free();
+        if recover {
+            self.recover_if_free();
+        }
         self.find_service(id)?;
         let path = self.settings_lock(id);
         let file = loop {
