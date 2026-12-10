@@ -9,6 +9,10 @@ Keeping WIN1 out of DRM userspace avoids DRM_MASTER conflicts and prevents
 atomic KMS clients (such as flutter-pi) from disabling the overlay while
 leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 
+The overlay can cover the whole panel, up to 1024x768, so the system menu
+can sit above any app. Its two buffers are sized to the panel when the
+device is first opened (2.4 MiB at 640x480, 6 MiB at 1024x768).
+
 --- a/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
 +++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
 @@ -4,10 +4,18 @@
@@ -30,13 +34,14 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  #include <linux/kernel.h>
  #include <linux/log2.h>
  #include <linux/module.h>
-@@ -136,6 +144,56 @@
+@@ -136,6 +144,59 @@
  	struct vop *vop;
  };
  
 +#define GIZLET_OSD_MAGIC		'G'
-+#define GIZLET_OSD_MAX_W		448U
-+#define GIZLET_OSD_MAX_H		128U
++/* The largest panel the overlay covers whole; buffers follow the panel. */
++#define GIZLET_OSD_MAX_W		1024U
++#define GIZLET_OSD_MAX_H		768U
 +#define GIZLET_OSD_BUF_COUNT		2U
 +#define GIZLET_OSD_MAX_COORD		4096
 +
@@ -72,6 +77,8 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +	struct vop *vop;
 +	struct file *owner;
 +	struct rockchip_gem_object *rk_obj;
++	u32 max_w;
++	u32 max_h;
 +	u32 stride;
 +	u32 buf_size;
 +	bool registered;
@@ -87,7 +94,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  struct rockchip_rgb;
  struct vop {
  	struct drm_crtc crtc;
-@@ -185,6 +243,23 @@
+@@ -185,6 +246,23 @@
  	/* optional internal rgb encoder */
  	struct rockchip_rgb *rgb;
  
@@ -111,7 +118,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  	struct vop_win win[];
  };
  
-@@ -617,6 +692,65 @@
+@@ -617,6 +695,65 @@
  	vop->win_enabled &= ~BIT(VOP_WIN_TO_INDEX(vop_win));
  }
  
@@ -177,7 +184,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  static int vop_enable(struct drm_crtc *crtc, struct drm_crtc_state *old_state)
  {
  	struct vop *vop = to_vop(crtc);
-@@ -687,7 +821,7 @@
+@@ -687,7 +824,7 @@
  	/*
  	 * At here, vop clock & iommu is enable, R/W vop regs would be safe.
  	 */
@@ -186,7 +193,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  
  	spin_lock(&vop->reg_lock);
  
-@@ -765,7 +899,8 @@
+@@ -765,7 +902,8 @@
  
  	vop_dsp_hold_valid_irq_disable(vop);
  
@@ -196,7 +203,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  
  	/*
  	 * vop standby complete, so iommu detach is safe.
-@@ -1491,6 +1626,16 @@
+@@ -1491,6 +1629,16 @@
  	clk_set_rate(vop->dclk, adjusted_mode->clock * 1000);
  
  	VOP_REG_SET(vop, common, standby, 0);
@@ -213,7 +220,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  	mutex_unlock(&vop->vop_lock);
  
  	/*
-@@ -1785,6 +1930,9 @@
+@@ -1785,6 +1933,9 @@
  
  	if (test_and_clear_bit(VOP_PENDING_FB_UNREF, &vop->pending))
  		drm_flip_work_commit(&vop->fb_unref_work, system_dfl_wq);
@@ -223,7 +230,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  }
  
  static irqreturn_t vop_isr(int irq, void *data)
-@@ -1934,6 +2082,12 @@
+@@ -1934,6 +2085,12 @@
  		if (win_data->type != DRM_PLANE_TYPE_OVERLAY)
  			continue;
  
@@ -236,7 +243,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  		ret = drm_universal_plane_init(vop->drm_dev, &vop_win->base,
  					       possible_crtcs,
  					       &vop_plane_funcs,
-@@ -1963,6 +2117,8 @@
+@@ -1963,6 +2120,8 @@
  
  	init_completion(&vop->dsp_hold_completion);
  	init_completion(&vop->line_flag_completion);
@@ -245,7 +252,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  	crtc->port = port;
  
  	ret = drm_self_refresh_helper_init(crtc);
-@@ -1976,6 +2132,10 @@
+@@ -1976,6 +2135,10 @@
  err_cleanup_crtc:
  	drm_crtc_cleanup(crtc);
  err_cleanup_planes:
@@ -256,7 +263,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  	list_for_each_entry_safe(plane, tmp, &drm_dev->mode_config.plane_list,
  				 head)
  		drm_plane_cleanup(plane);
-@@ -2193,7 +2353,345 @@
+@@ -2193,7 +2356,360 @@
  	return ret;
  }
  EXPORT_SYMBOL(rockchip_drm_wait_vact_end);
@@ -298,15 +305,32 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +		goto out;
 +	}
 +	if (!osd->rk_obj) {
-+		unsigned int total = GIZLET_OSD_BUF_COUNT * osd->buf_size;
 +		struct rockchip_gem_object *rk_obj;
++		u32 w = GIZLET_OSD_MAX_W, h = GIZLET_OSD_MAX_H;
++		u32 stride, buf_size;
 +
-+		rk_obj = rockchip_gem_create_object(vop->drm_dev, total, true);
++		/* As large as the panel, once its mode is known. */
++		spin_lock(&vop->reg_lock);
++		if (vop->osd_hdisplay && vop->osd_vdisplay) {
++			w = min_t(u32, ALIGN(vop->osd_hdisplay, 4), GIZLET_OSD_MAX_W);
++			h = min_t(u32, ALIGN(vop->osd_vdisplay, 4), GIZLET_OSD_MAX_H);
++		}
++		spin_unlock(&vop->reg_lock);
++		stride = w * 4;
++		buf_size = PAGE_ALIGN(stride * h);
++
++		rk_obj = rockchip_gem_create_object(vop->drm_dev,
++						    GIZLET_OSD_BUF_COUNT * buf_size,
++						    true);
 +		if (IS_ERR(rk_obj)) {
 +			ret = PTR_ERR(rk_obj);
 +			goto out;
 +		}
 +		osd->rk_obj = rk_obj;
++		osd->max_w = w;
++		osd->max_h = h;
++		osd->stride = stride;
++		osd->buf_size = buf_size;
 +	}
 +	if (osd->rk_obj->kvaddr)
 +		memset(osd->rk_obj->kvaddr, 0, osd->rk_obj->base.size);
@@ -431,11 +455,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +	switch (cmd) {
 +	case GIZLET_OSD_IOC_GET_INFO: {
 +		struct gizlet_osd_info info = {
-+			.max_w = GIZLET_OSD_MAX_W,
-+			.max_h = GIZLET_OSD_MAX_H,
-+			.stride = osd->stride,
 +			.buf_count = GIZLET_OSD_BUF_COUNT,
-+			.buf_size = osd->buf_size,
 +			.format = DRM_FORMAT_ARGB8888,
 +		};
 +
@@ -445,6 +465,10 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +			mutex_unlock(&osd->lock);
 +			return -ENODEV;
 +		}
++		info.max_w = osd->max_w;
++		info.max_h = osd->max_h;
++		info.stride = osd->stride;
++		info.buf_size = osd->buf_size;
 +		mutex_lock(&vop->vop_lock);
 +		info.crtc_w = vop->osd_hdisplay;
 +		info.crtc_h = vop->osd_vdisplay;
@@ -478,7 +502,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +		mutex_lock(&vop->vop_lock);
 +		if (req.buf_idx >= GIZLET_OSD_BUF_COUNT ||
 +		    req.w == 0 || req.h == 0 ||
-+		    req.w > GIZLET_OSD_MAX_W || req.h > GIZLET_OSD_MAX_H ||
++		    req.w > osd->max_w || req.h > osd->max_h ||
 +		    (req.w & 3) || (req.h & 3) ||
 +		    req.x < 0 || req.y < 0 ||
 +		    req.x > GIZLET_OSD_MAX_COORD || req.y > GIZLET_OSD_MAX_COORD ||
@@ -554,8 +578,6 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
 +	kref_init(&osd->ref);
 +	mutex_init(&osd->lock);
 +	osd->vop = vop;
-+	osd->stride = GIZLET_OSD_MAX_W * 4;
-+	osd->buf_size = PAGE_ALIGN(osd->stride * GIZLET_OSD_MAX_H);
 +	osd->miscdev.minor = MISC_DYNAMIC_MINOR;
 +	osd->miscdev.name = "gizlet-osd";
 +	osd->miscdev.fops = &gizlet_osd_fops;
@@ -602,7 +624,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  static int vop_bind(struct device *dev, struct device *master, void *data)
  {
  	struct platform_device *pdev = to_platform_device(dev);
-@@ -2216,6 +2714,7 @@
+@@ -2216,6 +2732,7 @@
  	vop->dev = dev;
  	vop->data = vop_data;
  	vop->drm_dev = drm_dev;
@@ -610,7 +632,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  	dev_set_drvdata(dev, vop);
  
  	vop_win_init(vop);
-@@ -2279,10 +2778,15 @@
+@@ -2279,10 +2796,15 @@
  	}
  
  	rockchip_drm_dma_init_device(drm_dev, dev);
@@ -626,7 +648,7 @@ leaving WIN0 (primary, scaling/NV12) and WIN2 (cursor) intact for apps.
  	pm_runtime_disable(&pdev->dev);
  	vop_destroy_crtc(vop);
  	return ret;
-@@ -2292,6 +2796,8 @@
+@@ -2292,6 +2814,8 @@
  {
  	struct vop *vop = dev_get_drvdata(dev);
  
