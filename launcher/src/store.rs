@@ -1231,6 +1231,13 @@ impl Store {
         // a file replaced at `file` meanwhile (Files writes there too) is never installed as this release.
         let dir = self.dir.join("downloads");
         fs::create_dir_all(&dir).map_err(other)?;
+        // Copies an install cut short left (a power loss, the service stopped) go first; a Store
+        // download, which also holds the lock, deletes them too.
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("wifi-") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
         let copy = dir.join(format!("wifi-{sha256}.gzl"));
         let installed = (|| {
             if copy_hashed(file, &copy).map_err(other)? != sha256 {
@@ -1967,6 +1974,10 @@ mod tests {
         // From a file first: no record.
         store.install_file(&library, &pkg).unwrap();
         assert!(store.origin(id).is_none());
+        // What an install cut short left goes with the next one.
+        let downloads = dir.join("prefix/device/store/downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::write(downloads.join(format!("wifi-{}.gzl", "e".repeat(64))), b"left by a power loss").unwrap();
         let theirs = FileOrigin { repo: "github.com/them/hello".into(), repository_id: Some(7), version: version.clone(), sha256: sha256.to_uppercase(), ..FileOrigin::default() };
         store.install_file_from(&library, &pkg, &theirs).unwrap();
         let origin = store.origin(id).unwrap();
