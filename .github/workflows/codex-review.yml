@@ -44,5 +44,12 @@ jobs:
         layout, and storage contract regressions, hermeticity and reproducibility
         of Bazel rules, shell script correctness under BusyBox, and changes that
         could leave a device unbootable or lose user data on the data partition.
+        Installs replace by app ID on purpose: a package whose ID is already
+        installed replaces it, even when the installed copy came from another
+        Store repository, a renamed repository or a file. Saves and app data are
+        kept and the install overwrites the app's origins.json record, which only
+        says where the installed copy came from. Do not report the absence of
+        repository-ownership or same-ID conflict checks on installs (Store, card
+        inbox, Wi-Fi /api/install) as a finding.
     secrets:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

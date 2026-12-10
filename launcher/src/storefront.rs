@@ -1365,15 +1365,16 @@ impl Storefront {
         // Servers from before channels do not say what each offers: the page then offers none.
         let channels = detail.data.ready().and_then(|d| d.summary.channels.as_ref());
         let dev_only = channels.is_some_and(|c| c.dev_only());
+        // The page describes the newest stable release, else the newest dev one: a newer dev
+        // release may have a package for this device when that one does not, so the channel
+        // can still be chosen and Install asks the Store on dev.
+        let available = detail.data.ready().is_none_or(|d| d.package_here().is_some());
+        let dev_newer = channels.is_some_and(|c| c.dev.is_some() && !c.dev_only());
+        let channel = self.detail_channel();
+        let installable = available || (dev_newer && channel == Channel::Dev);
         let Some(kind) = installed else {
-            // The page describes the newest stable release, else the newest dev one: a newer dev
-            // release may have a package for this device when that one does not, so the channel
-            // can still be chosen and Install asks the Store on dev.
-            let available = detail.data.ready().is_none_or(|d| d.package_here().is_some());
-            let dev_newer = channels.is_some_and(|c| c.dev.is_some() && !c.dev_only());
-            let channel = self.detail_channel();
             let mut offers = Vec::new();
-            if available || (dev_newer && channel == Channel::Dev) {
+            if installable {
                 offers.push(Offer::Install(channel));
             }
             if channels.is_some() && (available || dev_newer) {
@@ -1385,6 +1386,10 @@ impl Storefront {
         let origin = self.origins.get(&summary.id).filter(|o| o.repo.eq_ignore_ascii_case(&detail.repo));
         if let Some(update) = self.updates.iter().find(|u| u.id == summary.id && u.has_update()).filter(|_| origin.is_some()) {
             offers.push(Offer::Update(update.version.clone().unwrap_or_default(), update.is_downgrade()));
+        }
+        // Installed from a file or another repository: installing from here replaces it, saves kept.
+        if origin.is_none() && installable && summary.is_service() == (kind == Kind::Service) {
+            offers.push(Offer::Install(channel));
         }
         offers.push(if kind == Kind::Service { Offer::Manage } else { Offer::Open });
         offers.push(Offer::Uninstall);
@@ -1859,9 +1864,11 @@ mod tests {
         let mut s = front();
         s.open("github.com/o/a", Some(card("a")));
         assert_eq!(s.offers(None), [Offer::Install(Channel::Stable)]);
-        // Installed from a file: open it or remove it, but no update from here.
-        assert_eq!(s.offers(Some(Kind::App)), [Offer::Open, Offer::Uninstall]);
+        // Installed from a file: no update from here, but installing from here replaces it.
+        assert_eq!(s.offers(Some(Kind::App)), [Offer::Install(Channel::Stable), Offer::Open, Offer::Uninstall]);
         assert!(s.other_source(Some(Kind::App)));
+        // As a service, which this app does not replace: open or remove it.
+        assert_eq!(s.offers(Some(Kind::Service)), [Offer::Manage, Offer::Uninstall]);
         s.origins.insert("dev.a".into(), serde_json::from_value(serde_json::json!({ "repo": "github.com/o/a", "version": "1.0.0", "tag": "v1.0.0", "sha256": "0" })).unwrap());
         s.updates = vec![serde_json::from_value(serde_json::json!({
             "repo": "github.com/o/a", "id": "dev.a", "installed": "1.0.0", "status": "update", "version": "1.1.0",

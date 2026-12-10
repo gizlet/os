@@ -17,9 +17,10 @@
 //! - an uninstall removes the app or service as `gizlet uninstall` does, and
 //!   every profile keeps its data of it;
 //! - an install checks the file's size and SHA-256, then everything
-//!   `gizlet install` checks. A Store package, one that names its `repo`,
-//!   `repository_id` and `channel`, replaces only what that repository
-//!   installed and is recorded as installed from it, as a Store install is.
+//!   `gizlet install` checks, and replaces what is installed with its ID,
+//!   wherever that came from; every profile keeps its saves. A Store package,
+//!   one that names its `repo`, `repository_id` and `channel`, is recorded as
+//!   installed from it, as a Store install is, over any earlier record.
 //!   With `favorite` it is starred on the Home of the profile the boot mounts,
 //!   through that profile's `launcher/inbox-stars`, which the Launcher takes in;
 //!   an install that cannot be starred is done with the code `star`;
@@ -101,7 +102,8 @@ pub enum Code {
     Tier,
     /// The package holds another ID than the plan says.
     Id,
-    /// The ID is installed from another repository, or from a file.
+    /// The ID was installed from another repository, or from a file. No longer reported: an install
+    /// replaces what has its ID, wherever it came from. Kept so results written before still read.
     Origin,
     /// A system update's signature does not verify.
     Signature,
@@ -874,7 +876,6 @@ impl Applier<'_> {
 /// Why the Store did not install or uninstall something.
 fn classify(error: &store::Error) -> Failure {
     match error {
-        store::Error::OtherSource { .. } | store::Error::RepositoryChanged { .. } => Failure::rejected(Code::Origin, error.to_string()),
         store::Error::Other(message) => {
             let code = if message.contains("is running; quit it first") || message.contains("are open; close them first") {
                 return Failure::deferred(Code::Running, message.clone());

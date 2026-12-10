@@ -691,8 +691,40 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     // The same package again is an update; a file that is not a package is refused with why.
     std::fs::write(home.join("again.gzl"), package("dev.example.remote", "Remote Test", "1.1.0")).unwrap();
     let again = request(port, "POST", "/api/install", &[], format!(r#"{{"path":{}}}"#, serde_json::json!(home.join("again.gzl"))).as_bytes(), None).unwrap().json();
-    assert_eq!((again["version"].as_str(), again["updated"].as_bool()), (Some("1.1.0"), Some(true)));
+    assert_eq!((again["version"].as_str(), again["updated"].as_bool(), again["origin_recorded"].as_bool()), (Some("1.1.0"), Some(true), Some(false)));
     assert!(home.join("again.gzl").exists(), "a package elsewhere stays");
+    // With the Store release a computer downloaded it as, the handheld records where it came from.
+    let origins = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(prefix.join("device/store/origins.json")).unwrap()).unwrap() };
+    let install_from = |name: &str, version: &str, origin: serde_json::Value| {
+        let pkg = package("dev.example.remote", "Remote Test", version);
+        std::fs::write(home.join(name), &pkg).unwrap();
+        let mut origin = origin;
+        origin["version"] = version.into();
+        origin["sha256"] = sha256_hex(&pkg).into();
+        let body = serde_json::json!({ "path": home.join(name), "origin": origin });
+        request(port, "POST", "/api/install", &[], body.to_string().as_bytes(), None).unwrap()
+    };
+    let theirs = install_from("theirs.gzl", "1.2.0", serde_json::json!({ "repo": "github.com/them/remote", "repository_id": 7, "tag": "v1.2.0", "channel": "dev" }));
+    assert_eq!(theirs.status, 200, "{}", String::from_utf8_lossy(&theirs.body));
+    assert_eq!((theirs.json()["updated"].as_bool(), theirs.json()["origin_recorded"].as_bool()), (Some(true), Some(true)));
+    let record = &origins()["dev.example.remote"];
+    assert_eq!((record["repo"].as_str(), record["repository_id"].as_u64(), record["version"].as_str(), record["channel"].as_str()), (Some("github.com/them/remote"), Some(7), Some("1.2.0"), Some("dev")));
+    // Another repository's release with the same ID replaces it, and its record replaces theirs.
+    let mine = install_from("mine.gzl", "1.3.0", serde_json::json!({ "repo": "gizlet.io/me/remote", "repository_id": 1_000_000_000_001u64 }));
+    assert_eq!((mine.status, mine.json()["origin_recorded"].as_bool()), (200, Some(true)));
+    let record = &origins()["dev.example.remote"];
+    assert_eq!((record["repo"].as_str(), record["repository_id"].as_u64(), record["tag"].as_str(), record["channel"].as_str()), (Some("gizlet.io/me/remote"), Some(1_000_000_000_001), Some("v1.3.0"), Some("stable")));
+    // An origin that does not describe the package installs nothing.
+    let pkg = package("dev.example.remote", "Remote Test", "1.4.0");
+    std::fs::write(home.join("wrong.gzl"), &pkg).unwrap();
+    let body = serde_json::json!({ "path": home.join("wrong.gzl"), "origin": { "repo": "github.com/them/remote", "version": "1.3.9", "sha256": sha256_hex(&pkg) } });
+    let wrong = request(port, "POST", "/api/install", &[], body.to_string().as_bytes(), None).unwrap();
+    assert_eq!(wrong.status, 422, "{}", String::from_utf8_lossy(&wrong.body));
+    assert_eq!(origins()["dev.example.remote"]["repo"].as_str(), Some("gizlet.io/me/remote"));
+    // A file without one replaces it too, and takes the record away.
+    let file = request(port, "POST", "/api/install", &[], format!(r#"{{"path":{}}}"#, serde_json::json!(home.join("again.gzl"))).as_bytes(), None).unwrap().json();
+    assert_eq!((file["version"].as_str(), file["origin_recorded"].as_bool()), (Some("1.1.0"), Some(false)));
+    assert!(origins().get("dev.example.remote").is_none());
     std::fs::write(home.join("broken.gzl"), b"PK not really").unwrap();
     let broken = request(port, "POST", "/api/install", &[], format!(r#"{{"path":{}}}"#, serde_json::json!(home.join("broken.gzl"))).as_bytes(), None).unwrap();
     assert_eq!((broken.status, broken.json()["code"].as_str()), (422, Some("failed")));
