@@ -185,24 +185,34 @@ def check_boot_selection(commands, work, files, profiles, root_option):
     shell = """
 setenv() { export "$1=$2"; }
 env() { :; }
-save() { [ "$1 $2" = "mmc 1:1" ] || exit 1; }
+gizlet_log() { [ "$#" -eq 2 ] && [ "$1" = "$gizlet_log" ] || exit 1; export "gizlet_stage=$2" "filesize=400"; }
+gizlet_save_emmc() { echo "save-emmc"; }
+fdt() { echo "fdt $*"; }
+save() { [ "$1 $2" = "mmc 1:1" ] && [ -n "$5" ] || exit 1; }
 available() { [ "$1" != "$missing" ] && [ -f "$1" ]; }
 test() {
     if [ "$1" != -e ]; then [ "$@" ]; return; fi
     [ "$2 $3" = "mmc 1:1" ] || exit 1
     case "$4" in
         force-*) [ "$override" = "$4" ] ;;
+        diag-safe) [ "$diag_safe" = "1" ] ;;
         *) available "$4" ;;
     esac
 }
 fatload() { [ "$1 $2" = "mmc 1:1" ] || exit 1; available "$4" || return 1; echo "load $3 $4"; }
 booti() { echo "boot $gizlet_selection $bootargs"; exit 0; }
-override=$1; missing=$2
+override=$1; missing=$2; diag_safe=$3
 """
     fallback = profiles[0]
     fallback_override = "force-" + fallback["dtb"].removesuffix(".dtb")
     assert "root=" + fallback["root"] == root_option
     cases = [({"hwrev": rev}, "", "", fallback, "fallback") for rev in ("unknown", "", "rg351v", "v00")]
+    cases.extend([
+        ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "8g", "gizlet_lcd_rst": "d3"},
+         "", "", fallback, "fallback"),
+        ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "4g", "gizlet_lcd_rst": "b7"},
+         "", "", fallback, "fallback"),
+    ])
     for profile in profiles:
         cases.extend([(profile["detect"], "", "", profile, profile["name"]),
                       (profile["detect"], fallback_override, "", fallback, "override"),
@@ -214,19 +224,50 @@ override=$1; missing=$2
                 ({"hwrev": "v00"}, variant_override, profile["dtb"], fallback, "fallback"),
             ])
     for signals, override, missing, profile, selection in cases:
-        result = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", override, missing],
+        result = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", override, missing, "0"],
                                 cwd=work, env=signals, check=True, capture_output=True, text=True)
         if missing == fallback["dtb"]:
-            assert result.stdout.splitlines() == [f"load 0x09000000 {files['kernel']}", "load-failed"], result.stdout
+            assert result.stdout.splitlines() == ["save-emmc", f"load 0x09000000 {files['kernel']}", "load-failed"], result.stdout
             continue
-        assert result.stdout.splitlines()[-3:] == [
+        assert result.stdout.splitlines() == [
+            "save-emmc",
             f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {profile['dtb']}",
             f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={profile['root']} rootfstype=squashfs rootwait ro",
         ], (signals, override, result.stdout)
+    # diag-safe disables cpufreq-dt and locks TF1 (/mmc@ff370000) to 3.3 V before booti.
+    safe = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "", "1"],
+                          cwd=work, env=fallback["detect"], check=True, capture_output=True, text=True)
+    assert safe.stdout.splitlines() == [
+        "save-emmc",
+        f"load 0x09000000 {files['kernel']}",
+        f"load 0x01f00000 {fallback['dtb']}",
+        "fdt addr 0x01f00000",
+        "fdt resize 4096",
+        "fdt rm /mmc@ff370000 sd-uhs-sdr104",
+        "fdt rm /mmc@ff370000 sd-uhs-sdr50",
+        "fdt rm /mmc@ff370000 sd-uhs-sdr25",
+        "fdt rm /mmc@ff370000 sd-uhs-sdr12",
+        "fdt set /mmc@ff370000 no-1-8-v",
+        f"boot {fallback['name']} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={fallback['root']} rootfstype=squashfs rootwait ro initcall_blacklist=cpufreq_dt_platdev_init",
+    ], safe.stdout
 
 
 def main():
-    image, bl31, trust_pin, boot_cmd, config, *validators = sys.argv[1:]
+    image, bl31, trust_pin, boot_cmd, config, *rest = sys.argv[1:]
+    diag_test = None
+    diag_patch = None
+    validators = []
+    idx = 0
+    while idx < len(rest):
+        if rest[idx] == "--diag-test" and idx + 1 < len(rest):
+            diag_test = Path(rest[idx + 1])
+            idx += 2
+        elif rest[idx] == "--diag-patch" and idx + 1 < len(rest):
+            diag_patch = Path(rest[idx + 1])
+            idx += 2
+        else:
+            validators.append(rest[idx])
+            idx += 1
     image, bl31, trust_pin, boot_cmd = map(Path, (image, bl31, trust_pin, boot_cmd))
     config = json.loads(config)
     work = Path(tempfile.mkdtemp(prefix="card-test-"))
@@ -298,6 +339,18 @@ def main():
     for i, (_, addr, data) in enumerate(segments):
         print(f"  BL31[{i}] physical={addr:#010x} bytes={len(data)}")
     check_regressions(trust, segments, golden, script, commands)
+    if diag_test is not None and diag_patch is not None:
+        result = subprocess.run(
+            ["/bin/sh", str(diag_test), str(diag_patch)],
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, (
+            f"diag parser test failed (rc={result.returncode}):\n"
+            f"{result.stdout}{result.stderr}"
+        )
+        print(result.stdout.strip())
     for overlay in config.get("overlays", []):
         name = overlay["file"]
         run("mcopy", "-i", work / "boot.vfat", "::" + name, work / name)

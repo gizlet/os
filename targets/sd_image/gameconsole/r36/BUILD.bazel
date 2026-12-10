@@ -97,6 +97,8 @@ rockchip_card_test(
     bl31 = _BOARD + "bl31",
     boot_command = _BOARD + "boot/boot.cmd",
     card = R36_CARD,
+    diag_parser_test = _BOARD + "boot/diag_parser_test.sh",
+    diag_patch = _BOARD + "boot/gizlet_diag.patch",
     validators = [_BOARD + variant_file(p, "verify.py") for p in VARIANTS],
     image = ":gizlet-os-r36",
     tags = ["manual"],

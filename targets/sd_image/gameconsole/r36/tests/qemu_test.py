@@ -2359,7 +2359,8 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.stop()
     log = subprocess.run(["mtype", "-i", f"{private}@@{parts['boot'][1]}", "::gizlet.log"],
                          check=True, capture_output=True, text=True).stdout
-    for marker in ("== Gizlet OS boot log", "== Gizlet OS services", "data mounts ready", "gizlet-mount-data exit 0", "Linux version",
+    for marker in ("== Gizlet OS diag summary", "os_version=", "mem_total_kb=",
+                   "== Gizlet OS boot log", "== Gizlet OS services", "data mounts ready", "gizlet-mount-data exit 0", "Linux version",
                    "gizlet-mount-data steps: start="):
         assert marker in log, f"gizlet.log lacks {marker!r}"
     print(next(line for line in log.splitlines() if line.startswith("gizlet-mount-data steps:")))
