@@ -158,10 +158,10 @@ exec {} "$@"
     fs::set_permissions(bin.join("curl"), fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn cli(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+fn cli(root: &Path, origin: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
     let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap_or_default());
     let mut command = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
-    command.args(args).env("GIZLET_PREFIX", root).env("PATH", path).env_remove("GIZLET_MIRROR");
+    command.args(args).env("GIZLET_PREFIX", root).env("PATH", path).env("GIZLET_MIRROR", origin);
     command.envs(env.iter().copied()).output().unwrap()
 }
 
@@ -172,6 +172,7 @@ fn signing_in_names_the_device_and_its_downloads() {
     fs::create_dir_all(&dir.0).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
     fake_curl(&dir.0.join("bin"), port);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let forgotten = Arc::new(AtomicBool::new(false));
@@ -181,7 +182,7 @@ fn signing_in_names_the_device_and_its_downloads() {
     let requests = |path: &str| seen.lock().unwrap().iter().filter(|s| s.path.starts_with(path)).cloned().collect::<Vec<_>>();
     let store = dir.0.join("device/store");
 
-    let login = cli(&dir.0, &["store", "login"], &[]);
+    let login = cli(&dir.0, &origin, &["store", "login"], &[]);
     let out = String::from_utf8_lossy(&login.stdout);
     assert!(login.status.success(), "{login:?}");
     assert!(out.contains("open https://gizlet.io/device and enter the code ABCD2345"), "{out}");
@@ -205,7 +206,7 @@ fn signing_in_names_the_device_and_its_downloads() {
         assert_eq!(fs::metadata(&session).unwrap().permissions().mode() & 0o777, 0o600);
     }
     let account: serde_json::Value = serde_json::from_slice(&fs::read(store.join("account.json")).unwrap()).unwrap();
-    assert_eq!(account["origin"], "https://gizlet.io");
+    assert_eq!(account["origin"], origin);
     assert_eq!(account["expires_at"], 4_071_006_245u64, "when the site said the session ends");
     // Signed in, the device tells its account what it is, as Settings → System shows it.
     let this_device = serde_json::to_value(gizlet_launcher::store::DeviceInfo::detect()).unwrap();
@@ -218,15 +219,15 @@ fn signing_in_names_the_device_and_its_downloads() {
         }).collect::<Vec<_>>()
     };
     assert_eq!(reports(), ["Bearer session-1"]);
-    let again = cli(&dir.0, &["store", "login"], &[]);
-    assert!(String::from_utf8_lossy(&again.stdout).contains("signed in to https://gizlet.io as Mae"), "{again:?}");
+    let again = cli(&dir.0, &origin, &["store", "login"], &[]);
+    assert!(String::from_utf8_lossy(&again.stdout).contains(&format!("signed in to {origin} as Mae")), "{again:?}");
     assert_eq!(requests("/api/v1/auth/device/code").len(), 1);
     // Checking the session tells it again.
     assert_eq!(reports(), ["Bearer session-1"; 2]);
 
     // The packages are not ones, so installing fails after the download, which is what this is about.
     for repo in ["github.com/fixture/b", "github.com/fixture/c", "github.com/fixture/d"] {
-        let install = cli(&dir.0, &["store", "install", repo], &[]);
+        let install = cli(&dir.0, &origin, &["store", "install", repo], &[]);
         assert!(!install.status.success(), "{install:?}");
         let error = String::from_utf8_lossy(&install.stderr);
         assert!(!error.contains("cannot reach") && !error.contains("download failed"), "{repo}: {error}");
@@ -244,27 +245,27 @@ fn signing_in_names_the_device_and_its_downloads() {
     // Only downloads carry the session; the API is asked anonymously.
     assert!(requests("/api/v1/gizlets/").iter().all(|r| !r.headers.contains_key("authorization")));
 
-    let logout = cli(&dir.0, &["store", "logout"], &[]);
+    let logout = cli(&dir.0, &origin, &["store", "logout"], &[]);
     assert!(logout.status.success(), "{logout:?}");
     let out = &requests("/api/v1/auth/sign-out")[0];
     assert_eq!(out.headers.get("authorization").map(String::as_str), Some("Bearer session-1"));
-    assert_eq!(out.headers.get("origin").map(String::as_str), Some("https://gizlet.io"));
+    assert_eq!(out.headers.get("origin").map(String::as_str), Some(origin.as_str()));
     assert!(!session.exists() && !store.join("account.json").exists());
     assert!(fs::read_dir(&store).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".ending")), "the session set aside was ended and deleted");
     assert_eq!(fs::read_to_string(store.join("device-id")).unwrap(), id);
     assert_eq!(reports().len(), 2, "signed out, the device says nothing");
 
-    let after = cli(&dir.0, &["store", "install", "github.com/fixture/b"], &[]);
+    let after = cli(&dir.0, &origin, &["store", "install", "github.com/fixture/b"], &[]);
     assert!(!after.status.success(), "{after:?}");
     let last = requests("/assets/github.com/fixture/b/").pop().unwrap();
     assert_eq!(last.headers.get("x-gizlet-device"), Some(&id));
     assert_eq!(last.headers.get("authorization"), None);
 
     // Signed in again; then the site forgets the session: the device finds out and signs in afresh.
-    let login = cli(&dir.0, &["store", "login"], &[]);
+    let login = cli(&dir.0, &origin, &["store", "login"], &[]);
     assert!(String::from_utf8_lossy(&login.stdout).contains("signed in as Mae"), "{login:?}");
     forgotten.store(true, Ordering::SeqCst);
-    let again = cli(&dir.0, &["store", "login"], &[]);
+    let again = cli(&dir.0, &origin, &["store", "login"], &[]);
     let out = String::from_utf8_lossy(&again.stdout);
     assert!(out.contains("enter the code ABCD2345") && out.contains("signed in as Mae"), "{again:?}");
     assert_eq!(requests("/api/v1/auth/device/code").len(), 3);

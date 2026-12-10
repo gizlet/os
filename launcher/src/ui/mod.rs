@@ -1,6 +1,7 @@
 //! Draws the launcher's state. Only animation state lives here; every decision is in `app`.
 
 mod art;
+mod carousel;
 mod chrome;
 mod home;
 mod overlays;
@@ -13,70 +14,25 @@ use crate::app::{App, Page};
 use crate::input::RawPad;
 use crate::theme;
 use art::{ArtCache, Shape};
+use gizlet_launcher::apps;
 use rayui::ffi;
 use rayui::paint::Painter;
+use rayui::platform::fonts::Weight;
 use rayui::theme::{alpha, mix};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::CString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// Which version of a file an icon was loaded from: an update or a
-/// reinstall writes a new file, with another time or size.
-type FileId = Option<(std::time::SystemTime, u64)>;
-
-fn file_id(path: &Path) -> FileId {
-    std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
-}
-
-/// App icons, each loaded once per version of its file.
-#[derive(Default)]
-pub struct Icons {
-    loaded: HashMap<PathBuf, (FileId, ffi::Texture2D)>,
-}
-
-impl Icons {
-    /// The icon at `path`, or `None` when it cannot be read as an image.
-    /// A file changed since it was loaded is loaded again.
-    pub fn get(&mut self, path: &Path) -> Option<ffi::Texture2D> {
-        let id = file_id(path);
-        if let Some((old_id, old)) = self.loaded.get(path) {
-            if *old_id == id {
-                return (old.id != 0).then_some(*old);
-            }
-            if old.id != 0 {
-                unsafe { ffi::UnloadTexture(*old) };
-            }
-        }
-        let tex = load(path);
-        self.loaded.insert(path.to_path_buf(), (id, tex));
-        (tex.id != 0).then_some(tex)
+/// Standard font size for placeholder tile initials so placeholders reuse shared
+/// font buckets instead of triggering unique oversized atlases per tile size.
+pub(super) fn initial_font_size(tile_size: f32) -> f32 {
+    if tile_size >= 100.0 {
+        44.0
+    } else if tile_size >= 50.0 {
+        28.0
+    } else {
+        16.0
     }
-}
-
-impl Icons {
-    /// Unloads every icon whose path is not in `paths`, as when an app is
-    /// removed or an update names another icon file.
-    pub fn keep_only(&mut self, paths: &[PathBuf]) {
-        self.loaded.retain(|path, (_, tex)| {
-            let keep = paths.contains(path);
-            if !keep && tex.id != 0 {
-                unsafe { ffi::UnloadTexture(*tex) };
-            }
-            keep
-        });
-    }
-}
-
-fn load(path: &Path) -> ffi::Texture2D {
-    let Some(image) = prepare_icon(path) else { return art::empty_texture() };
-    let mut tex = unsafe { ffi::LoadTextureFromImage(image.0) };
-    if tex.id != 0 {
-        unsafe {
-            ffi::GenTextureMipmaps(&mut tex);
-            ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_TRILINEAR as i32);
-        }
-    }
-    tex
 }
 
 struct Image(ffi::Image);
@@ -105,7 +61,7 @@ fn prepare_icon(path: &Path) -> Option<Image> {
             };
             ffi::ImageCrop(image, crop);
         }
-        let size = side.clamp(128, 512);
+        let size = side.clamp(128, 256);
         if image.width != size || image.height != size {
             ffi::ImageResize(image, size, size);
         }
@@ -163,7 +119,8 @@ fn prepare_frame(path: &Path, aspect: f32, radius: f32, scrim: bool) -> Option<I
             ffi::Rectangle { x: 0.0, y: ((h - ch) / 2.0).floor(), width: w, height: ch }
         };
         ffi::ImageCrop(image, crop);
-        let scale = (960.0 / image.width.max(image.height) as f32).min(1.0);
+        let max_dim = if cfg!(feature = "gizlet-os") { 640.0 } else { 960.0 };
+        let scale = (max_dim / image.width.max(image.height) as f32).min(1.0);
         if scale < 1.0 {
             let width = (image.width as f32 * scale).round().max(1.0) as i32;
             let height = (image.height as f32 * scale).round().max(1.0) as i32;
@@ -229,14 +186,6 @@ mod tests {
     }
 }
 
-impl Drop for Icons {
-    fn drop(&mut self) {
-        for (_, tex) in self.loaded.values().filter(|(_, t)| t.id != 0) {
-            unsafe { ffi::UnloadTexture(*tex) };
-        }
-    }
-}
-
 /// Exponential smoothing toward `target`; `rate` is roughly 1/time-constant.
 pub fn approach(current: f32, target: f32, rate: f32, dt: f32) -> f32 {
     let v = current + (target - current) * (1.0 - (-rate * dt).exp());
@@ -289,12 +238,11 @@ pub struct Ui {
     list_pop: Pop,
     page_key: (Option<Page>, usize),
     page_since: f32,
-    icons: Icons,
-    /// The installed apps' icon paths the cache was last pruned to.
-    icon_paths: Vec<PathBuf>,
+    /// Last `app.apps_revision` whose local icons were pruned in `prepare_frame`.
+    apps_revision: u64,
     shelf_x: f32,
-    grid_scroll: (usize, f32),
-    /// Store art, and where the Store's pages are scrolled to.
+    carousel: carousel::LibraryCarousel,
+    /// Unified async artwork cache (installed icons + Store art).
     art: ArtCache,
     tiles: tile::TileMasks,
     /// The Store tab shown, and since when.
@@ -381,22 +329,50 @@ impl Ui {
         self.shots_span = scroll.shots_span;
         self.links_span = scroll.links_span;
         self.shots_x = scroll.shots.unwrap_or(f32::NAN);
+        if matches!(app.page(), Page::Games | Page::Apps | Page::Services) {
+            self.carousel.snap(app.page(), app.grid_tile, app.grid_packages().count(), app.depth(), app.time);
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.art.has_pending() || self.tiles.has_pending()
+    }
+
+    /// Runs strictly BEFORE `BeginDrawing()`:
+    /// 1. Prunes removed local icons when `app.apps_revision` changes.
+    /// 2. Uploads at most 2 decoded textures (≤ 2 ms) and runs LRU eviction.
+    /// 3. Prewarms visible page text and flushes incremental font glyphs via `Painter::begin_frame`.
+    /// 4. Uploads pre-baked `TileMasks`.
+    /// 5. Steps 3D Carousel springs and pre-bakes dirty visible card FBOs.
+    pub fn prepare_frame(&mut self, p: &mut Painter, app: &mut App, dt: f32) {
+        p.theme.colors = theme::colors(app.settings.theme, app.kids);
+        if self.apps_revision != app.apps_revision {
+            self.apps_revision = app.apps_revision;
+            let keep: HashSet<(&Path, Option<apps::FileId>)> = app
+                .apps
+                .iter()
+                .chain(app.installed_services().iter().map(|service| &service.package))
+                .filter_map(|package| package.icon_ref())
+                .collect();
+            self.art.prune_local_icons(&keep);
+        }
+        self.art.prepare_frame(app.time);
+        let missing = self.art.take_missing_paths();
+        if !missing.is_empty() {
+            app.store.evict_missing(&missing);
+        }
+        prewarm_visible_text(p, app);
+        p.begin_frame();
+        self.tiles.prepare_frame();
+        self.carousel.prepare_frame(p, app, &mut self.art, dt);
     }
 
     /// Draws the frame. Returns true while something eases toward a new
     /// layout (the shelf, the settings list, a focus pop or a page fade), so
     /// the caller keeps drawing every frame until it settles.
     pub fn draw(&mut self, p: &mut Painter, app: &App, pad: &RawPad, dt: f32) -> bool {
-        let before = (self.shelf_x, self.grid_scroll.1, self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits());
+        let before = (self.shelf_x, self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits());
         p.theme.colors = theme::colors(app.settings.theme, app.kids);
-        let paths: Vec<_> = app.apps.iter()
-            .chain(app.installed_services().iter().map(|service| &service.package))
-            .filter_map(|package| package.manifest.icon.as_ref().map(|icon| package.dir.join(icon)))
-            .collect();
-        if paths != self.icon_paths {
-            self.icons.keep_only(&paths);
-            self.icon_paths = paths;
-        }
         let key = (Some(app.page()), app.depth());
         if key != self.page_key {
             // The first frame shows at once; later pages fade in.
@@ -412,7 +388,6 @@ impl Ui {
             self.page_since += dt;
         }
 
-        self.art.begin_frame(app.time);
         chrome::background(p);
         match app.page() {
             Page::Home => home::draw(self, p, app, dt),
@@ -425,7 +400,6 @@ impl Ui {
             Page::StoreDetail => store::detail(self, p, app, dt),
             Page::StoreSearch => store::search(self, p, app, dt),
         }
-        self.art.end_frame(app.time);
 
         let fade = 1.0 - ease_out(self.page_since / 0.2);
         if fade > 0.0 {
@@ -444,7 +418,8 @@ impl Ui {
             overlays::keyboard(p, app);
         }
 
-        before != (self.shelf_x, self.grid_scroll.1, self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits())
+        before != (self.shelf_x, self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits())
+            || self.carousel.moving(app.page(), app.time, &p.theme)
             || self.art.animating(app.time)
             || store::expanding(self, app)
             || app.time - self.store_tab.1 < 0.3
@@ -452,5 +427,100 @@ impl Ui {
             || self.button_pop.moving()
             || self.tile_pop.moving()
             || self.list_pop.moving()
+    }
+}
+
+/// Ensures text visible on the active page is queued into the appropriate
+/// `(Weight, bucket_px)` font buckets before `Painter::begin_frame()` flushes them.
+fn prewarm_visible_text(p: &mut Painter, app: &App) {
+    let lang = app.lang_code();
+    match app.page() {
+        Page::Home => {
+            for package in app.favorites() {
+                p.prewarm_text(package.manifest.name_for(lang), 32.0, Weight::Display);
+            }
+        }
+        Page::Kids => {
+            for package in app.kids_apps() {
+                p.prewarm_text(package.manifest.name_for(lang), 24.0, Weight::Display);
+            }
+        }
+        Page::Games | Page::Apps | Page::Services => {
+            for package in app.grid_packages() {
+                let name = package.manifest.name_for(lang);
+                p.prewarm_text(name, 20.0, Weight::Bold);
+                p.prewarm_text(name, 26.0, Weight::Display);
+                p.prewarm_text(name, 44.0, Weight::Display);
+                if let Some(desc) = package.manifest.description_for(lang) {
+                    p.prewarm_text(desc, 19.0, Weight::Regular);
+                }
+            }
+        }
+        Page::Store => {
+            if let Some(row) = app.store.shown() {
+                let col = app.store.col();
+                if row.kind == crate::storefront::RowKind::Featured {
+                    if let Some(g) = row.cards.get(col) {
+                        p.prewarm_text(g.name_for(lang), 44.0, Weight::Display);
+                        if let Some(desc) = g.description_for(lang) {
+                            p.prewarm_text(desc, 23.0, Weight::Regular);
+                        }
+                    }
+                } else {
+                    let cols = crate::app::STORE_COLUMNS;
+                    let start = (col / cols).saturating_sub(1) * cols;
+                    let end = (start + 4 * cols).min(row.slots());
+                    for slot in start..end {
+                        if let Some(g) = row.card(slot) {
+                            let name = g.name_for(lang);
+                            p.prewarm_text(name, 21.0, Weight::Regular);
+                            p.prewarm_text(name, 21.0, Weight::Bold);
+                            if let Some(first) = name.chars().next() {
+                                let mut buf = [0u8; 4];
+                                p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Page::StoreDetail => {
+            if let Some(view) = &app.store.detail {
+                if let Some(g) = view.summary() {
+                    let name = g.name_for(lang);
+                    p.prewarm_text(name, 42.0, Weight::Display);
+                    p.prewarm_text(name, 44.0, Weight::Display);
+                    if let Some(desc) = g.description_for(lang) {
+                        p.prewarm_text(desc, 22.0, Weight::Regular);
+                    }
+                }
+                if let Some(data) = view.data.ready() {
+                    if let Some(dev) = &data.developer {
+                        p.prewarm_text(dev.display_name(), 28.0, Weight::Display);
+                        p.prewarm_text(dev.display_name(), 22.0, Weight::Bold);
+                        if let Some(bio) = &dev.bio {
+                            p.prewarm_text(bio, 21.0, Weight::Regular);
+                        }
+                    }
+                    for control in data.controls.iter().take(8) {
+                        p.prewarm_text(control.action_for(lang), 22.0, Weight::Regular);
+                    }
+                }
+            }
+        }
+        Page::StoreSearch => {
+            if let Some(found) = app.store.search.as_ref().and_then(|s| s.results.as_ref()).and_then(crate::storefront::Load::ready) {
+                let focus = app.store.search.as_ref().map_or(0, |s| s.focus);
+                let start = (focus / crate::app::STORE_PAGE_SIZE) * crate::app::STORE_PAGE_SIZE;
+                let end = (start + crate::app::STORE_PAGE_SIZE).min(found.len());
+                for g in &found[start..end] {
+                    p.prewarm_text(g.name_for(lang), 22.0, Weight::Regular);
+                }
+            }
+        }
+        _ => {}
+    }
+    for toast in &app.toasts {
+        p.prewarm_text(&toast.text, 22.0, Weight::Bold);
     }
 }

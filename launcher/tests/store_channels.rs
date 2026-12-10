@@ -2,7 +2,7 @@
 //! does since 2.5: `gizlet store install`, `channel`, `updates` and `upgrade`, switching a
 //! gizlet to dev and back to an older stable release, and one with only development releases.
 //! A hosted gizlet (`gizlet.io/<owner>/<slug>`) installs and updates the same way under its key.
-//! A `curl` first on PATH sends what is asked of https://gizlet.io to the test's server.
+//! `GIZLET_MIRROR` points the Store's HTTP client and downloads at the test's local server.
 #![cfg(all(unix, not(feature = "gizlet-os")))]
 
 use sha2::{Digest, Sha256};
@@ -229,40 +229,11 @@ fn handle(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, releases: &Releases) -
     stream.write_all(&reply)
 }
 
-/// A `curl` that sends gizlet.io to the server at `port` and refuses every other site.
-fn fake_curl(bin: &Path, port: u16) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let real = Command::new("sh").args(["-c", "command -v curl"]).output().unwrap();
-    let real = String::from_utf8(real.stdout).unwrap();
-    fs::create_dir_all(bin).unwrap();
-    let script = format!(
-        r#"#!/bin/sh
-n=$#
-for argument do
-    case "$argument" in
-        https://gizlet.io/*) argument="http://127.0.0.1:{port}${{argument#https://gizlet.io}}" ;;
-        https://*) exit 7 ;;
-        =https) argument="=http,https" ;;
-    esac
-    set -- "$@" "$argument"
-done
-shift "$n"
-exec {} "$@"
-"#,
-        real.trim()
-    );
-    fs::write(bin.join("curl"), script).unwrap();
-    fs::set_permissions(bin.join("curl"), fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-fn cli(root: &Path, args: &[&str]) -> Output {
-    let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+fn cli(root: &Path, origin: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gizlet-cli"))
         .args(args)
         .env("GIZLET_PREFIX", root)
-        .env("PATH", path)
-        .env_remove("GIZLET_MIRROR")
+        .env("GIZLET_MIRROR", origin)
         .output()
         .unwrap()
 }
@@ -272,12 +243,11 @@ fn ok(output: Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// Starts the stand-in for gizlet.io with `releases` and a `curl` in `<root>/bin` that reaches it;
-/// what it was asked, as it is asked.
-fn serve(root: &Path, releases: Releases) -> Arc<Mutex<Vec<Seen>>> {
+/// Starts the stand-in for gizlet.io with `releases`; returns its local origin and request log.
+fn serve(releases: Releases) -> (String, Arc<Mutex<Vec<Seen>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    fake_curl(&root.join("bin"), port);
+    let origin = format!("http://127.0.0.1:{port}");
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     std::thread::spawn(move || {
@@ -285,7 +255,7 @@ fn serve(root: &Path, releases: Releases) -> Arc<Mutex<Vec<Seen>>> {
             let _ = handle(stream, &log, &releases);
         }
     });
-    seen
+    (origin, seen)
 }
 
 #[test]
@@ -298,7 +268,7 @@ fn each_gizlet_follows_its_own_channel() {
     releases.insert(both.into(), ["1.0.0", "1.1.0-dev.3"].map(|v| (v.to_string(), package("dev.example.both", v))).to_vec());
     let early = "github.com/fixture/early";
     releases.insert(early.into(), vec![("0.1.0-dev.12".to_string(), package("dev.example.early", "0.1.0-dev.12"))]);
-    let seen = serve(&dir.0, releases);
+    let (origin, seen) = serve(releases);
     let requests = |path: &str| seen.lock().unwrap().iter().filter(|s| s.path.starts_with(path)).cloned().collect::<Vec<_>>();
     let origins = || -> serde_json::Value { serde_json::from_slice(&fs::read(dir.0.join("device/store/origins.json")).unwrap()).unwrap() };
     let version = |id: &str| -> String {
@@ -307,47 +277,47 @@ fn each_gizlet_follows_its_own_channel() {
     };
 
     // A new install follows stable, asked as before channels.
-    ok(cli(&dir.0, &["store", "install", both]));
+    ok(cli(&dir.0, &origin, &["store", "install", both]));
     assert_eq!(version("dev.example.both"), "1.0.0");
     assert!(requests(&format!("/api/v1/gizlets/{both}/install")).iter().all(|r| !r.path.contains("channel=")));
     assert_eq!(origins()["dev.example.both"]["channel"], "stable");
-    assert_eq!(ok(cli(&dir.0, &["store", "channel", "dev.example.both"])).trim(), "stable");
+    assert_eq!(ok(cli(&dir.0, &origin, &["store", "channel", "dev.example.both"])).trim(), "stable");
 
     // Switched to dev, it is checked at once and offered the development release.
-    let out = ok(cli(&dir.0, &["store", "channel", "dev.example.both", "dev"]));
+    let out = ok(cli(&dir.0, &origin, &["store", "channel", "dev.example.both", "dev"]));
     assert!(out.contains("follows the dev channel") && out.contains("an update: 1.0.0 -> 1.1.0-dev.3"), "{out}");
     let asked = requests("/api/v1/updates").pop().unwrap();
     let body: serde_json::Value = serde_json::from_str(&asked.body).unwrap();
     assert_eq!(body["installed"][0]["channel"], "dev");
-    let out = ok(cli(&dir.0, &["store", "upgrade", "dev.example.both"]));
+    let out = ok(cli(&dir.0, &origin, &["store", "upgrade", "dev.example.both"]));
     assert!(out.contains("updated dev.example.both 1.0.0 -> 1.1.0-dev.3"), "{out}");
     assert_eq!(origins()["dev.example.both"]["channel"], "dev");
-    assert!(ok(cli(&dir.0, &["store", "updates"])).contains("up to date"));
+    assert!(ok(cli(&dir.0, &origin, &["store", "updates"])).contains("up to date"));
 
     // Back on stable: the older stable release replaces the development one.
-    let out = ok(cli(&dir.0, &["store", "channel", "dev.example.both", "stable"]));
+    let out = ok(cli(&dir.0, &origin, &["store", "channel", "dev.example.both", "stable"]));
     assert!(out.contains("back to stable: 1.1.0-dev.3 -> 1.0.0"), "{out}");
-    assert!(ok(cli(&dir.0, &["store", "updates"])).contains("1.1.0-dev.3 -> 1.0.0\tdev.example.both\tback to stable"));
-    ok(cli(&dir.0, &["store", "upgrade"]));
+    assert!(ok(cli(&dir.0, &origin, &["store", "updates"])).contains("1.1.0-dev.3 -> 1.0.0\tdev.example.both\tback to stable"));
+    ok(cli(&dir.0, &origin, &["store", "upgrade"]));
     assert_eq!(version("dev.example.both"), "1.0.0");
     assert_eq!(origins()["dev.example.both"]["channel"], "stable");
 
     // A gizlet with only development releases is listed, installs from dev and follows it.
-    let found = ok(cli(&dir.0, &["store", "search", "fixture"]));
+    let found = ok(cli(&dir.0, &origin, &["store", "search", "fixture"]));
     assert!(found.contains(&format!("{early}\t0.1.0-dev.12\t{early}\tdev only")), "{found}");
     assert!(requests("/api/v1/gizlets?").iter().all(|r| r.path.contains("&channel=dev")));
-    ok(cli(&dir.0, &["store", "install", early]));
+    ok(cli(&dir.0, &origin, &["store", "install", early]));
     assert_eq!(version("dev.example.early"), "0.1.0-dev.12");
     assert_eq!(origins()["dev.example.early"]["channel"], "dev");
     // On stable without a stable release, the development release stays.
-    let out = ok(cli(&dir.0, &["store", "channel", "dev.example.early", "stable"]));
+    let out = ok(cli(&dir.0, &origin, &["store", "channel", "dev.example.early", "stable"]));
     assert!(out.contains("no stable release yet: 0.1.0-dev.12 stays"), "{out}");
-    assert!(ok(cli(&dir.0, &["store", "updates"])).contains("up to date"));
+    assert!(ok(cli(&dir.0, &origin, &["store", "updates"])).contains("up to date"));
     assert_eq!(version("dev.example.early"), "0.1.0-dev.12");
 
     // A channel that is not one is refused, and so is a gizlet that is not from the Store.
-    assert!(!cli(&dir.0, &["store", "channel", "dev.example.both", "beta"]).status.success());
-    assert!(!cli(&dir.0, &["store", "channel", "dev.example.none", "dev"]).status.success());
+    assert!(!cli(&dir.0, &origin, &["store", "channel", "dev.example.both", "beta"]).status.success());
+    assert!(!cli(&dir.0, &origin, &["store", "channel", "dev.example.none", "dev"]).status.success());
 }
 
 #[test]
@@ -358,32 +328,32 @@ fn a_hosted_gizlet_installs_and_updates_under_its_key() {
     let hosted = "gizlet.io/fixture-dev/rocket-snail";
     let mut releases = Releases::new();
     releases.insert(hosted.into(), ["0.1.0", "0.2.0-dev.9"].map(|v| (v.to_string(), package("dev.example.rocket-snail", v))).to_vec());
-    let seen = serve(&dir.0, releases);
+    let (origin, seen) = serve(releases);
     let requests = |path: &str| seen.lock().unwrap().iter().filter(|s| s.path.starts_with(path)).cloned().collect::<Vec<_>>();
     let origins = || -> serde_json::Value { serde_json::from_slice(&fs::read(dir.0.join("device/store/origins.json")).unwrap()).unwrap() };
 
     // Search asks for hosted gizlets too, and lists this one under its key.
-    let found = ok(cli(&dir.0, &["store", "search", "snail"]));
+    let found = ok(cli(&dir.0, &origin, &["store", "search", "snail"]));
     assert!(found.contains(hosted), "{found}");
     let asked = requests("/api/v1/gizlets?");
     assert!(!asked.is_empty() && asked.iter().all(|r| r.path.split(['?', '&']).any(|kv| kv == "hosted=1")), "{asked:?}");
 
     // Its page and its install go through the API under the key; the origin keeps it, with Gizlet's id.
-    let info = ok(cli(&dir.0, &["store", "info", hosted]));
+    let info = ok(cli(&dir.0, &origin, &["store", "info", hosted]));
     assert!(info.contains(&format!("repository: {hosted}")), "{info}");
-    ok(cli(&dir.0, &["store", "install", hosted]));
+    ok(cli(&dir.0, &origin, &["store", "install", hosted]));
     assert!(!requests(&format!("/api/v1/gizlets/{hosted}/install")).is_empty());
     assert!(!requests(&format!("/assets/{hosted}/v0.1.0/")).is_empty());
     assert_eq!(origins()["dev.example.rocket-snail"]["repo"], hosted);
     assert_eq!(origins()["dev.example.rocket-snail"]["repository_id"], 1_000_000_000_042u64);
 
     // On dev, the update check sends the key unchanged, and the update installs from it.
-    let out = ok(cli(&dir.0, &["store", "channel", "dev.example.rocket-snail", "dev"]));
+    let out = ok(cli(&dir.0, &origin, &["store", "channel", "dev.example.rocket-snail", "dev"]));
     assert!(out.contains("an update: 0.1.0 -> 0.2.0-dev.9"), "{out}");
     let body: serde_json::Value = serde_json::from_str(&requests("/api/v1/updates").pop().unwrap().body).unwrap();
     assert_eq!(body["installed"][0]["repo"], hosted);
     assert_eq!(body["installed"][0]["repository_id"], 1_000_000_000_042u64);
-    let out = ok(cli(&dir.0, &["store", "upgrade", "dev.example.rocket-snail"]));
+    let out = ok(cli(&dir.0, &origin, &["store", "upgrade", "dev.example.rocket-snail"]));
     assert!(out.contains("updated dev.example.rocket-snail 0.1.0 -> 0.2.0-dev.9"), "{out}");
     assert_eq!(origins()["dev.example.rocket-snail"]["repo"], hosted);
     assert_eq!(origins()["dev.example.rocket-snail"]["version"], "0.2.0-dev.9");

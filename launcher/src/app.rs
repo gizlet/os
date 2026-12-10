@@ -88,14 +88,52 @@ impl HomeButton {
     }
 }
 
-/// The packages in a row of the Apps and Services grids.
+/// How many cards L and R jump in the Games, Apps and Services 3D Carousel.
+pub const CAROUSEL_JUMP: usize = 4;
+/// The packages in a row of the legacy grid (kept for `grid_step_by` tests).
+#[cfg(test)]
 pub const GRID_COLUMNS: usize = 4;
-/// How far L and R move in the Apps and Services grids: two rows.
+#[cfg(test)]
 pub const GRID_PAGE_SIZE: usize = GRID_COLUMNS * 2;
 /// The gizlets in a row of a Store list or of search results.
 pub const STORE_COLUMNS: usize = 4;
 /// The search results on one page, and how far L and R move through them.
 pub const STORE_PAGE_SIZE: usize = STORE_COLUMNS * 2;
+
+/// One navigation turn or non-wrapping edge bump on a library 3D Carousel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarouselMove {
+    Moved { next: usize, by: i32 },
+    Edge(i32),
+}
+
+/// 1D Carousel navigation for Games / Apps / Services:
+/// Left/Right step ±1, L/R jump ±4; wraps when `count >= 4`, clamps with an edge
+/// nudge when `count < 4`; Up/Down are ignored.
+pub fn carousel_step(index: usize, count: usize, action: Action) -> Option<CarouselMove> {
+    if count == 0 {
+        return None;
+    }
+    let by = match action {
+        Action::Left => -1i32,
+        Action::Right => 1,
+        Action::L => -(CAROUSEL_JUMP as i32),
+        Action::R => CAROUSEL_JUMP as i32,
+        _ => return None,
+    };
+    let cur = index.min(count - 1) as i32;
+    let n = count as i32;
+    let to = if count >= 4 {
+        cur + by
+    } else {
+        (cur + by).clamp(0, n - 1)
+    };
+    if to == cur {
+        Some(CarouselMove::Edge(by.signum()))
+    } else {
+        Some(CarouselMove::Moved { next: to.rem_euclid(n) as usize, by: to - cur })
+    }
+}
 
 /// The buttons under the apps in kids mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -716,6 +754,18 @@ impl ServicesUi {
     }
 }
 
+struct InboxPoll {
+    state: inbox::State,
+    seen: Option<String>,
+    stars_waiting: bool,
+}
+
+struct AppsRefresh {
+    stamp: Option<std::time::SystemTime>,
+    apps: Vec<apps::App>,
+    origins: std::collections::BTreeMap<String, gizlet_launcher::store::Origin>,
+}
+
 /// The profiles as the Profiles page shows them, read again after each change.
 /// The changes a computer left on the card ([`gizlet_launcher::inbox`]), as the Launcher shows
 /// them: a banner on Home while `gizlet-inbox.service` makes them and a short summary after,
@@ -730,6 +780,7 @@ pub struct InboxUi {
     summary_since: Option<f64>,
     /// When to try again to save stars that could not be saved.
     stars_retry: f64,
+    work: Option<Receiver<InboxPoll>>,
 }
 
 /// How often the inbox is read again.
@@ -805,7 +856,13 @@ fn simulated_services() -> Vec<Service> {
             "target": apps::device_target(), "tier": "lite", "entry": "bin/service", "settings": settings.then_some("bin/settings"),
         });
         let manifest = apps::Manifest::parse(&manifest.to_string()).expect("a valid manifest");
-        let package = apps::App { dir: PathBuf::from("/data/device/packages/services").join(id), manifest, installed: std::time::SystemTime::UNIX_EPOCH };
+        let package = apps::App {
+            dir: PathBuf::from("/data/device/packages/services").join(id),
+            manifest,
+            installed: std::time::SystemTime::UNIX_EPOCH,
+            icon_path: None,
+            icon_stamp: None,
+        };
         Service { package, boot, state, pid: None }
     };
     vec![
@@ -873,6 +930,8 @@ pub struct App {
     pub apps: Vec<apps::App>,
     pub home_tile: usize,
     pub grid_tile: usize,
+    /// Queued carousel turns / edge nudges drained by `Ui::prepare_frame`.
+    grid_turns: Vec<(Page, CarouselMove)>,
     service_id: Option<String>,
     /// The app whose details are open.
     app_id: Option<String>,
@@ -881,6 +940,9 @@ pub struct App {
     size_work: Option<Receiver<(PathBuf, u64)>>,
     library: Library,
     apps_stamp: Option<std::time::SystemTime>,
+    apps_work: Option<Receiver<AppsRefresh>>,
+    /// Bumped whenever `apps` or `services.list` changes so `Ui` prunes local icons lazily.
+    pub apps_revision: u64,
     /// Set when the launcher should quit, as when it hands the screen to an app.
     leave: bool,
     pub focus: SettingsFocus,
@@ -1001,6 +1063,7 @@ impl App {
             || self.settings.favorites.iter().any(|id| !self.apps.iter().any(|package| package.id() == id))
         {
             self.services.list = Some(self.library.services());
+            self.apps_revision += 1;
         }
         if self.pages.contains(&Page::ServiceDetails) && self.selected_service().is_none() {
             self.pages.truncate(self.pages.iter().position(|page| *page == Page::ServiceDetails).unwrap_or(1));
@@ -1079,12 +1142,15 @@ impl App {
             apps,
             home_tile: 0,
             grid_tile: 0,
+            grid_turns: Vec::new(),
             service_id: None,
             app_id: None,
             package_size: None,
             size_work: None,
             library,
             apps_stamp,
+            apps_work: None,
+            apps_revision: 0,
             leave: false,
             focus: SettingsFocus::default(),
             snapshot: None,
@@ -1120,6 +1186,15 @@ impl App {
             eprintln!("Gizlet launcher: cannot resume printing: {error}");
         }
         app
+    }
+
+    /// Starts one-shot startup background warmups (Store cache/featured preload and
+    /// initial Services list read) so opening Store or Services is instant on frame 1.
+    pub fn prewarm(&mut self) {
+        self.store.preload();
+        if self.services.list.is_none() {
+            self.services.send(ServiceOp::Refresh, self.time);
+        }
     }
 
     /// Opens kids mode when the current profile is a child profile, and
@@ -1307,8 +1382,9 @@ impl App {
         self.ui_sound(sfx);
     }
 
-    /// Reads the installed apps again when one was installed or removed,
-    /// keeping focus on the same app.
+    /// Reads the installed apps again synchronously when one was installed or removed,
+    /// keeping focus on the same app. Used by tests; the runtime loop calls [`refresh_apps_async`].
+    #[cfg(test)]
     pub fn refresh_apps(&mut self) {
         let stamp = self.library.stamp();
         if stamp == self.apps_stamp {
@@ -1319,10 +1395,57 @@ impl App {
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
         self.store.refresh_origins();
         self.apps = self.library.scan();
+        self.apps_revision += 1;
         self.revision += 1;
         self.refocus_favorites(focused.as_deref());
         if matches!(self.page(), Page::Games | Page::Apps) {
             self.refocus_grid(grid_id.as_deref());
+        }
+    }
+
+    /// Checks for installed/removed apps on a background thread so `library.stamp()`
+    /// and `library.scan()` never touch the filesystem on the UI thread.
+    pub fn refresh_apps_async(&mut self) {
+        if self.apps_work.is_some() {
+            return;
+        }
+        let (send, work) = mpsc::channel();
+        let prefix = self.prefix.clone();
+        let prev_stamp = self.apps_stamp;
+        std::thread::spawn(move || {
+            let library = Library::new(prefix);
+            let stamp = library.stamp();
+            if stamp == prev_stamp {
+                return;
+            }
+            let apps = library.scan();
+            let origins = gizlet_launcher::store::Store::new(&library).origins();
+            let _ = send.send(AppsRefresh { stamp, apps, origins });
+        });
+        self.apps_work = Some(work);
+    }
+
+    fn poll_apps_refresh(&mut self) {
+        let Some(work) = &self.apps_work else { return };
+        match work.try_recv() {
+            Ok(done) => {
+                self.apps_work = None;
+                self.apps_stamp = done.stamp;
+                let focused = self.favorite_at_focus();
+                let grid_id = self.grid_package().map(|package| package.id().to_owned());
+                self.store.origins = done.origins;
+                self.apps = done.apps;
+                self.apps_revision += 1;
+                self.revision += 1;
+                self.refocus_favorites(focused.as_deref());
+                if matches!(self.page(), Page::Games | Page::Apps) {
+                    self.refocus_grid(grid_id.as_deref());
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.apps_work = None;
+            }
         }
     }
 
@@ -1459,6 +1582,7 @@ impl App {
                 self.refocus(focused);
             }
         }
+        self.poll_apps_refresh();
         self.update_services();
         self.update_printers();
         self.update_cast();
@@ -1591,6 +1715,7 @@ impl App {
         if let Some(error) = done.failed {
             self.toast(T::Failed.fmt(self.lang(), &[&error]));
         }
+        self.apps_revision += 1;
         self.revision += 1;
         self.refocus_favorites(favorite.as_deref());
         if page == Page::Services {
@@ -1906,7 +2031,10 @@ impl App {
         self.take_inbox_stars();
         self.apps_stamp = self.library.stamp();
         self.apps = self.library.scan();
+        self.apps_work = None;
+        self.apps_revision += 1;
         self.services = ServicesUi::new(self.prefix.clone());
+        self.services.send(ServiceOp::Refresh, self.time);
         self.profiles = ProfilesUi::read(&self.prefix);
         self.home_tile = 0;
         self.refocus_favorites(None);
@@ -2603,6 +2731,11 @@ impl App {
         self.grid_tile = index.unwrap_or_else(|| self.grid_tile.min(self.grid_packages().count().saturating_sub(1)));
     }
 
+    /// Drains queued 3D Carousel navigation moves for `Ui::prepare_frame`.
+    pub fn take_grid_turns(&mut self) -> Vec<(Page, CarouselMove)> {
+        std::mem::take(&mut self.grid_turns)
+    }
+
     fn grid_input(&mut self, input: &Input) {
         if input.pressed.is_empty() {
             return;
@@ -2614,8 +2747,14 @@ impl App {
                     self.pages.pop();
                     return;
                 }
-                Action::Left | Action::Right | Action::Up | Action::Down | Action::L | Action::R if count > 0 => {
-                    self.grid_tile = grid_step_by(self.grid_tile, count, action, GRID_COLUMNS, GRID_PAGE_SIZE);
+                Action::Left | Action::Right | Action::L | Action::R if count > 0 => {
+                    if let Some(mv) = carousel_step(self.grid_tile, count, action) {
+                        match mv {
+                            CarouselMove::Moved { next, .. } => self.grid_tile = next,
+                            CarouselMove::Edge(_) => self.revision += 1,
+                        }
+                        self.grid_turns.push((self.page(), mv));
+                    }
                 }
                 Action::X | Action::Y | Action::A => {
                     if let Some(package) = self.grid_package() {
@@ -2712,29 +2851,42 @@ impl App {
         }
     }
 
-    /// Reads the inbox again: the changes from a computer that `gizlet-inbox.service` makes
-    /// beside the Launcher at boot, which Home's banner and Settings → Store show.
+    /// Reads the inbox again on a background worker: the changes from a computer that
+    /// `gizlet-inbox.service` makes beside the Launcher at boot, which Home's banner and Settings → Store show.
     fn update_inbox(&mut self) {
-        if self.inbox.state.is_none() || self.time - self.inbox.checked >= INBOX_REFRESH {
-            self.inbox.checked = self.time;
-            let state = inbox::state(&self.prefix);
-            let seen = inbox::summary_seen(&self.prefix);
-            if self.inbox.state.as_ref() != Some(&state) || self.inbox.seen != seen {
-                let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
-                self.adopt_inbox_changes();
-                self.inbox.state = Some(state);
-                self.inbox.seen = seen;
-                self.revision += 1;
-                self.refocus(focused);
-            } else if self.time >= self.inbox.stars_retry && inbox::stars_waiting(&self.prefix, self.library.profile()) {
-                // Stars the boot's inbox apply moved into this profile, or a computer left for the device.
-                let focused = self.favorite_at_focus();
-                self.take_inbox_stars();
-                self.refocus_favorites(focused.as_deref());
-                self.revision += 1;
+        if let Some(work) = &self.inbox.work {
+            match work.try_recv() {
+                Ok(poll) => {
+                    self.inbox.work = None;
+                    // Never let a stale worker result revert a summary we already dismissed for the same plan.
+                    let plan_id = poll.state.results.as_ref().map(|r| r.plan.as_str());
+                    let seen = match (&self.inbox.seen, poll.seen) {
+                        (Some(existing), None) if plan_id == Some(existing.as_str()) => Some(existing.clone()),
+                        (_, fresh) => fresh,
+                    };
+                    if self.inbox.state.as_ref() != Some(&poll.state) || self.inbox.seen != seen {
+                        let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
+                        self.adopt_inbox_changes();
+                        self.inbox.state = Some(poll.state);
+                        self.inbox.seen = seen;
+                        self.revision += 1;
+                        self.refocus(focused);
+                    } else if self.time >= self.inbox.stars_retry && poll.stars_waiting {
+                        // Stars the boot's inbox apply moved into this profile, or a computer left for the device.
+                        let focused = self.favorite_at_focus();
+                        self.take_inbox_stars();
+                        self.refocus_favorites(focused.as_deref());
+                        self.revision += 1;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.inbox.work = None;
+                }
             }
         }
         // Settings → Store lists what the summary says; Home shows it for a while.
+        // Dismiss before spawning a new poll so the worker sees the updated `seen` marker.
         if self.page() == Page::Settings && self.focused_category() == Category::Store {
             self.dismiss_inbox_summary();
         } else if self.page() == Page::Home && matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
@@ -2742,6 +2894,19 @@ impl App {
             if self.time - since >= INBOX_SUMMARY_SECONDS {
                 self.dismiss_inbox_summary();
             }
+        }
+        if self.inbox.work.is_none() && (self.inbox.state.is_none() || self.time - self.inbox.checked >= INBOX_REFRESH) {
+            self.inbox.checked = self.time;
+            let (send, work) = mpsc::channel();
+            let prefix = self.prefix.clone();
+            let profile = self.library.profile().to_path_buf();
+            std::thread::spawn(move || {
+                let state = inbox::state(&prefix);
+                let seen = inbox::summary_seen(&prefix);
+                let stars_waiting = inbox::stars_waiting(&prefix, &profile);
+                let _ = send.send(InboxPoll { state, seen, stars_waiting });
+            });
+            self.inbox.work = Some(work);
         }
     }
 
@@ -2751,7 +2916,7 @@ impl App {
         let focused = self.favorite_at_focus();
         self.take_inbox_stars();
         self.services.asked = f64::NEG_INFINITY;
-        self.refresh_apps();
+        self.refresh_apps_async();
         self.refocus_favorites(focused.as_deref());
     }
 
@@ -3124,6 +3289,7 @@ impl App {
                     if let Some(search) = self.store.search.as_mut() {
                         search.focus = grid_step_by(search.focus, count, action, STORE_COLUMNS, STORE_PAGE_SIZE);
                     }
+                    self.store.want_shown();
                 }
                 Action::A => {
                     if let Some(card) = focused() {
@@ -5108,6 +5274,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn carousel_steps_1d_with_wrap_for_four_or_more_and_edge_nudge_for_fewer() {
+        assert_eq!(carousel_step(0, 0, Action::Right), None);
+        assert_eq!(carousel_step(0, 5, Action::Up), None);
+        assert_eq!(carousel_step(0, 5, Action::Down), None);
+
+        // Wrapping (`count >= 4`)
+        assert_eq!(carousel_step(0, 5, Action::Left), Some(CarouselMove::Moved { next: 4, by: -1 }));
+        assert_eq!(carousel_step(4, 5, Action::Right), Some(CarouselMove::Moved { next: 0, by: 1 }));
+        assert_eq!(carousel_step(1, 6, Action::R), Some(CarouselMove::Moved { next: 5, by: 4 }));
+        assert_eq!(carousel_step(1, 6, Action::L), Some(CarouselMove::Moved { next: 3, by: -4 }));
+
+        // Non-wrapping (`count < 4`)
+        assert_eq!(carousel_step(0, 3, Action::Left), Some(CarouselMove::Edge(-1)));
+        assert_eq!(carousel_step(2, 3, Action::Right), Some(CarouselMove::Edge(1)));
+        assert_eq!(carousel_step(0, 3, Action::Right), Some(CarouselMove::Moved { next: 1, by: 1 }));
+        assert_eq!(carousel_step(0, 3, Action::R), Some(CarouselMove::Moved { next: 2, by: 2 }));
+        assert_eq!(carousel_step(0, 1, Action::Right), Some(CarouselMove::Edge(1)));
+    }
+
+    #[test]
+    fn grid_input_turns_carousel_and_records_turns() {
+        let prefix = test_prefix("carousel-input");
+        for i in 0..5 {
+            install_app(&prefix, &format!("dev.example.app{i}"));
+        }
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.push(Page::Apps);
+        app.grid_tile = 0;
+
+        app.grid_input(&press(Action::Left));
+        assert_eq!(app.grid_tile, 4);
+        assert_eq!(app.take_grid_turns(), vec![(Page::Apps, CarouselMove::Moved { next: 4, by: -1 })]);
+
+        app.grid_input(&press(Action::Up));
+        assert_eq!(app.grid_tile, 4, "Up is ignored in 1D Carousel");
+        assert!(app.take_grid_turns().is_empty());
+
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.grid_tile, 3);
+        assert_eq!(app.take_grid_turns(), vec![(Page::Apps, CarouselMove::Moved { next: 3, by: 4 })]);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn return_to_the_selected_app_even_after_the_grid_changes() {
         let prefix = test_prefix("return-grid");
         install_app(&prefix, "dev.example.first");
@@ -5492,8 +5702,18 @@ mod tests {
         // gizlet-inbox.service runs beside the Launcher: Home shows how far it is.
         let apply = std::fs::File::create(boot.join("lock")).unwrap();
         apply.lock().unwrap();
+        fn tick_inbox(app: &mut App, dt: f32) {
+            app.update(&Input::default(), dt);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while app.inbox.work.is_some() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.update(&Input::default(), 0.0);
+            }
+            assert!(app.inbox.work.is_none(), "inbox worker did not finish in time");
+        }
+
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.update(&Input::default(), 0.01);
+        tick_inbox(&mut app, 0.01);
         assert_eq!(app.inbox_banner(), Some(InboxBanner::Applying { done: 1, total: 2 }));
         assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerApplying.fmt(app.lang(), &["1", "2"]), Some(0.5), false)));
         let items = app.settings_items(Category::Store);
@@ -5506,7 +5726,7 @@ mod tests {
             outcome("io.gizlet.live", "1.0.0", "done", None), outcome("io.gizlet.pixel", "0.2.0", "rejected", Some("tier"))])).unwrap();
         std::fs::remove_file(dir.join(inbox::PLAN)).unwrap();
         drop(apply);
-        app.update(&Input::default(), 1.0);
+        tick_inbox(&mut app, 1.0);
         assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 1, failed: 1, waiting: 0, unstarred: 0 }));
         assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerSome.fmt(app.lang(), &["1", "1"]), None, true)));
         assert!(app.starred("io.gizlet.live"), "the star the inbox asked for is on Home");
@@ -5517,11 +5737,11 @@ mod tests {
         assert!(items.contains(&Item::notice(T::InboxSummarySome.fmt(app.lang(), &["1", "1"]), T::InboxFrom.fmt(app.lang(), &["Gizlet for macOS 0.2.0"]))));
         assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.pixel 0.2.0"]), app.t(T::InboxCodeTier))));
         // Home shows the summary for a while; then it is gone for this boot, in a new Launcher too.
-        app.update(&Input::default(), INBOX_SUMMARY_SECONDS as f32 + 1.0);
+        tick_inbox(&mut app, INBOX_SUMMARY_SECONDS as f32 + 1.0);
         assert_eq!(app.inbox_banner(), None);
         assert_eq!(inbox::summary_seen(&prefix).as_deref(), Some("p-1"));
         let mut again = App::with_prefix(prefix.clone(), None);
-        again.update(&Input::default(), 0.01);
+        tick_inbox(&mut again, 0.01);
         assert_eq!(again.inbox_banner(), None);
         assert!(again.settings_items(Category::Store).contains(&Item::section(again.t(T::InboxSection))), "Settings keeps the list");
         let _ = std::fs::remove_dir_all(prefix);
@@ -5544,6 +5764,11 @@ mod tests {
         std::fs::write(boot.join("applied"), "p-1\n").unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         app.update(&Input::default(), 0.01);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.inbox.work.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.update(&Input::default(), 0.0);
+        }
         // Both are installed; Home says one is not starred, as a warning.
         assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 2, failed: 0, waiting: 0, unstarred: 1 }));
         assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerUnstarred.fmt(app.lang(), &["2", "1"]), None, true)));
@@ -5590,9 +5815,17 @@ mod tests {
         assert_eq!(Settings::load(&crate::settings::settings_path(&profile)).favorites, ["io.gizlet.live", "io.gizlet.emu"]);
         assert!(!inbox::device_stars_path(&prefix).exists());
         // A star that appears while it runs, as the boot's inbox apply moves one into the profile, is taken within a second.
-        app.update(&Input::default(), 0.01);
+        let tick = |app: &mut App, dt: f32| {
+            app.update(&Input::default(), dt);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while app.inbox.work.is_some() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.update(&Input::default(), 0.0);
+            }
+        };
+        tick(&mut app, 0.01);
         std::fs::write(inbox::stars_path(&profile), "io.gizlet.pixel\n").unwrap();
-        app.update(&Input::default(), 1.0);
+        tick(&mut app, 1.0);
         assert!(app.starred("io.gizlet.pixel"));
         assert_eq!(Settings::load(&crate::settings::settings_path(&profile)).favorites, ["io.gizlet.live", "io.gizlet.emu", "io.gizlet.pixel"]);
         assert!(!inbox::stars_waiting(&prefix, &profile));
@@ -5610,16 +5843,24 @@ mod tests {
         let _ = std::fs::remove_file(&settings);
         std::fs::create_dir_all(settings.join("blocked")).unwrap();
         std::fs::write(inbox::stars_path(&profile), "io.gizlet.live\n").unwrap();
-        app.update(&Input::default(), 0.01);
-        app.update(&Input::default(), 1.0);
+        let tick = |app: &mut App, dt: f32| {
+            app.update(&Input::default(), dt);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while app.inbox.work.is_some() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.update(&Input::default(), 0.0);
+            }
+        };
+        tick(&mut app, 0.01);
+        tick(&mut app, 1.0);
         assert!(!app.starred("io.gizlet.live"));
         assert!(!inbox::stars_path(&profile).exists(), "taken under a name of its own");
         assert!(inbox::stars_waiting(&prefix, &profile), "the taken file still waits");
         // Not tried again at once, then tried again once the minute has passed and the save works.
         std::fs::remove_dir_all(&settings).unwrap();
-        app.update(&Input::default(), 1.0);
+        tick(&mut app, 1.0);
         assert!(!app.starred("io.gizlet.live"));
-        app.update(&Input::default(), STARS_RETRY_SECONDS as f32);
+        tick(&mut app, STARS_RETRY_SECONDS as f32);
         assert!(app.starred("io.gizlet.live"));
         assert_eq!(Settings::load(&settings).favorites, ["io.gizlet.live"]);
         assert!(!inbox::stars_waiting(&prefix, &profile));
@@ -6325,6 +6566,8 @@ mod tests {
         assert_eq!(app.page(), Page::Home);
 
         // A service's details are its controls, which now also uninstall it.
+        app.services.work = None;
+        app.services.asked = app.time;
         app.services.list = Some(Ok(simulated_services()));
         app.push(Page::Services);
         app.grid_tile = 0;

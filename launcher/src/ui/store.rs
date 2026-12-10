@@ -6,7 +6,7 @@
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use super::home::focus_ring;
 use super::tile::Tile;
-use super::{approach, ease_out, Shape, Ui};
+use super::{approach, ease_out, initial_font_size, Shape, Ui};
 use crate::app::{store_error, App, Page, STORE_COLUMNS, STORE_PAGE_SIZE};
 use crate::i18n::{human_size, T};
 use crate::storefront::{DetailFocus, JobStatus, Load, Offer, RowKind};
@@ -101,7 +101,7 @@ fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, prog
     let base = base_color(p, g);
     let status = app.store.job_for(&g.repo).filter(|_| progress).map(|(_, status)| status);
     let mask = if size == GRID_TILE {
-        ui.tiles.get(size as usize, p.theme.colors.shadow.a)
+        ui.tiles.get(size as usize)
     } else {
         None
     };
@@ -117,7 +117,7 @@ fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, prog
             icons::chip(p, x + size / 2.0, y + size / 2.0, size * 0.48, alpha(WHITE, 1.0 - shown), base);
         } else {
             let initial: String = g.name_for(app.lang_code()).chars().take(1).collect();
-            p.text_center(&initial, x + size / 2.0, y + size / 2.0, size * 0.46, Weight::Display, tint(1.0 - shown));
+            p.text_center(&initial, x + size / 2.0, y + size / 2.0, initial_font_size(size), Weight::Display, tint(1.0 - shown));
         }
     }
     if let Some((texture, _)) = art {
@@ -528,7 +528,7 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
         let Some(g) = row.card(slot) else {
             // "Update all": a button the size of a tile.
             if tile_visible {
-                if let Some(mask) = ui.tiles.get(size as usize, pal.shadow.a) {
+                if let Some(mask) = ui.tiles.get(size as usize) {
                     mask.background(p, &shape, pal.primary);
                 } else {
                     shape.background(p, pal.primary);
@@ -966,7 +966,7 @@ fn avatar(ui: &mut Ui, p: &mut Painter, app: &App, dev: &Developer, x: f32, cy: 
     let shown = art.map_or(0.0, |(_, fade)| ease_out(fade));
     if shown < 1.0 {
         let initial: String = dev.display_name().chars().take(1).flat_map(char::to_uppercase).collect();
-        p.text_center(&initial, x + r, cy, size * 0.5, Weight::Display, tint(a * (1.0 - shown)));
+        p.text_center(&initial, x + r, cy, initial_font_size(size), Weight::Display, tint(a * (1.0 - shown)));
     }
     if let Some((texture, _)) = art {
         p.texture(texture, x, cy - r, size, size, tint(shown * a));
