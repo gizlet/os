@@ -1,10 +1,18 @@
 //! One icon contour for artwork, placeholders, shadows, and focus rings.
+//!
+//! All 7 tile sizes (`[162, 120, 60, 124, 108, 116, 186]`) are baked as 2×
+//! supersampled 4-layer single-channel masks (0 = drop shadow, 1 = fill,
+//! 2 = inner border, 3 = focus ring + outer halo), persisted to `masks-v1/`
+//! as compact `.a8` files, and uploaded as `GRAY_ALPHA` (`[255, a]`, 2× less
+//! VRAM than RGBA8) so every tile and its focus ring render in 4-vertex
+//! `RL_QUADS` without `DrawTriangleStrip` batch breaks.
 
 use rayui::ffi::{self, Color, Rectangle, Vector2};
 use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
-use rayui::theme::{alpha, rgb};
+use rayui::theme::{alpha, mix, rgb};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -16,7 +24,12 @@ const CORNER_SPAN: f32 = 0.381_966;
 const CORNER_STEPS: usize = 24;
 const PERIMETER_POINTS: usize = 4 * (CORNER_STEPS + 1) + 1;
 const MASK_SCALE: usize = 2;
-const MASK_PAD: usize = 12;
+/// Padding around the tile contour (in logical units) — roomy enough for both
+/// the drop shadow (offset 8+3.5) and the 4th-layer focus ring + outer halo (gap 2.5 + 9.0 = 11.5).
+const MASK_PAD: usize = 14;
+const MASK_LAYERS: usize = 4;
+const CACHE_MAGIC: &[u8; 4] = b"GZTM";
+const CACHE_VERSION: u32 = 2;
 
 #[derive(Clone, Copy)]
 struct Vertex {
@@ -93,14 +106,16 @@ pub(super) struct Tile {
     pub size: f32,
 }
 
-const PREBAKE_SIZES: [usize; 4] = [60, 120, 124, 162];
-const MAX_MASK_UPLOADS_PER_FRAME: usize = 2;
+/// Home sizes first (`162, 120, 60`) followed by Store Grid (`124`), Search (`108`),
+/// Detail (`116`), and Featured fallback (`186`).
+const PREBAKE_SIZES: [usize; 7] = [162, 120, 60, 124, 108, 116, 186];
+const MAX_MASK_UPLOADS_PER_FRAME: usize = 3;
 const MAX_MASK_UPLOAD_BUDGET: Duration = Duration::from_millis(2);
 
 struct BakedMask {
     size: usize,
     side: i32,
-    pixels: Vec<Color>,
+    alpha: Vec<u8>,
 }
 
 struct MaskWorker {
@@ -108,17 +123,95 @@ struct MaskWorker {
     ready: Receiver<BakedMask>,
 }
 
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn mask_cache_path(dir: &Path, size: usize) -> PathBuf {
+    dir.join(format!("mask-{size}-v{CACHE_VERSION}.a8"))
+}
+
+fn read_cached_mask(dir: &Path, size: usize, expected_side: usize) -> Option<Vec<u8>> {
+    let data = std::fs::read(mask_cache_path(dir, size)).ok()?;
+    let expected_pixels = expected_side * expected_side * MASK_LAYERS;
+    if data.len() != 24 + expected_pixels + 8 {
+        return None;
+    }
+    let (payload, tail) = data.split_at(data.len() - 8);
+    let stored_sum = u64::from_le_bytes(tail.try_into().ok()?);
+    if fnv1a(payload) != stored_sum {
+        return None;
+    }
+    if &payload[0..4] != CACHE_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(payload[4..8].try_into().ok()?);
+    let stored_size = u32::from_le_bytes(payload[8..12].try_into().ok()?) as usize;
+    let stored_side = u32::from_le_bytes(payload[12..16].try_into().ok()?) as usize;
+    let stored_pad = u32::from_le_bytes(payload[16..20].try_into().ok()?) as usize;
+    let stored_layers = u32::from_le_bytes(payload[20..24].try_into().ok()?) as usize;
+    if ver != CACHE_VERSION
+        || stored_size != size
+        || stored_side != expected_side
+        || stored_pad != MASK_PAD
+        || stored_layers != MASK_LAYERS
+    {
+        return None;
+    }
+    Some(payload[24..].to_vec())
+}
+
+fn write_cached_mask(dir: &Path, size: usize, side: usize, alpha: &[u8]) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let mut buf = Vec::with_capacity(24 + alpha.len() + 8);
+    buf.extend_from_slice(CACHE_MAGIC);
+    buf.extend_from_slice(&CACHE_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(size as u32).to_le_bytes());
+    buf.extend_from_slice(&(side as u32).to_le_bytes());
+    buf.extend_from_slice(&(MASK_PAD as u32).to_le_bytes());
+    buf.extend_from_slice(&(MASK_LAYERS as u32).to_le_bytes());
+    buf.extend_from_slice(alpha);
+    buf.extend_from_slice(&fnv1a(&buf).to_le_bytes());
+    let dst = mask_cache_path(dir, size);
+    let tmp = dir.join(format!("mask-{size}-v{CACHE_VERSION}.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, buf).is_ok() {
+        if std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn load_or_bake_mask(cache_dir: Option<&Path>, size: usize) -> BakedMask {
+    let side = mask_side(size);
+    if let Some(dir) = cache_dir {
+        if let Some(alpha) = read_cached_mask(dir, size, side) {
+            return BakedMask { size, side: side as i32, alpha };
+        }
+    }
+    let alpha = mask_alpha_layers(size);
+    if let Some(dir) = cache_dir {
+        write_cached_mask(dir, size, side, &alpha);
+    }
+    BakedMask { size, side: side as i32, alpha }
+}
+
 impl MaskWorker {
-    fn start() -> Option<Self> {
+    fn start(cache_dir: Option<PathBuf>) -> Option<Self> {
         let (send, requests) = mpsc::channel::<usize>();
         let (done, ready) = mpsc::channel::<BakedMask>();
         std::thread::Builder::new()
             .name("tile-masks".into())
             .spawn(move || {
                 while let Ok(size) = requests.recv() {
-                    let side = mask_side(size) as i32;
-                    let pixels = mask_pixels(size);
-                    if done.send(BakedMask { size, side, pixels }).is_err() {
+                    let baked = load_or_bake_mask(cache_dir.as_deref(), size);
+                    if done.send(baked).is_err() {
                         break;
                     }
                 }
@@ -129,6 +222,7 @@ impl MaskWorker {
 }
 
 pub(super) struct TileMasks {
+    cache_dir: Option<PathBuf>,
     loaded: HashMap<usize, ffi::Texture2D>,
     requested: HashSet<usize>,
     ready_queue: VecDeque<BakedMask>,
@@ -137,16 +231,8 @@ pub(super) struct TileMasks {
 
 impl Default for TileMasks {
     fn default() -> Self {
-        let mut masks = Self {
-            loaded: HashMap::new(),
-            requested: HashSet::new(),
-            ready_queue: VecDeque::new(),
-            worker: MaskWorker::start(),
-        };
-        for size in PREBAKE_SIZES {
-            masks.enqueue(size);
-        }
-        masks
+        let dir = gizlet_launcher::apps::prefix().join("device/cache/launcher/masks-v1");
+        Self::with_cache_dir(Some(dir))
     }
 }
 
@@ -158,12 +244,27 @@ fn mask_side(size: usize) -> usize {
 }
 
 impl TileMasks {
+    pub fn with_cache_dir(cache_dir: Option<PathBuf>) -> Self {
+        let worker = MaskWorker::start(cache_dir.clone());
+        let mut masks = Self {
+            cache_dir,
+            loaded: HashMap::new(),
+            requested: HashSet::new(),
+            ready_queue: VecDeque::new(),
+            worker,
+        };
+        for size in PREBAKE_SIZES {
+            masks.enqueue(size);
+        }
+        masks
+    }
+
     fn enqueue(&mut self, size: usize) {
         if self.loaded.contains_key(&size) || !self.requested.insert(size) {
             return;
         }
         if self.worker.is_none() {
-            self.worker = MaskWorker::start();
+            self.worker = MaskWorker::start(self.cache_dir.clone());
         }
         if let Some(worker) = &self.worker {
             if worker.send.send(size).is_err() {
@@ -192,22 +293,30 @@ impl TileMasks {
         }
         let start = Instant::now();
         let mut uploaded = 0usize;
+        let mut scratch: Vec<u8> = Vec::new();
         while uploaded < MAX_MASK_UPLOADS_PER_FRAME {
             if uploaded > 0 && start.elapsed() >= MAX_MASK_UPLOAD_BUDGET {
                 break;
             }
-            let Some(mut baked) = self.ready_queue.pop_front() else { break };
+            let Some(baked) = self.ready_queue.pop_front() else { break };
+            scratch.clear();
+            scratch.reserve(baked.alpha.len() * 2);
+            for &a in &baked.alpha {
+                scratch.push(255);
+                scratch.push(a);
+            }
             let image = ffi::Image {
-                data: baked.pixels.as_mut_ptr().cast(),
+                data: scratch.as_mut_ptr().cast(),
                 width: baked.side,
-                height: baked.side * 3,
+                height: baked.side * MASK_LAYERS as i32,
                 mipmaps: 1,
-                format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
+                format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA as i32,
             };
             let texture = unsafe {
                 let texture = ffi::LoadTextureFromImage(image);
                 if texture.id != 0 {
                     ffi::SetTextureFilter(texture, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
+                    ffi::SetTextureWrap(texture, ffi::TextureWrap::TEXTURE_WRAP_CLAMP as i32);
                 }
                 texture
             };
@@ -234,38 +343,67 @@ impl TileMasks {
 impl Drop for TileMasks {
     fn drop(&mut self) {
         self.worker = None;
+        if !unsafe { ffi::IsWindowReady() } {
+            return;
+        }
         for texture in self.loaded.values().filter(|texture| texture.id != 0) {
             unsafe { ffi::UnloadTexture(*texture) };
         }
     }
 }
 
-/// Bakes a 3-layer RGBA8 mask with unit shadow opacity (`shadow_alpha = 255`) so
-/// dark and light themes share the same texture and tint by `pal.shadow` at draw time.
-fn mask_pixels(size: usize) -> Vec<Color> {
+/// Bakes a 4-layer single-channel alpha strip (shadow, fill, inner border, focus ring + halo)
+/// so dark and light themes share the same texture and tint by `pal.shadow` / `focus_color`.
+fn mask_alpha_layers(size: usize) -> Vec<u8> {
     let side = mask_side(size);
     let layer_len = side * side;
-    let mut pixels = vec![alpha(rgb(0xffffff), 0.0); layer_len * 3];
+    let mut pixels = vec![0u8; layer_len * MASK_LAYERS];
     let shape = Tile { x: MASK_PAD as f32, y: MASK_PAD as f32, size: size as f32 };
     let shadow = Tile { y: shape.y + 3.5, ..shape };
+    // Layer 0: soft 4-step drop shadow.
     for step in 1..=4 {
         let offset = step as f32 * 2.0;
         let opacity = alpha(Color { a: 255, ..rgb(0xffffff) }, 0.2 * (1.0 - offset / 10.0)).a;
         raster_mask(&shadow, side, offset, |index, coverage| {
-            let pixel = &mut pixels[index];
+            let a = &mut pixels[index];
             let over = coverage * f32::from(opacity);
-            pixel.a = (over + f32::from(pixel.a) * (1.0 - over / 255.0)).round() as u8;
+            *a = (over + f32::from(*a) * (1.0 - over / 255.0)).round() as u8;
         });
     }
+    // Layer 1 (fill) and Layer 2 (2 lu inner border).
     raster_mask(&shape, side, 0.0, |index, coverage| {
         let opacity = (coverage * 255.0).round() as u8;
-        pixels[layer_len + index].a = opacity;
-        pixels[2 * layer_len + index].a = opacity;
+        pixels[layer_len + index] = opacity;
+        pixels[2 * layer_len + index] = opacity;
     });
     raster_mask(&shape, side, -2.0, |index, coverage| {
-        let pixel = &mut pixels[2 * layer_len + index];
-        pixel.a = pixel.a.saturating_sub((coverage * 255.0).round() as u8);
+        let a = &mut pixels[2 * layer_len + index];
+        *a = a.saturating_sub((coverage * 255.0).round() as u8);
     });
+
+    // Layer 3: focus ring (gap = 2.5..7.5 at full alpha) + outer halo (5.5..11.5 at 0.18 alpha).
+    let focus_base = 3 * layer_len;
+    let mut outer_halo = vec![0u8; layer_len];
+    let mut inner_ring = vec![0u8; layer_len];
+    raster_mask(&shape, side, 11.5, |index, coverage| {
+        outer_halo[index] = (coverage * 255.0).round() as u8;
+    });
+    raster_mask(&shape, side, 5.5, |index, coverage| {
+        outer_halo[index] = outer_halo[index].saturating_sub((coverage * 255.0).round() as u8);
+    });
+    raster_mask(&shape, side, 7.5, |index, coverage| {
+        inner_ring[index] = (coverage * 255.0).round() as u8;
+    });
+    raster_mask(&shape, side, 2.5, |index, coverage| {
+        inner_ring[index] = inner_ring[index].saturating_sub((coverage * 255.0).round() as u8);
+    });
+    for i in 0..layer_len {
+        let halo = f32::from(outer_halo[i]) * 0.18;
+        let ring = f32::from(inner_ring[i]);
+        // Porter-Duff over: crisp ring over soft halo.
+        let combined = ring + halo * (1.0 - ring / 255.0);
+        pixels[focus_base + i] = combined.round().clamp(0.0, 255.0) as u8;
+    }
     pixels
 }
 
@@ -282,7 +420,7 @@ fn raster_mask(shape: &Tile, side: usize, offset: f32, mut put: impl FnMut(usize
                 right = right.max(x);
             }
         }
-        for column in left.floor() as usize..(right.ceil() as usize).min(side) {
+        for column in left.floor().max(0.0) as usize..(right.ceil().max(0.0) as usize).min(side) {
             let start = column as f32;
             put(row * side + column, (right.min(start + 1.0) - left.max(start)).clamp(0.0, 1.0));
         }
@@ -290,26 +428,40 @@ fn raster_mask(shape: &Tile, side: usize, offset: f32, mut put: impl FnMut(usize
 }
 
 impl TileMask {
-    fn draw(self, p: &Painter, shape: &Tile, layer: usize, tint: Color) {
+    fn draw(self, p: &Painter, shape: &Tile, layer: usize, expand: f32, tint: Color) {
         let width = self.0.width as f32;
         let source = Rectangle { x: 0.0, y: width * layer as f32, width, height: width };
-        let padding = MASK_PAD as f32;
+        let padding = MASK_PAD as f32 + expand;
         let side = (shape.size + 2.0 * padding) * p.scale;
-        let dest = Rectangle { x: (shape.x - padding) * p.scale, y: (shape.y - padding) * p.scale, width: side, height: side };
+        let dest = Rectangle {
+            x: (shape.x - padding + p.origin.0) * p.scale,
+            y: (shape.y - padding + p.origin.1) * p.scale,
+            width: side,
+            height: side,
+        };
+        let tint = if p.opacity >= 1.0 { tint } else { alpha(tint, p.opacity) };
         unsafe { ffi::DrawTexturePro(self.0, source, dest, Vector2 { x: 0.0, y: 0.0 }, 0.0, tint) };
     }
 
     pub fn background(self, p: &Painter, shape: &Tile, color: Color) {
-        self.draw(p, shape, 0, p.theme.colors.shadow);
-        self.draw(p, shape, 1, color);
+        self.draw(p, shape, 0, 0.0, p.theme.colors.shadow);
+        self.draw(p, shape, 1, 0.0, color);
     }
 
     pub fn border(self, p: &Painter, shape: &Tile) {
-        self.draw(p, shape, 2, alpha(p.theme.colors.outline, 0.5));
+        self.draw(p, shape, 2, 0.0, alpha(p.theme.colors.outline, 0.5));
     }
 
     pub fn shade(self, p: &Painter, shape: &Tile, color: Color) {
-        self.draw(p, shape, 1, color);
+        self.draw(p, shape, 1, 0.0, color);
+    }
+
+    /// Draws the focus ring + outer halo in a single 4-vertex quad with a crisp
+    /// one-shot arrival sheen brightening the ring during `pop`.
+    pub fn focus(self, p: &Painter, shape: &Tile, pop: f32) {
+        let sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
+        let color = mix(p.focus_color(), rgb(0xffffff), sheen * 0.42);
+        self.draw(p, shape, 3, pop.max(0.0) * 2.0, color);
     }
 }
 
@@ -383,7 +535,8 @@ impl Tile {
 
     pub fn focus(&self, p: &Painter, pop: f32) {
         let gap = 2.5 + pop * 2.0;
-        let color = p.focus_color();
+        let sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
+        let color = mix(p.focus_color(), rgb(0xffffff), sheen * 0.42);
         self.stroke(p, gap + 3.0, gap + 9.0, alpha(color, 0.18));
         self.stroke(p, gap, gap + 5.0, color);
     }
@@ -394,17 +547,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reusable_mask_has_transparent_padding_and_an_inside_border() {
+    fn reusable_mask_has_transparent_padding_border_and_focus_ring() {
         let size = 124;
         let side = mask_side(size);
-        let pixels = mask_pixels(size);
+        let layer_len = side * side;
+        let pixels = mask_alpha_layers(size);
         let center = side / 2 * side + side / 2;
         let inside_top = MASK_PAD * MASK_SCALE * side + side / 2;
-        assert_eq!(pixels[0].a, 0);
-        assert!(pixels[center].a > 0);
-        assert_eq!(pixels[side * side + center].a, 255);
-        assert_eq!(pixels[2 * side * side + center].a, 0);
-        assert_eq!(pixels[2 * side * side + inside_top].a, 255);
+        let ring_top = (MASK_PAD - 5) * MASK_SCALE * side + side / 2;
+        assert_eq!(pixels[0], 0);
+        assert!(pixels[center] > 0);
+        assert_eq!(pixels[layer_len + center], 255);
+        assert_eq!(pixels[2 * layer_len + center], 0);
+        assert_eq!(pixels[2 * layer_len + inside_top], 255);
+        assert_eq!(pixels[3 * layer_len + center], 0);
+        assert_eq!(pixels[3 * layer_len + ring_top], 255);
+    }
+
+    #[test]
+    fn disk_cache_roundtrip_restores_exact_mask() {
+        let dir = std::env::temp_dir().join(format!("gizlet-tile-mask-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = load_or_bake_mask(Some(&dir), 60);
+        let second = load_or_bake_mask(Some(&dir), 60);
+        assert_eq!(first.side, second.side);
+        assert_eq!(first.alpha, second.alpha);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

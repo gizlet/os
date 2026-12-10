@@ -337,17 +337,6 @@ impl ArtCache {
         self.lookup(ArtKey { path: path.to_path_buf(), stamp: None, shape }, false, true, now)
     }
 
-    /// Looks up an installed app/service icon keyed by `(path, stamp)` (zero `stat()`, zero GL calls).
-    pub fn get_with_stamp(
-        &mut self,
-        path: &Path,
-        stamp: Option<apps::FileId>,
-        shape: Shape,
-        now: f64,
-    ) -> Option<(ffi::Texture2D, f32)> {
-        self.lookup(ArtKey { path: path.to_path_buf(), stamp, shape }, true, true, now)
-    }
-
     /// Requests an installed app/service icon during `prepare_frame()` (e.g. for Carousel FBO baking),
     /// returning its uploaded texture immediately if ready or queuing async decode otherwise.
     pub fn request_icon(

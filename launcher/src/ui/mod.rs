@@ -10,7 +10,9 @@ mod store;
 mod test;
 mod tile;
 
-use crate::app::{App, Page};
+use crate::app::{App, HomeButton, Page};
+use crate::frame_log::FrameTimer;
+use crate::i18n::T;
 use crate::input::RawPad;
 use crate::theme;
 use art::{ArtCache, Shape};
@@ -18,7 +20,7 @@ use gizlet_launcher::apps;
 use rayui::ffi;
 use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
-use rayui::theme::{alpha, mix};
+use rayui::theme::{alpha, mix, rgb};
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::path::Path;
@@ -229,6 +231,18 @@ impl Pop {
     }
 }
 
+/// Shared-element Hero Morph state for `Y` opening `AppDetails`/`ServiceDetails`
+/// from a 3D carousel card (`0.24 s` expand, `0.20 s` shrink back).
+#[derive(Clone, Copy)]
+struct HeroMorph {
+    anchor: carousel::FocusAnchor,
+    started: f64,
+    closing: bool,
+}
+
+const HERO_OPEN_SEC: f64 = 0.24;
+const HERO_CLOSE_SEC: f64 = 0.20;
+
 #[derive(Default)]
 pub struct Ui {
     settings_scroll: f32,
@@ -241,6 +255,13 @@ pub struct Ui {
     /// Last `app.apps_revision` whose local icons were pruned in `prepare_frame`.
     apps_revision: u64,
     shelf_x: f32,
+    /// Smoothly animated Dock focus yield (`0.0` = carousel focused, `1.0` = Dock focused).
+    dock_yield: f32,
+    /// Smooth per-button magnetic spring lift (`0.0..=1.0`) for Home's 6 Dock buttons.
+    dock_lifts: [f32; 6],
+    /// Shared-element Hero Morph transition between 3D carousel and `AppDetails`/`ServiceDetails`.
+    hero_morph: Option<HeroMorph>,
+    bg: chrome::BackgroundCache,
     carousel: carousel::LibraryCarousel,
     /// Unified async artwork cache (installed icons + Store art).
     art: ArtCache,
@@ -255,6 +276,7 @@ pub struct Ui {
     card_rect: Option<store::Rect>,
     expand: Option<(store::Rect, f64)>,
     detail_y: f32,
+    detail_cache: store::DetailCache,
     /// Where the open Store page's content ends, unscrolled, as drawn last frame, and where its
     /// description and controls end.
     detail_end: f32,
@@ -329,23 +351,28 @@ impl Ui {
         self.shots_span = scroll.shots_span;
         self.links_span = scroll.links_span;
         self.shots_x = scroll.shots.unwrap_or(f32::NAN);
-        if matches!(app.page(), Page::Games | Page::Apps | Page::Services) {
-            self.carousel.snap(app.page(), app.grid_tile, app.grid_packages().count(), app.depth(), app.time);
+        match app.page() {
+            Page::Home => self.carousel.snap(Page::Home, app.home_tile, app.favorites().len(), app.depth(), app.time),
+            Page::Kids => self.carousel.snap(Page::Kids, app.home_tile, app.kids_apps().len(), app.depth(), app.time),
+            Page::Games | Page::Apps | Page::Services => {
+                self.carousel.snap(app.page(), app.grid_tile, app.grid_packages().count(), app.depth(), app.time);
+            }
+            _ => {}
         }
     }
 
     pub fn has_pending(&self) -> bool {
-        self.art.has_pending() || self.tiles.has_pending()
+        self.art.has_pending() || self.tiles.has_pending() || self.carousel.has_pending()
     }
 
     /// Runs strictly BEFORE `BeginDrawing()`:
-    /// 1. Prunes removed local icons when `app.apps_revision` changes.
-    /// 2. Uploads at most 2 decoded textures (≤ 2 ms) and runs LRU eviction.
-    /// 3. Prewarms visible page text and flushes incremental font glyphs via `Painter::begin_frame`.
-    /// 4. Uploads pre-baked `TileMasks`.
-    /// 5. Steps 3D Carousel springs and pre-bakes dirty visible card FBOs.
-    pub fn prepare_frame(&mut self, p: &mut Painter, app: &mut App, dt: f32) {
+    /// 1. Prunes removed local icons when `app.apps_revision` changes and uploads ≤ 2 decoded textures.
+    /// 2. Prewarms visible page & overlay text and flushes incremental font glyphs.
+    /// 3. Pre-bakes static background, `TileMasks`, and `ButtonTest` chassis FBO.
+    /// 4. Steps 3D Carousel springs and pre-bakes at most 2 dirty visible card FBOs.
+    pub fn prepare_frame(&mut self, p: &mut Painter, app: &mut App, dt: f32, mut timer: Option<&mut FrameTimer>) {
         p.theme.colors = theme::colors(app.settings.theme, app.kids);
+        self.bg.prepare(&p.theme.colors);
         if self.apps_revision != app.apps_revision {
             self.apps_revision = app.apps_revision;
             let keep: HashSet<(&Path, Option<apps::FileId>)> = app
@@ -361,34 +388,87 @@ impl Ui {
         if !missing.is_empty() {
             app.store.evict_missing(&missing);
         }
-        prewarm_visible_text(p, app);
+        if let Some(t) = timer.as_deref_mut() {
+            t.mark_prepare_art();
+        }
+        prewarm_visible_text(p, app, &self.carousel);
         p.begin_frame();
+        if let Some(t) = timer.as_deref_mut() {
+            t.mark_prepare_font();
+        }
         self.tiles.prepare_frame();
-        self.carousel.prepare_frame(p, app, &mut self.art, dt);
+        if app.page() == Page::ButtonTest {
+            test::prepare_frame(p);
+        }
+        if let Some(t) = timer.as_deref_mut() {
+            t.mark_prepare_tile();
+        }
+        let bakes = self.carousel.prepare_frame(p, app, &mut self.art, dt);
+        if let Some(t) = timer {
+            t.mark_prepare_carousel(bakes);
+        }
     }
 
     /// Draws the frame. Returns true while something eases toward a new
-    /// layout (the shelf, the settings list, a focus pop or a page fade), so
-    /// the caller keeps drawing every frame until it settles.
+    /// layout (the shelf, the settings list, a focus pop, ambient aura, or a page fade),
+    /// so the caller keeps drawing every frame until it settles to 0 FPS idle sleep.
     pub fn draw(&mut self, p: &mut Painter, app: &App, pad: &RawPad, dt: f32) -> bool {
-        let before = (self.shelf_x, self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits());
+        let before = (
+            self.shelf_x,
+            self.dock_yield,
+            self.dock_lifts,
+            self.categories_scroll,
+            self.settings_scroll,
+            self.detail_y,
+            self.store_y.1,
+            self.store_x,
+            self.shots_x.to_bits(),
+        );
         p.theme.colors = theme::colors(app.settings.theme, app.kids);
         let key = (Some(app.page()), app.depth());
         if key != self.page_key {
-            // The first frame shows at once; later pages fade in.
-            self.page_since = if self.page_key.0.is_none() { 1.0 } else { 0.0 };
+            let prev_page = self.page_key.0;
+            let prev_depth = self.page_key.1;
+            let new_page = app.page();
+            // Trigger Hero Morph when opening AppDetails/ServiceDetails from a 3D carousel
+            // or shrinking back to the carousel on B.
+            let from_carousel = prev_page.is_some_and(|pg| carousel::page_card_kind(pg).is_some());
+            let to_details = matches!(new_page, Page::AppDetails | Page::ServiceDetails);
+            let to_carousel = carousel::page_card_kind(new_page).is_some();
+            let from_details = matches!(prev_page, Some(Page::AppDetails | Page::ServiceDetails));
+            if from_carousel && to_details && key.1 > prev_depth {
+                if let Some(anchor) = self.carousel.focus_anchor {
+                    self.hero_morph = Some(HeroMorph { anchor, started: app.time, closing: false });
+                }
+            } else if from_details && to_carousel && key.1 < prev_depth {
+                if let Some(anchor) = self.carousel.focus_anchor {
+                    self.hero_morph = Some(HeroMorph { anchor, started: app.time, closing: true });
+                }
+            } else {
+                self.hero_morph = None;
+            }
+
+            // Skip duplicate full-screen fade when opening a carousel (has its own ENTRANCE_FADE)
+            // or when Hero Morph drives the transition.
+            let skip_fade = prev_page.is_none() || to_carousel || self.hero_morph.is_some();
+            self.page_since = if skip_fade { 1.0 } else { 0.0 };
             self.settings_scroll = 0.0;
             self.page_key = key;
-            store::opened(self, app, app.page());
+            store::opened(self, app, new_page);
             if self.expand.is_some() {
-                // The page grows out of its card instead of fading in.
                 self.page_since = 1.0;
             }
         } else {
             self.page_since += dt;
         }
 
-        chrome::background(p);
+        let skip_bg = store::fullscreen_viewer_open(app);
+        let kb_clip = overlays::keyboard_opaque_top(p, app);
+        if let Some(top) = kb_clip {
+            p.push_clip(rayui::geom::Rect::new(0.0, 0.0, p.w, top));
+        }
+
+        let aura_moving = if skip_bg { false } else { self.bg.draw(p, app, dt) };
         match app.page() {
             Page::Home => home::draw(self, p, app, dt),
             Page::Kids => home::kids(self, p, app, dt),
@@ -401,10 +481,43 @@ impl Ui {
             Page::StoreSearch => store::search(self, p, app, dt),
         }
 
+        // Shared-element Hero Morph visual ribbon (0.24 s open / 0.20 s close, then clears).
+        let mut hero_moving = false;
+        if let Some(morph) = self.hero_morph {
+            let dur = if morph.closing { HERO_CLOSE_SEC } else { HERO_OPEN_SEC };
+            let raw_t = ((app.time - morph.started) / dur) as f32;
+            if raw_t >= 1.0 {
+                self.hero_morph = None;
+            } else {
+                hero_moving = true;
+                let t = ease_out(raw_t);
+                let progress = if morph.closing { 1.0 - t } else { t };
+                let from = morph.anchor.rect;
+                let to = (chrome::MARGIN, chrome::TOP_H + 6.0, p.w - chrome::MARGIN * 2.0, 128.0);
+                let lerp = |a: f32, b: f32| a + (b - a) * progress;
+                let (mx, my, mw, mh) = (lerp(from.0, to.0), lerp(from.1, to.1), lerp(from.2, to.2), lerp(from.3, to.3));
+                let mr = lerp(morph.anchor.radius, 18.0);
+                let ribbon_alpha = (1.0 - t) * 0.45;
+                p.rect(mx, my, mw, mh, mr, alpha(morph.anchor.base, ribbon_alpha));
+                p.outline(mx, my, mw, mh, mr, 2.0, alpha(p.focus_color(), (1.0 - t) * 0.75));
+            }
+        }
+
+        if kb_clip.is_some() {
+            p.pop_clip();
+        }
+
         let fade = 1.0 - ease_out(self.page_since / 0.2);
         if fade > 0.0 {
             let c = mix(p.theme.colors.background_top, p.theme.colors.background_bottom, 0.5);
             p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(c, fade));
+        }
+
+        // Launch ceremony dim veil (`0.18 s` smooth fade-to-black around zoomed hero card).
+        let launch_t = app.launch_progress();
+        if launch_t > 0.0 {
+            let dim_a = (launch_t * launch_t).clamp(0.0, 1.0);
+            p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(rgb(0x000000), dim_a));
         }
 
         overlays::toasts(p, app);
@@ -418,7 +531,21 @@ impl Ui {
             overlays::keyboard(p, app);
         }
 
-        before != (self.shelf_x, self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.store_x, self.shots_x.to_bits())
+        before
+            != (
+                self.shelf_x,
+                self.dock_yield,
+                self.dock_lifts,
+                self.categories_scroll,
+                self.settings_scroll,
+                self.detail_y,
+                self.store_y.1,
+                self.store_x,
+                self.shots_x.to_bits(),
+            )
+            || aura_moving
+            || hero_moving
+            || launch_t > 0.0
             || self.carousel.moving(app.page(), app.time, &p.theme)
             || self.art.animating(app.time)
             || store::expanding(self, app)
@@ -430,40 +557,105 @@ impl Ui {
     }
 }
 
-/// Ensures text visible on the active page is queued into the appropriate
-/// `(Weight, bucket_px)` font buckets before `Painter::begin_frame()` flushes them.
-fn prewarm_visible_text(p: &mut Painter, app: &App) {
+/// Ensures text visible on the active page, overlays, dialogs, keyboard, and toasts
+/// is queued into the exact `(Weight, bucket_px)` font buckets before `Painter::begin_frame()`.
+fn prewarm_visible_text(p: &mut Painter, app: &App, carousel: &carousel::LibraryCarousel) {
     let lang = app.lang_code();
+    let pal = p.colors();
     match app.page() {
         Page::Home => {
-            for package in app.favorites() {
-                p.prewarm_text(package.manifest.name_for(lang), 32.0, Weight::Display);
+            p.prewarm_text(app.t(T::Favorites), 21.0, Weight::Bold);
+            let favorites = app.favorites();
+            for idx in carousel.visible_indices(app) {
+                if let Some(pkg) = favorites.get(idx) {
+                    let name = pkg.manifest.name_for(lang);
+                    p.prewarm_text(name, 32.0, Weight::Display);
+                    if let Some(first) = name.chars().next() {
+                        let mut buf = [0u8; 4];
+                        p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
+                    }
+                }
+            }
+            for btn in HomeButton::ALL {
+                p.prewarm_text(app.t(btn.title()), 32.0, Weight::Display);
             }
         }
         Page::Kids => {
-            for package in app.kids_apps() {
-                p.prewarm_text(package.manifest.name_for(lang), 24.0, Weight::Display);
-            }
-        }
-        Page::Games | Page::Apps | Page::Services => {
-            for package in app.grid_packages() {
-                let name = package.manifest.name_for(lang);
-                p.prewarm_text(name, 20.0, Weight::Bold);
-                p.prewarm_text(name, 26.0, Weight::Display);
-                p.prewarm_text(name, 44.0, Weight::Display);
-                if let Some(desc) = package.manifest.description_for(lang) {
-                    p.prewarm_text(desc, 19.0, Weight::Regular);
+            let hello = T::KidsHello.fmt(app.lang(), &[&app.current_profile_label()]);
+            p.prewarm_text(&hello, 34.0, Weight::Display);
+            let kids = app.kids_apps();
+            for idx in carousel.visible_indices(app) {
+                if let Some(pkg) = kids.get(idx) {
+                    let name = pkg.manifest.name_for(lang);
+                    p.prewarm_text(name, 28.0, Weight::Display);
+                    if let Some(first) = name.chars().next() {
+                        let mut buf = [0u8; 4];
+                        p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
+                    }
                 }
             }
         }
+        Page::Games | Page::Apps | Page::Services => {
+            let title = match app.page() {
+                Page::Games => app.t(T::Games),
+                Page::Services => app.t(T::Services),
+                _ => app.t(T::Apps),
+            };
+            p.prewarm_text(title, 34.0, Weight::Display);
+            let packages: Vec<_> = app.grid_packages().collect();
+            for idx in carousel.visible_indices(app) {
+                if let Some(package) = packages.get(idx) {
+                    let name = package.manifest.name_for(lang);
+                    p.prewarm_text(name, 19.0, Weight::Bold);
+                    p.prewarm_text(name, 26.0, Weight::Display);
+                    if let Some(first) = name.chars().next() {
+                        let mut buf = [0u8; 4];
+                        p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
+                    }
+                    if app.page() == Page::Services {
+                        if let Some(svc) = app.installed_services().iter().find(|s| s.id() == package.id()) {
+                            let (_, _, label) = carousel::service_state_info(app, svc, &pal);
+                            p.prewarm_text(&label, 15.0, Weight::Regular);
+                            p.prewarm_text(&label, 19.0, Weight::Regular);
+                        }
+                    } else if let Some(desc) = package.manifest.description_for(lang) {
+                        p.prewarm_text(desc, 19.0, Weight::Regular);
+                    }
+                }
+            }
+        }
+        Page::Settings => {
+            p.prewarm_text(app.t(T::Settings), 34.0, Weight::Display);
+            for cat in crate::app::Category::ALL {
+                p.prewarm_text(app.t(cat.title()), 25.0, Weight::Regular);
+                p.prewarm_text(app.t(cat.title()), 25.0, Weight::Bold);
+            }
+            if app.focus.in_content {
+                for item in app.settings_items(app.focused_category()).iter().take(24) {
+                    p.prewarm_text(&item.label, 24.0, Weight::Regular);
+                    p.prewarm_text(&item.label, 24.0, Weight::Bold);
+                }
+            }
+        }
+        Page::AppDetails | Page::ServiceDetails | Page::ProfileDetails => {
+            for item in app.detail_items().iter().take(20) {
+                p.prewarm_text(&item.label, 24.0, Weight::Regular);
+                p.prewarm_text(&item.label, 24.0, Weight::Bold);
+            }
+        }
         Page::Store => {
+            p.prewarm_text(app.t(T::Store), 34.0, Weight::Display);
             if let Some(row) = app.store.shown() {
                 let col = app.store.col();
                 if row.kind == crate::storefront::RowKind::Featured {
-                    if let Some(g) = row.cards.get(col) {
-                        p.prewarm_text(g.name_for(lang), 44.0, Weight::Display);
-                        if let Some(desc) = g.description_for(lang) {
-                            p.prewarm_text(desc, 23.0, Weight::Regular);
+                    // Prewarm current AND col±1 neighbor cards so Featured swipes hit 0 font spikes.
+                    let neighbors = [col.checked_sub(1), Some(col), (col + 1 < row.cards.len()).then_some(col + 1)];
+                    for idx in neighbors.into_iter().flatten() {
+                        if let Some(g) = row.cards.get(idx) {
+                            p.prewarm_text(g.name_for(lang), 44.0, Weight::Display);
+                            if let Some(desc) = g.description_for(lang) {
+                                p.prewarm_text(desc, 23.0, Weight::Regular);
+                            }
                         }
                     }
                 } else {
@@ -518,9 +710,27 @@ fn prewarm_visible_text(p: &mut Painter, app: &App) {
                 }
             }
         }
-        _ => {}
+        Page::ButtonTest => {
+            p.prewarm_text(app.t(T::TestTitle), 34.0, Weight::Display);
+        }
+    }
+    if let Some(d) = &app.dialog {
+        p.prewarm_text(&d.title, 28.0, Weight::Display);
+        for (label, _) in d.buttons.iter().take(12) {
+            p.prewarm_text(label, 24.0, Weight::Regular);
+            p.prewarm_text(label, 24.0, Weight::Bold);
+        }
+    }
+    if let Some(kb) = &app.keyboard {
+        p.prewarm_text(&kb.title, 24.0, Weight::Display);
+        p.prewarm_text(&kb.text, 26.0, Weight::Regular);
+    }
+    if let Some(pin) = &app.cast_pin {
+        p.prewarm_text(app.t(T::CastPinTitle), 28.0, Weight::Display);
+        p.prewarm_text(&pin.device_name, 21.0, Weight::Regular);
+        p.prewarm_text("0123456789", 42.0, Weight::Display);
     }
     for toast in &app.toasts {
-        p.prewarm_text(&toast.text, 22.0, Weight::Bold);
+        p.prewarm_text(&toast.text, 23.0, Weight::Regular);
     }
 }

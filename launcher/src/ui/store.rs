@@ -100,11 +100,7 @@ fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, prog
     let Tile { x, y, size } = *shape;
     let base = base_color(p, g);
     let status = app.store.job_for(&g.repo).filter(|_| progress).map(|(_, status)| status);
-    let mask = if size == GRID_TILE {
-        ui.tiles.get(size as usize)
-    } else {
-        None
-    };
+    let mask = ui.tiles.get(size.round() as usize);
     if let Some(mask) = mask {
         mask.background(p, shape, base);
     } else {
@@ -537,7 +533,11 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
                 }
                 icons::restart(p, x + size / 2.0, ty + size / 2.0, size * 0.42, pal.on_primary);
                 if on {
-                    shape.focus(p, pop);
+                    if let Some(mask) = ui.tiles.get(size.round() as usize) {
+                        mask.focus(p, &shape, pop);
+                    } else {
+                        shape.focus(p, pop);
+                    }
                 }
             }
             let label = p.fit(app.t(T::StoreUpdateAll), step - 6.0, 21.0, Weight::Regular);
@@ -550,7 +550,11 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
         }
         if on {
             if tile_visible {
-                shape.focus(p, pop);
+                if let Some(mask) = ui.tiles.get(size.round() as usize) {
+                    mask.focus(p, &shape, pop);
+                } else {
+                    shape.focus(p, pop);
+                }
             }
             ui.card_rect = Some((x, ty, size, size));
         }
@@ -645,10 +649,72 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
     x
 }
 
+/// Cached StoreDetail text wraps and follow links so scrolling does not
+/// re-wrap descriptions/controls or rebuild `follow_links()` every frame.
+#[derive(Default)]
+pub(super) struct DetailCache {
+    key: (String, &'static str, bool, u32),
+    desc_lines: Vec<String>,
+    control_lines: Vec<(String, Vec<String>)>,
+    links: Vec<Link>,
+}
+
+/// True when `StoreDetail` has a full-screen opaque viewer (`viewer` or `qr`)
+/// open so the caller can skip drawing the background behind it.
+pub(super) fn fullscreen_viewer_open(app: &App) -> bool {
+    app.page() == Page::StoreDetail
+        && app.store.detail.as_ref().is_some_and(|v| v.viewer.is_some() || v.qr.is_some())
+}
+
 /// A gizlet's page: its cover, what it is, what can be done, and more about it.
 pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     let Some(view) = &app.store.detail else { return };
+    let data = view.data.ready();
+    let shots = data.map_or(&[][..], |d| d.device_screenshots.as_slice());
+
+    // Fast path: full-screen opaque screenshot/QR viewers cover 100% of the viewport,
+    // so skip laying out and drawing the entire underlying detail page.
+    if let Some(index) = view.viewer {
+        viewer(ui, p, app, shots, index);
+        return;
+    }
+    let lang = app.lang_code();
+    let cache_key = (view.repo.clone(), lang, data.is_some(), p.w.to_bits());
+    if ui.detail_cache.key != cache_key {
+        let full = p.w - MARGIN * 2.0;
+        let desc_lines = view
+            .summary()
+            .and_then(|g| g.description_for(lang))
+            .map(|d| p.wrap(d, full, 22.0, Weight::Regular))
+            .unwrap_or_default();
+        let control_lines = if let Some(controls) = data.map(|d| &d.controls).filter(|c| !c.is_empty()) {
+            let glyph_w = controls
+                .iter()
+                .take(8)
+                .map(|c| {
+                    let label = control_glyph(app, &c.button);
+                    if label.chars().count() == 1 { 30.0 } else { icons::pill_width(p, &label, 28.0) }
+                })
+                .fold(30.0, f32::max);
+            let action_w = (full - glyph_w - 18.0).max(80.0);
+            controls
+                .iter()
+                .take(8)
+                .map(|c| (control_glyph(app, &c.button), p.wrap(c.action_for(lang), action_w, 22.0, Weight::Regular)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let links = data.map(|d| d.follow_links()).unwrap_or_default();
+        ui.detail_cache = DetailCache { key: cache_key, desc_lines, control_lines, links };
+    }
+    if let Some(index) = view.qr {
+        let links = ui.detail_cache.links.clone();
+        qr_viewer(ui, p, app, &links, index);
+        return;
+    }
+
     let offers = app.store_offers();
     let Some(g) = view.summary() else {
         chrome::page_title(p, app.t(T::Store));
@@ -658,10 +724,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         detail_hints(p, app, view.focus, &offers);
         return;
     };
-    let lang = app.lang_code();
     let installed = app.installed_kind(&g.id);
-    let data = view.data.ready();
-    let shots = data.map_or(&[][..], |d| d.device_screenshots.as_slice());
 
     // The card the page opened from grows into the header.
     let opened = ui.expand.map_or(1.0, |(_, since)| ease_out(((app.time - since) / EXPAND as f64) as f32));
@@ -703,80 +766,83 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     ui.detail_y = approach(ui.detail_y, scroll_target, 12.0, dt);
     let sy = -ui.detail_y;
 
-    // Header: the cover under a scrim; without one, the icon blown up behind
-    // it, which reads as a soft backdrop in the gizlet's colours.
+    // Header: only draw when visible in `[0, p.h]`.
     let base = base_color(p, g);
     let header_y = hy + sy;
-    p.rect(hx, header_y, hw, hh, 22.0 * (1.0 - opened), mix(base, pal.background_bottom, 0.45));
-    let shape = Shape::frame(p.w / HEADER_H, 0.0, true);
-    let backdrop = match app.store.art_path(g.device_cover_url.as_deref()) {
-        Some(cover) => ui.art.get(cover, shape, app.time).map(|(t, fade)| (t, ease_out(fade))),
-        None => app.store.art_path(g.device_icon_url.as_deref()).and_then(|icon| ui.art.get(icon, shape, app.time)).map(|(t, fade)| (t, ease_out(fade) * 0.55)),
-    };
-    if let Some((texture, shown)) = backdrop {
-        p.texture(texture, hx, header_y, hw, hh, tint(shown));
-    }
-    if opened >= 1.0 {
-        p.gradient_v(0.0, header_y + hh - 110.0, p.w, 110.0, alpha(pal.background_top, 0.0), mix(pal.background_top, pal.background_bottom, 0.25));
-    }
-
     let a = content;
     let fg = alpha(pal.on_surface, a);
     let dim = alpha(pal.on_surface_variant, a);
-    // Icon, name and what it is.
-    let icon = 116.0;
-    let (ix, iy) = (MARGIN, header_y + HEADER_H - icon * 0.62);
-    if a > 0.01 {
-        tile(ui, p, app, g, &Tile { x: ix, y: iy, size: icon }, false);
-        let nx = ix + icon + 28.0;
-        let name = p.fit(g.name_for(lang), p.w - nx - MARGIN, 42.0, Weight::Display);
-        p.text_mid(&name, nx, header_y + HEADER_H - 46.0, 42.0, Weight::Display, tint(a));
-        // Who made it: their picture and name, then what it is.
-        let developer = data.and_then(|d| d.developer.as_ref());
-        let by = developer
-            .map(|d| d.display_name().to_string())
-            .or_else(|| data.map(|d| d.owner.clone()).filter(|o| !o.is_empty()))
-            .unwrap_or_else(|| owner_of(&view.repo));
-        let version = g.version.as_deref().map(|v| format!(" · {v}")).unwrap_or_default();
-        let ly = header_y + HEADER_H + 4.0;
-        let mut lx = nx;
-        if let Some(dev) = developer {
-            lx += avatar(ui, p, app, dev, lx, ly, 28.0, a) + 10.0;
+    let header_visible = header_y + hh + 60.0 >= 0.0 && header_y <= p.h;
+    if header_visible {
+        p.rect(hx, header_y, hw, hh, 22.0 * (1.0 - opened), mix(base, pal.background_bottom, 0.45));
+        let shape = Shape::frame(p.w / HEADER_H, 0.0, true);
+        let backdrop = match app.store.art_path(g.device_cover_url.as_deref()) {
+            Some(cover) => ui.art.get(cover, shape, app.time).map(|(t, fade)| (t, ease_out(fade))),
+            None => app.store.art_path(g.device_icon_url.as_deref()).and_then(|icon| ui.art.get(icon, shape, app.time)).map(|(t, fade)| (t, ease_out(fade) * 0.55)),
+        };
+        if let Some((texture, shown)) = backdrop {
+            p.texture(texture, hx, header_y, hw, hh, tint(shown));
         }
-        let by = p.fit(&by, (p.w - lx - MARGIN) * 0.6, 22.0, Weight::Bold);
-        lx += p.text_mid(&by, lx, ly, 22.0, Weight::Bold, alpha(pal.on_surface, 0.9 * a));
-        p.text_mid(&format!(" · {}{version}", kind_label(app, g)), lx, ly, 22.0, Weight::Regular, dim);
-        // Chips: unlisted, service, and where the installed copy came from.
-        let mut cx = nx;
-        let cy = header_y + HEADER_H + 40.0;
-        if g.is_unlisted() {
-            cx += chip(p, app.t(T::StoreUnlisted), cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 10.0;
+        if opened >= 1.0 {
+            p.gradient_v(0.0, header_y + hh - 110.0, p.w, 110.0, alpha(pal.background_top, 0.0), mix(pal.background_top, pal.background_bottom, 0.25));
         }
-        if g.is_service() {
-            cx += chip(p, app.t(T::StoreService), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 10.0;
-        }
-        // What the dev channel offers: only that, or a newer release than the stable one.
-        if let Some(channels) = &g.channels {
-            let label = match &channels.dev {
-                _ if channels.dev_only() => Some(app.t(T::ChannelDevOnly).to_string()),
-                Some(dev) => Some(T::ChannelDevVersion.fmt(app.lang(), &[&dev.version])),
-                None => None,
-            };
-            if let Some(label) = label {
-                cx += chip(p, &label, cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 10.0;
+
+        // Icon, name and what it is.
+        let icon = 116.0;
+        let (ix, iy) = (MARGIN, header_y + HEADER_H - icon * 0.62);
+        if a > 0.01 {
+            tile(ui, p, app, g, &Tile { x: ix, y: iy, size: icon }, false);
+            let nx = ix + icon + 28.0;
+            let name = p.fit(g.name_for(lang), p.w - nx - MARGIN, 42.0, Weight::Display);
+            p.text_mid(&name, nx, header_y + HEADER_H - 46.0, 42.0, Weight::Display, tint(a));
+            let developer = data.and_then(|d| d.developer.as_ref());
+            let by = developer
+                .map(|d| d.display_name().to_string())
+                .or_else(|| data.map(|d| d.owner.clone()).filter(|o| !o.is_empty()))
+                .unwrap_or_else(|| owner_of(&view.repo));
+            let version = g.version.as_deref().map(|v| format!(" · {v}")).unwrap_or_default();
+            let ly = header_y + HEADER_H + 4.0;
+            let mut lx = nx;
+            if let Some(dev) = developer {
+                lx += avatar(ui, p, app, dev, lx, ly, 28.0, a) + 10.0;
             }
-        }
-        if let Some(license) = &g.license {
-            chip(p, license, cx, cy, alpha(pal.surface_variant, a), dim);
+            let by = p.fit(&by, (p.w - lx - MARGIN) * 0.6, 22.0, Weight::Bold);
+            lx += p.text_mid(&by, lx, ly, 22.0, Weight::Bold, alpha(pal.on_surface, 0.9 * a));
+            p.text_mid(&format!(" · {}{version}", kind_label(app, g)), lx, ly, 22.0, Weight::Regular, dim);
+            let mut cx = nx;
+            let cy = header_y + HEADER_H + 40.0;
+            if g.is_unlisted() {
+                cx += chip(p, app.t(T::StoreUnlisted), cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 10.0;
+            }
+            if g.is_service() {
+                cx += chip(p, app.t(T::StoreService), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 10.0;
+            }
+            if let Some(channels) = &g.channels {
+                let label = match &channels.dev {
+                    _ if channels.dev_only() => Some(app.t(T::ChannelDevOnly).to_string()),
+                    Some(dev) => Some(T::ChannelDevVersion.fmt(app.lang(), &[&dev.version])),
+                    None => None,
+                };
+                if let Some(label) = label {
+                    cx += chip(p, &label, cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 10.0;
+                }
+            }
+            if let Some(license) = &g.license {
+                chip(p, license, cx, cy, alpha(pal.surface_variant, a), dim);
+            }
         }
     }
 
     let ay = header_y + HEADER_H + 78.0;
-    let ax = detail_actions(ui, p, app, &offers, ay, a, dt);
-    if offers.is_empty() && app.store.job_for(&view.repo).is_none() && data.is_some() && installed.is_none() {
+    let actions_visible = ay + 120.0 >= 0.0 && ay <= p.h;
+    let ax = if actions_visible {
+        detail_actions(ui, p, app, &offers, ay, a, dt)
+    } else {
+        MARGIN
+    };
+    if actions_visible && offers.is_empty() && app.store.job_for(&view.repo).is_none() && data.is_some() && installed.is_none() {
         p.text_mid(app.t(T::StoreNoPackage), MARGIN, ay + 28.0, 23.0, Weight::Regular, dim);
     }
-    // A note beside the buttons, or under them, wrapped, when it does not fit there.
     let note = if app.store.other_source(installed) {
         Some(T::StoreOtherSource)
     } else if g.is_unlisted() {
@@ -787,50 +853,54 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let mut below = 0.0;
     if let Some(note) = note.map(|key| app.t(key)) {
         if p.measure(note, 20.0, Weight::Regular) <= p.w - ax - 6.0 - MARGIN {
-            p.text_mid(note, ax + 6.0, ay + 28.0, 20.0, Weight::Regular, dim);
+            if actions_visible {
+                p.text_mid(note, ax + 6.0, ay + 28.0, 20.0, Weight::Regular, dim);
+            }
         } else {
             let lines = p.wrap(note, p.w - MARGIN * 2.0, 20.0, Weight::Regular);
-            for (index, line) in lines.iter().enumerate() {
-                p.text_mid(line, MARGIN, ay + 78.0 + index as f32 * 27.0, 20.0, Weight::Regular, dim);
+            if actions_visible {
+                for (index, line) in lines.iter().enumerate() {
+                    p.text_mid(line, MARGIN, ay + 78.0 + index as f32 * 27.0, 20.0, Weight::Regular, dim);
+                }
             }
             below = 8.0 + lines.len() as f32 * 27.0;
         }
     }
 
-    // Facts in a strip.
+    // Facts in a strip (culled when scrolled above/below viewport).
     let fy = ay + 96.0 + below;
-    let size = data.and_then(|d| d.package_here()).and_then(|p| p.size).map(human_size);
-    // Fame first, with its flame: downloads, likes and comments together.
-    let facts: Vec<(T, String)> = vec![
-        (T::StoreFame, compact(g.fame.max(g.downloads))),
-        (T::StoreLikes, compact(g.likes)),
-        (T::StoreComments, compact(g.comments)),
-        (T::StoreVersion, shown_version(app, g).unwrap_or_else(|| "—".into())),
-        (T::StoreSize, size.unwrap_or_else(|| "—".into())),
-    ];
-    let col_w = (p.w - MARGIN * 2.0) / facts.len() as f32;
-    p.rect(MARGIN, fy, p.w - MARGIN * 2.0, 84.0, 18.0, alpha(pal.surface, 0.7 * a));
-    for (i, (label, value)) in facts.iter().enumerate() {
-        let cx = MARGIN + col_w * (i as f32 + 0.5);
-        p.text_center(app.t(*label), cx, fy + 26.0, 18.0, Weight::Regular, dim);
-        let value = p.fit(value, col_w - 50.0, 25.0, Weight::Display);
-        if *label == T::StoreFame {
-            let w = p.measure(&value, 25.0, Weight::Display);
-            flame(p, cx - w / 2.0 - 4.0, fy + 55.0, 26.0, alpha(FLAME, a), alpha(FLAME_CORE, a));
-            p.text_center(&value, cx + 12.0, fy + 56.0, 25.0, Weight::Display, fg);
-        } else {
-            p.text_center(&value, cx, fy + 56.0, 25.0, Weight::Display, fg);
-        }
-        if i > 0 {
-            p.rect(MARGIN + col_w * i as f32, fy + 18.0, 1.5, 48.0, 0.0, alpha(pal.outline, 0.8 * a));
+    if fy + 84.0 >= 0.0 && fy <= p.h {
+        let size = data.and_then(|d| d.package_here()).and_then(|p| p.size).map(human_size);
+        let facts: Vec<(T, String)> = vec![
+            (T::StoreFame, compact(g.fame.max(g.downloads))),
+            (T::StoreLikes, compact(g.likes)),
+            (T::StoreComments, compact(g.comments)),
+            (T::StoreVersion, shown_version(app, g).unwrap_or_else(|| "—".into())),
+            (T::StoreSize, size.unwrap_or_else(|| "—".into())),
+        ];
+        let col_w = (p.w - MARGIN * 2.0) / facts.len() as f32;
+        p.rect(MARGIN, fy, p.w - MARGIN * 2.0, 84.0, 18.0, alpha(pal.surface, 0.7 * a));
+        for (i, (label, value)) in facts.iter().enumerate() {
+            let cx = MARGIN + col_w * (i as f32 + 0.5);
+            p.text_center(app.t(*label), cx, fy + 26.0, 18.0, Weight::Regular, dim);
+            let value = p.fit(value, col_w - 50.0, 25.0, Weight::Display);
+            if *label == T::StoreFame {
+                let w = p.measure(&value, 25.0, Weight::Display);
+                flame(p, cx - w / 2.0 - 4.0, fy + 55.0, 26.0, alpha(FLAME, a), alpha(FLAME_CORE, a));
+                p.text_center(&value, cx + 12.0, fy + 56.0, 25.0, Weight::Display, fg);
+            } else {
+                p.text_center(&value, cx, fy + 56.0, 25.0, Weight::Display, fg);
+            }
+            if i > 0 {
+                p.rect(MARGIN + col_w * i as f32, fy + 18.0, 1.5, 48.0, 0.0, alpha(pal.outline, 0.8 * a));
+            }
         }
     }
 
-    // Screenshots, as the handheld shows them.
+    // Screenshots, culled vertically when outside `[0, p.h]`.
     let mut y = fy + 124.0;
     ui.shots_span = (y - 16.0 + ui.detail_y, y + 30.0 + 216.0 + ui.detail_y);
     if !shots.is_empty() {
-        p.text_mid(app.t(T::StoreScreenshots), MARGIN, y, 26.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { p.focus_color() } else { fg });
         let (sw, sh) = (288.0, 216.0);
         let step = sw + 22.0;
         let focus = match view.focus { DetailFocus::Shots(i) => i, _ => 0 };
@@ -838,21 +908,24 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let view_w = p.w - MARGIN * 2.0;
         let target = MARGIN - (focus as f32 * step + sw / 2.0 - view_w / 2.0).clamp(0.0, (row_w - view_w).max(0.0));
         ui.shots_x = if ui.shots_x.is_nan() { target } else { approach(ui.shots_x, target, 14.0, dt) };
-        let pop = ui.button_pop.update((41, focus), dt);
-        for (i, url) in shots.iter().enumerate() {
-            let x = ui.shots_x + i as f32 * step;
-            let sy = y + 30.0;
-            if x + sw < 0.0 || x > p.w {
-                continue;
-            }
-            p.rect(x, sy, sw, sh, 16.0, alpha(pal.surface, a));
-            let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::frame(4.0 / 3.0, 16.0 / sh, false), app.time));
-            match art {
-                Some((texture, fade)) => p.texture(texture, x, sy, sw, sh, tint(ease_out(fade) * a)),
-                None => icons::spinner(p, x + sw / 2.0, sy + sh / 2.0, 14.0, 3.0, alpha(pal.on_surface_variant, 0.6 * a)),
-            }
-            if view.focus == DetailFocus::Shots(i) && view.viewer.is_none() {
-                focus_ring(p, x, sy, sw, sh, 16.0, pop);
+        if y + 30.0 + sh + 20.0 >= 0.0 && y - 20.0 <= p.h {
+            p.text_mid(app.t(T::StoreScreenshots), MARGIN, y, 26.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { p.focus_color() } else { fg });
+            let pop = ui.button_pop.update((41, focus), dt);
+            for (i, url) in shots.iter().enumerate() {
+                let x = ui.shots_x + i as f32 * step;
+                let sy = y + 30.0;
+                if x + sw < 0.0 || x > p.w {
+                    continue;
+                }
+                p.rect(x, sy, sw, sh, 16.0, alpha(pal.surface, a));
+                let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::frame(4.0 / 3.0, 16.0 / sh, false), app.time));
+                match art {
+                    Some((texture, fade)) => p.texture(texture, x, sy, sw, sh, tint(ease_out(fade) * a)),
+                    None => icons::spinner(p, x + sw / 2.0, sy + sh / 2.0, 14.0, 3.0, alpha(pal.on_surface_variant, 0.6 * a)),
+                }
+                if view.focus == DetailFocus::Shots(i) && view.viewer.is_none() {
+                    focus_ring(p, x, sy, sw, sh, 16.0, pop);
+                }
             }
         }
         y += 30.0 + sh + 46.0;
@@ -860,65 +933,73 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         ui.shots_x = f32::NAN;
     }
 
-    // About, then the controls under the description. Long lines wrap.
+    // About + controls (using cached wrapped lines and per-line vertical culling).
     let about_c = if view.focus == DetailFocus::About { p.focus_color() } else { fg };
     let full = p.w - MARGIN * 2.0;
-    p.text_mid(app.t(T::StoreAbout), MARGIN, y, 26.0, Weight::Display, about_c);
+    if y + 26.0 >= 0.0 && y - 20.0 <= p.h {
+        p.text_mid(app.t(T::StoreAbout), MARGIN, y, 26.0, Weight::Display, about_c);
+    }
     ui.about_top = y - 16.0 + ui.detail_y;
-    let description = g.description_for(lang).unwrap_or("");
     let mut ty = y + 38.0;
-    for line in p.wrap(description, full, 22.0, Weight::Regular).iter() {
-        p.text_mid(line, MARGIN, ty, 22.0, Weight::Regular, fg);
+    for line in &ui.detail_cache.desc_lines {
+        if ty + 20.0 >= 0.0 && ty - 20.0 <= p.h {
+            p.text_mid(line, MARGIN, ty, 22.0, Weight::Regular, fg);
+        }
         ty += 31.0;
     }
     if !g.tags.is_empty() {
-        let mut tx = MARGIN;
-        for tag in g.tags.iter().take(6) {
-            let label = format!("#{tag}");
-            let w = p.measure(&label, 18.0, Weight::Regular) + 20.0;
-            if tx + w > MARGIN + full {
-                break;
+        if ty + 30.0 >= 0.0 && ty - 10.0 <= p.h {
+            let mut tx = MARGIN;
+            for tag in g.tags.iter().take(6) {
+                let label = format!("#{tag}");
+                let w = p.measure(&label, 18.0, Weight::Regular) + 20.0;
+                if tx + w > MARGIN + full {
+                    break;
+                }
+                p.rect(tx, ty - 5.0, w, 28.0, 14.0, alpha(pal.surface_variant, a));
+                p.text_center(&label, tx + w / 2.0, ty + 9.0, 18.0, Weight::Regular, dim);
+                tx += w + 8.0;
             }
-            p.rect(tx, ty - 5.0, w, 28.0, 14.0, alpha(pal.surface_variant, a));
-            p.text_center(&label, tx + w / 2.0, ty + 9.0, 18.0, Weight::Regular, dim);
-            tx += w + 8.0;
         }
         ty += 26.0;
     }
     let mut end = ty;
-    if let Some(controls) = data.map(|d| &d.controls).filter(|c| !c.is_empty()) {
+    if !ui.detail_cache.control_lines.is_empty() {
         let (cx, top) = (MARGIN, ty + 30.0);
-        p.text_mid(app.t(T::StoreControls), cx, top, 26.0, Weight::Display, about_c);
+        if top + 26.0 >= 0.0 && top - 20.0 <= p.h {
+            p.text_mid(app.t(T::StoreControls), cx, top, 26.0, Weight::Display, about_c);
+        }
         let hole = mix(pal.background_bottom, pal.background_top, 0.5);
-        let glyph_w = controls.iter().take(8).map(|c| {
-            let label = control_glyph(app, &c.button);
-            if label.chars().count() == 1 { 30.0 } else { icons::pill_width(p, &label, 28.0) }
+        let glyph_w = ui.detail_cache.control_lines.iter().map(|(label, _)| {
+            if label.chars().count() == 1 { 30.0 } else { icons::pill_width(p, label, 28.0) }
         }).fold(30.0, f32::max);
         let action_x = cx + glyph_w + 18.0;
-        let action_w = cx + full - action_x;
         let mut cy = top + 42.0;
-        for control in controls.iter().take(8) {
-            let label = control_glyph(app, &control.button);
-            if label.chars().count() == 1 {
-                icons::button_glyph(p, &label, cx + 15.0, cy, 15.0, alpha(pal.on_surface, a), hole);
-            } else {
-                let gw = icons::pill_width(p, &label, 28.0);
-                icons::pill_glyph(p, &label, cx + gw / 2.0, cy, 28.0, alpha(pal.on_surface, a), hole);
+        for (label, lines) in &ui.detail_cache.control_lines {
+            let row_h = 38.0 + lines.len().saturating_sub(1) as f32 * 29.0;
+            if cy + row_h >= 0.0 && cy - 20.0 <= p.h {
+                if label.chars().count() == 1 {
+                    icons::button_glyph(p, label, cx + 15.0, cy, 15.0, alpha(pal.on_surface, a), hole);
+                } else {
+                    let gw = icons::pill_width(p, label, 28.0);
+                    icons::pill_glyph(p, label, cx + gw / 2.0, cy, 28.0, alpha(pal.on_surface, a), hole);
+                }
+                for (index, line) in lines.iter().enumerate() {
+                    p.text_mid(line, action_x, cy + index as f32 * 29.0, 22.0, Weight::Regular, fg);
+                }
             }
-            let lines = p.wrap(control.action_for(lang), action_w, 22.0, Weight::Regular);
-            for (index, line) in lines.iter().enumerate() {
-                p.text_mid(line, action_x, cy + index as f32 * 29.0, 22.0, Weight::Regular, fg);
-            }
-            cy += 38.0 + lines.len().saturating_sub(1) as f32 * 29.0;
+            cy += row_h;
         }
         end = end.max(cy - 38.0 + 16.0);
     }
     if let Load::Failed(error) = &view.data {
-        p.text_mid(&store_error(app.lang(), error), MARGIN, y + 38.0, 21.0, Weight::Regular, pal.error);
+        if y + 60.0 >= 0.0 && y <= p.h {
+            p.text_mid(&store_error(app.lang(), error), MARGIN, y + 38.0, 21.0, Weight::Regular, pal.error);
+        }
     }
     ui.about_end = end + ui.detail_y;
-    // Who made it and where to follow them, with a QR code for a phone.
-    let links = data.map(|d| d.follow_links()).unwrap_or_default();
+    // Who made it and where to follow them, with a QR code for a phone (culled when off-screen).
+    let links = ui.detail_cache.links.clone();
     if let Some(d) = data.filter(|_| !links.is_empty()) {
         end = developer_section(ui, p, app, d, &links, end + 56.0, a, dt);
     }
@@ -936,13 +1017,6 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     chrome::status(p, app);
 
     detail_hints(p, app, view.focus, &offers);
-
-    if let Some(index) = view.viewer {
-        viewer(ui, p, app, shots, index);
-    }
-    if let Some(index) = view.qr {
-        qr_viewer(ui, p, app, &links, index);
-    }
 }
 
 const FLAME: Color = rgb(0xf2541b);
@@ -1005,40 +1079,50 @@ fn developer_section(ui: &mut Ui, p: &mut Painter, app: &App, d: &Detail, links:
         DetailFocus::Links(i) => Some(i.min(links.len() - 1)),
         _ => None,
     };
-    p.text_mid(app.t(T::StoreDeveloper), MARGIN, y, 26.0, Weight::Display, if chosen.is_some() { p.focus_color() } else { fg });
+    let visible = y <= p.h + 20.0;
+    if visible {
+        p.text_mid(app.t(T::StoreDeveloper), MARGIN, y, 26.0, Weight::Display, if chosen.is_some() { p.focus_color() } else { fg });
+    }
     let qr_side = 212.0;
     let right = p.w - MARGIN - qr_side - 48.0;
     let mut ly = y + 40.0;
     if let Some(dev) = &d.developer {
-        avatar(ui, p, app, dev, MARGIN, ly + 32.0, 64.0, a);
-        let nx = MARGIN + 82.0;
-        let name = p.fit(dev.display_name(), right - nx, 28.0, Weight::Display);
-        p.text_mid(&name, nx, ly + 16.0, 28.0, Weight::Display, fg);
-        let mut facts = vec![format!("@{}", dev.login)];
-        if dev.kind.as_deref() == Some("organization") {
-            facts.push(app.t(T::StoreOrganization).into());
+        if visible {
+            avatar(ui, p, app, dev, MARGIN, ly + 32.0, 64.0, a);
+            let nx = MARGIN + 82.0;
+            let name = p.fit(dev.display_name(), right - nx, 28.0, Weight::Display);
+            p.text_mid(&name, nx, ly + 16.0, 28.0, Weight::Display, fg);
+            let mut facts = vec![format!("@{}", dev.login)];
+            if dev.kind.as_deref() == Some("organization") {
+                facts.push(app.t(T::StoreOrganization).into());
+            }
+            if let Some(n) = dev.followers {
+                facts.push(T::StoreFollowers.fmt(app.lang(), &[&compact(n)]));
+            }
+            let line = p.fit(&facts.join(" · "), right - nx, 20.0, Weight::Regular);
+            p.text_mid(&line, nx, ly + 48.0, 20.0, Weight::Regular, dim);
         }
-        if let Some(n) = dev.followers {
-            facts.push(T::StoreFollowers.fmt(app.lang(), &[&compact(n)]));
-        }
-        let line = p.fit(&facts.join(" · "), right - nx, 20.0, Weight::Regular);
-        p.text_mid(&line, nx, ly + 48.0, 20.0, Weight::Regular, dim);
         ly += 82.0;
         if let Some(bio) = dev.bio.as_deref().filter(|b| !b.trim().is_empty()) {
-            for line in p.wrap(bio, right - MARGIN, 21.0, Weight::Regular).iter().take(2) {
-                p.text_mid(line, MARGIN, ly + 12.0, 21.0, Weight::Regular, fg);
+            let bio_lines = p.wrap(bio, right - MARGIN, 21.0, Weight::Regular);
+            for line in bio_lines.iter().take(2) {
+                if visible {
+                    p.text_mid(line, MARGIN, ly + 12.0, 21.0, Weight::Regular, fg);
+                }
                 ly += 30.0;
             }
             ly += 6.0;
         }
     }
-    for line in p.wrap(app.t(T::StoreFollowNote), right - MARGIN, 20.0, Weight::Regular).iter().take(2) {
-        p.text_mid(line, MARGIN, ly + 12.0, 20.0, Weight::Regular, dim);
+    let follow_lines = p.wrap(app.t(T::StoreFollowNote), right - MARGIN, 20.0, Weight::Regular);
+    for line in follow_lines.iter().take(2) {
+        if visible {
+            p.text_mid(line, MARGIN, ly + 12.0, 20.0, Weight::Regular, dim);
+        }
         ly += 28.0;
     }
 
     // The links as chips, wrapping; the gizlet's page, to like it and comment, in the accent colour.
-    // Where the section starts, its QR code ends and the chosen chip ends, unscrolled, for the page to scroll to them.
     ui.links_span = (y - 16.0 + ui.detail_y, y + 12.0 + qr_side + 78.0 + ui.detail_y, 0.0);
     let pop = ui.tile_pop.update((43, chosen.unwrap_or(99)), dt);
     let h = 46.0;
@@ -1051,14 +1135,16 @@ fn developer_section(ui: &mut Ui, p: &mut Painter, app: &App, d: &Detail, links:
             cx = MARGIN;
             cy += h + 12.0;
         }
-        let page = link.kind == "community";
-        let (bg, text_c) = if page { (pal.primary, pal.on_primary) } else { (pal.surface_variant, pal.on_surface) };
-        p.rect(cx, cy - h / 2.0, w, h, h / 2.0, alpha(bg, a));
-        link_icon(p, link, cx + 26.0, cy, 20.0, alpha(text_c, a), alpha(bg, a));
-        p.text_mid(&label, cx + 46.0, cy, 20.0, Weight::Bold, alpha(text_c, a));
+        if visible && cy + h >= 0.0 && cy - h <= p.h {
+            let page = link.kind == "community";
+            let (bg, text_c) = if page { (pal.primary, pal.on_primary) } else { (pal.surface_variant, pal.on_surface) };
+            p.rect(cx, cy - h / 2.0, w, h, h / 2.0, alpha(bg, a));
+            link_icon(p, link, cx + 26.0, cy, 20.0, alpha(text_c, a), alpha(bg, a));
+            p.text_mid(&label, cx + 46.0, cy, 20.0, Weight::Bold, alpha(text_c, a));
+        }
         if chosen == Some(i) {
             ui.links_span.2 = cy + h / 2.0 + ui.detail_y;
-            if view.qr.is_none() {
+            if visible && view.qr.is_none() {
                 focus_ring(p, cx, cy - h / 2.0, w, h, h / 2.0, pop);
             }
         }
@@ -1066,19 +1152,20 @@ fn developer_section(ui: &mut Ui, p: &mut Painter, app: &App, d: &Detail, links:
     }
     let chips_end = cy + h / 2.0;
 
-    // The chosen link's QR code; the gizlet's page until one is chosen.
-    let link = &links[chosen.unwrap_or(0)];
     let (qx, qy) = (p.w - MARGIN - qr_side, y + 12.0);
-    p.rect(qx - 14.0, qy - 14.0, qr_side + 28.0, qr_side + 92.0, 22.0, alpha(pal.surface, 0.8 * a));
-    if a > 0.5 {
-        if let Some(code) = crate::qr::cached(&mut ui.qr, &link.url) {
-            code.draw(p, qx, qy, qr_side);
+    if visible && qy + qr_side + 92.0 >= 0.0 && qy - 20.0 <= p.h {
+        let link = &links[chosen.unwrap_or(0)];
+        p.rect(qx - 14.0, qy - 14.0, qr_side + 28.0, qr_side + 92.0, 22.0, alpha(pal.surface, 0.8 * a));
+        if a > 0.5 {
+            if let Some(code) = crate::qr::cached(&mut ui.qr, &link.url) {
+                code.draw(p, qx, qy, qr_side);
+            }
         }
+        let label = p.fit(&link_label(app, link), qr_side + 16.0, 20.0, Weight::Bold);
+        p.text_center(&label, qx + qr_side / 2.0, qy + qr_side + 26.0, 20.0, Weight::Bold, fg);
+        let shown = p.fit(&link.shown, qr_side + 16.0, 16.0, Weight::Regular);
+        p.text_center(&shown, qx + qr_side / 2.0, qy + qr_side + 54.0, 16.0, Weight::Regular, dim);
     }
-    let label = p.fit(&link_label(app, link), qr_side + 16.0, 20.0, Weight::Bold);
-    p.text_center(&label, qx + qr_side / 2.0, qy + qr_side + 26.0, 20.0, Weight::Bold, fg);
-    let shown = p.fit(&link.shown, qr_side + 16.0, 16.0, Weight::Regular);
-    p.text_center(&shown, qx + qr_side / 2.0, qy + qr_side + 54.0, 16.0, Weight::Regular, dim);
     chips_end.max(qy + qr_side + 78.0)
 }
 
@@ -1273,7 +1360,11 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             channel_badge(p, app, g, &shape);
         }
         if focused {
-            shape.focus(p, pop);
+            if let Some(mask) = ui.tiles.get(size.round() as usize) {
+                mask.focus(p, &shape, pop);
+            } else {
+                shape.focus(p, pop);
+            }
             ui.card_rect = Some((x, top, size, size));
         }
         let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, 22.0, Weight::Regular);

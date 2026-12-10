@@ -33,6 +33,10 @@ use std::sync::mpsc::{self, Receiver};
 pub const TOAST_SECONDS: f32 = 2.8;
 /// How long Back is held to leave the button test.
 pub const TEST_EXIT_SECONDS: f32 = 1.2;
+/// Entrance easing duration for modal dialogs and PIN prompts before idle sleep.
+const OVERLAY_ENTRANCE_SECONDS: f64 = 0.22;
+/// Brief visual launch zoom-dim ceremony before handing the DRM screen to an app.
+pub const LAUNCH_CEREMONY_SECONDS: f64 = 0.18;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
@@ -53,6 +57,27 @@ pub enum Page {
     ProfileDetails,
     ButtonTest,
     Kids,
+}
+
+impl Page {
+    /// Short stable name for frame logs and telemetry.
+    pub fn name(self) -> &'static str {
+        match self {
+            Page::Home => "Home",
+            Page::Games => "Games",
+            Page::Apps => "Apps",
+            Page::Services => "Services",
+            Page::ServiceDetails => "ServiceDetails",
+            Page::AppDetails => "AppDetails",
+            Page::Store => "Store",
+            Page::StoreDetail => "StoreDetail",
+            Page::StoreSearch => "StoreSearch",
+            Page::Settings => "Settings",
+            Page::ProfileDetails => "ProfileDetails",
+            Page::ButtonTest => "ButtonTest",
+            Page::Kids => "Kids",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -910,6 +935,12 @@ impl CastPinModal {
     }
 }
 
+/// In-flight app launch ceremony on Gizlet OS (0.18s visual zoom-dim before handoff).
+struct LaunchCeremony {
+    id: String,
+    started: f64,
+}
+
 /// Where the focus is, to hear it move.
 #[derive(Clone, Debug, PartialEq)]
 struct Place {
@@ -953,6 +984,10 @@ pub struct App {
     pub apps_revision: u64,
     /// Set when the launcher should quit, as when it hands the screen to an app.
     leave: bool,
+    /// Active visual launch ceremony on Gizlet OS before committing `request_launch`.
+    launching: Option<LaunchCeremony>,
+    /// True when driven by `GIZLET_SCRIPT` so scripted tests stay deterministic.
+    scripted: bool,
     pub focus: SettingsFocus,
     pub snapshot: Option<Snapshot>,
     system: System,
@@ -1160,6 +1195,8 @@ impl App {
             apps_work: None,
             apps_revision: 0,
             leave: false,
+            launching: None,
+            scripted: false,
             focus: SettingsFocus::default(),
             snapshot: None,
             wifi: WifiUi::default(),
@@ -1281,12 +1318,25 @@ impl App {
         self.keyboard.is_some()
     }
 
-    /// Something moves on screen without input: a menu, the keyboard, a
-    /// toast, a spinner while the device works, or the button test's live sticks.
+    pub fn set_scripted(&mut self, scripted: bool) {
+        self.scripted = scripted;
+    }
+
+    /// Progress (`0.0..=1.0`) of the `0.18s` launch zoom-dim ceremony on Gizlet OS.
+    pub fn launch_progress(&self) -> f32 {
+        self.launching.as_ref().map_or(0.0, |launch| {
+            ((self.time - launch.started) / LAUNCH_CEREMONY_SECONDS).clamp(0.0, 1.0) as f32
+        })
+    }
+
+    /// Something moves on screen without input: an active launch ceremony, a
+    /// dialog/PIN opening transition, a toast, a spinner while the device works,
+    /// or the button test's live sticks. Static dialogs and the keyboard sleep
+    /// at idle (the keyboard wakes at 2 Hz in `main.rs` for its blinking caret).
     pub fn animating(&self) -> bool {
-        self.dialog.is_some()
-            || self.keyboard.is_some()
-            || self.cast_pin.is_some()
+        self.launching.is_some()
+            || self.dialog.as_ref().is_some_and(|d| self.time - d.opened < OVERLAY_ENTRANCE_SECONDS)
+            || self.cast_pin.as_ref().is_some_and(|p| p.submitting || self.time - p.opened < OVERLAY_ENTRANCE_SECONDS)
             || !self.toasts.is_empty()
             || self.page() == Page::ButtonTest
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
@@ -1468,11 +1518,17 @@ impl App {
         if self.settings.favorites.is_empty() {
             return Vec::new();
         }
-        let packages: std::collections::HashMap<_, _> = self.apps.iter()
-            .chain(self.installed_services().iter().map(|service| &service.package))
-            .map(|package| (package.id(), package))
-            .collect();
-        self.settings.favorites.iter().filter_map(|id| packages.get(id.as_str()).copied()).collect()
+        let services = self.installed_services();
+        self.settings
+            .favorites
+            .iter()
+            .filter_map(|id| {
+                self.apps
+                    .iter()
+                    .find(|package| package.id() == id)
+                    .or_else(|| services.iter().map(|service| &service.package).find(|package| package.id() == id))
+            })
+            .collect()
     }
 
     fn favorite_at_focus(&self) -> Option<String> {
@@ -1542,6 +1598,15 @@ impl App {
             self.toast(T::KidsNotAllowed.fmt(self.lang(), &[name]));
             return;
         }
+        if cfg!(feature = "gizlet-os") && !self.scripted {
+            if self.launching.is_some() {
+                return;
+            }
+            self.launching = Some(LaunchCeremony { id: id.to_owned(), started: self.time });
+            self.ui_sound(Sfx::Confirm);
+            self.toast(T::Starting.fmt(self.lang(), &[name]));
+            return;
+        }
         let result = if cfg!(feature = "gizlet-os") {
             apps::request_launch(id).map(|()| self.leave = true)
         } else {
@@ -1577,6 +1642,18 @@ impl App {
     /// Advances by `dt` seconds with this frame's input. Returns false to quit.
     pub fn update(&mut self, input: &Input, dt: f32) -> bool {
         self.time += dt as f64;
+        if let Some(launch) = &self.launching {
+            if self.time - launch.started >= LAUNCH_CEREMONY_SECONDS {
+                let launch = self.launching.take().unwrap();
+                match apps::request_launch(&launch.id) {
+                    Ok(()) => {
+                        self.leave = true;
+                        return false;
+                    }
+                    Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e.to_string()])),
+                }
+            }
+        }
         for t in &mut self.toasts {
             t.age += dt;
         }
@@ -2221,8 +2298,15 @@ impl App {
             match (a, self.home_row) {
                 (Action::Down, HomeRow::Tiles) => self.home_row = HomeRow::Buttons,
                 (Action::Up, HomeRow::Buttons) if tiles > 0 => self.home_row = HomeRow::Tiles,
-                (Action::Left, HomeRow::Tiles) => self.home_tile = self.home_tile.saturating_sub(1),
-                (Action::Right, HomeRow::Tiles) => self.home_tile = (self.home_tile + 1).min(tiles.saturating_sub(1)),
+                (Action::Left | Action::Right | Action::L | Action::R, HomeRow::Tiles) if tiles > 0 => {
+                    if let Some(mv) = carousel_step(self.home_tile, tiles, a) {
+                        match mv {
+                            CarouselMove::Moved { next, .. } => self.home_tile = next,
+                            CarouselMove::Edge(_) => self.revision += 1,
+                        }
+                        self.grid_turns.push((Page::Kids, mv));
+                    }
+                }
                 (Action::Left, HomeRow::Buttons) => self.home_button = (self.home_button + n - 1) % n,
                 (Action::Right, HomeRow::Buttons) => self.home_button = (self.home_button + 1) % n,
                 (Action::A, HomeRow::Tiles) => {
@@ -2409,7 +2493,7 @@ impl App {
 
     /// This frame's input on the open page, menu or keyboard. False to quit.
     fn handle_input(&mut self, input: &Input, dt: f32) -> bool {
-        if self.switching_profile() {
+        if self.switching_profile() || self.launching.is_some() {
             return true;
         }
         if self.keyboard.is_some() {
@@ -2669,8 +2753,15 @@ impl App {
             match (a, self.home_row) {
                 (Action::Down, HomeRow::Tiles) => self.home_row = HomeRow::Buttons,
                 (Action::Up, HomeRow::Buttons) if tiles > 0 => self.home_row = HomeRow::Tiles,
-                (Action::Left, HomeRow::Tiles) if tiles > 0 => self.home_tile = self.home_tile.saturating_sub(1),
-                (Action::Right, HomeRow::Tiles) if tiles > 0 => self.home_tile = (self.home_tile + 1).min(tiles - 1),
+                (Action::Left | Action::Right | Action::L | Action::R, HomeRow::Tiles) if tiles > 0 => {
+                    if let Some(mv) = carousel_step(self.home_tile, tiles, a) {
+                        match mv {
+                            CarouselMove::Moved { next, .. } => self.home_tile = next,
+                            CarouselMove::Edge(_) => self.revision += 1,
+                        }
+                        self.grid_turns.push((Page::Home, mv));
+                    }
+                }
                 (Action::Left, HomeRow::Buttons) => self.home_button = (self.home_button + n - 1) % n,
                 (Action::Right, HomeRow::Buttons) => self.home_button = (self.home_button + 1) % n,
                 (Action::A | Action::Y, HomeRow::Tiles) if tiles > 0 => {
@@ -5402,6 +5493,41 @@ mod tests {
         app.grid_input(&press(Action::R));
         assert_eq!(app.grid_tile, 3);
         assert_eq!(app.take_grid_turns(), vec![(Page::Apps, CarouselMove::Moved { next: 3, by: 4 })]);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn home_input_turns_favorites_3d_carousel_and_static_overlays_sleep() {
+        let prefix = test_prefix("home-carousel-idle");
+        for i in 0..5 {
+            install_app(&prefix, &format!("dev.example.fav{i}"));
+        }
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.settings.favorites = (0..5).map(|i| format!("dev.example.fav{i}")).collect();
+        app.home_row = HomeRow::Tiles;
+        app.home_tile = 0;
+
+        app.home_input(&press(Action::Left));
+        assert_eq!(app.home_tile, 4);
+        assert_eq!(app.take_grid_turns(), vec![(Page::Home, CarouselMove::Moved { next: 4, by: -1 })]);
+
+        app.home_input(&press(Action::R));
+        assert_eq!(app.home_tile, 3);
+        assert_eq!(app.take_grid_turns(), vec![(Page::Home, CarouselMove::Moved { next: 3, by: 4 })]);
+
+        // Dialog animates only during its opening entrance, then sleeps at idle.
+        app.time = 10.0;
+        app.dialog = Some(Dialog { title: "Test".into(), buttons: vec![("OK".into(), DialogAction::Close)], focus: 0, opened: 10.0 });
+        assert!(app.animating());
+        app.time = 10.30;
+        assert!(!app.animating());
+        app.dialog = None;
+
+        // Keyboard relies on 2 Hz caret redraw in main.rs, not 60 FPS animating().
+        app.keyboard = Some(Keyboard::hostname("Title".into(), ""));
+        assert!(!app.animating());
+        app.keyboard = None;
+
         let _ = std::fs::remove_dir_all(prefix);
     }
 

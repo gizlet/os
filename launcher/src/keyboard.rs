@@ -31,8 +31,61 @@ pub const DONE_HOLD_SECONDS: u32 = 2;
 /// The width of every row, in key units.
 pub const COLUMNS: f32 = 10.0;
 
-const LETTERS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl@", "zxcvbnm.-_"];
-const SYMBOLS: [&str; 4] = ["1234567890", "!@#$%^&*()", "`~=+[]{}\\|", ";:'\",./<>?"];
+const ROW_DIGITS: &[Key] = &[
+    Key::Char('1'), Key::Char('2'), Key::Char('3'), Key::Char('4'), Key::Char('5'),
+    Key::Char('6'), Key::Char('7'), Key::Char('8'), Key::Char('9'), Key::Char('0'),
+];
+const ROW_QWERTY_LOWER: &[Key] = &[
+    Key::Char('q'), Key::Char('w'), Key::Char('e'), Key::Char('r'), Key::Char('t'),
+    Key::Char('y'), Key::Char('u'), Key::Char('i'), Key::Char('o'), Key::Char('p'),
+];
+const ROW_ASDF_LOWER: &[Key] = &[
+    Key::Char('a'), Key::Char('s'), Key::Char('d'), Key::Char('f'), Key::Char('g'),
+    Key::Char('h'), Key::Char('j'), Key::Char('k'), Key::Char('l'), Key::Char('@'),
+];
+const ROW_ASDF_GITHUB_LOWER: &[Key] = &[
+    Key::Char('a'), Key::Char('s'), Key::Char('d'), Key::Char('f'), Key::Char('g'),
+    Key::Char('h'), Key::Char('j'), Key::Char('k'), Key::Char('l'), Key::Char('/'),
+];
+const ROW_ZXCV_LOWER: &[Key] = &[
+    Key::Char('z'), Key::Char('x'), Key::Char('c'), Key::Char('v'), Key::Char('b'),
+    Key::Char('n'), Key::Char('m'), Key::Char('.'), Key::Char('-'), Key::Char('_'),
+];
+const ROW_QWERTY_UPPER: &[Key] = &[
+    Key::Char('Q'), Key::Char('W'), Key::Char('E'), Key::Char('R'), Key::Char('T'),
+    Key::Char('Y'), Key::Char('U'), Key::Char('I'), Key::Char('O'), Key::Char('P'),
+];
+const ROW_ASDF_UPPER: &[Key] = &[
+    Key::Char('A'), Key::Char('S'), Key::Char('D'), Key::Char('F'), Key::Char('G'),
+    Key::Char('H'), Key::Char('J'), Key::Char('K'), Key::Char('L'), Key::Char('@'),
+];
+const ROW_ASDF_GITHUB_UPPER: &[Key] = &[
+    Key::Char('A'), Key::Char('S'), Key::Char('D'), Key::Char('F'), Key::Char('G'),
+    Key::Char('H'), Key::Char('J'), Key::Char('K'), Key::Char('L'), Key::Char('/'),
+];
+const ROW_ZXCV_UPPER: &[Key] = &[
+    Key::Char('Z'), Key::Char('X'), Key::Char('C'), Key::Char('V'), Key::Char('B'),
+    Key::Char('N'), Key::Char('M'), Key::Char('.'), Key::Char('-'), Key::Char('_'),
+];
+const ROW_SYM_1: &[Key] = &[
+    Key::Char('!'), Key::Char('@'), Key::Char('#'), Key::Char('$'), Key::Char('%'),
+    Key::Char('^'), Key::Char('&'), Key::Char('*'), Key::Char('('), Key::Char(')'),
+];
+const ROW_SYM_2: &[Key] = &[
+    Key::Char('`'), Key::Char('~'), Key::Char('='), Key::Char('+'), Key::Char('['),
+    Key::Char(']'), Key::Char('{'), Key::Char('}'), Key::Char('\\'), Key::Char('|'),
+];
+const ROW_SYM_3: &[Key] = &[
+    Key::Char(';'), Key::Char(':'), Key::Char('\''), Key::Char('"'), Key::Char(','),
+    Key::Char('.'), Key::Char('/'), Key::Char('<'), Key::Char('>'), Key::Char('?'),
+];
+const ROW_BOTTOM: &[Key] = &[Key::Shift, Key::Symbols, Key::Space, Key::Backspace, Key::Done];
+
+const LAYOUT_LOWER: &[&[Key]] = &[ROW_DIGITS, ROW_QWERTY_LOWER, ROW_ASDF_LOWER, ROW_ZXCV_LOWER, ROW_BOTTOM];
+const LAYOUT_UPPER: &[&[Key]] = &[ROW_DIGITS, ROW_QWERTY_UPPER, ROW_ASDF_UPPER, ROW_ZXCV_UPPER, ROW_BOTTOM];
+const LAYOUT_GITHUB_LOWER: &[&[Key]] = &[ROW_DIGITS, ROW_QWERTY_LOWER, ROW_ASDF_GITHUB_LOWER, ROW_ZXCV_LOWER, ROW_BOTTOM];
+const LAYOUT_GITHUB_UPPER: &[&[Key]] = &[ROW_DIGITS, ROW_QWERTY_UPPER, ROW_ASDF_GITHUB_UPPER, ROW_ZXCV_UPPER, ROW_BOTTOM];
+const LAYOUT_SYMBOLS: &[&[Key]] = &[ROW_DIGITS, ROW_SYM_1, ROW_SYM_2, ROW_SYM_3, ROW_BOTTOM];
 
 /// How a Store lookup names the gizlet to open.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -156,23 +209,22 @@ impl Keyboard {
         kb
     }
 
-    pub fn rows(&self) -> Vec<Vec<Key>> {
-        let mut src = if self.symbols { SYMBOLS } else { LETTERS };
-        if !self.symbols && self.purpose == Purpose::StoreLink(StoreLink::Github) {
-            src[2] = "asdfghjkl/";
+    pub fn rows(&self) -> &'static [&'static [Key]] {
+        if self.symbols {
+            return LAYOUT_SYMBOLS;
         }
-        let upper = self.shift && !self.symbols;
-        let mut rows: Vec<Vec<Key>> = src
-            .iter()
-            .map(|s| s.chars().map(|c| Key::Char(if upper { c.to_ascii_uppercase() } else { c })).collect())
-            .collect();
-        rows.push(vec![Key::Shift, Key::Symbols, Key::Space, Key::Backspace, Key::Done]);
-        rows
+        let github = self.purpose == Purpose::StoreLink(StoreLink::Github);
+        match (self.shift, github) {
+            (false, false) => LAYOUT_LOWER,
+            (true, false) => LAYOUT_UPPER,
+            (false, true) => LAYOUT_GITHUB_LOWER,
+            (true, true) => LAYOUT_GITHUB_UPPER,
+        }
     }
 
     pub fn focused(&self) -> Key {
         let rows = self.rows();
-        let row = &rows[self.row.min(rows.len() - 1)];
+        let row = rows[self.row.min(rows.len() - 1)];
         row[self.col.min(row.len() - 1)]
     }
 
@@ -184,9 +236,9 @@ impl Keyboard {
             self.col = (self.col as i32 + dx).rem_euclid(len) as usize;
         }
         if dy != 0 {
-            let center = key_center(&rows[self.row], self.col);
+            let center = key_center(rows[self.row], self.col);
             self.row = (self.row as i32 + dy).rem_euclid(rows.len() as i32) as usize;
-            let target = &rows[self.row];
+            let target = rows[self.row];
             self.col = (0..target.len())
                 .min_by(|&a, &b| (key_center(target, a) - center).abs().total_cmp(&(key_center(target, b) - center).abs()))
                 .unwrap_or(0);
