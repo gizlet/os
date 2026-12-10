@@ -65,6 +65,15 @@ def check_loader(loader, work):
     assert uboot_dtb is not None, "embedded U-Boot FDT missing"
     assert fdt(uboot_dtb, "/aliases", "mmc0") == "/dwmmc@ff390000", "U-Boot FDT missing mmc0 alias"
     assert fdt(uboot_dtb, "/dwmmc@ff390000", "status") == "okay", "U-Boot FDT missing enabled &emmc"
+    assert fdt(uboot_dtb, "/aliases", "i2c0") == "/i2c@ff180000", "U-Boot FDT missing i2c0 alias"
+    assert fdt(uboot_dtb, "/aliases", "i2c1") == "/i2c@ff190000", "U-Boot FDT missing i2c1 alias"
+    assert fdt(uboot_dtb, "/aliases", "i2c2") == "/i2c@ff1a0000", "U-Boot FDT missing i2c2 alias"
+    assert fdt(uboot_dtb, "/i2c@ff180000", "status") == "okay", "U-Boot FDT missing enabled &i2c0"
+    assert fdt(uboot_dtb, "/i2c@ff190000", "status") == "okay", "U-Boot FDT missing enabled &i2c1"
+    assert fdt(uboot_dtb, "/i2c@ff1a0000", "status") == "okay", "U-Boot FDT missing enabled &i2c2"
+    i2c0_children = subprocess.run(["fdtget", "-l", uboot_dtb, "/i2c@ff180000"],
+                                   check=True, capture_output=True, text=True).stdout.split()
+    assert not i2c0_children, f"U-Boot FDT must keep pmic@20 stripped from &i2c0: {i2c0_children}"
 
 
 def elf_segments(elf):
