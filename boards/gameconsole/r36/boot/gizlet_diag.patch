@@ -92,10 +92,10 @@ index 103fe29..8774ce8 100644
  
 diff --git a/cmd/gizlet_diag.c b/cmd/gizlet_diag.c
 new file mode 100644
-index 0000000..9a58200
+index 0000000..4e1cf47
 --- /dev/null
 +++ b/cmd/gizlet_diag.c
-@@ -0,0 +1,1655 @@
+@@ -0,0 +1,1657 @@
 +/*
 + * Gizlet OS single-boot hardware diagnostic collector and uboot.log v2 writer.
 + *
@@ -517,7 +517,9 @@ index 0000000..9a58200
 +static void gizlet_summarize_fdt(struct gizlet_dtb_slot *slot)
 +{
 +	static const char hp_props[] =
-+		"hp-det-gpio\0hp-det-gpios\0simple-audio-card,hp-det-gpio\0";
++		"hp-det-gpio\0hp-det-gpios\0"
++		"simple-audio-card,hp-det-gpio\0"
++		"simple-audio-card,hp-det-gpios\0";
 +	static const char amp_props[] =
 +		"spk-ctl-gpios\0pa-ctl-gpios\0amp-en-gpios\0ext-amp-gpios\0";
 +	static const char reg_props[] = "gpio\0gpios\0";
