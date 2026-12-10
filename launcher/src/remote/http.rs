@@ -65,6 +65,9 @@ const LOG_KEEPALIVE: Duration = Duration::from_secs(15);
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// How often the handheld asks gizlet.io whether it is still signed in.
 const ACCOUNT_CHECK: Duration = Duration::from_secs(600);
+/// How soon it asks again while it does not know its account's id yet, as
+/// after a boot before Wi-Fi connected on a device signed in before tickets.
+const ACCOUNT_RETRY: Duration = Duration::from_secs(30);
 
 /// Why the service stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,19 +267,12 @@ struct Lan {
 }
 
 impl Lan {
-    /// Wi-Fi Access for the account the handheld is signed in to; None while signed out.
+    /// Wi-Fi Access for the account the handheld is signed in to; None while
+    /// signed out. Signed in by a Launcher that did not keep the account's
+    /// id, the first tick asks gizlet.io for it.
     fn open(prefix: &Path) -> Result<Option<Lan>, String> {
-        let store = super::store(prefix);
-        let Some(mut account) = store.account() else { return Ok(None) };
+        let Some(account) = super::store(prefix).account() else { return Ok(None) };
         let identity = Identity::ensure(prefix, crate::machine::hostname().trim())?;
-        if account.user_id.is_empty() {
-            // Signed in by a Launcher that did not keep the account's id: ask for it.
-            store.check_account();
-            match store.account() {
-                Some(fresh) => account = fresh,
-                None => return Ok(None),
-            }
-        }
         let saved = std::fs::read(Identity::path(prefix)).map_err(|e| format!("{}: {e}", Identity::path(prefix).display()))?;
         Ok(Some(Lan::new(identity, saved, TrustedKeys::load(prefix), &account.user_id, account.label(), crate::sites::current(prefix).origin(), true)))
     }
@@ -292,7 +288,8 @@ impl Lan {
             site,
             online,
             checking: AtomicBool::new(false),
-            checked: Mutex::new(Instant::now()),
+            // Without the account's id, the first tick asks.
+            checked: Mutex::new(if user_id.is_empty() { Instant::now().checked_sub(ACCOUNT_CHECK).unwrap_or_else(Instant::now) } else { Instant::now() }),
             signed_out_on_site: AtomicBool::new(false),
             addresses: Mutex::new(super::lan_addresses()),
         }
@@ -442,7 +439,9 @@ impl Server {
             let prefix = self.prefix.clone();
             std::thread::spawn(move || super::store(&prefix).report_device());
         }
-        let due = now.saturating_duration_since(*lan.checked.lock().unwrap()) >= ACCOUNT_CHECK;
+        let since = now.saturating_duration_since(*lan.checked.lock().unwrap());
+        let unknown = lan.account.lock().unwrap().user_id.is_empty();
+        let due = since >= ACCOUNT_CHECK || (unknown && since >= ACCOUNT_RETRY);
         if due && !lan.checking.swap(true, Ordering::AcqRel) {
             *lan.checked.lock().unwrap() = now;
             let server = self.clone();
@@ -452,6 +451,9 @@ impl Server {
                 if before && !store.check_account() {
                     server.lan.signed_out_on_site.store(true, Ordering::Release);
                 } else {
+                    if let Some(account) = store.account().filter(|a| !a.user_id.is_empty()) {
+                        server.lan.account.lock().unwrap().user_id = account.user_id;
+                    }
                     server.refresh_keys(&store);
                 }
                 server.lan.checking.store(false, Ordering::Release);
@@ -512,19 +514,30 @@ impl Server {
         places
     }
 
+    /// Answers a request; what it streams to a session stops when the session ends.
     async fn handle(self: Arc<Self>, request: Request<Incoming>, conn: Conn) -> Response<Body> {
+        let session = self.session_of(request.headers(), conn);
+        let ended = session.as_ref().map(|(_, s)| s.ended());
+        let response = self.route(request, conn, session).await;
+        match ended {
+            Some(ended) => response.map(|body| until_ended(body, ended)),
+            None => response,
+        }
+    }
+
+    async fn route(self: Arc<Self>, request: Request<Incoming>, conn: Conn, session: Option<(String, lan::Session)>) -> Response<Body> {
         let host = request.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
         if !trusted_host(&host, &crate::machine::hostname()) {
-            return json_response(StatusCode::MISDIRECTED_REQUEST, json!({ "code": "host", "message": "open the handheld at its address or NAME.local" }));
+            return after_body(request, json_response(StatusCode::MISDIRECTED_REQUEST, json!({ "code": "host", "message": "open the handheld at its address or NAME.local" }))).await;
         }
         let path = request.uri().path().to_string();
         let method = request.method().clone();
-        let session = self.session_of(request.headers(), conn);
         match (&method, path.as_str()) {
             (&Method::GET, "/" | "/index.html") => {
                 if conn.tls {
                     // Browsers sign in over HTTP; HTTPS is for computers.
-                    return redirect(StatusCode::TEMPORARY_REDIRECT, &format!("http://{}/", host_without_port(&host)));
+                    let port = if self.port == 80 { String::new() } else { format!(":{}", self.port) };
+                    return redirect(StatusCode::TEMPORARY_REDIRECT, &format!("http://{}{port}/", host_without_port(&host)));
                 }
                 return if session.is_some() { page(INDEX, "text/html; charset=utf-8") } else { self.gate(request.headers()) };
             }
@@ -541,10 +554,10 @@ impl Server {
             return fs_error(&FsError::NotFound("no such page".into()));
         }
         if session.is_none() {
-            return refused(Refused::Unauthorized);
+            return after_body(request, refused(Refused::Unauthorized)).await;
         }
         if !matches!(method, Method::GET | Method::HEAD) && !same_origin(request.headers(), conn.scheme()) {
-            return fs_error(&FsError::Forbidden("requests that change something must come from the handheld's own page".into()));
+            return after_body(request, fs_error(&FsError::Forbidden("requests that change something must come from the handheld's own page".into()))).await;
         }
         let client = request.headers().get("x-gizlet-client").and_then(|v| v.to_str().ok()).and_then(|v| u64::from_str_radix(v.trim(), 16).ok()).unwrap_or(0);
         let query = Query::parse(request.uri().query().unwrap_or(""));
@@ -598,7 +611,7 @@ impl Server {
         } else {
             headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).find_map(|v| lan::cookie(v, lan::SESSION_COOKIE))
         }?;
-        let session = self.lan.sessions.lock().unwrap().check(token, conn.kind(), Instant::now())?;
+        let session = self.lan.sessions.lock().unwrap().check(token, conn.kind(), &conn.peer.to_string(), Instant::now())?;
         Some((token.to_string(), session))
     }
 
@@ -607,7 +620,7 @@ impl Server {
         let path = request.uri().path().to_string();
         let method = request.method().clone();
         if !matches!(method, Method::GET | Method::HEAD) && !same_origin(request.headers(), conn.scheme()) {
-            return fs_error(&FsError::Forbidden("requests that change something must come from the handheld's own page".into()));
+            return after_body(request, fs_error(&FsError::Forbidden("requests that change something must come from the handheld's own page".into()))).await;
         }
         match (&method, path.as_str()) {
             (&Method::GET, "/lan/v1/challenge") => {
@@ -1678,6 +1691,15 @@ fn page_owned(body: String, kind: &'static str) -> Response<Body> {
     response
 }
 
+/// A refusal sent once the request's body (up to 1 MiB) has arrived, then
+/// the connection closed: answered before the body was read, the client
+/// could see the connection reset instead of why, as an upload with a
+/// session that ended would.
+async fn after_body(request: Request<Incoming>, response: Response<Body>) -> Response<Body> {
+    let _ = tokio::time::timeout(JSON_BODY, Limited::new(request.into_body(), 1 << 20).collect()).await;
+    closing(response)
+}
+
 /// The response, and the connection closed after it: its request was not read whole.
 fn closing(mut response: Response<Body>) -> Response<Body> {
     response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -1708,6 +1730,23 @@ fn fs_error(e: &FsError) -> Response<Body> {
         FsError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     error(status, e)
+}
+
+/// `body`, cut short once its session ends: a log followed, a file or a zip
+/// on its way stops, and what feeds it sees the channel close.
+fn until_ended(body: Body, ended: tokio::sync::watch::Receiver<bool>) -> Body {
+    let frames = futures_util::stream::unfold(Some((body, ended)), |state| async move {
+        let (mut body, mut ended) = state?;
+        if *ended.borrow() {
+            return None;
+        }
+        tokio::select! {
+            frame = body.frame() => frame.map(|frame| (frame, Some((body, ended)))),
+            // Ended, or gone with the session.
+            _ = ended.changed() => None,
+        }
+    });
+    BodyExt::boxed_unsync(StreamBody::new(frames))
 }
 
 fn stream_response(status: StatusCode, mut rx: tokio::sync::mpsc::Receiver<Bytes>) -> Response<Body> {

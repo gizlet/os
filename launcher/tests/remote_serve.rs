@@ -450,8 +450,8 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
 
     // It asked gizlet.io whom it is signed in as, told it how computers reach it, and read the ticket keys.
     site.heard("GET", "/api/v1/auth/get-session");
-    let account: serde_json::Value = serde_json::from_slice(&std::fs::read(prefix.join("device/store/account.json")).unwrap()).unwrap();
-    assert_eq!(account["user_id"], "u-mae");
+    let account_id = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(prefix.join("device/store/account.json")).unwrap()).unwrap()["user_id"].clone();
+    wait_for("the account's id is kept", || account_id() == "u-mae");
     let key = gizlet_launcher::remote::lan::Identity::load(&prefix).unwrap().key();
     let told: serde_json::Value = serde_json::from_slice(&site.heard("PUT", "/api/v1/me/device")).unwrap();
     if gizlet_launcher::remote::lan::valid_host(&gizlet_launcher::remote::lan_host()) {
@@ -542,7 +542,8 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     let browser_over_tls = https(tls_port, &key, "POST", "/lan/v1/session", &[], ticket(&key, "u-mae", &nonce, "browser").as_bytes()).unwrap();
     assert_eq!(browser_over_tls.status, 401);
     assert!(https(tls_port, &"0".repeat(64), "GET", "/lan/v1/challenge", &[], b"").is_err(), "a computer accepts only the key gizlet.io knows");
-    assert_eq!(https(tls_port, &key, "GET", "/", &[], b"").unwrap().status, 307, "browsers sign in over HTTP");
+    let to_http = https(tls_port, &key, "GET", "/", &[], b"").unwrap();
+    assert_eq!((to_http.status, to_http.header("location")), (307, Some(format!("http://127.0.0.1:{port}/").as_str())), "browsers sign in over HTTP, where it listens");
 
     // The Launcher lists both and disconnects one; the other stays.
     let clients = || -> Vec<serde_json::Value> {
@@ -561,6 +562,24 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     let status = Command::new(env!("CARGO_BIN_EXE_gizlet-cli")).arg("remote").env("GIZLET_PREFIX", &prefix).output().unwrap();
     let status = String::from_utf8_lossy(&status.stdout).into_owned();
     assert!(status.contains("wi-fi access: on") && status.contains("account: Mae") && status.contains(&format!("key: {key}")) && status.contains("browser"), "{status}");
+
+    // What streams to a session stops once it ends: a second browser follows the log, then signs out.
+    let (_, nonce) = login(&[]);
+    let second = session(&ticket(&key, "u-mae", &nonce, "browser"), Some(&nonce));
+    let second = format!("gizlet_lan={}", set_cookie(&second, "gizlet_lan").unwrap());
+    let follower = {
+        let second = second.clone();
+        std::thread::spawn(move || request(port, "GET", "/api/logs?unit=session&follow=1", &[("Cookie", &second)], b"", None).unwrap())
+    };
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!follower.is_finished(), "the log is followed");
+    assert_eq!(request(port, "DELETE", "/lan/v1/session", &[("Cookie", &second)], b"", None).unwrap().status, 204);
+    wait_for("the followed log stops with its session", || follower.is_finished());
+    let followed = follower.join().unwrap();
+    assert_eq!(followed.status, 200);
+    assert!(String::from_utf8_lossy(&followed.body).contains("oops"), "{}", String::from_utf8_lossy(&followed.body));
+    assert_eq!(request(port, "GET", "/api/info", &[("Cookie", &second)], b"", None).unwrap().status, 401);
+    assert_eq!(request(port, "GET", "/api/info", &[], b"", None).unwrap().status, 200, "the first browser stays");
 
     // The page and what the handheld is.
     let page = request(port, "GET", "/", &[], b"", None).unwrap();

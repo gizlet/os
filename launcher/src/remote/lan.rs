@@ -20,7 +20,18 @@
 //!   handheld's wall clock may be wrong until it has synced.
 //! - A **session** is 32 random bytes the handheld keeps in memory for
 //!   [`SESSION_LIFE`]: a bearer token over HTTPS for computers, an `HttpOnly`
-//!   cookie over HTTP for browsers.
+//!   cookie over HTTP for browsers. It is good only from the address it was
+//!   opened from: a cookie goes to every port of the handheld's address, so
+//!   another web server there could otherwise use it.
+//!
+//! Browsers are served over plain HTTP: a browser cannot check the
+//! handheld's self-signed certificate against the key gizlet.io lists, and
+//! gizlet.io sends a browser back only to an `http://` address of the
+//! handheld. Someone on the same network who sees the traffic still cannot
+//! use a browser's cookie from another address; one who can take over the
+//! browser's address could, as on any HTTP page, for at most the session's
+//! 12 hours. Computers, which can check the key, use HTTPS only, and their
+//! tokens never travel in the clear.
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -29,6 +40,7 @@ use ring::signature::{EcdsaKeyPair, KeyPair, UnparsedPublicKey, ECDSA_P256_SHA25
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a nonce the handheld gave out may come back in a ticket.
@@ -497,6 +509,20 @@ pub struct Session {
     pub since: u64,
     pub last: u64,
     expires: Instant,
+    /// Turns true when the session ends, so answers still streaming to it stop.
+    ended: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Session {
+    /// What streams to this session watches: true once it ended. The
+    /// sender goes with the session too, which also tells a receiver.
+    pub fn ended(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.ended.subscribe()
+    }
+
+    fn end(&self) {
+        let _ = self.ended.send(true);
+    }
 }
 
 /// A connected client, as `/run/gizlet/remote-clients.json` lists it for the Launcher.
@@ -547,20 +573,22 @@ impl Sessions {
         let token = token(32);
         let id = hex(&ring::digest::digest(&ring::digest::SHA256, token.as_bytes()).as_ref()[..8]);
         let at = unix_now();
-        self.by_token.insert(token.clone(), Session { id, client, address: address.to_string(), since: at, last: at, expires: now + SESSION_LIFE });
+        let ended = Arc::new(tokio::sync::watch::channel(false).0);
+        self.by_token.insert(token.clone(), Session { id, client, address: address.to_string(), since: at, last: at, expires: now + SESSION_LIFE, ended });
         self.changed = true;
         token
     }
 
-    /// The session of `token` for a client of this `kind`, noted as used now.
-    pub fn check(&mut self, token: &str, kind: ClientKind, now: Instant) -> Option<Session> {
+    /// The session of `token` for a client of this `kind` at `address`, noted as used now.
+    pub fn check(&mut self, token: &str, kind: ClientKind, address: &str, now: Instant) -> Option<Session> {
         let session = self.by_token.get_mut(token)?;
         if now >= session.expires {
+            session.end();
             self.by_token.remove(token);
             self.changed = true;
             return None;
         }
-        if session.client.kind != kind {
+        if session.client.kind != kind || session.address != address {
             return None;
         }
         let at = unix_now();
@@ -577,29 +605,35 @@ impl Sessions {
     }
 
     pub fn end(&mut self, token: &str) -> bool {
-        let ended = self.by_token.remove(token).is_some();
-        self.changed |= ended;
-        ended
+        self.end_where(|t, _| t == token)
     }
 
     /// Ends the session the Launcher knows by `id`.
     pub fn end_id(&mut self, id: &str) -> bool {
-        let before = self.by_token.len();
-        self.by_token.retain(|_, s| s.id != id);
-        let ended = self.by_token.len() != before;
-        self.changed |= ended;
-        ended
+        self.end_where(|_, s| s.id == id)
     }
 
     pub fn clear(&mut self) {
-        self.changed |= !self.by_token.is_empty();
-        self.by_token.clear();
+        self.end_where(|_, _| true);
     }
 
     pub fn expire(&mut self, now: Instant) {
+        self.end_where(|_, s| now >= s.expires);
+    }
+
+    /// Ends the sessions `ending` picks; what streams to them stops.
+    fn end_where(&mut self, ending: impl Fn(&str, &Session) -> bool) -> bool {
         let before = self.by_token.len();
-        self.by_token.retain(|_, s| now < s.expires);
-        self.changed |= self.by_token.len() != before;
+        self.by_token.retain(|token, session| {
+            let ends = ending(token, session);
+            if ends {
+                session.end();
+            }
+            !ends
+        });
+        let ended = self.by_token.len() != before;
+        self.changed |= ended;
+        ended
     }
 
     /// The clients, most recently used first.
@@ -818,10 +852,11 @@ pub mod tests {
         let mac = Client { kind: ClientKind::Desktop, name: "Mae's MacBook".into() };
         let token = sessions.open(mac.clone(), "10.0.8.41", now);
         assert_eq!(token.len(), 43);
-        assert!(sessions.check(&token, ClientKind::Desktop, now).is_some());
-        assert!(sessions.check(&token, ClientKind::Browser, now).is_none(), "a computer's token is no browser's cookie");
-        assert!(sessions.check("other", ClientKind::Desktop, now).is_none());
-        assert!(sessions.check(&token, ClientKind::Desktop, now + SESSION_LIFE).is_none(), "ran out");
+        assert!(sessions.check(&token, ClientKind::Desktop, "10.0.8.41", now).is_some());
+        assert!(sessions.check(&token, ClientKind::Browser, "10.0.8.41", now).is_none(), "a computer's token is no browser's cookie");
+        assert!(sessions.check(&token, ClientKind::Desktop, "127.0.0.1", now).is_none(), "good only from where it was opened");
+        assert!(sessions.check("other", ClientKind::Desktop, "10.0.8.41", now).is_none());
+        assert!(sessions.check(&token, ClientKind::Desktop, "10.0.8.41", now + SESSION_LIFE).is_none(), "ran out");
         assert!(sessions.is_empty());
 
         let token = sessions.open(mac, "10.0.8.41", now);
@@ -833,9 +868,12 @@ pub mod tests {
         assert_eq!(list.iter().find(|c| c.id != id).unwrap().label(), "Mae's MacBook");
         assert!(!list.iter().any(|c| c.id == token || c.id == safari), "the list never holds a token");
         sessions.changed = false;
+        let watching = sessions.check(&safari, ClientKind::Browser, "10.0.8.42", now).unwrap().ended();
+        assert!(!*watching.borrow());
         assert!(sessions.end_id(&id));
         assert!(sessions.changed);
-        assert!(sessions.check(&safari, ClientKind::Browser, now).is_none());
+        assert!(*watching.borrow(), "what streams to it hears that it ended");
+        assert!(sessions.check(&safari, ClientKind::Browser, "10.0.8.42", now).is_none());
         assert!(sessions.end(&token));
         assert!(sessions.is_empty());
     }
