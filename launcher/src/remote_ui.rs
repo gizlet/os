@@ -10,6 +10,9 @@ use std::sync::mpsc::{self, Receiver};
 
 /// How often the Launcher looks at whether the service runs.
 const CHECK_SECONDS: f64 = 1.5;
+/// How often it starts the service again while it should run and does not:
+/// signed in again after a session that looked expired, or after a failure.
+const RETRY_SECONDS: f64 = 30.0;
 
 pub struct RemoteUi {
     prefix: PathBuf,
@@ -33,6 +36,8 @@ pub struct RemoteUi {
     child: Option<std::process::Child>,
     /// A page it did not start is being stopped.
     stopping: bool,
+    /// When it last started the service again under systemd.
+    retried: f64,
 }
 
 /// What [`RemoteUi::poll`] found.
@@ -58,6 +63,7 @@ impl RemoteUi {
             work: None,
             child: None,
             stopping: false,
+            retried: 0.0,
         }
     }
 
@@ -141,6 +147,16 @@ impl RemoteUi {
             self.status = status;
             polled.changed = true;
         }
+        // Under systemd nothing else tries again: the session may have come back since the boot.
+        if cfg!(feature = "gizlet-os") && self.should_start(now) {
+            self.retried = now;
+            let prefix = self.prefix.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = remote::ensure_running(&prefix) {
+                    eprintln!("Gizlet launcher: cannot start Remote Connection: {error}");
+                }
+            });
+        }
         let clients = remote::clients(&self.prefix);
         if clients != self.clients {
             self.clients = clients;
@@ -153,6 +169,11 @@ impl RemoteUi {
             }
         }
         polled
+    }
+
+    /// Whether the service should run and does not, and the last try is a while ago.
+    fn should_start(&self, now: f64) -> bool {
+        self.enabled && self.switching.is_none() && self.work.is_none() && self.status.is_none() && now - self.retried >= RETRY_SECONDS && remote::signed_in(&self.prefix)
     }
 
     /// On a computer: runs this program's `remote serve` while the switch is on.
@@ -274,6 +295,30 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the page still runs");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn the_service_is_started_again_once_the_account_is_good() {
+        let prefix = std::env::temp_dir().join(format!("gizlet-remote-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        RemoteSettings { enabled: true, browsers: false }.save(&prefix).unwrap();
+        let mut ui = RemoteUi::new(prefix.clone());
+        assert!(!ui.should_start(40.0), "signed out, as a session that looked expired at boot");
+        // The account check found the session good: signed in again.
+        let store = prefix.join("device/store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("session"), "authorization: Bearer s\n").unwrap();
+        std::fs::write(store.join("account.json"), r#"{"origin":"https://gizlet.io","name":"Mae","email":"","user_id":"u1"}"#).unwrap();
+        assert!(!ui.should_start(10.0), "not before a while after the Launcher started it");
+        assert!(ui.should_start(40.0));
+        ui.retried = 40.0;
+        assert!(!ui.should_start(60.0) && ui.should_start(70.0), "every 30 seconds");
+        ui.status = Some(Status { port: 80, tls_port: Some(443), pid: 1 });
+        assert!(!ui.should_start(200.0), "it runs");
+        ui.status = None;
+        ui.enabled = false;
+        assert!(!ui.should_start(200.0), "switched off");
         let _ = std::fs::remove_dir_all(&prefix);
     }
 
