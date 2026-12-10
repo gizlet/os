@@ -146,7 +146,7 @@ When the `gpio-keys-vol` input device appears, udev starts `gizlet-volume-keys@`
 
 `/etc/asound.conf` symlinks to `/run/gizlet-asound.conf`. When a Bluetooth A2DP speaker is connected on a card with both `bluealsa` in the base system and `libasound_module_pcm_bluealsa.so` in Runtime 1, the Launcher writes `/run/gizlet-asound.conf` so apps started afterwards play through BlueALSA; disconnecting the speaker deletes it so subsequent launches return to the onboard RK817 speaker or headphone jack.
 
-The R36 image enables `gizlet-audio-jack.service` with its RK817 mixer settings. On startup and on each jack change, the service addresses card 0 directly (`amixer -c`) and sets `Playback Mux` to `HP` for headphones or `SPK` for the speaker. [Board settings](config/gizlet-audio-jack.conf) · [Service](../../../services/audio-jack/gizlet-audio-jack.service)
+The R36 image enables `gizlet-audio-jack.service` with its RK817 mixer settings. On startup and on each jack change, the service addresses card 0 directly (`amixer -c`) and sets `Playback Mux` to `HP` for headphones or `SPK` for the speaker. `boot.scr` passes `snd_soc_core.pmdown_time=150` so ASoC powers down the RK817 codec path 150 ms after PCM close rather than Linux's 5 s default, cutting off idle DAC/amplifier noise quickly. [Board settings](config/gizlet-audio-jack.conf) · [Service](../../../services/audio-jack/gizlet-audio-jack.service)
 
 ## Sleep
 
