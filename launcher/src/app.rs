@@ -434,6 +434,10 @@ pub struct ReturnPage {
     app_id: Option<String>,
     focus: SettingsFocus,
     store: Option<storefront::ReturnStore>,
+    /// Cached service snapshot so returning from an app restores starred services
+    /// and Service pages instantaneously without synchronous `systemctl show`.
+    #[serde(default)]
+    services: Option<Vec<Service>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -504,7 +508,6 @@ enum UpdateState {
 }
 
 enum UpdateEvent {
-    Installed(ota::Installed),
     Checked(Result<Option<ota::Offer>, String>),
 }
 
@@ -526,10 +529,11 @@ impl Updates {
         if !cfg!(feature = "gizlet-os") || !std::path::Path::new("/usr/lib/gizlet/gizlet-ota-boot").is_file() {
             return None;
         }
-        let (send, work) = mpsc::channel();
-        std::thread::spawn(move || { let _ = send.send(UpdateEvent::Installed(ota::installed())); });
+        // Fast metadata-only read (< 1 ms): skips hashing the 80-250 MiB Runtime SquashFS
+        // on startup; `ota::check_with_host` computes & caches the hash lazily on check.
+        let installed = ota::installed_fast();
         let channel = ota::channel_supported().then(ota::channel);
-        Some(Self { work: Some(work), channel, ..Self::default() })
+        Some(Self { installed: Some(installed), channel, ..Self::default() })
     }
 
     /// Follows the other system update channel from now on; what it offers is checked again.
@@ -680,10 +684,6 @@ impl Updates {
             }
         };
         self.state = match event {
-            UpdateEvent::Installed(installed) => {
-                self.installed = Some(installed);
-                UpdateState::Idle
-            }
             UpdateEvent::Checked(Ok(Some(offer))) => UpdateState::Available(offer),
             UpdateEvent::Checked(Ok(None)) => UpdateState::Current,
             UpdateEvent::Checked(Err(message)) => {
@@ -1074,6 +1074,7 @@ impl App {
             focus: self.focus.clone(),
             store: self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreSearch | Page::StoreDetail))
                 .then(|| self.store.return_state()),
+            services: self.services.list.as_ref().and_then(|res| res.as_ref().ok()).cloned(),
         }
     }
 
@@ -1102,11 +1103,19 @@ impl App {
         self.service_id = saved.service_id;
         self.app_id = saved.app_id;
         self.focus = saved.focus;
-        if self.pages.contains(&Page::ServiceDetails) || self.pages.contains(&Page::Services)
-            || self.settings.favorites.iter().any(|id| !self.apps.iter().any(|package| package.id() == id))
-        {
+        if let Some(cached_services) = saved.services {
+            // Instant flicker-free restore of starred services & Service pages without blocking on `systemctl show`.
+            self.services.list = Some(Ok(cached_services));
+            self.apps_revision += 1;
+            self.services.send(ServiceOp::Refresh, self.time);
+        } else if self.pages.contains(&Page::ServiceDetails) {
+            // Legacy ReturnState without embedded services: load once so ServiceDetails stays valid.
             self.services.list = Some(self.library.services());
             self.apps_revision += 1;
+        } else if self.pages.contains(&Page::Services)
+            || self.settings.favorites.iter().any(|id| !self.apps.iter().any(|package| package.id() == id))
+        {
+            self.services.send(ServiceOp::Refresh, self.time);
         }
         if self.pages.contains(&Page::ServiceDetails) && self.selected_service().is_none() {
             self.pages.truncate(self.pages.iter().position(|page| *page == Page::ServiceDetails).unwrap_or(1));
@@ -1226,10 +1235,13 @@ impl App {
             app.home_row = HomeRow::Tiles;
         }
         app.enter_mode();
-        // Print jobs left unfinished go on, as when the launcher starts after an update.
-        if let Err(error) = gizlet_launcher::print::spool::Spool::new(&app.prefix).resume() {
-            eprintln!("Gizlet launcher: cannot resume printing: {error}");
-        }
+        // Print jobs left unfinished go on in the background so startup never blocks on spool I/O.
+        let spool_prefix = app.prefix.clone();
+        let _ = std::thread::Builder::new().name("spool-resume".into()).spawn(move || {
+            if let Err(error) = gizlet_launcher::print::spool::Spool::new(&spool_prefix).resume() {
+                eprintln!("Gizlet launcher: cannot resume printing: {error}");
+            }
+        });
         app
     }
 
@@ -2874,7 +2886,9 @@ impl App {
 
     fn open_store(&mut self) {
         self.store.enter(self.time);
-        self.services.asked = f64::NEG_INFINITY;
+        if self.services.list.is_none() {
+            self.services.asked = f64::NEG_INFINITY;
+        }
         self.push(Page::Store);
     }
 

@@ -10,9 +10,9 @@ pub use crate::region_timezones::time_zone_for_region;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, net::IpAddr, path::{Path, PathBuf}};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) const CANONICAL: &str = "https://gizlet.io";
 pub const DEFAULT_HOST: &str = "gizlet.io";
@@ -112,7 +112,9 @@ impl Preferences {
     pub fn save(&self, prefix: &Path) -> io::Result<()> {
         let path = Self::path(prefix);
         let _guard = lock_file(&path.with_extension("lock"))?;
-        crate::write_atomic(&path, &serde_json::to_vec(self)?)
+        let res = crate::write_atomic(&path, &serde_json::to_vec(self)?);
+        invalidate_site_cache();
+        res
     }
 
     pub fn effective_region<'a>(&'a self, selection: Option<&'a Selection>) -> Option<&'a str> {
@@ -221,6 +223,7 @@ fn lock_file(path: &Path) -> io::Result<fs::File> {
 }
 
 /// A Gizlet site origin usable by first-party clients.
+#[derive(Clone)]
 pub struct OfficialSite {
     origin: String,
     mirrors: MirrorTable,
@@ -244,18 +247,102 @@ impl OfficialSite {
     }
 }
 
+struct CachedSite {
+    prefix: PathBuf,
+    env_override: Option<String>,
+    network: u64,
+    stamps: [Option<(SystemTime, u64)>; 3],
+    checked_at: Instant,
+    site: OfficialSite,
+}
+
+static SITE_CACHE: OnceLock<Mutex<Option<CachedSite>>> = OnceLock::new();
+const SITE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+pub fn invalidate_site_cache() {
+    if let Some(lock) = SITE_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn file_mtime_len(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+fn site_file_stamps(prefix: &Path) -> [Option<(SystemTime, u64)>; 3] {
+    [
+        file_mtime_len(&Preferences::path(prefix)),
+        file_mtime_len(&Selection::path(prefix)),
+        file_mtime_len(&MirrorTable::path(prefix)),
+    ]
+}
+
 pub fn current(prefix: &Path) -> OfficialSite {
-    if let Some(origin) = env_override() {
-        return OfficialSite { origin, mirrors: MirrorTable::cached(prefix) };
+    let env_url = env_override();
+    let stamps = site_file_stamps(prefix);
+    let now = Instant::now();
+    let cache = SITE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.prefix == prefix
+                && entry.env_override == env_url
+                && entry.stamps == stamps
+                && now.duration_since(entry.checked_at) < SITE_CACHE_TTL
+            {
+                return entry.site.clone();
+            }
+        }
+    }
+    if let Some(origin) = env_url.clone() {
+        let site = OfficialSite { origin, mirrors: MirrorTable::cached(prefix) };
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(CachedSite {
+                prefix: prefix.to_path_buf(),
+                env_override: env_url,
+                network: 0,
+                stamps,
+                checked_at: now,
+                site: site.clone(),
+            });
+        }
+        return site;
     }
     let links = network::links();
+    let net_key = network::key(&links);
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(entry) = guard.as_mut() {
+            if entry.prefix == prefix
+                && entry.env_override.is_none()
+                && entry.network == net_key
+                && entry.stamps == stamps
+            {
+                entry.checked_at = now;
+                return entry.site.clone();
+            }
+        }
+    }
     let selection = (!links.is_empty() || !network::SUPPORTED)
-        .then(|| selection_on(prefix, network::key(&links), Refresh::Cached));
+        .then(|| selection_on(prefix, net_key, Refresh::Cached));
     let mirrors = selection.as_ref().map(|source| source.mirrors().clone())
         .unwrap_or_else(|| MirrorTable::cached(prefix));
     let preferences = Preferences::load(prefix);
     let host = preferences.host(&mirrors, selection.as_ref());
-    OfficialSite { origin: format!("https://{host}"), mirrors }
+    let site = OfficialSite { origin: format!("https://{host}"), mirrors };
+    let stamps = site_file_stamps(prefix);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedSite {
+            prefix: prefix.to_path_buf(),
+            env_override: None,
+            network: net_key,
+            stamps,
+            checked_at: Instant::now(),
+            site: site.clone(),
+        });
+    }
+    site
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -300,6 +387,8 @@ pub fn selection_on(prefix: &Path, network: u64, refresh: Refresh) -> Selection 
         .and_then(|bytes| crate::write_atomic(&path, &bytes))
     {
         eprintln!("Gizlet network location cache: {error}");
+    } else {
+        invalidate_site_cache();
     }
     selection
 }

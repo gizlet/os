@@ -247,6 +247,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     }
 
     let mut fonts = Fonts::new(seed(&app).iter().map(String::as_str));
+    fonts.set_cache_dir(apps::prefix().join("device/cache/launcher/fonts-v1"));
     if fonts.has_phosphor() {
         fonts.ensure(PHOSPHOR_SEED);
     }
@@ -286,8 +287,17 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     let mut drawn: Option<(f64, u64, Option<i64>)> = None;
     let mut settling = false;
     let mut home_released = !KMS;
+    let mut ota_confirm_rx: Option<std::sync::mpsc::Receiver<bool>> = None;
 
     while !app.can_leave() || !unsafe { ffi::WindowShouldClose() } {
+        if let Some(rx) = &ota_confirm_rx {
+            match rx.try_recv() {
+                Ok(true) => ota_confirm_rx = None,
+                Ok(false) => std::process::exit(1),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => ota_confirm_rx = None,
+            }
+        }
         let mut timer = frame_log.is_some().then(frame_log::FrameTimer::start);
         // Measured here rather than by raylib, which counts drawn frames only.
         let now = unsafe { ffi::GetTime() };
@@ -433,15 +443,25 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         }
         if KMS && first_draw {
             if std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok() {
-                let confirmed = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot")
-                    .arg("confirm")
-                    .status()
-                    .is_ok_and(|status| status.success());
-                if !confirmed {
-                    std::process::exit(1);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let confirm = move || {
+                    let confirmed = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot")
+                        .arg("confirm")
+                        .status()
+                        .is_ok_and(|status| status.success());
+                    if confirmed {
+                        // The system update is installed: desktop Launchers read what runs now.
+                        gizlet_launcher::inbox::describe_device(&apps::prefix());
+                    }
+                    confirmed
+                };
+                match std::thread::Builder::new().name("ota-confirm".into()).spawn(move || {
+                    let _ = tx.send(confirm());
+                }) {
+                    Ok(_) => ota_confirm_rx = Some(rx),
+                    Err(_) if !confirm() => std::process::exit(1),
+                    Err(_) => {}
                 }
-                // The system update is installed: desktop Launchers read what runs now.
-                gizlet_launcher::inbox::describe_device(&apps::prefix());
             }
             app.load_update_status();
         }
@@ -454,6 +474,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
                     ffi::UnloadImage(image);
                 }
             }
+        }
+    }
+    if let Some(rx) = ota_confirm_rx {
+        if rx.recv() == Ok(false) {
+            std::process::exit(1);
         }
     }
     if KMS && std::path::Path::new(apps::LAUNCH_REQUEST).is_file() {

@@ -244,7 +244,7 @@ impl Manager for Systemd {
 }
 
 /// Whether a service runs, as the launcher and `gizlet service` show it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum State {
     Running,
     Starting,
@@ -286,7 +286,7 @@ impl State {
 }
 
 /// An installed service and how it runs.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Service {
     pub package: App,
     /// It starts at boot.

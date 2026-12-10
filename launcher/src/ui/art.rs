@@ -1,37 +1,60 @@
 //! Unified asynchronous artwork cache for both installed app/service icons and Store art.
 //!
-//! Decoding, cropping, resizing, and corner masking run on a 2-thread priority worker pool.
-//! All GPU uploads, unloads, and LRU evictions happen strictly in [`ArtCache::prepare_frame`]
-//! BEFORE `BeginDrawing()`, budgeted to at most 2 textures / 2 ms per frame.
+//! - Decoupled [`Shape::Icon`] (lossless `256²` RGBA8 max, clipped icon contour) and
+//!   [`Shape::Frame`] (aspect-preserving lossless `640w` max on Gizlet OS / `960w` on desktop,
+//!   shared across Featured covers, Detail headers, Screenshot thumbnails, and Fullscreen viewer).
+//! - 32 MiB LRU lossless RGBA8 disk cache under `<prefix>/device/cache/launcher/art-v1/`
+//!   validated by `(mtime, size)` and FNV-1a checksum so restarts skip PNG decoding & resizing.
+//! - GPU fragment shader ([`FrameShader`]) performs exact `pow(1.2)` / `pow(1.4)` reading scrim,
+//!   antialiased rounded corners, true `r=26` Featured rounded slide window clipping, `0.85×`
+//!   cover parallax, and `1.04→1.00` Ken Burns settle without CPU per-pixel `powf`.
+//! - Persistent 64-slot local icon LRU (no 60 s expiry) + missing local icon tombstones keyed
+//!   by `apps_revision` so missing icons never retry at 60 Hz.
+//! - Motion-aware cover upload defer: caps `Shape::Frame` uploads at 1/frame and defers off-screen
+//!   `low` frame uploads while `Store::Featured` is actively sliding (`|store_x - target| > 2.0`).
 
 use super::{prepare_frame, prepare_icon};
 use gizlet_launcher::apps;
-use rayui::ffi;
+use rayui::ffi::{self, Color, ShaderUniformDataType};
+use rayui::paint::Painter;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CStr;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ART_FADE: f64 = 0.25;
 const ART_KEEP: f64 = 60.0;
-const ART_MAX_ENTRIES: usize = 48;
+const ART_MAX_REMOTE_ENTRIES: usize = 48;
+const ART_MAX_LOCAL_ENTRIES: usize = 64;
 const MAX_UPLOADS_PER_FRAME: usize = 2;
+const MAX_FRAME_UPLOADS_PER_FRAME: usize = 1;
 const MAX_UPLOAD_BUDGET: Duration = Duration::from_millis(2);
 const DECODE_THREADS: usize = 2;
+
+const ART_DISK_LIMIT: u64 = 32 * 1024 * 1024;
+const ART_DISK_PRUNE_STEP: u64 = 4 * 1024 * 1024;
+const CACHE_MAGIC: &[u8; 4] = b"GZAR";
+const CACHE_VERSION: u32 = 1;
+const CACHE_HEADER_LEN: usize = 4 + 4 + 4 + 4 + 8 + 4 + 8 + 1;
+const CACHE_FOOTER_LEN: usize = 8;
+
+static DISK_BYTES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(ART_DISK_PRUNE_STEP);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Shape {
     Icon,
-    Frame { aspect_milli: u32, radius_milli: u32, scrim: bool },
+    Frame,
 }
 
 impl Shape {
-    pub fn frame(aspect: f32, radius: f32, scrim: bool) -> Self {
-        Shape::Frame {
-            aspect_milli: (aspect * 1000.0) as u32,
-            radius_milli: (radius * 1000.0) as u32,
-            scrim,
+    fn tag(self) -> u8 {
+        match self {
+            Shape::Icon => 1,
+            Shape::Frame => 2,
         }
     }
 }
@@ -43,8 +66,165 @@ pub(super) struct ArtKey {
     pub shape: Shape,
 }
 
+/// Parameters for drawing a [`Shape::Frame`] texture via [`FrameShader`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrameDraw {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub radius: f32,
+    pub scrim: bool,
+    pub tint: Color,
+    /// Optional rounded slide window `(win_x, win_y, win_w, win_h, win_radius)` in screen logical units.
+    pub window: Option<(f32, f32, f32, f32, f32)>,
+    /// Horizontal parallax shift as fraction of card width (`0.0` = centered).
+    pub parallax_x: f32,
+    /// Ken Burns zoom (`>= 1.0`, `1.0` = neutral).
+    pub zoom: f32,
+}
+
 pub(super) fn empty_texture() -> ffi::Texture2D {
     ffi::Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u32, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let dur = meta.modified().ok()?.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Some((dur.as_secs(), dur.subsec_nanos(), meta.len()))
+}
+
+fn cache_file_path(dir: &Path, key: &ArtKey) -> PathBuf {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.path.to_string_lossy().as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= u64::from(key.shape.tag());
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    // Include target max-dim tag so desktop 960w and device 640w caches never collide if shared.
+    let target_tag: u8 = if cfg!(feature = "gizlet-os") { 1 } else { 2 };
+    h ^= u64::from(target_tag);
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    dir.join(format!("{h:016x}-{}.rgba", key.shape.tag()))
+}
+
+fn read_cached_rgba(dir: &Path, key: &ArtKey, stamp: (u64, u32, u64)) -> Option<Prepared> {
+    let path = cache_file_path(dir, key);
+    let mut data = fs::read(&path).ok()?;
+    if data.len() < CACHE_HEADER_LEN + CACHE_FOOTER_LEN {
+        return None;
+    }
+    let payload_len = data.len() - CACHE_FOOTER_LEN;
+    let stored_sum = u64::from_le_bytes(data[payload_len..].try_into().ok()?);
+    if fnv1a(&data[..payload_len]) != stored_sum {
+        return None;
+    }
+    if &data[0..4] != CACHE_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(data[4..8].try_into().ok()?);
+    let width = u32::from_le_bytes(data[8..12].try_into().ok()?) as i32;
+    let height = u32::from_le_bytes(data[12..16].try_into().ok()?) as i32;
+    let mtime_secs = u64::from_le_bytes(data[16..24].try_into().ok()?);
+    let mtime_nanos = u32::from_le_bytes(data[24..28].try_into().ok()?);
+    let file_size = u64::from_le_bytes(data[28..36].try_into().ok()?);
+    let shape_tag = data[36];
+    let expected_pixels = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if ver != CACHE_VERSION
+        || width <= 0
+        || height <= 0
+        || (mtime_secs, mtime_nanos, file_size) != stamp
+        || shape_tag != key.shape.tag()
+        || payload_len != CACHE_HEADER_LEN + expected_pixels
+    {
+        return None;
+    }
+    // Truncate footer and remove header in-place without an extra allocation.
+    data.truncate(payload_len);
+    data.copy_within(CACHE_HEADER_LEN.., 0);
+    data.truncate(expected_pixels);
+    Some(Prepared {
+        pixels: data,
+        width,
+        height,
+        format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
+    })
+}
+
+fn write_cached_rgba(dir: &Path, key: &ArtKey, stamp: (u64, u32, u64), prepared: &Prepared) {
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let total_len = CACHE_HEADER_LEN + prepared.pixels.len() + CACHE_FOOTER_LEN;
+    let mut buf = Vec::with_capacity(total_len);
+    buf.extend_from_slice(CACHE_MAGIC);
+    buf.extend_from_slice(&CACHE_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(prepared.width as u32).to_le_bytes());
+    buf.extend_from_slice(&(prepared.height as u32).to_le_bytes());
+    buf.extend_from_slice(&stamp.0.to_le_bytes());
+    buf.extend_from_slice(&stamp.1.to_le_bytes());
+    buf.extend_from_slice(&stamp.2.to_le_bytes());
+    buf.push(key.shape.tag());
+    buf.extend_from_slice(&prepared.pixels);
+    buf.extend_from_slice(&fnv1a(&buf).to_le_bytes());
+    let dst = cache_file_path(dir, key);
+    let tid = format!("{:?}", std::thread::current().id()).replace(['(', ')'], "");
+    let tmp = dir.join(format!(".art-{}-{tid}.tmp", std::process::id()));
+    if fs::write(&tmp, &buf).is_ok() {
+        if fs::rename(&tmp, &dst).is_err() {
+            let _ = fs::remove_file(&tmp);
+        } else {
+            maybe_prune_disk(dir, buf.len() as u64);
+        }
+    }
+}
+
+fn maybe_prune_disk(dir: &Path, added: u64) {
+    let prev = DISK_BYTES_SINCE_PRUNE.fetch_add(added, Ordering::AcqRel);
+    if prev.saturating_add(added) >= ART_DISK_PRUNE_STEP
+        && DISK_BYTES_SINCE_PRUNE.swap(0, Ordering::AcqRel) >= ART_DISK_PRUNE_STEP
+    {
+        prune_disk(dir, ART_DISK_LIMIT);
+    }
+}
+
+fn prune_disk(dir: &Path, limit: u64) {
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".rgba"))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= limit {
+        return;
+    }
+    files.sort_by_key(|f| f.0);
+    for (_, len, path) in files {
+        if total <= limit {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 struct Prepared {
@@ -61,31 +241,38 @@ enum DecodeResult {
 }
 
 impl Prepared {
-    fn read(key: &ArtKey) -> DecodeResult {
-        if !key.path.is_file() {
+    fn read(key: &ArtKey, cache_dir: Option<&Path>) -> DecodeResult {
+        let Some(stamp) = file_stamp(&key.path) else {
             return DecodeResult::Missing;
+        };
+        if let Some(dir) = cache_dir {
+            if let Some(hit) = read_cached_rgba(dir, key, stamp) {
+                return DecodeResult::Ready(hit);
+            }
         }
         let owned = match key.shape {
             Shape::Icon => prepare_icon(&key.path),
-            Shape::Frame { aspect_milli, radius_milli, scrim } => {
-                prepare_frame(&key.path, aspect_milli as f32 / 1000.0, radius_milli as f32 / 1000.0, scrim)
-            }
+            Shape::Frame => prepare_frame(&key.path),
         };
         let Some(owned) = owned else { return DecodeResult::Invalid };
-        unsafe {
+        let prepared = unsafe {
             let image = &owned.0;
             let bytes = (image.width as usize).saturating_mul(image.height as usize).saturating_mul(4);
             if bytes == 0 || image.data.is_null() {
                 return DecodeResult::Invalid;
             }
             let pixels = std::slice::from_raw_parts(image.data.cast::<u8>(), bytes).to_vec();
-            DecodeResult::Ready(Self {
+            Self {
                 pixels,
                 width: image.width,
                 height: image.height,
                 format: image.format,
-            })
+            }
+        };
+        if let Some(dir) = cache_dir {
+            write_cached_rgba(dir, key, stamp, &prepared);
         }
+        DecodeResult::Ready(prepared)
     }
 
     fn upload(mut self) -> ffi::Texture2D {
@@ -100,6 +287,7 @@ impl Prepared {
             let texture = ffi::LoadTextureFromImage(image);
             if texture.id != 0 {
                 ffi::SetTextureFilter(texture, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
+                ffi::SetTextureWrap(texture, ffi::TextureWrap::TEXTURE_WRAP_CLAMP as i32);
             }
             texture
         }
@@ -124,13 +312,14 @@ struct DecodePool {
 }
 
 impl DecodePool {
-    fn start() -> Option<Self> {
+    fn start(cache_dir: Option<PathBuf>) -> Option<Self> {
         let queue = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
         let (done_tx, results) = mpsc::channel();
         let mut spawned = 0usize;
         for index in 0..DECODE_THREADS {
             let queue = Arc::clone(&queue);
             let done_tx = done_tx.clone();
+            let cache_dir = cache_dir.clone();
             let res = std::thread::Builder::new()
                 .name(format!("art-decode-{index}"))
                 .spawn(move || loop {
@@ -147,7 +336,7 @@ impl DecodePool {
                             state = cvar.wait(state).unwrap();
                         }
                     };
-                    let result = Prepared::read(&key);
+                    let result = Prepared::read(&key, cache_dir.as_deref());
                     if done_tx.send(Decoded { key, result }).is_err() {
                         return;
                     }
@@ -180,6 +369,12 @@ impl DecodePool {
             }
         }
     }
+
+    fn clear_low(&self) -> Vec<ArtKey> {
+        let (lock, _) = &*self.queue;
+        let mut state = lock.lock().unwrap();
+        state.low.drain(..).collect()
+    }
 }
 
 impl Drop for DecodePool {
@@ -189,6 +384,217 @@ impl Drop for DecodePool {
         state.closed = true;
         cvar.notify_all();
     }
+}
+
+/// GPU fragment shader for [`Shape::Frame`] artwork: aspect-preserving crop + `0.85×`
+/// parallax + Ken Burns zoom, exact `pow(1.2)`/`pow(1.4)` text scrim, antialiased rounded
+/// corners, and optional `r=26` rounded slide window clipping.
+struct FrameShader {
+    shader: ffi::Shader,
+    loc_card: i32,
+    loc_uv: i32,
+    loc_win: i32,
+    loc_fx: i32,
+}
+
+impl FrameShader {
+    fn load() -> Self {
+        let empty = Self {
+            shader: ffi::Shader { id: 0, locs: std::ptr::null_mut() },
+            loc_card: -1,
+            loc_uv: -1,
+            loc_win: -1,
+            loc_fx: -1,
+        };
+        if !unsafe { ffi::IsWindowReady() } {
+            return empty;
+        }
+        let ver = unsafe { ffi::rlGetVersion() };
+        let fs: &'static CStr = if ver == ffi::rlGlVersion::RL_OPENGL_33 as i32 {
+            c"#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec4 uCard;
+uniform vec4 uUv;
+uniform vec4 uWin;
+uniform vec4 uFx;
+float sdRoundBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+void main() {
+    vec2 pos = fragTexCoord * uCard.xy;
+    float aa = max(uCard.w, 0.5);
+    float cardAlpha = 1.0;
+    if (uCard.z > 0.0) {
+        float d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
+        cardAlpha = clamp(0.5 - d / aa, 0.0, 1.0);
+    }
+    float winAlpha = 1.0;
+    if (uFx.x > 0.0) {
+        vec2 winHalf = uWin.zw * 0.5;
+        vec2 winCenter = uWin.xy + winHalf;
+        float dw = sdRoundBox(pos - winCenter, winHalf, uFx.x);
+        winAlpha = clamp(0.5 - dw / aa, 0.0, 1.0);
+    }
+    float mask = cardAlpha * winAlpha;
+    if (mask <= 0.001) discard;
+    vec2 uv = clamp(uUv.xy + fragTexCoord * uUv.zw, vec2(0.001), vec2(0.999));
+    vec4 texel = texture(texture0, uv);
+    if (uFx.y > 0.5) {
+        float bt = clamp((fragTexCoord.y - 0.4) / 0.6, 0.0, 1.0);
+        float bottom = bt > 0.0 ? 0.55 * pow(bt, 1.4) : 0.0;
+        float lt = clamp((0.75 - fragTexCoord.x) / 0.75, 0.0, 1.0);
+        float left = lt > 0.0 ? 0.8 * pow(lt, 1.2) : 0.0;
+        texel.rgb *= (1.0 - left) * (1.0 - bottom);
+    }
+    vec4 base = texel * colDiffuse * fragColor;
+    finalColor = vec4(base.rgb, base.a * mask);
+}
+"
+        } else if ver == ffi::rlGlVersion::RL_OPENGL_ES_30 as i32 {
+            c"#version 300 es
+precision mediump float;
+in vec2 fragTexCoord;
+in vec4 fragColor;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec4 uCard;
+uniform vec4 uUv;
+uniform vec4 uWin;
+uniform vec4 uFx;
+float sdRoundBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+void main() {
+    vec2 pos = fragTexCoord * uCard.xy;
+    float aa = max(uCard.w, 0.5);
+    float cardAlpha = 1.0;
+    if (uCard.z > 0.0) {
+        float d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
+        cardAlpha = clamp(0.5 - d / aa, 0.0, 1.0);
+    }
+    float winAlpha = 1.0;
+    if (uFx.x > 0.0) {
+        vec2 winHalf = uWin.zw * 0.5;
+        vec2 winCenter = uWin.xy + winHalf;
+        float dw = sdRoundBox(pos - winCenter, winHalf, uFx.x);
+        winAlpha = clamp(0.5 - dw / aa, 0.0, 1.0);
+    }
+    float mask = cardAlpha * winAlpha;
+    if (mask <= 0.001) discard;
+    vec2 uv = clamp(uUv.xy + fragTexCoord * uUv.zw, vec2(0.001), vec2(0.999));
+    vec4 texel = texture(texture0, uv);
+    if (uFx.y > 0.5) {
+        float bt = clamp((fragTexCoord.y - 0.4) / 0.6, 0.0, 1.0);
+        float bottom = bt > 0.0 ? 0.55 * pow(bt, 1.4) : 0.0;
+        float lt = clamp((0.75 - fragTexCoord.x) / 0.75, 0.0, 1.0);
+        float left = lt > 0.0 ? 0.8 * pow(lt, 1.2) : 0.0;
+        texel.rgb *= (1.0 - left) * (1.0 - bottom);
+    }
+    vec4 base = texel * colDiffuse * fragColor;
+    finalColor = vec4(base.rgb, base.a * mask);
+}
+"
+        } else {
+            c"#version 100
+precision mediump float;
+varying vec2 fragTexCoord;
+varying vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec4 uCard;
+uniform vec4 uUv;
+uniform vec4 uWin;
+uniform vec4 uFx;
+float sdRoundBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+void main() {
+    vec2 pos = fragTexCoord * uCard.xy;
+    float aa = max(uCard.w, 0.5);
+    float cardAlpha = 1.0;
+    if (uCard.z > 0.0) {
+        float d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
+        cardAlpha = clamp(0.5 - d / aa, 0.0, 1.0);
+    }
+    float winAlpha = 1.0;
+    if (uFx.x > 0.0) {
+        vec2 winHalf = uWin.zw * 0.5;
+        vec2 winCenter = uWin.xy + winHalf;
+        float dw = sdRoundBox(pos - winCenter, winHalf, uFx.x);
+        winAlpha = clamp(0.5 - dw / aa, 0.0, 1.0);
+    }
+    float mask = cardAlpha * winAlpha;
+    if (mask <= 0.001) discard;
+    vec2 uv = clamp(uUv.xy + fragTexCoord * uUv.zw, vec2(0.001), vec2(0.999));
+    vec4 texel = texture2D(texture0, uv);
+    if (uFx.y > 0.5) {
+        float bt = clamp((fragTexCoord.y - 0.4) / 0.6, 0.0, 1.0);
+        float bottom = bt > 0.0 ? 0.55 * pow(bt, 1.4) : 0.0;
+        float lt = clamp((0.75 - fragTexCoord.x) / 0.75, 0.0, 1.0);
+        float left = lt > 0.0 ? 0.8 * pow(lt, 1.2) : 0.0;
+        texel.rgb *= (1.0 - left) * (1.0 - bottom);
+    }
+    vec4 base = texel * colDiffuse * fragColor;
+    gl_FragColor = vec4(base.rgb, base.a * mask);
+}
+"
+        };
+        let shader = unsafe { ffi::LoadShaderFromMemory(std::ptr::null(), fs.as_ptr()) };
+        if shader.id == 0 {
+            return empty;
+        }
+        let loc_card = unsafe { ffi::GetShaderLocation(shader, c"uCard".as_ptr()) };
+        let loc_uv = unsafe { ffi::GetShaderLocation(shader, c"uUv".as_ptr()) };
+        let loc_win = unsafe { ffi::GetShaderLocation(shader, c"uWin".as_ptr()) };
+        let loc_fx = unsafe { ffi::GetShaderLocation(shader, c"uFx".as_ptr()) };
+        if loc_card < 0 || loc_uv < 0 || loc_fx < 0 {
+            unsafe { ffi::UnloadShader(shader) };
+            return empty;
+        }
+        Self { shader, loc_card, loc_uv, loc_win, loc_fx }
+    }
+
+    fn ready(&self) -> bool {
+        self.shader.id != 0
+    }
+}
+
+impl Drop for FrameShader {
+    fn drop(&mut self) {
+        if self.shader.id != 0 {
+            unsafe { ffi::UnloadShader(self.shader) };
+            self.shader.id = 0;
+        }
+    }
+}
+
+/// Computes normalized UV sub-rectangle `(u0, v0, u_span, v_span)` that aspect-fills
+/// `(dst_w, dst_h)` from texture `(tex_w, tex_h)` with `zoom >= 1.0` and `parallax_x`.
+pub(super) fn cover_uv_rect(tex_w: f32, tex_h: f32, dst_w: f32, dst_h: f32, zoom: f32, parallax_x: f32) -> [f32; 4] {
+    if tex_w <= 0.0 || tex_h <= 0.0 || dst_w <= 0.0 || dst_h <= 0.0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let tex_aspect = tex_w / tex_h;
+    let dst_aspect = dst_w / dst_h;
+    let (base_u, base_v) = if tex_aspect > dst_aspect {
+        (dst_aspect / tex_aspect, 1.0)
+    } else {
+        (1.0, tex_aspect / dst_aspect)
+    };
+    let z = zoom.max(1.0).max(1.0 + parallax_x.abs().min(0.18));
+    let u_span = (base_u / z).clamp(0.01, 1.0);
+    let v_span = (base_v / z).clamp(0.01, 1.0);
+    let u0 = (0.5 - u_span * 0.5 + parallax_x * 0.5).clamp(0.0, 1.0 - u_span);
+    let v0 = (0.5 - v_span * 0.5).clamp(0.0, 1.0 - v_span);
+    [u0, v0, u_span, v_span]
 }
 
 struct Pending {
@@ -203,25 +609,54 @@ struct Entry {
     local: bool,
 }
 
-#[derive(Default)]
 pub(super) struct ArtCache {
+    cache_dir: Option<PathBuf>,
     loaded: HashMap<ArtKey, Entry>,
     pending: HashMap<ArtKey, Pending>,
+    /// Tombstones for missing/invalid local app/service icons, cleared on `prune_local_icons`.
+    missing_local: HashSet<(PathBuf, Option<apps::FileId>)>,
     ready_high: VecDeque<Decoded>,
     ready_low: VecDeque<Decoded>,
     missing_paths: Vec<PathBuf>,
     pool: Option<DecodePool>,
+    frame_shader: Option<FrameShader>,
+}
+
+impl Default for ArtCache {
+    fn default() -> Self {
+        let dir = apps::prefix().join("device/cache/launcher/art-v1");
+        Self::with_cache_dir(Some(dir))
+    }
 }
 
 impl ArtCache {
+    pub fn with_cache_dir(cache_dir: Option<PathBuf>) -> Self {
+        Self {
+            cache_dir,
+            loaded: HashMap::new(),
+            pending: HashMap::new(),
+            missing_local: HashSet::new(),
+            ready_high: VecDeque::new(),
+            ready_low: VecDeque::new(),
+            missing_paths: Vec::new(),
+            pool: None,
+            frame_shader: None,
+        }
+    }
+
     /// Runs BEFORE `BeginDrawing()`: drains ready decoded buffers, uploads at most
-    /// 2 textures (and within a 2 ms budget, always at least 1 if ready), and evicts
-    /// stale or over-capacity textures via LRU.
-    pub fn prepare_frame(&mut self, now: f64) {
+    /// 2 textures (and at most 1 `Shape::Frame` cover) within a 2 ms budget, defers
+    /// off-screen `low` cover uploads while `defer_low_frames` is true (e.g. during
+    /// active `Store::Featured` sliding), and evicts over-capacity textures via LRU.
+    pub fn prepare_frame(&mut self, now: f64, defer_low_frames: bool) {
         if let Some(pool) = &self.pool {
             loop {
                 match pool.results.try_recv() {
                     Ok(decoded) => {
+                        if !self.pending.contains_key(&decoded.key) {
+                            // Stale decode cancelled by `clear_low_priority`.
+                            continue;
+                        }
                         let high = self.pending.get(&decoded.key).is_some_and(|p| p.visible);
                         if high {
                             self.ready_high.push_back(decoded);
@@ -241,16 +676,36 @@ impl ArtCache {
 
         let start = Instant::now();
         let mut uploaded = 0usize;
+        let mut uploaded_frames = 0usize;
+        let mut deferred_low = VecDeque::new();
         while uploaded < MAX_UPLOADS_PER_FRAME {
             if uploaded > 0 && start.elapsed() >= MAX_UPLOAD_BUDGET {
                 break;
             }
-            let Some(decoded) = self.ready_high.pop_front().or_else(|| self.ready_low.pop_front()) else {
-                break;
+            let decoded = if let Some(item) = self.ready_high.pop_front() {
+                item
+            } else {
+                let Some(item) = self.ready_low.pop_front() else { break };
+                if defer_low_frames && item.key.shape == Shape::Frame {
+                    deferred_low.push_back(item);
+                    continue;
+                }
+                item
             };
+            if decoded.key.shape == Shape::Frame && uploaded_frames >= MAX_FRAME_UPLOADS_PER_FRAME {
+                // Re-queue for next frame so large cover uploads never stack up in one frame.
+                let is_high = self.pending.get(&decoded.key).is_some_and(|p| p.visible);
+                if is_high {
+                    self.ready_high.push_front(decoded);
+                } else {
+                    deferred_low.push_front(decoded);
+                }
+                break;
+            }
             let meta = self.pending.remove(&decoded.key);
             let visible = meta.as_ref().is_some_and(|p| p.visible);
             let local = meta.as_ref().is_some_and(|p| p.local);
+            let is_frame = decoded.key.shape == Shape::Frame;
             match decoded.result {
                 DecodeResult::Ready(prepared) => {
                     let texture = prepared.upload();
@@ -262,15 +717,22 @@ impl ArtCache {
                     }
                     if texture.id != 0 {
                         uploaded += 1;
+                        if is_frame {
+                            uploaded_frames += 1;
+                        }
                     }
                 }
                 DecodeResult::Missing => {
-                    if !local {
+                    if local {
+                        self.missing_local.insert((decoded.key.path, decoded.key.stamp));
+                    } else {
                         self.missing_paths.push(decoded.key.path);
                     }
                 }
                 DecodeResult::Invalid => {
-                    if let Some(old) = self.loaded.insert(
+                    if local {
+                        self.missing_local.insert((decoded.key.path, decoded.key.stamp));
+                    } else if let Some(old) = self.loaded.insert(
                         decoded.key,
                         Entry { texture: empty_texture(), fade_since: None, used: now, local },
                     ) {
@@ -281,31 +743,57 @@ impl ArtCache {
                 }
             }
         }
+        while let Some(item) = deferred_low.pop_back() {
+            self.ready_low.push_front(item);
+        }
 
         self.evict_lru(now);
     }
 
+    /// Drops queued low-priority prefetches (e.g. when switching Store tabs) so stale
+    /// off-screen images do not starve the newly visible tab.
+    pub fn clear_low_priority(&mut self) {
+        if let Some(pool) = &self.pool {
+            for key in pool.clear_low() {
+                if self.pending.get(&key).is_some_and(|p| !p.visible) {
+                    self.pending.remove(&key);
+                }
+            }
+        }
+        for decoded in self.ready_low.drain(..) {
+            if self.pending.get(&decoded.key).is_some_and(|p| !p.visible) {
+                self.pending.remove(&decoded.key);
+            }
+        }
+    }
+
     fn evict_lru(&mut self, now: f64) {
+        // Remote Store entries expire after ART_KEEP; local app/service icons stay resident.
         self.loaded.retain(|_, entry| {
-            let keep = now - entry.used < ART_KEEP;
+            let keep = entry.local || now - entry.used < ART_KEEP;
             if !keep && entry.texture.id != 0 {
                 unsafe { ffi::UnloadTexture(entry.texture) };
             }
             keep
         });
-        if self.loaded.len() <= ART_MAX_ENTRIES {
+        Self::evict_bucket(&mut self.loaded, false, ART_MAX_REMOTE_ENTRIES, now);
+        Self::evict_bucket(&mut self.loaded, true, ART_MAX_LOCAL_ENTRIES, now);
+    }
+
+    fn evict_bucket(loaded: &mut HashMap<ArtKey, Entry>, local: bool, cap: usize, now: f64) {
+        let count = loaded.values().filter(|e| e.local == local).count();
+        if count <= cap {
             return;
         }
-        let excess = self.loaded.len() - ART_MAX_ENTRIES;
-        let mut candidates: Vec<(ArtKey, f64)> = self
-            .loaded
+        let excess = count - cap;
+        let mut candidates: Vec<(ArtKey, f64)> = loaded
             .iter()
-            .filter(|(_, entry)| now - entry.used >= 0.5)
+            .filter(|(_, entry)| entry.local == local && now - entry.used >= 0.5)
             .map(|(key, entry)| (key.clone(), entry.used))
             .collect();
         candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
         for (key, _) in candidates.into_iter().take(excess) {
-            if let Some(entry) = self.loaded.remove(&key) {
+            if let Some(entry) = loaded.remove(&key) {
                 if entry.texture.id != 0 {
                     unsafe { ffi::UnloadTexture(entry.texture) };
                 }
@@ -313,7 +801,8 @@ impl ArtCache {
         }
     }
 
-    /// Unloads local app/service icons whose package was removed or updated.
+    /// Unloads local app/service icons whose package was removed or updated, and clears
+    /// stale local missing-icon tombstones so reinstalled icons can load.
     /// Must be called from `prepare_frame()` (BEFORE `BeginDrawing()`).
     pub fn prune_local_icons(&mut self, keep: &HashSet<(&Path, Option<apps::FileId>)>) {
         self.loaded.retain(|key, entry| {
@@ -326,10 +815,71 @@ impl ArtCache {
             }
             alive
         });
+        self.missing_local.retain(|(path, stamp)| keep.contains(&(path.as_path(), *stamp)));
     }
 
     pub fn take_missing_paths(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.missing_paths)
+    }
+
+    /// Draws a [`Shape::Frame`] texture with GPU exact `pow(1.2/1.4)` scrim, antialiased
+    /// rounded corners, aspect-preserving crop, parallax, Ken Burns zoom, and optional
+    /// rounded slide window clipping.
+    pub fn draw_frame(&mut self, p: &Painter, texture: ffi::Texture2D, draw: FrameDraw) {
+        if texture.id == 0 || draw.w <= 0.0 || draw.h <= 0.0 || draw.tint.a == 0 {
+            return;
+        }
+        let shader = self.frame_shader.get_or_insert_with(FrameShader::load);
+        if !shader.ready() {
+            p.texture(texture, draw.x, draw.y, draw.w, draw.h, draw.tint);
+            return;
+        }
+        let uv = cover_uv_rect(
+            texture.width as f32,
+            texture.height as f32,
+            draw.w,
+            draw.h,
+            draw.zoom,
+            draw.parallax_x,
+        );
+        let aa = (1.0 / p.scale.max(0.5)).clamp(0.5, 2.0);
+        let card = [draw.w, draw.h, draw.radius.max(0.0), aa];
+        let (win, win_r) = match draw.window {
+            Some((wx, wy, ww, wh, wr)) => ([wx - draw.x, wy - draw.y, ww, wh], wr.max(0.0)),
+            None => ([0.0, 0.0, draw.w, draw.h], 0.0),
+        };
+        let fx = [win_r, if draw.scrim { 1.0 } else { 0.0 }, 0.0, 0.0];
+        unsafe {
+            ffi::BeginShaderMode(shader.shader);
+            ffi::SetShaderValue(
+                shader.shader,
+                shader.loc_card,
+                card.as_ptr().cast(),
+                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+            );
+            ffi::SetShaderValue(
+                shader.shader,
+                shader.loc_uv,
+                uv.as_ptr().cast(),
+                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+            );
+            if shader.loc_win >= 0 {
+                ffi::SetShaderValue(
+                    shader.shader,
+                    shader.loc_win,
+                    win.as_ptr().cast(),
+                    ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+                );
+            }
+            ffi::SetShaderValue(
+                shader.shader,
+                shader.loc_fx,
+                fx.as_ptr().cast(),
+                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+            );
+            p.texture(texture, draw.x, draw.y, draw.w, draw.h, draw.tint);
+            ffi::EndShaderMode();
+        }
     }
 
     /// Looks up Store artwork (non-blocking; queues decode if missing, zero GL calls).
@@ -346,6 +896,9 @@ impl ArtCache {
         visible: bool,
         now: f64,
     ) -> Option<ffi::Texture2D> {
+        if self.missing_local.contains(&(path.to_path_buf(), stamp)) {
+            return None;
+        }
         self.lookup(ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon }, true, visible, now)
             .map(|(texture, _)| texture)
     }
@@ -384,7 +937,7 @@ impl ArtCache {
             return;
         }
         if self.pool.is_none() {
-            self.pool = DecodePool::start();
+            self.pool = DecodePool::start(self.cache_dir.clone());
         }
         if let Some(pool) = &self.pool {
             self.pending.insert(key.clone(), Pending { visible, local });
@@ -396,6 +949,7 @@ impl ArtCache {
         !self.pending.is_empty() || !self.ready_high.is_empty() || !self.ready_low.is_empty()
     }
 
+    /// True while any decode/upload is pending or a visible texture is still fading in.
     pub fn animating(&self, now: f64) -> bool {
         self.has_pending()
             || self
@@ -408,6 +962,7 @@ impl ArtCache {
 impl Drop for ArtCache {
     fn drop(&mut self) {
         self.pool = None;
+        self.frame_shader = None;
         for entry in self.loaded.values().filter(|entry| entry.texture.id != 0) {
             unsafe { ffi::UnloadTexture(entry.texture) };
         }
@@ -420,18 +975,37 @@ mod tests {
 
     #[test]
     fn missing_file_reports_missing_without_caching_permanent_failure() {
-        let mut cache = ArtCache::default();
+        let mut cache = ArtCache::with_cache_dir(None);
         let path = PathBuf::from("/nonexistent/gizlet-art-test-missing.png");
         assert!(cache.get(&path, Shape::Icon, 1.0).is_none());
         assert!(cache.has_pending());
         let deadline = Instant::now() + Duration::from_secs(2);
         while cache.has_pending() && Instant::now() < deadline {
-            cache.prepare_frame(1.1);
+            cache.prepare_frame(1.1, false);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!cache.has_pending());
         assert_eq!(cache.take_missing_paths(), vec![path]);
         assert!(cache.loaded.is_empty());
+    }
+
+    #[test]
+    fn missing_local_icon_sets_tombstone_and_stops_retrying_until_pruned() {
+        let mut cache = ArtCache::with_cache_dir(None);
+        let path = PathBuf::from("/nonexistent/gizlet-local-icon.png");
+        assert!(cache.request_icon(&path, None, true, 1.0).is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while cache.has_pending() && Instant::now() < deadline {
+            cache.prepare_frame(1.1, false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!cache.has_pending());
+        // Tombstone prevents 60 Hz retry.
+        assert!(cache.request_icon(&path, None, true, 1.2).is_none());
+        assert!(!cache.has_pending());
+        // Pruning with empty keep-set clears the tombstone.
+        cache.prune_local_icons(&HashSet::new());
+        assert!(cache.missing_local.is_empty());
     }
 
     #[test]
@@ -447,5 +1021,33 @@ mod tests {
         }
         assert_eq!(state.high.pop_front(), Some(k2));
         assert_eq!(state.low.pop_front(), Some(k1));
+    }
+
+    #[test]
+    fn disk_cache_roundtrips_and_invalidates_on_stamp_change() {
+        let dir = std::env::temp_dir().join(format!("gizlet-art-disk-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let key = ArtKey { path: PathBuf::from("/app/cover.png"), stamp: None, shape: Shape::Frame };
+        let prepared = Prepared {
+            pixels: vec![12, 34, 56, 255, 78, 90, 12, 255, 1, 2, 3, 255, 4, 5, 6, 255],
+            width: 2,
+            height: 2,
+            format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
+        };
+        let stamp = (1_700_000_000, 123, 4096);
+        write_cached_rgba(&dir, &key, stamp, &prepared);
+        let hit = read_cached_rgba(&dir, &key, stamp).expect("disk cache hit");
+        assert_eq!((hit.width, hit.height), (2, 2));
+        assert_eq!(hit.pixels, prepared.pixels);
+        assert!(read_cached_rgba(&dir, &key, (1_700_000_001, 123, 4096)).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_uv_rect_centers_aspect_crop_and_stays_in_unit_bounds() {
+        let uv = cover_uv_rect(1280.0, 720.0, 600.0, 300.0, 1.04, 0.12);
+        assert!(uv[0] >= 0.0 && uv[0] + uv[2] <= 1.0001);
+        assert!(uv[1] >= 0.0 && uv[1] + uv[3] <= 1.0001);
+        assert!(uv[2] > 0.0 && uv[3] > 0.0);
     }
 }

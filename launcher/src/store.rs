@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -771,14 +771,20 @@ impl Store {
     }
 
     /// The home lists, saved for when the device is offline: of every target
-    /// this device runs (the API matches targets exactly), its own first.
+    /// this device runs (the API matches targets exactly), its own first,
+    /// fetched concurrently via the shared Tokio HTTP pool.
     pub fn featured(&self) -> Result<Featured, Error> {
         let api = self.api();
         let cache = self.featured_path();
+        let targets = apps::device_targets();
+        let urls: Vec<String> = targets
+            .iter()
+            .map(|target| format!("{api}/v1/featured?{}", Store::query(target)))
+            .collect();
+        let responses = get_many(&urls, JSON_LIMIT);
         let mut featured = Featured::default();
-        for (i, target) in apps::device_targets().iter().enumerate() {
-            let got = get(&format!("{api}/v1/featured?{}", Store::query(target)), JSON_LIMIT)
-                .and_then(|body| serde_json::from_slice::<Featured>(&body).map_err(other));
+        for (i, resp) in responses.into_iter().enumerate() {
+            let got = resp.and_then(|body| serde_json::from_slice::<Featured>(&body).map_err(other));
             match got {
                 Ok(more) => merge_featured(&mut featured, more),
                 // The device's own target answers for the Store; the others only add to it.
@@ -797,18 +803,31 @@ impl Store {
         serde_json::from_slice(&fs::read(self.featured_path()).ok()?).ok()
     }
 
-    /// Listed apps and services this device can install that match `q`.
+    /// Listed apps and services this device can install that match `q`,
+    /// fetched concurrently across all compatible targets.
     pub fn search(&self, q: &str) -> Result<Vec<Summary>, Error> {
         #[derive(Deserialize)]
         struct Page {
             gizlets: Vec<Summary>,
         }
         let api = self.api();
+        let encoded_q = encode(q.trim());
+        let urls: Vec<String> = apps::device_targets()
+            .iter()
+            .map(|target| format!("{api}/v1/gizlets?{}&sort=score&limit=48&q={encoded_q}", Store::query(target)))
+            .collect();
+        let responses = get_many(&urls, JSON_LIMIT);
         let mut found: Vec<Summary> = Vec::new();
-        for (i, target) in apps::device_targets().iter().enumerate() {
-            let url = format!("{api}/v1/gizlets?{}&sort=score&limit=48&q={}", Store::query(target), encode(q.trim()));
-            match get(&url, JSON_LIMIT).and_then(|body| serde_json::from_slice::<Page>(&body).map_err(other)) {
-                Ok(page) => found.extend(page.gizlets.into_iter().filter(|g| !found.iter().any(|f| f.repo == g.repo)).collect::<Vec<_>>()),
+        let mut seen: HashSet<String> = HashSet::new();
+        for (i, resp) in responses.into_iter().enumerate() {
+            match resp.and_then(|body| serde_json::from_slice::<Page>(&body).map_err(other)) {
+                Ok(page) => {
+                    for g in page.gizlets {
+                        if seen.insert(g.repo.clone()) {
+                            found.push(g);
+                        }
+                    }
+                }
                 Err(e) if i == 0 => return Err(e),
                 Err(_) => {}
             }
@@ -1500,18 +1519,30 @@ fn curl(url: &str) -> Command {
     curl
 }
 
-struct HttpJob {
+struct HttpSpec {
     method: reqwest::Method,
     url: String,
     accept: Option<&'static str>,
+    headers: Vec<(String, String)>,
     body: Option<String>,
     limit: u64,
     timeout: Duration,
-    reply: std::sync::mpsc::Sender<Result<(u16, Vec<u8>), Error>>,
+    follow_redirects: bool,
+}
+
+enum HttpMsg {
+    One {
+        spec: HttpSpec,
+        reply: std::sync::mpsc::Sender<Result<(u16, Vec<u8>), Error>>,
+    },
+    Batch {
+        specs: Vec<HttpSpec>,
+        reply: std::sync::mpsc::Sender<Vec<Result<(u16, Vec<u8>), Error>>>,
+    },
 }
 
 struct StoreHttp {
-    tx: tokio::sync::mpsc::UnboundedSender<HttpJob>,
+    tx: tokio::sync::mpsc::UnboundedSender<HttpMsg>,
 }
 
 static STORE_HTTP: OnceLock<Result<StoreHttp, String>> = OnceLock::new();
@@ -1520,7 +1551,7 @@ fn store_http() -> Result<&'static StoreHttp, Error> {
     STORE_HTTP
         .get_or_init(|| {
             crate::ai::gateway::install_tls();
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HttpJob>();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HttpMsg>();
             let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
             std::thread::Builder::new()
                 .name("store-http".into())
@@ -1536,7 +1567,7 @@ fn store_http() -> Result<&'static StoreHttp, Error> {
                         .redirect(reqwest::redirect::Policy::none())
                         .connect_timeout(Duration::from_secs(10))
                         .pool_idle_timeout(Duration::from_secs(60))
-                        .pool_max_idle_per_host(4)
+                        .pool_max_idle_per_host(6)
                         .user_agent("gizlet-launcher")
                         .build()
                     {
@@ -1548,12 +1579,23 @@ fn store_http() -> Result<&'static StoreHttp, Error> {
                     };
                     let _ = ready_tx.send(Ok(()));
                     runtime.block_on(async move {
-                        while let Some(job) = rx.recv().await {
+                        while let Some(msg) = rx.recv().await {
                             let client = client.clone();
-                            tokio::spawn(async move {
-                                let res = run_http_job(client, &job).await;
-                                let _ = job.reply.send(res);
-                            });
+                            match msg {
+                                HttpMsg::One { spec, reply } => {
+                                    tokio::spawn(async move {
+                                        let res = run_http_job(client, &spec).await;
+                                        let _ = reply.send(res);
+                                    });
+                                }
+                                HttpMsg::Batch { specs, reply } => {
+                                    tokio::spawn(async move {
+                                        let futs = specs.iter().map(|spec| run_http_job(client.clone(), spec));
+                                        let results = futures_util::future::join_all(futs).await;
+                                        let _ = reply.send(results);
+                                    });
+                                }
+                            }
                         }
                     });
                 })
@@ -1583,18 +1625,22 @@ fn map_reqwest_error(e: reqwest::Error) -> Error {
     }
 }
 
-async fn run_http_job(client: reqwest::Client, job: &HttpJob) -> Result<(u16, Vec<u8>), Error> {
+async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, Vec<u8>), Error> {
     let allow_http = sites::allow_plain_http(&job.url);
     let mut current = reqwest::Url::parse(&job.url).map_err(|e| Error::Other(format!("invalid URL: {e}")))?;
     check_http_scheme(&current, allow_http)?;
     let mut method = job.method.clone();
     let mut body = job.body.clone();
+    let max_hops = if job.follow_redirects { MAX_REDIRECTS } else { 0 };
 
     let fut = async {
-        for hop in 0..=MAX_REDIRECTS {
+        for hop in 0..=max_hops {
             let mut req = client.request(method.clone(), current.clone());
             if let Some(accept) = job.accept {
                 req = req.header(reqwest::header::ACCEPT, accept);
+            }
+            for (name, value) in &job.headers {
+                req = req.header(name.as_str(), value.as_str());
             }
             if let Some(payload) = &body {
                 req = req
@@ -1604,12 +1650,15 @@ async fn run_http_job(client: reqwest::Client, job: &HttpJob) -> Result<(u16, Ve
             let mut response = req.send().await.map_err(map_reqwest_error)?;
             let status = response.status();
             if status.is_redirection() {
+                if !job.follow_redirects {
+                    return Err(Error::Other("refused redirect on credentialed request".into()));
+                }
                 if let Some(location) = response
                     .headers()
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                 {
-                    if hop == MAX_REDIRECTS {
+                    if hop == max_hops {
                         return Err(Error::Other("too many redirects".into()));
                     }
                     let next = current.join(location).map_err(|e| Error::Other(format!("bad redirect: {e}")))?;
@@ -1640,6 +1689,42 @@ async fn run_http_job(client: reqwest::Client, job: &HttpJob) -> Result<(u16, Ve
     tokio::time::timeout(job.timeout, fut).await.unwrap_or(Err(Error::Offline))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn http_exchange_with(
+    method: reqwest::Method,
+    url: &str,
+    accept: Option<&'static str>,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+    limit: u64,
+    timeout: Duration,
+    follow_redirects: bool,
+) -> Result<(u16, Vec<u8>), Error> {
+    let allow_http = sites::allow_plain_http(url);
+    let parsed = reqwest::Url::parse(url).map_err(|e| Error::Other(format!("invalid URL: {e}")))?;
+    check_http_scheme(&parsed, allow_http)?;
+    let http = store_http()?;
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    http.tx
+        .send(HttpMsg::One {
+            spec: HttpSpec {
+                method,
+                url: url.to_string(),
+                accept,
+                headers,
+                body,
+                limit,
+                timeout,
+                follow_redirects,
+            },
+            reply: reply_tx,
+        })
+        .map_err(|_| Error::Other("store HTTP worker unavailable".into()))?;
+    reply_rx
+        .recv()
+        .map_err(|_| Error::Other("store HTTP worker dropped request".into()))?
+}
+
 fn http_exchange(
     method: reqwest::Method,
     url: &str,
@@ -1648,24 +1733,55 @@ fn http_exchange(
     limit: u64,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), Error> {
-    let allow_http = sites::allow_plain_http(url);
-    let parsed = reqwest::Url::parse(url).map_err(|e| Error::Other(format!("invalid URL: {e}")))?;
-    check_http_scheme(&parsed, allow_http)?;
-    let http = store_http()?;
+    http_exchange_with(method, url, accept, Vec::new(), body, limit, timeout, true)
+}
+
+fn get_many(urls: &[String], limit: u64) -> Vec<Result<Vec<u8>, Error>> {
+    if urls.len() <= 1 {
+        return urls.iter().map(|u| get(u, limit)).collect();
+    }
+    let http = match store_http() {
+        Ok(http) => http,
+        Err(err) => return urls.iter().map(|_| Err(err.clone())).collect(),
+    };
+    let mut specs = Vec::with_capacity(urls.len());
+    for url in urls {
+        let allow_http = sites::allow_plain_http(url);
+        if let Err(err) = reqwest::Url::parse(url)
+            .map_err(|e| Error::Other(format!("invalid URL: {e}")))
+            .and_then(|parsed| check_http_scheme(&parsed, allow_http))
+        {
+            return urls.iter().map(|_| Err(err.clone())).collect();
+        }
+        specs.push(HttpSpec {
+            method: reqwest::Method::GET,
+            url: url.clone(),
+            accept: Some("application/json"),
+            headers: Vec::new(),
+            body: None,
+            limit,
+            timeout: Duration::from_secs(30),
+            follow_redirects: true,
+        });
+    }
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    http.tx
-        .send(HttpJob { method, url: url.to_string(), accept, body, limit, timeout, reply: reply_tx })
-        .map_err(|_| Error::Other("store HTTP worker unavailable".into()))?;
-    reply_rx
-        .recv()
-        .map_err(|_| Error::Other("store HTTP worker dropped request".into()))?
+    if http.tx.send(HttpMsg::Batch { specs, reply: reply_tx }).is_err() {
+        return urls.iter().map(|_| Err(Error::Other("store HTTP worker unavailable".into()))).collect();
+    }
+    match reply_rx.recv() {
+        Ok(results) => results
+            .into_iter()
+            .map(|res| res.and_then(|(status, out)| json_status(status, out)))
+            .collect(),
+        Err(_) => urls.iter().map(|_| Err(Error::Other("store HTTP worker dropped request".into()))).collect(),
+    }
 }
 
 fn http_get_image(url: &str, limit: u64) -> Result<(u16, Vec<u8>), Error> {
     http_exchange(reqwest::Method::GET, url, None, None, limit, Duration::from_secs(60))
 }
 
-fn json_status(status: u16, out: Vec<u8>) -> Result<Vec<u8>, Error> {
+pub(super) fn json_status(status: u16, out: Vec<u8>) -> Result<Vec<u8>, Error> {
     if (200..300).contains(&status) {
         return Ok(out);
     }
@@ -1708,44 +1824,13 @@ fn post(url: &str, body: &str, limit: u64) -> Result<Vec<u8>, Error> {
     json_status(status, out)
 }
 
-/// Runs a JSON request; the status code follows the body on its own line.
-fn request(url: &str, curl: Command, body: Option<&str>, limit: u64) -> Result<Vec<u8>, Error> {
-    let (status, out) = exchange(url, curl, body, limit)?;
-    json_status(status, out)
-}
-
 /// An answer without the API's error: the server is down, or answered something else.
-fn unexplained(status: u16) -> Error {
+pub(super) fn unexplained(status: u16) -> Error {
     if status >= 500 || status == 0 {
         Error::Offline
     } else {
         Error::Api { status, code: "http".into(), message: format!("gizlet.io answered {status}") }
     }
-}
-
-/// Runs a request and returns its status and body, whatever the status.
-fn exchange(url: &str, mut curl: Command, body: Option<&str>, limit: u64) -> Result<(u16, Vec<u8>), Error> {
-    curl.args(["--max-time", "30", "--max-filesize", &limit.to_string(), "-H", "accept: application/json", "-w", "\n%{http_code}", "--", url]);
-    let mut child = curl
-        .stdin(if body.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::Other(format!("cannot run curl: {e}")))?;
-    if let (Some(body), Some(mut stdin)) = (body, child.stdin.take()) {
-        stdin.write_all(body.as_bytes()).map_err(other)?;
-    }
-    let output = child.wait_with_output().map_err(other)?;
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
-        eprintln!("gizlet store: {}", String::from_utf8_lossy(&output.stderr).trim());
-        return Err(if offline(code) { Error::Offline } else { Error::Other(format!("request failed (curl {code})")) });
-    }
-    let mut out = output.stdout;
-    let split = out.iter().rposition(|&b| b == b'\n').ok_or_else(|| Error::Other("no answer".into()))?;
-    let status: u16 = std::str::from_utf8(&out[split + 1..]).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    out.truncate(split);
-    Ok((status, out))
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
