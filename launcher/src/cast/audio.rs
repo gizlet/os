@@ -48,77 +48,136 @@ pub fn is_cast_asound_conf(text: &str) -> bool {
 /// - `TvOnly`: mixes all apps into `hw:Loopback,0,0` (44.1 kHz S16_LE stereo).
 /// - `Both`: duplicates output to both onboard `card0` (`dmix`) and `Loopback,0,0`.
 pub fn asound_conf_content(device_name: &str, mode: CastAudioMode) -> String {
+    asound_conf_content_with_mic(device_name, mode, None)
+}
+
+/// Renders `/run/gizlet-asound.conf` for an active cast session, combining
+/// `capture.pcm "plughw:Loopback,1,<substream>"` via `type asym` when an ATVV
+/// wireless microphone is connected.
+pub fn asound_conf_content_with_mic(
+    device_name: &str,
+    mode: CastAudioMode,
+    mic_substream: Option<u8>,
+) -> String {
     let clean: String = device_name.chars().filter(|c| *c != '\n' && *c != '\r').collect();
-    match mode {
-        CastAudioMode::TvOnly => format!(
-            "{CAST_ASOUND_MARKER} sound goes to {clean}.\n\
-             pcm.gizlet_cast_in {{\n\
-                 type dmix\n\
-                 ipc_key 4096\n\
-                 ipc_perm 0666\n\
-                 slave {{\n\
-                     pcm \"hw:Loopback,0,0\"\n\
-                     rate 44100\n\
-                     channels 2\n\
-                     format S16_LE\n\
-                     period_size 352\n\
-                     buffer_size 1408\n\
+    let (header, prefix, target_pcm) = match mode {
+        CastAudioMode::TvOnly => (
+            format!("{CAST_ASOUND_MARKER} sound goes to {clean}.\n"),
+            format!(
+                "pcm.gizlet_cast_in {{\n\
+                     type dmix\n\
+                     ipc_key 4096\n\
+                     ipc_perm 0666\n\
+                     slave {{\n\
+                         pcm \"hw:Loopback,0,0\"\n\
+                         rate 44100\n\
+                         channels 2\n\
+                         format S16_LE\n\
+                         period_size 352\n\
+                         buffer_size 1408\n\
+                     }}\n\
+                 }}\n"
+            ),
+            "gizlet_cast_in",
+        ),
+        CastAudioMode::Both => (
+            format!("{CAST_ASOUND_MARKER} sound goes to {clean} and handheld.\n"),
+            format!(
+                "pcm.gizlet_cast_loop {{\n\
+                     type dmix\n\
+                     ipc_key 4096\n\
+                     ipc_perm 0666\n\
+                     slave {{\n\
+                         pcm \"hw:Loopback,0,0\"\n\
+                         rate 44100\n\
+                         channels 2\n\
+                         format S16_LE\n\
+                         period_size 352\n\
+                         buffer_size 1408\n\
+                     }}\n\
                  }}\n\
+                 pcm.gizlet_cast_local {{\n\
+                     type dmix\n\
+                     ipc_key 4097\n\
+                     ipc_perm 0666\n\
+                     slave {{\n\
+                         pcm \"hw:0,0\"\n\
+                         rate 44100\n\
+                         channels 2\n\
+                         format S16_LE\n\
+                     }}\n\
+                 }}\n\
+                 pcm.gizlet_cast_multi {{\n\
+                     type multi\n\
+                     slaves.a {{ pcm \"gizlet_cast_local\" channels 2 }}\n\
+                     slaves.b {{ pcm \"gizlet_cast_loop\" channels 2 }}\n\
+                     bindings.0 {{ slave a channel 0 }}\n\
+                     bindings.1 {{ slave a channel 1 }}\n\
+                     bindings.2 {{ slave b channel 0 }}\n\
+                     bindings.3 {{ slave b channel 1 }}\n\
+                 }}\n\
+                 pcm.gizlet_cast_route {{\n\
+                     type route\n\
+                     slave.pcm \"gizlet_cast_multi\"\n\
+                     ttable.0.0 1\n\
+                     ttable.1.1 1\n\
+                     ttable.0.2 1\n\
+                     ttable.1.3 1\n\
+                 }}\n"
+            ),
+            "gizlet_cast_route",
+        ),
+    };
+    let tail = match mic_substream {
+        Some(sub) => format!(
+            "pcm.gizlet_cast_play {{\n\
+                 type plug\n\
+                 slave.pcm \"{target_pcm}\"\n\
              }}\n\
              pcm.!default {{\n\
-                 type plug\n\
-                 slave.pcm \"gizlet_cast_in\"\n\
+                 type asym\n\
+                 playback.pcm \"gizlet_cast_play\"\n\
+                 capture.pcm \"plughw:Loopback,1,{sub}\"\n\
              }}\n"
         ),
-        CastAudioMode::Both => format!(
-            "{CAST_ASOUND_MARKER} sound goes to {clean} and handheld.\n\
-             pcm.gizlet_cast_loop {{\n\
-                 type dmix\n\
-                 ipc_key 4096\n\
-                 ipc_perm 0666\n\
-                 slave {{\n\
-                     pcm \"hw:Loopback,0,0\"\n\
-                     rate 44100\n\
-                     channels 2\n\
-                     format S16_LE\n\
-                     period_size 352\n\
-                     buffer_size 1408\n\
-                 }}\n\
-             }}\n\
-             pcm.gizlet_cast_local {{\n\
-                 type dmix\n\
-                 ipc_key 4097\n\
-                 ipc_perm 0666\n\
-                 slave {{\n\
-                     pcm \"hw:0,0\"\n\
-                     rate 44100\n\
-                     channels 2\n\
-                     format S16_LE\n\
-                 }}\n\
-             }}\n\
-             pcm.gizlet_cast_multi {{\n\
-                 type multi\n\
-                 slaves.a {{ pcm \"gizlet_cast_local\" channels 2 }}\n\
-                 slaves.b {{ pcm \"gizlet_cast_loop\" channels 2 }}\n\
-                 bindings.0 {{ slave a channel 0 }}\n\
-                 bindings.1 {{ slave a channel 1 }}\n\
-                 bindings.2 {{ slave b channel 0 }}\n\
-                 bindings.3 {{ slave b channel 1 }}\n\
-             }}\n\
-             pcm.gizlet_cast_route {{\n\
-                 type route\n\
-                 slave.pcm \"gizlet_cast_multi\"\n\
-                 ttable.0.0 1\n\
-                 ttable.1.1 1\n\
-                 ttable.0.2 1\n\
-                 ttable.1.3 1\n\
-             }}\n\
-             pcm.!default {{\n\
+        None => format!(
+            "pcm.!default {{\n\
                  type plug\n\
-                 slave.pcm \"gizlet_cast_route\"\n\
+                 slave.pcm \"{target_pcm}\"\n\
              }}\n"
         ),
+    };
+    format!("{header}{prefix}{tail}")
+}
+
+/// Parses an existing cast `/run/gizlet-asound.conf` header and updates it with
+/// the latest ATVV microphone substream (if any).
+pub fn refresh_cast_route_mic_at(path: &Path, mic_substream: Option<u8>) -> io::Result<()> {
+    let Ok(existing) = fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let Some(first) = existing.lines().next() else {
+        return Ok(());
+    };
+    let Some(rest) = first.strip_prefix(CAST_ASOUND_MARKER) else {
+        return Ok(());
+    };
+    let rest = rest.trim_start();
+    let Some(body) = rest.strip_prefix("sound goes to ") else {
+        return Ok(());
+    };
+    let (device_name, mode) = if let Some(name) = body.strip_suffix(" and handheld.") {
+        (name, CastAudioMode::Both)
+    } else if let Some(name) = body.strip_suffix('.') {
+        (name, CastAudioMode::TvOnly)
+    } else {
+        return Ok(());
+    };
+    let content = asound_conf_content_with_mic(device_name, mode, mic_substream);
+    if existing == content {
+        return Ok(());
     }
+    crate::write_atomic(path, content.as_bytes())
 }
 
 /// Ensures `snd-aloop` is loaded on demand and returns true when the ALSA
@@ -127,7 +186,12 @@ pub fn ensure_loopback_available() -> bool {
     if Path::new(LOOPBACK_CARD_PROC).exists() {
         return true;
     }
-    let _ = Command::new("modprobe").arg("snd-aloop").status();
+    let _ = Command::new("modprobe")
+        .args(["snd-aloop", "index=4", "pcm_substreams=2"])
+        .status();
+    if !Path::new(LOOPBACK_CARD_PROC).exists() {
+        let _ = Command::new("modprobe").arg("snd-aloop").status();
+    }
     Path::new(LOOPBACK_CARD_PROC).exists()
 }
 
@@ -157,7 +221,17 @@ pub fn apply_route(device_name: &str, mode: CastAudioMode) -> io::Result<()> {
 }
 
 pub fn apply_route_at(path: &Path, device_name: &str, mode: CastAudioMode) -> io::Result<()> {
-    let content = asound_conf_content(device_name, mode);
+    let mic_sub = crate::bluetooth::active_atvv_mic_route().map(|m| m.substream);
+    apply_route_with_mic_at(path, device_name, mode, mic_sub)
+}
+
+pub fn apply_route_with_mic_at(
+    path: &Path,
+    device_name: &str,
+    mode: CastAudioMode,
+    mic_substream: Option<u8>,
+) -> io::Result<()> {
+    let content = asound_conf_content_with_mic(device_name, mode, mic_substream);
     crate::write_atomic(path, content.as_bytes())
 }
 
@@ -762,5 +836,37 @@ mod tests {
         assert!(is_pcm_status_open("state: RUNNING\nowner_pid   : 1234\n"));
         assert!(is_pcm_status_open("state: PREPARED\n"));
         assert!(is_pcm_status_open("state: SUSPENDED\n"));
+    }
+
+    #[test]
+    fn merges_atvv_mic_into_cast_asound_conf() {
+        let dir = std::env::temp_dir().join(format!("gizlet-cast-mic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("gizlet-asound.conf");
+
+        apply_route_with_mic_at(&conf, "客厅电视", CastAudioMode::TvOnly, Some(1)).unwrap();
+        let text = fs::read_to_string(&conf).unwrap();
+        assert!(is_cast_asound_conf(&text));
+        assert!(text.contains("type asym"));
+        assert!(text.contains("playback.pcm \"gizlet_cast_play\""));
+        assert!(text.contains("capture.pcm \"plughw:Loopback,1,1\""));
+
+        // Removing mic restores plain plug playback while preserving Cast mode & name.
+        refresh_cast_route_mic_at(&conf, None).unwrap();
+        let restored = fs::read_to_string(&conf).unwrap();
+        assert!(!restored.contains("type asym"));
+        assert!(restored.contains("sound goes to 客厅电视."));
+
+        // Enabling mic on Both mode preserves Both routing + adds substream 1 capture.
+        apply_route_with_mic_at(&conf, "客厅电视", CastAudioMode::Both, None).unwrap();
+        refresh_cast_route_mic_at(&conf, Some(1)).unwrap();
+        let both_mic = fs::read_to_string(&conf).unwrap();
+        assert!(both_mic.contains("sound goes to 客厅电视 and handheld."));
+        assert!(both_mic.contains("type asym"));
+        assert!(both_mic.contains("gizlet_cast_route"));
+        assert!(both_mic.contains("plughw:Loopback,1,1"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

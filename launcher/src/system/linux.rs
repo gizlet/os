@@ -182,7 +182,10 @@ mod dbus {
     }
 
     /// Reads all BlueZ devices in one `GetManagedObjects` D-Bus call (0 `bluetoothctl` forks).
-    pub fn bluez_devices(paired_only: bool) -> Option<Vec<BtDevice>> {
+    pub fn bluez_devices(
+        paired_only: bool,
+        cfg: Option<&gizlet_launcher::bt_remote::config::RemoteConfig>,
+    ) -> Option<Vec<BtDevice>> {
         let objects = managed_objects("org.bluez")?;
         let mut out = Vec::new();
         for ifaces in objects.values() {
@@ -199,6 +202,14 @@ mod dbus {
             let name = props.get("Name").and_then(|v| <&str>::try_from(v).ok());
             let alias = props.get("Alias").and_then(|v| <&str>::try_from(v).ok());
             let icon = props.get("Icon").and_then(|v| <&str>::try_from(v).ok());
+            let appearance = props
+                .get("Appearance")
+                .and_then(|v| u16::try_from(v).ok().or_else(|| u32::try_from(v).ok().map(|n| n as u16)));
+            let modalias = props.get("Modalias").and_then(|v| <&str>::try_from(v).ok());
+            let battery_percent = ifaces
+                .get("org.bluez.Battery1")
+                .and_then(|b| b.get("Percentage"))
+                .and_then(|v| u8::try_from(v).ok());
             let uuids: Vec<String> = props
                 .get("UUIDs")
                 .and_then(|v| <&Array<'_>>::try_from(v).ok())
@@ -208,8 +219,23 @@ mod dbus {
                         .collect()
                 })
                 .unwrap_or_default();
+            let force_remote =
+                cfg.is_some_and(|c| gizlet_launcher::bt_remote::config::is_forced_remote(c, address));
             out.push(gizlet_launcher::bluetooth::from_dbus_properties(
-                address, name, alias, icon, paired, trusted, connected, &uuids,
+                gizlet_launcher::bluetooth::DbusDeviceProps {
+                    address,
+                    name,
+                    alias,
+                    icon,
+                    paired,
+                    trusted,
+                    connected,
+                    uuids: &uuids,
+                    appearance,
+                    modalias,
+                    battery_percent,
+                    force_remote,
+                },
             ));
         }
         Some(out)
@@ -876,33 +902,55 @@ impl Bluez {
         Some((index, AdapterInfo { name, br_edr, onboard_max2, usb_id }))
     }
 
-    fn device_info(address: &str, fallback_name: &str, paired_hint: bool) -> BtDevice {
+    fn device_info(
+        cfg: &gizlet_launcher::bt_remote::config::RemoteConfig,
+        address: &str,
+        fallback_name: &str,
+        paired_hint: bool,
+    ) -> BtDevice {
+        let force_remote = gizlet_launcher::bt_remote::config::is_forced_remote(cfg, address);
         match Self::bluetoothctl(&["info", address], 3) {
             Ok(out) => {
-                let mut dev = gizlet_launcher::bluetooth::parse_bluetoothctl_info(&out, address);
+                let mut dev = gizlet_launcher::bluetooth::parse_bluetoothctl_info_with_override(
+                    &out,
+                    address,
+                    force_remote,
+                );
                 if dev.name == dev.address && !fallback_name.is_empty() && fallback_name != address {
                     dev.name = fallback_name.to_string();
+                    dev.has_name = true;
                 }
                 dev
             }
-            Err(_) => BtDevice {
-                address: address.to_ascii_uppercase(),
-                name: if fallback_name.is_empty() { address.to_ascii_uppercase() } else { fallback_name.to_string() },
-                kind: DeviceKind::Unknown,
-                paired: paired_hint,
-                connected: false,
-                trusted: false,
-                audio_output: false,
-            },
+            Err(_) => {
+                let name = if fallback_name.is_empty() {
+                    address.to_ascii_uppercase()
+                } else {
+                    fallback_name.to_string()
+                };
+                BtDevice {
+                    address: address.to_ascii_uppercase(),
+                    name,
+                    kind: if force_remote { DeviceKind::Remote } else { DeviceKind::Unknown },
+                    paired: paired_hint,
+                    has_name: !fallback_name.is_empty() && fallback_name != address,
+                    ..BtDevice::default()
+                }
+            }
         }
     }
 
     fn wait_for_audio_sync(&self, address: &str) {
+        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let info = Self::device_info(&cfg, address, "", true);
+        if info.kind == DeviceKind::Remote || info.has_voice_mic {
+            let _ = gizlet_launcher::bt_remote::ensure_running(&gizlet_launcher::apps::prefix());
+            gizlet_launcher::bt_remote::send_one_shot(&gizlet_launcher::bt_remote::DaemonCommand::Reload);
+        }
         if !gizlet_launcher::bluetooth::current_audio_ready(&self.device_dir) {
             gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
             return;
         }
-        let info = Self::device_info(address, "", true);
         if info.kind == DeviceKind::Speaker {
             for _ in 0..10 {
                 if let Some(pcm) = gizlet_launcher::bluetooth::sync_audio_output_prefer(&self.device_dir, Some(address)) {
@@ -914,6 +962,170 @@ impl Bluez {
             }
         }
         gizlet_launcher::bluetooth::sync_audio_output_prefer(&self.device_dir, Some(address));
+    }
+
+    fn connect_idempotent(address: &str) -> Result<(), String> {
+        if let Err(err) = Self::bluetoothctl(&["connect", address], 20) {
+            if !err.contains("AlreadyConnected") {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn find_device_path_and_name(conn: &mut gizlet_launcher::dbus::Connection, address: &str, hci_idx: usize) -> (String, String) {
+        use gizlet_launcher::dbus::Value;
+        let canonical = address.to_ascii_uppercase();
+        if let Ok(reply) = conn.call("org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", Vec::new()) {
+            if let Some(objs) = reply.body.first().and_then(Value::as_dict_entries) {
+                for (path_v, ifaces) in objs {
+                    let Some(path) = path_v.as_str() else { continue };
+                    let Some(props) = ifaces.dict_get("org.bluez.Device1") else { continue };
+                    if props.dict_get("Address").and_then(Value::as_str).is_some_and(|a| a.eq_ignore_ascii_case(&canonical)) {
+                        let name = props
+                            .dict_get("Name")
+                            .or_else(|| props.dict_get("Alias"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(&canonical)
+                            .to_string();
+                        return (path.to_string(), name);
+                    }
+                }
+            }
+        }
+        let dev_seg = canonical.replace(':', "_");
+        (format!("/org/bluez/hci{hci_idx}/dev_{dev_seg}"), canonical)
+    }
+
+    fn pair_via_dbus_display_agent(
+        address: &str,
+        hci_idx: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_passkey: &mut dyn FnMut(Option<BtPasskey>),
+    ) -> Result<(), String> {
+        use gizlet_launcher::dbus::{Connection, MsgType, Value};
+        use std::sync::atomic::Ordering;
+
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        let mut conn = Connection::connect_system(false).map_err(|e| format!("D-Bus connect failed: {e}"))?;
+        let (dev_path, dev_name) = Self::find_device_path_and_name(&mut conn, address, hci_idx);
+        const AGENT_PATH: &str = "/gizlet/bt/agent";
+
+        conn.call(
+            "org.bluez",
+            "/org/bluez",
+            "org.bluez.AgentManager1",
+            "RegisterAgent",
+            vec![Value::ObjectPath(AGENT_PATH.into()), Value::String("DisplayOnly".into())],
+        )
+        .map_err(|e| format!("RegisterAgent failed: {e}"))?;
+        let _ = conn.call(
+            "org.bluez",
+            "/org/bluez",
+            "org.bluez.AgentManager1",
+            "RequestDefaultAgent",
+            vec![Value::ObjectPath(AGENT_PATH.into())],
+        );
+
+        let pair_serial = conn
+            .send_call("org.bluez", &dev_path, "org.bluez.Device1", "Pair", Vec::new())
+            .map_err(|e| format!("Pair call failed: {e}"))?;
+
+        let started = std::time::Instant::now();
+        let mut showing_passkey = false;
+        let result = loop {
+            if cancel.load(Ordering::Acquire) {
+                let _ = conn.call("org.bluez", &dev_path, "org.bluez.Device1", "CancelPairing", Vec::new());
+                on_passkey(None);
+                break Err("cancelled".into());
+            }
+            let limit = Duration::from_secs(if showing_passkey { 60 } else { 25 });
+            if started.elapsed() > limit {
+                let _ = conn.call("org.bluez", &dev_path, "org.bluez.Device1", "CancelPairing", Vec::new());
+                on_passkey(None);
+                break Err("pairing timed out".into());
+            }
+
+            match conn.try_next_message(60) {
+                Ok(None) => continue,
+                Ok(Some(msg)) => {
+                    if msg.reply_serial == Some(pair_serial) {
+                        on_passkey(None);
+                        if msg.msg_type == MsgType::MethodReturn {
+                            break Ok(());
+                        }
+                        let err_name = msg.error_name.as_deref().unwrap_or("");
+                        let detail = msg.body.first().and_then(Value::as_str).unwrap_or(err_name);
+                        if err_name.contains("AlreadyExists") || detail.contains("AlreadyExists") {
+                            break Ok(());
+                        }
+                        break Err(format!("{err_name}: {detail}"));
+                    }
+                    if msg.msg_type == MsgType::MethodCall && msg.path.as_deref() == Some(AGENT_PATH) {
+                        let member = msg.member.as_deref().unwrap_or("");
+                        match member {
+                            "DisplayPasskey" => {
+                                if let (Some(pk), Some(entered)) = (
+                                    msg.body.get(1).and_then(Value::as_u32),
+                                    msg.body.get(2).and_then(Value::as_u16),
+                                ) {
+                                    showing_passkey = true;
+                                    on_passkey(Some(BtPasskey {
+                                        address: address.to_ascii_uppercase(),
+                                        name: dev_name.clone(),
+                                        passkey: format!("{pk:06}"),
+                                        entered,
+                                    }));
+                                }
+                                let _ = conn.reply_method_return(msg.serial, msg.sender.as_deref(), Vec::new());
+                            }
+                            "DisplayPinCode" => {
+                                if let Some(pin) = msg.body.get(1).and_then(Value::as_str) {
+                                    showing_passkey = true;
+                                    on_passkey(Some(BtPasskey {
+                                        address: address.to_ascii_uppercase(),
+                                        name: dev_name.clone(),
+                                        passkey: pin.to_string(),
+                                        entered: 0,
+                                    }));
+                                }
+                                let _ = conn.reply_method_return(msg.serial, msg.sender.as_deref(), Vec::new());
+                            }
+                            "RequestConfirmation" | "AuthorizeService" => {
+                                let _ = conn.reply_method_return(msg.serial, msg.sender.as_deref(), Vec::new());
+                            }
+                            "Cancel" | "Release" => {
+                                on_passkey(None);
+                                let _ = conn.reply_method_return(msg.serial, msg.sender.as_deref(), Vec::new());
+                            }
+                            _ => {
+                                let _ = conn.reply_error(
+                                    msg.serial,
+                                    msg.sender.as_deref(),
+                                    "org.bluez.Error.Rejected",
+                                    "DisplayOnly agent",
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    on_passkey(None);
+                    break Err(format!("D-Bus error during pairing: {e}"));
+                }
+            }
+        };
+
+        let _ = conn.call(
+            "org.bluez",
+            "/org/bluez",
+            "org.bluez.AgentManager1",
+            "UnregisterAgent",
+            vec![Value::ObjectPath(AGENT_PATH.into())],
+        );
+        result
     }
 }
 
@@ -947,7 +1159,8 @@ impl Bluetooth for Bluez {
                 devices: Vec::new(),
             });
         }
-        let mut devices = if let Some(dbus_devs) = dbus::bluez_devices(true) {
+        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let mut devices = if let Some(dbus_devs) = dbus::bluez_devices(true, Some(&cfg)) {
             dbus_devs
         } else {
             let Ok(out) = Self::bluetoothctl(&["devices", "Paired"], 5) else {
@@ -961,17 +1174,18 @@ impl Bluetooth for Bluez {
             gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
                 .into_iter()
                 .map(|(addr, fallback)| {
-                    let mut dev = Self::device_info(&addr, &fallback, true);
+                    let mut dev = Self::device_info(&cfg, &addr, &fallback, true);
                     dev.paired = true;
                     dev
                 })
                 .collect()
         };
-        // Only spawn bluealsa-cli when a Bluetooth speaker is connected (and audio
-        // routing is ready) or an existing `/run/gizlet-asound.conf` may need updating/cleanup.
+        // Only spawn bluealsa-cli when a Bluetooth speaker or ATVV mic is active,
+        // or an existing `/run/gizlet-asound.conf` may need updating/cleanup.
         let has_connected_speaker = devices.iter().any(|d| d.connected && d.kind == DeviceKind::Speaker);
         let has_asound = Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists();
-        let active_pcm = if (audio_ready && has_connected_speaker) || has_asound {
+        let has_atvv_mic = gizlet_launcher::bluetooth::active_atvv_mic_route().is_some();
+        let active_pcm = if (audio_ready && has_connected_speaker) || has_asound || has_atvv_mic {
             gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir)
         } else {
             None
@@ -982,8 +1196,8 @@ impl Bluetooth for Bluez {
                 && active_pcm.as_ref().is_some_and(|p| p.mac.eq_ignore_ascii_case(&dev.address));
         }
         devices.sort_by(|a, b| {
-            (!a.audio_output, !a.connected, a.kind != DeviceKind::Speaker, a.name.to_lowercase())
-                .cmp(&(!b.audio_output, !b.connected, b.kind != DeviceKind::Speaker, b.name.to_lowercase()))
+            (!a.audio_output, !a.connected, a.kind.sort_rank(), a.name.to_lowercase())
+                .cmp(&(!b.audio_output, !b.connected, b.kind.sort_rank(), b.name.to_lowercase()))
         });
         Ok(BtState {
             adapter: Some(adapter),
@@ -1001,43 +1215,128 @@ impl Bluetooth for Bluez {
             return Err("Bluetooth service is not running".into());
         }
         let _ = Self::bluetoothctl(&["power", "on"], 3);
-        let _ = Self::bluetoothctl(&["--timeout", "6", "scan", "on"], 12);
-        let mut nearby: Vec<BtDevice> = if let Some(all) = dbus::bluez_devices(false) {
-            all.into_iter()
-                .filter(|dev| !dev.paired && (adapter.br_edr || dev.kind != DeviceKind::Speaker))
-                .collect()
+        let _ = Self::bluetoothctl(&["--timeout", "12", "scan", "on"], 18);
+        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let all: Vec<BtDevice> = if let Some(dbus_devs) = dbus::bluez_devices(false, Some(&cfg)) {
+            dbus_devs.into_iter().filter(|d| !d.paired).collect()
         } else {
             let out = Self::bluetoothctl(&["devices"], 5)?;
             gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
                 .into_iter()
-                .map(|(addr, fallback)| Self::device_info(&addr, &fallback, false))
-                .filter(|dev| !dev.paired && (adapter.br_edr || dev.kind != DeviceKind::Speaker))
+                .map(|(addr, fallback)| Self::device_info(&cfg, &addr, &fallback, false))
+                .filter(|d| !d.paired)
                 .collect()
         };
-        nearby.sort_by(|a, b| {
-            (a.kind == DeviceKind::Unknown, a.name == a.address, a.name.to_lowercase())
-                .cmp(&(b.kind == DeviceKind::Unknown, b.name == b.address, b.name.to_lowercase()))
-        });
-        nearby.truncate(24);
-        Ok(nearby)
+        Ok(gizlet_launcher::bluetooth::filter_and_sort_nearby(all, adapter.br_edr))
     }
 
-    fn pair_and_connect(&mut self, address: &str) -> Result<(), String> {
+    fn scan_guided(
+        &mut self,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_update: &mut dyn FnMut(Vec<BtDevice>),
+    ) -> Result<Vec<BtDevice>, String> {
+        use std::sync::atomic::Ordering;
+
+        let Some((hci_idx, adapter)) = self.read_adapter() else {
+            return Err("no Bluetooth adapter".into());
+        };
+        if !Self::running() {
+            return Err("Bluetooth service is not running".into());
+        }
         let _ = Self::bluetoothctl(&["power", "on"], 3);
-        if let Err(err) = Self::bluetoothctl(&["--agent", "NoInputNoOutput", "pair", address], 20) {
-            if !err.contains("AlreadyExists") {
-                return Err(err);
+
+        let mut dbus_conn = gizlet_launcher::dbus::Connection::connect_system(false).ok();
+        let adapter_path = format!("/org/bluez/hci{hci_idx}");
+        if let Some(ref mut c) = dbus_conn {
+            let _ = c.call("org.bluez", &adapter_path, "org.bluez.Adapter1", "StartDiscovery", Vec::new());
+        } else {
+            let _ = Self::bluetoothctl(&["scan", "on"], 3);
+        }
+
+        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let started = std::time::Instant::now();
+        let mut last_snapshot: Vec<BtDevice> = Vec::new();
+        while started.elapsed() < Duration::from_secs(30) && !cancel.load(Ordering::Acquire) {
+            let candidates: Option<Vec<BtDevice>> = if let Some(dbus_devs) = dbus::bluez_devices(false, Some(&cfg)) {
+                Some(
+                    dbus_devs
+                        .into_iter()
+                        .filter(|d| !d.paired && d.kind != DeviceKind::Speaker)
+                        .collect(),
+                )
+            } else if let Ok(out) = Self::bluetoothctl(&["devices"], 4) {
+                Some(
+                    gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
+                        .into_iter()
+                        .map(|(addr, fallback)| Self::device_info(&cfg, &addr, &fallback, false))
+                        .filter(|d| !d.paired && d.kind != DeviceKind::Speaker)
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            if let Some(all) = candidates {
+                let list = gizlet_launcher::bluetooth::filter_and_sort_nearby(all, adapter.br_edr);
+                if list != last_snapshot {
+                    last_snapshot = list.clone();
+                    on_update(list);
+                }
+            }
+            for _ in 0..15 {
+                if cancel.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(30) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
+
+        if let Some(ref mut c) = dbus_conn {
+            let _ = c.call("org.bluez", &adapter_path, "org.bluez.Adapter1", "StopDiscovery", Vec::new());
+        } else {
+            let _ = Self::bluetoothctl(&["scan", "off"], 3);
+        }
+        Ok(last_snapshot)
+    }
+
+    fn pair_and_connect(
+        &mut self,
+        address: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_passkey: &mut dyn FnMut(Option<BtPasskey>),
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        let _ = Self::bluetoothctl(&["power", "on"], 3);
+        let hci_idx = self.read_adapter().map(|(i, _)| i).unwrap_or(0);
+        match Self::pair_via_dbus_display_agent(address, hci_idx, cancel, on_passkey) {
+            Ok(()) => {}
+            Err(err) if err.starts_with("D-Bus connect failed") => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("cancelled".into());
+                }
+                if let Err(b_err) = Self::bluetoothctl(&["--agent", "NoInputNoOutput", "pair", address], 20) {
+                    if !b_err.contains("AlreadyExists") {
+                        return Err(b_err);
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
         Self::bluetoothctl(&["trust", address], 5)?;
-        Self::bluetoothctl(&["connect", address], 20)?;
+        Self::connect_idempotent(address)?;
         self.wait_for_audio_sync(address);
         Ok(())
     }
 
     fn connect(&mut self, address: &str) -> Result<(), String> {
         let _ = Self::bluetoothctl(&["power", "on"], 3);
-        Self::bluetoothctl(&["connect", address], 20)?;
+        Self::connect_idempotent(address)?;
         self.wait_for_audio_sync(address);
         Ok(())
     }
@@ -1050,6 +1349,11 @@ impl Bluetooth for Bluez {
 
     fn forget(&mut self, address: &str) -> Result<(), String> {
         Self::bluetoothctl(&["remove", address], 10)?;
+        let mut cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        if cfg.remove(address) {
+            let _ = cfg.save(&self.device_dir);
+            gizlet_launcher::bt_remote::send_one_shot(&gizlet_launcher::bt_remote::DaemonCommand::Reload);
+        }
         gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
         Ok(())
     }

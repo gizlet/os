@@ -1,0 +1,862 @@
+//! BlueZ D-Bus ATVV (`AB5E0001-5A21-4F05-BC7D-AF01F617B664`) GATT wireless microphone client.
+
+use super::adpcm::{
+    get_caps_cmd, parse_ctl_notification, rms_level, AdpcmDecoder, AtvvCaps, CtlEvent,
+    TARGET_SAMPLE_RATE, ATVV_CTL_UUID, ATVV_RX_UUID, ATVV_TX_UUID,
+};
+use super::aloop::AloopWriter;
+use super::config::{canonical_mac, RemoteConfig, VoiceMode};
+use super::dictation;
+use super::DaemonEvent;
+use crate::dbus::{Connection, MsgType, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_RECORD_SECS: u64 = 30;
+const MIN_DICTATION_SAMPLES: usize = 3_200; // 200 ms @ 16 kHz
+const MAX_DICTATION_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 30;
+
+#[derive(Debug)]
+pub enum AtvvCmd {
+    KeyVoicePress { mac: String },
+    KeyVoiceRelease { mac: String },
+    ConfigChanged(RemoteConfig),
+    SetTextMode { active: bool, session_id: u64 },
+    SetScreenOff(bool),
+    Shutdown,
+}
+
+#[derive(Clone, Default)]
+struct GattChars {
+    mac: String,
+    name: String,
+    services_resolved: bool,
+    tx_path: String,
+    rx_path: String,
+    ctl_path: String,
+    caps: AtvvCaps,
+    caps_queried: bool,
+    ctl_notifying: bool,
+    rx_notifying: bool,
+    acquire_fd_failed: bool,
+}
+
+enum RxEvent {
+    Audio { mac: String, data: Vec<u8> },
+    AudioFdClosed { mac: String },
+}
+
+struct ActiveCapture {
+    mac: String,
+    started_at: Instant,
+    ptt_held: bool,
+    dictate: bool,
+    session_id: Option<u64>,
+    decoder: AdpcmDecoder,
+    dictation_pcm: Vec<i16>,
+    last_level_emit: Instant,
+}
+
+pub struct AtvvHandle {
+    cmd_tx: mpsc::Sender<AtvvCmd>,
+    atvv_macs: Arc<RwLock<HashSet<String>>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl AtvvHandle {
+    pub fn send(&self, cmd: AtvvCmd) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn stop_and_join(mut self) {
+        let _ = self.cmd_tx.send(AtvvCmd::Shutdown);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub fn has_atvv(&self, mac: &str) -> bool {
+        self.atvv_macs
+            .read()
+            .map(|set| set.contains(&canonical_mac(mac)))
+            .unwrap_or(false)
+    }
+
+    pub fn snapshot_macs(&self) -> HashSet<String> {
+        self.atvv_macs
+            .read()
+            .map(|set| set.clone())
+            .unwrap_or_default()
+    }
+}
+
+pub fn spawn(
+    device_dir: PathBuf,
+    initial_cfg: RemoteConfig,
+    emit_event: Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+) -> AtvvHandle {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let atvv_macs = Arc::new(RwLock::new(HashSet::new()));
+    let macs_ref = Arc::clone(&atvv_macs);
+
+    let join = thread::Builder::new()
+        .name("gizlet-bt-atvv".into())
+        .spawn(move || {
+            run_atvv_supervisor(device_dir, initial_cfg, cmd_rx, macs_ref, emit_event);
+        })
+        .ok();
+
+    AtvvHandle {
+        cmd_tx,
+        atvv_macs,
+        join,
+    }
+}
+
+fn run_atvv_supervisor(
+    device_dir: PathBuf,
+    mut cfg: RemoteConfig,
+    cmd_rx: mpsc::Receiver<AtvvCmd>,
+    atvv_macs: Arc<RwLock<HashSet<String>>>,
+    emit_event: Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+) {
+    let mut text_session: Option<u64> = None;
+    let mut screen_off = false;
+
+    loop {
+        if drain_control_only(&cmd_rx, &mut cfg, &mut text_session, &mut screen_off) {
+            return;
+        }
+        if let Err(err) = run_atvv_dbus_session(
+            &device_dir,
+            &mut cfg,
+            &mut text_session,
+            &mut screen_off,
+            &cmd_rx,
+            &atvv_macs,
+            &emit_event,
+        ) {
+            if err == SessionExit::Shutdown {
+                return;
+            }
+            if let Ok(mut set) = atvv_macs.write() {
+                set.clear();
+            }
+            match cmd_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(AtvvCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Ok(AtvvCmd::ConfigChanged(c)) => cfg = c,
+                Ok(AtvvCmd::SetTextMode { active, session_id }) => {
+                    text_session = active.then_some(session_id);
+                }
+                Ok(AtvvCmd::SetScreenOff(s)) => screen_off = s,
+                Ok(AtvvCmd::KeyVoicePress { .. } | AtvvCmd::KeyVoiceRelease { .. })
+                | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+fn drain_control_only(
+    cmd_rx: &mpsc::Receiver<AtvvCmd>,
+    cfg: &mut RemoteConfig,
+    text_session: &mut Option<u64>,
+    screen_off: &mut bool,
+) -> bool {
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            AtvvCmd::ConfigChanged(c) => *cfg = c,
+            AtvvCmd::SetTextMode { active, session_id } => {
+                *text_session = active.then_some(session_id);
+            }
+            AtvvCmd::SetScreenOff(s) => *screen_off = s,
+            AtvvCmd::Shutdown => return true,
+            AtvvCmd::KeyVoicePress { .. } | AtvvCmd::KeyVoiceRelease { .. } => {}
+        }
+    }
+    false
+}
+
+#[derive(PartialEq, Eq)]
+enum SessionExit {
+    Reconnect,
+    Shutdown,
+}
+
+fn run_atvv_dbus_session(
+    device_dir: &PathBuf,
+    cfg: &mut RemoteConfig,
+    text_session: &mut Option<u64>,
+    screen_off: &mut bool,
+    cmd_rx: &mpsc::Receiver<AtvvCmd>,
+    atvv_macs: &Arc<RwLock<HashSet<String>>>,
+    emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+) -> Result<(), SessionExit> {
+    let mut conn = Connection::connect_system(true).map_err(|_| SessionExit::Reconnect)?;
+    for rule in [
+        "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'",
+        "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'",
+        "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.GattCharacteristic1'",
+        "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Device1'",
+    ] {
+        let _ = conn.add_match(rule);
+    }
+
+    let (rx_tx, rx_rx) = mpsc::channel::<RxEvent>();
+    let mut devices: HashMap<String, GattChars> = HashMap::new(); // dev_path -> GattChars
+    let mut path_to_role: HashMap<String, (String, &'static str)> = HashMap::new(); // char_path -> (dev_path, "rx"|"ctl")
+    let mut audio_fd_stops: HashMap<String, Arc<AtomicBool>> = HashMap::new(); // mac -> stop flag
+    let mut aloop: Option<(String, AloopWriter)> = None;
+    let mut capture: Option<ActiveCapture> = None;
+
+    refresh_atvv_objects(
+        &mut conn,
+        &mut devices,
+        &mut path_to_role,
+        atvv_macs,
+        cfg,
+        device_dir,
+        None,
+        &mut aloop,
+        &rx_tx,
+        &mut audio_fd_stops,
+    );
+
+    let mut need_rescan = false;
+    let mut last_rescan = Instant::now();
+
+    loop {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                AtvvCmd::Shutdown => {
+                    for (_, stop) in audio_fd_stops.drain() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    drop(aloop);
+                    return Err(SessionExit::Shutdown);
+                }
+                AtvvCmd::ConfigChanged(new_cfg) => {
+                    *cfg = new_cfg;
+                    need_rescan = true;
+                }
+                AtvvCmd::SetTextMode { active, session_id } => {
+                    *text_session = active.then_some(session_id);
+                }
+                AtvvCmd::SetScreenOff(s) => {
+                    *screen_off = s;
+                    if s {
+                        stop_capture(&mut conn, &devices, &mut capture, &aloop, emit_event);
+                    }
+                }
+                AtvvCmd::KeyVoicePress { mac } => {
+                    let mac = canonical_mac(&mac);
+                    if !*screen_off
+                        && cfg.get(&mac).is_none_or(|d| d.enabled && d.voice_mode != VoiceMode::Key)
+                    {
+                        if let Some(dev) = devices.values().find(|d| d.mac == mac) {
+                            let session = text_session
+                                .filter(|_| cfg.get(&mac).is_none_or(|d| d.voice_mode == VoiceMode::AtvvDictate));
+                            if capture.as_ref().is_none_or(|c| c.mac != mac) {
+                                start_capture(&mut conn, dev, true, session, &mut capture, &mut aloop, emit_event);
+                            } else if let Some(ref mut c) = capture {
+                                c.ptt_held = true;
+                            }
+                        }
+                    }
+                }
+                AtvvCmd::KeyVoiceRelease { mac } => {
+                    let mac = canonical_mac(&mac);
+                    if capture.as_ref().is_some_and(|c| c.mac == mac && c.ptt_held) {
+                        stop_capture(&mut conn, &devices, &mut capture, &aloop, emit_event);
+                    }
+                }
+            }
+        }
+
+        while let Ok(rx) = rx_rx.try_recv() {
+            match rx {
+                RxEvent::Audio { mac, data } => {
+                    handle_audio_chunk(&mac, &data, &mut capture, &aloop, emit_event);
+                }
+                RxEvent::AudioFdClosed { mac } => {
+                    audio_fd_stops.remove(&mac);
+                    if let Some(dev) = devices.values_mut().find(|d| d.mac == mac) {
+                        dev.acquire_fd_failed = true;
+                        if start_notify(&mut conn, &dev.rx_path).is_err() {
+                            dev.rx_notifying = false;
+                            need_rescan = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref c) = capture {
+            if c.started_at.elapsed() >= Duration::from_secs(MAX_RECORD_SECS) {
+                stop_capture(&mut conn, &devices, &mut capture, &aloop, emit_event);
+            }
+        }
+
+        let retry_due = last_rescan.elapsed() >= Duration::from_secs(2)
+            && has_pending_subscriptions(&devices, cfg);
+        if need_rescan
+            || retry_due
+            || (last_rescan.elapsed() >= Duration::from_secs(8) && devices.is_empty())
+        {
+            need_rescan = false;
+            last_rescan = Instant::now();
+            refresh_atvv_objects(
+                &mut conn,
+                &mut devices,
+                &mut path_to_role,
+                atvv_macs,
+                cfg,
+                device_dir,
+                capture.as_ref().map(|c| c.mac.as_str()),
+                &mut aloop,
+                &rx_tx,
+                &mut audio_fd_stops,
+            );
+        }
+
+        match conn.try_next_message(20) {
+            Ok(Some(msg)) => {
+                if msg.msg_type != MsgType::Signal {
+                    continue;
+                }
+                match msg.member.as_deref() {
+                    Some("InterfacesAdded") | Some("InterfacesRemoved") => {
+                        need_rescan = true;
+                    }
+                    Some("PropertiesChanged") => {
+                        let iface = msg.body.first().and_then(Value::as_str);
+                        let changed = msg.body.get(1);
+                        let Some(path) = msg.path.as_deref() else { continue };
+                        if iface == Some("org.bluez.Device1") {
+                            if changed.and_then(|c| c.dict_get("Connected")).is_some()
+                                || changed.and_then(|c| c.dict_get("ServicesResolved")).is_some()
+                            {
+                                need_rescan = true;
+                            }
+                        } else if iface == Some("org.bluez.GattCharacteristic1") {
+                            if let Some(bytes) = changed.and_then(|c| c.dict_get("Value")).and_then(Value::as_bytes) {
+                                if let Some((dev_path, role)) = path_to_role.get(path).cloned() {
+                                    if role == "rx" {
+                                        if let Some(dev) = devices.get(&dev_path) {
+                                            handle_audio_chunk(&dev.mac, &bytes, &mut capture, &aloop, emit_event);
+                                        }
+                                    } else if role == "ctl" {
+                                        handle_ctl_packet(
+                                            &mut conn,
+                                            &dev_path,
+                                            &bytes,
+                                            &mut devices,
+                                            &mut capture,
+                                            &mut aloop,
+                                            cfg,
+                                            *text_session,
+                                            *screen_off,
+                                            emit_event,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                for (_, stop) in audio_fd_stops.drain() {
+                    stop.store(true, Ordering::Release);
+                }
+                drop(aloop);
+                return Err(SessionExit::Reconnect);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_atvv_objects(
+    conn: &mut Connection,
+    devices: &mut HashMap<String, GattChars>,
+    path_to_role: &mut HashMap<String, (String, &'static str)>,
+    atvv_macs: &Arc<RwLock<HashSet<String>>>,
+    cfg: &RemoteConfig,
+    device_dir: &PathBuf,
+    active_capture_mac: Option<&str>,
+    aloop: &mut Option<(String, AloopWriter)>,
+    rx_tx: &mpsc::Sender<RxEvent>,
+    audio_fd_stops: &mut HashMap<String, Arc<AtomicBool>>,
+) {
+    let Ok(reply) = conn.call(
+        "org.bluez",
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+        "GetManagedObjects",
+        Vec::new(),
+    ) else {
+        return;
+    };
+    let Some(objects) = reply.body.first().and_then(Value::as_dict_entries) else {
+        return;
+    };
+
+    let mut conn_devs: HashMap<String, (String, String, bool)> = HashMap::new(); // dev_path -> (mac, name, services_resolved)
+    for (path_val, ifaces) in &objects {
+        let Some(path) = path_val.as_str() else { continue };
+        if let Some(dev_props) = ifaces.dict_get("org.bluez.Device1") {
+            let connected = dev_props.dict_get("Connected").and_then(Value::as_bool).unwrap_or(false);
+            if connected {
+                if let Some(addr) = dev_props.dict_get("Address").and_then(Value::as_str) {
+                    let name = dev_props
+                        .dict_get("Name")
+                        .or_else(|| dev_props.dict_get("Alias"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(addr)
+                        .to_string();
+                    let resolved = dev_props
+                        .dict_get("ServicesResolved")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    conn_devs.insert(path.to_string(), (canonical_mac(addr), name, resolved));
+                }
+            }
+        }
+    }
+
+    let mut found: HashMap<String, GattChars> = HashMap::new();
+    for (path_val, ifaces) in &objects {
+        let Some(path) = path_val.as_str() else { continue };
+        let Some(ch_props) = ifaces.dict_get("org.bluez.GattCharacteristic1") else {
+            continue;
+        };
+        let Some(uuid) = ch_props.dict_get("UUID").and_then(Value::as_str) else {
+            continue;
+        };
+        let uuid_l = uuid.to_ascii_lowercase();
+        if uuid_l != ATVV_TX_UUID && uuid_l != ATVV_RX_UUID && uuid_l != ATVV_CTL_UUID {
+            continue;
+        }
+        let Some((dev_path, (mac, name, resolved))) =
+            conn_devs.iter().find(|(dp, _)| path.starts_with(dp.as_str()))
+        else {
+            continue;
+        };
+        let entry = found.entry(dev_path.clone()).or_insert_with(|| GattChars {
+            mac: mac.clone(),
+            name: name.clone(),
+            services_resolved: *resolved,
+            ..GattChars::default()
+        });
+        if uuid_l == ATVV_TX_UUID {
+            entry.tx_path = path.to_string();
+        } else if uuid_l == ATVV_RX_UUID {
+            entry.rx_path = path.to_string();
+        } else if uuid_l == ATVV_CTL_UUID {
+            entry.ctl_path = path.to_string();
+        }
+    }
+
+    found.retain(|_, d| !d.tx_path.is_empty() && !d.rx_path.is_empty() && !d.ctl_path.is_empty());
+
+    // Preserve caps/notify state for already-known devices; drop disconnected ones.
+    let old = std::mem::take(devices);
+    for (dp, mut info) in found {
+        if let Some(prev) = old.get(&dp) {
+            info.caps = prev.caps.clone();
+            info.caps_queried = prev.caps_queried;
+            info.ctl_notifying = prev.ctl_notifying;
+            info.rx_notifying = prev.rx_notifying;
+            info.acquire_fd_failed = prev.acquire_fd_failed;
+        }
+        devices.insert(dp, info);
+    }
+
+    // Stop fd readers for disconnected MACs
+    let active_macs: HashSet<String> = devices.values().map(|d| d.mac.clone()).collect();
+    audio_fd_stops.retain(|mac, stop| {
+        if active_macs.contains(mac) {
+            true
+        } else {
+            stop.store(true, Ordering::Release);
+            false
+        }
+    });
+    if let Ok(mut set) = atvv_macs.write() {
+        *set = active_macs.clone();
+    }
+
+    path_to_role.clear();
+    for (dp, dev) in devices.iter_mut() {
+        path_to_role.insert(dev.rx_path.clone(), (dp.clone(), "rx"));
+        path_to_role.insert(dev.ctl_path.clone(), (dp.clone(), "ctl"));
+
+        let voice_enabled = cfg.get(&dev.mac).is_none_or(|c| c.enabled && c.voice_mode != VoiceMode::Key);
+        if voice_enabled && dev.services_resolved {
+            if !dev.ctl_notifying && start_notify(conn, &dev.ctl_path).is_ok() {
+                dev.ctl_notifying = true;
+            }
+            if !dev.rx_notifying {
+                if !dev.acquire_fd_failed && !audio_fd_stops.contains_key(&dev.mac) {
+                    if let Ok((fd, _mtu)) = acquire_notify(conn, &dev.rx_path) {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        audio_fd_stops.insert(dev.mac.clone(), Arc::clone(&stop));
+                        spawn_fd_audio_reader(dev.mac.clone(), fd, stop, rx_tx.clone());
+                        dev.rx_notifying = true;
+                    } else if start_notify(conn, &dev.rx_path).is_ok() {
+                        dev.acquire_fd_failed = true;
+                        dev.rx_notifying = true;
+                    }
+                } else if audio_fd_stops.contains_key(&dev.mac) {
+                    dev.rx_notifying = true;
+                } else if dev.acquire_fd_failed && start_notify(conn, &dev.rx_path).is_ok() {
+                    dev.rx_notifying = true;
+                }
+            }
+            if !dev.caps_queried && write_char(conn, &dev.tx_path, &get_caps_cmd()).is_ok() {
+                dev.caps_queried = true;
+            }
+        }
+    }
+
+    // Sync ALSA virtual mic writer with connected eligible ATVV devices.
+    // Keep any currently capturing remote as source, else keep current MAC if eligible.
+    let active_valid = aloop.as_ref().is_some_and(|(cur_mac, _)| {
+        active_capture_mac.is_none_or(|cap_mac| cap_mac == cur_mac)
+            && devices
+                .values()
+                .any(|d| &d.mac == cur_mac && cfg.get(&d.mac).is_none_or(|c| c.enabled && c.voice_mode != VoiceMode::Key))
+    });
+    if active_valid {
+        return;
+    }
+    let desired = active_capture_mac
+        .and_then(|cap_mac| {
+            devices
+                .values()
+                .find(|d| d.mac == cap_mac && cfg.get(&d.mac).is_none_or(|c| c.enabled && c.voice_mode != VoiceMode::Key))
+        })
+        .or_else(|| {
+            devices
+                .values()
+                .filter(|d| cfg.get(&d.mac).is_none_or(|c| c.enabled && c.voice_mode != VoiceMode::Key))
+                .min_by(|a, b| a.mac.cmp(&b.mac))
+        });
+    // Drop the previous writer BEFORE starting its replacement so its Drop cleans up the old
+    // /run/gizlet/bt-mic.json before the new writer publishes its route.
+    *aloop = None;
+    if let Some(dev) = desired {
+        *aloop = AloopWriter::start(&dev.mac, &dev.name, device_dir.clone())
+            .map(|w| (dev.mac.clone(), w));
+    }
+}
+
+fn has_pending_subscriptions(devices: &HashMap<String, GattChars>, cfg: &RemoteConfig) -> bool {
+    devices.values().any(|d| {
+        d.services_resolved
+            && cfg
+                .get(&d.mac)
+                .is_none_or(|c| c.enabled && c.voice_mode != VoiceMode::Key)
+            && (!d.ctl_notifying || !d.rx_notifying || !d.caps_queried)
+    })
+}
+
+fn acquire_notify(conn: &mut Connection, path: &str) -> Result<(OwnedFd, u16), ()> {
+    let mut reply = conn
+        .call(
+            "org.bluez",
+            path,
+            "org.bluez.GattCharacteristic1",
+            "AcquireNotify",
+            vec![Value::dict_bytes(Vec::new())],
+        )
+        .map_err(|_| ())?;
+    let idx = reply.body.first().and_then(Value::as_fd_index).ok_or(())?;
+    let mtu = reply.body.get(1).and_then(Value::as_u16).unwrap_or(20);
+    let fd = reply.take_fd(idx).map_err(|_| ())?;
+    Ok((fd, mtu))
+}
+
+fn start_notify(conn: &mut Connection, path: &str) -> Result<(), ()> {
+    conn.call(
+        "org.bluez",
+        path,
+        "org.bluez.GattCharacteristic1",
+        "StartNotify",
+        Vec::new(),
+    )
+    .map(|_| ())
+    .map_err(|_| ())
+}
+
+fn write_char(conn: &mut Connection, path: &str, data: &[u8]) -> Result<(), ()> {
+    let opts = Value::dict_bytes(vec![("type", Value::String("request".into()))]);
+    if conn
+        .call(
+            "org.bluez",
+            path,
+            "org.bluez.GattCharacteristic1",
+            "WriteValue",
+            vec![Value::byte_array(data), opts],
+        )
+        .is_ok()
+    {
+        return Ok(());
+    }
+    conn.call(
+        "org.bluez",
+        path,
+        "org.bluez.GattCharacteristic1",
+        "WriteValue",
+        vec![Value::byte_array(data), Value::dict_bytes(Vec::new())],
+    )
+    .map(|_| ())
+    .map_err(|_| ())
+}
+
+fn spawn_fd_audio_reader(
+    mac: String,
+    fd: OwnedFd,
+    stop: Arc<AtomicBool>,
+    rx_tx: mpsc::Sender<RxEvent>,
+) {
+    thread::Builder::new()
+        .name("gizlet-atvv-rx".into())
+        .spawn(move || {
+            let mut file = std::fs::File::from(fd);
+            let mut buf = [0u8; 512];
+            while !stop.load(Ordering::Acquire) {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if rx_tx
+                            .send(RxEvent::Audio {
+                                mac: mac.clone(),
+                                data: buf[..n].to_vec(),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = rx_tx.send(RxEvent::AudioFdClosed { mac });
+        })
+        .ok();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ctl_packet(
+    conn: &mut Connection,
+    dev_path: &str,
+    data: &[u8],
+    devices: &mut HashMap<String, GattChars>,
+    capture: &mut Option<ActiveCapture>,
+    aloop: &mut Option<(String, AloopWriter)>,
+    cfg: &RemoteConfig,
+    text_session: Option<u64>,
+    screen_off: bool,
+    emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+) {
+    let Some(ev) = parse_ctl_notification(data) else {
+        return;
+    };
+    let Some(dev) = devices.get_mut(dev_path) else {
+        return;
+    };
+    match ev {
+        CtlEvent::CapsResp(caps) => {
+            dev.caps = caps;
+        }
+        CtlEvent::StartSearch => {
+            if screen_off || cfg.get(&dev.mac).is_some_and(|c| !c.enabled || c.voice_mode == VoiceMode::Key) {
+                return;
+            }
+            let session =
+                text_session.filter(|_| cfg.get(&dev.mac).is_none_or(|c| c.voice_mode == VoiceMode::AtvvDictate));
+            if capture.as_ref().is_none_or(|c| c.mac != dev.mac) {
+                start_capture(conn, dev, false, session, capture, aloop, emit_event);
+            }
+        }
+        CtlEvent::AudioStart { .. } => {
+            if let Some(ref mut cap) = capture {
+                if cap.mac == dev.mac {
+                    cap.decoder.reset(dev.caps.frame_bytes, dev.caps.sample_rate());
+                }
+            }
+        }
+        CtlEvent::AudioStop { .. } => {
+            if capture.as_ref().is_some_and(|c| c.mac == dev.mac) {
+                stop_capture(conn, devices, capture, aloop, emit_event);
+            }
+        }
+        CtlEvent::MicOpenError(_) | CtlEvent::Unknown(_) => {}
+    }
+}
+
+fn start_capture(
+    conn: &mut Connection,
+    dev: &GattChars,
+    ptt_held: bool,
+    session_id: Option<u64>,
+    capture: &mut Option<ActiveCapture>,
+    aloop: &mut Option<(String, AloopWriter)>,
+    emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+) {
+    let _ = write_char(conn, &dev.tx_path, &dev.caps.mic_open_cmd());
+    if let Some((ref mut aloop_mac, ref writer)) = aloop {
+        if *aloop_mac != dev.mac {
+            *aloop_mac = dev.mac.clone();
+            writer.update_active_device(&dev.mac, &dev.name);
+        }
+    }
+    *capture = Some(ActiveCapture {
+        mac: dev.mac.clone(),
+        started_at: Instant::now(),
+        ptt_held,
+        dictate: session_id.is_some(),
+        session_id,
+        decoder: AdpcmDecoder::new(dev.caps.frame_bytes, dev.caps.sample_rate()),
+        dictation_pcm: Vec::new(),
+        last_level_emit: Instant::now(),
+    });
+    emit_event(DaemonEvent::VoiceState {
+        state: "recording".into(),
+        level: 0.0,
+    });
+}
+
+fn handle_audio_chunk(
+    mac: &str,
+    data: &[u8],
+    capture: &mut Option<ActiveCapture>,
+    aloop: &Option<(String, AloopWriter)>,
+    emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+) {
+    let Some(ref mut cap) = capture else {
+        return;
+    };
+    if cap.mac != mac {
+        return;
+    }
+    let samples = cap.decoder.push_notification(data);
+    if samples.is_empty() {
+        return;
+    }
+    if let Some((_, writer)) = aloop {
+        writer.push_pcm(&samples);
+    }
+    if cap.dictate && cap.dictation_pcm.len() < MAX_DICTATION_SAMPLES {
+        let take = (MAX_DICTATION_SAMPLES - cap.dictation_pcm.len()).min(samples.len());
+        cap.dictation_pcm.extend_from_slice(&samples[..take]);
+    }
+    if cap.last_level_emit.elapsed() >= Duration::from_millis(85) {
+        cap.last_level_emit = Instant::now();
+        emit_event(DaemonEvent::VoiceState {
+            state: "recording".into(),
+            level: rms_level(&samples),
+        });
+    }
+}
+
+fn stop_capture(
+    conn: &mut Connection,
+    devices: &HashMap<String, GattChars>,
+    capture: &mut Option<ActiveCapture>,
+    aloop: &Option<(String, AloopWriter)>,
+    emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+) {
+    let Some(cap) = capture.take() else {
+        return;
+    };
+    if let Some(dev) = devices.values().find(|d| d.mac == cap.mac) {
+        let _ = write_char(conn, &dev.tx_path, &dev.caps.mic_close_cmd());
+    }
+    if let Some((_, writer)) = aloop {
+        writer.finish_utterance();
+    }
+    if cap.dictate && cap.dictation_pcm.len() >= MIN_DICTATION_SAMPLES {
+        emit_event(DaemonEvent::VoiceState {
+            state: "transcribing".into(),
+            level: 0.0,
+        });
+        let emit = Arc::clone(emit_event);
+        let samples = cap.dictation_pcm;
+        let session_id = cap.session_id;
+        thread::Builder::new()
+            .name("gizlet-bt-dictate".into())
+            .spawn(move || {
+                match dictation::transcribe_samples(crate::ai::BASE_URL, &samples) {
+                    Ok(text) if !text.is_empty() => {
+                        emit(DaemonEvent::Dictation { text, session_id });
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        emit(DaemonEvent::DictationError {
+                            code: err.code,
+                            message: err.message,
+                            session_id,
+                        });
+                    }
+                }
+                emit(DaemonEvent::VoiceState {
+                    state: "idle".into(),
+                    level: 0.0,
+                });
+            })
+            .ok();
+    } else {
+        emit_event(DaemonEvent::VoiceState {
+            state: "idle".into(),
+            level: 0.0,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::aloop::PcmQueue;
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn second_connected_remote_routes_audio_to_shared_aloop_writer() {
+        let queue = Arc::new(Mutex::new(PcmQueue::default()));
+        // Loopback writer was initially created for the first remote (`11:22:...`),
+        // while the user starts recording on the second remote (`66:77:...`).
+        let aloop = Some((
+            "11:22:33:44:55:66".to_string(),
+            AloopWriter::for_test(1, Arc::clone(&queue)),
+        ));
+        let mut capture = Some(ActiveCapture {
+            mac: "66:77:88:99:AA:BB".into(),
+            started_at: Instant::now(),
+            ptt_held: true,
+            dictate: false,
+            session_id: None,
+            decoder: AdpcmDecoder::new(20, 16_000),
+            dictation_pcm: Vec::new(),
+            last_level_emit: Instant::now(),
+        });
+        let emit: Arc<dyn Fn(DaemonEvent) + Send + Sync> = Arc::new(|_| {});
+        let frame_bytes = vec![0x11u8; 20];
+        handle_audio_chunk("66:77:88:99:AA:BB", &frame_bytes, &mut capture, &aloop, &emit);
+        let mut out = [0i16; super::super::aloop::FRAME_SAMPLES];
+        // Second remote's ADPCM audio must be queued into the shared loopback writer.
+        assert!(queue.lock().unwrap().next_frame(&mut out));
+        assert!(out.iter().any(|&s| s != 0));
+    }
+}

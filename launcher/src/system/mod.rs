@@ -25,7 +25,9 @@ pub use gizlet_launcher::usb::UsbDevice;
 pub use load::{Load, LoadMeter};
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Why a device cannot be used.
@@ -190,7 +192,10 @@ pub enum Request {
     WifiDisconnect,
     WifiForget(String),
     BtScan,
+    BtGuidedScanStart,
+    BtGuidedScanStop,
     BtPair(String),
+    BtCancelPair,
     BtConnect(String),
     BtDisconnect(String),
     BtForget(String),
@@ -202,6 +207,14 @@ pub enum Request {
     /// A name for the device, or an empty one to go back to the default.
     Hostname(String),
     Power(PowerAction),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtPasskey {
+    pub address: String,
+    pub name: String,
+    pub passkey: String,
+    pub entered: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +229,8 @@ pub enum Event {
     WifiNetworks(Result<Vec<WifiNetwork>, String>),
     WifiConnect { ssid: String, result: Result<(), String> },
     BtNearby(Result<Vec<BtDevice>, String>),
+    BtGuidedNearby { result: Result<Vec<BtDevice>, String>, finished: bool },
+    BtPasskey(Option<BtPasskey>),
     BtAction { address: String, result: Result<(), String> },
     Failed(String),
 }
@@ -279,7 +294,17 @@ pub trait Wifi: Send {
 pub trait Bluetooth: Send {
     fn state(&mut self) -> Result<BtState, String>;
     fn scan(&mut self) -> Result<Vec<BtDevice>, String>;
-    fn pair_and_connect(&mut self, address: &str) -> Result<(), String>;
+    fn scan_guided(
+        &mut self,
+        cancel: &AtomicBool,
+        on_update: &mut dyn FnMut(Vec<BtDevice>),
+    ) -> Result<Vec<BtDevice>, String>;
+    fn pair_and_connect(
+        &mut self,
+        address: &str,
+        cancel: &AtomicBool,
+        on_passkey: &mut dyn FnMut(Option<BtPasskey>),
+    ) -> Result<(), String>;
     fn connect(&mut self, address: &str) -> Result<(), String>;
     fn disconnect(&mut self, address: &str) -> Result<(), String>;
     fn forget(&mut self, address: &str) -> Result<(), String>;
@@ -344,8 +369,6 @@ impl Devices {
     }
 }
 
-use std::sync::{Arc, Mutex};
-
 enum FastCmd {
     SetBrightness(f32),
     SetVolume(f32),
@@ -360,10 +383,90 @@ enum FastCmd {
     RefreshLevels,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventTag {
+    None,
+    Guided(u64),
+    Pair(u64),
+}
+
+struct WorkerEvent {
+    tag: EventTag,
+    event: Event,
+}
+
+impl WorkerEvent {
+    fn plain(event: Event) -> Self {
+        Self { tag: EventTag::None, event }
+    }
+}
+
+struct SlowEnvelope {
+    op_id: u64,
+    cancel: Arc<AtomicBool>,
+    request: Request,
+}
+
+#[derive(Default)]
+struct OpSlot {
+    active_id: u64,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl OpSlot {
+    fn begin(&mut self, id: u64) -> (u64, Arc<AtomicBool>) {
+        if let Some(prev) = self.cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        self.active_id = id;
+        self.cancel = Some(Arc::clone(&flag));
+        (id, flag)
+    }
+
+    fn cancel(&mut self) {
+        if let Some(prev) = self.cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
+        self.active_id = 0;
+    }
+
+    fn matches(&self, id: u64) -> bool {
+        id != 0 && self.active_id == id
+    }
+}
+
+#[derive(Default)]
+struct OpTracker {
+    next_id: u64,
+    guided: OpSlot,
+    pair: OpSlot,
+}
+
+impl OpTracker {
+    fn begin_guided(&mut self) -> (u64, Arc<AtomicBool>) {
+        self.next_id += 1;
+        self.guided.begin(self.next_id)
+    }
+
+    fn begin_pair(&mut self) -> (u64, Arc<AtomicBool>) {
+        self.next_id += 1;
+        self.pair.begin(self.next_id)
+    }
+
+    fn allows(&self, tag: EventTag) -> bool {
+        match tag {
+            EventTag::None => true,
+            EventTag::Guided(id) => self.guided.matches(id),
+            EventTag::Pair(id) => self.pair.matches(id),
+        }
+    }
+}
+
 enum Dispatch {
     Dual {
         fast: Sender<FastCmd>,
-        slow: Sender<Request>,
+        slow: Sender<SlowEnvelope>,
     },
     #[cfg(test)]
     Test(Sender<Request>),
@@ -374,7 +477,8 @@ enum Dispatch {
 /// - **Slow Radio/Monitor Lane** (`system-slow`): Wi-Fi, Bluetooth, SSH, Clock, USB, Storage, Battery.
 pub struct System {
     dispatch: Dispatch,
-    rx: Receiver<Event>,
+    rx: Receiver<WorkerEvent>,
+    ops: Arc<Mutex<OpTracker>>,
 }
 
 impl System {
@@ -382,20 +486,45 @@ impl System {
     pub fn for_test() -> (Self, Receiver<Request>) {
         let (tx, requests) = mpsc::channel();
         let (_, rx) = mpsc::channel();
-        (Self { dispatch: Dispatch::Test(tx), rx }, requests)
+        (
+            Self {
+                dispatch: Dispatch::Test(tx),
+                rx,
+                ops: Arc::new(Mutex::new(OpTracker::default())),
+            },
+            requests,
+        )
     }
 
     /// Detects devices and starts both fast and slow workers. `storage_root` is the folder whose disk is reported.
     pub fn start(storage_root: PathBuf) -> System {
+        Self::start_with_devices(Devices::detect(), storage_root)
+    }
+
+    fn start_with_devices(devices: Devices, storage_root: PathBuf) -> System {
         let (fast_tx, fast_rx) = mpsc::channel::<FastCmd>();
-        let (slow_tx, slow_rx) = mpsc::channel::<Request>();
-        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let (slow_tx, slow_rx) = mpsc::channel::<SlowEnvelope>();
+        let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
+        let ops = Arc::new(Mutex::new(OpTracker::default()));
         let fast_tx_for_slow = fast_tx.clone();
         std::thread::Builder::new()
             .name("system-init".into())
-            .spawn(move || start_workers(Devices::detect(), storage_root, fast_rx, slow_rx, fast_tx_for_slow, ev_tx))
+            .spawn(move || {
+                start_workers_tagged(
+                    devices,
+                    storage_root,
+                    fast_rx,
+                    slow_rx,
+                    fast_tx_for_slow,
+                    ev_tx,
+                )
+            })
             .expect("spawn the system workers");
-        System { dispatch: Dispatch::Dual { fast: fast_tx, slow: slow_tx }, rx: ev_rx }
+        System {
+            dispatch: Dispatch::Dual { fast: fast_tx, slow: slow_tx },
+            rx: ev_rx,
+            ops,
+        }
     }
 
     pub fn send(&self, request: Request) {
@@ -414,8 +543,28 @@ impl System {
                 Request::Power(action) => {
                     let _ = fast.send(FastCmd::Power(action));
                 }
+                Request::BtPair(_) => {
+                    let (op_id, cancel) = self.ops.lock().unwrap_or_else(|e| e.into_inner()).begin_pair();
+                    let _ = slow.send(SlowEnvelope { op_id, cancel, request });
+                }
+                Request::BtCancelPair => {
+                    let mut g = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+                    g.pair.cancel();
+                }
+                Request::BtGuidedScanStart => {
+                    let (op_id, cancel) = self.ops.lock().unwrap_or_else(|e| e.into_inner()).begin_guided();
+                    let _ = slow.send(SlowEnvelope { op_id, cancel, request });
+                }
+                Request::BtGuidedScanStop => {
+                    let mut g = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+                    g.guided.cancel();
+                }
                 other => {
-                    let _ = slow.send(other);
+                    let _ = slow.send(SlowEnvelope {
+                        op_id: 0,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        request: other,
+                    });
                 }
             },
         }
@@ -436,8 +585,20 @@ impl System {
     }
 
     pub fn poll(&self) -> Vec<Event> {
-        self.rx.try_iter().collect()
+        let g = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+        self.rx
+            .try_iter()
+            .filter(|we| g.allows(we.tag))
+            .map(|we| we.event)
+            .collect()
     }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct WorkerCancel {
+    bt_pair: Arc<AtomicBool>,
+    guided_scan: Arc<AtomicBool>,
 }
 
 /// A snapshot taken now, for `--probe`.
@@ -610,13 +771,64 @@ fn unavailable(m: &Missing) -> String {
     }
 }
 
+#[cfg(test)]
 fn start_workers(
-    mut dev: Devices,
+    dev: Devices,
     storage_root: PathBuf,
     fast_rx: Receiver<FastCmd>,
     slow_rx: Receiver<Request>,
     fast_tx: Sender<FastCmd>,
     ev_tx: Sender<Event>,
+) {
+    start_workers_with_cancel(dev, storage_root, fast_rx, slow_rx, fast_tx, ev_tx, WorkerCancel::default());
+}
+
+#[cfg(test)]
+fn start_workers_with_cancel(
+    dev: Devices,
+    storage_root: PathBuf,
+    fast_rx: Receiver<FastCmd>,
+    slow_rx: Receiver<Request>,
+    fast_tx: Sender<FastCmd>,
+    ev_tx: Sender<Event>,
+    cancel: WorkerCancel,
+) {
+    let (env_tx, env_rx) = mpsc::channel::<SlowEnvelope>();
+    let (wev_tx, wev_rx) = mpsc::channel::<WorkerEvent>();
+    let req_bridge = std::thread::spawn(move || {
+        while let Ok(request) = slow_rx.recv() {
+            let flag = match &request {
+                Request::BtPair(_) => Arc::clone(&cancel.bt_pair),
+                Request::BtGuidedScanStart => Arc::clone(&cancel.guided_scan),
+                _ => Arc::new(AtomicBool::new(false)),
+            };
+            if env_tx
+                .send(SlowEnvelope { op_id: 1, cancel: flag, request })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let ev_bridge = std::thread::spawn(move || {
+        while let Ok(we) = wev_rx.recv() {
+            if ev_tx.send(we.event).is_err() {
+                break;
+            }
+        }
+    });
+    start_workers_tagged(dev, storage_root, fast_rx, env_rx, fast_tx, wev_tx);
+    let _ = req_bridge.join();
+    let _ = ev_bridge.join();
+}
+
+fn start_workers_tagged(
+    mut dev: Devices,
+    storage_root: PathBuf,
+    fast_rx: Receiver<FastCmd>,
+    slow_rx: Receiver<SlowEnvelope>,
+    fast_tx: Sender<FastCmd>,
+    ev_tx: Sender<WorkerEvent>,
 ) {
     let initial_brightness = level(&mut dev.backlight);
     let initial_volume = level(&mut dev.volume);
@@ -655,8 +867,9 @@ fn fast_worker(
     mut dev: FastDevices,
     rx: Receiver<FastCmd>,
     levels: Arc<Mutex<SharedLevels>>,
-    tx: Sender<Event>,
+    tx: Sender<WorkerEvent>,
 ) {
+    let send_plain = |ev: Event| tx.send(WorkerEvent::plain(ev)).is_ok();
     loop {
         let Ok(first) = rx.recv() else { return };
         let mut batch = vec![first];
@@ -683,11 +896,11 @@ fn fast_worker(
                         g.brightness = report.clone();
                     }
                     if let Some(msg) = err {
-                        if tx.send(Event::Failed(msg)).is_err() {
+                        if !send_plain(Event::Failed(msg)) {
                             return;
                         }
                     }
-                    if tx.send(Event::Brightness { value: report, sets: b_sets }).is_err() {
+                    if !send_plain(Event::Brightness { value: report, sets: b_sets }) {
                         return;
                     }
                 }
@@ -708,11 +921,11 @@ fn fast_worker(
                     }
                     if let Some(res) = set_res {
                         let ev = res.map_or_else(Event::Failed, |()| Event::Volume);
-                        if tx.send(ev).is_err() {
+                        if !send_plain(ev) {
                             return;
                         }
                     }
-                    if tx.send(Event::VolumeLevel { value: report, sets: v_sets }).is_err() {
+                    if !send_plain(Event::VolumeLevel { value: report, sets: v_sets }) {
                         return;
                     }
                 }
@@ -723,7 +936,7 @@ fn fast_worker(
                         let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
                         g.volume = report.clone();
                     }
-                    if tx.send(Event::VolumeLevel { value: report, sets: v_sets }).is_err() {
+                    if !send_plain(Event::VolumeLevel { value: report, sets: v_sets }) {
                         return;
                     }
                 }
@@ -735,7 +948,7 @@ fn fast_worker(
                         g.volume = actual.clone();
                         g.volume_sets
                     };
-                    if tx.send(Event::VolumeLevel { value: actual, sets }).is_err() {
+                    if !send_plain(Event::VolumeLevel { value: actual, sets }) {
                         return;
                     }
                 }
@@ -750,10 +963,10 @@ fn fast_worker(
                         g.volume = v_actual.clone();
                         (b_changed, v_changed, g.brightness_sets, g.volume_sets)
                     };
-                    if b_changed && tx.send(Event::Brightness { value: b_actual, sets: cur_b_sets }).is_err() {
+                    if b_changed && !send_plain(Event::Brightness { value: b_actual, sets: cur_b_sets }) {
                         return;
                     }
-                    if v_changed && tx.send(Event::VolumeLevel { value: v_actual, sets: cur_v_sets }).is_err() {
+                    if v_changed && !send_plain(Event::VolumeLevel { value: v_actual, sets: cur_v_sets }) {
                         return;
                     }
                 }
@@ -763,7 +976,7 @@ fn fast_worker(
                         None => Some("power control is unavailable".into()),
                     };
                     if let Some(msg) = failed {
-                        if tx.send(Event::Failed(msg)).is_err() {
+                        if !send_plain(Event::Failed(msg)) {
                             return;
                         }
                     }
@@ -776,16 +989,16 @@ fn fast_worker(
 fn slow_worker(
     mut dev: SlowDevices,
     storage_root: PathBuf,
-    rx: Receiver<Request>,
+    rx: Receiver<SlowEnvelope>,
     fast_tx: Sender<FastCmd>,
     levels: Arc<Mutex<SharedLevels>>,
-    tx: Sender<Event>,
+    tx: Sender<WorkerEvent>,
 ) {
     let info = Info::detect();
     let mut heavy = CachedHeavy::default();
     let initial = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, true);
     let mut last_bt_pcm = initial.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
-    if tx.send(Event::Snapshot(Box::new(initial))).is_err() {
+    if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(initial)))).is_err() {
         return;
     }
     let mut tier = PollTier::Idle;
@@ -805,7 +1018,7 @@ fn slow_worker(
                     last_bt_pcm = pcm;
                     let _ = fast_tx.send(FastCmd::SyncVolume);
                 }
-                if tx.send(Event::Snapshot(Box::new(s))).is_err() {
+                if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(s)))).is_err() {
                     return;
                 }
                 continue;
@@ -816,9 +1029,10 @@ fn slow_worker(
         batch.extend(rx.try_iter());
         let mut refresh = false;
         let mut full_heavy = false;
-        for req in batch {
-            let failed = |r: Result<(), String>| r.err().map(Event::Failed);
-            let event = match req {
+        for env in batch {
+            let SlowEnvelope { op_id, cancel, request } = env;
+            let failed = |r: Result<(), String>| r.err().map(|m| WorkerEvent::plain(Event::Failed(m)));
+            let event = match request {
                 Request::Refresh => {
                     refresh = true;
                     full_heavy = true;
@@ -840,20 +1054,20 @@ fn slow_worker(
                     refresh = true;
                     match &mut dev.wifi {
                         Ok(w) => failed(w.power(on)),
-                        Err(m) => Some(Event::Failed(unavailable(m))),
+                        Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
                 }
-                Request::WifiScan => Some(Event::WifiNetworks(match &mut dev.wifi {
+                Request::WifiScan => Some(WorkerEvent::plain(Event::WifiNetworks(match &mut dev.wifi {
                     Ok(w) => w.scan(),
                     Err(m) => Err(unavailable(m)),
-                })),
+                }))),
                 Request::WifiConnect { ssid, passphrase } => {
                     refresh = true;
                     let result = match &mut dev.wifi {
                         Ok(w) => w.connect(&ssid, passphrase.as_deref()),
                         Err(m) => Err(unavailable(m)),
                     };
-                    Some(Event::WifiConnect { ssid, result })
+                    Some(WorkerEvent::plain(Event::WifiConnect { ssid, result }))
                 }
                 Request::WifiDisconnect => {
                     refresh = true;
@@ -863,17 +1077,47 @@ fn slow_worker(
                     refresh = true;
                     dev.wifi.as_mut().ok().and_then(|w| failed(w.forget(&ssid)))
                 }
-                Request::BtScan => Some(Event::BtNearby(match &mut dev.bluetooth {
+                Request::BtScan => Some(WorkerEvent::plain(Event::BtNearby(match &mut dev.bluetooth {
                     Ok(b) => b.scan(),
                     Err(m) => Err(unavailable(m)),
-                })),
-                Request::BtPair(address) => {
-                    refresh = true;
+                }))),
+                Request::BtGuidedScanStart => {
+                    let mut emit_update = |devs: Vec<BtDevice>| {
+                        let _ = tx.send(WorkerEvent {
+                            tag: EventTag::Guided(op_id),
+                            event: Event::BtGuidedNearby { result: Ok(devs), finished: false },
+                        });
+                    };
                     let result = match &mut dev.bluetooth {
-                        Ok(b) => b.pair_and_connect(&address),
+                        Ok(b) => b.scan_guided(&cancel, &mut emit_update),
                         Err(m) => Err(unavailable(m)),
                     };
-                    Some(Event::BtAction { address, result })
+                    Some(WorkerEvent {
+                        tag: EventTag::Guided(op_id),
+                        event: Event::BtGuidedNearby { result, finished: true },
+                    })
+                }
+                Request::BtGuidedScanStop | Request::BtCancelPair => None,
+                Request::BtPair(address) => {
+                    refresh = true;
+                    let mut emit_pk = |pk: Option<BtPasskey>| {
+                        let _ = tx.send(WorkerEvent {
+                            tag: EventTag::Pair(op_id),
+                            event: Event::BtPasskey(pk),
+                        });
+                    };
+                    let result = match &mut dev.bluetooth {
+                        Ok(b) => b.pair_and_connect(&address, &cancel, &mut emit_pk),
+                        Err(m) => Err(unavailable(m)),
+                    };
+                    let _ = tx.send(WorkerEvent {
+                        tag: EventTag::Pair(op_id),
+                        event: Event::BtPasskey(None),
+                    });
+                    Some(WorkerEvent {
+                        tag: EventTag::Pair(op_id),
+                        event: Event::BtAction { address, result },
+                    })
                 }
                 Request::BtConnect(address) => {
                     refresh = true;
@@ -881,7 +1125,7 @@ fn slow_worker(
                         Ok(b) => b.connect(&address),
                         Err(m) => Err(unavailable(m)),
                     };
-                    Some(Event::BtAction { address, result })
+                    Some(WorkerEvent::plain(Event::BtAction { address, result }))
                 }
                 Request::BtDisconnect(address) => {
                     refresh = true;
@@ -889,7 +1133,7 @@ fn slow_worker(
                         Ok(b) => b.disconnect(&address),
                         Err(m) => Err(unavailable(m)),
                     };
-                    Some(Event::BtAction { address, result })
+                    Some(WorkerEvent::plain(Event::BtAction { address, result }))
                 }
                 Request::BtForget(address) => {
                     refresh = true;
@@ -897,14 +1141,14 @@ fn slow_worker(
                         Ok(b) => b.forget(&address),
                         Err(m) => Err(unavailable(m)),
                     };
-                    Some(Event::BtAction { address, result })
+                    Some(WorkerEvent::plain(Event::BtAction { address, result }))
                 }
                 Request::Ssh(on) => {
                     refresh = true;
                     full_heavy = true;
                     match &mut dev.ssh {
                         Ok(s) => failed(s.set(on)),
-                        Err(m) => Some(Event::Failed(unavailable(m))),
+                        Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
                 }
                 Request::SshPassword(password) => {
@@ -912,7 +1156,7 @@ fn slow_worker(
                     full_heavy = true;
                     match &mut dev.ssh {
                         Ok(s) => failed(s.set_password(&password)),
-                        Err(m) => Some(Event::Failed(unavailable(m))),
+                        Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
                 }
                 Request::TimeZone(zone) => {
@@ -920,7 +1164,7 @@ fn slow_worker(
                     full_heavy = true;
                     match &mut dev.clock {
                         Ok(c) => failed(c.set_zone(&zone)),
-                        Err(m) => Some(Event::Failed(unavailable(m))),
+                        Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
                 }
                 Request::Hostname(name) => {
@@ -928,7 +1172,7 @@ fn slow_worker(
                     full_heavy = true;
                     match dev.host.as_mut() {
                         Some(h) => failed(h.set_name(&name)),
-                        None => Some(Event::Failed("the system names this device itself".into())),
+                        None => Some(WorkerEvent::plain(Event::Failed("the system names this device itself".into()))),
                     }
                 }
             };
@@ -945,7 +1189,7 @@ fn slow_worker(
                 last_bt_pcm = pcm;
                 let _ = fast_tx.send(FastCmd::SyncVolume);
             }
-            if tx.send(Event::Snapshot(Box::new(s))).is_err() {
+            if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(s)))).is_err() {
                 return;
             }
         }
@@ -967,7 +1211,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(450));
                 Ok(Vec::new())
             }
-            fn pair_and_connect(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+            fn scan_guided(&mut self, _: &AtomicBool, _: &mut dyn FnMut(Vec<BtDevice>)) -> Result<Vec<BtDevice>, String> {
+                Ok(Vec::new())
+            }
+            fn pair_and_connect(&mut self, _: &str, _: &AtomicBool, _: &mut dyn FnMut(Option<BtPasskey>)) -> Result<(), String> { Ok(()) }
             fn connect(&mut self, _: &str) -> Result<(), String> { Ok(()) }
             fn disconnect(&mut self, _: &str) -> Result<(), String> { Ok(()) }
             fn forget(&mut self, _: &str) -> Result<(), String> { Ok(()) }
@@ -1076,5 +1323,249 @@ mod tests {
         for name in ["", "-x", "x-", "a_b", "Ab", "a.b", "小米", &"a".repeat(64)] {
             assert!(!valid_hostname(name), "{name}");
         }
+    }
+
+    #[test]
+    fn fake_bluetooth_streams_guided_scan_and_keyboard_passkey() {
+        let (fast_tx, fast_rx) = mpsc::channel();
+        let (slow_tx, slow_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let bt_cancel = Arc::new(AtomicBool::new(false));
+        let guided_cancel = Arc::new(AtomicBool::new(false));
+        let cancel = WorkerCancel {
+            bt_pair: Arc::clone(&bt_cancel),
+            guided_scan: Arc::clone(&guided_cancel),
+        };
+        let fast_tx_for_slow = fast_tx.clone();
+        let worker = std::thread::spawn(move || {
+            start_workers_with_cancel(
+                fake::devices(),
+                std::env::temp_dir(),
+                fast_rx,
+                slow_rx,
+                fast_tx_for_slow,
+                ev_tx,
+                cancel,
+            )
+        });
+        assert!(matches!(ev_rx.recv_timeout(Duration::from_secs(5)), Ok(Event::Snapshot(_))));
+
+        slow_tx.send(Request::BtGuidedScanStart).unwrap();
+        let mut saw_remote = false;
+        loop {
+            match ev_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Event::BtGuidedNearby { result: Ok(devs), finished } => {
+                    if devs.iter().any(|d| d.kind == DeviceKind::Remote && d.has_voice_mic) {
+                        saw_remote = true;
+                        guided_cancel.store(true, Ordering::Release);
+                    }
+                    if finished {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_remote, "guided scan must discover fake BLE remote with voice mic");
+
+        // Pairing Keyboard K380 emits DisplayPasskey 482910 and progresses digits
+        slow_tx.send(Request::BtPair("33:44:55:66:77:88".into())).unwrap();
+        let mut seen_passkeys = Vec::new();
+        loop {
+            match ev_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Event::BtPasskey(Some(pk)) => seen_passkeys.push(pk.entered),
+                Event::BtAction { address, result } => {
+                    assert_eq!(address, "33:44:55:66:77:88");
+                    assert_eq!(result, Ok(()));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(seen_passkeys.contains(&0) && seen_passkeys.contains(&6));
+
+        drop(fast_tx);
+        drop(slow_tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn cancelling_bluetooth_ops_isolates_tokens_and_filters_stale_events() {
+        use std::sync::Barrier;
+
+        struct StagedBt {
+            scan1_entered: Arc<Barrier>,
+            scan1_release: Arc<Barrier>,
+            pair1_entered: Arc<Barrier>,
+            pair1_release: Arc<Barrier>,
+            call_count: std::sync::atomic::AtomicUsize,
+            pair_count: std::sync::atomic::AtomicUsize,
+            scan1_saw_cancel: Arc<AtomicBool>,
+            scan2_saw_cancel: Arc<AtomicBool>,
+            pair1_saw_cancel: Arc<AtomicBool>,
+            pair2_saw_cancel: Arc<AtomicBool>,
+        }
+
+        impl Bluetooth for StagedBt {
+            fn state(&mut self) -> Result<BtState, String> {
+                Ok(BtState::default())
+            }
+            fn scan(&mut self) -> Result<Vec<BtDevice>, String> {
+                Ok(Vec::new())
+            }
+            fn scan_guided(
+                &mut self,
+                cancel: &AtomicBool,
+                on_update: &mut dyn FnMut(Vec<BtDevice>),
+            ) -> Result<Vec<BtDevice>, String> {
+                let idx = self.call_count.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    self.scan1_entered.wait();
+                    self.scan1_release.wait();
+                    self.scan1_saw_cancel.store(cancel.load(Ordering::Acquire), Ordering::Release);
+                    let stale_dev = BtDevice {
+                        address: "11:11:11:11:11:11".into(),
+                        name: "Stale Remote".into(),
+                        kind: DeviceKind::Remote,
+                        has_name: true,
+                        ..BtDevice::default()
+                    };
+                    on_update(vec![stale_dev.clone()]);
+                    Ok(vec![stale_dev])
+                } else {
+                    self.scan2_saw_cancel.store(cancel.load(Ordering::Acquire), Ordering::Release);
+                    let fresh_dev = BtDevice {
+                        address: "22:22:22:22:22:22".into(),
+                        name: "Fresh Remote".into(),
+                        kind: DeviceKind::Remote,
+                        has_name: true,
+                        ..BtDevice::default()
+                    };
+                    on_update(vec![fresh_dev.clone()]);
+                    Ok(vec![fresh_dev])
+                }
+            }
+            fn pair_and_connect(
+                &mut self,
+                address: &str,
+                cancel: &AtomicBool,
+                on_passkey: &mut dyn FnMut(Option<BtPasskey>),
+            ) -> Result<(), String> {
+                let idx = self.pair_count.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    self.pair1_entered.wait();
+                    self.pair1_release.wait();
+                    self.pair1_saw_cancel.store(cancel.load(Ordering::Acquire), Ordering::Release);
+                    on_passkey(Some(BtPasskey {
+                        address: address.into(),
+                        name: "Stale Kbd".into(),
+                        passkey: "111111".into(),
+                        entered: 1,
+                    }));
+                    Err("cancelled".into())
+                } else {
+                    self.pair2_saw_cancel.store(cancel.load(Ordering::Acquire), Ordering::Release);
+                    on_passkey(Some(BtPasskey {
+                        address: address.into(),
+                        name: "Fresh Kbd".into(),
+                        passkey: "654321".into(),
+                        entered: 0,
+                    }));
+                    Ok(())
+                }
+            }
+            fn connect(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+            fn disconnect(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+            fn forget(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+        }
+
+        let scan1_entered = Arc::new(Barrier::new(2));
+        let scan1_release = Arc::new(Barrier::new(2));
+        let pair1_entered = Arc::new(Barrier::new(2));
+        let pair1_release = Arc::new(Barrier::new(2));
+        let scan1_saw_cancel = Arc::new(AtomicBool::new(false));
+        let scan2_saw_cancel = Arc::new(AtomicBool::new(true));
+        let pair1_saw_cancel = Arc::new(AtomicBool::new(false));
+        let pair2_saw_cancel = Arc::new(AtomicBool::new(true));
+
+        let mut dev = fake::devices();
+        dev.bluetooth = Ok(Box::new(StagedBt {
+            scan1_entered: Arc::clone(&scan1_entered),
+            scan1_release: Arc::clone(&scan1_release),
+            pair1_entered: Arc::clone(&pair1_entered),
+            pair1_release: Arc::clone(&pair1_release),
+            call_count: Default::default(),
+            pair_count: Default::default(),
+            scan1_saw_cancel: Arc::clone(&scan1_saw_cancel),
+            scan2_saw_cancel: Arc::clone(&scan2_saw_cancel),
+            pair1_saw_cancel: Arc::clone(&pair1_saw_cancel),
+            pair2_saw_cancel: Arc::clone(&pair2_saw_cancel),
+        }));
+
+        let sys = System::start_with_devices(dev, std::env::temp_dir());
+
+        // Start guided scan 1, stop it and immediately start guided scan 2 BEFORE scan 1 checks cancel.
+        sys.send(Request::BtGuidedScanStart);
+        scan1_entered.wait();
+        sys.send(Request::BtGuidedScanStop);
+        sys.send(Request::BtGuidedScanStart);
+        scan1_release.wait();
+
+        let mut guided_events = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            guided_events.extend(sys.poll());
+            if guided_events
+                .iter()
+                .any(|e| matches!(e, Event::BtGuidedNearby { finished: true, .. }))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(scan1_saw_cancel.load(Ordering::Acquire), "scan 1 must keep cancel=true");
+        assert!(!scan2_saw_cancel.load(Ordering::Acquire), "scan 2 must start with cancel=false");
+        assert!(!guided_events.iter().any(|e| matches!(
+            e,
+            Event::BtGuidedNearby { result: Ok(devs), .. }
+            if devs.iter().any(|d| d.address == "11:11:11:11:11:11")
+        )));
+        assert!(guided_events.iter().any(|e| matches!(
+            e,
+            Event::BtGuidedNearby { result: Ok(devs), finished: true }
+            if devs.iter().any(|d| d.address == "22:22:22:22:22:22")
+        )));
+
+        // Start pair 1, cancel and immediately start pair 2 BEFORE pair 1 checks cancel.
+        sys.send(Request::BtPair("AA:00:00:00:00:01".into()));
+        pair1_entered.wait();
+        sys.send(Request::BtCancelPair);
+        sys.send(Request::BtPair("AA:00:00:00:00:02".into()));
+        pair1_release.wait();
+
+        let mut pair_events = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            pair_events.extend(sys.poll());
+            if pair_events
+                .iter()
+                .any(|e| matches!(e, Event::BtAction { address, .. } if address == "AA:00:00:00:00:02"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pair1_saw_cancel.load(Ordering::Acquire), "pair 1 must keep cancel=true");
+        assert!(!pair2_saw_cancel.load(Ordering::Acquire), "pair 2 must start with cancel=false");
+        assert!(!pair_events.iter().any(|e| matches!(
+            e,
+            Event::BtAction { address, .. } | Event::BtPasskey(Some(BtPasskey { address, .. }))
+            if address == "AA:00:00:00:00:01"
+        )));
+        assert!(pair_events.iter().any(|e| matches!(
+            e,
+            Event::BtPasskey(Some(BtPasskey { address, passkey, .. }))
+            if address == "AA:00:00:00:00:02" && passkey == "654321"
+        )));
     }
 }

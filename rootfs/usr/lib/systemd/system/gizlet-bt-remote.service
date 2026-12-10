@@ -1,0 +1,15 @@
+[Unit]
+Description=Gizlet Bluetooth remote virtual gamepad and ATVV voice bridge
+After=bluetooth.service gizlet-data.service
+Wants=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/gizlet bt-remote serve
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+SyslogIdentifier=gizlet-bt-remote
+
+[Install]
+WantedBy=bluetooth.target

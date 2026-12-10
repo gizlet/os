@@ -235,11 +235,29 @@ def main():
     assert (root / "usr/lib/systemd/logind.conf.d/gizlet.conf").is_file(), "gizlet-power handles the power key"
     rate = (root / "usr/lib/tmpfiles.d/gizlet-cpufreq.conf").read_text()
     assert "w /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us - - - - 10000" in rate, "schedutil rate limit"
-    # bluetoothd and bluealsa start when a USB controller appears (udev pulls in bluetooth.target).
+    # bluetoothd, bluealsa and gizlet-bt-remote start when a USB controller appears (udev pulls in bluetooth.target).
     assert (systemd / "bluetooth.target.wants/bluetooth.service").is_symlink(), "bluetooth.service is enabled"
     assert (systemd / "bluetooth.target.wants/bluealsa.service").is_symlink(), "bluealsa.service is enabled"
+    assert (systemd / "bluetooth.target.wants/gizlet-bt-remote.service").is_symlink(), "gizlet-bt-remote.service is enabled"
+    assert not (systemd / "multi-user.target.wants/gizlet-bt-remote.service").is_symlink(), "gizlet-bt-remote starts on bluetooth.target"
     assert not (systemd / "bluetooth.target.wants/bluealsa-aplay.service").is_symlink(), "bluealsa-aplay.service is disabled"
     assert not (systemd / "multi-user.target.wants/bluealsa-aplay.service").is_symlink(), "bluealsa-aplay.service is disabled"
+    bt_main_conf = (root / "etc/bluetooth/main.conf").read_text()
+    for setting in (
+        "AutoEnable = true",
+        "FastConnectable = true",
+        "Privacy = device",
+        "JustWorksRepairing = always",
+        "MinConnectionInterval = 7",
+        "MaxConnectionInterval = 9",
+        "ConnectionLatency = 0",
+    ):
+        assert setting in bt_main_conf, f"/etc/bluetooth/main.conf lacks {setting}"
+    bt_input_conf = (root / "etc/bluetooth/input.conf").read_text()
+    for setting in ("UserspaceHID = true", "IdleTimeout = 0"):
+        assert setting in bt_input_conf, f"/etc/bluetooth/input.conf lacks {setting}"
+    bt_remote_unit = (units / "gizlet-bt-remote.service").read_text()
+    assert "ExecStart=/usr/bin/gizlet bt-remote serve" in bt_remote_unit, bt_remote_unit
     bluealsa_dropin = (root / "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf").read_text()
     assert "ExecStart=/usr/bin/bluealsa -S -p a2dp-source" in bluealsa_dropin, bluealsa_dropin
     assert "a2dp-sink" not in bluealsa_dropin, bluealsa_dropin
@@ -253,7 +271,7 @@ def main():
     assert "options aic_load_fw aic_fw_path=/lib/firmware/aic8800" in aic_conf, aic_conf
     assert "options aic8800_fdrv ps_on=0 use_2040=0" in aic_conf, aic_conf
     cast_modprobe = (root / "usr/lib/modprobe.d/gizlet-cast.conf").read_text()
-    assert "options snd-aloop index=4 pcm_substreams=1" in cast_modprobe, cast_modprobe
+    assert "options snd-aloop index=4 pcm_substreams=2" in cast_modprobe, cast_modprobe
     castd_unit = (units / "gizlet-castd.service").read_text()
     assert "ExecStart=/usr/lib/gizlet/launcher-release start --castd" in castd_unit, castd_unit
     assert "Nice=10" in castd_unit, castd_unit

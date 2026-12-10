@@ -300,6 +300,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         if let Err(error) = gizlet_launcher::remote::ensure_running(&apps::prefix()) {
             eprintln!("Gizlet launcher: cannot start Remote Connection: {error}");
         }
+        if let Err(error) = gizlet_launcher::bt_remote::ensure_running(&apps::prefix()) {
+            eprintln!("Gizlet launcher: cannot start Bluetooth remote service: {error}");
+        }
     });
     let mut script = script::Script::from_env();
     app.set_scripted(script.running());

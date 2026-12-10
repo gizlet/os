@@ -131,8 +131,35 @@ pub enum Outcome {
     Submit(String),
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static KB_SESSION_PREFIX: OnceLock<u64> = OnceLock::new();
+static NEXT_KB_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn kb_session_prefix() -> u64 {
+    *KB_SESSION_PREFIX.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        let pid = std::process::id() as u64;
+        // Mix PID + startup timestamp into a non-zero 32-bit process tag so
+        // `(tag << 32) | seq` cannot collide after Launcher restarts.
+        let mixed = (pid.rotate_left(17) ^ nanos ^ (nanos >> 23)) & 0xffff_ffff;
+        mixed.max(1)
+    })
+}
+
+fn next_kb_session_id() -> u64 {
+    let seq = NEXT_KB_SESSION_SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff_ffff;
+    (kb_session_prefix() << 32) | seq.max(1)
+}
+
 #[derive(Clone, Debug)]
 pub struct Keyboard {
+    pub session_id: u64,
     pub title: String,
     pub purpose: Purpose,
     pub text: String,
@@ -148,6 +175,7 @@ pub struct Keyboard {
 impl Keyboard {
     pub fn passphrase(title: String, ssid: String) -> Keyboard {
         Keyboard {
+            session_id: next_kb_session_id(),
             title,
             purpose: Purpose::WifiPassphrase(ssid),
             text: String::new(),
@@ -375,5 +403,14 @@ mod tests {
         assert!(matches!(kb.a_input(false, true, start + threshold + 0.1), Outcome::None));
         assert!(matches!(kb.a_input(false, false, start + threshold + 0.2), Outcome::None));
         assert_eq!(kb.text, "gizlet");
+    }
+
+    #[test]
+    fn keyboard_sessions_carry_nonzero_process_tag_and_unique_ids() {
+        let a = Keyboard::text("A".into(), Purpose::StoreSearch, "");
+        let b = Keyboard::text("B".into(), Purpose::StoreSearch, "");
+        assert_ne!(a.session_id >> 32, 0);
+        assert_eq!(a.session_id >> 32, b.session_id >> 32);
+        assert_ne!(a.session_id, b.session_id);
     }
 }

@@ -7,7 +7,7 @@
 use super::chrome::{self, BOTTOM_H};
 use super::ease_out;
 use super::home::focus_ring;
-use crate::app::{App, DialogAction, TOAST_SECONDS};
+use crate::app::{App, BtVoiceUi, DialogAction, TOAST_SECONDS};
 use crate::i18n::T;
 use crate::keyboard::{key_center, Key, COLUMNS};
 use crate::system::PowerAction;
@@ -92,7 +92,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::SiteMirror(_)
             | DialogAction::StoreLink(_)
             | DialogAction::StoreInstall { .. }
-            | DialogAction::BtConnect(_) => icons::chevron(p, icon_x, cy, 26.0, true, ic),
+            | DialogAction::BtConnect(_)
+            | DialogAction::BtConfigureRemote(_) => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) => icons::restart(p, icon_x, cy, 26.0, ic),
             DialogAction::PrinterTestPage(_) => {
                 icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface })
@@ -303,6 +304,30 @@ pub fn keyboard(p: &mut Painter, app: &App) {
         icons::button_glyph(p, "X", fx + fw - 38.0 - toggle_w, fy + 29.0, 11.0, pal.on_surface_variant, pal.surface_variant);
     }
 
+    // Keyboard ATVV wireless mic voice strip (bottom-left).
+    if matches!(&app.bt_voice, BtVoiceUi::Recording { .. } | BtVoiceUi::Transcribing) || app.bt_has_atvv_mic() {
+        let vx = 60.0;
+        let hy = p.h - 34.0;
+        match &app.bt_voice {
+            BtVoiceUi::Recording { level } => {
+                for b in 0..5 {
+                    let phase = ((app.time as f32 * 9.0 + b as f32 * 1.1).sin().abs() * 0.6 + 0.4) * (0.35 + level * 0.65);
+                    let bh = (6.0 + phase * 16.0).min(22.0);
+                    p.rect(vx + b as f32 * 6.0, hy - bh / 2.0, 3.5, bh, 1.8, pal.primary);
+                }
+                p.text_mid(app.t(T::KbVoiceRecording), vx + 38.0, hy, 20.0, Weight::Bold, pal.primary);
+            }
+            BtVoiceUi::Transcribing => {
+                icons::spinner(p, vx + 8.0, hy, 8.0, 2.2, pal.primary);
+                p.text_mid(app.t(T::KbVoiceTranscribing), vx + 26.0, hy, 20.0, Weight::Bold, pal.primary);
+            }
+            BtVoiceUi::Idle => {
+                p.circle(vx + 7.0, hy, 5.0, pal.success);
+                p.text_mid(app.t(T::KbVoiceHold), vx + 20.0, hy, 19.0, Weight::Regular, pal.on_surface_variant);
+            }
+        }
+    }
+
     // Keyboard hints.
     let hy = p.h - 34.0;
     let mut x = p.w - 60.0;
@@ -395,4 +420,267 @@ pub fn cast_pin(p: &mut Painter, app: &App) {
             ("A", app.t(T::Ok)),
         ],
     );
+}
+
+/// 6-digit DisplayOnly Passkey prompt for MITM BLE keyboard pairing (`DisplayPasskey`).
+pub fn bt_passkey(p: &mut Painter, app: &App) {
+    let Some(pk) = &app.bt_passkey else { return };
+    let pal = p.colors();
+    let t = ease_out(((app.time - pk.opened) as f32) / 0.18);
+    p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(pal.scrim, t));
+
+    let digits: Vec<char> = pk.passkey.chars().take(8).collect();
+    let n = digits.len().max(6);
+    let box_w = 56.0;
+    let box_h = 78.0;
+    let gap = 12.0;
+    let total_w = box_w * n as f32 + gap * (n - 1) as f32;
+    let w = (total_w + 88.0).max(520.0).min(p.w - 60.0);
+    let h = 310.0;
+    let x = p.w / 2.0 - w / 2.0;
+    let y = (p.h - chrome::BOTTOM_H) / 2.0 - h / 2.0 + (1.0 - t) * 24.0;
+    let cx = x + w / 2.0;
+    let start_x = cx - total_w / 2.0;
+    let box_y = y + 124.0;
+
+    p.shadow_under_opaque(x, y, w, h, 22.0, 24.0, t, t >= 0.99);
+    p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
+
+    for i in 0..n {
+        let bx = start_x + i as f32 * (box_w + gap);
+        let typed = (i as u16) < pk.entered;
+        let bg = if typed { alpha(pal.primary, 0.22) } else { pal.surface_variant };
+        p.rect(bx, box_y, box_w, box_h, 14.0, bg);
+        if typed {
+            focus_ring(p, bx, box_y, box_w, box_h, 14.0, -2.0);
+        }
+    }
+
+    p.text_center(app.t(T::BtPasskeyTitle), cx, y + 46.0, 26.0, Weight::Display, pal.on_surface);
+    let body = T::BtPasskeyBody.fmt(app.lang(), &[&pk.device_name]);
+    let body = p.fit(&body, w - 56.0, 20.0, Weight::Regular);
+    p.text_center(&body, cx, y + 84.0, 20.0, Weight::Regular, pal.on_surface_variant);
+
+    let mut utf8 = [0u8; 4];
+    for (i, ch) in digits.iter().enumerate() {
+        let bx = start_x + i as f32 * (box_w + gap);
+        let typed = (i as u16) < pk.entered;
+        let s = ch.encode_utf8(&mut utf8);
+        p.text_center(
+            s,
+            bx + box_w / 2.0,
+            box_y + box_h / 2.0,
+            38.0,
+            Weight::Display,
+            if typed { pal.primary } else { pal.on_surface },
+        );
+    }
+
+    let fy = box_y + box_h + 44.0;
+    let progress = if pk.entered > 0 {
+        format!("{} {}/{}", app.t(T::BtPasskeyWaiting), pk.entered, digits.len())
+    } else {
+        app.t(T::BtPasskeyWaiting).to_string()
+    };
+    let pw = p.measure(&progress, 20.0, Weight::Regular);
+    icons::spinner(p, cx - pw / 2.0 - 16.0, fy, 9.0, 2.2, pal.primary);
+    p.text_mid(&progress, cx - pw / 2.0, fy, 20.0, Weight::Regular, pal.on_surface_variant);
+
+    p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.background_bottom);
+    p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
+    chrome::hints(p, app, &[("B", app.t(T::Cancel))]);
+}
+
+/// 30s guided remote discovery modal (`+ 配对蓝牙电视遥控器`).
+pub fn bt_guided(p: &mut Painter, app: &App) {
+    let Some(g) = &app.bt_guided else { return };
+    let pal = p.colors();
+    let t = ease_out(((app.time - g.opened) as f32) / 0.18);
+    p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(pal.scrim, t));
+
+    let w = 600.0f32.min(p.w - 60.0);
+    let h = 424.0f32.min(p.h - chrome::BOTTOM_H - 28.0);
+    let x = p.w / 2.0 - w / 2.0;
+    let y = (p.h - chrome::BOTTOM_H) / 2.0 - h / 2.0 + (1.0 - t) * 24.0;
+    let cx = x + w / 2.0;
+
+    p.shadow_under_opaque(x, y, w, h, 22.0, 24.0, t, t >= 0.99);
+    p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
+
+    let hint_lines = p.wrap(app.t(T::BtGuidedHint), w - 64.0, 20.0, Weight::Regular);
+    let list_top = y + 102.0 + (hint_lines.len().saturating_sub(1) as f32) * 24.0;
+    let row_h = 52.0;
+    const MAX_ROWS: usize = 4;
+    let total = g.devices.len();
+    let start = if total <= MAX_ROWS {
+        0
+    } else {
+        g.focus.saturating_sub(MAX_ROWS - 1).min(total - MAX_ROWS)
+    };
+    let end = (start + MAX_ROWS).min(total);
+
+    if g.devices.is_empty() && g.scanning {
+        p.rect(x + 28.0, list_top, w - 56.0, 96.0, 14.0, pal.surface_variant);
+    } else if g.devices.is_empty() {
+        let focused = true;
+        p.rect(x + 28.0, list_top, w - 56.0, row_h, 14.0, pal.surface_variant);
+        if focused {
+            focus_ring(p, x + 28.0, list_top, w - 56.0, row_h, 14.0, -2.0);
+        }
+    } else {
+        for (row_idx, i) in (start..end).enumerate() {
+            let ry = list_top + row_idx as f32 * (row_h + 8.0);
+            let focused = i == g.focus;
+            let bg = if focused { pal.surface_variant } else { alpha(pal.outline, 0.2) };
+            p.rect(x + 28.0, ry, w - 56.0, row_h, 14.0, bg);
+            if focused {
+                focus_ring(p, x + 28.0, ry, w - 56.0, row_h, 14.0, -2.0);
+            }
+            super::settings::bt_device_icon(
+                p,
+                g.devices[i].kind,
+                x + 56.0,
+                ry + row_h / 2.0,
+                22.0,
+                pal.on_surface,
+                bg,
+            );
+        }
+    }
+
+    p.text_center(app.t(T::BtGuidedTitle), cx, y + 42.0, 26.0, Weight::Display, pal.on_surface);
+    for (idx, line) in hint_lines.iter().take(2).enumerate() {
+        p.text_center(line, cx, y + 78.0 + idx as f32 * 24.0, 20.0, Weight::Regular, pal.on_surface_variant);
+    }
+
+    if g.devices.is_empty() && g.scanning {
+        let label = app.t(T::BtGuidedScanning);
+        let tw = p.measure(label, 21.0, Weight::Regular);
+        icons::spinner(p, cx - tw / 2.0 - 16.0, list_top + 48.0, 10.0, 2.4, pal.primary);
+        p.text_mid(label, cx - tw / 2.0, list_top + 48.0, 21.0, Weight::Regular, pal.on_surface_variant);
+    } else if g.devices.is_empty() {
+        p.text_center(
+            app.t(T::BtGuidedScanAgain),
+            cx,
+            list_top + row_h / 2.0,
+            22.0,
+            Weight::Bold,
+            pal.primary,
+        );
+        p.text_center(
+            app.t(T::BtGuidedNone),
+            cx,
+            list_top + row_h + 36.0,
+            19.0,
+            Weight::Regular,
+            pal.on_surface_variant,
+        );
+    } else {
+        for (row_idx, i) in (start..end).enumerate() {
+            let dev = &g.devices[i];
+            let ry = list_top + row_idx as f32 * (row_h + 8.0);
+            let cy = ry + row_h / 2.0;
+            let badge = if g.busy.as_deref() == Some(dev.address.as_str()) {
+                app.t(T::WifiConnecting).to_string()
+            } else if dev.has_voice_mic {
+                format!("{} · {}", app.t(T::BtKindRemote), app.t(T::BtMicOnline))
+            } else {
+                app.t(match dev.kind {
+                    crate::system::DeviceKind::Remote => T::BtKindRemote,
+                    crate::system::DeviceKind::Keyboard => T::BtKindKeyboard,
+                    crate::system::DeviceKind::Gamepad => T::BtKindGamepad,
+                    crate::system::DeviceKind::Mouse => T::BtKindMouse,
+                    _ => T::BtKindUnknown,
+                })
+                .to_string()
+            };
+            let bw = p.measure(&badge, 19.0, Weight::Regular);
+            p.text_right(&badge, x + w - 44.0, cy, 19.0, Weight::Regular, pal.primary);
+            let name = p.fit(&dev.name, (w - 130.0 - bw).max(80.0), 22.0, Weight::Bold);
+            p.text_mid(&name, x + 82.0, cy, 22.0, Weight::Bold, pal.on_surface);
+        }
+        if g.scanning {
+            let cy = y + h - 22.0;
+            icons::spinner(p, cx - 96.0, cy, 7.0, 2.0, pal.primary);
+            p.text_mid(app.t(T::BtScanning), cx - 80.0, cy, 18.0, Weight::Regular, pal.on_surface_variant);
+        }
+    }
+
+    p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.background_bottom);
+    p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
+    chrome::hints(p, app, &[("B", app.t(T::Cancel)), ("A", app.t(T::BtPair))]);
+}
+
+/// Live key-learning capture modal (`bt-remote.sock` raw key + HID scan code).
+pub fn bt_learn(p: &mut Painter, app: &App) {
+    let Some(learn) = &app.bt_learn else { return };
+    let pal = p.colors();
+    let t = ease_out(((app.time - learn.opened) as f32) / 0.18);
+    p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(pal.scrim, t));
+
+    let w = 560.0f32.min(p.w - 60.0);
+    let body_lines = p.wrap(app.t(T::BtLearnBody), w - 56.0, 19.0, Weight::Regular);
+    let extra_h = (body_lines.len().saturating_sub(1).min(1) as f32) * 24.0;
+    let h = 324.0 + extra_h;
+    let x = p.w / 2.0 - w / 2.0;
+    let y = (p.h - chrome::BOTTOM_H) / 2.0 - h / 2.0 + (1.0 - t) * 24.0;
+    let cx = x + w / 2.0;
+
+    p.shadow_under_opaque(x, y, w, h, 22.0, 24.0, t, t >= 0.99);
+    p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
+
+    let cap_y = y + 116.0 + extra_h;
+    let cap_h = 92.0;
+    p.rect(x + 28.0, cap_y, w - 56.0, cap_h, 14.0, pal.surface_variant);
+
+    let btn_y = y + 234.0 + extra_h;
+    let btn_h = 52.0;
+    let gap = 12.0;
+    let btn_w = (w - 56.0 - gap * 2.0) / 3.0;
+    for i in 0..3 {
+        let bx = x + 28.0 + i as f32 * (btn_w + gap);
+        let focused = i == learn.button;
+        p.rect(bx, btn_y, btn_w, btn_h, 13.0, if focused { pal.surface_variant } else { alpha(pal.outline, 0.2) });
+        if focused {
+            focus_ring(p, bx, btn_y, btn_w, btn_h, 13.0, -2.0);
+        }
+    }
+
+    let title = T::BtLearnTitle.fmt(app.lang(), &[&learn.slot_label]);
+    let title = p.fit(&title, w - 48.0, 25.0, Weight::Display);
+    p.text_center(&title, cx, y + 42.0, 25.0, Weight::Display, pal.on_surface);
+    for (idx, line) in body_lines.iter().take(2).enumerate() {
+        p.text_center(line, cx, y + 78.0 + idx as f32 * 24.0, 19.0, Weight::Regular, pal.on_surface_variant);
+    }
+
+    if let Some(cap) = &learn.captured {
+        let detail = if let Some(ref scan) = cap.scan {
+            format!("{} ({}) · scan 0x{scan}", cap.name, cap.code)
+        } else {
+            format!("{} ({})", cap.name, cap.code)
+        };
+        let detail = p.fit(&detail, w - 80.0, 23.0, Weight::Display);
+        p.text_center(&detail, cx, cap_y + 34.0, 23.0, Weight::Display, pal.on_surface);
+        let src = p.fit(&learn.device_name, w - 80.0, 18.0, Weight::Regular);
+        p.text_center(&src, cx, cap_y + 66.0, 18.0, Weight::Regular, pal.success);
+    } else {
+        p.text_center(app.t(T::BtLearnWaiting), cx, cap_y + cap_h / 2.0, 21.0, Weight::Regular, pal.on_surface_variant);
+    }
+
+    let labels = [app.t(T::BtLearnSave), app.t(T::BtLearnClear), app.t(T::Cancel)];
+    for (i, label) in labels.iter().enumerate() {
+        let bx = x + 28.0 + i as f32 * (btn_w + gap);
+        let fg = if i == 0 && learn.captured.is_none() {
+            pal.faint
+        } else if i == learn.button {
+            pal.primary
+        } else {
+            pal.on_surface
+        };
+        p.text_center(label, bx + btn_w / 2.0, btn_y + btn_h / 2.0, 21.0, Weight::Bold, fg);
+    }
+
+    p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.background_bottom);
+    p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
+    chrome::hints(p, app, &[("B", app.t(T::Cancel)), ("A", app.t(T::Ok))]);
 }
