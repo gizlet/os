@@ -149,12 +149,15 @@ select_release() {
     fi
     printf '%s\n' "$version" > "$active.new"
     mv -fT "$active.new" "$active"
-    # Interrupted installations leave only hidden staging directories.
-    for staging in "$releases"/.install.*; do
-        if [ -d "$staging" ] && [ ! -L "$staging" ]; then
-            rm -rf -- "$staging"
-        fi
-    done
+    if [ -d "$releases" ]; then
+        prune "$version"
+        # Interrupted installations leave only hidden staging directories.
+        for staging in "$releases"/.install.*; do
+            if [ -d "$staging" ] && [ ! -L "$staging" ]; then
+                rm -rf -- "$staging"
+            fi
+        done
+    fi
 }
 active_version() {
     version=factory
