@@ -700,19 +700,35 @@ fn refuse_in_kids_mode(library: &Library) -> Result<(), String> {
     Ok(())
 }
 
-/// Asks the player whether to let `requester` install `request`'s gizlet,
-/// then does what they answered: `install` once accepted, nothing when
-/// declined, and when the Launcher is to ask later, exits with status 75.
-fn confirmed(request: crate::confirm::InstallRequest, install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    use crate::confirm::{ask_install, ConfirmResult};
-    match ask_install(&request) {
-        ConfirmResult::Accepted => install(),
+/// What became of an install an app asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Requested {
+    /// Accepted on the overlay and handed to the Store's queue, once.
+    Queued,
+    /// Left in [`crate::confirm::queue_dir`] for the Launcher's dialog, which queues it if accepted there.
+    Waiting,
+}
+
+/// Asks the player whether to let `request.requester_id` install `request`'s gizlet, then does
+/// what they answered: `install` (the Store's queue) once accepted on the overlay, nothing when
+/// declined, and nothing yet when the request waits for the Launcher in `library`'s
+/// [`crate::confirm::queue_dir`]. Kids mode and what apps may not ask for are refused before this.
+pub fn request_install(library: &Library, request: &crate::confirm::InstallRequest, install: impl FnOnce() -> Result<(), String>) -> Result<Requested, String> {
+    use crate::confirm::{ask_install_in, queue_dir, ConfirmResult};
+    match ask_install_in(&queue_dir(library.prefix()), request) {
+        ConfirmResult::Accepted => install().map(|()| Requested::Queued),
         ConfirmResult::Declined => Err(format!("installing {} was declined", request.target_name)),
-        ConfirmResult::Deferred => {
-            eprintln!("gizlet: installing {} {} waits for confirmation in the Launcher", request.target_name, request.version);
-            std::process::exit(crate::broker::DEFERRED);
-        }
+        ConfirmResult::Deferred => Ok(Requested::Waiting),
     }
+}
+
+/// [`request_install`] from the broker: a request waiting for the Launcher exits with status 75.
+fn confirmed(library: &Library, request: crate::confirm::InstallRequest, install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if request_install(library, &request, install)? == Requested::Waiting {
+        eprintln!("gizlet: installing {} {} waits for confirmation in the Launcher", request.target_name, request.version);
+        std::process::exit(crate::broker::DEFERRED);
+    }
+    Ok(())
 }
 
 fn requester_name(library: &Library, id: &str, lang: &str) -> String {
@@ -744,7 +760,7 @@ fn install_for(library: &Library, store: &Store, requester: &str, link: &str, ch
         size_bytes: detail.package_here().and_then(|p| p.size).unwrap_or(0),
     };
     let job = crate::store_jobs::Request { repo: repo.clone(), id: g.id.clone(), name: name.clone(), operation: crate::store_jobs::Operation::Install(Kind::App), channel };
-    confirmed(request, || queue_for(library, store, job, lang))
+    confirmed(library, request, || queue_for(library, store, job, lang))
 }
 
 /// `gizlet store upgrade ID` from the app `requester`: an update of a Store app, once the player says so.
@@ -770,7 +786,7 @@ fn upgrade_for(library: &Library, store: &Store, requester: &str, id: &str, lang
         operation: crate::store_jobs::Operation::Upgrade(Box::new(update.clone())),
         channel: None,
     };
-    confirmed(request, || queue_for(library, store, job, lang))
+    confirmed(library, request, || queue_for(library, store, job, lang))
 }
 
 /// Hands an install the player accepted to the Store's queue, which goes on

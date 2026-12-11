@@ -341,6 +341,22 @@ fn set_capabilities(caps: &[u32]) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates `dir`'s missing ancestors, each 0755 whatever the umask: root's CLI runs under umask
+/// 077, and programs without root pass through `/run/gizlet` to their profile, the site and the
+/// confirmation queue. Ancestors already there keep their modes.
+pub fn create_traversable_parents(dir: &Path) -> io::Result<()> {
+    let mut missing: Vec<&Path> = dir.ancestors().skip(1).take_while(|a| !a.as_os_str().is_empty() && !a.is_dir()).collect();
+    missing.reverse();
+    for folder in missing {
+        match fs::create_dir(folder) {
+            Ok(()) => set_mode(folder, 0o755)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Creates `dir` and its parents if missing; `dir` itself only its owner can enter.
 pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     if dir.is_dir() {
@@ -506,5 +522,21 @@ mod tests {
                      "CapBnd:\t0000000000000000", "NoNewPrivs:\t1"] {
             assert!(text.lines().any(|l| l == line), "{line} in {text}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folders_above_run_files_stay_traversable_under_roots_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("traversable");
+        let old = unsafe { libc::umask(0o077) };
+        let made = create_traversable_parents(&root.join("run/gizlet/confirm/1.json"));
+        unsafe { libc::umask(old) };
+        made.unwrap();
+        for dir in ["run", "run/gizlet", "run/gizlet/confirm"] {
+            assert_eq!(fs::metadata(root.join(dir)).unwrap().permissions().mode() & 0o777, 0o755, "{dir}");
+        }
+        assert!(!root.join("run/gizlet/confirm/1.json").exists(), "only the folders above it");
+        let _ = fs::remove_dir_all(&root);
     }
 }

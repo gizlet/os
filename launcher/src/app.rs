@@ -9215,6 +9215,36 @@ mod tests {
     }
 
     #[test]
+    fn a_request_the_broker_defers_is_the_one_the_launchers_dialog_asks_about() {
+        use gizlet_launcher::cli::{request_install, Requested};
+        let prefix = test_prefix("confirm-broker");
+        let library = gizlet_launcher::apps::Library::new(prefix.clone());
+        // The broker's CLI, without an overlay to ask on: the request waits, and nothing is queued yet.
+        let request = install_request("RetroArch");
+        let answer = request_install(&library, &request, || panic!("queued before anyone was asked"));
+        assert_eq!(answer, Ok(Requested::Waiting));
+        let waiting = confirm::pending(&confirm::queue_dir(&prefix));
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].request, request);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&confirm::queue_dir(&prefix)), mode(&waiting[0].path)), (0o700, 0o600));
+        }
+        // The same app asking again before anyone answered replaces its request.
+        assert_eq!(request_install(&library, &request, || panic!("queued twice")), Ok(Requested::Waiting));
+        assert_eq!(confirm::pending(&confirm::queue_dir(&prefix)).len(), 1);
+        // The Launcher, back on screen, asks about exactly that request.
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.update(&Input::default(), 0.01);
+        let dialog = app.dialog.as_ref().expect("the broker's request is asked about");
+        assert_eq!(dialog.title, T::ConfirmInstallTitle.fmt(app.lang(), &["Emulation Center", "RetroArch", "v1.20.0", "52.0 MB"]));
+        assert!(matches!(&dialog.buttons[0].1, DialogAction::ConfirmInstall(path) if *path == waiting[0].path));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn gizlets_below_their_minimum_need_an_update_and_home_updates_them_all() {
         use gizlet_launcher::store::{Minimum, Origin};
         let prefix = test_prefix("needs-update");

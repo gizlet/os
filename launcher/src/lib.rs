@@ -82,6 +82,7 @@ pub fn sync_file(path: &std::path::Path) -> std::io::Result<()> {
 /// as, such as the ALSA configuration in `/run`: 0644 whatever the umask.
 /// Unchanged content is not written again, but still gets that mode.
 pub fn write_readable(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    accounts::create_traversable_parents(path)?;
     if std::fs::read(path).ok().as_deref() != Some(bytes) {
         write_atomic(path, bytes)?;
     }

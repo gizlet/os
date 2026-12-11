@@ -871,6 +871,21 @@ def check_store(console):
     console.expect(PROMPT)
     console.command("rm /data/device/settings/site.json")
     check_background_store(console)
+    # An app asks for installs through the broker. A service is refused before anyone is asked. An app
+    # waits for the Launcher's dialog, as there is no overlay here: exit 75, and the request in the queue the
+    # Launcher reads, root's alone, with /run/gizlet still open to apps.
+    send(console, shell_app(ASKER), "/tmp/store/asker.gzl")
+    expect_lines(console, "gizlet install /tmp/store/asker.gzl >/dev/null && "
+                          f"./gz run {ASKER} 'gizlet store install github.com/fixture/clock 2>&1 | grep -c is.a.service; "
+                          "gizlet store install github.com/fixture/static; echo app-$?' 2>&1; "
+                          "ls /run/gizlet/confirm; stat -c '%U %a' /run/gizlet /run/gizlet/confirm /run/gizlet/confirm/1.json; "
+                          "bun -e 'const r = await Bun.file(\"/run/gizlet/confirm/1.json\").json(); "
+                          "console.log(r.schema, r.requester_id, r.target_key, r.target_name, r.version)'",
+                 b"1", b"gizlet: installing Static 1.0.1 waits for confirmation in the Launcher", b"app-75", b"1.json",
+                 b"root 755", b"root 700", b"root 600", f"1 {ASKER} github.com/fixture/static Static 1.0.1".encode())
+    expect_lines(console, "ls /data/device/packages/apps | grep -c test-static; "
+                          f"rm -r /run/gizlet/confirm && gizlet uninstall {ASKER} >/dev/null && rm /tmp/store/asker.gzl && echo asked",
+                 b"0", b"asked")
     # Uninstalling forgets where it came from.
     console.enter("gizlet uninstall dev.gizlet.test-store && grep -c test-store /data/device/store/origins.json")
     console.expect(b"\r\n0\r\n")
@@ -1195,6 +1210,7 @@ def check_services_gone(console):
     print("an uninstalled service stays gone after a reboot and installs again with the state its profile kept")
 
 
+ASKER = "dev.gizlet.test-asker"
 USER_A = "dev.gizlet.test-user-a"
 USER_B = "dev.gizlet.test-user-b"
 USER_C = "dev.gizlet.test-user-c"

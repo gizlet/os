@@ -54,6 +54,12 @@ pub enum ConfirmResult {
 /// and waits for the answer; or leaves the request for the Launcher where there is no overlay.
 /// A request that cannot be left there either is declined.
 pub fn ask_install(req: &InstallRequest) -> ConfirmResult {
+    ask_install_in(&queue_dir(&crate::apps::prefix()), req)
+}
+
+/// [`ask_install`], leaving a deferred request in `dir`: the broker's CLI passes
+/// [`queue_dir`] of its data root, the one the Launcher reads.
+pub fn ask_install_in(dir: &Path, req: &InstallRequest) -> ConfirmResult {
     let settings = settings::current();
     let lang = settings.language.resolve();
     #[cfg(target_os = "linux")]
@@ -61,7 +67,7 @@ pub fn ask_install(req: &InstallRequest) -> ConfirmResult {
         return answer;
     }
     let _ = (lang, settings.swap_ab);
-    match defer(&queue_dir(&crate::apps::prefix()), req) {
+    match defer(dir, req) {
         Ok(_) => ConfirmResult::Deferred,
         Err(error) => {
             eprintln!("gizlet: cannot leave the install request for the Launcher: {error}");
@@ -181,9 +187,7 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        if let Some(parent) = dir.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        crate::accounts::create_traversable_parents(dir)?;
         match fs::DirBuilder::new().mode(0o700).create(dir) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
             result => result,
