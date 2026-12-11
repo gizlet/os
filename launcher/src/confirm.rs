@@ -175,11 +175,19 @@ pub fn forget(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Makes `dir` readable only by its owner. Its parents keep the usual modes: apps go through
+/// `/run/gizlet/profile`, so `/run/gizlet` must stay traversable.
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+            result => result,
+        }
     }
     #[cfg(not(unix))]
     fs::create_dir_all(dir)
@@ -1287,6 +1295,12 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            // Only the queue itself is private, not the folders made above it.
+            let nested = temp("parents");
+            defer(&nested.join("run/confirm"), &first).unwrap();
+            assert_eq!(fs::metadata(nested.join("run/confirm")).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_ne!(fs::metadata(nested.join("run")).unwrap().permissions().mode() & 0o055, 0);
+            let _ = fs::remove_dir_all(&nested);
             assert_eq!(fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let waiting = pending(&dir);
