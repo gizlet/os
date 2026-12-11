@@ -129,10 +129,12 @@ gizlet_rootfs_test(
     target_compatible_with = _R36,
 )
 
+# Covers boot, services, background audio/system-ui and non-root apps across
+# multiple QEMU reboots; exceeds Bazel's 900s "long" cap on hosted ARM64.
 gizlet_qemu_test(
     name = "boot_test",
     size = "medium",
-    timeout = "long",
+    timeout = "eternal",
     flash = "//devops/scripts:flash.sh",
     image = ":gizlet-os-r36",
     tags = ["manual"],
@@ -155,7 +157,7 @@ gizlet_qemu_test(
 gizlet_qemu_test(
     name = "ota_test",
     size = "medium",
-    timeout = "long",
+    timeout = "eternal",
     flash = "//devops/scripts:flash.sh",
     image = ":gizlet-os-r36",
     ota = True,
