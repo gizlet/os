@@ -260,7 +260,7 @@ impl Canvas {
 
     /// Porter-Duff source-over composite of straight `(r, g, b)` with coverage `alpha` (`0..=1`).
     #[inline]
-    fn blend_over(&mut self, x: u32, y: u32, r: u8, g: u8, b: u8, alpha: f32) {
+    pub(crate) fn blend_over(&mut self, x: u32, y: u32, r: u8, g: u8, b: u8, alpha: f32) {
         if alpha <= 0.001 || x >= self.w || y >= self.h {
             return;
         }
@@ -293,7 +293,7 @@ impl Canvas {
 /// Signed distance to an axis-aligned rounded rectangle centered at `(cx, cy)`
 /// with half-extents `(hx, hy)` and corner radius `r`.
 #[inline]
-fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+pub(crate) fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hx - r);
     let qy = (py - cy).abs() - (hy - r);
     let ox = qx.max(0.0);
@@ -303,7 +303,7 @@ fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -
 
 /// Signed distance from point `p` to line segment `a..b`.
 #[inline]
-fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+pub(crate) fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let pax = px - ax;
     let pay = py - ay;
     let bax = bx - ax;

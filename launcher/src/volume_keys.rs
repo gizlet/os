@@ -228,7 +228,11 @@ struct OsdShared {
 }
 
 /// Dedicated animation thread driving `/dev/gizlet-osd` at 60 Hz during fades
-/// and sleeping with zero wakeups while idle.
+/// and sleeping with zero wakeups while idle. The overlay has one owner at a
+/// time, so the thread opens it when a key wakes the capsule and closes it once
+/// the capsule has faded out: an app's install confirmation can show meanwhile
+/// (`gizlet_launcher::confirm`), and while that holds it the volume still
+/// changes without the capsule.
 struct OsdController {
     shared: Arc<(Mutex<OsdShared>, Condvar)>,
     thread: Option<thread::JoinHandle<()>>,
@@ -236,14 +240,9 @@ struct OsdController {
 
 impl OsdController {
     fn spawn() -> Option<Self> {
-        let hw = match HardwareOsd::open_if_present() {
-            Ok(Some(hw)) => hw,
-            Ok(None) => return None,
-            Err(error) => {
-                eprintln!("volume keys: hardware OSD unavailable: {error}");
-                return None;
-            }
-        };
+        if !std::path::Path::new(OSD_DEVICE).exists() {
+            return None;
+        }
         let shared = Arc::new((
             Mutex::new(OsdShared { latest: None, seq: 0, stop: false }),
             Condvar::new(),
@@ -251,7 +250,7 @@ impl OsdController {
         let worker_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("gizlet-vol-osd".into())
-            .spawn(move || osd_worker(hw, worker_shared))
+            .spawn(move || osd_worker(worker_shared))
             .ok()?;
         Some(Self { shared, thread: Some(handle) })
     }
@@ -279,7 +278,32 @@ impl Drop for OsdController {
     }
 }
 
-fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
+const OSD_DEVICE: &str = "/dev/gizlet-osd";
+
+/// The overlay, or None while it is missing or another program holds it.
+fn open_osd(busy_logged: &mut bool) -> Option<HardwareOsd> {
+    match HardwareOsd::open_if_present() {
+        Ok(hw) => {
+            *busy_logged = false;
+            hw
+        }
+        Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+            if !*busy_logged {
+                eprintln!("volume keys: the overlay is in use (an install confirmation); changing the volume without the capsule");
+                *busy_logged = true;
+            }
+            None
+        }
+        Err(error) => {
+            eprintln!("volume keys: hardware OSD unavailable: {error}");
+            None
+        }
+    }
+}
+
+fn osd_worker(shared: Arc<(Mutex<OsdShared>, Condvar)>) {
+    let mut hw: Option<HardwareOsd> = None;
+    let mut busy_logged = false;
     let mut anim = Animator::new(Instant::now());
     let mut seen_seq = 0u64;
     let mut layout: Option<Layout> = None;
@@ -304,15 +328,27 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
         };
 
         if stop {
-            let _ = hw.hide();
+            if let Some(dev) = hw.as_mut() {
+                let _ = dev.hide();
+            }
             return;
         }
 
         let now = Instant::now();
         if new_event {
             let was_idle = anim.phase() == Phase::Idle;
+            if hw.is_none() {
+                hw = open_osd(&mut busy_logged);
+                last_committed = None;
+                hw_visible = false;
+            }
+            let Some(dev) = hw.as_mut() else {
+                // Missing or held by an install confirmation: the volume changed, without the capsule.
+                anim = Animator::new(now);
+                continue;
+            };
             if was_idle || layout.is_none() {
-                if let Ok(info) = hw.refresh_info() {
+                if let Ok(info) = dev.refresh_info() {
                     let next_layout = Layout::for_screen(info.crtc_w, info.crtc_h, info.max_w, info.max_h);
                     if next_layout.map(|l| (l.win_w, l.win_h, l.win_x, l.win_y))
                         != layout.map(|l| (l.win_w, l.win_h, l.win_x, l.win_y))
@@ -327,9 +363,10 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
             anim.trigger(now);
         }
 
-        let Some(cur_layout) = layout else {
-            // Display not active yet (crtc_w == 0); wait for next event.
+        let (Some(dev), Some(cur_layout)) = (hw.as_mut(), layout) else {
+            // Display not active yet (crtc_w == 0), or no overlay: wait for the next event.
             anim = Animator::new(now);
+            hw = None;
             continue;
         };
 
@@ -347,7 +384,7 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
                 let commit_key = (seen_seq, frame.alpha, dy);
                 if last_committed != Some(commit_key) {
                     let started = Instant::now();
-                    if let Err(error) = hw.present(&cur_layout, buf, frame.alpha, dy) {
+                    if let Err(error) = dev.present(&cur_layout, buf, frame.alpha, dy) {
                         eprintln!("volume keys: OSD commit failed: {error}");
                     } else {
                         hw_visible = true;
@@ -357,9 +394,17 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
                 }
             }
         } else if hw_visible {
-            let _ = hw.hide();
+            let _ = dev.hide();
             hw_visible = false;
             last_committed = None;
+        }
+
+        if anim.phase() == Phase::Idle {
+            // Faded out: let the overlay go until the next key.
+            hw = None;
+            hw_visible = false;
+            last_committed = None;
+            continue;
         }
 
         if let Some(wait) = frame.next_wait {
@@ -402,7 +447,7 @@ fn apply_volume_actions(
     match state.apply(mixer.as_mut().unwrap(), &target, actions) {
         Ok(applied) => {
             let _ = sender.send_to_addr(&[applied.mixer_step], address);
-            if osd.is_none() && std::path::Path::new("/dev/gizlet-osd").exists() {
+            if osd.is_none() && std::path::Path::new(OSD_DEVICE).exists() {
                 *osd = OsdController::spawn();
             }
             if let Some(controller) = osd.as_ref() {
