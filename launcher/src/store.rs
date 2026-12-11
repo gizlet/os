@@ -937,7 +937,7 @@ impl Store {
     /// The package to install from `repo`, and the channel it is on: `channel` when named; else the
     /// one recorded for what is installed from it, else stable, or dev for a gizlet that has only
     /// development releases.
-    fn offer_on(&self, repo: &str, channel: Option<Channel>) -> Result<(Offer, Channel), Error> {
+    pub fn offer_on(&self, repo: &str, channel: Option<Channel>) -> Result<(Offer, Channel), Error> {
         let recorded = self.origins().into_values().find(|o| o.repo.eq_ignore_ascii_case(repo)).map(|o| o.channel);
         if let Some(channel) = channel.or(recorded) {
             return Ok((self.offer(repo, channel)?, channel));
@@ -957,9 +957,10 @@ impl Store {
     /// What installing the gizlet an app asked for installs: `link`, its key or a short link, from
     /// the development releases when the version the person confirmed is one, else from the channel
     /// an install chooses (see `offer_on`).
-    pub fn offer_requested(&self, link: &str, version: &str) -> Result<(Offer, Channel), Error> {
+    pub fn offer_requested(&self, link: &str, version: &str, channel: Option<Channel>) -> Result<(Offer, Channel), Error> {
         let repo = if is_repo(link) { link.to_owned() } else { self.resolve(link)? };
-        let channel = (Channel::of(version) == Channel::Dev).then_some(Channel::Dev);
+        // The channel the request kept; requests left before it was kept say it by their version.
+        let channel = channel.or((Channel::of(version) == Channel::Dev).then_some(Channel::Dev));
         self.offer_on(&repo, channel)
     }
 

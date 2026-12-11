@@ -1707,9 +1707,9 @@ impl Storefront {
 
     /// Installs what an app asked for and the person accepted, `request`, left in `file`: its
     /// package ID and kind are asked for first, as only apps are installed this way.
-    pub fn install_requested(&mut self, file: PathBuf, request: &InstallRequest) {
+    pub fn install_requested(&mut self, file: PathBuf, request: &InstallRequest, channel: Option<Channel>) {
         let (link, version, name) = (request.target_key.clone(), request.version.clone(), request.target_name.clone());
-        self.spawn(move |store| Done::Requested { file, name, result: store.offer_requested(&link, &version) });
+        self.spawn(move |store| Done::Requested { file, name, result: store.offer_requested(&link, &version, channel) });
     }
 }
 

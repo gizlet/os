@@ -5473,7 +5473,7 @@ impl App {
                         DialogAction::ConfirmInstall(path) => {
                             // Read again: it is installed as it is now, and only while it still waits.
                             match confirm::pending(&self.confirm.dir).into_iter().find(|p| p.path == path) {
-                                Some(request) if !self.kids => self.store.install_requested(path, &request.request),
+                                Some(request) if !self.kids => self.store.install_requested(path, &request.request, request.channel),
                                 _ => self.forget_request(&path),
                             }
                         }
@@ -9221,11 +9221,13 @@ mod tests {
         let library = gizlet_launcher::apps::Library::new(prefix.clone());
         // The broker's CLI, without an overlay to ask on: the request waits, and nothing is queued yet.
         let request = install_request("RetroArch");
-        let answer = request_install(&library, &request, || panic!("queued before anyone was asked"));
+        let dev = Some(gizlet_launcher::store::Channel::Dev);
+        let answer = request_install(&library, &request, dev, || panic!("queued before anyone was asked"));
         assert_eq!(answer, Ok(Requested::Waiting));
         let waiting = confirm::pending(&confirm::queue_dir(&prefix));
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].request, request);
+        assert_eq!(waiting[0].channel, dev, "the dialog installs from the channel the app asked for");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -9233,7 +9235,7 @@ mod tests {
             assert_eq!((mode(&confirm::queue_dir(&prefix)), mode(&waiting[0].path)), (0o700, 0o600));
         }
         // The same app asking again before anyone answered replaces its request.
-        assert_eq!(request_install(&library, &request, || panic!("queued twice")), Ok(Requested::Waiting));
+        assert_eq!(request_install(&library, &request, dev, || panic!("queued twice")), Ok(Requested::Waiting));
         assert_eq!(confirm::pending(&confirm::queue_dir(&prefix)).len(), 1);
         // The Launcher, back on screen, asks about exactly that request.
         let mut app = App::with_prefix(prefix.clone(), None);

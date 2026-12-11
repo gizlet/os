@@ -713,9 +713,14 @@ pub enum Requested {
 /// what they answered: `install` (the Store's queue) once accepted on the overlay, nothing when
 /// declined, and nothing yet when the request waits for the Launcher in `library`'s
 /// [`crate::confirm::queue_dir`]. Kids mode and what apps may not ask for are refused before this.
-pub fn request_install(library: &Library, request: &crate::confirm::InstallRequest, install: impl FnOnce() -> Result<(), String>) -> Result<Requested, String> {
+pub fn request_install(
+    library: &Library,
+    request: &crate::confirm::InstallRequest,
+    channel: Option<store::Channel>,
+    install: impl FnOnce() -> Result<(), String>,
+) -> Result<Requested, String> {
     use crate::confirm::{ask_install_in, queue_dir, ConfirmResult};
-    match ask_install_in(&queue_dir(library.prefix()), request) {
+    match ask_install_in(&queue_dir(library.prefix()), request, channel) {
         ConfirmResult::Accepted => install().map(|()| Requested::Queued),
         ConfirmResult::Declined => Err(format!("installing {} was declined", request.target_name)),
         ConfirmResult::Deferred => Ok(Requested::Waiting),
@@ -723,8 +728,8 @@ pub fn request_install(library: &Library, request: &crate::confirm::InstallReque
 }
 
 /// [`request_install`] from the broker: a request waiting for the Launcher exits with status 75.
-fn confirmed(library: &Library, request: crate::confirm::InstallRequest, install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    if request_install(library, &request, install)? == Requested::Waiting {
+fn confirmed(library: &Library, request: crate::confirm::InstallRequest, channel: Option<store::Channel>, install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if request_install(library, &request, channel, install)? == Requested::Waiting {
         eprintln!("gizlet: installing {} {} waits for confirmation in the Launcher", request.target_name, request.version);
         std::process::exit(crate::broker::DEFERRED);
     }
@@ -747,20 +752,28 @@ fn install_for(library: &Library, store: &Store, requester: &str, link: &str, ch
     if g.is_service() {
         return Err(format!("{name} is a service: apps may only ask to install apps; install services from the Store in the Launcher"));
     }
-    let release = g.channels.as_ref().and_then(|c| match channel.or(g.dev_only().then_some(store::Channel::Dev)) {
-        Some(store::Channel::Dev) => c.dev.as_ref().or(c.stable.as_ref()),
-        _ => c.stable.as_ref().or(c.dev.as_ref()),
-    });
+    // Exactly what the Store's queue installs: the offer of the channel asked for, or of the one
+    // the Store follows for it, with its version and package size.
+    let (offer, effective) = store.offer_on(&repo, channel).map_err(fail)?;
+    if offer.kind != "app" {
+        return Err(format!("{name} is a service: apps may only ask to install apps; install services from the Store in the Launcher"));
+    }
     let request = crate::confirm::InstallRequest {
         requester_id: requester.into(),
         requester_name: requester_name(library, requester, lang),
         target_key: repo.clone(),
         target_name: name.clone(),
-        version: release.map(|r| r.version.clone()).or_else(|| g.version.clone()).unwrap_or_default(),
-        size_bytes: detail.package_here().and_then(|p| p.size).unwrap_or(0),
+        version: offer.version.clone(),
+        size_bytes: offer.package.size.unwrap_or(0),
     };
-    let job = crate::store_jobs::Request { repo: repo.clone(), id: g.id.clone(), name: name.clone(), operation: crate::store_jobs::Operation::Install(Kind::App), channel };
-    confirmed(library, request, || queue_for(library, store, job, lang))
+    let job = crate::store_jobs::Request {
+        repo: repo.clone(),
+        id: offer.id.clone(),
+        name: name.clone(),
+        operation: crate::store_jobs::Operation::Install(Kind::App),
+        channel: Some(effective),
+    };
+    confirmed(library, request, Some(effective), || queue_for(library, store, job, lang))
 }
 
 /// `gizlet store upgrade ID` from the app `requester`: an update of a Store app, once the player says so.
@@ -786,7 +799,7 @@ fn upgrade_for(library: &Library, store: &Store, requester: &str, id: &str, lang
         operation: crate::store_jobs::Operation::Upgrade(Box::new(update.clone())),
         channel: None,
     };
-    confirmed(library, request, || queue_for(library, store, job, lang))
+    confirmed(library, request, None, || queue_for(library, store, job, lang))
 }
 
 /// Hands an install the player accepted to the Store's queue, which goes on

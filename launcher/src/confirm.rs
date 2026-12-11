@@ -54,12 +54,12 @@ pub enum ConfirmResult {
 /// and waits for the answer; or leaves the request for the Launcher where there is no overlay.
 /// A request that cannot be left there either is declined.
 pub fn ask_install(req: &InstallRequest) -> ConfirmResult {
-    ask_install_in(&queue_dir(&crate::apps::prefix()), req)
+    ask_install_in(&queue_dir(&crate::apps::prefix()), req, None)
 }
 
 /// [`ask_install`], leaving a deferred request in `dir`: the broker's CLI passes
 /// [`queue_dir`] of its data root, the one the Launcher reads.
-pub fn ask_install_in(dir: &Path, req: &InstallRequest) -> ConfirmResult {
+pub fn ask_install_in(dir: &Path, req: &InstallRequest, channel: Option<crate::store::Channel>) -> ConfirmResult {
     let settings = settings::current();
     let lang = settings.language.resolve();
     #[cfg(target_os = "linux")]
@@ -67,7 +67,7 @@ pub fn ask_install_in(dir: &Path, req: &InstallRequest) -> ConfirmResult {
         return answer;
     }
     let _ = (lang, settings.swap_ab);
-    match defer(dir, req) {
+    match defer_on(dir, req, channel) {
         Ok(_) => ConfirmResult::Deferred,
         Err(error) => {
             eprintln!("gizlet: cannot leave the install request for the Launcher: {error}");
@@ -98,11 +98,16 @@ pub fn queue_dir(prefix: &Path) -> PathBuf {
 pub struct Pending {
     pub path: PathBuf,
     pub request: InstallRequest,
+    /// The channel the app asked for (`--dev`) or the Store chose, which the install keeps.
+    pub channel: Option<crate::store::Channel>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Stored {
     schema: u32,
+    /// `stable` or `dev`, when the request names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
     #[serde(flatten)]
     request: InstallRequest,
 }
@@ -116,13 +121,19 @@ fn number(name: &str) -> Option<u64> {
 /// Leaves `req` in `dir` for the Launcher, as the next `<n>.json`, and returns its file. The same
 /// app asking again for the same gizlet before anyone answered replaces its request.
 pub fn defer(dir: &Path, req: &InstallRequest) -> io::Result<PathBuf> {
+    defer_on(dir, req, None)
+}
+
+/// [`defer`], keeping the channel the install is to come from.
+pub fn defer_on(dir: &Path, req: &InstallRequest, channel: Option<crate::store::Channel>) -> io::Result<PathBuf> {
     create_private_dir(dir)?;
-    let bytes = serde_json::to_vec_pretty(&Stored { schema: SCHEMA, request: req.clone() }).map_err(io::Error::other)?;
+    let stored = Stored { schema: SCHEMA, channel: channel.map(|c| c.as_str().to_string()), request: req.clone() };
+    let bytes = serde_json::to_vec_pretty(&stored).map_err(io::Error::other)?;
     if let Some(same) = pending(dir)
         .into_iter()
         .find(|p| p.request.requester_id == req.requester_id && p.request.target_key.eq_ignore_ascii_case(&req.target_key))
     {
-        if same.request != *req {
+        if same.request != *req || same.channel != channel {
             let part = dir.join(format!(".{}-replace.part", std::process::id()));
             write_private(&part, &bytes)?;
             fs::rename(&part, &same.path)?;
@@ -159,7 +170,10 @@ pub fn pending(dir: &Path) -> Vec<Pending> {
         match stored {
             Some(value) if value.get("schema").and_then(serde_json::Value::as_u64).is_some_and(|s| s > u64::from(SCHEMA)) => {}
             Some(value) => match serde_json::from_value::<Stored>(value) {
-                Ok(stored) => found.push((n, Pending { path, request: stored.request })),
+                Ok(stored) => {
+                    let channel = stored.channel.as_deref().and_then(crate::store::Channel::parse);
+                    found.push((n, Pending { path, request: stored.request, channel }))
+                }
                 Err(_) => {
                     let _ = fs::remove_file(&path);
                 }
@@ -1347,7 +1361,7 @@ mod tests {
             assert_eq!(fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let waiting = pending(&dir);
-        assert_eq!(waiting, [Pending { path: a.clone(), request: first.clone() }, Pending { path: b.clone(), request: second.clone() }]);
+        assert_eq!(waiting, [Pending { path: a.clone(), request: first.clone(), channel: None }, Pending { path: b.clone(), request: second.clone(), channel: None }]);
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&a).unwrap()).unwrap();
         assert_eq!(stored["schema"], 1);
         assert_eq!(stored["target_key"], "github.com/gizlet/retroarch");

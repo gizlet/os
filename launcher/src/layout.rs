@@ -388,11 +388,12 @@ pub fn app_path() -> std::ffi::OsString {
 /// while it runs and unmounted (lazily) once it ends.
 pub struct Rootfs {
     path: PathBuf,
-    dev: u64,
+    users: Users,
 }
 
 impl Rootfs {
-    /// Loop-mounts the SquashFS image `image` (`ro,nodev,nosuid`) for the app `id`.
+    /// Loop-mounts the SquashFS image `image` (`ro,nodev,nosuid`) for the app `id`. Runs of the
+    /// same app at once share the mount: the first mounts it, the last unmounts it.
     pub fn mount(id: &str, image: &Path) -> Result<Rootfs, String> {
         if !apps::is_valid_id(id) {
             return Err(format!("{id:?} is not an app ID"));
@@ -406,21 +407,26 @@ impl Rootfs {
         fix_dir(base, 0, 0, 0o755).map_err(at(base))?;
         let path = base.join(id);
         make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
-        // Left by a run that ended without unmounting it: the package may have changed since.
-        if mounted(&path) {
-            unmount(&path);
+        let locks = base.join(".locks");
+        accounts::create_private_dir(&locks).map_err(at(&locks))?;
+        let (users, first) = Users::join(&locks, id).map_err(at(&locks))?;
+        if first || !mounted(&path) {
+            // Left by a run that ended without unmounting it: the package may have changed since.
+            if mounted(&path) {
+                unmount(&path);
+            }
+            let status = std::process::Command::new("mount")
+                .args(["-t", "squashfs", "-o", "loop,ro,nodev,nosuid"])
+                .arg(image)
+                .arg(&path)
+                .stdin(std::process::Stdio::null())
+                .status()
+                .map_err(|e| format!("cannot run mount: {e}"))?;
+            if !status.success() || !mounted(&path) {
+                return Err(format!("cannot mount {} at {} ({status})", image.display(), path.display()));
+            }
         }
-        let status = std::process::Command::new("mount")
-            .args(["-t", "squashfs", "-o", "loop,ro,nodev,nosuid"])
-            .arg(image)
-            .arg(&path)
-            .stdin(std::process::Stdio::null())
-            .status()
-            .map_err(|e| format!("cannot run mount: {e}"))?;
-        if !status.success() || !mounted(&path) {
-            return Err(format!("cannot mount {} at {} ({status})", image.display(), path.display()));
-        }
-        Ok(Rootfs { dev: dev_of(&path).unwrap_or(0), path })
+        Ok(Rootfs { path, users })
     }
 
     pub fn path(&self) -> &Path {
@@ -430,10 +436,43 @@ impl Rootfs {
 
 impl Drop for Rootfs {
     fn drop(&mut self) {
-        // Only this mount: another run of the app may have mounted its own since.
-        if dev_of(&self.path) == Some(self.dev) {
+        // Only the last run of the app unmounts: the others still use it. It holds the mutex
+        // meanwhile, so a run starting now mounts afresh rather than use what goes.
+        if let Some(_mutex) = self.users.leave() {
             unmount(&self.path);
         }
+    }
+}
+
+/// The runs of one app that use its mounted root filesystem, counted with two locks in `dir`:
+/// `<id>.users`, which each run holds shared while it runs, and `<id>.mutex`, held while one run
+/// joins or leaves. Both are close-on-exec, so the app itself holds neither.
+struct Users {
+    mutex: PathBuf,
+    users: fs::File,
+}
+
+impl Users {
+    /// Joins the runs of `id`; true when no other run is there, so the mount is this run's to make.
+    fn join(dir: &Path, id: &str) -> io::Result<(Users, bool)> {
+        let mutex_path = dir.join(format!("{id}.mutex"));
+        let mutex = Self::open(&mutex_path)?;
+        mutex.lock()?;
+        let users = Self::open(&dir.join(format!("{id}.users")))?;
+        let first = users.try_lock().is_ok();
+        users.lock_shared()?;
+        Ok((Users { mutex: mutex_path, users }, first))
+    }
+
+    /// Leaves; when it was the last run, the mutex, held until dropped.
+    fn leave(&self) -> Option<fs::File> {
+        let mutex = Self::open(&self.mutex).ok()?;
+        mutex.lock().ok()?;
+        self.users.try_lock().is_ok().then_some(mutex)
+    }
+
+    fn open(path: &Path) -> io::Result<fs::File> {
+        fs::File::options().create(true).truncate(false).write(true).open(path)
     }
 }
 
@@ -842,6 +881,25 @@ mod tests {
         fs::set_permissions(&conf, fs::Permissions::from_mode(0o600)).unwrap();
         crate::write_readable(&conf, b"changed").unwrap();
         assert_eq!((mode(&conf), fs::read_to_string(&conf).unwrap().as_str()), (0o644, "changed"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_last_run_of_an_app_unmounts_its_root_filesystem() {
+        let dir = temp("rootfs-users");
+        let (a, first) = Users::join(&dir, "dev.example.retro").unwrap();
+        assert!(first, "the first run mounts");
+        let (b, first) = Users::join(&dir, "dev.example.retro").unwrap();
+        assert!(!first, "a second run at once shares the mount");
+        let (other, first) = Users::join(&dir, "dev.example.other").unwrap();
+        assert!(first, "another app's runs are its own");
+        assert!(a.leave().is_none(), "the second run still uses it");
+        drop(a);
+        let mutex = b.leave().expect("the last run unmounts");
+        drop((mutex, b));
+        let (again, first) = Users::join(&dir, "dev.example.retro").unwrap();
+        assert!(first, "a run after them all mounts afresh");
+        drop((again, other));
         let _ = fs::remove_dir_all(&dir);
     }
 }
