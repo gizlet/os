@@ -13,6 +13,7 @@ pub mod cli;
 pub mod confirm;
 #[cfg(unix)]
 pub mod dbus;
+pub mod diagnostics;
 pub mod inbox;
 pub mod input_resolve;
 pub mod layout;

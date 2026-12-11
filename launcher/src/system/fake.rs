@@ -6,6 +6,41 @@ use std::time::Instant;
 
 pub const STORAGE: Storage = Storage { total: 58 << 30, used: 21 << 30, available: 34 << 30 };
 
+/// Simulated built-in local audio output under `GIZLET_FAKE_DEVICES=1`.
+pub const LOCAL_AUDIO: LocalAudioOutput = LocalAudioOutput::Speaker;
+
+/// Simulated R36MAX2 USB route and VBUS regulator state matching [`usb_devices`].
+pub fn usb_route() -> UsbRouteReport {
+    use gizlet_launcher::diagnostics::{
+        BoardModel,
+        usb_route::{AttachedUsbSummary, RegulatorStatus, UsbRouteTarget},
+    };
+    UsbRouteReport {
+        board: BoardModel::R36Max2,
+        has_usb_route_driver: true,
+        has_wifi_power_driver: false,
+        internal_wifi_forced: Some(false),
+        route_target: UsbRouteTarget::ExternalOtg,
+        select_gpio: None,
+        vbus: RegulatorStatus {
+            found: true,
+            name: "vcc_host".into(),
+            state: Some("enabled".into()),
+            enabled: Some(true),
+            microvolts: Some(5_000_000),
+            num_users: Some(1),
+        },
+        internal_wifi_usb: None,
+        external_otg_devices: vec![AttachedUsbSummary {
+            bus_path: "1-1".into(),
+            vid_pid: "303a:4002".into(),
+            product: "ESP-Hosted Wi-Fi Transport".into(),
+            driver: "esp_usb".into(),
+        }],
+        iwd_active: Some(true),
+    }
+}
+
 /// A USB Ethernet adapter, and Wi-Fi while it is connected.
 pub fn network(wifi: &Result<WifiState, Missing>) -> Vec<Link> {
     let mut links = vec![Link { name: "eth0".into(), kind: LinkKind::Ethernet, addresses: vec!["10.0.8.23".parse().unwrap()], connection: 1 }];
