@@ -293,8 +293,10 @@ impl Renderer {
         let layout = Layout::new(&ctx.rows(), canvas.w, canvas.h);
         self.base(&layout, canvas);
         self.header(&layout, ctx, canvas);
-        for &(row, rect) in &layout.rows {
-            let focused = row == menu.row();
+        // The focused row by kind, which survives a context the menu was not refreshed for; else by index.
+        let focus = layout.rows.iter().position(|&(row, _)| row == menu.row()).unwrap_or(menu.focus());
+        for (i, &(row, rect)) in layout.rows.iter().enumerate() {
+            let focused = i == focus;
             if focused {
                 let r = if row == Row::NowPlaying { NP_R } else { ROW_R } * layout.scale;
                 fill_rrect(canvas, rect, r, FOCUS_FILL);
