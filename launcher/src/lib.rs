@@ -2,6 +2,7 @@
 
 pub mod ai;
 pub mod apps;
+pub mod audio_route;
 pub mod audio_volume;
 pub mod bluetooth;
 pub mod bt_remote;
@@ -27,6 +28,8 @@ pub mod splash;
 pub mod store;
 pub mod store_jobs;
 mod supervise;
+#[cfg(unix)]
+pub mod system_ui;
 pub mod usb;
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
 pub mod volume_keys;

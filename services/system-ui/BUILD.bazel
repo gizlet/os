@@ -1,0 +1,5 @@
+package(default_visibility = ["//visibility:public"])
+
+# The Launcher's --system-ui: the FN system menu, the volume keys and capsule,
+# media sessions and background audio, for the whole session.
+exports_files(["gizlet-system-ui.service"])

@@ -134,6 +134,8 @@ absolute=$(find "$runtime" -type l -lname '/*')
 [ -z "$absolute" ] || { echo "absolute links: $absolute" >&2; exit 1; }
 
 gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-run" /in/gizlet-run.c
+# The app lifecycle and media session API that Runtime 1's raylib exports.
+install -D -m 0644 /in/gizlet_app.h "$runtime/include/gizlet_app.h"
 gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-gl-info" /in/gl-info.c
 gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-vk-info" /in/vk-info.c
 python3 -IB /in/build_fonts.py /in/font-inputs "$runtime/share/fonts"

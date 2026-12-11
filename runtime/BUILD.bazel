@@ -1,8 +1,34 @@
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "raylib_library")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["packages.lock.json"])
+
+# The app lifecycle and media session client that both raylib patches include
+# at the end of rcore_drm.c (gizlet_app.h is its API).
+cc_library(
+    name = "gizlet_app_sources",
+    textual_hdrs = [
+        "gizlet_app.c",
+        "gizlet_app.h",
+    ],
+)
+
+# gizlet_app.c against a fake system UI service, on the computer running Bazel.
+cc_test(
+    name = "gizlet_app_test",
+    srcs = ["gizlet_app_test.c"],
+    copts = [
+        "-std=c11",
+        "-D_DEFAULT_SOURCE",
+        "-D_DARWIN_C_SOURCE",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    deps = [":gizlet_app_sources"],
+)
 
 # raylib 6.0 for DRM with OpenGL ES 3.0 on the runtime's Mesa. The launcher
 # links it, and existing apps can too (SONAME libraylib.so.600).

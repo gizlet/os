@@ -130,7 +130,7 @@ Install Bazel 9.3.3 on an Apple silicon Mac. No other build tools are needed. li
 ```sh
 bazel build --config=r36 //targets/sd_image/gameconsole/r36:gizlet-os-r36
 bazel test --config=r36 --test_output=errors //targets/sd_image/gameconsole/r36:image_test //targets/sd_image/gameconsole/r36:rootfs_test //targets/sd_image/gameconsole/r36:boot_test //targets/sd_image/gameconsole/r36:print_test //targets/sd_image/gameconsole/r36:inbox_test
-bazel test //devops/bazel/rockchip:runner_test //services/power:idle_test //services/power:lease_test
+bazel test //devops/bazel/rockchip:runner_test //services/power:idle_test //services/power:lease_test //runtime:gizlet_app_test
 ```
 
 The build produces one card image, `bazel-bin/targets/sd_image/gameconsole/r36/gizlet-os-r36.img`. The release workflow compresses this same image for distribution. The board guide covers [local images and display validation](boards/gameconsole/r36/README.md#local-images-and-display-validation).

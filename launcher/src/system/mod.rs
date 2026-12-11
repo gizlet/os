@@ -12,6 +12,9 @@ mod info;
 mod load;
 #[cfg(target_os = "linux")]
 mod linux;
+/// The backlight, for the system UI service's menu.
+#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+pub(crate) use linux::SysfsBacklight as Backlight;
 #[cfg(not(target_os = "linux"))]
 mod other;
 #[cfg(any(target_os = "linux", all(test, unix)))]

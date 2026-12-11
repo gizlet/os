@@ -502,17 +502,7 @@ pub fn asound_conf_content_with_mic(
             let sub = mic.substream;
             Some(format!(
                 "# Written by the Gizlet Launcher: sound captures from ATVV microphone.\n\
-                 pcm.gizlet_local_dmix {{\n\
-                     type dmix\n\
-                     ipc_key 4097\n\
-                     ipc_perm 0666\n\
-                     slave {{\n\
-                         pcm \"hw:0,0\"\n\
-                         rate 44100\n\
-                         channels 2\n\
-                         format S16_LE\n\
-                     }}\n\
-                 }}\n\
+                 {local}\
                  pcm.gizlet_local_play {{\n\
                      type plug\n\
                      slave.pcm \"gizlet_local_dmix\"\n\
@@ -521,7 +511,8 @@ pub fn asound_conf_content_with_mic(
                      type asym\n\
                      playback.pcm \"gizlet_local_play\"\n\
                      capture.pcm \"plughw:Loopback,1,{sub}\"\n\
-                 }}\n"
+                 }}\n",
+                local = crate::audio_route::onboard_dmix("gizlet_local_dmix")
             ))
         }
         (Some(mac), Some(mic)) => {
@@ -603,32 +594,33 @@ pub fn active_runtime_root(device_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Atomically writes `/run/gizlet-asound.conf` when `active_mac` is `Some`,
-/// or removes it when `None`.
+/// Atomically writes `/run/gizlet-asound.conf` for the speaker `active_mac`,
+/// or for onboard sound (mixed, see [`crate::audio_route`]) when `None`.
 pub fn sync_asound_conf_at(path: &Path, active_mac: Option<&str>) -> io::Result<()> {
     sync_asound_conf_with_mic_at(path, active_mac, None)
 }
 
-/// Atomically writes or removes `/run/gizlet-asound.conf` considering both a
-/// BlueALSA A2DP speaker and an ATVV wireless microphone.
+/// Atomically writes `/run/gizlet-asound.conf` considering both a BlueALSA
+/// A2DP speaker and an ATVV wireless microphone; with neither, onboard sound,
+/// mixed. A route the system UI service bridged to the same speaker (no
+/// microphone) is left as it is.
 pub fn sync_asound_conf_with_mic_at(
     path: &Path,
     active_mac: Option<&str>,
     mic: Option<&AtvvMicRoute>,
 ) -> io::Result<()> {
-    match asound_conf_content_with_mic(active_mac, mic) {
-        Some(content) => {
-            if fs::read_to_string(path).ok().as_deref() == Some(content.as_str()) {
-                return Ok(());
-            }
-            crate::write_atomic(path, content.as_bytes())
+    let existing = fs::read_to_string(path).ok();
+    if let (Some(mac), None) = (active_mac, mic) {
+        let bridged = crate::audio_route::Route::Bridged(mac.to_ascii_uppercase());
+        if crate::audio_route::read(existing.as_deref()) == bridged {
+            return Ok(());
         }
-        None => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        },
     }
+    let content = asound_conf_content_with_mic(active_mac, mic).unwrap_or_else(crate::audio_route::onboard);
+    if existing.as_deref() == Some(content.as_str()) {
+        return Ok(());
+    }
+    crate::write_atomic(path, content.as_bytes())
 }
 
 /// Returns true when sysfs reports at least one Bluetooth controller (`hci0`, ...).
@@ -692,7 +684,7 @@ pub fn choose_a2dp_pcm(pcms: &[BluealsaPcm], preferred_mac: Option<&str>, existi
 /// Returns true when Linux sysfs shows at least one active Bluetooth ACL link
 /// (`/sys/class/bluetooth/hciN:HANDLE`), avoiding `bluealsa-cli` forks when an
 /// onboard adapter is present but idle with zero connected Bluetooth devices.
-fn has_active_acl_link() -> bool {
+pub fn has_active_acl_link() -> bool {
     let Ok(entries) = fs::read_dir("/sys/class/bluetooth") else {
         return false;
     };
@@ -988,9 +980,13 @@ Device 55:66:77:88:99:00 (random)
         assert_eq!(parse_asound_conf_mac(&text).as_deref(), Some("AA:BB:CC:DD:EE:FF"));
 
         sync_asound_conf_at(&conf, None).unwrap();
-        assert!(!conf.exists());
-        // Removing again when absent is a no-op.
+        assert_eq!(fs::read_to_string(&conf).unwrap(), crate::audio_route::onboard(), "onboard sound is mixed, not unrouted");
+        // A route the system UI service bridged to the same speaker stays.
+        fs::write(&conf, crate::audio_route::bluetooth_bridged("aa:bb:cc:dd:ee:ff")).unwrap();
+        sync_asound_conf_at(&conf, Some("AA:BB:CC:DD:EE:FF")).unwrap();
+        assert!(fs::read_to_string(&conf).unwrap().starts_with(crate::audio_route::BRIDGE_MARKER));
         sync_asound_conf_at(&conf, None).unwrap();
+        assert_eq!(fs::read_to_string(&conf).unwrap(), crate::audio_route::onboard());
 
         let bluealsa = dir.join("bluealsa");
         let rt = dir.join("runtime1");

@@ -13,6 +13,13 @@
  *               key still the app's, as when a locked screen lights up.
  *   release     Back to the idle timer, as when the connection closes.
  *   sleep       Sleep now, as the launcher's Sleep does.
+ *   playing     Something plays in the background (the system UI service
+ *               holds this for the current media session). Besides the lease
+ *               above, nothing sleeps the device: idle, the power key and
+ *               Sleep turn the screen off instead, and a button press or the
+ *               power key lights it again. Volume keys keep working with the
+ *               screen off. Ignored while the battery is nearly empty.
+ *   not playing The flag set by `playing` is cleared; `release` clears it too.
  *
  * gizlet-power sends "power" while a lease takes the power key, and
  * "battery-low" when the battery is nearly empty, after which it drops every
@@ -26,7 +33,16 @@
 /* In order of how much they hold the device: combining takes the most. */
 enum lease { LEASE_NONE, LEASE_AWAKE, LEASE_LIT, LEASE_DARK };
 
-enum request { REQUEST_UNKNOWN, REQUEST_AWAKE, REQUEST_SCREEN_OFF, REQUEST_SCREEN_ON, REQUEST_RELEASE, REQUEST_SLEEP };
+enum request {
+    REQUEST_UNKNOWN,
+    REQUEST_AWAKE,
+    REQUEST_SCREEN_OFF,
+    REQUEST_SCREEN_ON,
+    REQUEST_RELEASE,
+    REQUEST_SLEEP,
+    REQUEST_PLAYING,
+    REQUEST_NOT_PLAYING,
+};
 
 /* Battery percentage at or below which the leases end. */
 #define LEASE_BATTERY_LOW 3
@@ -42,6 +58,7 @@ static inline enum request lease_parse(const char *line) {
     } words[] = {
         {"awake", REQUEST_AWAKE},     {"screen off", REQUEST_SCREEN_OFF}, {"screen on", REQUEST_SCREEN_ON},
         {"release", REQUEST_RELEASE}, {"sleep", REQUEST_SLEEP},
+        {"playing", REQUEST_PLAYING}, {"not playing", REQUEST_NOT_PLAYING},
     };
     for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
         if (strlen(words[i].word) == n && strncmp(line, words[i].word, n) == 0) return words[i].request;
@@ -63,6 +80,36 @@ static inline enum lease lease_apply(enum lease current, enum request request) {
     default:
         return current;
     }
+}
+
+/* Whether the connection plays after REQUEST: playing and its lease are apart,
+ * so `playing` leaves the lease, and the lease words leave `playing`. */
+static inline int lease_playing_apply(int playing, enum request request) {
+    switch (request) {
+    case REQUEST_PLAYING:
+        return 1;
+    case REQUEST_NOT_PLAYING:
+    case REQUEST_RELEASE:
+        return 0;
+    default:
+        return playing;
+    }
+}
+
+/* Whether a device with these keys is only volume keys (KEY_MUTE,
+ * KEY_VOLUMEDOWN, KEY_VOLUMEUP), which keep working with the screen off while
+ * something plays. KEYS is an EVIOCGBIT(EV_KEY) bitmap of SIZE bytes. */
+static inline int lease_volume_only(const unsigned char *keys, size_t size) {
+    int any = 0;
+    for (size_t byte = 0; byte < size; byte++) {
+        for (int bit = 0; bit < 8; bit++) {
+            if (!(keys[byte] & (1u << bit))) continue;
+            size_t code = byte * 8 + (size_t)bit;
+            if (code != 113 && code != 114 && code != 115) return 0;
+            any = 1;
+        }
+    }
+    return any;
 }
 
 static inline enum lease lease_combine(enum lease a, enum lease b) {

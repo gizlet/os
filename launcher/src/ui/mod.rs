@@ -4,6 +4,8 @@ mod art;
 mod carousel;
 mod chrome;
 mod home;
+#[cfg(unix)]
+mod now_playing;
 mod overlays;
 mod settings;
 mod store;
@@ -243,8 +245,13 @@ pub struct Ui {
     shelf_x: f32,
     /// Smoothly animated Dock focus yield (`0.0` = carousel focused, `1.0` = Dock focused).
     dock_yield: f32,
-    /// Smooth per-button magnetic spring lift (`0.0..=1.0`) for Home's 6 Dock buttons.
-    dock_lifts: [f32; 6],
+    /// Smooth magnetic spring lift (`0.0..=1.0`) of each kind of Home Dock button.
+    dock_lifts: [f32; HomeButton::COUNT],
+    /// How far the Now Playing page's list is scrolled down.
+    np_list_y: f32,
+    /// The Now Playing cover last looked for, and whether its file is there.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    np_art: Option<(String, bool)>,
     /// Shared-element Hero Morph transition between 3D carousel and `AppDetails`/`ServiceDetails`.
     hero_morph: Option<HeroMorph>,
     bg: chrome::BackgroundCache,
@@ -446,6 +453,7 @@ impl Ui {
             self.store_y.1,
             self.store_x,
             self.shots_x.to_bits(),
+            self.np_list_y,
         );
         p.theme.colors = theme::colors(app.settings.theme, app.kids);
         let key = (Some(app.page()), app.depth());
@@ -504,6 +512,10 @@ impl Ui {
             Page::Store => store::home(self, p, app, dt),
             Page::StoreDetail => store::detail(self, p, app, dt),
             Page::StoreSearch => store::search(self, p, app, dt),
+            #[cfg(unix)]
+            Page::NowPlaying => now_playing::draw(self, p, app, dt),
+            #[cfg(not(unix))]
+            Page::NowPlaying => {}
         }
 
         // Shared-element Hero Morph visual ribbon (0.24 s open / 0.20 s close, then clears).
@@ -576,6 +588,7 @@ impl Ui {
                 self.store_y.1,
                 self.store_x,
                 self.shots_x.to_bits(),
+                self.np_list_y,
             )
             || aura_moving
             || hero_moving
@@ -616,9 +629,11 @@ fn prewarm_visible_text(
                     }
                 }
             }
-            for btn in HomeButton::ALL {
+            for btn in app.dock() {
                 p.prewarm_text(app.t(btn.title()), 32.0, Weight::Display);
             }
+            #[cfg(unix)]
+            now_playing::prewarm(p, app);
         }
         Page::Kids => {
             let hello = T::KidsHello.fmt(app.lang(), &[&app.current_profile_label()]);
@@ -754,6 +769,11 @@ fn prewarm_visible_text(
         }
         Page::ButtonTest => {
             p.prewarm_text(app.t(T::TestTitle), 34.0, Weight::Display);
+        }
+        Page::NowPlaying => {
+            p.prewarm_text(app.t(T::NowPlaying), 34.0, Weight::Display);
+            #[cfg(unix)]
+            now_playing::prewarm(p, app);
         }
     }
     if let Some(d) = &app.dialog {

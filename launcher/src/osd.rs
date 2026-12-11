@@ -293,7 +293,7 @@ impl Canvas {
 /// Signed distance to an axis-aligned rounded rectangle centered at `(cx, cy)`
 /// with half-extents `(hx, hy)` and corner radius `r`.
 #[inline]
-fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+pub fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hx - r);
     let qy = (py - cy).abs() - (hy - r);
     let ox = qx.max(0.0);

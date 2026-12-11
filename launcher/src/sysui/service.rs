@@ -1,0 +1,2268 @@
+//! The system UI service's loop: one thread polls the two sockets, every input
+//! device and gizlet-power, and a second (in `volume_keys`) draws on the
+//! overlay. See [`super`] and the Launcher's README, "Background audio" and
+//! "System menu".
+
+use super::draw::Renderer;
+use super::menu::{self, Action, Context, Input, Menu};
+use crate::system::{Backlight, Level};
+use gizlet_launcher::audio_volume::{AudioVolume, VolumeLevel};
+use gizlet_launcher::volume_keys::{self, Feedback, JackSwitch, KeyAction, OsdController, VolumeState};
+use gizlet_device_input::{InputConfig, Pad, Raw};
+use gizlet_launcher::audio_route::{self, Route};
+use gizlet_launcher::bluetooth;
+use gizlet_launcher::osd::{Canvas, VolumeOsd};
+use gizlet_launcher::parental::Parental;
+use gizlet_launcher::system_ui::proto::{AppLine, Command, Commands, ControlLine, Lines, LINE_MAX};
+use gizlet_launcher::system_ui::avrcp::{self, Player, Request};
+use gizlet_launcher::system_ui::sessions::{Conn, Effect, Sessions, Source};
+use gizlet_launcher::system_ui::{self as sys, BACKGROUND_FILE, BACKGROUND_IDLE_LIMIT_SECS, HANDOFF_TIMEOUT_MS};
+use gizlet_launcher::{apps, profiles, settings};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long after starting the menu is drawn once ahead ([`Service::warm_menu`]).
+const WARM_AFTER: Duration = Duration::from_secs(3);
+/// How long after starting, and after losing the system bus, the AVRCP player connects.
+const AVRCP_AFTER: Duration = Duration::from_secs(2);
+const AVRCP_RETRY: Duration = Duration::from_secs(30);
+/// How often BlueALSA is asked whether the routed speaker is still there.
+const SPEAKER_CHECK_EVERY: Duration = Duration::from_secs(5);
+
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_ABS: u16 = 3;
+const EV_SW: u16 = 5;
+const SW_HEADPHONE_INSERT: u16 = 2;
+/// FN on the R36 family, and a gamepad's Guide button.
+const BTN_MODE: u16 = 0x13c;
+/// A controller's Guide button over Bluetooth (Xbox), which is Home as BTN_MODE is.
+const KEY_HOMEPAGE: u16 = 172;
+const KEY_A: u16 = 30;
+const KEY_NEXTSONG: u16 = 163;
+const KEY_PLAYPAUSE: u16 = 164;
+const KEY_PREVIOUSSONG: u16 = 165;
+const KEY_STOPCD: u16 = 166;
+const KEY_PLAYCD: u16 = 200;
+const KEY_PAUSECD: u16 = 201;
+const ABS_X: u16 = 0;
+const ABS_Y: u16 = 1;
+const ABS_Z: u16 = 2;
+const ABS_RX: u16 = 3;
+const ABS_RY: u16 = 4;
+const ABS_RZ: u16 = 5;
+const ABS_HAT0X: u16 = 0x10;
+const ABS_HAT0Y: u16 = 0x11;
+const ABS_COUNT: usize = 0x40;
+const KEY_BYTES: usize = 0x300 / 8;
+
+/// How long a direction is held before it repeats, then how often.
+const REPEAT_DELAY: Duration = Duration::from_millis(400);
+const REPEAT_EVERY: Duration = Duration::from_millis(110);
+/// How often FN is looked for in the controllers' key state ([`Service::probe_home`]).
+const PROBE_EVERY: Duration = Duration::from_millis(40);
+/// How far a stick goes before it counts as a direction in the menu.
+const STICK_DIRECTION: f32 = 0.6;
+/// The most an output buffer may hold before the other side counts as stuck.
+const OUT_MAX: usize = 256 * 1024;
+/// How often devices are looked for and the sound route checked.
+const TICK: Duration = Duration::from_secs(1);
+/// alsaloop may fail this many times in a minute before the bridge is given up.
+const BRIDGE_RETRIES: usize = 3;
+
+/// `_IOC(dir, 'E', nr, size)` for evdev.
+const fn ioc(dir: u64, nr: u64, size: u64) -> libc::c_ulong {
+    ((dir << 30) | (size << 16) | ((b'E' as u64) << 8) | nr) as libc::c_ulong
+}
+const EVIOCGRAB: libc::c_ulong = ioc(1, 0x90, 4);
+const EVIOCGKEY: libc::c_ulong = ioc(2, 0x18, KEY_BYTES as u64);
+const fn eviocgbit(ev: u64, len: u64) -> libc::c_ulong {
+    ioc(2, 0x20 + ev, len)
+}
+const fn eviocgabs(abs: u64) -> libc::c_ulong {
+    ioc(2, 0x40 + abs, std::mem::size_of::<libc::input_absinfo>() as u64)
+}
+const EVIOCGNAME: libc::c_ulong = ioc(2, 0x06, 64);
+
+/// Runs the service until it is stopped. VOLUME_DEVICE is the volume keys'
+/// event node when an older base system names it; otherwise the device called
+/// `gpio-keys-vol` is used.
+pub fn run(volume_device: Option<&str>) -> io::Result<()> {
+    let control_path = sys::control_socket();
+    if UnixStream::connect(&control_path).is_ok() {
+        eprintln!("system ui: already running");
+        return Ok(());
+    }
+    let app_path = sys::app_socket();
+    let app_listener = listen(&app_path, 0o666)?;
+    let control_listener = listen(&control_path, 0o600)?;
+    let mut service = Service::new(app_listener, control_listener, volume_device.map(PathBuf::from));
+    println!("system ui: listening on {} and {}", app_path.display(), control_path.display());
+    service.run()
+}
+
+fn listen(path: &Path, mode: u32) -> io::Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let _ = fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Lines out to a peer, written as the socket takes them.
+#[derive(Default)]
+struct Out(Vec<u8>);
+
+impl Out {
+    /// False when the peer stopped reading or is gone.
+    fn send(&mut self, stream: &mut UnixStream, line: &str) -> bool {
+        if line.len() + 1 > LINE_MAX && !line.starts_with("sessions ") {
+            return true;
+        }
+        self.0.extend_from_slice(line.as_bytes());
+        self.0.push(b'\n');
+        self.0.len() <= OUT_MAX && self.flush(stream)
+    }
+
+    fn flush(&mut self, stream: &mut UnixStream) -> bool {
+        while !self.0.is_empty() {
+            match stream.write(&self.0) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    self.0.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Reads what arrived on STREAM; `None` when it closed.
+fn read_lines(stream: &mut UnixStream, lines: &mut Lines) -> Option<Vec<String>> {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => got.extend(lines.push(&buf[..n])),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Some(got),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// A connection on `app.sock`.
+struct AppConn {
+    stream: UnixStream,
+    lines: Lines,
+    out: Out,
+    /// The app or service it belongs to; `None` for other programs (the
+    /// Launcher's own raylib), which only hear focus.
+    id: Option<String>,
+    source: Source,
+    /// The process at the other end, to know it later if not now.
+    pid: Option<u32>,
+    other_audio: Option<bool>,
+}
+
+/// A connection on `system-ui.sock`.
+struct ControlConn {
+    stream: UnixStream,
+    lines: Lines,
+    out: Out,
+    /// Wants `sessions` lines.
+    watch: bool,
+    /// The app this `gizlet run` supervises, its PID, and when it said so (for nesting order).
+    supervises: Option<(String, u32, u64)>,
+}
+
+/// An app in the background.
+#[derive(Clone, Debug, PartialEq)]
+struct Background {
+    id: String,
+    pid: u32,
+    idle_since: Option<Instant>,
+}
+
+/// A hand-off waiting for the app's answer.
+enum Handoff {
+    /// The app was asked to go to the background for the supervisor on `control`.
+    ToBackground { id: String, pid: u32, app: Conn, control: u64, deadline: Instant },
+    /// The app was asked to come forward for the supervisor on `control`.
+    ToForeground { id: String, pid: u32, app: Conn, control: u64, deadline: Instant },
+}
+
+/// The FN menu while it is up.
+struct OpenMenu {
+    menu: Menu,
+    ctx: Context,
+}
+
+/// One input device.
+struct Device {
+    file: File,
+    path: PathBuf,
+    gamepad: bool,
+    keyboard: bool,
+    switch: bool,
+    volume: bool,
+    abs: Vec<(u16, i32, i32)>,
+    pad: Pad,
+    keys: u128,
+    grabbed: bool,
+    /// It has Home: `Some(true)` when its KEY_HOMEPAGE is Home too, as on a
+    /// controller but not on a keyboard.
+    home: Option<bool>,
+    /// Home is down, as the device's events said.
+    home_down: bool,
+    /// Home was down in the key state at the last probe.
+    probe_down: bool,
+    /// A second handle on the device, only to ask which keys are down:
+    /// `EVIOCGKEY` drops the asker's own key events not read yet.
+    probe: Option<File>,
+    /// Its axes when the service grabbed it.
+    seen: Vec<(u16, i32)>,
+    /// The keys down when the service grabbed it.
+    held_at_grab: Vec<u16>,
+    /// Home presses the service sent itself on letting go, not to act on.
+    skip_home: u8,
+}
+
+/// What the input devices asked for in one read.
+#[derive(Default)]
+struct Events {
+    fn_pressed: bool,
+    volume: Vec<KeyAction>,
+    media: Vec<u16>,
+    jack: Option<bool>,
+    changed: bool,
+}
+
+struct Service {
+    app_listener: UnixListener,
+    control_listener: UnixListener,
+    apps: HashMap<Conn, AppConn>,
+    controls: HashMap<u64, ControlConn>,
+    next_conn: u64,
+    sessions: Sessions,
+    background: Option<Background>,
+    handoff: Option<Handoff>,
+    kids: bool,
+    volumes: Volumes,
+    power: Power,
+    route: RouteWatch,
+    devices: Vec<Device>,
+    volume_device: Option<PathBuf>,
+    devices_scanned: Option<(Instant, Option<std::time::SystemTime>)>,
+    config: InputConfig,
+    menu: Option<OpenMenu>,
+    held: [bool; 6],
+    repeat_at: Option<Instant>,
+    ungrab: bool,
+    osd: Option<OsdController>,
+    renderer: Renderer,
+    /// The last two frames given to the overlay; the older is free to draw on again.
+    canvases: VecDeque<Arc<Canvas>>,
+    /// When to draw the menu once unseen, so its first opening is quick.
+    warm_at: Option<Instant>,
+    /// When to look for FN in the controllers' key state next.
+    probe_at: Instant,
+    /// The player Bluetooth devices control and show, once on the system bus.
+    avrcp: Option<Player>,
+    /// When to connect it next.
+    avrcp_at: Instant,
+    volume_state: VolumeState,
+    mixer: Option<AudioVolume>,
+    backlight: Option<Backlight>,
+    jack: JackSwitch,
+    feedback: Option<Feedback>,
+    /// Where the Launcher's volume slider sends `U`, `D` and `M`.
+    volume_commands: Option<std::os::unix::net::UnixDatagram>,
+    last_tick: Instant,
+    dirty: bool,
+    published: String,
+}
+
+impl Service {
+    fn new(app_listener: UnixListener, control_listener: UnixListener, volume_device: Option<PathBuf>) -> Service {
+        let mut service = Service {
+            app_listener,
+            control_listener,
+            apps: HashMap::new(),
+            controls: HashMap::new(),
+            next_conn: 1,
+            sessions: Sessions::default(),
+            background: None,
+            handoff: None,
+            kids: false,
+            volumes: Volumes::load(),
+            power: Power::default(),
+            route: RouteWatch::default(),
+            devices: Vec::new(),
+            volume_device,
+            devices_scanned: None,
+            config: input_config(),
+            menu: None,
+            held: [false; 6],
+            repeat_at: None,
+            ungrab: false,
+            osd: OsdController::spawn(),
+            renderer: Renderer::new(),
+            canvases: VecDeque::new(),
+            warm_at: Some(Instant::now() + WARM_AFTER),
+            probe_at: Instant::now(),
+            avrcp: None,
+            avrcp_at: Instant::now() + AVRCP_AFTER,
+            volume_state: VolumeState::default(),
+            mixer: None,
+            backlight: Backlight::detect().ok(),
+            jack: JackSwitch::default(),
+            feedback: Feedback::new().ok(),
+            volume_commands: volume_keys::bind_cmd_socket(),
+            last_tick: Instant::now() - TICK,
+            dirty: true,
+            published: String::new(),
+        };
+        service.kids = kids_profile();
+        service.background = restore_background();
+        if let Some(background) = &service.background {
+            println!("system ui: {} is in the background (pid {})", background.id, background.pid);
+        }
+        service
+    }
+
+    fn run(&mut self) -> io::Result<()> {
+        loop {
+            self.scan_devices(false);
+            let mut fds = Vec::new();
+            fds.push(pollfd(self.app_listener.as_raw_fd()));
+            fds.push(pollfd(self.control_listener.as_raw_fd()));
+            let app_ids: Vec<Conn> = self.apps.keys().copied().collect();
+            for id in &app_ids {
+                let conn = &self.apps[id];
+                fds.push(libc::pollfd {
+                    fd: conn.stream.as_raw_fd(),
+                    events: libc::POLLIN | if conn.out.0.is_empty() { 0 } else { libc::POLLOUT },
+                    revents: 0,
+                });
+            }
+            let control_ids: Vec<u64> = self.controls.keys().copied().collect();
+            for id in &control_ids {
+                let conn = &self.controls[id];
+                fds.push(libc::pollfd {
+                    fd: conn.stream.as_raw_fd(),
+                    events: libc::POLLIN | if conn.out.0.is_empty() { 0 } else { libc::POLLOUT },
+                    revents: 0,
+                });
+            }
+            let devices_at = fds.len();
+            for device in &self.devices {
+                fds.push(pollfd(device.file.as_raw_fd()));
+            }
+            let power_at = fds.len();
+            if let Some(stream) = &self.power.stream {
+                fds.push(pollfd(stream.as_raw_fd()));
+            }
+            let commands_at = fds.len();
+            if let Some(socket) = &self.volume_commands {
+                fds.push(pollfd(socket.as_raw_fd()));
+            }
+            let avrcp_at = fds.len();
+            if let Some(player) = &self.avrcp {
+                fds.push(pollfd(player.fd()));
+            }
+            let timeout = self.timeout();
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout.as_millis().min(1000) as i32) };
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            let ready = |i: usize| fds.get(i).is_some_and(|f| f.revents != 0);
+            if ready(0) {
+                self.accept_apps();
+            }
+            if ready(1) {
+                self.accept_controls();
+            }
+            for (i, id) in app_ids.iter().enumerate() {
+                if ready(2 + i) {
+                    self.read_app(*id);
+                }
+            }
+            for (i, id) in control_ids.iter().enumerate() {
+                if ready(2 + app_ids.len() + i) {
+                    self.read_control(*id);
+                }
+            }
+            let device_ready: Vec<bool> = (0..self.devices.len()).map(|i| ready(devices_at + i)).collect();
+            let events = self.read_devices(&device_ready);
+            self.handle_events(events);
+            if self.volume_commands.is_some() && ready(commands_at) {
+                let mut actions = Vec::new();
+                let mut buf = [0u8; 64];
+                while let Some(Ok(n)) = self.volume_commands.as_ref().map(|s| s.recv(&mut buf)) {
+                    actions.extend(buf[..n].iter().copied().filter_map(volume_keys::cmd_action));
+                }
+                if !actions.is_empty() {
+                    self.change_volume(&actions);
+                }
+            }
+            if self.avrcp.is_some() && ready(avrcp_at) {
+                self.read_avrcp();
+            }
+            if ready(power_at) && self.power.stream.is_some() && self.power.read() {
+                println!("system ui: battery low, pausing playback");
+                self.pause_playing();
+            }
+            self.probe_home();
+            self.tick();
+            self.publish();
+        }
+    }
+
+    fn timeout(&self) -> Duration {
+        let mut wait = TICK.saturating_sub(self.last_tick.elapsed());
+        if let Some(at) = self.repeat_at {
+            wait = wait.min(at.saturating_duration_since(Instant::now()));
+        }
+        if let Some(Handoff::ToBackground { deadline, .. } | Handoff::ToForeground { deadline, .. }) = &self.handoff {
+            wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+        }
+        if self.ungrab {
+            wait = wait.min(Duration::from_millis(30));
+        }
+        if self.probing() {
+            wait = wait.min(self.probe_at.saturating_duration_since(Instant::now()));
+        }
+        wait
+    }
+
+    /// Whether FN is looked for in the controllers' key state: an app is in
+    /// front that the service took FN from, and the menu is closed.
+    fn probing(&self) -> bool {
+        self.menu.is_none() && self.controls.values().any(|c| c.supervises.is_some()) && self.menu_capable()
+    }
+
+    /// An app that takes a controller for itself (`EVIOCGRAB`) keeps FN's
+    /// presses from the service, which then sees FN only in the controller's
+    /// key state. As the menu could not have the controls either, FN ends
+    /// such an app, as it did before the system menu.
+    fn probe_home(&mut self) {
+        let now = Instant::now();
+        if now < self.probe_at || !self.probing() {
+            return;
+        }
+        self.probe_at = now + PROBE_EVERY;
+        let mut events = Events::default();
+        let mut missed = false;
+        for device in &mut self.devices {
+            let Some(held) = device.home_held() else { continue };
+            if !held {
+                device.home_down = false;
+                device.probe_down = false;
+                continue;
+            }
+            if device.probe_down || device.home_down {
+                device.probe_down = true;
+                continue;
+            }
+            device.probe_down = true;
+            // A press after the last read shows in the key state first.
+            device.read(&mut events);
+            missed |= !device.home_down;
+        }
+        let pressed = events.fn_pressed;
+        self.handle_events(events);
+        if missed && !pressed && self.menu.is_none() {
+            if let Some((conn, id, _)) = self.supervisors().pop() {
+                println!("system ui: FN while {id} holds the controller to itself, ending it");
+                self.send_control(conn, "exit");
+            }
+        }
+    }
+
+    fn conn_id(&mut self) -> u64 {
+        self.next_conn += 1;
+        self.next_conn
+    }
+
+    // ---------------------------------------------------------------- app.sock
+
+    fn accept_apps(&mut self) {
+        while let Ok((stream, _)) = self.app_listener.accept() {
+            if stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let conn = self.conn_id();
+            let pid = peer_pid(&stream);
+            let unit = pid.and_then(|pid| unit_of(pid).or_else(|| self.supervised(pid)));
+            let mut app = AppConn {
+                stream,
+                lines: Lines::default(),
+                out: Out::default(),
+                id: unit.as_ref().map(|(id, _)| id.clone()),
+                source: unit.as_ref().map_or(Source::App, |(_, source)| *source),
+                pid,
+                other_audio: None,
+            };
+            if let (Some((id, source)), Some(pid)) = (&unit, pid) {
+                self.sessions.connect(conn, id, *source, pid);
+                let volume = f32::from(self.volumes.get(id)) / 100.0;
+                app.out.send(&mut app.stream, &format!("volume {volume:.2}"));
+                if self.menu.is_some() && *source == Source::App && self.foreground_ids().contains(id) {
+                    app.out.send(&mut app.stream, "focus off");
+                }
+            }
+            self.apps.insert(conn, app);
+            self.dirty = true;
+        }
+    }
+
+    /// Knows connections from app ID's process group that came before its
+    /// supervisor said it runs (an app without a scope that connected at once).
+    fn identify_late(&mut self, id: &str, group: u32) {
+        let late: Vec<(Conn, u32)> = self
+            .apps
+            .iter()
+            .filter(|(_, a)| a.id.is_none())
+            .filter_map(|(c, a)| a.pid.filter(|pid| unsafe { libc::getpgid(*pid as libc::pid_t) } == group as i32).map(|pid| (*c, pid)))
+            .collect();
+        for (conn, pid) in late {
+            self.sessions.connect(conn, id, Source::App, pid);
+            let volume = f32::from(self.volumes.get(id)) / 100.0;
+            if let Some(app) = self.apps.get_mut(&conn) {
+                app.id = Some(id.to_string());
+                app.source = Source::App;
+            }
+            self.send_app(conn, &format!("volume {volume:.2}"));
+        }
+    }
+
+    /// The app a supervisor runs, when PID is in its process group (no scope).
+    fn supervised(&self, pid: u32) -> Option<(String, Source)> {
+        let group = unsafe { libc::getpgid(pid as libc::pid_t) };
+        if group <= 0 {
+            return None;
+        }
+        let from_supervisor = self.controls.values().filter_map(|c| c.supervises.as_ref()).find(|(_, p, _)| *p as i32 == group);
+        let from_background = self.background.as_ref().filter(|b| b.pid as i32 == group).map(|b| (b.id.clone(), b.pid, 0));
+        from_supervisor.cloned().or(from_background).map(|(id, _, _)| (id, Source::App))
+    }
+
+    fn read_app(&mut self, conn: Conn) {
+        let Some(app) = self.apps.get_mut(&conn) else { return };
+        if !app.out.flush(&mut app.stream) {
+            self.drop_app(conn);
+            return;
+        }
+        let Some(lines) = read_lines(&mut app.stream, &mut app.lines) else {
+            self.drop_app(conn);
+            return;
+        };
+        for line in lines {
+            self.app_line(conn, &line);
+        }
+    }
+
+    fn drop_app(&mut self, conn: Conn) {
+        self.apps.remove(&conn);
+        if self.sessions.disconnect(conn).is_some() {
+            self.dirty = true;
+        }
+        let failed = match &self.handoff {
+            Some(Handoff::ToBackground { app, .. } | Handoff::ToForeground { app, .. }) => *app == conn,
+            None => false,
+        };
+        if failed {
+            self.handoff_failed();
+        }
+    }
+
+    fn send_app(&mut self, conn: Conn, line: &str) {
+        let Some(app) = self.apps.get_mut(&conn) else { return };
+        if !app.out.send(&mut app.stream, line) {
+            self.drop_app(conn);
+        }
+    }
+
+    fn app_line(&mut self, conn: Conn, line: &str) {
+        let Some(line) = AppLine::parse(line) else { return };
+        match line {
+            AppLine::BackgroundOk => {
+                if matches!(&self.handoff, Some(Handoff::ToBackground { app, .. }) if *app == conn) {
+                    self.went_to_background();
+                }
+            }
+            AppLine::ForegroundOk => {
+                if matches!(&self.handoff, Some(Handoff::ToForeground { app, .. }) if *app == conn) {
+                    self.came_forward();
+                }
+            }
+            line => {
+                if self.sessions.get(conn).is_none() {
+                    return;
+                }
+                for Effect::Send(to, text) in self.sessions.apply(conn, line, Instant::now()) {
+                    self.send_app(to, &text);
+                }
+                self.dirty = true;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- system-ui.sock
+
+    fn accept_controls(&mut self) {
+        while let Ok((stream, _)) = self.control_listener.accept() {
+            if stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let conn = self.conn_id();
+            self.controls.insert(conn, ControlConn { stream, lines: Lines::default(), out: Out::default(), watch: false, supervises: None });
+        }
+    }
+
+    fn read_control(&mut self, conn: u64) {
+        let Some(control) = self.controls.get_mut(&conn) else { return };
+        if !control.out.flush(&mut control.stream) {
+            self.drop_control(conn);
+            return;
+        }
+        let Some(lines) = read_lines(&mut control.stream, &mut control.lines) else {
+            self.drop_control(conn);
+            return;
+        };
+        for line in lines {
+            if let Some(line) = ControlLine::parse(&line) {
+                self.control_line(conn, line);
+            }
+        }
+    }
+
+    fn drop_control(&mut self, conn: u64) {
+        self.controls.remove(&conn);
+        if matches!(&self.handoff, Some(Handoff::ToForeground { control, .. }) if *control == conn) {
+            // The supervisor gave up waiting: the app stays in the background.
+            self.handoff = None;
+        }
+        self.dirty = true;
+    }
+
+    fn send_control(&mut self, conn: u64, line: &str) {
+        let Some(control) = self.controls.get_mut(&conn) else { return };
+        if !control.out.send(&mut control.stream, line) {
+            self.drop_control(conn);
+        }
+    }
+
+    fn control_line(&mut self, conn: u64, line: ControlLine) {
+        match line {
+            ControlLine::Run { id, pid } => {
+                self.next_conn += 1;
+                let order = self.next_conn;
+                if let Some(control) = self.controls.get_mut(&conn) {
+                    control.supervises = Some((id.clone(), pid, order));
+                }
+                // An app started afresh while an older copy waits in the background.
+                if self.background.as_ref().is_some_and(|b| b.id == id && b.pid != pid) {
+                    let old = self.background.take().unwrap();
+                    self.stop_app(&old.id, old.pid);
+                }
+                let owns = self.menu_capable();
+                self.send_control(conn, if owns { "fn 1" } else { "fn 0" });
+                self.identify_late(&id, pid);
+                self.dirty = true;
+            }
+            ControlLine::Done => {
+                if let Some(control) = self.controls.get_mut(&conn) {
+                    control.supervises = None;
+                }
+                self.dirty = true;
+            }
+            ControlLine::Resume(id) => self.resume(conn, &id),
+            ControlLine::StopBackground => self.stop_background(conn, None, "for another profile"),
+            // A heavy app in the background itself comes forward instead.
+            ControlLine::MakeRoom(heavy) => self.stop_background(conn, Some(&heavy), "for a heavy app"),
+            ControlLine::Home => {
+                let ok = self.can_go_home();
+                self.to_background();
+                self.send_control(conn, if ok { "ok" } else { "no" });
+            }
+            ControlLine::Watch => {
+                if let Some(control) = self.controls.get_mut(&conn) {
+                    control.watch = true;
+                }
+                let line = self.sessions_line();
+                self.send_control(conn, &line);
+            }
+            ControlLine::Kids(kids) => {
+                if self.kids != kids {
+                    self.kids = kids;
+                    self.dirty = true;
+                }
+            }
+            ControlLine::Close(id) => self.close(&id),
+            ControlLine::Command(id, command) => self.command(&id, command),
+            ControlLine::Volume(id, volume) => self.set_music_volume(&id, volume),
+        }
+    }
+
+    /// Ends the app in the background, unless it is KEEP, and tells CONN which went.
+    fn stop_background(&mut self, conn: u64, keep: Option<&str>, why: &str) {
+        let Some(background) = self.background.take_if(|b| Some(b.id.as_str()) != keep) else {
+            self.send_control(conn, "ok");
+            return;
+        };
+        println!("system ui: stopping {} in the background {why}", background.id);
+        self.stop_app(&background.id, background.pid);
+        self.forget_background();
+        self.send_control(conn, &format!("stopped {}", background.id));
+    }
+
+    /// The supervisors, outermost first.
+    fn supervisors(&self) -> Vec<(u64, String, u32)> {
+        let mut list: Vec<(u64, String, u32, u64)> = self
+            .controls
+            .iter()
+            .filter_map(|(conn, c)| c.supervises.as_ref().map(|(id, pid, order)| (*conn, id.clone(), *pid, *order)))
+            .collect();
+        list.sort_by_key(|s| s.3);
+        list.into_iter().map(|(conn, id, pid, _)| (conn, id, pid)).collect()
+    }
+
+    fn foreground_ids(&self) -> Vec<String> {
+        self.supervisors().into_iter().map(|(_, id, _)| id).collect()
+    }
+
+    fn app_conn(&self, id: &str) -> Option<Conn> {
+        self.apps.iter().filter(|(_, a)| a.id.as_deref() == Some(id) && a.source == Source::App).map(|(c, _)| *c).max()
+    }
+
+    // ------------------------------------------------------------- background
+
+    /// 「回主页，继续播放」 can be offered: one app in front, declaring background
+    /// audio, with a session that plays, and not in kids mode.
+    fn can_go_home(&self) -> bool {
+        let supervisors = self.supervisors();
+        let [(_, id, _)] = supervisors.as_slice() else { return false };
+        !self.kids
+            && self.handoff.is_none()
+            && declares_background_audio(id)
+            && self.sessions.by_id(id).is_some_and(|s| s.playing() && s.source == Source::App)
+            && self.app_conn(id).is_some()
+    }
+
+    fn to_background(&mut self) {
+        if !self.can_go_home() {
+            return;
+        }
+        let supervisors = self.supervisors();
+        let (control, id, pid) = supervisors[0].clone();
+        let Some(app) = self.app_conn(&id) else { return };
+        if let Some(old) = self.background.take() {
+            println!("system ui: {} leaves the background for {id}", old.id);
+            self.send_session(&old.id, Command::Stop);
+            self.stop_app(&old.id, old.pid);
+        }
+        println!("system ui: sending {id} to the background");
+        self.handoff = Some(Handoff::ToBackground {
+            id,
+            pid,
+            app,
+            control,
+            deadline: Instant::now() + Duration::from_millis(HANDOFF_TIMEOUT_MS),
+        });
+        self.send_app(app, "background");
+    }
+
+    fn went_to_background(&mut self) {
+        let Some(Handoff::ToBackground { id, pid, control, .. }) = self.handoff.take() else { return };
+        println!("system ui: {id} plays in the background");
+        set_oom_score(pid, 900);
+        let _ = write_file(Path::new(BACKGROUND_FILE), &format!("{id} {pid}\n"));
+        self.background = Some(Background { id, pid, idle_since: None });
+        self.send_control(control, "home");
+        self.dirty = true;
+    }
+
+    /// `gizlet run ID` asks first: if ID is in the background, it comes forward.
+    fn resume(&mut self, control: u64, id: &str) {
+        let Some(background) = self.background.clone().filter(|b| b.id == id) else {
+            self.send_control(control, "no");
+            return;
+        };
+        let Some(app) = self.app_conn(id) else {
+            // Not connected: it cannot be told to come forward.
+            println!("system ui: {id} in the background does not answer; ending it");
+            self.stop_app(id, background.pid);
+            kill_group(background.pid, libc::SIGKILL);
+            self.forget_background();
+            self.send_control(control, "no");
+            return;
+        };
+        println!("system ui: bringing {id} forward");
+        self.handoff = Some(Handoff::ToForeground {
+            id: id.to_string(),
+            pid: background.pid,
+            app,
+            control,
+            deadline: Instant::now() + Duration::from_millis(HANDOFF_TIMEOUT_MS),
+        });
+        self.send_app(app, "foreground");
+    }
+
+    fn came_forward(&mut self) {
+        let Some(Handoff::ToForeground { id, pid, control, .. }) = self.handoff.take() else { return };
+        println!("system ui: {id} is in front again");
+        set_oom_score(pid, 0);
+        self.forget_background();
+        self.send_control(control, &format!("resumed {pid}"));
+    }
+
+    fn handoff_failed(&mut self) {
+        match self.handoff.take() {
+            Some(Handoff::ToBackground { id, pid, .. }) => {
+                println!("system ui: {id} did not go to the background; ending it");
+                self.stop_app(&id, pid);
+            }
+            Some(Handoff::ToForeground { id, pid, control, .. }) => {
+                println!("system ui: {id} did not come forward; ending it");
+                self.stop_app(&id, pid);
+                kill_group(pid, libc::SIGKILL);
+                self.forget_background();
+                self.send_control(control, "no");
+            }
+            None => {}
+        }
+    }
+
+    fn forget_background(&mut self) {
+        self.background = None;
+        let _ = fs::remove_file(BACKGROUND_FILE);
+        self.dirty = true;
+    }
+
+    /// Ends app ID: its scope stops (SIGTERM, then SIGKILL 3 s later).
+    fn stop_app(&mut self, id: &str, pid: u32) {
+        let scope = format!("gizlet-app-{id}.scope");
+        let in_scope = fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|text| text.contains(&scope));
+        if in_scope {
+            let _ = std::process::Command::new("systemctl")
+                .args(["stop", "--no-block", &scope])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .map(|mut child| std::thread::spawn(move || child.wait()));
+        } else {
+            kill_group(pid, libc::SIGTERM);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(3));
+                kill_group(pid, libc::SIGKILL);
+            });
+        }
+    }
+
+    fn close(&mut self, id: &str) {
+        if let Some(background) = self.background.clone().filter(|b| b.id == id) {
+            println!("system ui: closing {id} in the background");
+            self.send_session(id, Command::Stop);
+            self.stop_app(id, background.pid);
+            self.forget_background();
+        } else {
+            self.send_session(id, Command::Stop);
+        }
+    }
+
+    // -------------------------------------------------------------- sessions
+
+    fn command(&mut self, id: &str, command: Command) {
+        let accepted = self.sessions.by_id(id).is_some_and(|s| s.accepts(command) || matches!(command, Command::Stop));
+        if accepted {
+            self.send_session(id, command);
+        }
+    }
+
+    fn send_session(&mut self, id: &str, command: Command) {
+        if let Some(conn) = self.sessions.by_id(id).map(|s| s.conn) {
+            self.send_app(conn, &command.line());
+        }
+    }
+
+    fn pause_playing(&mut self) {
+        let playing: Vec<Conn> = self.sessions.all().filter(|s| s.playing()).map(|s| s.conn).collect();
+        for conn in playing {
+            self.send_app(conn, "pause");
+        }
+    }
+
+    fn set_music_volume(&mut self, id: &str, volume: u8) {
+        self.volumes.set(id, volume.min(100));
+        let line = format!("volume {:.2}", f32::from(volume.min(100)) / 100.0);
+        let conns: Vec<Conn> = self.apps.iter().filter(|(_, a)| a.id.as_deref() == Some(id)).map(|(c, _)| *c).collect();
+        for conn in conns {
+            self.send_app(conn, &line);
+        }
+        self.dirty = true;
+    }
+
+    /// Connects the AVRCP player when it is time, and keeps it looking for adapters.
+    fn keep_avrcp(&mut self, now: Instant) {
+        if let Some(player) = self.avrcp.as_mut() {
+            if let Err(error) = player.tick(now) {
+                self.lose_avrcp(&error);
+            }
+            return;
+        }
+        if now < self.avrcp_at {
+            return;
+        }
+        self.avrcp_at = now + AVRCP_RETRY;
+        match Player::connect() {
+            Ok(player) => {
+                self.avrcp = Some(player);
+                self.dirty = true;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("system ui: AVRCP: {error}"),
+        }
+    }
+
+    fn lose_avrcp(&mut self, error: &io::Error) {
+        eprintln!("system ui: AVRCP: {error}");
+        self.avrcp = None;
+        self.avrcp_at = Instant::now() + AVRCP_RETRY;
+    }
+
+    /// The buttons Bluetooth headphones and car stereos sent.
+    fn read_avrcp(&mut self) {
+        let Some(player) = self.avrcp.as_mut() else { return };
+        match player.read() {
+            Ok(requests) => {
+                for request in requests {
+                    let Some(current) = self.sessions.current() else { continue };
+                    let id = current.id.clone();
+                    let command = match request {
+                        Request::Toggle => current.toggle(),
+                        Request::Command(command) => command,
+                    };
+                    self.command(&id, command);
+                }
+            }
+            Err(error) => self.lose_avrcp(&error),
+        }
+    }
+
+    /// What the AVRCP player shows: the current session.
+    fn avrcp_track(&self) -> avrcp::Track {
+        let Some(session) = self.sessions.current() else { return avrcp::Track::default() };
+        avrcp::Track {
+            title: session.title.clone(),
+            artist: session.artist.clone(),
+            album: session.album.clone(),
+            duration: session.duration,
+            position: session.position_now(Instant::now()).unwrap_or(0.0),
+            state: session.state,
+            commands: session.commands,
+        }
+    }
+
+    fn media_key(&mut self, code: u16) {
+        let Some(current) = self.sessions.current() else { return };
+        let id = current.id.clone();
+        let command = match code {
+            KEY_PLAYPAUSE | KEY_PLAYCD => current.toggle(),
+            KEY_PAUSECD => Command::Pause,
+            KEY_NEXTSONG => Command::Next,
+            KEY_PREVIOUSSONG => Command::Previous,
+            KEY_STOPCD => Command::Stop,
+            _ => return,
+        };
+        self.command(&id, command);
+    }
+
+    fn sessions_line(&self) -> String {
+        let background = self.background.as_ref().map(|b| b.id.as_str());
+        let kids = self.kids;
+        let json = if kids {
+            serde_json::json!({ "background": background, "sessions": [] })
+        } else {
+            self.sessions.to_json(background, |id| self.volumes.get(id), Instant::now())
+        };
+        format!("sessions {json}")
+    }
+
+    /// Tells everyone what changed since the last time.
+    fn publish(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        self.power.sync(self.sessions.any_playing());
+        let track = self.avrcp_track();
+        if let Some(Err(error)) = self.avrcp.as_mut().map(|player| player.show(track)) {
+            self.lose_avrcp(&error);
+        }
+        let conns: Vec<Conn> = self.apps.keys().copied().collect();
+        for conn in conns {
+            let other = self.sessions.other_playing(conn);
+            let Some(app) = self.apps.get_mut(&conn) else { continue };
+            if app.id.is_some() && app.other_audio != Some(other) {
+                app.other_audio = Some(other);
+                let line = if other { "other-audio on" } else { "other-audio off" };
+                if !app.out.send(&mut app.stream, line) {
+                    self.drop_app(conn);
+                }
+            }
+        }
+        let line = self.sessions_line();
+        if line != self.published {
+            self.published = line.clone();
+            let watchers: Vec<u64> = self.controls.iter().filter(|(_, c)| c.watch).map(|(id, _)| *id).collect();
+            for conn in watchers {
+                self.send_control(conn, &line);
+            }
+        }
+        if self.menu.is_some() {
+            self.refresh_menu();
+        }
+    }
+
+    // ------------------------------------------------------------------ ticks
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let deadline = match &self.handoff {
+            Some(Handoff::ToBackground { deadline, .. } | Handoff::ToForeground { deadline, .. }) => Some(*deadline),
+            None => None,
+        };
+        if deadline.is_some_and(|d| now >= d) {
+            self.handoff_failed();
+        }
+        if self.ungrab {
+            self.try_ungrab();
+        }
+        if self.warm_at.is_some_and(|at| now >= at) {
+            self.warm_menu();
+        }
+        if let Some(at) = self.repeat_at.filter(|at| now >= *at) {
+            let _ = at;
+            self.repeat_at = Some(now + REPEAT_EVERY);
+            for (i, input) in [Input::Up, Input::Down, Input::Left, Input::Right].into_iter().enumerate() {
+                if self.held[i] {
+                    self.menu_input(input);
+                }
+            }
+        }
+        if now.duration_since(self.last_tick) < TICK {
+            return;
+        }
+        self.last_tick = now;
+        self.keep_avrcp(now);
+        self.check_background(now);
+        if let Some((old, new)) = self.route.tick() {
+            self.route_changed(old, new);
+        }
+        self.power.reconnect();
+        self.dirty |= self.power.stream.is_some() && self.power.sent.is_none();
+    }
+
+    fn check_background(&mut self, now: Instant) {
+        let Some(background) = self.background.clone() else { return };
+        if !Path::new(&format!("/proc/{}", background.pid)).exists() {
+            println!("system ui: {} in the background has ended", background.id);
+            self.forget_background();
+            return;
+        }
+        let playing = self.sessions.by_id(&background.id).is_some_and(|s| s.playing());
+        let Some(kept) = self.background.as_mut() else { return };
+        if playing {
+            kept.idle_since = None;
+            return;
+        }
+        let since = *kept.idle_since.get_or_insert(now);
+        if now.duration_since(since) >= idle_limit() {
+            let background = self.background.take().unwrap();
+            println!("system ui: {} was paused in the background too long; ending it", background.id);
+            self.stop_app(&background.id, background.pid);
+            self.forget_background();
+        }
+    }
+
+    fn route_changed(&mut self, old: Route, new: Route) {
+        let speaker = |r: &Route| match r {
+            Route::Bluetooth(mac) | Route::Bridged(mac) => Some(mac.clone()),
+            _ => None,
+        };
+        if speaker(&old).is_some() && speaker(&old) != speaker(&new) {
+            println!("system ui: the Bluetooth speaker went away, pausing playback");
+            self.pause_playing();
+        }
+        self.broadcast_output();
+    }
+
+    fn broadcast_output(&mut self) {
+        let conns: Vec<Conn> = self.apps.iter().filter(|(_, a)| a.id.is_some()).map(|(c, _)| *c).collect();
+        for conn in conns {
+            self.send_app(conn, "output");
+        }
+    }
+
+    // ------------------------------------------------------------------ input
+
+    fn scan_devices(&mut self, force: bool) {
+        let mtime = fs::metadata("/dev/input").and_then(|m| m.modified()).ok();
+        if !force {
+            if let Some((at, seen)) = self.devices_scanned {
+                if at.elapsed() < Duration::from_secs(2) || seen == mtime {
+                    return;
+                }
+            }
+        }
+        self.devices_scanned = Some((Instant::now(), mtime));
+        self.devices.retain(|d| d.path.exists());
+        let Ok(dir) = fs::read_dir("/dev/input") else { return };
+        let mut paths: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))).collect();
+        paths.sort();
+        let volume_device = self.volume_device.as_ref().and_then(|p| fs::canonicalize(p).ok());
+        for path in paths {
+            if self.devices.iter().any(|d| d.path == path) {
+                continue;
+            }
+            if let Some(mut device) = Device::open(&path, volume_device.as_deref()) {
+                if self.menu.is_some() && device.grabbable() {
+                    device.grab(true);
+                }
+                self.devices.push(device);
+            }
+        }
+    }
+
+    fn read_devices(&mut self, ready: &[bool]) -> Events {
+        let mut events = Events::default();
+        let mut gone = Vec::new();
+        for (i, device) in self.devices.iter_mut().enumerate() {
+            if !ready.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            if !device.read(&mut events) {
+                gone.push(i);
+            }
+        }
+        for i in gone.into_iter().rev() {
+            self.devices.remove(i);
+        }
+        events
+    }
+
+    fn handle_events(&mut self, events: Events) {
+        if events.fn_pressed {
+            if self.menu.is_some() {
+                self.close_menu();
+            } else {
+                self.open_menu();
+            }
+        }
+        if !events.volume.is_empty() {
+            self.change_volume(&events.volume);
+        }
+        for code in events.media {
+            self.media_key(code);
+        }
+        if let Some(inserted) = events.jack {
+            if !inserted {
+                println!("system ui: headphones out, pausing playback");
+                self.pause_playing();
+            }
+            self.broadcast_output();
+        }
+        if events.changed && self.menu.is_some() {
+            self.menu_buttons();
+        }
+    }
+
+    /// Turns what the grabbed devices hold into menu presses.
+    fn menu_buttons(&mut self) {
+        let now = self.held_now();
+        let before = self.held;
+        self.held = now;
+        let inputs = [Input::Up, Input::Down, Input::Left, Input::Right, Input::A, Input::B];
+        for (i, input) in inputs.into_iter().enumerate() {
+            if now[i] && !before[i] {
+                if i < 4 {
+                    self.repeat_at = Some(Instant::now() + REPEAT_DELAY);
+                }
+                self.menu_input(input);
+                if self.menu.is_none() {
+                    return;
+                }
+            }
+        }
+        if !now[..4].iter().any(|h| *h) {
+            self.repeat_at = None;
+        }
+    }
+
+    /// Which of up, down, left, right, A and B the controllers and keyboards hold.
+    fn held_now(&self) -> [bool; 6] {
+        let pads: Vec<Pad> = self.devices.iter().filter(|d| d.gamepad).map(|d| d.pad).collect();
+        let keys = self.devices.iter().filter(|d| d.keyboard).fold(0u128, |k, d| k | d.keys);
+        let mapped = self.config.resolve(&Raw { keys, pads: pads.clone() });
+        let merged = Pad::merged(&pads);
+        let key = |name: &str| gizlet_device_input::key_index(name).is_some_and(|i| keys & (1 << i) != 0);
+        use gizlet_device_input::Button;
+        [
+            mapped.down(Button::Up) || merged.axes[1] < -STICK_DIRECTION || key("ArrowUp"),
+            mapped.down(Button::Down) || merged.axes[1] > STICK_DIRECTION || key("ArrowDown"),
+            mapped.down(Button::Left) || merged.axes[0] < -STICK_DIRECTION || key("ArrowLeft"),
+            mapped.down(Button::Right) || merged.axes[0] > STICK_DIRECTION || key("ArrowRight"),
+            mapped.down(Button::A) || key("Enter") || key("Space"),
+            mapped.down(Button::B) || key("Escape") || key("Backspace"),
+        ]
+    }
+
+    fn change_volume(&mut self, actions: &[KeyAction]) {
+        if self.mixer.is_none() {
+            self.mixer = AudioVolume::detect().ok();
+        }
+        let Some(mixer) = self.mixer.as_mut() else { return };
+        let target = volume_keys::detect_target(&mut self.jack);
+        match self.volume_state.apply(mixer, &target, actions.iter().copied()) {
+            Ok(applied) => {
+                if let Some(feedback) = &self.feedback {
+                    feedback.send(applied.mixer_step);
+                }
+                if let Some(open) = self.menu.as_mut() {
+                    open.ctx.volume = Some(applied.display_step * 5);
+                    open.ctx.muted = applied.muted;
+                    self.redraw_menu();
+                } else if let Some(osd) = self.osd.as_ref() {
+                    osd.show(VolumeOsd { step: applied.display_step, muted: applied.muted, output: target.output_kind() });
+                } else if Path::new("/dev/gizlet-osd").exists() {
+                    self.osd = OsdController::spawn();
+                }
+            }
+            Err(error) => eprintln!("system ui: volume: {error}"),
+        }
+    }
+
+    // ------------------------------------------------------------------- menu
+
+    fn menu_capable(&self) -> bool {
+        self.osd.as_ref().and_then(OsdController::full_screen).is_some()
+    }
+
+    fn open_menu(&mut self) {
+        if !self.menu_capable() {
+            return;
+        }
+        self.config = input_config();
+        let ctx = self.context();
+        let menu = Menu::open(&ctx);
+        self.menu = Some(OpenMenu { menu, ctx });
+        self.ungrab = false;
+        for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
+            device.grab(true);
+        }
+        // What is held as the menu opens is not a press in it.
+        self.held = self.held_now();
+        self.repeat_at = None;
+        self.focus("focus off");
+        self.redraw_menu();
+    }
+
+    fn close_menu(&mut self) {
+        if self.menu.take().is_none() {
+            return;
+        }
+        if let Some(osd) = self.osd.as_ref() {
+            osd.menu(None);
+        }
+        self.canvases.clear();
+        self.repeat_at = None;
+        self.ungrab = true;
+        self.try_ungrab();
+        self.focus("focus on");
+    }
+
+    /// Lets the devices go once every button is up, and tells their other
+    /// readers where the sticks are now.
+    fn try_ungrab(&mut self) {
+        if self.devices.iter().any(|d| d.grabbed && d.any_key_down()) {
+            return;
+        }
+        for device in self.devices.iter_mut().filter(|d| d.grabbed) {
+            device.grab(false);
+        }
+        self.ungrab = false;
+    }
+
+    /// Sends LINE to the apps in front (and to programs not otherwise known,
+    /// such as the Launcher).
+    fn focus(&mut self, line: &str) {
+        let foreground = self.foreground_ids();
+        let background = self.background.as_ref().map(|b| b.id.clone());
+        let conns: Vec<Conn> = self
+            .apps
+            .iter()
+            .filter(|(_, a)| match &a.id {
+                None => foreground.is_empty(),
+                Some(id) => a.source == Source::App && foreground.contains(id) && background.as_ref() != Some(id),
+            })
+            .map(|(c, _)| *c)
+            .collect();
+        for conn in conns {
+            self.send_app(conn, line);
+        }
+    }
+
+    fn menu_input(&mut self, input: Input) {
+        let Some(open) = self.menu.as_mut() else { return };
+        let action = open.menu.input(&open.ctx, input);
+        self.menu_action(action);
+    }
+
+    fn menu_action(&mut self, action: Action) {
+        match action {
+            Action::None => {}
+            Action::Redraw => self.redraw_menu(),
+            Action::Close => self.close_menu(),
+            Action::Home => {
+                self.close_menu();
+                self.to_background();
+            }
+            Action::Exit => {
+                self.close_menu();
+                if let Some((conn, id, _)) = self.supervisors().pop() {
+                    println!("system ui: ending {id} from the menu");
+                    self.send_control(conn, "exit");
+                }
+            }
+            Action::Command(command) => {
+                if let Some(id) = self.menu.as_ref().and_then(|m| m.ctx.now_playing.as_ref()).map(|n| n.id.clone()) {
+                    self.command(&id, command);
+                }
+            }
+            Action::Open => {
+                let id = self.menu.as_ref().and_then(|m| m.ctx.now_playing.as_ref()).map(|n| n.id.clone());
+                self.close_menu();
+                if let Some(id) = id {
+                    if let Err(error) = apps::request_launch(&id) {
+                        eprintln!("system ui: cannot open {id}: {error}");
+                    }
+                }
+            }
+            Action::MusicVolume(volume) => {
+                if let Some(id) = self.menu.as_ref().and_then(|m| m.ctx.now_playing.as_ref()).map(|n| n.id.clone()) {
+                    self.set_music_volume(&id, volume);
+                    if let Some(open) = self.menu.as_mut() {
+                        open.ctx.music_volume = volume;
+                    }
+                    self.redraw_menu();
+                }
+            }
+            Action::Volume(steps) => {
+                let action = if steps > 0 { KeyAction::Up } else { KeyAction::Down };
+                let actions = vec![action; steps.unsigned_abs() as usize];
+                self.change_volume(&actions);
+            }
+            Action::Brightness(level) => {
+                if let Some(backlight) = self.backlight.as_mut() {
+                    if let Err(error) = backlight.set(f32::from(level.min(100)) / 100.0) {
+                        eprintln!("system ui: {error}");
+                    }
+                }
+                if let Some(open) = self.menu.as_mut() {
+                    open.ctx.brightness = Some(level.min(100));
+                }
+                self.redraw_menu();
+            }
+        }
+    }
+
+    /// Gathers what the menu shows.
+    fn context(&mut self) -> Context {
+        let settings = settings::current();
+        let lang = settings.language.app_code();
+        let zh = lang.starts_with("zh");
+        let foreground = self.supervisors().pop().map(|(_, id, _)| display_name(&id, lang));
+        let now_playing = if self.kids {
+            None
+        } else {
+            self.sessions.current().map(|s| {
+                let background = s.source == Source::Service || self.background.as_ref().is_some_and(|b| b.id == s.id);
+                menu::NowPlaying {
+                    id: s.id.clone(),
+                    app_name: display_name(&s.id, lang),
+                    title: s.title.clone(),
+                    subtitle: s.artist.clone(),
+                    art: Some(PathBuf::from(&s.art)).filter(|p| p.is_absolute() && p.is_file()),
+                    icon: package_icon(&s.id),
+                    playing: s.playing(),
+                    background,
+                    service: s.source == Source::Service,
+                    commands: s.commands,
+                }
+            })
+        };
+        let music_volume = now_playing.as_ref().map_or(100, |n| self.volumes.get(&n.id));
+        if self.mixer.is_none() {
+            self.mixer = AudioVolume::detect().ok();
+        }
+        let volume = self.mixer.as_mut().and_then(|m| m.get()).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
+        let brightness = self.backlight.as_mut().and_then(|b| b.get()).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
+        Context {
+            foreground,
+            can_home: self.can_go_home(),
+            now_playing,
+            music_volume,
+            volume,
+            muted: false,
+            brightness,
+            zh,
+            clock: crate::clock::now().time(settings.clock_24h),
+            battery: battery_percent(),
+        }
+    }
+
+    /// The sessions or the apps in front changed while the menu is up.
+    fn refresh_menu(&mut self) {
+        let Some(old) = self.menu.as_ref().map(|m| m.ctx.clone()) else { return };
+        let mut ctx = self.context();
+        // Keep what the menu itself set, which the mixer may not show yet.
+        ctx.muted = old.muted;
+        if let Some(open) = self.menu.as_mut() {
+            if open.ctx != ctx {
+                open.ctx = ctx;
+                open.menu.refresh(&open.ctx);
+                self.redraw_menu();
+            }
+        }
+    }
+
+    fn redraw_menu(&mut self) {
+        let Some(open) = self.menu.as_ref() else { return };
+        let Some((w, h)) = self.osd.as_ref().and_then(OsdController::full_screen) else { return };
+        // The overlay holds the last frame until it gets this one; the one before is free.
+        let mut canvas = if self.canvases.len() < 2 { None } else { self.canvases.pop_front() }
+            .filter(|c| c.w == w && c.h == h)
+            .and_then(|mut c| Arc::get_mut(&mut c).is_some().then_some(c))
+            .unwrap_or_else(|| Arc::new(Canvas::new(w, h)));
+        let Some(target) = Arc::get_mut(&mut canvas) else { return };
+        target.clear();
+        self.renderer.render(&open.menu, &open.ctx, target);
+        self.canvases.push_back(Arc::clone(&canvas));
+        while self.canvases.len() > 2 {
+            self.canvases.pop_front();
+        }
+        if let Some(osd) = self.osd.as_ref() {
+            osd.menu(Some(canvas));
+        }
+    }
+
+    /// Draws the menu once where nobody sees it, with an app in front and
+    /// something playing: the glyphs its labels need, its base and icons are
+    /// ready before FN is first pressed.
+    fn warm_menu(&mut self) {
+        self.warm_at = None;
+        if self.menu.is_some() || !self.menu_capable() {
+            return;
+        }
+        let Some((w, h)) = self.osd.as_ref().and_then(OsdController::full_screen) else { return };
+        let started = Instant::now();
+        let mut ctx = self.context();
+        ctx.foreground.get_or_insert_with(|| "Gizlet".into());
+        ctx.can_home = true;
+        ctx.now_playing.get_or_insert_with(|| menu::NowPlaying {
+            title: "Gizlet".into(),
+            playing: true,
+            background: true,
+            commands: Commands::parse("play pause next previous"),
+            ..menu::NowPlaying::default()
+        });
+        let menu = Menu::open(&ctx);
+        let mut canvas = Canvas::new(w, h);
+        self.renderer.render(&menu, &ctx, &mut canvas);
+        println!("system ui: menu drawn once ahead in {} ms", started.elapsed().as_millis());
+    }
+}
+
+fn pollfd(fd: i32) -> libc::pollfd {
+    libc::pollfd { fd, events: libc::POLLIN, revents: 0 }
+}
+
+impl Device {
+    fn open(path: &Path, volume_device: Option<&Path>) -> Option<Device> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .or_else(|_| fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path))
+            .ok()?;
+        let fd = file.as_raw_fd();
+        let mut types = [0u8; 4];
+        if unsafe { libc::ioctl(fd, eviocgbit(0, 4), types.as_mut_ptr()) } < 0 {
+            return None;
+        }
+        let has = |bits: &[u8], n: usize| bits.get(n / 8).is_some_and(|b| b & (1 << (n % 8)) != 0);
+        let mut keys = [0u8; KEY_BYTES];
+        if has(&types, EV_KEY as usize) {
+            unsafe { libc::ioctl(fd, eviocgbit(EV_KEY as u64, KEY_BYTES as u64), keys.as_mut_ptr()) };
+        }
+        let mut abs_bits = [0u8; ABS_COUNT / 8];
+        if has(&types, EV_ABS as usize) {
+            unsafe { libc::ioctl(fd, eviocgbit(EV_ABS as u64, (ABS_COUNT / 8) as u64), abs_bits.as_mut_ptr()) };
+        }
+        let mut name = [0u8; 64];
+        unsafe { libc::ioctl(fd, EVIOCGNAME, name.as_mut_ptr()) };
+        let name = String::from_utf8_lossy(&name).trim_end_matches('\0').to_string();
+        let gamepad = (0x130..=0x13e).any(|b| has(&keys, b)) || (0x220..=0x223).any(|b| has(&keys, b));
+        let keyboard = !gamepad && (has(&keys, 28) || has(&keys, 103) || has(&keys, 1));
+        let switch = has(&types, EV_SW as usize);
+        let canonical = fs::canonicalize(path).ok();
+        let volume = name == "gpio-keys-vol" || volume_device.is_some_and(|v| canonical.as_deref() == Some(v));
+        let media = [KEY_NEXTSONG, KEY_PLAYPAUSE, KEY_PREVIOUSSONG, KEY_STOPCD, KEY_PLAYCD, KEY_PAUSECD].iter().any(|k| has(&keys, *k as usize));
+        // As the supervisor has it: KEY_HOMEPAGE is Home on a controller, not on a keyboard.
+        let homepage_is_home = gamepad && !has(&keys, KEY_A as usize);
+        let home = (has(&keys, BTN_MODE as usize) || (homepage_is_home && has(&keys, KEY_HOMEPAGE as usize))).then_some(homepage_is_home);
+        if !gamepad && !keyboard && !switch && !volume && !media && home.is_none() {
+            return None;
+        }
+        let probe = (home.is_some() || ((gamepad || keyboard) && !volume && !switch))
+            .then(|| fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path).ok())
+            .flatten();
+        let mut abs = Vec::new();
+        for code in [ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y] {
+            if !has(&abs_bits, code as usize) {
+                continue;
+            }
+            let mut info: libc::input_absinfo = unsafe { std::mem::zeroed() };
+            if unsafe { libc::ioctl(fd, eviocgabs(code as u64), &mut info) } >= 0 {
+                abs.push((code, info.minimum, info.maximum));
+            }
+        }
+        Some(Device {
+            file,
+            path: path.to_path_buf(),
+            gamepad,
+            keyboard,
+            switch,
+            volume,
+            abs,
+            pad: Pad::default(),
+            keys: 0,
+            grabbed: false,
+            home,
+            home_down: false,
+            probe_down: false,
+            probe,
+            seen: Vec::new(),
+            held_at_grab: Vec::new(),
+            skip_home: 0,
+        })
+    }
+
+    /// Controllers and keyboards; not the volume keys, the headphone jack or other switches.
+    fn grabbable(&self) -> bool {
+        (self.gamepad || self.keyboard) && !self.volume && !self.switch
+    }
+
+    fn grab(&mut self, on: bool) {
+        if self.grabbed == on {
+            return;
+        }
+        if on {
+            self.seen = self.abs_values();
+            self.held_at_grab = self.keys_down();
+        }
+        let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), EVIOCGRAB, if on { 1 as libc::c_int } else { 0 }) };
+        if rc == 0 || !on {
+            self.grabbed = on;
+        }
+        if !on {
+            self.resync();
+        }
+    }
+
+    fn abs_values(&self) -> Vec<(u16, i32)> {
+        let mut values = Vec::new();
+        for (code, _, _) in &self.abs {
+            let mut info: libc::input_absinfo = unsafe { std::mem::zeroed() };
+            if unsafe { libc::ioctl(self.file.as_raw_fd(), eviocgabs(*code as u64), &mut info) } >= 0 {
+                values.push((*code, info.value));
+            }
+        }
+        values
+    }
+
+    /// Tells the device's other readers what changed while it was grabbed:
+    /// the sticks that moved, and the buttons held at the grab and let go
+    /// since, which they saw pressed and never released. The kernel passes on
+    /// only a change, so each is sent as it was at the grab, then as it is (as
+    /// gizlet-power does for sticks): a button pressed again, then released.
+    fn resync(&mut self) {
+        let moved = resync_values(&self.seen, &self.abs_values());
+        let down = self.keys_down();
+        let released: Vec<u16> = self.held_at_grab.iter().copied().filter(|key| !down.contains(key)).collect();
+        self.seen.clear();
+        self.held_at_grab.clear();
+        if moved.is_empty() && released.is_empty() {
+            return;
+        }
+        let home = |key: &u16| *key == BTN_MODE || (self.home == Some(true) && *key == KEY_HOMEPAGE);
+        self.skip_home = self.skip_home.saturating_add(released.iter().filter(|key| home(key)).count() as u8);
+        let mut events: Vec<libc::input_event> = moved.iter().map(|(code, before, _)| input_event(EV_ABS, *code, *before)).collect();
+        events.extend(released.iter().map(|key| input_event(EV_KEY, *key, 1)));
+        events.push(input_event(EV_SYN, 0, 0));
+        events.extend(moved.iter().map(|(code, _, now)| input_event(EV_ABS, *code, *now)));
+        events.extend(released.iter().map(|key| input_event(EV_KEY, *key, 0)));
+        events.push(input_event(EV_SYN, 0, 0));
+        let bytes = unsafe { std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), std::mem::size_of_val(events.as_slice())) };
+        let _ = (&self.file).write(bytes);
+    }
+
+    /// The keys down now, from the probe so no event is lost.
+    fn key_state(&self) -> Option<[u8; KEY_BYTES]> {
+        let fd = self.probe.as_ref().unwrap_or(&self.file).as_raw_fd();
+        let mut keys = [0u8; KEY_BYTES];
+        ((unsafe { libc::ioctl(fd, EVIOCGKEY, keys.as_mut_ptr()) }) >= 0).then_some(keys)
+    }
+
+    /// The codes of the keys down now.
+    fn keys_down(&self) -> Vec<u16> {
+        let Some(keys) = self.key_state() else { return Vec::new() };
+        (0..KEY_BYTES * 8).filter(|code| keys[code / 8] & (1 << (code % 8)) != 0).map(|code| code as u16).collect()
+    }
+
+    fn any_key_down(&self) -> bool {
+        self.key_state().is_some_and(|keys| keys.iter().any(|b| *b != 0))
+    }
+
+    /// Whether Home is down in the key state; none without Home or a probe.
+    fn home_held(&self) -> Option<bool> {
+        let homepage_is_home = self.home?;
+        self.probe.as_ref()?;
+        let keys = self.key_state()?;
+        let down = |code: u16| keys.get(code as usize / 8).is_some_and(|b| b & (1 << (code % 8)) != 0);
+        Some(down(BTN_MODE) || (homepage_is_home && down(KEY_HOMEPAGE)))
+    }
+
+    /// Reads what the device sent; false when it is gone.
+    fn read(&mut self, events: &mut Events) -> bool {
+        let mut buf: [libc::input_event; 64] = unsafe { std::mem::zeroed() };
+        loop {
+            let size = unsafe { libc::read(self.file.as_raw_fd(), buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf)) };
+            if size < 0 {
+                let error = io::Error::last_os_error();
+                return matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
+            }
+            if size == 0 {
+                return false;
+            }
+            for event in &buf[..size as usize / std::mem::size_of::<libc::input_event>()] {
+                self.event(event, events);
+            }
+        }
+    }
+
+    fn event(&mut self, event: &libc::input_event, events: &mut Events) {
+        match event.type_ {
+            EV_KEY => {
+                let down = event.value != 0;
+                let home = event.code == BTN_MODE || (self.home == Some(true) && event.code == KEY_HOMEPAGE);
+                if home && event.value != 2 {
+                    self.home_down = down;
+                    if down && self.skip_home > 0 {
+                        // The service's own replay on letting go.
+                        self.skip_home -= 1;
+                    } else if down {
+                        events.fn_pressed = true;
+                    }
+                }
+                if self.volume {
+                    if let Some(action) = volume_keys::key_action(event) {
+                        events.volume.push(action);
+                    }
+                }
+                if event.value == 1 && matches!(event.code, KEY_NEXTSONG | KEY_PLAYPAUSE | KEY_PREVIOUSSONG | KEY_STOPCD | KEY_PLAYCD | KEY_PAUSECD) {
+                    events.media.push(event.code);
+                }
+                if event.value == 2 {
+                    return;
+                }
+                if let Some(position) = position_of(event.code) {
+                    self.pad.buttons[position] = down;
+                    events.changed = true;
+                }
+                if let Some(key) = keyboard_key(event.code).and_then(gizlet_device_input::key_index) {
+                    if down {
+                        self.keys |= 1 << key;
+                    } else {
+                        self.keys &= !(1 << key);
+                    }
+                    events.changed = true;
+                }
+            }
+            EV_ABS => {
+                let Some((_, min, max)) = self.abs.iter().find(|(c, _, _)| *c == event.code).copied() else { return };
+                let value = event.value;
+                match event.code {
+                    ABS_HAT0X => {
+                        self.pad.buttons[POS_DPAD_LEFT] = value < 0;
+                        self.pad.buttons[POS_DPAD_RIGHT] = value > 0;
+                    }
+                    ABS_HAT0Y => {
+                        self.pad.buttons[POS_DPAD_UP] = value < 0;
+                        self.pad.buttons[POS_DPAD_DOWN] = value > 0;
+                    }
+                    code => {
+                        let range = (max - min) as f32;
+                        if range <= 0.0 {
+                            return;
+                        }
+                        let slot = match code {
+                            ABS_X => 0,
+                            ABS_Y => 1,
+                            ABS_RX => 2,
+                            ABS_RY => 3,
+                            ABS_Z => 4,
+                            _ => 5,
+                        };
+                        let unit = (value - min) as f32 / range;
+                        self.pad.axes[slot] = if slot >= 4 { unit } else { unit * 2.0 - 1.0 };
+                    }
+                }
+                events.changed = true;
+            }
+            EV_SW if event.code == SW_HEADPHONE_INSERT => events.jack = Some(event.value != 0),
+            _ => {}
+        }
+    }
+}
+
+const POS_DPAD_UP: usize = 11;
+const POS_DPAD_DOWN: usize = 12;
+const POS_DPAD_LEFT: usize = 13;
+const POS_DPAD_RIGHT: usize = 14;
+
+/// A Linux gamepad button's index in device-input's positions.
+fn position_of(code: u16) -> Option<usize> {
+    let name = match code {
+        0x130 => "south",
+        0x131 => "east",
+        0x133 => "north",
+        0x134 => "west",
+        0x136 => "left_shoulder",
+        0x137 => "right_shoulder",
+        0x138 => "left_trigger",
+        0x139 => "right_trigger",
+        0x13a => "back",
+        0x13b => "start",
+        0x13d => "left_stick",
+        0x13e => "right_stick",
+        0x220 => "dpad_up",
+        0x221 => "dpad_down",
+        0x222 => "dpad_left",
+        0x223 => "dpad_right",
+        _ => return None,
+    };
+    gizlet_device_input::position_index(name)
+}
+
+/// A Linux keyboard key's W3C code, for the keys a mapping can use in the menu.
+fn keyboard_key(code: u16) -> Option<&'static str> {
+    const LETTERS: [(u16, &str); 26] = [
+        (30, "KeyA"), (48, "KeyB"), (46, "KeyC"), (32, "KeyD"), (18, "KeyE"), (33, "KeyF"), (34, "KeyG"), (35, "KeyH"),
+        (23, "KeyI"), (36, "KeyJ"), (37, "KeyK"), (38, "KeyL"), (50, "KeyM"), (49, "KeyN"), (24, "KeyO"), (25, "KeyP"),
+        (16, "KeyQ"), (19, "KeyR"), (31, "KeyS"), (20, "KeyT"), (22, "KeyU"), (47, "KeyV"), (17, "KeyW"), (45, "KeyX"),
+        (21, "KeyY"), (44, "KeyZ"),
+    ];
+    Some(match code {
+        103 => "ArrowUp",
+        108 => "ArrowDown",
+        105 => "ArrowLeft",
+        106 => "ArrowRight",
+        28 => "Enter",
+        57 => "Space",
+        1 => "Escape",
+        14 => "Backspace",
+        _ => return LETTERS.iter().find(|(c, _)| *c == code).map(|(_, n)| *n),
+    })
+}
+
+/// The axes that moved between SEEN and NOW: (code, then, now).
+fn resync_values(seen: &[(u16, i32)], now: &[(u16, i32)]) -> Vec<(u16, i32, i32)> {
+    now.iter()
+        .filter_map(|&(code, value)| seen.iter().find(|(c, _)| *c == code).filter(|(_, then)| *then != value).map(|&(_, then)| (code, then, value)))
+        .collect()
+}
+
+fn input_event(kind: u16, code: u16, value: i32) -> libc::input_event {
+    let mut event: libc::input_event = unsafe { std::mem::zeroed() };
+    event.type_ = kind;
+    event.code = code;
+    event.value = value;
+    event
+}
+
+/// The player's mapping, with the Launcher's A/B choice.
+fn input_config() -> InputConfig {
+    let mut config = InputConfig::load();
+    if std::env::var_os("GIZLET_SWAP_AB").is_none() {
+        config.swap_ab(settings::current().swap_ab);
+    }
+    config
+}
+
+// ------------------------------------------------------------------- helpers
+
+/// The PID at the other end of STREAM.
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len)
+    };
+    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
+/// The app or service PID runs in, from its cgroup.
+fn unit_of(pid: u32) -> Option<(String, Source)> {
+    parse_cgroup(&fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?)
+}
+
+/// Finds `gizlet-app-<id>.scope` or `gizlet-service-<id>.service` in a
+/// `/proc/<pid>/cgroup`.
+pub(crate) fn parse_cgroup(text: &str) -> Option<(String, Source)> {
+    for line in text.lines() {
+        let Some(path) = line.splitn(3, ':').nth(2) else { continue };
+        for part in path.rsplit('/') {
+            let found = part
+                .strip_prefix("gizlet-app-")
+                .and_then(|r| r.strip_suffix(".scope"))
+                .map(|id| (id, Source::App))
+                .or_else(|| part.strip_prefix("gizlet-service-").and_then(|r| r.strip_suffix(".service")).map(|id| (id, Source::Service)));
+            if let Some((id, source)) = found {
+                if let Some(id) = gizlet_launcher::system_ui::proto::valid_id(id) {
+                    return Some((id.to_string(), source));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The package of app or service ID: its folder and manifest.
+fn package(id: &str) -> Option<(PathBuf, Value)> {
+    let packages = apps::prefix().join("device/packages");
+    ["apps", "services"].iter().find_map(|kind| {
+        let dir = packages.join(kind).join(id);
+        let text = fs::read_to_string(dir.join("manifest.json")).ok()?;
+        Some((dir, serde_json::from_str(&text).ok()?))
+    })
+}
+
+/// Whether app ID declares `background = ["audio"]`.
+fn declares_background_audio(id: &str) -> bool {
+    package(id).is_some_and(|(_, manifest)| manifest_background_audio(&manifest))
+}
+
+pub(crate) fn manifest_background_audio(manifest: &Value) -> bool {
+    manifest.get("kind").and_then(Value::as_str).unwrap_or("app") == "app"
+        && manifest.get("background").and_then(Value::as_array).is_some_and(|list| list.iter().any(|v| v.as_str() == Some("audio")))
+}
+
+/// ID's name in LANG, as its package gives it.
+fn display_name(id: &str, lang: &str) -> String {
+    let Some((_, manifest)) = package(id) else { return id.to_string() };
+    let names = manifest.get("names");
+    let named = |key: &str| names.and_then(|n| n.get(key)).and_then(Value::as_str).map(String::from);
+    named(lang)
+        .or_else(|| lang.split('-').next().and_then(named))
+        .or_else(|| manifest.get("name").and_then(Value::as_str).map(String::from))
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn package_icon(id: &str) -> Option<PathBuf> {
+    let (dir, manifest) = package(id)?;
+    let icon = manifest.get("icon")?.as_str()?;
+    let path = dir.join(icon);
+    (path.starts_with(&dir) && path.is_file()).then_some(path)
+}
+
+fn battery_percent() -> Option<u8> {
+    for entry in fs::read_dir("/sys/class/power_supply").ok()?.flatten() {
+        let dir = entry.path();
+        if fs::read_to_string(dir.join("type")).is_ok_and(|t| t.trim() == "Battery") {
+            if let Some(capacity) = fs::read_to_string(dir.join("capacity")).ok().and_then(|c| c.trim().parse::<u8>().ok()) {
+                return Some(capacity.min(100));
+            }
+        }
+    }
+    None
+}
+
+/// Whether the current profile is a child's.
+fn kids_profile() -> bool {
+    let prefix = apps::prefix();
+    let Ok(id) = profiles::Profiles::open().current_id() else { return false };
+    Parental::load(&Parental::path_in(&prefix)).kids(&id)
+}
+
+fn idle_limit() -> Duration {
+    let seconds = std::env::var("GIZLET_BACKGROUND_IDLE_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(BACKGROUND_IDLE_LIMIT_SECS);
+    Duration::from_secs(seconds)
+}
+
+/// The app left in the background when the service last ran, if it still runs.
+fn restore_background() -> Option<Background> {
+    let text = fs::read_to_string(BACKGROUND_FILE).ok()?;
+    let (id, pid) = text.trim().split_once(' ')?;
+    let pid: u32 = pid.parse().ok()?;
+    let id = gizlet_launcher::system_ui::proto::valid_id(id)?.to_string();
+    if !Path::new(&format!("/proc/{pid}")).exists() {
+        let _ = fs::remove_file(BACKGROUND_FILE);
+        return None;
+    }
+    Some(Background { id, pid, idle_since: None })
+}
+
+/// Sets the OOM score of every process in PID's cgroup (its app scope).
+fn set_oom_score(pid: u32, score: i32) {
+    let mut pids = vec![pid];
+    if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+        if let Some(path) = text.lines().find_map(|l| l.strip_prefix("0::")) {
+            if path.contains("gizlet-app-") {
+                if let Ok(procs) = fs::read_to_string(format!("/sys/fs/cgroup{path}/cgroup.procs")) {
+                    pids = procs.lines().filter_map(|p| p.trim().parse().ok()).collect();
+                }
+            }
+        }
+    }
+    for pid in pids {
+        let _ = fs::write(format!("/proc/{pid}/oom_score_adj"), score.to_string());
+    }
+}
+
+fn kill_group(pid: u32, signal: libc::c_int) {
+    if pid > 1 {
+        unsafe {
+            if libc::kill(-(pid as libc::pid_t), signal) != 0 {
+                libc::kill(pid as libc::pid_t, signal);
+            }
+        }
+    }
+}
+
+fn write_file(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path)
+}
+
+/// The music volume of each app, kept in the profile's `media-volumes`.
+#[derive(Default)]
+struct Volumes {
+    path: Option<PathBuf>,
+    levels: BTreeMap<String, u8>,
+}
+
+impl Volumes {
+    fn load() -> Volumes {
+        let path = profiles::Profiles::open().current_dir().ok().map(|dir| dir.join("media-volumes"));
+        let levels = path.as_ref().and_then(|p| fs::read_to_string(p).ok()).map(|t| parse_volumes(&t)).unwrap_or_default();
+        Volumes { path, levels }
+    }
+
+    fn get(&self, id: &str) -> u8 {
+        self.levels.get(id).copied().unwrap_or(100)
+    }
+
+    fn set(&mut self, id: &str, level: u8) {
+        if self.levels.get(id) == Some(&level) {
+            return;
+        }
+        self.levels.insert(id.to_string(), level);
+        if let Some(path) = &self.path {
+            let text: String = self.levels.iter().map(|(id, level)| format!("{id} {level}\n")).collect();
+            if let Err(error) = write_file(path, &text) {
+                eprintln!("system ui: {}: {error}", path.display());
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_volumes(text: &str) -> BTreeMap<String, u8> {
+    text.lines()
+        .filter_map(|line| {
+            let (id, level) = line.trim().split_once(' ')?;
+            let id = gizlet_launcher::system_ui::proto::valid_id(id)?;
+            Some((id.to_string(), level.trim().parse::<u8>().ok()?.min(100)))
+        })
+        .collect()
+}
+
+/// gizlet-power's `playing` lease, held while any session plays.
+#[derive(Default)]
+struct Power {
+    stream: Option<UnixStream>,
+    lines: Lines,
+    sent: Option<bool>,
+    retry_at: Option<Instant>,
+}
+
+impl Power {
+    fn reconnect(&mut self) {
+        if self.stream.is_some() || self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        self.retry_at = Some(Instant::now() + Duration::from_secs(2));
+        let path = std::env::var_os("GIZLET_POWER_SOCKET").map_or_else(|| PathBuf::from("/run/gizlet/power.sock"), PathBuf::from);
+        if let Ok(stream) = UnixStream::connect(path) {
+            if stream.set_nonblocking(true).is_ok() {
+                self.stream = Some(stream);
+                self.lines = Lines::default();
+                self.sent = None;
+            }
+        }
+    }
+
+    fn sync(&mut self, playing: bool) {
+        self.reconnect();
+        if self.sent == Some(playing) {
+            return;
+        }
+        let Some(stream) = self.stream.as_mut() else { return };
+        let line: &[u8] = if playing { b"playing\n" } else { b"not playing\n" };
+        if stream.write_all(line).is_ok() {
+            self.sent = Some(playing);
+        } else {
+            self.stream = None;
+        }
+    }
+
+    /// Reads gizlet-power's lines; true on `battery-low`.
+    fn read(&mut self) -> bool {
+        let Some(stream) = self.stream.as_mut() else { return false };
+        match read_lines(stream, &mut self.lines) {
+            Some(lines) => lines.iter().any(|l| l == "battery-low"),
+            None => {
+                self.stream = None;
+                false
+            }
+        }
+    }
+}
+
+/// Watches where sound goes, and bridges a Bluetooth speaker so programs mix.
+#[derive(Default)]
+struct RouteWatch {
+    last: Option<Option<String>>,
+    bridge: Option<(String, Child)>,
+    /// When BlueALSA was last asked about the routed speaker, and that check
+    /// while it runs.
+    speaker_checked: Option<Instant>,
+    speaker_check: Option<std::thread::JoinHandle<()>>,
+    failures: Vec<Instant>,
+    given_up: Option<String>,
+    loopback_tried: bool,
+}
+
+impl RouteWatch {
+    /// Checks the route; the old and new route when it changed.
+    fn tick(&mut self) -> Option<(Route, Route)> {
+        let path = Path::new(bluetooth::ASOUND_CONF);
+        self.check_speaker(path);
+        let mut text = fs::read_to_string(path).ok();
+        if text.is_none() {
+            let onboard = audio_route::onboard();
+            if write_file(path, &onboard).is_ok() {
+                text = Some(onboard);
+            }
+        }
+        let mut route = audio_route::read(text.as_deref());
+        // A route that also captures (the Bluetooth remote's microphone) stays direct.
+        let captures = text.as_deref().is_some_and(|t| t.contains("capture.pcm"));
+        if let Route::Bluetooth(mac) = &route {
+            if !captures && self.given_up.as_ref() != Some(mac) && self.can_bridge() {
+                let bridged = audio_route::bluetooth_bridged(mac);
+                if write_file(path, &bridged).is_ok() {
+                    println!("system ui: mixing for the Bluetooth speaker {mac} through alsaloop");
+                    route = Route::Bridged(mac.clone());
+                    text = Some(bridged);
+                }
+            }
+        }
+        if !matches!(&route, Route::Bluetooth(_) | Route::Bridged(_)) {
+            self.given_up = None;
+        }
+        self.keep_bridge(&route, path);
+        let changed = self.last.as_ref() != Some(&text);
+        let old = self.last.replace(text.clone()).map(|t| audio_route::read(t.as_deref()));
+        let route = audio_route::read(fs::read_to_string(path).ok().as_deref());
+        match old {
+            Some(old) if changed => Some((old, route)),
+            _ => None,
+        }
+    }
+
+    /// The Launcher keeps the route when Bluetooth devices come and go, but
+    /// it is not running while a game is: a speaker that goes away then is
+    /// noticed here, and the route set again as the Launcher would (casting
+    /// and the remote's microphone keep theirs). With no Bluetooth link left
+    /// that is at once; otherwise BlueALSA is asked every few seconds, on a
+    /// thread of its own, as `bluealsa-cli` can be slow. The next tick reads
+    /// the new route and pauses what played.
+    fn check_speaker(&mut self, path: &Path) {
+        let routed = matches!(audio_route::read(fs::read_to_string(path).ok().as_deref()), Route::Bluetooth(_) | Route::Bridged(_));
+        if !routed {
+            self.speaker_checked = None;
+            return;
+        }
+        if self.speaker_check.as_ref().is_some_and(|check| !check.is_finished()) {
+            return;
+        }
+        let now = Instant::now();
+        let due = self.speaker_checked.is_none_or(|at| now.duration_since(at) >= SPEAKER_CHECK_EVERY);
+        if !due && bluetooth::has_active_acl_link() {
+            return;
+        }
+        self.speaker_checked = Some(now);
+        let device_dir = apps::prefix().join("device");
+        self.speaker_check = std::thread::Builder::new()
+            .name("speaker-check".into())
+            .spawn(move || {
+                let _ = bluetooth::sync_audio_output_if_needed(&device_dir);
+            })
+            .ok();
+    }
+
+    fn can_bridge(&mut self) -> bool {
+        if !Path::new("/usr/bin/alsaloop").is_file() {
+            return false;
+        }
+        let substream = PathBuf::from(format!("/proc/asound/Loopback/pcm0p/sub{}", audio_route::BRIDGE_SUBDEVICE));
+        if !substream.exists() && !self.loopback_tried {
+            self.loopback_tried = true;
+            let _ = std::process::Command::new("modprobe").arg("snd-aloop").stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+        substream.exists()
+    }
+
+    /// Runs alsaloop for a bridged route, restarting it when it stops, and
+    /// points the route straight at the speaker when it keeps failing.
+    fn keep_bridge(&mut self, route: &Route, path: &Path) {
+        let want = match route {
+            Route::Bridged(mac) if self.given_up.as_ref() != Some(mac) => Some(mac.clone()),
+            _ => None,
+        };
+        if let Some((mac, child)) = self.bridge.as_mut() {
+            let running = child.try_wait().ok().flatten().is_none();
+            if want.as_deref() != Some(mac.as_str()) || !running {
+                if running {
+                    let _ = child.kill();
+                } else {
+                    self.failures.push(Instant::now());
+                }
+                let _ = child.wait();
+                self.bridge = None;
+            }
+        }
+        let Some(mac) = want else { return };
+        if self.bridge.is_some() {
+            return;
+        }
+        self.failures.retain(|t| t.elapsed() < Duration::from_secs(60));
+        if self.failures.len() >= BRIDGE_RETRIES {
+            eprintln!("system ui: alsaloop keeps stopping; sound goes straight to {mac}, one program at a time");
+            self.given_up = Some(mac.clone());
+            self.failures.clear();
+            let _ = write_file(path, &bluetooth::asound_conf_content(&mac));
+            return;
+        }
+        let spawned = std::process::Command::new("/usr/bin/alsaloop")
+            .args(["-C", &audio_route::bridge_capture(), "-P", &audio_route::bluealsa_device(&mac)])
+            .args(["-r", &audio_route::RATE.to_string(), "-c", "2", "-f", "S16_LE", "-t", "50000"])
+            .env_remove("ALSA_CONFIG_DIR")
+            .env_remove("ALSA_CONFIG_PATH")
+            .env_remove("LD_LIBRARY_PATH")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(child) => self.bridge = Some((mac, child)),
+            Err(error) => {
+                eprintln!("system ui: alsaloop: {error}");
+                self.failures.push(Instant::now());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_app_or_service_in_a_cgroup() {
+        let app = "0::/system.slice/gizlet-app-io.gizlet.live.scope\n";
+        assert_eq!(parse_cgroup(app), Some(("io.gizlet.live".into(), Source::App)));
+        let service = "0::/system.slice/gizlet-service-io.gizlet.dlna.service\n";
+        assert_eq!(parse_cgroup(service), Some(("io.gizlet.dlna".into(), Source::Service)));
+        assert_eq!(parse_cgroup("0::/system.slice/gizlet-session.service\n"), None);
+        assert_eq!(parse_cgroup("0::/system.slice/gizlet-app-../etc.scope\n"), None);
+    }
+
+    #[test]
+    fn reads_background_audio_from_the_manifest() {
+        let audio: Value = serde_json::from_str(r#"{"kind":"app","background":["audio"]}"#).unwrap();
+        assert!(manifest_background_audio(&audio));
+        let schema1: Value = serde_json::from_str(r#"{"background":["audio"]}"#).unwrap();
+        assert!(manifest_background_audio(&schema1));
+        let none: Value = serde_json::from_str(r#"{"kind":"app"}"#).unwrap();
+        assert!(!manifest_background_audio(&none));
+        let service: Value = serde_json::from_str(r#"{"kind":"service","background":["audio"]}"#).unwrap();
+        assert!(!manifest_background_audio(&service));
+    }
+
+    #[test]
+    fn reads_the_music_volumes() {
+        let levels = parse_volumes("io.gizlet.live 80\nbad line\nio.gizlet.dlna 250\n../x 3\n");
+        assert_eq!(levels.get("io.gizlet.live"), Some(&80));
+        assert_eq!(levels.get("io.gizlet.dlna"), Some(&100));
+        assert_eq!(levels.len(), 2);
+    }
+
+    #[test]
+    fn maps_linux_codes_to_device_input() {
+        assert_eq!(position_of(0x131), gizlet_device_input::position_index("east"));
+        assert_eq!(position_of(0x220), Some(POS_DPAD_UP));
+        assert_eq!(position_of(0x223), Some(POS_DPAD_RIGHT));
+        assert_eq!(keyboard_key(103), Some("ArrowUp"));
+        assert_eq!(keyboard_key(45), Some("KeyX"));
+        for name in ["ArrowUp", "Enter", "Escape", "KeyZ"] {
+            assert!(gizlet_device_input::key_index(name).is_some(), "{name} is a device-input key");
+        }
+    }
+}

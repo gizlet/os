@@ -1,6 +1,6 @@
 use crate::audio_volume::{AudioVolume, VolumeLevel};
 use crate::osd::{
-    linux::HardwareOsd, Animator, Canvas, Layout, OutputKind, Phase, VolumeOsd,
+    linux::{HardwareOsd, OsdInfo}, Animator, Canvas, Layout, OutputKind, Phase, VolumeOsd,
 };
 use std::fs::{self, File};
 use std::io;
@@ -48,13 +48,13 @@ pub fn latest_step(socket: &UnixDatagram) -> Option<u8> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeyAction {
+pub enum KeyAction {
     Up,
     Down,
     Mute,
 }
 
-fn key_action(event: &libc::input_event) -> Option<KeyAction> {
+pub fn key_action(event: &libc::input_event) -> Option<KeyAction> {
     match (event.type_, event.code, event.value) {
         (EV_KEY, KEY_VOLUMEUP, 1 | 2) => Some(KeyAction::Up),
         (EV_KEY, KEY_VOLUMEDOWN, 1 | 2) => Some(KeyAction::Down),
@@ -64,7 +64,7 @@ fn key_action(event: &libc::input_event) -> Option<KeyAction> {
     }
 }
 
-fn cmd_action(byte: u8) -> Option<KeyAction> {
+pub fn cmd_action(byte: u8) -> Option<KeyAction> {
     match byte {
         b'U' | b'u' => Some(KeyAction::Up),
         b'D' | b'd' => Some(KeyAction::Down),
@@ -75,14 +75,14 @@ fn cmd_action(byte: u8) -> Option<KeyAction> {
 
 /// Tracks volume and remembered pre-mute step scoped to the active audio target.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum AudioTarget {
+pub enum AudioTarget {
     Speaker,
     Headphone,
     Bluetooth(String),
 }
 
 impl AudioTarget {
-    fn output_kind(&self) -> OutputKind {
+    pub fn output_kind(&self) -> OutputKind {
         match self {
             Self::Speaker => OutputKind::Speaker,
             Self::Headphone => OutputKind::Headphone,
@@ -92,21 +92,21 @@ impl AudioTarget {
 }
 
 #[derive(Default)]
-struct VolumeState {
+pub struct VolumeState {
     muted: Option<(AudioTarget, u8)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Applied {
+pub struct Applied {
     /// Step written to the audio mixer (0 while muted).
-    mixer_step: u8,
+    pub mixer_step: u8,
     /// Step displayed on the OSD bar (retains remembered level while muted).
-    display_step: u8,
-    muted: bool,
+    pub display_step: u8,
+    pub muted: bool,
 }
 
 impl VolumeState {
-    fn apply(
+    pub fn apply(
         &mut self,
         mixer: &mut dyn VolumeLevel,
         target: &AudioTarget,
@@ -155,7 +155,7 @@ impl VolumeState {
 /// Queries the kernel headphone-jack switch without spawning `amixer` or
 /// keeping an unread evdev client descriptor open while idle.
 #[derive(Default)]
-struct JackSwitch {
+pub struct JackSwitch {
     path: Option<PathBuf>,
     probed: bool,
 }
@@ -191,7 +191,7 @@ impl JackSwitch {
         Some(((bits[SW_HEADPHONE_INSERT / 8] >> (SW_HEADPHONE_INSERT % 8)) & 1) != 0)
     }
 
-    fn headphones_inserted(&mut self) -> bool {
+    pub fn headphones_inserted(&mut self) -> bool {
         if self.path.is_none() && !self.probed {
             self.path = Self::find_jack();
             self.probed = true;
@@ -211,7 +211,7 @@ impl JackSwitch {
     }
 }
 
-fn detect_target(jack: &mut JackSwitch) -> AudioTarget {
+pub fn detect_target(jack: &mut JackSwitch) -> AudioTarget {
     if let Some(pcm) = crate::bluetooth::active_routed_pcm() {
         AudioTarget::Bluetooth(pcm.path)
     } else if jack.headphones_inserted() {
@@ -224,19 +224,24 @@ fn detect_target(jack: &mut JackSwitch) -> AudioTarget {
 struct OsdShared {
     latest: Option<VolumeOsd>,
     seq: u64,
+    /// The FN menu, drawn over the whole screen; while it is up the capsule waits.
+    menu: Option<Arc<Canvas>>,
+    menu_seq: u64,
+    /// What the kernel last said about the overlay and the screen.
+    info: Option<OsdInfo>,
     stop: bool,
 }
 
 /// Dedicated animation thread driving `/dev/gizlet-osd` at 60 Hz during fades
 /// and sleeping with zero wakeups while idle.
-struct OsdController {
+pub struct OsdController {
     shared: Arc<(Mutex<OsdShared>, Condvar)>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl OsdController {
-    fn spawn() -> Option<Self> {
-        let hw = match HardwareOsd::open_if_present() {
+    pub fn spawn() -> Option<Self> {
+        let mut hw = match HardwareOsd::open_if_present() {
             Ok(Some(hw)) => hw,
             Ok(None) => return None,
             Err(error) => {
@@ -244,8 +249,9 @@ impl OsdController {
                 return None;
             }
         };
+        let info = hw.refresh_info().ok();
         let shared = Arc::new((
-            Mutex::new(OsdShared { latest: None, seq: 0, stop: false }),
+            Mutex::new(OsdShared { latest: None, seq: 0, menu: None, menu_seq: 0, info, stop: false }),
             Condvar::new(),
         ));
         let worker_shared = Arc::clone(&shared);
@@ -256,12 +262,31 @@ impl OsdController {
         Some(Self { shared, thread: Some(handle) })
     }
 
-    fn show(&self, osd: VolumeOsd) {
+    pub fn show(&self, osd: VolumeOsd) {
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.latest = Some(osd);
         guard.seq = guard.seq.wrapping_add(1);
         cv.notify_one();
+    }
+
+    /// Shows FRAME over the whole screen, or takes the menu away with `None`.
+    pub fn menu(&self, frame: Option<Arc<Canvas>>) {
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.menu = frame;
+        guard.menu_seq = guard.menu_seq.wrapping_add(1);
+        cv.notify_one();
+    }
+
+    /// The screen's size when the overlay can cover all of it (a kernel from
+    /// this release on); `None` on older kernels, whose overlay only fits the
+    /// capsule, or before the display is up.
+    pub fn full_screen(&self) -> Option<(u32, u32)> {
+        let (lock, _) = &*self.shared;
+        let info = lock.lock().unwrap_or_else(|e| e.into_inner()).info?;
+        let (w, h) = (info.crtc_w & !3, info.crtc_h & !3);
+        (w >= 160 && h >= 120 && info.max_w >= w && info.max_h >= h).then_some((w, h))
     }
 }
 
@@ -287,12 +312,14 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
     let mut rendered: Option<(u32, u32, VolumeOsd)> = None;
     let mut last_committed: Option<(u64, u8, i32)> = None;
     let mut hw_visible = false;
+    let mut menu_seen = 0u64;
+    let mut menu_up = false;
 
     loop {
-        let (osd_state, new_event, stop) = {
+        let (osd_state, new_event, stop, menu) = {
             let (lock, cv) = &*shared;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !guard.stop && guard.seq == seen_seq && anim.phase() == Phase::Idle {
+            while !guard.stop && guard.seq == seen_seq && guard.menu_seq == menu_seen && (menu_up || anim.phase() == Phase::Idle) {
                 guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             let stop = guard.stop;
@@ -300,7 +327,11 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
             if new_event {
                 seen_seq = guard.seq;
             }
-            (guard.latest, new_event, stop)
+            let menu = (guard.menu_seq != menu_seen).then(|| {
+                menu_seen = guard.menu_seq;
+                guard.menu.clone()
+            });
+            (guard.latest, new_event, stop, menu)
         };
 
         if stop {
@@ -308,11 +339,60 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
             return;
         }
 
+        // The FN menu: the whole screen while it is up, the capsule after.
+        if let Some(menu) = menu {
+            match menu {
+                Some(frame) => {
+                    let full = Layout {
+                        crtc_w: frame.w,
+                        crtc_h: frame.h,
+                        win_x: 0,
+                        win_y: 0,
+                        win_w: frame.w,
+                        win_h: frame.h,
+                        scale: 1.0,
+                        pill_x: 0.0,
+                        pill_y: 0.0,
+                        pill_w: 0.0,
+                        pill_h: 0.0,
+                        slide_px: 0.0,
+                    };
+                    if let Err(error) = hw.present(&full, &frame, 255, 0) {
+                        eprintln!("system ui: menu commit failed: {error}");
+                    }
+                    menu_up = true;
+                    hw_visible = true;
+                }
+                None => {
+                    if menu_up {
+                        let _ = hw.hide();
+                        hw_visible = false;
+                    }
+                    menu_up = false;
+                    anim = Animator::new(Instant::now());
+                    rendered = None;
+                    last_committed = None;
+                }
+            }
+            if let Ok(info) = hw.refresh_info() {
+                let (lock, _) = &*shared;
+                lock.lock().unwrap_or_else(|e| e.into_inner()).info = Some(info);
+            }
+        }
+        if menu_up {
+            // The menu shows the volume itself.
+            continue;
+        }
+
         let now = Instant::now();
         if new_event {
             let was_idle = anim.phase() == Phase::Idle;
             if was_idle || layout.is_none() {
                 if let Ok(info) = hw.refresh_info() {
+                    {
+                        let (lock, _) = &*shared;
+                        lock.lock().unwrap_or_else(|e| e.into_inner()).info = Some(info);
+                    }
                     let next_layout = Layout::for_screen(info.crtc_w, info.crtc_h, info.max_w, info.max_h);
                     if next_layout.map(|l| (l.win_w, l.win_h, l.win_x, l.win_y))
                         != layout.map(|l| (l.win_w, l.win_h, l.win_x, l.win_y))
@@ -375,7 +455,8 @@ fn osd_worker(mut hw: HardwareOsd, shared: Arc<(Mutex<OsdShared>, Condvar)>) {
     }
 }
 
-fn bind_cmd_socket() -> Option<UnixDatagram> {
+/// The socket the Launcher sends volume changes to (`U`, `D`, `M`).
+pub fn bind_cmd_socket() -> Option<UnixDatagram> {
     let addr = SocketAddr::from_abstract_name(CMD_SOCKET).ok()?;
     let sock = UnixDatagram::bind_addr(&addr).ok()?;
     let _ = sock.set_nonblocking(true);
@@ -418,6 +499,26 @@ fn apply_volume_actions(
     Ok(())
 }
 
+/// Sends the volume step to the Launcher, which shows it on its own slider.
+pub struct Feedback {
+    sender: UnixDatagram,
+    address: SocketAddr,
+}
+
+impl Feedback {
+    pub fn new() -> io::Result<Feedback> {
+        let sender = UnixDatagram::unbound()?;
+        sender.set_nonblocking(true)?;
+        Ok(Feedback { sender, address: SocketAddr::from_abstract_name(FEEDBACK)? })
+    }
+
+    pub fn send(&self, step: u8) {
+        let _ = self.sender.send_to_addr(&[step], &self.address);
+    }
+}
+
+/// The volume keys alone, without the system menu or background audio: the
+/// Launcher runs the system UI service instead (`--system-ui`).
 pub fn listen(path: &str) -> io::Result<()> {
     let device = if path == "-" { None } else { Some(File::open(path)?) };
     let cmd_sock = bind_cmd_socket();

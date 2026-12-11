@@ -14,6 +14,10 @@
 # once here, with its cursor hidden, so a switch shows black rather than old
 # boot messages; the kernel prints none there on cards whose boot.scr leaves
 # out tty0, and only serious ones after boot on older cards (sysctl.d).
+#
+# An app that goes to the background from the FN system menu keeps running in
+# its own scope; `cli run` returns, and the launcher starts again here. Opening
+# it again brings that process forward (see the launcher's README).
 # While the boot splash runs (its socket exists) the console is the splash's:
 # it clears the console itself when the Launcher asks it to finish.
 dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
@@ -32,13 +36,19 @@ runtime_runner() {
         printf '%s\n' /data/device/runtime/1/bin/gizlet-run
 }
 # Daemons run through the raylib/Mesa-free CLI while still resolving Runtime 1's
-# libasound / GStreamer when needed, saving 15–20 MiB RAM vs mapping Mesa.
+# libasound / GStreamer when needed, saving 15–20 MiB RAM vs mapping Mesa. The
+# system UI service draws with raylib's font and image loaders, so the volume
+# keys' listener that older base systems start (--volume-keys DEVICE) is the
+# Launcher's program, as --system-ui is.
 case ${1-} in
-    --castd|--volume-keys) exec "$(runtime_runner)" "$cli" "$@" ;;
+    --castd) exec "$(runtime_runner)" "$cli" "$@" ;;
 esac
 # Options such as --probe pass straight through.
 [ $# -eq 0 ] || exec "$(runtime_runner)" "$launcher" "$@"
-if [ ! -e /usr/lib/systemd/system/gizlet-volume-keys@.service ]; then
+# Base systems from before the system UI service ran the volume keys'
+# listener per device; older ones not at all, so it runs here for the session.
+if [ ! -e /usr/lib/systemd/system/gizlet-volume-keys@.service ] &&
+    [ ! -e /usr/lib/systemd/system/gizlet-system-ui.service ]; then
     for device in /sys/class/input/event*; do
         [ -r "$device/device/name" ] || continue
         read -r name < "$device/device/name"

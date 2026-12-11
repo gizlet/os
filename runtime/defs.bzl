@@ -16,6 +16,8 @@ def _raylib_library_impl(ctx):
     inputs = {
         ctx.file._script: "build_raylib.sh",
         ctx.file.es3_patch: "raylib-es3.patch",
+        ctx.file._app_source: "gizlet_app.c",
+        ctx.file._app_header: "gizlet_app.h",
     }
     archive_name = ""
     if ctx.file.archive:
@@ -63,6 +65,8 @@ raylib_library = rule(
         "out": attr.output(mandatory = True),
         "soname_suffix": attr.string(default = "600"),
         "source_date_epoch": attr.int(default = 1704067200),
+        "_app_header": attr.label(default = Label(":gizlet_app.h"), allow_single_file = True),
+        "_app_source": attr.label(default = Label(":gizlet_app.c"), allow_single_file = True),
         "_crates": attr.label(default = Label("@launcher_crates//:vendor")),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
         "_script": attr.label(default = Label(":build_raylib.sh"), allow_single_file = True),
@@ -115,6 +119,7 @@ def _gizlet_runtime_impl(ctx):
         ctx.file._gl_info: "gl-info.c",
         ctx.file._vk_info: "vk-info.c",
         ctx.file._font_builder: "build_fonts.py",
+        ctx.file._app_header: "gizlet_app.h",
     }
     for font_input in ctx.files.font_inputs:
         inputs[font_input] = "font-inputs/" + font_input.basename
@@ -159,6 +164,7 @@ gizlet_runtime = rule(
         "notices": attr.label_keyed_string_dict(allow_files = True, doc = "Copyright notices of the built libraries -> name of their share/doc directory."),
         "out": attr.output(mandatory = True),
         "source_date_epoch": attr.int(default = 1704067200),
+        "_app_header": attr.label(default = Label(":gizlet_app.h"), allow_single_file = True),
         "_gl_info": attr.label(default = Label(":gl-info.c"), allow_single_file = True),
         "_vk_info": attr.label(default = Label(":vk-info.c"), allow_single_file = True),
         "_font_builder": attr.label(default = Label(":build_fonts.py"), allow_single_file = True),

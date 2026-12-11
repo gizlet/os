@@ -782,9 +782,25 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         // The app inherits the lock too, so anything it leaves running keeps it.
         unsafe { libc::fcntl(running.as_raw_fd(), libc::F_SETFD, 0) };
     }
-    // Pressing Home ends the app; the launcher comes back.
-    let status = crate::supervise::run(&mut cmd).map_err(|e| format!("cannot start {}: {e}", program.display()))?;
+    // A heavy app needs the memory an app playing in the background holds,
+    // unless that app is this one, which comes forward instead.
+    #[cfg(all(unix, feature = "gizlet-os"))]
+    if package.manifest.kind() == Kind::App && package.manifest.heavy() {
+        let make_room = crate::system_ui::proto::ControlLine::MakeRoom(id.to_owned());
+        if let Some(answer) = crate::system_ui::client::request(&make_room, std::time::Duration::from_secs(2)) {
+            if let Some(stopped) = answer.strip_prefix("stopped ") {
+                println!("background audio stopped: {stopped}");
+            }
+        }
+    }
+    // Pressing Home ends the app, or opens the system menu, which can end it
+    // or send it to the background; either way the launcher comes back.
+    let outcome = crate::supervise::run_app(id, &mut cmd).map_err(|e| format!("cannot start {}: {e}", program.display()))?;
     drop(running);
+    let status = match outcome {
+        crate::supervise::Outcome::Ended(status) => status,
+        crate::supervise::Outcome::EndedAway | crate::supervise::Outcome::Background => std::process::exit(0),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;

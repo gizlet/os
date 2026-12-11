@@ -31,6 +31,9 @@ mod remote_ui;
 mod script;
 mod storefront;
 mod system;
+// The system UI talks to apps over Unix sockets.
+#[cfg(unix)]
+mod sysui;
 mod theme;
 mod ui;
 mod zones;
@@ -86,9 +89,19 @@ fn main() {
             return;
         }
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        Some("--system-ui") if args.len() == 1 => {
+            if let Err(error) = sysui::service::run(None) {
+                eprintln!("system ui: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // Older base systems start the system UI service as the volume keys' listener.
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         Some("--volume-keys") if args.len() == 2 => {
-            if let Err(error) = gizlet_launcher::volume_keys::listen(&args[1]) {
-                eprintln!("volume keys: {error}");
+            let device = Some(args[1].as_str()).filter(|d| *d != "-");
+            if let Err(error) = sysui::service::run(device) {
+                eprintln!("system ui: {error}");
                 std::process::exit(1);
             }
             return;
@@ -520,7 +533,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         }
     }
     if KMS && std::path::Path::new(apps::LAUNCH_REQUEST).is_file() {
-        let saved = ReturnState { page: app.return_page(), scroll: ui.return_scroll() };
+        let mut page = app.return_page();
+        // From Home or from `gizlet start`: if it plays in the background
+        // when the Launcher is back, the focus goes to Now Playing.
+        page.launched = std::fs::read_to_string(apps::LAUNCH_REQUEST).ok().map(|id| id.trim().to_string()).filter(|id| !id.is_empty());
+        let saved = ReturnState { page, scroll: ui.return_scroll() };
         let path = std::path::Path::new(apps::LAUNCH_RETURN);
         let temporary = path.with_extension("new");
         if let Err(error) = serde_json::to_vec(&saved)

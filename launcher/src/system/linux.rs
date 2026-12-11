@@ -360,14 +360,14 @@ impl Gauge {
     }
 }
 
-struct SysfsBacklight {
+pub(crate) struct SysfsBacklight {
     path: PathBuf,
     file: Option<File>,
     max: u32,
 }
 
 impl SysfsBacklight {
-    fn detect() -> Result<SysfsBacklight, Missing> {
+    pub(crate) fn detect() -> Result<SysfsBacklight, Missing> {
         let dir = class_dirs("backlight").into_iter().next().ok_or(Missing::NoHardware)?;
         let max = read_trim(&dir.join("max_brightness"))
             .and_then(|m| m.parse().ok())

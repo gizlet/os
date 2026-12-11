@@ -6,7 +6,7 @@ Runtime 1 holds Debian forky's own builds of glibc, OpenSSL 3, Mesa 26.2, libdrm
 
 The runtime carries PDFium from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) `chromium/8193`, built without V8 and XFA. The Launcher's CLI loads it to print. Its license and those of the libraries built into it are in `share/doc/pdfium/copyright`. [Manifest](../third_party/pdfium/repositories.bzl)
 
-The runtime provides two raylib shared libraries side by side, both built for DRM with OpenGL ES 3.0 through EGL and GBM, presenting frames by flipping scanout buffers (`SUPPORT_DRM_CACHE`, `8 × 4096` render batch):
+The runtime provides two raylib shared libraries side by side, both built for DRM with OpenGL ES 3.0 through EGL and GBM, presenting frames by flipping scanout buffers (`SUPPORT_DRM_CACHE`, `8 × 4096` render batch). Beyond raylib's default image formats, both load JPEG (`SUPPORT_FILEFORMAT_JPG`), the usual format of album covers:
 
 - **raylib 6.0** (`//runtime:raylib` → `libraylib.so.600`): built from the launcher's vendored `raylib-sys` 6.0.0 sources with [raylib-es3.patch](raylib-es3.patch). The Launcher, `rayui` and existing 6.0 apps link against it (`-l:libraylib.so.600` or `GIZLET_RAYLIB_LIB=<os>/bazel-bin/runtime`).
 - **raylib 6.2** (`//runtime:raylib62` → `libraylib.so.620`): built from the pinned upstream `raysan5/raylib` 6.2 archive with [raylib62-es3.patch](raylib62-es3.patch) ([Manifest](../third_party/raylib/repositories.bzl)), with its license notice in `share/doc/raylib-6.2/copyright`. New Rust (6.2 bindings) and C/C++ apps link against `bazel-bin/runtime/raylib62/libraylib.so` (`GIZLET_RAYLIB_LIB=<os>/bazel-bin/runtime/raylib62` or `-l:libraylib.so.620`). [raylib build](build_raylib.sh)
@@ -16,6 +16,7 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 | Path | Contents |
 | --- | --- |
 | `lib/` | glibc with its loader `ld-linux-aarch64.so.1`, OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`), libglvnd's `libEGL.so.1` and `libGLESv2.so.2`, Mesa's `libEGL_mesa.so.0`, `libgbm.so.1` and `libgallium`, Vulkan loader `libvulkan.so.1` and ICDs (`libvulkan_panfrost.so`, `libvulkan_lvp.so`), libdrm, LLVM, raylib (`libraylib.so.600` and `libraylib.so.620`), GStreamer, and PDFium's `libpdfium.so`, which draws PDF pages for printers that read only raster |
+| `include/gizlet_app.h` | The app lifecycle and media session API that `libraylib.so.600` and `libraylib.so.620` export: the FN menu's focus, background audio and the Now Playing session. See [Background audio](../launcher/README.md#background-audio) |
 | `lib/gstreamer-1.0/` | Selected GStreamer playback/codec plugins (`libgstlibav.so`, `libgstv4l2codecs.so`, etc.); the runtime's minimal LGPL-only FFmpeg libraries (`libav*.so.*`) exist solely as private backing libraries for `libgstlibav.so` (matching Debian's `gstreamer1.0-libav` SONAME) and are not part of the public app ABI |
 | `lib/alsa-lib/` | ALSA BlueALSA PCM and CTL plugins (`libasound2-plugin-bluez`) loaded automatically by Runtime 1's `libasound` when `/run/gizlet-asound.conf` routes sound to a Bluetooth speaker |
 | `lib/dri/`, `lib/gbm/` | Mesa's Gallium drivers and its GBM backend |

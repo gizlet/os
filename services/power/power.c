@@ -24,6 +24,13 @@
  * lasts as long as its connection, so an app that exits or crashes gives the
  * device back to the timer. A nearly empty battery ends every lease.
  *
+ * While something plays in the background (a `playing` lease, held by the
+ * system UI service for the current media session), the device does not
+ * sleep: idle, the power key and Sleep turn the screen off instead, a button
+ * press or the power key lights it again, and volume keys keep working with
+ * the screen off. If playback stops while the screen is off, the device
+ * sleeps PLAYING_GRACE_MS later.
+ *
  * It runs on the system, not in the launcher, so the timer also runs while an
  * app has the screen. The file is read again whenever it changes.
  */
@@ -67,6 +74,8 @@
  * them. */
 #define PENDING_MS 50
 #define PENDING_LIMIT_MS 10000
+/* With the screen off for playback, how long after it stops the device sleeps. */
+#define PLAYING_GRACE_MS 60000
 #define BITS(n) (((n) + 7) / 8)
 
 struct device {
@@ -79,6 +88,8 @@ struct device {
     int rest[ABS_CNT];
     /* Each axis's value when the inputs were grabbed: what other readers saw. */
     int seen[ABS_CNT];
+    /* Only volume keys: not grabbed, and not use, with the screen off for playback. */
+    int volume_only;
 };
 
 static struct device devices[MAX_DEVICES];
@@ -88,11 +99,16 @@ static enum screen_state screen = SCREEN_ON;
 static int saved_brightness = -1;
 static int grabbed;
 static volatile sig_atomic_t stopping, sleep_requested;
+/* The screen is off because something plays, rather than for sleep. */
+static int playing_dark;
+/* The battery is nearly empty: `playing` is ignored until it is not. */
+static int battery_low;
 
 /* Apps holding a lease, each on its own connection. */
 struct client {
     int fd;
     enum lease lease;
+    int playing;
     char line[64];
     size_t len;
 };
@@ -249,6 +265,7 @@ static void resync(struct device *d) {
 static void grab(int on) {
     for (int i = 0; i < ndevices; i++) {
         struct device *d = &devices[i];
+        if (on && d->volume_only && playing_dark) continue;
         if (on) {
             for (int a = 0; a < ABS_CNT; a++) {
                 struct input_absinfo now;
@@ -262,6 +279,7 @@ static void grab(int on) {
 }
 
 static void set_screen(enum screen_state next) {
+    if (next != SCREEN_OFF) playing_dark = 0;
     if (next == screen) return;
     if (screen == SCREEN_ON) saved_brightness = blanked ? blank_brightness : read_int(backlight, "brightness");
     /* Whatever the lease asked of the backlight is redone after this. */
@@ -371,11 +389,19 @@ static int read_client(int i) {
                 enum request r = lease_parse(c->line);
                 if (r == REQUEST_SLEEP) sleep_requested = 1;
                 c->lease = lease_apply(c->lease, r);
+                c->playing = lease_playing_apply(c->playing, r) && !battery_low;
             }
             c->len = 0;
         }
     }
     return !(n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR));
+}
+
+static int held_playing(void) {
+    for (int i = 0; i < nclients; i++) {
+        if (clients[i].playing) return 1;
+    }
+    return 0;
 }
 
 static enum lease held_lease(void) {
@@ -501,7 +527,10 @@ static void rescan(void) {
                 }
             }
         }
-        if (grabbed) ioctl(fd, EVIOCGRAB, 1);
+        unsigned char keys[BITS(KEY_CNT)] = {0};
+        d->volume_only = !test_bit(types, EV_ABS) && ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) >= 0 &&
+                         lease_volume_only(keys, sizeof keys);
+        if (grabbed && !(d->volume_only && playing_dark)) ioctl(fd, EVIOCGRAB, 1);
     }
     closedir(dir);
 }
@@ -569,7 +598,7 @@ int main(int argc, char **argv) {
     sigaction(SIGUSR1, &sa, NULL);
     open_socket();
 
-    long long last_use = now_ms(), last_event = last_use, last_scan = 0, settle_until = 0;
+    long long last_use = now_ms(), last_event = last_use, last_scan = 0, settle_until = 0, playing_ended_at = 0;
     /* A sleep asked for by the power key or SIGUSR1, once every button is up
      * and every stick at rest (sticks only up to PENDING_LIMIT_MS). */
     int pending = 0;
@@ -594,11 +623,18 @@ int main(int argc, char **argv) {
                     set_screen(SCREEN_ON);
                 }
             }
-            if (lease_keeps_awake(held_lease()) && lease_battery_low(external, battery_percent())) {
-                puts("gizlet-power: battery low; the apps' leases end");
-                fflush(stdout);
-                notify("battery-low\n", lease_keeps_awake);
-                for (int i = 0; i < nclients; i++) clients[i].lease = LEASE_NONE;
+            if (lease_keeps_awake(held_lease()) || held_playing() || battery_low) {
+                battery_low = lease_battery_low(external, battery_percent());
+                if (battery_low && (lease_keeps_awake(held_lease()) || held_playing())) {
+                    puts("gizlet-power: battery low; the apps' leases end");
+                    fflush(stdout);
+                    for (int i = 0; i < nclients; i++) {
+                        if (!lease_keeps_awake(clients[i].lease) && !clients[i].playing) continue;
+                        send(clients[i].fd, "battery-low\n", 12, MSG_NOSIGNAL | MSG_DONTWAIT);
+                        clients[i].lease = LEASE_NONE;
+                        clients[i].playing = 0;
+                    }
+                }
             }
         }
         int seconds = sleep_after_seconds(config, external);
@@ -622,8 +658,26 @@ int main(int argc, char **argv) {
         /* Off, after a failed sleep, waits for a press. */
         enum screen_state next = screen == SCREEN_OFF ? SCREEN_OFF : idle_next(screen, t, &last_use, seconds, DIM_SECONDS, held);
         int released = pending && !any_key_down() && (t - pending_since >= PENDING_LIMIT_MS || !controls_held());
-        if ((next == SCREEN_OFF && screen != SCREEN_OFF) || released) {
+        int playing = held_playing();
+        if (playing_dark && !playing) {
+            if (!playing_ended_at) playing_ended_at = t;
+        } else {
+            playing_ended_at = 0;
+        }
+        int playing_over = playing_ended_at && t - playing_ended_at >= PLAYING_GRACE_MS;
+        if ((next == SCREEN_OFF && screen != SCREEN_OFF) || released || playing_over) {
             pending = 0;
+            /* Something plays: the screen goes off and the device stays up. */
+            if (playing) {
+                if (screen != SCREEN_OFF) {
+                    playing_dark = 1;
+                    set_screen(SCREEN_OFF);
+                    puts("gizlet-power: screen off while something plays");
+                    fflush(stdout);
+                }
+                continue;
+            }
+            playing_ended_at = 0;
             enum suspend_result r = SUSPEND_CANCELLED;
             int ota_lock = open("/run/gizlet-ota.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
             if (ota_lock >= 0) {
@@ -648,6 +702,7 @@ int main(int argc, char **argv) {
         if (seconds && screen == SCREEN_DIM && off_at - t < wait) wait = off_at - t;
         if (pending && PENDING_MS < wait) wait = PENDING_MS;
         if (grabbed && screen != SCREEN_OFF && t < settle_until && settle_until - t < wait) wait = settle_until - t;
+        if (playing_ended_at && PLAYING_GRACE_MS - (t - playing_ended_at) < wait) wait = PLAYING_GRACE_MS - (t - playing_ended_at);
         if (wait < 0) wait = 0;
         struct pollfd fds[MAX_DEVICES + 1 + MAX_CLIENTS];
         for (int i = 0; i < ndevices; i++) fds[i] = (struct pollfd){.fd = devices[i].fd, .events = POLLIN};
@@ -674,6 +729,8 @@ int main(int argc, char **argv) {
             struct input_event ev[64];
             ssize_t len;
             while ((len = read(devices[i].fd, ev, sizeof ev)) > 0) {
+                /* Volume keys with the screen off for playback change the volume only. */
+                if (playing_dark && devices[i].volume_only) continue;
                 for (size_t k = 0; k < (size_t)len / sizeof ev[0]; k++) {
                     used |= is_activity(&devices[i], &ev[k], &pressed, &power);
                 }
@@ -685,6 +742,7 @@ int main(int argc, char **argv) {
         if (t < settle_until) used = pressed = power = 0;
         if (screen == SCREEN_OFF) {
             if (pressed) {
+                playing_dark = 0;
                 last_use = last_event = t;
                 set_screen(SCREEN_ON);
             }

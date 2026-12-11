@@ -118,6 +118,8 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
         }
         Page::AppDetails => app.selected_app().and_then(|pkg| pkg.manifest.rgb()),
         Page::ServiceDetails => app.selected_service().and_then(|svc| svc.package.manifest.rgb()),
+        #[cfg(unix)]
+        Page::NowPlaying => app.now_playing_session().and_then(|s| app.installed_package(&s.id)).and_then(|pkg| pkg.manifest.rgb()),
         _ => None,
     }
 }
@@ -249,14 +251,13 @@ pub fn glyph<'a>(app: &App, g: &'a str) -> &'a str {
     }
 }
 
-/// The clock, Wi-Fi, ssh and battery at the top right. Returns the left edge used.
-pub fn status(p: &mut Painter, app: &App) -> f32 {
+/// Only the battery at the top right, as on the Now Playing page, whose
+/// sources take the room. Returns the left edge used.
+pub fn battery(p: &mut Painter, app: &App) -> f32 {
     let pal = p.colors();
     let cy = TOP_H / 2.0;
     let mut x = p.w - MARGIN;
-    let snap = app.snapshot.as_ref();
-
-    if let Some(Ok(b)) = snap.map(|s| &s.battery) {
+    if let Some(Ok(b)) = app.snapshot.as_ref().map(|s| &s.battery) {
         let h = 18.0;
         x -= h * 2.0 + 6.0;
         let fill = if b.charging() {
@@ -274,6 +275,15 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
         }
         x -= 26.0;
     }
+    x
+}
+
+/// The clock, Wi-Fi, ssh and battery at the top right. Returns the left edge used.
+pub fn status(p: &mut Painter, app: &App) -> f32 {
+    let pal = p.colors();
+    let cy = TOP_H / 2.0;
+    let mut x = battery(p, app);
+    let snap = app.snapshot.as_ref();
 
     if let Some(Ok(w)) = snap.map(|s| &s.wifi) {
         if w.on && w.adapter {
