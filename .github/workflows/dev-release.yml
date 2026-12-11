@@ -22,11 +22,13 @@ defaults:
   run:
     shell: bash
 
-# A newer push cancels a run still in progress. A run cancelled while uploading
-# leaves a directory without a manifest, which the next run deletes.
+# A run in progress always finishes, so busy days still publish: a newer push
+# waits for it, and only the newest push waits (GitHub cancels an older waiting
+# run). Runs therefore publish in push order. A run cancelled by hand while
+# uploading leaves a directory without a manifest, which the next run deletes.
 concurrency:
   group: dev-release
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   version:
