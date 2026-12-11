@@ -30,6 +30,7 @@ mod remote_ui;
 mod script;
 mod storefront;
 mod system;
+mod sysui;
 mod theme;
 mod ui;
 mod zones;
