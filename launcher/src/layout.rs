@@ -141,6 +141,12 @@ pub fn profile_folders(dir: &Path) -> io::Result<()> {
 /// their accounts, and the owners and modes of the table above. A problem
 /// with one path does not stop the others; each is reported on standard error.
 pub fn prepare(library: &Library) {
+    // First what an install or uninstall cut short, so a package an older
+    // installer left aside (0700) is back in place before its modes are fixed.
+    match library.lock_waiting() {
+        Ok(_lock) => library.recover(),
+        Err(e) => eprintln!("gizlet: cannot finish what an install cut short: {e}"),
+    }
     let mut problems = Vec::new();
     let mut note = |what: &Path, result: io::Result<Fixed>| match result {
         Ok(_) => {}

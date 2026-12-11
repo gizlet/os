@@ -1322,13 +1322,16 @@ def check_unprivileged(console, image):
 
 def make_layout_old(console):
     """Leaves the card as a rollback to an older Launcher, root copying files in, or a desktop app from before
-    apps without root leave it: package folders 0700, an installed app without a user, saves root's and nobody's
+    apps without root leave it: package folders 0700, one of them left aside by an install cut short, an installed
+    app without a user, saves root's and nobody's
     (65534, as RetroArch, PPSSPP and Browser write them there), and the home root's."""
     send(console, shell_app(USER_C), "/tmp/user-c.gzl")
     console.command(f"gizlet install /tmp/user-c.gzl >/dev/null && rm /tmp/user-c.gzl && "
                     f"bun -e 'const f = \"/data/device/settings/uids.json\"; const t = await Bun.file(f).json(); "
                     f"delete t.ids[\"{USER_C}\"]; await Bun.write(f, JSON.stringify(t))' && "
                     f"chmod 0700 /data/device/packages/apps/{USER_C} /data/device/packages/apps/{USER_C}/bin && "
+                    # An older installer cut short after moving the installed version aside.
+                    f"mv /data/device/packages/apps/{USER_C} /data/device/packages/apps/.old-{USER_C} && "
                     f"mkdir -p /run/gizlet/profile/apps/{USER_C}/states && echo old-save > /run/gizlet/profile/apps/{USER_C}/old-save && "
                     f"echo nobody-save > /run/gizlet/profile/apps/{USER_C}/states/slot1 && "
                     f"chown -R root:root /run/gizlet/profile/apps/{USER_C} /run/gizlet/profile/apps/{USER_A} /home && "
