@@ -311,6 +311,9 @@ pub struct Summary {
     /// confirmation before installing it lists them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+    /// Schema 3 game platform (`native`, `portmaster`, `nes`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
 }
 
 fn app_kind() -> String {
@@ -337,6 +340,10 @@ impl Summary {
 
     pub fn is_service(&self) -> bool {
         self.kind == "service"
+    }
+
+    pub fn is_runtime(&self) -> bool {
+        self.kind == "runtime"
     }
 
     /// Installable by link, but not approved for the lists.
@@ -556,6 +563,25 @@ pub struct Featured {
     pub sections: Vec<Section>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RuntimePackage {
+    pub repo: String,
+    #[serde(default)]
+    pub repository_id: Option<u64>,
+    pub id: String,
+    pub version: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub channel: Option<Channel>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Offer {
     pub repo: String,
@@ -569,9 +595,11 @@ pub struct Offer {
     pub version: String,
     pub tag: String,
     pub package: Package,
+    #[serde(default)]
+    pub runtimes: Vec<RuntimePackage>,
 }
 
-/// What `/v1/updates` says about one installed app.
+/// What `/v1/updates` says about one installed app, service, or runtime.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UpdateStatus {
     pub repo: String,
@@ -583,12 +611,16 @@ pub struct UpdateStatus {
     pub tag: Option<String>,
     pub kind: Option<String>,
     pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     pub name: Option<String>,
     #[serde(default)]
     pub names: BTreeMap<String, String>,
     pub color: Option<String>,
     pub device_icon_url: Option<String>,
     pub package: Option<Package>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<RuntimePackage>,
     /// The update is older than what is installed: back to stable from a development release.
     #[serde(default)]
     pub downgrade: bool,
@@ -674,6 +706,8 @@ struct Pending {
     id: String,
     origin: Option<Origin>,
     before: Option<String>,
+    #[serde(default)]
+    runtime: bool,
 }
 
 /// When `id` was installed, as a string that changes with every install
@@ -698,6 +732,7 @@ struct Source<'a> {
     tag: &'a str,
     /// The channel it was offered on, which the origin records.
     channel: Channel,
+    runtimes: &'a [RuntimePackage],
 }
 
 /// The Store package a file on the device is, for [`Store::install_local`]: a desktop
@@ -801,6 +836,11 @@ impl Store {
     }
 
     fn asset_url<'a>(&self, url: &'a str) -> Cow<'a, str> {
+        if url.starts_with('/') {
+            let api = self.api();
+            let base = api.strip_suffix("/api").unwrap_or(&api);
+            return Cow::Owned(format!("{base}{url}"));
+        }
         if self.api.is_some() || !url.starts_with("https://") {
             return Cow::Borrowed(url);
         }
@@ -954,6 +994,19 @@ impl Store {
         }
     }
 
+    fn offer_on_with_library(&self, library: &Library, repo: &str, channel: Option<Channel>) -> Result<(Offer, Channel), Error> {
+        let recorded = self
+            .origins()
+            .into_values()
+            .chain(library.runtimes().into_iter().filter_map(|rt| self.runtime_origin(library, rt.id())))
+            .find(|o| o.repo.eq_ignore_ascii_case(repo))
+            .map(|o| o.channel);
+        if let Some(channel) = channel.or(recorded) {
+            return Ok((self.offer(repo, channel)?, channel));
+        }
+        self.offer_on(repo, None)
+    }
+
     /// What installing the gizlet an app asked for installs: `link`, its key or a short link, from
     /// the development releases when the version the person confirmed is one, else from the channel
     /// an install chooses (see `offer_on`).
@@ -964,23 +1017,45 @@ impl Store {
         self.offer_on(&repo, channel)
     }
 
-    /// Installs or updates what `repo` holds, an app or a service, from its channel (see `offer_on`).
+    /// Installs or updates what `repo` holds, an app, service or runtime, from its channel (see `offer_on`).
     pub fn install(&self, library: &Library, repo: &str, channel: Option<Channel>, progress: &mut dyn FnMut(Progress)) -> Result<App, Error> {
-        let (offer, channel) = self.offer_on(repo, channel)?;
+        let (offer, channel) = self.offer_on_with_library(library, repo, channel)?;
         let kind = kind_of(&offer.kind)?;
-        let source = Source { repo: &offer.repo, category: offer.category.as_deref(), repository_id: offer.repository_id, id: &offer.id, kind, replaces: None, version: &offer.version, tag: &offer.tag, channel };
+        let source = Source {
+            repo: &offer.repo,
+            category: offer.category.as_deref(),
+            repository_id: offer.repository_id,
+            id: &offer.id,
+            kind,
+            replaces: None,
+            version: &offer.version,
+            tag: &offer.tag,
+            channel,
+            runtimes: &offer.runtimes,
+        };
         self.install_package(library, source, &offer.package, progress)
     }
 
     /// Installs `repo` only while it offers what was asked for: `id`, as `kind`. A page shown from
     /// saved lists may be out of date, and a service is only installed after asking.
     pub fn install_expecting(&self, library: &Library, repo: &str, id: &str, kind: Kind, channel: Option<Channel>, progress: &mut dyn FnMut(Progress)) -> Result<App, Error> {
-        let (offer, channel) = self.offer_on(repo, channel)?;
+        let (offer, channel) = self.offer_on_with_library(library, repo, channel)?;
         let offered = kind_of(&offer.kind)?;
         if offer.id != id || offered != kind {
             return Err(Error::Other(format!("{repo} now offers {} as {}; open its page again", offer.id, apps::kind_word(offered))));
         }
-        let source = Source { repo: &offer.repo, category: offer.category.as_deref(), repository_id: offer.repository_id, id: &offer.id, kind, replaces: None, version: &offer.version, tag: &offer.tag, channel };
+        let source = Source {
+            repo: &offer.repo,
+            category: offer.category.as_deref(),
+            repository_id: offer.repository_id,
+            id: &offer.id,
+            kind,
+            replaces: None,
+            version: &offer.version,
+            tag: &offer.tag,
+            channel,
+            runtimes: &offer.runtimes,
+        };
         self.install_package(library, source, &offer.package, progress)
     }
 
@@ -994,7 +1069,7 @@ impl Store {
         if kind_of(update.kind.as_deref().unwrap_or("app"))? != kind {
             return Err(Error::Other(format!("{} is no longer {}; uninstall it and install it again", update.id, apps::kind_word(kind))));
         }
-        let origin = self.origin(&update.id);
+        let origin = self.origin_for_kind(library, &update.id, kind);
         // An update found for the channel it followed then: not once it follows another.
         let channel = origin.as_ref().map(|o| o.channel).unwrap_or_default();
         if update.channel.is_some_and(|asked| asked != channel) {
@@ -1002,7 +1077,18 @@ impl Store {
         }
         // The repository it came from, by GitHub's id when the API knows it now and did not then.
         let repository_id = update.repository_id.or_else(|| origin.and_then(|o| o.repository_id));
-        let source = Source { repo: &update.repo, category: update.category.as_deref(), repository_id, id: &update.id, kind, replaces: Some(&update.installed), version, tag, channel };
+        let source = Source {
+            repo: &update.repo,
+            category: update.category.as_deref(),
+            repository_id,
+            id: &update.id,
+            kind,
+            replaces: Some(&update.installed),
+            version,
+            tag,
+            channel,
+            runtimes: &update.runtimes,
+        };
         self.install_package(library, source, package, progress)
     }
 
@@ -1011,6 +1097,16 @@ impl Store {
     pub fn set_channel(&self, library: &Library, id: &str, channel: Channel) -> Result<Kind, Error> {
         let _lock = self.lock(library)?;
         let kind = library.get(id).map_err(Error::Other)?.manifest.kind();
+        if kind == Kind::Runtime {
+            let Some(mut origin) = self.runtime_origin(library, id) else {
+                return Err(Error::OtherSource { id: id.into(), from: None });
+            };
+            if origin.channel != channel {
+                origin.channel = channel;
+                self.write_runtime_origin(library, id, Some(origin)).map_err(other)?;
+            }
+            return Ok(kind);
+        }
         let mut origins = self.origins();
         let Some(origin) = origins.get_mut(id) else {
             return Err(Error::OtherSource { id: id.into(), from: None });
@@ -1034,7 +1130,7 @@ impl Store {
             // An update is for the copy its repository installed: not for one another install put in its
             // place since, from another repository or a file, even with the same version. Installing from
             // there is the user's choice; an update found before it must not undo it.
-            let from_there = self.origin(id).is_some_and(|o| {
+            let from_there = self.origin_for_kind(library, id, source.kind).is_some_and(|o| {
                 o.repo.eq_ignore_ascii_case(repo) && (o.repository_id.is_none() || source.repository_id.is_none() || o.repository_id == source.repository_id)
             });
             if !from_there || current.as_ref().is_none_or(|app| app.manifest.version != expected) {
@@ -1043,8 +1139,9 @@ impl Store {
         }
         // An update found for the channel it followed then, which a channel switch since has changed:
         // checked again here, under the lock that switch takes too.
-        if source.replaces.is_some() && self.channel(id) != source.channel {
-            return Err(Error::Other(format!("{id} now follows the {} channel; check for updates again", self.channel(id))));
+        let current_channel = self.origin_for_kind(library, id, source.kind).map(|o| o.channel).unwrap_or_default();
+        if source.replaces.is_some() && current_channel != source.channel {
+            return Err(Error::Other(format!("{id} now follows the {current_channel} channel; check for updates again")));
         }
         check_kind(current.as_ref(), id, source.kind)?;
         let (Some(url), Some(sha256), Some(size)) = (&package.url, &package.sha256, package.size) else {
@@ -1053,16 +1150,31 @@ impl Store {
         if !is_sha256(sha256) || size == 0 || size > PACKAGE_LIMIT {
             return Err(Error::Other("the Store sent an invalid package".into()));
         }
-        let file = self.download(&self.asset_url(url), sha256, size, progress)?;
+
+        // Install/upgrade missing or outdated runtimes FIRST, aborting before touching the app.
+        let added_runtimes = self.install_runtime_deps(library, source.runtimes, source.channel, progress)?;
+
+        let file = match self.download(&self.asset_url(url), sha256, size, progress) {
+            Ok(file) => file,
+            Err(error) => {
+                for added_id in added_runtimes {
+                    let _ = library.remove(&added_id);
+                }
+                return Err(error);
+            }
+        };
         if let Some(control) = &self.control {
             if let Err(error) = control.begin_install() {
                 let _ = fs::remove_file(&file);
+                for added_id in added_runtimes {
+                    let _ = library.remove(&added_id);
+                }
                 return Err(error);
             }
         }
         progress(Progress::Installing);
         // What a newer launcher recorded about it stays, for that launcher.
-        let kept = self.origin(id).filter(|o| o.repo == repo).map(|o| o.other).unwrap_or_default();
+        let kept = self.origin_for_kind(library, id, source.kind).filter(|o| o.repo == repo).map(|o| o.other).unwrap_or_default();
         let origin = Origin {
             repo: repo.into(),
             category: source.category.map(str::to_owned),
@@ -1073,9 +1185,207 @@ impl Store {
             channel: source.channel,
             other: kept,
         };
-        let installed = self.install_recorded(library, id, Some(origin), || library.install_as(&file, id, source.kind).map_err(Error::Other));
+        let installed = self.install_recorded(library, id, source.kind, Some(origin), || library.install_as(&file, id, source.kind).map_err(Error::Other));
         let _ = fs::remove_file(&file);
+        if installed.is_err() {
+            for added_id in added_runtimes {
+                let _ = library.remove(&added_id);
+            }
+        }
         installed
+    }
+
+    /// Downloads, verifies (`sha256`, zip/CHECKSUMS/manifest/rootfs), and atomically installs
+    /// missing or outdated runtime dependencies under the Store lock before installing a dependent.
+    /// Returns the IDs of newly added runtimes (for rollback if the main package fails).
+    fn install_runtime_deps(
+        &self,
+        library: &Library,
+        runtimes: &[RuntimePackage],
+        default_channel: Channel,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Vec<String>, Error> {
+        if runtimes.is_empty() {
+            return Ok(Vec::new());
+        }
+        struct StagedRuntime<'a> {
+            rt: &'a RuntimePackage,
+            channel: Channel,
+            sha256: String,
+            gzl_path: PathBuf,
+            existed: bool,
+        }
+        struct CleanDir<'a>(&'a Path);
+        impl Drop for CleanDir<'_> {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(self.0);
+            }
+        }
+
+        let mut needed: Vec<(&RuntimePackage, String, String, u64, Channel, bool)> = Vec::new();
+        let mut seen = HashSet::new();
+        for rt in runtimes {
+            if !seen.insert(rt.id.clone()) {
+                continue;
+            }
+            if !apps::is_valid_id(&rt.id) {
+                return Err(Error::Other(format!("{:?} is not a runtime ID", rt.id)));
+            }
+            repo_path(&rt.repo)?;
+            check_kind(library.get(&rt.id).ok().as_ref(), &rt.id, Kind::Runtime)?;
+            let (Some(url), Some(sha256), Some(size)) = (&rt.url, &rt.sha256, rt.size) else {
+                return Err(Error::Other(format!("runtime {} is missing download metadata", rt.id)));
+            };
+            let sha256 = sha256.to_ascii_lowercase();
+            if !is_sha256(&sha256) || size == 0 || size > PACKAGE_LIMIT {
+                return Err(Error::Other(format!("the Store sent an invalid runtime package for {}", rt.id)));
+            }
+            let current = library.find_runtime(&rt.id).ok();
+            let current_origin = self.runtime_origin(library, &rt.id);
+            let current_matches = current.as_ref().is_some_and(|installed| {
+                installed.manifest.version == rt.version
+                    && current_origin.as_ref().is_some_and(|o| o.repo.eq_ignore_ascii_case(&rt.repo) && o.sha256 == sha256)
+            });
+            if current_matches {
+                continue;
+            }
+            if crate::layout::is_runtime_mounted(&rt.id) {
+                return Err(Error::Other(format!("runtime {} is mounted; quit apps using it first", rt.id)));
+            }
+            let channel = rt.channel.or_else(|| current_origin.map(|o| o.channel)).unwrap_or(default_channel);
+            needed.push((rt, url.clone(), sha256, size, channel, current.is_some()));
+        }
+
+        if needed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.clean_stale_tx_dirs();
+        let tx_dir = self.dir.join(format!("downloads/tx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tx_dir);
+        fs::create_dir_all(&tx_dir).map_err(other)?;
+        let _clean_tx = CleanDir(&tx_dir);
+
+        // Phase 1: Download & verify ALL needed runtimes before swapping any on disk.
+        let mut verified = Vec::with_capacity(needed.len());
+        for (rt, url, sha256, size, channel, existed) in needed {
+            let dl = self.download(&self.asset_url(&url), &sha256, size, progress)?;
+            let gzl_path = tx_dir.join(format!("{}.gzl", rt.id));
+            if fs::rename(&dl, &gzl_path).is_err() {
+                fs::copy(&dl, &gzl_path).map_err(other)?;
+                let _ = fs::remove_file(&dl);
+            }
+            library.verify_package(&gzl_path, &rt.id, Kind::Runtime).map_err(Error::Other)?;
+            verified.push(StagedRuntime { rt, channel, sha256, gzl_path, existed });
+        }
+
+        // Phase 2: Commit each verified runtime + origin.json cleanly, rolling back new ones on error.
+        let mut newly_added = Vec::new();
+        for staged in verified {
+            let rt = staged.rt;
+            let previous = self.runtime_origin(library, &rt.id).filter(|o| o.repo.eq_ignore_ascii_case(&rt.repo));
+            let tag = if rt.tag.is_empty() { format!("v{}", rt.version) } else { rt.tag.clone() };
+            let origin = Origin {
+                repo: rt.repo.clone(),
+                category: None,
+                repository_id: rt.repository_id.or_else(|| previous.as_ref().and_then(|o| o.repository_id)),
+                version: rt.version.clone(),
+                tag,
+                sha256: staged.sha256,
+                channel: staged.channel,
+                other: previous.map(|o| o.other).unwrap_or_default(),
+            };
+            let res = self.install_recorded(library, &rt.id, Kind::Runtime, Some(origin), || {
+                library.install_as(&staged.gzl_path, &rt.id, Kind::Runtime).map_err(Error::Other)
+            });
+            match res {
+                Ok(_) => {
+                    if !staged.existed {
+                        newly_added.push(rt.id.clone());
+                    }
+                }
+                Err(error) => {
+                    for added_id in newly_added {
+                        let _ = library.remove(&added_id);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(newly_added)
+    }
+
+    /// Resolves and installs any missing `runner` / `runtimes` dependencies declared in `manifest`
+    /// under the Store lock (matching already-installed runtimes on either channel first, otherwise
+    /// querying the Store using `preferred_channel` or default Store offer resolution).
+    fn ensure_local_runtimes(&self, library: &Library, manifest: &apps::Manifest, preferred_channel: Option<Channel>) -> Result<Vec<String>, Error> {
+        let mut queue: std::collections::VecDeque<String> = manifest.runner.iter().chain(&manifest.runtimes).cloned().collect();
+        if queue.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen = HashSet::new();
+        let mut added: Vec<String> = Vec::new();
+        while let Some(spec) = queue.pop_front() {
+            if !seen.insert(spec.clone()) {
+                continue;
+            }
+            if let Ok(existing) = library.resolve_runtime(&spec) {
+                for transitive in existing.manifest.runner.iter().chain(&existing.manifest.runtimes) {
+                    if !seen.contains(transitive) {
+                        queue.push_back(transitive.clone());
+                    }
+                }
+                continue;
+            }
+            if !is_repo(&spec) {
+                for rollback in added {
+                    let _ = library.remove(&rollback);
+                }
+                return Err(Error::Other(format!("missing runtime dependency {spec}")));
+            }
+            let fetched = match preferred_channel {
+                Some(channel) => self.offer(&spec, channel).map(|offer| (offer, channel)),
+                None => self.offer_on_with_library(library, &spec, None),
+            };
+            let (offer, channel) = match fetched {
+                Ok(found) => found,
+                Err(error) => {
+                    for rollback in added {
+                        let _ = library.remove(&rollback);
+                    }
+                    return Err(error);
+                }
+            };
+            if kind_of(&offer.kind)? != Kind::Runtime {
+                for rollback in added {
+                    let _ = library.remove(&rollback);
+                }
+                return Err(Error::Other(format!("{spec} is packaged as {}, not a runtime", offer.kind)));
+            }
+            let rt_pkg = RuntimePackage {
+                repo: offer.repo.clone(),
+                repository_id: offer.repository_id,
+                id: offer.id.clone(),
+                version: offer.version.clone(),
+                tag: offer.tag.clone(),
+                url: offer.package.url.clone(),
+                sha256: offer.package.sha256.clone(),
+                size: offer.package.size,
+                channel: Some(channel),
+            };
+            let mut deps = offer.runtimes.clone();
+            deps.push(rt_pkg);
+            match self.install_runtime_deps(library, &deps, channel, &mut |_| {}) {
+                Ok(new_ids) => added.extend(new_ids),
+                Err(error) => {
+                    for rollback in added {
+                        let _ = library.remove(&rollback);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(added)
     }
 
     /// Installs `file`, a package already on the device that must hold `id` as `kind`. With
@@ -1087,6 +1397,11 @@ impl Store {
             return Err(Error::Other(format!("{id:?} is not an app ID")));
         }
         let _lock = self.lock(library)?;
+        let manifest = apps::package_manifest(file).map_err(Error::Other)?;
+        if manifest.id != id {
+            return Err(Error::Other(format!("the package holds {}, not {id}", manifest.id)));
+        }
+        check_kind(library.get(id).ok().as_ref(), id, kind)?;
         let origin = match source {
             None => None,
             Some(source) => {
@@ -1094,9 +1409,8 @@ impl Store {
                 if !is_sha256(source.sha256) {
                     return Err(Error::Other("the package's SHA-256 is invalid".into()));
                 }
-                check_kind(library.get(id).ok().as_ref(), id, kind)?;
                 // What the Store and a newer launcher recorded about it stays, as long as the repository does.
-                let previous = self.origin(id).filter(|o| o.repo == source.repo);
+                let previous = self.origin_for_kind(library, id, kind).filter(|o| o.repo == source.repo);
                 Some(Origin {
                     repo: source.repo.into(),
                     category: previous.as_ref().and_then(|o| o.category.clone()),
@@ -1109,7 +1423,14 @@ impl Store {
                 })
             }
         };
-        self.install_recorded(library, id, origin, || library.install_as(file, id, kind).map_err(Error::Other))
+        let added = self.ensure_local_runtimes(library, &manifest, source.map(|s| s.channel))?;
+        let res = self.install_recorded(library, id, kind, origin, || library.install_as(file, id, kind).map_err(Error::Other));
+        if res.is_err() {
+            for added_id in added {
+                let _ = library.remove(&added_id);
+            }
+        }
+        res
     }
 
     /// Downloads a package into `store/downloads`, resuming a partial file
@@ -1119,7 +1440,7 @@ impl Store {
         fs::create_dir_all(&dir).map_err(other)?;
         // Other packages' leftovers: a store install runs one download at a time.
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if !e.file_name().to_string_lossy().starts_with(sha256) {
+            if e.file_type().is_ok_and(|t| t.is_file()) && !e.file_name().to_string_lossy().starts_with(sha256) {
                 let _ = fs::remove_file(e.path());
             }
         }
@@ -1216,7 +1537,19 @@ impl Store {
             file.lock().map_err(other)?;
         }
         self.recover(library)?;
+        self.clean_stale_tx_dirs();
         Ok(file)
+    }
+
+    fn clean_stale_tx_dirs(&self) {
+        let dir = self.dir.join("downloads");
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir())
+                && entry.file_name().to_string_lossy().starts_with("tx-")
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     /// Finishes a Store install cut short (`Store::recover`), waiting for the Store's lock;
@@ -1244,21 +1577,34 @@ impl Store {
         };
         let landed = install_stamp(library, &pending.id).is_some_and(|now| Some(now) != pending.before);
         if landed {
-            self.set_origin(&pending.id, pending.origin)
-                .map_err(|e| Error::Other(format!("cannot finish recording where {} came from: {e}", pending.id)))?;
+            if pending.runtime || library.find_runtime(&pending.id).is_ok() {
+                self.write_runtime_origin(library, &pending.id, pending.origin)
+                    .map_err(|e| Error::Other(format!("cannot finish recording where {} came from: {e}", pending.id)))?;
+            } else {
+                self.set_origin(&pending.id, pending.origin)
+                    .map_err(|e| Error::Other(format!("cannot finish recording where {} came from: {e}", pending.id)))?;
+            }
         }
         fs::remove_file(&path).map_err(|e| Error::Other(format!("{}: {e}", path.display())))
     }
 
     /// Runs `install`, changing `id`'s origin record to `origin` once it has
     /// committed, recoverably: see [`Store::recover`]. Holds the Store lock.
-    fn install_recorded(&self, library: &Library, id: &str, origin: Option<Origin>, install: impl FnOnce() -> Result<App, Error>) -> Result<App, Error> {
+    fn install_recorded(&self, library: &Library, id: &str, kind: Kind, origin: Option<Origin>, install: impl FnOnce() -> Result<App, Error>) -> Result<App, Error> {
         let before = install_stamp(library, id);
-        let pending = serde_json::to_vec(&Pending { id: id.into(), origin: origin.clone(), before }).map_err(other)?;
+        let is_runtime = kind == Kind::Runtime;
+        let pending = serde_json::to_vec(&Pending { id: id.into(), origin: origin.clone(), before, runtime: is_runtime }).map_err(other)?;
         write_atomic(&self.pending_path(), &pending).map_err(other)?;
         let installed = install();
         let id = installed.as_ref().map_or(id, |app| app.manifest.id.as_str());
         let recorded = match &installed {
+            Ok(app) if app.manifest.kind() == Kind::Runtime => {
+                if origin.is_some() || library.runtime_origin_path(id).exists() {
+                    Some(self.write_runtime_origin(library, id, origin))
+                } else {
+                    None
+                }
+            }
             Ok(_) if origin.is_some() || self.origins().contains_key(id) => Some(self.set_origin(id, origin)),
             _ => None,
         };
@@ -1272,12 +1618,26 @@ impl Store {
     }
 
     /// Installs a `.gzl` file, as `gizlet install` does: the Store no longer
-    /// updates what it replaces.
+    /// updates what it replaces, and resolves any missing `runner`/`runtimes` dependencies.
     pub fn install_file(&self, library: &Library, file: &Path) -> Result<App, Error> {
+        self.install_file_with_channel(library, file, None)
+    }
+
+    /// Installs a `.gzl` file like [`Store::install_file`], querying `channel` (e.g. dev when
+    /// `--dev` was requested) for any runtime dependencies not already installed on device.
+    pub fn install_file_with_channel(&self, library: &Library, file: &Path, channel: Option<Channel>) -> Result<App, Error> {
         let _lock = self.lock(library)?;
-        // The ID is known only once the package is read; it is the one recovery checks.
-        let id = apps::package_id(file).map_err(Error::Other)?;
-        self.install_recorded(library, &id, None, || library.install(file).map_err(Error::Other))
+        let manifest = apps::package_manifest(file).map_err(Error::Other)?;
+        let id = manifest.id.clone();
+        let kind = manifest.kind();
+        let added = self.ensure_local_runtimes(library, &manifest, channel)?;
+        let res = self.install_recorded(library, &id, kind, None, || library.install(file).map_err(Error::Other));
+        if res.is_err() {
+            for added_id in added {
+                let _ = library.remove(&added_id);
+            }
+        }
+        res
     }
 
     /// Installs a `.gzl` file as [`Store::install_file`] does, and records `origin` as where it came
@@ -1298,13 +1658,15 @@ impl Store {
         // The record says which release this is: only that release's bytes are recorded as it. They are
         // copied where only the Store writes, under its lock, and that copy is checked and installed, so
         // a file replaced at `file` meanwhile (Files writes there too) is never installed as this release.
-        let dir = self.dir.join("downloads");
+        // Copies an install cut short left (a power loss, the service stopped) go first; kept out of
+        // `store/downloads/` so dependency downloads cannot purge this verified copy mid-install.
+        let dir = self.dir.join("wifi");
         fs::create_dir_all(&dir).map_err(other)?;
-        // Copies an install cut short left (a power loss, the service stopped) go first; a Store
-        // download, which also holds the lock, deletes them too.
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().starts_with("wifi-") {
-                let _ = fs::remove_file(entry.path());
+        for cleanup_dir in [&dir, &self.dir.join("downloads")] {
+            for entry in fs::read_dir(cleanup_dir).into_iter().flatten().flatten() {
+                if entry.file_name().to_string_lossy().starts_with("wifi-") {
+                    let _ = fs::remove_file(entry.path());
+                }
             }
         }
         let copy = dir.join(format!("wifi-{sha256}.gzl"));
@@ -1326,7 +1688,8 @@ impl Store {
             return Err(Error::Other(format!("the package holds {} {}, not {}", manifest.id, manifest.version, origin.version)));
         }
         // What the Store and a newer launcher recorded about it stays, as long as the repository does.
-        let previous = self.origin(&manifest.id).filter(|o| o.repo == origin.repo);
+        let kind = manifest.kind();
+        let previous = self.origin_for_kind(library, &manifest.id, kind).filter(|o| o.repo == origin.repo);
         let record = Origin {
             repo: origin.repo.clone(),
             category: origin.category.clone().or_else(|| previous.as_ref().and_then(|o| o.category.clone())),
@@ -1337,25 +1700,36 @@ impl Store {
             channel,
             other: previous.map(|o| o.other).unwrap_or_default(),
         };
-        self.install_recorded(library, &manifest.id, Some(record), || library.install(file).map_err(Error::Other))
+        let added = self.ensure_local_runtimes(library, &manifest, Some(channel))?;
+        let res = self.install_recorded(library, &manifest.id, kind, Some(record), || library.install(file).map_err(Error::Other));
+        if res.is_err() {
+            for added_id in added {
+                let _ = library.remove(&added_id);
+            }
+        }
+        res
     }
 
     /// Removes an app or a service, keeping every profile's data of it, and forgets its origin.
+    /// Removing an app also cleans up unreferenced, unmounted runtimes; removing a referenced
+    /// runtime directly is refused.
     pub fn uninstall(&self, library: &Library, id: &str) -> Result<Kind, Error> {
         let _lock = self.lock(library)?;
         let kind = library.remove(id).map_err(Error::Other)?;
         crate::inbox::describe_device(&self.prefix);
-        self.set_origin(id, None).map_err(other)?;
+        if kind != Kind::Runtime {
+            self.set_origin(id, None).map_err(other)?;
+        }
         Ok(kind)
     }
 
-    /// Updates for the installed apps and services that came from the Store.
+    /// Updates for the installed apps, services and runtimes that came from the Store.
     pub fn updates(&self, library: &Library) -> Result<Vec<UpdateStatus>, Error> {
         // An install cut short is recorded first, so it is checked too.
         drop(self.lock(library)?);
         let origins = self.origins();
         let services = library.services().unwrap_or_default().into_iter().map(|s| s.package);
-        let installed: Vec<serde_json::Value> = library
+        let mut installed: Vec<serde_json::Value> = library
             .scan()
             .into_iter()
             .chain(services)
@@ -1366,6 +1740,17 @@ impl Store {
                 Some(serde_json::json!({ "repo": origin.repo, "repository_id": origin.repository_id, "id": app.id(), "version": app.manifest.version, "channel": origin.channel }))
             })
             .collect();
+        for rt in library.runtimes() {
+            if let Some(origin) = self.runtime_origin(library, rt.id()) {
+                installed.push(serde_json::json!({
+                    "repo": origin.repo,
+                    "repository_id": origin.repository_id,
+                    "id": rt.id(),
+                    "version": rt.manifest.version,
+                    "channel": origin.channel,
+                }));
+            }
+        }
         if installed.is_empty() {
             return Ok(Vec::new());
         }
@@ -1424,9 +1809,25 @@ impl Store {
         write_atomic(&self.dir.join(MINIMUMS), &serde_json::to_vec_pretty(minimums).unwrap_or_default())
     }
 
-    /// Origins of the apps installed from the Store, by app ID.
+    /// Origins of the apps and services installed from the Store, by package ID.
     pub fn origins(&self) -> BTreeMap<String, Origin> {
         fs::read(self.dir.join("origins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Origins of every Store-installed package: apps, services, and shared runtimes.
+    pub fn all_origins(&self, library: &Library) -> BTreeMap<String, Origin> {
+        let mut out = self.origins();
+        let Ok(entries) = fs::read_dir(library.runtimes_dir()) else { return out };
+        for entry in entries.flatten() {
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if id.starts_with('.') || !apps::is_valid_id(&id) {
+                continue;
+            }
+            if let Some(origin) = self.runtime_origin(library, &id) {
+                out.insert(id, origin);
+            }
+        }
+        out
     }
 
     pub fn origin(&self, id: &str) -> Option<Origin> {
@@ -1449,6 +1850,37 @@ impl Store {
 
     fn write_origins(&self, origins: &BTreeMap<String, Origin>) -> std::io::Result<()> {
         write_atomic(&self.dir.join("origins.json"), &serde_json::to_vec_pretty(origins).unwrap_or_default())
+    }
+
+    /// Reads `<runtimes>/<id>/origin.json`, if present.
+    pub fn runtime_origin(&self, library: &Library, id: &str) -> Option<Origin> {
+        fs::read(library.runtime_origin_path(id)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    }
+
+    fn origin_for_kind(&self, library: &Library, id: &str, kind: Kind) -> Option<Origin> {
+        if kind == Kind::Runtime {
+            self.runtime_origin(library, id)
+        } else {
+            self.origin(id)
+        }
+    }
+
+    fn write_runtime_origin(&self, library: &Library, id: &str, origin: Option<Origin>) -> std::io::Result<()> {
+        let path = library.runtime_origin_path(id);
+        match origin {
+            Some(origin) => {
+                if !path.parent().is_some_and(Path::is_dir) {
+                    return Ok(());
+                }
+                write_atomic(&path, &serde_json::to_vec_pretty(&origin).unwrap_or_default())?;
+                crate::accounts::set_mode(&path, 0o644)
+            }
+            None => match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            },
+        }
     }
 
     /// Folder holding cached Store PNG artwork.
@@ -1579,6 +2011,7 @@ fn kind_of(kind: &str) -> Result<Kind, Error> {
     match kind {
         "app" => Ok(Kind::App),
         "service" => Ok(Kind::Service),
+        "runtime" => Ok(Kind::Runtime),
         other => Err(Error::Other(format!("this device cannot install a {other}"))),
     }
 }
@@ -2249,7 +2682,7 @@ mod tests {
         let origin = |version: &str| Origin { repo: "github.com/a/b".into(), category: None, repository_id: Some(7), version: version.into(), tag: format!("v{version}"), sha256: "0".repeat(64), ..Origin::default() };
         let journal = |origin: Option<Origin>| {
             let before = install_stamp(&library, id);
-            write_atomic(&store.pending_path(), &serde_json::to_vec(&Pending { id: id.into(), origin, before }).unwrap()).unwrap();
+            write_atomic(&store.pending_path(), &serde_json::to_vec(&Pending { id: id.into(), origin, before, runtime: false }).unwrap()).unwrap();
         };
         let pkg = package(&dir, &manifest(id, &apps::device_target()), &[]);
         // Cut short before the package was committed: nothing is recorded.
@@ -2462,7 +2895,7 @@ mod tests {
         let origin = Origin { repo: "github.com/a/b".into(), repository_id: Some(7), version: "0.1.0".into(), tag: "v0.1.0".into(), sha256: "0".repeat(64), channel: Channel::Dev, ..Origin::default() };
         store.set_origin(id, Some(origin)).unwrap();
         // Found on stable, then the gizlet was switched to dev before the update took the lock.
-        let source = Source { repo: "github.com/a/b", category: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable };
+        let source = Source { repo: "github.com/a/b", category: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
         let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()) };
         let error = store.install_package(&library, source, &package, &mut |_| {}).unwrap_err();
         assert!(error.to_string().contains("now follows the dev channel"), "{error}");
@@ -2481,7 +2914,7 @@ mod tests {
         let id = "dev.example.hello";
         library.install(&package(&dir, &manifest(id, &apps::device_target()), &[])).unwrap();
         let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()) };
-        let update = Source { repo: "github.com/a/b", category: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable };
+        let update = Source { repo: "github.com/a/b", category: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
         let origin = |repo: &str, repository_id| Origin { repo: repo.into(), repository_id, version: "0.1.0".into(), tag: "v0.1.0".into(), sha256: "0".repeat(64), ..Origin::default() };
         // Another repository's copy, a new repository at the same path, and a file each took its place.
         for replaced in [Some(origin("github.com/c/d", Some(9))), Some(origin("github.com/a/b", Some(8))), None] {
@@ -2581,6 +3014,100 @@ mod tests {
 
         assert!(!maybe_prune(&counter, &dir, 16, 64), "subsequent small downloads in same process skip prune");
         assert!(maybe_prune(&counter, &dir, PRUNE_EVERY_BYTES, 64), "crossing threshold triggers prune again");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_gzl(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let mut all = files.to_vec();
+        let sums: String = all.iter().map(|(n, d, _)| format!("{}  {n}\n", sha256_hex(d))).collect();
+        all.push(("CHECKSUMS", sums.as_bytes(), 0o100644));
+        crate::apps::tests::zip(&all)
+    }
+
+    #[test]
+    fn offer_and_update_status_parse_runtimes_and_platform_and_local_sharing_gcs() {
+        use crate::apps::tests::temp;
+
+        // Parse Offer with `runtimes` array and UpdateStatus with `platform` & `runtimes`.
+        let offer: Offer = serde_json::from_str(r#"{
+            "repo": "github.com/gizlet/game", "repository_id": 10, "id": "dev.example.game",
+            "name": "Game", "kind": "app", "category": "game", "version": "1.0.0", "tag": "v1.0.0",
+            "package": { "file": "game.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": 100, "sha256": null, "url": null },
+            "runtimes": [{
+                "repo": "github.com/gizlet/runner-frt", "id": "io.gizlet.runner-frt",
+                "version": "1.0.0", "tag": "v1.0.0",
+                "url": "https://gizlet.io/assets/rt.gzl", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size": 200
+            }]
+        }"#).unwrap();
+        assert_eq!(offer.runtimes.len(), 1);
+        assert_eq!(offer.runtimes[0].id, "io.gizlet.runner-frt");
+
+        let status: UpdateStatus = serde_json::from_str(r#"{
+            "repo": "github.com/gizlet/game", "repository_id": 10, "id": "dev.example.game",
+            "installed": "0.9.0", "status": "update", "version": "1.0.0", "tag": "v1.0.0",
+            "platform": "portmaster",
+            "runtimes": [{
+                "repo": "github.com/gizlet/runtime-frt", "id": "io.gizlet.runtime-frt",
+                "version": "1.0.0", "tag": "v1.0.0", "url": "https://gizlet.io/assets/e.gzl",
+                "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "size": 300
+            }]
+        }"#).unwrap();
+        assert_eq!(status.platform.as_deref(), Some("portmaster"));
+        assert_eq!(status.runtimes.len(), 1);
+
+        // Local installs referencing pre-installed runtimes succeed offline and GC on last uninstall.
+        let dir = temp("store-local-gc");
+        let library = Library::new(dir.join("prefix"));
+        let store = Store::new(&library);
+        let target = apps::device_target();
+
+        let rt_bytes = test_gzl(&[
+            ("manifest.json", serde_json::json!({
+                "schema": 3, "kind": "runtime", "id": "io.gizlet.runner-local", "name": "Local Runner",
+                "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+                "entry": "bin/run", "rootfs": "runner.sqfs"
+            }).to_string().as_bytes(), 0o100644),
+            ("bin/run", b"#!/bin/sh\necho ok\n", 0o100755),
+            ("runner.sqfs", b"sqsh", 0o100644),
+        ]);
+        let rt_file = dir.join("rt.gzl");
+        fs::write(&rt_file, &rt_bytes).unwrap();
+        store.install_local(&library, &rt_file, "io.gizlet.runner-local", Kind::Runtime, Some(LocalSource {
+            repo: "github.com/gizlet/runner-local", repository_id: 9, version: "1.0.0",
+            sha256: &sha256_hex(&rt_bytes), channel: Channel::Dev,
+        })).unwrap();
+        assert_eq!(store.runtime_origin(&library, "io.gizlet.runner-local").unwrap().channel, Channel::Dev);
+        let merged_origins = store.all_origins(&library);
+        assert_eq!(merged_origins.get("io.gizlet.runner-local").map(|o| o.channel), Some(Channel::Dev));
+        assert!(!store.origins().contains_key("io.gizlet.runner-local"), "origins.json stays reserved for apps/services");
+
+        for id in ["dev.example.one", "dev.example.two"] {
+            let app_bytes = test_gzl(&[(
+                "manifest.json",
+                serde_json::json!({
+                    "schema": 3, "kind": "app", "id": id, "name": id, "category": "game",
+                    "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+                    "runner": "github.com/gizlet/runner-local", "entry": "game.pck", "payload": "game.sqfs"
+                }).to_string().as_bytes(),
+                0o100644,
+            ), ("game.sqfs", b"sqsh", 0o100644)]);
+            let app_file = dir.join(format!("{id}.gzl"));
+            fs::write(&app_file, &app_bytes).unwrap();
+            store.install_file(&library, &app_file).unwrap();
+        }
+        assert!(store.uninstall(&library, "io.gizlet.runner-local").is_err());
+        assert_eq!(store.uninstall(&library, "dev.example.one").unwrap(), Kind::App);
+        assert_eq!(library.runtimes().len(), 1);
+        assert_eq!(store.uninstall(&library, "dev.example.two").unwrap(), Kind::App);
+        assert!(library.runtimes().is_empty());
+
+        // Interrupted transaction directories are cleaned under the Store lock.
+        let stale_tx = store.dir.join("downloads/tx-999999");
+        fs::create_dir_all(&stale_tx).unwrap();
+        fs::write(stale_tx.join("leftover.gzl"), b"partial").unwrap();
+        store.settle(&library).unwrap();
+        assert!(!stale_tx.exists(), "stale tx dir must be removed on settle");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -3,7 +3,7 @@
 use super::chrome::{self, MARGIN};
 use super::tile::Tile;
 use super::{approach, Ui};
-use crate::app::{App, HomeButton, HomeRow, KidsButton, Page, CAROUSEL_JUMP};
+use crate::app::{App, HomeButton, HomeRow, KidsButton, Page, PlatformFilter, CAROUSEL_JUMP};
 use crate::i18n::T;
 use rayui::ffi::Color;
 use rayui::icons;
@@ -383,8 +383,41 @@ fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, 
     }
 }
 
+fn platform_tabs(p: &mut Painter, app: &App, y: f32) {
+    const CHIP_H: f32 = 36.0;
+    let pal = p.colors();
+    let hole = mix(pal.background_bottom, pal.background_top, 0.5);
+    let cy = y + CHIP_H / 2.0;
+    let (lg, rg) = (chrome::glyph(app, "L").to_string(), chrome::glyph(app, "R").to_string());
+    let (lw, rw) = (icons::pill_width(p, &lg, 24.0), icons::pill_width(p, &rg, 24.0));
+    let left = MARGIN + lw + 14.0;
+    let right = p.w - MARGIN - rw - 14.0;
+    let labels: Vec<&'static str> = PlatformFilter::ALL.iter().map(|f| app.t(f.label())).collect();
+    let widths: Vec<f32> = labels.iter().map(|l| (p.measure(l, 19.0, Weight::Bold) + 26.0).min(right - left)).collect();
+    let gap = 6.0;
+    let selected = PlatformFilter::ALL.iter().position(|f| *f == app.games_platform).unwrap_or(0);
+    let end = widths[..=selected].iter().sum::<f32>() + gap * selected as f32;
+    let mut x = left - (end - (right - left)).max(0.0);
+    p.push_clip(rayui::geom::Rect::new(left, y, right - left, CHIP_H));
+    for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
+        let on = index == selected;
+        if on {
+            p.rect(x, y + 2.0, width, CHIP_H - 4.0, (CHIP_H - 4.0) / 2.0, pal.on_surface);
+        }
+        let label = p.fit(label, width - 20.0, 19.0, Weight::Bold);
+        p.text_center(&label, x + width / 2.0, cy, 19.0, Weight::Bold, if on { pal.background_bottom } else { pal.on_surface_variant });
+        x += width + gap;
+    }
+    p.pop_clip();
+    let first = selected == 0;
+    let last = selected + 1 == PlatformFilter::ALL.len();
+    icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 24.0, alpha(pal.on_surface_variant, if first { 0.35 } else { 0.9 }), hole);
+    icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 24.0, alpha(pal.on_surface_variant, if last { 0.35 } else { 0.9 }), hole);
+}
+
 pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let services = app.page() == Page::Services;
+    let games = app.page() == Page::Games;
     let pal = p.colors();
     let title = match app.page() {
         Page::Games => T::Games,
@@ -393,6 +426,9 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     };
     chrome::page_title(p, app.t(title));
     chrome::status(p, app);
+    if games {
+        platform_tabs(p, app, chrome::TOP_H - 6.0);
+    }
     let count = app.grid_packages().count();
     let tiles_y = metrics(p).tiles_y;
     if count == 0 {
@@ -408,10 +444,17 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 }
             }
             (true, _) => empty_card(p, app, T::NoServices, T::NoServicesBody, icons::chip),
-            _ if app.page() == Page::Games => empty_card(p, app, T::NoGames, T::CategoryEmptyBody, icons::gamepad),
+            _ if games && app.games_platform != PlatformFilter::All => {
+                empty_card(p, app, T::NoGamesForPlatform, T::NoGamesForPlatformBody, icons::gamepad);
+            }
+            _ if games => empty_card(p, app, T::NoGames, T::CategoryEmptyBody, icons::gamepad),
             _ => empty_card(p, app, T::EmptyTitle, T::EmptyBody, icons::gamepad),
         }
-        chrome::hints(p, app, &[("B", app.t(T::Back))]);
+        let mut hints = vec![("B", app.t(T::Back))];
+        if games {
+            hints.push(("L/R", app.t(T::FilterPlatform)));
+        }
+        chrome::hints(p, app, &hints);
         return;
     }
 
@@ -428,7 +471,9 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let starred = app.grid_packages().nth(focused).is_some_and(|package| app.starred(package.id()));
     let mut hints = vec![("B", app.t(T::Back))];
-    if count > CAROUSEL_JUMP {
+    if games {
+        hints.push(("L/R", app.t(T::FilterPlatform)));
+    } else if count > CAROUSEL_JUMP {
         hints.push(("L/R", app.t(T::ChangePage)));
     }
     hints.extend([

@@ -70,7 +70,7 @@ pub fn install(library: &Library, file: &Path, origin: Option<&FileOrigin>) -> R
     if file.extension().is_none_or(|e| !e.eq_ignore_ascii_case("gzl")) {
         return Err(format!("{} is not a .gzl package", file.display()));
     }
-    let packages = [library.device_dir().join("packages/apps"), library.services_dir()];
+    let packages = [library.device_dir().join("packages/apps"), library.services_dir(), library.runtimes_dir()];
     let installed = |id: &str| packages.iter().any(|dir| dir.join(id).is_dir());
     let before: Vec<String> = packages.iter().flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
         .map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();

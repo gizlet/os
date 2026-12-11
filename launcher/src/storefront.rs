@@ -305,14 +305,15 @@ struct RemoteWorker {
 
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 impl RemoteWorker {
-    fn start(remote: gizlet_launcher::store_jobs::Remote, store: Store) -> Self {
+    fn start(remote: gizlet_launcher::store_jobs::Remote, store: Store, prefix: PathBuf) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (reply_tx, reply_rx) = mpsc::channel();
         let _ = std::thread::Builder::new().name("store-jobs-ipc".into()).spawn(move || {
+            let library = Library::new(prefix);
             while let Ok(cmd) = cmd_rx.recv() {
                 let reply = match cmd {
                     RemoteCmd::Snapshot => RemoteReply::Snapshot(remote.snapshot().map(|snap| {
-                        let origins = (!snap.finished.is_empty()).then(|| store.origins());
+                        let origins = (!snap.finished.is_empty()).then(|| store.all_origins(&library));
                         (snap, origins)
                     })),
                     RemoteCmd::Submit(requests) => RemoteReply::Submitted(remote.submit(requests)),
@@ -499,6 +500,8 @@ pub struct Storefront {
     account_seq: u64,
     /// When the site was last asked whether the session is still good.
     account_asked: f64,
+    #[cfg(test)]
+    pub last_install_kind: Option<Kind>,
 }
 
 impl Storefront {
@@ -525,7 +528,7 @@ impl Storefront {
 
     pub fn restore_state(&mut self, saved: ReturnStore) {
         self.home = saved.home;
-        self.origins = self.store.origins();
+        self.origins = self.store.all_origins(&Library::new(self.prefix.clone()));
         self.updates = saved.updates;
         self.rebuild();
         if matches!(self.home, Load::Loading) {
@@ -568,7 +571,7 @@ impl Storefront {
     pub fn new(library: &Library, prefix: PathBuf) -> Storefront {
         let store = Store::new(library);
         #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-        let jobs = Jobs::Remote(RemoteWorker::start(gizlet_launcher::store_jobs::Remote::new(library), store.clone()));
+        let jobs = Jobs::Remote(RemoteWorker::start(gizlet_launcher::store_jobs::Remote::new(library), store.clone(), prefix.clone()));
         #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
         let jobs = Jobs::Local(Queue::new(prefix.clone(), Some(store.clone())));
         Storefront::with_store(store, prefix, jobs)
@@ -577,7 +580,7 @@ impl Storefront {
     fn with_store(store: Store, prefix: PathBuf, jobs: Jobs) -> Storefront {
         let (send, work) = mpsc::channel();
         Storefront {
-            origins: store.origins(),
+            origins: store.all_origins(&Library::new(prefix.clone())),
             account: store.account(),
             minimums: store.minimums(),
             store,
@@ -615,6 +618,8 @@ impl Storefront {
             sign_ins: 0,
             account_seq: 0,
             account_asked: f64::NEG_INFINITY,
+            #[cfg(test)]
+            last_install_kind: None,
         }
     }
 
@@ -628,9 +633,10 @@ impl Storefront {
         });
     }
 
-    /// Refreshes `origins.json` off the UI thread.
+    /// Refreshes package origins (apps, services, and runtimes) off the UI thread.
     pub fn refresh_origins_async(&self) {
-        self.spawn(|store| Done::Origins(store.origins()));
+        let prefix = self.prefix.clone();
+        self.spawn(move |store| Done::Origins(store.all_origins(&Library::new(prefix))));
     }
 
     /// Drops cache entries whose files were removed from disk (reported by the decode pool),
@@ -866,7 +872,7 @@ impl Storefront {
 
     #[cfg(test)]
     pub fn refresh_origins(&mut self) {
-        self.origins = self.store.origins();
+        self.origins = self.store.all_origins(&Library::new(self.prefix.clone()));
     }
 
     /// Checks every installed gizlet from the Store for an update on its channel.
@@ -875,8 +881,9 @@ impl Storefront {
         self.updates_asked += 1;
         let (seq, prefix) = (self.updates_asked, self.prefix.clone());
         self.spawn(move |store| {
-            let result = store.updates(&Library::new(prefix));
-            let origins = result.is_ok().then(|| store.origins());
+            let library = Library::new(prefix);
+            let result = store.updates(&library);
+            let origins = result.is_ok().then(|| store.all_origins(&library));
             Done::Updates(seq, result, origins)
         });
     }
@@ -1109,7 +1116,7 @@ impl Storefront {
                     return false;
                 }
                 let snapshot = queue.snapshot();
-                let origins = (!snapshot.finished.is_empty()).then(|| self.store.origins());
+                let origins = (!snapshot.finished.is_empty()).then(|| self.store.all_origins(&Library::new(self.prefix.clone())));
                 self.apply_snapshot(snapshot, origins, now, notes)
             }
             #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
@@ -1494,11 +1501,17 @@ impl Storefront {
         }
         // Installed from a file or another repository: installing from here replaces it, saves kept,
         // from the channel chosen here, as before installing.
-        let replaceable = origin.is_none() && summary.is_service() == (kind == Kind::Service);
+        let replaceable = origin.is_none()
+            && summary.is_service() == (kind == Kind::Service)
+            && summary.is_runtime() == (kind == Kind::Runtime);
         if replaceable && installable {
             offers.push(Offer::Install(channel));
         }
-        offers.push(if kind == Kind::Service { Offer::Manage } else { Offer::Open });
+        match kind {
+            Kind::Service => offers.push(Offer::Manage),
+            Kind::App => offers.push(Offer::Open),
+            Kind::Runtime => {}
+        }
         offers.push(Offer::Uninstall);
         if let Some(origin) = origin.filter(|_| channels.is_some()) {
             // One that has only development releases still switches: to wait for its first stable one.
@@ -1533,7 +1546,7 @@ impl Storefront {
                 let to = other_channel(origin.channel);
                 return self.set_channel(&repo, &summary.id, name, to);
             }
-            if summary.is_service() != (kind == Kind::Service) {
+            if summary.is_service() != (kind == Kind::Service) || summary.is_runtime() != (kind == Kind::Runtime) {
                 return Ok(0);
             }
         }
@@ -1623,6 +1636,10 @@ impl Storefront {
     /// Installs the gizlet on the open page, after what is installing now: from dev when chosen,
     /// else as the Store decides, stable unless the gizlet has only development releases.
     pub fn install(&mut self, repo: &str, id: &str, name: &str, kind: Kind, channel: Channel) -> Result<usize, Error> {
+        #[cfg(test)]
+        {
+            self.last_install_kind = Some(kind);
+        }
         let channel = (channel == Channel::Dev).then_some(Channel::Dev);
         self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Install(kind), channel }])
     }
@@ -1752,6 +1769,7 @@ fn update_card(update: &UpdateStatus) -> Summary {
         visibility: "listed".into(),
         channels: None,
         capabilities: None,
+        platform: update.platform.clone(),
     }
 }
 
@@ -1766,7 +1784,7 @@ fn featured_cards(featured: &Featured) -> Vec<Summary> {
 fn category_cards(featured: &Featured, kind: RowKind) -> Vec<Summary> {
     let section = featured.sections.iter().filter(|s| Some(s.id.as_str()) == kind.section()).flat_map(|s| &s.gizlets);
     let listed = featured.hero.iter().chain(featured.sections.iter().flat_map(|s| &s.gizlets));
-    distinct(section.chain(listed.filter(|g| RowKind::of(g) == kind)))
+    distinct(section.chain(listed.filter(|g| !g.is_runtime() && RowKind::of(g) == kind)))
 }
 
 fn distinct<'a>(gizlets: impl Iterator<Item = &'a Summary>) -> Vec<Summary> {
@@ -2399,5 +2417,72 @@ mod tests {
         s.send.send(Done::AccountChecked(stale_seq, Some(account))).unwrap();
         let _ = s.poll();
         assert!(s.account.is_none(), "stale AccountChecked from before sign_out must not restore signed-in UI");
+    }
+
+    #[test]
+    fn runtime_origins_reach_storefront_for_update_and_channel() {
+        let dir = std::env::temp_dir().join(format!("gizlet-runtime-origins-front-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let library = Library::new(dir.clone());
+        let rt_dir = library.runtimes_dir().join("io.gizlet.runtime-frt");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::write(
+            library.runtime_origin_path("io.gizlet.runtime-frt"),
+            r#"{"repo":"github.com/gizlet/runtime-frt","version":"1.0.0","tag":"v1.0.0","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","channel":"stable"}"#,
+        )
+        .unwrap();
+
+        let mut s = Storefront::new(&library, dir.clone());
+        assert_eq!(s.channel_from("io.gizlet.runtime-frt", "github.com/gizlet/runtime-frt"), Some(Channel::Stable));
+        let mut rt_summary = card("runtime-frt");
+        rt_summary.id = "io.gizlet.runtime-frt".into();
+        rt_summary.repo = "github.com/gizlet/runtime-frt".into();
+        rt_summary.kind = "runtime".into();
+        rt_summary.channels = Some(serde_json::from_value(serde_json::json!({ "stable": { "version": "1.1.0" }, "dev": null })).unwrap());
+        let detail: Detail = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/runtime-frt",
+            "id": "io.gizlet.runtime-frt",
+            "name": "runtime-frt",
+            "kind": "runtime",
+            "version": "1.1.0",
+            "channels": { "stable": { "version": "1.1.0" }, "dev": null },
+            "packages": []
+        }))
+        .unwrap();
+        s.detail = Some(DetailView {
+            repo: rt_summary.repo.clone(),
+            preview: Some(rt_summary.clone()),
+            data: Load::Ready(detail),
+            focus: DetailFocus::Actions(0),
+            viewer: None,
+            qr: None,
+            about_step: 0,
+            about_steps: std::cell::Cell::new(0),
+            channel: None,
+        });
+        let update: UpdateStatus = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/runtime-frt",
+            "id": "io.gizlet.runtime-frt",
+            "kind": "runtime",
+            "installed": "1.0.0",
+            "status": "update",
+            "version": "1.1.0",
+            "tag": "v1.1.0",
+            "channel": "stable",
+            "package": {
+                "file": "rt.gzl",
+                "target": gizlet_launcher::apps::device_target(),
+                "tier": "lite",
+                "size": 1,
+                "sha256": null,
+                "url": null
+            }
+        }))
+        .unwrap();
+        s.updates = vec![update];
+        let offers = s.offers(Some(Kind::Runtime));
+        assert!(offers.iter().any(|o| matches!(o, Offer::Update(v, false) if v == "1.1.0")), "runtime detail must offer Update when origin matches: {offers:?}");
+        assert!(offers.contains(&Offer::Channel(Some(Channel::Stable))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

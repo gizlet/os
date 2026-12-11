@@ -574,6 +574,20 @@ const others = {
   "github.com/fixture/impostor": { id: "dev.gizlet.test-store", name: "Impostor", kind: "app", version: "2.0.0", file: "impostor-2.0.0.gzl" },
   // Only a static musl build, which the device runs; the API matches targets exactly.
   "github.com/fixture/static": { id: "dev.gizlet.test-static", name: "Static", kind: "app", version: "1.0.0", file: "static-1.0.0.gzl", target: "aarch64-unknown-linux-musl" },
+  "github.com/fixture/runner-a": {
+    id: "dev.gizlet.runner-a", name: "Runner A", kind: "app", version: "1.0.0", file: "runner-a-1.0.0.gzl",
+    runtimes: [
+      { repo: "github.com/fixture/test-runner", id: "io.gizlet.test-runner", version: "1.0.0", file: "test-runner-1.0.0.gzl" },
+      { repo: "github.com/fixture/test-rt", id: "io.gizlet.test-rt", version: "1.0.0", file: "test-rt-1.0.0.gzl" },
+    ],
+  },
+  "github.com/fixture/runner-b": {
+    id: "dev.gizlet.runner-b", name: "Runner B", kind: "app", version: "1.0.0", file: "runner-b-1.0.0.gzl",
+    runtimes: [
+      { repo: "github.com/fixture/test-runner", id: "io.gizlet.test-runner", version: "1.0.0", file: "test-runner-1.0.0.gzl" },
+      { repo: "github.com/fixture/test-rt", id: "io.gizlet.test-rt", version: "1.0.0", file: "test-rt-1.0.0.gzl" },
+    ],
+  },
 };
 const MUSL = "aarch64-unknown-linux-musl";
 Bun.serve({
@@ -664,7 +678,12 @@ Bun.serve({
       if (repo === REPO) return json({ repo, repository_id: (await state("renamed")) ? 9999 : 4242, id: "dev.gizlet.test-store", name: "Store Test", kind: "app", version, tag: `v${version}`, package: await pkg(`store-${version}.gzl`) });
       const g = others[repo];
       if (g?.target && g.target !== asked) return error(404, "no_compatible_package", `${g.name} has no package for ${asked} (lite)`);
-      if (g) return json({ repo, repository_id: 5150, id: g.id, name: g.name, kind: g.kind, version: g.version, tag: `v${g.version}`, package: await pkg(g.file) });
+      if (g) {
+        const runtimes = g.runtimes ? await Promise.all(g.runtimes.map(async (rt) => ({
+          repo: rt.repo, repository_id: 6161, id: rt.id, version: rt.version, tag: `v${rt.version}`, ...(await pkg(rt.file)),
+        }))) : [];
+        return json({ repo, repository_id: 5150, id: g.id, name: g.name, kind: g.kind, version: g.version, tag: `v${g.version}`, package: await pkg(g.file), runtimes });
+      }
     }
     if (path === "/api/v1/updates" && req.method === "POST") {
       const body = await req.json();
@@ -741,7 +760,105 @@ client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
                     "gizlet uninstall dev.gizlet.test-static && gizlet uninstall dev.gizlet.test-clock")
 
 
-def check_store(console):
+def runner_fixtures(work):
+    """Builds SquashFS runner, runtime dependency, payload and Schema 3 app `.gzl` packages."""
+    def sqfs(name, files):
+        tree = work / f"{name}-tree"
+        shutil.rmtree(tree, ignore_errors=True)
+        for rel, data, mode in files:
+            p = tree / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            p.chmod(mode)
+        img = work / f"{name}.sqfs"
+        subprocess.run(["mksquashfs", tree, img, "-noappend", "-all-root", "-no-progress", "-quiet"], check=True)
+        return img.read_bytes()
+
+    runner_script = (
+        b"#!/bin/sh\n"
+        b'echo "runner-cmd:$*"\n'
+        b'echo "runner-app-id=$GIZLET_APP_ID"\n'
+        b'echo "runner-runtime1=$GIZLET_RUNTIME_1"\n'
+        b'echo "runner-rt-json=$GIZLET_RUNTIMES_JSON"\n'
+        b'printf "%s" "$*" | grep -qE "^run --dir=/run/gizlet/mnt/payload-[0-9]+ --entry=[^ ]+ --save=/run/gizlet/profile/apps/[^ ]+ -- (--flag v1|--nes)$" && echo runner-args-ok\n'
+        b'test -n "$GIZLET_RUNTIME_1" && echo runner-rt1-ok\n'
+        b'case "$GIZLET_RUNTIMES_JSON" in *\'"mount_names":["testrt"]\'*) echo runner-rtjson-ok;; esac\n'
+        b'[ -n "$GIZLET_PAYLOAD_ROOT" ] && [ -f "$GIZLET_PAYLOAD_ROOT/hello.txt" ] && echo "runner-dir-file=$(cat "$GIZLET_PAYLOAD_ROOT/hello.txt")"\n'
+        b'[ -f /run/gizlet/mnt/io.gizlet.test-rt/rt.txt ] && echo "runner-rt-file=$(cat /run/gizlet/mnt/io.gizlet.test-rt/rt.txt)"\n'
+        b'[ -f /run/gizlet/mnt/io.gizlet.inbox-rt/rt.txt ] && echo "runner-rt-file=$(cat /run/gizlet/mnt/io.gizlet.inbox-rt/rt.txt)"\n'
+        b'mountpoint -q "$GIZLET_RUNNER_ROOT" && echo runner-mounted\n'
+        b'[ -n "$GIZLET_PAYLOAD_ROOT" ] && mountpoint -q "$GIZLET_PAYLOAD_ROOT" && echo payload-mounted\n'
+        b'[ "$(id -u)" -ge 20000 ] && echo runner-unprivileged\n'
+    )
+    runner_sqfs = sqfs("test-runner", [("bin/run-frt", runner_script, 0o755)])
+    rt_sqfs = sqfs("test-rt", [("rt.txt", b"from-rt\n", 0o644)])
+    payload_sqfs = sqfs("test-payload", [("hello.txt", b"from-payload\n", 0o644)])
+    inbox_runner_sqfs = sqfs("inbox-runner", [("bin/run-frt", runner_script, 0o755), ("rt.txt", b"from-inbox-rt\n", 0o644)])
+
+    runner_pkg = gzl({
+        "manifest.json": (json.dumps({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.test-runner", "name": "Test Runner",
+            "version": "1.0.0", "runtime": 1, "target": "aarch64-unknown-linux-gnu", "tier": "lite",
+            "entry": "bin/run-frt", "rootfs": "runner.sqfs",
+        }).encode(), 0o644),
+        "runner.sqfs": (runner_sqfs, 0o644),
+    })
+    rt_pkg = gzl({
+        "manifest.json": (json.dumps({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.test-rt", "name": "Test Runtime",
+            "version": "1.0.0", "runtime": 1, "target": "aarch64-unknown-linux-gnu", "tier": "lite",
+            "rootfs": "rt.sqfs", "mount_names": ["testrt"],
+        }).encode(), 0o644),
+        "rt.sqfs": (rt_sqfs, 0o644),
+    })
+    app_a = gzl({
+        "manifest.json": (json.dumps({
+            "schema": 3, "kind": "app", "id": "dev.gizlet.runner-a", "name": "Runner A",
+            "category": "game", "platform": "portmaster", "version": "1.0.0", "runtime": 1,
+            "target": "aarch64-unknown-linux-gnu", "tier": "lite",
+            "runner": "github.com/fixture/test-runner", "runtimes": ["github.com/fixture/test-rt"],
+            "payload": "game.sqfs", "entry": "main.pck", "args": ["--flag", "v1"],
+        }).encode(), 0o644),
+        "game.sqfs": (payload_sqfs, 0o644),
+    })
+    app_b = gzl({
+        "manifest.json": (json.dumps({
+            "schema": 3, "kind": "app", "id": "dev.gizlet.runner-b", "name": "Runner B",
+            "category": "game", "platform": "native", "version": "1.0.0", "runtime": 1,
+            "target": "aarch64-unknown-linux-gnu", "tier": "lite",
+            "runner": "github.com/fixture/test-runner", "runtimes": ["github.com/fixture/test-rt"],
+            "entry": "bin/game.txt",
+        }).encode(), 0o644),
+        "bin/game.txt": (b"plain-game\n", 0o644),
+    })
+    inbox_rt = gzl({
+        "manifest.json": (json.dumps({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.inbox-rt", "name": "Inbox Runner",
+            "version": "1.0.0", "runtime": 1, "target": "aarch64-unknown-linux-gnu", "tier": "lite",
+            "entry": "bin/run-frt", "rootfs": "runner.sqfs",
+        }).encode(), 0o644),
+        "runner.sqfs": (inbox_runner_sqfs, 0o644),
+    })
+    inbox_runner_app = gzl({
+        "manifest.json": (json.dumps({
+            "schema": 3, "kind": "app", "id": "dev.gizlet.inbox-runner", "name": "Inbox Runner App",
+            "category": "game", "platform": "nes", "version": "1.0.0", "runtime": 1,
+            "target": "aarch64-unknown-linux-gnu", "tier": "lite",
+            "runner": "io.gizlet.inbox-rt", "payload": "game.sqfs", "entry": "rom.nes", "args": ["--nes"],
+        }).encode(), 0o644),
+        "game.sqfs": (payload_sqfs, 0o644),
+    })
+    return {
+        "runner": runner_pkg,
+        "rt": rt_pkg,
+        "app_a": app_a,
+        "app_b": app_b,
+        "inbox_rt": inbox_rt,
+        "inbox_runner_app": inbox_runner_app,
+    }
+
+
+def check_store(console, runners):
     """`gizlet store` against the default and regional sites: search, a page, installing an app and a service
     by short link or GitHub repository, replacing it with the same app ID from another repository or a
     new repository at the old path (saves kept), concurrent installs, an update whose download is cut and resumed,
@@ -763,6 +880,10 @@ def check_store(console):
     send(console, store_app(STORE_APP, "1.1.0"), "/tmp/store/pkg/store-1.1.0.gzl")
     send(console, store_app(STORE_APP, "2.0.0", pad=16), "/tmp/store/pkg/impostor-2.0.0.gzl")
     send(console, service_gzl("dev.gizlet.test-clock", "1.0.0", b"exec sleep 4545\n"), "/tmp/store/pkg/clock-1.0.0.gzl")
+    send(console, runners["runner"], "/tmp/store/pkg/test-runner-1.0.0.gzl")
+    send(console, runners["rt"], "/tmp/store/pkg/test-rt-1.0.0.gzl")
+    send(console, runners["app_a"], "/tmp/store/pkg/runner-a-1.0.0.gzl")
+    send(console, runners["app_b"], "/tmp/store/pkg/runner-b-1.0.0.gzl")
     for version in ("1.0.0", "1.0.1"):
         send(console, store_app("dev.gizlet.test-static", version, target="aarch64-unknown-linux-musl"),
              f"/tmp/store/pkg/static-{version}.gzl")
@@ -905,6 +1026,47 @@ def check_store(console):
     console.enter("gizlet uninstall dev.gizlet.test-store && grep -c test-store /data/device/store/origins.json")
     console.expect(b"\r\n0\r\n")
     console.expect(PROMPT)
+    # Schema 3 runtime dependency auto-install, shared SquashFS mounting, env injection, and refcount GC.
+    console.enter("./gz store install github.com/fixture/runner-a")
+    console.expect(b"installed dev.gizlet.runner-a 1.0.0 (Runner A) from github.com/fixture/runner-a\r\n")
+    console.expect(PROMPT)
+    expect_lines(
+        console,
+        "test -f /data/device/packages/runtimes/io.gizlet.test-runner/origin.json && "
+        "test -f /data/device/packages/runtimes/io.gizlet.test-rt/origin.json && echo rt-origins-ok; "
+        "gizlet list | grep -c 'io.gizlet.test-' || true; "
+        "gizlet run dev.gizlet.runner-a; "
+        "mountpoint -q /run/gizlet/mnt/io.gizlet.test-runner || echo runner-unmounted; "
+        "mountpoint -q /run/gizlet/mnt/io.gizlet.test-rt || echo rt-unmounted; "
+        "ls /run/gizlet/mnt/payload-* 2>/dev/null | wc -l",
+        b"rt-origins-ok",
+        b"0",
+        b"runner-app-id=dev.gizlet.runner-a",
+        b"runner-args-ok",
+        b"runner-rt1-ok",
+        b"runner-rtjson-ok",
+        b"runner-dir-file=from-payload",
+        b"runner-rt-file=from-rt",
+        b"runner-mounted",
+        b"payload-mounted",
+        b"runner-unprivileged",
+        b"runner-unmounted",
+        b"rt-unmounted",
+        b"0",
+    )
+    expect_lines(
+        console,
+        "./gz store install github.com/fixture/runner-b >/dev/null; "
+        "gizlet uninstall io.gizlet.test-runner 2>&1 | grep -c 'is required by'; "
+        "gizlet uninstall dev.gizlet.runner-a >/dev/null && "
+        "test -d /data/device/packages/runtimes/io.gizlet.test-runner && echo kept-while-b-exists; "
+        "gizlet uninstall dev.gizlet.runner-b >/dev/null && "
+        "test ! -e /data/device/packages/runtimes/io.gizlet.test-runner && "
+        "test ! -e /data/device/packages/runtimes/io.gizlet.test-rt && echo gc-cleaned-all",
+        b"1",
+        b"kept-while-b-exists",
+        b"gc-cleaned-all",
+    )
     console.command("pkill -f 'bun serve.js'; sleep 1")
     console.enter("./gz store search; echo status-$?")
     console.expect(b"cannot reach gizlet.io; check the network")
@@ -2301,10 +2463,13 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     bad = inbox_app(INBOX_BAD, "1.0.0")
     damaged = bytearray(bad)
     damaged[len(bad) // 2] ^= 0xFF
+    rfix = runner_fixtures(work)
     files = {f"{INBOX_APP}-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": app,
              f"{INBOX_SERVICE}-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": service,
              f"{INBOX_FULL}-1.0.0-aarch64-unknown-linux-gnu-full.gzl": full,
-             f"{INBOX_BAD}-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": bytes(damaged)}
+             f"{INBOX_BAD}-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": bytes(damaged),
+             "io.gizlet.inbox-rt-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": rfix["inbox_rt"],
+             "dev.gizlet.inbox-runner-1.0.0-aarch64-unknown-linux-gnu-lite.gzl": rfix["inbox_runner_app"]}
     names = list(files)
     plan = {"schema": 1, "id": "20261207T093012Z-7f3a", "from": "QEMU test", "created": "2026-12-07T09:30:12Z", "changes": [
         {"op": "uninstall", "id": INBOX_GONE, "kind": "app"},
@@ -2312,6 +2477,8 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         install_change(names[1], INBOX_SERVICE, "1.0.0", service, kind="service"),
         install_change(names[2], INBOX_FULL, "1.0.0", full),
         install_change(names[3], INBOX_BAD, "1.0.0", bad),
+        install_change(names[4], "io.gizlet.inbox-rt", "1.0.0", rfix["inbox_rt"], kind="runtime"),
+        install_change(names[5], "dev.gizlet.inbox-runner", "1.0.0", rfix["inbox_runner_app"]),
         {"op": "system", "tag": "v9.9.9", "dir": "system-v9.9.9"},
     ]}
     write_inbox(private, work, plan, files=files,
@@ -2326,8 +2493,25 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
                      f"install {INBOX_SERVICE} 1.0.0 done -".encode(),
                      f"install {INBOX_FULL} 1.0.0 rejected tier".encode(),
                      f"install {INBOX_BAD} 1.0.0 rejected checksum".encode(),
+                     b"install io.gizlet.inbox-rt 1.0.0 done -",
+                     b"install dev.gizlet.inbox-runner 1.0.0 done -",
                      b"system v9.9.9 - rejected signature",
                      b"plan 20261207T093012Z-7f3a finished")
+        expect_lines(
+            console,
+            "gizlet run dev.gizlet.inbox-runner; "
+            "mountpoint -q /run/gizlet/mnt/io.gizlet.inbox-rt || echo inbox-rt-unmounted; "
+            "gizlet uninstall dev.gizlet.inbox-runner >/dev/null && "
+            "test ! -e /data/device/packages/runtimes/io.gizlet.inbox-rt && echo inbox-rt-gcd",
+            b"runner-app-id=dev.gizlet.inbox-runner",
+            b"runner-args-ok",
+            b"runner-rt1-ok",
+            b"runner-dir-file=from-payload",
+            b"runner-mounted",
+            b"payload-mounted",
+            b"inbox-rt-unmounted",
+            b"inbox-rt-gcd",
+        )
         # The plan, its files and the leftovers are gone; the results stay, private.
         expect_lines(console, "LC_ALL=C ls -1A /data/device/inbox; stat -c %a /data/device/inbox/results.json", b"results.json", b"600")
         # Every profile keeps the uninstalled app's saves; the Store app runs, is recorded as the
@@ -2813,7 +2997,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         )
         check_apps(console)
         check_system_ui(console)
-        check_store(console)
+        check_store(console, runner_fixtures(work))
         check_services(console)
         check_unprivileged(console, rootfs_image(work))
         check_ai_gateway(console)

@@ -451,6 +451,7 @@ fn parse_kind(object: &Map<String, Value>) -> Result<Kind, String> {
     match text(object, "kind") {
         Some("app") => Ok(Kind::App),
         Some("service") => Ok(Kind::Service),
+        Some("runtime") => Ok(Kind::Runtime),
         Some(kind) => Err(format!("unknown kind {kind:?}")),
         None => Err("the change names no kind".into()),
     }
