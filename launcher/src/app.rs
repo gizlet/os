@@ -7466,4 +7466,266 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(prefix);
     }
+
+    /// Background audio: the dock's Now Playing button and the Now Playing page,
+    /// with a fake system UI service that records what it is sent.
+    #[cfg(unix)]
+    mod now_playing {
+        use super::*;
+        use crate::app::now_playing::Row;
+        use gizlet_launcher::system_ui::client::{fake_now_playing, NowPlaying as State};
+        use gizlet_launcher::system_ui::proto::{Command, ControlLine};
+
+        const LIVE: &str = "io.gizlet.live";
+        const DLNA: &str = "io.gizlet.dlna";
+
+        /// The service reports Live in the background, playing, and a paused DLNA receiver.
+        fn playing(app: &mut App) {
+            app.now_playing.watch.report(fake_now_playing());
+            app.update(&Input::default(), 0.01);
+        }
+
+        fn last_sent(app: &App) -> Option<&ControlLine> {
+            app.now_playing.watch.sent().last()
+        }
+
+        fn step(app: &mut App, action: Action) {
+            app.update(&press(action), 0.01);
+        }
+
+        fn place(app: &App) -> (Row, usize) {
+            (app.now_playing.row, app.now_playing.index)
+        }
+
+        #[test]
+        fn the_dock_shows_now_playing_between_store_and_settings_and_keeps_the_focused_button() {
+            let prefix = test_prefix("np-dock");
+            let mut app = App::with_prefix(prefix.clone(), None);
+            assert_eq!(app.dock(), HomeButton::ALL, "nothing plays: the usual six");
+            app.home_row = HomeRow::Buttons;
+            app.focus_dock(HomeButton::Power);
+            playing(&mut app);
+            use HomeButton::*;
+            assert_eq!(app.dock(), [Games, Apps, Services, Store, NowPlaying, Settings, Power]);
+            assert_eq!(app.dock_button(), Power, "the focus stays on the same button, one place on");
+            step(&mut app, Action::Left);
+            step(&mut app, Action::Left);
+            assert_eq!(app.dock_button(), NowPlaying);
+            step(&mut app, Action::Right);
+            assert_eq!((app.dock_button(), app.home_button), (Settings, 5));
+
+            app.now_playing.watch.report(State::default());
+            app.update(&Input::default(), 0.01);
+            assert_eq!(app.dock(), HomeButton::ALL, "the others go back to their places");
+            assert_eq!((app.dock_button(), app.home_button), (Settings, 4));
+
+            playing(&mut app);
+            app.focus_dock(NowPlaying);
+            // A saved return page never names Now Playing, which a Launcher from before it cannot read.
+            let saved = serde_json::to_value(app.return_page()).unwrap();
+            assert_eq!(saved["home_shortcut"], "Settings");
+            app.now_playing.watch.report(State::default());
+            app.update(&Input::default(), 0.01);
+            assert_eq!(app.dock_button(), Settings, "Settings takes the place of a Now Playing that went");
+            let _ = std::fs::remove_dir_all(prefix);
+        }
+
+        #[test]
+        fn back_from_the_background_the_focus_is_on_now_playing() {
+            let prefix = test_prefix("np-return");
+            install_app(&prefix, LIVE);
+            let mut app = App::with_prefix(prefix.clone(), None);
+            app.push(Page::Apps);
+            let mut saved = serde_json::to_value(app.return_page()).unwrap();
+            assert!(saved["launched"].is_null());
+            saved["launched"] = LIVE.into();
+
+            // Live went to the background: Home, on Now Playing.
+            let mut back = App::with_prefix(prefix.clone(), None);
+            assert!(back.restore_page(serde_json::from_value(saved.clone()).unwrap()));
+            back.update(&Input::default(), 0.01);
+            assert_eq!(back.page(), Page::Apps, "no state yet");
+            playing(&mut back);
+            assert_eq!((back.page(), back.home_row, back.dock_button()), (Page::Home, HomeRow::Buttons, HomeButton::NowPlaying));
+
+            // Another app was launched, and Live plays from before: the page stays.
+            saved["launched"] = "dev.example.other".into();
+            let mut other = App::with_prefix(prefix.clone(), None);
+            assert!(other.restore_page(serde_json::from_value(saved.clone()).unwrap()));
+            playing(&mut other);
+            assert_eq!(other.page(), Page::Apps);
+
+            // A saved page from before `launched` still reads.
+            saved.as_object_mut().unwrap().remove("launched");
+            let mut old = App::with_prefix(prefix.clone(), None);
+            assert!(old.restore_page(serde_json::from_value(saved).unwrap()));
+            let _ = std::fs::remove_dir_all(prefix);
+        }
+
+        #[test]
+        fn kids_mode_has_no_now_playing() {
+            let prefix = test_prefix("np-kids");
+            let mut app = App::with_prefix(prefix.clone(), None);
+            app.now_playing.watch.report(fake_now_playing());
+            app.kids = true;
+            app.update(&Input::default(), 0.01);
+            assert_eq!(last_sent(&app), Some(&ControlLine::Kids(true)));
+            assert!(app.now_playing_current().is_none());
+            assert!(!app.dock().contains(&HomeButton::NowPlaying));
+            app.expect_return(Some(LIVE.into()));
+            app.update(&Input::default(), 0.01);
+            assert_eq!(app.page(), Page::Home, "no return to Now Playing either");
+            app.kids = false;
+            app.update(&Input::default(), 0.01);
+            assert_eq!(last_sent(&app), Some(&ControlLine::Kids(false)));
+            assert!(app.dock().contains(&HomeButton::NowPlaying));
+            let _ = std::fs::remove_dir_all(prefix);
+        }
+
+        #[test]
+        fn the_page_moves_between_its_rows_and_sends_the_commands() {
+            let prefix = test_prefix("np-page");
+            let mut app = App::with_prefix(prefix.clone(), None);
+            playing(&mut app);
+            app.home_row = HomeRow::Buttons;
+            app.focus_dock(HomeButton::NowPlaying);
+            step(&mut app, Action::A);
+            assert_eq!(app.page(), Page::NowPlaying);
+            assert_eq!(app.now_playing.shown, LIVE, "the current session");
+            assert_eq!(place(&app), (Row::Controls, 1), "on ⏯");
+            assert_eq!(app.now_playing_rows(), [Row::Sources, Row::Controls, Row::Volume, Row::Actions], "live: no progress bar");
+
+            step(&mut app, Action::A);
+            assert_eq!(last_sent(&app), Some(&ControlLine::Command(LIVE.into(), Command::Pause)));
+            app.update(&Input::default(), 0.01);
+            assert!(!app.now_playing_session().unwrap().playing());
+
+            // The chips show another source; the current session stays.
+            step(&mut app, Action::Up);
+            assert_eq!(place(&app), (Row::Sources, 0));
+            step(&mut app, Action::Right);
+            assert_eq!((app.now_playing.shown.as_str(), app.now_playing.index), (DLNA, 1));
+            assert_eq!(app.now_playing_current().unwrap().id, LIVE);
+            assert_eq!(app.now_playing_rows(), [Row::Sources, Row::Progress, Row::Controls, Row::Volume], "a service: no Open or Close");
+
+            // Left and Right seek 10 seconds from where it is.
+            step(&mut app, Action::Down);
+            assert_eq!(place(&app), (Row::Progress, 0));
+            step(&mut app, Action::Right);
+            assert_eq!(last_sent(&app), Some(&ControlLine::Command(DLNA.into(), Command::Seek(93.0))));
+            step(&mut app, Action::Left);
+            assert_eq!(last_sent(&app), Some(&ControlLine::Command(DLNA.into(), Command::Seek(83.0))));
+
+            // ⏯ on the source shown plays it, which makes it the current session.
+            step(&mut app, Action::Down);
+            assert_eq!(place(&app), (Row::Controls, 1));
+            step(&mut app, Action::A);
+            assert_eq!(last_sent(&app), Some(&ControlLine::Command(DLNA.into(), Command::Play)));
+            app.update(&Input::default(), 0.01);
+            assert_eq!(app.now_playing_current().unwrap().id, DLNA);
+            assert_eq!((app.page(), app.now_playing.shown.as_str()), (Page::NowPlaying, DLNA));
+            assert_eq!(place(&app), (Row::Controls, 1));
+
+            // The music volume, 5 a step, shown at once.
+            step(&mut app, Action::Down);
+            step(&mut app, Action::Left);
+            assert_eq!(last_sent(&app), Some(&ControlLine::Volume(DLNA.into(), 95)));
+            assert_eq!(app.now_playing_session().unwrap().volume, 95);
+            step(&mut app, Action::Down);
+            assert_eq!(place(&app), (Row::Volume, 0), "the last row");
+
+            // B: Home, on the dock's Now Playing button.
+            step(&mut app, Action::B);
+            assert_eq!((app.page(), app.home_row, app.dock_button()), (Page::Home, HomeRow::Buttons, HomeButton::NowPlaying));
+            let _ = std::fs::remove_dir_all(prefix);
+        }
+
+        #[test]
+        fn right_of_the_last_button_enters_the_list_and_left_comes_back() {
+            let prefix = test_prefix("np-list");
+            let mut app = App::with_prefix(prefix.clone(), None);
+            playing(&mut app);
+            app.open_now_playing();
+            step(&mut app, Action::Right);
+            step(&mut app, Action::Right);
+            assert_eq!(place(&app), (Row::Controls, 3), "⏹");
+            step(&mut app, Action::Right);
+            assert_eq!((app.now_playing.row, app.now_playing.item), (Row::List, 0), "on what plays");
+            step(&mut app, Action::Down);
+            step(&mut app, Action::Down);
+            step(&mut app, Action::A);
+            assert_eq!(last_sent(&app), Some(&ControlLine::Command(LIVE.into(), Command::SkipTo(2))));
+            app.update(&Input::default(), 0.01);
+            assert_eq!(app.now_playing_session().unwrap().current, Some(2));
+            step(&mut app, Action::Up);
+            assert_eq!(app.now_playing.item, 1);
+            step(&mut app, Action::Left);
+            assert_eq!(place(&app), (Row::Controls, 3), "back where it came from");
+
+            // Without skipto the list is only shown.
+            let mut state = app.now_playing.watch.now.clone();
+            state.sessions.iter_mut().for_each(|s| s.commands.retain(|c| c != "skipto"));
+            app.now_playing.watch.report(state);
+            app.update(&Input::default(), 0.01);
+            step(&mut app, Action::Right);
+            assert_eq!(place(&app), (Row::Controls, 3));
+            let _ = std::fs::remove_dir_all(prefix);
+        }
+
+        #[test]
+        fn closing_the_last_session_goes_back_home() {
+            let prefix = test_prefix("np-close");
+            let mut app = App::with_prefix(prefix.clone(), None);
+            playing(&mut app);
+            app.home_row = HomeRow::Buttons;
+            app.focus_dock(HomeButton::NowPlaying);
+            app.open_now_playing();
+            step(&mut app, Action::Down);
+            step(&mut app, Action::Down);
+            assert_eq!(place(&app), (Row::Actions, 0), "打开 Live");
+            step(&mut app, Action::Right);
+            step(&mut app, Action::A);
+            assert_eq!(last_sent(&app), Some(&ControlLine::Close(LIVE.into())));
+            app.update(&Input::default(), 0.01);
+            assert_eq!((app.page(), app.now_playing.shown.as_str()), (Page::NowPlaying, DLNA), "the one left");
+            assert_eq!(place(&app), (Row::Controls, 1));
+
+            step(&mut app, Action::Right);
+            step(&mut app, Action::Right);
+            step(&mut app, Action::A);
+            assert_eq!(last_sent(&app), Some(&ControlLine::Command(DLNA.into(), Command::Stop)));
+            app.update(&Input::default(), 0.01);
+            assert_eq!(app.page(), Page::Home);
+            assert_eq!((app.dock(), app.dock_button()), (HomeButton::ALL.to_vec(), HomeButton::Settings));
+            let _ = std::fs::remove_dir_all(prefix);
+        }
+
+        #[cfg(not(feature = "gizlet-os"))]
+        #[test]
+        fn heavy_apps_and_profile_switches_end_the_app_in_the_background() {
+            let prefix = test_prefix("np-heavy");
+            install_app(&prefix, LIVE);
+            let mut app = App::with_prefix(prefix.clone(), None);
+            playing(&mut app);
+            app.heavy_launch("dev.example.heavy");
+            let stopped = T::BackgroundStopped.fmt(app.lang(), &[LIVE]);
+            assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(stopped.as_str()));
+            let toasts = app.toasts.len();
+            app.heavy_launch(LIVE);
+            assert_eq!(app.toasts.len(), toasts, "opening the background app itself stops nothing");
+
+            let other = Profiles::new(prefix.clone()).create("Other").unwrap().id;
+            app.switch_profile(other.clone(), None);
+            assert_eq!(last_sent(&app), Some(&ControlLine::StopBackground));
+            for _ in 0..500 {
+                app.update(&Input::default(), 0.01);
+                if !app.switching_profile() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(app.profiles.current.as_ref(), Some(&other));
+            let _ = std::fs::remove_dir_all(prefix);
+        }
+    }
 }
