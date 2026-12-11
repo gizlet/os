@@ -602,6 +602,17 @@ strings! {
     ServiceSettings => "打开设置", "Open settings";
     ServiceNeedsUpdate => "需要更新", "Needs an update";
     ServiceNeedsUpdateBody => "这个版本没有设置程序，与当前质子 OS 不兼容。请在商店里更新它。", "This version has no settings program, so it does not work with this Gizlet OS. Update it from the Store.";
+
+    NeedsUpdate => "需要更新", "Needs update";
+    NeedsUpdateOne => "{} 需要更新", "{} needs an update";
+    NeedsUpdateMany => "{} 个程序需要更新：{}", "{} need an update: {}";
+    NeedsUpdateLater => "稍后", "Later";
+    NeedsUpdateBody => "这个版本需要 root 权限，而质子 OS 已不再以 root 运行应用和服务。请更新到 {} 或更高版本。", "This version needs root, which apps and services no longer get on Gizlet OS. Update to {} or later.";
+    NeedsUpdateNoneYet => "{} 还没有新版本，请稍后再试", "{} has no new version yet; try again later";
+
+    ConfirmInstallTitle => "{} 请求安装「{}」{} · {}", "{} wants to install {} {} · {}";
+    ConfirmInstallQueued => "正在安装 {}", "Installing {}";
+    ConfirmInstallService => "{} 是服务，应用只能请求安装应用", "{} is a service; apps can only ask for apps";
     ServiceStarting => "正在启动", "Starting";
     ServiceStopping => "正在停止", "Stopping";
     ServiceStopped => "已停止", "Stopped";

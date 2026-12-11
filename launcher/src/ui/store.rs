@@ -187,6 +187,15 @@ fn channel_badge(p: &mut Painter, app: &App, g: &Summary, shape: &Tile) {
     }
 }
 
+/// Needs update at the bottom of an installed gizlet's card, below the lowest version that runs
+/// without root.
+fn needs_update_badge(p: &mut Painter, app: &App, g: &Summary, shape: &Tile) {
+    if app.needs_update_id(&g.id) {
+        let (cx, bottom) = (shape.x + shape.size / 2.0, shape.y + shape.size - 6.0);
+        super::carousel::needs_update_badge(p, app.t(T::NeedsUpdate), cx, bottom, shape.size - 8.0);
+    }
+}
+
 /// An installed or update badge at a tile's top right corner.
 fn badge(p: &mut Painter, app: &App, g: &Summary, shape: &Tile) {
     let pal = p.colors();
@@ -616,6 +625,7 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
         if tile_visible && !tile(ui, p, app, g, &shape, true) {
             badge(p, app, g, &shape);
             channel_badge(p, app, g, &shape);
+            needs_update_badge(p, app, g, &shape);
         }
         if on {
             if tile_visible {
@@ -1508,6 +1518,7 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if !tile(ui, p, app, g, &shape, true) {
             badge(p, app, g, &shape);
             channel_badge(p, app, g, &shape);
+            needs_update_badge(p, app, g, &shape);
         }
         if focused {
             if let Some(mask) = ui.tiles.get(size.round() as usize) {

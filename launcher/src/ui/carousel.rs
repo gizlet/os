@@ -591,6 +591,7 @@ impl LibraryCarousel {
             let icon_tex_id = icon_tex.map_or(0, |t| t.id);
             let starred = kind == CardKind::TallLibrary && app.starred(package.id());
             let follows_dev = page != Page::Kids && app.follows_dev(package.id());
+            let needs_update = (page != Page::Kids && app.needs_update(package).is_some()).then(|| app.t(T::NeedsUpdate));
             let service = (package.manifest.kind() == Kind::Service)
                 .then(|| app.installed_services().iter().find(|s| s.id() == package.id()))
                 .flatten();
@@ -614,6 +615,7 @@ impl LibraryCarousel {
                 icon_tex_id,
                 starred,
                 follows_dev,
+                needs_update,
                 svc_info.as_ref().map(|(tag, _, _)| *tag),
                 base_rgb,
                 tw,
@@ -623,7 +625,7 @@ impl LibraryCarousel {
                 .hash(&mut h);
             if kind == CardKind::TallLibrary {
                 (name, footer_text.as_str(), tall_font_gens.0, tall_font_gens.1).hash(&mut h);
-                if follows_dev {
+                if follows_dev || needs_update.is_some() {
                     tall_font_gens.2.hash(&mut h);
                 }
                 if icon_tex_id == 0 {
@@ -636,7 +638,7 @@ impl LibraryCarousel {
                     let initial = name.chars().next();
                     (initial, p.fonts.bucket_generation(Weight::Display, px_init)).hash(&mut h);
                 }
-                if follows_dev {
+                if follows_dev || needs_update.is_some() {
                     let px13 = (13.0 * px).round().max(1.0) as u32;
                     p.fonts.bucket_generation(Weight::Bold, px13).hash(&mut h);
                 }
@@ -668,6 +670,7 @@ impl LibraryCarousel {
                     radius,
                     icon_tex,
                     follows_dev,
+                    needs_update,
                     svc_info.as_ref().map(|(_, dot, _)| *dot),
                 ),
                 CardKind::TallLibrary => paint_tall_card(
@@ -679,6 +682,7 @@ impl LibraryCarousel {
                     icon_tex,
                     starred,
                     follows_dev,
+                    needs_update,
                     svc_info.as_ref().map(|(_, dot, _)| *dot),
                 ),
             });
@@ -874,6 +878,18 @@ impl LibraryCarousel {
     }
 }
 
+/// A Needs update pill centered on `cx` with its bottom at `bottom`, at most `max_w` wide, on a
+/// gizlet below the lowest version that runs without root.
+pub(super) fn needs_update_badge(p: &mut Painter, label: &str, cx: f32, bottom: f32, max_w: f32) {
+    let (size, bh) = (13.0, 22.0);
+    let text = p.fit(label, max_w - 14.0, size, Weight::Bold);
+    let bw = (p.measure(&text, size, Weight::Bold) + 14.0).max(bh).min(max_w);
+    let (bx, by) = (cx - bw * 0.5, bottom - bh);
+    p.rect(bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, bh * 0.5 + 1.0, alpha(BLACK, 0.35));
+    p.rect(bx, by, bw, bh, bh * 0.5, rgb(super::home::NEEDS_UPDATE_RED));
+    p.text_center(&text, cx, by + bh * 0.5, size, Weight::Bold, WHITE);
+}
+
 /// Compact `184×184 lu` icon-only card for Home Favorites & Kids Mode:
 /// crisp rounded background, 1 px top glass bevel rim, lossless `256²` icon,
 /// and optional DEV/service status indicator — zero text inside FBO.
@@ -886,6 +902,7 @@ fn paint_square_card(
     radius: f32,
     icon_tex: Option<rayui::ffi::Texture2D>,
     follows_dev: bool,
+    needs_update: Option<&str>,
     service_dot: Option<Color>,
 ) {
     let pal = p.colors();
@@ -932,6 +949,11 @@ fn paint_square_card(
         p.text_center("DEV", bx + bw * 0.5, by + bh * 0.5, size, Weight::Bold, WHITE);
     }
 
+    // Bottom: Needs update, below the lowest version that runs without root.
+    if let Some(label) = needs_update {
+        needs_update_badge(p, label, w * 0.5, h - 12.0, w - 24.0);
+    }
+
     // Top-right service running status dot.
     if let Some(dot) = service_dot {
         let (dx, dy) = (w - 20.0, 20.0);
@@ -954,6 +976,7 @@ fn paint_tall_card(
     icon_tex: Option<rayui::ffi::Texture2D>,
     starred: bool,
     follows_dev: bool,
+    needs_update: Option<&str>,
     service_dot: Option<Color>,
 ) {
     let pal = p.colors();
@@ -1010,6 +1033,11 @@ fn paint_tall_card(
     // Top-right ★ star badge (baked into FBO).
     if starred {
         icons::star_badge(p, TALL_W - 22.0, 22.0, 11.0);
+    }
+
+    // Needs update at the artwork's bottom (baked into FBO).
+    if let Some(label) = needs_update {
+        needs_update_badge(p, label, TALL_W * 0.5, art_h - 10.0, TALL_W - 20.0);
     }
 
     // Bottom 25% footer: subtle separator, package name, and version / service status.
