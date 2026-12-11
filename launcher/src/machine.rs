@@ -56,3 +56,114 @@ fn uname() -> (String, String, String) {
     let s = |f: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(f.as_ptr()) }.to_string_lossy().into_owned();
     (s(&u.sysname), s(&u.release), s(&u.nodename))
 }
+
+/// Whether the battery is taking power in. The Settings battery page and the
+/// status bar use it, and so does Wi-Fi Access (`/api/info`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Charge {
+    Charging,
+    Discharging,
+    Full,
+    /// On external power but not charging, as when the charger is too weak.
+    Plugged,
+}
+
+/// The battery's state from its `status`. "Not charging" means external
+/// power, and the R36S's RK817 reports it, with its charger offline, while it
+/// charges: then the current flowing in decides.
+pub fn charge_state(status: Option<&str>, supply_online: bool, inflow: bool) -> Charge {
+    match status {
+        Some("Charging") => Charge::Charging,
+        Some("Full") => Charge::Full,
+        Some("Not charging") if inflow => Charge::Charging,
+        Some("Not charging") => Charge::Plugged,
+        _ if supply_online && inflow => Charge::Charging,
+        _ if supply_online => Charge::Plugged,
+        _ => Charge::Discharging,
+    }
+}
+
+/// The battery's charge as Wi-Fi Access reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatteryLevel {
+    pub percent: u8,
+    /// On external power: charging, full or plugged in.
+    pub charging: bool,
+}
+
+/// The battery the status bar shows, from `root` (`/sys/class/power_supply`):
+/// the first `Battery` supply with a `capacity` that is not a device's own
+/// (`scope` `Device`, as a controller's). None without one.
+pub fn battery_level(root: &std::path::Path) -> Option<BatteryLevel> {
+    let read = |path: std::path::PathBuf| std::fs::read_to_string(path).ok().map(|s| s.trim().to_string());
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    let mut battery = None;
+    let mut supply_online = false;
+    for dir in dirs {
+        if read(dir.join("scope")).as_deref() == Some("Device") {
+            continue;
+        }
+        if read(dir.join("type")).as_deref() == Some("Battery") {
+            if battery.is_none() && dir.join("capacity").exists() {
+                battery = Some(dir);
+            }
+        } else if read(dir.join("online")).as_deref() == Some("1") {
+            supply_online = true;
+        }
+    }
+    let dir = battery?;
+    let percent = read(dir.join("capacity"))?.parse::<u16>().ok()?.min(100) as u8;
+    let current = ["current_avg", "current_now"].iter().find_map(|n| read(dir.join(n)).and_then(|v| v.parse::<i64>().ok()));
+    let charge = charge_state(read(dir.join("status")).as_deref(), supply_online, current.is_some_and(|c| c > 0));
+    Some(BatteryLevel { percent, charging: charge != Charge::Discharging })
+}
+
+#[cfg(test)]
+mod charge_tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    fn supply(root: &Path, name: &str, files: &[(&str, &str)]) {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        for (file, value) in files {
+            fs::write(dir.join(file), format!("{value}\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn reads_the_battery_level() {
+        let root = std::env::temp_dir().join(format!("gizlet-battery-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(battery_level(&root), None, "no battery");
+        assert_eq!(battery_level(&root.join("missing")), None);
+        // A controller's battery is not the handheld's.
+        supply(&root, "a-pad", &[("type", "Battery"), ("scope", "Device"), ("capacity", "12")]);
+        assert_eq!(battery_level(&root), None);
+        // The RK817 while it charges: "Not charging", with current flowing in.
+        supply(&root, "battery", &[("type", "Battery"), ("capacity", "82"), ("status", "Not charging"), ("current_now", "350000")]);
+        assert_eq!(battery_level(&root), Some(BatteryLevel { percent: 82, charging: true }));
+        supply(&root, "battery", &[("status", "Discharging"), ("current_now", "-420000"), ("capacity", "140")]);
+        assert_eq!(battery_level(&root), Some(BatteryLevel { percent: 100, charging: false }));
+        supply(&root, "usb", &[("type", "USB"), ("online", "1")]);
+        supply(&root, "battery", &[("status", "Full"), ("current_now", "0")]);
+        assert_eq!(battery_level(&root), Some(BatteryLevel { percent: 100, charging: true }));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reads_the_charge_state() {
+        assert_eq!(charge_state(Some("Charging"), false, false), Charge::Charging);
+        assert_eq!(charge_state(Some("Full"), true, false), Charge::Full);
+        // The RK817 while it charges, and with a charger too weak to.
+        assert_eq!(charge_state(Some("Not charging"), false, true), Charge::Charging);
+        assert_eq!(charge_state(Some("Not charging"), false, false), Charge::Plugged);
+        assert_eq!(charge_state(Some("Discharging"), true, true), Charge::Charging);
+        assert_eq!(charge_state(Some("Discharging"), false, false), Charge::Discharging);
+        assert_eq!(charge_state(Some("Discharging"), false, true), Charge::Discharging, "status wins without a supply");
+        assert_eq!(charge_state(None, false, false), Charge::Discharging);
+    }
+}

@@ -47,14 +47,8 @@ pub enum Missing {
     Error(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Charge {
-    Charging,
-    Discharging,
-    Full,
-    /// On external power but not charging, as when the charger is too weak.
-    Plugged,
-}
+/// How the battery is charging; shared with Wi-Fi Access (`gizlet_launcher::machine`).
+pub use gizlet_launcher::machine::Charge;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Battery {
@@ -74,39 +68,6 @@ impl Battery {
     }
 }
 
-/// The battery's state from its `status`. "Not charging" means external
-/// power, and the R36S's RK817 reports it, with its charger offline, while it
-/// charges: then the current flowing in decides.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn charge_state(status: Option<&str>, supply_online: bool, inflow: bool) -> Charge {
-    match status {
-        Some("Charging") => Charge::Charging,
-        Some("Full") => Charge::Full,
-        Some("Not charging") if inflow => Charge::Charging,
-        Some("Not charging") => Charge::Plugged,
-        _ if supply_online && inflow => Charge::Charging,
-        _ if supply_online => Charge::Plugged,
-        _ => Charge::Discharging,
-    }
-}
-
-#[cfg(test)]
-mod charge_tests {
-    use super::*;
-
-    #[test]
-    fn reads_the_charge_state() {
-        assert_eq!(charge_state(Some("Charging"), false, false), Charge::Charging);
-        assert_eq!(charge_state(Some("Full"), true, false), Charge::Full);
-        // The RK817 while it charges, and with a charger too weak to.
-        assert_eq!(charge_state(Some("Not charging"), false, true), Charge::Charging);
-        assert_eq!(charge_state(Some("Not charging"), false, false), Charge::Plugged);
-        assert_eq!(charge_state(Some("Discharging"), true, true), Charge::Charging);
-        assert_eq!(charge_state(Some("Discharging"), false, false), Charge::Discharging);
-        assert_eq!(charge_state(Some("Discharging"), false, true), Charge::Discharging, "status wins without a supply");
-        assert_eq!(charge_state(None, false, false), Charge::Discharging);
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct WifiLink {

@@ -10,6 +10,7 @@
 use super::timezone::{valid_zone, AutoZone};
 use super::util::{columns, on_path, run, run_for, strip_ansi};
 use super::*;
+use gizlet_launcher::machine::charge_state;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
