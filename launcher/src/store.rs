@@ -1260,6 +1260,7 @@ impl Store {
             return Ok(Vec::new());
         }
 
+        self.clean_stale_tx_dirs();
         let tx_dir = self.dir.join(format!("downloads/tx-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tx_dir);
         fs::create_dir_all(&tx_dir).map_err(other)?;
@@ -1536,7 +1537,19 @@ impl Store {
             file.lock().map_err(other)?;
         }
         self.recover(library)?;
+        self.clean_stale_tx_dirs();
         Ok(file)
+    }
+
+    fn clean_stale_tx_dirs(&self) {
+        let dir = self.dir.join("downloads");
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir())
+                && entry.file_name().to_string_lossy().starts_with("tx-")
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     /// Finishes a Store install cut short (`Store::recover`), waiting for the Store's lock;
@@ -1645,13 +1658,15 @@ impl Store {
         // The record says which release this is: only that release's bytes are recorded as it. They are
         // copied where only the Store writes, under its lock, and that copy is checked and installed, so
         // a file replaced at `file` meanwhile (Files writes there too) is never installed as this release.
-        let dir = self.dir.join("downloads");
+        // Copies an install cut short left (a power loss, the service stopped) go first; kept out of
+        // `store/downloads/` so dependency downloads cannot purge this verified copy mid-install.
+        let dir = self.dir.join("wifi");
         fs::create_dir_all(&dir).map_err(other)?;
-        // Copies an install cut short left (a power loss, the service stopped) go first; a Store
-        // download, which also holds the lock, deletes them too.
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().starts_with("wifi-") {
-                let _ = fs::remove_file(entry.path());
+        for cleanup_dir in [&dir, &self.dir.join("downloads")] {
+            for entry in fs::read_dir(cleanup_dir).into_iter().flatten().flatten() {
+                if entry.file_name().to_string_lossy().starts_with("wifi-") {
+                    let _ = fs::remove_file(entry.path());
+                }
             }
         }
         let copy = dir.join(format!("wifi-{sha256}.gzl"));
@@ -3086,6 +3101,13 @@ mod tests {
         assert_eq!(library.runtimes().len(), 1);
         assert_eq!(store.uninstall(&library, "dev.example.two").unwrap(), Kind::App);
         assert!(library.runtimes().is_empty());
+
+        // Interrupted transaction directories are cleaned under the Store lock.
+        let stale_tx = store.dir.join("downloads/tx-999999");
+        fs::create_dir_all(&stale_tx).unwrap();
+        fs::write(stale_tx.join("leftover.gzl"), b"partial").unwrap();
+        store.settle(&library).unwrap();
+        assert!(!stale_tx.exists(), "stale tx dir must be removed on settle");
 
         let _ = fs::remove_dir_all(&dir);
     }

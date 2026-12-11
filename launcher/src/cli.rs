@@ -1059,9 +1059,8 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     let (program, mut cmd) = if service {
         (package.settings().unwrap_or_default(), library.settings_command(&package, lang, swap_ab, args, run_as.as_ref())?)
     } else if package.manifest.runner.is_some() {
-        let (runner, deps) = library.resolve_runner_deps(&package).map_err(|e| format!("cannot start {id}: {e}"))?;
         let payload_image = package.manifest.payload.as_deref().map(|p| package.dir.join(p));
-        let mounts = crate::layout::RunnerMounts::mount(library, &runner, &deps, payload_image.as_deref(), std::process::id())
+        let (runner, deps, mounts) = crate::layout::RunnerMounts::mount_app(library, &package, payload_image.as_deref(), std::process::id())
             .map_err(|e| format!("cannot start {id}: {e}"))?;
         let runner_mount = mounts.path_for(runner.id());
         let rt_entries = mounts.runtime_entries(&deps);

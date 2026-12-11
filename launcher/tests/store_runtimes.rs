@@ -334,4 +334,27 @@ echo \"RUNTIMES_JSON=$GIZLET_RUNTIMES_JSON\"
     ok(cli(&prefix, &origin, &["uninstall", "dev.example.cli-app-two"]));
     assert!(!prefix.join("device/packages/runtimes/io.gizlet.cli-runner").exists());
     assert!(!prefix.join("device/packages/runtimes/io.gizlet.cli-engine").exists());
+
+    // 7. Wi-Fi `install_file_from` preserves its verified package while downloading missing runtimes.
+    std::env::set_var("GIZLET_MIRROR", &origin);
+    std::env::set_var("GIZLET_TIER", "lite");
+    let library = gizlet_launcher::apps::Library::new(prefix.clone());
+    let store = gizlet_launcher::store::Store::new(&library);
+    let file_origin = gizlet_launcher::store::FileOrigin {
+        repo: "github.com/gizlet/cli-app".into(),
+        category: Some("game".into()),
+        repository_id: Some(301),
+        version: "1.0.0".into(),
+        tag: Some("v1.0.0".into()),
+        sha256: sha(&app_a_gzl),
+        channel: Some("dev".into()),
+    };
+    let installed_wifi = store.install_file_from(&library, &local_app_path, &file_origin);
+    std::env::remove_var("GIZLET_MIRROR");
+    std::env::remove_var("GIZLET_TIER");
+    let installed_wifi = installed_wifi.unwrap();
+    assert_eq!(installed_wifi.id(), "dev.example.cli-app");
+    assert!(library.find_runtime("io.gizlet.cli-runner").is_ok());
+    assert!(library.find_runtime("io.gizlet.cli-engine").is_ok());
+    assert_eq!(store.origin("dev.example.cli-app").unwrap().repo, "github.com/gizlet/cli-app");
 }

@@ -21,6 +21,7 @@
 
 use crate::accounts::{self, Table, HOME_GID, HOME_UID};
 use crate::apps::{self, Library};
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -642,6 +643,146 @@ pub struct RunnerMounts {
 }
 
 impl RunnerMounts {
+    fn prepare_base(library: &Library) -> Result<(bool, PathBuf, PathBuf), String> {
+        let real_mount = cfg!(target_os = "linux") && accounts::is_root();
+        let base = if real_mount {
+            mnt_dir()
+        } else {
+            std::env::var_os("GIZLET_MNT_DIR").map(PathBuf::from).unwrap_or_else(|| library.prefix().join("run/mnt"))
+        };
+        if real_mount {
+            fs::create_dir_all(&base).map_err(at(&base))?;
+            fix_dir(&base, 0, 0, 0o755).map_err(at(&base))?;
+        } else {
+            fs::create_dir_all(&base).map_err(at(&base))?;
+        }
+        let locks_dir = base.join(".locks");
+        if real_mount {
+            accounts::create_private_dir(&locks_dir).map_err(at(&locks_dir))?;
+        }
+        Ok((real_mount, base, locks_dir))
+    }
+
+    fn mount_runtime_entry(
+        &mut self,
+        rt: &apps::App,
+        real_mount: bool,
+        base: &Path,
+        locks_dir: &Path,
+    ) -> Result<(), String> {
+        if let Some(problem) = rt.manifest.rootfs_problem(Some(&rt.dir)) {
+            return Err(problem);
+        }
+        let rootfs = rt.manifest.rootfs.as_deref().ok_or_else(|| format!("runtime {} has no rootfs", rt.id()))?;
+        let image = rt.dir.join(rootfs);
+        if !fs::symlink_metadata(&image).is_ok_and(|m| m.file_type().is_file()) {
+            return Err(format!("{} is not a file in runtime {}", image.display(), rt.id()));
+        }
+        let path = base.join(rt.id());
+        if real_mount {
+            make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
+            let (users, first, _mutex) = Users::join(locks_dir, &format!("runtime-{}", rt.id())).map_err(at(locks_dir))?;
+            if first || !mounted(&path) {
+                if mounted(&path) {
+                    unmount(&path);
+                }
+                mount_squashfs(&image, &path)?;
+            }
+            self.runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: Some(users) });
+        } else {
+            fs::create_dir_all(&path).map_err(at(&path))?;
+            self.runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: None });
+        }
+        Ok(())
+    }
+
+    fn mount_payload(
+        &mut self,
+        payload_image: Option<&Path>,
+        real_mount: bool,
+        base: &Path,
+        pid: u32,
+    ) -> Result<(), String> {
+        let Some(image) = payload_image else {
+            return Ok(());
+        };
+        if !fs::symlink_metadata(image).is_ok_and(|m| m.file_type().is_file()) {
+            return Err(format!("{} is not a file in the package", image.display()));
+        }
+        let path = base.join(format!("payload-{pid}"));
+        if real_mount {
+            if mounted(&path) {
+                unmount_blocking(&path);
+            }
+            make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
+            mount_squashfs(image, &path)?;
+        } else {
+            fs::create_dir_all(&path).map_err(at(&path))?;
+        }
+        self.payload = Some(MountedPayloadDir { path, real_mount });
+        Ok(())
+    }
+
+    /// Acquires each runtime's shared lock BEFORE loading its manifest and mounts the
+    /// runner, transitive `runtimes`, and optional `payload` SquashFS images atomically.
+    pub fn mount_app(
+        library: &Library,
+        app: &apps::App,
+        payload_image: Option<&Path>,
+        pid: u32,
+    ) -> Result<(apps::App, Vec<apps::App>, RunnerMounts), String> {
+        let Some(runner_spec) = app.manifest.runner.as_deref() else {
+            return Err(format!("{} does not declare a runner", app.id()));
+        };
+        let (real_mount, base, locks_dir) = Self::prepare_base(library)?;
+        // Construct the guard up front so any error mid-way tears down earlier mounts and locks.
+        let mut mounts = RunnerMounts { runtimes: Vec::new(), payload: None, _locks: Vec::new() };
+
+        let (runner_lock, runner) = library.lock_and_load_runtime(runner_spec)?;
+        mounts._locks.push(runner_lock);
+        if runner.manifest.entry.trim().is_empty() {
+            return Err(format!("runner {} declares no entry", runner.id()));
+        }
+        mounts.mount_runtime_entry(&runner, real_mount, &base, &locks_dir)?;
+
+        let mut deps: Vec<apps::App> = Vec::new();
+        let mut seen_specs = BTreeSet::new();
+        let mut expanded = BTreeSet::from([runner.id().to_owned()]);
+        let mut queue: VecDeque<String> = app
+            .manifest
+            .runtimes
+            .iter()
+            .chain(&runner.manifest.runtimes)
+            .cloned()
+            .collect();
+        while let Some(spec) = queue.pop_front() {
+            if !seen_specs.insert(spec.clone()) {
+                continue;
+            }
+            let rt = if library.runtime_matches_spec(&runner, &spec) {
+                runner.clone()
+            } else if let Some(existing) = deps.iter().find(|d| library.runtime_matches_spec(d, &spec)) {
+                existing.clone()
+            } else {
+                let (lock, loaded) = library.lock_and_load_runtime(&spec)?;
+                mounts._locks.push(lock);
+                if loaded.id() != runner.id() && !deps.iter().any(|d| d.id() == loaded.id()) {
+                    mounts.mount_runtime_entry(&loaded, real_mount, &base, &locks_dir)?;
+                    deps.push(loaded.clone());
+                }
+                loaded
+            };
+            if expanded.insert(rt.id().to_owned()) {
+                for transitive in rt.manifest.runner.iter().chain(&rt.manifest.runtimes) {
+                    queue.push_back(transitive.clone());
+                }
+            }
+        }
+
+        mounts.mount_payload(payload_image, real_mount, &base, pid)?;
+        Ok((runner, deps, mounts))
+    }
+
     pub fn mount(
         library: &Library,
         runner: &apps::App,
@@ -656,25 +797,7 @@ impl RunnerMounts {
                 unique.push(dep);
             }
         }
-
-        let real_mount = cfg!(target_os = "linux") && accounts::is_root();
-        let base = if real_mount {
-            mnt_dir()
-        } else {
-            std::env::var_os("GIZLET_MNT_DIR").map(PathBuf::from).unwrap_or_else(|| library.prefix().join("run/mnt"))
-        };
-        if real_mount {
-            fs::create_dir_all(&base).map_err(at(&base))?;
-            fix_dir(&base, 0, 0, 0o755).map_err(at(&base))?;
-        } else {
-            fs::create_dir_all(&base).map_err(at(&base))?;
-        }
-
-        let locks_dir = base.join(".locks");
-        if real_mount {
-            accounts::create_private_dir(&locks_dir).map_err(at(&locks_dir))?;
-        }
-
+        let (real_mount, base, locks_dir) = Self::prepare_base(library)?;
         // Construct the guard up front so any error mid-way tears down earlier mounts and locks.
         let mut mounts = RunnerMounts {
             runtimes: Vec::with_capacity(unique.len()),
@@ -682,50 +805,14 @@ impl RunnerMounts {
             _locks: Vec::with_capacity(unique.len()),
         };
         for rt in unique {
-            let rootfs = rt.manifest.rootfs.as_deref().ok_or_else(|| format!("runtime {} has no rootfs", rt.id()))?;
-            let image = rt.dir.join(rootfs);
-            if !fs::symlink_metadata(&image).is_ok_and(|m| m.file_type().is_file()) {
-                return Err(format!("{} is not a file in runtime {}", image.display(), rt.id()));
-            }
-            if library.runtimes_dir().is_dir() {
-                if let Ok(lock) = library.hold_running(&library.runtimes_dir(), rt.id()) {
-                    mounts._locks.push(lock);
-                }
-            }
-            let path = base.join(rt.id());
-            if real_mount {
-                make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
-                let (users, first, _mutex) = Users::join(&locks_dir, &format!("runtime-{}", rt.id())).map_err(at(&locks_dir))?;
-                if first || !mounted(&path) {
-                    if mounted(&path) {
-                        unmount(&path);
-                    }
-                    mount_squashfs(&image, &path)?;
-                }
-                mounts.runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: Some(users) });
-            } else {
-                fs::create_dir_all(&path).map_err(at(&path))?;
-                mounts.runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: None });
-            }
+            let lock = library
+                .hold_running(&library.runtimes_dir(), rt.id())
+                .map_err(|e| format!("cannot lock runtime {}: {e}", rt.id()))?;
+            mounts._locks.push(lock);
+            let locked_rt = library.find_runtime(rt.id())?;
+            mounts.mount_runtime_entry(&locked_rt, real_mount, &base, &locks_dir)?;
         }
-
-        if let Some(image) = payload_image {
-            if !fs::symlink_metadata(image).is_ok_and(|m| m.file_type().is_file()) {
-                return Err(format!("{} is not a file in the package", image.display()));
-            }
-            let path = base.join(format!("payload-{pid}"));
-            if real_mount {
-                if mounted(&path) {
-                    unmount_blocking(&path);
-                }
-                make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
-                mount_squashfs(image, &path)?;
-            } else {
-                fs::create_dir_all(&path).map_err(at(&path))?;
-            }
-            mounts.payload = Some(MountedPayloadDir { path, real_mount });
-        }
-
+        mounts.mount_payload(payload_image, real_mount, &base, pid)?;
         Ok(mounts)
     }
 
@@ -1323,6 +1410,44 @@ mod tests {
         assert!(err.contains("is not a file"), "unexpected err: {err}");
         // Because the mount guard dropped cleanly, no shared running lock remains on runner.
         assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-ok").is_ok(), "runner lock must be released after failure");
+
+        // `mount_app` resolves runner + transitive dep under held locks and holds all locks until drop.
+        let dep_dir = lib.runtimes_dir().join("io.gizlet.dep-ok");
+        fs::create_dir_all(&dep_dir).unwrap();
+        fs::write(
+            dep_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3, "kind": "runtime", "id": "io.gizlet.dep-ok", "name": "D",
+                "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+                "rootfs": "dep.sqfs"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(dep_dir.join("dep.sqfs"), b"sqsh").unwrap();
+        let app_dir = lib.apps_dir().join("dev.example.app-ok");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3, "kind": "app", "id": "dev.example.app-ok", "name": "App",
+                "category": "game", "version": "1.0.0", "runtime": 1,
+                "target": apps::device_target(), "tier": "lite",
+                "runner": "io.gizlet.runner-ok", "runtimes": ["io.gizlet.dep-ok"],
+                "entry": "main.pck"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app = lib.get("dev.example.app-ok").unwrap();
+        let (locked_runner, locked_deps, mounts) = RunnerMounts::mount_app(&lib, &app, None, 1001).unwrap();
+        assert_eq!(locked_runner.id(), "io.gizlet.runner-ok");
+        assert_eq!(locked_deps.iter().map(apps::App::id).collect::<Vec<_>>(), ["io.gizlet.dep-ok"]);
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-ok").is_err(), "mount_app holds runner lock");
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.dep-ok").is_err(), "mount_app holds dep lock");
+        drop(mounts);
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-ok").is_ok());
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.dep-ok").is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

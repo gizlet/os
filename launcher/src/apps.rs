@@ -664,8 +664,30 @@ impl Library {
         Err(format!("missing runtime dependency {spec}"))
     }
 
-    fn runtime_matches_spec(&self, rt: &App, spec: &str) -> bool {
+    pub fn runtime_matches_spec(&self, rt: &App, spec: &str) -> bool {
         rt.id() == spec || self.runtime_origin_repo(rt.id()).is_some_and(|repo| repo.eq_ignore_ascii_case(spec))
+    }
+
+    /// Acquires the shared running lock for the runtime matching `spec` BEFORE reading its
+    /// manifest, then reloads the locked package so concurrent updates cannot race.
+    pub fn lock_and_load_runtime(&self, spec: &str) -> Result<(File, App), String> {
+        let mut id = self.resolve_runtime(spec)?.id().to_owned();
+        for _ in 0..2 {
+            if !self.runtimes_dir().is_dir() {
+                return Err(format!("missing runtime dependency {spec}"));
+            }
+            let lock = self
+                .hold_running(&self.runtimes_dir(), &id)
+                .map_err(|e| format!("cannot lock runtime {id}: {e}"))?;
+            if let Ok(rt) = self.find_runtime(&id) {
+                if self.runtime_matches_spec(&rt, spec) {
+                    return Ok((lock, rt));
+                }
+            }
+            drop(lock);
+            id = self.resolve_runtime(spec)?.id().to_owned();
+        }
+        Err(format!("missing runtime dependency {spec}"))
     }
 
     /// Installed app IDs (and services, if any) that reference the runtime `runtime_id`.
@@ -2697,6 +2719,12 @@ pub(crate) mod tests {
         let (_, transitive_deps) = lib.resolve_runner_deps(&app_t).unwrap();
         let dep_ids: Vec<&str> = transitive_deps.iter().map(App::id).collect();
         assert_eq!(dep_ids, ["io.gizlet.runtime-a", "io.gizlet.runtime-b"]);
+
+        let (rt_lock, locked_runner) = lib.lock_and_load_runtime("io.gizlet.runner-t").unwrap();
+        assert_eq!(locked_runner.id(), "io.gizlet.runner-t");
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-t").is_err(), "shared lock blocks exclusive updater lock");
+        drop(rt_lock);
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-t").is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }
