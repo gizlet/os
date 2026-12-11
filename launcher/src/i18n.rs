@@ -48,6 +48,17 @@ strings! {
     Starting => "正在启动 {}", "Starting {}";
     Cancel => "取消", "Cancel";
 
+    NowPlaying => "正在播放", "Now Playing";
+    NowPlayingPlaying => "播放中", "Playing";
+    NowPlayingPaused => "已暂停", "Paused";
+    NowPlayingLive => "直播", "Live";
+    NowPlayingVolume => "音乐音量", "Music Volume";
+    NowPlayingOpen => "打开 {}", "Open {}";
+    NowPlayingSource => "切换来源", "Source";
+    NowPlayingSeek => "快退 / 快进 10 秒", "Back / Ahead 10 s";
+    NowPlayingSkipTo => "播放这一项", "Play This";
+    BackgroundStopped => "已停止后台播放：{}", "Background audio stopped: {}";
+
     StoreUpdates => "更新", "Updates";
     StoreUpdateAll => "全部更新", "Update All";
     StoreUpToDate => "已是最新版本", "Everything is up to date";

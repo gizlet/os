@@ -69,6 +69,7 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
             HomeButton::Store => ('\u{e470}', pal.warning),
             HomeButton::Settings => ('\u{e272}', pal.on_surface_variant),
             HomeButton::Power => ('\u{e3da}', pal.on_surface_variant),
+            HomeButton::NowPlaying => return,
         };
         p.phosphor(glyph, cx, cy, size * 1.15, Weight::Bold, color);
     } else {
@@ -79,11 +80,12 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
             HomeButton::Store => icons::bag(p, cx, cy, size, pal.warning, hole),
             HomeButton::Settings => icons::gear(p, cx, cy, size, pal.on_surface_variant, hole),
             HomeButton::Power => icons::power(p, cx, cy, size * 0.95, pal.on_surface_variant),
+            HomeButton::NowPlaying => {}
         }
     }
 }
 
-/// Home's hints: L/R fast-jump when >4 favorites, Y details, A open.
+/// Home's hints: L/R fast-jump when >4 favorites, Y details, A open; A opens Now Playing too.
 fn tile_hints(p: &mut Painter, app: &App, on_tiles: bool, count: usize) {
     if on_tiles && count > 0 {
         let mut hints = Vec::with_capacity(3);
@@ -94,12 +96,13 @@ fn tile_hints(p: &mut Painter, app: &App, on_tiles: bool, count: usize) {
         hints.push(("A", app.t(T::Open)));
         chrome::hints(p, app, &hints);
     } else {
-        chrome::hints(p, app, &[("A", app.t(T::Ok))]);
+        let open = app.dock_button() == HomeButton::NowPlaying;
+        chrome::hints(p, app, &[("A", app.t(if open { T::Open } else { T::Ok }))]);
     }
 }
 
 /// Home: compact `184²` SquareIcon 3D carousel for favorites with Dock focus yield,
-/// unified 32 lu title, and 6 spring-lifted Dock buttons along the bottom.
+/// unified 32 lu title, and 6 spring-lifted Dock buttons along the bottom, 7 with Now Playing.
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     chrome::brand(p, app);
@@ -131,27 +134,36 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
         }
     }
+    let dock = app.dock();
+    let focused_button = app.dock_button();
     if !on_tiles {
-        let button = HomeButton::ALL[app.home_button.min(HomeButton::ALL.len() - 1)];
-        let name = p.fit(app.t(button.title()), width, 32.0, Weight::Display);
-        p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
+        match focused_button {
+            #[cfg(unix)]
+            HomeButton::NowPlaying => super::now_playing::dock_caption(p, app, width, bottom),
+            button => {
+                let name = p.fit(app.t(button.title()), width, 32.0, Weight::Display);
+                p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
+            }
+        }
     }
 
-    // 6-button Dock with 1.14x magnetic spring lift + 4v focus ring sheen.
+    // The Dock, 6 buttons or 7 with Now Playing, with 1.14x magnetic spring lift + 4v focus ring
+    // sheen. Lifts and pops follow the buttons, not their places, which Now Playing moves.
     let dock_margin = 44.0;
     let gap = 10.0;
-    let cell = (p.w - dock_margin * 2.0 - gap * (HomeButton::ALL.len() - 1) as f32) / HomeButton::ALL.len() as f32;
-    let pop = ui.button_pop.update((1, app.home_button), dt);
+    let cell = (p.w - dock_margin * 2.0 - gap * (dock.len() - 1) as f32) / dock.len() as f32;
+    let pop = ui.button_pop.update((1, focused_button as usize), dt);
     let base_side = 60.0f32;
     let fill = pal.surface;
     let base_icon = 30.0f32;
     let dock_mask = ui.tiles.get(base_side as usize);
-    for (index, button) in HomeButton::ALL.iter().enumerate() {
+    for (index, button) in dock.iter().enumerate() {
         let center = dock_margin + index as f32 * (cell + gap) + cell * 0.5;
         let focused = !on_tiles && app.home_button == index;
         let lift_target = if focused { 1.0 } else { 0.0 };
-        let lift = approach(ui.dock_lifts[index], lift_target, 18.0, dt);
-        ui.dock_lifts[index] = lift;
+        let slot = *button as usize;
+        let lift = approach(ui.dock_lifts[slot], lift_target, 18.0, dt);
+        ui.dock_lifts[slot] = lift;
 
         let scale = 1.0 + 0.14 * lift;
         let side = base_side * scale;
@@ -170,7 +182,11 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 shape.focus(p, pop);
             }
         }
-        dock_icon(p, *button, center, cy, base_icon * scale, fill);
+        match button {
+            #[cfg(unix)]
+            HomeButton::NowPlaying => super::now_playing::dock_button(ui, p, app, &shape),
+            _ => dock_icon(p, *button, center, cy, base_icon * scale, fill),
+        }
     }
     inbox_banner(p, app, heading_end);
     tile_hints(p, app, on_tiles, favorites.len());

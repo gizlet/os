@@ -457,7 +457,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         }
     }
     if KMS && std::path::Path::new(apps::LAUNCH_REQUEST).is_file() {
-        let saved = ReturnState { page: app.return_page(), scroll: ui.return_scroll() };
+        let mut page = app.return_page();
+        // From Home or from `gizlet start`: if it plays in the background
+        // when the Launcher is back, the focus goes to Now Playing.
+        page.launched = std::fs::read_to_string(apps::LAUNCH_REQUEST).ok().map(|id| id.trim().to_string()).filter(|id| !id.is_empty());
+        let saved = ReturnState { page, scroll: ui.return_scroll() };
         let path = std::path::Path::new(apps::LAUNCH_RETURN);
         let temporary = path.with_extension("new");
         if let Err(error) = serde_json::to_vec(&saved)

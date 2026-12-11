@@ -30,6 +30,12 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
+#[cfg(unix)]
+pub mod now_playing;
+#[cfg(not(unix))]
+#[path = "app/no_now_playing.rs"]
+pub mod now_playing;
+
 pub const TOAST_SECONDS: f32 = 2.8;
 /// How long Back is held to leave the button test.
 pub const TEST_EXIT_SECONDS: f32 = 1.2;
@@ -57,6 +63,8 @@ pub enum Page {
     ProfileDetails,
     ButtonTest,
     Kids,
+    /// What plays in the background: controls and the app's list, opened from the dock.
+    NowPlaying,
 }
 
 impl Page {
@@ -76,6 +84,7 @@ impl Page {
             Page::ProfileDetails => "ProfileDetails",
             Page::ButtonTest => "ButtonTest",
             Page::Kids => "Kids",
+            Page::NowPlaying => "NowPlaying",
         }
     }
 }
@@ -95,11 +104,17 @@ pub enum HomeButton {
     #[serde(alias = "ButtonTest")]
     Settings,
     Power,
+    /// What plays in the background, between Store and Settings while
+    /// something plays or is paused; see [`App::dock`].
+    NowPlaying,
 }
 
 impl HomeButton {
+    /// The dock without Now Playing, left to right.
     pub const ALL: [HomeButton; 6] =
         [Self::Games, Self::Apps, Self::Services, Self::Store, Self::Settings, Self::Power];
+    /// How many kinds of dock buttons there are, Now Playing included.
+    pub const COUNT: usize = 7;
 
     pub fn title(self) -> T {
         match self {
@@ -109,6 +124,7 @@ impl HomeButton {
             HomeButton::Store => T::Store,
             HomeButton::Settings => T::Settings,
             HomeButton::Power => T::Power,
+            HomeButton::NowPlaying => T::NowPlaying,
         }
     }
 }
@@ -434,6 +450,10 @@ pub struct ReturnPage {
     app_id: Option<String>,
     focus: SettingsFocus,
     store: Option<storefront::ReturnStore>,
+    /// The app the Launcher quit to start: when it is in the background at
+    /// the next start, the player chose "回主页，继续播放".
+    #[serde(default)]
+    pub launched: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -953,6 +973,8 @@ struct Place {
     keyboard: Option<(usize, usize, bool, bool, usize)>,
     cast_pin: Option<(usize, [u8; 4])>,
     store: (usize, usize, Option<DetailFocus>, Option<usize>, usize),
+    /// The Now Playing page's row, button and list item.
+    now_playing: Option<(usize, usize, usize)>,
 }
 
 pub struct App {
@@ -1043,6 +1065,9 @@ pub struct App {
     profile_editor: Option<ProfileEditor>,
     /// The kids mode level that Left and Right change, while one is chosen.
     pub kids_adjust: Option<KidsButton>,
+    /// What plays in the background, from the system UI service.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub now_playing: now_playing::NowPlayingUi,
 }
 
 impl App {
@@ -1056,12 +1081,19 @@ impl App {
         } else {
             self.favorite_at_focus()
         };
+        // Now Playing comes back only once the service reports a session, and a
+        // Launcher from before it could not read the button: keep the
+        // focus on Settings, which takes its place, and on Home.
+        let home_shortcut = match self.dock_button() {
+            HomeButton::NowPlaying => HomeButton::Settings,
+            button => button,
+        };
         ReturnPage {
             profile: self.profiles.current.clone(),
-            pages: self.pages.iter().copied().take_while(|page| *page != Page::ProfileDetails).collect(),
+            pages: self.pages.iter().copied().take_while(|page| !matches!(page, Page::ProfileDetails | Page::NowPlaying)).collect(),
             home_row: self.home_row,
             home_button: self.home_button,
-            home_shortcut: HomeButton::ALL.get(self.home_button).copied().filter(|_| !self.kids),
+            home_shortcut: (!self.kids).then_some(home_shortcut),
             home_tile: self.home_tile,
             home_id,
             grid_tile: self.grid_tile,
@@ -1074,10 +1106,12 @@ impl App {
             focus: self.focus.clone(),
             store: self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreSearch | Page::StoreDetail))
                 .then(|| self.store.return_state()),
+            launched: None,
         }
     }
 
     pub fn restore_page(&mut self, saved: ReturnPage) -> bool {
+        self.expect_return(saved.launched.clone());
         let root = if self.kids { Page::Kids } else { Page::Home };
         if saved.profile != self.profiles.current || saved.pages.first() != Some(&root)
             || (self.kids && saved.pages.as_slice() != [Page::Kids])
@@ -1096,7 +1130,7 @@ impl App {
             _ => HomeButton::Power,
         };
         let target = saved.home_shortcut.unwrap_or(legacy_button);
-        self.home_button = HomeButton::ALL.iter().position(|item| *item == target).unwrap();
+        self.focus_dock(target);
         self.home_tile = saved.home_tile;
         self.grid_tile = saved.grid_tile;
         self.service_id = saved.service_id;
@@ -1219,6 +1253,7 @@ impl App {
             kids: false,
             profile_editor: None,
             kids_adjust: None,
+            now_playing: now_playing::NowPlayingUi::start(),
         };
         // Stars the inbox left while the Launcher was not running, before Home is laid out.
         app.take_inbox_stars();
@@ -1258,9 +1293,35 @@ impl App {
             self.home_row = if self.kids_apps().is_empty() { HomeRow::Buttons } else { HomeRow::Tiles };
         } else {
             self.pages = vec![Page::Home];
-            self.home_button = HomeButton::ALL.iter().position(|button| *button == HomeButton::Settings).unwrap();
+            self.focus_dock(HomeButton::Settings);
             self.refocus_favorites(None);
         }
+    }
+
+    /// The dock's buttons, left to right: Now Playing between Store and
+    /// Settings while a session plays or is paused, outside kids mode.
+    pub fn dock(&self) -> Vec<HomeButton> {
+        let mut dock = HomeButton::ALL.to_vec();
+        if self.now_playing_shown() {
+            let at = dock.iter().position(|button| *button == HomeButton::Settings).unwrap_or(dock.len());
+            dock.insert(at, HomeButton::NowPlaying);
+        }
+        dock
+    }
+
+    /// The focused dock button.
+    pub fn dock_button(&self) -> HomeButton {
+        self.dock().get(self.home_button).copied().unwrap_or(HomeButton::Settings)
+    }
+
+    /// Focuses BUTTON in the dock, or Settings when it is not there.
+    fn focus_dock(&mut self, button: HomeButton) {
+        let dock = self.dock();
+        self.home_button = dock
+            .iter()
+            .position(|item| *item == button)
+            .or_else(|| dock.iter().position(|item| *item == HomeButton::Settings))
+            .unwrap_or(0);
     }
 
     pub fn categories(&self) -> &'static [Category] {
@@ -1410,6 +1471,7 @@ impl App {
                 self.store.detail.as_ref().and_then(|d| d.viewer.or(d.qr.map(|link| link + 1000))),
                 self.store.search.as_ref().map_or(0, |s| s.focus),
             ),
+            now_playing: self.now_playing_place(),
         }
     }
 
@@ -1598,10 +1660,15 @@ impl App {
             self.toast(T::KidsNotAllowed.fmt(self.lang(), &[name]));
             return;
         }
-        if cfg!(feature = "gizlet-os") && !self.scripted {
-            if self.launching.is_some() {
-                return;
-            }
+        let ceremony = cfg!(feature = "gizlet-os") && !self.scripted;
+        if ceremony && self.launching.is_some() {
+            return;
+        }
+        // `gizlet run` ends the app in the background before a heavy app starts.
+        if self.apps.iter().any(|app| app.id() == id && app.manifest.heavy()) {
+            self.heavy_launch(id);
+        }
+        if ceremony {
             self.launching = Some(LaunchCeremony { id: id.to_owned(), started: self.time });
             self.ui_sound(Sfx::Confirm);
             self.toast(T::Starting.fmt(self.lang(), &[name]));
@@ -1700,6 +1767,8 @@ impl App {
 
         self.update_source();
         self.sync_update_site();
+        // Before the focus is taken for sounds: the dock may move under it.
+        self.update_now_playing(input);
         let before = self.place();
         let keep = self.handle_input(input, dt);
         self.hear(&before, input);
@@ -2215,6 +2284,8 @@ impl App {
             self.parent_pin(keyboard::Pin::Switch(id));
             return;
         }
+        // The app in the background belongs to this profile, as its services do.
+        self.stop_background();
         let (send, work) = mpsc::channel();
         let target = id.clone();
         let prefix = self.prefix.clone();
@@ -2524,6 +2595,7 @@ impl App {
             Page::StoreDetail => self.store_detail_input(input),
             Page::StoreSearch => self.store_search_input(input),
             Page::Kids => self.kids_input(input),
+            Page::NowPlaying => self.now_playing_input(input),
             Page::ButtonTest => {
                 if input.held(Action::B) {
                     self.test_hold += dt;
@@ -2747,7 +2819,7 @@ impl App {
         if input.pressed.is_empty() {
             return;
         }
-        let n = HomeButton::ALL.len();
+        let n = self.dock().len();
         let tiles = self.favorites().len();
         for &a in &input.pressed {
             match (a, self.home_row) {
@@ -2776,7 +2848,7 @@ impl App {
                     return;
                 }
                 (Action::A, HomeRow::Buttons) => {
-                    match HomeButton::ALL[self.home_button] {
+                    match self.dock_button() {
                         button @ (HomeButton::Games | HomeButton::Apps) => {
                             self.grid_tile = 0;
                             self.push(if button == HomeButton::Games { Page::Games } else { Page::Apps });
@@ -2789,6 +2861,7 @@ impl App {
                         HomeButton::Store => self.open_store(),
                         HomeButton::Settings => self.push(Page::Settings),
                         HomeButton::Power => self.power_dialog(),
+                        HomeButton::NowPlaying => self.open_now_playing(),
                     }
                     return;
                 }
