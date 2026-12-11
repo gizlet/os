@@ -4739,7 +4739,16 @@ impl App {
         }
         let (repo, id) = (repo.to_string(), summary.id.clone());
         let name = summary.name_for(self.lang_code()).to_string();
-        let service = self.installed_kind(&id).map_or(summary.is_service(), |kind| kind == apps::Kind::Service);
+        let kind = self.installed_kind(&id).unwrap_or_else(|| {
+            if summary.is_service() {
+                apps::Kind::Service
+            } else if summary.is_runtime() {
+                apps::Kind::Runtime
+            } else {
+                apps::Kind::App
+            }
+        });
+        let service = kind == apps::Kind::Service;
         let l = self.lang();
         match offer {
             Offer::Install(channel) if service => {
@@ -4751,7 +4760,7 @@ impl App {
                 self.dialog = Some(Dialog { title: T::StoreServiceConfirm.fmt(l, &[&name, &capabilities]), buttons, focus: 1, opened: self.time });
             }
             Offer::Install(channel) => {
-                let result = self.store.install(&repo, &id, &name, apps::Kind::App, channel);
+                let result = self.store.install(&repo, &id, &name, kind, channel);
                 self.store_job_result(result);
             }
             Offer::Channel(_) => {
@@ -9827,6 +9836,18 @@ mod tests {
         let storage_items = app.settings_items(Category::Storage);
         assert!(storage_items.iter().any(|item| item.label == app.t(T::StorageRuntimes) && matches!(&item.value, ItemValue::Info(v) if v.starts_with("1 · "))));
         assert!(storage_items.iter().any(|item| item.label.contains("Retro Core") && matches!(&item.value, ItemValue::WideInfo(v) if v.contains("dev.example.nes-game"))));
+
+        // Direct Store install of a runtime summary propagates Kind::Runtime (not Kind::App).
+        let runtime_summary: gizlet_launcher::store::Summary = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/runtime-new",
+            "id": "io.gizlet.runtime-new",
+            "name": "New Runtime",
+            "kind": "runtime"
+        }))
+        .unwrap();
+        app.store_offer_for("github.com/gizlet/runtime-new", &runtime_summary, Offer::Install(gizlet_launcher::store::Channel::Stable));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.store.last_install_kind, Some(apps::Kind::Runtime));
 
         let _ = std::fs::remove_dir_all(prefix);
     }

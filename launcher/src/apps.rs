@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -715,8 +715,8 @@ impl Library {
         direct_for_target
     }
 
-    /// Resolves `app`'s `runner` package and deduplicated `runtimes` packages in declaration order,
-    /// validating each runtime's `rootfs`.
+    /// Resolves `app`'s `runner` package and deduplicated transitive `runtimes` packages in BFS
+    /// order, handling cycles cleanly and validating each runtime's `rootfs`.
     pub fn resolve_runner_deps(&self, app: &App) -> Result<(App, Vec<App>), String> {
         let Some(runner_spec) = app.manifest.runner.as_deref() else {
             return Err(format!("{} does not declare a runner", app.id()));
@@ -730,13 +730,26 @@ impl Library {
         }
         let mut deps = Vec::new();
         let mut seen = BTreeSet::new();
-        for spec in app.manifest.runtimes.iter().chain(&runner.manifest.runtimes) {
-            let rt = self.resolve_runtime(spec)?;
+        let mut expanded = BTreeSet::from([runner.id().to_owned()]);
+        let mut queue: VecDeque<String> = app
+            .manifest
+            .runtimes
+            .iter()
+            .chain(&runner.manifest.runtimes)
+            .cloned()
+            .collect();
+        while let Some(spec) = queue.pop_front() {
+            let rt = self.resolve_runtime(&spec)?;
             if let Some(problem) = rt.manifest.rootfs_problem(Some(&rt.dir)) {
                 return Err(problem);
             }
             if seen.insert(rt.id().to_owned()) {
-                deps.push(rt);
+                deps.push(rt.clone());
+            }
+            if expanded.insert(rt.id().to_owned()) {
+                for transitive in rt.manifest.runner.iter().chain(&rt.manifest.runtimes) {
+                    queue.push_back(transitive.clone());
+                }
             }
         }
         Ok((runner, deps))
@@ -2641,6 +2654,49 @@ pub(crate) mod tests {
         // Uninstalling the last referencing app garbage-collects both unreferenced runtimes.
         assert_eq!(lib.remove("dev.example.godot").unwrap(), Kind::App);
         assert!(lib.runtimes().is_empty(), "unreferenced runtimes are GC'd on uninstall");
+
+        // Transitive runtime dependencies (runner -> A -> B, with cycle B -> A) resolve once cleanly.
+        let rt_b_manifest = serde_json::json!({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.runtime-b", "name": "B",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "rootfs": "b.sqfs", "mount_names": ["base-b"],
+            "runtimes": ["io.gizlet.runtime-a"]
+        })
+        .to_string();
+        let rt_b_gzl = make_pkg("rt_b.gzl", &[(MANIFEST, rt_b_manifest.as_bytes(), 0o100644), ("b.sqfs", b"sqsh", 0o100644)]);
+        lib.install(&rt_b_gzl).unwrap();
+
+        let rt_a_manifest = serde_json::json!({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.runtime-a", "name": "A",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "rootfs": "a.sqfs", "mount_names": ["layer-a"],
+            "runtimes": ["io.gizlet.runtime-b"]
+        })
+        .to_string();
+        let rt_a_gzl = make_pkg("rt_a.gzl", &[(MANIFEST, rt_a_manifest.as_bytes(), 0o100644), ("a.sqfs", b"sqsh", 0o100644)]);
+        lib.install(&rt_a_gzl).unwrap();
+
+        let runner_t_manifest = serde_json::json!({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.runner-t", "name": "Runner T",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "entry": "bin/run", "rootfs": "r.sqfs",
+            "runtimes": ["io.gizlet.runtime-a"]
+        })
+        .to_string();
+        let runner_t_gzl = make_pkg("runner_t.gzl", &[(MANIFEST, runner_t_manifest.as_bytes(), 0o100644), ("r.sqfs", b"sqsh", 0o100644)]);
+        lib.install(&runner_t_gzl).unwrap();
+
+        let app_t_manifest = serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.transitive", "name": "Transitive",
+            "category": "game", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "runner": "io.gizlet.runner-t", "entry": "bin/game"
+        })
+        .to_string();
+        let app_t_gzl = make_pkg("app_t.gzl", &[(MANIFEST, app_t_manifest.as_bytes(), 0o100644), ("bin/game", b"#!/bin/sh\n", 0o100755)]);
+        let app_t = lib.install(&app_t_gzl).unwrap();
+        let (_, transitive_deps) = lib.resolve_runner_deps(&app_t).unwrap();
+        let dep_ids: Vec<&str> = transitive_deps.iter().map(App::id).collect();
+        assert_eq!(dep_ids, ["io.gizlet.runtime-a", "io.gizlet.runtime-b"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

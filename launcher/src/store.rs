@@ -1794,9 +1794,25 @@ impl Store {
         write_atomic(&self.dir.join(MINIMUMS), &serde_json::to_vec_pretty(minimums).unwrap_or_default())
     }
 
-    /// Origins of the apps installed from the Store, by app ID.
+    /// Origins of the apps and services installed from the Store, by package ID.
     pub fn origins(&self) -> BTreeMap<String, Origin> {
         fs::read(self.dir.join("origins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Origins of every Store-installed package: apps, services, and shared runtimes.
+    pub fn all_origins(&self, library: &Library) -> BTreeMap<String, Origin> {
+        let mut out = self.origins();
+        let Ok(entries) = fs::read_dir(library.runtimes_dir()) else { return out };
+        for entry in entries.flatten() {
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if id.starts_with('.') || !apps::is_valid_id(&id) {
+                continue;
+            }
+            if let Some(origin) = self.runtime_origin(library, &id) {
+                out.insert(id, origin);
+            }
+        }
+        out
     }
 
     pub fn origin(&self, id: &str) -> Option<Origin> {
@@ -3047,6 +3063,9 @@ mod tests {
             sha256: &sha256_hex(&rt_bytes), channel: Channel::Dev,
         })).unwrap();
         assert_eq!(store.runtime_origin(&library, "io.gizlet.runner-local").unwrap().channel, Channel::Dev);
+        let merged_origins = store.all_origins(&library);
+        assert_eq!(merged_origins.get("io.gizlet.runner-local").map(|o| o.channel), Some(Channel::Dev));
+        assert!(!store.origins().contains_key("io.gizlet.runner-local"), "origins.json stays reserved for apps/services");
 
         for id in ["dev.example.one", "dev.example.two"] {
             let app_bytes = test_gzl(&[(

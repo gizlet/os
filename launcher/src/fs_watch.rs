@@ -160,7 +160,7 @@ fn scan_apps_if_changed(
     }
     let apps = library.scan();
     let runtimes = library.scan_runtimes();
-    let origins = gizlet_launcher::store::Store::new(&library).origins();
+    let origins = gizlet_launcher::store::Store::new(&library).all_origins(&library);
     Some(AppsRefresh { stamp, runtimes_stamp, apps, runtimes, origins })
 }
 

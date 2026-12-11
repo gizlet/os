@@ -675,8 +675,12 @@ impl RunnerMounts {
             accounts::create_private_dir(&locks_dir).map_err(at(&locks_dir))?;
         }
 
-        let mut runtime_locks = Vec::with_capacity(unique.len());
-        let mut runtimes = Vec::with_capacity(unique.len());
+        // Construct the guard up front so any error mid-way tears down earlier mounts and locks.
+        let mut mounts = RunnerMounts {
+            runtimes: Vec::with_capacity(unique.len()),
+            payload: None,
+            _locks: Vec::with_capacity(unique.len()),
+        };
         for rt in unique {
             let rootfs = rt.manifest.rootfs.as_deref().ok_or_else(|| format!("runtime {} has no rootfs", rt.id()))?;
             let image = rt.dir.join(rootfs);
@@ -685,7 +689,7 @@ impl RunnerMounts {
             }
             if library.runtimes_dir().is_dir() {
                 if let Ok(lock) = library.hold_running(&library.runtimes_dir(), rt.id()) {
-                    runtime_locks.push(lock);
+                    mounts._locks.push(lock);
                 }
             }
             let path = base.join(rt.id());
@@ -698,14 +702,14 @@ impl RunnerMounts {
                     }
                     mount_squashfs(&image, &path)?;
                 }
-                runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: Some(users) });
+                mounts.runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: Some(users) });
             } else {
                 fs::create_dir_all(&path).map_err(at(&path))?;
-                runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: None });
+                mounts.runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: None });
             }
         }
 
-        let payload = if let Some(image) = payload_image {
+        if let Some(image) = payload_image {
             if !fs::symlink_metadata(image).is_ok_and(|m| m.file_type().is_file()) {
                 return Err(format!("{} is not a file in the package", image.display()));
             }
@@ -719,12 +723,10 @@ impl RunnerMounts {
             } else {
                 fs::create_dir_all(&path).map_err(at(&path))?;
             }
-            Some(MountedPayloadDir { path, real_mount })
-        } else {
-            None
-        };
+            mounts.payload = Some(MountedPayloadDir { path, real_mount });
+        }
 
-        Ok(RunnerMounts { runtimes, payload, _locks: runtime_locks })
+        Ok(mounts)
     }
 
     pub fn path_for(&self, id: &str) -> &Path {
@@ -1284,6 +1286,43 @@ mod tests {
         let (again, first, _) = Users::join(&dir, "dev.example.retro").unwrap();
         assert!(first, "a run after them all mounts afresh");
         drop((again, other));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_mount_failure_releases_earlier_runtime_locks() {
+        let dir = temp("partial-mount-fail");
+        let lib = Library::new(dir.clone());
+        fs::create_dir_all(lib.runtimes_dir().join("io.gizlet.runner-ok")).unwrap();
+        let runner_dir = lib.runtimes_dir().join("io.gizlet.runner-ok");
+        fs::write(
+            runner_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3,
+                "kind": "runtime",
+                "id": "io.gizlet.runner-ok",
+                "name": "R",
+                "version": "1.0.0",
+                "runtime": 1,
+                "target": apps::device_target(),
+                "tier": "lite",
+                "entry": "bin/run",
+                "rootfs": "runner.sqfs"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(runner_dir.join("runner.sqfs"), b"sqsh").unwrap();
+        let runner = lib.get("io.gizlet.runner-ok").unwrap();
+
+        // Missing payload file triggers failure after runner mount/lock acquisition.
+        let missing_payload = dir.join("missing-payload.sqfs");
+        let err = RunnerMounts::mount(&lib, &runner, &[], Some(&missing_payload), 999)
+            .err()
+            .expect("missing payload should fail");
+        assert!(err.contains("is not a file"), "unexpected err: {err}");
+        // Because the mount guard dropped cleanly, no shared running lock remains on runner.
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-ok").is_ok(), "runner lock must be released after failure");
         let _ = fs::remove_dir_all(&dir);
     }
 }
