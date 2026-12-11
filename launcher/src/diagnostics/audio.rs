@@ -7,7 +7,7 @@
 //! pause/resume, in-memory 16-bit stereo WAV synthesis, and automatic full
 //! state restoration on exit/`Drop`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::f32::consts::TAU;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -42,6 +42,8 @@ const SW_HEADPHONE_INSERT: u16 = 0x02;
 #[derive(Debug, Clone)]
 pub struct AudioPaths {
     pub asound_dir: PathBuf,
+    pub sound_class_dir: PathBuf,
+    pub platform_devices_dir: PathBuf,
     pub debug_gpio: PathBuf,
     pub clk_summary: PathBuf,
     pub regmap_dir: PathBuf,
@@ -58,6 +60,8 @@ impl Default for AudioPaths {
     fn default() -> Self {
         Self {
             asound_dir: PathBuf::from("/proc/asound"),
+            sound_class_dir: PathBuf::from("/sys/class/sound"),
+            platform_devices_dir: PathBuf::from("/sys/devices/platform"),
             debug_gpio: PathBuf::from(DEBUG_GPIO_PATH),
             clk_summary: PathBuf::from("/sys/kernel/debug/clk/clk_summary"),
             regmap_dir: PathBuf::from("/sys/kernel/debug/regmap"),
@@ -1412,16 +1416,139 @@ pub fn read_rk817_regmap(paths: &AudioPaths) -> Option<Rk817Regmap> {
     None
 }
 
-/// Reads `/sys/module/snd_soc_core/parameters/pmdown_time` (milliseconds).
-pub fn read_pmdown_time(paths: &AudioPaths) -> Option<i32> {
+fn sorted_real_subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            // Use `file_type()` (`lstat`) so sysfs symlinks like `subsystem` or
+            // `driver` are never traversed into recursive trees.
+            let is_real_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+            is_real_dir.then(|| entry.path())
+        })
+        .collect();
+    subdirs.sort();
+    subdirs
+}
+
+fn push_pmdown_if_file(candidate: PathBuf, seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
+    if !candidate.is_file() {
+        return;
+    }
+    let key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+    if seen.insert(key) {
+        out.push(candidate);
+    }
+}
+
+fn collect_card_device_pmdown(
+    card_dir: &Path,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    let device_dir = card_dir.join("device");
+    if !device_dir.is_dir() {
+        return;
+    }
+    push_pmdown_if_file(device_dir.join("pmdown_time"), seen, out);
+    for child in sorted_real_subdirs(&device_dir) {
+        push_pmdown_if_file(child.join("pmdown_time"), seen, out);
+    }
+}
+
+/// Discovers active ASoC PCM link / sound device `pmdown_time` sysfs attributes
+/// in priority order, deduplicating symlinked sysfs paths canonically:
+/// 1. `<sound_class_dir>/card<card>/device/pmdown_time` and direct child link dirs.
+/// 2. Any other `<sound_class_dir>/card*/device/` link dirs.
+/// 3. `<platform_devices_dir>/*/pmdown_time` and `<platform_devices_dir>/*/*/pmdown_time`.
+pub fn discover_pmdown_time_paths(paths: &AudioPaths, card: u32) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    collect_card_device_pmdown(
+        &paths.sound_class_dir.join(format!("card{card}")),
+        &mut seen,
+        &mut out,
+    );
+
+    if let Ok(entries) = fs::read_dir(&paths.sound_class_dir) {
+        let mut cards: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                (s.starts_with("card") && entry.path().is_dir()).then(|| entry.path())
+            })
+            .collect();
+        cards.sort();
+        for card_dir in cards {
+            collect_card_device_pmdown(&card_dir, &mut seen, &mut out);
+        }
+    }
+
+    for dev_dir in sorted_real_subdirs(&paths.platform_devices_dir) {
+        push_pmdown_if_file(dev_dir.join("pmdown_time"), &mut seen, &mut out);
+        for child_dir in sorted_real_subdirs(&dev_dir) {
+            push_pmdown_if_file(child_dir.join("pmdown_time"), &mut seen, &mut out);
+        }
+    }
+
+    out
+}
+
+/// Reads the active ASoC link `pmdown_time` for `card` (ms), falling back to
+/// `/sys/module/snd_soc_core/parameters/pmdown_time` when no link attribute exists.
+pub fn read_pmdown_time_for_card(paths: &AudioPaths, card: u32) -> Option<i32> {
+    for path in discover_pmdown_time_paths(paths, card) {
+        if let Some(ms) = read_optional_trimmed(&path).and_then(|s| s.parse::<i32>().ok()) {
+            return Some(ms);
+        }
+    }
     read_optional_trimmed(&paths.pmdown_time)?
         .parse::<i32>()
         .ok()
 }
 
-/// Writes `/sys/module/snd_soc_core/parameters/pmdown_time`.
+/// Reads card 0 link-level `pmdown_time` (or module parameter fallback) in milliseconds.
+pub fn read_pmdown_time(paths: &AudioPaths) -> Option<i32> {
+    read_pmdown_time_for_card(paths, 0)
+}
+
+/// Writes active ASoC link `pmdown_time` attributes for `card`, mirroring to
+/// `/sys/module/snd_soc_core/parameters/pmdown_time` when present, or writes
+/// the module parameter directly if no link attributes exist.
+pub fn write_pmdown_time_for_card(paths: &AudioPaths, card: u32, ms: i32) -> io::Result<()> {
+    let val = ms.to_string();
+    let link_paths = discover_pmdown_time_paths(paths, card);
+    if link_paths.is_empty() {
+        return write_sysfs(&paths.pmdown_time, &val);
+    }
+
+    let mut first_err = None;
+    let mut wrote = 0_usize;
+    for path in &link_paths {
+        match write_sysfs(path, &val) {
+            Ok(()) => wrote += 1,
+            Err(err) if first_err.is_none() => first_err = Some(err),
+            Err(_) => {}
+        }
+    }
+    if paths.pmdown_time.is_file() {
+        let _ = write_sysfs(&paths.pmdown_time, &val);
+    }
+    if wrote == 0 {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Writes card 0 link-level `pmdown_time` (and fallback module parameter).
 pub fn write_pmdown_time(paths: &AudioPaths, ms: i32) -> io::Result<()> {
-    write_sysfs(&paths.pmdown_time, &ms.to_string())
+    write_pmdown_time_for_card(paths, 0, ms)
 }
 
 /// Queries whether `gizlet-audio-jack.service` is currently active.
@@ -2122,6 +2249,7 @@ impl AudioHardwareReport {
 pub struct AudioDiagSession {
     paths: AudioPaths,
     baseline: AudioBaseline,
+    pmdown_baselines: Vec<(PathBuf, i32)>,
     mux_modified: bool,
     speakers_modified: bool,
     master_modified: bool,
@@ -2130,6 +2258,45 @@ pub struct AudioDiagSession {
     gpio3_pa7_override: Option<GpioLineHandle>,
     jack_listener: Option<JackListener>,
     playback: PlaybackRunner,
+}
+
+fn capture_pmdown_baselines(paths: &AudioPaths, card: u32) -> Vec<(PathBuf, i32)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut candidates = discover_pmdown_time_paths(paths, card);
+    if paths.pmdown_time.is_file() {
+        candidates.push(paths.pmdown_time.clone());
+    }
+    for path in candidates {
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(ms) = read_optional_trimmed(&path).and_then(|s| s.parse::<i32>().ok()) {
+            out.push((path, ms));
+        }
+    }
+    out
+}
+
+fn probe_live_jack_state(paths: &AudioPaths, listener: Option<&JackListener>) -> Option<bool> {
+    if let Some(plugged) = discover_jack_nodes(paths)
+        .iter()
+        .find_map(|c| query_jack_switch_state(&c.dev_node).ok())
+    {
+        return Some(plugged);
+    }
+    listener.filter(|l| l.is_active()).map(|l| l.is_inserted())
+}
+
+struct RestoreOps<'a> {
+    write_sysfs: &'a mut dyn FnMut(&Path, &str) -> io::Result<()>,
+    set_mux: &'a mut dyn FnMut(u32, &PlaybackMux) -> io::Result<()>,
+    set_speakers: &'a mut dyn FnMut(u32, bool) -> io::Result<()>,
+    set_master: &'a mut dyn FnMut(u32, u8) -> io::Result<()>,
+    set_jack_running: &'a mut dyn FnMut(bool) -> io::Result<()>,
+    is_jack_active: &'a mut dyn FnMut() -> Option<bool>,
+    query_jack_inserted: &'a mut dyn FnMut(&AudioPaths) -> Option<bool>,
 }
 
 impl AudioDiagSession {
@@ -2142,13 +2309,15 @@ impl AudioDiagSession {
             playback_mux: mixer.playback_mux,
             internal_speakers: mixer.internal_speakers,
             master_volume: mixer.master.map(|m| m.value),
-            pmdown_time_ms: read_pmdown_time(&paths),
+            pmdown_time_ms: read_pmdown_time_for_card(&paths, card),
             jack_service_was_active: is_jack_service_active(),
         };
+        let pmdown_baselines = capture_pmdown_baselines(&paths, card);
         let temp_dir = paths.wav_temp_dir.clone();
         Self {
             paths,
             baseline,
+            pmdown_baselines,
             mux_modified: false,
             speakers_modified: false,
             master_modified: false,
@@ -2221,10 +2390,16 @@ impl AudioDiagSession {
     }
 
     pub fn set_pmdown_time(&mut self, ms: i32) -> io::Result<()> {
-        if !self.pmdown_modified && self.baseline.pmdown_time_ms.is_none() {
-            self.baseline.pmdown_time_ms = read_pmdown_time(&self.paths);
+        if !self.pmdown_modified {
+            if self.pmdown_baselines.is_empty() {
+                self.pmdown_baselines = capture_pmdown_baselines(&self.paths, self.baseline.card);
+            }
+            if self.baseline.pmdown_time_ms.is_none() {
+                self.baseline.pmdown_time_ms =
+                    read_pmdown_time_for_card(&self.paths, self.baseline.card);
+            }
         }
-        write_pmdown_time(&self.paths, ms)?;
+        write_pmdown_time_for_card(&self.paths, self.baseline.card, ms)?;
         self.pmdown_modified = true;
         Ok(())
     }
@@ -2286,10 +2461,37 @@ impl AudioDiagSession {
     /// Restores every setting modified by this session in safe order:
     /// 1. Cancel active `aplay` child.
     /// 2. Release `GPIO3_PA7` cdev handle before touching ALSA controls.
-    /// 3. Restore `pmdown_time`.
-    /// 4. Restore `Playback Mux`, `Internal Speakers`, and `Master`.
+    /// 3. Restore `pmdown_time` (per-link sysfs targets and module fallback).
+    /// 4. Restore `Master` volume.
     /// 5. Resume `gizlet-audio-jack.service` if this session paused it.
+    /// 6. Reconcile `Playback Mux` / `Internal Speakers` with live `SW_HEADPHONE_INSERT`
+    ///    when `gizlet-audio-jack.service` is active and jack state is readable;
+    ///    otherwise restore entry-time mixer routing.
     pub fn restore(&mut self) -> io::Result<()> {
+        let listener = self.jack_listener.take();
+        let mut write_fn = write_sysfs;
+        let mut mux_fn = set_playback_mux;
+        let mut spk_fn = set_internal_speakers;
+        let mut master_fn = set_master_volume;
+        let mut jack_ctl_fn = set_jack_service_running;
+        let mut jack_active_fn = is_jack_service_active;
+        let mut jack_probe_fn =
+            |paths: &AudioPaths| probe_live_jack_state(paths, listener.as_ref());
+        let mut ops = RestoreOps {
+            write_sysfs: &mut write_fn,
+            set_mux: &mut mux_fn,
+            set_speakers: &mut spk_fn,
+            set_master: &mut master_fn,
+            set_jack_running: &mut jack_ctl_fn,
+            is_jack_active: &mut jack_active_fn,
+            query_jack_inserted: &mut jack_probe_fn,
+        };
+        let res = self.restore_with(&mut ops);
+        self.jack_listener = listener;
+        res
+    }
+
+    fn restore_with(&mut self, ops: &mut RestoreOps<'_>) -> io::Result<()> {
         let mut first_err = None;
         let mut record_err = |res: io::Result<()>| {
             if let Err(err) = res {
@@ -2303,35 +2505,82 @@ impl AudioDiagSession {
         self.gpio3_pa7_override = None;
 
         if self.pmdown_modified {
-            if let Some(ms) = self.baseline.pmdown_time_ms {
-                record_err(write_pmdown_time(&self.paths, ms));
+            if !self.pmdown_baselines.is_empty() {
+                for (path, orig_ms) in &self.pmdown_baselines {
+                    record_err((ops.write_sysfs)(path, &orig_ms.to_string()));
+                }
+            } else if let Some(ms) = self.baseline.pmdown_time_ms {
+                record_err((ops.write_sysfs)(&self.paths.pmdown_time, &ms.to_string()));
             }
             self.pmdown_modified = false;
         }
-        if self.mux_modified {
-            if let Some(mux) = &self.baseline.playback_mux {
-                record_err(set_playback_mux(self.baseline.card, mux));
-            }
-            self.mux_modified = false;
-        }
-        if self.speakers_modified {
-            if let Some(on) = self.baseline.internal_speakers {
-                record_err(set_internal_speakers(self.baseline.card, on));
-            }
-            self.speakers_modified = false;
-        }
         if self.master_modified {
             if let Some(vol) = self.baseline.master_volume {
-                record_err(set_master_volume(
+                record_err((ops.set_master)(
                     self.baseline.card,
                     vol.clamp(0, 255) as u8,
                 ));
             }
             self.master_modified = false;
         }
-        if self.jack_service_paused {
-            record_err(set_jack_service_running(true));
-            self.jack_service_paused = false;
+
+        let resumed_jack = if self.jack_service_paused {
+            let res = (ops.set_jack_running)(true);
+            let ok = res.is_ok();
+            record_err(res);
+            if ok {
+                self.jack_service_paused = false;
+            }
+            ok
+        } else {
+            false
+        };
+
+        if self.mux_modified || self.speakers_modified || resumed_jack {
+            let jack_active = if resumed_jack {
+                (ops.is_jack_active)().unwrap_or(true)
+            } else {
+                (ops.is_jack_active)()
+                    .unwrap_or(self.baseline.jack_service_was_active == Some(true))
+            };
+            let live_jack = jack_active
+                .then(|| (ops.query_jack_inserted)(&self.paths))
+                .flatten();
+
+            if let Some(plugged) = live_jack {
+                let board = detect_board_model_from(&self.paths.compatible, &self.paths.model);
+                let has_internal_speakers =
+                    self.baseline.internal_speakers.is_some() || board == BoardModel::R36Max2;
+                if has_internal_speakers {
+                    if self.mux_modified {
+                        if let Some(mux) = &self.baseline.playback_mux {
+                            record_err((ops.set_mux)(self.baseline.card, mux));
+                        }
+                    }
+                    record_err((ops.set_speakers)(self.baseline.card, !plugged));
+                } else {
+                    let target_mux = if plugged {
+                        PlaybackMux::Hp
+                    } else {
+                        PlaybackMux::Spk
+                    };
+                    record_err((ops.set_mux)(self.baseline.card, &target_mux));
+                }
+            } else {
+                if self.mux_modified {
+                    if let Some(mux) = &self.baseline.playback_mux {
+                        record_err((ops.set_mux)(self.baseline.card, mux));
+                    }
+                }
+                if self.speakers_modified {
+                    if let Some(on) = self.baseline.internal_speakers {
+                        record_err((ops.set_speakers)(self.baseline.card, on));
+                    }
+                }
+            }
+
+            self.mux_modified = false;
+            self.speakers_modified = false;
         }
 
         match first_err {
@@ -2405,7 +2654,7 @@ pub fn inspect_hardware_with(
         gpio_ext_amp,
         clk_i2s1_out,
         pcm_status,
-        pmdown_time_ms: read_pmdown_time(paths),
+        pmdown_time_ms: read_pmdown_time_for_card(paths, card_index),
         rk817: read_rk817_regmap(paths),
     }
 }
@@ -2451,6 +2700,8 @@ mod tests {
         fn paths(&self) -> AudioPaths {
             AudioPaths {
                 asound_dir: self.root.join("asound"),
+                sound_class_dir: self.root.join("sys/class/sound"),
+                platform_devices_dir: self.root.join("sys/devices/platform"),
                 debug_gpio: self.root.join("debug/gpio"),
                 clk_summary: self.root.join("debug/clk/clk_summary"),
                 regmap_dir: self.root.join("debug/regmap"),
@@ -2701,5 +2952,261 @@ Simple mixer control 'DAC',0
         );
         let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]);
         assert_eq!(wav.len(), 44 + data_len as usize);
+    }
+
+    #[test]
+    fn discovers_updates_and_restores_asoc_link_pmdown_time_paths() {
+        let tree = MockAudioTree::new("pmdown-link");
+        tree.write(
+            "sys/class/sound/card0/device/rk817-hifi/pmdown_time",
+            b"5000\n",
+        );
+        tree.write("sys/devices/platform/rk817-sound/pmdown_time", b"5000\n");
+        tree.write(
+            "sys/devices/platform/sound-dai/link0/pmdown_time",
+            b"5000\n",
+        );
+        // Deliberately stale module parameter default to prove active link sysfs takes precedence.
+        tree.write("snd_soc_core/pmdown_time", b"150\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Real Linux exposes `cardN/device` -> platform sound device and cyclic `subsystem` symlinks.
+            let plat_dev = tree.root.join("sys/devices/platform/rk817-sound");
+            let card1_dev = tree.root.join("sys/class/sound/card1/device");
+            fs::create_dir_all(card1_dev.parent().unwrap()).unwrap();
+            symlink(&plat_dev, &card1_dev).unwrap();
+            symlink(&plat_dev, plat_dev.join("subsystem")).unwrap();
+        }
+
+        let paths = tree.paths();
+        let discovered = discover_pmdown_time_paths(&paths, 0);
+        assert_eq!(discovered.len(), 3);
+        assert!(discovered[0].ends_with("card0/device/rk817-hifi/pmdown_time"));
+        assert!(fs::canonicalize(&discovered[1])
+            .unwrap()
+            .ends_with("platform/rk817-sound/pmdown_time"));
+        assert!(discovered[2].ends_with("platform/sound-dai/link0/pmdown_time"));
+        assert_eq!(read_pmdown_time_for_card(&paths, 0), Some(5000));
+
+        {
+            let mut session = AudioDiagSession::open(paths.clone(), 0);
+            assert_eq!(session.baseline().pmdown_time_ms, Some(5000));
+            session.set_pmdown_time(150).unwrap();
+            assert_eq!(
+                read_optional_trimmed(
+                    &tree
+                        .root
+                        .join("sys/class/sound/card0/device/rk817-hifi/pmdown_time")
+                )
+                .as_deref(),
+                Some("150")
+            );
+            assert_eq!(
+                read_optional_trimmed(
+                    &tree
+                        .root
+                        .join("sys/devices/platform/rk817-sound/pmdown_time")
+                )
+                .as_deref(),
+                Some("150")
+            );
+            assert_eq!(read_pmdown_time_for_card(&paths, 0), Some(150));
+        }
+
+        // Restoring returns both link attributes AND the fallback module param to their exact originals.
+        assert_eq!(
+            read_optional_trimmed(
+                &tree
+                    .root
+                    .join("sys/class/sound/card0/device/rk817-hifi/pmdown_time")
+            )
+            .as_deref(),
+            Some("5000")
+        );
+        assert_eq!(
+            read_optional_trimmed(
+                &tree
+                    .root
+                    .join("sys/devices/platform/rk817-sound/pmdown_time")
+            )
+            .as_deref(),
+            Some("5000")
+        );
+        assert_eq!(
+            read_optional_trimmed(&paths.pmdown_time).as_deref(),
+            Some("150")
+        );
+    }
+
+    #[test]
+    fn restore_reconciles_route_with_live_jack_state_when_jack_service_active() {
+        let tree = MockAudioTree::new("jack-reconcile");
+        tree.write("dt/compatible", b"gameconsole,r36s-v30\0rockchip,rk3326\0");
+        tree.write("dt/model", b"R36S V30\0");
+        let paths = tree.paths();
+
+        let make_session =
+            |baseline: AudioBaseline,
+             mux_modified: bool,
+             speakers_modified: bool,
+             jack_service_paused: bool| AudioDiagSession {
+                paths: paths.clone(),
+                baseline,
+                pmdown_baselines: Vec::new(),
+                mux_modified,
+                speakers_modified,
+                master_modified: false,
+                pmdown_modified: false,
+                jack_service_paused,
+                gpio3_pa7_override: None,
+                jack_listener: None,
+                playback: PlaybackRunner::new(paths.wav_temp_dir.clone()),
+            };
+
+        // Case 1 (V30): Entered with headphones (HP), switched to SPK, unplugged headphones, exited ->
+        // reconciles to Speaker (SPK) instead of writing stale HP back.
+        let mut session = make_session(
+            AudioBaseline {
+                card: 0,
+                playback_mux: Some(PlaybackMux::Hp),
+                internal_speakers: None,
+                master_volume: Some(195),
+                pmdown_time_ms: Some(150),
+                jack_service_was_active: Some(true),
+            },
+            true,
+            false,
+            false,
+        );
+        let mut mux_calls = Vec::new();
+        let mut spk_calls = Vec::new();
+        let mut ops = RestoreOps {
+            write_sysfs: &mut |_, _| Ok(()),
+            set_mux: &mut |_card, mux| {
+                mux_calls.push(mux.clone());
+                Ok(())
+            },
+            set_speakers: &mut |_card, on| {
+                spk_calls.push(on);
+                Ok(())
+            },
+            set_master: &mut |_, _| Ok(()),
+            set_jack_running: &mut |_| Ok(()),
+            is_jack_active: &mut || Some(true),
+            query_jack_inserted: &mut |_| Some(false),
+        };
+        session.restore_with(&mut ops).unwrap();
+        assert_eq!(mux_calls, vec![PlaybackMux::Spk]);
+        assert!(spk_calls.is_empty());
+
+        // Case 2 (Max2): Entered with headphones (Internal Speakers = false), paused jack service,
+        // unplugged headphones while paused, exited -> restarts jack service and reconciles speakers ON + HP mux.
+        tree.write(
+            "dt/compatible",
+            b"gameconsole,r36max-1024\0rockchip,rk3326\0",
+        );
+        tree.write("dt/model", b"R36MAX2 (1024x768)\0");
+        let mut max2_session = make_session(
+            AudioBaseline {
+                card: 0,
+                playback_mux: Some(PlaybackMux::Hp),
+                internal_speakers: Some(false),
+                master_volume: Some(195),
+                pmdown_time_ms: Some(150),
+                jack_service_was_active: Some(true),
+            },
+            true,
+            true,
+            true,
+        );
+        mux_calls.clear();
+        spk_calls.clear();
+        let mut jack_resumed = false;
+        let mut ops_max2 = RestoreOps {
+            write_sysfs: &mut |_, _| Ok(()),
+            set_mux: &mut |_card, mux| {
+                mux_calls.push(mux.clone());
+                Ok(())
+            },
+            set_speakers: &mut |_card, on| {
+                spk_calls.push(on);
+                Ok(())
+            },
+            set_master: &mut |_, _| Ok(()),
+            set_jack_running: &mut |running| {
+                jack_resumed = running;
+                Ok(())
+            },
+            is_jack_active: &mut || Some(true),
+            query_jack_inserted: &mut |_| Some(false),
+        };
+        max2_session.restore_with(&mut ops_max2).unwrap();
+        assert!(jack_resumed);
+        assert_eq!(mux_calls, vec![PlaybackMux::Hp]);
+        assert_eq!(spk_calls, vec![true]);
+
+        // Case 3: When jack service is inactive OR live jack cannot be queried, restore entry-time HP.
+        tree.write("dt/compatible", b"gameconsole,r36s-v30\0rockchip,rk3326\0");
+        let mut inactive_session = make_session(
+            AudioBaseline {
+                card: 0,
+                playback_mux: Some(PlaybackMux::Hp),
+                internal_speakers: None,
+                master_volume: Some(195),
+                pmdown_time_ms: Some(150),
+                jack_service_was_active: Some(false),
+            },
+            true,
+            false,
+            false,
+        );
+        mux_calls.clear();
+        let mut ops_inactive = RestoreOps {
+            write_sysfs: &mut |_, _| Ok(()),
+            set_mux: &mut |_card, mux| {
+                mux_calls.push(mux.clone());
+                Ok(())
+            },
+            set_speakers: &mut |_, _| Ok(()),
+            set_master: &mut |_, _| Ok(()),
+            set_jack_running: &mut |_| Ok(()),
+            is_jack_active: &mut || Some(false),
+            query_jack_inserted: &mut |_| Some(false),
+        };
+        inactive_session.restore_with(&mut ops_inactive).unwrap();
+        assert_eq!(mux_calls, vec![PlaybackMux::Hp]);
+
+        let mut unreadable_jack_session = make_session(
+            AudioBaseline {
+                card: 0,
+                playback_mux: Some(PlaybackMux::Hp),
+                internal_speakers: None,
+                master_volume: Some(195),
+                pmdown_time_ms: Some(150),
+                jack_service_was_active: Some(true),
+            },
+            true,
+            false,
+            false,
+        );
+        mux_calls.clear();
+        let mut ops_unreadable = RestoreOps {
+            write_sysfs: &mut |_, _| Ok(()),
+            set_mux: &mut |_card, mux| {
+                mux_calls.push(mux.clone());
+                Ok(())
+            },
+            set_speakers: &mut |_, _| Ok(()),
+            set_master: &mut |_, _| Ok(()),
+            set_jack_running: &mut |_| Ok(()),
+            is_jack_active: &mut || Some(true),
+            query_jack_inserted: &mut |_| None,
+        };
+        unreadable_jack_session
+            .restore_with(&mut ops_unreadable)
+            .unwrap();
+        assert_eq!(mux_calls, vec![PlaybackMux::Hp]);
     }
 }

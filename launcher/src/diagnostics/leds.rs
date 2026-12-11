@@ -261,15 +261,25 @@ impl Drop for LedController {
 }
 
 fn restore_snapshot(snap: &LedSnapshot) -> io::Result<()> {
-    // Write trigger before brightness because changing a sysfs LED trigger
-    // resets brightness internally in the kernel LED core.
-    if let Some(trigger) = &snap.initial_trigger {
-        write_sysfs(&snap.path.join("trigger"), trigger)?;
-    }
-    write_sysfs(
+    restore_snapshot_with(snap, write_sysfs)
+}
+
+fn restore_snapshot_with<W>(snap: &LedSnapshot, mut write: W) -> io::Result<()>
+where
+    W: FnMut(&Path, &str) -> io::Result<()>,
+{
+    // Restore brightness BEFORE trigger: Linux led-class.c's brightness store
+    // cancels any active trigger back to `none`. Writing a saved `0` brightness
+    // after restoring `heartbeat` or `battery-charging` would leave the LED stuck
+    // in manual mode with brightness 0.
+    write(
         &snap.path.join("brightness"),
         &snap.initial_brightness.to_string(),
-    )
+    )?;
+    if let Some(trigger) = &snap.initial_trigger {
+        write(&snap.path.join("trigger"), trigger)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -387,5 +397,49 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_writes_brightness_before_trigger_so_zero_brightness_keeps_trigger() {
+        let led_dir = PathBuf::from("/mock/sys/class/leds/red:charging");
+        let snap = LedSnapshot {
+            name: "red:charging".into(),
+            path: led_dir.clone(),
+            initial_trigger: Some("battery-charging".into()),
+            initial_brightness: 0,
+        };
+
+        // Simulate Linux led-class.c: writing `brightness` removes any active trigger (`none`),
+        // whereas writing `trigger` afterwards activates that trigger cleanly.
+        let mut active_trigger = String::from("none");
+        let mut brightness = String::from("1");
+        let mut write_order = Vec::new();
+
+        restore_snapshot_with(&snap, |path, val| {
+            let attr = path.file_name().unwrap().to_string_lossy().into_owned();
+            write_order.push((attr.clone(), val.to_string()));
+            match attr.as_str() {
+                "brightness" => {
+                    brightness = val.to_string();
+                    active_trigger = "none".into();
+                }
+                "trigger" => {
+                    active_trigger = val.to_string();
+                }
+                _ => unreachable!("unexpected sysfs attribute: {attr}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            write_order,
+            vec![
+                ("brightness".to_string(), "0".to_string()),
+                ("trigger".to_string(), "battery-charging".to_string()),
+            ]
+        );
+        assert_eq!(brightness, "0");
+        assert_eq!(active_trigger, "battery-charging");
     }
 }
