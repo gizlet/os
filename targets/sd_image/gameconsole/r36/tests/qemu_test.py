@@ -2524,6 +2524,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             b"raylib62-ldd-ok",
         )
         check_apps(console)
+        check_system_ui(console)
         check_store(console)
         check_services(console)
         check_ai_gateway(console)

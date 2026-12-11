@@ -5,14 +5,14 @@
 
 use super::draw::Renderer;
 use super::menu::{self, Action, Context, Input, Menu};
-use crate::system::volume_keys::{self, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, VolumeState};
+use crate::system::volume_keys::{self, Feedback, JackSwitch, KeyAction, OsdController, VolumeState};
 use crate::system::{AudioVolume, Backlight, Level};
 use gizlet_device_input::{InputConfig, Pad, Raw};
 use gizlet_launcher::audio_route::{self, Route};
 use gizlet_launcher::bluetooth;
 use gizlet_launcher::osd::{Canvas, VolumeOsd};
 use gizlet_launcher::parental::Parental;
-use gizlet_launcher::system_ui::proto::{AppLine, Command, ControlLine, Lines, State, LINE_MAX};
+use gizlet_launcher::system_ui::proto::{AppLine, Command, ControlLine, Lines, LINE_MAX};
 use gizlet_launcher::system_ui::sessions::{Conn, Effect, Sessions, Source};
 use gizlet_launcher::system_ui::{self as sys, BACKGROUND_FILE, BACKGROUND_IDLE_LIMIT_SECS, HANDOFF_TIMEOUT_MS};
 use gizlet_launcher::{apps, profiles, settings};
@@ -161,6 +161,8 @@ struct AppConn {
     /// Launcher's own raylib), which only hear focus.
     id: Option<String>,
     source: Source,
+    /// The process at the other end, to know it later if not now.
+    pid: Option<u32>,
     other_audio: Option<bool>,
 }
 
@@ -400,6 +402,7 @@ impl Service {
                 out: Out::default(),
                 id: unit.as_ref().map(|(id, _)| id.clone()),
                 source: unit.as_ref().map_or(Source::App, |(_, source)| *source),
+                pid,
                 other_audio: None,
             };
             if let (Some((id, source)), Some(pid)) = (&unit, pid) {
@@ -412,6 +415,26 @@ impl Service {
             }
             self.apps.insert(conn, app);
             self.dirty = true;
+        }
+    }
+
+    /// Knows connections from app ID's process group that came before its
+    /// supervisor said it runs (an app without a scope that connected at once).
+    fn identify_late(&mut self, id: &str, group: u32) {
+        let late: Vec<(Conn, u32)> = self
+            .apps
+            .iter()
+            .filter(|(_, a)| a.id.is_none())
+            .filter_map(|(c, a)| a.pid.filter(|pid| unsafe { libc::getpgid(*pid as libc::pid_t) } == group as i32).map(|pid| (*c, pid)))
+            .collect();
+        for (conn, pid) in late {
+            self.sessions.connect(conn, id, Source::App, pid);
+            let volume = f32::from(self.volumes.get(id)) / 100.0;
+            if let Some(app) = self.apps.get_mut(&conn) {
+                app.id = Some(id.to_string());
+                app.source = Source::App;
+            }
+            self.send_app(conn, &format!("volume {volume:.2}"));
         }
     }
 
@@ -547,6 +570,7 @@ impl Service {
                 }
                 let owns = self.menu_capable();
                 self.send_control(conn, if owns { "fn 1" } else { "fn 0" });
+                self.identify_late(&id, pid);
                 self.dirty = true;
             }
             ControlLine::Done => {
@@ -984,20 +1008,7 @@ impl Service {
 
     /// Turns what the grabbed devices hold into menu presses.
     fn menu_buttons(&mut self) {
-        let pads: Vec<Pad> = self.devices.iter().filter(|d| d.gamepad).map(|d| d.pad).collect();
-        let keys = self.devices.iter().filter(|d| d.keyboard).fold(0u128, |k, d| k | d.keys);
-        let mapped = self.config.resolve(&Raw { keys, pads: pads.clone() });
-        let merged = Pad::merged(&pads);
-        let key = |name: &str| gizlet_device_input::key_index(name).is_some_and(|i| keys & (1 << i) != 0);
-        use gizlet_device_input::Button;
-        let now = [
-            mapped.down(Button::Up) || merged.axes[1] < -STICK_DIRECTION || key("ArrowUp"),
-            mapped.down(Button::Down) || merged.axes[1] > STICK_DIRECTION || key("ArrowDown"),
-            mapped.down(Button::Left) || merged.axes[0] < -STICK_DIRECTION || key("ArrowLeft"),
-            mapped.down(Button::Right) || merged.axes[0] > STICK_DIRECTION || key("ArrowRight"),
-            mapped.down(Button::A) || key("Enter") || key("Space"),
-            mapped.down(Button::B) || key("Escape") || key("Backspace"),
-        ];
+        let now = self.held_now();
         let before = self.held;
         self.held = now;
         let inputs = [Input::Up, Input::Down, Input::Left, Input::Right, Input::A, Input::B];
@@ -1015,6 +1026,24 @@ impl Service {
         if !now[..4].iter().any(|h| *h) {
             self.repeat_at = None;
         }
+    }
+
+    /// Which of up, down, left, right, A and B the controllers and keyboards hold.
+    fn held_now(&self) -> [bool; 6] {
+        let pads: Vec<Pad> = self.devices.iter().filter(|d| d.gamepad).map(|d| d.pad).collect();
+        let keys = self.devices.iter().filter(|d| d.keyboard).fold(0u128, |k, d| k | d.keys);
+        let mapped = self.config.resolve(&Raw { keys, pads: pads.clone() });
+        let merged = Pad::merged(&pads);
+        let key = |name: &str| gizlet_device_input::key_index(name).is_some_and(|i| keys & (1 << i) != 0);
+        use gizlet_device_input::Button;
+        [
+            mapped.down(Button::Up) || merged.axes[1] < -STICK_DIRECTION || key("ArrowUp"),
+            mapped.down(Button::Down) || merged.axes[1] > STICK_DIRECTION || key("ArrowDown"),
+            mapped.down(Button::Left) || merged.axes[0] < -STICK_DIRECTION || key("ArrowLeft"),
+            mapped.down(Button::Right) || merged.axes[0] > STICK_DIRECTION || key("ArrowRight"),
+            mapped.down(Button::A) || key("Enter") || key("Space"),
+            mapped.down(Button::B) || key("Escape") || key("Backspace"),
+        ]
     }
 
     fn change_volume(&mut self, actions: &[KeyAction]) {
@@ -1061,7 +1090,7 @@ impl Service {
             device.grab(true);
         }
         // What is held as the menu opens is not a press in it.
-        self.held = [true; 6];
+        self.held = self.held_now();
         self.repeat_at = None;
         self.focus("focus off");
         self.redraw_menu();
