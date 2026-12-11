@@ -132,7 +132,9 @@ gizlet_rootfs_test(
 gizlet_qemu_test(
     name = "boot_test",
     size = "medium",
-    timeout = "long",
+    # Hosted ARM64 runners (dev and stable releases) run QEMU up to twice as
+    # slowly as the self-hosted CI runner; "long" (900 s) is too little there.
+    timeout = "eternal",
     flash = "//devops/scripts:flash.sh",
     image = ":gizlet-os-r36",
     tags = ["manual"],
@@ -155,7 +157,9 @@ gizlet_qemu_test(
 gizlet_qemu_test(
     name = "ota_test",
     size = "medium",
-    timeout = "long",
+    # Hosted ARM64 runners (dev and stable releases) run QEMU up to twice as
+    # slowly as the self-hosted CI runner; "long" (900 s) is too little there.
+    timeout = "eternal",
     flash = "//devops/scripts:flash.sh",
     image = ":gizlet-os-r36",
     ota = True,
