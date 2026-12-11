@@ -14,6 +14,8 @@ mod load;
 mod linux;
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
 pub mod volume_keys;
+#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+pub(crate) use linux::{AudioVolume, SysfsBacklight as Backlight};
 #[cfg(not(target_os = "linux"))]
 mod other;
 #[cfg(any(target_os = "linux", all(test, unix)))]

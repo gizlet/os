@@ -1,0 +1,12 @@
+[Unit]
+Description=Gizlet system UI: FN menu, volume keys, background audio
+After=gizlet-data.service
+Before=gizlet-session.service
+
+[Service]
+ExecStart=/usr/lib/gizlet/launcher-release start --system-ui
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

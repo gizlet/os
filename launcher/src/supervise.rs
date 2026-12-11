@@ -6,6 +6,14 @@
 //! Home can still be detected while held via the device's key state. The app
 //! gets SIGTERM, then SIGKILL if it is still there three seconds later. Apps
 //! that save progress should do so on SIGTERM.
+//!
+//! On Gizlet OS, [`run_app`] puts each app in a systemd scope of its own,
+//! `gizlet-app-<id>.scope`, and tells the system UI service it runs. When
+//! the service can draw the FN system menu (`fn 1`), FN opens that menu
+//! instead, and the service says when to end the app (`exit`) or that it went
+//! to the background (`home`), where it keeps running without this
+//! supervisor. Starting an app that is in the background brings that process
+//! forward again (`resume`) instead of starting another.
 
 use std::io;
 #[cfg(target_os = "linux")]
@@ -37,13 +45,10 @@ struct Foreground {
 impl Foreground {
     fn new(cmd: &mut Command) -> io::Result<Self> {
         static SEQUENCE: AtomicU32 = AtomicU32::new(0);
-        let parent = if let Some(path) = std::env::var_os(FOREGROUND_LOCK) {
-            let file = File::options().write(true).open(path)?;
-            Self::write_lock(&file, libc::F_OFD_SETLK)?;
-            Some(file)
-        } else {
-            None
-        };
+        // An app brought back from the background may name a supervisor long gone.
+        let parent = std::env::var_os(FOREGROUND_LOCK)
+            .and_then(|path| File::options().write(true).open(path).ok())
+            .filter(|file| Self::write_lock(file, libc::F_OFD_SETLK).is_ok());
         let path = std::env::temp_dir().join(format!(
             "gizlet-foreground-{}-{}",
             std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -102,7 +107,6 @@ impl Exit {
         press
     }
 
-    #[cfg(target_os = "linux")]
     fn defer(&mut self, home: Home) {
         self.armed = !home.down;
     }
@@ -114,7 +118,82 @@ impl Exit {
 /// so ending it reaches every program it started, as when its entry is a
 /// script such as `game & wait`. Once the entry exits, whatever is left of
 /// its group is ended too, so nothing keeps the display or the app's lock.
+#[allow(dead_code)]
 pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
+    match supervise(cmd, None)? {
+        Outcome::Ended(status) => Ok(status),
+        // Without the system UI service nothing goes to the background.
+        Outcome::Background | Outcome::EndedAway => Ok(exit_status(0)),
+    }
+}
+
+/// What became of an app [`run_app`] ran.
+pub enum Outcome {
+    /// It ended with this status.
+    Ended(ExitStatus),
+    /// It ended after coming back from the background; its status went to
+    /// the supervisor that started it.
+    EndedAway,
+    /// It went to the background and keeps running.
+    Background,
+}
+
+/// Runs app ID with `cmd` as [`run`] does, and on Gizlet OS with the system
+/// UI service: in a scope of its own, with FN opening the system menu, and
+/// coming forward from the background instead of starting again.
+pub fn run_app(id: &str, cmd: &mut Command) -> io::Result<Outcome> {
+    supervise(cmd, Some(id))
+}
+
+/// The app being supervised: a child, or a process brought back from the background.
+enum Running {
+    Child(Child),
+    #[cfg(target_os = "linux")]
+    Attached { pid: u32, pidfd: Option<File> },
+}
+
+impl Running {
+    fn id(&self) -> u32 {
+        match self {
+            Running::Child(child) => child.id(),
+            #[cfg(target_os = "linux")]
+            Running::Attached { pid, .. } => *pid,
+        }
+    }
+
+    /// The status once it has ended.
+    fn try_wait(&mut self) -> io::Result<Option<Outcome>> {
+        match self {
+            Running::Child(child) => Ok(child.try_wait()?.map(Outcome::Ended)),
+            #[cfg(target_os = "linux")]
+            Running::Attached { pid, pidfd } => {
+                let ended = match pidfd {
+                    Some(fd) => {
+                        let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                        (unsafe { libc::poll(&mut poll, 1, 0) }) > 0
+                    }
+                    None => (unsafe { libc::kill(*pid as libc::pid_t, 0) }) != 0,
+                };
+                Ok(ended.then_some(Outcome::EndedAway))
+            }
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<Outcome> {
+        match self {
+            Running::Child(child) => Ok(Outcome::Ended(child.wait()?)),
+            #[cfg(target_os = "linux")]
+            Running::Attached { .. } => loop {
+                if let Some(outcome) = self.try_wait()? {
+                    return Ok(outcome);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            },
+        }
+    }
+}
+
+fn supervise(cmd: &mut Command, id: Option<&str>) -> io::Result<Outcome> {
     // Whatever happens, even a spawn that fails after the child took the
     // terminal, this process's group gets it back.
     #[cfg(target_os = "linux")]
@@ -122,40 +201,266 @@ pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
     let _terminal = Terminal;
     let mut pad = pad::Pad::open();
     let mut exit = Exit { armed: !pad.wait(Duration::ZERO).down };
-    let mut child = spawn(cmd)?;
+    let mut control = id.and_then(system_ui::Control::connect);
+    let resumed = match (&mut control, id) {
+        (Some(control), Some(id)) => control.resume(id),
+        _ => None,
+    };
+    let mut running = match resumed {
+        #[cfg(target_os = "linux")]
+        Some(pid) => {
+            eprintln!("gizlet: {} comes back from the background", id.unwrap_or_default());
+            give_terminal(pid);
+            Running::Attached { pid, pidfd: pidfd_open(pid) }
+        }
+        _ => {
+            let mut scoped = id.and_then(|id| system_ui::scoped(id, cmd));
+            Running::Child(spawn(scoped.as_mut().unwrap_or(cmd))?)
+        }
+    };
+    let mut owns_fn = false;
+    if let (Some(c), Some(id)) = (&mut control, id) {
+        owns_fn = c.register(id, running.id());
+    }
     let mut termed: Option<Instant> = None;
     #[cfg(target_os = "linux")]
     let mut nested = false;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let outcome = loop {
+        if let Some(outcome) = running.try_wait()? {
+            break outcome;
         }
         let home = pad.wait(INPUT_WAIT);
+        let mut asked = false;
+        if let Some(c) = &mut control {
+            match c.poll() {
+                system_ui::Said::Nothing => {}
+                system_ui::Said::Exit => asked = true,
+                system_ui::Said::Home => {
+                    eprintln!("gizlet: {} goes on in the background", id.unwrap_or_default());
+                    return Ok(Outcome::Background);
+                }
+                system_ui::Said::Gone => {
+                    // The service stopped: FN is this supervisor's again.
+                    control = None;
+                    owns_fn = false;
+                    exit.defer(home);
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             let was_nested = nested;
             nested = foreground.nested();
-            if termed.is_none() && (was_nested || nested) {
+            if termed.is_none() && !asked && (was_nested || nested) {
                 exit.defer(home);
                 continue;
             }
         }
+        let pressed = if owns_fn { false } else { exit.update(home) };
         let now = Instant::now();
         match termed {
-            None if exit.update(home) => {
-                eprintln!("gizlet: Fn pressed, ending the foreground program");
-                signal_group(&child, Signal::Term);
+            None if pressed || asked => {
+                eprintln!("gizlet: {}, ending the foreground program", if asked { "Quit chosen" } else { "Fn pressed" });
+                signal_pid_group(running.id(), Signal::Term);
                 termed = Some(now);
             }
             Some(t) if now - t >= KILL_AFTER => {
-                signal_group(&child, Signal::Kill);
-                break child.wait()?;
+                signal_pid_group(running.id(), Signal::Kill);
+                break running.wait()?;
             }
             _ => {}
         }
     };
-    end_group(&child, termed);
-    Ok(status)
+    if let Some(c) = &mut control {
+        c.done();
+    }
+    end_pid_group(running.id(), termed);
+    Ok(outcome)
+}
+
+#[cfg(unix)]
+fn exit_status(code: i32) -> ExitStatus {
+    use std::os::unix::process::ExitStatusExt;
+    ExitStatus::from_raw(code << 8)
+}
+
+#[cfg(not(unix))]
+fn exit_status(_code: i32) -> ExitStatus {
+    Command::new("cmd").arg("/C").arg("exit 0").status().expect("cmd")
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_open(pid: u32) -> Option<File> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    (fd >= 0).then(|| unsafe { File::from_raw_fd(fd as i32) })
+}
+
+/// Makes PID's group the terminal's foreground, as a spawned app's is.
+#[cfg(target_os = "linux")]
+fn give_terminal(pid: u32) {
+    unsafe {
+        if libc::isatty(0) == 1 {
+            let old = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            libc::tcsetpgrp(0, pid as libc::pid_t);
+            libc::signal(libc::SIGTTOU, old);
+        }
+    }
+}
+
+/// The supervisor's side of the system UI service (`system-ui.sock`).
+#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+mod system_ui {
+    use crate::system_ui::client;
+    use crate::system_ui::proto::{ControlLine, Lines};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    /// What the service said since the last look.
+    pub enum Said {
+        Nothing,
+        Exit,
+        Home,
+        Gone,
+    }
+
+    pub struct Control {
+        stream: UnixStream,
+        lines: Lines,
+    }
+
+    impl Control {
+        pub fn connect(_id: &str) -> Option<Control> {
+            let stream = UnixStream::connect(crate::system_ui::control_socket()).ok()?;
+            Some(Control { stream, lines: Lines::default() })
+        }
+
+        /// Asks for ID to come forward from the background; its PID when it did.
+        pub fn resume(&mut self, id: &str) -> Option<u32> {
+            let answer = client::request(&ControlLine::Resume(id.to_string()), Duration::from_millis(crate::system_ui::HANDOFF_TIMEOUT_MS + 1000))?;
+            answer.strip_prefix("resumed ")?.trim().parse().ok()
+        }
+
+        /// Says the app runs; true when the service takes FN for its menu.
+        pub fn register(&mut self, id: &str, pid: u32) -> bool {
+            let line = format!("{}
+", ControlLine::Run { id: id.to_string(), pid }.to_line());
+            if self.stream.write_all(line.as_bytes()).is_err() {
+                return false;
+            }
+            let _ = self.stream.set_read_timeout(Some(Duration::from_millis(100)));
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut owns = false;
+            let mut buf = [0u8; 256];
+            'wait: while Instant::now() < deadline {
+                match self.stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        for line in self.lines.push(&buf[..n]) {
+                            if let Some(answer) = line.strip_prefix("fn ") {
+                                owns = answer == "1";
+                                break 'wait;
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = self.stream.set_nonblocking(true);
+            owns
+        }
+
+        pub fn poll(&mut self) -> Said {
+            let mut buf = [0u8; 256];
+            loop {
+                match self.stream.read(&mut buf) {
+                    Ok(0) => return Said::Gone,
+                    Ok(n) => {
+                        for line in self.lines.push(&buf[..n]) {
+                            match line.as_str() {
+                                "exit" => return Said::Exit,
+                                "home" => return Said::Home,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Said::Nothing,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return Said::Gone,
+                }
+            }
+        }
+
+        pub fn done(&mut self) {
+            let _ = self.stream.write_all(b"done\n");
+        }
+    }
+
+    /// `cmd` run in `gizlet-app-<id>.scope` through `systemd-run`, so the app
+    /// can outlive this supervisor in the background and the service knows
+    /// it by its cgroup. `None` without systemd, or while a scope of that
+    /// name is still there.
+    pub fn scoped(id: &str, cmd: &Command) -> Option<Command> {
+        if !Path::new("/run/systemd/system").is_dir() {
+            return None;
+        }
+        let systemd_run = ["/usr/bin/systemd-run", "/bin/systemd-run"].into_iter().find(|p| Path::new(p).is_file())?;
+        let unit = format!("gizlet-app-{id}");
+        if Path::new(&format!("/sys/fs/cgroup/system.slice/{unit}.scope")).exists() {
+            return None;
+        }
+        let mut scoped = Command::new(systemd_run);
+        scoped.args(["--scope", "--quiet", "--collect", "--property=TimeoutStopSec=3"]);
+        scoped.arg(format!("--unit={unit}")).arg("--").arg(cmd.get_program()).args(cmd.get_args());
+        if let Some(dir) = cmd.get_current_dir() {
+            scoped.current_dir(dir);
+        }
+        for (key, value) in cmd.get_envs() {
+            match value {
+                Some(value) => scoped.env(key, value),
+                None => scoped.env_remove(key),
+            };
+        }
+        Some(scoped)
+    }
+}
+
+/// Elsewhere there is no system UI service.
+#[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
+mod system_ui {
+    use std::process::Command;
+
+    pub enum Said {
+        Nothing,
+        Exit,
+        Home,
+        Gone,
+    }
+
+    pub struct Control;
+
+    impl Control {
+        pub fn connect(_id: &str) -> Option<Control> {
+            None
+        }
+        pub fn resume(&mut self, _id: &str) -> Option<u32> {
+            None
+        }
+        pub fn register(&mut self, _id: &str, _pid: u32) -> bool {
+            false
+        }
+        pub fn poll(&mut self) -> Said {
+            Said::Nothing
+        }
+        pub fn done(&mut self) {}
+    }
+
+    pub fn scoped(_id: &str, _cmd: &Command) -> Option<Command> {
+        None
+    }
 }
 
 /// Gives the terminal back to this process's group when dropped.
@@ -197,47 +502,47 @@ fn spawn(cmd: &mut Command) -> io::Result<Child> {
     cmd.spawn()
 }
 
-/// Sends a signal to the app's whole group; false when nothing is left in it.
-fn signal_group(child: &Child, signal: Signal) -> bool {
+/// Sends a signal to the whole group PID leads; false when nothing is left in it.
+fn signal_pid_group(pid: u32, signal: Signal) -> bool {
     #[cfg(unix)]
     {
         let sig = match signal {
             Signal::Term => libc::SIGTERM,
             Signal::Kill => libc::SIGKILL,
         };
-        unsafe { libc::kill(-(child.id() as i32), sig) == 0 }
+        unsafe { libc::kill(-(pid as i32), sig) == 0 }
     }
     #[cfg(not(unix))]
     {
-        let _ = (child, signal);
+        let _ = (pid, signal);
         false
     }
 }
 
 /// After the entry exits: ends what is left of its group, with SIGTERM, then
 /// SIGKILL once `KILL_AFTER` has passed since the first SIGTERM.
-fn end_group(child: &Child, termed: Option<Instant>) {
-    if !signal_group(child, Signal::Term) {
+fn end_pid_group(pid: u32, termed: Option<Instant>) {
+    if !signal_pid_group(pid, Signal::Term) {
         return;
     }
     let deadline = termed.unwrap_or_else(Instant::now) + KILL_AFTER;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
-        if !alive(child) {
+        if !alive(pid) {
             return;
         }
     }
-    signal_group(child, Signal::Kill);
+    signal_pid_group(pid, Signal::Kill);
 }
 
-fn alive(child: &Child) -> bool {
+fn alive(pid: u32) -> bool {
     #[cfg(unix)]
     unsafe {
-        libc::kill(-(child.id() as i32), 0) == 0
+        libc::kill(-(pid as i32), 0) == 0
     }
     #[cfg(not(unix))]
     {
-        let _ = child;
+        let _ = pid;
         false
     }
 }
@@ -554,9 +859,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-        assert!(signal_group(&child, Signal::Term));
+        assert!(signal_pid_group(child.id(), Signal::Term));
         child.wait().unwrap();
-        end_group(&child, Some(Instant::now()));
+        end_pid_group(child.id(), Some(Instant::now()));
         assert!(gone(pid), "the game outlived the exit");
         let _ = std::fs::remove_dir_all(&dir);
     }

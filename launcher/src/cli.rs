@@ -739,9 +739,22 @@ fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
         // The app inherits the lock too, so anything it leaves running keeps it.
         unsafe { libc::fcntl(running.as_raw_fd(), libc::F_SETFD, 0) };
     }
-    // Pressing Home ends the app; the launcher comes back.
-    let status = crate::supervise::run(&mut cmd).map_err(|e| format!("cannot start {}: {e}", program.display()))?;
+    // A heavy app needs the memory an app playing in the background holds.
+    if cfg!(feature = "gizlet-os") && package.manifest.kind() == Kind::App && heavy(&package.dir) {
+        if let Some(answer) = crate::system_ui::client::request(&crate::system_ui::proto::ControlLine::StopBackground, std::time::Duration::from_secs(2)) {
+            if let Some(stopped) = answer.strip_prefix("stopped ") {
+                println!("background audio stopped: {stopped}");
+            }
+        }
+    }
+    // Pressing Home ends the app, or opens the system menu, which can end it
+    // or send it to the background; either way the launcher comes back.
+    let outcome = crate::supervise::run_app(id, &mut cmd).map_err(|e| format!("cannot start {}: {e}", program.display()))?;
     drop(running);
+    let status = match outcome {
+        crate::supervise::Outcome::Ended(status) => status,
+        crate::supervise::Outcome::EndedAway | crate::supervise::Outcome::Background => std::process::exit(0),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -750,6 +763,15 @@ fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
         }
     }
     std::process::exit(status.code().unwrap_or(1));
+}
+
+/// Whether the package in DIR says it is heavy (`memory_tier = "heavy"`):
+/// it needs the memory an app in the background would hold.
+fn heavy(dir: &std::path::Path) -> bool {
+    std::fs::read_to_string(dir.join("manifest.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|manifest| manifest.get("memory_tier").and_then(serde_json::Value::as_str) == Some("heavy"))
 }
 
 /// Asks the launcher on the screen to quit and start the app; it comes back

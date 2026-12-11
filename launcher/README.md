@@ -393,6 +393,66 @@ Every service provides a settings program, its own full-screen interface for sig
 
 `gizlet uninstall ID` first turns off start at boot in the current profile, then stops the service and every process in its control group and checks that none remain. It then removes the unit and deletes the package and the runtime folder. Every profile keeps its state folder and boot choice, so installing the service again goes on from there. Apps, their saves, other services and system services are untouched. If a step fails, it stops there and says what is left and what to do. If the service cannot be stopped, nothing is deleted, and it no longer starts at boot: restart the device, then uninstall again. If a file cannot be deleted, the service is already stopped, unregistered and no longer listed: fix the file and uninstall again. Until then it cannot be installed again. If an update is cut short before its new version is confirmed to start, the next `gizlet` command or boot puts the previous version back, and starts it again if it was running earlier in the same boot. A new service whose first start was cut short is removed again before boot could start it, and an uninstall cut short is finished.
 
+## System menu
+
+Press FN at any time for the system menu, drawn above whatever is on the screen; FN again, B or **Continue** closes it. It has, when they apply:
+
+| Row | When | What it does |
+| --- | --- | --- |
+| **Continue** | An app is in front | Closes the menu |
+| **Go Home and Keep Playing** | The app in front declares background audio and plays | Sends it to the [background](#background-audio) and brings the Launcher back |
+| **Quit** *app* | An app is in front | Ends the innermost app: RetroArch started from the Emulation Center goes back to the Emulation Center |
+| **Now Playing** | Something plays or is paused | Its cover and title, ⏮ ⏯ ⏭ ⏹ (those the app accepts), and on the Launcher **Open** for an app in the background |
+| **Music Volume** | Something plays or is paused | That app's own volume, kept per app in the profile's `media-volumes` |
+| **Volume** | Always | The volume the volume keys change |
+| **Brightness** | Always | The backlight |
+
+While the menu is up it takes every controller and keyboard (`EVIOCGRAB`), so the app in front sees no input; the app keeps running and hears `focus off` (raylib's `IsWindowFocused()` is false, Flutter is `inactive`). When the menu closes, the devices are let go once every button is up, and their sticks' positions are sent again so nothing stays held.
+
+`gizlet-system-ui.service` (this program with `--system-ui`) draws the menu on the kernel's overlay plane (`/dev/gizlet-osd`) together with the volume capsule. On a card whose kernel overlay only fits the capsule (448×128, before this release), there is no menu: FN ends the app as before, and nothing can go to the background. Older base systems start the same service as `--volume-keys DEVICE`. [System UI](src/sysui/) · [Protocols](src/system_ui/)
+
+## Background audio
+
+An app that declares `background = ["audio"]` in its `gizlet.toml` (copied into `manifest.json`) can keep playing after the player leaves it: **Go Home and Keep Playing** in the system menu sends the app `background`, and once it answers `background ok` the Launcher comes back while the app's process keeps running, without the screen and without input. Runtime 1's raylib and flutter-pi do that part for the app. Opening the app again, from the Home dock's Now Playing button, its tile or `gizlet start ID`, brings the same process back (`foreground`, `foreground ok`) with everything as it was.
+
+- One app at a time is in the background; sending another ends the first.
+- An app that does not answer within two seconds is ended.
+- Paused or stopped in the background for 10 minutes, it is ended.
+- Before an app whose manifest says `"memory_tier": "heavy"` starts, the app in the background is ended.
+- Switching profiles ends it; kids mode has no background audio.
+- Its OOM score is 900, so the kernel ends it first when memory runs out.
+- While something plays, the device does not sleep: idle and the power key turn the screen off instead, and the volume keys keep working (gizlet-power's `playing` lease).
+- Unplugging headphones or losing the Bluetooth speaker pauses what plays; starting another player pauses the one before (as iOS interrupts).
+
+Every app runs in a systemd scope of its own, `gizlet-app-<id>.scope`, which `gizlet run` creates with `systemd-run`; that is how the app outlives its supervisor and how the service knows which app a connection is. Store services can report a session too and show in Now Playing, but are never sent to the background.
+
+### For app authors
+
+Apps talk to the service on `/run/gizlet/app.sock` through their framework: Runtime 1's raylib exports the C API in `include/gizlet_app.h`, rayui wraps it as `rayui::media`, and flutter_gizlet has `GizletMediaSession`. The protocol, for other programs, is lines of UTF-8 text of at most 1 KiB; either side ignores lines it does not know:
+
+| App → system | |
+| --- | --- |
+| `commands play pause next previous seek skipto stop` | The commands it accepts |
+| `title`, `artist`, `album` *text* | What plays |
+| `art` *path* | An absolute PNG or JPEG path |
+| `duration` *seconds* | `0` for a live stream |
+| `list-begin` *heading*, `list-item` *title*⇥*subtitle*, `list-end` | A list for the Now Playing page, at most 200 items |
+| `current` *n* | The list item that plays, `-1` for none |
+| `state playing\|paused\|stopped` [*seconds*] | The first `state` starts the session |
+| `background ok`, `foreground ok` | Answers, within two seconds |
+| `end` | Ends the session |
+
+| System → app | |
+| --- | --- |
+| `focus off`, `focus on` | The system menu opened or closed over it |
+| `background`, `foreground` | Give up or take back the screen |
+| `play`, `pause`, `next`, `previous`, `stop`, `seek` *seconds*, `skipto` *n* | Media commands |
+| `volume` *0.00–1.00* | Its music volume: multiply every sound it plays by it |
+| `output` | Sound goes elsewhere now: open the audio device again |
+| `other-audio on\|off` | Another app or service plays |
+
+The service knows a connection by its cgroup. Sound mixes: the default ALSA device is a `dmix` on the speaker or headphones, and a Bluetooth speaker gets a mix bridged by `alsaloop` (see the board's README). [Sessions](src/system_ui/sessions.rs) · [Supervisor](src/supervise.rs)
+
 ## Printing
 
 Gizlet OS prints to printers on the local network that support IPP Everywhere or AirPrint, without drivers. Printing lives in the Launcher's CLI and Gizlet runtime 1, so a system update brings it. [Printing](src/print/mod.rs) · [Queue](src/print/spool.rs)

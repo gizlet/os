@@ -14,6 +14,10 @@
 # once here, with its cursor hidden, so a switch shows black rather than old
 # boot messages; the kernel prints none there on cards whose boot.scr leaves
 # out tty0, and only serious ones after boot on older cards (sysctl.d).
+#
+# An app that goes to the background from the FN system menu keeps running in
+# its own scope; `cli run` returns, and the launcher starts again here. Opening
+# it again brings that process forward (see the launcher's README).
 # While the boot splash runs (its socket exists) the console is the splash's:
 # it clears the console itself when the Launcher asks it to finish.
 dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
@@ -33,7 +37,10 @@ runtime_runner() {
 }
 # Options such as --probe pass straight through.
 [ $# -eq 0 ] || exec "$(runtime_runner)" "$launcher" "$@"
-if [ ! -e /usr/lib/systemd/system/gizlet-volume-keys@.service ]; then
+# Base systems from before the system UI service ran the volume keys'
+# listener per device; older ones not at all, so it runs here for the session.
+if [ ! -e /usr/lib/systemd/system/gizlet-volume-keys@.service ] &&
+    [ ! -e /usr/lib/systemd/system/gizlet-system-ui.service ]; then
     for device in /sys/class/input/event*; do
         [ -r "$device/device/name" ] || continue
         read -r name < "$device/device/name"

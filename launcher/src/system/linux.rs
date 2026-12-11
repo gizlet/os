@@ -122,13 +122,13 @@ impl Gauge {
     }
 }
 
-struct SysfsBacklight {
+pub(crate) struct SysfsBacklight {
     dir: PathBuf,
     max: u32,
 }
 
 impl SysfsBacklight {
-    fn detect() -> Result<SysfsBacklight, Missing> {
+    pub(crate) fn detect() -> Result<SysfsBacklight, Missing> {
         let dir = class_dirs("backlight").into_iter().next().ok_or(Missing::NoHardware)?;
         let max = read_trim(&dir.join("max_brightness"))
             .and_then(|m| m.parse().ok())
@@ -275,12 +275,12 @@ impl Level for Amixer {
 /// Output volume that follows the active audio target: BlueALSA A2DP volume
 /// while `/run/gizlet-asound.conf` routes sound to a connected Bluetooth
 /// speaker, otherwise the onboard ALSA hardware mixer.
-pub(super) struct AudioVolume {
+pub(crate) struct AudioVolume {
     hardware: Option<Amixer>,
 }
 
 impl AudioVolume {
-    pub(super) fn detect() -> Result<AudioVolume, Missing> {
+    pub(crate) fn detect() -> Result<AudioVolume, Missing> {
         match Amixer::detect() {
             Ok(amixer) => Ok(AudioVolume { hardware: Some(amixer) }),
             Err(missing) => {

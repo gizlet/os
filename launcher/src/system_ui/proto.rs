@@ -288,15 +288,30 @@ pub fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// Splits a byte stream into lines, dropping any line longer than [`LINE_MAX`].
-#[derive(Default)]
+/// The longest `sessions` line the Launcher accepts: every session with its list.
+pub const SESSIONS_LINE_MAX: usize = 1024 * 1024;
+
+/// Splits a byte stream into lines, dropping any line longer than its limit
+/// ([`LINE_MAX`] unless made with [`Lines::with_max`]).
 pub struct Lines {
     buf: Vec<u8>,
     /// Bytes of an over-long line are being skipped until its newline.
     skipping: bool,
+    max: usize,
+}
+
+impl Default for Lines {
+    fn default() -> Self {
+        Self::with_max(LINE_MAX)
+    }
 }
 
 impl Lines {
+    /// Lines of up to MAX bytes with the newline.
+    pub fn with_max(max: usize) -> Self {
+        Self { buf: Vec::new(), skipping: false, max }
+    }
+
     /// Adds bytes and returns the complete lines they finish, without newlines.
     /// Lines that are not UTF-8 are dropped.
     pub fn push(&mut self, mut bytes: &[u8]) -> Vec<String> {
@@ -304,7 +319,7 @@ impl Lines {
         while !bytes.is_empty() {
             match bytes.iter().position(|b| *b == b'\n') {
                 Some(i) => {
-                    if !self.skipping && self.buf.len() + i < LINE_MAX {
+                    if !self.skipping && self.buf.len() + i < self.max {
                         self.buf.extend_from_slice(&bytes[..i]);
                         if self.buf.last() == Some(&b'\r') {
                             self.buf.pop();
@@ -319,7 +334,7 @@ impl Lines {
                 }
                 None => {
                     if !self.skipping {
-                        if self.buf.len() + bytes.len() >= LINE_MAX {
+                        if self.buf.len() + bytes.len() >= self.max {
                             self.buf.clear();
                             self.skipping = true;
                         } else {

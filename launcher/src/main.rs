@@ -85,6 +85,15 @@ fn main() {
             return;
         }
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        Some("--system-ui") if args.len() == 1 => {
+            if let Err(error) = sysui::service::run(None) {
+                eprintln!("system ui: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // Older base systems start the system UI service as the volume keys' listener.
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         Some("--volume-keys") if args.len() == 2 => {
             if let Err(error) = system::volume_keys::listen(&args[1]) {
                 eprintln!("volume keys: {error}");

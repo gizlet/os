@@ -1,9 +1,0 @@
-[Unit]
-Description=Adjust system volume from %I
-BindsTo=dev-input-%i.device
-After=dev-input-%i.device gizlet-data.service
-
-[Service]
-ExecStart=/usr/lib/gizlet/launcher-release start --volume-keys /dev/input/%I
-Restart=on-failure
-RestartSec=2
