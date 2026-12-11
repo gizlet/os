@@ -62,9 +62,22 @@ pub fn ask_install(req: &InstallRequest) -> ConfirmResult {
 pub fn ask_install_in(dir: &Path, req: &InstallRequest, channel: Option<crate::store::Channel>) -> ConfirmResult {
     let settings = settings::current();
     let lang = settings.language.resolve();
+    // An app that answered wrongly earlier this boot is not asked for again.
+    if locked_out(dir, &req.requester_id) {
+        return ConfirmResult::Declined;
+    }
     #[cfg(target_os = "linux")]
-    if let Some(answer) = overlay::ask(req, lang, settings.swap_ab) {
-        return answer;
+    if let Some(step) = overlay::ask(req, lang, settings.swap_ab) {
+        return match step {
+            Step::Accepted => ConfirmResult::Accepted,
+            Step::Wrong => {
+                if let Err(error) = lock_out(dir, &req.requester_id) {
+                    eprintln!("gizlet: cannot keep {} from asking again: {error}", req.requester_id);
+                }
+                ConfirmResult::Declined
+            }
+            Step::Declined | Step::Next => ConfirmResult::Declined,
+        };
     }
     let _ = (lang, settings.swap_ab);
     match defer_on(dir, req, channel) {
@@ -74,6 +87,177 @@ pub fn ask_install_in(dir: &Path, req: &InstallRequest, channel: Option<crate::s
             ConfirmResult::Declined
         }
     }
+}
+
+// ============================================================================
+// The sequence that answers
+// ============================================================================
+//
+// Apps stay in the `input` group with the evdev nodes as Debian makes them (0660 root:input):
+// flutter-pi opens them through libinput with O_RDWR, as other SDL and udev input code may, so
+// taking write access away would leave those apps without controls. An app can therefore write
+// presses into a controller, and a grab does not stop that. What it cannot do is see the overlay
+// or the Launcher's screen. So neither asks for A alone: each request shows three D-pad
+// directions drawn for it from the kernel's CSPRNG (getrandom), and only those three, in order,
+// then A, install. B (or Home) cancels. Any other press, a wrong direction or an early A
+// included, declines, and the app that asked may not ask again until the next boot
+// ([`locked_out`]), so it cannot simply guess again: one guess in 64. A plain B carries no penalty.
+
+/// A direction of the D-pad, in the sequence that installs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl Direction {
+    pub fn arrow(self) -> &'static str {
+        match self {
+            Direction::Up => "↑",
+            Direction::Down => "↓",
+            Direction::Left => "←",
+            Direction::Right => "→",
+        }
+    }
+}
+
+/// How many directions a sequence has.
+pub const SEQUENCE_LEN: usize = 3;
+
+/// A press, as the sequence reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Dir(Direction),
+    A,
+    B,
+    /// Home: leaves, as B.
+    Home,
+    /// Any other button.
+    Other,
+}
+
+/// Where a sequence stands after a press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Right so far.
+    Next,
+    /// The directions, then A: install.
+    Accepted,
+    /// B or Home: do not, and no penalty.
+    Declined,
+    /// Anything else: do not, and the app that asked may not ask again this boot.
+    Wrong,
+}
+
+/// The directions shown for one request, and how many have been pressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sequence {
+    keys: [Direction; SEQUENCE_LEN],
+    entered: usize,
+}
+
+impl Sequence {
+    /// A new sequence from the kernel's CSPRNG.
+    pub fn draw() -> io::Result<Sequence> {
+        let mut bytes = [0u8; SEQUENCE_LEN];
+        random(&mut bytes)?;
+        Ok(Sequence::of(bytes.map(|b| [Direction::Up, Direction::Down, Direction::Left, Direction::Right][usize::from(b & 3)])))
+    }
+
+    pub fn of(keys: [Direction; SEQUENCE_LEN]) -> Sequence {
+        Sequence { keys, entered: 0 }
+    }
+
+    pub fn keys(&self) -> [Direction; SEQUENCE_LEN] {
+        self.keys
+    }
+
+    /// How many of the directions have been pressed.
+    pub fn entered(&self) -> usize {
+        self.entered
+    }
+
+    /// The arrows, spaced: `↑ ← ↓`.
+    pub fn arrows(&self) -> String {
+        self.keys.map(Direction::arrow).join(" ")
+    }
+
+    pub fn press(&mut self, key: Key) -> Step {
+        match key {
+            Key::B | Key::Home => Step::Declined,
+            Key::Dir(d) if self.entered < SEQUENCE_LEN && d == self.keys[self.entered] => {
+                self.entered += 1;
+                Step::Next
+            }
+            Key::A if self.entered == SEQUENCE_LEN => Step::Accepted,
+            _ => Step::Wrong,
+        }
+    }
+}
+
+/// Fills `buf` from the kernel's CSPRNG.
+fn random(buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0;
+        while filled < buf.len() {
+            // SAFETY: writes at most the rest of `buf`.
+            let n = unsafe { libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf.len() - filled, 0) };
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            filled += n as usize;
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // SAFETY: `buf` is at most 256 bytes, getentropy's limit.
+        if unsafe { libc::getentropy(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = buf;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Where apps that answered a confirmation wrongly are kept out until the next boot: beside the
+/// queue `queue` (`/run/gizlet/confirm-locked` on Gizlet OS), root's alone.
+pub fn lockout_dir(queue: &Path) -> PathBuf {
+    queue.with_file_name("confirm-locked")
+}
+
+/// Keeps `requester` from asking to install anything until the next boot.
+pub fn lock_out(queue: &Path, requester: &str) -> io::Result<()> {
+    if !crate::apps::is_valid_id(requester) {
+        return Err(io::Error::other(format!("{requester:?} is not an app ID")));
+    }
+    let dir = lockout_dir(queue);
+    create_private_dir(&dir)?;
+    write_private(&dir.join(requester), b"")
+}
+
+/// Whether `requester` answered a confirmation wrongly this boot.
+pub fn locked_out(queue: &Path, requester: &str) -> bool {
+    crate::apps::is_valid_id(requester) && lockout_dir(queue).join(requester).exists()
+}
+
+/// What an app is told when its request is refused for a wrong sequence, now or earlier this boot.
+pub fn lockout_message(requester: &str) -> String {
+    format!(
+        "the confirmation was not answered with the sequence it showed, so nothing was installed; \
+         {requester} cannot ask to install anything again until the handheld restarts"
+    )
 }
 
 // ============================================================================
@@ -346,6 +530,8 @@ pub struct Bar {
     pub accept: Rect,
     pub decline: Rect,
     pub labels: [Line; 2],
+    /// The sequence to press, across the bottom of the bar: never cut, so every arrow shows.
+    pub prompt: Line,
 }
 
 const WHITE: [u8; 3] = [0xf3, 0xf5, 0xf8];
@@ -357,13 +543,28 @@ struct Words {
     asks: &'static str,
     install: &'static str,
     cancel: &'static str,
+    /// What to press, from the fullest to the shortest; `{}` is the arrows.
+    prompts: [&'static str; 3],
 }
 
 fn words(lang: Language) -> Words {
     match lang.resolve() {
-        Language::En => Words { asks: "{} wants to install", install: "Install", cancel: "Cancel" },
-        _ => Words { asks: "{} 请求安装", install: "安装", cancel: "取消" },
+        Language::En => Words {
+            asks: "{} wants to install",
+            install: "Install",
+            cancel: "Cancel",
+            prompts: ["Press {}, then A to install · B to cancel", "Press {}, then A · B cancels", "{}, then A"],
+        },
+        _ => Words { asks: "{} 请求安装", install: "安装", cancel: "取消", prompts: ["依次按 {}，再按 A 安装 · B 取消", "依次按 {}，再按 A", "{} 再按 A"] },
     }
+}
+
+/// What the bar and the Launcher's dialog say to press for `sequence`, in `lang`: the fullest
+/// wording that fits `max_w`, as the arrows must never be cut.
+pub fn prompt_text(lang: Language, sequence: &Sequence, measure: &dyn Measure, max_w: f32, px: f32, bold: bool) -> String {
+    let arrows = sequence.arrows();
+    let prompts = words(lang).prompts.map(|p| p.replace("{}", &arrows));
+    prompts.iter().find(|p| measure.width(p, px, bold) <= max_w).unwrap_or(&prompts[prompts.len() - 1]).clone()
 }
 
 /// A size as the Launcher shows one: `1.5 MB`.
@@ -400,21 +601,24 @@ pub fn fit(measure: &dyn Measure, text: &str, max_w: f32, px: f32, bold: bool) -
 }
 
 /// Places what `req` says on the bar for `geometry`, in `lang`, every line fitted to its column.
-pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measure: &dyn Measure) -> Bar {
+pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measure: &dyn Measure, sequence: &Sequence) -> Bar {
     let s = geometry.scale;
     let panel = geometry.panel;
-    let cy = panel.cy();
     let words = words(lang);
+    // The sequence takes a strip across the bottom; the rest is laid out above it.
+    let strip = 24.0 * s;
+    let upper = Rect { h: panel.h - strip, ..panel };
+    let cy = upper.cy();
 
-    let icon_size = (44.0 * s).min(panel.h - 16.0 * s);
+    let icon_size = (40.0 * s).min(upper.h - 16.0 * s);
     let icon = Rect { x: panel.x + 16.0 * s, y: cy - icon_size / 2.0, w: icon_size, h: icon_size };
 
-    let (button_px, small_px, title_px) = (14.0 * s, 13.0 * s, 20.0 * s);
+    let (button_px, small_px, title_px) = (14.0 * s, 13.0 * s, 18.0 * s);
     let disc = 20.0 * s;
     let label_w = measure.width(words.install, button_px, true).max(measure.width(words.cancel, button_px, true));
     let button_w = (12.0 * s + disc + 8.0 * s + label_w + 14.0 * s).clamp(88.0 * s, 124.0 * s);
-    let button_h = (30.0 * s).min((panel.h - 24.0 * s) / 2.0);
-    let gap = 8.0 * s;
+    let button_h = (28.0 * s).min((upper.h - 20.0 * s) / 2.0);
+    let gap = 6.0 * s;
     let buttons_x = panel.right() - 14.0 * s - button_w;
     let accept = Rect { x: buttons_x, y: cy - gap / 2.0 - button_h, w: button_w, h: button_h };
     let decline = Rect { x: buttons_x, y: cy + gap / 2.0, w: button_w, h: button_h };
@@ -425,7 +629,7 @@ pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measur
     };
     let labels = [label(words.install, &accept, ON_ACCENT), label(words.cancel, &decline, WHITE)];
 
-    let text = Rect { x: icon.right() + 14.0 * s, y: panel.y + 8.0 * s, w: 0.0, h: panel.h - 16.0 * s };
+    let text = Rect { x: icon.right() + 14.0 * s, y: upper.y + 6.0 * s, w: 0.0, h: upper.h - 12.0 * s };
     let text = Rect { w: (buttons_x - 14.0 * s - text.x).max(0.0), ..text };
     let max_w = text.w;
 
@@ -445,11 +649,22 @@ pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measur
     let facts = fit(measure, &format!("{version} · {}", size_text(req.size_bytes)), max_w, small_px, false);
     let target = fit(measure, &req.target_name, max_w, title_px, true);
     let lines = vec![
-        Line { text: asks, x: text.x, mid: cy - 25.0 * s, px: small_px, bold: false, max_w, color: MUTED },
-        Line { text: target, x: text.x, mid: cy - 1.0 * s, px: title_px, bold: true, max_w, color: WHITE },
-        Line { text: facts, x: text.x, mid: cy + 23.0 * s, px: small_px, bold: false, max_w, color: MUTED },
+        Line { text: asks, x: text.x, mid: cy - 22.0 * s, px: small_px, bold: false, max_w, color: MUTED },
+        Line { text: target, x: text.x, mid: cy, px: title_px, bold: true, max_w, color: WHITE },
+        Line { text: facts, x: text.x, mid: cy + 21.0 * s, px: small_px, bold: false, max_w, color: MUTED },
     ];
-    Bar { geometry: *geometry, icon, text, lines, accept, decline, labels }
+    let prompt_x = panel.x + 16.0 * s;
+    let prompt_w = panel.w - 32.0 * s;
+    let prompt = Line {
+        text: prompt_text(lang, sequence, measure, prompt_w, small_px, true),
+        x: prompt_x,
+        mid: panel.bottom() - strip / 2.0 - 2.0 * s,
+        px: small_px,
+        bold: true,
+        max_w: prompt_w,
+        color: ACCENT,
+    };
+    Bar { geometry: *geometry, icon, text, lines, accept, decline, labels, prompt }
 }
 
 // ============================================================================
@@ -523,7 +738,7 @@ pub fn render(canvas: &mut Canvas, bar: &Bar, glyphs: &dyn Glyphs, pressed: Opti
         glyphs.draw(canvas, letter, dx - w / 2.0, dy + 0.375 * px, px, true, fill);
         glyphs.draw(canvas, &line.text, line.x, baseline(line), line.px, line.bold, line.color);
     }
-    for line in &bar.lines {
+    for line in bar.lines.iter().chain([&bar.prompt]) {
         glyphs.draw(canvas, &line.text, line.x, baseline(line), line.px, line.bold, line.color);
     }
 }
@@ -914,17 +1129,29 @@ fn pad_of(pressed: &[bool; KEYS.len()]) -> gizlet_device_input::Pad {
     pad
 }
 
-/// The answer the presses give under `config`: A installs; B, or Home to leave, cancels.
-fn answer_of(config: &gizlet_device_input::InputConfig, presses: &gizlet_device_input::Pad) -> Option<ConfirmResult> {
+/// The key the press of [`KEYS`]`[index]` is under `config`, with Swap A/B applied.
+fn key_of(config: &gizlet_device_input::InputConfig, index: usize) -> Key {
     use gizlet_device_input::Button;
-    let buttons = config.resolve_presses(presses);
-    if buttons[Button::A as usize] {
-        Some(ConfirmResult::Accepted)
-    } else if buttons[Button::B as usize] || presses.buttons[gizlet_device_input::GUIDE] {
-        Some(ConfirmResult::Declined)
-    } else {
-        None
+    let mut pressed = [false; KEYS.len()];
+    pressed[index] = true;
+    let presses = pad_of(&pressed);
+    if presses.buttons[gizlet_device_input::GUIDE] {
+        return Key::Home;
     }
+    let buttons = config.resolve_presses(&presses);
+    for (button, key) in [
+        (Button::Up, Key::Dir(Direction::Up)),
+        (Button::Down, Key::Dir(Direction::Down)),
+        (Button::Left, Key::Dir(Direction::Left)),
+        (Button::Right, Key::Dir(Direction::Right)),
+        (Button::A, Key::A),
+        (Button::B, Key::B),
+    ] {
+        if buttons[button as usize] {
+            return key;
+        }
+    }
+    Key::Other
 }
 
 // ============================================================================
@@ -944,7 +1171,7 @@ mod overlay {
 
     /// Asks on the overlay; None when it cannot here: no overlay, no fonts, no controls, or a
     /// failure before the bar showed.
-    pub(super) fn ask(req: &InstallRequest, lang: Language, swap_ab: bool) -> Option<ConfirmResult> {
+    pub(super) fn ask(req: &InstallRequest, lang: Language, swap_ab: bool) -> Option<Step> {
         if !Path::new("/dev/gizlet-osd").exists() {
             return None;
         }
@@ -961,7 +1188,15 @@ mod overlay {
         let info = osd.refresh_info().ok()?;
         let geometry = Geometry::for_screen(info.crtc_w, info.crtc_h, info.max_w, info.max_h)?;
         let layout = geometry.osd_layout();
-        let bar = compose(req, lang, &geometry, &fonts);
+        // Drawn for this request alone; without it the Launcher asks instead.
+        let mut sequence = match Sequence::draw() {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                eprintln!("gizlet: no random sequence for the confirmation bar ({error}); the Launcher asks instead");
+                return None;
+            }
+        };
+        let bar = compose(req, lang, &geometry, &fonts, &sequence);
         let mut canvas = Canvas::new(geometry.win_w, geometry.win_h);
         render(&mut canvas, &bar, &fonts, None);
         for alpha in [64u8, 128, 192, 255] {
@@ -974,13 +1209,15 @@ mod overlay {
         let mut config = InputConfig::load_mapping();
         config.swap_ab(swap_ab);
         pads.arm();
-        let answer = loop {
-            let presses = pad_of(&pads.wait(Duration::from_millis(100)));
-            if let Some(answer) = answer_of(&config, &presses) {
-                break answer;
+        let answer = 'answered: loop {
+            for index in pads.wait(Duration::from_millis(100)) {
+                match sequence.press(key_of(&config, index)) {
+                    Step::Next => {}
+                    step => break 'answered step,
+                }
             }
         };
-        let pressed = if answer == ConfirmResult::Accepted { Pressed::Accept } else { Pressed::Decline };
+        let pressed = if answer == Step::Accepted { Pressed::Accept } else { Pressed::Decline };
         render(&mut canvas, &bar, &fonts, Some(pressed));
         let _ = osd.present(&layout, &canvas, 255, 0);
         std::thread::sleep(Duration::from_millis(140));
@@ -1109,8 +1346,9 @@ mod overlay {
                 }
             }
 
-            /// Waits up to `timeout` for input; which of [`KEYS`] were pressed since the last look.
-            pub fn wait(&mut self, timeout: Duration) -> [bool; N] {
+            /// Waits up to `timeout` for input; the indexes in [`KEYS`] of the presses since the last
+            /// look, in the order they came.
+            pub fn wait(&mut self, timeout: Duration) -> Vec<usize> {
                 let mut fds: Vec<libc::pollfd> =
                     self.devices.iter().map(|d| libc::pollfd { fd: d.file.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
                 if fds.is_empty() {
@@ -1121,15 +1359,13 @@ mod overlay {
                 if self.scanned.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
                     self.scan();
                 }
-                let mut pad = [false; N];
+                let mut presses = Vec::new();
                 self.devices.retain_mut(|device| {
                     let Some(pressed) = device.read() else { return false };
-                    for (any, one) in pad.iter_mut().zip(pressed) {
-                        *any |= one;
-                    }
+                    presses.extend(pressed);
                     true
                 });
-                pad
+                presses
             }
         }
 
@@ -1148,8 +1384,8 @@ mod overlay {
             }
 
             /// The presses since the last look, from events and from the state; None once it is gone.
-            fn read(&mut self) -> Option<[bool; N]> {
-                let mut pressed = [false; N];
+            fn read(&mut self) -> Option<Vec<usize>> {
+                let mut pressed = Vec::new();
                 let size = std::mem::size_of::<libc::input_event>();
                 let mut events: [libc::input_event; 64] = unsafe { std::mem::zeroed() };
                 loop {
@@ -1167,7 +1403,7 @@ mod overlay {
                             if event.type_ == EV_KEY && event.code == *code {
                                 // A press counts only once the button was seen up after the bar showed.
                                 if event.value == 1 && self.armed[i] {
-                                    pressed[i] = true;
+                                    pressed.push(i);
                                 } else if event.value == 0 {
                                     self.armed[i] = true;
                                 }
@@ -1185,9 +1421,9 @@ mod overlay {
                 for i in 0..N {
                     if !self.down[i] {
                         self.armed[i] = true;
-                    } else if !before[i] && self.armed[i] {
+                    } else if !before[i] && self.armed[i] && !pressed.contains(&i) {
                         // Down now and up at the last look, as on a device the app grabbed.
-                        pressed[i] = true;
+                        pressed.push(i);
                     }
                 }
                 Some(pressed)
@@ -1264,12 +1500,16 @@ mod tests {
             assert!(window.contains(&geometry.panel), "{geometry:?}");
             for lang in [Language::ZhCn, Language::En] {
                 for req in [&long, &short] {
-                    let bar = compose(req, lang, &geometry, &Wide);
+                    let bar = compose(req, lang, &geometry, &Wide, &SEQ);
                     for part in [&bar.icon, &bar.text, &bar.accept, &bar.decline] {
                         assert!(geometry.panel.contains(part), "{crtc_w}×{crtc_h} {lang:?}: {part:?} outside {:?}", geometry.panel);
                     }
                     assert!(bar.icon.right() <= bar.text.x && bar.text.right() <= bar.accept.x, "{bar:?}");
-                    for line in bar.lines.iter().chain(&bar.labels) {
+                    // The sequence is shown whole, below the buttons.
+                    assert!(bar.prompt.text.contains(&SEQ.arrows()), "{lang:?} {crtc_w}×{crtc_h}: {:?}", bar.prompt.text);
+                    assert!(bar.prompt.mid - 0.5 * bar.prompt.px >= bar.decline.bottom(), "{bar:?}");
+                    assert!(bar.prompt.x >= geometry.panel.x && bar.prompt.x + bar.prompt.max_w <= geometry.panel.right(), "{bar:?}");
+                    for line in bar.lines.iter().chain(&bar.labels).chain([&bar.prompt]) {
                         let w = Wide.width(&line.text, line.px, line.bold);
                         assert!(w <= line.max_w + 0.01, "{lang:?} {crtc_w}×{crtc_h}: {:?} is {w} wide, past {}", line.text, line.max_w);
                         assert!(!line.text.is_empty(), "{lang:?} {crtc_w}×{crtc_h}: a line left nothing");
@@ -1284,12 +1524,12 @@ mod tests {
         }
         // The sentence stays whole; the name in it is what gets cut.
         let geometry = Geometry::for_screen(640, 480, 448, 128).unwrap();
-        let bar = compose(&long, Language::ZhCn, &geometry, &Wide);
+        let bar = compose(&long, Language::ZhCn, &geometry, &Wide, &SEQ);
         assert!(bar.lines[0].text.ends_with("… 请求安装"), "{:?}", bar.lines[0].text);
         assert!(bar.lines[1].text.ends_with('…'));
-        let bar = compose(&short, Language::En, &geometry, &Wide);
+        let bar = compose(&short, Language::En, &geometry, &Wide, &SEQ);
         assert_eq!(bar.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["E wants to install", "R", "v1 · 0 B"]);
-        let bar = compose(&short, Language::ZhCn, &geometry, &Wide);
+        let bar = compose(&short, Language::ZhCn, &geometry, &Wide, &SEQ);
         assert_eq!(bar.lines[0].text, "E 请求安装");
         assert_eq!(bar.labels.each_ref().map(|l| l.text.as_str()), ["安装", "取消"]);
         // Screens and overlays too small for it have none.
@@ -1300,7 +1540,7 @@ mod tests {
     #[test]
     fn the_bar_draws_inside_its_window_with_premultiplied_pixels() {
         let geometry = Geometry::for_screen(640, 480, 448, 128).unwrap();
-        let bar = compose(&request("Emulation Center", "RetroArch", "1.20.0", 52 << 20), Language::En, &geometry, &Wide);
+        let bar = compose(&request("Emulation Center", "RetroArch", "1.20.0", 52 << 20), Language::En, &geometry, &Wide, &SEQ);
         let mut canvas = Canvas::new(geometry.win_w, geometry.win_h);
         render(&mut canvas, &bar, &Wide, None);
         assert_eq!(canvas.px[0], 0, "the corner outside the rounded bar stays clear");
@@ -1400,30 +1640,86 @@ mod tests {
         }
     }
 
+    /// The sequence the layout tests show.
+    const SEQ: Sequence = Sequence { keys: [Direction::Up, Direction::Left, Direction::Down], entered: 0 };
+
     #[test]
-    fn a_and_b_answer_wherever_the_mapping_puts_them() {
-        let pressed = |names: &[&str]| pad_of(&KEYS.map(|(_, name)| names.contains(&name)));
+    fn keys_are_read_wherever_the_mapping_puts_them() {
+        let index = |name: &str| KEYS.iter().position(|(_, n)| *n == name).unwrap();
         let config = |json: &str| gizlet_device_input::InputConfig::parse(json).unwrap();
         // The default mapping, east A and south B, and the same with Swap A/B; a mapping from a
         // file already decides A and B, so the setting leaves it alone.
         let default = gizlet_device_input::InputConfig::default();
-        assert_eq!(answer_of(&default, &pressed(&["east"])), Some(ConfirmResult::Accepted));
-        assert_eq!(answer_of(&default, &pressed(&["south"])), Some(ConfirmResult::Declined));
+        assert_eq!(key_of(&default, index("east")), Key::A);
+        assert_eq!(key_of(&default, index("south")), Key::B);
+        for (name, direction) in [("dpad_up", Direction::Up), ("dpad_down", Direction::Down), ("dpad_left", Direction::Left), ("dpad_right", Direction::Right)] {
+            assert_eq!(key_of(&default, index(name)), Key::Dir(direction));
+        }
         let mut swapped = default.clone();
         swapped.swap_ab(true);
-        assert_eq!(answer_of(&swapped, &pressed(&["south"])), Some(ConfirmResult::Accepted));
-        assert_eq!(answer_of(&swapped, &pressed(&["east"])), Some(ConfirmResult::Declined));
-        // Remapped to the other face buttons, or a shoulder and a trigger.
-        let remapped = config(r#"{"version":1,"gamepad":{"a":["north"],"b":["west"]}}"#);
-        assert_eq!(answer_of(&remapped, &pressed(&["north"])), Some(ConfirmResult::Accepted));
-        assert_eq!(answer_of(&remapped, &pressed(&["west"])), Some(ConfirmResult::Declined));
-        assert_eq!(answer_of(&remapped, &pressed(&["south", "east", "start"])), None);
+        assert_eq!(key_of(&swapped, index("south")), Key::A);
+        assert_eq!(key_of(&swapped, index("east")), Key::B);
         let shoulders = config(r#"{"version":1,"gamepad":{"a":["right_shoulder"],"b":["left_trigger"]}}"#);
-        assert_eq!(answer_of(&shoulders, &pressed(&["right_shoulder"])), Some(ConfirmResult::Accepted));
-        assert_eq!(answer_of(&shoulders, &pressed(&["left_trigger"])), Some(ConfirmResult::Declined));
-        // Home always cancels.
-        assert_eq!(answer_of(&remapped, &pressed(&["guide"])), Some(ConfirmResult::Declined));
-        assert_eq!(answer_of(&remapped, &pressed(&[])), None);
+        assert_eq!(key_of(&shoulders, index("right_shoulder")), Key::A);
+        assert_eq!(key_of(&shoulders, index("left_trigger")), Key::B);
+        assert_eq!(key_of(&default, index("start")), Key::Other);
+        assert_eq!(key_of(&default, index("guide")), Key::Home);
+    }
+
+    #[test]
+    fn only_the_shown_sequence_then_a_installs() {
+        use Direction::*;
+        let shown = [Up, Left, Down];
+        let mut right = Sequence::of(shown);
+        assert_eq!([Key::Dir(Up), Key::Dir(Left), Key::Dir(Down)].map(|k| right.press(k)), [Step::Next; 3]);
+        assert_eq!(right.press(Key::A), Step::Accepted);
+        // An app injecting A, as it can into a controller it may write, never gets past the first press.
+        assert_eq!(Sequence::of(shown).press(Key::A), Step::Wrong);
+        let mut wrong = Sequence::of(shown);
+        assert_eq!(wrong.press(Key::Dir(Up)), Step::Next);
+        assert_eq!(wrong.press(Key::Dir(Right)), Step::Wrong);
+        let mut early = Sequence::of(shown);
+        early.press(Key::Dir(Up));
+        assert_eq!(early.press(Key::A), Step::Wrong, "A before the last direction");
+        assert_eq!(Sequence::of(shown).press(Key::Other), Step::Wrong);
+        // B and Home cancel, however far it got.
+        let mut cancel = Sequence::of(shown);
+        cancel.press(Key::Dir(Up));
+        assert_eq!(cancel.press(Key::B), Step::Declined);
+        assert_eq!(Sequence::of(shown).press(Key::Home), Step::Declined);
+        assert_eq!(SEQ.arrows(), "↑ ← ↓");
+    }
+
+    #[test]
+    fn every_request_draws_its_own_sequence() {
+        let drawn: std::collections::HashSet<[Direction; SEQUENCE_LEN]> = (0..64).map(|_| Sequence::draw().unwrap().keys()).collect();
+        // 64 directions-sequences, so 64 draws all the same would be a broken generator.
+        assert!(drawn.len() > 8, "{} distinct sequences of 64", drawn.len());
+        for direction in [Direction::Up, Direction::Down, Direction::Left, Direction::Right] {
+            assert!(drawn.iter().any(|keys| keys.contains(&direction)), "{direction:?} is drawn");
+        }
+    }
+
+    #[test]
+    fn a_wrong_sequence_keeps_that_app_out_until_the_next_boot() {
+        let dir = temp("lockout").join("run/confirm");
+        assert!(!locked_out(&dir, "io.gizlet.emulation-center"));
+        lock_out(&dir, "io.gizlet.emulation-center").unwrap();
+        assert!(locked_out(&dir, "io.gizlet.emulation-center"));
+        assert!(!locked_out(&dir, "io.gizlet.retroarch"), "other apps still ask");
+        assert_eq!(lockout_dir(&dir), dir.with_file_name("confirm-locked"));
+        assert!(lock_out(&dir, "../escape").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(lockout_dir(&dir)).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        // Asking again is refused before anything is shown or left for the Launcher.
+        let req = request("Emulation Center", "RetroArch", "1.20.0", 1);
+        let req = InstallRequest { requester_id: "io.gizlet.emulation-center".into(), ..req };
+        assert_eq!(ask_install_in(&dir, &req, None), ConfirmResult::Declined);
+        assert!(pending(&dir).is_empty());
+        assert!(lockout_message("io.gizlet.emulation-center").contains("until the handheld restarts"));
     }
 
     #[test]
@@ -1442,8 +1738,13 @@ mod tests {
         let req = request("Emulation Center 模拟器中心", "RetroArch 全能模拟器 · Nightly", "1.20.0-dev.12", 52 << 20);
         for (lang, (w, h)) in [(Language::ZhCn, (640, 480)), (Language::En, (640, 480)), (Language::ZhCn, (1024, 768))] {
             let geometry = Geometry::for_screen(w, h, 448, 128).unwrap();
-            let bar = compose(&req, lang, &geometry, &fonts);
-            for line in bar.lines.iter().chain(&bar.labels) {
+            let bar = compose(&req, lang, &geometry, &fonts, &SEQ);
+            // Gizlet Sans draws the arrows (Noto Sans CJK has them).
+            for arrow in ["↑", "↓", "←", "→"] {
+                assert!(fonts.width(arrow, 13.0, true) > 1.0, "{arrow} has a glyph");
+            }
+            assert!(bar.prompt.text.contains(&SEQ.arrows()), "{:?}", bar.prompt.text);
+            for line in bar.lines.iter().chain(&bar.labels).chain([&bar.prompt]) {
                 assert!(fonts.width(&line.text, line.px, line.bold) <= line.max_w + 0.01, "{line:?}");
             }
             let mut canvas = Canvas::new(geometry.win_w, geometry.win_h);

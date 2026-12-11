@@ -611,6 +611,8 @@ strings! {
     NeedsUpdateNoneYet => "{} 还没有新版本，请稍后再试", "{} has no new version yet; try again later";
 
     ConfirmInstallTitle => "{} 请求安装「{}」{} · {}", "{} wants to install {} {} · {}";
+    ConfirmInstallPrompt => "依次按 {}，再按 A 安装 · B 取消", "Press {}, then A to install · B to cancel";
+    ConfirmInstallWrong => "按键顺序不对，没有安装。{} 在重启前不能再请求安装。", "Wrong sequence: nothing was installed. {} cannot ask to install again until the handheld restarts.";
     ConfirmInstallQueued => "正在安装 {}", "Installing {}";
     ConfirmInstallService => "{} 是服务，应用只能请求安装应用", "{} is a service; apps can only ask for apps";
     ServiceStarting => "正在启动", "Starting";

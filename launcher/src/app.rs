@@ -522,6 +522,18 @@ pub struct ConfirmUi {
     read: f64,
     /// The requests asked about already, or installing once accepted: not asked again.
     asked: std::collections::HashSet<PathBuf>,
+    /// The request the dialog shows, with the sequence it asks for (see [`confirm::Sequence`]).
+    challenge: Option<Challenge>,
+}
+
+/// The sequence the open request dialog asks for.
+struct Challenge {
+    path: PathBuf,
+    requester_id: String,
+    requester_name: String,
+    sequence: confirm::Sequence,
+    /// What was held at the last frame: a direction counts when it goes down, not as it repeats.
+    held: Vec<Action>,
 }
 
 /// Home's banner of the installed gizlets below the lowest version that runs without root,
@@ -1566,7 +1578,7 @@ impl App {
             profile_editor: None,
             kids_adjust: None,
             now_playing: now_playing::NowPlayingUi::start(),
-            confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default() },
+            confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default(), challenge: None },
             needs_update: NeedsUpdateUi::new(&prefix),
         };
         // Stars the inbox left while the Launcher was not running, before Home is laid out.
@@ -2117,19 +2129,97 @@ impl App {
         if self.dialog.is_some() || self.keyboard.is_some() || self.launching.is_some() {
             return;
         }
-        let Some(next) = pending.into_iter().find(|p| !self.confirm.asked.contains(&p.path)) else { return };
+        // An app that answered wrongly this boot is not asked for.
+        for request in pending.iter().filter(|p| confirm::locked_out(&self.confirm.dir, &p.request.requester_id)) {
+            let _ = confirm::forget(&request.path);
+        }
+        let Some(next) = pending
+            .into_iter()
+            .find(|p| !self.confirm.asked.contains(&p.path) && !confirm::locked_out(&self.confirm.dir, &p.request.requester_id))
+        else {
+            return;
+        };
+        // Drawn for this request alone: an app can inject presses but cannot see the screen.
+        let sequence = match confirm::Sequence::draw() {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                eprintln!("Gizlet launcher: no random sequence to confirm an install: {error}");
+                return;
+            }
+        };
         self.confirm.asked.insert(next.path.clone());
         let r = &next.request;
         let version = if r.version.starts_with('v') { r.version.clone() } else { format!("v{}", r.version) };
         let size = human_size(r.size_bytes);
-        let title = T::ConfirmInstallTitle.fmt(self.lang(), &[&r.requester_name, &r.target_name, &version, &size]);
+        let title = format!(
+            "{} {}",
+            T::ConfirmInstallTitle.fmt(self.lang(), &[&r.requester_name, &r.target_name, &version, &size]),
+            T::ConfirmInstallPrompt.fmt(self.lang(), &[&sequence.arrows()])
+        );
+        self.confirm.challenge = Some(Challenge {
+            path: next.path.clone(),
+            requester_id: r.requester_id.clone(),
+            requester_name: r.requester_name.clone(),
+            sequence,
+            held: Vec::new(),
+        });
         let buttons = vec![
             (self.t(T::StoreInstall).into(), DialogAction::ConfirmInstall(next.path.clone())),
             (self.t(T::Cancel).into(), DialogAction::ConfirmDecline(next.path)),
         ];
-        // A installs and B cancels, as on the bar above an app.
+        // The sequence, then A, installs and B cancels, as on the bar above an app.
         self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
         self.ui_sound(Sfx::Confirm);
+    }
+
+    /// Reads the presses for an app's install request while its dialog shows; true when it does.
+    /// Only its sequence, then A, installs; B or Home cancels; anything else declines and keeps
+    /// the app from asking again until the next boot (see [`confirm::Sequence`]).
+    fn confirm_input(&mut self, input: &Input) -> bool {
+        let Some(challenge) = self.confirm.challenge.as_mut() else { return false };
+        let showing = matches!(self.dialog.as_ref().and_then(|d| d.buttons.first()), Some((_, DialogAction::ConfirmInstall(path))) if *path == challenge.path);
+        if !showing {
+            self.confirm.challenge = None;
+            return false;
+        }
+        let mut step = confirm::Step::Next;
+        for &action in &input.pressed {
+            let key = match action {
+                // A held direction repeats; only going down counts.
+                Action::Up | Action::Down | Action::Left | Action::Right if challenge.held.contains(&action) => continue,
+                Action::Up => confirm::Key::Dir(confirm::Direction::Up),
+                Action::Down => confirm::Key::Dir(confirm::Direction::Down),
+                Action::Left => confirm::Key::Dir(confirm::Direction::Left),
+                Action::Right => confirm::Key::Dir(confirm::Direction::Right),
+                Action::A => confirm::Key::A,
+                Action::B => confirm::Key::B,
+                Action::Home => confirm::Key::Home,
+                Action::VolumeUp | Action::VolumeDown => continue,
+                _ => confirm::Key::Other,
+            };
+            step = challenge.sequence.press(key);
+            if step != confirm::Step::Next {
+                break;
+            }
+        }
+        challenge.held = input.held.clone();
+        if step == confirm::Step::Next {
+            return true;
+        }
+        let challenge = self.confirm.challenge.take().expect("the challenge shown");
+        self.dialog = None;
+        match step {
+            confirm::Step::Accepted => self.dialog_action(DialogAction::ConfirmInstall(challenge.path)),
+            confirm::Step::Wrong => {
+                if let Err(error) = confirm::lock_out(&self.confirm.dir, &challenge.requester_id) {
+                    eprintln!("Gizlet launcher: cannot keep {} from asking again: {error}", challenge.requester_id);
+                }
+                self.forget_request(&challenge.path);
+                self.toast(T::ConfirmInstallWrong.fmt(self.lang(), &[&challenge.requester_name]));
+            }
+            _ => self.dialog_action(DialogAction::ConfirmDecline(challenge.path)),
+        }
+        true
     }
 
     /// An answered request goes.
@@ -5353,6 +5443,9 @@ impl App {
     }
 
     fn dialog_input(&mut self, input: &Input) {
+        if self.confirm_input(input) {
+            return;
+        }
         let Some(d) = self.dialog.as_mut() else { return };
         let n = d.buttons.len().max(1);
         let region_picker = matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None))));
@@ -9163,6 +9256,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(prefix);
     }
 
+    /// Presses the directions the open request dialog shows, each once, as the person does.
+    fn enter_sequence(app: &mut App) {
+        let keys = app.confirm.challenge.as_ref().expect("a request is asked about").sequence.keys();
+        for key in keys {
+            let action = match key {
+                confirm::Direction::Up => Action::Up,
+                confirm::Direction::Down => Action::Down,
+                confirm::Direction::Left => Action::Left,
+                confirm::Direction::Right => Action::Right,
+            };
+            app.dialog_input(&press(action));
+            assert!(app.dialog.is_some(), "a right direction keeps it open");
+        }
+    }
+
     fn install_request(target: &str) -> confirm::InstallRequest {
         confirm::InstallRequest {
             requester_id: "io.gizlet.emulation-center".into(),
@@ -9186,20 +9294,25 @@ mod tests {
         assert!(app.dialog.is_some() && retroarch.exists() && app.store.job_for_id("io.gizlet.retroarch").is_none());
         app.update(&Input::default(), 0.01);
 
-        // The oldest first, as a dialog: who asks, what, the version and size; A installs.
+        // The oldest first, as a dialog: who asks, what, the version and size, and the sequence to press.
         let dialog = app.dialog.as_ref().expect("the request is asked about");
-        assert_eq!(dialog.title, T::ConfirmInstallTitle.fmt(app.lang(), &["Emulation Center", "RetroArch", "v1.20.0", "52.0 MB"]));
+        let arrows = app.confirm.challenge.as_ref().unwrap().sequence.arrows();
+        assert_eq!(dialog.title, format!("{} {}", T::ConfirmInstallTitle.fmt(app.lang(), &["Emulation Center", "RetroArch", "v1.20.0", "52.0 MB"]),
+            T::ConfirmInstallPrompt.fmt(app.lang(), &[&arrows])));
         assert!(matches!(&dialog.buttons[..], [(_, DialogAction::ConfirmInstall(a)), (_, DialogAction::ConfirmDecline(b))] if *a == retroarch && *b == retroarch));
         assert_eq!(dialog.focus, 0);
 
-        // B cancels: the request goes, and the next one is asked about.
+        // B cancels: the request goes, the app may ask again, and the next one is asked about.
         app.dialog_input(&press(Action::B));
         assert!(app.dialog.is_none() && !retroarch.exists());
+        assert!(!confirm::locked_out(&queue, "io.gizlet.emulation-center"), "a plain B carries no penalty");
         app.update(&Input::default(), CONFIRM_REFRESH as f32);
         let dialog = app.dialog.as_ref().expect("the next request is asked about");
         assert!(dialog.title.contains("PPSSPP"), "{}", dialog.title);
 
-        // A installs: the request stays until the Store's queue has it, and is not asked again meanwhile.
+        // The sequence, then A, installs: the request stays until the Store's queue has it, and is
+        // not asked again meanwhile.
+        enter_sequence(&mut app);
         app.dialog_input(&press(Action::A));
         assert!(app.dialog.is_none());
         assert!(ppsspp.exists() && app.confirm.asked.contains(&ppsspp));
@@ -9211,6 +9324,46 @@ mod tests {
         app.kids = true;
         app.update(&Input::default(), CONFIRM_REFRESH as f32);
         assert!(app.dialog.is_none() && !later.exists());
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn an_app_cannot_answer_its_own_request_by_pressing_a() {
+        let prefix = test_prefix("confirm-injected");
+        let queue = confirm::queue_dir(&prefix);
+        let other = confirm::InstallRequest { requester_id: "io.gizlet.other".into(), requester_name: "Other".into(), ..install_request("PPSSPP") };
+        let first = confirm::defer(&queue, &install_request("RetroArch")).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.update(&Input::default(), 0.01);
+        // A alone, as an app writing presses into a controller would send it: nothing is installed,
+        // and the app that asked is kept out until the next boot.
+        app.dialog_input(&press(Action::A));
+        assert!(app.dialog.is_none() && !first.exists() && app.store.job_for_id("io.gizlet.retroarch").is_none());
+        assert!(confirm::locked_out(&queue, "io.gizlet.emulation-center"));
+        assert_eq!(app.toasts.last().map(|t| t.text.clone()), Some(T::ConfirmInstallWrong.fmt(app.lang(), &["Emulation Center"])));
+        // It asking again is dropped unasked; another app still gets asked, with a sequence of its own.
+        let again = confirm::defer(&queue, &install_request("SuperTux")).unwrap();
+        let asks = confirm::defer(&queue, &other).unwrap();
+        app.update(&Input::default(), CONFIRM_REFRESH as f32);
+        assert!(!again.exists(), "a kept-out app's request goes unasked");
+        let challenge = app.confirm.challenge.as_ref().expect("the other app is asked");
+        assert_eq!(challenge.path, asks);
+        // A wrong direction declines too; an arrow held down does not count twice.
+        let [right, second, _] = challenge.sequence.keys();
+        let wrong = [confirm::Direction::Up, confirm::Direction::Down, confirm::Direction::Left, confirm::Direction::Right]
+            .into_iter().find(|d| *d != second).unwrap();
+        let action = |d: confirm::Direction| match d {
+            confirm::Direction::Up => Action::Up,
+            confirm::Direction::Down => Action::Down,
+            confirm::Direction::Left => Action::Left,
+            confirm::Direction::Right => Action::Right,
+        };
+        let held = Input { pressed: vec![action(right)], held: vec![action(right)], text: Vec::new() };
+        app.dialog_input(&held);
+        app.dialog_input(&held);
+        assert!(app.dialog.is_some(), "the repeat of a held arrow is not a second press");
+        app.dialog_input(&press(action(wrong)));
+        assert!(app.dialog.is_none() && !asks.exists() && confirm::locked_out(&queue, "io.gizlet.other"));
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -9241,7 +9394,7 @@ mod tests {
         let mut app = App::with_prefix(prefix.clone(), None);
         app.update(&Input::default(), 0.01);
         let dialog = app.dialog.as_ref().expect("the broker's request is asked about");
-        assert_eq!(dialog.title, T::ConfirmInstallTitle.fmt(app.lang(), &["Emulation Center", "RetroArch", "v1.20.0", "52.0 MB"]));
+        assert!(dialog.title.starts_with(&T::ConfirmInstallTitle.fmt(app.lang(), &["Emulation Center", "RetroArch", "v1.20.0", "52.0 MB"])));
         assert!(matches!(&dialog.buttons[0].1, DialogAction::ConfirmInstall(path) if *path == waiting[0].path));
         let _ = std::fs::remove_dir_all(prefix);
     }

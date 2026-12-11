@@ -719,9 +719,15 @@ pub fn request_install(
     channel: Option<store::Channel>,
     install: impl FnOnce() -> Result<(), String>,
 ) -> Result<Requested, String> {
-    use crate::confirm::{ask_install_in, queue_dir, ConfirmResult};
-    match ask_install_in(&queue_dir(library.prefix()), request, channel) {
+    use crate::confirm::{ask_install_in, locked_out, lockout_message, queue_dir, ConfirmResult};
+    let queue = queue_dir(library.prefix());
+    // An app that answered a confirmation with the wrong sequence earlier this boot is not asked for.
+    if locked_out(&queue, &request.requester_id) {
+        return Err(lockout_message(&request.requester_id));
+    }
+    match ask_install_in(&queue, request, channel) {
         ConfirmResult::Accepted => install().map(|()| Requested::Queued),
+        ConfirmResult::Declined if locked_out(&queue, &request.requester_id) => Err(lockout_message(&request.requester_id)),
         ConfirmResult::Declined => Err(format!("installing {} was declined", request.target_name)),
         ConfirmResult::Deferred => Ok(Requested::Waiting),
     }
