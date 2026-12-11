@@ -159,6 +159,14 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// Whether a job set to be tried again at NEXT_TRY is due at NOW. One whose
+/// time is further off than a retry ever waits was set before the clock went
+/// back, as it does over a restart on a device without a clock of its own: it
+/// is tried now rather than once the clock reaches that time again.
+fn due(next_try: i64, now: i64) -> bool {
+    next_try <= now || next_try > now + RETRY
+}
+
 /// An exclusive lock on a file, released when dropped.
 pub struct Lock(#[allow(dead_code)] File);
 
@@ -514,7 +522,7 @@ impl Spool {
                     drop(lock);
                     return Ok(());
                 }
-                match waiting.iter().filter(|j| j.next_try <= now).min_by_key(|j| j.id) {
+                match waiting.iter().filter(|j| due(j.next_try, now)).min_by_key(|j| j.id) {
                     Some(job) => {
                         let mut job = job.clone();
                         job.state = JobState::Processing;
@@ -939,6 +947,19 @@ mod tests {
         let _ = fs::remove_dir_all(&prefix);
         let spool = Spool::new(&prefix);
         (prefix, spool)
+    }
+
+    #[test]
+    fn a_job_waits_for_its_retry_unless_the_clock_went_back() {
+        let now = 1_776_109_000;
+        assert!(due(0, now), "a new job");
+        assert!(due(now, now));
+        assert!(!due(now + 1, now), "waiting for the printer");
+        assert!(!due(now + RETRY, now), "the longest a retry waits");
+        // Set in a boot whose clock ran further than this one's has: a restart
+        // set the clock back, and the job is tried at once.
+        assert!(due(now + RETRY + 1, now));
+        assert!(due(now + 400, now));
     }
 
     #[test]
