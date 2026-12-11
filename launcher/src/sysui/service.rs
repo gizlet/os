@@ -35,6 +35,8 @@ const WARM_AFTER: Duration = Duration::from_secs(3);
 /// How long after starting, and after losing the system bus, the AVRCP player connects.
 const AVRCP_AFTER: Duration = Duration::from_secs(2);
 const AVRCP_RETRY: Duration = Duration::from_secs(30);
+/// How often BlueALSA is asked whether the routed speaker is still there.
+const SPEAKER_CHECK_EVERY: Duration = Duration::from_secs(5);
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -236,6 +238,10 @@ struct Device {
     probe: Option<File>,
     /// Its axes when the service grabbed it.
     seen: Vec<(u16, i32)>,
+    /// The keys down when the service grabbed it.
+    held_at_grab: Vec<u16>,
+    /// Home presses the service sent itself on letting go, not to act on.
+    skip_home: u8,
 }
 
 /// What the input devices asked for in one read.
@@ -1569,6 +1575,8 @@ impl Device {
             probe_down: false,
             probe,
             seen: Vec::new(),
+            held_at_grab: Vec::new(),
+            skip_home: 0,
         })
     }
 
@@ -1583,6 +1591,7 @@ impl Device {
         }
         if on {
             self.seen = self.abs_values();
+            self.held_at_grab = self.keys_down();
         }
         let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), EVIOCGRAB, if on { 1 as libc::c_int } else { 0 }) };
         if rc == 0 || !on {
@@ -1604,19 +1613,27 @@ impl Device {
         values
     }
 
-    /// Tells the device's other readers where its axes are now, for those that
-    /// moved while it was grabbed. The kernel passes on only a value that
-    /// differs from the last, so each is sent as it was at the grab, then as
-    /// it is (as gizlet-power does).
+    /// Tells the device's other readers what changed while it was grabbed:
+    /// the sticks that moved, and the buttons held at the grab and let go
+    /// since, which they saw pressed and never released. The kernel passes on
+    /// only a change, so each is sent as it was at the grab, then as it is (as
+    /// gizlet-power does for sticks): a button pressed again, then released.
     fn resync(&mut self) {
         let moved = resync_values(&self.seen, &self.abs_values());
+        let down = self.keys_down();
+        let released: Vec<u16> = self.held_at_grab.iter().copied().filter(|key| !down.contains(key)).collect();
         self.seen.clear();
-        if moved.is_empty() {
+        self.held_at_grab.clear();
+        if moved.is_empty() && released.is_empty() {
             return;
         }
+        let home = |key: &u16| *key == BTN_MODE || (self.home == Some(true) && *key == KEY_HOMEPAGE);
+        self.skip_home = self.skip_home.saturating_add(released.iter().filter(|key| home(key)).count() as u8);
         let mut events: Vec<libc::input_event> = moved.iter().map(|(code, before, _)| input_event(EV_ABS, *code, *before)).collect();
+        events.extend(released.iter().map(|key| input_event(EV_KEY, *key, 1)));
         events.push(input_event(EV_SYN, 0, 0));
         events.extend(moved.iter().map(|(code, _, now)| input_event(EV_ABS, *code, *now)));
+        events.extend(released.iter().map(|key| input_event(EV_KEY, *key, 0)));
         events.push(input_event(EV_SYN, 0, 0));
         let bytes = unsafe { std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), std::mem::size_of_val(events.as_slice())) };
         let _ = (&self.file).write(bytes);
@@ -1627,6 +1644,12 @@ impl Device {
         let fd = self.probe.as_ref().unwrap_or(&self.file).as_raw_fd();
         let mut keys = [0u8; KEY_BYTES];
         ((unsafe { libc::ioctl(fd, EVIOCGKEY, keys.as_mut_ptr()) }) >= 0).then_some(keys)
+    }
+
+    /// The codes of the keys down now.
+    fn keys_down(&self) -> Vec<u16> {
+        let Some(keys) = self.key_state() else { return Vec::new() };
+        (0..KEY_BYTES * 8).filter(|code| keys[code / 8] & (1 << (code % 8)) != 0).map(|code| code as u16).collect()
     }
 
     fn any_key_down(&self) -> bool {
@@ -1667,7 +1690,10 @@ impl Device {
                 let home = event.code == BTN_MODE || (self.home == Some(true) && event.code == KEY_HOMEPAGE);
                 if home && event.value != 2 {
                     self.home_down = down;
-                    if down {
+                    if down && self.skip_home > 0 {
+                        // The service's own replay on letting go.
+                        self.skip_home -= 1;
+                    } else if down {
                         events.fn_pressed = true;
                     }
                 }
@@ -2054,6 +2080,10 @@ impl Power {
 struct RouteWatch {
     last: Option<Option<String>>,
     bridge: Option<(String, Child)>,
+    /// When BlueALSA was last asked about the routed speaker, and that check
+    /// while it runs.
+    speaker_checked: Option<Instant>,
+    speaker_check: Option<std::thread::JoinHandle<()>>,
     failures: Vec<Instant>,
     given_up: Option<String>,
     loopback_tried: bool,
@@ -2063,6 +2093,7 @@ impl RouteWatch {
     /// Checks the route; the old and new route when it changed.
     fn tick(&mut self) -> Option<(Route, Route)> {
         let path = Path::new(bluetooth::ASOUND_CONF);
+        self.check_speaker(path);
         let mut text = fs::read_to_string(path).ok();
         if text.is_none() {
             let onboard = audio_route::onboard();
@@ -2094,6 +2125,37 @@ impl RouteWatch {
             Some(old) if changed => Some((old, route)),
             _ => None,
         }
+    }
+
+    /// The Launcher keeps the route when Bluetooth devices come and go, but
+    /// it is not running while a game is: a speaker that goes away then is
+    /// noticed here, and the route set again as the Launcher would (casting
+    /// and the remote's microphone keep theirs). With no Bluetooth link left
+    /// that is at once; otherwise BlueALSA is asked every few seconds, on a
+    /// thread of its own, as `bluealsa-cli` can be slow. The next tick reads
+    /// the new route and pauses what played.
+    fn check_speaker(&mut self, path: &Path) {
+        let routed = matches!(audio_route::read(fs::read_to_string(path).ok().as_deref()), Route::Bluetooth(_) | Route::Bridged(_));
+        if !routed {
+            self.speaker_checked = None;
+            return;
+        }
+        if self.speaker_check.as_ref().is_some_and(|check| !check.is_finished()) {
+            return;
+        }
+        let now = Instant::now();
+        let due = self.speaker_checked.is_none_or(|at| now.duration_since(at) >= SPEAKER_CHECK_EVERY);
+        if !due && bluetooth::has_active_acl_link() {
+            return;
+        }
+        self.speaker_checked = Some(now);
+        let device_dir = apps::prefix().join("device");
+        self.speaker_check = std::thread::Builder::new()
+            .name("speaker-check".into())
+            .spawn(move || {
+                let _ = bluetooth::sync_audio_output_if_needed(&device_dir);
+            })
+            .ok();
     }
 
     fn can_bridge(&mut self) -> bool {

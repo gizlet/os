@@ -684,7 +684,7 @@ pub fn choose_a2dp_pcm(pcms: &[BluealsaPcm], preferred_mac: Option<&str>, existi
 /// Returns true when Linux sysfs shows at least one active Bluetooth ACL link
 /// (`/sys/class/bluetooth/hciN:HANDLE`), avoiding `bluealsa-cli` forks when an
 /// onboard adapter is present but idle with zero connected Bluetooth devices.
-fn has_active_acl_link() -> bool {
+pub fn has_active_acl_link() -> bool {
     let Ok(entries) = fs::read_dir("/sys/class/bluetooth") else {
         return false;
     };

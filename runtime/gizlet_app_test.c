@@ -20,11 +20,12 @@ static struct { struct { unsigned int flags; } Window; } CORE;
 static int released, suspended, resumed, reopened;
 static float musicVolume = -1.0f;
 static bool canSuspend = true;
+static int reopenFailures;
 static void GizletReleaseInput(void) { released++; }
 static bool GizletDrmSuspend(void) { suspended++; return canSuspend; }
 static bool GizletDrmResume(void) { resumed++; return true; }
 void GizletAudioSetMusicVolume(float volume) { musicVolume = volume; }
-void GizletAudioReopen(void) { reopened++; }
+bool GizletAudioReopen(void) { reopened++; return reopenFailures-- <= 0; }
 
 #include "gizlet_app.c"
 
@@ -117,6 +118,22 @@ int main(void)
     assert(GizletMediaPollCommand(&c) && c.command == GIZLET_CMD_SEEK && c.seconds == 30.25);
     assert(GizletMediaPollCommand(&c) && c.command == GIZLET_CMD_PLAY);
     assert(!GizletMediaPollCommand(&c));
+
+    /* An output that does not open yet is tried again once a second until it does. */
+    reopenFailures = 2;
+    Say(server, "output\n");
+    assert(reopened == 2);
+    GizletAppPoll();
+    assert(reopened == 2);
+    usleep(1100000);
+    GizletAppPoll();
+    assert(reopened == 3);
+    usleep(1100000);
+    GizletAppPoll();
+    assert(reopened == 4);
+    usleep(1100000);
+    GizletAppPoll();
+    assert(reopened == 4);
 
     /* A line too long is dropped whole; the next one still counts. */
     char longLine[GIZLET_LINE_MAX + 64];

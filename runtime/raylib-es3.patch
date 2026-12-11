@@ -415,7 +415,7 @@ music volume for the app, which multiplies the master volume.
      AUDIO.System.isReady = true;
  }
  
-@@ -555,15 +561,50 @@
+@@ -555,15 +561,60 @@
  // Set master volume (listener)
  void SetMasterVolume(float volume)
  {
@@ -433,10 +433,12 @@ music volume for the app, which multiplies the master volume.
 +
 +// Gizlet: the audio output changed (Bluetooth, headphones, casting). Opens the
 +// default device again, so ALSA reads the new route; loaded sounds and music
-+// streams stay.
-+__attribute__((visibility("hidden"))) void GizletAudioReopen(void)
++// streams stay. False when no device opened: audio stays ready, sounds still
++// load at the old rate, and gizlet_app.c tries again.
++__attribute__((visibility("hidden"))) bool GizletAudioReopen(void)
 +{
-+    if (!AUDIO.System.isReady) return;
++    if (!AUDIO.System.isReady) return true;
++    ma_uint32 sampleRate = AUDIO.System.device.sampleRate;
 +    ma_device_config config = ma_device_config_init(ma_device_type_playback);
 +    config.playback.pDeviceID = NULL;
 +    config.playback.format = AUDIO_DEVICE_FORMAT;
@@ -448,16 +450,24 @@ music volume for the app, which multiplies the master volume.
 +    config.noPreSilencedOutputBuffer = true;
 +    config.noFixedSizedCallback = true;
 +
++    // Does nothing for a device a failed reopen left uninitialized.
 +    ma_device_uninit(&AUDIO.System.device);
-+    if ((ma_device_init(&AUDIO.System.context, &config, &AUDIO.System.device) != MA_SUCCESS) ||
-+        (ma_device_start(&AUDIO.System.device) != MA_SUCCESS))
++    bool opened = (ma_device_init(&AUDIO.System.context, &config, &AUDIO.System.device) == MA_SUCCESS);
++    if (opened && (ma_device_start(&AUDIO.System.device) != MA_SUCCESS))
 +    {
-+        TRACELOG(LOG_WARNING, "AUDIO: Gizlet: Failed to reopen the playback device");
-+        AUDIO.System.isReady = false;
-+        return;
++        ma_device_uninit(&AUDIO.System.device);
++        opened = false;
++    }
++    if (!opened)
++    {
++        // A failed init leaves the device zeroed; sounds loaded meanwhile convert to this rate.
++        AUDIO.System.device.sampleRate = sampleRate;
++        TRACELOG(LOG_WARNING, "AUDIO: Gizlet: Failed to reopen the playback device, trying again");
++        return false;
 +    }
 +    ma_device_set_master_volume(&AUDIO.System.device, gizletAppVolume*gizletMusicVolume);
 +    TRACELOG(LOG_INFO, "AUDIO: Gizlet: Playback device reopened for the new output");
++    return true;
  }
  
  // Get master volume (listener)

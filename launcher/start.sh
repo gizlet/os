@@ -36,9 +36,12 @@ runtime_runner() {
         printf '%s\n' /data/device/runtime/1/bin/gizlet-run
 }
 # Daemons run through the raylib/Mesa-free CLI while still resolving Runtime 1's
-# libasound / GStreamer when needed, saving 15–20 MiB RAM vs mapping Mesa.
+# libasound / GStreamer when needed, saving 15–20 MiB RAM vs mapping Mesa. The
+# system UI service draws with raylib's font and image loaders, so the volume
+# keys' listener that older base systems start (--volume-keys DEVICE) is the
+# Launcher's program, as --system-ui is.
 case ${1-} in
-    --castd|--volume-keys) exec "$(runtime_runner)" "$cli" "$@" ;;
+    --castd) exec "$(runtime_runner)" "$cli" "$@" ;;
 esac
 # Options such as --probe pass straight through.
 [ $# -eq 0 ] || exec "$(runtime_runner)" "$launcher" "$@"

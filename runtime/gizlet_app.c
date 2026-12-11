@@ -40,7 +40,7 @@
 #define GIZLET_COMMANDS_MAX 32
 
 void GizletAudioSetMusicVolume(float volume);
-void GizletAudioReopen(void);
+bool GizletAudioReopen(void);
 
 static struct {
     int fd;
@@ -66,6 +66,9 @@ static struct {
     int commandHead, commandCount;
     bool otherAudio;
     float musicVolume;
+    /* The audio device did not reopen on `output`: when to try again. */
+    bool audioLost;
+    double audioRetryAt;
 } gizlet = { .fd = -1, .current = -1, .duration = -1.0, .position = -1.0, .musicVolume = 1.0f };
 
 static double GizletNow(void)
@@ -288,7 +291,11 @@ static void GizletHandle(const char *line)
         gizlet.musicVolume = (float)((v < 0.0)? 0.0 : (v > 1.0)? 1.0 : v);
         GizletAudioSetMusicVolume(gizlet.musicVolume);
     }
-    else if (GIZLET_IS("output")) GizletAudioReopen();
+    else if (GIZLET_IS("output"))
+    {
+        gizlet.audioLost = !GizletAudioReopen();
+        gizlet.audioRetryAt = GizletNow() + 1.0;
+    }
     else if (GIZLET_IS("other-audio") && (arg != NULL)) gizlet.otherAudio = (strcmp(arg, "on") == 0);
 #undef GIZLET_IS
 }
@@ -338,6 +345,12 @@ static void GizletAppPoll(void)
     if ((gizlet.fd < 0) && (GizletNow() >= gizlet.retryAt)) GizletConnect();
     GizletRead();
     GizletFlush();
+    /* The new output was not ready yet: try once a second until it is. */
+    if (gizlet.audioLost && (GizletNow() >= gizlet.audioRetryAt))
+    {
+        gizlet.audioLost = !GizletAudioReopen();
+        gizlet.audioRetryAt = GizletNow() + 1.0;
+    }
 }
 
 /* Whether the app is in the background, for SwapScreenBuffer and input. */
