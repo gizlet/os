@@ -1,17 +1,21 @@
 //! App management and settings shared by the launcher and its command line.
 
+pub mod accounts;
 pub mod ai;
 pub mod apps;
 pub mod audio_route;
 pub mod audio_volume;
 pub mod bluetooth;
+pub mod broker;
 pub mod bt_remote;
 pub mod cast;
 pub mod cli;
+pub mod confirm;
 #[cfg(unix)]
 pub mod dbus;
 pub mod inbox;
 pub mod input_resolve;
+pub mod layout;
 pub mod machine;
 pub mod network;
 pub mod osd;
@@ -72,6 +76,17 @@ pub fn sync_file(path: &std::path::Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// [`write_atomic`] for a file every program reads whatever user it runs
+/// as, such as the ALSA configuration in `/run`: 0644 whatever the umask.
+/// Unchanged content is not written again, but still gets that mode.
+pub fn write_readable(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    accounts::create_traversable_parents(path)?;
+    if std::fs::read(path).ok().as_deref() != Some(bytes) {
+        write_atomic(path, bytes)?;
+    }
+    accounts::set_mode(path, 0o644)
 }
 
 /// Atomically writes `bytes` to `path` via a unique sibling temp file,

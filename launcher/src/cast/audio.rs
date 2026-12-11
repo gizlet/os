@@ -168,10 +168,8 @@ pub fn refresh_cast_route_mic_at(path: &Path, mic_substream: Option<u8>) -> io::
         return Ok(());
     };
     let content = asound_conf_content_with_mic(device_name, mode, mic_substream);
-    if existing == content {
-        return Ok(());
-    }
-    crate::write_atomic(path, content.as_bytes())
+    // Read by every app's ALSA, whatever user it runs as.
+    crate::write_readable(path, content.as_bytes())
 }
 
 /// Ensures `snd-aloop` is loaded on demand and returns true when the ALSA
@@ -226,7 +224,8 @@ pub fn apply_route_with_mic_at(
     mic_substream: Option<u8>,
 ) -> io::Result<()> {
     let content = asound_conf_content_with_mic(device_name, mode, mic_substream);
-    crate::write_atomic(path, content.as_bytes())
+    // Read by every app's ALSA, whatever user it runs as.
+    crate::write_readable(path, content.as_bytes())
 }
 
 /// Restores `/run/gizlet-asound.conf` after casting stops (returning to a

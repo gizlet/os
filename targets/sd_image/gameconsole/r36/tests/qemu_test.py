@@ -380,6 +380,27 @@ def check_remote(console):
                           "gizlet list | grep -c test-remote; "
                           f"{curl} '{web}/api/logs?unit=gizlet-remote.service&download=1' | grep -c 'installed dev.gizlet.test-remote 0.1.0'",
                  b'"removed":"Remote"', b"0", b"1")
+    # A folder made and a file uploaded in a profile's home belong to the home user, so every app shares them.
+    expect_lines(console, f"{curl} -d '{{\"path\":\"/home/remote-dir\"}}' {web}/api/mkdir >/dev/null; "
+                          "printf 'shared\\n' > /tmp/remote.txt; size=$(stat -c %s /tmp/remote.txt); "
+                          f"id=$({curl} -d '{{\"path\":\"/home/remote-dir/remote.txt\",\"size\":'$size'}}' {web}/api/uploads "
+                          "| sed -n 's/.*\"id\":\"\\([a-z0-9]*\\)\".*/\\1/p'); "
+                          f"{curl} -X PUT -H \"Content-Range: bytes 0-$((size - 1))/$size\" --data-binary @/tmp/remote.txt {web}/api/uploads/$id "
+                          "| grep -o '\"done\":true'; stat -c '%u:%g %a' /home/remote-dir /home/remote-dir/remote.txt; "
+                          "rm -r /home/remote-dir /tmp/remote.txt",
+                 b'"done":true', b"1000:1000 2770", b"1000:1000 660")
+    # In an app's saves they belong to the app's user, which kept its UID after the uninstall.
+    saves = "/run/gizlet/profile/apps/dev.gizlet.test-remote"
+    expect_lines(console, "uid=$(bun -e 'console.log((await Bun.file(\"/data/device/settings/uids.json\").json()).ids[\"dev.gizlet.test-remote\"])'); "
+                          f"install -d -o $uid -g $uid -m 0700 {saves} && "
+                          f"{curl} -d '{{\"path\":\"{saves}/slots\"}}' {web}/api/mkdir >/dev/null; "
+                          "printf 'save\\n' > /tmp/save.txt; size=$(stat -c %s /tmp/save.txt); "
+                          f"id=$({curl} -d '{{\"path\":\"{saves}/slots/save.txt\",\"size\":'$size'}}' {web}/api/uploads "
+                          "| sed -n 's/.*\"id\":\"\\([a-z0-9]*\\)\".*/\\1/p'); "
+                          f"{curl} -X PUT -H \"Content-Range: bytes 0-$((size - 1))/$size\" --data-binary @/tmp/save.txt {web}/api/uploads/$id "
+                          f"| grep -o '\"done\":true'; test \"$(stat -c %u:%g {saves}/slots {saves}/slots/save.txt | sort -u)\" = \"$uid:$uid\" "
+                          f"&& echo saves-owned; rm -r {saves} /tmp/save.txt",
+                 b'"done":true', b"saves-owned")
     console.command("rm /tmp/remote.gzl; unset K N J T")
     print("Wi-Fi Access serves nothing signed out; signed in, it serves browsers on port 80 and computers with a ticket "
           "over HTTPS with the reported key on 443, and with a session the whole file system, installs a package "
@@ -630,6 +651,13 @@ Bun.serve({
     if (path === `/api/v1/gizlets/${REPO}`) {
       return json({ ...summary(version), owner: "fixture", device_screenshots: [], controls: [{ button: "a", action: "Jump", actions: {} }], packages: [await pkg(`store-${version}.gzl`)] });
     }
+    // The other repositories' pages, as an app asking for one through the broker reads them.
+    const other = /^\/api\/v1\/gizlets\/(github\.com\/fixture\/[^/]+)$/.exec(path);
+    if (other && others[other[1]]) {
+      const g = others[other[1]];
+      return json({ repo: other[1], id: g.id, name: g.name, kind: g.kind, version: g.version, visibility: "listed", owner: "fixture",
+                    device_screenshots: [], controls: [], packages: g.target ? [] : [await pkg(g.file)] });
+    }
     const install = /^\/api\/v1\/gizlets\/(.+)\/install$/.exec(path);
     if (install && (device || (asked === MUSL && url.searchParams.get("tier") === "lite"))) {
       const repo = install[1];
@@ -850,6 +878,29 @@ def check_store(console):
     console.expect(PROMPT)
     console.command("rm /data/device/settings/site.json")
     check_background_store(console)
+    # An app asks for installs through the broker. A service is refused before anyone is asked. An app
+    # waits for the Launcher's dialog, as there is no overlay here: exit 75, and the request in the queue the
+    # Launcher reads, root's alone, with /run/gizlet still open to apps.
+    send(console, shell_app(ASKER), "/tmp/store/asker.gzl")
+    expect_lines(console, "gizlet install /tmp/store/asker.gzl >/dev/null && "
+                          f"./gz run {ASKER} 'gizlet store install github.com/fixture/clock 2>&1 | grep -c is.a.service; "
+                          "gizlet store install github.com/fixture/static; echo app-$?' 2>&1; "
+                          "ls /run/gizlet/confirm; stat -c '%U %a' /run/gizlet /run/gizlet/confirm /run/gizlet/confirm/1.json; "
+                          "bun -e 'const r = await Bun.file(\"/run/gizlet/confirm/1.json\").json(); "
+                          "console.log(r.schema, r.requester_id, r.target_key, r.target_name, r.version)'",
+                 b"1", b"gizlet: installing Static 1.0.0 waits for confirmation in the Launcher", b"app-75", b"1.json",
+                 b"root 755", b"root 700", b"root 600", f"1 {ASKER} github.com/fixture/static Static 1.0.0".encode())
+    # QEMU has no input devices, so an app writing presses into a controller (apps may: flutter-pi needs
+    # them O_RDWR) is covered by the unit tests, where an injected A alone declines and locks the app out.
+    # An app that answered with a wrong sequence this boot is refused before anything is asked.
+    expect_lines(console, f"install -d -m 0700 /run/gizlet/confirm-locked && touch /run/gizlet/confirm-locked/{ASKER} && "
+                          f"./gz run {ASKER} 'gizlet store install storetest; echo locked-$?' 2>&1 | grep -o 'until the handheld restarts\|locked-1'; "
+                          "ls /run/gizlet/confirm",
+                 b"until the handheld restarts", b"locked-1", b"1.json")
+    expect_lines(console, "ls /data/device/packages/apps | grep -c test-static; "
+                          f"rm -r /run/gizlet/confirm /run/gizlet/confirm-locked && gizlet uninstall {ASKER} >/dev/null && "
+                          "rm /tmp/store/asker.gzl && echo asked",
+                 b"0", b"asked")
     # Uninstalling forgets where it came from.
     console.enter("gizlet uninstall dev.gizlet.test-store && grep -c test-store /data/device/store/origins.json")
     console.expect(b"\r\n0\r\n")
@@ -979,11 +1030,14 @@ def check_system_ui(console):
     console.command(f"gizlet uninstall {PLAYER} >/dev/null")
 
 
-def service_gzl(service_id, version, body, settings=True):
+def service_gzl(service_id, version, body, settings=True, capabilities=None):
     """A schema 2 service package whose entry is the shell script BODY, with
-    the settings program every service provides unless SETTINGS is false."""
+    the settings program every service provides unless SETTINGS is false,
+    declaring CAPABILITIES when given."""
     manifest = {"schema": 2, "kind": "service", "id": service_id, "name": "Test Service", "version": version,
                 "runtime": 1, "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/serve"}
+    if capabilities is not None:
+        manifest["capabilities"] = capabilities
     files = {"bin/serve": (b"#!/bin/sh\n" + body, 0o755)}
     if settings:
         manifest["settings"] = "bin/settings"
@@ -1169,6 +1223,217 @@ def check_services_gone(console):
     console.expect(PROMPT)
     service_processes(console, 0)
     print("an uninstalled service stays gone after a reboot and installs again with the state its profile kept")
+
+
+ASKER = "dev.gizlet.test-asker"
+GONE = "dev.gizlet.test-gone"
+USER_A = "dev.gizlet.test-user-a"
+USER_B = "dev.gizlet.test-user-b"
+USER_C = "dev.gizlet.test-user-c"
+ROOTFS_APP = "dev.gizlet.test-rootfs"
+NET_SERVICE = "dev.gizlet.test-net"
+NET_UNIT = f"gizlet-service-{NET_SERVICE}.service"
+
+
+def shell_app(app_id):
+    """An app that runs its first argument as a shell command."""
+    manifest = {"schema": 2, "kind": "app", "id": app_id, "name": "User Test", "version": "0.1.0", "runtime": 1,
+                "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/run"}
+    return gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644), "bin/run": (b'#!/bin/sh\neval "$1"\n', 0o755)})
+
+
+def rootfs_image(work):
+    """A SquashFS root filesystem for an app, made in the build VM."""
+    tree = work / "rootfs-tree"
+    (tree / "tmp").mkdir(parents=True)
+    (tree / "hello.txt").write_text("from-rootfs\n")
+    image = work / "rootfs.sqfs"
+    subprocess.run(["mksquashfs", tree, image, "-noappend", "-all-root", "-no-progress", "-quiet"], check=True)
+    return image.read_bytes()
+
+
+def rootfs_app(image):
+    """An app with its own root filesystem, which it mounts in a user namespace of its own."""
+    manifest = {"schema": 2, "kind": "app", "id": ROOTFS_APP, "name": "Rootfs Test", "version": "0.1.0", "runtime": 1,
+                "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/run", "rootfs": "runtime.sqfs"}
+    script = (b'#!/bin/sh\n'
+              b'[ "$(id -u)" -ge 20000 ] && echo "rootfs $GIZLET_ROOTFS $(cat "$GIZLET_ROOTFS/hello.txt") as-app"\n'
+              b'mountpoint -q "$GIZLET_ROOTFS" && echo rootfs-mounted\n'
+              b'unshare --user --map-root-user --mount sh -c '
+              b'\'mount --rbind "$GIZLET_ROOTFS" /mnt && echo "inside-$(id -u) $(cat /mnt/hello.txt)"\'\n'
+              # Root in its own user namespace is no root here: gizlet still asks the broker.
+              b'unshare --user --map-root-user sh -c \'echo "ns-$(id -u) $(gizlet list | grep -c test-rootfs)"\'\n')
+    return gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644), "bin/run": (script, 0o755),
+                "runtime.sqfs": (image, 0o644)})
+
+
+def check_unprivileged(console, image):
+    """Apps and services run as their own users, not root: each app with its own UID, in the home and hardware
+    groups, under umask 007 and without new privileges; it cannot read the Store's folder, the device settings or
+    another app's saves, and shares the profile's home with the others. `gizlet` from an app reaches root through
+    the broker for what apps may do (listing, printing, opening another app as that app's user) and is refused
+    the rest. A service runs as its own user with the capabilities it declares, and one declaring another
+    capability is not installed. An app with its own root filesystem finds it mounted and builds on it in a user
+    namespace of its own."""
+    send(console, shell_app(USER_A), "/tmp/user-a.gzl")
+    send(console, shell_app(USER_B), "/tmp/user-b.gzl")
+    send(console, rootfs_app(image), "/tmp/rootfs.gzl")
+    send(console, service_gzl(NET_SERVICE, "1.0.0", (
+        b'/usr/bin/gizlet network site > "$GIZLET_STATE_DIR/site" 2>&1; echo "site-$?" >> "$GIZLET_STATE_DIR/site"\n'
+        b'ip tuntap add dev gznet mode tun && ip link del gznet && echo tun-ok > "$GIZLET_STATE_DIR/tun"\n'
+        b'exec sleep 4848\n'), capabilities=["CAP_NET_ADMIN"]), "/tmp/net.gzl")
+    send(console, service_gzl("dev.gizlet.test-admin", "1.0.0", b"exec sleep 4949\n", capabilities=["CAP_SYS_ADMIN"]),
+         "/tmp/admin.gzl")
+    console.command("gizlet install /tmp/user-a.gzl >/dev/null && gizlet install /tmp/user-b.gzl >/dev/null && "
+                    "gizlet install /tmp/rootfs.gzl >/dev/null")
+    a, b = f"gizlet run {USER_A}", f"gizlet run {USER_B}"
+    # Each app its own user, recorded for good; the hardware and home groups; umask 007; no new privileges.
+    expect_lines(console, f"ua=$({a} 'id -u'); ub=$({b} 'id -u'); "
+                          'test "$ua" -ge 20000 && test "$ua" -le 59999 && test "$ub" -ge 20000 && test "$ua" != "$ub" && echo own-users; '
+                          f"grep -c '\"{USER_A}\": '\"$ua\" /data/device/settings/uids.json; stat -c %a /data/device/settings/uids.json",
+                 b"own-users", b"1", b"600")
+    send(console, b'test "$(id -g)" = "$(id -u)" && echo own-group\n'
+                  b'id -Gn | tr " " "\\n" | grep -cxE "gizlet-home|input|video|render|audio"\n'
+                  b'umask\n'
+                  b'awk \'/^NoNewPrivs/ {print "nnp-" $2}\' /proc/self/status\n'
+                  b'command -v gizlet\n'
+                  b'echo "home=$HOME config=${XDG_CONFIG_HOME-default}"\n', "/tmp/whoami.sh")
+    expect_lines(console, f"{a} '. /tmp/whoami.sh'",
+                 b"own-group", b"5", b"0007", b"nnp-1", b"/run/gizlet/bin/gizlet", b"home=/home config=default")
+    # Root never takes its configuration from the apps' home, whatever HOME it was started with: what the
+    # broker runs for an app (here a nested run) has root's own, which only root may enter.
+    expect_lines(console, f"(HOME=/home XDG_CONFIG_HOME=/home/.config {a} 'gizlet run {USER_B} \"sleep 4\"' >/dev/null 2>&1 &); sleep 2; "
+                          f"for p in $(pgrep -u 0 -f 'run {USER_B}'); do tr '\\0' '\\n' < /proc/$p/environ | grep -E '^(HOME|XDG_CONFIG_HOME)='; done | sort -u; "
+                          "stat -c '%U %a' /run/gizlet/root; sleep 3",
+                 b"HOME=/run/gizlet/root", b"XDG_CONFIG_HOME=/run/gizlet/root/.config", b"root 700")
+    # Its saves are its own; the Store, the device settings, other profiles, other apps and services are not.
+    send(console, f'cat /run/gizlet/profile/apps/{USER_B}/secret 2>/dev/null || echo other-saves-denied\n'
+                  'ls /data/device/store >/dev/null 2>&1 || echo store-denied\n'
+                  'cat /data/device/settings/uids.json >/dev/null 2>&1 || echo settings-denied\n'
+                  'ls /data/profiles >/dev/null 2>&1 || echo profiles-denied\n'
+                  f'ls /run/gizlet/profile/services/{SERVICE} >/dev/null 2>&1 || echo service-state-denied\n'
+                  'kill -0 1 2>/dev/null || echo init-not-signalled\n'.encode(), "/tmp/isolated.sh")
+    expect_lines(console, f"{b} 'echo b-secret > \"$GIZLET_SAVE_DIR/secret\"; "
+                          "test \"$(stat -c %u \"$GIZLET_SAVE_DIR\")\" = \"$(id -u)\" && stat -c %a \"$GIZLET_SAVE_DIR\"'; "
+                          f"{a} '. /tmp/isolated.sh'",
+                 b"700", b"other-saves-denied", b"store-denied", b"settings-denied", b"profiles-denied",
+                 b"service-state-denied", b"init-not-signalled")
+    # Apps can write presses into a controller, but never make input devices nor reach the overlay the install
+    # confirmation shows on: both are root's and 0600 before an app starts, whatever udev made them. QEMU has no
+    # overlay, so a stand-in node anyone could open takes its place for this.
+    # (`true`, not `:`: a failed redirection on a special built-in ends the shell.)
+    expect_lines(console, "rm -f /dev/gizlet-osd && mknod -m 0666 /dev/gizlet-osd c 1 3 && "
+                          f"{a} '{{ true >> /dev/uinput; }} 2>/dev/null && echo uinput-open || echo uinput-denied; "
+                          "{ true >> /dev/gizlet-osd; } 2>/dev/null && echo osd-open || echo osd-denied; "
+                          "{ true < /dev/gizlet-osd; } 2>/dev/null && echo osd-read || echo osd-unreadable'; "
+                          "stat -c '%U %a' /dev/uinput /dev/gizlet-osd; rm /dev/gizlet-osd",
+                 b"uinput-denied", b"osd-denied", b"osd-unreadable", b"root 600", b"root 600")
+    # The profile's home is shared: what one app makes there, the others change.
+    expect_lines(console, f"{a} 'echo from-a > /home/shared.txt'; {b} 'echo from-b >> /home/shared.txt && cat /home/shared.txt'; "
+                          "stat -c '%G %a' /home/shared.txt /home",
+                 b"from-a", b"from-b", b"gizlet-home 660", b"gizlet-home 2770")
+    # gizlet from an app: what it may do goes to root, as the app; another app opens as its own user; the rest is refused.
+    send(console, b'gizlet list | grep -c test-user\n'
+                  b'gizlet print printers; echo printers-$?\n'
+                  b'/usr/bin/gizlet network site > /tmp/site\n'
+                  b'gizlet target\n'
+                  b'gizlet install /tmp/user-a.gzl 2>/tmp/refused; echo install-$?\n'
+                  b'gizlet store install /tmp/user-a.gzl 2>>/tmp/refused; echo store-file-$?\n'
+                  + f"gizlet run {USER_B} 'id -u' > /tmp/nested\n".encode(), "/tmp/broker.sh")
+    expect_lines(console, f"{a} '. /tmp/broker.sh'; grep -c 'is not available to apps' /tmp/refused; grep -c 'is a file' /tmp/refused; "
+                          'test "$(cat /tmp/nested)" = "$ub" && echo nested-as-b; test "$(cat /tmp/site)" = "$(gizlet network site)" && echo same-site',
+                 b"2", b"no printers; find one with `gizlet print discover`", b"printers-0",
+                 b"aarch64-unknown-linux-gnu lite", b"install-77", b"store-file-77", b"1", b"1", b"nested-as-b", b"same-site")
+    # Services run as their own users too, dropped to them by `gizlet service exec`, never by User=: the base's
+    # passwd names no such user. One declaring nothing keeps no capabilities and gains no new privileges.
+    status = ("pid=$(systemctl show -P MainPID {unit}); "
+              "awk '/^(Uid|Gid|Groups|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):/ {{$1 = $1; print}}' /proc/$pid/status "
+              "| sed \"s/\\b$(awk '/^Uid:/ {{print $2}}' /proc/$pid/status)\\b/uid/g\"; "
+              "test \"$(awk '/^Uid:/ {{print $2}}' /proc/$pid/status)\" -ge 20000 && echo own-uid")
+    expect_lines(console, status.format(unit=SERVICE_UNIT) + "; "
+                          f"test \"$(stat -c %u /run/gizlet/profile/services/{SERVICE})\" = \"$(awk '/^Uid:/ {{print $2}}' /proc/$pid/status)\" "
+                          "&& echo owns-its-state; "
+                          f"systemctl cat {SERVICE_UNIT} | grep -cE '^(User|Group|DynamicUser|AmbientCapabilities)='; "
+                          f"systemctl cat {SERVICE_UNIT} | grep '^CapabilityBoundingSet='",
+                 b"Uid: uid uid uid uid", b"Gid: uid uid uid uid", b"Groups:", b"CapPrm: 0000000000000000",
+                 b"CapEff: 0000000000000000", b"CapBnd: 0000000000000000", b"CapAmb: 0000000000000000",
+                 b"NoNewPrivs: 1", b"own-uid", b"owns-its-state", b"0",
+                 b"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN")
+    # One declaring CAP_NET_ADMIN has it, and nothing else, in every set but none of root's IDs: it makes a TUN device.
+    expect_lines(console, "gizlet install /tmp/net.gzl >/dev/null; "
+                          f"timeout 30 sh -c 'until test -f /run/gizlet/profile/services/{NET_SERVICE}/tun; do sleep 1; done'; "
+                          f"cat /run/gizlet/profile/services/{NET_SERVICE}/tun; "
+                          # Without a broker, a service's `gizlet network site` reads the site root published.
+                          f"grep -c '^https://' /run/gizlet/profile/services/{NET_SERVICE}/site; "
+                          f"tail -n 1 /run/gizlet/profile/services/{NET_SERVICE}/site; stat -c %a /run/gizlet/site; "
+                          + status.format(unit=NET_UNIT) + "; "
+                          f"systemctl cat {NET_UNIT} | grep '^CapabilityBoundingSet='; "
+                          f"gizlet uninstall {NET_SERVICE} >/dev/null && echo net-removed",
+                 b"tun-ok", b"1", b"site-0", b"644", b"Uid: uid uid uid uid", b"Gid: uid uid uid uid", b"Groups:",
+                 b"CapPrm: 0000000000001000", b"CapEff: 0000000000001000", b"CapBnd: 0000000000001000",
+                 b"CapAmb: 0000000000001000", b"NoNewPrivs: 0", b"own-uid",
+                 b"CapabilityBoundingSet=CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN", b"net-removed")
+    expect_lines(console, "gizlet install /tmp/admin.gzl 2>&1 | grep -c 'declares the capability \"CAP_SYS_ADMIN\"'; "
+                          "test -e /data/device/packages/services/dev.gizlet.test-admin || echo admin-not-installed",
+                 b"1", b"admin-not-installed")
+    # An app's own root filesystem: mounted while it runs, and its to build on in a user namespace.
+    expect_lines(console, f"gizlet run {ROOTFS_APP}; mountpoint -q /run/gizlet-rootfs/{ROOTFS_APP} || echo rootfs-unmounted",
+                 f"rootfs /run/gizlet-rootfs/{ROOTFS_APP} from-rootfs as-app".encode(), b"rootfs-mounted",
+                 b"inside-0 from-rootfs", b"ns-0 1", b"rootfs-unmounted")
+    console.command(f"gizlet uninstall {ROOTFS_APP} >/dev/null; rm -f /tmp/refused /tmp/nested /tmp/site /tmp/whoami.sh /tmp/isolated.sh "
+                    "/tmp/broker.sh /tmp/user-*.gzl /tmp/rootfs.gzl /tmp/net.gzl /tmp/admin.gzl")
+    print("apps and services run as their own users: apps share the home and nothing else, reach root through "
+          "the broker for what apps may do, and mount their own root filesystem; services get only the "
+          "capabilities they declare, and one declaring CAP_SYS_ADMIN is refused")
+
+
+def make_layout_old(console):
+    """Leaves the card as a rollback to an older Launcher, root copying files in, or a desktop app from before
+    apps without root leave it: package folders 0700, one of them left aside by an install cut short, an installed
+    app without a user, saves root's and nobody's
+    (65534, as RetroArch, PPSSPP and Browser write them there), and the home root's."""
+    send(console, shell_app(USER_C), "/tmp/user-c.gzl")
+    console.command(f"gizlet install /tmp/user-c.gzl >/dev/null && rm /tmp/user-c.gzl && "
+                    f"bun -e 'const f = \"/data/device/settings/uids.json\"; const t = await Bun.file(f).json(); "
+                    f"delete t.ids[\"{USER_C}\"]; await Bun.write(f, JSON.stringify(t))' && "
+                    f"chmod 0700 /data/device/packages/apps/{USER_C} /data/device/packages/apps/{USER_C}/bin && "
+                    # An older installer cut short after moving the installed version aside.
+                    f"mv /data/device/packages/apps/{USER_C} /data/device/packages/apps/.old-{USER_C} && "
+                    f"mkdir -p /run/gizlet/profile/apps/{USER_C}/states && echo old-save > /run/gizlet/profile/apps/{USER_C}/old-save && "
+                    f"echo nobody-save > /run/gizlet/profile/apps/{USER_C}/states/slot1 && "
+                    f"chown -R root:root /run/gizlet/profile/apps/{USER_C} /run/gizlet/profile/apps/{USER_A} /home && "
+                    # RetroArch, PPSSPP and Browser write their saves as nobody on the OS before.
+                    f"chown -R 65534:65534 /run/gizlet/profile/apps/{USER_C}/states && "
+                    f"chmod 0700 /run/gizlet/profile/apps/{USER_C}/states && chmod 0600 /run/gizlet/profile/apps/{USER_C}/states/slot1 && "
+                    "chmod 0755 /home /data/device /data/profiles && echo root-file > /home/root-file && chmod 0644 /home/root-file && "
+                    "mkdir -m 0700 /home/root-dir && "
+                    # The saves of an app uninstalled before, which the profile keeps: nobody's, never given a user.
+                    f"mkdir -p /run/gizlet/profile/apps/{GONE}/deep && echo kept > /run/gizlet/profile/apps/{GONE}/deep/save && "
+                    f"chown -R 65534:65534 /run/gizlet/profile/apps/{GONE} && ! grep -q '{GONE}' /data/device/settings/uids.json")
+
+
+def check_layout_fixed(console):
+    """After make_layout_old and a reboot: the boot gave the installed app a user and made every owner and mode
+    as apps without root need them."""
+    expect_lines(console, f"stat -c %a /data/device/packages/apps/{USER_C} /data/device/packages/apps/{USER_C}/bin "
+                          "/data/device /data/device/packages /data/profiles; "
+                          "stat -c '%u:%g %a' /home /home/root-dir /home/root-file; "
+                          f"grep -c '\"{USER_C}\"' /data/device/settings/uids.json; "
+                          f"gizlet run {USER_C} 'test \"$(stat -c %u \"$GIZLET_SAVE_DIR\")\" = \"$(id -u)\" && cat \"$GIZLET_SAVE_DIR/old-save\" "
+                          "\"$GIZLET_SAVE_DIR/states/slot1\" && echo again >> \"$GIZLET_SAVE_DIR/states/slot1\" && "
+                          "find \"$GIZLET_SAVE_DIR\" ! -user \"$(id -u)\" | wc -l'; "
+                          f"gizlet run {USER_A} 'cat /home/root-file && echo again >> /home/root-file && touch \"$GIZLET_SAVE_DIR/again\" && echo saves-writable'",
+                 b"755", b"755", b"711", b"711", b"700", b"1000:1000 2770", b"1000:1000 2770", b"1000:1000 660", b"1",
+                 b"old-save", b"nobody-save", b"0", b"root-file", b"saves-writable")
+    # Saves an uninstalled app left got a user too, down to every file, for when it is installed again.
+    expect_lines(console, f"uid=$(bun -e 'console.log((await Bun.file(\"/data/device/settings/uids.json\").json()).ids[\"{GONE}\"])'); "
+                          f"test \"$uid\" -ge 20000 && test \"$(stat -c %u /run/gizlet/profile/apps/{GONE}/deep/save)\" = \"$uid\" && "
+                          f"test \"$(stat -c %u /run/gizlet/profile/apps/{GONE}/deep)\" = \"$uid\" && echo kept-saves-owned; "
+                          f"rm -r /run/gizlet/profile/apps/{GONE}",
+                 b"kept-saves-owned")
+    console.command(f"gizlet uninstall {USER_C} >/dev/null && gizlet uninstall {USER_A} >/dev/null && gizlet uninstall {USER_B} >/dev/null")
+    print("a card laid out before apps ran without root is fixed at boot: package folders, a user for an app "
+          "installed without one, root's and nobody's saves down to every file, and the home")
 
 
 PROFILE_APP = "dev.gizlet.test-profile"
@@ -1576,15 +1841,17 @@ def check_runtime_reload(console):
     console.enter("gizlet run dev.gizlet.test-runtime GIZLET_FONT_DIR")
     console.expect(b"\r\n/data/device/runtime/1/share/fonts\r\n")
     console.expect(PROMPT)
+    # An app runs as its own user, with a cache of its own that no other app can change.
+    cache = "/data/device/cache/apps/dev.gizlet.test-runtime"
     console.enter("gizlet run dev.gizlet.test-runtime XDG_CACHE_HOME")
-    console.expect(b"\r\n/data/device/cache\r\n")
+    console.expect(f"\r\n{cache}\r\n".encode())
     console.expect(PROMPT)
     console.enter("gizlet run dev.gizlet.test-runtime MESA_SHADER_CACHE_DIR")
-    console.expect(b"\r\n/data/device/cache/mesa\r\n")
+    console.expect(f"\r\n{cache}/mesa\r\n".encode())
     console.expect(PROMPT)
-    console.enter("test -d /data/device/cache/mesa && test -d /data/device/cache/gstreamer-1.0 "
-                  "&& test \"$(gizlet run dev.gizlet.test-runtime GST_REGISTRY_1_0)\" "
-                  "= /data/device/cache/gstreamer-1.0/registry-1.bin && echo cache-ok")
+    console.enter(f"test -d {cache}/mesa && test -d {cache}/gstreamer-1.0 && test \"$(stat -c %a {cache})\" = 700 "
+                  f"&& test \"$(gizlet run dev.gizlet.test-runtime GST_REGISTRY_1_0)\" "
+                  f"= {cache}/gstreamer-1.0/registry-1.bin && echo cache-ok")
     console.expect(b"\r\ncache-ok\r\n")
     console.expect(PROMPT)
     console.command("runtime=/data/device/runtime")
@@ -2020,9 +2287,10 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         expect_lines(
             console, "timeout 120 sh -c 'until test -f /data/device/info.json; do sleep 1; done'; stat -c %a /data/device/info.json; "
                      "bun -e 'const i = await Bun.file(\"/data/device/info.json\").json(); "
-                     "console.log(i.schema, i.inbox, i.tier, i.targets.join(\",\"), i.system_channel, typeof i.model, typeof i.updated, Object.keys(i).length)'; "
+                     "console.log(i.schema, i.inbox, i.tier, i.targets.join(\",\"), i.system_channel, typeof i.model, typeof i.updated, "
+                     "i.unprivileged, Object.keys(i).length)'; "
                      "gizlet inbox status",
-            b"644", b"1 1 lite aarch64-unknown-linux-gnu,aarch64-unknown-linux-musl stable string string 10", b"no changes waiting")
+            b"644", b"1 1 lite aarch64-unknown-linux-gnu,aarch64-unknown-linux-musl stable string string true 11", b"no changes waiting")
         console.stop()
 
     # The computer: uninstall one app, install a Store app (starred) and a service from a
@@ -2175,8 +2443,10 @@ DIRECT_APP = "dev.gizlet.direct-app"
 DIRECT_REF = "dev.gizlet.direct-ref"
 DIRECT_REPO = "github.com/fixture/direct-app"
 APPS = "/device/packages/apps"
-# What every `gizlet` command creates folders with: /usr/bin/gizlet (launcher-release) runs under umask 077.
-DIR_MODE = 0o700
+# The folders of an installed package, as the handheld's installer and card-tool write them: programs without
+# root read their package. The folders that hold packages are 0711.
+DIR_MODE = 0o755
+PACKAGES_MODE = 0o711
 
 
 def direct_app(app_id, version):
@@ -2292,10 +2562,11 @@ def direct_install_scenarios(image, kernel_name, flash, flash_card, work):
 
     def fresh(data):
         # A fresh card has no profile: the star is the device's.
-        data.mkdir("/device/packages")
-        data.mkdir(APPS)
+        data.mkdir("/device/packages", PACKAGES_MODE)
+        data.mkdir(APPS, PACKAGES_MODE)
         data.unpack(old, f"{APPS}/{DIRECT_APP}")
-        data.mkdir("/device/store")
+        # The Store's folder stays root's alone.
+        data.mkdir("/device/store", 0o700)
         data.put("/device/store/origins.json", origins)
         data.put("/device/inbox-stars", f"{DIRECT_APP}\n".encode())
 
@@ -2544,8 +2815,10 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         check_system_ui(console)
         check_store(console)
         check_services(console)
+        check_unprivileged(console, rootfs_image(work))
         check_ai_gateway(console)
         check_runtime_reload(console)
+        make_layout_old(console)
         console.command("mkdir /data/device/bin")
         console.command("printf '%s\\n' '#!/bin/sh' 'echo hello-from-card' > /data/device/bin/hello && chmod 755 /data/device/bin/hello")
         console.command("printf '%s\\n' '[boot]' 'entry=bin/hello' > /data/device/boot.ini")
@@ -2576,6 +2849,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.expect(b"boot entry finished with status 0")
         console.expect(PROMPT)
         check_runtime_after_reboot(console)
+        check_layout_fixed(console)
         check_services_after_reboot(console)
         console.enter("cat /home/check")
         console.expect(b"\r\npersistent-user-file\r\n")

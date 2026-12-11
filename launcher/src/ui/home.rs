@@ -85,20 +85,34 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
     }
 }
 
-/// Home's hints: L/R fast-jump when >4 favorites, Y details, A open; A opens Now Playing too.
-fn tile_hints(p: &mut Painter, app: &App, on_tiles: bool, count: usize) {
-    if on_tiles && count > 0 {
-        let mut hints = Vec::with_capacity(3);
-        if count > CAROUSEL_JUMP {
-            hints.push(("L/R", app.t(T::ChangePage)));
+/// Home's hints: L/R fast-jump when >4 favorites, Y details, A open; A opens Now Playing too; on
+/// the banner of the gizlets that need an update, B to put it away and A to update them, which Up reaches.
+fn tile_hints(p: &mut Painter, app: &App, count: usize) {
+    let mut hints = Vec::with_capacity(4);
+    match app.home_row {
+        HomeRow::Banner => {
+            hints.push(("B", app.t(T::NeedsUpdateLater)));
+            hints.push(("A", app.t(T::StoreUpdateAll)));
         }
-        hints.push(("Y", app.t(T::StoreDetails)));
-        hints.push(("A", app.t(T::Open)));
-        chrome::hints(p, app, &hints);
-    } else {
-        let open = app.dock_button() == HomeButton::NowPlaying;
-        chrome::hints(p, app, &[("A", app.t(if open { T::Open } else { T::Ok }))]);
+        HomeRow::Tiles if count > 0 => {
+            if app.needs_update_banner() {
+                hints.push(("↑", app.t(T::StoreUpdateAll)));
+            }
+            if count > CAROUSEL_JUMP {
+                hints.push(("L/R", app.t(T::ChangePage)));
+            }
+            hints.push(("Y", app.t(T::StoreDetails)));
+            hints.push(("A", app.t(T::Open)));
+        }
+        _ => {
+            if app.needs_update_banner() && count == 0 {
+                hints.push(("↑", app.t(T::StoreUpdateAll)));
+            }
+            let open = app.dock_button() == HomeButton::NowPlaying;
+            hints.push(("A", app.t(if open { T::Open } else { T::Ok })));
+        }
     }
+    chrome::hints(p, app, &hints);
 }
 
 /// Home: compact `184²` SquareIcon 3D carousel for favorites with Dock focus yield,
@@ -108,6 +122,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     chrome::brand(p, app);
     chrome::status(p, app);
     let on_tiles = app.home_row == HomeRow::Tiles;
+    let on_buttons = app.home_row == HomeRow::Buttons;
     let favorites = app.favorites();
     let width = p.w - MARGIN * 2.0;
     let bottom = p.h - chrome::BOTTOM_H;
@@ -136,7 +151,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
     let dock = app.dock();
     let focused_button = app.dock_button();
-    if !on_tiles {
+    if on_buttons {
         match focused_button {
             #[cfg(unix)]
             HomeButton::NowPlaying => super::now_playing::dock_caption(p, app, width, bottom),
@@ -159,7 +174,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let dock_mask = ui.tiles.get(base_side as usize);
     for (index, button) in dock.iter().enumerate() {
         let center = dock_margin + index as f32 * (cell + gap) + cell * 0.5;
-        let focused = !on_tiles && app.home_button == index;
+        let focused = on_buttons && app.home_button == index;
         let lift_target = if focused { 1.0 } else { 0.0 };
         let slot = *button as usize;
         let lift = approach(ui.dock_lifts[slot], lift_target, 18.0, dt);
@@ -189,8 +204,46 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
     }
     inbox_banner(p, app, heading_end);
-    tile_hints(p, app, on_tiles, favorites.len());
+    needs_update_banner(p, app, heading_end);
+    tile_hints(p, app, favorites.len());
 }
+
+/// The installed gizlets that need an update to run without root, beside the favorites'
+/// heading, with Update All, which Up reaches. It shows once a boot, until put away.
+fn needs_update_banner(p: &mut Painter, app: &App, heading_end: f32) {
+    if !app.needs_update_banner() {
+        return;
+    }
+    let pal = p.colors();
+    let focused = app.home_row == HomeRow::Banner;
+    let (size, h, cy) = (20.0, 44.0, 102.0);
+    let right = p.w - MARGIN;
+    let room = right - heading_end - 24.0;
+    let label = app.t(T::StoreUpdateAll);
+    let button_w = p.measure(label, 19.0, Weight::Bold) + 30.0;
+    let icon = 32.0;
+    let fixed = 10.0 + icon + 8.0 + 16.0 + button_w + 8.0;
+    let text = p.fit(&app.needs_update_text(), (room - fixed).max(0.0), size, Weight::Regular);
+    let w = (p.measure(&text, size, Weight::Regular) + fixed).min(room);
+    let (x, y) = (right - w, cy - h / 2.0);
+    let red = rgb(NEEDS_UPDATE_RED);
+    p.rect(x, y, w, h, h / 2.0, alpha(pal.surface, 0.94));
+    p.outline(x, y, w, h, h / 2.0, 1.5, alpha(red, 0.75));
+    let icx = x + 10.0 + icon / 2.0;
+    p.circle(icx, cy, 11.0, red);
+    p.text_center("!", icx, cy, 17.0, Weight::Bold, rgb(0xffffff));
+    p.text_mid(&text, x + 10.0 + icon + 8.0, cy, size, Weight::Regular, pal.on_surface);
+    let bh = h - 12.0;
+    let (bx, by) = (right - 8.0 - button_w, cy - bh / 2.0);
+    if focused {
+        p.outline(bx - 3.0, by - 3.0, button_w + 6.0, bh + 6.0, bh / 2.0 + 3.0, 2.5, p.focus_color());
+    }
+    p.rect(bx, by, button_w, bh, bh / 2.0, if focused { pal.primary } else { pal.surface_variant });
+    p.text_center(label, bx + button_w / 2.0, cy, 19.0, Weight::Bold, if focused { pal.on_primary } else { pal.on_surface });
+}
+
+/// The Needs update badge's color, in either theme, apart from DEV's orange.
+pub(super) const NEEDS_UPDATE_RED: u32 = 0xe5484d;
 
 /// The changes a computer left on the card, beside the favorites' heading: how far they are
 /// while they are made, then a short summary.

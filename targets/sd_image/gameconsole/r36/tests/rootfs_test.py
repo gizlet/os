@@ -338,6 +338,20 @@ def main():
     for script in ("launcher-release", "gizlet-ota-boot"):
         assert "/data/device/settings/system-channel" in (root / "usr/lib/gizlet" / script).read_text(), f"{script} reads the system channel"
     assert (root / "usr/bin/bun").stat().st_mode & 0o111, "/usr/bin/bun is executable"
+    # Apps run as their own users: in the home group, which owns every profile's home/, and in
+    # the groups udev's default rules give the controls, display, GPU and sound.
+    passwd = {line.split(":")[0]: line.split(":") for line in (root / "etc/passwd").read_text().splitlines() if line}
+    groups = {line.split(":")[0]: line.split(":") for line in (root / "etc/group").read_text().splitlines() if line}
+    assert passwd["gizlet-home"][2:4] == ["1000", "1000"] and passwd["gizlet-home"][5] == "/home", passwd.get("gizlet-home")
+    assert passwd["gizlet-home"][6] == "/usr/sbin/nologin", "the home user cannot log in"
+    assert groups["gizlet-home"][2] == "1000", groups.get("gizlet-home")
+    shadow = (root / "etc/shadow").read_text()
+    assert "\ngizlet-home:!*:" in "\n" + shadow, "the home user has no password"
+    for group in ("input", "video", "render", "audio"):
+        assert group in groups and groups[group][2].isdigit(), f"/etc/group has no {group} group"
+    # /usr/bin/gizlet takes none of root's locks or files for a caller without root.
+    release = (root / "usr/lib/gizlet/launcher-release").read_text()
+    assert '[ "${0##*/}" = gizlet ] && [ -z "$root" ]' in release, "launcher-release hands callers without root to the CLI"
     # After boot the kernel keeps its messages off the LCD's console, which shows between apps.
     assert "kernel.printk = 3 " in (root / "usr/lib/sysctl.d/gizlet.conf").read_text(), "quiet console sysctl"
     assert (root / "usr/lib/systemd/system/systemd-sysctl.service").exists(), "systemd-sysctl applies sysctl.d"

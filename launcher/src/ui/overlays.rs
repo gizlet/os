@@ -92,6 +92,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::SiteMirror(_)
             | DialogAction::StoreLink(_)
             | DialogAction::StoreInstall { .. }
+            | DialogAction::ConfirmInstall(_)
             | DialogAction::BtConnect(_)
             | DialogAction::BtConfigureRemote(_) => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) => icons::restart(p, icon_x, cy, 26.0, ic),
@@ -109,6 +110,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::BtForget(_)
             | DialogAction::ProfileDelete(_)
             | DialogAction::StoreRemove { .. }
+            | DialogAction::ConfirmDecline(_)
             | DialogAction::Close => icons::cross_circle(p, icon_x, cy, 26.0, ic),
         }
     }
@@ -133,6 +135,9 @@ pub fn dialog(p: &mut Painter, app: &App) {
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
     if matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None)))) {
         chrome::hints(p, app, &[("L/R", app.t(T::SiteRegionJump)), ("B", app.t(T::Back)), ("A", app.t(T::Ok))]);
+    } else if d.buttons.iter().any(|(_, action)| matches!(action, DialogAction::ConfirmDecline(_))) {
+        // An app's install request: B is its Cancel.
+        chrome::hints(p, app, &[("B", app.t(T::Cancel)), ("A", app.t(T::Ok))]);
     } else {
         chrome::hints(p, app, &[("B", app.t(T::Back)), ("A", app.t(T::Ok))]);
     }

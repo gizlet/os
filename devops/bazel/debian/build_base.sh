@@ -2,9 +2,9 @@
 # Runs in the build VM: install the locked Debian packages from /in/debs with
 # mmdebstrap, add the files under /in/files and /in/executables and the symbolic
 # links, enable, disable and mask units, and write a read-only SquashFS to /out.
-# Usage: build_base.sh OUTPUT SUITE "DIRECTORIES" "ENABLE UNITS" "DISABLE UNITS" "MASK UNITS" "PATH:TARGET ..."
+# Usage: build_base.sh OUTPUT SUITE "DIRECTORIES" "ENABLE UNITS" "DISABLE UNITS" "MASK UNITS" "PATH:TARGET ..." ["NAME:ID:HOME ..."]
 set -eu
-out=$1 suite=$2 directories=$3 enable=$4 disable=$5 mask=$6 symlinks=$7
+out=$1 suite=$2 directories=$3 enable=$4 disable=$5 mask=$6 symlinks=$7 accounts=${8-}
 root=/tmp/root
 repo=/tmp/repo
 
@@ -44,6 +44,22 @@ for link in $symlinks; do
     mkdir -p "$root/$(dirname "$path")"
     rm -f "$root/$path"
     ln -s "$target" "$root/$path"
+done
+
+# Users and groups of their own, written as lines so the image stays the same
+# from build to build: useradd would date the shadow entry.
+for account in $accounts; do
+    name=${account%%:*} rest=${account#*:}
+    id=${rest%%:*} home=${rest#*:}
+    if grep -q "^$name:" "$root/etc/passwd" "$root/etc/group" ||
+        cut -d: -f3 "$root/etc/passwd" "$root/etc/group" | grep -qx "$id"; then
+        echo "account $name or ID $id exists already" >&2
+        exit 1
+    fi
+    printf '%s:x:%s:%s::%s:/usr/sbin/nologin\n' "$name" "$id" "$id" "$home" >> "$root/etc/passwd"
+    printf '%s:x:%s:\n' "$name" "$id" >> "$root/etc/group"
+    [ ! -f "$root/etc/shadow" ] || printf '%s:!*:::::::\n' "$name" >> "$root/etc/shadow"
+    [ ! -f "$root/etc/gshadow" ] || printf '%s:!::\n' "$name" >> "$root/etc/gshadow"
 done
 
 [ -z "$enable" ] || chroot "$root" systemctl enable $enable

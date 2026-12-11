@@ -306,6 +306,55 @@ pub fn system_manager() -> Box<dyn Manager> {
     Box::new(Systemd::new())
 }
 
+/// The unit of the service `id`, which `cli` runs from the data root
+/// `prefix`. `device`: Gizlet OS, where a service needs the data partition
+/// and runs as its own user. The unit has no `User=`: systemd resolves it
+/// through NSS, and the read-only base names no app or service user, so
+/// `gizlet service exec` starts as root and drops to the service's user
+/// itself ([`crate::accounts::Credentials::drop_now`]). Its bounding set
+/// holds the `capabilities` it declares that a service may have, and what
+/// that drop needs; it has no ambient capabilities until the drop.
+pub fn unit_file(id: &str, cli: &str, prefix: &str, device: bool, capabilities: &[String]) -> String {
+    let runtime = RUN_DIR.trim_start_matches("/run/");
+    // On Gizlet OS a service needs the data partition, and stops before it at shutdown.
+    let data = if device { "Requires=gizlet-data.service\nConditionPathExists=/run/gizlet-data.ready\n" } else { "" };
+    let bounding = if device {
+        let mut allowed: Vec<&str> = capabilities.iter().map(String::as_str).filter(|c| apps::CAPABILITIES.contains(c)).collect();
+        allowed.sort_unstable();
+        allowed.dedup();
+        allowed.extend(crate::accounts::SERVICE_EXEC_CAPABILITIES);
+        format!("CapabilityBoundingSet={}\n", allowed.join(" "))
+    } else {
+        String::new()
+    };
+    format!(
+        "# Written by gizlet for the service {id}; `gizlet uninstall {id}` removes it.\n\
+         [Unit]\n\
+         Description=Gizlet service {id}\n\
+         After=gizlet-data.service network.target\n\
+         {data}\
+         StartLimitIntervalSec=60\n\
+         StartLimitBurst=5\n\
+         \n\
+         [Service]\n\
+         Type=exec\n\
+         ExecStart={cli} service exec {id}\n\
+         Environment=GIZLET_PREFIX={prefix}\n\
+         {bounding}\
+         Restart=on-failure\n\
+         RestartSec=2\n\
+         TimeoutStopSec=15\n\
+         KillMode=control-group\n\
+         RuntimeDirectory={runtime}/{id}\n\
+         RuntimeDirectoryMode=0700\n\
+         PrivateTmp=yes\n\
+         StandardInput=null\n\
+         StandardOutput=journal\n\
+         StandardError=journal\n\
+         SyslogIdentifier={id}\n"
+    )
+}
+
 /// Characters a path may have to be written into a unit file as it is.
 pub(crate) fn unit_safe(path: &Path) -> Option<&str> {
     let text = path.to_str()?;
@@ -383,44 +432,19 @@ impl Library {
         self.run_dir().join(format!(".restart-{id}"))
     }
 
-    /// The unit that runs the service.
+    /// The unit that runs the service: on Gizlet OS as its own user (see
+    /// [`unit_file`]), with the capabilities it declares and no others.
     pub fn unit_text(&self, id: &str) -> Result<String, String> {
         let cli = cli_path()?;
         let cli = unit_safe(&cli).ok_or_else(|| format!("{} cannot be written into a unit", cli.display()))?;
         let prefix = self.prefix();
         let prefix = unit_safe(prefix).ok_or_else(|| format!("{} cannot be written into a unit", prefix.display()))?;
-        let runtime = RUN_DIR.trim_start_matches("/run/");
-        // On Gizlet OS a service needs the data partition, and stops before it at shutdown.
-        let data = if cfg!(feature = "gizlet-os") {
-            "Requires=gizlet-data.service\nConditionPathExists=/run/gizlet-data.ready\n"
-        } else {
-            ""
-        };
-        Ok(format!(
-            "# Written by gizlet for the service {id}; `gizlet uninstall {id}` removes it.\n\
-             [Unit]\n\
-             Description=Gizlet service {id}\n\
-             After=gizlet-data.service network.target\n\
-             {data}\
-             StartLimitIntervalSec=60\n\
-             StartLimitBurst=5\n\
-             \n\
-             [Service]\n\
-             Type=exec\n\
-             ExecStart={cli} service exec {id}\n\
-             Environment=GIZLET_PREFIX={prefix}\n\
-             Restart=on-failure\n\
-             RestartSec=2\n\
-             TimeoutStopSec=15\n\
-             KillMode=control-group\n\
-             RuntimeDirectory={runtime}/{id}\n\
-             RuntimeDirectoryMode=0700\n\
-             PrivateTmp=yes\n\
-             StandardInput=null\n\
-             StandardOutput=journal\n\
-             StandardError=journal\n\
-             SyslogIdentifier={id}\n"
-        ))
+        // Before the service could run: an ID keeps its user for good.
+        if crate::accounts::enforced() {
+            self.package_uid(id)?;
+        }
+        let capabilities = self.find_service(id).map(|p| p.manifest.capabilities).unwrap_or_default();
+        Ok(unit_file(id, cli, prefix, cfg!(feature = "gizlet-os"), &capabilities))
     }
 
     /// The prefix a written unit runs its service from.
@@ -593,7 +617,7 @@ impl Library {
         }
         self.manager().available().map_err(|e| format!("cannot install the service {id}: {e}"))?;
         let root = self.services_dir();
-        fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+        self.package_folder(&root).map_err(|e| format!("{}: {e}", root.display()))?;
         let dest = root.join(id);
         let old = self.backup_in(&root, id);
         let previous = match dest.exists() {
@@ -998,6 +1022,17 @@ impl Library {
             Ok(cmd) => cmd,
             Err(e) => return e,
         };
+        // On Gizlet OS its unit starts this as root, bounded to the
+        // capabilities it declares and those needed to become its user.
+        if crate::accounts::enforced() {
+            match self.service_user(&package, &runtime) {
+                Ok(user) => {
+                    self.daemon_env(&mut cmd, id);
+                    user.apply(&mut cmd);
+                }
+                Err(e) => return format!("cannot start {id} as its own user: {e}"),
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -1143,11 +1178,19 @@ impl Library {
     /// The command that runs the service's settings program full screen, as
     /// an app runs: in the package folder, with the service's folders as its
     /// unit has them, `GIZLET_LANG` and `GIZLET_SWAP_AB`.
-    pub fn settings_command(&self, package: &App, lang: &str, swap_ab: bool, args: &[String]) -> Result<std::process::Command, String> {
+    /// With `run_as`, it runs as that user, the service's own, which owns its state folder.
+    pub fn settings_command(&self, package: &App, lang: &str, swap_ab: bool, args: &[String], run_as: Option<&crate::accounts::Credentials>) -> Result<std::process::Command, String> {
         let id = package.id();
         let program = package.settings().ok_or_else(|| format!("{id} has no settings program"))?;
         let mut cmd = self.service_command(package, &program, &self.service_runtime(id))?;
         cmd.args(args).env("GIZLET_LANG", lang).env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" });
+        if let Some(user) = run_as {
+            let state = self.service_data(id);
+            if crate::accounts::is_root() {
+                crate::layout::make_dir(&state, user.uid, user.gid, 0o700).map_err(|e| format!("{}: {e}", state.display()))?;
+            }
+            self.run_unprivileged(&mut cmd, id, user).map_err(|e| format!("cannot prepare {id}: {e}"))?;
+        }
         Ok(cmd)
     }
 
@@ -1167,21 +1210,80 @@ impl Library {
         Ok(cmd)
     }
 
+    /// What the daemon of the service `id` runs with besides [`Library::service_command`]'s: its
+    /// own cache, and none of root's own HOME and XDG folders, which `gizlet service exec` has as
+    /// root (see [`crate::accounts::secure_root_env`]).
+    fn daemon_env(&self, cmd: &mut std::process::Command, id: &str) {
+        crate::accounts::clear_root_env(cmd);
+        cmd.env("XDG_CACHE_HOME", self.cache_dir(id));
+    }
+
+    /// The user the service of `package` runs as, its runtime folder, state
+    /// folder and cache made that user's first. Run by `gizlet service exec`
+    /// as root without `CAP_DAC_OVERRIDE` or `CAP_FOWNER`, it changes only
+    /// what that root may: a folder not yet the service's gets it as owner,
+    /// and every boot gives it what is inside ([`crate::layout::prepare`]).
+    fn service_user(&self, package: &App, runtime: &Path) -> Result<crate::accounts::Credentials, String> {
+        let id = package.id();
+        let uid = self.package_uid(id)?;
+        let cache = self.cache_dir(id);
+        if let Some(apps) = cache.parent() {
+            self.package_folder(apps).map_err(|e| format!("{}: {e}", apps.display()))?;
+        }
+        if !cache.is_dir() {
+            fs::create_dir(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+        }
+        for dir in [runtime, &self.service_data(id), &cache] {
+            give_folder(dir, uid).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        Ok(crate::accounts::Credentials::service(uid, &package.manifest.capabilities))
+    }
+
     /// Whether `id` is installed as a service rather than an app.
     pub fn is_service(&self, id: &str) -> bool {
         apps::is_valid_id(id) && !self.apps_dir().join(id).is_dir() && self.services_dir().join(id).is_dir()
     }
 }
 
-/// Creates a folder only its owner can enter, if it does not exist.
+/// Creates a folder only its owner can enter, if it does not exist. One
+/// that exists keeps its mode unless others may enter it, so root without
+/// `CAP_FOWNER` leaves a service's own folder as it is.
 fn private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        if fs::metadata(dir)?.permissions().mode() & 0o7777 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
+}
+
+/// Makes the folder `dir` the user `uid`'s (group the same), unless it is
+/// already: the folder itself, never what a link there points to. A folder
+/// root owns becomes 0700 first, while root may still change its mode.
+fn give_folder(dir: &Path, uid: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::other("not a folder"));
+        }
+        if meta.uid() == uid && meta.gid() == uid {
+            return Ok(());
+        }
+        if meta.uid() == 0 && meta.mode() & 0o7777 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        std::os::unix::fs::lchown(dir, Some(uid), Some(uid))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, uid);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1338,6 +1440,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_unit_never_names_a_user_and_bounds_the_capabilities() {
+        let caps = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let bounding = |unit: &str| unit.lines().filter(|l| l.starts_with("CapabilityBoundingSet=")).map(String::from).collect::<Vec<_>>();
+        // systemd resolves User= through NSS, which names no app or service: gizlet service exec drops to it.
+        let unit = unit_file(A, "/usr/bin/gizlet", "/data", true, &caps(&[]));
+        assert_eq!(bounding(&unit), ["CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN"], "{unit}");
+        for absent in ["User=", "Group=", "DynamicUser", "AmbientCapabilities", "NoNewPrivileges"] {
+            assert!(!unit.contains(absent), "{absent} in {unit}");
+        }
+        let unit = unit_file(A, "/usr/bin/gizlet", "/data", true, &caps(&["CAP_NET_RAW", "CAP_NET_ADMIN"]));
+        assert_eq!(bounding(&unit), ["CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN"], "{unit}");
+        // One installed before the check never gets more than networking.
+        let unit = unit_file(A, "/usr/bin/gizlet", "/data", true, &caps(&["CAP_SYS_ADMIN", "CAP_NET_BIND_SERVICE", "CAP_NET_BIND_SERVICE"]));
+        assert_eq!(bounding(&unit), ["CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN"], "{unit}");
+        // Elsewhere services run as the user who runs the Launcher.
+        let unit = unit_file(A, "/opt/gizlet", "/home/me/gizlet", false, &caps(&["CAP_NET_ADMIN"]));
+        assert!(!unit.contains("User=") && !unit.contains("Capabilit") && !unit.contains("Requires=gizlet-data"), "{unit}");
+        for line in ["ExecStart=/opt/gizlet service exec dev.example.clock", "Environment=GIZLET_PREFIX=/home/me/gizlet",
+                     "RuntimeDirectory=gizlet-services/dev.example.clock", "RuntimeDirectoryMode=0700", "PrivateTmp=yes"] {
+            assert!(unit.lines().any(|l| l == line), "{line} in {unit}");
+        }
+    }
+
+    #[test]
+    fn a_service_daemon_gets_none_of_roots_home_or_xdg_folders() {
+        let dir = temp("svc-daemon-env");
+        let (lib, _units) = library(&dir);
+        lib.install(&service(&dir, A, "0.1.0")).unwrap();
+        let package = lib.find_service(A).unwrap();
+        let runtime = dir.join("runtime");
+        let mut cmd = lib.service_command(&package, &package.entry(), &runtime).unwrap();
+        // As `gizlet service exec` has it, root, after secure_root_env.
+        let (root, _) = crate::accounts::root_env(Path::new(crate::accounts::ROOT_HOME));
+        for (key, value) in &root {
+            if *key != "HOME" {
+                cmd.env(key, value);
+            }
+        }
+        lib.daemon_env(&mut cmd, A);
+        let env: BTreeMap<String, Option<String>> =
+            cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        for (key, value) in &env {
+            assert!(!value.as_deref().is_some_and(|v| v.starts_with(crate::accounts::ROOT_HOME)), "{key}={value:?}");
+        }
+        for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+            assert_eq!(env.get(key), Some(&None), "{key} is taken away, not inherited");
+        }
+        assert_eq!(env["HOME"].as_deref(), Some(lib.service_data(A).to_str().unwrap()), "its HOME is its state");
+        assert_eq!(env["XDG_CACHE_HOME"].as_deref(), Some(lib.cache_dir(A).to_str().unwrap()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_service_without_settings_is_not_installed() {
         let dir = temp("svc-no-settings");
         let (lib, units) = library(&dir);
@@ -1384,7 +1539,7 @@ pub(crate) mod tests {
         let (lib, _units) = library(&dir);
         lib.install(&service(&dir, A, "0.1.0")).unwrap();
         let (package, open) = lib.open_settings(A).unwrap();
-        let cmd = lib.settings_command(&package, "zh-CN", true, &[]).unwrap();
+        let cmd = lib.settings_command(&package, "zh-CN", true, &[], None).unwrap();
         let env: std::collections::BTreeMap<_, _> =
             cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
         assert_eq!(cmd.get_program(), package.dir.join("bin/hello").as_os_str());

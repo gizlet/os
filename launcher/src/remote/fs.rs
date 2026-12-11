@@ -298,14 +298,15 @@ fn stat_of(st: &libc::stat) -> Stat {
     }
 }
 
-/// Gives `name` in `dir` the owner and permissions of `like`, as far as the
-/// filesystem keeps them: a file replaced keeps being executable.
-pub fn take_owner_and_mode(dir: RawFd, name: &str, like: &Stat) {
-    let Ok(name) = c_name(name) else { return };
+/// Gives the open file `fd` the owner and permissions of `like`, as far as the
+/// filesystem keeps them: a file replaced keeps being executable. Through the
+/// descriptor, never a name: an app may swap a name in a folder it can write
+/// for a link to a file of root's.
+pub fn take_owner_and_mode(fd: RawFd, like: &Stat) {
     unsafe {
         // The owner first: changing it may clear set-ID bits.
-        libc::fchownat(dir, name.as_ptr(), like.uid, like.gid, libc::AT_SYMLINK_NOFOLLOW);
-        libc::fchmodat(dir, name.as_ptr(), like.mode as libc::mode_t, 0);
+        libc::fchown(fd, like.uid, like.gid);
+        libc::fchmod(fd, like.mode as libc::mode_t);
     }
 }
 
@@ -374,6 +375,8 @@ pub fn open_at(dir: RawFd, name: impl AsRef<OsStr>, flags: i32) -> io::Result<Ow
 }
 
 /// Creates `name` in `dir` for writing; fails if anything is there already.
+/// In a profile's home it is the home user's, 0660, as apps share it; in an
+/// app's saves or a service's state it is that package's user's.
 pub fn create_new_at(dir: RawFd, name: &str) -> io::Result<File> {
     let name = c_name(name)?;
     let fd = unsafe {
@@ -382,15 +385,96 @@ pub fn create_new_at(dir: RawFd, name: &str) -> io::Result<File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    let file = unsafe { File::from_raw_fd(fd) };
+    if let Some(owner) = owner_of(dir) {
+        owner.give(file.as_raw_fd(), false)?;
+    }
+    Ok(file)
 }
 
+/// Creates the folder `name` in `dir`; in a profile's home it is the home
+/// user's, 2770, and in an app's saves or a service's state that package's user's.
 pub fn mkdir_at(dir: RawFd, name: &str) -> io::Result<()> {
-    let name = c_name(name)?;
-    if unsafe { libc::mkdirat(dir, name.as_ptr(), 0o755) } != 0 {
+    let c = c_name(name)?;
+    if unsafe { libc::mkdirat(dir, c.as_ptr(), 0o755) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    if let Some(owner) = owner_of(dir) {
+        // Opened without following a link: the folder is the apps' to change meanwhile.
+        let made = open_at(dir, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+        owner.give(made.as_raw_fd(), true)?;
+    }
     Ok(())
+}
+
+/// Who what Remote Connection makes in a folder belongs to, on Gizlet OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    /// A profile's home, which every app shares.
+    Home,
+    /// An app's saves or a service's state: its user's.
+    Package(u32),
+}
+
+impl Owner {
+    /// Gives what `fd` is to this owner: the home's with its modes (2770,
+    /// 0660), or a package user's with the mode it was made with.
+    fn give(self, fd: RawFd, dir: bool) -> io::Result<()> {
+        use crate::accounts::{HOME_GID, HOME_UID};
+        let (uid, gid, mode) = match self {
+            Owner::Home => (HOME_UID, HOME_GID, Some(if dir { 0o2770 } else { 0o660 })),
+            Owner::Package(uid) => (uid, uid, None),
+        };
+        if unsafe { libc::fchown(fd, uid, gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if let Some(mode) = mode {
+            if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Who owns what is made in the folder `dir`, whichever path reached it
+/// (`/home`, `/run/gizlet/profile/...` or `/data/profiles/<id>/...`): the
+/// home user inside a profile's home, the package's user inside its saves or
+/// state folder, else nobody but root (`None`). Only on Gizlet OS.
+fn owner_of(dir: RawFd) -> Option<Owner> {
+    if !crate::accounts::enforced() {
+        return None;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let prefix = crate::apps::prefix();
+    let key = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    let mut owners: Vec<((u64, u64), Owner)> = Vec::new();
+    let table = crate::accounts::Table::read(&prefix).unwrap_or_default();
+    for profile in std::fs::read_dir(prefix.join("profiles")).into_iter().flatten().flatten() {
+        owners.extend(key(&profile.path().join("home")).map(|k| (k, Owner::Home)));
+        for kind in ["apps", "services"] {
+            for folder in std::fs::read_dir(profile.path().join(kind)).into_iter().flatten().flatten() {
+                let uid = folder.file_name().to_str().and_then(|id| table.get(id));
+                if let (Some(uid), Some(k)) = (uid, key(&folder.path())) {
+                    owners.push((k, Owner::Package(uid)));
+                }
+            }
+        }
+    }
+    owners.extend(key(Path::new("/home")).map(|k| (k, Owner::Home)));
+    let mut at = open_at(dir, ".", libc::O_DIRECTORY).ok()?;
+    for _ in 0..256 {
+        let here = fstat(at.as_raw_fd()).ok()?;
+        if let Some((_, owner)) = owners.iter().find(|(k, _)| *k == (here.dev, here.ino)) {
+            return Some(*owner);
+        }
+        let up = open_at(at.as_raw_fd(), "..", libc::O_DIRECTORY).ok()?;
+        match fstat(up.as_raw_fd()) {
+            Ok(parent) if (parent.dev, parent.ino) != (here.dev, here.ino) => at = up,
+            _ => return None,
+        }
+    }
+    None
 }
 
 pub fn rename_at(dir: RawFd, from: &str, to: &str) -> io::Result<()> {

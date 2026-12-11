@@ -191,6 +191,11 @@ if ! valid_profile "$profile"; then
         profile=$a$b$c
         new=$profiles/.new-$profile
         mkdir -p "$new/launcher" "$new/apps" "$new/services" "$new/home"
+        # Apps reach only their own folders and the shared home (launcher/src/layout.rs).
+        chmod 0711 "$new" "$new/apps" "$new/services"
+        chmod 0700 "$new/launcher"
+        chown 1000:1000 "$new/home"
+        chmod 2770 "$new/home"
         printf 'name = \ncreated = 0\n' > "$new/profile.ini"
         mv "$new" "$profiles/$profile"
         say "created the profile $profile"

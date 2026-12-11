@@ -174,7 +174,12 @@ strings! {
     StoreService => "后台服务", "Background Service";
     StoreGame => "游戏", "Game";
     StoreApp => "应用", "App";
-    StoreServiceConfirm => "{} 是后台服务：它会以 root 身份运行，现在启动，并在开机时自动启动。", "{} is a background service: it runs as root, starts now and at every boot.";
+    StoreServiceConfirm => "{} 是后台服务：现在启动，并在开机时自动启动。{}", "{} is a background service: it starts now and at every boot.{}";
+    StoreServiceCapabilities => "它需要的权限：{}。", " It needs permission to {}.";
+    StoreServiceNoCapabilities => "它不需要特殊权限。", " It needs no special permissions.";
+    CapNetAdmin => "设置网络（CAP_NET_ADMIN）", "configure the network (CAP_NET_ADMIN)";
+    CapNetBindService => "使用 1024 以下的端口（CAP_NET_BIND_SERVICE）", "listen on ports below 1024 (CAP_NET_BIND_SERVICE)";
+    CapNetRaw => "收发原始网络数据包（CAP_NET_RAW）", "send and receive raw network packets (CAP_NET_RAW)";
     StoreUninstallConfirm => "卸载 {}？它的存档会保留。", "Uninstall {}? Its saves are kept.";
     StoreUninstallServiceConfirm => "卸载服务 {}？它会停止运行，状态和设置会保留。", "Uninstall the service {}? It stops; its state and settings are kept.";
     StoreNoPackage => "没有适合这台掌机的版本", "No version for this handheld";
@@ -597,6 +602,19 @@ strings! {
     ServiceSettings => "打开设置", "Open settings";
     ServiceNeedsUpdate => "需要更新", "Needs an update";
     ServiceNeedsUpdateBody => "这个版本没有设置程序，与当前质子 OS 不兼容。请在商店里更新它。", "This version has no settings program, so it does not work with this Gizlet OS. Update it from the Store.";
+
+    NeedsUpdate => "需要更新", "Needs update";
+    NeedsUpdateOne => "{} 需要更新", "{} needs an update";
+    NeedsUpdateMany => "{} 个程序需要更新：{}", "{} need an update: {}";
+    NeedsUpdateLater => "稍后", "Later";
+    NeedsUpdateBody => "这个版本需要 root 权限，而质子 OS 已不再以 root 运行应用和服务。请更新到 {} 或更高版本。", "This version needs root, which apps and services no longer get on Gizlet OS. Update to {} or later.";
+    NeedsUpdateNoneYet => "{} 还没有新版本，请稍后再试", "{} has no new version yet; try again later";
+
+    ConfirmInstallTitle => "{} 请求安装「{}」{} · {}", "{} wants to install {} {} · {}";
+    ConfirmInstallPrompt => "依次按 {}，再按 A 安装 · B 取消", "Press {}, then A to install · B to cancel";
+    ConfirmInstallWrong => "按键顺序不对，没有安装。{} 在重启前不能再请求安装。", "Wrong sequence: nothing was installed. {} cannot ask to install again until the handheld restarts.";
+    ConfirmInstallQueued => "正在安装 {}", "Installing {}";
+    ConfirmInstallService => "{} 是服务，应用只能请求安装应用", "{} is a service; apps can only ask for apps";
     ServiceStarting => "正在启动", "Starting";
     ServiceStopping => "正在停止", "Stopping";
     ServiceStopped => "已停止", "Stopped";
@@ -705,6 +723,26 @@ impl T {
         }
         out
     }
+}
+
+/// What the Store's confirmation says of the capabilities a service declares:
+/// nothing when gizlet.io does not say, else each, or that it needs none.
+pub fn capabilities_text(lang: Language, capabilities: Option<&[String]>) -> String {
+    let Some(capabilities) = capabilities else { return String::new() };
+    if capabilities.is_empty() {
+        return T::StoreServiceNoCapabilities.get(lang).into();
+    }
+    let named: Vec<&str> = capabilities
+        .iter()
+        .map(|c| match c.as_str() {
+            "CAP_NET_ADMIN" => T::CapNetAdmin.get(lang),
+            "CAP_NET_BIND_SERVICE" => T::CapNetBindService.get(lang),
+            "CAP_NET_RAW" => T::CapNetRaw.get(lang),
+            other => other,
+        })
+        .collect();
+    let joined = named.join(if lang == Language::ZhCn { "、" } else { ", " });
+    T::StoreServiceCapabilities.fmt(lang, &[&joined])
 }
 
 pub fn human_size(bytes: u64) -> String {

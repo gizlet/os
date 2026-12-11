@@ -64,6 +64,8 @@ const STILL_REDRAW_SECONDS: f64 = 1.0;
 const ZOOM: f32 = 1.2;
 
 fn main() {
+    // Root never reads configuration from the apps' home (`~/.asoundrc` and the like).
+    gizlet_launcher::accounts::secure_root_env();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
         None => {}

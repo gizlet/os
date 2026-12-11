@@ -91,6 +91,10 @@ def _debian_base_impl(ctx):
     for path, target in ctx.attr.symlinks.items():
         if path.startswith("/") or ".." in path.split("/") or " " in path + target or ":" in path:
             fail("Invalid symbolic link: %s -> %s" % (path, target))
+    for account in ctx.attr.accounts:
+        fields = account.split(":")
+        if len(fields) != 3 or not fields[0] or not fields[1].isdigit() or not fields[2].startswith("/") or " " in account:
+            fail("Invalid account (NAME:ID:HOME): " + account)
     out = ctx.outputs.out
     krun_action(
         ctx,
@@ -107,6 +111,7 @@ def _debian_base_impl(ctx):
             " ".join(ctx.attr.disable),
             " ".join(ctx.attr.mask),
             " ".join(["%s:%s" % (path, target) for path, target in sorted(ctx.attr.symlinks.items())]),
+            " ".join(ctx.attr.accounts),
         ],
         env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
         cpus = 4,
@@ -123,10 +128,12 @@ debian_base = rule(
 Maintainer scripts run in the build VM, which has the target's architecture.
 `directories` are created, `files` (0644) and `executables` (0755) installed at their root paths,
 `symlinks` replace their root paths with symbolic links to the given targets,
-the `enable` units are enabled, the `disable` units disabled and the `mask` units masked. Host keys and the
-machine ID are removed, so every boot of a card creates its own.
+the `enable` units are enabled, the `disable` units disabled and the `mask` units masked. Each of `accounts`
+adds a user and its group of the same ID that cannot log in. Host keys and the machine ID are removed, so every
+boot of a card creates its own.
 """,
     attrs = KRUN_ATTRS | {
+        "accounts": attr.string_list(doc = "Users to add, each NAME:ID:HOME, with a group of the same name and ID and no login."),
         "debs": attr.label(mandatory = True, allow_files = [".deb"]),
         "directories": attr.string_list(doc = "Root-relative directories to create, such as mount points."),
         "disable": attr.string_list(doc = "Units a package enabled that must not start at boot."),

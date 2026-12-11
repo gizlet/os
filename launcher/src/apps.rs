@@ -135,7 +135,17 @@ pub struct Manifest {
     /// How much memory the app needs: `heavy` ends the app playing in the
     /// background before it starts. Other values mean nothing yet.
     pub memory_tier: Option<String>,
+    /// An app's own root filesystem: a SquashFS image in the package, which
+    /// `gizlet run` mounts read-only at `/run/gizlet-rootfs/<id>` (`GIZLET_ROOTFS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs: Option<String>,
+    /// The kernel capabilities a service needs, each one of [`CAPABILITIES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
+
+/// The capabilities a service may declare: networking only.
+pub const CAPABILITIES: [&str; 3] = ["CAP_NET_ADMIN", "CAP_NET_BIND_SERVICE", "CAP_NET_RAW"];
 
 impl Manifest {
     /// The manifest says the app is heavy: `memory_tier = "heavy"`.
@@ -187,6 +197,55 @@ impl Manifest {
             }
         }
         Ok(self)
+    }
+
+    /// Why the package's `rootfs` or `capabilities` cannot be installed: an
+    /// app's `rootfs` must be a SquashFS image file in the package, under a
+    /// relative path; a service may declare only the capabilities of
+    /// [`CAPABILITIES`], each once. Neither belongs to the other kind.
+    /// `dir` is the unpacked package, when there is one to look in.
+    pub fn privilege_problem(&self, dir: Option<&Path>) -> Option<String> {
+        self.rootfs_problem(dir).or_else(|| self.capabilities_problem())
+    }
+
+    /// Why the package's `rootfs` cannot be mounted; see [`Manifest::privilege_problem`].
+    pub fn rootfs_problem(&self, dir: Option<&Path>) -> Option<String> {
+        let id = &self.id;
+        if let Some(rootfs) = &self.rootfs {
+            if self.kind() == Kind::Service {
+                return Some(format!("{id} is a service, which cannot have its own root filesystem (rootfs)"));
+            }
+            if let Some(problem) = name_problem(rootfs) {
+                return Some(format!("{id}'s root filesystem (rootfs) {rootfs:?} {problem}"));
+            }
+            if let Some(dir) = dir {
+                if !fs::symlink_metadata(dir.join(rootfs)).is_ok_and(|m| m.file_type().is_file()) {
+                    return Some(format!("{id}'s root filesystem (rootfs) {rootfs:?} is not a file in the package"));
+                }
+            }
+        }
+        None
+    }
+
+    /// Why the package's `capabilities` cannot be given; see [`Manifest::privilege_problem`].
+    pub fn capabilities_problem(&self) -> Option<String> {
+        let id = &self.id;
+        if !self.capabilities.is_empty() && self.kind() == Kind::App {
+            return Some(format!("{id} is an app; only services may declare capabilities"));
+        }
+        let mut seen = BTreeSet::new();
+        for capability in &self.capabilities {
+            if !CAPABILITIES.contains(&capability.as_str()) {
+                return Some(format!(
+                    "{id} declares the capability {capability:?}; a service may declare only {}",
+                    CAPABILITIES.join(", ")
+                ));
+            }
+            if !seen.insert(capability) {
+                return Some(format!("{id} declares the capability {capability} twice"));
+            }
+        }
+        None
     }
 
     /// The package's kind; valid once the manifest is parsed.
@@ -415,6 +474,76 @@ impl Library {
         self.profile.join("apps").join(id)
     }
 
+    /// The cache of an app or service that runs as its own user
+    /// (`XDG_CACHE_HOME`): its shader cache and GStreamer registry, for every profile.
+    pub fn cache_dir(&self, id: &str) -> PathBuf {
+        self.device_dir().join("cache/apps").join(id)
+    }
+
+    /// The user the app or service `id` runs as, given one the first time.
+    pub fn package_uid(&self, id: &str) -> Result<u32, String> {
+        let table = crate::accounts::assign(&self.prefix, &[id])?;
+        table.get(id).ok_or_else(|| format!("{id} has no user"))
+    }
+
+    /// Has `cmd`, the app or service `id`, run as `run_as`: with `gizlet`
+    /// from this boot's CLI first in `PATH`, its own cache, and nothing of
+    /// the broker that runs commands for whoever started it.
+    pub(crate) fn run_unprivileged(&self, cmd: &mut std::process::Command, id: &str, run_as: &crate::accounts::Credentials) -> io::Result<()> {
+        let cache = self.prepare_cache(id, run_as.uid, run_as.gid)?;
+        // Root's own XDG folders are not the program's: it gets the defaults, in its HOME.
+        crate::accounts::clear_root_env(cmd);
+        cmd.env("XDG_CACHE_HOME", &cache)
+            .env("PATH", crate::layout::app_path())
+            .env_remove(crate::broker::BROKER_ENV)
+            .env_remove(crate::broker::FOR_ENV);
+        // In the command line, so it holds through the systemd scope an app runs in.
+        if cfg!(target_os = "linux") {
+            *cmd = run_as.wrap(cmd, &std::env::current_exe()?);
+        }
+        Ok(())
+    }
+
+    /// Creates the cache of `id` for `uid`:`gid` (only root changes its owner), under
+    /// `cache/apps/`, which with `cache/` is 0711 as [`Library::package_folder`] makes it.
+    pub(crate) fn prepare_cache(&self, id: &str, uid: u32, gid: u32) -> io::Result<PathBuf> {
+        let cache = self.cache_dir(id);
+        if let Some(apps) = cache.parent() {
+            self.package_folder(apps)?;
+        }
+        if crate::accounts::is_root() {
+            crate::layout::make_dir(&cache, uid, gid, 0o700)?;
+        } else {
+            fs::create_dir_all(&cache)?;
+        }
+        Ok(cache)
+    }
+
+    /// Creates the folder of installed packages `dir` with its parents. Those
+    /// it creates from `device/` down are 0711, as card-tool makes them, and
+    /// on Gizlet OS those there already become root's and 0711: programs
+    /// without root pass through them to their package and Runtime, but
+    /// cannot list them.
+    pub(crate) fn package_folder(&self, dir: &Path) -> io::Result<()> {
+        let device = self.device_dir();
+        let mut missing: Vec<&Path> = dir.ancestors().take_while(|a| !a.is_dir()).collect();
+        missing.reverse();
+        for folder in missing {
+            match fs::create_dir(folder) {
+                Ok(()) if folder.starts_with(&device) => crate::accounts::set_mode(folder, 0o711)?,
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if crate::accounts::enforced() {
+            for folder in dir.ancestors().take_while(|a| a.starts_with(&device)) {
+                crate::layout::fix_dir(folder, 0, 0, 0o711)?;
+            }
+        }
+        Ok(())
+    }
+
     /// When each app last ran in the current profile, for the shelf's order.
     fn played_path(&self) -> PathBuf {
         self.profile.join("launcher/recent.ini")
@@ -635,7 +764,7 @@ impl Library {
     /// The library lock, waiting for it.
     pub(crate) fn lock_waiting(&self) -> Result<Lock, String> {
         let apps = self.apps_dir();
-        fs::create_dir_all(&apps).map_err(|e| format!("{}: {e}", apps.display()))?;
+        self.package_folder(&apps).map_err(|e| format!("{}: {e}", apps.display()))?;
         self.lock(true).ok_or_else(|| format!("cannot lock {}", apps.display()))
     }
 
@@ -775,6 +904,13 @@ impl Library {
         }
         if let Some(problem) = loader_problem(&manifest, staging) {
             return Err(problem);
+        }
+        if let Some(problem) = manifest.privilege_problem(Some(staging)) {
+            return Err(problem);
+        }
+        // Its user, before anything could run it: an ID keeps its UID for good.
+        if crate::accounts::enforced() {
+            self.package_uid(&manifest.id)?;
         }
         if manifest.kind() == Kind::Service {
             return self.install_service(&manifest, staging);
@@ -1079,16 +1215,18 @@ pub fn unpack(package: &Path, dest: &Path) -> Result<Manifest, String> {
         Some(_) => {}
     }
 
-    fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    // Folders are 0755 whatever the umask: programs without root read their package.
+    let mut made = BTreeSet::new();
+    package_dir(dest, dest, &mut made).map_err(|e| format!("{}: {e}", dest.display()))?;
     let mut sums = BTreeMap::new();
     for e in &list {
         let path = dest.join(&e.name);
         if e.dir {
-            fs::create_dir_all(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            package_dir(dest, &path, &mut made).map_err(|err| format!("{}: {err}", path.display()))?;
             continue;
         }
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+            package_dir(dest, parent, &mut made).map_err(|err| format!("{}: {err}", parent.display()))?;
         }
         // The local header: its own name and extra field lengths lead to the data.
         let mut local = [0u8; 30];
@@ -1164,6 +1302,21 @@ pub fn unpack(package: &Path, dest: &Path) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
+/// Creates the package folder `dir` and those above it inside `top`, each
+/// 0755; `made` remembers the ones done.
+fn package_dir(top: &Path, dir: &Path, made: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+    if made.contains(dir) {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    for folder in dir.ancestors().take_while(|a| a.starts_with(top)) {
+        if made.insert(folder.to_path_buf()) {
+            crate::accounts::set_mode(folder, 0o755)?;
+        }
+    }
+    Ok(())
+}
+
 /// Gizlet runtime 1 brings glibc's loader only, so a musl package's entry
 /// in `dir` must be static.
 fn loader_problem(m: &Manifest, dir: &Path) -> Option<String> {
@@ -1195,10 +1348,14 @@ pub fn needs_loader(path: &Path) -> bool {
 
 /// The command that runs `app` with the Gizlet app environment: its folder as
 /// the working directory, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR`, `GIZLET_LANG`
-/// and `GIZLET_SWAP_AB`.
-pub fn command(library: &Library, app: &App, lang: &str, swap_ab: bool, args: &[String]) -> io::Result<std::process::Command> {
+/// and `GIZLET_SWAP_AB`. With `run_as`, the app runs as that user, which
+/// owns its save folder (0700), as on Gizlet OS.
+pub fn command(library: &Library, app: &App, lang: &str, swap_ab: bool, args: &[String], run_as: Option<&crate::accounts::Credentials>) -> io::Result<std::process::Command> {
     let saves = library.saves(app.id());
     fs::create_dir_all(&saves)?;
+    if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
+        crate::layout::make_dir(&saves, user.uid, user.gid, 0o700)?;
+    }
     let mut cmd = entry_command(library, &app.entry())?;
     cmd.args(args)
         .current_dir(&app.dir)
@@ -1207,6 +1364,11 @@ pub fn command(library: &Library, app: &App, lang: &str, swap_ab: bool, args: &[
         .env("GIZLET_SAVE_DIR", &saves)
         .env("GIZLET_LANG", lang)
         .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" });
+    if let Some(user) = run_as {
+        // The profile's shared home, as before: root's own is somewhere else (`accounts::ROOT_HOME`).
+        cmd.env("HOME", "/home");
+        library.run_unprivileged(&mut cmd, app.id(), user)?;
+    }
     Ok(cmd)
 }
 
@@ -1235,7 +1397,8 @@ pub(crate) fn entry_command(library: &Library, entry: &Path) -> io::Result<std::
     let mut cmd = std::process::Command::new(entry);
     cmd.env_remove(crate::sites::MIRROR_ENV);
     if cfg!(target_os = "linux") {
-        if cfg!(feature = "gizlet-os") {
+        // Only root routes the sound; a service without root starts with the route as it is.
+        if cfg!(feature = "gizlet-os") && crate::accounts::is_root() {
             let _ = crate::bluetooth::sync_audio_output_if_needed(&library.device_dir());
         }
         let runtime = library.device_dir().join("runtime");
@@ -1515,6 +1678,63 @@ pub(crate) mod tests {
         assert!(with(Some("heavy")).heavy());
         assert!(!with(Some("light")).heavy());
         assert!(!with(None).heavy(), "older manifests have no memory_tier");
+    }
+
+    #[test]
+    fn rootfs_and_capabilities_are_checked_at_install() {
+        let dir = temp("privileges");
+        let (lib, _units) = crate::services::tests::library(&dir);
+        let with = |id: &str, kind: &str, extra: serde_json::Value| {
+            let mut m: serde_json::Value = serde_json::from_str(&manifest_v(id, Some(2), Some(kind))).unwrap();
+            m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            m.to_string()
+        };
+        let refused = |m: String, extra: &[(&str, &[u8], u32)]| lib.install(&package(&dir, &m, extra)).unwrap_err();
+        let service = |caps: serde_json::Value| with("dev.example.net", "service", serde_json::json!({ "capabilities": caps }));
+        let err = refused(service(serde_json::json!(["CAP_SYS_ADMIN"])), &[]);
+        assert!(err.contains("declares the capability \"CAP_SYS_ADMIN\"") && err.contains("CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, CAP_NET_RAW"), "{err}");
+        assert!(refused(service(serde_json::json!(["CAP_NET_RAW", "CAP_NET_RAW"])), &[]).contains("twice"));
+        assert!(refused(with("dev.example.app", "app", serde_json::json!({ "capabilities": ["CAP_NET_RAW"] })), &[]).contains("only services"));
+        assert!(refused(with("dev.example.net", "service", serde_json::json!({ "rootfs": "root.sqfs" })), &[("root.sqfs", b"sqsh", 0o100644)])
+            .contains("cannot have its own root filesystem"));
+        let app = |rootfs: &str| with("dev.example.app", "app", serde_json::json!({ "rootfs": rootfs }));
+        assert!(refused(app("missing.sqfs"), &[]).contains("is not a file in the package"));
+        assert!(refused(app("../outside.sqfs"), &[]).contains(".."));
+        assert!(refused(app("bin"), &[]).contains("is not a file"), "a folder is not an image");
+        assert!(lib.scan().is_empty() && !lib.services_dir().join("dev.example.net").exists(), "nothing refused was installed");
+        // What may be declared installs, and is kept in the manifest.
+        let installed = lib.install(&package(&dir, &service(serde_json::json!(["CAP_NET_ADMIN", "CAP_NET_RAW"])), &[])).unwrap();
+        assert_eq!(installed.manifest.capabilities, ["CAP_NET_ADMIN", "CAP_NET_RAW"]);
+        let installed = lib.install(&package(&dir, &app("runtime/root.sqfs"), &[("runtime/root.sqfs", b"sqsh", 0o100644)])).unwrap();
+        assert_eq!(installed.manifest.rootfs.as_deref(), Some("runtime/root.sqfs"));
+        assert!(installed.manifest.rootfs_problem(Some(&installed.dir)).is_none());
+        // Without either, as every package before them.
+        assert!(Manifest::parse(&manifest("dev.example.plain", &device_target())).unwrap().privilege_problem(None).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_folders_are_readable_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("modes");
+        let lib = Library::new(dir.join("prefix"));
+        let pkg = package(&dir, &manifest("dev.example.modes", &device_target()), &[("assets/deep/a.txt", b"a", 0o100600)]);
+        let old = unsafe { libc::umask(0o077) };
+        let installed = lib.install(&pkg);
+        unsafe { libc::umask(old) };
+        let app = installed.unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        for folder in [app.dir.clone(), app.dir.join("bin"), app.dir.join("assets"), app.dir.join("assets/deep")] {
+            assert_eq!(mode(&folder), 0o755, "{}", folder.display());
+        }
+        assert_eq!(mode(&app.dir.join("assets/deep/a.txt")), 0o644);
+        assert_eq!(mode(&app.entry()), 0o755);
+        // The folders that hold packages, made by the install, only let programs pass through.
+        for folder in [lib.device_dir().join("packages"), lib.apps_dir()] {
+            assert_eq!(mode(&folder), 0o711, "{}", folder.display());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

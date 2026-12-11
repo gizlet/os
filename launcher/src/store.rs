@@ -60,6 +60,8 @@ const CACHE_LIMIT: u64 = 32 * 1024 * 1024;
 /// across restarts) and thereafter at most once per 4 MiB of newly cached Store art.
 const PRUNE_EVERY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
+/// In the Store's folder: the minimums the last update check named ([`Store::minimums`]).
+const MINIMUMS: &str = "unprivileged.json";
 
 static IMAGE_BYTES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(PRUNE_EVERY_BYTES);
 
@@ -305,6 +307,10 @@ pub struct Summary {
     /// What each channel offers; the lists say so when they are asked for dev too.
     #[serde(default)]
     pub channels: Option<Channels>,
+    /// A service's declared kernel capabilities, when gizlet.io says; the
+    /// confirmation before installing it lists them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 fn app_kind() -> String {
@@ -589,11 +595,45 @@ pub struct UpdateStatus {
     /// The channel it was asked on, which the server echoes; servers before 2.5 do not.
     #[serde(default)]
     pub channel: Option<Channel>,
+    /// The lowest version of it that runs without root, for gizlets that needed root before
+    /// Gizlet OS ran apps and services as their own users; servers that do not know say nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_unprivileged: Option<String>,
+}
+
+/// The lowest version of an installed gizlet that runs without root, as the last update check
+/// named it, and the Store entry it was named for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Minimum {
+    pub repo: String,
+    pub version: String,
+}
+
+/// Whether a gizlet at version `installed` needs an update to run without root: it is below
+/// `min_unprivileged`, compared as [`compare_versions`] does.
+pub fn needs_update(installed: &str, min_unprivileged: Option<&str>) -> bool {
+    min_unprivileged.map(str::trim).is_some_and(|min| !min.is_empty() && compare_versions(installed, min) == std::cmp::Ordering::Less)
+}
+
+/// The minimums an update check named, by app or service ID.
+pub fn minimums_of(statuses: &[UpdateStatus]) -> BTreeMap<String, Minimum> {
+    statuses
+        .iter()
+        .filter_map(|status| {
+            let version = status.min_unprivileged.as_deref()?.trim();
+            (!version.is_empty()).then(|| (status.id.clone(), Minimum { repo: status.repo.clone(), version: version.to_owned() }))
+        })
+        .collect()
 }
 
 impl UpdateStatus {
     pub fn has_update(&self) -> bool {
         self.status == "update" && self.package.is_some()
+    }
+
+    /// The installed version is below the lowest one that runs without root.
+    pub fn needs_update(&self) -> bool {
+        needs_update(&self.installed, self.min_unprivileged.as_deref())
     }
 
     /// The update goes back to an older, stable release.
@@ -897,7 +937,7 @@ impl Store {
     /// The package to install from `repo`, and the channel it is on: `channel` when named; else the
     /// one recorded for what is installed from it, else stable, or dev for a gizlet that has only
     /// development releases.
-    fn offer_on(&self, repo: &str, channel: Option<Channel>) -> Result<(Offer, Channel), Error> {
+    pub fn offer_on(&self, repo: &str, channel: Option<Channel>) -> Result<(Offer, Channel), Error> {
         let recorded = self.origins().into_values().find(|o| o.repo.eq_ignore_ascii_case(repo)).map(|o| o.channel);
         if let Some(channel) = channel.or(recorded) {
             return Ok((self.offer(repo, channel)?, channel));
@@ -912,6 +952,16 @@ impl Store {
             }
             offer => Ok((offer?, Channel::Stable)),
         }
+    }
+
+    /// What installing the gizlet an app asked for installs: `link`, its key or a short link, from
+    /// the development releases when the version the person confirmed is one, else from the channel
+    /// an install chooses (see `offer_on`).
+    pub fn offer_requested(&self, link: &str, version: &str, channel: Option<Channel>) -> Result<(Offer, Channel), Error> {
+        let repo = if is_repo(link) { link.to_owned() } else { self.resolve(link)? };
+        // The channel the request kept; requests left before it was kept say it by their version.
+        let channel = channel.or((Channel::of(version) == Channel::Dev).then_some(Channel::Dev));
+        self.offer_on(&repo, channel)
     }
 
     /// Installs or updates what `repo` holds, an app or a service, from its channel (see `offer_on`).
@@ -1355,7 +1405,23 @@ impl Store {
         if changed {
             self.write_origins(&current).map_err(other)?;
         }
+        // Kept for the tiles' Needs update badges until the next check, offline and across restarts.
+        if let Err(error) = self.write_minimums(&minimums_of(&statuses)) {
+            eprintln!("gizlet store: cannot keep the minimum versions: {error}");
+        }
         Ok(statuses)
+    }
+
+    /// The lowest versions that run without root, by app or service ID, as the last update check named them.
+    pub fn minimums(&self) -> BTreeMap<String, Minimum> {
+        fs::read(self.dir.join(MINIMUMS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn write_minimums(&self, minimums: &BTreeMap<String, Minimum>) -> std::io::Result<()> {
+        if minimums.is_empty() && !self.dir.join(MINIMUMS).exists() {
+            return Ok(());
+        }
+        write_atomic(&self.dir.join(MINIMUMS), &serde_json::to_vec_pretty(minimums).unwrap_or_default())
     }
 
     /// Origins of the apps installed from the Store, by app ID.
@@ -2338,6 +2404,54 @@ mod tests {
     }
 
     #[test]
+    fn updates_name_the_lowest_version_that_runs_without_root() {
+        let parse = |json: &str| -> Vec<UpdateStatus> {
+            #[derive(Deserialize)]
+            struct Answer {
+                gizlets: Vec<UpdateStatus>,
+            }
+            serde_json::from_str::<Answer>(json).unwrap().gizlets
+        };
+        let statuses = parse(r#"{"gizlets": [
+            {"repo": "github.com/gizlet/retroarch", "repository_id": 1, "id": "io.gizlet.retroarch", "installed": "1.19.0", "status": "update",
+             "version": "1.20.0", "tag": "v1.20.0", "min_unprivileged": "1.20.0"},
+            {"repo": "github.com/gizlet/overeaten", "repository_id": 2, "id": "io.gizlet.overeaten", "installed": "0.3.1", "status": "current"},
+            {"repo": "github.com/gizlet/ppsspp", "repository_id": 3, "id": "io.gizlet.ppsspp", "installed": "1.18.0", "status": "current",
+             "min_unprivileged": null},
+            {"repo": "github.com/gizlet/browser", "repository_id": 4, "id": "io.gizlet.browser", "installed": "0.5.0", "status": "current",
+             "min_unprivileged": " "}
+        ]}"#);
+        assert_eq!(statuses[0].min_unprivileged.as_deref(), Some("1.20.0"));
+        assert!(statuses[0].needs_update());
+        // Without the field, as from servers that do not know, or null or blank: nothing needs it.
+        assert!(statuses[1..].iter().all(|s| !s.needs_update()));
+        assert_eq!(statuses[1].min_unprivileged, None);
+        let minimums = minimums_of(&statuses);
+        assert_eq!(minimums.len(), 1);
+        assert_eq!(minimums["io.gizlet.retroarch"], Minimum { repo: "github.com/gizlet/retroarch".into(), version: "1.20.0".into() });
+        // Written back as it came, for the job service; left out when there is none.
+        let written = serde_json::to_value(&statuses[0]).unwrap();
+        assert_eq!(written["min_unprivileged"], "1.20.0");
+        assert!(serde_json::to_value(&statuses[1]).unwrap().get("min_unprivileged").is_none());
+    }
+
+    #[test]
+    fn a_gizlet_below_its_minimum_needs_an_update() {
+        // Below, equal and above, as the Store's compareVersions orders them.
+        assert!(needs_update("1.19.0", Some("1.20.0")));
+        assert!(!needs_update("1.20.0", Some("1.20.0")));
+        assert!(!needs_update("1.21.3", Some("1.20.0")));
+        assert!(!needs_update("v1.20", Some("1.20.0")), "a leading v and missing parts compare as equal");
+        // A development release of the minimum is still below it; one of a later version is not.
+        assert!(needs_update("1.20.0-dev.5", Some("1.20.0")));
+        assert!(!needs_update("1.20.1-dev.1", Some("1.20.0")));
+        assert!(needs_update("1.20.4.4", Some("1.20.4.10")));
+        // Nothing named, or nothing in it: nothing needs an update.
+        assert!(!needs_update("0.0.1", None));
+        assert!(!needs_update("0.0.1", Some("")));
+    }
+
+    #[test]
     fn an_update_for_the_channel_followed_before_a_switch_is_refused_under_the_lock() {
         use crate::apps::tests::{manifest, package, temp};
         let dir = temp("store-channel-race");
@@ -2453,7 +2567,8 @@ mod tests {
 
     #[test]
     fn first_download_in_process_prunes_persistent_cache_then_throttles() {
-        let dir = std::env::temp_dir().join(format!("gizlet-store-prune-{}", std::process::id()));
+        // Its own folder: prunes_the_least_recently_used runs beside it.
+        let dir = std::env::temp_dir().join(format!("gizlet-store-prune-first-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.png"), vec![0u8; 64]).unwrap();

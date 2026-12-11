@@ -25,6 +25,7 @@ use gizlet_launcher::bt_remote::{
     BtRemoteClient, DaemonCommand, DaemonEvent,
 };
 use gizlet_launcher::cast::{CastAudioMode, CastDevice, CastPhase, CastQuality};
+use gizlet_launcher::confirm;
 use gizlet_launcher::inbox;
 use gizlet_launcher::network::{self, Kind as LinkKind};
 use gizlet_launcher::ota::{self, jobs};
@@ -103,6 +104,8 @@ impl Page {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeRow {
+    /// The banner of the gizlets that need an update, above the favorites, while it shows.
+    Banner,
     Tiles,
     Buttons,
 }
@@ -505,7 +508,73 @@ pub enum DialogAction {
     PrintCancel(u32),
     /// Ends the session of the computer or browser with this id.
     RemoteDisconnect(String),
+    /// Install what an app asked for, in this request file.
+    ConfirmInstall(PathBuf),
+    /// Do not; the request goes.
+    ConfirmDecline(PathBuf),
     Close,
+}
+
+/// Installs apps asked for, waiting for an answer in [`confirm::queue_dir`].
+pub struct ConfirmUi {
+    dir: PathBuf,
+    /// When the queue was last read.
+    read: f64,
+    /// The requests asked about already, or installing once accepted: not asked again.
+    asked: std::collections::HashSet<PathBuf>,
+    /// The request the dialog shows, with the sequence it asks for (see [`confirm::Sequence`]).
+    challenge: Option<Challenge>,
+}
+
+/// The sequence the open request dialog asks for.
+struct Challenge {
+    path: PathBuf,
+    requester_id: String,
+    requester_name: String,
+    sequence: confirm::Sequence,
+    /// What was held at the last frame: a direction counts when it goes down, not as it repeats.
+    held: Vec<Action>,
+}
+
+/// Home's banner of the installed gizlets below the lowest version that runs without root,
+/// shown once a boot, and the update check that finds them.
+#[derive(Default)]
+pub struct NeedsUpdateUi {
+    /// Where this boot records what it did; None on a computer, where every start is a boot.
+    boot: Option<PathBuf>,
+    /// An earlier Launcher of this boot showed the banner.
+    shown_before: bool,
+    /// This Launcher showed it and recorded so.
+    shown: bool,
+    /// Put away, with B or Update All.
+    pub dismissed: bool,
+    /// An update check succeeded this boot.
+    checked: bool,
+    /// When this Launcher last started one.
+    tried: Option<f64>,
+    /// Update All waits for the update check to know the updates.
+    queue_when_checked: bool,
+}
+
+const NEEDS_UPDATE_SHOWN: &str = "needs-update-shown";
+const UPDATES_CHECKED: &str = "updates-checked";
+/// The simulated service with `GIZLET_FAKE_DEVICES=1` that needs an update, and its minimum.
+const SIMULATED_OLD_SERVICE: (&str, &str) = ("dev.example.clock-sync", "1.1.0");
+
+impl NeedsUpdateUi {
+    fn new(prefix: &std::path::Path) -> Self {
+        let boot = (cfg!(feature = "gizlet-os") && prefix == std::path::Path::new(profiles::DATA_ROOT))
+            .then(|| PathBuf::from("/run/gizlet/launcher"));
+        let marked = |name: &str| boot.as_ref().is_some_and(|dir| dir.join(name).exists());
+        NeedsUpdateUi { shown_before: marked(NEEDS_UPDATE_SHOWN), checked: marked(UPDATES_CHECKED), boot, ..Self::default() }
+    }
+
+    fn mark(&self, name: &str) {
+        let Some(dir) = &self.boot else { return };
+        if let Err(error) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), b"")) {
+            eprintln!("Gizlet launcher: cannot record {name} for this boot: {error}");
+        }
+    }
 }
 
 pub struct Dialog {
@@ -990,6 +1059,8 @@ const INBOX_REFRESH: f64 = 1.0;
 /// How long stars that could not be saved wait before the next try.
 const STARS_RETRY_SECONDS: f64 = 60.0;
 /// How long Home shows the summary once the changes are made.
+/// How often the Launcher looks for installs apps asked for.
+const CONFIRM_REFRESH: f64 = 2.0;
 const INBOX_SUMMARY_SECONDS: f64 = 12.0;
 
 /// What Home's banner says about the changes from a computer.
@@ -1274,6 +1345,8 @@ pub struct App {
     /// What plays in the background, from the system UI service.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub now_playing: now_playing::NowPlayingUi,
+    confirm: ConfirmUi,
+    pub needs_update: NeedsUpdateUi,
 }
 
 impl App {
@@ -1505,6 +1578,8 @@ impl App {
             profile_editor: None,
             kids_adjust: None,
             now_playing: now_playing::NowPlayingUi::start(),
+            confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default(), challenge: None },
+            needs_update: NeedsUpdateUi::new(&prefix),
         };
         // Stars the inbox left while the Launcher was not running, before Home is laid out.
         app.take_inbox_stars();
@@ -1916,6 +1991,245 @@ impl App {
         self.store.channel_of(id) == Some(gizlet_launcher::store::Channel::Dev)
     }
 
+    /// The lowest version that runs without root, when the installed `package` is below it and
+    /// needs an update; none in kids mode, which has no Store.
+    pub fn needs_update(&self, package: &apps::App) -> Option<&str> {
+        if self.kids {
+            return None;
+        }
+        if self.services.simulated && package.id() == SIMULATED_OLD_SERVICE.0 {
+            return Some(SIMULATED_OLD_SERVICE.1);
+        }
+        self.store.below_minimum(package.id(), &package.manifest.version)
+    }
+
+    /// [`App::needs_update`] by ID, for a Store card: the installed app or service with that ID.
+    pub fn needs_update_id(&self, id: &str) -> bool {
+        let services = self.installed_services().iter().map(|service| &service.package);
+        self.apps.iter().chain(services).find(|package| package.id() == id).is_some_and(|package| self.needs_update(package).is_some())
+    }
+
+    /// The installed apps, then services, that need an update to run without root.
+    pub fn needing_update(&self) -> Vec<&apps::App> {
+        let services = self.installed_services().iter().map(|service| &service.package);
+        self.apps.iter().chain(services).filter(|package| self.needs_update(package).is_some()).collect()
+    }
+
+    /// Home's banner shows: gizlets need an update, and it was not shown earlier this boot or
+    /// put away since. The banner of the changes from a computer, which shows for a short while,
+    /// goes first.
+    pub fn needs_update_banner(&self) -> bool {
+        !self.kids
+            && !self.needs_update.shown_before
+            && !self.needs_update.dismissed
+            && self.inbox_banner().is_none()
+            && !self.needing_update().is_empty()
+    }
+
+    /// What Home's banner says: how many need an update, and which.
+    pub fn needs_update_text(&self) -> String {
+        let needing = self.needing_update();
+        let lang = self.lang_code();
+        let names: Vec<&str> = needing.iter().map(|package| package.manifest.name_for(lang)).collect();
+        match names.as_slice() {
+            [one] => T::NeedsUpdateOne.fmt(self.lang(), &[one]),
+            _ => {
+                let separator = if self.lang() == Language::ZhCn { "、" } else { ", " };
+                T::NeedsUpdateMany.fmt(self.lang(), &[&names.len().to_string(), &names.join(separator)])
+            }
+        }
+    }
+
+    /// The row Home's focus goes to off the banner.
+    fn home_row_below_banner(&self) -> HomeRow {
+        if self.favorites().is_empty() { HomeRow::Buttons } else { HomeRow::Tiles }
+    }
+
+    /// Checks the Store's updates once a boot, as soon as the handheld is online, so Home and the
+    /// tiles know which gizlets need an update; records that the banner showed.
+    fn update_needs_update(&mut self) {
+        if self.home_row == HomeRow::Banner && !self.needs_update_banner() {
+            self.home_row = self.home_row_below_banner();
+        }
+        if !self.needs_update.shown && self.page() == Page::Home && self.needs_update_banner() {
+            self.needs_update.shown = true;
+            self.needs_update.mark(NEEDS_UPDATE_SHOWN);
+        }
+        if self.store.checked && !self.needs_update.checked {
+            self.needs_update.checked = true;
+            self.needs_update.mark(UPDATES_CHECKED);
+        }
+        if self.needs_update.queue_when_checked && !self.store.checking {
+            self.needs_update.queue_when_checked = false;
+            if self.store.checked {
+                self.queue_needing_update();
+            } else {
+                self.toast(self.t(T::StoreOffline));
+            }
+        }
+        let online = self.snapshot.as_ref().is_some_and(|snapshot| !snapshot.network.is_empty() && !snapshot.simulated);
+        let due = self.needs_update.tried.is_none_or(|tried| self.time - tried >= 60.0);
+        if cfg!(feature = "gizlet-os") && !self.kids && !self.needs_update.checked && !self.store.checking && online && due {
+            self.needs_update.tried = Some(self.time);
+            self.store.check_updates();
+        }
+    }
+
+    /// Home's Update All: queues the updates of every gizlet that needs one, once the update
+    /// check knows them, and puts the banner away.
+    fn update_needing(&mut self) {
+        self.needs_update.dismissed = true;
+        self.home_row = self.home_row_below_banner();
+        self.ui_sound(Sfx::Confirm);
+        if self.store.checked {
+            self.queue_needing_update();
+        } else {
+            self.needs_update.queue_when_checked = true;
+            if !self.store.checking {
+                self.store.check_updates();
+            }
+            self.toast(self.t(T::OtaChecking));
+        }
+    }
+
+    fn queue_needing_update(&mut self) {
+        let needing: Vec<(String, String)> = self.needing_update().iter()
+            .map(|package| (package.id().to_owned(), package.manifest.name_for(self.lang_code()).to_owned()))
+            .collect();
+        let ids: Vec<&str> = needing.iter().map(|(id, _)| id.as_str()).collect();
+        let (queued, without) = self.store.upgrade_ids(&ids, self.lang_code());
+        match queued {
+            Ok(1) => self.toast(self.t(T::StoreUpdateQueued)),
+            Ok(queued) if queued > 1 => self.toast(T::StoreUpdatesQueued.fmt(self.lang(), &[&queued.to_string()])),
+            Ok(_) => {}
+            Err(error) => self.toast(store_error(self.lang(), &error)),
+        }
+        if !without.is_empty() {
+            let separator = if self.lang() == Language::ZhCn { "、" } else { ", " };
+            let names: Vec<&str> = needing.iter().filter(|(id, _)| without.contains(id)).map(|(_, name)| name.as_str()).collect();
+            self.toast(T::NeedsUpdateNoneYet.fmt(self.lang(), &[&names.join(separator)]));
+        }
+    }
+
+    /// Asks about the installs apps left for the Launcher where there was no overlay to ask on,
+    /// one dialog at a time; in kids mode, which installs nothing, they are refused.
+    fn update_confirm(&mut self) {
+        if self.time - self.confirm.read < CONFIRM_REFRESH {
+            return;
+        }
+        self.confirm.read = self.time;
+        let pending = confirm::pending(&self.confirm.dir);
+        self.confirm.asked.retain(|path| pending.iter().any(|p| &p.path == path));
+        if self.kids {
+            for request in &pending {
+                let _ = confirm::forget(&request.path);
+            }
+            return;
+        }
+        if self.dialog.is_some() || self.keyboard.is_some() || self.launching.is_some() {
+            return;
+        }
+        // An app that answered wrongly this boot is not asked for.
+        for request in pending.iter().filter(|p| confirm::locked_out(&self.confirm.dir, &p.request.requester_id)) {
+            let _ = confirm::forget(&request.path);
+        }
+        let Some(next) = pending
+            .into_iter()
+            .find(|p| !self.confirm.asked.contains(&p.path) && !confirm::locked_out(&self.confirm.dir, &p.request.requester_id))
+        else {
+            return;
+        };
+        // Drawn for this request alone: an app can inject presses but cannot see the screen.
+        let sequence = match confirm::Sequence::draw() {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                eprintln!("Gizlet launcher: no random sequence to confirm an install: {error}");
+                return;
+            }
+        };
+        self.confirm.asked.insert(next.path.clone());
+        let r = &next.request;
+        let version = if r.version.starts_with('v') { r.version.clone() } else { format!("v{}", r.version) };
+        let size = human_size(r.size_bytes);
+        let title = format!(
+            "{} {}",
+            T::ConfirmInstallTitle.fmt(self.lang(), &[&r.requester_name, &r.target_name, &version, &size]),
+            T::ConfirmInstallPrompt.fmt(self.lang(), &[&sequence.arrows()])
+        );
+        self.confirm.challenge = Some(Challenge {
+            path: next.path.clone(),
+            requester_id: r.requester_id.clone(),
+            requester_name: r.requester_name.clone(),
+            sequence,
+            held: Vec::new(),
+        });
+        let buttons = vec![
+            (self.t(T::StoreInstall).into(), DialogAction::ConfirmInstall(next.path.clone())),
+            (self.t(T::Cancel).into(), DialogAction::ConfirmDecline(next.path)),
+        ];
+        // The sequence, then A, installs and B cancels, as on the bar above an app.
+        self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+        self.ui_sound(Sfx::Confirm);
+    }
+
+    /// Reads the presses for an app's install request while its dialog shows; true when it does.
+    /// Only its sequence, then A, installs; B or Home cancels; anything else declines and keeps
+    /// the app from asking again until the next boot (see [`confirm::Sequence`]).
+    fn confirm_input(&mut self, input: &Input) -> bool {
+        let Some(challenge) = self.confirm.challenge.as_mut() else { return false };
+        let showing = matches!(self.dialog.as_ref().and_then(|d| d.buttons.first()), Some((_, DialogAction::ConfirmInstall(path))) if *path == challenge.path);
+        if !showing {
+            self.confirm.challenge = None;
+            return false;
+        }
+        let mut step = confirm::Step::Next;
+        for &action in &input.pressed {
+            let key = match action {
+                // A held direction repeats; only going down counts.
+                Action::Up | Action::Down | Action::Left | Action::Right if challenge.held.contains(&action) => continue,
+                Action::Up => confirm::Key::Dir(confirm::Direction::Up),
+                Action::Down => confirm::Key::Dir(confirm::Direction::Down),
+                Action::Left => confirm::Key::Dir(confirm::Direction::Left),
+                Action::Right => confirm::Key::Dir(confirm::Direction::Right),
+                Action::A => confirm::Key::A,
+                Action::B => confirm::Key::B,
+                Action::Home => confirm::Key::Home,
+                Action::VolumeUp | Action::VolumeDown => continue,
+                _ => confirm::Key::Other,
+            };
+            step = challenge.sequence.press(key);
+            if step != confirm::Step::Next {
+                break;
+            }
+        }
+        challenge.held = input.held.clone();
+        if step == confirm::Step::Next {
+            return true;
+        }
+        let challenge = self.confirm.challenge.take().expect("the challenge shown");
+        self.dialog = None;
+        match step {
+            confirm::Step::Accepted => self.dialog_action(DialogAction::ConfirmInstall(challenge.path)),
+            confirm::Step::Wrong => {
+                if let Err(error) = confirm::lock_out(&self.confirm.dir, &challenge.requester_id) {
+                    eprintln!("Gizlet launcher: cannot keep {} from asking again: {error}", challenge.requester_id);
+                }
+                self.forget_request(&challenge.path);
+                self.toast(T::ConfirmInstallWrong.fmt(self.lang(), &[&challenge.requester_name]));
+            }
+            _ => self.dialog_action(DialogAction::ConfirmDecline(challenge.path)),
+        }
+        true
+    }
+
+    /// An answered request goes.
+    fn forget_request(&mut self, path: &std::path::Path) {
+        if let Err(error) = confirm::forget(path) {
+            eprintln!("Gizlet launcher: cannot delete {}: {error}", path.display());
+        }
+        self.confirm.asked.remove(path);
+    }
+
     fn toggle_star(&mut self, id: String) {
         let focused = self.favorite_at_focus();
         if self.starred(&id) {
@@ -2068,6 +2382,8 @@ impl App {
         self.update_printers();
         self.update_cast();
         self.update_store();
+        self.update_needs_update();
+        self.update_confirm();
         self.update_inbox();
         self.update_details();
         self.update_ai();
@@ -2191,7 +2507,11 @@ impl App {
         let page = self.page();
         let needed = matches!(page, Page::Services | Page::ServiceDetails | Page::Store | Page::StoreDetail | Page::StoreSearch)
             || (page == Page::Home
-                && self.settings.favorites.iter().any(|id| !self.apps.iter().any(|app| app.id() == id)));
+                && self.settings.favorites.iter().any(|id| !self.apps.iter().any(|app| app.id() == id)))
+            // Home's banner lists services that need an update too.
+            || (page == Page::Home
+                && !self.kids
+                && (self.services.simulated || self.store.minimums.keys().any(|id| !self.apps.iter().any(|app| app.id() == id))));
         if needed && !self.services.busy() && self.time - self.services.asked >= SERVICES_REFRESH {
             self.services.send(ServiceOp::Refresh, self.time);
         }
@@ -3001,8 +3321,12 @@ impl App {
             self.cast_pin_input(input);
             return true;
         }
-        if self.dialog.is_some() {
-            self.dialog_input(input);
+        if let Some(d) = &self.dialog {
+            // An app's install request that opened this frame takes no press made before it showed.
+            let request = d.buttons.iter().any(|(_, action)| matches!(action, DialogAction::ConfirmDecline(_)));
+            if !(request && d.opened >= self.time) {
+                self.dialog_input(input);
+            }
             return true;
         }
         if self.page() != Page::ButtonTest {
@@ -3732,6 +4056,13 @@ impl App {
             match (a, self.home_row) {
                 (Action::Down, HomeRow::Tiles) => self.home_row = HomeRow::Buttons,
                 (Action::Up, HomeRow::Buttons) if tiles > 0 => self.home_row = HomeRow::Tiles,
+                (Action::Up, HomeRow::Tiles | HomeRow::Buttons) if self.needs_update_banner() => self.home_row = HomeRow::Banner,
+                (Action::Down, HomeRow::Banner) => self.home_row = self.home_row_below_banner(),
+                (Action::A, HomeRow::Banner) => return self.update_needing(),
+                (Action::B, HomeRow::Banner) => {
+                    self.needs_update.dismissed = true;
+                    self.home_row = self.home_row_below_banner();
+                }
                 (Action::Left | Action::Right | Action::L | Action::R, HomeRow::Tiles) if tiles > 0 => {
                     if let Some(mv) = carousel_step(self.home_tile, tiles, a) {
                         match mv {
@@ -3928,6 +4259,18 @@ impl App {
                     _ => store_error(l, &error),
                 }),
                 Note::SignedOut => self.toast(T::StoreSignedOut.get(l).to_string()),
+                Note::RequestQueued { file, name } => {
+                    self.forget_request(&file);
+                    self.toast(T::ConfirmInstallQueued.fmt(l, &[&name]));
+                }
+                Note::RequestRefused { file, name } => {
+                    self.forget_request(&file);
+                    self.toast(T::ConfirmInstallService.fmt(l, &[&name]));
+                }
+                Note::RequestFailed { file, error } => {
+                    self.forget_request(&file);
+                    self.toast(store_error(l, &error));
+                }
                 // A link opens its page from where it was entered: the Store or its search.
                 Note::Open(repo) if matches!(self.page(), Page::Store | Page::StoreSearch) => {
                     self.store.open(&repo, None);
@@ -4296,7 +4639,8 @@ impl App {
                     (self.t(T::StoreInstall).into(), DialogAction::StoreInstall { repo, id, name: name.clone(), channel }),
                     (self.t(T::Cancel).into(), DialogAction::Close),
                 ];
-                self.dialog = Some(Dialog { title: T::StoreServiceConfirm.fmt(l, &[&name]), buttons, focus: 1, opened: self.time });
+                let capabilities = crate::i18n::capabilities_text(l, summary.capabilities.as_deref());
+                self.dialog = Some(Dialog { title: T::StoreServiceConfirm.fmt(l, &[&name, &capabilities]), buttons, focus: 1, opened: self.time });
             }
             Offer::Install(channel) => {
                 let result = self.store.install(&repo, &id, &name, apps::Kind::App, channel);
@@ -5099,6 +5443,9 @@ impl App {
     }
 
     fn dialog_input(&mut self, input: &Input) {
+        if self.confirm_input(input) {
+            return;
+        }
         let Some(d) = self.dialog.as_mut() else { return };
         let n = d.buttons.len().max(1);
         let region_picker = matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None))));
@@ -5109,12 +5456,27 @@ impl App {
                 Action::L if region_picker => d.focus = d.focus.saturating_sub(10),
                 Action::R if region_picker => d.focus = (d.focus + 10).min(n - 1),
                 Action::B => {
+                    // B on an app's install request is its Cancel.
+                    let decline = d.buttons.iter().find(|(_, action)| matches!(action, DialogAction::ConfirmDecline(_))).map(|(_, action)| action.clone());
                     self.dialog = None;
+                    if let Some(decline) = decline {
+                        self.dialog_action(decline);
+                    }
                     return;
                 }
                 Action::A => {
                     let action = d.buttons.get(d.focus).map(|b| b.1.clone()).unwrap_or(DialogAction::Close);
                     self.dialog = None;
+                    self.dialog_action(action);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Does what a dialog's button chose.
+    fn dialog_action(&mut self, action: DialogAction) {
                     match action {
                         DialogAction::Power(PowerAction::Reboot | PowerAction::PowerOff) if self.store.busy() => {
                             self.toast(self.t(T::StoreWait));
@@ -5201,13 +5563,16 @@ impl App {
                             }
                             self.revision += 1;
                         }
+                        DialogAction::ConfirmInstall(path) => {
+                            // Read again: it is installed as it is now, and only while it still waits.
+                            match confirm::pending(&self.confirm.dir).into_iter().find(|p| p.path == path) {
+                                Some(request) if !self.kids => self.store.install_requested(path, &request.request, request.channel),
+                                _ => self.forget_request(&path),
+                            }
+                        }
+                        DialogAction::ConfirmDecline(path) => self.forget_request(&path),
                         DialogAction::Close => {}
                     }
-                    return;
-                }
-                _ => {}
-            }
-        }
     }
 
     fn keyboard_input(&mut self, input: &Input) {
@@ -6094,6 +6459,9 @@ impl App {
         items.push(Item::section(format!("{} · {}", manifest.name_for(self.lang_code()), manifest.version)));
         if let Some(description) = manifest.description_for(self.lang_code()) {
             items.push(Item::notice(short_description(description), ""));
+        }
+        if let Some(minimum) = self.needs_update(package) {
+            items.push(Item::notice(self.t(T::NeedsUpdate), T::NeedsUpdateBody.fmt(self.lang(), &[minimum])));
         }
     }
 
@@ -8885,6 +9253,226 @@ mod tests {
         });
         assert_eq!(app.keyboard.as_ref().unwrap().text, "");
 
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    /// Presses the directions the open request dialog shows, each once, as the person does.
+    fn enter_sequence(app: &mut App) {
+        let keys = app.confirm.challenge.as_ref().expect("a request is asked about").sequence.keys();
+        for key in keys {
+            let action = match key {
+                confirm::Direction::Up => Action::Up,
+                confirm::Direction::Down => Action::Down,
+                confirm::Direction::Left => Action::Left,
+                confirm::Direction::Right => Action::Right,
+            };
+            app.dialog_input(&press(action));
+            assert!(app.dialog.is_some(), "a right direction keeps it open");
+        }
+    }
+
+    fn install_request(target: &str) -> confirm::InstallRequest {
+        confirm::InstallRequest {
+            requester_id: "io.gizlet.emulation-center".into(),
+            requester_name: "Emulation Center".into(),
+            target_key: format!("github.com/gizlet/{}", target.to_lowercase()),
+            target_name: target.into(),
+            version: "1.20.0".into(),
+            size_bytes: 52 << 20,
+        }
+    }
+
+    #[test]
+    fn the_launcher_asks_about_installs_apps_left_for_it() {
+        let prefix = test_prefix("confirm-asks");
+        let queue = confirm::queue_dir(&prefix);
+        let retroarch = confirm::defer(&queue, &install_request("RetroArch")).unwrap();
+        let ppsspp = confirm::defer(&queue, &install_request("PPSSPP")).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        // A press made before it showed, here A to open something, does not answer it.
+        app.update(&press(Action::A), 0.01);
+        assert!(app.dialog.is_some() && retroarch.exists() && app.store.job_for_id("io.gizlet.retroarch").is_none());
+        app.update(&Input::default(), 0.01);
+
+        // The oldest first, as a dialog: who asks, what, the version and size, and the sequence to press.
+        let dialog = app.dialog.as_ref().expect("the request is asked about");
+        let arrows = app.confirm.challenge.as_ref().unwrap().sequence.arrows();
+        assert_eq!(dialog.title, format!("{} {}", T::ConfirmInstallTitle.fmt(app.lang(), &["Emulation Center", "RetroArch", "v1.20.0", "52.0 MB"]),
+            T::ConfirmInstallPrompt.fmt(app.lang(), &[&arrows])));
+        assert!(matches!(&dialog.buttons[..], [(_, DialogAction::ConfirmInstall(a)), (_, DialogAction::ConfirmDecline(b))] if *a == retroarch && *b == retroarch));
+        assert_eq!(dialog.focus, 0);
+
+        // B cancels: the request goes, the app may ask again, and the next one is asked about.
+        app.dialog_input(&press(Action::B));
+        assert!(app.dialog.is_none() && !retroarch.exists());
+        assert!(!confirm::locked_out(&queue, "io.gizlet.emulation-center"), "a plain B carries no penalty");
+        app.update(&Input::default(), CONFIRM_REFRESH as f32);
+        let dialog = app.dialog.as_ref().expect("the next request is asked about");
+        assert!(dialog.title.contains("PPSSPP"), "{}", dialog.title);
+
+        // The sequence, then A, installs: the request stays until the Store's queue has it, and is
+        // not asked again meanwhile.
+        enter_sequence(&mut app);
+        app.dialog_input(&press(Action::A));
+        assert!(app.dialog.is_none());
+        assert!(ppsspp.exists() && app.confirm.asked.contains(&ppsspp));
+        app.update(&Input::default(), CONFIRM_REFRESH as f32);
+        assert!(app.dialog.is_none(), "an accepted request is not asked about again");
+
+        // Kids mode installs nothing: what waits is refused.
+        let later = confirm::defer(&queue, &install_request("SuperTux")).unwrap();
+        app.kids = true;
+        app.update(&Input::default(), CONFIRM_REFRESH as f32);
+        assert!(app.dialog.is_none() && !later.exists());
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn an_app_cannot_answer_its_own_request_by_pressing_a() {
+        let prefix = test_prefix("confirm-injected");
+        let queue = confirm::queue_dir(&prefix);
+        let other = confirm::InstallRequest { requester_id: "io.gizlet.other".into(), requester_name: "Other".into(), ..install_request("PPSSPP") };
+        let first = confirm::defer(&queue, &install_request("RetroArch")).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.update(&Input::default(), 0.01);
+        // A alone, as an app writing presses into a controller would send it: nothing is installed,
+        // and the app that asked is kept out until the next boot.
+        app.dialog_input(&press(Action::A));
+        assert!(app.dialog.is_none() && !first.exists() && app.store.job_for_id("io.gizlet.retroarch").is_none());
+        assert!(confirm::locked_out(&queue, "io.gizlet.emulation-center"));
+        assert_eq!(app.toasts.last().map(|t| t.text.clone()), Some(T::ConfirmInstallWrong.fmt(app.lang(), &["Emulation Center"])));
+        // It asking again is dropped unasked; another app still gets asked, with a sequence of its own.
+        let again = confirm::defer(&queue, &install_request("SuperTux")).unwrap();
+        let asks = confirm::defer(&queue, &other).unwrap();
+        app.update(&Input::default(), CONFIRM_REFRESH as f32);
+        assert!(!again.exists(), "a kept-out app's request goes unasked");
+        let challenge = app.confirm.challenge.as_ref().expect("the other app is asked");
+        assert_eq!(challenge.path, asks);
+        // A wrong direction declines too; an arrow held down does not count twice.
+        let [right, second, _] = challenge.sequence.keys();
+        let wrong = [confirm::Direction::Up, confirm::Direction::Down, confirm::Direction::Left, confirm::Direction::Right]
+            .into_iter().find(|d| *d != second && *d != right).unwrap();
+        let action = |d: confirm::Direction| match d {
+            confirm::Direction::Up => Action::Up,
+            confirm::Direction::Down => Action::Down,
+            confirm::Direction::Left => Action::Left,
+            confirm::Direction::Right => Action::Right,
+        };
+        let held = Input { pressed: vec![action(right)], held: vec![action(right)], text: Vec::new() };
+        app.dialog_input(&held);
+        app.dialog_input(&held);
+        assert!(app.dialog.is_some(), "the repeat of a held arrow is not a second press");
+        app.dialog_input(&press(action(wrong)));
+        assert!(app.dialog.is_none() && !asks.exists() && confirm::locked_out(&queue, "io.gizlet.other"));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn a_request_the_broker_defers_is_the_one_the_launchers_dialog_asks_about() {
+        use gizlet_launcher::cli::{request_install, Requested};
+        let prefix = test_prefix("confirm-broker");
+        let library = gizlet_launcher::apps::Library::new(prefix.clone());
+        // The broker's CLI, without an overlay to ask on: the request waits, and nothing is queued yet.
+        let request = install_request("RetroArch");
+        let dev = Some(gizlet_launcher::store::Channel::Dev);
+        let answer = request_install(&library, &request, dev, || panic!("queued before anyone was asked"));
+        assert_eq!(answer, Ok(Requested::Waiting));
+        let waiting = confirm::pending(&confirm::queue_dir(&prefix));
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].request, request);
+        assert_eq!(waiting[0].channel, dev, "the dialog installs from the channel the app asked for");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&confirm::queue_dir(&prefix)), mode(&waiting[0].path)), (0o700, 0o600));
+        }
+        // The same app asking again before anyone answered replaces its request.
+        assert_eq!(request_install(&library, &request, dev, || panic!("queued twice")), Ok(Requested::Waiting));
+        assert_eq!(confirm::pending(&confirm::queue_dir(&prefix)).len(), 1);
+        // The Launcher, back on screen, asks about exactly that request.
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.update(&Input::default(), 0.01);
+        let dialog = app.dialog.as_ref().expect("the broker's request is asked about");
+        assert!(dialog.title.starts_with(&T::ConfirmInstallTitle.fmt(app.lang(), &["Emulation Center", "RetroArch", "v1.20.0", "52.0 MB"])));
+        assert!(matches!(&dialog.buttons[0].1, DialogAction::ConfirmInstall(path) if *path == waiting[0].path));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn gizlets_below_their_minimum_need_an_update_and_home_updates_them_all() {
+        use gizlet_launcher::store::{Minimum, Origin};
+        let prefix = test_prefix("needs-update");
+        let (old, current) = ("dev.example.old", "dev.example.current");
+        install_app(&prefix, old);
+        install_app(&prefix, current);
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.settings.favorites = vec![old.into(), current.into()];
+        app.home_row = HomeRow::Tiles;
+        let package = |app: &App, id: &str| app.apps.iter().find(|p| p.id() == id).unwrap().clone();
+        assert!(app.needing_update().is_empty() && !app.needs_update_banner());
+
+        // Both 1.0.0 from the Store: below 1.1.0, at 1.0.0.
+        for (id, minimum) in [(old, "1.1.0"), (current, "1.0.0")] {
+            let repo = format!("github.com/example/{id}");
+            app.store.origins.insert(id.into(), Origin { repo: repo.clone(), version: "1.0.0".into(), ..Origin::default() });
+            app.store.minimums.insert(id.into(), Minimum { repo, version: minimum.into() });
+        }
+        assert_eq!(app.needs_update(&package(&app, old)), Some("1.1.0"));
+        assert_eq!(app.needs_update(&package(&app, current)), None, "at the minimum");
+        app.store.minimums.get_mut(current).unwrap().version = "0.9.3".into();
+        assert_eq!(app.needs_update(&package(&app, current)), None, "above it");
+        assert!(app.needs_update_id(old) && !app.needs_update_id(current));
+        // A copy from a file, or from another repository, is not the Store's to update.
+        app.store.origins.get_mut(old).unwrap().repo = "github.com/someone/else".into();
+        assert_eq!(app.needs_update(&package(&app, old)), None);
+        app.store.origins.get_mut(old).unwrap().repo = format!("github.com/example/{old}");
+        // Its details say so.
+        let mut items = Vec::new();
+        app.package_heading(&mut items, &package(&app, old));
+        assert!(items.iter().any(|item| item.label == app.t(T::NeedsUpdate)));
+
+        assert_eq!(app.needing_update().iter().map(|p| p.id()).collect::<Vec<_>>(), [old]);
+        assert!(app.needs_update_banner());
+        assert_eq!(app.needs_update_text(), T::NeedsUpdateOne.fmt(app.lang(), &[old]));
+
+        // Up from the favorites reaches the banner; B puts it away for this boot.
+        app.home_input(&press(Action::Up));
+        assert_eq!(app.home_row, HomeRow::Banner);
+        app.home_input(&press(Action::B));
+        assert_eq!(app.home_row, HomeRow::Tiles);
+        assert!(!app.needs_update_banner());
+        app.home_input(&press(Action::Up));
+        assert_eq!(app.home_row, HomeRow::Tiles, "nothing to reach once it is put away");
+
+        // Update All queues the updates the check found, and says which have none yet.
+        app.needs_update.dismissed = false;
+        app.store.minimums.get_mut(current).unwrap().version = "2.0.0".into();
+        app.store.checked = true;
+        app.store.updates = vec![serde_json::from_value(serde_json::json!({
+            "repo": format!("github.com/example/{old}"), "repository_id": 1, "id": old, "installed": "1.0.0", "status": "update",
+            "version": "1.1.0", "tag": "v1.1.0", "kind": "app", "min_unprivileged": "1.1.0",
+            "package": { "file": "x.gzl", "target": apps::device_target(), "tier": "lite", "size": 1, "sha256": "1".repeat(64), "url": "http://127.0.0.1:9/x.gzl" },
+        })).unwrap()];
+        let separator = if app.lang() == Language::ZhCn { "、" } else { ", " };
+        // In the shelf's order.
+        let names: Vec<&str> = app.needing_update().iter().map(|p| p.id()).collect();
+        assert_eq!(names.len(), 2);
+        assert_eq!(app.needs_update_text(), T::NeedsUpdateMany.fmt(app.lang(), &["2", &names.join(separator)]));
+        app.home_input(&press(Action::Up));
+        assert_eq!(app.home_row, HomeRow::Banner);
+        app.home_input(&press(Action::A));
+        assert_eq!(app.home_row, HomeRow::Tiles);
+        assert!(!app.needs_update_banner());
+        assert!(app.store.job_for_id(old).is_some(), "its update is queued");
+        assert!(app.store.job_for_id(current).is_none());
+        let toasts: Vec<&str> = app.toasts.iter().map(|t| t.text.as_str()).collect();
+        assert!(toasts.contains(&app.t(T::StoreUpdateQueued)), "{toasts:?}");
+        assert!(toasts.contains(&T::NeedsUpdateNoneYet.fmt(app.lang(), &[current]).as_str()), "{toasts:?}");
+
+        // Kids mode has no Store: nothing says Needs update there.
+        app.kids = true;
+        assert_eq!(app.needs_update(&package(&app, old)), None);
         let _ = std::fs::remove_dir_all(prefix);
     }
 

@@ -465,6 +465,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-rustls",
+ "ttf-parser",
  "zbus",
 ]
 

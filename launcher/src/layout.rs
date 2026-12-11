@@ -1,0 +1,1024 @@
+//! Owners and modes on the data partition, so apps and services run without
+//! root: each reaches only its own folders, the current profile's shared
+//! `home/` and what every program may read.
+//!
+//! | Path | Owner and mode |
+//! | --- | --- |
+//! | `device/`, `packages/`, `packages/apps/`, `packages/services/`, `runtime/`, `launcher-releases/`, `ota/`, `cache/`, `cache/apps/` | root 0711 |
+//! | `packages/apps/<id>/`, `packages/services/<id>/`, the Launcher releases | root, folders 0755, files 0755 when executable, else 0644 |
+//! | `store/`, `settings/`, `inbox/`, `print/` | root 0700 |
+//! | `/data/profiles/`, `profiles/<p>/launcher/` | root 0700 |
+//! | `profiles/<p>/`, `profiles/<p>/apps/`, `profiles/<p>/services/` | root 0711 |
+//! | `profiles/<p>/apps/<id>/`, `profiles/<p>/services/<id>/`, `cache/apps/<id>/` | the package's user, 0700 |
+//! | `profiles/<p>/home/` | 1000:1000, folders 2770, files 0660 (0770 when executable) |
+//!
+//! Every boot, `gizlet service boot` makes the partition so ([`prepare`]),
+//! before services and apps start: a rollback to an older Launcher, files
+//! root copies in over ssh, or a desktop app from before this leave things
+//! root's. It only changes what is wrong, walks with `lstat`, never follows a
+//! symbolic link or enters another filesystem, and leaves device nodes and
+//! hard-linked files alone.
+
+use crate::accounts::{self, Table, HOME_GID, HOME_UID};
+use crate::apps::{self, Library};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Written once this boot's [`prepare`] has run.
+pub const READY: &str = "/run/gizlet/unprivileged.ready";
+/// Apps find `gizlet` here first: the CLI of the Launcher release this boot runs.
+pub const CLI_DIR: &str = "/run/gizlet/bin";
+/// Each app's own root filesystem is mounted at `<ROOTFS_DIR>/<id>` while it runs.
+pub const ROOTFS_DIR: &str = "/run/gizlet-rootfs";
+/// Deeper folders are left as they are.
+const MAX_DEPTH: usize = 128;
+
+/// How a tree's folders and files below its top should be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Modes {
+    /// As they are; only the owner changes.
+    Keep,
+    /// An installed package: folders 0755, files 0755 when anyone may run them, else 0644.
+    Package,
+    /// A profile's shared home: folders 02770, files 0660, or 0770 when their owner may run them.
+    Home,
+}
+
+/// The owner a tree should have, and its modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub uid: u32,
+    pub gid: u32,
+    /// The mode of the top folder; as `modes` says when `None`.
+    pub top: Option<u32>,
+    pub modes: Modes,
+}
+
+impl Rule {
+    pub fn package() -> Rule {
+        Rule { uid: 0, gid: 0, top: Some(0o755), modes: Modes::Package }
+    }
+
+    pub fn home() -> Rule {
+        Rule { uid: HOME_UID, gid: HOME_GID, top: Some(0o2770), modes: Modes::Home }
+    }
+
+    /// A folder of one app or service: its saves, state or cache.
+    pub fn private(uid: u32) -> Rule {
+        Rule { uid, gid: uid, top: Some(0o700), modes: Modes::Keep }
+    }
+}
+
+/// The mode `modes` wants for a folder (`dir`) or a file whose mode is `mode`.
+pub fn wanted(modes: Modes, dir: bool, mode: u32) -> u32 {
+    let mode = mode & 0o7777;
+    match modes {
+        Modes::Keep => mode,
+        Modes::Package if dir => 0o755,
+        Modes::Package if mode & 0o111 != 0 => 0o755,
+        Modes::Package => 0o644,
+        Modes::Home if dir => 0o2770,
+        Modes::Home if mode & 0o100 != 0 => 0o770,
+        Modes::Home => 0o660,
+    }
+}
+
+/// What a fix-up did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fixed {
+    /// Entries whose owner or mode changed.
+    pub changed: u64,
+    /// Entries left alone: devices, hard-linked files, other filesystems, too deep.
+    pub skipped: u64,
+}
+
+/// Gives the folder `path` and everything below it the owner and modes of `rule`.
+pub fn fix_tree(path: &Path, rule: &Rule) -> io::Result<Fixed> {
+    walk::fix_tree(path, rule, true)
+}
+
+/// Gives only the folder `path` the owner `uid`:`gid` and `mode`.
+pub fn fix_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> io::Result<Fixed> {
+    walk::fix_tree(path, &Rule { uid, gid, top: Some(mode), modes: Modes::Keep }, false)
+}
+
+/// Creates `dir` if missing, its parent being there, and gives it `uid`:`gid` and `mode`.
+pub fn make_dir(dir: &Path, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    fix_dir(dir, uid, gid, mode).map(drop)
+}
+
+/// Makes `dir` the private folder of the user `uid`, creating it and its
+/// parent if needed, and gives what is in it to that user.
+pub fn own_folder(dir: &Path, uid: u32) -> io::Result<()> {
+    if !dir.is_dir() {
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    make_dir(dir, uid, uid, 0o700)?;
+    fix_tree(dir, &Rule::private(uid)).map(drop)
+}
+
+/// Gives the profile folder `dir` and its folders their owners and modes, as
+/// a profile is created.
+pub fn profile_folders(dir: &Path) -> io::Result<()> {
+    fix_dir(dir, 0, 0, 0o711)?;
+    for (sub, uid, mode) in [("launcher", 0, 0o700), ("apps", 0, 0o711), ("services", 0, 0o711), ("home", HOME_UID, 0o2770)] {
+        let gid = if uid == 0 { 0 } else { HOME_GID };
+        make_dir(&dir.join(sub), uid, gid, mode)?;
+    }
+    Ok(())
+}
+
+/// Makes the data partition and `/run` ready for apps and services without
+/// root, whatever left them otherwise: UIDs for the installed packages,
+/// their accounts, and the owners and modes of the table above. A problem
+/// with one path does not stop the others; each is reported on standard error.
+pub fn prepare(library: &Library) {
+    // First what an install or uninstall cut short, so a package an older
+    // installer left aside (0700) is back in place before its modes are fixed.
+    match library.lock_waiting() {
+        Ok(_lock) => library.recover(),
+        Err(e) => eprintln!("gizlet: cannot finish what an install cut short: {e}"),
+    }
+    let mut problems = Vec::new();
+    let mut note = |what: &Path, result: io::Result<Fixed>| match result {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => problems.push(format!("{}: {e}", what.display())),
+    };
+    let prefix = library.prefix();
+    let device = library.device_dir();
+    let installed = known_ids(library);
+    let ids: Vec<&str> = installed.iter().map(String::as_str).collect();
+    let table = match accounts::assign(prefix, &ids) {
+        Ok(table) => table,
+        Err(e) => {
+            eprintln!("gizlet: cannot give the installed apps and services their users: {e}");
+            Table::read(prefix).unwrap_or_default()
+        }
+    };
+    note(&device, fix_dir(&device, 0, 0, 0o711));
+    for name in ["packages", "packages/apps", "packages/services", "runtime", "launcher-releases", "ota", "cache", "cache/apps"] {
+        let dir = device.join(name);
+        note(&dir, fix_dir(&dir, 0, 0, 0o711));
+    }
+    for name in ["store", "settings", "inbox", "print"] {
+        let dir = device.join(name);
+        note(&dir, fix_dir(&dir, 0, 0, 0o700));
+    }
+    for root in [library.apps_dir(), library.services_dir(), device.join("launcher-releases")] {
+        for dir in subfolders(&root) {
+            note(&dir, fix_tree(&dir, &Rule::package()));
+        }
+    }
+    for generation in subfolders(&device.join("ota")) {
+        note(&generation, fix_dir(&generation, 0, 0, 0o711));
+        let launcher = generation.join("launcher");
+        note(&launcher, fix_tree(&launcher, &Rule::package()));
+    }
+    for dir in subfolders(&device.join("cache/apps")) {
+        if let Some(uid) = dir.file_name().and_then(|n| table.get(&n.to_string_lossy())) {
+            note(&dir, fix_tree(&dir, &Rule::private(uid)));
+        }
+    }
+    let profiles = prefix.join("profiles");
+    note(&profiles, fix_dir(&profiles, 0, 0, 0o700));
+    for profile in subfolders(&profiles) {
+        note(&profile, profile_folders(&profile).map(|()| Fixed::default()));
+        let home = profile.join("home");
+        note(&home, fix_tree(&home, &Rule::home()));
+        for kind in ["apps", "services"] {
+            for dir in subfolders(&profile.join(kind)) {
+                if let Some(uid) = dir.file_name().and_then(|n| table.get(&n.to_string_lossy())) {
+                    note(&dir, fix_tree(&dir, &Rule::private(uid)));
+                }
+            }
+        }
+    }
+    // The Runtime apps and services run with, which SuperTux also binds into its own tree.
+    for path in [Path::new("/run/gizlet-ota-runtime").to_path_buf(), device.join("runtime/1-current"), device.join("runtime/1")] {
+        if let Err(e) = readable(&path, &device) {
+            problems.push(format!("{}: {e}", path.display()));
+        }
+    }
+    if let Err(e) = run_files() {
+        problems.push(e);
+    }
+    if let Err(e) = private_devices(&PRIVATE_DEVICES.map(Path::new)) {
+        problems.push(e);
+    }
+    if let Err(e) = ping_groups(Path::new(PING_GROUP_RANGE)) {
+        problems.push(format!("{PING_GROUP_RANGE}: {e}"));
+    }
+    for problem in problems {
+        eprintln!("gizlet: cannot fix the owner or mode of {problem}");
+    }
+}
+
+/// The groups that may open unprivileged ICMP sockets, as `ping` does.
+const PING_GROUP_RANGE: &str = "/proc/sys/net/ipv4/ping_group_range";
+
+/// Lets every app and service group ping, as TailSplit does for its direct
+/// pings, unless the file `range` already lets every group of theirs.
+fn ping_groups(range: &Path) -> io::Result<()> {
+    let text = match fs::read_to_string(range) {
+        Ok(text) => text,
+        // A kernel without IPv4 ping sockets.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut numbers = text.split_whitespace().map(|n| n.parse::<u64>().ok());
+    if let (Some(Some(low)), Some(Some(high))) = (numbers.next(), numbers.next()) {
+        if low <= u64::from(accounts::FIRST_UID) && high >= u64::from(accounts::LAST_UID) {
+            return Ok(());
+        }
+    }
+    fs::write(range, "0 2147483647\n")
+}
+
+/// Makes `path`, a folder of the Runtime, and the folders that lead to it
+/// from `within`, reachable to every user: each folder on the way gets
+/// search permission, and the folder itself read permission too, when it
+/// lacks them. Links on the way are followed; these are root's own. A
+/// read-only filesystem, as a mounted image is, is left as it is; a path
+/// not there, or that leads outside `within`, is no problem.
+fn readable(path: &Path, within: &Path) -> io::Result<()> {
+    let target = match fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let within = fs::canonicalize(within).unwrap_or_else(|_| within.to_path_buf());
+    let mut on_the_way: Vec<&Path> = target.ancestors().take_while(|dir| dir.starts_with(&within)).collect();
+    on_the_way.reverse();
+    for dir in on_the_way {
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() {
+            continue;
+        }
+        let wanted = if dir == target { 0o055 } else { 0o011 };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o7777;
+            if mode & wanted != wanted {
+                match accounts::set_mode(dir, mode | wanted) {
+                    Ok(()) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EROFS) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The devices only root may open, which apps must never reach: `/dev/uinput` makes input
+/// devices, and `/dev/gizlet-osd` shows the install confirmation above an app, which an app
+/// that can write presses into a controller must not be able to see (see [`crate::confirm`]).
+pub const PRIVATE_DEVICES: [&str; 2] = ["/dev/uinput", "/dev/gizlet-osd"];
+
+/// Makes each of `devices` that is a character device root's, 0600, when it is not: the base's
+/// udev rules may open them to a group. Run at boot and before every app starts. A device not
+/// there, or anything that is not a character device, is left alone.
+pub fn private_devices(devices: &[&Path]) -> Result<(), String> {
+    #[cfg(unix)]
+    for &device in devices {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let Ok(meta) = fs::symlink_metadata(device) else { continue };
+        if !meta.file_type().is_char_device() || (meta.uid() == 0 && meta.gid() == 0 && meta.mode() & 0o7777 == 0o600) {
+            continue;
+        }
+        std::os::unix::fs::lchown(device, Some(0), Some(0))
+            .and_then(|()| accounts::set_mode(device, 0o600))
+            .map_err(|e| format!("{}: {e}", device.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = devices;
+    Ok(())
+}
+
+/// [`prepare`] once a boot, before the first app runs: at boot
+/// `gizlet service boot` has run it, unless an app starts first.
+pub fn ensure_prepared(library: &Library) {
+    if Path::new(READY).exists() {
+        return;
+    }
+    let _ = fs::create_dir_all("/run/gizlet");
+    let Ok(lock) = fs::File::options().create(true).truncate(false).write(true).open("/run/gizlet/unprivileged.lock") else { return };
+    let _ = lock.lock();
+    if !Path::new(READY).exists() {
+        prepare(library);
+        let _ = fs::write(READY, "");
+    }
+}
+
+/// [`prepare`] now, as every boot does, and marks this boot prepared.
+pub fn prepare_now(library: &Library) {
+    let _ = fs::create_dir_all("/run/gizlet");
+    let lock = fs::File::options().create(true).truncate(false).write(true).open("/run/gizlet/unprivileged.lock");
+    if let Ok(lock) = &lock {
+        let _ = lock.lock();
+    }
+    prepare(library);
+    let _ = fs::write(READY, "");
+}
+
+/// The IDs of the installed apps and services, by their folders, and of
+/// those whose saves or state a profile keeps after an uninstall: an app
+/// uninstalled before this OS and installed again later finds them its own.
+fn known_ids(library: &Library) -> Vec<String> {
+    let profiles = library.prefix().join("profiles");
+    let kept = subfolders(&profiles).into_iter().flat_map(|profile| [profile.join("apps"), profile.join("services")]);
+    let mut ids: Vec<String> = [library.apps_dir(), library.services_dir()]
+        .into_iter()
+        .chain(kept)
+        .flat_map(|root| subfolders(&root))
+        .filter_map(|dir| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|id| apps::is_valid_id(id))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// The folders in `dir` whose names do not start with a dot, links left out.
+fn subfolders(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// What apps need in `/run`: the `gizlet` that reaches this boot's CLI, the
+/// Launcher release this boot selected readable to older base systems'
+/// `/usr/bin/gizlet`, and the folders of brokers and confirmations.
+fn run_files() -> Result<(), String> {
+    let run = Path::new("/run/gizlet");
+    fs::create_dir_all(run).map_err(at(run))?;
+    fix_dir(run, 0, 0, 0o755).map_err(at(run))?;
+    let active = Path::new("/run/gizlet-launcher-release");
+    if active.is_file() {
+        accounts::set_mode(active, 0o644).map_err(at(active))?;
+    }
+    link_cli().map_err(at(Path::new(CLI_DIR)))
+}
+
+/// Says which path an error is about.
+fn at(path: &Path) -> impl FnOnce(io::Error) -> String + '_ {
+    move |e| format!("{}: {e}", path.display())
+}
+
+/// Points `<CLI_DIR>/gizlet` at the program running now, this boot's CLI.
+fn link_cli() -> io::Result<()> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let dir = Path::new(CLI_DIR);
+    fs::create_dir_all(dir)?;
+    fix_dir(dir, 0, 0, 0o755)?;
+    let link = dir.join("gizlet");
+    if fs::read_link(&link).is_ok_and(|to| to == exe) {
+        return Ok(());
+    }
+    let tmp = dir.join(".gizlet.new");
+    let _ = fs::remove_file(&tmp);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&exe, &tmp)?;
+    fs::rename(&tmp, &link)
+}
+
+/// `PATH` for an app: [`CLI_DIR`] first, so `gizlet` reaches this boot's CLI
+/// even where the base's `/usr/bin/gizlet` predates apps without root.
+pub fn app_path() -> std::ffi::OsString {
+    let rest = std::env::var_os("PATH").unwrap_or_else(|| "/usr/sbin:/usr/bin:/sbin:/bin".into());
+    let mut path = std::ffi::OsString::from(CLI_DIR);
+    for part in std::env::split_paths(&rest) {
+        if part != Path::new(CLI_DIR) {
+            path.push(":");
+            path.push(part);
+        }
+    }
+    path
+}
+
+/// An app's own root filesystem, mounted read-only at `<ROOTFS_DIR>/<id>`
+/// while it runs and unmounted (lazily) once it ends.
+pub struct Rootfs {
+    path: PathBuf,
+    users: Users,
+}
+
+impl Rootfs {
+    /// Loop-mounts the SquashFS image `image` (`ro,nodev,nosuid`) for the app `id`. Runs of the
+    /// same app at once share the mount: the first mounts it, the last unmounts it.
+    pub fn mount(id: &str, image: &Path) -> Result<Rootfs, String> {
+        if !apps::is_valid_id(id) {
+            return Err(format!("{id:?} is not an app ID"));
+        }
+        let regular = fs::symlink_metadata(image).is_ok_and(|m| m.file_type().is_file());
+        if !regular {
+            return Err(format!("{} is not a file in the package", image.display()));
+        }
+        let base = Path::new(ROOTFS_DIR);
+        fs::create_dir_all(base).map_err(at(base))?;
+        fix_dir(base, 0, 0, 0o755).map_err(at(base))?;
+        let path = base.join(id);
+        make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
+        let locks = base.join(".locks");
+        accounts::create_private_dir(&locks).map_err(at(&locks))?;
+        // The mutex is held until it is mounted: two runs at once never both mount it.
+        let (users, first, _mutex) = Users::join(&locks, id).map_err(at(&locks))?;
+        if first || !mounted(&path) {
+            // Left by a run that ended without unmounting it: the package may have changed since.
+            if mounted(&path) {
+                unmount(&path);
+            }
+            let status = std::process::Command::new("mount")
+                .args(["-t", "squashfs", "-o", "loop,ro,nodev,nosuid"])
+                .arg(image)
+                .arg(&path)
+                .stdin(std::process::Stdio::null())
+                .status()
+                .map_err(|e| format!("cannot run mount: {e}"))?;
+            if !status.success() || !mounted(&path) {
+                return Err(format!("cannot mount {} at {} ({status})", image.display(), path.display()));
+            }
+        }
+        Ok(Rootfs { path, users })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Hands the mount of an app gone to the background to a process of its own, which keeps it
+    /// until the app's process `pid` ends and then unmounts it if no other run uses it: the run
+    /// that started the app ends now. Waits until that process has joined the app's runs.
+    pub fn keep_for(self, id: &str, pid: u32) -> io::Result<()> {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        let mut keeper = std::process::Command::new(std::env::current_exe()?)
+            .args([KEEP_ROOTFS, id, &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let mut ready = [0u8; 1];
+        let joined = keeper.stdout.take().map(|mut out| out.read(&mut ready).unwrap_or(0) == 1).unwrap_or(false);
+        // This run leaves without unmounting: the keeper holds the app's share now.
+        std::mem::forget(self);
+        if joined { Ok(()) } else { Err(io::Error::other("the process keeping the root filesystem did not start")) }
+    }
+}
+
+/// The CLI's own entry that keeps an app's root filesystem while it is in the background.
+pub const KEEP_ROOTFS: &str = "--keep-rootfs";
+
+/// `--keep-rootfs ID PID`: joins the runs of app ID's root filesystem, says so on standard output,
+/// waits until process PID has ended, then leaves, unmounting it if no other run uses it.
+pub fn keep_rootfs(id: &str, pid: u32) -> io::Result<()> {
+    use std::io::Write;
+    if !apps::is_valid_id(id) {
+        return Err(io::Error::other(format!("{id:?} is not an app ID")));
+    }
+    let base = Path::new(ROOTFS_DIR);
+    let (users, _, mutex) = Users::join(&base.join(".locks"), id)?;
+    drop(mutex);
+    let rootfs = Rootfs { path: base.join(id), users };
+    let mut out = std::io::stdout();
+    out.write_all(b"1")?;
+    out.flush()?;
+    // Standard output is the run's pipe, which ends with it.
+    unsafe { libc::close(1) };
+    wait_gone(pid);
+    drop(rootfs);
+    Ok(())
+}
+
+/// Waits until process `pid` has ended.
+fn wait_gone(pid: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: pidfd_open takes a PID and flags.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0) } as libc::c_int;
+        if fd >= 0 {
+            let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            while unsafe { libc::poll(&mut poll, 1, -1) } < 0 {}
+            unsafe { libc::close(fd) };
+            return;
+        }
+    }
+    while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+impl Drop for Rootfs {
+    fn drop(&mut self) {
+        // Only the last run of the app unmounts: the others still use it. It holds the mutex
+        // meanwhile, so a run starting now mounts afresh rather than use what goes.
+        if let Some(_mutex) = self.users.leave() {
+            unmount(&self.path);
+        }
+    }
+}
+
+/// The runs of one app that use its mounted root filesystem, counted with two locks in `dir`:
+/// `<id>.users`, which each run holds shared while it runs, and `<id>.mutex`, held while one run
+/// joins or leaves. Both are close-on-exec, so the app itself holds neither.
+struct Users {
+    mutex: PathBuf,
+    users: fs::File,
+}
+
+impl Users {
+    /// Joins the runs of `id`; true when no other run is there, so the mount is this run's to
+    /// make; and the mutex, held until the file returned is dropped.
+    fn join(dir: &Path, id: &str) -> io::Result<(Users, bool, fs::File)> {
+        let mutex_path = dir.join(format!("{id}.mutex"));
+        let mutex = Self::open(&mutex_path)?;
+        mutex.lock()?;
+        let users = Self::open(&dir.join(format!("{id}.users")))?;
+        let first = users.try_lock().is_ok();
+        users.lock_shared()?;
+        Ok((Users { mutex: mutex_path, users }, first, mutex))
+    }
+
+    /// Leaves; when it was the last run, the mutex, held until dropped.
+    fn leave(&self) -> Option<fs::File> {
+        let mutex = Self::open(&self.mutex).ok()?;
+        mutex.lock().ok()?;
+        // A child this process forks holds its descriptors until it execs, which closes them:
+        // another run's lock is held for good, so a short wait only rides out that moment.
+        for _ in 0..20 {
+            if self.users.try_lock().is_ok() {
+                return Some(mutex);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
+    }
+
+    fn open(path: &Path) -> io::Result<fs::File> {
+        fs::File::options().create(true).truncate(false).write(true).open(path)
+    }
+}
+
+fn dev_of(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path).ok().map(|m| m.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether a filesystem is mounted at `path`: it is on another device than its parent.
+fn mounted(path: &Path) -> bool {
+    match (dev_of(path), path.parent().and_then(dev_of)) {
+        (Some(dev), Some(parent)) => dev != parent,
+        _ => false,
+    }
+}
+
+fn unmount(path: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+            // SAFETY: a valid path; MNT_DETACH unmounts once nothing uses it.
+            unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
+#[cfg(unix)]
+mod walk {
+    //! The tree walk: every folder is opened from the one above it with
+    //! `O_NOFOLLOW`, so nothing an app swaps in for a folder or a file while
+    //! it runs leads outside the tree.
+    use super::{wanted, Fixed, Rule, MAX_DEPTH};
+    use std::ffi::CString;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::path::Path;
+
+    struct Stat {
+        kind: u32,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        dev: u64,
+        ino: u64,
+        nlink: u64,
+    }
+
+    fn stat_of(st: &libc::stat) -> Stat {
+        Stat {
+            kind: st.st_mode as u32 & libc::S_IFMT as u32,
+            mode: st.st_mode as u32 & 0o7777,
+            uid: st.st_uid,
+            gid: st.st_gid,
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            nlink: st.st_nlink as u64,
+        }
+    }
+
+    fn check(result: libc::c_int) -> io::Result<()> {
+        if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    fn fstat(fd: RawFd) -> io::Result<Stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        check(unsafe { libc::fstat(fd, &mut st) })?;
+        Ok(stat_of(&st))
+    }
+
+    fn lstat_at(dir: RawFd, name: &CString) -> io::Result<Stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        check(unsafe { libc::fstatat(dir, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) })?;
+        Ok(stat_of(&st))
+    }
+
+    fn open_at(dir: RawFd, name: &CString, flags: libc::c_int) -> io::Result<OwnedFd> {
+        let fd = unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// The names in the folder `dir`, without `.` and `..`.
+    fn names(dir: RawFd) -> io::Result<Vec<CString>> {
+        let fd = open_at(dir, &CString::new(".").unwrap(), libc::O_DIRECTORY)?;
+        let raw = fd.as_raw_fd();
+        // SAFETY: fdopendir takes over the descriptor, closedir closes it.
+        let stream = unsafe { libc::fdopendir(raw) };
+        if stream.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        std::mem::forget(fd);
+        let mut found = Vec::new();
+        loop {
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                break;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                found.push(name.to_owned());
+            }
+        }
+        unsafe { libc::closedir(stream) };
+        Ok(found)
+    }
+
+    /// Gives what `fd` is the owner `uid`:`gid` and `mode`, when it has others.
+    fn fix_fd(fd: RawFd, st: &Stat, uid: u32, gid: u32, mode: u32, fixed: &mut Fixed) -> io::Result<()> {
+        let owner = st.uid != uid || st.gid != gid;
+        if owner {
+            check(unsafe { libc::fchown(fd, uid, gid) })?;
+        }
+        // Changing the owner may clear set-ID bits, so the mode is set again after it.
+        if owner || st.mode != mode {
+            check(unsafe { libc::fchmod(fd, mode as libc::mode_t) })?;
+        }
+        if owner || st.mode != mode {
+            fixed.changed += 1;
+        }
+        Ok(())
+    }
+
+    pub fn fix_tree(path: &Path, rule: &Rule, below: bool) -> io::Result<Fixed> {
+        use std::os::unix::ffi::OsStrExt;
+        let c = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let fd = open_at(libc::AT_FDCWD, &c, libc::O_DIRECTORY)?;
+        let st = fstat(fd.as_raw_fd())?;
+        let mut fixed = Fixed::default();
+        let top = rule.top.unwrap_or_else(|| wanted(rule.modes, true, st.mode));
+        fix_fd(fd.as_raw_fd(), &st, rule.uid, rule.gid, top, &mut fixed)?;
+        if below {
+            walk(fd.as_raw_fd(), st.dev, rule, 1, &mut fixed);
+        }
+        Ok(fixed)
+    }
+
+    fn walk(dir: RawFd, dev: u64, rule: &Rule, depth: usize, fixed: &mut Fixed) {
+        let Ok(names) = names(dir) else { return };
+        let (uid, gid) = (rule.uid, rule.gid);
+        for name in names {
+            let Ok(st) = lstat_at(dir, &name) else { continue };
+            match st.kind {
+                k if k == libc::S_IFDIR as u32 => {
+                    if st.dev != dev || depth >= MAX_DEPTH {
+                        fixed.skipped += 1;
+                        continue;
+                    }
+                    let Ok(child) = open_at(dir, &name, libc::O_DIRECTORY) else { continue };
+                    let Ok(now) = fstat(child.as_raw_fd()) else { continue };
+                    if now.ino != st.ino || now.dev != st.dev {
+                        continue;
+                    }
+                    let _ = fix_fd(child.as_raw_fd(), &now, uid, gid, wanted(rule.modes, true, now.mode), fixed);
+                    walk(child.as_raw_fd(), dev, rule, depth + 1, fixed);
+                }
+                k if k == libc::S_IFREG as u32 => {
+                    // Another name of the file may be somewhere no one should reach through this one.
+                    if st.nlink > 1 {
+                        fixed.skipped += 1;
+                        continue;
+                    }
+                    if st.uid == uid && st.gid == gid && wanted(rule.modes, false, st.mode) == st.mode {
+                        continue;
+                    }
+                    let Ok(file) = open_at(dir, &name, libc::O_NONBLOCK) else { continue };
+                    let Ok(now) = fstat(file.as_raw_fd()) else { continue };
+                    if now.kind != libc::S_IFREG as u32 || now.nlink > 1 {
+                        continue;
+                    }
+                    let _ = fix_fd(file.as_raw_fd(), &now, uid, gid, wanted(rule.modes, false, now.mode), fixed);
+                }
+                k if k == libc::S_IFLNK as u32 || k == libc::S_IFIFO as u32 || k == libc::S_IFSOCK as u32 => {
+                    if st.uid != uid || st.gid != gid {
+                        // The entry itself, never what a link points to.
+                        if unsafe { libc::fchownat(dir, name.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+                            fixed.changed += 1;
+                        }
+                    }
+                }
+                // Device nodes keep their owners: an app given one would reach the hardware behind it.
+                _ => fixed.skipped += 1,
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod walk {
+    use super::{Fixed, Rule};
+    use std::io;
+    use std::path::Path;
+
+    pub fn fix_tree(_: &Path, _: &Rule, _: bool) -> io::Result<Fixed> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gizlet-layout-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn me() -> (u32, u32) {
+        unsafe { (libc::getuid(), libc::getgid()) }
+    }
+
+    #[test]
+    fn modes_follow_the_table() {
+        assert_eq!(wanted(Modes::Package, true, 0o700), 0o755);
+        assert_eq!(wanted(Modes::Package, false, 0o700), 0o755, "executable by its owner");
+        assert_eq!(wanted(Modes::Package, false, 0o600), 0o644);
+        assert_eq!(wanted(Modes::Home, true, 0o755), 0o2770);
+        assert_eq!(wanted(Modes::Home, false, 0o644), 0o660);
+        assert_eq!(wanted(Modes::Home, false, 0o755), 0o770, "a script stays runnable");
+        assert_eq!(wanted(Modes::Keep, false, 0o4755), 0o4755);
+    }
+
+    #[test]
+    fn fixes_only_what_is_wrong_without_following_links() {
+        let (uid, gid) = me();
+        let root = temp("tree");
+        let pkg = root.join("pkg");
+        fs::create_dir_all(pkg.join("bin/deep")).unwrap();
+        fs::write(pkg.join("bin/run"), "#!/bin/sh\n").unwrap();
+        fs::write(pkg.join("data.txt"), "x").unwrap();
+        fs::write(root.join("outside"), "keep").unwrap();
+        for (path, m) in [(&pkg, 0o700), (&pkg.join("bin"), 0o700), (&pkg.join("bin/deep"), 0o700)] {
+            fs::set_permissions(path, fs::Permissions::from_mode(m)).unwrap();
+        }
+        fs::set_permissions(pkg.join("bin/run"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(pkg.join("data.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(root.join("outside"), fs::Permissions::from_mode(0o600)).unwrap();
+        // A link out of the tree, and a second name of a file: neither is changed.
+        std::os::unix::fs::symlink(root.join("outside"), pkg.join("link")).unwrap();
+        fs::hard_link(root.join("outside"), pkg.join("hard")).unwrap();
+        let rule = Rule { uid, gid, ..Rule::package() };
+        let fixed = fix_tree(&pkg, &rule).unwrap();
+        assert_eq!(fixed.changed, 5, "{fixed:?}");
+        assert_eq!(fixed.skipped, 1, "{fixed:?}");
+        for dir in [&pkg, &pkg.join("bin"), &pkg.join("bin/deep")] {
+            assert_eq!(mode(dir), 0o755, "{}", dir.display());
+        }
+        assert_eq!(mode(&pkg.join("bin/run")), 0o755);
+        assert_eq!(mode(&pkg.join("data.txt")), 0o644);
+        assert_eq!(mode(&root.join("outside")), 0o600, "the link's and the hard link's target stay as they were");
+        // A second pass changes nothing.
+        assert_eq!(fix_tree(&pkg, &rule).unwrap().changed, 0);
+        // The top folder itself is opened without following a link.
+        std::os::unix::fs::symlink(&pkg, root.join("pkg-link")).unwrap();
+        assert!(fix_tree(&root.join("pkg-link"), &rule).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_home_is_shared_by_its_group() {
+        let (uid, gid) = me();
+        let home = temp("home");
+        fs::create_dir_all(home.join("music")).unwrap();
+        fs::write(home.join("music/song.mp3"), "x").unwrap();
+        fs::write(home.join("run.sh"), "x").unwrap();
+        fs::set_permissions(home.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(home.join("music/song.mp3"), fs::Permissions::from_mode(0o644)).unwrap();
+        fix_tree(&home, &Rule { uid, gid, ..Rule::home() }).unwrap();
+        assert_eq!(mode(&home) & 0o777, 0o770);
+        assert_eq!(mode(&home.join("music")) & 0o777, 0o770);
+        assert_eq!(mode(&home.join("music/song.mp3")), 0o660);
+        assert_eq!(mode(&home.join("run.sh")), 0o770);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_private_folder_keeps_its_modes_and_the_owner_is_its_user() {
+        let (uid, gid) = me();
+        let root = temp("private");
+        let saves = root.join("apps/dev.example.game");
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("slot1"), "x").unwrap();
+        fs::set_permissions(saves.join("slot1"), fs::Permissions::from_mode(0o640)).unwrap();
+        fix_tree(&saves, &Rule { gid, ..Rule::private(uid) }).unwrap();
+        assert_eq!(mode(&saves), 0o700);
+        assert_eq!(mode(&saves.join("slot1")), 0o640);
+        assert_eq!(fs::metadata(&saves).unwrap().uid(), uid);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_path_finds_gizlet_first() {
+        let path = app_path();
+        let parts: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(parts[0], Path::new(CLI_DIR));
+        assert_eq!(parts.iter().filter(|p| *p == Path::new(CLI_DIR)).count(), 1);
+    }
+
+    #[test]
+    fn only_root_reaches_uinput_and_the_overlay() {
+        assert_eq!(PRIVATE_DEVICES, ["/dev/uinput", "/dev/gizlet-osd"]);
+        // Anything not a character device, or missing, is left as it is.
+        let dir = temp("devices");
+        fs::write(dir.join("not-a-device"), "").unwrap();
+        fs::set_permissions(dir.join("not-a-device"), fs::Permissions::from_mode(0o666)).unwrap();
+        private_devices(&[&dir.join("not-a-device"), &dir.join("missing")]).unwrap();
+        assert_eq!(mode(&dir.join("not-a-device")), 0o666);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_app_and_service_group_may_ping() {
+        let dir = temp("ping");
+        let range = dir.join("ping_group_range");
+        // The kernel's default lets no group.
+        fs::write(&range, "1\t0\n").unwrap();
+        ping_groups(&range).unwrap();
+        assert_eq!(fs::read_to_string(&range).unwrap(), "0 2147483647\n");
+        // One that already lets them all is left as it is.
+        fs::write(&range, "100\t60000\n").unwrap();
+        ping_groups(&range).unwrap();
+        assert_eq!(fs::read_to_string(&range).unwrap(), "100\t60000\n");
+        assert!(ping_groups(&dir.join("missing")).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_runtime_is_reachable_through_its_link() {
+        let root = temp("runtime");
+        let generation = root.join(".runtime-1.abcdef/root");
+        fs::create_dir_all(generation.join("lib")).unwrap();
+        for (dir, m) in [(&root, 0o700), (&root.join(".runtime-1.abcdef"), 0o700), (&generation, 0o750)] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(m)).unwrap();
+        }
+        std::os::unix::fs::symlink(".runtime-1.abcdef/root", root.join("1-current")).unwrap();
+        readable(&root.join("1-current"), &root).unwrap();
+        assert_eq!(mode(&root), 0o711);
+        assert_eq!(mode(&root.join(".runtime-1.abcdef")), 0o711);
+        assert_eq!(mode(&generation), 0o755);
+        assert_eq!(mode(&generation.join("lib")), 0o755, "below it, as it was");
+        assert!(readable(&root.join("missing"), &root).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// As root only, as on Gizlet OS (`sudo cargo test` on Linux): saves an
+    /// older OS left root's and nobody's (65534), down to the deepest file,
+    /// become the app's; a link in them is changed itself, never its target.
+    #[test]
+    fn saves_of_root_and_nobody_become_the_apps() {
+        if !accounts::is_root() {
+            return;
+        }
+        let root = temp("saves");
+        let saves = root.join("apps/dev.example.retro");
+        fs::create_dir_all(saves.join("states/deep")).unwrap();
+        fs::write(saves.join("config.ini"), "x").unwrap();
+        fs::write(saves.join("states/deep/slot1"), "x").unwrap();
+        fs::write(root.join("elsewhere"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), saves.join("states/link")).unwrap();
+        let chown = |p: &Path, id: u32| std::os::unix::fs::lchown(p, Some(id), Some(id)).unwrap();
+        for p in [saves.join("states"), saves.join("states/deep"), saves.join("states/deep/slot1"), saves.join("states/link")] {
+            chown(&p, 65534);
+        }
+        fs::set_permissions(saves.join("states/deep"), fs::Permissions::from_mode(0o700)).unwrap();
+        let fixed = fix_tree(&saves, &Rule::private(20321)).unwrap();
+        for p in [&saves, &saves.join("config.ini"), &saves.join("states"), &saves.join("states/deep"), &saves.join("states/deep/slot1"), &saves.join("states/link")] {
+            let meta = fs::symlink_metadata(p).unwrap();
+            assert_eq!((meta.uid(), meta.gid()), (20321, 20321), "{}", p.display());
+        }
+        assert_eq!(fixed.changed, 6, "{fixed:?}");
+        assert_eq!(mode(&saves), 0o700);
+        assert_eq!(mode(&saves.join("states/deep")), 0o700, "the modes inside stay");
+        assert_eq!(fs::metadata(root.join("elsewhere")).unwrap().uid(), 0, "the link's target stays root's");
+        assert_eq!(fix_tree(&saves, &Rule::private(20321)).unwrap().changed, 0, "a second pass changes nothing");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saves_kept_after_an_uninstall_get_their_user_too() {
+        let prefix = temp("known");
+        let library = Library::new(prefix.clone());
+        for dir in [library.apps_dir().join("dev.example.here"), library.services_dir().join("dev.example.daemon"),
+                    prefix.join("profiles/0123456789abcdef/apps/dev.example.gone"), prefix.join("profiles/0123456789abcdef/apps/dev.example.here"),
+                    prefix.join("profiles/fedcba9876543210/services/dev.example.old"), prefix.join("profiles/fedcba9876543210/apps/Not An ID")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        assert_eq!(known_ids(&library), ["dev.example.daemon", "dev.example.gone", "dev.example.here", "dev.example.old"]);
+        let _ = fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn files_every_program_reads_stay_readable_when_rewritten() {
+        let dir = temp("readable");
+        let conf = dir.join("asound.conf");
+        fs::write(&conf, "same").unwrap();
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o600)).unwrap();
+        crate::write_readable(&conf, b"same").unwrap();
+        assert_eq!(mode(&conf), 0o644, "unchanged, yet readable");
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o600)).unwrap();
+        crate::write_readable(&conf, b"changed").unwrap();
+        assert_eq!((mode(&conf), fs::read_to_string(&conf).unwrap().as_str()), (0o644, "changed"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_last_run_of_an_app_unmounts_its_root_filesystem() {
+        let dir = temp("rootfs-users");
+        let (a, first, mutex) = Users::join(&dir, "dev.example.retro").unwrap();
+        assert!(first, "the first run mounts");
+        // Until it is mounted, another run of it waits.
+        let waiting = {
+            let dir = dir.clone();
+            std::thread::spawn(move || Users::join(&dir, "dev.example.retro").map(|(users, first, _)| (users, first)))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!waiting.is_finished(), "a second run waits for the mount");
+        drop(mutex);
+        let (b, first) = waiting.join().unwrap().unwrap();
+        assert!(!first, "a second run at once shares the mount");
+        let (other, first, _) = Users::join(&dir, "dev.example.other").unwrap();
+        assert!(first, "another app's runs are its own");
+        assert!(a.leave().is_none(), "the second run still uses it");
+        drop(a);
+        let mutex = b.leave().expect("the last run unmounts");
+        drop((mutex, b));
+        let (again, first, _) = Users::join(&dir, "dev.example.retro").unwrap();
+        assert!(first, "a run after them all mounts afresh");
+        drop((again, other));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
