@@ -40,13 +40,21 @@ class Console:
         self.guest = guest
         self.serial = serial
         self.pending = bytearray()
+        # The wait of an expect that names none; a slow scenario raises it for its own steps.
+        self.timeout = 120
+        # What the guest is doing and since when, for the TIMING lines on standard error:
+        # each boot until its first prompt, and each command until the prompt after it.
+        self.timed = ("boot", time.monotonic())
 
-    def expect(self, marker, timeout=120):
-        """Waits up to TIMEOUT seconds for MARKER and returns what came before it."""
+    def expect(self, marker, timeout=None):
+        """Waits up to TIMEOUT seconds (the console's own wait without one) for MARKER and returns
+        what came before it. Running out of time dumps what the guest is doing first."""
+        timeout = self.timeout if timeout is None else timeout
         deadline = time.monotonic() + timeout
         while marker not in self.pending:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not self.serial.select(remaining):
+                self.dump_state(f"no {marker!r} after {timeout} s")
                 raise TimeoutError(f"waiting for {marker!r}")
             chunk = os.read(self.guest.stdout.fileno(), 8192)
             if not chunk:
@@ -57,9 +65,42 @@ class Console:
         at = self.pending.index(marker)
         before = bytes(self.pending[:at])
         del self.pending[:at + len(marker)]
+        if marker == PROMPT and self.timed:
+            what, since = self.timed
+            print(f"TIMING {time.monotonic() - since:8.2f}s {what[:110]}", file=sys.stderr, flush=True)
+            self.timed = None
         return before
 
+    def dump_state(self, why):
+        """Prints the guest's processes, who holds the Launcher releases' lock and systemd's jobs,
+        so a step that hangs reads differently from one that is only slow. The command still
+        running is interrupted (Ctrl-C) first, as the console is the only way in."""
+        print(f"\n==== guest state: {why} ====", flush=True)
+        end = b"guest-state-dumped"
+        self.guest.stdin.write(b"\x03\n"
+            b"ps -eo pid,ppid,stat,etime,args; "
+            b"echo '-- holders of /run/gizlet-launcher.lock:'; "
+            b"for f in /proc/[0-9]*/fd/*; do case $(readlink \"$f\" 2>/dev/null) in "
+            b"*gizlet-launcher.lock) echo \"$f\";; esac; done; "
+            b"echo '-- systemd jobs:'; systemctl list-jobs --no-pager; echo " + end + b"-$((1+1))\n")
+        self.guest.stdin.flush()
+        deadline = time.monotonic() + 60
+        seen = bytearray()
+        while end + b"-2" not in seen:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self.serial.select(remaining):
+                print("\n==== the guest did not answer ====", flush=True)
+                return
+            chunk = os.read(self.guest.stdout.fileno(), 8192)
+            if not chunk:
+                return
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+            seen.extend(chunk)
+        print("\n==== end of guest state ====", flush=True)
+
     def enter(self, line):
+        self.timed = (line.replace("\n", " "), time.monotonic())
         self.guest.stdin.write((line + "\n").encode())
         self.guest.stdin.flush()
 
@@ -1929,6 +1970,16 @@ def check_profiles(disk, kernel, root):
 
 
 def install_launcher_updates(console, pack_release):
+    # Each step signs or verifies a bundle of about 10 MB under QEMU: on a slow runner that takes
+    # longer than the usual two minutes.
+    usual, console.timeout = console.timeout, 300
+    try:
+        install_launcher_updates_steps(console, pack_release)
+    finally:
+        console.timeout = usual
+
+
+def install_launcher_updates_steps(console, pack_release):
     console.command("set +H; mkdir -p /data/device/launcher-releases /tmp/updates && cd /tmp/updates")
     send(console, pack_release.read_bytes(), "/tmp/updates/pack.sh")
     console.command("cp /usr/lib/gizlet/launcher/start start.sh && ssh-keygen -qt ed25519 -N '' -f test-key")
