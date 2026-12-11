@@ -91,14 +91,17 @@ rollback() {
 }
 
 # Warms the Launcher's hot runtime libraries into the page cache across 4 cores
-# without holding any fd on trial mounts or stdout/stderr pipes.
+# without holding any fd on trial mounts or stdout/stderr pipes, nor the
+# Launcher release lock: `launcher-release select` runs restore holding it on
+# fd 9, and a warmer that kept it would make an update staged right after boot
+# wait until the libraries are read.
 warm_runtime() {
     r=$1
     [ -d "$r/lib" ] || return 0
-    ( cat "$r/lib/libraylib.so.600" "$r/lib/libEGL.so.1" "$r/lib/libEGL_mesa.so.0" "$r/lib/libGLESv2.so.2" "$r/lib/libgbm.so.1" "$r/lib/libdrm.so.2" "$r/lib/libasound.so.2" ) </dev/null >/dev/null 2>&1 &
-    ( cat "$r/lib/libgallium"*.so* "$r/lib/dri/rockchip_dri.so" "$r/lib/dri/panfrost_dri.so" ) </dev/null >/dev/null 2>&1 &
-    ( cat "$r/lib/libLLVM"*.so* ) </dev/null >/dev/null 2>&1 &
-    ( cat "$r/lib/libc.so.6" "$r/lib/libm.so.6" "$r/lib/libz.so.1" "$r/lib/libzstd.so.1" "$r/lib/libexpat.so.1" ) </dev/null >/dev/null 2>&1 &
+    ( cat "$r/lib/libraylib.so.600" "$r/lib/libEGL.so.1" "$r/lib/libEGL_mesa.so.0" "$r/lib/libGLESv2.so.2" "$r/lib/libgbm.so.1" "$r/lib/libdrm.so.2" "$r/lib/libasound.so.2" ) </dev/null >/dev/null 2>&1 9>&- &
+    ( cat "$r/lib/libgallium"*.so* "$r/lib/dri/rockchip_dri.so" "$r/lib/dri/panfrost_dri.so" ) </dev/null >/dev/null 2>&1 9>&- &
+    ( cat "$r/lib/libLLVM"*.so* ) </dev/null >/dev/null 2>&1 9>&- &
+    ( cat "$r/lib/libc.so.6" "$r/lib/libm.so.6" "$r/lib/libz.so.1" "$r/lib/libzstd.so.1" "$r/lib/libexpat.so.1" ) </dev/null >/dev/null 2>&1 9>&- &
 }
 
 mount_candidate() {
