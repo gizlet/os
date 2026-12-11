@@ -2,7 +2,7 @@ load("//boards/gameconsole/r36:card.bzl", "R36_CARD", "R36_DATA_UUID", "R36_UBOO
 load("//boards/gameconsole/r36:variables/registry.bzl", "DISK_RULES", "VARIANTS", "variant_file", "variant_paths")
 load("//devops/bazel/debian:defs.bzl", "debian_base")
 load("//devops/bazel/rockchip:defs.bzl", "rockchip_sd_image")
-load("//rootfs:rootfs.bzl", "ROOTFS_DEBS", "ROOTFS_DIRECTORIES", "ROOTFS_DISABLE", "ROOTFS_ENABLE", "ROOTFS_EXECUTABLES", "ROOTFS_FILES", "ROOTFS_LICENSES", "ROOTFS_MASK", "ROOTFS_SUITE", "ROOTFS_SYMLINKS")
+load("//rootfs:rootfs.bzl", "ROOTFS_ACCOUNTS", "ROOTFS_DEBS", "ROOTFS_DIRECTORIES", "ROOTFS_DISABLE", "ROOTFS_ENABLE", "ROOTFS_EXECUTABLES", "ROOTFS_FILES", "ROOTFS_LICENSES", "ROOTFS_MASK", "ROOTFS_SUITE", "ROOTFS_SYMLINKS")
 load("//targets/sd_image/gameconsole/r36/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_test", "rockchip_card_test")
 load("//third_party/linux-firmware:firmware.bzl", "FIRMWARE_FILES", "FIRMWARE_LICENSES", "FIRMWARE_LICENSE_NAMES", "FIRMWARE_SYMLINKS")
 
@@ -18,6 +18,7 @@ _R36 = [_BOARD + "r36"]
 debian_base(
     name = "rootfs",
     out = "parts/rootfs.sqfs",
+    accounts = ROOTFS_ACCOUNTS,
     debs = ROOTFS_DEBS,
     kernel_modules = _BOARD + "parts/kernel-modules.tar",
     directories = ROOTFS_DIRECTORIES,

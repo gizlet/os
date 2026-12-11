@@ -2,7 +2,12 @@
 # The base system selects one Launcher release for the whole boot.
 set -eu
 export LC_ALL=C
-umask 077
+# Apps and services run as their own users and call /usr/bin/gizlet too:
+# they reach the selected CLI, which hands what they may do to root, under
+# their own umask, and take none of root's locks or files.
+root=
+[ "$(id -u)" -ne 0 ] || root=yes
+[ -z "$root" ] || umask 077
 # Each installed release is a version folder here: MAJOR.MINOR.PATCH, or
 # MAJOR.MINOR.PATCH-dev.N from the dev channel. The device setting
 # allowed_signers trusts another signing key, and system-channel (stable or
@@ -148,6 +153,8 @@ select_release() {
         fi
     fi
     printf '%s\n' "$version" > "$active.new"
+    # Read by /usr/bin/gizlet of programs without root.
+    chmod 0644 "$active.new"
     mv -fT "$active.new" "$active"
     if [ -d "$releases" ]; then
         prune "$version"
@@ -200,7 +207,7 @@ install_release() {
         trusted=$factory/allowed_signers
     fi
     regular "$trusted" || fail "configure a trusted signing key in $trusted"
-    mkdir -p "$releases"
+    [ -d "$releases" ] || mkdir -p -m 0711 "$releases"
     staging=$(mktemp -d "$releases/.install.XXXXXX")
     trap 'rm -rf -- "$staging"' EXIT
     trap 'exit 1' HUP INT TERM
@@ -235,8 +242,10 @@ install_release() {
     expected=$(printf '%s\n' manifest start bin/gizlet-launcher bin/cli)
     [ "$members" = "$expected" ] || fail 'unexpected release archive contents'
     release=$staging/release
-    mkdir -p "$release/bin"
+    # Readable to programs without root, which run its CLI.
+    mkdir -p -m 0755 "$release" "$release/bin"
     from_tar manifest > "$release/manifest"
+    chmod 0644 "$release/manifest"
     IFS=' ' read -r _ version _ < "$release/manifest" || fail 'invalid release manifest'
     valid_version "$version" || fail 'invalid release version'
     [ "$#" -eq 1 ] || [ "$version" = "$3" ] || fail 'unexpected Launcher bundle version'
@@ -265,7 +274,10 @@ install_release() {
     printf 'Installed Launcher release %s. Restart to select the latest release.\n' "$version"
 }
 
-if [ "${0##*/}" = gizlet ]; then
+if [ "${0##*/}" = gizlet ] && [ -z "$root" ]; then
+    dir=$(active_dir)
+    exec "$dir/bin/cli" "$@"
+elif [ "${0##*/}" = gizlet ]; then
     case ${1-} in
         update)
             [ "$#" -eq 2 ] || fail 'usage: gizlet update FILE|HTTPS_URL'

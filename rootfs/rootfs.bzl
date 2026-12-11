@@ -9,6 +9,10 @@ ROOTFS_SUITE = "trixie"
 
 ROOTFS_DIRECTORIES = ["data"]
 
+# The owner of every profile's home/, whose group every app is in
+# (launcher/src/accounts.rs). Older bases get the entry at boot instead.
+ROOTFS_ACCOUNTS = ["gizlet-home:1000:/home"]
+
 ROOTFS_FILES = {
     "//rootfs:etc/hostname": "etc/hostname",
     "//rootfs:etc/hosts": "etc/hosts",
