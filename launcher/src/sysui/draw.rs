@@ -1450,13 +1450,17 @@ mod tests {
             }
             for (w, h) in SIZES {
                 let mut canvas = Canvas::new(w, h);
+                // The first frame of a fresh renderer rasterizes glyphs, decodes the cover and draws the base.
+                let started = std::time::Instant::now();
+                Renderer::new().render(&menu, ctx, &mut canvas);
+                let cold = started.elapsed();
                 renderer.render(&menu, ctx, &mut canvas);
                 let started = std::time::Instant::now();
                 const FRAMES: u32 = 20;
                 for _ in 0..FRAMES {
                     renderer.render(&menu, ctx, &mut canvas);
                 }
-                eprintln!("{name} {w}x{h}: {:?} a frame", started.elapsed() / FRAMES);
+                eprintln!("{name} {w}x{h}: first frame {cold:?}, then {:?} a frame", started.elapsed() / FRAMES);
                 write_png(&canvas, true, &out.join(format!("{name}-{w}x{h}.png")));
                 write_png(&canvas, false, &out.join(format!("{name}-{w}x{h}-overlay.png")));
             }
