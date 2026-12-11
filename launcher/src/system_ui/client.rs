@@ -9,7 +9,7 @@
 //! [`request`] is a short exchange for one question, as `gizlet run` asks
 //! whether the app it is about to start is in the background.
 
-use super::proto::{Command, ControlLine, Lines};
+use super::proto::{Command, ControlLine, Lines, SESSIONS_LINE_MAX};
 use serde::Deserialize;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -130,7 +130,7 @@ impl Watch {
     pub fn new() -> Self {
         Self {
             stream: None,
-            lines: Lines::default(),
+            lines: Lines::with_max(SESSIONS_LINE_MAX),
             retry_at: Instant::now(),
             now: NowPlaying::default(),
             received: Instant::now(),
@@ -187,7 +187,7 @@ impl Watch {
             if let Ok(stream) = UnixStream::connect(super::control_socket()) {
                 if stream.set_nonblocking(true).is_ok() {
                     self.stream = Some(stream);
-                    self.lines = Lines::default();
+                    self.lines = Lines::with_max(SESSIONS_LINE_MAX);
                     self.send(&ControlLine::Watch);
                     if let Some(kids) = self.kids {
                         self.send(&ControlLine::Kids(kids));
