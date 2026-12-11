@@ -132,9 +132,17 @@ pub struct Manifest {
     pub names: BTreeMap<String, String>,
     #[serde(default)]
     pub descriptions: BTreeMap<String, String>,
+    /// How much memory the app needs: `heavy` ends the app playing in the
+    /// background before it starts. Other values mean nothing yet.
+    pub memory_tier: Option<String>,
 }
 
 impl Manifest {
+    /// The manifest says the app is heavy: `memory_tier = "heavy"`.
+    pub fn heavy(&self) -> bool {
+        self.memory_tier.as_deref() == Some("heavy")
+    }
+
     pub fn parse(text: &str) -> Result<Manifest, String> {
         if !text.trim_start().starts_with('{') {
             return Err(format!("{MANIFEST} must be a JSON object"));
@@ -1352,6 +1360,20 @@ pub(crate) mod tests {
         assert!(kind(Some(2), None).unwrap_err().contains("must name its kind"));
         assert!(kind(Some(2), Some("rom")).unwrap_err().contains("unsupported package kind \"rom\""));
         assert!(kind(Some(3), Some("app")).unwrap_err().contains("unsupported manifest schema 3"));
+    }
+
+    #[test]
+    fn a_manifest_may_say_the_app_is_heavy() {
+        let with = |tier: Option<&str>| {
+            let mut m: serde_json::Value = serde_json::from_str(&manifest_v("dev.example.hello", None, None)).unwrap();
+            if let Some(tier) = tier {
+                m["memory_tier"] = tier.into();
+            }
+            Manifest::parse(&m.to_string()).unwrap()
+        };
+        assert!(with(Some("heavy")).heavy());
+        assert!(!with(Some("light")).heavy());
+        assert!(!with(None).heavy(), "older manifests have no memory_tier");
     }
 
     #[test]
