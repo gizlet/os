@@ -10017,10 +10017,17 @@ mod tests {
         write_mock("debug/gpio", b"gpiochip2: GPIOs 64-95, gpio2:\n gpio-86 (|Headphones) in lo IRQ\n");
         write_mock("debug/clk/clk_summary", b"clock enable_cnt prepare_cnt rate\n clk_i2s1_out 0 0 12288000\n");
         write_mock("debug/regmap/0-0020/registers", b"15: 0f\n30: 02\n3d: e0\n40: a5\n47: 40\n");
+        write_mock(
+            "sys/class/sound/card0/device/rk817-hifi/pmdown_time",
+            b"5000\n",
+        );
         write_mock("snd_soc_core/pmdown_time", b"5000\n");
 
+        let link_pmdown = mock_root.join("sys/class/sound/card0/device/rk817-hifi/pmdown_time");
         let paths = AudioPaths {
             asound_dir: mock_root.join("asound"),
+            sound_class_dir: mock_root.join("sys/class/sound"),
+            platform_devices_dir: mock_root.join("sys/devices/platform"),
             debug_gpio: mock_root.join("debug/gpio"),
             clk_summary: mock_root.join("debug/clk/clk_summary"),
             regmap_dir: mock_root.join("debug/regmap"),
@@ -10097,8 +10104,10 @@ mod tests {
         move_to(&mut app, AudioTestRow::PmdownTime);
         app.update(&press(Action::Right), 0.016);
         assert_eq!(app.audio_test.pmdown_ms, 150);
-        wait_until(&mut app, &|_| {
-            std::fs::read_to_string(&paths.pmdown_time).ok().as_deref() == Some("150")
+        wait_until(&mut app, &|a| {
+            a.audio_test.pmdown_ms == 150
+                && std::fs::read_to_string(&link_pmdown).ok().as_deref() == Some("150")
+                && std::fs::read_to_string(&paths.pmdown_time).ok().as_deref() == Some("150")
         });
 
         move_to(&mut app, AudioTestRow::RegmapView);
@@ -10119,6 +10128,9 @@ mod tests {
         app.update(&press(Action::Y), 0.016);
         wait_until(&mut app, &|a| {
             a.audio_test.pmdown_ms == 5000
+                && std::fs::read_to_string(&link_pmdown)
+                    .ok()
+                    .is_some_and(|s| s.trim() == "5000")
                 && std::fs::read_to_string(&paths.pmdown_time)
                     .ok()
                     .is_some_and(|s| s.trim() == "5000")
@@ -10130,6 +10142,7 @@ mod tests {
         app.update(&press(Action::Right), 0.016);
         wait_until(&mut app, &|a| {
             a.audio_test.pmdown_ms == 150
+                && std::fs::read_to_string(&link_pmdown).ok().as_deref() == Some("150")
                 && std::fs::read_to_string(&paths.pmdown_time).ok().as_deref() == Some("150")
         });
 
@@ -10143,6 +10156,11 @@ mod tests {
         assert_eq!(app.sync_audio_diag(&mut player), Some(false));
         assert!(!app.audio_diag_player_paused());
         assert!(!app.audio_test.has_worker());
+        assert_eq!(
+            std::fs::read_to_string(&link_pmdown).unwrap().trim(),
+            "5000",
+            "exiting AudioTest must restore link-level pmdown_time before unpausing player"
+        );
         assert_eq!(
             std::fs::read_to_string(&paths.pmdown_time).unwrap().trim(),
             "5000",
