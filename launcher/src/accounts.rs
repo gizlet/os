@@ -85,6 +85,19 @@ pub fn root_env(home: &Path) -> (Vec<(&'static str, PathBuf)>, [&'static str; 3]
     (set, ["XDG_CACHE_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"])
 }
 
+/// Takes root's own environment ([`root_env`]) away from `cmd`, a program that runs without root:
+/// root's XDG folders, so it gets the defaults in its own HOME, and root's HOME unless `cmd` sets
+/// its own.
+pub fn clear_root_env(cmd: &mut std::process::Command) {
+    let (set, _) = root_env(Path::new(ROOT_HOME));
+    let own_home = cmd.get_envs().any(|(key, value)| key == "HOME" && value.is_some());
+    for (key, _) in set {
+        if key != "HOME" || !own_home {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 /// Gives this process, root on Gizlet OS, [`root_env`] in [`ROOT_HOME`], whatever it inherited.
 /// Called first thing in `main`, before any thread starts.
 pub fn secure_root_env() {

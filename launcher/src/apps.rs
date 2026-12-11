@@ -492,10 +492,8 @@ impl Library {
     pub(crate) fn run_unprivileged(&self, cmd: &mut std::process::Command, id: &str, run_as: &crate::accounts::Credentials) -> io::Result<()> {
         let cache = self.prepare_cache(id, run_as.uid, run_as.gid)?;
         // Root's own XDG folders are not the program's: it gets the defaults, in its HOME.
+        crate::accounts::clear_root_env(cmd);
         cmd.env("XDG_CACHE_HOME", &cache)
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_STATE_HOME")
             .env("PATH", crate::layout::app_path())
             .env_remove(crate::broker::BROKER_ENV)
             .env_remove(crate::broker::FOR_ENV);

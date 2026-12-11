@@ -1027,7 +1027,7 @@ impl Library {
         if crate::accounts::enforced() {
             match self.service_user(&package, &runtime) {
                 Ok(user) => {
-                    cmd.env("XDG_CACHE_HOME", self.cache_dir(id));
+                    self.daemon_env(&mut cmd, id);
                     user.apply(&mut cmd);
                 }
                 Err(e) => return format!("cannot start {id} as its own user: {e}"),
@@ -1208,6 +1208,14 @@ impl Library {
             .env("GIZLET_RUNTIME_DIR", runtime)
             .env("HOME", &state);
         Ok(cmd)
+    }
+
+    /// What the daemon of the service `id` runs with besides [`Library::service_command`]'s: its
+    /// own cache, and none of root's own HOME and XDG folders, which `gizlet service exec` has as
+    /// root (see [`crate::accounts::secure_root_env`]).
+    fn daemon_env(&self, cmd: &mut std::process::Command, id: &str) {
+        crate::accounts::clear_root_env(cmd);
+        cmd.env("XDG_CACHE_HOME", self.cache_dir(id));
     }
 
     /// The user the service of `package` runs as, its runtime folder, state
@@ -1453,6 +1461,35 @@ pub(crate) mod tests {
                      "RuntimeDirectory=gizlet-services/dev.example.clock", "RuntimeDirectoryMode=0700", "PrivateTmp=yes"] {
             assert!(unit.lines().any(|l| l == line), "{line} in {unit}");
         }
+    }
+
+    #[test]
+    fn a_service_daemon_gets_none_of_roots_home_or_xdg_folders() {
+        let dir = temp("svc-daemon-env");
+        let (lib, _units) = library(&dir);
+        lib.install(&service(&dir, A, "0.1.0")).unwrap();
+        let package = lib.find_service(A).unwrap();
+        let runtime = dir.join("runtime");
+        let mut cmd = lib.service_command(&package, &package.entry(), &runtime).unwrap();
+        // As `gizlet service exec` has it, root, after secure_root_env.
+        let (root, _) = crate::accounts::root_env(Path::new(crate::accounts::ROOT_HOME));
+        for (key, value) in &root {
+            if *key != "HOME" {
+                cmd.env(key, value);
+            }
+        }
+        lib.daemon_env(&mut cmd, A);
+        let env: BTreeMap<String, Option<String>> =
+            cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        for (key, value) in &env {
+            assert!(!value.as_deref().is_some_and(|v| v.starts_with(crate::accounts::ROOT_HOME)), "{key}={value:?}");
+        }
+        for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+            assert_eq!(env.get(key), Some(&None), "{key} is taken away, not inherited");
+        }
+        assert_eq!(env["HOME"].as_deref(), Some(lib.service_data(A).to_str().unwrap()), "its HOME is its state");
+        assert_eq!(env["XDG_CACHE_HOME"].as_deref(), Some(lib.cache_dir(A).to_str().unwrap()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

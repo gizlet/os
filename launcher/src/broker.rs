@@ -158,6 +158,13 @@ pub struct Broker {
     ino: Option<u64>,
 }
 
+/// The name of app `id`'s broker socket: the start of a SHA-256 of the ID, so the path stays far
+/// below the 107 bytes a Unix socket address holds whatever the ID's length (up to 128 bytes), and
+/// the run that brings the app back from the background finds the same one.
+pub fn socket_name(id: &str) -> String {
+    crate::store::sha256_hex(id.as_bytes())[..16].to_string()
+}
+
 fn socket_ino(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     fs::symlink_metadata(path).ok().map(|m| m.ino())
@@ -189,9 +196,10 @@ impl Broker {
         // A path of the app's own, so an app that went to the background reaches its broker again
         // when it comes forward, through the GIZLET_BROKER it started with; one another run of
         // the same app still listens on gets a name of its own.
-        let own = dir.join(format!("{}.sock", caller.id));
+        let name = socket_name(&caller.id);
+        let own = dir.join(format!("{name}.sock"));
         let path = if UnixStream::connect(&own).is_ok() {
-            dir.join(format!("{}.{}-{}.sock", caller.id, std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)))
+            dir.join(format!("{name}.{}-{}.sock", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)))
         } else {
             own
         };
@@ -691,13 +699,35 @@ mod tests {
     }
 
     #[test]
+    fn a_broker_socket_fits_its_address_whatever_the_id() {
+        let long = format!("dev.example.{}", "a".repeat(128 - "dev.example.".len()));
+        assert_eq!(long.len(), 128);
+        assert!(apps::is_valid_id(&long), "a valid ID of the longest kind");
+        let name = socket_name(&long);
+        assert_eq!(name, socket_name(&long), "the same for the run that brings it back");
+        assert_ne!(name, socket_name("dev.example.app"));
+        // On Gizlet OS, with the run suffix another run at once adds: far below sun_path's 107 bytes.
+        let path = format!("{DIR}/{name}.{}-{}.sock", u32::MAX, u32::MAX);
+        assert!(path.len() <= 64, "{path} is {} bytes", path.len());
+        // And it listens, and is reached, under that name.
+        let dir = std::env::temp_dir().join(format!("gizlet-broker-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let broker = Broker::start_in(&dir, Caller { id: long.clone(), ..caller(false) }, &dir, PathBuf::from("/bin/true")).unwrap();
+        assert_eq!(broker.path(), dir.join(format!("{name}.sock")));
+        assert!(UnixStream::connect(broker.path()).is_ok());
+        drop(broker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_app_finds_its_broker_at_the_same_path_when_it_comes_back() {
         let dir = std::env::temp_dir().join(format!("gizlet-broker-path-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let exe = PathBuf::from("/bin/true");
         let first = Broker::start_in(&dir, caller(false), &dir, exe.clone()).unwrap();
-        assert_eq!(first.path(), dir.join("dev.example.app.sock"));
+        assert_eq!(first.path(), dir.join(format!("{}.sock", socket_name("dev.example.app"))));
         // Another run of the same app at once gets a name of its own, and leaves the first's alone.
         let second = Broker::start_in(&dir, caller(false), &dir, exe.clone()).unwrap();
         assert_ne!(second.path(), first.path());
