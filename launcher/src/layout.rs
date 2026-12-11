@@ -211,6 +211,9 @@ pub fn prepare(library: &Library) {
     if let Err(e) = run_files() {
         problems.push(e);
     }
+    if let Err(e) = private_devices(&PRIVATE_DEVICES.map(Path::new)) {
+        problems.push(e);
+    }
     if let Err(e) = ping_groups(Path::new(PING_GROUP_RANGE)) {
         problems.push(format!("{PING_GROUP_RANGE}: {e}"));
     }
@@ -274,6 +277,31 @@ fn readable(path: &Path, within: &Path) -> io::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// The devices only root may open, which apps must never reach: `/dev/uinput` makes input
+/// devices, and `/dev/gizlet-osd` shows the install confirmation above an app, which an app
+/// that can write presses into a controller must not be able to see (see [`crate::confirm`]).
+pub const PRIVATE_DEVICES: [&str; 2] = ["/dev/uinput", "/dev/gizlet-osd"];
+
+/// Makes each of `devices` that is a character device root's, 0600, when it is not: the base's
+/// udev rules may open them to a group. Run at boot and before every app starts. A device not
+/// there, or anything that is not a character device, is left alone.
+pub fn private_devices(devices: &[&Path]) -> Result<(), String> {
+    #[cfg(unix)]
+    for &device in devices {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let Ok(meta) = fs::symlink_metadata(device) else { continue };
+        if !meta.file_type().is_char_device() || (meta.uid() == 0 && meta.gid() == 0 && meta.mode() & 0o7777 == 0o600) {
+            continue;
+        }
+        std::os::unix::fs::lchown(device, Some(0), Some(0))
+            .and_then(|()| accounts::set_mode(device, 0o600))
+            .map_err(|e| format!("{}: {e}", device.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = devices;
     Ok(())
 }
 
@@ -859,6 +887,18 @@ mod tests {
         let parts: Vec<PathBuf> = std::env::split_paths(&path).collect();
         assert_eq!(parts[0], Path::new(CLI_DIR));
         assert_eq!(parts.iter().filter(|p| *p == Path::new(CLI_DIR)).count(), 1);
+    }
+
+    #[test]
+    fn only_root_reaches_uinput_and_the_overlay() {
+        assert_eq!(PRIVATE_DEVICES, ["/dev/uinput", "/dev/gizlet-osd"]);
+        // Anything not a character device, or missing, is left as it is.
+        let dir = temp("devices");
+        fs::write(dir.join("not-a-device"), "").unwrap();
+        fs::set_permissions(dir.join("not-a-device"), fs::Permissions::from_mode(0o666)).unwrap();
+        private_devices(&[&dir.join("not-a-device"), &dir.join("missing")]).unwrap();
+        assert_eq!(mode(&dir.join("not-a-device")), 0o666);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

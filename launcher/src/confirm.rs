@@ -1169,6 +1169,73 @@ fn hat_keys(code: u16, value: i32) -> Option<[(usize, bool); 2]> {
     Some([(low, value < 0), (high, value > 0)])
 }
 
+/// Which of [`KEYS`] a controller holds, and which may count as a press: one seen up since the bar
+/// showed, so a button held when it appeared, or still held from an earlier press, answers nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Presses {
+    /// Down at the last look at the controller's state.
+    down: [bool; KEYS.len()],
+    /// Seen up since the bar showed.
+    armed: [bool; KEYS.len()],
+    /// Held by an event already counted: a hat axis repeats its value, and a key its press.
+    held: [bool; KEYS.len()],
+}
+
+/// An evdev `EV_KEY` and `EV_ABS`.
+const EV_KEY: u16 = 0x01;
+const EV_ABS: u16 = 0x03;
+
+impl Presses {
+    /// As the bar shows, with `down` held now: nothing held counts until it is let go.
+    fn arm(down: [bool; KEYS.len()]) -> Presses {
+        Presses { down, armed: down.map(|d| !d), held: down }
+    }
+
+    /// One evdev event; adds what it presses, by index in [`KEYS`], to `pressed`.
+    fn event(&mut self, kind: u16, code: u16, value: i32, pressed: &mut Vec<usize>) {
+        let changes: Vec<(usize, bool)> = match kind {
+            EV_KEY if value != 2 => KEYS.iter().position(|(c, _)| *c == code).map(|i| (i, value == 1)).into_iter().collect(),
+            EV_ABS => hat_keys(code, value).map(Vec::from).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for (i, down) in changes {
+            if down && self.armed[i] && !self.held[i] {
+                pressed.push(i);
+                self.held[i] = true;
+            } else if !down {
+                self.armed[i] = true;
+                self.held[i] = false;
+            }
+        }
+    }
+
+    /// The controller's state read after its events (`now`): a press its events missed, as on a
+    /// device the app grabbed first, counts once, when it goes down.
+    fn state(&mut self, now: [bool; KEYS.len()], pressed: &mut Vec<usize>) {
+        let before = self.down;
+        self.down = now;
+        for i in 0..KEYS.len() {
+            if !now[i] {
+                self.armed[i] = true;
+                self.held[i] = false;
+            } else if !before[i] && self.armed[i] && !self.held[i] {
+                pressed.push(i);
+                self.held[i] = true;
+            }
+        }
+    }
+}
+
+/// What `key` does to `sequence`, where `directions` says whether any controller the bar reads
+/// can press a direction (D-pad keys or a hat axis). Without one nobody could enter the sequence,
+/// so a press that would be wrong only declines: no lockout for what the person could not do.
+fn step_for(sequence: &mut Sequence, key: Key, directions: bool) -> Step {
+    match sequence.press(key) {
+        Step::Wrong if !directions => Step::Declined,
+        step => step,
+    }
+}
+
 /// The key the press of [`KEYS`]`[index]` is under `config`, with Swap A/B applied.
 fn key_of(config: &gizlet_device_input::InputConfig, index: usize) -> Key {
     use gizlet_device_input::Button;
@@ -1251,7 +1318,7 @@ mod overlay {
         pads.arm();
         let answer = 'answered: loop {
             for index in pads.wait(Duration::from_millis(100)) {
-                match sequence.press(key_of(&config, index)) {
+                match step_for(&mut sequence, key_of(&config, index), pads.directions()) {
                     Step::Next => {}
                     step => break 'answered step,
                 }
@@ -1291,15 +1358,17 @@ mod overlay {
         //! The gamepads, read straight from evdev and grabbed while the bar shows when they can
         //! be, so the app does not take the answer as its own input. A device the app grabbed
         //! first still says which buttons are down (`EVIOCGKEY`), which is read too.
-        use super::super::{hat_keys, ABS_HAT0X, ABS_HAT0Y, KEYS};
+        use super::super::{hat_keys, Presses, ABS_HAT0X, ABS_HAT0Y, KEYS};
         use std::fs::{File, OpenOptions};
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
         use std::path::PathBuf;
         use std::time::{Duration, Instant};
 
-        const EV_KEY: u16 = 0x01;
-        const EV_ABS: u16 = 0x03;
+        /// `EVIOCGBIT(EV_ABS, 8)`: the axes a device has.
+        const EVIOCGBIT_ABS: libc::c_ulong = (2 << 30) | (8 << 16) | (0x45 << 8) | 0x23;
+        /// `BTN_DPAD_UP` to `BTN_DPAD_RIGHT`.
+        const DPAD: [u16; 4] = [0x220, 0x221, 0x222, 0x223];
         const KEY_BYTES: usize = 0x300 / 8;
         /// `EVIOCGKEY(len)`: `_IOC(_IOC_READ, 'E', 0x18, len)`.
         const EVIOCGKEY: libc::c_ulong = (2 << 30) | ((KEY_BYTES as libc::c_ulong) << 16) | (0x45 << 8) | 0x18;
@@ -1319,12 +1388,9 @@ mod overlay {
             path: PathBuf,
             file: File,
             grabbed: bool,
-            /// Which of [`KEYS`] were down at the last look.
-            down: [bool; N],
-            /// Which may count as pressed: seen up since the bar showed.
-            armed: [bool; N],
-            /// Which are held down by the events read so far: a hat axis repeats its value.
-            hat_down: [bool; N],
+            /// It has D-pad keys or a hat axis: it can enter the sequence.
+            directions: bool,
+            presses: Presses,
         }
 
         impl Drop for Device {
@@ -1375,11 +1441,15 @@ mod overlay {
                     if !FACE.iter().any(|&code| bit(&caps, code)) {
                         continue;
                     }
+                    let mut axes = [0u8; 8];
+                    let has_axes = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGBIT_ABS as _, axes.as_mut_ptr()) } >= 0;
+                    let directions = DPAD.iter().any(|&code| bit(&caps, code))
+                        || (has_axes && [ABS_HAT0X, ABS_HAT0Y].iter().any(|&axis| bit(&axes, axis)));
                     let grabbed = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, 1) } == 0;
-                    let mut device = Device { path, file, grabbed, down: [false; N], armed: [false; N], hat_down: [false; N] };
+                    let mut device = Device { path, file, grabbed, directions, presses: Presses::arm([false; N]) };
                     device.drain();
-                    device.look();
-                    device.armed = device.down.map(|down| !down);
+                    let Some(down) = device.look() else { continue };
+                    device.presses = Presses::arm(down);
                     self.devices.push(device);
                 }
             }
@@ -1388,9 +1458,15 @@ mod overlay {
             pub fn arm(&mut self) {
                 for device in &mut self.devices {
                     device.drain();
-                    device.look();
-                    device.armed = device.down.map(|down| !down);
+                    if let Some(down) = device.look() {
+                        device.presses = Presses::arm(down);
+                    }
                 }
+            }
+
+            /// Whether any controller read can press a direction.
+            pub fn directions(&self) -> bool {
+                self.devices.iter().any(|d| d.directions)
             }
 
             /// Waits up to `timeout` for input; the indexes in [`KEYS`] of the presses since the last
@@ -1423,25 +1499,19 @@ mod overlay {
                 while unsafe { libc::read(self.file.as_raw_fd(), events.as_mut_ptr().cast(), std::mem::size_of_val(&events)) } > 0 {}
             }
 
-            /// Whether position `i` is held by an event already counted, so a repeated hat value is no new press.
-            fn down_now(&self, i: usize) -> bool {
-                self.hat_down[i]
-            }
-
-            /// Reads which of [`KEYS`] are down; false when the device is gone.
-            fn look(&mut self) -> bool {
-                let Some(bits) = keys(&self.file, EVIOCGKEY) else { return false };
-                self.down = KEYS.map(|(code, _)| bit(&bits, code));
-                // A D-pad that is a hat axis: its value now, where the device has one.
+            /// Which of [`KEYS`] are down now, a hat axis's positions included; None when the device is gone.
+            fn look(&self) -> Option<[bool; N]> {
+                let bits = keys(&self.file, EVIOCGKEY)?;
+                let mut down = KEYS.map(|(code, _)| bit(&bits, code));
                 for axis in [ABS_HAT0X, ABS_HAT0Y] {
                     let mut info = [0i32; 6];
                     if unsafe { libc::ioctl(self.file.as_raw_fd(), eviocgabs(axis) as _, info.as_mut_ptr()) } >= 0 {
-                        for (i, down) in hat_keys(axis, info[0]).into_iter().flatten() {
-                            self.down[i] |= down;
+                        for (i, held) in hat_keys(axis, info[0]).into_iter().flatten() {
+                            down[i] |= held;
                         }
                     }
                 }
-                true
+                Some(down)
             }
 
             /// The presses since the last look, from events and from the state; None once it is gone.
@@ -1460,40 +1530,14 @@ mod overlay {
                     }
                     let count = bytes as usize / size;
                     for event in &events[..count] {
-                        // Keys, and the positions a hat axis moves to or from, as presses and releases.
-                        let changes: Vec<(usize, bool)> = match event.type_ {
-                            EV_KEY => KEYS.iter().position(|(code, _)| *code == event.code).map(|i| (i, event.value == 1)).into_iter()
-                                .filter(|_| event.value != 2).collect(),
-                            EV_ABS => hat_keys(event.code, event.value).map(Vec::from).unwrap_or_default(),
-                            _ => Vec::new(),
-                        };
-                        for (i, down) in changes {
-                            // A press counts only once the button was seen up after the bar showed.
-                            if down && self.armed[i] && !self.down_now(i) {
-                                pressed.push(i);
-                                self.hat_down[i] = true;
-                            } else if !down {
-                                self.armed[i] = true;
-                                self.hat_down[i] = false;
-                            }
-                        }
+                        self.presses.event(event.type_, event.code, event.value, &mut pressed);
                     }
                     if count < events.len() {
                         break;
                     }
                 }
-                let before = self.down;
-                if !self.look() {
-                    return None;
-                }
-                for i in 0..N {
-                    if !self.down[i] {
-                        self.armed[i] = true;
-                    } else if !before[i] && self.armed[i] && !pressed.contains(&i) {
-                        // Down now and up at the last look, as on a device the app grabbed.
-                        pressed.push(i);
-                    }
-                }
+                let now = self.look()?;
+                self.presses.state(now, &mut pressed);
                 Some(pressed)
             }
         }
@@ -1744,6 +1788,93 @@ mod tests {
         assert_eq!(hat_keys(0x00, 1), None, "a stick is not a D-pad");
         let default = gizlet_device_input::InputConfig::default();
         assert_eq!(key_of(&default, at("dpad_left")), Key::Dir(Direction::Left));
+    }
+
+    /// The sequence entered on a controller whose D-pad is a hat axis, as Xbox pads have, in
+    /// `presses`, from its events or, when the app grabbed it first, from its state alone.
+    fn enter_with_hat(sequence: &mut Sequence, from_events: bool) -> Vec<Step> {
+        use Direction::*;
+        let at = |name: &str| KEYS.iter().position(|(_, n)| *n == name).unwrap();
+        let default = gizlet_device_input::InputConfig::default();
+        let mut presses = Presses::arm([false; KEYS.len()]);
+        let mut steps = Vec::new();
+        let keys = sequence.keys();
+        let mut answer = |pressed: Vec<usize>, steps: &mut Vec<Step>| {
+            for i in pressed {
+                steps.push(step_for(sequence, key_of(&default, i), true));
+            }
+        };
+        for direction in keys {
+            let (axis, value) = match direction {
+                Up => (ABS_HAT0Y, -1),
+                Down => (ABS_HAT0Y, 1),
+                Left => (ABS_HAT0X, -1),
+                Right => (ABS_HAT0X, 1),
+            };
+            let mut pressed = Vec::new();
+            if from_events {
+                presses.event(EV_ABS, axis, value, &mut pressed);
+                // The axis says its value again while held: no second press.
+                presses.event(EV_ABS, axis, value, &mut pressed);
+                presses.event(EV_ABS, axis, 0, &mut pressed);
+            } else {
+                let mut now = [false; KEYS.len()];
+                for (i, down) in hat_keys(axis, value).unwrap() {
+                    now[i] = down;
+                }
+                presses.state(now, &mut pressed);
+                presses.state(now, &mut pressed);
+                presses.state([false; KEYS.len()], &mut pressed);
+            }
+            answer(pressed, &mut steps);
+        }
+        let mut pressed = Vec::new();
+        if from_events {
+            presses.event(EV_KEY, KEYS[at("east")].0, 1, &mut pressed);
+        } else {
+            let mut now = [false; KEYS.len()];
+            now[at("east")] = true;
+            presses.state(now, &mut pressed);
+        }
+        answer(pressed, &mut steps);
+        steps
+    }
+
+    #[test]
+    fn a_hat_axis_d_pad_enters_the_sequence_from_events_and_from_state() {
+        for from_events in [true, false] {
+            let mut sequence = SEQ;
+            assert_eq!(enter_with_hat(&mut sequence, from_events), [Step::Next, Step::Next, Step::Next, Step::Accepted], "from events: {from_events}");
+        }
+        // A button held as the bar appears answers nothing until it is let go and pressed again.
+        let east = KEYS.iter().position(|(_, n)| *n == "east").unwrap();
+        let mut held = [false; KEYS.len()];
+        held[east] = true;
+        let mut presses = Presses::arm(held);
+        let mut pressed = Vec::new();
+        presses.state(held, &mut pressed);
+        presses.event(EV_KEY, KEYS[east].0, 2, &mut pressed);
+        assert!(pressed.is_empty());
+        presses.event(EV_KEY, KEYS[east].0, 0, &mut pressed);
+        presses.event(EV_KEY, KEYS[east].0, 1, &mut pressed);
+        assert_eq!(pressed, [east]);
+    }
+
+    #[test]
+    fn without_a_direction_to_press_a_only_declines() {
+        // No controller the bar reads has a D-pad or a hat: nobody could enter the sequence, so
+        // A, or any other press, declines without keeping the app out.
+        let mut sequence = SEQ;
+        assert_eq!(step_for(&mut sequence, Key::A, false), Step::Declined);
+        assert_eq!(step_for(&mut SEQ.clone(), Key::Other, false), Step::Declined);
+        // With one, an A before the directions is a wrong answer.
+        assert_eq!(step_for(&mut SEQ.clone(), Key::A, true), Step::Wrong);
+        // And the right sequence still installs either way.
+        let mut right = SEQ;
+        for direction in SEQ.keys() {
+            assert_eq!(step_for(&mut right, Key::Dir(direction), true), Step::Next);
+        }
+        assert_eq!(step_for(&mut right, Key::A, true), Step::Accepted);
     }
 
     #[test]

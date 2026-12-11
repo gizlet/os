@@ -1050,6 +1050,12 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     if let Some(rootfs) = &rootfs {
         cmd.env("GIZLET_ROOTFS", rootfs.path());
     }
+    // Before every app: only root reaches uinput and the overlay, whatever udev did since boot.
+    if run_as.is_some() {
+        if let Err(error) = crate::layout::private_devices(&crate::layout::PRIVATE_DEVICES.map(Path::new)) {
+            return Err(format!("cannot start {id}: {error}"));
+        }
+    }
     // What it may ask of root through `gizlet`.
     let broker = match &run_as {
         Some(user) => {

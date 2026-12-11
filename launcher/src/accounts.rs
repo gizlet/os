@@ -299,6 +299,13 @@ pub struct Credentials {
 impl Credentials {
     /// An app, or a service's settings program: its own user and group, with
     /// the app groups, umask 007, and no new privileges.
+    ///
+    /// By design these give no write access to the TF2 card: `r36-mount-disk` mounts FAT32 and
+    /// exFAT cards root's, 0755/0644, readable by every app (games, BIOS files), and ext4 cards
+    /// keep their own owners. Apps keep settings and saves in their own save folders, and share
+    /// files through the profile's home. The `input` group stays writable on purpose too
+    /// (flutter-pi opens controllers `O_RDWR`); the install confirmation does not trust presses
+    /// for that reason (see [`crate::confirm`]).
     pub fn app(uid: u32) -> Credentials {
         Credentials { uid, gid: uid, groups: app_groups(), umask: Some(APP_UMASK), capabilities: None }
     }

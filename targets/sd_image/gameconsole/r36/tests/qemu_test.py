@@ -1318,6 +1318,15 @@ def check_unprivileged(console, image):
                           f"{a} '. /tmp/isolated.sh'",
                  b"700", b"other-saves-denied", b"store-denied", b"settings-denied", b"profiles-denied",
                  b"service-state-denied", b"init-not-signalled")
+    # Apps can write presses into a controller, but never make input devices nor reach the overlay the install
+    # confirmation shows on: both are root's and 0600 before an app starts, whatever udev made them. QEMU has no
+    # overlay, so a stand-in node anyone could open takes its place for this.
+    expect_lines(console, "rm -f /dev/gizlet-osd && mknod -m 0666 /dev/gizlet-osd c 1 3 && "
+                          f"{a} '{{ : >> /dev/uinput; }} 2>/dev/null && echo uinput-open || echo uinput-denied; "
+                          "{ : >> /dev/gizlet-osd; } 2>/dev/null && echo osd-open || echo osd-denied; "
+                          "{ : < /dev/gizlet-osd; } 2>/dev/null && echo osd-read || echo osd-unreadable'; "
+                          "stat -c '%U %a' /dev/uinput /dev/gizlet-osd; rm /dev/gizlet-osd",
+                 b"uinput-denied", b"osd-denied", b"osd-unreadable", b"root 600", b"root 600")
     # The profile's home is shared: what one app makes there, the others change.
     expect_lines(console, f"{a} 'echo from-a > /home/shared.txt'; {b} 'echo from-b >> /home/shared.txt && cat /home/shared.txt'; "
                           "stat -c '%G %a' /home/shared.txt /home",
