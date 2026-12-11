@@ -150,10 +150,12 @@ impl Upload {
     /// Syncs the complete part file and gives it its name.
     fn finish(&self, file: &File) -> Result<()> {
         file.sync_all().map_err(|e| FsError::from_io(e, &self.path))?;
-        self.name_it()
+        self.name_it(file)
     }
 
-    fn name_it(&self) -> Result<()> {
+    /// Gives the part file, `file`, its name, once the part's name still names `file`: in a
+    /// folder apps can write, one could have swapped it for a link meanwhile.
+    fn name_it(&self, file: &File) -> Result<()> {
         let cancelled = self.cancelled.lock().unwrap();
         if *cancelled {
             return Err(FsError::NotFound(format!("the upload of {} was cancelled", self.path)));
@@ -163,8 +165,13 @@ impl Upload {
         match fs::stat_follow(dir, &self.name) {
             Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{} is a folder", self.path))),
             Ok(_) if !self.replace => return Err(FsError::Exists(format!("{} already exists", self.path))),
-            Ok(existing) if existing.file => fs::take_owner_and_mode(dir, &self.part, &existing),
+            Ok(existing) if existing.file => fs::take_owner_and_mode(file.as_raw_fd(), &existing),
             _ => {}
+        }
+        let ours = fs::fstat(file.as_raw_fd()).map_err(|e| FsError::from_io(e, &self.path))?;
+        match fs::stat_at(dir, &self.part) {
+            Ok(part) if part.file && !part.link && (part.dev, part.ino) == (ours.dev, ours.ino) => {}
+            _ => return Err(FsError::Invalid(format!("the upload of {} was changed on the handheld while it was sent", self.path))),
         }
         let named = if self.replace { fs::rename_at(dir, &self.part, &self.name) } else { fs::rename_noreplace_at(dir, &self.part, &self.name) };
         named.map_err(|e| FsError::from_io(e, &self.path))?;
@@ -362,7 +369,14 @@ impl Uploads {
             last: Mutex::new(Instant::now()),
         });
         if size == 0 {
-            if let Err(error) = upload.name_it() {
+            let named = match upload.file.try_lock() {
+                Ok(slot) => match slot.as_ref() {
+                    Some(file) => upload.name_it(file),
+                    None => Err(FsError::NotFound("the upload is finished".into())),
+                },
+                Err(_) => Err(FsError::Io("the upload is busy".into())),
+            };
+            if let Err(error) = named {
                 upload.discard();
                 return Err(error);
             }
@@ -465,6 +479,32 @@ mod tests {
         });
         assert_eq!(std::fs::read(root.join("roms/gba/a.gba")).unwrap(), b"abcdef");
         assert!(!part.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_part_file_swapped_for_a_link_never_changes_what_the_link_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("swap");
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        // A file the upload replaces, executable, and a file elsewhere an app would like to make writable.
+        std::fs::write(root.join("home/run.sh"), "old").unwrap();
+        std::fs::set_permissions(root.join("home/run.sh"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::write(root.join("launcher-start"), "root's").unwrap();
+        std::fs::set_permissions(root.join("launcher-start"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uploads = Uploads::default();
+        let upload = uploads.create(&Root::new(root.clone()), "/home/run.sh", 3, true, 1, "t").unwrap().upload;
+        let part = root.join(format!("home/.run.sh.{}.gizlet-part", upload.id));
+        // While it is sent, the app puts a link to the other file where the part was.
+        std::fs::rename(&part, root.join("home/kept-part")).unwrap();
+        std::os::unix::fs::symlink(root.join("launcher-start"), &part).unwrap();
+        let written = runtime().block_on(upload.write(0, Bytes::from_static(b"new")));
+        assert!(written.is_err(), "{written:?}");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&root.join("launcher-start")), 0o700, "the link's target keeps its mode");
+        assert_eq!(std::fs::read(root.join("home/run.sh")).unwrap(), b"old", "nothing was published");
+        assert_eq!(mode(&root.join("home/kept-part")), 0o777, "the upload's own file took the replaced file's mode");
         let _ = std::fs::remove_dir_all(root);
     }
 

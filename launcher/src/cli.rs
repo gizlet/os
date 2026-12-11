@@ -105,6 +105,22 @@ the current profile is mounted at /run/gizlet/profile.";
 /// Runs a subcommand and returns its exit status.
 pub fn main(args: &[String]) -> i32 {
     let (command, rest) = args.split_first().map_or(("help", &[][..]), |(command, rest)| (command.as_str(), rest));
+    // Root's `gizlet run` keeping a background app's root filesystem (see `Rootfs::keep_for`).
+    if command == crate::layout::KEEP_ROOTFS {
+        if !crate::accounts::is_root() {
+            eprintln!("gizlet: {command} is for root");
+            return crate::broker::REFUSED;
+        }
+        let [id, pid] = rest else { return 2 };
+        let Ok(pid) = pid.parse() else { return 2 };
+        return match crate::layout::keep_rootfs(id, pid) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("gizlet: cannot keep the root filesystem of {id}: {error}");
+                1
+            }
+        };
+    }
     // Root's `gizlet run` starting an app as its own user (see `Credentials::wrap`).
     if command == crate::accounts::DROP_PRIVILEGES {
         return drop_privileges(rest);
@@ -1061,7 +1077,9 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     }
     // Pressing Home ends the app, or opens the system menu, which can end it
     // or send it to the background; either way the launcher comes back.
+    let mut app_pid = None;
     let outcome = crate::supervise::run_app_with(id, &mut cmd, |pid, foreground| {
+        app_pid = Some(pid);
         if let Some(broker) = &broker {
             broker.started(pid, foreground);
         }
@@ -1070,9 +1088,22 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     drop(running);
     let status = match outcome {
         crate::supervise::Outcome::Ended(status) => status,
-        // In the background it goes on with its root filesystem, and its broker
-        // listens again, at the same path, once it comes forward.
-        crate::supervise::Outcome::EndedAway | crate::supervise::Outcome::Background => std::process::exit(0),
+        // It ended after coming back from the background: its status went to the run that started it.
+        crate::supervise::Outcome::EndedAway => {
+            drop(broker);
+            drop(rootfs);
+            std::process::exit(0);
+        }
+        // In the background it goes on with its root filesystem, which a process of its own keeps
+        // until it ends, and its broker listens again, at the same path, once it comes forward.
+        crate::supervise::Outcome::Background => {
+            if let (Some(rootfs), Some(pid)) = (rootfs, app_pid) {
+                if let Err(error) = rootfs.keep_for(id, pid) {
+                    eprintln!("gizlet: {error}; {id}'s root filesystem stays mounted until it runs again");
+                }
+            }
+            std::process::exit(0);
+        }
     };
     drop(broker);
     drop(rootfs);

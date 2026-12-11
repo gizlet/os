@@ -409,7 +409,8 @@ impl Rootfs {
         make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
         let locks = base.join(".locks");
         accounts::create_private_dir(&locks).map_err(at(&locks))?;
-        let (users, first) = Users::join(&locks, id).map_err(at(&locks))?;
+        // The mutex is held until it is mounted: two runs at once never both mount it.
+        let (users, first, _mutex) = Users::join(&locks, id).map_err(at(&locks))?;
         if first || !mounted(&path) {
             // Left by a run that ended without unmounting it: the package may have changed since.
             if mounted(&path) {
@@ -432,6 +433,67 @@ impl Rootfs {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Hands the mount of an app gone to the background to a process of its own, which keeps it
+    /// until the app's process `pid` ends and then unmounts it if no other run uses it: the run
+    /// that started the app ends now. Waits until that process has joined the app's runs.
+    pub fn keep_for(self, id: &str, pid: u32) -> io::Result<()> {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        let mut keeper = std::process::Command::new(std::env::current_exe()?)
+            .args([KEEP_ROOTFS, id, &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let mut ready = [0u8; 1];
+        let joined = keeper.stdout.take().map(|mut out| out.read(&mut ready).unwrap_or(0) == 1).unwrap_or(false);
+        // This run leaves without unmounting: the keeper holds the app's share now.
+        std::mem::forget(self);
+        if joined { Ok(()) } else { Err(io::Error::other("the process keeping the root filesystem did not start")) }
+    }
+}
+
+/// The CLI's own entry that keeps an app's root filesystem while it is in the background.
+pub const KEEP_ROOTFS: &str = "--keep-rootfs";
+
+/// `--keep-rootfs ID PID`: joins the runs of app ID's root filesystem, says so on standard output,
+/// waits until process PID has ended, then leaves, unmounting it if no other run uses it.
+pub fn keep_rootfs(id: &str, pid: u32) -> io::Result<()> {
+    use std::io::Write;
+    if !apps::is_valid_id(id) {
+        return Err(io::Error::other(format!("{id:?} is not an app ID")));
+    }
+    let base = Path::new(ROOTFS_DIR);
+    let (users, _, mutex) = Users::join(&base.join(".locks"), id)?;
+    drop(mutex);
+    let rootfs = Rootfs { path: base.join(id), users };
+    let mut out = std::io::stdout();
+    out.write_all(b"1")?;
+    out.flush()?;
+    // Standard output is the run's pipe, which ends with it.
+    unsafe { libc::close(1) };
+    wait_gone(pid);
+    drop(rootfs);
+    Ok(())
+}
+
+/// Waits until process `pid` has ended.
+fn wait_gone(pid: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: pidfd_open takes a PID and flags.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0) } as libc::c_int;
+        if fd >= 0 {
+            let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            while unsafe { libc::poll(&mut poll, 1, -1) } < 0 {}
+            unsafe { libc::close(fd) };
+            return;
+        }
+    }
+    while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 impl Drop for Rootfs {
@@ -453,15 +515,16 @@ struct Users {
 }
 
 impl Users {
-    /// Joins the runs of `id`; true when no other run is there, so the mount is this run's to make.
-    fn join(dir: &Path, id: &str) -> io::Result<(Users, bool)> {
+    /// Joins the runs of `id`; true when no other run is there, so the mount is this run's to
+    /// make; and the mutex, held until the file returned is dropped.
+    fn join(dir: &Path, id: &str) -> io::Result<(Users, bool, fs::File)> {
         let mutex_path = dir.join(format!("{id}.mutex"));
         let mutex = Self::open(&mutex_path)?;
         mutex.lock()?;
         let users = Self::open(&dir.join(format!("{id}.users")))?;
         let first = users.try_lock().is_ok();
         users.lock_shared()?;
-        Ok((Users { mutex: mutex_path, users }, first))
+        Ok((Users { mutex: mutex_path, users }, first, mutex))
     }
 
     /// Leaves; when it was the last run, the mutex, held until dropped.
@@ -895,17 +958,25 @@ mod tests {
     #[test]
     fn the_last_run_of_an_app_unmounts_its_root_filesystem() {
         let dir = temp("rootfs-users");
-        let (a, first) = Users::join(&dir, "dev.example.retro").unwrap();
+        let (a, first, mutex) = Users::join(&dir, "dev.example.retro").unwrap();
         assert!(first, "the first run mounts");
-        let (b, first) = Users::join(&dir, "dev.example.retro").unwrap();
+        // Until it is mounted, another run of it waits.
+        let waiting = {
+            let dir = dir.clone();
+            std::thread::spawn(move || Users::join(&dir, "dev.example.retro").map(|(users, first, _)| (users, first)))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!waiting.is_finished(), "a second run waits for the mount");
+        drop(mutex);
+        let (b, first) = waiting.join().unwrap().unwrap();
         assert!(!first, "a second run at once shares the mount");
-        let (other, first) = Users::join(&dir, "dev.example.other").unwrap();
+        let (other, first, _) = Users::join(&dir, "dev.example.other").unwrap();
         assert!(first, "another app's runs are its own");
         assert!(a.leave().is_none(), "the second run still uses it");
         drop(a);
         let mutex = b.leave().expect("the last run unmounts");
         drop((mutex, b));
-        let (again, first) = Users::join(&dir, "dev.example.retro").unwrap();
+        let (again, first, _) = Users::join(&dir, "dev.example.retro").unwrap();
         assert!(first, "a run after them all mounts afresh");
         drop((again, other));
         let _ = fs::remove_dir_all(&dir);

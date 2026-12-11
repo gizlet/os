@@ -298,14 +298,15 @@ fn stat_of(st: &libc::stat) -> Stat {
     }
 }
 
-/// Gives `name` in `dir` the owner and permissions of `like`, as far as the
-/// filesystem keeps them: a file replaced keeps being executable.
-pub fn take_owner_and_mode(dir: RawFd, name: &str, like: &Stat) {
-    let Ok(name) = c_name(name) else { return };
+/// Gives the open file `fd` the owner and permissions of `like`, as far as the
+/// filesystem keeps them: a file replaced keeps being executable. Through the
+/// descriptor, never a name: an app may swap a name in a folder it can write
+/// for a link to a file of root's.
+pub fn take_owner_and_mode(fd: RawFd, like: &Stat) {
     unsafe {
         // The owner first: changing it may clear set-ID bits.
-        libc::fchownat(dir, name.as_ptr(), like.uid, like.gid, libc::AT_SYMLINK_NOFOLLOW);
-        libc::fchmodat(dir, name.as_ptr(), like.mode as libc::mode_t, 0);
+        libc::fchown(fd, like.uid, like.gid);
+        libc::fchmod(fd, like.mode as libc::mode_t);
     }
 }
 

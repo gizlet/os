@@ -62,6 +62,16 @@ pub fn ask_install(req: &InstallRequest) -> ConfirmResult {
 pub fn ask_install_in(dir: &Path, req: &InstallRequest, channel: Option<crate::store::Channel>) -> ConfirmResult {
     let settings = settings::current();
     let lang = settings.language.resolve();
+    // One request at a time, from asking to recording the answer: requests an app sends at once
+    // would otherwise each pass the check below before a wrong answer keeps it out, and give it
+    // more than one guess.
+    let _turn = match take_turn(dir) {
+        Ok(turn) => turn,
+        Err(error) => {
+            eprintln!("gizlet: cannot wait for the confirmation's turn: {error}");
+            return ConfirmResult::Declined;
+        }
+    };
     // An app that answered wrongly earlier this boot is not asked for again.
     if locked_out(dir, &req.requester_id) {
         return ConfirmResult::Declined;
@@ -229,6 +239,20 @@ fn random(buf: &mut [u8]) -> io::Result<()> {
         let _ = buf;
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
+}
+
+/// Waits for the turn to ask, held until the file returned is dropped: `confirm.lock` beside the
+/// queue `queue`, root's alone.
+pub fn take_turn(queue: &Path) -> io::Result<fs::File> {
+    let path = queue.with_file_name("confirm.lock");
+    crate::accounts::create_traversable_parents(&path)?;
+    let mut options = fs::File::options();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// Where apps that answered a confirmation wrongly are kept out until the next boot: beside the
@@ -1129,6 +1153,22 @@ fn pad_of(pressed: &[bool; KEYS.len()]) -> gizlet_device_input::Pad {
     pad
 }
 
+/// `ABS_HAT0X` and `ABS_HAT0Y`: a D-pad reported as an axis, as Xbox and many other gamepads do.
+const ABS_HAT0X: u16 = 0x10;
+const ABS_HAT0Y: u16 = 0x11;
+
+/// The D-pad positions of [`KEYS`] a hat axis `code` at `value` holds down: the two it moves
+/// between, each with whether it is down. None for any other axis.
+fn hat_keys(code: u16, value: i32) -> Option<[(usize, bool); 2]> {
+    let index = |name: &str| KEYS.iter().position(|(_, n)| *n == name);
+    let (low, high) = match code {
+        ABS_HAT0X => (index("dpad_left")?, index("dpad_right")?),
+        ABS_HAT0Y => (index("dpad_up")?, index("dpad_down")?),
+        _ => return None,
+    };
+    Some([(low, value < 0), (high, value > 0)])
+}
+
 /// The key the press of [`KEYS`]`[index]` is under `config`, with Swap A/B applied.
 fn key_of(config: &gizlet_device_input::InputConfig, index: usize) -> Key {
     use gizlet_device_input::Button;
@@ -1251,7 +1291,7 @@ mod overlay {
         //! The gamepads, read straight from evdev and grabbed while the bar shows when they can
         //! be, so the app does not take the answer as its own input. A device the app grabbed
         //! first still says which buttons are down (`EVIOCGKEY`), which is read too.
-        use super::super::KEYS;
+        use super::super::{hat_keys, ABS_HAT0X, ABS_HAT0Y, KEYS};
         use std::fs::{File, OpenOptions};
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
@@ -1259,11 +1299,16 @@ mod overlay {
         use std::time::{Duration, Instant};
 
         const EV_KEY: u16 = 0x01;
+        const EV_ABS: u16 = 0x03;
         const KEY_BYTES: usize = 0x300 / 8;
         /// `EVIOCGKEY(len)`: `_IOC(_IOC_READ, 'E', 0x18, len)`.
         const EVIOCGKEY: libc::c_ulong = (2 << 30) | ((KEY_BYTES as libc::c_ulong) << 16) | (0x45 << 8) | 0x18;
         /// `EVIOCGBIT(EV_KEY, len)`: `_IOC(_IOC_READ, 'E', 0x20 + EV_KEY, len)`.
         const EVIOCGBIT_KEY: libc::c_ulong = (2 << 30) | ((KEY_BYTES as libc::c_ulong) << 16) | (0x45 << 8) | 0x21;
+        /// `EVIOCGABS(abs)`: `_IOR('E', 0x40 + abs, struct input_absinfo)`, 24 bytes.
+        const fn eviocgabs(abs: u16) -> libc::c_ulong {
+            (2 << 30) | (24 << 16) | (0x45 << 8) | (0x40 + abs as libc::c_ulong)
+        }
         /// `EVIOCGRAB`: `_IOW('E', 0x90, int)`.
         const EVIOCGRAB: libc::c_ulong = (1 << 30) | (4 << 16) | (0x45 << 8) | 0x90;
         /// The face buttons: a device with one is a gamepad.
@@ -1278,6 +1323,8 @@ mod overlay {
             down: [bool; N],
             /// Which may count as pressed: seen up since the bar showed.
             armed: [bool; N],
+            /// Which are held down by the events read so far: a hat axis repeats its value.
+            hat_down: [bool; N],
         }
 
         impl Drop for Device {
@@ -1329,7 +1376,7 @@ mod overlay {
                         continue;
                     }
                     let grabbed = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, 1) } == 0;
-                    let mut device = Device { path, file, grabbed, down: [false; N], armed: [false; N] };
+                    let mut device = Device { path, file, grabbed, down: [false; N], armed: [false; N], hat_down: [false; N] };
                     device.drain();
                     device.look();
                     device.armed = device.down.map(|down| !down);
@@ -1376,10 +1423,24 @@ mod overlay {
                 while unsafe { libc::read(self.file.as_raw_fd(), events.as_mut_ptr().cast(), std::mem::size_of_val(&events)) } > 0 {}
             }
 
+            /// Whether position `i` is held by an event already counted, so a repeated hat value is no new press.
+            fn down_now(&self, i: usize) -> bool {
+                self.hat_down[i]
+            }
+
             /// Reads which of [`KEYS`] are down; false when the device is gone.
             fn look(&mut self) -> bool {
                 let Some(bits) = keys(&self.file, EVIOCGKEY) else { return false };
                 self.down = KEYS.map(|(code, _)| bit(&bits, code));
+                // A D-pad that is a hat axis: its value now, where the device has one.
+                for axis in [ABS_HAT0X, ABS_HAT0Y] {
+                    let mut info = [0i32; 6];
+                    if unsafe { libc::ioctl(self.file.as_raw_fd(), eviocgabs(axis) as _, info.as_mut_ptr()) } >= 0 {
+                        for (i, down) in hat_keys(axis, info[0]).into_iter().flatten() {
+                            self.down[i] |= down;
+                        }
+                    }
+                }
                 true
             }
 
@@ -1399,14 +1460,21 @@ mod overlay {
                     }
                     let count = bytes as usize / size;
                     for event in &events[..count] {
-                        for (i, (code, _)) in KEYS.iter().enumerate() {
-                            if event.type_ == EV_KEY && event.code == *code {
-                                // A press counts only once the button was seen up after the bar showed.
-                                if event.value == 1 && self.armed[i] {
-                                    pressed.push(i);
-                                } else if event.value == 0 {
-                                    self.armed[i] = true;
-                                }
+                        // Keys, and the positions a hat axis moves to or from, as presses and releases.
+                        let changes: Vec<(usize, bool)> = match event.type_ {
+                            EV_KEY => KEYS.iter().position(|(code, _)| *code == event.code).map(|i| (i, event.value == 1)).into_iter()
+                                .filter(|_| event.value != 2).collect(),
+                            EV_ABS => hat_keys(event.code, event.value).map(Vec::from).unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
+                        for (i, down) in changes {
+                            // A press counts only once the button was seen up after the bar showed.
+                            if down && self.armed[i] && !self.down_now(i) {
+                                pressed.push(i);
+                                self.hat_down[i] = true;
+                            } else if !down {
+                                self.armed[i] = true;
+                                self.hat_down[i] = false;
                             }
                         }
                     }
@@ -1667,6 +1735,18 @@ mod tests {
     }
 
     #[test]
+    fn a_d_pad_that_is_a_hat_axis_reads_as_the_d_pad() {
+        let at = |name: &str| KEYS.iter().position(|(_, n)| *n == name).unwrap();
+        assert_eq!(hat_keys(ABS_HAT0X, -1), Some([(at("dpad_left"), true), (at("dpad_right"), false)]));
+        assert_eq!(hat_keys(ABS_HAT0X, 1), Some([(at("dpad_left"), false), (at("dpad_right"), true)]));
+        assert_eq!(hat_keys(ABS_HAT0Y, -1), Some([(at("dpad_up"), true), (at("dpad_down"), false)]));
+        assert_eq!(hat_keys(ABS_HAT0Y, 0), Some([(at("dpad_up"), false), (at("dpad_down"), false)]));
+        assert_eq!(hat_keys(0x00, 1), None, "a stick is not a D-pad");
+        let default = gizlet_device_input::InputConfig::default();
+        assert_eq!(key_of(&default, at("dpad_left")), Key::Dir(Direction::Left));
+    }
+
+    #[test]
     fn only_the_shown_sequence_then_a_installs() {
         use Direction::*;
         let shown = [Up, Left, Down];
@@ -1698,6 +1778,25 @@ mod tests {
         for direction in [Direction::Up, Direction::Down, Direction::Left, Direction::Right] {
             assert!(drawn.iter().any(|keys| keys.contains(&direction)), "{direction:?} is drawn");
         }
+    }
+
+    #[test]
+    fn requests_sent_at_once_are_asked_in_turn_and_a_lockout_stops_the_rest() {
+        let dir = temp("turns").join("run/confirm");
+        let req = InstallRequest { requester_id: "io.gizlet.emulation-center".into(), ..request("Emulation Center", "RetroArch", "1.20.0", 1) };
+        // A request is being answered: the next one waits for its turn.
+        let turn = take_turn(&dir).unwrap();
+        let waiting = {
+            let (dir, req) = (dir.clone(), req.clone());
+            std::thread::spawn(move || ask_install_in(&dir, &req, None))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!waiting.is_finished(), "it waits while the first is answered");
+        // The first is answered with a wrong sequence: the one waiting is not asked at all.
+        lock_out(&dir, &req.requester_id).unwrap();
+        drop(turn);
+        assert_eq!(waiting.join().unwrap(), ConfirmResult::Declined);
+        assert!(pending(&dir).is_empty(), "nothing was left for the Launcher either");
     }
 
     #[test]
