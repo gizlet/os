@@ -757,6 +757,8 @@ impl Storefront {
         self.home_asked = f64::NEG_INFINITY;
         self.home_pending = false;
         self.updates.clear();
+        // The updates found are gone: Update All checks again before queueing.
+        self.checked = false;
         self.checking = false;
         self.channels.clear();
         self.resolving = None;
@@ -2359,6 +2361,14 @@ mod tests {
         let _ = s2.poll();
         assert!(matches!(s2.home, Load::Ready(_)), "failed network refresh must keep preloaded catalogue");
         assert!(s2.saved);
+    }
+
+    #[test]
+    fn a_site_change_forgets_that_updates_were_checked() {
+        let mut s = front();
+        s.checked = true;
+        s.site_changed(None);
+        assert!(s.updates.is_empty() && !s.checked, "Update All must check the new site before queueing");
     }
 
     #[test]
