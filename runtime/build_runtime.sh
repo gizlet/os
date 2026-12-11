@@ -123,6 +123,8 @@ for required in \
     libraylib.so.600 libraylib.so.620 libSDL2-2.0.so.0 libpdfium.so; do
     [ -e "$runtime/lib/$required" ] || { echo "runtime lacks $required" >&2; exit 1; }
 done
+[ -f "$runtime/share/doc/raylib-6.0/copyright" ] || { echo "runtime lacks share/doc/raylib-6.0/copyright" >&2; exit 1; }
+[ -f "$runtime/share/doc/raylib-6.2/copyright" ] || { echo "runtime lacks share/doc/raylib-6.2/copyright" >&2; exit 1; }
 [ -f "$runtime/share/doc/sdl2/copyright" ] || { echo "runtime lacks share/doc/sdl2/copyright" >&2; exit 1; }
 [ -f "$runtime/share/alsa/alsa.conf" ] || { echo "runtime lacks ALSA's alsa.conf" >&2; exit 1; }
 [ -f "$runtime/share/vulkan/icd.d/panfrost_icd.json" ] || { echo "runtime lacks panfrost_icd.json" >&2; exit 1; }
