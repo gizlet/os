@@ -187,8 +187,11 @@ pub enum ControlLine {
     /// A supervisor about to start this app asks whether it is in the
     /// background; if so the service brings it forward and answers `resumed PID`.
     Resume(String),
-    /// Before starting a heavy app: end the background app.
+    /// End the background app (switching profiles).
     StopBackground,
+    /// Before starting this heavy app: end the background app, unless it is
+    /// this one, which comes forward instead. Answered `stopped ID` or `ok`.
+    MakeRoom(String),
     /// Send the app in front to the background, as the system menu's
     /// 「回主页，继续播放」 does (for `gizlet` over ssh, and tests). Answered `ok` or `no`.
     Home,
@@ -212,6 +215,7 @@ impl ControlLine {
             Self::Done => "done".into(),
             Self::Resume(id) => format!("resume {id}"),
             Self::StopBackground => "stop-background".into(),
+            Self::MakeRoom(id) => format!("make-room {id}"),
             Self::Home => "home".into(),
             Self::Watch => "watch".into(),
             Self::Kids(kids) => format!("kids {}", if *kids { 1 } else { 0 }),
@@ -231,6 +235,7 @@ impl ControlLine {
             "done" => Self::Done,
             "resume" => Self::Resume(valid_id(rest)?.to_string()),
             "stop-background" => Self::StopBackground,
+            "make-room" => Self::MakeRoom(valid_id(rest)?.to_string()),
             "home" => Self::Home,
             "watch" => Self::Watch,
             "kids" => Self::Kids(rest == "1" || rest == "on"),
@@ -415,6 +420,7 @@ mod tests {
             ControlLine::Done,
             ControlLine::Resume("io.gizlet.live".into()),
             ControlLine::StopBackground,
+            ControlLine::MakeRoom("org.ppsspp.ppsspp".into()),
             ControlLine::Home,
             ControlLine::Watch,
             ControlLine::Kids(false),

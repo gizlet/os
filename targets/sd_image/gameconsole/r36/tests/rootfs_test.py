@@ -277,7 +277,7 @@ def main():
     assert "options aic_load_fw aic_fw_path=/lib/firmware/aic8800" in aic_conf, aic_conf
     assert "options aic8800_fdrv ps_on=0 use_2040=0" in aic_conf, aic_conf
     cast_modprobe = (root / "usr/lib/modprobe.d/gizlet-cast.conf").read_text()
-    assert "options snd-aloop index=4 pcm_substreams=2" in cast_modprobe, cast_modprobe
+    assert "options snd-aloop index=4 pcm_substreams=3" in cast_modprobe, cast_modprobe
     castd_unit = (units / "gizlet-castd.service").read_text()
     assert "ExecStart=/usr/lib/gizlet/launcher-release start --castd" in castd_unit, castd_unit
     assert "Nice=10" in castd_unit, castd_unit

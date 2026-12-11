@@ -409,7 +409,9 @@ Press FN at any time for the system menu, drawn above whatever is on the screen;
 | **Volume** | Always | The volume the volume keys change |
 | **Brightness** | Always | The backlight |
 
-While the menu is up it takes every controller and keyboard (`EVIOCGRAB`), so the app in front sees no input; the app keeps running and hears `focus off` (raylib's `IsWindowFocused()` is false, Flutter is `inactive`). When the menu closes, the devices are let go once every button is up, and their sticks' positions are sent again so nothing stays held.
+While the menu is up it takes every controller and keyboard (`EVIOCGRAB`), so the app in front sees no input; the app keeps running and hears `focus off` (raylib's `IsWindowFocused()` is false, Flutter is `inactive`). When the menu closes, the devices are let go once every button is up, and each stick that moved meanwhile is sent as it was and then as it is, so nothing stays held. A controller's Guide button that reports `KEY_HOMEPAGE` (Xbox over Bluetooth) is FN too.
+
+An app that takes a controller for itself (`EVIOCGRAB`) keeps FN's presses from the service, which then sees FN held only in the controller's key state (`EVIOCGKEY`, checked every 40 ms while such an app is in front). The menu could not have that controller either, so FN ends the app, as before the system menu.
 
 `gizlet-system-ui.service` (this program with `--system-ui`) draws the menu on the kernel's overlay plane (`/dev/gizlet-osd`) together with the volume capsule. On a card whose kernel overlay only fits the capsule (448×128, before this release), there is no menu: FN ends the app as before, and nothing can go to the background. Older base systems start the same service as `--volume-keys DEVICE`. [System UI](src/sysui/) · [Protocols](src/system_ui/)
 

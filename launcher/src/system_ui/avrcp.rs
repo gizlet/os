@@ -7,9 +7,10 @@
 //! connected device sends those buttons, and reads what plays from the
 //! player's properties, which follow the current media session. Every call
 //! is sent without waiting for its answer, so a busy `bluetoothd` never holds
-//! up the service.
+//! up the service, and none starts `bluetoothd` (`NO_AUTO_START`): the player
+//! registers once Bluetooth runs.
 
-use crate::dbus::{Connection, Message, MsgType, Value};
+use crate::dbus::{Connection, Message, MsgType, Value, NO_AUTO_START};
 use crate::system_ui::proto::{Command, Commands, State};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -160,7 +161,7 @@ impl Player {
     }
 
     fn scan(&mut self) -> io::Result<()> {
-        let serial = self.conn.send_call(BLUEZ, "/", OBJECT_MANAGER_IFACE, "GetManagedObjects", Vec::new())?;
+        let serial = self.conn.send_call_with_flags(NO_AUTO_START, BLUEZ, "/", OBJECT_MANAGER_IFACE, "GetManagedObjects", Vec::new())?;
         self.pending.insert(serial, Pending::Scan);
         Ok(())
     }
@@ -170,7 +171,8 @@ impl Player {
             return Ok(());
         }
         let props = Value::Array("{sv}".into(), properties(&self.track).into_iter().map(entry).collect());
-        let serial = self.conn.send_call(BLUEZ, adapter, MEDIA_IFACE, "RegisterPlayer", vec![Value::ObjectPath(PLAYER_PATH.into()), props])?;
+        let args = vec![Value::ObjectPath(PLAYER_PATH.into()), props];
+        let serial = self.conn.send_call_with_flags(NO_AUTO_START, BLUEZ, adapter, MEDIA_IFACE, "RegisterPlayer", args)?;
         self.pending.insert(serial, Pending::Register(adapter.to_owned()));
         Ok(())
     }
@@ -454,12 +456,22 @@ mod tests {
                 assert_eq!(add_match.member.as_deref(), Some("AddMatch"));
                 bus.reply(&add_match, &[]);
             }
+            // Bluetooth is off: the call does not start it.
+            let scan = bus.read();
+            assert_eq!(scan.member.as_deref(), Some("GetManagedObjects"));
+            assert_eq!(scan.flags & NO_AUTO_START, NO_AUTO_START, "asking BlueZ never starts it");
+            bus.send(MsgType::Error, None, None, None, Some("org.freedesktop.DBus.Error.ServiceUnknown"), Some(scan.serial), &[Value::String("not running".into())]);
+
+            // Bluetooth starts.
+            bus.send(MsgType::Signal, Some("/org/freedesktop/DBus"), Some("org.freedesktop.DBus"), Some("NameOwnerChanged"), None, None,
+                &[Value::String(BLUEZ.into()), Value::String(String::new()), Value::String(":1.7".into())]);
             let scan = bus.read();
             assert_eq!(scan.member.as_deref(), Some("GetManagedObjects"));
             bus.reply(&scan, &[objects(&[("/org/bluez", &["org.bluez.AgentManager1"]), ("/org/bluez/hci0", &["org.bluez.Adapter1", MEDIA_IFACE])])]);
             let register = bus.read();
             assert_eq!((register.path.as_deref(), register.member.as_deref()), (Some("/org/bluez/hci0"), Some("RegisterPlayer")));
             assert_eq!(register.body[0], Value::ObjectPath(PLAYER_PATH.into()));
+            assert_eq!(register.flags & NO_AUTO_START, NO_AUTO_START);
             assert_eq!(property(&register.body[1], "PlaybackStatus").and_then(Value::as_str), Some("Stopped"));
             bus.reply(&register, &[]);
 

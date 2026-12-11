@@ -13,6 +13,8 @@ use std::path::PathBuf;
 pub const DEFAULT_SYSTEM_BUS_SOCKET: &str = "/run/dbus/system_bus_socket";
 const PROTOCOL_VERSION: u8 = 1;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// A call's header flag: the bus must not start the service it is for.
+pub const NO_AUTO_START: u8 = 0x2;
 const MAX_SIG_DEPTH: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,10 +323,23 @@ impl Connection {
         member: &str,
         args: Vec<Value>,
     ) -> io::Result<u32> {
+        self.send_call_with_flags(0, dest, path, iface, member, args)
+    }
+
+    /// [`Connection::send_call`] with header FLAGS, such as [`NO_AUTO_START`].
+    pub fn send_call_with_flags(
+        &mut self,
+        flags: u8,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        member: &str,
+        args: Vec<Value>,
+    ) -> io::Result<u32> {
         let serial = self.alloc_serial();
         let bytes = encode_message(
             MsgType::MethodCall,
-            0,
+            flags,
             serial,
             Some(path),
             Some(iface),

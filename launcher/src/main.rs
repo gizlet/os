@@ -31,6 +31,8 @@ mod remote_ui;
 mod script;
 mod storefront;
 mod system;
+// The system UI talks to apps over Unix sockets.
+#[cfg(unix)]
 mod sysui;
 mod theme;
 mod ui;

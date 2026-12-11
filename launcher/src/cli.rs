@@ -782,9 +782,12 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         // The app inherits the lock too, so anything it leaves running keeps it.
         unsafe { libc::fcntl(running.as_raw_fd(), libc::F_SETFD, 0) };
     }
-    // A heavy app needs the memory an app playing in the background holds.
-    if cfg!(feature = "gizlet-os") && package.manifest.kind() == Kind::App && package.manifest.heavy() {
-        if let Some(answer) = crate::system_ui::client::request(&crate::system_ui::proto::ControlLine::StopBackground, std::time::Duration::from_secs(2)) {
+    // A heavy app needs the memory an app playing in the background holds,
+    // unless that app is this one, which comes forward instead.
+    #[cfg(all(unix, feature = "gizlet-os"))]
+    if package.manifest.kind() == Kind::App && package.manifest.heavy() {
+        let make_room = crate::system_ui::proto::ControlLine::MakeRoom(id.to_owned());
+        if let Some(answer) = crate::system_ui::client::request(&make_room, std::time::Duration::from_secs(2)) {
             if let Some(stopped) = answer.strip_prefix("stopped ") {
                 println!("background audio stopped: {stopped}");
             }

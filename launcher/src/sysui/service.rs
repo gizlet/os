@@ -43,6 +43,9 @@ const EV_SW: u16 = 5;
 const SW_HEADPHONE_INSERT: u16 = 2;
 /// FN on the R36 family, and a gamepad's Guide button.
 const BTN_MODE: u16 = 0x13c;
+/// A controller's Guide button over Bluetooth (Xbox), which is Home as BTN_MODE is.
+const KEY_HOMEPAGE: u16 = 172;
+const KEY_A: u16 = 30;
 const KEY_NEXTSONG: u16 = 163;
 const KEY_PLAYPAUSE: u16 = 164;
 const KEY_PREVIOUSSONG: u16 = 165;
@@ -63,6 +66,8 @@ const KEY_BYTES: usize = 0x300 / 8;
 /// How long a direction is held before it repeats, then how often.
 const REPEAT_DELAY: Duration = Duration::from_millis(400);
 const REPEAT_EVERY: Duration = Duration::from_millis(110);
+/// How often FN is looked for in the controllers' key state ([`Service::probe_home`]).
+const PROBE_EVERY: Duration = Duration::from_millis(40);
 /// How far a stick goes before it counts as a direction in the menu.
 const STICK_DIRECTION: f32 = 0.6;
 /// The most an output buffer may hold before the other side counts as stuck.
@@ -219,6 +224,18 @@ struct Device {
     pad: Pad,
     keys: u128,
     grabbed: bool,
+    /// It has Home: `Some(true)` when its KEY_HOMEPAGE is Home too, as on a
+    /// controller but not on a keyboard.
+    home: Option<bool>,
+    /// Home is down, as the device's events said.
+    home_down: bool,
+    /// Home was down in the key state at the last probe.
+    probe_down: bool,
+    /// A second handle on the device, only to ask which keys are down:
+    /// `EVIOCGKEY` drops the asker's own key events not read yet.
+    probe: Option<File>,
+    /// Its axes when the service grabbed it.
+    seen: Vec<(u16, i32)>,
 }
 
 /// What the input devices asked for in one read.
@@ -258,6 +275,8 @@ struct Service {
     canvases: VecDeque<Arc<Canvas>>,
     /// When to draw the menu once unseen, so its first opening is quick.
     warm_at: Option<Instant>,
+    /// When to look for FN in the controllers' key state next.
+    probe_at: Instant,
     /// The player Bluetooth devices control and show, once on the system bus.
     avrcp: Option<Player>,
     /// When to connect it next.
@@ -301,6 +320,7 @@ impl Service {
             renderer: Renderer::new(),
             canvases: VecDeque::new(),
             warm_at: Some(Instant::now() + WARM_AFTER),
+            probe_at: Instant::now(),
             avrcp: None,
             avrcp_at: Instant::now() + AVRCP_AFTER,
             volume_state: VolumeState::default(),
@@ -406,6 +426,7 @@ impl Service {
                 println!("system ui: battery low, pausing playback");
                 self.pause_playing();
             }
+            self.probe_home();
             self.tick();
             self.publish();
         }
@@ -422,7 +443,54 @@ impl Service {
         if self.ungrab {
             wait = wait.min(Duration::from_millis(30));
         }
+        if self.probing() {
+            wait = wait.min(self.probe_at.saturating_duration_since(Instant::now()));
+        }
         wait
+    }
+
+    /// Whether FN is looked for in the controllers' key state: an app is in
+    /// front that the service took FN from, and the menu is closed.
+    fn probing(&self) -> bool {
+        self.menu.is_none() && self.controls.values().any(|c| c.supervises.is_some()) && self.menu_capable()
+    }
+
+    /// An app that takes a controller for itself (`EVIOCGRAB`) keeps FN's
+    /// presses from the service, which then sees FN only in the controller's
+    /// key state. As the menu could not have the controls either, FN ends
+    /// such an app, as it did before the system menu.
+    fn probe_home(&mut self) {
+        let now = Instant::now();
+        if now < self.probe_at || !self.probing() {
+            return;
+        }
+        self.probe_at = now + PROBE_EVERY;
+        let mut events = Events::default();
+        let mut missed = false;
+        for device in &mut self.devices {
+            let Some(held) = device.home_held() else { continue };
+            if !held {
+                device.home_down = false;
+                device.probe_down = false;
+                continue;
+            }
+            if device.probe_down || device.home_down {
+                device.probe_down = true;
+                continue;
+            }
+            device.probe_down = true;
+            // A press after the last read shows in the key state first.
+            device.read(&mut events);
+            missed |= !device.home_down;
+        }
+        let pressed = events.fn_pressed;
+        self.handle_events(events);
+        if missed && !pressed && self.menu.is_none() {
+            if let Some((conn, id, _)) = self.supervisors().pop() {
+                println!("system ui: FN while {id} holds the controller to itself, ending it");
+                self.send_control(conn, "exit");
+            }
+        }
     }
 
     fn conn_id(&mut self) -> u64 {
@@ -624,16 +692,9 @@ impl Service {
                 self.dirty = true;
             }
             ControlLine::Resume(id) => self.resume(conn, &id),
-            ControlLine::StopBackground => {
-                if let Some(background) = self.background.take() {
-                    println!("system ui: stopping {} in the background for a heavy app", background.id);
-                    self.stop_app(&background.id, background.pid);
-                    self.forget_background();
-                    self.send_control(conn, &format!("stopped {}", background.id));
-                } else {
-                    self.send_control(conn, "ok");
-                }
-            }
+            ControlLine::StopBackground => self.stop_background(conn, None, "for another profile"),
+            // A heavy app in the background itself comes forward instead.
+            ControlLine::MakeRoom(heavy) => self.stop_background(conn, Some(&heavy), "for a heavy app"),
             ControlLine::Home => {
                 let ok = self.can_go_home();
                 self.to_background();
@@ -656,6 +717,18 @@ impl Service {
             ControlLine::Command(id, command) => self.command(&id, command),
             ControlLine::Volume(id, volume) => self.set_music_volume(&id, volume),
         }
+    }
+
+    /// Ends the app in the background, unless it is KEEP, and tells CONN which went.
+    fn stop_background(&mut self, conn: u64, keep: Option<&str>, why: &str) {
+        let Some(background) = self.background.take_if(|b| Some(b.id.as_str()) != keep) else {
+            self.send_control(conn, "ok");
+            return;
+        };
+        println!("system ui: stopping {} in the background {why}", background.id);
+        self.stop_app(&background.id, background.pid);
+        self.forget_background();
+        self.send_control(conn, &format!("stopped {}", background.id));
     }
 
     /// The supervisors, outermost first.
@@ -1461,9 +1534,15 @@ impl Device {
         let canonical = fs::canonicalize(path).ok();
         let volume = name == "gpio-keys-vol" || volume_device.is_some_and(|v| canonical.as_deref() == Some(v));
         let media = [KEY_NEXTSONG, KEY_PLAYPAUSE, KEY_PREVIOUSSONG, KEY_STOPCD, KEY_PLAYCD, KEY_PAUSECD].iter().any(|k| has(&keys, *k as usize));
-        if !gamepad && !keyboard && !switch && !volume && !media && !has(&keys, BTN_MODE as usize) {
+        // As the supervisor has it: KEY_HOMEPAGE is Home on a controller, not on a keyboard.
+        let homepage_is_home = gamepad && !has(&keys, KEY_A as usize);
+        let home = (has(&keys, BTN_MODE as usize) || (homepage_is_home && has(&keys, KEY_HOMEPAGE as usize))).then_some(homepage_is_home);
+        if !gamepad && !keyboard && !switch && !volume && !media && home.is_none() {
             return None;
         }
+        let probe = (home.is_some() || ((gamepad || keyboard) && !volume && !switch))
+            .then(|| fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path).ok())
+            .flatten();
         let mut abs = Vec::new();
         for code in [ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y] {
             if !has(&abs_bits, code as usize) {
@@ -1474,7 +1553,23 @@ impl Device {
                 abs.push((code, info.minimum, info.maximum));
             }
         }
-        Some(Device { file, path: path.to_path_buf(), gamepad, keyboard, switch, volume, abs, pad: Pad::default(), keys: 0, grabbed: false })
+        Some(Device {
+            file,
+            path: path.to_path_buf(),
+            gamepad,
+            keyboard,
+            switch,
+            volume,
+            abs,
+            pad: Pad::default(),
+            keys: 0,
+            grabbed: false,
+            home,
+            home_down: false,
+            probe_down: false,
+            probe,
+            seen: Vec::new(),
+        })
     }
 
     /// Controllers and keyboards; not the volume keys, the headphone jack or other switches.
@@ -1486,6 +1581,9 @@ impl Device {
         if self.grabbed == on {
             return;
         }
+        if on {
+            self.seen = self.abs_values();
+        }
         let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), EVIOCGRAB, if on { 1 as libc::c_int } else { 0 }) };
         if rc == 0 || !on {
             self.grabbed = on;
@@ -1495,26 +1593,53 @@ impl Device {
         }
     }
 
-    /// Tells the device's other readers where its axes are, in case they moved while grabbed.
-    fn resync(&mut self) {
-        let mut events = Vec::new();
+    fn abs_values(&self) -> Vec<(u16, i32)> {
+        let mut values = Vec::new();
         for (code, _, _) in &self.abs {
             let mut info: libc::input_absinfo = unsafe { std::mem::zeroed() };
             if unsafe { libc::ioctl(self.file.as_raw_fd(), eviocgabs(*code as u64), &mut info) } >= 0 {
-                events.push(input_event(EV_ABS, *code, info.value));
+                values.push((*code, info.value));
             }
         }
-        if events.is_empty() {
+        values
+    }
+
+    /// Tells the device's other readers where its axes are now, for those that
+    /// moved while it was grabbed. The kernel passes on only a value that
+    /// differs from the last, so each is sent as it was at the grab, then as
+    /// it is (as gizlet-power does).
+    fn resync(&mut self) {
+        let moved = resync_values(&self.seen, &self.abs_values());
+        self.seen.clear();
+        if moved.is_empty() {
             return;
         }
+        let mut events: Vec<libc::input_event> = moved.iter().map(|(code, before, _)| input_event(EV_ABS, *code, *before)).collect();
+        events.push(input_event(EV_SYN, 0, 0));
+        events.extend(moved.iter().map(|(code, _, now)| input_event(EV_ABS, *code, *now)));
         events.push(input_event(EV_SYN, 0, 0));
         let bytes = unsafe { std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), std::mem::size_of_val(events.as_slice())) };
         let _ = (&self.file).write(bytes);
     }
 
-    fn any_key_down(&self) -> bool {
+    /// The keys down now, from the probe so no event is lost.
+    fn key_state(&self) -> Option<[u8; KEY_BYTES]> {
+        let fd = self.probe.as_ref().unwrap_or(&self.file).as_raw_fd();
         let mut keys = [0u8; KEY_BYTES];
-        (unsafe { libc::ioctl(self.file.as_raw_fd(), EVIOCGKEY, keys.as_mut_ptr()) }) >= 0 && keys.iter().any(|b| *b != 0)
+        ((unsafe { libc::ioctl(fd, EVIOCGKEY, keys.as_mut_ptr()) }) >= 0).then_some(keys)
+    }
+
+    fn any_key_down(&self) -> bool {
+        self.key_state().is_some_and(|keys| keys.iter().any(|b| *b != 0))
+    }
+
+    /// Whether Home is down in the key state; none without Home or a probe.
+    fn home_held(&self) -> Option<bool> {
+        let homepage_is_home = self.home?;
+        self.probe.as_ref()?;
+        let keys = self.key_state()?;
+        let down = |code: u16| keys.get(code as usize / 8).is_some_and(|b| b & (1 << (code % 8)) != 0);
+        Some(down(BTN_MODE) || (homepage_is_home && down(KEY_HOMEPAGE)))
     }
 
     /// Reads what the device sent; false when it is gone.
@@ -1539,8 +1664,12 @@ impl Device {
         match event.type_ {
             EV_KEY => {
                 let down = event.value != 0;
-                if event.code == BTN_MODE && event.value == 1 {
-                    events.fn_pressed = true;
+                let home = event.code == BTN_MODE || (self.home == Some(true) && event.code == KEY_HOMEPAGE);
+                if home && event.value != 2 {
+                    self.home_down = down;
+                    if down {
+                        events.fn_pressed = true;
+                    }
                 }
                 if self.volume {
                     if let Some(action) = volume_keys::key_action(event) {
@@ -1651,6 +1780,13 @@ fn keyboard_key(code: u16) -> Option<&'static str> {
         14 => "Backspace",
         _ => return LETTERS.iter().find(|(c, _)| *c == code).map(|(_, n)| *n),
     })
+}
+
+/// The axes that moved between SEEN and NOW: (code, then, now).
+fn resync_values(seen: &[(u16, i32)], now: &[(u16, i32)]) -> Vec<(u16, i32, i32)> {
+    now.iter()
+        .filter_map(|&(code, value)| seen.iter().find(|(c, _)| *c == code).filter(|(_, then)| *then != value).map(|&(_, then)| (code, then, value)))
+        .collect()
 }
 
 fn input_event(kind: u16, code: u16, value: i32) -> libc::input_event {

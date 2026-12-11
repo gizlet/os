@@ -313,6 +313,11 @@ impl Watch {
                     end(now, &id);
                 }
             }
+            ControlLine::MakeRoom(heavy) => {
+                if let Some(id) = now.background.clone().filter(|id| id != heavy) {
+                    end(now, &id);
+                }
+            }
             ControlLine::Command(id, command) => {
                 let Some(i) = now.sessions.iter().position(|s| s.id == *id && s.accepts(command.word())) else { return };
                 let session = &mut now.sessions[i];
