@@ -366,6 +366,13 @@
    "version": "1.2.8-1"
   },
   {
+   "name": "libasound2-dev",
+   "path": "pool/main/a/alsa-lib/libasound2-dev_1.2.8-1+b1_arm64.deb",
+   "sha256": "263668e5ce831d3a8426bd342beba7e94925e893a4a5a285252b8f3ed6b3f5ee",
+   "size": 109772,
+   "version": "1.2.8-1+b1"
+  },
+  {
    "name": "libatomic1",
    "path": "pool/main/g/gcc-12/libatomic1_12.2.0-14+deb12u1_arm64.deb",
    "sha256": "1693aa13ce2b30d061a519fc28b77b9bab8c8e45804ced5969d99821e1bc2159",
@@ -770,6 +777,13 @@
    "sha256": "63f9608ac653f65ef57596ca18b97c399ff37792eb4f8a35e6ec1f8ee49a5dd0",
    "size": 18716,
    "version": "1.6.1-4+b1"
+  },
+  {
+   "name": "libffi-dev",
+   "path": "pool/main/libf/libffi/libffi-dev_3.4.4-1_arm64.deb",
+   "sha256": "8ff6335f76752ef8659762435d0d88129ef0090a587520853238809bd10ef392",
+   "size": 55984,
+   "version": "3.4.4-1"
   },
   {
    "name": "libffi8",
@@ -1647,6 +1661,13 @@
    "version": "12.2.0-14+deb12u1"
   },
   {
+   "name": "libudev-dev",
+   "path": "pool/main/s/systemd/libudev-dev_252.39-1~deb12u2_arm64.deb",
+   "sha256": "d7d5f1255999f1ffe3a033a47f41c4cbcb4de339b3a9172c8c3bb9bb3d465efb",
+   "size": 53072,
+   "version": "252.39-1~deb12u2"
+  },
+  {
    "name": "libudev1",
    "path": "pool/main/s/systemd/libudev1_252.39-1~deb12u2_arm64.deb",
    "sha256": "b76444b0259abfa416f8c1d9a652d208a24770667a1181aa52317b74d12a7a72",
@@ -1710,10 +1731,38 @@
    "version": "4.0.1-4"
   },
   {
+   "name": "libwayland-bin",
+   "path": "pool/main/w/wayland/libwayland-bin_1.21.0-1_arm64.deb",
+   "sha256": "02e9361617b43b130ff032873a910258884160c169e89a1ca45d34d1150a2615",
+   "size": 22484,
+   "version": "1.21.0-1"
+  },
+  {
    "name": "libwayland-client0",
    "path": "pool/main/w/wayland/libwayland-client0_1.21.0-1_arm64.deb",
    "sha256": "ae390cc04c2eb1de90b9a6373505b22c730ada5e72daa50c507b7f99c12faf06",
    "size": 27604,
+   "version": "1.21.0-1"
+  },
+  {
+   "name": "libwayland-cursor0",
+   "path": "pool/main/w/wayland/libwayland-cursor0_1.21.0-1_arm64.deb",
+   "sha256": "8c8d1a3942bc3fc9dd3ea7c679c1a314e59cdaaa700883d54d1bb3ec89db256b",
+   "size": 14120,
+   "version": "1.21.0-1"
+  },
+  {
+   "name": "libwayland-dev",
+   "path": "pool/main/w/wayland/libwayland-dev_1.21.0-1_arm64.deb",
+   "sha256": "932405c58195d299495230792e374ad304adadf3d3ffdc07eda3466b756adc33",
+   "size": 72540,
+   "version": "1.21.0-1"
+  },
+  {
+   "name": "libwayland-egl1",
+   "path": "pool/main/w/wayland/libwayland-egl1_1.21.0-1_arm64.deb",
+   "sha256": "c08124a4d9af24f058b45c88867a84697882e755ea94965795d152fe26fe57c9",
+   "size": 8696,
    "version": "1.21.0-1"
   },
   {
@@ -1862,6 +1911,20 @@
    "sha256": "d47bda8fed01b19b41d503e2df05d9166c58e30e2376f2f8784ceb7a834befe6",
    "size": 22880,
    "version": "1:6.0.0-2"
+  },
+  {
+   "name": "libxkbcommon-dev",
+   "path": "pool/main/libx/libxkbcommon/libxkbcommon-dev_1.5.0-1_arm64.deb",
+   "sha256": "7d39b34b202fe58e18992b439c79c149ebb1b821b58dfb863ff4898e06420699",
+   "size": 50996,
+   "version": "1.5.0-1"
+  },
+  {
+   "name": "libxkbcommon0",
+   "path": "pool/main/libx/libxkbcommon/libxkbcommon0_1.5.0-1_arm64.deb",
+   "sha256": "ec518d8a19796a399ab95e7bc4dfbb6bd2ed8e151f77b222df26208db412d852",
+   "size": 100032,
+   "version": "1.5.0-1"
   },
   {
    "name": "libxml2",
@@ -2205,6 +2268,13 @@
    "sha256": "3cab66a6591774188a568f9b54c4e7956f18da76e0e0fc4a779db5f6bcc3f148",
    "size": 598924,
    "version": "2022.1-1"
+  },
+  {
+   "name": "xkb-data",
+   "path": "pool/main/x/xkeyboard-config/xkb-data_2.35.1-1_all.deb",
+   "sha256": "28a79c61b785f403da93af58c39aed13c022032935e3e54362c6707169cfe982",
+   "size": 763516,
+   "version": "2.35.1-1"
   },
   {
    "name": "xorg-sgml-doctools",

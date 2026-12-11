@@ -62,6 +62,9 @@ use_repo(ffmpeg, "ffmpeg")
 raylib = use_extension("//third_party/raylib:repositories.bzl", "raylib")
 use_repo(raylib, "raylib")
 
+sdl2 = use_extension("//third_party/sdl2:repositories.bzl", "sdl2")
+use_repo(sdl2, "sdl2")
+
 pdfium = use_extension("//third_party/pdfium:repositories.bzl", "pdfium")
 use_repo(pdfium, "pdfium")
 

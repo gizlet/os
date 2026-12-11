@@ -96,8 +96,8 @@ for notice in /in/notices/*; do
     cp "$notice" "$runtime/share/doc/${notice##*/}/copyright"
 done
 
-# Libraries built or pinned for the runtime (raylib 6.0, raylib 6.2, FFmpeg and
-# PDFium), under their SONAMEs.
+# Libraries built or pinned for the runtime (raylib 6.0, raylib 6.2, SDL2,
+# FFmpeg and PDFium), under their SONAMEs.
 for library in /in/libraries/*/*; do
     [ -f "$library" ] || continue
     soname=$(readelf -dW "$library" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
@@ -120,9 +120,10 @@ for required in \
     libasound.so.2 alsa-lib/libasound_module_pcm_bluealsa.so alsa-lib/libasound_module_ctl_bluealsa.so \
     libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 \
     libvulkan.so.1 libvulkan_panfrost.so libvulkan_lvp.so \
-    libraylib.so.600 libraylib.so.620 libpdfium.so; do
+    libraylib.so.600 libraylib.so.620 libSDL2-2.0.so.0 libpdfium.so; do
     [ -e "$runtime/lib/$required" ] || { echo "runtime lacks $required" >&2; exit 1; }
 done
+[ -f "$runtime/share/doc/sdl2/copyright" ] || { echo "runtime lacks share/doc/sdl2/copyright" >&2; exit 1; }
 [ -f "$runtime/share/alsa/alsa.conf" ] || { echo "runtime lacks ALSA's alsa.conf" >&2; exit 1; }
 [ -f "$runtime/share/vulkan/icd.d/panfrost_icd.json" ] || { echo "runtime lacks panfrost_icd.json" >&2; exit 1; }
 [ -f "$runtime/share/vulkan/icd.d/lvp_icd.json" ] || { echo "runtime lacks lvp_icd.json" >&2; exit 1; }
@@ -173,6 +174,10 @@ add_sort -800 \
     'lib/dri/*' 'lib/gbm/*' 'lib/libgallium*.so*' 'lib/libglapi*.so*' 'lib/libLLVM*.so*'
 add_sort -700 \
     'share/fonts/*'
+# Keep SDL2 ahead of cold assets (PDFium, FFmpeg, GStreamer, docs) without
+# perturbing the Launcher boot hot path (-1000..-700).
+add_sort -600 \
+    'lib/libSDL2*.so*'
 
 epoch=$SOURCE_DATE_EPOCH
 find "$runtime" -exec touch -h -d "@$epoch" {} +
