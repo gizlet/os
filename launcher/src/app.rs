@@ -2121,8 +2121,7 @@ impl App {
         self.confirm.asked.insert(next.path.clone());
         let r = &next.request;
         let version = if r.version.starts_with('v') { r.version.clone() } else { format!("v{}", r.version) };
-        // The size stays on one line with its unit.
-        let size = human_size(r.size_bytes).replace(' ', "\u{a0}");
+        let size = human_size(r.size_bytes);
         let title = T::ConfirmInstallTitle.fmt(self.lang(), &[&r.requester_name, &r.target_name, &version, &size]);
         let buttons = vec![
             (self.t(T::StoreInstall).into(), DialogAction::ConfirmInstall(next.path.clone())),
@@ -9182,7 +9181,7 @@ mod tests {
 
         // The oldest first, as a dialog: who asks, what, the version and size; A installs.
         let dialog = app.dialog.as_ref().expect("the request is asked about");
-        assert_eq!(dialog.title, T::ConfirmInstallTitle.fmt(app.lang(), &["Emulation Center", "RetroArch", "v1.20.0", "52.0\u{a0}MB"]));
+        assert_eq!(dialog.title, T::ConfirmInstallTitle.fmt(app.lang(), &["Emulation Center", "RetroArch", "v1.20.0", "52.0 MB"]));
         assert!(matches!(&dialog.buttons[..], [(_, DialogAction::ConfirmInstall(a)), (_, DialogAction::ConfirmDecline(b))] if *a == retroarch && *b == retroarch));
         assert_eq!(dialog.focus, 0);
 
