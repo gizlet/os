@@ -192,7 +192,7 @@ const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e0da}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{
 /// Timezone names are omitted from cold seed and added incrementally on demand when opened.
 fn seed(app: &app::App) -> Vec<String> {
     let mut seed: Vec<String> = i18n::T::ALL.iter().map(|t| t.get(app.lang()).to_string()).collect();
-    seed.push("0123456789:%+-·×←→↑↓•：一二三四五六日月星期简体中文".into());
+    seed.push("0123456789:%+-·°×←→↑↓•[]()/.|,：一二三四五六日月星期简体中文abcdefABCDEFxXHzdBmVmAWmsIRQ".into());
     let lang = app.lang_code();
     seed.extend(app.apps.iter().map(|a| a.manifest.name_for(lang).to_string()));
     seed.extend(app.installed_services().iter().map(|s| s.package.manifest.name_for(lang).to_string()));
@@ -333,6 +333,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     let mut settling = false;
     let mut home_released = !KMS;
     let mut ota_confirm_rx: Option<std::sync::mpsc::Receiver<bool>> = None;
+    let mut was_in_button_test = app.page() == app::Page::ButtonTest;
+    if was_in_button_test {
+        app.button_test.enter(controls.capabilities());
+    }
 
     while !app.can_leave() || !unsafe { ffi::WindowShouldClose() } {
         if let Some(rx) = &ota_confirm_rx {
@@ -368,11 +372,13 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         if let Some(t) = timer.as_mut() {
             t.mark_input();
         }
+        let mut gamepads_changed = false;
         if frame % 30 == 0 {
             let gamepads = controls.gamepads();
             if gamepads != app.gamepads {
                 app.gamepads = gamepads;
                 app.revision += 1;
+                gamepads_changed = true;
             }
             // On Linux, `FsWatcher` uses inotify with zero idle wakeups; on non-Linux,
             // trigger a check on the single resident watcher thread (0 thread spawns).
@@ -399,21 +405,46 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         if !app.update(&input, dt) {
             break;
         }
+        let in_button_test = app.page() == app::Page::ButtonTest;
+        if in_button_test && !was_in_button_test {
+            app.button_test.enter(controls.capabilities());
+        } else if !in_button_test && was_in_button_test {
+            controls.stop_rumble();
+            controls.clear_leds();
+            app.button_test.leave();
+        }
+        if in_button_test {
+            if current_frame.is_multiple_of(30) || gamepads_changed {
+                app.button_test.set_capabilities(controls.capabilities());
+            }
+            let l2_pull = pad.axes[4].max(if pad.down(input::Button::L2) { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
+            let r2_pull = pad.axes[5].max(if pad.down(input::Button::R2) { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
+            let cmd = app.step_button_test_feedback(l2_pull, r2_pull, input.held(input::Action::A), dt);
+            cmd.apply(&mut controls);
+        }
+        was_in_button_test = in_button_test;
+
+        if app.page() == app::Page::AudioTest {
+            speech.stop();
+        }
+        app.sync_audio_diag(&mut player);
         app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         if let Some(step) = volume_feedback.as_ref().and_then(gizlet_launcher::volume_keys::latest_step) {
             app.hardware_volume(step);
         }
         let sounds = app.take_sounds();
-        if let Some(clip) = app.take_clip() {
-            speech.play(&mut player, clip);
+        if app.page() != app::Page::AudioTest {
+            if let Some(clip) = app.take_clip() {
+                speech.play(&mut player, clip);
+            }
         }
         if speech.tick() == Some(false) {
             app.speaker_busy();
         }
         // While speech holds the audio device, skip interface sounds so the
         // background audio worker does not touch raylib's audio state.
-        if !speech.active() {
+        if !speech.active() && !app.audio_diag_player_paused() {
             if KMS && app.take_audio_reset() {
                 player = sound::Player::default();
             }
@@ -539,6 +570,14 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             }
         }
     }
+    if was_in_button_test || app.page() == app::Page::ButtonTest {
+        controls.stop_rumble();
+        controls.clear_leds();
+        app.button_test.leave();
+    }
+    app.audio_test.close_and_restore();
+    let _ = app.diagnostics.close_and_restore();
+    player.set_paused(false);
     if let Some(rx) = ota_confirm_rx {
         if rx.recv() == Ok(false) {
             std::process::exit(1);

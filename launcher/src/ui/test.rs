@@ -2,9 +2,9 @@
 //! Gizlet buttons computed by `gizlet-device-input`.
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
-use crate::app::{App, TEST_EXIT_SECONDS};
+use crate::app::{button_test::led_position_label, App, LedTestPattern, RumbleMode, TEST_EXIT_SECONDS};
 use crate::i18n::T;
-use crate::input::{Button, RawPad};
+use crate::input::{Button, LedZone, RawPad};
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -25,7 +25,9 @@ const LIP: f32 = 6.0;
 /// How far the shoulder buttons rise above the body.
 const SHOULDERS_H: f32 = 62.0;
 /// The stick readouts under the body.
-const READOUT_H: f32 = 50.0;
+const READOUT_H: f32 = 38.0;
+/// Height of the Rumble & Gamepad RGB LED feedback bar below stick readouts.
+const FEEDBACK_H: f32 = 74.0;
 const SCREEN_W: f32 = 320.0;
 const SCREEN_H: f32 = 240.0;
 const BEZEL: f32 = 13.0;
@@ -160,7 +162,7 @@ pub fn draw(p: &mut Painter, app: &App, pad: &RawPad) {
 
     let bw = BODY_W.min(p.w - 80.0);
     let bh = BODY_H;
-    let room = p.h - BOTTOM_H - TOP_H - SHOULDERS_H - bh - READOUT_H;
+    let room = p.h - BOTTOM_H - TOP_H - SHOULDERS_H - bh - READOUT_H - FEEDBACK_H;
     let bx = p.w / 2.0 - bw / 2.0;
     let by = TOP_H + SHOULDERS_H + (room / 2.0).max(0.0);
     let cx = p.w / 2.0;
@@ -197,10 +199,12 @@ pub fn draw(p: &mut Painter, app: &App, pad: &RawPad) {
         let lw = p.measure(label, size, Weight::Regular);
         let vw = p.measure(&values, size, Weight::Regular);
         let tx = x - (lw + 12.0 + vw) / 2.0;
-        let ty = by + bh + 30.0;
+        let ty = by + bh + 21.0;
         p.text_mid(label, tx, ty, size, Weight::Regular, pal.on_surface_variant);
         p.text_mid(&values, tx + lw + 12.0, ty, size, Weight::Regular, pal.on_surface);
     }
+
+    feedback_strip(p, app, bx, by + bh + READOUT_H + 2.0, bw);
 
     // The hint on the left of the bottom bar, progress toward leaving on the right.
     let top = p.h - BOTTOM_H;
@@ -383,4 +387,143 @@ fn system_keys(p: &mut Painter, look: &Look, pad: &RawPad, cx: f32, cy: f32) {
     let (s, ink) = (16.0, look.ink(down));
     p.triangle((cx, cy - s * 0.5), (cx - s * 0.55, cy - s * 0.04), (cx + s * 0.55, cy - s * 0.04), ink);
     p.rect(cx - s * 0.35, cy - s * 0.1, s * 0.7, s * 0.55, s * 0.06, ink);
+}
+
+/// On-screen Rumble & Gamepad RGB LED status and interactive test strip.
+fn feedback_strip(p: &mut Painter, app: &App, bx: f32, y: f32, bw: f32) {
+    let pal = p.colors();
+    let h = FEEDBACK_H - 4.0;
+    let gap = 16.0;
+    let card_w = (bw - gap) * 0.5;
+    let bt = &app.button_test;
+
+    // Left card: Rumble capability, mode (`Y`), A/trigger test & live motor bars.
+    let rx = bx;
+    p.rect(rx, y, card_w, h, 14.0, alpha(pal.surface, 0.9));
+    p.outline(rx, y, card_w, h, 14.0, 1.5, alpha(pal.outline, 0.8));
+
+    let title = app.t(T::ButtonTestRumble);
+    p.text_mid(title, rx + 14.0, y + 20.0, 18.0, Weight::Bold, pal.on_surface);
+    let cap_x = rx + 14.0 + p.measure(title, 18.0, Weight::Bold) + 10.0;
+    let (cap_label, cap_color) = if bt.caps.rumble {
+        (
+            T::ButtonTestSupportedCount.fmt(app.lang(), &[&bt.caps.rumble_devices.to_string()]),
+            pal.success,
+        )
+    } else {
+        (app.t(T::ButtonTestUnsupported).to_string(), pal.on_surface_variant)
+    };
+    let mode_text = format!("Y: {}", app.t(bt.rumble_mode.label()));
+    let mode_w = p.measure(&mode_text, 15.0, Weight::Bold) + 18.0;
+    let mode_x = rx + card_w - 12.0 - mode_w;
+    let cap_fit = p.fit(&cap_label, (mode_x - cap_x - 8.0).max(40.0), 15.0, Weight::Regular);
+    p.text_mid(&cap_fit, cap_x, y + 20.0, 15.0, Weight::Regular, cap_color);
+
+    let mode_bg = if bt.rumble_mode == RumbleMode::Off {
+        alpha(pal.outline, 0.45)
+    } else {
+        alpha(pal.primary, 0.22)
+    };
+    let mode_fg = if bt.rumble_mode == RumbleMode::Off {
+        pal.on_surface_variant
+    } else {
+        pal.primary
+    };
+    p.rect(mode_x, y + 8.0, mode_w, 24.0, 12.0, mode_bg);
+    p.text_center(&mode_text, mode_x + mode_w * 0.5, y + 20.0, 15.0, Weight::Bold, mode_fg);
+
+    // Bottom row: control hint + twin L2(weak)/R2(strong) live output meters.
+    let meter_w = 58.0;
+    let meters_total = meter_w * 2.0 + 54.0;
+    let hint_room = (card_w - 28.0 - meters_total).max(60.0);
+    let r_hint = p.fit(app.t(T::ButtonTestRumbleHint), hint_room, 14.5, Weight::Regular);
+    p.text_mid(&r_hint, rx + 14.0, y + 49.0, 14.5, Weight::Regular, pal.on_surface_variant);
+
+    let mx = rx + card_w - 14.0 - meters_total;
+    for (idx, (tag, val)) in [("L2", bt.active_weak), ("R2", bt.active_strong)].into_iter().enumerate() {
+        let ox = mx + idx as f32 * (meter_w + 28.0);
+        p.text_mid(tag, ox, y + 49.0, 13.5, Weight::Bold, pal.on_surface_variant);
+        let bx_bar = ox + 22.0;
+        p.rect(bx_bar, y + 44.0, meter_w, 10.0, 5.0, alpha(pal.outline, 0.7));
+        if val > 0.01 {
+            p.rect(bx_bar, y + 44.0, (meter_w * val.clamp(0.0, 1.0)).max(8.0), 10.0, 5.0, pal.primary);
+        }
+    }
+
+    // Right card: Gamepad RGB LED zones, pattern (`X`), and live preview swatches.
+    let lx = bx + card_w + gap;
+    p.rect(lx, y, card_w, h, 14.0, alpha(pal.surface, 0.9));
+    p.outline(lx, y, card_w, h, 14.0, 1.5, alpha(pal.outline, 0.8));
+
+    let led_title = app.t(T::ButtonTestLed);
+    p.text_mid(led_title, lx + 14.0, y + 20.0, 18.0, Weight::Bold, pal.on_surface);
+    let led_cap_x = lx + 14.0 + p.measure(led_title, 18.0, Weight::Bold) + 10.0;
+    let pat_text = format!("X: {}", app.t(bt.led_pattern.label()));
+    let pat_w = p.measure(&pat_text, 15.0, Weight::Bold) + 18.0;
+    let pat_x = lx + card_w - 12.0 - pat_w;
+
+    let (led_cap_text, led_cap_color) = if bt.caps.leds.is_empty() {
+        (app.t(T::ButtonTestUnsupported).to_string(), pal.on_surface_variant)
+    } else {
+        let count_s = T::ButtonTestSupportedCount.fmt(app.lang(), &[&bt.caps.leds.len().to_string()]);
+        (count_s, pal.success)
+    };
+    let led_cap_fit = p.fit(&led_cap_text, (pat_x - led_cap_x - 8.0).max(40.0), 15.0, Weight::Regular);
+    p.text_mid(&led_cap_fit, led_cap_x, y + 20.0, 15.0, Weight::Regular, led_cap_color);
+
+    let pat_active = bt.led_pattern != LedTestPattern::Off;
+    p.rect(
+        pat_x,
+        y + 8.0,
+        pat_w,
+        24.0,
+        12.0,
+        if pat_active { alpha(pal.primary, 0.22) } else { alpha(pal.outline, 0.45) },
+    );
+    p.text_center(
+        &pat_text,
+        pat_x + pat_w * 0.5,
+        y + 20.0,
+        15.0,
+        Weight::Bold,
+        if pat_active { pal.primary } else { pal.on_surface_variant },
+    );
+
+    // Bottom row: zone capabilities summary + live LED preview swatch dots.
+    let swatch_count = bt.caps.leds.len().clamp(1, 6);
+    let swatches_w = swatch_count as f32 * 18.0;
+    let zone_summary = if bt.caps.leds.is_empty() {
+        app.t(T::ButtonTestLedHint).to_string()
+    } else {
+        let zones_desc: Vec<String> = bt
+            .caps
+            .leds
+            .iter()
+            .take(4)
+            .map(|z| format_led_zone(app, z))
+            .collect();
+        zones_desc.join(" · ")
+    };
+    let summary_fit = p.fit(&zone_summary, (card_w - 34.0 - swatches_w).max(60.0), 14.5, Weight::Regular);
+    p.text_mid(&summary_fit, lx + 14.0, y + 49.0, 14.5, Weight::Regular, pal.on_surface_variant);
+
+    let sx_start = lx + card_w - 14.0 - (swatch_count as f32 - 0.5) * 18.0;
+    for idx in 0..swatch_count {
+        let (r, g, b) = bt.led_preview.get(idx).copied().unwrap_or((0, 0, 0));
+        let sx = sx_start + idx as f32 * 18.0;
+        let sy = y + 49.0;
+        let c = Color { r, g, b, a: 255 };
+        p.circle(sx, sy, 7.0, if (r, g, b) == (0, 0, 0) { alpha(pal.background_bottom, 0.9) } else { c });
+        p.ring(sx, sy, 6.0, 7.5, 0.0, 360.0, alpha(pal.outline, 0.9));
+    }
+}
+
+fn format_led_zone(app: &App, z: &LedZone) -> String {
+    let pos = app.t(led_position_label(z.position));
+    let kind = if z.rgb { "RGB" } else { "Mono" };
+    if z.writable {
+        format!("{pos}:{kind}({})", z.max_levels)
+    } else {
+        format!("{pos}:{kind}({}/{})", z.max_levels, app.t(T::ButtonTestReadOnly))
+    }
 }

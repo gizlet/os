@@ -8,7 +8,7 @@
 //! auto-repeat for held directions. A button pressed and released between two
 //! frames still counts as a press.
 
-pub use rayui::platform::input::{Button, RawPad, TextInput};
+pub use rayui::platform::input::{Button, Capabilities, LedPosition, LedZone, RawPad, TextInput};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -190,6 +190,36 @@ impl Controls {
         self.repeater.step(&presses, &down, dt, &mut input);
         (input, raw.merged())
     }
+
+    /// Returns the rumble and gamepad RGB LED capabilities currently available.
+    pub fn capabilities(&self) -> Capabilities {
+        self.raw.capabilities()
+    }
+
+    /// Drives dual-motor controller rumble (`strong`, `weak` in `0..=1`) for `duration_ms`.
+    pub fn rumble(&mut self, strong: f32, weak: f32, duration_ms: u32) {
+        self.raw.rumble(strong, weak, duration_ms);
+    }
+
+    /// Stops any active controller rumble effect immediately.
+    pub fn stop_rumble(&mut self) {
+        self.raw.stop_rumble();
+    }
+
+    /// Sets every writable gamepad LED zone to `(r, g, b)`.
+    pub fn set_led(&mut self, r: u8, g: u8, b: u8) {
+        self.raw.set_led(r, g, b);
+    }
+
+    /// Sets a single gamepad LED `zone` (index into `capabilities().leds`) to `(r, g, b)`.
+    pub fn set_led_zone(&mut self, zone: usize, r: u8, g: u8, b: u8) {
+        self.raw.set_led_zone(zone, r, g, b);
+    }
+
+    /// Turns off all writable gamepad LED zones.
+    pub fn clear_leds(&mut self) {
+        self.raw.clear_leds();
+    }
 }
 
 #[cfg(test)]
@@ -308,5 +338,24 @@ mod tests {
         repeater.step(&[Action::A], &[Action::Down], 0.016, &mut input);
         assert_eq!(input.pressed, [Action::Down, Action::A]);
         assert_eq!(input.held, [Action::Down]);
+    }
+
+    #[test]
+    fn controls_expose_feedback_capabilities_and_commands() {
+        let mut controls = Controls {
+            repeater: Repeater::default(),
+            raw: rayui::platform::input::Controls::with_config(InputConfig::default()),
+        };
+        let caps: Capabilities = controls.capabilities();
+        assert_eq!(caps.rumble, caps.rumble_devices > 0);
+        for zone in &caps.leds {
+            let _: LedPosition = zone.position;
+            let _: &LedZone = zone;
+        }
+        controls.rumble(0.7, 0.3, 120);
+        controls.stop_rumble();
+        controls.set_led(255, 64, 0);
+        controls.set_led_zone(0, 0, 255, 128);
+        controls.clear_leds();
     }
 }

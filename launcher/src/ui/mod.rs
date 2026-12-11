@@ -1,8 +1,10 @@
 //! Draws the launcher's state. Only animation state lives here; every decision is in `app`.
 
 mod art;
+mod audio_test;
 mod carousel;
 mod chrome;
+mod diagnostics;
 mod display_test;
 mod home;
 #[cfg(unix)]
@@ -235,6 +237,8 @@ impl SettingsItemsCache {
 pub struct Ui {
     settings_scroll: f32,
     categories_scroll: f32,
+    audio_scroll: f32,
+    diag_scroll: f32,
     settings_items_cache: SettingsItemsCache,
     button_pop: Pop,
     tile_pop: Pop,
@@ -450,6 +454,8 @@ impl Ui {
             self.dock_lifts,
             self.categories_scroll,
             self.settings_scroll,
+            self.audio_scroll,
+            self.diag_scroll,
             self.detail_y,
             self.store_y.1,
             self.store_x,
@@ -485,6 +491,8 @@ impl Ui {
             let skip_fade = prev_page.is_none() || to_carousel || self.hero_morph.is_some();
             self.page_since = if skip_fade { 1.0 } else { 0.0 };
             self.settings_scroll = 0.0;
+            self.audio_scroll = 0.0;
+            self.diag_scroll = 0.0;
             self.page_key = key;
             store::opened(self, app, new_page);
             if self.expand.is_some() {
@@ -511,6 +519,8 @@ impl Ui {
             Page::Settings => settings::draw(self, p, app, dt),
             Page::ButtonTest => test::draw(p, app, pad),
             Page::DisplayTest => display_test::draw(p, app, dt),
+            Page::AudioTest => audio_test::draw(self, p, app, dt),
+            Page::Diagnostics => diagnostics::draw(self, p, app, dt),
             Page::Store => store::home(self, p, app, dt),
             Page::StoreDetail => store::detail(self, p, app, dt),
             Page::StoreSearch => store::search(self, p, app, dt),
@@ -586,6 +596,8 @@ impl Ui {
                 self.dock_lifts,
                 self.categories_scroll,
                 self.settings_scroll,
+                self.audio_scroll,
+                self.diag_scroll,
                 self.detail_y,
                 self.store_y.1,
                 self.store_x,
@@ -771,10 +783,30 @@ fn prewarm_visible_text(
         }
         Page::ButtonTest => {
             p.prewarm_text(app.t(T::TestTitle), 34.0, Weight::Display);
+            p.prewarm_text(app.t(T::ButtonTestRumble), 18.0, Weight::Bold);
+            p.prewarm_text(app.t(T::ButtonTestLed), 18.0, Weight::Bold);
+            for mode in crate::app::RumbleMode::ALL {
+                p.prewarm_text(app.t(mode.label()), 15.0, Weight::Bold);
+            }
+            for pat in crate::app::LedTestPattern::ALL {
+                p.prewarm_text(app.t(pat.label()), 15.0, Weight::Bold);
+            }
         }
         Page::DisplayTest => {
             for pat in crate::app::DisplayPattern::ALL {
                 p.prewarm_text(app.t(pat.label()), 20.0, Weight::Display);
+            }
+        }
+        Page::AudioTest => {
+            p.prewarm_text(app.t(T::AudioTestTitle), 34.0, Weight::Display);
+            for &pat in gizlet_launcher::diagnostics::audio::TestPattern::ALL {
+                p.prewarm_text(app.t(crate::app::audio_test::pattern_label(pat)), 17.0, Weight::Bold);
+            }
+        }
+        Page::Diagnostics => {
+            p.prewarm_text(app.t(T::HardwareDiagnosticsTitle), 34.0, Weight::Display);
+            for &jump in crate::app::DiagQuickJump::ALL {
+                p.prewarm_text(app.t(jump.label()), 21.0, Weight::Bold);
             }
         }
         Page::NowPlaying => {

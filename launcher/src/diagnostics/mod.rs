@@ -10,7 +10,7 @@ pub mod usb_route;
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default Device Tree compatible node path.
@@ -337,6 +337,169 @@ pub fn format_utc_timestamp(now: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+/// Thermal sensor reading from `/sys/class/thermal/thermal_zone*`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThermalZoneInfo {
+    pub name: String,
+    pub temp_c: f32,
+}
+
+/// Raw battery gauge telemetry from `/sys/class/power_supply/*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatteryDetail {
+    pub capacity_pct: u8,
+    pub status: String,
+    pub voltage_mv: Option<i64>,
+    pub current_ma: Option<i64>,
+    pub power_mw: Option<i64>,
+}
+
+/// Paths used by [`probe_system_telemetry_from`] for deterministic unit tests.
+#[derive(Debug, Clone)]
+pub struct SystemTelemetryPaths {
+    pub compatible: PathBuf,
+    pub model: PathBuf,
+    pub cpufreq_dir: PathBuf,
+    pub thermal_dir: PathBuf,
+    pub power_supply_dir: PathBuf,
+}
+
+impl Default for SystemTelemetryPaths {
+    fn default() -> Self {
+        Self {
+            compatible: PathBuf::from(DT_COMPATIBLE_PATH),
+            model: PathBuf::from(DT_MODEL_PATH),
+            cpufreq_dir: PathBuf::from("/sys/devices/system/cpu/cpufreq"),
+            thermal_dir: PathBuf::from("/sys/class/thermal"),
+            power_supply_dir: PathBuf::from("/sys/class/power_supply"),
+        }
+    }
+}
+
+/// Hardware telemetry snapshot for `Page::Diagnostics`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemHwTelemetry {
+    pub board: BoardModel,
+    pub model_raw: Option<String>,
+    pub compatible: Vec<String>,
+    pub kernel: String,
+    pub cpu_freqs_mhz: Vec<u32>,
+    pub thermals: Vec<ThermalZoneInfo>,
+    pub battery: Option<BatteryDetail>,
+}
+
+/// Probes live board DT, kernel, CPU clocks, thermal sensors, and battery gauge telemetry.
+pub fn probe_system_telemetry() -> SystemHwTelemetry {
+    probe_system_telemetry_from(&SystemTelemetryPaths::default())
+}
+
+/// Probes hardware telemetry from explicit paths (test-friendly).
+pub fn probe_system_telemetry_from(paths: &SystemTelemetryPaths) -> SystemHwTelemetry {
+    let board = detect_board_model_from(&paths.compatible, &paths.model);
+    let model_raw = read_optional_trimmed(&paths.model);
+    let compatible = read_compatible_list(&paths.compatible);
+    let kernel = crate::machine::kernel();
+    let cpu_freqs_mhz = read_cpu_freqs_mhz(&paths.cpufreq_dir);
+    let thermals = read_thermal_zones(&paths.thermal_dir);
+    let battery = read_battery_detail(&paths.power_supply_dir);
+
+    SystemHwTelemetry {
+        board,
+        model_raw,
+        compatible,
+        kernel,
+        cpu_freqs_mhz,
+        thermals,
+        battery,
+    }
+}
+
+fn sorted_dir_entries(dir: &Path) -> Vec<PathBuf> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|it| it.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    entries.sort();
+    entries
+}
+
+/// Reads per-policy current CPU frequencies in MHz from `/sys/devices/system/cpu/cpufreq`.
+pub fn read_cpu_freqs_mhz(cpufreq_dir: &Path) -> Vec<u32> {
+    let mut freqs = Vec::new();
+    for entry in sorted_dir_entries(cpufreq_dir) {
+        let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("policy") {
+            continue;
+        }
+        if let Some(khz) = read_optional_trimmed(&entry.join("scaling_cur_freq"))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            freqs.push((khz / 1000) as u32);
+        }
+    }
+    freqs
+}
+
+/// Reads thermal zone temperatures from `/sys/class/thermal/thermal_zone*`.
+pub fn read_thermal_zones(thermal_dir: &Path) -> Vec<ThermalZoneInfo> {
+    let mut zones = Vec::new();
+    for entry in sorted_dir_entries(thermal_dir) {
+        let Some(fname) = entry.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("thermal_zone") {
+            continue;
+        }
+        let Some(mdeg) =
+            read_optional_trimmed(&entry.join("temp")).and_then(|s| s.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        let name = read_optional_trimmed(&entry.join("type")).unwrap_or_else(|| fname.to_string());
+        zones.push(ThermalZoneInfo {
+            name,
+            temp_c: mdeg as f32 / 1000.0,
+        });
+    }
+    zones
+}
+
+/// Reads battery capacity, status, voltage (mV), current (mA), and power (mW) from sysfs.
+pub fn read_battery_detail(power_supply_dir: &Path) -> Option<BatteryDetail> {
+    let mut battery_dir = None;
+    for entry in sorted_dir_entries(power_supply_dir) {
+        if read_optional_trimmed(&entry.join("scope")).as_deref() == Some("Device") {
+            continue;
+        }
+        if read_optional_trimmed(&entry.join("type")).as_deref() == Some("Battery")
+            && entry.join("capacity").exists()
+        {
+            battery_dir = Some(entry);
+            break;
+        }
+    }
+    let dir = battery_dir?;
+    let capacity_pct = read_optional_trimmed(&dir.join("capacity"))?
+        .parse::<u16>()
+        .ok()?
+        .min(100) as u8;
+    let status = read_optional_trimmed(&dir.join("status")).unwrap_or_default();
+    let num = |f: &str| read_optional_trimmed(&dir.join(f)).and_then(|s| s.parse::<i64>().ok());
+    let first = |names: &[&str]| names.iter().find_map(|n| num(n));
+    let voltage_uv = first(&["voltage_now", "voltage_avg"]);
+    let current_ua = first(&["current_now", "current_avg"]);
+    let power_uw = first(&["power_now", "power_avg"]);
+
+    Some(BatteryDetail {
+        capacity_pct,
+        status,
+        voltage_mv: voltage_uv.map(|uv| uv / 1000),
+        current_ma: current_ua.map(|ua| ua / 1000),
+        power_mw: power_uw.map(|uw| uw / 1000),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,5 +580,76 @@ gpiochip3: GPIOs 608-639, parent: platform/ff270000.gpio, gpio3:
         let t = UNIX_EPOCH + Duration::from_secs(1_765_432_100);
         // 2025-12-11T05:48:20Z
         assert_eq!(format_utc_timestamp(t), "2025-12-11T05:48:20Z");
+    }
+
+    #[test]
+    fn probes_system_hw_telemetry_from_mock_sysfs() {
+        let dir =
+            std::env::temp_dir().join(format!("gizlet-diag-telemetry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("dt")).unwrap();
+        fs::create_dir_all(dir.join("cpufreq/policy0")).unwrap();
+        fs::create_dir_all(dir.join("thermal/thermal_zone0")).unwrap();
+        fs::create_dir_all(dir.join("power_supply/device-pad")).unwrap();
+        fs::create_dir_all(dir.join("power_supply/rk817-battery")).unwrap();
+
+        fs::write(
+            dir.join("dt/compatible"),
+            b"gameconsole,r36max-1024\0rockchip,rk3326\0",
+        )
+        .unwrap();
+        fs::write(dir.join("dt/model"), "R36MAX2 (1024x768)\0").unwrap();
+        fs::write(dir.join("cpufreq/policy0/scaling_cur_freq"), "1296000\n").unwrap();
+        fs::write(dir.join("thermal/thermal_zone0/type"), "soc-thermal\n").unwrap();
+        fs::write(dir.join("thermal/thermal_zone0/temp"), "42500\n").unwrap();
+
+        // Device-scoped battery must be skipped.
+        fs::write(dir.join("power_supply/device-pad/type"), "Battery\n").unwrap();
+        fs::write(dir.join("power_supply/device-pad/scope"), "Device\n").unwrap();
+        fs::write(dir.join("power_supply/device-pad/capacity"), "25\n").unwrap();
+
+        fs::write(dir.join("power_supply/rk817-battery/type"), "Battery\n").unwrap();
+        fs::write(dir.join("power_supply/rk817-battery/capacity"), "84\n").unwrap();
+        fs::write(
+            dir.join("power_supply/rk817-battery/status"),
+            "Discharging\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("power_supply/rk817-battery/voltage_now"),
+            "3945000\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("power_supply/rk817-battery/current_now"),
+            "-410000\n",
+        )
+        .unwrap();
+
+        let paths = SystemTelemetryPaths {
+            compatible: dir.join("dt/compatible"),
+            model: dir.join("dt/model"),
+            cpufreq_dir: dir.join("cpufreq"),
+            thermal_dir: dir.join("thermal"),
+            power_supply_dir: dir.join("power_supply"),
+        };
+        let tel = probe_system_telemetry_from(&paths);
+        assert_eq!(tel.board, BoardModel::R36Max2);
+        assert_eq!(tel.model_raw.as_deref(), Some("R36MAX2 (1024x768)"));
+        assert_eq!(
+            tel.compatible,
+            vec!["gameconsole,r36max-1024", "rockchip,rk3326"]
+        );
+        assert_eq!(tel.cpu_freqs_mhz, vec![1296]);
+        assert_eq!(tel.thermals.len(), 1);
+        assert_eq!(tel.thermals[0].name, "soc-thermal");
+        assert!((tel.thermals[0].temp_c - 42.5).abs() < 0.01);
+        let bat = tel.battery.expect("battery detail");
+        assert_eq!(bat.capacity_pct, 84);
+        assert_eq!(bat.status, "Discharging");
+        assert_eq!(bat.voltage_mv, Some(3945));
+        assert_eq!(bat.current_ma, Some(-410));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
