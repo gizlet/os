@@ -11,8 +11,8 @@ const GIZLET: &str = "/usr/bin/gizlet";
 /// What `systemctl restart` restarts for a new Launcher.
 const SESSION: &str = "gizlet-session.service";
 
-/// Versions, the update channel, the host name, and the storage of the data
-/// partition and the TF2 card.
+/// Versions, the update channel, the host name, the storage of the data
+/// partition and the TF2 card, and on Gizlet OS the battery.
 pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
     let (launcher, runtime) = crate::ota::running_tags();
     let launcher = launcher.or_else(crate::ota::launcher_release_tag).unwrap_or_else(|| "development".into());
@@ -43,6 +43,7 @@ pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
         "kernel": crate::machine::kernel(),
         "gizlet_os": cfg!(feature = "gizlet-os"),
         "storage": storage,
+        "battery": battery(),
     })
 }
 
@@ -93,4 +94,16 @@ pub fn restart_launcher() -> Result<String, String> {
 pub fn reboot() -> Result<String, String> {
     gizlet_os()?;
     output(Command::new("systemctl").arg("reboot"))
+}
+
+/// The handheld's battery, `{"percent", "charging"}`, as its status bar shows
+/// it; null on a computer, and on a handheld without one.
+fn battery() -> Value {
+    if !cfg!(feature = "gizlet-os") {
+        return Value::Null;
+    }
+    match crate::machine::battery_level(Path::new("/sys/class/power_supply")) {
+        Some(level) => json!({ "percent": level.percent, "charging": level.charging }),
+        None => Value::Null,
+    }
 }
