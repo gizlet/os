@@ -3,8 +3,13 @@
 //! before raylib allocates its pixels. Covers come from any app: a small JPEG
 //! can say it is 16000×16000, a gigabyte once decoded.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+
+/// How far into a JPEG its frame header is looked for: past its EXIF, ICC and
+/// thumbnail segments, which stay far below this. A file padded beyond it with
+/// fill bytes is not read to its end.
+const JPEG_SCAN_MAX: u64 = 4 << 20;
 
 /// The width and height the image at PATH says it has; none for a file that
 /// is not one of the formats, whose header is cut short, or that is not a
@@ -21,7 +26,8 @@ pub fn file_dimensions(path: &Path) -> Option<(u32, u32)> {
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    dimensions(file)
+    // Buffered: a JPEG is walked a byte at a time between its segments.
+    dimensions(BufReader::new(file))
 }
 
 /// The width and height the image READER holds says it has.
@@ -43,7 +49,7 @@ pub fn dimensions(mut reader: impl Read + Seek) -> Option<(u32, u32)> {
         },
         [0xff, 0xd8, ..] => {
             reader.seek(SeekFrom::Start(2)).ok()?;
-            jpeg_dimensions(&mut reader)
+            jpeg_dimensions(&mut Read::take(&mut reader, JPEG_SCAN_MAX))
         }
         _ => None,
     }
@@ -172,6 +178,26 @@ mod tests {
         assert_eq!(size(dht), None, "cut short");
 
         assert_eq!(size(vec![0xff, 0xd8, 0xff, 0xda, 0, 2]), None, "no frame before the data");
+    }
+
+    #[test]
+    fn a_jpeg_is_read_only_so_far_for_its_frame_header() {
+        let frame = [0xc0, 0, 11, 8, 0, 100, 0, 200, 1, 1, 0x11, 0];
+        let mut padded = vec![0xff, 0xd8];
+        padded.extend(std::iter::repeat_n(0xff, 100_000));
+        padded.extend_from_slice(&frame);
+        // From a file too, as the Now Playing page reads it.
+        let dir = std::env::temp_dir().join(format!("gizlet-image-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("padded.jpg");
+        std::fs::write(&path, &padded).unwrap();
+        assert_eq!(file_dimensions(&path), Some((200, 100)), "fill bytes before the frame are allowed");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut endless = vec![0xff, 0xd8];
+        endless.extend(std::iter::repeat_n(0xff, JPEG_SCAN_MAX as usize + 16));
+        endless.extend_from_slice(&frame);
+        assert_eq!(size(endless), None, "a frame header past the limit is not looked for");
     }
 
     #[cfg(unix)]
