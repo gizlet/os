@@ -10,7 +10,9 @@
 //! - [`proto`]: the line protocols of `app.sock` and `system-ui.sock`.
 //! - [`sessions`]: media sessions, the current one, and interruptions.
 //! - [`client`]: what the Launcher and `gizlet run` use to reach the service.
+//! - [`avrcp`]: the player Bluetooth devices control and show.
 
+pub mod avrcp;
 pub mod client;
 pub mod proto;
 pub mod sessions;

@@ -13,12 +13,13 @@ use gizlet_launcher::audio_route::{self, Route};
 use gizlet_launcher::bluetooth;
 use gizlet_launcher::osd::{Canvas, VolumeOsd};
 use gizlet_launcher::parental::Parental;
-use gizlet_launcher::system_ui::proto::{AppLine, Command, ControlLine, Lines, LINE_MAX};
+use gizlet_launcher::system_ui::proto::{AppLine, Command, Commands, ControlLine, Lines, LINE_MAX};
+use gizlet_launcher::system_ui::avrcp::{self, Player, Request};
 use gizlet_launcher::system_ui::sessions::{Conn, Effect, Sessions, Source};
 use gizlet_launcher::system_ui::{self as sys, BACKGROUND_FILE, BACKGROUND_IDLE_LIMIT_SECS, HANDOFF_TIMEOUT_MS};
 use gizlet_launcher::{apps, profiles, settings};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -28,6 +29,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// How long after starting the menu is drawn once ahead ([`Service::warm_menu`]).
+const WARM_AFTER: Duration = Duration::from_secs(3);
+/// How long after starting, and after losing the system bus, the AVRCP player connects.
+const AVRCP_AFTER: Duration = Duration::from_secs(2);
+const AVRCP_RETRY: Duration = Duration::from_secs(30);
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -247,6 +254,14 @@ struct Service {
     ungrab: bool,
     osd: Option<OsdController>,
     renderer: Renderer,
+    /// The last two frames given to the overlay; the older is free to draw on again.
+    canvases: VecDeque<Arc<Canvas>>,
+    /// When to draw the menu once unseen, so its first opening is quick.
+    warm_at: Option<Instant>,
+    /// The player Bluetooth devices control and show, once on the system bus.
+    avrcp: Option<Player>,
+    /// When to connect it next.
+    avrcp_at: Instant,
     volume_state: VolumeState,
     mixer: Option<AudioVolume>,
     backlight: Option<Backlight>,
@@ -284,6 +299,10 @@ impl Service {
             ungrab: false,
             osd: OsdController::spawn(),
             renderer: Renderer::new(),
+            canvases: VecDeque::new(),
+            warm_at: Some(Instant::now() + WARM_AFTER),
+            avrcp: None,
+            avrcp_at: Instant::now() + AVRCP_AFTER,
             volume_state: VolumeState::default(),
             mixer: None,
             backlight: Backlight::detect().ok(),
@@ -338,6 +357,10 @@ impl Service {
             if let Some(socket) = &self.volume_commands {
                 fds.push(pollfd(socket.as_raw_fd()));
             }
+            let avrcp_at = fds.len();
+            if let Some(player) = &self.avrcp {
+                fds.push(pollfd(player.fd()));
+            }
             let timeout = self.timeout();
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout.as_millis().min(1000) as i32) };
             if n < 0 {
@@ -375,6 +398,9 @@ impl Service {
                 if !actions.is_empty() {
                     self.change_volume(&actions);
                 }
+            }
+            if self.avrcp.is_some() && ready(avrcp_at) {
+                self.read_avrcp();
             }
             if ready(power_at) && self.power.stream.is_some() && self.power.read() {
                 println!("system ui: battery low, pausing playback");
@@ -818,6 +844,67 @@ impl Service {
         self.dirty = true;
     }
 
+    /// Connects the AVRCP player when it is time, and keeps it looking for adapters.
+    fn keep_avrcp(&mut self, now: Instant) {
+        if let Some(player) = self.avrcp.as_mut() {
+            if let Err(error) = player.tick(now) {
+                self.lose_avrcp(&error);
+            }
+            return;
+        }
+        if now < self.avrcp_at {
+            return;
+        }
+        self.avrcp_at = now + AVRCP_RETRY;
+        match Player::connect() {
+            Ok(player) => {
+                self.avrcp = Some(player);
+                self.dirty = true;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("system ui: AVRCP: {error}"),
+        }
+    }
+
+    fn lose_avrcp(&mut self, error: &io::Error) {
+        eprintln!("system ui: AVRCP: {error}");
+        self.avrcp = None;
+        self.avrcp_at = Instant::now() + AVRCP_RETRY;
+    }
+
+    /// The buttons Bluetooth headphones and car stereos sent.
+    fn read_avrcp(&mut self) {
+        let Some(player) = self.avrcp.as_mut() else { return };
+        match player.read() {
+            Ok(requests) => {
+                for request in requests {
+                    let Some(current) = self.sessions.current() else { continue };
+                    let id = current.id.clone();
+                    let command = match request {
+                        Request::Toggle => current.toggle(),
+                        Request::Command(command) => command,
+                    };
+                    self.command(&id, command);
+                }
+            }
+            Err(error) => self.lose_avrcp(&error),
+        }
+    }
+
+    /// What the AVRCP player shows: the current session.
+    fn avrcp_track(&self) -> avrcp::Track {
+        let Some(session) = self.sessions.current() else { return avrcp::Track::default() };
+        avrcp::Track {
+            title: session.title.clone(),
+            artist: session.artist.clone(),
+            album: session.album.clone(),
+            duration: session.duration,
+            position: session.position_now(Instant::now()).unwrap_or(0.0),
+            state: session.state,
+            commands: session.commands,
+        }
+    }
+
     fn media_key(&mut self, code: u16) {
         let Some(current) = self.sessions.current() else { return };
         let id = current.id.clone();
@@ -850,6 +937,10 @@ impl Service {
         }
         self.dirty = false;
         self.power.sync(self.sessions.any_playing());
+        let track = self.avrcp_track();
+        if let Some(Err(error)) = self.avrcp.as_mut().map(|player| player.show(track)) {
+            self.lose_avrcp(&error);
+        }
         let conns: Vec<Conn> = self.apps.keys().copied().collect();
         for conn in conns {
             let other = self.sessions.other_playing(conn);
@@ -889,6 +980,9 @@ impl Service {
         if self.ungrab {
             self.try_ungrab();
         }
+        if self.warm_at.is_some_and(|at| now >= at) {
+            self.warm_menu();
+        }
         if let Some(at) = self.repeat_at.filter(|at| now >= *at) {
             let _ = at;
             self.repeat_at = Some(now + REPEAT_EVERY);
@@ -902,6 +996,7 @@ impl Service {
             return;
         }
         self.last_tick = now;
+        self.keep_avrcp(now);
         self.check_background(now);
         if let Some((old, new)) = self.route.tick() {
             self.route_changed(old, new);
@@ -1121,6 +1216,7 @@ impl Service {
         if let Some(osd) = self.osd.as_ref() {
             osd.menu(None);
         }
+        self.canvases.clear();
         self.repeat_at = None;
         self.ungrab = true;
         self.try_ungrab();
@@ -1285,11 +1381,47 @@ impl Service {
     fn redraw_menu(&mut self) {
         let Some(open) = self.menu.as_ref() else { return };
         let Some((w, h)) = self.osd.as_ref().and_then(OsdController::full_screen) else { return };
-        let mut canvas = Canvas::new(w, h);
-        self.renderer.render(&open.menu, &open.ctx, &mut canvas);
-        if let Some(osd) = self.osd.as_ref() {
-            osd.menu(Some(Arc::new(canvas)));
+        // The overlay holds the last frame until it gets this one; the one before is free.
+        let mut canvas = if self.canvases.len() < 2 { None } else { self.canvases.pop_front() }
+            .filter(|c| c.w == w && c.h == h)
+            .and_then(|mut c| Arc::get_mut(&mut c).is_some().then_some(c))
+            .unwrap_or_else(|| Arc::new(Canvas::new(w, h)));
+        let Some(target) = Arc::get_mut(&mut canvas) else { return };
+        target.clear();
+        self.renderer.render(&open.menu, &open.ctx, target);
+        self.canvases.push_back(Arc::clone(&canvas));
+        while self.canvases.len() > 2 {
+            self.canvases.pop_front();
         }
+        if let Some(osd) = self.osd.as_ref() {
+            osd.menu(Some(canvas));
+        }
+    }
+
+    /// Draws the menu once where nobody sees it, with an app in front and
+    /// something playing: the glyphs its labels need, its base and icons are
+    /// ready before FN is first pressed.
+    fn warm_menu(&mut self) {
+        self.warm_at = None;
+        if self.menu.is_some() || !self.menu_capable() {
+            return;
+        }
+        let Some((w, h)) = self.osd.as_ref().and_then(OsdController::full_screen) else { return };
+        let started = Instant::now();
+        let mut ctx = self.context();
+        ctx.foreground.get_or_insert_with(|| "Gizlet".into());
+        ctx.can_home = true;
+        ctx.now_playing.get_or_insert_with(|| menu::NowPlaying {
+            title: "Gizlet".into(),
+            playing: true,
+            background: true,
+            commands: Commands::parse("play pause next previous"),
+            ..menu::NowPlaying::default()
+        });
+        let menu = Menu::open(&ctx);
+        let mut canvas = Canvas::new(w, h);
+        self.renderer.render(&menu, &ctx, &mut canvas);
+        println!("system ui: menu drawn once ahead in {} ms", started.elapsed().as_millis());
     }
 }
 
@@ -1832,7 +1964,7 @@ impl RouteWatch {
         if !Path::new("/usr/bin/alsaloop").is_file() {
             return false;
         }
-        let substream = Path::new(&format!("/proc/asound/Loopback/pcm0p/sub{}", audio_route::BRIDGE_SUBDEVICE));
+        let substream = PathBuf::from(format!("/proc/asound/Loopback/pcm0p/sub{}", audio_route::BRIDGE_SUBDEVICE));
         if !substream.exists() && !self.loopback_tried {
             self.loopback_tried = true;
             let _ = std::process::Command::new("modprobe").arg("snd-aloop").stdout(Stdio::null()).stderr(Stdio::null()).status();

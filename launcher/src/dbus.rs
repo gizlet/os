@@ -421,6 +421,25 @@ impl Connection {
         self.stream.write_all(&bytes)
     }
 
+    /// Emits signal IFACE.MEMBER from the object at PATH.
+    pub fn send_signal(&mut self, path: &str, iface: &str, member: &str, args: Vec<Value>) -> io::Result<()> {
+        let serial = self.alloc_serial();
+        let bytes = encode_message(
+            MsgType::Signal,
+            1, // NO_REPLY_EXPECTED
+            serial,
+            Some(path),
+            Some(iface),
+            Some(member),
+            None,
+            None,
+            None,
+            &args,
+            0,
+        )?;
+        self.stream.write_all(&bytes)
+    }
+
     pub fn add_match(&mut self, rule: &str) -> io::Result<()> {
         self.call(
             "org.freedesktop.DBus",
@@ -895,7 +914,7 @@ impl Endian {
     }
 }
 
-fn parse_frame_sizes(buf: &[u8]) -> io::Result<Option<(usize, usize)>> {
+pub(crate) fn parse_frame_sizes(buf: &[u8]) -> io::Result<Option<(usize, usize)>> {
     if buf.len() < 16 {
         return Ok(None);
     }

@@ -425,6 +425,7 @@ An app that declares `background = ["audio"]` in its `gizlet.toml` (copied into 
 - Its OOM score is 900, so the kernel ends it first when memory runs out.
 - While something plays, the device does not sleep: idle and the power key turn the screen off instead, and the volume keys keep working (gizlet-power's `playing` lease).
 - Unplugging headphones or losing the Bluetooth speaker pauses what plays; starting another player pauses the one before (as iOS interrupts).
+- Media keys (a wired headset's button, a keyboard's play and skip keys) and Bluetooth headphones' and car stereos' buttons control what plays. For Bluetooth, the service registers a player with BlueZ on every adapter (`org.bluez.Media1.RegisterPlayer`), which also shows those devices the title, artist and state. [AVRCP](src/system_ui/avrcp.rs)
 
 Every app runs in a systemd scope of its own, `gizlet-app-<id>.scope`, which `gizlet run` creates with `systemd-run`; that is how the app outlives its supervisor and how the service knows which app a connection is. Store services can report a session too and show in Now Playing, but are never sent to the background.
 
