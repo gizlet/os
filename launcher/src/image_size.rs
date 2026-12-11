@@ -3,14 +3,25 @@
 //! before raylib allocates its pixels. Covers come from any app: a small JPEG
 //! can say it is 16000×16000, a gigabyte once decoded.
 
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// The width and height the image at PATH says it has; none for a file that
-/// is not one of the formats, or whose header is cut short.
+/// is not one of the formats, whose header is cut short, or that is not a
+/// regular file. It is opened without blocking, so a FIFO an app names as
+/// its cover cannot hang the caller, and checked once open.
 pub fn file_dimensions(path: &Path) -> Option<(u32, u32)> {
-    dimensions(File::open(path).ok()?)
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    dimensions(file)
 }
 
 /// The width and height the image READER holds says it has.
@@ -161,6 +172,21 @@ mod tests {
         assert_eq!(size(dht), None, "cut short");
 
         assert_eq!(size(vec![0xff, 0xd8, 0xff, 0xda, 0, 2]), None, "no frame before the data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_not_opened_for_its_size() {
+        let dir = std::env::temp_dir().join(format!("gizlet-image-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("cover.jpg");
+        let _ = std::fs::remove_file(&fifo);
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // No writer: a blocking open would never return.
+        assert_eq!(file_dimensions(&fifo), None);
+        assert_eq!(file_dimensions(&dir), None, "nor a directory");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

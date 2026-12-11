@@ -284,8 +284,7 @@ fn cover(ui: &mut Ui, p: &mut Painter, app: &App, session: &Session, x: f32, y: 
             Some((path, exists)) if *path == session.art => *exists,
             _ => {
                 let path = Path::new(&session.art);
-                let dimensions = gizlet_launcher::image_size::file_dimensions(path);
-                let exists = path.is_file() && gizlet_launcher::image_size::fits(dimensions, COVER_PIXELS_MAX);
+                let exists = path.is_file() && gizlet_launcher::image_size::fits(gizlet_launcher::image_size::file_dimensions(path), COVER_PIXELS_MAX);
                 ui.np_art = Some((session.art.clone(), exists));
                 exists
             }
