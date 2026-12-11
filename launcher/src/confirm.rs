@@ -853,6 +853,63 @@ fn accumulate(segments: &[((f32, f32), (f32, f32))], left: f32, top: f32, w: usi
 }
 
 // ============================================================================
+// The controls
+// ============================================================================
+
+/// The evdev keys of a gamepad's digital positions, by their names in gizlet-device-input's
+/// `POSITIONS`, so A and B are found wherever the device's mapping puts them.
+const KEYS: [(u16, &str); 17] = [
+    (0x130, "south"),
+    (0x131, "east"),
+    (0x133, "north"),
+    (0x134, "west"),
+    (0x136, "left_shoulder"),
+    (0x137, "right_shoulder"),
+    (0x138, "left_trigger"),
+    (0x139, "right_trigger"),
+    (0x13a, "back"),
+    (0x13b, "start"),
+    (0x13c, "guide"),
+    (0x13d, "left_stick"),
+    (0x13e, "right_stick"),
+    (0x220, "dpad_up"),
+    (0x221, "dpad_down"),
+    (0x222, "dpad_left"),
+    (0x223, "dpad_right"),
+];
+
+/// The positions of [`KEYS`] that are pressed, as gizlet-device-input's `Pad`: a digital
+/// trigger counts as fully pulled.
+fn pad_of(pressed: &[bool; KEYS.len()]) -> gizlet_device_input::Pad {
+    let mut pad = gizlet_device_input::Pad::default();
+    for ((_, name), _) in KEYS.iter().zip(pressed).filter(|(_, down)| **down) {
+        match *name {
+            "left_trigger" => pad.axes[4] = 1.0,
+            "right_trigger" => pad.axes[5] = 1.0,
+            name => {
+                if let Some(i) = gizlet_device_input::POSITIONS.iter().position(|p| *p == name) {
+                    pad.buttons[i] = true;
+                }
+            }
+        }
+    }
+    pad
+}
+
+/// The answer the presses give under `config`: A installs; B, or Home to leave, cancels.
+fn answer_of(config: &gizlet_device_input::InputConfig, presses: &gizlet_device_input::Pad) -> Option<ConfirmResult> {
+    use gizlet_device_input::Button;
+    let buttons = config.resolve_presses(presses);
+    if buttons[Button::A as usize] {
+        Some(ConfirmResult::Accepted)
+    } else if buttons[Button::B as usize] || presses.buttons[gizlet_device_input::GUIDE] {
+        Some(ConfirmResult::Declined)
+    } else {
+        None
+    }
+}
+
+// ============================================================================
 // The overlay and the controls (Gizlet OS)
 // ============================================================================
 
@@ -860,7 +917,7 @@ fn accumulate(segments: &[((f32, f32), (f32, f32))], left: f32, top: f32, w: usi
 mod overlay {
     use super::*;
     use crate::osd::linux::HardwareOsd;
-    use gizlet_device_input::{Button, InputConfig, Pad, POSITIONS};
+    use gizlet_device_input::InputConfig;
     use std::time::{Duration, Instant};
 
     /// How long to wait for the volume capsule to give the overlay back.
@@ -900,7 +957,7 @@ mod overlay {
         config.swap_ab(swap_ab);
         pads.arm();
         let answer = loop {
-            let presses = pads.wait(Duration::from_millis(100));
+            let presses = pad_of(&pads.wait(Duration::from_millis(100)));
             if let Some(answer) = answer_of(&config, &presses) {
                 break answer;
             }
@@ -915,18 +972,6 @@ mod overlay {
         }
         let _ = osd.hide();
         Some(answer)
-    }
-
-    /// The answer the presses give: A installs; B, or Home to leave, cancels.
-    fn answer_of(config: &InputConfig, presses: &Pad) -> Option<ConfirmResult> {
-        let buttons = config.resolve_presses(presses);
-        if buttons[Button::A as usize] {
-            Some(ConfirmResult::Accepted)
-        } else if buttons[Button::B as usize] || presses.buttons[gizlet_device_input::GUIDE] {
-            Some(ConfirmResult::Declined)
-        } else {
-            None
-        }
     }
 
     /// The overlay, once the volume capsule, which holds it while it shows, lets it go.
@@ -947,16 +992,11 @@ mod overlay {
         }
     }
 
-    pub(super) fn position(name: &str) -> usize {
-        POSITIONS.iter().position(|p| *p == name).expect("a known position")
-    }
-
     mod pad {
         //! The gamepads, read straight from evdev and grabbed while the bar shows when they can
         //! be, so the app does not take the answer as its own input. A device the app grabbed
         //! first still says which buttons are down (`EVIOCGKEY`), which is read too.
-        use super::position;
-        use gizlet_device_input::Pad;
+        use super::super::KEYS;
         use std::fs::{File, OpenOptions};
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
@@ -964,9 +1004,6 @@ mod overlay {
         use std::time::{Duration, Instant};
 
         const EV_KEY: u16 = 0x01;
-        const BTN_SOUTH: u16 = 0x130;
-        const BTN_EAST: u16 = 0x131;
-        const BTN_MODE: u16 = 0x13c;
         const KEY_BYTES: usize = 0x300 / 8;
         /// `EVIOCGKEY(len)`: `_IOC(_IOC_READ, 'E', 0x18, len)`.
         const EVIOCGKEY: libc::c_ulong = (2 << 30) | ((KEY_BYTES as libc::c_ulong) << 16) | (0x45 << 8) | 0x18;
@@ -974,16 +1011,18 @@ mod overlay {
         const EVIOCGBIT_KEY: libc::c_ulong = (2 << 30) | ((KEY_BYTES as libc::c_ulong) << 16) | (0x45 << 8) | 0x21;
         /// `EVIOCGRAB`: `_IOW('E', 0x90, int)`.
         const EVIOCGRAB: libc::c_ulong = (1 << 30) | (4 << 16) | (0x45 << 8) | 0x90;
-        const CODES: [(u16, &str); 3] = [(BTN_SOUTH, "south"), (BTN_EAST, "east"), (BTN_MODE, "guide")];
+        /// The face buttons: a device with one is a gamepad.
+        const FACE: [u16; 4] = [0x130, 0x131, 0x133, 0x134];
+        const N: usize = KEYS.len();
 
         struct Device {
             path: PathBuf,
             file: File,
             grabbed: bool,
-            /// Which of [`CODES`] were down at the last look.
-            down: [bool; 3],
+            /// Which of [`KEYS`] were down at the last look.
+            down: [bool; N],
             /// Which may count as pressed: seen up since the bar showed.
-            armed: [bool; 3],
+            armed: [bool; N],
         }
 
         impl Drop for Device {
@@ -1031,11 +1070,11 @@ mod overlay {
                     }
                     let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(&path) else { continue };
                     let Some(caps) = keys(&file, EVIOCGBIT_KEY) else { continue };
-                    if !bit(&caps, BTN_SOUTH) && !bit(&caps, BTN_EAST) {
+                    if !FACE.iter().any(|&code| bit(&caps, code)) {
                         continue;
                     }
                     let grabbed = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, 1) } == 0;
-                    let mut device = Device { path, file, grabbed, down: [false; 3], armed: [false; 3] };
+                    let mut device = Device { path, file, grabbed, down: [false; N], armed: [false; N] };
                     device.drain();
                     device.look();
                     device.armed = device.down.map(|down| !down);
@@ -1052,8 +1091,8 @@ mod overlay {
                 }
             }
 
-            /// Waits up to `timeout` for input; the positions pressed since the last look.
-            pub fn wait(&mut self, timeout: Duration) -> Pad {
+            /// Waits up to `timeout` for input; which of [`KEYS`] were pressed since the last look.
+            pub fn wait(&mut self, timeout: Duration) -> [bool; N] {
                 let mut fds: Vec<libc::pollfd> =
                     self.devices.iter().map(|d| libc::pollfd { fd: d.file.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
                 if fds.is_empty() {
@@ -1064,11 +1103,11 @@ mod overlay {
                 if self.scanned.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
                     self.scan();
                 }
-                let mut pad = Pad::default();
+                let mut pad = [false; N];
                 self.devices.retain_mut(|device| {
                     let Some(pressed) = device.read() else { return false };
-                    for (i, (_, name)) in CODES.iter().enumerate() {
-                        pad.buttons[position(name)] |= pressed[i];
+                    for (any, one) in pad.iter_mut().zip(pressed) {
+                        *any |= one;
                     }
                     true
                 });
@@ -1083,16 +1122,16 @@ mod overlay {
                 while unsafe { libc::read(self.file.as_raw_fd(), events.as_mut_ptr().cast(), std::mem::size_of_val(&events)) } > 0 {}
             }
 
-            /// Reads which of [`CODES`] are down; false when the device is gone.
+            /// Reads which of [`KEYS`] are down; false when the device is gone.
             fn look(&mut self) -> bool {
                 let Some(bits) = keys(&self.file, EVIOCGKEY) else { return false };
-                self.down = CODES.map(|(code, _)| bit(&bits, code));
+                self.down = KEYS.map(|(code, _)| bit(&bits, code));
                 true
             }
 
             /// The presses since the last look, from events and from the state; None once it is gone.
-            fn read(&mut self) -> Option<[bool; 3]> {
-                let mut pressed = [false; 3];
+            fn read(&mut self) -> Option<[bool; N]> {
+                let mut pressed = [false; N];
                 let size = std::mem::size_of::<libc::input_event>();
                 let mut events: [libc::input_event; 64] = unsafe { std::mem::zeroed() };
                 loop {
@@ -1106,7 +1145,7 @@ mod overlay {
                     }
                     let count = bytes as usize / size;
                     for event in &events[..count] {
-                        for (i, (code, _)) in CODES.iter().enumerate() {
+                        for (i, (code, _)) in KEYS.iter().enumerate() {
                             if event.type_ == EV_KEY && event.code == *code {
                                 // A press counts only once the button was seen up after the bar showed.
                                 if event.value == 1 && self.armed[i] {
@@ -1125,7 +1164,7 @@ mod overlay {
                 if !self.look() {
                     return None;
                 }
-                for i in 0..CODES.len() {
+                for i in 0..N {
                     if !self.down[i] {
                         self.armed[i] = true;
                     } else if !before[i] && self.armed[i] {
@@ -1341,6 +1380,32 @@ mod tests {
         } else {
             assert_eq!(data, Path::new(crate::profiles::DATA_ROOT).join("run/confirm"));
         }
+    }
+
+    #[test]
+    fn a_and_b_answer_wherever_the_mapping_puts_them() {
+        let pressed = |names: &[&str]| pad_of(&KEYS.map(|(_, name)| names.contains(&name)));
+        let config = |json: &str| gizlet_device_input::InputConfig::parse(json).unwrap();
+        // The default mapping, east A and south B, and the same with Swap A/B; a mapping from a
+        // file already decides A and B, so the setting leaves it alone.
+        let default = gizlet_device_input::InputConfig::default();
+        assert_eq!(answer_of(&default, &pressed(&["east"])), Some(ConfirmResult::Accepted));
+        assert_eq!(answer_of(&default, &pressed(&["south"])), Some(ConfirmResult::Declined));
+        let mut swapped = default.clone();
+        swapped.swap_ab(true);
+        assert_eq!(answer_of(&swapped, &pressed(&["south"])), Some(ConfirmResult::Accepted));
+        assert_eq!(answer_of(&swapped, &pressed(&["east"])), Some(ConfirmResult::Declined));
+        // Remapped to the other face buttons, or a shoulder and a trigger.
+        let remapped = config(r#"{"version":1,"gamepad":{"a":["north"],"b":["west"]}}"#);
+        assert_eq!(answer_of(&remapped, &pressed(&["north"])), Some(ConfirmResult::Accepted));
+        assert_eq!(answer_of(&remapped, &pressed(&["west"])), Some(ConfirmResult::Declined));
+        assert_eq!(answer_of(&remapped, &pressed(&["south", "east", "start"])), None);
+        let shoulders = config(r#"{"version":1,"gamepad":{"a":["right_shoulder"],"b":["left_trigger"]}}"#);
+        assert_eq!(answer_of(&shoulders, &pressed(&["right_shoulder"])), Some(ConfirmResult::Accepted));
+        assert_eq!(answer_of(&shoulders, &pressed(&["left_trigger"])), Some(ConfirmResult::Declined));
+        // Home always cancels.
+        assert_eq!(answer_of(&remapped, &pressed(&["guide"])), Some(ConfirmResult::Declined));
+        assert_eq!(answer_of(&remapped, &pressed(&[])), None);
     }
 
     #[test]
