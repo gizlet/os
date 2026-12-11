@@ -3158,8 +3158,12 @@ impl App {
             self.cast_pin_input(input);
             return true;
         }
-        if self.dialog.is_some() {
-            self.dialog_input(input);
+        if let Some(d) = &self.dialog {
+            // An app's install request that opened this frame takes no press made before it showed.
+            let request = d.buttons.iter().any(|(_, action)| matches!(action, DialogAction::ConfirmDecline(_)));
+            if !(request && d.opened >= self.time) {
+                self.dialog_input(input);
+            }
             return true;
         }
         if self.page() != Page::ButtonTest {
@@ -8839,6 +8843,9 @@ mod tests {
         let retroarch = confirm::defer(&queue, &install_request("RetroArch")).unwrap();
         let ppsspp = confirm::defer(&queue, &install_request("PPSSPP")).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
+        // A press made before it showed, here A to open something, does not answer it.
+        app.update(&press(Action::A), 0.01);
+        assert!(app.dialog.is_some() && retroarch.exists() && app.store.job_for_id("io.gizlet.retroarch").is_none());
         app.update(&Input::default(), 0.01);
 
         // The oldest first, as a dialog: who asks, what, the version and size; A installs.
