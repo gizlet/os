@@ -104,6 +104,8 @@ the current profile is mounted at /run/gizlet/profile.";
 
 /// Runs a subcommand and returns its exit status.
 pub fn main(args: &[String]) -> i32 {
+    // Root never reads configuration from the apps' home.
+    crate::accounts::secure_root_env();
     let (command, rest) = args.split_first().map_or(("help", &[][..]), |(command, rest)| (command.as_str(), rest));
     // Root's `gizlet run` keeping a background app's root filesystem (see `Rootfs::keep_for`).
     if command == crate::layout::KEEP_ROOTFS {

@@ -1226,6 +1226,7 @@ def check_services_gone(console):
 
 
 ASKER = "dev.gizlet.test-asker"
+GONE = "dev.gizlet.test-gone"
 USER_A = "dev.gizlet.test-user-a"
 USER_B = "dev.gizlet.test-user-b"
 USER_C = "dev.gizlet.test-user-c"
@@ -1259,7 +1260,9 @@ def rootfs_app(image):
               b'[ "$(id -u)" -ge 20000 ] && echo "rootfs $GIZLET_ROOTFS $(cat "$GIZLET_ROOTFS/hello.txt") as-app"\n'
               b'mountpoint -q "$GIZLET_ROOTFS" && echo rootfs-mounted\n'
               b'unshare --user --map-root-user --mount sh -c '
-              b'\'mount --rbind "$GIZLET_ROOTFS" /mnt && echo "inside-$(id -u) $(cat /mnt/hello.txt)"\'\n')
+              b'\'mount --rbind "$GIZLET_ROOTFS" /mnt && echo "inside-$(id -u) $(cat /mnt/hello.txt)"\'\n'
+              # Root in its own user namespace is no root here: gizlet still asks the broker.
+              b'unshare --user --map-root-user sh -c \'echo "ns-$(id -u) $(gizlet list | grep -c test-rootfs)"\'\n')
     return gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644), "bin/run": (script, 0o755),
                 "runtime.sqfs": (image, 0o644)})
 
@@ -1293,9 +1296,16 @@ def check_unprivileged(console, image):
                   b'id -Gn | tr " " "\\n" | grep -cxE "gizlet-home|input|video|render|audio"\n'
                   b'umask\n'
                   b'awk \'/^NoNewPrivs/ {print "nnp-" $2}\' /proc/self/status\n'
-                  b'command -v gizlet\n', "/tmp/whoami.sh")
+                  b'command -v gizlet\n'
+                  b'echo "home=$HOME config=${XDG_CONFIG_HOME-default}"\n', "/tmp/whoami.sh")
     expect_lines(console, f"{a} '. /tmp/whoami.sh'",
-                 b"own-group", b"5", b"0007", b"nnp-1", b"/run/gizlet/bin/gizlet")
+                 b"own-group", b"5", b"0007", b"nnp-1", b"/run/gizlet/bin/gizlet", b"home=/home config=default")
+    # Root never takes its configuration from the apps' home, whatever HOME it was started with: what the
+    # broker runs for an app (here a nested run) has root's own, which only root may enter.
+    expect_lines(console, f"(HOME=/home XDG_CONFIG_HOME=/home/.config {a} 'gizlet run {USER_B} \"sleep 4\"' >/dev/null 2>&1 &); sleep 2; "
+                          f"for p in $(pgrep -u 0 -f 'run {USER_B}'); do tr '\\0' '\\n' < /proc/$p/environ | grep -E '^(HOME|XDG_CONFIG_HOME)='; done | sort -u; "
+                          "stat -c '%U %a' /run/gizlet/root; sleep 3",
+                 b"HOME=/run/gizlet/root", b"XDG_CONFIG_HOME=/run/gizlet/root/.config", b"root 700")
     # Its saves are its own; the Store, the device settings, other profiles, other apps and services are not.
     send(console, f'cat /run/gizlet/profile/apps/{USER_B}/secret 2>/dev/null || echo other-saves-denied\n'
                   'ls /data/device/store >/dev/null 2>&1 || echo store-denied\n'
@@ -1359,7 +1369,7 @@ def check_unprivileged(console, image):
     # An app's own root filesystem: mounted while it runs, and its to build on in a user namespace.
     expect_lines(console, f"gizlet run {ROOTFS_APP}; mountpoint -q /run/gizlet-rootfs/{ROOTFS_APP} || echo rootfs-unmounted",
                  f"rootfs /run/gizlet-rootfs/{ROOTFS_APP} from-rootfs as-app".encode(), b"rootfs-mounted",
-                 b"inside-0 from-rootfs", b"rootfs-unmounted")
+                 b"inside-0 from-rootfs", b"ns-0 1", b"rootfs-unmounted")
     console.command(f"gizlet uninstall {ROOTFS_APP} >/dev/null; rm -f /tmp/refused /tmp/nested /tmp/site /tmp/whoami.sh /tmp/isolated.sh "
                     "/tmp/broker.sh /tmp/user-*.gzl /tmp/rootfs.gzl /tmp/net.gzl /tmp/admin.gzl")
     print("apps and services run as their own users: apps share the home and nothing else, reach root through "
@@ -1386,7 +1396,10 @@ def make_layout_old(console):
                     f"chown -R 65534:65534 /run/gizlet/profile/apps/{USER_C}/states && "
                     f"chmod 0700 /run/gizlet/profile/apps/{USER_C}/states && chmod 0600 /run/gizlet/profile/apps/{USER_C}/states/slot1 && "
                     "chmod 0755 /home /data/device /data/profiles && echo root-file > /home/root-file && chmod 0644 /home/root-file && "
-                    "mkdir -m 0700 /home/root-dir")
+                    "mkdir -m 0700 /home/root-dir && "
+                    # The saves of an app uninstalled before, which the profile keeps: nobody's, never given a user.
+                    f"mkdir -p /run/gizlet/profile/apps/{GONE}/deep && echo kept > /run/gizlet/profile/apps/{GONE}/deep/save && "
+                    f"chown -R 65534:65534 /run/gizlet/profile/apps/{GONE} && ! grep -q '{GONE}' /data/device/settings/uids.json")
 
 
 def check_layout_fixed(console):
@@ -1402,6 +1415,12 @@ def check_layout_fixed(console):
                           f"gizlet run {USER_A} 'cat /home/root-file && echo again >> /home/root-file && touch \"$GIZLET_SAVE_DIR/again\" && echo saves-writable'",
                  b"755", b"755", b"711", b"711", b"700", b"1000:1000 2770", b"1000:1000 2770", b"1000:1000 660", b"1",
                  b"old-save", b"nobody-save", b"0", b"root-file", b"saves-writable")
+    # Saves an uninstalled app left got a user too, down to every file, for when it is installed again.
+    expect_lines(console, f"uid=$(bun -e 'console.log((await Bun.file(\"/data/device/settings/uids.json\").json()).ids[\"{GONE}\"])'); "
+                          f"test \"$uid\" -ge 20000 && test \"$(stat -c %u /run/gizlet/profile/apps/{GONE}/deep/save)\" = \"$uid\" && "
+                          f"test \"$(stat -c %u /run/gizlet/profile/apps/{GONE}/deep)\" = \"$uid\" && echo kept-saves-owned; "
+                          f"rm -r /run/gizlet/profile/apps/{GONE}",
+                 b"kept-saves-owned")
     console.command(f"gizlet uninstall {USER_C} >/dev/null && gizlet uninstall {USER_A} >/dev/null && gizlet uninstall {USER_B} >/dev/null")
     print("a card laid out before apps ran without root is fixed at boot: package folders, a user for an app "
           "installed without one, root's and nobody's saves down to every file, and the home")

@@ -43,16 +43,82 @@ pub const HARDWARE_GROUPS: [&str; 4] = ["input", "video", "render", "audio"];
 
 const SCHEMA: u32 = 1;
 
-/// Whether this process runs as root.
+/// Whether this process runs as root: the system's, not the root a user namespace maps an app's
+/// own user to (`unshare --user --map-root-user`), which has none of root's rights here and must
+/// ask the broker as the app does.
 pub fn is_root() -> bool {
     #[cfg(unix)]
     {
-        unsafe { libc::geteuid() == 0 }
+        static ROOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ROOT.get_or_init(|| unsafe { libc::geteuid() == 0 } && !in_user_namespace())
     }
     #[cfg(not(unix))]
     {
         false
     }
+}
+
+/// Whether this process is in a user namespace of its own, by its UID map.
+fn in_user_namespace() -> bool {
+    fs::read_to_string("/proc/self/uid_map").is_ok_and(|map| !is_initial_uid_map(&map))
+}
+
+/// Whether a `/proc/<pid>/uid_map` is the initial namespace's: every UID, as itself.
+pub fn is_initial_uid_map(map: &str) -> bool {
+    map.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"]
+}
+
+/// Root's own home on Gizlet OS, root's alone (0700). `/home` is the apps': a root program that
+/// kept `HOME=/home`, as the boot session sets it, would read what apps leave there, such as an
+/// `~/.asoundrc` that makes ALSA load a library of theirs as root.
+pub const ROOT_HOME: &str = "/run/gizlet/root";
+
+/// The environment root's programs run with: `HOME` and the XDG base directories in `home`, and
+/// what to take away, so the defaults apply (`/etc/xdg`, and the Runtime's cache under `/data`).
+pub fn root_env(home: &Path) -> (Vec<(&'static str, PathBuf)>, [&'static str; 3]) {
+    let set = vec![
+        ("HOME", home.to_path_buf()),
+        ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_DATA_HOME", home.join(".local/share")),
+        ("XDG_STATE_HOME", home.join(".local/state")),
+    ];
+    (set, ["XDG_CACHE_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"])
+}
+
+/// Gives this process, root on Gizlet OS, [`root_env`] in [`ROOT_HOME`], whatever it inherited.
+/// Called first thing in `main`, before any thread starts.
+pub fn secure_root_env() {
+    if !enforced() {
+        return;
+    }
+    let home = Path::new(ROOT_HOME);
+    if let Err(error) = root_home(home) {
+        eprintln!("gizlet: {}: {error}", home.display());
+    }
+    let (set, remove) = root_env(home);
+    for (key, value) in set {
+        std::env::set_var(key, value);
+    }
+    for key in remove {
+        std::env::remove_var(key);
+    }
+}
+
+/// Makes `home` a folder only root may enter, its parents reachable, never through a link.
+fn root_home(home: &Path) -> io::Result<()> {
+    create_traversable_parents(home)?;
+    match fs::symlink_metadata(home) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            fs::remove_file(home)?;
+            fs::create_dir(home)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(home)?,
+        Err(e) => return Err(e),
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::lchown(home, Some(0), Some(0))?;
+    set_mode(home, 0o700)
 }
 
 /// Whether this is Gizlet OS itself, where apps and services run as their own users.
@@ -521,6 +587,38 @@ mod tests {
         for line in ["NoNewPrivs:\t1", "CapEff:\t0000000000000000", "CapPrm:\t0000000000000000"] {
             assert!(lines.contains(&line), "{line} in {text}");
         }
+    }
+
+    #[test]
+    fn root_programs_keep_their_configuration_out_of_the_apps_home() {
+        let (set, remove) = root_env(Path::new(ROOT_HOME));
+        for (key, value) in &set {
+            assert!(value.starts_with(ROOT_HOME) && !value.starts_with("/home"), "{key}={}", value.display());
+        }
+        assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]);
+        assert!(remove.contains(&"XDG_CACHE_HOME") && remove.contains(&"XDG_CONFIG_DIRS"));
+        // Root only in a user namespace of an app's is no root here.
+        assert!(is_initial_uid_map("         0          0 4294967295\n"));
+        assert!(!is_initial_uid_map("         0      20007          1\n"));
+        assert!(!is_initial_uid_map(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn roots_home_is_its_own_folder_and_never_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("root-home");
+        let home = dir.join("run/gizlet/root");
+        root_home(&home).unwrap_or_else(|e| assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}"));
+        if is_root() {
+            assert_eq!(fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
+            // A link an app might have put there is replaced, not followed.
+            fs::remove_dir(&home).unwrap();
+            std::os::unix::fs::symlink(&dir, &home).unwrap();
+            root_home(&home).unwrap();
+            assert!(fs::symlink_metadata(&home).unwrap().is_dir());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

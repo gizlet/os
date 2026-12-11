@@ -21,6 +21,19 @@
 # While the boot splash runs (its socket exists) the console is the splash's:
 # it clears the console itself when the Launcher asks it to finish.
 dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
+# Root's own home. The boot session sets HOME=/home, which apps share and may write: a root
+# program reading configuration there (ALSA's ~/.asoundrc can load a library) would run what an
+# app left. Everything started here, and the CLI and the Launcher themselves, use this instead.
+if [ "$(id -u)" -eq 0 ]; then
+    root_home=/run/gizlet/root
+    [ -d /run/gizlet ] || { mkdir -p /run/gizlet && chmod 0755 /run/gizlet; }
+    [ ! -L "$root_home" ] || rm -f "$root_home"
+    [ -d "$root_home" ] || mkdir "$root_home"
+    chown 0:0 "$root_home" && chmod 0700 "$root_home"
+    export HOME=$root_home XDG_CONFIG_HOME=$root_home/.config XDG_DATA_HOME=$root_home/.local/share \
+        XDG_STATE_HOME=$root_home/.local/state
+    unset XDG_CACHE_HOME XDG_CONFIG_DIRS XDG_DATA_DIRS
+fi
 launcher=$dir/bin/gizlet-launcher
 cli=$dir/bin/cli
 request=/run/gizlet-launch

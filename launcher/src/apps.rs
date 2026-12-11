@@ -491,7 +491,11 @@ impl Library {
     /// the broker that runs commands for whoever started it.
     pub(crate) fn run_unprivileged(&self, cmd: &mut std::process::Command, id: &str, run_as: &crate::accounts::Credentials) -> io::Result<()> {
         let cache = self.prepare_cache(id, run_as.uid, run_as.gid)?;
+        // Root's own XDG folders are not the program's: it gets the defaults, in its HOME.
         cmd.env("XDG_CACHE_HOME", &cache)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env("PATH", crate::layout::app_path())
             .env_remove(crate::broker::BROKER_ENV)
             .env_remove(crate::broker::FOR_ENV);
@@ -1363,6 +1367,8 @@ pub fn command(library: &Library, app: &App, lang: &str, swap_ab: bool, args: &[
         .env("GIZLET_LANG", lang)
         .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" });
     if let Some(user) = run_as {
+        // The profile's shared home, as before: root's own is somewhere else (`accounts::ROOT_HOME`).
+        cmd.env("HOME", "/home");
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
     Ok(cmd)
