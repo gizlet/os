@@ -468,7 +468,15 @@ impl Users {
     fn leave(&self) -> Option<fs::File> {
         let mutex = Self::open(&self.mutex).ok()?;
         mutex.lock().ok()?;
-        self.users.try_lock().is_ok().then_some(mutex)
+        // A child this process forks holds its descriptors until it execs, which closes them:
+        // another run's lock is held for good, so a short wait only rides out that moment.
+        for _ in 0..20 {
+            if self.users.try_lock().is_ok() {
+                return Some(mutex);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
     }
 
     fn open(path: &Path) -> io::Result<fs::File> {

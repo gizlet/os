@@ -212,6 +212,9 @@ pub fn capability_number(name: &str) -> Option<u32> {
 /// changing groups, user, its own bounding set, and the owner of its folders.
 pub const SERVICE_EXEC_CAPABILITIES: [&str; 4] = ["CAP_SETUID", "CAP_SETGID", "CAP_SETPCAP", "CAP_CHOWN"];
 
+/// The CLI's own entry that drops to an app's user and runs a program: see [`Credentials::wrap`].
+pub const DROP_PRIVILEGES: &str = "--drop-privileges";
+
 /// The user a program runs as.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Credentials {
@@ -260,6 +263,48 @@ impl Credentials {
     /// Elsewhere programs run as the user who runs the Launcher.
     #[cfg(not(target_os = "linux"))]
     pub fn apply(&self, _cmd: &mut std::process::Command) {}
+
+    /// `cmd` run through `cli --drop-privileges`, which becomes this user ([`Credentials::drop_now`])
+    /// and then runs `cmd`'s program. Unlike [`Credentials::apply`], the drop is in the command line,
+    /// so it holds wherever the command goes: an app starts through `systemd-run --scope`, which
+    /// copies the command but not its `pre_exec`, and which only root may run. Its environment and
+    /// working directory come along.
+    pub fn wrap(&self, cmd: &std::process::Command, cli: &Path) -> std::process::Command {
+        let mut wrapped = std::process::Command::new(cli);
+        let groups = if self.groups.is_empty() { "-".to_string() } else { self.groups.iter().map(u32::to_string).collect::<Vec<_>>().join(",") };
+        let umask = self.umask.map_or("-".to_string(), |mask| format!("{mask:o}"));
+        wrapped.args([DROP_PRIVILEGES, &self.uid.to_string(), &self.gid.to_string(), &groups, &umask, "--"]);
+        wrapped.arg(cmd.get_program()).args(cmd.get_args());
+        if let Some(dir) = cmd.get_current_dir() {
+            wrapped.current_dir(dir);
+        }
+        for (key, value) in cmd.get_envs() {
+            match value {
+                Some(value) => wrapped.env(key, value),
+                None => wrapped.env_remove(key),
+            };
+        }
+        wrapped
+    }
+
+    /// The user `args` of `--drop-privileges` name, and the program and its arguments after `--`.
+    pub fn parse_drop(args: &[String]) -> Option<(Credentials, &[String])> {
+        let [uid, gid, groups, umask, dashes, program @ ..] = args else { return None };
+        if dashes != "--" || program.is_empty() {
+            return None;
+        }
+        let (uid, gid) = (uid.parse().ok()?, gid.parse().ok()?);
+        // Never root again, and only users given to apps.
+        if !(FIRST_UID..=LAST_UID).contains(&uid) || gid != uid {
+            return None;
+        }
+        let groups = if groups == "-" { Vec::new() } else { groups.split(',').map(str::parse).collect::<Result<Vec<u32>, _>>().ok()? };
+        if groups.contains(&0) {
+            return None;
+        }
+        let umask = if umask == "-" { None } else { Some(u32::from_str_radix(umask, 8).ok().filter(|m| *m <= 0o777)?) };
+        Some((Credentials { uid, gid, groups, umask, capabilities: None }, program))
+    }
 
     /// Makes this process, root, this user for good: the supplementary
     /// groups, then the group and user IDs (real, effective and saved), and
@@ -538,5 +583,37 @@ mod tests {
         }
         assert!(!root.join("run/gizlet/confirm/1.json").exists(), "only the folders above it");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_app_is_dropped_to_its_user_by_its_command_line() {
+        let mut cmd = std::process::Command::new("/data/device/packages/apps/dev.example.game/bin/game");
+        cmd.args(["--level", "2"]).current_dir("/data/device/packages/apps/dev.example.game").env("GIZLET_APP_ID", "dev.example.game").env_remove("GIZLET_BROKERED_FOR");
+        let user = Credentials { groups: vec![HOME_GID, 44, 29], ..Credentials::app(20007) };
+        let wrapped = user.wrap(&cmd, Path::new("/run/gizlet/bin/gizlet"));
+        let args: Vec<String> = wrapped.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(wrapped.get_program(), "/run/gizlet/bin/gizlet");
+        assert_eq!(args, [DROP_PRIVILEGES, "20007", "20007", "1000,44,29", "7", "--", "/data/device/packages/apps/dev.example.game/bin/game", "--level", "2"]);
+        assert_eq!(wrapped.get_current_dir(), cmd.get_current_dir());
+        let envs: Vec<_> = wrapped.get_envs().collect();
+        assert!(envs.contains(&(std::ffi::OsStr::new("GIZLET_APP_ID"), Some(std::ffi::OsStr::new("dev.example.game")))));
+        assert!(envs.contains(&(std::ffi::OsStr::new("GIZLET_BROKERED_FOR"), None)), "what was taken away stays away");
+        // And read back as it was.
+        let (parsed, program) = Credentials::parse_drop(&args[1..]).unwrap();
+        assert_eq!(parsed, user);
+        assert_eq!(program, ["/data/device/packages/apps/dev.example.game/bin/game", "--level", "2"]);
+        // Never root, a user not given to an app, a group other than its own, root's group, or no program.
+        for refused in [
+            &["0", "0", "-", "7", "--", "/bin/sh"][..],
+            &["1000", "1000", "-", "7", "--", "/bin/sh"],
+            &["20007", "20008", "-", "7", "--", "/bin/sh"],
+            &["20007", "20007", "1000,0", "7", "--", "/bin/sh"],
+            &["20007", "20007", "-", "7", "--"],
+            &["20007", "20007", "-", "9999", "--", "/bin/sh"],
+            &["20007", "20007", "-", "7", "/bin/sh"],
+        ] {
+            let refused: Vec<String> = refused.iter().map(|s| s.to_string()).collect();
+            assert!(Credentials::parse_drop(&refused).is_none(), "{refused:?}");
+        }
     }
 }

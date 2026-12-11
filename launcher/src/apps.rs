@@ -495,7 +495,10 @@ impl Library {
             .env("PATH", crate::layout::app_path())
             .env_remove(crate::broker::BROKER_ENV)
             .env_remove(crate::broker::FOR_ENV);
-        run_as.apply(cmd);
+        // In the command line, so it holds through the systemd scope an app runs in.
+        if cfg!(target_os = "linux") {
+            *cmd = run_as.wrap(cmd, &std::env::current_exe()?);
+        }
         Ok(())
     }
 

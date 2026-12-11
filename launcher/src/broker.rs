@@ -154,6 +154,13 @@ pub struct Broker {
     path: PathBuf,
     shared: Arc<Shared>,
     listener: UnixListener,
+    /// The socket file's inode: only this broker's file is removed when it goes.
+    ino: Option<u64>,
+}
+
+fn socket_ino(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).ok().map(|m| m.ino())
 }
 
 struct Shared {
@@ -179,7 +186,15 @@ impl Broker {
         if crate::accounts::is_root() {
             crate::layout::fix_dir(dir, 0, 0, 0o711)?;
         }
-        let path = dir.join(format!("{}-{}.sock", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+        // A path of the app's own, so an app that went to the background reaches its broker again
+        // when it comes forward, through the GIZLET_BROKER it started with; one another run of
+        // the same app still listens on gets a name of its own.
+        let own = dir.join(format!("{}.sock", caller.id));
+        let path = if UnixStream::connect(&own).is_ok() {
+            dir.join(format!("{}.{}-{}.sock", caller.id, std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)))
+        } else {
+            own
+        };
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
         if crate::accounts::is_root() {
@@ -202,7 +217,8 @@ impl Broker {
                 }
             }
         });
-        Ok(Broker { path, shared, listener })
+        let ino = socket_ino(&path);
+        Ok(Broker { path, shared, listener, ino })
     }
 
     pub fn path(&self) -> &Path {
@@ -218,7 +234,9 @@ impl Broker {
 
 impl Drop for Broker {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if self.ino.is_some() && socket_ino(&self.path) == self.ino {
+            let _ = fs::remove_file(&self.path);
+        }
         // SAFETY: the listener's own descriptor; accept then fails and its thread ends.
         unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
     }
@@ -670,5 +688,33 @@ mod tests {
         let args: Vec<String> = std::env::var("GIZLET_TEST_ARGS").unwrap().split(' ').map(String::from).collect();
         let status = forward(Path::new(&socket), &args);
         println!("status {status}");
+    }
+
+    #[test]
+    fn an_app_finds_its_broker_at_the_same_path_when_it_comes_back() {
+        let dir = std::env::temp_dir().join(format!("gizlet-broker-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = PathBuf::from("/bin/true");
+        let first = Broker::start_in(&dir, caller(false), &dir, exe.clone()).unwrap();
+        assert_eq!(first.path(), dir.join("dev.example.app.sock"));
+        // Another run of the same app at once gets a name of its own, and leaves the first's alone.
+        let second = Broker::start_in(&dir, caller(false), &dir, exe.clone()).unwrap();
+        assert_ne!(second.path(), first.path());
+        drop(second);
+        assert!(first.path().exists());
+        // The app went to the background, its run ended without removing the socket; the run that
+        // brings it forward listens at the same path again.
+        let path = first.path().to_owned();
+        drop(first);
+        // A socket nobody listens on any more, as an exited run leaves it.
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(path.exists() && UnixStream::connect(&path).is_err());
+        let again = Broker::start_in(&dir, caller(false), &dir, exe).unwrap();
+        assert_eq!(again.path(), path);
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(again);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -105,6 +105,10 @@ the current profile is mounted at /run/gizlet/profile.";
 /// Runs a subcommand and returns its exit status.
 pub fn main(args: &[String]) -> i32 {
     let (command, rest) = args.split_first().map_or(("help", &[][..]), |(command, rest)| (command.as_str(), rest));
+    // Root's `gizlet run` starting an app as its own user (see `Credentials::wrap`).
+    if command == crate::accounts::DROP_PRIVILEGES {
+        return drop_privileges(rest);
+    }
     if command == "--castd" && rest.is_empty() {
         return match crate::cast::daemon::run(apps::prefix()) {
             Ok(()) => 0,
@@ -227,6 +231,36 @@ pub fn main(args: &[String]) -> i32 {
             eprintln!("gizlet: {e}");
             1
         }
+    }
+}
+
+/// `--drop-privileges UID GID GROUPS UMASK -- PROGRAM [ARGS]`: becomes an app's user, then runs
+/// PROGRAM in its place. Only root starts it; anything else is refused.
+fn drop_privileges(args: &[String]) -> i32 {
+    let Some((user, program)) = crate::accounts::Credentials::parse_drop(args) else {
+        eprintln!("gizlet: usage: gizlet --drop-privileges UID GID GROUPS UMASK -- PROGRAM [ARGS]");
+        return 2;
+    };
+    if !crate::accounts::is_root() {
+        eprintln!("gizlet: --drop-privileges is for root");
+        return crate::broker::REFUSED;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        if let Err(error) = user.drop_now() {
+            eprintln!("gizlet: cannot become user {}: {error}", user.uid);
+            return 126;
+        }
+        let error = std::process::Command::new(&program[0]).args(&program[1..]).exec();
+        eprintln!("gizlet: cannot run {}: {error}", program[0]);
+        127
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (user, program);
+        eprintln!("gizlet: --drop-privileges runs only on Gizlet OS");
+        2
     }
 }
 

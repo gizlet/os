@@ -9351,7 +9351,7 @@ mod tests {
         // A wrong direction declines too; an arrow held down does not count twice.
         let [right, second, _] = challenge.sequence.keys();
         let wrong = [confirm::Direction::Up, confirm::Direction::Down, confirm::Direction::Left, confirm::Direction::Right]
-            .into_iter().find(|d| *d != second).unwrap();
+            .into_iter().find(|d| *d != second && *d != right).unwrap();
         let action = |d: confirm::Direction| match d {
             confirm::Direction::Up => Action::Up,
             confirm::Direction::Down => Action::Down,
