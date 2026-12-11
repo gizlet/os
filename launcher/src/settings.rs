@@ -164,14 +164,9 @@ impl Settings {
         std::fs::read_to_string(path).map(|t| Settings::parse(&t)).unwrap_or_default()
     }
 
-    /// Writes the file through a temporary one, so a power cut keeps the old copy.
+    /// Writes the file atomically with file + parent-directory `fsync`, so a power cut keeps the old copy.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.render())?;
-        std::fs::rename(&tmp, path)
+        crate::write_atomic(path, self.render().as_bytes())
     }
 }
 
@@ -219,19 +214,19 @@ impl Power {
         *value = Power::SLEEP_AFTER[(at + step).rem_euclid(n) as usize];
     }
 
+    pub fn file_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn render(&self) -> String {
+        format!(
+            "# Seconds without input before the device sleeps, on battery and on\n# external power; 0 is never.\nsleep_after = {}\nsleep_after_charging = {}\n",
+            self.sleep_after, self.sleep_after_charging
+        )
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(
-            &tmp,
-            format!(
-                "# Seconds without input before the device sleeps, on battery and on\n# external power; 0 is never.\nsleep_after = {}\nsleep_after_charging = {}\n",
-                self.sleep_after, self.sleep_after_charging
-            ),
-        )?;
-        std::fs::rename(&tmp, &self.path)
+        crate::write_atomic(&self.path, self.render().as_bytes())
     }
 }
 

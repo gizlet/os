@@ -17,7 +17,7 @@ Like R36MAX2 and R36S-V20, `G80C` / `G80CA` boards use the `rg351v` U-Boot branc
 Both `G80C` display variants share four-lane MIPI DSI, power on GPIO3_A3, reset on GPIO3_D3, and `pwm1` backlight. Before DRM registers modes, the kernel probes MIPI DCS `0x04` (falling back to `0xDA` / `0xDB` / `0xDC`) and logs the 3-byte ID in `gizlet.log`:
 
 - **Panel 8 (ST7703, default)**: 640×480 @ 30 MHz (58.50 Hz factory timing default, 60.02 Hz alternate).
-- **Panel 9 (NV3051D)**: 640×480 @ 23.04 MHz (60.00 Hz default; 59.97 Hz and 80.05 Hz alternates), selected automatically when the reported display ID matches `[30 52 01]`.
+- **Panel 9 (NV3051D)**: 640×480 @ 23.04 MHz (60.00 Hz default; 59.97 Hz and 80.05 Hz alternates), selected automatically when the reported display ID matches `[30 52 01]`, `[35 52 02]`, or `[fe 52 02]`.
 
 ## Hardware notes
 
@@ -27,4 +27,4 @@ Controls follow the `eeclone` 17-GPIO button layout (FN on GPIO3_B2, R2 on GPIO3
 
 ## Hardware acceptance
 
-This profile is assembled from cross-verified community device trees (`arkos.bsp.5.10` Clone Type 2 and `dArkOSRE-R36` G80C/G80CA DTBs) and verified by Bazel device-tree, DCS packet digest, and boot-selection tests. Cold boot on physical G80C/G80CA hardware (confirming `uboot.log` `gizlet_adc0`/`gizlet_emmc` and Panel 8 / Panel 9 `gizlet.log` display IDs) remains to be verified on a real unit.
+This profile is assembled from cross-verified community device trees (`arkos.bsp.5.10` Clone Type 2 and `dArkOSRE-R36` G80C/G80CA DTBs) and verified by Bazel device-tree, DCS packet digest, and boot-selection tests. Cold boot on physical G80C hardware confirmed U-Boot auto-selection (`hwrev=rg351v`, `adc0=509`, `adc2=1020`, `gizlet_emmc=no`, `lcd_rst=FL` → `gizlet_lcd_rst=d3` → `g80c.dtb`), Linux boot to Launcher with zero failed units, RK817 PMIC (`id=8175`), audio (`card0:G80C`), gamepad/volume inputs, and MIPI DSI ID `35 52 02` (NV3051D). Visual confirmation of Panel 9 display output and full peripheral acceptance on physical G80C hardware remain to be completed after adding the `35 52 02` display-ID match.

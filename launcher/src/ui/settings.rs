@@ -40,15 +40,39 @@ fn swap_hint(p: &mut Painter, app: &App, item: &Item, w: f32) -> Option<Vec<Stri
     (p.measure(hint, 19.0, Weight::Regular) > beside).then(|| p.wrap(hint, w - PAD * 2.0 - 54.0 - 20.0, 18.0, Weight::Regular))
 }
 
-fn row_height(p: &mut Painter, app: &App, item: &Item, w: f32) -> f32 {
+/// Precomputed layout for a single settings row so height calculation and
+/// text wrapping run ONCE per row instead of 3× per frame.
+struct RowLayout {
+    y: f32,
+    h: f32,
+    lines: Vec<String>,
+    /// True when `SwapAb` wrapped its hint beneath its label (`lines` non-empty).
+    swap_wrapped: bool,
+}
+
+fn layout_row(p: &mut Painter, app: &App, item: &Item, w: f32, y: f32) -> RowLayout {
     match &item.value {
-        ItemValue::Slider(_) => 96.0,
-        ItemValue::Section => 54.0,
-        ItemValue::Notice { body } if !body.is_empty() => 86.0 + body_lines(p, body, w).len() as f32 * BODY_LINE,
-        ItemValue::Notice { .. } => 70.0 + notice_lines(p, &item.label, w).len().saturating_sub(1) as f32 * 30.0,
-        ItemValue::Bar { .. } => 96.0,
-        ItemValue::Toggle(_) => ROW_H + swap_hint(p, app, item, w).map_or(0.0, |lines| 4.0 + lines.len().saturating_sub(1) as f32 * 23.0),
-        _ => ROW_H,
+        ItemValue::Slider(_) | ItemValue::Bar { .. } => RowLayout { y, h: 96.0, lines: Vec::new(), swap_wrapped: false },
+        ItemValue::Section => RowLayout { y, h: 54.0, lines: Vec::new(), swap_wrapped: false },
+        ItemValue::Notice { body } if !body.is_empty() => {
+            let lines = body_lines(p, body, w);
+            let h = 86.0 + lines.len() as f32 * BODY_LINE;
+            RowLayout { y, h, lines, swap_wrapped: false }
+        }
+        ItemValue::Notice { .. } => {
+            let lines = notice_lines(p, &item.label, w);
+            let h = 70.0 + lines.len().saturating_sub(1) as f32 * 30.0;
+            RowLayout { y, h, lines, swap_wrapped: false }
+        }
+        ItemValue::Toggle(_) => {
+            if let Some(lines) = swap_hint(p, app, item, w) {
+                let h = ROW_H + 4.0 + lines.len().saturating_sub(1) as f32 * 23.0;
+                RowLayout { y, h, lines, swap_wrapped: true }
+            } else {
+                RowLayout { y, h: ROW_H, lines: Vec::new(), swap_wrapped: false }
+            }
+        }
+        _ => RowLayout { y, h: ROW_H, lines: Vec::new(), swap_wrapped: false },
     }
 }
 
@@ -114,9 +138,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     p.text_mid(app.t(app.focused_category().title()), MARGIN, 59.0, 32.0, Weight::Display, pal.on_surface);
     chrome::status(p, app);
     let cat = app.focused_category();
-    let items = app.settings_items(cat);
+    ui.ensure_settings_items(app, cat);
+    let items = &ui.settings_items_cache.items;
     let sel = focus.item.min(items.len().saturating_sub(1));
-    rows(ui, p, app, &items, in_content.then_some(sel), dt);
+    rows(&mut ui.settings_scroll, p, app, items, in_content.then_some(sel), dt);
 
     let mut hints = vec![("B", app.t(T::Back))];
     if in_content {
@@ -220,15 +245,19 @@ fn categories(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let scroll = ui.categories_scroll.max(target + 68.0 - view).min(target - 10.0).clamp(0.0, (offset - view).max(0.0));
     ui.categories_scroll = approach(ui.categories_scroll.min((offset - view).max(0.0)), scroll, 22.0, dt);
     p.push_clip(rayui::geom::Rect::new(0.0, top, p.w, view));
+    let has_phosphor = p.fonts.has_phosphor();
+    let mut visible = Vec::with_capacity(positions.len());
     for (index, (category, heading, offset)) in positions.into_iter().enumerate() {
         let y = top + offset - ui.categories_scroll;
         if y + 66.0 < top || y - 34.0 > top + view {
             continue;
         }
+        visible.push((index, category, heading, y));
+    }
+    let right = p.w - MARGIN;
+    // Pass 1 (shapes only): focus card, icon backdrop squares, chevrons, and vector fallback icons.
+    for &(index, category, _, y) in &visible {
         let group = category_group(category);
-        if heading {
-            p.text_mid(app.t(group), MARGIN + 6.0, y - 15.0, 17.0, Weight::Bold, pal.on_surface_variant);
-        }
         let color = match group {
             T::SettingsConnection => pal.primary,
             T::SettingsDevice => pal.warning,
@@ -242,15 +271,35 @@ fn categories(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let cy = y + 33.0;
         let fill = mix(if focused { pal.surface_variant } else { pal.surface }, color, 0.15);
         p.rect(MARGIN + 12.0, cy - 21.0, 42.0, 42.0, 11.0, fill);
-        category_icon(p, category, MARGIN + 33.0, cy, 23.0, color, fill);
+        if !has_phosphor {
+            category_icon(p, category, MARGIN + 33.0, cy, 23.0, color, fill);
+        }
+        icons::chevron(p, right - 20.0, cy, 17.0, true, pal.on_surface_variant);
+    }
+    // Pass 2 (font atlas only): headings, Phosphor icons, labels, and summaries.
+    for &(index, category, heading, y) in &visible {
+        let group = category_group(category);
+        if heading {
+            p.text_mid(app.t(group), MARGIN + 6.0, y - 15.0, 17.0, Weight::Bold, pal.on_surface_variant);
+        }
+        let color = match group {
+            T::SettingsConnection => pal.primary,
+            T::SettingsDevice => pal.warning,
+            T::SettingsFamily => pal.success,
+            _ => pal.on_surface,
+        };
+        let focused = index == app.focus.category;
+        let cy = y + 33.0;
+        if has_phosphor {
+            let fill = mix(if focused { pal.surface_variant } else { pal.surface }, color, 0.15);
+            category_icon(p, category, MARGIN + 33.0, cy, 23.0, color, fill);
+        }
         let label = p.fit(app.t(category.title()), width * 0.48 - 72.0, 23.0, Weight::Bold);
         p.text_mid(&label, MARGIN + 70.0, cy, 23.0, Weight::Bold, pal.on_surface);
-        let right = p.w - MARGIN;
         if let Some(summary) = category_summary(app, category) {
             let value = p.fit(&summary, width * 0.48 - 40.0, 21.0, Weight::Regular);
             p.text_right(&value, right - 42.0, cy, 21.0, Weight::Regular, pal.on_surface_variant);
         }
-        icons::chevron(p, right - 20.0, cy, 17.0, true, pal.on_surface_variant);
     }
     p.pop_clip();
     ui.settings_scroll = 0.0;
@@ -262,6 +311,7 @@ pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let status_left = chrome::status(p, app);
     let title = match app.page() {
         Page::ProfileDetails => app.edited_profile_label(),
+        Page::BtRemoteConfig => app.bt_remote_config_title(),
         Page::AppDetails if app.selected_app().is_some_and(|package| app.library_page(package) == Page::Games) => app.t(T::Games).into(),
         Page::AppDetails => app.t(T::Apps).into(),
         _ => app.t(T::Services).into(),
@@ -271,33 +321,34 @@ pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let items = app.detail_items();
     let mut hints = vec![("B", app.t(T::Back))];
     let focused = items.get(app.focus.item).filter(|item| item.focusable());
-    rows(ui, p, app, &items, focused.map(|_| app.focus.item), dt);
+    rows(&mut ui.settings_scroll, p, app, &items, focused.map(|_| app.focus.item), dt);
     if focused.is_some_and(|item| item.id != ItemId::None) {
         hints.push(("A", app.t(T::Select)));
     }
     chrome::hints(p, app, &hints);
 }
 
-fn rows(ui: &mut Ui, p: &mut Painter, app: &App, items: &[Item], selected: Option<usize>, dt: f32) {
+fn rows(settings_scroll: &mut f32, p: &mut Painter, app: &App, items: &[Item], selected: Option<usize>, dt: f32) {
     let left = MARGIN;
     let right = p.w - MARGIN;
     let width = right - left;
     let top = TOP_H + 10.0;
     let bottom = p.h - BOTTOM_H - 6.0;
 
-    let mut ys = Vec::with_capacity(items.len());
+    let mut layouts = Vec::with_capacity(items.len());
     let mut y = 0.0;
     for item in items {
-        ys.push(y);
-        y += row_height(p, app, item, width);
+        let layout = layout_row(p, app, item, width, y);
+        y += layout.h;
+        layouts.push(layout);
     }
     let total = y;
     let mut target = 0.0;
     if let Some(sel) = selected.filter(|&index| index < items.len()) {
-        target = ui.settings_scroll;
+        target = *settings_scroll;
         let heading = if sel > 0 && items[sel - 1].value == ItemValue::Section { sel - 1 } else { sel };
-        let fy = ys[heading];
-        let fb = ys.get(sel + 1).copied().unwrap_or(total);
+        let fy = layouts[heading].y;
+        let fb = layouts[sel].y + layouts[sel].h;
         let view = bottom - top;
         if fy - target < 0.0 {
             target = fy;
@@ -307,23 +358,23 @@ fn rows(ui: &mut Ui, p: &mut Painter, app: &App, items: &[Item], selected: Optio
         }
         target = target.clamp(0.0, (total - view).max(0.0));
     }
-    ui.settings_scroll = approach(ui.settings_scroll, target, 18.0, dt);
+    *settings_scroll = approach(*settings_scroll, target, 18.0, dt);
 
     p.push_clip(rayui::geom::Rect::new(0.0, top - 6.0, p.w, bottom - top + 12.0));
-    for (i, item) in items.iter().enumerate() {
-        let y = top + ys[i] - ui.settings_scroll;
-        let h = row_height(p, app, item, width);
+    for (i, (item, layout)) in items.iter().zip(&layouts).enumerate() {
+        let y = top + layout.y - *settings_scroll;
+        let h = layout.h;
         if y > bottom + 20.0 || y + h < top - 20.0 {
             continue;
         }
         let focused = selected == Some(i) && item.focusable();
-        draw_row(p, app, item, left, y, width, h, focused);
+        draw_row(p, app, item, layout, left, y, width, h, focused);
     }
     p.pop_clip();
-    scroll_indicator(p, top, bottom - top, ui.settings_scroll, total);
+    scroll_indicator(p, top, bottom - top, *settings_scroll, total);
 }
 
-fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: f32, focused: bool) {
+fn draw_row(p: &mut Painter, app: &App, item: &Item, layout: &RowLayout, x: f32, y: f32, w: f32, h: f32, focused: bool) {
     let pal = p.colors();
     let cy = y + h / 2.0;
     let size = 24.0;
@@ -337,9 +388,8 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             let card_h = h - 14.0;
             p.rect(x, y + 6.0, w, card_h, 16.0, alpha(pal.surface, 0.8));
             if body.is_empty() {
-                let lines = notice_lines(p, &item.label, w);
-                let first = y + 6.0 + card_h / 2.0 - lines.len().saturating_sub(1) as f32 * 15.0;
-                for (index, line) in lines.iter().enumerate() {
+                let first = y + 6.0 + card_h / 2.0 - layout.lines.len().saturating_sub(1) as f32 * 15.0;
+                for (index, line) in layout.lines.iter().enumerate() {
                     p.text_mid(line, x + PAD, first + index as f32 * 30.0, size, Weight::Regular, pal.on_surface_variant);
                 }
                 return;
@@ -348,7 +398,7 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             p.circle(x + PAD + 16.0, iy, 16.0, alpha(pal.warning, 0.2));
             p.text_center("!", x + PAD + 16.0, iy, 24.0, Weight::Bold, pal.warning);
             p.text_mid(&item.label, x + PAD + 46.0, iy, 24.0, Weight::Bold, pal.on_surface);
-            for (i, line) in body_lines(p, body, w).iter().enumerate() {
+            for (i, line) in layout.lines.iter().enumerate() {
                 p.text(line, x + PAD + 46.0, iy + 24.0 + i as f32 * BODY_LINE, BODY_SIZE, Weight::Regular, pal.on_surface_variant);
             }
             return;
@@ -402,10 +452,10 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
             icons::chevron(p, right - 8.0, cy, 22.0, true, alpha(pal.on_surface_variant, 0.8));
         }
         ItemValue::Toggle(on) => {
-            if let Some(lines) = swap_hint(p, app, item, w) {
+            if layout.swap_wrapped {
                 // The explanation under the label, wrapped, when it does not fit beside it.
                 p.text_mid(&item.label, label_x, y + 24.0, size, Weight::Regular, pal.on_surface);
-                for (index, line) in lines.iter().enumerate() {
+                for (index, line) in layout.lines.iter().enumerate() {
                     p.text_mid(line, label_x, y + 52.0 + index as f32 * 23.0, 18.0, Weight::Regular, pal.faint);
                 }
             } else if item.id == ItemId::SwapAb {
@@ -455,19 +505,41 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, x: f32, y: f32, w: f32, h: 
         ItemValue::Choice(v) => {
             p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.on_surface);
             let vw = p.measure(v, size, Weight::Bold);
-            p.text_mid(v, right - 22.0 - vw, cy, size, Weight::Bold, pal.primary);
-            if focused {
-                icons::chevron(p, right - vw - 40.0, cy, 18.0, false, pal.on_surface_variant);
-                icons::chevron(p, right - 6.0, cy, 18.0, true, pal.on_surface_variant);
+            if matches!(item.id, ItemId::BtRemoteSlot(_)) {
+                p.text_mid(v, right - 22.0 - vw, cy, size, Weight::Bold, pal.primary);
+                icons::chevron(p, right - 6.0, cy, 18.0, true, alpha(pal.on_surface_variant, 0.8));
+            } else {
+                p.text_mid(v, right - 22.0 - vw, cy, size, Weight::Bold, pal.primary);
+                if focused {
+                    icons::chevron(p, right - vw - 40.0, cy, 18.0, false, pal.on_surface_variant);
+                    icons::chevron(p, right - 6.0, cy, 18.0, true, pal.on_surface_variant);
+                }
             }
         }
         ItemValue::Network { signal, secured, status } => {
             let bars = 1 + (signal / 26).min(3);
-            icons::wifi(p, label_x + 14.0, cy, 26.0, bars, pal.on_surface, alpha(pal.on_surface, 0.22));
+            if p.fonts.has_phosphor() {
+                let glyph = match bars {
+                    1 => '\u{e4f0}',
+                    2 => '\u{e4ec}',
+                    3 => '\u{e4ee}',
+                    _ => '\u{e4ea}',
+                };
+                if bars < 4 {
+                    p.phosphor('\u{e4ea}', label_x + 14.0, cy, 26.0, Weight::Bold, alpha(pal.on_surface, 0.22));
+                }
+                p.phosphor(glyph, label_x + 14.0, cy, 26.0, Weight::Bold, pal.on_surface);
+            } else {
+                icons::wifi(p, label_x + 14.0, cy, 26.0, bars, pal.on_surface, alpha(pal.on_surface, 0.22));
+            }
             let name_x = label_x + 44.0;
             let mut name_right = right;
             if *secured {
-                icons::lock(p, right - 10.0, cy, 20.0, pal.on_surface_variant);
+                if p.fonts.has_phosphor() {
+                    p.phosphor('\u{e2fa}', right - 10.0, cy, 21.0, Weight::Bold, pal.on_surface_variant);
+                } else {
+                    icons::lock(p, right - 10.0, cy, 20.0, pal.on_surface_variant);
+                }
                 name_right -= 30.0;
             }
             if let Some(s) = status {
@@ -552,21 +624,43 @@ pub(super) fn bluetooth_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     p.line(cx + w, cy + h * 0.48, cx - w, cy - h * 0.42, t, c);
 }
 
-fn bt_device_icon(p: &mut Painter, kind: DeviceKind, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
-    if p.fonts.has_phosphor() {
-        let glyph = match kind {
-            DeviceKind::Speaker => '\u{ea08}',
-            DeviceKind::Gamepad => '\u{e26e}',
-            DeviceKind::Keyboard => '\u{e2d8}',
-            DeviceKind::Unknown => '\u{e0da}',
-        };
-        p.phosphor(glyph, cx, cy, s * 1.1, Weight::Bold, c);
-        return;
-    }
+fn remote_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+    let w = s * 0.44;
+    let h = s * 0.96;
+    p.rect(cx - w / 2.0, cy - h / 2.0, w, h, w * 0.45, c);
+    p.circle(cx, cy - h * 0.16, w * 0.24, hole);
+    p.circle(cx, cy + h * 0.16, w * 0.11, hole);
+    p.circle(cx, cy + h * 0.32, w * 0.11, hole);
+}
+
+fn mouse_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+    let w = s * 0.56;
+    let h = s * 0.84;
+    p.rect(cx - w / 2.0, cy - h / 2.0, w, h, w * 0.48, c);
+    p.rect(cx - 1.5, cy - h * 0.30, 3.0, h * 0.22, 1.5, hole);
+}
+
+pub(super) fn bt_device_icon(p: &mut Painter, kind: DeviceKind, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
     match kind {
-        DeviceKind::Speaker => icons::speaker(p, cx, cy, s, c),
-        DeviceKind::Gamepad => icons::gamepad(p, cx, cy, s * 1.05, c, hole),
-        DeviceKind::Keyboard | DeviceKind::Unknown => bluetooth_glyph(p, cx, cy, s, c),
+        DeviceKind::Remote => remote_glyph(p, cx, cy, s, c, hole),
+        DeviceKind::Mouse => mouse_glyph(p, cx, cy, s, c, hole),
+        DeviceKind::Speaker | DeviceKind::Gamepad | DeviceKind::Keyboard | DeviceKind::Unknown => {
+            if p.fonts.has_phosphor() {
+                let glyph = match kind {
+                    DeviceKind::Speaker => '\u{ea08}',
+                    DeviceKind::Gamepad => '\u{e26e}',
+                    DeviceKind::Keyboard => '\u{e2d8}',
+                    _ => '\u{e0da}',
+                };
+                p.phosphor(glyph, cx, cy, s * 1.1, Weight::Bold, c);
+                return;
+            }
+            match kind {
+                DeviceKind::Speaker => icons::speaker(p, cx, cy, s, c),
+                DeviceKind::Gamepad => icons::gamepad(p, cx, cy, s * 1.05, c, hole),
+                _ => bluetooth_glyph(p, cx, cy, s, c),
+            }
+        }
     }
 }
 

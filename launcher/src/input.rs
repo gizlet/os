@@ -173,19 +173,13 @@ impl Controls {
     /// (`device-input` ignores `swap_ab`), so hints follow the resolved file
     /// mapping rather than `swap_ab`.
     pub fn swap_ab_hints(&self, swap_ab: bool) -> bool {
-        let config = self.raw.config();
-        if config.from_file {
-            gizlet_launcher::input_resolve::swap_ab_resolved(config)
-        } else {
-            swap_ab
-        }
+        gizlet_launcher::input_resolve::effective_swap_ab(self.raw.config(), swap_ab)
     }
 
-    /// Reads this frame's controls. While `text_mode` is on, the keyboard types
-    /// instead of pressing buttons, except for the arrow keys.
-    pub fn read(&mut self, dt: f32, time: f64, text_mode: bool, swap_ab: bool) -> (Input, RawPad) {
+    /// Reads this frame's controls.
+    pub fn read(&mut self, dt: f32, time: f64, swap_ab: bool) -> (Input, RawPad) {
         self.raw.swap_ab = swap_ab;
-        let raw = self.raw.read_raw(time, text_mode);
+        let raw = self.raw.read_raw(time);
         let stick = STICK.max(self.raw.config().deadzone[0]);
         let mut input = Input { text: raw.text.clone(), ..Input::default() };
         let mut presses = Vec::new();

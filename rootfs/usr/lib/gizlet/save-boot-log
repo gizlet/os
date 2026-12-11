@@ -16,7 +16,7 @@ write_log() {
         /usr/lib/gizlet/gizlet-mount-boot "$dir" rw || { echo 'Gizlet OS: cannot mount boot partition, no gizlet.log'; exit 0; }
         "$1" > "$dir/$2.new" 2>&1
         mv "$dir/$2.new" "$dir/$2"
-        sync
+        sync -f "$dir"
         umount "$dir"
     ) 9> /run/gizlet-bootfs.lock
 }
@@ -35,7 +35,10 @@ redact_secrets() {
 
 diag_summary() {
     os_ver=''
-    if [ -x /usr/lib/gizlet/launcher/bin/cli ]; then
+    if [ -r /run/gizlet-factory-version ]; then
+        IFS= read -r fver < /run/gizlet-factory-version || fver=''
+        [ -n "$fver" ] && os_ver="Gizlet OS v$fver"
+    elif [ -x /usr/lib/gizlet/launcher/bin/cli ]; then
         fver=$(/usr/lib/gizlet/launcher/bin/cli ota factory-version 2>/dev/null | head -n 1)
         [ -n "$fver" ] && os_ver="Gizlet OS v$fver"
     fi

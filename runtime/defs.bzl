@@ -115,7 +115,7 @@ def _gizlet_runtime_impl(ctx):
     out = ctx.outputs.out
     inputs = {
         ctx.file._script: "build_runtime.sh",
-        ctx.file._run: "gizlet-run",
+        ctx.file._run: "gizlet-run.c",
         ctx.file._gl_info: "gl-info.c",
         ctx.file._vk_info: "vk-info.c",
         ctx.file._font_builder: "build_fonts.py",
@@ -169,7 +169,7 @@ gizlet_runtime = rule(
         "_vk_info": attr.label(default = Label(":vk-info.c"), allow_single_file = True),
         "_font_builder": attr.label(default = Label(":build_fonts.py"), allow_single_file = True),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
-        "_run": attr.label(default = Label(":gizlet-run"), allow_single_file = True),
+        "_run": attr.label(default = Label(":gizlet-run.c"), allow_single_file = True),
         "_script": attr.label(default = Label(":build_runtime.sh"), allow_single_file = True),
     },
 )

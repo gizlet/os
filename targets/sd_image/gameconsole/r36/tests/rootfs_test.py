@@ -231,7 +231,7 @@ def main():
     for setting in ('ATTRS{name}=="gpio-keys-vol"', 'SYMLINK+="input/gizlet-volume-keys"'):
         assert setting in rule, f"R36S volume keys lack {setting}"
     assert "SYSTEMD_WANTS" not in rule, "the volume keys start no unit of their own"
-    assert "pcm_substreams=2" in (root / "usr/lib/modprobe.d/gizlet-cast.conf").read_text(), "a loopback substream for the Bluetooth bridge"
+    assert "pcm_substreams=3" in (root / "usr/lib/modprobe.d/gizlet-cast.conf").read_text(), "a loopback substream for the Bluetooth bridge"
     assert (root / "usr/bin/alsaloop").stat().st_mode & 0o111, "alsaloop bridges a Bluetooth speaker"
     audio = (units / "gizlet-audio-jack.service.d/r36s.conf").read_text()
     for setting in ("GIZLET_AUDIO_CONTROL=Playback Mux", "GIZLET_AUDIO_HEADPHONE=HP", "GIZLET_AUDIO_SPEAKER=SPK"):
@@ -241,11 +241,29 @@ def main():
     assert (root / "usr/lib/systemd/logind.conf.d/gizlet.conf").is_file(), "gizlet-power handles the power key"
     rate = (root / "usr/lib/tmpfiles.d/gizlet-cpufreq.conf").read_text()
     assert "w /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us - - - - 10000" in rate, "schedutil rate limit"
-    # bluetoothd and bluealsa start when a USB controller appears (udev pulls in bluetooth.target).
+    # bluetoothd, bluealsa and gizlet-bt-remote start when a USB controller appears (udev pulls in bluetooth.target).
     assert (systemd / "bluetooth.target.wants/bluetooth.service").is_symlink(), "bluetooth.service is enabled"
     assert (systemd / "bluetooth.target.wants/bluealsa.service").is_symlink(), "bluealsa.service is enabled"
+    assert (systemd / "bluetooth.target.wants/gizlet-bt-remote.service").is_symlink(), "gizlet-bt-remote.service is enabled"
+    assert not (systemd / "multi-user.target.wants/gizlet-bt-remote.service").is_symlink(), "gizlet-bt-remote starts on bluetooth.target"
     assert not (systemd / "bluetooth.target.wants/bluealsa-aplay.service").is_symlink(), "bluealsa-aplay.service is disabled"
     assert not (systemd / "multi-user.target.wants/bluealsa-aplay.service").is_symlink(), "bluealsa-aplay.service is disabled"
+    bt_main_conf = (root / "etc/bluetooth/main.conf").read_text()
+    for setting in (
+        "AutoEnable = true",
+        "FastConnectable = true",
+        "Privacy = device",
+        "JustWorksRepairing = never",
+        "MinConnectionInterval = 7",
+        "MaxConnectionInterval = 9",
+        "ConnectionLatency = 0",
+    ):
+        assert setting in bt_main_conf, f"/etc/bluetooth/main.conf lacks {setting}"
+    bt_input_conf = (root / "etc/bluetooth/input.conf").read_text()
+    for setting in ("UserspaceHID = true", "IdleTimeout = 0"):
+        assert setting in bt_input_conf, f"/etc/bluetooth/input.conf lacks {setting}"
+    bt_remote_unit = (units / "gizlet-bt-remote.service").read_text()
+    assert "ExecStart=/usr/bin/gizlet bt-remote serve" in bt_remote_unit, bt_remote_unit
     bluealsa_dropin = (root / "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf").read_text()
     assert "ExecStart=/usr/bin/bluealsa -S -p a2dp-source" in bluealsa_dropin, bluealsa_dropin
     assert "a2dp-sink" not in bluealsa_dropin, bluealsa_dropin
@@ -259,7 +277,7 @@ def main():
     assert "options aic_load_fw aic_fw_path=/lib/firmware/aic8800" in aic_conf, aic_conf
     assert "options aic8800_fdrv ps_on=0 use_2040=0" in aic_conf, aic_conf
     cast_modprobe = (root / "usr/lib/modprobe.d/gizlet-cast.conf").read_text()
-    assert "options snd-aloop index=4 pcm_substreams=1" in cast_modprobe, cast_modprobe
+    assert "options snd-aloop index=4 pcm_substreams=2" in cast_modprobe, cast_modprobe
     castd_unit = (units / "gizlet-castd.service").read_text()
     assert "ExecStart=/usr/lib/gizlet/launcher-release start --castd" in castd_unit, castd_unit
     assert "Nice=10" in castd_unit, castd_unit
@@ -275,8 +293,15 @@ def main():
     # systemd-resolved starts with iwd, not beside the data mount at boot.
     for link in ("sysinit.target.wants/systemd-resolved.service", "dbus-org.freedesktop.resolve1.service"):
         assert not os.path.lexists(systemd / link), f"systemd-resolved is enabled ({link})"
-    assert "Wants=systemd-resolved.service" in (root / "usr/lib/systemd/system/iwd.service.d/gizlet.conf").read_text(), \
-        "iwd.service starts systemd-resolved"
+    iwd_dropin = (root / "usr/lib/systemd/system/iwd.service.d/gizlet.conf").read_text()
+    assert "Wants=systemd-resolved.service" in iwd_dropin, "iwd.service starts systemd-resolved"
+    assert "TimeoutStopSec=15" in iwd_dropin, "iwd.service caps stop wait"
+    iwd_main = (root / "etc/iwd/main.conf").read_text()
+    for setting in ("EnableNetworkConfiguration=true", "UseDefaultInterface=true", "InitialTimeout=5"):
+        assert setting in iwd_main, f"/etc/iwd/main.conf lacks {setting}"
+    wlan_link = (root / "usr/lib/systemd/network/70-gizlet-wlan.link").read_text()
+    for setting in ("Type=wlan", "NamePolicy=keep kernel"):
+        assert setting in wlan_link, f"70-gizlet-wlan.link lacks {setting}"
     # It answers for the hostname by mDNS, which gizlet-hostname.service sets at
     # boot and when udev adds a network adapter.
     assert "MulticastDNS=yes" in (root / "usr/lib/systemd/resolved.conf.d/gizlet.conf").read_text(), "mDNS is on"

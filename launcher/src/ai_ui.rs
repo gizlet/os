@@ -4,8 +4,10 @@
 use gizlet_launcher::ai::{check::Clip, AiSettings};
 use gizlet_launcher::settings::Language;
 use gizlet_launcher::store::{Error, Store};
+use gizlet_launcher::BgWriter;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 
 /// How long the site's answer about the provider is shown before asking again.
 const RECHECK_SECONDS: f64 = 60.0;
@@ -35,10 +37,11 @@ pub struct AiUi {
     pub failure: Option<String>,
     /// The test's speech, for the main loop to play.
     clip: Option<Clip>,
+    writer: Option<Arc<BgWriter>>,
 }
 
 impl AiUi {
-    pub fn new(prefix: PathBuf) -> AiUi {
+    pub fn with_writer(prefix: PathBuf, writer: Option<Arc<BgWriter>>) -> AiUi {
         AiUi {
             enabled: AiSettings::load(&prefix).enabled,
             prefix,
@@ -49,11 +52,18 @@ impl AiUi {
             testing: None,
             failure: None,
             clip: None,
+            writer,
         }
     }
 
     pub fn set_enabled(&mut self, enabled: bool) -> std::io::Result<()> {
-        AiSettings { enabled }.save(&self.prefix)?;
+        let settings = AiSettings { enabled };
+        if let Some(writer) = &self.writer {
+            let bytes = serde_json::to_vec(&settings)?;
+            writer.write_atomic(AiSettings::path(&self.prefix), bytes);
+        } else {
+            settings.save(&self.prefix)?;
+        }
         self.enabled = enabled;
         Ok(())
     }

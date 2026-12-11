@@ -21,6 +21,7 @@ mod app;
 mod cast_ui;
 mod clock;
 mod frame_log;
+mod fs_watch;
 mod i18n;
 mod input;
 mod keyboard;
@@ -47,8 +48,9 @@ use std::ffi::CString;
 const KMS: bool = cfg!(feature = "gizlet-os");
 /// Frames per second while anything moves; controls are polled as often when idle.
 const ACTIVE_FPS: i32 = 60;
-/// After the boot splash, the first frames fade in from black over this long.
-const BOOT_FADE_SECONDS: f64 = 0.22;
+/// After the boot splash finishes its 260 ms fade-out, Frame 0 fades in smoothly
+/// over this long (GPU textures and icons are already uploaded during the splash).
+const BOOT_FADE_SECONDS: f64 = 0.12;
 /// The focus pulses this long after the last input, then fades out.
 const PULSE_FOR_SECONDS: f64 = 3.0;
 const PULSE_FADE_SECONDS: f32 = 1.0;
@@ -95,8 +97,9 @@ fn main() {
         // Older base systems start the system UI service as the volume keys' listener.
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         Some("--volume-keys") if args.len() == 2 => {
-            if let Err(error) = system::volume_keys::listen(&args[1]) {
-                eprintln!("volume keys: {error}");
+            let device = Some(args[1].as_str()).filter(|d| *d != "-");
+            if let Err(error) = sysui::service::run(device) {
+                eprintln!("system ui: {error}");
                 std::process::exit(1);
             }
             return;
@@ -115,6 +118,14 @@ fn main() {
     // At boot the splash still holds the LCD. Connecting before the pid file
     // appears tells it a Launcher that knows the handoff is starting.
     let boot_splash = if KMS { Splash::connect(std::path::Path::new(splash::SOCKET)) } else { None };
+    if KMS {
+        // Set before spawning any worker threads so raylib silences noisy FONT/TEXTURE
+        // UART logs and (when a splash runs) defers drmModeSetCrtc until Frame 0 swap.
+        std::env::set_var("GIZLET_QUIET_LOGS", "1");
+        if boot_splash.is_some() {
+            std::env::set_var("GIZLET_DEFER_CRTC", "1");
+        }
+    }
     let pid_file = KMS.then(|| std::fs::write(apps::LAUNCHER_PID, format!("{}\n", std::process::id())).is_ok());
     run(release, boot_splash);
     if pid_file == Some(true) {
@@ -173,7 +184,7 @@ fn window_size() -> (i32, i32) {
 }
 
 /// Phosphor icon codepoints used on Home and Settings when Gizlet Sans is active.
-const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e0da}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e2d8}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e470}\u{e472}\u{e4c2}\u{e4c4}\u{e4ea}\u{e610}\u{e956}\u{ea08}\u{ea5e}\u{eae8}\u{edde}";
+const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e0da}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e2d8}\u{e2fa}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e470}\u{e472}\u{e4c2}\u{e4c4}\u{e4ea}\u{e4ec}\u{e4ee}\u{e4f0}\u{e610}\u{e956}\u{ea08}\u{ea5e}\u{eae8}\u{edde}";
 
 /// Every interface string in the current language, so the first frames need no atlas rebuild.
 /// Timezone names are omitted from cold seed and added incrementally on demand when opened.
@@ -221,20 +232,15 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             glfwInitHint(0x0005_1002, 0);
         }
     }
-    // The splash ends into black before the display opens; Home then fades in.
+    // With GIZLET_DEFER_CRTC=1 on KMS, InitWindow + EGL + fonts + ShapeAtlas +
+    // TileMasks + visible Home icons all initialize while gizlet-splash keeps
+    // animating on /dev/fb0; we signal finish only once GPU textures are ready.
     let mut boot_fade = boot_splash.is_some();
-    if let Some(boot_splash) = boot_splash {
-        if !boot_splash.finish(splash::FINISH_WAIT) {
-            println!("Gizlet launcher: the boot splash did not finish in time");
-        }
-    }
-    if let Some(log) = frame_log.as_mut() {
-        log.mark_splash_wait();
-    }
     let mut boot_fade_started = None;
     unsafe {
-        // On the card raylib's display warnings go to the boot logs; on a
-        // computer only errors, as fonts warn about glyph sizes.
+        // On the card raylib's DISPLAY/DRM/EGL/ERROR logs go to the boot logs
+        // (routine FONT/TEXTURE chatter is filtered by GIZLET_QUIET_LOGS=1); on
+        // a computer only errors, as fonts warn about glyph sizes.
         let level = if KMS { ffi::TraceLogLevel::LOG_INFO } else { ffi::TraceLogLevel::LOG_ERROR };
         ffi::SetTraceLogLevel(level as i32);
         ffi::SetConfigFlags(flags);
@@ -257,6 +263,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     }
 
     let mut fonts = Fonts::new(seed(&app).iter().map(String::as_str));
+    fonts.set_cache_dir(apps::prefix().join("device/cache/launcher/fonts-v1"));
     if fonts.has_phosphor() {
         fonts.ensure(PHOSPHOR_SEED);
     }
@@ -270,12 +277,30 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     if let Some(log) = frame_log.as_mut() {
         log.mark_fonts();
     }
+    let mut boot_splash = boot_splash;
+    let splash_finishing = boot_splash.as_mut().is_some_and(Splash::begin_finish);
+    if boot_splash.is_some() {
+        // Overlap GPU icon/FBO prewarm + input/audio init with gizlet-splash's
+        // 260 ms Beat 3 fade-to-black (CRTC stays deferred until Frame 0).
+        let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { ZOOM };
+        painter.zoom = landscape_zoom(zoom);
+        painter.resize();
+        ui.prewarm_for_boot(&mut painter, &mut app);
+    }
     let mut controls = input::Controls::default();
-    app.swap_ab_hints = controls.swap_ab_hints(app.settings.swap_ab);
+    app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-    let volume_feedback = system::volume_keys::feedback_socket().ok();
+    let volume_feedback = gizlet_launcher::volume_keys::feedback_socket().ok();
     let mut player = sound::Player::default();
     let mut speech = Speech::default();
+    if let Some(boot_splash) = boot_splash {
+        if splash_finishing && !boot_splash.wait_finish(splash::FINISH_WAIT) {
+            println!("Gizlet launcher: the boot splash did not finish in time");
+        }
+    }
+    if let Some(log) = frame_log.as_mut() {
+        log.mark_splash_wait();
+    }
     // After an update selects this Launcher, boot may have run an older CLI
     // that did not start the AI gateway or Remote Connection.
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
@@ -285,6 +310,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         }
         if let Err(error) = gizlet_launcher::remote::ensure_running(&apps::prefix()) {
             eprintln!("Gizlet launcher: cannot start Remote Connection: {error}");
+        }
+        if gizlet_launcher::bluetooth::has_adapter() {
+            if let Err(error) = gizlet_launcher::bt_remote::ensure_running(&apps::prefix()) {
+                eprintln!("Gizlet launcher: cannot start Bluetooth remote service: {error}");
+            }
         }
     });
     let mut script = script::Script::from_env();
@@ -296,8 +326,20 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     let mut drawn: Option<(f64, u64, Option<i64>)> = None;
     let mut settling = false;
     let mut home_released = !KMS;
+    let mut ota_confirm_rx: Option<std::sync::mpsc::Receiver<bool>> = None;
 
     while !app.can_leave() || !unsafe { ffi::WindowShouldClose() } {
+        if let Some(rx) = &ota_confirm_rx {
+            match rx.try_recv() {
+                Ok(true) => {
+                    ota_confirm_rx = None;
+                    app.refresh_installed_ota();
+                }
+                Ok(false) => std::process::exit(1),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => ota_confirm_rx = None,
+            }
+        }
         let mut timer = frame_log.is_some().then(frame_log::FrameTimer::start);
         // Measured here rather than by raylib, which counts drawn frames only.
         let now = unsafe { ffi::GetTime() };
@@ -308,7 +350,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { ZOOM };
         painter.zoom = landscape_zoom(zoom);
         painter.resize();
-        let (mut input, mut pad) = controls.read(dt, app.time, app.text_input_active(), app.settings.swap_ab);
+        let (mut input, mut pad) = controls.read(dt, app.time, app.settings.swap_ab);
         home_released |= !pad.down(input::Button::Home);
         if !home_released {
             input.pressed.retain(|action| *action != input::Action::Home);
@@ -317,7 +359,14 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             t.mark_input();
         }
         if frame % 30 == 0 {
-            app.gamepads = controls.gamepads();
+            let gamepads = controls.gamepads();
+            if gamepads != app.gamepads {
+                app.gamepads = gamepads;
+                app.revision += 1;
+            }
+            // On Linux, `FsWatcher` uses inotify with zero idle wakeups; on non-Linux,
+            // trigger a check on the single resident watcher thread (0 thread spawns).
+            #[cfg(not(target_os = "linux"))]
             app.refresh_apps_async();
             // `gizlet start` asks over ssh: the start script runs the app next.
             if KMS && app.can_leave() && std::path::Path::new(apps::LAUNCH_REQUEST).exists() {
@@ -340,18 +389,18 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         if !app.update(&input, dt) {
             break;
         }
-        app.swap_ab_hints = controls.swap_ab_hints(app.settings.swap_ab);
+        app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-        if let Some(step) = volume_feedback.as_ref().and_then(system::volume_keys::latest_step) {
+        if let Some(step) = volume_feedback.as_ref().and_then(gizlet_launcher::volume_keys::latest_step) {
             app.hardware_volume(step);
         }
         let sounds = app.take_sounds();
         if let Some(clip) = app.take_clip() {
-            if !speech.play(&mut player, clip) {
-                app.speaker_busy();
-            }
+            speech.play(&mut player, clip);
         }
-        speech.tick();
+        if speech.tick() == Some(false) {
+            app.speaker_busy();
+        }
         // While speech holds the audio device, skip interface sounds so the
         // background audio worker does not touch raylib's audio state.
         if !speech.active() {
@@ -443,15 +492,25 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         }
         if KMS && first_draw {
             if std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok() {
-                let confirmed = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot")
-                    .arg("confirm")
-                    .status()
-                    .is_ok_and(|status| status.success());
-                if !confirmed {
-                    std::process::exit(1);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let confirm = move || {
+                    let confirmed = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot")
+                        .arg("confirm")
+                        .status()
+                        .is_ok_and(|status| status.success());
+                    if confirmed {
+                        // The system update is installed: desktop Launchers read what runs now.
+                        gizlet_launcher::inbox::describe_device(&apps::prefix());
+                    }
+                    confirmed
+                };
+                match std::thread::Builder::new().name("ota-confirm".into()).spawn(move || {
+                    let _ = tx.send(confirm());
+                }) {
+                    Ok(_) => ota_confirm_rx = Some(rx),
+                    Err(_) if !confirm() => std::process::exit(1),
+                    Err(_) => {}
                 }
-                // The system update is installed: desktop Launchers read what runs now.
-                gizlet_launcher::inbox::describe_device(&apps::prefix());
             }
             app.load_update_status();
         }
@@ -464,6 +523,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
                     ffi::UnloadImage(image);
                 }
             }
+        }
+    }
+    if let Some(rx) = ota_confirm_rx {
+        if rx.recv() == Ok(false) {
+            std::process::exit(1);
         }
     }
     if KMS && std::path::Path::new(apps::LAUNCH_REQUEST).is_file() {
@@ -502,71 +566,116 @@ struct ReturnState {
     scroll: ui::ReturnScroll,
 }
 
-/// The AI test's speech, played on raylib's audio device while interface sounds
-/// are paused so `rayui::platform::sound::Player`'s background worker never
-/// races on audio device open/close.
+/// The AI test's speech, played on a background audio thread so `InitAudioDevice`
+/// (85 ms) and `CloseAudioDevice` never stall the UI thread. Ownership of the
+/// previous [`sound::Player`] is handed to the worker so it shuts down cleanly
+/// before raylib's audio device is touched.
 #[derive(Default)]
 struct Speech {
-    sound: Option<ffi::Sound>,
-    owned_device: bool,
+    done: Option<std::sync::mpsc::Receiver<bool>>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Speech {
-    /// Starts playing `clip`; false when the device cannot be opened.
-    fn play(&mut self, player: &mut sound::Player, clip: gizlet_launcher::ai::check::Clip) -> bool {
+    /// Starts playing `clip` off the UI thread.
+    fn play(&mut self, player: &mut sound::Player, clip: gizlet_launcher::ai::check::Clip) {
         self.stop();
-        // Shut down the background UI sound worker before touching raylib's
-        // audio device from the main thread.
-        *player = sound::Player::default();
-        let already_ready = unsafe { ffi::IsAudioDeviceReady() };
-        if !already_ready {
-            unsafe { ffi::InitAudioDevice() };
+        // Hand the UI sound worker to the speech thread so its shutdown and
+        // `InitAudioDevice()` never block the UI loop.
+        let prev_player = std::mem::take(player);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = std::sync::Arc::clone(&cancel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("ai-speech".into())
+            .spawn(move || {
+                drop(prev_player);
+                let already_ready = unsafe { ffi::IsAudioDeviceReady() };
+                if !already_ready {
+                    unsafe { ffi::InitAudioDevice() };
+                }
+                if !unsafe { ffi::IsAudioDeviceReady() } {
+                    let _ = tx.send(false);
+                    return;
+                }
+                let owned_device = !already_ready;
+                let mut samples = clip.samples;
+                let wave = ffi::Wave {
+                    frameCount: (samples.len() / usize::from(clip.channels.max(1))) as u32,
+                    sampleRate: clip.rate,
+                    sampleSize: 16,
+                    channels: u32::from(clip.channels),
+                    data: samples.as_mut_ptr().cast(),
+                };
+                // raylib copies the samples into its own buffer.
+                let sound = unsafe { ffi::LoadSoundFromWave(wave) };
+                unsafe { ffi::PlaySound(sound) };
+                while !worker_cancel.load(std::sync::atomic::Ordering::Acquire)
+                    && unsafe { ffi::IsSoundPlaying(sound) }
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                unsafe {
+                    ffi::StopSound(sound);
+                    ffi::UnloadSound(sound);
+                }
+                if owned_device {
+                    unsafe { ffi::CloseAudioDevice() };
+                }
+                let _ = tx.send(true);
+            });
+        match handle {
+            Ok(worker) => {
+                self.done = Some(rx);
+                self.cancel = Some(cancel);
+                self.worker = Some(worker);
+            }
+            Err(_) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let _ = tx.send(false);
+                self.done = Some(rx);
+            }
         }
-        if !unsafe { ffi::IsAudioDeviceReady() } {
-            return false;
-        }
-        self.owned_device = !already_ready;
-        let mut samples = clip.samples;
-        let wave = ffi::Wave {
-            frameCount: (samples.len() / usize::from(clip.channels.max(1))) as u32,
-            sampleRate: clip.rate,
-            sampleSize: 16,
-            channels: u32::from(clip.channels),
-            data: samples.as_mut_ptr().cast(),
-        };
-        // raylib copies the samples into its own buffer.
-        let sound = unsafe { ffi::LoadSoundFromWave(wave) };
-        unsafe { ffi::PlaySound(sound) };
-        self.sound = Some(sound);
-        true
     }
 
     fn active(&self) -> bool {
-        self.sound.is_some()
+        self.done.is_some()
     }
 
-    fn playing(&self) -> bool {
-        self.sound.is_some_and(|sound| unsafe { ffi::IsSoundPlaying(sound) })
-    }
-
-    /// Frees the speech once it has played.
-    fn tick(&mut self) {
-        if self.sound.is_some() && !self.playing() {
-            self.stop();
+    /// Polls the background speech worker. Returns `Some(true)` on normal finish,
+    /// `Some(false)` if the audio device could not be opened, or `None` while active/idle.
+    fn tick(&mut self) -> Option<bool> {
+        let rx = self.done.as_ref()?;
+        match rx.try_recv() {
+            Ok(ok) => {
+                self.done = None;
+                self.cancel = None;
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
+                Some(ok)
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.done = None;
+                self.cancel = None;
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
+                Some(false)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
         }
     }
 
     fn stop(&mut self) {
-        if let Some(sound) = self.sound.take() {
-            unsafe {
-                ffi::StopSound(sound);
-                ffi::UnloadSound(sound);
-            }
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
         }
-        if self.owned_device {
-            unsafe { ffi::CloseAudioDevice() };
-            self.owned_device = false;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
+        self.done = None;
     }
 }
 

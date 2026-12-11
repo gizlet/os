@@ -30,6 +30,13 @@ const KILL_AFTER: Duration = Duration::from_secs(3);
 const INPUT_WAIT: Duration = Duration::from_millis(20);
 /// `BTN_MODE`, the R36S's FN key and a gamepad's Guide button.
 const HOME: u16 = 0x13c;
+/// `KEY_HOMEPAGE`, emitted by Xbox BLE and some standard BLE gamepads as Guide.
+const HOMEPAGE: u16 = 172;
+const KEY_A: u16 = 30;
+const BTN_SOUTH: u16 = 0x130;
+const BTN_THUMBR: u16 = 0x13e;
+const BTN_DPAD_UP: u16 = 0x220;
+const BTN_DPAD_RIGHT: u16 = 0x223;
 
 #[cfg(target_os = "linux")]
 const FOREGROUND_LOCK: &str = "GIZLET_SUPERVISOR_LOCK";
@@ -112,6 +119,26 @@ impl Exit {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct PidFd(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl PidFd {
+    fn open(pid: u32) -> Option<Self> {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+        (fd >= 0).then(|| Self(fd as libc::c_int))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PidFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { libc::close(self.0) };
+        }
+    }
+}
+
 /// Runs `cmd` until it exits, ending it when the player asks.
 ///
 /// The app gets a process group of its own, in the terminal's foreground,
@@ -133,6 +160,7 @@ pub enum Outcome {
     Ended(ExitStatus),
     /// It ended after coming back from the background; its status went to
     /// the supervisor that started it.
+    #[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
     EndedAway,
     /// It went to the background and keeps running.
     Background,
@@ -149,7 +177,7 @@ pub fn run_app(id: &str, cmd: &mut Command) -> io::Result<Outcome> {
 enum Running {
     Child(Child),
     #[cfg(target_os = "linux")]
-    Attached { pid: u32, pidfd: Option<File> },
+    Attached { pid: u32, pidfd: Option<PidFd> },
 }
 
 impl Running {
@@ -169,7 +197,7 @@ impl Running {
             Running::Attached { pid, pidfd } => {
                 let ended = match pidfd {
                     Some(fd) => {
-                        let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                        let mut poll = libc::pollfd { fd: fd.0, events: libc::POLLIN, revents: 0 };
                         (unsafe { libc::poll(&mut poll, 1, 0) }) > 0
                     }
                     None => (unsafe { libc::kill(*pid as libc::pid_t, 0) }) != 0,
@@ -200,7 +228,7 @@ fn supervise(cmd: &mut Command, id: Option<&str>) -> io::Result<Outcome> {
     let foreground = Foreground::new(cmd)?;
     let _terminal = Terminal;
     let mut pad = pad::Pad::open();
-    let mut exit = Exit { armed: !pad.wait(Duration::ZERO).down };
+    let mut exit = Exit { armed: !pad.wait(Duration::ZERO, None).down };
     let mut control = id.and_then(system_ui::Control::connect);
     let resumed = match (&mut control, id) {
         (Some(control), Some(id)) => control.resume(id),
@@ -211,13 +239,26 @@ fn supervise(cmd: &mut Command, id: Option<&str>) -> io::Result<Outcome> {
         Some(pid) => {
             eprintln!("gizlet: {} comes back from the background", id.unwrap_or_default());
             give_terminal(pid);
-            Running::Attached { pid, pidfd: pidfd_open(pid) }
+            Running::Attached { pid, pidfd: PidFd::open(pid) }
         }
         _ => {
             let mut scoped = id.and_then(|id| system_ui::scoped(id, cmd));
             Running::Child(spawn(scoped.as_mut().unwrap_or(cmd))?)
         }
     };
+    // The pad's wait also wakes the moment the app exits.
+    #[cfg(target_os = "linux")]
+    let own_pidfd = match &running {
+        Running::Child(child) => PidFd::open(child.id()),
+        Running::Attached { .. } => None,
+    };
+    #[cfg(target_os = "linux")]
+    let exit_fd = match &running {
+        Running::Attached { pidfd, .. } => pidfd.as_ref().map(|p| p.0),
+        Running::Child(_) => own_pidfd.as_ref().map(|p| p.0),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let exit_fd: Option<i32> = None;
     let mut owns_fn = false;
     if let (Some(c), Some(id)) = (&mut control, id) {
         owns_fn = c.register(id, running.id());
@@ -229,7 +270,10 @@ fn supervise(cmd: &mut Command, id: Option<&str>) -> io::Result<Outcome> {
         if let Some(outcome) = running.try_wait()? {
             break outcome;
         }
-        let home = pad.wait(INPUT_WAIT);
+        let home = pad.wait(INPUT_WAIT, exit_fd);
+        if let Some(outcome) = running.try_wait()? {
+            break outcome;
+        }
         let mut asked = false;
         if let Some(c) = &mut control {
             match c.poll() {
@@ -287,13 +331,6 @@ fn exit_status(code: i32) -> ExitStatus {
 #[cfg(not(unix))]
 fn exit_status(_code: i32) -> ExitStatus {
     Command::new("cmd").arg("/C").arg("exit 0").status().expect("cmd")
-}
-
-#[cfg(target_os = "linux")]
-fn pidfd_open(pid: u32) -> Option<File> {
-    use std::os::fd::FromRawFd;
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-    (fd >= 0).then(|| unsafe { File::from_raw_fd(fd as i32) })
 }
 
 /// Makes PID's group the terminal's foreground, as a spawned app's is.
@@ -433,6 +470,7 @@ mod system_ui {
 mod system_ui {
     use std::process::Command;
 
+    #[allow(dead_code)]
     pub enum Said {
         Nothing,
         Exit,
@@ -520,17 +558,23 @@ fn signal_pid_group(pid: u32, signal: Signal) -> bool {
 }
 
 /// After the entry exits: ends what is left of its group, with SIGTERM, then
-/// SIGKILL once `KILL_AFTER` has passed since the first SIGTERM.
+/// SIGKILL once `KILL_AFTER` has passed since the first SIGTERM. Checks liveness
+/// immediately and backs off 5 → 10 → 20 ms to return to the Launcher fast.
 fn end_pid_group(pid: u32, termed: Option<Instant>) {
     if !signal_pid_group(pid, Signal::Term) {
         return;
     }
+    if !alive(pid) {
+        return;
+    }
     let deadline = termed.unwrap_or_else(Instant::now) + KILL_AFTER;
+    let mut backoff_ms: u64 = 5;
     while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(backoff_ms));
         if !alive(pid) {
             return;
         }
+        backoff_ms = (backoff_ms * 2).min(20);
     }
     signal_pid_group(pid, Signal::Kill);
 }
@@ -559,84 +603,139 @@ fn take_terminal() {
     }
 }
 
+fn bit_set(bits: &[u8], code: u16) -> bool {
+    let idx = code as usize;
+    bits.get(idx / 8).is_some_and(|b| b & (1 << (idx % 8)) != 0)
+}
+
+/// Whether an input device's `EV_KEY` capability bitmap represents a gamepad
+/// (has gamepad face/D-pad buttons and lacks alphabetic `KEY_A`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_gamepad_evbit(cap_bits: &[u8]) -> bool {
+    !bit_set(cap_bits, KEY_A)
+        && ((BTN_SOUTH..=BTN_THUMBR).any(|b| bit_set(cap_bits, b))
+            || (BTN_DPAD_UP..=BTN_DPAD_RIGHT).any(|b| bit_set(cap_bits, b)))
+}
+
 /// Whether Home is down in an `EVIOCGKEY` bitmap: one bit per key code.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn home_in_keys(bits: &[u8]) -> bool {
-    let code = HOME as usize;
-    bits.get(code / 8).is_some_and(|b| b & (1 << (code % 8)) != 0)
+fn home_in_keys(bits: &[u8], homepage_is_home: bool) -> bool {
+    bit_set(bits, HOME) || (homepage_is_home && bit_set(bits, HOMEPAGE))
 }
 
 /// Whether an input event is a Home press; key repeats and releases are not.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn presses_home(kind: u16, code: u16, value: i32) -> bool {
+fn presses_home(kind: u16, code: u16, value: i32, homepage_is_home: bool) -> bool {
     const EV_KEY: u16 = 1;
-    kind == EV_KEY && code == HOME && value == 1
+    kind == EV_KEY && value == 1 && (code == HOME || (homepage_is_home && code == HOMEPAGE))
 }
 
 #[cfg(target_os = "linux")]
 mod pad {
-    //! Every `/dev/input/event*` device, read for Home presses and asked
-    //! which buttons it holds down (`EVIOCGKEY`). An app that grabs a device
-    //! takes its events, so a tap shorter than the state polling interval
-    //! may be missed on that device. Devices are rescanned every two seconds
-    //! for hotplug.
+    //! `/dev/input/event*` devices capable of reporting `BTN_MODE` (Home), read
+    //! for Home presses and asked which buttons they hold down (`EVIOCGKEY`).
+    //! `/dev/input` directory `(mtime, ino)` is cached so gameplay incurs zero
+    //! periodic directory scans or unrelated `event*` opens; hotplug events
+    //! bump `/dev/input`'s mtime and trigger an immediate targeted rescan.
     use super::Home;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::PathBuf;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     const KEY_BYTES: usize = 0x300 / 8;
     /// `EVIOCGKEY(len)`: `_IOC(_IOC_READ, 'E', 0x18, len)`.
     const EVIOCGKEY: libc::c_ulong = (2 << 30) | ((KEY_BYTES as libc::c_ulong) << 16) | (0x45 << 8) | 0x18;
+    /// `EVIOCGBIT(EV_KEY, len)`: `_IOC(_IOC_READ, 'E', 0x20 + 1, len)`.
+    const EVIOCGBIT_KEY: libc::c_ulong = (2 << 30) | ((KEY_BYTES as libc::c_ulong) << 16) | (0x45 << 8) | 0x21;
+
+    fn dir_stamp() -> Option<(SystemTime, u64)> {
+        let meta = std::fs::metadata("/dev/input").ok()?;
+        Some((meta.modified().ok()?, meta.ino()))
+    }
+
+    /// Returns `Some(homepage_is_home)` for input nodes able to emit Home
+    /// (`BTN_MODE`, or `KEY_HOMEPAGE` when `EV_KEY` capabilities look like a gamepad).
+    fn home_device_caps(fd: libc::c_int) -> Option<bool> {
+        let mut bits = [0u8; KEY_BYTES];
+        let rc = unsafe { libc::ioctl(fd, EVIOCGBIT_KEY as _, bits.as_mut_ptr()) };
+        if rc < 0 {
+            return None;
+        }
+        let homepage_is_home = super::is_gamepad_evbit(&bits);
+        super::home_in_keys(&bits, homepage_is_home).then_some(homepage_is_home)
+    }
 
     #[derive(Default)]
     pub struct Pad {
-        devices: HashMap<PathBuf, File>,
+        devices: HashMap<PathBuf, (File, bool)>,
+        ignored: HashSet<PathBuf>,
+        dir_stamp: Option<(SystemTime, u64)>,
         scanned: Option<Instant>,
     }
 
     impl Pad {
         pub fn open() -> Pad {
             let mut pad = Pad::default();
-            pad.scan();
+            pad.scan(true);
             pad
         }
 
-        fn scan(&mut self) {
+        fn scan(&mut self, force: bool) {
             self.scanned = Some(Instant::now());
+            let stamp = dir_stamp();
+            if !force && stamp.is_some() && stamp == self.dir_stamp {
+                return;
+            }
+            self.dir_stamp = stamp;
+            self.ignored.clear();
             self.devices.retain(|path, _| path.exists());
             let Ok(dir) = std::fs::read_dir("/dev/input") else { return };
             for e in dir.flatten() {
                 let path = e.path();
-                if e.file_name().to_string_lossy().starts_with("event") && !self.devices.contains_key(&path) {
-                    if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path) {
-                        self.devices.insert(path, file);
+                if !e.file_name().to_string_lossy().starts_with("event")
+                    || self.devices.contains_key(&path)
+                    || self.ignored.contains(&path)
+                {
+                    continue;
+                }
+                if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path) {
+                    if let Some(homepage_is_home) = home_device_caps(file.as_raw_fd()) {
+                        self.devices.insert(path, (file, homepage_is_home));
+                    } else {
+                        self.ignored.insert(path);
                     }
                 }
             }
         }
 
-        /// Waits up to `timeout` for input, then returns what Home did on
-        /// any device.
-        pub fn wait(&mut self, timeout: Duration) -> Home {
-            let mut fds: Vec<libc::pollfd> =
-                self.devices.values().map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
+        /// Waits up to `timeout` for input or child exit (`exit_fd`), then
+        /// returns what Home did on any Home-capable device.
+        pub fn wait(&mut self, timeout: Duration, exit_fd: Option<libc::c_int>) -> Home {
+            let mut fds: Vec<libc::pollfd> = Vec::with_capacity(self.devices.len() + usize::from(exit_fd.is_some()));
+            for (f, _) in self.devices.values() {
+                fds.push(libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            }
+            if let Some(pfd) = exit_fd {
+                fds.push(libc::pollfd { fd: pfd, events: libc::POLLIN, revents: 0 });
+            }
             if fds.is_empty() {
-                std::thread::sleep(timeout);
+                if !timeout.is_zero() {
+                    std::thread::sleep(timeout);
+                }
             } else {
                 unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout.as_millis() as libc::c_int) };
             }
             if self.scanned.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-                self.scan();
+                self.scan(false);
             }
             let mut home = Home::default();
             let mut gone = Vec::new();
-            for (path, file) in &self.devices {
+            for (path, (file, homepage_is_home)) in &self.devices {
                 let fd = file.as_raw_fd();
-                match pressed(fd) {
+                match pressed(fd, *homepage_is_home) {
                     Some(pressed) => home.pressed |= pressed,
                     None => {
                         gone.push(path.clone());
@@ -648,10 +747,13 @@ mod pad {
                     gone.push(path.clone());
                     continue;
                 }
-                home.down |= super::home_in_keys(&bits);
+                home.down |= super::home_in_keys(&bits, *homepage_is_home);
             }
-            for path in gone {
-                self.devices.remove(&path);
+            if !gone.is_empty() {
+                self.dir_stamp = None;
+                for path in gone {
+                    self.devices.remove(&path);
+                }
             }
             home
         }
@@ -659,7 +761,7 @@ mod pad {
 
     /// Reads every waiting event from `fd`: whether one was a Home press, or
     /// None once the device is gone.
-    fn pressed(fd: libc::c_int) -> Option<bool> {
+    fn pressed(fd: libc::c_int, homepage_is_home: bool) -> Option<bool> {
         const N: usize = 64;
         let size = std::mem::size_of::<libc::input_event>();
         let mut events: [libc::input_event; N] = unsafe { std::mem::zeroed() };
@@ -671,7 +773,9 @@ mod pad {
                 return (err == Some(libc::EAGAIN) || err == Some(libc::EINTR)).then_some(press);
             }
             let count = bytes as usize / size;
-            press |= events[..count].iter().any(|event| super::presses_home(event.type_, event.code, event.value));
+            press |= events[..count]
+                .iter()
+                .any(|event| super::presses_home(event.type_, event.code, event.value, homepage_is_home));
             if count < N {
                 return Some(press);
             }
@@ -692,8 +796,10 @@ mod pad {
             Pad
         }
 
-        pub fn wait(&mut self, timeout: Duration) -> Home {
-            std::thread::sleep(timeout);
+        pub fn wait(&mut self, timeout: Duration, _exit_fd: Option<i32>) -> Home {
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout);
+            }
             Home::default()
         }
     }
@@ -729,12 +835,17 @@ mod tests {
 
     #[test]
     fn only_home_presses_count() {
-        assert!(presses_home(1, 0x13c, 1));
-        assert!(!presses_home(1, 0x13c, 0), "a release");
-        assert!(!presses_home(1, 0x13c, 2), "a key repeat");
-        assert!(!presses_home(1, 0x13a, 1), "Select");
-        assert!(!presses_home(1, 0x13b, 1), "Start");
-        assert!(!presses_home(3, 0x13c, 1), "an axis");
+        assert!(presses_home(1, 0x13c, 1, false));
+        assert!(!presses_home(1, 0x13c, 0, false), "a release");
+        assert!(!presses_home(1, 0x13c, 2, false), "a key repeat");
+        assert!(!presses_home(1, 0x13a, 1, false), "Select");
+        assert!(!presses_home(1, 0x13b, 1, false), "Start");
+        assert!(!presses_home(3, 0x13c, 1, false), "an axis");
+
+        // Xbox BLE gamepad reports KEY_HOMEPAGE (172) for Guide; keyboard KEY_HOMEPAGE is ignored.
+        assert!(!presses_home(1, HOMEPAGE, 1, false));
+        assert!(presses_home(1, HOMEPAGE, 1, true));
+        assert!(!presses_home(1, HOMEPAGE, 0, true));
     }
 
     #[cfg(target_os = "linux")]
@@ -811,11 +922,24 @@ mod tests {
         let mut bits = [0u8; 0x300 / 8];
         bits[0x13a / 8] |= 1 << (0x13a % 8);
         bits[0x13b / 8] |= 1 << (0x13b % 8);
-        assert!(!home_in_keys(&bits), "Select and Start are the app's");
+        assert!(!home_in_keys(&bits, false), "Select and Start are the app's");
         bits[0x13c / 8] |= 1 << (0x13c % 8);
-        assert!(home_in_keys(&bits));
+        assert!(home_in_keys(&bits, false));
         // A short bitmap, as from a device without Home, does not hold it.
-        assert!(!home_in_keys(&bits[..8]));
+        assert!(!home_in_keys(&bits[..8], false));
+
+        // Gamepad capability bitmap with BTN_SOUTH and no KEY_A enables KEY_HOMEPAGE fallback.
+        let mut pad_caps = [0u8; 0x300 / 8];
+        pad_caps[BTN_SOUTH as usize / 8] |= 1 << (BTN_SOUTH as usize % 8);
+        assert!(is_gamepad_evbit(&pad_caps));
+        let mut kb_caps = pad_caps;
+        kb_caps[KEY_A as usize / 8] |= 1 << (KEY_A as usize % 8);
+        assert!(!is_gamepad_evbit(&kb_caps));
+
+        let mut hp_down = [0u8; 0x300 / 8];
+        hp_down[HOMEPAGE as usize / 8] |= 1 << (HOMEPAGE as usize % 8);
+        assert!(!home_in_keys(&hp_down, false));
+        assert!(home_in_keys(&hp_down, true));
     }
 
     #[cfg(unix)]

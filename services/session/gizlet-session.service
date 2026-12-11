@@ -1,6 +1,6 @@
 [Unit]
 Description=Gizlet session: the boot.ini entry, then local recovery
-After=gizlet-data.service systemd-user-sessions.service
+After=gizlet-data.service
 # Leaving the recovery shell retries boot.ini, however often.
 StartLimitIntervalSec=0
 

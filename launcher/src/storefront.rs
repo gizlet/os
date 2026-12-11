@@ -20,8 +20,46 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Shared 4-thread worker pool for Store API & artwork tasks so downloading images
+/// or browsing tabs never spawns a fresh OS thread per request.
+struct StorePool {
+    tx: Sender<Box<dyn FnOnce() + Send + 'static>>,
+}
+
+static STORE_POOL: OnceLock<Option<StorePool>> = OnceLock::new();
+
+fn store_pool() -> Option<&'static StorePool> {
+    STORE_POOL
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
+            let rx = Arc::new(Mutex::new(rx));
+            let mut spawned = 0usize;
+            for i in 0..4 {
+                let rx = Arc::clone(&rx);
+                let ok = std::thread::Builder::new()
+                    .name(format!("store-worker-{i}"))
+                    .spawn(move || loop {
+                        let task = {
+                            let Ok(guard) = rx.lock() else { return };
+                            guard.recv()
+                        };
+                        match task {
+                            Ok(job) => job(),
+                            Err(_) => return,
+                        }
+                    })
+                    .is_ok();
+                if ok {
+                    spawned += 1;
+                }
+            }
+            (spawned > 0).then_some(StorePool { tx })
+        })
+        .as_ref()
+}
 
 /// Art downloads at once: 2 on the handheld (saves CPU/TLS pressure), 4 on desktop.
 const ART_AT_ONCE: usize = if cfg!(feature = "gizlet-os") { 2 } else { 4 };
@@ -348,7 +386,6 @@ pub enum Art {
 /// What a worker finished.
 enum Done {
     Preloaded {
-        origins: BTreeMap<String, Origin>,
         featured: Option<Featured>,
         cache: HashSet<PathBuf>,
     },
@@ -566,11 +603,11 @@ impl Storefront {
         }
     }
 
-    /// Reads `origins.json`, `featured.json`, and the art cache directory on a
-    /// background worker right after startup so opening Store does zero main-thread disk I/O.
+    /// Reads `featured.json` and the art cache directory on the shared Store worker
+    /// right after startup so opening Store does zero main-thread disk I/O.
+    /// (`origins.json` was already loaded once in `Storefront::with_store`.)
     pub fn preload(&self) {
         self.spawn(|store| Done::Preloaded {
-            origins: store.origins(),
             featured: store.featured_saved(),
             cache: store.scan_cache(),
         });
@@ -681,9 +718,19 @@ impl Storefront {
 
     fn spawn(&self, work: impl FnOnce(&Store) -> Done + Send + 'static) {
         let (store, send) = (self.store.clone(), self.send.clone());
-        std::thread::spawn(move || {
+        let job = Box::new(move || {
             let _ = send.send(work(&store));
         });
+        if let Some(pool) = store_pool() {
+            match pool.tx.send(job) {
+                Ok(()) => return,
+                Err(mpsc::SendError(job)) => {
+                    std::thread::spawn(job);
+                    return;
+                }
+            }
+        }
+        std::thread::spawn(job);
     }
 
     pub fn site_changed(&mut self, browsing: Option<f64>) {
@@ -854,11 +901,8 @@ impl Storefront {
         while let Ok(done) = self.work.try_recv() {
             changed = true;
             match done {
-                Done::Preloaded { origins, featured, cache } => {
+                Done::Preloaded { featured, cache } => {
                     self.disk_cache.extend(cache);
-                    if self.origins.is_empty() && !origins.is_empty() {
-                        self.origins = origins;
-                    }
                     if let Some(saved) = featured {
                         if self.saved_featured.is_none() {
                             self.saved_featured = Some(saved.clone());
@@ -946,7 +990,9 @@ impl Storefront {
                             self.art.insert(url, Art::Ready(path));
                         }
                         Err(_) => {
-                            self.art.insert(url, Art::Failed);
+                            self.art.insert(url.clone(), Art::Failed);
+                            // A failed Featured cover unlocks its fallback icon without re-queuing the failed URL.
+                            self.want_featured_fallback_icons(&url);
                         }
                     }
                 }
@@ -1183,8 +1229,15 @@ impl Storefront {
                     }
                     for i in indices {
                         let g = &row.cards[i];
-                        push(g.device_cover_url.as_ref());
-                        push(g.device_icon_url.as_ref());
+                        if let Some(cover_url) = g.device_cover_url.as_ref() {
+                            push(Some(cover_url));
+                            // Only fall back to downloading the icon if the cover itself failed.
+                            if matches!(self.art.get(cover_url), Some(Art::Failed)) {
+                                push(g.device_icon_url.as_ref());
+                            }
+                        } else {
+                            push(g.device_icon_url.as_ref());
+                        }
                     }
                 }
             } else {
@@ -1204,6 +1257,33 @@ impl Storefront {
             }
         }
         wanted
+    }
+
+    /// Queues fallback icons for any visible Featured card whose cover URL just failed,
+    /// without re-queuing the failed cover URL itself.
+    fn want_featured_fallback_icons(&mut self, failed_cover_url: &str) {
+        let Some(row) = self.rows.get(self.tab) else { return };
+        if row.kind != RowKind::Featured || row.cards.is_empty() {
+            return;
+        }
+        let focus = self.col().min(row.cards.len() - 1);
+        let mut fallback_icons = Vec::new();
+        for idx in [focus.checked_sub(1), Some(focus), (focus + 1 < row.cards.len()).then_some(focus + 1)]
+            .into_iter()
+            .flatten()
+        {
+            let card = &row.cards[idx];
+            if card.device_cover_url.as_deref() == Some(failed_cover_url) {
+                if let Some(icon_url) = card.device_icon_url.as_ref() {
+                    if !self.art.contains_key(icon_url) {
+                        fallback_icons.push(icon_url.clone());
+                    }
+                }
+            }
+        }
+        for url in fallback_icons {
+            self.want(&url);
+        }
     }
 
     /// Asks for the art of the currently visible view (active tab + neighbors,
@@ -1275,23 +1355,21 @@ impl Storefront {
         }
     }
 
-    /// Asks for art not on hand: hits the in-memory disk cache index with zero
-    /// `stat()`, or queues a download if missing, failed, or evicted.
+    /// Asks for art not on hand: checks the in-memory `art` map FIRST (zero SHA-256 on hit),
+    /// then checks the in-memory disk cache index with zero `stat()`, or queues a download.
     pub fn want(&mut self, url: &str) {
+        match self.art.get(url) {
+            Some(Art::Loading) => return,
+            Some(Art::Ready(path)) if self.disk_cache.contains(path) => return,
+            _ => {}
+        }
         let cached_path = self.store.cache_path(url);
         if self.disk_cache.contains(&cached_path) {
             self.art.insert(url.to_string(), Art::Ready(cached_path));
             return;
         }
-        let wanted = match self.art.get(url) {
-            None | Some(Art::Failed) => true,
-            Some(Art::Ready(path)) => !self.disk_cache.contains(path),
-            Some(Art::Loading) => false,
-        };
-        if wanted {
-            self.art.insert(url.to_string(), Art::Loading);
-            self.art_queue.push_back(url.to_string());
-        }
+        self.art.insert(url.to_string(), Art::Loading);
+        self.art_queue.push_back(url.to_string());
     }
 
     fn pump_art(&mut self) {
@@ -1596,20 +1674,34 @@ fn upgrade_request(update: &UpdateStatus, name: &str) -> Request {
     Request { repo: update.repo.clone(), id: update.id.clone(), name: name.into(), operation: Operation::Upgrade(Box::new(update.clone())), channel: None }
 }
 
-/// An update as a card on the home page.
+/// An update as a card on the home page (direct struct build, zero JSON round-trip).
 fn update_card(update: &UpdateStatus) -> Summary {
-    let card = serde_json::json!({
-        "repo": update.repo,
-        "id": update.id,
-        "name": update.name.clone().unwrap_or_else(|| update.id.clone()),
-        "names": update.names,
-        "kind": update.kind.clone().unwrap_or_else(|| "app".into()),
-        "category": update.category,
-        "color": update.color,
-        "device_icon_url": update.device_icon_url,
-        "version": update.version,
-    });
-    serde_json::from_value(card).expect("an update makes a card")
+    Summary {
+        repo: update.repo.clone(),
+        id: update.id.clone(),
+        name: update.name.clone().unwrap_or_else(|| update.id.clone()),
+        names: update.names.clone(),
+        description: None,
+        descriptions: BTreeMap::new(),
+        kind: update.kind.clone().unwrap_or_else(|| "app".into()),
+        category: update.category.clone(),
+        tags: Vec::new(),
+        color: update.color.clone(),
+        license: None,
+        device_icon_url: update.device_icon_url.clone(),
+        device_cover_url: None,
+        version: update.version.clone(),
+        updated_at: None,
+        downloads: 0,
+        marks: Vec::new(),
+        rating: Default::default(),
+        likes: 0,
+        comments: 0,
+        fame: 0,
+        share_url: None,
+        visibility: "listed".into(),
+        channels: None,
+    }
 }
 
 /// Featured: the hero cards, then the staff picks not among them.
@@ -1627,9 +1719,10 @@ fn category_cards(featured: &Featured, kind: RowKind) -> Vec<Summary> {
 }
 
 fn distinct<'a>(gizlets: impl Iterator<Item = &'a Summary>) -> Vec<Summary> {
+    let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<Summary> = Vec::new();
     for g in gizlets {
-        if !out.iter().any(|o| o.repo.eq_ignore_ascii_case(&g.repo)) {
+        if seen.insert(g.repo.to_ascii_lowercase()) {
             out.push(g.clone());
         }
     }
@@ -2104,13 +2197,36 @@ mod tests {
         s.disk_cache.insert(cached_h0_cover.clone());
         s.rebuild();
 
-        // Active tab is Featured (focus=0): h0 + h1 are requested; h2 and off-screen Apps tab are NOT.
+        // Active tab is Featured (focus=0): h0 + h1 covers are requested; redundant icons are skipped
+        // unless a cover fails; h2 and off-screen Apps tab stay unqueued.
         assert_eq!(s.art_path(Some("https://gizlet.io/assets/h0-cover.png")), Some(&cached_h0_cover), "disk_cache hit needs no queue");
         assert!(!s.art_queue.iter().any(|u| u.contains("h0-cover.png")));
-        assert!(s.art_queue.iter().any(|u| u.contains("h0.png")));
+        assert!(!s.art_queue.iter().any(|u| u.contains("h0.png")), "icon skipped while cover is available");
         assert!(s.art_queue.iter().any(|u| u.contains("h1-cover.png")));
+        assert!(!s.art_queue.iter().any(|u| u.contains("h1.png")));
         assert!(!s.art_queue.iter().any(|u| u.contains("h2-cover.png")), "non-adjacent featured card stays unqueued");
         assert!(!s.art_queue.iter().any(|u| u.contains("a0.png")), "off-screen tab stays unqueued");
+
+        // When a Featured cover fails to download via poll(), its fallback icon is queued immediately
+        // while the failed cover stays dormant (not immediately re-queued).
+        s.art_running = 1;
+        s.send
+            .send(Done::Art("https://gizlet.io/assets/h1-cover.png".into(), Err(Error::Offline)))
+            .unwrap();
+        let _ = s.poll();
+        assert!(
+            matches!(s.art.get("https://gizlet.io/assets/h1-cover.png"), Some(Art::Failed)),
+            "failed cover URL must remain Art::Failed instead of looping"
+        );
+        assert!(
+            !s.art_queue.iter().any(|u| u.contains("h1-cover.png")),
+            "failed cover URL must not be re-queued immediately"
+        );
+        assert!(
+            matches!(s.art.get("https://gizlet.io/assets/h1.png"), Some(Art::Loading))
+                || s.art_queue.iter().any(|u| u.contains("h1.png")),
+            "icon scheduled automatically as fallback when cover fails in poll()"
+        );
 
         // Background art download does not force Storefront::loading() 60 FPS spin.
         s.art_running = 2;
@@ -2142,7 +2258,6 @@ mod tests {
 
         s.send
             .send(Done::Preloaded {
-                origins: BTreeMap::new(),
                 featured: Some(saved.clone()),
                 cache: HashSet::new(),
             })
@@ -2158,7 +2273,6 @@ mod tests {
         s2.home = Load::Loading;
         s2.send
             .send(Done::Preloaded {
-                origins: BTreeMap::new(),
                 featured: Some(saved),
                 cache: HashSet::new(),
             })

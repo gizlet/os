@@ -4,12 +4,14 @@
 //! Shared between the GUI launcher and the `gizlet` CLI so every app launch
 //! refreshes `/run/gizlet-asound.conf` before `gizlet-run` starts the program.
 
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const ASOUND_CONF: &str = "/run/gizlet-asound.conf";
+pub const BT_MIC_ROUTE_PATH: &str = "/run/gizlet/bt-mic.json";
 pub const BLUEALSA_BIN: &str = "/usr/bin/bluealsa";
 pub const BLUEALSA_CLI: &str = "/usr/bin/bluealsa-cli";
 pub const BLUEALSA_PLUGIN_REL: &str = "lib/alsa-lib/libasound_module_pcm_bluealsa.so";
@@ -20,10 +22,26 @@ pub const ESP_HOSTED_USB: (&str, &str) = ("303a", "4002");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
-    Speaker,
+    Remote,
     Gamepad,
     Keyboard,
+    Mouse,
+    Speaker,
     Unknown,
+}
+
+impl DeviceKind {
+    /// UI priority order: Remote -> Gamepad -> Keyboard -> Mouse -> Speaker -> Unknown.
+    pub fn sort_rank(self) -> u8 {
+        match self {
+            Self::Remote => 0,
+            Self::Gamepad => 1,
+            Self::Keyboard => 2,
+            Self::Mouse => 3,
+            Self::Speaker => 4,
+            Self::Unknown => 5,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +61,40 @@ pub struct BtDevice {
     pub connected: bool,
     pub trusted: bool,
     pub audio_output: bool,
+    pub has_voice_mic: bool,
+    pub has_hog: bool,
+    pub has_name: bool,
+    pub battery_percent: Option<u8>,
+    pub appearance: Option<u16>,
+    pub modalias: Option<String>,
+}
+
+impl Default for BtDevice {
+    fn default() -> Self {
+        Self {
+            address: String::new(),
+            name: String::new(),
+            kind: DeviceKind::Unknown,
+            paired: false,
+            connected: false,
+            trusted: false,
+            audio_output: false,
+            has_voice_mic: false,
+            has_hog: false,
+            has_name: false,
+            battery_percent: None,
+            appearance: None,
+            modalias: None,
+        }
+    }
+}
+
+/// Active ATVV wireless microphone loopback route advertised by `gizlet-bt-remote`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtvvMicRoute {
+    pub mac: String,
+    pub name: String,
+    pub substream: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -60,6 +112,10 @@ pub struct BtState {
 impl BtState {
     pub fn audio_speaker(&self) -> Option<&BtDevice> {
         self.devices.iter().find(|d| d.connected && d.audio_output)
+    }
+
+    pub fn voice_mic(&self) -> Option<&BtDevice> {
+        self.devices.iter().find(|d| d.connected && d.has_voice_mic)
     }
 
     pub fn summary_name(&self) -> Option<&str> {
@@ -113,6 +169,16 @@ pub fn parse_bluetoothctl_devices(out: &str) -> Vec<(String, String)> {
 
 /// Parses `bluetoothctl info <MAC>` output for one device.
 pub fn parse_bluetoothctl_info(out: &str, address: &str) -> BtDevice {
+    parse_bluetoothctl_info_with_override(out, address, false)
+}
+
+/// Parses `bluetoothctl info <MAC>` output for one device, allowing `force_remote`
+/// when user configuration explicitly designates an HID device as a TV remote.
+pub fn parse_bluetoothctl_info_with_override(
+    out: &str,
+    address: &str,
+    force_remote: bool,
+) -> BtDevice {
     let addr = address.to_ascii_uppercase();
     let mut name: Option<String> = None;
     let mut alias: Option<String> = None;
@@ -121,6 +187,11 @@ pub fn parse_bluetoothctl_info(out: &str, address: &str) -> BtDevice {
     let mut trusted = false;
     let mut connected = false;
     let mut has_audio_sink_uuid = false;
+    let mut has_hog = false;
+    let mut has_voice_mic = false;
+    let mut appearance: Option<u16> = None;
+    let mut battery_percent: Option<u8> = None;
+    let mut modalias: Option<String> = None;
 
     for line in out.lines() {
         let trimmed = line.trim();
@@ -142,15 +213,37 @@ pub fn parse_bluetoothctl_info(out: &str, address: &str) -> BtDevice {
             trusted = v.trim().eq_ignore_ascii_case("yes");
         } else if let Some(v) = trimmed.strip_prefix("Connected:") {
             connected = v.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(v) = trimmed.strip_prefix("Appearance:") {
+            appearance = parse_appearance_u16(v.trim());
+        } else if let Some(v) = trimmed.strip_prefix("Modalias:") {
+            let v = v.trim();
+            if !v.is_empty() {
+                modalias = Some(v.to_string());
+            }
+        } else if let Some(v) = trimmed.strip_prefix("Battery Percentage:") {
+            battery_percent = parse_battery_percent(v.trim());
         } else if let Some(v) = trimmed.strip_prefix("UUID:") {
             let lower = v.to_ascii_lowercase();
             if lower.contains("audio sink") || lower.contains("0000110b") {
                 has_audio_sink_uuid = true;
             }
+            if lower.contains("human interface device") || lower.contains("00001812") {
+                has_hog = true;
+            }
+            if lower.contains("ab5e0001") {
+                has_voice_mic = true;
+            }
         }
     }
 
-    let kind = classify_device(icon.as_deref(), has_audio_sink_uuid);
+    let kind = classify_device(
+        icon.as_deref(),
+        has_audio_sink_uuid,
+        has_voice_mic,
+        appearance,
+        force_remote,
+    );
+    let has_name = name.is_some() || alias.is_some();
     let display = name.or(alias).unwrap_or_else(|| addr.clone());
     BtDevice {
         address: addr,
@@ -160,19 +253,161 @@ pub fn parse_bluetoothctl_info(out: &str, address: &str) -> BtDevice {
         connected,
         trusted,
         audio_output: false,
+        has_voice_mic,
+        has_hog,
+        has_name,
+        battery_percent,
+        appearance,
+        modalias,
     }
 }
 
-fn classify_device(icon: Option<&str>, has_audio_sink_uuid: bool) -> DeviceKind {
-    if has_audio_sink_uuid {
+/// BlueZ D-Bus properties used to build and classify a [`BtDevice`].
+pub struct DbusDeviceProps<'a> {
+    pub address: &'a str,
+    pub name: Option<&'a str>,
+    pub alias: Option<&'a str>,
+    pub icon: Option<&'a str>,
+    pub paired: bool,
+    pub trusted: bool,
+    pub connected: bool,
+    pub uuids: &'a [String],
+    pub appearance: Option<u16>,
+    pub modalias: Option<&'a str>,
+    pub battery_percent: Option<u8>,
+    pub force_remote: bool,
+}
+
+/// Builds a [`BtDevice`] from BlueZ `org.bluez.Device1` + `Battery1` D-Bus
+/// properties with the same classification as [`parse_bluetoothctl_info_with_override`].
+pub fn from_dbus_properties(p: DbusDeviceProps<'_>) -> BtDevice {
+    let addr = p.address.to_ascii_uppercase();
+    let clean = |s: Option<&str>| {
+        s.map(str::trim)
+            .filter(|v| !v.is_empty() && !is_dashed_mac(v, &addr))
+            .map(str::to_string)
+    };
+    let mut has_audio_sink_uuid = false;
+    let mut has_hog = false;
+    let mut has_voice_mic = false;
+    for u in p.uuids {
+        let lower = u.to_ascii_lowercase();
+        if lower.contains("audio sink") || lower.contains("0000110b") {
+            has_audio_sink_uuid = true;
+        }
+        if lower.contains("human interface device") || lower.contains("00001812") {
+            has_hog = true;
+        }
+        if lower.contains("ab5e0001") {
+            has_voice_mic = true;
+        }
+    }
+    let icon_lower = p.icon.map(|s| s.trim().to_ascii_lowercase());
+    let kind = classify_device(
+        icon_lower.as_deref(),
+        has_audio_sink_uuid,
+        has_voice_mic,
+        p.appearance,
+        p.force_remote,
+    );
+    let n = clean(p.name);
+    let a = clean(p.alias);
+    let has_name = n.is_some() || a.is_some();
+    let display = n.or(a).unwrap_or_else(|| addr.clone());
+    BtDevice {
+        address: addr,
+        name: display,
+        kind,
+        paired: p.paired,
+        connected: p.connected,
+        trusted: p.trusted,
+        audio_output: false,
+        has_voice_mic,
+        has_hog,
+        has_name,
+        battery_percent: p.battery_percent.map(|v| v.min(100)),
+        appearance: p.appearance,
+        modalias: p.modalias.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+    }
+}
+
+fn parse_appearance_u16(raw: &str) -> Option<u16> {
+    let tok = raw.split_whitespace().next()?;
+    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16).ok()
+    } else {
+        tok.parse::<u16>().ok()
+    }
+}
+
+fn parse_battery_percent(raw: &str) -> Option<u8> {
+    if let (Some(l), Some(r)) = (raw.rfind('('), raw.rfind(')')) {
+        if l < r {
+            if let Ok(v) = raw[l + 1..r].trim().parse::<u8>() {
+                return Some(v.min(100));
+            }
+        }
+    }
+    let tok = raw.split_whitespace().next()?;
+    let val = if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).ok()?
+    } else {
+        tok.parse::<u8>().ok()?
+    };
+    Some(val.min(100))
+}
+
+pub fn classify_device(
+    icon: Option<&str>,
+    has_audio_sink_uuid: bool,
+    has_voice_mic: bool,
+    appearance: Option<u16>,
+    force_remote: bool,
+) -> DeviceKind {
+    if has_audio_sink_uuid || icon.is_some_and(|i| i.starts_with("audio-")) {
         return DeviceKind::Speaker;
     }
-    match icon {
-        Some(i) if i.starts_with("audio-") => DeviceKind::Speaker,
-        Some(i) if i.contains("input-gaming") => DeviceKind::Gamepad,
-        Some(i) if i.contains("input-keyboard") => DeviceKind::Keyboard,
-        _ => DeviceKind::Unknown,
+    if force_remote || has_voice_mic || matches!(appearance, Some(0x0180..=0x01bf)) {
+        return DeviceKind::Remote;
     }
+    if icon.is_some_and(|i| i.contains("input-mouse")) || appearance == Some(0x03c2) {
+        return DeviceKind::Mouse;
+    }
+    if icon.is_some_and(|i| i.contains("input-gaming")) || matches!(appearance, Some(0x03c3 | 0x03c4)) {
+        return DeviceKind::Gamepad;
+    }
+    if icon.is_some_and(|i| i.contains("input-keyboard")) || appearance == Some(0x03c1) {
+        return DeviceKind::Keyboard;
+    }
+    DeviceKind::Unknown
+}
+
+/// Returns whether a scanned device is useful to show (dropping unnamed BLE beacon noise).
+pub fn is_beacon_noise(dev: &BtDevice) -> bool {
+    !dev.has_name
+        && dev.kind == DeviceKind::Unknown
+        && !dev.has_hog
+        && !dev.has_voice_mic
+        && dev.appearance.is_none()
+}
+
+/// Filters out paired/uninteresting BLE beacon noise and sorts nearby devices by
+/// `Remote -> Gamepad -> Keyboard -> Mouse -> Speaker -> Unknown`, truncated to 24.
+pub fn filter_and_sort_nearby(devices: Vec<BtDevice>, br_edr: bool) -> Vec<BtDevice> {
+    let mut nearby: Vec<BtDevice> = devices
+        .into_iter()
+        .filter(|dev| !dev.paired && (br_edr || dev.kind != DeviceKind::Speaker) && !is_beacon_noise(dev))
+        .collect();
+    nearby.sort_by(|a, b| {
+        (a.kind.sort_rank(), !a.has_name, a.name.to_ascii_lowercase(), &a.address).cmp(&(
+            b.kind.sort_rank(),
+            !b.has_name,
+            b.name.to_ascii_lowercase(),
+            &b.address,
+        ))
+    });
+    nearby.truncate(24);
+    nearby
 }
 
 fn is_mac(s: &str) -> bool {
@@ -244,12 +479,79 @@ pub fn format_bluealsa_volume(level: f32) -> u8 {
 
 /// Renders `/run/gizlet-asound.conf` pointing ALSA's default PCM and CTL at `mac`.
 pub fn asound_conf_content(mac: &str) -> String {
-    let mac = mac.to_ascii_uppercase();
-    format!(
-        "# Written by the Gizlet Launcher: sound goes to a Bluetooth speaker.\n\
-         pcm.!default \"bluealsa:DEV={mac},PROFILE=a2dp\"\n\
-         ctl.!default \"bluealsa\"\n"
-    )
+    asound_conf_content_with_mic(Some(mac), None).unwrap_or_default()
+}
+
+/// Renders `/run/gizlet-asound.conf` combining an optional BlueALSA A2DP playback
+/// speaker with an optional ATVV loopback capture microphone via `type asym`.
+pub fn asound_conf_content_with_mic(
+    speaker_mac: Option<&str>,
+    mic: Option<&AtvvMicRoute>,
+) -> Option<String> {
+    match (speaker_mac, mic) {
+        (None, None) => None,
+        (Some(mac), None) => {
+            let mac = mac.to_ascii_uppercase();
+            Some(format!(
+                "# Written by the Gizlet Launcher: sound goes to a Bluetooth speaker.\n\
+                 pcm.!default \"bluealsa:DEV={mac},PROFILE=a2dp\"\n\
+                 ctl.!default \"bluealsa\"\n"
+            ))
+        }
+        (None, Some(mic)) => {
+            let sub = mic.substream;
+            Some(format!(
+                "# Written by the Gizlet Launcher: sound captures from ATVV microphone.\n\
+                 {local}\
+                 pcm.gizlet_local_play {{\n\
+                     type plug\n\
+                     slave.pcm \"gizlet_local_dmix\"\n\
+                 }}\n\
+                 pcm.!default {{\n\
+                     type asym\n\
+                     playback.pcm \"gizlet_local_play\"\n\
+                     capture.pcm \"plughw:Loopback,1,{sub}\"\n\
+                 }}\n",
+                local = crate::audio_route::onboard_dmix("gizlet_local_dmix")
+            ))
+        }
+        (Some(mac), Some(mic)) => {
+            let mac = mac.to_ascii_uppercase();
+            let sub = mic.substream;
+            Some(format!(
+                "# Written by the Gizlet Launcher: sound goes to a Bluetooth speaker and ATVV microphone.\n\
+                 pcm.!default {{\n\
+                     type asym\n\
+                     playback.pcm \"bluealsa:DEV={mac},PROFILE=a2dp\"\n\
+                     capture.pcm \"plughw:Loopback,1,{sub}\"\n\
+                 }}\n\
+                 ctl.!default \"bluealsa\"\n"
+            ))
+        }
+    }
+}
+
+pub fn read_atvv_mic_route_at(path: &Path) -> Option<AtvvMicRoute> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn active_atvv_mic_route() -> Option<AtvvMicRoute> {
+    read_atvv_mic_route_at(Path::new(BT_MIC_ROUTE_PATH))
+}
+
+pub fn write_atvv_mic_route_at(path: &Path, route: Option<&AtvvMicRoute>) -> io::Result<()> {
+    match route {
+        Some(r) => {
+            let json = serde_json::to_vec(r).map_err(io::Error::other)?;
+            crate::write_atomic(path, &json)
+        }
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+    }
 }
 
 /// Reads the Bluetooth MAC from `/run/gizlet-asound.conf`, if present.
@@ -293,24 +595,49 @@ pub fn active_runtime_root(device_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Atomically writes `/run/gizlet-asound.conf` for the speaker `active_mac`,
-/// or for onboard sound (mixed, see [`crate::audio_route`]) when `None`. A
-/// route the system UI service bridged to the same speaker is left as it is.
+/// or for onboard sound (mixed, see [`crate::audio_route`]) when `None`.
 pub fn sync_asound_conf_at(path: &Path, active_mac: Option<&str>) -> io::Result<()> {
+    sync_asound_conf_with_mic_at(path, active_mac, None)
+}
+
+/// Atomically writes `/run/gizlet-asound.conf` considering both a BlueALSA
+/// A2DP speaker and an ATVV wireless microphone; with neither, onboard sound,
+/// mixed. A route the system UI service bridged to the same speaker (no
+/// microphone) is left as it is.
+pub fn sync_asound_conf_with_mic_at(
+    path: &Path,
+    active_mac: Option<&str>,
+    mic: Option<&AtvvMicRoute>,
+) -> io::Result<()> {
     let existing = fs::read_to_string(path).ok();
-    let content = match active_mac {
-        Some(mac) => {
-            let bridged = crate::audio_route::Route::Bridged(mac.to_ascii_uppercase());
-            if crate::audio_route::read(existing.as_deref()) == bridged {
-                return Ok(());
-            }
-            asound_conf_content(mac)
+    if let (Some(mac), None) = (active_mac, mic) {
+        let bridged = crate::audio_route::Route::Bridged(mac.to_ascii_uppercase());
+        if crate::audio_route::read(existing.as_deref()) == bridged {
+            return Ok(());
         }
-        None => crate::audio_route::onboard(),
-    };
+    }
+    let content = asound_conf_content_with_mic(active_mac, mic).unwrap_or_else(crate::audio_route::onboard);
     if existing.as_deref() == Some(content.as_str()) {
         return Ok(());
     }
     crate::write_atomic(path, content.as_bytes())
+}
+
+/// Returns true when sysfs reports at least one Bluetooth controller (`hci0`, ...).
+pub fn has_adapter_at(sysfs_bt: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(sysfs_bt) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("hci") && !n.contains(':'))
+    })
+}
+
+/// Returns true when Linux sysfs shows at least one Bluetooth controller (`/sys/class/bluetooth/hci*`).
+pub fn has_adapter() -> bool {
+    has_adapter_at(Path::new("/sys/class/bluetooth"))
 }
 
 /// Queries `bluealsa-cli list-pcms` for connected A2DP playback sinks.
@@ -319,13 +646,8 @@ pub fn list_a2dp_pcms() -> Vec<BluealsaPcm> {
         return Vec::new();
     }
     // Skip spawning bluealsa-cli when Linux reports zero Bluetooth controllers.
-    if let Ok(entries) = fs::read_dir("/sys/class/bluetooth") {
-        let has_hci = entries
-            .flatten()
-            .any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("hci")));
-        if !has_hci {
-            return Vec::new();
-        }
+    if Path::new("/sys/class/bluetooth").exists() && !has_adapter() {
+        return Vec::new();
     }
     let Ok(out) = Command::new(BLUEALSA_CLI).arg("list-pcms").output() else {
         return Vec::new();
@@ -359,13 +681,42 @@ pub fn choose_a2dp_pcm(pcms: &[BluealsaPcm], preferred_mac: Option<&str>, existi
     pcms.first().cloned()
 }
 
+/// Returns true when Linux sysfs shows at least one active Bluetooth ACL link
+/// (`/sys/class/bluetooth/hciN:HANDLE`), avoiding `bluealsa-cli` forks when an
+/// onboard adapter is present but idle with zero connected Bluetooth devices.
+fn has_active_acl_link() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/bluetooth") else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("hci") && n.contains(':'))
+    })
+}
+
+/// Fast-path audio output sync for app launches: skips spawning `bluealsa-cli`
+/// when `/run/gizlet-asound.conf` does not exist and no Bluetooth device is
+/// currently connected.
+pub fn sync_audio_output_if_needed(device_dir: &Path) -> Option<BluealsaPcm> {
+    if !Path::new(ASOUND_CONF).exists()
+        && !has_active_acl_link()
+        && active_atvv_mic_route().is_none()
+    {
+        return None;
+    }
+    sync_audio_output_prefer(device_dir, None)
+}
+
 /// Refreshes `/run/gizlet-asound.conf` to match a connected BlueALSA A2DP
 /// speaker (preferring `preferred_mac`, then the already-routed speaker, then
-/// the first connected sink) or deletes it when no speaker is connected or the
-/// card lacks BlueALSA audio support. Preserves the file while screen casting
-/// actively owns system audio routing.
+/// the first connected sink) and any active ATVV loopback mic, or deletes it
+/// when neither is active. Preserves Cast playback routing when active (updating
+/// its `capture.pcm` in place if needed).
 pub fn sync_audio_output_prefer(device_dir: &Path, preferred_mac: Option<&str>) -> Option<BluealsaPcm> {
     if crate::cast::audio_owns_asound_conf(device_dir) {
+        let mic_sub = active_atvv_mic_route().map(|m| m.substream);
+        let _ = crate::cast::audio::refresh_cast_route_mic_at(Path::new(ASOUND_CONF), mic_sub);
         return None;
     }
     sync_audio_output_force(device_dir, preferred_mac)
@@ -374,14 +725,19 @@ pub fn sync_audio_output_prefer(device_dir: &Path, preferred_mac: Option<&str>) 
 /// Unconditionally refreshes `/run/gizlet-asound.conf` to match Bluetooth or
 /// onboard audio (called by `gizlet-castd` when tearing down cast audio).
 pub fn sync_audio_output_force(device_dir: &Path, preferred_mac: Option<&str>) -> Option<BluealsaPcm> {
+    let mic = active_atvv_mic_route();
     if !current_audio_ready(device_dir) {
-        let _ = sync_asound_conf_at(Path::new(ASOUND_CONF), None);
+        let _ = sync_asound_conf_with_mic_at(Path::new(ASOUND_CONF), None, mic.as_ref());
         return None;
     }
     let pcms = list_a2dp_pcms();
     let existing = fs::read_to_string(ASOUND_CONF).ok().and_then(|t| parse_asound_conf_mac(&t));
     let active = choose_a2dp_pcm(&pcms, preferred_mac, existing.as_deref());
-    let _ = sync_asound_conf_at(Path::new(ASOUND_CONF), active.as_ref().map(|p| p.mac.as_str()));
+    let _ = sync_asound_conf_with_mic_at(
+        Path::new(ASOUND_CONF),
+        active.as_ref().map(|p| p.mac.as_str()),
+        mic.as_ref(),
+    );
     active
 }
 
@@ -481,6 +837,110 @@ Device 22:33:44:55:66:77 (public)
         let kb = parse_bluetoothctl_info(kb_info, "22:33:44:55:66:77");
         assert_eq!(kb.kind, DeviceKind::Keyboard);
         assert_eq!(kb.name, "Keyboard K380");
+
+        let atvv_remote = "\
+Device 66:77:88:99:AA:BB (public)
+\tName: 小米蓝牙遥控器 2 Pro
+\tAppearance: 0x0180
+\tPaired: no
+\tTrusted: no
+\tConnected: no
+\tBattery Percentage: 0x55 (85)
+\tModalias: usb:v2717p32B9d0115
+\tUUID: Human Interface Device    (00001812-0000-1000-8000-00805f9b34fb)
+\tUUID: Unknown                   (ab5e0001-5a21-4f05-bc7d-af01f617b664)
+";
+        let remote = parse_bluetoothctl_info(atvv_remote, "66:77:88:99:aa:bb");
+        assert_eq!(remote.kind, DeviceKind::Remote);
+        assert!(remote.has_voice_mic);
+        assert!(remote.has_hog);
+        assert!(remote.has_name);
+        assert_eq!(remote.battery_percent, Some(85));
+        assert_eq!(remote.appearance, Some(0x0180));
+        assert_eq!(remote.modalias.as_deref(), Some("usb:v2717p32B9d0115"));
+
+        let mouse_info = "\
+Device 55:66:77:88:99:00 (random)
+\tName: MX Anywhere 3S
+\tAppearance: 0x03c2
+\tIcon: input-mouse
+\tBattery Percentage: 0x3c (60)
+\tUUID: Human Interface Device    (00001812-0000-1000-8000-00805f9b34fb)
+";
+        let mouse = parse_bluetoothctl_info(mouse_info, "55:66:77:88:99:00");
+        assert_eq!(mouse.kind, DeviceKind::Mouse);
+        assert_eq!(mouse.battery_percent, Some(60));
+
+        // Force-remote override turns an HID/keyboard device into DeviceKind::Remote.
+        let forced = parse_bluetoothctl_info_with_override(kb_info, "22:33:44:55:66:77", true);
+        assert_eq!(forced.kind, DeviceKind::Remote);
+
+        // zbus D-Bus property construction preserves ATVV, HoG, battery, and Appearance classification.
+        let dbus_remote = from_dbus_properties(DbusDeviceProps {
+            address: "66:77:88:99:aa:bb",
+            name: Some("小米蓝牙遥控器 2"),
+            alias: None,
+            icon: None,
+            paired: true,
+            trusted: true,
+            connected: true,
+            uuids: &[
+                "00001812-0000-1000-8000-00805f9b34fb".into(),
+                "ab5e0001-5a21-4f05-bc7d-af01f617b664".into(),
+            ],
+            appearance: Some(0x0180),
+            modalias: Some("usb:v2717p32B9d0115"),
+            battery_percent: Some(85),
+            force_remote: false,
+        });
+        assert_eq!(dbus_remote.kind, DeviceKind::Remote);
+        assert!(dbus_remote.has_voice_mic && dbus_remote.has_hog && dbus_remote.has_name);
+        assert_eq!(dbus_remote.battery_percent, Some(85));
+        assert_eq!(dbus_remote.appearance, Some(0x0180));
+    }
+
+    #[test]
+    fn filters_beacon_noise_and_sorts_nearby_by_kind() {
+        let beacon = parse_bluetoothctl_info("Device 01:02:03:04:05:06\n\tAlias: 01-02-03-04-05-06\n", "01:02:03:04:05:06");
+        assert!(is_beacon_noise(&beacon));
+
+        let unnamed_hid = parse_bluetoothctl_info(
+            "Device 02:02:03:04:05:06\n\tUUID: Human Interface Device (00001812-0000-1000-8000-00805f9b34fb)\n",
+            "02:02:03:04:05:06",
+        );
+        assert!(!is_beacon_noise(&unnamed_hid));
+
+        let speaker = parse_bluetoothctl_info(
+            "Device 11:22:33:44:55:66\n\tName: Soundcore\n\tUUID: Audio Sink (0000110b-0000-1000-8000-00805f9b34fb)\n",
+            "11:22:33:44:55:66",
+        );
+        let mouse = parse_bluetoothctl_info("Device 55:66:77:88:99:00\n\tName: Mouse\n\tIcon: input-mouse\n", "55:66:77:88:99:00");
+        let kb = parse_bluetoothctl_info("Device 22:33:44:55:66:77\n\tName: K380s\n\tIcon: input-keyboard\n", "22:33:44:55:66:77");
+        let pad = parse_bluetoothctl_info("Device AA:BB:CC:DD:EE:FF\n\tName: Xbox Wireless\n\tIcon: input-gaming\n", "AA:BB:CC:DD:EE:FF");
+        let remote = parse_bluetoothctl_info(
+            "Device 66:77:88:99:AA:BB\n\tName: Xiaomi Remote\n\tAppearance: 0x0180\n",
+            "66:77:88:99:AA:BB",
+        );
+
+        let sorted = filter_and_sort_nearby(
+            vec![beacon, speaker, mouse, kb, pad, remote],
+            true,
+        );
+        let kinds: Vec<DeviceKind> = sorted.iter().map(|d| d.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                DeviceKind::Remote,
+                DeviceKind::Gamepad,
+                DeviceKind::Keyboard,
+                DeviceKind::Mouse,
+                DeviceKind::Speaker,
+            ]
+        );
+        // LE-only adapters (br_edr = false) drop speakers while keeping BLE peripherals.
+        let le_only = filter_and_sort_nearby(sorted.clone(), false);
+        assert!(!le_only.iter().any(|d| d.kind == DeviceKind::Speaker));
+        assert_eq!(le_only.len(), 4);
     }
 
     #[test]
@@ -563,6 +1023,49 @@ Device 22:33:44:55:66:77 (public)
         assert!(crate::cast::audio::is_cast_asound_conf(&cast_conf));
         assert_eq!(parse_asound_conf_mac(&cast_conf), None);
 
+        // ATVV wireless mic asym ALSA synthesis (onboard playback + speaker playback + cast playback).
+        let mic = AtvvMicRoute { mac: "66:77:88:99:AA:BB".into(), name: "Remote".into(), substream: 1 };
+        sync_asound_conf_with_mic_at(&conf, None, Some(&mic)).unwrap();
+        let mic_only = fs::read_to_string(&conf).unwrap();
+        assert!(mic_only.contains("type asym"));
+        assert!(mic_only.contains("playback.pcm \"gizlet_local_play\""));
+        assert!(mic_only.contains("capture.pcm \"plughw:Loopback,1,1\""));
+
+        sync_asound_conf_with_mic_at(&conf, Some("11:22:33:44:55:66"), Some(&mic)).unwrap();
+        let spk_mic = fs::read_to_string(&conf).unwrap();
+        assert!(spk_mic.contains("type asym"));
+        assert!(spk_mic.contains("playback.pcm \"bluealsa:DEV=11:22:33:44:55:66,PROFILE=a2dp\""));
+        assert!(spk_mic.contains("capture.pcm \"plughw:Loopback,1,1\""));
+        assert_eq!(parse_asound_conf_mac(&spk_mic).as_deref(), Some("11:22:33:44:55:66"));
+
+        let cast_mic = crate::cast::audio::asound_conf_content_with_mic(
+            "客厅的小米电视 S85",
+            crate::cast::CastAudioMode::Both,
+            Some(1),
+        );
+        assert!(crate::cast::audio::is_cast_asound_conf(&cast_mic));
+        assert!(cast_mic.contains("type asym"));
+        assert!(cast_mic.contains("playback.pcm \"gizlet_cast_play\""));
+        assert!(cast_mic.contains("capture.pcm \"plughw:Loopback,1,1\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_hci_adapter_only_when_controller_exists() {
+        let dir = std::env::temp_dir().join(format!("gizlet-bt-hci-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!has_adapter_at(&dir));
+
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!has_adapter_at(&dir));
+
+        // ACL handle entries alone do not count as a controller directory.
+        fs::create_dir_all(dir.join("hci0:12")).unwrap();
+        assert!(!has_adapter_at(&dir));
+
+        fs::create_dir_all(dir.join("hci0")).unwrap();
+        assert!(has_adapter_at(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
 }

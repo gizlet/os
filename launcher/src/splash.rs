@@ -35,6 +35,14 @@ impl Splash {
         None
     }
 
+    pub fn begin_finish(&mut self) -> bool {
+        match self.0 {}
+    }
+
+    pub fn wait_finish(self, _wait: Duration) -> bool {
+        match self.0 {}
+    }
+
     pub fn finish(self, _wait: Duration) -> bool {
         match self.0 {}
     }
@@ -47,13 +55,15 @@ impl Splash {
         UnixStream::connect(socket).ok().map(Splash)
     }
 
-    /// Asks the splash to finish and waits until the screen is black, at most
-    /// `wait`. Returns whether it finished in time.
-    pub fn finish(mut self, wait: Duration) -> bool {
-        if self.0.write_all(b"finish\n").is_err() {
-            // It went away already, leaving the screen black.
-            return true;
-        }
+    /// Tells the splash to begin its Beat 3 fade-to-black without blocking yet.
+    /// Returns `false` if the splash has already gone away.
+    pub fn begin_finish(&mut self) -> bool {
+        self.0.write_all(b"finish\n").is_ok()
+    }
+
+    /// Waits for a splash that was told to finish via [`Self::begin_finish`]
+    /// until the screen is black, at most `wait`.
+    pub fn wait_finish(mut self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         let mut buffer = [0u8; 64];
         loop {
@@ -70,6 +80,16 @@ impl Splash {
                 Err(_) => return true,
             }
         }
+    }
+
+    /// Asks the splash to finish and waits until the screen is black, at most
+    /// `wait`. Returns whether it finished in time.
+    pub fn finish(mut self, wait: Duration) -> bool {
+        if !self.begin_finish() {
+            // It went away already, leaving the screen black.
+            return true;
+        }
+        self.wait_finish(wait)
     }
 }
 

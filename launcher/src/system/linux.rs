@@ -1,6 +1,7 @@
-//! Linux devices through kernel interfaces and standard tools: sysfs for the
-//! battery and backlight, ALSA's `amixer` for volume, iwd's `iwctl` for
-//! Wi-Fi and systemd for ssh, network time and power.
+//! Linux devices through kernel interfaces, standard D-Bus (`zbus`),
+//! Runtime 1's `libasound.so.2`, and fallback CLI tools: sysfs for the battery
+//! and backlight, ALSA mixer / BlueALSA for volume, iwd for Wi-Fi, BlueZ for
+//! Bluetooth, and systemd for ssh, network time and power.
 //!
 //! On Gizlet OS, Wi-Fi and ssh are switched and the time zone is set with
 //! `gizlet-switch`, which keeps the choice on the data partition so it holds
@@ -9,11 +10,237 @@
 use super::timezone::{valid_zone, AutoZone};
 use super::util::{columns, on_path, run, run_for, strip_ansi};
 use super::*;
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 const SWITCH: &str = "/usr/lib/gizlet/gizlet-switch";
+const SWITCH_DIR: &str = "/data/device/settings/switches";
+const SSH_PASSWORD_FILE: &str = "/data/device/settings/ssh/password";
+const TIMEZONE_FILE: &str = "/data/device/settings/timezone";
 const SSH_KEYS: &str = "/run/gizlet-ssh/authorized_keys";
+
+/// Shared blocking system D-Bus connection (`zbus`) for zero-fork queries to
+/// `org.freedesktop.systemd1`, `net.connman.iwd`, and `org.bluez`.
+mod dbus {
+    use super::*;
+    use zbus::blocking::Connection;
+    use zbus::zvariant::{Array, ObjectPath, OwnedObjectPath, OwnedValue};
+
+    type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+
+    static CONN: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
+
+    fn connect_system() -> Option<Connection> {
+        zbus::blocking::connection::Builder::system()
+            .and_then(|b| b.method_timeout(Duration::from_secs(5)).build())
+            .ok()
+    }
+
+    fn with_conn<T>(f: impl Fn(&Connection) -> zbus::Result<T>) -> Option<T> {
+        let lock = CONN.get_or_init(|| Mutex::new(None));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = connect_system();
+        }
+        if let Some(conn) = guard.as_ref() {
+            match f(conn) {
+                Ok(val) => return Some(val),
+                Err(zbus::Error::InputOutput(ref e))
+                    if e.kind() != std::io::ErrorKind::TimedOut =>
+                {
+                    *guard = connect_system();
+                    if let Some(conn) = guard.as_ref() {
+                        return f(conn).ok();
+                    }
+                }
+                Err(zbus::Error::Connection(_, _)) => {
+                    *guard = connect_system();
+                    if let Some(conn) = guard.as_ref() {
+                        return f(conn).ok();
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Queries `org.freedesktop.systemd1` for whether `unit` (e.g. `"iwd"` or
+    /// `"ssh.service"`) has `ActiveState == "active"`. Returns `None` if D-Bus
+    /// is unreachable so the caller can fall back to `systemctl`.
+    pub fn unit_active(unit: &str) -> Option<bool> {
+        let unit_name = if unit.contains('.') { unit.to_string() } else { format!("{unit}.service") };
+        with_conn(|conn| {
+            let reply = match conn.call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "GetUnit",
+                &(unit_name.as_str(),),
+            ) {
+                Ok(m) => m,
+                Err(zbus::Error::MethodError(name, _, _))
+                    if name.as_str().ends_with("NoSuchUnit") =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            };
+            let path: OwnedObjectPath = reply.body().deserialize()?;
+            let prop = conn.call_method(
+                Some("org.freedesktop.systemd1"),
+                &path,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.freedesktop.systemd1.Unit", "ActiveState"),
+            )?;
+            let val: OwnedValue = prop.body().deserialize()?;
+            Ok(<&str>::try_from(&val).ok() == Some("active"))
+        })
+    }
+
+    fn managed_objects(bus: &str) -> Option<ManagedObjects> {
+        with_conn(|conn| {
+            let reply = conn.call_method(
+                Some(bus),
+                "/",
+                Some("org.freedesktop.DBus.ObjectManager"),
+                "GetManagedObjects",
+                &(),
+            )?;
+            reply.body().deserialize::<ManagedObjects>()
+        })
+    }
+
+    /// Finds the best active iwd station `(station_path, iface_name, connected_network_path)`
+    /// in a single `GetManagedObjects` call, using `select_station` to prefer a connected
+    /// station when multiple wireless interfaces exist.
+    /// Returns `None` if D-Bus is unreachable, `Some(None)` if iwd has no stations yet.
+    pub fn iwd_active_station() -> Option<Option<(String, String, Option<String>)>> {
+        let objects = managed_objects(IWD_BUS)?;
+        let mut stations = Vec::new();
+        for (path, ifaces) in &objects {
+            let Some(dev) = ifaces.get("net.connman.iwd.Device") else { continue };
+            let Some(st) = ifaces.get("net.connman.iwd.Station") else { continue };
+            let Some(iface) = dev.get("Name").and_then(|v| <&str>::try_from(v).ok()) else { continue };
+            let Some(state) = st.get("State").and_then(|v| <&str>::try_from(v).ok()) else { continue };
+            stations.push((path.as_str().to_string(), iface.to_string(), state.to_string()));
+        }
+        let Some((station_path, iface)) = select_station(&stations) else {
+            return Some(None);
+        };
+        let connected = objects
+            .iter()
+            .find(|(p, _)| p.as_str() == station_path)
+            .and_then(|(_, ifaces)| ifaces.get("net.connman.iwd.Station"))
+            .and_then(|st| st.get("ConnectedNetwork"))
+            .and_then(|v| <&ObjectPath<'_>>::try_from(v).ok())
+            .map(|p| p.as_str().to_string());
+        Some(Some((station_path, iface, connected)))
+    }
+
+    /// Finds the iwd station path for `iface` and its connected network path (if any)
+    /// in a single `GetManagedObjects` call.
+    pub fn iwd_station_info(iface: &str) -> Option<(String, Option<String>)> {
+        let objects = managed_objects(IWD_BUS)?;
+        for (path, ifaces) in &objects {
+            let Some(dev) = ifaces.get("net.connman.iwd.Device") else { continue };
+            let Some(st) = ifaces.get("net.connman.iwd.Station") else { continue };
+            let name = dev.get("Name").and_then(|v| <&str>::try_from(v).ok());
+            if name != Some(iface) {
+                continue;
+            }
+            let connected = st
+                .get("ConnectedNetwork")
+                .and_then(|v| <&ObjectPath<'_>>::try_from(v).ok())
+                .map(|p| p.as_str().to_string());
+            return Some((path.as_str().to_string(), connected));
+        }
+        None
+    }
+
+    /// Calls `net.connman.iwd.Station.GetOrderedNetworks` over D-Bus; returns
+    /// `(network_object_path, rssi_dbm)` pairs.
+    pub fn iwd_ordered_networks(station: &str) -> Option<Vec<(String, i32)>> {
+        with_conn(|conn| {
+            let reply = conn.call_method(
+                Some(IWD_BUS),
+                station,
+                Some("net.connman.iwd.Station"),
+                "GetOrderedNetworks",
+                &(),
+            )?;
+            let list: Vec<(OwnedObjectPath, i16)> = reply.body().deserialize()?;
+            Ok(list
+                .into_iter()
+                .map(|(p, rssi)| (p.as_str().to_string(), i32::from(rssi) / 100))
+                .collect())
+        })
+    }
+
+    /// Reads all BlueZ devices in one `GetManagedObjects` D-Bus call (0 `bluetoothctl` forks).
+    pub fn bluez_devices(
+        paired_only: bool,
+        cfg: Option<&gizlet_launcher::bt_remote::config::RemoteConfig>,
+    ) -> Option<Vec<BtDevice>> {
+        let objects = managed_objects("org.bluez")?;
+        let mut out = Vec::new();
+        for ifaces in objects.values() {
+            let Some(props) = ifaces.get("org.bluez.Device1") else { continue };
+            let Some(address) = props.get("Address").and_then(|v| <&str>::try_from(v).ok()) else {
+                continue;
+            };
+            let paired = props.get("Paired").and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
+            if paired_only && !paired {
+                continue;
+            }
+            let trusted = props.get("Trusted").and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
+            let connected = props.get("Connected").and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
+            let name = props.get("Name").and_then(|v| <&str>::try_from(v).ok());
+            let alias = props.get("Alias").and_then(|v| <&str>::try_from(v).ok());
+            let icon = props.get("Icon").and_then(|v| <&str>::try_from(v).ok());
+            let appearance = props
+                .get("Appearance")
+                .and_then(|v| u16::try_from(v).ok().or_else(|| u32::try_from(v).ok().map(|n| n as u16)));
+            let modalias = props.get("Modalias").and_then(|v| <&str>::try_from(v).ok());
+            let battery_percent = ifaces
+                .get("org.bluez.Battery1")
+                .and_then(|b| b.get("Percentage"))
+                .and_then(|v| u8::try_from(v).ok());
+            let uuids: Vec<String> = props
+                .get("UUIDs")
+                .and_then(|v| <&Array<'_>>::try_from(v).ok())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| <&str>::try_from(item).ok().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let force_remote =
+                cfg.is_some_and(|c| gizlet_launcher::bt_remote::config::is_forced_remote(c, address));
+            out.push(gizlet_launcher::bluetooth::from_dbus_properties(
+                gizlet_launcher::bluetooth::DbusDeviceProps {
+                    address,
+                    name,
+                    alias,
+                    icon,
+                    paired,
+                    trusted,
+                    connected,
+                    uuids: &uuids,
+                    appearance,
+                    modalias,
+                    battery_percent,
+                    force_remote,
+                },
+            ));
+        }
+        Some(out)
+    }
+}
 
 pub fn devices() -> Devices {
     Devices {
@@ -44,6 +271,9 @@ fn class_dirs(class: &str) -> Vec<PathBuf> {
 }
 
 fn active(unit: &str) -> bool {
+    if let Some(is_active) = dbus::unit_active(unit) {
+        return is_active;
+    }
     run("systemctl", &["is-active", "--quiet", unit]).is_ok()
 }
 
@@ -51,32 +281,40 @@ fn switch(name: &str, on: bool) -> Result<(), String> {
     run_for(Duration::from_secs(30), SWITCH, &[name, if on { "on" } else { "off" }]).map(|_| ())
 }
 
-/// Detected on every read: a battery driver may bind after the launcher starts.
+/// Detected on every read in a single `/sys/class/power_supply` pass: a battery
+/// driver may bind after the launcher starts.
 struct SysfsBattery;
 
 impl BatterySource for SysfsBattery {
     fn read(&mut self) -> Result<Battery, Missing> {
-        // Supplies of scope Device are peripherals', such as a gamepad's battery.
-        let own = |d: &PathBuf| read_trim(&d.join("scope")).as_deref() != Some("Device");
-        let dir = class_dirs("power_supply")
-            .into_iter()
-            .find(|d| own(d) && read_trim(&d.join("type")).as_deref() == Some("Battery") && d.join("capacity").exists())
-            .ok_or(Missing::NoHardware)?;
+        let mut battery_dir: Option<PathBuf> = None;
+        let mut supply_online = false;
+        for d in class_dirs("power_supply") {
+            if read_trim(&d.join("scope")).as_deref() == Some("Device") {
+                continue;
+            }
+            let kind = read_trim(&d.join("type"));
+            if kind.as_deref() == Some("Battery") {
+                if battery_dir.is_none() && d.join("capacity").exists() {
+                    battery_dir = Some(d);
+                }
+            } else if read_trim(&d.join("online")).as_deref() == Some("1") {
+                supply_online = true;
+            }
+        }
+        let dir = battery_dir.ok_or(Missing::NoHardware)?;
         let percent = read_trim(&dir.join("capacity"))
             .and_then(|c| c.parse::<u16>().ok())
             .ok_or_else(|| Missing::Error("capacity unreadable".into()))?
             .min(100) as u8;
         let num = |name: &str| read_trim(&dir.join(name)).and_then(|v| v.parse::<i64>().ok());
         let first = |names: &[&str]| names.iter().find_map(|n| num(n));
-        // The kernel counts current into the battery as positive.
-        let inflow = first(&["current_avg", "current_now"]).is_some_and(|c| c > 0);
-        let supply_online = class_dirs("power_supply").iter().any(|d| {
-            own(d) && read_trim(&d.join("type")).as_deref() != Some("Battery") && read_trim(&d.join("online")).as_deref() == Some("1")
-        });
+        // Read current once and reuse for both inflow detection and gauge estimation.
+        let current = first(&["current_avg", "current_now"]);
+        let inflow = current.is_some_and(|c| c > 0);
         let charge = charge_state(read_trim(&dir.join("status")).as_deref(), supply_online, inflow);
-        // The averages are steadier than the instant values.
         let gauge = Gauge {
-            current: first(&["current_avg", "current_now"]),
+            current,
             volts: first(&["voltage_avg", "voltage_now"]),
             power: first(&["power_avg", "power_now"]),
             charge: num("charge_now"),
@@ -123,7 +361,8 @@ impl Gauge {
 }
 
 pub(crate) struct SysfsBacklight {
-    dir: PathBuf,
+    path: PathBuf,
+    file: Option<File>,
     max: u32,
 }
 
@@ -134,193 +373,75 @@ impl SysfsBacklight {
             .and_then(|m| m.parse().ok())
             .filter(|m| *m > 0)
             .ok_or_else(|| Missing::Error("max_brightness unreadable".into()))?;
-        Ok(SysfsBacklight { dir, max })
+        let path = dir.join("brightness");
+        let file = OpenOptions::new().read(true).write(true).open(&path).ok();
+        Ok(SysfsBacklight { path, file, max })
+    }
+
+    fn ensure_file(&mut self) -> Option<&mut File> {
+        if self.file.is_none() {
+            self.file = OpenOptions::new().read(true).write(true).open(&self.path).ok();
+        }
+        self.file.as_mut()
     }
 }
 
 impl Level for SysfsBacklight {
     fn get(&mut self) -> Option<f32> {
-        let v: u32 = read_trim(&self.dir.join("brightness"))?.parse().ok()?;
+        if let Some(file) = self.ensure_file() {
+            let mut buf = [0u8; 32];
+            if file.seek(SeekFrom::Start(0)).is_ok() {
+                if let Ok(n) = file.read(&mut buf) {
+                    if let Ok(s) = std::str::from_utf8(&buf[..n]) {
+                        if let Ok(v) = s.trim().parse::<u32>() {
+                            return Some(v as f32 / self.max as f32);
+                        }
+                    }
+                }
+            }
+            self.file = None;
+        }
+        let v: u32 = read_trim(&self.path)?.parse().ok()?;
         Some(v as f32 / self.max as f32)
     }
+
     fn set(&mut self, value: f32) -> Result<(), String> {
         // Never fully dark: a black screen looks like a dead device.
         let raw = ((value * self.max as f32).round() as u32).clamp((self.max / 20).max(1), self.max);
-        fs::write(self.dir.join("brightness"), raw.to_string()).map_err(|e| format!("backlight: {e}"))
-    }
-}
-
-pub(super) struct Amixer {
-    card: String,
-    control: String,
-    /// The decibels the volume runs along, from the control's range; without
-    /// one, it is set by percentage.
-    curve: Option<Curve>,
-}
-
-/// Equal steps in decibels sound equally large: 0 is silent, and above it the
-/// level runs evenly from `top - span` to `top`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Curve {
-    top: f32,
-    span: f32,
-}
-
-impl Curve {
-    /// Full volume stays this far below the control's maximum: the R36S's
-    /// speaker distorts at its 0 dB.
-    const HEADROOM_DB: f32 = 10.0;
-    /// The widest range used. The R36S's `Master` spans 95 dB, half of it
-    /// too quiet to hear.
-    const SPAN_DB: f32 = 40.0;
-    /// A narrower usable range is set by percentage instead.
-    const MIN_SPAN_DB: f32 = 12.0;
-
-    /// The curve for a control from `min` to `max` dB.
-    fn new(min: f32, max: f32) -> Option<Curve> {
-        let top = max - Curve::HEADROOM_DB;
-        let span = Curve::SPAN_DB.min(top - min);
-        (span >= Curve::MIN_SPAN_DB).then_some(Curve { top, span })
-    }
-
-    /// The decibels for a 0–1 level, or None for silence at 0.
-    fn db(self, value: f32) -> Option<f32> {
-        (value > 0.0).then(|| self.top - self.span * (1.0 - value.min(1.0)))
-    }
-
-    /// The 0–1 level for decibels; louder than the top reads as 1.
-    fn level(self, db: f32) -> f32 {
-        (1.0 - (self.top - db) / self.span).clamp(0.0, 1.0)
-    }
-}
-
-impl Amixer {
-    const PREFERRED: [&'static str; 6] = ["Master", "Playback", "PCM", "Speaker", "Headphone", "DAC"];
-
-    pub(super) fn detect() -> Result<Amixer, Missing> {
-        let cards = read_trim(Path::new("/proc/asound/cards")).unwrap_or_default();
-        if cards.is_empty() || cards.contains("no soundcards") {
-            return Err(Missing::NoHardware);
+        let text = raw.to_string();
+        if let Some(file) = self.ensure_file() {
+            if file.seek(SeekFrom::Start(0)).is_ok() && file.write_all(text.as_bytes()).is_ok() {
+                return Ok(());
+            }
+            self.file = None;
         }
-        if !on_path("amixer") {
-            return Err(Missing::NoService("alsa-utils"));
-        }
-        let card = cards
-            .lines()
-            .find_map(|line| {
-                let first = line.split_whitespace().next()?;
-                first.bytes().all(|b| b.is_ascii_digit()).then(|| first.to_string())
-            })
-            .unwrap_or_else(|| "0".to_string());
-        // Always address the hardware card explicitly so `/run/gizlet-asound.conf`
-        // setting `ctl.!default "bluealsa"` never redirects hardware mixer calls.
-        let list = run("amixer", &["-c", &card, "scontrols"]).map_err(Missing::Error)?;
-        let names: Vec<String> = list.lines().filter_map(|l| l.split('\'').nth(1).map(String::from)).collect();
-        let control = Self::PREFERRED
-            .iter()
-            .find_map(|p| names.iter().find(|n| n.as_str() == *p))
-            .or_else(|| names.first())
-            .cloned()
-            .ok_or(Missing::NoHardware)?;
-        let curve = [format!("name={control} Playback Volume"), format!("name={control} Volume")]
-            .iter()
-            .find_map(|id| run("amixer", &["-c", &card, "cget", id]).ok().and_then(|out| db_range(&out)))
-            .and_then(|(min, max)| Curve::new(min, max));
-        Ok(Amixer { card, control, curve })
+        fs::write(&self.path, text).map_err(|e| format!("backlight: {e}"))
     }
 }
 
-/// The first `[NUMBER<suffix>` in amixer's output, such as `[70%]` or `[-28.69dB]`.
-fn bracket(out: &str, suffix: &str) -> Option<f32> {
-    out.split('[').find_map(|p| p.split_once(suffix).map(|(n, _)| n)).and_then(|n| n.parse().ok())
-}
-
-/// A control's decibel range from `amixer cget`: its `dBminmax`, `dBlinear`
-/// or `dBscale` line, the last with the raw range from the type line.
-fn db_range(out: &str) -> Option<(f32, f32)> {
-    let field = |line: &str, key: &str| -> Option<f32> {
-        let rest = &line[line.find(key)? + key.len()..];
-        rest.split(|c| c == ',' || c == ' ').next()?.trim_end_matches("dB").parse().ok()
-    };
-    let db = out.lines().find(|l| l.contains("| dB"))?;
-    let min = field(db, "-min=")?;
-    if db.contains("dBscale-") {
-        let raw = out.lines().find(|l| l.contains("type=INTEGER"))?;
-        let steps = field(raw, ",max=")? - field(raw, ",min=")?;
-        return Some((min, min + field(db, ",step=")? * steps));
-    }
-    Some((min, field(db, ",max=")?))
-}
-
-impl Level for Amixer {
-    fn get(&mut self) -> Option<f32> {
-        let out = run("amixer", &["-c", &self.card, "sget", &self.control]).ok()?;
-        let pct = bracket(&out, "%]")?;
-        match (self.curve, bracket(&out, "dB]")) {
-            (Some(_), Some(_)) if pct == 0.0 => Some(0.0),
-            (Some(curve), Some(db)) => Some(curve.level(db)),
-            _ => Some(pct / 100.0),
-        }
-    }
-    fn set(&mut self, value: f32) -> Result<(), String> {
-        let level = match self.curve {
-            _ if value <= 0.0 => "0%".into(),
-            Some(curve) => format!("{:.2}dB", curve.db(value).unwrap_or(curve.top)),
-            None => format!("{}%", (value * 100.0).round() as u32),
-        };
-        run("amixer", &["-q", "-c", &self.card, "--", "sset", &self.control, &level]).map(|_| ())
-    }
-}
-
-/// Output volume that follows the active audio target: BlueALSA A2DP volume
-/// while `/run/gizlet-asound.conf` routes sound to a connected Bluetooth
-/// speaker, otherwise the onboard ALSA hardware mixer.
-pub(crate) struct AudioVolume {
-    hardware: Option<Amixer>,
-}
+/// Output volume delegating to the shared raylib-free `gizlet_launcher::audio_volume::AudioVolume`
+/// (in-process `libasound.so.2`, `amixer` fallback, and BlueALSA A2DP volume).
+struct AudioVolume(gizlet_launcher::audio_volume::AudioVolume);
 
 impl AudioVolume {
-    pub(crate) fn detect() -> Result<AudioVolume, Missing> {
-        match Amixer::detect() {
-            Ok(amixer) => Ok(AudioVolume { hardware: Some(amixer) }),
-            Err(missing) => {
-                if gizlet_launcher::bluetooth::active_routed_pcm().is_some() {
-                    Ok(AudioVolume { hardware: None })
-                } else {
-                    Err(missing)
-                }
-            }
-        }
+    fn detect() -> Result<AudioVolume, Missing> {
+        gizlet_launcher::audio_volume::AudioVolume::detect()
+            .map(AudioVolume)
+            .map_err(|missing| match missing {
+                gizlet_launcher::audio_volume::AudioMissing::NoHardware => Missing::NoHardware,
+                gizlet_launcher::audio_volume::AudioMissing::NoService(s) => Missing::NoService(s),
+                gizlet_launcher::audio_volume::AudioMissing::Error(e) => Missing::Error(e),
+            })
     }
 }
 
 impl Level for AudioVolume {
     fn get(&mut self) -> Option<f32> {
-        if let Some(pcm) = gizlet_launcher::bluetooth::active_routed_pcm() {
-            if let Ok(out) = run_for(Duration::from_secs(3), gizlet_launcher::bluetooth::BLUEALSA_CLI, &["volume", &pcm.path]) {
-                if let Some(level) = gizlet_launcher::bluetooth::parse_bluealsa_volume(&out) {
-                    return Some(level);
-                }
-            }
-        }
-        self.hardware.as_mut()?.get()
+        gizlet_launcher::audio_volume::VolumeLevel::get(&mut self.0)
     }
 
     fn set(&mut self, value: f32) -> Result<(), String> {
-        if let Some(pcm) = gizlet_launcher::bluetooth::active_routed_pcm() {
-            let cli = gizlet_launcher::bluetooth::BLUEALSA_CLI;
-            if value <= 0.0 {
-                let _ = run_for(Duration::from_secs(3), cli, &["volume", &pcm.path, "0"]);
-                return run_for(Duration::from_secs(3), cli, &["mute", &pcm.path, "on"]).map(|_| ());
-            }
-            let _ = run_for(Duration::from_secs(3), cli, &["mute", &pcm.path, "off"]);
-            let level = gizlet_launcher::bluetooth::format_bluealsa_volume(value).to_string();
-            return run_for(Duration::from_secs(3), cli, &["volume", &pcm.path, &level]).map(|_| ());
-        }
-        match self.hardware.as_mut() {
-            Some(hw) => hw.set(value),
-            None => Err("no audio device".into()),
-        }
+        gizlet_launcher::audio_volume::VolumeLevel::set(&mut self.0, value)
     }
 }
 
@@ -338,7 +459,7 @@ impl Iwd {
         Ok(Iwd { switchable: Path::new(SWITCH).exists() })
     }
 
-    fn iface() -> Option<String> {
+    fn sysfs_iface() -> Option<String> {
         class_dirs("net")
             .into_iter()
             .find(|d| d.join("wireless").exists() || d.join("phy80211").exists())
@@ -358,13 +479,39 @@ impl Iwd {
         if !Self::running() {
             return Err("Wi-Fi is off".into());
         }
-        Self::iface().ok_or_else(|| "no Wi-Fi adapter".into())
+        match dbus::iwd_active_station() {
+            Some(Some((_, iface, _))) => return Ok(iface),
+            Some(None) => {}
+            None => {
+                if let Some((_, iface)) = Self::dbus_active_station() {
+                    return Ok(iface);
+                }
+            }
+        }
+        Self::sysfs_iface().ok_or_else(|| "no Wi-Fi adapter".into())
+    }
+
+    /// Best active iwd station as `(object path, interface name)`, preferring a
+    /// connected station when multiple wireless interfaces exist.
+    fn dbus_active_station() -> Option<(String, String)> {
+        let tree = busctl(&["--list", "tree", IWD_BUS]).ok()?;
+        let stations: Vec<(String, String, String)> = dbus_device_paths(&tree)
+            .into_iter()
+            .filter_map(|path| {
+                let state = busctl(&["get-property", IWD_BUS, path, "net.connman.iwd.Station", "State"]).ok()?;
+                let state = busctl_values(&state).get(1)?.clone();
+                let name = busctl(&["get-property", IWD_BUS, path, "net.connman.iwd.Device", "Name"]).ok()?;
+                let iface = busctl_values(&name).get(1)?.clone();
+                Some((path.to_string(), iface, state))
+            })
+            .collect();
+        select_station(&stations)
     }
 
     /// iwd's station object for `iface`, such as `/net/connman/iwd/0/4`.
     fn dbus_station(iface: &str) -> Option<String> {
         let tree = busctl(&["--list", "tree", IWD_BUS]).ok()?;
-        tree.lines().map(str::trim).filter(|p| p.split('/').filter(|c| !c.is_empty()).count() == 5).find_map(|path| {
+        dbus_device_paths(&tree).into_iter().find_map(|path| {
             let name = busctl(&["get-property", IWD_BUS, path, "net.connman.iwd.Device", "Name"]).ok()?;
             (busctl_values(&name).get(1).map(String::as_str) == Some(iface)).then(|| path.to_string())
         })
@@ -431,6 +578,42 @@ fn busctl_values(out: &str) -> Vec<String> {
         }
     }
     values
+}
+
+/// Device object paths in `busctl --list tree net.connman.iwd` (`/net/connman/iwd/<phy>/<dev>`).
+fn dbus_device_paths(tree: &str) -> Vec<&str> {
+    tree.lines()
+        .map(str::trim)
+        .filter(|p| {
+            let Some(rest) = p.strip_prefix("/net/connman/iwd/") else { return false };
+            let mut parts = rest.split('/');
+            matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(phy), Some(dev), None)
+                    if !phy.is_empty()
+                        && phy.bytes().all(|b| b.is_ascii_digit())
+                        && !dev.is_empty()
+                        && dev.bytes().all(|b| b.is_ascii_digit())
+            )
+        })
+        .collect()
+}
+
+/// Choose the preferred iwd station from `(object_path, iface_name, state)` tuples:
+/// connected first, then connecting/roaming, then alphabetically by interface name.
+fn select_station(stations: &[(String, String, String)]) -> Option<(String, String)> {
+    let rank = |state: &str| match state {
+        "connected" => 0u8,
+        "connecting" | "roaming" => 1u8,
+        _ => 2u8,
+    };
+    stations
+        .iter()
+        .filter(|(_, iface, _)| !iface.is_empty())
+        .min_by(|(_, iface_a, state_a), (_, iface_b, state_b)| {
+            rank(state_a).cmp(&rank(state_b)).then_with(|| iface_a.cmp(iface_b))
+        })
+        .map(|(path, iface, _)| (path.clone(), iface.clone()))
 }
 
 /// A network object `/net/connman/iwd/0/4/HEX_TYPE`: its SSID, exactly, from
@@ -504,17 +687,37 @@ fn network_row(row: &str) -> Option<(String, String, String)> {
 impl Wifi for Iwd {
     fn state(&mut self) -> Result<WifiState, String> {
         let on = Self::running();
-        let iface = Self::iface();
-        let mut state = WifiState { on, adapter: iface.is_some(), link: WifiLink::default() };
-        let (true, Some(iface)) = (on, iface) else { return Ok(state) };
-        if let Some(station) = Self::dbus_station(&iface) {
-            if let Some(path) = Self::dbus_connected(&station) {
-                state.link.ssid = network_object(&path).map(|(ssid, _)| ssid);
-                let networks = Self::dbus_networks(&station).unwrap_or_default();
-                state.link.signal = networks.iter().find(|(p, _)| *p == path).map(|(_, dbm)| signal_percent(*dbm));
-            }
-            return Ok(state);
+        if !on {
+            return Ok(WifiState { on, adapter: Self::sysfs_iface().is_some(), link: WifiLink::default() });
         }
+        match dbus::iwd_active_station() {
+            Some(Some((station, _, connected))) => {
+                let mut state = WifiState { on: true, adapter: true, link: WifiLink::default() };
+                if let Some(path) = connected {
+                    state.link.ssid = network_object(&path).map(|(ssid, _)| ssid);
+                    let networks = dbus::iwd_ordered_networks(&station)
+                        .or_else(|| Self::dbus_networks(&station))
+                        .unwrap_or_default();
+                    state.link.signal = networks.iter().find(|(p, _)| *p == path).map(|(_, dbm)| signal_percent(*dbm));
+                }
+                return Ok(state);
+            }
+            Some(None) => {}
+            None => {
+                if let Some((station, _)) = Self::dbus_active_station() {
+                    let mut state = WifiState { on: true, adapter: true, link: WifiLink::default() };
+                    if let Some(path) = Self::dbus_connected(&station) {
+                        state.link.ssid = network_object(&path).map(|(ssid, _)| ssid);
+                        let networks = Self::dbus_networks(&station).unwrap_or_default();
+                        state.link.signal = networks.iter().find(|(p, _)| *p == path).map(|(_, dbm)| signal_percent(*dbm));
+                    }
+                    return Ok(state);
+                }
+            }
+        }
+        let iface = Self::sysfs_iface();
+        let mut state = WifiState { on: true, adapter: iface.is_some(), link: WifiLink::default() };
+        let Some(iface) = iface else { return Ok(state) };
         // iwd needs a moment after starting before it lists the station.
         let Ok(out) = Self::iwctl(&["station", &iface, "show"], 5) else { return Ok(state) };
         for line in out.lines() {
@@ -544,10 +747,14 @@ impl Wifi for Iwd {
         // next snapshot. `iwctl station list` exits 0 even with zero adapters.
         if on {
             for _ in 0..24 {
-                if Self::iface().is_some_and(|iface| {
-                    Self::dbus_station(&iface).is_some()
-                        || Self::iwctl(&["station", &iface, "show"], 3).is_ok()
-                }) {
+                let ready = match dbus::iwd_active_station() {
+                    Some(Some(_)) => true,
+                    Some(None) => false,
+                    None => Self::dbus_active_station().is_some(),
+                };
+                if ready
+                    || Self::sysfs_iface().is_some_and(|iface| Self::iwctl(&["station", &iface, "show"], 3).is_ok())
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -562,7 +769,10 @@ impl Wifi for Iwd {
         let _ = Self::iwctl(&["station", &iface, "scan"], 10);
         std::thread::sleep(Duration::from_secs(3));
         let known = Self::known();
-        if let Some(networks) = Self::dbus_station(&iface).and_then(|s| Self::dbus_networks(&s)) {
+        if let Some(networks) = dbus::iwd_station_info(&iface)
+            .and_then(|(s, _)| dbus::iwd_ordered_networks(&s))
+            .or_else(|| Self::dbus_station(&iface).and_then(|s| Self::dbus_networks(&s)))
+        {
             return Ok(networks
                 .into_iter()
                 .filter_map(|(path, dbm)| {
@@ -607,9 +817,11 @@ impl Wifi for Iwd {
     }
 }
 
-/// Bluetooth through BlueZ (`bluetoothctl` and `btmgmt`) and BlueALSA (`bluealsa-cli`).
+/// Bluetooth through BlueZ D-Bus (`zbus`, with `bluetoothctl`/`btmgmt` fallback) and BlueALSA.
 struct Bluez {
     device_dir: PathBuf,
+    /// Cached `btmgmt` BR/EDR capability keyed by `(hci_index, usb_id)` so `btmgmt` is never forked every 4 s.
+    br_edr_cache: Option<(usize, Option<(String, String)>, bool)>,
 }
 
 impl Bluez {
@@ -618,7 +830,7 @@ impl Bluez {
             return Err(Missing::NoService("bluez"));
         }
         let device_dir = gizlet_launcher::apps::Library::new(gizlet_launcher::apps::prefix()).device_dir().to_path_buf();
-        Ok(Bluez { device_dir })
+        Ok(Bluez { device_dir, br_edr_cache: None })
     }
 
     fn running() -> bool {
@@ -629,8 +841,8 @@ impl Bluez {
         run_for(Duration::from_secs(limit), "bluetoothctl", args).map(|s| strip_ansi(&s))
     }
 
-    /// Reads the first `hciN` controller from sysfs and checks BR/EDR support via `btmgmt`.
-    fn read_adapter() -> Option<(usize, AdapterInfo)> {
+    /// Reads the first `hciN` controller from sysfs and caches BR/EDR capability per adapter.
+    fn read_adapter(&mut self) -> Option<(usize, AdapterInfo)> {
         let dir = class_dirs("bluetooth").into_iter().find(|d| {
             d.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("hci"))
         })?;
@@ -671,45 +883,74 @@ impl Bluez {
             hci_name
         };
 
-        let index_str = index.to_string();
-        let br_edr = if on_path("btmgmt") {
-            run_for(Duration::from_secs(3), "btmgmt", &["--index", &index_str, "info"])
-                .map(|out| gizlet_launcher::bluetooth::parse_btmgmt_br_edr(&out))
-                .unwrap_or(!onboard_max2)
-        } else {
-            !onboard_max2
+        let br_edr = match &self.br_edr_cache {
+            Some((cached_idx, cached_usb, cached_br)) if *cached_idx == index && *cached_usb == usb_id => *cached_br,
+            _ => {
+                let index_str = index.to_string();
+                let probed = if on_path("btmgmt") {
+                    run_for(Duration::from_secs(3), "btmgmt", &["--index", &index_str, "info"])
+                        .map(|out| gizlet_launcher::bluetooth::parse_btmgmt_br_edr(&out))
+                        .unwrap_or(!onboard_max2)
+                } else {
+                    !onboard_max2
+                };
+                self.br_edr_cache = Some((index, usb_id.clone(), probed));
+                probed
+            }
         };
 
         Some((index, AdapterInfo { name, br_edr, onboard_max2, usb_id }))
     }
 
-    fn device_info(address: &str, fallback_name: &str, paired_hint: bool) -> BtDevice {
+    fn device_info(
+        cfg: &gizlet_launcher::bt_remote::config::RemoteConfig,
+        address: &str,
+        fallback_name: &str,
+        paired_hint: bool,
+    ) -> BtDevice {
+        let force_remote = gizlet_launcher::bt_remote::config::is_forced_remote(cfg, address);
         match Self::bluetoothctl(&["info", address], 3) {
             Ok(out) => {
-                let mut dev = gizlet_launcher::bluetooth::parse_bluetoothctl_info(&out, address);
+                let mut dev = gizlet_launcher::bluetooth::parse_bluetoothctl_info_with_override(
+                    &out,
+                    address,
+                    force_remote,
+                );
                 if dev.name == dev.address && !fallback_name.is_empty() && fallback_name != address {
                     dev.name = fallback_name.to_string();
+                    dev.has_name = true;
                 }
                 dev
             }
-            Err(_) => BtDevice {
-                address: address.to_ascii_uppercase(),
-                name: if fallback_name.is_empty() { address.to_ascii_uppercase() } else { fallback_name.to_string() },
-                kind: DeviceKind::Unknown,
-                paired: paired_hint,
-                connected: false,
-                trusted: false,
-                audio_output: false,
-            },
+            Err(_) => {
+                let name = if fallback_name.is_empty() {
+                    address.to_ascii_uppercase()
+                } else {
+                    fallback_name.to_string()
+                };
+                BtDevice {
+                    address: address.to_ascii_uppercase(),
+                    name,
+                    kind: if force_remote { DeviceKind::Remote } else { DeviceKind::Unknown },
+                    paired: paired_hint,
+                    has_name: !fallback_name.is_empty() && fallback_name != address,
+                    ..BtDevice::default()
+                }
+            }
         }
     }
 
     fn wait_for_audio_sync(&self, address: &str) {
+        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let info = Self::device_info(&cfg, address, "", true);
+        if info.kind == DeviceKind::Remote || info.has_voice_mic {
+            let _ = gizlet_launcher::bt_remote::ensure_running(&gizlet_launcher::apps::prefix());
+            gizlet_launcher::bt_remote::send_one_shot(&gizlet_launcher::bt_remote::DaemonCommand::Reload);
+        }
         if !gizlet_launcher::bluetooth::current_audio_ready(&self.device_dir) {
             gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
             return;
         }
-        let info = Self::device_info(address, "", true);
         if info.kind == DeviceKind::Speaker {
             for _ in 0..10 {
                 if let Some(pcm) = gizlet_launcher::bluetooth::sync_audio_output_prefer(&self.device_dir, Some(address)) {
@@ -722,14 +963,182 @@ impl Bluez {
         }
         gizlet_launcher::bluetooth::sync_audio_output_prefer(&self.device_dir, Some(address));
     }
+
+    fn connect_idempotent(address: &str) -> Result<(), String> {
+        if let Err(err) = Self::bluetoothctl(&["connect", address], 20) {
+            if !err.contains("AlreadyConnected") {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn find_device_path_and_name(conn: &mut gizlet_launcher::dbus::Connection, address: &str, hci_idx: usize) -> (String, String) {
+        use gizlet_launcher::dbus::Value;
+        let canonical = address.to_ascii_uppercase();
+        if let Ok(reply) = conn.call("org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", Vec::new()) {
+            if let Some(objs) = reply.body.first().and_then(Value::as_dict_entries) {
+                for (path_v, ifaces) in objs {
+                    let Some(path) = path_v.as_str() else { continue };
+                    let Some(props) = ifaces.dict_get("org.bluez.Device1") else { continue };
+                    if props.dict_get("Address").and_then(Value::as_str).is_some_and(|a| a.eq_ignore_ascii_case(&canonical)) {
+                        let name = props
+                            .dict_get("Name")
+                            .or_else(|| props.dict_get("Alias"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(&canonical)
+                            .to_string();
+                        return (path.to_string(), name);
+                    }
+                }
+            }
+        }
+        let dev_seg = canonical.replace(':', "_");
+        (format!("/org/bluez/hci{hci_idx}/dev_{dev_seg}"), canonical)
+    }
+
+    fn pair_via_dbus_display_agent(
+        address: &str,
+        hci_idx: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_passkey: &mut dyn FnMut(Option<BtPasskey>),
+    ) -> Result<(), String> {
+        use gizlet_launcher::dbus::{Connection, MsgType, Value};
+        use std::sync::atomic::Ordering;
+
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        let mut conn = Connection::connect_system(false).map_err(|e| format!("D-Bus connect failed: {e}"))?;
+        let (dev_path, dev_name) = Self::find_device_path_and_name(&mut conn, address, hci_idx);
+        const AGENT_PATH: &str = "/gizlet/bt/agent";
+
+        conn.call(
+            "org.bluez",
+            "/org/bluez",
+            "org.bluez.AgentManager1",
+            "RegisterAgent",
+            vec![Value::ObjectPath(AGENT_PATH.into()), Value::String("DisplayOnly".into())],
+        )
+        .map_err(|e| format!("RegisterAgent failed: {e}"))?;
+        let _ = conn.call(
+            "org.bluez",
+            "/org/bluez",
+            "org.bluez.AgentManager1",
+            "RequestDefaultAgent",
+            vec![Value::ObjectPath(AGENT_PATH.into())],
+        );
+
+        let pair_serial = conn
+            .send_call("org.bluez", &dev_path, "org.bluez.Device1", "Pair", Vec::new())
+            .map_err(|e| format!("Pair call failed: {e}"))?;
+
+        let started = std::time::Instant::now();
+        let mut showing_passkey = false;
+        let result = loop {
+            if cancel.load(Ordering::Acquire) {
+                let _ = conn.call("org.bluez", &dev_path, "org.bluez.Device1", "CancelPairing", Vec::new());
+                on_passkey(None);
+                break Err("cancelled".into());
+            }
+            let limit = Duration::from_secs(if showing_passkey { 60 } else { 25 });
+            if started.elapsed() > limit {
+                let _ = conn.call("org.bluez", &dev_path, "org.bluez.Device1", "CancelPairing", Vec::new());
+                on_passkey(None);
+                break Err("pairing timed out".into());
+            }
+
+            match conn.try_next_message(60) {
+                Ok(None) => continue,
+                Ok(Some(msg)) => {
+                    if msg.reply_serial == Some(pair_serial) {
+                        on_passkey(None);
+                        if msg.msg_type == MsgType::MethodReturn {
+                            break Ok(());
+                        }
+                        let err_name = msg.error_name.as_deref().unwrap_or("");
+                        let detail = msg.body.first().and_then(Value::as_str).unwrap_or(err_name);
+                        if err_name.contains("AlreadyExists") || detail.contains("AlreadyExists") {
+                            break Ok(());
+                        }
+                        break Err(format!("{err_name}: {detail}"));
+                    }
+                    if msg.msg_type == MsgType::MethodCall && msg.path.as_deref() == Some(AGENT_PATH) {
+                        let member = msg.member.as_deref().unwrap_or("");
+                        match member {
+                            "DisplayPasskey" => {
+                                if let (Some(pk), Some(entered)) = (
+                                    msg.body.get(1).and_then(Value::as_u32),
+                                    msg.body.get(2).and_then(Value::as_u16),
+                                ) {
+                                    showing_passkey = true;
+                                    on_passkey(Some(BtPasskey {
+                                        address: address.to_ascii_uppercase(),
+                                        name: dev_name.clone(),
+                                        passkey: format!("{pk:06}"),
+                                        entered,
+                                    }));
+                                }
+                                let _ = conn.reply_method_return(msg.serial, msg.sender.as_deref(), Vec::new());
+                            }
+                            "DisplayPinCode" => {
+                                if let Some(pin) = msg.body.get(1).and_then(Value::as_str) {
+                                    showing_passkey = true;
+                                    on_passkey(Some(BtPasskey {
+                                        address: address.to_ascii_uppercase(),
+                                        name: dev_name.clone(),
+                                        passkey: pin.to_string(),
+                                        entered: 0,
+                                    }));
+                                }
+                                let _ = conn.reply_method_return(msg.serial, msg.sender.as_deref(), Vec::new());
+                            }
+                            "RequestConfirmation" | "AuthorizeService" => {
+                                let _ = conn.reply_method_return(msg.serial, msg.sender.as_deref(), Vec::new());
+                            }
+                            "Cancel" | "Release" => {
+                                on_passkey(None);
+                                let _ = conn.reply_method_return(msg.serial, msg.sender.as_deref(), Vec::new());
+                            }
+                            _ => {
+                                let _ = conn.reply_error(
+                                    msg.serial,
+                                    msg.sender.as_deref(),
+                                    "org.bluez.Error.Rejected",
+                                    "DisplayOnly agent",
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    on_passkey(None);
+                    break Err(format!("D-Bus error during pairing: {e}"));
+                }
+            }
+        };
+
+        let _ = conn.call(
+            "org.bluez",
+            "/org/bluez",
+            "org.bluez.AgentManager1",
+            "UnregisterAgent",
+            vec![Value::ObjectPath(AGENT_PATH.into())],
+        );
+        result
+    }
 }
 
 impl Bluetooth for Bluez {
     fn state(&mut self) -> Result<BtState, String> {
-        let adapter = Self::read_adapter().map(|(_, info)| info);
+        let adapter = self.read_adapter().map(|(_, info)| info);
         let audio_ready = gizlet_launcher::bluetooth::current_audio_ready(&self.device_dir);
-        let active_pcm = gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
         let Some(adapter) = adapter else {
+            let active_pcm = if Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists() {
+                gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir)
+            } else {
+                None
+            };
             return Ok(BtState {
                 adapter: None,
                 audio_ready,
@@ -738,6 +1147,11 @@ impl Bluetooth for Bluez {
             });
         };
         if !Self::running() {
+            let active_pcm = if Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists() {
+                gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir)
+            } else {
+                None
+            };
             return Ok(BtState {
                 adapter: Some(adapter),
                 audio_ready,
@@ -745,30 +1159,45 @@ impl Bluetooth for Bluez {
                 devices: Vec::new(),
             });
         }
-        let out = match Self::bluetoothctl(&["devices", "Paired"], 5) {
-            Ok(out) => out,
-            Err(_) => {
+        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let mut devices = if let Some(dbus_devs) = dbus::bluez_devices(true, Some(&cfg)) {
+            dbus_devs
+        } else {
+            let Ok(out) = Self::bluetoothctl(&["devices", "Paired"], 5) else {
                 return Ok(BtState {
                     adapter: Some(adapter),
                     audio_ready,
-                    active_pcm: active_pcm.map(|p| p.path),
+                    active_pcm: None,
                     devices: Vec::new(),
                 });
-            }
+            };
+            gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
+                .into_iter()
+                .map(|(addr, fallback)| {
+                    let mut dev = Self::device_info(&cfg, &addr, &fallback, true);
+                    dev.paired = true;
+                    dev
+                })
+                .collect()
         };
-        let mut devices: Vec<BtDevice> = gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
-            .into_iter()
-            .map(|(addr, fallback)| {
-                let mut dev = Self::device_info(&addr, &fallback, true);
-                dev.paired = true;
-                dev.audio_output = dev.connected
-                    && active_pcm.as_ref().is_some_and(|p| p.mac.eq_ignore_ascii_case(&dev.address));
-                dev
-            })
-            .collect();
+        // Only spawn bluealsa-cli when a Bluetooth speaker or ATVV mic is active,
+        // or an existing `/run/gizlet-asound.conf` may need updating/cleanup.
+        let has_connected_speaker = devices.iter().any(|d| d.connected && d.kind == DeviceKind::Speaker);
+        let has_asound = Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists();
+        let has_atvv_mic = gizlet_launcher::bluetooth::active_atvv_mic_route().is_some();
+        let active_pcm = if (audio_ready && has_connected_speaker) || has_asound || has_atvv_mic {
+            gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir)
+        } else {
+            None
+        };
+        for dev in &mut devices {
+            dev.paired = true;
+            dev.audio_output = dev.connected
+                && active_pcm.as_ref().is_some_and(|p| p.mac.eq_ignore_ascii_case(&dev.address));
+        }
         devices.sort_by(|a, b| {
-            (!a.audio_output, !a.connected, a.kind != DeviceKind::Speaker, a.name.to_lowercase())
-                .cmp(&(!b.audio_output, !b.connected, b.kind != DeviceKind::Speaker, b.name.to_lowercase()))
+            (!a.audio_output, !a.connected, a.kind.sort_rank(), a.name.to_lowercase())
+                .cmp(&(!b.audio_output, !b.connected, b.kind.sort_rank(), b.name.to_lowercase()))
         });
         Ok(BtState {
             adapter: Some(adapter),
@@ -779,44 +1208,135 @@ impl Bluetooth for Bluez {
     }
 
     fn scan(&mut self) -> Result<Vec<BtDevice>, String> {
-        let Some((_, adapter)) = Self::read_adapter() else {
+        let Some((_, adapter)) = self.read_adapter() else {
             return Err("no Bluetooth adapter".into());
         };
         if !Self::running() {
             return Err("Bluetooth service is not running".into());
         }
         let _ = Self::bluetoothctl(&["power", "on"], 3);
-        let _ = Self::bluetoothctl(&["--timeout", "6", "scan", "on"], 12);
-        let out = Self::bluetoothctl(&["devices"], 5)?;
-        let mut nearby: Vec<BtDevice> = gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
-            .into_iter()
-            .map(|(addr, fallback)| Self::device_info(&addr, &fallback, false))
-            .filter(|dev| !dev.paired && (adapter.br_edr || dev.kind != DeviceKind::Speaker))
-            .collect();
-        nearby.sort_by(|a, b| {
-            (a.kind == DeviceKind::Unknown, a.name == a.address, a.name.to_lowercase())
-                .cmp(&(b.kind == DeviceKind::Unknown, b.name == b.address, b.name.to_lowercase()))
-        });
-        nearby.truncate(24);
-        Ok(nearby)
+        let _ = Self::bluetoothctl(&["--timeout", "12", "scan", "on"], 18);
+        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let all: Vec<BtDevice> = if let Some(dbus_devs) = dbus::bluez_devices(false, Some(&cfg)) {
+            dbus_devs.into_iter().filter(|d| !d.paired).collect()
+        } else {
+            let out = Self::bluetoothctl(&["devices"], 5)?;
+            gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
+                .into_iter()
+                .map(|(addr, fallback)| Self::device_info(&cfg, &addr, &fallback, false))
+                .filter(|d| !d.paired)
+                .collect()
+        };
+        Ok(gizlet_launcher::bluetooth::filter_and_sort_nearby(all, adapter.br_edr))
     }
 
-    fn pair_and_connect(&mut self, address: &str) -> Result<(), String> {
+    fn scan_guided(
+        &mut self,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_update: &mut dyn FnMut(Vec<BtDevice>),
+    ) -> Result<Vec<BtDevice>, String> {
+        use std::sync::atomic::Ordering;
+
+        let Some((hci_idx, adapter)) = self.read_adapter() else {
+            return Err("no Bluetooth adapter".into());
+        };
+        if !Self::running() {
+            return Err("Bluetooth service is not running".into());
+        }
         let _ = Self::bluetoothctl(&["power", "on"], 3);
-        if let Err(err) = Self::bluetoothctl(&["--agent", "NoInputNoOutput", "pair", address], 20) {
-            if !err.contains("AlreadyExists") {
-                return Err(err);
+
+        let mut dbus_conn = gizlet_launcher::dbus::Connection::connect_system(false).ok();
+        let adapter_path = format!("/org/bluez/hci{hci_idx}");
+        if let Some(ref mut c) = dbus_conn {
+            let _ = c.call("org.bluez", &adapter_path, "org.bluez.Adapter1", "StartDiscovery", Vec::new());
+        } else {
+            let _ = Self::bluetoothctl(&["scan", "on"], 3);
+        }
+
+        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let started = std::time::Instant::now();
+        let mut last_snapshot: Vec<BtDevice> = Vec::new();
+        while started.elapsed() < Duration::from_secs(30) && !cancel.load(Ordering::Acquire) {
+            let candidates: Option<Vec<BtDevice>> = if let Some(dbus_devs) = dbus::bluez_devices(false, Some(&cfg)) {
+                Some(
+                    dbus_devs
+                        .into_iter()
+                        .filter(|d| !d.paired && d.kind != DeviceKind::Speaker)
+                        .collect(),
+                )
+            } else if let Ok(out) = Self::bluetoothctl(&["devices"], 4) {
+                Some(
+                    gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
+                        .into_iter()
+                        .map(|(addr, fallback)| Self::device_info(&cfg, &addr, &fallback, false))
+                        .filter(|d| !d.paired && d.kind != DeviceKind::Speaker)
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            if let Some(all) = candidates {
+                let list = gizlet_launcher::bluetooth::filter_and_sort_nearby(all, adapter.br_edr);
+                if list != last_snapshot {
+                    last_snapshot = list.clone();
+                    on_update(list);
+                }
+            }
+            for _ in 0..15 {
+                if cancel.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(30) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
+
+        if let Some(ref mut c) = dbus_conn {
+            let _ = c.call("org.bluez", &adapter_path, "org.bluez.Adapter1", "StopDiscovery", Vec::new());
+        } else {
+            let _ = Self::bluetoothctl(&["scan", "off"], 3);
+        }
+        Ok(last_snapshot)
+    }
+
+    fn pair_and_connect(
+        &mut self,
+        address: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_passkey: &mut dyn FnMut(Option<BtPasskey>),
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        let _ = Self::bluetoothctl(&["power", "on"], 3);
+        let hci_idx = self.read_adapter().map(|(i, _)| i).unwrap_or(0);
+        match Self::pair_via_dbus_display_agent(address, hci_idx, cancel, on_passkey) {
+            Ok(()) => {}
+            Err(err) if err.starts_with("D-Bus connect failed") => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("cancelled".into());
+                }
+                if let Err(b_err) = Self::bluetoothctl(&["--agent", "NoInputNoOutput", "pair", address], 20) {
+                    if !b_err.contains("AlreadyExists") {
+                        return Err(b_err);
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
         Self::bluetoothctl(&["trust", address], 5)?;
-        Self::bluetoothctl(&["connect", address], 20)?;
+        Self::connect_idempotent(address)?;
         self.wait_for_audio_sync(address);
         Ok(())
     }
 
     fn connect(&mut self, address: &str) -> Result<(), String> {
         let _ = Self::bluetoothctl(&["power", "on"], 3);
-        Self::bluetoothctl(&["connect", address], 20)?;
+        Self::connect_idempotent(address)?;
         self.wait_for_audio_sync(address);
         Ok(())
     }
@@ -829,6 +1349,11 @@ impl Bluetooth for Bluez {
 
     fn forget(&mut self, address: &str) -> Result<(), String> {
         Self::bluetoothctl(&["remove", address], 10)?;
+        let mut cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        if cfg.remove(address) {
+            let _ = cfg.save(&self.device_dir);
+            gizlet_launcher::bt_remote::send_one_shot(&gizlet_launcher::bt_remote::DaemonCommand::Reload);
+        }
         gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
         Ok(())
     }
@@ -850,14 +1375,14 @@ impl Sshd {
 
 impl Ssh for Sshd {
     fn state(&mut self) -> Result<SshState, String> {
-        let on = run(SWITCH, &["ssh"])?.trim() == "on";
+        let on = Path::new(SWITCH_DIR).join("ssh").exists();
         let running = active("ssh");
         let keys = running.then(|| {
             fs::read_to_string(SSH_KEYS)
                 .map(|t| t.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).count())
                 .unwrap_or(0)
         });
-        let password = run(SWITCH, &["ssh-password"]).ok().filter(|p| !p.is_empty());
+        let password = fs::read_to_string(SSH_PASSWORD_FILE).ok().filter(|p| !p.is_empty());
         Ok(SshState { on, running, keys, password })
     }
 
@@ -916,6 +1441,7 @@ impl GizletClock {
             if let Err(error) = run(SWITCH, &["apply-timezone"]) {
                 return AutoTimeZone::Failed(error);
             }
+            crate::clock::invalidate_tz();
         }
         AutoTimeZone::Applied
     }
@@ -923,11 +1449,15 @@ impl GizletClock {
 
 impl Clock for GizletClock {
     fn state(&mut self, network: &[Link]) -> Result<ClockState, String> {
-        let stored = run(SWITCH, &["timezone"])?;
-        let automatic = self.auto.enabled().then(|| self.apply_automatic(network, stored.trim()));
+        let stored = fs::read_to_string(TIMEZONE_FILE)
+            .ok()
+            .and_then(|text| text.lines().next().map(str::trim).map(String::from))
+            .filter(|z| valid_zone(Path::new(ZONE_INFO), z))
+            .unwrap_or_else(|| "Etc/UTC".into());
+        let automatic = self.auto.enabled().then(|| self.apply_automatic(network, &stored));
         let zone = fs::read_link(LOCAL_TIME).ok()
             .and_then(|path| path.strip_prefix(ZONE_INFO).ok()?.to_str().map(str::to_owned))
-            .unwrap_or_else(|| stored.trim().to_owned());
+            .unwrap_or(stored);
         Ok(ClockState {
             zone,
             automatic: automatic.filter(|_| self.auto.enabled()),
@@ -944,6 +1474,7 @@ impl Clock for GizletClock {
             return self.auto.enable(current.trim()).map_err(|error| error.to_string());
         }
         run(SWITCH, &["timezone", zone])?;
+        crate::clock::invalidate_tz();
         Ok(())
     }
 }
@@ -1026,42 +1557,6 @@ mod tests {
     }
 
     #[test]
-    fn sets_the_volume_along_decibels() {
-        let out = "  Limits: Playback 0 - 255\n  Front Left: Playback 178 [70%] [-28.69dB] Capture 178 [70%] [-28.69dB]\n";
-        assert_eq!(bracket(out, "%]"), Some(70.0));
-        assert_eq!(bracket(out, "dB]"), Some(-28.69));
-        assert_eq!(bracket("Front Left: Playback 3 [5%]", "dB]"), None);
-
-        // The R36S's Master.
-        let r36s = "numid=2,iface=MIXER,name='Master Playback Volume'\n  ; type=INTEGER,access=rw---R--,values=2,min=0,max=255,step=0\n  : values=178,178\n  | dBminmax-min=-95.00dB,max=0.00dB\n";
-        assert_eq!(db_range(r36s), Some((-95.0, 0.0)));
-        let scale = "  ; type=INTEGER,access=rw---R--,values=2,min=0,max=63,step=0\n  | dBscale-min=-46.50dB,step=0.75dB,mute=1\n";
-        assert_eq!(db_range(scale), Some((-46.5, 0.75)));
-        assert_eq!(db_range("  ; type=INTEGER,access=rw------,values=2,min=0,max=31,step=0\n"), None);
-
-        let curve = Curve::new(-95.0, 0.0).unwrap();
-        assert_eq!(curve, Curve { top: -10.0, span: 40.0 }, "full volume leaves headroom");
-        assert_eq!(curve.db(0.0), None, "0 is silent");
-        assert_eq!(curve.db(0.5), Some(-30.0));
-        for step in 1..=20 {
-            let v = step as f32 / 20.0;
-            assert!((curve.level(curve.db(v).unwrap()) - v).abs() < 1e-5, "{v} round-trips");
-            // amixer sets the nearest of the R36S's 0.37 dB steps: the slider still shows the same percent.
-            for off in [-0.18, 0.18] {
-                assert_eq!((curve.level(curve.db(v).unwrap() + off) * 100.0).round(), (v * 100.0).round(), "{v} {off}");
-            }
-        }
-        assert_eq!(curve.level(0.0), 1.0, "louder than the top, as set over ssh");
-        assert_eq!(curve.level(-95.0), 0.0);
-
-        // A narrower control keeps its lowest step above its minimum, so a step up from silence holds.
-        let narrow = Curve::new(-30.0, 0.0).unwrap();
-        assert_eq!(narrow, Curve { top: -10.0, span: 20.0 });
-        assert!(narrow.db(0.05).unwrap() > -30.0);
-        assert_eq!(Curve::new(-15.0, 0.0), None, "too narrow: by percentage");
-    }
-
-    #[test]
     fn parses_iwctl_networks_table() {
         let out = "\
                                Available networks
@@ -1098,6 +1593,52 @@ mod tests {
         assert_eq!(v[3].parse::<i32>().unwrap() / 100, -51);
         assert_eq!(busctl_values(r#"s "a \"b\"""#), ["s", "a \"b\""]);
         assert_eq!(network_object("/net/connman/iwd/0/4"), None);
+    }
+
+    #[test]
+    fn selects_active_iwd_station_from_dbus_tree() {
+        let tree = "\
+/
+/net
+/net/connman
+/net/connman/iwd
+/net/connman/iwd/known_networks
+/net/connman/iwd/known_networks/686f6d65_psk
+/net/connman/iwd/0
+/net/connman/iwd/0/4
+/net/connman/iwd/0/4/686f6d65_psk
+/net/connman/iwd/1/7
+";
+        assert_eq!(dbus_device_paths(tree), vec!["/net/connman/iwd/0/4", "/net/connman/iwd/1/7"]);
+
+        let stations = vec![
+            ("/net/connman/iwd/0/4".to_string(), "wlan0".to_string(), "disconnected".to_string()),
+            ("/net/connman/iwd/1/7".to_string(), "wlan1".to_string(), "connected".to_string()),
+        ];
+        assert_eq!(
+            select_station(&stations),
+            Some(("/net/connman/iwd/1/7".to_string(), "wlan1".to_string()))
+        );
+
+        let connecting = vec![
+            ("/net/connman/iwd/0/4".to_string(), "wlan0".to_string(), "disconnected".to_string()),
+            ("/net/connman/iwd/1/7".to_string(), "wlan1".to_string(), "connecting".to_string()),
+        ];
+        assert_eq!(
+            select_station(&connecting),
+            Some(("/net/connman/iwd/1/7".to_string(), "wlan1".to_string()))
+        );
+
+        let tied = vec![
+            ("/net/connman/iwd/1/7".to_string(), "wlan1".to_string(), "disconnected".to_string()),
+            ("/net/connman/iwd/0/4".to_string(), "wlan0".to_string(), "disconnected".to_string()),
+            ("/net/connman/iwd/2/9".to_string(), String::new(), "connected".to_string()),
+        ];
+        assert_eq!(
+            select_station(&tied),
+            Some(("/net/connman/iwd/0/4".to_string(), "wlan0".to_string()))
+        );
+        assert_eq!(select_station(&[]), None);
     }
 
     #[test]

@@ -17,7 +17,7 @@
 //! and a request that carries them follows no redirect. A download the site
 //! sends elsewhere goes on there without them.
 
-use super::{curl, exchange, other, request, unexplained, Error, Store, JSON_LIMIT};
+use super::{http_exchange_with, json_status, other, unexplained, Error, Store, JSON_LIMIT};
 use crate::sites;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -257,20 +257,46 @@ impl Store {
         true
     }
 
-    /// A request to the official site's API that may carry credentials: it follows no redirect.
-    fn official_curl(url: &str) -> Command {
-        let mut c = curl(url);
-        c.args(["--max-redirs", "0"]);
-        c
+    /// Sends a JSON request to the official site via the shared `reqwest` pool without following redirects.
+    fn official_request(
+        method: reqwest::Method,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<String>,
+    ) -> Result<Vec<u8>, Error> {
+        let (status, out) = http_exchange_with(
+            method,
+            url,
+            Some("application/json"),
+            headers,
+            body,
+            JSON_LIMIT,
+            Duration::from_secs(30),
+            false,
+        )?;
+        json_status(status, out)
+    }
+
+    /// Reads the `authorization: Bearer ...` header stored privately in `header_file`.
+    fn read_header_file(header_file: &Path) -> Result<(String, String), Error> {
+        let text = fs::read_to_string(header_file).map_err(other)?;
+        let line = text.lines().next().unwrap_or("").trim();
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| Error::Other("invalid session header file".into()))?;
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() || value.is_empty() {
+            return Err(Error::Other("empty session header".into()));
+        }
+        Ok((name.to_string(), value.to_string()))
     }
 
     /// Asks the official site for a code to sign this device in with.
     pub fn sign_in_code(&self) -> Result<DeviceCode, Error> {
         let url = format!("{}/api/v1/auth/device/code", self.official());
-        let mut c = Self::official_curl(&url);
-        c.args(["-H", "content-type: application/json", "--data-binary", "@-"]);
         let body = serde_json::json!({ "client_id": CLIENT_ID }).to_string();
-        let code: DeviceCode = serde_json::from_slice(&request(&url, c, Some(&body), JSON_LIMIT)?).map_err(other)?;
+        let bytes = Self::official_request(reqwest::Method::POST, &url, Vec::new(), Some(body))?;
+        let code: DeviceCode = serde_json::from_slice(&bytes).map_err(other)?;
         if code.device_code.is_empty() || code.user_code.is_empty() || code.verification_uri.is_empty() {
             return Err(Error::Other("gizlet.io sent an invalid sign-in code".into()));
         }
@@ -387,10 +413,9 @@ impl Store {
 
     fn put_device(&self, origin: &str, header_file: &Path, info: &DeviceInfo) -> Result<(), Error> {
         let url = format!("{origin}/api/v1/me/device");
-        let mut c = Self::official_curl(&url);
-        c.args(["-X", "PUT", "-H", "content-type: application/json", "--data-binary", "@-"]);
-        c.arg("-H").arg(format!("@{}", header_file.display()));
-        request(&url, c, Some(&serde_json::to_string(info).map_err(other)?), JSON_LIMIT).map(|_| ())
+        let auth = Self::read_header_file(header_file)?;
+        let body = serde_json::to_string(info).map_err(other)?;
+        Self::official_request(reqwest::Method::PUT, &url, vec![auth], Some(body)).map(|_| ())
     }
 
     /// Asks once whether `code` was approved, naming the device, whose
@@ -410,12 +435,20 @@ impl Store {
         }
         let url = format!("{origin}/api/v1/auth/device/token");
         let body = serde_json::json!({ "grant_type": DEVICE_GRANT, "device_code": code.device_code, "client_id": CLIENT_ID }).to_string();
-        let mut c = Self::official_curl(&url);
-        c.args(["-H", "content-type: application/json", "--data-binary", "@-"]);
+        let mut headers = Vec::new();
         if let Ok(id) = self.device_id() {
-            c.args(["-H", &format!("x-gizlet-device: {id}")]);
+            headers.push(("x-gizlet-device".into(), id));
         }
-        let (status, body) = exchange(&url, c, Some(&body), JSON_LIMIT)?;
+        let (status, body) = http_exchange_with(
+            reqwest::Method::POST,
+            &url,
+            Some("application/json"),
+            headers,
+            Some(body),
+            JSON_LIMIT,
+            Duration::from_secs(30),
+            false,
+        )?;
         if (200..300).contains(&status) {
             let granted: Granted = serde_json::from_slice(&body).map_err(other)?;
             return Ok(Answer::Session(granted.access_token, granted.expires_in));
@@ -458,9 +491,9 @@ impl Store {
             email: String,
         }
         let url = format!("{origin}/api/v1/auth/get-session");
-        let mut c = Self::official_curl(&url);
-        c.arg("-H").arg(format!("@{}", header_file.display()));
-        let found: Option<Found> = serde_json::from_slice(&request(&url, c, None, JSON_LIMIT)?).map_err(other)?;
+        let auth = Self::read_header_file(header_file)?;
+        let bytes = Self::official_request(reqwest::Method::GET, &url, vec![auth], None)?;
+        let found: Option<Found> = serde_json::from_slice(&bytes).map_err(other)?;
         Ok(found.map(|f| Account {
             origin: origin.into(),
             name: f.user.name,
@@ -483,9 +516,9 @@ impl Store {
             return Err(Error::Api { status: 401, code: "unauthorized".into(), message: "not signed in".into() });
         }
         let url = format!("{}/api/v1/me/openrouter", self.official());
-        let mut c = Self::official_curl(&url);
-        c.arg("-H").arg(self.session_header());
-        let connection: Connection = serde_json::from_slice(&request(&url, c, None, JSON_LIMIT)?).map_err(other)?;
+        let auth = Self::read_header_file(&self.session_path())?;
+        let bytes = Self::official_request(reqwest::Method::GET, &url, vec![auth], None)?;
+        let connection: Connection = serde_json::from_slice(&bytes).map_err(other)?;
         Ok(connection.connected_at.is_some())
     }
 
@@ -495,7 +528,7 @@ impl Store {
     pub fn refresh_lan_keys(&self) -> Result<(), Error> {
         use crate::remote::lan::TrustedKeys;
         let url = format!("{}/api/v1/lan/keys", self.official());
-        let bytes = request(&url, Self::official_curl(&url), None, JSON_LIMIT)?;
+        let bytes = Self::official_request(reqwest::Method::GET, &url, Vec::new(), None)?;
         if TrustedKeys::parse(&bytes).is_empty() {
             return Err(Error::Other(format!("{url} lists no Ed25519 key")));
         }
@@ -539,12 +572,14 @@ impl Store {
                 continue;
             }
             let path = entry.path();
+            let Ok(auth) = Self::read_header_file(&path) else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
             let origin = origin.get_or_insert_with(|| self.official());
             let url = format!("{origin}/api/v1/auth/sign-out");
-            let mut c = Self::official_curl(&url);
-            c.args(["-H", "content-type: application/json", "-H", &format!("origin: {origin}"), "--data-binary", "@-"]);
-            c.arg("-H").arg(format!("@{}", path.display()));
-            let ended = match request(&url, c, Some("{}"), JSON_LIMIT) {
+            let headers = vec![("origin".into(), origin.clone()), auth];
+            let ended = match Self::official_request(reqwest::Method::POST, &url, headers, Some("{}".into())) {
                 Ok(_) | Err(Error::Api { status: 401, .. }) => true,
                 Err(error) => {
                     eprintln!("gizlet store: signing out of {origin}: {error}");

@@ -11,13 +11,41 @@ dir=$1
 mode=$2
 dev=$(/usr/lib/gizlet/gizlet-boot-device) || exit 1
 checked=/run/gizlet-bootfs.checked
-if [ ! -e "$checked" ]; then
+run_fsck() {
     # 0: clean, 1: repaired. Anything else is reported and the mount is tried anyway.
     fsck.fat -a -w "$dev" > /run/gizlet-bootfs.fsck 2>&1
     status=$?
     [ "$status" -le 1 ] || echo "gizlet-mount-boot: fsck.fat exit $status" >> /run/gizlet-boot.log
     : > "$checked"
+}
+fat_dirty() {
+    # Match Linux vfat's dirty bit (bit 0 at byte 0x41 for FAT32, else 0x25).
+    state16= state32= fstype= i=0
+    for byte in $(od -An -v -tx1 -N 90 "$dev" 2>/dev/null); do
+        case $i in
+            37) state16=$byte ;;
+            65) state32=$byte ;;
+            8[2-9]) fstype=$fstype$byte ;;
+        esac
+        i=$((i + 1))
+    done
+    [ "$i" -ge 90 ] || return 0
+    if [ "$fstype" = 4641543332202020 ]; then
+        [ $(( 0x${state32:-1} & 1 )) -ne 0 ]
+    else
+        [ $(( 0x${state16:-1} & 1 )) -ne 0 ]
+    fi
+}
+if [ ! -e "$checked" ]; then
+    if fat_dirty; then
+        run_fsck
+    else
+        : > "$checked"
+    fi
 fi
 options=nodev,nosuid,noexec
 [ "$mode" = rw ] && options=rw,$options,flush || options=ro,$options
-mount -t vfat -o "$options" "$dev" "$dir"
+if ! mount -t vfat -o "$options" "$dev" "$dir"; then
+    run_fsck
+    mount -t vfat -o "$options" "$dev" "$dir"
+fi

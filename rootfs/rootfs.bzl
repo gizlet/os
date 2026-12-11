@@ -12,6 +12,8 @@ ROOTFS_DIRECTORIES = ["data"]
 ROOTFS_FILES = {
     "//rootfs:etc/hostname": "etc/hostname",
     "//rootfs:etc/hosts": "etc/hosts",
+    "//rootfs:etc/bluetooth/input.conf": "etc/bluetooth/input.conf",
+    "//rootfs:etc/bluetooth/main.conf": "etc/bluetooth/main.conf",
     "//rootfs:etc/iwd/main.conf": "etc/iwd/main.conf",
     "//rootfs:etc/ssh/sshd_config.d/gizlet.conf": "etc/ssh/sshd_config.d/gizlet.conf",
     "//rootfs:usr/lib/gizlet/inputrc": "usr/lib/gizlet/inputrc",
@@ -20,6 +22,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/gizlet/features/system-channel": "usr/lib/gizlet/features/system-channel",
     "//rootfs:usr/lib/modprobe.d/gizlet-cast.conf": "usr/lib/modprobe.d/gizlet-cast.conf",
     "//rootfs:usr/lib/sysctl.d/gizlet.conf": "usr/lib/sysctl.d/gizlet.conf",
+    "//rootfs:usr/lib/systemd/network/70-gizlet-wlan.link": "usr/lib/systemd/network/70-gizlet-wlan.link",
     "//rootfs:usr/lib/systemd/system/bluealsa.service.d/gizlet.conf": "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/iwd.service.d/gizlet.conf": "usr/lib/systemd/system/iwd.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/ssh.service.d/gizlet.conf": "usr/lib/systemd/system/ssh.service.d/gizlet.conf",
@@ -28,6 +31,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system.conf.d/gizlet.conf": "usr/lib/systemd/system.conf.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/timesyncd.conf.d/gizlet.conf": "usr/lib/systemd/timesyncd.conf.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/gizlet-boot-log.service": "usr/lib/systemd/system/gizlet-boot-log.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-bt-remote.service": "usr/lib/systemd/system/gizlet-bt-remote.service",
     "//rootfs:usr/lib/systemd/system/gizlet-castd.service": "usr/lib/systemd/system/gizlet-castd.service",
     "//rootfs:usr/lib/systemd/system/gizlet-data.service": "usr/lib/systemd/system/gizlet-data.service",
     "//rootfs:usr/lib/systemd/system/gizlet-hostname.service": "usr/lib/systemd/system/gizlet-hostname.service",
@@ -77,10 +81,12 @@ ROOTFS_EXECUTABLES = {
 }
 
 ROOTFS_ENABLE = [
-    # bluetoothd and bluealsa, wanted by bluetooth.target, which udev pulls in
-    # when a controller appears: they start once one is plugged in, not at boot.
+    # bluetoothd, bluealsa and gizlet-bt-remote, wanted by bluetooth.target, which udev
+    # pulls in when a controller appears: they start once one is plugged in, not at boot.
     "bluealsa.service",
     "bluetooth.service",
+    "gizlet-boot-log.service",
+    "gizlet-bt-remote.service",
     "gizlet-boot-log.service",
     "gizlet-data.service",
     "gizlet-hostname.service",

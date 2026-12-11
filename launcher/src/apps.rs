@@ -14,7 +14,7 @@
 //! with canonical relative names, no symlinks, devices, encryption or ZIP64,
 //! and no two entries landing on the same path.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -109,7 +109,7 @@ pub enum Kind {
     Service,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
     schema: Option<u32>,
     /// As written; [`Manifest::kind`] reads it after validation.
@@ -276,12 +276,49 @@ fn name_problem(name: &str) -> Option<&'static str> {
     None
 }
 
+const LIBRARY_INDEX_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct LibraryIndex {
+    version: u32,
+    apps_dir_mtime: (u64, u32),
+    apps_dir_nlink: u64,
+    entries: Vec<CachedAppEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedAppEntry {
+    dir_name: String,
+    manifest_mtime: (u64, u32),
+    manifest_size: u64,
+    icon_stamp: Option<((u64, u32), u64)>,
+    manifest: Manifest,
+}
+
+fn sys_time_pair(time: SystemTime) -> Option<(u64, u32)> {
+    let dur = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((dur.as_secs(), dur.subsec_nanos()))
+}
+
+fn dir_stamp(path: &Path) -> Option<((u64, u32), u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = sys_time_pair(meta.modified().ok()?)?;
+    #[cfg(unix)]
+    let nlink = {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink()
+    };
+    #[cfg(not(unix))]
+    let nlink = 0u64;
+    Some((mtime, nlink))
+}
+
 /// Which version of a file an icon was loaded from: an update or a
 /// reinstall writes a new file, with another time or size.
 pub type FileId = (SystemTime, u64);
 
 /// An installed package: an app, or a service under `services/`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct App {
     pub dir: PathBuf,
     pub manifest: Manifest,
@@ -390,6 +427,9 @@ impl Library {
 
     /// Installed apps, most recently played first, then most recently installed.
     /// Folders without a valid manifest, and services, are skipped.
+    /// Uses `<prefix>/device/cache/launcher/library-index-v1.json` validated against
+    /// `apps_dir` mtime and each entry's manifest/icon `(mtime, size)` so warm starts
+    /// skip reading and parsing every `manifest.json`.
     pub fn scan(&self) -> Vec<App> {
         // The launcher scans while `gizlet install` may be running: it never
         // waits for the lock, and recovers only when nothing else holds it.
@@ -397,20 +437,118 @@ impl Library {
             self.recover();
         }
         let played = self.played();
-        let mut apps: Vec<App> = fs::read_dir(self.apps_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-            .filter_map(|e| self.load(&e.path()).ok())
-            .filter(|app| app.manifest.kind() == Kind::App)
-            .collect();
+        let apps_dir = self.apps_dir();
+        let dir_meta = dir_stamp(&apps_dir);
+        let mut apps = dir_meta
+            .and_then(|(mtime, nlink)| self.load_cached_scan(&apps_dir, mtime, nlink))
+            .unwrap_or_else(|| {
+                let scanned: Vec<App> = fs::read_dir(&apps_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                    .filter_map(|e| self.load(&e.path()).ok())
+                    .filter(|app| app.manifest.kind() == Kind::App)
+                    .collect();
+                if let Some((mtime, nlink)) = dir_meta {
+                    self.save_cached_scan(mtime, nlink, &scanned);
+                }
+                scanned
+            });
         apps.sort_by(|a, b| {
             let pa = played.get(a.id()).copied().unwrap_or(0);
             let pb = played.get(b.id()).copied().unwrap_or(0);
             pb.cmp(&pa).then(b.installed.cmp(&a.installed)).then(a.id().cmp(b.id()))
         });
         apps
+    }
+
+    fn library_index_path(&self) -> PathBuf {
+        self.device_dir().join("cache/launcher/library-index-v1.json")
+    }
+
+    fn load_cached_scan(&self, apps_dir: &Path, dir_mtime: (u64, u32), dir_nlink: u64) -> Option<Vec<App>> {
+        let bytes = fs::read(self.library_index_path()).ok()?;
+        let index: LibraryIndex = serde_json::from_slice(&bytes).ok()?;
+        if index.version != LIBRARY_INDEX_VERSION
+            || index.apps_dir_mtime != dir_mtime
+            || index.apps_dir_nlink != dir_nlink
+        {
+            return None;
+        }
+        let mut out = Vec::with_capacity(index.entries.len());
+        for entry in index.entries {
+            let dir = apps_dir.join(&entry.dir_name);
+            let manifest_path = dir.join(MANIFEST);
+            let m_meta = fs::metadata(&manifest_path).ok()?;
+            let m_mtime = m_meta.modified().ok()?;
+            let m_pair = sys_time_pair(m_mtime)?;
+            if m_pair != entry.manifest_mtime || m_meta.len() != entry.manifest_size {
+                return None;
+            }
+            let (icon_path, icon_stamp) = match (&entry.manifest.icon, entry.icon_stamp) {
+                (Some(rel), Some((i_mtime, i_size))) => {
+                    let ip = dir.join(rel);
+                    let im = fs::metadata(&ip).ok()?;
+                    let mod_time = im.modified().ok()?;
+                    if !im.is_file() || sys_time_pair(mod_time)? != i_mtime || im.len() != i_size {
+                        return None;
+                    }
+                    (Some(ip), Some((mod_time, i_size)))
+                }
+                (Some(rel), None) => {
+                    // If an icon was added since caching, fall back to full scan.
+                    if dir.join(rel).is_file() {
+                        return None;
+                    }
+                    (None, None)
+                }
+                (None, _) => (None, None),
+            };
+            out.push(App {
+                dir,
+                manifest: entry.manifest,
+                installed: m_mtime,
+                icon_path,
+                icon_stamp,
+            });
+        }
+        Some(out)
+    }
+
+    fn save_cached_scan(&self, dir_mtime: (u64, u32), dir_nlink: u64, apps: &[App]) {
+        let mut entries = Vec::with_capacity(apps.len());
+        for app in apps {
+            let Some(dir_name) = app.dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let manifest_path = app.dir.join(MANIFEST);
+            let Ok(m_meta) = fs::metadata(&manifest_path) else { continue };
+            let Some(manifest_mtime) = m_meta.modified().ok().and_then(sys_time_pair) else { continue };
+            let icon_stamp = app
+                .icon_stamp
+                .and_then(|(t, len)| Some((sys_time_pair(t)?, len)));
+            entries.push(CachedAppEntry {
+                dir_name,
+                manifest_mtime,
+                manifest_size: m_meta.len(),
+                icon_stamp,
+                manifest: app.manifest.clone(),
+            });
+        }
+        let index = LibraryIndex {
+            version: LIBRARY_INDEX_VERSION,
+            apps_dir_mtime: dir_mtime,
+            apps_dir_nlink: dir_nlink,
+            entries,
+        };
+        let path = self.library_index_path();
+        if let Ok(bytes) = serde_json::to_vec(&index) {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = crate::write_atomic(&path, &bytes);
+        }
     }
 
     pub(crate) fn load(&self, dir: &Path) -> Result<App, String> {
@@ -550,7 +688,7 @@ impl Library {
                 if dest.exists() {
                     let _ = fs::remove_dir_all(e.path());
                 } else if fs::rename(e.path(), &dest).is_ok() {
-                    sync();
+                    let _ = crate::sync_dir(&root);
                 }
             }
         }
@@ -562,6 +700,14 @@ impl Library {
     /// between reading its manifest and starting it; hand it to the app's
     /// process so it stays held until the app and its children exit.
     pub fn open_for_run(&self, id: &str) -> Result<(App, File), String> {
+        self.open_for_run_inner(id, true)
+    }
+
+    pub(crate) fn open_for_run_recovered(&self, id: &str) -> Result<(App, File), String> {
+        self.open_for_run_inner(id, false)
+    }
+
+    fn open_for_run_inner(&self, id: &str, recover: bool) -> Result<(App, File), String> {
         if !is_valid_id(id) {
             return Err(format!("{id:?} is not an app ID"));
         }
@@ -571,7 +717,9 @@ impl Library {
             }
         }
         let running = self.hold_running(&self.apps_dir(), id).map_err(|e| format!("cannot mark {id} running: {e}"))?;
-        self.recover_if_free();
+        if recover {
+            self.recover_if_free();
+        }
         let app = self.find(id).or_else(|_| self.get(id))?;
         if app.manifest.kind() != Kind::App {
             return Err(not_an_app(&app.manifest));
@@ -648,9 +796,10 @@ impl Library {
             }
             return Err(format!("{}: {e}", dest.display()));
         }
-        sync();
+        let _ = crate::sync_dir(&self.apps_dir());
         if had_old {
             let _ = fs::remove_dir_all(&old);
+            let _ = crate::sync_dir(&self.apps_dir());
         }
         self.load(&dest)
     }
@@ -673,9 +822,10 @@ impl Library {
         let not_running = self.not_running(&self.apps_dir(), id)?;
         let trash = self.apps_dir().join(format!(".remove-{}-{}", id, std::process::id()));
         fs::rename(&app.dir, &trash).map_err(|e| format!("{}: {e}", app.dir.display()))?;
+        let _ = crate::sync_dir(&self.apps_dir());
         fs::remove_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
         drop(not_running);
-        sync();
+        let _ = crate::sync_dir(&self.apps_dir());
         Ok(Kind::App)
     }
 
@@ -702,17 +852,8 @@ impl Library {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("new");
         let text: String = played.iter().map(|(id, t)| format!("{id} {t}\n")).collect();
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &path)
-    }
-}
-
-pub(crate) fn sync() {
-    #[cfg(unix)]
-    unsafe {
-        libc::sync();
+        crate::write_atomic(&path, text.as_bytes())
     }
 }
 
@@ -1095,7 +1236,7 @@ pub(crate) fn entry_command(library: &Library, entry: &Path) -> io::Result<std::
     cmd.env_remove(crate::sites::MIRROR_ENV);
     if cfg!(target_os = "linux") {
         if cfg!(feature = "gizlet-os") {
-            let _ = crate::bluetooth::sync_audio_output(&library.device_dir());
+            let _ = crate::bluetooth::sync_audio_output_if_needed(&library.device_dir());
         }
         let runtime = library.device_dir().join("runtime");
         let loader = if cfg!(feature = "gizlet-os") {

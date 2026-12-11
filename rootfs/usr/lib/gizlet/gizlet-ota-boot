@@ -6,6 +6,7 @@ launcher=/run/gizlet-ota-launcher
 runtime=/run/gizlet-ota-runtime
 trial=/run/gizlet-ota-trial
 healthy=/run/gizlet-ota-healthy
+restored_stamp=/run/gizlet-ota-restored
 runtime_helper=/usr/lib/gizlet/gizlet-runtime
 channel_setting=/data/device/settings/system-channel
 # A generation: the release's tag, vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-dev.N
@@ -89,8 +90,27 @@ rollback() {
     printf 'Gizlet OS: update %s rolled back\n' "${1%.*}"
 }
 
+# Warms the Launcher's hot runtime libraries into the page cache across 4 cores
+# without holding any fd on trial mounts or stdout/stderr pipes.
+warm_runtime() {
+    r=$1
+    [ -d "$r/lib" ] || return 0
+    ( cat "$r/lib/libraylib.so.600" "$r/lib/libEGL.so.1" "$r/lib/libEGL_mesa.so.0" "$r/lib/libGLESv2.so.2" "$r/lib/libgbm.so.1" "$r/lib/libdrm.so.2" "$r/lib/libasound.so.2" ) </dev/null >/dev/null 2>&1 &
+    ( cat "$r/lib/libgallium"*.so* "$r/lib/dri/rockchip_dri.so" "$r/lib/dri/panfrost_dri.so" ) </dev/null >/dev/null 2>&1 &
+    ( cat "$r/lib/libLLVM"*.so* ) </dev/null >/dev/null 2>&1 &
+    ( cat "$r/lib/libc.so.6" "$r/lib/libm.so.6" "$r/lib/libz.so.1" "$r/lib/libzstd.so.1" "$r/lib/libexpat.so.1" ) </dev/null >/dev/null 2>&1 &
+}
+
 mount_candidate() {
-    mountpoint -q "$store/$1/root" || "$runtime_helper" trial "$store/$1" || return 1
+    mode=${2:-confirmed}
+    if ! mountpoint -q "$store/$1/root"; then
+        if [ "$mode" = trial ] || [ ! -f "$store/$1/confirmed" ]; then
+            "$runtime_helper" trial "$store/$1" || return 1
+        else
+            "$runtime_helper" mount "$store/$1" || return 1
+            warm_runtime "$store/$1/root"
+        fi
+    fi
     ln -sfnT -- "$store/$1/root" "$runtime" || return 1
     ln -sfnT -- "$store/$1/launcher" "$launcher"
 }
@@ -127,13 +147,13 @@ leave_dev() {
 
 restore() {
     legacy_version=$1
-    rm -f "$launcher" "$runtime"
+    rm -f "$launcher" "$runtime" "$restored_stamp"
     leave_dev
     committed=$(pointer current || :)
     [ -n "$committed" ] || return 0
-    if ! mount_candidate "$committed"; then
+    if ! mount_candidate "$committed" confirmed; then
         previous=$(pointer previous || :)
-        if [ -n "$previous" ] && mount_candidate "$previous"; then
+        if [ -n "$previous" ] && mount_candidate "$previous" confirmed; then
             set_pointer current "$previous"
             rollback "$committed"
             committed=$previous
@@ -154,6 +174,7 @@ restore() {
     if newer "$legacy_version" "${ota_version#v}"; then
         rm -f "$launcher"
     fi
+    printf '%s|%s|%s|%s\n' "$committed" "$(system_channel)" "$legacy_version" "$manual_runtime" > "$restored_stamp"
 }
 
 confirm() {
@@ -212,7 +233,7 @@ run() {
             rollback "$pending"
         else
             set_pointer attempt "$pending"
-            if mount_candidate "$pending"; then
+            if mount_candidate "$pending" trial; then
                 ln -sfnT -- "$pending" "$trial"
                 status=0
                 "$launcher/start" || status=$?
@@ -223,7 +244,18 @@ run() {
             rollback "$pending"
         fi
     fi
-    restore "$legacy_version"
+    # Skip redundant second restore when gizlet-data.service already restored
+    # this exact generation, channel, legacy version and manual runtime state.
+    skip_restore=
+    if [ -z "$pending" ] && [ -n "$current" ] && [ -f "$restored_stamp" ]; then
+        manual_runtime=$(readlink /data/device/runtime/1-current || :)
+        expected=$(printf '%s|%s|%s|%s' "$current" "$(system_channel)" "$legacy_version" "$manual_runtime")
+        IFS= read -r recorded < "$restored_stamp" || recorded=
+        if [ "$recorded" = "$expected" ] && mountpoint -q "$store/$current/root"; then
+            skip_restore=yes
+        fi
+    fi
+    [ -n "$skip_restore" ] || restore "$legacy_version"
     if [ -x "$launcher/start" ]; then exec "$launcher/start"; fi
     printf 'Gizlet OS: using Launcher from %s\n' "$legacy"
     exec "$legacy/start"

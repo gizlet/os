@@ -94,6 +94,7 @@ PROFILE is a profile's ID or name.
                          (off until turned on)
   remote disconnect ID   end a connected computer's or browser's session
   remote serve           run the service here (gizlet-remote.service does)
+  bt-remote serve        run Bluetooth remote UHID + ATVV voice daemon
 
 Apps install in <prefix>/device/packages/apps/<ID> and services in
 <prefix>/device/packages/services/<ID>, for every profile. Each profile keeps
@@ -104,6 +105,25 @@ the current profile is mounted at /run/gizlet/profile.";
 /// Runs a subcommand and returns its exit status.
 pub fn main(args: &[String]) -> i32 {
     let (command, rest) = args.split_first().map_or(("help", &[][..]), |(command, rest)| (command.as_str(), rest));
+    if command == "--castd" && rest.is_empty() {
+        return match crate::cast::daemon::run(apps::prefix()) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("gizlet-castd: {error}");
+                1
+            }
+        };
+    }
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    if command == "--volume-keys" && rest.len() == 1 {
+        return match crate::volume_keys::listen(&rest[0]) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("volume keys: {error}");
+                1
+            }
+        };
+    }
     if command == "network" {
         if rest == ["site"] {
             println!("{}", crate::sites::current(&apps::prefix()).origin());
@@ -168,6 +188,7 @@ pub fn main(args: &[String]) -> i32 {
         ("service" | "services", rest) => service(&library, rest),
         ("ai", rest) => ai(&library, rest),
         ("remote", rest) => remote(&library, rest),
+        ("bt-remote", rest) => bt_remote(library.device_dir(), rest),
         ("store", rest) => store_command(&library, rest),
         ("profile" | "profiles", rest) => profile(&library, rest),
         ("inbox", rest) => inbox(&library, rest),
@@ -190,6 +211,22 @@ pub fn main(args: &[String]) -> i32 {
 }
 
 /// `gizlet ai ...`: the AI gateway apps reach at http://127.0.0.1:8766/v1.
+fn bt_remote(device_dir: std::path::PathBuf, args: &[String]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        match args {
+            [sub] if sub == "serve" => crate::bt_remote::daemon::run_serve(device_dir)
+                .map_err(|e| format!("bt-remote serve: {e}")),
+            _ => Err("usage: gizlet bt-remote serve".into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (device_dir, args);
+        Err("gizlet bt-remote is only supported on Linux".into())
+    }
+}
+
 fn ai(library: &Library, args: &[String]) -> Result<(), String> {
     use crate::ai::{gateway, AiSettings, BASE_URL};
     let prefix = library.prefix();
@@ -642,7 +679,7 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
         ["settings", id, args @ ..] => {
             library.recover_if_free();
             library.find_service(id)?;
-            run(library, id, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+            run_with_recovery(library, id, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), false)
         }
         ["logs", id, follow @ ..] if follow.is_empty() || follow == ["-f"] => {
             library.service(id)?;
@@ -707,25 +744,31 @@ fn print_status(library: &Library, service: &Service) {
 
 /// The app, or the service whose settings program runs, for `gizlet run` and
 /// `start`, with its lock held shared until dropped.
-fn open_program(library: &Library, id: &str) -> Result<(apps::App, std::fs::File), String> {
-    // An update cut short may have moved a service aside: put it back before telling the two apart.
-    library.recover_if_free();
+fn open_program(library: &Library, id: &str, recover: bool) -> Result<(apps::App, std::fs::File), String> {
+    // An update cut short may have moved a service aside: put it back once before telling the two apart.
+    if recover {
+        library.recover_if_free();
+    }
     if library.is_service(id) {
-        library.open_settings(id)
+        library.open_settings_recovered(id)
     } else {
-        library.open_for_run(id)
+        library.open_for_run_recovered(id)
     }
 }
 
 /// Runs the app, or a service's settings program, in the foreground with
 /// the launcher's language and A/B choice.
 fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
+    run_with_recovery(library, id, args, true)
+}
+
+fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool) -> Result<(), String> {
     // Every launch, from the launcher's start script too, asks the parental controls.
     crate::parental::check_launch(library.prefix(), id)?;
     let settings = settings::current();
     let (lang, swap_ab) = (settings.language.app_code(), settings.swap_ab);
     // Held until the program exits, so `gizlet install` and `uninstall` refuse meanwhile.
-    let (package, running) = open_program(library, id)?;
+    let (package, running) = open_program(library, id, recover)?;
     let (program, mut cmd) = if package.manifest.kind() == Kind::Service {
         (package.settings().unwrap_or_default(), library.settings_command(&package, lang, swap_ab, args)?)
     } else {
@@ -772,7 +815,7 @@ pub(crate) fn start(library: &Library, id: &str) -> Result<(), String> {
         return run(library, id, &[]);
     }
     crate::parental::check_launch(library.prefix(), id)?;
-    open_program(library, id)?;
+    open_program(library, id, true)?;
     if !launcher_running() {
         return Err(format!("no launcher is on the screen; use gizlet run {id}"));
     }

@@ -4,6 +4,7 @@ use crate::ai_ui::{AiUi, Provider};
 use crate::apps::{self, Library};
 use crate::cast_ui::{CastToast, CastUi};
 use crate::clock;
+use crate::fs_watch::{AppsRefresh, FsEvent, FsWatcher, InboxPoll};
 use crate::i18n::{human_size, T};
 use crate::input::{Action, Input, TextInput};
 use crate::keyboard::{self, Keyboard};
@@ -12,10 +13,17 @@ use crate::remote_ui::RemoteUi;
 use crate::settings::{Language, Power, Settings, Theme};
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{
-    valid_hostname, BtDevice, BtState, DeviceKind, Event, Missing, PowerAction, Request, Snapshot, Storage, System, WifiNetwork,
+    valid_hostname, BtDevice, BtState, DeviceKind, Event, Missing, PollTier, PowerAction, Request, Snapshot, Storage, System, WifiNetwork,
     AUTO_TIME_ZONE,
 };
 use crate::zones::{Zone, ZONES};
+use gizlet_launcher::bt_remote::{
+    config::{
+        canonical_mac, GamepadButton, PowerKeyAction, RemoteConfig, RemotePreset, RemoteTarget,
+        VoiceMode,
+    },
+    BtRemoteClient, DaemonCommand, DaemonEvent,
+};
 use gizlet_launcher::cast::{CastAudioMode, CastDevice, CastPhase, CastQuality};
 use gizlet_launcher::inbox;
 use gizlet_launcher::network::{self, Kind as LinkKind};
@@ -25,10 +33,12 @@ use gizlet_launcher::print;
 use gizlet_launcher::profiles::{self, Profile, Profiles};
 use gizlet_launcher::services::{self, Service};
 use gizlet_launcher::sites;
+use gizlet_launcher::BgWriter;
 use rayui::platform::sound::Sfx;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 #[cfg(unix)]
 pub mod now_playing;
@@ -61,6 +71,7 @@ pub enum Page {
     StoreSearch,
     Settings,
     ProfileDetails,
+    BtRemoteConfig,
     ButtonTest,
     Kids,
     /// What plays in the background: controls and the app's list, opened from the dock.
@@ -82,6 +93,7 @@ impl Page {
             Page::StoreSearch => "StoreSearch",
             Page::Settings => "Settings",
             Page::ProfileDetails => "ProfileDetails",
+            Page::BtRemoteConfig => "BtRemoteConfig",
             Page::ButtonTest => "ButtonTest",
             Page::Kids => "Kids",
             Page::NowPlaying => "NowPlaying",
@@ -286,6 +298,13 @@ pub enum ItemId {
     BtDevice(String),
     BtNearby(String),
     BtScan,
+    BtPairRemote,
+    BtRemoteEnable,
+    BtRemotePreset,
+    BtRemotePowerAction,
+    BtRemoteVoiceMode,
+    BtRemoteSlot(GamepadButton),
+    BtRemoteResetOverrides,
     UsbRefresh,
     Ssh,
     SshPassword,
@@ -454,6 +473,10 @@ pub struct ReturnPage {
     /// the next start, the player chose "回主页，继续播放".
     #[serde(default)]
     pub launched: Option<String>,
+    /// Cached service snapshot so returning from an app restores starred services
+    /// and Service pages instantaneously without synchronous `systemctl show`.
+    #[serde(default)]
+    services: Option<Vec<Service>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -462,6 +485,7 @@ pub enum DialogAction {
     WifiDisconnect,
     WifiForget(String),
     BtConnect(String),
+    BtConfigureRemote(String),
     BtDisconnect(String),
     BtForget(String),
     InstallUpdate,
@@ -513,6 +537,50 @@ pub struct BtUi {
     pub busy: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum BtVoiceUi {
+    #[default]
+    Idle,
+    Recording { level: f32 },
+    Transcribing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BtPasskeyModal {
+    pub address: String,
+    pub device_name: String,
+    pub passkey: String,
+    pub entered: u16,
+    pub opened: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BtGuidedModal {
+    pub scanning: bool,
+    pub devices: Vec<BtDevice>,
+    pub focus: usize,
+    pub busy: Option<String>,
+    pub opened: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtCapturedKey {
+    pub code: u16,
+    pub name: String,
+    pub scan: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BtLearnModal {
+    pub mac: String,
+    pub device_name: String,
+    pub slot: GamepadButton,
+    pub slot_label: String,
+    pub captured: Option<BtCapturedKey>,
+    pub button: usize,
+    pub opened: f64,
+}
+
 #[derive(Default)]
 enum UpdateState {
     #[default]
@@ -524,8 +592,26 @@ enum UpdateState {
 }
 
 enum UpdateEvent {
-    Installed(ota::Installed),
     Checked(Result<Option<ota::Offer>, String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateAction {
+    Starting,
+    Cancelling,
+    SwitchingChannel,
+}
+
+enum UpdateActionDone {
+    Started(Result<jobs::Job, String>),
+    Cancelled(Result<bool, String>),
+    ChannelSwitched(Result<ota::Channel, String>),
+}
+
+struct UpdatePoll {
+    changed: bool,
+    toast: Option<String>,
+    recheck: bool,
 }
 
 #[derive(Default)]
@@ -534,6 +620,8 @@ struct Updates {
     channel: Option<ota::Channel>,
     installed: Option<ota::Installed>,
     work: Option<Receiver<UpdateEvent>>,
+    action_busy: Option<UpdateAction>,
+    action_work: Option<Receiver<UpdateActionDone>>,
     state: UpdateState,
     source: Option<String>,
     job: Option<jobs::Job>,
@@ -546,32 +634,35 @@ impl Updates {
         if !cfg!(feature = "gizlet-os") || !std::path::Path::new("/usr/lib/gizlet/gizlet-ota-boot").is_file() {
             return None;
         }
-        let (send, work) = mpsc::channel();
-        std::thread::spawn(move || { let _ = send.send(UpdateEvent::Installed(ota::installed())); });
+        // Fast metadata-only read (< 1 ms): skips hashing the 80-250 MiB Runtime SquashFS
+        // on startup; `ota::check_with_host` computes & caches the hash lazily on check.
+        let installed = ota::installed_fast();
         let channel = ota::channel_supported().then(ota::channel);
-        Some(Self { work: Some(work), channel, ..Self::default() })
+        Some(Self { installed: Some(installed), channel, ..Self::default() })
     }
 
-    /// Follows the other system update channel from now on; what it offers is checked again.
-    fn switch_channel(&mut self) -> Result<(), String> {
-        let Some(channel) = self.channel else { return Ok(()) };
-        if self.installing() {
-            return Ok(());
+    fn action_in_flight(&self) -> bool {
+        self.action_work.is_some()
+    }
+
+    /// Follows the other system update channel asynchronously; commits & rechecks only once persisted.
+    fn switch_channel(&mut self) -> bool {
+        let Some(channel) = self.channel else { return false };
+        if self.installing() || self.action_in_flight() {
+            return false;
         }
         let to = storefront::other_channel(channel);
-        ota::set_channel(to)?;
-        self.channel = Some(to);
-        // A check of the other channel finishing now is dropped, as after a site change.
-        self.state = UpdateState::Idle;
-        self.source = None;
-        if matches!(self.installed, Some(_)) {
-            self.work = None;
-        }
-        Ok(())
+        let (tx, rx) = mpsc::channel();
+        self.action_busy = Some(UpdateAction::SwitchingChannel);
+        self.action_work = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateActionDone::ChannelSwitched(ota::set_channel(to).map(|()| to)));
+        });
+        true
     }
 
     fn check(&mut self, host: String) {
-        if self.work.is_some() || self.installing() { return; }
+        if self.work.is_some() || self.installing() || self.action_in_flight() { return; }
         let Some(installed) = self.installed.clone() else { return };
         let (send, work) = mpsc::channel();
         self.state = UpdateState::Checking;
@@ -590,18 +681,19 @@ impl Updates {
     }
 
     fn install(&mut self) {
-        if self.work.is_some() || self.installing() { return; }
+        if self.work.is_some() || self.installing() || self.action_in_flight() { return; }
         let UpdateState::Available(offer) = &self.state else { return };
         let Some(host) = &self.source else { return };
-        match jobs::start(offer, host) {
-            Ok(job) => { self.apply_job(Some(job)); }
-            Err(message) => {
-                eprintln!("Gizlet OTA: {message}");
-                self.state = UpdateState::Failed(true);
-            }
-        }
+        let offer = offer.clone();
+        let host = host.clone();
+        let (tx, rx) = mpsc::channel();
+        self.action_busy = Some(UpdateAction::Starting);
+        self.action_work = Some(rx);
         self.job_work = None;
         self.next_job_poll = 0.0;
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateActionDone::Started(jobs::start(&offer, &host)));
+        });
     }
 
     fn phase(&self) -> Option<(ota::Progress, bool)> {
@@ -612,31 +704,26 @@ impl Updates {
     }
 
     fn installing(&self) -> bool {
-        self.phase().is_some()
+        self.phase().is_some() || self.action_busy == Some(UpdateAction::Starting)
     }
 
     /// Whether the install is still downloading, so it can be cancelled.
     fn downloading(&self) -> bool {
-        matches!(self.phase(), Some((ota::Progress::Runtime(_) | ota::Progress::Launcher(_), _)))
+        matches!(self.phase(), Some((ota::Progress::Runtime(_) | ota::Progress::Launcher(_), false)))
+            && !self.action_in_flight()
     }
 
     fn cancel(&mut self) -> bool {
         if !self.downloading() { return false; }
         self.job_work = None;
         self.next_job_poll = 0.0;
-        match jobs::cancel() {
-            Ok(true) => {
-                if let Some(jobs::Job { state: jobs::State::Working { cancelling, .. }, .. }) = &mut self.job {
-                    *cancelling = true;
-                }
-                true
-            }
-            Ok(false) => false,
-            Err(message) => {
-                eprintln!("Gizlet OTA: {message}");
-                false
-            }
-        }
+        let (tx, rx) = mpsc::channel();
+        self.action_busy = Some(UpdateAction::Cancelling);
+        self.action_work = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateActionDone::Cancelled(jobs::cancel()));
+        });
+        true
     }
 
     fn apply_job(&mut self, job: Option<jobs::Job>) -> bool {
@@ -674,7 +761,7 @@ impl Updates {
                 Err(mpsc::TryRecvError::Disconnected) => self.job_work = None,
             }
         }
-        if self.installed.is_some() && now >= self.next_job_poll {
+        if self.installed.is_some() && !self.action_in_flight() && now >= self.next_job_poll {
             let (send, work) = mpsc::channel();
             self.job_work = Some(work);
             self.next_job_poll = now + 0.5;
@@ -684,26 +771,76 @@ impl Updates {
     }
 
     fn has_spinner(&self) -> bool {
-        (self.work.is_some() && (self.installed.is_none() || matches!(self.state, UpdateState::Checking)))
+        self.action_busy.is_some()
+            || (self.work.is_some() && (self.installed.is_none() || matches!(self.state, UpdateState::Checking)))
             || matches!(self.phase(), Some((ota::Progress::Verify, _) | (_, true)))
     }
 
-    fn poll(&mut self) -> bool {
-        let Some(work) = &self.work else { return false };
+    fn poll(&mut self) -> UpdatePoll {
+        let mut out = UpdatePoll { changed: false, toast: None, recheck: false };
+        if let Some(rx) = &self.action_work {
+            match rx.try_recv() {
+                Ok(done) => {
+                    self.action_work = None;
+                    self.action_busy = None;
+                    out.changed = true;
+                    match done {
+                        UpdateActionDone::Started(Ok(job)) => {
+                            self.apply_job(Some(job));
+                            self.next_job_poll = 0.0;
+                        }
+                        UpdateActionDone::Started(Err(message)) => {
+                            eprintln!("Gizlet OTA: {message}");
+                            self.state = UpdateState::Failed(true);
+                        }
+                        UpdateActionDone::Cancelled(Ok(true)) => {
+                            if let Some(jobs::Job { state: jobs::State::Working { cancelling, .. }, .. }) = &mut self.job {
+                                *cancelling = true;
+                            }
+                            self.next_job_poll = 0.0;
+                        }
+                        UpdateActionDone::Cancelled(Ok(false)) => {
+                            self.next_job_poll = 0.0;
+                        }
+                        UpdateActionDone::Cancelled(Err(message)) => {
+                            eprintln!("Gizlet OTA: {message}");
+                            self.next_job_poll = 0.0;
+                        }
+                        UpdateActionDone::ChannelSwitched(Ok(to)) => {
+                            self.channel = Some(to);
+                            self.state = UpdateState::Idle;
+                            self.source = None;
+                            if self.installed.is_some() {
+                                self.work = None;
+                            }
+                            out.recheck = true;
+                        }
+                        UpdateActionDone::ChannelSwitched(Err(message)) => {
+                            eprintln!("Gizlet OTA: {message}");
+                            out.toast = Some(message);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.action_work = None;
+                    self.action_busy = None;
+                    out.changed = true;
+                }
+            }
+        }
+        let Some(work) = &self.work else { return out };
         let event = match work.try_recv() {
             Ok(event) => event,
-            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Empty) => return out,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.state = UpdateState::Failed(false);
                 self.work = None;
-                return true;
+                out.changed = true;
+                return out;
             }
         };
         self.state = match event {
-            UpdateEvent::Installed(installed) => {
-                self.installed = Some(installed);
-                UpdateState::Idle
-            }
             UpdateEvent::Checked(Ok(Some(offer))) => UpdateState::Available(offer),
             UpdateEvent::Checked(Ok(None)) => UpdateState::Current,
             UpdateEvent::Checked(Err(message)) => {
@@ -712,7 +849,8 @@ impl Updates {
             }
         };
         self.work = None;
-        true
+        out.changed = true;
+        out
     }
 }
 
@@ -793,30 +931,40 @@ impl ServicesUi {
         self.work = Some(work);
     }
 
-    /// The finished work, if any.
-    fn poll(&mut self) -> Option<ServicesDone> {
+    /// The finished work, if any, along with whether the service list or switching state changed.
+    fn poll(&mut self) -> Option<(ServicesDone, bool, bool)> {
         let done = match self.work.as_ref()?.try_recv() {
             Ok(done) => done,
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => ServicesDone { failed: None, list: Err("the services worker stopped".into()) },
         };
         self.work = None;
-        self.switching = None;
-        self.list = Some(done.list.clone());
-        Some(done)
+        let was_switching = self.switching.take().is_some();
+        let list_changed = !services_result_eq(self.list.as_ref(), &done.list);
+        if list_changed {
+            self.list = Some(done.list.clone());
+        }
+        Some((done, list_changed, was_switching))
     }
 }
 
-struct InboxPoll {
-    state: inbox::State,
-    seen: Option<String>,
-    stars_waiting: bool,
-}
-
-struct AppsRefresh {
-    stamp: Option<std::time::SystemTime>,
-    apps: Vec<apps::App>,
-    origins: std::collections::BTreeMap<String, gizlet_launcher::store::Origin>,
+fn services_result_eq(prev: Option<&Result<Vec<Service>, String>>, next: &Result<Vec<Service>, String>) -> bool {
+    match (prev, next) {
+        (Some(Ok(a)), Ok(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(x, y)| {
+                    x.package.manifest == y.package.manifest
+                        && x.package.dir == y.package.dir
+                        && x.package.icon_path == y.package.icon_path
+                        && x.package.icon_stamp == y.package.icon_stamp
+                        && x.boot == y.boot
+                        && x.state == y.state
+                        && x.pid == y.pid
+                })
+        }
+        (Some(Err(a)), Err(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// The profiles as the Profiles page shows them, read again after each change.
@@ -833,7 +981,8 @@ pub struct InboxUi {
     summary_since: Option<f64>,
     /// When to try again to save stars that could not be saved.
     stars_retry: f64,
-    work: Option<Receiver<InboxPoll>>,
+    /// Present while an inbox check is in flight on the single resident `FsWatcher` thread.
+    work: Option<()>,
 }
 
 /// How often the inbox is read again.
@@ -852,12 +1001,35 @@ pub enum InboxBanner {
     Finished { done: usize, failed: usize, waiting: usize, unstarred: usize },
 }
 
+struct ProfileOpDone {
+    result: Result<Profile, String>,
+    toast: T,
+    deleted: bool,
+    updated_parental: Option<Parental>,
+    refreshed: ProfilesUi,
+}
+
+struct ProfileOpWork {
+    label: String,
+    rx: Receiver<ProfileOpDone>,
+}
+
+struct ParentalSaveDone {
+    result: Result<Parental, String>,
+    profile_id: Option<String>,
+    toast_pin_saved: bool,
+}
+
 pub struct ProfilesUi {
     pub list: Vec<Profile>,
     pub current: Option<String>,
     pub next: Option<String>,
     /// The profile being switched to while the current one's services stop.
     switching: Option<ProfileSwitch>,
+    /// An in-flight create/rename/delete operation running off the UI thread.
+    op: Option<ProfileOpWork>,
+    /// Last timestamp when desktop external profile switch was checked (rate-limited to 1 Hz).
+    last_external_check: f64,
 }
 
 struct ProfileSwitch {
@@ -874,7 +1046,18 @@ impl ProfilesUi {
     fn read(prefix: &std::path::Path) -> ProfilesUi {
         let profiles = Profiles::new(prefix.to_path_buf());
         let current = profiles.current_id().map_err(|e| eprintln!("gizlet: {e}")).ok();
-        ProfilesUi { list: profiles.list(), current, next: profiles.next_id(), switching: None }
+        ProfilesUi {
+            list: profiles.list(),
+            current,
+            next: profiles.next_id(),
+            switching: None,
+            op: None,
+            last_external_check: f64::NEG_INFINITY,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.switching.is_some() || self.op.is_some()
     }
 
     fn find(&self, id: &str) -> Option<&Profile> {
@@ -1001,7 +1184,12 @@ pub struct App {
     size_work: Option<Receiver<(PathBuf, u64)>>,
     library: Library,
     apps_stamp: Option<std::time::SystemTime>,
-    apps_work: Option<Receiver<AppsRefresh>>,
+    apps_work: bool,
+    apps_gen: u64,
+    /// Single resident filesystem watcher (`inotify` on Linux, condvar elsewhere) replacing 3 OS threads/s.
+    fs_watch: FsWatcher,
+    /// Current slow-lane system polling tier (`Idle` vs `Settings`).
+    poll_tier: PollTier,
     /// Bumped whenever `apps` or `services.list` changes so `Ui` prunes local icons lazily.
     pub apps_revision: u64,
     /// Set when the launcher should quit, as when it hands the screen to an app.
@@ -1034,6 +1222,15 @@ pub struct App {
     pub inbox: InboxUi,
     pub wifi: WifiUi,
     pub bt: BtUi,
+    pub bt_remotes: RemoteConfig,
+    pub bt_remote_mac: Option<String>,
+    pub bt_remote_ipc: BtRemoteClient,
+    bt_adapter_seen: bool,
+    bt_text_session: Option<u64>,
+    pub bt_voice: BtVoiceUi,
+    pub bt_passkey: Option<BtPasskeyModal>,
+    pub bt_guided: Option<BtGuidedModal>,
+    pub bt_learn: Option<BtLearnModal>,
     pub ssh_switching: Option<bool>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
@@ -1044,9 +1241,12 @@ pub struct App {
     pub time: f64,
     pub gamepads: Vec<String>,
     /// Whether the effective resolved gamepad mapping swaps A and B, used by
-    /// button hints so labels stay aligned when `GIZLET_INPUT_CONFIG` overrides
-    /// `settings.swap_ab`.
+    /// button hints and synchronized to `gizlet-bt-remote` so `GIZLET_INPUT_CONFIG`
+    /// overrides `settings.swap_ab`.
     pub swap_ab_hints: bool,
+    /// When `GIZLET_INPUT_CONFIG` loads from file, caches its resolved A/B swap
+    /// boolean so toggling `ItemId::SwapAb` keeps the file's precedence.
+    bt_input_swap_override: Option<bool>,
     /// Counts the device reports received, so the screen is redrawn after one.
     pub revision: u64,
     /// Sounds to play, taken once a frame by [`App::take_sounds`].
@@ -1060,6 +1260,12 @@ pub struct App {
     volume_sent: u64,
     /// The device's parental controls.
     pub parental: Parental,
+    /// In-flight off-thread parental controls save (`fsync` confirmation).
+    parental_work: Option<Receiver<ParentalSaveDone>>,
+    /// Cached per-profile printing preferences (avoids 180 disk reads/s on Printers page).
+    print_prefs: print::Preferences,
+    /// Coalesced ordered background writer for lightweight preference files.
+    bg_writer: Arc<BgWriter>,
     /// Whether the current profile runs in kids mode.
     pub kids: bool,
     profile_editor: Option<ProfileEditor>,
@@ -1090,7 +1296,9 @@ impl App {
         };
         ReturnPage {
             profile: self.profiles.current.clone(),
-            pages: self.pages.iter().copied().take_while(|page| !matches!(page, Page::ProfileDetails | Page::NowPlaying)).collect(),
+            pages: self.pages.iter().copied()
+                .take_while(|page| !matches!(page, Page::ProfileDetails | Page::BtRemoteConfig | Page::NowPlaying))
+                .collect(),
             home_row: self.home_row,
             home_button: self.home_button,
             home_shortcut: (!self.kids).then_some(home_shortcut),
@@ -1107,6 +1315,7 @@ impl App {
             store: self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreSearch | Page::StoreDetail))
                 .then(|| self.store.return_state()),
             launched: None,
+            services: self.services.list.as_ref().and_then(|res| res.as_ref().ok()).cloned(),
         }
     }
 
@@ -1136,11 +1345,19 @@ impl App {
         self.service_id = saved.service_id;
         self.app_id = saved.app_id;
         self.focus = saved.focus;
-        if self.pages.contains(&Page::ServiceDetails) || self.pages.contains(&Page::Services)
-            || self.settings.favorites.iter().any(|id| !self.apps.iter().any(|package| package.id() == id))
-        {
+        if let Some(cached_services) = saved.services {
+            // Instant flicker-free restore of starred services & Service pages without blocking on `systemctl show`.
+            self.services.list = Some(Ok(cached_services));
+            self.apps_revision += 1;
+            self.services.send(ServiceOp::Refresh, self.time);
+        } else if self.pages.contains(&Page::ServiceDetails) {
+            // Legacy ReturnState without embedded services: load once so ServiceDetails stays valid.
             self.services.list = Some(self.library.services());
             self.apps_revision += 1;
+        } else if self.pages.contains(&Page::Services)
+            || self.settings.favorites.iter().any(|id| !self.apps.iter().any(|package| package.id() == id))
+        {
+            self.services.send(ServiceOp::Refresh, self.time);
         }
         if self.pages.contains(&Page::ServiceDetails) && self.selected_service().is_none() {
             self.pages.truncate(self.pages.iter().position(|page| *page == Page::ServiceDetails).unwrap_or(1));
@@ -1175,6 +1392,16 @@ impl App {
     }
 
     pub fn with_prefix(prefix: PathBuf, release: Option<String>) -> App {
+        let input_config = gizlet_device_input::InputConfig::load();
+        Self::with_prefix_and_input(prefix, release, &input_config, BtRemoteClient::connect_background())
+    }
+
+    pub(crate) fn with_prefix_and_input(
+        prefix: PathBuf,
+        release: Option<String>,
+        input_config: &gizlet_device_input::InputConfig,
+        bt_remote_ipc: BtRemoteClient,
+    ) -> App {
         let library = Library::new(prefix.clone());
         let settings_path = crate::settings::settings_path(library.profile());
         let settings = Settings::load(&settings_path);
@@ -1189,7 +1416,15 @@ impl App {
         } else {
             HomeRow::Buttons
         };
-        let swap_ab_hints = settings.swap_ab;
+        let bt_input_swap_override =
+            input_config.from_file.then(|| gizlet_launcher::input_resolve::swap_ab_resolved(input_config));
+        let swap_ab_hints = gizlet_launcher::input_resolve::effective_swap_ab(input_config, settings.swap_ab);
+        let print_prefs = print::Preferences::load(&print::Preferences::path(library.profile()));
+        let bg_writer = Arc::new(BgWriter::start());
+        let fs_watch = FsWatcher::start(prefix.clone(), library.profile().to_path_buf(), apps_stamp);
+        let bt_device_dir = library.device_dir();
+        let bt_remotes = RemoteConfig::load(&bt_device_dir);
+        bt_remote_ipc.send(DaemonCommand::SetSwapAb { swap_ab: swap_ab_hints });
         let mut app = App {
             prefix: prefix.clone(),
             settings,
@@ -1206,9 +1441,9 @@ impl App {
             power_after_update: None,
             services: ServicesUi::new(prefix.clone()),
             printers: PrintersUi::new(prefix.clone()),
-            cast: CastUi::new(prefix.clone()),
+            cast: CastUi::with_writer(prefix.clone(), Some(Arc::clone(&bg_writer))),
             cast_pin: None,
-            ai: AiUi::new(prefix.clone()),
+            ai: AiUi::with_writer(prefix.clone(), Some(Arc::clone(&bg_writer))),
             remote: RemoteUi::new(prefix.clone()),
             profiles: ProfilesUi::read(&prefix),
             inbox: InboxUi::default(),
@@ -1226,7 +1461,10 @@ impl App {
             size_work: None,
             library,
             apps_stamp,
-            apps_work: None,
+            apps_work: false,
+            apps_gen: 1,
+            fs_watch,
+            poll_tier: PollTier::Idle,
             apps_revision: 0,
             leave: false,
             launching: None,
@@ -1235,6 +1473,15 @@ impl App {
             snapshot: None,
             wifi: WifiUi::default(),
             bt: BtUi::default(),
+            bt_remotes,
+            bt_remote_mac: None,
+            bt_remote_ipc,
+            bt_adapter_seen: gizlet_launcher::bluetooth::has_adapter(),
+            bt_text_session: None,
+            bt_voice: BtVoiceUi::Idle,
+            bt_passkey: None,
+            bt_guided: None,
+            bt_learn: None,
             ssh_switching: None,
             zone_switching: None,
             dialog: None,
@@ -1244,12 +1491,16 @@ impl App {
             time: 0.0,
             gamepads: Vec::new(),
             swap_ab_hints,
+            bt_input_swap_override,
             revision: 0,
             sounds: Vec::new(),
             audio_reset: false,
             brightness_sent: 0,
             volume_sent: 0,
             parental: Parental::load(&Parental::path_in(&prefix)),
+            parental_work: None,
+            print_prefs,
+            bg_writer,
             kids: false,
             profile_editor: None,
             kids_adjust: None,
@@ -1261,10 +1512,13 @@ impl App {
             app.home_row = HomeRow::Tiles;
         }
         app.enter_mode();
-        // Print jobs left unfinished go on, as when the launcher starts after an update.
-        if let Err(error) = gizlet_launcher::print::spool::Spool::new(&app.prefix).resume() {
-            eprintln!("Gizlet launcher: cannot resume printing: {error}");
-        }
+        // Print jobs left unfinished go on in the background so startup never blocks on spool I/O.
+        let spool_prefix = app.prefix.clone();
+        let _ = std::thread::Builder::new().name("spool-resume".into()).spawn(move || {
+            if let Err(error) = gizlet_launcher::print::spool::Spool::new(&spool_prefix).resume() {
+                eprintln!("Gizlet launcher: cannot resume printing: {error}");
+            }
+        });
         app
     }
 
@@ -1351,6 +1605,21 @@ impl App {
         self.updates = Updates::new();
     }
 
+    /// Refreshes installed OTA metadata after background trial confirmation completes,
+    /// clearing stale `installed.pending` without discarding any in-flight check state.
+    pub fn refresh_installed_ota(&mut self) {
+        if let Some(updates) = &mut self.updates {
+            updates.installed = Some(ota::installed_fast());
+            updates.channel = ota::channel_supported().then(ota::channel);
+            self.revision += 1;
+        } else {
+            self.updates = Updates::new();
+            if self.updates.is_some() {
+                self.revision += 1;
+            }
+        }
+    }
+
     fn installing_update(&self) -> bool {
         self.updates.as_ref().is_some_and(Updates::installing)
     }
@@ -1375,10 +1644,6 @@ impl App {
         self.pages.len()
     }
 
-    pub fn text_input_active(&self) -> bool {
-        self.keyboard.is_some()
-    }
-
     pub fn set_scripted(&mut self, scripted: bool) {
         self.scripted = scripted;
     }
@@ -1398,6 +1663,10 @@ impl App {
         self.launching.is_some()
             || self.dialog.as_ref().is_some_and(|d| self.time - d.opened < OVERLAY_ENTRANCE_SECONDS)
             || self.cast_pin.as_ref().is_some_and(|p| p.submitting || self.time - p.opened < OVERLAY_ENTRANCE_SECONDS)
+            || self.bt_passkey.as_ref().is_some_and(|_| true)
+            || self.bt_guided.as_ref().is_some_and(|g| g.scanning || self.time - g.opened < OVERLAY_ENTRANCE_SECONDS)
+            || self.bt_learn.as_ref().is_some_and(|l| self.time - l.opened < OVERLAY_ENTRANCE_SECONDS)
+            || self.bt_voice != BtVoiceUi::Idle
             || !self.toasts.is_empty()
             || self.page() == Page::ButtonTest
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
@@ -1407,6 +1676,7 @@ impl App {
                 Category::Account => self.ai.busy() || self.store.signing_in.is_some(),
                 Category::Ssh => self.remote.busy() && self.store.account.is_some(),
                 Category::Display => self.cast.scanning || self.cast.busy || self.cast.is_connecting() || self.cast.status.phase == CastPhase::Reconnecting,
+                Category::Printers => self.printers.busy() || self.printers.searching,
                 Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site()),
                 _ => false,
             })
@@ -1418,7 +1688,8 @@ impl App {
             || self.ssh_switching.is_some()
             || self.remote.switching.is_some()
             || self.zone_switching.is_some()
-            || self.profiles.switching.is_some()
+            || self.profiles.busy()
+            || self.parental_work.is_some()
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -1511,6 +1782,7 @@ impl App {
             return;
         }
         self.apps_stamp = stamp;
+        self.apps_gen += 1;
         let focused = self.favorite_at_focus();
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
         self.store.refresh_origins();
@@ -1523,48 +1795,76 @@ impl App {
         }
     }
 
-    /// Checks for installed/removed apps on a background thread so `library.stamp()`
-    /// and `library.scan()` never touch the filesystem on the UI thread.
+    /// Checks for installed/removed apps on the single resident watcher thread
+    /// so `library.stamp()` and `library.scan()` never touch disk on the UI thread.
     pub fn refresh_apps_async(&mut self) {
-        if self.apps_work.is_some() {
+        if self.apps_work {
             return;
         }
-        let (send, work) = mpsc::channel();
-        let prefix = self.prefix.clone();
-        let prev_stamp = self.apps_stamp;
-        std::thread::spawn(move || {
-            let library = Library::new(prefix);
-            let stamp = library.stamp();
-            if stamp == prev_stamp {
-                return;
-            }
-            let apps = library.scan();
-            let origins = gizlet_launcher::store::Store::new(&library).origins();
-            let _ = send.send(AppsRefresh { stamp, apps, origins });
-        });
-        self.apps_work = Some(work);
+        self.apps_work = true;
+        self.fs_watch.check_apps(self.apps_stamp, self.apps_gen);
     }
 
-    fn poll_apps_refresh(&mut self) {
-        let Some(work) = &self.apps_work else { return };
-        match work.try_recv() {
-            Ok(done) => {
-                self.apps_work = None;
-                self.apps_stamp = done.stamp;
-                let focused = self.favorite_at_focus();
-                let grid_id = self.grid_package().map(|package| package.id().to_owned());
-                self.store.origins = done.origins;
-                self.apps = done.apps;
-                self.apps_revision += 1;
-                self.revision += 1;
-                self.refocus_favorites(focused.as_deref());
-                if matches!(self.page(), Page::Games | Page::Apps) {
-                    self.refocus_grid(grid_id.as_deref());
-                }
+    fn apply_apps_refresh(&mut self, done: AppsRefresh) {
+        if let (Some(current), Some(incoming)) = (self.apps_stamp, done.stamp) {
+            if incoming <= current {
+                return;
             }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.apps_work = None;
+        }
+        self.apps_stamp = done.stamp;
+        let focused = self.favorite_at_focus();
+        let grid_id = self.grid_package().map(|package| package.id().to_owned());
+        self.store.origins = done.origins;
+        self.apps = done.apps;
+        self.apps_revision += 1;
+        self.revision += 1;
+        self.refocus_favorites(focused.as_deref());
+        if matches!(self.page(), Page::Games | Page::Apps) {
+            self.refocus_grid(grid_id.as_deref());
+        }
+    }
+
+    fn apply_inbox_poll(&mut self, poll: InboxPoll) {
+        self.inbox.work = None;
+        // Never let a stale worker result revert a summary we already dismissed for the same plan.
+        let plan_id = poll.state.results.as_ref().map(|r| r.plan.as_str());
+        let seen = match (&self.inbox.seen, poll.seen) {
+            (Some(existing), None) if plan_id == Some(existing.as_str()) => Some(existing.clone()),
+            (_, fresh) => fresh,
+        };
+        if self.inbox.state.as_ref() != Some(&poll.state) || self.inbox.seen != seen {
+            let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
+            self.adopt_inbox_changes();
+            self.inbox.state = Some(poll.state);
+            self.inbox.seen = seen;
+            self.revision += 1;
+            self.refocus(focused);
+        } else if self.time >= self.inbox.stars_retry && poll.stars_waiting {
+            // Stars the boot's inbox apply moved into this profile, or a computer left for the device.
+            let focused = self.favorite_at_focus();
+            self.take_inbox_stars();
+            self.refocus_favorites(focused.as_deref());
+            self.revision += 1;
+        }
+    }
+
+    fn poll_fs_watch(&mut self) {
+        for event in self.fs_watch.poll() {
+            match event {
+                FsEvent::AppsChecked { gen, refresh } => {
+                    if gen != 0 {
+                        self.apps_work = false;
+                        if gen < self.apps_gen {
+                            continue;
+                        }
+                    }
+                    if let Some(refresh) = refresh {
+                        self.apply_apps_refresh(refresh);
+                    }
+                }
+                FsEvent::InboxChecked(poll) => {
+                    self.apply_inbox_poll(poll);
+                }
             }
         }
     }
@@ -1618,17 +1918,14 @@ impl App {
 
     fn toggle_star(&mut self, id: String) {
         let focused = self.favorite_at_focus();
-        let previous = self.settings.favorites.clone();
         if self.starred(&id) {
             self.settings.favorites.retain(|favorite| favorite != &id);
         } else {
             self.settings.favorites.push(id);
         }
-        if let Err(error) = self.settings.save(&self.settings_path) {
-            self.settings.favorites = previous;
-            self.toast(T::Failed.fmt(self.lang(), &[&error.to_string()]));
-            return;
-        }
+        // Serialize every settings.json write through the single ordered BgWriter
+        // so queued preference saves can never overwrite favorites.
+        self.save();
         self.refocus_favorites(focused.as_deref());
         self.ui_sound(Sfx::Confirm);
     }
@@ -1694,11 +1991,26 @@ impl App {
         self.settings.language.app_code()
     }
 
-    fn save(&mut self) {
-        if let Err(e) = self.settings.save(&self.settings_path) {
-            let msg = T::Failed.fmt(self.lang(), &[&e.to_string()]);
-            self.toast(msg);
+    /// Synchronizes the resolved A/B swap state for hints and `gizlet-bt-remote`.
+    pub fn sync_resolved_swap_ab(&mut self, resolved: bool) {
+        if self.swap_ab_hints != resolved {
+            self.swap_ab_hints = resolved;
+            self.bt_remote_ipc.send(DaemonCommand::SetSwapAb { swap_ab: resolved });
         }
+    }
+
+    fn save(&mut self) {
+        self.bg_writer.write_atomic(self.settings_path.clone(), self.settings.render().into_bytes());
+    }
+
+    #[cfg(test)]
+    pub fn flush_saves(&self) {
+        self.bg_writer.flush();
+    }
+
+    #[cfg(test)]
+    pub fn saving_parental(&self) -> bool {
+        self.parental_work.is_some()
     }
 
     pub fn focused_category(&self) -> Category {
@@ -1725,16 +2037,33 @@ impl App {
             t.age += dt;
         }
         self.toasts.retain(|t| t.age < TOAST_SECONDS);
+        for err in self.bg_writer.poll_errors() {
+            self.toast(T::Failed.fmt(self.lang(), &[&err]));
+        }
         let events = self.system.poll();
         if self.updates.is_some() {
             let focused = if self.focused_category() == Category::System { self.focused_item() } else { None };
             let now = self.time;
-            if self.updates.as_mut().is_some_and(|updates| updates.poll() | updates.poll_job(now)) {
+            let (poll, job_changed) = {
+                let updates = self.updates.as_mut().unwrap();
+                (updates.poll(), updates.poll_job(now))
+            };
+            if let Some(message) = poll.toast {
+                self.toast(message);
+            }
+            if poll.recheck && !self.waiting_for_site() {
+                let target = self.site_target();
+                if let Some(updates) = &mut self.updates {
+                    updates.check(target);
+                }
+            }
+            if poll.changed || job_changed {
                 self.revision += 1;
                 self.refocus(focused);
             }
         }
-        self.poll_apps_refresh();
+        self.poll_fs_watch();
+        self.poll_parental();
         self.update_services();
         self.update_printers();
         self.update_cast();
@@ -1743,6 +2072,7 @@ impl App {
         self.update_details();
         self.update_ai();
         self.update_remote();
+        self.update_bt_remote();
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
             self.power_after_update = None;
             if self.updates.as_ref().and_then(|updates| updates.job.as_ref()).is_some_and(|job| job.state == jobs::State::Cancelled) {
@@ -1772,6 +2102,11 @@ impl App {
         let before = self.place();
         let keep = self.handle_input(input, dt);
         self.hear(&before, input);
+        let next_tier = if self.page() == Page::Settings { PollTier::Settings } else { PollTier::Idle };
+        if next_tier != self.poll_tier {
+            self.poll_tier = next_tier;
+            self.system.send(Request::SetTier(next_tier));
+        }
         keep
     }
 
@@ -1865,15 +2200,20 @@ impl App {
         }
         let favorite = self.favorite_at_focus();
         let grid_id = if page == Page::Services { self.grid_package().map(|package| package.id().to_owned()) } else { None };
-        let Some(done) = self.services.poll() else { return };
+        let Some((done, list_changed, was_switching)) = self.services.poll() else { return };
         if let Some(error) = done.failed {
             self.toast(T::Failed.fmt(self.lang(), &[&error]));
+            self.revision += 1;
         }
-        self.apps_revision += 1;
-        self.revision += 1;
-        self.refocus_favorites(favorite.as_deref());
-        if page == Page::Services {
-            self.refocus_grid(grid_id.as_deref());
+        if list_changed {
+            self.apps_revision += 1;
+            self.revision += 1;
+            self.refocus_favorites(favorite.as_deref());
+            if page == Page::Services {
+                self.refocus_grid(grid_id.as_deref());
+            }
+        } else if was_switching {
+            self.revision += 1;
         }
     }
 
@@ -2048,13 +2388,15 @@ impl App {
     }
 
     fn print_preferences(&self) -> print::Preferences {
-        print::Preferences::load(&print::Preferences::path(self.library.profile()))
+        self.print_prefs.clone()
     }
 
     fn save_print_preferences(&mut self, preferences: &print::Preferences) {
-        if let Err(e) = preferences.save(&print::Preferences::path(self.library.profile())) {
-            self.toast(T::Failed.fmt(self.lang(), &[&e.to_string()]));
-        }
+        self.print_prefs = preferences.clone();
+        self.bg_writer.write_atomic(
+            print::Preferences::path(self.library.profile()),
+            preferences.render().into_bytes(),
+        );
         self.revision += 1;
     }
 
@@ -2140,11 +2482,41 @@ impl App {
         self.revision += 1;
     }
 
-    /// Takes in a finished switch: on Gizlet OS the device is restarting;
-    /// elsewhere the launcher reads the new profile's settings and data.
+    /// Takes in a finished switch or profile mutation: on Gizlet OS a switch
+    /// restarts the device; elsewhere the launcher reads the new profile's settings and data.
     fn update_profiles(&mut self) {
+        if let Some(op) = &self.profiles.op {
+            match op.rx.try_recv() {
+                Ok(done) => {
+                    self.profiles.op = None;
+                    let deleted = done.deleted && done.result.is_ok();
+                    if let Some(parental) = done.updated_parental {
+                        self.parental = parental;
+                    }
+                    self.profiles = done.refreshed;
+                    if deleted {
+                        self.close_profile();
+                    }
+                    match done.result {
+                        Ok(profile) => {
+                            let name = self.profile_label(&profile);
+                            self.toast(done.toast.fmt(self.lang(), &[&name]));
+                        }
+                        Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e])),
+                    }
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.profiles.op = None;
+                    self.profiles = ProfilesUi::read(&self.prefix);
+                    self.revision += 1;
+                }
+            }
+        }
         let Some(switch) = &mut self.profiles.switching else {
-            if !profiles::switch_restarts() {
+            if !profiles::switch_restarts() && self.profiles.op.is_none() && self.time - self.profiles.last_external_check >= 1.0 {
+                self.profiles.last_external_check = self.time;
                 let next = Profiles::new(self.prefix.clone()).next_id();
                 if next.is_some() && next != self.profiles.current {
                     self.reload_profile();
@@ -2182,10 +2554,13 @@ impl App {
         self.library = Library::new(self.prefix.clone());
         self.settings_path = crate::settings::settings_path(self.library.profile());
         self.settings = Settings::load(&self.settings_path);
+        self.print_prefs = print::Preferences::load(&print::Preferences::path(self.library.profile()));
         self.take_inbox_stars();
         self.apps_stamp = self.library.stamp();
         self.apps = self.library.scan();
-        self.apps_work = None;
+        self.apps_work = false;
+        self.apps_gen += 1;
+        self.fs_watch.set_profile(self.library.profile().to_path_buf());
         self.apps_revision += 1;
         self.services = ServicesUi::new(self.prefix.clone());
         self.services.send(ServiceOp::Refresh, self.time);
@@ -2193,6 +2568,7 @@ impl App {
         self.home_tile = 0;
         self.refocus_favorites(None);
         self.parental = Parental::load(&Parental::path_in(&self.prefix));
+        self.parental_work = None;
         self.enter_mode();
     }
 
@@ -2238,6 +2614,9 @@ impl App {
     }
 
     fn edit_profile(&mut self, item: &ItemId) {
+        if self.profiles.busy() || self.parental_work.is_some() {
+            return;
+        }
         let Some(editor) = &self.profile_editor else { return };
         let id = &editor.id;
         match item {
@@ -2260,7 +2639,7 @@ impl App {
             ItemId::ParentalApp(app) if editor.unlocked && self.parental.kids(id) => {
                 let mut next = self.parental.clone();
                 next.set_allowed(id, app, !self.parental.allowed(id, app));
-                self.save_parental(next);
+                self.start_parental_save(next, None, false);
             }
             _ => {}
         }
@@ -2269,7 +2648,7 @@ impl App {
     /// Stops the current profile's services on a worker thread, names the
     /// new profile for the next boot and, on Gizlet OS, restarts the device.
     fn switch_profile(&mut self, id: String, pin: Option<String>) {
-        if self.profiles.switching.is_some() {
+        if self.profiles.busy() || self.parental_work.is_some() {
             return;
         }
         if self.store.busy() {
@@ -2297,15 +2676,25 @@ impl App {
         self.profiles.switching = Some(ProfileSwitch { id, work: Some(work) });
     }
 
-    fn profile_changed(&mut self, result: Result<Profile, String>, done: T) {
-        self.profiles = ProfilesUi::read(&self.prefix);
-        match result {
-            Ok(profile) => {
-                let name = self.profile_label(&profile);
-                self.toast(done.fmt(self.lang(), &[&name]));
-            }
-            Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e])),
+    fn start_profile_op(
+        &mut self,
+        label: String,
+        toast: T,
+        deleted: bool,
+        work: impl FnOnce(PathBuf) -> (Result<Profile, String>, Option<Parental>) + Send + 'static,
+    ) {
+        if self.profiles.busy() {
+            return;
         }
+        let prefix = self.prefix.clone();
+        let (tx, rx) = mpsc::channel();
+        self.profiles.op = Some(ProfileOpWork { label, rx });
+        self.revision += 1;
+        std::thread::spawn(move || {
+            let (result, updated_parental) = work(prefix.clone());
+            let refreshed = ProfilesUi::read(&prefix);
+            let _ = tx.send(ProfileOpDone { result, toast, deleted, updated_parental, refreshed });
+        });
     }
 
     fn profile_items(&self, items: &mut Vec<Item>) {
@@ -2314,6 +2703,8 @@ impl App {
         if let Some(target) = self.profiles.switching_to() {
             let name = self.profile_label(target);
             items.push(Item::new(ItemId::None, T::ProfileSwitching.fmt(l, &[&name]), ItemValue::Busy));
+        } else if let Some(op) = &self.profiles.op {
+            items.push(Item::new(ItemId::None, op.label.clone(), ItemValue::Busy));
         }
         for profile in &self.profiles.list {
             let state = if self.profiles.current.as_deref() == Some(profile.id.as_str()) {
@@ -2450,9 +2841,7 @@ impl App {
                 if enabling {
                     next.set_child(&id, true);
                 }
-                if self.save_profile_controls(next, &id) {
-                    self.toast(self.t(T::PinSaved));
-                }
+                self.start_parental_save(next, Some(id), true);
             }
             keyboard::Pin::Unlock | keyboard::Pin::Toggle | keyboard::Pin::Switch(_) => {
                 if let Err(error) = self.parental.verify_pin(&self.prefix, &text) {
@@ -2481,38 +2870,58 @@ impl App {
         let id = editor.id.clone();
         let mut next = self.parental.clone();
         next.set_child(&id, !next.is_child(&id));
-        self.save_profile_controls(next, &id);
+        self.start_parental_save(next, Some(id), false);
     }
 
-    fn save_profile_controls(&mut self, next: Parental, id: &str) -> bool {
-        if !self.save_parental(next) {
-            return false;
+    /// Persists parental controls off the UI thread with file + dir `fsync`,
+    /// committing the new state and toast ONLY once durability succeeds.
+    fn start_parental_save(&mut self, next: Parental, profile_id: Option<String>, toast_pin_saved: bool) {
+        if self.parental_work.is_some() {
+            return;
         }
-        if self.profiles.current.as_deref() == Some(id) && self.kids != self.parental.kids(id) {
-            self.enter_mode();
-            if self.kids {
-                self.open_profile(id);
-            }
-        }
-        if let Some(editor) = &mut self.profile_editor {
-            editor.unlocked = true;
-        }
-        true
+        let path = Parental::path_in(&self.prefix);
+        let (tx, rx) = mpsc::channel();
+        self.parental_work = Some(rx);
+        self.revision += 1;
+        std::thread::spawn(move || {
+            let result = next.save(&path).map(|()| next).map_err(|e| e.to_string());
+            let _ = tx.send(ParentalSaveDone { result, profile_id, toast_pin_saved });
+        });
     }
 
-    /// Writes the parental controls, and uses them once written.
-    fn save_parental(&mut self, next: Parental) -> bool {
-        match next.save(&Parental::path_in(&self.prefix)) {
-            Ok(()) => {
-                self.parental = next;
+    fn poll_parental(&mut self) {
+        let Some(rx) = &self.parental_work else { return };
+        let done = match rx.try_recv() {
+            Ok(done) => done,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.parental_work = None;
                 self.revision += 1;
-                true
+                return;
             }
-            Err(e) => {
-                self.toast(T::Failed.fmt(self.lang(), &[&e.to_string()]));
-                false
+        };
+        self.parental_work = None;
+        match done.result {
+            Ok(next) => {
+                self.parental = next;
+                if let Some(id) = done.profile_id.as_deref() {
+                    if self.profiles.current.as_deref() == Some(id) && self.kids != self.parental.kids(id) {
+                        self.enter_mode();
+                        if self.kids {
+                            self.open_profile(id);
+                        }
+                    }
+                    if let Some(editor) = &mut self.profile_editor {
+                        editor.unlocked = true;
+                    }
+                }
+                if done.toast_pin_saved {
+                    self.toast(self.t(T::PinSaved));
+                }
             }
+            Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e])),
         }
+        self.revision += 1;
     }
 
     pub fn profile_details(&self) -> Vec<Item> {
@@ -2523,6 +2932,11 @@ impl App {
         let l = self.lang();
         let t = |k: T| k.get(l).to_string();
         let mut items = Vec::new();
+        if let Some(op) = &self.profiles.op {
+            items.push(Item::new(ItemId::None, op.label.clone(), ItemValue::Busy));
+        } else if self.parental_work.is_some() {
+            items.push(Item::new(ItemId::None, t(T::ParentalControls), ItemValue::Busy));
+        }
         if !current {
             items.push(Item::new(ItemId::ProfileSwitch, t(T::ProfileSwitch), ItemValue::Button));
         }
@@ -2567,6 +2981,18 @@ impl App {
         if self.switching_profile() || self.launching.is_some() {
             return true;
         }
+        if self.bt_learn.is_some() {
+            self.bt_learn_input(input);
+            return true;
+        }
+        if self.bt_passkey.is_some() {
+            self.bt_passkey_input(input);
+            return true;
+        }
+        if self.bt_guided.is_some() {
+            self.bt_guided_input(input);
+            return true;
+        }
         if self.keyboard.is_some() {
             self.keyboard_input(input);
             return true;
@@ -2590,7 +3016,9 @@ impl App {
             Page::Home => self.home_input(input),
             Page::Games | Page::Apps | Page::Services => self.grid_input(input),
             Page::Settings => self.settings_input(input),
-            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails => self.details_input(input),
+            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+                self.details_input(input)
+            }
             Page::Store => self.store_input(input),
             Page::StoreDetail => self.store_detail_input(input),
             Page::StoreSearch => self.store_search_input(input),
@@ -2635,10 +3063,22 @@ impl App {
                     }
                 }
                 if let Ok(b) = &s.bluetooth {
-                    if b.adapter.is_none() {
+                    let has_adapter = b.adapter.is_some();
+                    if !has_adapter {
                         self.bt.nearby = None;
                         self.bt.scanning = false;
                         self.bt.busy = None;
+                    }
+                    if bt_remote_adapter_appeared(&mut self.bt_adapter_seen, has_adapter, s.simulated) {
+                        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+                        {
+                            let prefix = self.prefix.clone();
+                            std::thread::spawn(move || {
+                                if let Err(error) = gizlet_launcher::bt_remote::ensure_running(&prefix) {
+                                    eprintln!("Gizlet launcher: cannot start Bluetooth remote service: {error}");
+                                }
+                            });
+                        }
                     }
                     let old_pcm = self
                         .snapshot
@@ -2655,6 +3095,10 @@ impl App {
                     }
                 }
                 if let Ok(c) = &s.clock {
+                    let old_zone = self.snapshot.as_ref().and_then(|old| old.clock.as_ref().ok()).map(|oc| oc.zone.as_str());
+                    if old_zone != Some(c.zone.as_str()) {
+                        clock::invalidate_tz();
+                    }
                     if self.zone_switching.as_deref() == Some(c.zone_selection()) {
                         self.zone_switching = None;
                     }
@@ -2664,6 +3108,22 @@ impl App {
                     self.store.report_device();
                 }
                 self.snapshot = Some(*s);
+            }
+            Event::Brightness { value, sets } => {
+                if let Some(snap) = &mut self.snapshot {
+                    if sets >= self.brightness_sent {
+                        snap.brightness = value;
+                        snap.brightness_sets = sets;
+                    }
+                }
+            }
+            Event::VolumeLevel { value, sets } => {
+                if let Some(snap) = &mut self.snapshot {
+                    if sets >= self.volume_sent {
+                        snap.volume = value;
+                        snap.volume_sets = sets;
+                    }
+                }
             }
             Event::Volume => self.sounds.push(Sfx::Volume),
             Event::WifiNetworks(result) => {
@@ -2699,15 +3159,63 @@ impl App {
                     }
                 }
             }
+            Event::BtGuidedNearby { result, finished } => {
+                if let Some(g) = &mut self.bt_guided {
+                    if finished {
+                        g.scanning = false;
+                    }
+                    match result {
+                        Ok(devs) => {
+                            let prev_addr = g.devices.get(g.focus).map(|d| d.address.clone());
+                            g.devices = devs;
+                            g.focus = prev_addr
+                                .and_then(|a| g.devices.iter().position(|d| d.address == a))
+                                .unwrap_or(0)
+                                .min(g.devices.len().saturating_sub(1));
+                        }
+                        Err(e) => {
+                            g.scanning = false;
+                            self.toast(T::Failed.fmt(l, &[&e]));
+                        }
+                    }
+                }
+            }
+            Event::BtPasskey(pk) => {
+                self.bt_passkey = pk.map(|info| {
+                    let opened = self
+                        .bt_passkey
+                        .as_ref()
+                        .filter(|old| old.address == info.address && old.passkey == info.passkey)
+                        .map(|old| old.opened)
+                        .unwrap_or(self.time);
+                    BtPasskeyModal {
+                        address: info.address,
+                        device_name: info.name,
+                        passkey: info.passkey,
+                        entered: info.entered,
+                        opened,
+                    }
+                });
+            }
             Event::BtAction { address, result } => {
                 if self.bt.busy.as_deref() == Some(address.as_str()) {
                     self.bt.busy = None;
+                }
+                if let Some(g) = &mut self.bt_guided {
+                    if g.busy.as_deref() == Some(address.as_str()) {
+                        g.busy = None;
+                    }
                 }
                 match result {
                     Ok(()) => {
                         if let Some(nearby) = &mut self.bt.nearby {
                             nearby.retain(|d| !d.address.eq_ignore_ascii_case(&address));
                         }
+                        if self.bt_guided.as_ref().is_some() {
+                            self.bt_guided = None;
+                        }
+                        self.bt_remotes = RemoteConfig::load(&self.library.device_dir());
+                        self.bt_remote_ipc.send(DaemonCommand::Reload);
                     }
                     Err(e) => self.toast(T::Failed.fmt(l, &[&e])),
                 }
@@ -2753,6 +3261,402 @@ impl App {
         }
     }
 
+    pub fn bt_has_atvv_mic(&self) -> bool {
+        matches!(
+            self.snapshot.as_ref().map(|s| &s.bluetooth),
+            Some(Ok(bt)) if bt.voice_mic().is_some()
+        )
+    }
+
+    pub fn bt_remote_config_title(&self) -> String {
+        let Some(mac) = self.bt_remote_mac.as_deref() else {
+            return self.t(T::BtRemoteTitle).into();
+        };
+        let dev_name = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.bluetooth.as_ref().ok())
+            .and_then(|bt| bt.devices.iter().find(|d| d.address.eq_ignore_ascii_case(mac)))
+            .map(|d| d.name.clone())
+            .or_else(|| self.bt_remotes.get(mac).map(|c| c.name.clone()).filter(|n| !n.is_empty()))
+            .unwrap_or_else(|| mac.to_string());
+        format!("{dev_name} · {}", self.t(T::BtRemoteTitle))
+    }
+
+    fn open_bt_remote_config(&mut self, mac: &str) {
+        let canonical = canonical_mac(mac);
+        let name = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.bluetooth.as_ref().ok())
+            .and_then(|bt| bt.devices.iter().find(|d| d.address.eq_ignore_ascii_case(&canonical)))
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        self.bt_remotes = RemoteConfig::load(&self.library.device_dir());
+        if self.bt_remotes.get(&canonical).is_none() {
+            let entry = self.bt_remotes.get_or_insert_mut(&canonical, &name);
+            entry.enabled = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.bluetooth.as_ref().ok())
+                .and_then(|bt| bt.devices.iter().find(|d| d.address.eq_ignore_ascii_case(&canonical)))
+                .is_some_and(|d| d.kind == DeviceKind::Remote);
+        }
+        self.bt_remote_mac = Some(canonical);
+        self.focus.item = 0;
+        self.push(Page::BtRemoteConfig);
+    }
+
+    fn save_bt_remotes(&mut self) {
+        if let Err(err) = self.bt_remotes.save(&self.library.device_dir()) {
+            self.toast(T::Failed.fmt(self.lang(), &[&err.to_string()]));
+            return;
+        }
+        self.bt_remote_ipc.send(DaemonCommand::Reload);
+        self.system.send(Request::Refresh);
+        self.revision += 1;
+    }
+
+    fn bt_slot_label(&self, slot: GamepadButton) -> &str {
+        self.t(match slot {
+            GamepadButton::DpadUp => T::BtSlotDpadUp,
+            GamepadButton::DpadDown => T::BtSlotDpadDown,
+            GamepadButton::DpadLeft => T::BtSlotDpadLeft,
+            GamepadButton::DpadRight => T::BtSlotDpadRight,
+            GamepadButton::A => T::BtSlotA,
+            GamepadButton::B => T::BtSlotB,
+            GamepadButton::X => T::BtSlotX,
+            GamepadButton::Y => T::BtSlotY,
+            GamepadButton::Start => T::BtSlotStart,
+            GamepadButton::Select => T::BtSlotSelect,
+            GamepadButton::Home => T::BtSlotHome,
+            GamepadButton::L1 => T::BtSlotL1,
+            GamepadButton::R1 => T::BtSlotR1,
+            _ => T::Unknown,
+        })
+    }
+
+    fn bt_remote_details(&self) -> Vec<Item> {
+        const SLOTS: [GamepadButton; 13] = [
+            GamepadButton::A,
+            GamepadButton::B,
+            GamepadButton::Home,
+            GamepadButton::Start,
+            GamepadButton::Select,
+            GamepadButton::DpadUp,
+            GamepadButton::DpadDown,
+            GamepadButton::DpadLeft,
+            GamepadButton::DpadRight,
+            GamepadButton::X,
+            GamepadButton::Y,
+            GamepadButton::L1,
+            GamepadButton::R1,
+        ];
+        let mut items = Vec::new();
+        let Some(mac) = self.bt_remote_mac.as_deref() else { return items };
+        let cfg = self.bt_remotes.get(mac).cloned().unwrap_or_default();
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+
+        items.push(Item::new(ItemId::BtRemoteEnable, t(T::BtRemoteEnable), ItemValue::Toggle(cfg.enabled)));
+        if !cfg.enabled {
+            return items;
+        }
+
+        let preset_label = match cfg.preset {
+            RemotePreset::Standard => t(T::BtRemotePresetStandard),
+            RemotePreset::Live => t(T::BtRemotePresetLive),
+            RemotePreset::Custom => t(T::BtRemotePresetCustom),
+        };
+        items.push(Item::new(ItemId::BtRemotePreset, t(T::BtRemotePreset), ItemValue::Choice(preset_label)));
+
+        let power_label = match cfg.power_action {
+            PowerKeyAction::ScreenToggle => t(T::BtRemotePowerScreen),
+            PowerKeyAction::Ignore => t(T::BtRemotePowerIgnore),
+            PowerKeyAction::Sleep => t(T::BtRemotePowerSleep),
+        };
+        items.push(Item::new(ItemId::BtRemotePowerAction, t(T::BtRemotePowerAction), ItemValue::Choice(power_label)));
+
+        let voice_label = match cfg.voice_mode {
+            VoiceMode::AtvvDictate => t(T::BtRemoteVoiceDictate),
+            VoiceMode::AtvvMic => t(T::BtRemoteVoiceMicOnly),
+            VoiceMode::Key => t(T::BtRemoteVoiceKeyOnly),
+        };
+        items.push(Item::new(ItemId::BtRemoteVoiceMode, t(T::BtRemoteVoiceMode), ItemValue::Choice(voice_label)));
+
+        items.push(Item::section(t(T::BtRemoteKeysSection)));
+        for slot in SLOTS {
+            let wanted = RemoteTarget::Gamepad(slot);
+            let override_str = cfg
+                .overrides
+                .iter()
+                .find(|(_, tgt)| **tgt == wanted)
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| t(T::BtRemotePresetTag));
+            items.push(Item::new(
+                ItemId::BtRemoteSlot(slot),
+                self.bt_slot_label(slot),
+                ItemValue::Choice(override_str),
+            ));
+        }
+        items.push(Item::new(ItemId::BtRemoteResetOverrides, t(T::BtRemoteResetOverrides), ItemValue::Button));
+        items
+    }
+
+    fn cycle_bt_remote_item(&mut self, id: &ItemId, step: i32) {
+        let Some(mac) = self.bt_remote_mac.clone() else { return };
+        let name = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.bluetooth.as_ref().ok())
+            .and_then(|bt| bt.devices.iter().find(|d| d.address.eq_ignore_ascii_case(&mac)))
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        let entry = self.bt_remotes.get_or_insert_mut(&mac, &name);
+        match id {
+            ItemId::BtRemoteEnable => entry.enabled = !entry.enabled,
+            ItemId::BtRemotePreset => {
+                entry.preset = if step >= 0 {
+                    entry.preset.next()
+                } else {
+                    entry.preset.next().next()
+                };
+            }
+            ItemId::BtRemotePowerAction => {
+                entry.power_action = if step >= 0 {
+                    entry.power_action.next()
+                } else {
+                    entry.power_action.next().next()
+                };
+            }
+            ItemId::BtRemoteVoiceMode => {
+                entry.voice_mode = if step >= 0 {
+                    entry.voice_mode.next()
+                } else {
+                    entry.voice_mode.next().next()
+                };
+            }
+            _ => return,
+        }
+        self.save_bt_remotes();
+    }
+
+    fn open_bt_learn_modal(&mut self, slot: GamepadButton) {
+        let Some(mac) = self.bt_remote_mac.clone() else { return };
+        let device_name = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.bluetooth.as_ref().ok())
+            .and_then(|bt| bt.devices.iter().find(|d| d.address.eq_ignore_ascii_case(&mac)))
+            .map(|d| d.name.clone())
+            .or_else(|| self.bt_remotes.get(&mac).map(|c| c.name.clone()))
+            .unwrap_or_else(|| mac.clone());
+        let slot_label = self.bt_slot_label(slot).to_string();
+        self.bt_learn = Some(BtLearnModal {
+            mac: mac.clone(),
+            device_name,
+            slot,
+            slot_label,
+            captured: None,
+            button: 2,
+            opened: self.time,
+        });
+        self.bt_remote_ipc.send(DaemonCommand::CaptureStart { mac });
+    }
+
+    fn reset_bt_remote_overrides(&mut self) {
+        let Some(mac) = self.bt_remote_mac.clone() else { return };
+        if let Some(entry) = self.bt_remotes.devices.get_mut(&mac) {
+            entry.overrides.clear();
+            if entry.preset == RemotePreset::Custom {
+                entry.preset = RemotePreset::Standard;
+            }
+        }
+        self.save_bt_remotes();
+        self.toast(self.t(T::BtRemoteResetDone));
+    }
+
+    fn update_bt_remote(&mut self) {
+        let text_session = self.keyboard.as_ref().map(|kb| kb.session_id);
+        if text_session != self.bt_text_session {
+            self.bt_text_session = text_session;
+            self.bt_remote_ipc.send(DaemonCommand::SetTextMode {
+                active: text_session.is_some(),
+                session_id: text_session.unwrap_or(0),
+            });
+        }
+        while let Some(ev) = self.bt_remote_ipc.try_recv() {
+            self.handle_bt_remote_event(ev);
+        }
+    }
+
+    fn handle_bt_remote_event(&mut self, ev: DaemonEvent) {
+        match ev {
+            DaemonEvent::Key { mac, code, name, scan } => {
+                if let Some(learn) = &mut self.bt_learn {
+                    if learn.mac.eq_ignore_ascii_case(&mac) {
+                        learn.captured = Some(BtCapturedKey { code, name, scan });
+                        learn.button = 0;
+                        self.revision += 1;
+                    }
+                }
+            }
+            DaemonEvent::VoiceState { state, level } => {
+                self.bt_voice = match state.as_str() {
+                    "recording" => BtVoiceUi::Recording { level },
+                    "transcribing" => BtVoiceUi::Transcribing,
+                    _ => BtVoiceUi::Idle,
+                };
+                self.revision += 1;
+            }
+            DaemonEvent::Dictation { text, session_id } => {
+                if let Some(kb) = &mut self.keyboard {
+                    if session_id.is_none_or(|sid| sid == 0 || sid == kb.session_id) {
+                        for ch in text.chars() {
+                            kb.type_char(ch);
+                        }
+                        self.revision += 1;
+                    }
+                }
+            }
+            DaemonEvent::DictationError { code, message, session_id } => {
+                if session_id.is_some_and(|sid| {
+                    sid != 0 && self.keyboard.as_ref().is_none_or(|kb| kb.session_id != sid)
+                }) {
+                    return;
+                }
+                let msg = match code.as_str() {
+                    "ai_disabled" | "account_required" | "offline" | "rate_limited" | "upstream_error" => {
+                        gizlet_launcher::ai::message(&code, self.lang(), "", 0)
+                    }
+                    _ => message,
+                };
+                self.toast(msg);
+                self.revision += 1;
+            }
+        }
+    }
+
+    fn bt_guided_input(&mut self, input: &Input) {
+        let Some(g) = &mut self.bt_guided else { return };
+        let mut pair_addr = None;
+        let mut rescan = false;
+        let mut close = false;
+        for &a in &input.pressed {
+            match a {
+                Action::B => close = true,
+                Action::Up if !g.devices.is_empty() => {
+                    let n = g.devices.len();
+                    g.focus = (g.focus + n - 1) % n;
+                }
+                Action::Down if !g.devices.is_empty() => {
+                    let n = g.devices.len();
+                    g.focus = (g.focus + 1) % n;
+                }
+                Action::Y if !g.scanning && g.busy.is_none() => rescan = true,
+                Action::A if g.busy.is_none() => {
+                    if g.devices.is_empty() && !g.scanning {
+                        rescan = true;
+                    } else if let Some(dev) = g.devices.get(g.focus) {
+                        pair_addr = Some(dev.address.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if close {
+            let cancel_pair = self.bt_guided.as_ref().is_some_and(|g| g.busy.is_some());
+            self.system.send(Request::BtGuidedScanStop);
+            if cancel_pair {
+                self.bt.busy = None;
+                self.system.send(Request::BtCancelPair);
+            }
+            self.bt_guided = None;
+        } else if let Some(addr) = pair_addr {
+            if let Some(g) = &mut self.bt_guided {
+                g.busy = Some(addr.clone());
+                g.scanning = false;
+            }
+            self.bt.busy = Some(addr.clone());
+            self.system.send(Request::BtGuidedScanStop);
+            self.system.send(Request::BtPair(addr));
+        } else if rescan {
+            if let Some(g) = &mut self.bt_guided {
+                g.devices.clear();
+                g.focus = 0;
+                g.scanning = true;
+            }
+            self.system.send(Request::BtGuidedScanStart);
+        }
+    }
+
+    fn bt_passkey_input(&mut self, input: &Input) {
+        if input.pressed(Action::B) {
+            self.bt_passkey = None;
+            self.bt.busy = None;
+            if let Some(g) = &mut self.bt_guided {
+                g.busy = None;
+            }
+            self.system.send(Request::BtCancelPair);
+        }
+    }
+
+    fn bt_learn_input(&mut self, input: &Input) {
+        let Some(learn) = &mut self.bt_learn else { return };
+        let mut action_idx = None;
+        let mut close = false;
+        for &a in &input.pressed {
+            match a {
+                Action::B => close = true,
+                Action::Left | Action::Up => learn.button = (learn.button + 2) % 3,
+                Action::Right | Action::Down => learn.button = (learn.button + 1) % 3,
+                Action::A => action_idx = Some(learn.button),
+                _ => {}
+            }
+        }
+        if close {
+            self.bt_learn = None;
+            self.bt_remote_ipc.send(DaemonCommand::CaptureStop);
+            return;
+        }
+        if let Some(btn) = action_idx {
+            let learn = self.bt_learn.take().unwrap();
+            self.bt_remote_ipc.send(DaemonCommand::CaptureStop);
+            match btn {
+                0 => {
+                    if let Some(cap) = learn.captured {
+                        let key = if let Some(ref scan) = cap.scan {
+                            format!("scan:{scan}")
+                        } else {
+                            format!("key:{}", cap.code)
+                        };
+                        let slot_name = learn.slot_label.clone();
+                        let entry = self.bt_remotes.get_or_insert_mut(&learn.mac, &learn.device_name);
+                        entry.overrides.insert(key.clone(), RemoteTarget::Gamepad(learn.slot));
+                        self.save_bt_remotes();
+                        let l = self.lang();
+                        self.toast(T::BtLearnSaved.fmt(l, &[&key, &slot_name]));
+                    } else {
+                        // Ignore Confirm if no key pressed yet; keep modal open.
+                        self.bt_learn = Some(learn);
+                        self.bt_remote_ipc.send(DaemonCommand::CaptureStart {
+                            mac: self.bt_remote_mac.clone().unwrap_or_default(),
+                        });
+                    }
+                }
+                1 => {
+                    let target = RemoteTarget::Gamepad(learn.slot);
+                    if let Some(entry) = self.bt_remotes.devices.get_mut(&learn.mac) {
+                        entry.overrides.retain(|_, v| *v != target);
+                    }
+                    self.save_bt_remotes();
+                    self.toast(self.t(T::BtLearnCleared));
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn nudge_volume(&mut self, step: f32) {
         if let Some(Ok(v)) = self.snapshot.as_ref().map(|s| &s.volume) {
             let v = *v;
@@ -2762,9 +3666,12 @@ impl App {
 
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     pub fn hardware_volume(&mut self, step: u8) {
+        let level = f32::from(step) / 20.0;
+        self.volume_sent += 1;
         if let Some(snapshot) = self.snapshot.as_mut() {
-            snapshot.volume = Ok(f32::from(step) / 20.0);
+            snapshot.volume = Ok(level);
         }
+        self.system.sync_external_volume(level);
         self.sounds.push(Sfx::Volume);
         self.revision += 1;
     }
@@ -2947,7 +3854,9 @@ impl App {
 
     fn open_store(&mut self) {
         self.store.enter(self.time);
-        self.services.asked = f64::NEG_INFINITY;
+        if self.services.list.is_none() {
+            self.services.asked = f64::NEG_INFINITY;
+        }
         self.push(Page::Store);
     }
 
@@ -3029,42 +3938,12 @@ impl App {
         }
     }
 
-    /// Reads the inbox again on a background worker: the changes from a computer that
-    /// `gizlet-inbox.service` makes beside the Launcher at boot, which Home's banner and Settings → Store show.
+    /// Keeps inbox state current via the single resident `FsWatcher` thread.
+    /// On Linux, `inotify` pushes updates with zero idle polling; on desktop/tests
+    /// (or while an inbox plan is actively applying), checks run on the same resident thread.
     fn update_inbox(&mut self) {
-        if let Some(work) = &self.inbox.work {
-            match work.try_recv() {
-                Ok(poll) => {
-                    self.inbox.work = None;
-                    // Never let a stale worker result revert a summary we already dismissed for the same plan.
-                    let plan_id = poll.state.results.as_ref().map(|r| r.plan.as_str());
-                    let seen = match (&self.inbox.seen, poll.seen) {
-                        (Some(existing), None) if plan_id == Some(existing.as_str()) => Some(existing.clone()),
-                        (_, fresh) => fresh,
-                    };
-                    if self.inbox.state.as_ref() != Some(&poll.state) || self.inbox.seen != seen {
-                        let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
-                        self.adopt_inbox_changes();
-                        self.inbox.state = Some(poll.state);
-                        self.inbox.seen = seen;
-                        self.revision += 1;
-                        self.refocus(focused);
-                    } else if self.time >= self.inbox.stars_retry && poll.stars_waiting {
-                        // Stars the boot's inbox apply moved into this profile, or a computer left for the device.
-                        let focused = self.favorite_at_focus();
-                        self.take_inbox_stars();
-                        self.refocus_favorites(focused.as_deref());
-                        self.revision += 1;
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.inbox.work = None;
-                }
-            }
-        }
         // Settings → Store lists what the summary says; Home shows it for a while.
-        // Dismiss before spawning a new poll so the worker sees the updated `seen` marker.
+        // Dismiss before triggering a poll so the watcher sees the updated `seen` marker.
         if self.page() == Page::Settings && self.focused_category() == Category::Store {
             self.dismiss_inbox_summary();
         } else if self.page() == Page::Home && matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
@@ -3073,18 +3952,16 @@ impl App {
                 self.dismiss_inbox_summary();
             }
         }
-        if self.inbox.work.is_none() && (self.inbox.state.is_none() || self.time - self.inbox.checked >= INBOX_REFRESH) {
+        let periodic = if cfg!(target_os = "linux") && !cfg!(test) {
+            // Inotify handles idle updates; only re-poll slowly while actively applying.
+            matches!(self.inbox_banner(), Some(InboxBanner::Applying { .. })) && self.time - self.inbox.checked >= 5.0
+        } else {
+            self.time - self.inbox.checked >= INBOX_REFRESH
+        };
+        if self.inbox.work.is_none() && (self.inbox.state.is_none() || periodic) {
             self.inbox.checked = self.time;
-            let (send, work) = mpsc::channel();
-            let prefix = self.prefix.clone();
-            let profile = self.library.profile().to_path_buf();
-            std::thread::spawn(move || {
-                let state = inbox::state(&prefix);
-                let seen = inbox::summary_seen(&prefix);
-                let stars_waiting = inbox::stars_waiting(&prefix, &profile);
-                let _ = send.send(InboxPoll { state, seen, stars_waiting });
-            });
-            self.inbox.work = Some(work);
+            self.inbox.work = Some(());
+            self.fs_watch.check_inbox(self.library.profile().to_path_buf());
         }
     }
 
@@ -3111,6 +3988,9 @@ impl App {
             }
         }
         if self.settings.favorites != previous {
+            // Drain any queued async settings writes first so nothing in flight
+            // can overwrite these newly adopted favorites after inbox-stars is consumed.
+            self.bg_writer.flush();
             if let Err(error) = self.settings.save(&self.settings_path) {
                 eprintln!("Gizlet launcher: cannot save the inbox's stars: {error}");
                 self.settings.favorites = previous;
@@ -3486,17 +4366,11 @@ impl App {
         self.focus.item = self.service_items().iter().position(|item| item.id != ItemId::None).unwrap_or(1);
     }
 
-    /// Switches the system update channel, then checks what it offers.
+    /// Switches the system update channel off-thread; rechecks once persisted.
     fn switch_system_channel(&mut self) {
         let Some(updates) = &mut self.updates else { return };
-        if let Err(message) = updates.switch_channel() {
-            eprintln!("Gizlet OTA: {message}");
-            self.toast(message);
-            return;
-        }
-        if !self.waiting_for_site() {
-            let target = self.site_target();
-            if let Some(updates) = &mut self.updates { updates.check(target); }
+        if updates.switch_channel() {
+            self.revision += 1;
         }
     }
 
@@ -3543,6 +4417,7 @@ impl App {
     pub fn detail_items(&self) -> Vec<Item> {
         match self.page() {
             Page::ProfileDetails => self.profile_details(),
+            Page::BtRemoteConfig => self.bt_remote_details(),
             Page::AppDetails => self.app_items(),
             _ => self.service_items(),
         }
@@ -3620,7 +4495,19 @@ impl App {
                     self.close_profile();
                     return;
                 }
+                Action::B if self.page() == Page::BtRemoteConfig => {
+                    self.pages.pop();
+                    self.focus.item = 0;
+                    return;
+                }
                 Action::B => return self.close_details(),
+                Action::Left | Action::Right if self.page() == Page::BtRemoteConfig => {
+                    let step = if action == Action::Right { 1 } else { -1 };
+                    if let Some(item) = items.get(self.focus.item) {
+                        self.cycle_bt_remote_item(&item.id, step);
+                    }
+                    return;
+                }
                 // Through the information below the controls too, as in Settings, so the page scrolls to it.
                 // Up from the first control leaves the focus on the heading, and the page
                 // scrolls back to what is above it, such as a long description.
@@ -3644,6 +4531,9 @@ impl App {
     }
 
     fn settings_input(&mut self, input: &Input) {
+        if input.pressed.is_empty() {
+            return;
+        }
         // The web page's QR code covers the page until B or A.
         if self.remote.qr {
             if input.pressed(Action::B) || input.pressed(Action::A) || input.pressed(Action::Home) {
@@ -3652,6 +4542,7 @@ impl App {
             }
             return;
         }
+        self.revision += 1;
         for &a in &input.pressed {
             let items = self.settings_items(self.focused_category());
             if !self.focus.in_content {
@@ -3806,6 +4697,10 @@ impl App {
         };
         if let Some(i) = found {
             self.focus.item = i;
+        } else if !items.get(self.focus.item).is_some_and(Item::focusable) {
+            let sel = self.focus.item;
+            let best = (0..items.len()).filter(|&i| items[i].focusable()).min_by_key(|&i| i.abs_diff(sel));
+            self.focus.item = best.unwrap_or(0);
         }
     }
 
@@ -3837,10 +4732,10 @@ impl App {
 
     fn cycle_sleep_after(&mut self, charging: bool, step: i32) {
         self.power.cycle(charging, step);
-        if let Err(e) = self.power.save() {
-            let msg = T::Failed.fmt(self.lang(), &[&e.to_string()]);
-            self.toast(msg);
-        }
+        self.bg_writer.write_atomic(
+            self.power.file_path().to_path_buf(),
+            self.power.render().into_bytes(),
+        );
     }
 
     /// A sleep choice as shown: minutes, or never.
@@ -3974,8 +4869,8 @@ impl App {
                 let current = self.snapshot.as_ref().map(|s| s.hostname.clone()).unwrap_or_default();
                 self.keyboard = Some(Keyboard::hostname(self.t(T::HostnameTitle).into(), &current));
             }
-            ItemId::Profile(id) if self.profiles.switching.is_none() => self.open_profile(id),
-            ItemId::ProfileCreate if !self.kids && self.profiles.switching.is_none() => {
+            ItemId::Profile(id) if !self.profiles.busy() => self.open_profile(id),
+            ItemId::ProfileCreate if !self.kids && !self.profiles.busy() => {
                 self.keyboard = Some(Keyboard::profile_name(self.t(T::ProfileNameTitle).into(), None, ""));
             }
             ItemId::Profile(_) | ItemId::ProfileCreate => {}
@@ -4042,6 +4937,26 @@ impl App {
             ItemId::WifiDisconnect => self.system.send(Request::WifiDisconnect),
             ItemId::WifiNetwork(ssid) => self.choose_network(ssid),
             ItemId::BtScan => self.bt_scan(),
+            ItemId::BtPairRemote => {
+                if self.bt_adapter_present() && self.bt.busy.is_none() {
+                    self.bt_guided = Some(BtGuidedModal {
+                        scanning: true,
+                        devices: Vec::new(),
+                        focus: 0,
+                        busy: None,
+                        opened: self.time,
+                    });
+                    self.system.send(Request::BtGuidedScanStart);
+                }
+            }
+            ItemId::BtRemoteEnable
+            | ItemId::BtRemotePreset
+            | ItemId::BtRemotePowerAction
+            | ItemId::BtRemoteVoiceMode => {
+                self.cycle_bt_remote_item(&item.id, 1);
+            }
+            ItemId::BtRemoteSlot(slot) => self.open_bt_learn_modal(*slot),
+            ItemId::BtRemoteResetOverrides => self.reset_bt_remote_overrides(),
             ItemId::UsbRefresh => self.system.send(Request::Refresh),
             ItemId::BtDevice(addr) => self.bt_menu(addr),
             ItemId::BtNearby(addr) => {
@@ -4097,7 +5012,8 @@ impl App {
             ItemId::ButtonTest => self.push(Page::ButtonTest),
             ItemId::SwapAb => {
                 self.settings.swap_ab = !self.settings.swap_ab;
-                self.swap_ab_hints = self.settings.swap_ab;
+                let resolved = self.bt_input_swap_override.unwrap_or(self.settings.swap_ab);
+                self.sync_resolved_swap_ab(resolved);
                 self.save();
             }
             ItemId::Language(lang) => {
@@ -4174,6 +5090,9 @@ impl App {
         } else if dev.kind != DeviceKind::Speaker || can_connect_audio {
             buttons.push((self.t(T::BtConnect).into(), DialogAction::BtConnect(dev.address.clone())));
         }
+        if dev.kind != DeviceKind::Speaker {
+            buttons.push((self.t(T::BtConfigureRemote).into(), DialogAction::BtConfigureRemote(dev.address.clone())));
+        }
         buttons.push((self.t(T::BtForget).into(), DialogAction::BtForget(dev.address.clone())));
         buttons.push((self.t(T::Close).into(), DialogAction::Close));
         self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
@@ -4213,6 +5132,9 @@ impl App {
                             self.bt.busy = Some(addr.clone());
                             self.system.send(Request::BtConnect(addr));
                         }
+                        DialogAction::BtConfigureRemote(addr) => {
+                            self.open_bt_remote_config(&addr);
+                        }
                         DialogAction::BtDisconnect(addr) => {
                             self.bt.busy = Some(addr.clone());
                             self.system.send(Request::BtDisconnect(addr));
@@ -4244,16 +5166,20 @@ impl App {
                         }
                         DialogAction::ProfileSwitch(id) => self.switch_profile(id, None),
                         DialogAction::ProfileDelete(id) => {
-                            let result = Profiles::new(self.prefix.clone()).delete(&id);
-                            if result.is_ok() {
-                                self.close_profile();
-                                if self.parental.is_child(&id) {
-                                    let mut next = self.parental.clone();
+                            let label = self.t(T::Delete).to_string();
+                            let parental = self.parental.clone();
+                            self.start_profile_op(label, T::ProfileDeleted, true, move |prefix| {
+                                let result = Profiles::new(prefix.clone()).delete(&id);
+                                let mut updated_parental = None;
+                                if result.is_ok() && parental.is_child(&id) {
+                                    let mut next = parental;
                                     next.set_child(&id, false);
-                                    self.save_parental(next);
+                                    if next.save(&Parental::path_in(&prefix)).is_ok() {
+                                        updated_parental = Some(next);
+                                    }
                                 }
-                            }
-                            self.profile_changed(result, T::ProfileDeleted);
+                                (result, updated_parental)
+                            });
                         }
                         DialogAction::PrinterTestPage(name) => self.print_op(printers::Op::TestPage(name), self.t(T::PrintTestPage).into()),
                         DialogAction::PrinterDefault(name) => {
@@ -4386,12 +5312,16 @@ impl App {
                     self.print_op(printers::Op::AddUri(uri), label);
                 }
                 keyboard::Purpose::ProfileName(None) => {
-                    let result = Profiles::new(self.prefix.clone()).create(&text);
-                    self.profile_changed(result, T::ProfileCreated);
+                    let label = self.t(T::ProfileCreate).to_string();
+                    self.start_profile_op(label, T::ProfileCreated, false, move |prefix| {
+                        (Profiles::new(prefix).create(&text), None)
+                    });
                 }
                 keyboard::Purpose::ProfileName(Some(id)) => {
-                    let result = Profiles::new(self.prefix.clone()).rename(&id, &text);
-                    self.profile_changed(result, T::ProfileRenamed);
+                    let label = self.t(T::ProfileRename).to_string();
+                    self.start_profile_op(label, T::ProfileRenamed, false, move |prefix| {
+                        (Profiles::new(prefix).rename(&id, &text), None)
+                    });
                 }
                 keyboard::Purpose::ParentPin(pin) => self.pin_entered(pin, text),
                 keyboard::Purpose::SshPassword if text.is_empty() => {}
@@ -4473,11 +5403,10 @@ impl App {
         let old_target = self.site_target();
         let mut preferences = self.site_preferences.clone();
         change(&mut preferences);
-        if let Err(error) = preferences.save(&self.prefix) {
-            self.toast(T::Failed.fmt(self.lang(), &[&error.to_string()]));
-            return;
-        }
-        self.site_preferences = preferences;
+        self.site_preferences = preferences.clone();
+        sites::invalidate_site_cache();
+        let prefix = self.prefix.clone();
+        self.bg_writer.run_job(move || preferences.save(&prefix));
         if old_target != self.site_target() {
             self.refresh_store_site();
         }
@@ -4903,6 +5832,11 @@ impl App {
                         items.push(Item::info(t(T::AudioOutput), speaker.name.clone()));
                     }
                 }
+                if let Ok(bt) = &snap.bluetooth {
+                    if let Some(mic) = bt.voice_mic() {
+                        items.push(Item::info(t(T::SoundMicInput), format!("{} · ATVV 16 kHz", mic.name)));
+                    }
+                }
                 match &snap.volume {
                     Ok(v) => items.push(Item::new(ItemId::Volume, t(T::Volume), ItemValue::Slider(*v))),
                     Err(m) => items.push(self.missing(m, T::NoAudio, Some(T::NoAudioBody))),
@@ -5255,15 +6189,24 @@ impl App {
                 ota::Channel::Stable => T::ChannelStable,
                 ota::Channel::Dev => T::ChannelDev,
             };
-            let id = if updates.installing() { ItemId::None } else { ItemId::SystemChannel };
+            let id = if updates.installing() || updates.action_in_flight() { ItemId::None } else { ItemId::SystemChannel };
             items.push(Item::new(id, t(T::SystemChannel), ItemValue::Choice(t(name).into())));
             // Back on stable, a development Launcher runs until the next boot starts the newest stable one.
             let running_dev = ota::version(&installed.launcher).is_some_and(|v| v.channel() == ota::Channel::Dev);
-            if channel == ota::Channel::Stable && running_dev && installed.pending.is_none() {
+            if channel == ota::Channel::Stable && running_dev && installed.pending.is_none() && !updates.action_in_flight() {
                 items.push(Item::notice(t(T::SystemChannelRestart), ""));
                 items.push(Item::new(ItemId::RestartUpdate, t(T::OtaRestart), ItemValue::Button));
                 return;
             }
+        }
+        if let Some(action) = updates.action_busy {
+            let busy_label = match action {
+                UpdateAction::Starting => t(T::OtaDownload),
+                UpdateAction::Cancelling => t(T::OtaCancelling),
+                UpdateAction::SwitchingChannel => t(T::OtaChecking),
+            };
+            items.push(Item::new(ItemId::None, busy_label, ItemValue::Busy));
+            return;
         }
         if let Some(job) = updates.job.as_ref().filter(|_| updates.installing()) {
             items.push(Item::info(t(T::OtaMirror), &job.host));
@@ -5449,7 +6392,7 @@ impl App {
             items.push(Item::section(t(T::BtMyDevices)));
             for dev in &bt.devices {
                 let busy = self.bt.busy.as_deref() == Some(dev.address.as_str());
-                let (status, highlight) = if busy {
+                let (mut status, highlight) = if busy {
                     (t(T::WifiConnecting), false)
                 } else if dev.connected && dev.audio_output {
                     (t(T::BtConnectedAudio), true)
@@ -5460,6 +6403,14 @@ impl App {
                 } else {
                     (t(T::WifiNotConnected), false)
                 };
+                if !busy {
+                    if dev.has_voice_mic {
+                        status = format!("{status} · {}", t(T::BtMicOnline));
+                    }
+                    if let Some(batt) = dev.battery_percent {
+                        status = format!("{status} · {batt}%");
+                    }
+                }
                 items.push(Item::new(
                     ItemId::BtDevice(dev.address.clone()),
                     dev.name.clone(),
@@ -5469,6 +6420,7 @@ impl App {
         }
 
         items.push(Item::section(t(T::BtNearby)));
+        items.push(Item::new(ItemId::BtPairRemote, t(T::BtPairRemote), ItemValue::Button));
         if self.bt.scanning {
             items.push(Item::new(ItemId::None, t(T::BtScanning), ItemValue::Busy));
         } else {
@@ -5483,12 +6435,22 @@ impl App {
                 for dev in visible {
                     let busy = self.bt.busy.as_deref() == Some(dev.address.as_str());
                     let kind_label = match dev.kind {
+                        DeviceKind::Remote if dev.has_voice_mic => {
+                            format!("{} · {}", t(T::BtKindRemote), t(T::BtMicOnline))
+                        }
+                        DeviceKind::Remote => t(T::BtKindRemote),
                         DeviceKind::Speaker => t(T::BtKindSpeaker),
                         DeviceKind::Gamepad => t(T::BtKindGamepad),
                         DeviceKind::Keyboard => t(T::BtKindKeyboard),
+                        DeviceKind::Mouse => t(T::BtKindMouse),
                         DeviceKind::Unknown => t(T::BtKindUnknown),
                     };
-                    let status = if busy { t(T::WifiConnecting) } else { kind_label };
+                    let mut status = if busy { t(T::WifiConnecting) } else { kind_label };
+                    if !busy {
+                        if let Some(batt) = dev.battery_percent {
+                            status = format!("{status} · {batt}%");
+                        }
+                    }
                     items.push(Item::new(
                         ItemId::BtNearby(dev.address.clone()),
                         dev.name.clone(),
@@ -5705,8 +6667,10 @@ mod tests {
         assert_eq!(app.settings.theme, Theme::Light, "Right is light");
         app.settings_input(&press(Action::Right));
         assert_eq!(app.settings.theme, Theme::Light);
+        app.flush_saves();
         assert_eq!(App::with_prefix(prefix.clone(), None).settings.theme, Theme::Light, "kept across a restart");
         app.settings_input(&press(Action::Left));
+        app.flush_saves();
         assert_eq!(App::with_prefix(prefix.clone(), None).settings.theme, Theme::Dark);
         assert!(app.focus.in_content, "Left changes the focused row, it does not close the category");
         let _ = std::fs::remove_dir_all(prefix);
@@ -5795,6 +6759,7 @@ mod tests {
         assert!(items.contains(&Item::new(ItemId::AiTest, app.t(T::AiTest), ItemValue::Button)));
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::AiGateway), ItemValue::WideInfo("http://127.0.0.1:8766/v1".into()))));
         app.activate(&off);
+        app.flush_saves();
         assert!(gizlet_launcher::ai::AiSettings::load(&prefix).enabled, "a device setting the gateway reads");
         assert!(app.settings_items(Category::Account).contains(&Item::new(ItemId::AiEnabled, app.t(T::AiAllow), ItemValue::Toggle(true))));
         assert!(App::with_prefix(prefix.clone(), None).ai.enabled, "kept across a restart");
@@ -5903,7 +6868,7 @@ mod tests {
         assert!(app.animating());
         send.send(UpdateEvent::Checked(Ok(None))).unwrap();
         let updates = app.updates.as_mut().unwrap();
-        assert!(updates.poll());
+        assert!(updates.poll().changed);
         updates.apply_job(Some(ota_job(jobs::State::Working { phase: ota::Progress::Runtime(50), cancelling: false })));
         assert!(!app.animating());
         app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Working { phase: ota::Progress::Verify, cancelling: false })));
@@ -5925,6 +6890,12 @@ mod tests {
         let device = Device { name: "Office Laser".into(), formats: vec!["application/pdf".into()], ..Device::default() };
         Spool::new(&prefix).add_printer("Office Laser", "ipp://office.invalid:631/ipp/print", device).unwrap();
         app.printers.refresh(0.0, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.printers.refreshing() && std::time::Instant::now() < deadline {
+            app.printers.poll(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.printers.refreshing(), "async printer refresh finished");
         let items = app.settings_items(Category::Printers);
         let printer = items.iter().find(|i| i.id == ItemId::Printer("Office_Laser".into())).expect("the printer is listed");
         assert_eq!(printer.label, "Office Laser");
@@ -5934,6 +6905,7 @@ mod tests {
         let paper = items.iter().find(|i| i.id == ItemId::PrintPaper).unwrap().clone();
         assert_eq!(paper.value, ItemValue::Choice(print::media::label("iso_a4_210x297mm", zh)));
         app.activate(&paper);
+        app.flush_saves();
         let items = app.settings_items(Category::Printers);
         let paper = items.iter().find(|i| i.id == ItemId::PrintPaper).unwrap();
         assert_eq!(paper.value, ItemValue::Choice(print::media::label("na_letter_8.5x11in", zh)));
@@ -6474,6 +7446,7 @@ mod tests {
             *action == DialogAction::SiteMirror(Some("jp.gizlet.io".into()))
         }).unwrap();
         app.dialog_input(&confirm);
+        app.flush_saves();
 
         let mut app = App::with_prefix(prefix.clone(), None);
         assert_eq!(app.site_host(), "jp.gizlet.io");
@@ -6487,6 +7460,7 @@ mod tests {
         app.choose_site_region();
         app.dialog.as_mut().unwrap().focus = 0;
         app.dialog_input(&confirm);
+        app.flush_saves();
         assert_eq!(App::with_prefix(prefix.clone(), None).site_host(), sites::DEFAULT_HOST);
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -6772,7 +7746,7 @@ mod tests {
         assert!(!app.follows_dev(stored));
         app.focus.item = app.app_items().iter().position(|item| item.id == ItemId::PackageChannel(stored.into(), Channel::Dev)).unwrap();
         app.handle_input(&press(Action::A), 0.01);
-        wait_for(&mut app, |app| app.follows_dev(stored));
+        wait_for(&mut app, |app| app.follows_dev(stored) && !app.store.busy());
         assert_eq!(radios(&app), [(Channel::Stable, false), (Channel::Dev, true)]);
         let origins: serde_json::Value = serde_json::from_slice(&std::fs::read(prefix.join("device/store/origins.json")).unwrap()).unwrap();
         assert_eq!(origins[stored]["channel"], "dev", "for every profile, beside where it came from");
@@ -7052,10 +8026,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(prefix);
     }
 
+    fn drain_parental(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.saving_parental() && std::time::Instant::now() < deadline {
+            app.update(&Input::default(), 0.01);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.saving_parental(), "async parental fsync did not complete");
+    }
+
     fn choose_detail(app: &mut App, id: ItemId) {
         assert_eq!(app.page(), Page::ProfileDetails);
         app.focus.item = app.profile_details().iter().position(|item| item.id == id).unwrap();
         app.update(&press(Action::A), 0.01);
+        drain_parental(app);
     }
 
     #[cfg(not(feature = "gizlet-os"))]
@@ -7082,6 +8066,7 @@ mod tests {
         assert!(app.kids);
         choose_detail(&mut app, ItemId::ParentalEnabled);
         submit(&mut app, "2468");
+        drain_parental(&mut app);
         assert_eq!(app.page(), Page::Home);
         assert!(!Parental::load(&Parental::path_in(&prefix)).kids(&kid));
         let _ = std::fs::remove_dir_all(prefix);
@@ -7130,6 +8115,7 @@ mod tests {
         assert_eq!(app.keyboard.as_ref().map(|k| k.purpose.clone()), Some(keyboard::Purpose::ParentPin(keyboard::Pin::New)), "a mismatch starts again");
         submit(&mut app, "1357");
         submit(&mut app, "1357");
+        drain_parental(&mut app);
         assert!(app.parental.check_pin("1357"));
         assert!(Parental::load(&Parental::path_in(&prefix)).check_pin("1357"), "saved");
 
@@ -7189,6 +8175,8 @@ mod tests {
             connected: false,
             trusted: true,
             audio_output: false,
+            has_name: true,
+            ..BtDevice::default()
         };
         snap.bluetooth = Ok(BtState {
             adapter: Some(AdapterInfo { name: "RTL8761B".into(), br_edr: true, onboard_max2: false, usb_id: None }),
@@ -7346,6 +8334,7 @@ mod tests {
         let q_idx = display_casting.iter().position(|i| i.id == ItemId::CastQuality).unwrap();
         app.focus.item = q_idx;
         app.settings_input(&press(Action::Right));
+        app.flush_saves();
         assert_eq!(app.cast.config.quality, CastQuality::Standard);
         assert_eq!(CastConfig::load(&prefix).quality, CastQuality::Standard);
 
@@ -7353,6 +8342,7 @@ mod tests {
         app.focus.item = a_idx;
         app.settings_input(&press(Action::Right));
         app.update_cast();
+        app.flush_saves();
         assert_eq!(app.cast.config.audio_mode, CastAudioMode::Both);
         assert_eq!(CastConfig::load(&prefix).audio_mode, CastAudioMode::Both);
         assert!(app.take_audio_reset(), "switching cast audio mode resets open audio player");
@@ -7728,4 +8718,262 @@ mod tests {
             let _ = std::fs::remove_dir_all(prefix);
         }
     }
+
+    #[test]
+    fn bluetooth_remote_guided_passkey_config_and_dictation_flows() {
+        let prefix = test_prefix("bt-remote-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, requests) = System::for_test();
+        app.system = system;
+        let mut snap = crate::system::probe(prefix.clone());
+
+        let remote = BtDevice {
+            address: "66:77:88:99:AA:BB".into(),
+            name: "小米蓝牙遥控器 2 Pro".into(),
+            kind: DeviceKind::Remote,
+            paired: true,
+            connected: true,
+            trusted: true,
+            has_voice_mic: true,
+            has_hog: true,
+            has_name: true,
+            battery_percent: Some(85),
+            appearance: Some(0x0180),
+            ..BtDevice::default()
+        };
+        snap.bluetooth = Ok(BtState {
+            adapter: Some(crate::system::AdapterInfo { name: "AIC8800DC".into(), br_edr: false, onboard_max2: true, usb_id: None }),
+            audio_ready: true,
+            active_pcm: None,
+            devices: vec![remote.clone()],
+        });
+        app.snapshot = Some(snap);
+
+        // Settings -> Bluetooth shows remote + Mic + battery 85% and + Pair TV Remote button.
+        let bt_items = app.settings_items(Category::Bluetooth);
+        assert!(bt_items.iter().any(|i| {
+            i.id == ItemId::BtDevice(remote.address.clone())
+                && matches!(&i.value, ItemValue::Bluetooth { kind: DeviceKind::Remote, status, .. }
+                    if status.contains("85%") && status.contains(app.t(T::BtMicOnline)))
+        }));
+        assert!(bt_items.iter().any(|i| i.id == ItemId::BtPairRemote));
+
+        // Settings -> Sound displays ATVV wireless microphone row.
+        let sound_items = app.settings_items(Category::Sound);
+        assert!(sound_items.contains(&Item::info(app.t(T::SoundMicInput), "小米蓝牙遥控器 2 Pro · ATVV 16 kHz")));
+
+        // Open remote configuration subpage from dialog menu and cycle options.
+        app.bt_menu(&remote.address);
+        assert!(app.dialog.as_ref().unwrap().buttons.iter().any(|(_, a)| matches!(a, DialogAction::BtConfigureRemote(_))));
+        app.open_bt_remote_config(&remote.address);
+        assert_eq!(app.page(), Page::BtRemoteConfig);
+        app.cycle_bt_remote_item(&ItemId::BtRemotePreset, 1);
+        app.cycle_bt_remote_item(&ItemId::BtRemotePowerAction, 1);
+        assert_eq!(app.bt_remotes.get(&remote.address).unwrap().preset, RemotePreset::Live);
+        assert_eq!(app.bt_remotes.get(&remote.address).unwrap().power_action, PowerKeyAction::Ignore);
+
+        // Key learning captures event and saves "scan:<hex>" override cleanly.
+        app.open_bt_learn_modal(GamepadButton::Start);
+        assert!(app.bt_learn.is_some());
+        if let Some(learn) = &mut app.bt_learn {
+            learn.captured = Some(BtCapturedKey { code: 139, name: "KEY_MENU".into(), scan: Some("c0040".into()) });
+            learn.button = 0;
+        }
+        app.bt_learn_input(&press(Action::A));
+        assert!(app.bt_learn.is_none());
+        assert_eq!(
+            app.bt_remotes.get(&remote.address).unwrap().overrides.get("scan:c0040"),
+            Some(&RemoteTarget::Gamepad(GamepadButton::Start))
+        );
+
+        // Guided remote pairing modal updates and triggers pairing on A.
+        while requests.try_recv().is_ok() {}
+        app.pages.pop();
+        app.push(Page::Settings);
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Bluetooth).unwrap();
+        app.focus.in_content = true;
+        app.activate(&Item::new(ItemId::BtPairRemote, "", ItemValue::Button));
+        assert!(app.bt_guided.is_some());
+        assert_eq!(requests.try_recv().ok(), Some(Request::BtGuidedScanStart));
+        app.on_event(Event::BtGuidedNearby { result: Ok(vec![remote.clone()]), finished: true });
+        app.bt_guided_input(&press(Action::A));
+        let _ = requests.try_recv(); // BtGuidedScanStop
+        assert_eq!(requests.try_recv().ok(), Some(Request::BtPair(remote.address.clone())));
+
+        // Guided pairing with >4 candidates navigates past index 3 and pairs the 6th device.
+        app.bt.busy = None;
+        app.bt_guided = None;
+        let mut many: Vec<BtDevice> = (0..6)
+            .map(|i| BtDevice {
+                address: format!("AA:BB:CC:DD:EE:{i:02}"),
+                name: format!("Remote {i}"),
+                kind: DeviceKind::Remote,
+                has_hog: true,
+                has_name: true,
+                ..BtDevice::default()
+            })
+            .collect();
+        app.activate(&Item::new(ItemId::BtPairRemote, "", ItemValue::Button));
+        let _ = requests.try_recv();
+        app.on_event(Event::BtGuidedNearby {
+            result: Ok(many.clone()),
+            finished: true,
+        });
+        for _ in 0..5 {
+            app.bt_guided_input(&press(Action::Down));
+        }
+        assert_eq!(app.bt_guided.as_ref().unwrap().focus, 5);
+        app.bt_guided_input(&press(Action::A));
+        let _ = requests.try_recv(); // BtGuidedScanStop
+        assert_eq!(
+            requests.try_recv().ok(),
+            Some(Request::BtPair(many.pop().unwrap().address))
+        );
+        // Pressing B while guided pairing is active cancels the queued/running pair cleanly.
+        assert!(app.bt.busy.is_some());
+        app.bt_guided_input(&press(Action::B));
+        assert!(app.bt_guided.is_none());
+        assert!(app.bt.busy.is_none());
+        assert_eq!(requests.try_recv().ok(), Some(Request::BtGuidedScanStop));
+        assert_eq!(requests.try_recv().ok(), Some(Request::BtCancelPair));
+
+        // Passkey modal started from guided pairing updates entered count and clears bt_guided.busy on cancel.
+        app.bt_guided = Some(BtGuidedModal {
+            devices: vec![remote.clone()],
+            focus: 0,
+            scanning: false,
+            busy: Some("33:44:55:66:77:88".into()),
+            opened: 0.0,
+        });
+        app.bt.busy = Some("33:44:55:66:77:88".into());
+        app.on_event(Event::BtPasskey(Some(crate::system::BtPasskey {
+            address: "33:44:55:66:77:88".into(),
+            name: "Keyboard K380".into(),
+            passkey: "482910".into(),
+            entered: 0,
+        })));
+        app.on_event(Event::BtPasskey(Some(crate::system::BtPasskey {
+            address: "33:44:55:66:77:88".into(),
+            name: "Keyboard K380".into(),
+            passkey: "482910".into(),
+            entered: 4,
+        })));
+        assert_eq!(app.bt_passkey.as_ref().unwrap().entered, 4);
+        app.bt_passkey_input(&press(Action::B));
+        assert!(app.bt_passkey.is_none());
+        assert!(app.bt.busy.is_none());
+        assert!(app.bt_guided.as_ref().unwrap().busy.is_none());
+        assert_eq!(requests.try_recv().ok(), Some(Request::BtCancelPair));
+        app.bt_guided = None;
+
+        // On-screen keyboard accepts voice dictation chars ONLY for matching keyboard session.
+        let kb_first = Keyboard::text("Search".to_string(), keyboard::Purpose::StoreSearch, "");
+        let first_session = kb_first.session_id;
+        app.keyboard = Some(kb_first);
+        app.bt_voice = BtVoiceUi::Recording { level: 0.7 };
+        app.handle_bt_remote_event(DaemonEvent::Dictation {
+            text: "超级马里奥".into(),
+            session_id: Some(first_session),
+        });
+        assert_eq!(app.keyboard.as_ref().unwrap().text, "超级马里奥");
+
+        // Delayed dictation result from previous session MUST NOT populate a newly opened field.
+        app.keyboard = Some(Keyboard::passphrase("Wi-Fi".into(), "HomeNet".into()));
+        app.handle_bt_remote_event(DaemonEvent::Dictation {
+            text: "stale search".into(),
+            session_id: Some(first_session),
+        });
+        assert_eq!(app.keyboard.as_ref().unwrap().text, "");
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn bt_remote_swap_ab_follows_resolved_input_config_over_saved_setting() {
+        let prefix = test_prefix("bt-remote-swap-override");
+        let lib = Library::new(prefix.clone());
+        let settings_path = crate::settings::settings_path(lib.profile());
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+
+        // Case 1: saved swap_ab=false, GIZLET_INPUT_CONFIG maps A->south, B->east (swapped).
+        Settings { swap_ab: false, ..Settings::default() }.save(&settings_path).unwrap();
+        let swapped_cfg = gizlet_device_input::InputConfig::parse(
+            r#"{"version":1,"gamepad":{"a":["south"],"b":["east"]}}"#,
+        )
+        .unwrap();
+        let (ipc1, rx1, _ev1) = BtRemoteClient::loopback_for_test();
+        let mut app1 = App::with_prefix_and_input(prefix.clone(), None, &swapped_cfg, ipc1);
+        assert!(app1.swap_ab_hints);
+        assert_eq!(rx1.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: true }));
+
+        // Toggling ItemId::SwapAb flips saved setting, while file mapping keeps override=true.
+        app1.activate(&Item::new(ItemId::SwapAb, "", ItemValue::Toggle(false)));
+        assert!(app1.settings.swap_ab);
+        assert!(app1.swap_ab_hints);
+        assert!(rx1.try_recv().is_err());
+
+        // Case 2: saved swap_ab=true, GIZLET_INPUT_CONFIG maps A->east, B->south (not swapped).
+        Settings { swap_ab: true, ..Settings::default() }.save(&settings_path).unwrap();
+        let default_order_cfg = gizlet_device_input::InputConfig::parse(
+            r#"{"version":1,"gamepad":{"a":["east"],"b":["south"]}}"#,
+        )
+        .unwrap();
+        let (ipc2, rx2, _ev2) = BtRemoteClient::loopback_for_test();
+        let mut app2 = App::with_prefix_and_input(prefix.clone(), None, &default_order_cfg, ipc2);
+        assert!(!app2.swap_ab_hints);
+        assert_eq!(rx2.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: false }));
+        app2.activate(&Item::new(ItemId::SwapAb, "", ItemValue::Toggle(true)));
+        assert!(!app2.settings.swap_ab);
+        assert!(!app2.swap_ab_hints);
+        assert!(rx2.try_recv().is_err());
+
+        // Case 3: default config without file override follows setting toggles and sync_resolved_swap_ab.
+        Settings { swap_ab: false, ..Settings::default() }.save(&settings_path).unwrap();
+        let no_file_cfg = gizlet_device_input::InputConfig::default();
+        let (ipc3, rx3, _ev3) = BtRemoteClient::loopback_for_test();
+        let mut app3 = App::with_prefix_and_input(prefix.clone(), None, &no_file_cfg, ipc3);
+        assert!(!app3.swap_ab_hints);
+        assert_eq!(rx3.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: false }));
+        app3.activate(&Item::new(ItemId::SwapAb, "", ItemValue::Toggle(false)));
+        assert!(app3.swap_ab_hints);
+        assert_eq!(rx3.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: true }));
+        app3.sync_resolved_swap_ab(false);
+        assert!(!app3.swap_ab_hints);
+        assert_eq!(rx3.try_recv().ok(), Some(DaemonCommand::SetSwapAb { swap_ab: false }));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn bt_remote_adapter_appeared_tracks_hotplug_transitions_and_ignores_simulated() {
+        let mut seen = false;
+        assert!(!bt_remote_adapter_appeared(&mut seen, false, false));
+        assert!(!seen);
+
+        // Hot-plugging a dongle triggers daemon startup once until unplugged.
+        assert!(bt_remote_adapter_appeared(&mut seen, true, false));
+        assert!(seen);
+        assert!(!bt_remote_adapter_appeared(&mut seen, true, false));
+        assert!(seen);
+
+        // Unplugging resets tracking so replugging triggers startup again.
+        assert!(!bt_remote_adapter_appeared(&mut seen, false, false));
+        assert!(!seen);
+        assert!(bt_remote_adapter_appeared(&mut seen, true, false));
+
+        // Simulated snapshots never start the Linux systemd service.
+        let mut sim_seen = false;
+        assert!(!bt_remote_adapter_appeared(&mut sim_seen, true, true));
+        assert!(sim_seen);
+    }
+}
+
+fn bt_remote_adapter_appeared(seen: &mut bool, has_adapter: bool, simulated: bool) -> bool {
+    if simulated {
+        *seen = has_adapter;
+        return false;
+    }
+    let appeared = has_adapter && !*seen;
+    *seen = has_adapter;
+    appeared
 }

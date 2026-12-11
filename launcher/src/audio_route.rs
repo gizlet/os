@@ -8,8 +8,8 @@
 //!   [`onboard`] is written whenever nothing else routes sound, and replaces
 //!   the old way of deleting the file.
 //! - A Bluetooth speaker: BlueALSA takes one program per PCM, so when the
-//!   system UI service can bridge, programs mix in a `dmix` on a loopback
-//!   substream ([`bluetooth_bridged`]) and the service forwards it to the
+//!   system UI service can bridge, programs mix in a `dmix` on the third
+//!   loopback substream ([`bluetooth_bridged`]) and the service forwards it to the
 //!   speaker with `alsaloop`. Otherwise the route points straight at the
 //!   speaker ([`crate::bluetooth::asound_conf_content`]), one program at a
 //!   time, as before.
@@ -25,8 +25,9 @@ pub const ONBOARD_IPC_KEY: u32 = 4097;
 /// The rate every route mixes at: casting needs it for the loopback, and the
 /// onboard half of a cast must match the onboard route to share it.
 pub const RATE: u32 = 44100;
-/// The loopback substream the Bluetooth bridge uses; casting uses substream 0.
-pub const BRIDGE_SUBDEVICE: u32 = 1;
+/// The loopback substream the Bluetooth bridge uses; casting uses 0 and the
+/// Bluetooth remote's voice mic 1.
+pub const BRIDGE_SUBDEVICE: u32 = 2;
 /// The marker of a bridged Bluetooth route.
 pub const BRIDGE_MARKER: &str = "# Written by gizlet-system-ui: sound goes to a Bluetooth speaker through alsaloop,";
 
@@ -160,11 +161,11 @@ mod tests {
         let text = bluetooth_bridged("aa:bb:cc:dd:ee:ff");
         assert_eq!(crate::bluetooth::parse_asound_conf_mac(&text).as_deref(), Some("AA:BB:CC:DD:EE:FF"));
         assert_eq!(read(Some(&text)), Route::Bridged("AA:BB:CC:DD:EE:FF".into()));
-        assert!(text.contains("pcm \"hw:Loopback,0,1\""));
+        assert!(text.contains("pcm \"hw:Loopback,0,2\""));
         let direct = crate::bluetooth::asound_conf_content("aa:bb:cc:dd:ee:ff");
         assert_eq!(read(Some(&direct)), Route::Bluetooth("AA:BB:CC:DD:EE:FF".into()));
         assert_eq!(bluealsa_device("aa:bb:cc:dd:ee:ff"), "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp");
-        assert_eq!(bridge_capture(), "hw:Loopback,1,1");
+        assert_eq!(bridge_capture(), "hw:Loopback,1,2");
     }
 
     #[test]

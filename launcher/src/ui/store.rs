@@ -3,6 +3,7 @@
 //! results, and what is installing. Art fades in over the gizlet's own
 //! colour; a card opens into its page.
 
+use super::art::FrameDraw;
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use super::home::focus_ring;
 use super::tile::Tile;
@@ -38,6 +39,22 @@ const HEADER_H: f32 = 300.0;
 /// How far each Down scrolls through a gizlet's description and controls.
 const ABOUT_STEP: f32 = 160.0;
 const EXPAND: f32 = 0.3;
+/// Duration of the `1.04→1.00` Ken Burns settle when landing on a Featured card.
+const KEN_BURNS_SEC: f64 = 0.34;
+
+/// Cached wrapped descriptions for `Store::Featured` cards so sliding never re-wraps text.
+#[derive(Default)]
+pub(super) struct FeaturedWrapCache {
+    entries: std::collections::HashMap<(String, &'static str, u32, usize), Vec<String>>,
+}
+
+/// True while the active Featured card's Ken Burns settle (`0.34 s`) is still easing.
+pub(super) fn ken_burns_moving(ui: &Ui, app: &App) -> bool {
+    app.page() == Page::Store
+        && app.store.shown().is_some_and(|row| row.kind == RowKind::Featured)
+        && ui.featured_landed.0.is_some()
+        && app.time - ui.featured_landed.1 < KEN_BURNS_SEC
+}
 
 /// A rectangle: x, y, width, height.
 pub type Rect = (f32, f32, f32, f32);
@@ -249,6 +266,7 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let switched = ui.store_tab.0 != store.tab;
     if switched {
         ui.store_tab = (store.tab, app.time);
+        ui.art.clear_low_priority();
     }
     let col = store.col();
     let pop = ui.tile_pop.update((30 + store.tab as u8, col), dt);
@@ -304,13 +322,30 @@ fn gallery(ui: &mut Ui, p: &mut Painter, app: &App, (top, bottom): (f32, f32), p
     let h = (bottom - top - dots).min(w * 0.5).max(160.0);
     let target = col as f32 * w;
     ui.store_x = if switched { target } else { approach(ui.store_x, target, 18.0, dt) };
+    if switched || ui.featured_landed.0 != Some(col) {
+        ui.featured_landed = (Some(col), app.time);
+    }
+    // Prefetch adjacent covers (`col±1`) into VRAM while settled so switching is instant.
+    if (ui.store_x - target).abs() <= 2.0 {
+        for neighbor in [col.checked_sub(1), (col + 1 < count).then_some(col + 1)].into_iter().flatten() {
+            if let Some(path) = store.art_path(row.cards[neighbor].device_cover_url.as_deref()) {
+                ui.art.prefetch(path, Shape::Frame, app.time);
+            }
+        }
+    }
     let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
     let frame = MARGIN + slide * 40.0;
+    // Hoist shadow once outside clip (using hollow opaque-occluded shadow).
+    p.shadow_under_opaque(frame, top, w, h, FEATURE_RADIUS, 16.0, 0.6, true);
+    let window = (frame, top, w, h, FEATURE_RADIUS);
+    let kb_t = ease_out(((app.time - ui.featured_landed.1) / KEN_BURNS_SEC) as f32);
     p.push_clip(rayui::geom::Rect::new(frame, top, w, h));
     for (i, g) in row.cards.iter().enumerate() {
         let x = frame + i as f32 * w - ui.store_x;
         if x + w > frame && x < frame + w {
-            feature_card(ui, p, app, g, (x, top, w, h), false, pop);
+            let parallax_x = ((x - frame) / w.max(1.0)).clamp(-1.0, 1.0) * 0.15;
+            let zoom = if i == col { 1.04 - 0.04 * kb_t } else { 1.0 };
+            feature_card(ui, p, app, g, (x, top, w, h), window, parallax_x, zoom);
         }
     }
     p.pop_clip();
@@ -399,30 +434,55 @@ fn state_card(p: &mut Painter, app: &App, home: &Load<gizlet_launcher::store::Fe
     }
 }
 
-/// A large card in Featured: the gizlet's cover, or its icon large at the
-/// right, under what it is, its name, description and rating.
-fn feature_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, (x, y, w, h): Rect, focused: bool, pop: f32) {
+/// A large card in Featured: the gizlet's cover (drawn via GPU `FrameShader` with
+/// true `r=26` rounded slide window, exact `pow(1.2/1.4)` scrim, `0.85×` parallax,
+/// and `1.04→1.00` Ken Burns settle), or its icon large at the right when uncovered.
+#[allow(clippy::too_many_arguments)]
+fn feature_card(
+    ui: &mut Ui,
+    p: &mut Painter,
+    app: &App,
+    g: &Summary,
+    (x, y, w, h): Rect,
+    window: (f32, f32, f32, f32, f32),
+    parallax_x: f32,
+    zoom: f32,
+) {
     let pal = p.colors();
     let radius = FEATURE_RADIUS;
     let base = base_color(p, g);
-    p.shadow(x, y, w, h, radius, 16.0, 0.6);
-    p.rect(x, y, w, h, radius, mix(base, pal.background_bottom, 0.35));
     let cover = app.store.art_path(g.device_cover_url.as_deref());
-    let shape = Shape::frame(w / h, radius / h, true);
     let tx = x + 40.0;
     let mut text_w = w * 0.56;
-    if let Some((texture, fade)) = cover.and_then(|path| ui.art.get(path, shape, app.time)) {
-        p.texture(texture, x, y, w, h, tint(ease_out(fade)));
+    if let Some((texture, fade)) = cover.and_then(|path| ui.art.get(path, Shape::Frame, app.time)) {
+        let shown = ease_out(fade);
+        // Zero overdraw: skip full-card solid base once the cover is fully opaque.
+        if shown < 1.0 {
+            p.rect(x, y, w, h, radius, mix(base, pal.background_bottom, 0.35));
+        }
+        ui.art.draw_frame(
+            p,
+            texture,
+            FrameDraw {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                scrim: true,
+                tint: tint(shown),
+                window: Some(window),
+                parallax_x,
+                zoom,
+            },
+        );
     } else {
+        p.rect(x, y, w, h, radius, mix(base, pal.background_bottom, 0.35));
         // No cover: the gizlet's icon, large, at the right, and the text short of it.
         let size = (h * 0.62).min(w * 0.3);
         let icon_x = x + w - size - 48.0;
         tile(ui, p, app, g, &Tile { x: icon_x, y: y + (h - size) / 2.0, size }, true);
         text_w = text_w.min(icon_x - 28.0 - tx);
-    }
-    if focused {
-        focus_ring(p, x, y, w, h, radius, pop);
-        ui.card_rect = Some((x, y, w, h));
     }
 
     let mut cx = tx;
@@ -432,20 +492,29 @@ fn feature_card(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, (x, y, w, 
     } else if app.installed_kind(&g.id).is_some() {
         chip(p, app.t(T::StoreInstalledChip), cx, y + 46.0, alpha(pal.success, 0.85), WHITE);
     }
-    let name = p.fit(g.name_for(app.lang_code()), text_w, 44.0, Weight::Display);
+    let lang = app.lang_code();
+    let name = p.fit(g.name_for(lang), text_w, 44.0, Weight::Display);
     p.text_mid(&name, tx, y + 104.0, 44.0, Weight::Display, WHITE);
-    let description = g.description_for(app.lang_code()).unwrap_or("");
-    // As many lines as fit above the rating, up to three; the last ends with
-    // an ellipsis when the description goes on.
+    // As many lines as fit above the rating, up to three; cached by (repo, lang, width, room).
     let room = (((h - 212.0) / 31.0).floor().max(0.0) as usize + 1).min(3);
-    let mut lines = p.wrap(description, text_w, 23.0, Weight::Regular);
-    if lines.len() > room {
-        let rest = lines[room - 1..].join(" ");
-        lines.truncate(room - 1);
-        lines.push(p.fit(&format!("{rest} …"), text_w, 23.0, Weight::Regular));
+    let wrap_key = (g.repo.clone(), lang, text_w.round().to_bits(), room);
+    if !ui.featured_wrap_cache.entries.contains_key(&wrap_key) {
+        if ui.featured_wrap_cache.entries.len() >= 64 {
+            ui.featured_wrap_cache.entries.clear();
+        }
+        let description = g.description_for(lang).unwrap_or("");
+        let mut lines = p.wrap(description, text_w, 23.0, Weight::Regular);
+        if lines.len() > room {
+            let rest = lines[room - 1..].join(" ");
+            lines.truncate(room - 1);
+            lines.push(p.fit(&format!("{rest} …"), text_w, 23.0, Weight::Regular));
+        }
+        ui.featured_wrap_cache.entries.insert(wrap_key.clone(), lines);
     }
-    for (i, line) in lines.iter().enumerate() {
-        p.text_mid(line, tx, y + 152.0 + i as f32 * 31.0, 23.0, Weight::Regular, tint(0.86));
+    if let Some(lines) = ui.featured_wrap_cache.entries.get(&wrap_key) {
+        for (i, line) in lines.iter().enumerate() {
+            p.text_mid(line, tx, y + 152.0 + i as f32 * 31.0, 23.0, Weight::Regular, tint(0.86));
+        }
     }
     stars(p, g, tx, y + h - 40.0, 20.0, WHITE);
 }
@@ -589,7 +658,8 @@ fn scroll_bar(p: &mut Painter, top: f32, bottom: f32, scroll: f32, max: f32) {
     p.rect(x, top + (h - thumb) * (scroll / max).clamp(0.0, 1.0), w, thumb, w / 2.0, alpha(pal.on_surface_variant, 0.6));
 }
 
-fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: f32, opacity: f32, dt: f32) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: f32, opacity: f32, dt: f32, draw: bool) -> f32 {
     let pal = p.colors();
     let mut x = MARGIN;
     let Some(view) = &app.store.detail else { return x };
@@ -597,24 +667,26 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
         DetailFocus::Actions(index) if view.viewer.is_none() => Some(index),
         _ => None,
     };
-    let pop = ui.list_pop.update((40, focused.unwrap_or(99)), dt);
+    let pop = if draw { ui.list_pop.update((40, focused.unwrap_or(99)), dt) } else { 0.0 };
     if let Some((_, status)) = app.store.job_for(&view.repo) {
         // The main button turns into the download: a ring that fills around
         // a stop button, which A presses while the download can be cancelled.
         const BUTTON: f32 = 56.0;
         let (cx, cy) = (x + BUTTON / 2.0, y + BUTTON / 2.0);
         let cancellable = matches!(offers.first(), Some(Offer::CancelDownload(_)));
-        p.circle(cx, cy, BUTTON / 2.0, alpha(pal.surface_variant, opacity));
-        p.ring(cx, cy, 20.0, 24.0, 0.0, 360.0, alpha(pal.outline, opacity));
-        if let Some(fraction) = status.fraction() {
-            p.ring(cx, cy, 20.0, 24.0, -90.0, -90.0 + fraction * 360.0, alpha(pal.primary, opacity));
-        } else if status.spinning() {
-            icons::spinner(p, cx, cy, 24.0, 4.0, alpha(pal.primary, opacity));
-        }
-        if cancellable {
-            p.rect(cx - 8.0, cy - 8.0, 16.0, 16.0, 3.0, alpha(pal.primary, opacity));
-            if focused == Some(0) {
-                focus_ring(p, x, y, BUTTON, BUTTON, BUTTON / 2.0, pop);
+        if draw {
+            p.circle(cx, cy, BUTTON / 2.0, alpha(pal.surface_variant, opacity));
+            p.ring(cx, cy, 20.0, 24.0, 0.0, 360.0, alpha(pal.outline, opacity));
+            if let Some(fraction) = status.fraction() {
+                p.ring(cx, cy, 20.0, 24.0, -90.0, -90.0 + fraction * 360.0, alpha(pal.primary, opacity));
+            } else if status.spinning() {
+                icons::spinner(p, cx, cy, 24.0, 4.0, alpha(pal.primary, opacity));
+            }
+            if cancellable {
+                p.rect(cx - 8.0, cy - 8.0, 16.0, 16.0, 3.0, alpha(pal.primary, opacity));
+                if focused == Some(0) {
+                    focus_ring(p, x, y, BUTTON, BUTTON, BUTTON / 2.0, pop);
+                }
             }
         }
         x += BUTTON + 30.0;
@@ -624,9 +696,18 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
             _ => None,
         };
         let label_y = if detail.is_some() { cy - 13.0 } else { cy };
-        let mut width = p.text_mid(&label, x, label_y, 23.0, Weight::Bold, alpha(pal.on_surface, opacity));
+        let mut width = if draw {
+            p.text_mid(&label, x, label_y, 23.0, Weight::Bold, alpha(pal.on_surface, opacity))
+        } else {
+            p.measure(&label, 23.0, Weight::Bold)
+        };
         if let Some(detail) = &detail {
-            width = width.max(p.text_mid(detail, x, cy + 15.0, 19.0, Weight::Regular, alpha(pal.on_surface_variant, opacity)));
+            let dw = if draw {
+                p.text_mid(detail, x, cy + 15.0, 19.0, Weight::Regular, alpha(pal.on_surface_variant, opacity))
+            } else {
+                p.measure(detail, 19.0, Weight::Regular)
+            };
+            width = width.max(dw);
         }
         return x + width + 18.0;
     }
@@ -634,15 +715,17 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
         let label = offer_label(app, offer);
         let primary = index == 0;
         let width = (p.measure(&label, 24.0, Weight::Bold) + 56.0).max(if primary { 210.0 } else { 150.0 });
-        let (bg, fg) = match offer {
-            Offer::Uninstall => (pal.surface_variant, pal.error),
-            _ if primary => (pal.primary, pal.on_primary),
-            _ => (pal.surface_variant, pal.on_surface),
-        };
-        p.rect(x, y, width, 56.0, 28.0, alpha(bg, opacity));
-        p.text_center(&label, x + width / 2.0, y + 28.0, 24.0, Weight::Bold, alpha(fg, opacity));
-        if focused == Some(index) {
-            focus_ring(p, x, y, width, 56.0, 28.0, pop);
+        if draw {
+            let (bg, fg) = match offer {
+                Offer::Uninstall => (pal.surface_variant, pal.error),
+                _ if primary => (pal.primary, pal.on_primary),
+                _ => (pal.surface_variant, pal.on_surface),
+            };
+            p.rect(x, y, width, 56.0, 28.0, alpha(bg, opacity));
+            p.text_center(&label, x + width / 2.0, y + 28.0, 24.0, Weight::Bold, alpha(fg, opacity));
+            if focused == Some(index) {
+                focus_ring(p, x, y, width, 56.0, 28.0, pop);
+            }
         }
         x += width + 18.0;
     }
@@ -720,7 +803,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         chrome::page_title(p, app.t(T::Store));
         chrome::status(p, app);
         failed_or_loading(p, app, &view.data);
-        detail_actions(ui, p, app, &offers, p.h - BOTTOM_H - 90.0, 1.0, dt);
+        detail_actions(ui, p, app, &offers, p.h - BOTTOM_H - 90.0, 1.0, dt, true);
         detail_hints(p, app, view.focus, &offers);
         return;
     };
@@ -774,14 +857,31 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let dim = alpha(pal.on_surface_variant, a);
     let header_visible = header_y + hh + 60.0 >= 0.0 && header_y <= p.h;
     if header_visible {
-        p.rect(hx, header_y, hw, hh, 22.0 * (1.0 - opened), mix(base, pal.background_bottom, 0.45));
-        let shape = Shape::frame(p.w / HEADER_H, 0.0, true);
+        let header_radius = 22.0 * (1.0 - opened);
         let backdrop = match app.store.art_path(g.device_cover_url.as_deref()) {
-            Some(cover) => ui.art.get(cover, shape, app.time).map(|(t, fade)| (t, ease_out(fade))),
-            None => app.store.art_path(g.device_icon_url.as_deref()).and_then(|icon| ui.art.get(icon, shape, app.time)).map(|(t, fade)| (t, ease_out(fade) * 0.55)),
+            Some(cover) => ui.art.get(cover, Shape::Frame, app.time).map(|(t, fade)| (t, ease_out(fade))),
+            None => app.store.art_path(g.device_icon_url.as_deref()).and_then(|icon| ui.art.get(icon, Shape::Frame, app.time)).map(|(t, fade)| (t, ease_out(fade) * 0.55)),
         };
+        if backdrop.is_none_or(|(_, shown)| shown < 1.0) {
+            p.rect(hx, header_y, hw, hh, header_radius, mix(base, pal.background_bottom, 0.45));
+        }
         if let Some((texture, shown)) = backdrop {
-            p.texture(texture, hx, header_y, hw, hh, tint(shown));
+            ui.art.draw_frame(
+                p,
+                texture,
+                FrameDraw {
+                    x: hx,
+                    y: header_y,
+                    w: hw,
+                    h: hh,
+                    radius: header_radius,
+                    scrim: true,
+                    tint: tint(shown),
+                    window: None,
+                    parallax_x: 0.0,
+                    zoom: 1.0,
+                },
+            );
         }
         if opened >= 1.0 {
             p.gradient_v(0.0, header_y + hh - 110.0, p.w, 110.0, alpha(pal.background_top, 0.0), mix(pal.background_top, pal.background_bottom, 0.25));
@@ -835,11 +935,8 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let ay = header_y + HEADER_H + 78.0;
     let actions_visible = ay + 120.0 >= 0.0 && ay <= p.h;
-    let ax = if actions_visible {
-        detail_actions(ui, p, app, &offers, ay, a, dt)
-    } else {
-        MARGIN
-    };
+    // Always measure action widths to keep page layout height invariant when scrolled off-screen.
+    let ax = detail_actions(ui, p, app, &offers, ay, a, dt, actions_visible);
     if actions_visible && offers.is_empty() && app.store.job_for(&view.repo).is_none() && data.is_some() && installed.is_none() {
         p.text_mid(app.t(T::StoreNoPackage), MARGIN, ay + 28.0, 23.0, Weight::Regular, dim);
     }
@@ -917,11 +1014,34 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 if x + sw < 0.0 || x > p.w {
                     continue;
                 }
-                p.rect(x, sy, sw, sh, 16.0, alpha(pal.surface, a));
-                let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::frame(4.0 / 3.0, 16.0 / sh, false), app.time));
+                let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::Frame, app.time));
                 match art {
-                    Some((texture, fade)) => p.texture(texture, x, sy, sw, sh, tint(ease_out(fade) * a)),
-                    None => icons::spinner(p, x + sw / 2.0, sy + sh / 2.0, 14.0, 3.0, alpha(pal.on_surface_variant, 0.6 * a)),
+                    Some((texture, fade)) => {
+                        let shown = ease_out(fade) * a;
+                        if shown < 1.0 {
+                            p.rect(x, sy, sw, sh, 16.0, alpha(pal.surface, a));
+                        }
+                        ui.art.draw_frame(
+                            p,
+                            texture,
+                            FrameDraw {
+                                x,
+                                y: sy,
+                                w: sw,
+                                h: sh,
+                                radius: 16.0,
+                                scrim: false,
+                                tint: tint(shown),
+                                window: None,
+                                parallax_x: 0.0,
+                                zoom: 1.0,
+                            },
+                        );
+                    }
+                    None => {
+                        p.rect(x, sy, sw, sh, 16.0, alpha(pal.surface, a));
+                        icons::spinner(p, x + sw / 2.0, sy + sh / 2.0, 14.0, 3.0, alpha(pal.on_surface_variant, 0.6 * a));
+                    }
                 }
                 if view.focus == DetailFocus::Shots(i) && view.viewer.is_none() {
                     focus_ring(p, x, sy, sw, sh, 16.0, pop);
@@ -1038,14 +1158,29 @@ fn avatar(ui: &mut Ui, p: &mut Painter, app: &App, dev: &Developer, x: f32, cy: 
     let pal = p.colors();
     let r = size / 2.0;
     p.circle(x + r, cy, r, alpha(mix(pal.primary, pal.surface_variant, 0.5), a));
-    let art = app.store.art_path(dev.avatar_url.as_deref()).and_then(|path| ui.art.get(path, Shape::frame(1.0, 0.5, false), app.time));
+    let art = app.store.art_path(dev.avatar_url.as_deref()).and_then(|path| ui.art.get(path, Shape::Frame, app.time));
     let shown = art.map_or(0.0, |(_, fade)| ease_out(fade));
     if shown < 1.0 {
         let initial: String = dev.display_name().chars().take(1).flat_map(char::to_uppercase).collect();
         p.text_center(&initial, x + r, cy, initial_font_size(size), Weight::Display, tint(a * (1.0 - shown)));
     }
     if let Some((texture, _)) = art {
-        p.texture(texture, x, cy - r, size, size, tint(shown * a));
+        ui.art.draw_frame(
+            p,
+            texture,
+            FrameDraw {
+                x,
+                y: cy - r,
+                w: size,
+                h: size,
+                radius: r,
+                scrim: false,
+                tint: tint(shown * a),
+                window: None,
+                parallax_x: 0.0,
+                zoom: 1.0,
+            },
+        );
     }
     size
 }
@@ -1253,9 +1388,24 @@ fn viewer(ui: &mut Ui, p: &mut Painter, app: &App, shots: &[String], index: usiz
     let (w, h) = if max_w / max_h > 4.0 / 3.0 { (max_h * 4.0 / 3.0, max_h) } else { (max_w, max_w * 3.0 / 4.0) };
     let (x, y) = ((p.w - w) / 2.0, 40.0);
     if let Some(url) = shots.get(index) {
-        let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::frame(4.0 / 3.0, 12.0 / 216.0, false), app.time));
+        let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::Frame, app.time));
         match art {
-            Some((texture, _)) => p.texture(texture, x, y, w, h, WHITE),
+            Some((texture, _)) => ui.art.draw_frame(
+                p,
+                texture,
+                FrameDraw {
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius: 12.0 * (h / 216.0),
+                    scrim: false,
+                    tint: WHITE,
+                    window: None,
+                    parallax_x: 0.0,
+                    zoom: 1.0,
+                },
+            ),
             None => icons::spinner(p, p.w / 2.0, y + h / 2.0, 20.0, 4.0, pal.primary),
         }
     }

@@ -7,7 +7,8 @@
 use super::chrome::{self, MARGIN};
 use super::home::{focus_card, focus_ring};
 use super::tile::Tile;
-use super::{approach, art::Shape, initial_font_size, Ui};
+use super::art::{FrameDraw, Shape};
+use super::{approach, initial_font_size, Ui};
 use crate::app::now_playing::{controls, has_actions, list_items, list_selectable, seekable, Control, Row};
 use crate::app::App;
 use crate::i18n::T;
@@ -283,10 +284,22 @@ fn cover(ui: &mut Ui, p: &mut Painter, app: &App, session: &Session, x: f32, y: 
                 exists
             }
         };
-        let art = exists.then(|| ui.art.get(Path::new(&session.art), Shape::frame(1.0, radius / size, false), app.time)).flatten();
+        let art = exists.then(|| ui.art.get(Path::new(&session.art), Shape::Frame, app.time)).flatten();
         if let Some((texture, fade)) = art {
             p.rect(x, y, size, size, radius, p.theme.colors.surface_variant);
-            p.texture(texture, x, y, size, size, alpha(WHITE, fade));
+            let draw = FrameDraw {
+                x,
+                y,
+                w: size,
+                h: size,
+                radius,
+                scrim: false,
+                tint: alpha(WHITE, fade),
+                window: None,
+                parallax_x: 0.0,
+                zoom: 1.0,
+            };
+            ui.art.draw_frame(p, texture, draw);
             return;
         }
     }

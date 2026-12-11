@@ -132,16 +132,9 @@ impl Parental {
         }
     }
 
-    /// Writes the file through a temporary one, so a power cut keeps the old copy.
+    /// Writes the file atomically with file + parent-directory `fsync`, so a power cut keeps the old copy.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.render())?;
-        std::fs::rename(&tmp, path)?;
-        crate::apps::sync();
-        Ok(())
+        crate::write_atomic(path, self.render().as_bytes())
     }
 
     pub fn has_pin(&self) -> bool {

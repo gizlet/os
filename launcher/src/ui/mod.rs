@@ -81,48 +81,18 @@ fn prepare_icon(path: &Path) -> Option<Image> {
     }
 }
 
-/// Fades the corners of a `width`×`height` image outside a rounded rectangle of `radius`.
-fn round_rect_corners(pixels: &mut [ffi::Color], width: usize, height: usize, radius: f32) {
-    let corner = (radius.ceil() as usize).min(width / 2).min(height / 2);
-    for row in 0..corner {
-        for column in 0..corner {
-            let dx = radius - column as f32 - 0.5;
-            let dy = radius - row as f32 - 0.5;
-            let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
-            let opposite_row = height - 1 - row;
-            let opposite_column = width - 1 - column;
-            for index in [
-                row * width + column,
-                row * width + opposite_column,
-                opposite_row * width + column,
-                opposite_row * width + opposite_column,
-            ] {
-                pixels[index].a = (pixels[index].a as f32 * coverage).round() as u8;
-            }
-        }
-    }
-}
-
-/// An image cut to `aspect` around its center, at most 960 wide, with its
-/// corners rounded by `radius` of its height, and darkened to the left and
-/// bottom for text over it when `scrim`.
-fn prepare_frame(path: &Path, aspect: f32, radius: f32, scrim: bool) -> Option<Image> {
+/// Decodes an image into lossless RGBA8, scaled proportionally to at most 640 px
+/// on Gizlet OS (960 px on desktop). Cropping, rounded corners, and reading scrim
+/// run on the GPU via [`art::FrameShader`] so one GPU texture serves Featured covers,
+/// Detail headers, Screenshot thumbnails, and the Fullscreen viewer with zero CPU `powf`.
+fn prepare_frame(path: &Path) -> Option<Image> {
     let c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
     unsafe {
         let mut owned = Image(ffi::LoadImage(c.as_ptr()));
         let image = &mut owned.0;
-        if !ffi::IsImageValid(*image) || image.width < 2 || image.height < 2 || aspect <= 0.0 {
+        if !ffi::IsImageValid(*image) || image.width < 2 || image.height < 2 {
             return None;
         }
-        let (w, h) = (image.width as f32, image.height as f32);
-        let crop = if w / h > aspect {
-            let cw = (h * aspect).round().max(1.0);
-            ffi::Rectangle { x: ((w - cw) / 2.0).floor(), y: 0.0, width: cw, height: h }
-        } else {
-            let ch = (w / aspect).round().max(1.0);
-            ffi::Rectangle { x: 0.0, y: ((h - ch) / 2.0).floor(), width: w, height: ch }
-        };
-        ffi::ImageCrop(image, crop);
         let max_dim = if cfg!(feature = "gizlet-os") { 640.0 } else { 960.0 };
         let scale = (max_dim / image.width.max(image.height) as f32).min(1.0);
         if scale < 1.0 {
@@ -135,30 +105,7 @@ fn prepare_frame(path: &Path, aspect: f32, radius: f32, scrim: bool) -> Option<I
         if !ffi::IsImageValid(*image) || image.format != rgba {
             return None;
         }
-        let (width, height) = (image.width as usize, image.height as usize);
-        let pixels = std::slice::from_raw_parts_mut(image.data.cast::<ffi::Color>(), width * height);
-        if scrim {
-            darken_for_text(pixels, width, height);
-        }
-        round_rect_corners(pixels, width, height, radius * height as f32);
         Some(owned)
-    }
-}
-
-/// Darkens the left part and the bottom of an image, so white text over them reads.
-fn darken_for_text(pixels: &mut [ffi::Color], width: usize, height: usize) {
-    for row in 0..height {
-        let v = row as f32 / height as f32;
-        let bottom = 0.55 * ((v - 0.4) / 0.6).clamp(0.0, 1.0).powf(1.4);
-        for column in 0..width {
-            let u = column as f32 / width as f32;
-            let left = 0.8 * ((0.75 - u) / 0.75).clamp(0.0, 1.0).powf(1.2);
-            let keep = (1.0 - left) * (1.0 - bottom);
-            let pixel = &mut pixels[row * width + column];
-            pixel.r = (pixel.r as f32 * keep) as u8;
-            pixel.g = (pixel.g as f32 * keep) as u8;
-            pixel.b = (pixel.b as f32 * keep) as u8;
-        }
     }
 }
 
@@ -245,10 +192,49 @@ struct HeroMorph {
 const HERO_OPEN_SEC: f64 = 0.24;
 const HERO_CLOSE_SEC: f64 = 0.20;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SettingsItemsKey {
+    revision: u64,
+    apps_revision: u64,
+    category: crate::app::Category,
+    lang: gizlet_launcher::settings::Language,
+    kids: bool,
+    /// Minute bucket for `Category::Time` so live clock rollover invalidates automatically.
+    time_minute: Option<(u32, u32, u32, u32)>,
+}
+
+#[derive(Default)]
+struct SettingsItemsCache {
+    key: Option<SettingsItemsKey>,
+    items: Vec<crate::app::Item>,
+}
+
+impl SettingsItemsCache {
+    fn ensure(&mut self, app: &App, cat: crate::app::Category) {
+        let time_minute = (cat == crate::app::Category::Time).then(|| {
+            let now = crate::clock::now();
+            (now.month, now.day, now.hour, now.minute)
+        });
+        let key = SettingsItemsKey {
+            revision: app.revision,
+            apps_revision: app.apps_revision,
+            category: cat,
+            lang: app.lang(),
+            kids: app.kids,
+            time_minute,
+        };
+        if self.key != Some(key) {
+            self.items = app.settings_items(cat);
+            self.key = Some(key);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Ui {
     settings_scroll: f32,
     categories_scroll: f32,
+    settings_items_cache: SettingsItemsCache,
     button_pop: Pop,
     tile_pop: Pop,
     list_pop: Pop,
@@ -279,6 +265,12 @@ pub struct Ui {
     store_y: (f32, f32),
     /// How far Featured's gallery is scrolled across.
     store_x: f32,
+    /// `(focused_col, landed_time)` for `Store::Featured` `1.04→1.00` Ken Burns settle (`0.34 s`).
+    featured_landed: (Option<usize>, f64),
+    /// Cached description wrap lines per Featured card.
+    featured_wrap_cache: store::FeaturedWrapCache,
+    /// True once Frame 0 Home favorite icons have been enqueued for decode.
+    home_prefetched: bool,
     /// The focused Store card this frame, which a page opened from it grows out of.
     card_rect: Option<store::Rect>,
     expand: Option<(store::Rect, f64)>,
@@ -325,6 +317,10 @@ pub struct ReturnScroll {
 }
 
 impl Ui {
+    pub(super) fn ensure_settings_items(&mut self, app: &App, cat: crate::app::Category) {
+        self.settings_items_cache.ensure(app, cat);
+    }
+
     pub fn return_scroll(&self) -> ReturnScroll {
         ReturnScroll {
             settings: self.settings_scroll,
@@ -372,6 +368,18 @@ impl Ui {
         self.art.has_pending() || self.tiles.has_pending() || self.carousel.has_pending()
     }
 
+    /// Pre-uploads fonts, `ShapeAtlas`, `TileMasks`, visible Home icons, and
+    /// initial 3D carousel FBOs while `gizlet-splash` animates on `/dev/fb0`
+    /// under `GIZLET_DEFER_CRTC=1`, eliminating the post-splash black gap.
+    pub fn prewarm_for_boot(&mut self, p: &mut Painter, app: &mut App) {
+        self.prepare_frame(p, app, 0.0, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
+        while self.has_pending() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.prepare_frame(p, app, 0.0, None);
+        }
+    }
+
     /// Runs strictly BEFORE `BeginDrawing()`:
     /// 1. Prunes removed local icons when `app.apps_revision` changes and uploads ≤ 2 decoded textures.
     /// 2. Prewarms visible page & overlay text and flushes incremental font glyphs.
@@ -390,7 +398,22 @@ impl Ui {
                 .collect();
             self.art.prune_local_icons(&keep);
         }
-        self.art.prepare_frame(app.time);
+        if !self.home_prefetched {
+            self.home_prefetched = true;
+            for pkg in app.favorites().into_iter().take(6) {
+                if let Some((path, stamp)) = pkg.icon_ref() {
+                    let _ = self.art.request_icon(path, stamp, true, app.time);
+                }
+            }
+        }
+        let featured_sliding = app.page() == Page::Store
+            && app.store.shown().is_some_and(|row| row.kind == crate::storefront::RowKind::Featured)
+            && {
+                let card_w = (p.w - chrome::MARGIN * 2.0).max(1.0);
+                let target = app.store.col() as f32 * card_w;
+                (self.store_x - target).abs() > 2.0
+            };
+        self.art.prepare_frame(app.time, featured_sliding);
         let missing = self.art.take_missing_paths();
         if !missing.is_empty() {
             app.store.evict_missing(&missing);
@@ -398,7 +421,7 @@ impl Ui {
         if let Some(t) = timer.as_deref_mut() {
             t.mark_prepare_art();
         }
-        prewarm_visible_text(p, app, &self.carousel);
+        prewarm_visible_text(p, app, &self.carousel, &mut self.settings_items_cache);
         p.begin_frame();
         if let Some(t) = timer.as_deref_mut() {
             t.mark_prepare_font();
@@ -481,7 +504,9 @@ impl Ui {
             Page::Home => home::draw(self, p, app, dt),
             Page::Kids => home::kids(self, p, app, dt),
             Page::Games | Page::Apps | Page::Services => home::grid(self, p, app, dt),
-            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails => settings::details(self, p, app, dt),
+            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+                settings::details(self, p, app, dt)
+            }
             Page::Settings => settings::draw(self, p, app, dt),
             Page::ButtonTest => test::draw(p, app, pad),
             Page::Store => store::home(self, p, app, dt),
@@ -539,6 +564,15 @@ impl Ui {
         if app.cast_pin.is_some() {
             overlays::cast_pin(p, app);
         }
+        if app.bt_guided.is_some() {
+            overlays::bt_guided(p, app);
+        }
+        if app.bt_passkey.is_some() {
+            overlays::bt_passkey(p, app);
+        }
+        if app.bt_learn.is_some() {
+            overlays::bt_learn(p, app);
+        }
         if app.keyboard.is_some() {
             overlays::keyboard(p, app);
         }
@@ -562,6 +596,7 @@ impl Ui {
             || self.carousel.moving(app.page(), app.time, &p.theme)
             || self.art.animating(app.time)
             || store::expanding(self, app)
+            || store::ken_burns_moving(self, app)
             || app.time - self.store_tab.1 < 0.3
             || self.page_since < 0.2
             || self.button_pop.moving()
@@ -572,7 +607,12 @@ impl Ui {
 
 /// Ensures text visible on the active page, overlays, dialogs, keyboard, and toasts
 /// is queued into the exact `(Weight, bucket_px)` font buckets before `Painter::begin_frame()`.
-fn prewarm_visible_text(p: &mut Painter, app: &App, carousel: &carousel::LibraryCarousel) {
+fn prewarm_visible_text(
+    p: &mut Painter,
+    app: &App,
+    carousel: &carousel::LibraryCarousel,
+    settings_cache: &mut SettingsItemsCache,
+) {
     let lang = app.lang_code();
     let pal = p.colors();
     match app.page() {
@@ -646,13 +686,15 @@ fn prewarm_visible_text(p: &mut Painter, app: &App, carousel: &carousel::Library
                 p.prewarm_text(app.t(cat.title()), 25.0, Weight::Bold);
             }
             if app.focus.in_content {
-                for item in app.settings_items(app.focused_category()).iter().take(24) {
+                let cat = app.focused_category();
+                settings_cache.ensure(app, cat);
+                for item in settings_cache.items.iter().take(24) {
                     p.prewarm_text(&item.label, 24.0, Weight::Regular);
                     p.prewarm_text(&item.label, 24.0, Weight::Bold);
                 }
             }
         }
-        Page::AppDetails | Page::ServiceDetails | Page::ProfileDetails => {
+        Page::AppDetails | Page::ServiceDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
             for item in app.detail_items().iter().take(20) {
                 p.prewarm_text(&item.label, 24.0, Weight::Regular);
                 p.prewarm_text(&item.label, 24.0, Weight::Bold);
@@ -749,6 +791,26 @@ fn prewarm_visible_text(p: &mut Painter, app: &App, carousel: &carousel::Library
         p.prewarm_text(app.t(T::CastPinTitle), 28.0, Weight::Display);
         p.prewarm_text(&pin.device_name, 21.0, Weight::Regular);
         p.prewarm_text("0123456789", 42.0, Weight::Display);
+    }
+    if let Some(pk) = &app.bt_passkey {
+        p.prewarm_text(app.t(T::BtPasskeyTitle), 26.0, Weight::Display);
+        p.prewarm_text(&pk.device_name, 20.0, Weight::Regular);
+        p.prewarm_text(&pk.passkey, 38.0, Weight::Display);
+        p.prewarm_text(app.t(T::BtPasskeyWaiting), 20.0, Weight::Regular);
+    }
+    if let Some(g) = &app.bt_guided {
+        p.prewarm_text(app.t(T::BtGuidedTitle), 26.0, Weight::Display);
+        p.prewarm_text(app.t(T::BtGuidedHint), 20.0, Weight::Regular);
+        for d in &g.devices {
+            p.prewarm_text(&d.name, 22.0, Weight::Bold);
+        }
+    }
+    if let Some(learn) = &app.bt_learn {
+        p.prewarm_text(&T::BtLearnTitle.fmt(app.lang(), &[&learn.slot_label]), 25.0, Weight::Display);
+        p.prewarm_text(&learn.device_name, 18.0, Weight::Regular);
+        if let Some(cap) = &learn.captured {
+            p.prewarm_text(&format!("{} ({}) 0123456789abcdef scan x", cap.name, cap.code), 23.0, Weight::Display);
+        }
     }
     for toast in &app.toasts {
         p.prewarm_text(&toast.text, 23.0, Weight::Regular);

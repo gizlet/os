@@ -5,8 +5,9 @@
 
 use super::draw::Renderer;
 use super::menu::{self, Action, Context, Input, Menu};
-use crate::system::volume_keys::{self, Feedback, JackSwitch, KeyAction, OsdController, VolumeState};
-use crate::system::{AudioVolume, Backlight, Level};
+use crate::system::{Backlight, Level};
+use gizlet_launcher::audio_volume::{AudioVolume, VolumeLevel};
+use gizlet_launcher::volume_keys::{self, Feedback, JackSwitch, KeyAction, OsdController, VolumeState};
 use gizlet_device_input::{InputConfig, Pad, Raw};
 use gizlet_launcher::audio_route::{self, Route};
 use gizlet_launcher::bluetooth;
@@ -251,6 +252,8 @@ struct Service {
     backlight: Option<Backlight>,
     jack: JackSwitch,
     feedback: Option<Feedback>,
+    /// Where the Launcher's volume slider sends `U`, `D` and `M`.
+    volume_commands: Option<std::os::unix::net::UnixDatagram>,
     last_tick: Instant,
     dirty: bool,
     published: String,
@@ -286,6 +289,7 @@ impl Service {
             backlight: Backlight::detect().ok(),
             jack: JackSwitch::default(),
             feedback: Feedback::new().ok(),
+            volume_commands: volume_keys::bind_cmd_socket(),
             last_tick: Instant::now() - TICK,
             dirty: true,
             published: String::new(),
@@ -330,6 +334,10 @@ impl Service {
             if let Some(stream) = &self.power.stream {
                 fds.push(pollfd(stream.as_raw_fd()));
             }
+            let commands_at = fds.len();
+            if let Some(socket) = &self.volume_commands {
+                fds.push(pollfd(socket.as_raw_fd()));
+            }
             let timeout = self.timeout();
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout.as_millis().min(1000) as i32) };
             if n < 0 {
@@ -358,6 +366,16 @@ impl Service {
             let device_ready: Vec<bool> = (0..self.devices.len()).map(|i| ready(devices_at + i)).collect();
             let events = self.read_devices(&device_ready);
             self.handle_events(events);
+            if self.volume_commands.is_some() && ready(commands_at) {
+                let mut actions = Vec::new();
+                let mut buf = [0u8; 64];
+                while let Some(Ok(n)) = self.volume_commands.as_ref().map(|s| s.recv(&mut buf)) {
+                    actions.extend(buf[..n].iter().copied().filter_map(volume_keys::cmd_action));
+                }
+                if !actions.is_empty() {
+                    self.change_volume(&actions);
+                }
+            }
             if ready(power_at) && self.power.stream.is_some() && self.power.read() {
                 println!("system ui: battery low, pausing playback");
                 self.pause_playing();
@@ -1785,8 +1803,10 @@ impl RouteWatch {
             }
         }
         let mut route = audio_route::read(text.as_deref());
+        // A route that also captures (the Bluetooth remote's microphone) stays direct.
+        let captures = text.as_deref().is_some_and(|t| t.contains("capture.pcm"));
         if let Route::Bluetooth(mac) = &route {
-            if self.given_up.as_ref() != Some(mac) && self.can_bridge() {
+            if !captures && self.given_up.as_ref() != Some(mac) && self.can_bridge() {
                 let bridged = audio_route::bluetooth_bridged(mac);
                 if write_file(path, &bridged).is_ok() {
                     println!("system ui: mixing for the Bluetooth speaker {mac} through alsaloop");
@@ -1812,7 +1832,7 @@ impl RouteWatch {
         if !Path::new("/usr/bin/alsaloop").is_file() {
             return false;
         }
-        let substream = Path::new("/proc/asound/Loopback/pcm0p/sub1");
+        let substream = Path::new(&format!("/proc/asound/Loopback/pcm0p/sub{}", audio_route::BRIDGE_SUBDEVICE));
         if !substream.exists() && !self.loopback_tried {
             self.loopback_tried = true;
             let _ = std::process::Command::new("modprobe").arg("snd-aloop").stdout(Stdio::null()).stderr(Stdio::null()).status();
