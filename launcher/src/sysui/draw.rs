@@ -900,16 +900,13 @@ fn decode(path: &Path, size: u32) -> Option<Bitmap> {
         return None;
     }
     let data = std::fs::read(path).ok()?;
+    // Turned down before decoding, in every format: a small file can say it is huge.
+    if !gizlet_launcher::image_size::fits(gizlet_launcher::image_size::dimensions(std::io::Cursor::new(&data)), ART_PIXELS_MAX) {
+        return None;
+    }
     // raylib picks the decoder by extension; go by the file's signature instead.
     let kind: &[u8] = match data.get(..8)? {
-        [0x89, b'P', b'N', b'G', ..] => {
-            let w = u64::from(u32::from_be_bytes(data.get(16..20)?.try_into().ok()?));
-            let h = u64::from(u32::from_be_bytes(data.get(20..24)?.try_into().ok()?));
-            if w * h > ART_PIXELS_MAX {
-                return None;
-            }
-            b".png\0"
-        }
+        [0x89, b'P', b'N', b'G', ..] => b".png\0",
         [0xff, 0xd8, 0xff, ..] => b".jpg\0",
         [b'B', b'M', ..] => b".bmp\0",
         [b'q', b'o', b'i', b'f', ..] => b".qoi\0",

@@ -15,6 +15,7 @@ pub mod confirm;
 pub mod dbus;
 pub mod diagnostics;
 pub mod inbox;
+pub mod image_size;
 pub mod input_resolve;
 pub mod layout;
 pub mod machine;

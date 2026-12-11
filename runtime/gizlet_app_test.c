@@ -103,6 +103,12 @@ int main(void)
         "current 0\n"
         "state playing\n") == 0);
 
+    /* A track of unknown length clears the last one's. */
+    GizletMediaSetInfo(&(GizletMediaInfo){ .title = "海边慢摇", .duration = -1.0 });
+    assert(strstr(Received(server), "\nduration \n") != NULL);
+    GizletMediaSetInfo(&(GizletMediaInfo){ .title = "城市夜跑电台", .artist = "Lofi\t24", .artPath = "/data/art.png", .duration = 0.0 });
+    assert(strstr(Received(server), "\nduration 0.000\n") != NULL);
+
     /* Later changes go one line at a time. */
     GizletMediaSetCurrent(1);
     GizletMediaSetState(GIZLET_MEDIA_PAUSED, 12.5);

@@ -189,7 +189,9 @@ static void GizletSendSession(void)
     GizletSend("artist", gizlet.artist);
     GizletSend("album", gizlet.album);
     GizletSend("art", gizlet.art);
+    /* `duration` alone: not known, so the last track's length goes. */
     if (gizlet.duration >= 0.0) GizletSendSeconds("duration", gizlet.duration);
+    else GizletSend("duration", "");
     if (gizlet.list != NULL) GizletSendRaw(gizlet.list);
     char current[32];
     snprintf(current, sizeof(current), "%d", gizlet.current);
@@ -408,7 +410,9 @@ GIZLET_APP_API void GizletMediaSetInfo(const GizletMediaInfo *info)
     GizletSend("artist", gizlet.artist);
     GizletSend("album", gizlet.album);
     GizletSend("art", gizlet.art);
+    /* `duration` alone: not known, so the last track's length goes. */
     if (gizlet.duration >= 0.0) GizletSendSeconds("duration", gizlet.duration);
+    else GizletSend("duration", "");
 }
 
 GIZLET_APP_API void GizletMediaSetList(const char *heading, const GizletMediaItem *items, int count)

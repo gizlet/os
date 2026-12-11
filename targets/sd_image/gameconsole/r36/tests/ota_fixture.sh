@@ -50,16 +50,20 @@ for version in 2.0.0 2.0.1 2.0.2-dev.5 2.0.2-dev.6; do
             printf '%s\n' "$version" >> "$runtime"
             ;;
     esac
+    # Started with options, as the resident system UI service starts the
+    # selected release (launcher-release start --system-ui), a release only
+    # idles: neither confirming nor failing a trial the session is running.
     if [ "$version" != 2.0.1 ]; then
         cat > start.sh <<'EOF'
 #!/bin/sh
+[ $# -eq 0 ] || exec sleep infinity
 if [ -L /run/gizlet-ota-trial ]; then
     /usr/lib/gizlet/gizlet-ota-boot confirm || exit
 fi
 echo ota-confirmed
 EOF
     else
-        printf '#!/bin/sh\necho ota-launch-failed\nexit 1\n' > start.sh
+        printf '#!/bin/sh\n[ $# -eq 0 ] || exec sleep infinity\necho ota-launch-failed\nexit 1\n' > start.sh
     fi
     sh pack.sh "$version" ../test-key "$base/bin/gizlet-launcher" "$base/bin/cli" "$bundle"
     runtime_sha=$(sha256sum "$runtime")

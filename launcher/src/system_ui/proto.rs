@@ -121,7 +121,8 @@ pub enum AppLine {
     Artist(String),
     Album(String),
     Art(String),
-    Duration(f64),
+    /// Seconds, 0 for a live stream; none when unknown (`duration` alone).
+    Duration(Option<f64>),
     ListBegin(String),
     ListItem(String, String),
     ListEnd,
@@ -147,7 +148,8 @@ impl AppLine {
                 }
                 Self::Art(rest.to_string())
             }
-            "duration" => Self::Duration(parse_seconds(rest)?),
+            "duration" if rest.trim().is_empty() => Self::Duration(None),
+            "duration" => Self::Duration(Some(parse_seconds(rest)?)),
             "list-begin" => Self::ListBegin(clip(rest, TEXT_MAX)),
             "list-item" => {
                 let (title, subtitle) = rest.split_once('\t').unwrap_or((rest, ""));
@@ -370,7 +372,9 @@ mod tests {
         assert_eq!(AppLine::parse("state playing"), Some(AppLine::State(State::Playing, None)));
         assert_eq!(AppLine::parse("state paused 742.5"), Some(AppLine::State(State::Paused, Some(742.5))));
         assert_eq!(AppLine::parse("state flying"), None);
-        assert_eq!(AppLine::parse("duration 0"), Some(AppLine::Duration(0.0)));
+        assert_eq!(AppLine::parse("duration 0"), Some(AppLine::Duration(Some(0.0))));
+        assert_eq!(AppLine::parse("duration "), Some(AppLine::Duration(None)), "the next track's length is unknown");
+        assert_eq!(AppLine::parse("duration soon"), None);
         assert_eq!(AppLine::parse("duration -1"), None);
         assert_eq!(AppLine::parse("current -1"), Some(AppLine::Current(None)));
         assert_eq!(AppLine::parse("current 3"), Some(AppLine::Current(Some(3))));

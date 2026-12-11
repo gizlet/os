@@ -184,7 +184,7 @@ impl Sessions {
             AppLine::Artist(t) => session.artist = t,
             AppLine::Album(t) => session.album = t,
             AppLine::Art(p) => session.art = p,
-            AppLine::Duration(d) => session.duration = Some(d),
+            AppLine::Duration(d) => session.duration = d,
             AppLine::ListBegin(heading) => session.pending = Some(List { heading, items: Vec::new() }),
             AppLine::ListItem(title, subtitle) => {
                 if let Some(list) = session.pending.as_mut().filter(|l| l.items.len() < LIST_MAX) {
@@ -338,6 +338,11 @@ mod tests {
         s.apply(1, line("state paused"), now);
         s.apply(2, line("duration 225"), now);
         s.apply(2, line("state playing 83"), now);
+        assert_eq!(s.by_id("io.gizlet.dlna").unwrap().duration, Some(225.0));
+        // The next track's length is not known: the old one goes.
+        s.apply(2, line("duration "), now);
+        assert_eq!(s.by_id("io.gizlet.dlna").unwrap().duration, None);
+        s.apply(2, line("duration 225"), now);
         let json = s.to_json(Some("io.gizlet.live"), |_| 80, now);
         assert_eq!(json["background"], "io.gizlet.live");
         assert_eq!(json["sessions"][0]["id"], "io.gizlet.dlna");

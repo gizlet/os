@@ -68,6 +68,11 @@ const KEY_BYTES: usize = 0x300 / 8;
 /// How long a direction is held before it repeats, then how often.
 const REPEAT_DELAY: Duration = Duration::from_millis(400);
 const REPEAT_EVERY: Duration = Duration::from_millis(110);
+/// How long the menu stays up without a press: it holds the screen awake.
+const MENU_IDLE: Duration = Duration::from_secs(60);
+/// The longest `make-room` waits for the app it stopped: the scope's stop
+/// timeout (`TimeoutStopSec=3`), then SIGKILL.
+const MAKE_ROOM_WAIT: Duration = Duration::from_millis(4000);
 /// How often FN is looked for in the controllers' key state ([`Service::probe_home`]).
 const PROBE_EVERY: Duration = Duration::from_millis(40);
 /// How far a stick goes before it counts as a direction in the menu.
@@ -212,6 +217,12 @@ enum Handoff {
 struct OpenMenu {
     menu: Menu,
     ctx: Context,
+    /// While the menu has the controls, gizlet-power sees none of their use:
+    /// this connection holds its `awake` lease, so the screen neither dims
+    /// nor sleeps under the menu. Closing the menu closes it, which lets go.
+    _awake: Option<UnixStream>,
+    /// The last press in the menu.
+    used_at: Instant,
 }
 
 /// One input device.
@@ -263,6 +274,9 @@ struct Service {
     sessions: Sessions,
     background: Option<Background>,
     handoff: Option<Handoff>,
+    /// `make-room` answers waiting for the app they stopped to be gone:
+    /// (control connection, ID, PID, when to answer anyway).
+    making_room: Vec<(u64, String, u32, Instant)>,
     kids: bool,
     volumes: Volumes,
     power: Power,
@@ -310,6 +324,7 @@ impl Service {
             sessions: Sessions::default(),
             background: None,
             handoff: None,
+            making_room: Vec::new(),
             kids: false,
             volumes: Volumes::load(),
             power: Power::default(),
@@ -446,11 +461,14 @@ impl Service {
         if let Some(Handoff::ToBackground { deadline, .. } | Handoff::ToForeground { deadline, .. }) = &self.handoff {
             wait = wait.min(deadline.saturating_duration_since(Instant::now()));
         }
-        if self.ungrab {
+        if self.ungrab || !self.making_room.is_empty() {
             wait = wait.min(Duration::from_millis(30));
         }
         if self.probing() {
             wait = wait.min(self.probe_at.saturating_duration_since(Instant::now()));
+        }
+        if let Some(open) = &self.menu {
+            wait = wait.min((open.used_at + MENU_IDLE).saturating_duration_since(Instant::now()));
         }
         wait
     }
@@ -734,7 +752,25 @@ impl Service {
         println!("system ui: stopping {} in the background {why}", background.id);
         self.stop_app(&background.id, background.pid);
         self.forget_background();
-        self.send_control(conn, &format!("stopped {}", background.id));
+        if keep.is_some() {
+            // A heavy app needs the memory, so the answer waits until the app has let it go.
+            self.making_room.push((conn, background.id, background.pid, Instant::now() + MAKE_ROOM_WAIT));
+        } else {
+            self.send_control(conn, &format!("stopped {}", background.id));
+        }
+    }
+
+    /// Answers `make-room` once the app it stopped has no process left, or at its deadline.
+    fn answer_making_room(&mut self, now: Instant) {
+        let (done, waiting): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.making_room).into_iter().partition(|(_, _, pid, deadline)| now >= *deadline || !group_alive(*pid));
+        self.making_room = waiting;
+        for (conn, id, pid, _) in done {
+            if group_alive(pid) {
+                eprintln!("system ui: {id} is still ending; the heavy app starts anyway");
+            }
+            self.send_control(conn, &format!("stopped {id}"));
+        }
     }
 
     /// The supervisors, outermost first.
@@ -1056,6 +1092,13 @@ impl Service {
         if deadline.is_some_and(|d| now >= d) {
             self.handoff_failed();
         }
+        if !self.making_room.is_empty() {
+            self.answer_making_room(now);
+        }
+        if self.menu.as_ref().is_some_and(|open| now.duration_since(open.used_at) >= MENU_IDLE) {
+            println!("system ui: the menu was left open, closing it");
+            self.close_menu();
+        }
         if self.ungrab {
             self.try_ungrab();
         }
@@ -1181,6 +1224,9 @@ impl Service {
             }
         }
         if !events.volume.is_empty() {
+            if let Some(open) = self.menu.as_mut() {
+                open.used_at = Instant::now();
+            }
             self.change_volume(&events.volume);
         }
         for code in events.media {
@@ -1276,7 +1322,7 @@ impl Service {
         self.config = input_config();
         let ctx = self.context();
         let menu = Menu::open(&ctx);
-        self.menu = Some(OpenMenu { menu, ctx });
+        self.menu = Some(OpenMenu { menu, ctx, _awake: power_lease("awake"), used_at: Instant::now() });
         self.ungrab = false;
         for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
             device.grab(true);
@@ -1335,6 +1381,7 @@ impl Service {
 
     fn menu_input(&mut self, input: Input) {
         let Some(open) = self.menu.as_mut() else { return };
+        open.used_at = Instant::now();
         let action = open.menu.input(&open.ctx, input);
         self.menu_action(action);
     }
@@ -1962,6 +2009,11 @@ fn set_oom_score(pid: u32, score: i32) {
     }
 }
 
+/// Whether PID, or anything in its process group, is still running.
+fn group_alive(pid: u32) -> bool {
+    pid > 1 && unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 || libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
 fn kill_group(pid: u32, signal: libc::c_int) {
     if pid > 1 {
         unsafe {
@@ -2023,6 +2075,20 @@ pub(crate) fn parse_volumes(text: &str) -> BTreeMap<String, u8> {
         .collect()
 }
 
+fn power_socket() -> PathBuf {
+    std::env::var_os("GIZLET_POWER_SOCKET").map_or_else(|| PathBuf::from("/run/gizlet/power.sock"), PathBuf::from)
+}
+
+/// A connection to gizlet-power holding LEASE (see services/power/lease.h)
+/// until it is dropped; none without gizlet-power.
+fn power_lease(lease: &str) -> Option<UnixStream> {
+    let mut stream = UnixStream::connect(power_socket()).ok()?;
+    stream.set_write_timeout(Some(Duration::from_millis(200))).ok()?;
+    stream.write_all(format!("{lease}\n").as_bytes()).ok()?;
+    stream.set_nonblocking(true).ok()?;
+    Some(stream)
+}
+
 /// gizlet-power's `playing` lease, held while any session plays.
 #[derive(Default)]
 struct Power {
@@ -2038,8 +2104,7 @@ impl Power {
             return;
         }
         self.retry_at = Some(Instant::now() + Duration::from_secs(2));
-        let path = std::env::var_os("GIZLET_POWER_SOCKET").map_or_else(|| PathBuf::from("/run/gizlet/power.sock"), PathBuf::from);
-        if let Ok(stream) = UnixStream::connect(path) {
+        if let Ok(stream) = UnixStream::connect(power_socket()) {
             if stream.set_nonblocking(true).is_ok() {
                 self.stream = Some(stream);
                 self.lines = Lines::default();
