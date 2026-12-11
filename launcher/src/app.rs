@@ -102,6 +102,68 @@ impl Page {
     }
 }
 
+/// Platform filter tabs in the Games 3D Carousel (`L` / `R` switchable).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlatformFilter {
+    #[default]
+    All,
+    Native,
+    PortMaster,
+    Nes,
+    Snes,
+    Gb,
+    Gba,
+    Pce,
+    WSwan,
+    Psp,
+}
+
+impl PlatformFilter {
+    pub const ALL: [PlatformFilter; 10] = [
+        Self::All,
+        Self::Native,
+        Self::PortMaster,
+        Self::Nes,
+        Self::Snes,
+        Self::Gb,
+        Self::Gba,
+        Self::Pce,
+        Self::WSwan,
+        Self::Psp,
+    ];
+
+    pub fn label(self) -> T {
+        match self {
+            Self::All => T::PlatformAll,
+            Self::Native => T::PlatformNative,
+            Self::PortMaster => T::PlatformPortMaster,
+            Self::Nes => T::PlatformNes,
+            Self::Snes => T::PlatformSnes,
+            Self::Gb => T::PlatformGb,
+            Self::Gba => T::PlatformGba,
+            Self::Pce => T::PlatformPce,
+            Self::WSwan => T::PlatformWSwan,
+            Self::Psp => T::PlatformPsp,
+        }
+    }
+
+    pub fn matches(self, platform: Option<&str>) -> bool {
+        let norm = platform.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+        match self {
+            Self::All => true,
+            Self::Native => norm.is_none() || norm.as_deref() == Some("native"),
+            Self::PortMaster => matches!(norm.as_deref(), Some("portmaster" | "port_master")),
+            Self::Nes => norm.as_deref() == Some("nes"),
+            Self::Snes => norm.as_deref() == Some("snes"),
+            Self::Gb => norm.as_deref() == Some("gb"),
+            Self::Gba => norm.as_deref() == Some("gba"),
+            Self::Pce => matches!(norm.as_deref(), Some("pce" | "pcengine" | "pc-engine")),
+            Self::WSwan => matches!(norm.as_deref(), Some("wswan" | "wonderswan")),
+            Self::Psp => norm.as_deref() == Some("psp"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeRow {
     /// The banner of the gizlets that need an update, above the favorites, while it shows.
@@ -480,6 +542,8 @@ pub struct ReturnPage {
     /// and Service pages instantaneously without synchronous `systemctl show`.
     #[serde(default)]
     services: Option<Vec<Service>>,
+    #[serde(default)]
+    games_platform: PlatformFilter,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1243,6 +1307,10 @@ pub struct App {
     pub home_button: usize,
     /// Installed apps and the focused favorite on the home shelf.
     pub apps: Vec<apps::App>,
+    /// Installed runtime packages and disk usage for Settings -> Storage.
+    pub runtimes: Vec<apps::RuntimeUsage>,
+    /// Selected platform filter tab in the Games view.
+    pub games_platform: PlatformFilter,
     pub home_tile: usize,
     pub grid_tile: usize,
     /// Queued carousel turns / edge nudges drained by `Ui::prepare_frame`.
@@ -1255,6 +1323,7 @@ pub struct App {
     size_work: Option<Receiver<(PathBuf, u64)>>,
     library: Library,
     apps_stamp: Option<std::time::SystemTime>,
+    runtimes_stamp: Option<std::time::SystemTime>,
     apps_work: bool,
     apps_gen: u64,
     /// Single resident filesystem watcher (`inotify` on Linux, condvar elsewhere) replacing 3 OS threads/s.
@@ -1389,6 +1458,7 @@ impl App {
                 .then(|| self.store.return_state()),
             launched: None,
             services: self.services.list.as_ref().and_then(|res| res.as_ref().ok()).cloned(),
+            games_platform: self.games_platform,
         }
     }
 
@@ -1415,6 +1485,7 @@ impl App {
         self.focus_dock(target);
         self.home_tile = saved.home_tile;
         self.grid_tile = saved.grid_tile;
+        self.games_platform = saved.games_platform;
         self.service_id = saved.service_id;
         self.app_id = saved.app_id;
         self.focus = saved.focus;
@@ -1483,7 +1554,9 @@ impl App {
         store.check_account(0.0);
         let site_mirrors = sites::MirrorTable::cached(&prefix);
         let apps_stamp = library.stamp();
+        let runtimes_stamp = library.runtimes_stamp();
         let apps = library.scan();
+        let runtimes = library.scan_runtimes();
         let home_row = if apps.iter().any(|app| settings.favorites.iter().any(|id| id == app.id())) {
             HomeRow::Tiles
         } else {
@@ -1494,7 +1567,7 @@ impl App {
         let swap_ab_hints = gizlet_launcher::input_resolve::effective_swap_ab(input_config, settings.swap_ab);
         let print_prefs = print::Preferences::load(&print::Preferences::path(library.profile()));
         let bg_writer = Arc::new(BgWriter::start());
-        let fs_watch = FsWatcher::start(prefix.clone(), library.profile().to_path_buf(), apps_stamp);
+        let fs_watch = FsWatcher::start(prefix.clone(), library.profile().to_path_buf(), apps_stamp, runtimes_stamp);
         let bt_device_dir = library.device_dir();
         let bt_remotes = RemoteConfig::load(&bt_device_dir);
         bt_remote_ipc.send(DaemonCommand::SetSwapAb { swap_ab: swap_ab_hints });
@@ -1525,6 +1598,8 @@ impl App {
             home_row,
             home_button: HomeButton::ALL.iter().position(|button| *button == HomeButton::Settings).unwrap(),
             apps,
+            runtimes,
+            games_platform: PlatformFilter::All,
             home_tile: 0,
             grid_tile: 0,
             grid_turns: Vec::new(),
@@ -1534,6 +1609,7 @@ impl App {
             size_work: None,
             library,
             apps_stamp,
+            runtimes_stamp,
             apps_work: false,
             apps_gen: 1,
             fs_watch,
@@ -1853,15 +1929,18 @@ impl App {
     #[cfg(test)]
     pub fn refresh_apps(&mut self) {
         let stamp = self.library.stamp();
-        if stamp == self.apps_stamp {
+        let runtimes_stamp = self.library.runtimes_stamp();
+        if stamp == self.apps_stamp && runtimes_stamp == self.runtimes_stamp {
             return;
         }
         self.apps_stamp = stamp;
+        self.runtimes_stamp = runtimes_stamp;
         self.apps_gen += 1;
         let focused = self.favorite_at_focus();
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
         self.store.refresh_origins();
         self.apps = self.library.scan();
+        self.runtimes = self.library.scan_runtimes();
         self.apps_revision += 1;
         self.revision += 1;
         self.refocus_favorites(focused.as_deref());
@@ -1877,20 +1956,28 @@ impl App {
             return;
         }
         self.apps_work = true;
-        self.fs_watch.check_apps(self.apps_stamp, self.apps_gen);
+        self.fs_watch.check_apps(self.apps_stamp, self.runtimes_stamp, self.apps_gen);
     }
 
     fn apply_apps_refresh(&mut self, done: AppsRefresh) {
-        if let (Some(current), Some(incoming)) = (self.apps_stamp, done.stamp) {
-            if incoming <= current {
-                return;
-            }
+        let apps_same = match (self.apps_stamp, done.stamp) {
+            (Some(current), Some(incoming)) => incoming <= current,
+            _ => false,
+        };
+        let rt_same = match (self.runtimes_stamp, done.runtimes_stamp) {
+            (Some(current), Some(incoming)) => incoming <= current,
+            _ => false,
+        };
+        if apps_same && rt_same {
+            return;
         }
         self.apps_stamp = done.stamp;
+        self.runtimes_stamp = done.runtimes_stamp;
         let focused = self.favorite_at_focus();
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
         self.store.origins = done.origins;
         self.apps = done.apps;
+        self.runtimes = done.runtimes;
         self.apps_revision += 1;
         self.revision += 1;
         self.refocus_favorites(focused.as_deref());
@@ -4081,6 +4168,7 @@ impl App {
                             (Action::Y, _) => self.open_details(id, kind),
                             (_, apps::Kind::App) => self.launch(&id),
                             (_, apps::Kind::Service) => self.open_service(id),
+                            (_, apps::Kind::Runtime) => {}
                         }
                     }
                     return;
@@ -4114,7 +4202,12 @@ impl App {
     }
 
     fn grid_packages_on(&self, page: Page) -> impl Iterator<Item = &apps::App> {
-        let apps = self.apps.iter().filter(move |package| self.library_page(package) == page);
+        let games_platform = self.games_platform;
+        let apps = self.apps.iter().filter(move |package| {
+            package.manifest.kind() != apps::Kind::Runtime
+                && self.library_page(package) == page
+                && (page != Page::Games || games_platform.matches(package.manifest.platform.as_deref()))
+        });
         let services = if page == Page::Services { self.installed_services() } else { &[] };
         apps.chain(services.iter().map(|service| &service.package))
     }
@@ -4150,8 +4243,21 @@ impl App {
         if input.pressed.is_empty() {
             return;
         }
-        let count = self.grid_packages().count();
         for &action in &input.pressed {
+            if self.page() == Page::Games && matches!(action, Action::L | Action::R) {
+                let idx = PlatformFilter::ALL.iter().position(|p| *p == self.games_platform).unwrap_or(0);
+                let next = match action {
+                    Action::L => idx.saturating_sub(1),
+                    _ => (idx + 1).min(PlatformFilter::ALL.len() - 1),
+                };
+                if next != idx {
+                    self.games_platform = PlatformFilter::ALL[next];
+                    self.grid_tile = 0;
+                    self.revision += 1;
+                }
+                continue;
+            }
+            let count = self.grid_packages().count();
             match action {
                 Action::B => {
                     self.pages.pop();
@@ -4166,7 +4272,7 @@ impl App {
                         self.grid_turns.push((self.page(), mv));
                     }
                 }
-                Action::X | Action::Y | Action::A => {
+                Action::X | Action::Y | Action::A if count > 0 => {
                     if let Some(package) = self.grid_package() {
                         let (id, kind) = (package.id().to_owned(), package.manifest.kind());
                         match (action, self.page()) {
@@ -4197,6 +4303,8 @@ impl App {
             Some(apps::Kind::App)
         } else if self.installed_services().iter().any(|service| service.id() == id) {
             Some(apps::Kind::Service)
+        } else if self.runtimes.iter().any(|rt| rt.package.id() == id) {
+            Some(apps::Kind::Runtime)
         } else {
             None
         }
@@ -4230,7 +4338,7 @@ impl App {
                     let text = match (updated, kind) {
                         (true, _) => T::StoreUpdated.fmt(l, &[&name]),
                         (false, apps::Kind::Service) => T::StoreServiceInstalled.fmt(l, &[&name]),
-                        (false, apps::Kind::App) => T::StoreInstalled.fmt(l, &[&name]),
+                        (false, apps::Kind::App | apps::Kind::Runtime) => T::StoreInstalled.fmt(l, &[&name]),
                     };
                     self.toast(text);
                 }
@@ -6325,6 +6433,7 @@ impl App {
                 } else {
                     items.push(Item::info(t(primary), t(T::StorageUnavailable)));
                 }
+                self.runtime_storage_items(&mut items);
             }
             Category::System => {
                 self.update_items(&mut items);
@@ -6391,6 +6500,34 @@ impl App {
             format!("{} / {}", human_size(storage.used), human_size(storage.total)),
         ));
         items.push(Item::info(self.t(T::StorageAvailable), human_size(storage.available)));
+    }
+
+    fn runtime_storage_items(&self, items: &mut Vec<Item>) {
+        let total: u64 = self.runtimes.iter().map(|rt| rt.size).sum();
+        let summary = if self.runtimes.is_empty() {
+            self.t(T::StorageRuntimesNone).to_string()
+        } else {
+            format!("{} · {}", self.runtimes.len(), human_size(total))
+        };
+        items.push(Item::info(self.t(T::StorageRuntimes), summary));
+        if !self.runtimes.is_empty() {
+            items.push(Item::section(self.t(T::StorageRuntimes)));
+            for rt in &self.runtimes {
+                let m = &rt.package.manifest;
+                let label = format!("{} · {}", m.name_for(self.lang_code()), m.version);
+                let source = rt
+                    .repo
+                    .as_deref()
+                    .map(gizlet_launcher::store::source_name)
+                    .unwrap_or_else(|| m.id.as_str());
+                let detail = if rt.dependents.is_empty() {
+                    format!("{} · {source}", human_size(rt.size))
+                } else {
+                    format!("{} · {source} · {}", human_size(rt.size), rt.dependents.join(", "))
+                };
+                items.push(Item::new(ItemId::None, label, ItemValue::WideInfo(detail)));
+            }
+        }
     }
 
     pub fn service_items(&self) -> Vec<Item> {
@@ -9553,6 +9690,145 @@ mod tests {
         let mut sim_seen = false;
         assert!(!bt_remote_adapter_appeared(&mut sim_seen, true, true));
         assert!(sim_seen);
+    }
+
+    #[test]
+    fn games_platform_filters_exclude_runtimes_and_storage_shows_runtimes() {
+        let prefix = test_prefix("games-platform-runtimes");
+        let target = gizlet_launcher::apps::device_target();
+
+        let install_pkg = |name: &str, m: serde_json::Value, extra: &[(&str, &[u8], u32)]| {
+            let mut files: Vec<(&str, Vec<u8>, u32)> = vec![("manifest.json", m.to_string().into_bytes(), 0o100644)];
+            for (k, v, mode) in extra {
+                files.push((k, v.to_vec(), *mode));
+            }
+            let lib = Library::new(prefix.clone());
+            // Use raw zip helper via apps dir or install `.gzl`
+            let (mut out, mut cd) = (Vec::new(), Vec::new());
+            let mut sums = String::new();
+            for (fname, data, mode) in &files {
+                use sha2::{Digest, Sha256};
+                let hex: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+                sums.push_str(&format!("{hex}  {fname}\n"));
+                let offset = out.len() as u32;
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(fname.as_bytes());
+                out.extend_from_slice(data);
+                cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                cd.extend_from_slice(&0x0314u16.to_le_bytes());
+                cd.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+                cd.extend_from_slice(&(mode << 16).to_le_bytes());
+                cd.extend_from_slice(&offset.to_le_bytes());
+                cd.extend_from_slice(fname.as_bytes());
+            }
+            let sum_bytes = sums.as_bytes();
+            let offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(sum_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(sum_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(9u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(b"CHECKSUMS");
+            out.extend_from_slice(sum_bytes);
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&0x0314u16.to_le_bytes());
+            cd.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(sum_bytes.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(sum_bytes.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(9u16).to_le_bytes());
+            cd.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+            cd.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(b"CHECKSUMS");
+            let cd_off = out.len() as u32;
+            out.extend_from_slice(&cd);
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            out.extend_from_slice(&((files.len() + 1) as u16).to_le_bytes());
+            out.extend_from_slice(&((files.len() + 1) as u16).to_le_bytes());
+            out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            std::fs::create_dir_all(&prefix).unwrap();
+            let p = prefix.join(format!("{name}.gzl"));
+            std::fs::write(&p, out).unwrap();
+            lib.install(&p).unwrap();
+        };
+
+        // Install 1 runtime (shared), 1 native game (omitted platform), 1 NES game, 1 PSP game.
+        install_pkg("rt", serde_json::json!({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.runtime-retro", "name": "Retro Core",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "rootfs": "rt.sqfs"
+        }), &[("rt.sqfs", &[42u8; 4096], 0o100644)]);
+        install_pkg("g_native", serde_json::json!({
+            "schema": 2, "kind": "app", "id": "dev.example.native-game", "name": "Native",
+            "category": "game", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
+        }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
+        install_pkg("g_nes", serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.nes-game", "name": "NES",
+            "category": "game", "platform": "nes", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "runtimes": ["io.gizlet.runtime-retro"], "entry": "bin/run"
+        }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
+        install_pkg("g_psp", serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.psp-game", "name": "PSP",
+            "category": "game", "platform": "psp", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
+        }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        // Runtimes never appear on Games, Apps, or Services shelves.
+        for page in [Page::Games, Page::Apps, Page::Services] {
+            app.pages = vec![Page::Home, page];
+            assert!(!app.grid_packages().any(|p| p.id() == "io.gizlet.runtime-retro"));
+        }
+
+        // Games view platform filter tabs work via L/R, even through empty tabs.
+        app.pages = vec![Page::Home, Page::Games];
+        assert_eq!(app.games_platform, PlatformFilter::All);
+        assert_eq!(app.grid_packages().count(), 3);
+
+        // Press R -> Native (omitted/native)
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.games_platform, PlatformFilter::Native);
+        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.native-game"]);
+
+        // Press R twice -> PortMaster (empty!) -> NES (matches nes!)
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.games_platform, PlatformFilter::PortMaster);
+        assert_eq!(app.grid_packages().count(), 0);
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.games_platform, PlatformFilter::Nes);
+        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.nes-game"]);
+
+        // Jump all the way to PSP -> matches psp.
+        for _ in 0..6 {
+            app.grid_input(&press(Action::R));
+        }
+        assert_eq!(app.games_platform, PlatformFilter::Psp);
+        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.psp-game"]);
+
+        // Settings -> Storage displays Runtimes summary + runtime row with dependent ID.
+        let mut snap = crate::system::probe(std::env::temp_dir());
+        snap.storage = Some(Storage { total: 10 << 30, used: 5 << 30, available: 5 << 30 });
+        app.snapshot = Some(snap);
+        let storage_items = app.settings_items(Category::Storage);
+        assert!(storage_items.iter().any(|item| item.label == app.t(T::StorageRuntimes) && matches!(&item.value, ItemValue::Info(v) if v.starts_with("1 · "))));
+        assert!(storage_items.iter().any(|item| item.label.contains("Retro Core") && matches!(&item.value, ItemValue::WideInfo(v) if v.contains("dev.example.nes-game"))));
+
+        let _ = std::fs::remove_dir_all(prefix);
     }
 }
 

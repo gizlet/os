@@ -128,6 +128,19 @@ pub fn main(args: &[String]) -> i32 {
             }
         };
     }
+    if command == crate::layout::KEEP_MOUNTS {
+        if !crate::accounts::is_root() {
+            eprintln!("gizlet: {command} is for root");
+            return crate::broker::REFUSED;
+        }
+        return match crate::layout::keep_mounts(rest) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("gizlet: cannot keep runner mounts: {error}");
+                1
+            }
+        };
+    }
     if command == "--castd" && rest.is_empty() {
         return match crate::cast::daemon::run(apps::prefix()) {
             Ok(()) => 0,
@@ -216,7 +229,9 @@ pub fn main(args: &[String]) -> i32 {
             }
             Ok(())
         }
-        ("install", [file]) => install(&library, Path::new(file)),
+        ("install", [file]) => install(&library, Path::new(file), None),
+        ("install", [a, b]) if b == "--dev" => install(&library, Path::new(a), Some(store::Channel::Dev)),
+        ("install", [a, b]) if a == "--dev" => install(&library, Path::new(b), Some(store::Channel::Dev)),
         ("uninstall" | "remove", [id]) => uninstall(&library, id),
         ("list", []) => {
             list(&library);
@@ -410,12 +425,12 @@ fn remote(library: &Library, args: &[String]) -> Result<(), String> {
     }
 }
 
-fn install(library: &Library, file: &Path) -> Result<(), String> {
+fn install(library: &Library, file: &Path, channel: Option<store::Channel>) -> Result<(), String> {
     if file.extension().is_none_or(|e| e != "gzl") {
         return Err(format!("{} is not a .gzl package", file.display()));
     }
     // A file replaces what the Store installed; the Store no longer updates it.
-    let app = Store::new(library).install_file(library, file).map_err(|e| e.to_string())?;
+    let app = Store::new(library).install_file_with_channel(library, file, channel).map_err(|e| e.to_string())?;
     let m = &app.manifest;
     if m.kind() == Kind::Service {
         let service = library.service(&m.id)?;
@@ -625,6 +640,10 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
             let channel = args.contains(&"--dev").then_some(store::Channel::Dev);
             if let Some(requester) = brokered_for() {
                 return install_for(library, &store, &requester, link, channel, lang);
+            }
+            let local_path = Path::new(link);
+            if local_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gzl")) && local_path.exists() {
+                return install(library, local_path, channel);
             }
             let repo = store.resolve(link).map_err(fail)?;
             let app = store.install(library, &repo, channel, &mut progress()).map_err(fail)?;
@@ -1036,8 +1055,37 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         return Err(format!("cannot start {id}: {problem}"));
     }
     let run_as = if enforced { Some(crate::accounts::Credentials::app(library.package_uid(id)?)) } else { None };
+    let mut runner_mounts: Option<crate::layout::RunnerMounts> = None;
     let (program, mut cmd) = if service {
         (package.settings().unwrap_or_default(), library.settings_command(&package, lang, swap_ab, args, run_as.as_ref())?)
+    } else if package.manifest.runner.is_some() {
+        let (runner, deps) = library.resolve_runner_deps(&package).map_err(|e| format!("cannot start {id}: {e}"))?;
+        let payload_image = package.manifest.payload.as_deref().map(|p| package.dir.join(p));
+        let mounts = crate::layout::RunnerMounts::mount(library, &runner, &deps, payload_image.as_deref(), std::process::id())
+            .map_err(|e| format!("cannot start {id}: {e}"))?;
+        let runner_mount = mounts.path_for(runner.id());
+        let rt_entries = mounts.runtime_entries(&deps);
+        let cmd = apps::runner_command(
+            library,
+            &package,
+            &runner,
+            runner_mount,
+            &rt_entries,
+            mounts.payload_path(),
+            lang,
+            swap_ab,
+            args,
+            run_as.as_ref(),
+        )
+        .map_err(|e| format!("cannot prepare {id}: {e}"))?;
+        let program = if runner.dir.join(&runner.manifest.entry).is_file() {
+            runner.dir.join(&runner.manifest.entry)
+        } else {
+            runner_mount.join(&runner.manifest.entry)
+        };
+        runner_mounts = Some(mounts);
+        library.record_played(id);
+        (program, cmd)
     } else {
         let cmd = apps::command(library, &package, lang, swap_ab, args, run_as.as_ref()).map_err(|e| format!("cannot prepare {id}: {e}"))?;
         library.record_played(id);
@@ -1100,6 +1148,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         // It ended after coming back from the background: its status went to the run that started it.
         crate::supervise::Outcome::EndedAway => {
             drop(broker);
+            drop(runner_mounts);
             drop(rootfs);
             std::process::exit(0);
         }
@@ -1111,10 +1160,16 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
                     eprintln!("gizlet: {error}; {id}'s root filesystem stays mounted until it runs again");
                 }
             }
+            if let (Some(mounts), Some(pid)) = (runner_mounts, app_pid) {
+                if let Err(error) = mounts.keep_for(pid) {
+                    eprintln!("gizlet: {error}; {id}'s runtime mounts stay active until it exits");
+                }
+            }
             std::process::exit(0);
         }
     };
     drop(broker);
+    drop(runner_mounts);
     drop(rootfs);
     #[cfg(unix)]
     {

@@ -227,6 +227,9 @@ fn stars(p: &mut Painter, g: &Summary, x: f32, cy: f32, size: f32, c: Color) -> 
 }
 
 fn kind_label(app: &App, g: &Summary) -> &'static str {
+    if g.is_runtime() {
+        return app.t(T::StoreRuntime);
+    }
     match (g.is_service(), g.category.as_deref()) {
         (true, _) => app.t(T::StoreService),
         (false, Some("game")) => app.t(T::StoreGame),

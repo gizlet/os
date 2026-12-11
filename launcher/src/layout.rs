@@ -165,7 +165,7 @@ pub fn prepare(library: &Library) {
         }
     };
     note(&device, fix_dir(&device, 0, 0, 0o711));
-    for name in ["packages", "packages/apps", "packages/services", "runtime", "launcher-releases", "ota", "cache", "cache/apps"] {
+    for name in ["packages", "packages/apps", "packages/services", "packages/runtimes", "runtime", "launcher-releases", "ota", "cache", "cache/apps"] {
         let dir = device.join(name);
         note(&dir, fix_dir(&dir, 0, 0, 0o711));
     }
@@ -173,7 +173,7 @@ pub fn prepare(library: &Library) {
         let dir = device.join(name);
         note(&dir, fix_dir(&dir, 0, 0, 0o700));
     }
-    for root in [library.apps_dir(), library.services_dir(), device.join("launcher-releases")] {
+    for root in [library.apps_dir(), library.services_dir(), library.runtimes_dir(), device.join("launcher-releases")] {
         for dir in subfolders(&root) {
             note(&dir, fix_tree(&dir, &Rule::package()));
         }
@@ -594,6 +594,271 @@ fn mounted(path: &Path) -> bool {
         (Some(dev), Some(parent)) => dev != parent,
         _ => false,
     }
+}
+
+/// Default mount root for runner, runtime and payload SquashFS images.
+pub const MNT_DIR: &str = "/run/gizlet/mnt";
+
+pub fn mnt_dir() -> PathBuf {
+    std::env::var_os("GIZLET_MNT_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(MNT_DIR))
+}
+
+/// Whether runtime `id` is currently loop-mounted under the runtime mount directory.
+pub fn is_runtime_mounted(id: &str) -> bool {
+    mounted(&mnt_dir().join(id))
+}
+
+fn mount_squashfs(image: &Path, path: &Path) -> Result<(), String> {
+    let status = std::process::Command::new("mount")
+        .args(["-t", "squashfs", "-o", "loop,ro,nodev,nosuid"])
+        .arg(image)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("cannot run mount: {e}"))?;
+    if !status.success() || !mounted(path) {
+        return Err(format!("cannot mount {} at {} ({status})", image.display(), path.display()));
+    }
+    Ok(())
+}
+
+struct MountedRuntimeDir {
+    id: String,
+    path: PathBuf,
+    users: Option<Users>,
+}
+
+struct MountedPayloadDir {
+    path: PathBuf,
+    real_mount: bool,
+}
+
+/// SquashFS mounts kept active while a Schema 3 runner app executes.
+/// Cleaned up automatically on drop (or handed to `--keep-mounts` when backgrounded).
+pub struct RunnerMounts {
+    runtimes: Vec<MountedRuntimeDir>,
+    payload: Option<MountedPayloadDir>,
+    _locks: Vec<fs::File>,
+}
+
+impl RunnerMounts {
+    pub fn mount(
+        library: &Library,
+        runner: &apps::App,
+        deps: &[apps::App],
+        payload_image: Option<&Path>,
+        pid: u32,
+    ) -> Result<RunnerMounts, String> {
+        let mut unique: Vec<&apps::App> = Vec::with_capacity(1 + deps.len());
+        unique.push(runner);
+        for dep in deps {
+            if !unique.iter().any(|existing| existing.id() == dep.id()) {
+                unique.push(dep);
+            }
+        }
+
+        let real_mount = cfg!(target_os = "linux") && accounts::is_root();
+        let base = if real_mount {
+            mnt_dir()
+        } else {
+            std::env::var_os("GIZLET_MNT_DIR").map(PathBuf::from).unwrap_or_else(|| library.prefix().join("run/mnt"))
+        };
+        if real_mount {
+            fs::create_dir_all(&base).map_err(at(&base))?;
+            fix_dir(&base, 0, 0, 0o755).map_err(at(&base))?;
+        } else {
+            fs::create_dir_all(&base).map_err(at(&base))?;
+        }
+
+        let locks_dir = base.join(".locks");
+        if real_mount {
+            accounts::create_private_dir(&locks_dir).map_err(at(&locks_dir))?;
+        }
+
+        let mut runtime_locks = Vec::with_capacity(unique.len());
+        let mut runtimes = Vec::with_capacity(unique.len());
+        for rt in unique {
+            let rootfs = rt.manifest.rootfs.as_deref().ok_or_else(|| format!("runtime {} has no rootfs", rt.id()))?;
+            let image = rt.dir.join(rootfs);
+            if !fs::symlink_metadata(&image).is_ok_and(|m| m.file_type().is_file()) {
+                return Err(format!("{} is not a file in runtime {}", image.display(), rt.id()));
+            }
+            if library.runtimes_dir().is_dir() {
+                if let Ok(lock) = library.hold_running(&library.runtimes_dir(), rt.id()) {
+                    runtime_locks.push(lock);
+                }
+            }
+            let path = base.join(rt.id());
+            if real_mount {
+                make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
+                let (users, first, _mutex) = Users::join(&locks_dir, &format!("runtime-{}", rt.id())).map_err(at(&locks_dir))?;
+                if first || !mounted(&path) {
+                    if mounted(&path) {
+                        unmount(&path);
+                    }
+                    mount_squashfs(&image, &path)?;
+                }
+                runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: Some(users) });
+            } else {
+                fs::create_dir_all(&path).map_err(at(&path))?;
+                runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: None });
+            }
+        }
+
+        let payload = if let Some(image) = payload_image {
+            if !fs::symlink_metadata(image).is_ok_and(|m| m.file_type().is_file()) {
+                return Err(format!("{} is not a file in the package", image.display()));
+            }
+            let path = base.join(format!("payload-{pid}"));
+            if real_mount {
+                if mounted(&path) {
+                    unmount_blocking(&path);
+                }
+                make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
+                mount_squashfs(image, &path)?;
+            } else {
+                fs::create_dir_all(&path).map_err(at(&path))?;
+            }
+            Some(MountedPayloadDir { path, real_mount })
+        } else {
+            None
+        };
+
+        Ok(RunnerMounts { runtimes, payload, _locks: runtime_locks })
+    }
+
+    pub fn path_for(&self, id: &str) -> &Path {
+        self.runtimes
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.path.as_path())
+            .expect("mounted runtime id must exist")
+    }
+
+    pub fn runtime_entries<'a>(&'a self, deps: &'a [apps::App]) -> Vec<apps::MountedRuntime<'a>> {
+        deps.iter()
+            .map(|dep| apps::MountedRuntime { package: dep, mount_path: self.path_for(dep.id()) })
+            .collect()
+    }
+
+    pub fn payload_path(&self) -> Option<&Path> {
+        self.payload.as_ref().map(|p| p.path.as_path())
+    }
+
+    /// Hands active mounts to `--keep-mounts` while a runner app stays in the background.
+    pub fn keep_for(self, pid: u32) -> io::Result<()> {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        if !cfg!(target_os = "linux") || !accounts::is_root() {
+            return Ok(());
+        }
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.arg(KEEP_MOUNTS).arg(pid.to_string());
+        if let Some(payload) = &self.payload {
+            cmd.arg("--payload").arg(&payload.path);
+        }
+        for rt in &self.runtimes {
+            cmd.arg(&rt.id);
+        }
+        let mut keeper = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let mut ready = [0u8; 1];
+        let joined = keeper.stdout.take().map(|mut out| out.read(&mut ready).unwrap_or(0) == 1).unwrap_or(false);
+        std::mem::forget(self);
+        if joined { Ok(()) } else { Err(io::Error::other("the process keeping runner mounts did not start")) }
+    }
+}
+
+impl Drop for RunnerMounts {
+    fn drop(&mut self) {
+        if let Some(payload) = self.payload.take() {
+            if payload.real_mount {
+                unmount_blocking(&payload.path);
+            }
+            let _ = fs::remove_dir(&payload.path);
+        }
+        for rt in &mut self.runtimes {
+            if let Some(users) = rt.users.take() {
+                if let Some(_mutex) = users.leave() {
+                    unmount_blocking(&rt.path);
+                    let _ = fs::remove_dir(&rt.path);
+                }
+            }
+        }
+    }
+}
+
+pub const KEEP_MOUNTS: &str = "--keep-mounts";
+
+/// `--keep-mounts PID [--payload PATH] [RUNTIME_ID...]`: holds runtime mount locks and
+/// removes mounts once `PID` exits.
+pub fn keep_mounts(args: &[String]) -> io::Result<()> {
+    use std::io::Write;
+    let Some((pid_str, rest)) = args.split_first() else {
+        return Err(io::Error::other("missing pid"));
+    };
+    let pid: u32 = pid_str.parse().map_err(|e| io::Error::other(format!("bad pid {pid_str}: {e}")))?;
+    let mut payload_path: Option<PathBuf> = None;
+    let mut runtime_ids: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == "--payload" {
+            i += 1;
+            let Some(p) = rest.get(i) else { return Err(io::Error::other("missing payload path")) };
+            payload_path = Some(PathBuf::from(p));
+        } else {
+            if !apps::is_valid_id(&rest[i]) {
+                return Err(io::Error::other(format!("{:?} is not a runtime ID", rest[i])));
+            }
+            runtime_ids.push(rest[i].clone());
+        }
+        i += 1;
+    }
+
+    let base = mnt_dir();
+    let locks = base.join(".locks");
+    let lib = Library::open();
+    let mut held_locks = Vec::new();
+    let mut runtimes = Vec::with_capacity(runtime_ids.len());
+    for id in runtime_ids {
+        if lib.runtimes_dir().is_dir() {
+            if let Ok(lock) = lib.hold_running(&lib.runtimes_dir(), &id) {
+                held_locks.push(lock);
+            }
+        }
+        let (users, _, _mutex) = Users::join(&locks, &format!("runtime-{id}"))?;
+        runtimes.push(MountedRuntimeDir { path: base.join(&id), id, users: Some(users) });
+    }
+    let mounts = RunnerMounts {
+        runtimes,
+        payload: payload_path.map(|path| MountedPayloadDir { path, real_mount: true }),
+        _locks: held_locks,
+    };
+    let mut out = std::io::stdout();
+    out.write_all(b"1")?;
+    out.flush()?;
+    unsafe { libc::close(1) };
+    wait_gone(pid);
+    drop(mounts);
+    Ok(())
+}
+
+fn unmount_blocking(path: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+            // Try clean synchronous unmount first so empty mountpoint dir can be removed immediately.
+            if unsafe { libc::umount2(c.as_ptr(), 0) } != 0 {
+                unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) };
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
 }
 
 fn unmount(path: &Path) {

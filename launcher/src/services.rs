@@ -612,6 +612,9 @@ impl Library {
         if self.apps_dir().join(id).exists() {
             return Err(format!("{id} is installed as an app; uninstall it first"));
         }
+        if self.runtimes_dir().join(id).exists() {
+            return Err(format!("{id} is installed as a runtime; uninstall it first"));
+        }
         if self.uninstalling(id).exists() {
             return Err(format!("an earlier uninstall of {id} did not finish; run `gizlet uninstall {id}` first"));
         }

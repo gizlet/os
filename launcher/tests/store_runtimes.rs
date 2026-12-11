@@ -1,0 +1,337 @@
+//! CLI & Store integration tests for Schema 3 runtimes, runner execution,
+//! Store dependency auto-install, atomic abort, local `.gzl` resolution (`--dev` and stable),
+//! runtime updates (`store updates` / `store upgrade`), and refcount GC.
+#![cfg(all(unix, not(feature = "gizlet-os")))]
+
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+
+struct TestDir(PathBuf);
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Seen {
+    method: String,
+    path: String,
+    body: String,
+}
+
+fn sha(data: &[u8]) -> String {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn zip(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let (mut out, mut cd) = (Vec::new(), Vec::new());
+    for (name, data, mode) in files {
+        let offset = out.len() as u32;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&0x0314u16.to_le_bytes());
+        cd.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        cd.extend_from_slice(&(mode << 16).to_le_bytes());
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+fn make_gzl(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut all = files.to_vec();
+    let sums: String = all.iter().map(|(n, d, _)| format!("{}  {n}\n", sha(d))).collect();
+    all.push(("CHECKSUMS", sums.as_bytes(), 0o100644));
+    zip(&all)
+}
+
+fn serve<F>(handler: F) -> (String, Arc<Mutex<Vec<Seen>>>)
+where
+    F: Fn(&Seen) -> (u16, Vec<u8>) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let handler = Arc::new(handler);
+    let seen_bg = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let seen_bg = Arc::clone(&seen_bg);
+            let handler = Arc::clone(&handler);
+            std::thread::spawn(move || handle(stream, seen_bg, handler));
+        }
+    });
+    (origin, seen)
+}
+
+fn handle<F>(mut stream: TcpStream, seen: Arc<Mutex<Vec<Seen>>>, handler: Arc<F>)
+where
+    F: Fn(&Seen) -> (u16, Vec<u8>),
+{
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut first = String::new();
+    if reader.read_line(&mut first).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("").to_owned();
+    let path = parts.next().unwrap_or("").to_owned();
+    let mut length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; length];
+    if length > 0 {
+        let _ = reader.read_exact(&mut body);
+    }
+    let request = Seen { method, path, body: String::from_utf8_lossy(&body).into_owned() };
+    seen.lock().unwrap().push(request.clone());
+    let (status, payload) = handler(&request);
+    let reason = if status == 200 { "OK" } else { "Not Found" };
+    let ctype = if payload.starts_with(b"PK") { "application/octet-stream" } else { "application/json" };
+    let head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len());
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&payload);
+    let _ = stream.flush();
+}
+
+fn cli(prefix: &Path, origin: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_gizlet-cli"))
+        .args(args)
+        .env("GIZLET_PREFIX", prefix)
+        .env("GIZLET_MIRROR", origin)
+        .env("GIZLET_TIER", "lite")
+        .output()
+        .unwrap()
+}
+
+fn ok(output: Output) -> String {
+    assert!(output.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn cli_store_and_local_gzl_runtimes_updates_execution_and_gc() {
+    let dir = TestDir(std::env::temp_dir().join(format!("gizlet-cli-runtimes-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&dir.0);
+    let prefix = dir.0.join("prefix");
+    fs::create_dir_all(&prefix).unwrap();
+    let target = gizlet_launcher::apps::device_target();
+
+    let runner_script = b"#!/bin/sh
+echo \"CMD:$*\"
+echo \"APP_ID=$GIZLET_APP_ID\"
+echo \"RUNNER_ROOT=$GIZLET_RUNNER_ROOT\"
+echo \"PAYLOAD_ROOT=${GIZLET_PAYLOAD_ROOT:-none}\"
+echo \"RUNTIME_1=$GIZLET_RUNTIME_1\"
+echo \"RUNTIMES_JSON=$GIZLET_RUNTIMES_JSON\"
+";
+    let make_runner = |ver: &str| {
+        let m = serde_json::json!({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.cli-runner", "name": "CLI Runner",
+            "version": ver, "runtime": 1, "target": target, "tier": "lite",
+            "entry": "bin/run-it", "rootfs": "runner.sqfs"
+        }).to_string();
+        make_gzl(&[
+            ("manifest.json", m.as_bytes(), 0o100644),
+            ("bin/run-it", runner_script, 0o100755),
+            ("runner.sqfs", b"sqsh", 0o100644),
+        ])
+    };
+    let runner_dev_1 = make_runner("1.0.0-dev.1");
+    let runner_dev_2 = make_runner("1.0.0-dev.2");
+    let runner_stable = make_runner("1.0.0");
+
+    let engine_gzl = make_gzl(&[
+        ("manifest.json", serde_json::json!({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.cli-engine", "name": "CLI Engine",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "rootfs": "engine.sqfs", "mount_names": ["clie"]
+        }).to_string().as_bytes(), 0o100644),
+        ("engine.sqfs", b"sqsh", 0o100644),
+    ]);
+
+    // A damaged runtime archive whose internal CHECKSUMS fails verification.
+    let bad_rt_gzl = {
+        let m = serde_json::json!({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.cli-bad", "name": "Bad RT",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "rootfs": "rt.sqfs"
+        }).to_string();
+        zip(&[
+            ("manifest.json", m.as_bytes(), 0o100644),
+            ("rt.sqfs", b"sqsh", 0o100644),
+            ("CHECKSUMS", format!("{}  manifest.json\n{}  rt.sqfs\n", sha(m.as_bytes()), "0".repeat(64)).as_bytes(), 0o100644),
+        ])
+    };
+
+    let make_app = |id: &str| make_gzl(&[
+        ("manifest.json", serde_json::json!({
+            "schema": 3, "kind": "app", "id": id, "name": id,
+            "category": "game", "platform": "portmaster",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "runner": "github.com/gizlet/cli-runner",
+            "runtimes": ["github.com/gizlet/cli-engine"],
+            "payload": "game.sqfs", "entry": "start.sh", "args": ["--fast", "--width=640"]
+        }).to_string().as_bytes(), 0o100644),
+        ("game.sqfs", b"sqsh", 0o100644),
+    ]);
+    let app_a_gzl = make_app("dev.example.cli-app");
+    let app_b_gzl = make_app("dev.example.cli-app-two");
+    let local_app_path = dir.0.join("app.gzl");
+    fs::write(&local_app_path, &app_a_gzl).unwrap();
+    let local_b_path = dir.0.join("app-b.gzl");
+    fs::write(&local_b_path, &app_b_gzl).unwrap();
+
+    let (origin, seen) = serve({
+        let runner_dev_1 = runner_dev_1.clone();
+        let runner_dev_2 = runner_dev_2.clone();
+        let runner_stable = runner_stable.clone();
+        let engine_gzl = engine_gzl.clone();
+        let bad_rt_gzl = bad_rt_gzl.clone();
+        let app_a_gzl = app_a_gzl.clone();
+        let target = target.clone();
+        move |req| {
+            let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
+            let pkg = |file: &str, bytes: &[u8]| serde_json::json!({
+                "file": file, "target": target, "tier": "lite",
+                "size": bytes.len(), "sha256": sha(bytes), "url": format!("https://gizlet.io/assets/{file}")
+            });
+            let rt_entry = |repo: &str, id: &str, ver: &str, file: &str, bytes: &[u8]| serde_json::json!({
+                "repo": repo, "repository_id": 200, "id": id, "version": ver, "tag": format!("v{ver}"),
+                "url": format!("https://gizlet.io/assets/{file}"), "sha256": sha(bytes), "size": bytes.len(),
+            });
+            match (req.method.as_str(), path) {
+                ("GET", "/assets/runner-dev1.gzl") => (200, runner_dev_1.clone()),
+                ("GET", "/assets/runner-dev2.gzl") => (200, runner_dev_2.clone()),
+                ("GET", "/assets/runner-stable.gzl") => (200, runner_stable.clone()),
+                ("GET", "/assets/engine.gzl") => (200, engine_gzl.clone()),
+                ("GET", "/assets/bad-rt.gzl") => (200, bad_rt_gzl.clone()),
+                ("GET", "/assets/app-a.gzl") => (200, app_a_gzl.clone()),
+                ("GET", "/api/v1/resolve") => {
+                    let repo = query.split("url=").nth(1).unwrap_or("").replace("%2F", "/");
+                    (200, serde_json::json!({ "repo": repo }).to_string().into_bytes())
+                }
+                ("GET", "/api/v1/gizlets/github.com/gizlet/broken-app/install") => (200, serde_json::json!({
+                    "repo": "github.com/gizlet/broken-app", "repository_id": 199, "id": "dev.example.broken",
+                    "name": "Broken", "kind": "app", "category": "game", "version": "1.0.0", "tag": "v1.0.0",
+                    "package": pkg("app-a.gzl", &app_a_gzl),
+                    "runtimes": [
+                        rt_entry("github.com/gizlet/cli-runner", "io.gizlet.cli-runner", "1.0.0", "runner-stable.gzl", &runner_stable),
+                        rt_entry("github.com/gizlet/cli-bad", "io.gizlet.cli-bad", "1.0.0", "bad-rt.gzl", &bad_rt_gzl),
+                    ]
+                }).to_string().into_bytes()),
+                ("GET", "/api/v1/gizlets/github.com/gizlet/cli-runner/install") => {
+                    if !query.contains("channel=dev") {
+                        return (404, serde_json::json!({"error":{"code":"not_found","message":"no stable release"}}).to_string().into_bytes());
+                    }
+                    (200, serde_json::json!({
+                        "repo": "github.com/gizlet/cli-runner", "repository_id": 201, "id": "io.gizlet.cli-runner",
+                        "name": "CLI Runner", "kind": "runtime", "category": null, "version": "1.0.0-dev.1", "tag": "v1.0.0-dev.1",
+                        "package": pkg("runner-dev1.gzl", &runner_dev_1),
+                    }).to_string().into_bytes())
+                }
+                ("GET", "/api/v1/gizlets/github.com/gizlet/cli-engine/install") => (200, serde_json::json!({
+                    "repo": "github.com/gizlet/cli-engine", "repository_id": 202, "id": "io.gizlet.cli-engine",
+                    "name": "CLI Engine", "kind": "runtime", "category": null, "version": "1.0.0", "tag": "v1.0.0",
+                    "package": pkg("engine.gzl", &engine_gzl),
+                }).to_string().into_bytes()),
+                ("POST", "/api/v1/updates") => {
+                    let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                    let gizlets: Vec<_> = body["installed"].as_array().unwrap().iter().map(|one| {
+                        if one["id"] == "io.gizlet.cli-runner" && one["channel"] == "dev" && one["version"] == "1.0.0-dev.1" {
+                            serde_json::json!({
+                                "repo": one["repo"], "repository_id": 201, "id": "io.gizlet.cli-runner",
+                                "installed": "1.0.0-dev.1", "status": "update", "version": "1.0.0-dev.2", "tag": "v1.0.0-dev.2",
+                                "kind": "runtime", "name": "CLI Runner", "channel": "dev",
+                                "package": pkg("runner-dev2.gzl", &runner_dev_2),
+                            })
+                        } else {
+                            serde_json::json!({ "repo": one["repo"], "repository_id": one["repository_id"], "id": one["id"], "installed": one["version"], "status": "current", "version": one["version"] })
+                        }
+                    }).collect();
+                    (200, serde_json::json!({ "gizlets": gizlets }).to_string().into_bytes())
+                }
+                _ => (404, serde_json::json!({"error":{"code":"not_found","message":"not found"}}).to_string().into_bytes()),
+            }
+        }
+    });
+
+    // 1. Atomic abort on bad runtime checksum inside Store install leaves zero runtimes & zero apps.
+    let fail = cli(&prefix, &origin, &["store", "install", "https://github.com/gizlet/broken-app"]);
+    assert!(!fail.status.success());
+    assert!(!prefix.join("device/packages/runtimes/io.gizlet.cli-runner").exists());
+    assert!(!prefix.join("device/packages/apps/dev.example.broken").exists());
+
+    // 2. Local `.gzl` with `--dev` resolves & installs runtimes from Store `&channel=dev`, recording origin.json.
+    ok(cli(&prefix, &origin, &["store", "install", local_app_path.to_str().unwrap(), "--dev"]));
+    assert!(seen.lock().unwrap().iter().any(|s| s.path.contains("/api/v1/gizlets/github.com/gizlet/cli-runner/install") && s.path.contains("channel=dev")));
+    assert!(prefix.join("device/packages/runtimes/io.gizlet.cli-runner/origin.json").is_file());
+    assert!(prefix.join("device/packages/runtimes/io.gizlet.cli-engine/origin.json").is_file());
+
+    // 3. Second local `.gzl` (no `--dev`) reuses already-installed dev runtime without querying stable!
+    let before = seen.lock().unwrap().len();
+    ok(cli(&prefix, &origin, &["install", local_b_path.to_str().unwrap()]));
+    assert!(seen.lock().unwrap()[before..].iter().all(|s| !s.path.contains("/install")));
+
+    // 4. `store updates` & `store upgrade` sees and upgrades installed runtime via its `origin.json`.
+    let upd_list = ok(cli(&prefix, &origin, &["store", "updates"]));
+    assert!(upd_list.contains("io.gizlet.cli-runner\t1.0.0-dev.1 -> 1.0.0-dev.2"), "{upd_list}");
+    let req_body = seen.lock().unwrap().iter().rev().find(|s| s.path == "/api/v1/updates").unwrap().body.clone();
+    assert!(req_body.contains("\"io.gizlet.cli-runner\"") && req_body.contains("\"dev\""));
+    ok(cli(&prefix, &origin, &["store", "upgrade", "io.gizlet.cli-runner"]));
+
+    // 5. `gizlet run` executes runner entry with `run --dir=... --entry=... --save=... -- <args>` and env vars.
+    let run_out = ok(cli(&prefix, &origin, &["run", "dev.example.cli-app"]));
+    assert!(run_out.contains("CMD:run --dir="), "{run_out}");
+    assert!(run_out.contains("--entry=start.sh --save="), "{run_out}");
+    assert!(run_out.contains("-- --fast --width=640"), "{run_out}");
+    assert!(run_out.contains("APP_ID=dev.example.cli-app"), "{run_out}");
+    assert!(run_out.contains("io.gizlet.cli-runner"), "{run_out}");
+    assert!(run_out.contains("payload-"), "{run_out}");
+    assert!(run_out.contains("\"mount_names\":[\"clie\"]"), "{run_out}");
+
+    // 6. `gizlet remove` refuses while referenced; uninstalling app-a keeps both; uninstalling app-b GCs both.
+    assert!(!cli(&prefix, &origin, &["remove", "io.gizlet.cli-runner"]).status.success());
+    ok(cli(&prefix, &origin, &["uninstall", "dev.example.cli-app"]));
+    assert!(prefix.join("device/packages/runtimes/io.gizlet.cli-runner").is_dir());
+    ok(cli(&prefix, &origin, &["uninstall", "dev.example.cli-app-two"]));
+    assert!(!prefix.join("device/packages/runtimes/io.gizlet.cli-runner").exists());
+    assert!(!prefix.join("device/packages/runtimes/io.gizlet.cli-engine").exists());
+}

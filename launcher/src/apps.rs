@@ -99,7 +99,8 @@ pub fn runs_here(target: &str, device: &str) -> bool {
 }
 
 /// What a package is, from its manifest: schema 1 (or no `schema`) is always
-/// an app; schema 2 names `app` or `service` in `kind`.
+/// an app; schema 2 names `app` or `service` in `kind`; schema 3 also allows
+/// `runtime` packages and runner/payload/platform fields.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, serde::Serialize)]
 pub enum Kind {
     /// A foreground program, games included: it is shown on the shelf and takes the screen.
@@ -107,6 +108,13 @@ pub enum Kind {
     /// A background program with no screen: installed under `services/` and
     /// run by the system's service manager, never from the shelf.
     Service,
+    /// A shared runtime or runner package: installed under `packages/runtimes/`
+    /// across all profiles and never shown on the Games/Apps/Services shelves.
+    Runtime,
+}
+
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -122,6 +130,7 @@ pub struct Manifest {
     pub version: String,
     pub tier: String,
     pub target: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub entry: String,
     /// A service's settings program: a full-screen program, run like an app, that configures the service.
     pub settings: Option<String>,
@@ -135,13 +144,30 @@ pub struct Manifest {
     /// How much memory the app needs: `heavy` ends the app playing in the
     /// background before it starts. Other values mean nothing yet.
     pub memory_tier: Option<String>,
-    /// An app's own root filesystem: a SquashFS image in the package, which
-    /// `gizlet run` mounts read-only at `/run/gizlet-rootfs/<id>` (`GIZLET_ROOTFS`).
+    /// An app's or runtime's own root filesystem: a SquashFS image in the package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs: Option<String>,
     /// The kernel capabilities a service needs, each one of [`CAPABILITIES`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Schema 3 runner package reference (`repo` or `id`) that executes the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    /// Schema 3 shared runtime dependencies (`repo` or `id`) mounted for the app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<String>,
+    /// Schema 3 static arguments forwarded to the runner after `--`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Schema 3 single-filename SquashFS payload image inside the app package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
+    /// Schema 3 mount identifiers exported in `GIZLET_RUNTIMES_JSON`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_names: Vec<String>,
+    /// Schema 3 game platform (`native`, `portmaster`, `nes`, `snes`, `gb`, `gba`, `pce`, `wswan`, `psp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
 }
 
 /// The capabilities a service may declare: networking only.
@@ -163,18 +189,42 @@ impl Manifest {
 
     fn validate(self) -> Result<Manifest, String> {
         match (self.schema.unwrap_or(1), self.declared_kind.as_deref()) {
-            (1, None | Some("app")) | (2, Some("app" | "service")) => {}
+            (1, None | Some("app"))
+            | (2, Some("app" | "service"))
+            | (3, Some("app" | "service" | "runtime")) => {}
             (1, Some(kind)) => return Err(format!("manifest schema 1 is always an app, but it has kind {kind:?}")),
             (2, None) => return Err("manifest schema 2 must name its kind (app or service)".into()),
-            (2, Some(kind)) => return Err(format!("unsupported package kind {kind:?}")),
+            (3, None) => return Err("manifest schema 3 must name its kind (app, service, or runtime)".into()),
+            (2 | 3, Some(kind)) => return Err(format!("unsupported package kind {kind:?}")),
             (schema, _) => return Err(format!("unsupported manifest schema {schema}")),
         }
         if let Some(runtime) = self.runtime.filter(|&runtime| runtime != 1) {
             return Err(format!("unsupported Gizlet runtime {runtime}"));
         }
-        for (field, value) in [("name", &self.name), ("version", &self.version), ("entry", &self.entry)] {
+        for (field, value) in [("name", &self.name), ("version", &self.version)] {
             if value.trim().is_empty() {
                 return Err(format!("manifest has no {field}"));
+            }
+        }
+        let kind = self.kind();
+        if kind == Kind::Runtime {
+            if self.rootfs.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                return Err(format!("{} is a runtime and must declare rootfs", self.id));
+            }
+            if !self.entry.is_empty() {
+                if self.entry.trim().is_empty() {
+                    return Err("manifest has no entry".into());
+                }
+                if let Some(problem) = name_problem(&self.entry) {
+                    return Err(format!("entry {:?} {problem}", self.entry));
+                }
+            }
+        } else {
+            if self.entry.trim().is_empty() {
+                return Err("manifest has no entry".into());
+            }
+            if let Some(problem) = name_problem(&self.entry) {
+                return Err(format!("entry {:?} {problem}", self.entry));
             }
         }
         if !is_valid_id(&self.id) {
@@ -189,28 +239,54 @@ impl Manifest {
         if self.target.split('-').count() < 3 {
             return Err(format!("target {:?} is not a target triple", self.target));
         }
-        for (field, path) in [("entry", Some(&self.entry)), ("settings", self.settings.as_ref()), ("icon", self.icon.as_ref())] {
+        for (field, path) in [("settings", self.settings.as_ref()), ("icon", self.icon.as_ref())] {
             if let Some(path) = path {
                 if let Some(problem) = name_problem(path) {
                     return Err(format!("{field} {path:?} {problem}"));
                 }
             }
         }
+        if let Some(payload) = &self.payload {
+            if kind != Kind::App {
+                return Err(format!("{} is {}, which cannot declare payload", self.id, kind_word(kind)));
+            }
+            if let Some(problem) = single_filename_problem(payload) {
+                return Err(format!("payload {payload:?} {problem}"));
+            }
+        }
+        for name in &self.mount_names {
+            if let Some(problem) = single_filename_problem(name) {
+                return Err(format!("mount_names entry {name:?} {problem}"));
+            }
+        }
+        if let Some(runner) = &self.runner {
+            if let Some(problem) = dep_problem(runner) {
+                return Err(format!("runner {runner:?} {problem}"));
+            }
+        }
+        for dep in &self.runtimes {
+            if let Some(problem) = dep_problem(dep) {
+                return Err(format!("runtime dependency {dep:?} {problem}"));
+            }
+        }
         Ok(self)
     }
 
     /// Why the package's `rootfs` or `capabilities` cannot be installed: an
-    /// app's `rootfs` must be a SquashFS image file in the package, under a
-    /// relative path; a service may declare only the capabilities of
+    /// app's or runtime's `rootfs` must be a SquashFS image file in the package,
+    /// under a relative path; a service may declare only the capabilities of
     /// [`CAPABILITIES`], each once. Neither belongs to the other kind.
     /// `dir` is the unpacked package, when there is one to look in.
     pub fn privilege_problem(&self, dir: Option<&Path>) -> Option<String> {
         self.rootfs_problem(dir).or_else(|| self.capabilities_problem())
     }
 
-    /// Why the package's `rootfs` cannot be mounted; see [`Manifest::privilege_problem`].
+    /// Why the package's `rootfs` or `payload` cannot be mounted; see [`Manifest::privilege_problem`].
     pub fn rootfs_problem(&self, dir: Option<&Path>) -> Option<String> {
         let id = &self.id;
+        if self.kind() == Kind::Runtime && self.rootfs.as_deref().is_none_or(|r| r.trim().is_empty()) {
+            return Some(format!("{id} is a runtime, which must declare its root filesystem (rootfs)"));
+        }
         if let Some(rootfs) = &self.rootfs {
             if self.kind() == Kind::Service {
                 return Some(format!("{id} is a service, which cannot have its own root filesystem (rootfs)"));
@@ -224,14 +300,27 @@ impl Manifest {
                 }
             }
         }
+        if let Some(payload) = &self.payload {
+            if self.kind() != Kind::App {
+                return Some(format!("{id} is {}, which cannot declare payload", kind_word(self.kind())));
+            }
+            if let Some(problem) = single_filename_problem(payload) {
+                return Some(format!("{id}'s payload {payload:?} {problem}"));
+            }
+            if let Some(dir) = dir {
+                if !fs::symlink_metadata(dir.join(payload)).is_ok_and(|m| m.file_type().is_file()) {
+                    return Some(format!("{id}'s payload {payload:?} is not a file in the package"));
+                }
+            }
+        }
         None
     }
 
     /// Why the package's `capabilities` cannot be given; see [`Manifest::privilege_problem`].
     pub fn capabilities_problem(&self) -> Option<String> {
         let id = &self.id;
-        if !self.capabilities.is_empty() && self.kind() == Kind::App {
-            return Some(format!("{id} is an app; only services may declare capabilities"));
+        if !self.capabilities.is_empty() && self.kind() != Kind::Service {
+            return Some(format!("{id} is {}; only services may declare capabilities", kind_word(self.kind())));
         }
         let mut seen = BTreeSet::new();
         for capability in &self.capabilities {
@@ -252,6 +341,7 @@ impl Manifest {
     pub fn kind(&self) -> Kind {
         match self.declared_kind.as_deref() {
             Some("service") => Kind::Service,
+            Some("runtime") => Kind::Runtime,
             _ => Kind::App,
         }
     }
@@ -277,16 +367,21 @@ impl Manifest {
 }
 
 /// Why a manifest's package cannot run as an app.
-/// `an app` or `a service`.
+/// `an app`, `a service` or `a runtime`.
 pub fn kind_word(kind: Kind) -> &'static str {
     match kind {
         Kind::App => "an app",
         Kind::Service => "a service",
+        Kind::Runtime => "a runtime",
     }
 }
 
 pub fn not_an_app(manifest: &Manifest) -> String {
-    format!("{0} is a service, not an app; start it with `gizlet service start {0}`", manifest.id)
+    match manifest.kind() {
+        Kind::Service => format!("{0} is a service, not an app; start it with `gizlet service start {0}`", manifest.id),
+        Kind::Runtime => format!("{0} is a runtime, not an app; it cannot run directly", manifest.id),
+        Kind::App => format!("{0} is not an app", manifest.id),
+    }
 }
 
 /// The bytes of every file under `dir`, links not followed. What cannot be read counts nothing.
@@ -314,6 +409,32 @@ pub fn is_valid_id(id: &str) -> bool {
         && parts.iter().all(|p| {
             !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
         })
+}
+
+fn single_filename_problem(name: &str) -> Option<&'static str> {
+    if let Some(problem) = name_problem(name) {
+        return Some(problem);
+    }
+    if name.contains('/') {
+        return Some("must be a single filename");
+    }
+    None
+}
+
+fn dep_problem(dep: &str) -> Option<&'static str> {
+    if dep.trim().is_empty() {
+        return Some("is empty");
+    }
+    if is_valid_id(dep) || crate::store::is_repo(dep) {
+        return None;
+    }
+    if dep.starts_with('/') || dep.contains(['\\', '\0', '?', '#']) {
+        return Some("is not a valid runtime reference");
+    }
+    if dep.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return Some("has an empty, . or .. part");
+    }
+    None
 }
 
 /// Why `name` is not a canonical relative path: `/`-separated, no empty, `.` or `..` parts.
@@ -375,6 +496,15 @@ fn dir_stamp(path: &Path) -> Option<((u64, u32), u64)> {
 /// Which version of a file an icon was loaded from: an update or a
 /// reinstall writes a new file, with another time or size.
 pub type FileId = (SystemTime, u64);
+
+/// Summary of an installed runtime package for Settings -> Storage inspection.
+#[derive(Clone, Debug)]
+pub struct RuntimeUsage {
+    pub package: App,
+    pub size: u64,
+    pub repo: Option<String>,
+    pub dependents: Vec<String>,
+}
 
 /// An installed package: an app, or a service under `services/`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -469,6 +599,233 @@ impl Library {
         self.device_dir().join("packages/apps")
     }
 
+    pub fn runtimes_dir(&self) -> PathBuf {
+        self.device_dir().join("packages/runtimes")
+    }
+
+    pub fn runtime_origin_path(&self, id: &str) -> PathBuf {
+        self.runtimes_dir().join(id).join("origin.json")
+    }
+
+    /// Reads the Store repository recorded in `<runtimes>/<id>/origin.json`, if present.
+    pub fn runtime_origin_repo(&self, id: &str) -> Option<String> {
+        #[derive(Deserialize)]
+        struct RuntimeOriginRepo {
+            repo: String,
+        }
+        let bytes = fs::read(self.runtime_origin_path(id)).ok()?;
+        let parsed: RuntimeOriginRepo = serde_json::from_slice(&bytes).ok()?;
+        (!parsed.repo.trim().is_empty()).then_some(parsed.repo)
+    }
+
+    /// Installed runtime packages under `packages/runtimes/`, sorted by ID.
+    pub fn runtimes(&self) -> Vec<App> {
+        let root = self.runtimes_dir();
+        let Ok(entries) = fs::read_dir(&root) else { return Vec::new() };
+        let mut found: Vec<App> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || !is_valid_id(&name) || !e.file_type().is_ok_and(|t| t.is_dir()) {
+                    return None;
+                }
+                let rt = self.load(&e.path()).ok()?;
+                (rt.manifest.kind() == Kind::Runtime && rt.manifest.id == name).then_some(rt)
+            })
+            .collect();
+        found.sort_by(|a, b| a.id().cmp(b.id()));
+        found
+    }
+
+    /// Loads an installed runtime package by ID.
+    pub fn find_runtime(&self, id: &str) -> Result<App, String> {
+        if !is_valid_id(id) {
+            return Err(format!("{id:?} is not a runtime ID"));
+        }
+        let dir = self.runtimes_dir().join(id);
+        let rt = self.load(&dir)?;
+        if rt.manifest.kind() != Kind::Runtime {
+            return Err(format!("{id} is {}, not a runtime", kind_word(rt.manifest.kind())));
+        }
+        Ok(rt)
+    }
+
+    /// Resolves a `runner` or `runtimes` dependency string (`id` or `origin.json` `repo`)
+    /// to its installed package under `packages/runtimes/`.
+    pub fn resolve_runtime(&self, spec: &str) -> Result<App, String> {
+        for rt in self.runtimes() {
+            if rt.id() == spec {
+                return Ok(rt);
+            }
+            if self.runtime_origin_repo(rt.id()).is_some_and(|repo| repo.eq_ignore_ascii_case(spec)) {
+                return Ok(rt);
+            }
+        }
+        Err(format!("missing runtime dependency {spec}"))
+    }
+
+    fn runtime_matches_spec(&self, rt: &App, spec: &str) -> bool {
+        rt.id() == spec || self.runtime_origin_repo(rt.id()).is_some_and(|repo| repo.eq_ignore_ascii_case(spec))
+    }
+
+    /// Installed app IDs (and services, if any) that reference the runtime `runtime_id`.
+    pub fn runtime_dependents(&self, runtime_id: &str) -> Vec<String> {
+        let Ok(rt) = self.find_runtime(runtime_id) else { return Vec::new() };
+        let origin_repo = self.runtime_origin_repo(runtime_id);
+        let all_runtimes = self.runtimes();
+        let mut active: BTreeSet<String> = BTreeSet::new();
+        let mut direct_for_target = Vec::new();
+        let services: Vec<App> = self.services().unwrap_or_default().into_iter().map(|s| s.package).collect();
+        for pkg in self.scan().into_iter().chain(services) {
+            let mut hits_target = false;
+            for dep in pkg.manifest.runner.iter().chain(&pkg.manifest.runtimes) {
+                if dep == runtime_id || origin_repo.as_ref().is_some_and(|r| r.eq_ignore_ascii_case(dep)) {
+                    hits_target = true;
+                }
+                for cand in &all_runtimes {
+                    if self.runtime_matches_spec(cand, dep) {
+                        active.insert(cand.id().to_owned());
+                    }
+                }
+            }
+            if hits_target {
+                direct_for_target.push(pkg.id().to_owned());
+            }
+        }
+        // Transitive runtime references from other reachable runtimes keep `runtime_id` referenced too.
+        let mut queue: Vec<String> = active.iter().cloned().collect();
+        while let Some(id) = queue.pop() {
+            if let Some(pkg) = all_runtimes.iter().find(|r| r.id() == id) {
+                for dep in pkg.manifest.runner.iter().chain(&pkg.manifest.runtimes) {
+                    if dep == rt.id() || origin_repo.as_ref().is_some_and(|r| r.eq_ignore_ascii_case(dep)) {
+                        if !direct_for_target.contains(&id) {
+                            direct_for_target.push(id.clone());
+                        }
+                    }
+                    for cand in &all_runtimes {
+                        if self.runtime_matches_spec(cand, dep) && active.insert(cand.id().to_owned()) {
+                            queue.push(cand.id().to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        direct_for_target.sort();
+        direct_for_target.dedup();
+        direct_for_target
+    }
+
+    /// Resolves `app`'s `runner` package and deduplicated `runtimes` packages in declaration order,
+    /// validating each runtime's `rootfs`.
+    pub fn resolve_runner_deps(&self, app: &App) -> Result<(App, Vec<App>), String> {
+        let Some(runner_spec) = app.manifest.runner.as_deref() else {
+            return Err(format!("{} does not declare a runner", app.id()));
+        };
+        let runner = self.resolve_runtime(runner_spec)?;
+        if runner.manifest.entry.trim().is_empty() {
+            return Err(format!("runner {} declares no entry", runner.id()));
+        }
+        if let Some(problem) = runner.manifest.rootfs_problem(Some(&runner.dir)) {
+            return Err(problem);
+        }
+        let mut deps = Vec::new();
+        let mut seen = BTreeSet::new();
+        for spec in app.manifest.runtimes.iter().chain(&runner.manifest.runtimes) {
+            let rt = self.resolve_runtime(spec)?;
+            if let Some(problem) = rt.manifest.rootfs_problem(Some(&rt.dir)) {
+                return Err(problem);
+            }
+            if seen.insert(rt.id().to_owned()) {
+                deps.push(rt);
+            }
+        }
+        Ok((runner, deps))
+    }
+
+    /// Removes unreferenced, unmounted runtimes under `packages/runtimes/` under the library lock.
+    pub fn gc_runtimes(&self) -> Vec<String> {
+        let Some(_lock) = self.lock(true) else { return Vec::new() };
+        self.recover();
+        self.gc_runtimes_locked()
+    }
+
+    fn gc_runtimes_locked(&self) -> Vec<String> {
+        let root = self.runtimes_dir();
+        if !root.is_dir() {
+            return Vec::new();
+        }
+        let all_runtimes = self.runtimes();
+        if all_runtimes.is_empty() {
+            return Vec::new();
+        }
+        let mut referenced: BTreeSet<String> = BTreeSet::new();
+        let services: Vec<App> = self.services().unwrap_or_default().into_iter().map(|s| s.package).collect();
+        let mut frontier: Vec<App> = Vec::new();
+        for pkg in self.scan().into_iter().chain(services) {
+            for dep in pkg.manifest.runner.iter().chain(&pkg.manifest.runtimes) {
+                for rt in &all_runtimes {
+                    if self.runtime_matches_spec(rt, dep) && referenced.insert(rt.id().to_owned()) {
+                        frontier.push(rt.clone());
+                    }
+                }
+            }
+        }
+        while let Some(pkg) = frontier.pop() {
+            for dep in pkg.manifest.runner.iter().chain(&pkg.manifest.runtimes) {
+                for rt in &all_runtimes {
+                    if self.runtime_matches_spec(rt, dep) && referenced.insert(rt.id().to_owned()) {
+                        frontier.push(rt.clone());
+                    }
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for rt in all_runtimes {
+            let id = rt.id().to_owned();
+            if referenced.contains(&id) || crate::layout::is_runtime_mounted(&id) {
+                continue;
+            }
+            let Ok(_unused) = self.not_running(&root, &id) else { continue };
+            let trash = root.join(format!(".remove-{}-{}", id, std::process::id()));
+            if fs::rename(&rt.dir, &trash).is_ok() {
+                let _ = crate::sync_dir(&root);
+                let _ = fs::remove_dir_all(&trash);
+                let _ = crate::sync_dir(&root);
+                removed.push(id);
+            }
+        }
+        removed
+    }
+
+    /// Installed runtimes together with size on disk, Store repo (if any), and referencing apps.
+    pub fn scan_runtimes(&self) -> Vec<RuntimeUsage> {
+        let runtimes = self.runtimes();
+        if runtimes.is_empty() {
+            return Vec::new();
+        }
+        let repos: Vec<Option<String>> = runtimes.iter().map(|rt| self.runtime_origin_repo(rt.id())).collect();
+        let services: Vec<App> = self.services().unwrap_or_default().into_iter().map(|s| s.package).collect();
+        let packages: Vec<App> = self.scan().into_iter().chain(services).collect();
+        let mut out = Vec::with_capacity(runtimes.len());
+        for (i, rt) in runtimes.into_iter().enumerate() {
+            let repo = repos[i].clone();
+            let mut dependents = Vec::new();
+            for pkg in &packages {
+                let hits = pkg.manifest.runner.iter().chain(&pkg.manifest.runtimes).any(|dep| {
+                    dep == rt.id() || repo.as_ref().is_some_and(|r| r.eq_ignore_ascii_case(dep))
+                });
+                if hits {
+                    dependents.push(pkg.id().to_owned());
+                }
+            }
+            dependents.sort();
+            dependents.dedup();
+            let size = disk_size(&rt.dir);
+            out.push(RuntimeUsage { package: rt, size, repo, dependents });
+        }
+        out
+    }
+
     /// The app's own files in the current profile (`GIZLET_SAVE_DIR`).
     pub fn saves(&self, id: &str) -> PathBuf {
         self.profile.join("apps").join(id)
@@ -552,6 +909,11 @@ impl Library {
     /// Changes when an app is installed or removed.
     pub fn stamp(&self) -> Option<SystemTime> {
         fs::metadata(self.apps_dir()).and_then(|m| m.modified()).ok()
+    }
+
+    /// Changes when a runtime package is installed, updated, or garbage-collected.
+    pub fn runtimes_stamp(&self) -> Option<SystemTime> {
+        fs::metadata(self.runtimes_dir()).and_then(|m| m.modified()).ok()
     }
 
     /// Installed apps, most recently played first, then most recently installed.
@@ -711,7 +1073,7 @@ impl Library {
         self.find(id)
     }
 
-    /// The installed app or service `id`, without recovery or the lock.
+    /// The installed app, service or runtime `id`, without recovery or the lock.
     fn find(&self, id: &str) -> Result<App, String> {
         if !is_valid_id(id) {
             return Err(format!("{id:?} is not an app ID"));
@@ -722,6 +1084,9 @@ impl Library {
         }
         if self.services_dir().join(id).is_dir() {
             return self.find_service(id);
+        }
+        if self.runtimes_dir().join(id).is_dir() {
+            return self.find_runtime(id);
         }
         Err(format!("{id} is not installed"))
     }
@@ -792,7 +1157,7 @@ impl Library {
     /// back (see [`Library::restore_service`]), and the leftovers of an
     /// interrupted service uninstall are deleted.
     pub(crate) fn recover(&self) {
-        for root in [self.apps_dir(), self.services_dir()] {
+        for root in [self.apps_dir(), self.services_dir(), self.runtimes_dir()] {
             let Ok(entries) = fs::read_dir(&root) else { continue };
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
@@ -800,13 +1165,15 @@ impl Library {
                     let _ = fs::remove_dir_all(e.path());
                     continue;
                 }
-                if let Some(id) = name.strip_prefix(".uninstall-").filter(|id| is_valid_id(id)) {
-                    let _ = self.finish_uninstall(id, None);
-                    continue;
-                }
-                if let Some(id) = name.strip_prefix(".new-").filter(|id| is_valid_id(id)) {
-                    self.drop_unconfirmed(id);
-                    continue;
+                if root == self.services_dir() {
+                    if let Some(id) = name.strip_prefix(".uninstall-").filter(|id| is_valid_id(id)) {
+                        let _ = self.finish_uninstall(id, None);
+                        continue;
+                    }
+                    if let Some(id) = name.strip_prefix(".new-").filter(|id| is_valid_id(id)) {
+                        self.drop_unconfirmed(id);
+                        continue;
+                    }
                 }
                 let Some(id) = name.strip_prefix(".old-").filter(|id| is_valid_id(id)) else { continue };
                 if root == self.services_dir() {
@@ -843,6 +1210,9 @@ impl Library {
         if !self.apps_dir().join(id).is_dir() {
             if let Ok(service) = self.find_service(id) {
                 return Err(not_an_app(&service.manifest));
+            }
+            if let Ok(runtime) = self.find_runtime(id) {
+                return Err(not_an_app(&runtime.manifest));
             }
         }
         let running = self.hold_running(&self.apps_dir(), id).map_err(|e| format!("cannot mark {id} running: {e}"))?;
@@ -885,7 +1255,18 @@ impl Library {
         self.apps_dir().join(id).is_dir() && self.not_running(&self.apps_dir(), id).is_err()
     }
 
-    fn install_staged(&self, package: &Path, staging: &Path, expected: Option<(&str, Kind)>) -> Result<App, String> {
+    /// Unpacks and verifies a `.gzl` package (CHECKSUMS, manifest, target, tier, privileges)
+    /// without modifying installed packages.
+    pub fn verify_package(&self, package: &Path, expected_id: &str, expected_kind: Kind) -> Result<Manifest, String> {
+        let _lock = self.lock_waiting()?;
+        let staging = self.apps_dir().join(format!(".install-verify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&staging);
+        let result = self.verify_staged(package, &staging, Some((expected_id, expected_kind)));
+        let _ = fs::remove_dir_all(&staging);
+        result
+    }
+
+    fn verify_staged(&self, package: &Path, staging: &Path, expected: Option<(&str, Kind)>) -> Result<Manifest, String> {
         let manifest = unpack(package, staging)?;
         if let Some((id, kind)) = expected {
             if manifest.id != id {
@@ -908,20 +1289,12 @@ impl Library {
         if let Some(problem) = manifest.privilege_problem(Some(staging)) {
             return Err(problem);
         }
-        // Its user, before anything could run it: an ID keeps its UID for good.
-        if crate::accounts::enforced() {
-            self.package_uid(&manifest.id)?;
-        }
-        if manifest.kind() == Kind::Service {
-            return self.install_service(&manifest, staging);
-        }
-        if self.services_dir().join(&manifest.id).exists() {
-            return Err(format!("{} is installed as a service; uninstall it first", manifest.id));
-        }
-        let _not_running = self.not_running(&self.apps_dir(), &manifest.id)?;
-        let dest = self.apps_dir().join(&manifest.id);
-        // A fixed name, so the next scan or install restores it if this one is cut short.
-        let old = self.backup_in(&self.apps_dir(), &manifest.id);
+        Ok(manifest)
+    }
+
+    fn swap_staged(&self, staging: &Path, root: &Path, id: &str) -> Result<App, String> {
+        let dest = root.join(id);
+        let old = self.backup_in(root, id);
         let had_old = dest.exists();
         if had_old {
             fs::rename(&dest, &old).map_err(|e| format!("{}: {e}", dest.display()))?;
@@ -932,17 +1305,52 @@ impl Library {
             }
             return Err(format!("{}: {e}", dest.display()));
         }
-        let _ = crate::sync_dir(&self.apps_dir());
+        let _ = crate::sync_dir(root);
         if had_old {
             let _ = fs::remove_dir_all(&old);
-            let _ = crate::sync_dir(&self.apps_dir());
+            let _ = crate::sync_dir(root);
         }
         self.load(&dest)
     }
 
-    /// Removes the installed app or service. What each profile keeps of it,
+    fn install_staged(&self, package: &Path, staging: &Path, expected: Option<(&str, Kind)>) -> Result<App, String> {
+        let manifest = self.verify_staged(package, staging, expected)?;
+        // Its user, before anything could run it: an ID keeps its UID for good. Runtimes have no user.
+        if crate::accounts::enforced() && manifest.kind() != Kind::Runtime {
+            self.package_uid(&manifest.id)?;
+        }
+        if manifest.kind() == Kind::Service {
+            return self.install_service(&manifest, staging);
+        }
+        if manifest.kind() == Kind::Runtime {
+            if self.apps_dir().join(&manifest.id).exists() {
+                return Err(format!("{} is installed as an app; uninstall it first", manifest.id));
+            }
+            if self.services_dir().join(&manifest.id).exists() {
+                return Err(format!("{} is installed as a service; uninstall it first", manifest.id));
+            }
+            let root = self.runtimes_dir();
+            self.package_folder(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+            if crate::layout::is_runtime_mounted(&manifest.id) {
+                return Err(format!("{} is mounted; quit any app using it first", manifest.id));
+            }
+            let _not_running = self.not_running(&root, &manifest.id)?;
+            return self.swap_staged(staging, &root, &manifest.id);
+        }
+        if self.services_dir().join(&manifest.id).exists() {
+            return Err(format!("{} is installed as a service; uninstall it first", manifest.id));
+        }
+        if self.runtimes_dir().join(&manifest.id).exists() {
+            return Err(format!("{} is installed as a runtime; uninstall it first", manifest.id));
+        }
+        let _not_running = self.not_running(&self.apps_dir(), &manifest.id)?;
+        self.swap_staged(staging, &self.apps_dir(), &manifest.id)
+    }
+
+    /// Removes the installed app, service or runtime. What each profile keeps of it,
     /// its saves or a service's state, stays for when it is installed again.
-    /// Returns what was removed.
+    /// Returns what was removed. Removing a runtime referenced by an app is refused;
+    /// removing an app garbage-collects unreferenced, unmounted runtimes.
     pub fn remove(&self, id: &str) -> Result<Kind, String> {
         let _lock = self.lock(true);
         // An earlier uninstall that stopped short: recovery finishes it, or this says why it cannot.
@@ -954,6 +1362,24 @@ impl Library {
         if self.is_service(id) {
             return self.remove_service(id, None).map(|()| Kind::Service);
         }
+        if is_valid_id(id) && self.runtimes_dir().join(id).is_dir() {
+            let deps = self.runtime_dependents(id);
+            if !deps.is_empty() {
+                return Err(format!("{id} is required by {}", deps.join(", ")));
+            }
+            if crate::layout::is_runtime_mounted(id) {
+                return Err(format!("{id} is currently mounted; quit any app using it first"));
+            }
+            let rt = self.find_runtime(id)?;
+            let not_running = self.not_running(&self.runtimes_dir(), id)?;
+            let trash = self.runtimes_dir().join(format!(".remove-{}-{}", id, std::process::id()));
+            fs::rename(&rt.dir, &trash).map_err(|e| format!("{}: {e}", rt.dir.display()))?;
+            let _ = crate::sync_dir(&self.runtimes_dir());
+            fs::remove_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
+            drop(not_running);
+            let _ = crate::sync_dir(&self.runtimes_dir());
+            return Ok(Kind::Runtime);
+        }
         let app = self.find(id)?;
         let not_running = self.not_running(&self.apps_dir(), id)?;
         let trash = self.apps_dir().join(format!(".remove-{}-{}", id, std::process::id()));
@@ -962,6 +1388,7 @@ impl Library {
         fs::remove_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
         drop(not_running);
         let _ = crate::sync_dir(&self.apps_dir());
+        self.gc_runtimes_locked();
         Ok(Kind::App)
     }
 
@@ -1284,19 +1711,25 @@ pub fn unpack(package: &Path, dest: &Path) -> Result<Manifest, String> {
 
     let text = fs::read_to_string(dest.join(MANIFEST)).map_err(|e| format!("{what}: {MANIFEST}: {e}"))?;
     let manifest = Manifest::parse(&text).map_err(|e| format!("{what}: {e}"))?;
-    let entry = dest.join(&manifest.entry);
-    if !entry.is_file() {
-        return Err(format!("{what} has no entry file {:?}", manifest.entry));
+    let kind = manifest.kind();
+    if !manifest.entry.is_empty() {
+        let entry = dest.join(&manifest.entry);
+        let must_exist = kind == Kind::Service || (kind == Kind::App && manifest.payload.is_none());
+        if must_exist && !entry.is_file() {
+            return Err(format!("{what} has no entry file {:?}", manifest.entry));
+        }
+        #[cfg(unix)]
+        if entry.is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", entry.display()))?;
+        }
     }
     #[cfg(unix)]
-    {
+    if kind == Kind::Service {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", entry.display()))?;
         // A service's settings program runs like its entry, whatever mode the zip recorded.
-        if manifest.kind() == Kind::Service {
-            if let Some(settings) = manifest.settings.as_ref().map(|s| dest.join(s)).filter(|p| p.is_file()) {
-                fs::set_permissions(&settings, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", settings.display()))?;
-            }
+        if let Some(settings) = manifest.settings.as_ref().map(|s| dest.join(s)).filter(|p| p.is_file()) {
+            fs::set_permissions(&settings, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", settings.display()))?;
         }
     }
     Ok(manifest)
@@ -1320,7 +1753,11 @@ fn package_dir(top: &Path, dir: &Path, made: &mut BTreeSet<PathBuf>) -> io::Resu
 /// Gizlet runtime 1 brings glibc's loader only, so a musl package's entry
 /// in `dir` must be static.
 fn loader_problem(m: &Manifest, dir: &Path) -> Option<String> {
-    (m.target.ends_with("-musl") && needs_loader(&dir.join(&m.entry)))
+    if m.entry.is_empty() {
+        return None;
+    }
+    let entry = dir.join(&m.entry);
+    (m.target.ends_with("-musl") && entry.is_file() && needs_loader(&entry))
         .then(|| format!("{} is a dynamically linked musl program; musl packages must be static", m.id))
 }
 
@@ -1366,6 +1803,116 @@ pub fn command(library: &Library, app: &App, lang: &str, swap_ab: bool, args: &[
         .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" });
     if let Some(user) = run_as {
         // The profile's shared home, as before: root's own is somewhere else (`accounts::ROOT_HOME`).
+        cmd.env("HOME", "/home");
+        library.run_unprivileged(&mut cmd, app.id(), user)?;
+    }
+    Ok(cmd)
+}
+
+/// Active Gizlet runtime 1 root on this system or prefix.
+pub fn runtime_1_root(library: &Library) -> PathBuf {
+    if let Some(path) = std::env::var_os("GIZLET_RUNNING_RUNTIME") {
+        return PathBuf::from(path);
+    }
+    let device = library.device_dir().join("runtime");
+    let mut candidates = Vec::new();
+    if cfg!(feature = "gizlet-os") {
+        candidates.push(PathBuf::from("/run/gizlet-ota-runtime"));
+    }
+    candidates.push(device.join("1-current"));
+    candidates.push(device.join("1"));
+    for root in candidates {
+        if root.join("bin/gizlet-run").is_file() || root.is_dir() {
+            return fs::canonicalize(&root).unwrap_or(root);
+        }
+    }
+    device.join("1")
+}
+
+/// One mounted runtime dependency passed into [`runner_command`].
+pub struct MountedRuntime<'a> {
+    pub package: &'a App,
+    pub mount_path: &'a Path,
+}
+
+/// Builds the command and Gizlet environment variables for an app that uses a
+/// Schema 3 `runner` package.
+#[allow(clippy::too_many_arguments)]
+pub fn runner_command(
+    library: &Library,
+    app: &App,
+    runner: &App,
+    runner_mount: &Path,
+    runtimes: &[MountedRuntime<'_>],
+    payload_mount: Option<&Path>,
+    lang: &str,
+    swap_ab: bool,
+    extra_args: &[String],
+    run_as: Option<&crate::accounts::Credentials>,
+) -> io::Result<std::process::Command> {
+    if runner.manifest.entry.trim().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("runner {} declares no entry", runner.id())));
+    }
+    let pkg_entry = runner.dir.join(&runner.manifest.entry);
+    let entry_path = if pkg_entry.is_file() {
+        pkg_entry
+    } else {
+        runner_mount.join(&runner.manifest.entry)
+    };
+    if !entry_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("runner entry {:?} not found in {} or {}", runner.manifest.entry, runner.dir.display(), runner_mount.display()),
+        ));
+    }
+
+    let saves = library.saves(app.id());
+    fs::create_dir_all(&saves)?;
+    if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
+        crate::layout::make_dir(&saves, user.uid, user.gid, 0o700)?;
+    }
+
+    #[derive(Serialize)]
+    struct RuntimeEnvEntry<'a> {
+        id: &'a str,
+        mount_names: &'a [String],
+        path: &'a Path,
+    }
+    let rt_entries: Vec<RuntimeEnvEntry<'_>> = runtimes
+        .iter()
+        .map(|rt| RuntimeEnvEntry { id: rt.package.id(), mount_names: &rt.package.manifest.mount_names, path: rt.mount_path })
+        .collect();
+    let runtimes_json = serde_json::to_string(&rt_entries).map_err(io::Error::other)?;
+    let app_or_payload_dir = payload_mount.unwrap_or(&app.dir);
+    let runtime_1 = runtime_1_root(library);
+
+    let mut cmd = entry_command(library, &entry_path)?;
+    let mut dir_arg = std::ffi::OsString::from("--dir=");
+    dir_arg.push(app_or_payload_dir);
+    let mut entry_arg = std::ffi::OsString::from("--entry=");
+    entry_arg.push(&app.manifest.entry);
+    let mut save_arg = std::ffi::OsString::from("--save=");
+    save_arg.push(&saves);
+    cmd.arg("run").arg(dir_arg).arg(entry_arg).arg(save_arg);
+    if !app.manifest.args.is_empty() || !extra_args.is_empty() {
+        cmd.arg("--").args(&app.manifest.args).args(extra_args);
+    }
+
+    cmd.current_dir(&app.dir)
+        .env("GIZLET_APP_ID", app.id())
+        .env("GIZLET_APP_DIR", &app.dir)
+        .env("GIZLET_SAVE_DIR", &saves)
+        .env("GIZLET_LANG", lang)
+        .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" })
+        .env("GIZLET_RUNTIME_1", &runtime_1)
+        .env("GIZLET_RUNNER_ROOT", runner_mount)
+        .env("GIZLET_RUNTIMES_JSON", &runtimes_json);
+    if let Some(payload) = payload_mount {
+        cmd.env("GIZLET_PAYLOAD_ROOT", payload);
+    } else {
+        cmd.env_remove("GIZLET_PAYLOAD_ROOT");
+    }
+    if let Some(user) = run_as {
         cmd.env("HOME", "/home");
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
@@ -1608,7 +2155,7 @@ pub(crate) mod tests {
         assert!(err(&manifest("dev.example.hello", "riscv64gc-unknown-linux-gnu"), &[]).contains("built for"));
         assert!(err(&manifest("Bad", &target), &[]).contains("reverse-DNS"));
         assert!(err("[]", &[]).contains("must be a JSON object"));
-        assert!(err(&manifest("dev.example.hello", &target).replace("\"schema\":1", "\"schema\":3"), &[]).contains("unsupported manifest schema 3"));
+        assert!(err(&manifest("dev.example.hello", &target).replace("\"schema\":1", "\"schema\":4"), &[]).contains("unsupported manifest schema 4"));
         assert!(err(&manifest("dev.example.hello", &target).replace("\"schema\":1", "\"schema\":2"), &[]).contains("must name its kind"));
         assert!(err(&manifest("dev.example.hello", &target).replace("\"runtime\":1", "\"runtime\":2"), &[]).contains("unsupported Gizlet runtime"));
         assert!(err(&manifest("dev.example.hello", &target).replace("bin/hello", "../x"), &[]).contains(".."));
@@ -1660,10 +2207,14 @@ pub(crate) mod tests {
         assert_eq!(kind(Some(1), Some("app")), Ok(Kind::App));
         assert_eq!(kind(Some(2), Some("app")), Ok(Kind::App));
         assert_eq!(kind(Some(2), Some("service")), Ok(Kind::Service));
+        assert_eq!(kind(Some(3), Some("app")), Ok(Kind::App));
+        assert_eq!(kind(Some(3), Some("service")), Ok(Kind::Service));
         assert!(kind(Some(1), Some("service")).unwrap_err().contains("schema 1 is always an app"));
         assert!(kind(Some(2), None).unwrap_err().contains("must name its kind"));
+        assert!(kind(Some(3), None).unwrap_err().contains("must name its kind"));
         assert!(kind(Some(2), Some("rom")).unwrap_err().contains("unsupported package kind \"rom\""));
-        assert!(kind(Some(3), Some("app")).unwrap_err().contains("unsupported manifest schema 3"));
+        assert!(kind(Some(3), Some("rom")).unwrap_err().contains("unsupported package kind \"rom\""));
+        assert!(kind(Some(4), Some("app")).unwrap_err().contains("unsupported manifest schema 4"));
     }
 
     #[test]
@@ -1936,5 +2487,160 @@ pub(crate) mod tests {
         assert!(runs_here("aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu"));
         assert!(!runs_here("x86_64-unknown-linux-musl", "aarch64-unknown-linux-gnu"));
         assert!(!runs_here("aarch64-unknown-linux-gnu", "aarch64-apple-darwin"));
+    }
+
+    #[test]
+    fn schema3_runtimes_and_runner_packages_install_and_gc() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp("schema3-runtime");
+        let lib = Library::new(dir.join("prefix"));
+        let target = device_target();
+
+        let rt_manifest = serde_json::json!({
+            "schema": 3,
+            "kind": "runtime",
+            "id": "io.gizlet.runtime-frt",
+            "name": "FRT Runtime",
+            "version": "1.0.0",
+            "runtime": 1,
+            "target": target,
+            "tier": "lite",
+            "rootfs": "runtime.sqfs",
+            "mount_names": ["frt"]
+        })
+        .to_string();
+        let rt_bad_no_rootfs = serde_json::json!({
+            "schema": 3,
+            "kind": "runtime",
+            "id": "io.gizlet.runtime-bad",
+            "name": "Bad Runtime",
+            "version": "1.0.0",
+            "runtime": 1,
+            "target": target,
+            "tier": "lite"
+        })
+        .to_string();
+        assert!(Manifest::parse(&rt_bad_no_rootfs).unwrap_err().contains("rootfs"));
+
+        let bad_payload = serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.bad", "name": "Bad",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "entry": "main.pck", "payload": "sub/game.sqfs"
+        })
+        .to_string();
+        assert!(Manifest::parse(&bad_payload).unwrap_err().contains("single filename"));
+
+        let bad_mount_name = serde_json::json!({
+            "schema": 3, "kind": "runtime", "id": "dev.example.rt", "name": "RT",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "rootfs": "rt.sqfs", "mount_names": ["sub/frt"]
+        })
+        .to_string();
+        assert!(Manifest::parse(&bad_mount_name).unwrap_err().contains("single filename"));
+
+        // Install pure runtime package (no entry, requires rootfs).
+        let make_pkg = |name: &str, files: &[(&str, &[u8], u32)]| -> PathBuf {
+            let mut all = files.to_vec();
+            let sums: String = all.iter().map(|(n, d, _)| format!("{}  {n}\n", sum(d))).collect();
+            all.push(("CHECKSUMS", sums.as_bytes(), 0o100644));
+            let path = dir.join(name);
+            fs::write(&path, zip(&all)).unwrap();
+            path
+        };
+
+        let rt_gzl = make_pkg(
+            "runtime.gzl",
+            &[
+                (MANIFEST, rt_manifest.as_bytes(), 0o100644),
+                ("runtime.sqfs", b"sqsh", 0o100644),
+            ],
+        );
+        let rt = lib.install(&rt_gzl).unwrap();
+        assert_eq!(rt.manifest.kind(), Kind::Runtime);
+        assert!(rt.dir.starts_with(lib.runtimes_dir()));
+        assert!(lib.scan().is_empty(), "runtimes never appear in Library::scan()");
+        assert_eq!(lib.runtimes().len(), 1);
+        // Runtime cannot be launched as an app, nor replaced by an app.
+        assert!(lib.open_for_run("io.gizlet.runtime-frt").unwrap_err().contains("not an app"));
+        let wrong_kind = package(&dir, &manifest("io.gizlet.runtime-frt", &target), &[]);
+        assert!(lib.install(&wrong_kind).unwrap_err().contains("installed as a runtime"));
+
+        // Install a runner whose entry resides inside its rootfs mount, and a Schema 3 app with payload & args.
+        let runner_manifest = serde_json::json!({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.runner-frt",
+            "name": "FRT Runner", "version": "1.0.0", "runtime": 1,
+            "target": target, "tier": "lite", "entry": "bin/run-frt", "rootfs": "runner.sqfs"
+        })
+        .to_string();
+        let runner_gzl = make_pkg(
+            "runner.gzl",
+            &[
+                (MANIFEST, runner_manifest.as_bytes(), 0o100644),
+                ("runner.sqfs", b"sqsh", 0o100644),
+            ],
+        );
+        let runner = lib.install(&runner_gzl).unwrap();
+        fs::write(lib.runtime_origin_path(runner.id()), r#"{"repo":"github.com/gizlet/runner-frt"}"#).unwrap();
+
+        let app_manifest = serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.godot",
+            "name": "Godot Game", "category": "game", "platform": "native",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "runner": "github.com/gizlet/runner-frt",
+            "runtimes": ["io.gizlet.runtime-frt"],
+            "payload": "game.sqfs",
+            "entry": "main.pck",
+            "args": ["--verbose", "--main-pack=main.pck"]
+        })
+        .to_string();
+        let app_gzl = make_pkg(
+            "app.gzl",
+            &[
+                (MANIFEST, app_manifest.as_bytes(), 0o100644),
+                ("game.sqfs", b"sqsh", 0o100644),
+            ],
+        );
+        let app = lib.install(&app_gzl).unwrap();
+        assert_eq!(app.manifest.platform.as_deref(), Some("native"));
+
+        // Manual removal of referenced runtimes is refused.
+        assert!(lib.remove("io.gizlet.runner-frt").unwrap_err().contains("dev.example.godot"));
+        assert!(lib.remove("io.gizlet.runtime-frt").unwrap_err().contains("dev.example.godot"));
+
+        // Build runner_command and verify CLI args + env injection (with entry fallback into runner_mount).
+        let runner_mnt = dir.join("mnt/io.gizlet.runner-frt");
+        fs::create_dir_all(runner_mnt.join("bin")).unwrap();
+        fs::write(runner_mnt.join("bin/run-frt"), b"#!/bin/sh\n").unwrap();
+        let rt_mnt = dir.join("mnt/io.gizlet.runtime-frt");
+        fs::create_dir_all(&rt_mnt).unwrap();
+        let payload_mnt = dir.join("mnt/payload-1");
+        fs::create_dir_all(&payload_mnt).unwrap();
+        let (res_runner, res_deps) = lib.resolve_runner_deps(&app).unwrap();
+        assert_eq!(res_runner.id(), runner.id());
+        assert_eq!(res_deps.len(), 1);
+        let mounted = vec![MountedRuntime { package: &res_deps[0], mount_path: &rt_mnt }];
+        let cmd = runner_command(&lib, &app, &res_runner, &runner_mnt, &mounted, Some(&payload_mnt), "en", false, &[], None).unwrap();
+        let argv: Vec<String> = cmd.get_args().map(|a| String::from_utf8_lossy(a.as_bytes()).into_owned()).collect();
+        assert_eq!(argv[0], "run");
+        assert_eq!(argv[1], format!("--dir={}", payload_mnt.display()));
+        assert_eq!(argv[2], "--entry=main.pck");
+        assert_eq!(argv[3], format!("--save={}", lib.saves(app.id()).display()));
+        assert_eq!(&argv[4..], ["--", "--verbose", "--main-pack=main.pck"]);
+        let envs: BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs["GIZLET_APP_ID"], "dev.example.godot");
+        assert_eq!(envs["GIZLET_RUNNER_ROOT"], runner_mnt.to_string_lossy());
+        assert_eq!(envs["GIZLET_PAYLOAD_ROOT"], payload_mnt.to_string_lossy());
+        let rt_json: serde_json::Value = serde_json::from_str(&envs["GIZLET_RUNTIMES_JSON"]).unwrap();
+        assert_eq!(rt_json[0]["id"], "io.gizlet.runtime-frt");
+        assert_eq!(rt_json[0]["mount_names"], serde_json::json!(["frt"]));
+        assert_eq!(rt_json[0]["path"], rt_mnt.to_string_lossy().as_ref());
+
+        // Uninstalling the last referencing app garbage-collects both unreferenced runtimes.
+        assert_eq!(lib.remove("dev.example.godot").unwrap(), Kind::App);
+        assert!(lib.runtimes().is_empty(), "unreferenced runtimes are GC'd on uninstall");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

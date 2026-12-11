@@ -33,6 +33,19 @@ strings! {
     Games => "游戏", "Games";
     NoGames => "还没有安装游戏", "No games installed";
     CategoryEmptyBody => "前往商店浏览这个分类。", "Browse this category in the Store.";
+    NoGamesForPlatform => "该平台下还没有安装游戏", "No games for this platform";
+    NoGamesForPlatformBody => "按 L / R 切换其他平台分类，或前往商店下载。", "Press L / R to view other platforms, or browse the Store.";
+    FilterPlatform => "平台", "Platform";
+    PlatformAll => "全部", "All";
+    PlatformNative => "原生", "Native";
+    PlatformPortMaster => "PortMaster", "PortMaster";
+    PlatformNes => "NES", "NES";
+    PlatformSnes => "SNES", "SNES";
+    PlatformGb => "GB", "GB";
+    PlatformGba => "GBA", "GBA";
+    PlatformPce => "PCE", "PCE";
+    PlatformWSwan => "WSwan", "WSwan";
+    PlatformPsp => "PSP", "PSP";
     Favorites => "收藏", "Favorites";
     NoFavorites => "还没有收藏", "No favorites yet";
     NoFavoritesBody => "在应用或服务中按 X 标星，即可添加到首页。", "Press X on an app or service to add it here.";
@@ -172,6 +185,7 @@ strings! {
     StoreUnlisted => "仅链接", "Link Only";
     StoreUnlistedNote => "通过链接打开，尚未被选进商店。", "Opened by link; not picked for the Store yet.";
     StoreService => "后台服务", "Background Service";
+    StoreRuntime => "运行时", "Runtime";
     StoreGame => "游戏", "Game";
     StoreApp => "应用", "App";
     StoreServiceConfirm => "{} 是后台服务：现在启动，并在开机时自动启动。{}", "{} is a background service: it starts now and at every boot.{}";
@@ -572,6 +586,8 @@ strings! {
     StorageTf1 => "TF1 数据分区", "TF1 Data Partition";
     StorageUsed => "已用 / 总容量", "Used / Total";
     StorageAvailable => "可用空间", "Available";
+    StorageRuntimes => "运行时", "Runtimes";
+    StorageRuntimesNone => "无", "None";
     StorageUnavailable => "无法读取容量", "Capacity unavailable";
     Simulated => "模拟设备", "Simulated Devices";
     SimulatedOn => "已开启（GIZLET_FAKE_DEVICES）", "On (GIZLET_FAKE_DEVICES)";

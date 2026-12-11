@@ -20,7 +20,9 @@ use std::time::SystemTime;
 
 pub struct AppsRefresh {
     pub stamp: Option<SystemTime>,
+    pub runtimes_stamp: Option<SystemTime>,
     pub apps: Vec<apps::App>,
+    pub runtimes: Vec<apps::RuntimeUsage>,
     pub origins: BTreeMap<String, Origin>,
 }
 
@@ -37,7 +39,11 @@ pub enum FsEvent {
 }
 
 enum Cmd {
-    CheckApps { prev_stamp: Option<SystemTime>, gen: u64 },
+    CheckApps {
+        prev_stamp: Option<SystemTime>,
+        prev_runtimes_stamp: Option<SystemTime>,
+        gen: u64,
+    },
     CheckInbox(PathBuf),
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     SetProfile(PathBuf),
@@ -58,7 +64,12 @@ pub struct FsWatcher {
 }
 
 impl FsWatcher {
-    pub fn start(prefix: PathBuf, profile: PathBuf, initial_stamp: Option<SystemTime>) -> Self {
+    pub fn start(
+        prefix: PathBuf,
+        profile: PathBuf,
+        initial_stamp: Option<SystemTime>,
+        initial_runtimes_stamp: Option<SystemTime>,
+    ) -> Self {
         let queue = Arc::new((Mutex::new(SharedQueue::default()), Condvar::new()));
         let (tx, rx) = mpsc::channel();
         #[cfg(target_os = "linux")]
@@ -73,10 +84,10 @@ impl FsWatcher {
             .name("fs-watch".into())
             .spawn(move || {
                 #[cfg(target_os = "linux")]
-                linux_loop(prefix, profile, initial_stamp, worker_q, worker_wake, tx);
+                linux_loop(prefix, profile, initial_stamp, initial_runtimes_stamp, worker_q, worker_wake, tx);
                 #[cfg(not(target_os = "linux"))]
                 {
-                    let _ = (profile, initial_stamp);
+                    let _ = (profile, initial_stamp, initial_runtimes_stamp);
                     condvar_loop(prefix, worker_q, tx);
                 }
             })
@@ -106,8 +117,8 @@ impl FsWatcher {
         }
     }
 
-    pub fn check_apps(&self, prev_stamp: Option<SystemTime>, gen: u64) {
-        self.send(Cmd::CheckApps { prev_stamp, gen });
+    pub fn check_apps(&self, prev_stamp: Option<SystemTime>, prev_runtimes_stamp: Option<SystemTime>, gen: u64) {
+        self.send(Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen });
     }
 
     pub fn check_inbox(&self, profile: PathBuf) {
@@ -136,15 +147,21 @@ impl Drop for FsWatcher {
     }
 }
 
-fn scan_apps_if_changed(prefix: &PathBuf, prev_stamp: Option<SystemTime>) -> Option<AppsRefresh> {
+fn scan_apps_if_changed(
+    prefix: &PathBuf,
+    prev_stamp: Option<SystemTime>,
+    prev_runtimes_stamp: Option<SystemTime>,
+) -> Option<AppsRefresh> {
     let library = Library::new(prefix.clone());
     let stamp = library.stamp();
-    if stamp == prev_stamp {
+    let runtimes_stamp = library.runtimes_stamp();
+    if stamp == prev_stamp && runtimes_stamp == prev_runtimes_stamp {
         return None;
     }
     let apps = library.scan();
+    let runtimes = library.scan_runtimes();
     let origins = gizlet_launcher::store::Store::new(&library).origins();
-    Some(AppsRefresh { stamp, apps, origins })
+    Some(AppsRefresh { stamp, runtimes_stamp, apps, runtimes, origins })
 }
 
 fn read_inbox(prefix: &PathBuf, profile: &PathBuf) -> InboxPoll {
@@ -166,18 +183,18 @@ fn condvar_loop(prefix: PathBuf, queue: Arc<(Mutex<SharedQueue>, Condvar)>, tx: 
             }
             std::mem::take(&mut guard.cmds)
         };
-        let mut check_apps: Option<(Option<SystemTime>, u64)> = None;
+        let mut check_apps: Option<(Option<SystemTime>, Option<SystemTime>, u64)> = None;
         let mut check_inbox: Option<PathBuf> = None;
         for cmd in cmds {
             match cmd {
                 Cmd::Stop => return,
                 Cmd::SetProfile(_) => {}
-                Cmd::CheckApps { prev_stamp, gen } => check_apps = Some((prev_stamp, gen)),
+                Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen } => check_apps = Some((prev_stamp, prev_runtimes_stamp, gen)),
                 Cmd::CheckInbox(profile) => check_inbox = Some(profile),
             }
         }
-        if let Some((prev_stamp, gen)) = check_apps {
-            let res = scan_apps_if_changed(&prefix, prev_stamp);
+        if let Some((prev_stamp, prev_runtimes_stamp, gen)) = check_apps {
+            let res = scan_apps_if_changed(&prefix, prev_stamp, prev_runtimes_stamp);
             if tx.send(FsEvent::AppsChecked { gen, refresh: res }).is_err() {
                 return;
             }
@@ -196,6 +213,7 @@ fn linux_loop(
     prefix: PathBuf,
     mut profile: PathBuf,
     mut last_stamp: Option<SystemTime>,
+    mut last_runtimes_stamp: Option<SystemTime>,
     queue: Arc<(Mutex<SharedQueue>, Condvar)>,
     wake_fd: libc::c_int,
     tx: mpsc::Sender<FsEvent>,
@@ -225,26 +243,27 @@ fn linux_loop(
                 }
                 (std::mem::take(&mut guard.cmds), timed_out)
             };
-            let mut check_apps: Option<(Option<SystemTime>, u64)> = None;
+            let mut check_apps: Option<(Option<SystemTime>, Option<SystemTime>, u64)> = None;
             let mut check_inbox: Option<PathBuf> = None;
             for cmd in cmds {
                 match cmd {
                     Cmd::Stop => return,
                     Cmd::SetProfile(p) => profile = p,
-                    Cmd::CheckApps { prev_stamp, gen } => check_apps = Some((prev_stamp, gen)),
+                    Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen } => check_apps = Some((prev_stamp, prev_runtimes_stamp, gen)),
                     Cmd::CheckInbox(p) => check_inbox = Some(p),
                 }
             }
             if timed_out && check_apps.is_none() {
-                check_apps = Some((last_stamp, 0));
+                check_apps = Some((last_stamp, last_runtimes_stamp, 0));
             }
             if timed_out && check_inbox.is_none() {
                 check_inbox = Some(profile.clone());
             }
-            if let Some((prev, gen)) = check_apps {
-                let res = scan_apps_if_changed(&prefix, prev);
+            if let Some((prev, prev_rt, gen)) = check_apps {
+                let res = scan_apps_if_changed(&prefix, prev, prev_rt);
                 if let Some(ref r) = res {
                     last_stamp = r.stamp;
+                    last_runtimes_stamp = r.runtimes_stamp;
                 }
                 if tx.send(FsEvent::AppsChecked { gen, refresh: res }).is_err() {
                     return;
@@ -278,6 +297,7 @@ fn linux_loop(
             prefix.clone(),
             lib.device_dir().to_path_buf(),
             lib.apps_dir(),
+            lib.runtimes_dir(),
             lib.device_dir().join("packages"),
             lib.device_dir().join("store"),
             inbox::dir(&prefix),
@@ -315,7 +335,7 @@ fn linux_loop(
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut guard.cmds)
         };
-        let mut check_apps: Option<(Option<SystemTime>, u64)> = None;
+        let mut check_apps: Option<(Option<SystemTime>, Option<SystemTime>, u64)> = None;
         let mut check_inbox: Option<PathBuf> = None;
         for cmd in cmds {
             match cmd {
@@ -327,14 +347,15 @@ fn linux_loop(
                     profile = p;
                     register_watches(&mut watched, &profile);
                 }
-                Cmd::CheckApps { prev_stamp, gen } => check_apps = Some((prev_stamp, gen)),
+                Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen } => check_apps = Some((prev_stamp, prev_runtimes_stamp, gen)),
                 Cmd::CheckInbox(p) => check_inbox = Some(p),
             }
         }
-        if let Some((prev, gen)) = check_apps {
-            let res = scan_apps_if_changed(&prefix, prev);
+        if let Some((prev, prev_rt, gen)) = check_apps {
+            let res = scan_apps_if_changed(&prefix, prev, prev_rt);
             if let Some(ref r) = res {
                 last_stamp = r.stamp;
+                last_runtimes_stamp = r.runtimes_stamp;
             }
             if tx.send(FsEvent::AppsChecked { gen, refresh: res }).is_err() {
                 unsafe { libc::close(inotify_fd) };
@@ -375,8 +396,9 @@ fn linux_loop(
                 // Re-scan watched set in case directories were created or replaced.
                 watched.retain(|d, id| dir_id(d) == Some(*id));
                 register_watches(&mut watched, &profile);
-                if let Some(refresh) = scan_apps_if_changed(&prefix, last_stamp) {
+                if let Some(refresh) = scan_apps_if_changed(&prefix, last_stamp, last_runtimes_stamp) {
                     last_stamp = refresh.stamp;
+                    last_runtimes_stamp = refresh.runtimes_stamp;
                     if tx.send(FsEvent::AppsChecked { gen: 0, refresh: Some(refresh) }).is_err() {
                         unsafe { libc::close(inotify_fd) };
                         return;

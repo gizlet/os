@@ -1494,11 +1494,17 @@ impl Storefront {
         }
         // Installed from a file or another repository: installing from here replaces it, saves kept,
         // from the channel chosen here, as before installing.
-        let replaceable = origin.is_none() && summary.is_service() == (kind == Kind::Service);
+        let replaceable = origin.is_none()
+            && summary.is_service() == (kind == Kind::Service)
+            && summary.is_runtime() == (kind == Kind::Runtime);
         if replaceable && installable {
             offers.push(Offer::Install(channel));
         }
-        offers.push(if kind == Kind::Service { Offer::Manage } else { Offer::Open });
+        match kind {
+            Kind::Service => offers.push(Offer::Manage),
+            Kind::App => offers.push(Offer::Open),
+            Kind::Runtime => {}
+        }
         offers.push(Offer::Uninstall);
         if let Some(origin) = origin.filter(|_| channels.is_some()) {
             // One that has only development releases still switches: to wait for its first stable one.
@@ -1533,7 +1539,7 @@ impl Storefront {
                 let to = other_channel(origin.channel);
                 return self.set_channel(&repo, &summary.id, name, to);
             }
-            if summary.is_service() != (kind == Kind::Service) {
+            if summary.is_service() != (kind == Kind::Service) || summary.is_runtime() != (kind == Kind::Runtime) {
                 return Ok(0);
             }
         }
@@ -1752,6 +1758,7 @@ fn update_card(update: &UpdateStatus) -> Summary {
         visibility: "listed".into(),
         channels: None,
         capabilities: None,
+        platform: update.platform.clone(),
     }
 }
 
@@ -1766,7 +1773,7 @@ fn featured_cards(featured: &Featured) -> Vec<Summary> {
 fn category_cards(featured: &Featured, kind: RowKind) -> Vec<Summary> {
     let section = featured.sections.iter().filter(|s| Some(s.id.as_str()) == kind.section()).flat_map(|s| &s.gizlets);
     let listed = featured.hero.iter().chain(featured.sections.iter().flat_map(|s| &s.gizlets));
-    distinct(section.chain(listed.filter(|g| RowKind::of(g) == kind)))
+    distinct(section.chain(listed.filter(|g| !g.is_runtime() && RowKind::of(g) == kind)))
 }
 
 fn distinct<'a>(gizlets: impl Iterator<Item = &'a Summary>) -> Vec<Summary> {
