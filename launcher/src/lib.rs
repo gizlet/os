@@ -2,6 +2,7 @@
 
 pub mod ai;
 pub mod apps;
+pub mod audio_route;
 pub mod bluetooth;
 pub mod cast;
 pub mod cli;

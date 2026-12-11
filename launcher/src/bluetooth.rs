@@ -292,23 +292,25 @@ pub fn active_runtime_root(device_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Atomically writes `/run/gizlet-asound.conf` when `active_mac` is `Some`,
-/// or removes it when `None`.
+/// Atomically writes `/run/gizlet-asound.conf` for the speaker `active_mac`,
+/// or for onboard sound (mixed, see [`crate::audio_route`]) when `None`. A
+/// route the system UI service bridged to the same speaker is left as it is.
 pub fn sync_asound_conf_at(path: &Path, active_mac: Option<&str>) -> io::Result<()> {
-    match active_mac {
+    let existing = fs::read_to_string(path).ok();
+    let content = match active_mac {
         Some(mac) => {
-            let content = asound_conf_content(mac);
-            if fs::read_to_string(path).ok().as_deref() == Some(content.as_str()) {
+            let bridged = crate::audio_route::Route::Bridged(mac.to_ascii_uppercase());
+            if crate::audio_route::read(existing.as_deref()) == bridged {
                 return Ok(());
             }
-            crate::write_atomic(path, content.as_bytes())
+            asound_conf_content(mac)
         }
-        None => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        },
+        None => crate::audio_route::onboard(),
+    };
+    if existing.as_deref() == Some(content.as_str()) {
+        return Ok(());
     }
+    crate::write_atomic(path, content.as_bytes())
 }
 
 /// Queries `bluealsa-cli list-pcms` for connected A2DP playback sinks.
@@ -518,9 +520,13 @@ Device 22:33:44:55:66:77 (public)
         assert_eq!(parse_asound_conf_mac(&text).as_deref(), Some("AA:BB:CC:DD:EE:FF"));
 
         sync_asound_conf_at(&conf, None).unwrap();
-        assert!(!conf.exists());
-        // Removing again when absent is a no-op.
+        assert_eq!(fs::read_to_string(&conf).unwrap(), crate::audio_route::onboard(), "onboard sound is mixed, not unrouted");
+        // A route the system UI service bridged to the same speaker stays.
+        fs::write(&conf, crate::audio_route::bluetooth_bridged("aa:bb:cc:dd:ee:ff")).unwrap();
+        sync_asound_conf_at(&conf, Some("AA:BB:CC:DD:EE:FF")).unwrap();
+        assert!(fs::read_to_string(&conf).unwrap().starts_with(crate::audio_route::BRIDGE_MARKER));
         sync_asound_conf_at(&conf, None).unwrap();
+        assert_eq!(fs::read_to_string(&conf).unwrap(), crate::audio_route::onboard());
 
         let bluealsa = dir.join("bluealsa");
         let rt = dir.join("runtime1");

@@ -46,7 +46,10 @@ pub fn is_cast_asound_conf(text: &str) -> bool {
 
 /// Renders `/run/gizlet-asound.conf` for an active cast session.
 /// - `TvOnly`: mixes all apps into `hw:Loopback,0,0` (44.1 kHz S16_LE stereo).
-/// - `Both`: duplicates output to both onboard `card0` (`dmix`) and `Loopback,0,0`.
+/// - `Both`: duplicates output to both onboard `card0` and `Loopback,0,0`. The
+///   onboard half is the onboard route's own `dmix`
+///   ([`crate::audio_route::onboard_dmix`]), so programs still playing on it
+///   share the speaker with the cast.
 pub fn asound_conf_content(device_name: &str, mode: CastAudioMode) -> String {
     let clean: String = device_name.chars().filter(|c| *c != '\n' && *c != '\r').collect();
     match mode {
@@ -85,17 +88,7 @@ pub fn asound_conf_content(device_name: &str, mode: CastAudioMode) -> String {
                      buffer_size 1408\n\
                  }}\n\
              }}\n\
-             pcm.gizlet_cast_local {{\n\
-                 type dmix\n\
-                 ipc_key 4097\n\
-                 ipc_perm 0666\n\
-                 slave {{\n\
-                     pcm \"hw:0,0\"\n\
-                     rate 44100\n\
-                     channels 2\n\
-                     format S16_LE\n\
-                 }}\n\
-             }}\n\
+             {local}\
              pcm.gizlet_cast_multi {{\n\
                  type multi\n\
                  slaves.a {{ pcm \"gizlet_cast_local\" channels 2 }}\n\
@@ -116,7 +109,8 @@ pub fn asound_conf_content(device_name: &str, mode: CastAudioMode) -> String {
              pcm.!default {{\n\
                  type plug\n\
                  slave.pcm \"gizlet_cast_route\"\n\
-             }}\n"
+             }}\n",
+            local = crate::audio_route::onboard_dmix("gizlet_cast_local")
         ),
     }
 }
