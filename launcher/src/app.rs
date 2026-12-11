@@ -13,7 +13,7 @@ use crate::remote_ui::RemoteUi;
 use crate::settings::{Language, Power, Settings, Theme};
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{
-    valid_hostname, BtDevice, BtState, DeviceKind, Event, Missing, PollTier, PowerAction, Request, Snapshot, Storage, System, WifiNetwork,
+    valid_hostname, BtDevice, BtState, DeviceKind, Event, LocalAudioOutput, Missing, PollTier, PowerAction, Request, Snapshot, Storage, System, WifiNetwork,
     AUTO_TIME_ZONE,
 };
 use crate::zones::{Zone, ZONES};
@@ -73,6 +73,7 @@ pub enum Page {
     ProfileDetails,
     BtRemoteConfig,
     ButtonTest,
+    DisplayTest,
     Kids,
     /// What plays in the background: controls and the app's list, opened from the dock.
     NowPlaying,
@@ -95,6 +96,7 @@ impl Page {
             Page::ProfileDetails => "ProfileDetails",
             Page::BtRemoteConfig => "BtRemoteConfig",
             Page::ButtonTest => "ButtonTest",
+            Page::DisplayTest => "DisplayTest",
             Page::Kids => "Kids",
             Page::NowPlaying => "NowPlaying",
         }
@@ -320,6 +322,7 @@ pub enum ItemId {
     RemoteBrowsers,
     Brightness,
     Theme,
+    DisplayTest,
     SleepAfter,
     SleepAfterCharging,
     Volume,
@@ -1160,6 +1163,82 @@ struct Place {
     now_playing: Option<(usize, usize, usize)>,
 }
 
+/// Selectable full-screen pattern for `Page::DisplayTest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DisplayPattern {
+    #[default]
+    Red,
+    Green,
+    Blue,
+    White,
+    Black,
+    Grayscale16,
+    ColorBars,
+    PixelGrid,
+}
+
+impl DisplayPattern {
+    pub const ALL: &'static [Self] = &[
+        Self::Red,
+        Self::Green,
+        Self::Blue,
+        Self::White,
+        Self::Black,
+        Self::Grayscale16,
+        Self::ColorBars,
+        Self::PixelGrid,
+    ];
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
+    }
+
+    pub fn label(self) -> T {
+        match self {
+            Self::Red => T::DisplayTestPatRed,
+            Self::Green => T::DisplayTestPatGreen,
+            Self::Blue => T::DisplayTestPatBlue,
+            Self::White => T::DisplayTestPatWhite,
+            Self::Black => T::DisplayTestPatBlack,
+            Self::Grayscale16 => T::DisplayTestPatGray16,
+            Self::ColorBars => T::DisplayTestPatColorBars,
+            Self::PixelGrid => T::DisplayTestPatGrid,
+        }
+    }
+
+    pub fn step(self, delta: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        let idx = (self.index() as isize + delta).rem_euclid(len) as usize;
+        Self::ALL[idx]
+    }
+}
+
+/// Interactive state for the full-screen LCD diagnostic test (`Page::DisplayTest`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayTestState {
+    pub pattern: DisplayPattern,
+    pub show_hud: bool,
+}
+
+impl Default for DisplayTestState {
+    fn default() -> Self {
+        Self {
+            pattern: DisplayPattern::Red,
+            show_hud: true,
+        }
+    }
+}
+
+impl DisplayTestState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn step(&mut self, delta: isize) {
+        self.pattern = self.pattern.step(delta);
+    }
+}
+
 pub struct App {
     /// The data root, with `device/` and `profiles/`: `/data` on Gizlet OS.
     prefix: PathBuf,
@@ -1238,6 +1317,7 @@ pub struct App {
     pub keyboard: Option<Keyboard>,
     pub toasts: Vec<Toast>,
     pub test_hold: f32,
+    pub display_test: DisplayTestState,
     pub time: f64,
     pub gamepads: Vec<String>,
     /// Whether the effective resolved gamepad mapping swaps A and B, used by
@@ -1297,7 +1377,12 @@ impl App {
         ReturnPage {
             profile: self.profiles.current.clone(),
             pages: self.pages.iter().copied()
-                .take_while(|page| !matches!(page, Page::ProfileDetails | Page::BtRemoteConfig | Page::NowPlaying))
+                .take_while(|page| {
+                    !matches!(
+                        page,
+                        Page::ProfileDetails | Page::BtRemoteConfig | Page::NowPlaying | Page::DisplayTest
+                    )
+                })
                 .collect(),
             home_row: self.home_row,
             home_button: self.home_button,
@@ -1488,6 +1573,7 @@ impl App {
             keyboard: None,
             toasts: Vec::new(),
             test_hold: 0.0,
+            display_test: DisplayTestState::default(),
             time: 0.0,
             gamepads: Vec::new(),
             swap_ab_hints,
@@ -1669,6 +1755,7 @@ impl App {
             || self.bt_voice != BtVoiceUi::Idle
             || !self.toasts.is_empty()
             || self.page() == Page::ButtonTest
+            || (self.page() == Page::DisplayTest && self.display_test.show_hud)
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::Settings && match self.focused_category() {
@@ -3035,6 +3122,7 @@ impl App {
                     self.test_hold = 0.0;
                 }
             }
+            Page::DisplayTest => self.display_test_input(input),
         }
         !self.leave
     }
@@ -4704,6 +4792,44 @@ impl App {
         }
     }
 
+    fn display_test_input(&mut self, input: &Input) {
+        if input.pressed.is_empty() {
+            return;
+        }
+        self.revision += 1;
+        for &a in &input.pressed {
+            match a {
+                Action::B => {
+                    self.ui_sound(Sfx::Back);
+                    self.pages.pop();
+                    return;
+                }
+                Action::Left => {
+                    self.display_test.step(-1);
+                    self.ui_sound(Sfx::Move);
+                }
+                Action::Right | Action::A => {
+                    self.display_test.step(1);
+                    self.ui_sound(Sfx::Move);
+                }
+                Action::L | Action::Down => self.adjust_brightness_step(-0.05),
+                Action::R | Action::Up => self.adjust_brightness_step(0.05),
+                Action::X | Action::Y => {
+                    self.display_test.show_hud = !self.display_test.show_hud;
+                    self.ui_sound(Sfx::Move);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn adjust_brightness_step(&mut self, delta: f32) {
+        if let Some(Ok(current)) = self.snapshot.as_ref().map(|s| &s.brightness) {
+            let next = *current + delta;
+            self.slide(&ItemId::Brightness, next);
+        }
+    }
+
     /// Sets the brightness or volume to `v`, on a 5% grid. The page shows it at
     /// once; reports read before the device has it keep that value.
     fn slide(&mut self, id: &ItemId, v: f32) {
@@ -4966,6 +5092,10 @@ impl App {
                 }
             }
             ItemId::Theme => self.toggle_theme(),
+            ItemId::DisplayTest => {
+                self.display_test.reset();
+                self.push(Page::DisplayTest);
+            }
             ItemId::CastDevice(id) => {
                 if let Some(dev) = self.cast.devices.iter().flatten().find(|d| &d.id == id).cloned() {
                     self.cast.connect(dev);
@@ -5748,6 +5878,7 @@ impl App {
                     Theme::Light => t(T::ThemeLight),
                 };
                 items.push(Item::new(ItemId::Theme, t(T::ThemeLabel), ItemValue::Choice(theme)));
+                items.push(Item::new(ItemId::DisplayTest, t(T::DisplayTestOpen), ItemValue::Button));
 
                 items.push(Item::section(t(T::CastSection)));
                 let quality_label = match self.cast.config.quality {
@@ -5825,12 +5956,22 @@ impl App {
                 }
             }
             Category::Sound => {
+                let bt_speaker = snap
+                    .bluetooth
+                    .as_ref()
+                    .ok()
+                    .and_then(|bt| bt.audio_speaker())
+                    .map(|speaker| speaker.name.clone());
                 if let Some(cast_name) = self.cast.active_audio_name() {
                     items.push(Item::info(t(T::AudioOutput), cast_name.to_string()));
-                } else if let Ok(bt) = &snap.bluetooth {
-                    if let Some(speaker) = bt.audio_speaker() {
-                        items.push(Item::info(t(T::AudioOutput), speaker.name.clone()));
-                    }
+                } else if let Some(speaker_name) = bt_speaker {
+                    items.push(Item::info(t(T::AudioOutput), speaker_name));
+                } else if let Some(local) = snap.local_audio {
+                    let label = match local {
+                        LocalAudioOutput::Headphones => T::AudioOutputHeadphones,
+                        LocalAudioOutput::Speaker => T::AudioOutputSpeaker,
+                    };
+                    items.push(Item::info(t(T::AudioOutput), t(label)));
                 }
                 if let Ok(bt) = &snap.bluetooth {
                     if let Some(mic) = bt.voice_mic() {
@@ -5990,6 +6131,19 @@ impl App {
 
     fn usb_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
         let t = |k: T| self.t(k).to_string();
+        if let Some(route) = &snap.usb_route {
+            let zh = matches!(self.lang(), Language::ZhCn);
+            items.push(Item::new(
+                ItemId::None,
+                t(T::UsbRoute),
+                ItemValue::WideInfo(route.route_value(zh)),
+            ));
+            items.push(Item::new(
+                ItemId::None,
+                t(T::UsbVbus),
+                ItemValue::WideInfo(route.vbus_value(zh)),
+            ));
+        }
         if snap.usb.is_empty() {
             items.push(Item::notice(t(T::UsbNoDevices), t(T::UsbNoDevicesBody)));
         } else {
@@ -6642,12 +6796,14 @@ mod tests {
         let expected_with_brightness = vec![
             ItemId::Brightness,
             ItemId::Theme,
+            ItemId::DisplayTest,
             ItemId::CastScan,
             ItemId::CastQuality,
             ItemId::CastAudioMode,
         ];
         let expected_without_brightness = vec![
             ItemId::Theme,
+            ItemId::DisplayTest,
             ItemId::CastScan,
             ItemId::CastQuality,
             ItemId::CastAudioMode,
@@ -8965,6 +9121,132 @@ mod tests {
         let mut sim_seen = false;
         assert!(!bt_remote_adapter_appeared(&mut sim_seen, true, true));
         assert!(sim_seen);
+    }
+
+    #[test]
+    fn sound_settings_local_output_priority_chain() {
+        let prefix = test_prefix("sound-local-priority");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut snap = crate::system::probe(prefix.clone());
+
+        // Clear BT audio speaker so local output displays.
+        snap.bluetooth = Ok(BtState {
+            adapter: None,
+            audio_ready: true,
+            active_pcm: None,
+            devices: vec![],
+        });
+        snap.local_audio = Some(LocalAudioOutput::Speaker);
+        app.snapshot = Some(snap.clone());
+        let items = app.settings_items(Category::Sound);
+        assert!(items.contains(&Item::info(app.t(T::AudioOutput), app.t(T::AudioOutputSpeaker))));
+
+        // Headphones take precedence over speaker when jack switch / mixer reports HP.
+        snap.local_audio = Some(LocalAudioOutput::Headphones);
+        app.snapshot = Some(snap.clone());
+        let items = app.settings_items(Category::Sound);
+        assert!(items.contains(&Item::info(app.t(T::AudioOutput), app.t(T::AudioOutputHeadphones))));
+
+        // Active Bluetooth A2DP speaker takes precedence over built-in headphone/speaker.
+        snap.bluetooth = Ok(BtState {
+            adapter: None,
+            audio_ready: true,
+            active_pcm: Some("/org/bluealsa/hci0/dev_11_22_33_44_55_66/a2dpsrc/sink".into()),
+            devices: vec![BtDevice {
+                address: "11:22:33:44:55:66".into(),
+                name: "Soundcore 2".into(),
+                kind: DeviceKind::Speaker,
+                paired: true,
+                trusted: true,
+                connected: true,
+                audio_output: true,
+                has_name: true,
+                ..BtDevice::default()
+            }],
+        });
+        app.snapshot = Some(snap);
+        let items = app.settings_items(Category::Sound);
+        assert!(items.contains(&Item::info(app.t(T::AudioOutput), "Soundcore 2")));
+        assert!(!items.contains(&Item::info(app.t(T::AudioOutput), app.t(T::AudioOutputHeadphones))));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn usb_settings_displays_route_and_vbus_rows() {
+        use gizlet_launcher::diagnostics::{
+            BoardModel,
+            usb_route::{RegulatorStatus, UsbRouteReport, UsbRouteTarget},
+        };
+
+        let prefix = test_prefix("usb-route-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.usb_route = Some(UsbRouteReport {
+            board: BoardModel::R36Max2,
+            has_usb_route_driver: true,
+            has_wifi_power_driver: false,
+            internal_wifi_forced: Some(true),
+            route_target: UsbRouteTarget::InternalWifi,
+            select_gpio: None,
+            vbus: RegulatorStatus {
+                found: true,
+                name: "vcc_host".into(),
+                state: Some("disabled".into()),
+                enabled: Some(false),
+                microvolts: Some(5_000_000),
+                num_users: Some(0),
+            },
+            internal_wifi_usb: None,
+            external_otg_devices: vec![],
+            iwd_active: Some(true),
+        });
+        app.snapshot = Some(snap);
+        let items = app.settings_items(Category::Usb);
+        assert_eq!(items[0].label, app.t(T::UsbRoute));
+        assert_eq!(items[1].label, app.t(T::UsbVbus));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn display_test_cycles_patterns_adjusts_brightness_toggles_hud_and_exits() {
+        let prefix = test_prefix("display-test-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, _requests) = System::for_test();
+        app.system = system;
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.brightness = Ok(0.5);
+        app.snapshot = Some(snap);
+
+        app.push(Page::Settings);
+        app.activate(&Item::new(ItemId::DisplayTest, "", ItemValue::Button));
+        assert_eq!(app.page(), Page::DisplayTest);
+        assert_eq!(app.display_test.pattern, DisplayPattern::Red);
+        assert!(app.display_test.show_hud);
+        assert!(app.animating());
+
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.display_test.pattern, DisplayPattern::Green);
+        app.update(&press(Action::Left), 0.016);
+        assert_eq!(app.display_test.pattern, DisplayPattern::Red);
+        app.update(&press(Action::Left), 0.016);
+        assert_eq!(app.display_test.pattern, DisplayPattern::PixelGrid);
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.display_test.pattern, DisplayPattern::Red);
+
+        app.update(&press(Action::R), 0.016);
+        assert!((app.snapshot.as_ref().unwrap().brightness.as_ref().unwrap() - 0.55).abs() < 1e-4);
+        app.update(&press(Action::L), 0.016);
+        assert!((app.snapshot.as_ref().unwrap().brightness.as_ref().unwrap() - 0.50).abs() < 1e-4);
+
+        app.update(&press(Action::X), 0.016);
+        assert!(!app.display_test.show_hud);
+        assert!(!app.animating());
+
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::Settings);
+
+        let _ = std::fs::remove_dir_all(prefix);
     }
 }
 

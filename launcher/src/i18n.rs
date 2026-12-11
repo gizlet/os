@@ -395,6 +395,8 @@ strings! {
     UsbDriver => "驱动", "Driver";
     UsbNoDriver => "未绑定驱动", "No driver";
     UsbInterfaces => "接口", "Interfaces";
+    UsbRoute => "USB 路由", "USB Route";
+    UsbVbus => "OTG 供电", "OTG VBUS";
     BtNoAdapter => "没有插蓝牙适配器", "No Bluetooth adapter detected";
     BtNoAdapterBody => "把 USB 蓝牙适配器插到 OTG 口。连音箱要用支持经典蓝牙的适配器，比如 Realtek 双模适配器或 ESP32-S31。", "Plug a USB Bluetooth adapter into the OTG port. Speakers need a dual-mode adapter such as a Realtek dongle or ESP32-S31.";
     BtLeOnly => "这个适配器只支持低功耗蓝牙", "This adapter supports Bluetooth LE only";
@@ -478,6 +480,8 @@ strings! {
     KbVoiceRecording => "正在聆听，松开转写…", "Listening, release to transcribe…";
     KbVoiceTranscribing => "正在转写语音…", "Transcribing speech…";
     AudioOutput => "声音输出", "Audio Output";
+    AudioOutputHeadphones => "3.5mm 耳机", "3.5mm Headphones";
+    AudioOutputSpeaker => "机身扬声器", "Built-in Speaker";
 
     Ssh => "SSH 远程登录", "SSH Remote Login";
     SshRunning => "正在运行", "Running";
@@ -503,6 +507,20 @@ strings! {
     ThemeLabel => "主题", "Theme";
     ThemeDark => "深色", "Dark";
     ThemeLight => "浅色", "Light";
+    DisplayTestOpen => "屏幕测试", "Screen Test";
+    DisplayTestPatRed => "纯红", "Pure Red";
+    DisplayTestPatGreen => "纯绿", "Pure Green";
+    DisplayTestPatBlue => "纯蓝", "Pure Blue";
+    DisplayTestPatWhite => "纯白", "Pure White";
+    DisplayTestPatBlack => "纯黑", "Pure Black";
+    DisplayTestPatGray16 => "16 级灰阶", "16-Level Grayscale";
+    DisplayTestPatColorBars => "彩条", "Color Bars";
+    DisplayTestPatGrid => "1px 像素网格", "1px Pixel Grid";
+    DisplayTestHudBrightness => "亮度", "Brightness";
+    DisplayTestHintPattern => "A/左右 切换", "A/L-R Pattern";
+    DisplayTestHintBrightness => "L/R 亮度", "L/R Brightness";
+    DisplayTestHintHud => "X 隐藏信息", "X Hide HUD";
+    DisplayTestHintBack => "B 返回", "B Back";
     SleepAfter => "用电池时自动睡眠", "Sleep on Battery";
     SleepAfterCharging => "充电时自动睡眠", "Sleep While Charging";
     Never => "永不", "Never";

@@ -3,6 +3,7 @@
 mod art;
 mod carousel;
 mod chrome;
+mod display_test;
 mod home;
 #[cfg(unix)]
 mod now_playing;
@@ -493,7 +494,7 @@ impl Ui {
             self.page_since += dt;
         }
 
-        let skip_bg = store::fullscreen_viewer_open(app);
+        let skip_bg = store::fullscreen_viewer_open(app) || app.page() == Page::DisplayTest;
         let kb_clip = overlays::keyboard_opaque_top(p, app);
         if let Some(top) = kb_clip {
             p.push_clip(rayui::geom::Rect::new(0.0, 0.0, p.w, top));
@@ -509,6 +510,7 @@ impl Ui {
             }
             Page::Settings => settings::draw(self, p, app, dt),
             Page::ButtonTest => test::draw(p, app, pad),
+            Page::DisplayTest => display_test::draw(p, app, dt),
             Page::Store => store::home(self, p, app, dt),
             Page::StoreDetail => store::detail(self, p, app, dt),
             Page::StoreSearch => store::search(self, p, app, dt),
@@ -769,6 +771,11 @@ fn prewarm_visible_text(
         }
         Page::ButtonTest => {
             p.prewarm_text(app.t(T::TestTitle), 34.0, Weight::Display);
+        }
+        Page::DisplayTest => {
+            for pat in crate::app::DisplayPattern::ALL {
+                p.prewarm_text(app.t(pat.label()), 20.0, Weight::Display);
+            }
         }
         Page::NowPlaying => {
             p.prewarm_text(app.t(T::NowPlaying), 34.0, Weight::Display);

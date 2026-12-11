@@ -284,7 +284,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     if boot_splash.is_some() {
         // Overlap GPU icon/FBO prewarm + input/audio init with gizlet-splash's
         // 260 ms Beat 3 fade-to-black (CRTC stays deferred until Frame 0).
-        let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { ZOOM };
+        let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest) {
+            1.0
+        } else {
+            ZOOM
+        };
         painter.zoom = landscape_zoom(zoom);
         painter.resize();
         ui.prewarm_for_boot(&mut painter, &mut app);
@@ -348,8 +352,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         let raw_dt = (now - last).max(0.0);
         let dt = (raw_dt as f32).min(0.1);
         last = now;
-        // The button test draws its handheld at rayui's own size.
-        let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { ZOOM };
+        // Button and display tests render without logical UI zoom.
+        let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest) {
+            1.0
+        } else {
+            ZOOM
+        };
         painter.zoom = landscape_zoom(zoom);
         painter.resize();
         let (mut input, mut pad) = controls.read(dt, app.time, app.settings.swap_ab);
@@ -417,7 +425,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         if let Some(t) = timer.as_mut() {
             t.mark_update();
         }
-        let zoom = if app.page() == app::Page::ButtonTest { 1.0 } else { ZOOM };
+        let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest) {
+            1.0
+        } else {
+            ZOOM
+        };
         painter.zoom = landscape_zoom(zoom);
         painter.resize();
         if app.lang() != last_lang {

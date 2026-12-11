@@ -10,6 +10,7 @@ pub mod cast;
 pub mod cli;
 #[cfg(unix)]
 pub mod dbus;
+pub mod diagnostics;
 pub mod inbox;
 pub mod input_resolve;
 pub mod machine;
