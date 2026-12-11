@@ -890,12 +890,8 @@ def check_store(console):
                           "console.log(r.schema, r.requester_id, r.target_key, r.target_name, r.version)'",
                  b"1", b"gizlet: installing Static 1.0.0 waits for confirmation in the Launcher", b"app-75", b"1.json",
                  b"root 755", b"root 700", b"root 600", f"1 {ASKER} github.com/fixture/static Static 1.0.0".encode())
-    # Input devices stay writable to apps (flutter-pi opens them O_RDWR), so the app writes A presses into
-    # its controller: that answers nothing, as only the random sequence the person sees, then A, installs.
-    send(console, INJECT_A.encode(), "/tmp/store/inject.js")
-    expect_lines(console, f"./gz run {ASKER} 'bun /tmp/store/inject.js' 2>&1; sleep 1; "
-                          "ls /run/gizlet/confirm; ls /data/device/packages/apps | grep -c test-static",
-                 b"injected", b"1.json", b"0")
+    # QEMU has no input devices, so an app writing presses into a controller (apps may: flutter-pi needs
+    # them O_RDWR) is covered by the unit tests, where an injected A alone declines and locks the app out.
     # An app that answered with a wrong sequence this boot is refused before anything is asked.
     expect_lines(console, f"install -d -m 0700 /run/gizlet/confirm-locked && touch /run/gizlet/confirm-locked/{ASKER} && "
                           f"./gz run {ASKER} 'gizlet store install storetest; echo locked-$?' 2>&1 | grep -o 'until the handheld restarts\|locked-1'; "
@@ -903,7 +899,7 @@ def check_store(console):
                  b"until the handheld restarts", b"locked-1", b"1.json")
     expect_lines(console, "ls /data/device/packages/apps | grep -c test-static; "
                           f"rm -r /run/gizlet/confirm /run/gizlet/confirm-locked && gizlet uninstall {ASKER} >/dev/null && "
-                          "rm /tmp/store/asker.gzl /tmp/store/inject.js && echo asked",
+                          "rm /tmp/store/asker.gzl && echo asked",
                  b"0", b"asked")
     # Uninstalling forgets where it came from.
     console.enter("gizlet uninstall dev.gizlet.test-store && grep -c test-store /data/device/store/origins.json")
@@ -1230,22 +1226,6 @@ def check_services_gone(console):
 
 
 ASKER = "dev.gizlet.test-asker"
-# Run as an app: writes A presses (BTN_EAST and BTN_SOUTH, with SYN_REPORT) into the first input device,
-# as an app may, since the devices stay 0660 root:input and apps are in the input group.
-INJECT_A = """const fs = require("fs");
-const node = fs.readdirSync("/dev/input").find(name => name.startsWith("event"));
-const fd = fs.openSync(`/dev/input/${node}`, "w");
-for (let i = 0; i < 5; i++) {
-  for (const [type, code, value] of [[1, 0x131, 1], [0, 0, 0], [1, 0x131, 0], [0, 0, 0], [1, 0x130, 1], [0, 0, 0], [1, 0x130, 0], [0, 0, 0]]) {
-    const event = Buffer.alloc(24);
-    event.writeUInt16LE(type, 16);
-    event.writeUInt16LE(code, 18);
-    event.writeInt32LE(value, 20);
-    fs.writeSync(fd, event);
-  }
-}
-console.log("injected");
-"""
 USER_A = "dev.gizlet.test-user-a"
 USER_B = "dev.gizlet.test-user-b"
 USER_C = "dev.gizlet.test-user-c"
