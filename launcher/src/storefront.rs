@@ -12,7 +12,8 @@ use crate::i18n::T;
 use crate::input::Action;
 use crate::settings::Language;
 use gizlet_launcher::apps::{Kind, Library};
-use gizlet_launcher::store::{Account, Channel, Channels, Detail, DeviceCode, Error, Featured, Origin, Progress, Store, Summary, UpdateStatus};
+use gizlet_launcher::confirm::InstallRequest;
+use gizlet_launcher::store::{self, Account, Channel, Channels, Detail, DeviceCode, Error, Featured, Minimum, Origin, Progress, Store, Summary, UpdateStatus};
 use gizlet_launcher::store_jobs::{Job, Operation, Request, Snapshot};
 #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
 use gizlet_launcher::store_jobs::Queue;
@@ -393,6 +394,8 @@ enum Done {
     Home(Result<Featured, Error>),
     /// Which check, what it found, and fresh origins read off-thread.
     Updates(u64, Result<Vec<UpdateStatus>, Error>, Option<BTreeMap<String, Origin>>),
+    /// What installing the gizlet an app asked for would install, for its request in `file`.
+    Requested { file: PathBuf, name: String, result: Result<(store::Offer, Channel), Error> },
     Detail(String, Result<Box<Detail>, Error>),
     /// What each channel offers of the gizlet from this repository, for its menu.
     Channels(String, Result<Option<Channels>, Error>),
@@ -433,6 +436,11 @@ pub enum Note {
     SignedIn(String),
     SignInFailed(Error),
     SignedOut,
+    /// An install an app asked for, accepted in the Launcher, is queued; its request in `file` is answered.
+    RequestQueued { file: PathBuf, name: String },
+    /// It turned out not to be an app, which is all apps may ask for.
+    RequestRefused { file: PathBuf, name: String },
+    RequestFailed { file: PathBuf, error: Error },
 }
 
 pub struct Storefront {
@@ -447,6 +455,11 @@ pub struct Storefront {
     /// The lists are being read: one request at a time writes the saved copy.
     home_pending: bool,
     pub updates: Vec<UpdateStatus>,
+    /// The lowest version of each installed gizlet that runs without root, as the last update
+    /// check named them; kept on the device, so the tiles say Needs update offline too.
+    pub minimums: BTreeMap<String, Minimum>,
+    /// An update check has succeeded since the Launcher started.
+    pub checked: bool,
     /// Updates are being checked.
     pub checking: bool,
     /// The last update check asked for; one that finishes after a newer was asked is dropped.
@@ -566,6 +579,7 @@ impl Storefront {
         Storefront {
             origins: store.origins(),
             account: store.account(),
+            minimums: store.minimums(),
             store,
             prefix,
             send,
@@ -575,6 +589,7 @@ impl Storefront {
             home_asked: f64::NEG_INFINITY,
             home_pending: false,
             updates: Vec::new(),
+            checked: false,
             checking: false,
             updates_asked: 0,
             channels: HashMap::new(),
@@ -938,9 +953,11 @@ impl Storefront {
                 Done::Updates(seq, ..) if seq != self.updates_asked => {}
                 Done::Updates(_, Ok(updates), origins) => {
                     self.checking = false;
+                    self.checked = true;
                     if let Some(origins) = origins {
                         self.origins = origins;
                     }
+                    self.minimums = store::minimums_of(&updates);
                     self.updates = updates;
                     self.rebuild();
                 }
@@ -1025,6 +1042,14 @@ impl Storefront {
                     }
                 }
                 Done::DeviceReported => {}
+                Done::Requested { file, name, result } => notes.push(match result {
+                    Ok((offer, _)) if offer.kind != "app" => Note::RequestRefused { file, name },
+                    Ok((offer, channel)) => match self.install(&offer.repo, &offer.id, &name, Kind::App, channel) {
+                        Ok(_) => Note::RequestQueued { file, name },
+                        Err(error) => Note::RequestFailed { file, error },
+                    },
+                    Err(error) => Note::RequestFailed { file, error },
+                }),
             }
         }
         changed |= self.poll_jobs(&mut notes);
@@ -1661,6 +1686,29 @@ impl Storefront {
     pub fn update_for(&self, id: &str) -> Option<&UpdateStatus> {
         self.updates.iter().find(|u| u.id == id && u.has_update())
     }
+
+    /// The lowest version that runs without root, when the installed gizlet `id` at `installed`
+    /// is below it: a gizlet from the Store whose last update check named one.
+    pub fn below_minimum(&self, id: &str, installed: &str) -> Option<&str> {
+        let minimum = self.minimums.get(id)?;
+        let from_there = self.origins.get(id).is_some_and(|origin| origin.repo.eq_ignore_ascii_case(&minimum.repo));
+        (from_there && store::needs_update(installed, Some(&minimum.version))).then_some(minimum.version.as_str())
+    }
+
+    /// Queues the updates of the gizlets `ids` that have one; how many were queued, and the IDs
+    /// that have no update yet.
+    pub fn upgrade_ids(&mut self, ids: &[&str], lang: &str) -> (Result<usize, Error>, Vec<String>) {
+        let (with, without): (Vec<&str>, Vec<&str>) = ids.iter().copied().partition(|id| self.update_for(id).is_some());
+        let requests = with.iter().filter_map(|id| self.update_for(id)).map(|update| upgrade_request(update, update.name_for(lang))).collect();
+        (self.submit(requests), without.into_iter().map(str::to_owned).collect())
+    }
+
+    /// Installs what an app asked for and the person accepted, `request`, left in `file`: its
+    /// package ID and kind are asked for first, as only apps are installed this way.
+    pub fn install_requested(&mut self, file: PathBuf, request: &InstallRequest) {
+        let (link, version, name) = (request.target_key.clone(), request.version.clone(), request.target_name.clone());
+        self.spawn(move |store| Done::Requested { file, name, result: store.offer_requested(&link, &version) });
+    }
 }
 
 pub fn other_channel(channel: Channel) -> Channel {
@@ -1742,6 +1790,34 @@ mod tests {
         // Nothing listens there: the pages' requests fail without reaching gizlet.io.
         let store = Store::with_api(&Library::new(dir.clone()), "http://127.0.0.1:9");
         Storefront::with_store(store.clone(), dir.clone(), Jobs::Local(Queue::new(dir, Some(store))))
+    }
+
+    #[test]
+    fn an_accepted_request_installs_apps_only() {
+        let mut s = front();
+        let offer = |id: &str, kind: &str| -> store::Offer {
+            serde_json::from_value(serde_json::json!({
+                "repo": format!("github.com/gizlet/{id}"), "repository_id": 7, "id": format!("io.gizlet.{id}"), "name": id, "kind": kind,
+                "category": null, "version": "1.20.0", "tag": "v1.20.0",
+                "package": { "file": "x.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": 1, "sha256": "1".repeat(64), "url": "http://127.0.0.1:9/x.gzl" },
+            })).unwrap()
+        };
+        let file = |n: u32| PathBuf::from(format!("/run/gizlet/confirm/{n}.json"));
+        let send = |s: &Storefront, done: Done| s.send.send(done).unwrap();
+        send(&s, Done::Requested { file: file(1), name: "RetroArch".into(), result: Ok((offer("retroarch", "app"), Channel::Stable)) });
+        send(&s, Done::Requested { file: file(2), name: "Tailscale".into(), result: Ok((offer("tailscale", "service"), Channel::Stable)) });
+        send(&s, Done::Requested { file: file(3), name: "PPSSPP".into(), result: Err(Error::Offline) });
+        let (notes, _) = s.poll();
+        assert!(matches!(&notes[..3], [
+            Note::RequestQueued { file: a, name },
+            Note::RequestRefused { file: b, .. },
+            Note::RequestFailed { file: c, error: Error::Offline },
+        ] if *a == file(1) && name == "RetroArch" && *b == file(2) && *c == file(3)), "{}", notes.len());
+        // Queued as the Store installs an app from its page (here its download fails at once, as
+        // nothing listens); the service is not.
+        let failed = notes[3..].iter().any(|note| matches!(note, Note::Failed(_)));
+        assert!(s.job_for_id("io.gizlet.retroarch").is_some() || failed);
+        assert!(s.job_for_id("io.gizlet.tailscale").is_none());
     }
 
     #[test]

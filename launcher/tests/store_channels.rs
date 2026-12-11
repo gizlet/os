@@ -112,6 +112,9 @@ fn offer(repo: &str, (version, data): &(String, Vec<u8>)) -> serde_json::Value {
     })
 }
 
+/// Repositories whose older releases needed root, with the lowest version that does not.
+const ROOTED: [(&str, &str); 1] = [("github.com/fixture/rooted", "1.1.0")];
+
 /// Answers as gizlet.io 2.5 does: `channel` on install, updates and lists; stable without it.
 fn answer(request: &Seen, releases: &Releases) -> (u16, Vec<u8>) {
     let json = |status: u16, value: serde_json::Value| (status, value.to_string().into_bytes());
@@ -163,6 +166,10 @@ fn answer(request: &Seen, releases: &Releases) -> (u16, Vec<u8>) {
                 let channel = one["channel"].as_str().unwrap_or("stable");
                 let release = releases.get(repo).and_then(|r| on_channel(r, channel));
                 let mut status = serde_json::json!({ "repo": repo, "repository_id": repository_id(repo), "id": one["id"], "installed": installed, "channel": channel });
+                // gizlet.io's src/no-root.ts: the lowest version that runs without root, for gizlets that needed it.
+                if let Some(min) = ROOTED.iter().find(|(r, _)| *r == repo).map(|(_, min)| *min) {
+                    status["min_unprivileged"] = min.into();
+                }
                 match release {
                     Some(release) if release.0 != installed => {
                         let fields = offer(repo, release);
@@ -357,4 +364,39 @@ fn a_hosted_gizlet_installs_and_updates_under_its_key() {
     assert!(out.contains("updated dev.example.rocket-snail 0.1.0 -> 0.2.0-dev.9"), "{out}");
     assert_eq!(origins()["dev.example.rocket-snail"]["repo"], hosted);
     assert_eq!(origins()["dev.example.rocket-snail"]["version"], "0.2.0-dev.9");
+}
+
+#[test]
+fn update_checks_keep_the_lowest_versions_that_run_without_root() {
+    use gizlet_launcher::{apps::Library, store};
+    let dir = TestDir(std::env::temp_dir().join(format!("gizlet-store-rooted-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&dir.0);
+    fs::create_dir_all(&dir.0).unwrap();
+    let (rooted, plain) = ("github.com/fixture/rooted", "github.com/fixture/plain");
+    let mut releases = Releases::new();
+    releases.insert(rooted.into(), ["1.0.0", "1.2.0-dev.1"].map(|v| (v.to_string(), package("dev.example.rooted", v))).to_vec());
+    releases.insert(plain.into(), vec![("1.0.0".to_string(), package("dev.example.plain", "1.0.0"))]);
+    let (origin, _seen) = serve(releases);
+    let minimums = || store::Store::new(&Library::new(dir.0.clone())).minimums();
+
+    ok(cli(&dir.0, &origin, &["store", "install", rooted]));
+    ok(cli(&dir.0, &origin, &["store", "install", plain]));
+    // Its stable release still needs root and there is no newer one: the check says so, and keeps the minimum.
+    let checked = cli(&dir.0, &origin, &["store", "updates"]);
+    let said = String::from_utf8_lossy(&checked.stderr);
+    assert!(said.contains("dev.example.rooted: needs an update: 1.0.0 needed root; 1.1.0 and later run without it"), "{said}");
+    assert!(!said.contains("dev.example.plain"), "{said}");
+    assert!(ok(checked).contains("up to date"));
+    let kept = minimums();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept["dev.example.rooted"], store::Minimum { repo: rooted.into(), version: "1.1.0".into() });
+    assert!(store::needs_update("1.0.0", Some(&kept["dev.example.rooted"].version)));
+
+    // The development release is above it: once installed, nothing needs an update, and the minimum stays known.
+    ok(cli(&dir.0, &origin, &["store", "channel", "dev.example.rooted", "dev"]));
+    ok(cli(&dir.0, &origin, &["store", "upgrade", "dev.example.rooted"]));
+    let checked = cli(&dir.0, &origin, &["store", "updates"]);
+    assert!(!String::from_utf8_lossy(&checked.stderr).contains("needs an update"), "{checked:?}");
+    assert_eq!(minimums()["dev.example.rooted"].version, "1.1.0");
+    assert!(!store::needs_update("1.2.0-dev.1", Some("1.1.0")));
 }

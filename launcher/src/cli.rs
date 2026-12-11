@@ -557,6 +557,10 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
                     "repository_changed" => eprintln!("{}: {} is now another repository; it is not updated from there", u.id, u.repo),
                     _ => {}
                 }
+                if u.needs_update() {
+                    let min = u.min_unprivileged.as_deref().unwrap_or_default();
+                    eprintln!("{}: needs an update: {} needed root; {min} and later run without it", u.id, u.installed);
+                }
             }
             let updates: Vec<_> = all.into_iter().filter(|u| u.has_update()).collect();
             if updates.is_empty() {
