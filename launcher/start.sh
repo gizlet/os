@@ -45,6 +45,24 @@ case ${1-} in
 esac
 # Options such as --probe pass straight through.
 [ $# -eq 0 ] || exec "$(runtime_runner)" "$launcher" "$@"
+# The system UI service (on older base systems, the volume keys' listener)
+# starts with the Launcher release the boot selected. The first start after a
+# system update runs a newer Launcher, chosen after that service started:
+# restart it once to run this release, whose sockets and lines match this
+# Launcher's. It tells which release it runs in its environment.
+for unit in gizlet-system-ui.service gizlet-ota-volume-keys.service \
+    $(systemctl list-units --plain --no-legend --type=service 'gizlet-volume-keys@*' 2>/dev/null | cut -d ' ' -f 1); do
+    pid=$(systemctl show -P MainPID "$unit" 2>/dev/null) || continue
+    [ "${pid:-0}" -gt 0 ] 2>/dev/null && [ -r "/proc/$pid/environ" ] || continue
+    running=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^GIZLET_RUNNING_LAUNCHER=//p')
+    [ "$running" != "$GIZLET_RUNNING_LAUNCHER" ] || continue
+    echo "Gizlet launcher: $unit runs ${running:-an older Launcher}, restarting it for $GIZLET_RUNNING_LAUNCHER"
+    case $unit in
+        # Started below with this release's path.
+        gizlet-ota-volume-keys.service) systemctl stop "$unit" || : ;;
+        *) systemctl restart --no-block "$unit" || : ;;
+    esac
+done
 # Base systems from before the system UI service ran the volume keys'
 # listener per device; older ones not at all, so it runs here for the session.
 if [ ! -e /usr/lib/systemd/system/gizlet-volume-keys@.service ] &&

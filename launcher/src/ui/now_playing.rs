@@ -270,16 +270,22 @@ fn sources(ui: &mut Ui, p: &mut Painter, app: &App, session: &Session, status_le
     }
 }
 
+/// The most pixels a cover may have to be decoded, as in the FN menu.
+const COVER_PIXELS_MAX: u64 = 4096 * 4096;
+
 /// The cover, or the app's icon when there is none to read.
 fn cover(ui: &mut Ui, p: &mut Painter, app: &App, session: &Session, x: f32, y: f32, size: f32) {
     let radius = 18.0;
     p.shadow(x, y, size, size, radius, 10.0, 0.45);
     if !session.art.is_empty() {
         // Looked up once per path: a missing file would be asked for every frame.
+        // One that says it is too big to decode is not drawn either.
         let exists = match &ui.np_art {
             Some((path, exists)) if *path == session.art => *exists,
             _ => {
-                let exists = Path::new(&session.art).is_file();
+                let path = Path::new(&session.art);
+                let dimensions = gizlet_launcher::image_size::file_dimensions(path);
+                let exists = path.is_file() && gizlet_launcher::image_size::fits(dimensions, COVER_PIXELS_MAX);
                 ui.np_art = Some((session.art.clone(), exists));
                 exists
             }

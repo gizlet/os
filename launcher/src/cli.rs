@@ -783,11 +783,12 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         unsafe { libc::fcntl(running.as_raw_fd(), libc::F_SETFD, 0) };
     }
     // A heavy app needs the memory an app playing in the background holds,
-    // unless that app is this one, which comes forward instead.
+    // unless that app is this one, which comes forward instead. The answer
+    // comes once that app has ended, within four seconds.
     #[cfg(all(unix, feature = "gizlet-os"))]
     if package.manifest.kind() == Kind::App && package.manifest.heavy() {
         let make_room = crate::system_ui::proto::ControlLine::MakeRoom(id.to_owned());
-        if let Some(answer) = crate::system_ui::client::request(&make_room, std::time::Duration::from_secs(2)) {
+        if let Some(answer) = crate::system_ui::client::request(&make_room, std::time::Duration::from_secs(6)) {
             if let Some(stopped) = answer.strip_prefix("stopped ") {
                 println!("background audio stopped: {stopped}");
             }

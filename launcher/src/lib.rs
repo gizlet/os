@@ -11,6 +11,7 @@ pub mod cli;
 #[cfg(unix)]
 pub mod dbus;
 pub mod inbox;
+pub mod image_size;
 pub mod input_resolve;
 pub mod machine;
 pub mod network;

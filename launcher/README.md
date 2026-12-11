@@ -411,9 +411,11 @@ Press FN at any time for the system menu, drawn above whatever is on the screen;
 
 While the menu is up it takes every controller and keyboard (`EVIOCGRAB`), so the app in front sees no input; the app keeps running and hears `focus off` (raylib's `IsWindowFocused()` is false, Flutter is `inactive`). When the menu closes, the devices are let go once every button is up, and each stick that moved meanwhile is sent as it was and then as it is, so nothing stays held. A controller's Guide button that reports `KEY_HOMEPAGE` (Xbox over Bluetooth) is FN too.
 
+While the menu is up, the service holds gizlet-power's `awake` lease, as gizlet-power cannot see presses the menu takes: the screen neither dims nor sleeps under it. A menu left alone for a minute closes.
+
 An app that takes a controller for itself (`EVIOCGRAB`) keeps FN's presses from the service, which then sees FN held only in the controller's key state (`EVIOCGKEY`, checked every 40 ms while such an app is in front). The menu could not have that controller either, so FN ends the app, as before the system menu.
 
-`gizlet-system-ui.service` (this program with `--system-ui`) draws the menu on the kernel's overlay plane (`/dev/gizlet-osd`) together with the volume capsule. On a card whose kernel overlay only fits the capsule (448×128, before this release), there is no menu: FN ends the app as before, and nothing can go to the background. Older base systems start the same service as `--volume-keys DEVICE`. [System UI](src/sysui/) · [Protocols](src/system_ui/)
+`gizlet-system-ui.service` (this program with `--system-ui`) draws the menu on the kernel's overlay plane (`/dev/gizlet-osd`) together with the volume capsule. On a card whose kernel overlay only fits the capsule (448×128, before this release), there is no menu: FN ends the app as before, and nothing can go to the background. Older base systems start the same service as `--volume-keys DEVICE`. It starts with the Launcher release the boot selected; after a system update, the newer Launcher's first start restarts it to run that release. [System UI](src/sysui/) · [Protocols](src/system_ui/)
 
 ## Background audio
 
@@ -440,7 +442,7 @@ Apps talk to the service on `/run/gizlet/app.sock` through their framework: Runt
 | `commands play pause next previous seek skipto stop` | The commands it accepts |
 | `title`, `artist`, `album` *text* | What plays |
 | `art` *path* | An absolute PNG or JPEG path |
-| `duration` *seconds* | `0` for a live stream |
+| `duration` *seconds* | `0` for a live stream; `duration` alone when the length is not known, which clears the last one |
 | `list-begin` *heading*, `list-item` *title*⇥*subtitle*, `list-end` | A list for the Now Playing page, at most 200 items |
 | `current` *n* | The list item that plays, `-1` for none |
 | `state playing\|paused\|stopped` [*seconds*] | The first `state` starts the session |
