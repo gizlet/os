@@ -226,7 +226,9 @@ pub fn apply_route_with_mic_at(
     mic_substream: Option<u8>,
 ) -> io::Result<()> {
     let content = asound_conf_content_with_mic(device_name, mode, mic_substream);
-    crate::write_atomic(path, content.as_bytes())
+    // Read by every app's ALSA, whatever user it runs as.
+    crate::write_atomic(path, content.as_bytes())?;
+    crate::accounts::set_mode(path, 0o644)
 }
 
 /// Restores `/run/gizlet-asound.conf` after casting stops (returning to a

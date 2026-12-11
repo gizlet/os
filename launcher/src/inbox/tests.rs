@@ -592,8 +592,9 @@ fn info_json_says_what_the_handheld_is() {
     write_info(&card.prefix()).unwrap();
     let info: Value = serde_json::from_slice(&fs::read(info_path(&card.prefix())).unwrap()).unwrap();
     let keys: Vec<&str> = info.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys.len(), 10);
-    for key in ["schema", "updated", "model", "targets", "tier", "base", "launcher", "runtime", "system_channel", "inbox"] {
+    assert_eq!(keys.len(), 11);
+    assert_eq!(info["unprivileged"], true, "apps and services run without root");
+    for key in ["schema", "updated", "model", "targets", "tier", "base", "launcher", "runtime", "system_channel", "inbox", "unprivileged"] {
         assert!(info.get(key).is_some(), "{key}");
     }
     assert_eq!((info["schema"].as_u64(), info["inbox"].as_u64(), info["system_channel"].as_str()), (Some(1), Some(SCHEMA), Some("stable")));

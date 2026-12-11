@@ -305,6 +305,10 @@ pub struct Summary {
     /// What each channel offers; the lists say so when they are asked for dev too.
     #[serde(default)]
     pub channels: Option<Channels>,
+    /// A service's declared kernel capabilities, when gizlet.io says; the
+    /// confirmation before installing it lists them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 fn app_kind() -> String {

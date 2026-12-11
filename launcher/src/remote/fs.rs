@@ -374,6 +374,7 @@ pub fn open_at(dir: RawFd, name: impl AsRef<OsStr>, flags: i32) -> io::Result<Ow
 }
 
 /// Creates `name` in `dir` for writing; fails if anything is there already.
+/// In a profile's home it is the home user's, 0660, as apps share it.
 pub fn create_new_at(dir: RawFd, name: &str) -> io::Result<File> {
     let name = c_name(name)?;
     let fd = unsafe {
@@ -382,15 +383,70 @@ pub fn create_new_at(dir: RawFd, name: &str) -> io::Result<File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    let file = unsafe { File::from_raw_fd(fd) };
+    if in_home(dir) {
+        give_to_home(file.as_raw_fd(), 0o660)?;
+    }
+    Ok(file)
 }
 
+/// Creates the folder `name` in `dir`; in a profile's home it is the home user's, 2770.
 pub fn mkdir_at(dir: RawFd, name: &str) -> io::Result<()> {
-    let name = c_name(name)?;
-    if unsafe { libc::mkdirat(dir, name.as_ptr(), 0o755) } != 0 {
+    let c = c_name(name)?;
+    if unsafe { libc::mkdirat(dir, c.as_ptr(), 0o755) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if in_home(dir) {
+        // Opened without following a link: the home is the apps' to change meanwhile.
+        let made = open_at(dir, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+        give_to_home(made.as_raw_fd(), 0o2770)?;
+    }
+    Ok(())
+}
+
+/// Gives what `fd` is to the home user and group, with `mode`.
+fn give_to_home(fd: RawFd, mode: u32) -> io::Result<()> {
+    use crate::accounts::{HOME_GID, HOME_UID};
+    if unsafe { libc::fchown(fd, HOME_UID, HOME_GID) } != 0 || unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Whether the folder `dir` is a profile's home or inside one, on Gizlet OS,
+/// whichever path reached it: `/home`, `/run/gizlet/profile/home` or
+/// `/data/profiles/<id>/home`.
+fn in_home(dir: RawFd) -> bool {
+    if !crate::accounts::enforced() {
+        return false;
+    }
+    let mut homes: Vec<(u64, u64)> = std::fs::read_dir(crate::apps::prefix().join("profiles"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::metadata(e.path().join("home")).ok())
+        .map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        })
+        .collect();
+    if let Ok(m) = std::fs::metadata("/home") {
+        use std::os::unix::fs::MetadataExt;
+        homes.push((m.dev(), m.ino()));
+    }
+    let Ok(mut at) = open_at(dir, ".", libc::O_DIRECTORY) else { return false };
+    for _ in 0..256 {
+        let Ok(here) = fstat(at.as_raw_fd()) else { return false };
+        if homes.contains(&(here.dev, here.ino)) {
+            return true;
+        }
+        let Ok(up) = open_at(at.as_raw_fd(), "..", libc::O_DIRECTORY) else { return false };
+        match fstat(up.as_raw_fd()) {
+            Ok(parent) if (parent.dev, parent.ino) != (here.dev, here.ino) => at = up,
+            _ => return false,
+        }
+    }
+    false
 }
 
 pub fn rename_at(dir: RawFd, from: &str, to: &str) -> io::Result<()> {

@@ -1701,6 +1701,7 @@ fn update_card(update: &UpdateStatus) -> Summary {
         share_url: None,
         visibility: "listed".into(),
         channels: None,
+        capabilities: None,
     }
 }
 

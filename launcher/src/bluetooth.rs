@@ -613,14 +613,16 @@ pub fn sync_asound_conf_with_mic_at(
     if let (Some(mac), None) = (active_mac, mic) {
         let bridged = crate::audio_route::Route::Bridged(mac.to_ascii_uppercase());
         if crate::audio_route::read(existing.as_deref()) == bridged {
-            return Ok(());
+            // Read by every app's ALSA, whatever user it runs as.
+            return crate::accounts::set_mode(path, 0o644);
         }
     }
     let content = asound_conf_content_with_mic(active_mac, mic).unwrap_or_else(crate::audio_route::onboard);
     if existing.as_deref() == Some(content.as_str()) {
-        return Ok(());
+        return crate::accounts::set_mode(path, 0o644);
     }
-    crate::write_atomic(path, content.as_bytes())
+    crate::write_atomic(path, content.as_bytes())?;
+    crate::accounts::set_mode(path, 0o644)
 }
 
 /// Returns true when sysfs reports at least one Bluetooth controller (`hci0`, ...).

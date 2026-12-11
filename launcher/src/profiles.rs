@@ -238,6 +238,10 @@ impl Profiles {
             let mut file = File::create(&ini_path)?;
             io::Write::write_all(&mut file, profile.render().as_bytes())?;
             file.sync_all()?;
+            // On Gizlet OS apps reach their own folders and the home, nothing else.
+            if crate::accounts::enforced() {
+                crate::layout::profile_folders(&staging)?;
+            }
             crate::sync_dir(&staging)?;
             fs::rename(&staging, dir.join(&id))?;
             crate::sync_dir(&dir)

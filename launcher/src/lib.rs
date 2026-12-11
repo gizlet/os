@@ -1,17 +1,21 @@
 //! App management and settings shared by the launcher and its command line.
 
+pub mod accounts;
 pub mod ai;
 pub mod apps;
 pub mod audio_route;
 pub mod audio_volume;
 pub mod bluetooth;
+pub mod broker;
 pub mod bt_remote;
 pub mod cast;
 pub mod cli;
+pub mod confirm;
 #[cfg(unix)]
 pub mod dbus;
 pub mod inbox;
 pub mod input_resolve;
+pub mod layout;
 pub mod machine;
 pub mod network;
 pub mod osd;

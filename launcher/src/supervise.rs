@@ -14,14 +14,19 @@
 //! to the background (`home`), where it keeps running without this
 //! supervisor. Starting an app that is in the background brings that process
 //! forward again (`resume`) instead of starting another.
+//!
+//! SIGTERM, SIGINT or SIGHUP to the supervising `gizlet run` ends the app the
+//! same way, so ending an app's `gizlet run OTHER` ends the other app too.
 
 use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use std::{
     fs::{self, File},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::PathBuf,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::AtomicU32,
 };
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
@@ -56,13 +61,25 @@ impl Foreground {
         let parent = std::env::var_os(FOREGROUND_LOCK)
             .and_then(|path| File::options().write(true).open(path).ok())
             .filter(|file| Self::write_lock(file, libc::F_OFD_SETLK).is_ok());
-        let path = std::env::temp_dir().join(format!(
+        let path = Self::dir().join(format!(
             "gizlet-foreground-{}-{}",
             std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         let file = File::options().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
         cmd.env(FOREGROUND_LOCK, &path);
         Ok(Self { file, path, _parent: parent })
+    }
+
+    /// Where the lock files are: root's own folder when root runs apps as
+    /// other users, so none of them can take a lock file's name first.
+    fn dir() -> PathBuf {
+        let own = Path::new("/run/gizlet/foreground");
+        if crate::accounts::is_root() && own.parent().is_some_and(Path::is_dir) {
+            if fs::create_dir_all(own).is_ok() && crate::accounts::set_mode(own, 0o700).is_ok() {
+                return own.to_owned();
+            }
+        }
+        std::env::temp_dir()
     }
 
     fn write_lock(file: &File, operation: libc::c_int) -> io::Result<libc::flock> {
@@ -147,7 +164,7 @@ impl Drop for PidFd {
 /// its group is ended too, so nothing keeps the display or the app's lock.
 #[allow(dead_code)]
 pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
-    match supervise(cmd, None)? {
+    match supervise(cmd, None, |_, _| {})? {
         Outcome::Ended(status) => Ok(status),
         // Without the system UI service nothing goes to the background.
         Outcome::Background | Outcome::EndedAway => Ok(exit_status(0)),
@@ -169,8 +186,15 @@ pub enum Outcome {
 /// Runs app ID with `cmd` as [`run`] does, and on Gizlet OS with the system
 /// UI service: in a scope of its own, with FN opening the system menu, and
 /// coming forward from the background instead of starting again.
+#[allow(dead_code)]
 pub fn run_app(id: &str, cmd: &mut Command) -> io::Result<Outcome> {
-    supervise(cmd, Some(id))
+    supervise(cmd, Some(id), |_, _| {})
+}
+
+/// [`run_app`], calling `started` once the app runs, with its process ID, the
+/// leader of its process group, and the foreground lock a nested run takes.
+pub fn run_app_with(id: &str, cmd: &mut Command, started: impl FnOnce(u32, Option<&Path>)) -> io::Result<Outcome> {
+    supervise(cmd, Some(id), started)
 }
 
 /// The app being supervised: a child, or a process brought back from the background.
@@ -221,12 +245,13 @@ impl Running {
     }
 }
 
-fn supervise(cmd: &mut Command, id: Option<&str>) -> io::Result<Outcome> {
+fn supervise(cmd: &mut Command, id: Option<&str>, started: impl FnOnce(u32, Option<&Path>)) -> io::Result<Outcome> {
     // Whatever happens, even a spawn that fails after the child took the
     // terminal, this process's group gets it back.
     #[cfg(target_os = "linux")]
     let foreground = Foreground::new(cmd)?;
     let _terminal = Terminal;
+    let _ending = Ending::catch();
     let mut pad = pad::Pad::open();
     let mut exit = Exit { armed: !pad.wait(Duration::ZERO, None).down };
     let mut control = id.and_then(system_ui::Control::connect);
@@ -263,6 +288,10 @@ fn supervise(cmd: &mut Command, id: Option<&str>) -> io::Result<Outcome> {
     if let (Some(c), Some(id)) = (&mut control, id) {
         owns_fn = c.register(id, running.id());
     }
+    #[cfg(target_os = "linux")]
+    started(running.id(), Some(&foreground.path));
+    #[cfg(not(target_os = "linux"))]
+    started(running.id(), None);
     let mut termed: Option<Instant> = None;
     #[cfg(target_os = "linux")]
     let mut nested = false;
@@ -273,6 +302,12 @@ fn supervise(cmd: &mut Command, id: Option<&str>) -> io::Result<Outcome> {
         let home = pad.wait(INPUT_WAIT, exit_fd);
         if let Some(outcome) = running.try_wait()? {
             break outcome;
+        }
+        if termed.is_none() && ENDING.swap(false, Ordering::SeqCst) {
+            eprintln!("gizlet: asked to stop, ending the foreground program");
+            signal_pid_group(running.id(), Signal::Term);
+            termed = Some(Instant::now());
+            continue;
         }
         let mut asked = false;
         if let Some(c) = &mut control {
@@ -320,6 +355,58 @@ fn supervise(cmd: &mut Command, id: Option<&str>) -> io::Result<Outcome> {
     }
     end_pid_group(running.id(), termed);
     Ok(outcome)
+}
+
+/// Set when this process is asked to stop while it runs an app.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// SIGTERM, SIGINT and SIGHUP end the app rather than this process, until dropped.
+struct Ending {
+    #[cfg(unix)]
+    before: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+#[cfg(unix)]
+extern "C" fn asked_to_end(_: libc::c_int) {
+    ENDING.store(true, Ordering::SeqCst);
+}
+
+impl Ending {
+    fn catch() -> Ending {
+        ENDING.store(false, Ordering::SeqCst);
+        #[cfg(unix)]
+        {
+            let mut before = Vec::new();
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                // SAFETY: the handler only stores to an atomic; the app gets default handlers back at exec.
+                unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = asked_to_end as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    action.sa_flags = libc::SA_RESTART;
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    // A signal ignored when this started stays ignored, as for any program.
+                    if libc::sigaction(signal, std::ptr::null(), &mut old) == 0 && old.sa_sigaction != libc::SIG_IGN
+                        && libc::sigaction(signal, &action, std::ptr::null_mut()) == 0
+                    {
+                        before.push((signal, old));
+                    }
+                }
+            }
+            Ending { before }
+        }
+        #[cfg(not(unix))]
+        Ending {}
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for (signal, old) in &self.before {
+            unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+        }
+    }
 }
 
 #[cfg(unix)]

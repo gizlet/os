@@ -4296,7 +4296,8 @@ impl App {
                     (self.t(T::StoreInstall).into(), DialogAction::StoreInstall { repo, id, name: name.clone(), channel }),
                     (self.t(T::Cancel).into(), DialogAction::Close),
                 ];
-                self.dialog = Some(Dialog { title: T::StoreServiceConfirm.fmt(l, &[&name]), buttons, focus: 1, opened: self.time });
+                let capabilities = crate::i18n::capabilities_text(l, summary.capabilities.as_deref());
+                self.dialog = Some(Dialog { title: T::StoreServiceConfirm.fmt(l, &[&name, &capabilities]), buttons, focus: 1, opened: self.time });
             }
             Offer::Install(channel) => {
                 let result = self.store.install(&repo, &id, &name, apps::Kind::App, channel);

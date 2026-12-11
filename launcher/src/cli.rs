@@ -124,6 +124,17 @@ pub fn main(args: &[String]) -> i32 {
             }
         };
     }
+    // Without root on Gizlet OS, as every app and service runs: the root
+    // `gizlet run` that started the program runs what it may.
+    if !crate::accounts::is_root() && !needs_no_root(command) {
+        if let Some(socket) = std::env::var_os(crate::broker::BROKER_ENV) {
+            return crate::broker::forward(Path::new(&socket), args);
+        }
+        if crate::accounts::on_device() {
+            eprintln!("gizlet: `gizlet {command}` needs the Launcher: this program runs without root, so start it from the Launcher");
+            return crate::broker::REFUSED;
+        }
+    }
     if command == "network" {
         if rest == ["site"] {
             println!("{}", crate::sites::current(&apps::prefix()).origin());
@@ -208,6 +219,14 @@ pub fn main(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// What a program without root runs itself, needing nothing of root's:
+/// `input resolve` reads the caller's own `GIZLET_INPUT_CONFIG` and
+/// `GIZLET_SWAP_AB`, as an app's launch script runs it before it enters a
+/// user namespace of its own.
+fn needs_no_root(command: &str) -> bool {
+    matches!(command, "help" | "--help" | "-h" | "input" | "target")
 }
 
 /// `gizlet ai ...`: the AI gateway apps reach at http://127.0.0.1:8766/v1.
@@ -516,7 +535,12 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
                 println!("{d}");
             }
             if g.is_service() {
-                println!("a background service: it runs as root, starts now and at boot");
+                println!("a background service: it starts now and at boot, as its own user");
+                match g.capabilities.as_deref() {
+                    Some([]) => println!("capabilities: none"),
+                    Some(capabilities) => println!("capabilities: {}", capabilities.join(" ")),
+                    None => {}
+                }
             }
             if let Some(p) = detail.package_here() {
                 println!("package: {} ({} bytes)", p.file, p.size.unwrap_or(0));
@@ -536,8 +560,11 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ["install", link] | ["install", link, "--dev"] | ["install", "--dev", link] => {
-            let repo = store.resolve(link).map_err(fail)?;
             let channel = args.contains(&"--dev").then_some(store::Channel::Dev);
+            if let Some(requester) = brokered_for() {
+                return install_for(library, &store, &requester, link, channel, lang);
+            }
+            let repo = store.resolve(link).map_err(fail)?;
             let app = store.install(library, &repo, channel, &mut progress()).map_err(fail)?;
             eprintln!();
             let m = &app.manifest;
@@ -593,6 +620,10 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ["upgrade", ids @ ..] => {
+            if let Some(requester) = brokered_for() {
+                let [id] = ids else { return Err("an app may update one Store app at a time: gizlet store upgrade ID".into()) };
+                return upgrade_for(library, &store, &requester, id, lang);
+            }
             let updates = store.updates(library).map_err(fail)?;
             for id in ids {
                 if !updates.iter().any(|u| u.id == *id && u.has_update()) {
@@ -637,6 +668,120 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(format!("wrong arguments for store\n{USAGE}")),
+    }
+}
+
+/// The app this command runs for, when the broker runs it for one.
+fn brokered_for() -> Option<String> {
+    std::env::var(crate::broker::FOR_ENV).ok().filter(|id| apps::is_valid_id(id))
+}
+
+/// Installs are a parent's choice in kids mode.
+fn refuse_in_kids_mode(library: &Library) -> Result<(), String> {
+    use crate::parental::Parental;
+    let prefix = library.prefix();
+    let parental = Parental::read(&Parental::path_in(prefix)).map_err(|e| format!("cannot read parental controls: {e}"))?;
+    if parental.has_pin() && parental.kids(&Profiles::new(prefix.to_path_buf()).current_id()?) {
+        return Err("apps cannot install anything in kids mode".into());
+    }
+    Ok(())
+}
+
+/// Asks the player whether to let `requester` install `request`'s gizlet,
+/// then does what they answered: `install` once accepted, nothing when
+/// declined, and when the Launcher is to ask later, exits with status 75.
+fn confirmed(request: crate::confirm::InstallRequest, install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    use crate::confirm::{ask_install, ConfirmResult};
+    match ask_install(&request) {
+        ConfirmResult::Accepted => install(),
+        ConfirmResult::Declined => Err(format!("installing {} was declined", request.target_name)),
+        ConfirmResult::Deferred => {
+            eprintln!("gizlet: installing {} {} waits for confirmation in the Launcher", request.target_name, request.version);
+            std::process::exit(crate::broker::DEFERRED);
+        }
+    }
+}
+
+fn requester_name(library: &Library, id: &str, lang: &str) -> String {
+    library.get(id).map(|app| app.manifest.name_for(lang).to_string()).unwrap_or_else(|_| id.to_string())
+}
+
+/// `gizlet store install LINK` from the app `requester`: a Store app, never
+/// a service or a file, once the player says so.
+fn install_for(library: &Library, store: &Store, requester: &str, link: &str, channel: Option<store::Channel>, lang: &str) -> Result<(), String> {
+    refuse_in_kids_mode(library)?;
+    let fail = |e: store::Error| e.to_string();
+    let repo = store.resolve(link).map_err(fail)?;
+    let detail = store.detail(&repo).map_err(fail)?;
+    let g = &detail.summary;
+    let name = g.name_for(lang).to_string();
+    if g.is_service() {
+        return Err(format!("{name} is a service: apps may only ask to install apps; install services from the Store in the Launcher"));
+    }
+    let release = g.channels.as_ref().and_then(|c| match channel.or(g.dev_only().then_some(store::Channel::Dev)) {
+        Some(store::Channel::Dev) => c.dev.as_ref().or(c.stable.as_ref()),
+        _ => c.stable.as_ref().or(c.dev.as_ref()),
+    });
+    let request = crate::confirm::InstallRequest {
+        requester_id: requester.into(),
+        requester_name: requester_name(library, requester, lang),
+        target_key: repo.clone(),
+        target_name: name.clone(),
+        version: release.map(|r| r.version.clone()).or_else(|| g.version.clone()).unwrap_or_default(),
+        size_bytes: detail.package_here().and_then(|p| p.size).unwrap_or(0),
+    };
+    let job = crate::store_jobs::Request { repo: repo.clone(), id: g.id.clone(), name: name.clone(), operation: crate::store_jobs::Operation::Install(Kind::App), channel };
+    confirmed(request, || queue_for(library, store, job, lang))
+}
+
+/// `gizlet store upgrade ID` from the app `requester`: an update of a Store app, once the player says so.
+fn upgrade_for(library: &Library, store: &Store, requester: &str, id: &str, lang: &str) -> Result<(), String> {
+    refuse_in_kids_mode(library)?;
+    if library.get(id)?.manifest.kind() != Kind::App {
+        return Err(format!("{id} is a service: apps may only ask to update apps"));
+    }
+    let updates = store.updates(library).map_err(|e| e.to_string())?;
+    let update = updates.iter().find(|u| u.id == id && u.has_update()).ok_or_else(|| format!("{id} has no update from the Store"))?;
+    let request = crate::confirm::InstallRequest {
+        requester_id: requester.into(),
+        requester_name: requester_name(library, requester, lang),
+        target_key: update.repo.clone(),
+        target_name: update.name_for(lang).to_string(),
+        version: update.version.clone().unwrap_or_default(),
+        size_bytes: update.package.as_ref().and_then(|p| p.size).unwrap_or(0),
+    };
+    let job = crate::store_jobs::Request {
+        repo: update.repo.clone(),
+        id: update.id.clone(),
+        name: update.name_for(lang).to_string(),
+        operation: crate::store_jobs::Operation::Upgrade(Box::new(update.clone())),
+        channel: None,
+    };
+    confirmed(request, || queue_for(library, store, job, lang))
+}
+
+/// Hands an install the player accepted to the Store's queue, which goes on
+/// installing it after the app that asked has ended. Without the queue's
+/// service, as off Gizlet OS, it installs here and now.
+fn queue_for(library: &Library, store: &Store, job: crate::store_jobs::Request, lang: &str) -> Result<(), String> {
+    let name = job.name.clone();
+    #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+    {
+        let _ = (store, lang);
+        let queued = crate::store_jobs::Remote::new(library).submit(vec![job]).map_err(|e| e.to_string())?;
+        println!("{}", if queued.is_empty() { format!("{name} is already in the Store's queue") } else { format!("{name} is in the Store's queue") });
+        Ok(())
+    }
+    #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+    {
+        let app = match &job.operation {
+            crate::store_jobs::Operation::Upgrade(update) => store.upgrade(library, update, &mut progress()),
+            _ => store.install_expecting(library, &job.repo, &job.id, Kind::App, job.channel, &mut progress()),
+        }
+        .map_err(|e| e.to_string())?;
+        eprintln!();
+        println!("installed {name}: {} {} ({})", app.manifest.id, app.manifest.version, app.manifest.name_for(lang));
+        Ok(())
     }
 }
 
@@ -690,6 +835,11 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
         }
         // Run by gizlet-services.service at boot.
         ["boot"] => {
+            // Before any service or app starts: owners, modes and users as
+            // apps and services without root need them, whatever left them otherwise.
+            if crate::accounts::enforced() {
+                crate::layout::prepare_now(library);
+            }
             // Print jobs left from before the restart go on.
             if let Err(error) = crate::print::spool::Spool::new(library.prefix()).resume() {
                 eprintln!("gizlet: cannot resume printing: {error}");
@@ -734,6 +884,10 @@ fn print_status(library: &Library, service: &Service) {
     println!("unit: {}", services::unit_name(id));
     println!("package: {}", service.package.dir.display());
     println!("state folder: {} (this profile's)", library.service_data(id).display());
+    if let Some(uid) = crate::accounts::uid_of(library.prefix(), id) {
+        let capabilities = if m.capabilities.is_empty() { "none".to_string() } else { m.capabilities.join(" ") };
+        println!("user: {uid}, capabilities: {capabilities}");
+    }
     println!("runtime folder: {}", library.service_runtime(id).display());
     println!("log: gizlet service logs {id}");
     match services::settings_program(m, &service.package.dir) {
@@ -767,14 +921,42 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     crate::parental::check_launch(library.prefix(), id)?;
     let settings = settings::current();
     let (lang, swap_ab) = (settings.language.app_code(), settings.swap_ab);
+    // On Gizlet OS every app, and every service's settings program, runs as its own user.
+    let enforced = crate::accounts::enforced();
+    if enforced {
+        crate::layout::ensure_prepared(library);
+    }
     // Held until the program exits, so `gizlet install` and `uninstall` refuse meanwhile.
     let (package, running) = open_program(library, id, recover)?;
-    let (program, mut cmd) = if package.manifest.kind() == Kind::Service {
-        (package.settings().unwrap_or_default(), library.settings_command(&package, lang, swap_ab, args)?)
+    let service = package.manifest.kind() == Kind::Service;
+    if let Some(problem) = package.manifest.rootfs_problem(Some(&package.dir)) {
+        return Err(format!("cannot start {id}: {problem}"));
+    }
+    let run_as = if enforced { Some(crate::accounts::Credentials::app(library.package_uid(id)?)) } else { None };
+    let (program, mut cmd) = if service {
+        (package.settings().unwrap_or_default(), library.settings_command(&package, lang, swap_ab, args, run_as.as_ref())?)
     } else {
-        let cmd = apps::command(library, &package, lang, swap_ab, args).map_err(|e| format!("cannot prepare {id}: {e}"))?;
+        let cmd = apps::command(library, &package, lang, swap_ab, args, run_as.as_ref()).map_err(|e| format!("cannot prepare {id}: {e}"))?;
         library.record_played(id);
         (package.entry(), cmd)
+    };
+    // Its own root filesystem, which it builds its tree on without root.
+    let rootfs = match (&run_as, package.manifest.rootfs.as_deref()) {
+        (Some(_), Some(image)) => Some(crate::layout::Rootfs::mount(id, &package.dir.join(image)).map_err(|e| format!("cannot start {id}: {e}"))?),
+        _ => None,
+    };
+    if let Some(rootfs) = &rootfs {
+        cmd.env("GIZLET_ROOTFS", rootfs.path());
+    }
+    // What it may ask of root through `gizlet`.
+    let broker = match &run_as {
+        Some(user) => {
+            let caller = crate::broker::Caller { id: id.into(), service, uid: user.uid, lang: lang.into(), swap_ab };
+            let broker = crate::broker::Broker::start(caller, library.prefix()).map_err(|e| format!("cannot start {id}: {e}"))?;
+            cmd.env(crate::broker::BROKER_ENV, broker.path());
+            Some(broker)
+        }
+        None => None,
     };
     #[cfg(unix)]
     {
@@ -795,12 +977,21 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     }
     // Pressing Home ends the app, or opens the system menu, which can end it
     // or send it to the background; either way the launcher comes back.
-    let outcome = crate::supervise::run_app(id, &mut cmd).map_err(|e| format!("cannot start {}: {e}", program.display()))?;
+    let outcome = crate::supervise::run_app_with(id, &mut cmd, |pid, foreground| {
+        if let Some(broker) = &broker {
+            broker.started(pid, foreground);
+        }
+    })
+    .map_err(|e| format!("cannot start {}: {e}", program.display()))?;
     drop(running);
     let status = match outcome {
         crate::supervise::Outcome::Ended(status) => status,
+        // In the background it goes on with its root filesystem, and its broker
+        // listens again, at the same path, once it comes forward.
         crate::supervise::Outcome::EndedAway | crate::supervise::Outcome::Background => std::process::exit(0),
     };
+    drop(broker);
+    drop(rootfs);
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -847,4 +1038,25 @@ fn launcher_running() -> bool {
     };
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .is_ok_and(|c| String::from_utf8_lossy(&c).contains("gizlet-launcher"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apps_cannot_install_anything_in_kids_mode() {
+        let prefix = std::env::temp_dir().join(format!("gizlet-cli-kids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        let kid = Profiles::new(prefix.clone()).create("Kid").unwrap();
+        let library = Library::new(prefix.clone());
+        assert!(refuse_in_kids_mode(&library).is_ok(), "without parental controls");
+        let mut parental = crate::parental::Parental::default();
+        parental.set_pin("1234").unwrap();
+        parental.set_child(&kid.id, true);
+        parental.save(&crate::parental::Parental::path_in(&prefix)).unwrap();
+        let err = refuse_in_kids_mode(&library).unwrap_err();
+        assert!(err.contains("kids mode"), "{err}");
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
 }

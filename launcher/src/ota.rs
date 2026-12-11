@@ -697,6 +697,8 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     }
     let store = Path::new(STORE);
     fs::create_dir_all(store).map_err(error)?;
+    // Apps without root pass through to the Launcher's CLI and the Runtime here.
+    crate::accounts::set_mode(store, 0o711).map_err(error)?;
     let current = pointer("current");
     let previous = pointer("previous");
     // The newest stable release stays too, so a device back on stable starts it without a download.
@@ -748,6 +750,7 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     let staging = work.0.file_name().and_then(|name| name.to_str()).ok_or("Invalid staging path")?;
     let suffix = staging.strip_prefix(".stage.").ok_or("Invalid staging directory")?;
     let generation = format!("{}.{suffix}", offer.tag);
+    crate::accounts::set_mode(&work.0, 0o711).map_err(error)?;
     persist(&work.0)?;
     fs::rename(&work.0, store.join(&generation)).map_err(error)?;
     let next = store.join("pending.new");

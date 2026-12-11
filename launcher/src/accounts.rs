@@ -1,0 +1,510 @@
+//! Who apps and services run as on Gizlet OS. Root keeps the OS's own
+//! services; every installed app and Store service gets a user of its own.
+//!
+//! | Who | User and group |
+//! | --- | --- |
+//! | Every profile's `home/` | [`HOME_UID`]:[`HOME_GID`] (1000:1000, `gizlet-home`) |
+//! | An app or a service | Its own UID from [`FIRST_UID`] to [`LAST_UID`], GID the same |
+//!
+//! Root-side `gizlet` allocates one UID per package ID, the first time the
+//! ID is installed or found installed, and records it in
+//! `<prefix>/device/settings/uids.json` (root, 0600):
+//! `{"schema": 1, "ids": {"io.gizlet.retroarch": 20000}}`. A UID is never
+//! reused and stays after an uninstall, so an app installed again finds its
+//! saves and a service its state.
+//!
+//! Users are used by number only: the read-only base's `/etc/passwd` cannot
+//! gain entries by OTA, so nothing here depends on a name resolving. Bases
+//! built since name the home user `gizlet-home`; `ps` and `ls -l` show the
+//! other numbers as they are.
+//!
+//! Privileges are dropped by root-side `gizlet` itself, never by systemd's
+//! `User=`, which fails a unit whose UID has no passwd entry:
+//! [`Credentials::apply`] for `gizlet run` (apps and services' settings
+//! programs) and [`Credentials::drop_now`] for `gizlet service exec`.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// The owner of every profile's `home/`, which all apps share through this group.
+pub const HOME_UID: u32 = 1000;
+pub const HOME_GID: u32 = 1000;
+/// The UIDs given to apps and services: one per package ID, GID the same.
+pub const FIRST_UID: u32 = 20000;
+pub const LAST_UID: u32 = 59999;
+/// Apps run with this umask, so what they make in `home/` stays the home group's.
+pub const APP_UMASK: u32 = 0o007;
+/// The base's groups for the hardware apps use, looked up by name: controls,
+/// display and GPU, sound. A group the base lacks is left out.
+pub const HARDWARE_GROUPS: [&str; 4] = ["input", "video", "render", "audio"];
+
+const SCHEMA: u32 = 1;
+
+/// Whether this process runs as root.
+pub fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Whether this is Gizlet OS itself, where apps and services run as their own users.
+pub fn on_device() -> bool {
+    cfg!(all(target_os = "linux", feature = "gizlet-os"))
+}
+
+/// Whether this process gives apps and services their own users: root on Gizlet OS.
+pub fn enforced() -> bool {
+    on_device() && is_root()
+}
+
+/// `uids.json`: the UID of every package ID ever installed here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Table {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    ids: BTreeMap<String, u32>,
+}
+
+impl Table {
+    pub fn path(prefix: &Path) -> PathBuf {
+        prefix.join("device/settings/uids.json")
+    }
+
+    /// The table under `prefix`: empty without one. Entries outside the
+    /// range, for invalid IDs, or with a UID another ID already has are left
+    /// out, so no app ever shares a user or runs as one it should not.
+    pub fn read(prefix: &Path) -> io::Result<Table> {
+        match fs::read(Self::path(prefix)) {
+            Ok(bytes) => Ok(Table::parse(&bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Table::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn parse(bytes: &[u8]) -> Table {
+        let read: Table = serde_json::from_slice(bytes).unwrap_or_default();
+        let mut taken = std::collections::BTreeSet::new();
+        let ids = read
+            .ids
+            .into_iter()
+            .filter(|(id, uid)| crate::apps::is_valid_id(id) && (FIRST_UID..=LAST_UID).contains(uid) && taken.insert(*uid))
+            .collect();
+        Table { schema: SCHEMA, ids }
+    }
+
+    pub fn get(&self, id: &str) -> Option<u32> {
+        self.ids.get(id).copied()
+    }
+
+    /// Every ID with its UID.
+    pub fn ids(&self) -> &BTreeMap<String, u32> {
+        &self.ids
+    }
+
+    /// The UID for `id`, giving it the next one when it has none: above
+    /// every UID given so far, or the lowest free one once those run out.
+    pub fn assign(&mut self, id: &str) -> Result<u32, String> {
+        if let Some(uid) = self.get(id) {
+            return Ok(uid);
+        }
+        if !crate::apps::is_valid_id(id) {
+            return Err(format!("{id:?} is not a package ID"));
+        }
+        let next = match self.ids.values().max() {
+            Some(&max) if max < LAST_UID => max + 1,
+            Some(_) => {
+                let used: std::collections::BTreeSet<u32> = self.ids.values().copied().collect();
+                (FIRST_UID..=LAST_UID).find(|uid| !used.contains(uid)).ok_or("every user ID for apps and services is taken")?
+            }
+            None => FIRST_UID,
+        };
+        self.ids.insert(id.into(), next);
+        Ok(next)
+    }
+
+    fn write(&self, prefix: &Path) -> io::Result<()> {
+        let path = Self::path(prefix);
+        let dir = path.parent().expect("uids.json has a folder");
+        create_private_dir(dir)?;
+        let mut bytes = serde_json::to_vec_pretty(&Table { schema: SCHEMA, ids: self.ids.clone() }).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let written = (|| {
+            let mut file = new_private_file(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&tmp, &path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written
+    }
+}
+
+/// The UID of `id`, if one was given.
+pub fn uid_of(prefix: &Path, id: &str) -> Option<u32> {
+    Table::read(prefix).ok()?.get(id)
+}
+
+/// Gives each of `ids` without a UID the next one, recording them before it
+/// returns, and returns the table. Two processes at once take turns.
+pub fn assign(prefix: &Path, ids: &[&str]) -> Result<Table, String> {
+    let path = Table::path(prefix);
+    let what = |e: io::Error| format!("{}: {e}", path.display());
+    let dir = path.parent().expect("uids.json has a folder");
+    create_private_dir(dir).map_err(what)?;
+    let lock = File::options().create(true).truncate(false).write(true).open(dir.join(".uids.lock")).map_err(what)?;
+    lock.lock().map_err(what)?;
+    let mut table = Table::read(prefix).map_err(what)?;
+    let before = table.clone();
+    for id in ids {
+        table.assign(id)?;
+    }
+    if table != before {
+        table.write(prefix).map_err(what)?;
+    }
+    Ok(table)
+}
+
+/// The groups apps and services' settings programs get: the home group and
+/// those of [`HARDWARE_GROUPS`] that `/etc/group` names.
+pub fn app_groups() -> Vec<u32> {
+    groups_from(&fs::read_to_string("/etc/group").unwrap_or_default())
+}
+
+/// [`app_groups`] from the text of an `/etc/group`.
+pub fn groups_from(group_file: &str) -> Vec<u32> {
+    let mut groups = vec![HOME_GID];
+    for name in HARDWARE_GROUPS {
+        let gid = group_file.lines().find_map(|line| {
+            let mut fields = line.split(':');
+            (fields.next() == Some(name)).then(|| fields.nth(1)?.parse::<u32>().ok()).flatten()
+        });
+        if let Some(gid) = gid.filter(|gid| !groups.contains(gid)) {
+            groups.push(gid);
+        }
+    }
+    groups
+}
+
+/// The number of each capability a service may declare ([`crate::apps::CAPABILITIES`]).
+pub fn capability_number(name: &str) -> Option<u32> {
+    match name {
+        "CAP_NET_BIND_SERVICE" => Some(10),
+        "CAP_NET_ADMIN" => Some(12),
+        "CAP_NET_RAW" => Some(13),
+        _ => None,
+    }
+}
+
+/// What root keeps in a service unit's bounding set besides the declared
+/// capabilities, to become the service's user in `gizlet service exec`:
+/// changing groups, user, its own bounding set, and the owner of its folders.
+pub const SERVICE_EXEC_CAPABILITIES: [&str; 4] = ["CAP_SETUID", "CAP_SETGID", "CAP_SETPCAP", "CAP_CHOWN"];
+
+/// The user a program runs as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credentials {
+    pub uid: u32,
+    pub gid: u32,
+    /// Supplementary groups.
+    pub groups: Vec<u32>,
+    /// The umask it starts with, when it is set.
+    pub umask: Option<u32>,
+    /// A service's declared capabilities, by number: kept in its bounding,
+    /// permitted, effective and inheritable sets and made ambient, so they
+    /// survive the exec of its entry. `None` for apps.
+    pub capabilities: Option<Vec<u32>>,
+}
+
+impl Credentials {
+    /// An app, or a service's settings program: its own user and group, with
+    /// the app groups, umask 007, and no new privileges.
+    pub fn app(uid: u32) -> Credentials {
+        Credentials { uid, gid: uid, groups: app_groups(), umask: Some(APP_UMASK), capabilities: None }
+    }
+
+    /// A service's daemon: its own user and group, no supplementary groups,
+    /// and the capabilities of `declared` that a service may have; without
+    /// any, no new privileges.
+    pub fn service(uid: u32, declared: &[String]) -> Credentials {
+        let mut capabilities: Vec<u32> = declared.iter().filter_map(|c| capability_number(c)).collect();
+        capabilities.sort_unstable();
+        capabilities.dedup();
+        Credentials { uid, gid: uid, groups: Vec::new(), umask: None, capabilities: Some(capabilities) }
+    }
+
+    /// Has `cmd` run as this user: in the child, before its program starts,
+    /// [`Credentials::drop_now`].
+    #[cfg(target_os = "linux")]
+    pub fn apply(&self, cmd: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+        let user = self.clone();
+        // SAFETY: drop_now only makes system calls, which are async-signal-safe,
+        // on memory allocated before the fork.
+        unsafe {
+            cmd.pre_exec(move || user.drop_now());
+        }
+    }
+
+    /// Elsewhere programs run as the user who runs the Launcher.
+    #[cfg(not(target_os = "linux"))]
+    pub fn apply(&self, _cmd: &mut std::process::Command) {}
+
+    /// Makes this process, root, this user for good: the supplementary
+    /// groups, then the group and user IDs (real, effective and saved), and
+    /// the umask. An app gets no new privileges, so no setuid program gives
+    /// root back. A service first loses every bounding-set capability it did
+    /// not declare and keeps the declared ones through the change of user,
+    /// then has them permitted, effective, inheritable and ambient; with none
+    /// declared, its permitted set ends empty and it gets no new privileges.
+    /// Allocates nothing, so it may run between fork and exec.
+    #[cfg(target_os = "linux")]
+    pub fn drop_now(&self) -> io::Result<()> {
+        let check = |result: libc::c_int| if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+        let prctl = |option: libc::c_int, arg: libc::c_ulong, arg3: libc::c_ulong| unsafe { libc::prctl(option, arg, arg3, 0 as libc::c_ulong, 0 as libc::c_ulong) };
+        let declared = self.capabilities.as_deref().unwrap_or(&[]);
+        let keep = !declared.is_empty();
+        if self.capabilities.is_some() {
+            // Every capability the kernel knows, up to the first it does not.
+            for cap in 0..64u32 {
+                if declared.contains(&cap) {
+                    continue;
+                }
+                if prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0) != 0 {
+                    if io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+                        break;
+                    }
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        check(unsafe { libc::setgroups(self.groups.len(), self.groups.as_ptr()) })?;
+        if keep {
+            check(prctl(libc::PR_SET_KEEPCAPS, 1, 0))?;
+        }
+        check(unsafe { libc::setresgid(self.gid, self.gid, self.gid) })?;
+        check(unsafe { libc::setresuid(self.uid, self.uid, self.uid) })?;
+        if let Some(mask) = self.umask {
+            unsafe { libc::umask(mask as libc::mode_t) };
+        }
+        if keep {
+            check(prctl(libc::PR_SET_KEEPCAPS, 0, 0))?;
+            set_capabilities(declared)?;
+            for &cap in declared {
+                check(prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE as libc::c_ulong, cap as libc::c_ulong))?;
+            }
+            Ok(())
+        } else {
+            check(prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0))
+        }
+    }
+}
+
+/// Sets this process's permitted, effective and inheritable capabilities to `caps` (each below 64).
+#[cfg(target_os = "linux")]
+fn set_capabilities(caps: &[u32]) -> io::Result<()> {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const VERSION_3: u32 = 0x2008_0522;
+    let mask = caps.iter().fold(0u64, |mask, &cap| mask | 1 << cap);
+    let word = |shift: u32| {
+        let bits = (mask >> shift) as u32;
+        Data { effective: bits, permitted: bits, inheritable: bits }
+    };
+    let mut header = Header { version: VERSION_3, pid: 0 };
+    let data = [word(0), word(32)];
+    // SAFETY: capset(2) with a version 3 header and its two data words.
+    if unsafe { libc::syscall(libc::SYS_capset, &mut header as *mut Header, data.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Creates `dir` and its parents if missing; `dir` itself only its owner can enter.
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    set_mode(dir, 0o700)
+}
+
+fn new_private_file(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gizlet-accounts-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn each_id_gets_its_own_uid_once_and_keeps_it() {
+        let prefix = temp("assign");
+        let table = assign(&prefix, &["io.gizlet.retroarch", "io.gizlet.ppsspp"]).unwrap();
+        assert_eq!(table.get("io.gizlet.retroarch"), Some(FIRST_UID));
+        assert_eq!(table.get("io.gizlet.ppsspp"), Some(FIRST_UID + 1));
+        // Asked again, nothing changes; a new ID comes after every UID given.
+        let table = assign(&prefix, &["io.gizlet.ppsspp", "dev.example.tailsplit"]).unwrap();
+        assert_eq!(table.get("io.gizlet.ppsspp"), Some(FIRST_UID + 1));
+        assert_eq!(table.get("dev.example.tailsplit"), Some(FIRST_UID + 2));
+        assert_eq!(uid_of(&prefix, "io.gizlet.retroarch"), Some(FIRST_UID));
+        assert_eq!(uid_of(&prefix, "dev.example.unknown"), None);
+        let text = fs::read_to_string(Table::path(&prefix)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["schema"], 1);
+        assert_eq!(json["ids"]["io.gizlet.retroarch"], 20000);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(Table::path(&prefix)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(assign(&prefix, &["Not An ID"]).is_err());
+        let _ = fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn uids_are_never_reused() {
+        // An ID removed from the table by hand does not give its UID to the next one.
+        let mut table = Table::parse(br#"{"schema":1,"ids":{"dev.example.a":20000,"dev.example.c":20007}}"#);
+        assert_eq!(table.assign("dev.example.b").unwrap(), 20008);
+        // Past the last UID, a free one below.
+        let mut full = Table::parse(br#"{"schema":1,"ids":{"dev.example.a":20000,"dev.example.z":59999}}"#);
+        assert_eq!(full.assign("dev.example.b").unwrap(), 20001);
+    }
+
+    #[test]
+    fn a_damaged_table_never_names_root_or_a_shared_uid() {
+        let table = Table::parse(br#"{"schema":1,"ids":{"dev.example.root":0,"dev.example.home":1000,"dev.example.high":60000,
+            "dev.example.a":20001,"dev.example.b":20001,"Bad ID":20002}}"#);
+        assert_eq!(table.ids().len(), 1, "{table:?}");
+        assert_eq!(table.get("dev.example.a"), Some(20001));
+        assert_eq!(Table::parse(b"not json").ids().len(), 0);
+    }
+
+    #[test]
+    fn apps_get_the_home_group_and_the_hardware_groups_the_base_has() {
+        let group = "root:x:0:\naudio:x:29:\nvideo:x:44:\ninput:x:101:\nother:x:5:\n";
+        assert_eq!(groups_from(group), [1000, 101, 44, 29], "render is missing and left out");
+        assert_eq!(groups_from(""), [1000]);
+    }
+
+    /// As root only, as on Gizlet OS (`sudo cargo test` on Linux): a program
+    /// started with an app's credentials has its user, group and groups, umask
+    /// 007, no capabilities and no new privileges.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_runs_as_the_app_with_no_way_back_to_root() {
+        if !is_root() {
+            return;
+        }
+        let user = Credentials { groups: vec![HOME_GID, 44], ..Credentials::app(20123) };
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "id -u; id -g; id -G; umask; grep -E '^(NoNewPrivs|CapEff|CapPrm):' /proc/self/status"]);
+        user.apply(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!([lines[0], lines[1], lines[3]], ["20123", "20123", "0007"], "{text}");
+        let mut groups: Vec<&str> = lines[2].split(' ').collect();
+        groups.sort();
+        assert_eq!(groups, ["1000", "20123", "44"], "{text}");
+        for line in ["NoNewPrivs:\t1", "CapEff:\t0000000000000000", "CapPrm:\t0000000000000000"] {
+            assert!(lines.contains(&line), "{line} in {text}");
+        }
+    }
+
+    #[test]
+    fn a_service_keeps_only_the_networking_capabilities_it_declares() {
+        let declared = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let service = Credentials::service(20004, &declared(&["CAP_NET_RAW", "CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_NET_RAW"]));
+        assert_eq!(service.capabilities.as_deref(), Some(&[12, 13][..]), "only networking, each once");
+        assert_eq!((service.uid, service.gid, service.groups.len(), service.umask), (20004, 20004, 0, None));
+        assert_eq!(Credentials::service(20005, &[]).capabilities.as_deref(), Some(&[][..]));
+        let app = Credentials::app(20006);
+        assert_eq!((app.capabilities, app.umask, app.groups[0]), (None, Some(0o007), HOME_GID));
+        for name in crate::apps::CAPABILITIES {
+            assert!(capability_number(name).is_some(), "{name}");
+        }
+    }
+
+    /// As root only, as on Gizlet OS (`sudo cargo test` on Linux): a service
+    /// dropped to its user keeps exactly its declared capabilities, ambient
+    /// so its entry has them, and its bounding set holds nothing else; one
+    /// declaring none has no capabilities and no new privileges.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_service_runs_as_its_user_with_its_capabilities_only() {
+        if !is_root() {
+            return;
+        }
+        let status = |user: Credentials| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "id -u; id -G; grep -E '^(Cap(Prm|Eff|Inh|Bnd|Amb)|NoNewPrivs):' /proc/self/status"]);
+            user.apply(&mut cmd);
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let text = status(Credentials::service(20124, &["CAP_NET_ADMIN".to_string()]));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!([lines[0], lines[1]], ["20124", "20124"], "{text}");
+        for line in ["CapPrm:\t0000000000001000", "CapEff:\t0000000000001000", "CapInh:\t0000000000001000",
+                     "CapBnd:\t0000000000001000", "CapAmb:\t0000000000001000", "NoNewPrivs:\t0"] {
+            assert!(lines.contains(&line), "{line} in {text}");
+        }
+        let text = status(Credentials::service(20125, &[]));
+        for line in ["CapPrm:\t0000000000000000", "CapEff:\t0000000000000000", "CapAmb:\t0000000000000000",
+                     "CapBnd:\t0000000000000000", "NoNewPrivs:\t1"] {
+            assert!(text.lines().any(|l| l == line), "{line} in {text}");
+        }
+    }
+}

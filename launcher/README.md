@@ -102,6 +102,13 @@ The Launcher saves each Store app's category on the device. Opening the Store re
 
 Any other schema, a schema 2 manifest without `kind`, and a schema 1 manifest whose `kind` is not `app` are refused. [Manifest contract](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#manifestjson)
 
+Two optional fields concern what a package may do without root (see [Users and permissions](#users-and-permissions)). Every install checks them, from the Store, the inbox and `gizlet install`, and refuses a package that breaks a rule:
+
+| Field | For | Rule |
+| --- | --- | --- |
+| `rootfs` | Apps | A SquashFS image in the package, by a relative path to a regular file, such as `"runtime.sqfs"` |
+| `capabilities` | Services | Kernel capabilities from `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, each once |
+
 The installer accepts stored or deflated entries with canonical relative names. It rejects links, devices, setuid files, encryption and ZIP64, verifies every file against `CHECKSUMS`, and checks the reverse-DNS `id` and whether the device supports the package's `target` and `tier` (`aarch64-unknown-linux-gnu` or a static `-musl` program, and `lite` on the R36S). The package is unpacked beside the installed version and replaces it only when complete.
 
 | Path | Holds |
@@ -111,6 +118,30 @@ The installer accepts stored or deflated entries with canonical relative names. 
 | `/run/gizlet/profile/launcher/recent.ini` | When each app last ran in the current profile, for the shelf's order |
 
 An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR` (its folder in the current profile), `GIZLET_LANG` (`zh-CN` or `en`, from the profile's language) and `GIZLET_SWAP_AB` (`1` or `0`). A dynamically linked entry runs through Gizlet runtime 1's `gizlet-run`, so it gets the runtime's glibc, raylib and Mesa; scripts and static executables run as they are.
+
+### Users and permissions
+
+On Gizlet OS no app or Store service runs as root. Root keeps the OS's own services, the Launcher, the Store's queue, the inbox, the AI gateway and the device's credentials. [Users](src/accounts.rs) · [Owners and modes](src/layout.rs)
+
+- **Users.** Root-side `gizlet` gives every package ID a user of its own, from UID 20000 to 59999 with the GID the same, when it is installed or found installed. `/data/device/settings/uids.json` (root, 0600) records them; a UID is never reused and stays after an uninstall, so an app installed again finds its saves. Users are used by number: the read-only base cannot gain passwd entries by OTA, so `ps` and `ls -l` show numbers. The home user and group are 1000:1000, named `gizlet-home` on bases built since.
+- **Apps.** `gizlet run` sets the app's supplementary groups (the home group and the base's `input`, `video`, `render` and `audio` groups, for controls, display, GPU and sound), its group and user, umask 007 and no new privileges before the entry starts, after creating its save folder for it (0700). Its `XDG_CACHE_HOME` is `/data/device/cache/apps/<id>`, its own; `PATH` starts with `/run/gizlet/bin`, this boot's CLI. A service's settings program runs the same way as the service's user.
+- **Its own root filesystem.** For an app with `rootfs`, `gizlet run` loop-mounts the image (`ro,nodev,nosuid`) at `/run/gizlet-rootfs/<id>` before dropping root, sets `GIZLET_ROOTFS` to it, and unmounts it lazily when the app ends. The kernel lets unprivileged users make user namespaces, so the app builds its tree on it as its own user: `unshare --user --map-root-user --mount [--pid --fork]`, then `mount --rbind "$GIZLET_ROOTFS" root`, tmpfs on `root/tmp`, `root/run` and `root/dev`, binds of the `/dev` nodes, `/sys`, `/run/udev`, `/home`, `/media`, `/mnt` and its save folder, then `pivot_root` or `chroot`. Only root is mapped, so it cannot change user inside and does not need to. Where a fresh `proc` is refused, `mount --rbind /proc`; remounts keep the source's locked flags (`nosuid`, `nodev`, `noexec`).
+- **`gizlet` from an app.** Apps call `gizlet` as before. The CLI, finding itself without root, hands the whole command line to the root `gizlet run` that started the app, over the socket in `GIZLET_BROKER`, with its standard input, output and error; it relays SIGTERM, SIGINT and SIGHUP and exits with the command's status. Root knows the app by the socket peer's UID, not by anything the app says, and runs only: `list`, `target`, `network site`, `input resolve`, `ai status`, `store search`, `store info`, `store updates`, `print printers`, `print jobs`, `print status`, `print discover`, `print default` and `print paper` without a value, `print submit` (a file is opened as the app and sent as standard input), `print cancel` of the app's own jobs, `run ID [ARGS]` (the other app as its own user, kids mode's list applying), and a settings program's `service start|stop|restart|status|logs|enable|disable` of its own service. `input resolve` and `target` also run as the app itself. Everything else is refused, naming the command, with status 77; without `GIZLET_BROKER` the CLI says to start the program from the Launcher.
+- **Installs an app asks for.** `gizlet store install LINK [--dev]` and `gizlet store upgrade ID` from an app install or update Store apps only, never a service or a file, are refused in kids mode, and need the player's confirmation, which the app cannot give: it cannot make input devices. Once accepted, the Store's queue installs it. Where the confirmation waits for the Launcher, the request is written to `/run/gizlet/confirm/<n>.json` and the command exits with status 75, saying the install waits for confirmation in the Launcher. [Confirmation](src/confirm.rs) · [Broker](src/broker.rs)
+
+| Path | Owner and mode |
+| --- | --- |
+| `/data/device/`, `packages/`, `packages/apps/`, `packages/services/`, `runtime/`, `launcher-releases/`, `ota/`, `cache/`, `cache/apps/` | root, 0711 |
+| `packages/apps/<id>/`, `packages/services/<id>/`, each Launcher release | root, folders 0755, files 0755 when executable and 0644 otherwise |
+| `store/`, `settings/`, `inbox/`, `print/` | root, 0700 |
+| `/data/profiles/`, `profiles/<p>/launcher/` | root, 0700 |
+| `profiles/<p>/`, `profiles/<p>/apps/`, `profiles/<p>/services/` | root, 0711 |
+| `profiles/<p>/apps/<id>/`, `profiles/<p>/services/<id>/`, `cache/apps/<id>/` | the package's user, 0700 |
+| `profiles/<p>/home/` | 1000:1000, folders 2770, files 0660 (0770 when executable) |
+
+An app reaches the current profile only through `/run/gizlet/profile` and `/home`. Package IDs are public, so another app can name a save folder, but cannot enter it. Every app is in the home group and runs under umask 007, so what one makes in `/home` the others can change.
+
+Every boot, before services and apps start, `gizlet service boot` makes it so: it gives installed packages without a user one, then fixes what is wrong, for every profile, since a switch restarts into another. It walks with `lstat` and never follows a link, changes the owner of the entry itself, never enters another filesystem and leaves device nodes and hard-linked files alone. Everything under a profile's `apps/<id>/` and `services/<id>/` goes to that package's user, whatever its old owner: before this, RetroArch, PPSSPP and Browser wrote their saves as nobody (65534), other apps as root. `home/` goes to the home user and group. Package folders written 0700 by older installers and desktop apps become 0755. The Runtime (`/run/gizlet-ota-runtime`, `/data/device/runtime/1-current`, `/data/device/runtime/1`) is made reachable by every user, and `net.ipv4.ping_group_range` lets every group ping. A rollback to an older Launcher runs everything as root again and still works; the next boot of a newer one fixes what it made. `/data/device/info.json` says `"unprivileged": true`, so desktop apps say so before installing a service.
 
 An app that plays for a long time without input can hold the device through gizlet-power's socket, `/run/gizlet/power.sock`. It connects and sends one request per line; the request holds until the next one or until the connection closes, so an app that exits or crashes gives the device back to its idle timer. Any user may connect.
 
@@ -132,7 +163,7 @@ Press B to go back one level in Launcher Settings. From the category list, B ret
 
 While neither holds the display, the LCD shows the kernel's text console. start.sh clears it and hides its cursor, and the kernel prints no messages there, so a switch shows black until the app draws its first frame. At boot the boot splash holds the LCD instead: the Launcher connects to `/run/gizlet-splash.sock` as it starts, sends `finish` right before it opens the display, waits up to 800 ms for the splash to end into black, and fades Home in from black over 220 ms. [Handoff](src/splash.rs)
 
-On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected at boot. On a computer, run `cargo run --release --bin gizlet-cli -- COMMAND` from `launcher/`. Set `GIZLET_PREFIX` to choose the data root that holds `device/` and `profiles/`; it is `/data` on Gizlet OS. [Commands](src/cli.rs)
+On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected at boot. Apps and services' settings programs run without root, and their `gizlet` asks root for what they may do (see [Users and permissions](#users-and-permissions)). On a computer, run `cargo run --release --bin gizlet-cli -- COMMAND` from `launcher/`. Set `GIZLET_PREFIX` to choose the data root that holds `device/` and `profiles/`; it is `/data` on Gizlet OS. [Commands](src/cli.rs)
 
 | Command | Does |
 | --- | --- |
@@ -192,7 +223,7 @@ The Store page shows featured cards on top and category grids below. Left and Ri
 
 The Store's tabs are Featured, Games, Apps, Services and Updates. L and R switch between them. Featured is a gallery of large cards that Left and Right scroll through. The other tabs and search results are icon grids, four across. Press A to open a gizlet's details, X for Direct Lookup or Y for keyword search. A gizlet's page shows its description, then its controls under it.
 
-Search (Y) finds apps and services. Press X to open a gizlet's page, including unlisted ones. Choose **GitHub Repository** and enter `owner/repo` (for example, `gizlet/overeaten`), or choose **Short ID** and enter an ID such as `rocket`. The Store asks for confirmation before installing a service because it runs as root and may start at boot. While a gizlet downloads or installs, its card shows progress. On its page, press A on the stop button to cancel a queued or active download before installation starts. Without a network, the Store shows the last saved lists. [Store pages](src/ui/store.rs) · [Store state](src/storefront.rs)
+Search (Y) finds apps and services. Press X to open a gizlet's page, including unlisted ones. Choose **GitHub Repository** and enter `owner/repo` (for example, `gizlet/overeaten`), or choose **Short ID** and enter an ID such as `rocket`. The Store asks for confirmation before installing a service because it starts now and at every boot; the confirmation lists the kernel capabilities it declares. While a gizlet downloads or installs, its card shows progress. On its page, press A on the stop button to cancel a queued or active download before installation starts. Without a network, the Store shows the last saved lists. [Store pages](src/ui/store.rs) · [Store state](src/storefront.rs)
 
 ### Update channels
 
@@ -231,7 +262,7 @@ On a card whose boot partition's `features` says `card-install` (Gizlet OS 0.5.2
 3. It records the origin in `/data/device/store/origins.json`, or forgets it for a `.gzl` file, and deletes `pending.json`.
 4. A starred app is added to the `launcher/inbox-stars` of the profile the next boot mounts, or to `/data/device/inbox-stars` on a card with no profile yet, as a freshly written one.
 
-The files are as the handheld writes them: folders 0700, since every `gizlet` command runs under umask 077, package files 0755 when their zip mode is executable and 0644 otherwise, the entry 0755, all root's; `origins.json`, `pending.json` and the stars files 0600. An uninstall moves the app's folder aside as `.remove-…`, deletes it and forgets its origin; every profile keeps its saves.
+The files are as the handheld writes them: the package's folders 0755, its files 0755 when their zip mode is executable and 0644 otherwise, the entry 0755, all root's; `packages/` and `packages/apps/` 0711 when the install creates them; `origins.json`, `pending.json` and the stars files 0600. An uninstall moves the app's folder aside as `.remove-…`, deletes it and forgets its origin; every profile keeps its saves.
 
 At every boot, `gizlet inbox apply` first finishes whatever an install or removal cut short, as every `gizlet` command that changes apps does: it deletes staging and removal folders, puts `.old-<id>` back when `<id>` is missing and deletes it otherwise, then records the origin in `pending.json` if the installed `manifest.json` is no longer the one it names, and drops it if it is. A card pulled out of the computer mid-install therefore boots with the version it had or the new one, each with its origin, never between the two. It then moves `/data/device/inbox-stars` into the profile the boot mounted.
 
@@ -258,11 +289,12 @@ Each change ends as `done`, `rejected`, never tried again, or `deferred`, tried 
   "launcher": "v0.5.0",
   "runtime": "v0.5.0",
   "system_channel": "stable",
-  "inbox": 1
+  "inbox": 1,
+  "unprivileged": true
 }
 ```
 
-`model` is the device tree's model without its leading `Game Console`, `base` the read-only base system's release tag, `launcher` and `runtime` the ones this boot runs (null where a build carries none), and `inbox` the highest `plan.json` schema this Gizlet OS applies.
+`model` is the device tree's model without its leading `Game Console`, `base` the read-only base system's release tag, `launcher` and `runtime` the ones this boot runs (null where a build carries none), `inbox` the highest `plan.json` schema this Gizlet OS applies, and `unprivileged` that apps and services run as their own users, not root ([Users and permissions](#users-and-permissions)); it is missing on an OS where they run as root.
 
 While the changes are made, Home shows a banner beside the favorites with how many have finished. Afterwards it says they are done, or how many were not, or else how many installs could not be starred, for twelve seconds on Home, once a boot; Settings → Store lists every change of the latest plan with how it ended, and the desktop app that wrote it. The Launcher is the only writer of its settings: when it starts, when it sees the inbox change, and within a second of a stars file appearing, it renames its profile's `inbox-stars` and `/data/device/inbox-stars` to names of their own, adds those IDs to the favorites, saves them and only then deletes the files. A star added meanwhile goes into a new `inbox-stars`, and one that a Launcher stopping before its save left behind is taken again; a save that fails is tried again a minute later. While a custom `boot.ini` entry runs instead of the Launcher, the stars wait for its next start.
 
@@ -276,7 +308,7 @@ A browser that opens an address while Browser Access is on gets a page that sign
 
 | Tab | What it does | Over SSH |
 | --- | --- | --- |
-| Files | The whole file system as root, from `/`, with shortcuts to the home folder, the TF2 card while mounted, the current profile (`/run/gizlet/profile`, each app's saves in `apps/`) and `/data/device`. Lists (symbolic links with where they point), uploads files and folders, downloads files with `Range` and folders or selections as a zip, renames, creates folders and deletes. A `.gzl` installs from its row, a `.sqfs` becomes the runtime and a `.gizlet` updates the Launcher | `ls`, `scp`, `mv`, `rm -r` |
+| Files | The whole file system as root, from `/`; a folder made or a file uploaded in a profile's home is the home user and group's (2770, 0660), as apps share it; with shortcuts to the home folder, the TF2 card while mounted, the current profile (`/run/gizlet/profile`, each app's saves in `apps/`) and `/data/device`. Lists (symbolic links with where they point), uploads files and folders, downloads files with `Range` and folders or selections as a zip, renames, creates folders and deletes. A `.gzl` installs from its row, a `.sqfs` becomes the runtime and a `.gizlet` updates the Launcher | `ls`, `scp`, `mv`, `rm -r` |
 | Programs | Games, apps and services with their version, size and source. Drop a `.gzl` to install or update it, with nothing to confirm on the handheld. Open an app on the screen; start or stop a service and set it to start at boot; uninstall, keeping every profile's data | `gizlet install`, `uninstall`, `start`, `service` |
 | System | Versions, the update channel and storage. Upload a runtime 1 image (`.sqfs`), which apps opened afterwards use, or a signed Launcher bundle (`.gizlet`), which runs once the handheld restarts, as the boot selects the Launcher release. Restart the Launcher or the handheld; the page reconnects by itself | `gizlet system reload-runtime`, `gizlet update`, `systemctl restart gizlet-session`, `reboot` |
 | Logs | This boot's journal, all of it or one unit's: Remote Connection, the AI gateway or a service; or the Launcher's and its apps' console, which boot-session copies to `/run/gizlet-session.log` (the first 256 KiB of each run) rather than the journal. The last 500 lines, then followed; pause, search and download | `journalctl -b -u UNIT -f`, `tail -f /run/gizlet-session.log` |
@@ -358,7 +390,7 @@ A service is a background program packaged with manifest schema 2 and `"kind": "
 | Path | Holds |
 | --- | --- |
 | `/data/device/packages/services/<id>/` | The installed package, for every profile |
-| `/run/gizlet/profile/services/<id>/` | Its state and configuration in the current profile, kept across updates and uninstalls |
+| `/run/gizlet/profile/services/<id>/` | Its state and configuration in the current profile, kept across updates and uninstalls; its user's, 0700 |
 | `/run/gizlet/profile/enabled-services` | Lists it while the current profile starts it at boot |
 | `/run/gizlet-services/<id>/` | Its sockets and other runtime files: created as it starts, removed when it stops |
 | `/run/systemd/system/gizlet-service-<id>.service` | Its systemd unit, written by `gizlet` |
@@ -367,7 +399,9 @@ The read-only base cannot keep units in `/etc`, so `gizlet` writes each service'
 
 ### For service authors
 
-The unit runs `gizlet service exec <id>`, which replaces itself with the package's `entry`, as root, with no terminal or display. A dynamically linked entry runs through Gizlet runtime 1's `gizlet-run`, as an app's does. It gets:
+The unit runs `gizlet service exec <id>`, which replaces itself with the package's `entry`, with no terminal or display. A dynamically linked entry runs through Gizlet runtime 1's `gizlet-run`, as an app's does.
+
+On Gizlet OS the service runs as its own user (see [Users and permissions](#users-and-permissions)), with no supplementary groups and only the kernel capabilities its manifest declares, from `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`. The unit has no `User=`, since systemd resolves it by name and the base names no service user: it starts `gizlet service exec` as root with `CapabilityBoundingSet=` holding the declared capabilities and `CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN`. `gizlet service exec` gives the runtime and state folders to the service's user, drops every other capability from the bounding set, sets no supplementary groups, then becomes that user, keeping the declared capabilities permitted, effective, inheritable and ambient, so the entry and what it runs have them. A service that declares none keeps no capabilities and gets no new privileges. Its `XDG_CACHE_HOME` is `/data/device/cache/apps/<id>`. A service has no `GIZLET_BROKER`, so its `gizlet` only runs what needs no root. Unprivileged ICMP sockets work for every service. It gets:
 
 | Environment | Value |
 | --- | --- |
@@ -387,7 +421,7 @@ The unit runs `gizlet service exec <id>`, which replaces itself with the package
 Every service provides a settings program, its own full-screen interface for signing in and changing its configuration. The package names it in `manifest.json` as `"settings"`, from `settings` in its `[[packages]]` entry of `gizlet.toml`. Gizlet OS has no other way to configure a service.
 
 - **Open settings** on the service's page, `gizlet start ID` over SSH, or `gizlet run ID` and `gizlet service settings ID` in the foreground run it as an app runs: the launcher hands it the screen, a dynamically linked program runs through Gizlet runtime 1's `gizlet-run`, and pressing Home (FN) or exiting brings the launcher back. Draw with the runtime's raylib, as apps do, at 640×480, with the D-pad, A and B, following `GIZLET_SWAP_AB`.
-- It runs as root in the package folder with the service's own environment: `GIZLET_SERVICE_ID`, `GIZLET_SERVICE_DIR`, `GIZLET_STATE_DIR` (also `HOME`) and `GIZLET_RUNTIME_DIR`, where the running service keeps its sockets, plus `GIZLET_LANG` and `GIZLET_SWAP_AB`. Keep the configuration in `GIZLET_STATE_DIR`, or talk to the running service through its runtime folder. It may start, stop and restart its own service with `gizlet service`.
+- It runs as the service's user, with the app groups, in the package folder with the service's own environment: `GIZLET_SERVICE_ID`, `GIZLET_SERVICE_DIR`, `GIZLET_STATE_DIR` (also `HOME`) and `GIZLET_RUNTIME_DIR`, where the running service keeps its sockets, plus `GIZLET_LANG` and `GIZLET_SWAP_AB`. Keep the configuration in `GIZLET_STATE_DIR`, or talk to the running service through its runtime folder. It may start, stop and restart its own service with `gizlet service`.
 - While it runs, installing an update of the service or uninstalling it is refused until it exits, so the package is not replaced under it.
 - A service without a settings program, made before this rule, is not installed: `gizlet install` says it is not compatible with this Gizlet OS and needs a newer version. One already installed keeps running, and its page says it needs an update.
 

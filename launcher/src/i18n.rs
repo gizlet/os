@@ -174,7 +174,12 @@ strings! {
     StoreService => "后台服务", "Background Service";
     StoreGame => "游戏", "Game";
     StoreApp => "应用", "App";
-    StoreServiceConfirm => "{} 是后台服务：它会以 root 身份运行，现在启动，并在开机时自动启动。", "{} is a background service: it runs as root, starts now and at every boot.";
+    StoreServiceConfirm => "{} 是后台服务：现在启动，并在开机时自动启动。{}", "{} is a background service: it starts now and at every boot.{}";
+    StoreServiceCapabilities => "它需要的权限：{}。", " It needs permission to {}.";
+    StoreServiceNoCapabilities => "它不需要特殊权限。", " It needs no special permissions.";
+    CapNetAdmin => "设置网络（CAP_NET_ADMIN）", "configure the network (CAP_NET_ADMIN)";
+    CapNetBindService => "使用 1024 以下的端口（CAP_NET_BIND_SERVICE）", "listen on ports below 1024 (CAP_NET_BIND_SERVICE)";
+    CapNetRaw => "收发原始网络数据包（CAP_NET_RAW）", "send and receive raw network packets (CAP_NET_RAW)";
     StoreUninstallConfirm => "卸载 {}？它的存档会保留。", "Uninstall {}? Its saves are kept.";
     StoreUninstallServiceConfirm => "卸载服务 {}？它会停止运行，状态和设置会保留。", "Uninstall the service {}? It stops; its state and settings are kept.";
     StoreNoPackage => "没有适合这台掌机的版本", "No version for this handheld";
@@ -705,6 +710,26 @@ impl T {
         }
         out
     }
+}
+
+/// What the Store's confirmation says of the capabilities a service declares:
+/// nothing when gizlet.io does not say, else each, or that it needs none.
+pub fn capabilities_text(lang: Language, capabilities: Option<&[String]>) -> String {
+    let Some(capabilities) = capabilities else { return String::new() };
+    if capabilities.is_empty() {
+        return T::StoreServiceNoCapabilities.get(lang).into();
+    }
+    let named: Vec<&str> = capabilities
+        .iter()
+        .map(|c| match c.as_str() {
+            "CAP_NET_ADMIN" => T::CapNetAdmin.get(lang),
+            "CAP_NET_BIND_SERVICE" => T::CapNetBindService.get(lang),
+            "CAP_NET_RAW" => T::CapNetRaw.get(lang),
+            other => other,
+        })
+        .collect();
+    let joined = named.join(if lang == Language::ZhCn { "、" } else { ", " });
+    T::StoreServiceCapabilities.fmt(lang, &[&joined])
 }
 
 pub fn human_size(bytes: u64) -> String {

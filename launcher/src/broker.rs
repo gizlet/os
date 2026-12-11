@@ -1,0 +1,674 @@
+//! `gizlet` for programs without root. Apps call `gizlet` as they always
+//! have; the CLI, finding itself without root and `GIZLET_BROKER` set,
+//! hands the whole command line to the root `gizlet run` that started the
+//! app, over the Unix socket named there ([`forward`]). Its standard input,
+//! output and error go along (`SCM_RIGHTS`), SIGTERM, SIGINT and SIGHUP are
+//! passed on, and it exits with the status the command had.
+//!
+//! The root side ([`Broker`]) listens while the app runs: the socket is the
+//! app's user's alone (0600), and each connection's peer must be that user
+//! (`SO_PEERCRED`), so it always knows which app asks. It runs only the
+//! commands of [`policy`], as root, with `GIZLET_APP_ID` set to that app, and
+//! in the app's process group, so ending the app ends them as before. An
+//! app's `gizlet run` thus runs the other app with its own user, and the
+//! inner run still takes Home (Fn) first.
+
+use crate::apps;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, BufRead, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// The socket an app's `gizlet` reaches its root side through.
+pub const BROKER_ENV: &str = "GIZLET_BROKER";
+/// Set by the broker on the commands it runs: the app they run for.
+pub const FOR_ENV: &str = "GIZLET_BROKERED_FOR";
+/// Where the sockets are: root's, 0711, so each app reaches only its own by name.
+const DIR: &str = "/run/gizlet/broker";
+/// The exit status of a command refused, as sysexits' EX_NOPERM.
+pub const REFUSED: i32 = 77;
+/// The exit status of an install that waits for the player's answer in the Launcher, as EX_TEMPFAIL.
+pub const DEFERRED: i32 = 75;
+const MAX_REQUEST: usize = 256 << 10;
+
+/// The program a broker serves.
+#[derive(Clone, Debug)]
+pub struct Caller {
+    pub id: String,
+    /// A service's settings program, which may control that service.
+    pub service: bool,
+    pub uid: u32,
+    pub lang: String,
+    pub swap_ab: bool,
+}
+
+/// What [`policy`] lets a program run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Allowed {
+    Command,
+    /// `print cancel`, once the job is found to be the program's own.
+    Cancel(u32),
+}
+
+/// Whether `caller` may run `gizlet ARGS` as root, and why not.
+pub fn policy(caller: &Caller, args: &[String]) -> Result<Allowed, String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["list"] | ["target"] | ["network", "site"] | ["ai", "status"] | ["store", "updates"] => Ok(Allowed::Command),
+        ["input", "resolve"] | ["input", "resolve", "--json" | "--sh"] => Ok(Allowed::Command),
+        ["store", "search", ..] | ["store", "info", _] => Ok(Allowed::Command),
+        ["store", "install", rest @ ..] => {
+            let links: Vec<&str> = rest.iter().copied().filter(|w| *w != "--dev").collect();
+            match links.as_slice() {
+                [link] if file_like(link) => Err(format!("{link} is a file: apps may only ask to install Store apps, by their link")),
+                [_] if rest.len() <= 2 => Ok(Allowed::Command),
+                _ => Err("usage: gizlet store install LINK [--dev]".into()),
+            }
+        }
+        ["store", "upgrade", id] if apps::is_valid_id(id) => Ok(Allowed::Command),
+        ["store", "upgrade", ..] => Err("an app may update one Store app at a time: gizlet store upgrade ID".into()),
+        ["print", rest @ ..] => print_policy(rest),
+        ["run", id, ..] if apps::is_valid_id(id) => Ok(Allowed::Command),
+        ["service", action, id, rest @ ..]
+            if matches!(*action, "start" | "stop" | "restart" | "status" | "enable" | "disable" | "logs")
+                && (rest.is_empty() || (*action == "logs" && rest == ["-f"])) =>
+        {
+            if caller.service && *id == caller.id {
+                Ok(Allowed::Command)
+            } else {
+                Err(format!("`gizlet service {action}` is only for a service's own settings program, about that service"))
+            }
+        }
+        _ => Err(refusal(&words)),
+    }
+}
+
+fn print_policy(rest: &[&str]) -> Result<Allowed, String> {
+    let plain: Vec<&str> = rest.iter().copied().filter(|w| !matches!(*w, "--json" | "--wait")).collect();
+    match plain.as_slice() {
+        [] | ["printers"] | ["discover"] | ["jobs"] | ["jobs", "--all"] | ["status", _] | ["default"] | ["paper"] => Ok(Allowed::Command),
+        // The client opens the file as the app and sends it as standard input.
+        ["submit", "-", ..] => Ok(Allowed::Command),
+        ["submit", ..] => Err("gizlet print submit takes the PDF as standard input here (-)".into()),
+        ["cancel", job] => job.parse().map(Allowed::Cancel).map_err(|_| format!("{job} is not a print job ID")),
+        ["default" | "paper", _] => Err("apps may read this profile's default printer and paper, not change them".into()),
+        _ => {
+            let mut words = vec!["print"];
+            words.extend(plain.first());
+            Err(refusal(&words))
+        }
+    }
+}
+
+/// Whether an install link names a file rather than a Store gizlet.
+fn file_like(link: &str) -> bool {
+    link.starts_with('/') || link.starts_with("./") || link.starts_with("../") || link.starts_with('~') || link.ends_with(".gzl")
+}
+
+/// The message for a command apps may not run, naming it.
+fn refusal(words: &[&str]) -> String {
+    let named = match words {
+        [] => "gizlet".to_string(),
+        [first, second, ..] if matches!(*first, "store" | "print" | "service" | "services" | "ai" | "profile" | "remote" | "system" | "inbox" | "network" | "input") => {
+            format!("gizlet {first} {second}")
+        }
+        [first, ..] => format!("gizlet {first}"),
+    };
+    let hint = match words.first() {
+        Some(&"install") => "; apps may ask to install Store apps with `gizlet store install LINK`",
+        Some(&"start") => "; use `gizlet run ID`",
+        _ => "",
+    };
+    format!("`{named}` is not available to apps, which run without root{hint}")
+}
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    args: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Signal {
+    signal: i32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Reply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+const RELAYED: [i32; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+/// The root side, listening while the app runs; its socket goes when it is dropped.
+pub struct Broker {
+    path: PathBuf,
+    shared: Arc<Shared>,
+    listener: UnixListener,
+}
+
+struct Shared {
+    caller: Caller,
+    prefix: PathBuf,
+    /// This CLI, which runs each command.
+    exe: PathBuf,
+    /// The app's process group, once it runs.
+    pgrp: AtomicI32,
+    /// The supervising run's foreground lock, which a nested run takes.
+    foreground: Mutex<Option<PathBuf>>,
+}
+
+impl Broker {
+    /// Listens for `caller` in `/run/gizlet/broker`.
+    pub fn start(caller: Caller, prefix: &Path) -> io::Result<Broker> {
+        Self::start_in(Path::new(DIR), caller, prefix, std::env::current_exe()?)
+    }
+
+    pub(crate) fn start_in(dir: &Path, caller: Caller, prefix: &Path, exe: PathBuf) -> io::Result<Broker> {
+        static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+        fs::create_dir_all(dir)?;
+        if crate::accounts::is_root() {
+            crate::layout::fix_dir(dir, 0, 0, 0o711)?;
+        }
+        let path = dir.join(format!("{}-{}.sock", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path)?;
+        if crate::accounts::is_root() {
+            std::os::unix::fs::lchown(&path, Some(caller.uid), Some(caller.uid))?;
+        }
+        crate::accounts::set_mode(&path, 0o600)?;
+        let shared = Arc::new(Shared { caller, prefix: prefix.to_owned(), exe, pgrp: AtomicI32::new(0), foreground: Mutex::new(None) });
+        let accepting = listener.try_clone()?;
+        let serving = shared.clone();
+        std::thread::spawn(move || {
+            for stream in accepting.incoming() {
+                match stream {
+                    Ok(stream) => {
+                        let shared = serving.clone();
+                        std::thread::spawn(move || serve(&shared, stream));
+                    }
+                    // Shut down once the broker is dropped.
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::EBADF)) => break,
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                }
+            }
+        });
+        Ok(Broker { path, shared, listener })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The app runs as the leader of `pgrp`; a nested run takes `foreground`.
+    pub fn started(&self, pgrp: u32, foreground: Option<&Path>) {
+        self.shared.pgrp.store(pgrp as i32, Ordering::SeqCst);
+        *self.shared.foreground.lock().unwrap() = foreground.map(Path::to_owned);
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        // SAFETY: the listener's own descriptor; accept then fails and its thread ends.
+        unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+}
+
+fn reply(mut stream: &UnixStream, reply: &Reply) {
+    if let Ok(mut line) = serde_json::to_vec(reply) {
+        line.push(b'\n');
+        let _ = stream.write_all(&line);
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+fn refuse(stream: &UnixStream, error: String) {
+    reply(stream, &Reply { exit: Some(REFUSED), error: Some(error), ..Reply::default() });
+}
+
+fn serve(shared: &Shared, stream: UnixStream) {
+    let caller = &shared.caller;
+    match peer_uid(&stream) {
+        Ok(uid) if uid == caller.uid => {}
+        Ok(uid) => return refuse(&stream, format!("user {uid} is not {}", caller.id)),
+        Err(e) => return refuse(&stream, format!("cannot tell who asks: {e}")),
+    }
+    let (request, fds) = match receive(&stream) {
+        Ok(received) => received,
+        Err(e) => return refuse(&stream, format!("cannot read the request: {e}")),
+    };
+    match policy(caller, &request.args) {
+        Ok(Allowed::Command) => {}
+        Ok(Allowed::Cancel(job)) => match crate::print::spool::Spool::new(&shared.prefix).job(job) {
+            Ok(found) if found.app.as_deref() == Some(caller.id.as_str()) => {}
+            Ok(_) => return refuse(&stream, format!("print job {job} is another program's")),
+            Err(e) => return refuse(&stream, e),
+        },
+        Err(e) => return refuse(&stream, e),
+    }
+    let [stdin, stdout, stderr] = fds;
+    let mut cmd = Command::new(&shared.exe);
+    cmd.args(&request.args)
+        .current_dir("/")
+        .env_remove(BROKER_ENV)
+        .env(FOR_ENV, &caller.id)
+        .env("GIZLET_APP_ID", &caller.id)
+        .env("GIZLET_LANG", &caller.lang)
+        .env("GIZLET_SWAP_AB", if caller.swap_ab { "1" } else { "0" })
+        .stdin(Stdio::from(stdin))
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    if let Some(foreground) = shared.foreground.lock().unwrap().as_ref() {
+        cmd.env("GIZLET_SUPERVISOR_LOCK", foreground);
+    }
+    let pgrp = shared.pgrp.load(Ordering::SeqCst);
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only setpgid, async-signal-safe. In the app's group, the
+        // command ends with the app, and a nested run gives the terminal back to it.
+        unsafe {
+            cmd.pre_exec(move || {
+                if pgrp > 0 {
+                    libc::setpgid(0, pgrp);
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return refuse(&stream, format!("cannot run gizlet: {e}")),
+    };
+    let pid = child.id() as libc::pid_t;
+    let done = Arc::new(Mutex::new(false));
+    if let Ok(reader) = stream.try_clone() {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            for line in io::BufReader::new(reader).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(Signal { signal }) = serde_json::from_str(&line) {
+                    if RELAYED.contains(&signal) && !*done.lock().unwrap() {
+                        unsafe { libc::kill(pid, signal) };
+                    }
+                }
+            }
+            // The app's gizlet is gone without waiting for the answer.
+            if !*done.lock().unwrap() {
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        });
+    }
+    wait_exited(pid);
+    *done.lock().unwrap() = true;
+    let answer = match child.wait() {
+        Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            match (status.code(), status.signal()) {
+                (Some(code), _) => Reply { exit: Some(code), ..Reply::default() },
+                (None, signal) => Reply { signal: Some(signal.unwrap_or(libc::SIGKILL)), ..Reply::default() },
+            }
+        }
+        Err(e) => Reply { exit: Some(1), error: Some(e.to_string()), ..Reply::default() },
+    };
+    reply(&stream, &answer);
+}
+
+/// Waits until `pid` has exited without reaping it, so no signal relayed
+/// meanwhile reaches another process that took its number.
+fn wait_exited(pid: libc::pid_t) {
+    #[cfg(target_os = "linux")]
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) } == 0 {
+            return;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+}
+
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let fd = stream.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let ok = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+        if ok != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(cred.uid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (mut uid, mut gid) = (0, 0);
+        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(uid)
+    }
+}
+
+/// Reads the request and the three descriptors that came with it.
+fn receive(stream: &UnixStream) -> io::Result<(Request, [OwnedFd; 3])> {
+    let mut data = vec![0u8; 64 << 10];
+    let space = unsafe { libc::CMSG_SPACE((4 * std::mem::size_of::<RawFd>()) as u32) } as usize;
+    let mut control = vec![0u8; space];
+    let mut iov = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = space as _;
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = 0;
+    let n = loop {
+        let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, flags) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    };
+    let mut fds = Vec::new();
+    // SAFETY: the control buffer as recvmsg filled it.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let bytes = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                let data = libc::CMSG_DATA(cmsg) as *const RawFd;
+                for i in 0..bytes / std::mem::size_of::<RawFd>() {
+                    fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(io::Error::other("too many descriptors"));
+    }
+    let fds: [OwnedFd; 3] = fds.try_into().map_err(|_| io::Error::other("expected standard input, output and error"))?;
+    if n < 4 {
+        return Err(io::Error::other("a short request"));
+    }
+    let len = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+    if len > MAX_REQUEST {
+        return Err(io::Error::other("a request too large"));
+    }
+    let mut body = data[4..n.min(4 + len)].to_vec();
+    let mut rest = (&*stream).take((len - body.len()) as u64);
+    rest.read_to_end(&mut body)?;
+    if body.len() != len {
+        return Err(io::Error::other("a request cut short"));
+    }
+    Ok((serde_json::from_slice(&body).map_err(io::Error::other)?, fds))
+}
+
+/// Sends the request with `fds`: standard input, output and error.
+fn send(stream: &UnixStream, request: &Request, fds: &[RawFd; 3]) -> io::Result<()> {
+    let body = serde_json::to_vec(request).map_err(io::Error::other)?;
+    let mut data = (body.len() as u32).to_be_bytes().to_vec();
+    data.extend_from_slice(&body);
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of_val(fds) as u32) } as usize;
+    let mut control = vec![0u8; space];
+    let mut iov = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = space as _;
+    // SAFETY: one header in a buffer of CMSG_SPACE for three descriptors.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
+        std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(cmsg) as *mut RawFd, fds.len());
+    }
+    let sent = loop {
+        let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    };
+    (&*stream).write_all(&data[sent..])
+}
+
+static RELAY_PIPE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn relay(signal: libc::c_int) {
+    let byte = signal as u8;
+    // SAFETY: write is async-signal-safe; the pipe outlives the handler.
+    unsafe { libc::write(RELAY_PIPE.load(Ordering::Relaxed), (&byte as *const u8).cast(), 1) };
+}
+
+/// Runs `gizlet ARGS` through the broker at `socket` and returns its exit status.
+pub fn forward(socket: &Path, args: &[String]) -> i32 {
+    match forward_to(socket, args) {
+        Ok(status) => status,
+        Err(e) => {
+            eprintln!("gizlet: {e}");
+            1
+        }
+    }
+}
+
+fn forward_to(socket: &Path, args: &[String]) -> Result<i32, String> {
+    let mut args = args.to_vec();
+    // A PDF to print is read here, as the app, and goes to root as standard input.
+    let file = match args.as_slice() {
+        [print, submit, file, ..] if print == "print" && submit == "submit" && file != "-" => {
+            let opened = fs::File::open(file).map_err(|e| format!("{file}: {e}"))?;
+            args[2] = "-".into();
+            Some(OwnedFd::from(opened))
+        }
+        _ => None,
+    };
+    let null = fs::File::open("/dev/null").map_err(|e| format!("/dev/null: {e}"))?;
+    let open = |fd: RawFd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
+    let fds = [
+        file.as_ref().map_or(if open(0) { 0 } else { null.as_raw_fd() }, |f| f.as_raw_fd()),
+        if open(1) { 1 } else { null.as_raw_fd() },
+        if open(2) { 2 } else { null.as_raw_fd() },
+    ];
+    let stream = UnixStream::connect(socket).map_err(|e| format!("cannot reach the Launcher's gizlet ({}): {e}", socket.display()))?;
+    send(&stream, &Request { args }, &fds).map_err(|e| format!("cannot ask the Launcher's gizlet: {e}"))?;
+    drop((file, null));
+    let mut pipe = [0; 2];
+    if unsafe { libc::pipe(pipe.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    RELAY_PIPE.store(pipe[1], Ordering::Relaxed);
+    for signal in RELAYED {
+        unsafe { libc::signal(signal, relay as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    }
+    let mut received = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut polls = [
+            libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: pipe[0], events: libc::POLLIN, revents: 0 },
+        ];
+        if unsafe { libc::poll(polls.as_mut_ptr(), 2, -1) } < 0 {
+            continue;
+        }
+        if polls[1].revents & libc::POLLIN != 0 {
+            let mut signals = [0u8; 16];
+            let n = unsafe { libc::read(pipe[0], signals.as_mut_ptr().cast(), signals.len()) };
+            for &signal in signals.iter().take(n.max(0) as usize) {
+                let _ = (&stream).write_all(format!("{{\"signal\":{signal}}}\n").as_bytes());
+            }
+        }
+        if polls[0].revents != 0 {
+            let n = match (&stream).read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("the Launcher's gizlet: {e}")),
+            };
+            received.extend_from_slice(&buf[..n]);
+            if let Some(end) = received.iter().position(|&b| b == b'\n') {
+                let answer: Reply = serde_json::from_slice(&received[..end]).map_err(|e| format!("the Launcher's gizlet: {e}"))?;
+                if let Some(error) = &answer.error {
+                    eprintln!("gizlet: {error}");
+                }
+                return Ok(match (answer.exit, answer.signal) {
+                    (Some(code), _) => code,
+                    (None, Some(signal)) => 128 + signal,
+                    (None, None) => 1,
+                });
+            }
+            if n == 0 {
+                return Err("the Launcher's gizlet ended without an answer".into());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caller(service: bool) -> Caller {
+        Caller { id: "dev.example.app".into(), service, uid: unsafe { libc::getuid() }, lang: "en".into(), swap_ab: false }
+    }
+
+    fn check(caller: &Caller, line: &str) -> Result<Allowed, String> {
+        policy(caller, &line.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn apps_run_only_the_commands_allowed() {
+        let app = caller(false);
+        for allowed in [
+            "list", "target", "network site", "input resolve", "input resolve --sh", "ai status",
+            "store search", "store search tux kart", "store info rocket", "store updates",
+            "store install rocket", "store install gizlet/ppsspp --dev", "store install --dev gizlet.io/idy/rocket", "store upgrade io.gizlet.ppsspp",
+            "print", "print printers --json", "print jobs --all", "print status 4", "print discover", "print default", "print paper",
+            "print submit - --media A4 --json", "print submit - --wait",
+            "run io.gizlet.ppsspp", "run io.gizlet.ppsspp --games /media/tf2",
+        ] {
+            assert_eq!(check(&app, allowed), Ok(Allowed::Command), "{allowed}");
+        }
+        assert_eq!(check(&app, "print cancel 7"), Ok(Allowed::Cancel(7)));
+        for (refused, says) in [
+            ("install /home/x.gzl", "`gizlet install` is not available to apps"),
+            ("uninstall io.gizlet.ppsspp", "`gizlet uninstall`"),
+            ("start io.gizlet.ppsspp", "use `gizlet run ID`"),
+            ("store install /home/x.gzl", "is a file"),
+            ("store install ./x", "is a file"),
+            ("store install a b", "usage"),
+            ("store upgrade", "one Store app at a time"),
+            ("store channel io.gizlet.ppsspp dev", "`gizlet store channel`"),
+            ("store login", "`gizlet store login`"),
+            ("ai enable", "`gizlet ai enable`"),
+            ("print add ipp://x", "`gizlet print add`"),
+            ("print remove p", "`gizlet print remove`"),
+            ("print default other", "not change them"),
+            ("print submit /etc/shadow", "standard input"),
+            ("print test-page", "`gizlet print test-page`"),
+            ("print cancel x", "not a print job ID"),
+            ("service start dev.example.app", "own settings program"),
+            ("profile switch kid", "`gizlet profile switch`"),
+            ("remote on", "`gizlet remote on`"),
+            ("system ota install v1", "`gizlet system ota`"),
+            ("update /tmp/x.gizlet", "`gizlet update`"),
+            ("run ../x", "`gizlet run`"),
+            ("", "`gizlet`"),
+        ] {
+            let err = check(&app, refused).unwrap_err();
+            assert!(err.contains(says), "{refused}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_settings_program_controls_its_own_service_only() {
+        let settings = caller(true);
+        for allowed in ["service start dev.example.app", "service restart dev.example.app", "service status dev.example.app",
+                        "service logs dev.example.app", "service logs dev.example.app -f", "service enable dev.example.app"] {
+            assert_eq!(check(&settings, allowed), Ok(Allowed::Command), "{allowed}");
+        }
+        for refused in ["service stop dev.example.other", "service list", "service settings dev.example.app", "service exec dev.example.app",
+                        "service start dev.example.app now", "uninstall dev.example.app"] {
+            assert!(check(&settings, refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn forwards_a_command_with_its_output_and_exit_status() {
+        let dir = std::env::temp_dir().join(format!("gizlet-broker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Stands in for the CLI: prints its arguments and GIZLET_APP_ID, its input, and exits 3.
+        let exe = dir.join("cli");
+        fs::write(&exe, "#!/bin/sh\necho \"args $* app $GIZLET_APP_ID for $GIZLET_BROKERED_FOR\"; cat; exit 3\n").unwrap();
+        crate::accounts::set_mode(&exe, 0o755).unwrap();
+        let broker = Broker::start_in(&dir, caller(false), &dir, exe).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(broker.path()).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let pdf = dir.join("page.pdf");
+        fs::write(&pdf, "%PDF-1.4 test").unwrap();
+        // A client in a process of its own, with its output in a file.
+        let out = dir.join("out");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "broker::tests::client", "--nocapture", "--test-threads=1"])
+            .env("GIZLET_TEST_BROKER", broker.path())
+            .env("GIZLET_TEST_ARGS", format!("print submit {} --json", pdf.display()))
+            .stdout(fs::File::create(&out).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains("args print submit - --json app dev.example.app for dev.example.app"), "{text}");
+        assert!(text.contains("%PDF-1.4 test"), "the file went as standard input: {text}");
+        assert!(text.contains("status 3"), "{text}");
+        // Refused commands never run.
+        let refused = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "broker::tests::client", "--nocapture", "--test-threads=1"])
+            .env("GIZLET_TEST_BROKER", broker.path())
+            .env("GIZLET_TEST_ARGS", "install /tmp/x.gzl")
+            .stdout(fs::File::create(&out).unwrap())
+            .status()
+            .unwrap();
+        assert!(refused.success());
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains(&format!("status {REFUSED}")) && !text.contains("args"), "{text}");
+        let path = broker.path().to_owned();
+        drop(broker);
+        assert!(!path.exists(), "the socket goes with the broker");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The client half of `forwards_a_command_with_its_output_and_exit_status`, in a process of its own.
+    #[test]
+    fn client() {
+        let Some(socket) = std::env::var_os("GIZLET_TEST_BROKER") else { return };
+        let args: Vec<String> = std::env::var("GIZLET_TEST_ARGS").unwrap().split(' ').map(String::from).collect();
+        let status = forward(Path::new(&socket), &args);
+        println!("status {status}");
+    }
+}

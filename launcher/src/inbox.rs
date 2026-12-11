@@ -1126,6 +1126,8 @@ struct Info {
     runtime: Option<String>,
     system_channel: Channel,
     inbox: u64,
+    /// Apps and services run as their own users, not root: desktop apps say so before installing a service.
+    unprivileged: bool,
 }
 
 /// The handheld's model as Gizlet OS names it: its device tree's model without the
@@ -1156,6 +1158,7 @@ fn write_info_on(prefix: &Path, system_channel: Channel) -> io::Result<()> {
         runtime,
         system_channel,
         inbox: SCHEMA,
+        unprivileged: true,
     };
     let path = info_path(prefix);
     let mut bytes = serde_json::to_vec_pretty(&info).map_err(io::Error::other)?;
