@@ -1321,10 +1321,11 @@ def check_unprivileged(console, image):
     # Apps can write presses into a controller, but never make input devices nor reach the overlay the install
     # confirmation shows on: both are root's and 0600 before an app starts, whatever udev made them. QEMU has no
     # overlay, so a stand-in node anyone could open takes its place for this.
+    # (`true`, not `:`: a failed redirection on a special built-in ends the shell.)
     expect_lines(console, "rm -f /dev/gizlet-osd && mknod -m 0666 /dev/gizlet-osd c 1 3 && "
-                          f"{a} '{{ : >> /dev/uinput; }} 2>/dev/null && echo uinput-open || echo uinput-denied; "
-                          "{ : >> /dev/gizlet-osd; } 2>/dev/null && echo osd-open || echo osd-denied; "
-                          "{ : < /dev/gizlet-osd; } 2>/dev/null && echo osd-read || echo osd-unreadable'; "
+                          f"{a} '{{ true >> /dev/uinput; }} 2>/dev/null && echo uinput-open || echo uinput-denied; "
+                          "{ true >> /dev/gizlet-osd; } 2>/dev/null && echo osd-open || echo osd-denied; "
+                          "{ true < /dev/gizlet-osd; } 2>/dev/null && echo osd-read || echo osd-unreadable'; "
                           "stat -c '%U %a' /dev/uinput /dev/gizlet-osd; rm /dev/gizlet-osd",
                  b"uinput-denied", b"osd-denied", b"osd-unreadable", b"root 600", b"root 600")
     # The profile's home is shared: what one app makes there, the others change.
