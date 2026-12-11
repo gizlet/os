@@ -13,7 +13,7 @@ use crate::remote_ui::RemoteUi;
 use crate::settings::{Language, Power, Settings, Theme};
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{
-    valid_hostname, BtDevice, BtState, DeviceKind, Event, Missing, PollTier, PowerAction, Request, Snapshot, Storage, System, WifiNetwork,
+    valid_hostname, BtDevice, BtState, DeviceKind, Event, LocalAudioOutput, Missing, PollTier, PowerAction, Request, Snapshot, Storage, System, WifiNetwork,
     AUTO_TIME_ZONE,
 };
 use crate::zones::{Zone, ZONES};
@@ -41,11 +41,22 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
+pub mod audio_test;
+pub mod button_test;
+pub mod diagnostics;
 #[cfg(unix)]
 pub mod now_playing;
 #[cfg(not(unix))]
 #[path = "app/no_now_playing.rs"]
 pub mod now_playing;
+
+pub use audio_test::{AudioTestRow, AudioTestState, Gpio3Pa7Override};
+pub use button_test::{ButtonTestState, FeedbackCommand, LedTestPattern, RumbleMode};
+#[cfg(test)]
+pub use button_test::{LedCommand, RumbleCommand};
+pub use diagnostics::{DiagQuickJump, DiagnosticsState};
+#[cfg(test)]
+pub use diagnostics::DiagnosticsRow;
 
 pub const TOAST_SECONDS: f32 = 2.8;
 /// How long Back is held to leave the button test.
@@ -74,6 +85,9 @@ pub enum Page {
     ProfileDetails,
     BtRemoteConfig,
     ButtonTest,
+    DisplayTest,
+    AudioTest,
+    Diagnostics,
     Kids,
     /// What plays in the background: controls and the app's list, opened from the dock.
     NowPlaying,
@@ -96,6 +110,9 @@ impl Page {
             Page::ProfileDetails => "ProfileDetails",
             Page::BtRemoteConfig => "BtRemoteConfig",
             Page::ButtonTest => "ButtonTest",
+            Page::DisplayTest => "DisplayTest",
+            Page::AudioTest => "AudioTest",
+            Page::Diagnostics => "Diagnostics",
             Page::Kids => "Kids",
             Page::NowPlaying => "NowPlaying",
         }
@@ -385,6 +402,9 @@ pub enum ItemId {
     RemoteBrowsers,
     Brightness,
     Theme,
+    DisplayTest,
+    AudioTest,
+    HardwareDiagnostics,
     SleepAfter,
     SleepAfterCharging,
     Volume,
@@ -1295,6 +1315,82 @@ struct Place {
     now_playing: Option<(usize, usize, usize)>,
 }
 
+/// Selectable full-screen pattern for `Page::DisplayTest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DisplayPattern {
+    #[default]
+    Red,
+    Green,
+    Blue,
+    White,
+    Black,
+    Grayscale16,
+    ColorBars,
+    PixelGrid,
+}
+
+impl DisplayPattern {
+    pub const ALL: &'static [Self] = &[
+        Self::Red,
+        Self::Green,
+        Self::Blue,
+        Self::White,
+        Self::Black,
+        Self::Grayscale16,
+        Self::ColorBars,
+        Self::PixelGrid,
+    ];
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
+    }
+
+    pub fn label(self) -> T {
+        match self {
+            Self::Red => T::DisplayTestPatRed,
+            Self::Green => T::DisplayTestPatGreen,
+            Self::Blue => T::DisplayTestPatBlue,
+            Self::White => T::DisplayTestPatWhite,
+            Self::Black => T::DisplayTestPatBlack,
+            Self::Grayscale16 => T::DisplayTestPatGray16,
+            Self::ColorBars => T::DisplayTestPatColorBars,
+            Self::PixelGrid => T::DisplayTestPatGrid,
+        }
+    }
+
+    pub fn step(self, delta: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        let idx = (self.index() as isize + delta).rem_euclid(len) as usize;
+        Self::ALL[idx]
+    }
+}
+
+/// Interactive state for the full-screen LCD diagnostic test (`Page::DisplayTest`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayTestState {
+    pub pattern: DisplayPattern,
+    pub show_hud: bool,
+}
+
+impl Default for DisplayTestState {
+    fn default() -> Self {
+        Self {
+            pattern: DisplayPattern::Red,
+            show_hud: true,
+        }
+    }
+}
+
+impl DisplayTestState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn step(&mut self, delta: isize) {
+        self.pattern = self.pattern.step(delta);
+    }
+}
+
 pub struct App {
     /// The data root, with `device/` and `profiles/`: `/data` on Gizlet OS.
     prefix: PathBuf,
@@ -1378,6 +1474,11 @@ pub struct App {
     pub keyboard: Option<Keyboard>,
     pub toasts: Vec<Toast>,
     pub test_hold: f32,
+    pub button_test: ButtonTestState,
+    pub display_test: DisplayTestState,
+    pub audio_test: AudioTestState,
+    pub diagnostics: DiagnosticsState,
+    audio_diag_player_paused: bool,
     pub time: f64,
     pub gamepads: Vec<String>,
     /// Whether the effective resolved gamepad mapping swaps A and B, used by
@@ -1439,7 +1540,17 @@ impl App {
         ReturnPage {
             profile: self.profiles.current.clone(),
             pages: self.pages.iter().copied()
-                .take_while(|page| !matches!(page, Page::ProfileDetails | Page::BtRemoteConfig | Page::NowPlaying))
+                .take_while(|page| {
+                    !matches!(
+                        page,
+                        Page::ProfileDetails
+                            | Page::BtRemoteConfig
+                            | Page::NowPlaying
+                            | Page::DisplayTest
+                            | Page::AudioTest
+                            | Page::Diagnostics
+                    )
+                })
                 .collect(),
             home_row: self.home_row,
             home_button: self.home_button,
@@ -1637,6 +1748,11 @@ impl App {
             keyboard: None,
             toasts: Vec::new(),
             test_hold: 0.0,
+            button_test: ButtonTestState::default(),
+            display_test: DisplayTestState::default(),
+            audio_test: AudioTestState::default(),
+            diagnostics: DiagnosticsState::default(),
+            audio_diag_player_paused: false,
             time: 0.0,
             gamepads: Vec::new(),
             swap_ab_hints,
@@ -1820,6 +1936,8 @@ impl App {
             || self.bt_voice != BtVoiceUi::Idle
             || !self.toasts.is_empty()
             || self.page() == Page::ButtonTest
+            || (self.page() == Page::DisplayTest && self.display_test.show_hud)
+            || (self.page() == Page::AudioTest && (self.audio_test.playing || self.audio_test.loading))
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::Settings && match self.focused_category() {
@@ -1872,6 +1990,9 @@ impl App {
 
     /// Queues an interface sound, when they are turned on.
     fn ui_sound(&mut self, sfx: Sfx) {
+        if self.page() == Page::AudioTest {
+            return;
+        }
         if self.settings.ui_sounds && !self.sounds.iter().any(|&s| s != Sfx::Volume) {
             self.sounds.push(sfx);
         }
@@ -2476,6 +2597,8 @@ impl App {
         self.update_ai();
         self.update_remote();
         self.update_bt_remote();
+        self.update_audio_test();
+        self.sync_diagnostics();
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
             self.power_after_update = None;
             if self.updates.as_ref().and_then(|updates| updates.job.as_ref()).is_some_and(|job| job.state == jobs::State::Cancelled) {
@@ -3416,7 +3539,7 @@ impl App {
             }
             return true;
         }
-        if self.page() != Page::ButtonTest {
+        if !matches!(self.page(), Page::ButtonTest | Page::AudioTest) {
             for (a, step) in [(Action::VolumeUp, 0.05), (Action::VolumeDown, -0.05)] {
                 if input.pressed(a) {
                     self.nudge_volume(step);
@@ -3435,19 +3558,47 @@ impl App {
             Page::StoreSearch => self.store_search_input(input),
             Page::Kids => self.kids_input(input),
             Page::NowPlaying => self.now_playing_input(input),
-            Page::ButtonTest => {
-                if input.held(Action::B) {
-                    self.test_hold += dt;
-                    if self.test_hold >= TEST_EXIT_SECONDS {
-                        self.test_hold = 0.0;
-                        self.pages.pop();
-                    }
-                } else {
-                    self.test_hold = 0.0;
-                }
-            }
+            Page::ButtonTest => self.button_test_input(input, dt),
+            Page::DisplayTest => self.display_test_input(input),
+            Page::AudioTest => self.audio_test_input(input),
+            Page::Diagnostics => self.diagnostics_input(input),
         }
         !self.leave
+    }
+
+    fn button_test_input(&mut self, input: &Input, dt: f32) {
+        if input.pressed(Action::Y) {
+            self.button_test.cycle_rumble_mode();
+            self.revision += 1;
+        }
+        if input.pressed(Action::X) {
+            self.button_test.cycle_led_pattern();
+            self.revision += 1;
+        }
+        if input.pressed(Action::A) {
+            self.button_test.trigger_rumble();
+            self.revision += 1;
+        }
+        if input.held(Action::B) {
+            self.test_hold += dt;
+            if self.test_hold >= TEST_EXIT_SECONDS {
+                self.test_hold = 0.0;
+                self.pages.pop();
+            }
+        } else {
+            self.test_hold = 0.0;
+        }
+    }
+
+    /// Advances rumble/LED feedback state for `Page::ButtonTest` from analog trigger pulls.
+    pub fn step_button_test_feedback(
+        &mut self,
+        l2_pull: f32,
+        r2_pull: f32,
+        a_held: bool,
+        dt: f32,
+    ) -> FeedbackCommand {
+        self.button_test.step_feedback(l2_pull, r2_pull, a_held, dt)
     }
 
     fn on_event(&mut self, event: Event) {
@@ -5165,6 +5316,44 @@ impl App {
         }
     }
 
+    fn display_test_input(&mut self, input: &Input) {
+        if input.pressed.is_empty() {
+            return;
+        }
+        self.revision += 1;
+        for &a in &input.pressed {
+            match a {
+                Action::B => {
+                    self.ui_sound(Sfx::Back);
+                    self.pages.pop();
+                    return;
+                }
+                Action::Left => {
+                    self.display_test.step(-1);
+                    self.ui_sound(Sfx::Move);
+                }
+                Action::Right | Action::A => {
+                    self.display_test.step(1);
+                    self.ui_sound(Sfx::Move);
+                }
+                Action::L | Action::Down => self.adjust_brightness_step(-0.05),
+                Action::R | Action::Up => self.adjust_brightness_step(0.05),
+                Action::X | Action::Y => {
+                    self.display_test.show_hud = !self.display_test.show_hud;
+                    self.ui_sound(Sfx::Move);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn adjust_brightness_step(&mut self, delta: f32) {
+        if let Some(Ok(current)) = self.snapshot.as_ref().map(|s| &s.brightness) {
+            let next = *current + delta;
+            self.slide(&ItemId::Brightness, next);
+        }
+    }
+
     /// Sets the brightness or volume to `v`, on a 5% grid. The page shows it at
     /// once; reports read before the device has it keep that value.
     fn slide(&mut self, id: &ItemId, v: f32) {
@@ -5427,6 +5616,12 @@ impl App {
                 }
             }
             ItemId::Theme => self.toggle_theme(),
+            ItemId::DisplayTest => {
+                self.display_test.reset();
+                self.push(Page::DisplayTest);
+            }
+            ItemId::AudioTest => self.open_audio_test(),
+            ItemId::HardwareDiagnostics => self.open_diagnostics(),
             ItemId::CastDevice(id) => {
                 if let Some(dev) = self.cast.devices.iter().flatten().find(|d| &d.id == id).cloned() {
                     self.cast.connect(dev);
@@ -6230,6 +6425,7 @@ impl App {
                     Theme::Light => t(T::ThemeLight),
                 };
                 items.push(Item::new(ItemId::Theme, t(T::ThemeLabel), ItemValue::Choice(theme)));
+                items.push(Item::new(ItemId::DisplayTest, t(T::DisplayTestOpen), ItemValue::Button));
 
                 items.push(Item::section(t(T::CastSection)));
                 let quality_label = match self.cast.config.quality {
@@ -6307,12 +6503,22 @@ impl App {
                 }
             }
             Category::Sound => {
+                let bt_speaker = snap
+                    .bluetooth
+                    .as_ref()
+                    .ok()
+                    .and_then(|bt| bt.audio_speaker())
+                    .map(|speaker| speaker.name.clone());
                 if let Some(cast_name) = self.cast.active_audio_name() {
                     items.push(Item::info(t(T::AudioOutput), cast_name.to_string()));
-                } else if let Ok(bt) = &snap.bluetooth {
-                    if let Some(speaker) = bt.audio_speaker() {
-                        items.push(Item::info(t(T::AudioOutput), speaker.name.clone()));
-                    }
+                } else if let Some(speaker_name) = bt_speaker {
+                    items.push(Item::info(t(T::AudioOutput), speaker_name));
+                } else if let Some(local) = snap.local_audio {
+                    let label = match local {
+                        LocalAudioOutput::Headphones => T::AudioOutputHeadphones,
+                        LocalAudioOutput::Speaker => T::AudioOutputSpeaker,
+                    };
+                    items.push(Item::info(t(T::AudioOutput), t(label)));
                 }
                 if let Ok(bt) = &snap.bluetooth {
                     if let Some(mic) = bt.voice_mic() {
@@ -6324,6 +6530,7 @@ impl App {
                     Err(m) => items.push(self.missing(m, T::NoAudio, Some(T::NoAudioBody))),
                 }
                 items.push(Item::new(ItemId::UiSounds, t(T::UiSounds), ItemValue::Toggle(self.settings.ui_sounds)));
+                items.push(Item::new(ItemId::AudioTest, t(T::AudioTestOpen), ItemValue::Button));
             }
             Category::Battery => {
                 match &snap.battery {
@@ -6446,6 +6653,7 @@ impl App {
             }
             Category::System => {
                 self.update_items(&mut items);
+                items.push(Item::new(ItemId::HardwareDiagnostics, t(T::HardwareDiagnosticsOpen), ItemValue::Button));
                 items.push(Item::section(t(T::About)));
                 if self.updates.is_none() {
                     items.push(Item::info(t(T::Version), self.release.as_deref().unwrap_or_else(|| T::DevelopmentBuild.get(l))));
@@ -6473,6 +6681,19 @@ impl App {
 
     fn usb_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
         let t = |k: T| self.t(k).to_string();
+        if let Some(route) = &snap.usb_route {
+            let zh = matches!(self.lang(), Language::ZhCn);
+            items.push(Item::new(
+                ItemId::None,
+                t(T::UsbRoute),
+                ItemValue::WideInfo(route.route_value(zh)),
+            ));
+            items.push(Item::new(
+                ItemId::None,
+                t(T::UsbVbus),
+                ItemValue::WideInfo(route.vbus_value(zh)),
+            ));
+        }
         if snap.usb.is_empty() {
             items.push(Item::notice(t(T::UsbNoDevices), t(T::UsbNoDevicesBody)));
         } else {
@@ -7156,12 +7377,14 @@ mod tests {
         let expected_with_brightness = vec![
             ItemId::Brightness,
             ItemId::Theme,
+            ItemId::DisplayTest,
             ItemId::CastScan,
             ItemId::CastQuality,
             ItemId::CastAudioMode,
         ];
         let expected_without_brightness = vec![
             ItemId::Theme,
+            ItemId::DisplayTest,
             ItemId::CastScan,
             ItemId::CastQuality,
             ItemId::CastAudioMode,
@@ -9848,6 +10071,521 @@ mod tests {
         app.store_offer_for("github.com/gizlet/runtime-new", &runtime_summary, Offer::Install(gizlet_launcher::store::Channel::Stable));
         assert!(app.dialog.is_none());
         assert_eq!(app.store.last_install_kind, Some(apps::Kind::Runtime));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn sound_settings_local_output_priority_chain() {
+        let prefix = test_prefix("sound-local-priority");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut snap = crate::system::probe(prefix.clone());
+
+        // Clear BT audio speaker so local output displays.
+        snap.bluetooth = Ok(BtState {
+            adapter: None,
+            audio_ready: true,
+            active_pcm: None,
+            devices: vec![],
+        });
+        snap.local_audio = Some(LocalAudioOutput::Speaker);
+        app.snapshot = Some(snap.clone());
+        let items = app.settings_items(Category::Sound);
+        assert!(items.contains(&Item::info(app.t(T::AudioOutput), app.t(T::AudioOutputSpeaker))));
+
+        // Headphones take precedence over speaker when jack switch / mixer reports HP.
+        snap.local_audio = Some(LocalAudioOutput::Headphones);
+        app.snapshot = Some(snap.clone());
+        let items = app.settings_items(Category::Sound);
+        assert!(items.contains(&Item::info(app.t(T::AudioOutput), app.t(T::AudioOutputHeadphones))));
+
+        // Active Bluetooth A2DP speaker takes precedence over built-in headphone/speaker.
+        snap.bluetooth = Ok(BtState {
+            adapter: None,
+            audio_ready: true,
+            active_pcm: Some("/org/bluealsa/hci0/dev_11_22_33_44_55_66/a2dpsrc/sink".into()),
+            devices: vec![BtDevice {
+                address: "11:22:33:44:55:66".into(),
+                name: "Soundcore 2".into(),
+                kind: DeviceKind::Speaker,
+                paired: true,
+                trusted: true,
+                connected: true,
+                audio_output: true,
+                has_name: true,
+                ..BtDevice::default()
+            }],
+        });
+        app.snapshot = Some(snap);
+        let items = app.settings_items(Category::Sound);
+        assert!(items.contains(&Item::info(app.t(T::AudioOutput), "Soundcore 2")));
+        assert!(!items.contains(&Item::info(app.t(T::AudioOutput), app.t(T::AudioOutputHeadphones))));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn usb_settings_displays_route_and_vbus_rows() {
+        use gizlet_launcher::diagnostics::{
+            BoardModel,
+            usb_route::{RegulatorStatus, UsbRouteReport, UsbRouteTarget},
+        };
+
+        let prefix = test_prefix("usb-route-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.usb_route = Some(UsbRouteReport {
+            board: BoardModel::R36Max2,
+            has_usb_route_driver: true,
+            has_wifi_power_driver: false,
+            internal_wifi_forced: Some(true),
+            route_target: UsbRouteTarget::InternalWifi,
+            select_gpio: None,
+            vbus: RegulatorStatus {
+                found: true,
+                name: "vcc_host".into(),
+                state: Some("disabled".into()),
+                enabled: Some(false),
+                microvolts: Some(5_000_000),
+                num_users: Some(0),
+            },
+            internal_wifi_usb: None,
+            external_otg_devices: vec![],
+            iwd_active: Some(true),
+        });
+        app.snapshot = Some(snap);
+        let items = app.settings_items(Category::Usb);
+        assert_eq!(items[0].label, app.t(T::UsbRoute));
+        assert_eq!(items[1].label, app.t(T::UsbVbus));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn display_test_cycles_patterns_adjusts_brightness_toggles_hud_and_exits() {
+        let prefix = test_prefix("display-test-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, _requests) = System::for_test();
+        app.system = system;
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.brightness = Ok(0.5);
+        app.snapshot = Some(snap);
+
+        app.push(Page::Settings);
+        app.activate(&Item::new(ItemId::DisplayTest, "", ItemValue::Button));
+        assert_eq!(app.page(), Page::DisplayTest);
+        assert_eq!(app.display_test.pattern, DisplayPattern::Red);
+        assert!(app.display_test.show_hud);
+        assert!(app.animating());
+
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.display_test.pattern, DisplayPattern::Green);
+        app.update(&press(Action::Left), 0.016);
+        assert_eq!(app.display_test.pattern, DisplayPattern::Red);
+        app.update(&press(Action::Left), 0.016);
+        assert_eq!(app.display_test.pattern, DisplayPattern::PixelGrid);
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.display_test.pattern, DisplayPattern::Red);
+
+        app.update(&press(Action::R), 0.016);
+        assert!((app.snapshot.as_ref().unwrap().brightness.as_ref().unwrap() - 0.55).abs() < 1e-4);
+        app.update(&press(Action::L), 0.016);
+        assert!((app.snapshot.as_ref().unwrap().brightness.as_ref().unwrap() - 0.50).abs() < 1e-4);
+
+        app.update(&press(Action::X), 0.016);
+        assert!(!app.display_test.show_hud);
+        assert!(!app.animating());
+
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::Settings);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn button_test_feedback_cycling_trigger_rumble_and_cleanup_on_exit() {
+        use crate::input::{Capabilities, LedPosition, LedZone};
+
+        let prefix = test_prefix("button-test-feedback");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.push(Page::Settings);
+        app.activate(&Item::new(ItemId::ButtonTest, "", ItemValue::Button));
+        assert_eq!(app.page(), Page::ButtonTest);
+
+        let caps = Capabilities {
+            rumble: true,
+            rumble_devices: 1,
+            leds: vec![
+                LedZone { position: LedPosition::Left, rgb: true, max_levels: 255, writable: true },
+                LedZone { position: LedPosition::Right, rgb: true, max_levels: 255, writable: true },
+            ],
+        };
+        app.button_test.enter(caps);
+        assert_eq!(app.button_test.rumble_mode, RumbleMode::Short);
+        assert_eq!(app.button_test.led_pattern, LedTestPattern::Off);
+
+        // Initial idle step clears LEDs once and leaves rumble idle.
+        let init_cmd = app.step_button_test_feedback(0.0, 0.0, false, 0.016);
+        assert_eq!(init_cmd.rumble, RumbleCommand::None);
+        assert_eq!(init_cmd.led, LedCommand::Clear);
+
+        // Pressing A triggers Short burst, then stops cleanly once expired.
+        app.update(&press(Action::A), 0.016);
+        let cmd1 = app.step_button_test_feedback(0.0, 0.0, true, 0.016);
+        assert!(matches!(cmd1.rumble, RumbleCommand::Set { strong, weak, .. } if strong > 0.8 && weak > 0.5));
+        let cmd2 = app.step_button_test_feedback(0.0, 0.0, false, 0.30);
+        assert_eq!(cmd2.rumble, RumbleCommand::Stop);
+
+        // Proportional L2 (weak) and R2 (strong) trigger rumble, stopping on release.
+        let trig = app.step_button_test_feedback(0.4, 0.75, false, 0.016);
+        assert!(matches!(trig.rumble, RumbleCommand::Set { strong, weak, .. } if (strong - 0.75).abs() < 1e-4 && (weak - 0.4).abs() < 1e-4));
+        let release = app.step_button_test_feedback(0.0, 0.0, false, 0.016);
+        assert_eq!(release.rumble, RumbleCommand::Stop);
+
+        // Y cycles Short -> Pulse -> StrongWeak -> Off -> Short; Off suppresses triggers too.
+        app.update(&press(Action::Y), 0.016);
+        assert_eq!(app.button_test.rumble_mode, RumbleMode::Pulse);
+        app.update(&press(Action::Y), 0.016);
+        assert_eq!(app.button_test.rumble_mode, RumbleMode::StrongWeak);
+        app.update(&press(Action::Y), 0.016);
+        assert_eq!(app.button_test.rumble_mode, RumbleMode::Off);
+        let suppressed = app.step_button_test_feedback(1.0, 1.0, true, 0.016);
+        assert_eq!(suppressed.rumble, RumbleCommand::None);
+        app.update(&press(Action::Y), 0.016);
+        assert_eq!(app.button_test.rumble_mode, RumbleMode::Short);
+
+        // X cycles all LED patterns across static colors, ZoneByZone, Marquee, and back to Off.
+        let expected = [
+            LedTestPattern::Red,
+            LedTestPattern::Green,
+            LedTestPattern::Blue,
+            LedTestPattern::Yellow,
+            LedTestPattern::Cyan,
+            LedTestPattern::Magenta,
+            LedTestPattern::White,
+            LedTestPattern::ZoneByZone,
+            LedTestPattern::Marquee,
+            LedTestPattern::Off,
+        ];
+        for pat in expected {
+            app.update(&press(Action::X), 0.016);
+            assert_eq!(app.button_test.led_pattern, pat);
+            let step = app.step_button_test_feedback(0.0, 0.0, false, 0.016);
+            match pat {
+                LedTestPattern::Off => assert_eq!(step.led, LedCommand::Clear),
+                LedTestPattern::ZoneByZone | LedTestPattern::Marquee => {
+                    assert!(matches!(step.led, LedCommand::SetZones(ref z) if z.len() == 2));
+                }
+                _ => {
+                    let (r, g, b) = pat.static_rgb().unwrap();
+                    assert_eq!(step.led, LedCommand::SetAll(r, g, b));
+                }
+            }
+        }
+
+        // Hold B exits ButtonTest cleanly without conflicting with A/X/Y/L2/R2.
+        let hold_b = Input { held: vec![Action::B], ..Input::default() };
+        app.update(&hold_b, TEST_EXIT_SECONDS + 0.05);
+        assert_eq!(app.page(), Page::Settings);
+        app.button_test.leave();
+        assert_eq!(app.button_test.active_strong, 0.0);
+        assert_eq!(app.button_test.active_weak, 0.0);
+        assert!(app.button_test.led_preview.is_empty());
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn audio_test_alsa_handoff_parameter_cycling_snapshot_and_restore() {
+        use gizlet_launcher::diagnostics::audio::{AlsaDevice, AudioPaths, SampleRate, TestPattern};
+        use std::time::{Duration, Instant};
+
+        let prefix = test_prefix("audio-test-ui");
+        let mock_root = prefix.join("mock-audio");
+        let write_mock = |rel: &str, bytes: &[u8]| {
+            let p = mock_root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        };
+        write_mock("dt/compatible", b"gameconsole,r36max-1024\0rockchip,rk3326\0");
+        write_mock("dt/model", b"R36MAX2 (1024x768)\0");
+        write_mock("asound/cards", b" 0 [R36MAX2]: simple-card - R36MAX2\n");
+        write_mock("asound/card0/pcm0p/sub0/status", b"closed\n");
+        write_mock("asound/card0/pcm0p/sub0/hw_params", b"closed\n");
+        write_mock("debug/gpio", b"gpiochip2: GPIOs 64-95, gpio2:\n gpio-86 (|Headphones) in lo IRQ\n");
+        write_mock("debug/clk/clk_summary", b"clock enable_cnt prepare_cnt rate\n clk_i2s1_out 0 0 12288000\n");
+        write_mock("debug/regmap/0-0020/registers", b"15: 0f\n30: 02\n3d: e0\n40: a5\n47: 40\n");
+        write_mock(
+            "sys/class/sound/card0/device/rk817-hifi/pmdown_time",
+            b"5000\n",
+        );
+        write_mock("snd_soc_core/pmdown_time", b"5000\n");
+
+        let link_pmdown = mock_root.join("sys/class/sound/card0/device/rk817-hifi/pmdown_time");
+        let paths = AudioPaths {
+            asound_dir: mock_root.join("asound"),
+            sound_class_dir: mock_root.join("sys/class/sound"),
+            platform_devices_dir: mock_root.join("sys/devices/platform"),
+            debug_gpio: mock_root.join("debug/gpio"),
+            clk_summary: mock_root.join("debug/clk/clk_summary"),
+            regmap_dir: mock_root.join("debug/regmap"),
+            pmdown_time: mock_root.join("snd_soc_core/pmdown_time"),
+            compatible: mock_root.join("dt/compatible"),
+            model: mock_root.join("dt/model"),
+            sys_input: mock_root.join("sys/class/input"),
+            proc_bus_input: mock_root.join("proc/bus/input/devices"),
+            snapshot_log: prefix.join("device/diagnostics/audio-snapshots.log"),
+            wav_temp_dir: mock_root.join("tmp"),
+        };
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+        app.audio_test.set_paths_for_test(paths.clone());
+        let mut player = rayui::platform::sound::Player::default();
+
+        // Sound category exposes AudioTest button.
+        let sound_items = app.settings_items(Category::Sound);
+        assert!(sound_items.iter().any(|it| it.id == ItemId::AudioTest));
+
+        app.push(Page::Settings);
+        app.activate(&Item::new(ItemId::AudioTest, "", ItemValue::Button));
+        assert_eq!(app.page(), Page::AudioTest);
+        assert!(!app.return_page().pages.contains(&Page::AudioTest));
+
+        // ALSA handoff pauses UI player BEFORE worker opens AudioDiagSession.
+        assert_eq!(app.sync_audio_diag(&mut player), Some(true));
+        assert!(app.audio_diag_player_paused());
+        assert!(app.audio_test.has_worker());
+
+        let wait_until = |app: &mut App, cond: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !cond(app) {
+                assert!(Instant::now() < deadline, "timed out waiting for audio worker");
+                app.update_audio_test();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        wait_until(&mut app, &|a| a.audio_test.report.is_some());
+        assert_eq!(app.audio_test.pmdown_ms, 5000);
+
+        // Parameter cycling across rows.
+        let move_to = |app: &mut App, row: AudioTestRow| {
+            while app.audio_test.focused_row() != row {
+                app.update(&press(Action::Down), 0.016);
+            }
+        };
+        move_to(&mut app, AudioTestRow::Gpio3Pa7);
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.audio_test.gpio_override, Gpio3Pa7Override::ForceLo);
+
+        move_to(&mut app, AudioTestRow::Master);
+        let vol0 = app.audio_test.master_vol;
+        app.update(&press(Action::Left), 0.016);
+        assert_eq!(app.audio_test.master_vol, vol0.saturating_sub(5));
+
+        move_to(&mut app, AudioTestRow::Pattern);
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.audio_test.pattern, TestPattern::Sine440Hz);
+
+        move_to(&mut app, AudioTestRow::SampleRate);
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.audio_test.sample_rate, SampleRate::Hz44100);
+
+        move_to(&mut app, AudioTestRow::AlsaDevice);
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.audio_test.alsa_device, AlsaDevice::Hw0_0);
+
+        move_to(&mut app, AudioTestRow::Prewarm);
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.audio_test.prewarm_ms, 150);
+
+        move_to(&mut app, AudioTestRow::PmdownTime);
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.audio_test.pmdown_ms, 150);
+        wait_until(&mut app, &|a| {
+            a.audio_test.pmdown_ms == 150
+                && std::fs::read_to_string(&link_pmdown).ok().as_deref() == Some("150")
+                && std::fs::read_to_string(&paths.pmdown_time).ok().as_deref() == Some("150")
+        });
+
+        move_to(&mut app, AudioTestRow::RegmapView);
+        app.update(&press(Action::A), 0.016);
+        assert!(app.audio_test.regmap_expanded);
+        app.update(&press(Action::R), 0.016);
+        assert_eq!(app.audio_test.regmap_page, 1);
+
+        // X writes full snapshot to snapshot log and emits toast.
+        app.update(&press(Action::X), 0.016);
+        wait_until(&mut app, &|a| a.audio_test.last_snapshot.is_some());
+        let saved = std::fs::read_to_string(&paths.snapshot_log).unwrap();
+        assert!(saved.contains("R36MAX2"));
+        assert!(saved.contains("0x47 (APLL_CFG5       ) = 0x40"));
+        assert!(!app.toasts.is_empty());
+
+        // Y resets hardware params back to baseline.
+        app.update(&press(Action::Y), 0.016);
+        wait_until(&mut app, &|a| {
+            a.audio_test.pmdown_ms == 5000
+                && std::fs::read_to_string(&link_pmdown)
+                    .ok()
+                    .is_some_and(|s| s.trim() == "5000")
+                && std::fs::read_to_string(&paths.pmdown_time)
+                    .ok()
+                    .is_some_and(|s| s.trim() == "5000")
+        });
+
+        // Modify pmdown_time again, verify B stops active playback first without exiting, then B exits and restores.
+        app.update(&press(Action::Up), 0.016); // JackService
+        app.update(&press(Action::Up), 0.016); // PmdownTime
+        app.update(&press(Action::Right), 0.016);
+        wait_until(&mut app, &|a| {
+            a.audio_test.pmdown_ms == 150
+                && std::fs::read_to_string(&link_pmdown).ok().as_deref() == Some("150")
+                && std::fs::read_to_string(&paths.pmdown_time).ok().as_deref() == Some("150")
+        });
+
+        app.audio_test.set_playing_for_test(true);
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::AudioTest, "B cancels active playback before exiting");
+        assert!(!app.audio_test.playing);
+
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.sync_audio_diag(&mut player), Some(false));
+        assert!(!app.audio_diag_player_paused());
+        assert!(!app.audio_test.has_worker());
+        assert_eq!(
+            std::fs::read_to_string(&link_pmdown).unwrap().trim(),
+            "5000",
+            "exiting AudioTest must restore link-level pmdown_time before unpausing player"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.pmdown_time).unwrap().trim(),
+            "5000",
+            "exiting AudioTest must restore modified hardware before unpausing player"
+        );
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn diagnostics_led_lifecycle_restore_and_all_four_quick_jumps() {
+        use gizlet_launcher::diagnostics::{read_trimmed, SystemTelemetryPaths};
+
+        let prefix = test_prefix("hw-diagnostics-ui");
+        let sys_root = prefix.join("mock-sys");
+        let leds_root = sys_root.join("leds");
+        let create_led = |name: &str, bright: &str, max_b: &str, trig: &str| {
+            let d = leds_root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("brightness"), format!("{bright}\n")).unwrap();
+            std::fs::write(d.join("max_brightness"), format!("{max_b}\n")).unwrap();
+            std::fs::write(d.join("trigger"), format!("{trig}\n")).unwrap();
+        };
+        create_led("blue:status", "0", "255", "none timer [heartbeat] default-on");
+        create_led("red:charging", "1", "1", "none [battery-charging]");
+        create_led("green:gamepad", "0", "255", "[none] default-on");
+
+        std::fs::create_dir_all(sys_root.join("dt")).unwrap();
+        std::fs::create_dir_all(sys_root.join("cpufreq/policy0")).unwrap();
+        std::fs::create_dir_all(sys_root.join("thermal/thermal_zone0")).unwrap();
+        std::fs::create_dir_all(sys_root.join("power_supply/bat")).unwrap();
+        std::fs::write(sys_root.join("dt/compatible"), b"gameconsole,r36s-v30\0rockchip,rk3326\0").unwrap();
+        std::fs::write(sys_root.join("dt/model"), b"R36S V30\0").unwrap();
+        std::fs::write(sys_root.join("cpufreq/policy0/scaling_cur_freq"), b"1296000\n").unwrap();
+        std::fs::write(sys_root.join("thermal/thermal_zone0/type"), b"soc-thermal\n").unwrap();
+        std::fs::write(sys_root.join("thermal/thermal_zone0/temp"), b"43000\n").unwrap();
+        std::fs::write(sys_root.join("power_supply/bat/type"), b"Battery\n").unwrap();
+        std::fs::write(sys_root.join("power_supply/bat/capacity"), b"77\n").unwrap();
+        std::fs::write(sys_root.join("power_supply/bat/voltage_now"), b"3910000\n").unwrap();
+        std::fs::write(sys_root.join("power_supply/bat/current_now"), b"-320000\n").unwrap();
+
+        let tel_paths = SystemTelemetryPaths {
+            compatible: sys_root.join("dt/compatible"),
+            model: sys_root.join("dt/model"),
+            cpufreq_dir: sys_root.join("cpufreq"),
+            thermal_dir: sys_root.join("thermal"),
+            power_supply_dir: sys_root.join("power_supply"),
+        };
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+        app.diagnostics.set_test_roots(leds_root.clone(), tel_paths);
+
+        // System category exposes HardwareDiagnostics button.
+        assert!(app.settings_items(Category::System).iter().any(|it| it.id == ItemId::HardwareDiagnostics));
+
+        app.push(Page::Settings);
+        app.activate(&Item::new(ItemId::HardwareDiagnostics, "", ItemValue::Button));
+        assert_eq!(app.page(), Page::Diagnostics);
+        assert!(!app.return_page().pages.contains(&Page::Diagnostics));
+        assert_eq!(app.diagnostics.leds.len(), 3);
+        let tel = app.diagnostics.telemetry.as_ref().unwrap();
+        assert_eq!(tel.cpu_freqs_mhz, vec![1296]);
+        assert_eq!(tel.battery.as_ref().unwrap().voltage_mv, Some(3910));
+
+        // Focus blue:status (after 4 quick jumps) and toggle with A.
+        for _ in 0..4 {
+            app.update(&press(Action::Down), 0.016);
+        }
+        assert_eq!(app.diagnostics.rows()[app.diagnostics.focus], DiagnosticsRow::Led("blue:status".into()));
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "none");
+        assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "255");
+
+        // X tests all LEDs, Y restores all original triggers and brightness.
+        app.update(&press(Action::X), 0.016);
+        assert_eq!(read_trimmed(&leds_root.join("red:charging/trigger")).unwrap(), "none");
+        assert_eq!(read_trimmed(&leds_root.join("green:gamepad/brightness")).unwrap(), "255");
+        app.update(&press(Action::Y), 0.016);
+        assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "heartbeat");
+        assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "0");
+        assert_eq!(read_trimmed(&leds_root.join("red:charging/trigger")).unwrap(), "battery-charging");
+        assert_eq!(read_trimmed(&leds_root.join("red:charging/brightness")).unwrap(), "1");
+        assert_eq!(read_trimmed(&leds_root.join("green:gamepad/brightness")).unwrap(), "0");
+
+        // Modifying an LED and exiting with B restores original state too.
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "255");
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "heartbeat");
+        assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "0");
+
+        // Test all 4 quick-jump destinations (and LED restoration when jumping).
+        app.activate(&Item::new(ItemId::HardwareDiagnostics, "", ItemValue::Button));
+        assert_eq!(app.page(), Page::Diagnostics);
+        app.diagnostics.focus = 4;
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "255");
+
+        // 1. Gamepad / Rumble / LED Test -> Page::ButtonTest
+        app.diagnostics.focus = 0;
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.page(), Page::ButtonTest);
+        assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "heartbeat");
+        app.update(&Input { held: vec![Action::B], ..Input::default() }, TEST_EXIT_SECONDS + 0.05);
+        assert_eq!(app.page(), Page::Diagnostics);
+
+        // 2. Audio / RK817 / POP Diagnostics -> Page::AudioTest
+        app.diagnostics.focus = 1;
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.page(), Page::AudioTest);
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::Diagnostics);
+
+        // 3. Display Pixel & Grid Test -> Page::DisplayTest
+        app.diagnostics.focus = 2;
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.page(), Page::DisplayTest);
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::Diagnostics);
+
+        // 4. USB Devices & VBUS Route -> Settings Category::Usb (in_content = true)
+        app.diagnostics.focus = 3;
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.focused_category(), Category::Usb);
+        assert!(app.focus.in_content);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

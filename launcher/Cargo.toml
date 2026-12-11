@@ -25,12 +25,12 @@ base64 = "0.23"
 bytes = "1"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false }
-gizlet-device-input = { git = "https://github.com/gizlet/device-input", tag = "v2.0.0" }
+gizlet-device-input = { git = "https://github.com/gizlet/device-input", tag = "v2.1.0" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-graceful", "http1"] }
 qrcodegen = "1.8"
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.5.1" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.6.0" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

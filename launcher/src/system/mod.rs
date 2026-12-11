@@ -23,6 +23,8 @@ mod util;
 
 pub use info::{Info, Storage};
 pub use gizlet_launcher::bluetooth::{AdapterInfo, BtDevice, BtState, DeviceKind};
+pub use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
+pub use gizlet_launcher::diagnostics::usb_route::UsbRouteReport;
 pub use gizlet_launcher::network::{Kind as LinkKind, Link};
 pub use gizlet_launcher::usb::UsbDevice;
 pub use load::{Load, LoadMeter};
@@ -220,6 +222,8 @@ pub struct Snapshot {
     pub network: Vec<Link>,
     /// Connected USB peripherals, excluding internal root hubs.
     pub usb: Vec<UsbDevice>,
+    pub usb_route: Option<UsbRouteReport>,
+    pub local_audio: Option<LocalAudioOutput>,
     pub storage: Option<Storage>,
     pub simulated: bool,
     /// The `SetBrightness` and `SetVolume` requests the worker had received
@@ -609,6 +613,7 @@ struct SlowDevices {
 
 struct CachedHeavy {
     usb: Vec<UsbDevice>,
+    usb_route: Option<UsbRouteReport>,
     ssh: Result<SshState, Missing>,
     clock: Result<ClockState, Missing>,
     hostname: String,
@@ -620,6 +625,7 @@ impl Default for CachedHeavy {
     fn default() -> Self {
         Self {
             usb: Vec::new(),
+            usb_route: None,
             ssh: Err(Missing::NoHardware),
             clock: Err(Missing::NoHardware),
             hostname: String::new(),
@@ -658,6 +664,8 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         volume: level(&mut dev.volume),
         network,
         usb: if dev.simulated { fake::usb_devices() } else { gizlet_launcher::usb::devices() },
+        usb_route: if dev.simulated { Some(fake::usb_route()) } else { Some(gizlet_launcher::diagnostics::usb_route::probe()) },
+        local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_launcher::diagnostics::audio::detect_local_output() },
         wifi,
         bluetooth,
         ssh: match &mut dev.ssh {
@@ -701,6 +709,7 @@ fn slow_snapshot(
             Err(m) => Err(m.clone()),
         };
         heavy.usb = if dev.simulated { fake::usb_devices() } else { gizlet_launcher::usb::devices() };
+        heavy.usb_route = if dev.simulated { Some(fake::usb_route()) } else { Some(gizlet_launcher::diagnostics::usb_route::probe()) };
         heavy.ssh = match &mut dev.ssh {
             Ok(s) => s.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
@@ -719,6 +728,8 @@ fn slow_snapshot(
         volume,
         network,
         usb: heavy.usb.clone(),
+        usb_route: heavy.usb_route.clone(),
+        local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_launcher::diagnostics::audio::detect_local_output() },
         wifi,
         bluetooth,
         ssh: heavy.ssh.clone(),
