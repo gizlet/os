@@ -341,6 +341,11 @@ def main():
     assert (root / "usr/lib/gizlet/features/system-channel").is_file(), "boot scripts follow the system update channel"
     for script in ("launcher-release", "gizlet-ota-boot"):
         assert "/data/device/settings/system-channel" in (root / "usr/lib/gizlet" / script).read_text(), f"{script} reads the system channel"
+    # restore runs under the Launcher release lock (fd 9 of `launcher-release select`); the
+    # runtime warmers it leaves in the background must not keep it.
+    warmers = [line for line in (root / "usr/lib/gizlet/gizlet-ota-boot").read_text().splitlines()
+               if line.strip().startswith("( cat ") and line.rstrip().endswith("&")]
+    assert warmers and all("9>&-" in line for line in warmers), warmers
     assert (root / "usr/bin/bun").stat().st_mode & 0o111, "/usr/bin/bun is executable"
     # Apps run as their own users: in the home group, which owns every profile's home/, and in
     # the groups udev's default rules give the controls, display, GPU and sound.

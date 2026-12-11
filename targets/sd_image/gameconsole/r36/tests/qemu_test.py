@@ -2284,6 +2284,13 @@ echo custom-entry-uses-ota
         console.expect(b"\r\nLauncher: v2.0.0\r\n")
         console.expect(b"\r\nPending restart: v2.0.1\r\ncustom-entry-uses-ota\r\n")
         console.expect(PROMPT)
+        # This boot restored the confirmed generation, holding the Launcher
+        # release lock, and warms its runtime in the background: the warmers
+        # must not keep the lock, or an update staged right after boot waits for
+        # them. They have often finished by the prompt (their count is printed),
+        # so rootfs_test checks that each closes the lock's descriptor.
+        expect_lines(console, "pgrep -c -x cat; flock -n /run/gizlet-launcher.lock true && echo release-lock-free",
+                     b"release-lock-free")
         console.command("rm /data/device/boot.ini")
         console.enter("exit")
         console.expect(b"ota-launch-failed")
