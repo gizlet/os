@@ -389,6 +389,18 @@ def check_remote(console):
                           "| grep -o '\"done\":true'; stat -c '%u:%g %a' /home/remote-dir /home/remote-dir/remote.txt; "
                           "rm -r /home/remote-dir /tmp/remote.txt",
                  b'"done":true', b"1000:1000 2770", b"1000:1000 660")
+    # In an app's saves they belong to the app's user, which kept its UID after the uninstall.
+    saves = "/run/gizlet/profile/apps/dev.gizlet.test-remote"
+    expect_lines(console, "uid=$(bun -e 'console.log((await Bun.file(\"/data/device/settings/uids.json\").json()).ids[\"dev.gizlet.test-remote\"])'); "
+                          f"install -d -o $uid -g $uid -m 0700 {saves} && "
+                          f"{curl} -d '{{\"path\":\"{saves}/slots\"}}' {web}/api/mkdir >/dev/null; "
+                          "printf 'save\\n' > /tmp/save.txt; size=$(stat -c %s /tmp/save.txt); "
+                          f"id=$({curl} -d '{{\"path\":\"{saves}/slots/save.txt\",\"size\":'$size'}}' {web}/api/uploads "
+                          "| sed -n 's/.*\"id\":\"\\([a-z0-9]*\\)\".*/\\1/p'); "
+                          f"{curl} -X PUT -H \"Content-Range: bytes 0-$((size - 1))/$size\" --data-binary @/tmp/save.txt {web}/api/uploads/$id "
+                          f"| grep -o '\"done\":true'; test \"$(stat -c %u:%g {saves}/slots {saves}/slots/save.txt | sort -u)\" = \"$uid:$uid\" "
+                          f"&& echo saves-owned; rm -r {saves} /tmp/save.txt",
+                 b'"done":true', b"saves-owned")
     console.command("rm /tmp/remote.gzl; unset K N J T")
     print("Wi-Fi Access serves nothing signed out; signed in, it serves browsers on port 80 and computers with a ticket "
           "over HTTPS with the reported key on 443, and with a session the whole file system, installs a package "
