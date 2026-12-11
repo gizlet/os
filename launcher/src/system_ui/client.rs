@@ -111,8 +111,8 @@ pub struct Watch {
     kids: Option<bool>,
     /// A fake watch: what it is sent changes `now` here, as the service would.
     fake: bool,
-    /// A fake watch's `now` changed since the last poll.
-    dirty: bool,
+    /// A fake watch's state from its next poll on, as the service would send it.
+    next: Option<NowPlaying>,
     /// The latest lines a fake watch was sent, oldest first.
     sent: Vec<ControlLine>,
 }
@@ -136,7 +136,7 @@ impl Watch {
             received: Instant::now(),
             kids: None,
             fake: false,
-            dirty: false,
+            next: None,
             sent: Vec::new(),
         }
     }
@@ -155,9 +155,7 @@ impl Watch {
     /// For a fake watch, what the service sends next: the next poll shows NOW.
     pub fn report(&mut self, now: NowPlaying) {
         if self.fake {
-            self.dirty |= now != self.now;
-            self.now = now;
-            self.received = Instant::now();
+            self.next = Some(now);
         }
     }
 
@@ -177,7 +175,11 @@ impl Watch {
     /// Reads what arrived; true when Now Playing changed.
     pub fn poll(&mut self) -> bool {
         if self.fake {
-            return std::mem::take(&mut self.dirty);
+            let Some(next) = self.next.take() else { return false };
+            let changed = next != self.now;
+            self.now = next;
+            self.received = Instant::now();
+            return changed;
         }
         let now = Instant::now();
         if self.stream.is_none() && now >= self.retry_at {
@@ -233,7 +235,7 @@ impl Watch {
                 self.sent.remove(0);
             }
             self.sent.push(line.clone());
-            self.dirty |= self.apply(line);
+            self.apply(line);
             return;
         }
         let text = format!("{}\n", line.to_line());
@@ -263,16 +265,26 @@ impl Watch {
         })
     }
 
-    /// A fake watch does what the service and the app would with LINE; true when `now` changed.
-    fn apply(&mut self, line: &ControlLine) -> bool {
-        // Positions as of now, so the state changes below start from where they got to.
-        let positions: Vec<Option<f64>> = self.now.sessions.iter().map(|s| self.position(s)).collect();
-        for (session, position) in self.now.sessions.iter_mut().zip(positions) {
-            session.position = position;
+    /// A fake watch does what the service and the app would with LINE; the
+    /// next poll shows it, as when the service reports it.
+    fn apply(&mut self, line: &ControlLine) {
+        let pending = self.next.is_some();
+        let mut next = self.next.take().unwrap_or_else(|| {
+            // Positions as of now, so the change starts from where they got to.
+            let mut now = self.now.clone();
+            for session in &mut now.sessions {
+                session.position = self.position(session);
+            }
+            now
+        });
+        let before = next.clone();
+        Self::change(&mut next, line);
+        if pending || next != before {
+            self.next = Some(next);
         }
-        self.received = Instant::now();
-        let before = self.now.clone();
-        let now = &mut self.now;
+    }
+
+    fn change(now: &mut NowPlaying, line: &ControlLine) {
         fn end(now: &mut NowPlaying, id: &str) {
             now.sessions.retain(|s| s.id != id);
             if now.background.as_deref() == Some(id) {
@@ -302,9 +314,7 @@ impl Watch {
                 }
             }
             ControlLine::Command(id, command) => {
-                let Some(i) = now.sessions.iter().position(|s| s.id == *id && s.accepts(command.word())) else {
-                    return false;
-                };
+                let Some(i) = now.sessions.iter().position(|s| s.id == *id && s.accepts(command.word())) else { return };
                 let session = &mut now.sessions[i];
                 let mut play = false;
                 match *command {
@@ -326,16 +336,12 @@ impl Watch {
                         let last = session.duration.filter(|d| *d > 0.0).unwrap_or(f64::MAX);
                         session.position = Some(seconds.clamp(0.0, last));
                     }
-                    Command::Stop => {
-                        // A background app ends; a service stops, and a stopped session is not shown.
-                        let id = id.clone();
-                        end(now, &id);
-                        return true;
-                    }
+                    // A background app ends; a service stops, and a stopped session is not shown.
+                    Command::Stop => end(now, id),
                 }
                 if play {
                     // Starting to play pauses the others, and makes this the current session.
-                    session.state = "playing".into();
+                    now.sessions[i].state = "playing".into();
                     for other in now.sessions.iter_mut().filter(|s| s.id != *id) {
                         if other.playing() {
                             other.state = "paused".into();
@@ -347,7 +353,6 @@ impl Watch {
             }
             _ => {}
         }
-        self.now != before
     }
 
     fn disconnect(&mut self) {
