@@ -167,11 +167,11 @@ def main():
     for path in ("lib/ld-linux-aarch64.so.1", "lib/libssl.so.3", "lib/libcrypto.so.3",
                  "lib/libEGL.so.1", "lib/libGLESv2.so.2", "lib/libgbm.so.1",
                  "lib/libvulkan.so.1", "lib/libvulkan_panfrost.so", "lib/libvulkan_lvp.so",
-                 "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/dri/rockchip_dri.so",
+                 "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/libSDL2-2.0.so.0", "lib/dri/rockchip_dri.so",
                  "lib/alsa-lib/libasound_module_pcm_bluealsa.so", "lib/alsa-lib/libasound_module_ctl_bluealsa.so",
                  "share/glvnd/egl_vendor.d/50_mesa.json",
                  "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/lvp_icd.json",
-                 "share/doc/raylib-6.2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
+                 "share/doc/raylib-6.2/copyright", "share/doc/sdl2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
                  "share/doc/libssl3t64/copyright",
                  "bin/gizlet-run", "bin/gizlet-gl-info", "bin/gizlet-vk-info",
                  "share/fonts/GizletSans-Regular.ttf", "share/fonts/GizletSans-Bold.ttf",
@@ -192,6 +192,16 @@ def main():
     for sym in ("InitWindow", "CloseWindow", "rlGetVersion"):
         assert f" {sym}\n" in raylib62_syms or f" {sym}@" in raylib62_syms, f"libraylib.so.620 lacks {sym}"
     assert (raylib62_extract / "share/doc/raylib-6.2/copyright").stat().st_size > 0, "raylib 6.2 copyright empty"
+
+    sdl2_extract = work / "sdl2"
+    run("unsquashfs", "-no-progress", "-d", sdl2_extract, runtime, "lib/libSDL2-2.0.so.0",
+        "share/doc/sdl2/copyright", stdout=subprocess.DEVNULL)
+    sdl2_dyn = output("readelf", "-dW", sdl2_extract / "lib/libSDL2-2.0.so.0")
+    assert "[libSDL2-2.0.so.0]" in sdl2_dyn and "(SONAME)" in sdl2_dyn, sdl2_dyn
+    sdl2_syms = output("readelf", "--dyn-syms", "-W", sdl2_extract / "lib/libSDL2-2.0.so.0")
+    for sym in ("SDL_Init", "SDL_CreateWindow", "SDL_GL_CreateContext", "SDL_OpenAudioDevice", "SDL_GameControllerOpen"):
+        assert f" {sym}\n" in sdl2_syms or f" {sym}@" in sdl2_syms, f"libSDL2-2.0.so.0 lacks {sym}"
+    assert (sdl2_extract / "share/doc/sdl2/copyright").stat().st_size > 0, "sdl2 copyright empty"
 
     squashfs = work / "root.sqfs"
     extract(image, *parts["root"][1:], squashfs)

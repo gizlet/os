@@ -1,5 +1,5 @@
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "raylib_library")
+load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "raylib_library", "sdl2_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -66,10 +66,24 @@ filegroup(
     output_group = "copyright",
 )
 
+# Slim SDL2 shared library for KMSDRM, EGL/GLES2/GLES3, Wayland client, ALSA
+# and evdev/udev (SONAME libSDL2-2.0.so.0).
+sdl2_library(
+    name = "sdl2",
+    copyright_out = "sdl2/sdl2.copyright",
+    out = "sdl2/libSDL2-2.0.so.0",
+)
+
+filegroup(
+    name = "sdl2-copyright",
+    srcs = [":sdl2"],
+    output_group = "copyright",
+)
+
 # Gizlet runtime 1: Debian forky's glibc, OpenSSL 3, Mesa (Panfrost + PanVK +
-# llvmpipe/Lavapipe) and libdrm, raylib 6.0 and 6.2, GStreamer with FFmpeg, and
-# PDFium for printing, for launchers and apps on any arm64 device, independent
-# of the read-only trixie base.
+# llvmpipe/Lavapipe) and libdrm, raylib 6.0 and 6.2, SDL2 2.32.10, GStreamer
+# with FFmpeg, and PDFium for printing, for launchers and apps on any arm64
+# device, independent of the read-only trixie base.
 # The card carries it as /data/device/runtime/1.sqfs on the data partition,
 # mounted at /data/device/runtime/1 at boot; programs start through
 # bin/gizlet-run.
@@ -81,11 +95,13 @@ gizlet_runtime(
         ":ffmpeg",
         ":raylib",
         ":raylib62",
+        ":sdl2",
         "@pdfium//:libpdfium.so",
     ],
     notices = {
         ":ffmpeg-copyright": "ffmpeg",
         ":raylib62-copyright": "raylib-6.2",
+        ":sdl2-copyright": "sdl2",
         "@pdfium//:copyright": "pdfium",
     },
     out = "gizlet-runtime-1.sqfs",
