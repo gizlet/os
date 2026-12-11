@@ -1,0 +1,4 @@
+# Allow non-root apps in the input group to drive gamepad LEDs without
+# exposing system status or charging indicators (blue:status, red:charging).
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*:gamepad", RUN+="/usr/bin/chgrp input /sys%p/brightness", RUN+="/usr/bin/chmod 0664 /sys%p/brightness"
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*:gamepad", TEST=="multi_intensity", RUN+="/usr/bin/chgrp input /sys%p/multi_intensity", RUN+="/usr/bin/chmod 0664 /sys%p/multi_intensity"
