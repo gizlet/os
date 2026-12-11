@@ -149,7 +149,7 @@ pub fn prepare(library: &Library) {
     };
     let prefix = library.prefix();
     let device = library.device_dir();
-    let installed = installed_ids(library);
+    let installed = known_ids(library);
     let ids: Vec<&str> = installed.iter().map(String::as_str).collect();
     let table = match accounts::assign(prefix, &ids) {
         Ok(table) => table,
@@ -297,14 +297,22 @@ pub fn prepare_now(library: &Library) {
     let _ = fs::write(READY, "");
 }
 
-/// The IDs of the installed apps and services, by their folders.
-fn installed_ids(library: &Library) -> Vec<String> {
-    [library.apps_dir(), library.services_dir()]
-        .iter()
-        .flat_map(|root| subfolders(root))
+/// The IDs of the installed apps and services, by their folders, and of
+/// those whose saves or state a profile keeps after an uninstall: an app
+/// uninstalled before this OS and installed again later finds them its own.
+fn known_ids(library: &Library) -> Vec<String> {
+    let profiles = library.prefix().join("profiles");
+    let kept = subfolders(&profiles).into_iter().flat_map(|profile| [profile.join("apps"), profile.join("services")]);
+    let mut ids: Vec<String> = [library.apps_dir(), library.services_dir()]
+        .into_iter()
+        .chain(kept)
+        .flat_map(|root| subfolders(&root))
         .filter_map(|dir| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
         .filter(|id| apps::is_valid_id(id))
-        .collect()
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// The folders in `dir` whose names do not start with a dot, links left out.
@@ -802,5 +810,32 @@ mod tests {
         assert_eq!(fs::metadata(root.join("elsewhere")).unwrap().uid(), 0, "the link's target stays root's");
         assert_eq!(fix_tree(&saves, &Rule::private(20321)).unwrap().changed, 0, "a second pass changes nothing");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saves_kept_after_an_uninstall_get_their_user_too() {
+        let prefix = temp("known");
+        let library = Library::new(prefix.clone());
+        for dir in [library.apps_dir().join("dev.example.here"), library.services_dir().join("dev.example.daemon"),
+                    prefix.join("profiles/0123456789abcdef/apps/dev.example.gone"), prefix.join("profiles/0123456789abcdef/apps/dev.example.here"),
+                    prefix.join("profiles/fedcba9876543210/services/dev.example.old"), prefix.join("profiles/fedcba9876543210/apps/Not An ID")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        assert_eq!(known_ids(&library), ["dev.example.daemon", "dev.example.gone", "dev.example.here", "dev.example.old"]);
+        let _ = fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn files_every_program_reads_stay_readable_when_rewritten() {
+        let dir = temp("readable");
+        let conf = dir.join("asound.conf");
+        fs::write(&conf, "same").unwrap();
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o600)).unwrap();
+        crate::write_readable(&conf, b"same").unwrap();
+        assert_eq!(mode(&conf), 0o644, "unchanged, yet readable");
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o600)).unwrap();
+        crate::write_readable(&conf, b"changed").unwrap();
+        assert_eq!((mode(&conf), fs::read_to_string(&conf).unwrap().as_str()), (0o644, "changed"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

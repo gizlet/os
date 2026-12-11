@@ -78,6 +78,16 @@ pub fn sync_file(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// [`write_atomic`] for a file every program reads whatever user it runs
+/// as, such as the ALSA configuration in `/run`: 0644 whatever the umask.
+/// Unchanged content is not written again, but still gets that mode.
+pub fn write_readable(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::read(path).ok().as_deref() != Some(bytes) {
+        write_atomic(path, bytes)?;
+    }
+    accounts::set_mode(path, 0o644)
+}
+
 /// Atomically writes `bytes` to `path` via a unique sibling temp file,
 /// `file.sync_all()`, atomic `rename`, and parent-directory `fsync`.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
