@@ -349,6 +349,14 @@ def main():
     assert "\ngizlet-home:!*:" in "\n" + shadow, "the home user has no password"
     for group in ("input", "video", "render", "audio"):
         assert group in groups and groups[group][2].isdigit(), f"/etc/group has no {group} group"
+    led_rule = (root / "usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules").read_text()
+    for setting in ('SUBSYSTEM=="leds"', 'KERNEL=="*:gamepad"', "/usr/bin/chgrp input", "/usr/bin/chmod 0664"):
+        assert setting in led_rule, f"90-gizlet-gamepad-leds.rules lacks {setting}"
+    rule_lines = [line for line in led_rule.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    assert rule_lines and all('KERNEL=="*:gamepad"' in line and "status" not in line and "charging" not in line for line in rule_lines), \
+        f"gamepad LED rule must scope writes strictly to *:gamepad: {rule_lines}"
+    for tool in ("usr/bin/chgrp", "usr/bin/chmod"):
+        assert (root / tool).stat().st_mode & 0o111, f"/{tool} is executable"
     # /usr/bin/gizlet takes none of root's locks or files for a caller without root.
     release = (root / "usr/lib/gizlet/launcher-release").read_text()
     assert '[ "${0##*/}" = gizlet ] && [ -z "$root" ]' in release, "launcher-release hands callers without root to the CLI"
