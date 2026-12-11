@@ -1,30 +1,32 @@
 #!/bin/sh
 # Builds raylib as a shared library for Gizlet runtimes in the build VM (see
-# defs.bzl). Sources come either from the vendored raylib-sys crate under
-# /in/vendor (for 6.0) or from a pinned upstream archive under /in (for 6.2).
+# defs.bzl) from a pinned upstream archive under /in.
 #
 # It uses raylib's DRM platform with OpenGL ES 3.0 through EGL and GBM.
 # SUPPORT_DRM_CACHE presents frames by flipping scanout buffers.
 set -eu
 out=$1
 soname_suffix=$2
-archive=${3:-}
+archive=$3
 copyright_out=${4:-}
+version=${5:-}
+upstream_url=${6:-}
 
-if [ -n "$archive" ]; then
-    mkdir -p /tmp/raylib-unpack
-    tar -xzf "/in/$archive" -C /tmp/raylib-unpack
-    src=$(echo /tmp/raylib-unpack/*)
-    [ -d "$src" ] || { echo "raylib archive sources missing" >&2; exit 1; }
-    mv "$src" /tmp/raylib
-else
-    src=$(echo /in/vendor/raylib-sys-*/raylib)
-    [ -d "$src" ] || { echo "raylib sources missing" >&2; exit 1; }
-    cp -r "$src" /tmp/raylib
+mkdir -p /tmp/raylib-unpack
+tar -xzf "/in/$archive" -C /tmp/raylib-unpack
+src=$(echo /tmp/raylib-unpack/*)
+[ -d "$src" ] || { echo "raylib archive sources missing" >&2; exit 1; }
+mv "$src" /tmp/raylib
+
+patch_names=""
+if [ -d /in/patches ]; then
+    for patch_file in /in/patches/*/*; do
+        [ -f "$patch_file" ] || continue
+        patch --batch --fuzz=0 -d /tmp/raylib -p1 < "$patch_file"
+        patch_names="${patch_names:+$patch_names, }runtime/${patch_file##*/}"
+    done
 fi
-
-patch --batch --fuzz=0 -d /tmp/raylib -p1 < /in/raylib-es3.patch
-# The patch includes the Gizlet app client at the end of rcore_drm.c.
+# The ES3 patch includes the Gizlet app client at the end of rcore_drm.c.
 cp /in/gizlet_app.c /in/gizlet_app.h /tmp/raylib/src/platforms/
 # raylib is C only, but its project() also asks for a C++ compiler, which the build VM lacks.
 sed -i 's/^project(raylib)$/project(raylib C)/' /tmp/raylib/CMakeLists.txt
@@ -61,10 +63,15 @@ strip --strip-unneeded -o "/out/$out" "$library"
 
 if [ -n "$copyright_out" ]; then
     [ -f /tmp/raylib/LICENSE ] || { echo "raylib LICENSE missing" >&2; exit 1; }
+    [ -n "$version" ] && [ -n "$upstream_url" ] || { echo "raylib version and upstream_url required for copyright" >&2; exit 1; }
     mkdir -p "$(dirname "/out/$copyright_out")"
     {
-        echo "raylib 6.2 ($soname), built from https://codeload.github.com/raysan5/raylib/tar.gz/02566453880e06bec97f5b8160fa6fe1e98397ca"
-        echo "by runtime/build_raylib.sh in https://github.com/gizlet/os with runtime/raylib62-es3.patch:"
+        echo "raylib $version ($soname), built from $upstream_url"
+        if [ -n "$patch_names" ]; then
+            echo "by runtime/build_raylib.sh in https://github.com/gizlet/os with $patch_names:"
+        else
+            echo "by runtime/build_raylib.sh in https://github.com/gizlet/os:"
+        fi
         echo
         cat /tmp/raylib/LICENSE
     } > "/out/$copyright_out"

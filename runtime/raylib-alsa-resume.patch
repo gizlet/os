@@ -1,0 +1,212 @@
+Recover ALSA streams after system suspend (-ESTRPIPE) and dmix POLLERR.
+
+On system mem suspend/resume, ASoC moves open PCM streams to SUSPENDED and
+returns -ESTRPIPE. Under dmix, snd_pcm_direct_poll_revents() clears POLLOUT
+and raises only POLLERR when the client stream is SUSPENDED or XRUN, and
+calling snd_pcm_start() on an empty PREPARED buffer enters STATE_RUN_PENDING
+without arming dmix->timer so a subsequent poll(-1) blocks forever.
+
+- Break out of ma_device_wait__alsa() when POLLERR reports XRUN or SUSPENDED,
+  and return immediately on DISCONNECTED or POLLNVAL.
+- Handle -ESTRPIPE (and -EINTR) in ma_device_write__alsa() and
+  ma_device_read__alsa() via snd_pcm_recover(), returning unrecoverable errors
+  instead of spinning indefinitely.
+- On playback recovery, skip the next poll() so snd_pcm_writei() fills the
+  PREPARED buffer first, then call snd_pcm_start() if still PREPARED.
+- Define all MA_SND_PCM_STATE_* constants in the MA_NO_RUNTIME_LINKING branch.
+
+--- a/src/external/miniaudio.h
++++ b/src/external/miniaudio.h
+@@ -28136,7 +28136,15 @@
+ typedef snd_pcm_state_t                         ma_snd_pcm_state_t;
+ 
+ /* snd_pcm_state_t */
++#define MA_SND_PCM_STATE_OPEN                   SND_PCM_STATE_OPEN
++#define MA_SND_PCM_STATE_SETUP                  SND_PCM_STATE_SETUP
++#define MA_SND_PCM_STATE_PREPARED               SND_PCM_STATE_PREPARED
++#define MA_SND_PCM_STATE_RUNNING                SND_PCM_STATE_RUNNING
+ #define MA_SND_PCM_STATE_XRUN                   SND_PCM_STATE_XRUN
++#define MA_SND_PCM_STATE_DRAINING               SND_PCM_STATE_DRAINING
++#define MA_SND_PCM_STATE_PAUSED                 SND_PCM_STATE_PAUSED
++#define MA_SND_PCM_STATE_SUSPENDED              SND_PCM_STATE_SUSPENDED
++#define MA_SND_PCM_STATE_DISCONNECTED           SND_PCM_STATE_DISCONNECTED
+ 
+ /* snd_pcm_stream_t */
+ #define MA_SND_PCM_STREAM_PLAYBACK              SND_PCM_STREAM_PLAYBACK
+@@ -29812,12 +29820,19 @@
+             return ma_result_from_errno(-resultALSA);
+         }
+ 
++        if ((revents & POLLNVAL) != 0) {
++            return MA_ERROR;
++        }
++
+         if ((revents & POLLERR) != 0) {
+             ma_snd_pcm_state_t state = ((ma_snd_pcm_state_proc)pDevice->pContext->alsa.snd_pcm_state)(pPCM);
+-            if (state == MA_SND_PCM_STATE_XRUN) {
+-                /* The PCM is in a xrun state. This will be recovered from at a higher level. We can disregard this. */
++            if (state == MA_SND_PCM_STATE_XRUN || state == MA_SND_PCM_STATE_SUSPENDED) {
++                /* Hand back to read/write so -EPIPE / -ESTRPIPE can be recovered, even when POLLOUT/POLLIN is absent (dmix). */
++                break;
++            } else if (state == MA_SND_PCM_STATE_DISCONNECTED) {
++                return MA_NO_DEVICE;
+             } else {
+-                ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_WARNING, "[ALSA] POLLERR detected. status = %d\n", ((ma_snd_pcm_state_proc)pDevice->pContext->alsa.snd_pcm_state)(pPCM));
++                ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_WARNING, "[ALSA] POLLERR detected. status = %d\n", state);
+             }
+         }
+ 
+@@ -29864,32 +29879,40 @@
+         if (resultALSA >= 0) {
+             break;  /* Success. */
+         } else {
+-            if (resultALSA == -EAGAIN) {
+-                /*ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "EGAIN (read)\n");*/
++            if (resultALSA == -EAGAIN || resultALSA == -EINTR) {
++                /*ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "EAGAIN (read)\n");*/
+                 continue;   /* Try again. */
+-            } else if (resultALSA == -EPIPE) {
+-                ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "EPIPE (read)\n");
++            } else if (resultALSA == -EPIPE || resultALSA == -ESTRPIPE) {
++                ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "%s (read)\n", (resultALSA == -EPIPE) ? "EPIPE" : "ESTRPIPE");
+ 
+-                /* Overrun. Recover and try again. If this fails we need to return an error. */
+-                resultALSA = ((ma_snd_pcm_recover_proc)pDevice->pContext->alsa.snd_pcm_recover)((ma_snd_pcm_t*)pDevice->alsa.pPCMCapture, resultALSA, MA_TRUE);
++                /* Overrun or suspend. Recover and try again. If this fails we need to return an error. */
++                resultALSA = ((ma_snd_pcm_recover_proc)pDevice->pContext->alsa.snd_pcm_recover)((ma_snd_pcm_t*)pDevice->alsa.pPCMCapture, (int)resultALSA, MA_TRUE);
+                 if (resultALSA < 0) {
+-                    ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to recover device after overrun.");
++                    ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to recover device after overrun or suspend.");
+                     return ma_result_from_errno((int)-resultALSA);
+                 }
+ 
+-                resultALSA = ((ma_snd_pcm_start_proc)pDevice->pContext->alsa.snd_pcm_start)((ma_snd_pcm_t*)pDevice->alsa.pPCMCapture);
+-                if (resultALSA < 0) {
+-                    ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to start device after underrun.");
+-                    return ma_result_from_errno((int)-resultALSA);
++                if (((ma_snd_pcm_state_proc)pDevice->pContext->alsa.snd_pcm_state)((ma_snd_pcm_t*)pDevice->alsa.pPCMCapture) == MA_SND_PCM_STATE_PREPARED) {
++                    resultALSA = ((ma_snd_pcm_start_proc)pDevice->pContext->alsa.snd_pcm_start)((ma_snd_pcm_t*)pDevice->alsa.pPCMCapture);
++                    if (resultALSA == -EPIPE || resultALSA == -ESTRPIPE) {
++                        continue;   /* Try reading/recovering again. */
++                    }
++                    if (resultALSA < 0 && resultALSA != -EBADFD) {
++                        ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to start device after overrun or suspend.");
++                        return ma_result_from_errno((int)-resultALSA);
++                    }
+                 }
+ 
+                 continue;   /* Try reading again. */
++            } else {
++                ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] snd_pcm_readi() failed with %ld.\n", (long)resultALSA);
++                return ma_result_from_errno((int)-resultALSA);
+             }
+         }
+     }
+ 
+     if (pFramesRead != NULL) {
+-        *pFramesRead = resultALSA;
++        *pFramesRead = (resultALSA > 0) ? (ma_uint32)resultALSA : 0;
+     }
+ 
+     return MA_SUCCESS;
+@@ -29898,6 +29921,7 @@
+ static ma_result ma_device_write__alsa(ma_device* pDevice, const void* pFrames, ma_uint32 frameCount, ma_uint32* pFramesWritten)
+ {
+     ma_snd_pcm_sframes_t resultALSA = 0;
++    ma_bool32 skipWait = MA_FALSE;
+ 
+     MA_ASSERT(pDevice != NULL);
+     MA_ASSERT(pFrames != NULL);
+@@ -29907,51 +29931,68 @@
+     }
+ 
+     while (ma_device_get_state(pDevice) == ma_device_state_started) {
+-        ma_result result;
++        if (!skipWait) {
++            ma_result result;
+ 
+-        /* The first thing to do is wait for space to become available for writing. This will return an error code if the device has been stopped. */
+-        result = ma_device_wait_write__alsa(pDevice);
+-        if (result != MA_SUCCESS) {
+-            return result;
++            /* The first thing to do is wait for space to become available for writing. This will return an error code if the device has been stopped. */
++            result = ma_device_wait_write__alsa(pDevice);
++            if (result != MA_SUCCESS) {
++                return result;
++            }
+         }
++        skipWait = MA_FALSE;
+ 
+         resultALSA = ((ma_snd_pcm_writei_proc)pDevice->pContext->alsa.snd_pcm_writei)((ma_snd_pcm_t*)pDevice->alsa.pPCMPlayback, pFrames, frameCount);
+         if (resultALSA >= 0) {
++            if (resultALSA > 0 &&
++                ((ma_snd_pcm_state_proc)pDevice->pContext->alsa.snd_pcm_state)((ma_snd_pcm_t*)pDevice->alsa.pPCMPlayback) == MA_SND_PCM_STATE_PREPARED) {
++                int startResult = ((ma_snd_pcm_start_proc)pDevice->pContext->alsa.snd_pcm_start)((ma_snd_pcm_t*)pDevice->alsa.pPCMPlayback);
++                if (startResult == -EPIPE || startResult == -ESTRPIPE) {
++                    startResult = ((ma_snd_pcm_recover_proc)pDevice->pContext->alsa.snd_pcm_recover)((ma_snd_pcm_t*)pDevice->alsa.pPCMPlayback, startResult, MA_TRUE);
++                    if (startResult < 0) {
++                        ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to recover playback device after start.");
++                        return ma_result_from_errno(-startResult);
++                    }
++                    skipWait = MA_TRUE;
++                    continue;
++                }
++                if (startResult < 0 && startResult != -EBADFD) {
++                    ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to start playback device.");
++                    return ma_result_from_errno(-startResult);
++                }
++            }
+             break;  /* Success. */
+         } else {
+-            if (resultALSA == -EAGAIN) {
+-                /*ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "EGAIN (write)\n");*/
++            if (resultALSA == -EAGAIN || resultALSA == -EINTR) {
++                /*ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "EAGAIN (write)\n");*/
+                 continue;   /* Try again. */
+-            } else if (resultALSA == -EPIPE) {
+-                ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "EPIPE (write)\n");
++            } else if (resultALSA == -EPIPE || resultALSA == -ESTRPIPE) {
++                ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "%s (write)\n", (resultALSA == -EPIPE) ? "EPIPE" : "ESTRPIPE");
+ 
+-                /* Underrun. Recover and try again. If this fails we need to return an error. */
+-                resultALSA = ((ma_snd_pcm_recover_proc)pDevice->pContext->alsa.snd_pcm_recover)((ma_snd_pcm_t*)pDevice->alsa.pPCMPlayback, resultALSA, MA_TRUE);    /* MA_TRUE=silent (don't print anything on error). */
++                /* Underrun or suspend. Recover and try again. If this fails we need to return an error. */
++                resultALSA = ((ma_snd_pcm_recover_proc)pDevice->pContext->alsa.snd_pcm_recover)((ma_snd_pcm_t*)pDevice->alsa.pPCMPlayback, (int)resultALSA, MA_TRUE);    /* MA_TRUE=silent (don't print anything on error). */
+                 if (resultALSA < 0) {
+-                    ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to recover device after underrun.");
++                    ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to recover device after underrun or suspend.");
+                     return ma_result_from_errno((int)-resultALSA);
+                 }
+ 
+                 /*
+-                In my testing I have had a situation where writei() does not automatically restart the device even though I've set it
+-                up as such in the software parameters. What will happen is writei() will block indefinitely even though the number of
+-                frames is well beyond the auto-start threshold. To work around this I've needed to add an explicit start here. Not sure
+-                if this is me just being stupid and not recovering the device properly, but this definitely feels like something isn't
+-                quite right here.
++                After snd_pcm_recover() falls back to snd_pcm_prepare(), calling snd_pcm_start()
++                on an empty buffer leaves dmix in STATE_RUN_PENDING without arming its timer, so
++                returning to poll() blocks forever. Skip the next wait to write a period into the
++                PREPARED buffer first, then start if the stream has not auto-started yet.
+                 */
+-                resultALSA = ((ma_snd_pcm_start_proc)pDevice->pContext->alsa.snd_pcm_start)((ma_snd_pcm_t*)pDevice->alsa.pPCMPlayback);
+-                if (resultALSA < 0) {
+-                    ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] Failed to start device after underrun.");
+-                    return ma_result_from_errno((int)-resultALSA);
+-                }
+-
++                skipWait = MA_TRUE;
+                 continue;   /* Try writing again. */
++            } else {
++                ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[ALSA] snd_pcm_writei() failed with %ld.\n", (long)resultALSA);
++                return ma_result_from_errno((int)-resultALSA);
+             }
+         }
+     }
+ 
+     if (pFramesWritten != NULL) {
+-        *pFramesWritten = resultALSA;
++        *pFramesWritten = (resultALSA > 0) ? (ma_uint32)resultALSA : 0;
+     }
+ 
+     return MA_SUCCESS;

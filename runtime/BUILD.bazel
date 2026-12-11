@@ -30,13 +30,91 @@ cc_test(
     deps = [":gizlet_app_sources"],
 )
 
+# Extract miniaudio.h from both raylib 6.0 and 6.2 and verify the ALSA resume
+# patch applies cleanly (--fuzz=0) to both; expose the patched header to tests.
+genrule(
+    name = "patched_miniaudio_h",
+    testonly = True,
+    srcs = [
+        "@raylib//:raylib-6.0.tar.gz",
+        "@raylib//:raylib-6.2.tar.gz",
+        ":raylib-alsa-resume.patch",
+    ],
+    outs = ["miniaudio_patched.h"],
+    cmd = """
+set -eu
+work=$$(mktemp -d)
+trap 'rm -rf "$$work"' EXIT
+mkdir -p "$$work/60" "$$work/62"
+tar -xzf $(location @raylib//:raylib-6.0.tar.gz) --strip-components=1 -C "$$work/60" \
+    raylib-dbc56a87da87d973a9c5baa4e7438a9d20121d28/src/external/miniaudio.h
+patch --batch --fuzz=0 -d "$$work/60" -p1 < $(location :raylib-alsa-resume.patch)
+tar -xzf $(location @raylib//:raylib-6.2.tar.gz) --strip-components=1 -C "$$work/62" \
+    raylib-02566453880e06bec97f5b8160fa6fe1e98397ca/src/external/miniaudio.h
+patch --batch --fuzz=0 -d "$$work/62" -p1 < $(location :raylib-alsa-resume.patch)
+cp "$$work/60/src/external/miniaudio.h" "$$work/out.h"
+{ printf '%s\n%s\n' '/* Generated for host unit tests from raylib 6.0 + raylib-alsa-resume.patch */' '#pragma GCC system_header'; cat "$$work/out.h"; } > $@
+""",
+)
+
+cc_library(
+    name = "patched_miniaudio_hdr",
+    testonly = True,
+    textual_hdrs = [":patched_miniaudio_h"],
+)
+
+cc_library(
+    name = "macos_eventfd_stub",
+    testonly = True,
+    hdrs = ["test_stubs/sys/eventfd.h"],
+    strip_include_prefix = "test_stubs",
+)
+
+# Patched miniaudio ALSA backend (-ESTRPIPE, dmix POLLERR, -EPIPE, -EINTR,
+# capture resume, -ENODEV/DISCONNECTED) against mocked snd_pcm_* pointers.
+cc_test(
+    name = "miniaudio_alsa_resume_test",
+    size = "small",
+    srcs = ["miniaudio_alsa_resume_test.c"],
+    copts = [
+        "-std=c11",
+        "-D_DEFAULT_SOURCE",
+        "-D_DARWIN_C_SOURCE",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    linkopts = [
+        "-lpthread",
+        "-ldl",
+        "-lm",
+    ],
+    deps = [":patched_miniaudio_hdr"] + select({
+        "@platforms//os:macos": [":macos_eventfd_stub"],
+        "//conditions:default": [],
+    }),
+)
+
 # raylib 6.0 for DRM with OpenGL ES 3.0 on the runtime's Mesa. The launcher
 # links it, and existing apps can too (SONAME libraylib.so.600).
 raylib_library(
     name = "raylib",
-    es3_patch = ":raylib-es3.patch",
+    archive = "@raylib//:raylib-6.0.tar.gz",
+    copyright_out = "raylib-6.0.copyright",
     out = "libraylib.so",
+    patches = [
+        ":raylib-es3.patch",
+        ":raylib-alsa-resume.patch",
+    ],
     soname_suffix = "600",
+    upstream_url = "https://codeload.github.com/raysan5/raylib/tar.gz/dbc56a87da87d973a9c5baa4e7438a9d20121d28",
+    version = "6.0",
+)
+
+filegroup(
+    name = "raylib-copyright",
+    srcs = [":raylib"],
+    output_group = "copyright",
 )
 
 # raylib 6.2 for DRM with OpenGL ES 3.0 on the runtime's Mesa, installed
@@ -45,9 +123,14 @@ raylib_library(
     name = "raylib62",
     archive = "@raylib//:raylib-6.2.tar.gz",
     copyright_out = "raylib62/raylib-6.2.copyright",
-    es3_patch = ":raylib62-es3.patch",
     out = "raylib62/libraylib.so",
+    patches = [
+        ":raylib62-es3.patch",
+        ":raylib-alsa-resume.patch",
+    ],
     soname_suffix = "620",
+    upstream_url = "https://codeload.github.com/raysan5/raylib/tar.gz/02566453880e06bec97f5b8160fa6fe1e98397ca",
+    version = "6.2",
 )
 
 filegroup(
@@ -100,6 +183,7 @@ gizlet_runtime(
     ],
     notices = {
         ":ffmpeg-copyright": "ffmpeg",
+        ":raylib-copyright": "raylib-6.0",
         ":raylib62-copyright": "raylib-6.2",
         ":sdl2-copyright": "sdl2",
         "@pdfium//:copyright": "pdfium",

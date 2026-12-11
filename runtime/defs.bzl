@@ -5,27 +5,22 @@ load("//devops/bazel/krun:defs.bzl", "KRUN_ATTRS", "krun_action")
 def _package_path(ctx, out):
     return out.path.removeprefix(ctx.bin_dir.path + "/" + ctx.label.package + "/")
 
-def _repo_relative(f):
-    """The file's path inside its repository."""
-    root = f.owner.workspace_root
-    return f.path.removeprefix(f.root.path + "/").removeprefix(root + "/") if root else f.short_path
-
 def _raylib_library_impl(ctx):
     out = ctx.outputs.out
     copyright = ctx.outputs.copyright_out
+    if copyright and (not ctx.attr.version or not ctx.attr.upstream_url):
+        fail("version and upstream_url are required when copyright_out is set")
+    archive = ctx.file.archive
     inputs = {
         ctx.file._script: "build_raylib.sh",
-        ctx.file.es3_patch: "raylib-es3.patch",
+        archive: archive.basename,
         ctx.file._app_source: "gizlet_app.c",
         ctx.file._app_header: "gizlet_app.h",
     }
-    archive_name = ""
-    if ctx.file.archive:
-        archive_name = ctx.file.archive.basename
-        inputs[ctx.file.archive] = archive_name
-    else:
-        for f in ctx.files._crates:
-            inputs[f] = _repo_relative(f)
+    if len(ctx.files.patches) > 999:
+        fail("Too many raylib patches: %d" % len(ctx.files.patches))
+    for i, patch in enumerate(ctx.files.patches):
+        inputs[patch] = "patches/%s/%s" % (str(1000 + i)[1:], patch.basename)
     outputs = [out]
     copyright_arg = ""
     if copyright:
@@ -41,8 +36,10 @@ def _raylib_library_impl(ctx):
             "/in/build_raylib.sh",
             _package_path(ctx, out),
             ctx.attr.soname_suffix,
-            archive_name,
+            archive.basename,
             copyright_arg,
+            ctx.attr.version,
+            ctx.attr.upstream_url,
         ],
         env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
         cpus = 4,
@@ -57,17 +54,18 @@ def _raylib_library_impl(ctx):
 
 raylib_library = rule(
     implementation = _raylib_library_impl,
-    doc = "Builds raylib as a shared library for DRM with OpenGL ES 3.0, either from the launcher's vendored raylib-sys sources or from a pinned upstream archive.",
+    doc = "Builds raylib as a shared library for DRM with OpenGL ES 3.0 from a pinned upstream archive.",
     attrs = KRUN_ATTRS | {
-        "archive": attr.label(allow_single_file = True, doc = "Optional upstream raylib tarball; when omitted, uses the launcher's vendored raylib-sys sources."),
+        "archive": attr.label(mandatory = True, allow_single_file = True, doc = "Pinned upstream raylib source tarball."),
         "copyright_out": attr.output(doc = "Optional copyright notice output file, also exposed via the copyright output group."),
-        "es3_patch": attr.label(default = Label(":raylib-es3.patch"), allow_single_file = True),
         "out": attr.output(mandatory = True),
+        "patches": attr.label_list(allow_files = True, doc = "Ordered patches applied with patch --batch --fuzz=0 -p1."),
         "soname_suffix": attr.string(default = "600"),
         "source_date_epoch": attr.int(default = 1704067200),
+        "upstream_url": attr.string(default = "", doc = "Upstream archive URL recorded in the copyright notice."),
+        "version": attr.string(default = "", doc = "Upstream raylib version recorded in the copyright notice."),
         "_app_header": attr.label(default = Label(":gizlet_app.h"), allow_single_file = True),
         "_app_source": attr.label(default = Label(":gizlet_app.c"), allow_single_file = True),
-        "_crates": attr.label(default = Label("@launcher_crates//:vendor")),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
         "_script": attr.label(default = Label(":build_raylib.sh"), allow_single_file = True),
     },

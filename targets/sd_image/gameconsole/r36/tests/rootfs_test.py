@@ -171,7 +171,7 @@ def main():
                  "lib/alsa-lib/libasound_module_pcm_bluealsa.so", "lib/alsa-lib/libasound_module_ctl_bluealsa.so",
                  "share/glvnd/egl_vendor.d/50_mesa.json",
                  "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/lvp_icd.json",
-                 "share/doc/raylib-6.2/copyright", "share/doc/sdl2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
+                 "share/doc/raylib-6.0/copyright", "share/doc/raylib-6.2/copyright", "share/doc/sdl2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
                  "share/doc/libssl3t64/copyright",
                  "bin/gizlet-run", "bin/gizlet-gl-info", "bin/gizlet-vk-info",
                  "share/fonts/GizletSans-Regular.ttf", "share/fonts/GizletSans-Bold.ttf",
@@ -182,16 +182,20 @@ def main():
     for icd, so in (("panfrost_icd.json", "libvulkan_panfrost.so"), ("lvp_icd.json", "libvulkan_lvp.so")):
         manifest = json.loads(output("unsquashfs", "-cat", runtime, f"share/vulkan/icd.d/{icd}"))
         assert manifest["ICD"]["library_path"] == f"../../../lib/{so}", f"{icd}: {manifest}"
-    raylib62_extract = work / "raylib62"
-    run("unsquashfs", "-no-progress", "-d", raylib62_extract, runtime, "lib/libraylib.so.620",
-        "share/doc/raylib-6.2/copyright", stdout=subprocess.DEVNULL)
-    raylib62_dyn = output("readelf", "-dW", raylib62_extract / "lib/libraylib.so.620")
-    assert "[libraylib.so.620]" in raylib62_dyn and "(SONAME)" in raylib62_dyn, raylib62_dyn
-    assert "libEGL.so.1" in raylib62_dyn, raylib62_dyn
-    raylib62_syms = output("readelf", "--dyn-syms", "-W", raylib62_extract / "lib/libraylib.so.620")
-    for sym in ("InitWindow", "CloseWindow", "rlGetVersion"):
-        assert f" {sym}\n" in raylib62_syms or f" {sym}@" in raylib62_syms, f"libraylib.so.620 lacks {sym}"
-    assert (raylib62_extract / "share/doc/raylib-6.2/copyright").stat().st_size > 0, "raylib 6.2 copyright empty"
+    for rl_tag, rl_so, rl_doc in (
+        ("raylib60", "lib/libraylib.so.600", "share/doc/raylib-6.0/copyright"),
+        ("raylib62", "lib/libraylib.so.620", "share/doc/raylib-6.2/copyright"),
+    ):
+        rl_extract = work / rl_tag
+        run("unsquashfs", "-no-progress", "-d", rl_extract, runtime, rl_so, rl_doc, stdout=subprocess.DEVNULL)
+        rl_soname = Path(rl_so).name
+        rl_dyn = output("readelf", "-dW", rl_extract / rl_so)
+        assert f"[{rl_soname}]" in rl_dyn and "(SONAME)" in rl_dyn, rl_dyn
+        assert "libEGL.so.1" in rl_dyn, rl_dyn
+        rl_syms = output("readelf", "--dyn-syms", "-W", rl_extract / rl_so)
+        for sym in ("InitWindow", "CloseWindow", "rlGetVersion"):
+            assert f" {sym}\n" in rl_syms or f" {sym}@" in rl_syms, f"{rl_soname} lacks {sym}"
+        assert (rl_extract / rl_doc).stat().st_size > 0, f"{rl_doc} empty"
 
     sdl2_extract = work / "sdl2"
     run("unsquashfs", "-no-progress", "-d", sdl2_extract, runtime, "lib/libSDL2-2.0.so.0",

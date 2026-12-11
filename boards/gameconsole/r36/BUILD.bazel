@@ -104,6 +104,7 @@ filegroup(
         _ROCKNIX_RK3326 + "039-drm-rockchip-vop-add-afbc-support-for-px30.patch",
         "kernel/display-probe.patch",
         "kernel/dw-mipi-dsi-wakeup-timing.patch",
+        "kernel/rockchip-i2s-pm-sleep.patch",
         "kernel/rockchip-vop-gizlet-osd.patch",
     ] + [variant_file(p, patch) for p in VARIANTS for patch in p.patches],
 )
