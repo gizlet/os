@@ -1233,6 +1233,7 @@ def check_unprivileged(console, image):
     send(console, shell_app(USER_B), "/tmp/user-b.gzl")
     send(console, rootfs_app(image), "/tmp/rootfs.gzl")
     send(console, service_gzl(NET_SERVICE, "1.0.0", (
+        b'/usr/bin/gizlet network site > "$GIZLET_STATE_DIR/site" 2>&1; echo "site-$?" >> "$GIZLET_STATE_DIR/site"\n'
         b'ip tuntap add dev gznet mode tun && ip link del gznet && echo tun-ok > "$GIZLET_STATE_DIR/tun"\n'
         b'exec sleep 4848\n'), capabilities=["CAP_NET_ADMIN"]), "/tmp/net.gzl")
     send(console, service_gzl("dev.gizlet.test-admin", "1.0.0", b"exec sleep 4949\n", capabilities=["CAP_SYS_ADMIN"]),
@@ -1299,10 +1300,13 @@ def check_unprivileged(console, image):
     expect_lines(console, "gizlet install /tmp/net.gzl >/dev/null; "
                           f"timeout 30 sh -c 'until test -f /run/gizlet/profile/services/{NET_SERVICE}/tun; do sleep 1; done'; "
                           f"cat /run/gizlet/profile/services/{NET_SERVICE}/tun; "
+                          # Without a broker, a service's `gizlet network site` reads the site root published.
+                          f"grep -c '^https://' /run/gizlet/profile/services/{NET_SERVICE}/site; "
+                          f"tail -n 1 /run/gizlet/profile/services/{NET_SERVICE}/site; stat -c %a /run/gizlet/site; "
                           + status.format(unit=NET_UNIT) + "; "
                           f"systemctl cat {NET_UNIT} | grep '^CapabilityBoundingSet='; "
                           f"gizlet uninstall {NET_SERVICE} >/dev/null && echo net-removed",
-                 b"tun-ok", b"Uid: uid uid uid uid", b"Gid: uid uid uid uid", b"Groups:",
+                 b"tun-ok", b"1", b"site-0", b"644", b"Uid: uid uid uid uid", b"Gid: uid uid uid uid", b"Groups:",
                  b"CapPrm: 0000000000001000", b"CapEff: 0000000000001000", b"CapBnd: 0000000000001000",
                  b"CapAmb: 0000000000001000", b"NoNewPrivs: 0", b"own-uid",
                  b"CapabilityBoundingSet=CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN", b"net-removed")

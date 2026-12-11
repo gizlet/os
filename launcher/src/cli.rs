@@ -131,6 +131,15 @@ pub fn main(args: &[String]) -> i32 {
             return crate::broker::forward(Path::new(&socket), args);
         }
         if crate::accounts::on_device() {
+            // A service, which has no broker, reads the site root published.
+            if command == "network" && rest == ["site"] {
+                if let Some(origin) = crate::sites::published() {
+                    println!("{origin}");
+                    return 0;
+                }
+                eprintln!("gizlet: the device's site is not known yet; try again once the Launcher has started");
+                return crate::broker::DEFERRED;
+            }
             eprintln!("gizlet: `gizlet {command}` needs the Launcher: this program runs without root, so start it from the Launcher");
             return crate::broker::REFUSED;
         }
@@ -839,6 +848,8 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             // apps and services without root need them, whatever left them otherwise.
             if crate::accounts::enforced() {
                 crate::layout::prepare_now(library);
+                // Services without root read the site from /run/gizlet/site.
+                crate::sites::publish_cached(library.prefix());
             }
             // Print jobs left from before the restart go on.
             if let Err(error) = crate::print::spool::Spool::new(library.prefix()).resume() {

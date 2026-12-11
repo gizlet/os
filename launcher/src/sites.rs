@@ -368,6 +368,7 @@ pub fn current(prefix: &Path) -> OfficialSite {
     let preferences = Preferences::load(prefix);
     let host = preferences.host(&mirrors, selection.as_ref());
     let site = OfficialSite { origin: format!("https://{host}"), mirrors };
+    publish(prefix, &site.origin);
     let stamps = site_file_stamps(prefix);
     let valid_window = selection_valid_window(selection.as_ref(), stamps[2]);
     if let Ok(mut guard) = cache.lock() {
@@ -383,6 +384,41 @@ pub fn current(prefix: &Path) -> OfficialSite {
         });
     }
     site
+}
+
+/// Where root publishes the device's effective origin, 0644, for programs
+/// without root and without a broker to ask: services' `gizlet network site`.
+pub const PUBLISHED: &str = "/run/gizlet/site";
+
+/// Publishes `origin` at [`PUBLISHED`] when root works out Gizlet OS's own site.
+fn publish(prefix: &Path, origin: &str) {
+    if crate::accounts::enforced() && prefix == Path::new("/data") {
+        if let Err(e) = crate::write_readable(Path::new(PUBLISHED), format!("{origin}\n").as_bytes()) {
+            eprintln!("gizlet: cannot publish the site at {PUBLISHED}: {e}");
+        }
+    }
+}
+
+/// Publishes the site at [`PUBLISHED`] from what this device chose before,
+/// without asking the network, so services find it from the start of a boot.
+pub fn publish_cached(prefix: &Path) {
+    if env_override().is_some() {
+        return;
+    }
+    let links = network::links();
+    let selection = cached_on(prefix, network::key(&links));
+    let mirrors = selection.as_ref().map(|source| source.mirrors().clone()).unwrap_or_else(|| MirrorTable::cached(prefix));
+    let preferences = Preferences::load(prefix);
+    let host = preferences.host(&mirrors, selection.as_ref());
+    publish(prefix, &format!("https://{host}"));
+}
+
+/// `gizlet network site` for a program without root and without a broker:
+/// the origin root published, if it has.
+pub fn published() -> Option<String> {
+    let text = fs::read_to_string(PUBLISHED).ok()?;
+    let origin = text.trim();
+    origin.starts_with("https://").then(|| origin.to_string())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
