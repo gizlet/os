@@ -109,6 +109,12 @@ pub struct Watch {
     /// When `now` arrived, for advancing positions.
     pub received: Instant,
     kids: Option<bool>,
+    /// A fake watch: what it is sent changes `now` here, as the service would.
+    fake: bool,
+    /// A fake watch's `now` changed since the last poll.
+    dirty: bool,
+    /// The latest lines a fake watch was sent, oldest first.
+    sent: Vec<ControlLine>,
 }
 
 impl Default for Watch {
@@ -118,13 +124,41 @@ impl Default for Watch {
 }
 
 impl Watch {
+    /// How many lines a fake watch remembers.
+    const SENT_MAX: usize = 64;
+
     pub fn new() -> Self {
-        Self { stream: None, lines: Lines::default(), retry_at: Instant::now(), now: NowPlaying::default(), received: Instant::now(), kids: None }
+        Self {
+            stream: None,
+            lines: Lines::default(),
+            retry_at: Instant::now(),
+            now: NowPlaying::default(),
+            received: Instant::now(),
+            kids: None,
+            fake: false,
+            dirty: false,
+            sent: Vec::new(),
+        }
     }
 
-    /// A watch that shows NOW and never connects, for working on the pages on a computer.
+    /// A watch that shows NOW and never connects, for working on the pages on
+    /// a computer. Commands, volumes and closing change NOW as the service would.
     pub fn fake(now: NowPlaying) -> Self {
-        Self { retry_at: Instant::now() + Duration::from_secs(3600 * 24 * 365), now, ..Self::new() }
+        Self { retry_at: Instant::now() + Duration::from_secs(3600 * 24 * 365), now, fake: true, ..Self::new() }
+    }
+
+    /// The latest lines a fake watch was sent, oldest first; always empty for a real one.
+    pub fn sent(&self) -> &[ControlLine] {
+        &self.sent
+    }
+
+    /// For a fake watch, what the service sends next: the next poll shows NOW.
+    pub fn report(&mut self, now: NowPlaying) {
+        if self.fake {
+            self.dirty |= now != self.now;
+            self.now = now;
+            self.received = Instant::now();
+        }
     }
 
     pub fn connected(&self) -> bool {
@@ -142,6 +176,9 @@ impl Watch {
 
     /// Reads what arrived; true when Now Playing changed.
     pub fn poll(&mut self) -> bool {
+        if self.fake {
+            return std::mem::take(&mut self.dirty);
+        }
         let now = Instant::now();
         if self.stream.is_none() && now >= self.retry_at {
             self.retry_at = now + Duration::from_secs(1);
@@ -191,6 +228,14 @@ impl Watch {
 
     /// Sends LINE to the service; nothing happens while it is away.
     pub fn send(&mut self, line: &ControlLine) {
+        if self.fake {
+            if self.sent.len() == Self::SENT_MAX {
+                self.sent.remove(0);
+            }
+            self.sent.push(line.clone());
+            self.dirty |= self.apply(line);
+            return;
+        }
         let text = format!("{}\n", line.to_line());
         if let Some(stream) = self.stream.as_mut() {
             // A full socket means the service stopped reading: drop it and reconnect.
@@ -216,6 +261,93 @@ impl Watch {
             Some(duration) => position.min(duration),
             None => position,
         })
+    }
+
+    /// A fake watch does what the service and the app would with LINE; true when `now` changed.
+    fn apply(&mut self, line: &ControlLine) -> bool {
+        // Positions as of now, so the state changes below start from where they got to.
+        let positions: Vec<Option<f64>> = self.now.sessions.iter().map(|s| self.position(s)).collect();
+        for (session, position) in self.now.sessions.iter_mut().zip(positions) {
+            session.position = position;
+        }
+        self.received = Instant::now();
+        let before = self.now.clone();
+        let now = &mut self.now;
+        fn end(now: &mut NowPlaying, id: &str) {
+            now.sessions.retain(|s| s.id != id);
+            if now.background.as_deref() == Some(id) {
+                now.background = None;
+            }
+        }
+        fn go(session: &mut Session, index: usize) {
+            if let Some((title, artist)) = session.list.as_ref().and_then(|l| l.items.get(index)).cloned() {
+                session.current = Some(index);
+                session.title = title;
+                session.artist = artist;
+                if session.duration.is_some_and(|d| d > 0.0) {
+                    session.position = Some(0.0);
+                }
+            }
+        }
+        match line {
+            ControlLine::Volume(id, volume) => {
+                if let Some(session) = now.sessions.iter_mut().find(|s| s.id == *id) {
+                    session.volume = (*volume).min(100);
+                }
+            }
+            ControlLine::Close(id) => end(now, id),
+            ControlLine::StopBackground => {
+                if let Some(id) = now.background.clone() {
+                    end(now, &id);
+                }
+            }
+            ControlLine::Command(id, command) => {
+                let Some(i) = now.sessions.iter().position(|s| s.id == *id && s.accepts(command.word())) else {
+                    return false;
+                };
+                let session = &mut now.sessions[i];
+                let mut play = false;
+                match *command {
+                    Command::Play => play = true,
+                    Command::Pause => session.state = "paused".into(),
+                    Command::Next | Command::Previous => {
+                        let count = session.list.as_ref().map_or(0, |l| l.items.len());
+                        if count > 0 {
+                            let step = if *command == Command::Next { 1 } else { count - 1 };
+                            let index = (session.current.unwrap_or(0) + step) % count;
+                            go(session, index);
+                        }
+                    }
+                    Command::SkipTo(index) => {
+                        go(session, index);
+                        play = true;
+                    }
+                    Command::Seek(seconds) => {
+                        let last = session.duration.filter(|d| *d > 0.0).unwrap_or(f64::MAX);
+                        session.position = Some(seconds.clamp(0.0, last));
+                    }
+                    Command::Stop => {
+                        // A background app ends; a service stops, and a stopped session is not shown.
+                        let id = id.clone();
+                        end(now, &id);
+                        return true;
+                    }
+                }
+                if play {
+                    // Starting to play pauses the others, and makes this the current session.
+                    session.state = "playing".into();
+                    for other in now.sessions.iter_mut().filter(|s| s.id != *id) {
+                        if other.playing() {
+                            other.state = "paused".into();
+                        }
+                    }
+                    let session = now.sessions.remove(i);
+                    now.sessions.insert(0, session);
+                }
+            }
+            _ => {}
+        }
+        self.now != before
     }
 
     fn disconnect(&mut self) {
@@ -338,6 +470,39 @@ mod tests {
         assert_eq!(fake.sessions.len(), 2);
         assert!(fake.current().unwrap().live());
         assert!(fake.session("io.gizlet.dlna").unwrap().is_service());
+    }
+
+    #[test]
+    fn a_fake_watch_does_what_the_service_would() {
+        let mut watch = Watch::fake(fake_now_playing());
+        assert!(!watch.poll(), "nothing new yet");
+        watch.command("io.gizlet.dlna", Command::Seek(93.0));
+        assert!(watch.poll());
+        assert_eq!(watch.now.session("io.gizlet.dlna").unwrap().position, Some(93.0));
+        watch.command("io.gizlet.dlna", Command::Play);
+        assert!(watch.poll());
+        assert_eq!(watch.now.current().unwrap().id, "io.gizlet.dlna", "the latest to start playing");
+        assert!(!watch.now.session("io.gizlet.live").unwrap().playing(), "interrupted");
+        watch.command("io.gizlet.live", Command::Seek(5.0));
+        assert!(!watch.poll(), "Live does not accept seek");
+        watch.command("io.gizlet.live", Command::SkipTo(2));
+        watch.poll();
+        let live = watch.now.current().unwrap();
+        assert_eq!((live.id.as_str(), live.current, live.title.as_str()), ("io.gizlet.live", Some(2), "雨夜钢琴"));
+        watch.send(&ControlLine::Volume("io.gizlet.live".into(), 35));
+        watch.poll();
+        assert_eq!(watch.now.session("io.gizlet.live").unwrap().volume, 35);
+        watch.send(&ControlLine::Close("io.gizlet.live".into()));
+        watch.poll();
+        assert!(watch.now.session("io.gizlet.live").is_none() && watch.now.background.is_none());
+        watch.command("io.gizlet.dlna", Command::Stop);
+        watch.poll();
+        assert!(watch.now.current().is_none());
+        assert_eq!(watch.sent().len(), 7);
+        assert_eq!(watch.sent()[0], ControlLine::Command("io.gizlet.dlna".into(), Command::Seek(93.0)));
+        watch.report(fake_now_playing());
+        assert!(watch.poll() && !watch.poll());
+        assert_eq!(watch.now.sessions.len(), 2);
     }
 
     #[test]
