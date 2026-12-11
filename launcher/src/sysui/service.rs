@@ -566,6 +566,11 @@ impl Service {
                     self.send_control(conn, "ok");
                 }
             }
+            ControlLine::Home => {
+                let ok = self.can_go_home();
+                self.to_background();
+                self.send_control(conn, if ok { "ok" } else { "no" });
+            }
             ControlLine::Watch => {
                 if let Some(control) = self.controls.get_mut(&conn) {
                     control.watch = true;
@@ -1330,7 +1335,7 @@ impl Device {
 
     fn any_key_down(&self) -> bool {
         let mut keys = [0u8; KEY_BYTES];
-        unsafe { libc::ioctl(self.file.as_raw_fd(), EVIOCGKEY, keys.as_mut_ptr()) } >= 0 && keys.iter().any(|b| *b != 0)
+        (unsafe { libc::ioctl(self.file.as_raw_fd(), EVIOCGKEY, keys.as_mut_ptr()) }) >= 0 && keys.iter().any(|b| *b != 0)
     }
 
     /// Reads what the device sent; false when it is gone.

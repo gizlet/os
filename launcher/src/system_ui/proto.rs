@@ -189,6 +189,9 @@ pub enum ControlLine {
     Resume(String),
     /// Before starting a heavy app: end the background app.
     StopBackground,
+    /// Send the app in front to the background, as the system menu's
+    /// 「回主页，继续播放」 does (for `gizlet` over ssh, and tests). Answered `ok` or `no`.
+    Home,
     /// The Launcher wants `sessions` lines from now on.
     Watch,
     /// The Launcher's current profile is a child's.
@@ -209,6 +212,7 @@ impl ControlLine {
             Self::Done => "done".into(),
             Self::Resume(id) => format!("resume {id}"),
             Self::StopBackground => "stop-background".into(),
+            Self::Home => "home".into(),
             Self::Watch => "watch".into(),
             Self::Kids(kids) => format!("kids {}", if *kids { 1 } else { 0 }),
             Self::Close(id) => format!("close {id}"),
@@ -227,6 +231,7 @@ impl ControlLine {
             "done" => Self::Done,
             "resume" => Self::Resume(valid_id(rest)?.to_string()),
             "stop-background" => Self::StopBackground,
+            "home" => Self::Home,
             "watch" => Self::Watch,
             "kids" => Self::Kids(rest == "1" || rest == "on"),
             "close" => Self::Close(valid_id(rest)?.to_string()),
@@ -410,6 +415,7 @@ mod tests {
             ControlLine::Done,
             ControlLine::Resume("io.gizlet.live".into()),
             ControlLine::StopBackground,
+            ControlLine::Home,
             ControlLine::Watch,
             ControlLine::Kids(false),
             ControlLine::Close("io.gizlet.live".into()),

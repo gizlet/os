@@ -1,4 +1,4 @@
-use super::{linux::AudioVolume, Level};
+use super::Level;
 use gizlet_launcher::osd::{
     linux::HardwareOsd, Animator, Canvas, Layout, OutputKind, Phase, VolumeOsd,
 };
