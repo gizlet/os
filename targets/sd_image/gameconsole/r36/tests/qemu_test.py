@@ -651,6 +651,13 @@ Bun.serve({
     if (path === `/api/v1/gizlets/${REPO}`) {
       return json({ ...summary(version), owner: "fixture", device_screenshots: [], controls: [{ button: "a", action: "Jump", actions: {} }], packages: [await pkg(`store-${version}.gzl`)] });
     }
+    // The other repositories' pages, as an app asking for one through the broker reads them.
+    const other = /^\/api\/v1\/gizlets\/(github\.com\/fixture\/[^/]+)$/.exec(path);
+    if (other && others[other[1]]) {
+      const g = others[other[1]];
+      return json({ repo: other[1], id: g.id, name: g.name, kind: g.kind, version: g.version, visibility: "listed", owner: "fixture",
+                    device_screenshots: [], controls: [], packages: g.target ? [] : [await pkg(g.file)] });
+    }
     const install = /^\/api\/v1\/gizlets\/(.+)\/install$/.exec(path);
     if (install && (device || (asked === MUSL && url.searchParams.get("tier") === "lite"))) {
       const repo = install[1];
@@ -881,8 +888,8 @@ def check_store(console):
                           "ls /run/gizlet/confirm; stat -c '%U %a' /run/gizlet /run/gizlet/confirm /run/gizlet/confirm/1.json; "
                           "bun -e 'const r = await Bun.file(\"/run/gizlet/confirm/1.json\").json(); "
                           "console.log(r.schema, r.requester_id, r.target_key, r.target_name, r.version)'",
-                 b"1", b"gizlet: installing Static 1.0.1 waits for confirmation in the Launcher", b"app-75", b"1.json",
-                 b"root 755", b"root 700", b"root 600", f"1 {ASKER} github.com/fixture/static Static 1.0.1".encode())
+                 b"1", b"gizlet: installing Static 1.0.0 waits for confirmation in the Launcher", b"app-75", b"1.json",
+                 b"root 755", b"root 700", b"root 600", f"1 {ASKER} github.com/fixture/static Static 1.0.0".encode())
     expect_lines(console, "ls /data/device/packages/apps | grep -c test-static; "
                           f"rm -r /run/gizlet/confirm && gizlet uninstall {ASKER} >/dev/null && rm /tmp/store/asker.gzl && echo asked",
                  b"0", b"asked")
