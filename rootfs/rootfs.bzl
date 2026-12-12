@@ -59,7 +59,6 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-hostname.rules": "usr/lib/udev/rules.d/90-gizlet-hostname.rules",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules": "usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules",
     "//rootfs:usr/lib/gizlet/launcher/allowed_signers": "usr/lib/gizlet/launcher/allowed_signers",
-    "@bun//:LICENSE.md": "usr/share/licenses/bun/LICENSE.md",
     "//third_party/glibc:LGPL-2.1": "usr/share/licenses/glibc-LGPL-2.1",
     "//launcher:UNICODE-LICENSE.txt": "usr/share/licenses/gizlet-launcher/UNICODE-LICENSE.txt",
     # Fonts built into the launcher, from the rayui release it locks.
@@ -81,7 +80,6 @@ ROOTFS_EXECUTABLES = {
     "//rootfs:usr/lib/gizlet/gizlet-usb-device": "usr/lib/gizlet/gizlet-usb-device",
     "//rootfs:usr/lib/gizlet/gizlet-var": "usr/lib/gizlet/gizlet-var",
     "//rootfs:usr/lib/gizlet/save-boot-log": "usr/lib/gizlet/save-boot-log",
-    "@bun//:bun": "usr/bin/bun",
     # The launcher runs against Gizlet runtime 1 (its raylib, Mesa and glibc)
     # through its start script; the CLI uses the base system's loader.
     "//launcher:gizlet-launcher": "usr/lib/gizlet/launcher/bin/gizlet-launcher",
@@ -158,7 +156,6 @@ ROOTFS_MASK = [
 
 # Notices under /usr/share/licenses besides each Debian package's copyright file.
 ROOTFS_LICENSES = [
-    "bun/LICENSE.md",
     "glibc-LGPL-2.1",
     "gizlet-launcher/DroidSansFallback-LICENSE.txt",
     "gizlet-launcher/Inter-OFL.txt",

@@ -34,6 +34,7 @@ def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, printing
         data = [
             image,
             flash,
+            Label("@bun//:bun"),
             Label(":card.py"),
             Label(":flash_card.sh"),
             Label(":ipp_printer.py"),
@@ -47,6 +48,8 @@ def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, printing
             "$(rootpath %s)" % flash,
             "$(rootpath %s)" % Label(":flash_card.sh"),
             "$(rootpath %s)" % Label("//launcher:pack_release.sh"),
+            "--bun",
+            "$(rootpath @bun//:bun)",
         ] + (["$(rootpath %s)" % Label(":ota_fixture.sh")] if ota else []) + (["print"] if printing else []) + (["inbox"] if inbox else []),
         **kwargs
     )

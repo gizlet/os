@@ -1,4 +1,4 @@
-"""Bun's Linux arm64 release and its license notices."""
+"""Bun's Linux arm64 release (QEMU test harness only; not shipped in rootfs)."""
 
 _TAG = "bun-v1.4.5"
 

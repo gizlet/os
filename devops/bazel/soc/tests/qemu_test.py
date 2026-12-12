@@ -1,6 +1,6 @@
 """Boot a Gizlet OS card image on QEMU virt and exercise installation and recovery.
 
-Usage: qemu_test.py IMAGE KERNEL_NAME FLASH_SH FLASH_CARD_SH PACK_RELEASE_SH [OTA_FIXTURE_SH | print | inbox]
+Usage: qemu_test.py IMAGE KERNEL_NAME FLASH_SH FLASH_CARD_SH PACK_RELEASE_SH --bun BUN_BIN [OTA_FIXTURE_SH | print | inbox]
 
 KERNEL_NAME is the kernel file on the card's boot partition. The kernel boots
 the card's SquashFS partition, which the test finds through the MBR, with
@@ -33,6 +33,77 @@ PROMPT = b"recovery# "
 # Downloading, verifying and staging a Runtime and Launcher under QEMU's
 # emulated CPU takes minutes on GitHub-hosted ARM runners.
 OTA_INSTALL_SECONDS = 600
+TEST_TOOLS_DIR = "/tmp/test-tools"
+TEST_TOOLS_SERIAL = "test-tools"
+TEST_TOOLS_IMAGE = None
+SOCK_LISTEN_BIN = None
+
+
+def build_test_tools_image(bun_path, work):
+    """Builds a read-only uncompressed SquashFS disk image carrying only `bun` for QEMU test helpers."""
+    tree = work / "test-tools-tree"
+    shutil.rmtree(tree, ignore_errors=True)
+    tree.mkdir(parents=True)
+    tree.chmod(0o755)
+    dst = tree / "bun"
+    shutil.copyfile(bun_path, dst)
+    dst.chmod(0o755)
+    img = work / "test-tools.sqfs"
+    subprocess.run(
+        ["mksquashfs", tree, img, "-noappend", "-all-root", "-noI", "-noD", "-noF", "-noX", "-no-progress", "-quiet"],
+        check=True,
+    )
+    shutil.rmtree(tree)
+    return img
+
+
+def build_sock_listen_bin(work):
+    """Compiles a tiny static AArch64 helper that listens on a Unix domain socket and waits until killed."""
+    src = work / "sock_listen.c"
+    out = work / "sock_listen"
+    src.write_text(
+        "#include <string.h>\n"
+        "#include <sys/socket.h>\n"
+        "#include <sys/un.h>\n"
+        "#include <unistd.h>\n"
+        "int main(int argc, char **argv) {\n"
+        "    if (argc < 2) return 1;\n"
+        "    struct sockaddr_un addr;\n"
+        "    memset(&addr, 0, sizeof(addr));\n"
+        "    addr.sun_family = AF_UNIX;\n"
+        "    if (strlen(argv[1]) >= sizeof(addr.sun_path)) return 1;\n"
+        "    strcpy(addr.sun_path, argv[1]);\n"
+        "    unlink(addr.sun_path);\n"
+        "    int fd = socket(AF_UNIX, SOCK_STREAM, 0);\n"
+        "    if (fd < 0 || bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 4) < 0) return 1;\n"
+        "    for (;;) pause();\n"
+        "}\n"
+    )
+    subprocess.run(["gcc", "-O2", "-static", "-o", str(out), str(src)], check=True)
+    data = out.read_bytes()
+    src.unlink()
+    out.unlink()
+    return data
+
+
+def mount_test_tools(console):
+    """Mounts the read-only test-tools SquashFS disk at /tmp/test-tools and prepends it to PATH.
+
+    Production rootfs does not ship /usr/bin/bun; QEMU tests mount @bun//:bun on a separate
+    read-only virtio-blk device so test helpers work without modifying the card image.
+    """
+    expect_lines(
+        console,
+        f"if ! mountpoint -q {TEST_TOOLS_DIR}; then "
+        f"dev=''; for d in /sys/block/vd*; do "
+        f"[ \"$(cat \"$d/serial\" 2>/dev/null)\" = {TEST_TOOLS_SERIAL} ] && dev=/dev/${{d##*/}} && break; "
+        f"done; "
+        f"test -b \"$dev\" && mkdir -p {TEST_TOOLS_DIR} && mount -t squashfs -o ro \"$dev\" {TEST_TOOLS_DIR}; "
+        f"fi && test -x {TEST_TOOLS_DIR}/bun && "
+        f"case \":$PATH:\" in *:{TEST_TOOLS_DIR}:*) ;; *) export PATH={TEST_TOOLS_DIR}:$PATH ;; esac && "
+        f"echo test-tools-ready",
+        b"test-tools-ready",
+    )
 
 
 class Console:
@@ -128,7 +199,7 @@ def set_fat_dirty(disk, offset, dirty):
 
 
 @contextmanager
-def boot(disk, kernel, root, other=None, ssh_port=None):
+def boot(disk, kernel, root, other=None, ssh_port=None, tools=True):
     args = ["qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a35", "-m", "512",
             "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot",
             "-kernel", str(kernel), "-append", f"console=ttyAMA0 root={root} rootfstype=squashfs rootwait ro"]
@@ -136,9 +207,19 @@ def boot(disk, kernel, root, other=None, ssh_port=None):
         args += ["-nic", "none"]
     else:
         args += ["-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22", "-device", "virtio-net-device,netdev=n0"]
-    for index, drive in enumerate([disk] if other is None else [disk, other]):
-        args += ["-drive", f"if=none,id=d{index},format=raw,file={str(drive).replace(',', ',,')}",
-                 "-device", f"virtio-blk-device,drive=d{index}"]
+    drives = [(disk, False, None)]
+    if other is not None:
+        drives.append((other, False, None))
+    if tools and TEST_TOOLS_IMAGE is not None:
+        drives.append((TEST_TOOLS_IMAGE, True, TEST_TOOLS_SERIAL))
+    for index, (drive, readonly, serial) in enumerate(drives):
+        opts = f"if=none,id=d{index},format=raw,file={str(drive).replace(',', ',,')}"
+        if readonly:
+            opts += ",readonly=on"
+        dev_opts = f"virtio-blk-device,drive=d{index}"
+        if serial is not None:
+            dev_opts += f",serial={serial}"
+        args += ["-drive", opts, "-device", dev_opts]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as guest, selectors.DefaultSelector() as serial:
         try:
@@ -186,7 +267,7 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.expect(PROMPT)
         # setup.ini is imported once: renamed, without the passphrase and password.
         # Under the system's lock, as the late boot log may hold the partition mounted.
-        console.enter("flock /run/gizlet-bootfs.lock sh -c 'mount -o ro /dev/vda1 /mnt && cat /mnt/setup.ini.done; ls /mnt/setup.ini; umount /mnt'")
+        console.enter("flock /run/gizlet-bootfs.lock sh -c 'mount -o ro \"$(/usr/lib/gizlet/gizlet-boot-device)\" /mnt && cat /mnt/setup.ini.done; ls /mnt/setup.ini; umount /mnt'")
         console.expect(b"wifi_ssid=Test Net!\r\nssh=on\r\ntimezone=Asia/Shanghai\r\n")
         console.expect(b"No such file")
         console.expect(PROMPT)
@@ -363,6 +444,7 @@ def check_remote(console):
     refused again. With its token it lists any folder, is refused a change naming another page, takes an
     upload, installs a package uploaded to be installed and tells the Launcher, uninstalls it, and serves
     its own log. It is left on and signed in for check_remote_after_reboot."""
+    mount_test_tools(console)
     status = "-o /dev/null -w '%{http_code}\\n'"
     expect_lines(console, "gizlet remote on || echo refused; systemctl is-active gizlet-remote.service; "
                           "curl -qsS --max-time 5 http://127.0.0.1/ >/dev/null 2>&1 || echo nothing-listens",
@@ -516,14 +598,12 @@ def check_apps(console):
         "runtime": 1,
         "target": "aarch64-unknown-linux-gnu",
         "tier": "lite",
-        "entry": "bin/hello.js",
+        "entry": "bin/hello.sh",
     }
-    hello = (b'#!/usr/bin/bun\n'
-             b'import { EOL } from "node:os";\n'
-             b'const { GIZLET_SWAP_AB, GIZLET_SAVE_DIR } = process.env;\n'
-             b'console.log("hello-app", GIZLET_SWAP_AB, process.cwd(), GIZLET_SAVE_DIR);\n'
-             b'await Bun.write(`${GIZLET_SAVE_DIR}/kept`, "kept" + EOL);\n')
-    files = {"manifest.json": (json.dumps(manifest).encode(), 0o644), "bin/hello.js": (hello, 0o755), "assets/a.txt": (b"asset\n", 0o644)}
+    hello = (b'#!/bin/sh\n'
+             b'printf \'hello-app %s %s %s\\n\' "$GIZLET_SWAP_AB" "$PWD" "$GIZLET_SAVE_DIR"\n'
+             b'printf \'kept\\n\' > "$GIZLET_SAVE_DIR/kept"\n')
+    files = {"manifest.json": (json.dumps(manifest).encode(), 0o644), "bin/hello.sh": (hello, 0o755), "assets/a.txt": (b"asset\n", 0o644)}
     send(console, gzl(files), "/tmp/hello.gzl")
     # A file changed after packing no longer matches CHECKSUMS.
     send(console, gzl(dict(files, **{"assets/a.txt": (b"other\n", 0o644)}), listed=files), "/tmp/bad.gzl")
@@ -548,9 +628,12 @@ def check_apps(console):
                           "journalctl -b -o cat -u gizlet-splash | grep -x 'gizlet-splash: no framebuffer; nothing to show'; "
                           "[ -e /run/gizlet-splash.sock ] || echo no-socket; /usr/lib/gizlet/gizlet-splash stop; echo status-$?",
                  b"success", b"gizlet-splash: no framebuffer; nothing to show", b"no-socket", b"status-0")
-    console.enter("bun -e 'process.stdout.write(String(6 * 7) + \"\\n\")'")
-    console.expect(b"\r\n42\r\n")
-    console.expect(PROMPT)
+    # Production rootfs does not ship /usr/bin/bun; JS/TS apps use gizlet/runtime-bunjs.
+    expect_lines(
+        console,
+        "test ! -e /usr/bin/bun && test ! -e /usr/share/licenses/bun/LICENSE.md && echo no-rootfs-bun",
+        b"no-rootfs-bun",
+    )
     console.enter("gizlet run dev.gizlet.test-hello")
     console.expect(b"\r\nhello-app 0 /data/device/packages/apps/dev.gizlet.test-hello /run/gizlet/profile/apps/dev.gizlet.test-hello\r\n")
     console.expect(PROMPT)
@@ -904,6 +987,7 @@ def check_store(console, runners):
     by short link or GitHub repository, replacing it with the same app ID from another repository or a
     new repository at the old path (saves kept), concurrent installs, an update whose download is cut and resumed,
     uninstalling, and no network."""
+    mount_test_tools(console)
     console.command("mkdir -p /tmp/store/pkg /tmp/store/bin && cd /tmp/store && "
                     "openssl req -x509 -newkey ed25519 -nodes -days 1 -subj /CN=gizlet-test-ca "
                     "-addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign "
@@ -1134,7 +1218,7 @@ PLAYER = "dev.gizlet.test-player"
 # A player that declares background audio: it reports a session on app.sock,
 # reconnecting as the frameworks do, answers background and foreground, and
 # logs every line the system sends to /tmp/player.log.
-PLAYER_JS = b"""#!/usr/bin/bun
+PLAYER_JS = b"""#!/tmp/test-tools/bun
 import { appendFileSync } from "node:fs";
 const log = (line) => appendFileSync("/tmp/player.log", line + "\\n");
 let state = "playing";
@@ -1190,6 +1274,7 @@ def check_system_ui(console):
     """The system UI service: an app that declares background audio goes to
     the background in a scope of its own, comes back as the same process, is
     restored after the service restarts, and is ended after its idle limit."""
+    mount_test_tools(console)
     expect_lines(console, "systemctl is-active gizlet-system-ui; test -S /run/gizlet/app.sock && test -S /run/gizlet/system-ui.sock && echo sockets",
                  b"active", b"sockets")
     # It names the Launcher release it runs, which the Launcher's start compares
@@ -1236,7 +1321,7 @@ def check_system_ui(console):
     console.command(f"gizlet uninstall {PLAYER} >/dev/null")
 
 
-def service_gzl(service_id, version, body, settings=True, capabilities=None):
+def service_gzl(service_id, version, body, settings=True, capabilities=None, extra_files=None):
     """A schema 2 service package whose entry is the shell script BODY, with
     the settings program every service provides unless SETTINGS is false,
     declaring CAPABILITIES when given."""
@@ -1245,6 +1330,8 @@ def service_gzl(service_id, version, body, settings=True, capabilities=None):
     if capabilities is not None:
         manifest["capabilities"] = capabilities
     files = {"bin/serve": (b"#!/bin/sh\n" + body, 0o755)}
+    if extra_files:
+        files.update(extra_files)
     if settings:
         manifest["settings"] = "bin/settings"
         files["bin/settings"] = (SETTINGS, 0o755)
@@ -1260,10 +1347,9 @@ def test_service(version):
         b'echo $((n + 1)) > "$GIZLET_STATE_DIR/starts"\n'
         b'echo ' + version.encode() + b' > "$GIZLET_STATE_DIR/version"\n'
         b'printf \'%s\\n\' "$GIZLET_SERVICE_DIR" "$GIZLET_STATE_DIR" "$GIZLET_RUNTIME_DIR" "$HOME" "$PWD" > "$GIZLET_RUNTIME_DIR/env"\n'
-        b'bun -e \'Bun.listen({ unix: process.env.GIZLET_RUNTIME_DIR + "/control.sock", socket: { data() {} } }); '
-        b'setInterval(() => {}, 1 << 30)\' &\n'
+        b'"$GIZLET_SERVICE_DIR/bin/sock" "$GIZLET_RUNTIME_DIR/control.sock" &\n'
         b'echo "test-service ' + version.encode() + b' running"\n'
-        b'exec sleep 4242\n'))
+        b'exec sleep 4242\n'), extra_files={"bin/sock": (SOCK_LISTEN_BIN, 0o755)})
 
 
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
@@ -1598,6 +1684,7 @@ def make_layout_old(console):
     apps without root leave it: package folders 0700, one of them left aside by an install cut short, an installed
     app without a user, saves root's and nobody's
     (65534, as RetroArch, PPSSPP and Browser write them there), and the home root's."""
+    mount_test_tools(console)
     send(console, shell_app(USER_C), "/tmp/user-c.gzl")
     console.command(f"gizlet install /tmp/user-c.gzl >/dev/null && rm /tmp/user-c.gzl && "
                     f"bun -e 'const f = \"/data/device/settings/uids.json\"; const t = await Bun.file(f).json(); "
@@ -1621,6 +1708,7 @@ def make_layout_old(console):
 def check_layout_fixed(console):
     """After make_layout_old and a reboot: the boot gave the installed app a user and made every owner and mode
     as apps without root need them."""
+    mount_test_tools(console)
     expect_lines(console, f"stat -c %a /data/device/packages/apps/{USER_C} /data/device/packages/apps/{USER_C}/bin "
                           "/data/device /data/device/packages /data/profiles; "
                           "stat -c '%u:%g %a' /home /home/root-dir /home/root-file; "
@@ -1708,7 +1796,45 @@ def job_until(console, job, ready, what, timeout=180):
         time.sleep(2)
 
 
-def check_printing(private, kernel, root):
+def test_bun_runtime_gzl(work):
+    """Minimal Schema 3 `io.gizlet.runtime-bunjs` test fixture backed by the read-only test-tools bun."""
+    tree = work / "test-bunjs-rt-tree"
+    shutil.rmtree(tree, ignore_errors=True)
+    runner = tree / "bin" / "gizlet-bun"
+    runner.parent.mkdir(parents=True, exist_ok=True)
+    runner.write_bytes(
+        b"#!/bin/sh\n"
+        b"set -eu\n"
+        b'[ "${1:-}" = run ] && shift\n'
+        b"dir= entry= save=\n"
+        b"while [ $# -gt 0 ]; do\n"
+        b'    case "$1" in\n'
+        b'        --dir=*) dir=${1#--dir=}; shift ;;\n'
+        b'        --entry=*) entry=${1#--entry=}; shift ;;\n'
+        b'        --save=*) save=${1#--save=}; shift ;;\n'
+        b'        --) shift; break ;;\n'
+        b'        *) break ;;\n'
+        b"    esac\n"
+        b"done\n"
+        b'mkdir -p "$save/home" "$save/tmp"\n'
+        b'export HOME="$save/home" TMPDIR="$save/tmp" BUN_TMPDIR="$save/tmp"\n'
+        + f'exec {TEST_TOOLS_DIR}/bun "$dir/$entry" "$@"\n'.encode()
+    )
+    runner.chmod(0o755)
+    sqfs = work / "test-bunjs-rt.sqfs"
+    subprocess.run(["mksquashfs", tree, sqfs, "-noappend", "-all-root", "-no-progress", "-quiet"], check=True)
+    shutil.rmtree(tree)
+    manifest = {
+        "schema": 3, "kind": "runtime", "id": "io.gizlet.runtime-bunjs",
+        "name": "Bun JS Runtime", "version": "1.4.5", "runtime": 1,
+        "target": "aarch64-unknown-linux-gnu", "tier": "lite",
+        "entry": "bin/gizlet-bun", "rootfs": "runtime.sqfs",
+    }
+    return gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644),
+                "runtime.sqfs": (sqfs.read_bytes(), 0o644)})
+
+
+def check_printing(private, kernel, root, work):
     """Prints over QEMU's user network to two printers this test runs: an IPP
     Everywhere printer that reads only PWG raster and an AirPrint printer that
     reads only Apple raster. Adds both by address, prints the test page and,
@@ -1721,9 +1847,12 @@ def check_printing(private, kernel, root):
     manifest = json.loads((example / "manifest.json").read_text())
     worksheet = gzl({"manifest.json": ((example / "manifest.json").read_bytes(), 0o644),
                      manifest["entry"]: ((example / "worksheet.js").read_bytes(), 0o755)})
+    bun_runtime = test_bun_runtime_gzl(work)
     a4 = [(2480, 3508, 24, 300)]
     with boot(private, kernel, root, ssh_port=free_port()) as console:
         console.expect(PROMPT)
+        expect_lines(console, "test ! -e /usr/bin/bun && echo no-rootfs-bun", b"no-rootfs-bun")
+        mount_test_tools(console)
         console.command("ip addr add 10.0.2.15/24 dev eth0 && ip link set eth0 up")
         console.enter("test -f /data/device/runtime/1/lib/libpdfium.so && echo pdfium-ok")
         console.expect(b"\r\npdfium-ok\r\n")
@@ -1746,7 +1875,11 @@ def check_printing(private, kernel, root):
         assert everywhere.jobs[1]["attributes"]["media"] == ["iso_a4_210x297mm"]
         print(f"test page: sent after {report['sent_after']:.1f} s, printed after {report['done_after']:.1f} s, "
               f"worker peak {report['worker_peak_kib']} KiB")
-        # An app prints the worksheet with pictures through the same interface.
+        # An app prints the worksheet with pictures through the same interface, using Schema 3 runner `gizlet/runtime-bunjs`.
+        send(console, bun_runtime, "/tmp/runtime-bunjs.gzl")
+        console.command("gizlet install /tmp/runtime-bunjs.gzl && "
+                        "printf '{\"repo\":\"github.com/gizlet/runtime-bunjs\"}\\n' > "
+                        "/data/device/packages/runtimes/io.gizlet.runtime-bunjs/origin.json")
         send(console, worksheet, "/tmp/worksheet.gzl")
         console.command("gizlet install /tmp/worksheet.gzl")
         console.enter("gizlet run io.gizlet.print-worksheet --printer AirPrint; echo status-$?")
@@ -2127,6 +2260,7 @@ def check_runtime_after_reboot(console):
 def start_ota_fixture(console, pack_release, ota_fixture, tag, dev_tag=None):
     """Serves the fixture's releases as mirror.test: `tag` as the latest release, and `dev_tag`
     as the latest on the dev channel (`tag` too without it)."""
+    mount_test_tools(console)
     work = f"/data/ota-fixture/{dev_tag or tag}"
     console.command(f"mkdir -p {work} && cd {work} && ssh-keygen -qt ed25519 -N '' -f test-key "
                     "&& mkdir -p /data/device/launcher-releases "
@@ -2507,6 +2641,7 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     subprocess.run(["bash", flash_card, flash, image, private, str(2 << 30)], check=True)
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
+        mount_test_tools(console)
         send(console, inbox_app(INBOX_GONE, "1.0.0"), "/tmp/gone.gzl")
         console.command(f"gizlet install /tmp/gone.gzl && mkdir -p /run/gizlet/profile/apps/{INBOX_GONE} && "
                         f"echo kept > /run/gizlet/profile/apps/{INBOX_GONE}/save")
@@ -2551,6 +2686,7 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
                 leftovers=[f".{INBOX_LATE}-1.0.0-aarch64-unknown-linux-gnu-lite.gzl.part", "stray.gzl"])
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
+        mount_test_tools(console)
         wait_for_inbox(console)
         expect_lines(console, INBOX_RESULTS,
                      f"uninstall {INBOX_GONE} - done -".encode(),
@@ -2644,6 +2780,7 @@ echo system-staged-in-inbox
         # The staged pair starts at the restart, as after an OTA update, and info.json says so.
         console.expect(b"\r\ninbox-ota-confirmed\r\n", timeout=OTA_INSTALL_SECONDS)
         console.expect(PROMPT)
+        mount_test_tools(console)
         expect_lines(console, "gizlet system ota status | head -n 1; gizlet inbox apply >/dev/null; "
                               "bun -e 'console.log((await Bun.file(\"/data/device/info.json\").json()).launcher)'",
                      b"Launcher: v2.0.0", b"v2.0.0")
@@ -2666,11 +2803,12 @@ echo system-staged-in-inbox
                 leftovers=[".plan.json.new.part", "plan.json.new"], interrupt=True)
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
+        mount_test_tools(console)
         wait_for_inbox(console)
         expect_lines(console, "grep -c 'data filesystem checked after an unfinished write' /run/gizlet-boot.log; "
                               "grep -q '^e2fsck: GIZLETDATA' /run/gizlet-boot.log && echo e2fsck-logged; "
                               "grep -c 'gizlet-mount-data steps:.* checked=' /run/gizlet-boot.log; "
-                              "dumpe2fs -h /dev/vda3 2>/dev/null | grep '^Filesystem state:' | tr -s ' '",
+                              "dumpe2fs -h \"$(findmnt -n -o SOURCE /data)\" 2>/dev/null | grep '^Filesystem state:' | tr -s ' '",
                      b"1", b"e2fsck-logged", b"1", b"Filesystem state: clean")
         expect_lines(console, INBOX_RESULTS,
                      f"install {INBOX_FULL} 1.0.0 rejected tier".encode(),
@@ -2822,6 +2960,7 @@ def direct_install_scenarios(image, kernel_name, flash, flash_card, work):
     edit_data(private, work, fresh)
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
+        mount_test_tools(console)
         wait_for_boot_apply(console)
         # The first boot moved the device's star into the profile it created, for its Launcher.
         expect_lines(console, "test ! -e /data/device/inbox-stars && cat /run/gizlet/profile/launcher/inbox-stars; "
@@ -2873,6 +3012,7 @@ console.log("updates-server-up");
     edit_data(private, work, cut_before, interrupt=True)
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
+        mount_test_tools(console)
         wait_for_boot_apply(console)
         # Settled at boot, before any command: the old version is back, with its origin.
         expect_lines(console, "grep -c 'data filesystem checked after an unfinished write' /run/gizlet-boot.log; "
@@ -2895,6 +3035,7 @@ console.log("updates-server-up");
     edit_data(private, work, cut_after, interrupt=True)
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
+        mount_test_tools(console)
         wait_for_boot_apply(console)
         expect_lines(console, "ls -A /data/device/packages/apps | grep -c '^[.]\\(old\\|install\\)-'; "
                               "test ! -e /data/device/store/pending.json && echo pending-settled; "
@@ -2917,7 +3058,7 @@ def print_scenarios(image, kernel_name, flash, flash_card, work):
     subprocess.run(["mcopy", "-i", f"{image}@@{parts['boot'][1]}", "::" + kernel_name, kernel], check=True)
     private = work / "private.img"
     subprocess.run(["bash", flash_card, flash, image, private, str(4 << 30)], check=True)
-    check_printing(private, kernel, root)
+    check_printing(private, kernel, root, work)
 
 
 def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
@@ -3013,7 +3154,8 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.expect(b"\r\ndata-full\r\n0\r\n")
         console.expect(PROMPT)
         # The first boot writes little to the card: no growth, no inode tables.
-        console.enter("echo written-$(( $(awk '{print $7}' /sys/block/vda/stat) / 2048 ))-MiB")
+        console.enter("boot_dev=$(/usr/lib/gizlet/gizlet-boot-device); card=${boot_dev#/dev/}; card=${card%1}; "
+                      "echo written-$(( $(awk '{print $7}' \"/sys/block/$card/stat\") / 2048 ))-MiB")
         console.expect(b"\r\nwritten-")  # the output line, not the echoed command
         written = int(console.expect(b"-MiB\r\n"))
         console.expect(PROMPT)
@@ -3106,7 +3248,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.enter("dmesg | grep -c 'not properly unmounted'")
         console.expect(b"\r\n0\r\n")
         console.expect(PROMPT)
-        console.command("printf '%s\\n' '#!/usr/bin/bun' 'console.log(\"js-from-card\");' > /data/device/bin/hello.js "
+        console.command(f"printf '%s\\n' '#!{TEST_TOOLS_DIR}/bun' 'console.log(\"js-from-card\");' > /data/device/bin/hello.js "
                         "&& chmod 755 /data/device/bin/hello.js "
                         "&& printf '%s\\n' '[boot]' 'entry=bin/hello.js' > /data/device/boot.ini")
         console.enter("exit")
@@ -3189,7 +3331,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     with private.open("r+b") as data:
         data.seek(446 + (index - 1) * 16)
         data.write(bytes(16))
-    with boot(private, kernel, root, decoy) as console:
+    with boot(private, kernel, root, decoy, tools=False) as console:
         console.expect(b"data partition missing")
         console.expect(PROMPT)
         console.command("echo local-console-ok")
@@ -3198,14 +3340,28 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(dir=os.environ.get("TEST_TMPDIR")) as temp:
-        common = (Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3], sys.argv[4], Path(sys.argv[5]))
-        if len(sys.argv) == 7 and sys.argv[6] == "print":
-            print_scenarios(*common[:4], Path(temp))
-        elif len(sys.argv) == 7 and sys.argv[6] == "inbox":
-            inbox_scenarios(*common, Path(temp))
-            direct_install_scenarios(*common[:4], Path(temp))
-        elif len(sys.argv) == 7:
-            ota_scenarios(*common, Path(sys.argv[6]), Path(temp))
+    bun_bin = None
+    positional = []
+    idx = 1
+    while idx < len(sys.argv):
+        if sys.argv[idx] == "--bun" and idx + 1 < len(sys.argv):
+            bun_bin = Path(sys.argv[idx + 1]).resolve()
+            idx += 2
         else:
-            scenarios(*common, Path(temp))
+            positional.append(sys.argv[idx])
+            idx += 1
+    assert bun_bin is not None and bun_bin.is_file(), "missing --bun path"
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TEST_TMPDIR")) as temp:
+        temp_path = Path(temp)
+        TEST_TOOLS_IMAGE = build_test_tools_image(bun_bin, temp_path)
+        SOCK_LISTEN_BIN = build_sock_listen_bin(temp_path)
+        common = (Path(positional[0]).resolve(), positional[1], positional[2], positional[3], Path(positional[4]))
+        if len(positional) == 6 and positional[5] == "print":
+            print_scenarios(*common[:4], temp_path)
+        elif len(positional) == 6 and positional[5] == "inbox":
+            inbox_scenarios(*common, temp_path)
+            direct_install_scenarios(*common[:4], temp_path)
+        elif len(positional) == 6:
+            ota_scenarios(*common, Path(positional[5]), temp_path)
+        else:
+            scenarios(*common, temp_path)

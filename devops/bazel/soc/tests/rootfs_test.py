@@ -363,7 +363,9 @@ def main():
     warmers = [line for line in (root / "usr/lib/gizlet/gizlet-ota-boot").read_text().splitlines()
                if line.strip().startswith("( cat ") and line.rstrip().endswith("&")]
     assert warmers and all("9>&-" in line for line in warmers), warmers
-    assert (root / "usr/bin/bun").stat().st_mode & 0o111, "/usr/bin/bun is executable"
+    # Bun is no longer shipped in production rootfs; JS/TS apps use gizlet/runtime-bunjs.
+    for removed in ("usr/bin/bun", "usr/share/licenses/bun/LICENSE.md", "usr/share/licenses/bun"):
+        assert not os.path.lexists(root / removed), f"/{removed} must not be in production rootfs"
     # Apps run as their own users: in the home group, which owns every profile's home/, and in
     # the groups udev's default rules give the controls, display, GPU and sound.
     passwd = {line.split(":")[0]: line.split(":") for line in (root / "etc/passwd").read_text().splitlines() if line}
@@ -480,7 +482,7 @@ def main():
         assert (root / "usr/share/doc" / package / "copyright").stat().st_size > 0, f"{package} copyright notice"
     assert (root / "usr/lib/gizlet/gizlet-booter").read_bytes() == booter.read_bytes(), "installed Booter differs from the build"
     for executable in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/gizlet-splash", "usr/lib/gizlet/launcher/bin/gizlet-launcher",
-                       "usr/lib/gizlet/launcher/bin/cli", "usr/bin/bun"):
+                       "usr/lib/gizlet/launcher/bin/cli"):
         assert "AArch64" in output("readelf", "-h", root / executable), f"/{executable} is AArch64"
     cli_libraries = output("readelf", "-dW", root / "usr/lib/gizlet/launcher/bin/cli")
     assert "libraylib" not in cli_libraries, "the CLI runs without the launcher runtime"

@@ -86,7 +86,7 @@ Layer 3 │ Games, Apps & Services        (.gzl packages in /data/device/package
         ▼
 Layer 2 │ Shared Runtimes               (read-only SquashFS in /data/device/runtime/)
         │ ├── Extension Runtimes  (kind="runtime", Schema 3)
-        │ │   runtime-pm · runtime-frt · runtime-retroarch · runtime-ppsspp · runtime-java · ...
+        │ │   runtime-bunjs · runtime-pm · runtime-frt · runtime-retroarch · runtime-ppsspp · ...
         │ └── System Runtime 1    (/data/device/runtime/1.sqfs)
         │     Debian forky arm64 · glibc · Mesa (Panfrost/PanVK) · SDL2 · raylib 6.0 & 6.2 · GStreamer · Gizlet Sans
         ▼
@@ -98,7 +98,7 @@ Layer 1 │ Read-Only rootfs & Boot       (TF1 FAT16 + read-only SquashFS)
    One TF1 image covers the R36 board family: U-Boot probes the board and display at boot, then boots a read-only Debian `trixie` arm64 root with `systemd`, pinned Wi-Fi/Bluetooth/USB-Ethernet drivers, the boot splash, power management, audio routing, and the system UI overlay. User data lives separately on `/data`, split into shared `/data/device/` and per-profile `/data/profiles/<id>/`.
 2. **Layer 2 — `runtime` (Shared read-only SquashFS runtimes)**
    - **System Runtime 1 (`1.sqfs`)** is the board-independent arm64 userland ABI that the Launcher and apps run against via `gizlet-run`. Because it is completely separate from `rootfs` (self-contained Debian `forky` `glibc`, Mesa Panfrost/PanVK Vulkan, SDL2, raylib 6.0 & 6.2, GStreamer, OpenSSL 3, BlueALSA, PDFium, and Gizlet Sans fonts), signed OTA updates upgrade graphics, codecs, and fonts without reflashing your card. [Runtime details](runtime/README.md)
-   - **Extension Runtimes (`kind = "runtime"`, Schema 3)** extend Runtime 1 with modular, read-only `runtime.sqfs` layers for engines, emulators, and language VMs (such as PortMaster, Godot, RetroArch, Java, or Python) without duplicating `libc6`, Mesa, ALSA, or SDL2.
+   - **Extension Runtimes (`kind = "runtime"`, Schema 3)** extend Runtime 1 with modular, read-only `runtime.sqfs` layers for engines, emulators, and language VMs (such as Bun JS/TS, PortMaster, Godot, RetroArch, Java, or Python) without duplicating `libc6`, Mesa, ALSA, or SDL2.
 3. **Layer 3 — `game / app` & `service` (Installable `.gzl` packages)**
    Everything users install from the Store (or sideload via `.gzl`) lives under `/data/device/packages/` and runs as its own unprivileged per-package user, while every local profile keeps its own saves, favorites, home folder, and service state under `/run/gizlet/profile` — preserved across updates and uninstalls.
 
@@ -213,7 +213,7 @@ entry = "app.jar"
 args = ["-Xmx256m"]
 ```
 
-> **At runtime:** Gizlet OS installs shared runtimes once under `/data/device/packages/runtimes/`, loop-mounts the runner, its `runtimes`, and optional `payload` read-only under `/run/gizlet/mnt/`, invokes `<runner.entry> run --dir=... --entry=... --save=... [-- <args...>]` as the app's unprivileged user (with `GIZLET_RUNTIME_1`, `GIZLET_RUNNER_ROOT`, `GIZLET_PAYLOAD_ROOT`, and `GIZLET_RUNTIMES_JSON`), and automatically garbage-collects unreferenced runtimes on uninstall. Official examples: [`runtime-pm`](https://github.com/gizlet/runtime-pm), [`runtime-frt`](https://github.com/gizlet/runtime-frt), [`runtime-retroarch`](https://github.com/gizlet/runtime-retroarch), and [`runtime-ppsspp`](https://github.com/gizlet/runtime-ppsspp) · [`gizlet.toml` Schema 3 spec](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#kinds).
+> **At runtime:** Gizlet OS installs shared runtimes once under `/data/device/packages/runtimes/`, loop-mounts the runner, its `runtimes`, and optional `payload` read-only under `/run/gizlet/mnt/`, invokes `<runner.entry> run --dir=... --entry=... --save=... [-- <args...>]` as the app's unprivileged user (with `GIZLET_RUNTIME_1`, `GIZLET_RUNNER_ROOT`, `GIZLET_PAYLOAD_ROOT`, and `GIZLET_RUNTIMES_JSON`), and automatically garbage-collects unreferenced runtimes on uninstall. Official examples: [`runtime-bunjs`](https://github.com/gizlet/runtime-bunjs), [`runtime-pm`](https://github.com/gizlet/runtime-pm), [`runtime-frt`](https://github.com/gizlet/runtime-frt), [`runtime-retroarch`](https://github.com/gizlet/runtime-retroarch), and [`runtime-ppsspp`](https://github.com/gizlet/runtime-ppsspp) · [`gizlet.toml` Schema 3 spec](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#kinds).
 
 ---
 

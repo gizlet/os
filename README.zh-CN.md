@@ -86,7 +86,7 @@
         ▼
 第 2 层 │ 共享运行时层                   (/data/device/runtime/ 只读 SquashFS)
         │ ├── 扩展运行时  (kind="runtime"，Schema 3)
-        │ │   runtime-pm · runtime-frt · runtime-retroarch · runtime-ppsspp · runtime-java · ...
+        │ │   runtime-bunjs · runtime-pm · runtime-frt · runtime-retroarch · runtime-ppsspp · ...
         │ └── 基础运行时 Runtime 1  (/data/device/runtime/1.sqfs)
         │     Debian forky arm64 · glibc · Mesa (Panfrost/PanVK) · SDL2 · raylib 6.0/6.2 · GStreamer · 质子字体
         ▼
@@ -98,7 +98,7 @@
    一张 TF1 镜像覆盖整个 R36 系列机型：U-Boot 开机自动探测主板与屏幕并加载对应设备树，进入只读 Debian `trixie` arm64 + `systemd`，内置锁死版本的 Wi-Fi/蓝牙/USB 有线网卡驱动、开机动画、电源与音频守护进程。所有可变数据都在独立的 `/data` 分区：软件共享在 `/data/device/`，各本地档案的存档、主目录和配置隔离在 `/data/profiles/<id>/`。
 2. **第 2 层 · `runtime`（共享只读 SquashFS 运行时层）**
    - **基础运行时 `Runtime 1`（`1.sqfs`）**：跨板卡统一的 arm64 应用 ABI，包含完全自包含的 Debian `forky` `glibc`、Mesa（Panfrost / PanVK Vulkan / Lavapipe）、SDL2、raylib 6.0 与 6.2、GStreamer（含 Hantro VPU 硬解）、OpenSSL 3、BlueALSA、PDFium 与 Gizlet Sans 字体。通过 `gizlet-run` 加载，可独立于 `rootfs` 签名 OTA 升级与回滚。[Runtime 详解](runtime/README.md)
-   - **扩展运行时（`kind = "runtime"`，Schema 3）**：在 Runtime 1 之上叠加的可复用 SquashFS 运行时层（例如 PortMaster、Godot、RetroArch、Java、Python），直接复用 Runtime 1 的 `libc6`/Mesa/ALSA/SDL2，避免每个游戏各自塞进上百 MB 重复依赖。
+   - **扩展运行时（`kind = "runtime"`，Schema 3）**：在 Runtime 1 之上叠加的可复用 SquashFS 运行时层（例如 Bun JS/TS、PortMaster、Godot、RetroArch、Java、Python），直接复用 Runtime 1 的 `libc6`/Mesa/ALSA/SDL2，避免每个游戏各自塞进上百 MB 重复依赖。
 3. **第 3 层 · `game / app` 与 `service`（`.gzl` 软件包）**
    用户从商店或本地安装的一切程序都落在 `/data/device/packages/`，并以各自独立的非 root 用户隔离运行；更新与卸载时完整保留每个本地档案的存档与服务状态。
 
@@ -216,7 +216,7 @@ entry = "app.jar"
 args = ["-Xmx256m"]
 ```
 
-> **运行机制：** 质子 OS 将共享运行时统一安装在 `/data/device/packages/runtimes/`，启动应用时把 `runner`、依赖的 `runtimes` 与可选 `payload` 只读 loop 挂载到 `/run/gizlet/mnt/`，以该应用的非 root 独立用户调用 `<runner.entry> run --dir=... --entry=... --save=... [-- <args...>]`（并注入 `GIZLET_RUNTIME_1`、`GIZLET_RUNNER_ROOT`、`GIZLET_PAYLOAD_ROOT`、`GIZLET_RUNTIMES_JSON`），卸载最后一个依赖它的应用后自动按引用计数回收未使用的运行时。官方示例：[`runtime-pm`](https://github.com/gizlet/runtime-pm)、[`runtime-frt`](https://github.com/gizlet/runtime-frt)、[`runtime-retroarch`](https://github.com/gizlet/runtime-retroarch)、[`runtime-ppsspp`](https://github.com/gizlet/runtime-ppsspp) · [`gizlet.toml` Schema 3 规范](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#kinds)。
+> **运行机制：** 质子 OS 将共享运行时统一安装在 `/data/device/packages/runtimes/`，启动应用时把 `runner`、依赖的 `runtimes` 与可选 `payload` 只读 loop 挂载到 `/run/gizlet/mnt/`，以该应用的非 root 独立用户调用 `<runner.entry> run --dir=... --entry=... --save=... [-- <args...>]`（并注入 `GIZLET_RUNTIME_1`、`GIZLET_RUNNER_ROOT`、`GIZLET_PAYLOAD_ROOT`、`GIZLET_RUNTIMES_JSON`），卸载最后一个依赖它的应用后自动按引用计数回收未使用的运行时。官方示例：[`runtime-bunjs`](https://github.com/gizlet/runtime-bunjs)、[`runtime-pm`](https://github.com/gizlet/runtime-pm)、[`runtime-frt`](https://github.com/gizlet/runtime-frt)、[`runtime-retroarch`](https://github.com/gizlet/runtime-retroarch)、[`runtime-ppsspp`](https://github.com/gizlet/runtime-ppsspp) · [`gizlet.toml` Schema 3 规范](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#kinds)。
 
 ---
 

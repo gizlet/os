@@ -1,4 +1,4 @@
-#!/usr/bin/bun
+#!/usr/bin/env bun
 // Print Worksheet: prints an A4 vocabulary worksheet with a picture for each
 // word, through Gizlet OS's printing interface (`gizlet print`). It shows its
 // progress on the screen's text console and ends when the job does.

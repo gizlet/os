@@ -1,5 +1,5 @@
 {
-  "schema": 2,
+  "schema": 3,
   "kind": "app",
   "id": "io.gizlet.print-worksheet",
   "name": "Print Worksheet",
@@ -8,6 +8,7 @@
   "runtime": 1,
   "target": "aarch64-unknown-linux-gnu",
   "tier": "lite",
+  "runner": "github.com/gizlet/runtime-bunjs",
   "entry": "bin/worksheet.js",
   "color": "#3d7cc8",
   "description": "Prints an A4 vocabulary worksheet with pictures, to test printing."
