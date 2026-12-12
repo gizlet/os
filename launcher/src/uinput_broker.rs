@@ -674,27 +674,27 @@ impl ChordFilter {
     }
 }
 
-/// While any broker keyboard/combo virtual device is open on Linux, switches
-/// the active VT's keyboard mode to `K_OFF` so Linux's VT keyboard driver
-/// (`drivers/tty/vt/keyboard.c`) ignores all kernel console shortcuts
-/// (`Ctrl+Alt+Del`, `Alt+F1..F12`, `Alt+Left/Right/Up`, etc.) from virtual
-/// keyboards while evdev readers continue receiving events normally.
-#[cfg(target_os = "linux")]
-struct VtKbdGuard {
-    fd: std::os::fd::OwnedFd,
-    prev_mode: libc::c_long,
+/// Abstraction over Linux VT keyboard-mode ioctls (`VT_GETSTATE`, `KDGKBMODE`,
+/// `KDSKBMODE`) so cross-process coordination can be unit-tested without a real VT.
+trait VtKbdOps: Send + Sync + 'static {
+    /// Returns `(active_vt, current_kbd_mode)` if a Linux VT console is present.
+    fn get_active_mode(&self) -> Option<(u16, i64)>;
+    /// Sets `KDSKBMODE` on `vt` (1-based `/dev/tty<vt>`).
+    fn set_mode(&self, vt: u16, mode: i64) -> bool;
 }
 
+const K_OFF: i64 = 0x04;
+
 #[cfg(target_os = "linux")]
-impl VtKbdGuard {
-    fn acquire() -> Option<Self> {
-        use std::os::fd::OwnedFd;
+struct LinuxVtKbdOps;
+
+#[cfg(target_os = "linux")]
+impl VtKbdOps for LinuxVtKbdOps {
+    fn get_active_mode(&self) -> Option<(u16, i64)> {
         use std::os::unix::fs::OpenOptionsExt;
 
         const VT_GETSTATE: libc::c_ulong = 0x5603;
         const KDGKBMODE: libc::c_ulong = 0x4b44;
-        const KDSKBMODE: libc::c_ulong = 0x4b45;
-        const K_OFF: libc::c_long = 0x04;
 
         #[repr(C)]
         struct VtStat {
@@ -713,47 +713,137 @@ impl VtKbdGuard {
             .open("/dev/tty0")
             .ok()?;
         let mut st = VtStat { v_active: 0, v_signal: 0, v_state: 0 };
-        let tty = if unsafe { libc::ioctl(tty0.as_raw_fd(), VT_GETSTATE as _, &mut st as *mut VtStat) } == 0
-            && st.v_active > 0
-        {
-            fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
-                .open(format!("/dev/tty{}", st.v_active))
-                .unwrap_or(tty0)
-        } else {
-            tty0
-        };
-        let mut prev_mode: libc::c_long = 0;
-        if unsafe { libc::ioctl(tty.as_raw_fd(), KDGKBMODE as _, &mut prev_mode as *mut libc::c_long) } < 0 {
+        if unsafe { libc::ioctl(tty0.as_raw_fd(), VT_GETSTATE as _, &mut st as *mut VtStat) } != 0 || st.v_active == 0 {
             return None;
         }
-        if prev_mode == K_OFF {
+        let tty = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+            .open(format!("/dev/tty{}", st.v_active))
+            .ok()?;
+        let mut mode: libc::c_long = 0;
+        if unsafe { libc::ioctl(tty.as_raw_fd(), KDGKBMODE as _, &mut mode as *mut libc::c_long) } < 0 {
             return None;
         }
-        if unsafe { libc::ioctl(tty.as_raw_fd(), KDSKBMODE as _, K_OFF) } < 0 {
-            return None;
-        }
-        Some(Self { fd: OwnedFd::from(tty), prev_mode })
+        Some((st.v_active, i64::from(mode)))
     }
-}
 
-#[cfg(target_os = "linux")]
-impl Drop for VtKbdGuard {
-    fn drop(&mut self) {
+    fn set_mode(&self, vt: u16, mode: i64) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+
         const KDSKBMODE: libc::c_ulong = 0x4b45;
-        unsafe { libc::ioctl(self.fd.as_raw_fd(), KDSKBMODE as _, self.prev_mode) };
+
+        if !crate::accounts::is_root() || vt == 0 {
+            return false;
+        }
+        let Ok(tty) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+            .open(format!("/dev/tty{vt}"))
+        else {
+            return false;
+        };
+        unsafe { libc::ioctl(tty.as_raw_fd(), KDSKBMODE as _, mode as libc::c_long) == 0 }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-struct VtKbdGuard;
+struct LinuxVtKbdOps;
 
 #[cfg(not(target_os = "linux"))]
-impl VtKbdGuard {
-    fn acquire() -> Option<Self> {
+impl VtKbdOps for LinuxVtKbdOps {
+    fn get_active_mode(&self) -> Option<(u16, i64)> {
         None
+    }
+
+    fn set_mode(&self, _vt: u16, _mode: i64) -> bool {
+        false
+    }
+}
+
+/// Cross-process lease keeping the active Linux VT in `K_OFF` while *any*
+/// `UinputBroker` process holds at least one active keyboard or combo device.
+///
+/// Coordinated with `flock` under `<socket_dir>/.vt-kbd` (`0700 root:root`):
+/// - `mutex`: held exclusively during join/leave transitions.
+/// - `users`: held shared by every broker process with active virtual keyboards.
+/// - `saved`: `<vt> <prev_mode>` written by the first holder and restored +
+///   removed only when the last holder leaves (`users.try_lock()` succeeds).
+struct VtKbdLease {
+    lock_dir: PathBuf,
+    users: fs::File,
+    ops: Arc<dyn VtKbdOps>,
+}
+
+impl VtKbdLease {
+    fn open_lock(path: &Path) -> io::Result<fs::File> {
+        fs::File::options().create(true).truncate(false).write(true).open(path)
+    }
+
+    fn parse_saved(text: &str) -> Option<(u16, i64)> {
+        let mut parts = text.split_whitespace();
+        let vt = parts.next()?.parse::<u16>().ok()?;
+        let mode = parts.next()?.parse::<i64>().ok()?;
+        if parts.next().is_some() || vt == 0 {
+            return None;
+        }
+        Some((vt, mode))
+    }
+
+    fn acquire(lock_dir: &Path, ops: Arc<dyn VtKbdOps>) -> Option<Self> {
+        crate::accounts::create_private_dir(lock_dir).ok()?;
+        let mutex = Self::open_lock(&lock_dir.join("mutex")).ok()?;
+        mutex.lock().ok()?;
+        let users = Self::open_lock(&lock_dir.join("users")).ok()?;
+        let first = users.try_lock().is_ok();
+        users.lock_shared().ok()?;
+        if first {
+            let saved_path = lock_dir.join("saved");
+            if let Some((vt, prev_mode)) = ops.get_active_mode() {
+                if prev_mode != K_OFF {
+                    if ops.set_mode(vt, K_OFF) {
+                        let _ = fs::write(&saved_path, format!("{vt} {prev_mode}\n"));
+                    }
+                } else if let Ok(existing) = fs::read_to_string(&saved_path) {
+                    // Keep saved state only if it matches the active VT from a prior crashed broker.
+                    if Self::parse_saved(&existing).is_none_or(|(saved_vt, _)| saved_vt != vt) {
+                        let _ = fs::remove_file(&saved_path);
+                    }
+                }
+            }
+        }
+        drop(mutex);
+        Some(Self { lock_dir: lock_dir.to_path_buf(), users, ops })
+    }
+}
+
+impl Drop for VtKbdLease {
+    fn drop(&mut self) {
+        let Ok(mutex) = Self::open_lock(&self.lock_dir.join("mutex")) else { return };
+        if mutex.lock().is_err() {
+            return;
+        }
+        // Only the last broker holding a virtual keyboard restores the saved VT mode.
+        let is_last = (0..10).any(|_| {
+            if self.users.try_lock().is_ok() {
+                true
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+                false
+            }
+        });
+        if is_last {
+            let saved_path = self.lock_dir.join("saved");
+            if let Ok(text) = fs::read_to_string(&saved_path) {
+                if let Some((vt, prev_mode)) = Self::parse_saved(&text) {
+                    let _ = self.ops.set_mode(vt, prev_mode);
+                }
+                let _ = fs::remove_file(&saved_path);
+            }
+        }
+        drop(mutex);
     }
 }
 
@@ -783,13 +873,15 @@ struct BrokerState {
     conns: HashMap<u64, ActiveConn>,
     chords: ChordFilter,
     vt_kbd_users: usize,
-    vt_kbd_guard: Option<VtKbdGuard>,
+    vt_kbd_lease: Option<VtKbdLease>,
+    vt_lock_dir: PathBuf,
+    vt_ops: Arc<dyn VtKbdOps>,
 }
 
 impl BrokerState {
     fn acquire_vt_kbd(&mut self) {
-        if self.vt_kbd_users == 0 && self.vt_kbd_guard.is_none() {
-            self.vt_kbd_guard = VtKbdGuard::acquire();
+        if self.vt_kbd_users == 0 && self.vt_kbd_lease.is_none() {
+            self.vt_kbd_lease = VtKbdLease::acquire(&self.vt_lock_dir, Arc::clone(&self.vt_ops));
         }
         self.vt_kbd_users += 1;
     }
@@ -797,7 +889,7 @@ impl BrokerState {
     fn release_vt_kbd(&mut self) {
         self.vt_kbd_users = self.vt_kbd_users.saturating_sub(1);
         if self.vt_kbd_users == 0 {
-            self.vt_kbd_guard = None;
+            self.vt_kbd_lease = None;
         }
     }
 }
@@ -840,6 +932,16 @@ impl UinputBroker {
         app_id: &str,
         backend: Arc<dyn UinputBackend>,
     ) -> io::Result<Self> {
+        Self::start_with_backends(dir, caller_uid, app_id, backend, Arc::new(LinuxVtKbdOps))
+    }
+
+    fn start_with_backends(
+        dir: &Path,
+        caller_uid: u32,
+        app_id: &str,
+        backend: Arc<dyn UinputBackend>,
+        vt_ops: Arc<dyn VtKbdOps>,
+    ) -> io::Result<Self> {
         static SEQUENCE: AtomicU32 = AtomicU32::new(0);
         crate::accounts::create_traversable_parents(dir)?;
         fs::create_dir_all(dir)?;
@@ -857,6 +959,7 @@ impl UinputBroker {
         };
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
+        let vt_lock_dir = dir.join(".vt-kbd");
         let setup = (|| -> io::Result<(Arc<Shared>, Option<u64>)> {
             if crate::accounts::is_root() {
                 std::os::unix::fs::lchown(&path, Some(caller_uid), Some(caller_uid))?;
@@ -872,7 +975,9 @@ impl UinputBroker {
                     conns: HashMap::new(),
                     chords: ChordFilter::default(),
                     vt_kbd_users: 0,
-                    vt_kbd_guard: None,
+                    vt_kbd_lease: None,
+                    vt_lock_dir,
+                    vt_ops,
                 }),
                 next_conn_id: AtomicU64::new(1),
                 reject_drainers: AtomicUsize::new(0),
@@ -902,12 +1007,12 @@ impl UinputBroker {
 
 impl Drop for UinputBroker {
     fn drop(&mut self) {
-        let (active, vt_guard) = {
+        let (active, vt_lease) = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.shutdown = true;
             state.chords.per_conn.clear();
             state.vt_kbd_users = 0;
-            (state.conns.drain().map(|(_, conn)| conn).collect::<Vec<_>>(), state.vt_kbd_guard.take())
+            (state.conns.drain().map(|(_, conn)| conn).collect::<Vec<_>>(), state.vt_kbd_lease.take())
         };
         if self.ino.is_some() && socket_ino(&self.path) == self.ino {
             let _ = fs::remove_file(&self.path);
@@ -922,7 +1027,7 @@ impl Drop for UinputBroker {
             }
         }
         // Restore VT keyboard mode only after every virtual keyboard has been destroyed.
-        drop(vt_guard);
+        drop(vt_lease);
     }
 }
 
@@ -1860,6 +1965,115 @@ mod tests {
                 assert!(!kind.allowed_keys().contains(&code), "{kind:?} must not register {code}");
             }
         }
+    }
+
+    struct MockVtState {
+        active_vt: u16,
+        mode: i64,
+        transitions: Vec<(u16, i64)>,
+    }
+
+    struct MockVtOps {
+        state: Arc<Mutex<MockVtState>>,
+    }
+
+    impl MockVtOps {
+        fn new(active_vt: u16, initial_mode: i64) -> (Arc<Self>, Arc<Mutex<MockVtState>>) {
+            let state = Arc::new(Mutex::new(MockVtState {
+                active_vt,
+                mode: initial_mode,
+                transitions: Vec::new(),
+            }));
+            (Arc::new(Self { state: Arc::clone(&state) }), state)
+        }
+    }
+
+    impl VtKbdOps for MockVtOps {
+        fn get_active_mode(&self) -> Option<(u16, i64)> {
+            let s = self.state.lock().unwrap();
+            Some((s.active_vt, s.mode))
+        }
+
+        fn set_mode(&self, vt: u16, mode: i64) -> bool {
+            let mut s = self.state.lock().unwrap();
+            s.mode = mode;
+            s.transitions.push((vt, mode));
+            true
+        }
+    }
+
+    #[test]
+    fn overlapping_brokers_keep_vt_k_off_until_last_virtual_keyboard_exits() {
+        const K_UNICODE: i64 = 3;
+        let dir = temp_dir("vt-overlap");
+        let (backend_a, _) = MockBackend::new();
+        let (backend_b, _) = MockBackend::new();
+        let (vt_ops, vt_state) = MockVtOps::new(1, K_UNICODE);
+
+        // Two overlapping brokers (e.g. nested `gizlet run`) sharing the same socket dir.
+        let broker_a = UinputBroker::start_with_backends(
+            &dir,
+            current_uid(),
+            "dev.example.outer",
+            backend_a,
+            Arc::clone(&vt_ops) as Arc<dyn VtKbdOps>,
+        )
+        .unwrap();
+        let broker_b = UinputBroker::start_with_backends(
+            &dir,
+            current_uid(),
+            "dev.example.inner",
+            backend_b,
+            Arc::clone(&vt_ops) as Arc<dyn VtKbdOps>,
+        )
+        .unwrap();
+
+        // Gamepad alone does not touch VT keyboard mode.
+        let mut pad_a = UnixStream::connect(broker_a.path()).unwrap();
+        pad_a.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(send_and_read(&mut pad_a, "CREATE gamepad pad-a\n"), "OK\n");
+        assert_eq!(vt_state.lock().unwrap().mode, K_UNICODE);
+
+        // Broker A creates a keyboard -> VT enters K_OFF.
+        let mut kbd_a = UnixStream::connect(broker_a.path()).unwrap();
+        kbd_a.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(send_and_read(&mut kbd_a, "CREATE keyboard kbd-a\n"), "OK\n");
+        assert_eq!(vt_state.lock().unwrap().mode, K_OFF);
+
+        // Broker B creates a combo device while A's keyboard is active -> joins shared lease.
+        let mut kbd_b = UnixStream::connect(broker_b.path()).unwrap();
+        kbd_b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(send_and_read(&mut kbd_b, "CREATE combo kbd-b\n"), "OK\n");
+        assert_eq!(vt_state.lock().unwrap().mode, K_OFF);
+
+        // Broker A destroys its keyboard AND exits while Broker B's keyboard is still live:
+        // VT MUST stay K_OFF!
+        assert_eq!(send_and_read(&mut kbd_a, "DESTROY\n"), "OK\n");
+        drop((kbd_a, pad_a, broker_a));
+        assert_eq!(
+            vt_state.lock().unwrap().mode,
+            K_OFF,
+            "VT must remain K_OFF while Broker B still has an active virtual keyboard"
+        );
+
+        // Once Broker B destroys its keyboard (the last virtual keyboard across all brokers),
+        // VT keyboard mode is restored to K_UNICODE!
+        assert_eq!(send_and_read(&mut kbd_b, "DESTROY\n"), "OK\n");
+        assert_eq!(
+            vt_state.lock().unwrap().mode,
+            K_UNICODE,
+            "VT mode must be restored once the last virtual keyboard is destroyed"
+        );
+        assert_eq!(vt_state.lock().unwrap().transitions, vec![(1, K_OFF), (1, K_UNICODE)]);
+
+        // Re-creating on Broker B re-acquires K_OFF, and dropping Broker B restores K_UNICODE.
+        assert_eq!(send_and_read(&mut kbd_b, "CREATE keyboard kbd-b2\n"), "OK\n");
+        assert_eq!(vt_state.lock().unwrap().mode, K_OFF);
+        drop(broker_b);
+        assert_eq!(vt_state.lock().unwrap().mode, K_UNICODE);
+
+        drop(kbd_b);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
