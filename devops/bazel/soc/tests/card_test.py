@@ -217,7 +217,9 @@ override=$1; missing=$2; diag_safe=$3
     assert "root=" + fallback["root"] == root_option
     cases = [({"hwrev": rev}, "", "", fallback, "fallback") for rev in ("unknown", "", "rg351v", "v00")]
     cases.extend([
-        ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "8g", "gizlet_lcd_rst": "d3"},
+        ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "16g", "gizlet_lcd_rst": "d3"},
+         "", "", fallback, "fallback"),
+        ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "8g", "gizlet_lcd_rst": "b7"},
          "", "", fallback, "fallback"),
         ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "4g", "gizlet_lcd_rst": "b7"},
          "", "", fallback, "fallback"),

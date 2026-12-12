@@ -43,6 +43,12 @@ def check(dtb, fdt, check_device_tree):
             pass
         else:
             raise AssertionError(f"{removed_opp} should be removed from /opp-table-0 on V20")
+    try:
+        fdt(dtb, "/opp-table-1/opp-560000000", "opp-hz")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("opp-560000000 should be removed from /opp-table-1 on V20")
     assert fdt(dtb, "/usb@ff300000", "dr_mode") == "host"
     assert fdt(dtb, "/usb@ff300000", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
     assert fdt(dtb, "/vcc_host", "regulator-boot-on") == ""
@@ -88,13 +94,12 @@ def check(dtb, fdt, check_device_tree):
         0xFE, 0x52, 0x02,
     ])
     p9_lines = _decode_panel_lines(dtb, fdt, p9_node)
-    assert p9_lines[:4] == [
-        "G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xa03",
-        "M clock=23040 horizontal=640,46,20,44 vertical=480,16,2,14 default=1",
-        "M clock=30000 horizontal=640,168,8,161 vertical=480,16,2,14",
+    assert p9_lines[:3] == [
+        "G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xe03",
+        "M clock=30000 horizontal=640,168,8,161 vertical=480,16,2,14 default=1",
         "M clock=30000 horizontal=640,46,2,44 vertical=480,16,2,14",
     ]
-    assert _dcs_stream_sha256(p9_lines[4:]) == "ee05de3b4a3a54ca2de91f5e0db02981af8dd4387aa2345e9b8a2df2566dd380"
+    assert _dcs_stream_sha256(p9_lines[3:]) == "ee05de3b4a3a54ca2de91f5e0db02981af8dd4387aa2345e9b8a2df2566dd380"
 
     assert fdt(dtb, "/aliases", "mmc0") == "/mmc@ff390000"
     assert fdt(dtb, "/aliases", "mmc1") == "/mmc@ff370000"

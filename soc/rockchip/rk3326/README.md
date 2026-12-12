@@ -1,6 +1,6 @@
 # Rockchip RK3326 SoC family
 
-The RK3326 image supports RK3326 / PX30 / PX30S handhelds sharing the Hardkernel legacy U-Boot chain — currently the R36 family: R36S (V30 NV3051D and original Panel 0 ST7703 via MIPI DSI ID probing), R36MAX2, G80C / G80CA (Clone Type 2), and R36S V20 (Clone Type 1). They share a single Linux 7.1.2 kernel and select their device tree at boot. [R36S V30](boards/r36/r36s-v30/gizlet-r36s-v30.dts) · [R36MAX2](boards/r36/r36-max2/gizlet-r36max-1024.dts) · [R36 G80CA](boards/r36/r36-g80ca/gizlet-g80c.dts) · [R36S V20](boards/r36/r36s-v20/gizlet-r36s-v20.dts)
+The RK3326 image supports RK3326 / PX30 / PX30S handhelds sharing the Hardkernel legacy U-Boot chain — currently the R36 family: R36S (V30 NV3051D and original Panel 0 ST7703 via MIPI DSI ID probing), R36MAX2, R36S V12 (Clone Type 2 With Amplifier, 8 GB eMMC), G80C / G80CA (Clone Type 2), and R36S V20 (Clone Type 1). They share a single Linux 7.1.2 kernel and select their device tree at boot. [R36S V30](boards/r36/r36s-v30/gizlet-r36s-v30.dts) · [R36MAX2](boards/r36/r36-max2/gizlet-r36max-1024.dts) · [R36S V12](boards/r36/r36s-v12/gizlet-r36s-v12.dts) · [R36 G80CA](boards/r36/r36-g80ca/gizlet-g80c.dts) · [R36S V20](boards/r36/r36s-v20/gizlet-r36s-v20.dts)
 
 Each board profile lives under `boards/<series>/<model>/` and owns its boot identification, device tree, panel profiles, disk rules, and verification assertions. Registering a profile in `boards/registry.bzl` includes it in the single RK3326 TF1 image. [New board template](boards/template/README.md) · [Board registry](boards/registry.bzl)
 
@@ -30,5 +30,6 @@ The TF1 layout keeps the existing MBR signature (`0x36335030`), partition start 
 
 - [R36S V30 / ST7703](boards/r36/r36s-v30/README.md)
 - [R36MAX2](boards/r36/r36-max2/README.md)
+- [R36S V12](boards/r36/r36s-v12/README.md)
 - [R36 G80C / G80CA](boards/r36/r36-g80ca/README.md)
 - [R36S V20](boards/r36/r36s-v20/README.md)

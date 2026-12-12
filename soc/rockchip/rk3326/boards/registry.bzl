@@ -2,6 +2,7 @@
 
 load(":boards/r36/r36-g80ca/board.bzl", G80CA = "BOARD")
 load(":boards/r36/r36-max2/board.bzl", MAX2 = "BOARD")
+load(":boards/r36/r36s-v12/board.bzl", V12 = "BOARD")
 load(":boards/r36/r36s-v20/board.bzl", V20 = "BOARD")
 load(":boards/r36/r36s-v30/board.bzl", V30 = "BOARD")
 
@@ -29,7 +30,7 @@ def _registered(profiles):
             fail("RK3326 board profiles need distinct " + field + " paths")
     return profiles
 
-BOARDS = _registered([V30, MAX2, G80CA, V20])
+BOARDS = _registered([V30, MAX2, V12, G80CA, V20])
 
 def board_file(profile, filename):
     return "boards/%s/%s" % (profile.path, filename)

@@ -58,6 +58,8 @@
 };
 
 &gpu_opp_table {
+	/delete-node/ opp-560000000;
+
 	opp-200000000 {
 		opp-hz = /bits/ 64 <200000000>;
 		opp-microvolt = <950000>;
