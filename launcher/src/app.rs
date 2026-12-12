@@ -44,6 +44,7 @@ use std::sync::Arc;
 pub mod audio_test;
 pub mod button_test;
 pub mod diagnostics;
+mod favorites;
 #[cfg(unix)]
 pub mod now_playing;
 #[cfg(not(unix))]
@@ -69,6 +70,8 @@ pub const LAUNCH_CEREMONY_SECONDS: f64 = 0.18;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
     Home,
+    #[serde(skip)]
+    FavoriteOrder,
     Games,
     #[serde(alias = "Learning")]
     Apps,
@@ -98,6 +101,7 @@ impl Page {
     pub fn name(self) -> &'static str {
         match self {
             Page::Home => "Home",
+            Page::FavoriteOrder => "FavoriteOrder",
             Page::Games => "Games",
             Page::Apps => "Apps",
             Page::Services => "Services",
@@ -225,10 +229,8 @@ impl HomeButton {
 
 /// How many cards L and R jump in the Games, Apps and Services 3D Carousel.
 pub const CAROUSEL_JUMP: usize = 4;
-/// The packages in a row of the legacy grid (kept for `grid_step_by` tests).
-#[cfg(test)]
+/// The favorites editor shows two rows of four.
 pub const GRID_COLUMNS: usize = 4;
-#[cfg(test)]
 pub const GRID_PAGE_SIZE: usize = GRID_COLUMNS * 2;
 /// The gizlets in a row of a Store list or of search results.
 pub const STORE_COLUMNS: usize = 4;
@@ -1308,6 +1310,7 @@ struct Place {
     depth: usize,
     home: (HomeRow, usize, usize),
     grid: usize,
+    favorite_order: (usize, bool),
     settings: (usize, usize, bool),
     dialog: Option<usize>,
     /// The keyboard's key and layout, and how much is typed.
@@ -1414,6 +1417,7 @@ pub struct App {
     /// Selected platform filter tab in the Games view.
     pub games_platform: PlatformFilter,
     pub home_tile: usize,
+    pub favorite_order: favorites::FavoriteOrder,
     pub grid_tile: usize,
     /// Queued carousel turns / edge nudges drained by `Ui::prepare_frame`.
     grid_turns: Vec<(Page, CarouselMove)>,
@@ -1550,7 +1554,8 @@ impl App {
                 .take_while(|page| {
                     !matches!(
                         page,
-                        Page::ProfileDetails
+                        Page::FavoriteOrder
+                            | Page::ProfileDetails
                             | Page::BtRemoteConfig
                             | Page::NowPlaying
                             | Page::DisplayTest
@@ -1722,6 +1727,7 @@ impl App {
             shared_open: false,
             games_platform: PlatformFilter::All,
             home_tile: 0,
+            favorite_order: Default::default(),
             grid_tile: 0,
             grid_turns: Vec::new(),
             service_id: None,
@@ -1817,6 +1823,7 @@ impl App {
         self.dialog = None;
         self.keyboard = None;
         self.profile_editor = None;
+        self.favorite_order = Default::default();
         self.focus = SettingsFocus::default();
         if self.kids {
             self.pages = vec![Page::Kids];
@@ -2015,6 +2022,7 @@ impl App {
             depth: self.pages.len(),
             home: (self.home_row, self.home_button, self.home_tile),
             grid: self.grid_tile,
+            favorite_order: (self.favorite_order.focus, self.favorite_order.carrying()),
             settings: (self.focus.category, self.focus.item, self.focus.in_content),
             dialog: self.dialog.as_ref().map(|d| d.focus),
             keyboard: self.keyboard.as_ref().map(|k| (k.row, k.col, k.shift, k.symbols, k.text.chars().count())),
@@ -2171,21 +2179,14 @@ impl App {
         }
     }
 
+    pub fn installed_package(&self, id: &str) -> Option<&apps::App> {
+        self.apps.iter().find(|package| package.id() == id).or_else(|| {
+            self.installed_services().iter().map(|service| &service.package).find(|package| package.id() == id)
+        })
+    }
+
     pub fn favorites(&self) -> Vec<&apps::App> {
-        if self.settings.favorites.is_empty() {
-            return Vec::new();
-        }
-        let services = self.installed_services();
-        self.settings
-            .favorites
-            .iter()
-            .filter_map(|id| {
-                self.apps
-                    .iter()
-                    .find(|package| package.id() == id)
-                    .or_else(|| services.iter().map(|service| &service.package).find(|package| package.id() == id))
-            })
-            .collect()
+        self.settings.favorites.iter().filter_map(|id| self.installed_package(id)).collect()
     }
 
     fn favorite_at_focus(&self) -> Option<String> {
@@ -2199,6 +2200,9 @@ impl App {
             .unwrap_or_else(|| self.home_tile.min(favorites.len().saturating_sub(1)));
         if empty {
             self.home_row = HomeRow::Buttons;
+        }
+        if self.page() == Page::FavoriteOrder {
+            self.refresh_favorite_order();
         }
     }
 
@@ -2730,7 +2734,7 @@ impl App {
     fn update_services(&mut self) {
         let page = self.page();
         let needed = matches!(page, Page::Services | Page::ServiceDetails | Page::Store | Page::StoreDetail | Page::StoreSearch)
-            || (page == Page::Home
+            || (matches!(page, Page::Home | Page::FavoriteOrder)
                 && self.settings.favorites.iter().any(|id| !self.apps.iter().any(|app| app.id() == id)))
             // Home's banner lists services that need an update too.
             || (page == Page::Home
@@ -3562,6 +3566,7 @@ impl App {
         }
         match self.page() {
             Page::Home => self.home_input(input),
+            Page::FavoriteOrder => self.favorite_order_input(input),
             Page::Games | Page::Apps | Page::Services => self.grid_input(input),
             Page::Settings => self.settings_input(input),
             Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
@@ -4351,6 +4356,7 @@ impl App {
                 }
                 (Action::Left, HomeRow::Buttons) => self.home_button = (self.home_button + n - 1) % n,
                 (Action::Right, HomeRow::Buttons) => self.home_button = (self.home_button + 1) % n,
+                (Action::X, HomeRow::Tiles) if tiles >= 2 => return self.open_favorite_order(),
                 (Action::A | Action::Y, HomeRow::Tiles) if tiles > 0 => {
                     if let Some(package) = self.favorites().get(self.home_tile) {
                         let (id, kind) = (package.id().to_owned(), package.manifest.kind());
@@ -7450,6 +7456,163 @@ mod tests {
         app.keyboard = None;
 
         let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    mod favorite_order {
+        use super::*;
+        use Action::*;
+
+        fn launcher(name: &str, count: usize) -> App {
+            let prefix = test_prefix(name);
+            let ids: Vec<_> = (0..count).map(|i| format!("dev.example.fav{i}")).collect();
+            for id in &ids {
+                install_app(&prefix, id);
+            }
+            let mut app = App::with_prefix(prefix, None);
+            app.settings.favorites = ids;
+            app.settings.save(&app.settings_path).unwrap();
+            app.home_row = HomeRow::Tiles;
+            app
+        }
+
+        fn tap(app: &mut App, actions: &[Action]) {
+            for &action in actions {
+                app.handle_input(&press(action), 0.01);
+                app.handle_input(&Input::default(), 0.01); // release before moving
+            }
+        }
+
+        fn draft(app: &App) -> Vec<&str> {
+            (0..app.favorite_order.len()).map(|i| app.favorite_order.id(i)).collect()
+        }
+
+        #[test]
+        fn entry_needs_two_visible_stars_and_tile_focus() {
+            let mut app = launcher("order-entry", 2);
+            let ids = std::mem::take(&mut app.settings.favorites);
+            tap(&mut app, &[X]);
+            assert_eq!(app.page(), Page::Home);
+            app.settings.favorites = vec![ids[0].clone(), "dev.example.hidden".into()];
+            tap(&mut app, &[X]);
+            assert_eq!(app.page(), Page::Home);
+            app.settings.favorites = ids.clone();
+            tap(&mut app, &[Down, X]);
+            assert_eq!(app.page(), Page::Home);
+            tap(&mut app, &[Up, X]);
+            assert_eq!(app.page(), Page::FavoriteOrder);
+            assert_eq!(app.return_page().pages, [Page::Home]);
+            tap(&mut app, &[A, Right]);
+            app.apps.retain(|p| p.id() == ids[0]);
+            app.refocus_favorites(None);
+            assert!(!app.favorite_order.carrying());
+            assert_eq!(app.favorite_order.visible(), 0..1);
+            app.apps.clear();
+            app.refocus_favorites(None);
+            tap(&mut app, &[A, Right, X, B]);
+            assert_eq!((app.page(), app.home_row), (Page::Home, HomeRow::Buttons));
+            let _ = std::fs::remove_dir_all(&app.prefix);
+        }
+
+        #[test]
+        fn undo_one_pickup_then_cancel_the_entire_draft() {
+            let mut app = launcher("order-undo", 11);
+            let saved = app.settings.favorites.clone();
+            tap(&mut app, &[Right, Right, X]);
+            assert_eq!(app.favorite_order.focus, 2);
+            tap(&mut app, &[A, Left, Left, Left, Up, A]);
+            assert_eq!(&draft(&app)[..3], [&saved[2], &saved[0], &saved[1]]);
+            assert_eq!(app.favorite_order.focus, 0);
+            let placed = draft(&app).into_iter().map(str::to_owned).collect::<Vec<_>>();
+            tap(&mut app, &[Right, Right, A, Down, Down, Right, Down]);
+            assert_eq!(app.favorite_order.focus, 10);
+            assert_eq!(app.favorite_order.visible(), 4..11);
+            assert_eq!(draft(&app)[10], saved[1]);
+            tap(&mut app, &[B]);
+            assert_eq!(draft(&app), placed);
+            assert_eq!(app.favorite_order.focus, 2);
+            assert_eq!(app.favorite_order.visible(), 0..8);
+            assert!(!app.favorite_order.carrying());
+            tap(&mut app, &[B]);
+            assert_eq!(app.page(), Page::Home);
+            assert_eq!(app.favorite_at_focus().as_ref(), Some(&saved[1]));
+            assert_eq!(app.settings.favorites, saved);
+            assert_eq!(Settings::load(&app.settings_path).favorites, saved);
+            let _ = std::fs::remove_dir_all(&app.prefix);
+        }
+
+        #[test]
+        fn pin_service_and_save_only_surviving_editable_slots() {
+            let mut app = launcher("order-live", 5);
+            app.services.list = Some(Ok(simulated_services()));
+            let service = "io.gizlet.tailscale";
+            let hidden = "dev.example.hidden";
+            let [a, b, c, d, new] = std::array::from_fn(|i| app.settings.favorites[i].clone());
+            app.settings.favorites = vec![a.clone(), hidden.into(), b.clone(), c.clone(), d.clone(), service.into()];
+            app.home_tile = 4;
+            tap(&mut app, &[X, X]);
+            assert_eq!(draft(&app), [service, &a, &b, &c, &d]);
+            std::fs::write(inbox::stars_path(app.library.profile()), format!("{new}\n{service}\n")).unwrap();
+            app.take_inbox_stars();
+            assert_eq!(Settings::load(&app.settings_path).favorites, [&a, hidden, &b, &c, &d, service, &new]);
+            app.toggle_star(b.clone());
+            app.apps.retain(|p| p.id() != c); // became hidden just before Start
+            app.settings.theme = Theme::Light;
+            app.save(); // queued preferences must never overwrite the order
+            tap(&mut app, &[Start]);
+            assert_eq!(app.page(), Page::Home);
+            assert_eq!(app.favorite_at_focus().as_deref(), Some(service));
+            // Removing b made c the third favorite. Hiding c fixes it in that latest slot.
+            assert_eq!(app.settings.favorites, [service, hidden, &c, &a, &d, &new]);
+            assert_eq!(Settings::load(&app.settings_path), app.settings);
+            app.toggle_star(b.clone());
+            app.flush_saves();
+            assert_eq!(app.settings.favorites.last(), Some(&b));
+            let _ = std::fs::remove_dir_all(&app.prefix);
+        }
+
+        #[test]
+        fn failed_save_keeps_the_carried_item_and_retry_survives_restart() {
+            let mut app = launcher("order-fail", 5);
+            let saved = app.settings.favorites.clone();
+            tap(&mut app, &[Right, Right, X, A, Right, Right]);
+            assert_eq!(app.favorite_order.focus, 4);
+            let path = app.settings_path.clone();
+            app.settings_path = path.parent().unwrap().to_owned(); // cannot replace a directory
+            tap(&mut app, &[Start]);
+            assert_eq!(app.page(), Page::FavoriteOrder);
+            assert!(app.favorite_order.carrying());
+            assert_eq!(app.toasts.last().unwrap().text, app.t(T::FavoritesSaveFailed));
+            assert_eq!(app.settings.favorites, saved);
+            assert_eq!(Settings::load(&path).favorites, saved);
+            app.settings_path = path;
+            tap(&mut app, &[Start]);
+            assert_eq!((app.page(), app.home_tile), (Page::Home, 4));
+            assert_eq!(app.favorite_at_focus().as_ref(), Some(&saved[2]));
+            let fresh = App::with_prefix(app.prefix.clone(), None);
+            assert_eq!(fresh.settings.favorites, [0, 1, 3, 4, 2].map(|i| saved[i].as_str()));
+            let _ = std::fs::remove_dir_all(&app.prefix);
+        }
+
+        #[cfg(not(feature = "gizlet-os"))]
+        #[test]
+        fn switching_profiles_discards_a_draft_and_keeps_separate_orders() {
+            let mut app = launcher("order-profile", 3);
+            let profiles = Profiles::new(app.prefix.clone());
+            let first = profiles.current_id().unwrap();
+            let other = profiles.create("Other").unwrap();
+            let original = app.settings.favorites.clone();
+            tap(&mut app, &[Right, X, X, Start, X, Right, X]);
+            assert!(app.favorite_order.changed());
+            profiles::prepare_switch(&app.library, &profiles, &other.id, None).unwrap();
+            app.reload_profile();
+            assert_eq!(app.page(), Page::Home);
+            assert!(draft(&app).is_empty());
+            assert!(app.settings.favorites.is_empty());
+            profiles::prepare_switch(&app.library, &profiles, &first, None).unwrap();
+            app.reload_profile();
+            assert_eq!(app.settings.favorites, [1, 0, 2].map(|i| original[i].as_str()));
+            let _ = std::fs::remove_dir_all(&app.prefix);
+        }
     }
 
     #[test]

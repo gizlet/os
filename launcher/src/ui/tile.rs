@@ -534,9 +534,13 @@ impl Tile {
     }
 
     pub fn focus(&self, p: &Painter, pop: f32) {
+        self.focus_with(p, pop, p.focus_color());
+    }
+
+    pub fn focus_with(&self, p: &Painter, pop: f32, color: Color) {
         let gap = 2.5 + pop * 2.0;
         let sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
-        let color = mix(p.focus_color(), rgb(0xffffff), sheen * 0.42);
+        let color = mix(color, rgb(0xffffff), sheen * 0.42);
         self.stroke(p, gap + 3.0, gap + 9.0, alpha(color, 0.18));
         self.stroke(p, gap, gap + 5.0, color);
     }

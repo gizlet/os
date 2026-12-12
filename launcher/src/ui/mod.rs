@@ -6,6 +6,7 @@ mod carousel;
 mod chrome;
 mod diagnostics;
 mod display_test;
+mod favorites;
 mod home;
 #[cfg(unix)]
 mod now_playing;
@@ -511,6 +512,7 @@ impl Ui {
         let aura_moving = if skip_bg { false } else { self.bg.draw(p, app, dt) };
         match app.page() {
             Page::Home => home::draw(self, p, app, dt),
+            Page::FavoriteOrder => favorites::draw(self, p, app, dt),
             Page::Kids => home::kids(self, p, app, dt),
             Page::Games | Page::Apps | Page::Services => home::grid(self, p, app, dt),
             Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
@@ -649,6 +651,7 @@ fn prewarm_visible_text(
             #[cfg(unix)]
             now_playing::prewarm(p, app);
         }
+        Page::FavoriteOrder => favorites::prewarm(p, app),
         Page::Kids => {
             let hello = T::KidsHello.fmt(app.lang(), &[&app.current_profile_label()]);
             p.prewarm_text(&hello, 34.0, Weight::Display);
