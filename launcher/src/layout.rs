@@ -439,7 +439,7 @@ impl Rootfs {
         let locks = base.join(".locks");
         accounts::create_private_dir(&locks).map_err(at(&locks))?;
         // The mutex is held until it is mounted: two runs at once never both mount it.
-        let (users, first, _mutex) = Users::join(&locks, id).map_err(at(&locks))?;
+        let (users, first, mutex) = Users::join(&locks, id).map_err(at(&locks))?;
         if first || !mounted(&path) {
             // Left by a run that ended without unmounting it: the package may have changed since.
             if mounted(&path) {
@@ -457,6 +457,9 @@ impl Rootfs {
                 return Err(format!("cannot mount {} at {} ({status})", image.display(), path.display()));
             }
         }
+        // Release the join mutex before validation: if validation fails, dropping `rootfs` calls
+        // `Users::leave()`, which locks the same mutex to unmount cleanly.
+        drop(mutex);
         let rootfs = Rootfs { path, users };
         verify_readable_mount(&rootfs.path)?;
         Ok(rootfs)
@@ -706,7 +709,7 @@ impl RunnerMounts {
         }
         let path = base.join(rt.id());
         if real_mount {
-            let (users, first, _mutex) = Users::join(locks_dir, &format!("runtime-{}", rt.id())).map_err(at(locks_dir))?;
+            let (users, first, mutex) = Users::join(locks_dir, &format!("runtime-{}", rt.id())).map_err(at(locks_dir))?;
             if first || !mounted(&path) {
                 if mounted(&path) {
                     unmount_blocking(&path);
@@ -714,6 +717,9 @@ impl RunnerMounts {
                 make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
                 mount_squashfs(&image, &path)?;
             }
+            // Release the join mutex before validation so `RunnerMounts::drop` -> `Users::leave()`
+            // cannot deadlock if `verify_readable_mount` rejects an unreadable SquashFS root.
+            drop(mutex);
             self.runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path: path.clone(), users: Some(users) });
             verify_readable_mount(&path)?;
         } else {
@@ -1501,6 +1507,28 @@ mod tests {
         assert!(verify_readable_mount(&rx_dir).is_ok(), "0755 SquashFS root must be accepted");
         assert!(verify_readable_mount(&priv_dir).is_err(), "0700 mount must be rejected for non-root apps");
         assert!(verify_readable_mount(&grp_dir).is_err(), "0750 mount must be rejected for non-root apps");
+
+        // Simulates mount validation failing right after `Users::join` + `drop(mutex)`: dropping
+        // the `Rootfs` guard must acquire the leave mutex without deadlocking.
+        let locks = dir.join(".locks");
+        fs::create_dir_all(&locks).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let locks_clone = locks.clone();
+        let priv_clone = priv_dir.clone();
+        std::thread::spawn(move || {
+            let res: Result<Rootfs, String> = (|| {
+                let (users, _first, mutex) = Users::join(&locks_clone, "dev.example.priv").map_err(at(&locks_clone))?;
+                drop(mutex);
+                let rootfs = Rootfs { path: priv_clone, users };
+                verify_readable_mount(&rootfs.path)?;
+                Ok(rootfs)
+            })();
+            let _ = tx.send(res.is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).expect("validation rejection must not deadlock"),
+            true
+        );
 
         // Restore write bit before remove_dir_all on macOS/Linux.
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();

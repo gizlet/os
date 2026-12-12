@@ -1684,16 +1684,16 @@ def check_uinput_broker(console):
         console,
         f"gizlet run {USER_A} 'perl /tmp/uinput-e2e.pl'; "
         "rm -f /tmp/uinput-e2e.pl; "
-        "find /run/gizlet/uinput -maxdepth 1 -name '*.sock' | wc -l; "
-        "grep -rl '^gizlet-e2e-kbd$' /sys/class/input/event*/device/name 2>/dev/null | wc -l",
+        "echo uinput-socks=$(find /run/gizlet/uinput -maxdepth 1 -name '*.sock' | wc -l); "
+        "echo uinput-devs=$(grep -rl '^gizlet-e2e-kbd$' /sys/class/input/event*/device/name 2>/dev/null | wc -l)",
         b"uinput-sock-perms-ok",
         b"uinput-eacces",
         b"uinput-create-ok",
         b"uinput-evdev-ok",
         b"uinput-events-ok",
         b"uinput-gone-ok",
-        b"0",
-        b"0",
+        b"uinput-socks=0",
+        b"uinput-devs=0",
     )
 
 
