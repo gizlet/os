@@ -454,8 +454,10 @@ def check_remote(console):
                     "(umask 077 && printf 'authorization: Bearer qemu-test\\n' > /data/device/store/session) && "
                     "printf '%s' '{\"origin\":\"https://gizlet.io\",\"name\":\"Tester\",\"email\":\"tester@example.com\",\"user_id\":\"u-qemu\"}' "
                     "> /data/device/store/account.json && bun /tmp/lan-tickets.js init")
-    expect_lines(console, "gizlet remote on; for i in $(seq 30); do systemctl -q is-active gizlet-remote.service && "
-                          "[ -s /run/gizlet/remote.json ] && break; sleep 1; done; systemctl is-active gizlet-remote.service; "
+    # The service writes its status before publishing DNS-SD. Wait for both before checking the announcement.
+    console.command("gizlet remote on")
+    expect_lines(console, "timeout 90 sh -c 'until [ -s /run/gizlet/remote.json ] && [ -s /run/systemd/dnssd/gizlet.dnssd ]; "
+                          "do sleep 1; done' && systemctl is-active gizlet-remote.service; "
                           "cat /data/device/settings/remote.json; echo; "
                           "gizlet remote | grep -x -e 'account: Tester' -e 'address: http://10.0.2.15'; "
                           "grep -c -e '^Type=_gizlet._tcp$' -e '^Port=443$' -e '^TxtText=v=1 k=[0-9a-f]\\{16\\}$' /run/systemd/dnssd/gizlet.dnssd",
@@ -1720,11 +1722,14 @@ def check_layout_fixed(console):
                  b"755", b"755", b"711", b"711", b"700", b"1000:1000 2770", b"1000:1000 2770", b"1000:1000 660", b"1",
                  b"old-save", b"nobody-save", b"0", b"root-file", b"saves-writable")
     # Saves an uninstalled app left got a user too, down to every file, for when it is installed again.
-    expect_lines(console, f"uid=$(bun -e 'console.log((await Bun.file(\"/data/device/settings/uids.json\").json()).ids[\"{GONE}\"])'); "
-                          f"test \"$uid\" -ge 20000 && test \"$(stat -c %u /run/gizlet/profile/apps/{GONE}/deep/save)\" = \"$uid\" && "
-                          f"test \"$(stat -c %u /run/gizlet/profile/apps/{GONE}/deep)\" = \"$uid\" && echo kept-saves-owned; "
-                          f"rm -r /run/gizlet/profile/apps/{GONE}",
-                 b"kept-saves-owned")
+    status, users = guest_json(console, "cat /data/device/settings/uids.json", timeout=console.timeout)
+    assert status == 0, "could not read the boot UID map"
+    uid = users["ids"][GONE]
+    assert isinstance(uid, int) and uid >= 20000, (GONE, uid)
+    saved = f"/run/gizlet/profile/apps/{GONE}"
+    owner = str(uid).encode()
+    expect_lines(console, f"stat -c %u {saved}/deep/save {saved}/deep", owner, owner)
+    console.command(f"rm -r {saved}")
     console.command(f"gizlet uninstall {USER_C} >/dev/null && gizlet uninstall {USER_A} >/dev/null && gizlet uninstall {USER_B} >/dev/null")
     print("a card laid out before apps ran without root is fixed at boot: package folders, a user for an app "
           "installed without one, root's and nobody's saves down to every file, and the home")
