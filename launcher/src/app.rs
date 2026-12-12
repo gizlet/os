@@ -6960,7 +6960,7 @@ impl App {
     /// An installed gizlet's update channel: each channel with the version it offers, A choosing
     /// one, then what the Store offers on the one followed, as checked once it was chosen.
     fn channel_items(&self, items: &mut Vec<Item>, package: &apps::App, origin: &gizlet_launcher::store::Origin) {
-        use gizlet_launcher::store::{Channel, Channels};
+        use gizlet_launcher::store::{keeps_dev_notice, Channel, Channels};
         let l = self.lang();
         let id = package.id();
         items.push(Item::section(T::UpdateChannel.get(l)));
@@ -6992,7 +6992,7 @@ impl App {
             let label = if status.is_downgrade() { T::StoreBackToStableTo } else { T::StoreUpdateTo };
             items.push(Item::new(ItemId::PackageUpdate(id.into()), label.fmt(l, &[version]), ItemValue::Button));
         } else if status.status == "current" {
-            let keeps_dev = origin.channel == Channel::Stable && Channel::of(&package.manifest.version) == Channel::Dev;
+            let keeps_dev = keeps_dev_notice(origin.channel, channels);
             items.push(Item::notice(T::get(if keeps_dev { T::ChannelKeepsDev } else { T::ChannelLatest }, l), ""));
         }
     }
