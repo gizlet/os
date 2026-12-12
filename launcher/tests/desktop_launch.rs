@@ -29,7 +29,7 @@ fn place(root: &std::path::Path, id: &str, extra: serde_json::Value) {
     manifest.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     fs::write(app.join(gizlet_launcher::apps::MANIFEST), manifest.to_string()).unwrap();
     let entry = app.join("hello");
-    fs::write(&entry, "#!/bin/sh\nprintf '%s\\n' \"$GIZLET_APP_ID\" \"$GIZLET_SAVE_DIR\"\n").unwrap();
+    fs::write(&entry, "#!/bin/sh\ntest -d \"$GIZLET_SHARED_DIR\" && test \"$GIZLET_SHARED_DIR\" = \"$GIZLET_PREFIX/device/shared/$GIZLET_APP_ID\" || exit 1\nprintf '%s\\n' \"$GIZLET_APP_ID\" \"$GIZLET_SAVE_DIR\"\n").unwrap();
     fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -301,12 +301,15 @@ fn shelf_worker_runs_app() {
         assert_eq!(String::from_utf8(child.stdout).unwrap(), format!("{id}\n{}\n", saves.display()));
         assert!(saves.is_dir());
     }
+    let shared = root.0.join("device/shared/dev.gizlet.desktop-test");
+    fs::write(shared.join("media"), "kept").unwrap();
     // Another profile runs the same installed app with its own save folder.
     let first = current_profile(&root.0);
     cli(&root.0, &["profile", "create", "Ann"]);
     assert!(cli(&root.0, &["profile", "switch", "Ann"]).contains("switched to Ann"));
     let ann = current_profile(&root.0);
     assert_ne!(ann, first);
+    assert_eq!(fs::read(shared.join("media")).unwrap(), b"kept");
     let id = "dev.gizlet.desktop-test";
     let child = run(&root.0, id);
     assert_eq!(String::from_utf8(child.stdout).unwrap(), format!("{id}\n{}\n", ann.join("apps").join(id).display()));

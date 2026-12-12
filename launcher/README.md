@@ -127,7 +127,7 @@ The installer accepts stored or deflated entries with canonical relative names. 
 | `/run/gizlet/profile/apps/<id>/` | The app's own files in the current profile, kept across updates and uninstalls |
 | `/run/gizlet/profile/launcher/recent.ini` | When each app last ran in the current profile, for the shelf's order |
 
-An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR` (its folder in the current profile), `GIZLET_LANG` (`zh-CN` or `en`, from the profile's language) and `GIZLET_SWAP_AB` (`1` or `0`). A dynamically linked entry runs through Gizlet runtime 1's `gizlet-run`, so it gets the runtime's glibc, raylib and Mesa; scripts and static executables run as they are.
+An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR` (its folder in the current profile), `GIZLET_SHARED_DIR` (its content shared between profiles), `GIZLET_LANG` (`zh-CN` or `en`, from the profile's language) and `GIZLET_SWAP_AB` (`1` or `0`). A dynamically linked entry runs through Gizlet runtime 1's `gizlet-run`, so it gets the runtime's glibc, raylib and Mesa; scripts and static executables run as they are.
 
 ### Users and permissions
 
@@ -519,6 +519,18 @@ Apps talk to the service on `/run/gizlet/app.sock` through their framework: Runt
 | `other-audio on\|off` | Another app or service plays |
 
 The service knows a connection by its cgroup. Sound mixes: the default ALSA device is a `dmix` on the speaker or headphones, and a Bluetooth speaker gets a mix bridged by `alsaloop` (see the board's README). [Sessions](src/system_ui/sessions.rs) · [Supervisor](src/supervise.rs)
+
+## Background downloads
+
+Each native or runner app owns `/data/device/shared/<app-id>/` (0700). Public media can use this directory across profiles. Updates, uninstall and profile deletion leave it intact. Keep personal information in the profile. The Storage page lists shared content including that of removed apps. Confirming a clear cancels the app's shared downloads and removes the shared data across profiles. Personal saves remain. Administrators can use `gizlet shared usage [ID] --json` and `gizlet shared clear ID --yes`.
+
+Apps can use `gizlet shared migrate PATH --json` for a public directory within their current save. The broker resolves the physical profile on `/data` so it can rename across the bind mount boundary. It moves to the same relative path in the shared folder when absent. When the destination already exists, the response's `import` gives the relative location of the old directory to merge. Retry after interruption. A null `import` needs no merge.
+
+`gizlet download capabilities --json` reports protocol version 1 on the handheld. Submit a manifest via `gizlet download submit - --json` on stdin. The [broker](src/broker.rs) supplies the app identity and restricts status, list, watch and cancel to that app's visible jobs. The worker socket `/run/gizlet-downloads.sock` and `/data/device/downloads/` are root-only. The [queue](src/downloads/queue.rs) persists a job and manifest before acknowledging its `job_id`. It deduplicates unfinished requests by app, scope, key and, for personal downloads, submitting profile. `gizlet service boot` resumes unfinished jobs. The systemd socket activates a single low-priority worker that exits after 30 seconds idle.
+
+A manifest contains `dedup_key`, `label`, `scope` (`shared` by default or `save`), relative `dest` and `kind`. A `file` provides `url` (HTTPS), `size` and `sha256`. A `bundle` provides `files` with these fields plus `name`, and optionally a `stamp` with `name` and string `content`. An `archive` uses `format` of `tar.gz`, an optional `pack` source, and `items` with `dir`, `files` and optional `stamp` for each verified unit. See [validation and limits](src/downloads/engine/spec.rs). Individual URLs repair missing units. The [worker](src/downloads/engine.rs) stages on the data partition, verifies contents and publishes complete files or directories. The FN menu shows progress and allows cancellation. The background power lease allows screen-off transfers within the existing low battery policy.
+
+Read `gizlet download watch --json` on a background thread for one snapshot per line. `list --json` gives a single snapshot with `active`, `waiting`, `history` and `recent_failures`. Read `status ID --json` for one job or `cancel ID` to stop it. Completed items survive cancellation. Use a local downloader on older releases.
 
 ## Printing
 

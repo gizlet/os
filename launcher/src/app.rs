@@ -445,6 +445,7 @@ pub enum ItemId {
     PackageStorePage(String),
     /// Asks before uninstalling the app or service with this ID.
     PackageUninstall(String),
+    ClearShared(String),
     /// Makes the Store follow this channel for the installed gizlet with this ID.
     PackageChannel(String, gizlet_launcher::store::Channel),
     /// Installs the update the Store offers for the gizlet with this ID.
@@ -585,6 +586,7 @@ pub enum DialogAction {
     StoreRemove { repo: String, id: String, name: String },
     ProfileSwitch(String),
     ProfileDelete(String),
+    ClearShared(String),
     PrinterTestPage(String),
     PrinterDefault(String),
     /// Asks to remove the printer, then to [`DialogAction::PrinterRemove`].
@@ -1406,6 +1408,9 @@ pub struct App {
     pub apps: Vec<apps::App>,
     /// Installed runtime packages and disk usage for Settings -> Storage.
     pub runtimes: Vec<apps::RuntimeUsage>,
+    shared_usage: Vec<(String, u64)>,
+    shared_scan: Option<Receiver<Result<Vec<(String, u64)>, String>>>,
+    shared_open: bool,
     /// Selected platform filter tab in the Games view.
     pub games_platform: PlatformFilter,
     pub home_tile: usize,
@@ -1712,6 +1717,9 @@ impl App {
             home_button: HomeButton::ALL.iter().position(|button| *button == HomeButton::Settings).unwrap(),
             apps,
             runtimes,
+            shared_usage: Vec::new(),
+            shared_scan: None,
+            shared_open: false,
             games_platform: PlatformFilter::All,
             home_tile: 0,
             grid_tile: 0,
@@ -2632,6 +2640,8 @@ impl App {
         let before = self.place();
         let keep = self.handle_input(input, dt);
         self.hear(&before, input);
+        #[cfg(unix)]
+        self.poll_shared_storage();
         let next_tier = if self.page() == Page::Settings { PollTier::Settings } else { PollTier::Idle };
         if next_tier != self.poll_tier {
             self.poll_tier = next_tier;
@@ -5536,6 +5546,12 @@ impl App {
                     self.store_job_result(result);
                 }
             }
+            ItemId::ClearShared(id) => {
+                if self.kids || self.shared_scan.is_some() { return; }
+                let title = format!("{}\n{id}", self.t(T::SharedConfirm));
+                let buttons = vec![(self.t(T::Cancel).into(), DialogAction::Close), (self.t(T::SharedClear).into(), DialogAction::ClearShared(id.clone()))];
+                self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+            }
             ItemId::PackageUninstall(id) => {
                 let installed = self.apps.iter().chain(self.installed_services().iter().map(|service| &service.package))
                     .find(|package| package.id() == id);
@@ -5883,6 +5899,10 @@ impl App {
                         DialogAction::StoreRemove { repo, id, name } => {
                             let result = self.store.remove(&repo, &id, &name);
                             self.store_job_result(result);
+                        }
+                        DialogAction::ClearShared(id) => {
+                            #[cfg(unix)]
+                            self.scan_shared_storage(Some(id));
                         }
                         DialogAction::ProfileSwitch(id) => self.switch_profile(id, None),
                         DialogAction::ProfileDelete(id) => {
@@ -6697,6 +6717,14 @@ impl App {
                     items.push(Item::info(t(primary), t(T::StorageUnavailable)));
                 }
                 self.runtime_storage_items(&mut items);
+                if !self.kids && self.shared_usage.iter().any(|(_, size)| *size > 0) {
+                    items.push(Item::section(t(T::StorageShared)));
+                    for (id, bytes) in &self.shared_usage {
+                        if *bytes == 0 { continue; }
+                        let label = self.apps.iter().find(|app| app.id() == id).map_or(id.as_str(), |app| app.manifest.name_for(self.lang_code()));
+                        items.push(Item::new(ItemId::ClearShared(id.clone()), format!("{} · {} · {}", label, human_size(*bytes), t(T::SharedClear)), ItemValue::Button));
+                    }
+                }
             }
             Category::System => {
                 self.update_items(&mut items);
@@ -6821,6 +6849,38 @@ impl App {
             format!("{} / {}", human_size(storage.used), human_size(storage.total)),
         ));
         items.push(Item::info(self.t(T::StorageAvailable), human_size(storage.available)));
+    }
+
+    #[cfg(unix)]
+    fn scan_shared_storage(&mut self, clear: Option<String>) {
+        if self.shared_scan.is_some() || self.kids { return; }
+        let prefix = self.prefix.clone();
+        let (tx, rx) = mpsc::channel();
+        self.shared_scan = Some(rx);
+        std::thread::spawn(move || {
+            let library = Library::new(prefix);
+            let result = (|| {
+                if let Some(id) = clear { gizlet_launcher::downloads::clear(&library, &id)?; }
+                gizlet_launcher::downloads::usage(&library, None).map_err(|e| e.to_string())
+            })();
+            let _ = tx.send(result);
+        });
+    }
+
+    #[cfg(unix)]
+    fn poll_shared_storage(&mut self) {
+        let open = !self.kids && self.page() == Page::Settings && self.focused_category() == Category::Storage;
+        if open && !self.shared_open { self.scan_shared_storage(None); }
+        self.shared_open = open;
+        if let Some(rx) = &self.shared_scan {
+            match rx.try_recv() {
+                Ok(Ok(rows)) => self.shared_usage = rows,
+                Ok(Err(e)) => self.toast(e),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(_) => self.toast(self.t(T::StorageUnavailable)),
+            }
+            self.shared_scan = None;
+        }
     }
 
     fn runtime_storage_items(&self, items: &mut Vec<Item>) {

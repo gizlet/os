@@ -49,6 +49,9 @@ const LABEL_W_ZH: f32 = 72.0;
 const LABEL_W_EN: f32 = 96.0;
 const VALUE_W: f32 = 28.0;
 const BAR_H: f32 = 6.0;
+/// Two text lines over a full-width progress track.
+const DOWNLOAD_H: f32 = 62.0;
+const DOWNLOAD_FILL: Paint = 0xff2a_a4f8;
 /// The now-playing row: 2 margin above and below an 84-high box.
 const NP_H: f32 = 84.0;
 const NP_MARGIN: f32 = 2.0;
@@ -228,7 +231,7 @@ impl Layout {
             .map(|&row| {
                 let rect = match row {
                     Row::NowPlaying => f.rect(cx, y + NP_MARGIN, cw, NP_H),
-                    _ => f.rect(cx, y, cw, ROW_H),
+                    _ => f.rect(cx, y, cw, row_height(row)),
                 };
                 y += row_height(row);
                 (row, rect)
@@ -249,6 +252,7 @@ impl Layout {
 fn row_height(row: Row) -> f32 {
     match row {
         Row::NowPlaying => NP_H + 2.0 * NP_MARGIN,
+        Row::Download => DOWNLOAD_H,
         _ => ROW_H,
     }
 }
@@ -323,6 +327,7 @@ impl Renderer {
                     let label = if ctx.zh { "音乐音量" } else { "Music Volume" };
                     self.slider(canvas, &layout, rect, ctx, icon::MUSIC_NOTE, label, Some(ctx.music_volume), false);
                 }
+                Row::Download => self.download(canvas, &layout, rect, ctx, menu.confirming_switch()),
                 Row::Volume => {
                     let glyph = if ctx.muted { icon::SPEAKER_X } else { icon::SPEAKER_HIGH };
                     let label = if ctx.zh { "整体音量" } else { "Volume" };
@@ -334,7 +339,7 @@ impl Renderer {
                 }
             }
         }
-        self.footer(&layout, ctx, canvas);
+        self.footer(&layout, ctx, menu, canvas);
     }
 
     /// Copies the scrim, the panel and its dividers in, drawing them first if the layout changed.
@@ -485,13 +490,55 @@ impl Renderer {
         }
     }
 
-    fn footer(&mut self, layout: &Layout, ctx: &Context, canvas: &mut Canvas) {
+    fn download(&mut self, canvas: &mut Canvas, layout: &Layout, rect: Rect, ctx: &Context, confirm: bool) {
+        let Some(job) = &ctx.download else { return };
         let s = layout.scale;
-        let hints: [(&str, &str); 4] = if ctx.zh {
-            [("A", "确定"), ("B", "关闭"), ("FN", "关闭"), ("◀ ▶", "调节")]
+        let x0 = rect.x0 + ROW_PAD * s;
+        let x1 = rect.x1 - ROW_PAD * s;
+        let title_y = rect.y0 + 16.0 * s;
+        let width = job.percent.map_or(0.0, |pct| {
+            self.text(canvas, Font::bold(14.0 * s), &format!("{pct}%"), At::right(x1, title_y, 48.0 * s), TEXT) + 8.0 * s
+        });
+        self.text(canvas, Font::bold(14.0 * s), &job.title, At::left(x0, title_y, x1 - x0 - width), TEXT);
+        let prompt;
+        let (detail, color) = if confirm {
+            let n = ctx.supervisors.iter().rev().take_while(|(_, id, _)| *id != job.app_id).count();
+            prompt = match (ctx.zh, n) {
+                (true, 1) => "退出当前应用并切换？未保存的进度可能丢失。".into(),
+                (true, _) => format!("退出 {n} 个应用并切换？未保存的进度可能丢失。"),
+                (false, 1) => "Quit and switch? Unsaved progress may be lost.".into(),
+                (false, _) => format!("Quit {n} apps? Unsaved progress may be lost."),
+            };
+            (prompt.as_str(), ACCENT)
         } else {
-            [("A", "OK"), ("B", "Close"), ("FN", "Close"), ("◀ ▶", "Adjust")]
+            (job.detail.as_str(), TEXT_DIM)
         };
+        self.text(canvas, Font::regular(12.0 * s), detail, At::left(x0, rect.y0 + 34.0 * s, x1 - x0), color);
+        let bar = Rect { x0, y0: rect.y1 - (ROW_PAD + BAR_H) * s, x1, y1: rect.y1 - ROW_PAD * s };
+        fill_rrect(canvas, bar, BAR_H * s * 0.5, TRACK);
+        if let Some(pct) = job.percent.filter(|&p| p > 0) {
+            let end = x0 + bar.w() * f32::from(pct) / 100.0;
+            fill_rrect(canvas, Rect { x1: end, ..bar }, BAR_H * s * 0.5, DOWNLOAD_FILL);
+        }
+    }
+
+    fn footer(&mut self, layout: &Layout, ctx: &Context, menu: &Menu, canvas: &mut Canvas) {
+        let s = layout.scale;
+        let hints: &[(&str, &str)] = match (menu.row(), menu.confirming_switch(), ctx.zh) {
+            (Row::Download, true, true) => &[("A", "退出并切换"), ("B", "返回")],
+            (Row::Download, true, false) => &[("A", "Quit and switch"), ("B", "Back")],
+            (Row::Download, false, true) => &[("A", "打开应用"), ("X", "取消下载"), ("B", "关闭")],
+            (Row::Download, false, false) => &[("A", "Open app"), ("X", "Cancel download"), ("B", "Close")],
+            (_, _, true) => &[("A", "确定"), ("B", "关闭"), ("FN", "关闭"), ("◀ ▶", "调节")],
+            (_, _, false) => &[("A", "OK"), ("B", "Close"), ("FN", "Close"), ("◀ ▶", "Adjust")],
+        };
+        let hints: Vec<_> = hints.iter().copied().filter(|(key, _)| {
+            menu.row() != Row::Download || ctx.download.as_ref().is_some_and(|d| match *key {
+                "A" => d.installed,
+                "X" => !d.cancelling,
+                _ => true,
+            })
+        }).collect();
         let (key_font, label_font) = (Font::bold(10.0 * s), Font::regular(11.5 * s));
         let widths: Vec<(f32, f32)> =
             hints.iter().map(|(key, label)| (self.measure(key_font, key) + 2.0 * KEYCAP_PAD * s, self.measure(label_font, label))).collect();
@@ -1154,7 +1201,7 @@ fn normal_cdf(x: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::menu::tests::{game_with_music, launcher_empty, live_in_front, session};
+    use super::super::menu::tests::{downloading, game_with_music, launcher_empty, live_in_front, session};
     use super::super::menu::Input;
     use super::*;
 
@@ -1265,6 +1312,29 @@ mod tests {
         menu.input(&ctx, Input::Down);
         let canvas = render(&mut renderer, &menu, &ctx, (1024, 768));
         assert!((0..4).all(|i| pixel(&canvas, button_x(i as f32), buttons_cy) != SELECTED));
+    }
+
+    #[test]
+    fn downloading_fits_the_full_menu_and_fills_to_the_reported_percent() {
+        let mut ctx = live_in_front();
+        ctx.download = Some(downloading());
+        let mut menu = Menu::open(&ctx);
+        for _ in 0..5 {
+            menu.input(&ctx, Input::Down);
+        }
+        assert_eq!(menu.row(), Row::Download);
+        for (w, h) in SIZES {
+            let layout = Layout::new(&ctx.rows(), w, h);
+            assert!(layout.panel.y0 >= 0.0 && layout.panel.y1 <= h as f32);
+            assert!(layout.rows.windows(2).all(|rows| rows[0].1.y1 <= rows[1].1.y0));
+            let r = layout.rows[menu.focus()].1;
+            let canvas = render(&mut Renderer::with_fonts(None), &menu, &ctx, (w, h));
+            let pad = ROW_PAD * layout.scale;
+            let y = r.y1 - pad - BAR_H * layout.scale * 0.5;
+            let at = |t| pixel(&canvas, r.x0 + pad + (r.w() - 2.0 * pad) * t, y);
+            assert_eq!(at(0.60), DOWNLOAD_FILL);
+            assert_ne!(at(0.64), DOWNLOAD_FILL);
+        }
     }
 
     #[test]
@@ -1436,7 +1506,16 @@ mod tests {
         paused.muted = true;
         paused.brightness = Some(100);
 
+        let mut full = live.clone();
+        let mut job = downloading();
+        job.detail = "Downloading · 18 / 30 · 1 queued".into();
+        full.download = Some(job);
+        full.supervisors.push((1, "io.gizlet.live".into(), 11));
+        let home = Context { zh: true, download: Some(downloading()), volume: Some(65), brightness: Some(80), ..launcher_empty() };
         for (name, ctx, downs) in [
+            ("downloads", &home, 0),
+            ("downloads-full", &full, 5),
+            ("downloads-switch", &full, 5),
             ("game-music", &game, 0),
             ("game-music-np", &game, 2),
             ("live-front-en", &live, 1),
@@ -1446,6 +1525,9 @@ mod tests {
             let mut menu = Menu::open(ctx);
             for _ in 0..downs {
                 menu.input(ctx, Input::Down);
+            }
+            if name == "downloads-switch" {
+                menu.input(ctx, Input::A);
             }
             for (w, h) in SIZES {
                 let mut canvas = Canvas::new(w, h);

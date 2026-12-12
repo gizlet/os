@@ -448,7 +448,7 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, layout: &RowLayout, x: f32,
             }
         }
         ItemValue::Button => {
-            let c = if matches!(item.id, ItemId::WifiDisconnect | ItemId::PackageUninstall(_) | ItemId::CastDisconnect) {
+            let c = if matches!(item.id, ItemId::WifiDisconnect | ItemId::PackageUninstall(_) | ItemId::ClearShared(_) | ItemId::CastDisconnect) {
                 pal.error
             } else {
                 pal.primary

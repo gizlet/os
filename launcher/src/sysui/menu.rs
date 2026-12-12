@@ -5,6 +5,7 @@
 // Only the Gizlet OS service drives the menu; desktop builds compile it for its tests.
 #![cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
 
+use super::download::{Download, Foreground};
 use gizlet_launcher::system_ui::proto::{Command, Commands};
 use std::path::PathBuf;
 
@@ -35,6 +36,8 @@ pub struct NowPlaying {
 pub struct Context {
     /// The innermost foreground app's name; none on the Launcher.
     pub foreground: Option<String>,
+    pub supervisors: Foreground,
+    pub download: Option<Download>,
     /// 「回主页，继续播放」 is offered: the outermost foreground app declares
     /// background audio, its session plays, and the profile is not a child's.
     pub can_home: bool,
@@ -66,6 +69,8 @@ pub enum Row {
     NowPlaying,
     /// 音乐音量: the session app's own volume. With a session.
     MusicVolume,
+    /// 后台下载: the current download or the first visible queued job.
+    Download,
     /// 整体音量. Always; disabled without a mixer.
     #[default]
     Volume,
@@ -99,6 +104,7 @@ impl Context {
             (Row::Exit, app),
             (Row::NowPlaying, session),
             (Row::MusicVolume, session),
+            (Row::Download, self.download.is_some()),
             (Row::Volume, true),
             (Row::Brightness, true),
         ]
@@ -123,12 +129,14 @@ impl Context {
         .collect()
     }
 
-    /// The row the focus starts on: 继续 over an app, else 正在播放, else 整体音量.
+    /// Start on Continue over an app, otherwise the first active row.
     fn first_row(&self) -> Row {
         if self.foreground.is_some() {
             Row::Continue
         } else if self.now_playing.is_some() {
             Row::NowPlaying
+        } else if self.download.is_some() {
+            Row::Download
         } else {
             Row::Volume
         }
@@ -144,6 +152,7 @@ pub enum Input {
     Right,
     A,
     B,
+    X,
 }
 
 /// What a press asks the service to do.
@@ -163,6 +172,8 @@ pub enum Action {
     Command(Command),
     /// Bring the now-playing app forward (on the Launcher, for an app in the background).
     Open,
+    OpenDownload(String),
+    CancelDownload(String),
     /// The now-playing app's music volume, 0–100.
     MusicVolume(u8),
     /// Change the system volume by this many 5 % steps.
@@ -190,6 +201,9 @@ pub struct Menu {
     buttons: Vec<Button>,
     /// The session the buttons belong to: another one starts again on ⏯.
     session: Option<String>,
+    /// Switching out of a game needs a second A. Consent is only for the
+    /// displayed download and foreground stack, never their replacements.
+    confirm: Option<(String, Foreground)>,
 }
 
 impl Menu {
@@ -202,6 +216,11 @@ impl Menu {
 
     /// Follows a change of the context (a row appears or goes), keeping the focus on the same row.
     pub fn refresh(&mut self, ctx: &Context) {
+        if let Some((id, supervisors)) = &self.confirm {
+            if ctx.download.as_ref().is_none_or(|d| d.id != *id || !d.installed) || ctx.supervisors != *supervisors {
+                self.confirm = None;
+            }
+        }
         let rows = ctx.rows();
         if rows != self.rows {
             // The focused row, or else the first one after it (then before it) that is still there.
@@ -231,6 +250,10 @@ impl Menu {
     /// Handles a press.
     pub fn input(&mut self, ctx: &Context, input: Input) -> Action {
         self.refresh(ctx);
+        if self.confirm.is_some() && input != Input::A {
+            self.confirm = None;
+            return Action::Redraw;
+        }
         let n = self.rows.len();
         match input {
             Input::Up => self.move_to((self.focus + n - 1) % n),
@@ -239,7 +262,14 @@ impl Menu {
             Input::Right => self.adjust(ctx, 1),
             Input::A => self.activate(ctx),
             Input::B => Action::Close,
+            Input::X if self.row == Row::Download => ctx.download.as_ref().filter(|d| !d.cancelling)
+                .map_or(Action::None, |d| Action::CancelDownload(d.id.clone())),
+            Input::X => Action::None,
         }
+    }
+
+    pub fn confirming_switch(&self) -> bool {
+        self.confirm.is_some()
     }
 
     pub fn focus(&self) -> usize {
@@ -302,7 +332,7 @@ impl Menu {
                     Action::Brightness(next as u8)
                 }
             }
-            Row::Continue | Row::Home | Row::Exit => Action::None,
+            Row::Continue | Row::Home | Row::Exit | Row::Download => Action::None,
         }
     }
 
@@ -321,6 +351,20 @@ impl Menu {
                     Some(Button::Open) => Action::Open,
                     None => Action::None,
                 }
+            }
+            Row::Download => {
+                let Some(job) = &ctx.download else { return Action::None };
+                if ctx.supervisors.last().is_some_and(|(_, id, _)| *id == job.app_id) {
+                    return Action::Close;
+                }
+                if !job.installed {
+                    return Action::None;
+                }
+                if !ctx.supervisors.is_empty() && self.confirm.take().is_none() {
+                    self.confirm = Some((job.id.clone(), ctx.supervisors.clone()));
+                    return Action::Redraw;
+                }
+                Action::OpenDownload(job.app_id.clone())
             }
             Row::MusicVolume | Row::Volume | Row::Brightness => Action::None,
         }
@@ -492,6 +536,62 @@ pub(crate) mod tests {
         for row in ctx.rows() {
             assert_eq!(at(&ctx, row).input(&ctx, Input::B), Action::Close, "{row:?}");
         }
+    }
+
+    pub(crate) fn downloading() -> Download {
+        Download {
+            id: "dl-01".into(),
+            app_id: "io.gizlet.shelf".into(),
+            title: "My Pocket Library · RAZ Level AA".into(),
+            detail: "后台下载中 · 18 / 30 · 排队 1 项".into(),
+            percent: Some(62),
+            installed: true,
+            cancelling: false,
+        }
+    }
+
+    #[test]
+    fn download_follows_the_visible_job_and_leaves_no_row_when_drained() {
+        let mut ctx = Context { download: Some(downloading()), ..launcher_empty() };
+        let mut menu = Menu::open(&ctx);
+        assert_eq!(ctx.rows(), [Row::Download, Volume, Brightness]);
+        assert_eq!(menu.row(), Row::Download);
+        assert_eq!(menu.input(&ctx, Input::A), Action::OpenDownload("io.gizlet.shelf".into()));
+        assert_eq!(menu.input(&ctx, Input::X), Action::CancelDownload("dl-01".into()));
+        ctx.download.as_mut().unwrap().cancelling = true;
+        assert_eq!(menu.input(&ctx, Input::X), Action::None);
+        ctx.download = Some(Download { id: "dl-02".into(), installed: false, ..downloading() });
+        assert_eq!(menu.input(&ctx, Input::X), Action::CancelDownload("dl-02".into()));
+        assert_eq!(menu.input(&ctx, Input::A), Action::None);
+        ctx.download = None;
+        menu.refresh(&ctx);
+        assert_eq!(ctx.rows(), [Volume, Brightness]);
+        assert_eq!(menu.row(), Volume);
+        assert_eq!(menu.input(&ctx, Input::X), Action::None);
+        ctx.download = Some(downloading());
+        menu.refresh(&ctx);
+        assert_eq!(menu.row(), Volume);
+    }
+
+    #[test]
+    fn switching_needs_consent_for_this_job_and_this_game() {
+        let mut ctx = game_with_music();
+        ctx.supervisors.push((2, "io.gizlet.game".into(), 11));
+        ctx.download = Some(downloading());
+        let mut menu = at(&ctx, Row::Download);
+        assert_eq!(menu.input(&ctx, Input::A), Action::Redraw);
+        assert!(menu.confirming_switch());
+        assert_eq!(menu.input(&ctx, Input::B), Action::Redraw);
+        assert!(!menu.confirming_switch());
+        assert_eq!(menu.input(&ctx, Input::A), Action::Redraw);
+        ctx.download.as_mut().unwrap().id = "dl-02".into();
+        assert_eq!(menu.input(&ctx, Input::A), Action::Redraw);
+        ctx.supervisors[0].2 += 1;
+        assert_eq!(menu.input(&ctx, Input::A), Action::Redraw);
+        ctx.download.as_mut().unwrap().percent = Some(89);
+        assert_eq!(menu.input(&ctx, Input::A), Action::OpenDownload("io.gizlet.shelf".into()));
+        ctx.supervisors[0].1 = "io.gizlet.shelf".into();
+        assert_eq!(menu.input(&ctx, Input::A), Action::Close);
     }
 
     #[test]
