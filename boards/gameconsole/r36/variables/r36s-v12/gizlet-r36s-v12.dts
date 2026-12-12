@@ -147,11 +147,13 @@
 };
 
 &vcc_host {
-	regulator-boot-on;
+	/delete-property/ regulator-boot-on;
 };
 
 &usb20_otg {
-	dr_mode = "host";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 };
 
 &joypad {

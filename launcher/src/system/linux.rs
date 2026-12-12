@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 const SWITCH: &str = "/usr/lib/gizlet/gizlet-switch";
+const USB_DEVICE: &str = "/usr/lib/gizlet/gizlet-usb-device";
 const SWITCH_DIR: &str = "/data/device/settings/switches";
 const SSH_PASSWORD_FILE: &str = "/data/device/settings/ssh/password";
 const TIMEZONE_FILE: &str = "/data/device/settings/timezone";
@@ -251,6 +252,7 @@ pub fn devices() -> Devices {
         wifi: Iwd::detect().map(|w| Box::new(w) as Box<dyn Wifi>),
         bluetooth: Bluez::detect().map(|b| Box::new(b) as Box<dyn Bluetooth>),
         ssh: Sshd::detect().map(|s| Box::new(s) as Box<dyn Ssh>),
+        usb_gadget: GizletUsbGadget::detect().map(|g| Box::new(g) as Box<dyn UsbGadget>),
         clock: GizletClock::detect().map(|c| Box::new(c) as Box<dyn Clock>),
         host: GizletHost::detect().map(|h| Box::new(h) as Box<dyn Host>),
         power: LinuxPower::detect().map(|p| Box::new(p) as Box<dyn Power>),
@@ -1393,6 +1395,88 @@ impl Ssh for Sshd {
 
     fn set_password(&mut self, password: &str) -> Result<(), String> {
         run(SWITCH, &["ssh-password", password]).map(|_| ())
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct UsbDeviceStatusJson {
+    available: bool,
+    mode: String,
+    #[serde(default)]
+    iface: Option<String>,
+    #[serde(default)]
+    udc_state: Option<String>,
+    #[serde(default)]
+    cable_connected: bool,
+    #[serde(default)]
+    ipv4: Option<String>,
+    #[serde(default)]
+    ipv6_ll: Option<String>,
+}
+
+struct GizletUsbGadget;
+
+impl GizletUsbGadget {
+    fn detect() -> Result<GizletUsbGadget, Missing> {
+        if !Path::new(USB_DEVICE).exists() {
+            return Err(Missing::NoHardware);
+        }
+        let out = run(USB_DEVICE, &["status"]).map_err(Missing::Error)?;
+        let parsed: UsbDeviceStatusJson = serde_json::from_str(out.trim()).map_err(|e| Missing::Error(e.to_string()))?;
+        if !parsed.available {
+            return Err(Missing::NoHardware);
+        }
+        Ok(GizletUsbGadget)
+    }
+}
+
+impl UsbGadget for GizletUsbGadget {
+    fn state(&mut self) -> Result<UsbDeviceState, String> {
+        if Path::new("/run/gizlet/usb-device/awaiting-unplug").exists() {
+            let _ = run(USB_DEVICE, &["poll-unplug"]);
+        }
+        let out = run(USB_DEVICE, &["status"])?;
+        let parsed: UsbDeviceStatusJson = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
+        let mode = match parsed.mode.as_str() {
+            "device" => UsbDeviceMode::Device,
+            "awaiting_unplug" => UsbDeviceMode::AwaitingUnplug,
+            _ => UsbDeviceMode::Host,
+        };
+        let relay = gizlet_launcher::usb_relay::read_status().filter(|r| r.connected);
+        Ok(UsbDeviceState {
+            mode,
+            iface: parsed.iface,
+            udc_state: parsed.udc_state,
+            cable_connected: parsed.cable_connected,
+            ipv4: parsed.ipv4,
+            ipv6_ll: parsed.ipv6_ll,
+            relay_host: relay.as_ref().map(|r| r.host.clone()),
+            relay_sharing: relay.as_ref().is_some_and(|r| r.sharing),
+        })
+    }
+
+    fn set(&mut self, on: bool) -> Result<(), UsbGadgetError> {
+        let arg = if on { "on" } else { "off" };
+        let output = std::process::Command::new(USB_DEVICE)
+            .arg(arg)
+            .output()
+            .map_err(|e| UsbGadgetError::Message(e.to_string()))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        match output.status.code() {
+            Some(4) => Err(UsbGadgetError::CableAttached),
+            Some(3) => {
+                let name = stderr.strip_prefix("external_device_attached:").unwrap_or(&stderr).trim();
+                Err(UsbGadgetError::ExternalPeripheral(name.to_string()))
+            }
+            _ => Err(UsbGadgetError::Message(if stderr.is_empty() {
+                format!("gizlet-usb-device {arg} failed")
+            } else {
+                stderr
+            })),
+        }
     }
 }
 

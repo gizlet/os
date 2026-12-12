@@ -96,6 +96,43 @@ pub struct WifiNetwork {
     pub known: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum UsbDeviceMode {
+    #[default]
+    Host,
+    Device,
+    AwaitingUnplug,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct UsbDeviceState {
+    pub mode: UsbDeviceMode,
+    pub iface: Option<String>,
+    pub udc_state: Option<String>,
+    pub cable_connected: bool,
+    pub ipv4: Option<String>,
+    pub ipv6_ll: Option<String>,
+    pub relay_host: Option<String>,
+    pub relay_sharing: bool,
+}
+
+impl UsbDeviceState {
+    pub fn on(&self) -> bool {
+        self.mode != UsbDeviceMode::Host
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum UsbGadgetError {
+    /// Refused to return to host mode while a computer cable is still attached (VBUS safety).
+    CableAttached,
+    /// Refused to enter device mode while an external USB peripheral is attached.
+    ExternalPeripheral(String),
+    Message(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SshState {
     /// Turned on in the launcher; it starts again at boot.
@@ -169,6 +206,7 @@ pub enum Request {
     SetVolume(f32),
     Ssh(bool),
     SshPassword(String),
+    UsbDevice(bool),
     TimeZone(String),
     /// A name for the device, or an empty one to go back to the default.
     Hostname(String),
@@ -198,6 +236,7 @@ pub enum Event {
     BtGuidedNearby { result: Result<Vec<BtDevice>, String>, finished: bool },
     BtPasskey(Option<BtPasskey>),
     BtAction { address: String, result: Result<(), String> },
+    UsbDeviceError(UsbGadgetError),
     Failed(String),
 }
 
@@ -210,6 +249,7 @@ pub struct Snapshot {
     pub wifi: Result<WifiState, Missing>,
     pub bluetooth: Result<BtState, Missing>,
     pub ssh: Result<SshState, Missing>,
+    pub usb_device: Result<UsbDeviceState, Missing>,
     pub clock: Result<ClockState, Missing>,
     pub power: Vec<PowerAction>,
     pub info: Info,
@@ -284,6 +324,11 @@ pub trait Ssh: Send {
     fn set_password(&mut self, password: &str) -> Result<(), String>;
 }
 
+pub trait UsbGadget: Send {
+    fn state(&mut self) -> Result<UsbDeviceState, String>;
+    fn set(&mut self, on: bool) -> Result<(), UsbGadgetError>;
+}
+
 pub trait Power: Send {
     fn actions(&self) -> Vec<PowerAction>;
     fn run(&mut self, action: PowerAction) -> Result<(), String>;
@@ -317,6 +362,7 @@ pub struct Devices {
     pub wifi: Result<Box<dyn Wifi>, Missing>,
     pub bluetooth: Result<Box<dyn Bluetooth>, Missing>,
     pub ssh: Result<Box<dyn Ssh>, Missing>,
+    pub usb_gadget: Result<Box<dyn UsbGadget>, Missing>,
     pub clock: Result<Box<dyn Clock>, Missing>,
     /// None where the system names itself.
     pub host: Option<Box<dyn Host>>,
@@ -604,6 +650,7 @@ struct SlowDevices {
     wifi: Result<Box<dyn Wifi>, Missing>,
     bluetooth: Result<Box<dyn Bluetooth>, Missing>,
     ssh: Result<Box<dyn Ssh>, Missing>,
+    usb_gadget: Result<Box<dyn UsbGadget>, Missing>,
     clock: Result<Box<dyn Clock>, Missing>,
     host: Option<Box<dyn Host>>,
     power_actions: Vec<PowerAction>,
@@ -615,6 +662,7 @@ struct CachedHeavy {
     usb: Vec<UsbDevice>,
     usb_route: Option<UsbRouteReport>,
     ssh: Result<SshState, Missing>,
+    usb_device: Result<UsbDeviceState, Missing>,
     clock: Result<ClockState, Missing>,
     hostname: String,
     storage: Option<Storage>,
@@ -627,6 +675,7 @@ impl Default for CachedHeavy {
             usb: Vec::new(),
             usb_route: None,
             ssh: Err(Missing::NoHardware),
+            usb_device: Err(Missing::NoHardware),
             clock: Err(Missing::NoHardware),
             hostname: String::new(),
             storage: None,
@@ -672,6 +721,10 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
             Ok(s) => s.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
         },
+        usb_device: match &mut dev.usb_gadget {
+            Ok(g) => g.state().map_err(Missing::Error),
+            Err(m) => Err(m.clone()),
+        },
         clock,
         power: dev.power.as_ref().map(|p| p.actions()).unwrap_or_default(),
         info: info.clone(),
@@ -703,6 +756,13 @@ fn slow_snapshot(
         Err(m) => Err(m.clone()),
     };
     let network = if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() };
+    let usb_active = matches!(&heavy.usb_device, Ok(u) if u.on());
+    if full_heavy || !heavy.populated || usb_active {
+        heavy.usb_device = match &mut dev.usb_gadget {
+            Ok(g) => g.state().map_err(Missing::Error),
+            Err(m) => Err(m.clone()),
+        };
+    }
     if full_heavy || !heavy.populated {
         heavy.clock = match &mut dev.clock {
             Ok(c) => c.state(&network).map_err(Missing::Error),
@@ -733,6 +793,7 @@ fn slow_snapshot(
         wifi,
         bluetooth,
         ssh: heavy.ssh.clone(),
+        usb_device: heavy.usb_device.clone(),
         clock: heavy.clock.clone(),
         power: dev.power_actions.clone(),
         info: info.clone(),
@@ -832,6 +893,7 @@ fn start_workers_tagged(
         wifi: dev.wifi,
         bluetooth: dev.bluetooth,
         ssh: dev.ssh,
+        usb_gadget: dev.usb_gadget,
         clock: dev.clock,
         host: dev.host,
         power_actions,
@@ -1139,6 +1201,14 @@ fn slow_worker(
                     full_heavy = true;
                     match &mut dev.ssh {
                         Ok(s) => failed(s.set_password(&password)),
+                        Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
+                    }
+                }
+                Request::UsbDevice(on) => {
+                    refresh = true;
+                    full_heavy = true;
+                    match &mut dev.usb_gadget {
+                        Ok(g) => g.set(on).err().map(|e| WorkerEvent::plain(Event::UsbDeviceError(e))),
                         Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
                 }

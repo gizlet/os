@@ -72,6 +72,7 @@ pub fn devices() -> Devices {
         wifi: Ok(Box::new(FakeWifi { on: true, connected: Some("Gizlet Lab".into()), known: vec!["Gizlet Lab".into()] })),
         bluetooth: Ok(Box::new(FakeBluetooth::new())),
         ssh: Ok(Box::new(FakeSsh { on: false, password: None })),
+        usb_gadget: Ok(Box::new(FakeUsbGadget { mode: UsbDeviceMode::Host })),
         clock: Ok(Box::new(FakeClock { zone: "Asia/Shanghai".into(), automatic: true })),
         host: Some(Box::new(FakeHost { name: None })),
         power: Some(Box::new(FakePower)),
@@ -460,6 +461,31 @@ impl Ssh for FakeSsh {
     }
     fn set_password(&mut self, password: &str) -> Result<(), String> {
         self.password = Some(password.into());
+        Ok(())
+    }
+}
+
+struct FakeUsbGadget {
+    mode: UsbDeviceMode,
+}
+
+impl UsbGadget for FakeUsbGadget {
+    fn state(&mut self) -> Result<UsbDeviceState, String> {
+        let active = self.mode == UsbDeviceMode::Device;
+        Ok(UsbDeviceState {
+            mode: self.mode,
+            iface: active.then(|| "usb0".into()),
+            udc_state: active.then(|| "configured".into()),
+            cable_connected: active,
+            ipv4: active.then(|| "169.254.42.10".into()),
+            ipv6_ll: active.then(|| "fe80::2".into()),
+            relay_host: active.then(|| "Simulated MacBook".into()),
+            relay_sharing: active,
+        })
+    }
+
+    fn set(&mut self, on: bool) -> Result<(), UsbGadgetError> {
+        self.mode = if on { UsbDeviceMode::Device } else { UsbDeviceMode::Host };
         Ok(())
     }
 }

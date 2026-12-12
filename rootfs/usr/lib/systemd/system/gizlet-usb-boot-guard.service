@@ -1,0 +1,11 @@
+[Unit]
+Description=Gizlet USB OTG boot VBUS guard
+After=systemd-udev-trigger.service
+Before=gizlet-switches.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/gizlet/gizlet-usb-device boot-guard
+
+[Install]
+WantedBy=multi-user.target

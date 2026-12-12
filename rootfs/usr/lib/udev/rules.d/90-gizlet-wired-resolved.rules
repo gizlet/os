@@ -1,0 +1,4 @@
+# Start systemd-resolved on demand when a USB gadget or USB Ethernet interface
+# appears, without starting it on offline boots or QEMU's virtio_net NIC.
+ACTION=="add", SUBSYSTEM=="net", KERNEL!="lo", ENV{DEVTYPE}=="gadget", TAG+="systemd", ENV{SYSTEMD_WANTS}+="systemd-resolved.service"
+ACTION=="add", SUBSYSTEM=="net", SUBSYSTEMS=="usb", KERNEL!="lo", ENV{DEVTYPE}!="wlan", TAG+="systemd", ENV{SYSTEMD_WANTS}+="systemd-resolved.service"

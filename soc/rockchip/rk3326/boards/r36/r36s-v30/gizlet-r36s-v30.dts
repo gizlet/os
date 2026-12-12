@@ -63,11 +63,12 @@
 };
 
 /*
- * The OTG port is a USB host, as in the stock firmware: OTG_SWITCH supplies
- * VBUS from boot. On V30 boards the on-board RTL8188EU WiFi shares this bus.
+ * The OTG port defaults to USB host via usb-role-switch (inherited from
+ * rk3326.dtsi) and can switch to device mode at runtime. dwc2 manages
+ * otg_switch via vbus-supply so VBUS turns off when leaving host mode.
  */
 &otg_switch {
-	regulator-boot-on;
+	/delete-property/ regulator-boot-on;
 };
 
 &u2phy_otg {
@@ -75,7 +76,10 @@
 };
 
 &usb20_otg {
-	dr_mode = "host";
+	status = "okay";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 };
 
 /*

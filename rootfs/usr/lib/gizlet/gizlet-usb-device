@@ -1,0 +1,448 @@
+#!/bin/sh
+# gizlet-usb-device: switches the OTG port between host and CDC-NCM USB device
+# mode, managing VBUS safety interlocks, R36MAX2/V30 onboard Wi-Fi bus sharing,
+# ConfigFS gadget descriptors (WINNCM + fixed MAC), and gizlet-usb-relay.
+#
+#   gizlet-usb-device on            enter USB device mode (CDC-NCM)
+#   gizlet-usb-device off [--force] return to host mode (refuses with exit 4
+#                                   if a computer cable is still attached)
+#   gizlet-usb-device poll-unplug   finish returning to host once unplugged
+#   gizlet-usb-device boot-guard    keep VBUS off at boot if a host cable is present
+#   gizlet-usb-device status        print JSON status
+set -eu
+
+STATE_DIR=/run/gizlet/usb-device
+LOCK_FILE=/run/gizlet/usb-device.lock
+ACTIVE_FILE="$STATE_DIR/active"
+AWAITING_FILE="$STATE_DIR/awaiting-unplug"
+RESTORE_WIFI_FILE="$STATE_DIR/restore-wifi"
+GADGET_ROOT=/sys/kernel/config/usb_gadget
+GADGET="$GADGET_ROOT/gizlet-ncm"
+MAC_FILE=/data/device/settings/usb-gadget-mac
+FALLBACK_MAC_FILE="$STATE_DIR/mac"
+MAX2_ROUTE_MODE=/sys/bus/platform/devices/r36-usb-route/mode
+V30_WIFI_POWER=/sys/bus/platform/devices/r36-wifi-power/internal_wifi
+RELAY_UNIT=gizlet-usb-relay.service
+RELAY_STATE=/run/gizlet/usb-relay.json
+DNSSD_FILE=/run/systemd/dnssd/gizlet-usb.dnssd
+
+usage() {
+    echo 'usage: gizlet-usb-device on | off [--force] | poll-unplug | boot-guard | status' >&2
+    exit 2
+}
+
+has_role_switch() {
+    for sw in /sys/class/usb_role/*/role; do
+        [ -e "$sw" ] && return 0
+    done
+    return 1
+}
+
+find_udc() {
+    for u in /sys/class/udc/*; do
+        [ -e "$u" ] || continue
+        basename "$u"
+        return 0
+    done
+    return 1
+}
+
+read_udc_state() {
+    for s in /sys/class/udc/*/state; do
+        [ -r "$s" ] || continue
+        cat "$s" 2>/dev/null || true
+        return 0
+    done
+    return 1
+}
+
+udc_attached() {
+    for s in /sys/class/udc/*/state; do
+        [ -r "$s" ] || continue
+        st=$(cat "$s" 2>/dev/null || true)
+        case "$st" in
+            powered|default|address|configured|suspended)
+                return 0 ;;
+        esac
+    done
+    return 1
+}
+
+extcon_host_cable() {
+    for cable in /sys/devices/platform/*usb2phy*/extcon/*/cable.* /sys/class/extcon/*/cable.*; do
+        [ -r "$cable/name" ] && [ -r "$cable/state" ] || continue
+        cname=$(cat "$cable/name" 2>/dev/null || true)
+        case "$cname" in
+            SDP|CDP)
+                cstate=$(cat "$cable/state" 2>/dev/null || true)
+                [ "$cstate" = "1" ] && return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+cable_connected() {
+    udc_attached || extcon_host_cable
+}
+
+set_usb_role() {
+    role=$1
+    for sw in /sys/class/usb_role/*/role; do
+        [ -w "$sw" ] || continue
+        printf '%s\n' "$role" > "$sw"
+    done
+}
+
+set_max2_mode() {
+    if [ -w "$MAX2_ROUTE_MODE" ]; then
+        printf '%s\n' "$1" > "$MAX2_ROUTE_MODE"
+    fi
+}
+
+# Lists the first external non-onboard USB peripheral attached on the OTG host bus.
+external_usb_peripheral() {
+    for dev in /sys/bus/usb/devices/*; do
+        [ -d "$dev" ] || continue
+        base=$(basename "$dev")
+        case "$base" in
+            usb*|*:*) continue ;;
+        esac
+        [ -r "$dev/idVendor" ] && [ -r "$dev/idProduct" ] || continue
+        vid=$(tr '[:upper:]' '[:lower:]' < "$dev/idVendor" 2>/dev/null | tr -d '[:space:]')
+        pid=$(tr '[:upper:]' '[:lower:]' < "$dev/idProduct" 2>/dev/null | tr -d '[:space:]')
+        case "$vid:$pid" in
+            a69c:88dc|0bda:0179) continue ;;
+        esac
+        prod=$(tr -d '\000-\037' < "$dev/product" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
+        if [ -n "$prod" ]; then
+            printf '%s\n' "$prod"
+        else
+            printf '%s:%s\n' "$vid" "$pid"
+        fi
+        return 0
+    done
+    return 1
+}
+
+# Ensures a stable 2-byte suffix (xx yy) for locally administered MACs:
+#   dev_addr  = 02:67:7a:xx:yy:01   (67:7a = "gz")
+#   host_addr = 02:67:7a:xx:yy:02
+ensure_mac_suffix() {
+    suffix=
+    if [ -r "$MAC_FILE" ]; then
+        suffix=$(tr '[:upper:]' '[:lower:]' < "$MAC_FILE" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//' || true)
+    elif [ -r "$FALLBACK_MAC_FILE" ]; then
+        suffix=$(tr '[:upper:]' '[:lower:]' < "$FALLBACK_MAC_FILE" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//' || true)
+    fi
+    case "$suffix" in
+        [0-9a-f][0-9a-f]" "[0-9a-f][0-9a-f])
+            printf '%s\n' "$suffix"
+            return 0
+            ;;
+    esac
+    suffix=$(od -An -tx1 -N2 /dev/urandom | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//')
+    if [ -f /run/gizlet-data.ready ] && mkdir -p "$(dirname "$MAC_FILE")" 2>/dev/null; then
+        printf '%s\n' "$suffix" > "$MAC_FILE.tmp"
+        mv "$MAC_FILE.tmp" "$MAC_FILE"
+        sync
+    else
+        mkdir -p "$STATE_DIR"
+        printf '%s\n' "$suffix" > "$FALLBACK_MAC_FILE"
+    fi
+    printf '%s\n' "$suffix"
+}
+
+sanitize_product() {
+    model=
+    if [ -r /sys/firmware/devicetree/base/model ]; then
+        model=$(tr -d '\000-\037' < /sys/firmware/devicetree/base/model 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
+    fi
+    [ -n "$model" ] || model="Gizlet Handheld"
+    printf '%s\n' "$model"
+}
+
+teardown_gadget() {
+    [ -d "$GADGET" ] || return 0
+    if [ -w "$GADGET/UDC" ] && [ -n "$(cat "$GADGET/UDC" 2>/dev/null || true)" ]; then
+        printf '' > "$GADGET/UDC" 2>/dev/null || true
+    fi
+    rm -f "$GADGET/os_desc/c.1" 2>/dev/null || true
+    rm -f "$GADGET/configs/c.1/ncm.usb0" 2>/dev/null || true
+    rmdir "$GADGET/functions/ncm.usb0" 2>/dev/null || true
+    rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
+    rmdir "$GADGET/configs/c.1" 2>/dev/null || true
+    rmdir "$GADGET/strings/0x409" 2>/dev/null || true
+    rmdir "$GADGET" 2>/dev/null || true
+}
+
+setup_gadget() {
+    udc=$1
+    if ! mountpoint -q /sys/kernel/config 2>/dev/null; then
+        mount -t configfs none /sys/kernel/config || return 1
+    fi
+    teardown_gadget
+
+    suffix=$(ensure_mac_suffix) || return 1
+    b1=$(printf '%s' "$suffix" | cut -d' ' -f1)
+    b2=$(printf '%s' "$suffix" | cut -d' ' -f2)
+    dev_mac="02:67:7a:$b1:$b2:01"
+    host_mac="02:67:7a:$b1:$b2:02"
+    product=$(sanitize_product)
+    serial="gizlet-$b1$b2"
+
+    mkdir -p "$GADGET/strings/0x409" "$GADGET/configs/c.1/strings/0x409" "$GADGET/functions/ncm.usb0" || return 1
+    printf '0x0200\n' > "$GADGET/bcdUSB" || return 1
+    printf '0x02\n' > "$GADGET/bDeviceClass" || return 1
+    printf '0x1d6b\n' > "$GADGET/idVendor" || return 1
+    printf '0x0104\n' > "$GADGET/idProduct" || return 1
+    printf '0x0100\n' > "$GADGET/bcdDevice" || return 1
+
+    printf 'Gizlet\n' > "$GADGET/strings/0x409/manufacturer" || return 1
+    printf '%s\n' "$product" > "$GADGET/strings/0x409/product" || return 1
+    printf '%s\n' "$serial" > "$GADGET/strings/0x409/serialnumber" || return 1
+
+    printf '0xC0\n' > "$GADGET/configs/c.1/bmAttributes" || return 1
+    printf '250\n' > "$GADGET/configs/c.1/MaxPower" || return 1
+    printf 'CDC NCM\n' > "$GADGET/configs/c.1/strings/0x409/configuration" || return 1
+
+    printf '1\n' > "$GADGET/os_desc/use" || return 1
+    printf '0xcd\n' > "$GADGET/os_desc/b_vendor_code" || return 1
+    printf 'MSFT100\n' > "$GADGET/os_desc/qw_sign" || return 1
+    printf 'WINNCM\n' > "$GADGET/functions/ncm.usb0/os_desc/interface.ncm/compatible_id" || return 1
+
+    printf '%s\n' "$dev_mac" > "$GADGET/functions/ncm.usb0/dev_addr" || return 1
+    printf '%s\n' "$host_mac" > "$GADGET/functions/ncm.usb0/host_addr" || return 1
+
+    ln -s "$GADGET/functions/ncm.usb0" "$GADGET/configs/c.1/ncm.usb0" || return 1
+    ln -s "$GADGET/configs/c.1" "$GADGET/os_desc/c.1" || return 1
+
+    printf '%s\n' "$udc" > "$GADGET/UDC" || return 1
+}
+
+gadget_iface() {
+    if [ -r "$GADGET/functions/ncm.usb0/ifname" ]; then
+        ifn=$(tr -d '[:space:]' < "$GADGET/functions/ncm.usb0/ifname" 2>/dev/null || true)
+        if [ -n "$ifn" ] && [ -d "/sys/class/net/$ifn" ]; then
+            printf '%s\n' "$ifn"
+            return 0
+        fi
+    fi
+    if [ -d /sys/class/net/usb0 ]; then
+        printf 'usb0\n'
+        return 0
+    fi
+    return 1
+}
+
+iface_ipv4() {
+    iface=$1
+    ip -4 -o addr show dev "$iface" 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}' || true
+}
+
+cmd_on() {
+    if ! has_role_switch; then
+        echo 'no_role_switch' >&2
+        exit 5
+    fi
+    if [ -e "$ACTIVE_FILE" ] && [ ! -e "$AWAITING_FILE" ] && [ -d "$GADGET" ] && [ -n "$(cat "$GADGET/UDC" 2>/dev/null || true)" ]; then
+        exit 0
+    fi
+    if ext=$(external_usb_peripheral); then
+        echo "external_device_attached:$ext" >&2
+        exit 3
+    fi
+
+    mkdir -p "$STATE_DIR"
+    : > "$ACTIVE_FILE"
+    rm -f "$AWAITING_FILE"
+
+    if [ -e "$MAX2_ROUTE_MODE" ] || [ -e "$V30_WIFI_POWER" ]; then
+        if systemctl is-active --quiet iwd.service 2>/dev/null; then
+            : > "$RESTORE_WIFI_FILE"
+            systemctl stop iwd.service 2>/dev/null || true
+        fi
+        if [ -w "$V30_WIFI_POWER" ]; then
+            printf '0\n' > "$V30_WIFI_POWER" || true
+        fi
+        if [ -w "$MAX2_ROUTE_MODE" ]; then
+            set_max2_mode external_device
+        fi
+    fi
+
+    set_usb_role device
+    udc=
+    i=0
+    while [ "$i" -lt 30 ]; do
+        if udc=$(find_udc); then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ -z "$udc" ]; then
+        rm -f "$ACTIVE_FILE"
+        set_usb_role host
+        if [ -e "$RESTORE_WIFI_FILE" ]; then
+            rm -f "$RESTORE_WIFI_FILE"
+            [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode internal_wifi || true
+            systemctl start --no-block iwd.service 2>/dev/null || true
+        else
+            [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_host || true
+        fi
+        echo 'no_udc' >&2
+        exit 5
+    fi
+
+    if ! setup_gadget "$udc"; then
+        teardown_gadget
+        finish_return_host
+        echo 'gadget_setup_failed' >&2
+        exit 6
+    fi
+
+    iface=
+    i=0
+    while [ "$i" -lt 30 ]; do
+        if iface=$(gadget_iface); then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ -n "$iface" ]; then
+        ip link set dev "$iface" up 2>/dev/null || true
+        ip -6 addr replace fe80::2/64 dev "$iface" scope link 2>/dev/null || true
+    fi
+
+    systemctl start systemd-resolved.service 2>/dev/null || true
+    systemctl start "$RELAY_UNIT" 2>/dev/null || true
+    systemctl start --no-block gizlet-hostname.service 2>/dev/null || true
+}
+
+finish_return_host() {
+    rm -f "$ACTIVE_FILE" "$AWAITING_FILE" "$RELAY_STATE" "$DNSSD_FILE"
+    systemctl try-reload-or-restart systemd-resolved.service 2>/dev/null || true
+    set_usb_role host
+    if [ -e "$RESTORE_WIFI_FILE" ]; then
+        rm -f "$RESTORE_WIFI_FILE"
+        [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode internal_wifi || true
+        systemctl start --no-block iwd.service 2>/dev/null || true
+    else
+        [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_host || true
+    fi
+}
+
+cmd_off() {
+    force=0
+    if [ "${1:-}" = "--force" ]; then
+        force=1
+    fi
+
+    systemctl stop "$RELAY_UNIT" 2>/dev/null || true
+    still_attached=0
+    if cable_connected; then
+        still_attached=1
+    fi
+    teardown_gadget
+    if [ "$still_attached" -eq 0 ] && extcon_host_cable; then
+        still_attached=1
+    fi
+
+    if [ "$force" -eq 0 ] && [ "$still_attached" -eq 1 ]; then
+        mkdir -p "$STATE_DIR"
+        : > "$ACTIVE_FILE"
+        : > "$AWAITING_FILE"
+        [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_device || true
+        set_usb_role device
+        echo 'cable_attached' >&2
+        exit 4
+    fi
+
+    finish_return_host
+}
+
+cmd_poll_unplug() {
+    [ -e "$AWAITING_FILE" ] || exit 0
+    if ! cable_connected; then
+        finish_return_host
+    fi
+}
+
+cmd_boot_guard() {
+    has_role_switch || exit 0
+    if extcon_host_cable; then
+        mkdir -p "$STATE_DIR"
+        : > "$ACTIVE_FILE"
+        : > "$AWAITING_FILE"
+        [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_device || true
+        set_usb_role device
+    else
+        rm -f "$ACTIVE_FILE" "$AWAITING_FILE"
+        set_usb_role host
+        [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_host || true
+    fi
+}
+
+json_str_or_null() {
+    if [ -n "${1:-}" ]; then
+        esc=$(printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g')
+        printf '"%s"' "$esc"
+    else
+        printf 'null'
+    fi
+}
+
+cmd_status() {
+    avail=false
+    if has_role_switch; then
+        avail=true
+    fi
+
+    mode=host
+    if [ -e "$AWAITING_FILE" ]; then
+        mode=awaiting_unplug
+    elif [ -e "$ACTIVE_FILE" ]; then
+        mode=device
+    fi
+
+    iface=$(gadget_iface 2>/dev/null || true)
+    udc_state=$(read_udc_state 2>/dev/null || true)
+    cable=false
+    if cable_connected; then
+        cable=true
+    fi
+    ipv4=
+    ipv6_ll=
+    if [ -n "$iface" ]; then
+        ipv4=$(iface_ipv4 "$iface")
+        if ip -6 addr show dev "$iface" 2>/dev/null | grep -q 'fe80::2/'; then
+            ipv6_ll=fe80::2
+        fi
+    fi
+
+    printf '{"available":%s,"mode":"%s","iface":%s,"udc_state":%s,"cable_connected":%s,"ipv4":%s,"ipv6_ll":%s}\n' \
+        "$avail" "$mode" "$(json_str_or_null "$iface")" "$(json_str_or_null "$udc_state")" \
+        "$cable" "$(json_str_or_null "$ipv4")" "$(json_str_or_null "$ipv6_ll")"
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    status)
+        cmd_status
+        ;;
+    on|off|poll-unplug|boot-guard)
+        mkdir -p /run/gizlet
+        exec 9>"$LOCK_FILE"
+        flock 9
+        case "$cmd" in
+            on) cmd_on ;;
+            off) cmd_off "${2:-}" ;;
+            poll-unplug) cmd_poll_unplug ;;
+            boot-guard) cmd_boot_guard ;;
+        esac
+        ;;
+    *)
+        usage
+        ;;
+esac

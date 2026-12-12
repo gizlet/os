@@ -119,8 +119,14 @@
 	};
 };
 
+&vcc_host {
+	/delete-property/ regulator-boot-on;
+};
+
 &usb20_otg {
-	dr_mode = "host";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 	/delete-property/ vbus-supply;
 };
 

@@ -1,0 +1,18 @@
+# CDC-NCM USB gadget (usb0): accept IPv4 DHCP if the computer uses OS Internet
+# Sharing, keep IPv4 Link-Local and deterministic fe80::2/64 for Gizlet Desktop
+# relay, and advertise mDNS (_gizlet-usb._tcp and hostname.local).
+[Match]
+Type=gadget
+
+[Network]
+DHCP=ipv4
+LinkLocalAddressing=yes
+IPv4LLRoute=no
+MulticastDNS=yes
+
+[Address]
+Address=fe80::2/64
+DuplicateAddressDetection=none
+
+[DHCPv4]
+RouteMetric=200

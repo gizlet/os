@@ -32,7 +32,7 @@
 //! | `<prefix>/device/remote-uploads/` | Packages and images uploaded to install, deleted once used |
 
 #[cfg(unix)]
-mod awake;
+pub mod awake;
 #[cfg(unix)]
 pub mod fs;
 #[cfg(unix)]

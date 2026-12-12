@@ -72,9 +72,16 @@ def check(dtb, fdt, check_device_tree):
     else:
         raise AssertionError("mmc-hs200-1_8v should be removed on /mmc@ff390000 for R36S-V12")
 
-    assert fdt(dtb, "/usb@ff300000", "dr_mode") == "host"
+    assert fdt(dtb, "/usb@ff300000", "dr_mode") == "otg"
+    assert fdt(dtb, "/usb@ff300000", "usb-role-switch") == ""
+    assert fdt(dtb, "/usb@ff300000", "role-switch-default-mode") == "peripheral"
     assert fdt(dtb, "/usb@ff300000", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
-    assert fdt(dtb, "/vcc_host", "regulator-boot-on") == ""
+    try:
+        fdt(dtb, "/vcc_host", "regulator-boot-on")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("regulator-boot-on should be absent on /vcc_host so OTG role switch controls VBUS")
     assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-min-microvolt", "u") == "3300000"
     assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-max-microvolt", "u") == "3300000"
     try:

@@ -193,11 +193,13 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
         Category::Wifi => snapshot?.wifi.as_ref().ok()?.link.ssid.clone(),
         Category::Bluetooth => snapshot?.bluetooth.as_ref().ok()?.summary_name().map(str::to_string),
         Category::Ssh => {
+            let usb_on = matches!(snapshot.and_then(|s| s.usb_device.as_ref().ok()), Some(u) if u.on());
             let web = app.t(if app.remote.running() { T::RemoteWebOn } else { T::RemoteWebOff });
-            match snapshot.and_then(|s| s.ssh.as_ref().ok()) {
-                Some(ssh) => Some(format!("{web} · {}", app.t(if ssh.running { T::RemoteSshOn } else { T::RemoteSshOff }))),
-                None => Some(web.into()),
-            }
+            let base = match snapshot.and_then(|s| s.ssh.as_ref().ok()) {
+                Some(ssh) => format!("{web} · {}", app.t(if ssh.running { T::RemoteSshOn } else { T::RemoteSshOff })),
+                None => web.into(),
+            };
+            Some(if usb_on { format!("USB · {base}") } else { base })
         }
         Category::Display => Some(
             app.cast
@@ -208,6 +210,9 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
         Category::Sound => Some(format!("{:.0}%", *snapshot?.volume.as_ref().ok()? * 100.0)),
         Category::Battery if app.settings.battery_percent => Some(format!("{}%", snapshot?.battery.as_ref().ok()?.percent)),
         Category::Usb => {
+            if matches!(snapshot.and_then(|s| s.usb_device.as_ref().ok()), Some(u) if u.on()) {
+                return Some(app.t(T::UsbDeviceSection).into());
+            }
             let usb = &snapshot?.usb;
             match usb.len() {
                 0 => None,

@@ -157,11 +157,13 @@
 };
 
 &vcc_host {
-	regulator-boot-on;
+	/delete-property/ regulator-boot-on;
 };
 
 &usb20_otg {
-	dr_mode = "host";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 };
 
 /* Clone Type 1 keeps eeclone's amux-en on GPIO2_B4, with inverted left stick axes. */

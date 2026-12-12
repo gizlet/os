@@ -316,6 +316,23 @@ def main():
     wlan_link = (root / "usr/lib/systemd/network/70-gizlet-wlan.link").read_text()
     for setting in ("Type=wlan", "NamePolicy=keep kernel"):
         assert setting in wlan_link, f"70-gizlet-wlan.link lacks {setting}"
+    gadget_link = (root / "usr/lib/systemd/network/69-gizlet-usb-gadget.link").read_text()
+    assert "Type=gadget" in gadget_link and "Name=usb0" in gadget_link, "69-gizlet-usb-gadget.link pins usb0"
+    gadget_net = (root / "usr/lib/systemd/network/19-gizlet-usb-gadget.network").read_text()
+    for setting in ("Type=gadget", "DHCP=ipv4", "LinkLocalAddressing=yes", "MulticastDNS=yes", "Address=fe80::2/64"):
+        assert setting in gadget_net, f"19-gizlet-usb-gadget.network lacks {setting}"
+    wired_net = (root / "usr/lib/systemd/network/20-gizlet-wired.network").read_text()
+    for setting in ("Driver=!virtio_net", "DHCP=yes", "LinkLocalAddressing=yes", "MulticastDNS=yes"):
+        assert setting in wired_net, f"20-gizlet-wired.network lacks {setting}"
+    assert (systemd / "multi-user.target.wants/systemd-networkd.service").is_symlink(), "systemd-networkd is enabled"
+    assert os.readlink(systemd / "systemd-networkd-wait-online.service") == "/dev/null", "networkd-wait-online is masked"
+    assert (systemd / "multi-user.target.wants/gizlet-usb-boot-guard.service").is_symlink(), "gizlet-usb-boot-guard is enabled"
+    assert not (systemd / "multi-user.target.wants/gizlet-usb-relay.service").is_symlink(), "gizlet-usb-relay starts on demand"
+    usb_relay_unit = (units / "gizlet-usb-relay.service").read_text()
+    assert "ExecStart=/usr/bin/gizlet usb-relay serve" in usb_relay_unit, usb_relay_unit
+    assert (root / "usr/lib/gizlet/gizlet-usb-device").stat().st_mode & 0o111, "gizlet-usb-device is executable"
+    wired_rule = (root / "usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules").read_text()
+    assert "systemd-resolved.service" in wired_rule, "udev starts systemd-resolved for USB wired/gadget interfaces"
     # It answers for the hostname by mDNS, which gizlet-hostname.service sets at
     # boot and when udev adds a network adapter.
     assert "MulticastDNS=yes" in (root / "usr/lib/systemd/resolved.conf.d/gizlet.conf").read_text(), "mDNS is on"

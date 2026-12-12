@@ -1,3 +1,5 @@
+import subprocess
+
 _PMIC = "/i2c@ff180000/pmic@20"
 
 _OTG = "/usb@ff300000"
@@ -13,7 +15,9 @@ _TREE = {
         ["/aliases", "serial2", "/serial@ff160000"],
         ["/serial@ff160000", "status", "okay"],
         [_OTG, "status", "okay"],
-        [_OTG, "dr_mode", "host"],
+        [_OTG, "dr_mode", "otg"],
+        [_OTG, "usb-role-switch", ""],
+        [_OTG, "role-switch-default-mode", "peripheral"],
         [_PMIC + "/regulators/LDO_REG9", "regulator-name", "vcc_wifi"],
         ["/r36-wifi-power", "compatible", "gameconsole,r36s-v30-wifi-power"],
         [_OTG_PHY, "status", "okay"],
@@ -30,6 +34,12 @@ _TREE = {
 
 def check(dtb, fdt, check_device_tree):
     check_device_tree(dtb, _TREE)
+    try:
+        fdt(dtb, _PMIC + "/regulators/OTG_SWITCH", "regulator-boot-on")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("regulator-boot-on should be absent on OTG_SWITCH so OTG role switch controls VBUS")
     assert fdt(dtb, "/", "compatible", "s").split()[0] == "gameconsole,r36s-v30"
     description = fdt(dtb, "/dsi@ff450000/panel@0", "panel_description", "s")
     assert "M clock=58870 horizontal=640,300,202,300 vertical=480,17,12,13 default=1" in description
