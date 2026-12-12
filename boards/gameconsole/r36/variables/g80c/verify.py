@@ -34,6 +34,34 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, card + "/simple-audio-card,codec", "sound-dai", "u") == fdt(dtb, "/i2c@ff180000/pmic@20", "phandle", "u")
 
     assert fdt(dtb, "/mmc@ff390000", "status") == "disabled"
+    for opp, microvolt in [
+        ("opp-600000000", "950000 950000 1350000"),
+        ("opp-816000000", "1050000 1050000 1350000"),
+        ("opp-1008000000", "1175000 1175000 1350000"),
+        ("opp-1200000000", "1300000 1300000 1350000"),
+        ("opp-1296000000", "1350000 1350000 1350000"),
+    ]:
+        assert fdt(dtb, f"/opp-table-0/{opp}", "opp-microvolt", "u") == microvolt
+    assert fdt(dtb, "/opp-table-0/opp-600000000", "opp-suspend") == ""
+    try:
+        fdt(dtb, "/opp-table-0/opp-1416000000", "opp-hz")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("opp-1416000000 should be removed from /opp-table-0 on G80C")
+    for opp, microvolt in [
+        ("opp-200000000", "950000"),
+        ("opp-300000000", "975000"),
+        ("opp-400000000", "1050000"),
+        ("opp-480000000", "1125000"),
+    ]:
+        assert fdt(dtb, f"/opp-table-1/{opp}", "opp-microvolt", "u") == microvolt
+    try:
+        fdt(dtb, "/opp-table-1/opp-560000000", "opp-hz")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("opp-560000000 should be removed from /opp-table-1 on G80C")
     assert fdt(dtb, "/usb@ff300000", "dr_mode") == "host"
     assert fdt(dtb, "/usb@ff300000", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
     assert fdt(dtb, "/vcc_host", "regulator-boot-on") == ""
@@ -67,13 +95,12 @@ def check(dtb, fdt, check_device_tree):
         0xFE, 0x52, 0x02,
     ])
     p9_lines = _decode_panel_lines(dtb, fdt, p9_node)
-    assert p9_lines[:4] == [
-        "G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xa03",
-        "M clock=23040 horizontal=640,46,20,44 vertical=480,16,2,14 default=1",
-        "M clock=30000 horizontal=640,168,8,161 vertical=480,16,2,14",
+    assert p9_lines[:3] == [
+        "G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xe03",
+        "M clock=30000 horizontal=640,168,8,161 vertical=480,16,2,14 default=1",
         "M clock=30000 horizontal=640,46,2,44 vertical=480,16,2,14",
     ]
-    assert _dcs_stream_sha256(p9_lines[4:]) == "ee05de3b4a3a54ca2de91f5e0db02981af8dd4387aa2345e9b8a2df2566dd380"
+    assert _dcs_stream_sha256(p9_lines[3:]) == "ee05de3b4a3a54ca2de91f5e0db02981af8dd4387aa2345e9b8a2df2566dd380"
 
     assert fdt(dtb, "/aliases", "mmc1") == "/mmc@ff370000"
     serial = fdt(dtb, "/aliases", "serial2")

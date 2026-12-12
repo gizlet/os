@@ -424,8 +424,9 @@ pub fn set_master_volume(card: u32, level: u8) -> io::Result<()> {
 ///
 /// Priority:
 /// 1. Live `SW_HEADPHONE_INSERT` state (`true` -> `Headphones`, `false` -> `Speaker`).
-/// 2. On R36MAX2, `Playback Mux` stays on `HP` permanently while `'Internal Speakers'`
-///    gates the speaker amp, so `internal_speakers == Some(false)` indicates headphones.
+/// 2. On amplified boards (R36MAX2, R36S V12), `Playback Mux` stays on `HP` permanently
+///    while `'Internal Speakers'` gates the speaker amp, so `internal_speakers == Some(false)`
+///    indicates headphones.
 /// 3. On other boards (V20 / V30 / G80C), fall back to `Playback Mux`.
 pub fn classify_local_output(
     jack_inserted: Option<bool>,
@@ -446,7 +447,7 @@ pub fn classify_local_output(
             LocalAudioOutput::Headphones
         });
     }
-    if *board != BoardModel::R36Max2 {
+    if !board.uses_external_speaker_amp() {
         if let Some(mux) = &mixer.playback_mux {
             return match mux {
                 PlaybackMux::Hp => Some(LocalAudioOutput::Headphones),
@@ -2550,7 +2551,7 @@ impl AudioDiagSession {
             if let Some(plugged) = live_jack {
                 let board = detect_board_model_from(&self.paths.compatible, &self.paths.model);
                 let has_internal_speakers =
-                    self.baseline.internal_speakers.is_some() || board == BoardModel::R36Max2;
+                    self.baseline.internal_speakers.is_some() || board.uses_external_speaker_amp();
                 if has_internal_speakers {
                     if self.mux_modified {
                         if let Some(mux) = &self.baseline.playback_mux {
@@ -2764,16 +2765,18 @@ Simple mixer control 'DAC',0
         assert_eq!(master.db, Some(-22.5));
         assert_eq!(mixer.dac.as_ref().unwrap().value, 255);
 
-        // Max2 keeps Playback Mux = HP always; Internal Speakers on means Speaker output.
-        assert_eq!(
-            classify_local_output(None, &mixer, &BoardModel::R36Max2),
-            Some(LocalAudioOutput::Speaker)
-        );
-        assert_eq!(
-            classify_local_output(Some(true), &mixer, &BoardModel::R36Max2),
-            Some(LocalAudioOutput::Headphones)
-        );
-        // V30 without jack state uses Playback Mux.
+        // Max2 and V12 keep Playback Mux = HP always; Internal Speakers on means Speaker output.
+        for amplified in [BoardModel::R36Max2, BoardModel::R36sV12] {
+            assert_eq!(
+                classify_local_output(None, &mixer, &amplified),
+                Some(LocalAudioOutput::Speaker)
+            );
+            assert_eq!(
+                classify_local_output(Some(true), &mixer, &amplified),
+                Some(LocalAudioOutput::Headphones)
+            );
+        }
+        // V30 without jack state uses Playback Mux; amplified boards without Internal Speakers do not guess from HP mux.
         let v30_mixer = MixerState {
             internal_speakers: None,
             ..mixer.clone()
@@ -2781,6 +2784,10 @@ Simple mixer control 'DAC',0
         assert_eq!(
             classify_local_output(None, &v30_mixer, &BoardModel::R36sV30),
             Some(LocalAudioOutput::Headphones)
+        );
+        assert_eq!(
+            classify_local_output(None, &v30_mixer, &BoardModel::R36sV12),
+            None
         );
     }
 

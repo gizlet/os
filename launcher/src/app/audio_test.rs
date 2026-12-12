@@ -206,7 +206,7 @@ impl AudioTestState {
     fn uses_internal_speakers(&self) -> bool {
         self.report
             .as_ref()
-            .is_some_and(|r| r.mixer.internal_speakers.is_some() || r.board == BoardModel::R36Max2)
+            .is_some_and(|r| r.mixer.internal_speakers.is_some() || r.board.uses_external_speaker_amp())
     }
 
     /// Starts the non-blocking audio diagnostics worker.

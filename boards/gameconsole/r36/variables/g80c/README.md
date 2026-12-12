@@ -6,7 +6,8 @@ This profile targets R36S/K36 clone mainboards in the `G80C` / `G80CA` family (`
 
 Like R36MAX2 and R36S-V20, `G80C` / `G80CA` boards use the `rg351v` U-Boot branch, carry a single 1 GB LPDDR3 chip with no internal eMMC (`ff390000` disabled), and wire LCD reset to `GPIO3_PD3` (Clone Type 2) rather than `GPIO3_PB7` (Clone Type 1). U-Boot probes `mmc0` and the unpowered LCD reset pin bias on every revision except `r33s` (leaving R36S V30 untouched):
 
-- `hwrev=rg351v` + `gizlet_emmc=yes` selects `r36max-1024.dtb` (R36MAX2).
+- `hwrev=rg351v` + `gizlet_emmc=yes` + `gizlet_emmc_size=4g` + `gizlet_lcd_rst=d3` selects `r36max-1024.dtb` (R36MAX2).
+- `hwrev=rg351v` + `gizlet_emmc=yes` + `gizlet_emmc_size=8g` + `gizlet_lcd_rst=d3` selects `r36s-v12.dtb` (R36S-V12).
 - `hwrev=rg351v` + `gizlet_emmc=no` + `gizlet_lcd_rst=d3` (`FL`) selects `g80c.dtb` (G80C / G80CA).
 - `hwrev=rg351v` + `gizlet_emmc=no` + `gizlet_lcd_rst=b7` (`LF`) selects `r36s-v20.dtb` (R36S-V20).
 
@@ -17,7 +18,7 @@ Like R36MAX2 and R36S-V20, `G80C` / `G80CA` boards use the `rg351v` U-Boot branc
 Both `G80C` display variants share four-lane MIPI DSI, power on GPIO3_A3, reset on GPIO3_D3, and `pwm1` backlight. Before DRM registers modes, the kernel probes MIPI DCS `0x04` (falling back to `0xDA` / `0xDB` / `0xDC`) and logs the 3-byte ID in `gizlet.log`:
 
 - **Panel 8 (ST7703, default)**: 640×480 @ 30 MHz (58.50 Hz factory timing default, 60.02 Hz alternate).
-- **Panel 9 (NV3051D)**: 640×480 @ 23.04 MHz (60.00 Hz default; 59.97 Hz and 80.05 Hz alternates), selected automatically when the reported display ID matches `[30 52 01]`, `[35 52 02]`, or `[fe 52 02]`.
+- **Panel 9 (NV3051D)**: 640×480 @ 30 MHz (`flags=0xe03` with `MIPI_DSI_CLOCK_NON_CONTINUOUS`; 59.97 Hz default, 80.05 Hz alternate), selected automatically when the reported display ID matches `[30 52 01]`, `[35 52 02]`, or `[fe 52 02]`.
 
 ## Hardware notes
 
