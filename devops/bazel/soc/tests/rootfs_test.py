@@ -299,7 +299,16 @@ def main():
     for route_conf in ("usr/lib/systemd/system/iwd.service.d/r36max2-route.conf",
                        "usr/lib/systemd/system/iwd.service.d/r36v30-route.conf"):
         route_text = (root / route_conf).read_text()
-        assert "303a" in route_text and "4002" in route_text, route_conf
+        assert "303a:4002" in route_text and "0bda:1a2b" in route_text, route_conf
+    # ZeroCD / driver-disk USB Wi-Fi adapters (such as Realtek 0bda:1a2b) switch automatically via udev.
+    for tool in ("usr/sbin/usb_modeswitch", "usr/sbin/usb_modeswitch_dispatcher", "usr/lib/udev/usb_modeswitch"):
+        assert (root / tool).stat().st_mode & 0o111, f"/{tool} is executable"
+    assert (root / "usr/lib/systemd/system/usb_modeswitch@.service").is_file(), "usb_modeswitch@.service missing"
+    modeswitch_rules = (root / "usr/lib/udev/rules.d/40-usb_modeswitch.rules").read_text()
+    assert 'ATTR{idVendor}=="0bda", ATTR{idProduct}=="1a2b"' in modeswitch_rules, "40-usb_modeswitch.rules lacks 0bda:1a2b"
+    realtek_modeswitch = (root / "usr/share/usb_modeswitch/0bda:1a2b").read_text()
+    for setting in ("TargetVendor=0x0bda", "b711", "StandardEject=1"):
+        assert setting in realtek_modeswitch, f"/usr/share/usb_modeswitch/0bda:1a2b lacks {setting}"
     for unit in ("getty@.service", "serial-getty@.service", "systemd-firstboot.service",
                  "e2scrub_all.timer", "e2scrub_reap.service",
                  "systemd-journal-catalog-update.service", "systemd-update-done.service"):
@@ -417,6 +426,7 @@ def main():
     # In-tree Wi-Fi (including all RTL8723 variants), USB Ethernet and Bluetooth modules resolve cleanly.
     expected_modules = (
         ("usb:v0BDAp0179d0000dc00dsc00dp00icFFiscFFipFFin00", "rtl8xxxu.ko"),
+        ("usb:v0BDApB711d0000dc00dsc00dp00icFFiscFFipFFin00", "rtl8xxxu.ko"),
         ("usb:v0BDApB720d0000dc00dsc00dp00icFFiscFFipFFin00", "rtl8xxxu.ko"),
         ("usb:v0BDApD723d0000dc00dsc00dp00icFFiscFFipFFin00", "rtw88_8723du.ko"),
         ("sdio:c07v024CdD723", "rtw88_8723ds.ko"),
@@ -478,7 +488,8 @@ def main():
         assert (root / tool).exists(), f"/{tool}"
     for notice in config["licenses"]:
         assert (root / "usr/share/licenses" / notice).stat().st_size > 0, f"license notice {notice}"
-    for package in ("libc6", "systemd", "openssh-server", "iwd", "bluez", "bluez-alsa-utils", "libasound2-plugin-bluez"):
+    for package in ("libc6", "systemd", "openssh-server", "iwd", "bluez", "bluez-alsa-utils",
+                    "libasound2-plugin-bluez", "usb-modeswitch", "usb-modeswitch-data", "libjim0.83"):
         assert (root / "usr/share/doc" / package / "copyright").stat().st_size > 0, f"{package} copyright notice"
     assert (root / "usr/lib/gizlet/gizlet-booter").read_bytes() == booter.read_bytes(), "installed Booter differs from the build"
     for executable in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/gizlet-splash", "usr/lib/gizlet/launcher/bin/gizlet-launcher",

@@ -625,6 +625,13 @@
    "version": "2.1-6.1+b2"
   },
   {
+   "name": "libjim0.83",
+   "path": "pool/main/j/jimtcl/libjim0.83_0.83-2_arm64.deb",
+   "sha256": "be6d5b4c6b8b629af0b6df3e21397f3306276d7189c21564f562a416e1f83817",
+   "size": 136308,
+   "version": "0.83-2"
+  },
+  {
    "name": "libjpeg62-turbo",
    "path": "pool/main/libj/libjpeg-turbo/libjpeg62-turbo_2.1.5-4_arm64.deb",
    "sha256": "e4989073bb0bac8a6ec043c7adb80e1dfe601d8552233da48bb24ab45d1a1d4a",
@@ -1330,6 +1337,20 @@
    "sha256": "eed77ec245475039937d5c2d5ae3bbd7241420f21277a2edbb28c60cf9fec1ca",
    "size": 1397196,
    "version": "257.13-1~deb13u1"
+  },
+  {
+   "name": "usb-modeswitch",
+   "path": "pool/main/u/usb-modeswitch/usb-modeswitch_2.6.1-4+b2_arm64.deb",
+   "sha256": "823971ed660b7185990e7b56c4d3dd46e50ca250769b0a3005e07484ed3a6257",
+   "size": 50120,
+   "version": "2.6.1-4+b2"
+  },
+  {
+   "name": "usb-modeswitch-data",
+   "path": "pool/main/u/usb-modeswitch-data/usb-modeswitch-data_20191128-7_all.deb",
+   "sha256": "f5abc955529db24cec46e05ea9e610acea993d5f9660cc9a34511b1d55e2ea3c",
+   "size": 37328,
+   "version": "20191128-7"
   },
   {
    "name": "usbutils",

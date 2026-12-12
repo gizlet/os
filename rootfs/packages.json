@@ -26,6 +26,8 @@
   "systemd-sysv",
   "systemd-timesyncd",
   "udev",
+  "usb-modeswitch",
+  "usb-modeswitch-data",
   "usbutils",
   "vim-tiny"
  ],
