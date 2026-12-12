@@ -14,6 +14,8 @@ pub mod confirm;
 #[cfg(unix)]
 pub mod dbus;
 pub mod diagnostics;
+#[cfg(unix)]
+pub mod downloads;
 pub mod inbox;
 pub mod image_size;
 pub mod input_resolve;

@@ -3,6 +3,7 @@
 //! overlay. See [`super`] and the Launcher's README, "Background audio" and
 //! "System menu".
 
+use super::download::{self, Step};
 use super::draw::Renderer;
 use super::menu::{self, Action, Context, Input, Menu};
 use crate::system::{Backlight, Level};
@@ -217,6 +218,8 @@ enum Handoff {
 struct OpenMenu {
     menu: Menu,
     ctx: Context,
+    downloads: download::Watch,
+    select_first: bool,
     /// While the menu has the controls, gizlet-power sees none of their use:
     /// this connection holds its `awake` lease, so the screen neither dims
     /// nor sleeps under the menu. Closing the menu closes it, which lets go.
@@ -286,7 +289,8 @@ struct Service {
     devices_scanned: Option<(Instant, Option<std::time::SystemTime>)>,
     config: InputConfig,
     menu: Option<OpenMenu>,
-    held: [bool; 6],
+    download_switch: Option<download::Switch>,
+    held: [bool; 7],
     repeat_at: Option<Instant>,
     ungrab: bool,
     osd: Option<OsdController>,
@@ -334,7 +338,8 @@ impl Service {
             devices_scanned: None,
             config: input_config(),
             menu: None,
-            held: [false; 6],
+            download_switch: None,
+            held: [false; 7],
             repeat_at: None,
             ungrab: false,
             osd: OsdController::spawn(),
@@ -469,6 +474,7 @@ impl Service {
         }
         if let Some(open) = &self.menu {
             wait = wait.min((open.used_at + MENU_IDLE).saturating_duration_since(Instant::now()));
+            wait = wait.min(Duration::from_millis(100)); // Drain the download reader while FN is open.
         }
         wait
     }
@@ -1099,6 +1105,23 @@ impl Service {
             println!("system ui: the menu was left open, closing it");
             self.close_menu();
         }
+        if self.download_switch.is_some() {
+            self.advance_download_switch();
+        }
+        if let Some(open) = self.menu.as_mut() {
+            if let Ok(download) = open.downloads.updates.try_recv() {
+                let first = std::mem::take(&mut open.select_first);
+                if open.ctx.download != download {
+                    open.ctx.download = download;
+                    if first {
+                        open.menu = Menu::open(&open.ctx);
+                    } else {
+                        open.menu.refresh(&open.ctx);
+                    }
+                    self.redraw_menu();
+                }
+            }
+        }
         if self.ungrab {
             self.try_ungrab();
         }
@@ -1249,7 +1272,7 @@ impl Service {
         let now = self.held_now();
         let before = self.held;
         self.held = now;
-        let inputs = [Input::Up, Input::Down, Input::Left, Input::Right, Input::A, Input::B];
+        let inputs = [Input::Up, Input::Down, Input::Left, Input::Right, Input::A, Input::B, Input::X];
         for (i, input) in inputs.into_iter().enumerate() {
             if now[i] && !before[i] {
                 if i < 4 {
@@ -1266,8 +1289,8 @@ impl Service {
         }
     }
 
-    /// Which of up, down, left, right, A and B the controllers and keyboards hold.
-    fn held_now(&self) -> [bool; 6] {
+    /// Which of up, down, left, right, A, B and X the controllers and keyboards hold.
+    fn held_now(&self) -> [bool; 7] {
         let pads: Vec<Pad> = self.devices.iter().filter(|d| d.gamepad).map(|d| d.pad).collect();
         let keys = self.devices.iter().filter(|d| d.keyboard).fold(0u128, |k, d| k | d.keys);
         let mapped = self.config.resolve(&Raw { keys, pads: pads.clone() });
@@ -1281,6 +1304,7 @@ impl Service {
             mapped.down(Button::Right) || merged.axes[0] > STICK_DIRECTION || key("ArrowRight"),
             mapped.down(Button::A) || key("Enter") || key("Space"),
             mapped.down(Button::B) || key("Escape") || key("Backspace"),
+            mapped.down(Button::X),
         ]
     }
 
@@ -1322,7 +1346,9 @@ impl Service {
         self.config = input_config();
         let ctx = self.context();
         let menu = Menu::open(&ctx);
-        self.menu = Some(OpenMenu { menu, ctx, _awake: power_lease("awake"), used_at: Instant::now() });
+        self.download_switch = None;
+        let downloads = download::Watch::start(apps::prefix(), ctx.zh);
+        self.menu = Some(OpenMenu { menu, ctx, downloads, select_first: true, _awake: power_lease("awake"), used_at: Instant::now() });
         self.ungrab = false;
         for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
             device.grab(true);
@@ -1382,6 +1408,7 @@ impl Service {
     fn menu_input(&mut self, input: Input) {
         let Some(open) = self.menu.as_mut() else { return };
         open.used_at = Instant::now();
+        open.select_first = false;
         let action = open.menu.input(&open.ctx, input);
         self.menu_action(action);
     }
@@ -1416,6 +1443,21 @@ impl Service {
                     }
                 }
             }
+            Action::CancelDownload(id) => {
+                if let Some(open) = &self.menu {
+                    if open.downloads.cancel.try_send(id).is_err() {
+                        eprintln!("system ui: download cancellation already queued or unavailable");
+                    }
+                }
+            }
+            Action::OpenDownload(id) => {
+                let Some(open) = &self.menu else { return };
+                if self.handoff.is_some() || self.supervisors() != open.ctx.supervisors || !can_open_download(&id) {
+                    return;
+                }
+                self.download_switch = Some(download::Switch::new(id, open.ctx.supervisors.clone()));
+                self.close_menu();
+            }
             Action::MusicVolume(volume) => {
                 if let Some(id) = self.menu.as_ref().and_then(|m| m.ctx.now_playing.as_ref()).map(|n| n.id.clone()) {
                     self.set_music_volume(&id, volume);
@@ -1444,12 +1486,36 @@ impl Service {
         }
     }
 
+    fn advance_download_switch(&mut self) {
+        let Some(mut switch) = self.download_switch.take() else { return };
+        if self.handoff.is_some() {
+            return;
+        }
+        let launcher = self.controls.values().any(|c| c.watch);
+        match switch.step(&self.supervisors(), launcher) {
+            Step::Wait => self.download_switch = Some(switch),
+            Step::Exit(conn) => {
+                self.send_control(conn, "exit");
+                self.download_switch = Some(switch);
+            }
+            Step::Launch => {
+                if can_open_download(&switch.target) && !Path::new(apps::LAUNCH_REQUEST).exists() {
+                    if let Err(error) = apps::request_launch(&switch.target) {
+                        eprintln!("system ui: cannot open {}: {error}", switch.target);
+                    }
+                }
+            }
+            Step::Done => {}
+        }
+    }
+
     /// Gathers what the menu shows.
     fn context(&mut self) -> Context {
         let settings = settings::current();
         let lang = settings.language.app_code();
         let zh = lang.starts_with("zh");
-        let foreground = self.supervisors().pop().map(|(_, id, _)| display_name(&id, lang));
+        let supervisors = self.supervisors();
+        let foreground = supervisors.last().map(|(_, id, _)| display_name(id, lang));
         let now_playing = if self.kids {
             None
         } else {
@@ -1477,6 +1543,8 @@ impl Service {
         let brightness = self.backlight.as_mut().and_then(|b| b.get()).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
         Context {
             foreground,
+            supervisors,
+            download: self.menu.as_ref().and_then(|open| open.ctx.download.clone()),
             can_home: self.can_go_home(),
             now_playing,
             music_volume,
@@ -1965,6 +2033,14 @@ fn battery_percent() -> Option<u8> {
         }
     }
     None
+}
+
+/// Recheck before leaving a game and again before requesting the launch.
+fn can_open_download(id: &str) -> bool {
+    let prefix = apps::prefix();
+    apps::is_valid_id(id)
+        && gizlet_launcher::parental::check_launch(&prefix, id).is_ok()
+        && prefix.join("device/packages/apps").join(id).join(apps::MANIFEST).is_file()
 }
 
 /// Whether the current profile is a child's.

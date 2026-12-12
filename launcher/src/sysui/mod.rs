@@ -12,6 +12,7 @@
 //! - where sound goes when a Bluetooth speaker takes over
 //!   (`gizlet_launcher::audio_route`).
 
+mod download;
 pub mod draw;
 pub mod menu;
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]

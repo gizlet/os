@@ -866,6 +866,32 @@ impl Library {
         self.profile.join("apps").join(id)
     }
 
+    /// Device-wide data belongs to exactly one application UID, even for runner packages.
+    pub fn shared(&self, id: &str) -> PathBuf {
+        self.device_dir().join("shared").join(id)
+    }
+
+    pub(crate) fn prepare_shared(&self, id: &str, user: Option<&crate::accounts::Credentials>) -> io::Result<PathBuf> {
+        if !is_valid_id(id) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid application ID"));
+        }
+        let parent = self.device_dir().join("shared");
+        self.package_folder(&parent)?;
+        if !fs::symlink_metadata(&parent)?.is_dir() {
+            return Err(io::Error::other("invalid shared data root"));
+        }
+        let dir = self.shared(id);
+        if let Some(user) = user.filter(|_| crate::accounts::is_root()) {
+            crate::layout::make_dir(&dir, user.uid, user.gid, 0o700)?;
+        } else {
+            fs::create_dir_all(&dir)?;
+        }
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(io::Error::other("invalid shared directory"));
+        }
+        Ok(dir)
+    }
+
     /// The cache of an app or service that runs as its own user
     /// (`XDG_CACHE_HOME`): its shader cache and GStreamer registry, for every profile.
     pub fn cache_dir(&self, id: &str) -> PathBuf {
@@ -1834,6 +1860,7 @@ pub fn command(library: &Library, app: &App, lang: &str, swap_ab: bool, args: &[
         .env("GIZLET_APP_ID", app.id())
         .env("GIZLET_APP_DIR", &app.dir)
         .env("GIZLET_SAVE_DIR", &saves)
+        .env("GIZLET_SHARED_DIR", library.prepare_shared(app.id(), run_as)?)
         .env("GIZLET_LANG", lang)
         .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" });
     if let Some(user) = run_as {
@@ -1937,6 +1964,7 @@ pub fn runner_command(
         .env("GIZLET_APP_ID", app.id())
         .env("GIZLET_APP_DIR", &app.dir)
         .env("GIZLET_SAVE_DIR", &saves)
+        .env("GIZLET_SHARED_DIR", library.prepare_shared(app.id(), run_as)?)
         .env("GIZLET_LANG", lang)
         .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" })
         .env("GIZLET_RUNTIME_1", &runtime_1)

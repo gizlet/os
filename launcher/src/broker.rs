@@ -73,6 +73,11 @@ pub fn policy(caller: &Caller, args: &[String]) -> Result<Allowed, String> {
         ["store", "upgrade", id] if apps::is_valid_id(id) => Ok(Allowed::Command),
         ["store", "upgrade", ..] => Err("an app may update one Store app at a time: gizlet store upgrade ID".into()),
         ["print", rest @ ..] => print_policy(rest),
+        ["download", "capabilities" | "list" | "watch", "--json"]
+        | ["download", "capabilities" | "list"]
+        | ["download", "submit", "-"] | ["download", "submit", "-", "--json"]
+        | ["download", "status" | "cancel", _] | ["download", "status" | "cancel", _, "--json"]
+        | ["shared", "migrate", _, "--json"] | ["shared", "usage", "--json"] if !caller.service => Ok(Allowed::Command),
         ["run", id, ..] if apps::is_valid_id(id) => Ok(Allowed::Command),
         ["service", action, id, rest @ ..]
             if matches!(*action, "start" | "stop" | "restart" | "status" | "enable" | "disable" | "logs")
@@ -593,6 +598,7 @@ mod tests {
             "store install rocket", "store install gizlet/ppsspp --dev", "store install --dev gizlet.io/idy/rocket", "store upgrade io.gizlet.ppsspp",
             "print", "print printers --json", "print jobs --all", "print status 4", "print discover", "print default", "print paper",
             "print submit - --media A4 --json", "print submit - --wait",
+            "download submit - --json", "download capabilities --json", "download watch --json", "shared migrate library --json",
             "run io.gizlet.ppsspp", "run io.gizlet.ppsspp --games /media/tf2",
         ] {
             assert_eq!(check(&app, allowed), Ok(Allowed::Command), "{allowed}");
@@ -609,6 +615,8 @@ mod tests {
             ("store channel io.gizlet.ppsspp dev", "`gizlet store channel`"),
             ("store login", "`gizlet store login`"),
             ("ai enable", "`gizlet ai enable`"),
+            ("download worker", "is not available"), ("download list --all", "is not available"),
+            ("download submit - --app dev.other", "is not available"), ("shared clear dev.other --yes", "is not available"),
             ("print add ipp://x", "`gizlet print add`"),
             ("print remove p", "`gizlet print remove`"),
             ("print default other", "not change them"),

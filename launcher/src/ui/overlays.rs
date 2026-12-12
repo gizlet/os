@@ -109,6 +109,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::BtDisconnect(_)
             | DialogAction::BtForget(_)
             | DialogAction::ProfileDelete(_)
+            | DialogAction::ClearShared(_)
             | DialogAction::StoreRemove { .. }
             | DialogAction::ConfirmDecline(_)
             | DialogAction::Close => icons::cross_circle(p, icon_x, cy, 26.0, ic),
@@ -151,6 +152,7 @@ fn is_danger_action(action: &DialogAction) -> bool {
             | DialogAction::BtDisconnect(_)
             | DialogAction::BtForget(_)
             | DialogAction::ProfileDelete(_)
+            | DialogAction::ClearShared(_)
             | DialogAction::StoreRemove { .. }
             | DialogAction::PrinterRemoveAsk(_)
             | DialogAction::PrinterRemove(_)

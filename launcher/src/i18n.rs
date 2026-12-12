@@ -622,6 +622,9 @@ strings! {
     StorageAvailable => "可用空间", "Available";
     StorageRuntimes => "运行时", "Runtimes";
     StorageRuntimesNone => "无", "None";
+    StorageShared => "所有用户共享的内容", "Content shared by all profiles";
+    SharedClear => "清空", "Clear";
+    SharedConfirm => "停止此应用的共享下载，清空所有用户的公共内容？个人存档会保留。", "Stop shared downloads and clear this app’s content for all profiles? Personal saves stay.";
     StorageUnavailable => "无法读取容量", "Capacity unavailable";
     Simulated => "模拟设备", "Simulated Devices";
     SimulatedOn => "已开启（GIZLET_FAKE_DEVICES）", "On (GIZLET_FAKE_DEVICES)";

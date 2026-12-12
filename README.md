@@ -115,7 +115,7 @@ Every Gizlet package — game, app, service, or runtime — is described by one 
 
 - **Recommended stack:** **Rust + raylib (6.2 or 6.0)** + [`gizlet/device-input`](https://github.com/gizlet/device-input) (links Runtime 1's DRM/GLES3 `libraylib.so` for 60 FPS 2D & 3D on Mali-G31), or **C/C++ + SDL2 / OpenGL ES 3.0 / Vulkan** against Runtime 1.
 - **Multi-platform in one `gizlet.toml`:** add `aarch64-unknown-linux-gnu` (`lite`) for handhelds, plus optional `wasm32-unknown-emscripten` (instant browser play on `gizlet.io`) and macOS/Windows packages.
-- **Environment provided at launch:** `GIZLET_SAVE_DIR` (per-profile saves), `GIZLET_LANG` (`en` / `zh-CN`), `GIZLET_SWAP_AB`, and `GIZLET_FONT_DIR` (shared Gizlet Sans + Phosphor Icons).
+- **Environment provided at launch:** `GIZLET_SAVE_DIR` (per-profile saves), [`GIZLET_SHARED_DIR`](launcher/README.md#background-downloads) (public content across profiles), `GIZLET_LANG` (`en` / `zh-CN`), `GIZLET_SWAP_AB`, and `GIZLET_FONT_DIR` (shared Gizlet Sans + Phosphor Icons).
 
 ```toml
 id = "io.example.rocket-snail"

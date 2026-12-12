@@ -21,6 +21,8 @@ usage: gizlet <command>
                          for it; pressing Home (FN) ends it
   start ID               hand the screen from the launcher to an app, or to
                          a service's settings
+  download submit -|list|status ID|cancel ID|watch|capabilities [--json]
+  shared usage [APP] [--json] | clear APP --yes | migrate PATH --json
   target                 print this device's target triple and tier
   network site           print this device's official Gizlet HTTPS origin
   input resolve [--json | --sh]
@@ -253,6 +255,8 @@ pub fn main(args: &[String]) -> i32 {
         ("profile" | "profiles", rest) => profile(&library, rest),
         ("inbox", rest) => inbox(&library, rest),
         ("print", rest) => crate::print::cli::main(rest),
+        #[cfg(unix)]
+        ("download" | "shared", rest) => crate::downloads::command(&library, command, rest),
         ("install" | "uninstall" | "remove" | "list" | "run" | "start" | "target", _) => {
             Err(format!("wrong arguments for {command}\n{USAGE}"))
         }
@@ -988,6 +992,10 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             // Print jobs left from before the restart go on.
             if let Err(error) = crate::print::spool::Spool::new(library.prefix()).resume() {
                 eprintln!("gizlet: cannot resume printing: {error}");
+            }
+            #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+            if let Err(error) = crate::downloads::resume(library) {
+                eprintln!("gizlet: cannot resume downloads: {error}");
             }
             // The AI gateway runs whatever services are installed, and Remote
             // Connection whenever the device is signed in and its switch is on.

@@ -6,10 +6,10 @@
 //! | --- | --- |
 //! | `device/`, `packages/`, `packages/apps/`, `packages/services/`, `runtime/`, `launcher-releases/`, `ota/`, `cache/`, `cache/apps/` | root 0711 |
 //! | `packages/apps/<id>/`, `packages/services/<id>/`, the Launcher releases | root, folders 0755, files 0755 when executable, else 0644 |
-//! | `store/`, `settings/`, `inbox/`, `print/` | root 0700 |
+//! | `store/`, `settings/`, `inbox/`, `print/`, `downloads/` | root 0700 |
 //! | `/data/profiles/`, `profiles/<p>/launcher/` | root 0700 |
 //! | `profiles/<p>/`, `profiles/<p>/apps/`, `profiles/<p>/services/` | root 0711 |
-//! | `profiles/<p>/apps/<id>/`, `profiles/<p>/services/<id>/`, `cache/apps/<id>/` | the package's user, 0700 |
+//! | `profiles/<p>/apps/<id>/`, `profiles/<p>/services/<id>/`, `cache/apps/<id>/`, `shared/<id>/` | the package's user, 0700 |
 //! | `profiles/<p>/home/` | 1000:1000, folders 2770, files 0660 (0770 when executable) |
 //!
 //! Every boot, `gizlet service boot` makes the partition so ([`prepare`]),
@@ -166,11 +166,11 @@ pub fn prepare(library: &Library) {
         }
     };
     note(&device, fix_dir(&device, 0, 0, 0o711));
-    for name in ["packages", "packages/apps", "packages/services", "packages/runtimes", "runtime", "launcher-releases", "ota", "cache", "cache/apps"] {
+    for name in ["packages", "packages/apps", "packages/services", "packages/runtimes", "runtime", "launcher-releases", "ota", "cache", "cache/apps", "shared"] {
         let dir = device.join(name);
         note(&dir, fix_dir(&dir, 0, 0, 0o711));
     }
-    for name in ["store", "settings", "inbox", "print"] {
+    for name in ["store", "settings", "inbox", "print", "downloads"] {
         let dir = device.join(name);
         note(&dir, fix_dir(&dir, 0, 0, 0o700));
     }
@@ -184,7 +184,7 @@ pub fn prepare(library: &Library) {
         let launcher = generation.join("launcher");
         note(&launcher, fix_tree(&launcher, &Rule::package()));
     }
-    for dir in subfolders(&device.join("cache/apps")) {
+    for dir in subfolders(&device.join("cache/apps")).into_iter().chain(subfolders(&device.join("shared"))) {
         if let Some(uid) = dir.file_name().and_then(|n| table.get(&n.to_string_lossy())) {
             note(&dir, fix_tree(&dir, &Rule::private(uid)));
         }
@@ -338,7 +338,7 @@ pub fn prepare_now(library: &Library) {
 fn known_ids(library: &Library) -> Vec<String> {
     let profiles = library.prefix().join("profiles");
     let kept = subfolders(&profiles).into_iter().flat_map(|profile| [profile.join("apps"), profile.join("services")]);
-    let mut ids: Vec<String> = [library.apps_dir(), library.services_dir()]
+    let mut ids: Vec<String> = [library.apps_dir(), library.services_dir(), library.device_dir().join("shared")]
         .into_iter()
         .chain(kept)
         .flat_map(|root| subfolders(&root))
