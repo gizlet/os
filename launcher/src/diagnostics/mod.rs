@@ -56,6 +56,7 @@ pub fn read_compatible_list(path: &Path) -> Vec<String> {
 pub enum BoardModel {
     R36Max2,
     R36sV30,
+    R36sV12,
     R36sV20,
     G80c,
     Eeclone,
@@ -68,12 +69,19 @@ impl BoardModel {
         match self {
             Self::R36Max2 => "R36MAX2",
             Self::R36sV30 => "R36S V30",
+            Self::R36sV12 => "R36S V12",
             Self::R36sV20 => "R36S V20",
             Self::G80c => "G80C",
             Self::Eeclone => "EEClone RK3326",
             Self::Other(s) if !s.is_empty() => s.as_str(),
             Self::Other(_) => "Unknown",
         }
+    }
+
+    /// True if this board routes internal speaker audio through an external
+    /// amplifier gated by `'Internal Speakers'` while keeping `Playback Mux` on `HP`.
+    pub fn uses_external_speaker_amp(&self) -> bool {
+        matches!(self, Self::R36Max2 | Self::R36sV12)
     }
 
     /// True if this board is any recognized R36/RK3326 handheld variant.
@@ -97,6 +105,9 @@ pub fn detect_board_model_from(compatible_path: &Path, model_path: &Path) -> Boa
         if compat == "gameconsole,r36s-v30" {
             return BoardModel::R36sV30;
         }
+        if compat == "gameconsole,r36s-v12" {
+            return BoardModel::R36sV12;
+        }
         if compat == "gameconsole,r36s-v20" {
             return BoardModel::R36sV20;
         }
@@ -115,6 +126,9 @@ pub fn detect_board_model_from(compatible_path: &Path, model_path: &Path) -> Boa
         }
         if lower.contains("r36s v30") {
             return BoardModel::R36sV30;
+        }
+        if lower.contains("r36s v12") {
+            return BoardModel::R36sV12;
         }
         if lower.contains("r36s v20") {
             return BoardModel::R36sV20;
@@ -564,6 +578,13 @@ gpiochip3: GPIOs 608-639, parent: platform/ff270000.gpio, gpio3:
             detect_board_model_from(&compat, &model),
             BoardModel::R36sV30
         );
+
+        fs::write(&compat, b"gameconsole,r36s-v12\0rockchip,rk3326\0").unwrap();
+        assert_eq!(
+            detect_board_model_from(&compat, &model),
+            BoardModel::R36sV12
+        );
+        assert!(BoardModel::R36sV12.uses_external_speaker_amp());
 
         fs::write(&compat, b"gameconsole,r36s-v20\0rockchip,rk3326\0").unwrap();
         assert_eq!(

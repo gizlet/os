@@ -453,7 +453,7 @@ def main():
         resolved_fw = (fw_root / fw_rel).resolve()
         assert resolved_fw.is_relative_to(fw_root), f"firmware escapes /usr/lib/firmware: {fw_rel}"
         assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"missing firmware {fw_rel}"
-    for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2"):
+    for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2", "usr/lib/gizlet/audio-jack.d/R36SV12"):
         assert os.access(root / installed, os.X_OK), installed
     for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint"):
         assert (root / tool).exists(), f"/{tool}"

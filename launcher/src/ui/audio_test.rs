@@ -8,7 +8,7 @@ use crate::i18n::T;
 use gizlet_launcher::diagnostics::audio::{
     rk817_reg_name, AudioHardwareReport, PlaybackMux, Rk817Regmap,
 };
-use gizlet_launcher::diagnostics::{BoardModel, DebugGpioPin};
+use gizlet_launcher::diagnostics::DebugGpioPin;
 use rayui::geom::Rect;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -144,10 +144,10 @@ fn row_text(app: &App, state: &AudioTestState, row: AudioTestRow) -> (String, St
             }
         }
         AudioTestRow::Route => {
-            let max2 = state.report.as_ref().is_some_and(|r| {
-                r.mixer.internal_speakers.is_some() || r.board == BoardModel::R36Max2
+            let amplified = state.report.as_ref().is_some_and(|r| {
+                r.mixer.internal_speakers.is_some() || r.board.uses_external_speaker_amp()
             });
-            if max2 {
+            if amplified {
                 let on = state
                     .report
                     .as_ref()
