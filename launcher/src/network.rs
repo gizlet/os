@@ -26,9 +26,15 @@ pub struct Link {
 }
 
 impl Link {
-    /// The address to show: IPv4 first, as people type it.
+    /// The address to show: routable IPv4 first, then IPv4 link-local (such as
+    /// direct-cable `usb0`), then IPv6.
     pub fn address(&self) -> Option<IpAddr> {
-        self.addresses.iter().find(|address| address.is_ipv4()).or(self.addresses.first()).copied()
+        self.addresses
+            .iter()
+            .find(|address| matches!(address, IpAddr::V4(v4) if !v4.is_link_local()))
+            .or_else(|| self.addresses.iter().find(|address| address.is_ipv4()))
+            .or(self.addresses.first())
+            .copied()
     }
 }
 
@@ -64,8 +70,10 @@ pub fn links() -> Vec<Link> {
         if !connected || flags & libc::IFF_LOOPBACK as u32 != 0 || entry.ifa_addr.is_null() {
             continue;
         }
-        let Some(address) = (unsafe { socket_address(entry.ifa_addr) }).filter(routable) else { continue };
         let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy().into_owned();
+        let Some(address) = (unsafe { socket_address(entry.ifa_addr) }).filter(|addr| routable_for(&name, addr)) else {
+            continue;
+        };
         match links.iter_mut().find(|link| link.name == name) {
             Some(link) => link.addresses.push(address),
             None => {
@@ -101,6 +109,26 @@ unsafe fn socket_address(address: *const libc::sockaddr) -> Option<IpAddr> {
         }
         _ => None,
     }
+}
+
+fn is_usb_gadget_iface(name: &str) -> bool {
+    if name == "usb0" {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(uevent) = std::fs::read_to_string(std::path::Path::new("/sys/class/net").join(name).join("uevent")) {
+            return uevent.lines().any(|line| line == "DEVTYPE=gadget");
+        }
+    }
+    false
+}
+
+fn routable_for(name: &str, address: &IpAddr) -> bool {
+    if routable(address) {
+        return true;
+    }
+    matches!(address, IpAddr::V4(v4) if v4.is_link_local() && is_usb_gadget_iface(name))
 }
 
 fn routable(address: &IpAddr) -> bool {
@@ -189,5 +217,22 @@ mod tests {
         assert!(!routable(&"169.254.3.1".parse().unwrap()));
         assert!(!routable(&"fe80::1".parse().unwrap()));
         assert!(routable(&"2001:db8::2".parse().unwrap()));
+        assert!(routable_for("usb0", &"169.254.42.10".parse().unwrap()));
+        assert!(!routable_for("eth0", &"169.254.42.10".parse().unwrap()));
+
+        let usb = Link {
+            name: "usb0".into(),
+            kind: Kind::Ethernet,
+            addresses: vec!["169.254.42.10".parse().unwrap(), "192.168.2.5".parse().unwrap()],
+            connection: 1,
+        };
+        assert_eq!(usb.address(), "192.168.2.5".parse().ok());
+        let usb_ll_only = Link {
+            name: "usb0".into(),
+            kind: Kind::Ethernet,
+            addresses: vec!["169.254.42.10".parse().unwrap()],
+            connection: 1,
+        };
+        assert_eq!(usb_ll_only.address(), "169.254.42.10".parse().ok());
     }
 }

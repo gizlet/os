@@ -94,6 +94,7 @@ PROFILE is a profile's ID or name.
                          (off until turned on)
   remote disconnect ID   end a connected computer's or browser's session
   remote serve           run the service here (gizlet-remote.service does)
+  usb-relay serve        run the USB reverse network relay (gizlet-usb-relay.service does)
   bt-remote serve        run Bluetooth remote UHID + ATVV voice daemon
 
 Apps install in <prefix>/device/packages/apps/<ID> and services in
@@ -247,6 +248,7 @@ pub fn main(args: &[String]) -> i32 {
         ("ai", rest) => ai(&library, rest),
         ("remote", rest) => remote(&library, rest),
         ("bt-remote", rest) => bt_remote(library.device_dir(), rest),
+        ("usb-relay", rest) => usb_relay(library.prefix(), rest),
         ("store", rest) => store_command(&library, rest),
         ("profile" | "profiles", rest) => profile(&library, rest),
         ("inbox", rest) => inbox(&library, rest),
@@ -320,6 +322,21 @@ fn bt_remote(device_dir: std::path::PathBuf, args: &[String]) -> Result<(), Stri
     {
         let _ = (device_dir, args);
         Err("gizlet bt-remote is only supported on Linux".into())
+    }
+}
+
+fn usb_relay(prefix: &Path, args: &[String]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        match args {
+            [sub] if sub == "serve" => crate::usb_relay::run_serve(prefix),
+            _ => Err("usage: gizlet usb-relay serve".into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (prefix, args);
+        Err("gizlet usb-relay is only supported on Unix".into())
     }
 }
 

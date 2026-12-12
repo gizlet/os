@@ -40,7 +40,14 @@ def check(dtb, fdt, check_device_tree):
     else:
         raise AssertionError("opp-560000000 should be removed from /opp-table-1 on R36MAX2")
     assert fdt(dtb, "/r36-usb-route", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
-    assert fdt(dtb, "/usb@ff300000", "dr_mode") == "host"
+    assert fdt(dtb, "/usb@ff300000", "usb-role-switch") == ""
+    assert fdt(dtb, "/usb@ff300000", "role-switch-default-mode") == "host"
+    try:
+        fdt(dtb, "/usb@ff300000", "dr_mode")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("dr_mode should be absent on /usb@ff300000 so usb-role-switch works")
     panel = "/dsi@ff450000/panel@0"
     encoded = fdt(dtb, panel, "panel_description", "bx")
     lines = bytes(int(part, 16) for part in encoded.split()).rstrip(b"\0").decode().split("\0")

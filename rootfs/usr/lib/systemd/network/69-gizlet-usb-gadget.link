@@ -1,0 +1,6 @@
+# Beat Debian's 73-usb-net-by-mac.link so the CDC-NCM USB gadget always keeps usb0.
+[Match]
+Type=gadget
+
+[Link]
+Name=usb0

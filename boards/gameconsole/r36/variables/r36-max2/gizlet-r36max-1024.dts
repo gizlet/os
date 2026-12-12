@@ -120,7 +120,8 @@
 };
 
 &usb20_otg {
-	dr_mode = "host";
+	usb-role-switch;
+	role-switch-default-mode = "host";
 	/delete-property/ vbus-supply;
 };
 

@@ -26,6 +26,9 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/gizlet/features/system-channel": "usr/lib/gizlet/features/system-channel",
     "//rootfs:usr/lib/modprobe.d/gizlet-cast.conf": "usr/lib/modprobe.d/gizlet-cast.conf",
     "//rootfs:usr/lib/sysctl.d/gizlet.conf": "usr/lib/sysctl.d/gizlet.conf",
+    "//rootfs:usr/lib/systemd/network/19-gizlet-usb-gadget.network": "usr/lib/systemd/network/19-gizlet-usb-gadget.network",
+    "//rootfs:usr/lib/systemd/network/20-gizlet-wired.network": "usr/lib/systemd/network/20-gizlet-wired.network",
+    "//rootfs:usr/lib/systemd/network/69-gizlet-usb-gadget.link": "usr/lib/systemd/network/69-gizlet-usb-gadget.link",
     "//rootfs:usr/lib/systemd/network/70-gizlet-wlan.link": "usr/lib/systemd/network/70-gizlet-wlan.link",
     "//rootfs:usr/lib/systemd/system/bluealsa.service.d/gizlet.conf": "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/iwd.service.d/gizlet.conf": "usr/lib/systemd/system/iwd.service.d/gizlet.conf",
@@ -49,9 +52,12 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-services.service": "usr/lib/systemd/system/gizlet-services.service",
     "//rootfs:usr/lib/systemd/system/gizlet-ssh.service": "usr/lib/systemd/system/gizlet-ssh.service",
     "//rootfs:usr/lib/systemd/system/gizlet-switches.service": "usr/lib/systemd/system/gizlet-switches.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-usb-boot-guard.service": "usr/lib/systemd/system/gizlet-usb-boot-guard.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-usb-relay.service": "usr/lib/systemd/system/gizlet-usb-relay.service",
     "//rootfs:usr/lib/systemd/system/gizlet-var.service": "usr/lib/systemd/system/gizlet-var.service",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules": "usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-hostname.rules": "usr/lib/udev/rules.d/90-gizlet-hostname.rules",
+    "//rootfs:usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules": "usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules",
     "//rootfs:usr/lib/gizlet/launcher/allowed_signers": "usr/lib/gizlet/launcher/allowed_signers",
     "@bun//:LICENSE.md": "usr/share/licenses/bun/LICENSE.md",
     "//third_party/glibc:LGPL-2.1": "usr/share/licenses/glibc-LGPL-2.1",
@@ -72,6 +78,7 @@ ROOTFS_EXECUTABLES = {
     "//rootfs:usr/lib/gizlet/gizlet-setup": "usr/lib/gizlet/gizlet-setup",
     "//rootfs:usr/lib/gizlet/gizlet-ssh": "usr/lib/gizlet/gizlet-ssh",
     "//rootfs:usr/lib/gizlet/gizlet-switch": "usr/lib/gizlet/gizlet-switch",
+    "//rootfs:usr/lib/gizlet/gizlet-usb-device": "usr/lib/gizlet/gizlet-usb-device",
     "//rootfs:usr/lib/gizlet/gizlet-var": "usr/lib/gizlet/gizlet-var",
     "//rootfs:usr/lib/gizlet/save-boot-log": "usr/lib/gizlet/save-boot-log",
     "@bun//:bun": "usr/bin/bun",
@@ -104,7 +111,10 @@ ROOTFS_ENABLE = [
     # The boot splash, from early boot until the Launcher takes the display.
     "gizlet-splash.service",
     "gizlet-switches.service",
+    "gizlet-usb-boot-guard.service",
     "gizlet-var.service",
+    # Automatic DHCP and Link-Local for wired USB Ethernet, phone tethering and USB gadget (usb0).
+    "systemd-networkd.service",
     # The clock from the network once Wi-Fi is up; the RK817 RTC keeps it across reboots.
     "systemd-timesyncd.service",
 ]
@@ -142,6 +152,7 @@ ROOTFS_MASK = [
     "serial-getty@.service",
     "systemd-firstboot.service",
     "systemd-journal-catalog-update.service",
+    "systemd-networkd-wait-online.service",
     "systemd-update-done.service",
 ]
 

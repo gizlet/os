@@ -37,6 +37,8 @@ mod supervise;
 #[cfg(unix)]
 pub mod system_ui;
 pub mod usb;
+#[cfg(unix)]
+pub mod usb_relay;
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
 pub mod volume_keys;
 

@@ -49,9 +49,16 @@ def check(dtb, fdt, check_device_tree):
         pass
     else:
         raise AssertionError("opp-560000000 should be removed from /opp-table-1 on V20")
-    assert fdt(dtb, "/usb@ff300000", "dr_mode") == "host"
+    assert fdt(dtb, "/usb@ff300000", "usb-role-switch") == ""
+    assert fdt(dtb, "/usb@ff300000", "role-switch-default-mode") == "host"
     assert fdt(dtb, "/usb@ff300000", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
-    assert fdt(dtb, "/vcc_host", "regulator-boot-on") == ""
+    for node, prop in (("/usb@ff300000", "dr_mode"), ("/vcc_host", "regulator-boot-on")):
+        try:
+            fdt(dtb, node, prop)
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError(f"{prop} should be absent on {node} so OTG role switch controls VBUS")
     assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG5", "regulator-min-microvolt", "u") == "3300000"
     assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG5", "regulator-max-microvolt", "u") == "3300000"
     assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-min-microvolt", "u") == "3300000"

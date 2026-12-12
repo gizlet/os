@@ -1,0 +1,13 @@
+[Unit]
+Description=Gizlet USB reverse network relay
+After=systemd-resolved.service
+Wants=systemd-resolved.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/gizlet usb-relay serve
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

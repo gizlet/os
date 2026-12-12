@@ -388,6 +388,7 @@ pub enum ItemId {
     BtRemoteSlot(GamepadButton),
     BtRemoteResetOverrides,
     UsbRefresh,
+    UsbDevice,
     Ssh,
     SshPassword,
     /// Remote Connection's Wi-Fi Access, on or off.
@@ -1468,6 +1469,7 @@ pub struct App {
     pub bt_guided: Option<BtGuidedModal>,
     pub bt_learn: Option<BtLearnModal>,
     pub ssh_switching: Option<bool>,
+    pub usb_device_switching: Option<bool>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
     pub dialog: Option<Dialog>,
@@ -1743,6 +1745,7 @@ impl App {
             bt_guided: None,
             bt_learn: None,
             ssh_switching: None,
+            usb_device_switching: None,
             zone_switching: None,
             dialog: None,
             keyboard: None,
@@ -1955,6 +1958,7 @@ impl App {
             || self.bt.scanning
             || self.bt.busy.is_some()
             || self.ssh_switching.is_some()
+            || self.usb_device_switching.is_some()
             || self.remote.switching.is_some()
             || self.zone_switching.is_some()
             || self.profiles.busy()
@@ -3656,6 +3660,11 @@ impl App {
                         self.ssh_switching = None;
                     }
                 }
+                if let Ok(usb_dev) = &s.usb_device {
+                    if self.usb_device_switching == Some(usb_dev.on()) {
+                        self.usb_device_switching = None;
+                    }
+                }
                 if let Ok(c) = &s.clock {
                     let old_zone = self.snapshot.as_ref().and_then(|old| old.clock.as_ref().ok()).map(|oc| oc.zone.as_str());
                     if old_zone != Some(c.zone.as_str()) {
@@ -3782,11 +3791,31 @@ impl App {
                     Err(e) => self.toast(T::Failed.fmt(l, &[&e])),
                 }
             }
+            Event::UsbDeviceError(err) => {
+                self.usb_device_switching = None;
+                match err {
+                    crate::system::UsbGadgetError::CableAttached => {
+                        self.dialog = Some(Dialog {
+                            title: self.t(T::UsbDeviceUnplugModal).into(),
+                            buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
+                            focus: 0,
+                            opened: self.time,
+                        });
+                    }
+                    crate::system::UsbGadgetError::ExternalPeripheral(name) => {
+                        self.toast(T::UsbDeviceExtBusy.fmt(l, &[&name]));
+                    }
+                    crate::system::UsbGadgetError::Message(msg) => {
+                        self.toast(T::Failed.fmt(l, &[&msg]));
+                    }
+                }
+            }
             Event::Failed(e) => {
                 self.wifi.switching = None;
                 self.bt.busy = None;
                 self.bt.scanning = false;
                 self.ssh_switching = None;
+                self.usb_device_switching = None;
                 self.zone_switching = None;
                 self.toast(T::Failed.fmt(l, &[&e]));
             }
@@ -5429,8 +5458,25 @@ impl App {
                 self.revision += 1;
             }
             ItemId::WifiPower => {
-                self.wifi.switching = Some(!current);
-                self.system.send(Request::WifiPower(!current));
+                let blocked_by_usb = !current
+                    && self.snapshot.as_ref().is_some_and(|s| {
+                        let shared_bus = s
+                            .usb_route
+                            .as_ref()
+                            .is_some_and(|r| r.has_usb_route_driver || r.has_wifi_power_driver);
+                        shared_bus && matches!(&s.usb_device, Ok(u) if u.on())
+                    });
+                if blocked_by_usb {
+                    self.toast(self.t(T::UsbDeviceWifiBlocked).to_string());
+                } else {
+                    self.wifi.switching = Some(!current);
+                    self.system.send(Request::WifiPower(!current));
+                }
+            }
+            ItemId::UsbDevice => {
+                let target = !current;
+                self.usb_device_switching = Some(target);
+                self.system.send(Request::UsbDevice(target));
             }
             ItemId::Ssh => {
                 self.ssh_switching = Some(!current);
@@ -6385,6 +6431,7 @@ impl App {
                 }
             }
             Category::Ssh => {
+                self.usb_device_items(snap, &mut items);
                 self.remote_items(snap, &mut items);
                 items.push(Item::section(t(T::SshSection)));
                 match &snap.ssh {
@@ -6679,6 +6726,45 @@ impl App {
         items
     }
 
+    /// Settings → Remote Connection's top USB Computer Mode section (CDC-NCM
+    /// device mode + desktop zero-config network relay), shown on OTG dual-role hardware.
+    fn usb_device_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
+        let Ok(usb_dev) = &snap.usb_device else { return };
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+        items.push(Item::section(t(T::UsbDeviceSection)));
+        let on = self.usb_device_switching.unwrap_or(usb_dev.on());
+        items.push(Item::new(ItemId::UsbDevice, t(T::UsbDeviceToggle), ItemValue::Toggle(on)));
+        match usb_dev.mode {
+            crate::system::UsbDeviceMode::Host => {
+                items.push(Item::notice(t(T::UsbDeviceAbout), ""));
+            }
+            crate::system::UsbDeviceMode::AwaitingUnplug => {
+                items.push(Item::info(t(T::BatteryState), t(T::UsbDeviceAwaitingUnplug)));
+                items.push(Item::notice(t(T::UsbDeviceAwaitingUnplugBody), ""));
+            }
+            crate::system::UsbDeviceMode::Device => {
+                if let Some(host) = &usb_dev.relay_host {
+                    items.push(Item::info(t(T::BatteryState), T::UsbDeviceConnectedTo.fmt(l, &[host])));
+                    let share_text = if usb_dev.relay_sharing {
+                        t(T::UsbDeviceSharingActive)
+                    } else {
+                        t(T::UsbDeviceSharingDirect)
+                    };
+                    items.push(Item::info(t(T::UsbDeviceSharingLabel), share_text));
+                } else if usb_dev.cable_connected {
+                    items.push(Item::info(t(T::BatteryState), t(T::UsbDeviceConnected)));
+                    if let Some(ip) = &usb_dev.ipv4 {
+                        items.push(Item::info(t(T::RemoteAddress), ip.clone()));
+                    }
+                } else {
+                    items.push(Item::info(t(T::BatteryState), t(T::UsbDeviceWaiting)));
+                    items.push(Item::notice(t(T::UsbDeviceWaitingBody), ""));
+                }
+            }
+        }
+    }
+
     fn usb_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
         let t = |k: T| self.t(k).to_string();
         if let Some(route) = &snap.usb_route {
@@ -6693,6 +6779,11 @@ impl App {
                 t(T::UsbVbus),
                 ItemValue::WideInfo(route.vbus_value(zh)),
             ));
+        }
+        if matches!(&snap.usb_device, Ok(u) if u.on()) {
+            items.push(Item::notice(t(T::UsbDeviceSection), t(T::UsbDeviceActiveInUsbPage)));
+            items.push(Item::new(ItemId::UsbRefresh, t(T::Refresh), ItemValue::Button));
+            return;
         }
         if snap.usb.is_empty() {
             items.push(Item::notice(t(T::UsbNoDevices), t(T::UsbNoDevicesBody)));
@@ -8001,7 +8092,7 @@ mod tests {
         std::fs::write(run.join("remote-notice.json"), r#"{"seq":7,"event":"signed_out","name":""}"#).unwrap();
         app.time += 2.0;
         app.update(&Input::default(), 0.01);
-        assert!(app.toasts.iter().any(|toast| toast.text == "Signed out on gizlet.io; Wi-Fi Access is off"));
+        assert!(app.toasts.iter().any(|toast| toast.text == app.t(T::RemoteSignedOutOnSite)));
         assert!(app.store.account.is_none());
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -10586,6 +10677,82 @@ mod tests {
         assert_eq!(app.page(), Page::Settings);
         assert_eq!(app.focused_category(), Category::Usb);
         assert!(app.focus.in_content);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn usb_device_mode_ui_interlocks_and_status() {
+        use crate::system::{UsbDeviceMode, UsbDeviceState, UsbGadgetError};
+        use gizlet_launcher::diagnostics::{
+            usb_route::{RegulatorStatus, UsbRouteReport, UsbRouteTarget},
+            BoardModel,
+        };
+
+        let prefix = test_prefix("usb-device-ui");
+        let (system, requests) = System::for_test();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.system = system;
+        app.settings.language = Language::En;
+
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.usb_device = Ok(UsbDeviceState { mode: UsbDeviceMode::Host, ..Default::default() });
+        snap.usb_route = Some(UsbRouteReport {
+            board: BoardModel::R36Max2,
+            has_usb_route_driver: true,
+            has_wifi_power_driver: false,
+            internal_wifi_forced: Some(false),
+            route_target: UsbRouteTarget::ExternalOtg,
+            select_gpio: None,
+            vbus: RegulatorStatus::default(),
+            internal_wifi_usb: None,
+            external_otg_devices: Vec::new(),
+            iwd_active: Some(false),
+        });
+        app.snapshot = Some(snap.clone());
+
+        // Host mode: top of Remote Connection shows toggle OFF + description.
+        let items = app.settings_items(Category::Ssh);
+        assert_eq!(items[0], Item::section(app.t(T::UsbDeviceSection)));
+        let toggle_off = Item::new(ItemId::UsbDevice, app.t(T::UsbDeviceToggle), ItemValue::Toggle(false));
+        assert_eq!(items[1], toggle_off);
+        app.activate(&toggle_off);
+        assert_eq!(requests.try_recv().ok(), Some(Request::UsbDevice(true)));
+
+        // Active Device mode with desktop relay sharing internet.
+        snap.usb_device = Ok(UsbDeviceState {
+            mode: UsbDeviceMode::Device,
+            iface: Some("usb0".into()),
+            udc_state: Some("configured".into()),
+            cable_connected: true,
+            ipv4: Some("169.254.42.10".into()),
+            ipv6_ll: Some("fe80::2".into()),
+            relay_host: Some("Yan's MacBook".into()),
+            relay_sharing: true,
+        });
+        app.snapshot = Some(snap.clone());
+        let items = app.settings_items(Category::Ssh);
+        assert!(items.contains(&Item::info(app.t(T::BatteryState), "Connected · Yan's MacBook")));
+        assert!(items.contains(&Item::info(app.t(T::UsbDeviceSharingLabel), app.t(T::UsbDeviceSharingActive))));
+
+        // Turning on Wi-Fi on shared-bus MAX2 while USB Device is active is blocked.
+        app.activate(&Item::new(ItemId::WifiPower, app.t(T::Wifi), ItemValue::Toggle(false)));
+        assert!(requests.try_recv().is_err(), "Wi-Fi power-on must be blocked during USB Device mode");
+
+        // USB Devices page reflects active Device mode notice.
+        let usb_items = app.settings_items(Category::Usb);
+        assert!(usb_items.contains(&Item::notice(app.t(T::UsbDeviceSection), app.t(T::UsbDeviceActiveInUsbPage))));
+
+        // CableAttached error opens the safety modal dialog.
+        app.on_event(Event::UsbDeviceError(UsbGadgetError::CableAttached));
+        let dlg = app.dialog.as_ref().expect("safety modal dialog");
+        assert_eq!(dlg.title, app.t(T::UsbDeviceUnplugModal));
+
+        // AwaitingUnplug state displays unplug guidance.
+        snap.usb_device = Ok(UsbDeviceState { mode: UsbDeviceMode::AwaitingUnplug, cable_connected: true, ..Default::default() });
+        app.snapshot = Some(snap);
+        let items = app.settings_items(Category::Ssh);
+        assert!(items.contains(&Item::info(app.t(T::BatteryState), app.t(T::UsbDeviceAwaitingUnplug))));
 
         let _ = std::fs::remove_dir_all(prefix);
     }

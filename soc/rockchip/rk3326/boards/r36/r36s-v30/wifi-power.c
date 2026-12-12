@@ -23,6 +23,15 @@ static int r36_wifi_set(struct r36_wifi_power *pwr, bool on)
 	return ret;
 }
 
+static ssize_t internal_wifi_show(struct device *dev, struct device_attribute *attr,
+				  char *buf)
+{
+	struct r36_wifi_power *pwr = dev_get_drvdata(dev);
+
+	guard(mutex)(&pwr->lock);
+	return sysfs_emit(buf, "%d\n", pwr->enabled ? 1 : 0);
+}
+
 static ssize_t internal_wifi_store(struct device *dev, struct device_attribute *attr,
 				   const char *buf, size_t count)
 {
@@ -36,7 +45,7 @@ static ssize_t internal_wifi_store(struct device *dev, struct device_attribute *
 	ret = r36_wifi_set(pwr, on);
 	return ret ? ret : (ssize_t)count;
 }
-static DEVICE_ATTR_WO(internal_wifi);
+static DEVICE_ATTR_RW(internal_wifi);
 
 static void r36_wifi_disconnect(void *data)
 {

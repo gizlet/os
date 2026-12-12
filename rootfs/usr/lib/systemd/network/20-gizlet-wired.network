@@ -1,0 +1,17 @@
+# Automatic DHCP + IPv4/IPv6 Link-Local + mDNS for USB Ethernet adapters and
+# phone USB tethering (Host mode). Excludes Wi-Fi (managed by iwd), tunnels,
+# USB gadget (19-gizlet-usb-gadget.network), and QEMU's virtio_net test NIC.
+[Match]
+Type=ether
+Driver=!virtio_net
+Kind=!*
+Name=!lo wlan* wlx* tun* tailscale*
+
+[Network]
+DHCP=yes
+LinkLocalAddressing=yes
+IPv4LLRoute=no
+MulticastDNS=yes
+
+[DHCPv4]
+RouteMetric=200
