@@ -1633,6 +1633,9 @@ impl Device {
             .or_else(|_| fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path))
             .ok()?;
         let fd = file.as_raw_fd();
+        if gizlet_launcher::uinput_broker::is_broker_device_fd(fd) {
+            return None;
+        }
         let mut types = [0u8; 4];
         if unsafe { libc::ioctl(fd, eviocgbit(0, 4), types.as_mut_ptr()) } < 0 {
             return None;

@@ -1559,6 +1559,144 @@ def rootfs_app(image):
                 "runtime.sqfs": (image, 0o644)})
 
 
+def check_uinput_broker(console):
+    """Verifies the per-app GIZLET_UINPUT_SOCK broker end-to-end against the real Linux kernel:
+    non-root apps receive a per-UID socket while /dev/uinput stays EACCES, can create a real kernel
+    /dev/input/event* device, inject allowed keys (KEY_A), have forbidden system keys
+    (KEY_POWER / BTN_MODE / KEY_VOLUMEUP) dropped, and see the kernel device disappear immediately
+    upon disconnect/exit."""
+    script = (
+        b'use strict;\n'
+        b'use warnings;\n'
+        b'use Socket qw(PF_UNIX SOCK_STREAM sockaddr_un);\n'
+        b'use Fcntl qw(O_RDONLY O_RDWR O_NONBLOCK);\n'
+        b'use POSIX qw(EACCES);\n'
+        b'my $sock = $ENV{GIZLET_UINPUT_SOCK} // die "missing GIZLET_UINPUT_SOCK\\n";\n'
+        b'die "bad sock path: $sock\\n" unless $sock =~ m{^/run/gizlet/uinput/[0-9a-f]{16}-\\d+\\.sock$};\n'
+        b'my @st = stat($sock) or die "stat sock: $!\\n";\n'
+        b'my @dst = stat("/run/gizlet/uinput") or die "stat dir: $!\\n";\n'
+        b'die "bad sock owner/mode\\n" unless -S $sock && $st[4] == $< && ($st[2] & 0777) == 0600;\n'
+        b'die "bad dir owner/mode\\n" unless $dst[4] == 0 && ($dst[2] & 0777) == 0755;\n'
+        b'print "uinput-sock-perms-ok\\n";\n'
+        b'if (sysopen(my $raw, "/dev/uinput", O_RDWR)) { die "opened /dev/uinput unexpectedly\\n"; }\n'
+        b'die "expected EACCES on /dev/uinput, got $!\\n" unless $! == EACCES;\n'
+        b'print "uinput-eacces\\n";\n'
+        b'socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die "socket: $!\\n";\n'
+        b'connect($s, sockaddr_un($sock)) or die "connect: $!\\n";\n'
+        b'sub send_all {\n'
+        b'    my ($fh, $buf) = @_;\n'
+        b'    my $off = 0;\n'
+        b'    while ($off < length($buf)) {\n'
+        b'        my $n = syswrite($fh, $buf, length($buf) - $off, $off);\n'
+        b'        die "syswrite: $!\\n" unless defined $n;\n'
+        b'        $off += $n;\n'
+        b'    }\n'
+        b'}\n'
+        b'sub read_line {\n'
+        b'    my ($fh) = @_;\n'
+        b'    my $line = "";\n'
+        b'    my $deadline = time() + 5;\n'
+        b'    while (time() <= $deadline) {\n'
+        b'        my $rin = ""; vec($rin, fileno($fh), 1) = 1;\n'
+        b'        my $ready = select($rin, undef, undef, 0.2);\n'
+        b'        next unless $ready > 0;\n'
+        b'        my $ch = "";\n'
+        b'        my $n = sysread($fh, $ch, 1);\n'
+        b'        die "eof reading line\\n" unless defined($n) && $n > 0;\n'
+        b'        $line .= $ch;\n'
+        b'        return $line if $ch eq "\\n";\n'
+        b'    }\n'
+        b'    die "timeout reading line\\n";\n'
+        b'}\n'
+        b'send_all($s, "PING\\n");\n'
+        b'my $pong = read_line($s);\n'
+        b'die "bad ping reply: $pong" unless $pong eq "PONG\\n";\n'
+        b'send_all($s, "CREATE keyboard gizlet-e2e-kbd\\n");\n'
+        b'my $created = read_line($s);\n'
+        b'die "bad create reply: $created" unless $created eq "OK\\n";\n'
+        b'print "uinput-create-ok\\n";\n'
+        b'my ($evname, $evfh);\n'
+        b'for (1..100) {\n'
+        b'    for my $namefile (glob("/sys/class/input/event*/device/name")) {\n'
+        b'        open(my $nf, "<", $namefile) or next;\n'
+        b'        my $name = <$nf>;\n'
+        b'        close($nf);\n'
+        b'        next unless defined($name) && $name eq "gizlet-e2e-kbd\\n";\n'
+        b'        if ($namefile =~ m{/sys/class/input/(event\\d+)/device/name$}) {\n'
+        b'            my $cand = $1;\n'
+        b'            if (sysopen(my $fh, "/dev/input/$cand", O_RDONLY | O_NONBLOCK)) {\n'
+        b'                $evname = $cand;\n'
+        b'                $evfh = $fh;\n'
+        b'                last;\n'
+        b'            }\n'
+        b'        }\n'
+        b'    }\n'
+        b'    last if defined $evfh;\n'
+        b'    select(undef, undef, undef, 0.05);\n'
+        b'}\n'
+        b'die "kernel evdev node did not appear or become readable\\n" unless defined $evfh;\n'
+        b'sub slurp { open(my $f, "<", $_[0]) or return ""; local $/; my $v = <$f>; close($f); $v =~ s/\\s+$//; $v }\n'
+        b'my $bus = slurp("/sys/class/input/$evname/device/id/bustype");\n'
+        b'my $ven = slurp("/sys/class/input/$evname/device/id/vendor");\n'
+        b'my $prd = slurp("/sys/class/input/$evname/device/id/product");\n'
+        b'die "unexpected id $bus:$ven:$prd\\n" unless $bus eq "0006" && $ven eq "475a" && $prd eq "5549";\n'
+        b'print "uinput-evdev-ok\\n";\n'
+        b'my $drain = "";\n'
+        b'while (sysread($evfh, $drain, 240)) {}\n'
+        b'send_all($s,\n'
+        b'    "EV 1 116 1\\nEV 0 0 0\\nEV 1 116 0\\nEV 0 0 0\\n" .\n'
+        b'    "EV 1 316 1\\nEV 0 0 0\\nEV 1 316 0\\nEV 0 0 0\\n" .\n'
+        b'    "EV 1 115 1\\nEV 0 0 0\\nEV 1 115 0\\nEV 0 0 0\\n" .\n'
+        b'    "EV 1 30 1\\nEV 0 0 0\\nEV 1 30 0\\nEV 0 0 0\\n" .\n'
+        b'    "PING\\n");\n'
+        b'my $barrier = read_line($s);\n'
+        b'die "bad barrier reply: $barrier" unless $barrier eq "PONG\\n";\n'
+        b'my ($saw_a_down, $saw_a_up, $saw_forbidden) = (0, 0, 0);\n'
+        b'for (1..40) {\n'
+        b'    my $buf = "";\n'
+        b'    while (my $n = sysread($evfh, $buf, 24)) {\n'
+        b'        last if $n != 24;\n'
+        b'        my ($sec, $usec, $type, $code, $val) = unpack("q<q<S<S<l<", $buf);\n'
+        b'        if ($type == 1) {\n'
+        b'            $saw_a_down = 1 if $code == 30 && $val == 1;\n'
+        b'            $saw_a_up = 1 if $code == 30 && $val == 0;\n'
+        b'            $saw_forbidden = 1 if $code == 116 || $code == 316 || $code == 115;\n'
+        b'        }\n'
+        b'    }\n'
+        b'    last if $saw_a_down && $saw_a_up;\n'
+        b'    select(undef, undef, undef, 0.05);\n'
+        b'}\n'
+        b'die "KEY_A not observed ($saw_a_down,$saw_a_up)\\n" unless $saw_a_down && $saw_a_up;\n'
+        b'die "forbidden key leaked to kernel evdev\\n" if $saw_forbidden;\n'
+        b'print "uinput-events-ok\\n";\n'
+        b'close($evfh);\n'
+        b'close($s);\n'
+        b'my $gone = 0;\n'
+        b'for (1..100) {\n'
+        b'    if (!-e "/sys/class/input/$evname") { $gone = 1; last; }\n'
+        b'    select(undef, undef, undef, 0.05);\n'
+        b'}\n'
+        b'die "device $evname lingered after disconnect\\n" unless $gone;\n'
+        b'print "uinput-gone-ok\\n";\n'
+    )
+    send(console, script, "/tmp/uinput-e2e.pl")
+    expect_lines(
+        console,
+        f"gizlet run {USER_A} 'perl /tmp/uinput-e2e.pl'; "
+        "rm -f /tmp/uinput-e2e.pl; "
+        "find /run/gizlet/uinput -maxdepth 1 -name '*.sock' | wc -l; "
+        "grep -rl '^gizlet-e2e-kbd$' /sys/class/input/event*/device/name 2>/dev/null | wc -l",
+        b"uinput-sock-perms-ok",
+        b"uinput-eacces",
+        b"uinput-create-ok",
+        b"uinput-evdev-ok",
+        b"uinput-events-ok",
+        b"uinput-gone-ok",
+        b"0",
+        b"0",
+    )
+
+
 def check_unprivileged(console, image):
     """Apps and services run as their own users, not root: each app with its own UID, in the home and hardware
     groups, under umask 007 and without new privileges; it cannot read the Store's folder, the device settings or
@@ -1620,6 +1758,7 @@ def check_unprivileged(console, image):
                           "{ true < /dev/gizlet-osd; } 2>/dev/null && echo osd-read || echo osd-unreadable'; "
                           "stat -c '%U %a' /dev/uinput /dev/gizlet-osd; rm /dev/gizlet-osd",
                  b"uinput-denied", b"osd-denied", b"osd-unreadable", b"root 600", b"root 600")
+    check_uinput_broker(console)
     # The profile's home is shared: what one app makes there, the others change.
     expect_lines(console, f"{a} 'echo from-a > /home/shared.txt'; {b} 'echo from-b >> /home/shared.txt && cat /home/shared.txt'; "
                           "stat -c '%G %a' /home/shared.txt /home",

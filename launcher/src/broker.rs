@@ -292,6 +292,7 @@ fn serve(shared: &Shared, stream: UnixStream) {
     cmd.args(&request.args)
         .current_dir("/")
         .env_remove(BROKER_ENV)
+        .env_remove(crate::uinput_broker::UINPUT_SOCK_ENV)
         .env(FOR_ENV, &caller.id)
         .env("GIZLET_APP_ID", &caller.id)
         .env("GIZLET_LANG", &caller.lang)

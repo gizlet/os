@@ -1135,13 +1135,22 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
             return Err(format!("cannot start {id}: {error}"));
         }
     }
-    // What it may ask of root through `gizlet`.
+    // What it may ask of root through `gizlet`, plus its filtered virtual input broker.
     let broker = match &run_as {
         Some(user) => {
             let caller = crate::broker::Caller { id: id.into(), service, uid: user.uid, lang: lang.into(), swap_ab };
             let broker = crate::broker::Broker::start(caller, library.prefix()).map_err(|e| format!("cannot start {id}: {e}"))?;
             cmd.env(crate::broker::BROKER_ENV, broker.path());
             Some(broker)
+        }
+        None => None,
+    };
+    let uinput_broker = match &run_as {
+        Some(user) => {
+            let uinput = crate::uinput_broker::UinputBroker::start(user.uid, id)
+                .map_err(|e| format!("cannot start {id}: {e}"))?;
+            cmd.env(crate::uinput_broker::UINPUT_SOCK_ENV, uinput.path());
+            Some(uinput)
         }
         None => None,
     };
@@ -1178,6 +1187,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         crate::supervise::Outcome::Ended(status) => status,
         // It ended after coming back from the background: its status went to the run that started it.
         crate::supervise::Outcome::EndedAway => {
+            drop(uinput_broker);
             drop(broker);
             drop(runner_mounts);
             drop(rootfs);
@@ -1186,6 +1196,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         // In the background it goes on with its root filesystem, which a process of its own keeps
         // until it ends, and its broker listens again, at the same path, once it comes forward.
         crate::supervise::Outcome::Background => {
+            drop(uinput_broker);
             if let (Some(rootfs), Some(pid)) = (rootfs, app_pid) {
                 if let Err(error) = rootfs.keep_for(id, pid) {
                     eprintln!("gizlet: {error}; {id}'s root filesystem stays mounted until it runs again");
@@ -1199,6 +1210,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
             std::process::exit(0);
         }
     };
+    drop(uinput_broker);
     drop(broker);
     drop(runner_mounts);
     drop(rootfs);

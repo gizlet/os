@@ -432,10 +432,10 @@ impl Rootfs {
             return Err(format!("{} is not a file in the package", image.display()));
         }
         let base = Path::new(ROOTFS_DIR);
+        accounts::create_traversable_parents(base).map_err(at(base))?;
         fs::create_dir_all(base).map_err(at(base))?;
         fix_dir(base, 0, 0, 0o755).map_err(at(base))?;
         let path = base.join(id);
-        make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
         let locks = base.join(".locks");
         accounts::create_private_dir(&locks).map_err(at(&locks))?;
         // The mutex is held until it is mounted: two runs at once never both mount it.
@@ -443,8 +443,9 @@ impl Rootfs {
         if first || !mounted(&path) {
             // Left by a run that ended without unmounting it: the package may have changed since.
             if mounted(&path) {
-                unmount(&path);
+                unmount_blocking(&path);
             }
+            make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
             let status = std::process::Command::new("mount")
                 .args(["-t", "squashfs", "-o", "loop,ro,nodev,nosuid"])
                 .arg(image)
@@ -456,7 +457,9 @@ impl Rootfs {
                 return Err(format!("cannot mount {} at {} ({status})", image.display(), path.display()));
             }
         }
-        Ok(Rootfs { path, users })
+        let rootfs = Rootfs { path, users };
+        verify_readable_mount(&rootfs.path)?;
+        Ok(rootfs)
     }
 
     pub fn path(&self) -> &Path {
@@ -609,6 +612,26 @@ pub fn is_runtime_mounted(id: &str) -> bool {
     mounted(&mnt_dir().join(id))
 }
 
+/// Verifies that a mounted read-only SquashFS root directory is readable and
+/// traversable by unprivileged apps (`mode & 0o055 == 0o055`, e.g. `0555` or `0755`).
+pub(crate) fn verify_readable_mount(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(path).map_err(at(path))?;
+        if !meta.is_dir() {
+            return Err(format!("{} is not a directory", path.display()));
+        }
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode & 0o055 != 0o055 {
+            return Err(format!("{} has mode {:o}, which unprivileged apps cannot read", path.display(), mode));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn mount_squashfs(image: &Path, path: &Path) -> Result<(), String> {
     let status = std::process::Command::new("mount")
         .args(["-t", "squashfs", "-o", "loop,ro,nodev,nosuid"])
@@ -651,10 +674,13 @@ impl RunnerMounts {
             std::env::var_os("GIZLET_MNT_DIR").map(PathBuf::from).unwrap_or_else(|| library.prefix().join("run/mnt"))
         };
         if real_mount {
+            accounts::create_traversable_parents(&base).map_err(at(&base))?;
             fs::create_dir_all(&base).map_err(at(&base))?;
             fix_dir(&base, 0, 0, 0o755).map_err(at(&base))?;
         } else {
+            accounts::create_traversable_parents(&base).map_err(at(&base))?;
             fs::create_dir_all(&base).map_err(at(&base))?;
+            accounts::set_mode(&base, 0o755).map_err(at(&base))?;
         }
         let locks_dir = base.join(".locks");
         if real_mount {
@@ -680,17 +706,19 @@ impl RunnerMounts {
         }
         let path = base.join(rt.id());
         if real_mount {
-            make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
             let (users, first, _mutex) = Users::join(locks_dir, &format!("runtime-{}", rt.id())).map_err(at(locks_dir))?;
             if first || !mounted(&path) {
                 if mounted(&path) {
-                    unmount(&path);
+                    unmount_blocking(&path);
                 }
+                make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
                 mount_squashfs(&image, &path)?;
             }
-            self.runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: Some(users) });
+            self.runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path: path.clone(), users: Some(users) });
+            verify_readable_mount(&path)?;
         } else {
             fs::create_dir_all(&path).map_err(at(&path))?;
+            accounts::set_mode(&path, 0o755).map_err(at(&path))?;
             self.runtimes.push(MountedRuntimeDir { id: rt.id().to_owned(), path, users: None });
         }
         Ok(())
@@ -716,10 +744,13 @@ impl RunnerMounts {
             }
             make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
             mount_squashfs(image, &path)?;
+            self.payload = Some(MountedPayloadDir { path: path.clone(), real_mount });
+            verify_readable_mount(&path)?;
         } else {
             fs::create_dir_all(&path).map_err(at(&path))?;
+            accounts::set_mode(&path, 0o755).map_err(at(&path))?;
+            self.payload = Some(MountedPayloadDir { path, real_mount });
         }
-        self.payload = Some(MountedPayloadDir { path, real_mount });
         Ok(())
     }
 
@@ -1448,6 +1479,110 @@ mod tests {
         drop(mounts);
         assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-ok").is_ok());
         assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.dep-ok").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_readable_mount_accepts_0555_and_0755_and_rejects_private_modes() {
+        let dir = temp("mount-perms");
+        let ro_dir = dir.join("ro-555");
+        let rx_dir = dir.join("rx-755");
+        let priv_dir = dir.join("priv-700");
+        let grp_dir = dir.join("grp-750");
+        for d in [&ro_dir, &rx_dir, &priv_dir, &grp_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&rx_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&grp_dir, fs::Permissions::from_mode(0o750)).unwrap();
+
+        assert!(verify_readable_mount(&ro_dir).is_ok(), "0555 SquashFS root must be accepted");
+        assert!(verify_readable_mount(&rx_dir).is_ok(), "0755 SquashFS root must be accepted");
+        assert!(verify_readable_mount(&priv_dir).is_err(), "0700 mount must be rejected for non-root apps");
+        assert!(verify_readable_mount(&grp_dir).is_err(), "0750 mount must be rejected for non-root apps");
+
+        // Restore write bit before remove_dir_all on macOS/Linux.
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_runtime_closure_and_runnable_bunjs_mount_dirs_stay_readable_under_strict_umask() {
+        let dir = temp("multi-rt-perms");
+        let lib = Library::new(dir.clone());
+        let write_rt = |id: &str, entry: &str, runtimes: &[&str], mount_names: &[&str]| {
+            let rt_dir = lib.runtimes_dir().join(id);
+            fs::create_dir_all(&rt_dir).unwrap();
+            let mut m = serde_json::json!({
+                "schema": 3, "kind": "runtime", "id": id, "name": id,
+                "version": "1.0.0", "runtime": 1, "target": apps::device_target(),
+                "tier": "lite", "rootfs": "rt.sqfs", "runtimes": runtimes, "mount_names": mount_names
+            });
+            if !entry.is_empty() {
+                m["entry"] = serde_json::Value::String(entry.into());
+            }
+            fs::write(rt_dir.join("manifest.json"), m.to_string()).unwrap();
+            fs::write(rt_dir.join("rt.sqfs"), b"sqsh").unwrap();
+        };
+
+        // Multi-runtime closure: app -> godot4 -> westonpack (transitive dependency)
+        write_rt("io.gizlet.runtime-westonpack", "", &[], &["westonpack"]);
+        write_rt("io.gizlet.runtime-godot4", "bin/run", &["io.gizlet.runtime-westonpack"], &["godot4"]);
+        // Runnable standalone runtime-bunjs
+        write_rt("io.gizlet.runtime-bunjs", "bin/run", &[], &["bunjs"]);
+
+        let godot_app_dir = lib.apps_dir().join("dev.example.godot-game");
+        fs::create_dir_all(&godot_app_dir).unwrap();
+        fs::write(
+            godot_app_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3, "kind": "app", "id": "dev.example.godot-game", "name": "Godot Game",
+                "category": "game", "version": "1.0.0", "runtime": 1,
+                "target": apps::device_target(), "tier": "lite",
+                "runner": "io.gizlet.runtime-godot4", "entry": "game.pck"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bun_app_dir = lib.apps_dir().join("dev.example.bun-app");
+        fs::create_dir_all(&bun_app_dir).unwrap();
+        fs::write(
+            bun_app_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3, "kind": "app", "id": "dev.example.bun-app", "name": "Bun App",
+                "category": "app", "version": "1.0.0", "runtime": 1,
+                "target": apps::device_target(), "tier": "lite",
+                "runner": "io.gizlet.runtime-bunjs", "entry": "index.ts"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let old_umask = unsafe { libc::umask(0o077) };
+        let godot_app = lib.get("dev.example.godot-game").unwrap();
+        let godot_res = RunnerMounts::mount_app(&lib, &godot_app, None, 2001);
+        let bun_app = lib.get("dev.example.bun-app").unwrap();
+        let bun_res = RunnerMounts::mount_app(&lib, &bun_app, None, 2002);
+        unsafe { libc::umask(old_umask) };
+
+        let (runner, deps, mounts) = godot_res.unwrap();
+        assert_eq!(runner.id(), "io.gizlet.runtime-godot4");
+        assert_eq!(deps.iter().map(apps::App::id).collect::<Vec<_>>(), ["io.gizlet.runtime-westonpack"]);
+        let godot_mnt = mounts.path_for("io.gizlet.runtime-godot4");
+        let weston_mnt = mounts.path_for("io.gizlet.runtime-westonpack");
+        assert!(verify_readable_mount(godot_mnt).is_ok());
+        assert!(verify_readable_mount(weston_mnt).is_ok());
+        assert!(verify_readable_mount(godot_mnt.parent().unwrap()).is_ok());
+        // Ancestor `run/` created under umask 077 must also be traversable (0755).
+        assert_eq!(mode(godot_mnt.parent().unwrap().parent().unwrap()), 0o755);
+
+        let (bun_runner, bun_deps, bun_mounts) = bun_res.unwrap();
+        assert_eq!(bun_runner.id(), "io.gizlet.runtime-bunjs");
+        assert!(bun_deps.is_empty());
+        assert!(verify_readable_mount(bun_mounts.path_for("io.gizlet.runtime-bunjs")).is_ok());
+
+        drop((mounts, bun_mounts));
         let _ = fs::remove_dir_all(&dir);
     }
 }

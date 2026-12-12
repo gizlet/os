@@ -789,6 +789,10 @@ mod pad {
                     continue;
                 }
                 if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path) {
+                    if crate::uinput_broker::is_broker_device_fd(file.as_raw_fd()) {
+                        self.ignored.insert(path);
+                        continue;
+                    }
                     if let Some(homepage_is_home) = home_device_caps(file.as_raw_fd()) {
                         self.devices.insert(path, (file, homepage_is_home));
                     } else {

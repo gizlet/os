@@ -914,7 +914,8 @@ impl Library {
         cmd.env("XDG_CACHE_HOME", &cache)
             .env("PATH", crate::layout::app_path())
             .env_remove(crate::broker::BROKER_ENV)
-            .env_remove(crate::broker::FOR_ENV);
+            .env_remove(crate::broker::FOR_ENV)
+            .env_remove(crate::uinput_broker::UINPUT_SOCK_ENV);
         // In the command line, so it holds through the systemd scope an app runs in.
         if cfg!(target_os = "linux") {
             *cmd = run_as.wrap(cmd, &std::env::current_exe()?);

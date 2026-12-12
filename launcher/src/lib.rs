@@ -38,6 +38,7 @@ pub mod store_jobs;
 mod supervise;
 #[cfg(unix)]
 pub mod system_ui;
+pub mod uinput_broker;
 pub mod usb;
 #[cfg(unix)]
 pub mod usb_relay;
