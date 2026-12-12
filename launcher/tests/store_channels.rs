@@ -126,6 +126,19 @@ fn answer(request: &Seen, releases: &Releases) -> (u16, Vec<u8>) {
             let repo = query.split("url=").nth(1).unwrap().replace("%2F", "/");
             json(200, serde_json::json!({ "repo": repo }))
         }
+        ("GET", "/api/v1/gizlets") if query.contains("q=rank") => {
+            let entry = |repo: &str, fame: u64, day: u8| serde_json::json!({
+                "repo": repo, "id": "dev.example.same", "name": repo, "fame": fame,
+                "updated_at": format!("2026-12-{day:02}T00:00:00.000Z"),
+            });
+            let both = entry("github.com/fixture/both", 90, 5);
+            let gizlets = if query.contains("target=aarch64-unknown-linux-musl") {
+                vec![entry("github.com/fixture/first", 100, 1), both, entry("github.com/fixture/a", 90, 4)]
+            } else {
+                vec![both, entry("gizlet.io/fixture/a", 90, 4), entry("github.com/fixture/zero", 0, 9)]
+            };
+            json(200, serde_json::json!({ "gizlets": gizlets }))
+        }
         ("GET", "/api/v1/gizlets") => {
             let gizlets: Vec<_> = releases.iter()
                 .filter(|(_, r)| channel == "dev" || on_channel(r, "stable").is_some())
@@ -263,6 +276,26 @@ fn serve(releases: Releases) -> (String, Arc<Mutex<Vec<Seen>>>) {
         }
     });
     (origin, seen)
+}
+
+#[test]
+fn search_ranks_the_union_of_handheld_targets_by_fame() {
+    let dir = TestDir(std::env::temp_dir().join(format!("gizlet-store-rank-{}", std::process::id())));
+    let (origin, seen) = serve(Releases::new());
+    let found = ok(Command::new(env!("CARGO_BIN_EXE_gizlet-cli"))
+        .args(["store", "search", "rank"])
+        .env("GIZLET_PREFIX", &dir.0)
+        .env("GIZLET_MIRROR", origin)
+        .env("GIZLET_TARGET", "aarch64-unknown-linux-gnu")
+        .output().unwrap());
+    let log = seen.lock().unwrap();
+    let requests: Vec<_> = log.iter().filter(|r| r.path.starts_with("/api/v1/gizlets?")).collect();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| !r.path.contains("sort=")));
+    assert_eq!(found.lines().map(|line| line.split('\t').next().unwrap()).collect::<Vec<_>>(), [
+        "github.com/fixture/first", "github.com/fixture/both", "github.com/fixture/a",
+        "gizlet.io/fixture/a", "github.com/fixture/zero",
+    ]);
 }
 
 #[test]

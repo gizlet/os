@@ -304,7 +304,7 @@ pub struct Summary {
     pub likes: u64,
     #[serde(default)]
     pub comments: u64,
-    /// Its fame: downloads, plus 10 a like and 5 a comment; servers before 2.3 do not say.
+    /// Cumulative Fame supplied by the Store, including past seasons. Servers before 2.3 omit it.
     #[serde(default)]
     pub fame: u64,
     /// Its page on the web, where people like it and comment on it.
@@ -923,7 +923,7 @@ impl Store {
         let encoded_q = encode(q.trim());
         let urls: Vec<String> = apps::device_targets()
             .iter()
-            .map(|target| format!("{api}/v1/gizlets?{}&sort=score&limit=48&q={encoded_q}", Store::query(target)))
+            .map(|target| format!("{api}/v1/gizlets?{}&limit=48&q={encoded_q}", Store::query(target)))
             .collect();
         let responses = get_many(&urls, JSON_LIMIT);
         let mut found: Vec<Summary> = Vec::new();
@@ -941,6 +941,12 @@ impl Store {
                 Err(_) => {}
             }
         }
+        // Each target is ranked separately. Reapply the API's default order to the union.
+        found.sort_unstable_by(|a, b| {
+            b.fame.cmp(&a.fame)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.repo.cmp(&b.repo))
+        });
         Ok(found)
     }
 

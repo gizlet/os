@@ -6,7 +6,6 @@
 use super::{App, HomeButton, HomeRow, Page};
 use crate::i18n::T;
 use crate::input::{Action, Input};
-use gizlet_launcher::apps;
 use gizlet_launcher::system_ui::client::{self, NowPlaying, Session, Watch};
 use gizlet_launcher::system_ui::proto::{Command, ControlLine};
 use rayui::platform::sound::Sfx;
@@ -214,13 +213,6 @@ impl App {
             rows.push(Row::Actions);
         }
         rows
-    }
-
-    /// The installed app or service ID.
-    pub fn installed_package(&self, id: &str) -> Option<&apps::App> {
-        self.apps.iter().find(|package| package.id() == id).or_else(|| {
-            self.installed_services().iter().map(|service| &service.package).find(|package| package.id() == id)
-        })
     }
 
     /// The name of app or service ID as shown; its ID when it is not installed.

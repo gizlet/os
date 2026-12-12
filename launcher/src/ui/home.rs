@@ -85,7 +85,7 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
     }
 }
 
-/// Home's hints: L/R fast-jump when >4 favorites, Y details, A open; A opens Now Playing too; on
+/// Home's hints: L/R fast-jump when >4 favorites, X reorder when >1, Y details, A open. On
 /// the banner of the gizlets that need an update, B to put it away and A to update them, which Up reaches.
 fn tile_hints(p: &mut Painter, app: &App, count: usize) {
     let mut hints = Vec::with_capacity(4);
@@ -100,6 +100,9 @@ fn tile_hints(p: &mut Painter, app: &App, count: usize) {
             }
             if count > CAROUSEL_JUMP {
                 hints.push(("L/R", app.t(T::ChangePage)));
+            }
+            if count >= 2 {
+                hints.push(("X", app.t(T::Reorder)));
             }
             hints.push(("Y", app.t(T::StoreDetails)));
             hints.push(("A", app.t(T::Open)));
