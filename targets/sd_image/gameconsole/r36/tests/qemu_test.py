@@ -1855,6 +1855,10 @@ def check_printing(private, kernel, root):
     with boot(private, kernel, root, ssh_port=free_port()) as console:
         console.expect(PROMPT)
         console.command("ip addr add 10.0.2.15/24 dev eth0 && ip link set eth0 up")
+        # Without a clock of its own the device starts each boot from the same
+        # time, so a retry set late in the last boot lies ahead. Set it back
+        # further: the job is tried at once, not when the clock gets there.
+        console.command("date -s @$(($(date +%s) - 600)) >/dev/null")
         airprint.start()
         job_until(console, job, lambda r: r["state"] == "completed", "printed once the printer was back after a restart")
         console.enter("gizlet print jobs --all")
