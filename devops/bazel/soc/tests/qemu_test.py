@@ -1717,7 +1717,7 @@ def check_printing(private, kernel, root):
     it, and a job waits for a printer that is off, through a restart, until it is back."""
     everywhere = ipp_printer.Printer(free_port(), "Everywhere", "image/pwg-raster").start()
     airprint = ipp_printer.Printer(free_port(), "AirPrint", "image/urf").start()
-    example = Path(__file__).resolve().parents[5] / "examples" / "print-worksheet"
+    example = Path(__file__).resolve().parents[4] / "examples" / "print-worksheet"
     manifest = json.loads((example / "manifest.json").read_text())
     worksheet = gzl({"manifest.json": ((example / "manifest.json").read_bytes(), 0o644),
                      manifest["entry"]: ((example / "worksheet.js").read_bytes(), 0o755)})
