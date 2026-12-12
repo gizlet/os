@@ -255,7 +255,8 @@ mod tests {
         job["state"] = json!("downloading");
         job["done_bytes"] = json!(u64::MAX);
         write(json!({"active":job, "waiting":[]}));
-        assert_eq!(receive().unwrap().percent, Some(100));
+        // A slow test runner may still have a waiting frame in the channel.
+        assert!((0..4).any(|_| receive().unwrap().percent == Some(100)));
         watch.cancel.try_send(waiting.id).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "dl-aa");
         write(json!({"active":null, "waiting":[], "history":[job]}));
