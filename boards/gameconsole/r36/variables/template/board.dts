@@ -1,8 +1,0 @@
-/dts-v1/;
-
-#include "rk3326.dtsi"
-
-/ {
-	model = "Example R36 model";
-	compatible = "gameconsole,example-model", "rockchip,rk3326";
-};

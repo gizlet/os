@@ -61,5 +61,5 @@ PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 /data/device/runtime/1/bin/gizlet-run /data/
 `gizlet-gl-info` requests an OpenGL ES 3.0 context: the R36S reports `Mali-G31 (Panfrost)` on `/dev/dri/renderD128`, while QEMU reports `llvmpipe` on EGL's surfaceless platform. `gizlet-vk-info` enumerates Vulkan physical devices via `VK_DRIVER_FILES`: QEMU reports Lavapipe (`llvmpipe`), while R36S with `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` exposes `Mali-G31` via PanVK alongside Lavapipe. [Build](build_runtime.sh) · [GL Probe](gl-info.c) · [Vulkan Probe](vk-info.c)
 
 ```sh
-bazel build --config=r36 //runtime:raylib //runtime:raylib62 //runtime:gizlet-runtime-1
+bazel build --config=rk3326 //runtime:raylib //runtime:raylib62 //runtime:gizlet-runtime-1
 ```

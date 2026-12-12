@@ -1,8 +1,0 @@
-ACTION!="add|change", GOTO="r36max2_storage_end"
-SUBSYSTEM!="block", GOTO="r36max2_storage_end"
-ENV{ID_FS_USAGE}!="filesystem", GOTO="r36max2_storage_end"
-ENV{ID_FS_TYPE}!="vfat|exfat|ext2|ext3|ext4", GOTO="r36max2_storage_end"
-PROGRAM!="/usr/bin/grep -zFxq gameconsole,r36max-1024 /sys/firmware/devicetree/base/compatible", GOTO="r36max2_storage_end"
-KERNELS=="ff380000.mmc", ENV{R36_DISK_ROLE}="tf2", TAG+="systemd", ENV{SYSTEMD_WANTS}+="r36-disk@%k.service"
-KERNELS=="ff390000.mmc", ENV{DEVTYPE}=="partition", ENV{R36_DISK_ROLE}="emmc", TAG+="systemd", ENV{SYSTEMD_WANTS}+="r36-disk@%k.service"
-LABEL="r36max2_storage_end"

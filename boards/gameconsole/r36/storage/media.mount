@@ -1,8 +1,0 @@
-[Unit]
-Description=R36 family disk mount points
-
-[Mount]
-What=tmpfs
-Where=/media
-Type=tmpfs
-Options=mode=0755,size=1M,nosuid,nodev,noexec
