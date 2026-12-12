@@ -144,7 +144,12 @@
 	status = "disabled";
 };
 
+&vcc_host {
+	/delete-property/ regulator-boot-on;
+};
+
 &usb20_otg {
+	dr_mode = "otg";
 	usb-role-switch;
 	role-switch-default-mode = "host";
 };

@@ -15,6 +15,7 @@ _TREE = {
         ["/aliases", "serial2", "/serial@ff160000"],
         ["/serial@ff160000", "status", "okay"],
         [_OTG, "status", "okay"],
+        [_OTG, "dr_mode", "otg"],
         [_OTG, "usb-role-switch", ""],
         [_OTG, "role-switch-default-mode", "host"],
         [_PMIC + "/regulators/LDO_REG9", "regulator-name", "vcc_wifi"],
@@ -33,13 +34,12 @@ _TREE = {
 
 def check(dtb, fdt, check_device_tree):
     check_device_tree(dtb, _TREE)
-    for node, prop in ((_OTG, "dr_mode"), (_PMIC + "/regulators/OTG_SWITCH", "regulator-boot-on")):
-        try:
-            fdt(dtb, node, prop)
-        except subprocess.CalledProcessError:
-            pass
-        else:
-            raise AssertionError(f"{prop} should be absent on {node} so OTG role switch controls VBUS")
+    try:
+        fdt(dtb, _PMIC + "/regulators/OTG_SWITCH", "regulator-boot-on")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("regulator-boot-on should be absent on OTG_SWITCH so OTG role switch controls VBUS")
     assert fdt(dtb, "/", "compatible", "s").split()[0] == "gameconsole,r36s-v30"
     description = fdt(dtb, "/dsi@ff450000/panel@0", "panel_description", "s")
     assert "M clock=58870 horizontal=640,300,202,300 vertical=480,17,12,13 default=1" in description

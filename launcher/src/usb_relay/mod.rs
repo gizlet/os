@@ -221,9 +221,12 @@ pub async fn serve(prefix: &Path) -> Result<(), String> {
                 match accepted {
                     Ok((stream, peer)) => {
                         let _ = stream.set_nodelay(true);
-                        if let Some((cancel_tx, handle)) = active_session.take() {
+                        if let Some((cancel_tx, mut handle)) = active_session.take() {
                             let _ = cancel_tx.send(true);
-                            let _ = timeout(Duration::from_secs(2), handle).await;
+                            if timeout(Duration::from_secs(2), &mut handle).await.is_err() {
+                                handle.abort();
+                                let _ = handle.await;
+                            }
                         }
                         let my_gen = session_gen.fetch_add(1, Ordering::SeqCst) + 1;
                         let gen_ref = Arc::clone(&session_gen);
@@ -249,13 +252,24 @@ pub async fn serve(prefix: &Path) -> Result<(), String> {
         }
     }
 
-    if let Some((cancel_tx, handle)) = active_session.take() {
+    if let Some((cancel_tx, mut handle)) = active_session.take() {
         let _ = cancel_tx.send(true);
-        let _ = timeout(Duration::from_secs(2), handle).await;
+        if timeout(Duration::from_secs(2), &mut handle).await.is_err() {
+            handle.abort();
+            let _ = handle.await;
+        }
     }
     clear_status();
     remove_dnssd();
     Ok(())
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 async fn handle_session(
@@ -297,9 +311,10 @@ async fn handle_session(
     Frame::hello_ack(&ack)?.write_async(&mut write_half).await?;
 
     // Dedicated cancel-safe reader task so tokio::select! never drops a partial
-    // Frame::read_async future mid-header or mid-payload.
+    // Frame::read_async future mid-header or mid-payload. Wrapped in AbortOnDrop
+    // so aborting handle_session always cleans up the reader task too.
     let (frame_tx, mut frame_rx) = mpsc::channel::<io::Result<Frame>>(256);
-    let reader_task = tokio::spawn(async move {
+    let _reader_guard = AbortOnDrop(tokio::spawn(async move {
         loop {
             let res = Frame::read_async(&mut read_half).await;
             let stop = res.is_err();
@@ -307,7 +322,7 @@ async fn handle_session(
                 break;
             }
         }
-    });
+    }));
 
     let awake = Arc::new(crate::remote::awake::Awake::default());
     let _busy = awake.hold();
@@ -343,6 +358,8 @@ async fn handle_session(
     let mut last_seen = Instant::now();
     let mut last_status_write = Instant::now();
     let mut ping_tick = interval(PING_INTERVAL);
+    // Consume the immediate t=0 tick so the first heartbeat goes out after PING_INTERVAL.
+    ping_tick.tick().await;
     let mut poll_tick = interval(Duration::from_millis(25));
     #[cfg(target_os = "linux")]
     let mut tun_buf = vec![0u8; 4096];
@@ -520,7 +537,6 @@ async fn handle_session(
         }
     };
 
-    reader_task.abort();
     session_result
 }
 
@@ -577,7 +593,16 @@ mod tests {
         assert_eq!(ack.ipv6_ll.as_deref(), Some(DEFAULT_IPV6_LL));
 
         Frame::ping(99).write_async(&mut client).await.unwrap();
-        let pong = Frame::read_async(&mut client).await.unwrap();
+        let pong = loop {
+            let frame = Frame::read_async(&mut client).await.unwrap();
+            if frame.kind == TYPE_PING {
+                Frame::pong(frame.stream_id).write_async(&mut client).await.unwrap();
+                continue;
+            }
+            if frame.kind == TYPE_PONG {
+                break frame;
+            }
+        };
         assert_eq!(pong.kind, TYPE_PONG);
         assert_eq!(pong.stream_id, 99);
 

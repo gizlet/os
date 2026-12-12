@@ -423,7 +423,7 @@ impl NetStack {
                 if !flow.sent_fin_to_desktop
                     && matches!(
                         sock.state(),
-                        TcpState::CloseWait | TcpState::LastAck | TcpState::Closing | TcpState::TimeWait | TcpState::Closed
+                        TcpState::CloseWait | TcpState::LastAck | TcpState::Closing | TcpState::TimeWait
                     )
                     && !sock.can_recv()
                 {
@@ -444,7 +444,7 @@ impl NetStack {
             if let Some(flow) = self.tcp_flows.remove(&id) {
                 self.tcp_by_key.remove(&flow.key);
                 self.sockets.remove(flow.handle);
-                if !flow.sent_fin_to_desktop {
+                if !flow.sent_fin_to_desktop || !flow.desktop_eof {
                     out.push(Frame::tcp_close(id, true));
                 }
             }

@@ -146,7 +146,12 @@
 	/delete-property/ mmc-hs200-1_8v;
 };
 
+&vcc_host {
+	/delete-property/ regulator-boot-on;
+};
+
 &usb20_otg {
+	dr_mode = "otg";
 	usb-role-switch;
 	role-switch-default-mode = "host";
 };
