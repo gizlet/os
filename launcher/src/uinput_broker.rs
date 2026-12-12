@@ -22,7 +22,7 @@
 //! - Immediate `UI_DEV_DESTROY` + fd close on client disconnect or broker drop,
 //!   plus inode-checked socket unlink.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -100,6 +100,19 @@ pub const GAMEPAD_ABS_AXES: [(u16, i32, i32, i32, i32); 8] = [
     (ABS_HAT0Y, -1, 1, 0, 0),
 ];
 
+// Console shortcut modifier/trigger keys tracked across broker devices.
+pub const KEY_LEFTCTRL: u16 = 29;
+pub const KEY_LEFTALT: u16 = 56;
+pub const KEY_F1: u16 = 59;
+pub const KEY_F10: u16 = 68;
+pub const KEY_SCROLLLOCK: u16 = 70;
+pub const KEY_KPDOT: u16 = 83;
+pub const KEY_F11: u16 = 87;
+pub const KEY_F12: u16 = 88;
+pub const KEY_RIGHTCTRL: u16 = 97;
+pub const KEY_RIGHTALT: u16 = 100;
+pub const KEY_DELETE: u16 = 111;
+
 // Forbidden system-reserved keys (`linux/input-event-codes.h`).
 pub const KEY_SYSRQ: u16 = 99;
 pub const KEY_MUTE: u16 = 113;
@@ -127,6 +140,7 @@ pub const KEY_RESTART: u16 = 408;
 
 /// Keys that no virtual device created through this broker may ever register or emit.
 pub const FORBIDDEN_KEYS: &[u16] = &[
+    KEY_SCROLLLOCK,
     KEY_SYSRQ,
     KEY_MUTE,
     KEY_VOLUMEDOWN,
@@ -588,6 +602,161 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     }
 }
 
+fn is_ctrl_key(code: u16) -> bool {
+    matches!(code, KEY_LEFTCTRL | KEY_RIGHTCTRL)
+}
+
+fn is_alt_key(code: u16) -> bool {
+    matches!(code, KEY_LEFTALT | KEY_RIGHTALT)
+}
+
+fn is_cad_trigger_key(code: u16) -> bool {
+    matches!(code, KEY_DELETE | KEY_KPDOT)
+}
+
+fn is_vt_fn_key(code: u16) -> bool {
+    (KEY_F1..=KEY_F10).contains(&code) || matches!(code, KEY_F11 | KEY_F12)
+}
+
+fn is_tracked_chord_key(code: u16) -> bool {
+    is_ctrl_key(code) || is_alt_key(code) || is_cad_trigger_key(code) || is_vt_fn_key(code)
+}
+
+/// Tracks broker-wide pressed state for console-shortcut keys across all virtual
+/// devices owned by a broker so neither a single keyboard nor two collaborating
+/// virtual keyboards can synthesize `Ctrl+Alt+Delete`, `Ctrl+Alt+KPDot`, or
+/// `(Ctrl+)Alt+F1..F12` VT switches.
+#[derive(Default)]
+struct ChordFilter {
+    per_conn: HashMap<u64, BTreeSet<u16>>,
+}
+
+impl ChordFilter {
+    fn filter_key(&mut self, conn_id: u64, code: u16, value: i32) -> bool {
+        if !is_tracked_chord_key(code) {
+            return true;
+        }
+        if value == 0 {
+            if let Some(held) = self.per_conn.get_mut(&conn_id) {
+                held.remove(&code);
+                if held.is_empty() {
+                    self.per_conn.remove(&conn_id);
+                }
+            }
+            return true;
+        }
+        let mut any_ctrl = false;
+        let mut any_alt = false;
+        let mut any_cad = false;
+        let mut any_vt_fn = false;
+        for held in self.per_conn.values() {
+            for &k in held {
+                any_ctrl |= is_ctrl_key(k);
+                any_alt |= is_alt_key(k);
+                any_cad |= is_cad_trigger_key(k);
+                any_vt_fn |= is_vt_fn_key(k);
+            }
+        }
+        if (is_cad_trigger_key(code) && any_ctrl && any_alt)
+            || (is_ctrl_key(code) && any_alt && any_cad)
+            || (is_alt_key(code) && any_ctrl && any_cad)
+            || (is_vt_fn_key(code) && any_alt)
+            || (is_alt_key(code) && any_vt_fn)
+        {
+            return false;
+        }
+        self.per_conn.entry(conn_id).or_default().insert(code);
+        true
+    }
+
+    fn clear_conn(&mut self, conn_id: u64) {
+        self.per_conn.remove(&conn_id);
+    }
+}
+
+/// While any broker keyboard/combo virtual device is open on Linux, switches
+/// the active VT's keyboard mode to `K_OFF` so Linux's VT keyboard driver
+/// (`drivers/tty/vt/keyboard.c`) ignores all kernel console shortcuts
+/// (`Ctrl+Alt+Del`, `Alt+F1..F12`, `Alt+Left/Right/Up`, etc.) from virtual
+/// keyboards while evdev readers continue receiving events normally.
+#[cfg(target_os = "linux")]
+struct VtKbdGuard {
+    fd: std::os::fd::OwnedFd,
+    prev_mode: libc::c_long,
+}
+
+#[cfg(target_os = "linux")]
+impl VtKbdGuard {
+    fn acquire() -> Option<Self> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const VT_GETSTATE: libc::c_ulong = 0x5603;
+        const KDGKBMODE: libc::c_ulong = 0x4b44;
+        const KDSKBMODE: libc::c_ulong = 0x4b45;
+        const K_OFF: libc::c_long = 0x04;
+
+        #[repr(C)]
+        struct VtStat {
+            v_active: u16,
+            v_signal: u16,
+            v_state: u16,
+        }
+
+        if !crate::accounts::is_root() {
+            return None;
+        }
+        let tty0 = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+            .open("/dev/tty0")
+            .ok()?;
+        let mut st = VtStat { v_active: 0, v_signal: 0, v_state: 0 };
+        let tty = if unsafe { libc::ioctl(tty0.as_raw_fd(), VT_GETSTATE as _, &mut st as *mut VtStat) } == 0
+            && st.v_active > 0
+        {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+                .open(format!("/dev/tty{}", st.v_active))
+                .unwrap_or(tty0)
+        } else {
+            tty0
+        };
+        let mut prev_mode: libc::c_long = 0;
+        if unsafe { libc::ioctl(tty.as_raw_fd(), KDGKBMODE as _, &mut prev_mode as *mut libc::c_long) } < 0 {
+            return None;
+        }
+        if prev_mode == K_OFF {
+            return None;
+        }
+        if unsafe { libc::ioctl(tty.as_raw_fd(), KDSKBMODE as _, K_OFF) } < 0 {
+            return None;
+        }
+        Some(Self { fd: OwnedFd::from(tty), prev_mode })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for VtKbdGuard {
+    fn drop(&mut self) {
+        const KDSKBMODE: libc::c_ulong = 0x4b45;
+        unsafe { libc::ioctl(self.fd.as_raw_fd(), KDSKBMODE as _, self.prev_mode) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct VtKbdGuard;
+
+#[cfg(not(target_os = "linux"))]
+impl VtKbdGuard {
+    fn acquire() -> Option<Self> {
+        None
+    }
+}
+
 struct DeviceSlot {
     destroyed: bool,
     device: Option<(DeviceKind, Box<dyn UinputDevice>)>,
@@ -598,9 +767,9 @@ impl DeviceSlot {
         Self { destroyed: false, device: None }
     }
 
-    fn take_and_close(&mut self) -> Option<Box<dyn UinputDevice>> {
+    fn take_and_close(&mut self) -> Option<(DeviceKind, Box<dyn UinputDevice>)> {
         self.destroyed = true;
-        self.device.take().map(|(_, dev)| dev)
+        self.device.take()
     }
 }
 
@@ -612,6 +781,29 @@ struct ActiveConn {
 struct BrokerState {
     shutdown: bool,
     conns: HashMap<u64, ActiveConn>,
+    chords: ChordFilter,
+    vt_kbd_users: usize,
+    vt_kbd_guard: Option<VtKbdGuard>,
+}
+
+impl BrokerState {
+    fn acquire_vt_kbd(&mut self) {
+        if self.vt_kbd_users == 0 && self.vt_kbd_guard.is_none() {
+            self.vt_kbd_guard = VtKbdGuard::acquire();
+        }
+        self.vt_kbd_users += 1;
+    }
+
+    fn release_vt_kbd(&mut self) {
+        self.vt_kbd_users = self.vt_kbd_users.saturating_sub(1);
+        if self.vt_kbd_users == 0 {
+            self.vt_kbd_guard = None;
+        }
+    }
+}
+
+fn needs_vt_kbd_guard(kind: DeviceKind) -> bool {
+    matches!(kind, DeviceKind::Keyboard | DeviceKind::Combo)
 }
 
 struct Shared {
@@ -675,7 +867,13 @@ impl UinputBroker {
                 expected_uid: caller_uid,
                 app_id: app_id.to_owned(),
                 backend,
-                state: Mutex::new(BrokerState { shutdown: false, conns: HashMap::new() }),
+                state: Mutex::new(BrokerState {
+                    shutdown: false,
+                    conns: HashMap::new(),
+                    chords: ChordFilter::default(),
+                    vt_kbd_users: 0,
+                    vt_kbd_guard: None,
+                }),
                 next_conn_id: AtomicU64::new(1),
                 reject_drainers: AtomicUsize::new(0),
             });
@@ -704,10 +902,12 @@ impl UinputBroker {
 
 impl Drop for UinputBroker {
     fn drop(&mut self) {
-        let active: Vec<ActiveConn> = {
+        let (active, vt_guard) = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.shutdown = true;
-            state.conns.drain().map(|(_, conn)| conn).collect()
+            state.chords.per_conn.clear();
+            state.vt_kbd_users = 0;
+            (state.conns.drain().map(|(_, conn)| conn).collect::<Vec<_>>(), state.vt_kbd_guard.take())
         };
         if self.ino.is_some() && socket_ino(&self.path) == self.ino {
             let _ = fs::remove_file(&self.path);
@@ -717,10 +917,12 @@ impl Drop for UinputBroker {
         for conn in active {
             let _ = conn.stream.shutdown(Shutdown::Both);
             let dev = conn.slot.lock().unwrap_or_else(|e| e.into_inner()).take_and_close();
-            if let Some(mut dev) = dev {
+            if let Some((_, mut dev)) = dev {
                 dev.destroy();
             }
         }
+        // Restore VT keyboard mode only after every virtual keyboard has been destroyed.
+        drop(vt_guard);
     }
 }
 
@@ -813,13 +1015,16 @@ struct ConnGuard {
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.conns.remove(&self.conn_id);
-        }
         let dev = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take_and_close();
-        if let Some(mut dev) = dev {
+        let had_vt_kbd = dev.as_ref().is_some_and(|(kind, _)| needs_vt_kbd_guard(*kind));
+        if let Some((_, mut dev)) = dev {
             dev.destroy();
+        }
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.conns.remove(&self.conn_id);
+        state.chords.clear_conn(self.conn_id);
+        if had_vt_kbd {
+            state.release_vt_kbd();
         }
     }
 }
@@ -963,9 +1168,17 @@ fn serve_conn(shared: Arc<Shared>, conn_id: u64, stream: UnixStream, slot: Arc<M
         }
 
         if line == "DESTROY" {
-            let dev = slot.lock().unwrap_or_else(|e| e.into_inner()).device.take().map(|(_, d)| d);
-            if let Some(mut dev) = dev {
+            let dev = slot.lock().unwrap_or_else(|e| e.into_inner()).device.take();
+            let had_vt_kbd = dev.as_ref().is_some_and(|(kind, _)| needs_vt_kbd_guard(*kind));
+            if let Some((_, mut dev)) = dev {
                 dev.destroy();
+            }
+            {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.chords.clear_conn(conn_id);
+                if had_vt_kbd {
+                    state.release_vt_kbd();
+                }
             }
             if reader.write_reply(b"OK\n").is_err() {
                 break;
@@ -986,6 +1199,25 @@ fn serve_conn(shared: Arc<Shared>, conn_id: u64, stream: UnixStream, slot: Arc<M
             }
             match guard.device.as_mut() {
                 Some((kind, dev)) if kind.allows_event(ev_type, code, value) => {
+                    let chord_allowed = if ev_type == EV_KEY && is_tracked_chord_key(code) {
+                        shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .chords
+                            .filter_key(conn_id, code, value)
+                    } else {
+                        true
+                    };
+                    if !chord_allowed {
+                        if warn.should_log() {
+                            eprintln!(
+                                "gizlet uinput-broker ({}): dropped console shortcut chord code={code} value={value}",
+                                shared.app_id
+                            );
+                        }
+                        continue;
+                    }
                     if let Err(err) = dev.write_event(ev_type, code, value) {
                         if warn.should_log() {
                             eprintln!("gizlet uinput-broker ({}): write failed: {err}", shared.app_id);
@@ -1048,6 +1280,16 @@ fn serve_conn(shared: Arc<Shared>, conn_id: u64, stream: UnixStream, slot: Arc<M
                     continue;
                 }
             }
+            let acquired_vt_kbd = if needs_vt_kbd_guard(kind) {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.shutdown {
+                    break;
+                }
+                state.acquire_vt_kbd();
+                true
+            } else {
+                false
+            };
             let spec = DeviceSpec::for_kind(kind, name);
             match shared.backend.create(&spec) {
                 Ok(mut dev) => {
@@ -1055,11 +1297,17 @@ fn serve_conn(shared: Arc<Shared>, conn_id: u64, stream: UnixStream, slot: Arc<M
                     if guard.destroyed {
                         drop(guard);
                         dev.destroy();
+                        if acquired_vt_kbd {
+                            shared.state.lock().unwrap_or_else(|e| e.into_inner()).release_vt_kbd();
+                        }
                         break;
                     }
                     if guard.device.is_some() {
                         drop(guard);
                         dev.destroy();
+                        if acquired_vt_kbd {
+                            shared.state.lock().unwrap_or_else(|e| e.into_inner()).release_vt_kbd();
+                        }
                         if reader.write_reply(b"ERR already created\n").is_err() {
                             break;
                         }
@@ -1072,6 +1320,9 @@ fn serve_conn(shared: Arc<Shared>, conn_id: u64, stream: UnixStream, slot: Arc<M
                     }
                 }
                 Err(err) => {
+                    if acquired_vt_kbd {
+                        shared.state.lock().unwrap_or_else(|e| e.into_inner()).release_vt_kbd();
+                    }
                     let msg = sanitize_err(&err.to_string());
                     if reader.write_reply(format!("ERR {msg}\n").as_bytes()).is_err() {
                         break;
@@ -1528,9 +1779,75 @@ mod tests {
     }
 
     #[test]
+    fn blocks_console_shortcut_chords_across_devices_while_allowing_standalone_keys() {
+        let dir = temp_dir("cad");
+        let (backend, state) = MockBackend::new();
+        let broker = UinputBroker::start_with_backend(&dir, current_uid(), "dev.example.cad", backend).unwrap();
+
+        let mut k1 = UnixStream::connect(broker.path()).unwrap();
+        let mut k2 = UnixStream::connect(broker.path()).unwrap();
+        k1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        k2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(send_and_read(&mut k1, "CREATE keyboard kbd-1\n"), "OK\n");
+        assert_eq!(send_and_read(&mut k2, "CREATE combo kbd-2\n"), "OK\n");
+
+        // Single-device Ctrl+Alt+Delete, Ctrl+Alt+KPDot, and Alt+F2 must all be dropped.
+        k1.write_all(
+            format!(
+                "EV 1 {KEY_LEFTCTRL} 1\nEV 1 {KEY_LEFTALT} 1\n\
+                 EV 1 {KEY_DELETE} 1\nEV 1 {KEY_KPDOT} 1\nEV 1 60 1\n\
+                 EV 0 0 0\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(send_and_read(&mut k1, "PING\n"), "PONG\n");
+
+        // Cross-device bypass: k1 still holds Ctrl+Alt while k2 tries Delete, KPDot, and F2.
+        k2.write_all(format!("EV 1 {KEY_DELETE} 1\nEV 1 {KEY_KPDOT} 1\nEV 1 60 1\nEV 0 0 0\n").as_bytes()).unwrap();
+        assert_eq!(send_and_read(&mut k2, "PING\n"), "PONG\n");
+
+        {
+            let guard = state.lock().unwrap();
+            assert!(!guard.devices[0].events.iter().any(|&(t, c, v)| t == EV_KEY && v != 0 && matches!(c, KEY_DELETE | KEY_KPDOT | 60)));
+            assert!(!guard.devices[1].events.iter().any(|&(t, c, v)| t == EV_KEY && v != 0 && matches!(c, KEY_DELETE | KEY_KPDOT | 60)));
+        }
+
+        // Disconnect k1 (clearing its held Ctrl+Alt). Now standalone Delete and F2 on k2 are allowed,
+        // while reverse-order Delete + Ctrl + Alt drops the completing Alt!
+        drop(k1);
+        assert!(wait_until(Duration::from_secs(2), || {
+            state.lock().unwrap().devices[0].destroyed
+                && broker.shared.state.lock().unwrap().conns.len() == 1
+        }));
+
+        k2.write_all(
+            format!(
+                "EV 1 {KEY_DELETE} 1\nEV 1 {KEY_LEFTCTRL} 1\nEV 1 {KEY_LEFTALT} 1\n\
+                 EV 1 {KEY_DELETE} 0\nEV 1 {KEY_LEFTCTRL} 0\nEV 1 60 1\nEV 1 60 0\nEV 0 0 0\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(send_and_read(&mut k2, "PING\n"), "PONG\n");
+
+        {
+            let guard = state.lock().unwrap();
+            let k2_ev = &guard.devices[1].events;
+            assert!(k2_ev.contains(&(EV_KEY, KEY_DELETE, 1)), "standalone KEY_DELETE must be allowed");
+            assert!(k2_ev.contains(&(EV_KEY, 60, 1)), "standalone KEY_F2 must be allowed");
+            assert!(!k2_ev.contains(&(EV_KEY, KEY_LEFTALT, 1)), "completing Alt while Ctrl+Delete held must be blocked");
+        }
+
+        drop(k2);
+        drop(broker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn forbidden_keys_cover_all_system_reserved_codes() {
         let required = [
-            KEY_POWER, KEY_SLEEP, KEY_SUSPEND, KEY_WAKEUP,
+            KEY_SCROLLLOCK, KEY_POWER, KEY_SLEEP, KEY_SUSPEND, KEY_WAKEUP,
             KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, BTN_MODE,
             KEY_SYSRQ, KEY_RFKILL, KEY_BRIGHTNESSDOWN, KEY_BRIGHTNESSUP,
             KEY_RESTART, KEY_SCREENLOCK, KEY_PLAYPAUSE, KEY_NEXTSONG, KEY_PREVIOUSSONG,
