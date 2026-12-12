@@ -2,14 +2,14 @@
 /*
  * R36S-V20 Panel 9 (e.g. R36S-V20 2025-05-18 2541): NewVision NV3051D 640x480
  * 4-lane MIPI DSI panel, selected at boot when DCS 0x04 / 0xDA..0xDC matches.
- * Known NV3051D display IDs: 30 52 01 (datasheet default), 35 52 02 (observed
- * on physical G80C), and fe 52 02 (observed on physical R36S V30).
+ * Known NV3051D display IDs: 30 52 01 (datasheet default) and fe 52 02
+ * (observed on physical R36S V30). Note: 35 52 02 is Panel 8 (ST7703).
  */
 
 &internal_display {
 	panel-profiles {
 		nv3051d {
-			gizlet,display-ids = [30 52 01 35 52 02 fe 52 02];
+			gizlet,display-ids = [30 52 01 fe 52 02];
 			panel_description =
 				"G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xe03",
 				"M clock=30000 horizontal=640,168,8,161 vertical=480,16,2,14 default=1",

@@ -9,7 +9,7 @@
 &internal_display {
 	panel-profiles {
 		nv3051d {
-			gizlet,display-ids = [30 52 01 35 52 02 fe 52 02];
+			gizlet,display-ids = [30 52 01 fe 52 02];
 			panel_description =
 				"G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xe03",
 				"M clock=30000 horizontal=640,168,8,161 vertical=480,16,2,14 default=1",

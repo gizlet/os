@@ -97,7 +97,6 @@ def check(dtb, fdt, check_device_tree):
     p9_node = panel + "/panel-profiles/nv3051d"
     assert bytes(int(b, 16) for b in fdt(dtb, p9_node, "gizlet,display-ids", "bx").split()) == bytes([
         0x30, 0x52, 0x01,
-        0x35, 0x52, 0x02,
         0xFE, 0x52, 0x02,
     ])
     p9_lines = _decode_panel_lines(dtb, fdt, p9_node)

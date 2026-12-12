@@ -18,7 +18,7 @@ Place an empty `force-r36s-v12` file on `GIZLETBOOT` to select `r36s-v12.dtb` di
 Both Clone Type 2 display variants share four-lane MIPI DSI, power on `GPIO3_PA3`, reset on `GPIO3_PD3`, and `pwm1` backlight. Before DRM registers modes, the kernel probes MIPI DCS `0x04` (falling back to `0xDA` / `0xDB` / `0xDC`):
 
 - **Panel 8 (ST7703, default)**: 640×480 @ 30 MHz (58.50 Hz stock timing default, 60.02 Hz alternate), matching the factory eMMC DTB extracted from physical `R36S-V12` hardware.
-- **Panel 9 (NV3051D)**: 640×480 @ 30 MHz (`flags=0xe03`, 59.97 Hz default, 80.05 Hz alternate), selected automatically when the reported display ID matches `[30 52 01]`, `[35 52 02]`, or `[fe 52 02]`.
+- **Panel 9 (NV3051D)**: 640×480 @ 30 MHz (`flags=0xe03`, 59.97 Hz default, 80.05 Hz alternate), selected automatically when the reported display ID matches `[30 52 01]` or `[fe 52 02]`.
 
 ## Hardware notes
 
