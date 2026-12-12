@@ -28,8 +28,11 @@ use tokio::sync::mpsc;
 use tokio::time::{interval, timeout};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const WRITE_QUEUE_CAPACITY: usize = 256;
+const TUN_HEADROOM: usize = 32;
 const USB_IFACE: &str = "usb0";
 
 pub fn read_status() -> Option<RelayStatus> {
@@ -308,7 +311,9 @@ async fn handle_session(
         ipv4: last_ipv4.clone(),
         ipv6_ll: Some(DEFAULT_IPV6_LL.to_string()),
     };
-    Frame::hello_ack(&ack)?.write_async(&mut write_half).await?;
+    timeout(HANDSHAKE_TIMEOUT, Frame::hello_ack(&ack)?.write_async(&mut write_half))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake write timeout"))??;
 
     // Dedicated cancel-safe reader task so tokio::select! never drops a partial
     // Frame::read_async future mid-header or mid-payload. Wrapped in AbortOnDrop
@@ -323,6 +328,40 @@ async fn handle_session(
             }
         }
     }));
+
+    // Dedicated bounded writer task with per-frame write deadline so TCP
+    // backpressure from a stalled or sleeping desktop never blocks the
+    // heartbeat timeout or cancellation loop.
+    let (write_tx, mut write_rx) = mpsc::channel::<Frame>(WRITE_QUEUE_CAPACITY);
+    let (write_err_tx, mut write_err_rx) = tokio::sync::oneshot::channel::<io::Error>();
+    let _writer_guard = AbortOnDrop(tokio::spawn(async move {
+        while let Some(frame) = write_rx.recv().await {
+            match timeout(WRITE_TIMEOUT, frame.write_async(&mut write_half)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let _ = write_err_tx.send(e);
+                    return;
+                }
+                Err(_) => {
+                    let _ = write_err_tx.send(io::Error::new(io::ErrorKind::TimedOut, "relay write timeout"));
+                    return;
+                }
+            }
+        }
+    }));
+
+    fn enqueue_frame(tx: &mpsc::Sender<Frame>, frame: Frame, status: &mut RelayStatus) -> io::Result<()> {
+        status.tx_bytes = status.tx_bytes.saturating_add(frame.payload.len() as u64);
+        match tx.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "relay send queue stalled"))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "relay writer closed"))
+            }
+        }
+    }
 
     let awake = Arc::new(crate::remote::awake::Awake::default());
     let _busy = awake.hold();
@@ -367,9 +406,9 @@ async fn handle_session(
     let session_result: io::Result<()> = loop {
         #[cfg(target_os = "linux")]
         let tun_read = async {
-            match tun_dev.as_ref() {
-                Some(dev) => dev.read_packet(&mut tun_buf).await,
-                None => std::future::pending().await,
+            match (tun_dev.as_ref(), write_tx.capacity() >= TUN_HEADROOM) {
+                (Some(dev), true) => dev.read_packet(&mut tun_buf).await,
+                _ => std::future::pending().await,
             }
         };
         #[cfg(not(target_os = "linux"))]
@@ -382,6 +421,9 @@ async fn handle_session(
                     break Ok(());
                 }
             }
+            writer_err = &mut write_err_rx => {
+                break Err(writer_err.unwrap_or_else(|_| io::Error::new(io::ErrorKind::BrokenPipe, "relay writer exited")));
+            }
             maybe_frame = frame_rx.recv() => {
                 let frame = match maybe_frame {
                     Some(Ok(f)) => f,
@@ -392,7 +434,7 @@ async fn handle_session(
                 status.rx_bytes = status.rx_bytes.saturating_add(frame.payload.len() as u64);
                 match frame.kind {
                     TYPE_PING => {
-                        if let Err(e) = Frame::pong(frame.stream_id).write_async(&mut write_half).await {
+                        if let Err(e) = enqueue_frame(&write_tx, Frame::pong(frame.stream_id), &mut status) {
                             break Err(e);
                         }
                     }
@@ -430,8 +472,7 @@ async fn handle_session(
                         let out_frames = net_stack.handle_frame(frame);
                         let mut write_err = None;
                         for f in out_frames {
-                            status.tx_bytes = status.tx_bytes.saturating_add(f.payload.len() as u64);
-                            if let Err(e) = f.write_async(&mut write_half).await {
+                            if let Err(e) = enqueue_frame(&write_tx, f, &mut status) {
                                 write_err = Some(e);
                                 break;
                             }
@@ -455,8 +496,7 @@ async fn handle_session(
                         let out_frames = net_stack.inject_ip_packet(tun_buf[..n].to_vec());
                         let mut write_err = None;
                         for f in out_frames {
-                            status.tx_bytes = status.tx_bytes.saturating_add(f.payload.len() as u64);
-                            if let Err(e) = f.write_async(&mut write_half).await {
+                            if let Err(e) = enqueue_frame(&write_tx, f, &mut status) {
                                 write_err = Some(e);
                                 break;
                             }
@@ -475,12 +515,11 @@ async fn handle_session(
                 let _ = pkt_res;
             }
             _ = poll_tick.tick() => {
-                if status.sharing {
+                if status.sharing && write_tx.capacity() >= TUN_HEADROOM {
                     let out_frames = net_stack.poll();
                     let mut write_err = None;
                     for f in out_frames {
-                        status.tx_bytes = status.tx_bytes.saturating_add(f.payload.len() as u64);
-                        if let Err(e) = f.write_async(&mut write_half).await {
+                        if let Err(e) = enqueue_frame(&write_tx, f, &mut status) {
                             write_err = Some(e);
                             break;
                         }
@@ -500,7 +539,7 @@ async fn handle_session(
                 if last_seen.elapsed() > IDLE_TIMEOUT {
                     break Err(io::Error::new(io::ErrorKind::TimedOut, "desktop heartbeat timeout"));
                 }
-                if let Err(e) = Frame::ping(ping_seq).write_async(&mut write_half).await {
+                if let Err(e) = enqueue_frame(&write_tx, Frame::ping(ping_seq), &mut status) {
                     break Err(e);
                 }
                 ping_seq = ping_seq.wrapping_add(1);
@@ -524,7 +563,7 @@ async fn handle_session(
                         ipv6_ll: Some(DEFAULT_IPV6_LL.to_string()),
                     };
                     if let Ok(frame) = Frame::hello_ack(&updated) {
-                        if let Err(e) = frame.write_async(&mut write_half).await {
+                        if let Err(e) = enqueue_frame(&write_tx, frame, &mut status) {
                             break Err(e);
                         }
                     }

@@ -74,7 +74,7 @@ def check(dtb, fdt, check_device_tree):
 
     assert fdt(dtb, "/usb@ff300000", "dr_mode") == "otg"
     assert fdt(dtb, "/usb@ff300000", "usb-role-switch") == ""
-    assert fdt(dtb, "/usb@ff300000", "role-switch-default-mode") == "host"
+    assert fdt(dtb, "/usb@ff300000", "role-switch-default-mode") == "peripheral"
     assert fdt(dtb, "/usb@ff300000", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
     try:
         fdt(dtb, "/vcc_host", "regulator-boot-on")

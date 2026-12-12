@@ -163,7 +163,7 @@
 &usb20_otg {
 	dr_mode = "otg";
 	usb-role-switch;
-	role-switch-default-mode = "host";
+	role-switch-default-mode = "peripheral";
 };
 
 /* Clone Type 1 keeps eeclone's amux-en on GPIO2_B4, with inverted left stick axes. */

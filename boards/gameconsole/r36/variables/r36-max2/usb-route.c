@@ -151,7 +151,8 @@ static int r36_route_probe(struct platform_device *pdev)
 	mutex_init(&route->lock);
 	route->mode = R36_USB_INTERNAL_WIFI;
 	platform_set_drvdata(pdev, route);
-	ret = r36_set_mode(route, R36_USB_EXTERNAL_HOST);
+	/* Keep external VBUS off at probe until gizlet-usb-boot-guard verifies no host cable is attached. */
+	ret = r36_set_mode(route, R36_USB_EXTERNAL_DEVICE);
 	if (ret)
 		return ret;
 	ret = devm_add_action_or_reset(dev, r36_disconnect, route);

@@ -126,7 +126,7 @@
 &usb20_otg {
 	dr_mode = "otg";
 	usb-role-switch;
-	role-switch-default-mode = "host";
+	role-switch-default-mode = "peripheral";
 	/delete-property/ vbus-supply;
 };
 

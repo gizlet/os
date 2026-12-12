@@ -377,6 +377,10 @@ cmd_boot_guard() {
         : > "$AWAITING_FILE"
         [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_device || true
         set_usb_role device
+    else
+        rm -f "$ACTIVE_FILE" "$AWAITING_FILE"
+        set_usb_role host
+        [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_host || true
     fi
 }
 

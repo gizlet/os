@@ -17,7 +17,7 @@ _TREE = {
         [_OTG, "status", "okay"],
         [_OTG, "dr_mode", "otg"],
         [_OTG, "usb-role-switch", ""],
-        [_OTG, "role-switch-default-mode", "host"],
+        [_OTG, "role-switch-default-mode", "peripheral"],
         [_PMIC + "/regulators/LDO_REG9", "regulator-name", "vcc_wifi"],
         ["/r36-wifi-power", "compatible", "gameconsole,r36s-v30-wifi-power"],
         [_OTG_PHY, "status", "okay"],
