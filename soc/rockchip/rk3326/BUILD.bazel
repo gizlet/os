@@ -106,6 +106,7 @@ filegroup(
         "kernel/display-probe.patch",
         "kernel/dw-mipi-dsi-wakeup-timing.patch",
         "kernel/rockchip-i2s-pm-sleep.patch",
+        "kernel/rockchip-px30-frac-max-prate.patch",
         "kernel/rockchip-vop-gizlet-osd.patch",
     ] + [board_file(p, patch) for p in BOARDS for patch in p.patches],
 )
