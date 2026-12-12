@@ -256,6 +256,14 @@ impl Channels {
     }
 }
 
+/// Whether a package reported `current` on `channel` is keeping a dev build because
+/// the gizlet has no stable release yet. Checks Store `channels.stable` instead of
+/// inferring stability from `-dev.N` in the version string, because `stable_tag` can
+/// explicitly point to a `vX.Y.Z-dev.N` build.
+pub fn keeps_dev_notice(channel: Channel, channels: Option<&Channels>) -> bool {
+    channel == Channel::Stable && channels.is_some_and(|c| c.stable.is_none())
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Rating {
     pub average: Option<f32>,
@@ -2757,6 +2765,22 @@ mod tests {
         assert_eq!(Channel::of("1.20.4.4"), Channel::Stable);
         assert_eq!(Channel::parse("dev"), Some(Channel::Dev));
         assert_eq!(Channel::parse("beta"), None);
+    }
+
+    #[test]
+    fn keeps_dev_notice_follows_store_stable_channel_not_version_string() {
+        let dev_only = Channels {
+            stable: None,
+            dev: Some(ChannelRelease { version: "0.2.4-dev.53".into(), tag: "v0.2.4-dev.53".into(), published_at: None }),
+        };
+        let promoted_dev = Channels {
+            stable: Some(ChannelRelease { version: "0.2.4-dev.53".into(), tag: "v0.2.4-dev.53".into(), published_at: None }),
+            dev: None,
+        };
+        assert!(keeps_dev_notice(Channel::Stable, Some(&dev_only)));
+        assert!(!keeps_dev_notice(Channel::Dev, Some(&dev_only)));
+        assert!(!keeps_dev_notice(Channel::Stable, Some(&promoted_dev)));
+        assert!(!keeps_dev_notice(Channel::Stable, None));
     }
 
     #[test]

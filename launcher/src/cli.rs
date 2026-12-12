@@ -713,10 +713,16 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
                     let what = if u.is_downgrade() { "back to stable" } else { "an update" };
                     println!("{what}: {} -> {version}; run `gizlet store upgrade {id}`", u.installed);
                 }
-                Some(u) if u.status == "current" && channel == store::Channel::Stable && store::Channel::of(&u.installed) == store::Channel::Dev => {
-                    println!("it has no stable release yet: {} stays until one is published", u.installed);
+                Some(u) if u.status == "current" => {
+                    let channels = (channel == store::Channel::Stable)
+                        .then(|| store.detail(&u.repo).ok().and_then(|d| d.summary.channels))
+                        .flatten();
+                    if store::keeps_dev_notice(channel, channels.as_ref()) {
+                        println!("it has no stable release yet: {} stays until one is published", u.installed);
+                    } else {
+                        println!("{} is the newest on this channel", u.installed);
+                    }
                 }
-                Some(u) if u.status == "current" => println!("{} is the newest on this channel", u.installed),
                 _ => {}
             }
             Ok(())
