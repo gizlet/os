@@ -1,0 +1,68 @@
+Power on the external MIPI D-PHY before dw_mipi_dsi_dphy_enable() polls for
+PHY lock and clock-lane stop state, and keep DSI_LPCLK_CTRL clear while in
+command mode for LP transfers (matching Rockchip's vendor dw-mipi-dsi bridge).
+
+On RK3326/PX30 with the external INNO D-PHY, calling phy_ops->power_on() after
+dw_mipi_dsi_dphy_enable() and dw_mipi_dsi_set_mode(dsi, 0) caused PHY lock and
+clock-lane stop-state polls to time out on resume and left PHY_TXREQUESTCLKHS
+asserted during LP DCS panel initialization, producing D-PHY escape-sync errors
+and black screens after sleep on panels without MIPI_DSI_CLOCK_NON_CONTINUOUS.
+
+--- a/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c
+@@ -408,6 +408,15 @@
+ 	else
+ 		val &= ~ENABLE_LOW_POWER_CMD;
+ 	dsi_write(dsi, DSI_VID_MODE_CFG, val);
++
++	if (dsi_read(dsi, DSI_MODE_CFG) & ENABLE_CMD_MODE) {
++		val = dsi_read(dsi, DSI_LPCLK_CTRL);
++		if (lpm)
++			val &= ~PHY_TXREQUESTCLKHS;
++		else
++			val |= PHY_TXREQUESTCLKHS;
++		dsi_write(dsi, DSI_LPCLK_CTRL, val);
++	}
+ }
+ 
+ static int dw_mipi_dsi_gen_pkt_hdr_write(struct dw_mipi_dsi *dsi, u32 hdr_val)
+@@ -644,14 +653,14 @@
+ 	if (mode_flags & MIPI_DSI_MODE_VIDEO) {
+ 		dsi_write(dsi, DSI_MODE_CFG, ENABLE_VIDEO_MODE);
+ 		dw_mipi_dsi_video_mode_config(dsi);
++		val = PHY_TXREQUESTCLKHS;
++		if (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
++			val |= AUTO_CLKLANE_CTRL;
++		dsi_write(dsi, DSI_LPCLK_CTRL, val);
+ 	} else {
+ 		dsi_write(dsi, DSI_MODE_CFG, ENABLE_CMD_MODE);
++		dsi_write(dsi, DSI_LPCLK_CTRL, 0);
+ 	}
+-
+-	val = PHY_TXREQUESTCLKHS;
+-	if (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
+-		val |= AUTO_CLKLANE_CTRL;
+-	dsi_write(dsi, DSI_LPCLK_CTRL, val);
+ 
+ 	dsi_write(dsi, DSI_PWR_UP, POWERUP);
+ }
+@@ -1019,6 +1028,9 @@
+ 	ret = phy_ops->init(priv_data);
+ 	if (ret)
+ 		DRM_DEBUG_DRIVER("Phy init() failed\n");
++
++	if (phy_ops->power_on)
++		phy_ops->power_on(priv_data);
+ 
+ 	dw_mipi_dsi_dphy_enable(dsi);
+ 
+@@ -1026,9 +1038,6 @@
+ 
+ 	/* Switch to cmd mode for panel-bridge pre_enable & panel prepare */
+ 	dw_mipi_dsi_set_mode(dsi, 0);
+-
+-	if (phy_ops->power_on)
+-		phy_ops->power_on(dsi->plat_data->priv_data);
+ }
+ 
+ static void dw_mipi_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,

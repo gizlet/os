@@ -1,0 +1,215 @@
+#include "rk3326-gameconsole-eeclone.dts"
+
+/delete-node/ &adc_keys;
+
+/ {
+	model = "R36MAX2 (1024x768)";
+	compatible = "gameconsole,r36max-1024", "gameconsole,eeclone", "rockchip,rk3326";
+
+	rk817-sound-amplified {
+		simple-audio-card,name = "R36MAX2";
+		status = "okay";
+	};
+
+	r36-usb-route {
+		compatible = "gameconsole,r36max2-usb-route";
+		select-gpios = <&gpio0 RK_PA7 GPIO_ACTIVE_HIGH>;
+		vbus-supply = <&vcc_host>;
+	};
+
+	vbus-wifi-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vbus_wifi";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio0 RK_PA1 GPIO_ACTIVE_LOW>;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	vibrator {
+		compatible = "gpio-vibrator";
+		enable-gpios = <&gpio0 RK_PB7 GPIO_ACTIVE_HIGH>;
+	};
+
+	gpio-keys-vol {
+		compatible = "adc-keys";
+		io-channels = <&saradc 2>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1800000>;
+		poll-interval = <100>;
+		autorepeat;
+
+		button-vol-up {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			press-threshold-microvolt = <15000>;
+		};
+
+		button-vol-down {
+			label = "Volume Down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			press-threshold-microvolt = <295000>;
+		};
+
+		button-mute {
+			label = "Mute";
+			linux,code = <KEY_MUTE>;
+			press-threshold-microvolt = <800000>;
+		};
+	};
+};
+
+&dsi {
+	#address-cells = <1>;
+	#size-cells = <0>;
+};
+
+/*
+ * ROCKNIX drops the low CPU and GPU OPP steps in rk3326.dtsi and adds a 560 MHz
+ * GPU overclock at 1.15 V (higher frequency and lower voltage than the stock
+ * R36MAX2 ceiling of 520 MHz at 1.175 V). Restore the mainline px30.dtsi CPU
+ * and GPU OPP tables so schedutil and devfreq can idle at 600 MHz / 200 MHz on
+ * 0.95 V and stay within safe voltage/frequency margins under load.
+ */
+&cpu0_opp_table {
+	/delete-node/ opp-1416000000;
+
+	opp-600000000 {
+		opp-hz = /bits/ 64 <600000000>;
+		opp-microvolt = <950000 950000 1350000>;
+		clock-latency-ns = <40000>;
+		opp-suspend;
+	};
+
+	opp-816000000 {
+		opp-hz = /bits/ 64 <816000000>;
+		opp-microvolt = <1050000 1050000 1350000>;
+		clock-latency-ns = <40000>;
+	};
+
+	opp-1200000000 {
+		opp-hz = /bits/ 64 <1200000000>;
+		opp-microvolt = <1300000 1300000 1350000>;
+		clock-latency-ns = <40000>;
+	};
+};
+
+&gpu_opp_table {
+	/delete-node/ opp-560000000;
+
+	opp-200000000 {
+		opp-hz = /bits/ 64 <200000000>;
+		opp-microvolt = <950000>;
+	};
+
+	opp-300000000 {
+		opp-hz = /bits/ 64 <300000000>;
+		opp-microvolt = <975000>;
+	};
+
+	opp-400000000 {
+		opp-hz = /bits/ 64 <400000000>;
+		opp-microvolt = <1050000>;
+	};
+
+	opp-480000000 {
+		opp-hz = /bits/ 64 <480000000>;
+		opp-microvolt = <1125000>;
+	};
+};
+
+&usb20_otg {
+	dr_mode = "host";
+	/delete-property/ vbus-supply;
+};
+
+&internal_display {
+	/delete-property/ vcc-supply;
+	vdd-supply = <&vcc18_lcd0>;
+	reset-gpios = <&gpio3 RK_PD3 GPIO_ACTIVE_LOW>;
+};
+
+#include "r36-max2-panel.dtsi"
+
+&lcd_rst {
+	rockchip,pins = <3 RK_PD3 RK_FUNC_GPIO &pcfg_pull_none>;
+};
+
+&vcc18_lcd0 {
+	gpio = <&gpio3 RK_PA3 GPIO_ACTIVE_HIGH>;
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+&vcc18_lcd_n {
+	rockchip,pins = <3 RK_PA3 RK_FUNC_GPIO &pcfg_pull_none>;
+};
+
+&uart5 {
+	pinctrl-0 = <&uart5_xfer>;
+};
+
+&backlight {
+	default-brightness-level = <200>;
+};
+
+&battery {
+	charge-full-design-microamp-hours = <2867000>;
+};
+
+&emmc {
+	/delete-property/ mmc-hs200-1_8v;
+};
+
+&joypad {
+	amux-en-gpios = <&gpio2 RK_PB3 GPIO_ACTIVE_LOW>;
+	amux-channel-mapping = <3 2 0 1>;
+	invert-absx;
+	invert-absry;
+
+	sw13 { gpios = <&gpio3 RK_PD2 GPIO_ACTIVE_LOW>; };
+	sw20 { gpios = <&gpio3 RK_PA0 GPIO_ACTIVE_LOW>; };
+	sw21 { gpios = <&gpio3 RK_PA6 GPIO_ACTIVE_LOW>; };
+};
+
+&btn_pins {
+	rockchip,pins =
+		<2 RK_PB5 RK_FUNC_GPIO &pcfg_pull_up>,
+		<2 RK_PB6 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PA0 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PA6 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PB3 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PB5 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PC0 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PC1 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PC2 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PC3 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PC4 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PC5 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PC6 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PC7 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PD0 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PD1 RK_FUNC_GPIO &pcfg_pull_up>,
+		<3 RK_PD2 RK_FUNC_GPIO &pcfg_pull_up>;
+};
+
+&leds {
+	gamepad-red {
+		label = "red:gamepad";
+		gpios = <&gpio2 RK_PA2 GPIO_ACTIVE_HIGH>;
+		default-state = "off";
+	};
+
+	gamepad-green {
+		label = "green:gamepad";
+		gpios = <&gpio2 RK_PA1 GPIO_ACTIVE_HIGH>;
+		default-state = "off";
+	};
+
+	gamepad-blue {
+		label = "blue:gamepad";
+		gpios = <&gpio2 RK_PA0 GPIO_ACTIVE_HIGH>;
+		default-state = "off";
+	};
+};

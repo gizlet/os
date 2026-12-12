@@ -56,7 +56,7 @@ jobs:
           printf 'tag=%s\ncommit=%s\n' "$tag" "$(git rev-parse 'HEAD^{commit}')" >> "$GITHUB_OUTPUT"
 
   publish:
-    name: Build, test and publish dev release (R36)
+    name: Build, test and publish dev release (RK3326)
     needs: version
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
@@ -84,15 +84,19 @@ jobs:
           disk-cache: release-arm64
       - name: Build, test and stage unsigned artifacts
         run: |
-          board=//targets/sd_image/gameconsole/r36
+          soc=//targets/sd_image/soc/rockchip/rk3326
           # The same tests as release.yml, one at a time: QEMU guests running
           # side by side on the hosted runner's four cores are slowed past the
           # tests' own waits.
-          bazel test --config=r36 --test_output=errors --local_test_jobs=1 \
-            "$board:image_test" "$board:rootfs_test" "$board:boot_test" "$board:ota_test" \
-            "$board:print_test" "$board:inbox_test" //devops/scripts:flash_test
+          bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
+            //devops/bazel/soc:runner_test \
+            //soc/rockchip/rk3326:storage_test \
+            //soc/rockchip/rk3326:diag_parser_test \
+            "$soc:image_test" "$soc:rootfs_test" "$soc:boot_test" "$soc:ota_test" \
+            "$soc:print_test" "$soc:inbox_test" \
+            //devops/scripts:flash_test //devops/scripts:release_test
           # A system update only: no compressed card image.
-          bazel build --config=r36 --define "gizlet_release_version=${DEV_TAG#v}" \
+          bazel build --config=rk3326 --define "gizlet_release_version=${DEV_TAG#v}" \
             //runtime:gizlet-runtime-1 //launcher:gizlet-launcher //launcher:gizlet-cli
           test "$(unsquashfs -cat bazel-bin/runtime/gizlet-runtime-1.sqfs release-tag)" = "$DEV_TAG"
           mkdir -p "$RUNNER_TEMP/os-build"

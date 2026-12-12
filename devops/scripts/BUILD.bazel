@@ -8,3 +8,18 @@ sh_test(
     args = ["$(rootpath flash.sh)"],
     data = ["flash.sh"],
 )
+
+sh_test(
+    name = "release_test",
+    srcs = ["release_test.sh"],
+    args = [
+        "$(rootpath release.py)",
+        "$(rootpath //launcher:pack_release.sh)",
+        "$(rootpath //launcher:start.sh)",
+    ],
+    data = [
+        "release.py",
+        "//launcher:pack_release.sh",
+        "//launcher:start.sh",
+    ],
+)

@@ -1,0 +1,177 @@
+"""Macro composing a Gizlet OS SoC SD card image and its test suite."""
+
+load("//devops/bazel/debian:defs.bzl", "debian_base")
+load("//devops/bazel/soc:defs.bzl", "soc_sd_image")
+load("//devops/bazel/soc/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_test", "soc_card_test")
+load(
+    "//rootfs:rootfs.bzl",
+    "ROOTFS_ACCOUNTS",
+    "ROOTFS_DEBS",
+    "ROOTFS_DIRECTORIES",
+    "ROOTFS_DISABLE",
+    "ROOTFS_ENABLE",
+    "ROOTFS_EXECUTABLES",
+    "ROOTFS_FILES",
+    "ROOTFS_LICENSES",
+    "ROOTFS_MASK",
+    "ROOTFS_SUITE",
+    "ROOTFS_SYMLINKS",
+)
+load("//third_party/linux-firmware:firmware.bzl", "FIRMWARE_FILES", "FIRMWARE_LICENSES", "FIRMWARE_LICENSE_NAMES", "FIRMWARE_SYMLINKS")
+
+def gizlet_soc_image(
+        image_name,
+        soc_pkg,
+        target_compatible_with,
+        boards,
+        board_file,
+        board_paths,
+        disk_rules,
+        card,
+        data_uuid,
+        source_date_epoch,
+        extra_enable = [],
+        extra_executables = {},
+        extra_files = {},
+        extra_licenses = [],
+        boot_inputs = {},
+        uboot_dtb_aliases = [],
+        bl31 = None,
+        boot_command = None,
+        trust_checksum = None,
+        diag_parser_test = None,
+        diag_patch = None):
+    """Defines rootfs, card image, compressed release artifact, and full test suite for one SoC."""
+    debian_base(
+        name = "rootfs",
+        out = "parts/rootfs.sqfs",
+        accounts = ROOTFS_ACCOUNTS,
+        debs = ROOTFS_DEBS,
+        kernel_modules = soc_pkg + "parts/kernel-modules.tar",
+        directories = ROOTFS_DIRECTORIES,
+        disable = ROOTFS_DISABLE,
+        enable = ROOTFS_ENABLE + extra_enable,
+        executables = ROOTFS_EXECUTABLES | board_paths("executables") | extra_executables,
+        files = ROOTFS_FILES | disk_rules | board_paths("files") | FIRMWARE_FILES | FIRMWARE_LICENSES | extra_files,
+        mask = ROOTFS_MASK,
+        source_date_epoch = source_date_epoch,
+        suite = ROOTFS_SUITE,
+        symlinks = ROOTFS_SYMLINKS | FIRMWARE_SYMLINKS,
+        target_compatible_with = target_compatible_with,
+    )
+
+    for dtb_name in uboot_dtb_aliases:
+        native.genrule(
+            name = "uboot_" + dtb_name.removesuffix(".dtb"),
+            srcs = [soc_pkg + boards[0].dtb],
+            outs = ["parts/" + dtb_name],
+            cmd = "cp $< $@",
+            target_compatible_with = target_compatible_with,
+        )
+
+    card_files = boot_inputs | {
+        soc_pkg + "boot/features": "features",
+        soc_pkg + "boot/update-models": "update-models",
+        soc_pkg + "boot.scr": "boot.scr",
+        soc_pkg + "Image": "Image",
+        ":parts/rootfs.sqfs": "rootfs.sqfs",
+        "//runtime:gizlet-runtime-1": "gizlet-runtime-1.sqfs",
+    } | {soc_pkg + p.dtb: p.dtb for p in boards} | {
+        ":parts/" + dtb_name: dtb_name
+        for dtb_name in uboot_dtb_aliases
+    }
+
+    soc_sd_image(
+        name = image_name,
+        out = image_name + ".img",
+        inputs = card_files,
+        layout = soc_pkg + "sdcard.cfg",
+        layout_image = "sdcard.img",
+        source_date_epoch = source_date_epoch,
+        target_compatible_with = target_compatible_with,
+    )
+
+    soc_card_test(
+        name = "image_test",
+        bl31 = bl31,
+        boot_command = boot_command,
+        card = card,
+        diag_parser_test = diag_parser_test,
+        diag_patch = diag_patch,
+        validators = [soc_pkg + board_file(p, "verify.py") for p in boards],
+        image = ":" + image_name,
+        tags = ["manual"],
+        target_compatible_with = target_compatible_with,
+        trust_checksum = trust_checksum,
+    )
+
+    gizlet_rootfs_test(
+        name = "rootfs_test",
+        booter = "//services/session:booter",
+        data_uuid = data_uuid,
+        disk_rules = disk_rules,
+        flash = "//devops/scripts:flash.sh",
+        image = ":" + image_name,
+        licenses = ROOTFS_LICENSES + FIRMWARE_LICENSE_NAMES + extra_licenses,
+        tags = ["manual"],
+        target_compatible_with = target_compatible_with,
+    )
+
+    gizlet_qemu_test(
+        name = "boot_test",
+        size = "medium",
+        timeout = "eternal",
+        flash = "//devops/scripts:flash.sh",
+        image = ":" + image_name,
+        tags = ["manual"],
+        target_compatible_with = target_compatible_with,
+    )
+
+    gizlet_qemu_test(
+        name = "print_test",
+        size = "medium",
+        timeout = "eternal",
+        flash = "//devops/scripts:flash.sh",
+        image = ":" + image_name,
+        printing = True,
+        tags = ["manual"],
+        target_compatible_with = target_compatible_with,
+    )
+
+    gizlet_qemu_test(
+        name = "ota_test",
+        size = "medium",
+        timeout = "eternal",
+        flash = "//devops/scripts:flash.sh",
+        image = ":" + image_name,
+        ota = True,
+        tags = ["manual"],
+        target_compatible_with = target_compatible_with,
+    )
+
+    gizlet_qemu_test(
+        name = "inbox_test",
+        size = "medium",
+        timeout = "eternal",
+        flash = "//devops/scripts:flash.sh",
+        image = ":" + image_name,
+        inbox = True,
+        tags = ["manual"],
+        target_compatible_with = target_compatible_with,
+    )
+
+    native.genrule(
+        name = image_name + "_gz",
+        srcs = [":" + image_name],
+        outs = ["release/" + image_name + ".img.gz"],
+        cmd = "gzip -9 -n -c $< > $@",
+        target_compatible_with = target_compatible_with,
+    )
+
+    native.genrule(
+        name = "release",
+        srcs = [":" + image_name + "_gz"],
+        outs = ["release/SHA256SUMS"],
+        cmd = "(cd $$(dirname $<) && shasum -a 256 $$(basename $<)) > $@",
+        target_compatible_with = target_compatible_with,
+    )
