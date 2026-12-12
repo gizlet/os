@@ -1,6 +1,6 @@
 # SoC image rules
 
-These rules build ARM64 Linux kernels, SoC-specific bootloaders, and raw SD card images inside the pinned libkrun / Linux-namespace build root, plus the shared card, rootfs, and QEMU test macros under `tests/`. They are derived from GizOS commit `0ac3bfdc2bafa78bfc89965931b5ce22faeff795` under Apache-2.0 (see [LICENSE](LICENSE)) and generalized from `devops/bazel/rockchip` so multiple SoC families under `soc/<vendor>/<soc>/` share one kernel, image, and verification pipeline.
+These rules build ARM64 Linux kernels, SoC-specific bootloaders, and raw SD card images inside the pinned libkrun / Linux-namespace build root, plus the shared card, rootfs, and QEMU test macros under `tests/`. They are derived from GizOS commit `0ac3bfdc2bafa78bfc89965931b5ce22faeff795` under Apache-2.0 (see [LICENSE](LICENSE)) and generalized so multiple SoC families under `soc/<vendor>/<soc>/` share one kernel, image, and verification pipeline.
 
 | Rule | Inputs | Outputs |
 | --- | --- | --- |

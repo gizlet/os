@@ -265,7 +265,7 @@ An app can ask for a Store app to be installed or updated: `gizlet store install
 
 ## Changes from a computer
 
-Gizlet for macOS and the Gizlet Launcher for Windows manage a card in a computer: they read what is installed from the data partition, install, update and uninstall apps on it directly, and write services and system updates into `/data/device/inbox/`, which the handheld installs at its next boot, offline, with its own installer. Desktop apps from before direct installs put apps in the inbox too, which the handheld still installs. [Inbox](src/inbox.rs) · [Card layout](../boards/gameconsole/r36/README.md#the-card-in-a-computer)
+Gizlet for macOS and the Gizlet Launcher for Windows manage a card in a computer: they read what is installed from the data partition, install, update and uninstall apps on it directly, and write services and system updates into `/data/device/inbox/`, which the handheld installs at its next boot, offline, with its own installer. Desktop apps from before direct installs put apps in the inbox too, which the handheld still installs. [Inbox](src/inbox.rs) · [Card layout](../soc/rockchip/rk3326/README.md#the-card-in-a-computer)
 
 | Path | Holds |
 | --- | --- |
@@ -594,7 +594,7 @@ A Launcher release contains the UI, its start script, and `bin/cli`. On boot, Gi
 Build both card binaries and use an OpenSSH release signing key to pack them:
 
 ```sh
-bazel build --config=r36 //launcher:gizlet-launcher //launcher:gizlet-cli
+bazel build --config=rk3326 //launcher:gizlet-launcher //launcher:gizlet-cli
 ./launcher/pack_release.sh 0.2.0 /path/to/signing-key bazel-bin/launcher/gizlet-launcher bazel-bin/launcher/gizlet-cli gizlet-launcher-0.2.0.gizlet
 ```
 
@@ -641,7 +641,7 @@ The Launcher's pages draw themselves with [rayui](https://github.com/gizlet/rayu
 ## Building for the card
 
 ```sh
-bazel build --config=r36 //launcher:gizlet-launcher //launcher:gizlet-cli
+bazel build --config=rk3326 //launcher:gizlet-launcher //launcher:gizlet-cli
 ```
 
 The build VM has no network, so Bazel vendors every crate of [Cargo.lock](Cargo.lock) first: crates.io packages by their checksums, and git crates (`rayui`, `gizlet-device-input`) from GitHub's archives of their locked commits, whose SHA-256s are pinned in [repositories.bzl](../devops/bazel/cargo/repositories.bzl). When moving to another tag, update `Cargo.toml` and `Cargo.lock`, then those commits and hashes. Cargo builds with `--offline --locked`.

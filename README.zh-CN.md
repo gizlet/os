@@ -238,10 +238,11 @@ args = ["-Xmx256m"]
 
 - **R36S**（V30 NV3051D 与原版 Panel 0 ST7703）
 - **R36MAX2**（1024×768）
+- **R36S V12**（Clone Type 2 带功放，8 GB eMMC）
 - **G80C / G80CA**（Clone Type 2）
 - **R36S V20**（Clone Type 1）
 
-下载 **[Gizlet 桌面版](https://gizlet.io/install)**（macOS / Windows）即可一键写卡，或选择「更新系统」在保留 `/data` 数据的前提下升级底包。请务必保留原装 TF1 卡作备份。主板识别、TF2/eMMC 挂载和本地刷写脚本（`flash.sh` / `flash.ps1`）见 [R36 系列硬件指南](boards/gameconsole/r36/README.md)。
+下载 **[Gizlet 桌面版](https://gizlet.io/install)**（macOS / Windows）即可一键写卡，或选择「更新系统」在保留 `/data` 数据的前提下升级底包。请务必保留原装 TF1 卡作备份。主板识别、TF2/eMMC 挂载和本地刷写脚本（`flash.sh` / `flash.ps1`）见 [RK3326 SoC 硬件指南](soc/rockchip/rk3326/README.md)。
 
 ---
 
@@ -249,7 +250,7 @@ args = ["-Xmx256m"]
 
 | 路径 | 职责 |
 | --- | --- |
-| [`boards/`](boards/gameconsole/r36/README.md) | 各机型 U-Boot、内核、设备树、屏幕探测与分区布局 |
+| [`soc/`](soc/rockchip/rk3326/README.md) | 各 SoC 家族 U-Boot、内核、板级设备树、屏幕探测与分区布局 |
 | `rootfs/` | 锁定版本的 Debian `trixie` arm64 基础系统与系统配置 |
 | [`runtime/`](runtime/README.md) | 基础运行时 Runtime 1（`1.sqfs`）：Debian `forky` 库、Mesa、raylib、SDL2、GStreamer、质子字体 |
 | [`launcher/`](launcher/README.md) | Rust + `rayui` 掌机启动器、`gizlet` CLI、商店、AI 网关、Wi-Fi 访问与系统菜单 |
@@ -266,17 +267,17 @@ args = ["-Xmx256m"]
 在 Apple Silicon Mac 上安装 **Bazel 9.3.3** 即可构建（无需额外交叉编译环境，Bazel 会在可复现的 `libkrun` 微型虚拟机中完成全部原生构建和镜像测试，详见 [Build VM](devops/bazel/krun/README.md)）。
 
 ```sh
-# 构建 R36 系列 TF1 镜像 -> bazel-bin/targets/sd_image/gameconsole/r36/gizlet-os-r36.img
-bazel build --config=r36 //targets/sd_image/gameconsole/r36:gizlet-os-r36
+# 构建 RK3326 TF1 镜像 -> bazel-bin/targets/sd_image/soc/rockchip/rk3326/gizlet-os-rk3326.img
+bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
 
 # 运行镜像、rootfs、QEMU 启动、OTA、打印与收件箱测试
-bazel test --config=r36 --test_output=errors \
-  //targets/sd_image/gameconsole/r36:image_test \
-  //targets/sd_image/gameconsole/r36:rootfs_test \
-  //targets/sd_image/gameconsole/r36:boot_test \
-  //targets/sd_image/gameconsole/r36:ota_test \
-  //targets/sd_image/gameconsole/r36:print_test \
-  //targets/sd_image/gameconsole/r36:inbox_test
+bazel test --config=rk3326 --test_output=errors \
+  //targets/sd_image/soc/rockchip/rk3326:image_test \
+  //targets/sd_image/soc/rockchip/rk3326:rootfs_test \
+  //targets/sd_image/soc/rockchip/rk3326:boot_test \
+  //targets/sd_image/soc/rockchip/rk3326:ota_test \
+  //targets/sd_image/soc/rockchip/rk3326:print_test \
+  //targets/sd_image/soc/rockchip/rk3326:inbox_test
 ```
 
 ## CI、发布与许可证

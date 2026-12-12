@@ -235,10 +235,11 @@ One TF1 card image auto-detects the board and display panel at boot:
 
 - **R36S** (V30 NV3051D and original Panel 0 ST7703)
 - **R36MAX2** (1024×768)
+- **R36S V12** (Clone Type 2 With Amplifier, 8 GB eMMC)
 - **G80C / G80CA** (Clone Type 2)
 - **R36S V20** (Clone Type 1)
 
-Use the **[Gizlet desktop app](https://gizlet.io/install)** (macOS / Windows) to flash a fresh microSD card or update an existing card while keeping `/data`. Always keep your stock TF1 as a backup. See the [R36 family guide](boards/gameconsole/r36/README.md) for hardware probing, TF2/eMMC mounts, and local flashing (`flash.sh` / `flash.ps1`).
+Use the **[Gizlet desktop app](https://gizlet.io/install)** (macOS / Windows) to flash a fresh microSD card or update an existing card while keeping `/data`. Always keep your stock TF1 as a backup. See the [RK3326 SoC guide](soc/rockchip/rk3326/README.md) for hardware probing, TF2/eMMC mounts, and local flashing (`flash.sh` / `flash.ps1`).
 
 ---
 
@@ -246,7 +247,7 @@ Use the **[Gizlet desktop app](https://gizlet.io/install)** (macOS / Windows) to
 
 | Path | Role |
 | --- | --- |
-| [`boards/`](boards/gameconsole/r36/README.md) | Per-board U-Boot, kernel, device trees, panel probing, and card layout |
+| [`soc/`](soc/rockchip/rk3326/README.md) | Per-SoC U-Boot, kernel, board device trees, panel probing, and card layout |
 | `rootfs/` | Locked Debian `trixie` arm64 base packages and system config |
 | [`runtime/`](runtime/README.md) | System Runtime 1 (`1.sqfs`): Debian `forky` libs, Mesa, raylib, SDL2, GStreamer, Gizlet Sans |
 | [`launcher/`](launcher/README.md) | Rust + `rayui` handheld Launcher, `gizlet` CLI, Store, AI gateway, Wi-Fi Access, and System UI |
@@ -263,17 +264,17 @@ Use the **[Gizlet desktop app](https://gizlet.io/install)** (macOS / Windows) to
 Install **Bazel 9.3.3** on an Apple Silicon Mac (no other build tools needed; Bazel runs native Linux stages and image tests inside a hermetic `libkrun` microVM — see [Build VM](devops/bazel/krun/README.md)).
 
 ```sh
-# Build the R36 family TF1 image -> bazel-bin/targets/sd_image/gameconsole/r36/gizlet-os-r36.img
-bazel build --config=r36 //targets/sd_image/gameconsole/r36:gizlet-os-r36
+# Build the RK3326 TF1 image -> bazel-bin/targets/sd_image/soc/rockchip/rk3326/gizlet-os-rk3326.img
+bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
 
 # Run image, rootfs, QEMU boot, OTA, print, and inbox test suites
-bazel test --config=r36 --test_output=errors \
-  //targets/sd_image/gameconsole/r36:image_test \
-  //targets/sd_image/gameconsole/r36:rootfs_test \
-  //targets/sd_image/gameconsole/r36:boot_test \
-  //targets/sd_image/gameconsole/r36:ota_test \
-  //targets/sd_image/gameconsole/r36:print_test \
-  //targets/sd_image/gameconsole/r36:inbox_test
+bazel test --config=rk3326 --test_output=errors \
+  //targets/sd_image/soc/rockchip/rk3326:image_test \
+  //targets/sd_image/soc/rockchip/rk3326:rootfs_test \
+  //targets/sd_image/soc/rockchip/rk3326:boot_test \
+  //targets/sd_image/soc/rockchip/rk3326:ota_test \
+  //targets/sd_image/soc/rockchip/rk3326:print_test \
+  //targets/sd_image/soc/rockchip/rk3326:inbox_test
 ```
 
 ## CI, Releases & License
