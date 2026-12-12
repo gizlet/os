@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+#include "rk3326-gameconsole-eeclone.dts"
+
+/delete-node/ &adc_keys;
+
+/ {
+	model = "Game Console R36S V20";
+	compatible = "gameconsole,r36s-v20", "gameconsole,eeclone", "rockchip,rk3326";
+
+	rk817-sound-simple {
+		simple-audio-card,name = "R36S-V20";
+		status = "okay";
+	};
+
+	gpio-keys-vol {
+		compatible = "adc-keys";
+		io-channels = <&saradc 2>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1800000>;
+		poll-interval = <100>;
+		autorepeat;
+
+		button-vol-up {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			press-threshold-microvolt = <15000>;
+		};
+
+		button-vol-down {
+			label = "Volume Down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			press-threshold-microvolt = <295000>;
+		};
+	};
+};
+
+/*
+ * Real R36S-V20 RK3326 clone boards crash (undefined instruction oops / boot
+ * freeze) when cpufreq-dt scales down to 600 MHz @ 0.95 V or up to 1296 MHz @
+ * 1.35 V. Cap the CPU OPP table to 816 MHz @ 1.10 V and 1008 MHz @ 1.15 V.
+ */
+&cpu0_opp_table {
+	/delete-node/ opp-1296000000;
+	/delete-node/ opp-1416000000;
+
+	opp-816000000 {
+		opp-hz = /bits/ 64 <816000000>;
+		opp-microvolt = <1100000 1100000 1150000>;
+		clock-latency-ns = <40000>;
+		opp-suspend;
+	};
+
+	opp-1008000000 {
+		opp-hz = /bits/ 64 <1008000000>;
+		opp-microvolt = <1150000 1150000 1150000>;
+		clock-latency-ns = <40000>;
+	};
+};
+
+&gpu_opp_table {
+	/delete-node/ opp-560000000;
+
+	opp-200000000 {
+		opp-hz = /bits/ 64 <200000000>;
+		opp-microvolt = <950000>;
+	};
+
+	opp-300000000 {
+		opp-hz = /bits/ 64 <300000000>;
+		opp-microvolt = <975000>;
+	};
+
+	opp-400000000 {
+		opp-hz = /bits/ 64 <400000000>;
+		opp-microvolt = <1050000>;
+	};
+
+	opp-480000000 {
+		opp-hz = /bits/ 64 <480000000>;
+		opp-microvolt = <1125000>;
+	};
+};
+
+&dsi {
+	#address-cells = <1>;
+	#size-cells = <0>;
+};
+
+/*
+ * Clone Type 1 (R36S-V20) keeps eeclone's LCD wiring: power on GPIO0_B5
+ * (vcc18_lcd0) and active-low reset on GPIO3_B7.
+ */
+&internal_display {
+	/delete-property/ vcc-supply;
+	vdd-supply = <&vcc18_lcd0>;
+};
+
+#include "r36s-v20-panel8-st7703.dtsi"
+#include "r36s-v20-panel9-nv3051d.dtsi"
+
+&vcc18_lcd0 {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+/*
+ * Keep uart5 (ttyS2) enabled with TX/RX only so /dev/console always has a
+ * backing device when bootargs omits console=tty0 for gizlet-splash.
+ */
+&uart5 {
+	pinctrl-0 = <&uart5_xfer>;
+	status = "okay";
+};
+
+&backlight {
+	default-brightness-level = <200>;
+};
+
+&battery {
+	charge-full-design-microamp-hours = <2808000>;
+};
+
+/*
+ * Keep TF1 in 3.3 V High-Speed mode (50 MHz, no 1.8 V UHS-I CMD11 switch):
+ * real R36S-V20 hardware stalls in dw_mmc ("mmc busy") during 1.8 V switching
+ * or SDR104 tuning. TF2 uses vcc3v0_dvp on eeclone boards, not vcc_sd.
+ */
+&vccio_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+&vcc_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+&sdmmc {
+	/delete-property/ cd-gpios;
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	pinctrl-0 = <&sdmmc_clk &sdmmc_cmd &sdmmc_bus4>;
+	non-removable;
+	no-1-8-v;
+	max-frequency = <50000000>;
+	disable-wp;
+};
+
+/*
+ * Disable unpopulated internal eMMC (confirmed absent on tested R36S-V20,
+ * matching southoz-v20 community DTBs) to prevent dw_mmc busy stalls on mmc0.
+ */
+&emmc {
+	status = "disabled";
+};
+
+&vcc_host {
+	regulator-boot-on;
+};
+
+&usb20_otg {
+	dr_mode = "host";
+};
+
+/* Clone Type 1 keeps eeclone's amux-en on GPIO2_B4, with inverted left stick axes. */
+&joypad {
+	invert-absx;
+	invert-absy;
+};

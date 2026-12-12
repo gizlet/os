@@ -16,7 +16,9 @@ NUMBER = r"(?:0|[1-9][0-9]{0,8})"
 VERSION = rf"{NUMBER}(?:\.{NUMBER}){{2}}"
 # A dev release: vMAJOR.MINOR.PATCH-dev.N, published on every push to main.
 DEV_TAG = re.compile(rf"v({NUMBER})\.({NUMBER})\.({NUMBER})-dev\.({NUMBER})")
-BOARD = Path("boards/gameconsole/r36")
+SOC_IMAGES = (
+    ("rockchip", "rk3326", "gizlet-os-rk3326.img.gz"),
+)
 
 
 def artifact(output, path):
@@ -29,12 +31,11 @@ def artifact(output, path):
 
 def assemble(tag, commit, build, output, signing_key, channel="stable"):
     version = tag[1:]
-    image = BOARD / "gizlet-os-r36.img.gz"
-    checksum = BOARD / "SHA256SUMS"
+    images = [(vendor, soc, Path("soc") / vendor / soc / filename) for vendor, soc, filename in SOC_IMAGES]
     runtime = Path("runtime/gizlet-runtime-1.sqfs")
     launcher = Path(f"launcher/gizlet-launcher-{version}.gizlet")
     # A dev release is a system update only: no card image.
-    copied = (runtime,) if channel == "dev" else (image, runtime)
+    copied = (runtime,) if channel == "dev" else (*[image for _, _, image in images], runtime)
     for relative_path in (*copied, launcher):
         (output / relative_path).parent.mkdir(parents=True, exist_ok=True)
     for relative_path in copied:
@@ -45,16 +46,20 @@ def assemble(tag, commit, build, output, signing_key, channel="stable"):
         manifest["channel"] = "dev"
     manifest["commit"] = commit
     if channel != "dev":
-        packed = artifact(output, image)
-        (output / checksum).write_text(f"{packed['sha256']}  {image.name}\n")
-        manifest["boards"] = {
-            "gameconsole": {
-                "r36": {
-                    "image": {"path": image.as_posix(), "checksum": checksum.as_posix(),
-                              "sha256": packed["sha256"], "bytes": packed["bytes"]},
+        boards = {}
+        for vendor, soc, image in images:
+            checksum = image.with_name("SHA256SUMS")
+            packed = artifact(output, image)
+            (output / checksum).write_text(f"{packed['sha256']}  {image.name}\n")
+            boards.setdefault(vendor, {})[soc] = {
+                "image": {
+                    "path": image.as_posix(),
+                    "checksum": checksum.as_posix(),
+                    "sha256": packed["sha256"],
+                    "bytes": packed["bytes"],
                 },
-            },
-        }
+            }
+        manifest["boards"] = boards
     manifest["runtime"] = {"arm64": runtime.as_posix()}
     manifest["launcher"] = {"arm64": launcher.as_posix()}
     with tempfile.TemporaryDirectory() as key_dir:

@@ -1,0 +1,70 @@
+load("//soc/rockchip/rk3326:boards/registry.bzl", "BOARDS", "DISK_RULES", "board_file", "board_paths")
+load("//soc/rockchip/rk3326:card.bzl", "RK3326_CARD", "RK3326_DATA_UUID", "RK3326_UBOOT_DTB_NAMES")
+load("//targets/sd_image/soc:defs.bzl", "gizlet_soc_image")
+
+package(default_visibility = ["//visibility:public"])
+
+_SOC = "//soc/rockchip/rk3326:"
+
+gizlet_soc_image(
+    image_name = "gizlet-os-rk3326",
+    soc_pkg = _SOC,
+    target_compatible_with = [_SOC + "rk3326"],
+    boards = BOARDS,
+    board_file = board_file,
+    board_paths = board_paths,
+    disk_rules = DISK_RULES,
+    card = RK3326_CARD,
+    data_uuid = RK3326_DATA_UUID,
+    source_date_epoch = 1704067200,
+    extra_enable = [
+        "gizlet-audio-jack.service",
+        "gizlet-power.service",
+        "gizlet-system-ui.service",
+    ],
+    extra_executables = {
+        _SOC + "config/route-audio": "usr/lib/gizlet/r36-route-audio",
+        _SOC + "storage/r36-mount-disk": "usr/lib/gizlet/r36-mount-disk",
+        "//services/audio-jack:audio-jack": "usr/lib/gizlet/gizlet-audio-jack",
+        "//services/power:power": "usr/lib/gizlet/gizlet-power",
+    },
+    extra_files = {
+        _SOC + "storage/media.mount": "usr/lib/systemd/system/media.mount",
+        _SOC + "storage/r36-disk@.service": "usr/lib/systemd/system/r36-disk@.service",
+        "//services/audio-jack:gizlet-audio-jack.service": "usr/lib/systemd/system/gizlet-audio-jack.service",
+        "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
+        "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",
+        "//services/system-ui:gizlet-system-ui.service": "usr/lib/systemd/system/gizlet-system-ui.service",
+        _SOC + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
+        _SOC + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/r36s.conf",
+        _SOC + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
+        _SOC + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/r36s.conf",
+        "@rkbin//:LICENSE": "usr/share/licenses/rockchip-rkbin",
+        "//third_party/linux:COPYING": "usr/share/licenses/linux/COPYING",
+        "//third_party/linux:GPL-2.0": "usr/share/licenses/linux/LICENSES/preferred/GPL-2.0",
+        "//third_party/linux:Linux-syscall-note": "usr/share/licenses/linux/LICENSES/exceptions/Linux-syscall-note",
+        "//third_party/u-boot:README": "usr/share/licenses/u-boot/README",
+        "//third_party/u-boot:gpl-2.0.txt": "usr/share/licenses/u-boot/gpl-2.0.txt",
+    },
+    extra_licenses = [
+        "aic8800dc/LICENSE",
+        "esp-hosted/LICENSE",
+        "linux/COPYING",
+        "linux/LICENSES/exceptions/Linux-syscall-note",
+        "linux/LICENSES/preferred/GPL-2.0",
+        "rockchip-rkbin",
+        "u-boot/README",
+        "u-boot/gpl-2.0.txt",
+    ],
+    boot_inputs = {
+        _SOC + "idbloader.img": "idbloader.img",
+        _SOC + "uboot.img": "uboot.img",
+        _SOC + "trust.img": "trust.img",
+    },
+    uboot_dtb_aliases = RK3326_UBOOT_DTB_NAMES,
+    bl31 = _SOC + "bl31",
+    boot_command = _SOC + "boot/boot.cmd",
+    trust_checksum = _SOC + "boot/trust.sha256",
+    diag_parser_test = _SOC + "boot/diag_parser_test.sh",
+    diag_patch = _SOC + "boot/gizlet_diag.patch",
+)

@@ -46,8 +46,8 @@ jobs:
       pull_request_number: ${{ inputs.pull_request_number }}
       head_sha: ${{ inputs.head_sha }}
 
-  r36:
-    name: Bazel (R36)
+  rk3326:
+    name: Bazel (RK3326)
     needs: start
     if: >-
       !cancelled() && (
@@ -139,10 +139,33 @@ jobs:
         if: hashFiles('runtime/miniaudio_alsa_resume_test.c') != ''
         run: bazel test --test_output=errors //runtime:miniaudio_alsa_resume_test
 
-      - name: Build the system card image
+      - name: Build the system card image (SoC)
+        if: hashFiles('soc/rockchip/rk3326/BUILD.bazel') != ''
+        run: bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
+
+      - name: Test the image and boot it in QEMU (SoC)
+        if: hashFiles('soc/rockchip/rk3326/BUILD.bazel') != ''
+        run: >-
+          bazel test --config=rk3326 --test_output=errors
+          //devops/bazel/soc:runner_test
+          //soc/rockchip/rk3326:storage_test
+          //soc/rockchip/rk3326:diag_parser_test
+          //devops/scripts:flash_test
+          //devops/scripts:release_test
+          //targets/sd_image/soc/rockchip/rk3326:image_test
+          //targets/sd_image/soc/rockchip/rk3326:rootfs_test
+          //targets/sd_image/soc/rockchip/rk3326:boot_test
+          //targets/sd_image/soc/rockchip/rk3326:ota_test
+          //targets/sd_image/soc/rockchip/rk3326:print_test
+          //targets/sd_image/soc/rockchip/rk3326:inbox_test
+
+      # Fallback for pull requests branched before soc/rockchip/rk3326 existed.
+      - name: Build the system card image (legacy R36)
+        if: hashFiles('soc/rockchip/rk3326/BUILD.bazel') == ''
         run: bazel build --config=r36 //targets/sd_image/gameconsole/r36:gizlet-os-r36
 
-      - name: Test the image and boot it in QEMU
+      - name: Test the image and boot it in QEMU (legacy R36)
+        if: hashFiles('soc/rockchip/rk3326/BUILD.bazel') == ''
         run: >-
           bazel test --config=r36 --test_output=errors
           //boards/gameconsole/r36:storage_test
@@ -158,12 +181,14 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bazel-testlogs
-          path: bazel-testlogs/targets/sd_image/gameconsole/r36/*/test.log
+          path: |
+            bazel-testlogs/targets/sd_image/soc/*/*/*/test.log
+            bazel-testlogs/targets/sd_image/gameconsole/r36/*/test.log
           if-no-files-found: ignore
           retention-days: 7
 
   finish:
-    needs: [start, r36]
+    needs: [start, rk3326]
     if: always() && needs.start.outputs.run == 'true'
     permissions:
       checks: write
@@ -173,4 +198,4 @@ jobs:
     with:
       check_run_id: ${{ needs.start.outputs.check_run_id }}
       comment_id: ${{ needs.start.outputs.comment_id }}
-      result: ${{ needs.r36.result }}
+      result: ${{ needs.rk3326.result }}

@@ -2,3 +2,7 @@
 build:r36 --platforms=//boards/gameconsole/r36:r36_platform
 build:r36 --extra_toolchains=//devops/bazel/platforms:host_test_toolchain
 build:r36s --config=r36
+
+# Select a SoC family. Native stages run in the libkrun build VM.
+build:rk3326 --platforms=//soc/rockchip/rk3326:rk3326_platform
+build:rk3326 --extra_toolchains=//devops/bazel/platforms:host_test_toolchain
