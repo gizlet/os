@@ -470,6 +470,8 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     assert_eq!(gate.status, 200);
     let text = String::from_utf8_lossy(&gate.body).into_owned();
     assert!(text.contains("Sign In with Gizlet") && text.contains("action=\"/lan/v1/login\"") && !text.contains("Mae"), "{text}");
+    assert_eq!(gate.header("referrer-policy"), Some("same-origin"), "no-referrer makes browsers send Origin: null on form POST");
+    assert!(text.contains(r#"<meta name="referrer" content="same-origin">"#) && !text.contains("no-referrer"), "{text}");
     let csp = gate.header("content-security-policy").unwrap();
     assert!(csp.contains("default-src 'self'") && csp.contains(&format!("form-action 'self' http://127.0.0.1:{}", site.port)), "{csp}");
     assert!(String::from_utf8_lossy(&request(port, "GET", "/", &[("Accept-Language", "zh-CN,zh;q=0.9")], b"", None).unwrap().body).contains("用 Gizlet 账号登录"));
@@ -479,7 +481,12 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     }
     assert_eq!(request(port, "POST", "/api/mkdir", &[], br#"{"path":"/tmp/evil"}"#, None).unwrap().status, 401);
     assert_eq!(request(port, "GET", "/lan.js", &[], b"", None).unwrap().status, 200);
-    assert_eq!(request(port, "GET", "/lan/callback", &[], b"", None).unwrap().status, 200);
+    let callback = request(port, "GET", "/lan/callback", &[], b"", None).unwrap();
+    assert_eq!((callback.status, callback.header("referrer-policy")), (200, Some("same-origin")));
+    let callback_text = String::from_utf8_lossy(&callback.body);
+    assert!(callback_text.contains(r#"<meta name="referrer" content="same-origin">"#) && !callback_text.contains("no-referrer"), "{callback_text}");
+    let login_get = request(port, "GET", "/lan/v1/login", &[], b"", None).unwrap();
+    assert_eq!((login_get.status, login_get.header("location"), set_cookie(&login_get, "gizlet_lan_pending")), (303, Some("/"), None), "GET /lan/v1/login goes back to the sign-in page");
 
     // A browser: the handheld sends it to gizlet.io with a nonce and a cookie that holds it.
     let login = |headers: &[(&str, &str)]| {
@@ -492,6 +499,7 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     let (to, nonce) = login(&[("Origin", &origin)]);
     assert_eq!(to, format!("http://127.0.0.1:{}/device/lan?k={key}&n={nonce}&r=http%3A%2F%2F127.0.0.1%3A{port}", site.port));
     assert_eq!(request(port, "POST", "/lan/v1/login", &[("Origin", "http://evil.example")], b"", None).unwrap().status, 403, "another page cannot start one");
+    assert_eq!(request(port, "POST", "/lan/v1/login", &[("Origin", "null")], b"", None).unwrap().status, 403, "an opaque origin cannot start one");
     let ticket = |aud: &str, sub: &str, nonce: &str, kind: &str| serde_json::json!({ "ticket": signer.ticket(sub, aud, nonce, kind, if kind == "browser" { "" } else { "Mae's MacBook" }) }).to_string();
     let session = |body: &str, cookie: Option<&str>| {
         let mut headers = vec![("Origin", origin.as_str()), ("User-Agent", "Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15")];
@@ -524,7 +532,10 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     let me = request(port, "GET", "/lan/v1/me", &[], b"", None).unwrap().json();
     assert_eq!((me["account"].as_str(), me["client"]["kind"].as_str(), me["client"]["name"].as_str()), (Some("Mae"), Some("browser"), Some("Safari")));
     assert!(me["expires_in"].as_u64().unwrap() > 43_000);
-    assert!(String::from_utf8_lossy(&request(port, "GET", "/", &[], b"", None).unwrap().body).contains("id=\"app\""), "the console");
+    let console = request(port, "GET", "/", &[], b"", None).unwrap();
+    let console_text = String::from_utf8_lossy(&console.body);
+    assert_eq!(console.header("referrer-policy"), Some("same-origin"));
+    assert!(console_text.contains("id=\"app\"") && console_text.contains(r#"<meta name="referrer" content="same-origin">"#) && !console_text.contains("no-referrer"), "the console");
     let notice: serde_json::Value = serde_json::from_slice(&std::fs::read(prefix.join("run/remote-notice.json")).unwrap()).unwrap();
     assert_eq!((notice["event"].as_str(), notice["name"].as_str()), (Some("connected"), Some("Safari · 127.0.0.1")));
 
@@ -545,6 +556,7 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     assert!(https(tls_port, &"0".repeat(64), "GET", "/lan/v1/challenge", &[], b"").is_err(), "a computer accepts only the key gizlet.io knows");
     let to_http = https(tls_port, &key, "GET", "/", &[], b"").unwrap();
     assert_eq!((to_http.status, to_http.header("location")), (307, Some(format!("http://127.0.0.1:{port}/").as_str())), "browsers sign in over HTTP, where it listens");
+    assert_eq!(https(tls_port, &key, "GET", "/lan/v1/login", &[], b"").unwrap().status, 404, "browser sign-in route is HTTP-only");
 
     // The Launcher lists both and disconnects one; the other stays.
     let clients = || -> Vec<serde_json::Value> {
@@ -764,6 +776,8 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     assert!(off.contains("Browser Access is off") && !off.contains("/lan/v1/login"), "{off}");
     let refused = request(port, "POST", "/lan/v1/login", &[], b"", None).unwrap();
     assert_eq!((refused.status, refused.json()["code"].as_str()), (403, Some("browsers_off")));
+    let login_get_off = request(port, "GET", "/lan/v1/login", &[], b"", None).unwrap();
+    assert_eq!((login_get_off.status, login_get_off.header("location")), (303, Some("/")));
     let nonce = https(tls_port, &key, "GET", "/lan/v1/challenge", &[], b"").unwrap().json()["nonce"].as_str().unwrap().to_string();
     let computer = https(tls_port, &key, "POST", "/lan/v1/session", &[], ticket(&key, "u-mae", &nonce, "desktop").as_bytes()).unwrap();
     assert_eq!(computer.status, 200, "computers go on as before");

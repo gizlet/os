@@ -642,6 +642,7 @@ impl Server {
                 let nonce = self.lan.nonces.lock().unwrap().issue(&conn.peer.to_string(), Instant::now());
                 json_response(StatusCode::OK, json!({ "nonce": nonce }))
             }
+            (&Method::GET, "/lan/v1/login") if !conn.tls => redirect(StatusCode::SEE_OTHER, "/"),
             (&Method::POST, "/lan/v1/login") if !conn.tls && !self.lan.browsers.load(Ordering::Acquire) => {
                 after_body(request, json_response(StatusCode::FORBIDDEN, json!({ "code": Refused::BrowsersOff.code(), "message": Refused::BrowsersOff.message() }))).await
             }
@@ -1748,7 +1749,9 @@ fn page_owned(body: String, kind: &'static str) -> Response<Body> {
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // `no-referrer` causes browsers to send `Origin: null` on same-origin form
+    // POSTs, which `same_origin()` rejects; `same-origin` still omits Referer cross-origin.
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
