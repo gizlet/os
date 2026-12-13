@@ -7,7 +7,7 @@ use super::{approach, Ui};
 use crate::app::{App, Category, Item, ItemId, ItemValue, Page};
 use crate::i18n::T;
 use crate::settings::Theme;
-use crate::system::DeviceKind;
+use crate::system::{DeviceKind, LinkKind};
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -189,7 +189,20 @@ fn category_group(category: Category) -> T {
 fn category_summary(app: &App, category: Category) -> Option<String> {
     let snapshot = app.snapshot.as_ref();
     match category {
-        Category::Network => snapshot?.ip(),
+        Category::Network => {
+            let snap = snapshot?;
+            if snap.usb_internet() && !snap.network.iter().any(|l| l.kind == LinkKind::Wifi) {
+                return Some(
+                    snap.usb_device
+                        .as_ref()
+                        .ok()
+                        .and_then(|u| u.relay_host.as_deref())
+                        .map(|host| format!("USB · {host}"))
+                        .unwrap_or_else(|| app.t(T::LinkUsbSharing).into()),
+                );
+            }
+            snap.ip()
+        }
         Category::Wifi => snapshot?.wifi.as_ref().ok()?.link.ssid.clone(),
         Category::Bluetooth => snapshot?.bluetooth.as_ref().ok()?.summary_name().map(str::to_string),
         Category::Ssh => {
@@ -601,7 +614,7 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, layout: &RowLayout, x: f32,
 }
 
 /// Vector fallback USB trident when Phosphor is not loaded.
-fn usb_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+pub(super) fn usb_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     let t = (s * 0.085).max(1.8);
     let top = cy - s * 0.42;
     let bot = cy + s * 0.36;

@@ -381,6 +381,7 @@ strings! {
     NetworkConnections => "连接", "Connections";
     NetworkInternet => "互联网", "Internet";
     LinkEthernet => "有线网络", "Ethernet";
+    LinkUsbSharing => "USB 共享网络", "USB Internet";
     LinkCellular => "移动网络", "Cellular";
     LinkOther => "其他网络", "Other";
     PublicIp => "公网 IP", "Public IP";

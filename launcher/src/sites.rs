@@ -346,7 +346,9 @@ pub fn current(prefix: &Path) -> OfficialSite {
         return site;
     }
     let links = network::links();
-    let online = !links.is_empty() || !network::SUPPORTED;
+    let online = !links.is_empty()
+        || !network::SUPPORTED
+        || crate::usb_relay::read_status().is_some_and(|r| r.connected && r.sharing);
     let net_key = network::key(&links);
     if let Ok(mut guard) = cache.lock() {
         if let Some(entry) = guard.as_mut() {

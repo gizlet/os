@@ -1514,7 +1514,8 @@ impl GizletClock {
     fn apply_automatic(&self, network: &[Link], stored: &str) -> AutoTimeZone {
         use gizlet_launcher::{network, sites};
 
-        if network.is_empty() {
+        let usb_online = gizlet_launcher::usb_relay::read_status().is_some_and(|r| r.connected && r.sharing);
+        if network.is_empty() && !usb_online {
             return AutoTimeZone::Unavailable;
         }
         let Some(selection) = sites::cached_on(&gizlet_launcher::apps::prefix(), network::key(network)) else {

@@ -3,6 +3,7 @@
 use crate::app::{App, Page};
 use crate::clock;
 use crate::settings::Language;
+use crate::system::{LinkKind, Snapshot, UsbDeviceMode};
 use rayui::ffi::{self, Color, Texture2D};
 use rayui::icons;
 use rayui::paint::Painter;
@@ -278,7 +279,53 @@ pub fn battery(p: &mut Painter, app: &App) -> f32 {
     x
 }
 
-/// The clock, Wi-Fi, ssh and battery at the top right. Returns the left edge used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UsbStatusIcon {
+    /// USB Computer Mode is providing internet access (desktop relay or routable DHCP).
+    Internet,
+    /// Connected to a computer over USB, direct link only (no internet sharing).
+    Connected,
+    /// USB Computer Mode is on and waiting for a computer cable.
+    Waiting,
+    /// Turning off USB Computer Mode; waiting for the cable to be unplugged safely.
+    AwaitingUnplug,
+}
+
+/// Top-bar USB Computer Mode indicator state, if active.
+pub(crate) fn usb_status_icon(snap: &Snapshot) -> Option<UsbStatusIcon> {
+    let Ok(u) = &snap.usb_device else {
+        return None;
+    };
+    match u.mode {
+        UsbDeviceMode::Host => None,
+        UsbDeviceMode::AwaitingUnplug => Some(UsbStatusIcon::AwaitingUnplug),
+        UsbDeviceMode::Device => {
+            if snap.usb_internet() {
+                Some(UsbStatusIcon::Internet)
+            } else if u.relay_host.is_some() || u.cable_connected {
+                Some(UsbStatusIcon::Connected)
+            } else {
+                Some(UsbStatusIcon::Waiting)
+            }
+        }
+    }
+}
+
+/// Whether a non-gadget wired Ethernet or cellular/tethering link is active.
+pub(crate) fn has_wired_network(snap: &Snapshot) -> bool {
+    let gadget = snap
+        .usb_device
+        .as_ref()
+        .ok()
+        .filter(|u| u.on())
+        .map(|u| u.iface.as_deref().unwrap_or("usb0"));
+    snap.network.iter().any(|link| {
+        Some(link.name.as_str()) != gadget
+            && matches!(link.kind, LinkKind::Ethernet | LinkKind::Cellular)
+    })
+}
+
+/// The clock, network (Wi-Fi, USB, wired), Bluetooth, Cast, Remote Access, SSH and battery at the top right. Returns the left edge used.
 pub fn status(p: &mut Painter, app: &App) -> f32 {
     let pal = p.colors();
     let cy = TOP_H / 2.0;
@@ -296,6 +343,24 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
             icons::wifi(p, x + 14.0, cy, 28.0, bars, pal.on_surface, alpha(pal.on_surface, 0.25));
             x -= 22.0;
         }
+    }
+
+    if let Some(state) = snap.and_then(usb_status_icon) {
+        x -= 26.0;
+        let color = match state {
+            UsbStatusIcon::Internet => pal.success,
+            UsbStatusIcon::Connected => pal.on_surface,
+            UsbStatusIcon::Waiting => alpha(pal.on_surface, 0.30),
+            UsbStatusIcon::AwaitingUnplug => pal.warning,
+        };
+        usb(p, x + 13.0, cy, 26.0, color);
+        x -= 20.0;
+    }
+
+    if snap.is_some_and(has_wired_network) {
+        x -= 26.0;
+        wired_network(p, x + 13.0, cy, 26.0, pal.on_surface);
+        x -= 20.0;
     }
 
     if let Some(Ok(bt)) = snap.map(|s| &s.bluetooth) {
@@ -435,6 +500,24 @@ fn bluetooth(p: &mut Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::Color) {
     }
 }
 
+/// USB trident: Phosphor's, else our vector mark.
+fn usb(p: &mut Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::Color) {
+    if p.fonts.has_phosphor() {
+        p.phosphor('\u{e956}', cx, cy, s, Weight::Bold, c);
+    } else {
+        super::settings::usb_glyph(p, cx, cy, s, c);
+    }
+}
+
+/// Wired network mark: Phosphor's, else rayui's.
+fn wired_network(p: &mut Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::Color) {
+    if p.fonts.has_phosphor() {
+        p.phosphor('\u{edde}', cx, cy, s, Weight::Bold, c);
+    } else {
+        icons::network(p, cx, cy, s, c);
+    }
+}
+
 /// Crisp vector screen-cast icon (TV frame + broadcast corner waves).
 pub(super) fn cast_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::Color, bg: rayui::ffi::Color) {
     let w = s * 0.96;
@@ -459,4 +542,91 @@ pub(super) fn cast_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::C
     let r2 = s * 0.43;
     p.line(ox, oy - r2, ox + r2 * 0.72, oy - r2 * 0.72, t * 0.9, c);
     p.line(ox + r2 * 0.72, oy - r2 * 0.72, ox + r2, oy, t * 0.9, c);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::{Link, UsbDeviceState};
+
+    fn base_snap() -> Snapshot {
+        let mut s = crate::system::probe(std::env::temp_dir());
+        s.network.clear();
+        s.usb_device = Ok(UsbDeviceState::default());
+        s
+    }
+
+    fn link(name: &str, kind: LinkKind, addr: &str) -> Link {
+        Link { name: name.into(), kind, addresses: vec![addr.parse().unwrap()], connection: 1 }
+    }
+
+    #[test]
+    fn usb_status_icon_tracks_device_and_internet_sharing_states() {
+        let mut snap = base_snap();
+        assert_eq!(usb_status_icon(&snap), None);
+        assert!(!has_wired_network(&snap));
+
+        // Device mode turned on, waiting for cable.
+        snap.usb_device = Ok(UsbDeviceState { mode: UsbDeviceMode::Device, ..Default::default() });
+        assert_eq!(usb_status_icon(&snap), Some(UsbStatusIcon::Waiting));
+
+        // Cable attached / direct link only (link-local address, sharing off).
+        snap.usb_device = Ok(UsbDeviceState {
+            mode: UsbDeviceMode::Device,
+            iface: Some("usb0".into()),
+            cable_connected: true,
+            ipv4: Some("169.254.12.34".into()),
+            relay_host: Some("MacBook".into()),
+            relay_sharing: false,
+            ..Default::default()
+        });
+        snap.network = vec![link("usb0", LinkKind::Ethernet, "169.254.12.34")];
+        assert_eq!(usb_status_icon(&snap), Some(UsbStatusIcon::Connected));
+        assert!(!has_wired_network(&snap), "gadget usb0 must not duplicate as wired icon");
+
+        // Desktop sharing internet via usb-relay.
+        snap.usb_device.as_mut().unwrap().relay_sharing = true;
+        assert_eq!(usb_status_icon(&snap), Some(UsbStatusIcon::Internet));
+        assert!(!has_wired_network(&snap));
+
+        // OS Internet Sharing via DHCP on usb0 even without desktop relay.
+        snap.usb_device = Ok(UsbDeviceState {
+            mode: UsbDeviceMode::Device,
+            iface: Some("usb0".into()),
+            cable_connected: true,
+            ipv4: Some("192.168.2.5".into()),
+            relay_host: None,
+            relay_sharing: false,
+            ..Default::default()
+        });
+        snap.network = vec![link("usb0", LinkKind::Ethernet, "192.168.2.5")];
+        assert_eq!(usb_status_icon(&snap), Some(UsbStatusIcon::Internet));
+        assert!(!has_wired_network(&snap));
+
+        // Turning off while cable is still plugged in.
+        snap.usb_device = Ok(UsbDeviceState {
+            mode: UsbDeviceMode::AwaitingUnplug,
+            cable_connected: true,
+            ..Default::default()
+        });
+        snap.network.clear();
+        assert_eq!(usb_status_icon(&snap), Some(UsbStatusIcon::AwaitingUnplug));
+    }
+
+    #[test]
+    fn wired_network_icon_covers_host_ethernet_and_tethering() {
+        let mut snap = base_snap();
+        snap.network = vec![link("wlan0", LinkKind::Wifi, "192.168.1.5")];
+        assert!(!has_wired_network(&snap));
+
+        snap.network = vec![link("eth0", LinkKind::Ethernet, "10.0.0.2")];
+        assert!(has_wired_network(&snap));
+
+        // Host-mode phone USB tethering named usb0 still shows the wired indicator.
+        snap.network = vec![link("usb0", LinkKind::Ethernet, "172.20.10.2")];
+        assert!(has_wired_network(&snap));
+
+        snap.network = vec![link("wwan0", LinkKind::Cellular, "100.64.1.9")];
+        assert!(has_wired_network(&snap));
+    }
 }

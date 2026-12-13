@@ -280,6 +280,40 @@ impl Snapshot {
     pub fn ip(&self) -> Option<String> {
         self.network.iter().find_map(Link::address).map(|address| address.to_string())
     }
+
+    /// Whether the handheld currently has internet access via USB Computer Mode:
+    /// either through Gizlet Desktop's zero-config `usb-relay` sharing or via a
+    /// routable (non-link-local) IPv4/IPv6 address assigned to the USB gadget NIC.
+    pub fn usb_internet(&self) -> bool {
+        let Ok(u) = &self.usb_device else {
+            return false;
+        };
+        if u.mode != UsbDeviceMode::Device {
+            return false;
+        }
+        if u.relay_sharing {
+            return true;
+        }
+        let iface = u.iface.as_deref().unwrap_or("usb0");
+        self.network.iter().any(|link| {
+            link.name == iface
+                && link.addresses.iter().any(|addr| match addr {
+                    std::net::IpAddr::V4(v4) => {
+                        !v4.is_link_local() && !v4.is_loopback() && !v4.is_unspecified()
+                    }
+                    std::net::IpAddr::V6(v6) => {
+                        !v6.is_loopback()
+                            && !v6.is_unspecified()
+                            && v6.segments()[0] & 0xffc0 != 0xfe80
+                    }
+                })
+        })
+    }
+
+    /// Whether any network link or USB reverse internet sharing is active.
+    pub fn has_network(&self) -> bool {
+        !self.network.is_empty() || self.usb_internet()
+    }
 }
 
 pub trait BatterySource: Send {

@@ -1494,6 +1494,8 @@ pub struct App {
     site_preferences: sites::Preferences,
     site_mirrors: sites::MirrorTable,
     source_network: Option<u64>,
+    source_usb_internet: bool,
+    source_usb_retry: bool,
     source: Option<sites::Selection>,
     source_work: Option<Receiver<sites::Selection>>,
     /// The restart or power off chosen during an update's download, sent
@@ -1750,6 +1752,8 @@ impl App {
             site_preferences: sites::Preferences::load(&prefix),
             site_mirrors,
             source_network: None,
+            source_usb_internet: false,
+            source_usb_retry: false,
             source: None,
             source_work: None,
             power_after_update: None,
@@ -2337,7 +2341,7 @@ impl App {
                 self.toast(self.t(T::StoreOffline));
             }
         }
-        let online = self.snapshot.as_ref().is_some_and(|snapshot| !snapshot.network.is_empty() && !snapshot.simulated);
+        let online = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.has_network() && !snapshot.simulated);
         let due = self.needs_update.tried.is_none_or(|tried| self.time - tried >= 60.0);
         if cfg!(feature = "gizlet-os") && !self.kids && !self.needs_update.checked && !self.store.checking && online && due {
             self.needs_update.tried = Some(self.time);
@@ -2703,11 +2707,18 @@ impl App {
     fn update_source(&mut self) {
         let Some(snapshot) = &self.snapshot else { return };
         let network = network::key(&snapshot.network);
-        let online = !snapshot.network.is_empty() || !network::SUPPORTED;
+        let usb_internet = snapshot.usb_internet();
+        let online = snapshot.has_network() || !network::SUPPORTED;
         let automatic = !snapshot.simulated && self.zone_switching.as_deref().map_or_else(
             || snapshot.clock.as_ref().is_ok_and(|clock| clock.automatic.is_some()),
             |zone| zone == AUTO_TIME_ZONE,
         );
+        if usb_internet && !self.source_usb_internet {
+            self.source_usb_retry = true;
+        } else if !usb_internet {
+            self.source_usb_retry = false;
+        }
+        self.source_usb_internet = usb_internet;
         if self.source_network != Some(network) {
             self.source_network = Some(network);
             let source = online.then(|| sites::cached_on(&self.prefix, network)).flatten();
@@ -2716,6 +2727,9 @@ impl App {
         if let Some(work) = &self.source_work {
             match work.try_recv() {
                 Ok(source) if source.is_on(network) => {
+                    if source.ip.is_some() {
+                        self.source_usb_retry = false;
+                    }
                     self.apply_source(Some(source));
                     if automatic {
                         self.system.send(Request::Refresh);
@@ -2733,11 +2747,17 @@ impl App {
                 Category::System => self.updates.is_some(),
                 _ => false,
             };
+        let retry_usb = self.source_usb_retry && self.source.as_ref().is_none_or(|source| source.ip.is_none());
+        if self.source.as_ref().is_some_and(|source| source.ip.is_some()) {
+            self.source_usb_retry = false;
+        }
         if sites::env_override().is_none()
             && (cfg!(feature = "gizlet-os") || shown || automatic)
-            && online && !self.source.as_ref().is_some_and(|source| source.holds_on(network))
+            && online
+            && (retry_usb || !self.source.as_ref().is_some_and(|source| source.holds_on(network)))
         {
-            self.lookup_source(network, sites::Refresh::Cached);
+            self.source_usb_retry = false;
+            self.lookup_source(network, if retry_usb { sites::Refresh::Mirrors } else { sites::Refresh::Cached });
         }
     }
 
@@ -2770,7 +2790,7 @@ impl App {
 
     fn refresh_public_ip(&mut self) {
         let Some(snapshot) = &self.snapshot else { return };
-        if self.source_work.is_none() && (!snapshot.network.is_empty() || !network::SUPPORTED) {
+        if self.source_work.is_none() && (snapshot.has_network() || !network::SUPPORTED) {
             self.lookup_source(network::key(&snapshot.network), sites::Refresh::Mirrors);
         }
     }
@@ -7252,21 +7272,57 @@ impl App {
     fn network_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
         let l = self.lang();
         if network::SUPPORTED {
-            if snap.network.is_empty() {
+            let usb_sharing = snap.usb_internet();
+            if !snap.has_network() {
                 items.push(Item::notice(T::NetworkOffline.get(l), T::NetworkOfflineBody.get(l)));
                 self.site_items(items);
                 return;
             }
             items.push(Item::info(T::BatteryState.get(l), T::WifiConnected.get(l)));
             items.push(Item::section(T::NetworkConnections.get(l)));
-            for link in &snap.network {
-                let kind = match link.kind {
-                    LinkKind::Wifi => T::Wifi,
-                    LinkKind::Ethernet => T::LinkEthernet,
-                    LinkKind::Cellular => T::LinkCellular,
-                    LinkKind::Other => T::LinkOther,
-                }.get(l);
-                let shared = snap.network.iter().filter(|other| other.kind == link.kind).count() > 1;
+            let usb_iface = snap
+                .usb_device
+                .as_ref()
+                .ok()
+                .filter(|u| u.on())
+                .map(|u| u.iface.as_deref().unwrap_or("usb0"));
+            if let Ok(u) = &snap.usb_device {
+                if usb_sharing {
+                    let addr = u.ipv4.clone().or_else(|| {
+                        usb_iface
+                            .and_then(|name| snap.network.iter().find(|link| link.name == name))
+                            .and_then(|link| link.address().map(|address| address.to_string()))
+                    });
+                    let value = match (&u.relay_host, addr.as_deref()) {
+                        (Some(host), Some(ip)) => format!("{host} · {ip}"),
+                        (Some(host), None) => host.clone(),
+                        (None, Some(ip)) => ip.to_string(),
+                        (None, None) => T::UsbDeviceSharingActive.get(l).to_string(),
+                    };
+                    items.push(Item::new(ItemId::None, T::LinkUsbSharing.get(l), ItemValue::WideInfo(value)));
+                }
+            }
+            let listed: Vec<&crate::system::Link> = snap
+                .network
+                .iter()
+                .filter(|link| Some(link.name.as_str()) != usb_iface || !usb_sharing)
+                .collect();
+            for link in &listed {
+                let is_gadget = Some(link.name.as_str()) == usb_iface;
+                let kind = if is_gadget {
+                    T::UsbDeviceSection.get(l)
+                } else {
+                    match link.kind {
+                        LinkKind::Wifi => T::Wifi,
+                        LinkKind::Ethernet => T::LinkEthernet,
+                        LinkKind::Cellular => T::LinkCellular,
+                        LinkKind::Other => T::LinkOther,
+                    }.get(l)
+                };
+                let shared = listed.iter().filter(|other| {
+                    let other_is_gadget = Some(other.name.as_str()) == usb_iface;
+                    other_is_gadget == is_gadget && (is_gadget || other.kind == link.kind)
+                }).count() > 1;
                 let label = if shared { format!("{kind} · {}", link.name) } else { kind.to_string() };
                 let address = link.address().map(|address| address.to_string()).unwrap_or_default();
                 items.push(Item::new(ItemId::None, label, ItemValue::WideInfo(address)));
@@ -11144,10 +11200,53 @@ mod tests {
             relay_host: Some("Yan's MacBook".into()),
             relay_sharing: true,
         });
+        snap.network = vec![crate::system::Link {
+            name: "usb0".into(),
+            kind: LinkKind::Ethernet,
+            addresses: vec!["169.254.42.10".parse().unwrap()],
+            connection: 1,
+        }];
         app.snapshot = Some(snap.clone());
         let items = app.settings_items(Category::Ssh);
         assert!(items.contains(&Item::info(app.t(T::BatteryState), "Connected · Yan's MacBook")));
         assert!(items.contains(&Item::info(app.t(T::UsbDeviceSharingLabel), app.t(T::UsbDeviceSharingActive))));
+
+        // Settings → Network displays USB Internet sharing without duplicating usb0 as Ethernet.
+        let net_items = app.settings_items(Category::Network);
+        assert!(net_items.contains(&Item::info(app.t(T::BatteryState), app.t(T::WifiConnected))));
+        assert!(net_items.contains(&Item::new(
+            ItemId::None,
+            app.t(T::LinkUsbSharing),
+            ItemValue::WideInfo("Yan's MacBook · 169.254.42.10".into()),
+        )));
+        assert!(!net_items.iter().any(|i| i.label == app.t(T::LinkEthernet)));
+
+        // Even before usb0 obtains an IPv4LL address, relay_sharing counts as online.
+        let mut snap_v6_only = snap.clone();
+        snap_v6_only.network.clear();
+        snap_v6_only.usb_device.as_mut().unwrap().ipv4 = None;
+        assert!(snap_v6_only.usb_internet());
+        assert!(snap_v6_only.has_network());
+        app.snapshot = Some(snap_v6_only);
+        let net_v6 = app.settings_items(Category::Network);
+        assert!(net_v6.contains(&Item::new(
+            ItemId::None,
+            app.t(T::LinkUsbSharing),
+            ItemValue::WideInfo("Yan's MacBook".into()),
+        )));
+
+        // Direct USB link without internet sharing labels usb0 under USB Computer Mode.
+        let mut snap_direct = snap.clone();
+        snap_direct.usb_device.as_mut().unwrap().relay_sharing = false;
+        assert!(!snap_direct.usb_internet());
+        app.snapshot = Some(snap_direct);
+        let net_direct = app.settings_items(Category::Network);
+        assert!(net_direct.contains(&Item::new(
+            ItemId::None,
+            app.t(T::UsbDeviceSection),
+            ItemValue::WideInfo("169.254.42.10".into()),
+        )));
+        app.snapshot = Some(snap.clone());
 
         // Turning on Wi-Fi on shared-bus MAX2 while USB Device is active is blocked.
         app.activate(&Item::new(ItemId::WifiPower, app.t(T::Wifi), ItemValue::Toggle(false)));
