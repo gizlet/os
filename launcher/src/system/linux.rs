@@ -1422,8 +1422,20 @@ impl GizletUsbGadget {
         if !Path::new(USB_DEVICE).exists() {
             return Err(Missing::NoHardware);
         }
-        let out = run(USB_DEVICE, &["status"]).map_err(Missing::Error)?;
-        let parsed: UsbDeviceStatusJson = serde_json::from_str(out.trim()).map_err(|e| Missing::Error(e.to_string()))?;
+        let out = match run(USB_DEVICE, &["status"]) {
+            Ok(out) => out,
+            Err(err) => {
+                eprintln!("Gizlet launcher: gizlet-usb-device status failed: {err}");
+                return Err(Missing::Error(err));
+            }
+        };
+        let parsed: UsbDeviceStatusJson = match serde_json::from_str(out.trim()) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                eprintln!("Gizlet launcher: gizlet-usb-device status returned invalid JSON ({err}): {}", out.trim());
+                return Err(Missing::Error(err.to_string()));
+            }
+        };
         if !parsed.available {
             return Err(Missing::NoHardware);
         }

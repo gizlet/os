@@ -340,6 +340,12 @@ def main():
     usb_relay_unit = (units / "gizlet-usb-relay.service").read_text()
     assert "ExecStart=/usr/bin/gizlet usb-relay serve" in usb_relay_unit, usb_relay_unit
     assert (root / "usr/lib/gizlet/gizlet-usb-device").stat().st_mode & 0o111, "gizlet-usb-device is executable"
+    usb_status = json.loads(output("sh", str(root / "usr/lib/gizlet/gizlet-usb-device"), "status"))
+    assert isinstance(usb_status.get("available"), bool), usb_status
+    assert isinstance(usb_status.get("cable_connected"), bool), usb_status
+    assert usb_status.get("mode") in ("host", "device", "awaiting_unplug"), usb_status
+    for field in ("iface", "udc_state", "ipv4", "ipv6_ll"):
+        assert usb_status.get(field) is None or isinstance(usb_status.get(field), str), usb_status
     wired_rule = (root / "usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules").read_text()
     assert "systemd-resolved.service" in wired_rule, "udev starts systemd-resolved for USB wired/gadget interfaces"
     # It answers for the hostname by mDNS, which gizlet-hostname.service sets at

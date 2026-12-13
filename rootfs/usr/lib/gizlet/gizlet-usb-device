@@ -32,35 +32,37 @@ usage() {
 }
 
 has_role_switch() {
-    for sw in /sys/class/usb_role/*/role; do
-        [ -e "$sw" ] && return 0
+    for _sw in /sys/class/usb_role/*/role; do
+        if [ -e "$_sw" ]; then
+            return 0
+        fi
     done
     return 1
 }
 
 find_udc() {
-    for u in /sys/class/udc/*; do
-        [ -e "$u" ] || continue
-        basename "$u"
+    for _u in /sys/class/udc/*; do
+        [ -e "$_u" ] || continue
+        basename "$_u"
         return 0
     done
     return 1
 }
 
 read_udc_state() {
-    for s in /sys/class/udc/*/state; do
-        [ -r "$s" ] || continue
-        cat "$s" 2>/dev/null || true
+    for _s in /sys/class/udc/*/state; do
+        [ -r "$_s" ] || continue
+        cat "$_s" 2>/dev/null || true
         return 0
     done
     return 1
 }
 
 udc_attached() {
-    for s in /sys/class/udc/*/state; do
-        [ -r "$s" ] || continue
-        st=$(cat "$s" 2>/dev/null || true)
-        case "$st" in
+    for _s in /sys/class/udc/*/state; do
+        [ -r "$_s" ] || continue
+        _st=$(cat "$_s" 2>/dev/null || true)
+        case "$_st" in
             powered|default|address|configured|suspended)
                 return 0 ;;
         esac
@@ -69,13 +71,15 @@ udc_attached() {
 }
 
 extcon_host_cable() {
-    for cable in /sys/devices/platform/*usb2phy*/extcon/*/cable.* /sys/class/extcon/*/cable.*; do
-        [ -r "$cable/name" ] && [ -r "$cable/state" ] || continue
-        cname=$(cat "$cable/name" 2>/dev/null || true)
-        case "$cname" in
+    for _cable in /sys/devices/platform/*usb2phy*/extcon/*/cable.* /sys/class/extcon/*/cable.*; do
+        [ -r "$_cable/name" ] && [ -r "$_cable/state" ] || continue
+        _cname=$(cat "$_cable/name" 2>/dev/null || true)
+        case "$_cname" in
             SDP|CDP)
-                cstate=$(cat "$cable/state" 2>/dev/null || true)
-                [ "$cstate" = "1" ] && return 0
+                _cstate=$(cat "$_cable/state" 2>/dev/null || true)
+                if [ "$_cstate" = "1" ]; then
+                    return 0
+                fi
                 ;;
         esac
     done
@@ -87,10 +91,10 @@ cable_connected() {
 }
 
 set_usb_role() {
-    role=$1
-    for sw in /sys/class/usb_role/*/role; do
-        [ -w "$sw" ] || continue
-        printf '%s\n' "$role" > "$sw"
+    _role=$1
+    for _sw in /sys/class/usb_role/*/role; do
+        [ -w "$_sw" ] || continue
+        printf '%s\n' "$_role" > "$_sw"
     done
 }
 
@@ -102,23 +106,23 @@ set_max2_mode() {
 
 # Lists the first external non-onboard USB peripheral attached on the OTG host bus.
 external_usb_peripheral() {
-    for dev in /sys/bus/usb/devices/*; do
-        [ -d "$dev" ] || continue
-        base=$(basename "$dev")
-        case "$base" in
+    for _dev in /sys/bus/usb/devices/*; do
+        [ -d "$_dev" ] || continue
+        _base=$(basename "$_dev")
+        case "$_base" in
             usb*|*:*) continue ;;
         esac
-        [ -r "$dev/idVendor" ] && [ -r "$dev/idProduct" ] || continue
-        vid=$(tr '[:upper:]' '[:lower:]' < "$dev/idVendor" 2>/dev/null | tr -d '[:space:]')
-        pid=$(tr '[:upper:]' '[:lower:]' < "$dev/idProduct" 2>/dev/null | tr -d '[:space:]')
-        case "$vid:$pid" in
+        [ -r "$_dev/idVendor" ] && [ -r "$_dev/idProduct" ] || continue
+        _vid=$(tr '[:upper:]' '[:lower:]' < "$_dev/idVendor" 2>/dev/null | tr -d '[:space:]')
+        _pid=$(tr '[:upper:]' '[:lower:]' < "$_dev/idProduct" 2>/dev/null | tr -d '[:space:]')
+        case "$_vid:$_pid" in
             a69c:88dc|0bda:0179) continue ;;
         esac
-        prod=$(tr -d '\000-\037' < "$dev/product" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
-        if [ -n "$prod" ]; then
-            printf '%s\n' "$prod"
+        _prod=$(tr -d '\000-\037' < "$_dev/product" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
+        if [ -n "$_prod" ]; then
+            printf '%s\n' "$_prod"
         else
-            printf '%s:%s\n' "$vid" "$pid"
+            printf '%s:%s\n' "$_vid" "$_pid"
         fi
         return 0
     done
@@ -129,37 +133,37 @@ external_usb_peripheral() {
 #   dev_addr  = 02:67:7a:xx:yy:01   (67:7a = "gz")
 #   host_addr = 02:67:7a:xx:yy:02
 ensure_mac_suffix() {
-    suffix=
+    _suffix=
     if [ -r "$MAC_FILE" ]; then
-        suffix=$(tr '[:upper:]' '[:lower:]' < "$MAC_FILE" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//' || true)
+        _suffix=$(tr '[:upper:]' '[:lower:]' < "$MAC_FILE" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//' || true)
     elif [ -r "$FALLBACK_MAC_FILE" ]; then
-        suffix=$(tr '[:upper:]' '[:lower:]' < "$FALLBACK_MAC_FILE" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//' || true)
+        _suffix=$(tr '[:upper:]' '[:lower:]' < "$FALLBACK_MAC_FILE" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//' || true)
     fi
-    case "$suffix" in
+    case "$_suffix" in
         [0-9a-f][0-9a-f]" "[0-9a-f][0-9a-f])
-            printf '%s\n' "$suffix"
+            printf '%s\n' "$_suffix"
             return 0
             ;;
     esac
-    suffix=$(od -An -tx1 -N2 /dev/urandom | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//')
+    _suffix=$(od -An -tx1 -N2 /dev/urandom | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//')
     if [ -f /run/gizlet-data.ready ] && mkdir -p "$(dirname "$MAC_FILE")" 2>/dev/null; then
-        printf '%s\n' "$suffix" > "$MAC_FILE.tmp"
+        printf '%s\n' "$_suffix" > "$MAC_FILE.tmp"
         mv "$MAC_FILE.tmp" "$MAC_FILE"
         sync
     else
         mkdir -p "$STATE_DIR"
-        printf '%s\n' "$suffix" > "$FALLBACK_MAC_FILE"
+        printf '%s\n' "$_suffix" > "$FALLBACK_MAC_FILE"
     fi
-    printf '%s\n' "$suffix"
+    printf '%s\n' "$_suffix"
 }
 
 sanitize_product() {
-    model=
+    _model=
     if [ -r /sys/firmware/devicetree/base/model ]; then
-        model=$(tr -d '\000-\037' < /sys/firmware/devicetree/base/model 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
+        _model=$(tr -d '\000-\037' < /sys/firmware/devicetree/base/model 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
     fi
-    [ -n "$model" ] || model="Gizlet Handheld"
-    printf '%s\n' "$model"
+    [ -n "$_model" ] || _model="Gizlet Handheld"
+    printf '%s\n' "$_model"
 }
 
 teardown_gadget() {
@@ -177,19 +181,19 @@ teardown_gadget() {
 }
 
 setup_gadget() {
-    udc=$1
+    _udc=$1
     if ! mountpoint -q /sys/kernel/config 2>/dev/null; then
         mount -t configfs none /sys/kernel/config || return 1
     fi
     teardown_gadget
 
-    suffix=$(ensure_mac_suffix) || return 1
-    b1=$(printf '%s' "$suffix" | cut -d' ' -f1)
-    b2=$(printf '%s' "$suffix" | cut -d' ' -f2)
-    dev_mac="02:67:7a:$b1:$b2:01"
-    host_mac="02:67:7a:$b1:$b2:02"
-    product=$(sanitize_product)
-    serial="gizlet-$b1$b2"
+    _suffix=$(ensure_mac_suffix) || return 1
+    _b1=$(printf '%s' "$_suffix" | cut -d' ' -f1)
+    _b2=$(printf '%s' "$_suffix" | cut -d' ' -f2)
+    _dev_mac="02:67:7a:$_b1:$_b2:01"
+    _host_mac="02:67:7a:$_b1:$_b2:02"
+    _product=$(sanitize_product)
+    _serial="gizlet-$_b1$_b2"
 
     mkdir -p "$GADGET/strings/0x409" "$GADGET/configs/c.1/strings/0x409" "$GADGET/functions/ncm.usb0" || return 1
     printf '0x0200\n' > "$GADGET/bcdUSB" || return 1
@@ -199,8 +203,8 @@ setup_gadget() {
     printf '0x0100\n' > "$GADGET/bcdDevice" || return 1
 
     printf 'Gizlet\n' > "$GADGET/strings/0x409/manufacturer" || return 1
-    printf '%s\n' "$product" > "$GADGET/strings/0x409/product" || return 1
-    printf '%s\n' "$serial" > "$GADGET/strings/0x409/serialnumber" || return 1
+    printf '%s\n' "$_product" > "$GADGET/strings/0x409/product" || return 1
+    printf '%s\n' "$_serial" > "$GADGET/strings/0x409/serialnumber" || return 1
 
     printf '0xC0\n' > "$GADGET/configs/c.1/bmAttributes" || return 1
     printf '250\n' > "$GADGET/configs/c.1/MaxPower" || return 1
@@ -211,20 +215,20 @@ setup_gadget() {
     printf 'MSFT100\n' > "$GADGET/os_desc/qw_sign" || return 1
     printf 'WINNCM\n' > "$GADGET/functions/ncm.usb0/os_desc/interface.ncm/compatible_id" || return 1
 
-    printf '%s\n' "$dev_mac" > "$GADGET/functions/ncm.usb0/dev_addr" || return 1
-    printf '%s\n' "$host_mac" > "$GADGET/functions/ncm.usb0/host_addr" || return 1
+    printf '%s\n' "$_dev_mac" > "$GADGET/functions/ncm.usb0/dev_addr" || return 1
+    printf '%s\n' "$_host_mac" > "$GADGET/functions/ncm.usb0/host_addr" || return 1
 
     ln -s "$GADGET/functions/ncm.usb0" "$GADGET/configs/c.1/ncm.usb0" || return 1
     ln -s "$GADGET/configs/c.1" "$GADGET/os_desc/c.1" || return 1
 
-    printf '%s\n' "$udc" > "$GADGET/UDC" || return 1
+    printf '%s\n' "$_udc" > "$GADGET/UDC" || return 1
 }
 
 gadget_iface() {
     if [ -r "$GADGET/functions/ncm.usb0/ifname" ]; then
-        ifn=$(tr -d '[:space:]' < "$GADGET/functions/ncm.usb0/ifname" 2>/dev/null || true)
-        if [ -n "$ifn" ] && [ -d "/sys/class/net/$ifn" ]; then
-            printf '%s\n' "$ifn"
+        _ifn=$(tr -d '[:space:]' < "$GADGET/functions/ncm.usb0/ifname" 2>/dev/null || true)
+        if [ -n "$_ifn" ] && [ -d "/sys/class/net/$_ifn" ]; then
+            printf '%s\n' "$_ifn"
             return 0
         fi
     fi
@@ -236,8 +240,8 @@ gadget_iface() {
 }
 
 iface_ipv4() {
-    iface=$1
-    ip -4 -o addr show dev "$iface" 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}' || true
+    _iface=$1
+    ip -4 -o addr show dev "$_iface" 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}' || true
 }
 
 cmd_on() {
@@ -386,8 +390,8 @@ cmd_boot_guard() {
 
 json_str_or_null() {
     if [ -n "${1:-}" ]; then
-        esc=$(printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g')
-        printf '"%s"' "$esc"
+        _esc=$(printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g')
+        printf '"%s"' "$_esc"
     else
         printf 'null'
     fi
