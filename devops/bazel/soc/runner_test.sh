@@ -77,4 +77,47 @@ done
 params duplicate.params "layout|layout.cfg" "layout_image|card.img" "input|payload|app" "input|payload|app" "output|$root/out/card.img"
 expect_failure "Duplicate or existing destination: app" SDImage duplicate.params
 [[ $(cat payload) == payload ]] || fail "the input changed"
+
+# ATF stage validation and build with fake TF-A tree.
+mkdir -p tfa_src/upstream
+printf '%s\n' \
+    'bl31:' "${tab}@mkdir -p build/\$(PLAT)/release && printf 'bl31-%s' '\$(PLAT)' > build/\$(PLAT)/release/bl31.bin" \
+    > tfa_src/upstream/Makefile
+tar -cf tfa.tar -C tfa_src upstream
+params atf.params "archive|tfa.tar" "patch_fuzz|0" "build_user|builder" "build_host|builder" \
+    "plat|sun50i_h616" "output|$root/out/bl31.bin"
+sh "$runner" ATF atf.params
+[[ $(cat out/bl31.bin) == "bl31-sun50i_h616" ]] || fail "ATF output: $(cat out/bl31.bin)"
+
+params bad_plat.params "archive|tfa.tar" "patch_fuzz|0" "build_user|builder" "build_host|builder" \
+    "plat|../evil" "output|$root/out/bl31.bin"
+expect_failure "Invalid TF-A platform" ATF bad_plat.params
+
+# SunxiUBoot stage validation and build with fake U-Boot tree.
+mkdir -p uboot_src/upstream/configs uboot_src/upstream/tools
+printf '%s\n' \
+    'fake_sunxi_defconfig:' "${tab}@cp configs/fake_sunxi_defconfig .config" \
+    'all:' "${tab}@cat .config \$(BL31) > u-boot-sunxi-with-spl.bin" \
+    > uboot_src/upstream/Makefile
+cat > uboot_src/upstream/tools/mkimage <<'SH'
+#!/bin/sh
+prev=
+for arg in "$@"; do
+    if [ "$prev" = -d ]; then src=$arg; fi
+    prev=$arg
+    last=$arg
+done
+cp "$src" "$last"
+SH
+chmod +x uboot_src/upstream/tools/mkimage
+tar -cf uboot.tar -C uboot_src upstream
+printf 'CONFIG_SUNXI=y\n' > fake_sunxi_defconfig
+printf 'booti\n' > boot.cmd
+params sunxi.params "archive|uboot.tar" "patch_fuzz|0" "build_user|builder" "build_host|builder" \
+    "defconfig|fake_sunxi_defconfig" "bl31|out/bl31.bin" "boot_command|boot.cmd" \
+    "script_name|Gizlet H700" "output|$root/out/u-boot-sunxi-with-spl.bin" "output|$root/out/boot.scr"
+sh "$runner" SunxiUBoot sunxi.params
+[[ $(cat out/u-boot-sunxi-with-spl.bin) == $'CONFIG_SUNXI=y\nbl31-sun50i_h616' ]] || fail "SunxiUBoot output"
+[[ $(cat out/boot.scr) == "booti" ]] || fail "SunxiUBoot script"
+
 echo "runner stages check their inputs"

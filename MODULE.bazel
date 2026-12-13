@@ -35,6 +35,12 @@ use_repo(linux, "linux")
 hardkernel_uboot = use_extension("//third_party/u-boot:repositories.bzl", "hardkernel_uboot")
 use_repo(hardkernel_uboot, "hardkernel_uboot")
 
+mainline_uboot = use_extension("//third_party/u-boot-mainline:repositories.bzl", "mainline_uboot")
+use_repo(mainline_uboot, "mainline_uboot")
+
+tfa = use_extension("//third_party/tfa:repositories.bzl", "tfa")
+use_repo(tfa, "tfa")
+
 rkbin = use_extension("//third_party/rkbin:repositories.bzl", "rkbin")
 use_repo(rkbin, "rkbin")
 
@@ -46,6 +52,9 @@ use_repo(rocknix_joypad, "rocknix_joypad")
 
 linux_firmware = use_extension("//third_party/linux-firmware:repositories.bzl", "linux_firmware")
 use_repo(linux_firmware, "linux_firmware")
+
+powervr_firmware = use_extension("//third_party/powervr-firmware:repositories.bzl", "powervr_firmware")
+use_repo(powervr_firmware, "powervr_firmware")
 
 aic8800dc = use_extension("//third_party/aic8800dc:repositories.bzl", "aic8800dc")
 use_repo(aic8800dc, "aic8800dc")

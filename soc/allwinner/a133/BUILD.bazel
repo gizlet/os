@@ -1,0 +1,106 @@
+load("//devops/bazel/soc:defs.bzl", "arm_trusted_firmware", "soc_linux_kernel", "sunxi_mainline_uboot")
+load("//soc/allwinner/common:image_templates.bzl", "sunxi_image_templates")
+load(":boards/registry.bzl", "BOARDS", "board_file")
+load(":card.bzl", "A133_CONSOLE")
+
+package(default_visibility = ["//visibility:public"])
+
+# The Allwinner A133 / A133P (sun50i-a100 / PowerVR GE8300) SoC family,
+# initially targeting the TRIMUI Brick Pro (TG4040).
+
+constraint_setting(name = "soc")
+
+constraint_value(
+    name = "a133",
+    constraint_setting = ":soc",
+)
+
+platform(
+    name = "a133_platform",
+    constraint_values = [
+        ":a133",
+        "@platforms//cpu:aarch64",
+        "@platforms//os:linux",
+    ],
+)
+
+exports_files([
+    "boot/features",
+    "boot/update-models",
+    "boards/trimui/brick-pro/90-a133-disks.rules",
+    "boards/trimui/brick-pro/verify.py",
+    "config/80-gizlet-volume-keys.rules",
+    "config/60-gizlet-powervr.conf",
+    "config/powervr.conf",
+])
+
+sunxi_image_templates(BOARDS, A133_CONSOLE)
+
+_EPOCH = 1704067200
+
+_ROCKNIX_PKG = "@rocknix//:projects/ROCKNIX/packages/linux/patches/"
+
+filegroup(
+    name = "kernel_patches",
+    srcs = [
+        _ROCKNIX_PKG + "mainline/0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch",
+        _ROCKNIX_PKG + "7.0/0006-hid-playstation-expose-DualSense-Edge-Fn-and-back-paddles.patch",
+        _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
+        _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
+        "kernel/0001-drm-imagination-allow-missing-power-domains.patch",
+    ],
+)
+
+soc_linux_kernel(
+    name = "kernel",
+    archive = "@linux//:linux-7.1.2.tar.xz",
+    build_user = "gizlet",
+    config = "kernel/kernel.config",
+    dtb = BOARDS[0].dtb,
+    dtb_target = "allwinner/" + BOARDS[0].dtb,
+    dts_files = {
+        board_file(p, p.dts): "allwinner/" + p.dtb.removesuffix(".dtb") + ".dts"
+        for p in BOARDS
+    },
+    extra_dtb_targets = ["allwinner/" + p.dtb for p in BOARDS[1:]],
+    extra_dtbs = [p.dtb for p in BOARDS[1:]],
+    image = "Image",
+    module_archives = [
+        "@aic8800dc//:aic8800dc.tar.gz",
+        "@esp_hosted//:esp-hosted-linux.tar.gz",
+    ],
+    module_packagers = [
+        "//third_party/aic8800dc:package.sh",
+        "//third_party/esp_hosted:package.sh",
+    ],
+    modules_tar = "parts/kernel-modules.tar",
+    patch_fuzz = 2,
+    patches = [":kernel_patches"],
+    source_date_epoch = _EPOCH,
+    target_compatible_with = [":a133"],
+)
+
+arm_trusted_firmware(
+    name = "tfa",
+    archive = "@tfa//:trusted-firmware-a-v2.16.0.tar.gz",
+    bl31 = "bl31.bin",
+    build_user = "gizlet",
+    dtc_archive = "@tfa//:dtc-v1.7.2.tar.gz",
+    plat = "sun50i_a133",
+    source_date_epoch = _EPOCH,
+    target_compatible_with = [":a133"],
+)
+
+sunxi_mainline_uboot(
+    name = "bootloader",
+    archive = "@mainline_uboot//:u-boot-v2026.10.tar.gz",
+    bl31 = ":bl31.bin",
+    boot_command = "boot/boot.cmd",
+    build_user = "gizlet",
+    defconfig = "boot/trimui_brick_pro_defconfig",
+    script = "boot.scr",
+    script_name = "Gizlet A133",
+    source_date_epoch = _EPOCH,
+    target_compatible_with = [":a133"],
+    uboot = "u-boot-sunxi-with-spl.bin",
+)

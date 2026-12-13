@@ -1,0 +1,22 @@
+"""Facts about the Allwinner H700 card that sunxi_card_test checks."""
+
+load(":boards/registry.bzl", "BOARDS")
+
+H700_CONSOLE = "ttyS0,115200n8"
+
+H700_CARD = {
+    "disk_signature": "48373030",
+    "size_mib": 464,
+    "console": H700_CONSOLE,
+    "partitions": [
+        [0x80, 0x0e, 32768, 131072],
+        [0x00, 0x83, 163840, 524288],
+        [0x00, 0x83, 688128, 262144],
+    ],
+    "boot_files": {"script": "boot.scr", "kernel": "Image", "dtb": BOARDS[0].dtb},
+    "boot_features": ["card-inbox", "card-install"],
+    "profiles": [{"name": p.name, "dtb": p.dtb, "root": p.root} for p in BOARDS],
+}
+
+# Shared Gizlet data filesystem UUID checked by gizlet-mount-data.
+H700_DATA_UUID = "cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f"

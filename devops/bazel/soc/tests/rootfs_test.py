@@ -94,7 +94,7 @@ def digest(path, offset, size):
     return sha.hexdigest()
 
 
-def check_flash_update(flash, flash_card, image, work):
+def check_flash_update(flash, flash_card, image, work, soc_profile="rk3326"):
     """flash.sh's update rewrites the system and keeps the data partition; it refuses another card."""
     card_file = work / "update.img"
     output("bash", flash_card, flash, image, card_file, str(1 << 30))
@@ -112,7 +112,8 @@ def check_flash_update(flash, flash_card, image, work):
     boot_offset = card.partitions(card_file)[0]["boot"][1]
     boot = f"{card_file}@@{boot_offset}"
     log = work / "gizlet.log"
-    for model in (None, "Unknown Handheld"):
+    refused_models = (None, "Unknown Handheld") if soc_profile == "rk3326" else (None, "Unknown Handheld", "Game Console R36S")
+    for model in refused_models:
         if model:
             log.write_text(f"[    0.000000] Machine model: {model}\n")
             run("mcopy", "-o", "-i", boot, log, "::gizlet.log")
@@ -120,10 +121,18 @@ def check_flash_update(flash, flash_card, image, work):
         refused = subprocess.run(["bash", flash_card, "--update", flash, image, card_file], capture_output=True, text=True)
         assert refused.returncode != 0 and "board and display" in refused.stderr, refused.stderr
         assert digest(card_file, 0, offset + size) == before, "refused legacy update wrote to the card"
-    for log_text in (
-        "[    0.000000] Machine model: Game Console R36S\n[    1.000000] display ID 38 21 1f matched st7703\n",
-        "[    0.000000] Machine model: R36MAX2 (1024x768)\n",
-    ):
+    if soc_profile == "rk3326":
+        accepted_logs = (
+            "[    0.000000] Machine model: Game Console R36S\n[    1.000000] display ID 38 21 1f matched st7703\n",
+            "[    0.000000] Machine model: R36MAX2 (1024x768)\n",
+        )
+    else:
+        with open(image, "rb") as source:
+            source.seek(512)
+            image_models = source.read(512).rstrip(b"\0").decode("ascii").splitlines()[1:]
+        assert image_models, "image lacks update-models entries"
+        accepted_logs = (f"[    0.000000] Machine model: {image_models[0]}\n",)
+    for log_text in accepted_logs:
         with card_file.open("r+b") as target:
             target.seek(512)
             target.write(bytes(512))
@@ -396,7 +405,7 @@ def main():
     parts, _ = card.partitions(image)
     work = Path(tempfile.mkdtemp(prefix="rootfs-test-"))
     check_flash_growth(sys.argv[4], sys.argv[5], image, work)
-    check_flash_update(sys.argv[4], sys.argv[5], image, work)
+    check_flash_update(sys.argv[4], sys.argv[5], image, work, config.get("soc_profile", "rk3326"))
 
     data = work / "data.ext4"
     extract(image, *parts["data"][1:], data)
@@ -415,11 +424,12 @@ def main():
     listing = output("unsquashfs", "-l", runtime)
     for path in ("lib/ld-linux-aarch64.so.1", "lib/libssl.so.3", "lib/libcrypto.so.3",
                  "lib/libEGL.so.1", "lib/libGLESv2.so.2", "lib/libgbm.so.1",
-                 "lib/libvulkan.so.1", "lib/libvulkan_panfrost.so", "lib/libvulkan_lvp.so",
-                 "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/libSDL2-2.0.so.0", "lib/dri/rockchip_dri.so",
+                 "lib/libvulkan.so.1", "lib/libvulkan_panfrost.so", "lib/libvulkan_powervr_mesa.so", "lib/libvulkan_lvp.so",
+                 "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/libSDL2-2.0.so.0",
+                 "lib/dri/rockchip_dri.so", "lib/dri/sun4i-drm_dri.so", "lib/dri/zink_dri.so",
                  "lib/alsa-lib/libasound_module_pcm_bluealsa.so", "lib/alsa-lib/libasound_module_ctl_bluealsa.so",
                  "share/glvnd/egl_vendor.d/50_mesa.json",
-                 "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/lvp_icd.json",
+                 "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/powervr_mesa_icd.json", "share/vulkan/icd.d/lvp_icd.json",
                  "share/doc/raylib-6.0/copyright", "share/doc/raylib-6.2/copyright", "share/doc/sdl2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
                  "share/doc/libssl3t64/copyright",
                  "bin/gizlet-run", "bin/gizlet-gl-info", "bin/gizlet-vk-info", "runtime-id",
@@ -431,7 +441,11 @@ def main():
     runtime_id = output("unsquashfs", "-cat", runtime, "runtime-id").strip()
     assert re.fullmatch(r"r1-[0-9a-f]{8}", runtime_id), f"unexpected runtime-id: {runtime_id!r}"
     assert any("_dri.so" in line and "panfrost" in line for line in listing.splitlines()), "runtime 1 lacks Panfrost"
-    for icd, so in (("panfrost_icd.json", "libvulkan_panfrost.so"), ("lvp_icd.json", "libvulkan_lvp.so")):
+    for icd, so in (
+        ("panfrost_icd.json", "libvulkan_panfrost.so"),
+        ("powervr_mesa_icd.json", "libvulkan_powervr_mesa.so"),
+        ("lvp_icd.json", "libvulkan_lvp.so"),
+    ):
         manifest = json.loads(output("unsquashfs", "-cat", runtime, f"share/vulkan/icd.d/{icd}"))
         assert manifest["ICD"]["library_path"] == f"../../../lib/{so}", f"{icd}: {manifest}"
     for rl_tag, rl_so, rl_doc in (
@@ -489,17 +503,23 @@ def main():
     extract(image, *parts["root"][1:], squashfs)
     root = work / "root"
     run("unsquashfs", "-no-progress", "-d", root, squashfs, stdout=subprocess.DEVNULL)
+    soc_profile = config.get("soc_profile", "rk3326")
     # Debian with systemd as init; links are read, not followed, as they point into the card.
     assert os.readlink(root / "usr/sbin/init").endswith("/systemd"), "/sbin/init is systemd"
     systemd = root / "etc/systemd/system"
-    for wants in ("local-fs.target.wants/gizlet-var.service", "local-fs.target.wants/gizlet-data.service",
-                  "multi-user.target.wants/gizlet-session.service", "multi-user.target.wants/gizlet-boot-log.service",
-                  "multi-user.target.wants/gizlet-audio-jack.service", "multi-user.target.wants/gizlet-power.service",
-                  "multi-user.target.wants/gizlet-switches.service",
-                  "multi-user.target.wants/gizlet-services.service",
-                  "multi-user.target.wants/gizlet-inbox.service",
-                  "sysinit.target.wants/gizlet-splash.service",
-                  "timers.target.wants/gizlet-late-log.timer"):
+    common_wants = [
+        "local-fs.target.wants/gizlet-var.service", "local-fs.target.wants/gizlet-data.service",
+        "multi-user.target.wants/gizlet-session.service", "multi-user.target.wants/gizlet-boot-log.service",
+        "multi-user.target.wants/gizlet-power.service",
+        "multi-user.target.wants/gizlet-switches.service",
+        "multi-user.target.wants/gizlet-services.service",
+        "multi-user.target.wants/gizlet-inbox.service",
+        "sysinit.target.wants/gizlet-splash.service",
+        "timers.target.wants/gizlet-late-log.timer",
+    ]
+    if soc_profile == "rk3326":
+        common_wants.append("multi-user.target.wants/gizlet-audio-jack.service")
+    for wants in common_wants:
         assert (systemd / wants).is_symlink(), f"{wants} is enabled"
     # The boot splash starts beside the early mounts and needs neither the data partition nor runtime 1.
     splash_unit = (root / "usr/lib/systemd/system/gizlet-splash.service").read_text()
@@ -515,7 +535,7 @@ def main():
     assert "ExecStartPost=-/usr/lib/gizlet/gizlet-switch apply-brightness" in data_unit, "gizlet-data applies brightness"
     switch_script = (root / "usr/lib/gizlet/gizlet-switch").read_text()
     assert "apply-brightness)" in switch_script, "gizlet-switch supports apply-brightness"
-    for tool in ("gizlet-audio-jack", "gizlet-power"):
+    for tool in (("gizlet-audio-jack", "gizlet-power") if soc_profile == "rk3326" else ("gizlet-power",)):
         assert (root / "usr/lib/gizlet" / tool).stat().st_mode & 0o111, f"{tool} is executable"
     units = root / "usr/lib/systemd/system"
     system_ui = (units / "gizlet-system-ui.service").read_text()
@@ -525,17 +545,18 @@ def main():
     assert (systemd / "multi-user.target.wants/gizlet-system-ui.service").is_symlink(), "the system UI starts at boot"
     assert not (units / "gizlet-volume-keys@.service").exists(), "the system UI handles the volume keys"
     rule = (root / "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules").read_text()
-    for setting in ('ATTRS{name}=="gpio-keys-vol"', 'SYMLINK+="input/gizlet-volume-keys"'):
-        assert setting in rule, f"R36S volume keys lack {setting}"
+    assert 'SYMLINK+="input/gizlet-volume-keys"' in rule, "volume keys rule lacks symlink"
     assert "SYSTEMD_WANTS" not in rule, "the volume keys start no unit of their own"
     assert "pcm_substreams=3" in (root / "usr/lib/modprobe.d/gizlet-cast.conf").read_text(), "a loopback substream for the Bluetooth bridge"
     assert (root / "usr/bin/alsaloop").stat().st_mode & 0o111, "alsaloop bridges a Bluetooth speaker"
-    audio = (units / "gizlet-audio-jack.service.d/r36s.conf").read_text()
-    for setting in ("GIZLET_AUDIO_CONTROL=Playback Mux", "GIZLET_AUDIO_HEADPHONE=HP", "GIZLET_AUDIO_SPEAKER=SPK"):
-        assert setting in audio, f"R36S audio routing lacks {setting}"
-    power = (units / "gizlet-power.service.d/r36s.conf").read_text()
-    assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in power, "R36S charger quirk"
-    assert "GIZLET_POWER_CRITICAL_UV=3260000" in power, "R36S critical battery voltage failsafe"
+    if soc_profile == "rk3326":
+        assert 'ATTRS{name}=="gpio-keys-vol"' in rule, "R36S volume keys lack ATTRS{name}"
+        audio = (units / "gizlet-audio-jack.service.d/r36s.conf").read_text()
+        for setting in ("GIZLET_AUDIO_CONTROL=Playback Mux", "GIZLET_AUDIO_HEADPHONE=HP", "GIZLET_AUDIO_SPEAKER=SPK"):
+            assert setting in audio, f"R36S audio routing lacks {setting}"
+        power = (units / "gizlet-power.service.d/r36s.conf").read_text()
+        assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in power, "R36S charger quirk"
+        assert "GIZLET_POWER_CRITICAL_UV=3260000" in power, "R36S critical battery voltage failsafe"
     assert (root / "usr/lib/systemd/logind.conf.d/gizlet.conf").is_file(), "gizlet-power handles the power key"
     rate = (root / "usr/lib/tmpfiles.d/gizlet-cpufreq.conf").read_text()
     assert "w /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us - - - - 10000" in rate, "schedutil rate limit"
@@ -586,14 +607,15 @@ def main():
     assert not (systemd / "multi-user.target.wants/gizlet-lan.service").is_symlink(), "gizlet-lan starts on demand"
     assert "lan) echo gizlet-lan.service" in switch_script, "gizlet-switch maps lan to gizlet-lan.service"
     assert "/data/device/settings/lan-gateway.json" in switch_script, "gizlet-switch auto-starts gizlet-lan when configured"
-    for route_conf in ("usr/lib/systemd/system/iwd.service.d/r36max2-route.conf",
-                       "usr/lib/systemd/system/iwd.service.d/r36v30-route.conf"):
-        route_text = (root / route_conf).read_text()
-        assert "303a:4002" in route_text and "0bda:1a2b" in route_text, route_conf
-        for directive in ("ExecStartPre=", "ExecStopPost="):
-            lines = [line for line in route_text.splitlines() if line.startswith(directive)]
-            assert lines and all("/run/gizlet/usb-device/active" in line for line in lines), \
-                f"{route_conf} {directive} must guard /run/gizlet/usb-device/active"
+    if soc_profile == "rk3326":
+        for route_conf in ("usr/lib/systemd/system/iwd.service.d/r36max2-route.conf",
+                           "usr/lib/systemd/system/iwd.service.d/r36v30-route.conf"):
+            route_text = (root / route_conf).read_text()
+            assert "303a:4002" in route_text and "0bda:1a2b" in route_text, route_conf
+            for directive in ("ExecStartPre=", "ExecStopPost="):
+                lines = [line for line in route_text.splitlines() if line.startswith(directive)]
+                assert lines and all("/run/gizlet/usb-device/active" in line for line in lines), \
+                    f"{route_conf} {directive} must guard /run/gizlet/usb-device/active"
     # ZeroCD / driver-disk USB Wi-Fi adapters (such as Realtek 0bda:1a2b) switch automatically via udev.
     for tool in ("usr/sbin/usb_modeswitch", "usr/sbin/usb_modeswitch_dispatcher", "usr/lib/udev/usb_modeswitch"):
         assert (root / tool).stat().st_mode & 0o111, f"/{tool} is executable"
@@ -713,11 +735,18 @@ def main():
     for removed in ("media/tf2", "usr/lib/gizlet/gizlet-tf2", "usr/lib/udev/rules.d/90-gizlet-tf2.rules",
                     "usr/lib/systemd/system/gizlet-tf2@.service"):
         assert not (root / removed).exists(), f"unexpected legacy automounter: /{removed}"
-    for installed in ("usr/lib/gizlet/r36-mount-disk", "usr/bin/systemd-mount"):
-        assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
-    for installed in ("usr/bin/grep", "usr/lib/systemd/system/r36-disk@.service",
-                      "usr/lib/systemd/system/media.mount"):
-        assert (root / installed).is_file(), f"/{installed}"
+    if soc_profile == "rk3326":
+        for installed in ("usr/lib/gizlet/r36-mount-disk", "usr/bin/systemd-mount"):
+            assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
+        for installed in ("usr/bin/grep", "usr/lib/systemd/system/r36-disk@.service",
+                          "usr/lib/systemd/system/media.mount"):
+            assert (root / installed).is_file(), f"/{installed}"
+    else:
+        for installed in ("usr/lib/gizlet/sunxi-mount-disk", "usr/bin/systemd-mount"):
+            assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
+        for installed in ("usr/bin/grep", "usr/lib/systemd/system/sunxi-disk@.service",
+                          "usr/lib/systemd/system/media.mount"):
+            assert (root / installed).is_file(), f"/{installed}"
     for installed, source in zip(config["disk_rules"], sys.argv[6:], strict=True):
         assert (root / installed).read_bytes() == Path(source).read_bytes(), installed
     loader, = (root / "usr/lib/modules").glob("*/extra/aic_load_fw.ko")
@@ -780,6 +809,8 @@ def main():
         "rtl_bt/rtl8761bu_config.bin",
         "rtl_bt/rtl8821c_fw.bin",
         "rtl_bt/rtl8821c_config.bin",
+        "rtl_bt/rtl8821cs_fw.bin",
+        "rtl_bt/rtl8821cs_config.bin",
         "rtl_bt/rtl8852bu_fw.bin",
         "rtl_bt/rtl8852bu_config.bin",
         "mediatek/BT_RAM_CODE_MT7961_1_2_hdr.bin",
@@ -787,8 +818,22 @@ def main():
         resolved_fw = (fw_root / fw_rel).resolve()
         assert resolved_fw.is_relative_to(fw_root), f"firmware escapes /usr/lib/firmware: {fw_rel}"
         assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"missing firmware {fw_rel}"
-    for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2", "usr/lib/gizlet/audio-jack.d/R36SV12"):
-        assert os.access(root / installed, os.X_OK), installed
+    if soc_profile == "allwinner-a133":
+        for fw_rel in (
+            "powervr/rogue_22.102.54.38_v1.fw",
+            "powervr/rogue_22.67.54.30_v1.fw",
+            "powervr/rogue_22.68.54.30_v1.fw",
+        ):
+            resolved_fw = (fw_root / fw_rel).resolve()
+            assert resolved_fw.is_relative_to(fw_root), f"firmware escapes /usr/lib/firmware: {fw_rel}"
+            assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"missing firmware {fw_rel}"
+        pvr_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "powervr")
+        assert "/powervr.ko" in pvr_deps, f"powervr.ko missing: {pvr_deps}"
+        assert "options powervr exp_hw_support=1" in (root / "etc/modprobe.d/powervr.conf").read_text()
+        assert "PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1" in (root / "etc/environment.d/60-gizlet-powervr.conf").read_text()
+    if soc_profile == "rk3326":
+        for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2", "usr/lib/gizlet/audio-jack.d/R36SV12"):
+            assert os.access(root / installed, os.X_OK), installed
     for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint"):
         assert (root / tool).exists(), f"/{tool}"
     for notice in config["licenses"]:

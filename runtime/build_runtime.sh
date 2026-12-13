@@ -71,11 +71,11 @@ for library in libgstadaptivedemux-1.0.so.0 libgsturidownloader-1.0.so.0 libgsti
 done
 cp "$standalone/$multiarch/gio/modules/libgiognutls.so" "$runtime/lib/gio/modules/"
 
-# Vulkan ICDs: PanVK for Mali GPUs and Lavapipe for CPU fallback (QEMU).
+# Vulkan ICDs: PanVK for Mali GPUs, PowerVR Mesa for Rogue GPUs (A133), and Lavapipe for CPU fallback (QEMU).
 # Rewrite library_path relative to share/vulkan/icd.d/ so the manifest resolves
 # identically at /data/device/runtime/1, /run/gizlet-ota-runtime, or inside app
 # mount namespaces (/run/gizlet-runtime).
-for icd in panfrost lvp; do
+for icd in panfrost powervr_mesa lvp; do
     so="libvulkan_${icd}.so"
     json="${icd}_icd.json"
     cp -a "$standalone/$multiarch/$so" "$runtime/lib/$so"

@@ -234,13 +234,11 @@ args = ["-Xmx256m"]
 
 ## 支持机型与安装
 
-单张 TF1 卡镜像开机自动探测主板与屏幕：
+质子 OS 按 SoC 家族提供独立 microSD 卡镜像，共享同一套只读 rootfs、Runtime 1（`1.sqfs`）、启动器与商店：
 
-- **R36S**（V30 NV3051D 与原版 Panel 0 ST7703）
-- **R36MAX2**（1024×768）
-- **R36S V12**（Clone Type 2 带功放，8 GB eMMC）
-- **G80C / G80CA**（Clone Type 2）
-- **R36S V20**（Clone Type 1）
+- **Rockchip RK3326**（`gizlet-os-rk3326.img.gz`，开机自动探测主板与屏幕）：**R36S**（V30 NV3051D 与原版 Panel 0 ST7703）、**R36MAX2**（1024×768）、**R36S V12**、**G80C / G80CA**、**R36S V20**。[RK3326 指南](soc/rockchip/rk3326/README.md)
+- **Allwinner H700**（`gizlet-os-h700.img.gz`，Mali-G31 MP2 / Panfrost）：**Anbernic RG35XX Plus / 2024 / H / SP / Pro**、**RG40XX H / V**、**RG34XX / SP**、**RG28XX**、**RG CubeXX**。[H700 指南](soc/allwinner/h700/README.md)
+- **Allwinner A133 / A133P**（`gizlet-os-a133.img.gz`，主线 `drm/imagination` + Mesa PowerVR Vulkan / Zink）：**TRIMUI Brick Pro**（仅从外置 TF 卡启动，不改动机身 eMMC）。[A133 指南](soc/allwinner/a133/README.md)
 
 下载 **[Gizlet 桌面版](https://gizlet.io/install)**（macOS / Windows）即可一键写卡，或选择「更新系统」在保留 `/data` 数据的前提下升级底包。请务必保留原装 TF1 卡作备份。主板识别、TF2/eMMC 挂载和本地刷写脚本（`flash.sh` / `flash.ps1`）见 [RK3326 SoC 硬件指南](soc/rockchip/rk3326/README.md)。
 
@@ -267,8 +265,10 @@ args = ["-Xmx256m"]
 在 Apple Silicon Mac 上安装 **Bazel 9.3.3** 即可构建（无需额外交叉编译环境，Bazel 会在可复现的 `libkrun` 微型虚拟机中完成全部原生构建和镜像测试，详见 [Build VM](devops/bazel/krun/README.md)）。
 
 ```sh
-# 构建 RK3326 TF1 镜像 -> bazel-bin/targets/sd_image/soc/rockchip/rk3326/gizlet-os-rk3326.img
+# 构建 RK3326 / H700 / A133 系统卡镜像
 bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
+bazel build --config=h700   //targets/sd_image/soc/allwinner/h700:gizlet-os-h700
+bazel build --config=a133   //targets/sd_image/soc/allwinner/a133:gizlet-os-a133
 
 # 运行 CI 与发布运行的全部测试：镜像、rootfs、QEMU 启动、OTA、打印与收件箱，
 # 启动器单元测试、Runtime 1、开机动画、电源服务与脚本。

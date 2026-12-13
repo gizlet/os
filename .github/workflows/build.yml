@@ -63,7 +63,7 @@ jobs:
     permissions:
       contents: read
     concurrency:
-      group: build-${{ needs.start.outputs.number || github.ref }}
+      group: build-rk3326-${{ needs.start.outputs.number || github.ref }}
       cancel-in-progress: ${{ needs.start.outputs.number != '' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -200,13 +200,181 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: bazel-testlogs
+          name: bazel-testlogs-rk3326
           path: bazel-testlogs/**/test.log
           if-no-files-found: ignore
           retention-days: 7
 
+  h700:
+    name: Bazel (H700)
+    needs: start
+    if: >-
+      !cancelled() && (
+        needs.start.outputs.run == 'true'
+        || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
+    runs-on: ${{ fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    concurrency:
+      group: build-h700-${{ needs.start.outputs.number || github.ref }}
+      cancel-in-progress: ${{ needs.start.outputs.number != '' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.start.outputs.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential squashfs-tools
+
+      - name: Install Bazelisk
+        env:
+          BAZELISK_VERSION: v1.30.0
+        run: |
+          set -eu
+          if command -v bazel >/dev/null; then exit 0; fi
+          case "$(uname -m)" in
+            aarch64|arm64) arch=arm64 sha=b2bcc040c213b44586b121bda6d983c35df121b917c3a7a66fb16f2fa0df1a4f ;;
+            x86_64|amd64) arch=amd64 sha=a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8 ;;
+            *) echo "::error::Unsupported architecture $(uname -m)"; exit 1 ;;
+          esac
+          dir="$RUNNER_TEMP/bazelisk"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/bazel" \
+            "https://github.com/bazelbuild/bazelisk/releases/download/$BAZELISK_VERSION/bazelisk-linux-$arch"
+          echo "$sha  $dir/bazel" | sha256sum -c -
+          chmod +x "$dir/bazel"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-cache: ${{ runner.environment == 'github-hosted' }}
+          repository-cache: ${{ runner.environment == 'github-hosted' }}
+          disk-cache: ${{ runner.environment == 'github-hosted' && format('{0}-h700', github.workflow) || 'false' }}
+          cache-save: ${{ runner.environment == 'github-hosted' && github.event_name == 'push' }}
+
+      - name: Select persistent Bazel caches
+        env:
+          BAZEL_CACHE_DIR: ${{ vars.BAZEL_CACHE_DIR }}
+        if: runner.environment == 'self-hosted' && vars.BAZEL_CACHE_DIR != ''
+        run: |
+          set -eu
+          mkdir -p "$BAZEL_CACHE_DIR/disk" "$BAZEL_CACHE_DIR/repository"
+          {
+            printf 'common --disk_cache="%s/disk"\n' "$BAZEL_CACHE_DIR"
+            printf 'common --repository_cache="%s/repository"\n' "$BAZEL_CACHE_DIR"
+          } >> "$HOME/.bazelrc"
+
+      - name: Build the system card image (H700)
+        if: hashFiles('soc/allwinner/h700/BUILD.bazel') != ''
+        run: bazel build --config=h700 //targets/sd_image/soc/allwinner/h700:gizlet-os-h700
+
+      - name: Test the image and boot it in QEMU (H700)
+        if: hashFiles('soc/allwinner/h700/BUILD.bazel') != ''
+        run: >-
+          bazel test --config=h700 --test_output=errors
+          //targets/sd_image/soc/allwinner/h700:image_test
+          //targets/sd_image/soc/allwinner/h700:rootfs_test
+          //targets/sd_image/soc/allwinner/h700:boot_test
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-testlogs-h700
+          path: bazel-testlogs/targets/sd_image/soc/allwinner/h700/*/test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  a133:
+    name: Bazel (A133)
+    needs: start
+    if: >-
+      !cancelled() && (
+        needs.start.outputs.run == 'true'
+        || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
+    runs-on: ${{ fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    concurrency:
+      group: build-a133-${{ needs.start.outputs.number || github.ref }}
+      cancel-in-progress: ${{ needs.start.outputs.number != '' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.start.outputs.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential squashfs-tools
+
+      - name: Install Bazelisk
+        env:
+          BAZELISK_VERSION: v1.30.0
+        run: |
+          set -eu
+          if command -v bazel >/dev/null; then exit 0; fi
+          case "$(uname -m)" in
+            aarch64|arm64) arch=arm64 sha=b2bcc040c213b44586b121bda6d983c35df121b917c3a7a66fb16f2fa0df1a4f ;;
+            x86_64|amd64) arch=amd64 sha=a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8 ;;
+            *) echo "::error::Unsupported architecture $(uname -m)"; exit 1 ;;
+          esac
+          dir="$RUNNER_TEMP/bazelisk"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/bazel" \
+            "https://github.com/bazelbuild/bazelisk/releases/download/$BAZELISK_VERSION/bazelisk-linux-$arch"
+          echo "$sha  $dir/bazel" | sha256sum -c -
+          chmod +x "$dir/bazel"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-cache: ${{ runner.environment == 'github-hosted' }}
+          repository-cache: ${{ runner.environment == 'github-hosted' }}
+          disk-cache: ${{ runner.environment == 'github-hosted' && format('{0}-a133', github.workflow) || 'false' }}
+          cache-save: ${{ runner.environment == 'github-hosted' && github.event_name == 'push' }}
+
+      - name: Select persistent Bazel caches
+        env:
+          BAZEL_CACHE_DIR: ${{ vars.BAZEL_CACHE_DIR }}
+        if: runner.environment == 'self-hosted' && vars.BAZEL_CACHE_DIR != ''
+        run: |
+          set -eu
+          mkdir -p "$BAZEL_CACHE_DIR/disk" "$BAZEL_CACHE_DIR/repository"
+          {
+            printf 'common --disk_cache="%s/disk"\n' "$BAZEL_CACHE_DIR"
+            printf 'common --repository_cache="%s/repository"\n' "$BAZEL_CACHE_DIR"
+          } >> "$HOME/.bazelrc"
+
+      - name: Build the system card image (A133)
+        if: hashFiles('soc/allwinner/a133/BUILD.bazel') != ''
+        run: bazel build --config=a133 //targets/sd_image/soc/allwinner/a133:gizlet-os-a133
+
+      - name: Test the image and boot it in QEMU (A133)
+        if: hashFiles('soc/allwinner/a133/BUILD.bazel') != ''
+        run: >-
+          bazel test --config=a133 --test_output=errors
+          //targets/sd_image/soc/allwinner/a133:image_test
+          //targets/sd_image/soc/allwinner/a133:rootfs_test
+          //targets/sd_image/soc/allwinner/a133:boot_test
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-testlogs-a133
+          path: bazel-testlogs/targets/sd_image/soc/allwinner/a133/*/test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
   finish:
-    needs: [start, rk3326]
+    needs: [start, rk3326, h700, a133]
     if: always() && needs.start.outputs.run == 'true'
     permissions:
       checks: write
@@ -216,4 +384,10 @@ jobs:
     with:
       check_run_id: ${{ needs.start.outputs.check_run_id }}
       comment_id: ${{ needs.start.outputs.comment_id }}
-      result: ${{ needs.rk3326.result }}
+      result: >-
+        ${{
+          (needs.rk3326.result == 'failure' || needs.h700.result == 'failure' || needs.a133.result == 'failure') && 'failure'
+          || (needs.rk3326.result == 'cancelled' || needs.h700.result == 'cancelled' || needs.a133.result == 'cancelled') && 'cancelled'
+          || (needs.rk3326.result == 'success' && needs.h700.result == 'success' && needs.a133.result == 'success') && 'success'
+          || 'skipped'
+        }}
