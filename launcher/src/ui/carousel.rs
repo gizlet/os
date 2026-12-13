@@ -316,7 +316,7 @@ fn stage_metrics(p: &Painter, page: Page) -> Stage {
             }
         }
         _ => {
-            let top = TOP_H + 2.0;
+            let top = if matches!(page, Page::Games | Page::Apps) { TOP_H + 34.0 } else { TOP_H + 2.0 };
             let caption_top = p.h - BOTTOM_H - CAPTION_H;
             let stage_h = (caption_top - top).max(160.0);
             let s = (stage_h / (TALL_H * CAROUSEL_ROOM)).clamp(0.5, 1.0);

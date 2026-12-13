@@ -165,7 +165,7 @@ pub struct Manifest {
     /// Schema 3 mount identifiers exported in `GIZLET_RUNTIMES_JSON`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mount_names: Vec<String>,
-    /// Schema 3 game platform (`native`, `portmaster`, `nes`, `snes`, `gb`, `gba`, `pce`, `wswan`, `psp`).
+    /// Schema 3 runtime platform (`native`, `portmaster`, `nes`, `snes`, `gb`, `gba`, `pce`, `wswan`, `psp`) for `kind = "app"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
 }
@@ -2666,6 +2666,27 @@ pub(crate) mod tests {
         );
         let app = lib.install(&app_gzl).unwrap();
         assert_eq!(app.manifest.platform.as_deref(), Some("native"));
+
+        // Non-game category = "app" also supports Schema 3 platform (e.g. "nes").
+        let nes_app_manifest = serde_json::json!({
+            "schema": 3,
+            "kind": "app",
+            "id": "dev.example.nes-synth",
+            "name": "Chiptune Tracker",
+            "category": "app",
+            "platform": "nes",
+            "version": "1.0.0",
+            "runtime": 1,
+            "target": device_target(),
+            "tier": "lite",
+            "runner": "io.gizlet.runner-frt",
+            "entry": "tracker.nes"
+        })
+        .to_string();
+        let parsed_nes_app = Manifest::parse(&nes_app_manifest).unwrap();
+        assert_eq!(parsed_nes_app.kind(), Kind::App);
+        assert_eq!(parsed_nes_app.category.as_deref(), Some("app"));
+        assert_eq!(parsed_nes_app.platform.as_deref(), Some("nes"));
 
         // Manual removal of referenced runtimes is refused.
         assert!(lib.remove("io.gizlet.runner-frt").unwrap_err().contains("dev.example.godot"));

@@ -568,6 +568,8 @@ pub struct ReturnPage {
     services: Option<Vec<Service>>,
     #[serde(default)]
     games_platform: PlatformFilter,
+    #[serde(default)]
+    apps_platform: PlatformFilter,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1416,6 +1418,8 @@ pub struct App {
     shared_open: bool,
     /// Selected platform filter tab in the Games view.
     pub games_platform: PlatformFilter,
+    /// Selected platform filter tab in the Apps view.
+    pub apps_platform: PlatformFilter,
     pub home_tile: usize,
     pub favorite_order: favorites::FavoriteOrder,
     pub grid_tile: usize,
@@ -1582,6 +1586,7 @@ impl App {
             launched: None,
             services: self.services.list.as_ref().and_then(|res| res.as_ref().ok()).cloned(),
             games_platform: self.games_platform,
+            apps_platform: self.apps_platform,
         }
     }
 
@@ -1609,6 +1614,7 @@ impl App {
         self.home_tile = saved.home_tile;
         self.grid_tile = saved.grid_tile;
         self.games_platform = saved.games_platform;
+        self.apps_platform = saved.apps_platform;
         self.service_id = saved.service_id;
         self.app_id = saved.app_id;
         self.focus = saved.focus;
@@ -1726,6 +1732,7 @@ impl App {
             shared_scan: None,
             shared_open: false,
             games_platform: PlatformFilter::All,
+            apps_platform: PlatformFilter::All,
             home_tile: 0,
             favorite_order: Default::default(),
             grid_tile: 0,
@@ -4397,16 +4404,25 @@ impl App {
         }
     }
 
+    /// Active platform filter for library pages that have a platform bar (`Page::Games` and `Page::Apps`).
+    pub fn platform_filter(&self, page: Page) -> Option<PlatformFilter> {
+        match page {
+            Page::Games => Some(self.games_platform),
+            Page::Apps => Some(self.apps_platform),
+            _ => None,
+        }
+    }
+
     pub fn grid_packages(&self) -> impl Iterator<Item = &apps::App> {
         self.grid_packages_on(self.page())
     }
 
     fn grid_packages_on(&self, page: Page) -> impl Iterator<Item = &apps::App> {
-        let games_platform = self.games_platform;
+        let filter = self.platform_filter(page);
         let apps = self.apps.iter().filter(move |package| {
             package.manifest.kind() != apps::Kind::Runtime
                 && self.library_page(package) == page
-                && (page != Page::Games || games_platform.matches(package.manifest.platform.as_deref()))
+                && filter.is_none_or(|f| f.matches(package.manifest.platform.as_deref()))
         });
         let services = if page == Page::Services { self.installed_services() } else { &[] };
         apps.chain(services.iter().map(|service| &service.package))
@@ -4444,14 +4460,16 @@ impl App {
             return;
         }
         for &action in &input.pressed {
-            if self.page() == Page::Games && matches!(action, Action::L | Action::R) {
-                let idx = PlatformFilter::ALL.iter().position(|p| *p == self.games_platform).unwrap_or(0);
+            let page = self.page();
+            if matches!(page, Page::Games | Page::Apps) && matches!(action, Action::L | Action::R) {
+                let slot = if page == Page::Games { &mut self.games_platform } else { &mut self.apps_platform };
+                let idx = PlatformFilter::ALL.iter().position(|p| *p == *slot).unwrap_or(0);
                 let next = match action {
                     Action::L => idx.saturating_sub(1),
                     _ => (idx + 1).min(PlatformFilter::ALL.len() - 1),
                 };
                 if next != idx {
-                    self.games_platform = PlatformFilter::ALL[next];
+                    *slot = PlatformFilter::ALL[next];
                     self.grid_tile = 0;
                     self.revision += 1;
                 }
@@ -7428,9 +7446,16 @@ mod tests {
         assert_eq!(app.grid_tile, 4, "Up is ignored in 1D Carousel");
         assert!(app.take_grid_turns().is_empty());
 
+        app.grid_input(&press(Action::Right));
+        assert_eq!(app.grid_tile, 0);
+        assert_eq!(app.take_grid_turns(), vec![(Page::Apps, CarouselMove::Moved { next: 0, by: 1 })]);
+
+        // L/R switches the platform filter on Apps (like Games) instead of paging the carousel.
+        app.grid_tile = 3;
         app.grid_input(&press(Action::R));
-        assert_eq!(app.grid_tile, 3);
-        assert_eq!(app.take_grid_turns(), vec![(Page::Apps, CarouselMove::Moved { next: 3, by: 4 })]);
+        assert_eq!(app.apps_platform, PlatformFilter::Native);
+        assert_eq!(app.grid_tile, 0);
+        assert!(app.take_grid_turns().is_empty());
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -10344,6 +10369,19 @@ mod tests {
             "schema": 3, "kind": "app", "id": "dev.example.psp-game", "name": "PSP",
             "category": "game", "platform": "psp", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
+        install_pkg("a_native", serde_json::json!({
+            "schema": 2, "kind": "app", "id": "dev.example.native-app", "name": "Native App",
+            "category": "app", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
+        }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
+        install_pkg("a_nes", serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.nes-app", "name": "NES Tracker",
+            "category": "app", "platform": "nes", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "runtimes": ["io.gizlet.runtime-retro"], "entry": "bin/run"
+        }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
+        install_pkg("a_gb", serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.gb-app", "name": "LSDJ Synth",
+            "category": "app", "platform": "gb", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
+        }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
 
         let mut app = App::with_prefix(prefix.clone(), None);
         // Runtimes never appear on Games, Apps, or Services shelves.
@@ -10376,6 +10414,60 @@ mod tests {
         }
         assert_eq!(app.games_platform, PlatformFilter::Psp);
         assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.psp-game"]);
+
+        // Apps view has its own independent platform filter tabs cycling through all 10 filters.
+        app.pages = vec![Page::Home, Page::Apps];
+        assert_eq!(app.apps_platform, PlatformFilter::All);
+        assert_eq!(app.games_platform, PlatformFilter::Psp);
+        assert_eq!(app.grid_packages().count(), 3);
+
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.apps_platform, PlatformFilter::Native);
+        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.native-app"]);
+
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.apps_platform, PlatformFilter::PortMaster);
+        assert_eq!(app.grid_packages().count(), 0);
+
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.apps_platform, PlatformFilter::Nes);
+        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.nes-app"]);
+
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.apps_platform, PlatformFilter::Snes);
+        assert_eq!(app.grid_packages().count(), 0);
+
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.apps_platform, PlatformFilter::Gb);
+        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.gb-app"]);
+
+        // Stepping through remaining platforms to PSP and back to NES keeps games_platform untouched.
+        for expected in [PlatformFilter::Gba, PlatformFilter::Pce, PlatformFilter::WSwan, PlatformFilter::Psp] {
+            app.grid_input(&press(Action::R));
+            assert_eq!(app.apps_platform, expected);
+            assert_eq!(app.grid_packages().count(), 0);
+        }
+        for _ in 0..6 {
+            app.grid_input(&press(Action::L));
+        }
+        assert_eq!(app.apps_platform, PlatformFilter::Nes);
+        assert_eq!(app.games_platform, PlatformFilter::Psp);
+
+        // ReturnPage preserves both games_platform and apps_platform independently, and accepts legacy JSON without apps_platform.
+        let saved = app.return_page();
+        let saved_json = serde_json::to_string(&saved).unwrap();
+        let mut restored = App::with_prefix(prefix.clone(), None);
+        assert!(restored.restore_page(serde_json::from_str(&saved_json).unwrap()));
+        assert_eq!(restored.games_platform, PlatformFilter::Psp);
+        assert_eq!(restored.apps_platform, PlatformFilter::Nes);
+
+        let mut legacy_val: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("apps_platform");
+        let legacy_parsed: ReturnPage = serde_json::from_value(legacy_val).unwrap();
+        let mut legacy_restored = App::with_prefix(prefix.clone(), None);
+        assert!(legacy_restored.restore_page(legacy_parsed));
+        assert_eq!(legacy_restored.games_platform, PlatformFilter::Psp);
+        assert_eq!(legacy_restored.apps_platform, PlatformFilter::All);
 
         // Settings -> Storage displays Runtimes summary + runtime row with dependent ID.
         let mut snap = crate::system::probe(std::env::temp_dir());

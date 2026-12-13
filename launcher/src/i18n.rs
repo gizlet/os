@@ -35,6 +35,8 @@ strings! {
     CategoryEmptyBody => "前往商店浏览这个分类。", "Browse this category in the Store.";
     NoGamesForPlatform => "该平台下还没有安装游戏", "No games for this platform";
     NoGamesForPlatformBody => "按 L / R 切换其他平台分类，或前往商店下载。", "Press L / R to view other platforms, or browse the Store.";
+    NoAppsForPlatform => "该平台下还没有安装应用", "No apps for this platform";
+    NoAppsForPlatformBody => "按 L / R 切换其他平台分类，或前往商店下载。", "Press L / R to view other platforms, or browse the Store.";
     FilterPlatform => "平台", "Platform";
     PlatformAll => "全部", "All";
     PlatformNative => "原生", "Native";

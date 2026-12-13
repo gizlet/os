@@ -386,7 +386,7 @@ fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, 
     }
 }
 
-fn platform_tabs(p: &mut Painter, app: &App, y: f32) {
+fn platform_tabs(p: &mut Painter, app: &App, filter: PlatformFilter, y: f32) {
     const CHIP_H: f32 = 36.0;
     let pal = p.colors();
     let hole = mix(pal.background_bottom, pal.background_top, 0.5);
@@ -398,7 +398,7 @@ fn platform_tabs(p: &mut Painter, app: &App, y: f32) {
     let labels: Vec<&'static str> = PlatformFilter::ALL.iter().map(|f| app.t(f.label())).collect();
     let widths: Vec<f32> = labels.iter().map(|l| (p.measure(l, 19.0, Weight::Bold) + 26.0).min(right - left)).collect();
     let gap = 6.0;
-    let selected = PlatformFilter::ALL.iter().position(|f| *f == app.games_platform).unwrap_or(0);
+    let selected = PlatformFilter::ALL.iter().position(|f| *f == filter).unwrap_or(0);
     let end = widths[..=selected].iter().sum::<f32>() + gap * selected as f32;
     let mut x = left - (end - (right - left)).max(0.0);
     p.push_clip(rayui::geom::Rect::new(left, y, right - left, CHIP_H));
@@ -419,18 +419,20 @@ fn platform_tabs(p: &mut Painter, app: &App, y: f32) {
 }
 
 pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let services = app.page() == Page::Services;
-    let games = app.page() == Page::Games;
+    let page = app.page();
+    let services = page == Page::Services;
+    let games = page == Page::Games;
+    let platform_filter = app.platform_filter(page);
     let pal = p.colors();
-    let title = match app.page() {
+    let title = match page {
         Page::Games => T::Games,
         Page::Services => T::Services,
         _ => T::Apps,
     };
     chrome::page_title(p, app.t(title));
     chrome::status(p, app);
-    if games {
-        platform_tabs(p, app, chrome::TOP_H - 6.0);
+    if let Some(filter) = platform_filter {
+        platform_tabs(p, app, filter, chrome::TOP_H - 6.0);
     }
     let count = app.grid_packages().count();
     let tiles_y = metrics(p).tiles_y;
@@ -447,14 +449,17 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 }
             }
             (true, _) => empty_card(p, app, T::NoServices, T::NoServicesBody, icons::chip),
-            _ if games && app.games_platform != PlatformFilter::All => {
+            _ if games && platform_filter != Some(PlatformFilter::All) => {
                 empty_card(p, app, T::NoGamesForPlatform, T::NoGamesForPlatformBody, icons::gamepad);
+            }
+            _ if page == Page::Apps && platform_filter != Some(PlatformFilter::All) => {
+                empty_card(p, app, T::NoAppsForPlatform, T::NoAppsForPlatformBody, icons::gamepad);
             }
             _ if games => empty_card(p, app, T::NoGames, T::CategoryEmptyBody, icons::gamepad),
             _ => empty_card(p, app, T::EmptyTitle, T::EmptyBody, icons::gamepad),
         }
         let mut hints = vec![("B", app.t(T::Back))];
-        if games {
+        if platform_filter.is_some() {
             hints.push(("L/R", app.t(T::FilterPlatform)));
         }
         chrome::hints(p, app, &hints);
@@ -474,7 +479,7 @@ pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let starred = app.grid_packages().nth(focused).is_some_and(|package| app.starred(package.id()));
     let mut hints = vec![("B", app.t(T::Back))];
-    if games {
+    if platform_filter.is_some() {
         hints.push(("L/R", app.t(T::FilterPlatform)));
     } else if count > CAROUSEL_JUMP {
         hints.push(("L/R", app.t(T::ChangePage)));

@@ -319,7 +319,7 @@ pub struct Summary {
     /// confirmation before installing it lists them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
-    /// Schema 3 game platform (`native`, `portmaster`, `nes`, ...).
+    /// Schema 3 runtime platform (`native`, `portmaster`, `nes`, ...) for `kind = "app"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
 }
