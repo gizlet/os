@@ -463,21 +463,21 @@ fn store_install_updates_tags_backfill_and_services_catalog_fame_order() {
     ok(cli(&prefix, &origin, &["store", "install", "github.com/gizlet/taggame"]));
     let library = gizlet_launcher::apps::Library::new(prefix.clone());
     let store = gizlet_launcher::store::Store::new(&library);
-    assert_eq!(store.origin("dev.example.taggame").unwrap().tags, ["action", "arcade"]);
+    assert_eq!(store.origin("dev.example.taggame").unwrap().tags.as_deref(), Some(&["action".to_string(), "arcade".to_string()][..]));
 
     // 2. `/v1/updates` backfills updated tags into `origins.json`.
     ok(cli(&prefix, &origin, &["store", "updates"]));
-    assert_eq!(store.origin("dev.example.taggame").unwrap().tags, ["puzzle", "retro"]);
+    assert_eq!(store.origin("dev.example.taggame").unwrap().tags.as_deref(), Some(&["puzzle".to_string(), "retro".to_string()][..]));
 
     // 3. An older mirror omitting `tags` on `/v1/updates` must not erase saved tags.
     *updates_mode.lock().unwrap() = "omit";
     ok(cli(&prefix, &origin, &["store", "updates"]));
-    assert_eq!(store.origin("dev.example.taggame").unwrap().tags, ["puzzle", "retro"]);
+    assert_eq!(store.origin("dev.example.taggame").unwrap().tags.as_deref(), Some(&["puzzle".to_string(), "retro".to_string()][..]));
 
-    // 4. Explicit `"tags": []` on `/v1/updates` clears saved tags.
+    // 4. Explicit `"tags": []` on `/v1/updates` clears saved tags to `Some([])`.
     *updates_mode.lock().unwrap() = "clear";
     ok(cli(&prefix, &origin, &["store", "updates"]));
-    assert!(store.origin("dev.example.taggame").unwrap().tags.is_empty());
+    assert_eq!(store.origin("dev.example.taggame").unwrap().tags, Some(Vec::new()));
 
     // 5. `list_services_catalog` queries `kind=service` (no category/platform) and sorts by Fame descending.
     let _env_guard = ENV_LOCK.lock().unwrap();

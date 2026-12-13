@@ -614,15 +614,19 @@ impl Storefront {
         }
         let (games_platform, apps_platform) = (self.games_platform, self.apps_platform);
         for (row, (column, saved)) in self.rows.iter().zip(self.cols.iter_mut().zip(saved.cols)) {
-            if row.kind.has_platforms() {
-                let platform = if row.kind == RowKind::Games { games_platform } else { apps_platform };
+            if row.kind.uses_catalog() {
+                let platform = match row.kind {
+                    RowKind::Games => games_platform,
+                    RowKind::Apps => apps_platform,
+                    _ => PlatformFilter::All,
+                };
                 self.catalog_cols.insert(CatalogKey { kind: row.kind, platform }, saved);
             }
             *column = saved.min(row.slots().saturating_sub(1));
         }
         self.tab = saved.tab.min(self.rows.len().saturating_sub(1));
         self.bar_focused = saved.bar_focused && self.shown().is_some_and(|row| row.kind.has_platforms());
-        if self.shown().is_some_and(|row| row.kind.has_platforms()) && !matches!(self.home, Load::Loading) {
+        if self.shown().is_some_and(|row| row.kind.uses_catalog()) && !matches!(self.home, Load::Loading) {
             self.ensure_active_catalog(false);
         }
         if let Some(search) = saved.search {
@@ -1540,7 +1544,8 @@ impl Storefront {
         let cards = self.effective_platform_cards(featured, kind, platform);
         self.rows[pos].cards = cards;
         let slots = self.rows[pos].slots();
-        let saved_col = self.catalog_cols.get(&CatalogKey { kind, platform }).copied().unwrap_or(0);
+        let key = CatalogKey { kind, platform };
+        let saved_col = self.catalog_cols.get(&key).copied().unwrap_or(0);
         let next_col = old_repo
             .as_ref()
             .and_then(|repo| (0..slots).find(|&c| self.rows[pos].card(c).is_some_and(|g| &g.repo == repo)))
@@ -1548,8 +1553,8 @@ impl Storefront {
         if let Some(col) = self.cols.get_mut(pos) {
             *col = next_col;
         }
-        if slots > 0 {
-            self.catalog_cols.insert(CatalogKey { kind, platform }, next_col);
+        if slots > 0 && self.catalog.get(&key).is_some_and(|e| matches!(e.state, Load::Ready(_))) {
+            self.catalog_cols.insert(key, next_col);
         }
     }
 
@@ -1591,7 +1596,9 @@ impl Storefront {
         for (row, &col) in self.rows.iter().zip(&self.cols) {
             if row.kind.uses_catalog() && row.slots() > 0 {
                 let key = CatalogKey { kind: row.kind, platform: self.platform_for(row.kind) };
-                self.catalog_cols.insert(key, col);
+                if self.catalog.get(&key).is_some_and(|e| matches!(e.state, Load::Ready(_))) {
+                    self.catalog_cols.insert(key, col);
+                }
             }
         }
         self.tab = shown.and_then(|kind| self.rows.iter().position(|r| r.kind == kind)).unwrap_or(0);
@@ -3329,5 +3336,32 @@ mod tests {
             ["cat-svc-1", "cat-svc-page2", "cat-svc-2", "cat-svc-3", "cat-svc-4", "cat-svc-5"]
         );
         assert_eq!(s.focused().unwrap().repo, "cat-svc-5");
+
+        // Restoring ReturnStore on Services must refetch the Services catalog and restore its remembered slot (5).
+        let saved = serde_json::to_vec(&s.return_state()).unwrap();
+        let mut restored = front();
+        restored.restore_state(serde_json::from_slice(&saved).unwrap());
+        assert_eq!(restored.shown().unwrap().kind, RowKind::Services);
+        assert!(matches!(restored.catalog.get(&svc_key).map(|e| &e.state), Some(Load::Loading)));
+        let restored_seq = restored.catalog_seq;
+        restored.send.send(Done::Catalog {
+            seq: restored_seq,
+            key: svc_key,
+            append: false,
+            result: Ok(store::CatalogPage {
+                gizlets: vec![
+                    serde_json::from_value(make("cat-svc-1", "service", None, 1000)).unwrap(),
+                    serde_json::from_value(make("cat-svc-page2", "service", None, 750)).unwrap(),
+                    serde_json::from_value(make("cat-svc-2", "service", None, 400)).unwrap(),
+                    serde_json::from_value(make("cat-svc-3", "service", None, 100)).unwrap(),
+                    serde_json::from_value(make("cat-svc-4", "service", None, 50)).unwrap(),
+                    serde_json::from_value(make("cat-svc-5", "service", None, 10)).unwrap(),
+                ],
+                next_cursors: vec![None],
+            }),
+        }).unwrap();
+        let _ = restored.poll();
+        assert_eq!(restored.col(), 5);
+        assert_eq!(restored.focused().unwrap().repo, "cat-svc-5");
     }
 }

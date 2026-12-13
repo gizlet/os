@@ -724,8 +724,10 @@ pub struct Origin {
     pub repo: String,
     pub category: Option<String>,
     /// Canonical tags from the Store (`origins.json`), used for offline Library/Services tag filtering.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
+    /// `None` means Store tag metadata is absent (pre-tags install or older mirror); `Some(vec![])`
+    /// means the Store authoritatively reports no tags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
     /// GitHub's id for `repo` when installed, which update checks send.
     #[serde(default)]
     pub repository_id: Option<u64>,
@@ -1340,8 +1342,8 @@ impl Store {
         // What a newer launcher recorded about it stays, for that launcher.
         let previous = self.origin_for_kind(library, id, source.kind).filter(|o| o.repo == repo);
         let tags = match source.tags {
-            Some(tags) => tags.to_vec(),
-            None => previous.as_ref().map(|o| o.tags.clone()).unwrap_or_default(),
+            Some(tags) => Some(tags.to_vec()),
+            None => previous.as_ref().and_then(|o| o.tags.clone()),
         };
         let origin = Origin {
             repo: repo.into(),
@@ -1457,7 +1459,7 @@ impl Store {
             let origin = Origin {
                 repo: rt.repo.clone(),
                 category: None,
-                tags: Vec::new(),
+                tags: None,
                 repository_id: rt.repository_id.or_else(|| previous.as_ref().and_then(|o| o.repository_id)),
                 version: rt.version.clone(),
                 tag,
@@ -1584,7 +1586,7 @@ impl Store {
                 Some(Origin {
                     repo: source.repo.into(),
                     category: previous.as_ref().and_then(|o| o.category.clone()),
-                    tags: previous.as_ref().map(|o| o.tags.clone()).unwrap_or_default(),
+                    tags: previous.as_ref().and_then(|o| o.tags.clone()),
                     repository_id: Some(source.repository_id),
                     version: source.version.into(),
                     tag: format!("v{}", source.version),
@@ -1867,8 +1869,7 @@ impl Store {
             tags: origin
                 .tags
                 .clone()
-                .or_else(|| previous.as_ref().map(|o| o.tags.clone()))
-                .unwrap_or_default(),
+                .or_else(|| previous.as_ref().and_then(|o| o.tags.clone())),
             repository_id: origin.repository_id,
             version: origin.version.clone(),
             tag: origin.tag.clone().filter(|tag| !tag.is_empty()).unwrap_or_else(|| format!("v{}", origin.version)),
@@ -1963,8 +1964,8 @@ impl Store {
                         changed = true;
                     }
                     if let Some(tags) = &update.tags {
-                        if origin.tags != *tags {
-                            origin.tags.clone_from(tags);
+                        if origin.tags.as_ref() != Some(tags) {
+                            origin.tags = Some(tags.clone());
                             changed = true;
                         }
                     }
@@ -2759,7 +2760,7 @@ mod tests {
         store.install_file_from(&library, &pkg, &mine).unwrap();
         let origin = store.origin(id).unwrap();
         assert_eq!((origin.repo.as_str(), origin.repository_id, origin.channel, origin.category.as_deref()), ("gizlet.io/me/hello", Some(1_000_000_000_001), Channel::Dev, Some("games")));
-        assert_eq!(origin.tags, ["arcade"]);
+        assert_eq!(origin.tags.as_deref(), Some(&["arcade".to_string()][..]));
         // What does not describe the package changes nothing.
         for bad in [
             FileOrigin { version: "9.9.9".into(), ..mine.clone() },
@@ -3007,7 +3008,7 @@ mod tests {
         let origin = |channel| Origin {
             repo: "github.com/a/b".into(),
             category: Some("game".into()),
-            tags: vec!["action".into()],
+            tags: Some(vec!["action".into()]),
             repository_id: Some(42),
             version: "0.2.3-dev.41".into(),
             tag: "v0.2.3-dev.41".into(),
@@ -3370,17 +3371,17 @@ mod tests {
             channel: Some("stable".into()),
         };
         store.install_file_from(&library, &pkg, &with_tags).unwrap();
-        assert_eq!(store.origin(id).unwrap().tags, ["puzzle", "retro"]);
+        assert_eq!(store.origin(id).unwrap().tags.as_deref(), Some(&["puzzle".to_string(), "retro".to_string()][..]));
 
         // Re-sending from a client that omits `tags` keeps the recorded tags for the same repo.
         let without_tags = FileOrigin { tags: None, ..with_tags.clone() };
         store.install_file_from(&library, &pkg, &without_tags).unwrap();
-        assert_eq!(store.origin(id).unwrap().tags, ["puzzle", "retro"]);
+        assert_eq!(store.origin(id).unwrap().tags.as_deref(), Some(&["puzzle".to_string(), "retro".to_string()][..]));
 
-        // Explicitly sending an empty tag list clears them.
+        // Explicitly sending an empty tag list clears them to `Some([])` (distinct from `None`).
         let cleared = FileOrigin { tags: Some(Vec::new()), ..with_tags };
         store.install_file_from(&library, &pkg, &cleared).unwrap();
-        assert!(store.origin(id).unwrap().tags.is_empty());
+        assert_eq!(store.origin(id).unwrap().tags, Some(Vec::new()));
 
         let _ = fs::remove_dir_all(&dir);
     }

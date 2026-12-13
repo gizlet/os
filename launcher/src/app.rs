@@ -4600,8 +4600,8 @@ impl App {
         }
         let origin = self.store.origins.get(package.id());
         let raw: &[String] = origin
-            .filter(|o| !o.tags.is_empty())
-            .map_or(package.manifest.tags.as_slice(), |o| o.tags.as_slice());
+            .and_then(|o| o.tags.as_deref())
+            .unwrap_or(package.manifest.tags.as_slice());
         let mut mask = 0u32;
         for tag in raw {
             if let Some(bit) = tag_index(tag, kind) {
@@ -10792,6 +10792,36 @@ mod tests {
         app.store_offer_for("github.com/gizlet/runtime-new", &runtime_summary, Offer::Install(gizlet_launcher::store::Channel::Stable));
         assert!(app.dialog.is_none());
         assert_eq!(app.store.last_install_kind, Some(apps::Kind::Runtime));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn package_tag_mask_honors_explicitly_cleared_store_tags_over_manifest_tags() {
+        let prefix = test_prefix("cleared-store-tags");
+        install_app(&prefix, "dev.example.tagged");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.apps[0].manifest.tags = vec!["puzzle".into()];
+
+        let puzzle_bit = 1u32 << tag_index("puzzle", apps::Kind::App).unwrap();
+        let action_bit = 1u32 << tag_index("action", apps::Kind::App).unwrap();
+        // 1. Sideloaded (no Origin): falls back to manifest.tags.
+        assert_eq!(app.package_tag_mask(&app.apps[0]), puzzle_bit);
+
+        // 2. Store origin without tag metadata (`tags: None`, e.g. pre-tags install): falls back to manifest.tags.
+        app.store.origins.insert(
+            "dev.example.tagged".into(),
+            gizlet_launcher::store::Origin { repo: "github.com/gizlet/tagged".into(), tags: None, ..Default::default() },
+        );
+        assert_eq!(app.package_tag_mask(&app.apps[0]), puzzle_bit);
+
+        // 3. Store origin with authoritative tags overrides manifest.tags.
+        app.store.origins.get_mut("dev.example.tagged").unwrap().tags = Some(vec!["action".into()]);
+        assert_eq!(app.package_tag_mask(&app.apps[0]), action_bit);
+
+        // 4. Store origin with explicitly cleared tags (`Some([])`) does NOT fall back to manifest.tags.
+        app.store.origins.get_mut("dev.example.tagged").unwrap().tags = Some(Vec::new());
+        assert_eq!(app.package_tag_mask(&app.apps[0]), 0);
 
         let _ = std::fs::remove_dir_all(prefix);
     }
