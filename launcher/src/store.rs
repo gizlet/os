@@ -627,6 +627,8 @@ pub struct Offer {
     pub name: String,
     pub kind: String,
     pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
     pub version: String,
     pub tag: String,
     pub package: Package,
@@ -646,6 +648,8 @@ pub struct UpdateStatus {
     pub tag: Option<String>,
     pub kind: Option<String>,
     pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
     pub name: Option<String>,
@@ -719,6 +723,9 @@ impl UpdateStatus {
 pub struct Origin {
     pub repo: String,
     pub category: Option<String>,
+    /// Canonical tags from the Store (`origins.json`), used for offline Library/Services tag filtering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// GitHub's id for `repo` when installed, which update checks send.
     #[serde(default)]
     pub repository_id: Option<u64>,
@@ -758,6 +765,7 @@ fn install_stamp(library: &Library, id: &str) -> Option<String> {
 struct Source<'a> {
     repo: &'a str,
     category: Option<&'a str>,
+    tags: Option<&'a [String]>,
     repository_id: Option<u64>,
     id: &'a str,
     kind: Kind,
@@ -789,6 +797,8 @@ pub struct FileOrigin {
     pub repo: String,
     #[serde(default)]
     pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub repository_id: Option<u64>,
     pub version: String,
@@ -985,6 +995,22 @@ impl Store {
         platform: Option<&str>,
         cursors: Option<&[Option<String>]>,
     ) -> Result<CatalogPage, Error> {
+        self.list_catalog_kind("app", Some(category), platform, cursors)
+    }
+
+    /// Listed background services fetched concurrently across all compatible targets
+    /// and merged in cumulative Fame order.
+    pub fn list_services_catalog(&self, cursors: Option<&[Option<String>]>) -> Result<CatalogPage, Error> {
+        self.list_catalog_kind("service", None, None, cursors)
+    }
+
+    fn list_catalog_kind(
+        &self,
+        kind: &str,
+        category: Option<&str>,
+        platform: Option<&str>,
+        cursors: Option<&[Option<String>]>,
+    ) -> Result<CatalogPage, Error> {
         #[derive(Deserialize)]
         struct Page {
             gizlets: Vec<Summary>,
@@ -993,7 +1019,12 @@ impl Store {
         }
         let api = self.api();
         let targets = apps::device_targets();
-        let encoded_category = encode(category);
+        let encoded_kind = encode(kind);
+        let category_param = category
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!("&category={}", encode(c)))
+            .unwrap_or_default();
         let platform_param = platform
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1021,7 +1052,7 @@ impl Store {
             };
             indices.push(i);
             urls.push(format!(
-                "{api}/v1/gizlets?{}&kind=app&category={encoded_category}{platform_param}&limit=48{cursor_param}",
+                "{api}/v1/gizlets?{}&kind={encoded_kind}{category_param}{platform_param}&limit=48{cursor_param}",
                 Store::query(target),
             ));
         }
@@ -1154,6 +1185,7 @@ impl Store {
         let source = Source {
             repo: &offer.repo,
             category: offer.category.as_deref(),
+            tags: offer.tags.as_deref(),
             repository_id: offer.repository_id,
             id: &offer.id,
             kind,
@@ -1177,6 +1209,7 @@ impl Store {
         let source = Source {
             repo: &offer.repo,
             category: offer.category.as_deref(),
+            tags: offer.tags.as_deref(),
             repository_id: offer.repository_id,
             id: &offer.id,
             kind,
@@ -1210,6 +1243,7 @@ impl Store {
         let source = Source {
             repo: &update.repo,
             category: update.category.as_deref(),
+            tags: update.tags.as_deref(),
             repository_id,
             id: &update.id,
             kind,
@@ -1304,16 +1338,21 @@ impl Store {
         }
         progress(Progress::Installing);
         // What a newer launcher recorded about it stays, for that launcher.
-        let kept = self.origin_for_kind(library, id, source.kind).filter(|o| o.repo == repo).map(|o| o.other).unwrap_or_default();
+        let previous = self.origin_for_kind(library, id, source.kind).filter(|o| o.repo == repo);
+        let tags = match source.tags {
+            Some(tags) => tags.to_vec(),
+            None => previous.as_ref().map(|o| o.tags.clone()).unwrap_or_default(),
+        };
         let origin = Origin {
             repo: repo.into(),
             category: source.category.map(str::to_owned),
+            tags,
             repository_id: source.repository_id,
             version: source.version.into(),
             tag: source.tag.into(),
             sha256: sha256.clone(),
             channel: source.channel,
-            other: kept,
+            other: previous.map(|o| o.other).unwrap_or_default(),
         };
         let installed = self.install_recorded(library, id, source.kind, Some(origin), || library.install_as(&file, id, source.kind).map_err(Error::Other));
         let _ = fs::remove_file(&file);
@@ -1418,6 +1457,7 @@ impl Store {
             let origin = Origin {
                 repo: rt.repo.clone(),
                 category: None,
+                tags: Vec::new(),
                 repository_id: rt.repository_id.or_else(|| previous.as_ref().and_then(|o| o.repository_id)),
                 version: rt.version.clone(),
                 tag,
@@ -1544,6 +1584,7 @@ impl Store {
                 Some(Origin {
                     repo: source.repo.into(),
                     category: previous.as_ref().and_then(|o| o.category.clone()),
+                    tags: previous.as_ref().map(|o| o.tags.clone()).unwrap_or_default(),
                     repository_id: Some(source.repository_id),
                     version: source.version.into(),
                     tag: format!("v{}", source.version),
@@ -1823,6 +1864,11 @@ impl Store {
         let record = Origin {
             repo: origin.repo.clone(),
             category: origin.category.clone().or_else(|| previous.as_ref().and_then(|o| o.category.clone())),
+            tags: origin
+                .tags
+                .clone()
+                .or_else(|| previous.as_ref().map(|o| o.tags.clone()))
+                .unwrap_or_default(),
             repository_id: origin.repository_id,
             version: origin.version.clone(),
             tag: origin.tag.clone().filter(|tag| !tag.is_empty()).unwrap_or_else(|| format!("v{}", origin.version)),
@@ -1907,13 +1953,21 @@ impl Store {
         let mut current = self.origins();
         let mut changed = false;
         for update in &statuses {
-            if !matches!(update.status.as_str(), "current" | "update") || update.category.is_none() {
+            if !matches!(update.status.as_str(), "current" | "update") {
                 continue;
             }
             if let Some(origin) = current.get_mut(&update.id) {
-                if Some(&*origin) == origins.get(&update.id) && origin.repo == update.repo && origin.category != update.category {
-                    origin.category.clone_from(&update.category);
-                    changed = true;
+                if Some(&*origin) == origins.get(&update.id) && origin.repo == update.repo {
+                    if update.category.is_some() && origin.category != update.category {
+                        origin.category.clone_from(&update.category);
+                        changed = true;
+                    }
+                    if let Some(tags) = &update.tags {
+                        if origin.tags != *tags {
+                            origin.tags.clone_from(tags);
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -2699,12 +2753,13 @@ mod tests {
         assert_eq!((origin.tag, origin.sha256), (format!("v{version}"), sha256.clone()));
         // Another repository's release, on dev, replaces it and its record.
         let mine = FileOrigin {
-            repo: "gizlet.io/me/hello".into(), category: Some("games".into()), repository_id: Some(1_000_000_000_001), version: version.clone(),
+            repo: "gizlet.io/me/hello".into(), category: Some("games".into()), tags: Some(vec!["arcade".into()]), repository_id: Some(1_000_000_000_001), version: version.clone(),
             tag: Some(format!("v{version}")), sha256: sha256.clone(), channel: Some("dev".into()),
         };
         store.install_file_from(&library, &pkg, &mine).unwrap();
         let origin = store.origin(id).unwrap();
         assert_eq!((origin.repo.as_str(), origin.repository_id, origin.channel, origin.category.as_deref()), ("gizlet.io/me/hello", Some(1_000_000_000_001), Channel::Dev, Some("games")));
+        assert_eq!(origin.tags, ["arcade"]);
         // What does not describe the package changes nothing.
         for bad in [
             FileOrigin { version: "9.9.9".into(), ..mine.clone() },
@@ -2952,6 +3007,7 @@ mod tests {
         let origin = |channel| Origin {
             repo: "github.com/a/b".into(),
             category: Some("game".into()),
+            tags: vec!["action".into()],
             repository_id: Some(42),
             version: "0.2.3-dev.41".into(),
             tag: "v0.2.3-dev.41".into(),
@@ -3041,7 +3097,7 @@ mod tests {
         let origin = Origin { repo: "github.com/a/b".into(), repository_id: Some(7), version: "0.1.0".into(), tag: "v0.1.0".into(), sha256: "0".repeat(64), channel: Channel::Dev, ..Origin::default() };
         store.set_origin(id, Some(origin)).unwrap();
         // Found on stable, then the gizlet was switched to dev before the update took the lock.
-        let source = Source { repo: "github.com/a/b", category: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
+        let source = Source { repo: "github.com/a/b", category: None, tags: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
         let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()) };
         let error = store.install_package(&library, source, &package, &mut |_| {}).unwrap_err();
         assert!(error.to_string().contains("now follows the dev channel"), "{error}");
@@ -3060,7 +3116,7 @@ mod tests {
         let id = "dev.example.hello";
         library.install(&package(&dir, &manifest(id, &apps::device_target()), &[])).unwrap();
         let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()) };
-        let update = Source { repo: "github.com/a/b", category: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
+        let update = Source { repo: "github.com/a/b", category: None, tags: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
         let origin = |repo: &str, repository_id| Origin { repo: repo.into(), repository_id, version: "0.1.0".into(), tag: "v0.1.0".into(), sha256: "0".repeat(64), ..Origin::default() };
         // Another repository's copy, a new repository at the same path, and a file each took its place.
         for replaced in [Some(origin("github.com/c/d", Some(9))), Some(origin("github.com/a/b", Some(8))), None] {
@@ -3264,5 +3320,68 @@ mod tests {
         assert!(!done.has_more());
         let more = CatalogPage { gizlets: Vec::new(), next_cursors: vec![None, Some("48".into())] };
         assert!(more.has_more());
+    }
+
+    #[test]
+    fn offer_and_update_tags_distinguish_absent_from_empty_and_preserve_on_file_reinstall() {
+        use crate::apps::tests::{manifest, package, temp};
+
+        let offer_without_tags: Offer = serde_json::from_str(r#"{
+            "repo": "github.com/gizlet/game", "repository_id": 10, "id": "dev.example.game",
+            "name": "Game", "kind": "app", "category": "game", "version": "1.0.0", "tag": "v1.0.0",
+            "package": { "file": "game.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": 100, "sha256": null, "url": null }
+        }"#).unwrap();
+        assert_eq!(offer_without_tags.tags, None);
+
+        let offer_with_tags: Offer = serde_json::from_str(r#"{
+            "repo": "github.com/gizlet/game", "repository_id": 10, "id": "dev.example.game",
+            "name": "Game", "kind": "app", "category": "game", "tags": ["action", "retro"], "version": "1.0.0", "tag": "v1.0.0",
+            "package": { "file": "game.gzl", "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": 100, "sha256": null, "url": null }
+        }"#).unwrap();
+        assert_eq!(offer_with_tags.tags.as_deref(), Some(&["action".to_string(), "retro".to_string()][..]));
+
+        let update_absent: UpdateStatus = serde_json::from_str(r#"{
+            "repo": "github.com/gizlet/game", "repository_id": 10, "id": "dev.example.game",
+            "installed": "1.0.0", "status": "current"
+        }"#).unwrap();
+        assert_eq!(update_absent.tags, None);
+
+        let update_empty: UpdateStatus = serde_json::from_str(r#"{
+            "repo": "github.com/gizlet/game", "repository_id": 10, "id": "dev.example.game",
+            "installed": "1.0.0", "status": "current", "tags": []
+        }"#).unwrap();
+        assert_eq!(update_empty.tags, Some(Vec::new()));
+
+        let dir = temp("store-tags-preserve");
+        let library = Library::new(dir.join("prefix"));
+        let store = Store::with_api(&library, "http://127.0.0.1:9");
+        let id = "dev.example.tagged";
+        let pkg = package(&dir, &manifest(id, &apps::device_target()), &[]);
+        let sha256 = sha256_hex(&fs::read(&pkg).unwrap());
+        let version = apps::package_manifest(&pkg).unwrap().version;
+        let with_tags = FileOrigin {
+            repo: "github.com/gizlet/tagged".into(),
+            category: Some("game".into()),
+            tags: Some(vec!["puzzle".into(), "retro".into()]),
+            repository_id: Some(7),
+            version: version.clone(),
+            tag: Some(format!("v{version}")),
+            sha256: sha256.clone(),
+            channel: Some("stable".into()),
+        };
+        store.install_file_from(&library, &pkg, &with_tags).unwrap();
+        assert_eq!(store.origin(id).unwrap().tags, ["puzzle", "retro"]);
+
+        // Re-sending from a client that omits `tags` keeps the recorded tags for the same repo.
+        let without_tags = FileOrigin { tags: None, ..with_tags.clone() };
+        store.install_file_from(&library, &pkg, &without_tags).unwrap();
+        assert_eq!(store.origin(id).unwrap().tags, ["puzzle", "retro"]);
+
+        // Explicitly sending an empty tag list clears them.
+        let cleared = FileOrigin { tags: Some(Vec::new()), ..with_tags };
+        store.install_file_from(&library, &pkg, &cleared).unwrap();
+        assert!(store.origin(id).unwrap().tags.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

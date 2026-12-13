@@ -1,9 +1,9 @@
-//! Home, the Games, Apps and Services 3D carousels, and kids mode's Home.
+//! Home (recent apps 3D carousel + centered Dock) and kids mode's Home.
 
 use super::chrome::{self, MARGIN};
 use super::tile::Tile;
 use super::{approach, Ui};
-use crate::app::{App, HomeButton, HomeRow, KidsButton, Page, PlatformFilter, CAROUSEL_JUMP};
+use crate::app::{App, HomeButton, HomeRow, KidsButton, CAROUSEL_JUMP};
 use crate::i18n::T;
 use rayui::ffi::Color;
 use rayui::icons;
@@ -63,8 +63,7 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
     let pal = p.colors();
     if p.fonts.has_phosphor() {
         let (glyph, color) = match button {
-            HomeButton::Games => ('\u{e26e}', pal.primary),
-            HomeButton::Apps => ('\u{e464}', pal.primary),
+            HomeButton::Library => ('\u{e464}', pal.primary),
             HomeButton::Services => ('\u{e610}', pal.on_surface_variant),
             HomeButton::Store => ('\u{e470}', pal.warning),
             HomeButton::Settings => ('\u{e272}', pal.on_surface_variant),
@@ -74,8 +73,7 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
         p.phosphor(glyph, cx, cy, size * 1.15, Weight::Bold, color);
     } else {
         match button {
-            HomeButton::Games => icons::gamepad(p, cx, cy, size, pal.primary, hole),
-            HomeButton::Apps => icons::grid(p, cx, cy, size * 0.9, pal.primary),
+            HomeButton::Library => icons::grid(p, cx, cy, size * 0.9, pal.primary),
             HomeButton::Services => icons::chip(p, cx, cy, size * 0.9, pal.on_surface_variant, hole),
             HomeButton::Store => icons::bag(p, cx, cy, size, pal.warning, hole),
             HomeButton::Settings => icons::gear(p, cx, cy, size, pal.on_surface_variant, hole),
@@ -85,7 +83,7 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
     }
 }
 
-/// Home's hints: L/R fast-jump when >4 favorites, X reorder when >1, Y details, A open. On
+/// Home's hints: L/R fast-jump when >4 slots, Y details on app cards, A open. On
 /// the banner of the gizlets that need an update, B to put it away and A to update them, which Up reaches.
 fn tile_hints(p: &mut Painter, app: &App, count: usize) {
     let mut hints = Vec::with_capacity(4);
@@ -101,10 +99,9 @@ fn tile_hints(p: &mut Painter, app: &App, count: usize) {
             if count > CAROUSEL_JUMP {
                 hints.push(("L/R", app.t(T::ChangePage)));
             }
-            if count >= 2 {
-                hints.push(("X", app.t(T::Reorder)));
+            if !app.home_is_view_all() {
+                hints.push(("Y", app.t(T::StoreDetails)));
             }
-            hints.push(("Y", app.t(T::StoreDetails)));
             hints.push(("A", app.t(T::Open)));
         }
         _ => {
@@ -118,28 +115,34 @@ fn tile_hints(p: &mut Painter, app: &App, count: usize) {
     chrome::hints(p, app, &hints);
 }
 
-/// Home: compact `184²` SquareIcon 3D carousel for favorites with Dock focus yield,
-/// unified 32 lu title, and 6 spring-lifted Dock buttons along the bottom, 7 with Now Playing.
+/// Home: compact `184²` SquareIcon 3D carousel for recent apps (up to 8 + View All card)
+/// with Dock focus yield, unified 32 lu title, and 5 centered spring-lifted Dock buttons
+/// (6 with Now Playing).
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     chrome::brand(p, app);
     chrome::status(p, app);
     let on_tiles = app.home_row == HomeRow::Tiles;
     let on_buttons = app.home_row == HomeRow::Buttons;
-    let favorites = app.favorites();
+    let slots = app.home_slot_count();
+    let total = app.home_packages().len();
     let width = p.w - MARGIN * 2.0;
     let bottom = p.h - chrome::BOTTOM_H;
     let mut heading_end = MARGIN;
 
-    let yield_target = if on_tiles && !favorites.is_empty() { 0.0 } else { 1.0 };
+    let yield_target = if on_tiles && slots > 0 { 0.0 } else { 1.0 };
     ui.dock_yield = approach(ui.dock_yield, yield_target, 16.0, dt);
 
     let launch_zoom = app.launch_progress();
-    if favorites.is_empty() {
-        empty_card(p, app, T::NoFavorites, T::NoFavoritesBody, icons::gamepad);
+    if slots == 0 {
+        empty_card(p, app, T::NoInstalledApps, T::NoInstalledAppsBody, icons::gamepad);
     } else {
-        let selected = app.home_tile.min(favorites.len() - 1);
-        let heading = format!("{}  ·  {} / {}", app.t(T::Favorites), selected + 1, favorites.len());
+        let selected = app.home_tile.min(slots - 1);
+        let heading = if app.home_is_view_all() {
+            T::AllLibrary.fmt(app.lang(), &[&total.to_string()])
+        } else {
+            format!("{}  ·  {} / {}", app.t(T::Recent), selected + 1, total)
+        };
         p.text_mid(&heading, MARGIN, 102.0, 21.0, Weight::Bold, pal.on_surface_variant);
         heading_end = MARGIN + p.measure(&heading, 21.0, Weight::Bold);
 
@@ -147,9 +150,16 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         ui.carousel.draw_with_fx(p, app, pop, ui.dock_yield, launch_zoom);
 
         if on_tiles {
-            let package = favorites[selected];
-            let name = p.fit(package.manifest.name_for(app.lang_code()), width, 32.0, Weight::Display);
-            p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
+            if app.home_is_view_all() {
+                let name = p.fit(app.t(T::ViewAll), width, 32.0, Weight::Display);
+                p.text_center(&name, p.w * 0.5, bottom - 154.0, 32.0, Weight::Display, pal.on_surface);
+                let sub = T::ViewAllCaption.fmt(app.lang(), &[&total.to_string()]);
+                let sub = p.fit(&sub, width, 18.0, Weight::Regular);
+                p.text_center(&sub, p.w * 0.5, bottom - 122.0, 18.0, Weight::Regular, pal.on_surface_variant);
+            } else if let Some(package) = app.home_package_at(selected) {
+                let name = p.fit(package.manifest.name_for(app.lang_code()), width, 32.0, Weight::Display);
+                p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
+            }
         }
     }
     let dock = app.dock();
@@ -165,18 +175,24 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
     }
 
-    // The Dock, 6 buttons or 7 with Now Playing, with 1.14x magnetic spring lift + 4v focus ring
-    // sheen. Lifts and pops follow the buttons, not their places, which Now Playing moves.
-    let dock_margin = 44.0;
-    let gap = 10.0;
-    let cell = (p.w - dock_margin * 2.0 - gap * (dock.len() - 1) as f32) / dock.len() as f32;
-    let pop = ui.button_pop.update((1, focused_button as usize), dt);
+    // Centered compact Dock: 5 buttons (6 with Now Playing) at fixed 60 lu side + 26 lu gap
+    // centered on `p.w * 0.5` (clamped gracefully on narrow screens), with 1.14x spring lift.
     let base_side = 60.0f32;
+    let max_span = (p.w - 64.0).max(base_side);
+    let n = dock.len() as f32;
+    let step = if dock.len() > 1 {
+        ((max_span - base_side) / (n - 1.0)).min(base_side + 26.0)
+    } else {
+        0.0
+    };
+    let row_w = base_side + step * (n - 1.0);
+    let start_cx = p.w * 0.5 - row_w * 0.5 + base_side * 0.5;
+    let pop = ui.button_pop.update((1, focused_button as usize), dt);
     let fill = pal.surface;
     let base_icon = 30.0f32;
     let dock_mask = ui.tiles.get(base_side as usize);
     for (index, button) in dock.iter().enumerate() {
-        let center = dock_margin + index as f32 * (cell + gap) + cell * 0.5;
+        let center = start_cx + index as f32 * step;
         let focused = on_buttons && app.home_button == index;
         let lift_target = if focused { 1.0 } else { 0.0 };
         let slot = *button as usize;
@@ -208,7 +224,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
     inbox_banner(p, app, heading_end);
     needs_update_banner(p, app, heading_end);
-    tile_hints(p, app, favorites.len());
+    tile_hints(p, app, slots);
 }
 
 /// The installed gizlets that need an update to run without root, beside the favorites'
@@ -368,7 +384,7 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 }
 
-fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, f32, f32, f32, Color, Color)) {
+pub(super) fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, f32, f32, f32, Color, Color)) {
     let pal = p.colors();
     let Metrics { tiles_y: y, tile, .. } = metrics(p);
     let card_h = tile.max(220.0);
@@ -384,112 +400,6 @@ fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, 
     for (i, line) in lines.iter().take(2).enumerate() {
         p.text_center(line, x + w / 2.0, mid + 62.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
     }
-}
-
-fn platform_tabs(p: &mut Painter, app: &App, filter: PlatformFilter, y: f32) {
-    const CHIP_H: f32 = 36.0;
-    let pal = p.colors();
-    let hole = mix(pal.background_bottom, pal.background_top, 0.5);
-    let cy = y + CHIP_H / 2.0;
-    let (lg, rg) = (chrome::glyph(app, "L").to_string(), chrome::glyph(app, "R").to_string());
-    let (lw, rw) = (icons::pill_width(p, &lg, 24.0), icons::pill_width(p, &rg, 24.0));
-    let left = MARGIN + lw + 14.0;
-    let right = p.w - MARGIN - rw - 14.0;
-    let labels: Vec<&'static str> = PlatformFilter::ALL.iter().map(|f| app.t(f.label())).collect();
-    let widths: Vec<f32> = labels.iter().map(|l| (p.measure(l, 19.0, Weight::Bold) + 26.0).min(right - left)).collect();
-    let gap = 6.0;
-    let selected = PlatformFilter::ALL.iter().position(|f| *f == filter).unwrap_or(0);
-    let end = widths[..=selected].iter().sum::<f32>() + gap * selected as f32;
-    let mut x = left - (end - (right - left)).max(0.0);
-    p.push_clip(rayui::geom::Rect::new(left, y, right - left, CHIP_H));
-    for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
-        let on = index == selected;
-        if on {
-            p.rect(x, y + 2.0, width, CHIP_H - 4.0, (CHIP_H - 4.0) / 2.0, pal.on_surface);
-        }
-        let label = p.fit(label, width - 20.0, 19.0, Weight::Bold);
-        p.text_center(&label, x + width / 2.0, cy, 19.0, Weight::Bold, if on { pal.background_bottom } else { pal.on_surface_variant });
-        x += width + gap;
-    }
-    p.pop_clip();
-    let first = selected == 0;
-    let last = selected + 1 == PlatformFilter::ALL.len();
-    icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 24.0, alpha(pal.on_surface_variant, if first { 0.35 } else { 0.9 }), hole);
-    icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 24.0, alpha(pal.on_surface_variant, if last { 0.35 } else { 0.9 }), hole);
-}
-
-pub fn grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let page = app.page();
-    let services = page == Page::Services;
-    let games = page == Page::Games;
-    let platform_filter = app.platform_filter(page);
-    let pal = p.colors();
-    let title = match page {
-        Page::Games => T::Games,
-        Page::Services => T::Services,
-        _ => T::Apps,
-    };
-    chrome::page_title(p, app.t(title));
-    chrome::status(p, app);
-    if let Some(filter) = platform_filter {
-        platform_tabs(p, app, filter, chrome::TOP_H - 6.0);
-    }
-    let count = app.grid_packages().count();
-    let tiles_y = metrics(p).tiles_y;
-    if count == 0 {
-        match (services, &app.services.list) {
-            (true, None) => {
-                icons::spinner(p, p.w / 2.0, tiles_y + 80.0, 18.0, 4.0, pal.primary);
-                p.text_center(app.t(T::ServicesReading), p.w / 2.0, tiles_y + 142.0, 26.0, Weight::Display, pal.on_surface);
-            }
-            (true, Some(Err(error))) => {
-                p.text_center(app.t(T::ServicesUnavailable), p.w / 2.0, tiles_y + 80.0, 26.0, Weight::Display, pal.on_surface);
-                for (index, line) in p.wrap(error, p.w - MARGIN * 2.0, 21.0, Weight::Regular).iter().take(4).enumerate() {
-                    p.text_center(line, p.w / 2.0, tiles_y + 125.0 + index as f32 * 26.0, 21.0, Weight::Regular, pal.on_surface_variant);
-                }
-            }
-            (true, _) => empty_card(p, app, T::NoServices, T::NoServicesBody, icons::chip),
-            _ if games && platform_filter != Some(PlatformFilter::All) => {
-                empty_card(p, app, T::NoGamesForPlatform, T::NoGamesForPlatformBody, icons::gamepad);
-            }
-            _ if page == Page::Apps && platform_filter != Some(PlatformFilter::All) => {
-                empty_card(p, app, T::NoAppsForPlatform, T::NoAppsForPlatformBody, icons::gamepad);
-            }
-            _ if games => empty_card(p, app, T::NoGames, T::CategoryEmptyBody, icons::gamepad),
-            _ => empty_card(p, app, T::EmptyTitle, T::EmptyBody, icons::gamepad),
-        }
-        let mut hints = vec![("B", app.t(T::Back))];
-        if platform_filter.is_some() {
-            hints.push(("L/R", app.t(T::FilterPlatform)));
-        }
-        chrome::hints(p, app, &hints);
-        return;
-    }
-
-    let title_str = app.t(title);
-    let focused = app.grid_tile.min(count - 1);
-    let count_label = format!("{} / {count}", focused + 1);
-    let counter_x = MARGIN + p.measure(title_str, 34.0, Weight::Display) + 14.0;
-    let counter_w = p.measure(&count_label, 18.0, Weight::Bold) + 22.0;
-    p.rect(counter_x, 31.0, counter_w, 30.0, 15.0, pal.surface);
-    p.text_center(&count_label, counter_x + counter_w / 2.0, 46.0, 18.0, Weight::Bold, pal.on_surface_variant);
-
-    let pop = ui.tile_pop.update((if services { 21 } else { 20 }, focused), dt);
-    ui.carousel.draw_with_fx(p, app, pop, 0.0, app.launch_progress());
-
-    let starred = app.grid_packages().nth(focused).is_some_and(|package| app.starred(package.id()));
-    let mut hints = vec![("B", app.t(T::Back))];
-    if platform_filter.is_some() {
-        hints.push(("L/R", app.t(T::FilterPlatform)));
-    } else if count > CAROUSEL_JUMP {
-        hints.push(("L/R", app.t(T::ChangePage)));
-    }
-    hints.extend([
-        ("Y", app.t(T::StoreDetails)),
-        ("X", app.t(if starred { T::Unstar } else { T::Star })),
-        ("A", app.t(if services { T::StoreManage } else { T::Open })),
-    ]);
-    chrome::hints(p, app, &hints);
 }
 
 pub(super) fn scroll_indicator(p: &Painter, top: f32, view: f32, scroll: f32, total: f32) {

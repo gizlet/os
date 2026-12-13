@@ -105,6 +105,11 @@ impl RowKind {
         matches!(self, Self::Games | Self::Apps)
     }
 
+    /// Whether this tab fetches a Fame-sorted paginated catalog from `GET /api/v1/gizlets`.
+    pub fn uses_catalog(self) -> bool {
+        matches!(self, Self::Games | Self::Apps | Self::Services)
+    }
+
     /// The `category=` query parameter for `GET /api/v1/gizlets` on platform-filtered tabs.
     pub fn api_category(self) -> Option<&'static str> {
         match self {
@@ -927,9 +932,9 @@ impl Storefront {
         kind.has_platforms().then(|| self.platform_for(kind))
     }
 
-    /// Render status of the active `Games` or `Apps` platform bucket.
+    /// Render status of the active catalog tab (`Games`, `Apps`, or `Services`).
     pub fn active_catalog_status(&self) -> CatalogStatus<'_> {
-        let Some(row) = self.shown().filter(|r| r.kind.has_platforms()) else {
+        let Some(row) = self.shown().filter(|r| r.kind.uses_catalog()) else {
             return CatalogStatus::Ready { offline_fallback: false };
         };
         let key = CatalogKey { kind: row.kind, platform: self.platform_for(row.kind) };
@@ -952,26 +957,26 @@ impl Storefront {
         }
     }
 
-    /// True while the active platform bucket is showing an offline `featured.json` fallback.
+    /// True while the active catalog tab is showing an offline `featured.json` fallback.
     pub fn active_catalog_offline_fallback(&self) -> bool {
         matches!(self.active_catalog_status(), CatalogStatus::Ready { offline_fallback: true })
     }
 
-    /// True while the active platform bucket is loading another page of results.
+    /// True while the active catalog tab is loading another page of results.
     pub fn active_catalog_loading_more(&self) -> bool {
-        let Some(row) = self.shown().filter(|r| r.kind.has_platforms()) else { return false };
+        let Some(row) = self.shown().filter(|r| r.kind.uses_catalog()) else { return false };
         let key = CatalogKey { kind: row.kind, platform: self.platform_for(row.kind) };
         self.catalog.get(&key).is_some_and(|entry| entry.loading_more)
     }
 
-    /// Re-fetches the currently shown `(Games | Apps, platform)` bucket.
+    /// Re-fetches the currently shown catalog tab (`Games`, `Apps`, or `Services`).
     pub fn retry_active_catalog(&mut self) {
         self.ensure_active_catalog(true);
     }
 
-    /// Ensures the active `Games` or `Apps` platform bucket is populated and fresh.
+    /// Ensures the active `Games`, `Apps`, or `Services` catalog bucket is populated and fresh.
     fn ensure_active_catalog(&mut self, force: bool) {
-        let Some(row) = self.shown().filter(|r| r.kind.has_platforms()) else { return };
+        let Some(row) = self.shown().filter(|r| r.kind.uses_catalog()) else { return };
         let kind = row.kind;
         let platform = self.platform_for(kind);
         let key = CatalogKey { kind, platform };
@@ -1002,19 +1007,22 @@ impl Storefront {
         }
         self.in_flight_catalog.insert(key);
         let seq = self.catalog_seq;
-        let Some(category) = kind.api_category() else { return };
+        let category = kind.api_category();
         let slug = platform.api_slug();
         self.spawn(move |store| Done::Catalog {
             seq,
             key,
             append: false,
-            result: store.list_catalog(category, slug, None),
+            result: match category {
+                Some(category) => store.list_catalog(category, slug, None),
+                None => store.list_services_catalog(None),
+            },
         });
     }
 
-    /// Triggers pagination when focus reaches the last two rows of a platform catalog.
+    /// Triggers pagination when focus reaches the last two rows of a catalog tab.
     fn maybe_load_more(&mut self, columns: usize) {
-        let Some(row) = self.shown().filter(|r| r.kind.has_platforms()) else { return };
+        let Some(row) = self.shown().filter(|r| r.kind.uses_catalog()) else { return };
         let kind = row.kind;
         let platform = self.platform_for(kind);
         let key = CatalogKey { kind, platform };
@@ -1038,13 +1046,16 @@ impl Storefront {
         let cursors = entry.next_cursors.clone();
         self.in_flight_catalog.insert(key);
         let seq = self.catalog_seq;
-        let Some(category) = kind.api_category() else { return };
+        let category = kind.api_category();
         let slug = platform.api_slug();
         self.spawn(move |store| Done::Catalog {
             seq,
             key,
             append: true,
-            result: store.list_catalog(category, slug, Some(&cursors)),
+            result: match category {
+                Some(category) => store.list_catalog(category, slug, Some(&cursors)),
+                None => store.list_services_catalog(Some(&cursors)),
+            },
         });
     }
 
@@ -1554,10 +1565,9 @@ impl Storefront {
                 let cards = match kind {
                     RowKind::Featured => featured_cards(featured),
                     RowKind::Updates => updates.clone(),
-                    RowKind::Games | RowKind::Apps => {
+                    RowKind::Games | RowKind::Apps | RowKind::Services => {
                         self.effective_platform_cards(featured, kind, self.platform_for(kind))
                     }
-                    RowKind::Services => category_cards(featured, kind),
                 };
                 Row { kind, cards }
             }).collect(),
@@ -1566,7 +1576,7 @@ impl Storefront {
         // Each tab keeps focus on the same gizlet, else on the saved slot for its platform.
         self.cols = self.rows.iter().map(|row| {
             let slots = row.slots();
-            let fallback = if row.kind.has_platforms() {
+            let fallback = if row.kind.uses_catalog() {
                 let key = CatalogKey { kind: row.kind, platform: self.platform_for(row.kind) };
                 self.catalog_cols.get(&key).copied()
             } else {
@@ -1579,7 +1589,7 @@ impl Storefront {
             same.unwrap_or_else(|| fallback.unwrap_or(*col).min(slots.saturating_sub(1)))
         }).collect();
         for (row, &col) in self.rows.iter().zip(&self.cols) {
-            if row.kind.has_platforms() && row.slots() > 0 {
+            if row.kind.uses_catalog() && row.slots() > 0 {
                 let key = CatalogKey { kind: row.kind, platform: self.platform_for(row.kind) };
                 self.catalog_cols.insert(key, col);
             }
@@ -1771,10 +1781,11 @@ impl Storefront {
         }
         let kind = self.rows[self.tab].kind;
         let has_platforms = kind.has_platforms();
+        let uses_catalog = kind.uses_catalog();
         let before = (self.tab, self.active_platform(), self.bar_focused, self.col());
         match action {
             Action::L | Action::R => {
-                if has_platforms && self.rows[self.tab].slots() > 0 {
+                if uses_catalog && self.rows[self.tab].slots() > 0 {
                     let key = CatalogKey { kind, platform: self.platform_for(kind) };
                     self.catalog_cols.insert(key, self.cols[self.tab]);
                 }
@@ -1784,7 +1795,8 @@ impl Storefront {
                 };
                 if !self.rows[self.tab].kind.has_platforms() {
                     self.bar_focused = false;
-                } else {
+                }
+                if self.rows[self.tab].kind.uses_catalog() {
                     self.ensure_active_catalog(false);
                 }
             }
@@ -1811,7 +1823,7 @@ impl Storefront {
                 } else if slots > 0 {
                     let cols = if kind == RowKind::Featured { slots } else { columns };
                     self.cols[self.tab] = grid_step_by(self.cols[self.tab], slots, action, cols, cols);
-                    if has_platforms {
+                    if uses_catalog {
                         let key = CatalogKey { kind, platform: self.platform_for(kind) };
                         self.catalog_cols.insert(key, self.cols[self.tab]);
                         self.maybe_load_more(columns);
@@ -2215,12 +2227,15 @@ fn featured_cards(featured: &Featured) -> Vec<Summary> {
     distinct(featured.hero.iter().chain(picks))
 }
 
-/// A category: its own section's gizlets in order, then any other listed
-/// gizlet of that category, so none is missing when a section is.
+/// A category: its own section's gizlets plus any other listed gizlet of that
+/// category from `featured`, deduplicated and ranked in cumulative Fame order
+/// so offline fallback matches the live `/v1/gizlets` ordering.
 fn category_cards(featured: &Featured, kind: RowKind) -> Vec<Summary> {
     let section = featured.sections.iter().filter(|s| Some(s.id.as_str()) == kind.section()).flat_map(|s| &s.gizlets);
     let listed = featured.hero.iter().chain(featured.sections.iter().flat_map(|s| &s.gizlets));
-    distinct(section.chain(listed.filter(|g| !g.is_runtime() && RowKind::of(g) == kind)))
+    let mut out = distinct(section.chain(listed.filter(|g| !g.is_runtime() && RowKind::of(g) == kind)));
+    store::sort_by_fame(&mut out);
+    out
 }
 
 /// Offline / initial-seed slice of `featured` for one `(Games | Apps, PlatformFilter)`.
@@ -3223,5 +3238,96 @@ mod tests {
         assert_eq!(from_legacy.games_platform, PlatformFilter::All);
         assert_eq!(from_legacy.apps_platform, PlatformFilter::All);
         assert!(!from_legacy.bar_focused);
+    }
+
+    #[test]
+    fn services_tab_uses_fame_catalog_and_offline_fallback_sorts_by_fame() {
+        let mut s = front();
+        s.set_clock(100.0);
+        let make = |repo: &str, kind: &str, cat: Option<&str>, fame: u64| {
+            serde_json::json!({
+                "repo": repo, "id": format!("dev.example.{repo}"), "name": repo,
+                "kind": kind, "category": cat, "fame": fame,
+            })
+        };
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
+            "sections": [
+                { "id": "games", "title": "Games", "gizlets": [
+                    make("low-game", "app", Some("game"), 10),
+                    make("top-game", "app", Some("game"), 500),
+                    make("mid-game", "app", Some("game"), 120),
+                ] },
+                { "id": "services", "title": "Services", "gizlets": [
+                    make("svc-low", "service", None, 20),
+                    make("svc-top", "service", None, 900),
+                    make("svc-mid", "service", None, 300),
+                ] },
+            ]
+        })).unwrap());
+        s.rebuild();
+
+        // Switch to Games -> offline fallback sorts cached cards by Fame descending.
+        s.move_home(Action::R, STORE_COLUMNS);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Games);
+        let game_repos: Vec<&str> = s.shown().unwrap().cards.iter().map(|g| g.repo.as_str()).collect();
+        assert_eq!(game_repos, ["top-game", "mid-game", "low-game"]);
+
+        // Switch to Services (Apps -> Services): uses paginated Fame catalog with PlatformFilter::All.
+        s.move_home(Action::R, STORE_COLUMNS);
+        s.move_home(Action::R, STORE_COLUMNS);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Services);
+        assert_eq!(s.active_platform(), None);
+        assert!(RowKind::Services.uses_catalog());
+        let svc_key = CatalogKey { kind: RowKind::Services, platform: PlatformFilter::All };
+        assert!(matches!(s.catalog.get(&svc_key).map(|e| &e.state), Some(Load::Loading)));
+        let svc_fallback: Vec<&str> = s.shown().unwrap().cards.iter().map(|g| g.repo.as_str()).collect();
+        assert_eq!(svc_fallback, ["svc-top", "svc-mid", "svc-low"]);
+
+        // Offline catalog failure keeps the Fame-sorted featured fallback and marks offline_fallback.
+        let seq = s.catalog_seq;
+        s.send.send(Done::Catalog { seq, key: svc_key, append: false, result: Err(Error::Offline) }).unwrap();
+        let _ = s.poll();
+        assert_eq!(s.active_catalog_status(), CatalogStatus::Ready { offline_fallback: true });
+        assert_eq!(s.shown().unwrap().cards.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["svc-top", "svc-mid", "svc-low"]);
+
+        // Deliver page 1 and page 2 of the Services Fame catalog and verify combined Fame order.
+        s.send.send(Done::Catalog {
+            seq,
+            key: svc_key,
+            append: false,
+            result: Ok(store::CatalogPage {
+                gizlets: vec![
+                    serde_json::from_value(make("cat-svc-1", "service", None, 1000)).unwrap(),
+                    serde_json::from_value(make("cat-svc-2", "service", None, 400)).unwrap(),
+                    serde_json::from_value(make("cat-svc-3", "service", None, 100)).unwrap(),
+                    serde_json::from_value(make("cat-svc-4", "service", None, 50)).unwrap(),
+                    serde_json::from_value(make("cat-svc-5", "service", None, 10)).unwrap(),
+                ],
+                next_cursors: vec![Some("48".into())],
+            }),
+        }).unwrap();
+        let _ = s.poll();
+        assert_eq!(s.active_catalog_status(), CatalogStatus::Ready { offline_fallback: false });
+        assert_eq!(s.shown().unwrap().cards.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["cat-svc-1", "cat-svc-2", "cat-svc-3", "cat-svc-4", "cat-svc-5"]);
+
+        // Move to row 1 (slot 4) to trigger pagination load_more, then append a higher-Fame service.
+        s.move_home(Action::Down, STORE_COLUMNS);
+        assert_eq!(s.focused().unwrap().repo, "cat-svc-5");
+        assert!(s.active_catalog_loading_more());
+        s.send.send(Done::Catalog {
+            seq,
+            key: svc_key,
+            append: true,
+            result: Ok(store::CatalogPage {
+                gizlets: vec![serde_json::from_value(make("cat-svc-page2", "service", None, 750)).unwrap()],
+                next_cursors: vec![None],
+            }),
+        }).unwrap();
+        let _ = s.poll();
+        assert_eq!(
+            s.shown().unwrap().cards.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(),
+            ["cat-svc-1", "cat-svc-page2", "cat-svc-2", "cat-svc-3", "cat-svc-4", "cat-svc-5"]
+        );
+        assert_eq!(s.focused().unwrap().repo, "cat-svc-5");
     }
 }

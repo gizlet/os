@@ -1,21 +1,15 @@
-//! Unified 3D Carousel for Home Favorites, Kids Mode, and the installed library
-//! pages (`Page::Home`, `Page::Kids`, `Page::Games`, `Page::Apps`, `Page::Services`).
+//! Unified 3D Carousel for Home recent apps (up to 8 + 9th-slot "View All" card)
+//! and Kids Mode (`Page::Home`, `Page::Kids`).
 //!
-//! Supports two card geometries:
-//! - `CardKind::SquareIcon` (`184×184 lu`, `s = 1.0`, no text inside FBO so font
-//!   changes never invalidate it): used by `Page::Home` and `Page::Kids`.
-//! - `CardKind::TallLibrary` (`220×280 lu`, per-bucket font generation): used by
-//!   `Page::Games`, `Page::Apps`, and `Page::Services`.
-//!
-//! Reuses `rayui`'s `Places::shelf()`, `Theme::motion` springs, depth-less
-//! Color-only FBOs with 20-slot cross-page LRU, `MAX_BAKES_PER_FRAME = 2`,
-//! specular foil sheen (`turned_quads_foil`), and Cover Flow stage floor
-//! reflections (`turned_reflection`).
+//! Uses `CardKind::SquareIcon` (`184×184 lu`, `s = 1.0`), `rayui`'s `Places::shelf()`,
+//! `Theme::motion` springs, depth-less Color-only FBOs with 20-slot LRU,
+//! `MAX_BAKES_PER_FRAME = 2`, specular foil sheen (`turned_quads_foil`), and Cover Flow
+//! stage floor reflections (`turned_reflection`).
 
 use super::art::ArtCache;
-use super::chrome::{BOTTOM_H, MARGIN, TOP_H};
+use super::chrome::{BOTTOM_H, TOP_H};
 use super::initial_font_size;
-use crate::app::{App, CarouselMove, Page};
+use crate::app::{App, CarouselMove, Page, HOME_RECENT_LIMIT};
 use crate::apps::{App as Package, Kind};
 use crate::i18n::T;
 use gizlet_launcher::services::{self, Service};
@@ -32,30 +26,25 @@ use std::hash::{Hash, Hasher};
 const WHITE: Color = rgb(0xffffff);
 const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 };
 
-const TALL_W: f32 = 220.0;
-const TALL_H: f32 = 280.0;
 const SQUARE_W: f32 = 184.0;
 const SQUARE_H: f32 = 184.0;
 
 const CARD_PAD: f32 = 12.0;
-const TALL_RADIUS: f32 = 18.0;
 const SQUARE_RADIUS: f32 = 30.0;
-const CAPTION_H: f32 = 82.0;
 const ENTRANCE_FADE: f32 = 0.25;
 const VISIBLE_CUTOFF: f32 = 2.95;
 const MAX_BAKES_PER_FRAME: u32 = 2;
+const VIEW_ALL_CARD_ID: Id = 0x5649_4557_414c_4c01;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CardKind {
     SquareIcon,
-    TallLibrary,
 }
 
 impl CardKind {
     fn dims(self) -> (f32, f32, f32) {
         match self {
             CardKind::SquareIcon => (SQUARE_W, SQUARE_H, SQUARE_RADIUS),
-            CardKind::TallLibrary => (TALL_W, TALL_H, TALL_RADIUS),
         }
     }
 }
@@ -63,8 +52,22 @@ impl CardKind {
 pub(super) fn page_card_kind(page: Page) -> Option<CardKind> {
     match page {
         Page::Home | Page::Kids => Some(CardKind::SquareIcon),
-        Page::Games | Page::Apps | Page::Services => Some(CardKind::TallLibrary),
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Slot<'a> {
+    Package(&'a Package),
+    ViewAll { total: usize },
+}
+
+impl Slot<'_> {
+    fn id(self) -> Id {
+        match self {
+            Slot::Package(pkg) => card_id(pkg.id()),
+            Slot::ViewAll { .. } => VIEW_ALL_CARD_ID,
+        }
     }
 }
 
@@ -210,9 +213,6 @@ pub(super) struct FocusAnchor {
 pub(super) struct LibraryCarousel {
     home: PageState,
     kids: PageState,
-    games: PageState,
-    apps: PageState,
-    services: PageState,
     last_page: Option<(Page, usize)>,
     pending_bakes: bool,
     pub focus_anchor: Option<FocusAnchor>,
@@ -223,9 +223,6 @@ fn owner_id(page: Page) -> Id {
     match page {
         Page::Home => 0x484f_4d45_0000_0004,
         Page::Kids => 0x4b49_4453_0000_0005,
-        Page::Games => 0x4741_4d45_5300_0001,
-        Page::Apps => 0x4150_5053_0000_0002,
-        Page::Services => 0x5345_5256_0000_0003,
         _ => 0x4c49_4200_0000_0000,
     }
 }
@@ -275,7 +272,6 @@ fn ease_out_cubic(t: f32) -> f32 {
 struct Stage {
     mid_x: f32,
     mid_y: f32,
-    caption_top: f32,
     s: f32,
     card_w: f32,
     card_h: f32,
@@ -293,22 +289,6 @@ fn stage_metrics(p: &Painter, page: Page) -> Stage {
             Stage {
                 mid_x: p.w * 0.5,
                 mid_y: top + stage_h * 0.5 - 4.0,
-                caption_top: bottom,
-                s,
-                card_w: SQUARE_W,
-                card_h: SQUARE_H,
-                radius: SQUARE_RADIUS,
-            }
-        }
-        Page::Kids => {
-            let top = TOP_H + 14.0;
-            let bottom = p.h - BOTTOM_H - 196.0;
-            let stage_h = (bottom - top).max(160.0);
-            let s = (stage_h / (SQUARE_H * CAROUSEL_ROOM)).clamp(0.65, 1.0);
-            Stage {
-                mid_x: p.w * 0.5,
-                mid_y: top + stage_h * 0.5,
-                caption_top: bottom,
                 s,
                 card_w: SQUARE_W,
                 card_h: SQUARE_H,
@@ -316,18 +296,17 @@ fn stage_metrics(p: &Painter, page: Page) -> Stage {
             }
         }
         _ => {
-            let top = if matches!(page, Page::Games | Page::Apps) { TOP_H + 34.0 } else { TOP_H + 2.0 };
-            let caption_top = p.h - BOTTOM_H - CAPTION_H;
-            let stage_h = (caption_top - top).max(160.0);
-            let s = (stage_h / (TALL_H * CAROUSEL_ROOM)).clamp(0.5, 1.0);
+            let top = TOP_H + 14.0;
+            let bottom = p.h - BOTTOM_H - 196.0;
+            let stage_h = (bottom - top).max(160.0);
+            let s = (stage_h / (SQUARE_H * CAROUSEL_ROOM)).clamp(0.65, 1.0);
             Stage {
                 mid_x: p.w * 0.5,
                 mid_y: top + stage_h * 0.5,
-                caption_top,
                 s,
-                card_w: TALL_W,
-                card_h: TALL_H,
-                radius: TALL_RADIUS,
+                card_w: SQUARE_W,
+                card_h: SQUARE_H,
+                radius: SQUARE_RADIUS,
             }
         }
     }
@@ -377,20 +356,25 @@ pub(super) fn service_state_info(app: &App, service: &Service, pal: &ColorScheme
     }
 }
 
-fn packages_for(app: &App, page: Page) -> Vec<&Package> {
+fn slots_for(app: &App, page: Page) -> Vec<Slot<'_>> {
     match page {
-        Page::Home => app.favorites(),
-        Page::Kids => app.kids_apps(),
-        Page::Games | Page::Apps | Page::Services => app.grid_packages().collect(),
+        Page::Home => {
+            let pkgs = app.home_packages();
+            if pkgs.len() > HOME_RECENT_LIMIT {
+                let mut out: Vec<Slot<'_>> = pkgs[..HOME_RECENT_LIMIT].iter().map(Slot::Package).collect();
+                out.push(Slot::ViewAll { total: pkgs.len() });
+                out
+            } else {
+                pkgs.iter().map(Slot::Package).collect()
+            }
+        }
+        Page::Kids => app.kids_apps().into_iter().map(Slot::Package).collect(),
         _ => Vec::new(),
     }
 }
 
-fn selected_for(app: &App, page: Page) -> usize {
-    match page {
-        Page::Home | Page::Kids => app.home_tile,
-        _ => app.grid_tile,
-    }
+fn selected_for(app: &App, _page: Page) -> usize {
+    app.home_tile
 }
 
 impl LibraryCarousel {
@@ -398,9 +382,6 @@ impl LibraryCarousel {
         match page {
             Page::Home => Some(&self.home),
             Page::Kids => Some(&self.kids),
-            Page::Games => Some(&self.games),
-            Page::Apps => Some(&self.apps),
-            Page::Services => Some(&self.services),
             _ => None,
         }
     }
@@ -409,9 +390,6 @@ impl LibraryCarousel {
         match page {
             Page::Home => Some(&mut self.home),
             Page::Kids => Some(&mut self.kids),
-            Page::Games => Some(&mut self.games),
-            Page::Apps => Some(&mut self.apps),
-            Page::Services => Some(&mut self.services),
             _ => None,
         }
     }
@@ -424,8 +402,8 @@ impl LibraryCarousel {
     /// `±2` text prewarming without prewarming off-screen entries).
     pub fn visible_indices(&self, app: &App) -> Vec<usize> {
         let page = app.page();
-        let packages = packages_for(app, page);
-        let count = packages.len();
+        let slots = slots_for(app, page);
+        let count = slots.len();
         if count == 0 {
             return Vec::new();
         }
@@ -448,7 +426,7 @@ impl LibraryCarousel {
     /// Runs strictly BEFORE `BeginDrawing()`:
     /// - handles page transitions and queued 1D carousel turns
     /// - steps `pos` and `swing` springs
-    /// - requests/prefetches async icons for visible, nearby, and top-5 library cards
+    /// - requests/prefetches async icons for visible, nearby, and first-8 library cards
     /// - pre-bakes at most `MAX_BAKES_PER_FRAME = 2` dirty visible card FBOs (center first!)
     /// Returns the number of FBOs baked this frame for `FrameLog v2`.
     pub fn prepare_frame(&mut self, p: &mut Painter, app: &mut App, art: &mut ArtCache, dt: f32) -> u32 {
@@ -461,8 +439,8 @@ impl LibraryCarousel {
             return 0;
         };
 
-        let packages = packages_for(app, page);
-        let count = packages.len();
+        let slots = slots_for(app, page);
+        let count = slots.len();
         let prev = self.last_page;
         self.last_page = Some((page, depth));
         if count == 0 {
@@ -518,42 +496,25 @@ impl LibraryCarousel {
 
         // Low-priority prefetch for cards just outside the visible window (`|d| ∈ [2.95, 4.2)`).
         if count > shown.len() {
-            for (k, package) in packages.iter().enumerate() {
-                let d = card_distance(k, st.pos.value, count, wrap).abs();
-                if (VISIBLE_CUTOFF..4.2).contains(&d) {
-                    if let Some((path, stamp)) = package.icon_ref() {
-                        let _ = art.request_icon(path, stamp, false, app.time);
+            for (k, slot) in slots.iter().enumerate() {
+                if let Slot::Package(package) = *slot {
+                    let d = card_distance(k, st.pos.value, count, wrap).abs();
+                    if (VISIBLE_CUTOFF..4.2).contains(&d) {
+                        if let Some((path, stamp)) = package.icon_ref() {
+                            let _ = art.request_icon(path, stamp, false, app.time);
+                        }
                     }
                 }
             }
         }
 
-        // On Home, once per `apps_revision`, low-priority prefetch the first 5
-        // local icons of Games and Apps so opening those carousels hits 0 placeholder bakes.
+        // On Home, once per `apps_revision`, low-priority prefetch the first 8 local icons
+        // so opening `Page::Library` hits 0 placeholder bakes on the first two rows.
         if page == Page::Home && self.prewarmed_rev != app.apps_revision {
             self.prewarmed_rev = app.apps_revision;
-            let mut games_left = 5usize;
-            let mut apps_left = 5usize;
-            for pkg in &app.apps {
-                let cat = app.library_page(pkg);
-                let slot = match cat {
-                    Page::Games if games_left > 0 => {
-                        games_left -= 1;
-                        true
-                    }
-                    Page::Apps if apps_left > 0 => {
-                        apps_left -= 1;
-                        true
-                    }
-                    _ => false,
-                };
-                if slot {
-                    if let Some((path, stamp)) = pkg.icon_ref() {
-                        let _ = art.request_icon(path, stamp, false, app.time);
-                    }
-                }
-                if games_left == 0 && apps_left == 0 {
-                    break;
+            for pkg in app.apps.iter().take(HOME_RECENT_LIMIT) {
+                if let Some((path, stamp)) = pkg.icon_ref() {
+                    let _ = art.request_icon(path, stamp, false, app.time);
                 }
             }
         }
@@ -567,127 +528,104 @@ impl LibraryCarousel {
         let lang = app.lang_code();
         let mut bakes = 0u32;
 
-        // Precompute per-bucket font generations only for TallLibrary cards (SquareIcon has no text).
-        let tall_font_gens = if kind == CardKind::TallLibrary {
-            let px19 = (19.0 * px).round().max(1.0) as u32;
-            let px15 = (15.0 * px).round().max(1.0) as u32;
-            let px13 = (13.0 * px).round().max(1.0) as u32;
-            let px44 = (initial_font_size(114.0) * px).round().max(1.0) as u32;
-            (
-                p.fonts.bucket_generation(Weight::Bold, px19),
-                p.fonts.bucket_generation(Weight::Regular, px15),
-                p.fonts.bucket_generation(Weight::Bold, px13),
-                p.fonts.bucket_generation(Weight::Display, px44),
-            )
-        } else {
-            (0, 0, 0, 0)
-        };
-
         for &(k, _) in &bake_order {
-            let Some(&package) = packages.get(k) else { continue };
-            let icon_tex = package
-                .icon_ref()
-                .and_then(|(path, stamp)| art.request_icon(path, stamp, true, app.time));
-            let icon_tex_id = icon_tex.map_or(0, |t| t.id);
-            let starred = kind == CardKind::TallLibrary && app.starred(package.id());
-            let follows_dev = page != Page::Kids && app.follows_dev(package.id());
-            let needs_update = (page != Page::Kids && app.needs_update(package).is_some()).then(|| app.t(T::NeedsUpdate));
-            let service = (package.manifest.kind() == Kind::Service)
-                .then(|| app.installed_services().iter().find(|s| s.id() == package.id()))
-                .flatten();
-            let svc_info = service.map(|s| service_state_info(app, s, &pal));
-            let name = package.manifest.name_for(lang);
-            let footer_text = if kind == CardKind::TallLibrary {
-                match &svc_info {
-                    Some((_, _, label)) => label.clone(),
-                    None => format!("v{}", package.manifest.version),
-                }
-            } else {
-                String::new()
-            };
-            let base_rgb = package.manifest.rgb();
-            let base = base_rgb.map_or(pal.surface_variant, |[r, g, b]| Color { r, g, b, a: 255 });
-
-            let mut h = DefaultHasher::new();
-            (
-                kind as u8,
-                package.id(),
-                icon_tex_id,
-                starred,
-                follows_dev,
-                needs_update,
-                svc_info.as_ref().map(|(tag, _, _)| *tag),
-                base_rgb,
-                tw,
-                th,
-                px.to_bits(),
-            )
-                .hash(&mut h);
-            if kind == CardKind::TallLibrary {
-                (name, footer_text.as_str(), tall_font_gens.0, tall_font_gens.1).hash(&mut h);
-                if follows_dev || needs_update.is_some() {
-                    tall_font_gens.2.hash(&mut h);
-                }
-                if icon_tex_id == 0 {
-                    tall_font_gens.3.hash(&mut h);
-                }
-            } else {
-                // SquareIcon only uses fonts for a missing icon's initial letter or DEV badge.
-                if icon_tex_id == 0 {
-                    let px_init = (initial_font_size(124.0) * px).round().max(1.0) as u32;
-                    let initial = name.chars().next();
-                    (initial, p.fonts.bucket_generation(Weight::Display, px_init)).hash(&mut h);
-                }
-                if follows_dev || needs_update.is_some() {
-                    let px13 = (13.0 * px).round().max(1.0) as u32;
-                    p.fonts.bucket_generation(Weight::Bold, px13).hash(&mut h);
-                }
-            }
-            hash_colors(&pal, &mut h);
-            let sig = h.finish();
-
-            let cid = card_id(package.id());
-            let key = (owner, cid);
-            if p.has_cached_target(key, tw, th, sig) {
-                let _ = p.cached_target(key);
-                p.mark_target_prepared(key);
-                continue;
-            }
-            if bakes >= MAX_BAKES_PER_FRAME {
-                // Keep showing any existing version this frame and schedule remaining bakes next frame.
-                if p.cached_target(key).is_some() {
+            let Some(&slot) = slots.get(k) else { continue };
+            match slot {
+                Slot::ViewAll { total } => {
+                    let pill = T::AllLibrary.fmt(app.lang(), &[&total.to_string()]);
+                    let px18 = (18.0 * px).round().max(1.0) as u32;
+                    let font_gen = p.fonts.bucket_generation(Weight::Bold, px18);
+                    let mut h = DefaultHasher::new();
+                    (VIEW_ALL_CARD_ID, total, pill.as_str(), font_gen, tw, th, px.to_bits()).hash(&mut h);
+                    hash_colors(&pal, &mut h);
+                    let sig = h.finish();
+                    let key = (owner, VIEW_ALL_CARD_ID);
+                    if p.has_cached_target(key, tw, th, sig) {
+                        let _ = p.cached_target(key);
+                        p.mark_target_prepared(key);
+                        continue;
+                    }
+                    if bakes >= MAX_BAKES_PER_FRAME {
+                        if p.cached_target(key).is_some() {
+                            p.mark_target_prepared(key);
+                        }
+                        self.pending_bakes = true;
+                        continue;
+                    }
+                    p.paint_target_cached(key, tw, th, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
+                        paint_view_all_card(p, radius, &pill);
+                    });
                     p.mark_target_prepared(key);
+                    bakes += 1;
                 }
-                self.pending_bakes = true;
-                continue;
+                Slot::Package(package) => {
+                    let icon_tex = package
+                        .icon_ref()
+                        .and_then(|(path, stamp)| art.request_icon(path, stamp, true, app.time));
+                    let icon_tex_id = icon_tex.map_or(0, |t| t.id);
+                    let follows_dev = page != Page::Kids && app.follows_dev(package.id());
+                    let needs_update = (page != Page::Kids && app.needs_update(package).is_some()).then(|| app.t(T::NeedsUpdate));
+                    let name = package.manifest.name_for(lang);
+                    let base_rgb = package.manifest.rgb();
+                    let base = base_rgb.map_or(pal.surface_variant, |[r, g, b]| Color { r, g, b, a: 255 });
+
+                    let mut h = DefaultHasher::new();
+                    (
+                        kind as u8,
+                        package.id(),
+                        icon_tex_id,
+                        follows_dev,
+                        needs_update,
+                        base_rgb,
+                        tw,
+                        th,
+                        px.to_bits(),
+                    )
+                        .hash(&mut h);
+                    // SquareIcon only uses fonts for a missing icon's initial letter or DEV/NeedsUpdate badge.
+                    if icon_tex_id == 0 {
+                        let px_init = (initial_font_size(124.0) * px).round().max(1.0) as u32;
+                        let initial = name.chars().next();
+                        (initial, p.fonts.bucket_generation(Weight::Display, px_init)).hash(&mut h);
+                    }
+                    if follows_dev || needs_update.is_some() {
+                        let px13 = (13.0 * px).round().max(1.0) as u32;
+                        p.fonts.bucket_generation(Weight::Bold, px13).hash(&mut h);
+                    }
+                    hash_colors(&pal, &mut h);
+                    let sig = h.finish();
+
+                    let cid = slot.id();
+                    let key = (owner, cid);
+                    if p.has_cached_target(key, tw, th, sig) {
+                        let _ = p.cached_target(key);
+                        p.mark_target_prepared(key);
+                        continue;
+                    }
+                    if bakes >= MAX_BAKES_PER_FRAME {
+                        // Keep showing any existing version this frame and schedule remaining bakes next frame.
+                        if p.cached_target(key).is_some() {
+                            p.mark_target_prepared(key);
+                        }
+                        self.pending_bakes = true;
+                        continue;
+                    }
+                    p.paint_target_cached(key, tw, th, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
+                        paint_square_card(
+                            p,
+                            package,
+                            name,
+                            base,
+                            radius,
+                            icon_tex,
+                            follows_dev,
+                            needs_update,
+                        );
+                    });
+                    p.mark_target_prepared(key);
+                    bakes += 1;
+                }
             }
-            p.paint_target_cached(key, tw, th, Some(sig), (CARD_PAD, CARD_PAD), px, |p| match kind {
-                CardKind::SquareIcon => paint_square_card(
-                    p,
-                    package,
-                    name,
-                    base,
-                    radius,
-                    icon_tex,
-                    follows_dev,
-                    needs_update,
-                    svc_info.as_ref().map(|(_, dot, _)| *dot),
-                ),
-                CardKind::TallLibrary => paint_tall_card(
-                    p,
-                    package,
-                    name,
-                    &footer_text,
-                    base,
-                    icon_tex,
-                    starred,
-                    follows_dev,
-                    needs_update,
-                    svc_info.as_ref().map(|(_, dot, _)| *dot),
-                ),
-            });
-            p.mark_target_prepared(key);
-            bakes += 1;
         }
         bakes
     }
@@ -705,9 +643,11 @@ impl LibraryCarousel {
         launch_zoom: f32,
     ) {
         let page = app.page();
-        let Some(kind) = page_card_kind(page) else { return };
-        let packages = packages_for(app, page);
-        let count = packages.len();
+        if page_card_kind(page).is_none() {
+            return;
+        }
+        let slots = slots_for(app, page);
+        let count = slots.len();
         if count == 0 {
             self.focus_anchor = None;
             return;
@@ -720,8 +660,8 @@ impl LibraryCarousel {
         let shown = visible_cards(st.pos.value, count, wrap);
         let mut faces = Vec::with_capacity(shown.len());
         for &(k, d) in &shown {
-            let Some(&package) = packages.get(k) else { continue };
-            let cid = card_id(package.id());
+            let Some(&slot) = slots.get(k) else { continue };
+            let cid = slot.id();
             if let Some(tex) = p.take_prepared_target((owner, cid)) {
                 faces.push((k, tex, d));
             }
@@ -785,7 +725,7 @@ impl LibraryCarousel {
 
         p.turned_batch(|p| {
             // Stage-floor reflections first so closer cards layer naturally over reflections.
-            let refl_height_frac = if kind == CardKind::TallLibrary { 0.16 } else { 0.22 };
+            let refl_height_frac = 0.22;
             for &(_, tex, d) in &faces {
                 let (cx, _, _, k, opacity, angle, _) = card_transform(d);
                 let full_w = (stage.card_w + 2.0 * CARD_PAD) * k;
@@ -825,10 +765,13 @@ impl LibraryCarousel {
         if let Some(&(k, d)) = shown.iter().min_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) {
             let (cx, w, h, _, _, _, _) = card_transform(d);
             let card_rect = (cx - w * 0.5, stage.mid_y - h * 0.5, w, h);
-            let base = packages
-                .get(k)
-                .and_then(|pkg| pkg.manifest.rgb())
-                .map_or(pal.surface_variant, |[r, g, b]| Color { r, g, b, a: 255 });
+            let base = match slots.get(k) {
+                Some(Slot::Package(pkg)) => pkg
+                    .manifest
+                    .rgb()
+                    .map_or(pal.surface_variant, |[r, g, b]| Color { r, g, b, a: 255 }),
+                _ => pal.surface_variant,
+            };
             self.focus_anchor = Some(FocusAnchor { rect: card_rect, radius, base });
 
             let ring = (1.0 - 2.5 * d.abs()).clamp(0.0, 1.0) * (1.0 - dy) * (1.0 - lz);
@@ -850,14 +793,6 @@ impl LibraryCarousel {
                     );
                 }
                 p.opacity = before;
-            }
-        }
-
-        // 4. Bottom caption for library pages (Home/Kids draw their own unified 32 lu title).
-        if kind == CardKind::TallLibrary {
-            let focused_index = app.grid_tile.min(count - 1);
-            if let Some(&package) = packages.get(focused_index) {
-                draw_caption(p, app, page, package, stage.caption_top);
             }
         }
     }
@@ -890,9 +825,47 @@ pub(super) fn needs_update_badge(p: &mut Painter, label: &str, cx: f32, bottom: 
     p.text_center(&text, cx, by + bh * 0.5, size, Weight::Bold, WHITE);
 }
 
-/// Compact `184×184 lu` icon-only card for Home Favorites & Kids Mode:
+/// 9th-slot "View All" `184×184 lu` SquareIcon card on Home when `total > 8`:
+/// frosted 2×2 grid emblem + total count capsule, matching the 3D carousel's bevel & foil.
+fn paint_view_all_card(p: &mut Painter, radius: f32, pill: &str) {
+    let pal = p.colors();
+    let (w, h) = (SQUARE_W, SQUARE_H);
+    let top_tint = mix(pal.surface_variant, pal.primary, if pal.dark { 0.22 } else { 0.14 });
+    let bottom_tint = mix(pal.surface, pal.background_bottom, if pal.dark { 0.35 } else { 0.15 });
+    p.rect(0.0, 0.0, w, h, radius, top_tint);
+    p.gradient_v(0.0, radius, w, (h - radius * 2.0).max(1.0), top_tint, bottom_tint);
+    p.rect(0.0, h - radius * 2.0, w, radius * 2.0, radius, bottom_tint);
+
+    // 2×2 rounded-square grid emblem centered above the count capsule.
+    let tile = 26.0;
+    let gap = 10.0;
+    let grid_s = tile * 2.0 + gap;
+    let gx = (w - grid_s) * 0.5;
+    let gy = h * 0.40 - grid_s * 0.5;
+    for r in 0..2 {
+        for c in 0..2 {
+            let color = if r == 0 && c == 0 { pal.primary } else { alpha(pal.primary, 0.72) };
+            p.rect(gx + c as f32 * (tile + gap), gy + r as f32 * (tile + gap), tile, tile, 7.0, color);
+        }
+    }
+
+    // Total count capsule below the 2×2 emblem.
+    let pill_text = p.fit(pill, w - 40.0, 18.0, Weight::Bold);
+    let pw = (p.measure(&pill_text, 18.0, Weight::Bold) + 26.0).min(w - 28.0);
+    let ph = 32.0;
+    let (px, py) = ((w - pw) * 0.5, h * 0.74 - ph * 0.5);
+    p.rect(px, py, pw, ph, ph * 0.5, alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 }));
+    p.outline(px, py, pw, ph, ph * 0.5, 1.5, alpha(pal.primary, 0.55));
+    p.text_center(&pill_text, w * 0.5, py + ph * 0.5, 18.0, Weight::Bold, pal.primary);
+
+    // 1 px top glass bevel rim + crisp outer contour.
+    p.rect(radius * 0.85, 1.5, w - radius * 1.7, 1.5, 0.75, alpha(WHITE, 0.28));
+    p.outline(0.0, 0.0, w, h, radius, 1.5, alpha(pal.outline, 0.65));
+}
+
+/// Compact `184×184 lu` icon-only card for Home Recent & Kids Mode:
 /// crisp rounded background, 1 px top glass bevel rim, lossless `256²` icon,
-/// and optional DEV/service status indicator — zero text inside FBO.
+/// and optional DEV / Needs update badge.
 #[allow(clippy::too_many_arguments)]
 fn paint_square_card(
     p: &mut Painter,
@@ -903,7 +876,6 @@ fn paint_square_card(
     icon_tex: Option<rayui::ffi::Texture2D>,
     follows_dev: bool,
     needs_update: Option<&str>,
-    service_dot: Option<Color>,
 ) {
     let pal = p.colors();
     let (w, h) = (SQUARE_W, SQUARE_H);
@@ -954,148 +926,9 @@ fn paint_square_card(
         needs_update_badge(p, label, w * 0.5, h - 12.0, w - 24.0);
     }
 
-    // Top-right service running status dot.
-    if let Some(dot) = service_dot {
-        let (dx, dy) = (w - 20.0, 20.0);
-        p.circle(dx, dy, 8.5, alpha(BLACK, 0.4));
-        p.circle(dx, dy, 6.0, dot);
-    }
-
     // 1 px top glass bevel rim + crisp outer contour.
     p.rect(radius * 0.85, 1.5, w - radius * 1.7, 1.5, 0.75, alpha(WHITE, 0.28));
     p.outline(0.0, 0.0, w, h, radius, 1.5, alpha(pal.outline, 0.6));
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_tall_card(
-    p: &mut Painter,
-    package: &Package,
-    name: &str,
-    footer_text: &str,
-    base: Color,
-    icon_tex: Option<rayui::ffi::Texture2D>,
-    starred: bool,
-    follows_dev: bool,
-    needs_update: Option<&str>,
-    service_dot: Option<Color>,
-) {
-    let pal = p.colors();
-    let art_h = TALL_H * 0.75;
-    let foot_bg = mix(pal.surface, pal.background_bottom, 0.22);
-
-    // Top 75% artwork zone: rounded top corners with a smooth top-to-bottom sheen.
-    let top_tint = mix(base, WHITE, 0.10);
-    let bottom_tint = mix(base, BLACK, 0.15);
-    p.rect(0.0, 0.0, TALL_W, TALL_RADIUS * 2.0, TALL_RADIUS, top_tint);
-    p.gradient_v(0.0, TALL_RADIUS, TALL_W, art_h - TALL_RADIUS, top_tint, bottom_tint);
-
-    // Bottom 25% footer: square top meeting `art_h`, crisp rounded bottom corners.
-    p.rect(0.0, art_h, TALL_W, TALL_H - art_h, TALL_RADIUS, foot_bg);
-    p.rect(0.0, art_h, TALL_W, TALL_RADIUS, 0.0, foot_bg);
-
-    // Centered icon (async texture once decoded, else crisp frosted placeholder).
-    let (cx, cy) = (TALL_W * 0.5, art_h * 0.5);
-    if let Some(tex) = icon_tex {
-        let size = 126.0;
-        let (ix, iy) = (cx - size * 0.5, cy - size * 0.5);
-        p.shadow(ix, iy, size, size, size * 0.26, 8.0, 0.35);
-        p.texture(tex, ix, iy, size, size, WHITE);
-    } else {
-        let luma = 0.299 * base.r as f32 + 0.587 * base.g as f32 + 0.114 * base.b as f32;
-        let dark_bg = luma < 165.0;
-        let fg = if dark_bg { WHITE } else { pal.on_surface };
-        let glass_fill = if dark_bg { alpha(WHITE, 0.16) } else { alpha(BLACK, 0.06) };
-        let glass_line = if dark_bg { alpha(WHITE, 0.28) } else { alpha(BLACK, 0.14) };
-        let chip_inner = if dark_bg { mix(base, WHITE, 0.16) } else { mix(base, BLACK, 0.06) };
-        let box_s = 114.0;
-        let (bx, by) = (cx - box_s * 0.5, cy - box_s * 0.5);
-        p.rect(bx, by, box_s, box_s, 28.0, glass_fill);
-        p.outline(bx, by, box_s, box_s, 28.0, 1.5, glass_line);
-        if package.manifest.kind() == Kind::Service {
-            icons::chip(p, cx, cy, 56.0, fg, chip_inner);
-        } else {
-            let initial: String = name.chars().take(1).collect();
-            p.text_center(&initial, cx, cy, initial_font_size(box_s), Weight::Display, fg);
-        }
-    }
-
-    // Top-left DEV badge (baked into FBO).
-    if follows_dev {
-        let size = 13.0;
-        let h = 21.0;
-        let w = (p.measure("DEV", size, Weight::Bold) + 12.0).max(h);
-        let (bx, by) = (10.0, 10.0);
-        p.rect(bx - 1.0, by - 1.0, w + 2.0, h + 2.0, h * 0.5 + 1.0, alpha(BLACK, 0.35));
-        p.rect(bx, by, w, h, h * 0.5, rgb(0xff7a1a));
-        p.text_center("DEV", bx + w * 0.5, by + h * 0.5, size, Weight::Bold, WHITE);
-    }
-
-    // Top-right ★ star badge (baked into FBO).
-    if starred {
-        icons::star_badge(p, TALL_W - 22.0, 22.0, 11.0);
-    }
-
-    // Needs update at the artwork's bottom (baked into FBO).
-    if let Some(label) = needs_update {
-        needs_update_badge(p, label, TALL_W * 0.5, art_h - 10.0, TALL_W - 20.0);
-    }
-
-    // Bottom 25% footer: subtle separator, package name, and version / service status.
-    p.rect(0.0, art_h, TALL_W, 1.0, 0.0, alpha(pal.outline, 0.45));
-    let pad_x = 12.0;
-    let max_w = TALL_W - pad_x * 2.0;
-    let fitted_name = p.fit(name, max_w, 19.0, Weight::Bold);
-    p.text_mid(&fitted_name, pad_x, art_h + 24.0, 19.0, Weight::Bold, pal.on_surface);
-
-    let sub_y = art_h + 49.0;
-    if let Some(dot_color) = service_dot {
-        p.circle(pad_x + 4.5, sub_y, 4.5, dot_color);
-        let fitted_sub = p.fit(footer_text, max_w - 15.0, 15.0, Weight::Regular);
-        p.text_mid(&fitted_sub, pad_x + 15.0, sub_y, 15.0, Weight::Regular, pal.on_surface_variant);
-    } else {
-        let fitted_sub = p.fit(footer_text, max_w, 15.0, Weight::Regular);
-        p.text_mid(&fitted_sub, pad_x, sub_y, 15.0, Weight::Regular, pal.on_surface_variant);
-    }
-
-    // 1 px top glass bevel rim + crisp outer card contour.
-    p.rect(TALL_RADIUS, 1.5, TALL_W - TALL_RADIUS * 2.0, 1.5, 0.75, alpha(WHITE, 0.24));
-    p.outline(0.0, 0.0, TALL_W, TALL_H, TALL_RADIUS, 1.5, alpha(pal.outline, 0.6));
-}
-
-fn draw_caption(p: &mut Painter, app: &App, page: Page, package: &Package, caption_top: f32) {
-    let pal = p.colors();
-    let lang = app.lang_code();
-    let max_w = (p.w - MARGIN * 2.0).max(200.0);
-    let cx = p.w * 0.5;
-
-    let name = p.fit(package.manifest.name_for(lang), max_w, 26.0, Weight::Display);
-    p.text_center(&name, cx, caption_top + 22.0, 26.0, Weight::Display, pal.on_surface);
-
-    if page == Page::Services {
-        if let Some(service) = app.installed_services().iter().find(|s| s.id() == package.id()) {
-            let (_, dot, state_label) = service_state_info(app, service, &pal);
-            let meta = if service.boot {
-                format!("{state_label}  ·  {}  ·  v{}", app.t(T::ServiceAtBoot), package.manifest.version)
-            } else {
-                format!("{state_label}  ·  v{}", package.manifest.version)
-            };
-            let fitted = p.fit(&meta, max_w - 20.0, 19.0, Weight::Regular);
-            let text_w = p.measure(&fitted, 19.0, Weight::Regular);
-            let total_w = 14.0 + text_w;
-            let start_x = cx - total_w * 0.5;
-            let meta_y = caption_top + 54.0;
-            p.circle(start_x + 4.5, meta_y, 4.5, dot);
-            p.text_mid(&fitted, start_x + 14.0, meta_y, 19.0, Weight::Regular, pal.on_surface_variant);
-            return;
-        }
-    }
-
-    let meta = match package.manifest.description_for(lang) {
-        Some(desc) => format!("v{}  ·  {desc}", package.manifest.version),
-        None => format!("v{}", package.manifest.version),
-    };
-    let fitted = p.fit(&meta, max_w, 19.0, Weight::Regular);
-    p.text_center(&fitted, cx, caption_top + 54.0, 19.0, Weight::Regular, pal.on_surface_variant);
 }
 
 #[cfg(test)]
@@ -1145,10 +978,10 @@ mod tests {
     fn snap_settles_immediately_for_return_page() {
         let mut carousel = LibraryCarousel::default();
         let theme = Theme::default();
-        carousel.snap(Page::Games, 5, 12, 2, 10.0);
-        assert!(!carousel.moving(Page::Games, 10.0, &theme));
-        assert_eq!(carousel.state(Page::Games).unwrap().pos.value, 5.0);
-        carousel.snap(Page::Home, 2, 6, 1, 10.0);
+        carousel.snap(Page::Kids, 3, 6, 1, 10.0);
+        assert!(!carousel.moving(Page::Kids, 10.0, &theme));
+        assert_eq!(carousel.state(Page::Kids).unwrap().pos.value, 3.0);
+        carousel.snap(Page::Home, 2, 9, 1, 10.0);
         assert!(!carousel.moving(Page::Home, 10.0, &theme));
         assert_eq!(carousel.state(Page::Home).unwrap().pos.value, 2.0);
     }

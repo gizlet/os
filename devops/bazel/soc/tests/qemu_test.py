@@ -2869,15 +2869,15 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         # The plan, its files and the leftovers are gone; the results stay, private.
         expect_lines(console, "LC_ALL=C ls -1A /data/device/inbox; stat -c %a /data/device/inbox/results.json", b"results.json", b"600")
         # Every profile keeps the uninstalled app's saves; the Store app runs, is recorded as the
-        # Store's and waits in the boot profile's inbox-stars for the Launcher to star it on Home,
-        # whose settings the inbox never writes; the service runs and starts at boot.
+        # Store's, and legacy `favorite: true` plan entries are accepted without creating
+        # inbox-stars or writing settings.ini; the service runs and starts at boot.
         expect_lines(console, f"gizlet list | grep -c {INBOX_GONE}; cat /run/gizlet/profile/apps/{INBOX_GONE}/save; gizlet run {INBOX_APP}; "
                               "bun -e 'const o = (await Bun.file(\"/data/device/store/origins.json\").json())[\"" + INBOX_APP + "\"]; "
                               "console.log(o.repo, o.repository_id, o.channel, o.version)'; "
-                              "cat /run/gizlet/profile/launcher/inbox-stars; "
+                              "test ! -e /run/gizlet/profile/launcher/inbox-stars && echo no-inbox-stars; "
                               f"grep -c '^favorite = {INBOX_APP}$' /run/gizlet/profile/launcher/settings.ini 2>/dev/null || echo not-in-settings; "
                               f"systemctl is-active gizlet-service-{INBOX_SERVICE}.service; gizlet service list | grep {INBOX_SERVICE} | cut -f4",
-                     b"0", b"kept", b"inbox-app 1.0.0", f"{INBOX_REPO} 4242 stable 1.0.0".encode(), INBOX_APP.encode(),
+                     b"0", b"kept", b"inbox-app 1.0.0", f"{INBOX_REPO} 4242 stable 1.0.0".encode(), b"no-inbox-stars",
                      b"not-in-settings", b"active", b"enabled")
         expect_lines(console, "gizlet inbox status | head -n 2",
                      b"no changes waiting")
@@ -3115,10 +3115,11 @@ def direct_install_scenarios(image, kernel_name, flash, flash_card, work):
         console.expect(PROMPT)
         mount_test_tools(console)
         wait_for_boot_apply(console)
-        # The first boot moved the device's star into the profile it created, for its Launcher.
-        expect_lines(console, "test ! -e /data/device/inbox-stars && cat /run/gizlet/profile/launcher/inbox-stars; "
+        # The first boot discards any legacy device/inbox-stars written by a desktop card writer
+        # without moving it into the profile; the installed app runs normally.
+        expect_lines(console, "test ! -e /data/device/inbox-stars && test ! -e /run/gizlet/profile/launcher/inbox-stars && echo stars-discarded; "
                               f"gizlet list; gizlet run {DIRECT_APP}",
-                     DIRECT_APP.encode(), f"{DIRECT_APP}\t1.0.0\tDirect Test".encode(), b"direct-app 1.0.0 data-ok")
+                     b"stars-discarded", f"{DIRECT_APP}\t1.0.0\tDirect Test".encode(), b"direct-app 1.0.0 data-ok")
         # The same files as the handheld's own install writes them: names, types, modes, owners and sizes.
         send(console, direct_app(DIRECT_REF, "1.0.0"), "/tmp/ref.gzl")
         listing = "find . -printf '%P|%y|%m|%u:%g|%s\\n' | LC_ALL=C sort"

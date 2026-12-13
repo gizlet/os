@@ -29,7 +29,6 @@ pub struct AppsRefresh {
 pub struct InboxPoll {
     pub state: inbox::State,
     pub seen: Option<String>,
-    pub stars_waiting: bool,
 }
 
 pub enum FsEvent {
@@ -164,11 +163,10 @@ fn scan_apps_if_changed(
     Some(AppsRefresh { stamp, runtimes_stamp, apps, runtimes, origins })
 }
 
-fn read_inbox(prefix: &PathBuf, profile: &PathBuf) -> InboxPoll {
+fn read_inbox(prefix: &PathBuf, _profile: &PathBuf) -> InboxPoll {
     InboxPoll {
         state: inbox::state(prefix),
         seen: inbox::summary_seen(prefix),
-        stars_waiting: inbox::stars_waiting(prefix, profile),
     }
 }
 

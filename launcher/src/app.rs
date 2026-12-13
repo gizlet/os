@@ -44,7 +44,6 @@ use std::sync::Arc;
 pub mod audio_test;
 pub mod button_test;
 pub mod diagnostics;
-mod favorites;
 #[cfg(unix)]
 pub mod now_playing;
 #[cfg(not(unix))]
@@ -67,14 +66,16 @@ const OVERLAY_ENTRANCE_SECONDS: f64 = 0.22;
 /// Brief visual launch zoom-dim ceremony before handing the DRM screen to an app.
 pub const LAUNCH_CEREMONY_SECONDS: f64 = 0.18;
 
+/// Maximum number of recent apps shown directly on Home's 3D carousel before appending
+/// the 9th-slot "View All" card (total 9 slots).
+pub const HOME_RECENT_LIMIT: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
+    #[serde(alias = "FavoriteOrder")]
     Home,
-    #[serde(skip)]
-    FavoriteOrder,
-    Games,
-    #[serde(alias = "Learning")]
-    Apps,
+    #[serde(alias = "Games", alias = "Apps", alias = "Learning")]
+    Library,
     Services,
     ServiceDetails,
     /// An installed app's details: what it is, where it came from, opening and uninstalling it.
@@ -101,9 +102,7 @@ impl Page {
     pub fn name(self) -> &'static str {
         match self {
             Page::Home => "Home",
-            Page::FavoriteOrder => "FavoriteOrder",
-            Page::Games => "Games",
-            Page::Apps => "Apps",
+            Page::Library => "Library",
             Page::Services => "Services",
             Page::ServiceDetails => "ServiceDetails",
             Page::AppDetails => "AppDetails",
@@ -121,6 +120,66 @@ impl Page {
             Page::NowPlaying => "NowPlaying",
         }
     }
+}
+
+/// One canonical genre/category tag matching `gizlet/gizlet/src/categories.ts`.
+#[derive(Clone, Copy, Debug)]
+pub struct TagDef {
+    pub id: &'static str,
+    pub service: bool,
+    pub aliases: &'static [&'static str],
+    pub label: T,
+}
+
+/// Canonical 22 tags (19 app/game + 3 service) in Explore display order.
+pub const CANONICAL_TAGS: &[TagDef] = &[
+    TagDef { id: "action", service: false, aliases: &["fighting", "beat-em-up", "hack-and-slash"], label: T::TagAction },
+    TagDef { id: "adventure", service: false, aliases: &["story", "exploration", "narrative"], label: T::TagAdventure },
+    TagDef { id: "arcade", service: false, aliases: &["retro", "classic", "highscore"], label: T::TagArcade },
+    TagDef { id: "puzzle", service: false, aliases: &["logic", "match-3", "word"], label: T::TagPuzzle },
+    TagDef { id: "platformer", service: false, aliases: &["platform", "jump"], label: T::TagPlatformer },
+    TagDef { id: "rpg", service: false, aliases: &["role-playing", "roguelike", "roguelite", "dungeon"], label: T::TagRpg },
+    TagDef { id: "racing", service: false, aliases: &["driving", "cars", "kart"], label: T::TagRacing },
+    TagDef { id: "shooter", service: false, aliases: &["shmup", "shoot-em-up", "fps", "bullet-hell"], label: T::TagShooter },
+    TagDef { id: "strategy", service: false, aliases: &["tactics", "tower-defense", "card", "board"], label: T::TagStrategy },
+    TagDef { id: "sports", service: false, aliases: &["football", "soccer", "golf", "tennis"], label: T::TagSports },
+    TagDef { id: "simulation", service: false, aliases: &["sim", "management", "farming", "sandbox"], label: T::TagSimulation },
+    TagDef { id: "casual", service: false, aliases: &["party", "relaxing", "idle", "kids"], label: T::TagCasual },
+    TagDef { id: "emulator", service: false, aliases: &["emulators", "emulation", "retroarch", "libretro"], label: T::TagEmulator },
+    TagDef { id: "media", service: false, aliases: &["music", "video", "audio", "player", "podcast", "photo"], label: T::TagMedia },
+    TagDef { id: "reading", service: false, aliases: &["books", "ebook", "comics", "manga", "news", "rss"], label: T::TagReading },
+    TagDef { id: "productivity", service: false, aliases: &["notes", "calendar", "todo", "office"], label: T::TagProductivity },
+    TagDef { id: "learning", service: false, aliases: &["education", "language", "math", "science"], label: T::TagLearning },
+    TagDef { id: "utility", service: false, aliases: &["utilities", "tool", "tools", "files", "system", "settings"], label: T::TagUtility },
+    TagDef { id: "developer", service: false, aliases: &["development", "programming", "terminal", "code", "shell"], label: T::TagDeveloper },
+    TagDef { id: "network", service: true, aliases: &["vpn", "networking", "proxy", "dns", "remote"], label: T::TagNetwork },
+    TagDef { id: "sync", service: true, aliases: &["backup", "cloud", "saves", "syncing"], label: T::TagSync },
+    TagDef { id: "server", service: true, aliases: &["web", "http", "media-server", "streaming"], label: T::TagServer },
+];
+
+/// Normalizes a raw tag string to its index in [`CANONICAL_TAGS`] for the given package kind.
+pub fn tag_index(raw: &str, kind: apps::Kind) -> Option<usize> {
+    if kind == apps::Kind::Runtime {
+        return None;
+    }
+    let want_service = kind == apps::Kind::Service;
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return None;
+    }
+    CANONICAL_TAGS.iter().position(|def| {
+        def.service == want_service && (def.id == norm || def.aliases.contains(&norm.as_str()))
+    })
+}
+
+/// Normalizes a raw tag string to its canonical ID for the given package kind.
+pub fn canonical_tag(raw: &str, kind: apps::Kind) -> Option<&'static str> {
+    tag_index(raw, kind).map(|idx| CANONICAL_TAGS[idx].id)
+}
+
+/// Localized display label for a canonical tag ID.
+pub fn tag_label(id: &str) -> Option<T> {
+    CANONICAL_TAGS.iter().find(|def| def.id == id).map(|def| def.label)
 }
 
 /// Platform filter tabs in the Games / Apps carousels (`L` / `R`) and the
@@ -234,8 +293,8 @@ pub enum HomeRow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeButton {
-    Games,
-    Apps,
+    #[serde(alias = "Games", alias = "Apps")]
+    Library,
     Services,
     Store,
     #[serde(alias = "ButtonTest")]
@@ -248,15 +307,14 @@ pub enum HomeButton {
 
 impl HomeButton {
     /// The dock without Now Playing, left to right.
-    pub const ALL: [HomeButton; 6] =
-        [Self::Games, Self::Apps, Self::Services, Self::Store, Self::Settings, Self::Power];
+    pub const ALL: [HomeButton; 5] =
+        [Self::Library, Self::Services, Self::Store, Self::Settings, Self::Power];
     /// How many kinds of dock buttons there are, Now Playing included.
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 6;
 
     pub fn title(self) -> T {
         match self {
-            HomeButton::Games => T::Games,
-            HomeButton::Apps => T::Apps,
+            HomeButton::Library => T::Library,
             HomeButton::Services => T::Services,
             HomeButton::Store => T::Store,
             HomeButton::Settings => T::Settings,
@@ -266,9 +324,9 @@ impl HomeButton {
     }
 }
 
-/// How many cards L and R jump in the Games, Apps and Services 3D Carousel.
+/// How many cards L and R jump in the Home / Kids 3D Carousel.
 pub const CAROUSEL_JUMP: usize = 4;
-/// The favorites editor shows two rows of four.
+/// Library and Services grids show four tiles across and page two rows at a time.
 pub const GRID_COLUMNS: usize = 4;
 pub const GRID_PAGE_SIZE: usize = GRID_COLUMNS * 2;
 /// The gizlets in a row of a Store list or of search results.
@@ -601,14 +659,16 @@ pub struct ReturnPage {
     /// the next start, the player chose "回主页，继续播放".
     #[serde(default)]
     pub launched: Option<String>,
-    /// Cached service snapshot so returning from an app restores starred services
-    /// and Service pages instantaneously without synchronous `systemctl show`.
+    /// Cached service snapshot so returning from an app restores Service pages
+    /// instantaneously without synchronous `systemctl show`.
     #[serde(default)]
     services: Option<Vec<Service>>,
     #[serde(default)]
-    games_platform: PlatformFilter,
+    library_platform: PlatformFilter,
     #[serde(default)]
-    apps_platform: PlatformFilter,
+    library_tag: Option<String>,
+    #[serde(default)]
+    services_tag: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1178,19 +1238,15 @@ pub struct InboxUi {
     checked: f64,
     /// When Home first showed the summary in this Launcher.
     summary_since: Option<f64>,
-    /// When to try again to save stars that could not be saved.
-    stars_retry: f64,
     /// Present while an inbox check is in flight on the single resident `FsWatcher` thread.
     work: Option<()>,
 }
 
 /// How often the inbox is read again.
 const INBOX_REFRESH: f64 = 1.0;
-/// How long stars that could not be saved wait before the next try.
-const STARS_RETRY_SECONDS: f64 = 60.0;
-/// How long Home shows the summary once the changes are made.
 /// How often the Launcher looks for installs apps asked for.
 const CONFIRM_REFRESH: f64 = 2.0;
+/// How long Home shows the summary once the changes are made.
 const INBOX_SUMMARY_SECONDS: f64 = 12.0;
 
 /// What Home's banner says about the changes from a computer.
@@ -1350,8 +1406,8 @@ struct LaunchCeremony {
 struct Place {
     depth: usize,
     home: (HomeRow, usize, usize),
-    grid: usize,
-    favorite_order: (usize, bool),
+    grid: (usize, PlatformFilter, Option<&'static str>, Option<&'static str>),
+    tag_drawer: Option<usize>,
     settings: (usize, usize, bool),
     dialog: Option<usize>,
     /// The keyboard's key and layout, and how much is typed.
@@ -1448,19 +1504,24 @@ pub struct App {
     pages: Vec<Page>,
     pub home_row: HomeRow,
     pub home_button: usize,
-    /// Installed apps and the focused favorite on the home shelf.
+    /// Installed apps (games and apps unified, ordered by recent play -> install time -> id).
     pub apps: Vec<apps::App>,
     /// Installed runtime packages and disk usage for Settings -> Storage.
     pub runtimes: Vec<apps::RuntimeUsage>,
     shared_usage: Vec<(String, u64)>,
     shared_scan: Option<Receiver<Result<Vec<(String, u64)>, String>>>,
     shared_open: bool,
-    /// Selected platform filter tab in the Games view.
-    pub games_platform: PlatformFilter,
-    /// Selected platform filter tab in the Apps view.
-    pub apps_platform: PlatformFilter,
+    /// Selected installed platform filter in `Page::Library`.
+    pub library_platform: PlatformFilter,
+    /// Selected canonical tag filter in `Page::Library`.
+    pub library_tag: Option<&'static str>,
+    /// Selected canonical tag filter in `Page::Services`.
+    pub services_tag: Option<&'static str>,
+    /// Whether the right slide-out Tag filter drawer is open on `Library` / `Services`.
+    pub tag_drawer_open: bool,
+    /// Focused row inside the Tag drawer (`0` = All, `1..=tags.len()` = tag index).
+    pub tag_drawer_focus: usize,
     pub home_tile: usize,
-    pub favorite_order: favorites::FavoriteOrder,
     pub grid_tile: usize,
     /// Queued carousel turns / edge nudges drained by `Ui::prepare_frame`.
     grid_turns: Vec<(Page, CarouselMove)>,
@@ -1584,7 +1645,7 @@ impl App {
         let home_id = if self.kids {
             self.kids_apps().get(self.home_tile).map(|package| package.id().to_owned())
         } else {
-            self.favorite_at_focus()
+            self.home_at_focus()
         };
         // Now Playing comes back only once the service reports a session, and a
         // Launcher from before it could not read the button: keep the
@@ -1599,8 +1660,7 @@ impl App {
                 .take_while(|page| {
                     !matches!(
                         page,
-                        Page::FavoriteOrder
-                            | Page::ProfileDetails
+                        Page::ProfileDetails
                             | Page::BtRemoteConfig
                             | Page::NowPlaying
                             | Page::DisplayTest
@@ -1616,7 +1676,7 @@ impl App {
             home_id,
             grid_tile: self.grid_tile,
             grid_id: self.pages.iter().rev()
-                .find(|page| matches!(page, Page::Games | Page::Apps | Page::Services))
+                .find(|page| matches!(page, Page::Library | Page::Services))
                 .and_then(|page| self.grid_packages_on(*page).nth(self.grid_tile))
                 .map(|package| package.id().to_owned()),
             service_id: self.service_id.clone(),
@@ -1626,8 +1686,9 @@ impl App {
                 .then(|| self.store.return_state()),
             launched: None,
             services: self.services.list.as_ref().and_then(|res| res.as_ref().ok()).cloned(),
-            games_platform: self.games_platform,
-            apps_platform: self.apps_platform,
+            library_platform: self.library_platform,
+            library_tag: self.library_tag.map(str::to_owned),
+            services_tag: self.services_tag.map(str::to_owned),
         }
     }
 
@@ -1640,11 +1701,14 @@ impl App {
             return false;
         }
         self.pages = saved.pages;
+        // Legacy "FavoriteOrder" aliases to Page::Home; strip any duplicate trailing Home entries.
+        while self.pages.len() > 1 && self.pages[1] == Page::Home {
+            self.pages.remove(1);
+        }
         self.home_row = saved.home_row;
         // Pre-home_shortcut Launchers had 8 buttons: Games, Apps, Learning, Services, Store, ButtonTest, Settings, Power.
         let legacy_button = match saved.home_button {
-            0 => HomeButton::Games,
-            1 | 2 => HomeButton::Apps,
+            0..=2 => HomeButton::Library,
             3 => HomeButton::Services,
             4 => HomeButton::Store,
             5 | 6 => HomeButton::Settings,
@@ -1654,13 +1718,16 @@ impl App {
         self.focus_dock(target);
         self.home_tile = saved.home_tile;
         self.grid_tile = saved.grid_tile;
-        self.games_platform = saved.games_platform;
-        self.apps_platform = saved.apps_platform;
+        self.library_platform = saved.library_platform;
+        self.library_tag = saved.library_tag.as_deref().and_then(|s| canonical_tag(s, apps::Kind::App));
+        self.services_tag = saved.services_tag.as_deref().and_then(|s| canonical_tag(s, apps::Kind::Service));
+        self.tag_drawer_open = false;
+        self.tag_drawer_focus = 0;
         self.service_id = saved.service_id;
         self.app_id = saved.app_id;
         self.focus = saved.focus;
         if let Some(cached_services) = saved.services {
-            // Instant flicker-free restore of starred services & Service pages without blocking on `systemctl show`.
+            // Instant flicker-free restore of Service pages without blocking on `systemctl show`.
             self.services.list = Some(Ok(cached_services));
             self.apps_revision += 1;
             self.services.send(ServiceOp::Refresh, self.time);
@@ -1668,9 +1735,7 @@ impl App {
             // Legacy ReturnState without embedded services: load once so ServiceDetails stays valid.
             self.services.list = Some(self.library.services());
             self.apps_revision += 1;
-        } else if self.pages.contains(&Page::Services)
-            || self.settings.favorites.iter().any(|id| !self.apps.iter().any(|package| package.id() == id))
-        {
+        } else if self.pages.contains(&Page::Services) {
             self.services.send(ServiceOp::Refresh, self.time);
         }
         if self.pages.contains(&Page::ServiceDetails) && self.selected_service().is_none() {
@@ -1681,6 +1746,7 @@ impl App {
             self.pages.truncate(self.pages.iter().position(|page| *page == Page::AppDetails).unwrap_or(1));
             self.app_id = None;
         }
+        self.converge_library_filters();
         if self.kids {
             let packages = self.kids_apps();
             let home_tile = saved.home_id.as_deref().and_then(|id| packages.iter().position(|package| package.id() == id))
@@ -1692,9 +1758,9 @@ impl App {
                 self.home_row = HomeRow::Buttons;
             }
         } else {
-            self.refocus_favorites(saved.home_id.as_deref());
+            self.refocus_home(saved.home_id.as_deref());
         }
-        if let Some(&page) = self.pages.iter().rev().find(|page| matches!(page, Page::Games | Page::Apps | Page::Services)) {
+        if let Some(&page) = self.pages.iter().rev().find(|page| matches!(page, Page::Library | Page::Services)) {
             let index = saved.grid_id.as_deref()
                 .and_then(|id| self.grid_packages_on(page).position(|package| package.id() == id));
             self.grid_tile = index.unwrap_or_else(|| self.grid_tile.min(self.grid_packages_on(page).count().saturating_sub(1)));
@@ -1727,10 +1793,10 @@ impl App {
         let runtimes_stamp = library.runtimes_stamp();
         let apps = library.scan();
         let runtimes = library.scan_runtimes();
-        let home_row = if apps.iter().any(|app| settings.favorites.iter().any(|id| id == app.id())) {
-            HomeRow::Tiles
-        } else {
+        let home_row = if apps.is_empty() {
             HomeRow::Buttons
+        } else {
+            HomeRow::Tiles
         };
         let bt_input_swap_override =
             input_config.from_file.then(|| gizlet_launcher::input_resolve::swap_ab_resolved(input_config));
@@ -1774,10 +1840,12 @@ impl App {
             shared_usage: Vec::new(),
             shared_scan: None,
             shared_open: false,
-            games_platform: PlatformFilter::All,
-            apps_platform: PlatformFilter::All,
+            library_platform: PlatformFilter::All,
+            library_tag: None,
+            services_tag: None,
+            tag_drawer_open: false,
+            tag_drawer_focus: 0,
             home_tile: 0,
-            favorite_order: Default::default(),
             grid_tile: 0,
             grid_turns: Vec::new(),
             service_id: None,
@@ -1840,11 +1908,9 @@ impl App {
             confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default(), challenge: None },
             needs_update: NeedsUpdateUi::new(&prefix),
         };
-        // Stars the inbox left while the Launcher was not running, before Home is laid out.
-        app.take_inbox_stars();
-        if app.home_row == HomeRow::Buttons && !app.favorites().is_empty() {
-            app.home_row = HomeRow::Tiles;
-        }
+        // Discard any legacy inbox-stars files written by older/desktop card plans.
+        inbox::take_device_stars(&app.prefix).finish();
+        inbox::take_stars(app.library.profile()).finish();
         app.enter_mode();
         // Print jobs left unfinished go on in the background so startup never blocks on spool I/O.
         let spool_prefix = app.prefix.clone();
@@ -1873,7 +1939,8 @@ impl App {
         self.dialog = None;
         self.keyboard = None;
         self.profile_editor = None;
-        self.favorite_order = Default::default();
+        self.tag_drawer_open = false;
+        self.tag_drawer_focus = 0;
         self.focus = SettingsFocus::default();
         if self.kids {
             self.pages = vec![Page::Kids];
@@ -1883,7 +1950,8 @@ impl App {
         } else {
             self.pages = vec![Page::Home];
             self.focus_dock(HomeButton::Settings);
-            self.refocus_favorites(None);
+            self.home_tile = 0;
+            self.home_row = if self.home_slot_count() == 0 { HomeRow::Buttons } else { HomeRow::Tiles };
         }
     }
 
@@ -2071,8 +2139,8 @@ impl App {
         Place {
             depth: self.pages.len(),
             home: (self.home_row, self.home_button, self.home_tile),
-            grid: self.grid_tile,
-            favorite_order: (self.favorite_order.focus, self.favorite_order.carrying()),
+            grid: (self.grid_tile, self.library_platform, self.library_tag, self.services_tag),
+            tag_drawer: self.tag_drawer_open.then_some(self.tag_drawer_focus),
             settings: (self.focus.category, self.focus.item, self.focus.in_content),
             dialog: self.dialog.as_ref().map(|d| d.focus),
             keyboard: self.keyboard.as_ref().map(|k| (k.row, k.col, k.shift, k.symbols, k.text.chars().count())),
@@ -2097,14 +2165,19 @@ impl App {
             return;
         }
         let opened = after.depth > before.depth
+            || (after.tag_drawer.is_some() && before.tag_drawer.is_none())
             || (after.dialog.is_some() && before.dialog.is_none())
             || (after.keyboard.is_some() && before.keyboard.is_none())
             || (after.cast_pin.is_some() && before.cast_pin.is_none());
         let closed = after.depth < before.depth
+            || (after.tag_drawer.is_none() && before.tag_drawer.is_some())
             || (after.dialog.is_none() && before.dialog.is_some())
             || (after.keyboard.is_none() && before.keyboard.is_some())
             || (after.cast_pin.is_none() && before.cast_pin.is_some());
-        let chose = input.pressed(Action::A) || input.pressed(Action::Start) || input.text.contains(&TextInput::Submit);
+        let chose = input.pressed(Action::A)
+            || input.pressed(Action::Start)
+            || input.text.contains(&TextInput::Submit)
+            || (before.tag_drawer.is_some() && input.pressed(Action::Y));
         let sfx = if opened || (closed && chose) {
             Sfx::Confirm
         } else if closed || input.pressed(Action::B) {
@@ -2127,15 +2200,16 @@ impl App {
         self.apps_stamp = stamp;
         self.runtimes_stamp = runtimes_stamp;
         self.apps_gen += 1;
-        let focused = self.favorite_at_focus();
+        let focused = self.home_at_focus();
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
         self.store.refresh_origins();
         self.apps = self.library.scan();
         self.runtimes = self.library.scan_runtimes();
         self.apps_revision += 1;
         self.revision += 1;
-        self.refocus_favorites(focused.as_deref());
-        if matches!(self.page(), Page::Games | Page::Apps) {
+        self.converge_library_filters();
+        self.refocus_home(focused.as_deref());
+        if matches!(self.page(), Page::Library | Page::Services) {
             self.refocus_grid(grid_id.as_deref());
         }
     }
@@ -2164,15 +2238,16 @@ impl App {
         }
         self.apps_stamp = done.stamp;
         self.runtimes_stamp = done.runtimes_stamp;
-        let focused = self.favorite_at_focus();
+        let focused = self.home_at_focus();
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
         self.store.origins = done.origins;
         self.apps = done.apps;
         self.runtimes = done.runtimes;
         self.apps_revision += 1;
         self.revision += 1;
-        self.refocus_favorites(focused.as_deref());
-        if matches!(self.page(), Page::Games | Page::Apps) {
+        self.converge_library_filters();
+        self.refocus_home(focused.as_deref());
+        if matches!(self.page(), Page::Library | Page::Services) {
             self.refocus_grid(grid_id.as_deref());
         }
     }
@@ -2192,12 +2267,6 @@ impl App {
             self.inbox.seen = seen;
             self.revision += 1;
             self.refocus(focused);
-        } else if self.time >= self.inbox.stars_retry && poll.stars_waiting {
-            // Stars the boot's inbox apply moved into this profile, or a computer left for the device.
-            let focused = self.favorite_at_focus();
-            self.take_inbox_stars();
-            self.refocus_favorites(focused.as_deref());
-            self.revision += 1;
         }
     }
 
@@ -2235,29 +2304,55 @@ impl App {
         })
     }
 
-    pub fn favorites(&self) -> Vec<&apps::App> {
-        self.settings.favorites.iter().filter_map(|id| self.installed_package(id)).collect()
+    /// All installed apps on Home (games & apps merged, excluding services & runtimes),
+    /// ordered by `recent.ini` last-played DESC -> `installed` DESC -> `id` ASC.
+    pub fn home_packages(&self) -> &[apps::App] {
+        &self.apps
     }
 
-    fn favorite_at_focus(&self) -> Option<String> {
-        self.favorites().get(self.home_tile).map(|package| package.id().to_owned())
+    /// True when Home appends the 9th-slot "View All" card (total installed apps > 8).
+    pub fn home_has_view_all(&self) -> bool {
+        self.apps.len() > HOME_RECENT_LIMIT
     }
 
-    fn refocus_favorites(&mut self, id: Option<&str>) {
-        let favorites = self.favorites();
-        let empty = favorites.is_empty();
-        self.home_tile = id.and_then(|id| favorites.iter().position(|package| package.id() == id))
-            .unwrap_or_else(|| self.home_tile.min(favorites.len().saturating_sub(1)));
-        if empty {
+    /// Number of slots on Home's 3D carousel (`0..=8` apps directly, or `8 + 1 = 9` when `> 8`).
+    pub fn home_slot_count(&self) -> usize {
+        if self.home_has_view_all() {
+            HOME_RECENT_LIMIT + 1
+        } else {
+            self.apps.len()
+        }
+    }
+
+    /// True when the currently focused Home carousel slot is the 9th-slot "View All" card.
+    pub fn home_is_view_all(&self) -> bool {
+        self.home_has_view_all() && self.home_tile == HOME_RECENT_LIMIT
+    }
+
+    /// The package in Home carousel `slot`, or `None` for the "View All" slot / out of range.
+    pub fn home_package_at(&self, slot: usize) -> Option<&apps::App> {
+        if self.home_has_view_all() && slot >= HOME_RECENT_LIMIT {
+            None
+        } else {
+            self.apps.get(slot)
+        }
+    }
+
+    fn home_at_focus(&self) -> Option<String> {
+        self.home_package_at(self.home_tile).map(|package| package.id().to_owned())
+    }
+
+    fn refocus_home(&mut self, id: Option<&str>) {
+        let slots = self.home_slot_count();
+        if slots == 0 {
+            self.home_tile = 0;
             self.home_row = HomeRow::Buttons;
+            return;
         }
-        if self.page() == Page::FavoriteOrder {
-            self.refresh_favorite_order();
-        }
-    }
-
-    pub fn starred(&self, id: &str) -> bool {
-        self.settings.favorites.iter().any(|favorite| favorite == id)
+        let shown = self.apps.len().min(HOME_RECENT_LIMIT);
+        self.home_tile = id
+            .and_then(|id| self.apps[..shown].iter().position(|package| package.id() == id))
+            .unwrap_or_else(|| self.home_tile.min(slots - 1));
     }
 
     /// The Store updates the installed gizlet `id` from development releases.
@@ -2316,7 +2411,7 @@ impl App {
 
     /// The row Home's focus goes to off the banner.
     fn home_row_below_banner(&self) -> HomeRow {
-        if self.favorites().is_empty() { HomeRow::Buttons } else { HomeRow::Tiles }
+        if self.home_slot_count() == 0 { HomeRow::Buttons } else { HomeRow::Tiles }
     }
 
     /// Checks the Store's updates once a boot, as soon as the handheld is online, so Home and the
@@ -2502,20 +2597,6 @@ impl App {
             eprintln!("Gizlet launcher: cannot delete {}: {error}", path.display());
         }
         self.confirm.asked.remove(path);
-    }
-
-    fn toggle_star(&mut self, id: String) {
-        let focused = self.favorite_at_focus();
-        if self.starred(&id) {
-            self.settings.favorites.retain(|favorite| favorite != &id);
-        } else {
-            self.settings.favorites.push(id);
-        }
-        // Serialize every settings.json write through the single ordered BgWriter
-        // so queued preference saves can never overwrite favorites.
-        self.save();
-        self.refocus_favorites(focused.as_deref());
-        self.ui_sound(Sfx::Confirm);
     }
 
     /// Starts the selected app. On Gizlet OS the launcher quits and
@@ -2800,8 +2881,6 @@ impl App {
     fn update_services(&mut self) {
         let page = self.page();
         let needed = matches!(page, Page::Services | Page::ServiceDetails | Page::Store | Page::StoreDetail | Page::StoreSearch)
-            || (matches!(page, Page::Home | Page::FavoriteOrder)
-                && self.settings.favorites.iter().any(|id| !self.apps.iter().any(|app| app.id() == id)))
             // Home's banner lists services that need an update too.
             || (page == Page::Home
                 && !self.kids
@@ -2812,7 +2891,6 @@ impl App {
         if !self.services.busy() {
             return;
         }
-        let favorite = self.favorite_at_focus();
         let grid_id = if page == Page::Services { self.grid_package().map(|package| package.id().to_owned()) } else { None };
         let Some((done, list_changed, was_switching)) = self.services.poll() else { return };
         if let Some(error) = done.failed {
@@ -2822,7 +2900,7 @@ impl App {
         if list_changed {
             self.apps_revision += 1;
             self.revision += 1;
-            self.refocus_favorites(favorite.as_deref());
+            self.converge_library_filters();
             if page == Page::Services {
                 self.refocus_grid(grid_id.as_deref());
             }
@@ -3169,7 +3247,8 @@ impl App {
         self.settings_path = crate::settings::settings_path(self.library.profile());
         self.settings = Settings::load(&self.settings_path);
         self.print_prefs = print::Preferences::load(&print::Preferences::path(self.library.profile()));
-        self.take_inbox_stars();
+        inbox::take_device_stars(&self.prefix).finish();
+        inbox::take_stars(self.library.profile()).finish();
         self.apps_stamp = self.library.stamp();
         self.apps = self.library.scan();
         self.apps_work = false;
@@ -3180,7 +3259,11 @@ impl App {
         self.services.send(ServiceOp::Refresh, self.time);
         self.profiles = ProfilesUi::read(&self.prefix);
         self.home_tile = 0;
-        self.refocus_favorites(None);
+        self.library_platform = PlatformFilter::All;
+        self.library_tag = None;
+        self.services_tag = None;
+        self.tag_drawer_open = false;
+        self.tag_drawer_focus = 0;
         self.parental = Parental::load(&Parental::path_in(&self.prefix));
         self.parental_work = None;
         self.enter_mode();
@@ -3632,8 +3715,7 @@ impl App {
         }
         match self.page() {
             Page::Home => self.home_input(input),
-            Page::FavoriteOrder => self.favorite_order_input(input),
-            Page::Games | Page::Apps | Page::Services => self.grid_input(input),
+            Page::Library | Page::Services => self.grid_input(input),
             Page::Settings => self.settings_input(input),
             Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
                 self.details_input(input)
@@ -4398,16 +4480,33 @@ impl App {
         self.toast(self.t(T::OtaCancelling));
     }
 
+    fn open_library(&mut self) {
+        self.grid_tile = 0;
+        self.tag_drawer_open = false;
+        self.tag_drawer_focus = 0;
+        self.converge_library_filters();
+        self.push(Page::Library);
+    }
+
+    fn open_services(&mut self) {
+        self.grid_tile = 0;
+        self.tag_drawer_open = false;
+        self.tag_drawer_focus = 0;
+        self.services.asked = f64::NEG_INFINITY;
+        self.converge_library_filters();
+        self.push(Page::Services);
+    }
+
     fn home_input(&mut self, input: &Input) {
         if input.pressed.is_empty() {
             return;
         }
         let n = self.dock().len();
-        let tiles = self.favorites().len();
+        let slots = self.home_slot_count();
         for &a in &input.pressed {
             match (a, self.home_row) {
                 (Action::Down, HomeRow::Tiles) => self.home_row = HomeRow::Buttons,
-                (Action::Up, HomeRow::Buttons) if tiles > 0 => self.home_row = HomeRow::Tiles,
+                (Action::Up, HomeRow::Buttons) if slots > 0 => self.home_row = HomeRow::Tiles,
                 (Action::Up, HomeRow::Tiles | HomeRow::Buttons) if self.needs_update_banner() => self.home_row = HomeRow::Banner,
                 (Action::Down, HomeRow::Banner) => self.home_row = self.home_row_below_banner(),
                 (Action::A, HomeRow::Banner) => return self.update_needing(),
@@ -4415,8 +4514,8 @@ impl App {
                     self.needs_update.dismissed = true;
                     self.home_row = self.home_row_below_banner();
                 }
-                (Action::Left | Action::Right | Action::L | Action::R, HomeRow::Tiles) if tiles > 0 => {
-                    if let Some(mv) = carousel_step(self.home_tile, tiles, a) {
+                (Action::Left | Action::Right | Action::L | Action::R, HomeRow::Tiles) if slots > 0 => {
+                    if let Some(mv) = carousel_step(self.home_tile, slots, a) {
                         match mv {
                             CarouselMove::Moved { next, .. } => self.home_tile = next,
                             CarouselMove::Edge(_) => self.revision += 1,
@@ -4426,30 +4525,26 @@ impl App {
                 }
                 (Action::Left, HomeRow::Buttons) => self.home_button = (self.home_button + n - 1) % n,
                 (Action::Right, HomeRow::Buttons) => self.home_button = (self.home_button + 1) % n,
-                (Action::X, HomeRow::Tiles) if tiles >= 2 => return self.open_favorite_order(),
-                (Action::A | Action::Y, HomeRow::Tiles) if tiles > 0 => {
-                    if let Some(package) = self.favorites().get(self.home_tile) {
+                (Action::A, HomeRow::Tiles) if slots > 0 => {
+                    if self.home_is_view_all() {
+                        self.open_library();
+                    } else if let Some(package) = self.home_package_at(self.home_tile) {
+                        let id = package.id().to_owned();
+                        self.launch(&id);
+                    }
+                    return;
+                }
+                (Action::Y, HomeRow::Tiles) if slots > 0 => {
+                    if let Some(package) = self.home_package_at(self.home_tile) {
                         let (id, kind) = (package.id().to_owned(), package.manifest.kind());
-                        match (a, kind) {
-                            (Action::Y, _) => self.open_details(id, kind),
-                            (_, apps::Kind::App) => self.launch(&id),
-                            (_, apps::Kind::Service) => self.open_service(id),
-                            (_, apps::Kind::Runtime) => {}
-                        }
+                        self.open_details(id, kind);
                     }
                     return;
                 }
                 (Action::A, HomeRow::Buttons) => {
                     match self.dock_button() {
-                        button @ (HomeButton::Games | HomeButton::Apps) => {
-                            self.grid_tile = 0;
-                            self.push(if button == HomeButton::Games { Page::Games } else { Page::Apps });
-                        }
-                        HomeButton::Services => {
-                            self.grid_tile = 0;
-                            self.services.asked = f64::NEG_INFINITY;
-                            self.push(Page::Services);
-                        }
+                        HomeButton::Library => self.open_library(),
+                        HomeButton::Services => self.open_services(),
                         HomeButton::Store => self.open_store(),
                         HomeButton::Settings => self.push(Page::Settings),
                         HomeButton::Power => self.power_dialog(),
@@ -4463,12 +4558,156 @@ impl App {
         }
     }
 
-    /// Active platform filter for library pages that have a platform bar (`Page::Games` and `Page::Apps`).
-    pub fn platform_filter(&self, page: Page) -> Option<PlatformFilter> {
+    /// Installed platforms for `Page::Library`'s dynamic single-row top bar:
+    /// `[All, ...installed]` in canonical [`PlatformFilter::ALL`] order when `>= 2`
+    /// distinct platforms are installed; empty (bar hidden) when `< 2`.
+    pub fn installed_library_platforms(&self) -> Vec<PlatformFilter> {
+        let mut present = Vec::new();
+        for &plat in &PlatformFilter::ALL[1..] {
+            if self.apps.iter().any(|pkg| {
+                pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(pkg.manifest.platform.as_deref())
+            }) {
+                present.push(plat);
+            }
+        }
+        if present.len() >= 2 {
+            let mut out = Vec::with_capacity(present.len() + 1);
+            out.push(PlatformFilter::All);
+            out.extend(present);
+            out
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Effective platform filter for `Page::Library` (converged to `All` when the
+    /// previously selected platform no longer exists or the bar is hidden).
+    pub fn effective_library_platform(&self) -> PlatformFilter {
+        let tabs = self.installed_library_platforms();
+        if tabs.contains(&self.library_platform) {
+            self.library_platform
+        } else {
+            PlatformFilter::All
+        }
+    }
+
+    /// Bitmask of [`CANONICAL_TAGS`] matching `package`, preferring Store `Origin.tags`
+    /// over `Manifest.tags` for sideloaded packages.
+    pub fn package_tag_mask(&self, package: &apps::App) -> u32 {
+        let kind = package.manifest.kind();
+        if kind == apps::Kind::Runtime {
+            return 0;
+        }
+        let origin = self.store.origins.get(package.id());
+        let raw: &[String] = origin
+            .filter(|o| !o.tags.is_empty())
+            .map_or(package.manifest.tags.as_slice(), |o| o.tags.as_slice());
+        let mut mask = 0u32;
+        for tag in raw {
+            if let Some(bit) = tag_index(tag, kind) {
+                mask |= 1u32 << bit;
+            }
+        }
+        if kind == apps::Kind::App {
+            let cat = origin
+                .and_then(|o| o.category.as_deref())
+                .or(package.manifest.category.as_deref());
+            if cat == Some("learning") {
+                if let Some(bit) = tag_index("learning", kind) {
+                    mask |= 1u32 << bit;
+                }
+            }
+        }
+        mask
+    }
+
+    /// Canonical tags with `>= 1` matching package on `page` (scoped by active platform on `Library`).
+    pub fn available_tags_on(&self, page: Page) -> Vec<(&'static str, usize)> {
+        let mut counts = [0usize; 22];
+        let want_service = page == Page::Services;
         match page {
-            Page::Games => Some(self.games_platform),
-            Page::Apps => Some(self.apps_platform),
+            Page::Library => {
+                let plat = self.effective_library_platform();
+                for pkg in &self.apps {
+                    if pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(pkg.manifest.platform.as_deref()) {
+                        let mask = self.package_tag_mask(pkg);
+                        for (idx, count) in counts.iter_mut().enumerate() {
+                            if (mask & (1u32 << idx)) != 0 {
+                                *count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            Page::Services => {
+                for svc in self.installed_services() {
+                    let mask = self.package_tag_mask(&svc.package);
+                    for (idx, count) in counts.iter_mut().enumerate() {
+                        if (mask & (1u32 << idx)) != 0 {
+                            *count += 1;
+                        }
+                    }
+                }
+            }
+            _ => return Vec::new(),
+        }
+        CANONICAL_TAGS
+            .iter()
+            .enumerate()
+            .filter(|(idx, def)| def.service == want_service && counts[*idx] > 0)
+            .map(|(idx, def)| (def.id, counts[idx]))
+            .collect()
+    }
+
+    /// Total packages on `page` in the current platform before tag filtering (used for `All (N)` in the drawer).
+    pub fn platform_pool_count_on(&self, page: Page) -> usize {
+        match page {
+            Page::Library => {
+                let plat = self.effective_library_platform();
+                self.apps
+                    .iter()
+                    .filter(|pkg| pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(pkg.manifest.platform.as_deref()))
+                    .count()
+            }
+            Page::Services => self.installed_services().len(),
+            _ => 0,
+        }
+    }
+
+    /// Active canonical tag filter on `page`.
+    pub fn active_tag_on(&self, page: Page) -> Option<&'static str> {
+        match page {
+            Page::Library => self.library_tag,
+            Page::Services => self.services_tag,
             _ => None,
+        }
+    }
+
+    /// Keeps platform, tag, and drawer focus valid after installs, removals, or metadata backfills.
+    fn converge_library_filters(&mut self) {
+        let tabs = self.installed_library_platforms();
+        if self.library_platform != PlatformFilter::All && !tabs.contains(&self.library_platform) {
+            self.library_platform = PlatformFilter::All;
+            self.library_tag = None;
+        }
+        if let Some(tag) = self.library_tag {
+            if !self.available_tags_on(Page::Library).iter().any(|(id, _)| *id == tag) {
+                self.library_tag = None;
+            }
+        }
+        if let Some(tag) = self.services_tag {
+            if !self.available_tags_on(Page::Services).iter().any(|(id, _)| *id == tag) {
+                self.services_tag = None;
+            }
+        }
+        if self.tag_drawer_open {
+            let tags = self.available_tags_on(self.page());
+            if tags.is_empty() {
+                self.tag_drawer_open = false;
+                self.tag_drawer_focus = 0;
+            } else {
+                self.tag_drawer_focus = self.tag_drawer_focus.min(tags.len());
+            }
         }
     }
 
@@ -4476,31 +4715,52 @@ impl App {
         self.grid_packages_on(self.page())
     }
 
-    fn grid_packages_on(&self, page: Page) -> impl Iterator<Item = &apps::App> {
-        let filter = self.platform_filter(page);
+    pub fn grid_packages_on(&self, page: Page) -> impl Iterator<Item = &apps::App> {
+        let plat = if page == Page::Library { Some(self.effective_library_platform()) } else { None };
+        let tag_mask = self
+            .active_tag_on(page)
+            .and_then(|id| CANONICAL_TAGS.iter().position(|def| def.id == id))
+            .map(|bit| 1u32 << bit);
         let apps = self.apps.iter().filter(move |package| {
-            package.manifest.kind() != apps::Kind::Runtime
-                && self.library_page(package) == page
-                && filter.is_none_or(|f| f.matches(package.manifest.platform.as_deref()))
+            page == Page::Library
+                && package.manifest.kind() != apps::Kind::Runtime
+                && plat.is_none_or(|f| f.matches(package.manifest.platform.as_deref()))
+                && tag_mask.is_none_or(|bit| (self.package_tag_mask(package) & bit) != 0)
         });
         let services = if page == Page::Services { self.installed_services() } else { &[] };
-        apps.chain(services.iter().map(|service| &service.package))
+        let services = services
+            .iter()
+            .map(|service| &service.package)
+            .filter(move |package| tag_mask.is_none_or(|bit| (self.package_tag_mask(package) & bit) != 0));
+        apps.chain(services)
     }
 
-    /// Where the library lists `package`: Games, Apps or Services. The Store's
-    /// category for it wins over its manifest's.
-    pub fn library_page(&self, package: &apps::App) -> Page {
+    /// Display kind label for an installed package's details (`Game`, `App`, or `Background Service`).
+    /// The Store's category for it wins over its manifest's.
+    pub fn package_kind_label(&self, package: &apps::App) -> T {
         if package.manifest.kind() == apps::Kind::Service {
-            return Page::Services;
+            return T::StoreService;
+        }
+        if self.is_game(package) {
+            T::StoreGame
+        } else {
+            T::StoreApp
+        }
+    }
+
+    /// True when an installed app's effective category (Store origin or manifest) is `"game"`.
+    pub fn is_game(&self, package: &apps::App) -> bool {
+        if package.manifest.kind() != apps::Kind::App {
+            return false;
         }
         let origin = self.store.origins.get(package.id());
-        match origin.and_then(|origin| origin.category.as_deref()).or(package.manifest.category.as_deref()) {
-            Some("game") => Page::Games,
-            _ => Page::Apps,
-        }
+        origin
+            .and_then(|origin| origin.category.as_deref())
+            .or(package.manifest.category.as_deref())
+            == Some("game")
     }
 
-    fn grid_package(&self) -> Option<&apps::App> {
+    pub fn grid_package(&self) -> Option<&apps::App> {
         self.grid_packages().nth(self.grid_tile)
     }
 
@@ -4520,36 +4780,118 @@ impl App {
         }
         for &action in &input.pressed {
             let page = self.page();
-            if matches!(page, Page::Games | Page::Apps) && matches!(action, Action::L | Action::R) {
-                let slot = if page == Page::Games { &mut self.games_platform } else { &mut self.apps_platform };
-                let next = slot.step(if action == Action::L { -1 } else { 1 });
-                if next != *slot {
-                    *slot = next;
-                    self.grid_tile = 0;
-                    self.revision += 1;
+            if self.tag_drawer_open {
+                let tags = self.available_tags_on(page);
+                if tags.is_empty() {
+                    self.tag_drawer_open = false;
+                    self.tag_drawer_focus = 0;
+                    continue;
+                }
+                let row_count = 1 + tags.len();
+                self.tag_drawer_focus = self.tag_drawer_focus.min(row_count - 1);
+                match action {
+                    Action::B | Action::X => {
+                        self.tag_drawer_open = false;
+                        self.revision += 1;
+                        return;
+                    }
+                    Action::Up => {
+                        self.tag_drawer_focus = self.tag_drawer_focus.saturating_sub(1);
+                    }
+                    Action::Down => {
+                        if self.tag_drawer_focus + 1 < row_count {
+                            self.tag_drawer_focus += 1;
+                        }
+                    }
+                    Action::L => {
+                        self.tag_drawer_focus = self.tag_drawer_focus.saturating_sub(5);
+                    }
+                    Action::R => {
+                        self.tag_drawer_focus = (self.tag_drawer_focus + 5).min(row_count - 1);
+                    }
+                    Action::A => {
+                        let focused_id = self.grid_package().map(|p| p.id().to_owned());
+                        let chosen = if self.tag_drawer_focus == 0 {
+                            None
+                        } else {
+                            tags.get(self.tag_drawer_focus - 1).map(|(id, _)| *id)
+                        };
+                        match page {
+                            Page::Library => self.library_tag = chosen,
+                            Page::Services => self.services_tag = chosen,
+                            _ => {}
+                        }
+                        self.tag_drawer_open = false;
+                        self.grid_tile = focused_id
+                            .as_deref()
+                            .and_then(|id| self.grid_packages().position(|p| p.id() == id))
+                            .unwrap_or(0);
+                        self.revision += 1;
+                        return;
+                    }
+                    Action::Y => {
+                        let focused_id = self.grid_package().map(|p| p.id().to_owned());
+                        match page {
+                            Page::Library => self.library_tag = None,
+                            Page::Services => self.services_tag = None,
+                            _ => {}
+                        }
+                        self.tag_drawer_open = false;
+                        self.grid_tile = focused_id
+                            .as_deref()
+                            .and_then(|id| self.grid_packages().position(|p| p.id() == id))
+                            .unwrap_or(0);
+                        self.revision += 1;
+                        return;
+                    }
+                    _ => {}
                 }
                 continue;
             }
+
+            if page == Page::Library && matches!(action, Action::L | Action::R) {
+                let tabs = self.installed_library_platforms();
+                if !tabs.is_empty() {
+                    let cur = tabs.iter().position(|&p| p == self.effective_library_platform()).unwrap_or(0) as isize;
+                    let delta = if action == Action::L { -1 } else { 1 };
+                    let next = (cur + delta).clamp(0, (tabs.len() - 1) as isize) as usize;
+                    if tabs[next] != self.library_platform {
+                        self.library_platform = tabs[next];
+                        self.library_tag = None;
+                        self.grid_tile = 0;
+                        self.revision += 1;
+                    }
+                    continue;
+                }
+            }
+
             let count = self.grid_packages().count();
             match action {
                 Action::B => {
                     self.pages.pop();
                     return;
                 }
-                Action::Left | Action::Right | Action::L | Action::R if count > 0 => {
-                    if let Some(mv) = carousel_step(self.grid_tile, count, action) {
-                        match mv {
-                            CarouselMove::Moved { next, .. } => self.grid_tile = next,
-                            CarouselMove::Edge(_) => self.revision += 1,
-                        }
-                        self.grid_turns.push((self.page(), mv));
+                Action::X => {
+                    let tags = self.available_tags_on(page);
+                    if tags.is_empty() {
+                        self.toast(self.t(T::NoTagsAvailable));
+                    } else {
+                        let active = self.active_tag_on(page);
+                        self.tag_drawer_focus = active
+                            .and_then(|t| tags.iter().position(|(id, _)| *id == t))
+                            .map_or(0, |idx| idx + 1);
+                        self.tag_drawer_open = true;
+                        self.revision += 1;
                     }
+                    return;
                 }
-                Action::X | Action::Y | Action::A if count > 0 => {
+                Action::Up | Action::Down | Action::Left | Action::Right | Action::L | Action::R if count > 0 => {
+                    self.grid_tile = grid_step_by(self.grid_tile, count, action, GRID_COLUMNS, GRID_PAGE_SIZE);
+                }
+                Action::Y | Action::A if count > 0 => {
                     if let Some(package) = self.grid_package() {
                         let (id, kind) = (package.id().to_owned(), package.manifest.kind());
                         match (action, self.page()) {
-                            (Action::X, _) => self.toggle_star(id),
                             (Action::Y, _) => self.open_details(id, kind),
                             (_, Page::Services) => self.open_service(id),
                             _ => self.launch(&id),
@@ -4593,12 +4935,16 @@ impl App {
     fn update_store(&mut self) {
         self.store.set_clock(self.time);
         let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
+        let grid_id = matches!(self.page(), Page::Library | Page::Services)
+            .then(|| self.grid_package().map(|package| package.id().to_owned()))
+            .flatten();
         let (notes, changed) = self.store.poll();
         if changed {
             self.revision += 1;
             self.refocus(focused);
-            if matches!(self.page(), Page::Games | Page::Apps) {
-                self.refocus_grid(None);
+            self.converge_library_filters();
+            if matches!(self.page(), Page::Library | Page::Services) {
+                self.refocus_grid(grid_id.as_deref());
             }
         }
         let offers = self.store_offers().len();
@@ -4690,40 +5036,12 @@ impl App {
         }
     }
 
-    /// Takes in what the inbox changed: the stars it asked for on this profile's Home, and the
-    /// apps and services it installed or removed.
+    /// Takes in what the inbox changed: the apps and services it installed or removed.
     fn adopt_inbox_changes(&mut self) {
-        let focused = self.favorite_at_focus();
-        self.take_inbox_stars();
+        inbox::take_device_stars(&self.prefix).finish();
+        inbox::take_stars(self.library.profile()).finish();
         self.services.asked = f64::NEG_INFINITY;
         self.refresh_apps_async();
-        self.refocus_favorites(focused.as_deref());
-    }
-
-    /// Adds the stars left for this profile (`launcher/inbox-stars`) and for the device
-    /// (`device/inbox-stars`, from a computer that wrote a card with no profile yet) to the
-    /// favorites and saves them; the Launcher alone writes its settings. The stars files go only
-    /// once they are saved, so a failed save tries again a minute later or at the next start.
-    fn take_inbox_stars(&mut self) {
-        let stars = inbox::take_device_stars(&self.prefix).and(inbox::take_stars(self.library.profile()));
-        let previous = self.settings.favorites.clone();
-        for id in &stars.ids {
-            if !self.starred(id) {
-                self.settings.favorites.push(id.clone());
-            }
-        }
-        if self.settings.favorites != previous {
-            // Drain any queued async settings writes first so nothing in flight
-            // can overwrite these newly adopted favorites after inbox-stars is consumed.
-            self.bg_writer.flush();
-            if let Err(error) = self.settings.save(&self.settings_path) {
-                eprintln!("Gizlet launcher: cannot save the inbox's stars: {error}");
-                self.settings.favorites = previous;
-                self.inbox.stars_retry = self.time + STARS_RETRY_SECONDS;
-                return;
-            }
-        }
-        stars.finish();
     }
 
     fn dismiss_inbox_summary(&mut self) {
@@ -5193,8 +5511,8 @@ impl App {
         self.package_size = None;
         self.size_work = None;
         match self.page() {
-            Page::Games | Page::Apps | Page::Services => self.refocus_grid(id.as_deref()),
-            Page::Home => self.refocus_favorites(id.as_deref()),
+            Page::Library | Page::Services => self.refocus_grid(id.as_deref()),
+            Page::Home => self.refocus_home(id.as_deref()),
             _ => {}
         }
     }
@@ -7113,11 +7431,7 @@ impl App {
             items.push(Item::new(ItemId::PackageUninstall(id.into()), t(T::StoreUninstall), ItemValue::Button));
         }
         items.push(Item::section(t(T::PackageAbout)));
-        let kind = match self.library_page(package) {
-            Page::Services => T::StoreService,
-            Page::Games => T::StoreGame,
-            _ => T::StoreApp,
-        };
+        let kind = self.package_kind_label(package);
         items.push(Item::info(t(T::PackageKind), t(kind)));
         // Its owner and name: a GitHub repository's, or a hosted gizlet's (gizlet.io/<owner>/<slug>).
         let source = origin.map_or_else(|| t(T::PackageFromFile), |origin| gizlet_launcher::store::source_name(&origin.repo).to_string());
@@ -7540,226 +7854,181 @@ mod tests {
     }
 
     #[test]
-    fn grid_input_turns_carousel_and_records_turns() {
-        let prefix = test_prefix("carousel-input");
-        for i in 0..5 {
+    fn grid_input_navigates_4col_grid_platforms_and_tag_drawer() {
+        let prefix = test_prefix("library-grid-input");
+        for i in 0..10 {
             install_app(&prefix, &format!("dev.example.app{i}"));
         }
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.push(Page::Apps);
+        // Tag a couple of apps via Store origin and manifest fallback.
+        app.store.origins.insert(
+            "dev.example.app0".into(),
+            serde_json::from_value(serde_json::json!({
+                "repo": "github.com/example/app0", "tags": ["retro", "jump"], "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
+            }))
+            .unwrap(),
+        );
+        app.apps.iter_mut().find(|a| a.id() == "dev.example.app1").unwrap().manifest.tags = vec!["puzzle".into()];
+        app.open_library();
+        assert_eq!(app.page(), Page::Library);
+        assert!(app.installed_library_platforms().is_empty(), "single native platform hides platform bar");
+
+        // 4-column D-pad + L/R paging (±8) when platform bar is hidden.
         app.grid_tile = 0;
-
-        app.grid_input(&press(Action::Left));
-        assert_eq!(app.grid_tile, 4);
-        assert_eq!(app.take_grid_turns(), vec![(Page::Apps, CarouselMove::Moved { next: 4, by: -1 })]);
-
-        app.grid_input(&press(Action::Up));
-        assert_eq!(app.grid_tile, 4, "Up is ignored in 1D Carousel");
-        assert!(app.take_grid_turns().is_empty());
-
         app.grid_input(&press(Action::Right));
-        assert_eq!(app.grid_tile, 0);
-        assert_eq!(app.take_grid_turns(), vec![(Page::Apps, CarouselMove::Moved { next: 0, by: 1 })]);
-
-        // L/R switches the platform filter on Apps (like Games) instead of paging the carousel.
-        app.grid_tile = 3;
+        assert_eq!(app.grid_tile, 1);
+        app.grid_input(&press(Action::Down));
+        assert_eq!(app.grid_tile, 5);
+        app.grid_input(&press(Action::Up));
+        assert_eq!(app.grid_tile, 1);
         app.grid_input(&press(Action::R));
-        assert_eq!(app.apps_platform, PlatformFilter::Native);
+        assert_eq!(app.grid_tile, 9, "R pages +8 clamped to last");
+        app.grid_input(&press(Action::L));
+        assert_eq!(app.grid_tile, 1, "L pages -8");
+
+        // X opens the Tag filter drawer listing only canonical tags with >= 1 match.
+        let avail = app.available_tags_on(Page::Library);
+        assert_eq!(avail, vec![("arcade", 1), ("puzzle", 1), ("platformer", 1)]);
+        app.grid_input(&press(Action::X));
+        assert!(app.tag_drawer_open);
+        assert_eq!(app.tag_drawer_focus, 0);
+        // Select "puzzle" (row 2 -> index 1 in avail) and apply with A.
+        app.grid_input(&press(Action::Down));
+        app.grid_input(&press(Action::Down));
+        assert_eq!(app.tag_drawer_focus, 2);
+        app.grid_input(&press(Action::A));
+        assert!(!app.tag_drawer_open);
+        assert_eq!(app.library_tag, Some("puzzle"));
+        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.app1"]);
         assert_eq!(app.grid_tile, 0);
-        assert!(app.take_grid_turns().is_empty());
+
+        // Re-opening drawer focuses currently active tag row; Y clears filter & closes.
+        app.grid_input(&press(Action::X));
+        assert!(app.tag_drawer_open);
+        assert_eq!(app.tag_drawer_focus, 2);
+        app.grid_input(&press(Action::Y));
+        assert!(!app.tag_drawer_open);
+        assert_eq!(app.library_tag, None);
+        assert_eq!(app.grid_packages().count(), 10);
+
+        // B cancels drawer without changing active filter.
+        app.grid_input(&press(Action::X));
+        app.grid_input(&press(Action::Down));
+        app.grid_input(&press(Action::B));
+        assert!(!app.tag_drawer_open);
+        assert_eq!(app.library_tag, None);
         let _ = std::fs::remove_dir_all(prefix);
     }
 
     #[test]
-    fn home_input_turns_favorites_3d_carousel_and_static_overlays_sleep() {
-        let prefix = test_prefix("home-carousel-idle");
-        for i in 0..5 {
-            install_app(&prefix, &format!("dev.example.fav{i}"));
+    fn home_recent_8_plus_1_and_view_all_carousel() {
+        let prefix = test_prefix("home-recent-8-plus-1");
+        // 0 apps -> empty Home, focus on Dock.
+        let app0 = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app0.home_slot_count(), 0);
+        assert!(!app0.home_has_view_all());
+        assert_eq!(app0.home_row, HomeRow::Buttons);
+
+        // 8 apps -> exactly 8 slots, NO View All card.
+        for i in 0..8 {
+            install_app(&prefix, &format!("dev.example.app{i:02}"));
         }
-        let mut app = App::with_prefix(prefix.clone(), None);
-        app.settings.favorites = (0..5).map(|i| format!("dev.example.fav{i}")).collect();
-        app.home_row = HomeRow::Tiles;
-        app.home_tile = 0;
+        let mut app8 = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app8.home_slot_count(), 8);
+        assert!(!app8.home_has_view_all());
+        assert_eq!(app8.home_row, HomeRow::Tiles);
+        app8.home_tile = 0;
+        app8.home_input(&press(Action::Left));
+        assert_eq!(app8.home_tile, 7);
+        assert!(!app8.home_is_view_all());
 
-        app.home_input(&press(Action::Left));
-        assert_eq!(app.home_tile, 4);
-        assert_eq!(app.take_grid_turns(), vec![(Page::Home, CarouselMove::Moved { next: 4, by: -1 })]);
+        // 10 apps -> 8 recent + 9th-slot View All card; Left from slot 0 wraps straight to View All, A opens Library.
+        for i in 8..10 {
+            install_app(&prefix, &format!("dev.example.app{i:02}"));
+        }
+        let mut app10 = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app10.home_packages().len(), 10);
+        assert!(app10.home_has_view_all());
+        assert_eq!(app10.home_slot_count(), 9);
+        assert_eq!(app10.home_row, HomeRow::Tiles);
+        app10.home_tile = 0;
 
-        app.home_input(&press(Action::R));
-        assert_eq!(app.home_tile, 3);
-        assert_eq!(app.take_grid_turns(), vec![(Page::Home, CarouselMove::Moved { next: 3, by: 4 })]);
+        app10.home_input(&press(Action::Left));
+        assert_eq!(app10.home_tile, 8);
+        assert!(app10.home_is_view_all());
+        assert!(app10.home_package_at(8).is_none());
+        assert_eq!(app10.take_grid_turns(), vec![(Page::Home, CarouselMove::Moved { next: 8, by: -1 })]);
+
+        // Y on View All does nothing; A opens Page::Library.
+        app10.home_input(&press(Action::Y));
+        assert_eq!(app10.page(), Page::Home);
+        app10.home_input(&press(Action::A));
+        assert_eq!(app10.page(), Page::Library);
+        assert_eq!(app10.grid_packages().count(), 10);
+
+        // Dropping from 10 to 8 apps removes View All and clamps home_tile cleanly.
+        app10.pages.pop();
+        app10.home_tile = 8;
+        app10.apps.truncate(8);
+        app10.refocus_home(None);
+        assert!(!app10.home_has_view_all());
+        assert_eq!(app10.home_tile, 7);
 
         // Dialog animates only during its opening entrance, then sleeps at idle.
-        app.time = 10.0;
-        app.dialog = Some(Dialog { title: "Test".into(), buttons: vec![("OK".into(), DialogAction::Close)], focus: 0, opened: 10.0 });
-        assert!(app.animating());
-        app.time = 10.30;
-        assert!(!app.animating());
-        app.dialog = None;
+        app10.time = 10.0;
+        app10.dialog = Some(Dialog { title: "Test".into(), buttons: vec![("OK".into(), DialogAction::Close)], focus: 0, opened: 10.0 });
+        assert!(app10.animating());
+        app10.time = 10.30;
+        assert!(!app10.animating());
+        app10.dialog = None;
 
         // Keyboard relies on 2 Hz caret redraw in main.rs, not 60 FPS animating().
-        app.keyboard = Some(Keyboard::hostname("Title".into(), ""));
-        assert!(!app.animating());
-        app.keyboard = None;
+        app10.keyboard = Some(Keyboard::hostname("Title".into(), ""));
+        assert!(!app10.animating());
+        app10.keyboard = None;
 
         let _ = std::fs::remove_dir_all(prefix);
     }
 
-    mod favorite_order {
-        use super::*;
-        use Action::*;
+    #[test]
+    fn services_grid_supports_service_tag_drawer_and_empty_toast() {
+        let prefix = test_prefix("services-tag-drawer");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.services.list = Some(Ok(simulated_services()));
+        app.open_services();
+        assert_eq!(app.page(), Page::Services);
+        assert_eq!(app.grid_packages().count(), 2);
 
-        fn launcher(name: &str, count: usize) -> App {
-            let prefix = test_prefix(name);
-            let ids: Vec<_> = (0..count).map(|i| format!("dev.example.fav{i}")).collect();
-            for id in &ids {
-                install_app(&prefix, id);
-            }
-            let mut app = App::with_prefix(prefix, None);
-            app.settings.favorites = ids;
-            app.settings.save(&app.settings_path).unwrap();
-            app.home_row = HomeRow::Tiles;
-            app
-        }
+        // With no tags yet, pressing X shows a toast instead of opening an empty drawer.
+        app.grid_input(&press(Action::X));
+        assert!(!app.tag_drawer_open);
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::NoTagsAvailable)));
 
-        fn tap(app: &mut App, actions: &[Action]) {
-            for &action in actions {
-                app.handle_input(&press(action), 0.01);
-                app.handle_input(&Input::default(), 0.01); // release before moving
-            }
-        }
+        // Add Store origin tags (using alias "vpn" -> "network" and "backup" -> "sync").
+        app.store.origins.insert(
+            "io.gizlet.tailscale".into(),
+            serde_json::from_value(serde_json::json!({
+                "repo": "github.com/gizlet/tailscale", "tags": ["vpn"], "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
+            }))
+            .unwrap(),
+        );
+        app.store.origins.insert(
+            "dev.example.clock-sync".into(),
+            serde_json::from_value(serde_json::json!({
+                "repo": "github.com/example/clock-sync", "tags": ["backup"], "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(app.available_tags_on(Page::Services), vec![("network", 1), ("sync", 1)]);
 
-        fn draft(app: &App) -> Vec<&str> {
-            (0..app.favorite_order.len()).map(|i| app.favorite_order.id(i)).collect()
-        }
-
-        #[test]
-        fn entry_needs_two_visible_stars_and_tile_focus() {
-            let mut app = launcher("order-entry", 2);
-            let ids = std::mem::take(&mut app.settings.favorites);
-            tap(&mut app, &[X]);
-            assert_eq!(app.page(), Page::Home);
-            app.settings.favorites = vec![ids[0].clone(), "dev.example.hidden".into()];
-            tap(&mut app, &[X]);
-            assert_eq!(app.page(), Page::Home);
-            app.settings.favorites = ids.clone();
-            tap(&mut app, &[Down, X]);
-            assert_eq!(app.page(), Page::Home);
-            tap(&mut app, &[Up, X]);
-            assert_eq!(app.page(), Page::FavoriteOrder);
-            assert_eq!(app.return_page().pages, [Page::Home]);
-            tap(&mut app, &[A, Right]);
-            app.apps.retain(|p| p.id() == ids[0]);
-            app.refocus_favorites(None);
-            assert!(!app.favorite_order.carrying());
-            assert_eq!(app.favorite_order.visible(), 0..1);
-            app.apps.clear();
-            app.refocus_favorites(None);
-            tap(&mut app, &[A, Right, X, B]);
-            assert_eq!((app.page(), app.home_row), (Page::Home, HomeRow::Buttons));
-            let _ = std::fs::remove_dir_all(&app.prefix);
-        }
-
-        #[test]
-        fn undo_one_pickup_then_cancel_the_entire_draft() {
-            let mut app = launcher("order-undo", 11);
-            let saved = app.settings.favorites.clone();
-            tap(&mut app, &[Right, Right, X]);
-            assert_eq!(app.favorite_order.focus, 2);
-            tap(&mut app, &[A, Left, Left, Left, Up, A]);
-            assert_eq!(&draft(&app)[..3], [&saved[2], &saved[0], &saved[1]]);
-            assert_eq!(app.favorite_order.focus, 0);
-            let placed = draft(&app).into_iter().map(str::to_owned).collect::<Vec<_>>();
-            tap(&mut app, &[Right, Right, A, Down, Down, Right, Down]);
-            assert_eq!(app.favorite_order.focus, 10);
-            assert_eq!(app.favorite_order.visible(), 4..11);
-            assert_eq!(draft(&app)[10], saved[1]);
-            tap(&mut app, &[B]);
-            assert_eq!(draft(&app), placed);
-            assert_eq!(app.favorite_order.focus, 2);
-            assert_eq!(app.favorite_order.visible(), 0..8);
-            assert!(!app.favorite_order.carrying());
-            tap(&mut app, &[B]);
-            assert_eq!(app.page(), Page::Home);
-            assert_eq!(app.favorite_at_focus().as_ref(), Some(&saved[1]));
-            assert_eq!(app.settings.favorites, saved);
-            assert_eq!(Settings::load(&app.settings_path).favorites, saved);
-            let _ = std::fs::remove_dir_all(&app.prefix);
-        }
-
-        #[test]
-        fn pin_service_and_save_only_surviving_editable_slots() {
-            let mut app = launcher("order-live", 5);
-            app.services.list = Some(Ok(simulated_services()));
-            let service = "io.gizlet.tailscale";
-            let hidden = "dev.example.hidden";
-            let [a, b, c, d, new] = std::array::from_fn(|i| app.settings.favorites[i].clone());
-            app.settings.favorites = vec![a.clone(), hidden.into(), b.clone(), c.clone(), d.clone(), service.into()];
-            app.home_tile = 4;
-            tap(&mut app, &[X, X]);
-            assert_eq!(draft(&app), [service, &a, &b, &c, &d]);
-            std::fs::write(inbox::stars_path(app.library.profile()), format!("{new}\n{service}\n")).unwrap();
-            app.take_inbox_stars();
-            assert_eq!(Settings::load(&app.settings_path).favorites, [&a, hidden, &b, &c, &d, service, &new]);
-            app.toggle_star(b.clone());
-            app.apps.retain(|p| p.id() != c); // became hidden just before Start
-            app.settings.theme = Theme::Light;
-            app.save(); // queued preferences must never overwrite the order
-            tap(&mut app, &[Start]);
-            assert_eq!(app.page(), Page::Home);
-            assert_eq!(app.favorite_at_focus().as_deref(), Some(service));
-            // Removing b made c the third favorite. Hiding c fixes it in that latest slot.
-            assert_eq!(app.settings.favorites, [service, hidden, &c, &a, &d, &new]);
-            assert_eq!(Settings::load(&app.settings_path), app.settings);
-            app.toggle_star(b.clone());
-            app.flush_saves();
-            assert_eq!(app.settings.favorites.last(), Some(&b));
-            let _ = std::fs::remove_dir_all(&app.prefix);
-        }
-
-        #[test]
-        fn failed_save_keeps_the_carried_item_and_retry_survives_restart() {
-            let mut app = launcher("order-fail", 5);
-            let saved = app.settings.favorites.clone();
-            tap(&mut app, &[Right, Right, X, A, Right, Right]);
-            assert_eq!(app.favorite_order.focus, 4);
-            let path = app.settings_path.clone();
-            app.settings_path = path.parent().unwrap().to_owned(); // cannot replace a directory
-            tap(&mut app, &[Start]);
-            assert_eq!(app.page(), Page::FavoriteOrder);
-            assert!(app.favorite_order.carrying());
-            assert_eq!(app.toasts.last().unwrap().text, app.t(T::FavoritesSaveFailed));
-            assert_eq!(app.settings.favorites, saved);
-            assert_eq!(Settings::load(&path).favorites, saved);
-            app.settings_path = path;
-            tap(&mut app, &[Start]);
-            assert_eq!((app.page(), app.home_tile), (Page::Home, 4));
-            assert_eq!(app.favorite_at_focus().as_ref(), Some(&saved[2]));
-            let fresh = App::with_prefix(app.prefix.clone(), None);
-            assert_eq!(fresh.settings.favorites, [0, 1, 3, 4, 2].map(|i| saved[i].as_str()));
-            let _ = std::fs::remove_dir_all(&app.prefix);
-        }
-
-        #[cfg(not(feature = "gizlet-os"))]
-        #[test]
-        fn switching_profiles_discards_a_draft_and_keeps_separate_orders() {
-            let mut app = launcher("order-profile", 3);
-            let profiles = Profiles::new(app.prefix.clone());
-            let first = profiles.current_id().unwrap();
-            let other = profiles.create("Other").unwrap();
-            let original = app.settings.favorites.clone();
-            tap(&mut app, &[Right, X, X, Start, X, Right, X]);
-            assert!(app.favorite_order.changed());
-            profiles::prepare_switch(&app.library, &profiles, &other.id, None).unwrap();
-            app.reload_profile();
-            assert_eq!(app.page(), Page::Home);
-            assert!(draft(&app).is_empty());
-            assert!(app.settings.favorites.is_empty());
-            profiles::prepare_switch(&app.library, &profiles, &first, None).unwrap();
-            app.reload_profile();
-            assert_eq!(app.settings.favorites, [1, 0, 2].map(|i| original[i].as_str()));
-            let _ = std::fs::remove_dir_all(&app.prefix);
-        }
+        app.grid_input(&press(Action::X));
+        assert!(app.tag_drawer_open);
+        app.grid_input(&press(Action::Down));
+        app.grid_input(&press(Action::A));
+        assert!(!app.tag_drawer_open);
+        assert_eq!(app.services_tag, Some("network"));
+        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["io.gizlet.tailscale"]);
+        let _ = std::fs::remove_dir_all(prefix);
     }
 
     #[test]
@@ -7768,7 +8037,7 @@ mod tests {
         install_app(&prefix, "dev.example.first");
         install_app(&prefix, "dev.example.selected");
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.push(Page::Apps);
+        app.open_library();
         app.refocus_grid(Some("dev.example.selected"));
         assert_eq!(app.grid_package().unwrap().id(), "dev.example.selected");
         let before = app.grid_tile;
@@ -7777,7 +8046,7 @@ mod tests {
         let mut restored = App::with_prefix(prefix.clone(), None);
         restored.apps.reverse();
         assert!(restored.restore_page(serde_json::from_slice(&snapshot).unwrap()));
-        assert_eq!(restored.page(), Page::Apps);
+        assert_eq!(restored.page(), Page::Library);
         assert_ne!(restored.grid_tile, before);
         assert_eq!(restored.grid_package().unwrap().id(), "dev.example.selected");
 
@@ -8036,7 +8305,7 @@ mod tests {
         let profiles = Profiles::new(prefix.clone());
         let profile = profiles.create("Ann").unwrap();
         let path = crate::settings::settings_path(&profiles.dir().join(&profile.id));
-        let settings = Settings { theme: Theme::Light, favorites: vec!["dev.example.game".into()], ..Settings::default() };
+        let settings = Settings { theme: Theme::Light, ..Settings::default() };
         settings.save(&path).unwrap();
         profiles::prepare_switch(&app.library, &profiles, &profile.id, None).unwrap();
 
@@ -8176,7 +8445,7 @@ mod tests {
         let items = app.settings_items(Category::Store);
         assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.live 1.0.0"]), app.t(T::InboxStatusDone))));
         assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.pixel 0.2.0"]), app.t(T::InboxStatusWaiting))));
-        // It finishes, one change rejected, after asking for the app to be starred on this profile's Home.
+        // It finishes, one change rejected, and discards any legacy inbox-stars file.
         let stars = inbox::stars_path(app.library.profile());
         std::fs::write(&stars, "io.gizlet.live\n").unwrap();
         std::fs::write(dir.join(inbox::RESULTS), results(Some("2026-12-07T09:42:31Z"), vec![
@@ -8186,9 +8455,7 @@ mod tests {
         tick_inbox(&mut app, 1.0);
         assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 1, failed: 1, waiting: 0, unstarred: 0 }));
         assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerSome.fmt(app.lang(), &["1", "1"]), None, true)));
-        assert!(app.starred("io.gizlet.live"), "the star the inbox asked for is on Home");
-        assert_eq!(Settings::load(&app.settings_path).favorites, ["io.gizlet.live"], "saved by the Launcher");
-        assert!(!stars.exists());
+        assert!(!stars.exists(), "legacy inbox-stars file is discarded cleanly");
         let items = app.settings_items(Category::Store);
         assert!(items.contains(&Item::section(app.t(T::InboxSection))));
         assert!(items.contains(&Item::notice(T::InboxSummarySome.fmt(app.lang(), &["1", "1"]), T::InboxFrom.fmt(app.lang(), &["Gizlet for macOS 0.2.0"]))));
@@ -8237,90 +8504,20 @@ mod tests {
     }
 
     #[test]
-    fn the_launcher_starts_with_the_stars_the_inbox_left() {
-        let prefix = test_prefix("inbox-stars");
+    fn the_launcher_discards_legacy_inbox_stars_on_boot_and_shows_installed_apps_on_home() {
+        let prefix = test_prefix("inbox-stars-discard");
         install_app(&prefix, "io.gizlet.live");
         install_app(&prefix, "io.gizlet.emu");
-        // A custom boot.ini entry ran instead of the Launcher while the inbox starred both.
         let profile = Library::new(prefix.clone()).profile().to_path_buf();
-        let mut settings = Settings { theme: Theme::Light, ..Settings::default() };
-        settings.favorites.push("io.gizlet.emu".into());
-        settings.save(&crate::settings::settings_path(&profile)).unwrap();
-        std::fs::write(inbox::stars_path(&profile), "io.gizlet.live\nio.gizlet.emu\n").unwrap();
-        let app = App::with_prefix(prefix.clone(), None);
-        assert_eq!(app.settings.favorites, ["io.gizlet.emu", "io.gizlet.live"]);
-        assert_eq!(app.home_row, HomeRow::Tiles);
-        let saved = Settings::load(&crate::settings::settings_path(&profile));
-        assert_eq!((saved.favorites.as_slice(), saved.theme), (&["io.gizlet.emu".to_string(), "io.gizlet.live".to_string()][..], Theme::Light));
-        assert!(!inbox::stars_path(&profile).exists());
-        let _ = std::fs::remove_dir_all(prefix);
-    }
-
-    #[test]
-    fn the_launcher_takes_the_stars_a_computer_left_for_the_device() {
-        let prefix = test_prefix("device-stars");
-        for id in ["io.gizlet.live", "io.gizlet.emu", "io.gizlet.pixel"] {
-            install_app(&prefix, id);
-        }
-        // A computer installed two apps on a freshly written card, which had no profile to star them in.
         std::fs::create_dir_all(prefix.join("device")).unwrap();
-        std::fs::write(inbox::device_stars_path(&prefix), "io.gizlet.live\nio.gizlet.emu\n").unwrap();
-        let mut app = App::with_prefix(prefix.clone(), None);
-        let profile = app.library.profile().to_path_buf();
-        assert_eq!(app.settings.favorites, ["io.gizlet.live", "io.gizlet.emu"]);
+        std::fs::create_dir_all(profile.join("launcher")).unwrap();
+        std::fs::write(inbox::stars_path(&profile), "io.gizlet.live\nio.gizlet.emu\n").unwrap();
+        std::fs::write(inbox::device_stars_path(&prefix), "io.gizlet.live\n").unwrap();
+        let app = App::with_prefix(prefix.clone(), None);
         assert_eq!(app.home_row, HomeRow::Tiles);
-        assert_eq!(Settings::load(&crate::settings::settings_path(&profile)).favorites, ["io.gizlet.live", "io.gizlet.emu"]);
+        assert_eq!(app.home_slot_count(), 2);
+        assert!(!inbox::stars_path(&profile).exists());
         assert!(!inbox::device_stars_path(&prefix).exists());
-        // A star that appears while it runs, as the boot's inbox apply moves one into the profile, is taken within a second.
-        let tick = |app: &mut App, dt: f32| {
-            app.update(&Input::default(), dt);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while app.inbox.work.is_some() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                app.update(&Input::default(), 0.0);
-            }
-        };
-        tick(&mut app, 0.01);
-        std::fs::write(inbox::stars_path(&profile), "io.gizlet.pixel\n").unwrap();
-        tick(&mut app, 1.0);
-        assert!(app.starred("io.gizlet.pixel"));
-        assert_eq!(Settings::load(&crate::settings::settings_path(&profile)).favorites, ["io.gizlet.live", "io.gizlet.emu", "io.gizlet.pixel"]);
-        assert!(!inbox::stars_waiting(&prefix, &profile));
-        let _ = std::fs::remove_dir_all(prefix);
-    }
-
-    #[test]
-    fn stars_whose_save_failed_are_saved_on_a_later_try() {
-        let prefix = test_prefix("stars-retry");
-        install_app(&prefix, "io.gizlet.live");
-        let mut app = App::with_prefix(prefix.clone(), None);
-        let profile = app.library.profile().to_path_buf();
-        let settings = crate::settings::settings_path(&profile);
-        // The settings cannot be saved: a folder in their place, as a full partition would refuse them.
-        let _ = std::fs::remove_file(&settings);
-        std::fs::create_dir_all(settings.join("blocked")).unwrap();
-        std::fs::write(inbox::stars_path(&profile), "io.gizlet.live\n").unwrap();
-        let tick = |app: &mut App, dt: f32| {
-            app.update(&Input::default(), dt);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while app.inbox.work.is_some() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                app.update(&Input::default(), 0.0);
-            }
-        };
-        tick(&mut app, 0.01);
-        tick(&mut app, 1.0);
-        assert!(!app.starred("io.gizlet.live"));
-        assert!(!inbox::stars_path(&profile).exists(), "taken under a name of its own");
-        assert!(inbox::stars_waiting(&prefix, &profile), "the taken file still waits");
-        // Not tried again at once, then tried again once the minute has passed and the save works.
-        std::fs::remove_dir_all(&settings).unwrap();
-        tick(&mut app, 1.0);
-        assert!(!app.starred("io.gizlet.live"));
-        tick(&mut app, STARS_RETRY_SECONDS as f32);
-        assert!(app.starred("io.gizlet.live"));
-        assert_eq!(Settings::load(&settings).favorites, ["io.gizlet.live"]);
-        assert!(!inbox::stars_waiting(&prefix, &profile));
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -8867,7 +9064,7 @@ mod tests {
     }
 
     #[test]
-    fn home_categories_open_disjoint_installed_grids() {
+    fn home_dock_opens_unified_library_and_services_and_maps_legacy_pages() {
         let prefix = test_prefix("home-categories");
         let library = "dev.example.library";
         let puzzle = "dev.example.puzzle";
@@ -8881,24 +9078,29 @@ mod tests {
             "repo": "github.com/idy/my-pocket-library", "category": "learning",
             "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
         })).unwrap());
-        assert_eq!(&HomeButton::ALL[..3], &[HomeButton::Games, HomeButton::Apps, HomeButton::Services]);
-        assert_eq!(serde_json::from_str::<Page>("\"Learning\"").unwrap(), Page::Apps);
+        assert_eq!(HomeButton::ALL, [HomeButton::Library, HomeButton::Services, HomeButton::Store, HomeButton::Settings, HomeButton::Power]);
+        assert_eq!(serde_json::from_str::<Page>("\"Games\"").unwrap(), Page::Library);
+        assert_eq!(serde_json::from_str::<Page>("\"Apps\"").unwrap(), Page::Library);
+        assert_eq!(serde_json::from_str::<Page>("\"Learning\"").unwrap(), Page::Library);
+        assert_eq!(serde_json::from_str::<Page>("\"FavoriteOrder\"").unwrap(), Page::Home);
         let mut old = serde_json::to_value(app.return_page()).unwrap();
         old.as_object_mut().unwrap().remove("home_shortcut");
         old["home_button"] = 2.into();
         old["pages"] = serde_json::json!(["Home", "Learning"]);
         assert!(app.restore_page(serde_json::from_value(old).unwrap()));
-        assert_eq!(app.page(), Page::Apps);
-        assert_eq!(HomeButton::ALL[app.home_button], HomeButton::Apps);
+        assert_eq!(app.page(), Page::Library);
+        assert_eq!(HomeButton::ALL[app.home_button], HomeButton::Library);
         app.grid_input(&press(Action::B));
         app.home_row = HomeRow::Buttons;
-        for (index, (page, expected)) in [(Page::Games, vec![puzzle]), (Page::Apps, vec![legacy, library]), (Page::Services, vec![])].into_iter().enumerate() {
+        for (index, (page, expected_count)) in [(Page::Library, 3usize), (Page::Services, 0usize)].into_iter().enumerate() {
             app.home_button = index;
             app.home_input(&press(Action::A));
             assert_eq!(app.page(), page);
-            assert_eq!(app.grid_packages().map(|package| package.id()).collect::<Vec<_>>(), expected);
+            assert_eq!(app.grid_packages().count(), expected_count);
             app.grid_input(&press(Action::B));
         }
+        // Legacy "learning" category automatically exposes the canonical "learning" tag in Library.
+        assert_eq!(app.available_tags_on(Page::Library), vec![("learning", 1)]);
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -8931,7 +9133,8 @@ mod tests {
             "repo": "github.com/example/stored", "category": "game", "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
         } }).to_string()).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.push(Page::Games);
+        app.open_library();
+        app.refocus_grid(Some(stored));
         app.grid_input(&press(Action::Y));
         let radios = |app: &App| -> Vec<(Channel, bool)> {
             app.app_items().iter().filter_map(|item| match (&item.id, &item.value) {
@@ -8955,7 +9158,8 @@ mod tests {
         install_app(&prefix, sideloaded);
         app.handle_input(&press(Action::B), 0.01);
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.push(Page::Apps);
+        app.open_library();
+        app.refocus_grid(Some(sideloaded));
         app.grid_input(&press(Action::Y));
         assert_eq!(app.selected_app().unwrap().id(), sideloaded);
         assert!(radios(&app).is_empty());
@@ -8977,7 +9181,8 @@ mod tests {
         let mut app = App::with_prefix(prefix.clone(), None);
 
         // A game from the Store: Y shows where it came from and links its Store page.
-        app.push(Page::Games);
+        app.open_library();
+        app.refocus_grid(Some(stored));
         app.grid_input(&press(Action::Y));
         assert_eq!(app.page(), Page::AppDetails);
         assert_eq!(app.selected_app().unwrap().id(), stored);
@@ -9009,13 +9214,12 @@ mod tests {
         app.handle_input(&press(Action::Down), 0.01);
         assert_eq!(app.app_items()[app.focus.item].id, ItemId::PackageOpen(stored.into()));
         app.handle_input(&press(Action::B), 0.01);
-        assert_eq!(app.page(), Page::Games);
+        assert_eq!(app.page(), Page::Library);
         assert_eq!(app.grid_package().unwrap().id(), stored);
         assert!(app.package_size.is_none(), "measured again next time");
 
         // An app installed from a file has no Store page, and uninstalls from its details.
-        app.handle_input(&press(Action::B), 0.01);
-        app.push(Page::Apps);
+        app.refocus_grid(Some(sideloaded));
         app.grid_input(&press(Action::Y));
         assert_eq!(app.selected_app().unwrap().id(), sideloaded);
         let items = app.app_items();
@@ -9046,7 +9250,7 @@ mod tests {
         app.apps_stamp = None;
         app.refresh_apps();
         app.update(&Input::default(), 0.01);
-        assert_eq!(app.page(), Page::Apps, "the details close once it is gone");
+        assert_eq!(app.page(), Page::Library, "the details close once it is gone");
         assert!(!prefix.join("device/packages/apps").join(sideloaded).exists());
         assert!(app.toasts.iter().any(|toast| toast.text == T::StoreRemoved.fmt(app.lang(), &[sideloaded])));
         let _ = std::fs::remove_dir_all(prefix);
@@ -9064,13 +9268,12 @@ mod tests {
     }
 
     #[test]
-    fn y_on_a_favorite_or_a_service_opens_its_details() {
-        let prefix = test_prefix("favorite-details");
+    fn y_on_a_home_app_or_a_service_opens_its_details() {
+        let prefix = test_prefix("home-app-details");
         let id = "dev.example.favorite";
         install_app(&prefix, id);
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.settings.favorites = vec![id.into()];
-        app.home_row = HomeRow::Tiles;
+        assert_eq!(app.home_row, HomeRow::Tiles);
         app.home_input(&press(Action::Y));
         assert_eq!(app.page(), Page::AppDetails);
         assert_eq!(app.selected_app().unwrap().id(), id);
@@ -9596,12 +9799,11 @@ mod tests {
         let prefix = test_prefix("button-test-in-settings");
         let mut app = App::with_prefix(prefix.clone(), None);
 
-        // Home dock no longer contains a dedicated Button Test button.
+        // Home dock is centered 5-button layout without Button Test or split Games/Apps.
         assert_eq!(
             HomeButton::ALL,
             [
-                HomeButton::Games,
-                HomeButton::Apps,
+                HomeButton::Library,
                 HomeButton::Services,
                 HomeButton::Store,
                 HomeButton::Settings,
@@ -9609,16 +9811,17 @@ mod tests {
             ]
         );
 
-        // Saved return pages from older Launchers pointing at ButtonTest map to Settings.
+        // Saved return pages from older Launchers pointing at ButtonTest map to Settings,
+        // and Games/Apps map to Library.
         let mut saved = serde_json::to_value(app.return_page()).unwrap();
         saved["home_shortcut"] = serde_json::json!("ButtonTest");
         assert!(app.restore_page(serde_json::from_value(saved).unwrap()));
         assert_eq!(HomeButton::ALL[app.home_button], HomeButton::Settings);
 
         for (legacy_index, expected) in [
-            (0, HomeButton::Games),
-            (1, HomeButton::Apps),
-            (2, HomeButton::Apps),
+            (0, HomeButton::Library),
+            (1, HomeButton::Library),
+            (2, HomeButton::Library),
             (3, HomeButton::Services),
             (4, HomeButton::Store),
             (5, HomeButton::Settings),
@@ -9689,23 +9892,23 @@ mod tests {
         fn the_dock_shows_now_playing_between_store_and_settings_and_keeps_the_focused_button() {
             let prefix = test_prefix("np-dock");
             let mut app = App::with_prefix(prefix.clone(), None);
-            assert_eq!(app.dock(), HomeButton::ALL, "nothing plays: the usual six");
+            assert_eq!(app.dock(), HomeButton::ALL, "nothing plays: the usual five");
             app.home_row = HomeRow::Buttons;
             app.focus_dock(HomeButton::Power);
             playing(&mut app);
             use HomeButton::*;
-            assert_eq!(app.dock(), [Games, Apps, Services, Store, NowPlaying, Settings, Power]);
+            assert_eq!(app.dock(), [Library, Services, Store, NowPlaying, Settings, Power]);
             assert_eq!(app.dock_button(), Power, "the focus stays on the same button, one place on");
             step(&mut app, Action::Left);
             step(&mut app, Action::Left);
             assert_eq!(app.dock_button(), NowPlaying);
             step(&mut app, Action::Right);
-            assert_eq!((app.dock_button(), app.home_button), (Settings, 5));
+            assert_eq!((app.dock_button(), app.home_button), (Settings, 4));
 
             app.now_playing.watch.report(State::default());
             app.update(&Input::default(), 0.01);
             assert_eq!(app.dock(), HomeButton::ALL, "the others go back to their places");
-            assert_eq!((app.dock_button(), app.home_button), (Settings, 4));
+            assert_eq!((app.dock_button(), app.home_button), (Settings, 3));
 
             playing(&mut app);
             app.focus_dock(NowPlaying);
@@ -9723,7 +9926,7 @@ mod tests {
             let prefix = test_prefix("np-return");
             install_app(&prefix, LIVE);
             let mut app = App::with_prefix(prefix.clone(), None);
-            app.push(Page::Apps);
+            app.open_library();
             let mut saved = serde_json::to_value(app.return_page()).unwrap();
             assert!(saved["launched"].is_null());
             saved["launched"] = LIVE.into();
@@ -9732,7 +9935,7 @@ mod tests {
             let mut back = App::with_prefix(prefix.clone(), None);
             assert!(back.restore_page(serde_json::from_value(saved.clone()).unwrap()));
             back.update(&Input::default(), 0.01);
-            assert_eq!(back.page(), Page::Apps, "no state yet");
+            assert_eq!(back.page(), Page::Library, "no state yet");
             playing(&mut back);
             assert_eq!((back.page(), back.home_row, back.dock_button()), (Page::Home, HomeRow::Buttons, HomeButton::NowPlaying));
 
@@ -9741,7 +9944,7 @@ mod tests {
             let mut other = App::with_prefix(prefix.clone(), None);
             assert!(other.restore_page(serde_json::from_value(saved.clone()).unwrap()));
             playing(&mut other);
-            assert_eq!(other.page(), Page::Apps);
+            assert_eq!(other.page(), Page::Library);
 
             // A saved page from before `launched` still reads.
             saved.as_object_mut().unwrap().remove("launched");
@@ -10237,7 +10440,6 @@ mod tests {
         install_app(&prefix, old);
         install_app(&prefix, current);
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.settings.favorites = vec![old.into(), current.into()];
         app.home_row = HomeRow::Tiles;
         let package = |app: &App, id: &str| app.apps.iter().find(|p| p.id() == id).unwrap().clone();
         assert!(app.needing_update().is_empty() && !app.needs_update_banner());
@@ -10495,90 +10697,81 @@ mod tests {
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
 
         let mut app = App::with_prefix(prefix.clone(), None);
-        // Runtimes never appear on Games, Apps, or Services shelves.
-        for page in [Page::Games, Page::Apps, Page::Services] {
+        // Runtimes never appear in Library or Services grids.
+        for page in [Page::Library, Page::Services] {
             app.pages = vec![Page::Home, page];
             assert!(!app.grid_packages().any(|p| p.id() == "io.gizlet.runtime-retro"));
         }
 
-        // Games view platform filter tabs work via L/R, even through empty tabs.
-        app.pages = vec![Page::Home, Page::Games];
-        assert_eq!(app.games_platform, PlatformFilter::All);
-        assert_eq!(app.grid_packages().count(), 3);
+        // Unified Library merges Games + Apps and lists ONLY installed platforms in canonical order (no empty platforms!).
+        app.open_library();
+        assert_eq!(
+            app.installed_library_platforms(),
+            vec![
+                PlatformFilter::All,
+                PlatformFilter::Native,
+                PlatformFilter::Nes,
+                PlatformFilter::Gb,
+                PlatformFilter::Psp,
+            ]
+        );
+        assert_eq!(app.library_platform, PlatformFilter::All);
+        assert_eq!(app.grid_packages().count(), 6);
 
-        // Press R -> Native (omitted/native)
+        // Press R -> Native (both game & app merged).
         app.grid_input(&press(Action::R));
-        assert_eq!(app.games_platform, PlatformFilter::Native);
-        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.native-game"]);
+        assert_eq!(app.library_platform, PlatformFilter::Native);
+        let native_ids: Vec<_> = app.grid_packages().map(|p| p.id()).collect();
+        assert_eq!(native_ids.len(), 2);
+        assert!(native_ids.contains(&"dev.example.native-game"));
+        assert!(native_ids.contains(&"dev.example.native-app"));
 
-        // Press R twice -> PortMaster (empty!) -> NES (matches nes!)
+        // Press R -> NES (skips empty PortMaster!).
+        app.library_tag = Some("action");
         app.grid_input(&press(Action::R));
-        assert_eq!(app.games_platform, PlatformFilter::PortMaster);
-        assert_eq!(app.grid_packages().count(), 0);
+        assert_eq!(app.library_platform, PlatformFilter::Nes);
+        assert_eq!(app.library_tag, None, "switching platform clears active tag");
+        let nes_ids: Vec<_> = app.grid_packages().map(|p| p.id()).collect();
+        assert_eq!(nes_ids.len(), 2);
+        assert!(nes_ids.contains(&"dev.example.nes-game"));
+        assert!(nes_ids.contains(&"dev.example.nes-app"));
+
+        // Press R -> GB (skips empty SNES!), then R -> PSP (skips empty GBA/PCE/WSwan!).
         app.grid_input(&press(Action::R));
-        assert_eq!(app.games_platform, PlatformFilter::Nes);
-        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.nes-game"]);
-
-        // Jump all the way to PSP -> matches psp.
-        for _ in 0..6 {
-            app.grid_input(&press(Action::R));
-        }
-        assert_eq!(app.games_platform, PlatformFilter::Psp);
-        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.psp-game"]);
-
-        // Apps view has its own independent platform filter tabs cycling through all 10 filters.
-        app.pages = vec![Page::Home, Page::Apps];
-        assert_eq!(app.apps_platform, PlatformFilter::All);
-        assert_eq!(app.games_platform, PlatformFilter::Psp);
-        assert_eq!(app.grid_packages().count(), 3);
-
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.apps_platform, PlatformFilter::Native);
-        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.native-app"]);
-
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.apps_platform, PlatformFilter::PortMaster);
-        assert_eq!(app.grid_packages().count(), 0);
-
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.apps_platform, PlatformFilter::Nes);
-        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.nes-app"]);
-
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.apps_platform, PlatformFilter::Snes);
-        assert_eq!(app.grid_packages().count(), 0);
-
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.apps_platform, PlatformFilter::Gb);
+        assert_eq!(app.library_platform, PlatformFilter::Gb);
         assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.gb-app"]);
 
-        // Stepping through remaining platforms to PSP and back to NES keeps games_platform untouched.
-        for expected in [PlatformFilter::Gba, PlatformFilter::Pce, PlatformFilter::WSwan, PlatformFilter::Psp] {
-            app.grid_input(&press(Action::R));
-            assert_eq!(app.apps_platform, expected);
-            assert_eq!(app.grid_packages().count(), 0);
-        }
-        for _ in 0..6 {
-            app.grid_input(&press(Action::L));
-        }
-        assert_eq!(app.apps_platform, PlatformFilter::Nes);
-        assert_eq!(app.games_platform, PlatformFilter::Psp);
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.library_platform, PlatformFilter::Psp);
+        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.psp-game"]);
 
-        // ReturnPage preserves both games_platform and apps_platform independently, and accepts legacy JSON without apps_platform.
+        // Clamps at PSP on extra R; L steps back to GB then NES.
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.library_platform, PlatformFilter::Psp);
+        app.grid_input(&press(Action::L));
+        assert_eq!(app.library_platform, PlatformFilter::Gb);
+        app.grid_input(&press(Action::L));
+        assert_eq!(app.library_platform, PlatformFilter::Nes);
+
+        // ReturnPage preserves library_platform & library_tag, and accepts legacy JSON without them.
+        app.apps.iter_mut().find(|a| a.id() == "dev.example.nes-game").unwrap().manifest.tags = vec!["action".into()];
+        app.library_tag = Some("action");
         let saved = app.return_page();
         let saved_json = serde_json::to_string(&saved).unwrap();
         let mut restored = App::with_prefix(prefix.clone(), None);
+        restored.apps.iter_mut().find(|a| a.id() == "dev.example.nes-game").unwrap().manifest.tags = vec!["action".into()];
         assert!(restored.restore_page(serde_json::from_str(&saved_json).unwrap()));
-        assert_eq!(restored.games_platform, PlatformFilter::Psp);
-        assert_eq!(restored.apps_platform, PlatformFilter::Nes);
+        assert_eq!(restored.library_platform, PlatformFilter::Nes);
+        assert_eq!(restored.library_tag, Some("action"));
 
         let mut legacy_val: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
-        legacy_val.as_object_mut().unwrap().remove("apps_platform");
+        legacy_val.as_object_mut().unwrap().remove("library_platform");
+        legacy_val.as_object_mut().unwrap().remove("library_tag");
         let legacy_parsed: ReturnPage = serde_json::from_value(legacy_val).unwrap();
         let mut legacy_restored = App::with_prefix(prefix.clone(), None);
         assert!(legacy_restored.restore_page(legacy_parsed));
-        assert_eq!(legacy_restored.games_platform, PlatformFilter::Psp);
-        assert_eq!(legacy_restored.apps_platform, PlatformFilter::All);
+        assert_eq!(legacy_restored.library_platform, PlatformFilter::All);
+        assert_eq!(legacy_restored.library_tag, None);
 
         // Settings -> Storage displays Runtimes summary + runtime row with dependent ID.
         let mut snap = crate::system::probe(std::env::temp_dir());

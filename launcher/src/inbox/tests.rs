@@ -244,7 +244,7 @@ fn applies_uninstalls_installs_and_a_system_update_in_order() {
     // The service runs and starts at boot; both are starred on the boot profile's Home.
     assert!(card.units.lock().unwrap().active.contains(&crate::services::unit_name(SYNC)));
     assert!(card.library.enabled().contains(SYNC));
-    assert_eq!(card.stars(), [LIVE, SYNC]);
+    assert!(card.stars().is_empty(), "favorite installs succeed without writing inbox-stars");
     assert!(!crate::settings::settings_path(&card.profile()).exists(), "the Launcher alone writes its settings");
 
     // Every change is recorded; the plan and its files are gone.
@@ -374,31 +374,26 @@ fn updates_from_the_same_repository_and_files_replace_store_installs() {
 }
 
 #[test]
-fn an_install_that_cannot_be_starred_is_done_with_the_code_star() {
-    let card = Card::new("unstarred");
-    // The boot profile's launcher folder cannot be made: a file has its name.
+fn favorite_flag_in_install_plan_is_accepted_without_touching_profile_stars() {
+    let card = Card::new("favorite-compat");
+    // Even if the profile's launcher folder is unavailable, a desktop plan with `favorite: true`
+    // completes cleanly because Home no longer uses stars.
     let launcher = card.profile().join("launcher");
     let _ = fs::remove_dir_all(&launcher);
     fs::write(&launcher, "not a folder").unwrap();
     let mut live = card.stage("live.gzl", LIVE, "0.9.1", "app", &card.app(LIVE, "0.9.1"));
     live["favorite"] = true.into();
     let hello = card.stage("hello.gzl", HELLO, "0.1.0", "app", &card.app(HELLO, "0.1.0"));
-    card.plan("p-unstarred", vec![live, hello]);
-    let mut seen = Vec::new();
-    let applied = apply(&card.library, &staged(), &mut |outcome| seen.push(outcome.line())).unwrap();
-    // Installed, so done and never tried again, but not as asked: the code says what is missing.
+    card.plan("p-fav-compat", vec![live, hello]);
+    let applied = apply(&card.library, &staged(), &mut |_| {}).unwrap();
     assert_eq!((applied.done, applied.rejected, applied.deferred, applied.finished), (2, 0, 0, true));
     assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "0.9.1");
     let results = card.results();
     assert_eq!(statuses(&results), [
-        (format!("install {LIVE}"), Status::Done, Some(Code::Star)),
+        (format!("install {LIVE}"), Status::Done, None),
         (format!("install {HELLO}"), Status::Done, None),
     ]);
-    assert_eq!((results.count(Status::Done), results.unstarred()), (2, 1));
-    assert!(results.results[0].message.as_deref().unwrap().starts_with("installed, but not starred: "));
-    assert!(seen[0].starts_with("install io.gizlet.live 0.9.1: done (star): installed, but not starred: "), "{}", seen[0]);
-    let written: Value = serde_json::from_slice(&fs::read(card.inbox().join(RESULTS)).unwrap()).unwrap();
-    assert_eq!((&written["results"][0]["status"], &written["results"][0]["code"]), (&Value::from("done"), &Value::from("star")));
+    assert_eq!((results.count(Status::Done), results.unstarred()), (2, 0));
     assert_eq!(card.entries(), [RESULTS], "its file goes with the plan, as for any finished change");
 }
 
@@ -760,25 +755,17 @@ fn a_direct_install_cut_short_is_settled_while_another_command_holds_the_library
 }
 
 #[test]
-fn the_boot_moves_the_stars_left_for_the_device_into_its_profile() {
+fn the_boot_discards_legacy_stars_files_left_for_the_device_or_profile() {
     let card = Card::new("device-stars");
     let device = device_stars_path(&card.prefix());
-    // A computer wrote a fresh card: no profile yet, so the stars are the device's. An earlier
-    // boot took some and stopped before it moved them.
     fs::write(&device, format!("{LIVE}\n../bad\n{SYNC}\n{LIVE}\n")).unwrap();
     fs::write(device.with_file_name(format!("{STARS}.taken-0-0")), format!("{HELLO}\n")).unwrap();
     fs::write(stars_path(&card.profile()), format!("{SYNC}\n")).unwrap();
     assert!(stars_waiting(&card.prefix(), &card.profile()));
     card.apply(&staged());
-    assert_eq!(card.stars(), [SYNC, HELLO, LIVE], "added after what the profile had, each once");
+    assert!(card.stars().is_empty());
     let left: Vec<String> = fs::read_dir(card.prefix().join("device")).unwrap().flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with(STARS)).collect();
     assert!(left.is_empty(), "{left:?}");
-    // Nothing waits for the device; the profile's stars wait for the Launcher.
-    assert!(take_device_stars(&card.prefix()).ids.is_empty());
-    assert!(stars_waiting(&card.prefix(), &card.profile()));
-    let taken = take_device_stars(&card.prefix()).and(take_stars(&card.profile()));
-    assert_eq!(taken.ids, [SYNC, HELLO, LIVE]);
-    taken.finish();
     assert!(!stars_waiting(&card.prefix(), &card.profile()));
 }

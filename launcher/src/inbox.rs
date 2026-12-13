@@ -654,8 +654,11 @@ pub fn apply(library: &Library, system: &dyn SystemUpdates, report: &mut dyn FnM
     let dir = dir(&prefix);
     let _lock = lock(&prefix)?;
     settle(library);
-    if let Err(e) = adopt_device_stars(&prefix) {
-        eprintln!("gizlet inbox: cannot move the stars left for the device: {e}");
+    // Home now orders automatically by recent play and install time; discard any
+    // legacy device/inbox-stars left by older or desktop card writes.
+    take_device_stars(&prefix).finish();
+    if let Ok(profile) = crate::profiles::Profiles::new(prefix.clone()).current_dir() {
+        take_stars(&profile).finish();
     }
     if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
         return Ok(Applied::default());
@@ -854,9 +857,7 @@ impl Applier<'_> {
             channel: source.channel,
         });
         self.store.install_local(self.library, &path, id, install.kind, source).map_err(|e| classify(&e))?;
-        if install.favorite {
-            star(&self.prefix, id).map_err(|e| Failure::unstarred(format!("installed, but not starred: {e}")))?;
-        }
+        let _ = install.favorite;
         Ok(None)
     }
 
@@ -916,7 +917,8 @@ pub fn device_stars_path(prefix: &Path) -> PathBuf {
 }
 
 /// Asks for `id` to be starred on the Home of the profile the boot mounts (`device/boot-profile`):
-/// it is added to that profile's `inbox-stars`, which the Launcher takes in ([`take_stars`]).
+/// kept for unit tests covering legacy `inbox-stars` file draining.
+#[cfg(test)]
 fn star(prefix: &Path, id: &str) -> Result<(), String> {
     let profiles = crate::profiles::Profiles::new(prefix.to_path_buf());
     let profile = profiles.next_id().or_else(|| profiles.current_id().ok()).ok_or("there is no profile")?;
@@ -925,6 +927,7 @@ fn star(prefix: &Path, id: &str) -> Result<(), String> {
 
 /// Adds `id` to the stars file at `path`, once: the valid IDs, each once, in order, each on a
 /// line of its own, written through a temporary file only when `id` is not there yet.
+#[cfg(test)]
 fn add_star(path: &Path, id: &str) -> Result<(), String> {
     let mut ids = read_stars(path);
     if !ids.iter().any(|starred| starred == id) {
@@ -932,21 +935,6 @@ fn add_star(path: &Path, id: &str) -> Result<(), String> {
         let text: String = ids.iter().map(|id| format!("{id}\n")).collect();
         crate::write_atomic(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    Ok(())
-}
-
-/// Moves the stars a computer left in `device/inbox-stars` into the profile this boot mounted,
-/// for its Launcher; with a custom boot entry they wait there for the Launcher's next start.
-fn adopt_device_stars(prefix: &Path) -> Result<(), String> {
-    let stars = take_device_stars(prefix);
-    if stars.files.is_empty() {
-        return Ok(());
-    }
-    let profile = crate::profiles::Profiles::new(prefix.to_path_buf()).current_dir()?;
-    for id in &stars.ids {
-        add_star(&stars_path(&profile), id)?;
-    }
-    stars.finish();
     Ok(())
 }
 

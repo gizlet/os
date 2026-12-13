@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
 struct TestDir(PathBuf);
 
 impl Drop for TestDir {
@@ -336,6 +338,7 @@ echo \"RUNTIMES_JSON=$GIZLET_RUNTIMES_JSON\"
     assert!(!prefix.join("device/packages/runtimes/io.gizlet.cli-engine").exists());
 
     // 7. Wi-Fi `install_file_from` preserves its verified package while downloading missing runtimes.
+    let _env_guard = ENV_LOCK.lock().unwrap();
     std::env::set_var("GIZLET_MIRROR", &origin);
     std::env::set_var("GIZLET_TIER", "lite");
     let library = gizlet_launcher::apps::Library::new(prefix.clone());
@@ -343,6 +346,7 @@ echo \"RUNTIMES_JSON=$GIZLET_RUNTIMES_JSON\"
     let file_origin = gizlet_launcher::store::FileOrigin {
         repo: "github.com/gizlet/cli-app".into(),
         category: Some("game".into()),
+        tags: None,
         repository_id: Some(301),
         version: "1.0.0".into(),
         tag: Some("v1.0.0".into()),
@@ -352,9 +356,138 @@ echo \"RUNTIMES_JSON=$GIZLET_RUNTIMES_JSON\"
     let installed_wifi = store.install_file_from(&library, &local_app_path, &file_origin);
     std::env::remove_var("GIZLET_MIRROR");
     std::env::remove_var("GIZLET_TIER");
+    drop(_env_guard);
     let installed_wifi = installed_wifi.unwrap();
     assert_eq!(installed_wifi.id(), "dev.example.cli-app");
     assert!(library.find_runtime("io.gizlet.cli-runner").is_ok());
     assert!(library.find_runtime("io.gizlet.cli-engine").is_ok());
     assert_eq!(store.origin("dev.example.cli-app").unwrap().repo, "github.com/gizlet/cli-app");
+}
+
+#[test]
+fn store_install_updates_tags_backfill_and_services_catalog_fame_order() {
+    let dir = TestDir(std::env::temp_dir().join(format!(
+        "gizlet-store-tags-svc-{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let prefix = dir.0.join("prefix");
+    let target = gizlet_launcher::apps::device_target();
+
+    let app_gzl = make_gzl(&[
+        (
+            "manifest.json",
+            serde_json::json!({
+                "schema": 1, "kind": "app", "id": "dev.example.taggame", "name": "Tag Game",
+                "category": "game", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+                "entry": "bin/run"
+            })
+            .to_string()
+            .as_bytes(),
+            0o100644,
+        ),
+        ("bin/run", b"#!/bin/sh\nexit 0\n", 0o100755),
+    ]);
+    let updates_mode = Arc::new(Mutex::new("backfill"));
+    let mode_for_srv = updates_mode.clone();
+    let app_gzl_srv = app_gzl.clone();
+    let target_srv = target.clone();
+    let (origin, seen) = serve(move |req| {
+        let pkg = |name: &str, bytes: &[u8]| {
+            serde_json::json!({
+                "file": name, "target": target_srv, "tier": "lite",
+                "size": bytes.len(), "sha256": sha(bytes), "url": format!("https://gizlet.io/assets/{name}")
+            })
+        };
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", p) if p.starts_with("/api/v1/resolve") => (
+                200,
+                serde_json::json!({ "repo": "github.com/gizlet/taggame" }).to_string().into_bytes(),
+            ),
+            ("GET", p) if p.starts_with("/api/v1/gizlets/github.com/gizlet/taggame/install") => (
+                200,
+                serde_json::json!({
+                    "repo": "github.com/gizlet/taggame", "repository_id": 501,
+                    "id": "dev.example.taggame", "name": "Tag Game",
+                    "kind": "app", "category": "game", "tags": ["action", "arcade"],
+                    "version": "1.0.0", "tag": "v1.0.0",
+                    "package": pkg("taggame.gzl", &app_gzl_srv)
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            ("GET", "/assets/taggame.gzl") => (200, app_gzl_srv.clone()),
+            ("POST", "/api/v1/updates") => {
+                let parsed: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                let mode = *mode_for_srv.lock().unwrap();
+                let gizlets: Vec<_> = parsed["installed"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|one| match mode {
+                        "backfill" => serde_json::json!({
+                            "repo": one["repo"], "repository_id": 501, "id": one["id"],
+                            "installed": one["version"], "status": "current", "version": one["version"],
+                            "kind": "app", "category": "game", "tags": ["puzzle", "retro"]
+                        }),
+                        "omit" => serde_json::json!({
+                            "repo": one["repo"], "repository_id": 501, "id": one["id"],
+                            "installed": one["version"], "status": "current", "version": one["version"],
+                            "kind": "app", "category": "game"
+                        }),
+                        _ => serde_json::json!({
+                            "repo": one["repo"], "repository_id": 501, "id": one["id"],
+                            "installed": one["version"], "status": "current", "version": one["version"],
+                            "kind": "app", "category": "game", "tags": []
+                        }),
+                    })
+                    .collect();
+                (200, serde_json::json!({ "gizlets": gizlets }).to_string().into_bytes())
+            }
+            ("GET", p) if p.starts_with("/api/v1/gizlets?") && p.contains("kind=service") => (
+                200,
+                serde_json::json!({
+                    "gizlets": [
+                        { "repo": "github.com/gizlet/svc-b", "id": "dev.example.svcb", "name": "Svc B", "kind": "service", "fame": 50 },
+                        { "repo": "github.com/gizlet/svc-a", "id": "dev.example.svca", "name": "Svc A", "kind": "service", "fame": 400 }
+                    ],
+                    "next_cursor": null
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            _ => (404, serde_json::json!({"error":{"code":"not_found","message":"not found"}}).to_string().into_bytes()),
+        }
+    });
+
+    // 1. Store install persists tags returned by `/install` into `origins.json`.
+    ok(cli(&prefix, &origin, &["store", "install", "github.com/gizlet/taggame"]));
+    let library = gizlet_launcher::apps::Library::new(prefix.clone());
+    let store = gizlet_launcher::store::Store::new(&library);
+    assert_eq!(store.origin("dev.example.taggame").unwrap().tags, ["action", "arcade"]);
+
+    // 2. `/v1/updates` backfills updated tags into `origins.json`.
+    ok(cli(&prefix, &origin, &["store", "updates"]));
+    assert_eq!(store.origin("dev.example.taggame").unwrap().tags, ["puzzle", "retro"]);
+
+    // 3. An older mirror omitting `tags` on `/v1/updates` must not erase saved tags.
+    *updates_mode.lock().unwrap() = "omit";
+    ok(cli(&prefix, &origin, &["store", "updates"]));
+    assert_eq!(store.origin("dev.example.taggame").unwrap().tags, ["puzzle", "retro"]);
+
+    // 4. Explicit `"tags": []` on `/v1/updates` clears saved tags.
+    *updates_mode.lock().unwrap() = "clear";
+    ok(cli(&prefix, &origin, &["store", "updates"]));
+    assert!(store.origin("dev.example.taggame").unwrap().tags.is_empty());
+
+    // 5. `list_services_catalog` queries `kind=service` (no category/platform) and sorts by Fame descending.
+    let _env_guard = ENV_LOCK.lock().unwrap();
+    std::env::set_var("GIZLET_MIRROR", &origin);
+    let page = gizlet_launcher::store::Store::new(&library).list_services_catalog(None);
+    std::env::remove_var("GIZLET_MIRROR");
+    drop(_env_guard);
+    let page = page.unwrap();
+    let svc_req = seen.lock().unwrap().iter().find(|s| s.path.contains("kind=service")).unwrap().path.clone();
+    assert!(!svc_req.contains("category="), "{svc_req}");
+    assert!(!svc_req.contains("platform="), "{svc_req}");
+    assert_eq!(page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["github.com/gizlet/svc-a", "github.com/gizlet/svc-b"]);
 }

@@ -168,6 +168,9 @@ pub struct Manifest {
     /// Schema 3 runtime platform (`native`, `portmaster`, `nes`, `snes`, `gb`, `gba`, `pce`, `wswan`, `psp`) for `kind = "app"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// Optional tags declared by a sideloaded package manifest (Store `origins.json` tags win when present).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// The capabilities a service may declare: networking only.

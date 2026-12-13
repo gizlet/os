@@ -112,11 +112,9 @@ fn derived_aura_pair(accent: [u8; 3], primary: Color) -> ([f32; 3], [f32; 3]) {
 
 fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
     match app.page() {
-        Page::Home => app.favorites().get(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
+        Page::Home => app.home_package_at(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
         Page::Kids => app.kids_apps().get(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
-        Page::Games | Page::Apps | Page::Services => {
-            app.grid_packages().nth(app.grid_tile).and_then(|pkg| pkg.manifest.rgb())
-        }
+        Page::Library | Page::Services => app.grid_package().and_then(|pkg| pkg.manifest.rgb()),
         Page::AppDetails => app.selected_app().and_then(|pkg| pkg.manifest.rgb()),
         Page::ServiceDetails => app.selected_service().and_then(|svc| svc.package.manifest.rgb()),
         #[cfg(unix)]

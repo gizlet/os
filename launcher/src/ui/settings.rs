@@ -330,7 +330,7 @@ pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let title = match app.page() {
         Page::ProfileDetails => app.edited_profile_label(),
         Page::BtRemoteConfig => app.bt_remote_config_title(),
-        Page::AppDetails if app.selected_app().is_some_and(|package| app.library_page(package) == Page::Games) => app.t(T::Games).into(),
+        Page::AppDetails if app.selected_app().is_some_and(|package| app.is_game(package)) => app.t(T::Games).into(),
         Page::AppDetails => app.t(T::Apps).into(),
         _ => app.t(T::Services).into(),
     };

@@ -6,8 +6,8 @@ mod carousel;
 mod chrome;
 mod diagnostics;
 mod display_test;
-mod favorites;
 mod home;
+mod library_grid;
 #[cfg(unix)]
 mod now_playing;
 mod overlays;
@@ -253,6 +253,16 @@ pub struct Ui {
     dock_yield: f32,
     /// Smooth magnetic spring lift (`0.0..=1.0`) of each kind of Home Dock button.
     dock_lifts: [f32; HomeButton::COUNT],
+    /// How far `Page::Library` / `Page::Services` 4-column grid is scrolled down: `(target, current)`.
+    library_grid_y: (f32, f32),
+    /// Last rendered `(Page, PlatformFilter, active_tag)` for grid view switch detection.
+    library_view: Option<(Page, crate::app::PlatformFilter, Option<&'static str>)>,
+    /// Slide-out animation progress (`0.0..=1.0`) of the `X` Tag filter drawer.
+    tag_drawer_t: f32,
+    /// Vertical scroll offset inside the `X` Tag filter drawer.
+    tag_drawer_scroll: f32,
+    /// Focused tile anchor in `Page::Library` / `Page::Services` for Hero Morph into details.
+    library_grid_anchor: Option<carousel::FocusAnchor>,
     /// How far the Now Playing page's list is scrolled down.
     np_list_y: f32,
     /// The Now Playing cover last looked for, and whether its file is there.
@@ -322,6 +332,8 @@ pub struct ReturnScroll {
     #[serde(default)]
     links_span: (f32, f32, f32),
     shots: Option<f32>,
+    #[serde(default)]
+    library_grid: (f32, f32),
 }
 
 impl Ui {
@@ -343,6 +355,7 @@ impl Ui {
             shots_span: self.shots_span,
             links_span: self.links_span,
             shots: self.shots_x.is_finite().then_some(self.shots_x),
+            library_grid: self.library_grid_y,
         }
     }
 
@@ -363,11 +376,14 @@ impl Ui {
         self.shots_span = scroll.shots_span;
         self.links_span = scroll.links_span;
         self.shots_x = scroll.shots.unwrap_or(f32::NAN);
+        self.library_grid_y = scroll.library_grid;
+        self.tag_drawer_t = 0.0;
+        self.tag_drawer_scroll = 0.0;
         match app.page() {
-            Page::Home => self.carousel.snap(Page::Home, app.home_tile, app.favorites().len(), app.depth(), app.time),
+            Page::Home => self.carousel.snap(Page::Home, app.home_tile, app.home_slot_count(), app.depth(), app.time),
             Page::Kids => self.carousel.snap(Page::Kids, app.home_tile, app.kids_apps().len(), app.depth(), app.time),
-            Page::Games | Page::Apps | Page::Services => {
-                self.carousel.snap(app.page(), app.grid_tile, app.grid_packages().count(), app.depth(), app.time);
+            Page::Library | Page::Services => {
+                self.library_view = Some((app.page(), app.effective_library_platform(), app.active_tag_on(app.page())));
             }
             _ => {}
         }
@@ -409,7 +425,7 @@ impl Ui {
         }
         if !self.home_prefetched {
             self.home_prefetched = true;
-            for pkg in app.favorites().into_iter().take(6) {
+            for pkg in app.home_packages().iter().take(crate::app::HOME_RECENT_LIMIT) {
                 if let Some((path, stamp)) = pkg.icon_ref() {
                     let _ = self.art.request_icon(path, stamp, true, app.time);
                 }
@@ -456,10 +472,8 @@ impl Ui {
             self.shelf_x,
             self.dock_yield,
             self.dock_lifts,
-            self.categories_scroll,
-            self.settings_scroll,
-            self.audio_scroll,
-            self.diag_scroll,
+            (self.library_grid_y.1, self.tag_drawer_t, self.tag_drawer_scroll),
+            (self.categories_scroll, self.settings_scroll, self.audio_scroll, self.diag_scroll),
             self.detail_y,
             self.store_y.1,
             self.store_x,
@@ -472,18 +486,24 @@ impl Ui {
             let prev_page = self.page_key.0;
             let prev_depth = self.page_key.1;
             let new_page = app.page();
-            // Trigger Hero Morph when opening AppDetails/ServiceDetails from a 3D carousel
-            // or shrinking back to the carousel on B.
-            let from_carousel = prev_page.is_some_and(|pg| carousel::page_card_kind(pg).is_some());
+            // Trigger Hero Morph when opening AppDetails/ServiceDetails from Home/Kids carousel
+            // or Library/Services 4-column grid, or shrinking back on B.
+            let is_source = |pg: Page| carousel::page_card_kind(pg).is_some() || matches!(pg, Page::Library | Page::Services);
+            let anchor_for = |pg: Page, this: &Ui| {
+                if matches!(pg, Page::Library | Page::Services) {
+                    this.library_grid_anchor
+                } else {
+                    this.carousel.focus_anchor
+                }
+            };
             let to_details = matches!(new_page, Page::AppDetails | Page::ServiceDetails);
-            let to_carousel = carousel::page_card_kind(new_page).is_some();
             let from_details = matches!(prev_page, Some(Page::AppDetails | Page::ServiceDetails));
-            if from_carousel && to_details && key.1 > prev_depth {
-                if let Some(anchor) = self.carousel.focus_anchor {
+            if let Some(prev) = prev_page.filter(|&pg| is_source(pg) && to_details && key.1 > prev_depth) {
+                if let Some(anchor) = anchor_for(prev, self) {
                     self.hero_morph = Some(HeroMorph { anchor, started: app.time, closing: false });
                 }
-            } else if from_details && to_carousel && key.1 < prev_depth {
-                if let Some(anchor) = self.carousel.focus_anchor {
+            } else if from_details && is_source(new_page) && key.1 < prev_depth {
+                if let Some(anchor) = anchor_for(new_page, self) {
                     self.hero_morph = Some(HeroMorph { anchor, started: app.time, closing: true });
                 }
             } else {
@@ -492,11 +512,17 @@ impl Ui {
 
             // Skip duplicate full-screen fade when opening a carousel (has its own ENTRANCE_FADE)
             // or when Hero Morph drives the transition.
+            let to_carousel = carousel::page_card_kind(new_page).is_some();
             let skip_fade = prev_page.is_none() || to_carousel || self.hero_morph.is_some();
             self.page_since = if skip_fade { 1.0 } else { 0.0 };
             self.settings_scroll = 0.0;
             self.audio_scroll = 0.0;
             self.diag_scroll = 0.0;
+            if matches!(new_page, Page::Library | Page::Services) && key.1 > prev_depth {
+                self.library_grid_y = (0.0, 0.0);
+                self.tag_drawer_t = 0.0;
+                self.tag_drawer_scroll = 0.0;
+            }
             self.page_key = key;
             store::opened(self, app, new_page);
             if self.expand.is_some() {
@@ -515,9 +541,8 @@ impl Ui {
         let aura_moving = if skip_bg { false } else { self.bg.draw(p, app, dt) };
         match app.page() {
             Page::Home => home::draw(self, p, app, dt),
-            Page::FavoriteOrder => favorites::draw(self, p, app, dt),
             Page::Kids => home::kids(self, p, app, dt),
-            Page::Games | Page::Apps | Page::Services => home::grid(self, p, app, dt),
+            Page::Library | Page::Services => library_grid::draw(self, p, app, dt),
             Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
                 settings::details(self, p, app, dt)
             }
@@ -599,10 +624,8 @@ impl Ui {
                 self.shelf_x,
                 self.dock_yield,
                 self.dock_lifts,
-                self.categories_scroll,
-                self.settings_scroll,
-                self.audio_scroll,
-                self.diag_scroll,
+                (self.library_grid_y.1, self.tag_drawer_t, self.tag_drawer_scroll),
+                (self.categories_scroll, self.settings_scroll, self.audio_scroll, self.diag_scroll),
                 self.detail_y,
                 self.store_y.1,
                 self.store_x,
@@ -634,13 +657,16 @@ fn prewarm_visible_text(
     settings_cache: &mut SettingsItemsCache,
 ) {
     let lang = app.lang_code();
-    let pal = p.colors();
     match app.page() {
         Page::Home => {
-            p.prewarm_text(app.t(T::Favorites), 21.0, Weight::Bold);
-            let favorites = app.favorites();
+            p.prewarm_text(app.t(T::Recent), 21.0, Weight::Bold);
+            if app.home_has_view_all() {
+                p.prewarm_text(app.t(T::ViewAll), 32.0, Weight::Display);
+                p.prewarm_text(&T::AllLibrary.fmt(app.lang(), &[&app.home_packages().len().to_string()]), 18.0, Weight::Bold);
+                p.prewarm_text(&T::ViewAllCaption.fmt(app.lang(), &[&app.home_packages().len().to_string()]), 18.0, Weight::Regular);
+            }
             for idx in carousel.visible_indices(app) {
-                if let Some(pkg) = favorites.get(idx) {
+                if let Some(pkg) = app.home_package_at(idx) {
                     let name = pkg.manifest.name_for(lang);
                     p.prewarm_text(name, 32.0, Weight::Display);
                     if let Some(first) = name.chars().next() {
@@ -655,7 +681,6 @@ fn prewarm_visible_text(
             #[cfg(unix)]
             now_playing::prewarm(p, app);
         }
-        Page::FavoriteOrder => favorites::prewarm(p, app),
         Page::Kids => {
             let hello = T::KidsHello.fmt(app.lang(), &[&app.current_profile_label()]);
             p.prewarm_text(&hello, 34.0, Weight::Display);
@@ -671,35 +696,7 @@ fn prewarm_visible_text(
                 }
             }
         }
-        Page::Games | Page::Apps | Page::Services => {
-            let title = match app.page() {
-                Page::Games => app.t(T::Games),
-                Page::Services => app.t(T::Services),
-                _ => app.t(T::Apps),
-            };
-            p.prewarm_text(title, 34.0, Weight::Display);
-            let packages: Vec<_> = app.grid_packages().collect();
-            for idx in carousel.visible_indices(app) {
-                if let Some(package) = packages.get(idx) {
-                    let name = package.manifest.name_for(lang);
-                    p.prewarm_text(name, 19.0, Weight::Bold);
-                    p.prewarm_text(name, 26.0, Weight::Display);
-                    if let Some(first) = name.chars().next() {
-                        let mut buf = [0u8; 4];
-                        p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
-                    }
-                    if app.page() == Page::Services {
-                        if let Some(svc) = app.installed_services().iter().find(|s| s.id() == package.id()) {
-                            let (_, _, label) = carousel::service_state_info(app, svc, &pal);
-                            p.prewarm_text(&label, 15.0, Weight::Regular);
-                            p.prewarm_text(&label, 19.0, Weight::Regular);
-                        }
-                    } else if let Some(desc) = package.manifest.description_for(lang) {
-                        p.prewarm_text(desc, 19.0, Weight::Regular);
-                    }
-                }
-            }
-        }
+        Page::Library | Page::Services => library_grid::prewarm(p, app),
         Page::Settings => {
             p.prewarm_text(app.t(T::Settings), 34.0, Weight::Display);
             for cat in crate::app::Category::ALL {
