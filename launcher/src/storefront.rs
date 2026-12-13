@@ -7,7 +7,7 @@
 //! short link or GitHub address can also open an unlisted gizlet. Pages in
 //! `ui::store` only draw this.
 
-use crate::app::{grid_step_by, STORE_COLUMNS, STORE_PAGE_SIZE};
+use crate::app::{grid_step_by, PlatformFilter, STORE_COLUMNS, STORE_PAGE_SIZE};
 use crate::i18n::T;
 use crate::input::Action;
 use crate::settings::Language;
@@ -69,7 +69,7 @@ const HOME_FRESH: f64 = 300.0;
 /// The gizlet.io section whose gizlets follow the hero cards in Featured.
 const STAFF_PICKS: &str = "staff-picks";
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Load<T> {
     Loading,
     Ready(T),
@@ -86,7 +86,7 @@ impl<T> Load<T> {
 }
 
 /// The Store home's tabs, in the order L and R go through them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowKind {
     /// Large cards in a gallery, one beside the next: the hero cards, then the staff picks.
     Featured,
@@ -99,6 +99,20 @@ pub enum RowKind {
 
 impl RowKind {
     pub const ALL: [RowKind; 5] = [Self::Featured, Self::Games, Self::Apps, Self::Services, Self::Updates];
+
+    /// Whether this tab shows the secondary runtime platform switcher (`All`, `Native`, `PortMaster`, `NES`, ...).
+    pub fn has_platforms(self) -> bool {
+        matches!(self, Self::Games | Self::Apps)
+    }
+
+    /// The `category=` query parameter for `GET /api/v1/gizlets` on platform-filtered tabs.
+    pub fn api_category(self) -> Option<&'static str> {
+        match self {
+            Self::Games => Some("game"),
+            Self::Apps => Some("app"),
+            _ => None,
+        }
+    }
 
     /// The gizlet.io section that lists this tab's gizlets first.
     fn section(self) -> Option<&'static str> {
@@ -182,6 +196,31 @@ pub struct SearchView {
     pub focus: usize,
 }
 
+/// Cache key for a Store `(Games | Apps, PlatformFilter)` catalog bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CatalogKey {
+    pub kind: RowKind,
+    pub platform: PlatformFilter,
+}
+
+/// Cached listing fetched from `GET /api/v1/gizlets` for one `(category, platform)` bucket.
+#[derive(Clone, Debug)]
+struct CatalogEntry {
+    state: Load<Vec<Summary>>,
+    next_cursors: Vec<Option<String>>,
+    loading_more: bool,
+    fetched_at: f64,
+    more_retry_after: f64,
+}
+
+/// Render status of the active `Games` or `Apps` platform bucket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogStatus<'a> {
+    Ready { offline_fallback: bool },
+    Loading,
+    Failed(&'a Error),
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ReturnStore {
     home: Load<Featured>,
@@ -190,6 +229,12 @@ pub struct ReturnStore {
     tab: usize,
     detail: Option<ReturnDetail>,
     search: Option<ReturnSearch>,
+    #[serde(default)]
+    games_platform: PlatformFilter,
+    #[serde(default)]
+    apps_platform: PlatformFilter,
+    #[serde(default)]
+    bar_focused: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -393,6 +438,13 @@ enum Done {
     },
     Origins(BTreeMap<String, Origin>),
     Home(Result<Featured, Error>),
+    /// One page of listed gizlets for a `(Games | Apps, PlatformFilter)` bucket.
+    Catalog {
+        seq: u64,
+        key: CatalogKey,
+        append: bool,
+        result: Result<store::CatalogPage, Error>,
+    },
     /// Which check, what it found, and fresh origins read off-thread.
     Updates(u64, Result<Vec<UpdateStatus>, Error>, Option<BTreeMap<String, Origin>>),
     /// What installing the gizlet an app asked for would install, for its request in `file`.
@@ -474,6 +526,22 @@ pub struct Storefront {
     pub cols: Vec<usize>,
     /// The tab shown: L and R go through them.
     pub tab: usize,
+    /// Selected platform filter under the Store's Games tab.
+    pub games_platform: PlatformFilter,
+    /// Selected platform filter under the Store's Apps tab.
+    pub apps_platform: PlatformFilter,
+    /// Whether D-pad focus currently sits on the Games/Apps secondary platform bar.
+    pub bar_focused: bool,
+    /// Cached `/api/v1/gizlets` listings per `(Games | Apps, PlatformFilter)`.
+    catalog: HashMap<CatalogKey, CatalogEntry>,
+    /// Remembered grid focus slot per `(Games | Apps, PlatformFilter)`.
+    catalog_cols: HashMap<CatalogKey, usize>,
+    /// Monotonic sequence incremented when the Store site changes so stale replies drop.
+    catalog_seq: u64,
+    /// Buckets with an active initial/refresh or load-more request in flight.
+    in_flight_catalog: HashSet<CatalogKey>,
+    /// Current launcher clock (seconds) for catalog freshness and pagination backoff.
+    clock: f64,
     pub detail: Option<DetailView>,
     pub search: Option<SearchView>,
     /// The link lookup waited for; an older one finishing is dropped.
@@ -523,6 +591,9 @@ impl Storefront {
                 results: search.results.clone(),
                 focus: search.focus,
             }),
+            games_platform: self.games_platform,
+            apps_platform: self.apps_platform,
+            bar_focused: self.bar_focused,
         }
     }
 
@@ -530,14 +601,25 @@ impl Storefront {
         self.home = saved.home;
         self.origins = self.store.all_origins(&Library::new(self.prefix.clone()));
         self.updates = saved.updates;
+        self.games_platform = saved.games_platform;
+        self.apps_platform = saved.apps_platform;
         self.rebuild();
         if matches!(self.home, Load::Loading) {
             self.reload(0.0);
         }
+        let (games_platform, apps_platform) = (self.games_platform, self.apps_platform);
         for (row, (column, saved)) in self.rows.iter().zip(self.cols.iter_mut().zip(saved.cols)) {
+            if row.kind.has_platforms() {
+                let platform = if row.kind == RowKind::Games { games_platform } else { apps_platform };
+                self.catalog_cols.insert(CatalogKey { kind: row.kind, platform }, saved);
+            }
             *column = saved.min(row.slots().saturating_sub(1));
         }
         self.tab = saved.tab.min(self.rows.len().saturating_sub(1));
+        self.bar_focused = saved.bar_focused && self.shown().is_some_and(|row| row.kind.has_platforms());
+        if self.shown().is_some_and(|row| row.kind.has_platforms()) && !matches!(self.home, Load::Loading) {
+            self.ensure_active_catalog(false);
+        }
         if let Some(search) = saved.search {
             if matches!(search.results, Some(Load::Loading)) {
                 self.search(search.query);
@@ -599,6 +681,14 @@ impl Storefront {
             rows: Vec::new(),
             cols: Vec::new(),
             tab: 0,
+            games_platform: PlatformFilter::All,
+            apps_platform: PlatformFilter::All,
+            bar_focused: false,
+            catalog: HashMap::new(),
+            catalog_cols: HashMap::new(),
+            catalog_seq: 0,
+            in_flight_catalog: HashSet::new(),
+            clock: 0.0,
             detail: None,
             search: None,
             resolving: None,
@@ -762,6 +852,9 @@ impl Storefront {
         self.saved = false;
         self.home_asked = f64::NEG_INFINITY;
         self.home_pending = false;
+        self.catalog_seq += 1;
+        self.catalog.clear();
+        self.in_flight_catalog.clear();
         self.updates.clear();
         // The updates found are gone: Update All checks again before queueing.
         self.checked = false;
@@ -814,8 +907,150 @@ impl Storefront {
         self.jobs().find(|(job, _)| job.id == id)
     }
 
+    /// Updates the launcher clock used for catalog freshness and pagination backoff.
+    pub fn set_clock(&mut self, now: f64) {
+        self.clock = now;
+    }
+
+    /// Selected platform filter for `RowKind::Games` or `RowKind::Apps`.
+    pub fn platform_for(&self, kind: RowKind) -> PlatformFilter {
+        match kind {
+            RowKind::Games => self.games_platform,
+            RowKind::Apps => self.apps_platform,
+            _ => PlatformFilter::All,
+        }
+    }
+
+    /// Selected platform filter for the currently shown tab, if it supports platforms.
+    pub fn active_platform(&self) -> Option<PlatformFilter> {
+        let kind = self.shown()?.kind;
+        kind.has_platforms().then(|| self.platform_for(kind))
+    }
+
+    /// Render status of the active `Games` or `Apps` platform bucket.
+    pub fn active_catalog_status(&self) -> CatalogStatus<'_> {
+        let Some(row) = self.shown().filter(|r| r.kind.has_platforms()) else {
+            return CatalogStatus::Ready { offline_fallback: false };
+        };
+        let key = CatalogKey { kind: row.kind, platform: self.platform_for(row.kind) };
+        match self.catalog.get(&key) {
+            Some(CatalogEntry { state: Load::Ready(_), .. }) => CatalogStatus::Ready { offline_fallback: false },
+            Some(CatalogEntry { state: Load::Loading, .. })
+                if key.platform != PlatformFilter::All || row.slots() == 0 =>
+            {
+                CatalogStatus::Loading
+            }
+            Some(CatalogEntry { state: Load::Loading, .. }) => CatalogStatus::Ready { offline_fallback: false },
+            Some(CatalogEntry { state: Load::Failed(err), .. }) => {
+                if row.slots() > 0 {
+                    CatalogStatus::Ready { offline_fallback: true }
+                } else {
+                    CatalogStatus::Failed(err)
+                }
+            }
+            None => CatalogStatus::Ready { offline_fallback: self.saved },
+        }
+    }
+
+    /// True while the active platform bucket is showing an offline `featured.json` fallback.
+    pub fn active_catalog_offline_fallback(&self) -> bool {
+        matches!(self.active_catalog_status(), CatalogStatus::Ready { offline_fallback: true })
+    }
+
+    /// True while the active platform bucket is loading another page of results.
+    pub fn active_catalog_loading_more(&self) -> bool {
+        let Some(row) = self.shown().filter(|r| r.kind.has_platforms()) else { return false };
+        let key = CatalogKey { kind: row.kind, platform: self.platform_for(row.kind) };
+        self.catalog.get(&key).is_some_and(|entry| entry.loading_more)
+    }
+
+    /// Re-fetches the currently shown `(Games | Apps, platform)` bucket.
+    pub fn retry_active_catalog(&mut self) {
+        self.ensure_active_catalog(true);
+    }
+
+    /// Ensures the active `Games` or `Apps` platform bucket is populated and fresh.
+    fn ensure_active_catalog(&mut self, force: bool) {
+        let Some(row) = self.shown().filter(|r| r.kind.has_platforms()) else { return };
+        let kind = row.kind;
+        let platform = self.platform_for(kind);
+        let key = CatalogKey { kind, platform };
+        if self.in_flight_catalog.contains(&key) {
+            return;
+        }
+        let fresh = !force
+            && self
+                .catalog
+                .get(&key)
+                .is_some_and(|entry| matches!(entry.state, Load::Ready(_)) && self.clock - entry.fetched_at < HOME_FRESH);
+        if fresh {
+            return;
+        }
+        let has_ready = self.catalog.get(&key).is_some_and(|entry| matches!(entry.state, Load::Ready(_)));
+        if !has_ready {
+            self.catalog.insert(
+                key,
+                CatalogEntry {
+                    state: Load::Loading,
+                    next_cursors: Vec::new(),
+                    loading_more: false,
+                    fetched_at: f64::NEG_INFINITY,
+                    more_retry_after: f64::NEG_INFINITY,
+                },
+            );
+            self.rebuild_platform_row(kind);
+        }
+        self.in_flight_catalog.insert(key);
+        let seq = self.catalog_seq;
+        let Some(category) = kind.api_category() else { return };
+        let slug = platform.api_slug();
+        self.spawn(move |store| Done::Catalog {
+            seq,
+            key,
+            append: false,
+            result: store.list_catalog(category, slug, None),
+        });
+    }
+
+    /// Triggers pagination when focus reaches the last two rows of a platform catalog.
+    fn maybe_load_more(&mut self, columns: usize) {
+        let Some(row) = self.shown().filter(|r| r.kind.has_platforms()) else { return };
+        let kind = row.kind;
+        let platform = self.platform_for(kind);
+        let key = CatalogKey { kind, platform };
+        if self.in_flight_catalog.contains(&key) {
+            return;
+        }
+        let focus_row = self.col() / columns.max(1);
+        let Some(entry) = self.catalog.get_mut(&key) else { return };
+        let Load::Ready(items) = &entry.state else { return };
+        if entry.loading_more
+            || self.clock < entry.more_retry_after
+            || !entry.next_cursors.iter().any(|c| c.as_deref().is_some_and(|s| !s.is_empty()))
+        {
+            return;
+        }
+        let total_rows = items.len().div_ceil(columns.max(1));
+        if focus_row + 2 < total_rows {
+            return;
+        }
+        entry.loading_more = true;
+        let cursors = entry.next_cursors.clone();
+        self.in_flight_catalog.insert(key);
+        let seq = self.catalog_seq;
+        let Some(category) = kind.api_category() else { return };
+        let slug = platform.api_slug();
+        self.spawn(move |store| Done::Catalog {
+            seq,
+            key,
+            append: true,
+            result: store.list_catalog(category, slug, Some(&cursors)),
+        });
+    }
+
     /// The Store opens: the lists, unless read a moment ago, and the updates.
     pub fn enter(&mut self, now: f64) {
+        self.clock = now;
         self.browsing = true;
         self.refresh_origins_async();
         if now - self.account_asked >= HOME_FRESH {
@@ -825,6 +1060,7 @@ impl Storefront {
         if stale {
             self.reload(now);
         }
+        self.ensure_active_catalog(false);
         self.check_updates();
         // Art that failed last time, offline say, is asked for again.
         self.want_shown();
@@ -853,6 +1089,7 @@ impl Storefront {
 
     /// Reads the lists again; the saved ones show meanwhile, as when offline.
     pub fn reload(&mut self, now: f64) {
+        self.clock = now;
         if self.home_pending {
             return;
         }
@@ -907,6 +1144,8 @@ impl Storefront {
 
     pub fn loading(&self) -> bool {
         matches!(self.home, Load::Loading)
+            || matches!(self.active_catalog_status(), CatalogStatus::Loading)
+            || self.active_catalog_loading_more()
             || self.resolving.is_some()
             || self.job.as_ref().is_some_and(|job| JobStatus::active(job).spinning())
             || self.detail.as_ref().is_some_and(|d| {
@@ -950,12 +1189,83 @@ impl Storefront {
                     self.home = Load::Ready(featured);
                     self.saved = false;
                     self.rebuild();
+                    self.ensure_active_catalog(false);
                 }
                 Done::Home(Err(error)) => {
                     self.home_pending = false;
                     // The saved lists stay; without them, the page says why.
                     if !matches!(self.home, Load::Ready(_)) {
                         self.home = Load::Failed(error);
+                    }
+                }
+                Done::Catalog { seq, .. } if seq != self.catalog_seq => {}
+                Done::Catalog { key, append, result, .. } => {
+                    self.in_flight_catalog.remove(&key);
+                    let shown_for_kind = self.platform_for(key.kind) == key.platform;
+                    let active = self.shown().is_some_and(|row| row.kind == key.kind) && shown_for_kind;
+                    if append {
+                        if let Some(entry) = self.catalog.get_mut(&key) {
+                            entry.loading_more = false;
+                            match result {
+                                Ok(page) => {
+                                    entry.next_cursors = page.next_cursors;
+                                    if let Load::Ready(items) = &mut entry.state {
+                                        let mut seen: HashSet<String> =
+                                            items.iter().map(|g| g.repo.to_ascii_lowercase()).collect();
+                                        for g in page.gizlets {
+                                            if seen.insert(g.repo.to_ascii_lowercase()) {
+                                                items.push(g);
+                                            }
+                                        }
+                                    }
+                                    if active {
+                                        self.rebuild();
+                                    } else if shown_for_kind {
+                                        self.rebuild_platform_row(key.kind);
+                                    }
+                                }
+                                Err(_) => {
+                                    entry.more_retry_after = self.clock + 5.0;
+                                }
+                            }
+                        }
+                    } else {
+                        match result {
+                            Ok(page) => {
+                                self.catalog.insert(
+                                    key,
+                                    CatalogEntry {
+                                        state: Load::Ready(page.gizlets),
+                                        next_cursors: page.next_cursors,
+                                        loading_more: false,
+                                        fetched_at: self.clock,
+                                        more_retry_after: f64::NEG_INFINITY,
+                                    },
+                                );
+                            }
+                            Err(error) => {
+                                if let Some(entry) = self.catalog.get_mut(&key).filter(|e| matches!(e.state, Load::Ready(_))) {
+                                    // Keep the already-loaded catalog on transient refresh errors; retry in 30 s.
+                                    entry.fetched_at = self.clock - HOME_FRESH + 30.0;
+                                } else {
+                                    self.catalog.insert(
+                                        key,
+                                        CatalogEntry {
+                                            state: Load::Failed(error),
+                                            next_cursors: Vec::new(),
+                                            loading_more: false,
+                                            fetched_at: f64::NEG_INFINITY,
+                                            more_retry_after: f64::NEG_INFINITY,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        if active {
+                            self.rebuild();
+                        } else if shown_for_kind {
+                            self.rebuild_platform_row(key.kind);
+                        }
                     }
                 }
                 // A check asked before a channel switch answers for the channel followed then.
@@ -1186,6 +1496,33 @@ impl Storefront {
         changed
     }
 
+    /// Cards currently displayed for a platform-filtered tab (`Games` or `Apps`).
+    fn effective_platform_cards(&self, featured: &Featured, kind: RowKind, platform: PlatformFilter) -> Vec<Summary> {
+        let key = CatalogKey { kind, platform };
+        match self.catalog.get(&key) {
+            Some(CatalogEntry { state: Load::Ready(items), .. }) => items.clone(),
+            Some(CatalogEntry { state: Load::Loading, .. }) if platform != PlatformFilter::All => Vec::new(),
+            Some(CatalogEntry { state: Load::Loading, .. }) => category_cards(featured, kind),
+            Some(CatalogEntry { state: Load::Failed(_), .. }) | None => {
+                category_cards_for_platform(featured, kind, platform)
+            }
+        }
+    }
+
+    /// Rebuilds just one platform tab (`Games` or `Apps`) in-place and restores its saved slot.
+    fn rebuild_platform_row(&mut self, kind: RowKind) {
+        let Some(featured) = self.home.ready() else { return };
+        let Some(pos) = self.rows.iter().position(|r| r.kind == kind) else { return };
+        let platform = self.platform_for(kind);
+        let cards = self.effective_platform_cards(featured, kind, platform);
+        self.rows[pos].cards = cards;
+        let slots = self.rows[pos].slots();
+        let saved_col = self.catalog_cols.get(&CatalogKey { kind, platform }).copied().unwrap_or(0);
+        if let Some(col) = self.cols.get_mut(pos) {
+            *col = saved_col.min(slots.saturating_sub(1));
+        }
+    }
+
     /// The tabs of the home page, once the lists are read: Featured, the
     /// categories, then Updates.
     fn rebuild(&mut self) {
@@ -1198,19 +1535,40 @@ impl Storefront {
                 let cards = match kind {
                     RowKind::Featured => featured_cards(featured),
                     RowKind::Updates => updates.clone(),
-                    _ => category_cards(featured, kind),
+                    RowKind::Games | RowKind::Apps => {
+                        self.effective_platform_cards(featured, kind, self.platform_for(kind))
+                    }
+                    RowKind::Services => category_cards(featured, kind),
                 };
                 Row { kind, cards }
             }).collect(),
             None => Vec::new(),
         };
-        // Each tab keeps focus on the same gizlet, else on the same place.
+        // Each tab keeps focus on the same gizlet, else on the saved slot for its platform.
         self.cols = self.rows.iter().map(|row| {
-            let Some((_, repo, col)) = before.iter().find(|(kind, ..)| *kind == row.kind) else { return 0 };
-            let same = repo.as_ref().and_then(|repo| (0..row.slots()).find(|&c| row.card(c).is_some_and(|g| &g.repo == repo)));
-            same.unwrap_or_else(|| (*col).min(row.slots().saturating_sub(1)))
+            let slots = row.slots();
+            let fallback = if row.kind.has_platforms() {
+                let key = CatalogKey { kind: row.kind, platform: self.platform_for(row.kind) };
+                self.catalog_cols.get(&key).copied()
+            } else {
+                None
+            };
+            let Some((_, repo, col)) = before.iter().find(|(kind, ..)| *kind == row.kind) else {
+                return fallback.unwrap_or(0).min(slots.saturating_sub(1));
+            };
+            let same = repo.as_ref().and_then(|repo| (0..slots).find(|&c| row.card(c).is_some_and(|g| &g.repo == repo)));
+            same.unwrap_or_else(|| fallback.unwrap_or(*col).min(slots.saturating_sub(1)))
         }).collect();
+        for (row, &col) in self.rows.iter().zip(&self.cols) {
+            if row.kind.has_platforms() && row.slots() > 0 {
+                let key = CatalogKey { kind: row.kind, platform: self.platform_for(row.kind) };
+                self.catalog_cols.insert(key, col);
+            }
+        }
         self.tab = shown.and_then(|kind| self.rows.iter().position(|r| r.kind == kind)).unwrap_or(0);
+        if !self.shown().is_some_and(|row| row.kind.has_platforms()) {
+            self.bar_focused = false;
+        }
         self.want_shown();
     }
 
@@ -1363,28 +1721,87 @@ impl Storefront {
         self.shown().is_some_and(|row| row.kind == RowKind::Updates && row.slots() > 0 && self.col() == 0)
     }
 
+    /// Steps the secondary platform filter on `Games` or `Apps` by `delta` (`-1` or `+1`).
+    fn step_platform(&mut self, delta: isize) {
+        let Some(kind) = self.shown().map(|r| r.kind).filter(|k| k.has_platforms()) else { return };
+        let old = self.platform_for(kind);
+        let next = old.step(delta);
+        if next == old {
+            return;
+        }
+        if self.rows[self.tab].slots() > 0 {
+            self.catalog_cols.insert(CatalogKey { kind, platform: old }, self.cols[self.tab]);
+        }
+        match kind {
+            RowKind::Games => self.games_platform = next,
+            RowKind::Apps => self.apps_platform = next,
+            _ => {}
+        }
+        self.rebuild_platform_row(kind);
+        self.ensure_active_catalog(false);
+    }
+
     /// The home page shows one tab: Featured as a row of large cards, the
-    /// others as a grid of `columns` across. L and R change the tab; the
-    /// direction buttons move through it.
+    /// others as a grid of `columns` across. L and R change the primary tab;
+    /// on Games and Apps, L2 and R2 switch the secondary platform filter directly,
+    /// and Up from the first grid row moves focus into the platform bar so Left
+    /// and Right switch platforms as well.
     pub fn move_home(&mut self, action: Action, columns: usize) {
         if self.rows.is_empty() {
             return;
         }
-        let before = (self.tab, self.col());
+        let kind = self.rows[self.tab].kind;
+        let has_platforms = kind.has_platforms();
+        let before = (self.tab, self.active_platform(), self.bar_focused, self.col());
         match action {
-            Action::L => self.tab = self.tab.saturating_sub(1),
-            Action::R => self.tab = (self.tab + 1).min(self.rows.len() - 1),
+            Action::L | Action::R => {
+                if has_platforms && self.rows[self.tab].slots() > 0 {
+                    let key = CatalogKey { kind, platform: self.platform_for(kind) };
+                    self.catalog_cols.insert(key, self.cols[self.tab]);
+                }
+                self.tab = match action {
+                    Action::L => self.tab.saturating_sub(1),
+                    _ => (self.tab + 1).min(self.rows.len() - 1),
+                };
+                if !self.rows[self.tab].kind.has_platforms() {
+                    self.bar_focused = false;
+                } else {
+                    self.ensure_active_catalog(false);
+                }
+            }
+            Action::L2 if has_platforms => self.step_platform(-1),
+            Action::R2 if has_platforms => self.step_platform(1),
             Action::Up | Action::Down | Action::Left | Action::Right => {
-                let row = &self.rows[self.tab];
-                let slots = row.slots();
-                if slots > 0 {
-                    let columns = if row.kind == RowKind::Featured { slots } else { columns };
-                    self.cols[self.tab] = grid_step_by(self.cols[self.tab], slots, action, columns, columns);
+                let slots = self.rows[self.tab].slots();
+                if has_platforms && self.bar_focused {
+                    match action {
+                        Action::Left => self.step_platform(-1),
+                        Action::Right => self.step_platform(1),
+                        Action::Down if slots > 0 => self.bar_focused = false,
+                        _ => {}
+                    }
+                } else if has_platforms && slots == 0 {
+                    match action {
+                        Action::Left => self.step_platform(-1),
+                        Action::Right => self.step_platform(1),
+                        Action::Up => self.bar_focused = true,
+                        _ => {}
+                    }
+                } else if has_platforms && action == Action::Up && self.cols[self.tab] < columns {
+                    self.bar_focused = true;
+                } else if slots > 0 {
+                    let cols = if kind == RowKind::Featured { slots } else { columns };
+                    self.cols[self.tab] = grid_step_by(self.cols[self.tab], slots, action, cols, cols);
+                    if has_platforms {
+                        let key = CatalogKey { kind, platform: self.platform_for(kind) };
+                        self.catalog_cols.insert(key, self.cols[self.tab]);
+                        self.maybe_load_more(columns);
+                    }
                 }
             }
             _ => {}
         }
-        if (self.tab, self.col()) != before {
+        if (self.tab, self.active_platform(), self.bar_focused, self.col()) != before {
             self.want_shown();
         }
     }
@@ -1785,6 +2202,15 @@ fn category_cards(featured: &Featured, kind: RowKind) -> Vec<Summary> {
     let section = featured.sections.iter().filter(|s| Some(s.id.as_str()) == kind.section()).flat_map(|s| &s.gizlets);
     let listed = featured.hero.iter().chain(featured.sections.iter().flat_map(|s| &s.gizlets));
     distinct(section.chain(listed.filter(|g| !g.is_runtime() && RowKind::of(g) == kind)))
+}
+
+/// Offline / initial-seed slice of `featured` for one `(Games | Apps, PlatformFilter)`.
+fn category_cards_for_platform(featured: &Featured, kind: RowKind, platform: PlatformFilter) -> Vec<Summary> {
+    let all = category_cards(featured, kind);
+    if platform == PlatformFilter::All {
+        return all;
+    }
+    all.into_iter().filter(|g| platform.matches(g.platform.as_deref())).collect()
 }
 
 fn distinct<'a>(gizlets: impl Iterator<Item = &'a Summary>) -> Vec<Summary> {
@@ -2484,5 +2910,278 @@ mod tests {
         assert!(offers.iter().any(|o| matches!(o, Offer::Update(v, false) if v == "1.1.0")), "runtime detail must offer Update when origin matches: {offers:?}");
         assert!(offers.contains(&Offer::Channel(Some(Channel::Stable))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn games_and_apps_keep_independent_platform_menus_focus_and_dual_controls() {
+        let mut s = front();
+        let make = |repo: &str, cat: &str, plat: Option<&str>| {
+            serde_json::json!({
+                "repo": repo, "id": format!("dev.{repo}"), "name": repo,
+                "kind": "app", "category": cat, "platform": plat,
+            })
+        };
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
+            "hero": [make("hero-native", "game", Some("native"))],
+            "sections": [
+                { "id": "games", "title": "Games", "gizlets": [
+                    make("g0", "game", Some("native")),
+                    make("g1", "game", Some("native")),
+                    make("g2", "game", Some("native")),
+                    make("g3", "game", Some("native")),
+                    make("g4", "game", Some("native")),
+                    make("pm0", "game", Some("portmaster")),
+                ] },
+                { "id": "apps", "title": "Apps", "gizlets": [
+                    make("a0", "app", Some("native")),
+                    make("a-nes", "app", Some("nes")),
+                ] },
+            ],
+        })).unwrap());
+        s.rebuild();
+
+        // Featured ignores L2/R2 and never enters bar_focused.
+        assert_eq!(s.active_platform(), None);
+        s.move_home(Action::R2, STORE_COLUMNS);
+        assert_eq!(s.games_platform, PlatformFilter::All);
+        assert!(!s.bar_focused);
+
+        // Switch to Games (tab 1): default All, seeded immediately from featured.
+        s.move_home(Action::R, STORE_COLUMNS);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Games);
+        assert_eq!(s.active_platform(), Some(PlatformFilter::All));
+        assert!(s.shown().unwrap().slots() >= 6);
+
+        // Move down to row 1 (col 4), then Up back to row 0 (col 0), then Up enters PlatformBar.
+        s.move_home(Action::Down, STORE_COLUMNS);
+        assert_eq!(s.col(), 4);
+        assert!(!s.bar_focused);
+        s.move_home(Action::Up, STORE_COLUMNS);
+        assert_eq!(s.col(), 0);
+        assert!(!s.bar_focused);
+        s.move_home(Action::Up, STORE_COLUMNS);
+        assert!(s.bar_focused);
+
+        // Left/Right in PlatformBar steps platforms clamped at ends; Down returns to grid.
+        s.move_home(Action::Left, STORE_COLUMNS);
+        assert_eq!(s.games_platform, PlatformFilter::All, "clamped at first platform");
+        s.move_home(Action::Right, STORE_COLUMNS);
+        assert_eq!(s.games_platform, PlatformFilter::Native);
+        s.move_home(Action::Right, STORE_COLUMNS);
+        assert_eq!(s.games_platform, PlatformFilter::PortMaster);
+        assert!(s.bar_focused);
+
+        // Deliver authoritative PortMaster games via Done::Catalog.
+        let pm_key = CatalogKey { kind: RowKind::Games, platform: PlatformFilter::PortMaster };
+        let seq = s.catalog_seq;
+        s.send.send(Done::Catalog {
+            seq,
+            key: pm_key,
+            append: false,
+            result: Ok(store::CatalogPage {
+                gizlets: vec![
+                    serde_json::from_value(make("pm-celeste", "game", Some("portmaster"))).unwrap(),
+                    serde_json::from_value(make("pm-balatro", "game", Some("portmaster"))).unwrap(),
+                ],
+                next_cursors: vec![None],
+            }),
+        }).unwrap();
+        let _ = s.poll();
+        assert_eq!(s.shown().unwrap().slots(), 2);
+        assert!(s.bar_focused, "resolving catalog keeps focus on bar until user presses Down/A");
+
+        // Down drops into grid; move to slot 1 (`pm-balatro`).
+        s.move_home(Action::Down, STORE_COLUMNS);
+        assert!(!s.bar_focused);
+        s.move_home(Action::Right, STORE_COLUMNS);
+        assert_eq!(s.focused().unwrap().repo, "pm-balatro");
+
+        // Switch primary tab to Apps: Apps stays on All independently of Games (PortMaster).
+        s.move_home(Action::R, STORE_COLUMNS);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Apps);
+        assert_eq!(s.apps_platform, PlatformFilter::All);
+        assert_eq!(s.games_platform, PlatformFilter::PortMaster);
+
+        // Use L2/R2 directly from grid on Apps to switch to Native -> PortMaster -> NES.
+        s.move_home(Action::R2, STORE_COLUMNS);
+        s.move_home(Action::R2, STORE_COLUMNS);
+        s.move_home(Action::R2, STORE_COLUMNS);
+        assert_eq!(s.apps_platform, PlatformFilter::Nes);
+        assert!(!s.bar_focused, "L2/R2 from grid keeps grid focus mode");
+
+        // Deliver empty NES apps -> empty platform allows Left/Right recovery without trapping.
+        let apps_nes_key = CatalogKey { kind: RowKind::Apps, platform: PlatformFilter::Nes };
+        s.send.send(Done::Catalog {
+            seq,
+            key: apps_nes_key,
+            append: false,
+            result: Ok(store::CatalogPage { gizlets: Vec::new(), next_cursors: vec![None] }),
+        }).unwrap();
+        let _ = s.poll();
+        assert_eq!(s.shown().unwrap().slots(), 0);
+        s.move_home(Action::Left, STORE_COLUMNS);
+        assert_eq!(s.apps_platform, PlatformFilter::PortMaster, "Left escapes an empty platform");
+
+        // Switch to Services: resets bar_focused and ignores L2/R2.
+        s.bar_focused = true;
+        s.move_home(Action::R, STORE_COLUMNS);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Services);
+        assert!(!s.bar_focused);
+
+        // Return to Games: restores PortMaster AND slot 1 (`pm-balatro`).
+        s.move_home(Action::L, STORE_COLUMNS);
+        s.move_home(Action::L, STORE_COLUMNS);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Games);
+        assert_eq!(s.games_platform, PlatformFilter::PortMaster);
+        assert_eq!(s.focused().unwrap().repo, "pm-balatro");
+    }
+
+    #[test]
+    fn catalog_handles_offline_fallback_pagination_stale_seq_and_return_store_compat() {
+        let mut s = front();
+        s.set_clock(100.0);
+        let make = |repo: &str, cat: &str, plat: &str| {
+            serde_json::json!({
+                "repo": repo, "id": format!("dev.{repo}"), "name": repo,
+                "kind": "app", "category": cat, "platform": plat,
+            })
+        };
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
+            "sections": [{
+                "id": "games", "title": "Games",
+                "gizlets": [make("cached-nes", "game", "nes")]
+            }]
+        })).unwrap());
+        s.rebuild();
+        s.move_home(Action::R, STORE_COLUMNS); // Games
+
+        // Switch to NES (All -> Native -> PortMaster -> NES): starts loading.
+        for _ in 0..3 {
+            s.move_home(Action::R2, STORE_COLUMNS);
+        }
+        assert_eq!(s.games_platform, PlatformFilter::Nes);
+        assert_eq!(s.active_catalog_status(), CatalogStatus::Loading);
+        assert!(s.loading(), "active platform loading drives spinner");
+
+        // Offline failure falls back to cached featured.json item matching NES.
+        let nes_key = CatalogKey { kind: RowKind::Games, platform: PlatformFilter::Nes };
+        let seq = s.catalog_seq;
+        s.send.send(Done::Catalog { seq, key: nes_key, append: false, result: Err(Error::Offline) }).unwrap();
+        let _ = s.poll();
+        assert_eq!(s.active_catalog_status(), CatalogStatus::Ready { offline_fallback: true });
+        assert_eq!(s.focused().unwrap().repo, "cached-nes");
+
+        // Switch to WSwan (0 cached matches) + Offline error -> CatalogStatus::Failed(Offline).
+        for _ in 0..5 {
+            s.move_home(Action::R2, STORE_COLUMNS);
+        }
+        assert_eq!(s.games_platform, PlatformFilter::WSwan);
+        let wswan_key = CatalogKey { kind: RowKind::Games, platform: PlatformFilter::WSwan };
+        s.send.send(Done::Catalog { seq, key: wswan_key, append: false, result: Err(Error::Offline) }).unwrap();
+        let _ = s.poll();
+        assert_eq!(s.active_catalog_status(), CatalogStatus::Failed(&Error::Offline));
+
+        // Pagination: deliver 8 items with next_cursor on NES, move into last 2 rows -> triggers load_more.
+        for _ in 0..5 {
+            s.move_home(Action::L2, STORE_COLUMNS);
+        }
+        assert_eq!(s.games_platform, PlatformFilter::Nes);
+        let page1: Vec<Summary> = (0..8).map(|i| serde_json::from_value(make(&format!("nes-{i}"), "game", "nes")).unwrap()).collect();
+        s.send.send(Done::Catalog {
+            seq,
+            key: nes_key,
+            append: false,
+            result: Ok(store::CatalogPage { gizlets: page1, next_cursors: vec![Some("8".into())] }),
+        }).unwrap();
+        let _ = s.poll();
+        assert_eq!(s.shown().unwrap().slots(), 8);
+        assert!(!s.active_catalog_loading_more());
+
+        // Move down to row 1 (total 2 rows -> focus_row + 2 >= total_rows triggers load_more).
+        s.move_home(Action::Down, STORE_COLUMNS);
+        assert!(s.active_catalog_loading_more());
+        // Deliver page 2 with 1 duplicate + 1 new item.
+        s.send.send(Done::Catalog {
+            seq,
+            key: nes_key,
+            append: true,
+            result: Ok(store::CatalogPage {
+                gizlets: vec![
+                    serde_json::from_value(make("NES-0", "game", "nes")).unwrap(),
+                    serde_json::from_value(make("nes-8", "game", "nes")).unwrap(),
+                ],
+                next_cursors: vec![None],
+            }),
+        }).unwrap();
+        let _ = s.poll();
+        assert!(!s.active_catalog_loading_more());
+        assert_eq!(s.shown().unwrap().slots(), 9, "duplicate ignored, new item appended");
+        assert_eq!(s.focused().unwrap().repo, "nes-4", "focus preserved across pagination append");
+
+        // Background catalog reply arriving after user switches to Apps still refreshes the Games row.
+        s.move_home(Action::R2, STORE_COLUMNS);
+        assert_eq!(s.games_platform, PlatformFilter::Snes);
+        let snes_key = CatalogKey { kind: RowKind::Games, platform: PlatformFilter::Snes };
+        s.move_home(Action::R, STORE_COLUMNS);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Apps);
+        s.send.send(Done::Catalog {
+            seq,
+            key: snes_key,
+            append: false,
+            result: Ok(store::CatalogPage {
+                gizlets: vec![serde_json::from_value(make("bg-snes", "game", "snes")).unwrap()],
+                next_cursors: vec![None],
+            }),
+        }).unwrap();
+        let _ = s.poll();
+        s.move_home(Action::L, STORE_COLUMNS);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Games);
+        assert_eq!(s.games_platform, PlatformFilter::Snes);
+        assert_eq!(s.focused().unwrap().repo, "bg-snes", "background reply must populate inactive Games row");
+        // Return to NES for the site_changed test below.
+        s.move_home(Action::L2, STORE_COLUMNS);
+        assert_eq!(s.games_platform, PlatformFilter::Nes);
+
+        // site_changed invalidates catalog cache and drops replies from the old seq.
+        let old_seq = s.catalog_seq;
+        s.site_changed(None);
+        assert!(s.catalog_seq > old_seq);
+        assert_eq!(s.games_platform, PlatformFilter::Nes, "chosen platform preserved across site switch");
+        s.send.send(Done::Catalog {
+            seq: old_seq,
+            key: nes_key,
+            append: false,
+            result: Ok(store::CatalogPage { gizlets: vec![card("stale")], next_cursors: vec![None] }),
+        }).unwrap();
+        let _ = s.poll();
+        assert!(!s.catalog.contains_key(&nes_key), "stale reply from prior site must be dropped");
+
+        // ReturnStore roundtrips platform selections and deserializes legacy JSON cleanly.
+        s.home = Load::Ready(Featured::default());
+        s.rebuild();
+        s.tab = 1;
+        s.games_platform = PlatformFilter::Gba;
+        s.apps_platform = PlatformFilter::PortMaster;
+        s.bar_focused = true;
+        let saved = serde_json::to_vec(&s.return_state()).unwrap();
+        let mut restored = front();
+        restored.restore_state(serde_json::from_slice(&saved).unwrap());
+        assert_eq!(restored.games_platform, PlatformFilter::Gba);
+        assert_eq!(restored.apps_platform, PlatformFilter::PortMaster);
+        assert!(restored.bar_focused);
+
+        let legacy: ReturnStore = serde_json::from_value(serde_json::json!({
+            "home": { "Ready": { "hero": [], "sections": [] } },
+            "updates": [],
+            "cols": [0, 0, 0, 0, 0],
+            "tab": 1,
+            "detail": null,
+            "search": null
+        })).unwrap();
+        let mut from_legacy = front();
+        from_legacy.restore_state(legacy);
+        assert_eq!(from_legacy.games_platform, PlatformFilter::All);
+        assert_eq!(from_legacy.apps_platform, PlatformFilter::All);
+        assert!(!from_legacy.bar_focused);
     }
 }

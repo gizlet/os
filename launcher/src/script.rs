@@ -60,6 +60,8 @@ fn button(a: Action) -> Option<Button> {
         Action::Y => Button::Y,
         Action::L => Button::L1,
         Action::R => Button::R1,
+        Action::L2 => Button::L2,
+        Action::R2 => Button::R2,
         Action::Start => Button::Start,
         Action::Select => Button::Select,
         Action::VolumeUp => Button::VolumeUp,

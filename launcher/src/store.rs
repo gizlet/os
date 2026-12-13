@@ -571,6 +571,22 @@ pub struct Featured {
     pub sections: Vec<Section>,
 }
 
+/// One page of listed gizlets for a Store category + optional platform across
+/// all compatible device targets, merged and ranked by cumulative Fame.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CatalogPage {
+    pub gizlets: Vec<Summary>,
+    /// Next pagination cursor per target in [`apps::device_targets`] order.
+    #[serde(default)]
+    pub next_cursors: Vec<Option<String>>,
+}
+
+impl CatalogPage {
+    pub fn has_more(&self) -> bool {
+        self.next_cursors.iter().any(|c| c.as_deref().is_some_and(|s| !s.is_empty()))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RuntimePackage {
     pub repo: String,
@@ -948,6 +964,104 @@ impl Store {
                 .then_with(|| a.repo.cmp(&b.repo))
         });
         Ok(found)
+    }
+
+    /// Listed apps in `category` (`"game"` or `"app"`), optionally filtered by runtime
+    /// `platform` (`"native"`, `"portmaster"`, `"nes"`, ...), fetched concurrently across
+    /// all compatible targets and merged in cumulative Fame order.
+    ///
+    /// Pass `cursors = None` for the first page, or `Some(prev)` to fetch the next page
+    /// only for targets that still have an active cursor.
+    pub fn list_catalog(
+        &self,
+        category: &str,
+        platform: Option<&str>,
+        cursors: Option<&[Option<String>]>,
+    ) -> Result<CatalogPage, Error> {
+        #[derive(Deserialize)]
+        struct Page {
+            gizlets: Vec<Summary>,
+            #[serde(default)]
+            next_cursor: Option<String>,
+        }
+        let api = self.api();
+        let targets = apps::device_targets();
+        let encoded_category = encode(category);
+        let platform_param = platform
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| format!("&platform={}", encode(p)))
+            .unwrap_or_default();
+
+        let mut next_cursors = match cursors {
+            Some(prev) => {
+                let mut v = prev.to_vec();
+                v.resize(targets.len(), None);
+                v
+            }
+            None => vec![None; targets.len()],
+        };
+
+        let mut indices = Vec::new();
+        let mut urls = Vec::new();
+        for (i, target) in targets.iter().enumerate() {
+            let cursor_param = match cursors {
+                None => String::new(),
+                Some(prev) => match prev.get(i).and_then(Option::as_deref) {
+                    Some(c) if !c.is_empty() => format!("&cursor={}", encode(c)),
+                    _ => continue,
+                },
+            };
+            indices.push(i);
+            urls.push(format!(
+                "{api}/v1/gizlets?{}&kind=app&category={encoded_category}{platform_param}&limit=48{cursor_param}",
+                Store::query(target),
+            ));
+        }
+
+        if urls.is_empty() {
+            return Ok(CatalogPage { gizlets: Vec::new(), next_cursors });
+        }
+
+        let responses = get_many(&urls, JSON_LIMIT);
+        let mut found: Vec<Summary> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut any_ok = false;
+        let mut first_err: Option<Error> = None;
+
+        for (target_idx, resp) in indices.into_iter().zip(responses) {
+            match resp.and_then(|body| serde_json::from_slice::<Page>(&body).map_err(other)) {
+                Ok(page) => {
+                    any_ok = true;
+                    next_cursors[target_idx] = page.next_cursor.filter(|c| !c.is_empty());
+                    for g in page.gizlets {
+                        if seen.insert(g.repo.to_ascii_lowercase()) {
+                            found.push(g);
+                        }
+                    }
+                }
+                Err(e) => {
+                    // On initial load, target 0 (the device's own target) is authoritative.
+                    if cursors.is_none() && target_idx == 0 {
+                        return Err(e);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if !any_ok {
+            return Err(first_err.unwrap_or_else(|| Error::Other("catalog request failed".into())));
+        }
+
+        found.sort_unstable_by(|a, b| {
+            b.fame
+                .cmp(&a.fame)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.repo.cmp(&b.repo))
+        });
+        Ok(CatalogPage { gizlets: found, next_cursors })
     }
 
     /// The repository a link names: a short link (`rocket`, `gizlet.io/rocket`), any way of
@@ -3140,5 +3254,13 @@ mod tests {
         assert!(!stale_tx.exists(), "stale tx dir must be removed on settle");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_page_has_more_tracks_active_target_cursors() {
+        let done = CatalogPage { gizlets: Vec::new(), next_cursors: vec![None, Some(String::new())] };
+        assert!(!done.has_more());
+        let more = CatalogPage { gizlets: Vec::new(), next_cursors: vec![None, Some("48".into())] };
+        assert!(more.has_more());
     }
 }

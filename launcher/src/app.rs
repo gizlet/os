@@ -123,8 +123,9 @@ impl Page {
     }
 }
 
-/// Platform filter tabs in the Games 3D Carousel (`L` / `R` switchable).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Platform filter tabs in the Games / Apps carousels (`L` / `R`) and the
+/// Store's Games / Apps secondary platform bar (`L2` / `R2` or D-pad).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlatformFilter {
     #[default]
     All,
@@ -168,19 +169,57 @@ impl PlatformFilter {
         }
     }
 
+    /// Query parameter value for `GET /api/v1/gizlets?platform=...`; `None` for `All`.
+    pub fn api_slug(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Native => Some("native"),
+            Self::PortMaster => Some("portmaster"),
+            Self::Nes => Some("nes"),
+            Self::Snes => Some("snes"),
+            Self::Gb => Some("gb"),
+            Self::Gba => Some("gba"),
+            Self::Pce => Some("pce"),
+            Self::WSwan => Some("wswan"),
+            Self::Psp => Some("psp"),
+        }
+    }
+
+    /// Parses a manifest / Store API platform string into a concrete platform filter.
+    pub fn from_platform(platform: Option<&str>) -> Option<Self> {
+        let norm = platform.map(str::trim).filter(|s| !s.is_empty())?.to_ascii_lowercase();
+        match norm.as_str() {
+            "native" => Some(Self::Native),
+            "portmaster" | "port_master" => Some(Self::PortMaster),
+            "nes" => Some(Self::Nes),
+            "snes" => Some(Self::Snes),
+            "gb" => Some(Self::Gb),
+            "gba" => Some(Self::Gba),
+            "pce" | "pcengine" | "pc-engine" => Some(Self::Pce),
+            "wswan" | "wonderswan" => Some(Self::WSwan),
+            "psp" => Some(Self::Psp),
+            _ => None,
+        }
+    }
+
+    /// Concrete non-native runtime platform, used for badges in Store detail and Featured cards.
+    pub fn non_native(platform: Option<&str>) -> Option<Self> {
+        Self::from_platform(platform).filter(|&p| p != Self::Native)
+    }
+
+    /// Steps left (`-1`) or right (`+1`) through [`Self::ALL`], clamping at the ends.
+    pub fn step(self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0) as isize;
+        let next = (idx + delta).clamp(0, (Self::ALL.len() - 1) as isize) as usize;
+        Self::ALL[next]
+    }
+
     pub fn matches(self, platform: Option<&str>) -> bool {
-        let norm = platform.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+        let parsed = Self::from_platform(platform);
         match self {
             Self::All => true,
-            Self::Native => norm.is_none() || norm.as_deref() == Some("native"),
-            Self::PortMaster => matches!(norm.as_deref(), Some("portmaster" | "port_master")),
-            Self::Nes => norm.as_deref() == Some("nes"),
-            Self::Snes => norm.as_deref() == Some("snes"),
-            Self::Gb => norm.as_deref() == Some("gb"),
-            Self::Gba => norm.as_deref() == Some("gba"),
-            Self::Pce => matches!(norm.as_deref(), Some("pce" | "pcengine" | "pc-engine")),
-            Self::WSwan => matches!(norm.as_deref(), Some("wswan" | "wonderswan")),
-            Self::Psp => norm.as_deref() == Some("psp"),
+            Self::Native => platform.map(str::trim).is_none_or(str::is_empty) || parsed == Some(Self::Native),
+            other => parsed == Some(other),
         }
     }
 }
@@ -4463,13 +4502,9 @@ impl App {
             let page = self.page();
             if matches!(page, Page::Games | Page::Apps) && matches!(action, Action::L | Action::R) {
                 let slot = if page == Page::Games { &mut self.games_platform } else { &mut self.apps_platform };
-                let idx = PlatformFilter::ALL.iter().position(|p| *p == *slot).unwrap_or(0);
-                let next = match action {
-                    Action::L => idx.saturating_sub(1),
-                    _ => (idx + 1).min(PlatformFilter::ALL.len() - 1),
-                };
-                if next != idx {
-                    *slot = PlatformFilter::ALL[next];
+                let next = slot.step(if action == Action::L { -1 } else { 1 });
+                if next != *slot {
+                    *slot = next;
                     self.grid_tile = 0;
                     self.revision += 1;
                 }
@@ -4536,6 +4571,7 @@ impl App {
 
     /// Takes in what the Store's workers finished.
     fn update_store(&mut self) {
+        self.store.set_clock(self.time);
         let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
         let (notes, changed) = self.store.poll();
         if changed {
@@ -4836,6 +4872,7 @@ impl App {
     }
 
     fn store_input(&mut self, input: &Input) {
+        self.store.set_clock(self.time);
         for &action in &input.pressed {
             match action {
                 Action::B => {
@@ -4844,8 +4881,20 @@ impl App {
                 }
                 Action::Y => return self.store_search_keyboard(),
                 Action::X => return self.store_link_dialog(keyboard::StoreLink::Github),
-                Action::Up | Action::Down | Action::Left | Action::Right | Action::L | Action::R => {
+                Action::Up | Action::Down | Action::Left | Action::Right | Action::L | Action::R | Action::L2 | Action::R2 => {
                     self.store.move_home(action, STORE_COLUMNS)
+                }
+                Action::A if self.store.bar_focused => {
+                    if self.store.shown().is_some_and(|row| row.slots() > 0) {
+                        self.store.bar_focused = false;
+                    } else {
+                        match self.store.active_catalog_status() {
+                            storefront::CatalogStatus::Failed(gizlet_launcher::store::Error::Offline) => self.open_wifi_settings(),
+                            storefront::CatalogStatus::Failed(_) => self.store.retry_active_catalog(),
+                            _ => {}
+                        }
+                    }
+                    return;
                 }
                 Action::A if self.store.update_all_focused() => {
                     match self.store.upgrade_all(self.lang_code()) {
@@ -4864,6 +4913,12 @@ impl App {
                         match &self.store.home {
                             storefront::Load::Failed(gizlet_launcher::store::Error::Offline) => self.open_wifi_settings(),
                             storefront::Load::Failed(_) => self.store.reload(self.time),
+                            _ => {}
+                        }
+                    } else {
+                        match self.store.active_catalog_status() {
+                            storefront::CatalogStatus::Failed(gizlet_launcher::store::Error::Offline) => self.open_wifi_settings(),
+                            storefront::CatalogStatus::Failed(_) => self.store.retry_active_catalog(),
                             _ => {}
                         }
                     }
@@ -9044,7 +9099,7 @@ mod tests {
         assert_eq!(app.page(), Page::Kids);
         assert_eq!(app.categories(), [Category::Profiles]);
         assert_eq!(app.kids_apps().iter().map(|a| a.id()).collect::<Vec<_>>(), ["dev.example.game"]);
-        for action in [Action::B, Action::Start, Action::Select, Action::X, Action::Y, Action::L, Action::R] {
+        for action in [Action::B, Action::Start, Action::Select, Action::X, Action::Y, Action::L, Action::R, Action::L2, Action::R2] {
             app.update(&press(action), 0.01);
             assert_eq!((app.page(), app.depth()), (Page::Kids, 1), "{action:?} leaves no way out");
             assert!(app.dialog.is_none() && app.keyboard.is_none());
@@ -11112,6 +11167,69 @@ mod tests {
         app.snapshot = Some(snap);
         let items = app.settings_items(Category::Ssh);
         assert!(items.contains(&Item::info(app.t(T::BatteryState), app.t(T::UsbDeviceAwaitingUnplug))));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn store_platform_submenu_handles_l2_r2_bar_focus_and_platform_helpers() {
+        // Verify PlatformFilter helper mapping and clamping across all 10 platforms.
+        assert_eq!(PlatformFilter::All.api_slug(), None);
+        assert_eq!(PlatformFilter::Native.api_slug(), Some("native"));
+        assert_eq!(PlatformFilter::PortMaster.api_slug(), Some("portmaster"));
+        assert_eq!(PlatformFilter::WSwan.api_slug(), Some("wswan"));
+        assert_eq!(PlatformFilter::Psp.api_slug(), Some("psp"));
+        assert_eq!(PlatformFilter::from_platform(Some("port_master")), Some(PlatformFilter::PortMaster));
+        assert_eq!(PlatformFilter::from_platform(Some("pc-engine")), Some(PlatformFilter::Pce));
+        assert_eq!(PlatformFilter::from_platform(Some("WonderSwan")), Some(PlatformFilter::WSwan));
+        assert_eq!(PlatformFilter::non_native(Some("native")), None);
+        assert_eq!(PlatformFilter::non_native(None), None);
+        assert_eq!(PlatformFilter::non_native(Some("nes")), Some(PlatformFilter::Nes));
+        assert_eq!(PlatformFilter::All.step(-1), PlatformFilter::All);
+        assert_eq!(PlatformFilter::Psp.step(1), PlatformFilter::Psp);
+        assert_eq!(PlatformFilter::All.step(1), PlatformFilter::Native);
+
+        let prefix = test_prefix("store-platform-submenu");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.store.home = storefront::Load::Ready(serde_json::from_value(serde_json::json!({
+            "hero": [{ "repo": "github.com/gizlet/overeaten", "id": "io.gizlet.overeaten", "name": "Overeaten", "category": "game", "platform": "native" }],
+            "sections": [
+                { "id": "games", "title": "Games", "gizlets": [
+                    { "repo": "github.com/gizlet/overeaten", "id": "io.gizlet.overeaten", "name": "Overeaten", "category": "game", "platform": "native" },
+                    { "repo": "gizlet.io/nes/mages", "id": "io.gizlet.nes.mages", "name": "Micro Mages", "category": "game", "platform": "nes" }
+                ] },
+                { "id": "apps", "title": "Apps", "gizlets": [
+                    { "repo": "github.com/gizlet/browser", "id": "io.gizlet.browser", "name": "Browser", "category": "app", "platform": "native" }
+                ] }
+            ]
+        })).unwrap());
+        app.store.restore_state(app.store.return_state());
+        app.push(Page::Store);
+
+        // R enters Games; Up from first row focuses secondary platform bar.
+        app.store_input(&press(Action::R));
+        assert_eq!(app.store.shown().unwrap().kind, storefront::RowKind::Games);
+        app.store_input(&press(Action::Up));
+        assert!(app.store.bar_focused);
+
+        // Pressing A while bar_focused drops into grid instead of opening StoreDetail.
+        app.store_input(&press(Action::A));
+        assert!(!app.store.bar_focused);
+        assert_eq!(app.page(), Page::Store);
+
+        // Pressing A while focused on a grid card opens StoreDetail.
+        app.store_input(&press(Action::A));
+        assert_eq!(app.page(), Page::StoreDetail);
+        app.store_detail_input(&press(Action::B));
+        assert_eq!(app.page(), Page::Store);
+
+        // L2 / R2 switch Games platform directly from the grid.
+        app.store_input(&press(Action::R2));
+        assert_eq!(app.store.games_platform, PlatformFilter::Native);
+        app.store_input(&press(Action::R2));
+        assert_eq!(app.store.games_platform, PlatformFilter::PortMaster);
+        app.store_input(&press(Action::L2));
+        assert_eq!(app.store.games_platform, PlatformFilter::Native);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

@@ -267,6 +267,8 @@ pub struct Ui {
     tiles: tile::TileMasks,
     /// The Store tab shown, and since when.
     store_tab: (usize, f64),
+    /// The active Store Games/Apps platform filter, and since when.
+    store_platform: (crate::app::PlatformFilter, f64),
     /// How far the Store's home is scrolled down: where it is going, and where it is.
     store_y: (f32, f32),
     /// How far Featured's gallery is scrolled across.
@@ -353,6 +355,7 @@ impl Ui {
         self.store_y = scroll.store;
         self.store_x = scroll.store_x;
         self.store_tab = (app.store.tab, 0.0);
+        self.store_platform = (app.store.active_platform().unwrap_or_default(), 0.0);
         self.detail_y = scroll.detail;
         self.detail_end = scroll.detail_end;
         self.about_top = scroll.about_top;
@@ -614,6 +617,7 @@ impl Ui {
             || store::expanding(self, app)
             || store::ken_burns_moving(self, app)
             || app.time - self.store_tab.1 < 0.3
+            || (app.page() == Page::Store && app.time - self.store_platform.1 < 0.22)
             || self.page_since < 0.2
             || self.button_pop.moving()
             || self.tile_pop.moving()
@@ -719,6 +723,9 @@ fn prewarm_visible_text(
         }
         Page::Store => {
             p.prewarm_text(app.t(T::Store), 34.0, Weight::Display);
+            for plat in crate::app::PlatformFilter::ALL {
+                p.prewarm_text(app.t(plat.label()), 18.0, Weight::Bold);
+            }
             if let Some(row) = app.store.shown() {
                 let col = app.store.col();
                 if row.kind == crate::storefront::RowKind::Featured {

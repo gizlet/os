@@ -93,6 +93,11 @@ strings! {
     StoreUpToDateBody => "从商店安装的程序有新版本时会显示在这里。", "Apps and services from the Store show here when a new version is out.";
     StoreEmptyTab => "这里暂时还没有内容", "Nothing here yet";
     StoreEmptyTabBody => "按 Y 搜索，或按 X 用 GitHub 仓库或短 ID 查找。", "Press Y to search, or X to find a gizlet by GitHub repository or Short ID.";
+    StoreEmptyGamesPlatform => "该平台下还没有收录游戏", "No games on this platform yet";
+    StoreEmptyAppsPlatform => "该平台下还没有收录应用", "No apps on this platform yet";
+    StoreEmptyPlatformBody => "按 L2 / R2 或方向键切换其他平台，也可按 Y 搜索。", "Press L2 / R2 or D-pad to switch platforms, or Y to search.";
+    StoreBrowse => "浏览", "Browse";
+    StoreLoadingList => "正在加载列表…", "Loading list…";
 
     ParentalControls => "家长控制", "Parental Controls";
     KidsHello => "{}，玩点什么？", "Hi {}, what's next?";

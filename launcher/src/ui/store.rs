@@ -8,9 +8,9 @@ use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use super::home::focus_ring;
 use super::tile::Tile;
 use super::{approach, ease_out, initial_font_size, Shape, Ui};
-use crate::app::{store_error, App, Page, STORE_COLUMNS, STORE_PAGE_SIZE};
+use crate::app::{store_error, App, Page, PlatformFilter, STORE_COLUMNS, STORE_PAGE_SIZE};
 use crate::i18n::{human_size, T};
-use crate::storefront::{DetailFocus, JobStatus, Load, Offer, RowKind};
+use crate::storefront::{CatalogStatus, DetailFocus, JobStatus, Load, Offer, RowKind};
 use gizlet_launcher::store::{Channel, Detail, Developer, Error, Link, Summary};
 use rayui::ffi::Color;
 use rayui::icons;
@@ -29,8 +29,18 @@ const CELL_H: f32 = GRID_TILE + 36.0;
 const GRID_ROW: f32 = CELL_H + 22.0;
 /// The tabs' names above the tab shown.
 const TAB_H: f32 = 40.0;
+/// Compact primary tab height on Games / Apps tabs that also show the secondary platform bar.
+const COMPACT_TAB_H: f32 = 38.0;
+/// Secondary runtime platform bar height under Games and Apps.
+const SUB_TAB_H: f32 = 32.0;
+/// Gap between the primary tabs and secondary platform bar.
+const SUB_TAB_OFFSET: f32 = 6.0;
+/// Clearance from the secondary platform bar to the first grid row (> 14u focus ring overhang).
+const SUB_TAB_GAP: f32 = 18.0;
 /// How long a tab takes to slide in when L or R changes it.
 const TAB_SLIDE: f64 = 0.25;
+/// How long the grid takes to settle when switching platforms inside Games / Apps.
+const PLATFORM_SLIDE: f64 = 0.18;
 /// The corners of Featured's large card.
 const FEATURE_RADIUS: f32 = 26.0;
 /// Under the gallery: a dot for each card.
@@ -102,6 +112,25 @@ mod tests {
         assert_eq!(grid.visible_slots(11, 100.0, (300.0, 500.0)), 4..11);
         assert!(grid.visible_slots(11, 100.0, (700.0, 750.0)).is_empty());
         assert!(grid.visible_slots(11, 100.0, (50.0, 60.0)).is_empty());
+    }
+
+    #[test]
+    fn secondary_platform_bar_keeps_focus_clearance_and_two_rows_on_r36s() {
+        // R36S 640x480 with ZOOM = 1.2 -> 800x600 logical viewport.
+        let screen_h = 600.0;
+        let shown_bottom = screen_h - BOTTOM_H;
+
+        let (tabs_y, tab_h, sub_y, top, shown_top) = home_metrics(true, GRID.tab_gap);
+        assert!(sub_y.is_some());
+        let sub_y = sub_y.unwrap();
+        assert!(sub_y >= tabs_y + tab_h, "platform bar must clear primary tabs");
+        assert!(top - shown_top >= 14.0, "row 0 focus ring needs >= 14u clearance above top");
+        let row1_tile_bottom = top + GRID_ROW + GRID_TILE;
+        let row1_label_center = row1_tile_bottom + 24.0;
+        assert!(row1_label_center + 10.5 <= shown_bottom, "two full rows must fit above bottom hints");
+
+        let (plain_tabs_y, plain_tab_h, plain_sub_y, plain_top, plain_shown_top) = home_metrics(false, GRID.tab_gap);
+        assert_eq!((plain_tabs_y, plain_tab_h, plain_sub_y, plain_top, plain_shown_top), (TOP_H - 2.0, TAB_H, None, TOP_H - 2.0 + TAB_H + GRID.tab_gap, TOP_H - 2.0 + TAB_H));
     }
 }
 
@@ -249,16 +278,17 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     chrome::page_title(p, app.t(T::Store));
     let left = chrome::status(p, app);
-    if app.store.saved {
+    if app.store.saved || app.store.active_catalog_offline_fallback() {
         let note = app.t(T::StoreSaved);
         let w = p.measure(note, 19.0, Weight::Regular) + 26.0;
         let x = (left - 24.0 - w).max(MARGIN + 140.0);
         p.rect(x, TOP_H / 2.0 - 15.0, w, 30.0, 15.0, alpha(pal.warning, 0.18));
         p.text_center(note, x + w / 2.0, TOP_H / 2.0, 19.0, Weight::Regular, pal.warning);
     }
-    let mut hints = vec![("B", app.t(T::Back)), ("X", app.t(T::StoreLink)), ("Y", app.t(T::Search))];
+    let mut hints = vec![("B", app.t(T::Back))];
     let store = &app.store;
     if store.rows.is_empty() {
+        hints.extend([("X", app.t(T::StoreLink)), ("Y", app.t(T::Search))]);
         state_card(p, app, &store.home);
         if matches!(store.home, Load::Failed(_)) {
             let retry = if matches!(store.home, Load::Failed(Error::Offline)) { T::StoreWifi } else { T::StoreRetry };
@@ -269,34 +299,51 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 
     // The tabs under the title, and the one shown under them: Featured as a
-    // gallery of large cards, the rest as a grid of icons. A grid scrolls
-    // down no further than keeps the focused row in view.
+    // gallery of large cards, the rest as a grid of icons. Games and Apps also
+    // show a secondary runtime platform bar right below the primary tabs.
     let cells = GRID;
     let Some(row) = store.shown() else { return };
-    let (tabs_y, bottom) = (TOP_H - 2.0, p.h - BOTTOM_H - 8.0);
-    let top = tabs_y + TAB_H + cells.tab_gap;
-    let switched = ui.store_tab.0 != store.tab;
-    if switched {
+    let has_platforms = row.kind.has_platforms();
+    let platform = store.active_platform().unwrap_or_default();
+    if has_platforms {
+        hints.push(("L2/R2", app.t(T::FilterPlatform)));
+    }
+    hints.extend([("X", app.t(T::StoreLink)), ("Y", app.t(T::Search))]);
+
+    let (tabs_y, tab_h, sub_y, top, shown_top) = home_metrics(has_platforms, cells.tab_gap);
+    let bottom = p.h - BOTTOM_H - 8.0;
+    let tab_switched = ui.store_tab.0 != store.tab;
+    let platform_switched = !tab_switched && has_platforms && ui.store_platform.0 != platform;
+    if tab_switched {
         ui.store_tab = (store.tab, app.time);
+        ui.store_platform = (platform, app.time - 1.0);
+        ui.art.clear_low_priority();
+    } else if platform_switched {
+        ui.store_platform = (platform, app.time);
         ui.art.clear_low_priority();
     }
+    let switched = tab_switched || platform_switched;
     let col = store.col();
     let pop = ui.tile_pop.update((30 + store.tab as u8, col), dt);
     let featured = row.kind == RowKind::Featured;
     let slots = row.slots();
+    let catalog_status = store.active_catalog_status();
+    let is_loading = matches!(catalog_status, CatalogStatus::Loading);
+    let loading_more = store.active_catalog_loading_more();
     let room = bottom - top;
     let (focus_top, item_h, max_scroll) = if featured {
         (0.0, room, 0.0)
     } else {
-        let max = (slots.div_ceil(cells.columns).saturating_sub(1) as f32 * cells.row + cells.cell_h - room).max(0.0);
+        let extra = if loading_more { 44.0 } else { 0.0 };
+        let max = (slots.div_ceil(cells.columns).saturating_sub(1) as f32 * cells.row + cells.cell_h + extra - room).max(0.0);
         ((col / cells.columns) as f32 * cells.row, cells.cell_h, max)
     };
     let target = ui.store_y.0.max(focus_top + item_h - room).min(focus_top).clamp(0.0, max_scroll);
     ui.store_y.0 = target;
-    // A tab shows at its own place at once, as it slides in.
+    // A tab or platform shows at its own place at once, as it slides in.
     ui.store_y.1 = if switched { target } else { approach(ui.store_y.1, target, 18.0, dt) };
     let scroll = ui.store_y.1;
-    let shown = (tabs_y + TAB_H, p.h - BOTTOM_H);
+    let shown = (shown_top, p.h - BOTTOM_H);
     if slots > 0 && featured {
         // The gallery clips its cards to their frame; its focus ring and
         // dots reach below the area the grids scroll in.
@@ -304,21 +351,55 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     } else {
         p.push_clip(rayui::geom::Rect::new(0.0, shown.0, p.w, shown.1 - shown.0));
         if slots == 0 {
-            empty_tab(p, app, row.kind, top, bottom);
+            match catalog_status {
+                CatalogStatus::Loading => loading_tab(p, app, top, bottom),
+                CatalogStatus::Failed(error) => failed_tab(p, app, error, top, bottom),
+                CatalogStatus::Ready { .. } => empty_tab(p, app, row.kind, platform, top, bottom),
+            }
         } else {
             let visible = cells.visible_slots(slots, top - scroll, shown);
             grid(ui, p, app, top - scroll, pop, shown, visible.clone());
+            if loading_more {
+                let spinner_y = top - scroll + slots.div_ceil(cells.columns) as f32 * cells.row + 12.0;
+                if spinner_y + 24.0 >= shown.0 && spinner_y - 24.0 <= shown.1 {
+                    icons::spinner(p, p.w / 2.0, spinner_y, 14.0, 3.5, pal.primary);
+                }
+            }
             prefetch_icons(ui, app, visible, cells.columns);
         }
         p.pop_clip();
     }
-    tabs(p, app, tabs_y);
+    tabs(p, app, tabs_y, tab_h);
+    if let Some(sub_y) = sub_y {
+        let bar_active = store.bar_focused || (slots == 0 && !is_loading);
+        platform_tabs(ui, p, app, platform, bar_active, sub_y, dt);
+    }
     scroll_bar(p, top, bottom, scroll, max_scroll);
-    if slots > 0 {
+    if store.bar_focused && slots > 0 {
+        hints.push(("A", app.t(T::StoreBrowse)));
+    } else if slots > 0 {
         let open = if store.update_all_focused() { T::StoreUpdateAll } else { T::StoreDetails };
         hints.push(("A", app.t(open)));
+    } else if let CatalogStatus::Failed(error) = catalog_status {
+        let retry = if matches!(error, Error::Offline) { T::StoreWifi } else { T::StoreRetry };
+        hints.push(("A", app.t(retry)));
     }
     chrome::hints(p, app, &hints);
+}
+
+/// Vertical layout of the Store's primary tabs, optional secondary platform bar,
+/// first grid row (`top`), and scroll clip ceiling (`shown_top`).
+fn home_metrics(has_platforms: bool, tab_gap: f32) -> (f32, f32, Option<f32>, f32, f32) {
+    if has_platforms {
+        let tabs_y = TOP_H - 4.0;
+        let sub_y = tabs_y + COMPACT_TAB_H + SUB_TAB_OFFSET;
+        let shown_top = sub_y + SUB_TAB_H;
+        (tabs_y, COMPACT_TAB_H, Some(sub_y), shown_top + SUB_TAB_GAP, shown_top)
+    } else {
+        let tabs_y = TOP_H - 2.0;
+        let shown_top = tabs_y + TAB_H;
+        (tabs_y, TAB_H, None, shown_top + tab_gap, shown_top)
+    }
 }
 
 /// Featured: one large card frame that stays in place while the cards'
@@ -376,22 +457,57 @@ fn gallery(ui: &mut Ui, p: &mut Painter, app: &App, (top, bottom): (f32, f32), p
     }
 }
 
-/// A tab with nothing in it: Updates while everything is up to date, or a
-/// category the Store lists nothing in yet.
-fn empty_tab(p: &mut Painter, app: &App, kind: RowKind, top: f32, bottom: f32) {
+/// Inline loading state inside the grid viewport while a platform catalog fetches.
+fn loading_tab(p: &mut Painter, app: &App, top: f32, bottom: f32) {
     let pal = p.colors();
-    let (cx, cy) = (p.w / 2.0, (top + bottom) / 2.0 - 50.0);
+    let (cx, cy) = (p.w / 2.0, (top + bottom) / 2.0 - 24.0);
+    icons::spinner(p, cx, cy, 20.0, 4.5, pal.primary);
+    p.text_center(app.t(T::StoreLoadingList), cx, cy + 54.0, 24.0, Weight::Display, pal.on_surface);
+}
+
+/// Inline network / offline failure state for a specific platform catalog.
+fn failed_tab(p: &mut Painter, app: &App, error: &Error, top: f32, bottom: f32) {
+    let pal = p.colors();
+    let (cx, cy) = (p.w / 2.0, (top + bottom) / 2.0 - 46.0);
+    let (title, body) = match error {
+        Error::Offline => {
+            icons::wifi(p, cx, cy, 62.0, 0, pal.on_surface_variant, alpha(pal.on_surface_variant, 0.3));
+            (app.t(T::StoreOffline).to_string(), app.t(T::StoreOfflineBody).to_string())
+        }
+        _ => {
+            icons::bag(p, cx, cy, 62.0, alpha(pal.on_surface_variant, 0.8), mix(pal.background_bottom, pal.background_top, 0.5));
+            (app.t(T::StoreUnreachable).to_string(), error.to_string())
+        }
+    };
+    p.text_center(&title, cx, cy + 70.0, 26.0, Weight::Display, pal.on_surface);
+    let w = (p.w - MARGIN * 2.0).min(640.0);
+    for (i, line) in p.wrap(&body, w, 20.0, Weight::Regular).iter().take(2).enumerate() {
+        p.text_center(line, cx, cy + 108.0 + i as f32 * 27.0, 20.0, Weight::Regular, pal.on_surface_variant);
+    }
+}
+
+/// A tab with nothing in it: Updates while everything is up to date, a
+/// platform with no listed gizlets yet, or an empty category.
+fn empty_tab(p: &mut Painter, app: &App, kind: RowKind, platform: PlatformFilter, top: f32, bottom: f32) {
+    let pal = p.colors();
+    let (cx, cy) = (p.w / 2.0, (top + bottom) / 2.0 - 46.0);
     let (title, body) = if kind == RowKind::Updates {
         icons::check(p, cx, cy, 64.0, pal.success);
         (T::StoreUpToDate, T::StoreUpToDateBody)
+    } else if kind == RowKind::Games && platform != PlatformFilter::All {
+        icons::gamepad(p, cx, cy, 64.0, alpha(pal.on_surface_variant, 0.8), mix(pal.background_bottom, pal.background_top, 0.5));
+        (T::StoreEmptyGamesPlatform, T::StoreEmptyPlatformBody)
+    } else if kind == RowKind::Apps && platform != PlatformFilter::All {
+        icons::bag(p, cx, cy, 64.0, alpha(pal.on_surface_variant, 0.8), mix(pal.background_bottom, pal.background_top, 0.5));
+        (T::StoreEmptyAppsPlatform, T::StoreEmptyPlatformBody)
     } else {
         icons::bag(p, cx, cy, 64.0, alpha(pal.on_surface_variant, 0.8), mix(pal.background_bottom, pal.background_top, 0.5));
         (T::StoreEmptyTab, T::StoreEmptyTabBody)
     };
-    p.text_center(app.t(title), cx, cy + 74.0, 28.0, Weight::Display, pal.on_surface);
+    p.text_center(app.t(title), cx, cy + 70.0, 26.0, Weight::Display, pal.on_surface);
     let w = (p.w - MARGIN * 2.0).min(640.0);
-    for (i, line) in p.wrap(app.t(body), w, 21.0, Weight::Regular).iter().take(2).enumerate() {
-        p.text_center(line, cx, cy + 114.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
+    for (i, line) in p.wrap(app.t(body), w, 20.0, Weight::Regular).iter().take(2).enumerate() {
+        p.text_center(line, cx, cy + 108.0 + i as f32 * 27.0, 20.0, Weight::Regular, pal.on_surface_variant);
     }
 }
 
@@ -499,6 +615,11 @@ fn feature_card(
 
     let mut cx = tx;
     cx += chip(p, kind_label(app, g), cx, y + 46.0, tint(0.2), WHITE) + 10.0;
+    if !g.is_service() && !g.is_runtime() {
+        if let Some(plat) = PlatformFilter::non_native(g.platform.as_deref()) {
+            cx += chip(p, app.t(plat.label()), cx, y + 46.0, alpha(pal.primary, 0.35), WHITE) + 10.0;
+        }
+    }
     if let Some((_, status)) = app.store.job_for(&g.repo) {
         chip(p, &status.label(app.lang()), cx, y + 46.0, alpha(pal.primary, 0.9), pal.on_primary);
     } else if app.installed_kind(&g.id).is_some() {
@@ -542,14 +663,14 @@ fn tab_title(app: &App, kind: RowKind) -> &'static str {
     })
 }
 
-/// The tabs' names in a strip, the one shown underlined, between the L and R
+/// The tabs' names in a strip, the one shown pill-filled, between the L and R
 /// that go through them; Updates carries how many there are. Names shrink to
 /// fit; past that, the strip keeps the shown one in view.
-fn tabs(p: &mut Painter, app: &App, y: f32) {
+fn tabs(p: &mut Painter, app: &App, y: f32, tab_h: f32) {
     let pal = p.colors();
     let store = &app.store;
     let lists = 0..store.rows.len();
-    let cy = y + TAB_H / 2.0 - 2.0;
+    let cy = y + tab_h / 2.0 - 2.0;
     let hole = mix(pal.background_bottom, pal.background_top, 0.5);
     let updates = store.updates.iter().filter(|u| u.has_update()).count();
     let many = lists.len() > 1;
@@ -565,14 +686,14 @@ fn tabs(p: &mut Painter, app: &App, y: f32) {
     let selected = store.tab;
     let end = widths[..=selected].iter().sum::<f32>() + gap * selected as f32;
     let mut x = left - (end - (right - left)).max(0.0);
-    p.push_clip(rayui::geom::Rect::new(left, y, right - left, TAB_H));
+    p.push_clip(rayui::geom::Rect::new(left, y, right - left, tab_h));
     for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
         let on = index == selected;
         if on {
-            p.rect(x, y + 2.0, width, TAB_H - 4.0, (TAB_H - 4.0) / 2.0, pal.on_surface);
+            p.rect(x, y + 2.0, width, tab_h - 4.0, (tab_h - 4.0) / 2.0, pal.on_surface);
         }
         let label = p.fit(label, width - 26.0, 21.0, Weight::Bold);
-        p.text_center(&label, x + width / 2.0, y + TAB_H / 2.0, 21.0, Weight::Bold, if on { pal.background_bottom } else { pal.on_surface_variant });
+        p.text_center(&label, x + width / 2.0, y + tab_h / 2.0, 21.0, Weight::Bold, if on { pal.background_bottom } else { pal.on_surface_variant });
         x += width + gap;
     }
     p.pop_clip();
@@ -582,6 +703,79 @@ fn tabs(p: &mut Painter, app: &App, y: f32) {
         icons::pill_glyph(p, &lg, MARGIN + lw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if first { 0.35 } else { 0.9 }), hole);
         icons::pill_glyph(p, &rg, p.w - MARGIN - rw / 2.0, cy, 26.0, alpha(pal.on_surface_variant, if last { 0.35 } else { 0.9 }), hole);
     }
+}
+
+/// Secondary runtime platform bar shown under Games and Apps (`L2` / `R2` or D-pad `↑`).
+/// Uses a subordinate accent tint while focus is in the grid, and switches to a solid
+/// primary fill with a pulsing focus ring when the bar itself holds focus.
+fn platform_tabs(ui: &mut Ui, p: &mut Painter, app: &App, filter: PlatformFilter, focused: bool, y: f32, dt: f32) {
+    let pal = p.colors();
+    let hole = mix(pal.background_bottom, pal.background_top, 0.5);
+    let cy = y + SUB_TAB_H / 2.0;
+    let (lg, rg) = ("L2", "R2");
+    let glyph_h = 22.0;
+    let (lw, rw) = (icons::pill_width(p, lg, glyph_h), icons::pill_width(p, rg, glyph_h));
+    let left = MARGIN + lw + 14.0;
+    let right = p.w - MARGIN - rw - 14.0;
+    let labels: Vec<&'static str> = PlatformFilter::ALL.iter().map(|f| app.t(f.label())).collect();
+    let widths: Vec<f32> = labels
+        .iter()
+        .map(|l| (p.measure(l, 18.0, Weight::Bold) + 22.0).min(right - left))
+        .collect();
+    let gap = 5.0;
+    let selected = PlatformFilter::ALL.iter().position(|&f| f == filter).unwrap_or(0);
+    let pop = if focused { ui.button_pop.update((39, selected), dt) } else { 0.0 };
+    let end = widths[..=selected].iter().sum::<f32>() + gap * selected as f32;
+    let mut x = left - (end - (right - left)).max(0.0);
+    let pill_h = SUB_TAB_H - 4.0;
+    let pill_y = y + 2.0;
+    let pill_r = pill_h / 2.0;
+    // Allow headroom inside the clip so the compact chip focus ring never slices off
+    // while keeping clear of the primary tabs above and L2/R2 glyphs on the sides.
+    p.push_clip(rayui::geom::Rect::new(left - 7.0, y - 7.0, (right - left) + 14.0, SUB_TAB_H + 14.0));
+    let sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
+    let ring_c = mix(p.focus_color(), WHITE, sheen * 0.35);
+    let ring_pad = 3.0 + pop * 1.5;
+    for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
+        let on = index == selected;
+        let fg = if on && focused {
+            p.rect(x, pill_y, width, pill_h, pill_r, pal.primary);
+            p.outline(
+                x - ring_pad - 2.0,
+                pill_y - ring_pad - 2.0,
+                width + 2.0 * (ring_pad + 2.0),
+                pill_h + 2.0 * (ring_pad + 2.0),
+                pill_r + ring_pad + 2.0,
+                2.5,
+                alpha(ring_c, 0.24),
+            );
+            p.outline(
+                x - ring_pad,
+                pill_y - ring_pad,
+                width + 2.0 * ring_pad,
+                pill_h + 2.0 * ring_pad,
+                pill_r + ring_pad,
+                2.5,
+                ring_c,
+            );
+            pal.on_primary
+        } else if on {
+            let tint_a = if pal.dark { 0.20 } else { 0.14 };
+            p.rect(x, pill_y, width, pill_h, pill_r, alpha(pal.primary, tint_a));
+            p.outline(x, pill_y, width, pill_h, pill_r, 1.5, alpha(pal.primary, 0.55));
+            pal.primary
+        } else {
+            pal.on_surface_variant
+        };
+        let label = p.fit(label, width - 16.0, 18.0, Weight::Bold);
+        p.text_center(&label, x + width / 2.0, cy, 18.0, Weight::Bold, fg);
+        x += width + gap;
+    }
+    p.pop_clip();
+    let first = selected == 0;
+    let last = selected + 1 == PlatformFilter::ALL.len();
+    icons::pill_glyph(p, lg, MARGIN + lw / 2.0, cy, glyph_h, alpha(pal.on_surface_variant, if first { 0.35 } else { 0.85 }), hole);
+    icons::pill_glyph(p, rg, p.w - MARGIN - rw / 2.0, cy, glyph_h, alpha(pal.on_surface_variant, if last { 0.35 } else { 0.85 }), hole);
 }
 
 /// The tab shown as a grid of icons with a name and a line under each,
@@ -594,12 +788,13 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
     let columns = STORE_COLUMNS;
     let step = ((p.w - MARGIN * 2.0 - size) / (columns - 1) as f32).min(GRID_STEP_MAX);
     let col = app.store.col();
-    let slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
-    let x0 = MARGIN + slide * 40.0;
+    let tab_slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
+    let plat_slide = 1.0 - ease_out(((app.time - ui.store_platform.1) / PLATFORM_SLIDE) as f32);
+    let x0 = MARGIN + tab_slide * 40.0 + plat_slide * 20.0;
     for slot in slots {
         let x = x0 + (slot % columns) as f32 * step;
         let ty = top + (slot / columns) as f32 * GRID_ROW;
-        let on = slot == col;
+        let on = !app.store.bar_focused && slot == col;
         let overhang = if on { 14.0 } else { 8.0 };
         let tile_visible = ty - overhang < shown.1 && ty + size + 12.0 > shown.0;
         let label_c = if on { pal.on_surface } else { pal.on_surface_variant };
@@ -929,6 +1124,10 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
             if g.is_service() {
                 cx += chip(p, app.t(T::StoreService), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 10.0;
+            } else if !g.is_runtime() {
+                if let Some(plat) = PlatformFilter::non_native(g.platform.as_deref()) {
+                    cx += chip(p, app.t(plat.label()), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 10.0;
+                }
             }
             if let Some(channels) = &g.channels {
                 let label = match &channels.dev {

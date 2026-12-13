@@ -22,6 +22,8 @@ pub enum Action {
     Y,
     L,
     R,
+    L2,
+    R2,
     Start,
     Select,
     VolumeUp,
@@ -30,7 +32,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 15] = [
+    pub const ALL: [Action; 17] = [
         Action::Up,
         Action::Down,
         Action::Left,
@@ -41,6 +43,8 @@ impl Action {
         Action::Y,
         Action::L,
         Action::R,
+        Action::L2,
+        Action::R2,
         Action::Start,
         Action::Select,
         Action::VolumeUp,
@@ -94,6 +98,8 @@ fn actions_of(pad: &RawPad, stick: f32, out: &mut Vec<Action>) {
         (Action::Y, pad.down(Button::Y)),
         (Action::L, pad.down(Button::L1)),
         (Action::R, pad.down(Button::R1)),
+        (Action::L2, pad.down(Button::L2)),
+        (Action::R2, pad.down(Button::R2)),
         (Action::Start, pad.down(Button::Start)),
         (Action::Select, pad.down(Button::Select)),
         (Action::VolumeUp, pad.down(Button::VolumeUp)),
@@ -357,5 +363,28 @@ mod tests {
         controls.set_led(255, 64, 0);
         controls.set_led_zone(0, 0, 255, 128);
         controls.clear_leds();
+    }
+
+    #[test]
+    fn l2_and_r2_decode_parse_and_do_not_auto_repeat() {
+        assert_eq!(Action::parse("l2"), Some(Action::L2));
+        assert_eq!(Action::parse("R2"), Some(Action::R2));
+        let mut pad = RawPad::default();
+        pad.set(Button::L2);
+        pad.set(Button::R2);
+        let mut down = Vec::new();
+        actions_of(&pad, STICK, &mut down);
+        assert_eq!(down, [Action::L2, Action::R2]);
+
+        let mut repeater = Repeater::default();
+        let mut first = Input::default();
+        repeater.step(&[], &[Action::L2, Action::R2], 0.016, &mut first);
+        assert_eq!(first.pressed, [Action::L2, Action::R2]);
+        for _ in 0..30 {
+            let mut next = Input::default();
+            repeater.step(&[], &[Action::L2, Action::R2], 0.02, &mut next);
+            assert!(next.pressed.is_empty(), "L2/R2 should not auto-repeat while held");
+            assert_eq!(next.held, [Action::L2, Action::R2]);
+        }
     }
 }
