@@ -1,6 +1,8 @@
 #!/bin/sh
 # gizlet-switch: the settings the launcher changes, kept on the data partition
 # because the read-only base cannot enable units or change /etc.
+# Wi-Fi defaults to on on a fresh card (seeded by gizlet-mount-data); ssh
+# defaults to off.
 #
 #   gizlet-switch wifi|ssh [on|off]     show or change a service: wifi is iwd, ssh is sshd
 #   gizlet-switch ssh-password [NEW]    show or set root's password for ssh logins

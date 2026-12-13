@@ -127,9 +127,10 @@ ROOTFS_SYMLINKS = {
     "usr/bin/gizlet": "/usr/lib/gizlet/launcher-release",
 }
 
-# Started by gizlet-switches.service when turned on in the launcher, not by
-# default. Debian enables sshd. systemd-resolved, which would otherwise start
-# beside gizlet-data.service and read the card with it, starts with iwd.
+# Started by gizlet-switches.service from /data/device/settings/switches/
+# (Wi-Fi defaults to on on a fresh card; ssh defaults to off). Debian enables
+# sshd. systemd-resolved, which would otherwise start beside gizlet-data.service
+# and read the card with it, starts with iwd or wired/gadget udev rules.
 ROOTFS_DISABLE = [
     "bluealsa-aplay.service",
     "ssh.service",

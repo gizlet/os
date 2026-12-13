@@ -228,7 +228,7 @@ def main():
     for setting in ("DefaultDependencies=no", "Before=gizlet-var.service gizlet-data.service", "Type=notify",
                     "ExecStart=/usr/lib/gizlet/gizlet-splash", "WantedBy=sysinit.target"):
         assert setting in splash_unit, f"gizlet-splash.service lacks {setting}"
-    # WiFi and ssh start at boot only when turned on in the launcher (gizlet-switch).
+    # Wi-Fi and ssh are managed by gizlet-switches.service rather than enabled in the read-only rootfs.
     for wants in ("multi-user.target.wants/ssh.service", "multi-user.target.wants/iwd.service"):
         assert not (systemd / wants).is_symlink(), f"{wants} starts at boot"
     assert (root / "usr/lib/systemd/system/ssh.service.d/gizlet.conf").is_file(), "ssh.service uses gizlet-ssh"

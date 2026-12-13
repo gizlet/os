@@ -153,6 +153,12 @@ done
 device=$store/device
 settings=$device/settings
 # These directories exist after the first boot, so mkdir need not start then.
+# Wi-Fi defaults to on on a fresh card (before settings/iwd exists); later
+# changes are kept by gizlet-switch and preserved across system updates.
+if [ ! -d "$settings/iwd" ]; then
+    mkdir -p "$settings/switches"
+    : > "$settings/switches/wifi"
+fi
 [ -d "$settings/ssh" ] && [ -d "$settings/iwd" ] && [ -d "$settings/bluetooth" ] && [ -d "$settings/bluealsa" ] ||
     mkdir -p -m 0700 "$settings/ssh" "$settings/iwd" "$settings/bluetooth" "$settings/bluealsa"
 [ -d /var/lib/iwd ] && [ -d /var/lib/bluetooth ] && [ -d /var/lib/bluealsa ] ||

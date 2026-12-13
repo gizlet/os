@@ -309,7 +309,7 @@ def check_ssh(private, boot_offset, kernel, root, work):
             env=os.environ | {"SSH_ASKPASS": str(askpass), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0"})
         assert "password-ok" in by_password.stdout, f"password login failed: {by_password.stderr}"
         assert "/dev/pts/" in pty.stdout, f"ssh got no pseudo-terminal: {pty.stdout!r} {pty.stderr!r}"
-        # iwd is off at boot; the launcher turns it on. It must stay up without a WiFi adapter.
+        # iwd must stay up without a Wi-Fi adapter.
         iwd = subprocess.run([client, "root@127.0.0.1", "/usr/lib/gizlet/gizlet-switch wifi on; sleep 3; systemctl is-active iwd; "
                               "journalctl -b --no-pager -u iwd | tail -n 20"],
                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60).stdout
@@ -392,8 +392,8 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.stop()
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
-        console.enter("sleep 5; systemctl is-active ssh iwd; /usr/lib/gizlet/gizlet-switch timezone")
-        console.expect(b"\r\ninactive\r\ninactive\r\nAmerica/New_York\r\n")
+        console.enter("sleep 5; systemctl is-active ssh iwd systemd-resolved; /usr/lib/gizlet/gizlet-switch wifi; /usr/lib/gizlet/gizlet-switch timezone")
+        console.expect(b"\r\ninactive\r\ninactive\r\ninactive\r\noff\r\nAmerica/New_York\r\n")
         console.expect(PROMPT)
         # Remote Connection, turned off, stays off.
         expect_lines(console, "systemctl is-active gizlet-remote.service; gizlet remote", b"inactive", b"wi-fi access: off", b"service: not running")
@@ -3246,11 +3246,14 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.expect(b"Gizlet launcher: no display")
         console.expect(b"boot entry finished with status 1")
         console.expect(PROMPT)
+        # A fresh card defaults Wi-Fi to on (gizlet-mount-data writes switches/wifi,
+        # gizlet-switches.service starts iwd asynchronously with systemd-resolved).
+        console.command("for i in $(seq 60); do systemctl -q is-active iwd && systemctl -q is-active systemd-resolved && break; sleep 1; done")
         # Its device probe runs without a display: no battery, backlight, sound or WiFi adapter here.
         # No Sleep either: gizlet-power, which suspends, needs a backlight.
         console.enter("/usr/lib/gizlet/launcher-release start --probe")
         for line in (b"battery: Err(NoHardware)", b"brightness: Err(NoHardware)", b"volume: Err(NoHardware)",
-                     b"wifi: Ok(WifiState { on: false, adapter: false",
+                     b"wifi: Ok(WifiState { on: true, adapter: false",
                      b"bluetooth: Ok(BtState { adapter: None, audio_ready: true, active_pcm: None, devices: [] })",
                      b"ssh: Ok(SshState { on: false, running: false",
                      b'clock: Ok(ClockState { zone: "Etc/UTC", automatic: Some(Unavailable), synced: ',
@@ -3258,9 +3261,10 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             console.expect(line)
         console.expect(PROMPT)
         # A fresh card starts in UTC while offline (automatic mode enabled); network time runs without a network.
-        # systemd-resolved waits for Wi-Fi, and nothing scrubs ext4.
-        console.enter("date +%Z; /usr/lib/gizlet/gizlet-switch timezone; systemctl is-active systemd-timesyncd systemd-resolved e2scrub_reap")
-        console.expect(b"\r\nUTC\r\nEtc/UTC\r\nactive\r\ninactive\r\ninactive\r\n")
+        # Wi-Fi starts iwd and systemd-resolved on a fresh card, and nothing scrubs ext4.
+        console.enter("date +%Z; /usr/lib/gizlet/gizlet-switch timezone; /usr/lib/gizlet/gizlet-switch wifi; "
+                      "systemctl is-active systemd-timesyncd systemd-resolved e2scrub_reap")
+        console.expect(b"\r\nUTC\r\nEtc/UTC\r\non\r\nactive\r\nactive\r\ninactive\r\n")
         console.expect(PROMPT)
         # The Bluetooth core is built in; with no controller plugged in, neither
         # bluetoothd nor bluealsa has started. Started by hand they run on the
@@ -3446,10 +3450,10 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.expect(b"starting /data/device/bin/hello")
         console.expect(b"\r\nhello-from-card\r\n")
         console.expect(PROMPT)
-        console.enter("gizlet target; cat /home/check; /usr/lib/gizlet/gizlet-switch timezone; "
+        console.enter("gizlet target; cat /home/check; /usr/lib/gizlet/gizlet-switch timezone; /usr/lib/gizlet/gizlet-switch wifi; "
                       "test ! -e /data/device/launcher-releases/.install.interrupted && echo staging-cleaned; "
                       "test ! -e /data/device/launcher-releases/1.11.0-dev.2 && echo dev-release-pruned")
-        console.expect(b"\r\ncli-1.10.0\r\npersistent-user-file\r\nAmerica/New_York\r\nstaging-cleaned\r\n"
+        console.expect(b"\r\ncli-1.10.0\r\npersistent-user-file\r\nAmerica/New_York\r\noff\r\nstaging-cleaned\r\n"
                        b"dev-release-pruned\r\n")
         console.expect(PROMPT)
         # A boot.ini written with CRLF line ends, as on Windows, still names its entry.
