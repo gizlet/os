@@ -207,6 +207,24 @@ def main():
         assert f" {sym}\n" in sdl2_syms or f" {sym}@" in sdl2_syms, f"libSDL2-2.0.so.0 lacks {sym}"
     assert (sdl2_extract / "share/doc/sdl2/copyright").stat().st_size > 0, "sdl2 copyright empty"
 
+    images = work / "image-libs"
+    run("unsquashfs", "-no-progress", "-d", images, runtime,
+        "lib/libjpeg.so.*", "lib/libpng16.so.*", "lib/libfreetype.so.*",
+        "share/doc/libjpeg*/copyright", "share/doc/libpng16*/copyright",
+        "share/doc/libfreetype6/copyright", stdout=subprocess.DEVNULL)
+    for soname, package, symbol in (
+        ("libjpeg.so.62", "libjpeg62-turbo", "jpeg_CreateDecompress@@LIBJPEG_6.2"),
+        ("libjpeg.so.8", "libjpeg-turbo8", "jpeg_CreateDecompress@@LIBJPEG_8.0"),
+        ("libpng16.so.16", "libpng16-16t64", "png_create_read_struct@@PNG16_0"),
+        ("libfreetype.so.6", "libfreetype6", "FT_Init_FreeType"),
+    ):
+        library = images / "lib" / soname
+        dynamic = output("readelf", "-dW", library)
+        assert any("(SONAME)" in line and f"[{soname}]" in line for line in dynamic.splitlines()), dynamic
+        symbols = output("readelf", "--dyn-syms", "-W", library)
+        assert any(line.endswith(" " + symbol) and " UND " not in line for line in symbols.splitlines()), (soname, symbol)
+        assert (images / "share/doc" / package / "copyright").stat().st_size > 0, package
+
     squashfs = work / "root.sqfs"
     extract(image, *parts["root"][1:], squashfs)
     root = work / "root"

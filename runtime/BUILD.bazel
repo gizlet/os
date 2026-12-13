@@ -1,5 +1,5 @@
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
-load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "raylib_library", "sdl2_library")
+load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "raylib_library", "runtime_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -151,15 +151,33 @@ filegroup(
 
 # Slim SDL2 shared library for KMSDRM, EGL/GLES2/GLES3, Wayland client, ALSA
 # and evdev/udev (SONAME libSDL2-2.0.so.0).
-sdl2_library(
+runtime_library(
     name = "sdl2",
+    archive = "@sdl2//:SDL2-2.32.10.tar.gz",
     copyright_out = "sdl2/sdl2.copyright",
+    mnemonic = "SDL2",
     out = "sdl2/libSDL2-2.0.so.0",
+    script = "build_sdl2.sh",
 )
 
 filegroup(
     name = "sdl2-copyright",
     srcs = [":sdl2"],
+    output_group = "copyright",
+)
+
+runtime_library(
+    name = "jpeg8",
+    archive = "@libjpeg_turbo//:libjpeg-turbo-3.1.3.tar.gz",
+    copyright_out = "jpeg8/libjpeg-turbo.copyright",
+    mnemonic = "Jpeg8",
+    out = "jpeg8/libjpeg.so.8",
+    script = "build_jpeg8.sh",
+)
+
+filegroup(
+    name = "jpeg8-copyright",
+    srcs = [":jpeg8"],
     output_group = "copyright",
 )
 
@@ -176,6 +194,7 @@ gizlet_runtime(
     font_inputs = "@gizlet_font_sources//:inputs",
     libraries = [
         ":ffmpeg",
+        ":jpeg8",
         ":raylib",
         ":raylib62",
         ":sdl2",
@@ -183,6 +202,7 @@ gizlet_runtime(
     ],
     notices = {
         ":ffmpeg-copyright": "ffmpeg",
+        ":jpeg8-copyright": "libjpeg-turbo8",
         ":raylib-copyright": "raylib-6.0",
         ":raylib62-copyright": "raylib-6.2",
         ":sdl2-copyright": "sdl2",

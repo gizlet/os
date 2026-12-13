@@ -4,6 +4,10 @@ A Gizlet runtime is the set of libraries that launchers and apps run against, se
 
 Runtime 1 holds Debian forky's own builds of glibc, OpenSSL 3, Mesa 26.2, libdrm, Vulkan loader (`libvulkan1`), PanVK (`libvulkan_panfrost.so`), Lavapipe (`libvulkan_lvp.so`) and their dependencies, locked in [packages.lock.json](packages.lock.json) from [packages.json](packages.json) with `"required": false`, so it carries libraries only and is fully self-contained without falling back to the read-only trixie base's shared libraries. Mesa brings every Gallium driver Debian builds, Panfrost among them, and llvmpipe, which renders on the CPU where no GPU driver is available; for Vulkan it ships PanVK for Mali GPUs and Lavapipe for CPU fallback. llvmpipe and Lavapipe compile shaders with LLVM at run time, so the runtime carries libLLVM 22.
 
+Runtime 1 exposes `libpng16.so.16`, `libfreetype.so.6` and both JPEG ABIs. Debian supplies `libjpeg.so.62` (`LIBJPEG_6.2`). The [pinned libjpeg-turbo source](../third_party/libjpeg_turbo/repositories.bzl) builds `libjpeg.so.8` (`LIBJPEG_8.0`) with `WITH_JPEG8`. Applications keep their original SONAME requirements. The two ABIs cannot be substituted with a symlink. This software is based in part on the work of the Independent JPEG Group.
+
+Earlier Runtime 1 images lack these four libraries. Packages that still support those images need to keep their own fallback copies until the new system runtime is available on the target device.
+
 The runtime carries PDFium from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) `chromium/8193`, built without V8 and XFA. The Launcher's CLI loads it to print. Its license and those of the libraries built into it are in `share/doc/pdfium/copyright`. [Manifest](../third_party/pdfium/repositories.bzl)
 
 The runtime provides two raylib shared libraries side by side, both built for DRM with OpenGL ES 3.0 through EGL and GBM, presenting frames by flipping scanout buffers (`SUPPORT_DRM_CACHE`, `8 × 4096` render batch). Beyond raylib's default image formats, both load JPEG (`SUPPORT_FILEFORMAT_JPG`), the usual format of album covers:

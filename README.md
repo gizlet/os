@@ -249,7 +249,7 @@ Use the **[Gizlet desktop app](https://gizlet.io/install)** (macOS / Windows) to
 | --- | --- |
 | [`soc/`](soc/rockchip/rk3326/README.md) | Per-SoC U-Boot, kernel, board device trees, panel probing, and card layout |
 | `rootfs/` | Locked Debian `trixie` arm64 base packages and system config |
-| [`runtime/`](runtime/README.md) | System Runtime 1 (`1.sqfs`): Debian `forky` libs, Mesa, raylib, SDL2, GStreamer, Gizlet Sans |
+| [`runtime/`](runtime/README.md) | System Runtime 1 (`1.sqfs`): Debian `forky` libs, Mesa, raylib, SDL2, GStreamer, JPEG 62 and 8, PNG, FreeType, Gizlet Sans |
 | [`launcher/`](launcher/README.md) | Rust + `rayui` handheld Launcher, `gizlet` CLI, Store, AI gateway, Wi-Fi Access, and System UI |
 | `services/` | Boot splash (`splash`), power daemon (`power`), audio jack, session, and system UI units |
 | `examples/` | Minimal example packages (e.g. `print-worksheet`) |

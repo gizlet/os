@@ -239,6 +239,13 @@
    "version": "1.5.0+ds-5+b1"
   },
   {
+   "name": "libfreetype6",
+   "path": "pool/main/f/freetype/libfreetype6_2.15.0+dfsg-1_arm64.deb",
+   "sha256": "3d709de16d409e0164b0d20453ad209f00035cf0435afb74dde23cd69d8cadaf",
+   "size": 488500,
+   "version": "2.15.0+dfsg-1"
+  },
+  {
    "name": "libgbm1",
    "path": "pool/main/m/mesa/libgbm1_26.2.8-2_arm64.deb",
    "sha256": "415c90c3980aa248d48dd4bcda3c1f331869340999ea81108e7b8f792805ddd9",
@@ -343,6 +350,13 @@
    "sha256": "5ecbc32716dea96d94bc51f5b0625bba1e676c2910e3ca41b4d403a926262474",
    "size": 106724,
    "version": "2.3.8-5"
+  },
+  {
+   "name": "libjpeg62-turbo",
+   "path": "pool/main/libj/libjpeg-turbo/libjpeg62-turbo_3.1.3-4_arm64.deb",
+   "sha256": "e494cbc89f909d3f65c8f7013bcaba92456d2e9f9f09abecebba306a1bad0e16",
+   "size": 217496,
+   "version": "1:3.1.3-4"
   },
   {
    "name": "libk5crypto3",
@@ -462,6 +476,13 @@
    "sha256": "3af37b066fb2b6ff7c6cc37c33f5144fa97650030b1b191cb082a93e0c5a5f8a",
    "size": 267540,
    "version": "10.49-1"
+  },
+  {
+   "name": "libpng16-16t64",
+   "path": "pool/main/libp/libpng1.6/libpng16-16t64_1.6.59-1_arm64.deb",
+   "sha256": "ce774653bdd2fc0b284d7c98f61c2ec84605d660e0f6d528979e961a71b5c241",
+   "size": 276464,
+   "version": "1.6.59-1"
   },
   {
    "name": "libpsl5t64",

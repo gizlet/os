@@ -65,6 +65,9 @@ use_repo(raylib, "raylib")
 sdl2 = use_extension("//third_party/sdl2:repositories.bzl", "sdl2")
 use_repo(sdl2, "sdl2")
 
+libjpeg_turbo = use_extension("//third_party/libjpeg_turbo:repositories.bzl", "libjpeg_turbo")
+use_repo(libjpeg_turbo, "libjpeg_turbo")
+
 pdfium = use_extension("//third_party/pdfium:repositories.bzl", "pdfium")
 use_repo(pdfium, "pdfium")
 

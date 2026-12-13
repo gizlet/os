@@ -109,51 +109,47 @@ ffmpeg_libraries = rule(
     },
 )
 
-def _sdl2_library_impl(ctx):
+def _runtime_library_impl(ctx):
     out = ctx.outputs.out
     copyright = ctx.outputs.copyright_out
     archive = ctx.file.archive
-    outputs = [out]
-    copyright_arg = ""
-    if copyright:
-        outputs.append(copyright)
-        copyright_arg = _package_path(ctx, copyright)
     krun_action(
         ctx,
         root_disk = ctx.file._rootfs,
         inputs = {
-            ctx.file._script: "build_sdl2.sh",
+            ctx.file.script: ctx.file.script.basename,
             archive: archive.basename,
         },
-        outputs = outputs,
+        outputs = [out, copyright],
         command = [
             "/bin/sh",
-            "/in/build_sdl2.sh",
+            "/in/" + ctx.file.script.basename,
             _package_path(ctx, out),
             archive.basename,
-            copyright_arg,
+            _package_path(ctx, copyright),
         ],
         env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
         cpus = 4,
         mem = 4096,
-        mnemonic = "SDL2",
+        mnemonic = ctx.attr.mnemonic,
         progress_message = "Building %{output} in the build VM",
     )
-    providers = [DefaultInfo(files = depset([out]))]
-    if copyright:
-        providers.append(OutputGroupInfo(copyright = depset([copyright])))
-    return providers
+    return [
+        DefaultInfo(files = depset([out])),
+        OutputGroupInfo(copyright = depset([copyright])),
+    ]
 
-sdl2_library = rule(
-    implementation = _sdl2_library_impl,
-    doc = "Builds SDL2 as a slim shared library for KMSDRM, EGL/GLES, Wayland client, ALSA and udev from a pinned upstream archive.",
+runtime_library = rule(
+    implementation = _runtime_library_impl,
+    doc = "Builds a shared library from a pinned source archive and exports its copyright notice.",
     attrs = KRUN_ATTRS | {
-        "archive": attr.label(default = Label("@sdl2//:SDL2-2.32.10.tar.gz"), allow_single_file = True),
-        "copyright_out": attr.output(doc = "Optional copyright notice output file, also exposed via the copyright output group."),
+        "archive": attr.label(mandatory = True, allow_single_file = True),
+        "copyright_out": attr.output(mandatory = True),
+        "mnemonic": attr.string(mandatory = True),
         "out": attr.output(mandatory = True),
+        "script": attr.label(mandatory = True, allow_single_file = True),
         "source_date_epoch": attr.int(default = 1704067200),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
-        "_script": attr.label(default = Label(":build_sdl2.sh"), allow_single_file = True),
     },
 )
 

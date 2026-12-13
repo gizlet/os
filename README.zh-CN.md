@@ -252,7 +252,7 @@ args = ["-Xmx256m"]
 | --- | --- |
 | [`soc/`](soc/rockchip/rk3326/README.md) | 各 SoC 家族 U-Boot、内核、板级设备树、屏幕探测与分区布局 |
 | `rootfs/` | 锁定版本的 Debian `trixie` arm64 基础系统与系统配置 |
-| [`runtime/`](runtime/README.md) | 基础运行时 Runtime 1（`1.sqfs`）：Debian `forky` 库、Mesa、raylib、SDL2、GStreamer、质子字体 |
+| [`runtime/`](runtime/README.md) | 基础运行时 Runtime 1（`1.sqfs`）：Debian `forky` 库、Mesa、raylib、SDL2、GStreamer、JPEG 62 和 8、PNG、FreeType、质子字体 |
 | [`launcher/`](launcher/README.md) | Rust + `rayui` 掌机启动器、`gizlet` CLI、商店、AI 网关、Wi-Fi 访问与系统菜单 |
 | `services/` | 开机动画（`splash`）、电源守护（`power`）、耳机检测、会话与系统 UI 单元 |
 | `examples/` | 示例软件包（如打印测试 `print-worksheet`） |

@@ -3359,6 +3359,18 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             b"raylib62-ldd-ok",
             b"sdl2-ldd-ok",
         )
+        expect_lines(
+            console,
+            "libdir=/data/device/runtime/1/lib; "
+            "for so in libjpeg.so.62 libjpeg.so.8 libpng16.so.16 libfreetype.so.6; do "
+            "\"$libdir/ld-linux-aarch64.so.1\" --inhibit-cache --library-path \"$libdir\" "
+            "--list \"$libdir/$so\" > /tmp/images.ldd && "
+            "! grep '=>' /tmp/images.ldd | grep -v \"=> $libdir/\" || break; echo \"loaded $so\"; done",
+            b"loaded libjpeg.so.62",
+            b"loaded libjpeg.so.8",
+            b"loaded libpng16.so.16",
+            b"loaded libfreetype.so.6",
+        )
         check_apps(console)
         check_system_ui(console)
         check_store(console, runner_fixtures(work))
