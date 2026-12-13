@@ -581,6 +581,17 @@ pub struct CatalogPage {
     pub next_cursors: Vec<Option<String>>,
 }
 
+/// Orders Store search and catalog summaries by cumulative Fame descending,
+/// breaking ties by `updated_at` descending and then `repo` ascending.
+pub fn sort_by_fame(items: &mut [Summary]) {
+    items.sort_unstable_by(|a, b| {
+        b.fame
+            .cmp(&a.fame)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.repo.cmp(&b.repo))
+    });
+}
+
 impl CatalogPage {
     pub fn has_more(&self) -> bool {
         self.next_cursors.iter().any(|c| c.as_deref().is_some_and(|s| !s.is_empty()))
@@ -958,11 +969,7 @@ impl Store {
             }
         }
         // Each target is ranked separately. Reapply the API's default order to the union.
-        found.sort_unstable_by(|a, b| {
-            b.fame.cmp(&a.fame)
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.repo.cmp(&b.repo))
-        });
+        sort_by_fame(&mut found);
         Ok(found)
     }
 
@@ -1055,12 +1062,7 @@ impl Store {
             return Err(first_err.unwrap_or_else(|| Error::Other("catalog request failed".into())));
         }
 
-        found.sort_unstable_by(|a, b| {
-            b.fame
-                .cmp(&a.fame)
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.repo.cmp(&b.repo))
-        });
+        sort_by_fame(&mut found);
         Ok(CatalogPage { gizlets: found, next_cursors })
     }
 

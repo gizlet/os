@@ -998,7 +998,7 @@ impl Storefront {
                     more_retry_after: f64::NEG_INFINITY,
                 },
             );
-            self.rebuild_platform_row(kind);
+            self.rebuild_platform_row(kind, false);
         }
         self.in_flight_catalog.insert(key);
         let seq = self.catalog_seq;
@@ -1217,11 +1217,14 @@ impl Storefront {
                                                 items.push(g);
                                             }
                                         }
+                                        // Reapply the Store's combined Fame ranking after merging
+                                        // another page from independently paginated targets.
+                                        store::sort_by_fame(items);
                                     }
                                     if active {
                                         self.rebuild();
                                     } else if shown_for_kind {
-                                        self.rebuild_platform_row(key.kind);
+                                        self.rebuild_platform_row(key.kind, true);
                                     }
                                 }
                                 Err(_) => {
@@ -1264,7 +1267,7 @@ impl Storefront {
                         if active {
                             self.rebuild();
                         } else if shown_for_kind {
-                            self.rebuild_platform_row(key.kind);
+                            self.rebuild_platform_row(key.kind, true);
                         }
                     }
                 }
@@ -1509,17 +1512,33 @@ impl Storefront {
         }
     }
 
-    /// Rebuilds just one platform tab (`Games` or `Apps`) in-place and restores its saved slot.
-    fn rebuild_platform_row(&mut self, kind: RowKind) {
+    /// Rebuilds just one platform tab (`Games` or `Apps`) in-place.
+    /// When `preserve_repo` is true (refresh/pagination on the same platform),
+    /// keeps focus on the same repository if still present; otherwise restores
+    /// the platform's remembered slot from `catalog_cols`.
+    fn rebuild_platform_row(&mut self, kind: RowKind, preserve_repo: bool) {
         let Some(featured) = self.home.ready() else { return };
         let Some(pos) = self.rows.iter().position(|r| r.kind == kind) else { return };
         let platform = self.platform_for(kind);
+        let old_repo = preserve_repo
+            .then(|| {
+                let col = self.cols.get(pos).copied().unwrap_or(0);
+                self.rows[pos].card(col).map(|g| g.repo.clone())
+            })
+            .flatten();
         let cards = self.effective_platform_cards(featured, kind, platform);
         self.rows[pos].cards = cards;
         let slots = self.rows[pos].slots();
         let saved_col = self.catalog_cols.get(&CatalogKey { kind, platform }).copied().unwrap_or(0);
+        let next_col = old_repo
+            .as_ref()
+            .and_then(|repo| (0..slots).find(|&c| self.rows[pos].card(c).is_some_and(|g| &g.repo == repo)))
+            .unwrap_or_else(|| saved_col.min(slots.saturating_sub(1)));
         if let Some(col) = self.cols.get_mut(pos) {
-            *col = saved_col.min(slots.saturating_sub(1));
+            *col = next_col;
+        }
+        if slots > 0 {
+            self.catalog_cols.insert(CatalogKey { kind, platform }, next_col);
         }
     }
 
@@ -1737,7 +1756,7 @@ impl Storefront {
             RowKind::Apps => self.apps_platform = next,
             _ => {}
         }
-        self.rebuild_platform_row(kind);
+        self.rebuild_platform_row(kind, false);
         self.ensure_active_catalog(false);
     }
 
@@ -3081,42 +3100,63 @@ mod tests {
         let _ = s.poll();
         assert_eq!(s.active_catalog_status(), CatalogStatus::Failed(&Error::Offline));
 
-        // Pagination: deliver 8 items with next_cursor on NES, move into last 2 rows -> triggers load_more.
+        // Pagination with distinct Fame ranges across targets (GNU 1000..970 + musl 100..70):
+        // appending GNU's next page (Fame 950) must re-sort by Fame while preserving focus by repo.
         for _ in 0..5 {
             s.move_home(Action::L2, STORE_COLUMNS);
         }
         assert_eq!(s.games_platform, PlatformFilter::Nes);
-        let page1: Vec<Summary> = (0..8).map(|i| serde_json::from_value(make(&format!("nes-{i}"), "game", "nes")).unwrap()).collect();
+        let make_fame = |repo: &str, fame: u64| -> Summary {
+            serde_json::from_value(serde_json::json!({
+                "repo": repo, "id": format!("dev.example.{repo}"), "name": repo,
+                "kind": "app", "category": "game", "platform": "nes", "fame": fame,
+            }))
+            .unwrap()
+        };
+        let page1 = vec![
+            make_fame("gnu-0", 1000),
+            make_fame("gnu-1", 990),
+            make_fame("gnu-2", 980),
+            make_fame("gnu-3", 970),
+            make_fame("musl-0", 100),
+            make_fame("musl-1", 90),
+            make_fame("musl-2", 80),
+            make_fame("musl-3", 70),
+        ];
         s.send.send(Done::Catalog {
             seq,
             key: nes_key,
             append: false,
-            result: Ok(store::CatalogPage { gizlets: page1, next_cursors: vec![Some("8".into())] }),
+            result: Ok(store::CatalogPage { gizlets: page1, next_cursors: vec![Some("48".into()), None] }),
         }).unwrap();
         let _ = s.poll();
         assert_eq!(s.shown().unwrap().slots(), 8);
         assert!(!s.active_catalog_loading_more());
 
-        // Move down to row 1 (total 2 rows -> focus_row + 2 >= total_rows triggers load_more).
+        // Move down to row 1 (slot 4 = musl-0; total 2 rows -> focus_row + 2 >= total_rows triggers load_more).
         s.move_home(Action::Down, STORE_COLUMNS);
+        assert_eq!(s.focused().unwrap().repo, "musl-0");
         assert!(s.active_catalog_loading_more());
-        // Deliver page 2 with 1 duplicate + 1 new item.
+        // Deliver GNU page 2 with 1 case-insensitive duplicate + 1 higher-Fame GNU item (950).
         s.send.send(Done::Catalog {
             seq,
             key: nes_key,
             append: true,
             result: Ok(store::CatalogPage {
-                gizlets: vec![
-                    serde_json::from_value(make("NES-0", "game", "nes")).unwrap(),
-                    serde_json::from_value(make("nes-8", "game", "nes")).unwrap(),
-                ],
-                next_cursors: vec![None],
+                gizlets: vec![make_fame("GNU-0", 1000), make_fame("gnu-page2", 950)],
+                next_cursors: vec![None, None],
             }),
         }).unwrap();
         let _ = s.poll();
         assert!(!s.active_catalog_loading_more());
-        assert_eq!(s.shown().unwrap().slots(), 9, "duplicate ignored, new item appended");
-        assert_eq!(s.focused().unwrap().repo, "nes-4", "focus preserved across pagination append");
+        let repos: Vec<&str> = s.shown().unwrap().cards.iter().map(|g| g.repo.as_str()).collect();
+        assert_eq!(
+            repos,
+            ["gnu-0", "gnu-1", "gnu-2", "gnu-3", "gnu-page2", "musl-0", "musl-1", "musl-2", "musl-3"],
+            "paginated cross-target union must stay strictly Fame-ranked and deduplicated"
+        );
+        assert_eq!(s.focused().unwrap().repo, "musl-0", "focus must follow the same repo after re-sort");
+        assert_eq!(s.col(), 5);
 
         // Background catalog reply arriving after user switches to Apps still refreshes the Games row.
         s.move_home(Action::R2, STORE_COLUMNS);
