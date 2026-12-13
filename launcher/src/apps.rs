@@ -459,7 +459,7 @@ fn name_problem(name: &str) -> Option<&'static str> {
     None
 }
 
-const LIBRARY_INDEX_VERSION: u32 = 1;
+const LIBRARY_INDEX_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct LibraryIndex {
@@ -2778,6 +2778,49 @@ pub(crate) mod tests {
         assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-t").is_err(), "shared lock blocks exclusive updater lock");
         drop(rt_lock);
         assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-t").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_index_invalidates_older_version_to_reload_manifest_tags() {
+        let dir = temp("library-index-v2");
+        let lib = Library::new(dir.join("prefix"));
+        let tagged_manifest = serde_json::json!({
+            "schema": 1,
+            "id": "dev.example.tagged",
+            "name": "Tagged",
+            "version": "1.0.0",
+            "runtime": 1,
+            "target": device_target(),
+            "tier": "lite",
+            "category": "game",
+            "tags": ["action", "retro"],
+            "entry": "bin/hello"
+        })
+        .to_string();
+        let pkg = package(&dir, &tagged_manifest, &[]);
+        lib.install(&pkg).unwrap();
+
+        let first = lib.scan();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].manifest.tags, ["action", "retro"]);
+
+        // Simulate an older v1 cache that kept the same mtimes/sizes but omitted `manifest.tags`.
+        let cache_path = lib.library_index_path();
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(raw["version"], 2);
+        raw["version"] = serde_json::json!(1);
+        raw["entries"][0]["manifest"].as_object_mut().unwrap().remove("tags");
+        fs::write(&cache_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        // Next scan rejects v1, reloads manifest.json from disk, recovers tags, and rewrites v2.
+        let rescanned = lib.scan();
+        assert_eq!(rescanned.len(), 1);
+        assert_eq!(rescanned[0].manifest.tags, ["action", "retro"]);
+        let updated: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(updated["version"], 2);
+        assert_eq!(updated["entries"][0]["manifest"]["tags"], serde_json::json!(["action", "retro"]));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
