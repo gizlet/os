@@ -2291,7 +2291,7 @@ impl RouteWatch {
                     if newly_attached && !softvol {
                         gizlet_launcher::audio_volume::prepare_usb_card_mixer(card.card);
                     }
-                    if write_file(path, &desired).is_ok() {
+                    if gizlet_launcher::write_readable(path, desired.as_bytes()).is_ok() {
                         if newly_attached {
                             if softvol {
                                 gizlet_launcher::audio_volume::materialize_softvol_default(card.card);
@@ -2308,7 +2308,7 @@ impl RouteWatch {
             } else if text.is_none() || matches!(&route, Route::Usb(_)) {
                 let was_usb = matches!(&route, Route::Usb(_));
                 let onboard = audio_route::onboard_with_mic(gizlet_launcher::usb_audio::onboard_card(), mic.as_ref());
-                if write_file(path, &onboard).is_ok() {
+                if gizlet_launcher::write_readable(path, onboard.as_bytes()).is_ok() {
                     if was_usb {
                         println!("system ui: USB audio removed, routing sound onboard");
                     }
@@ -2322,7 +2322,7 @@ impl RouteWatch {
         if let Route::Bluetooth(mac) = &route {
             if !captures && self.given_up.as_ref() != Some(mac) && self.can_bridge() {
                 let bridged = audio_route::bluetooth_bridged(mac);
-                if write_file(path, &bridged).is_ok() {
+                if gizlet_launcher::write_readable(path, bridged.as_bytes()).is_ok() {
                     println!("system ui: mixing for the Bluetooth speaker {mac} through alsaloop");
                     route = Route::Bridged(mac.clone());
                     text = Some(bridged);
@@ -2413,7 +2413,7 @@ impl RouteWatch {
             eprintln!("system ui: alsaloop keeps stopping; sound goes straight to {mac}, one program at a time");
             self.given_up = Some(mac.clone());
             self.failures.clear();
-            let _ = write_file(path, &bluetooth::asound_conf_content(&mac));
+            let _ = gizlet_launcher::write_readable(path, bluetooth::asound_conf_content(&mac).as_bytes());
             return;
         }
         let spawned = std::process::Command::new("/usr/bin/alsaloop")
