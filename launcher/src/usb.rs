@@ -216,6 +216,15 @@ fn collect_exposed(dir: &Path, out: &mut BTreeSet<String>) {
             }
         }
     }
+    if let Ok(entries) = fs::read_dir(dir.join("sound")) {
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                if name.starts_with("card") {
+                    out.insert(name);
+                }
+            }
+        }
+    }
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             if let Ok(name) = entry.file_name().into_string() {
@@ -283,10 +292,21 @@ mod tests {
         fs::write(raw.join("idProduct"), "5678\n").unwrap();
         fs::write(raw.join("speed"), "5000\n").unwrap();
 
+        // USB Audio headset exposing ALSA sound card interface.
+        let audio = root.join("1-3");
+        fs::create_dir_all(&audio).unwrap();
+        fs::write(audio.join("idVendor"), "3302\n").unwrap();
+        fs::write(audio.join("idProduct"), "29e3\n").unwrap();
+        fs::write(audio.join("product"), "USB Audio\n").unwrap();
+        fs::write(audio.join("speed"), "12\n").unwrap();
+        let audio_if = root.join("1-3:1.0");
+        fs::create_dir_all(audio_if.join("sound/card1")).unwrap();
+        symlink("../../bus/usb/drivers/snd-usb-audio", audio_if.join("driver")).unwrap();
+
         let list = read_from(&root);
         let _ = fs::remove_dir_all(&root);
 
-        assert_eq!(list.len(), 3);
+        assert_eq!(list.len(), 4);
         assert_eq!(list[0].bus_path, "1-1");
         assert_eq!(list[0].id(), "303a:4002");
         assert_eq!(list[0].display_name(), "ESP-Hosted Wi-Fi Transport");
@@ -294,17 +314,22 @@ mod tests {
         assert_eq!(list[0].drivers, vec!["esp_usb"]);
         assert_eq!(list[0].interfaces, vec!["hci0", "wlan0"]);
 
-        // Natural port sorting: 1-2 comes before 1-10.
+        // Natural port sorting: 1-2 and 1-3 come before 1-10.
         assert_eq!(list[1].bus_path, "1-2");
         assert_eq!(list[1].display_name(), "USB 1234:5678");
         assert_eq!(list[1].id_summary(), "1234:5678 · 5G · 1-2");
         assert!(list[1].drivers.is_empty());
         assert!(list[1].interfaces.is_empty());
 
-        assert_eq!(list[2].bus_path, "1-10");
-        assert_eq!(list[2].id_summary(), "10c4:ea60 · 12M · 1-10");
-        assert_eq!(list[2].drivers, vec!["cp210x"]);
-        assert_eq!(list[2].interfaces, vec!["ttyUSB0"]);
+        assert_eq!(list[2].bus_path, "1-3");
+        assert_eq!(list[2].id(), "3302:29e3");
+        assert_eq!(list[2].drivers, vec!["snd-usb-audio"]);
+        assert_eq!(list[2].interfaces, vec!["card1"]);
+
+        assert_eq!(list[3].bus_path, "1-10");
+        assert_eq!(list[3].id_summary(), "10c4:ea60 · 12M · 1-10");
+        assert_eq!(list[3].drivers, vec!["cp210x"]);
+        assert_eq!(list[3].interfaces, vec!["ttyUSB0"]);
     }
 
     #[test]

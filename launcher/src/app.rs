@@ -3670,6 +3670,10 @@ impl App {
                         self.audio_reset = true;
                     }
                 }
+                let old_usb_audio = self.snapshot.as_ref().and_then(|old| old.usb_audio.as_ref());
+                if old_usb_audio != s.usb_audio.as_ref() {
+                    self.audio_reset = true;
+                }
                 if let Ok(ssh) = &s.ssh {
                     if self.ssh_switching == Some(ssh.on) {
                         self.ssh_switching = None;
@@ -6586,6 +6590,13 @@ impl App {
                     items.push(Item::info(t(T::AudioOutput), cast_name.to_string()));
                 } else if let Some(speaker_name) = bt_speaker {
                     items.push(Item::info(t(T::AudioOutput), speaker_name));
+                } else if let Some(usb) = &snap.usb_audio {
+                    let label = if usb.name.to_ascii_lowercase().starts_with("usb") {
+                        usb.name.clone()
+                    } else {
+                        format!("USB · {}", usb.name)
+                    };
+                    items.push(Item::info(t(T::AudioOutput), label));
                 } else if let Some(local) = snap.local_audio {
                     let label = match local {
                         LocalAudioOutput::Headphones => T::AudioOutputHeadphones,
@@ -10413,8 +10424,40 @@ mod tests {
         let items = app.settings_items(Category::Sound);
         assert!(items.contains(&Item::info(app.t(T::AudioOutput), app.t(T::AudioOutputHeadphones))));
 
-        // Active Bluetooth A2DP speaker takes precedence over built-in headphone/speaker.
-        snap.bluetooth = Ok(BtState {
+        // Attached USB Audio headset takes precedence over onboard speaker/headphones
+        // and triggers an audio_reset on snapshot transition.
+        let mut usb_snap = snap.clone();
+        usb_snap.usb_audio = Some(gizlet_launcher::usb_audio::UsbAudioCard {
+            card: 1,
+            id: "Audio".into(),
+            usbid: "3302:29e3".into(),
+            name: "Moondrop USB Audio".into(),
+            playback_device: 0,
+            capture_device: Some(0),
+            dmix_format: None,
+        });
+        app.on_event(Event::Snapshot(Box::new(usb_snap.clone())));
+        assert!(app.take_audio_reset(), "attaching USB audio triggers sound player reset");
+        assert!(!app.take_audio_reset());
+        let items = app.settings_items(Category::Sound);
+        assert!(items.contains(&Item::info(app.t(T::AudioOutput), "USB · Moondrop USB Audio")));
+        assert!(!items.contains(&Item::info(app.t(T::AudioOutput), app.t(T::AudioOutputHeadphones))));
+
+        // Unplugging USB Audio also triggers audio_reset and falls back to local output.
+        let mut unplugged_snap = usb_snap.clone();
+        unplugged_snap.usb_audio = None;
+        app.on_event(Event::Snapshot(Box::new(unplugged_snap)));
+        assert!(app.take_audio_reset(), "unplugging USB audio triggers sound player reset");
+        let items = app.settings_items(Category::Sound);
+        assert!(items.contains(&Item::info(app.t(T::AudioOutput), app.t(T::AudioOutputHeadphones))));
+
+        // Re-attach USB Audio, then connect Bluetooth A2DP speaker: BT wins over USB.
+        app.on_event(Event::Snapshot(Box::new(usb_snap.clone())));
+        let _ = app.take_audio_reset();
+
+        // Active Bluetooth A2DP speaker takes precedence over USB Audio and built-in outputs.
+        let mut bt_snap = usb_snap;
+        bt_snap.bluetooth = Ok(BtState {
             adapter: None,
             audio_ready: true,
             active_pcm: Some("/org/bluealsa/hci0/dev_11_22_33_44_55_66/a2dpsrc/sink".into()),
@@ -10430,9 +10473,10 @@ mod tests {
                 ..BtDevice::default()
             }],
         });
-        app.snapshot = Some(snap);
+        app.snapshot = Some(bt_snap);
         let items = app.settings_items(Category::Sound);
         assert!(items.contains(&Item::info(app.t(T::AudioOutput), "Soundcore 2")));
+        assert!(!items.contains(&Item::info(app.t(T::AudioOutput), "USB · Moondrop USB Audio")));
         assert!(!items.contains(&Item::info(app.t(T::AudioOutput), app.t(T::AudioOutputHeadphones))));
 
         let _ = std::fs::remove_dir_all(prefix);

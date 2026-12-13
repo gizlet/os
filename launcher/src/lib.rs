@@ -40,6 +40,7 @@ mod supervise;
 pub mod system_ui;
 pub mod uinput_broker;
 pub mod usb;
+pub mod usb_audio;
 #[cfg(unix)]
 pub mod usb_relay;
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]

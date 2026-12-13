@@ -27,6 +27,7 @@ pub use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
 pub use gizlet_launcher::diagnostics::usb_route::UsbRouteReport;
 pub use gizlet_launcher::network::{Kind as LinkKind, Link};
 pub use gizlet_launcher::usb::UsbDevice;
+pub use gizlet_launcher::usb_audio::UsbAudioCard;
 pub use load::{Load, LoadMeter};
 
 use std::path::PathBuf;
@@ -263,6 +264,7 @@ pub struct Snapshot {
     /// Connected USB peripherals, excluding internal root hubs.
     pub usb: Vec<UsbDevice>,
     pub usb_route: Option<UsbRouteReport>,
+    pub usb_audio: Option<UsbAudioCard>,
     pub local_audio: Option<LocalAudioOutput>,
     pub storage: Option<Storage>,
     pub simulated: bool,
@@ -691,17 +693,29 @@ fn level(dev: &mut Result<Box<dyn Level>, Missing>) -> Result<f32, Missing> {
     }
 }
 
+fn active_usb_audio() -> Option<UsbAudioCard> {
+    let existing = match gizlet_launcher::audio_route::read_file() {
+        gizlet_launcher::audio_route::Route::Usb(u) => Some((u.card, u.usbid)),
+        _ => None,
+    };
+    gizlet_launcher::usb_audio::active_playback_card_prefer(
+        existing.as_ref().map(|(c, id)| (*c, id.as_str())),
+    )
+}
+
 fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> Snapshot {
     let wifi = match &mut dev.wifi {
         Ok(w) => w.state().map_err(Missing::Error),
         Err(m) => Err(m.clone()),
     };
     // Read Bluetooth before volume so `/run/gizlet-asound.conf` reflects any
-    // speaker that connected or disconnected before we sample the output level.
+    // speaker or USB Audio device that connected or disconnected before we
+    // sample the output level.
     let bluetooth = match &mut dev.bluetooth {
         Ok(b) => b.state().map_err(Missing::Error),
         Err(m) => Err(m.clone()),
     };
+    let usb_audio = if dev.simulated { None } else { active_usb_audio() };
     let network = if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() };
     let clock = match &mut dev.clock {
         Ok(c) => c.state(&network).map_err(Missing::Error),
@@ -714,6 +728,7 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         network,
         usb: if dev.simulated { fake::usb_devices() } else { gizlet_launcher::usb::devices() },
         usb_route: if dev.simulated { Some(fake::usb_route()) } else { Some(gizlet_launcher::diagnostics::usb_route::probe()) },
+        usb_audio,
         local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_launcher::diagnostics::audio::detect_local_output() },
         wifi,
         bluetooth,
@@ -782,6 +797,7 @@ fn slow_snapshot(
         let g = levels.lock().unwrap_or_else(|e| e.into_inner());
         (g.brightness.clone(), g.volume.clone(), g.brightness_sets, g.volume_sets)
     };
+    let usb_audio = if dev.simulated { None } else { active_usb_audio() };
     Snapshot {
         battery: dev.battery.read(),
         brightness,
@@ -789,6 +805,7 @@ fn slow_snapshot(
         network,
         usb: heavy.usb.clone(),
         usb_route: heavy.usb_route.clone(),
+        usb_audio,
         local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_launcher::diagnostics::audio::detect_local_output() },
         wifi,
         bluetooth,
@@ -1043,6 +1060,7 @@ fn slow_worker(
     let mut heavy = CachedHeavy::default();
     let initial = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, true);
     let mut last_bt_pcm = initial.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
+    let mut last_usb_audio = initial.usb_audio.clone();
     if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(initial)))).is_err() {
         return;
     }
@@ -1059,8 +1077,9 @@ fn slow_worker(
                 }
                 let s = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, full_heavy);
                 let pcm = s.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
-                if pcm != last_bt_pcm {
+                if pcm != last_bt_pcm || s.usb_audio != last_usb_audio {
                     last_bt_pcm = pcm;
+                    last_usb_audio = s.usb_audio.clone();
                     let _ = fast_tx.send(FastCmd::SyncVolume);
                 }
                 if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(s)))).is_err() {
@@ -1238,8 +1257,9 @@ fn slow_worker(
         if refresh {
             let s = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, full_heavy);
             let pcm = s.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
-            if pcm != last_bt_pcm {
+            if pcm != last_bt_pcm || s.usb_audio != last_usb_audio {
                 last_bt_pcm = pcm;
+                last_usb_audio = s.usb_audio.clone();
                 let _ = fast_tx.send(FastCmd::SyncVolume);
             }
             if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(s)))).is_err() {

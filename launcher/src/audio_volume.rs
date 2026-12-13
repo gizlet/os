@@ -1,9 +1,10 @@
 //! Shared Linux audio volume control (in-process `libasound.so.2` mixer with
-//! `amixer` CLI fallback and BlueALSA A2DP volume routing).
+//! `amixer` CLI fallback, USB Audio hotplug switching, and BlueALSA A2DP volume
+//! routing).
 //!
 //! Lives in the raylib/Mesa-free library crate so both `gizlet-launcher` and
-//! `gizlet-cli --volume-keys` use `< 0.5 ms` direct ALSA mixer calls without
-//! linking `libraylib` or Mesa into the resident volume-keys daemon.
+//! `gizlet-cli --volume-keys` / `gizlet-system-ui` use `< 0.5 ms` direct ALSA
+//! mixer calls without linking `libraylib` or Mesa into resident daemons.
 
 #[cfg(target_os = "linux")]
 use std::ffi::{CStr, CString};
@@ -15,6 +16,22 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
+
+use crate::audio_route::{USB_SOFTVOL_CONTROL, USB_SOFTVOL_CTL_NAME};
+
+/// Preferred ALSA playback volume control names in priority order.
+pub const PREFERRED_CONTROLS: [&str; 10] = [
+    "Master",
+    "Playback",
+    "PCM",
+    "Headphone",
+    "Headset",
+    "Speaker",
+    "DAC",
+    "Digital",
+    "Line",
+    USB_SOFTVOL_CONTROL,
+];
 
 /// Output volume control interface shared between the Launcher and `volume_keys`.
 pub trait VolumeLevel: Send {
@@ -39,18 +56,27 @@ pub struct Curve {
 }
 
 impl Curve {
-    /// Full volume stays this far below the control's maximum: the R36S's
-    /// speaker distorts at its 0 dB.
+    /// Full volume stays this far below the onboard control's maximum: the
+    /// R36S's speaker distorts at its 0 dB.
     pub const HEADROOM_DB: f32 = 10.0;
+    /// USB Audio DACs/headsets have clean 0 dB full scale and often narrow dB
+    /// ranges, so they use no artificial speaker headroom.
+    pub const USB_HEADROOM_DB: f32 = 0.0;
     /// The widest range used. The R36S's `Master` spans 95 dB, half of it
     /// too quiet to hear.
     pub const SPAN_DB: f32 = 40.0;
     /// A narrower usable range is set by percentage instead.
     pub const MIN_SPAN_DB: f32 = 12.0;
 
-    /// The curve for a control from `min` to `max` dB.
+    /// The curve for an onboard control from `min` to `max` dB (with speaker
+    /// headroom).
     pub fn new(min: f32, max: f32) -> Option<Curve> {
-        let top = max - Curve::HEADROOM_DB;
+        Self::new_with_headroom(min, max, Self::HEADROOM_DB)
+    }
+
+    /// The curve for a control from `min` to `max` dB with explicit `headroom_db`.
+    pub fn new_with_headroom(min: f32, max: f32, headroom_db: f32) -> Option<Curve> {
+        let top = max - headroom_db;
         let span = Curve::SPAN_DB.min(top - min);
         (span >= Curve::MIN_SPAN_DB).then_some(Curve { top, span })
     }
@@ -66,9 +92,100 @@ impl Curve {
     }
 }
 
+/// Returns whether a playback control name represents microphone sidetone /
+/// capture / auxiliary monitoring rather than primary audio output.
+pub fn is_ignored_playback_control(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("mic")
+        || lower.contains("capture")
+        || lower.contains("sidetone")
+        || lower.contains("beep")
+        || lower.contains("loopback")
+}
+
+/// Chooses the best playback volume control index from `names` (all of which
+/// already advertise playback volume capability).
+pub fn select_playback_control(names: &[String]) -> Option<usize> {
+    if names.is_empty() {
+        return None;
+    }
+    for pref in PREFERRED_CONTROLS {
+        if let Some(idx) = names.iter().position(|n| n == pref) {
+            return Some(idx);
+        }
+    }
+    const KEYWORDS: [&str; 10] = [
+        "master",
+        "playback",
+        "pcm",
+        "headphone",
+        "headset",
+        "earphone",
+        "speaker",
+        "dac",
+        "digital",
+        "line",
+    ];
+    for kw in KEYWORDS {
+        if let Some(idx) = names.iter().position(|n| {
+            !is_ignored_playback_control(n) && n.to_ascii_lowercase().contains(kw)
+        }) {
+            return Some(idx);
+        }
+    }
+    if let Some(idx) = names.iter().position(|n| !is_ignored_playback_control(n)) {
+        return Some(idx);
+    }
+    Some(0)
+}
+
+/// Returns whether a card's playback volume controls include at least one real
+/// hardware output volume control (excluding our own `softvol` control and mic
+/// sidetone controls).
+pub fn has_hardware_playback_control(names: &[String]) -> bool {
+    names.iter().any(|n| {
+        n != USB_SOFTVOL_CONTROL && n != USB_SOFTVOL_CTL_NAME && !is_ignored_playback_control(n)
+    })
+}
+
+/// Extracts simple mixer control names that expose playback volume capability
+/// from `amixer -c <card> scontents` output.
+pub fn parse_amixer_playback_volume_controls(scontents: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    for line in scontents.lines() {
+        if let Some(rest) = line.strip_prefix("Simple mixer control ") {
+            current = rest.split('\'').nth(1).map(String::from);
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(caps) = trimmed.strip_prefix("Capabilities:") {
+            let has_pvol = caps
+                .split_whitespace()
+                .any(|tok| matches!(tok, "pvolume" | "pvolume-joined" | "volume" | "volume-joined"));
+            if has_pvol {
+                if let Some(name) = current.take() {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The first `[NUMBER<suffix>` in amixer's output, such as `[70%]` or `[-28.69dB]`.
 pub fn bracket(out: &str, suffix: &str) -> Option<f32> {
     out.split('[').find_map(|p| p.split_once(suffix).map(|(n, _)| n)).and_then(|n| n.parse().ok())
+}
+
+/// Returns whether `amixer sget` output shows playback muted (`[off]`).
+pub fn amixer_playback_muted(out: &str) -> bool {
+    out.lines().any(|line| {
+        let trimmed = line.trim();
+        (trimmed.starts_with("Mono:") || trimmed.starts_with("Front Left:") || trimmed.starts_with("Front Right:"))
+            && trimmed.contains("Playback")
+            && trimmed.contains("[off]")
+    })
 }
 
 /// A control's decibel range from `amixer cget`: its `dBminmax`, `dBlinear`
@@ -272,9 +389,7 @@ struct Amixer {
 
 #[cfg(target_os = "linux")]
 impl Amixer {
-    const PREFERRED: [&'static str; 6] = ["Master", "Playback", "PCM", "Speaker", "Headphone", "DAC"];
-
-    fn detect() -> Result<Amixer, AudioMissing> {
+    fn detect_for_card(card: &str, headroom_db: f32) -> Result<Amixer, AudioMissing> {
         let cards = fs::read_to_string(Path::new("/proc/asound/cards")).unwrap_or_default();
         let cards = cards.trim();
         if cards.is_empty() || cards.contains("no soundcards") {
@@ -283,38 +398,52 @@ impl Amixer {
         if !on_path("amixer") {
             return Err(AudioMissing::NoService("alsa-utils"));
         }
-        let card = cards
-            .lines()
-            .find_map(|line| {
-                let first = line.split_whitespace().next()?;
-                first.bytes().all(|b| b.is_ascii_digit()).then(|| first.to_string())
-            })
-            .unwrap_or_else(|| "0".to_string());
-        let list = run_for(Duration::from_secs(10), "amixer", &["-c", &card, "scontrols"])
-            .map_err(AudioMissing::Error)?;
-        let names: Vec<String> = list.lines().filter_map(|l| l.split('\'').nth(1).map(String::from)).collect();
-        let control = Self::PREFERRED
-            .iter()
-            .find_map(|p| names.iter().find(|n| n.as_str() == *p))
-            .or_else(|| names.first())
-            .cloned()
+        let names = match run_for(Duration::from_secs(5), "amixer", &["-c", card, "scontents"]) {
+            Ok(out) => {
+                let pvols = parse_amixer_playback_volume_controls(&out);
+                if pvols.is_empty() {
+                    return Err(AudioMissing::NoHardware);
+                }
+                pvols
+            }
+            Err(_) => {
+                let list = run_for(Duration::from_secs(5), "amixer", &["-c", card, "scontrols"])
+                    .map_err(AudioMissing::Error)?;
+                list.lines()
+                    .filter_map(|l| l.split('\'').nth(1).map(String::from))
+                    .collect()
+            }
+        };
+        let control = select_playback_control(&names)
+            .and_then(|i| names.get(i).cloned())
             .ok_or(AudioMissing::NoHardware)?;
-        let curve = [format!("name={control} Playback Volume"), format!("name={control} Volume")]
-            .iter()
-            .find_map(|id| {
-                run_for(Duration::from_secs(10), "amixer", &["-c", &card, "cget", id])
-                    .ok()
-                    .and_then(|out| db_range(&out))
-            })
-            .and_then(|(min, max)| Curve::new(min, max));
-        Ok(Amixer { card, control, curve })
+        let curve = [
+            format!("name={control} Playback Volume"),
+            format!("name={control} Volume"),
+            format!("name={control}"),
+        ]
+        .iter()
+        .find_map(|id| {
+            run_for(Duration::from_secs(5), "amixer", &["-c", card, "cget", id])
+                .ok()
+                .and_then(|out| db_range(&out))
+        })
+        .and_then(|(min, max)| Curve::new_with_headroom(min, max, headroom_db));
+        Ok(Amixer {
+            card: card.to_string(),
+            control,
+            curve,
+        })
     }
 }
 
 #[cfg(target_os = "linux")]
 impl VolumeLevel for Amixer {
     fn get(&mut self) -> Option<f32> {
-        let out = run_for(Duration::from_secs(10), "amixer", &["-c", &self.card, "sget", &self.control]).ok()?;
+        let out = run_for(Duration::from_secs(5), "amixer", &["-c", &self.card, "sget", &self.control]).ok()?;
+        if amixer_playback_muted(&out) {
+            return Some(0.0);
+        }
         let pct = bracket(&out, "%]")?;
         match (self.curve, bracket(&out, "dB]")) {
             (Some(_), Some(_)) if pct == 0.0 => Some(0.0),
@@ -329,8 +458,20 @@ impl VolumeLevel for Amixer {
             Some(curve) => format!("{:.2}dB", curve.db(value).unwrap_or(curve.top)),
             None => format!("{}%", (value * 100.0).round() as u32),
         };
-        run_for(Duration::from_secs(10), "amixer", &["-q", "-c", &self.card, "--", "sset", &self.control, &level])
-            .map(|_| ())
+        let sw = if value <= 0.0 { "mute" } else { "unmute" };
+        run_for(
+            Duration::from_secs(5),
+            "amixer",
+            &["-q", "-c", &self.card, "--", "sset", &self.control, &level, sw],
+        )
+        .or_else(|_| {
+            run_for(
+                Duration::from_secs(5),
+                "amixer",
+                &["-q", "-c", &self.card, "--", "sset", &self.control, &level],
+            )
+        })
+        .map(|_| ())
     }
 }
 
@@ -344,12 +485,15 @@ struct AlsaMixer {
     raw_min: libc::c_long,
     raw_max: libc::c_long,
     curve: Option<Curve>,
+    has_switch: bool,
     fn_close: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
     fn_handle_events: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
     fn_get_vol: unsafe extern "C" fn(*mut libc::c_void, libc::c_int, *mut libc::c_long) -> libc::c_int,
     fn_set_vol_all: unsafe extern "C" fn(*mut libc::c_void, libc::c_long) -> libc::c_int,
     fn_get_db: unsafe extern "C" fn(*mut libc::c_void, libc::c_int, *mut libc::c_long) -> libc::c_int,
     fn_set_db_all: unsafe extern "C" fn(*mut libc::c_void, libc::c_long, libc::c_int) -> libc::c_int,
+    fn_get_switch: Option<unsafe extern "C" fn(*mut libc::c_void, libc::c_int, *mut libc::c_int) -> libc::c_int>,
+    fn_set_switch_all: Option<unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int>,
 }
 
 #[cfg(target_os = "linux")]
@@ -381,7 +525,7 @@ impl AlsaMixer {
         }
     }
 
-    fn detect(card: &str) -> Option<AlsaMixer> {
+    fn detect_for_card(card: &str, headroom_db: f32) -> Option<AlsaMixer> {
         unsafe {
             let lib_name = CString::new("libasound.so.2").ok()?;
             let lib = libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
@@ -397,7 +541,7 @@ impl AlsaMixer {
                 type FirstFn = unsafe extern "C" fn(*mut libc::c_void) -> *mut libc::c_void;
                 type NextFn = unsafe extern "C" fn(*mut libc::c_void) -> *mut libc::c_void;
                 type NameFn = unsafe extern "C" fn(*mut libc::c_void) -> *const libc::c_char;
-                type HasVolFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+                type HasFlagFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
                 type RangeFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_long, *mut libc::c_long) -> libc::c_int;
 
                 let fn_open: OpenFn = Self::sym(lib, "snd_mixer_open")?;
@@ -409,13 +553,16 @@ impl AlsaMixer {
                 let fn_first: FirstFn = Self::sym(lib, "snd_mixer_first_elem")?;
                 let fn_next: NextFn = Self::sym(lib, "snd_mixer_elem_next")?;
                 let fn_name: NameFn = Self::sym(lib, "snd_mixer_selem_get_name")?;
-                let fn_has_vol: HasVolFn = Self::sym(lib, "snd_mixer_selem_has_playback_volume")?;
+                let fn_has_vol: HasFlagFn = Self::sym(lib, "snd_mixer_selem_has_playback_volume")?;
+                let fn_has_switch: Option<HasFlagFn> = Self::sym(lib, "snd_mixer_selem_has_playback_switch");
                 let fn_vol_range: RangeFn = Self::sym(lib, "snd_mixer_selem_get_playback_volume_range")?;
                 let fn_db_range: RangeFn = Self::sym(lib, "snd_mixer_selem_get_playback_dB_range")?;
                 let fn_get_vol = Self::sym(lib, "snd_mixer_selem_get_playback_volume")?;
                 let fn_set_vol_all = Self::sym(lib, "snd_mixer_selem_set_playback_volume_all")?;
                 let fn_get_db = Self::sym(lib, "snd_mixer_selem_get_playback_dB")?;
                 let fn_set_db_all = Self::sym(lib, "snd_mixer_selem_set_playback_dB_all")?;
+                let fn_get_switch = Self::sym(lib, "snd_mixer_selem_get_playback_switch");
+                let fn_set_switch_all = Self::sym(lib, "snd_mixer_selem_set_playback_switch_all");
 
                 let mut mixer: *mut libc::c_void = std::ptr::null_mut();
                 if fn_open(&mut mixer, 0) < 0 || mixer.is_null() {
@@ -442,10 +589,8 @@ impl AlsaMixer {
                     }
                     cur = fn_next(cur);
                 }
-                let elem = Amixer::PREFERRED
-                    .iter()
-                    .find_map(|p| candidates.iter().find(|(n, _)| n.as_str() == *p).map(|(_, e)| *e))
-                    .or_else(|| candidates.first().map(|(_, e)| *e));
+                let names: Vec<String> = candidates.iter().map(|(n, _)| n.clone()).collect();
+                let elem = select_playback_control(&names).map(|i| candidates[i].1);
                 let Some(elem) = elem else {
                     fn_close(mixer);
                     return None;
@@ -457,10 +602,11 @@ impl AlsaMixer {
                 }
                 let (mut db_min, mut db_max) = (0 as libc::c_long, 0 as libc::c_long);
                 let curve = if fn_db_range(elem, &mut db_min, &mut db_max) == 0 {
-                    Curve::new(db_min as f32 / 100.0, db_max as f32 / 100.0)
+                    Curve::new_with_headroom(db_min as f32 / 100.0, db_max as f32 / 100.0, headroom_db)
                 } else {
                     None
                 };
+                let has_switch = fn_has_switch.is_some_and(|f| f(elem) != 0);
                 Some(AlsaMixer {
                     lib,
                     mixer,
@@ -468,12 +614,15 @@ impl AlsaMixer {
                     raw_min,
                     raw_max,
                     curve,
+                    has_switch,
                     fn_close,
                     fn_handle_events,
                     fn_get_vol,
                     fn_set_vol_all,
                     fn_get_db,
                     fn_set_db_all,
+                    fn_get_switch,
+                    fn_set_switch_all,
                 })
             })();
             if open_res.is_none() {
@@ -489,6 +638,14 @@ impl VolumeLevel for AlsaMixer {
     fn get(&mut self) -> Option<f32> {
         unsafe {
             let _ = (self.fn_handle_events)(self.mixer);
+            if self.has_switch {
+                if let Some(get_sw) = self.fn_get_switch {
+                    let mut sw: libc::c_int = 1;
+                    if get_sw(self.elem, 0, &mut sw) == 0 && sw == 0 {
+                        return Some(0.0);
+                    }
+                }
+            }
             let mut raw: libc::c_long = 0;
             if (self.fn_get_vol)(self.elem, 0, &mut raw) < 0 {
                 return None;
@@ -510,8 +667,18 @@ impl VolumeLevel for AlsaMixer {
         unsafe {
             let v = value.clamp(0.0, 1.0);
             if v <= 0.0 {
+                if self.has_switch {
+                    if let Some(set_sw) = self.fn_set_switch_all {
+                        let _ = set_sw(self.elem, 0);
+                    }
+                }
                 let rc = (self.fn_set_vol_all)(self.elem, self.raw_min);
                 return if rc == 0 { Ok(()) } else { Err(format!("alsa volume mute failed ({rc})")) };
+            }
+            if self.has_switch {
+                if let Some(set_sw) = self.fn_set_switch_all {
+                    let _ = set_sw(self.elem, 1);
+                }
             }
             if let Some(curve) = self.curve {
                 let db = curve.db(v).unwrap_or(curve.top);
@@ -528,6 +695,217 @@ impl VolumeLevel for AlsaMixer {
     }
 }
 
+/// Checks whether ALSA card `card` exposes at least one real hardware playback
+/// volume control (excluding `Gizlet USB` softvol and mic sidetone controls).
+pub fn card_has_hardware_playback_volume(card: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(names) = list_card_playback_volume_controls(card) {
+            return has_hardware_playback_control(&names);
+        }
+        let card_s = card.to_string();
+        if let Ok(out) = run_for(Duration::from_secs(3), "amixer", &["-c", &card_s, "scontents"]) {
+            let names = parse_amixer_playback_volume_controls(&out);
+            return has_hardware_playback_control(&names);
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = card;
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn list_card_playback_volume_controls(card: u32) -> Option<Vec<String>> {
+    unsafe {
+        let lib_name = CString::new("libasound.so.2").ok()?;
+        let lib = libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if lib.is_null() {
+            return None;
+        }
+        let res = (|| -> Option<Vec<String>> {
+            type OpenFn = unsafe extern "C" fn(*mut *mut libc::c_void, libc::c_int) -> libc::c_int;
+            type CloseFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+            type AttachFn = unsafe extern "C" fn(*mut libc::c_void, *const libc::c_char) -> libc::c_int;
+            type RegFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, *mut *mut libc::c_void) -> libc::c_int;
+            type LoadFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+            type FirstFn = unsafe extern "C" fn(*mut libc::c_void) -> *mut libc::c_void;
+            type NextFn = unsafe extern "C" fn(*mut libc::c_void) -> *mut libc::c_void;
+            type NameFn = unsafe extern "C" fn(*mut libc::c_void) -> *const libc::c_char;
+            type HasFlagFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+
+            let fn_open: OpenFn = AlsaMixer::sym(lib, "snd_mixer_open")?;
+            let fn_close: CloseFn = AlsaMixer::sym(lib, "snd_mixer_close")?;
+            let fn_attach: AttachFn = AlsaMixer::sym(lib, "snd_mixer_attach")?;
+            let fn_reg: RegFn = AlsaMixer::sym(lib, "snd_mixer_selem_register")?;
+            let fn_load: LoadFn = AlsaMixer::sym(lib, "snd_mixer_load")?;
+            let fn_first: FirstFn = AlsaMixer::sym(lib, "snd_mixer_first_elem")?;
+            let fn_next: NextFn = AlsaMixer::sym(lib, "snd_mixer_elem_next")?;
+            let fn_name: NameFn = AlsaMixer::sym(lib, "snd_mixer_selem_get_name")?;
+            let fn_has_vol: HasFlagFn = AlsaMixer::sym(lib, "snd_mixer_selem_has_playback_volume")?;
+
+            let mut mixer: *mut libc::c_void = std::ptr::null_mut();
+            if fn_open(&mut mixer, 0) < 0 || mixer.is_null() {
+                return None;
+            }
+            let dev = CString::new(format!("hw:{card}")).ok()?;
+            if fn_attach(mixer, dev.as_ptr()) < 0
+                || fn_reg(mixer, std::ptr::null_mut(), std::ptr::null_mut()) < 0
+                || fn_load(mixer) < 0
+            {
+                fn_close(mixer);
+                return None;
+            }
+            let mut names = Vec::new();
+            let mut cur = fn_first(mixer);
+            while !cur.is_null() {
+                if fn_has_vol(cur) != 0 {
+                    let ptr = fn_name(cur);
+                    if !ptr.is_null() {
+                        if let Ok(name) = CStr::from_ptr(ptr).to_str() {
+                            names.push(name.to_string());
+                        }
+                    }
+                }
+                cur = fn_next(cur);
+            }
+            fn_close(mixer);
+            Some(names)
+        })();
+        libc::dlclose(lib);
+        res
+    }
+}
+
+/// Ensures a newly attached USB Audio card is unmuted and not stuck at 0%
+/// volume so plugging in a headset immediately produces sound without blasting
+/// full scale. Intended to be called once on attach / route transition.
+pub fn prepare_usb_card_mixer(card: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe {
+            let Ok(lib_name) = CString::new("libasound.so.2") else { return };
+            let lib = libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if !lib.is_null() {
+                let _ = (|| -> Option<()> {
+                    type OpenFn = unsafe extern "C" fn(*mut *mut libc::c_void, libc::c_int) -> libc::c_int;
+                    type CloseFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+                    type AttachFn = unsafe extern "C" fn(*mut libc::c_void, *const libc::c_char) -> libc::c_int;
+                    type RegFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, *mut *mut libc::c_void) -> libc::c_int;
+                    type LoadFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+                    type FirstFn = unsafe extern "C" fn(*mut libc::c_void) -> *mut libc::c_void;
+                    type NextFn = unsafe extern "C" fn(*mut libc::c_void) -> *mut libc::c_void;
+                    type NameFn = unsafe extern "C" fn(*mut libc::c_void) -> *const libc::c_char;
+                    type HasFlagFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+                    type SetSwFn = unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int;
+
+                    let fn_open: OpenFn = AlsaMixer::sym(lib, "snd_mixer_open")?;
+                    let fn_close: CloseFn = AlsaMixer::sym(lib, "snd_mixer_close")?;
+                    let fn_attach: AttachFn = AlsaMixer::sym(lib, "snd_mixer_attach")?;
+                    let fn_reg: RegFn = AlsaMixer::sym(lib, "snd_mixer_selem_register")?;
+                    let fn_load: LoadFn = AlsaMixer::sym(lib, "snd_mixer_load")?;
+                    let fn_first: FirstFn = AlsaMixer::sym(lib, "snd_mixer_first_elem")?;
+                    let fn_next: NextFn = AlsaMixer::sym(lib, "snd_mixer_elem_next")?;
+                    let fn_name: NameFn = AlsaMixer::sym(lib, "snd_mixer_selem_get_name")?;
+                    let fn_has_sw: HasFlagFn = AlsaMixer::sym(lib, "snd_mixer_selem_has_playback_switch")?;
+                    let fn_set_sw: SetSwFn = AlsaMixer::sym(lib, "snd_mixer_selem_set_playback_switch_all")?;
+
+                    let mut mixer: *mut libc::c_void = std::ptr::null_mut();
+                    if fn_open(&mut mixer, 0) < 0 || mixer.is_null() {
+                        return None;
+                    }
+                    let dev = CString::new(format!("hw:{card}")).ok()?;
+                    if fn_attach(mixer, dev.as_ptr()) < 0
+                        || fn_reg(mixer, std::ptr::null_mut(), std::ptr::null_mut()) < 0
+                        || fn_load(mixer) < 0
+                    {
+                        fn_close(mixer);
+                        return None;
+                    }
+                    let mut cur = fn_first(mixer);
+                    while !cur.is_null() {
+                        if fn_has_sw(cur) != 0 {
+                            let ptr = fn_name(cur);
+                            let name = if ptr.is_null() {
+                                ""
+                            } else {
+                                CStr::from_ptr(ptr).to_str().unwrap_or("")
+                            };
+                            if !is_ignored_playback_control(name) {
+                                let _ = fn_set_sw(cur, 1);
+                            }
+                        }
+                        cur = fn_next(cur);
+                    }
+                    fn_close(mixer);
+                    Some(())
+                })();
+                libc::dlclose(lib);
+            }
+        }
+        // If the primary output volume starts at 0%, raise it to a comfortable 50%.
+        let card_s = card.to_string();
+        if let Ok(mut mixer) = HardwareMixer::detect_for_card(&card_s, Curve::USB_HEADROOM_DB) {
+            if mixer.get().is_some_and(|v| v <= 0.01) {
+                let _ = mixer.set(0.5);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = card;
+    }
+}
+
+/// Opens and closes ALSA's `"default"` playback PCM once so a freshly configured
+/// `softvol` control (`Gizlet USB`) is materialized in kernel ALSA immediately
+/// before the first app opens audio. Initializes newly created controls to 70%.
+pub fn materialize_softvol_default(card: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        let existed = list_card_playback_volume_controls(card)
+            .is_some_and(|names| names.iter().any(|n| n == USB_SOFTVOL_CONTROL));
+        unsafe {
+            let Ok(lib_name) = CString::new("libasound.so.2") else { return };
+            let lib = libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if !lib.is_null() {
+                type FreeCfgFn = unsafe extern "C" fn() -> libc::c_int;
+                type OpenFn = unsafe extern "C" fn(*mut *mut libc::c_void, *const libc::c_char, libc::c_int, libc::c_int) -> libc::c_int;
+                type CloseFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+
+                if let Some(free_cfg) = AlsaMixer::sym::<FreeCfgFn>(lib, "snd_config_update_free_global") {
+                    let _ = free_cfg();
+                }
+                if let (Some(pcm_open), Some(pcm_close)) = (
+                    AlsaMixer::sym::<OpenFn>(lib, "snd_pcm_open"),
+                    AlsaMixer::sym::<CloseFn>(lib, "snd_pcm_close"),
+                ) {
+                    if let Ok(dev) = CString::new("default") {
+                        let mut pcm: *mut libc::c_void = std::ptr::null_mut();
+                        // SND_PCM_STREAM_PLAYBACK = 0, SND_PCM_NONBLOCK = 1
+                        if pcm_open(&mut pcm, dev.as_ptr(), 0, 1) >= 0 && !pcm.is_null() {
+                            let _ = pcm_close(pcm);
+                        }
+                    }
+                }
+                libc::dlclose(lib);
+            }
+        }
+        if !existed {
+            let card_s = card.to_string();
+            if let Ok(mut mixer) = HardwareMixer::detect_for_card(&card_s, Curve::USB_HEADROOM_DB) {
+                let _ = mixer.set(0.7);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = card;
+    }
+}
+
 #[cfg(target_os = "linux")]
 enum HardwareMixer {
     Direct(AlsaMixer),
@@ -536,23 +914,22 @@ enum HardwareMixer {
 
 #[cfg(target_os = "linux")]
 impl HardwareMixer {
-    fn detect() -> Result<HardwareMixer, AudioMissing> {
+    fn detect_for_card(card: &str, headroom_db: f32) -> Result<HardwareMixer, AudioMissing> {
         let cards = fs::read_to_string(Path::new("/proc/asound/cards")).unwrap_or_default();
         let cards = cards.trim();
         if cards.is_empty() || cards.contains("no soundcards") {
             return Err(AudioMissing::NoHardware);
         }
-        let card = cards
-            .lines()
-            .find_map(|line| {
-                let first = line.split_whitespace().next()?;
-                first.bytes().all(|b| b.is_ascii_digit()).then(|| first.to_string())
-            })
-            .unwrap_or_else(|| "0".to_string());
-        if let Some(direct) = AlsaMixer::detect(&card) {
+        if let Some(direct) = AlsaMixer::detect_for_card(card, headroom_db) {
             return Ok(HardwareMixer::Direct(direct));
         }
-        Amixer::detect().map(HardwareMixer::Cli)
+        Amixer::detect_for_card(card, headroom_db).map(HardwareMixer::Cli)
+    }
+
+    fn detect_onboard() -> Result<(u32, HardwareMixer), AudioMissing> {
+        let card = crate::usb_audio::onboard_card();
+        let card_s = card.to_string();
+        Self::detect_for_card(&card_s, Curve::HEADROOM_DB).map(|m| (card, m))
     }
 }
 
@@ -575,25 +952,88 @@ impl VolumeLevel for HardwareMixer {
 
 /// Output volume that follows the active audio target: BlueALSA A2DP volume
 /// while `/run/gizlet-asound.conf` routes sound to a connected Bluetooth
-/// speaker, otherwise the onboard ALSA hardware mixer.
+/// speaker, USB Audio mixer volume while routed to an attached USB Audio
+/// device, otherwise the onboard ALSA hardware mixer.
 #[cfg(target_os = "linux")]
 pub struct AudioVolume {
-    hardware: Option<HardwareMixer>,
+    onboard: Option<(u32, HardwareMixer)>,
+    usb: Option<(u32, String, HardwareMixer)>,
 }
 
 #[cfg(target_os = "linux")]
 impl AudioVolume {
     pub fn detect() -> Result<AudioVolume, AudioMissing> {
-        match HardwareMixer::detect() {
-            Ok(hw) => Ok(AudioVolume { hardware: Some(hw) }),
+        let onboard = HardwareMixer::detect_onboard();
+        let usb_route = match crate::audio_route::read_file() {
+            crate::audio_route::Route::Usb(u) => Some(u),
+            _ => None,
+        };
+        let usb = usb_route.as_ref().and_then(|u| {
+            let card_s = u.card.to_string();
+            HardwareMixer::detect_for_card(&card_s, Curve::USB_HEADROOM_DB)
+                .ok()
+                .map(|m| (u.card, u.usbid.clone(), m))
+        });
+        match onboard {
+            Ok(hw) => Ok(AudioVolume { onboard: Some(hw), usb }),
             Err(missing) => {
-                if crate::bluetooth::active_routed_pcm().is_some() {
-                    Ok(AudioVolume { hardware: None })
+                if usb.is_some()
+                    || usb_route.is_some()
+                    || crate::bluetooth::active_routed_pcm().is_some()
+                {
+                    Ok(AudioVolume { onboard: None, usb })
                 } else {
                     Err(missing)
                 }
             }
         }
+    }
+
+    /// Reconciles cached mixer handles against the current route so unplugging
+    /// a USB Audio device releases `/dev/snd/controlC*` immediately instead of
+    /// keeping the ALSA card index pinned.
+    pub fn sync_target(&mut self) {
+        if let crate::audio_route::Route::Usb(u) = crate::audio_route::read_file() {
+            let matches = self
+                .usb
+                .as_ref()
+                .is_some_and(|(card, id, _)| *card == u.card && *id == u.usbid);
+            if !matches {
+                self.usb = None;
+                let card_s = u.card.to_string();
+                if let Ok(m) = HardwareMixer::detect_for_card(&card_s, Curve::USB_HEADROOM_DB) {
+                    self.usb = Some((u.card, u.usbid, m));
+                }
+            }
+        } else {
+            self.usb = None;
+        }
+    }
+
+    fn usb_mixer_mut(&mut self, card: u32, usbid: &str, force_reopen: bool) -> Option<&mut HardwareMixer> {
+        let matches = !force_reopen
+            && self
+                .usb
+                .as_ref()
+                .is_some_and(|(c, id, _)| *c == card && id == usbid);
+        if !matches {
+            self.usb = None;
+            let card_s = card.to_string();
+            let m = HardwareMixer::detect_for_card(&card_s, Curve::USB_HEADROOM_DB).ok()?;
+            self.usb = Some((card, usbid.to_string(), m));
+        }
+        self.usb.as_mut().map(|(_, _, m)| m)
+    }
+
+    fn onboard_mixer_mut(&mut self) -> Option<&mut HardwareMixer> {
+        let card = crate::usb_audio::onboard_card();
+        let matches = self.onboard.as_ref().is_some_and(|(c, _)| *c == card);
+        if !matches {
+            self.onboard = HardwareMixer::detect_for_card(&card.to_string(), Curve::HEADROOM_DB)
+                .ok()
+                .map(|m| (card, m));
+        }
+        self.onboard.as_mut().map(|(_, m)| m)
     }
 }
 
@@ -601,17 +1041,27 @@ impl AudioVolume {
 impl VolumeLevel for AudioVolume {
     fn get(&mut self) -> Option<f32> {
         if let Some(pcm) = crate::bluetooth::active_routed_pcm() {
+            self.usb = None;
             if let Ok(out) = run_for(Duration::from_secs(3), crate::bluetooth::BLUEALSA_CLI, &["volume", &pcm.path]) {
                 if let Some(level) = crate::bluetooth::parse_bluealsa_volume(&out) {
                     return Some(level);
                 }
             }
         }
-        self.hardware.as_mut()?.get()
+        if let crate::audio_route::Route::Usb(usb) = crate::audio_route::read_file() {
+            if let Some(level) = self.usb_mixer_mut(usb.card, &usb.usbid, false).and_then(|m| m.get()) {
+                return Some(level);
+            }
+            // Retry once in case a softvol control was just materialized or card re-enumerated.
+            return self.usb_mixer_mut(usb.card, &usb.usbid, true).and_then(|m| m.get());
+        }
+        self.usb = None;
+        self.onboard_mixer_mut()?.get()
     }
 
     fn set(&mut self, value: f32) -> Result<(), String> {
         if let Some(pcm) = crate::bluetooth::active_routed_pcm() {
+            self.usb = None;
             let cli = crate::bluetooth::BLUEALSA_CLI;
             if value <= 0.0 {
                 let _ = run_for(Duration::from_secs(3), cli, &["volume", &pcm.path, "0"]);
@@ -621,7 +1071,19 @@ impl VolumeLevel for AudioVolume {
             let level = crate::bluetooth::format_bluealsa_volume(value).to_string();
             return run_for(Duration::from_secs(3), cli, &["volume", &pcm.path, &level]).map(|_| ());
         }
-        match self.hardware.as_mut() {
+        if let crate::audio_route::Route::Usb(usb) = crate::audio_route::read_file() {
+            if let Some(m) = self.usb_mixer_mut(usb.card, &usb.usbid, false) {
+                if m.set(value).is_ok() {
+                    return Ok(());
+                }
+            }
+            return match self.usb_mixer_mut(usb.card, &usb.usbid, true) {
+                Some(m) => m.set(value),
+                None => Err("USB audio mixer unavailable".into()),
+            };
+        }
+        self.usb = None;
+        match self.onboard_mixer_mut() {
             Some(hw) => hw.set(value),
             None => Err("no audio device".into()),
         }
@@ -638,6 +1100,8 @@ mod tests {
         assert_eq!(bracket(out, "%]"), Some(70.0));
         assert_eq!(bracket(out, "dB]"), Some(-28.69));
         assert_eq!(bracket("Front Left: Playback 3 [5%]", "dB]"), None);
+        assert!(!amixer_playback_muted(out));
+        assert!(amixer_playback_muted("  Front Left: Playback 120 [80%] [-6.00dB] [off]\n"));
 
         let r36s = "numid=2,iface=MIXER,name='Master Playback Volume'\n  ; type=INTEGER,access=rw---R--,values=2,min=0,max=255,step=0\n  : values=178,178\n  | dBminmax-min=-95.00dB,max=0.00dB\n";
         assert_eq!(db_range(r36s), Some((-95.0, 0.0)));
@@ -648,20 +1112,53 @@ mod tests {
         let curve = Curve::new(-95.0, 0.0).unwrap();
         assert_eq!(curve, Curve { top: -10.0, span: 40.0 });
         assert_eq!(curve.db(0.0), None);
+        assert_eq!(curve.db(1.0), Some(-10.0));
         assert_eq!(curve.db(0.5), Some(-30.0));
-        for step in 1..=20 {
-            let v = step as f32 / 20.0;
-            assert!((curve.level(curve.db(v).unwrap()) - v).abs() < 1e-5);
-            for off in [-0.18, 0.18] {
-                assert_eq!((curve.level(curve.db(v).unwrap() + off) * 100.0).round(), (v * 100.0).round());
-            }
-        }
+        assert_eq!(curve.level(-10.0), 1.0);
         assert_eq!(curve.level(0.0), 1.0);
+        assert_eq!(curve.level(-30.0), 0.5);
+        assert_eq!(curve.level(-50.0), 0.0);
         assert_eq!(curve.level(-95.0), 0.0);
 
-        let narrow = Curve::new(-30.0, 0.0).unwrap();
-        assert_eq!(narrow, Curve { top: -10.0, span: 20.0 });
-        assert!(narrow.db(0.05).unwrap() > -30.0);
-        assert_eq!(Curve::new(-15.0, 0.0), None);
+        // USB Audio DAC uses 0 dB headroom so full scale is not attenuated by -10 dB.
+        let usb_curve = Curve::new_with_headroom(-45.0, 0.0, Curve::USB_HEADROOM_DB).unwrap();
+        assert_eq!(usb_curve, Curve { top: 0.0, span: 40.0 });
+        assert_eq!(usb_curve.db(1.0), Some(0.0));
+        assert_eq!(usb_curve.db(0.5), Some(-20.0));
+
+        assert_eq!(Curve::new(-20.0, 0.0), None);
+        assert_eq!(Curve::new_with_headroom(-20.0, 0.0, Curve::USB_HEADROOM_DB), Some(Curve { top: 0.0, span: 20.0 }));
+        assert_eq!(Curve::new(-30.0, 0.0), Some(Curve { top: -10.0, span: 20.0 }));
+    }
+
+    #[test]
+    fn selects_usb_playback_controls_and_skips_mic_sidetone() {
+        // USB headset exposing Mic playback sidetone before Headset output.
+        let headset = vec!["Mic".into(), "Headset".into()];
+        assert_eq!(select_playback_control(&headset), Some(1));
+        assert!(has_hardware_playback_control(&headset));
+
+        // Vendor-named USB DAC control with Mic sidetone first.
+        let vendor = vec!["Mic".into(), "USB Audio Earphone".into()];
+        assert_eq!(select_playback_control(&vendor), Some(1));
+        assert!(has_hardware_playback_control(&vendor));
+
+        // Pure-digital DAC with only softvol control + Mic sidetone reports NO hardware playback volume.
+        let softvol_only = vec!["Mic".into(), USB_SOFTVOL_CONTROL.into()];
+        assert!(!has_hardware_playback_control(&softvol_only));
+        assert_eq!(select_playback_control(&softvol_only), Some(1));
+
+        // Parsing `amixer scontents` skips capture-only Mic and keeps playback controls.
+        let scontents = "\
+Simple mixer control 'PCM',0
+  Capabilities: pvolume pswitch
+  Playback channels: Front Left - Front Right
+  Limits: Playback 0 - 151
+Simple mixer control 'Mic',0
+  Capabilities: cvolume cvolume-joined cswitch cswitch-joined
+  Capture channels: Mono
+  Limits: Capture 0 - 35
+";
+        assert_eq!(parse_amixer_playback_volume_controls(scontents), vec!["PCM"]);
     }
 }

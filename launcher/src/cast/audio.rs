@@ -62,6 +62,17 @@ pub fn asound_conf_content_with_mic(
     mode: CastAudioMode,
     mic_substream: Option<u8>,
 ) -> String {
+    asound_conf_content_with_mic_on_card(device_name, mode, mic_substream, 0)
+}
+
+/// Renders `/run/gizlet-asound.conf` for an active cast session, targeting
+/// `onboard_card` for `CastAudioMode::Both`.
+pub fn asound_conf_content_with_mic_on_card(
+    device_name: &str,
+    mode: CastAudioMode,
+    mic_substream: Option<u8>,
+    onboard_card: u32,
+) -> String {
     let clean: String = device_name.chars().filter(|c| *c != '\n' && *c != '\r').collect();
     let (header, prefix, target_pcm) = match mode {
         CastAudioMode::TvOnly => (
@@ -117,7 +128,7 @@ pub fn asound_conf_content_with_mic(
                      ttable.0.2 1\n\
                      ttable.1.3 1\n\
                  }}\n",
-                local = crate::audio_route::onboard_dmix("gizlet_cast_local")
+                local = crate::audio_route::onboard_dmix_for("gizlet_cast_local", onboard_card)
             ),
             "gizlet_cast_route",
         ),
@@ -167,7 +178,12 @@ pub fn refresh_cast_route_mic_at(path: &Path, mic_substream: Option<u8>) -> io::
     } else {
         return Ok(());
     };
-    let content = asound_conf_content_with_mic(device_name, mode, mic_substream);
+    let content = asound_conf_content_with_mic_on_card(
+        device_name,
+        mode,
+        mic_substream,
+        crate::usb_audio::onboard_card(),
+    );
     // Read by every app's ALSA, whatever user it runs as.
     crate::write_readable(path, content.as_bytes())
 }
@@ -223,7 +239,12 @@ pub fn apply_route_with_mic_at(
     mode: CastAudioMode,
     mic_substream: Option<u8>,
 ) -> io::Result<()> {
-    let content = asound_conf_content_with_mic(device_name, mode, mic_substream);
+    let content = asound_conf_content_with_mic_on_card(
+        device_name,
+        mode,
+        mic_substream,
+        crate::usb_audio::onboard_card(),
+    );
     // Read by every app's ALSA, whatever user it runs as.
     crate::write_readable(path, content.as_bytes())
 }
@@ -450,14 +471,15 @@ impl LocalPlayback {
         let asound_is_cast = fs::read_to_string(ASOUND_CONF)
             .map(|s| is_cast_asound_conf(&s))
             .unwrap_or(false);
-        let candidates: &[&str] = if asound_is_cast {
-            &["plughw:0,0"]
+        let fallback_hw = format!("plughw:{},0", crate::usb_audio::onboard_card());
+        let candidates: Vec<&str> = if asound_is_cast {
+            vec![fallback_hw.as_str()]
         } else {
-            &["default", "plughw:0,0"]
+            vec!["default", fallback_hw.as_str()]
         };
 
         let mut pcm: *mut libc::c_void = std::ptr::null_mut();
-        for name in candidates {
+        for name in &candidates {
             let dev = CString::new(*name).unwrap();
             // SND_PCM_STREAM_PLAYBACK = 0, SND_PCM_NONBLOCK = 1
             let rc = unsafe { snd_pcm_open(&mut pcm, dev.as_ptr(), 0, 1) };

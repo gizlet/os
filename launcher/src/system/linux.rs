@@ -1136,8 +1136,9 @@ impl Bluetooth for Bluez {
     fn state(&mut self) -> Result<BtState, String> {
         let adapter = self.read_adapter().map(|(_, info)| info);
         let audio_ready = gizlet_launcher::bluetooth::current_audio_ready(&self.device_dir);
+        let has_usb_audio = gizlet_launcher::usb_audio::active_playback_card().is_some();
         let Some(adapter) = adapter else {
-            let active_pcm = if Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists() {
+            let active_pcm = if has_usb_audio || Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists() {
                 gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir)
             } else {
                 None
@@ -1150,7 +1151,7 @@ impl Bluetooth for Bluez {
             });
         };
         if !Self::running() {
-            let active_pcm = if Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists() {
+            let active_pcm = if has_usb_audio || Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists() {
                 gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir)
             } else {
                 None
@@ -1188,7 +1189,7 @@ impl Bluetooth for Bluez {
         let has_connected_speaker = devices.iter().any(|d| d.connected && d.kind == DeviceKind::Speaker);
         let has_asound = Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists();
         let has_atvv_mic = gizlet_launcher::bluetooth::active_atvv_mic_route().is_some();
-        let active_pcm = if (audio_ready && has_connected_speaker) || has_asound || has_atvv_mic {
+        let active_pcm = if (audio_ready && has_connected_speaker) || has_asound || has_atvv_mic || has_usb_audio {
             gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir)
         } else {
             None

@@ -400,7 +400,18 @@ fn run_hardware_worker(
     event_tx: Sender<WorkerEvent>,
 ) {
     let cards = gizlet_launcher::diagnostics::audio::list_cards(&paths);
-    let card = cards.first().map(|c| c.index).unwrap_or(0);
+    let card = gizlet_launcher::usb_audio::onboard_card_from(&paths.asound_dir)
+        .or_else(|| {
+            cards
+                .iter()
+                .find(|c| {
+                    !c.driver.eq_ignore_ascii_case("USB-Audio")
+                        && !c.id.eq_ignore_ascii_case("Loopback")
+                })
+                .map(|c| c.index)
+        })
+        .or_else(|| cards.first().map(|c| c.index))
+        .unwrap_or(0);
     let mut session = AudioDiagSession::open(paths, card);
     let _ = session.ensure_jack_listener();
 

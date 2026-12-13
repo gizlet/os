@@ -600,6 +600,40 @@ pub fn sync_asound_conf_at(path: &Path, active_mac: Option<&str>) -> io::Result<
     sync_asound_conf_with_mic_at(path, active_mac, None)
 }
 
+/// Atomically writes `/run/gizlet-asound.conf` considering a BlueALSA A2DP
+/// speaker, an attached USB Audio playback card, and an ATVV wireless
+/// microphone; with none of them, routes onboard sound (mixed). A route the
+/// system UI service bridged to the same speaker (no microphone) is left as it
+/// is.
+pub fn sync_asound_conf_full_at(
+    path: &Path,
+    active_mac: Option<&str>,
+    mic: Option<&AtvvMicRoute>,
+    usb: Option<&crate::usb_audio::UsbAudioCard>,
+    softvol: bool,
+    onboard_card: u32,
+) -> io::Result<()> {
+    let existing = fs::read_to_string(path).ok();
+    let existing_route = crate::audio_route::read(existing.as_deref());
+    if let (Some(mac), None) = (active_mac, mic) {
+        let bridged = crate::audio_route::Route::Bridged(mac.to_ascii_uppercase());
+        if existing_route == bridged {
+            // Read by every app's ALSA, whatever user it runs as.
+            return crate::accounts::set_mode(path, 0o644);
+        }
+    }
+    let content = if active_mac.is_some() {
+        asound_conf_content_with_mic(active_mac, mic)
+            .unwrap_or_else(|| crate::audio_route::onboard_for(onboard_card))
+    } else if let Some(card) = usb {
+        crate::audio_route::usb(card, softvol, mic)
+    } else {
+        crate::audio_route::onboard_with_mic(onboard_card, mic)
+    };
+    // Read by every app's ALSA, whatever user it runs as.
+    crate::write_readable(path, content.as_bytes())
+}
+
 /// Atomically writes `/run/gizlet-asound.conf` considering both a BlueALSA
 /// A2DP speaker and an ATVV wireless microphone; with neither, onboard sound,
 /// mixed. A route the system UI service bridged to the same speaker (no
@@ -695,12 +729,13 @@ pub fn has_active_acl_link() -> bool {
 }
 
 /// Fast-path audio output sync for app launches: skips spawning `bluealsa-cli`
-/// when `/run/gizlet-asound.conf` does not exist and no Bluetooth device is
-/// currently connected.
+/// when `/run/gizlet-asound.conf` does not exist and no Bluetooth device,
+/// ATVV mic, or USB Audio playback card is currently attached.
 pub fn sync_audio_output_if_needed(device_dir: &Path) -> Option<BluealsaPcm> {
     if !Path::new(ASOUND_CONF).exists()
         && !has_active_acl_link()
         && active_atvv_mic_route().is_none()
+        && crate::usb_audio::active_playback_card().is_none()
     {
         return None;
     }
@@ -709,9 +744,10 @@ pub fn sync_audio_output_if_needed(device_dir: &Path) -> Option<BluealsaPcm> {
 
 /// Refreshes `/run/gizlet-asound.conf` to match a connected BlueALSA A2DP
 /// speaker (preferring `preferred_mac`, then the already-routed speaker, then
-/// the first connected sink) and any active ATVV loopback mic, or deletes it
-/// when neither is active. Preserves Cast playback routing when active (updating
-/// its `capture.pcm` in place if needed).
+/// the first connected sink), an attached USB Audio playback card, and any
+/// active ATVV loopback mic, falling back to onboard mixed audio. Preserves
+/// Cast playback routing when active (updating its `capture.pcm` in place if
+/// needed).
 pub fn sync_audio_output_prefer(device_dir: &Path, preferred_mac: Option<&str>) -> Option<BluealsaPcm> {
     if crate::cast::audio_owns_asound_conf(device_dir) {
         let mic_sub = active_atvv_mic_route().map(|m| m.substream);
@@ -721,22 +757,63 @@ pub fn sync_audio_output_prefer(device_dir: &Path, preferred_mac: Option<&str>) 
     sync_audio_output_force(device_dir, preferred_mac)
 }
 
-/// Unconditionally refreshes `/run/gizlet-asound.conf` to match Bluetooth or
-/// onboard audio (called by `gizlet-castd` when tearing down cast audio).
+/// Unconditionally refreshes `/run/gizlet-asound.conf` to match Bluetooth,
+/// attached USB Audio, or onboard audio (called by `gizlet-castd` when tearing
+/// down cast audio).
 pub fn sync_audio_output_force(device_dir: &Path, preferred_mac: Option<&str>) -> Option<BluealsaPcm> {
     let mic = active_atvv_mic_route();
-    if !current_audio_ready(device_dir) {
-        let _ = sync_asound_conf_with_mic_at(Path::new(ASOUND_CONF), None, mic.as_ref());
-        return None;
+    let path = Path::new(ASOUND_CONF);
+    let existing_text = fs::read_to_string(path).ok();
+    let existing_route = crate::audio_route::read(existing_text.as_deref());
+    let active = if current_audio_ready(device_dir) {
+        let pcms = list_a2dp_pcms();
+        let existing_mac = existing_text.as_deref().and_then(parse_asound_conf_mac);
+        choose_a2dp_pcm(&pcms, preferred_mac, existing_mac.as_deref())
+    } else {
+        None
+    };
+    let existing_usb = match &existing_route {
+        crate::audio_route::Route::Usb(u) => Some((u.card, u.usbid.as_str())),
+        _ => None,
+    };
+    let usb = if active.is_none() {
+        crate::usb_audio::active_playback_card_prefer(existing_usb)
+    } else {
+        None
+    };
+    let existing_same_usb = usb.as_ref().and_then(|c| match &existing_route {
+        crate::audio_route::Route::Usb(u)
+            if u.card == c.card && u.usbid.eq_ignore_ascii_case(&c.usbid) =>
+        {
+            Some(u)
+        }
+        _ => None,
+    });
+    let newly_attached_usb = usb.is_some() && existing_same_usb.is_none();
+    let softvol = match (usb.as_ref(), existing_same_usb) {
+        (_, Some(u)) => u.softvol,
+        (Some(c), None) => !crate::audio_volume::card_has_hardware_playback_volume(c.card),
+        (None, None) => false,
+    };
+    if newly_attached_usb && !softvol {
+        if let Some(c) = &usb {
+            crate::audio_volume::prepare_usb_card_mixer(c.card);
+        }
     }
-    let pcms = list_a2dp_pcms();
-    let existing = fs::read_to_string(ASOUND_CONF).ok().and_then(|t| parse_asound_conf_mac(&t));
-    let active = choose_a2dp_pcm(&pcms, preferred_mac, existing.as_deref());
-    let _ = sync_asound_conf_with_mic_at(
-        Path::new(ASOUND_CONF),
+    let onboard_card = crate::usb_audio::onboard_card();
+    let _ = sync_asound_conf_full_at(
+        path,
         active.as_ref().map(|p| p.mac.as_str()),
         mic.as_ref(),
+        usb.as_ref(),
+        softvol,
+        onboard_card,
     );
+    if newly_attached_usb && softvol {
+        if let Some(c) = &usb {
+            crate::audio_volume::materialize_softvol_default(c.card);
+        }
+    }
     active
 }
 
@@ -1046,6 +1123,45 @@ Device 55:66:77:88:99:00 (random)
         assert!(cast_mic.contains("type asym"));
         assert!(cast_mic.contains("playback.pcm \"gizlet_cast_play\""));
         assert!(cast_mic.contains("capture.pcm \"plughw:Loopback,1,1\""));
+
+        // USB Audio routing priority: Bluetooth speaker > USB Audio > Onboard.
+        let usb_card = crate::usb_audio::UsbAudioCard {
+            card: 1,
+            id: "Audio".into(),
+            usbid: "3302:29e3".into(),
+            name: "Moondrop USB Audio".into(),
+            playback_device: 0,
+            capture_device: Some(0),
+            dmix_format: Some(crate::usb_audio::PlaybackFormat {
+                format: "S16_LE".into(),
+                channels: 2,
+                rate: 48_000,
+            }),
+        };
+        // No Bluetooth speaker -> routes to USB Audio.
+        sync_asound_conf_full_at(&conf, None, None, Some(&usb_card), false, 0).unwrap();
+        let usb_only = fs::read_to_string(&conf).unwrap();
+        assert!(matches!(
+            crate::audio_route::read(Some(&usb_only)),
+            crate::audio_route::Route::Usb(ref u) if u.card == 1 && u.usbid == "3302:29e3"
+        ));
+        // Bluetooth speaker connected -> Bluetooth takes precedence over USB Audio.
+        sync_asound_conf_full_at(&conf, Some("11:22:33:44:55:66"), None, Some(&usb_card), false, 0).unwrap();
+        let bt_wins = fs::read_to_string(&conf).unwrap();
+        assert_eq!(parse_asound_conf_mac(&bt_wins).as_deref(), Some("11:22:33:44:55:66"));
+        // Bluetooth speaker disconnected -> returns to USB Audio, with ATVV mic if active.
+        sync_asound_conf_full_at(&conf, None, Some(&mic), Some(&usb_card), false, 0).unwrap();
+        let usb_with_mic = fs::read_to_string(&conf).unwrap();
+        assert!(matches!(
+            crate::audio_route::read(Some(&usb_with_mic)),
+            crate::audio_route::Route::Usb(_)
+        ));
+        assert!(usb_with_mic.contains("capture.pcm \"plughw:Loopback,1,1\""));
+        // USB Audio unplugged while onboard is on card 1 -> falls back to onboard card 1.
+        sync_asound_conf_full_at(&conf, None, None, None, false, 1).unwrap();
+        let onboard1 = fs::read_to_string(&conf).unwrap();
+        assert!(onboard1.contains("pcm \"hw:1,0\""));
+        assert_eq!(crate::audio_route::read(Some(&onboard1)), crate::audio_route::Route::Onboard);
 
         let _ = fs::remove_dir_all(&dir);
     }

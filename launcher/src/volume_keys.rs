@@ -78,6 +78,7 @@ pub fn cmd_action(byte: u8) -> Option<KeyAction> {
 pub enum AudioTarget {
     Speaker,
     Headphone,
+    Usb(String),
     Bluetooth(String),
 }
 
@@ -85,7 +86,7 @@ impl AudioTarget {
     pub fn output_kind(&self) -> OutputKind {
         match self {
             Self::Speaker => OutputKind::Speaker,
-            Self::Headphone => OutputKind::Headphone,
+            Self::Headphone | Self::Usb(_) => OutputKind::Headphone,
             Self::Bluetooth(_) => OutputKind::Bluetooth,
         }
     }
@@ -214,6 +215,8 @@ impl JackSwitch {
 pub fn detect_target(jack: &mut JackSwitch) -> AudioTarget {
     if let Some(pcm) = crate::bluetooth::active_routed_pcm() {
         AudioTarget::Bluetooth(pcm.path)
+    } else if let crate::audio_route::Route::Usb(usb) = crate::audio_route::read_file() {
+        AudioTarget::Usb(format!("{}:{}", usb.card, usb.usbid))
     } else if jack.headphones_inserted() {
         AudioTarget::Headphone
     } else {
@@ -751,8 +754,10 @@ mod tests {
         assert_eq!(bt_up, Applied { mixer_step: 1, display_step: 1, muted: false });
         assert!((mixer.0 - 0.05).abs() < 1e-4);
 
-        // Same across headphone jack insertion or a different Bluetooth speaker.
-        // Switching back to headphone...
+        // Same across headphone jack insertion, USB Audio, or a different Bluetooth speaker.
+        let usb = AudioTarget::Usb("1:3302:29e3".into());
+        assert_eq!(usb.output_kind(), OutputKind::Headphone);
+        let _ = state.apply(&mut mixer, &usb, [KeyAction::Mute]).unwrap();
         let hp = AudioTarget::Headphone;
         mixer.0 = 0.0;
         let hp_up = state.apply(&mut mixer, &hp, [KeyAction::Up]).unwrap();

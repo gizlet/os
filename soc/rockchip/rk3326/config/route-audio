@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+fallback_card=''
 for card in /proc/asound/card[0-9]*; do
     [ -r "$card/id" ] || continue
     read -r id < "$card/id"
@@ -8,5 +9,11 @@ for card in /proc/asound/card[0-9]*; do
         export ALSA_CARD="$id"
         exec "$profile"
     fi
+    if [ -z "$fallback_card" ] && [ ! -e "$card/usbid" ] && [ "$id" != "Loopback" ]; then
+        fallback_card="$id"
+    fi
 done
+if [ -n "$fallback_card" ]; then
+    export ALSA_CARD="$fallback_card"
+fi
 exec /usr/lib/gizlet/gizlet-audio-jack "$GIZLET_AUDIO_CONTROL" "$GIZLET_AUDIO_HEADPHONE" "$GIZLET_AUDIO_SPEAKER"

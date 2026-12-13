@@ -49,6 +49,10 @@ const BTN_MODE: u16 = 0x13c;
 /// A controller's Guide button over Bluetooth (Xbox), which is Home as BTN_MODE is.
 const KEY_HOMEPAGE: u16 = 172;
 const KEY_A: u16 = 30;
+const KEY_MUTE: u16 = 113;
+const KEY_VOLUMEDOWN: u16 = 114;
+const KEY_VOLUMEUP: u16 = 115;
+const BUS_USB: u16 = 0x03;
 const KEY_NEXTSONG: u16 = 163;
 const KEY_PLAYPAUSE: u16 = 164;
 const KEY_PREVIOUSSONG: u16 = 165;
@@ -97,6 +101,7 @@ const fn eviocgbit(ev: u64, len: u64) -> libc::c_ulong {
 const fn eviocgabs(abs: u64) -> libc::c_ulong {
     ioc(2, 0x40 + abs, std::mem::size_of::<libc::input_absinfo>() as u64)
 }
+const EVIOCGID: libc::c_ulong = ioc(2, 0x02, 8);
 const EVIOCGNAME: libc::c_ulong = ioc(2, 0x06, 64);
 
 /// Runs the service until it is stopped. VOLUME_DEVICE is the volume keys'
@@ -236,6 +241,7 @@ struct Device {
     keyboard: bool,
     switch: bool,
     volume: bool,
+    dedicated_volume: bool,
     abs: Vec<(u16, i32, i32)>,
     pad: Pad,
     keys: u128,
@@ -1177,9 +1183,20 @@ impl Service {
             Route::Bluetooth(mac) | Route::Bridged(mac) => Some(mac.clone()),
             _ => None,
         };
-        if speaker(&old).is_some() && speaker(&old) != speaker(&new) {
+        let bt_gone = speaker(&old).is_some() && speaker(&old) != speaker(&new);
+        let usb_gone = matches!(&old, Route::Usb(_))
+            && !matches!(&new, Route::Usb(_))
+            && speaker(&new).is_none()
+            && !matches!(&new, Route::Cast);
+        if bt_gone {
             println!("system ui: the Bluetooth speaker went away, pausing playback");
             self.pause_playing();
+        } else if usb_gone {
+            println!("system ui: USB audio unplugged, pausing playback");
+            self.pause_playing();
+        }
+        if let Some(mixer) = self.mixer.as_mut() {
+            mixer.sync_target();
         }
         self.broadcast_output();
     }
@@ -1656,7 +1673,13 @@ impl Device {
         let keyboard = !gamepad && (has(&keys, 28) || has(&keys, 103) || has(&keys, 1));
         let switch = has(&types, EV_SW as usize);
         let canonical = fs::canonicalize(path).ok();
-        let volume = name == "gpio-keys-vol" || volume_device.is_some_and(|v| canonical.as_deref() == Some(v));
+        let mut dev_id = [0u16; 4];
+        let bus = if unsafe { libc::ioctl(fd, EVIOCGID, dev_id.as_mut_ptr()) } >= 0 { dev_id[0] } else { 0 };
+        let has_vol_keys = [KEY_MUTE, KEY_VOLUMEDOWN, KEY_VOLUMEUP].iter().any(|k| has(&keys, *k as usize));
+        let dedicated_volume = name == "gpio-keys-vol" || volume_device.is_some_and(|v| canonical.as_deref() == Some(v));
+        // Listen to USB HID inline headset / keyboard volume keys too; Bluetooth remotes
+        // are handled by gizlet-bt-remote so BUS_BLUETOOTH is left out to avoid double steps.
+        let volume = dedicated_volume || (bus == BUS_USB && has_vol_keys);
         let media = [KEY_NEXTSONG, KEY_PLAYPAUSE, KEY_PREVIOUSSONG, KEY_STOPCD, KEY_PLAYCD, KEY_PAUSECD].iter().any(|k| has(&keys, *k as usize));
         // As the supervisor has it: KEY_HOMEPAGE is Home on a controller, not on a keyboard.
         let homepage_is_home = gamepad && !has(&keys, KEY_A as usize);
@@ -1664,7 +1687,7 @@ impl Device {
         if !gamepad && !keyboard && !switch && !volume && !media && home.is_none() {
             return None;
         }
-        let probe = (home.is_some() || ((gamepad || keyboard) && !volume && !switch))
+        let probe = (home.is_some() || ((gamepad || keyboard) && !dedicated_volume && !switch))
             .then(|| fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path).ok())
             .flatten();
         let mut abs = Vec::new();
@@ -1684,6 +1707,7 @@ impl Device {
             keyboard,
             switch,
             volume,
+            dedicated_volume,
             abs,
             pad: Pad::default(),
             keys: 0,
@@ -1700,7 +1724,7 @@ impl Device {
 
     /// Controllers and keyboards; not the volume keys, the headphone jack or other switches.
     fn grabbable(&self) -> bool {
-        (self.gamepad || self.keyboard) && !self.volume && !self.switch
+        (self.gamepad || self.keyboard) && !self.dedicated_volume && !self.switch
     }
 
     fn grab(&mut self, on: bool) {
@@ -2239,13 +2263,60 @@ impl RouteWatch {
         let path = Path::new(bluetooth::ASOUND_CONF);
         self.check_speaker(path);
         let mut text = fs::read_to_string(path).ok();
-        if text.is_none() {
-            let onboard = audio_route::onboard();
-            if write_file(path, &onboard).is_ok() {
-                text = Some(onboard);
+        let mut route = audio_route::read(text.as_deref());
+        // Sync USB Audio hotplug / unplug whenever Cast or a Bluetooth speaker
+        // does not own the route.
+        if matches!(&route, Route::Onboard | Route::Usb(_)) {
+            let existing_usb = match &route {
+                Route::Usb(u) => Some((u.card, u.usbid.as_str())),
+                _ => None,
+            };
+            let mic = bluetooth::active_atvv_mic_route();
+            if let Some(card) = gizlet_launcher::usb_audio::active_playback_card_prefer(existing_usb) {
+                let existing_same = match &route {
+                    Route::Usb(u)
+                        if u.card == card.card && u.usbid.eq_ignore_ascii_case(&card.usbid) =>
+                    {
+                        Some(u)
+                    }
+                    _ => None,
+                };
+                let newly_attached = existing_same.is_none();
+                let softvol = match existing_same {
+                    Some(u) => u.softvol,
+                    None => !gizlet_launcher::audio_volume::card_has_hardware_playback_volume(card.card),
+                };
+                let desired = audio_route::usb(&card, softvol, mic.as_ref());
+                if text.as_deref() != Some(desired.as_str()) {
+                    if newly_attached && !softvol {
+                        gizlet_launcher::audio_volume::prepare_usb_card_mixer(card.card);
+                    }
+                    if write_file(path, &desired).is_ok() {
+                        if newly_attached {
+                            if softvol {
+                                gizlet_launcher::audio_volume::materialize_softvol_default(card.card);
+                            }
+                            println!(
+                                "system ui: routing sound to USB audio {} (card {}, {})",
+                                card.name, card.card, card.usbid
+                            );
+                        }
+                        text = Some(desired);
+                        route = audio_route::read(text.as_deref());
+                    }
+                }
+            } else if text.is_none() || matches!(&route, Route::Usb(_)) {
+                let was_usb = matches!(&route, Route::Usb(_));
+                let onboard = audio_route::onboard_with_mic(gizlet_launcher::usb_audio::onboard_card(), mic.as_ref());
+                if write_file(path, &onboard).is_ok() {
+                    if was_usb {
+                        println!("system ui: USB audio removed, routing sound onboard");
+                    }
+                    text = Some(onboard);
+                    route = audio_route::read(text.as_deref());
+                }
             }
         }
-        let mut route = audio_route::read(text.as_deref());
         // A route that also captures (the Bluetooth remote's microphone) stays direct.
         let captures = text.as_deref().is_some_and(|t| t.contains("capture.pcm"));
         if let Route::Bluetooth(mac) = &route {

@@ -470,7 +470,18 @@ pub fn detect_local_output() -> Option<LocalAudioOutput> {
         .iter()
         .find_map(|cand| query_jack_switch_state(&cand.dev_node).ok());
     let cards = list_cards(&paths);
-    let card = cards.first().map(|c| c.index).unwrap_or(0);
+    let card = crate::usb_audio::onboard_card_from(&paths.asound_dir)
+        .or_else(|| {
+            cards
+                .iter()
+                .find(|c| {
+                    !c.driver.eq_ignore_ascii_case("USB-Audio")
+                        && !c.id.eq_ignore_ascii_case("Loopback")
+                })
+                .map(|c| c.index)
+        })
+        .or_else(|| cards.first().map(|c| c.index))
+        .unwrap_or(0);
     let mixer = read_mixer(card).unwrap_or_default();
 
     classify_local_output(jack_inserted, &mixer, &board)
