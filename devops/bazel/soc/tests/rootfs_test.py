@@ -106,11 +106,32 @@ def check_flash_update(flash, flash_card, image, work, soc_profile="rk3326"):
     with open(image, "rb") as source, open(card_file, "rb") as target:
         assert source.read(offset)[512:] == target.read(offset)[512:], "the update did not write the image's system"
     assert card.partitions(card_file)[0]["data"][2] == size, "the update changed the data partition's size"
+    boot_offset = card.partitions(card_file)[0]["boot"][1]
+    boot = f"{card_file}@@{boot_offset}"
+    # Preserve user boot files and non-default board-selection force-* overrides across an update.
+    override_by_soc = {
+        "rk3326": "force-r36max-1024",
+        "allwinner-h700": "force-sun50i-h700-anbernic-rg40xx-h",
+        "allwinner-a133": "force-sun50i-a133-trimui-brick-pro",
+    }
+    override_name = override_by_soc[soc_profile]
+    auth_src = work / "authorized_keys"
+    auth_src.write_text("ssh-ed25519 AAAA test@gizlet\n")
+    override_src = work / override_name
+    override_src.write_bytes(b"")
+    run("mcopy", "-o", "-i", boot, auth_src, "::authorized_keys")
+    run("mcopy", "-o", "-i", boot, override_src, f"::{override_name}")
+    run("bash", flash_card, "--update", flash, image, card_file)
+    assert digest(card_file, offset, size) == data, "the override-preserving update changed the data partition"
+    restored_auth = work / "restored-authorized_keys"
+    restored_override = work / f"restored-{override_name}"
+    run("mcopy", "-o", "-i", boot, "::authorized_keys", restored_auth)
+    run("mcopy", "-o", "-i", boot, f"::{override_name}", restored_override)
+    assert restored_auth.read_text() == auth_src.read_text(), "update dropped authorized_keys"
+    assert restored_override.read_bytes() == b"", f"update dropped {override_name}"
     with card_file.open("r+b") as target:
         target.seek(512)
         target.write(bytes(512))
-    boot_offset = card.partitions(card_file)[0]["boot"][1]
-    boot = f"{card_file}@@{boot_offset}"
     log = work / "gizlet.log"
     refused_models = (None, "Unknown Handheld") if soc_profile == "rk3326" else (None, "Unknown Handheld", "Game Console R36S")
     for model in refused_models:
@@ -830,7 +851,9 @@ def main():
         pvr_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "powervr")
         assert "/powervr.ko" in pvr_deps, f"powervr.ko missing: {pvr_deps}"
         assert "options powervr exp_hw_support=1" in (root / "etc/modprobe.d/powervr.conf").read_text()
-        assert "PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1" in (root / "etc/environment.d/60-gizlet-powervr.conf").read_text()
+        pvr_sysconf = (root / "usr/lib/systemd/system.conf.d/60-gizlet-powervr.conf").read_text()
+        assert "[Manager]" in pvr_sysconf and "DefaultEnvironment=PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1" in pvr_sysconf, pvr_sysconf
+        assert not (root / "etc/environment.d/60-gizlet-powervr.conf").exists(), "PowerVR opt-in must configure systemd system services, not user-only environment.d"
     if soc_profile == "rk3326":
         for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2", "usr/lib/gizlet/audio-jack.d/R36SV12"):
             assert os.access(root / installed, os.X_OK), installed

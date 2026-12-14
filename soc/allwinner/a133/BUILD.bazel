@@ -40,6 +40,10 @@ _EPOCH = 1704067200
 
 _ROCKNIX_PKG = "@rocknix//:projects/ROCKNIX/packages/linux/patches/"
 
+_ROCKNIX_H700 = "@rocknix//:projects/ROCKNIX/devices/H700/patches/linux/"
+
+_GENERIC_DSI = "@rocknix//:projects/ROCKNIX/packages/linux-drivers/generic-dsi/sources/panel-generic-dsi.c"
+
 filegroup(
     name = "kernel_patches",
     srcs = [
@@ -47,14 +51,27 @@ filegroup(
         _ROCKNIX_PKG + "7.0/0006-hid-playstation-expose-DualSense-Edge-Fn-and-back-paddles.patch",
         _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
         _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
+        _ROCKNIX_H700 + "0008-v8_20260804_james_hilliard1_introduce_allwinner_h616_pwm_controller.patch",
         "kernel/0001-drm-imagination-allow-missing-power-domains.patch",
+        "kernel/0002-drm-sun4i-add-a100-display-support.patch",
     ],
+)
+
+genrule(
+    name = "panel_driver",
+    srcs = [_GENERIC_DSI, "kernel/0003-panel-generic-dsi-full-init.patch"],
+    outs = ["parts/panel-generic-dsi.c"],
+    cmd = "cp $(location %s) $@ && chmod u+w $@ && patch -s $@ < $(location kernel/0003-panel-generic-dsi-full-init.patch)" % _GENERIC_DSI,
+    target_compatible_with = [":a133"],
 )
 
 soc_linux_kernel(
     name = "kernel",
     archive = "@linux//:linux-7.1.2.tar.xz",
     build_user = "gizlet",
+    builtin_sources = {
+        ":panel_driver": "drivers/gpu/drm/panel/panel-generic-dsi.c",
+    },
     config = "kernel/kernel.config",
     dtb = BOARDS[0].dtb,
     dtb_target = "allwinner/" + BOARDS[0].dtb,

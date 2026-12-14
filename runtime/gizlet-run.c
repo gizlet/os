@@ -164,6 +164,11 @@ int main(int argc, char **argv) {
         }
     }
 
+    const char *pvr = getenv("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER");
+    if ((!pvr || !pvr[0]) && is_dir("/sys/module/powervr")) {
+        setenv("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 1);
+    }
+
     snprintf(path, sizeof(path), "%s/lib/ossl-modules", runtime);
     if (is_dir(path)) {
         setenv("OPENSSL_MODULES", path, 1);

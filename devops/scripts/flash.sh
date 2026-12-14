@@ -353,7 +353,8 @@ updated_mbr() {
 }
 
 # Files of the user's own on the boot partition that an update keeps: the ssh
-# public keys, a setup file not yet imported, and dtbs/selection.txt.
+# public keys, a setup file not yet imported, dtbs/selection.txt, and any
+# board-selection force-* overrides (Allwinner H700, A133, and future boards).
 BOOT_FILES='authorized_keys setup.ini dtbs/selection.txt'
 
 # boot_partition: partition 1 of ${disk}, the FAT boot partition.
@@ -399,18 +400,30 @@ unmount_boot() {
 # and restore_boot_files say where. ${boot_backup} names it once the copy is
 # whole.
 save_boot_files() {
+    local file path base had_nullglob=0
     kept='' kept_dtbs='' boot_backup=''
     keep=$(mktemp -d "${TMPDIR:-/tmp}/gizlet-boot-files.XXXXXX") || die 'cannot create a temporary directory; nothing was written'
     # The update rewrites the boot partition, so its files must be kept first.
     # A partition that cannot be listed would look as if it had none of them.
-    { mount_boot ro && [ -r "${boot_dir}" ] && [ -x "${boot_dir}" ]; } || abort_save "cannot read the boot partition ${part} to keep its authorized_keys and setup.ini; nothing was written"
+    { mount_boot ro && [ -r "${boot_dir}" ] && [ -x "${boot_dir}" ]; } || abort_save "cannot read the boot partition ${part} to keep its authorized_keys, setup.ini and force-* files; nothing was written"
     for file in ${BOOT_FILES}; do
-        if [ -f "${boot_dir}/${file}" ]; then
+        if [ -f "${boot_dir}/${file}" ] && [ ! -L "${boot_dir}/${file}" ]; then
             mkdir -p "${keep}/$(dirname "${file}")" || abort_save "cannot prepare backup directory for ${file}; nothing was written"
             cp "${boot_dir}/${file}" "${keep}/${file}" || abort_save "cannot read ${file} on the boot partition; nothing was written"
             kept="${kept} ${file}"
         fi
     done
+    shopt -q nullglob && had_nullglob=1 || shopt -s nullglob
+    for path in "${boot_dir}"/force-*; do
+        [ -f "${path}" ] && [ ! -L "${path}" ] || continue
+        base=${path##*/}
+        case "${base}" in
+            force- | *[!a-zA-Z0-9._-]*) continue ;;
+        esac
+        cp "${path}" "${keep}/${base}" || abort_save "cannot read ${base} on the boot partition; nothing was written"
+        kept="${kept} ${base}"
+    done
+    [ "${had_nullglob}" = 1 ] || shopt -u nullglob
     # One-way migration from pre-v0.13.0 force-* root flags (preserving old boot.cmd precedence)
     # when the card has no dtbs/selection.txt yet.
     if [ ! -f "${keep}/dtbs/selection.txt" ]; then

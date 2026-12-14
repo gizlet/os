@@ -109,3 +109,39 @@ printf 'auto\n' > "$fake_boot/dtbs/selection.txt"
 restore_boot_files
 [ "$(cat "$fake_boot/dtbs/selection.txt")" = 'r36s-v30.dtb' ] || { echo "FAIL: legacy force-r36s migration"; exit 1; }
 echo "ok: update migrates legacy force-* overrides to dtbs/selection.txt with old precedence"
+
+# save_boot_files and restore_boot_files preserve authorized_keys, setup.ini,
+# and all board-selection force-* overrides (H700, A133) while skipping
+# non-override files, directories, symlinks, and invalid filenames.
+boot_src="$stub/boot-src"
+boot_dst="$stub/boot-dst"
+mkdir -p "$boot_src" "$boot_dst" "$boot_src/force-dir"
+printf 'ssh-ed25519 AAAA test@gizlet\n' > "$boot_src/authorized_keys"
+printf '[wifi]\nssid=test\n' > "$boot_src/setup.ini"
+: > "$boot_src/force-r36max-1024"
+: > "$boot_src/force-sun50i-h700-anbernic-rg40xx-h"
+: > "$boot_src/force-sun50i-a133-trimui-brick-pro"
+: > "$boot_src/force-"
+: > "$boot_src/force-bad name"
+ln -s authorized_keys "$boot_src/force-symlink"
+printf 'kernel\n' > "$boot_src/Image"
+
+os=linux
+as_root() { "$@"; }
+mount_boot() {
+    if [ "$1" = ro ]; then boot_dir=$boot_src; else boot_dir=$boot_dst; fi
+}
+unmount_boot() { :; }
+part=/dev/stub1
+save_boot_files
+restore_boot_files
+
+for expected in authorized_keys setup.ini force-r36max-1024 force-sun50i-h700-anbernic-rg40xx-h force-sun50i-a133-trimui-brick-pro; do
+    [ -f "$boot_dst/$expected" ] || { echo "FAIL: missing restored $expected"; exit 1; }
+    cmp -s "$boot_src/$expected" "$boot_dst/$expected" || { echo "FAIL: changed $expected"; exit 1; }
+done
+for unwanted in Image force- "force-bad name" force-symlink force-dir; do
+    [ ! -e "$boot_dst/$unwanted" ] && [ ! -L "$boot_dst/$unwanted" ] || { echo "FAIL: unexpectedly restored $unwanted"; exit 1; }
+done
+[ ! -e "$keep" ] || { echo "FAIL: temporary backup dir $keep was not removed"; exit 1; }
+echo "ok: save_boot_files and restore_boot_files keep user files and all force-* board overrides"

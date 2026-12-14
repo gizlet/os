@@ -1,3 +1,26 @@
+import hashlib
+
+
+def _decode_panel_lines(dtb, fdt, node):
+    encoded = fdt(dtb, node, "panel_description", "bx")
+    return bytes(int(part, 16) for part in encoded.split()).rstrip(b"\0").decode().split("\0")
+
+
+def _dcs_stream_sha256(init_lines):
+    packets = bytearray()
+    for line in init_lines:
+        assert line.startswith("I seq="), line
+        command, *delay = line.removeprefix("I seq=").split()
+        data = bytes.fromhex(command)
+        assert len(data) >= 1
+        assert not delay or (len(delay) == 1 and delay[0].startswith("wait="))
+        wait_ms = int(delay[0].removeprefix("wait="), 16) if delay else 0
+        packet_type = 0x05 if len(data) == 1 else (0x15 if len(data) == 2 else 0x39)
+        packets.extend((packet_type, wait_ms, len(data)))
+        packets.extend(data)
+    return hashlib.sha256(packets).hexdigest()
+
+
 def check(dtb, fdt, check_device_tree):
     compatible = fdt(dtb, "/", "compatible", "s").split()
     assert "trimui,brick-pro" in compatible, f"unexpected compatible: {compatible}"
@@ -5,6 +28,25 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, "/", "model") == "TRIMUI Brick Pro"
     gpu_compat = fdt(dtb, "/soc/gpu@1800000", "compatible", "s").split()
     assert "img,img-rogue" in gpu_compat, f"unexpected gpu compatible: {gpu_compat}"
+    de_compat = fdt(dtb, "/display-engine", "compatible", "s").split()
+    assert "allwinner,sun50i-a100-display-engine" in de_compat, f"unexpected de compatible: {de_compat}"
+    dsi_compat = fdt(dtb, "/soc/dsi@6504000", "compatible", "s").split()
+    assert "allwinner,sun50i-a100-mipi-dsi" in dsi_compat, f"unexpected dsi compatible: {dsi_compat}"
+    dphy_compat = fdt(dtb, "/soc/phy@6505000", "compatible", "s").split()
+    assert "allwinner,sun50i-a100-mipi-dphy" in dphy_compat, f"unexpected dphy compatible: {dphy_compat}"
+    panel = "/soc/dsi@6504000/panel@0"
+    assert fdt(dtb, panel, "compatible") == "rocknix,generic-dsi"
+    assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
+    lines = _decode_panel_lines(dtb, fdt, panel)
+    assert lines[:2] == [
+        "G size=81,61 delays=10,10,50,20,20 format=rgb888 lanes=4 flags=0xa03",
+        "M clock=57000 horizontal=1024,120,10,30 vertical=768,21,4,7 default=1",
+    ], lines[:2]
+    assert len(lines[2:]) == 70, f"unexpected DCS init length: {len(lines[2:])}"
+    assert _dcs_stream_sha256(lines[2:]) == "099e956e6dca9c06b48e1c9c75d616e7da901282f5ca0991d8232206903c2834"
+    pwms = fdt(dtb, "/backlight", "pwms", "u").split()
+    assert pwms[0] == fdt(dtb, "/soc/pwm@300a000", "phandle", "u"), pwms
+    assert pwms[1:] == ["0", "20000", "0"], pwms
     check_device_tree(dtb, {
         "properties": [
             ["/soc/mmc@4020000", "status", "okay"],
@@ -13,5 +55,22 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/serial@5000000", "status", "okay"],
             ["/soc/usb@5100000", "status", "okay"],
             ["/soc/gpu@1800000", "status", "okay"],
+            ["/soc/pwm@300a000", "status", "okay"],
+            ["/soc/dsi@6504000", "status", "okay"],
+            ["/backlight", "compatible", "pwm-backlight"],
+            ["/soc/tcon-top@6510000", "compatible", "allwinner,sun50i-a100-tcon-top"],
+        ],
+        "links": [
+            ["/display-engine", "allwinner,pipelines", "/soc/mixer@6100000"],
+            ["/soc/mixer@6100000/ports/port@1/endpoint", "remote-endpoint", "/soc/tcon-top@6510000/ports/port@0/endpoint"],
+            ["/soc/tcon-top@6510000/ports/port@0/endpoint", "remote-endpoint", "/soc/mixer@6100000/ports/port@1/endpoint"],
+            ["/soc/tcon-top@6510000/ports/port@1/endpoint@0", "remote-endpoint", "/soc/lcd-controller@6511000/ports/port@0/endpoint@0"],
+            ["/soc/lcd-controller@6511000/ports/port@0/endpoint@0", "remote-endpoint", "/soc/tcon-top@6510000/ports/port@1/endpoint@0"],
+            ["/soc/lcd-controller@6511000/ports/port@1/endpoint@1", "remote-endpoint", "/soc/dsi@6504000/port/endpoint"],
+            ["/soc/dsi@6504000/port/endpoint", "remote-endpoint", "/soc/lcd-controller@6511000/ports/port@1/endpoint@1"],
+            ["/soc/dsi@6504000", "phys", "/soc/phy@6505000"],
+            ["/soc/dsi@6504000", "pinctrl-0", "/soc/pinctrl@300b000/dsi-4lane-pins"],
+            ["/soc/pwm@300a000", "pinctrl-0", "/soc/pinctrl@300b000/pwm0-pd23-pin"],
+            ["/soc/dsi@6504000/panel@0", "backlight", "/backlight"],
         ],
     })

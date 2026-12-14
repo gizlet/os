@@ -6,10 +6,11 @@ Gizlet OS SoC target for Allwinner A133 / A133P (`sun50i-a100` family, quad Cort
 
 - Boots exclusively from the external TF microSD card (`mmc0`, Allwinner BootROM 8 KiB SPL offset); internal eMMC (`mmc2`) is mounted read-only under `/media/emmc/` and is never written to.
 - Bootloader chain: upstream Arm Trusted Firmware-A `v2.16.0` (`PLAT=sun50i_a133`) embedded into mainline U-Boot `v2026.10` (`u-boot-sunxi-with-spl.bin`, using Brick Pro's extracted 672 MHz LPDDR3 parameters with `CONFIG_SUNXI_NO_PMIC=y` so the AXP2202 OTP rails are untouched).
+- Display stack: mainline `sun4i-drm` (`display-engine` -> `mixer0` -> `tcon-top` -> `tcon-lcd0` -> `sun6i-mipi-dsi` + `sun6i-mipi-dphy`) + `panel-generic-dsi` driving Brick Pro's `1024x768 @ 60 Hz` 4-lane MIPI DSI `OTM1289A` panel (timings and 70-command DCS init sequence extracted from TG4040 v1.1.1 firmware) + `pwm-sun8i` / `pwm-backlight` (`PD23` PWM0, `PH11` enable).
 - GPU stack (Plan A — 100% open-source mainline):
   - Kernel: Linux 7.1.2 `drivers/gpu/drm/imagination` (`powervr.ko`, `exp_hw_support=1`) with a small patch allowing optional `power-domains`.
   - Firmware: Imagination's published `powervr/rogue_22.102.54.38_v1.fw` (and sibling `22.67.54.30` / `22.68.54.30` firmwares under `LICENSE.powervr`).
-  - Userspace (shared Runtime 1): Mesa 26.2 `powervr_mesa` Vulkan ICD + Zink (`PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` configured via `/etc/environment.d/60-gizlet-powervr.conf`).
+  - Userspace (shared Runtime 1): Mesa 26.2 `powervr_mesa` Vulkan ICD + Zink (`PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` passed to all systemd system services via `/usr/lib/systemd/system.conf.d/60-gizlet-powervr.conf` and auto-enabled in `gizlet-run` when `/sys/module/powervr` is present).
 - Build & test:
   ```bash
   bazel build --config=a133 //targets/sd_image/soc/allwinner/a133:gizlet-os-a133

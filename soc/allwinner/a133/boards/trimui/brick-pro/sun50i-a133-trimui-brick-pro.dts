@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 /*
  * Device tree for the TRIMUI Brick Pro (TG4040 / Allwinner A133P).
- * Hardware parameters extracted from the official TG4040 v1.1.1 firmware DTB.
+ * Hardware parameters and OTM1289A panel timings/DCS init sequence extracted
+ * from the official TG4040 v1.1.1 firmware image.
  */
 
 /dts-v1/;
@@ -9,8 +10,11 @@
 #include "sun50i-a100.dtsi"
 #include "sun50i-a100-cpu-opp.dtsi"
 
+#include <dt-bindings/clock/sun8i-de2.h>
+#include <dt-bindings/clock/sun8i-tcon-top.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/reset/sun8i-de2.h>
 
 / {
 	model = "TRIMUI Brick Pro";
@@ -26,6 +30,21 @@
 
 	chosen {
 		stdout-path = "serial0:115200n8";
+	};
+
+	de: display-engine {
+		compatible = "allwinner,sun50i-a100-display-engine",
+			     "allwinner,sun20i-d1-display-engine";
+		allwinner,pipelines = <&mixer0>;
+	};
+
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm 0 20000 0>;
+		enable-gpios = <&pio 7 11 GPIO_ACTIVE_HIGH>; /* PH11 */
+		power-supply = <&reg_vcc3v3>;
+		brightness-levels = <0 4 8 16 32 64 96 128 160 192 224 255>;
+		default-brightness-level = <8>;
 	};
 
 	/* AXP2202 OTP-enabled rails stay powered from cold boot. */
@@ -83,6 +102,196 @@
 		clock-names = "core", "sys";
 		resets = <&ccu RST_BUS_GPU>;
 		status = "okay";
+	};
+
+	pwm: pwm@300a000 {
+		compatible = "allwinner,sun50i-a100-pwm",
+			     "allwinner,sun50i-h616-pwm";
+		reg = <0x0300a000 0x400>;
+		clocks = <&dcxo24M>, <&ccu CLK_BUS_PWM>;
+		clock-names = "mod", "bus";
+		resets = <&ccu RST_BUS_PWM>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pwm0_pd23_pin>;
+		#pwm-cells = <3>;
+		#clock-cells = <1>;
+		status = "okay";
+	};
+
+	display_clocks: clock-controller@6000000 {
+		compatible = "allwinner,sun50i-a100-de2-clk",
+			     "allwinner,sun50i-h5-de2-clk";
+		reg = <0x06000000 0x10000>;
+		clocks = <&ccu CLK_BUS_DE>, <&ccu CLK_DE>;
+		clock-names = "bus", "mod";
+		resets = <&ccu RST_BUS_DE>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+	};
+
+	mixer0: mixer@6100000 {
+		compatible = "allwinner,sun50i-a100-de2-mixer-0",
+			     "allwinner,sun20i-d1-de2-mixer-0";
+		reg = <0x06100000 0x100000>;
+		clocks = <&display_clocks CLK_BUS_MIXER0>,
+			 <&display_clocks CLK_MIXER0>;
+		clock-names = "bus", "mod";
+		resets = <&display_clocks RST_MIXER0>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			mixer0_out: port@1 {
+				reg = <1>;
+
+				mixer0_out_tcon_top_mixer0: endpoint {
+					remote-endpoint = <&tcon_top_mixer0_in_mixer0>;
+				};
+			};
+		};
+	};
+
+	dsi: dsi@6504000 {
+		compatible = "allwinner,sun50i-a100-mipi-dsi";
+		reg = <0x06504000 0x1000>;
+		interrupts = <GIC_SPI 68 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&ccu CLK_BUS_MIPI_DSI>,
+			 <&tcon_top CLK_TCON_TOP_DSI>;
+		clock-names = "bus", "mod";
+		resets = <&ccu RST_BUS_MIPI_DSI>;
+		phys = <&dphy>;
+		phy-names = "dphy";
+		vcc-dsi-supply = <&reg_vcc1v8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&dsi_4lane_pins>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		port {
+			dsi_in_tcon_lcd0: endpoint {
+				remote-endpoint = <&tcon_lcd0_out_dsi>;
+			};
+		};
+
+		panel: panel@0 {
+			compatible = "rocknix,generic-dsi";
+			reg = <0>;
+			reset-gpios = <&pio 3 22 GPIO_ACTIVE_LOW>; /* PD22 */
+			vdd-supply = <&reg_vcc3v3>;
+			iovcc-supply = <&reg_vcc1v8>;
+			backlight = <&backlight>;
+			gizlet,full-panel-init;
+			panel_description =
+				"G size=81,61 delays=10,10,50,20,20 format=rgb888 lanes=4 flags=0xa03",
+				"M clock=57000 horizontal=1024,120,10,30 vertical=768,21,4,7 default=1",
+				"I seq=0000", "I seq=ff128901", "I seq=0080", "I seq=ff1289",
+				"I seq=0090", "I seq=ffb0", "I seq=0080", "I seq=c04a00101096016840",
+				"I seq=0090", "I seq=c03b0109", "I seq=008c", "I seq=c000",
+				"I seq=0080", "I seq=c133", "I seq=0085", "I seq=c50a0a46",
+				"I seq=0000", "I seq=d82727", "I seq=0001", "I seq=d977",
+				"I seq=0084", "I seq=c402", "I seq=0093", "I seq=c404",
+				"I seq=0096", "I seq=f5e7", "I seq=00a0", "I seq=f54a",
+				"I seq=008a", "I seq=c011", "I seq=0083", "I seq=f581",
+				"I seq=0090", "I seq=c49605", "I seq=0080", "I seq=cb141414141400000000000000000000",
+				"I seq=0090", "I seq=cbfcfcfc00141414", "I seq=0080", "I seq=cc020a0c0e10000000000000000000",
+				"I seq=0090", "I seq=cc000000001e1d0601090b0d0f000000", "I seq=00a0", "I seq=cc000000000000000000001e1d05",
+				"I seq=00b0", "I seq=cc050f0d0b09000000000000000000", "I seq=00c0", "I seq=cc000000001d1e0106100e0c0a000000",
+				"I seq=00d0", "I seq=cc000000000000000000001d1e02", "I seq=0080", "I seq=ce870310860000",
+				"I seq=0090", "I seq=ce34ff10050000000000", "I seq=00a0", "I seq=ce308388002000828700818600808500",
+				"I seq=00b0", "I seq=ce300084002000018300028200038100", "I seq=00e0", "I seq=ce0a04fc00000a04fc",
+				"I seq=00f0", "I seq=ce012001010000", "I seq=0000", "I seq=e1001626374765647d7662695038211300",
+				"I seq=0000", "I seq=e2001626374765647d7662695038211300", "I seq=0000", "I seq=ffffffff",
+				"I seq=11 wait=32", "I seq=29 wait=78";
+		};
+	};
+
+	dphy: phy@6505000 {
+		compatible = "allwinner,sun50i-a100-mipi-dphy";
+		reg = <0x06505000 0x1000>;
+		clocks = <&ccu CLK_BUS_MIPI_DSI>,
+			 <&ccu CLK_MIPI_DSI>;
+		clock-names = "bus", "mod";
+		resets = <&ccu RST_BUS_MIPI_DSI>;
+		#phy-cells = <0>;
+	};
+
+	tcon_top: tcon-top@6510000 {
+		compatible = "allwinner,sun50i-a100-tcon-top";
+		reg = <0x06510000 0x1000>;
+		clocks = <&ccu CLK_BUS_DPSS_TOP0>,
+			 <&ccu CLK_TCON_LCD>;
+		clock-names = "bus", "dsi";
+		clock-output-names = "tcon-top-dsi";
+		resets = <&ccu RST_BUS_DPSS_TOP0>;
+		#clock-cells = <1>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			tcon_top_mixer0_in: port@0 {
+				reg = <0>;
+
+				tcon_top_mixer0_in_mixer0: endpoint {
+					remote-endpoint = <&mixer0_out_tcon_top_mixer0>;
+				};
+			};
+
+			tcon_top_mixer0_out: port@1 {
+				reg = <1>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				tcon_top_mixer0_out_tcon_lcd0: endpoint@0 {
+					reg = <0>;
+					remote-endpoint = <&tcon_lcd0_in_tcon_top_mixer0>;
+				};
+			};
+		};
+	};
+
+	tcon_lcd0: lcd-controller@6511000 {
+		compatible = "allwinner,sun50i-a100-tcon-lcd",
+			     "allwinner,sun20i-d1-tcon-lcd";
+		reg = <0x06511000 0x1000>;
+		interrupts = <GIC_SPI 69 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&ccu CLK_BUS_TCON_LCD>,
+			 <&ccu CLK_TCON_LCD>;
+		clock-names = "ahb", "tcon-ch0";
+		clock-output-names = "tcon-pixel-clock";
+		resets = <&ccu RST_BUS_TCON_LCD>,
+			 <&ccu RST_BUS_LVDS>;
+		reset-names = "lcd", "lvds";
+		#clock-cells = <0>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			tcon_lcd0_in: port@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				tcon_lcd0_in_tcon_top_mixer0: endpoint@0 {
+					reg = <0>;
+					remote-endpoint = <&tcon_top_mixer0_out_tcon_lcd0>;
+				};
+			};
+
+			tcon_lcd0_out: port@1 {
+				reg = <1>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				tcon_lcd0_out_dsi: endpoint@1 {
+					reg = <1>;
+					remote-endpoint = <&dsi_in_tcon_lcd0>;
+				};
+			};
+		};
 	};
 };
 
@@ -144,9 +353,21 @@
 	vcc-pg-supply = <&reg_vcc3v3>;
 	vcc-ph-supply = <&reg_vcc3v3>;
 
+	dsi_4lane_pins: dsi-4lane-pins {
+		pins = "PD0", "PD1", "PD2", "PD3", "PD4",
+		       "PD5", "PD6", "PD7", "PD8", "PD9";
+		function = "dsi0";
+		drive-strength = <40>;
+	};
+
 	ledc_pe_pin: ledc-pe-pin {
 		pins = "PE5";
 		function = "ledc";
+	};
+
+	pwm0_pd23_pin: pwm0-pd23-pin {
+		pins = "PD23";
+		function = "pwm0";
 	};
 
 	uart1_pg_pins: uart1-pg-pins {

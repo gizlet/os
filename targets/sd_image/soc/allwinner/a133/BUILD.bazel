@@ -35,7 +35,7 @@ gizlet_soc_image(
         _COMMON + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
         _SOC + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
         _SOC + "config/powervr.conf": "etc/modprobe.d/powervr.conf",
-        _SOC + "config/60-gizlet-powervr.conf": "etc/environment.d/60-gizlet-powervr.conf",
+        _SOC + "config/60-gizlet-powervr.conf": "usr/lib/systemd/system.conf.d/60-gizlet-powervr.conf",
         "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
         "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",
         "//services/system-ui:gizlet-system-ui.service": "usr/lib/systemd/system/gizlet-system-ui.service",
