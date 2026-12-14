@@ -14,8 +14,16 @@ debian_rootfs(
 
 g31_driver(
     name = "g31",
+    profile = "image",
     tags = ["manual"],
     visibility = ["//runtime:__pkg__"],
+)
+
+# Private, app-local build. It is never pulled into the initial card image.
+g31_driver(
+    name = "g31-game",
+    profile = "game",
+    tags = ["manual"],
 )
 
 # Run with --define=gizlet_g31=1. Keep ordinary CI on the default runtime.

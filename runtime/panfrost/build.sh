@@ -10,11 +10,17 @@ export CXXFLAGS="$CFLAGS"
 mkdir src
 tar -xJf /in/mesa.tar.xz --strip-components=1 -C src
 patch -d src -p1 --batch --fuzz=0 < /in/g31-batch.patch
-# The initial data filesystem has one 128 MiB ext4 group. Optimize the GL,
-# Gallium and G31 draw paths for speed and the remaining code for size.
-patch -d src -p1 --batch --fuzz=0 < /in/g31-size.patch
+case "$2" in
+    image)
+        # The initial data filesystem has one 128 MiB ext4 group.
+        patch -d src -p1 --batch --fuzz=0 < /in/g31-size.patch
+        optimization=s
+        ;;
+    game) optimization=3 ;;
+    *) echo "Unknown G31 build profile: $2" >&2; exit 1 ;;
+esac
 meson setup build src --prefix=/usr --libdir=lib --buildtype=release \
-    -Doptimization=s -Db_ndebug=true -Dplatforms= -Degl-native-platform=surfaceless \
+    -Doptimization="$optimization" -Db_ndebug=true -Dplatforms= -Degl-native-platform=surfaceless \
     -Degl=enabled -Dgbm=enabled -Dglvnd=enabled -Dglx=disabled \
     -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dllvm=enabled \
     -Ddraw-use-llvm=false -Dvalgrind=disabled -Dvideo-codecs= \
@@ -23,6 +29,27 @@ meson setup build src --prefix=/usr --libdir=lib --buildtype=release \
     tail -60 configure.log >&2
     exit 1
 }
+if [ "$2" = game ]; then
+    # Detect per-target overrides, including options appended after Meson's.
+    python3 -I - <<'PY'
+import json, re, shlex
+from pathlib import Path
+
+commands = json.loads(Path("build/compile_commands.json").read_text())
+units = 0
+for row in commands:
+    if Path(row["file"]).suffix not in {".c", ".cpp", ".cc", ".cxx"}:
+        continue
+    args = row.get("arguments") or shlex.split(row["command"])
+    levels = [arg for arg in args if re.fullmatch(r"-O(?:[0-9]+|s|z|g|fast)?", arg)]
+    if not levels or levels[-1] != "-O3":
+        raise SystemExit(f"Expected -O3 for {row['file']}, got {levels}")
+    units += 1
+if not units:
+    raise SystemExit("No Mesa compile commands found")
+print(f"Verified -O3 on {units} Mesa C/C++ compile commands")
+PY
+fi
 ninja -C build -j6 > compile.log 2>&1 || {
     tail -60 compile.log >&2
     exit 1
