@@ -221,6 +221,20 @@ pub fn draw(p: &mut Painter, app: &App, frame_dt: f32) {
             h: sh,
             color: (255, 255, 255),
         }),
+        DisplayPattern::DarkGray => fill_pixel_rect(PixelRect {
+            x: 0,
+            y: 0,
+            w: sw,
+            h: sh,
+            color: (38, 38, 38),
+        }),
+        DisplayPattern::MidGray => fill_pixel_rect(PixelRect {
+            x: 0,
+            y: 0,
+            w: sw,
+            h: sh,
+            color: (128, 128, 128),
+        }),
         DisplayPattern::Black | DisplayPattern::PixelGrid => {
             fill_pixel_rect(PixelRect {
                 x: 0,

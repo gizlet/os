@@ -1435,6 +1435,8 @@ pub enum DisplayPattern {
     Blue,
     White,
     Black,
+    DarkGray,
+    MidGray,
     Grayscale16,
     ColorBars,
     PixelGrid,
@@ -1447,6 +1449,8 @@ impl DisplayPattern {
         Self::Blue,
         Self::White,
         Self::Black,
+        Self::DarkGray,
+        Self::MidGray,
         Self::Grayscale16,
         Self::ColorBars,
         Self::PixelGrid,
@@ -1463,6 +1467,8 @@ impl DisplayPattern {
             Self::Blue => T::DisplayTestPatBlue,
             Self::White => T::DisplayTestPatWhite,
             Self::Black => T::DisplayTestPatBlack,
+            Self::DarkGray => T::DisplayTestPatDarkGray,
+            Self::MidGray => T::DisplayTestPatMidGray,
             Self::Grayscale16 => T::DisplayTestPatGray16,
             Self::ColorBars => T::DisplayTestPatColorBars,
             Self::PixelGrid => T::DisplayTestPatGrid,
@@ -11173,6 +11179,22 @@ mod tests {
         app.update(&press(Action::Left), 0.016);
         assert_eq!(app.display_test.pattern, DisplayPattern::PixelGrid);
         app.update(&press(Action::A), 0.016);
+        assert_eq!(app.display_test.pattern, DisplayPattern::Red);
+        for expected in [
+            DisplayPattern::Green,
+            DisplayPattern::Blue,
+            DisplayPattern::White,
+            DisplayPattern::Black,
+            DisplayPattern::DarkGray,
+            DisplayPattern::MidGray,
+            DisplayPattern::Grayscale16,
+            DisplayPattern::ColorBars,
+            DisplayPattern::PixelGrid,
+        ] {
+            app.update(&press(Action::Right), 0.016);
+            assert_eq!(app.display_test.pattern, expected);
+        }
+        app.update(&press(Action::Right), 0.016);
         assert_eq!(app.display_test.pattern, DisplayPattern::Red);
 
         app.update(&press(Action::R), 0.016);

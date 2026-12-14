@@ -1,38 +1,29 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 /*
- * ROCKNIX's generic DSI driver initializes the R36S V30 panel
- * from the description below, converted with ROCKNIX's importpanel.py from the
- * stock ArkOS-clone rk3326-r36s-v30-linux.dtb.
+ * R36S V30 / Panel 4 (NewVision NV3051D) 640x480 4-lane MIPI DSI panel,
+ * driven by ROCKNIX's generic DSI driver.
  *
- * The controller is a NewVision NV3051D: the sequence starts with its page
- * select, FF 30, FF 52, FF 01.
+ * Uses the exact 153-command NV3051D initialization sequence from the stock
+ * rk3326-r36s-v30-linux.dtb / arkos4clone Panel 4 Type 2 DTB (matching Panel 4
+ * Type 1 except for two redundant pre-SLPOUT writes), with gizlet,full-panel-init
+ * so generic-dsi sends SLPOUT (0x11, 200 ms = 0xc8) and DISPON (0x29, 20 ms =
+ * 0x14) once in order and waits 120 ms after SLPIN on unprepare.
  *
- * Before it, the panel is asked for its identification (DCS 04, then the ID
- * registers DA, DB and DC), which the driver logs in order as read[N] lines
- * in dmesg, or "failed to read" when the panel does not answer; either way
- * initialization goes on.
+ * Timings match arkos4clone's Panel 4 Type 1 & Type 2 29 MHz modes:
+ * - Default 59.94 Hz (vrefresh=60): exact PX30 integer divider (1392 MHz / 48),
+ *   +0.51% INNO D-PHY HLINE margin (target 217 Mbps, PLL 216 Mbps), and the
+ *   sole 60 Hz mode so both fbdev splash and raylib DRM select the same timing
+ *   (avoiding synthetic importpanel.py modes such as 53.27 MHz / vsync=91).
+ * - Alternate 77.38 Hz (vrefresh=77): stock Panel 4 Type 1 native mode.
  */
 
 &internal_display {
 	compatible = "rocknix,generic-dsi";
+	gizlet,full-panel-init;
 	panel_description =
 		"G size=52,70 delays=2,1,20,120,20 format=rgb888 lanes=4 flags=0xe03",
-		"M clock=58870 horizontal=640,300,202,300 vertical=480,17,12,13 default=1",
-		"M clock=37600 horizontal=640,300,216,300 vertical=480,17,7,13",
-		"M clock=37080 horizontal=640,300,200,300 vertical=480,17,5,13",
-		"M clock=42870 horizontal=640,300,264,300 vertical=480,17,60,13",
-		"M clock=43470 horizontal=640,300,200,300 vertical=480,17,15,13",
-		"M clock=53270 horizontal=640,300,244,300 vertical=480,17,91,13",
-		"M clock=45120 horizontal=640,300,216,300 vertical=480,17,7,13",
-		"M clock=45240 horizontal=640,300,210,300 vertical=480,17,10,13",
-		"M clock=46960 horizontal=640,300,207,300 vertical=480,17,30,13",
-		"M clock=68690 horizontal=640,300,207,300 vertical=480,17,119,13",
-		"M clock=67860 horizontal=640,300,210,300 vertical=480,17,10,13",
-		"M clock=89610 horizontal=640,300,210,300 vertical=480,17,5,13",
-		"I seq=04 read=3",
-		"I seq=da read=1",
-		"I seq=db read=1",
-		"I seq=dc read=1",
+		"M clock=29000 horizontal=640,46,2,44 vertical=480,165,2,14 default=1",
+		"M clock=29000 horizontal=640,46,2,44 vertical=480,16,2,14",
 		"I seq=ff30",
 		"I seq=ff52",
 		"I seq=ff01",
@@ -184,6 +175,6 @@
 		"I seq=ff52",
 		"I seq=ff00",
 		"I seq=3602",
-		"I seq=11 wait=200",
-		"I seq=29 wait=20";
+		"I seq=11 wait=c8",
+		"I seq=29 wait=14";
 };

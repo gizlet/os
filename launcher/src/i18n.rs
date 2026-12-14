@@ -581,6 +581,8 @@ strings! {
     DisplayTestPatBlue => "纯蓝", "Pure Blue";
     DisplayTestPatWhite => "纯白", "Pure White";
     DisplayTestPatBlack => "纯黑", "Pure Black";
+    DisplayTestPatDarkGray => "暗灰 (15%)", "Dark Gray (15%)";
+    DisplayTestPatMidGray => "中灰 (50%)", "Mid Gray (50%)";
     DisplayTestPatGray16 => "16 级灰阶", "16-Level Grayscale";
     DisplayTestPatColorBars => "彩条", "Color Bars";
     DisplayTestPatGrid => "1px 像素网格", "1px Pixel Grid";
