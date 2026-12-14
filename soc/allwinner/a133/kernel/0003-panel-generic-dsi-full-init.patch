@@ -1,11 +1,173 @@
-Support gizlet,full-panel-init in ROCKNIX's panel-generic-dsi driver so panels
-whose DCS initialization sequence already includes SLPOUT (0x11) and DISPON
-(0x29) with exact inter-command delays do not receive out-of-order duplicate
-display-on / sleep-exit writes.
+Support gizlet,full-panel-init and multi-variant runtime MIPI DCS ID probing
+(gizlet,match-id = <0xda 0xdb 0xdc>) in ROCKNIX's panel-generic-dsi driver.
+
+Panels whose DCS initialization sequence already includes SLPOUT (0x11) and
+DISPON (0x29) with exact inter-command delays do not receive out-of-order
+duplicate display-on / sleep-exit writes. Boards that ship multiple MIPI DSI
+panel revisions (such as TRIMUI Brick Pro: gh7003, otm1289a, er68576, st7703,
+nv3052, jd9168) declare variant child nodes matched via single-byte DCS reads
+of registers 0xda, 0xdb, and 0xdc (compatible with sun6i_mipi_dsi's 1-byte
+LPRX read support).
 
 --- a/panel-generic-dsi.c
 +++ b/panel-generic-dsi.c
-@@ -378,6 +378,11 @@
+@@ -64,6 +64,13 @@
+     int wait;
+     u8 *data;
+     struct generic_panel_init_seq *link;
++};
++
++struct generic_panel_variant {
++    const char *name;
++    u32 match_id[3];
++    struct generic_panel_init_seq *iseq;
++    struct generic_panel_variant *next;
+ };
+ 
+ struct generic_panel {
+@@ -78,9 +85,11 @@
+     struct generic_panel_size size;
+     struct generic_panel_mode *modes;
+     struct generic_panel_init_seq *iseq;
++    struct generic_panel_variant *variants;
+ 
+     enum drm_panel_orientation orientation;
+     bool prepared;
++    bool variant_probed;
+ };
+ 
+ 
+@@ -325,28 +334,121 @@
+     }
+     return 0;
+ }
+-
+-int load_panel_description(struct mipi_dsi_device *dsi, struct generic_panel *ctx) {
+-    int ret;
+ 
+-    ret = panel_description_foreach(dsi, ctx, &load_panel_description_line);
+-    if (ret < 0) { return ret; }
++static struct generic_panel_init_seq *
++reverse_init_seq(struct generic_panel_init_seq *rev)
++{
++    struct generic_panel_init_seq *fwd = NULL, *tmp = NULL;
+ 
+-    // Reverse iseq
+-    struct generic_panel_init_seq *rev = ctx->iseq, *fwd = NULL, *tmp = NULL;
+     while (rev) {
+         tmp = rev;
+         rev = tmp->link;
+         tmp->link = fwd;
+         fwd = tmp;
+     }
+-    ctx->iseq = fwd;
++    return fwd;
++}
++
++static int load_panel_variants(struct mipi_dsi_device *dsi, struct generic_panel *ctx)
++{
++    struct device *dev = &dsi->dev;
++    struct generic_panel_variant **tail = &ctx->variants;
++    struct device_node *child;
++
++    for_each_available_child_of_node(dev->of_node, child) {
++        u32 match_id[3];
++        struct generic_panel_variant *v;
++        struct generic_panel_init_seq *saved_iseq;
++        int linescnt, i, ret;
++
++        if (of_property_read_u32_array(child, "gizlet,match-id", match_id, 3) != 0)
++            continue;
++
++        linescnt = of_property_count_strings(child, "panel_description");
++        if (linescnt < 1) {
++            dev_err(dev, "panel variant %pOFn missing panel_description (%d)\n",
++                    child, linescnt);
++            of_node_put(child);
++            return -EINVAL;
++        }
++
++        v = devm_kzalloc(dev, sizeof(*v), GFP_KERNEL);
++        if (!v) {
++            of_node_put(child);
++            return -ENOMEM;
++        }
++        v->name = devm_kstrdup(dev, child->name, GFP_KERNEL);
++        if (!v->name) {
++            of_node_put(child);
++            return -ENOMEM;
++        }
++        memcpy(v->match_id, match_id, sizeof(match_id));
+ 
++        saved_iseq = ctx->iseq;
++        ctx->iseq = NULL;
+ 
++        for (i = 0; i < linescnt; i++) {
++            const char *line;
++            char *buf;
++            size_t pos;
++
++            ret = of_property_read_string_index(child, "panel_description", i, &line);
++            if (ret < 0) {
++                ctx->iseq = saved_iseq;
++                of_node_put(child);
++                return ret;
++            }
++            buf = kstrdup(line, GFP_KERNEL);
++            if (!buf) {
++                ctx->iseq = saved_iseq;
++                of_node_put(child);
++                return -ENOMEM;
++            }
++            for (pos = 0; buf[pos] != 0; pos++) {
++                if (buf[pos] == '#' || buf[pos] == '\n') {
++                    buf[pos] = 0;
++                    break;
++                }
++            }
++            if (pos >= 2 && buf[0] == 'I')
++                ret = load_init_seq(buf + 1, dsi, ctx);
++            else
++                ret = 0;
++            kfree(buf);
++            if (ret < 0) {
++                ctx->iseq = saved_iseq;
++                of_node_put(child);
++                return ret;
++            }
++        }
++
++        v->iseq = reverse_init_seq(ctx->iseq);
++        ctx->iseq = saved_iseq;
++        *tail = v;
++        tail = &v->next;
++    }
++
++    if (!ctx->iseq && ctx->variants)
++        ctx->iseq = ctx->variants->iseq;
++
+     return 0;
+ }
+ 
++int load_panel_description(struct mipi_dsi_device *dsi, struct generic_panel *ctx) {
++    int ret;
+ 
++    ret = panel_description_foreach(dsi, ctx, &load_panel_description_line);
++    if (ret < 0) { return ret; }
++
++    ctx->iseq = reverse_init_seq(ctx->iseq);
++
++    ret = load_panel_variants(dsi, ctx);
++    if (ret < 0) { return ret; }
++
++    return 0;
++}
++
++
+ static inline struct generic_panel *panel_to_generic_panel(struct drm_panel *panel)
+ {
+     return container_of(panel, struct generic_panel, panel);
+@@ -378,6 +480,11 @@
              ret = mipi_dsi_dcs_write(dsi, iseq->dcs, iseq->data, iseq->len);
              dev_dbg(dev, "iseq %02x len=%d -> %d\n", iseq->dcs, iseq->len, ret);
          }
@@ -17,7 +179,7 @@ display-on / sleep-exit writes.
          if (iseq->wait) {
              msleep(iseq->wait);
          }
-@@ -407,6 +412,8 @@
+@@ -407,6 +514,8 @@
      if (ret < 0)
          dev_err(ctx->dev, "failed to enter sleep mode: %d\n", ret);
  
@@ -26,7 +188,65 @@ display-on / sleep-exit writes.
      if (ctx->enable_gpio) { gpiod_set_value_cansleep(ctx->enable_gpio, 0); }
      gpiod_set_value_cansleep(ctx->reset_gpio, 1);
  
-@@ -455,16 +462,18 @@
+@@ -416,6 +525,48 @@
+     ctx->prepared = false;
+ 
+     return 0;
++}
++
++static void generic_panel_select_variant(struct generic_panel *ctx)
++{
++    static const u8 regs[3] = { 0xda, 0xdb, 0xdc };
++    struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
++    struct generic_panel_variant *v;
++    u8 id[3] = { 0 };
++    int r[3];
++    int i;
++
++    for (i = 0; i < 3; i++)
++        r[i] = mipi_dsi_dcs_read(dsi, regs[i], &id[i], 1);
++
++    dev_info(ctx->dev, "DSI panel ID: da=%02x(%d) db=%02x(%d) dc=%02x(%d)\n",
++             id[0], r[0], id[1], r[1], id[2], r[2]);
++
++    for (v = ctx->variants; v; v = v->next) {
++        bool matched = true;
++        bool checked = false;
++
++        for (i = 0; i < 3; i++) {
++            if (v->match_id[i] > 0xff)
++                continue;
++            checked = true;
++            if (r[i] < 1 || id[i] != (u8)v->match_id[i]) {
++                matched = false;
++                break;
++            }
++        }
++        if (checked && matched) {
++            ctx->iseq = v->iseq;
++            dev_info(ctx->dev, "Selected DSI panel variant: %s\n", v->name);
++            gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++            msleep(ctx->delays.reset);
++            gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++            msleep(ctx->delays.init);
++            return;
++        }
++    }
++
++    dev_warn(ctx->dev, "No matching DSI panel variant, using default sequence\n");
+ }
+ 
+ static int generic_panel_prepare(struct drm_panel *panel)
+@@ -449,28 +600,34 @@
+ 
+     msleep(ctx->delays.init);
+ 
++    if (ctx->variants && !ctx->variant_probed)
++        generic_panel_select_variant(ctx);
++
+     ret = generic_panel_init_sequence(ctx);
+     if (ret < 0) {
+         dev_err(ctx->dev, "Panel init sequence failed: %d\n", ret);
          goto disable_iovcc;
      }
  
@@ -54,3 +274,10 @@ display-on / sleep-exit writes.
      }
  
      msleep(ctx->delays.enable);
+ 
+     //msleep(ctx->delays.ready);
+ 
++    ctx->variant_probed = true;
+     ctx->prepared = true;
+ 
+     return 0;

@@ -38,12 +38,50 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, panel, "compatible") == "rocknix,generic-dsi"
     assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
     lines = _decode_panel_lines(dtb, fdt, panel)
-    assert lines[:2] == [
-        "G size=81,61 delays=10,10,50,20,20 format=rgb888 lanes=4 flags=0xa03",
+    assert lines == [
+        "G size=81,61 delays=20,20,120,20,20 format=rgb888 lanes=4 flags=0xa03",
         "M clock=57000 horizontal=1024,120,10,30 vertical=768,21,4,7 default=1",
-    ], lines[:2]
-    assert len(lines[2:]) == 70, f"unexpected DCS init length: {len(lines[2:])}"
-    assert _dcs_stream_sha256(lines[2:]) == "099e956e6dca9c06b48e1c9c75d616e7da901282f5ca0991d8232206903c2834"
+    ], lines
+
+    # Multi-panel MIPI DSI variants probed at runtime via DCS 0xda/0xdb/0xdc.
+    expected_variants = {
+        "panel-gh7003": (
+            ["112", "3", "10"],
+            165,
+            "f0546a8cf3c6d2b76b3dffd74783004297d23f840536b086dd6d85d528db5cac",
+        ),
+        "panel-otm1289a": (
+            ["97", "0", "256"],
+            70,
+            "099e956e6dca9c06b48e1c9c75d616e7da901282f5ca0991d8232206903c2834",
+        ),
+        "panel-er68576": (
+            ["232", "133", "118"],
+            27,
+            "d94d87c807e2e4898cb35399dcaa1f8d51aa7d3687002ac8608465db243f8244",
+        ),
+        "panel-st7703": (
+            ["56", "33", "31"],
+            23,
+            "e9e8357796ffc47c2b27755ba234fd717fe9108937028a2d206f7adb8849de05",
+        ),
+        "panel-nv3052": (
+            ["48", "82", "3"],
+            141,
+            "e363cb39b59ef246f6c3a10a2cf26af2f93729db32fc570fe989e6f138e31f79",
+        ),
+        "panel-jd9168": (
+            ["145", "104", "3"],
+            29,
+            "60ffdd8b491dc00a8d05316a58f9f05c13dffd75082aab96b3671f49fc7ff51b",
+        ),
+    }
+    for vname, (match_id, count, sha) in expected_variants.items():
+        vnode = f"{panel}/{vname}"
+        assert fdt(dtb, vnode, "gizlet,match-id", "u").split() == match_id, vname
+        vlines = _decode_panel_lines(dtb, fdt, vnode)
+        assert len(vlines) == count, f"{vname}: unexpected DCS init length {len(vlines)}"
+        assert _dcs_stream_sha256(vlines) == sha, vname
     pwms = fdt(dtb, "/backlight", "pwms", "u").split()
     assert pwms[0] == fdt(dtb, "/soc/pwm@300a000", "phandle", "u"), pwms
     assert pwms[1:] == ["0", "20000", "0"], pwms
@@ -92,11 +130,16 @@ def check(dtb, fdt, check_device_tree):
     routing = fdt(dtb, codec_node, "allwinner,audio-routing", "s").split()
     assert routing == ["Speaker", "LINEOUT", "Headphone", "HPOUT"], routing
 
-    # PMIC (AXP2202 / AXP717) on r_i2c0 with NMI wakeup IRQ for KEY_POWER + battery.
+    # PMIC (AXP2202 / AXP717) on r_i2c0 with NMI wakeup IRQ and real power rails.
     pmic_node = "/soc/i2c@7081400/pmic@34"
     assert fdt(dtb, pmic_node, "reg", "u") == "52"
     assert fdt(dtb, pmic_node, "wakeup-source") == ""
     assert fdt(dtb, pmic_node, "interrupts", "u").split() == ["0", "8"]
+    assert fdt(dtb, f"{pmic_node}/regulators/cldo4", "regulator-name") == "vcc-lcd"
+    assert fdt(dtb, f"{pmic_node}/regulators/cldo1", "regulator-name") == "vcc-1v8"
+    assert fdt(dtb, f"{pmic_node}/regulators/cldo3", "regulator-name") == "vcc-3v3"
+    assert fdt(dtb, f"{pmic_node}/regulators/bldo1", "regulator-name") == "vcc-wifi"
+    assert fdt(dtb, "/soc/mmc@4022000", "max-frequency", "u") == "50000000"
 
     check_device_tree(dtb, {
         "properties": [
@@ -140,7 +183,14 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/dsi@6504000", "pinctrl-0", "/soc/pinctrl@300b000/dsi-4lane-pins"],
             ["/soc/pwm@300a000", "pinctrl-0", "/soc/pinctrl@300b000/pwm0-pd23-pin"],
             ["/soc/i2c@5002c00", "pinctrl-0", "/soc/pinctrl@300b000/i2c3-pe-pins"],
+            ["/soc/dsi@6504000", "vcc-dsi-supply", "/soc/i2c@7081400/pmic@34/regulators/cldo1"],
+            ["/soc/dsi@6504000/panel@0", "vdd-supply", "/soc/i2c@7081400/pmic@34/regulators/cldo4"],
+            ["/soc/dsi@6504000/panel@0", "iovcc-supply", "/soc/i2c@7081400/pmic@34/regulators/cldo1"],
             ["/soc/dsi@6504000/panel@0", "backlight", "/backlight"],
+            ["/soc/mmc@4020000", "vmmc-supply", "/soc/i2c@7081400/pmic@34/regulators/cldo3"],
+            ["/soc/mmc@4021000", "vmmc-supply", "/soc/i2c@7081400/pmic@34/regulators/bldo1"],
+            ["/soc/mmc@4022000", "vmmc-supply", "/soc/i2c@7081400/pmic@34/regulators/cldo3"],
+            ["/soc/mmc@4022000", "vqmmc-supply", "/soc/i2c@7081400/pmic@34/regulators/cldo1"],
             ["/trimui-joypad", "pinctrl-0", "/soc/pinctrl@300b000/gamepad-keys-pins"],
             ["/trimui-joypad", "trimui,left-stick", "/soc/i2c@5002c00/joystick@29"],
             ["/trimui-joypad", "trimui,right-stick", "/soc/i2c@5002c00/joystick@28"],

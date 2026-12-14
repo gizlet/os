@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 /*
  * Device tree for the TRIMUI Brick Pro (TG4040 / Allwinner A133P).
- * Hardware parameters and OTM1289A panel timings/DCS init sequence extracted
- * from the official TG4040 v1.1.1 firmware image.
+ * Hardware parameters, AXP2202/AXP717 power tree, and multi-panel MIPI DSI
+ * init sequences extracted from TG4040 v1.1.1/v1.1.2 firmware and live hardware.
  */
 
 /dts-v1/;
@@ -51,7 +51,7 @@
 		compatible = "pwm-backlight";
 		pwms = <&pwm 0 20000 0>;
 		enable-gpios = <&pio 7 11 GPIO_ACTIVE_HIGH>; /* PH11 */
-		power-supply = <&reg_vcc3v3>;
+		power-supply = <&reg_cldo3>;
 		brightness-levels = <0 4 8 16 32 64 96 128 160 192 224 255>;
 		default-brightness-level = <8>;
 	};
@@ -235,21 +235,12 @@
 		enable-gpios = <&pio 7 3 GPIO_ACTIVE_HIGH>; /* PH3 */
 	};
 
-	/* AXP2202 OTP-enabled rails stay powered from cold boot. */
-	reg_vcc3v3: regulator-vcc3v3 {
+	/* System battery / USB VSYS bus feeding the AXP2202 (AXP717) PMIC. */
+	reg_vsys: regulator-vsys {
 		compatible = "regulator-fixed";
-		regulator-name = "vcc-3v3";
-		regulator-min-microvolt = <3300000>;
-		regulator-max-microvolt = <3300000>;
-		regulator-always-on;
-		regulator-boot-on;
-	};
-
-	reg_vcc1v8: regulator-vcc1v8 {
-		compatible = "regulator-fixed";
-		regulator-name = "vcc-1v8";
-		regulator-min-microvolt = <1800000>;
-		regulator-max-microvolt = <1800000>;
+		regulator-name = "vsys-3v8";
+		regulator-min-microvolt = <3800000>;
+		regulator-max-microvolt = <3800000>;
 		regulator-always-on;
 		regulator-boot-on;
 	};
@@ -370,7 +361,7 @@
 		resets = <&ccu RST_BUS_MIPI_DSI>;
 		phys = <&dphy>;
 		phy-names = "dphy";
-		vcc-dsi-supply = <&reg_vcc1v8>;
+		vcc-dsi-supply = <&reg_cldo1>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&dsi_4lane_pins>;
 		#address-cells = <1>;
@@ -387,31 +378,142 @@
 			compatible = "rocknix,generic-dsi";
 			reg = <0>;
 			reset-gpios = <&pio 3 22 GPIO_ACTIVE_LOW>; /* PD22 */
-			vdd-supply = <&reg_vcc3v3>;
-			iovcc-supply = <&reg_vcc1v8>;
+			vdd-supply = <&reg_cldo4>;
+			iovcc-supply = <&reg_cldo1>;
 			backlight = <&backlight>;
 			gizlet,full-panel-init;
 			panel_description =
-				"G size=81,61 delays=10,10,50,20,20 format=rgb888 lanes=4 flags=0xa03",
-				"M clock=57000 horizontal=1024,120,10,30 vertical=768,21,4,7 default=1",
-				"I seq=0000", "I seq=ff128901", "I seq=0080", "I seq=ff1289",
-				"I seq=0090", "I seq=ffb0", "I seq=0080", "I seq=c04a00101096016840",
-				"I seq=0090", "I seq=c03b0109", "I seq=008c", "I seq=c000",
-				"I seq=0080", "I seq=c133", "I seq=0085", "I seq=c50a0a46",
-				"I seq=0000", "I seq=d82727", "I seq=0001", "I seq=d977",
-				"I seq=0084", "I seq=c402", "I seq=0093", "I seq=c404",
-				"I seq=0096", "I seq=f5e7", "I seq=00a0", "I seq=f54a",
-				"I seq=008a", "I seq=c011", "I seq=0083", "I seq=f581",
-				"I seq=0090", "I seq=c49605", "I seq=0080", "I seq=cb141414141400000000000000000000",
-				"I seq=0090", "I seq=cbfcfcfc00141414", "I seq=0080", "I seq=cc020a0c0e10000000000000000000",
-				"I seq=0090", "I seq=cc000000001e1d0601090b0d0f000000", "I seq=00a0", "I seq=cc000000000000000000001e1d05",
-				"I seq=00b0", "I seq=cc050f0d0b09000000000000000000", "I seq=00c0", "I seq=cc000000001d1e0106100e0c0a000000",
-				"I seq=00d0", "I seq=cc000000000000000000001d1e02", "I seq=0080", "I seq=ce870310860000",
-				"I seq=0090", "I seq=ce34ff10050000000000", "I seq=00a0", "I seq=ce308388002000828700818600808500",
-				"I seq=00b0", "I seq=ce300084002000018300028200038100", "I seq=00e0", "I seq=ce0a04fc00000a04fc",
-				"I seq=00f0", "I seq=ce012001010000", "I seq=0000", "I seq=e1001626374765647d7662695038211300",
-				"I seq=0000", "I seq=e2001626374765647d7662695038211300", "I seq=0000", "I seq=ffffffff",
-				"I seq=11 wait=32", "I seq=29 wait=78";
+				"G size=81,61 delays=20,20,120,20,20 format=rgb888 lanes=4 flags=0xa03",
+				"M clock=57000 horizontal=1024,120,10,30 vertical=768,21,4,7 default=1";
+
+			/* GH7003 (Brick Pro v1.1.2 production panel) */
+			panel-gh7003 {
+				gizlet,match-id = <0x70 0x03 0x0a>;
+				panel_description =
+					"I seq=ee01", "I seq=ea07", "I seq=eb12", "I seq=0a5f", "I seq=1735", "I seq=1d44",
+					"I seq=2101", "I seq=2828", "I seq=2919", "I seq=2a63", "I seq=2b2f", "I seq=2ccf", "I seq=2d33",
+					"I seq=ee02", "I seq=399f", "I seq=0000", "I seq=010c", "I seq=0212", "I seq=0305", "I seq=040f",
+					"I seq=0537", "I seq=060e", "I seq=0712", "I seq=0814", "I seq=090e", "I seq=0a11", "I seq=0b58",
+					"I seq=0c13", "I seq=0d18", "I seq=0e3a", "I seq=0f3d", "I seq=103f", "I seq=200d", "I seq=210e",
+					"I seq=2212", "I seq=2305", "I seq=2409", "I seq=2531", "I seq=260a", "I seq=270c", "I seq=280c",
+					"I seq=290e", "I seq=2a11", "I seq=2b58", "I seq=2c13", "I seq=2d18", "I seq=2e3a", "I seq=2f3d",
+					"I seq=303f", "I seq=ee04", "I seq=0004", "I seq=0101", "I seq=0280", "I seq=0304", "I seq=0400",
+					"I seq=0607", "I seq=0705", "I seq=0812", "I seq=090a", "I seq=0a1e", "I seq=0b00", "I seq=2040",
+					"I seq=2280", "I seq=2408", "I seq=2a00", "I seq=301f", "I seq=4080", "I seq=4155", "I seq=ee05",
+					"I seq=0000", "I seq=0108", "I seq=0205", "I seq=0305", "I seq=0704", "I seq=080c", "I seq=0900",
+					"I seq=0a1f", "I seq=0b35", "I seq=0c66", "I seq=1009", "I seq=110f", "I seq=1205", "I seq=1305",
+					"I seq=1919", "I seq=1af6", "I seq=4055", "I seq=4100", "I seq=4303", "I seq=4401", "I seq=4581",
+					"I seq=4605", "I seq=ee06", "I seq=0045", "I seq=0201", "I seq=0488", "I seq=06cd", "I seq=08ef",
+					"I seq=09cd", "I seq=0aab", "I seq=0b89", "I seq=0c67", "I seq=0d45", "I seq=0e23", "I seq=0f01",
+					"I seq=ee07", "I seq=003c", "I seq=013c", "I seq=023c", "I seq=033c", "I seq=043c", "I seq=053c",
+					"I seq=060c", "I seq=073c", "I seq=0805", "I seq=0901", "I seq=0a1f", "I seq=0b1d", "I seq=0c1b",
+					"I seq=0d19", "I seq=0e17", "I seq=0f15", "I seq=1013", "I seq=1111", "I seq=1208", "I seq=133c",
+					"I seq=143c", "I seq=150d", "I seq=203c", "I seq=213c", "I seq=223c", "I seq=233c", "I seq=243c",
+					"I seq=253c", "I seq=260c", "I seq=273c", "I seq=2804", "I seq=2900", "I seq=2a1e", "I seq=2b1c",
+					"I seq=2c1a", "I seq=2d18", "I seq=2e16", "I seq=2f14", "I seq=3012", "I seq=3110", "I seq=3208",
+					"I seq=333c", "I seq=343c", "I seq=350d", "I seq=ee08", "I seq=1000", "I seq=12da", "I seq=13db",
+					"I seq=1410", "I seq=2269", "I seq=ee0f", "I seq=0001", "I seq=0110", "I seq=ee00", "I seq=ea00",
+					"I seq=eb00", "I seq=3642", "I seq=3500", "I seq=11 wait=fa", "I seq=29 wait=fa";
+			};
+
+			/* OTM1289A (da=0x61, db=0x00) */
+			panel-otm1289a {
+				gizlet,match-id = <0x61 0x00 0x100>;
+				panel_description =
+					"I seq=0000", "I seq=ff128901", "I seq=0080", "I seq=ff1289", "I seq=0090", "I seq=ffb0",
+					"I seq=0080", "I seq=c04a00101096016840", "I seq=0090", "I seq=c03b0109", "I seq=008c",
+					"I seq=c000", "I seq=0080", "I seq=c133", "I seq=0085", "I seq=c50a0a46", "I seq=0000",
+					"I seq=d82727", "I seq=0001", "I seq=d977", "I seq=0084", "I seq=c402", "I seq=0093",
+					"I seq=c404", "I seq=0096", "I seq=f5e7", "I seq=00a0", "I seq=f54a", "I seq=008a", "I seq=c011",
+					"I seq=0083", "I seq=f581", "I seq=0090", "I seq=c49605", "I seq=0080",
+					"I seq=cb141414141400000000000000000000", "I seq=0090", "I seq=cbfcfcfc00141414", "I seq=0080",
+					"I seq=cc020a0c0e10000000000000000000", "I seq=0090", "I seq=cc000000001e1d0601090b0d0f000000",
+					"I seq=00a0", "I seq=cc000000000000000000001e1d05", "I seq=00b0",
+					"I seq=cc050f0d0b09000000000000000000", "I seq=00c0", "I seq=cc000000001d1e0106100e0c0a000000",
+					"I seq=00d0", "I seq=cc000000000000000000001d1e02", "I seq=0080", "I seq=ce870310860000",
+					"I seq=0090", "I seq=ce34ff10050000000000", "I seq=00a0",
+					"I seq=ce308388002000828700818600808500", "I seq=00b0", "I seq=ce300084002000018300028200038100",
+					"I seq=00e0", "I seq=ce0a04fc00000a04fc", "I seq=00f0", "I seq=ce012001010000", "I seq=0000",
+					"I seq=e1001626374765647d7662695038211300", "I seq=0000",
+					"I seq=e2001626374765647d7662695038211300", "I seq=0000", "I seq=ffffffff", "I seq=11 wait=32",
+					"I seq=29 wait=78";
+			};
+
+			/* ER68576 */
+			panel-er68576 {
+				gizlet,match-id = <0xe8 0x85 0x76>;
+				panel_description =
+					"I seq=3614", "I seq=e0abba", "I seq=e1baab", "I seq=b1100147ff", "I seq=b2090e01505014",
+					"I seq=b356d200", "I seq=b47a6004", "I seq=b6be000010001000", "I seq=b805122949480000",
+					"I seq=b97c6a5e524f4145314c4c4c6753584d48351d067c6a5e524f4145314c4c4c6753584d48351d06",
+					"I seq=c05432234533333333100490040f0000c0", "I seq=c132940287100490045400",
+					"I seq=c2730908890811223344821800", "I seq=c38b4913110f0d00000002020202020202020205070202",
+					"I seq=c40a0812100e0c00000002020202020002020204060202", "I seq=c5e88576", "I seq=c62a2a",
+					"I seq=c8210032404416", "I seq=cacb43", "I seq=cd0e323220196b06b3", "I seq=d2e32b3800",
+					"I seq=d40001000e04440810104f00", "I seq=e60001ffffffffffff", "I seq=f032052000ff", "I seq=f300",
+					"I seq=11 wait=32", "I seq=29 wait=78";
+			};
+
+			/* ST7703 */
+			panel-st7703 {
+				gizlet,match-id = <0x38 0x21 0x1f>;
+				panel_description =
+					"I seq=b9f11287", "I seq=b2400378", "I seq=b31010282803ff00000000", "I seq=b480",
+					"I seq=b50a0a", "I seq=b67979", "I seq=b82622f013",
+					"I seq=ba338105f90e0e2000000000000000442500910a0000014f01000037", "I seq=bc47",
+					"I seq=bf0210008004", "I seq=c0737350500000127300", "I seq=c12500323277e4f7f7cccc7f7f1111000032",
+					"I seq=c710000a0000000000edc700a5", "I seq=c810401e03", "I seq=cc0b",
+					"I seq=e001171c323f3f4c3f070d0e11141113101301171c323f3f4c3f070d0e111411131013",
+					"I seq=e111119100000000", "I seq=e307070b0b0b0b00000000ff84c010",
+					"I seq=e9c810080000802812312337868028472a00000c00000000000c00000088204602888888888888ff88315713888888888888ff00000001000000",
+					"I seq=ea001a000000000000000000008f133175888888888888f88f022064888888888888f8000000016700000000000000000000000000000000000000000000",
+					"I seq=efffff01", "I seq=11 wait=fa", "I seq=29 wait=32";
+			};
+
+			/* NV3052 */
+			panel-nv3052 {
+				gizlet,match-id = <0x30 0x52 0x03>;
+				panel_description =
+					"I seq=ff30", "I seq=ff52", "I seq=ff01", "I seq=e300", "I seq=250a", "I seq=285f",
+					"I seq=29c4", "I seq=3058", "I seq=3774", "I seq=387f", "I seq=3977", "I seq=4400", "I seq=497c",
+					"I seq=59fe", "I seq=5c00", "I seq=a055", "I seq=a150", "I seq=a358", "I seq=a49c", "I seq=a702",
+					"I seq=a801", "I seq=a921", "I seq=aafc", "I seq=ab28", "I seq=ac06", "I seq=ad06", "I seq=ae06",
+					"I seq=af03", "I seq=b008", "I seq=b126", "I seq=b228", "I seq=b328", "I seq=b403", "I seq=b508",
+					"I seq=b626", "I seq=b708", "I seq=b826", "I seq=c000", "I seq=c100", "I seq=c200", "I seq=2c22",
+					"I seq=ff30", "I seq=ff52", "I seq=ff02", "I seq=b537", "I seq=b100", "I seq=b200", "I seq=b326",
+					"I seq=b42b", "I seq=b002", "I seq=b600", "I seq=b722", "I seq=b801", "I seq=b900", "I seq=ba05",
+					"I seq=bb05", "I seq=bc09", "I seq=bd0e", "I seq=be17", "I seq=bf0f", "I seq=c016", "I seq=c100",
+					"I seq=d532", "I seq=d108", "I seq=d200", "I seq=d32e", "I seq=d42f", "I seq=d005", "I seq=d600",
+					"I seq=d72a", "I seq=d80b", "I seq=d900", "I seq=da0d", "I seq=db0b", "I seq=dc0d", "I seq=dd12",
+					"I seq=de19", "I seq=df11", "I seq=e018", "I seq=e104", "I seq=ff30", "I seq=ff52", "I seq=ff03",
+					"I seq=0883", "I seq=0984", "I seq=2703", "I seq=2a01", "I seq=2b00", "I seq=3451", "I seq=3576",
+					"I seq=3608", "I seq=3713", "I seq=4082", "I seq=4183", "I seq=4280", "I seq=4381", "I seq=4444",
+					"I seq=45fb", "I seq=46fa", "I seq=4744", "I seq=48fd", "I seq=49fc", "I seq=5002", "I seq=5101",
+					"I seq=5204", "I seq=5303", "I seq=5454", "I seq=5500", "I seq=56fe", "I seq=5802", "I seq=5901",
+					"I seq=7e01", "I seq=800e", "I seq=810f", "I seq=820c", "I seq=830d", "I seq=8404", "I seq=8505",
+					"I seq=8606", "I seq=8707", "I seq=8800", "I seq=8f02", "I seq=960e", "I seq=970f", "I seq=980c",
+					"I seq=990d", "I seq=9a04", "I seq=9b05", "I seq=9c06", "I seq=9d07", "I seq=9e00", "I seq=a502",
+					"I seq=e002", "I seq=e152", "I seq=ff30", "I seq=ff52", "I seq=ff00", "I seq=3602", "I seq=532c",
+					"I seq=11 wait=dc", "I seq=29 wait=78";
+			};
+
+			/* JD9168 */
+			panel-jd9168 {
+				gizlet,match-id = <0x91 0x68 0x03>;
+				panel_description =
+					"I seq=df9168f9", "I seq=de00", "I seq=b2007e", "I seq=b3007e", "I seq=c1001000000000",
+					"I seq=bb02240761194444", "I seq=be1af2", "I seq=c310175a175a0505050515153105df",
+					"I seq=c4118000df090614", "I seq=ce0003030303030303030303030303030303030303030f03",
+					"I seq=cf00014001ca01ca01ca", "I seq=d0001f1f1f1f1f1f1f1f1f1f03010507090b1e151f1f151f",
+					"I seq=d1001f1f1f1f1f1f1f1f1f1f02000406080a1e151f1f151f",
+					"I seq=d2001f1f1f1f1f1f1f1f1f1f00020a0806041f151f1f151e",
+					"I seq=d3001f1f1f1f1f1f1f1f1f1f01030b0907051f151f1f151e",
+					"I seq=d43000000400060000000000030300110001c0040101118001c00501010000000400061802e3",
+					"I seq=d56873000808000300", "I seq=b700d80000d800",
+					"I seq=c87f695a4e4a3b402a4443446351594c483a280f7f695a4e4a3b402a4443446351594c483a280f",
+					"I seq=de02", "I seq=bb005b5c41", "I seq=b5005a0a", "I seq=c622", "I seq=d712", "I seq=cc150435",
+					"I seq=de00", "I seq=3500", "I seq=11 wait=78", "I seq=29 wait=32";
+			};
 		};
 	};
 
@@ -535,15 +637,15 @@
 };
 
 &mmc0 {
-	vmmc-supply = <&reg_vcc3v3>;
+	vmmc-supply = <&reg_cldo3>;
 	cd-gpios = <&pio 5 6 GPIO_ACTIVE_LOW>; /* PF6 */
 	bus-width = <4>;
 	status = "okay";
 };
 
 &mmc1 {
-	vmmc-supply = <&reg_vcc3v3>;
-	vqmmc-supply = <&reg_vcc3v3>;
+	vmmc-supply = <&reg_bldo1>;
+	vqmmc-supply = <&reg_bldo1>;
 	mmc-pwrseq = <&wifi_pwrseq>;
 	bus-width = <4>;
 	non-removable;
@@ -551,13 +653,13 @@
 };
 
 &mmc2 {
-	vmmc-supply = <&reg_vcc3v3>;
-	vqmmc-supply = <&reg_vcc1v8>;
+	vmmc-supply = <&reg_cldo3>;
+	vqmmc-supply = <&reg_cldo1>;
 	cap-mmc-hw-reset;
 	non-removable;
 	bus-width = <8>;
+	max-frequency = <50000000>;
 	mmc-ddr-1_8v;
-	mmc-hs200-1_8v;
 	status = "okay";
 };
 
@@ -570,13 +672,13 @@
 };
 
 &pio {
-	vcc-pb-supply = <&reg_vcc3v3>;
-	vcc-pc-supply = <&reg_vcc1v8>;
-	vcc-pd-supply = <&reg_vcc3v3>;
-	vcc-pe-supply = <&reg_vcc3v3>;
-	vcc-pf-supply = <&reg_vcc3v3>;
-	vcc-pg-supply = <&reg_vcc3v3>;
-	vcc-ph-supply = <&reg_vcc3v3>;
+	vcc-pb-supply = <&reg_cldo3>;
+	vcc-pc-supply = <&reg_cldo1>;
+	vcc-pd-supply = <&reg_cldo3>;
+	vcc-pe-supply = <&reg_cldo3>;
+	vcc-pf-supply = <&reg_cldo3>;
+	vcc-pg-supply = <&reg_cldo3>;
+	vcc-ph-supply = <&reg_cldo3>;
 
 	dsi_4lane_pins: dsi-4lane-pins {
 		pins = "PD0", "PD1", "PD2", "PD3", "PD4",
@@ -634,10 +736,11 @@
 	status = "okay";
 
 	/*
-	 * Brick Pro's AXP2202 PMIC is register-compatible with mainline AXP717
-	 * for PEK power-key, IRQ, ADC, battery, and USB power supply. Regulator
-	 * subnodes are intentionally omitted (and CONFIG_REGULATOR_AXP20X is
-	 * disabled) so the PMIC's OTP voltage rails remain untouched.
+	 * Brick Pro's AXP2202 PMIC shares bit-for-bit identical regulator,
+	 * PEK, IRQ, ADC, battery, and USB power registers with mainline AXP717
+	 * (verified against TG4040 v1.1.2 U-Boot and live hardware dump).
+	 * CLDO4 (3.3 V LCD VDD) and BLDO1 (3.3 V Wi-Fi/BT) are not OTP boot-on
+	 * and must be enabled via the PMIC regulator driver.
 	 */
 	axp717: pmic@34 {
 		compatible = "x-powers,axp717";
@@ -647,6 +750,14 @@
 		interrupt-parent = <&r_intc>;
 		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
 		wakeup-source;
+
+		vin1-supply = <&reg_vsys>;
+		vin2-supply = <&reg_vsys>;
+		vin3-supply = <&reg_vsys>;
+		vin4-supply = <&reg_vsys>;
+		aldoin-supply = <&reg_vsys>;
+		bldoin-supply = <&reg_vsys>;
+		cldoin-supply = <&reg_vsys>;
 
 		axp_adc: adc {
 			compatible = "x-powers,axp717-adc";
@@ -661,6 +772,109 @@
 		usb_power: usb-power {
 			compatible = "x-powers,axp717-usb-power-supply";
 			input-current-limit-microamp = <1500000>;
+		};
+
+		regulators {
+			reg_dcdc1: dcdc1 {
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <940000>;
+				regulator-max-microvolt = <940000>;
+				regulator-name = "vdd-sys";
+			};
+
+			reg_dcdc2: dcdc2 {
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <900000>;
+				regulator-max-microvolt = <900000>;
+				regulator-name = "vdd-gpu";
+			};
+
+			reg_dcdc3: dcdc3 {
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <1200000>;
+				regulator-name = "vdd-dram";
+			};
+
+			reg_aldo2: aldo2 {
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <3500000>;
+				regulator-max-microvolt = <3500000>;
+				regulator-name = "vcc-i2c-joy";
+			};
+
+			reg_aldo3: aldo3 {
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-name = "vcc-3v3-aldo3";
+			};
+
+			reg_aldo4: aldo4 {
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-name = "avcc-codec";
+			};
+
+			reg_bldo1: bldo1 {
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-name = "vcc-wifi";
+			};
+
+			reg_bldo2: bldo2 {
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-name = "vcc-1v8-bldo2";
+			};
+
+			reg_bldo3: bldo3 {
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-name = "vcc-3v3-bldo3";
+			};
+
+			reg_cldo1: cldo1 {
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-name = "vcc-1v8";
+			};
+
+			reg_cldo3: cldo3 {
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-name = "vcc-3v3";
+			};
+
+			reg_cldo4: cldo4 {
+				regulator-boot-on;
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-name = "vcc-lcd";
+			};
+
+			reg_cpusldo: cpusldo {
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <900000>;
+				regulator-max-microvolt = <900000>;
+				regulator-name = "vdd-cpus";
+			};
 		};
 	};
 };
