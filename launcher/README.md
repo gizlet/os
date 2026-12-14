@@ -224,6 +224,8 @@ See [Activating a new build](../runtime/README.md#activating-a-new-build) for ru
 
 ## Store
 
+Each native Store package can be up to 2 GiB, including each runtime dependency. Older launchers reject packages larger than 1 GiB. Update the OS first when installing a larger title.
+
 The Store installs from [gizlet.io](https://gizlet.io) without an account, through its public API, with `curl` like system updates. Its lists and search show compatible apps and services. A short link ID (`rocket`, `gizlet.io/rocket`), a GitHub repository or a hosted gizlet's key also lets you install an unlisted app or service.
 
 A gizlet's key is its GitHub repository, `github.com/<owner>/<repo>`, or for a hosted gizlet, which its developer publishes by uploading packages to gizlet.io rather than through GitHub Releases, `gizlet.io/<owner>/<slug>` (an account's handle and a lower-case slug). The key names the gizlet, not a site: on a mirror the device asks the mirror's API about `gizlet.io/...` too. The lists and search ask for `hosted=1`, since gizlet.io leaves hosted gizlets out of the lists of launchers that cannot install them, and the gizlet's details show its owner and name for either kind. A package downloads into `/data/device/store/downloads`, resumes after a dropped connection, must match the size and SHA-256 the API named, and installs like `gizlet install`. Updates are only ever installed when asked for. [Store](src/store.rs)
