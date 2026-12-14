@@ -109,6 +109,24 @@ pub fn select_playback_control(names: &[String]) -> Option<usize> {
     if names.is_empty() {
         return None;
     }
+    // Universal master controls always win when present (e.g. RK817 Master,
+    // USB DAC PCM/Playback).
+    for pref in ["Master", "Playback", "PCM"] {
+        if let Some(idx) = names.iter().position(|n| n == pref) {
+            return Some(idx);
+        }
+    }
+    // On codecs with separate output-stage gains fed by a shared upstream DAC
+    // (such as Allwinner A100/A133 exposing DAC + Line Out + Headphone), adjust
+    // the shared DAC attenuation so volume keys control both speaker and
+    // headphone outputs rather than only Headphone.
+    let has_split_outputs = names.iter().any(|n| n == "Headphone")
+        && names.iter().any(|n| matches!(n.as_str(), "Line Out" | "Speaker"));
+    if has_split_outputs {
+        if let Some(idx) = names.iter().position(|n| n == "DAC") {
+            return Some(idx);
+        }
+    }
     for pref in PREFERRED_CONTROLS {
         if let Some(idx) = names.iter().position(|n| n == pref) {
             return Some(idx);
@@ -1234,5 +1252,45 @@ Simple mixer control 'Mic',0
         );
         assert_eq!(initial_usb_softvol_level(false, None), Some(0.7));
         assert_eq!(initial_usb_softvol_level(true, None), None);
+    }
+
+    #[test]
+    fn selects_shared_dac_control_on_a133_codec() {
+        // Exact playback controls exposed by sun50i-a100-codec (Brick Pro):
+        // DAC is the shared upstream attenuation feeding both LINEOUT (speaker)
+        // and HPOUT (headphone), so it must beat Headphone and Line Out.
+        let a133_scontents = "\
+Simple mixer control 'Headphone',0
+  Capabilities: pvolume pvolume-joined pswitch pswitch-joined
+  Playback channels: Mono
+  Limits: Playback 0 - 7
+Simple mixer control 'Line Out',0
+  Capabilities: pvolume pvolume-joined pswitch
+  Playback channels: Front Left - Front Right
+  Limits: Playback 0 - 31
+Simple mixer control 'Speaker',0
+  Capabilities: pswitch pswitch-joined
+  Playback channels: Mono
+Simple mixer control 'DAC',0
+  Capabilities: pvolume pvolume-joined
+  Playback channels: Mono
+  Limits: Playback 0 - 63
+";
+        let controls = parse_amixer_playback_volume_controls(a133_scontents);
+        assert_eq!(controls, vec!["Headphone", "Line Out", "DAC"]);
+        let selected = select_playback_control(&controls).expect("select A133 volume control");
+        assert_eq!(controls[selected], "DAC");
+
+        // H700 (sun50i-h616-codec: DAC + Line Out) also selects DAC.
+        let h700 = vec!["Line Out".into(), "DAC".into()];
+        assert_eq!(select_playback_control(&h700), Some(1));
+
+        // RK817 (Master + Headphone + Line Out + DAC) still prefers Master.
+        let rk817 = vec!["Headphone".into(), "Line Out".into(), "DAC".into(), "Master".into()];
+        assert_eq!(select_playback_control(&rk817), Some(3));
+
+        // Single-output USB Headphone + DAC still prefers Headphone when no Line Out/Speaker exists.
+        let usb_hp = vec!["DAC".into(), "Headphone".into()];
+        assert_eq!(select_playback_control(&usb_hp), Some(1));
     }
 }

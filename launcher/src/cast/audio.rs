@@ -717,7 +717,6 @@ fn bracket_num(out: &str, suffix: &str) -> Option<f32> {
 
 #[cfg(target_os = "linux")]
 fn detect_hardware_mixer() -> Option<(String, String, Option<(f32, f32)>)> {
-    const PREFERRED: [&str; 6] = ["Master", "Playback", "PCM", "Speaker", "Headphone", "DAC"];
     let cards = fs::read_to_string("/proc/asound/cards").ok()?;
     let card = cards
         .lines()
@@ -730,17 +729,13 @@ fn detect_hardware_mixer() -> Option<(String, String, Option<(f32, f32)>)> {
             first.bytes().all(|b| b.is_ascii_digit()).then(|| first.to_string())
         })
         .unwrap_or_else(|| "0".to_string());
-    let out = Command::new("amixer").args(["-c", &card, "scontrols"]).output().ok()?;
+    let out = Command::new("amixer").args(["-c", &card, "scontents"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let list = String::from_utf8_lossy(&out.stdout);
-    let names: Vec<String> = list.lines().filter_map(|l| l.split('\'').nth(1).map(String::from)).collect();
-    let control = PREFERRED
-        .iter()
-        .find_map(|p| names.iter().find(|n| n.as_str() == *p))
-        .or_else(|| names.first())?
-        .clone();
+    let names = crate::audio_volume::parse_amixer_playback_volume_controls(&list);
+    let control = crate::audio_volume::select_playback_control(&names).map(|i| names[i].clone())?;
     let curve = [format!("name={control} Playback Volume"), format!("name={control} Volume")]
         .iter()
         .find_map(|id| {
