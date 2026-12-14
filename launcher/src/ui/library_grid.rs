@@ -338,7 +338,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         } else if count > GRID_PAGE_SIZE {
             hints.push(("L/R", app.t(T::ChangePage)));
         }
-        if !available_tags.is_empty() {
+        if count > 0 || !available_tags.is_empty() || active_tag.is_some() {
             hints.push(("X", app.t(T::Tags)));
         }
         if count > 0 {
@@ -516,6 +516,19 @@ fn draw_tag_drawer(
         let fitted = p.fit(label, max_label_w, 19.0, weight);
         p.text_mid(&fitted, text_x, rcy, 19.0, weight, fg);
     }
+    if tags.is_empty() {
+        let note_y = list_top + DRAWER_ROW_STRIDE + 16.0;
+        let rx = drawer_x + pad_x;
+        if app.store.checking {
+            icons::spinner(p, rx + 12.0, note_y + 10.0, 9.0, 2.5, pal.primary);
+            let label = p.fit(app.t(T::SyncingTags), (inner_w - 30.0).max(40.0), 17.0, Weight::Regular);
+            p.text_mid(&label, rx + 30.0, note_y + 10.0, 17.0, Weight::Regular, pal.on_surface_variant);
+        } else {
+            for (i, line) in p.wrap(app.t(T::NoTagsAvailable), (inner_w - 16.0).max(40.0), 17.0, Weight::Regular).iter().take(3).enumerate() {
+                p.text_mid(line, rx + 8.0, note_y + 10.0 + i as f32 * 22.0, 17.0, Weight::Regular, pal.on_surface_variant);
+            }
+        }
+    }
     p.pop_clip();
 
     if max_scroll > 0.0 {
@@ -571,6 +584,8 @@ pub(super) fn prewarm(p: &mut Painter, app: &App) {
         p.prewarm_text(app.t(T::FilterByTag), 24.0, Weight::Display);
         p.prewarm_text(app.t(T::PlatformAll), 19.0, Weight::Regular);
         p.prewarm_text(app.t(T::PlatformAll), 19.0, Weight::Bold);
+        p.prewarm_text(app.t(T::SyncingTags), 17.0, Weight::Regular);
+        p.prewarm_text(app.t(T::NoTagsAvailable), 17.0, Weight::Regular);
         p.prewarm_text("0123456789", 15.0, Weight::Bold);
         for (tag_id, _) in app.available_tags_on(page) {
             if let Some(key) = tag_label(tag_id) {

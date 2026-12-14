@@ -740,6 +740,9 @@ pub struct NeedsUpdateUi {
     pub dismissed: bool,
     /// An update check succeeded this boot.
     checked: bool,
+    /// An update check succeeded in this Launcher process (guards one-time metadata backfill
+    /// across OTA restarts where `updates-checked` was written by an older Launcher).
+    metadata_backfilled: bool,
     /// When this Launcher last started one.
     tried: Option<f64>,
     /// Update All waits for the update check to know the updates.
@@ -2424,9 +2427,14 @@ impl App {
             self.needs_update.shown = true;
             self.needs_update.mark(NEEDS_UPDATE_SHOWN);
         }
-        if self.store.checked && !self.needs_update.checked {
-            self.needs_update.checked = true;
-            self.needs_update.mark(UPDATES_CHECKED);
+        if self.store.checked {
+            if !self.needs_update.checked {
+                self.needs_update.checked = true;
+                self.needs_update.mark(UPDATES_CHECKED);
+            }
+            self.needs_update.metadata_backfilled = true;
+        } else {
+            self.needs_update.metadata_backfilled = false;
         }
         if self.needs_update.queue_when_checked && !self.store.checking {
             self.needs_update.queue_when_checked = false;
@@ -2436,9 +2444,44 @@ impl App {
                 self.toast(self.t(T::StoreOffline));
             }
         }
+        if cfg!(feature = "gizlet-os") && self.should_auto_check_updates(60.0) {
+            self.needs_update.tried = Some(self.time);
+            self.store.check_updates();
+        }
+    }
+
+    /// True when any installed Store package in `origins.json` still lacks `tags` (apps & services)
+    /// or `platform` (apps), e.g. right after upgrading from a Launcher before `v0.12.0`.
+    fn needs_origin_metadata_backfill(&self) -> bool {
+        self.apps.iter().any(|pkg| {
+            pkg.manifest.kind() == apps::Kind::App
+                && self.store.origins.get(pkg.id()).is_some_and(|o| o.tags.is_none() || o.platform.is_none())
+        }) || self.installed_services().iter().any(|svc| {
+            self.store.origins.get(svc.id()).is_some_and(|o| o.tags.is_none())
+        })
+    }
+
+    fn should_auto_check_updates(&self, min_interval: f64) -> bool {
         let online = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.has_network() && !snapshot.simulated);
-        let due = self.needs_update.tried.is_none_or(|tried| self.time - tried >= 60.0);
-        if cfg!(feature = "gizlet-os") && !self.kids && !self.needs_update.checked && !self.store.checking && online && due {
+        let due = self.needs_update.tried.is_none_or(|tried| self.time - tried >= min_interval);
+        let want_check = !self.needs_update.checked
+            || (!self.needs_update.metadata_backfilled && self.needs_origin_metadata_backfill());
+        !self.kids && want_check && !self.store.checking && online && due
+    }
+
+    /// Triggers a background `/v1/updates` backfill when installed Store origins still lack `tags`
+    /// or `platform`, ignoring the per-boot `updates-checked` marker left by older Launchers.
+    fn maybe_backfill_origin_metadata(&mut self, min_interval: f64) {
+        let online = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.has_network() && !snapshot.simulated);
+        let due = self.needs_update.tried.is_none_or(|tried| self.time - tried >= min_interval);
+        if cfg!(feature = "gizlet-os")
+            && !self.kids
+            && !self.needs_update.metadata_backfilled
+            && self.needs_origin_metadata_backfill()
+            && !self.store.checking
+            && online
+            && due
+        {
             self.needs_update.tried = Some(self.time);
             self.store.check_updates();
         }
@@ -4484,6 +4527,7 @@ impl App {
         self.grid_tile = 0;
         self.tag_drawer_open = false;
         self.tag_drawer_focus = 0;
+        self.maybe_backfill_origin_metadata(10.0);
         self.converge_library_filters();
         self.push(Page::Library);
     }
@@ -4493,6 +4537,7 @@ impl App {
         self.tag_drawer_open = false;
         self.tag_drawer_focus = 0;
         self.services.asked = f64::NEG_INFINITY;
+        self.maybe_backfill_origin_metadata(10.0);
         self.converge_library_filters();
         self.push(Page::Services);
     }
@@ -4558,6 +4603,17 @@ impl App {
         }
     }
 
+    /// Effective runtime platform for `package`, preferring Store `Origin.platform` over
+    /// `Manifest.platform` so older packages without manifest platform metadata classify accurately.
+    pub fn package_platform<'a>(&'a self, package: &'a apps::App) -> Option<&'a str> {
+        self.store
+            .origins
+            .get(package.id())
+            .and_then(|o| o.platform.as_deref())
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| package.manifest.platform.as_deref().filter(|p| !p.trim().is_empty()))
+    }
+
     /// Installed platforms for `Page::Library`'s dynamic single-row top bar:
     /// `[All, ...installed]` in canonical [`PlatformFilter::ALL`] order when `>= 2`
     /// distinct platforms are installed; empty (bar hidden) when `< 2`.
@@ -4565,7 +4621,7 @@ impl App {
         let mut present = Vec::new();
         for &plat in &PlatformFilter::ALL[1..] {
             if self.apps.iter().any(|pkg| {
-                pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(pkg.manifest.platform.as_deref())
+                pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(self.package_platform(pkg))
             }) {
                 present.push(plat);
             }
@@ -4629,7 +4685,7 @@ impl App {
             Page::Library => {
                 let plat = self.effective_library_platform();
                 for pkg in &self.apps {
-                    if pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(pkg.manifest.platform.as_deref()) {
+                    if pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(self.package_platform(pkg)) {
                         let mask = self.package_tag_mask(pkg);
                         for (idx, count) in counts.iter_mut().enumerate() {
                             if (mask & (1u32 << idx)) != 0 {
@@ -4666,7 +4722,7 @@ impl App {
                 let plat = self.effective_library_platform();
                 self.apps
                     .iter()
-                    .filter(|pkg| pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(pkg.manifest.platform.as_deref()))
+                    .filter(|pkg| pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(self.package_platform(pkg)))
                     .count()
             }
             Page::Services => self.installed_services().len(),
@@ -4701,11 +4757,12 @@ impl App {
             }
         }
         if self.tag_drawer_open {
-            let tags = self.available_tags_on(self.page());
-            if tags.is_empty() {
+            let page = self.page();
+            if self.platform_pool_count_on(page) == 0 && self.active_tag_on(page).is_none() {
                 self.tag_drawer_open = false;
                 self.tag_drawer_focus = 0;
             } else {
+                let tags = self.available_tags_on(page);
                 self.tag_drawer_focus = self.tag_drawer_focus.min(tags.len());
             }
         }
@@ -4724,7 +4781,7 @@ impl App {
         let apps = self.apps.iter().filter(move |package| {
             page == Page::Library
                 && package.manifest.kind() != apps::Kind::Runtime
-                && plat.is_none_or(|f| f.matches(package.manifest.platform.as_deref()))
+                && plat.is_none_or(|f| f.matches(self.package_platform(package)))
                 && tag_mask.is_none_or(|bit| (self.package_tag_mask(package) & bit) != 0)
         });
         let services = if page == Page::Services { self.installed_services() } else { &[] };
@@ -4782,11 +4839,6 @@ impl App {
             let page = self.page();
             if self.tag_drawer_open {
                 let tags = self.available_tags_on(page);
-                if tags.is_empty() {
-                    self.tag_drawer_open = false;
-                    self.tag_drawer_focus = 0;
-                    continue;
-                }
                 let row_count = 1 + tags.len();
                 self.tag_drawer_focus = self.tag_drawer_focus.min(row_count - 1);
                 match action {
@@ -4873,10 +4925,13 @@ impl App {
                 }
                 Action::X => {
                     let tags = self.available_tags_on(page);
-                    if tags.is_empty() {
+                    let active = self.active_tag_on(page);
+                    if count == 0 && tags.is_empty() && active.is_none() {
                         self.toast(self.t(T::NoTagsAvailable));
                     } else {
-                        let active = self.active_tag_on(page);
+                        if tags.is_empty() {
+                            self.maybe_backfill_origin_metadata(5.0);
+                        }
                         self.tag_drawer_focus = active
                             .and_then(|t| tags.iter().position(|(id, _)| *id == t))
                             .map_or(0, |idx| idx + 1);
@@ -7994,15 +8049,24 @@ mod tests {
     fn services_grid_supports_service_tag_drawer_and_empty_toast() {
         let prefix = test_prefix("services-tag-drawer");
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.services.list = Some(Ok(simulated_services()));
+        app.services.list = Some(Ok(Vec::new()));
         app.open_services();
         assert_eq!(app.page(), Page::Services);
-        assert_eq!(app.grid_packages().count(), 2);
+        assert_eq!(app.grid_packages().count(), 0);
 
-        // With no tags yet, pressing X shows a toast instead of opening an empty drawer.
+        // With no installed services at all, pressing X shows a toast instead of opening a drawer.
         app.grid_input(&press(Action::X));
         assert!(!app.tag_drawer_open);
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::NoTagsAvailable)));
+
+        // With services installed but no tags yet, pressing X opens the drawer showing All + empty/syncing note.
+        app.services.list = Some(Ok(simulated_services()));
+        assert_eq!(app.grid_packages().count(), 2);
+        app.grid_input(&press(Action::X));
+        assert!(app.tag_drawer_open);
+        assert_eq!(app.tag_drawer_focus, 0);
+        app.grid_input(&press(Action::B));
+        assert!(!app.tag_drawer_open);
 
         // Add Store origin tags (using alias "vpn" -> "network" and "backup" -> "sync").
         app.store.origins.insert(
@@ -10822,6 +10886,66 @@ mod tests {
         // 4. Store origin with explicitly cleared tags (`Some([])`) does NOT fall back to manifest.tags.
         app.store.origins.get_mut("dev.example.tagged").unwrap().tags = Some(Vec::new());
         assert_eq!(app.package_tag_mask(&app.apps[0]), 0);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn origin_platform_backfill_enables_platform_bar_and_empty_tag_drawer_opens_cleanly() {
+        let prefix = test_prefix("origin-platform-and-backfill");
+        install_app(&prefix, "dev.example.native");
+        install_app(&prefix, "dev.example.legacy-pm");
+        let mut app = App::with_prefix(prefix.clone(), None);
+
+        // Both manifests lack `platform` and `tags`; Store origin initially lacks both (pre-v0.12 install).
+        app.store.origins.insert(
+            "dev.example.legacy-pm".into(),
+            gizlet_launcher::store::Origin { repo: "gizlet.io/idy/stardew".into(), ..Default::default() },
+        );
+        assert!(app.installed_library_platforms().is_empty());
+        assert!(app.needs_origin_metadata_backfill());
+
+        // Even when per-boot `updates-checked` is already true (OTA restart), backfill still wants a check when online.
+        let mut online = crate::system::probe(prefix.clone());
+        online.simulated = false;
+        online.network = vec![gizlet_launcher::network::Link {
+            name: "wlan0".into(),
+            kind: gizlet_launcher::network::Kind::Wifi,
+            addresses: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 5))],
+            connection: 1,
+        }];
+        app.snapshot = Some(online);
+        app.needs_update.checked = true;
+        assert!(app.should_auto_check_updates(60.0), "OTA restart with missing Origin metadata must still run backfill");
+
+        // Pressing X on Library with 0 tags still opens the Tag drawer (showing All + syncing/empty state).
+        app.open_library();
+        app.grid_input(&press(Action::X));
+        assert!(app.tag_drawer_open);
+        assert_eq!(app.tag_drawer_focus, 0);
+
+        // Once `/v1/updates` backfills `platform` and `tags`, the platform bar appears and the open drawer stays open & populates.
+        let origin = app.store.origins.get_mut("dev.example.legacy-pm").unwrap();
+        origin.platform = Some("portmaster".into());
+        origin.tags = Some(vec!["rpg".into(), "simulation".into()]);
+        app.store.checked = true;
+        app.update_needs_update();
+        app.converge_library_filters();
+        assert!(!app.needs_origin_metadata_backfill());
+        assert!(!app.should_auto_check_updates(60.0), "no repeat backfill after store.checked completes");
+        assert_eq!(
+            app.installed_library_platforms(),
+            vec![PlatformFilter::All, PlatformFilter::Native, PlatformFilter::PortMaster]
+        );
+        assert!(app.tag_drawer_open);
+        assert_eq!(app.available_tags_on(Page::Library), vec![("rpg", 1), ("simulation", 1)]);
+
+        // Selecting row 1 ("rpg") filters to the PortMaster game and closes the drawer.
+        app.grid_input(&press(Action::Down));
+        app.grid_input(&press(Action::A));
+        assert!(!app.tag_drawer_open);
+        assert_eq!(app.library_tag, Some("rpg"));
+        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.legacy-pm"]);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

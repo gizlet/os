@@ -52,6 +52,7 @@ strings! {
     Tags => "标签", "Tags";
     FilterByTag => "按标签筛选", "Filter by Tag";
     ClearFilter => "清除", "Clear";
+    SyncingTags => "正在同步标签…", "Syncing tags…";
     NoTagsAvailable => "当前暂无可用标签", "No tags available";
     TagScopePlatform => "当前平台：{}", "Platform: {}";
     TagScopeServices => "全部已装服务", "All installed services";

@@ -645,6 +645,7 @@ impl Ui {
             || self.button_pop.moving()
             || self.tile_pop.moving()
             || self.list_pop.moving()
+            || (app.tag_drawer_open && app.store.checking)
     }
 }
 

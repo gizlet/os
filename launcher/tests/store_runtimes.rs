@@ -346,6 +346,7 @@ echo \"RUNTIMES_JSON=$GIZLET_RUNTIMES_JSON\"
     let file_origin = gizlet_launcher::store::FileOrigin {
         repo: "github.com/gizlet/cli-app".into(),
         category: Some("game".into()),
+        platform: None,
         tags: None,
         repository_id: Some(301),
         version: "1.0.0".into(),
@@ -408,7 +409,7 @@ fn store_install_updates_tags_backfill_and_services_catalog_fame_order() {
                 serde_json::json!({
                     "repo": "github.com/gizlet/taggame", "repository_id": 501,
                     "id": "dev.example.taggame", "name": "Tag Game",
-                    "kind": "app", "category": "game", "tags": ["action", "arcade"],
+                    "kind": "app", "category": "game", "platform": "native", "tags": ["action", "arcade"],
                     "version": "1.0.0", "tag": "v1.0.0",
                     "package": pkg("taggame.gzl", &app_gzl_srv)
                 })
@@ -427,7 +428,7 @@ fn store_install_updates_tags_backfill_and_services_catalog_fame_order() {
                         "backfill" => serde_json::json!({
                             "repo": one["repo"], "repository_id": 501, "id": one["id"],
                             "installed": one["version"], "status": "current", "version": one["version"],
-                            "kind": "app", "category": "game", "tags": ["puzzle", "retro"]
+                            "kind": "app", "category": "game", "platform": "portmaster", "tags": ["puzzle", "retro"]
                         }),
                         "omit" => serde_json::json!({
                             "repo": one["repo"], "repository_id": 501, "id": one["id"],
@@ -437,7 +438,7 @@ fn store_install_updates_tags_backfill_and_services_catalog_fame_order() {
                         _ => serde_json::json!({
                             "repo": one["repo"], "repository_id": 501, "id": one["id"],
                             "installed": one["version"], "status": "current", "version": one["version"],
-                            "kind": "app", "category": "game", "tags": []
+                            "kind": "app", "category": "game", "platform": "portmaster", "tags": []
                         }),
                     })
                     .collect();
@@ -459,19 +460,22 @@ fn store_install_updates_tags_backfill_and_services_catalog_fame_order() {
         }
     });
 
-    // 1. Store install persists tags returned by `/install` into `origins.json`.
+    // 1. Store install persists platform and tags returned by `/install` into `origins.json`.
     ok(cli(&prefix, &origin, &["store", "install", "github.com/gizlet/taggame"]));
     let library = gizlet_launcher::apps::Library::new(prefix.clone());
     let store = gizlet_launcher::store::Store::new(&library);
+    assert_eq!(store.origin("dev.example.taggame").unwrap().platform.as_deref(), Some("native"));
     assert_eq!(store.origin("dev.example.taggame").unwrap().tags.as_deref(), Some(&["action".to_string(), "arcade".to_string()][..]));
 
-    // 2. `/v1/updates` backfills updated tags into `origins.json`.
+    // 2. `/v1/updates` backfills updated platform and tags into `origins.json`.
     ok(cli(&prefix, &origin, &["store", "updates"]));
+    assert_eq!(store.origin("dev.example.taggame").unwrap().platform.as_deref(), Some("portmaster"));
     assert_eq!(store.origin("dev.example.taggame").unwrap().tags.as_deref(), Some(&["puzzle".to_string(), "retro".to_string()][..]));
 
-    // 3. An older mirror omitting `tags` on `/v1/updates` must not erase saved tags.
+    // 3. An older mirror omitting `platform` and `tags` on `/v1/updates` must not erase saved metadata.
     *updates_mode.lock().unwrap() = "omit";
     ok(cli(&prefix, &origin, &["store", "updates"]));
+    assert_eq!(store.origin("dev.example.taggame").unwrap().platform.as_deref(), Some("portmaster"));
     assert_eq!(store.origin("dev.example.taggame").unwrap().tags.as_deref(), Some(&["puzzle".to_string(), "retro".to_string()][..]));
 
     // 4. Explicit `"tags": []` on `/v1/updates` clears saved tags to `Some([])`.

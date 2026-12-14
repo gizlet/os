@@ -628,6 +628,8 @@ pub struct Offer {
     pub kind: String,
     pub category: Option<String>,
     #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
     pub tags: Option<Vec<String>>,
     pub version: String,
     pub tag: String,
@@ -723,6 +725,10 @@ impl UpdateStatus {
 pub struct Origin {
     pub repo: String,
     pub category: Option<String>,
+    /// Runtime platform from the Store (`native`, `portmaster`, `nes`, ...), used alongside
+    /// `Manifest.platform` so older packages without a manifest platform still classify accurately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     /// Canonical tags from the Store (`origins.json`), used for offline Library/Services tag filtering.
     /// `None` means Store tag metadata is absent (pre-tags install or older mirror); `Some(vec![])`
     /// means the Store authoritatively reports no tags.
@@ -767,6 +773,7 @@ fn install_stamp(library: &Library, id: &str) -> Option<String> {
 struct Source<'a> {
     repo: &'a str,
     category: Option<&'a str>,
+    platform: Option<&'a str>,
     tags: Option<&'a [String]>,
     repository_id: Option<u64>,
     id: &'a str,
@@ -799,6 +806,8 @@ pub struct FileOrigin {
     pub repo: String,
     #[serde(default)]
     pub category: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
     #[serde(default)]
@@ -1187,6 +1196,7 @@ impl Store {
         let source = Source {
             repo: &offer.repo,
             category: offer.category.as_deref(),
+            platform: offer.platform.as_deref(),
             tags: offer.tags.as_deref(),
             repository_id: offer.repository_id,
             id: &offer.id,
@@ -1211,6 +1221,7 @@ impl Store {
         let source = Source {
             repo: &offer.repo,
             category: offer.category.as_deref(),
+            platform: offer.platform.as_deref(),
             tags: offer.tags.as_deref(),
             repository_id: offer.repository_id,
             id: &offer.id,
@@ -1245,6 +1256,7 @@ impl Store {
         let source = Source {
             repo: &update.repo,
             category: update.category.as_deref(),
+            platform: update.platform.as_deref(),
             tags: update.tags.as_deref(),
             repository_id,
             id: &update.id,
@@ -1340,7 +1352,11 @@ impl Store {
         }
         progress(Progress::Installing);
         // What a newer launcher recorded about it stays, for that launcher.
-        let previous = self.origin_for_kind(library, id, source.kind).filter(|o| o.repo == repo);
+        let previous = self.origin_for_kind(library, id, source.kind).filter(|o| o.repo.eq_ignore_ascii_case(repo));
+        let platform = source
+            .platform
+            .map(str::to_owned)
+            .or_else(|| previous.as_ref().and_then(|o| o.platform.clone()));
         let tags = match source.tags {
             Some(tags) => Some(tags.to_vec()),
             None => previous.as_ref().and_then(|o| o.tags.clone()),
@@ -1348,6 +1364,7 @@ impl Store {
         let origin = Origin {
             repo: repo.into(),
             category: source.category.map(str::to_owned),
+            platform,
             tags,
             repository_id: source.repository_id,
             version: source.version.into(),
@@ -1459,6 +1476,7 @@ impl Store {
             let origin = Origin {
                 repo: rt.repo.clone(),
                 category: None,
+                platform: None,
                 tags: None,
                 repository_id: rt.repository_id.or_else(|| previous.as_ref().and_then(|o| o.repository_id)),
                 version: rt.version.clone(),
@@ -1582,10 +1600,11 @@ impl Store {
                     return Err(Error::Other("the package's SHA-256 is invalid".into()));
                 }
                 // What the Store and a newer launcher recorded about it stays, as long as the repository does.
-                let previous = self.origin_for_kind(library, id, kind).filter(|o| o.repo == source.repo);
+                let previous = self.origin_for_kind(library, id, kind).filter(|o| o.repo.eq_ignore_ascii_case(source.repo));
                 Some(Origin {
                     repo: source.repo.into(),
                     category: previous.as_ref().and_then(|o| o.category.clone()),
+                    platform: previous.as_ref().and_then(|o| o.platform.clone()),
                     tags: previous.as_ref().and_then(|o| o.tags.clone()),
                     repository_id: Some(source.repository_id),
                     version: source.version.into(),
@@ -1862,10 +1881,11 @@ impl Store {
         }
         // What the Store and a newer launcher recorded about it stays, as long as the repository does.
         let kind = manifest.kind();
-        let previous = self.origin_for_kind(library, &manifest.id, kind).filter(|o| o.repo == origin.repo);
+        let previous = self.origin_for_kind(library, &manifest.id, kind).filter(|o| o.repo.eq_ignore_ascii_case(&origin.repo));
         let record = Origin {
             repo: origin.repo.clone(),
             category: origin.category.clone().or_else(|| previous.as_ref().and_then(|o| o.category.clone())),
+            platform: origin.platform.clone().or_else(|| previous.as_ref().and_then(|o| o.platform.clone())),
             tags: origin
                 .tags
                 .clone()
@@ -1958,9 +1978,13 @@ impl Store {
                 continue;
             }
             if let Some(origin) = current.get_mut(&update.id) {
-                if Some(&*origin) == origins.get(&update.id) && origin.repo == update.repo {
+                if Some(&*origin) == origins.get(&update.id) && origin.repo.eq_ignore_ascii_case(&update.repo) {
                     if update.category.is_some() && origin.category != update.category {
                         origin.category.clone_from(&update.category);
+                        changed = true;
+                    }
+                    if update.platform.is_some() && origin.platform != update.platform {
+                        origin.platform.clone_from(&update.platform);
                         changed = true;
                     }
                     if let Some(tags) = &update.tags {
@@ -2754,12 +2778,12 @@ mod tests {
         assert_eq!((origin.tag, origin.sha256), (format!("v{version}"), sha256.clone()));
         // Another repository's release, on dev, replaces it and its record.
         let mine = FileOrigin {
-            repo: "gizlet.io/me/hello".into(), category: Some("games".into()), tags: Some(vec!["arcade".into()]), repository_id: Some(1_000_000_000_001), version: version.clone(),
+            repo: "gizlet.io/me/hello".into(), category: Some("games".into()), platform: Some("portmaster".into()), tags: Some(vec!["arcade".into()]), repository_id: Some(1_000_000_000_001), version: version.clone(),
             tag: Some(format!("v{version}")), sha256: sha256.clone(), channel: Some("dev".into()),
         };
         store.install_file_from(&library, &pkg, &mine).unwrap();
         let origin = store.origin(id).unwrap();
-        assert_eq!((origin.repo.as_str(), origin.repository_id, origin.channel, origin.category.as_deref()), ("gizlet.io/me/hello", Some(1_000_000_000_001), Channel::Dev, Some("games")));
+        assert_eq!((origin.repo.as_str(), origin.repository_id, origin.channel, origin.category.as_deref(), origin.platform.as_deref()), ("gizlet.io/me/hello", Some(1_000_000_000_001), Channel::Dev, Some("games"), Some("portmaster")));
         assert_eq!(origin.tags.as_deref(), Some(&["arcade".to_string()][..]));
         // What does not describe the package changes nothing.
         for bad in [
@@ -3008,6 +3032,7 @@ mod tests {
         let origin = |channel| Origin {
             repo: "github.com/a/b".into(),
             category: Some("game".into()),
+            platform: Some("native".into()),
             tags: Some(vec!["action".into()]),
             repository_id: Some(42),
             version: "0.2.3-dev.41".into(),
@@ -3098,7 +3123,7 @@ mod tests {
         let origin = Origin { repo: "github.com/a/b".into(), repository_id: Some(7), version: "0.1.0".into(), tag: "v0.1.0".into(), sha256: "0".repeat(64), channel: Channel::Dev, ..Origin::default() };
         store.set_origin(id, Some(origin)).unwrap();
         // Found on stable, then the gizlet was switched to dev before the update took the lock.
-        let source = Source { repo: "github.com/a/b", category: None, tags: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
+        let source = Source { repo: "github.com/a/b", category: None, platform: None, tags: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
         let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()) };
         let error = store.install_package(&library, source, &package, &mut |_| {}).unwrap_err();
         assert!(error.to_string().contains("now follows the dev channel"), "{error}");
@@ -3117,7 +3142,7 @@ mod tests {
         let id = "dev.example.hello";
         library.install(&package(&dir, &manifest(id, &apps::device_target()), &[])).unwrap();
         let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()) };
-        let update = Source { repo: "github.com/a/b", category: None, tags: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
+        let update = Source { repo: "github.com/a/b", category: None, platform: None, tags: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
         let origin = |repo: &str, repository_id| Origin { repo: repo.into(), repository_id, version: "0.1.0".into(), tag: "v0.1.0".into(), sha256: "0".repeat(64), ..Origin::default() };
         // Another repository's copy, a new repository at the same path, and a file each took its place.
         for replaced in [Some(origin("github.com/c/d", Some(9))), Some(origin("github.com/a/b", Some(8))), None] {
@@ -3363,6 +3388,7 @@ mod tests {
         let with_tags = FileOrigin {
             repo: "github.com/gizlet/tagged".into(),
             category: Some("game".into()),
+            platform: Some("portmaster".into()),
             tags: Some(vec!["puzzle".into(), "retro".into()]),
             repository_id: Some(7),
             version: version.clone(),
@@ -3371,11 +3397,13 @@ mod tests {
             channel: Some("stable".into()),
         };
         store.install_file_from(&library, &pkg, &with_tags).unwrap();
+        assert_eq!(store.origin(id).unwrap().platform.as_deref(), Some("portmaster"));
         assert_eq!(store.origin(id).unwrap().tags.as_deref(), Some(&["puzzle".to_string(), "retro".to_string()][..]));
 
-        // Re-sending from a client that omits `tags` keeps the recorded tags for the same repo.
-        let without_tags = FileOrigin { tags: None, ..with_tags.clone() };
+        // Re-sending from a client that omits `tags` and `platform` keeps both for the same repo.
+        let without_tags = FileOrigin { platform: None, tags: None, ..with_tags.clone() };
         store.install_file_from(&library, &pkg, &without_tags).unwrap();
+        assert_eq!(store.origin(id).unwrap().platform.as_deref(), Some("portmaster"));
         assert_eq!(store.origin(id).unwrap().tags.as_deref(), Some(&["puzzle".to_string(), "retro".to_string()][..]));
 
         // Explicitly sending an empty tag list clears them to `Some([])` (distinct from `None`).
