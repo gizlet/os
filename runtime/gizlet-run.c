@@ -24,6 +24,22 @@ static bool is_writable_dir(const char *path) {
     return is_dir(path) && access(path, W_OK) == 0;
 }
 
+static bool has_g31_driver(const char *runtime) {
+    // Missing files could otherwise resolve against the normal library path.
+    static const char *const files[] = {
+        "libEGL_mesa.so.0", "libgbm.so.1", "libgallium-26.2.8.so", "dri_gbm.so",
+    };
+    char path[PATH_MAX + 64];
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        struct stat st;
+        int n = snprintf(path, sizeof(path), "%s/lib/g31/%s", runtime, files[i]);
+        if (n <= 0 || (size_t)n >= sizeof(path) || stat(path, &st) != 0 ||
+            !S_ISREG(st.st_mode) || st.st_size == 0 || access(path, R_OK) != 0)
+            return false;
+    }
+    return true;
+}
+
 static bool valid_id_char(unsigned char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
@@ -151,12 +167,9 @@ int main(int argc, char **argv) {
     set_joined("LIBGL_DRIVERS_PATH", runtime, "/lib/dri");
     const char *choice = getenv("GIZLET_PANFROST_G31");
     bool g31 = choice && strcmp(choice, "1") == 0;
-    if (g31) {
-        snprintf(path, sizeof(path), "%s/lib/g31", runtime);
-        if (!is_dir(path)) {
-            fputs("gizlet-run: runtime lacks the optional G31 driver\n", stderr);
-            return 1;
-        }
+    if (g31 && !has_g31_driver(runtime)) {
+        fputs("gizlet-run: runtime lacks the optional G31 driver or a required component\n", stderr);
+        return 1;
     }
     set_joined("GBM_BACKENDS_PATH", runtime, g31 ? "/lib/g31" : "/lib/gbm");
 

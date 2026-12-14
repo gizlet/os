@@ -26,6 +26,19 @@ if GIZLET_PANFROST_G31=1 run 2>"$rt/error"; then
 fi
 grep -q 'lacks the optional G31 driver' "$rt/error"
 mkdir "$rt/lib/g31"
+for so in libEGL_mesa.so.0 libgbm.so.1 libgallium-26.2.8.so dri_gbm.so; do
+    echo stub > "$rt/lib/g31/$so"
+done
+for so in "$rt"/lib/g31/*; do
+    mv "$so" "$rt/held"
+    if GIZLET_PANFROST_G31=1 run 2>"$rt/error"; then
+        echo "Incomplete G31 stack accepted without $so" >&2
+        exit 1
+    fi
+    grep -q 'required component' "$rt/error"
+    test "$(run)" = "$normal"
+    mv "$rt/held" "$so"
+done
 test "$(run)" = "$normal"
 test "$(GIZLET_PANFROST_G31=0 run)" = "$normal"
 test "$(GIZLET_PANFROST_G31=1 run)" = "$(printf '%s\n%s' "$rt/lib/g31:$rt/lib" "$rt/lib/g31")"

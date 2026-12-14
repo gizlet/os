@@ -12,17 +12,17 @@ for lib in expected/libEGL_mesa.so.0 expected/libgbm.so.1 expected/libgallium-*.
 done
 
 export HOME=$PWD XDG_CACHE_HOME=$PWD/cache
-# Trace dependencies through the runtime loader without starting a GPU job.
+# Exercise the actual launcher and dynamic linker without a render node.
+gcc -O2 -Wall -Wextra -Werror -o probe "$3" -ldl
 for opt in 0 1; do
     libs=$rt/lib
-    if [[ "$opt" = 1 ]]; then libs=$rt/lib/g31; fi
-    output=$("$rt/lib/ld-linux-aarch64.so.1" --library-path "$libs:$rt/lib" --list "$libs/libEGL_mesa.so.0")
-    grep -Fq "=> $libs/libgallium-" <<< "$output"
-    grep -Fq "=> $libs/libgbm.so.1" <<< "$output"
-    if grep -q 'not found' <<< "$output"; then
-        echo "$output" >&2
-        exit 1
-    fi
+    gbm=$rt/lib/gbm
+    if [[ "$opt" = 1 ]]; then libs=$rt/lib/g31; gbm=$libs; fi
+    GIZLET_PANFROST_G31=$opt "$rt/bin/gizlet-run" "$PWD/probe" >loaded
+    grep -Fx "$libs/libEGL_mesa.so.0" loaded
+    grep -Fx "$libs/libgbm.so.1" loaded
+    grep -Fx "$gbm/dri_gbm.so" loaded
+    grep -Fx "$libs"/libgallium-*.so loaded
 done
 # Software rendering must still work when the G31 stack is not selected.
 LIBGL_ALWAYS_SOFTWARE=1 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info" | grep 'render: ok'
