@@ -15,6 +15,7 @@
 #   share/glvnd/         the EGL vendor file naming Mesa
 #   share/vulkan/icd.d/  PanVK and Lavapipe ICD manifests (relative library_path)
 #   share/alsa/          ALSA's configuration, for libasound
+#   share/openal/        OpenAL Soft HRTF and decoder presets
 #   share/doc/PACKAGE/   each package's copyright
 #   bin/gizlet-run       runs a program against the runtime
 #   bin/gizlet-gl-info   prints the OpenGL ES renderer and checks a render
@@ -37,6 +38,9 @@ rm -rf "$runtime/lib/pkgconfig"
 cp "$unpack"/usr/share/glvnd/egl_vendor.d/*.json "$runtime/share/glvnd/egl_vendor.d/"
 # ALSA's configuration, which gizlet-run points libasound at.
 cp -a "$unpack/usr/share/alsa" "$runtime/share/alsa"
+cp -a "$unpack/usr/share/openal" "$runtime/share/openal"
+# LWJGL 2 also opens the unversioned name with dlopen.
+ln -s libopenal.so.1 "$runtime/lib/libopenal.so"
 
 # Packages locked without their dependencies (see packages.json) give only
 # these files. GStreamer's plugin packages depend on the libraries of every
@@ -118,18 +122,20 @@ done)
 for required in \
     ld-linux-aarch64.so.1 libc.so.6 libssl.so.3 libcrypto.so.3 \
     libjpeg.so.62 libjpeg.so.8 libpng16.so.16 libfreetype.so.6 \
+    libOpenGL.so.0 libGLdispatch.so.0 libopenal.so.1 libopenal.so \
     libasound.so.2 alsa-lib/libasound_module_pcm_bluealsa.so alsa-lib/libasound_module_ctl_bluealsa.so \
     libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 \
     libvulkan.so.1 libvulkan_panfrost.so libvulkan_lvp.so \
     libraylib.so.600 libraylib.so.620 libSDL2-2.0.so.0 libpdfium.so; do
     [ -e "$runtime/lib/$required" ] || { echo "runtime lacks $required" >&2; exit 1; }
 done
-for package in libjpeg62-turbo libjpeg-turbo8 libpng16-16t64 libfreetype6; do
+for package in libjpeg62-turbo libjpeg-turbo8 libpng16-16t64 libfreetype6 libopengl0 libopenal1 libopenal-data; do
     [ -s "$runtime/share/doc/$package/copyright" ] || { echo "runtime lacks $package copyright" >&2; exit 1; }
 done
 [ -f "$runtime/share/doc/raylib-6.0/copyright" ] || { echo "runtime lacks share/doc/raylib-6.0/copyright" >&2; exit 1; }
 [ -f "$runtime/share/doc/raylib-6.2/copyright" ] || { echo "runtime lacks share/doc/raylib-6.2/copyright" >&2; exit 1; }
 [ -f "$runtime/share/doc/sdl2/copyright" ] || { echo "runtime lacks share/doc/sdl2/copyright" >&2; exit 1; }
+[ -s "$runtime/share/openal/hrtf/Default HRTF.mhr" ] || { echo "runtime lacks OpenAL HRTF" >&2; exit 1; }
 [ -f "$runtime/share/alsa/alsa.conf" ] || { echo "runtime lacks ALSA's alsa.conf" >&2; exit 1; }
 [ -f "$runtime/share/vulkan/icd.d/panfrost_icd.json" ] || { echo "runtime lacks panfrost_icd.json" >&2; exit 1; }
 [ -f "$runtime/share/vulkan/icd.d/lvp_icd.json" ] || { echo "runtime lacks lvp_icd.json" >&2; exit 1; }
