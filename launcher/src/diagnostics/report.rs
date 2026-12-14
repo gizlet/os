@@ -209,7 +209,12 @@ pub struct WakeupDeviceInfo {
 pub struct SleepSection {
     pub power_states: Option<String>,
     pub mem_sleep: Option<String>,
-    pub wakeup_count: Option<String>,
+    /// Number of `/sys/class/wakeup/*` sources currently reporting `active_time_ms > 0`.
+    pub active_wakeup_sources: usize,
+    /// Sum of `event_count` across all `/sys/class/wakeup/*` entries (non-blocking).
+    pub total_wakeup_events: u64,
+    /// Sum of `wakeup_count` across all `/sys/class/wakeup/*` entries (non-blocking).
+    pub total_wakeup_aborts: u64,
     pub power_config: Option<String>,
     pub power_service_state: Option<String>,
     pub suspend_stats: BTreeMap<String, String>,
@@ -625,7 +630,9 @@ pub fn simulated_report() -> HardwareReport {
         sleep: SleepSection {
             power_states: Some("freeze mem".into()),
             mem_sleep: Some("s2idle [deep]".into()),
-            wakeup_count: Some("5".into()),
+            active_wakeup_sources: 0,
+            total_wakeup_events: 3,
+            total_wakeup_aborts: 1,
             power_config: Some("sleep_after = 300\nsleep_after_charging = 0".into()),
             power_service_state: Some("active".into()),
             suspend_stats,
@@ -947,9 +954,16 @@ impl HardwareReport {
                         self.sleep.mem_sleep.as_deref().unwrap_or("-")
                     ),
                 );
-                if let Some(wc) = &self.sleep.wakeup_count {
-                    push(&mut rows, "wakeup_count", wc.clone());
-                }
+                push(
+                    &mut rows,
+                    "Wakeup Totals",
+                    format!(
+                        "active={} events={} wakeups={}",
+                        self.sleep.active_wakeup_sources,
+                        self.sleep.total_wakeup_events,
+                        self.sleep.total_wakeup_aborts
+                    ),
+                );
                 if let Some(st) = &self.sleep.power_service_state {
                     push(&mut rows, "gizlet-power", st.clone());
                 }
@@ -1189,7 +1203,13 @@ impl HardwareReport {
         let _ = writeln!(out, "summary={}", self.sleep_summary_line());
         let _ = writeln!(out, "power_states={}", self.sleep.power_states.as_deref().unwrap_or("unavailable"));
         let _ = writeln!(out, "mem_sleep={}", self.sleep.mem_sleep.as_deref().unwrap_or("unavailable"));
-        let _ = writeln!(out, "wakeup_count={}", self.sleep.wakeup_count.as_deref().unwrap_or("unavailable"));
+        let _ = writeln!(
+            out,
+            "wakeup_totals=active:{} events:{} wakeups:{}",
+            self.sleep.active_wakeup_sources,
+            self.sleep.total_wakeup_events,
+            self.sleep.total_wakeup_aborts
+        );
         let _ = writeln!(out, "gizlet_power_service={}", self.sleep.power_service_state.as_deref().unwrap_or("unknown"));
         if let Some(cfg) = &self.sleep.power_config {
             let _ = writeln!(out, "power_ini={}", cfg.replace('\n', "; "));
@@ -2020,10 +2040,13 @@ fn parse_uboot_fields(text: &str, sec: &mut UBootSection) {
 }
 
 fn collect_sleep(paths: &ReportPaths, dmesg_lines: &[String]) -> SleepSection {
+    // Intentionally do NOT read `/sys/power/wakeup_count`: the kernel blocks
+    // reads of that file while any wakeup event is in progress, which would hang
+    // diagnostics whenever a driver holds a wakeup source active. Non-blocking
+    // per-source counters come from `/sys/class/wakeup/*` and debugfs below.
     let mut sec = SleepSection {
         power_states: read_optional_trimmed(&paths.power_dir.join("state")),
         mem_sleep: read_optional_trimmed(&paths.power_dir.join("mem_sleep")),
-        wakeup_count: read_optional_trimmed(&paths.power_dir.join("wakeup_count")),
         power_config: read_optional_trimmed(&paths.power_config).map(|s| redact_text(&s)),
         ..Default::default()
     };
@@ -2074,6 +2097,10 @@ fn collect_sleep(paths: &ReportPaths, dmesg_lines: &[String]) -> SleepSection {
             prevent_suspend_time_ms: u64_field("prevent_suspend_time_ms"),
         });
     }
+    sec.active_wakeup_sources = wakeup_devices.iter().filter(|w| w.active_time_ms > 0).count();
+    sec.total_wakeup_events = wakeup_devices.iter().map(|w| w.event_count).sum();
+    sec.total_wakeup_aborts = wakeup_devices.iter().map(|w| w.wakeup_count).sum();
+
     wakeup_devices.sort_by(|a, b| {
         (
             b.wakeup_count,
@@ -3214,7 +3241,6 @@ ssid=MyHomeNet psk=hunter2, ok=1
         fs::write(dir.join("dt/compatible"), b"gameconsole,r36s-v30\0rockchip,rk3326\0").unwrap();
         fs::write(dir.join("power/state"), "freeze mem\n").unwrap();
         fs::write(dir.join("power/mem_sleep"), "s2idle [deep]\n").unwrap();
-        fs::write(dir.join("power/wakeup_count"), "12\n").unwrap();
         fs::write(dir.join("power/suspend_stats/success"), "0\n").unwrap();
         fs::write(dir.join("power/suspend_stats/fail"), "3\n").unwrap();
         fs::write(dir.join("power/suspend_stats/last_failed_dev"), "ff380000.mmc\n").unwrap();
@@ -3296,6 +3322,8 @@ ssid=MyHomeNet psk=hunter2, ok=1
         assert_eq!(report.power.pmic_id.as_deref(), Some("8175"));
         assert_eq!(report.sleep.wakeup_devices[0].name, "mmc0");
         assert_eq!(report.sleep.wakeup_devices[0].wakeup_count, 3);
+        assert_eq!(report.sleep.total_wakeup_events, 4);
+        assert_eq!(report.sleep.total_wakeup_aborts, 3);
         assert_eq!(report.connectivity.net_interfaces[0].name, "wlx[REDACTED]");
         assert_eq!(report.storage.sdio_devices[0].vendor.as_deref(), Some("0x024c"));
 
