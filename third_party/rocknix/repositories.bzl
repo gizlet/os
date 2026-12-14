@@ -13,7 +13,6 @@ _COMMIT = "21d9dc6759cc3016c2e2e7244574c0e6a5a6bcd8"
 _RAW = "https://raw.githubusercontent.com/gizlet/rocknix/%s/" % _COMMIT
 
 _FILES = {
-    "projects/ROCKNIX/devices/H700/linux/dts/allwinner/sun50i-h700-anbernic-rg-sp.dts": "ab97604e1fa417cd0b7b3a39171b6b69842b6cf1b04e64526a207ff04c31526b",
     "projects/ROCKNIX/devices/H700/linux/dts/allwinner/sun50i-h700-anbernic-rg28xx.dts": "29191933cb058c06aef01af02759a0c3b425114cf3291182ff88c686e4889bff",
     "projects/ROCKNIX/devices/H700/linux/dts/allwinner/sun50i-h700-anbernic-rg34xx-sp-v2-panel.dts": "79edc39b841238914637cb907b93fdfb0e35b81bed57e1ca67928fe8f61d9d80",
     "projects/ROCKNIX/devices/H700/linux/dts/allwinner/sun50i-h700-anbernic-rg34xx-sp.dts": "cb1a7564e30fd808ddd6bb381f61958b86d0c5d43a83ac397fac9f01facb0e6b",
@@ -28,9 +27,6 @@ _FILES = {
     "projects/ROCKNIX/devices/H700/linux/dts/allwinner/sun50i-h700-anbernic-rg40xx-v-v2-panel.dts": "e0d157500702f56785093c75833441f5f3dca8901f49df4671f5b5511ad4dd12",
     "projects/ROCKNIX/devices/H700/linux/dts/allwinner/sun50i-h700-anbernic-rg40xx-v.dts": "adb2b1b66578cefe8274b1dcf5c2aa58d63768f988204d3ab85fa20bfca99bb8",
     "projects/ROCKNIX/devices/H700/linux/dts/allwinner/sun50i-h700-anbernic-rgcubexx.dts": "e83752a0b4dc0a2705114000a50053c27d3d0e4dbc53259c12ad2b6c934c3516",
-    "projects/ROCKNIX/devices/H700/packages/u-boot-DDR4/patches/0001-Update-dram_sun50i_h616.c.patch": "596674be315fbb74f670cf04639f10ea2b5629fd9eb72d944084a04cd0e5fab5",
-    "projects/ROCKNIX/devices/H700/packages/u-boot-DDR4/patches/0002-sunxi-axp717-charge-only-boot.patch": "34846545c9777039d8d5d9635f7646f5130972a1a190ebd41c46e7eb2810a58e",
-    "projects/ROCKNIX/devices/H700/packages/u-boot-DDR4/sources/configs/anbernic_rg35xx_h700_lpddr4_defconfig": "925cd351932e7efad515fdc95e91f19324a924279e628fe5fb6900bba33ea9a9",
     "projects/ROCKNIX/devices/H700/patches/linux/0002-rg35xx-enable-HDMI-LCD.patch": "3c368ef17a3632532da37c8a126fb82cdd6b21b83333abf2094914cce37a83db",
     "projects/ROCKNIX/devices/H700/patches/linux/0003-Update-sun8i_tcon_top.c.patch": "4ae3ed690275570d8f3f67342140d60672f961d626b57dd092d2bbdc8a5273ec",
     "projects/ROCKNIX/devices/H700/patches/linux/0007-rg35xx-add-GPU-opp.patch": "a1d22a410c1efb12dfedf59b34d2496a721039a4ae70a1861e3f0fbd89b4b59a",
