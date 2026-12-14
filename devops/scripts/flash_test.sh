@@ -73,6 +73,7 @@ printf 'user-custom' > "$fake_boot/dtbs/my-custom.dtb"
 printf 'ssh-ed25519 AAAA test\n' > "$fake_boot/authorized_keys"
 mount_boot() { boot_dir="$fake_boot"; }
 unmount_boot() { :; }
+as_root() { "$@"; }
 save_boot_files
 rm -rf "$fake_boot"
 mkdir -p "$fake_boot/dtbs"
