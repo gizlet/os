@@ -53,7 +53,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
 const IMAGE_LIMIT: u64 = 4 * 1024 * 1024;
-const PACKAGE_LIMIT: u64 = 1024 * 1024 * 1024;
+// Match MAX_PACKAGE_BYTES in the Store API for each native package.
+const PACKAGE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 /// Store art kept on the card; the least recently used goes first.
 const CACHE_LIMIT: u64 = 32 * 1024 * 1024;
 /// Run `prune()` on the first cached download per process (to enforce `CACHE_LIMIT`
@@ -1424,7 +1425,7 @@ impl Store {
         let (Some(url), Some(sha256), Some(size)) = (&package.url, &package.sha256, package.size) else {
             return Err(Error::Other("the package is still being checked; try again in a minute".into()));
         };
-        if !is_sha256(sha256) || size == 0 || size > PACKAGE_LIMIT {
+        if !valid_package_metadata(sha256, size) {
             return Err(Error::Other("the Store sent an invalid package".into()));
         }
 
@@ -1524,7 +1525,7 @@ impl Store {
                 return Err(Error::Other(format!("runtime {} is missing download metadata", rt.id)));
             };
             let sha256 = sha256.to_ascii_lowercase();
-            if !is_sha256(&sha256) || size == 0 || size > PACKAGE_LIMIT {
+            if !valid_package_metadata(&sha256, size) {
                 return Err(Error::Other(format!("the Store sent an invalid runtime package for {}", rt.id)));
             }
             let current = library.find_runtime(&rt.id).ok();
@@ -2379,6 +2380,10 @@ fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn valid_package_metadata(sha256: &str, size: u64) -> bool {
+    is_sha256(sha256) && (1..=PACKAGE_LIMIT).contains(&size)
+}
+
 /// Percent-encodes a query parameter.
 pub fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -2758,6 +2763,17 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_accepts_native_packages_through_two_gib() {
+        let hash = "a".repeat(64);
+        assert!(valid_package_metadata(&hash, 1));
+        assert!(valid_package_metadata(&hash, (1 << 30) + 1));
+        assert!(valid_package_metadata(&hash, 1 << 31));
+        assert!(!valid_package_metadata(&hash, (1 << 31) + 1));
+        assert!(!valid_package_metadata(&hash, 0));
+        assert!(!valid_package_metadata("bad hash", 1 << 31));
+    }
 
     #[test]
     fn picks_the_package_the_installer_runs() {
