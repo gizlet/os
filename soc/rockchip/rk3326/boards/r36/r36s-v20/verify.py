@@ -68,7 +68,7 @@ def check(dtb, fdt, check_device_tree):
     except subprocess.CalledProcessError:
         pass
     else:
-        raise AssertionError("vcc_sd must stay switchable so mmc_power_cycle can reset UHS-I cards")
+        raise AssertionError("vcc_sd must stay switchable so mmc_power_cycle can reset TF1 cards on recovery")
     assert fdt(dtb, "/mmc@ff370000", "max-frequency", "u") == "50000000"
     assert fdt(dtb, "/mmc@ff370000", "non-removable") == ""
     assert fdt(dtb, "/mmc@ff370000", "no-1-8-v") == ""
@@ -80,6 +80,15 @@ def check(dtb, fdt, check_device_tree):
             pass
         else:
             raise AssertionError(f"{prop} should be removed on /mmc@ff370000")
+    assert fdt(dtb, "/mmc@ff380000", "max-frequency", "u") == "50000000"
+    assert fdt(dtb, "/mmc@ff380000", "no-1-8-v") == ""
+    for prop in ("sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104"):
+        try:
+            fdt(dtb, "/mmc@ff380000", prop)
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError(f"{prop} should be removed on /mmc@ff380000")
 
     panel = "/dsi@ff450000/panel@0"
     assert fdt(dtb, panel, "compatible") == "rocknix,generic-dsi"

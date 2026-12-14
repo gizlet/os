@@ -129,16 +129,38 @@
 };
 
 /*
- * Keep vcc_sd switchable at 3.3 V so mmc_power_cycle can reset UHS-I cards
- * on TF1; TF2 uses vcc3v0_dvp on eeclone boards, not vcc_sd.
+ * Keep TF1 and TF2 in standard 3.3 V High-Speed mode (50 MHz, no 1.8 V UHS-I
+ * CMD11 switching) for broad SD/SDXC compatibility across RK3326 boards. Keep
+ * vcc_sd switchable at 3.3 V so mmc_power_cycle can reset TF1 cards on
+ * recovery; TF2 uses vcc3v0_dvp on eeclone boards, not vcc_sd.
  */
+&vccio_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
 &vcc_sd {
 	regulator-min-microvolt = <3300000>;
 	regulator-max-microvolt = <3300000>;
 };
 
 &sdmmc {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
 	disable-wp;
+};
+
+&sdio {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
 };
 
 /* Match the stock 8 GB eMMC tree (High-Speed 8-bit, no HS200 tuning). */

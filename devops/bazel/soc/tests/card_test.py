@@ -245,7 +245,7 @@ override=$1; missing=$2; diag_safe=$3
             f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {profile['dtb']}",
             f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={profile['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
         ], (signals, override, result.stdout)
-    # diag-safe disables cpufreq-dt and locks TF1 (/mmc@ff370000) to 3.3 V before booti.
+    # diag-safe disables cpufreq-dt and locks TF1 (/mmc@ff370000) and its RK817 rails to 3.3 V / 50 MHz before booti.
     safe = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "", "1"],
                           cwd=work, env=fallback["detect"], check=True, capture_output=True, text=True)
     assert safe.stdout.splitlines() == [
@@ -259,6 +259,11 @@ override=$1; missing=$2; diag_safe=$3
         "fdt rm /mmc@ff370000 sd-uhs-sdr25",
         "fdt rm /mmc@ff370000 sd-uhs-sdr12",
         "fdt set /mmc@ff370000 no-1-8-v",
+        "fdt set /mmc@ff370000 max-frequency <50000000>",
+        "fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG5 regulator-min-microvolt <3300000>",
+        "fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG5 regulator-max-microvolt <3300000>",
+        "fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG6 regulator-min-microvolt <3300000>",
+        "fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG6 regulator-max-microvolt <3300000>",
         f"boot {fallback['name']} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={fallback['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 initcall_blacklist=cpufreq_dt_platdev_init",
     ], safe.stdout
 

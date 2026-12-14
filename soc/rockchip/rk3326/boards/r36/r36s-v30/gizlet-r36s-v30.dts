@@ -99,15 +99,53 @@
 };
 
 /*
- * Both card slots take their power from LDO6 (vcc_sd), and the card-detect
- * line of an empty TF2 slot is pulled up to it. When TF1's controller
- * suspends it would switch the rail off; the line then falls, the MMC core
- * takes that for an inserted card and holds a wakeup event for 5 s, and
- * suspend aborts with EBUSY. The rail stays on in sleep anyway
- * (regulator-on-in-suspend), so it now stays on throughout.
+ * Both card slots share RK817 LDO5 (vccio_sd) for IO signaling and LDO6
+ * (vcc_sd) for card power, and an empty TF2 slot's card-detect line is pulled
+ * up to vcc_sd. Upstream r3xs.dtsi pins vccio_sd to 1.8 V and caps vcc_sd at
+ * 3.0 V while advertising UHS-I on both slots, which breaks strict SD cards
+ * (e.g. Samsung PRO Plus) whose cold-boot 3.3 V init sees 1.8 V IO levels and
+ * cannot power-cycle back from 1.8 V when vcc_sd stays on for suspend.
+ *
+ * Lock both rails and both slots to standard 3.3 V 50 MHz High-Speed
+ * (no-1-8-v): every SD/SDXC card initializes at 3.3 V without CMD11 voltage
+ * switching, and vcc_sd can stay always-on so TF2 card-detect does not abort
+ * suspend with EBUSY.
  */
+&vccio_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+
+	regulator-state-mem {
+		regulator-suspend-microvolt = <3300000>;
+	};
+};
+
 &vcc_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
 	regulator-always-on;
+
+	regulator-state-mem {
+		regulator-suspend-microvolt = <3300000>;
+	};
+};
+
+&sdmmc {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+};
+
+&sdio {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
 };
 
 /*

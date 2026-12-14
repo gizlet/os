@@ -72,6 +72,8 @@ def check(dtb, fdt, check_device_tree):
         pass
     else:
         raise AssertionError("regulator-boot-on should be absent on /vcc_host so OTG role switch controls VBUS")
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG5", "regulator-min-microvolt", "u") == "3300000"
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG5", "regulator-max-microvolt", "u") == "3300000"
     assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-min-microvolt", "u") == "3300000"
     assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-max-microvolt", "u") == "3300000"
     try:
@@ -79,8 +81,18 @@ def check(dtb, fdt, check_device_tree):
     except subprocess.CalledProcessError:
         pass
     else:
-        raise AssertionError("vcc_sd must stay switchable so mmc_power_cycle can reset UHS-I cards")
+        raise AssertionError("vcc_sd must stay switchable so mmc_power_cycle can reset TF1 cards on recovery")
     assert fdt(dtb, "/mmc@ff370000", "disable-wp") == ""
+    for mmc in ("/mmc@ff370000", "/mmc@ff380000"):
+        assert fdt(dtb, mmc, "max-frequency", "u") == "50000000"
+        assert fdt(dtb, mmc, "no-1-8-v") == ""
+        for prop in ("sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104"):
+            try:
+                fdt(dtb, mmc, prop)
+            except subprocess.CalledProcessError:
+                pass
+            else:
+                raise AssertionError(f"{prop} should be removed on {mmc}")
 
     panel = "/dsi@ff450000/panel@0"
     assert fdt(dtb, panel, "compatible") == "rocknix,generic-dsi"

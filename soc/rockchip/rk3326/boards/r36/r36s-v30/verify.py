@@ -41,6 +41,24 @@ def check(dtb, fdt, check_device_tree):
     else:
         raise AssertionError("regulator-boot-on should be absent on OTG_SWITCH so OTG role switch controls VBUS")
     assert fdt(dtb, "/", "compatible", "s").split()[0] == "gameconsole,r36s-v30"
+    for reg in ("LDO_REG5", "LDO_REG6"):
+        node = f"{_PMIC}/regulators/{reg}"
+        assert fdt(dtb, node, "regulator-min-microvolt", "u") == "3300000"
+        assert fdt(dtb, node, "regulator-max-microvolt", "u") == "3300000"
+        assert fdt(dtb, node + "/regulator-state-mem", "regulator-on-in-suspend") == ""
+        assert fdt(dtb, node + "/regulator-state-mem", "regulator-suspend-microvolt", "u") == "3300000"
+    assert fdt(dtb, _PMIC + "/regulators/LDO_REG6", "regulator-always-on") == ""
+    for mmc in ("/mmc@ff370000", "/mmc@ff380000"):
+        assert fdt(dtb, mmc, "max-frequency", "u") == "50000000"
+        assert fdt(dtb, mmc, "no-1-8-v") == ""
+        assert fdt(dtb, mmc, "disable-wp") == ""
+        for prop in ("sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104"):
+            try:
+                fdt(dtb, mmc, prop)
+            except subprocess.CalledProcessError:
+                pass
+            else:
+                raise AssertionError(f"{prop} should be removed on {mmc}")
     description = fdt(dtb, "/dsi@ff450000/panel@0", "panel_description", "s")
     assert "M clock=58870 horizontal=640,300,202,300 vertical=480,17,12,13 default=1" in description
     assert "I seq=ff30 I seq=ff52 I seq=ff01" in description

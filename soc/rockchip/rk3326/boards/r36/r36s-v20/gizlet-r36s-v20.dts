@@ -121,9 +121,9 @@
 };
 
 /*
- * Keep TF1 in 3.3 V High-Speed mode (50 MHz, no 1.8 V UHS-I CMD11 switch):
- * real R36S-V20 hardware stalls in dw_mmc ("mmc busy") during 1.8 V switching
- * or SDR104 tuning. TF2 uses vcc3v0_dvp on eeclone boards, not vcc_sd.
+ * Keep TF1 and TF2 in 3.3 V High-Speed mode (50 MHz, no 1.8 V UHS-I CMD11
+ * switch): real R36S-V20 hardware stalls in dw_mmc ("mmc busy") during 1.8 V
+ * switching or SDR104 tuning. TF2 uses vcc3v0_dvp on eeclone boards, not vcc_sd.
  */
 &vccio_sd {
 	regulator-min-microvolt = <3300000>;
@@ -146,6 +146,15 @@
 	no-1-8-v;
 	max-frequency = <50000000>;
 	disable-wp;
+};
+
+&sdio {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
 };
 
 /*

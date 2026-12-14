@@ -49,6 +49,27 @@ def check(dtb, fdt, check_device_tree):
         pass
     else:
         raise AssertionError("regulator-boot-on should be absent on /vcc_host so r36-usb-route controls VBUS")
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG5", "regulator-min-microvolt", "u") == "3300000"
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG5", "regulator-max-microvolt", "u") == "3300000"
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-min-microvolt", "u") == "3300000"
+    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-max-microvolt", "u") == "3300000"
+    try:
+        fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-always-on")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("vcc_sd must stay switchable so mmc_power_cycle can reset TF1 cards on recovery")
+    assert fdt(dtb, "/mmc@ff370000", "disable-wp") == ""
+    for mmc in ("/mmc@ff370000", "/mmc@ff380000"):
+        assert fdt(dtb, mmc, "max-frequency", "u") == "50000000"
+        assert fdt(dtb, mmc, "no-1-8-v") == ""
+        for prop in ("sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104"):
+            try:
+                fdt(dtb, mmc, prop)
+            except subprocess.CalledProcessError:
+                pass
+            else:
+                raise AssertionError(f"{prop} should be removed on {mmc}")
     panel = "/dsi@ff450000/panel@0"
     encoded = fdt(dtb, panel, "panel_description", "bx")
     lines = bytes(int(part, 16) for part in encoded.split()).rstrip(b"\0").decode().split("\0")
