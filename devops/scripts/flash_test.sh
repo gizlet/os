@@ -64,6 +64,7 @@ echo "ok: update and erase require an explicit mode and the exact target confirm
 
 # Verify save_boot_files / restore_boot_files preserve dtbs/selection.txt and
 # custom user DTBs without clobbering shipped DTBs in the updated image.
+if [ "$(uname -s)" = Darwin ]; then os=mac; else os=linux; fi
 fake_boot="$stub/boot"
 mkdir -p "$fake_boot/dtbs"
 printf 'g80c.dtb\n' > "$fake_boot/dtbs/selection.txt"
