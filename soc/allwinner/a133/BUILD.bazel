@@ -52,6 +52,7 @@ filegroup(
         _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
         _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
         _ROCKNIX_H700 + "0008-v8_20260804_james_hilliard1_introduce_allwinner_h616_pwm_controller.patch",
+        _ROCKNIX_H700 + "0157-input-axp20x-pek-do-not-report-the-key-press-that-woke-the-system.patch",
         "kernel/0001-drm-imagination-allow-missing-power-domains.patch",
         "kernel/0002-drm-sun4i-add-a100-display-support.patch",
         "kernel/0004-input-joystick-add-trimui-i2c-joypad.patch",

@@ -92,6 +92,12 @@ def check(dtb, fdt, check_device_tree):
     routing = fdt(dtb, codec_node, "allwinner,audio-routing", "s").split()
     assert routing == ["Speaker", "LINEOUT", "Headphone", "HPOUT"], routing
 
+    # PMIC (AXP2202 / AXP717) on r_i2c0 with NMI wakeup IRQ for KEY_POWER + battery.
+    pmic_node = "/soc/i2c@7081400/pmic@34"
+    assert fdt(dtb, pmic_node, "reg", "u") == "52"
+    assert fdt(dtb, pmic_node, "wakeup-source") == ""
+    assert fdt(dtb, pmic_node, "interrupts", "u").split() == ["0", "8"]
+
     check_device_tree(dtb, {
         "properties": [
             ["/soc/mmc@4020000", "status", "okay"],
@@ -99,6 +105,12 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/mmc@4022000", "status", "okay"],
             ["/soc/serial@5000000", "status", "okay"],
             ["/soc/i2c@5002c00", "status", "okay"],
+            ["/soc/i2c@7081400", "status", "okay"],
+            ["/soc/i2c@7081400/pmic@34", "compatible", "x-powers,axp717"],
+            ["/soc/i2c@7081400/pmic@34/adc", "compatible", "x-powers,axp717-adc"],
+            ["/soc/i2c@7081400/pmic@34/battery-power", "compatible", "x-powers,axp717-battery-power-supply"],
+            ["/soc/i2c@7081400/pmic@34/usb-power", "compatible", "x-powers,axp717-usb-power-supply"],
+            ["/battery", "compatible", "simple-battery"],
             ["/soc/i2c@5002c00/joystick@29", "compatible", "trimui,i2c-joystick"],
             ["/soc/i2c@5002c00/joystick@28", "compatible", "trimui,i2c-joystick"],
             ["/soc/codec@5096000", "compatible", "allwinner,sun50i-a100-codec"],
@@ -134,5 +146,7 @@ def check(dtb, fdt, check_device_tree):
             ["/trimui-joypad", "trimui,right-stick", "/soc/i2c@5002c00/joystick@28"],
             ["/gpio-keys-vol", "pinctrl-0", "/soc/pinctrl@300b000/volume-keys-pins"],
             ["/gpio-keys-fn", "pinctrl-0", "/soc/pinctrl@300b000/fn-switch-pin"],
+            ["/soc/i2c@7081400/pmic@34", "interrupt-parent", "/soc/interrupt-controller@7010320"],
+            ["/soc/i2c@7081400/pmic@34/battery-power", "monitored-battery", "/battery"],
         ],
     })

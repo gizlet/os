@@ -855,6 +855,12 @@ def main():
     if soc_profile == "allwinner-a133":
         builtin = (root / "usr/lib/modules" / release / "modules.builtin").read_text()
         for driver in (
+            "kernel/drivers/mfd/axp20x.ko",
+            "kernel/drivers/mfd/axp20x-i2c.ko",
+            "kernel/drivers/input/misc/axp20x-pek.ko",
+            "kernel/drivers/power/supply/axp20x_battery.ko",
+            "kernel/drivers/power/supply/axp20x_usb_power.ko",
+            "kernel/drivers/iio/adc/axp20x_adc.ko",
             "kernel/drivers/input/keyboard/gpio_keys.ko",
             "kernel/drivers/input/joystick/trimui-i2c-joypad.ko",
             "kernel/sound/soc/sunxi/sun4i-codec.ko",

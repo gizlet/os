@@ -33,6 +33,15 @@
 		stdout-path = "serial0:115200n8";
 	};
 
+	battery: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <3000000>;
+		constant-charge-current-max-microamp = <1000000>;
+		constant-charge-voltage-max-microvolt = <4200000>;
+		voltage-max-design-microvolt = <4200000>;
+		voltage-min-design-microvolt = <3400000>;
+	};
+
 	de: display-engine {
 		compatible = "allwinner,sun50i-a100-display-engine",
 			     "allwinner,sun20i-d1-display-engine";
@@ -624,6 +633,37 @@
 
 &r_i2c0 {
 	status = "okay";
+
+	/*
+	 * Brick Pro's AXP2202 PMIC is register-compatible with mainline AXP717
+	 * for PEK power-key, IRQ, ADC, battery, and USB power supply. Regulator
+	 * subnodes are intentionally omitted (and CONFIG_REGULATOR_AXP20X is
+	 * disabled) so the PMIC's OTP voltage rails remain untouched.
+	 */
+	axp717: pmic@34 {
+		compatible = "x-powers,axp717";
+		reg = <0x34>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-parent = <&r_intc>;
+		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+		wakeup-source;
+
+		axp_adc: adc {
+			compatible = "x-powers,axp717-adc";
+			#io-channel-cells = <1>;
+		};
+
+		battery_power: battery-power {
+			compatible = "x-powers,axp717-battery-power-supply";
+			monitored-battery = <&battery>;
+		};
+
+		usb_power: usb-power {
+			compatible = "x-powers,axp717-usb-power-supply";
+			input-current-limit-microamp = <1500000>;
+		};
+	};
 };
 
 &uart0 {
