@@ -11637,18 +11637,11 @@ mod tests {
 
         let prefix = test_prefix("store-platform-submenu");
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.store.home = storefront::Load::Ready(serde_json::from_value(serde_json::json!({
-            "hero": [{ "repo": "github.com/gizlet/overeaten", "id": "io.gizlet.overeaten", "name": "Overeaten", "category": "game", "platform": "native" }],
-            "sections": [
-                { "id": "games", "title": "Games", "gizlets": [
-                    { "repo": "github.com/gizlet/overeaten", "id": "io.gizlet.overeaten", "name": "Overeaten", "category": "game", "platform": "native" },
-                    { "repo": "gizlet.io/nes/mages", "id": "io.gizlet.nes.mages", "name": "Micro Mages", "category": "game", "platform": "nes" }
-                ] },
-                { "id": "apps", "title": "Apps", "gizlets": [
-                    { "repo": "github.com/gizlet/browser", "id": "io.gizlet.browser", "name": "Browser", "category": "app", "platform": "native" }
-                ] }
-            ]
-        })).unwrap());
+        app.store.home = storefront::Load::Ready(serde_json::from_value(serde_json::json!([
+            { "repo": "github.com/gizlet/overeaten", "id": "io.gizlet.overeaten", "name": "Overeaten", "category": "game", "platform": "native" },
+            { "repo": "gizlet.io/nes/mages", "id": "io.gizlet.nes.mages", "name": "Micro Mages", "category": "game", "platform": "nes" },
+            { "repo": "github.com/gizlet/browser", "id": "io.gizlet.browser", "name": "Browser", "category": "app", "platform": "native" }
+        ])).unwrap());
         app.store.restore_state(app.store.return_state());
         app.push(Page::Store);
 

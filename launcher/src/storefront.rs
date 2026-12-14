@@ -66,8 +66,6 @@ fn store_pool() -> Option<&'static StorePool> {
 const ART_AT_ONCE: usize = if cfg!(feature = "gizlet-os") { 2 } else { 4 };
 /// The home lists are read again when the Store opens this long after.
 const HOME_FRESH: f64 = 300.0;
-/// The gizlet.io section whose gizlets follow the hero cards in Featured.
-const STAFF_PICKS: &str = "staff-picks";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Load<T> {
@@ -88,7 +86,7 @@ impl<T> Load<T> {
 /// The Store home's tabs, in the order L and R go through them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowKind {
-    /// Large cards in a gallery, one beside the next: the hero cards, then the staff picks.
+    /// Large cards in a gallery, one beside the next: `awesome`-marked gizlets in `default` order.
     Featured,
     Games,
     Apps,
@@ -105,7 +103,7 @@ impl RowKind {
         matches!(self, Self::Games | Self::Apps)
     }
 
-    /// Whether this tab fetches a Fame-sorted paginated catalog from `GET /api/v1/gizlets`.
+    /// Whether this tab fetches a `default`-ranked paginated catalog from `GET /api/v1/gizlets`.
     pub fn uses_catalog(self) -> bool {
         matches!(self, Self::Games | Self::Apps | Self::Services)
     }
@@ -116,16 +114,6 @@ impl RowKind {
             Self::Games => Some("game"),
             Self::Apps => Some("app"),
             _ => None,
-        }
-    }
-
-    /// The gizlet.io section that lists this tab's gizlets first.
-    fn section(self) -> Option<&'static str> {
-        match self {
-            Self::Games => Some("games"),
-            Self::Apps => Some("apps"),
-            Self::Services => Some("services"),
-            Self::Featured | Self::Updates => None,
         }
     }
 
@@ -226,9 +214,26 @@ pub enum CatalogStatus<'a> {
     Failed(&'a Error),
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ReturnHome {
+    Awesome(Load<Vec<Summary>>),
+    Legacy(Load<Featured>),
+}
+
+fn deserialize_return_home<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Load<Vec<Summary>>, D::Error> {
+    match <ReturnHome as serde::Deserialize>::deserialize(deserializer)? {
+        ReturnHome::Awesome(load) => Ok(load),
+        ReturnHome::Legacy(Load::Loading) => Ok(Load::Loading),
+        ReturnHome::Legacy(Load::Failed(err)) => Ok(Load::Failed(err)),
+        ReturnHome::Legacy(Load::Ready(featured)) => Ok(Load::Ready(store::extract_legacy_featured(&featured))),
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ReturnStore {
-    home: Load<Featured>,
+    #[serde(deserialize_with = "deserialize_return_home")]
+    home: Load<Vec<Summary>>,
     updates: Vec<UpdateStatus>,
     cols: Vec<usize>,
     tab: usize,
@@ -438,11 +443,11 @@ pub enum Art {
 /// What a worker finished.
 enum Done {
     Preloaded {
-        featured: Option<Featured>,
+        awesome: Option<Vec<Summary>>,
         cache: HashSet<PathBuf>,
     },
     Origins(BTreeMap<String, Origin>),
-    Home(Result<Featured, Error>),
+    Home(Result<Vec<Summary>, Error>),
     /// One page of listed gizlets for a `(Games | Apps, PlatformFilter)` bucket.
     Catalog {
         seq: u64,
@@ -506,7 +511,7 @@ pub struct Storefront {
     prefix: PathBuf,
     send: Sender<Done>,
     work: Receiver<Done>,
-    pub home: Load<Featured>,
+    pub home: Load<Vec<Summary>>,
     /// The lists shown are the ones saved last time, as the Store cannot be reached.
     pub saved: bool,
     home_asked: f64,
@@ -562,8 +567,9 @@ pub struct Storefront {
     art_running: usize,
     /// In-memory index of PNG files currently cached under `<prefix>/device/store/cache`.
     disk_cache: HashSet<PathBuf>,
-    /// Cached `featured.json` loaded in the background at startup so opening Store never reads disk.
-    saved_featured: Option<Featured>,
+    /// Cached `awesome.json` (or legacy `featured.json`) loaded in the background at startup
+    /// so opening Store never reads disk.
+    saved_awesome: Option<Vec<Summary>>,
     /// True once the Store has been entered, so background preload can populate an empty loading home.
     browsing: bool,
     /// The account downloads count for, if the device is signed in.
@@ -711,7 +717,7 @@ impl Storefront {
             art_queue: VecDeque::new(),
             art_running: 0,
             disk_cache: HashSet::new(),
-            saved_featured: None,
+            saved_awesome: None,
             browsing: false,
             signing_in: None,
             sign_ins: 0,
@@ -722,12 +728,12 @@ impl Storefront {
         }
     }
 
-    /// Reads `featured.json` and the art cache directory on the shared Store worker
-    /// right after startup so opening Store does zero main-thread disk I/O.
+    /// Reads `awesome.json` (falling back to legacy `featured.json`) and the art cache directory
+    /// on the shared Store worker right after startup so opening Store does zero main-thread disk I/O.
     /// (`origins.json` was already loaded once in `Storefront::with_store`.)
     pub fn preload(&self) {
         self.spawn(|store| Done::Preloaded {
-            featured: store.featured_saved(),
+            awesome: store.awesome_saved(),
             cache: store.scan_cache(),
         });
     }
@@ -873,7 +879,7 @@ impl Storefront {
         self.art.clear();
         self.art_queue.clear();
         self.art_running = 0;
-        if self.saved_featured.is_none() {
+        if self.saved_awesome.is_none() {
             self.preload();
         }
         let search = self.search.take();
@@ -1111,7 +1117,7 @@ impl Storefront {
         self.home_pending = true;
         self.home_asked = now;
         if self.rows.is_empty() {
-            if let Some(saved) = self.saved_featured.clone() {
+            if let Some(saved) = self.saved_awesome.clone() {
                 self.home = Load::Ready(saved);
                 self.saved = true;
                 self.rebuild();
@@ -1119,7 +1125,7 @@ impl Storefront {
                 self.home = Load::Loading;
             }
         }
-        self.spawn(|store| Done::Home(store.featured()));
+        self.spawn(|store| Done::Home(store.awesome()));
     }
 
     #[cfg(test)]
@@ -1179,11 +1185,11 @@ impl Storefront {
         while let Ok(done) = self.work.try_recv() {
             changed = true;
             match done {
-                Done::Preloaded { featured, cache } => {
+                Done::Preloaded { awesome, cache } => {
                     self.disk_cache.extend(cache);
-                    if let Some(saved) = featured {
-                        if self.saved_featured.is_none() {
-                            self.saved_featured = Some(saved.clone());
+                    if let Some(saved) = awesome {
+                        if self.saved_awesome.is_none() {
+                            self.saved_awesome = Some(saved.clone());
                         }
                         if self.browsing
                             && self.rows.is_empty()
@@ -1198,10 +1204,10 @@ impl Storefront {
                 Done::Origins(origins) => {
                     self.origins = origins;
                 }
-                Done::Home(Ok(featured)) => {
+                Done::Home(Ok(awesome)) => {
                     self.home_pending = false;
-                    self.saved_featured = Some(featured.clone());
-                    self.home = Load::Ready(featured);
+                    self.saved_awesome = Some(awesome.clone());
+                    self.home = Load::Ready(awesome);
                     self.saved = false;
                     self.rebuild();
                     self.ensure_active_catalog(false);
@@ -1232,9 +1238,9 @@ impl Storefront {
                                                 items.push(g);
                                             }
                                         }
-                                        // Reapply the Store's combined Fame ranking after merging
+                                        // Reapply the Store's unified default ranking after merging
                                         // another page from independently paginated targets.
-                                        store::sort_by_fame(items);
+                                        store::sort_by_default(items);
                                     }
                                     if active {
                                         self.rebuild();
@@ -1515,14 +1521,14 @@ impl Storefront {
     }
 
     /// Cards currently displayed for a platform-filtered tab (`Games` or `Apps`).
-    fn effective_platform_cards(&self, featured: &Featured, kind: RowKind, platform: PlatformFilter) -> Vec<Summary> {
+    fn effective_platform_cards(&self, home: &[Summary], kind: RowKind, platform: PlatformFilter) -> Vec<Summary> {
         let key = CatalogKey { kind, platform };
         match self.catalog.get(&key) {
             Some(CatalogEntry { state: Load::Ready(items), .. }) => items.clone(),
             Some(CatalogEntry { state: Load::Loading, .. }) if platform != PlatformFilter::All => Vec::new(),
-            Some(CatalogEntry { state: Load::Loading, .. }) => category_cards(featured, kind),
+            Some(CatalogEntry { state: Load::Loading, .. }) => category_cards(home, kind),
             Some(CatalogEntry { state: Load::Failed(_), .. }) | None => {
-                category_cards_for_platform(featured, kind, platform)
+                category_cards_for_platform(home, kind, platform)
             }
         }
     }
@@ -1532,7 +1538,7 @@ impl Storefront {
     /// keeps focus on the same repository if still present; otherwise restores
     /// the platform's remembered slot from `catalog_cols`.
     fn rebuild_platform_row(&mut self, kind: RowKind, preserve_repo: bool) {
-        let Some(featured) = self.home.ready() else { return };
+        let Some(home) = self.home.ready() else { return };
         let Some(pos) = self.rows.iter().position(|r| r.kind == kind) else { return };
         let platform = self.platform_for(kind);
         let old_repo = preserve_repo
@@ -1541,7 +1547,7 @@ impl Storefront {
                 self.rows[pos].card(col).map(|g| g.repo.clone())
             })
             .flatten();
-        let cards = self.effective_platform_cards(featured, kind, platform);
+        let cards = self.effective_platform_cards(home, kind, platform);
         self.rows[pos].cards = cards;
         let slots = self.rows[pos].slots();
         let key = CatalogKey { kind, platform };
@@ -1566,12 +1572,12 @@ impl Storefront {
         let shown = self.rows.get(self.tab).map(|r| r.kind);
         let updates: Vec<Summary> = self.updates.iter().filter(|u| u.has_update()).map(update_card).collect();
         self.rows = match self.home.ready() {
-            Some(featured) => RowKind::ALL.iter().map(|&kind| {
+            Some(home) => RowKind::ALL.iter().map(|&kind| {
                 let cards = match kind {
-                    RowKind::Featured => featured_cards(featured),
+                    RowKind::Featured => featured_cards(home),
                     RowKind::Updates => updates.clone(),
                     RowKind::Games | RowKind::Apps | RowKind::Services => {
-                        self.effective_platform_cards(featured, kind, self.platform_for(kind))
+                        self.effective_platform_cards(home, kind, self.platform_for(kind))
                     }
                 };
                 Row { kind, cards }
@@ -2213,6 +2219,7 @@ fn update_card(update: &UpdateStatus) -> Summary {
         device_icon_url: update.device_icon_url.clone(),
         device_cover_url: None,
         version: update.version.clone(),
+        created_at: None,
         updated_at: None,
         downloads: 0,
         marks: Vec::new(),
@@ -2228,26 +2235,22 @@ fn update_card(update: &UpdateStatus) -> Summary {
     }
 }
 
-/// Featured: the hero cards, then the staff picks not among them.
-fn featured_cards(featured: &Featured) -> Vec<Summary> {
-    let picks = featured.sections.iter().filter(|s| s.id == STAFF_PICKS).flat_map(|s| &s.gizlets);
-    distinct(featured.hero.iter().chain(picks))
+/// Featured: the deduplicated `awesome` list in `default` rank order.
+fn featured_cards(home: &[Summary]) -> Vec<Summary> {
+    distinct(home.iter().filter(|g| !g.is_runtime()))
 }
 
-/// A category: its own section's gizlets plus any other listed gizlet of that
-/// category from `featured`, deduplicated and ranked in cumulative Fame order
-/// so offline fallback matches the live `/v1/gizlets` ordering.
-fn category_cards(featured: &Featured, kind: RowKind) -> Vec<Summary> {
-    let section = featured.sections.iter().filter(|s| Some(s.id.as_str()) == kind.section()).flat_map(|s| &s.gizlets);
-    let listed = featured.hero.iter().chain(featured.sections.iter().flat_map(|s| &s.gizlets));
-    let mut out = distinct(section.chain(listed.filter(|g| !g.is_runtime() && RowKind::of(g) == kind)));
-    store::sort_by_fame(&mut out);
+/// Offline / initial-seed slice of cached home items for a category, deduplicated and
+/// ranked in unified `default` order so offline fallback matches the live `/v1/gizlets` ordering.
+fn category_cards(home: &[Summary], kind: RowKind) -> Vec<Summary> {
+    let mut out = distinct(home.iter().filter(|g| !g.is_runtime() && RowKind::of(g) == kind));
+    store::sort_by_default(&mut out);
     out
 }
 
-/// Offline / initial-seed slice of `featured` for one `(Games | Apps, PlatformFilter)`.
-fn category_cards_for_platform(featured: &Featured, kind: RowKind, platform: PlatformFilter) -> Vec<Summary> {
-    let all = category_cards(featured, kind);
+/// Offline / initial-seed slice of `home` for one `(Games | Apps, PlatformFilter)`.
+fn category_cards_for_platform(home: &[Summary], kind: RowKind, platform: PlatformFilter) -> Vec<Summary> {
+    let all = category_cards(home, kind);
     if platform == PlatformFilter::All {
         return all;
     }
@@ -2311,7 +2314,7 @@ mod tests {
     #[test]
     fn a_site_change_discards_catalog_results_and_keeps_the_download_queue() {
         let mut store = front();
-        let old = Featured { hero: vec![card("old")], ..Featured::default() };
+        let old = vec![card("old")];
         store.home = Load::Ready(old.clone());
         store.rebuild();
         store.home_pending = true;
@@ -2338,19 +2341,18 @@ mod tests {
     #[test]
     fn the_tabs_are_fixed_and_filled_from_the_sections_and_categories() {
         let mut s = front();
-        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
-            "hero": [{ "repo": "h", "id": "dev.h", "name": "H", "category": "game" }],
-            "sections": [
-                { "id": "staff-picks", "title": "Picks", "gizlets": [{ "repo": "h", "id": "dev.h", "name": "H", "category": "game" }, { "repo": "t", "id": "dev.t", "name": "T", "kind": "service" }] },
-                { "id": "games", "title": "Games", "gizlets": [{ "repo": "b", "id": "dev.b", "name": "B", "category": "game" }] },
-                { "id": "new", "title": "New", "gizlets": [{ "repo": "a", "id": "dev.a", "name": "A" }, { "repo": "l", "id": "dev.l", "name": "L", "category": "learning" }] },
-            ],
-        })).unwrap());
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!([
+            { "repo": "h", "id": "dev.h", "name": "H", "category": "game" },
+            { "repo": "t", "id": "dev.t", "name": "T", "kind": "service" },
+            { "repo": "b", "id": "dev.b", "name": "B", "category": "game" },
+            { "repo": "a", "id": "dev.a", "name": "A" },
+            { "repo": "l", "id": "dev.l", "name": "L", "category": "learning" }
+        ])).unwrap());
         s.rebuild();
         let repos = |s: &Storefront, kind: RowKind| s.rows.iter().find(|r| r.kind == kind).unwrap().cards.iter().map(|g| g.repo.clone()).collect::<Vec<_>>();
         assert_eq!(s.rows.iter().map(|r| r.kind).collect::<Vec<_>>(), RowKind::ALL);
-        assert_eq!(repos(&s, RowKind::Featured), ["h", "t"], "the hero cards, then the staff picks not among them");
-        assert_eq!(repos(&s, RowKind::Games), ["b", "h"], "the games section first, then other games");
+        assert_eq!(repos(&s, RowKind::Featured), ["h", "t", "b", "a", "l"]);
+        assert_eq!(repos(&s, RowKind::Games), ["b", "h"]);
         assert_eq!(repos(&s, RowKind::Apps), ["a", "l"]);
         assert_eq!(repos(&s, RowKind::Services), ["t"]);
         assert_eq!(s.rows.last().unwrap().slots(), 0, "Updates shows without any update");
@@ -2385,11 +2387,9 @@ mod tests {
     fn a_category_shows_every_gizlet_in_a_grid() {
         let mut s = front();
         let count = STORE_COLUMNS * 2 + 2;
-        let gizlets: Vec<_> = (0..count).map(|i| serde_json::json!({ "repo": format!("g{i}"), "id": format!("dev.g{i}"), "name": format!("G{i}") })).collect();
-        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
-            "hero": [{ "repo": "h", "id": "dev.h", "name": "H", "category": "game" }],
-            "sections": [{ "id": "apps", "title": "Apps", "gizlets": gizlets }],
-        })).unwrap());
+        let mut gizlets: Vec<_> = (0..count).map(|i| serde_json::json!({ "repo": format!("g{i}"), "id": format!("dev.g{i}"), "name": format!("G{i}") })).collect();
+        gizlets.insert(0, serde_json::json!({ "repo": "h", "id": "dev.h", "name": "H", "category": "game" }));
+        s.home = Load::Ready(serde_json::from_value(serde_json::Value::Array(gizlets)).unwrap());
         s.rebuild();
         s.move_home(Action::R, STORE_COLUMNS);
         s.move_home(Action::R, STORE_COLUMNS);
@@ -2473,9 +2473,7 @@ mod tests {
     fn featured_is_a_gallery_left_and_right_go_through() {
         let mut s = front();
         let hero: Vec<_> = (0..3).map(|i| serde_json::json!({ "repo": format!("h{i}"), "id": format!("dev.h{i}"), "name": format!("H{i}") })).collect();
-        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
-            "hero": hero,
-        })).unwrap());
+        s.home = Load::Ready(serde_json::from_value(serde_json::Value::Array(hero)).unwrap());
         s.rebuild();
         let focused = |s: &Storefront| s.focused().unwrap().repo.clone();
         for _ in 0..4 {
@@ -2488,9 +2486,9 @@ mod tests {
         s.move_home(Action::Left, STORE_COLUMNS);
         assert_eq!(focused(&s), "h1");
 
-        s.home = Load::Ready(serde_json::from_value(serde_json::json!({ "sections": [] })).unwrap());
+        s.home = Load::Ready(Vec::new());
         s.rebuild();
-        assert!(s.focused().is_none(), "Featured is empty without hero cards or staff picks");
+        assert!(s.focused().is_none(), "Featured is empty without awesome cards");
     }
 
     #[test]
@@ -2744,19 +2742,13 @@ mod tests {
                 "category": cat, "device_icon_url": icon, "device_cover_url": cover,
             })
         };
-        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
-            "hero": [
-                make("h0", "game", "https://gizlet.io/assets/h0.png", Some("https://gizlet.io/assets/h0-cover.png")),
-                make("h1", "game", "https://gizlet.io/assets/h1.png", Some("https://gizlet.io/assets/h1-cover.png")),
-                make("h2", "game", "https://gizlet.io/assets/h2.png", Some("https://gizlet.io/assets/h2-cover.png")),
-            ],
-            "sections": [
-                { "id": "apps", "title": "Apps", "gizlets": [
-                    make("a0", "app", "https://gizlet.io/assets/a0.png", None),
-                    make("a1", "app", "https://gizlet.io/assets/a1.png", None),
-                ] },
-            ],
-        })).unwrap());
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!([
+            make("h0", "game", "https://gizlet.io/assets/h0.png", Some("https://gizlet.io/assets/h0-cover.png")),
+            make("h1", "game", "https://gizlet.io/assets/h1.png", Some("https://gizlet.io/assets/h1-cover.png")),
+            make("h2", "game", "https://gizlet.io/assets/h2.png", Some("https://gizlet.io/assets/h2-cover.png")),
+            make("a0", "app", "https://gizlet.io/assets/a0.png", None),
+            make("a1", "app", "https://gizlet.io/assets/a1.png", None),
+        ])).unwrap());
         let cached_h0_cover = s.store.cache_path("https://gizlet.io/assets/h0-cover.png");
         s.disk_cache.insert(cached_h0_cover.clone());
         s.rebuild();
@@ -2806,11 +2798,7 @@ mod tests {
 
     #[test]
     fn late_preload_restores_offline_catalogue_after_network_failure() {
-        let saved: Featured = serde_json::from_value(serde_json::json!({
-            "hero": [card("saved-hero")],
-            "sections": [],
-        }))
-        .unwrap();
+        let saved = vec![card("saved-hero")];
 
         // Order 1: network fails BEFORE preload completes -> late preload still populates the Store.
         let mut s = front();
@@ -2822,7 +2810,7 @@ mod tests {
 
         s.send
             .send(Done::Preloaded {
-                featured: Some(saved.clone()),
+                awesome: Some(saved.clone()),
                 cache: HashSet::new(),
             })
             .unwrap();
@@ -2837,7 +2825,7 @@ mod tests {
         s2.home = Load::Loading;
         s2.send
             .send(Done::Preloaded {
-                featured: Some(saved),
+                awesome: Some(saved),
                 cache: HashSet::new(),
             })
             .unwrap();
@@ -2859,13 +2847,9 @@ mod tests {
 
     #[test]
     fn site_changed_retains_offline_catalogue_and_sign_out_ignores_stale_account_check() {
-        let saved: Featured = serde_json::from_value(serde_json::json!({
-            "hero": [card("saved-after-switch")],
-            "sections": [],
-        }))
-        .unwrap();
+        let saved = vec![card("saved-after-switch")];
         let mut s = front();
-        s.saved_featured = Some(saved);
+        s.saved_awesome = Some(saved);
         s.site_changed(Some(100.0));
         assert!(matches!(s.home, Load::Ready(_)), "site_changed keeps saved offline catalogue ready while reloading");
         assert!(s.saved);
@@ -2962,23 +2946,17 @@ mod tests {
                 "kind": "app", "category": cat, "platform": plat,
             })
         };
-        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
-            "hero": [make("hero-native", "game", Some("native"))],
-            "sections": [
-                { "id": "games", "title": "Games", "gizlets": [
-                    make("g0", "game", Some("native")),
-                    make("g1", "game", Some("native")),
-                    make("g2", "game", Some("native")),
-                    make("g3", "game", Some("native")),
-                    make("g4", "game", Some("native")),
-                    make("pm0", "game", Some("portmaster")),
-                ] },
-                { "id": "apps", "title": "Apps", "gizlets": [
-                    make("a0", "app", Some("native")),
-                    make("a-nes", "app", Some("nes")),
-                ] },
-            ],
-        })).unwrap());
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!([
+            make("hero-native", "game", Some("native")),
+            make("g0", "game", Some("native")),
+            make("g1", "game", Some("native")),
+            make("g2", "game", Some("native")),
+            make("g3", "game", Some("native")),
+            make("g4", "game", Some("native")),
+            make("pm0", "game", Some("portmaster")),
+            make("a0", "app", Some("native")),
+            make("a-nes", "app", Some("nes")),
+        ])).unwrap());
         s.rebuild();
 
         // Featured ignores L2/R2 and never enters bar_focused.
@@ -3087,12 +3065,9 @@ mod tests {
                 "kind": "app", "category": cat, "platform": plat,
             })
         };
-        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
-            "sections": [{
-                "id": "games", "title": "Games",
-                "gizlets": [make("cached-nes", "game", "nes")]
-            }]
-        })).unwrap());
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!([
+            make("cached-nes", "game", "nes")
+        ])).unwrap());
         s.rebuild();
         s.move_home(Action::R, STORE_COLUMNS); // Games
 
@@ -3219,7 +3194,7 @@ mod tests {
         assert!(!s.catalog.contains_key(&nes_key), "stale reply from prior site must be dropped");
 
         // ReturnStore roundtrips platform selections and deserializes legacy JSON cleanly.
-        s.home = Load::Ready(Featured::default());
+        s.home = Load::Ready(Vec::new());
         s.rebuild();
         s.tab = 1;
         s.games_platform = PlatformFilter::Gba;
@@ -3257,20 +3232,14 @@ mod tests {
                 "kind": kind, "category": cat, "fame": fame,
             })
         };
-        s.home = Load::Ready(serde_json::from_value(serde_json::json!({
-            "sections": [
-                { "id": "games", "title": "Games", "gizlets": [
-                    make("low-game", "app", Some("game"), 10),
-                    make("top-game", "app", Some("game"), 500),
-                    make("mid-game", "app", Some("game"), 120),
-                ] },
-                { "id": "services", "title": "Services", "gizlets": [
-                    make("svc-low", "service", None, 20),
-                    make("svc-top", "service", None, 900),
-                    make("svc-mid", "service", None, 300),
-                ] },
-            ]
-        })).unwrap());
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!([
+            make("low-game", "app", Some("game"), 10),
+            make("top-game", "app", Some("game"), 500),
+            make("mid-game", "app", Some("game"), 120),
+            make("svc-low", "service", None, 20),
+            make("svc-top", "service", None, 900),
+            make("svc-mid", "service", None, 300),
+        ])).unwrap());
         s.rebuild();
 
         // Switch to Games -> offline fallback sorts cached cards by Fame descending.

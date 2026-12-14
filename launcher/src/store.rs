@@ -49,7 +49,7 @@ use std::sync::{
     atomic::{AtomicU64, AtomicU8, Ordering},
     Arc, OnceLock,
 };
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
 const IMAGE_LIMIT: u64 = 4 * 1024 * 1024;
@@ -292,6 +292,8 @@ pub struct Summary {
     pub device_icon_url: Option<String>,
     pub device_cover_url: Option<String>,
     pub version: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
     pub updated_at: Option<String>,
     #[serde(default)]
     pub downloads: u64,
@@ -572,7 +574,7 @@ pub struct Featured {
 }
 
 /// One page of listed gizlets for a Store category + optional platform across
-/// all compatible device targets, merged and ranked by cumulative Fame.
+/// all compatible device targets, merged and ranked by the unified `default` score.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CatalogPage {
     pub gizlets: Vec<Summary>,
@@ -581,15 +583,104 @@ pub struct CatalogPage {
     pub next_cursors: Vec<Option<String>>,
 }
 
-/// Orders Store search and catalog summaries by cumulative Fame descending,
-/// breaking ties by `updated_at` descending and then `repo` ascending.
-pub fn sort_by_fame(items: &mut [Summary]) {
+const MS_PER_DAY: f64 = 86_400_000.0;
+
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.sss]Z`) into Unix epoch milliseconds.
+pub fn parse_iso_ms(s: &str) -> Option<i64> {
+    let s = s.trim().strip_suffix('Z')?;
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hms, frac) = match time.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (time, None),
+    };
+    let mut t = hms.split(':');
+    let hour: u32 = t.next()?.parse().ok()?;
+    let min: u32 = t.next()?.parse().ok()?;
+    let sec: u32 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let ms: i64 = match frac {
+        Some(f) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => {
+            let mut val = 0i64;
+            let bytes = f.as_bytes();
+            for i in 0..3 {
+                val = val * 10 + i64::from(bytes.get(i).copied().map(|b| b - b'0').unwrap_or(0));
+            }
+            val
+        }
+        Some(_) => return None,
+        None => 0,
+    };
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    let secs = days.checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?;
+    secs.checked_mul(1_000)?.checked_add(ms)
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// Unified `default` ranking score matching gizlet.io (`src/db.ts`):
+/// `100 * flame / (flame + 200) + 30 / (1 + age_days / 7) + 8 / (1 + update_days / 3)`.
+/// When `created_at` is absent (older server or legacy cache), the new-launch term is 0.
+pub fn default_score_at(g: &Summary, now_ms: i64) -> f64 {
+    let f = g.fame as f64;
+    let fame_pts = 100.0 * f / (f + 200.0);
+    let new_pts = g
+        .created_at
+        .as_deref()
+        .and_then(parse_iso_ms)
+        .map(|created| {
+            let age_days = ((now_ms - created).max(0) as f64) / MS_PER_DAY;
+            30.0 / (1.0 + age_days / 7.0)
+        })
+        .unwrap_or(0.0);
+    let upd_pts = g
+        .updated_at
+        .as_deref()
+        .and_then(parse_iso_ms)
+        .map(|updated| {
+            let upd_days = ((now_ms - updated).max(0) as f64) / MS_PER_DAY;
+            8.0 / (1.0 + upd_days / 3.0)
+        })
+        .unwrap_or(0.0);
+    fame_pts + new_pts + upd_pts
+}
+
+/// Orders Store summaries by the unified `default` score descending at `now_ms`,
+/// breaking ties by `fame` descending, `updated_at` descending, and `repo` ascending.
+pub fn sort_by_default_at(items: &mut [Summary], now_ms: i64) {
     items.sort_unstable_by(|a, b| {
-        b.fame
-            .cmp(&a.fame)
+        default_score_at(b, now_ms)
+            .total_cmp(&default_score_at(a, now_ms))
+            .then_with(|| b.fame.cmp(&a.fame))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.repo.cmp(&b.repo))
     });
+}
+
+/// Orders Store summaries by the unified `default` score descending using the current wall clock.
+pub fn sort_by_default(items: &mut [Summary]) {
+    sort_by_default_at(items, now_epoch_ms());
 }
 
 impl CatalogPage {
@@ -916,6 +1007,10 @@ impl Store {
         self.control.as_ref().is_some_and(DownloadControl::cancelled)
     }
 
+    fn awesome_path(&self) -> PathBuf {
+        self.dir.join("awesome.json")
+    }
+
     fn featured_path(&self) -> PathBuf {
         self.dir.join("featured.json")
     }
@@ -927,51 +1022,15 @@ impl Store {
         format!("target={}&tier={}{}&hosted=1", encode(target), encode(&apps::device_tier()), Channel::Dev.query())
     }
 
-    /// The home lists, saved for when the device is offline: of every target
-    /// this device runs (the API matches targets exactly), its own first,
-    /// fetched concurrently via the shared Tokio HTTP pool.
-    pub fn featured(&self) -> Result<Featured, Error> {
-        let api = self.api();
-        let cache = self.featured_path();
-        let targets = apps::device_targets();
-        let urls: Vec<String> = targets
-            .iter()
-            .map(|target| format!("{api}/v1/featured?{}", Store::query(target)))
-            .collect();
-        let responses = get_many(&urls, JSON_LIMIT);
-        let mut featured = Featured::default();
-        for (i, resp) in responses.into_iter().enumerate() {
-            let got = resp.and_then(|body| serde_json::from_slice::<Featured>(&body).map_err(other));
-            match got {
-                Ok(more) => merge_featured(&mut featured, more),
-                // The device's own target answers for the Store; the others only add to it.
-                Err(e) if i == 0 => return Err(e),
-                Err(_) => {}
-            }
-        }
-        if let Ok(body) = serde_json::to_vec(&featured) {
-            let _ = write_atomic(&cache, &body);
-        }
-        Ok(featured)
-    }
-
-    /// The home lists last fetched.
-    pub fn featured_saved(&self) -> Option<Featured> {
-        serde_json::from_slice(&fs::read(self.featured_path()).ok()?).ok()
-    }
-
-    /// Listed apps and services this device can install that match `q`,
-    /// fetched concurrently across all compatible targets.
-    pub fn search(&self, q: &str) -> Result<Vec<Summary>, Error> {
+    fn fetch_gizlet_list(&self, suffix: &str) -> Result<Vec<Summary>, Error> {
         #[derive(Deserialize)]
         struct Page {
             gizlets: Vec<Summary>,
         }
         let api = self.api();
-        let encoded_q = encode(q.trim());
         let urls: Vec<String> = apps::device_targets()
             .iter()
-            .map(|target| format!("{api}/v1/gizlets?{}&limit=48&q={encoded_q}", Store::query(target)))
+            .map(|target| format!("{api}/v1/gizlets?{}{suffix}", Store::query(target)))
             .collect();
         let responses = get_many(&urls, JSON_LIMIT);
         let mut found: Vec<Summary> = Vec::new();
@@ -980,18 +1039,51 @@ impl Store {
             match resp.and_then(|body| serde_json::from_slice::<Page>(&body).map_err(other)) {
                 Ok(page) => {
                     for g in page.gizlets {
-                        if seen.insert(g.repo.clone()) {
+                        if !g.is_runtime() && seen.insert(g.repo.to_ascii_lowercase()) {
                             found.push(g);
                         }
                     }
                 }
+                // The device's own target answers for the Store; the others only add to it.
                 Err(e) if i == 0 => return Err(e),
                 Err(_) => {}
             }
         }
-        // Each target is ranked separately. Reapply the API's default order to the union.
-        sort_by_fame(&mut found);
+        sort_by_default(&mut found);
         Ok(found)
+    }
+
+    /// The Store's featured carousel: `awesome`-marked gizlets in `default` rank order
+    /// (falling back to top `default`-ranked listed gizlets when no `awesome` marks exist),
+    /// saved locally for offline boot.
+    pub fn awesome(&self) -> Result<Vec<Summary>, Error> {
+        let mut items = self.fetch_gizlet_list("&mark=awesome&limit=48")?;
+        if items.is_empty() {
+            items = self.fetch_gizlet_list("&limit=6")?;
+            items.truncate(6);
+        }
+        if let Ok(body) = serde_json::to_vec(&items) {
+            let _ = write_atomic(&self.awesome_path(), &body);
+        }
+        Ok(items)
+    }
+
+    /// The awesome list last fetched, falling back to a legacy `featured.json` cache on upgrade.
+    pub fn awesome_saved(&self) -> Option<Vec<Summary>> {
+        if let Ok(bytes) = fs::read(self.awesome_path()) {
+            if let Ok(items) = serde_json::from_slice::<Vec<Summary>>(&bytes) {
+                return Some(items);
+            }
+        }
+        let legacy: Featured = serde_json::from_slice(&fs::read(self.featured_path()).ok()?).ok()?;
+        Some(extract_legacy_featured(&legacy))
+    }
+
+    /// Listed apps and services this device can install that match `q`,
+    /// fetched concurrently across all compatible targets.
+    pub fn search(&self, q: &str) -> Result<Vec<Summary>, Error> {
+        let encoded_q = encode(q.trim());
+        self.fetch_gizlet_list(&format!("&limit=48&q={encoded_q}"))
     }
 
     /// Listed apps in `category` (`"game"` or `"app"`), optionally filtered by runtime
@@ -1104,7 +1196,7 @@ impl Store {
             return Err(first_err.unwrap_or_else(|| Error::Other("catalog request failed".into())));
         }
 
-        sort_by_fame(&mut found);
+        sort_by_default(&mut found);
         Ok(CatalogPage { gizlets: found, next_cursors })
     }
 
@@ -2195,25 +2287,26 @@ fn package_for<'a>(packages: &'a [Package], target: &str, tier: &str) -> Option<
     packages.iter().filter(fits).min_by_key(rank)
 }
 
-/// Adds the lists `more` has to `featured`: each gizlet once, each section once by id.
-fn merge_featured(featured: &mut Featured, more: Featured) {
-    for g in more.hero {
-        if !featured.hero.iter().any(|h| h.repo == g.repo) {
-            featured.hero.push(g);
+/// Extracts a deduplicated list of cards from a legacy `featured.json` payload
+/// (`hero` + `staff-picks`, falling back to any other sections) for seamless upgrades.
+pub fn extract_legacy_featured(featured: &Featured) -> Vec<Summary> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<Summary> = Vec::new();
+    let picks = featured.sections.iter().filter(|s| s.id == "staff-picks").flat_map(|s| &s.gizlets);
+    for g in featured.hero.iter().chain(picks) {
+        if !g.is_runtime() && seen.insert(g.repo.to_ascii_lowercase()) {
+            out.push(g.clone());
         }
     }
-    for section in more.sections {
-        match featured.sections.iter_mut().find(|s| s.id == section.id) {
-            Some(mine) => {
-                for g in section.gizlets {
-                    if !mine.gizlets.iter().any(|m| m.repo == g.repo) {
-                        mine.gizlets.push(g);
-                    }
-                }
+    if out.is_empty() {
+        for g in featured.sections.iter().flat_map(|s| &s.gizlets) {
+            if !g.is_runtime() && seen.insert(g.repo.to_ascii_lowercase()) {
+                out.push(g.clone());
             }
-            None => featured.sections.push(section),
         }
     }
+    sort_by_default(&mut out);
+    out
 }
 
 fn kind_of(kind: &str) -> Result<Kind, Error> {
@@ -2672,14 +2765,32 @@ mod tests {
     }
 
     #[test]
-    fn merges_the_lists_of_every_target() {
-        let g = |repo: &str| serde_json::from_value::<Summary>(serde_json::json!({ "repo": repo, "id": "dev.a.b", "name": repo })).unwrap();
-        let section = |id: &str, repos: &[&str]| Section { id: id.into(), title: id.into(), titles: BTreeMap::new(), layout: "row".into(), gizlets: repos.iter().map(|r| g(r)).collect() };
-        let mut featured = Featured { hero: vec![g("a")], sections: vec![section("new", &["a", "b"])] };
-        merge_featured(&mut featured, Featured { hero: vec![g("a"), g("m")], sections: vec![section("new", &["b", "m"]), section("games", &["m"])] });
-        assert_eq!(featured.hero.iter().map(|h| h.repo.as_str()).collect::<Vec<_>>(), ["a", "m"]);
-        let ids: Vec<_> = featured.sections.iter().map(|s| (s.id.as_str(), s.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>())).collect();
-        assert_eq!(ids, [("new", vec!["a", "b", "m"]), ("games", vec!["m"])]);
+    fn default_score_matches_server_formula_and_parses_iso_timestamps() {
+        let now = parse_iso_ms("2026-12-14T00:00:00.000Z").unwrap();
+        assert_eq!(parse_iso_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso_ms("1970-01-02T01:02:03.456Z"), Some((86_400 + 3_600 + 120 + 3) * 1_000 + 456));
+        assert_eq!(parse_iso_ms("not-a-date"), None);
+
+        let g = |repo: &str, fame: u64, created: Option<&str>, updated: Option<&str>| {
+            serde_json::from_value::<Summary>(serde_json::json!({
+                "repo": repo, "id": format!("dev.a.{repo}"), "name": repo,
+                "fame": fame, "created_at": created, "updated_at": updated,
+            }))
+            .unwrap()
+        };
+        let old_mid = g("old-mid", 85, Some("2026-11-04T00:00:00.000Z"), Some("2026-11-04T00:00:00.000Z"));
+        let brand_new = g("brand-new", 50, Some("2026-12-14T00:00:00.000Z"), Some("2026-12-14T00:00:00.000Z"));
+        let classic = g("classic", 500, Some("2026-11-04T00:00:00.000Z"), Some("2026-11-04T00:00:00.000Z"));
+        let mut items = vec![old_mid, brand_new, classic];
+        sort_by_default_at(&mut items, now);
+        assert_eq!(
+            items.iter().map(|s| s.repo.as_str()).collect::<Vec<_>>(),
+            ["classic", "brand-new", "old-mid"]
+        );
+
+        // Missing created_at degrades gracefully (fame + update pulse only).
+        let legacy = g("legacy", 200, None, None);
+        assert!((default_score_at(&legacy, now) - 50.0).abs() < 1e-6);
     }
 
     #[test]
@@ -2807,11 +2918,25 @@ mod tests {
     }
 
     #[test]
-    fn featured_cache_uses_one_file_and_rewrites_official_assets() {
+    fn awesome_cache_reads_awesome_json_and_falls_back_to_legacy_featured_json() {
         let dir = crate::apps::tests::temp("store-site");
         let library = Library::new(dir.clone());
         let store = Store::new(&library);
-        assert_eq!(store.featured_path(), dir.join("device/store/featured.json"));
+        assert_eq!(store.awesome_path(), dir.join("device/store/awesome.json"));
+        fs::create_dir_all(dir.join("device/store")).unwrap();
+        fs::write(
+            store.featured_path(),
+            serde_json::json!({
+                "hero": [{ "repo": "github.com/gizlet/a", "id": "dev.a", "name": "A", "fame": 100 }],
+                "sections": [{ "id": "staff-picks", "title": "Picks", "gizlets": [
+                    { "repo": "github.com/gizlet/b", "id": "dev.b", "name": "B", "fame": 200 }
+                ]}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let from_legacy = store.awesome_saved().unwrap();
+        assert_eq!(from_legacy.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["github.com/gizlet/b", "github.com/gizlet/a"]);
         let _ = fs::remove_dir_all(dir);
     }
 

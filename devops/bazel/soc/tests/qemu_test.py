@@ -768,7 +768,7 @@ Bun.serve({
     const device = url.searchParams.get("target") === TARGET && url.searchParams.get("tier") === "lite";
     const asked = url.searchParams.get("target");
     if (path === "/api/v1/featured" || path === "/api/v1/gizlets") {
-      if (!device || url.searchParams.has("kind")) return error(400, "bad_request", "the Store asks for apps and services for this device");
+      if (!device) return error(400, "bad_request", "the Store asks for this device");
       const app = summary(version);
       const { id, name, kind, version: clockVersion } = others[CLOCK];
       const clock = { repo: CLOCK, id, name, kind, version: clockVersion, visibility: "listed" };
@@ -778,8 +778,13 @@ Bun.serve({
           { id: "services", title: "Services", titles: { "zh-CN": "服务" }, layout: "row", gizlets: [clock] },
         ] });
       }
-      const q = url.searchParams.get("q") ?? "";
-      return json({ gizlets: [app, clock].filter(gizlet => gizlet.name.toLowerCase().includes(q.toLowerCase())), next_cursor: null });
+      const mark = url.searchParams.get("mark");
+      const kindFilter = url.searchParams.get("kind");
+      const q = (url.searchParams.get("q") ?? "").toLowerCase();
+      let list = mark === "awesome" ? [app] : [app, clock];
+      if (kindFilter) list = list.filter(gizlet => gizlet.kind === kindFilter);
+      if (q) list = list.filter(gizlet => gizlet.name.toLowerCase().includes(q));
+      return json({ gizlets: list, next_cursor: null });
     }
     if (path === "/api/v1/resolve") {
       const link = url.searchParams.get("url");

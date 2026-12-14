@@ -531,7 +531,7 @@ fn prefetch_icons(ui: &mut Ui, app: &App, slots: Range<usize>, columns: usize) {
 }
 
 /// What the home shows without lists: loading, offline or unreachable.
-fn state_card(p: &mut Painter, app: &App, home: &Load<gizlet_launcher::store::Featured>) {
+fn state_card(p: &mut Painter, app: &App, home: &Load<Vec<Summary>>) {
     let pal = p.colors();
     let w = 560.0f32.min(p.w - MARGIN * 2.0);
     let (x, y, h) = ((p.w - w) / 2.0, TOP_H + 70.0, 300.0);
