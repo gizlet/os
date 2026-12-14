@@ -6,6 +6,7 @@ Pages are laid out in logical units. rayui makes the screen 720 units tall and a
 
 | Page | What it does |
 | --- | --- |
+| Welcome | First-boot 3D Cover Flow language carousel (`Language::CONCRETE`) followed by a localized GPU welcome animation with procedural audio; shown once on a fresh card (`/data/device/settings/welcome-pending`) and never on OTA upgrades |
 | Home | Up to 8 most recently played or installed apps on a 3D carousel (plus a 9th-slot View All card when more than 8 are installed), with a centered Dock of Library, Services, Store, [Now Playing], Settings and Power below |
 | Library | A unified 4-column grid of all installed games and apps ordered by recent use, with a dynamic single-row installed platform bar (`L`/`R`) and a slide-out Tag filter drawer (`X`). Press `A` to launch or `Y` for details. |
 | Services | A 4-column grid of installed `.gzl` background services with running status sublines and a slide-out service Tag drawer (`X`). Press `A` or `Y` to manage status, start-at-boot controls, and details. |
@@ -629,7 +630,7 @@ GIZLET_FAKE_DEVICES=1 cargo run --release
 
 Apps installed into the launcher's data folder (`GIZLET_PREFIX` to choose another) appear in Apps; its `profiles/` holds the profiles, the first made at the first start. `GIZLET_TARGET=aarch64-unknown-linux-gnu` lets a Mac install a handheld package to see its tile.
 
-Keys follow [gizlet-device-input](https://github.com/gizlet/device-input): arrows or WASD (D-pad), Space / Enter / K (A), Backspace / J (B), I (X), U (Y), Q / E (L1 / R1), Z / C (L2 / R2), O (Select), P (Start), R / F (right stick up / down), overridable with `GIZLET_INPUT_CONFIG`. `GIZLET_WINDOW=640x480` sets the window size, `GIZLET_FAKE_DEVICES=1` simulates the battery, backlight, volume, Wi-Fi and ssh, and `GIZLET_SCRIPT` drives it from a script (see [script.rs](src/script.rs)). Set `GIZLET_FONT_DIR` to a Runtime's `share/fonts` to draw with Gizlet Sans as on the card.
+Keys follow [gizlet-device-input](https://github.com/gizlet/device-input): arrows or WASD (D-pad), Space / Enter / K (A), Backspace / J (B), I (X), U (Y), Q / E (L1 / R1), Z / C (L2 / R2), O (Select), P (Start), R / F (right stick up / down), overridable with `GIZLET_INPUT_CONFIG`. `GIZLET_WINDOW=640x480` sets the window size, `GIZLET_WELCOME=1` previews the first-boot language picker and welcome animation, `GIZLET_FAKE_DEVICES=1` simulates the battery, backlight, volume, Wi-Fi and ssh, and `GIZLET_SCRIPT` drives it from a script (see [script.rs](src/script.rs)). Set `GIZLET_FONT_DIR` to a Runtime's `share/fonts` to draw with Gizlet Sans as on the card.
 
 The first build fetches rayui and gizlet-device-input from GitHub at the release tags in [Cargo.toml](Cargo.toml); the other crates come from crates.io.
 

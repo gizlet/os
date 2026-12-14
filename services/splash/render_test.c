@@ -1,5 +1,5 @@
-/* Packing pixels for the framebuffer, layouts for both panels, drawing and
- * damage (render.h). */
+/* Packing pixels for the framebuffer, layouts for both panels, aurora
+ * backdrop, SDF drawing and damage (render.h). */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -28,7 +28,7 @@ static void packing(void) {
     CHECK(pixfmt_pack(&RGB565, 0xff0000) == 0xf800);
     CHECK(pixfmt_pack(&RGB565, 0x00ff00) == 0x07e0);
     CHECK(pixfmt_pack(&RGB565, 0x0000ff) == 0x001f);
-    CHECK(pixfmt_pack(&RGB565, 0x2b45ff) == ((0x2b >> 3) << 11 | (0x45 >> 2) << 5 | 0x1f));
+    CHECK(pixfmt_pack(&RGB565, 0x2b56ff) == ((0x2b >> 3) << 11 | (0x56 >> 2) << 5 | 0x1f));
     struct pixfmt bad = {4, 28, 8, 8, 8, 0, 8};
     CHECK(!pixfmt_valid(&bad));
     struct pixfmt eight = {1, 5, 3, 2, 3, 0, 2};
@@ -84,33 +84,20 @@ static bool inside(struct rect r, int w, int h) { return !rect_empty(r) && r.x0 
 static void layouts(void) {
     struct layout l;
     layout_init(&l, 640, 480);
-    CHECK(l.k == 1 && l.gw == 8 && l.gh == 16 && l.line_h == 24);
-    CHECK(l.mark_scale == 4.0f);
-    CHECK(l.term_w == 416 && l.bar_w == 416 && l.bar_h == 4 && l.term_x == 112);
+    CHECK(fabsf(l.mark_scale - 4.8f) < 1e-4f);
+    CHECK(l.bar_w == 248 && l.bar_h == 4);
     layout_init(&l, 1024, 768);
-    CHECK(l.k == 2 && l.gw == 16 && l.gh == 32 && l.line_h == 40);
-    CHECK(fabsf(l.mark_scale - 6.4f) < 1e-4f);
-    CHECK(l.term_w == 704 && l.bar_w == 704 && l.bar_h == 6);
+    CHECK(fabsf(l.mark_scale - 7.68f) < 1e-3f);
+    CHECK(l.bar_w == 397 && l.bar_h == 6);
     const int sizes[][2] = {{640, 480}, {1024, 768}, {800, 600}, {720, 720}, {480, 320}, {1920, 1080}};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         int w = sizes[i][0], h = sizes[i][1];
         layout_init(&l, w, h);
-        CHECK(inside(l.mark_box, w, h) && inside(l.footer_box, w, h) && inside(l.glow_box, w, h));
-        for (int r = 0; r < TL_VISIBLE; r++)
-            CHECK(inside(l.row_box[r], w, h));
-        /* The stream, the bar and the wordmark stack without overlapping. */
-        CHECK(l.mark_box.y1 <= l.row_box[0].y0);
-        CHECK(l.row_box[TL_VISIBLE - 1].y1 <= l.footer_box.y0);
-        CHECK(l.term_x >= 0 && l.term_x + l.term_w <= w);
-        /* The longest line and [OK] fit. */
-        char text[ROW_MAX];
-        uint32_t colors[ROW_MAX];
-        int longest = 0;
-        for (int s = 0; s < TL_SCRIPT_LINES; s++) {
-            int n = row_text(&tl_script[s], "1024x768@60", text, colors);
-            longest = n > longest ? n : longest;
-        }
-        CHECK((longest + 5) * l.gw <= l.term_w);
+        CHECK(inside(l.mark_box, w, h) && inside(l.word_box, w, h) && inside(l.bar_box, w, h));
+        /* The mark, the wordmark and the bar stack without overlapping. */
+        CHECK(l.mark_box.y1 <= l.word_box.y0);
+        CHECK(l.word_box.y1 <= l.bar_box.y0);
+        CHECK(l.bar_x >= 0 && l.bar_x + l.bar_w <= w);
     }
 }
 
@@ -124,59 +111,80 @@ static void frames(int w, int h) {
     struct layout l;
     layout_init(&l, w, h);
     struct canvas c = {calloc((size_t)w * h, sizeof(uint32_t)), w, h};
+    struct canvas bg = {calloc((size_t)w * h, sizeof(uint32_t)), w, h};
+    backdrop_fill(&l, &bg);
     struct rect all = {0, 0, w, h};
     struct timeline tl;
     tl_init(&tl, "640x480@60");
     struct tl_frame f;
+
     /* The first frame is black. */
     tl_frame_at(&tl, 0, &f);
-    paint(&l, &f, tl.mode, &c, all);
+    paint(&l, &bg, &f, &c, all);
     for (int i = 0; i < w * h; i++)
         CHECK(c.px[i] == 0);
-    /* Beat 2: the mark is drawn, the corners are the canvas colour. */
-    for (double t = 0; t < 1.2; t += 1.0 / 60)
+
+    /* Beat 2 (t = 1.60, outside sheen sweep): mark drawn, aurora active, wordmark & bar lit. */
+    for (double t = 0; t < 1.6; t += 1.0 / 60)
         tl_advance(&tl, t);
-    tl_frame_at(&tl, 1.2, &f);
-    paint(&l, &f, tl.mode, &c, all);
-    CHECK(at(&c, 0, 0) == RGB_CANVAS && at(&c, w - 1, h - 1) == RGB_CANVAS);
+    tl_frame_at(&tl, 1.6, &f);
+    CHECK(f.sheen < -1.0f);
+    paint(&l, &bg, &f, &c, all);
     CHECK(at(&c, sx(&l, 21.4f), sy(&l, 18)) == RGB_SUN);
     CHECK(at(&c, sx(&l, 32.6f), sy(&l, 20)) == RGB_SUN);
     CHECK(at(&c, sx(&l, 24), sy(&l, 31.3f)) == RGB_SUN);
     CHECK(at(&c, sx(&l, 27), sy(&l, 18)) != RGB_SUN);
-    CHECK(at(&c, sx(&l, 41.5f), sy(&l, 31.5f)) == RGB_WHITE || f.cursor_alpha < 1);
-    /* The glow is blue beside the mark and gone past its edge. */
-    uint32_t beside = at(&c, l.glow_cx - 80 * l.s, l.glow_cy);
-    CHECK((beside & 0xff) > (RGB_CANVAS & 0xff) + 8);
-    CHECK(at(&c, l.glow_cx - l.glow_r1 - 2, l.glow_cy) == RGB_CANVAS);
-    /* Text in the stream: some pixel of the first row is not the background. */
-    int lit = 0;
-    for (int y = l.row_box[0].y0; y < l.row_box[0].y1; y++)
-        for (int x = l.row_box[0].x0; x < l.row_box[0].x1; x++)
-            lit += c.px[y * w + x] != background_at(&l, x, y, f.glow);
-    CHECK(lit > 50);
-    /* Repainting only a damaged rectangle gives the same pixels as a full repaint. */
+
+    /* The aurora backdrop illuminates the area beside the mark above the dark corner. */
+    uint32_t corner = at(&c, 2, h - 2);
+    uint32_t beside = at(&c, l.mark_cx - 110 * l.s, l.mark_cy);
+    CHECK((beside & 0xff) > (corner & 0xff) + 20);
+
+    /* Geometric SDF wordmark has lit pixels inside word_box. */
+    int word_lit = 0;
+    for (int y = l.word_box.y0; y < l.word_box.y1; y++)
+        for (int x = l.word_box.x0; x < l.word_box.x1; x++)
+            word_lit += c.px[y * w + x] != bg.px[y * w + x];
+    CHECK(word_lit > 80);
+
+    /* Repainting only damaged rectangles gives the exact same pixels as a full repaint. */
     struct timeline tl2 = tl;
     struct tl_frame next;
-    tl_advance(&tl2, 1.25);
-    tl_frame_at(&tl2, 1.25, &next);
+    tl_advance(&tl2, 1.65);
+    tl_frame_at(&tl2, 1.65, &next);
     struct rect rects[DAMAGE_RECTS];
-    int n = damage_rects(&l, frame_damage(&l, &f, &next, tl.mode), rects);
+    int n = damage_rects(&l, frame_damage(&l, &f, &next), rects);
     CHECK(n >= 1);
     for (int i = 0; i < n; i++)
-        paint(&l, &next, tl.mode, &c, rects[i]);
+        paint(&l, &bg, &next, &c, rects[i]);
     uint32_t *full = calloc((size_t)w * h, sizeof(uint32_t));
     struct canvas reference = {full, w, h};
-    paint(&l, &next, tl.mode, &reference, all);
+    paint(&l, &bg, &next, &reference, all);
     CHECK(memcmp(full, c.px, (size_t)w * h * sizeof(uint32_t)) == 0);
+
+    /* During a specular sheen sweep, mark pixels brighten above RGB_SUN. */
+    tl_frame_at(&tl2, TL_SHEEN_START + TL_SHEEN_DUR * 0.45, &next);
+    CHECK(next.sheen > -0.5f && next.sheen < 1.5f);
+    paint(&l, &bg, &next, &reference, all);
+    int brightened = 0;
+    for (int y = l.mark_box.y0; y < l.mark_box.y1; y++)
+        for (int x = l.mark_box.x0; x < l.mark_box.x1; x++)
+            if ((reference.px[y * w + x] & 0xff) > (RGB_SUN & 0xff) + 40 &&
+                ((reference.px[y * w + x] >> 16) & 0xff) >= 0xf8)
+                brightened++;
+    CHECK(brightened > 10);
+
     /* The end of Beat 3 is black again. */
-    tl_finish(&tl2, 1.3);
-    tl_advance(&tl2, 1.3 + TL_FINISH);
-    tl_frame_at(&tl2, 1.3 + TL_FINISH, &next);
+    tl_finish(&tl2, 1.7);
+    tl_advance(&tl2, 1.7 + TL_FINISH);
+    tl_frame_at(&tl2, 1.7 + TL_FINISH, &next);
     CHECK(next.done);
-    paint(&l, &next, tl.mode, &c, all);
+    paint(&l, &bg, &next, &c, all);
     for (int i = 0; i < w * h; i++)
         CHECK(c.px[i] == 0);
+
     free(full);
+    free(bg.px);
     free(c.px);
 }
 
@@ -190,52 +198,40 @@ static void damage(void) {
     struct tl_frame a, b;
     tl_frame_at(&tl, 3, &a);
     b = a;
-    CHECK(frame_damage(&l, NULL, &a, tl.mode) == DAMAGE_ALL);
-    CHECK(frame_damage(&l, &a, &b, tl.mode) == 0);
+    CHECK(frame_damage(&l, NULL, &a) == DAMAGE_ALL);
+    CHECK(frame_damage(&l, &a, &b) == 0);
     b.progress = a.progress + 0.1f;
-    CHECK(frame_damage(&l, &a, &b, tl.mode) == DAMAGE_FOOTER);
+    CHECK(frame_damage(&l, &a, &b) == DAMAGE_BAR);
     b = a;
-    b.cursor_alpha = 0.28f;
-    CHECK(frame_damage(&l, &a, &b, tl.mode) == DAMAGE_MARK);
+    b.cursor_alpha = 0.75f;
+    CHECK(frame_damage(&l, &a, &b) == DAMAGE_MARK);
+    b = a;
+    b.sheen = 0.4f;
+    CHECK(frame_damage(&l, &a, &b) == DAMAGE_MARK);
+    b = a;
+    b.word_alpha = 0.5f;
+    CHECK(frame_damage(&l, &a, &b) == DAMAGE_WORD);
     b = a;
     b.master = 0.5f;
-    CHECK(frame_damage(&l, &a, &b, tl.mode) == DAMAGE_ALL);
+    CHECK(frame_damage(&l, &a, &b) == DAMAGE_ALL);
     b = a;
     b.glow = 0.5f;
-    CHECK(frame_damage(&l, &a, &b, tl.mode) == DAMAGE_GLOW);
-    b = a;
-    b.row[3].typed = b.row[3].typed < 0 ? 0 : -1;
-    CHECK(frame_damage(&l, &a, &b, tl.mode) == DAMAGE_ROW(3));
+    CHECK(frame_damage(&l, &a, &b) == DAMAGE_ALL);
     struct rect rects[DAMAGE_RECTS];
-    CHECK(damage_rects(&l, DAMAGE_MARK | DAMAGE_ROW(1) | DAMAGE_FOOTER | DAMAGE_GLOW, rects) == 4);
+    CHECK(damage_rects(&l, DAMAGE_MARK | DAMAGE_WORD | DAMAGE_BAR, rects) == 3);
     CHECK(damage_rects(&l, DAMAGE_ALL | DAMAGE_MARK, rects) == 1 && rects[0].x1 == 640 && rects[0].y1 == 480);
 }
 
-static void rows(void) {
-    char text[ROW_MAX];
-    uint32_t colors[ROW_MAX];
-    int n = row_text(&tl_script[1], "640x480@60", text, colors);
-    CHECK(!strcmp(text, "init   rk3326.vop2      640x480@60") && n == (int)strlen(text));
-    CHECK(colors[0] == RGB_COBALT_BRIGHT && colors[7] == RGB_INK && colors[n - 1] == RGB_SUN);
-    n = row_text(&tl_script[2], "", text, colors);
-    CHECK(!strcmp(text, "load   panfrost.gles3   mali-g31") && colors[n - 1] == RGB_ARG);
-    n = row_text(&tl_ready, "", text, colors);
-    CHECK(!strcmp(text, "ready  g_ -> launcher") && colors[0] == RGB_SUN && colors[n - 1] == RGB_WHITE);
-    /* Characters outside the font draw as '?', within the clip only. */
-    uint32_t px[64 * 32] = {0};
-    struct canvas c = {px, 64, 32};
-    struct rect clip = {0, 0, 8, 16};
-    draw_text(&c, clip, 0, 0, 1, "\x01\x7f", 2, RGB_WHITE, 1);
-    int lit = 0, outside = 0;
-    for (int y = 0; y < 32; y++) {
-        for (int x = 0; x < 64; x++) {
-            if (x < 8 && y < 16)
-                lit += px[y * 64 + x] != 0;
-            else
-                outside += px[y * 64 + x] != 0;
-        }
+static void wordmark_glyphs(void) {
+    const char *chars = "GIZLETOS";
+    for (int i = 0; chars[i]; i++) {
+        int inside_px = 0;
+        for (int y = -20; y <= 20; y++)
+            for (int x = -20; x <= 20; x++)
+                if (sd_glyph(chars[i], x / 32.0f, y / 32.0f) <= 0.0f)
+                    inside_px++;
+        CHECK(inside_px > 40 && inside_px < 900);
     }
-    CHECK(lit > 0 && outside == 0);
 }
 
 int main(void) {
@@ -248,7 +244,7 @@ int main(void) {
     frames(640, 480);
     frames(1024, 768);
     damage();
-    rows();
+    wordmark_glyphs();
     if (failures) {
         fprintf(stderr, "%d checks failed\n", failures);
         return 1;

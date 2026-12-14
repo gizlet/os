@@ -36,6 +36,8 @@ mod system;
 mod sysui;
 mod theme;
 mod ui;
+mod welcome;
+mod welcome_audio;
 mod zones;
 
 use gizlet_launcher::splash::{self, Splash};
@@ -191,13 +193,40 @@ fn window_size() -> (i32, i32) {
 const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e0da}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e2d8}\u{e2fa}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e470}\u{e472}\u{e4c2}\u{e4c4}\u{e4ea}\u{e4ec}\u{e4ee}\u{e4f0}\u{e610}\u{e956}\u{ea08}\u{ea5e}\u{eae8}\u{edde}";
 
 /// Every interface string in the current language, so the first frames need no atlas rebuild.
+/// When starting on `Page::Welcome`, seeds every concrete language's welcome metadata and UI
+/// strings up front so confirming a language and entering Home requires zero atlas rebuilds.
 /// Timezone names are omitted from cold seed and added incrementally on demand when opened.
 fn seed(app: &app::App) -> Vec<String> {
-    let mut seed: Vec<String> = i18n::T::ALL.iter().map(|t| t.get(app.lang()).to_string()).collect();
+    let mut seed: Vec<String> = if app.page() == app::Page::Welcome {
+        let mut out = Vec::new();
+        for &lang in settings::Language::CONCRETE {
+            let m = lang.meta();
+            out.extend([
+                m.script_glyph,
+                m.native_name,
+                m.badge,
+                m.os_name,
+                m.choose_prompt,
+                m.welcome_line,
+                m.tagline,
+                m.confirm_hint,
+                m.switch_hint,
+                m.skip_hint,
+            ].into_iter().map(str::to_string));
+            out.extend(i18n::T::ALL.iter().map(|t| t.get(lang).to_string()));
+            let code = lang.app_code();
+            out.extend(app.apps.iter().map(|a| a.manifest.name_for(code).to_string()));
+            out.extend(app.installed_services().iter().map(|s| s.package.manifest.name_for(code).to_string()));
+        }
+        out
+    } else {
+        let mut out: Vec<String> = i18n::T::ALL.iter().map(|t| t.get(app.lang()).to_string()).collect();
+        let lang = app.lang_code();
+        out.extend(app.apps.iter().map(|a| a.manifest.name_for(lang).to_string()));
+        out.extend(app.installed_services().iter().map(|s| s.package.manifest.name_for(lang).to_string()));
+        out
+    };
     seed.push("0123456789:%+-·°×←→↑↓•[]()/.|,：一二三四五六日月星期简体中文abcdefABCDEFxXHzdBmVmAWmsIRQ".into());
-    let lang = app.lang_code();
-    seed.extend(app.apps.iter().map(|a| a.manifest.name_for(lang).to_string()));
-    seed.extend(app.installed_services().iter().map(|s| s.package.manifest.name_for(lang).to_string()));
     seed
 }
 
@@ -301,6 +330,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     let volume_feedback = gizlet_launcher::volume_keys::feedback_socket().ok();
     let mut player = sound::Player::default();
     let mut speech = Speech::default();
+    let mut welcome_audio = welcome_audio::WelcomeAudio::default();
     if let Some(boot_splash) = boot_splash {
         if splash_finishing && !boot_splash.wait_finish(splash::FINISH_WAIT) {
             println!("Gizlet launcher: the boot splash did not finish in time");
@@ -387,7 +417,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             #[cfg(not(target_os = "linux"))]
             app.refresh_apps_async();
             // `gizlet start` asks over ssh: the start script runs the app next.
-            if KMS && app.can_leave() && std::path::Path::new(apps::LAUNCH_REQUEST).exists() {
+            if KMS && app.can_leave() && app.page() != app::Page::Welcome && std::path::Path::new(apps::LAUNCH_REQUEST).exists() {
                 break;
             }
         }
@@ -428,6 +458,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
 
         if app.page() == app::Page::AudioTest {
             speech.stop();
+            welcome_audio.stop();
         }
         app.sync_audio_diag(&mut player);
         app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
@@ -435,18 +466,31 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         if let Some(step) = volume_feedback.as_ref().and_then(gizlet_launcher::volume_keys::latest_step) {
             app.hardware_volume(step);
         }
+        if app.take_welcome_rumble() {
+            controls.rumble(0.28, 0.45, 70);
+        }
+        let welcome_cues = app.take_welcome_cues();
+        if !welcome_cues.is_empty() && app.settings.ui_sounds && app.page() != app::Page::AudioTest {
+            speech.stop();
+            let gain = app.sound_gain();
+            for cue in welcome_cues {
+                welcome_audio.play(&mut player, cue, gain);
+            }
+        }
+        welcome_audio.tick();
         let sounds = app.take_sounds();
         if app.page() != app::Page::AudioTest {
             if let Some(clip) = app.take_clip() {
+                welcome_audio.stop();
                 speech.play(&mut player, clip);
             }
         }
         if speech.tick() == Some(false) {
             app.speaker_busy();
         }
-        // While speech holds the audio device, skip interface sounds so the
-        // background audio worker does not touch raylib's audio state.
-        if !speech.active() && !app.audio_diag_player_paused() {
+        // While speech or welcome audio holds the audio device, skip interface sounds so
+        // the background audio worker does not touch raylib's audio state.
+        if !speech.active() && !welcome_audio.active() && !app.audio_diag_player_paused() {
             if KMS && app.take_audio_reset() {
                 player = sound::Player::default();
             }
@@ -467,9 +511,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         painter.resize();
         if app.lang() != last_lang {
             last_lang = app.lang();
-            painter.fonts.reset_seed(seed(&app).iter().map(String::as_str));
-            if painter.fonts.has_phosphor() {
-                painter.fonts.ensure(PHOSPHOR_SEED);
+            if app.page() != app::Page::Welcome {
+                painter.fonts.reset_seed(seed(&app).iter().map(String::as_str));
+                if painter.fonts.has_phosphor() {
+                    painter.fonts.ensure(PHOSPHOR_SEED);
+                }
             }
         }
         // Every frame is drawn while the user acts and transitions run. Then
@@ -604,6 +650,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     player.shutdown_fast();
     drop(ui);
     drop(painter);
+    drop(welcome_audio);
     drop(speech);
     drop(player);
     unsafe {

@@ -15,6 +15,7 @@ mod settings;
 mod store;
 mod test;
 mod tile;
+mod welcome;
 
 use crate::app::{App, HomeButton, Page};
 use crate::frame_log::FrameTimer;
@@ -272,6 +273,7 @@ pub struct Ui {
     hero_morph: Option<HeroMorph>,
     bg: chrome::BackgroundCache,
     carousel: carousel::LibraryCarousel,
+    welcome: welcome::WelcomeUi,
     /// Unified async artwork cache (installed icons + Store art).
     art: ArtCache,
     tiles: tile::TileMasks,
@@ -390,7 +392,7 @@ impl Ui {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.art.has_pending() || self.tiles.has_pending() || self.carousel.has_pending()
+        self.art.has_pending() || self.tiles.has_pending() || self.carousel.has_pending() || self.welcome.has_pending()
     }
 
     /// Pre-uploads fonts, `ShapeAtlas`, `TileMasks`, visible Home icons, and
@@ -452,6 +454,9 @@ impl Ui {
             t.mark_prepare_font();
         }
         self.tiles.prepare_frame();
+        if app.page() == Page::Welcome {
+            self.welcome.prepare_frame(p, app, dt);
+        }
         if app.page() == Page::ButtonTest {
             test::prepare_frame(p);
         }
@@ -532,7 +537,7 @@ impl Ui {
             self.page_since += dt;
         }
 
-        let skip_bg = store::fullscreen_viewer_open(app) || app.page() == Page::DisplayTest;
+        let skip_bg = store::fullscreen_viewer_open(app) || matches!(app.page(), Page::DisplayTest | Page::Welcome);
         let kb_clip = overlays::keyboard_opaque_top(p, app);
         if let Some(top) = kb_clip {
             p.push_clip(rayui::geom::Rect::new(0.0, 0.0, p.w, top));
@@ -540,6 +545,7 @@ impl Ui {
 
         let aura_moving = if skip_bg { false } else { self.bg.draw(p, app, dt) };
         match app.page() {
+            Page::Welcome => self.welcome.draw(p, app),
             Page::Home => home::draw(self, p, app, dt),
             Page::Kids => home::kids(self, p, app, dt),
             Page::Library | Page::Services => library_grid::draw(self, p, app, dt),
@@ -632,6 +638,7 @@ impl Ui {
                 self.shots_x.to_bits(),
                 self.np_list_y,
             )
+            || app.page() == Page::Welcome
             || aura_moving
             || hero_moving
             || launch_t > 0.0
@@ -659,6 +666,7 @@ fn prewarm_visible_text(
 ) {
     let lang = app.lang_code();
     match app.page() {
+        Page::Welcome => welcome::prewarm_text(p),
         Page::Home => {
             p.prewarm_text(app.t(T::Recent), 21.0, Weight::Bold);
             if app.home_has_view_all() {

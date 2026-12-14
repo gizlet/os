@@ -11,8 +11,84 @@ pub enum Language {
     En,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LanguageMeta {
+    pub lang: Language,
+    pub code: &'static str,
+    pub script_glyph: &'static str,
+    pub native_name: &'static str,
+    pub badge: &'static str,
+    pub os_name: &'static str,
+    pub choose_prompt: &'static str,
+    pub welcome_line: &'static str,
+    pub tagline: &'static str,
+    pub confirm_hint: &'static str,
+    pub switch_hint: &'static str,
+    pub skip_hint: &'static str,
+    pub aurora_tint: [u8; 3],
+    pub card_top: u32,
+    pub card_bottom: u32,
+}
+
 impl Language {
     pub const ALL: [Language; 3] = [Language::Auto, Language::ZhCn, Language::En];
+    /// All concrete selectable languages (excluding [`Language::Auto`]).
+    /// First-boot 3D language picker, glyph pre-seeding, and wrap threshold read this list directly.
+    pub const CONCRETE: &'static [Language] = &[Language::ZhCn, Language::En];
+
+    /// Metadata for a concrete language; [`Language::Auto`] resolves first.
+    pub fn meta(self) -> LanguageMeta {
+        match self.resolve() {
+            Language::ZhCn => LanguageMeta {
+                lang: Language::ZhCn,
+                code: "zh-cn",
+                script_glyph: "中",
+                native_name: "简体中文",
+                badge: "ZH · CN",
+                os_name: "质子 OS",
+                choose_prompt: "选择系统语言",
+                welcome_line: "你好，欢迎来到质子 OS",
+                tagline: "你的掌上世界，此刻开启",
+                confirm_hint: "确认",
+                switch_hint: "切换语言",
+                skip_hint: "跳过",
+                aurora_tint: [255, 206, 76],
+                card_top: 0x2e2a45,
+                card_bottom: 0x171b2d,
+            },
+            Language::En | Language::Auto => LanguageMeta {
+                lang: Language::En,
+                code: "en",
+                script_glyph: "Aa",
+                native_name: "English",
+                badge: "EN · INTL",
+                os_name: "Gizlet OS",
+                choose_prompt: "Select Language",
+                welcome_line: "Hello, welcome to Gizlet OS",
+                tagline: "Your pocket world awaits",
+                confirm_hint: "Confirm",
+                switch_hint: "Switch",
+                skip_hint: "Skip",
+                aurora_tint: [64, 198, 255],
+                card_top: 0x1b3150,
+                card_bottom: 0x121c30,
+            },
+        }
+    }
+
+    /// Parses a concrete language key (`zh-cn`, `en`, ...); ignores `auto` and unknown values.
+    pub fn parse_concrete(key: &str) -> Option<Language> {
+        let key = key.trim();
+        Self::CONCRETE.iter().copied().find(|l| l.key() == key)
+    }
+
+    /// Resolves `self`, consulting an optional device-wide default language when set to [`Language::Auto`].
+    pub fn resolve_with_default(self, device_default: Option<Language>) -> Language {
+        match self {
+            Language::Auto => device_default.filter(|l| *l != Language::Auto).unwrap_or_else(|| self.resolve()),
+            other => other,
+        }
+    }
 
     /// The concrete language: `ZhCn` or `En`. `Auto` is resolved once per
     /// run, as it is read on every frame and macOS's preference needs a process.
@@ -42,7 +118,7 @@ impl Language {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Language::Auto => "auto",
             Language::ZhCn => "zh-cn",
@@ -226,9 +302,68 @@ pub fn settings_path(profile: &Path) -> PathBuf {
     profile.join("launcher/settings.ini")
 }
 
+/// First-boot welcome marker created once by `gizlet-mount-data` on a fresh card
+/// and removed atomically once the user confirms a language.
+pub fn welcome_pending_path(prefix: &Path) -> PathBuf {
+    prefix.join("device/settings/welcome-pending")
+}
+
+/// Device-wide default language written at first-boot completion so newly created
+/// profiles inherit the chosen language rather than falling back to `LC_ALL=C`.
+pub fn default_language_path(prefix: &Path) -> PathBuf {
+    prefix.join("device/settings/default-language")
+}
+
+/// Loads the stored device-wide default language, if valid.
+pub fn load_default_language(prefix: &Path) -> Option<Language> {
+    let text = std::fs::read_to_string(default_language_path(prefix)).ok()?;
+    Language::parse_concrete(&text)
+}
+
+/// Atomically persists the device-wide default language (`zh-cn`, `en`, ...).
+pub fn save_default_language(prefix: &Path, lang: Language) -> std::io::Result<()> {
+    let concrete = lang.resolve();
+    crate::write_atomic(&default_language_path(prefix), format!("{}\n", concrete.key()).as_bytes())
+}
+
+/// Whether the Launcher should enter the first-boot welcome flow on startup.
+///
+/// - `GIZLET_WELCOME=1` always forces the welcome flow (for testing/preview).
+/// - `GIZLET_SCRIPT` without `GIZLET_WELCOME=1` skips it so scripted tests stay deterministic.
+/// - Otherwise returns true iff `<prefix>/device/settings/welcome-pending` exists.
+pub fn should_show_welcome(prefix: &Path) -> bool {
+    if std::env::var_os("GIZLET_WELCOME").is_some_and(|v| v == "1") {
+        return true;
+    }
+    if std::env::var_os("GIZLET_SCRIPT").is_some() {
+        return false;
+    }
+    welcome_pending_path(prefix).is_file()
+}
+
+/// Removes the first-boot welcome marker and fsyncs its parent directory.
+pub fn clear_welcome_pending(prefix: &Path) -> std::io::Result<()> {
+    let path = welcome_pending_path(prefix);
+    match std::fs::remove_file(&path) {
+        Ok(()) => crate::sync_parent_dir(&path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// The current profile's Launcher settings.
 pub fn current() -> Settings {
-    crate::profiles::Profiles::open().current_dir().map(|dir| Settings::load(&settings_path(&dir))).unwrap_or_default()
+    let prefix = crate::apps::prefix();
+    let mut s = crate::profiles::Profiles::new(prefix.clone())
+        .current_dir()
+        .map(|dir| Settings::load(&settings_path(&dir)))
+        .unwrap_or_default();
+    if s.language == Language::Auto {
+        if let Some(dev) = load_default_language(&prefix) {
+            s.language = dev;
+        }
+    }
+    s
 }
 
 /// The data root without `GIZLET_PREFIX`: the data partition, `/data`, on
@@ -313,5 +448,42 @@ mod tests {
         let settings = Settings::parse("theme = light\nfavorite = io.gizlet.tailscale\nfavorite = ../bad\nfavorite = io.gizlet.overeaten\n");
         assert_eq!(settings, Settings { theme: Theme::Light, ..Settings::default() });
         assert!(!settings.render().contains("favorite"));
+    }
+
+    #[test]
+    fn concrete_languages_and_device_default_language_round_trip() {
+        assert!(Language::CONCRETE.len() >= 2);
+        for &lang in Language::CONCRETE {
+            assert_ne!(lang, Language::Auto);
+            assert_eq!(Language::parse_concrete(lang.key()), Some(lang));
+            let meta = lang.meta();
+            assert_eq!(meta.lang, lang);
+            assert!(!meta.native_name.is_empty());
+            assert!(!meta.choose_prompt.is_empty());
+            assert!(!meta.welcome_line.is_empty());
+            assert!(!meta.tagline.is_empty());
+        }
+        assert_eq!(Language::parse_concrete("auto"), None);
+        assert_eq!(Language::parse_concrete("unknown"), None);
+
+        assert_eq!(Language::Auto.resolve_with_default(Some(Language::ZhCn)), Language::ZhCn);
+        assert_eq!(Language::Auto.resolve_with_default(Some(Language::En)), Language::En);
+        assert_eq!(Language::En.resolve_with_default(Some(Language::ZhCn)), Language::En);
+
+        let dir = std::env::temp_dir().join(format!("gizlet-welcome-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_default_language(&dir), None);
+        save_default_language(&dir, Language::ZhCn).unwrap();
+        assert_eq!(load_default_language(&dir), Some(Language::ZhCn));
+
+        let marker = welcome_pending_path(&dir);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        assert!(marker.is_file());
+        clear_welcome_pending(&dir).unwrap();
+        assert!(!marker.exists());
+        // Clearing an already absent marker succeeds idempotently.
+        clear_welcome_pending(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -8,7 +8,7 @@
  * /run/gizlet-launcher-release (the Launcher selected).
  *
  * /run/gizlet-splash.sock (0600) takes one line per command:
- *   finish  Beat 3: a 260 ms ending into black. The connection closes once
+ *   finish  Beat 3: a 280 ms ending into black. The connection closes once
  *           the screen is black and the console is back in text mode.
  *   stop    Clear the screen and exit at once, for a custom boot.ini entry or
  *           the recovery shell.
@@ -463,8 +463,11 @@ static int run(void) {
     else
         snprintf(mode, sizeof(mode), "%dx%d", fb.w, fb.h);
     struct canvas canvas = {calloc((size_t)fb.w * fb.h, sizeof(uint32_t)), fb.w, fb.h};
-    if (!canvas.px) {
+    struct canvas backdrop = {calloc((size_t)fb.w * fb.h, sizeof(uint32_t)), fb.w, fb.h};
+    if (!canvas.px || !backdrop.px) {
         say("out of memory");
+        free(canvas.px);
+        free(backdrop.px);
         close_server(&sv);
         munmap(fb.map, fb.map_len);
         close(fb.fd);
@@ -475,6 +478,7 @@ static int run(void) {
     double pid_at = -1;
     struct layout layout;
     layout_init(&layout, fb.w, fb.h);
+    backdrop_fill(&layout, &backdrop);
     struct timeline tl;
     tl_init(&tl, mode);
     struct tl_frame prev, cur;
@@ -523,9 +527,9 @@ static int run(void) {
         tl_advance(&tl, t);
         tl_frame_at(&tl, t, &cur);
         struct rect rects[DAMAGE_RECTS];
-        int n = damage_rects(&layout, frame_damage(&layout, drawn ? &prev : NULL, &cur, tl.mode), rects);
+        int n = damage_rects(&layout, frame_damage(&layout, drawn ? &prev : NULL, &cur), rects);
         for (int i = 0; i < n; i++)
-            paint(&layout, &cur, tl.mode, &canvas, rects[i]);
+            paint(&layout, &backdrop, &cur, &canvas, rects[i]);
         copy_out(&fb, &canvas, rects, n);
         prev = cur;
         drawn = true;
@@ -544,6 +548,7 @@ static int run(void) {
     close_server(&sv);
     munmap(fb.map, fb.map_len);
     close(fb.fd);
+    free(backdrop.px);
     free(canvas.px);
     say("%s after %.2f s", ended, now() - start);
     return 0;

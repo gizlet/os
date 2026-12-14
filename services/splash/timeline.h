@@ -1,15 +1,16 @@
-/* What the boot splash shows at each moment: the four beats, the fake
- * coding stream and the progress bar, from the time since the first frame
- * and the boot milestones seen so far. Pure functions, tested on the
- * computer running Bazel (timeline_test.c).
+/* What the boot splash shows at each moment: the three beats, the g_ mark's
+ * stroke-on with pen-tip spark and periodic specular sheen, the geometric
+ * wordmark, and the progress bar following real boot milestones. Pure
+ * functions, tested on the computer running Bazel (timeline_test.c).
  *
- * Beat 1 (0-0.45 s): the white cursor blinks twice and slides right while
- * the sun-yellow g strokes on. Beat 2 (to the handoff): four lines of fake
- * code type out under the mark, each ending in a green [OK], and the bar
- * glides toward the ceiling of the latest milestone. Beat 3 (260 ms from
- * the handoff): the current line settles, `ready g_ -> launcher` appears,
- * the bar fills, and after an 80 ms hold the frame fades to black in 180 ms.
- * `stop` skips Beat 3: the splash clears the screen at once. */
+ * Beat 1 (0-0.65 s): the midnight aurora veil fades in, the white cursor
+ * ignites and slides right while the sun-yellow g strokes on with a glowing
+ * tip spark, and the wordmark and hairline bar appear. Beat 2 (to the
+ * handoff): the bar glides toward the ceiling of the latest milestone, the
+ * cursor breathes softly, and a warm specular sheen sweeps across the g every
+ * 2 seconds. Beat 3 (280 ms from the handoff): the bar fills with a sheen
+ * sweep across the mark, holds briefly, and fades softly to black. `stop`
+ * skips Beat 3: the splash clears the screen at once. */
 #ifndef GIZLET_SPLASH_TIMELINE_H
 #define GIZLET_SPLASH_TIMELINE_H
 
@@ -17,68 +18,29 @@
 #include <stdbool.h>
 #include <string.h>
 
-#define TL_FADE_IN 0.12
-#define TL_BEAT1_END 0.45
+#define TL_FADE_IN 0.22
+#define TL_GLOW_IN 0.55
+#define TL_BEAT1_END 0.65
 /* A finish before this point waits for the g to be drawn. */
-#define TL_EARLIEST_HANDOFF 0.46
-#define TL_STREAM_START 0.42
-#define TL_STREAM_FADE 0.18
-#define TL_BAR_START 0.30
-#define TL_BAR_FADE 0.25
-#define TL_PROGRESS_START 0.35
+#define TL_EARLIEST_HANDOFF 0.66
+#define TL_WORD_START 0.32
+#define TL_WORD_FADE 0.30
+#define TL_BAR_START 0.36
+#define TL_BAR_FADE 0.28
+#define TL_PROGRESS_START 0.40
 /* Each second the bar covers this share of what is left to its ceiling. */
-#define TL_PROGRESS_RATE 1.4
-#define TL_FINISH 0.26
-#define TL_FINISH_FILL 0.14
-#define TL_FINISH_HOLD 0.08
-/* A line types out over this share of its time and shows [OK] from the next. */
-#define TL_TYPE_SHARE 0.72
-#define TL_OK_SHARE 0.84
-#define TL_VISIBLE 4
+#define TL_PROGRESS_RATE 1.5
+#define TL_SHEEN_START 0.72
+#define TL_SHEEN_PERIOD 2.0
+#define TL_SHEEN_DUR 0.75
+#define TL_FINISH 0.28
+#define TL_FINISH_FILL 0.13
+#define TL_FINISH_HOLD 0.06
 
 enum tl_milestone { TL_VAR, TL_DATA, TL_RELEASE, TL_MILESTONES };
 
 /* The bar's ceiling before any milestone and after each. */
-static const double tl_ceilings[TL_MILESTONES + 1] = {0.26, 0.46, 0.72, 0.88};
-
-struct tl_line {
-    const char *verb;
-    const char *target;
-    /* NULL on the init line: the panel's mode goes there. */
-    const char *arg;
-    bool ok;
-    double seconds;
-};
-
-/* The core sequence, then lines for a slow boot (a first boot growing the
- * data partition, e2fsck); past the end the slow lines repeat. */
-static const struct tl_line tl_script[] = {
-    {"$", "gizlet", "--boot --pocket", false, 0.30},
-    {"init", "rk3326.vop2", NULL, true, 0.34},
-    {"load", "panfrost.gles3", "mali-g31", true, 0.34},
-    {"mount", "/data", ":: ext4", true, 0.38},
-    {"bind", "profile/home", "default", true, 0.34},
-    {"link", "runtime.1", "mesa+raylib", true, 0.38},
-    {"warm", "shaders[0x1f]", "es3.0", true, 0.36},
-    {"sync", "joypad.evdev", "ABXY", true, 0.34},
-    {"check", "card.blocks", "meta_bg", true, 0.52},
-    {"grow", "ext4.groups", "noinit_itable", true, 0.56},
-    {"index", "cartridges", "*.gzl", true, 0.48},
-    {"tune", "schedutil", "600MHz", true, 0.48},
-    {"seed", "glyph.atlas", "gizlet.sans", true, 0.50},
-    {"boot", "gizlet.launcher", "drm/kms", true, 0.52},
-};
-#define TL_SCRIPT_LINES ((int)(sizeof(tl_script) / sizeof(tl_script[0])))
-#define TL_LOOP_FIRST 8
-#define TL_LOOP_LINES 5
-
-static const struct tl_line tl_ready = {"ready", "g_ -> launcher", "", true, 0.0};
-
-static inline const struct tl_line *tl_script_line(int index) {
-    if (index < TL_SCRIPT_LINES)
-        return &tl_script[index];
-    return &tl_script[TL_LOOP_FIRST + (index - TL_SCRIPT_LINES) % TL_LOOP_LINES];
-}
+static const double tl_ceilings[TL_MILESTONES + 1] = {0.26, 0.46, 0.74, 0.90};
 
 struct timeline {
     /* Seconds since the first frame each milestone was seen; negative until then. */
@@ -88,26 +50,14 @@ struct timeline {
     double progress;
     double progress_at_handoff;
     double last_t;
-    /* The panel's mode for the init line, such as 640x480@60. */
+    /* The panel's mode for diagnostics, such as 640x480@60. */
     char mode[24];
-};
-
-/* One visible line of the stream. */
-struct tl_row {
-    const struct tl_line *line;
-    /* The position in the stream, so a row that scrolls is redrawn. */
-    int index;
-    /* Characters shown, or -1 for the whole line. */
-    int typed;
-    bool ok;
-    bool caret;
-    float alpha;
 };
 
 struct tl_frame {
     /* Everything is multiplied by this (1: as drawn, 0: black). */
     float master;
-    /* The cobalt glow behind the mark, 0 to 1. */
+    /* The layered aurora backdrop strength, 0 to 1. */
     float glow;
     /* How much of the g is drawn, 0 to 1, and its size relative to the final one. */
     float draw;
@@ -115,9 +65,9 @@ struct tl_frame {
     float cursor_alpha;
     float cursor_slide;
     float cursor_pulse;
-    float stream_alpha;
-    int rows;
-    struct tl_row row[TL_VISIBLE];
+    /* Diagonal specular sheen sweep position (-0.6..1.6 when active, -2 when idle). */
+    float sheen;
+    float word_alpha;
     float bar_alpha;
     float progress;
     /* Beat 3 is over: the screen is black. */
@@ -173,7 +123,7 @@ static inline double tl_ceiling(const struct timeline *tl, double t) {
 
 /* Moves the bar to time T, which never goes back. Below the handoff the bar
  * glides toward the ceiling of the latest milestone without reaching it; from
- * the handoff it fills in 140 ms. */
+ * the handoff it fills in 130 ms. */
 static inline void tl_advance(struct timeline *tl, double t) {
     if (t < tl->last_t)
         t = tl->last_t;
@@ -193,65 +143,6 @@ static inline void tl_advance(struct timeline *tl, double t) {
     double ceiling = tl_ceiling(tl, t);
     if (tl->progress < ceiling)
         tl->progress += (ceiling - tl->progress) * (1 - exp(-(t - from) * TL_PROGRESS_RATE));
-}
-
-/* Fills ROW with the visible lines of the stream at stream time S (seconds
- * since it started), or frozen at the handoff with the ready line. */
-static inline int tl_stream(const struct timeline *tl, double t, struct tl_row *row) {
-    bool handoff = tl_handing_off(tl, t);
-    double s = (handoff ? tl->handoff_at : t) - TL_STREAM_START;
-    if (s <= 0)
-        return 0;
-    /* The line typing now and how far it is. */
-    int index = 0;
-    double start = 0;
-    for (;;) {
-        double seconds = tl_script_line(index)->seconds;
-        if (s < start + seconds || index >= 100000)
-            break;
-        start += seconds;
-        index++;
-    }
-    double local = (s - start) / tl_script_line(index)->seconds;
-    int last = index + (handoff ? 1 : 0);
-    int first = last - (TL_VISIBLE - 1);
-    if (first < 0)
-        first = 0;
-    int rows = 0;
-    for (int i = first; i <= last; i++) {
-        struct tl_row *r = &row[rows++];
-        bool ready = handoff && i == last;
-        r->line = ready ? &tl_ready : tl_script_line(i);
-        r->index = i;
-        bool current = !handoff && i == index;
-        bool done = !current || local >= TL_OK_SHARE;
-        r->typed = -1;
-        if (current && !done) {
-            r->typed = (int)(tl_clamp(local / TL_TYPE_SHARE, 0, 1) * 1000);
-        }
-        r->ok = done && r->line->ok;
-        r->caret = current && !done;
-        r->alpha = 0;
-    }
-    static const float age_alpha[TL_VISIBLE] = {1.0f, 0.66f, 0.38f, 0.18f};
-    for (int i = 0; i < rows; i++)
-        row[i].alpha = age_alpha[rows - 1 - i];
-    return rows;
-}
-
-/* The number of characters of a typed share (r->typed in thousandths) of a
- * line LENGTH characters long: at least one. */
-static inline int tl_typed_chars(int typed, int length) {
-    if (typed < 0)
-        return length;
-    int n = (int)((long)typed * length / 1000);
-    return n < 1 ? 1 : n > length ? length : n;
-}
-
-/* Whether a line of the stream is being typed at T, for the cursor's glow. */
-static inline bool tl_typing(const struct tl_frame *f) {
-    return f->rows > 0 && f->row[f->rows - 1].caret &&
-           f->row[f->rows - 1].typed >= 0 && f->row[f->rows - 1].typed < 1000;
 }
 
 /* ---- Commands and ending by itself ---- */
@@ -330,27 +221,35 @@ static inline void tl_frame_at(const struct timeline *tl, double t, struct tl_fr
             f->master = (float)(1 - tl_ease_in_out((ft - hold) / (1 - hold)));
         }
     }
-    f->glow = (float)tl_ease_out(t / TL_BEAT1_END);
-    f->draw = (float)tl_clamp((t - 0.14) / 0.32, 0, 1);
-    f->scale = (float)(0.96 + 0.04 * tl_ease_out(f->draw));
-    f->cursor_slide = (float)tl_clamp((t - 0.12) / 0.24, 0, 1);
-    f->stream_alpha = (float)tl_ease_out((t - TL_STREAM_START) / TL_STREAM_FADE);
-    f->rows = tl_stream(tl, t, f->row);
-    if (t < 0.14) {
-        /* Two quick blinks. */
-        f->cursor_alpha = (t < 0.06 || t >= 0.10) ? 1.0f : 0.0f;
+    f->glow = (float)tl_ease_out(t / TL_GLOW_IN);
+    f->draw = (float)tl_clamp((t - 0.12) / 0.48, 0, 1);
+    f->scale = (float)(0.94 + 0.06 * tl_ease_out(f->draw));
+    f->cursor_slide = (float)tl_clamp((t - 0.08) / 0.34, 0, 1);
+    if (t < 0.10) {
+        f->cursor_alpha = (float)tl_ease_out(t / 0.10);
+        f->cursor_pulse = 0.85f * f->cursor_alpha;
     } else if (handoff) {
-        f->cursor_alpha = 1;
-        f->cursor_pulse = 1;
+        f->cursor_alpha = 1.0f;
+        f->cursor_pulse = 1.0f;
     } else if (t < TL_BEAT1_END) {
-        f->cursor_alpha = 1;
+        f->cursor_alpha = 1.0f;
+        f->cursor_pulse = 0.85f;
     } else {
-        /* A terminal cursor's blink, glowing while a line types. */
-        double cycle = fmod(t - TL_BEAT1_END, 0.68);
-        bool typing = tl_typing(f);
-        f->cursor_alpha = (typing || cycle < 0.44) ? 1.0f : 0.28f;
-        f->cursor_pulse = typing ? 0.7f : 0.0f;
+        /* Gentle pocket-console breathing instead of harsh terminal blinking. */
+        double breath = 0.5 + 0.5 * sin((t - TL_BEAT1_END) * 3.1);
+        f->cursor_alpha = (float)(0.72 + 0.28 * breath);
+        f->cursor_pulse = (float)(0.28 + 0.32 * breath);
     }
+    f->sheen = -2.0f;
+    if (handoff) {
+        double sp = tl_clamp((t - tl->handoff_at) / 0.16, 0, 1);
+        f->sheen = (float)(-0.5 + sp * 2.1);
+    } else if (t >= TL_SHEEN_START) {
+        double cycle = fmod(t - TL_SHEEN_START, TL_SHEEN_PERIOD);
+        if (cycle < TL_SHEEN_DUR)
+            f->sheen = (float)(-0.6 + (cycle / TL_SHEEN_DUR) * 2.2);
+    }
+    f->word_alpha = (float)tl_ease_out((t - TL_WORD_START) / TL_WORD_FADE);
     f->bar_alpha = (float)tl_ease_out((t - TL_BAR_START) / TL_BAR_FADE);
     f->progress = (float)tl->progress;
 }

@@ -11,6 +11,8 @@ use crate::keyboard::{self, Keyboard};
 use crate::printers::{self, PrintersUi};
 use crate::remote_ui::RemoteUi;
 use crate::settings::{Language, Power, Settings, Theme};
+use crate::welcome::WelcomeState;
+use crate::welcome_audio::WelcomeCue;
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{
     valid_hostname, BtDevice, BtState, DeviceKind, Event, LocalAudioOutput, Missing, PollTier, PowerAction, Request, Snapshot, Storage, System, WifiNetwork,
@@ -72,6 +74,8 @@ pub const HOME_RECENT_LIMIT: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
+    /// First-boot 3D language carousel and localized welcome animation.
+    Welcome,
     #[serde(alias = "FavoriteOrder")]
     Home,
     #[serde(alias = "Games", alias = "Apps", alias = "Learning")]
@@ -101,6 +105,7 @@ impl Page {
     /// Short stable name for frame logs and telemetry.
     pub fn name(self) -> &'static str {
         match self {
+            Page::Welcome => "Welcome",
             Page::Home => "Home",
             Page::Library => "Library",
             Page::Services => "Services",
@@ -1502,6 +1507,12 @@ pub struct App {
     prefix: PathBuf,
     pub settings: Settings,
     settings_path: PathBuf,
+    /// Device-wide default language written by first-boot welcome (`device/settings/default-language`).
+    default_language: Option<Language>,
+    /// Active first-boot 3D language carousel and welcome animation state.
+    pub welcome: Option<WelcomeState>,
+    welcome_cues: Vec<WelcomeCue>,
+    welcome_rumble: bool,
     pub power: Power,
     release: Option<String>,
     pages: Vec<Page>,
@@ -1663,7 +1674,8 @@ impl App {
                 .take_while(|page| {
                     !matches!(
                         page,
-                        Page::ProfileDetails
+                        Page::Welcome
+                            | Page::ProfileDetails
                             | Page::BtRemoteConfig
                             | Page::NowPlaying
                             | Page::DisplayTest
@@ -1704,6 +1716,7 @@ impl App {
             return false;
         }
         self.pages = saved.pages;
+        self.welcome = None;
         // Legacy "FavoriteOrder" aliases to Page::Home; strip any duplicate trailing Home entries.
         while self.pages.len() > 1 && self.pages[1] == Page::Home {
             self.pages.remove(1);
@@ -1788,6 +1801,7 @@ impl App {
         let library = Library::new(prefix.clone());
         let settings_path = crate::settings::settings_path(library.profile());
         let settings = Settings::load(&settings_path);
+        let default_language = crate::settings::load_default_language(&prefix);
         let mut store = Storefront::new(&library, prefix.clone());
         // At start: whether the session is still good, and ending those a sign-out left offline.
         store.check_account(0.0);
@@ -1814,6 +1828,10 @@ impl App {
             prefix: prefix.clone(),
             settings,
             settings_path,
+            default_language,
+            welcome: None,
+            welcome_cues: Vec::new(),
+            welcome_rumble: false,
             power: Power::load(Power::path()),
             release,
             system: System::start(prefix.clone()),
@@ -1915,6 +1933,10 @@ impl App {
         inbox::take_device_stars(&app.prefix).finish();
         inbox::take_stars(app.library.profile()).finish();
         app.enter_mode();
+        if !app.kids && crate::settings::should_show_welcome(&app.prefix) {
+            app.pages = vec![Page::Welcome];
+            app.welcome = Some(WelcomeState::new(app.time));
+        }
         // Print jobs left unfinished go on in the background so startup never blocks on spool I/O.
         let spool_prefix = app.prefix.clone();
         let _ = std::thread::Builder::new().name("spool-resume".into()).spawn(move || {
@@ -2004,7 +2026,7 @@ impl App {
     }
 
     pub fn lang(&self) -> Language {
-        self.settings.language.resolve()
+        self.settings.language.resolve_with_default(self.default_language)
     }
 
     pub fn load_update_status(&mut self) {
@@ -2066,7 +2088,8 @@ impl App {
     /// or the button test's live sticks. Static dialogs and the keyboard sleep
     /// at idle (the keyboard wakes at 2 Hz in `main.rs` for its blinking caret).
     pub fn animating(&self) -> bool {
-        self.launching.is_some()
+        self.page() == Page::Welcome
+            || self.launching.is_some()
             || self.dialog.as_ref().is_some_and(|d| self.time - d.opened < OVERLAY_ENTRANCE_SECONDS)
             || self.cast_pin.as_ref().is_some_and(|p| p.submitting || self.time - p.opened < OVERLAY_ENTRANCE_SECONDS)
             || self.bt_passkey.as_ref().is_some_and(|_| true)
@@ -2111,6 +2134,16 @@ impl App {
     /// The sounds to play now.
     pub fn take_sounds(&mut self) -> Vec<Sfx> {
         std::mem::take(&mut self.sounds)
+    }
+
+    /// Procedural welcome cues queued since the last frame.
+    pub fn take_welcome_cues(&mut self) -> Vec<WelcomeCue> {
+        std::mem::take(&mut self.welcome_cues)
+    }
+
+    /// True once when language confirmation requests a brief haptic tap.
+    pub fn take_welcome_rumble(&mut self) -> bool {
+        std::mem::take(&mut self.welcome_rumble)
     }
 
     /// True once when the active Bluetooth audio speaker changes, so the main
@@ -2700,7 +2733,7 @@ impl App {
 
     /// The language as apps get it in `GIZLET_LANG`.
     pub fn lang_code(&self) -> &'static str {
-        self.settings.language.app_code()
+        self.lang().app_code()
     }
 
     /// Synchronizes the resolved A/B swap state for hints and `gizlet-bt-remote`.
@@ -2815,9 +2848,12 @@ impl App {
         self.sync_update_site();
         // Before the focus is taken for sounds: the dock may move under it.
         self.update_now_playing(input);
+        let was_welcome = self.page() == Page::Welcome;
         let before = self.place();
         let keep = self.handle_input(input, dt);
-        self.hear(&before, input);
+        if !was_welcome && self.page() != Page::Welcome {
+            self.hear(&before, input);
+        }
         #[cfg(unix)]
         self.poll_shared_storage();
         let next_tier = if self.page() == Page::Settings { PollTier::Settings } else { PollTier::Idle };
@@ -3757,6 +3793,7 @@ impl App {
             }
         }
         match self.page() {
+            Page::Welcome => self.welcome_input(input),
             Page::Home => self.home_input(input),
             Page::Library | Page::Services => self.grid_input(input),
             Page::Settings => self.settings_input(input),
@@ -3774,6 +3811,50 @@ impl App {
             Page::Diagnostics => self.diagnostics_input(input),
         }
         !self.leave
+    }
+
+    fn welcome_input(&mut self, input: &Input) {
+        let now = self.time;
+        let chosen = self.welcome.as_mut().and_then(|w| w.handle_input(input, now));
+        if let Some(lang) = chosen {
+            self.persist_welcome_language(lang);
+        }
+        if let Some(w) = self.welcome.as_mut() {
+            w.tick(now);
+            self.welcome_cues.extend(w.take_cues());
+            if w.take_rumble() {
+                self.welcome_rumble = true;
+            }
+        }
+        if self.welcome.as_ref().is_some_and(|w| w.finished) {
+            self.finish_welcome();
+        }
+    }
+
+    fn persist_welcome_language(&mut self, chosen: Language) {
+        let concrete = chosen.resolve();
+        self.settings.language = concrete;
+        self.default_language = Some(concrete);
+        self.revision += 1;
+
+        let settings_path = self.settings_path.clone();
+        let settings_bytes = self.settings.render().into_bytes();
+        let prefix = self.prefix.clone();
+        // Single ordered job: persist profile settings.ini and device default-language
+        // before removing welcome-pending so a sudden power cut never drops the marker
+        // without the chosen language durably on disk.
+        self.bg_writer.run_job(move || {
+            gizlet_launcher::write_atomic(&settings_path, &settings_bytes)?;
+            crate::settings::save_default_language(&prefix, concrete)?;
+            crate::settings::clear_welcome_pending(&prefix)?;
+            Ok(())
+        });
+    }
+
+    fn finish_welcome(&mut self) {
+        self.welcome = None;
+        self.enter_mode();
+        self.revision += 1;
     }
 
     fn button_test_input(&mut self, input: &Input, dt: f32) {
@@ -11669,6 +11750,67 @@ mod tests {
         assert_eq!(app.store.games_platform, PlatformFilter::PortMaster);
         app.store_input(&press(Action::L2));
         assert_eq!(app.store.games_platform, PlatformFilter::Native);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn first_boot_welcome_persists_language_and_never_retriggers_on_existing_cards() {
+        let prefix = test_prefix("first-boot-welcome");
+
+        // 1. Existing card without welcome-pending goes straight to Home (OTA-upgrade safe).
+        let existing = App::with_prefix(prefix.clone(), None);
+        assert_eq!(existing.page(), Page::Home);
+        assert!(existing.welcome.is_none());
+        drop(existing);
+
+        // 2. Fresh card with welcome-pending opens Page::Welcome directly.
+        let marker = crate::settings::welcome_pending_path(&prefix);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app.page(), Page::Welcome);
+        assert!(app.welcome.is_some());
+        assert!(app.animating());
+
+        // Power cut before pressing A leaves welcome-pending intact and resumes OOBE.
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.page(), Page::Welcome);
+        assert!(marker.is_file());
+        assert_eq!(app.take_welcome_cues(), vec![WelcomeCue::Focus(1)]);
+        drop(app);
+
+        // 3. Reboot resumes OOBE, switch to English and confirm with A.
+        let mut app = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app.page(), Page::Welcome);
+        app.update(&press(Action::Right), 0.016);
+        let _ = app.take_welcome_cues();
+        app.update(&press(Action::A), 0.016);
+        app.flush_saves();
+
+        // Language + device default-language persisted, welcome-pending removed, Welcome animation plays.
+        assert_eq!(app.settings.language, Language::En);
+        assert_eq!(app.lang(), Language::En);
+        assert_eq!(app.lang_code(), "en");
+        assert!(!marker.exists(), "welcome-pending cleared after confirm");
+        assert_eq!(crate::settings::load_default_language(&prefix), Some(Language::En));
+        assert_eq!(Settings::load(&app.settings_path).language, Language::En);
+        assert_eq!(app.take_welcome_cues(), vec![WelcomeCue::ConfirmSpark]);
+        assert!(app.take_welcome_rumble());
+        assert_eq!(app.page(), Page::Welcome, "still playing localized welcome ceremony");
+
+        // Welcome chime triggers after delay; finishes cleanly into Page::Home.
+        app.update(&Input::default(), (crate::welcome::WELCOME_CHIME_DELAY + 0.05) as f32);
+        assert_eq!(app.take_welcome_cues(), vec![WelcomeCue::WelcomeChime]);
+        app.update(&Input::default(), crate::welcome::WELCOME_ANIM_SECONDS as f32);
+        assert_eq!(app.page(), Page::Home);
+        assert!(app.welcome.is_none());
+        drop(app);
+
+        // 4. Subsequent boot starts directly on Home in the chosen language.
+        let after = App::with_prefix(prefix.clone(), None);
+        assert_eq!(after.page(), Page::Home);
+        assert_eq!(after.lang(), Language::En);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

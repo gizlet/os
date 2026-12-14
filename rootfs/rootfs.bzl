@@ -47,8 +47,6 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.timer": "usr/lib/systemd/system/gizlet-late-log.timer",
     "//services/session:gizlet-session.service": "usr/lib/systemd/system/gizlet-session.service",
     "//services/splash:gizlet-splash.service": "usr/lib/systemd/system/gizlet-splash.service",
-    # Spleen, the bitmap font built into gizlet-splash.
-    "//services/splash:spleen-LICENSE": "usr/share/licenses/gizlet-splash/spleen-LICENSE",
     "//rootfs:usr/lib/systemd/system/gizlet-services.service": "usr/lib/systemd/system/gizlet-services.service",
     "//rootfs:usr/lib/systemd/system/gizlet-ssh.service": "usr/lib/systemd/system/gizlet-ssh.service",
     "//rootfs:usr/lib/systemd/system/gizlet-switches.service": "usr/lib/systemd/system/gizlet-switches.service",
@@ -163,5 +161,4 @@ ROOTFS_LICENSES = [
     "gizlet-launcher/Inter-OFL.txt",
     "gizlet-launcher/SpaceGrotesk-OFL.txt",
     "gizlet-launcher/UNICODE-LICENSE.txt",
-    "gizlet-splash/spleen-LICENSE",
 ]

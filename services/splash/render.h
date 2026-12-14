@@ -1,8 +1,10 @@
 /* Drawing the boot splash into a 0xRRGGBB canvas and copying it to the
- * framebuffer in its own pixel format. Everything is geometry: the g_ mark
- * as signed distances of its strokes (the brand mark's viewBox 19 9 28 26),
- * text in Spleen 8x16 at a whole-number scale, and the bar. Pure functions,
- * tested on the computer running Bazel (render_test.c). */
+ * framebuffer in its own pixel format. Everything is pure geometry: a
+ * precomputed three-lobe midnight aurora backdrop with 4x4 Bayer dithering,
+ * the g_ brand mark as signed distances of its strokes (viewBox 19 9 28 26)
+ * with pen-tip spark and diagonal specular sheen, a crisp SDF geometric
+ * "G I Z L E T  O S" wordmark, and a hairline luminous progress capsule.
+ * Pure functions, tested on the computer running Bazel (render_test.c). */
 #ifndef GIZLET_SPLASH_RENDER_H
 #define GIZLET_SPLASH_RENDER_H
 
@@ -11,21 +13,20 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "font.h"
 #include "timeline.h"
 
 #define RGB_BLACK 0x000000u
-#define RGB_CANVAS 0x090b10u
+#define RGB_BASE_TOP 0x0a0e19u
+#define RGB_BASE_MID 0x090b12u
+#define RGB_BASE_BOT 0x06080eu
 #define RGB_SUN 0xffd23au
-#define RGB_COBALT 0x2b45ffu
-#define RGB_COBALT_BRIGHT 0x6b8affu
-#define RGB_MINT 0x3ddc97u
-#define RGB_INK 0xeef1f7u
+#define RGB_SHEEN 0xfffcecu
+#define RGB_COBALT 0x2b56ffu
+#define RGB_CYAN 0x22c4ffu
 #define RGB_WHITE 0xffffffu
-#define RGB_DIM 0x6f788du
-#define RGB_ARG 0x7c8599u
-#define RGB_TRACK 0x1c202bu
-#define RGB_TIP 0xfff8d6u
+#define RGB_WORD 0x9aa6c2u
+#define RGB_TRACK 0x1b2030u
+#define RGB_TIP 0xfffae0u
 
 /* A half-open rectangle of pixels. */
 struct rect {
@@ -38,15 +39,6 @@ static inline struct rect rect_clip(struct rect a, struct rect b) {
                      a.x1 < b.x1 ? a.x1 : b.x1, a.y1 < b.y1 ? a.y1 : b.y1};
     if (rect_empty(r))
         r.x1 = r.x0, r.y1 = r.y0;
-    return r;
-}
-static inline struct rect rect_union(struct rect a, struct rect b) {
-    if (rect_empty(a))
-        return b;
-    if (rect_empty(b))
-        return a;
-    struct rect r = {a.x0 < b.x0 ? a.x0 : b.x0, a.y0 < b.y0 ? a.y0 : b.y0,
-                     a.x1 > b.x1 ? a.x1 : b.x1, a.y1 > b.y1 ? a.y1 : b.y1};
     return r;
 }
 static inline long rect_area(struct rect r) { return rect_empty(r) ? 0 : (long)(r.x1 - r.x0) * (r.y1 - r.y0); }
@@ -116,17 +108,13 @@ struct layout {
     /* Pixels per unit of the 640x480 design, and its origin on this screen. */
     float s;
     float ox, oy;
-    /* Glyph scale and cell. */
-    int k, gw, gh;
-    int line_h;
-    int term_x, term_w;
-    /* Centre of the first row. */
-    float term_y;
-    int bar_x, bar_y, bar_w, bar_h;
-    float word_y;
     float mark_cx, mark_cy, mark_scale;
-    float glow_cx, glow_cy, glow_r0, glow_r1;
-    struct rect glow_box, mark_box, row_box[TL_VISIBLE], footer_box;
+    /* Geometric SDF wordmark metrics. */
+    float word_cy, word_h, word_step, word_x0;
+    /* Hairline luminous progress capsule metrics. */
+    int bar_x, bar_y, bar_w, bar_h;
+    float tip_r;
+    struct rect mark_box, word_box, bar_box;
 };
 
 static inline struct rect rect_of(float x0, float y0, float x1, float y1, int w, int h) {
@@ -135,54 +123,54 @@ static inline struct rect rect_of(float x0, float y0, float x1, float y1, int w,
     return rect_clip(r, screen);
 }
 
-/* The 640x480 design scaled to W by H and centred: on R36S V30 the mark is
- * 4.0x the viewBox with 1x glyphs, on R36MAX2 (1024x768) 6.4x with 2x glyphs. */
+#define WORD_CHARS 9 /* "GIZLET OS" (8 glyphs + 1 space) */
+
+/* The 640x480 design scaled to W by H and centred: on R36S the mark is
+ * 4.8x the viewBox, on R36MAX2 (1024x768) 7.68x. */
 static inline void layout_init(struct layout *l, int w, int h) {
     memset(l, 0, sizeof(*l));
     l->w = w, l->h = h;
     float sx = w / 640.0f, sy = h / 480.0f;
     l->s = sx < sy ? sx : sy;
     l->ox = (w - 640 * l->s) / 2, l->oy = (h - 480 * l->s) / 2;
-    l->k = (int)(l->s * 1.25f);
-    if (l->k < 1)
-        l->k = 1;
-    l->gw = FONT_WIDTH * l->k, l->gh = FONT_HEIGHT * l->k;
-    l->line_h = l->gh + 8;
-    int term = (int)(416 * l->s) / l->gw * l->gw;
-    if (term < 44 * l->gw)
-        term = 44 * l->gw;
-    if (term > w - 2 * l->gw)
-        term = (w - 2 * l->gw) / l->gw * l->gw;
-    l->term_w = term;
-    l->term_x = (w - term) / 2;
-    l->term_y = l->oy + 266 * l->s;
-    l->bar_w = term, l->bar_x = l->term_x;
-    l->bar_h = 2 + 2 * l->k;
-    l->bar_y = (int)lroundf(l->oy + 392 * l->s);
-    l->word_y = l->oy + 424 * l->s;
-    l->mark_cx = w / 2.0f, l->mark_cy = l->oy + 0.33f * 480 * l->s;
-    l->mark_scale = 4.0f * l->s;
-    l->glow_cx = w / 2.0f, l->glow_cy = l->oy + 0.34f * 480 * l->s;
-    l->glow_r0 = 8 * l->s, l->glow_r1 = 195 * l->s;
-    l->glow_box = rect_of(l->glow_cx - l->glow_r1, l->glow_cy - l->glow_r1, l->glow_cx + l->glow_r1,
-                          l->glow_cy + l->glow_r1, w, h);
-    /* The viewBox around the mark with room for its edges and the cursor's glow. */
-    l->mark_box = rect_of(l->mark_cx + (17 - 33) * l->mark_scale, l->mark_cy + (7 - 22) * l->mark_scale,
-                          l->mark_cx + (49 - 33) * l->mark_scale, l->mark_cy + (37 - 22) * l->mark_scale, w, h);
-    l->footer_box = rect_of(l->bar_x - 2 * l->bar_h, l->bar_y - 2 * l->bar_h, l->bar_x + l->bar_w + 2 * l->bar_h,
-                            l->word_y + l->gh / 2.0f + 2, w, h);
-    /* On a small screen, where glyphs cannot shrink below 1x, the rows move up to clear the bar. */
-    float lowest = l->footer_box.y0 - (TL_VISIBLE - 0.5f) * l->line_h - 2;
-    if (l->term_y > lowest)
-        l->term_y = lowest;
-    for (int i = 0; i < TL_VISIBLE; i++) {
-        float y = l->term_y + i * l->line_h;
-        l->row_box[i] = rect_of(l->term_x - l->gw, y - l->line_h / 2.0f, l->term_x + l->term_w + l->gw,
-                                y + l->line_h / 2.0f, w, h);
-    }
+
+    l->mark_cx = w / 2.0f;
+    l->mark_cy = l->oy + 0.41f * 480 * l->s;
+    l->mark_scale = 4.8f * l->s;
+
+    l->word_h = 11.5f * l->s;
+    if (l->word_h < 8.0f)
+        l->word_h = 8.0f;
+    l->word_step = l->word_h * 1.65f;
+    l->word_cy = l->oy + 0.69f * 480 * l->s;
+    l->word_x0 = w / 2.0f - ((WORD_CHARS - 1) * 0.5f) * l->word_step;
+
+    l->bar_w = (int)lroundf(248 * l->s);
+    if (l->bar_w > w - 32)
+        l->bar_w = w - 32;
+    if (l->bar_w < 64)
+        l->bar_w = 64;
+    l->bar_x = (w - l->bar_w) / 2;
+    l->bar_h = (int)lroundf(3.5f * l->s);
+    if (l->bar_h < 3)
+        l->bar_h = 3;
+    l->bar_y = (int)lroundf(l->oy + 0.765f * 480 * l->s);
+    l->tip_r = 10.5f * l->s;
+    if (l->tip_r < 6.0f)
+        l->tip_r = 6.0f;
+
+    /* ViewBox around mark with room for halo, pen-tip spark, and cursor glow. */
+    l->mark_box = rect_of(l->mark_cx + (13 - 33) * l->mark_scale, l->mark_cy + (3 - 22) * l->mark_scale,
+                          l->mark_cx + (53 - 33) * l->mark_scale, l->mark_cy + (41 - 22) * l->mark_scale, w, h);
+    float word_half_w = (WORD_CHARS * 0.5f) * l->word_step + l->word_h;
+    l->word_box = rect_of(w / 2.0f - word_half_w, l->word_cy - l->word_h * 0.85f - 2,
+                          w / 2.0f + word_half_w, l->word_cy + l->word_h * 0.85f + 2, w, h);
+    float pad = l->tip_r + 3;
+    l->bar_box = rect_of(l->bar_x - pad, l->bar_y + l->bar_h * 0.5f - pad,
+                         l->bar_x + l->bar_w + pad, l->bar_y + l->bar_h * 0.5f + pad, w, h);
 }
 
-/* ---- Pixels ---- */
+/* ---- Pixels & Precomputed Layered Aurora Backdrop ---- */
 
 static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -200,57 +188,88 @@ static inline uint32_t rgb_mix(uint32_t under, uint32_t over, float a) {
     return out;
 }
 
-static inline void blend(struct canvas *c, struct rect clip, int x, int y, uint32_t rgb, float a) {
-    if (x < clip.x0 || y < clip.y0 || x >= clip.x1 || y >= clip.y1 || a <= 0)
-        return;
-    uint32_t *p = c->px + (long)y * c->w + x;
-    *p = rgb_mix(*p, rgb, a);
-}
-
-/* An ordered dither in [-0.5, 0.5) against banding in the glow. */
-static inline float dither(int x, int y) {
-    static const unsigned char bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-    return bayer[y & 3][x & 3] / 16.0f - 0.5f + 1 / 32.0f;
-}
-
-/* The canvas colour with the cobalt glow at strength GLOW. */
-static inline uint32_t background_at(const struct layout *l, int x, int y, float glow) {
-    if (glow <= 0)
-        return RGB_CANVAS;
-    float dx = x + 0.5f - l->glow_cx, dy = y + 0.5f - l->glow_cy;
-    float d2 = dx * dx + dy * dy;
-    if (d2 >= l->glow_r1 * l->glow_r1)
-        return RGB_CANVAS;
-    float t = clampf((sqrtf(d2) - l->glow_r0) / (l->glow_r1 - l->glow_r0), 0, 1);
-    /* The stops of the design: 13% at the centre, 3.6% at 55%, none at the edge. */
-    float a = t < 0.55f ? 0.13f + (0.0364f - 0.13f) * (t / 0.55f) : 0.0364f * (1 - (t - 0.55f) / 0.45f);
-    a *= glow;
-    float noise = dither(x, y);
+static inline uint32_t rgb_screen_add(uint32_t base, uint32_t color, float a) {
+    if (a <= 0)
+        return base;
+    if (a > 1)
+        a = 1;
     uint32_t out = 0;
     for (int shift = 0; shift <= 16; shift += 8) {
-        float u = (RGB_CANVAS >> shift) & 0xff, o = (RGB_COBALT >> shift) & 0xff;
-        float v = u + (o - u) * a + noise;
+        float b = (float)((base >> shift) & 0xff);
+        float c = (float)((color >> shift) & 0xff) * a;
+        float v = b + c - (b * c) / 255.0f;
         out |= (uint32_t)clampf(v + 0.5f, 0, 255) << shift;
     }
     return out;
 }
 
-/* ---- The g_ mark ---- */
+/* An ordered dither in [-0.5, 0.5) against banding in the aurora gradient. */
+static inline float dither(int x, int y) {
+    static const unsigned char bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    return bayer[y & 3][x & 3] / 16.0f - 0.5f + 1 / 32.0f;
+}
+
+static inline float lobe_alpha(float x, float y, float cx, float cy, float r, float a0, float a1) {
+    float dx = x - cx, dy = y - cy;
+    float d2 = dx * dx + dy * dy;
+    if (d2 >= r * r)
+        return 0;
+    float t = sqrtf(d2) / r;
+    if (t < 0.55f)
+        return a0 + (a1 - a0) * (t / 0.55f);
+    return a1 * (1 - (t - 0.55f) / 0.45f);
+}
+
+/* Computes one pixel of the static three-lobe midnight aurora backdrop. */
+static inline uint32_t aurora_pixel(const struct layout *l, int x, int y) {
+    float px = x + 0.5f, py = y + 0.5f;
+    float ny = py / (float)l->h;
+    uint32_t base = ny < 0.55f ? rgb_mix(RGB_BASE_TOP, RGB_BASE_MID, ny / 0.55f)
+                               : rgb_mix(RGB_BASE_MID, RGB_BASE_BOT, (ny - 0.55f) / 0.45f);
+    float a_cobalt = lobe_alpha(px, py, l->w * 0.50f, l->oy + 0.38f * 480 * l->s, 332 * l->s, 0.36f, 0.12f);
+    float a_cyan = lobe_alpha(px, py, l->w * 0.31f, l->oy + 0.46f * 480 * l->s, 256 * l->s, 0.20f, 0.06f);
+    float a_gold = lobe_alpha(px, py, l->w * 0.68f, l->oy + 0.30f * 480 * l->s, 230 * l->s, 0.13f, 0.04f);
+
+    float noise = dither(x, y);
+    uint32_t out = 0;
+    for (int shift = 0; shift <= 16; shift += 8) {
+        float b = (float)((base >> shift) & 0xff);
+        float c1 = (float)((RGB_COBALT >> shift) & 0xff) * a_cobalt;
+        b = b + c1 - (b * c1) / 255.0f;
+        float c2 = (float)((RGB_CYAN >> shift) & 0xff) * a_cyan;
+        b = b + c2 - (b * c2) / 255.0f;
+        float c3 = (float)((RGB_SUN >> shift) & 0xff) * a_gold;
+        b = b + c3 - (b * c3) / 255.0f;
+        out |= (uint32_t)clampf(b + noise + 0.5f, 0, 255) << shift;
+    }
+    return out;
+}
+
+/* Precomputes the full-screen aurora backdrop into BG (same size as canvas). */
+static inline void backdrop_fill(const struct layout *l, struct canvas *bg) {
+    for (int y = 0; y < bg->h; y++) {
+        uint32_t *row = bg->px + (long)y * bg->w;
+        for (int x = 0; x < bg->w; x++)
+            row[x] = aurora_pixel(l, x, y);
+    }
+}
+
+/* ---- SDF Primitives ---- */
 
 #define MARK_STROKE 3.85f
 #define MARK_PI 3.14159265f
 
-/* Signed distance (viewBox units) to a butt-capped stroke along an arc of
- * radius R around (CX, CY), starting at angle A0 and sweeping SWEEP radians
- * (positive: clockwise on screen). */
-static inline float sd_arc(float u, float v, float cx, float cy, float r, float a0, float sweep) {
+static inline float coverage(float d, float pixel) { return clampf(0.5f - d / pixel, 0, 1); }
+
+/* Signed distance to a butt-capped stroke along an arc of radius R around
+ * (CX, CY), starting at angle A0 and sweeping SWEEP radians (+ clockwise). */
+static inline float sd_arc_w(float u, float v, float cx, float cy, float r, float a0, float sweep, float half_w) {
     float du = u - cx, dv = v - cy;
     float rho = sqrtf(du * du + dv * dv);
-    float radial = fabsf(rho - r) - MARK_STROKE / 2;
+    float radial = fabsf(rho - r) - half_w;
     if (fabsf(sweep) >= 2 * MARK_PI)
         return radial;
     float theta = atan2f(dv, du);
-    /* How far past the start, in the sweep's direction. */
     float delta = sweep >= 0 ? theta - a0 : a0 - theta;
     delta = fmodf(delta, 2 * MARK_PI);
     if (delta < 0)
@@ -267,7 +286,21 @@ static inline float sd_arc(float u, float v, float cx, float cy, float r, float 
     return radial > along ? radial : along;
 }
 
-/* Signed distance to a butt-capped stroke from (X0, Y0) to (X1, Y1), axis aligned. */
+static inline float sd_arc(float u, float v, float cx, float cy, float r, float a0, float sweep) {
+    return sd_arc_w(u, v, cx, cy, r, a0, sweep, MARK_STROKE / 2);
+}
+
+/* Signed distance to a round-capped segment from (X0, Y0) to (X1, Y1). */
+static inline float sd_line_round(float u, float v, float x0, float y0, float x1, float y1, float half_w) {
+    float vx = x1 - x0, vy = y1 - y0;
+    float wx = u - x0, wy = v - y0;
+    float len2 = vx * vx + vy * vy;
+    float t = len2 > 1e-8f ? clampf((wx * vx + wy * vy) / len2, 0, 1) : 0;
+    float dx = wx - vx * t, dy = wy - vy * t;
+    return sqrtf(dx * dx + dy * dy) - half_w;
+}
+
+/* Signed distance to a butt-capped axis-aligned stroke. */
 static inline float sd_segment(float u, float v, float x0, float y0, float x1, float y1) {
     if (x0 == x1) {
         float lo = y0 < y1 ? y0 : y1, hi = y0 < y1 ? y1 : y0;
@@ -279,7 +312,8 @@ static inline float sd_segment(float u, float v, float x0, float y0, float x1, f
     return fmaxf(across, along);
 }
 
-/* The g's ring at PROGRESS (0-1): drawn counter-clockwise from the upper right. */
+/* ---- The g_ mark (viewBox 19 9 28 26) ---- */
+
 static inline float sd_ring(float u, float v, float progress) {
     if (progress <= 0)
         return 1e9f;
@@ -289,11 +323,8 @@ static inline float sd_ring(float u, float v, float progress) {
 #define HOOK_STEM 13.3f
 #define HOOK_ARC (MARK_PI / 2 * 6.3f)
 #define HOOK_TAIL 4.2f
-/* Where two pieces meet, the first runs on this far under the next: two
- * half-covered edges on one line would leave a faint seam. */
 #define HOOK_JOIN 0.5f
 
-/* The g's stem, quarter arc and tail at PROGRESS (0-1) of their length. */
 static inline float sd_hook(float u, float v, float progress) {
     float len = progress * (HOOK_STEM + HOOK_ARC + HOOK_TAIL);
     if (len <= 0)
@@ -318,7 +349,28 @@ static inline float sd_cursor(float u, float v, float offset) {
     return sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0) - 1.0f;
 }
 
-static inline float coverage(float d, float pixel) { return clampf(0.5f - d / pixel, 0, 1); }
+/* Leading tip point of the active stroke in viewBox coordinates; false when finished. */
+static inline bool mark_tip(float ring, float hook, float *tu, float *tv) {
+    if (hook > 0.001f && hook < 0.995f) {
+        float len = hook * (HOOK_STEM + HOOK_ARC + HOOK_TAIL);
+        if (len <= HOOK_STEM) {
+            *tu = 32.6f, *tv = 11.7f + len;
+        } else if (len <= HOOK_STEM + HOOK_ARC) {
+            float a = (len - HOOK_STEM) / 6.3f;
+            *tu = 26.3f + cosf(a) * 6.3f, *tv = 25.0f + sinf(a) * 6.3f;
+        } else {
+            float tail = fminf(len - HOOK_STEM - HOOK_ARC, HOOK_TAIL);
+            *tu = 26.3f - tail, *tv = 31.3f;
+        }
+        return true;
+    }
+    if (ring > 0.001f && ring < 0.995f) {
+        float a = -MARK_PI / 4 - 2 * MARK_PI * ring;
+        *tu = 27.0f + cosf(a) * 5.6f, *tv = 18.0f + sinf(a) * 5.6f;
+        return true;
+    }
+    return false;
+}
 
 static inline void draw_mark(const struct layout *l, const struct tl_frame *f, struct canvas *c, struct rect clip) {
     struct rect r = rect_clip(clip, l->mark_box);
@@ -327,22 +379,63 @@ static inline void draw_mark(const struct layout *l, const struct tl_frame *f, s
     float scale = l->mark_scale * f->scale;
     float pixel = 1 / scale;
     float ring = (float)tl_ease_out(f->draw / 0.58f);
-    float hook = (float)tl_ease_out((f->draw - 0.36f) / 0.64f);
+    float hook = (float)tl_ease_out((f->draw - 0.34f) / 0.66f);
     float offset = (float)(1 - tl_ease_out(f->cursor_slide)) * -9.5f;
+    float tu = 0, tv = 0;
+    bool has_tip = mark_tip(ring, hook, &tu, &tv);
+    bool has_sheen = f->sheen > -0.9f && f->sheen < 1.9f && f->draw >= 0.95f;
+    float sheen_center = 16.0f + f->sheen * 26.0f;
+    float halo_strength = 0.22f * f->glow * clampf(f->draw * 1.4f, 0, 1);
+
     for (int y = r.y0; y < r.y1; y++) {
         float v = (y + 0.5f - l->mark_cy) / scale + 22;
         for (int x = r.x0; x < r.x1; x++) {
             float u = (x + 0.5f - l->mark_cx) / scale + 33;
             uint32_t *p = c->px + (long)y * c->w + x;
-            if (u > 17.5f && u < 37.5f) {
-                float d = fminf(sd_ring(u, v, ring), sd_hook(u, v, hook));
-                *p = rgb_mix(*p, RGB_SUN, coverage(d, pixel));
+
+            /* Subtle warm golden aura behind the g. */
+            if (halo_strength > 0.002f) {
+                float hx = u - 28.5f, hy = v - 22.0f;
+                float hd2 = hx * hx + hy * hy;
+                if (hd2 < 18.0f * 18.0f) {
+                    float fall = 1 - sqrtf(hd2) / 18.0f;
+                    *p = rgb_screen_add(*p, RGB_SUN, fall * fall * halo_strength);
+                }
             }
+
+            if (u > 17.5f && u < 37.5f && v > 8.0f && v < 36.0f) {
+                float d = fminf(sd_ring(u, v, ring), sd_hook(u, v, hook));
+                float cov = coverage(d, pixel);
+                if (cov > 0) {
+                    uint32_t col = RGB_SUN;
+                    if (has_sheen) {
+                        float band = fabsf((u + (v - 22.0f) * 0.35f) - sheen_center);
+                        if (band < 6.5f) {
+                            float s = 1 - band / 6.5f;
+                            col = rgb_mix(RGB_SUN, RGB_SHEEN, s * s * 0.78f);
+                        }
+                    }
+                    *p = rgb_mix(*p, col, cov);
+                }
+            }
+
+            if (has_tip) {
+                float dx = u - tu, dy = v - tv;
+                float td2 = dx * dx + dy * dy;
+                if (td2 < 4.6f * 4.6f) {
+                    float td = sqrtf(td2) / 4.6f;
+                    float core = clampf(1 - td * 2.4f, 0, 1);
+                    float glow = (1 - td) * (1 - td);
+                    *p = rgb_screen_add(*p, RGB_TIP, glow * 0.85f);
+                    *p = rgb_mix(*p, RGB_WHITE, core * 0.9f);
+                }
+            }
+
             if (f->cursor_alpha > 0 || f->cursor_pulse > 0) {
                 float d = sd_cursor(u, v, offset);
-                if (f->cursor_pulse > 0 && d > 0 && d < 1.6f) {
-                    float halo = 1 - d / 1.6f;
-                    *p = rgb_mix(*p, RGB_WHITE, halo * halo * 0.35f * f->cursor_pulse * f->cursor_alpha);
+                if (f->cursor_pulse > 0 && d > 0 && d < 2.8f) {
+                    float halo = 1 - d / 2.8f;
+                    *p = rgb_screen_add(*p, RGB_WHITE, halo * halo * 0.38f * f->cursor_pulse * f->cursor_alpha);
                 }
                 *p = rgb_mix(*p, RGB_WHITE, coverage(d, pixel) * f->cursor_alpha);
             }
@@ -350,105 +443,94 @@ static inline void draw_mark(const struct layout *l, const struct tl_frame *f, s
     }
 }
 
-/* ---- Text ---- */
+/* ---- Crisp SDF Geometric Wordmark: "G I Z L E T   O S" ---- */
 
-/* Draws N characters of S with the top left at (X, Y), each pixel of the font K
- * by K; returns the x after the last one. */
-static inline int draw_text(struct canvas *c, struct rect clip, int x, int y, int k, const char *s, int n,
-                            uint32_t rgb, float a) {
-    for (int i = 0; i < n; i++, x += FONT_WIDTH * k) {
-        unsigned char ch = (unsigned char)s[i];
-        if (ch < FONT_FIRST || ch > FONT_LAST)
-            ch = '?';
-        if (ch == ' ' || a <= 0)
+/* Signed distance to capital glyph CH in normalized coords u,v in [-0.5, 0.5]. */
+static inline float sd_glyph(char ch, float u, float v) {
+    const float hw = 0.082f;
+    float d = 1e9f;
+    switch (ch) {
+    case 'G':
+        d = fminf(d, sd_arc_w(u, v, 0.0f, -0.13f, 0.33f, -MARK_PI, MARK_PI - 0.24f, hw));
+        d = fminf(d, sd_line_round(u, v, -0.33f, -0.13f, -0.33f, 0.13f, hw));
+        d = fminf(d, sd_arc_w(u, v, 0.0f, 0.13f, 0.33f, 0.0f, MARK_PI, hw));
+        d = fminf(d, sd_line_round(u, v, 0.33f, 0.03f, 0.33f, 0.13f, hw));
+        d = fminf(d, sd_line_round(u, v, 0.02f, 0.03f, 0.33f, 0.03f, hw));
+        break;
+    case 'I':
+        d = sd_line_round(u, v, 0.0f, -0.45f, 0.0f, 0.45f, hw);
+        break;
+    case 'Z':
+        d = fminf(d, sd_line_round(u, v, -0.32f, -0.45f, 0.32f, -0.45f, hw));
+        d = fminf(d, sd_line_round(u, v, 0.32f, -0.45f, -0.32f, 0.45f, hw));
+        d = fminf(d, sd_line_round(u, v, -0.32f, 0.45f, 0.32f, 0.45f, hw));
+        break;
+    case 'L':
+        d = fminf(d, sd_line_round(u, v, -0.28f, -0.45f, -0.28f, 0.45f, hw));
+        d = fminf(d, sd_line_round(u, v, -0.28f, 0.45f, 0.30f, 0.45f, hw));
+        break;
+    case 'E':
+        d = fminf(d, sd_line_round(u, v, -0.28f, -0.45f, -0.28f, 0.45f, hw));
+        d = fminf(d, sd_line_round(u, v, -0.28f, -0.45f, 0.30f, -0.45f, hw));
+        d = fminf(d, sd_line_round(u, v, -0.28f, 0.0f, 0.22f, 0.0f, hw));
+        d = fminf(d, sd_line_round(u, v, -0.28f, 0.45f, 0.30f, 0.45f, hw));
+        break;
+    case 'T':
+        d = fminf(d, sd_line_round(u, v, -0.34f, -0.45f, 0.34f, -0.45f, hw));
+        d = fminf(d, sd_line_round(u, v, 0.0f, -0.45f, 0.0f, 0.45f, hw));
+        break;
+    case 'O':
+        d = fminf(d, sd_arc_w(u, v, 0.0f, -0.13f, 0.33f, -MARK_PI, MARK_PI, hw));
+        d = fminf(d, sd_arc_w(u, v, 0.0f, 0.13f, 0.33f, 0.0f, MARK_PI, hw));
+        d = fminf(d, sd_line_round(u, v, -0.33f, -0.13f, -0.33f, 0.13f, hw));
+        d = fminf(d, sd_line_round(u, v, 0.33f, -0.13f, 0.33f, 0.13f, hw));
+        break;
+    case 'S':
+        d = fminf(d, sd_arc_w(u, v, 0.0f, -0.225f, 0.225f, MARK_PI / 2, 1.38f * MARK_PI, hw));
+        d = fminf(d, sd_arc_w(u, v, 0.0f, 0.225f, 0.225f, -MARK_PI / 2, 1.38f * MARK_PI, hw));
+        break;
+    default:
+        break;
+    }
+    return d;
+}
+
+static inline void draw_wordmark(const struct layout *l, const struct tl_frame *f, struct canvas *c, struct rect clip) {
+    struct rect r = rect_clip(clip, l->word_box);
+    if (rect_empty(r) || f->word_alpha <= 0.002f)
+        return;
+    static const char word[WORD_CHARS + 1] = "GIZLET OS";
+    float inv_h = 1.0f / l->word_h;
+    float pixel = inv_h;
+    for (int i = 0; i < WORD_CHARS; i++) {
+        if (word[i] == ' ')
             continue;
-        struct rect cell = {x, y, x + FONT_WIDTH * k, y + FONT_HEIGHT * k};
-        if (rect_empty(rect_clip(cell, clip)))
+        float gx = l->word_x0 + i * l->word_step;
+        struct rect gbox = rect_clip(r, rect_of(gx - l->word_h * 0.65f, l->word_cy - l->word_h * 0.70f,
+                                                gx + l->word_h * 0.65f, l->word_cy + l->word_h * 0.70f, l->w, l->h));
+        if (rect_empty(gbox))
             continue;
-        const unsigned char *glyph = font_glyphs[ch - FONT_FIRST];
-        for (int row = 0; row < FONT_HEIGHT; row++) {
-            for (int col = 0; col < FONT_WIDTH; col++) {
-                if (!(glyph[row] & (0x80 >> col)))
-                    continue;
-                for (int dy = 0; dy < k; dy++)
-                    for (int dx = 0; dx < k; dx++)
-                        blend(c, clip, x + col * k + dx, y + row * k + dy, rgb, a);
+        for (int y = gbox.y0; y < gbox.y1; y++) {
+            float v = (y + 0.5f - l->word_cy) * inv_h;
+            uint32_t *row = c->px + (long)y * c->w;
+            for (int x = gbox.x0; x < gbox.x1; x++) {
+                float u = (x + 0.5f - gx) * inv_h;
+                float cov = coverage(sd_glyph(word[i], u, v), pixel);
+                if (cov > 0)
+                    row[x] = rgb_mix(row[x], RGB_WORD, cov * f->word_alpha);
             }
         }
     }
-    return x;
 }
 
-#define ROW_MAX 64
-
-/* A stream line as text and a colour per character: the verb in six columns,
- * the target in sixteen and the argument (MODE on the init line). */
-static inline int row_text(const struct tl_line *line, const char *mode, char *text, uint32_t *colors) {
-    bool ready = line == &tl_ready;
-    const char *arg = line->arg ? line->arg : mode;
-    bool bright = !strcmp(line->verb, "init") || !strcmp(line->verb, "link") || !strcmp(line->verb, "sync");
-    int n = 0;
-#define PUT(str, width, color)                                                                                         \
-    do {                                                                                                               \
-        const char *p_ = (str);                                                                                        \
-        int w_ = 0;                                                                                                    \
-        for (; *p_ && n < ROW_MAX - 1; p_++, w_++)                                                                     \
-            text[n] = *p_, colors[n++] = (color);                                                                      \
-        for (; w_ < (width) && n < ROW_MAX - 1; w_++)                                                                  \
-            text[n] = ' ', colors[n++] = (color);                                                                      \
-    } while (0)
-    PUT(line->verb, 6, ready ? RGB_SUN : RGB_COBALT_BRIGHT);
-    PUT(" ", 1, RGB_INK);
-    PUT(line->target, arg[0] ? 16 : 0, ready ? RGB_WHITE : RGB_INK);
-    if (arg[0]) {
-        PUT(" ", 1, RGB_INK);
-        PUT(arg, 0, bright ? RGB_SUN : RGB_ARG);
-    }
-#undef PUT
-    text[n] = '\0';
-    return n;
-}
-
-/* The characters a row shows. */
-static inline int row_shown(const struct tl_row *row, const char *mode) {
-    char text[ROW_MAX];
-    uint32_t colors[ROW_MAX];
-    return tl_typed_chars(row->typed, row_text(row->line, mode, text, colors));
-}
-
-static inline void draw_row(const struct layout *l, const struct tl_row *row, int slot, float alpha, const char *mode,
-                            struct canvas *c, struct rect clip) {
-    clip = rect_clip(clip, l->row_box[slot]);
-    if (rect_empty(clip))
-        return;
-    char text[ROW_MAX];
-    uint32_t colors[ROW_MAX];
-    int n = row_text(row->line, mode, text, colors);
-    int shown = tl_typed_chars(row->typed, n);
-    float a = alpha * row->alpha;
-    int y = (int)lroundf(l->term_y + slot * l->line_h) - l->gh / 2;
-    int x = l->term_x;
-    for (int i = 0; i < shown; i++)
-        x = draw_text(c, clip, x, y, l->k, &text[i], 1, colors[i], a);
-    if (row->caret) {
-        int cx = x + 3 * l->k, cy = y + 2 * l->k;
-        for (int py = cy; py < cy + 12 * l->k; py++)
-            for (int px = cx; px < cx + 6 * l->k; px++)
-                blend(c, clip, px, py, RGB_WHITE, a);
-    } else if (row->ok) {
-        draw_text(c, clip, l->term_x + l->term_w - 4 * l->gw, y, l->k, "[OK]", 4, RGB_MINT, a);
-    }
-}
-
-/* ---- The bar and the wordmark ---- */
+/* ---- The Hairline Luminous Progress Capsule ---- */
 
 static inline uint32_t bar_color(float t) {
-    if (t < 0.72f)
-        return rgb_mix(RGB_COBALT, RGB_COBALT_BRIGHT, t / 0.72f);
-    return rgb_mix(RGB_COBALT_BRIGHT, RGB_SUN, (t - 0.72f) / 0.28f);
+    if (t < 0.58f)
+        return rgb_mix(RGB_COBALT, RGB_CYAN, t / 0.58f);
+    return rgb_mix(RGB_CYAN, RGB_SUN, (t - 0.58f) / 0.42f);
 }
 
-/* The bar's filled width in pixels at PROGRESS; 0 while nothing shows. */
 static inline float bar_fill(const struct layout *l, float progress) {
     if (progress <= 0.002f)
         return 0;
@@ -462,52 +544,69 @@ static inline float sd_capsule(float x, float y, float x0, float x1, float cy, f
     return sqrtf(dx * dx + dy * dy) - r;
 }
 
-static const char wordmark[] = "G I Z L E T   O S";
-
-static inline void draw_footer(const struct layout *l, const struct tl_frame *f, struct canvas *c, struct rect clip) {
-    struct rect r = rect_clip(clip, l->footer_box);
-    if (rect_empty(r) || f->bar_alpha <= 0)
+static inline void draw_bar(const struct layout *l, const struct tl_frame *f, struct canvas *c, struct rect clip) {
+    struct rect r = rect_clip(clip, l->bar_box);
+    if (rect_empty(r) || f->bar_alpha <= 0.002f)
         return;
-    float a = f->bar_alpha, h = (float)l->bar_h, radius = h / 2;
+    float a = f->bar_alpha, h = (float)l->bar_h, radius = h * 0.5f;
     float x0 = l->bar_x + radius, x1 = l->bar_x + l->bar_w - radius, cy = l->bar_y + radius;
     float fill = bar_fill(l, f->progress);
-    float tip_x = l->bar_x + fill - radius, tip_r = h * 0.62f;
-    for (int y = r.y0; y < r.y1 && y < l->bar_y + 2 * l->bar_h; y++) {
+    float tip_x = l->bar_x + fill - radius;
+    float tip_r2 = l->tip_r * l->tip_r;
+
+    for (int y = r.y0; y < r.y1; y++) {
+        float py = y + 0.5f;
+        uint32_t *row = c->px + (long)y * c->w;
         for (int x = r.x0; x < r.x1; x++) {
-            float px = x + 0.5f, py = y + 0.5f;
-            uint32_t *p = c->px + (long)y * c->w + x;
-            *p = rgb_mix(*p, RGB_TRACK, coverage(sd_capsule(px, py, x0, x1, cy, radius), 1) * a);
+            float px = x + 0.5f;
+            float cov_track = coverage(sd_capsule(px, py, x0, x1, cy, radius), 1.0f);
+            if (cov_track > 0)
+                row[x] = rgb_mix(row[x], RGB_TRACK, cov_track * a);
             if (fill > 0) {
-                float t = (px - l->bar_x) / l->bar_w;
-                *p = rgb_mix(*p, bar_color(clampf(t, 0, 1)),
-                             coverage(sd_capsule(px, py, x0, l->bar_x + fill - radius, cy, radius), 1) * a);
-                *p = rgb_mix(*p, RGB_TIP, coverage(sd_capsule(px, py, tip_x, tip_x, cy, tip_r), 1) * a);
+                float cov_fill = coverage(sd_capsule(px, py, x0, tip_x, cy, radius), 1.0f);
+                if (cov_fill > 0) {
+                    float t = clampf((px - l->bar_x) / (float)l->bar_w, 0, 1);
+                    row[x] = rgb_mix(row[x], bar_color(t), cov_fill * a);
+                }
+                float dx = px - tip_x, dy = py - cy;
+                float d2 = dx * dx + dy * dy;
+                if (d2 < tip_r2) {
+                    float td = sqrtf(d2) / l->tip_r;
+                    float halo = (1 - td) * (1 - td);
+                    row[x] = rgb_screen_add(row[x], RGB_SUN, halo * 0.45f * a);
+                    if (td < 0.35f) {
+                        float core = 1 - td / 0.35f;
+                        row[x] = rgb_mix(row[x], RGB_TIP, core * 0.92f * a);
+                    }
+                }
             }
         }
     }
-    int n = (int)sizeof(wordmark) - 1;
-    int wx = (l->w - n * l->gw) / 2, wy = (int)lroundf(l->word_y) - l->gh / 2;
-    draw_text(c, r, wx, wy, l->k, wordmark, n, RGB_DIM, a);
 }
 
 /* ---- A whole frame ---- */
 
-/* Paints CLIP of frame F: the background and glow, the mark, the stream, the
- * bar and the wordmark, then the fade. */
-static inline void paint(const struct layout *l, const struct tl_frame *f, const char *mode, struct canvas *c,
+/* Paints CLIP of frame F using the precomputed aurora backdrop BG. */
+static inline void paint(const struct layout *l, const struct canvas *bg, const struct tl_frame *f, struct canvas *c,
                          struct rect clip) {
     clip = rect_clip(clip, canvas_rect(c));
     if (rect_empty(clip))
         return;
-    for (int y = clip.y0; y < clip.y1; y++) {
-        uint32_t *p = c->px + (long)y * c->w;
-        for (int x = clip.x0; x < clip.x1; x++)
-            p[x] = background_at(l, x, y, f->glow);
+    if (f->glow >= 0.999f) {
+        size_t span = (size_t)(clip.x1 - clip.x0) * sizeof(uint32_t);
+        for (int y = clip.y0; y < clip.y1; y++)
+            memcpy(c->px + (long)y * c->w + clip.x0, bg->px + (long)y * bg->w + clip.x0, span);
+    } else {
+        for (int y = clip.y0; y < clip.y1; y++) {
+            const uint32_t *src = bg->px + (long)y * bg->w;
+            uint32_t *dst = c->px + (long)y * c->w;
+            for (int x = clip.x0; x < clip.x1; x++)
+                dst[x] = rgb_mix(RGB_BASE_BOT, src[x], f->glow);
+        }
     }
     draw_mark(l, f, c, clip);
-    for (int i = 0; i < f->rows; i++)
-        draw_row(l, &f->row[i], i, f->stream_alpha, mode, c, clip);
-    draw_footer(l, f, c, clip);
+    draw_wordmark(l, f, c, clip);
+    draw_bar(l, f, c, clip);
     if (f->master < 1) {
         int m = (int)(clampf(f->master, 0, 1) * 256 + 0.5f);
         for (int y = clip.y0; y < clip.y1; y++) {
@@ -525,38 +624,26 @@ static inline void paint(const struct layout *l, const struct tl_frame *f, const
 
 #define DAMAGE_ALL 1u
 #define DAMAGE_MARK 2u
-#define DAMAGE_ROW(i) (4u << (i))
-#define DAMAGE_FOOTER (4u << TL_VISIBLE)
-#define DAMAGE_GLOW (8u << TL_VISIBLE)
+#define DAMAGE_WORD 4u
+#define DAMAGE_BAR 8u
 
-static inline bool row_same(const struct tl_row *a, const struct tl_row *b, const char *mode) {
-    return a->line == b->line && a->index == b->index && a->ok == b->ok && a->caret == b->caret &&
-           a->alpha == b->alpha && row_shown(a, mode) == row_shown(b, mode);
-}
-
-/* The parts of the screen that differ from PREV (NULL: nothing drawn yet) to CUR. */
-static inline unsigned frame_damage(const struct layout *l, const struct tl_frame *prev, const struct tl_frame *cur,
-                                    const char *mode) {
-    if (!prev || prev->master != cur->master)
+static inline unsigned frame_damage(const struct layout *l, const struct tl_frame *prev, const struct tl_frame *cur) {
+    if (!prev || prev->master != cur->master || prev->glow != cur->glow)
         return DAMAGE_ALL;
-    unsigned damage = prev->glow != cur->glow ? DAMAGE_GLOW : 0;
+    unsigned damage = 0;
     if (prev->draw != cur->draw || prev->scale != cur->scale || prev->cursor_alpha != cur->cursor_alpha ||
-        prev->cursor_slide != cur->cursor_slide || prev->cursor_pulse != cur->cursor_pulse)
+        prev->cursor_slide != cur->cursor_slide || prev->cursor_pulse != cur->cursor_pulse || prev->sheen != cur->sheen)
         damage |= DAMAGE_MARK;
-    for (int i = 0; i < TL_VISIBLE; i++) {
-        bool a = i < prev->rows, b = i < cur->rows;
-        if (a != b || (a && (prev->stream_alpha != cur->stream_alpha || !row_same(&prev->row[i], &cur->row[i], mode))))
-            damage |= DAMAGE_ROW(i);
-    }
+    if (prev->word_alpha != cur->word_alpha)
+        damage |= DAMAGE_WORD;
     if (prev->bar_alpha != cur->bar_alpha ||
         lroundf(bar_fill(l, prev->progress) * 4) != lroundf(bar_fill(l, cur->progress) * 4))
-        damage |= DAMAGE_FOOTER;
+        damage |= DAMAGE_BAR;
     return damage;
 }
 
-#define DAMAGE_RECTS (3 + TL_VISIBLE)
+#define DAMAGE_RECTS 3
 
-/* The rectangles DAMAGE covers, at most DAMAGE_RECTS; returns how many. */
 static inline int damage_rects(const struct layout *l, unsigned damage, struct rect *out) {
     int n = 0;
     if (damage & DAMAGE_ALL) {
@@ -564,15 +651,12 @@ static inline int damage_rects(const struct layout *l, unsigned damage, struct r
         out[n++] = all;
         return n;
     }
-    if (damage & DAMAGE_GLOW)
-        out[n++] = l->glow_box;
     if (damage & DAMAGE_MARK)
         out[n++] = l->mark_box;
-    for (int i = 0; i < TL_VISIBLE; i++)
-        if (damage & DAMAGE_ROW(i))
-            out[n++] = l->row_box[i];
-    if (damage & DAMAGE_FOOTER)
-        out[n++] = l->footer_box;
+    if (damage & DAMAGE_WORD)
+        out[n++] = l->word_box;
+    if (damage & DAMAGE_BAR)
+        out[n++] = l->bar_box;
     return n;
 }
 

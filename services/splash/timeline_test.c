@@ -1,4 +1,4 @@
-/* The splash's beats, stream and bar over time (timeline.h). */
+/* The splash's beats, sheen, bar and handoff over time (timeline.h). */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -26,55 +26,43 @@ static void beat_one(void) {
     tl_init(&tl, "640x480@60");
     struct tl_frame f;
     tl_frame_at(&tl, 0, &f);
-    CHECK(f.master == 0 && f.glow == 0 && f.draw == 0 && f.rows == 0 && !f.done);
-    CHECK(f.cursor_alpha == 1);
-    tl_frame_at(&tl, 0.08, &f);
-    CHECK(f.cursor_alpha == 0);
-    tl_frame_at(&tl, 0.12, &f);
-    CHECK(f.master == 1 && f.cursor_alpha == 1);
-    tl_frame_at(&tl, 0.30, &f);
-    CHECK(f.draw > 0 && f.draw < 1 && f.cursor_slide > 0 && f.cursor_slide < 1);
-    CHECK(f.scale > 0.96f && f.scale < 1);
-    tl_frame_at(&tl, 0.46, &f);
+    CHECK(f.master == 0 && f.glow == 0 && f.draw == 0 && !f.done);
+    CHECK(f.cursor_alpha == 0 && f.word_alpha == 0 && f.bar_alpha == 0);
+    tl_frame_at(&tl, 0.10, &f);
+    CHECK(f.cursor_alpha == 1 && f.master > 0 && f.master < 1);
+    tl_frame_at(&tl, 0.35, &f);
+    CHECK(f.master == 1 && f.draw > 0 && f.draw < 1 && f.cursor_slide > 0 && f.cursor_slide < 1);
+    CHECK(f.scale > 0.94f && f.scale < 1);
+    tl_frame_at(&tl, TL_BEAT1_END, &f);
     CHECK(f.draw == 1 && f.scale == 1 && f.cursor_slide == 1 && f.glow == 1);
-    CHECK(f.rows == 1 && f.row[0].line == &tl_script[0] && f.row[0].caret);
+    CHECK(f.word_alpha == 1 && f.bar_alpha == 1);
 }
 
-static void stream(void) {
+static void sheen_and_breath(void) {
     struct timeline tl;
     tl_init(&tl, "1024x768@60");
     struct tl_frame f;
-    /* The first line types out, then shows no [OK] (it is the prompt). */
-    tl_frame_at(&tl, TL_STREAM_START + 0.05, &f);
-    CHECK(f.rows == 1 && f.row[0].typed > 0 && f.row[0].typed < 1000 && f.row[0].caret);
-    tl_frame_at(&tl, TL_STREAM_START + 0.29, &f);
-    CHECK(f.rows == 1 && !f.row[0].caret && !f.row[0].ok && f.row[0].typed == -1);
-    /* Past the first four lines only the latest four show, older ones fainter. */
-    double s = 0;
-    for (int i = 0; i < 6; i++)
-        s += tl_script[i].seconds;
-    tl_frame_at(&tl, TL_STREAM_START + s + 0.01, &f);
-    CHECK(f.rows == TL_VISIBLE);
-    CHECK(f.row[3].index == 6 && f.row[3].caret && f.row[0].index == 3);
-    CHECK(f.row[0].alpha < f.row[1].alpha && f.row[1].alpha < f.row[2].alpha && f.row[3].alpha == 1);
-    CHECK(f.row[2].ok && f.row[0].ok);
-    CHECK(tl_typing(&f));
-    CHECK(f.cursor_pulse > 0 && f.cursor_alpha == 1);
-    /* A slow boot keeps typing new lines through the loop. */
-    tl_frame_at(&tl, 30, &f);
-    CHECK(f.rows == TL_VISIBLE && f.row[3].index > TL_SCRIPT_LINES);
-    const struct tl_line *last = f.row[3].line;
-    CHECK(last >= &tl_script[TL_LOOP_FIRST] && last < &tl_script[TL_LOOP_FIRST + TL_LOOP_LINES]);
-    CHECK(tl_script_line(TL_SCRIPT_LINES) == &tl_script[TL_LOOP_FIRST]);
-    CHECK(tl_script_line(TL_SCRIPT_LINES + TL_LOOP_LINES) == &tl_script[TL_LOOP_FIRST]);
-    CHECK(tl_typed_chars(-1, 30) == 30 && tl_typed_chars(0, 30) == 1 && tl_typed_chars(500, 30) == 15 &&
-          tl_typed_chars(1000, 30) == 30);
+    tl_frame_at(&tl, TL_BEAT1_END + 0.02, &f);
+    CHECK(f.sheen < -1.0f);
+    tl_frame_at(&tl, TL_SHEEN_START + TL_SHEEN_DUR * 0.5, &f);
+    CHECK(f.sheen > 0.0f && f.sheen < 1.2f);
+    tl_frame_at(&tl, TL_SHEEN_START + TL_SHEEN_DUR + 0.1, &f);
+    CHECK(f.sheen < -1.0f);
+    /* Second periodic sheen repeats every TL_SHEEN_PERIOD. */
+    tl_frame_at(&tl, TL_SHEEN_START + TL_SHEEN_PERIOD + TL_SHEEN_DUR * 0.5, &f);
+    CHECK(f.sheen > 0.0f && f.sheen < 1.2f);
+    /* Cursor breathes smoothly without dropping to zero. */
+    for (double t = TL_BEAT1_END; t < TL_BEAT1_END + 3.0; t += 0.1) {
+        tl_frame_at(&tl, t, &f);
+        CHECK(f.cursor_alpha >= 0.71f && f.cursor_alpha <= 1.01f);
+        CHECK(f.cursor_pulse >= 0.27f && f.cursor_pulse <= 0.61f);
+    }
 }
 
 static void progress(void) {
     struct timeline tl;
     tl_init(&tl, "640x480");
-    run_to(&tl, 0.3);
+    run_to(&tl, 0.35);
     CHECK(tl.progress == 0);
     /* Without milestones the bar never passes its first ceiling. */
     run_to(&tl, 20);
@@ -131,22 +119,11 @@ static void handoff(void) {
     tl_finish(&tl, 3.0);
     CHECK(tl.handoff_at == 2.0);
     struct tl_frame f;
-    tl_frame_at(&tl, 1.99, &f);
-    struct tl_row typing = f.row[f.rows - 1];
-    run_to(&tl, 2.01);
-    tl_frame_at(&tl, 2.01, &f);
-    /* The current line settles with [OK] and the ready line follows it. */
-    CHECK(f.rows == TL_VISIBLE);
-    CHECK(f.row[3].line == &tl_ready && f.row[3].ok && !f.row[3].caret && f.row[3].typed == -1);
-    CHECK(f.row[2].index == typing.index && f.row[2].typed == -1 && (f.row[2].ok || !f.row[2].line->ok));
+    run_to(&tl, 2.02);
+    tl_frame_at(&tl, 2.02, &f);
     CHECK(f.cursor_alpha == 1 && f.cursor_pulse == 1);
-    CHECK(f.master == 1);
-    /* Frozen: the stream does not go on during Beat 3. */
-    struct tl_frame later;
-    tl_frame_at(&tl, 2.07, &later);
-    CHECK(later.rows == f.rows && later.row[3].line == &tl_ready && later.row[2].index == typing.index);
-    CHECK(later.master == 1);
-    tl_frame_at(&tl, 2.0 + TL_FINISH_HOLD + 0.09, &f);
+    CHECK(f.sheen > -0.6f && f.master == 1);
+    tl_frame_at(&tl, 2.0 + TL_FINISH_HOLD + 0.10, &f);
     CHECK(f.master > 0 && f.master < 1 && !f.done);
     run_to(&tl, 2.0 + TL_FINISH);
     tl_frame_at(&tl, 2.0 + TL_FINISH, &f);
@@ -163,25 +140,21 @@ static void early_finish(void) {
     tl_frame_at(&tl, 0.3, &f);
     CHECK(!f.done && f.draw < 1);
     tl_frame_at(&tl, TL_EARLIEST_HANDOFF + 0.01, &f);
-    CHECK(f.draw == 1 && f.rows >= 1 && f.row[f.rows - 1].line == &tl_ready);
+    CHECK(f.draw == 1 && f.cursor_pulse == 1);
     tl_frame_at(&tl, TL_EARLIEST_HANDOFF + TL_FINISH, &f);
     CHECK(f.done);
 }
 
 static void commands(void) {
     struct tl_client c = {0};
-    /* A command split across reads counts once its line ends. */
     CHECK(tl_client_feed(&c, "fini", 4) == TL_CMD_NONE && !c.commanded);
     CHECK(tl_client_feed(&c, "sh\n", 3) == TL_CMD_FINISH && c.commanded);
     CHECK(tl_client_closed(&c) == TL_CMD_NONE);
-    /* Stop wins over finish in the same read; unknown lines do nothing. */
     struct tl_client d = {0};
     CHECK(tl_client_feed(&d, "hello\nfinish\nstop\n", 18) == TL_CMD_STOP);
     struct tl_client e = {0};
     CHECK(tl_client_feed(&e, "status\n\n", 8) == TL_CMD_NONE && !e.commanded);
-    /* A Launcher that goes away without a word counts as finish. */
     CHECK(tl_client_closed(&e) == TL_CMD_FINISH);
-    /* An overlong line is dropped whole, even when it starts like a command. */
     struct tl_client f = {0};
     char longer[80];
     memset(longer, 'x', sizeof(longer));
@@ -192,17 +165,13 @@ static void commands(void) {
 }
 
 static void ending_by_itself(void) {
-    /* A Launcher's pid file with nobody connected: finish after the grace period. */
     CHECK(tl_auto_finish(1.0, false, -1) == NULL);
     CHECK(tl_auto_finish(1.2, false, 1.0) == NULL);
     CHECK(tl_auto_finish(1.0 + TL_PID_GRACE, false, 1.0) != NULL);
-    /* A connected Launcher sends finish itself. */
     CHECK(tl_auto_finish(5.0, true, 1.0) == NULL);
-    /* The watchdog, connected or not. */
     CHECK(tl_auto_finish(TL_WATCHDOG - 0.01, true, -1) == NULL);
     CHECK(tl_auto_finish(TL_WATCHDOG, true, -1) != NULL);
     CHECK(tl_auto_finish(TL_WATCHDOG, false, -1) != NULL);
-    /* After the watchdog's finish the frame ends black within Beat 3. */
     struct timeline tl;
     tl_init(&tl, "640x480");
     tl_finish(&tl, TL_WATCHDOG);
@@ -219,7 +188,7 @@ static void long_mode(void) {
 
 int main(void) {
     beat_one();
-    stream();
+    sheen_and_breath();
     progress();
     milestones_in_order();
     handoff();

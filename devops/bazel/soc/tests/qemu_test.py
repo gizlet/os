@@ -3281,9 +3281,11 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.expect(PROMPT)
         # A fresh card starts in UTC while offline (automatic mode enabled); network time runs without a network.
         # Wi-Fi starts iwd and systemd-resolved on a fresh card, and nothing scrubs ext4.
+        # A fresh card also seeds welcome-pending once; clearing it simulates first-boot language confirmation.
         console.enter("date +%Z; /usr/lib/gizlet/gizlet-switch timezone; /usr/lib/gizlet/gizlet-switch wifi; "
-                      "systemctl is-active systemd-timesyncd systemd-resolved e2scrub_reap")
-        console.expect(b"\r\nUTC\r\nEtc/UTC\r\non\r\nactive\r\nactive\r\ninactive\r\n")
+                      "systemctl is-active systemd-timesyncd systemd-resolved e2scrub_reap; "
+                      "test -f /data/device/settings/welcome-pending && rm -f /data/device/settings/welcome-pending && echo welcome-seeded")
+        console.expect(b"\r\nUTC\r\nEtc/UTC\r\non\r\nactive\r\nactive\r\ninactive\r\nwelcome-seeded\r\n")
         console.expect(PROMPT)
         # The Bluetooth core is built in; with no controller plugged in, neither
         # bluetoothd nor bluealsa has started. Started by hand they run on the
@@ -3434,8 +3436,8 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         check_runtime_after_reboot(console)
         check_layout_fixed(console)
         check_services_after_reboot(console)
-        console.enter("cat /home/check")
-        console.expect(b"\r\npersistent-user-file\r\n")
+        console.enter("cat /home/check; test ! -e /data/device/settings/welcome-pending && echo welcome-not-reseeded")
+        console.expect(b"\r\npersistent-user-file\r\nwelcome-not-reseeded\r\n")
         console.expect(PROMPT)
         console.enter("dmesg | grep -c 'not properly unmounted'")
         console.expect(b"\r\n0\r\n")

@@ -5,7 +5,6 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "gizlet-splash.service",
-    "spleen-LICENSE",
 ])
 
 # The boot splash on /dev/fb0 until the Launcher takes the display; run by
@@ -14,7 +13,6 @@ exports_files([
 debian_cc_binary(
     name = "splash",
     srcs = [
-        "font.h",
         "render.h",
         "splash.c",
         "timeline.h",
@@ -29,12 +27,11 @@ debian_cc_binary(
     linkopts = ["-lm"],
 )
 
-# Pixel formats, both panels' layouts, drawing and damage (render.h), on the
-# computer running Bazel.
+# Pixel formats, both panels' layouts, aurora backdrop, SDF drawing and damage
+# (render.h), on the computer running Bazel.
 cc_test(
     name = "render_test",
     srcs = [
-        "font.h",
         "render.h",
         "render_test.c",
         "timeline.h",
@@ -42,8 +39,8 @@ cc_test(
     linkopts = ["-lm"],
 )
 
-# The beats, the stream, the bar and the handoff over time (timeline.h), on the
-# computer running Bazel.
+# The beats, sheen, bar and handoff over time (timeline.h), on the computer
+# running Bazel.
 cc_test(
     name = "timeline_test",
     srcs = [
