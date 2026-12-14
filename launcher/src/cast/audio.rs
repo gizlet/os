@@ -717,18 +717,7 @@ fn bracket_num(out: &str, suffix: &str) -> Option<f32> {
 
 #[cfg(target_os = "linux")]
 fn detect_hardware_mixer() -> Option<(String, String, Option<(f32, f32)>)> {
-    let cards = fs::read_to_string("/proc/asound/cards").ok()?;
-    let card = cards
-        .lines()
-        .find_map(|line| {
-            let first = line.split_whitespace().next()?;
-            // Skip our own Loopback card (card 4) when finding the onboard codec mixer.
-            if line.contains("Loopback") {
-                return None;
-            }
-            first.bytes().all(|b| b.is_ascii_digit()).then(|| first.to_string())
-        })
-        .unwrap_or_else(|| "0".to_string());
+    let card = crate::usb_audio::onboard_card().to_string();
     let out = Command::new("amixer").args(["-c", &card, "scontents"]).output().ok()?;
     if !out.status.success() {
         return None;

@@ -414,11 +414,11 @@ save_boot_files() {
         fi
     done
     shopt -q nullglob && had_nullglob=1 || shopt -s nullglob
-    for path in "${boot_dir}"/force-*; do
+    for path in "${boot_dir}"/[fF][oO][rR][cC][eE]-*; do
         [ -f "${path}" ] && [ ! -L "${path}" ] || continue
         base=${path##*/}
         case "${base}" in
-            force- | *[!a-zA-Z0-9._-]*) continue ;;
+            [fF][oO][rR][cC][eE]- | *[!a-zA-Z0-9._-]*) continue ;;
         esac
         cp "${path}" "${keep}/${base}" || abort_save "cannot read ${base} on the boot partition; nothing was written"
         kept="${kept} ${base}"
