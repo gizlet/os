@@ -2063,7 +2063,7 @@ impl App {
     }
 
     pub fn can_leave(&self) -> bool {
-        !self.switching_profile() && !self.store.holds_launcher()
+        !self.switching_profile() && !self.store.holds_launcher() && !self.diagnostics.busy()
     }
 
     pub fn t(&self, t: T) -> &'static str {

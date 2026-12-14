@@ -3037,8 +3037,8 @@ fn redact_kv_ci(line: &str, key_eq: &str) -> String {
     let mut rest = line;
     let key_lower = key_eq.to_ascii_lowercase();
     while let Some(pos) = rest.to_ascii_lowercase().find(&key_lower) {
-        let boundary_ok = pos == 0
-            || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let boundary_ok =
+            pos == 0 || !(rest.as_bytes()[pos - 1].is_ascii_alphanumeric() || rest.as_bytes()[pos - 1] == b'_');
         let after_key = pos + key_eq.len();
         if !boundary_ok {
             out.push_str(&rest[..after_key]);
@@ -3046,15 +3046,73 @@ fn redact_kv_ci(line: &str, key_eq: &str) -> String {
             continue;
         }
         out.push_str(&rest[..after_key]);
-        out.push_str("[REDACTED]");
         let tail = &rest[after_key..];
-        let val_end = tail
-            .find(|c: char| c.is_whitespace() || c == ',' || c == ';')
-            .unwrap_or(tail.len());
-        rest = &tail[val_end..];
+        let bytes = tail.as_bytes();
+        if let Some(&quote) = bytes.first().filter(|&&b| b == b'"' || b == b'\'') {
+            // Quoted value (e.g. ssid="My Home WiFi", password="one two three"):
+            // scan through the matching unescaped closing quote (or end of line).
+            let mut i = 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(quote as char);
+            out.push_str("[REDACTED]");
+            if i <= bytes.len() && bytes.get(i.saturating_sub(1)) == Some(&quote) && i > 1 {
+                out.push(quote as char);
+            }
+            rest = &tail[i..];
+        } else {
+            // Unquoted value: conservatively redact through `,` / `;` / `)` / `]`
+            // or whitespace followed by the next `key=` token (or end of line),
+            // so spaces/punctuation inside SSIDs or passwords are never leaked.
+            out.push_str("[REDACTED]");
+            let val_end = find_unquoted_secret_end(tail);
+            rest = &tail[val_end..];
+        }
     }
     out.push_str(rest);
     out
+}
+
+fn find_unquoted_secret_end(tail: &str) -> usize {
+    let bytes = tail.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b')' || b == b']' {
+            return i;
+        }
+        if b == b',' || b == b';' || b.is_ascii_whitespace() {
+            let mut j = i + usize::from(b == b',' || b == b';');
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            // Stop before a subsequent `key=value` pair (or end-of-line punctuation).
+            let mut k = j;
+            while k < bytes.len()
+                && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'-')
+            {
+                k += 1;
+            }
+            if (k > j && bytes.get(k) == Some(&b'=')) || ((b == b',' || b == b';') && j == bytes.len()) {
+                return i;
+            }
+            i = j.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    bytes.len()
 }
 
 fn redact_mac_ifnames(line: &str) -> String {
@@ -3199,6 +3257,8 @@ usb.1-1 id=0bda:0179 prod=802.11n NIC
 net wlx112233445566 addr=192.168.1.42/24 mac=aa:bb:cc:dd:ee:ff
 iwctl --passphrase supersecret connect HomeWiFi
 ssid=MyHomeNet psk=hunter2, ok=1
+password=\"one two three\" ssid=\"My Home WiFi\" ok=2
+ssid=Coffee Shop 5G psk=pass word! ok=3
 ";
         let out = redact_text(raw);
         assert!(out.contains("v0.12.10 (Linux 7.1.2)"));
@@ -3206,12 +3266,21 @@ ssid=MyHomeNet psk=hunter2, ok=1
         assert!(out.contains("wlx[REDACTED]"));
         assert!(out.contains("[REDACTED_IP]"));
         assert!(out.contains("[REDACTED_MAC]"));
+        assert!(out.contains("ok=1"));
+        assert!(out.contains("ok=2"));
+        assert!(out.contains("ok=3"));
         assert!(!out.contains("112233445566"));
         assert!(!out.contains("192.168.1.42"));
         assert!(!out.contains("aa:bb:cc:dd:ee:ff"));
         assert!(!out.contains("supersecret"));
         assert!(!out.contains("MyHomeNet"));
         assert!(!out.contains("hunter2"));
+        assert!(!out.contains("one two"));
+        assert!(!out.contains("three"));
+        assert!(!out.contains("Home WiFi"));
+        assert!(!out.contains("Coffee"));
+        assert!(!out.contains("Shop"));
+        assert!(!out.contains("word!"));
     }
 
     #[test]

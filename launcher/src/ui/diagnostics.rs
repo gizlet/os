@@ -223,6 +223,7 @@ fn draw_report_viewer(p: &mut Painter, app: &App) {
             let inner_top = panel_y + 10.0;
             let inner_h = (panel_h - 20.0).max(REPORT_ROW_H);
             let visible = (inner_h / REPORT_ROW_H).floor().max(1.0) as usize;
+            app.diagnostics.report_visible_rows.set(visible);
             let max_scroll = lines.len().saturating_sub(visible);
             let scroll = app.diagnostics.report_scroll.min(max_scroll);
 

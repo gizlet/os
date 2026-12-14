@@ -13,8 +13,10 @@ use gizlet_launcher::diagnostics::{
     SystemHwTelemetry, SystemTelemetryPaths, ThermalZoneInfo,
 };
 use rayui::platform::sound::Sfx;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 
 /// Quick-jump destination rows inside `Page::Diagnostics`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +70,7 @@ pub struct DiagnosticsState {
     pub report_viewer_open: bool,
     pub report_tab: ReportTab,
     pub report_scroll: usize,
+    pub report_visible_rows: Cell<usize>,
     pub report: Option<HardwareReport>,
     pub report_loading: bool,
     pub snapshot_saving: bool,
@@ -75,6 +78,8 @@ pub struct DiagnosticsState {
     led_ctrl: Option<LedController>,
     report_rx: Option<mpsc::Receiver<HardwareReport>>,
     save_rx: Option<mpsc::Receiver<(HardwareReport, Result<SavedSnapshot, String>)>>,
+    report_worker: Option<JoinHandle<()>>,
+    save_worker: Option<JoinHandle<()>>,
 }
 
 impl Default for DiagnosticsState {
@@ -93,6 +98,7 @@ impl Default for DiagnosticsState {
             report_viewer_open: false,
             report_tab: ReportTab::Overview,
             report_scroll: 0,
+            report_visible_rows: Cell::new(9),
             report: None,
             report_loading: false,
             snapshot_saving: false,
@@ -100,6 +106,8 @@ impl Default for DiagnosticsState {
             led_ctrl: None,
             report_rx: None,
             save_rx: None,
+            report_worker: None,
+            save_worker: None,
         }
     }
 }
@@ -107,6 +115,7 @@ impl Default for DiagnosticsState {
 impl Drop for DiagnosticsState {
     fn drop(&mut self) {
         let _ = self.close_and_restore();
+        self.join_workers();
     }
 }
 
@@ -121,6 +130,28 @@ impl DiagnosticsState {
     pub fn set_test_report_roots(&mut self, report_paths: ReportPaths, boot_dir: PathBuf) {
         self.report_paths_override = Some(report_paths);
         self.boot_dir_override = Some(boot_dir);
+    }
+
+    pub fn busy(&self) -> bool {
+        self.report_loading
+            || self.snapshot_saving
+            || self.report_worker.is_some()
+            || self.save_worker.is_some()
+    }
+
+    /// Waits for any in-flight report collection or snapshot export thread so
+    /// temporary `GIZLETBOOT` mounts are cleanly unmounted before shutdown.
+    pub fn join_workers(&mut self) {
+        if let Some(handle) = self.report_worker.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.save_worker.take() {
+            let _ = handle.join();
+        }
+        self.report_rx = None;
+        self.save_rx = None;
+        self.report_loading = false;
+        self.snapshot_saving = false;
     }
 
     pub fn rows(&self) -> Vec<DiagnosticsRow> {
@@ -217,13 +248,16 @@ impl DiagnosticsState {
         if self.report_loading {
             return;
         }
+        if let Some(prev) = self.report_worker.take() {
+            let _ = prev.join();
+        }
         self.report_loading = true;
         let prefix = prefix.to_path_buf();
         let (tx, rx) = mpsc::channel();
         self.report_rx = Some(rx);
-        std::thread::spawn(move || {
+        self.report_worker = Some(std::thread::spawn(move || {
             let _ = tx.send(report::collect_live(&prefix));
-        });
+        }));
     }
 
     /// Collects a fresh full report and saves it to `/data/device/diagnostics/` and `GIZLETBOOT/diagnostics/`.
@@ -255,12 +289,15 @@ impl DiagnosticsState {
         if self.snapshot_saving {
             return None;
         }
+        if let Some(prev) = self.save_worker.take() {
+            let _ = prev.join();
+        }
         self.snapshot_saving = true;
         let prefix = prefix.to_path_buf();
         let boot_override = self.boot_dir_override.clone();
         let (tx, rx) = mpsc::channel();
         self.save_rx = Some(rx);
-        std::thread::spawn(move || {
+        self.save_worker = Some(std::thread::spawn(move || {
             let rep = if simulated {
                 report::simulated_report()
             } else {
@@ -269,7 +306,7 @@ impl DiagnosticsState {
             let res = report::save_snapshot(&rep, &prefix, boot_override.as_deref())
                 .map_err(|e| e.to_string());
             let _ = tx.send((rep, res));
-        });
+        }));
         None
     }
 
@@ -283,11 +320,17 @@ impl DiagnosticsState {
                     self.report = Some(rep);
                     self.report_loading = false;
                     self.report_rx = None;
+                    if let Some(h) = self.report_worker.take() {
+                        let _ = h.join();
+                    }
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.report_loading = false;
                     self.report_rx = None;
+                    if let Some(h) = self.report_worker.take() {
+                        let _ = h.join();
+                    }
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -299,12 +342,18 @@ impl DiagnosticsState {
                     self.report = Some(rep);
                     self.snapshot_saving = false;
                     self.save_rx = None;
+                    if let Some(h) = self.save_worker.take() {
+                        let _ = h.join();
+                    }
                     completed_save = Some(res);
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.snapshot_saving = false;
                     self.save_rx = None;
+                    if let Some(h) = self.save_worker.take() {
+                        let _ = h.join();
+                    }
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -427,24 +476,22 @@ impl App {
     pub(crate) fn sync_diagnostics(&mut self) {
         let on_page = self.page() == Page::Diagnostics;
         let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
+        let (changed, saved) = self.diagnostics.poll_workers();
+        if changed {
+            self.revision += 1;
+        }
+        if let Some(res) = saved {
+            self.finish_diagnostics_export(res);
+        }
         if on_page {
             if !self.diagnostics.active {
                 self.diagnostics.open(&self.prefix, simulated, self.time);
                 self.revision += 1;
-            } else {
-                let (changed, saved) = self.diagnostics.poll_workers();
-                if changed {
-                    self.revision += 1;
-                }
-                if let Some(res) = saved {
-                    self.finish_diagnostics_export(res);
-                }
-                if !self.diagnostics.report_viewer_open
-                    && self.time - self.diagnostics.last_refresh >= 1.0
-                {
-                    self.diagnostics.refresh(simulated, self.time);
-                    self.revision += 1;
-                }
+            } else if !self.diagnostics.report_viewer_open
+                && self.time - self.diagnostics.last_refresh >= 1.0
+            {
+                self.diagnostics.refresh(simulated, self.time);
+                self.revision += 1;
             }
         } else if self.diagnostics.active {
             if let Err(err) = self.diagnostics.close_and_restore() {
@@ -568,7 +615,9 @@ impl App {
             .as_ref()
             .map(|r| r.tab_lines(self.diagnostics.report_tab).len())
             .unwrap_or(0);
-        let max_scroll = total_lines.saturating_sub(1);
+        let visible = self.diagnostics.report_visible_rows.get().max(1);
+        let max_scroll = total_lines.saturating_sub(visible);
+        self.diagnostics.report_scroll = self.diagnostics.report_scroll.min(max_scroll);
         let tab_idx = ReportTab::ALL
             .iter()
             .position(|&t| t == self.diagnostics.report_tab)
