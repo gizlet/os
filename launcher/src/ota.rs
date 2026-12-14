@@ -475,7 +475,7 @@ fn release_cdn_url(url: &str) -> Option<String> {
     }) {
         return None;
     }
-    Some(format!("https://gizlet.gizway.com/assets/releases/{path}"))
+    Some(format!("https://dl.gizway.com/assets/releases/{path}"))
 }
 
 fn download_with_http(
@@ -1151,7 +1151,7 @@ mod tests {
     fn redirects_only_versioned_gizlet_cc_release_downloads() {
         for name in ["manifest.json", "manifest.json.sig", "runtime/gizlet-runtime-1.sqfs", "launcher/gizlet-launcher-1.0.10-dev.2.gizlet"] {
             let path = format!("/assets/releases/v1.0.10-dev.2/{name}");
-            assert_eq!(release_cdn_url(&format!("https://gizlet.cc{path}")), Some(format!("https://gizlet.gizway.com{path}")));
+            assert_eq!(release_cdn_url(&format!("https://gizlet.cc{path}")), Some(format!("https://dl.gizway.com{path}")));
         }
         for url in [
             "https://gizlet.io/assets/releases/v1.2.3/manifest.json",

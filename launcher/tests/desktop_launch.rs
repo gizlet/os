@@ -106,7 +106,7 @@ case "$url" in
     *) test -z "$opt_in" || exit 22 ;;
 esac
 case "$url" in
-    https://gizlet.gizway.com/assets/releases/v1.2.3/manifest.json)
+    https://dl.gizway.com/assets/releases/v1.2.3/manifest.json)
         printf '%s\n' '{"tag":"v1.2.3","schema_version":1}' > "$output"
         printf '%s\n' "${GIZLET_TEST_CDN_STATUS:-200}" ;;
     https://myip.ipip.net/*) exit 22 ;;
@@ -188,7 +188,7 @@ esac
             .env("GIZLET_TEST_REDIRECT", target).env("GIZLET_TEST_CDN_STATUS", status).output().unwrap();
         (output.status.success(), fs::read_to_string(&requests).unwrap())
     };
-    let cdn = "https://gizlet.gizway.com/assets/releases/v1.2.3/manifest.json";
+    let cdn = "https://dl.gizway.com/assets/releases/v1.2.3/manifest.json";
     let (direct, log) = redirected("", "200");
     assert!(direct && log.lines().count() == 2, "{log}");
     let (ok, log) = redirected(cdn, "200");
@@ -198,7 +198,7 @@ esac
     ]);
     assert!(!redirected(cdn, "307").0);
     for bad in [
-        cdn.replace("https:", "http:"), cdn.replace("v1.2.3", "v1.2.4"), cdn.replace("gizlet.", "user@gizlet."),
+        cdn.replace("https:", "http:"), cdn.replace("v1.2.3", "v1.2.4"), cdn.replace("dl.", "user@dl."),
         cdn.replace("gizway.com", "gizway.com.invalid"), format!("{cdn}?query"), format!("{cdn}#fragment"),
     ] {
         let (ok, log) = redirected(&bad, "200");
