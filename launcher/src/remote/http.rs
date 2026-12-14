@@ -610,6 +610,8 @@ impl Server {
                 self.update(request, &what).await
             }
             (&Method::POST, ["system", what @ ("restart-launcher" | "reboot")]) => self.power(what),
+            (&Method::GET, ["diagnostics"]) => self.diagnostics(&query).await,
+            (&Method::POST, ["diagnostics", "save"]) => self.save_diagnostics().await,
             (&Method::GET, ["logs"]) => self.logs(&query),
             _ => fs_error(&FsError::NotFound("no such request".into())),
         }
@@ -1318,6 +1320,74 @@ impl Server {
             }
         });
         json_response(StatusCode::ACCEPTED, json!({}))
+    }
+
+    /// Collects the full privacy-redacted hardware, boot, and sleep diagnostics report.
+    async fn diagnostics(self: &Arc<Self>, query: &Query) -> Response<Body> {
+        let prefix = self.prefix.clone();
+        let format_text = query.get("format") == "text" || query.get("download") == "1";
+        let download = query.get("download") == "1";
+        let collected = blocking(move || {
+            let report = crate::diagnostics::report::collect_live(&prefix);
+            let text = report.render_text();
+            Ok((report, text))
+        })
+        .await;
+        let (report, text) = match collected {
+            Ok(pair) => pair,
+            Err(e) => return fs_error(&e),
+        };
+        if format_text {
+            let mut response = Response::new(full(text.into_bytes()));
+            let h = response.headers_mut();
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+            if download {
+                let host: String = crate::machine::hostname()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                    .collect();
+                let name = if host.is_empty() {
+                    "gizlet-diagnostics.txt".to_string()
+                } else {
+                    format!("gizlet-diagnostics-{host}.txt")
+                };
+                h.insert(header::CONTENT_DISPOSITION, disposition("attachment", &name));
+            }
+            return response;
+        }
+        let summary = json!({
+            "captured_at_utc": report.meta.captured_at_utc,
+            "board": report.board.detected,
+            "dt_model": report.board.dt_model,
+            "uboot_dtb": report.uboot.gizlet_dtb,
+            "uboot_hwrev": report.uboot.hwrev,
+            "uboot_selection": report.uboot.gizlet_selection,
+            "dsi_probe": report.display.dsi_probe.first(),
+            "pmic_id": report.power.pmic_id,
+            "sleep": report.sleep_summary_line(),
+            "failed_units": report.connectivity.failed_units,
+        });
+        json_response(StatusCode::OK, json!({
+            "summary": summary,
+            "report": report,
+            "text": text,
+        }))
+    }
+
+    /// Saves a full diagnostics snapshot to `/data/device/diagnostics/` and `GIZLETBOOT/diagnostics/`.
+    async fn save_diagnostics(self: &Arc<Self>) -> Response<Body> {
+        let prefix = self.prefix.clone();
+        let result = blocking(move || {
+            let report = crate::diagnostics::report::collect_live(&prefix);
+            let saved = crate::diagnostics::report::save_snapshot(&report, &prefix, None)
+                .map_err(|e| FsError::from_io(e, "diagnostics snapshot"))?;
+            Ok(json!({ "saved": saved }))
+        })
+        .await;
+        outcome(result)
     }
 
     /// This boot's journal: as server-sent events that follow it, or as text to download.

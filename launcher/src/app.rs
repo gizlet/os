@@ -11534,8 +11534,8 @@ mod tests {
         assert_eq!(tel.cpu_freqs_mhz, vec![1296]);
         assert_eq!(tel.battery.as_ref().unwrap().voltage_mv, Some(3910));
 
-        // Focus blue:status (after 4 quick jumps) and toggle with A.
-        for _ in 0..4 {
+        // Focus blue:status (after 2 report rows + 4 quick jumps) and toggle with A.
+        for _ in 0..6 {
             app.update(&press(Action::Down), 0.016);
         }
         assert_eq!(app.diagnostics.rows()[app.diagnostics.focus], DiagnosticsRow::Led("blue:status".into()));
@@ -11562,15 +11562,46 @@ mod tests {
         assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "heartbeat");
         assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "0");
 
-        // Test all 4 quick-jump destinations (and LED restoration when jumping).
+        // Test hardware/sleep report viewer and snapshot export.
+        let boot_mock = prefix.join("mock-boot");
+        std::fs::create_dir_all(&boot_mock).unwrap();
+        std::fs::write(boot_mock.join("uboot.log"), "# GIZLET UBOOT LOG v2\nhwrev=r33s\ngizlet_dtb=r36s.dtb\n").unwrap();
+        let report_paths = gizlet_launcher::diagnostics::report::ReportPaths {
+            compatible: sys_root.join("dt/compatible"),
+            model: sys_root.join("dt/model"),
+            cpufreq_dir: sys_root.join("cpufreq"),
+            thermal_dir: sys_root.join("thermal"),
+            power_supply_dir: sys_root.join("power_supply"),
+            boot_dir_override: Some(boot_mock.clone()),
+            run_commands: false,
+            ..gizlet_launcher::diagnostics::report::ReportPaths::for_prefix(&prefix)
+        };
+        app.diagnostics.set_test_report_roots(report_paths, boot_mock.clone());
+
         app.activate(&Item::new(ItemId::HardwareDiagnostics, "", ItemValue::Button));
         assert_eq!(app.page(), Page::Diagnostics);
-        app.diagnostics.focus = 4;
+        assert_eq!(app.diagnostics.rows()[0], DiagnosticsRow::ViewReport);
+        app.diagnostics.focus = 0;
+        app.update(&press(Action::A), 0.016);
+        assert!(app.diagnostics.report_viewer_open);
+        assert!(app.diagnostics.report.is_some());
+        assert_eq!(app.diagnostics.report_tab, gizlet_launcher::diagnostics::report::ReportTab::Overview);
+        app.update(&press(Action::R), 0.016);
+        assert_eq!(app.diagnostics.report_tab, gizlet_launcher::diagnostics::report::ReportTab::Sleep);
+        app.update(&press(Action::X), 0.016);
+        assert!(prefix.join("device/diagnostics/hw-report-latest.txt").is_file());
+        assert!(boot_mock.join("diagnostics").is_dir());
+        app.update(&press(Action::B), 0.016);
+        assert!(!app.diagnostics.report_viewer_open);
+        assert_eq!(app.page(), Page::Diagnostics);
+
+        // Test all 4 quick-jump destinations (and LED restoration when jumping).
+        app.diagnostics.focus = 6;
         app.update(&press(Action::A), 0.016);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "255");
 
         // 1. Gamepad / Rumble / LED Test -> Page::ButtonTest
-        app.diagnostics.focus = 0;
+        app.diagnostics.focus = 2;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::ButtonTest);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "heartbeat");
@@ -11578,21 +11609,21 @@ mod tests {
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 2. Audio / RK817 / POP Diagnostics -> Page::AudioTest
-        app.diagnostics.focus = 1;
+        app.diagnostics.focus = 3;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::AudioTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 3. Display Pixel & Grid Test -> Page::DisplayTest
-        app.diagnostics.focus = 2;
+        app.diagnostics.focus = 4;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::DisplayTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 4. USB Devices & VBUS Route -> Settings Category::Usb (in_content = true)
-        app.diagnostics.focus = 3;
+        app.diagnostics.focus = 5;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::Settings);
         assert_eq!(app.focused_category(), Category::Usb);

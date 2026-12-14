@@ -5,14 +5,18 @@ use crate::i18n::T;
 use crate::input::{Action, Input};
 use crate::system::Request;
 use gizlet_launcher::diagnostics::leds::{LedController, LedInfo};
+use gizlet_launcher::diagnostics::report::{
+    self, HardwareReport, ReportPaths, ReportTab, SavedSnapshot,
+};
 use gizlet_launcher::diagnostics::{
     probe_system_telemetry, probe_system_telemetry_from, BatteryDetail, BoardModel,
     SystemHwTelemetry, SystemTelemetryPaths, ThermalZoneInfo,
 };
 use rayui::platform::sound::Sfx;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
-/// Quick-jump destination rows at the top of `Page::Diagnostics`.
+/// Quick-jump destination rows inside `Page::Diagnostics`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagQuickJump {
     GamepadRumbleLed,
@@ -42,11 +46,13 @@ impl DiagQuickJump {
 /// Interactive row union inside `Page::Diagnostics`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagnosticsRow {
+    ViewReport,
+    ExportSnapshot,
     QuickJump(DiagQuickJump),
     Led(String),
 }
 
-/// Holds hardware telemetry and reversible LED control state for `Page::Diagnostics`.
+/// Holds hardware telemetry, full hardware/sleep report viewer, and reversible LED state.
 #[derive(Debug)]
 pub struct DiagnosticsState {
     pub active: bool,
@@ -57,7 +63,18 @@ pub struct DiagnosticsState {
     pub last_refresh: f64,
     pub led_root_override: Option<PathBuf>,
     pub telemetry_paths_override: Option<SystemTelemetryPaths>,
+    pub report_paths_override: Option<ReportPaths>,
+    pub boot_dir_override: Option<PathBuf>,
+    pub report_viewer_open: bool,
+    pub report_tab: ReportTab,
+    pub report_scroll: usize,
+    pub report: Option<HardwareReport>,
+    pub report_loading: bool,
+    pub snapshot_saving: bool,
+    pub last_snapshot_label: Option<String>,
     led_ctrl: Option<LedController>,
+    report_rx: Option<mpsc::Receiver<HardwareReport>>,
+    save_rx: Option<mpsc::Receiver<(HardwareReport, Result<SavedSnapshot, String>)>>,
 }
 
 impl Default for DiagnosticsState {
@@ -71,7 +88,18 @@ impl Default for DiagnosticsState {
             last_refresh: f64::NEG_INFINITY,
             led_root_override: None,
             telemetry_paths_override: None,
+            report_paths_override: None,
+            boot_dir_override: None,
+            report_viewer_open: false,
+            report_tab: ReportTab::Overview,
+            report_scroll: 0,
+            report: None,
+            report_loading: false,
+            snapshot_saving: false,
+            last_snapshot_label: None,
             led_ctrl: None,
+            report_rx: None,
+            save_rx: None,
         }
     }
 }
@@ -89,12 +117,17 @@ impl DiagnosticsState {
         self.telemetry_paths_override = Some(telemetry_paths);
     }
 
+    #[cfg(test)]
+    pub fn set_test_report_roots(&mut self, report_paths: ReportPaths, boot_dir: PathBuf) {
+        self.report_paths_override = Some(report_paths);
+        self.boot_dir_override = Some(boot_dir);
+    }
+
     pub fn rows(&self) -> Vec<DiagnosticsRow> {
-        let mut rows: Vec<DiagnosticsRow> = DiagQuickJump::ALL
-            .iter()
-            .copied()
-            .map(DiagnosticsRow::QuickJump)
-            .collect();
+        let mut rows = vec![DiagnosticsRow::ViewReport, DiagnosticsRow::ExportSnapshot];
+        for &jump in DiagQuickJump::ALL {
+            rows.push(DiagnosticsRow::QuickJump(jump));
+        }
         for led in &self.leds {
             rows.push(DiagnosticsRow::Led(led.name.clone()));
         }
@@ -114,6 +147,8 @@ impl DiagnosticsState {
         }
         self.active = true;
         self.all_leds_on = false;
+        self.report_viewer_open = false;
+        self.report_scroll = 0;
         let ctrl = if let Some(root) = &self.led_root_override {
             LedController::with_root(root.clone())
         } else if simulated && !cfg!(test) {
@@ -135,10 +170,11 @@ impl DiagnosticsState {
         };
         self.active = false;
         self.all_leds_on = false;
+        self.report_viewer_open = false;
         res
     }
 
-    /// Refreshes hardware telemetry and `/sys/class/leds/*` state.
+    /// Refreshes lightweight hardware telemetry and `/sys/class/leds/*` state.
     pub fn refresh(&mut self, simulated: bool, now: f64) {
         self.last_refresh = now;
         if let Some(paths) = &self.telemetry_paths_override {
@@ -156,6 +192,125 @@ impl DiagnosticsState {
         if self.focus > max_focus {
             self.focus = max_focus;
         }
+    }
+
+    /// Starts collecting the full hardware & sleep report (sync in tests, background thread otherwise).
+    pub fn request_report(&mut self, prefix: &Path, simulated: bool) {
+        if let Some(paths) = self.report_paths_override.clone() {
+            self.report = Some(report::collect_from(&paths));
+            self.report_loading = false;
+            self.report_rx = None;
+            return;
+        }
+        if simulated && !cfg!(test) {
+            self.report = Some(report::simulated_report());
+            self.report_loading = false;
+            self.report_rx = None;
+            return;
+        }
+        if cfg!(test) {
+            self.report = Some(report::collect_live(prefix));
+            self.report_loading = false;
+            self.report_rx = None;
+            return;
+        }
+        if self.report_loading {
+            return;
+        }
+        self.report_loading = true;
+        let prefix = prefix.to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        self.report_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(report::collect_live(&prefix));
+        });
+    }
+
+    /// Collects a fresh full report and saves it to `/data/device/diagnostics/` and `GIZLETBOOT/diagnostics/`.
+    pub fn request_export(
+        &mut self,
+        prefix: &Path,
+        simulated: bool,
+    ) -> Option<Result<SavedSnapshot, String>> {
+        if let Some(paths) = self.report_paths_override.clone() {
+            let rep = report::collect_from(&paths);
+            let res = report::save_snapshot(&rep, prefix, self.boot_dir_override.as_deref())
+                .map_err(|e| e.to_string());
+            self.report = Some(rep);
+            self.snapshot_saving = false;
+            return Some(res);
+        }
+        if cfg!(test) {
+            let rep = if simulated {
+                report::simulated_report()
+            } else {
+                report::collect_live(prefix)
+            };
+            let res = report::save_snapshot(&rep, prefix, self.boot_dir_override.as_deref())
+                .map_err(|e| e.to_string());
+            self.report = Some(rep);
+            self.snapshot_saving = false;
+            return Some(res);
+        }
+        if self.snapshot_saving {
+            return None;
+        }
+        self.snapshot_saving = true;
+        let prefix = prefix.to_path_buf();
+        let boot_override = self.boot_dir_override.clone();
+        let (tx, rx) = mpsc::channel();
+        self.save_rx = Some(rx);
+        std::thread::spawn(move || {
+            let rep = if simulated {
+                report::simulated_report()
+            } else {
+                report::collect_live(&prefix)
+            };
+            let res = report::save_snapshot(&rep, &prefix, boot_override.as_deref())
+                .map_err(|e| e.to_string());
+            let _ = tx.send((rep, res));
+        });
+        None
+    }
+
+    /// Polls background report/export workers. Returns `(changed, completed_save)`.
+    pub fn poll_workers(&mut self) -> (bool, Option<Result<SavedSnapshot, String>>) {
+        let mut changed = false;
+        let mut completed_save = None;
+        if let Some(rx) = &self.report_rx {
+            match rx.try_recv() {
+                Ok(rep) => {
+                    self.report = Some(rep);
+                    self.report_loading = false;
+                    self.report_rx = None;
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.report_loading = false;
+                    self.report_rx = None;
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.save_rx {
+            match rx.try_recv() {
+                Ok((rep, res)) => {
+                    self.report = Some(rep);
+                    self.snapshot_saving = false;
+                    self.save_rx = None;
+                    completed_save = Some(res);
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.snapshot_saving = false;
+                    self.save_rx = None;
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        (changed, completed_save)
     }
 
     /// Toggles one LED between on (`max_brightness`) and off (`0`).
@@ -251,6 +406,15 @@ fn simulated_telemetry() -> SystemHwTelemetry {
     }
 }
 
+pub fn report_tab_label(tab: ReportTab) -> T {
+    match tab {
+        ReportTab::Overview => T::DiagTabOverview,
+        ReportTab::Sleep => T::DiagTabSleep,
+        ReportTab::Hardware => T::DiagTabHardware,
+        ReportTab::Boot => T::DiagTabBoot,
+    }
+}
+
 impl App {
     pub(crate) fn open_diagnostics(&mut self) {
         self.diagnostics.focus = 0;
@@ -267,9 +431,20 @@ impl App {
             if !self.diagnostics.active {
                 self.diagnostics.open(&self.prefix, simulated, self.time);
                 self.revision += 1;
-            } else if self.time - self.diagnostics.last_refresh >= 1.0 {
-                self.diagnostics.refresh(simulated, self.time);
-                self.revision += 1;
+            } else {
+                let (changed, saved) = self.diagnostics.poll_workers();
+                if changed {
+                    self.revision += 1;
+                }
+                if let Some(res) = saved {
+                    self.finish_diagnostics_export(res);
+                }
+                if !self.diagnostics.report_viewer_open
+                    && self.time - self.diagnostics.last_refresh >= 1.0
+                {
+                    self.diagnostics.refresh(simulated, self.time);
+                    self.revision += 1;
+                }
             }
         } else if self.diagnostics.active {
             if let Err(err) = self.diagnostics.close_and_restore() {
@@ -278,13 +453,48 @@ impl App {
         }
     }
 
+    fn finish_diagnostics_export(&mut self, res: Result<SavedSnapshot, String>) {
+        match res {
+            Ok(saved) => {
+                let label = saved
+                    .boot_path
+                    .as_ref()
+                    .unwrap_or(&saved.data_path)
+                    .display()
+                    .to_string();
+                self.diagnostics.last_snapshot_label = Some(label.clone());
+                self.toast(T::DiagReportSaved.fmt(self.lang(), &[&label]));
+                self.ui_sound(Sfx::Confirm);
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(self.lang(), &[&err]));
+            }
+        }
+    }
+
+    fn trigger_diagnostics_export(&mut self) {
+        let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
+        if let Some(immediate) = self.diagnostics.request_export(&self.prefix, simulated) {
+            self.finish_diagnostics_export(immediate);
+        } else {
+            self.toast(self.t(T::DiagReportSaving));
+            self.ui_sound(Sfx::Confirm);
+        }
+    }
+
     pub(crate) fn diagnostics_input(&mut self, input: &Input) {
         if input.pressed.is_empty() {
             return;
         }
+        self.revision += 1;
+
+        if self.diagnostics.report_viewer_open {
+            self.diagnostics_report_input(input);
+            return;
+        }
+
         let rows = self.diagnostics.rows();
         let len = rows.len().max(1);
-        self.revision += 1;
 
         for &a in &input.pressed {
             match a {
@@ -299,6 +509,19 @@ impl App {
                         continue;
                     };
                     match row {
+                        DiagnosticsRow::ViewReport => {
+                            let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
+                            self.diagnostics.report_viewer_open = true;
+                            self.diagnostics.report_tab = ReportTab::Overview;
+                            self.diagnostics.report_scroll = 0;
+                            self.diagnostics.request_report(&self.prefix, simulated);
+                            self.ui_sound(Sfx::Confirm);
+                            return;
+                        }
+                        DiagnosticsRow::ExportSnapshot => {
+                            self.trigger_diagnostics_export();
+                            return;
+                        }
                         DiagnosticsRow::QuickJump(jump) => {
                             self.activate_diagnostics_jump(jump);
                             return;
@@ -331,6 +554,67 @@ impl App {
                         self.toast(T::Failed.fmt(self.lang(), &[&err]));
                     }
                     self.pages.pop();
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn diagnostics_report_input(&mut self, input: &Input) {
+        let total_lines = self
+            .diagnostics
+            .report
+            .as_ref()
+            .map(|r| r.tab_lines(self.diagnostics.report_tab).len())
+            .unwrap_or(0);
+        let max_scroll = total_lines.saturating_sub(1);
+        let tab_idx = ReportTab::ALL
+            .iter()
+            .position(|&t| t == self.diagnostics.report_tab)
+            .unwrap_or(0);
+        let tab_count = ReportTab::ALL.len();
+
+        for &a in &input.pressed {
+            match a {
+                Action::L | Action::Left => {
+                    self.diagnostics.report_tab =
+                        ReportTab::ALL[(tab_idx + tab_count - 1) % tab_count];
+                    self.diagnostics.report_scroll = 0;
+                    self.ui_sound(Sfx::Move);
+                }
+                Action::R | Action::Right => {
+                    self.diagnostics.report_tab = ReportTab::ALL[(tab_idx + 1) % tab_count];
+                    self.diagnostics.report_scroll = 0;
+                    self.ui_sound(Sfx::Move);
+                }
+                Action::Up => {
+                    self.diagnostics.report_scroll =
+                        self.diagnostics.report_scroll.saturating_sub(1);
+                }
+                Action::Down => {
+                    self.diagnostics.report_scroll =
+                        (self.diagnostics.report_scroll + 1).min(max_scroll);
+                }
+                Action::L2 => {
+                    self.diagnostics.report_scroll =
+                        self.diagnostics.report_scroll.saturating_sub(6);
+                }
+                Action::R2 => {
+                    self.diagnostics.report_scroll =
+                        (self.diagnostics.report_scroll + 6).min(max_scroll);
+                }
+                Action::Y => {
+                    let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
+                    self.diagnostics.request_report(&self.prefix, simulated);
+                    self.ui_sound(Sfx::Confirm);
+                }
+                Action::X => {
+                    self.trigger_diagnostics_export();
+                }
+                Action::B => {
+                    self.diagnostics.report_viewer_open = false;
+                    self.diagnostics.report_scroll = 0;
                     return;
                 }
                 _ => {}

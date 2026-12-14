@@ -285,6 +285,9 @@ input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var
 .sw.busy { opacity: .55; cursor: default; }
 .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; align-items: start; }
 .scard { padding: 1rem 1.1rem 1.1rem; border: 1px solid var(--ln); border-radius: 14px; background: var(--sf); }
+.scard.wide { grid-column: 1 / -1; }
+.diag-sum { margin-top: .85rem; padding-top: .75rem; border-top: 1px solid var(--ln); }
+.diag-pre { margin: .85rem 0 0; padding: .75rem .85rem; max-height: 26rem; overflow: auto; border-radius: 10px; background: #0b0e12; color: #cfd8e3; font: 11.5px/1.6 var(--mono); white-space: pre-wrap; word-break: break-word; }
 .scard h3 { margin: 0 0 .6rem; font-size: 15px; }
 .scard p { margin: 0 0 .8rem; color: var(--tx2); font-size: 13px; line-height: 1.6; }
 .kv { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .3rem 1.1rem; margin: 0; font-size: 13px; }

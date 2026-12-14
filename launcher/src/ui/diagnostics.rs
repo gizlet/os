@@ -1,11 +1,13 @@
-//! Hardware diagnostics overview, telemetry, quick-jump launcher, and LED tester (`Page::Diagnostics`).
+//! Hardware diagnostics overview, telemetry, full hardware/sleep viewer, quick-jump launcher, and LED tester (`Page::Diagnostics`).
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use super::home::{focus_card, scroll_indicator};
 use super::{approach, Ui};
+use crate::app::diagnostics::report_tab_label;
 use crate::app::{App, DiagQuickJump};
 use crate::i18n::T;
 use gizlet_launcher::diagnostics::leds::LedInfo;
+use gizlet_launcher::diagnostics::report::ReportTab;
 use gizlet_launcher::diagnostics::SystemHwTelemetry;
 use rayui::geom::Rect;
 use rayui::icons;
@@ -16,9 +18,12 @@ use rayui::theme::alpha;
 const CARD_H: f32 = 108.0;
 const SECTION_H: f32 = 36.0;
 const ROW_H: f32 = 50.0;
+const REPORT_ROW_H: f32 = 38.0;
 
 enum VisualRow<'a> {
     Section(&'a str),
+    ViewReport(usize),
+    ExportSnapshot(usize),
     QuickJump(usize, DiagQuickJump),
     Led(usize, &'a LedInfo),
     Notice(&'a str),
@@ -28,20 +33,31 @@ impl<'a> VisualRow<'a> {
     fn height(&self) -> f32 {
         match self {
             Self::Section(_) => SECTION_H,
-            Self::QuickJump(_, _) | Self::Led(_, _) => ROW_H,
+            Self::ViewReport(_)
+            | Self::ExportSnapshot(_)
+            | Self::QuickJump(_, _)
+            | Self::Led(_, _) => ROW_H,
             Self::Notice(_) => 58.0,
         }
     }
 
     fn interactive_index(&self) -> Option<usize> {
         match self {
-            Self::QuickJump(idx, _) | Self::Led(idx, _) => Some(*idx),
+            Self::ViewReport(idx)
+            | Self::ExportSnapshot(idx)
+            | Self::QuickJump(idx, _)
+            | Self::Led(idx, _) => Some(*idx),
             Self::Section(_) | Self::Notice(_) => None,
         }
     }
 }
 
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
+    if app.diagnostics.report_viewer_open {
+        draw_report_viewer(p, app);
+        return;
+    }
+
     chrome::page_title(p, app.t(T::HardwareDiagnosticsTitle));
     chrome::status(p, app);
 
@@ -55,8 +71,15 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let view_h = (list_bottom - list_top).max(80.0);
 
     let mut visual = Vec::new();
-    visual.push(VisualRow::Section(app.t(T::DiagSectionQuick)));
     let mut focus_idx = 0usize;
+
+    visual.push(VisualRow::Section(app.t(T::DiagSectionReport)));
+    visual.push(VisualRow::ViewReport(focus_idx));
+    focus_idx += 1;
+    visual.push(VisualRow::ExportSnapshot(focus_idx));
+    focus_idx += 1;
+
+    visual.push(VisualRow::Section(app.t(T::DiagSectionQuick)));
     for &jump in DiagQuickJump::ALL {
         visual.push(VisualRow::QuickJump(focus_idx, jump));
         focus_idx += 1;
@@ -104,12 +127,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     target = target.clamp(0.0, (total - view_h).max(0.0));
     ui.diag_scroll = approach(ui.diag_scroll, target, 18.0, dt);
 
-    p.push_clip(rayui::geom::Rect::new(
-        0.0,
-        list_top - 4.0,
-        p.w,
-        view_h + 8.0,
-    ));
+    p.push_clip(Rect::new(0.0, list_top - 4.0, p.w, view_h + 8.0));
     for (row, &off) in visual.iter().zip(&offsets) {
         let ry = list_top + off - ui.diag_scroll;
         let rh = row.height();
@@ -130,6 +148,138 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             ("Y", app.t(T::DiagLedsRestore)),
             ("X", app.t(T::DiagLedsTestAll)),
             ("A", app.t(T::DiagToggleLed)),
+        ],
+    );
+}
+
+fn draw_report_viewer(p: &mut Painter, app: &App) {
+    chrome::page_title(p, app.t(T::DiagReportTitle));
+    chrome::status(p, app);
+
+    let pal = p.colors();
+    let x = MARGIN;
+    let w = p.w - MARGIN * 2.0;
+
+    // Tab strip (Overview / Sleep / Hardware / Boot).
+    let tab_y = TOP_H + 6.0;
+    let tab_h = 38.0;
+    let gap = 10.0;
+    let tab_w = (w - gap * (ReportTab::ALL.len() as f32 - 1.0)) / ReportTab::ALL.len() as f32;
+    for (i, &tab) in ReportTab::ALL.iter().enumerate() {
+        let tx = x + i as f32 * (tab_w + gap);
+        let active = app.diagnostics.report_tab == tab;
+        let bg = if active {
+            alpha(pal.primary, 0.24)
+        } else {
+            alpha(pal.surface, 0.72)
+        };
+        let border = if active {
+            pal.primary
+        } else {
+            alpha(pal.outline, 0.65)
+        };
+        p.rect(tx, tab_y, tab_w, tab_h, 12.0, bg);
+        p.outline(tx, tab_y, tab_w, tab_h, 12.0, if active { 2.0 } else { 1.0 }, border);
+        let label = p.fit(app.t(report_tab_label(tab)), tab_w - 16.0, 18.0, Weight::Bold);
+        let lw = p.measure(&label, 18.0, Weight::Bold);
+        p.text_mid(
+            &label,
+            tx + (tab_w - lw) * 0.5,
+            tab_y + tab_h * 0.5,
+            18.0,
+            Weight::Bold,
+            if active { pal.primary } else { pal.on_surface_variant },
+        );
+    }
+
+    let panel_y = tab_y + tab_h + 12.0;
+    let panel_bottom = p.h - BOTTOM_H - 8.0;
+    let panel_h = (panel_bottom - panel_y).max(120.0);
+    p.rect(x, panel_y, w, panel_h, 14.0, alpha(pal.surface, 0.88));
+    p.outline(x, panel_y, w, panel_h, 14.0, 1.5, alpha(pal.outline, 0.72));
+
+    if app.diagnostics.report_loading && app.diagnostics.report.is_none() {
+        let msg = app.t(T::DiagReportLoading);
+        p.text_mid(
+            msg,
+            x + 22.0,
+            panel_y + panel_h * 0.5,
+            20.0,
+            Weight::Regular,
+            pal.on_surface_variant,
+        );
+    } else if let Some(report) = &app.diagnostics.report {
+        let lines = report.tab_lines(app.diagnostics.report_tab);
+        if lines.is_empty() {
+            p.text_mid(
+                app.t(T::DiagReportEmpty),
+                x + 22.0,
+                panel_y + panel_h * 0.5,
+                19.0,
+                Weight::Regular,
+                pal.on_surface_variant,
+            );
+        } else {
+            let inner_top = panel_y + 10.0;
+            let inner_h = (panel_h - 20.0).max(REPORT_ROW_H);
+            let visible = (inner_h / REPORT_ROW_H).floor().max(1.0) as usize;
+            let max_scroll = lines.len().saturating_sub(visible);
+            let scroll = app.diagnostics.report_scroll.min(max_scroll);
+
+            p.push_clip(Rect::new(x + 4.0, inner_top, w - 8.0, inner_h));
+            let key_w = (w * 0.28).clamp(135.0, 210.0);
+            let val_w = (w - key_w - 48.0).max(120.0);
+            for (row_idx, (k, v)) in lines.iter().skip(scroll).take(visible + 1).enumerate() {
+                let ry = inner_top + row_idx as f32 * REPORT_ROW_H;
+                let cy = ry + REPORT_ROW_H * 0.5;
+                if row_idx > 0 {
+                    p.rect(
+                        x + 14.0,
+                        ry,
+                        w - 28.0,
+                        1.0,
+                        0.0,
+                        alpha(pal.outline, 0.35),
+                    );
+                }
+                let k_fit = p.fit(k, key_w - 8.0, 17.0, Weight::Bold);
+                let v_fit = p.fit(v, val_w, 17.0, Weight::Regular);
+                p.text_mid(
+                    &k_fit,
+                    x + 18.0,
+                    cy,
+                    17.0,
+                    Weight::Bold,
+                    pal.on_surface_variant,
+                );
+                p.text_mid(
+                    &v_fit,
+                    x + 18.0 + key_w,
+                    cy,
+                    17.0,
+                    Weight::Regular,
+                    pal.on_surface,
+                );
+            }
+            p.pop_clip();
+            scroll_indicator(
+                p,
+                inner_top,
+                inner_h,
+                scroll as f32 * REPORT_ROW_H,
+                lines.len() as f32 * REPORT_ROW_H,
+            );
+        }
+    }
+
+    chrome::hints(
+        p,
+        app,
+        &[
+            ("B", app.t(T::Back)),
+            ("L/R", app.t(T::DiagReportTabsHint)),
+            ("Y", app.t(T::DiagReportRefresh)),
+            ("X", app.t(T::DiagReportExport)),
         ],
     );
 }
@@ -276,19 +426,57 @@ fn draw_visual_row(p: &mut Painter, app: &App, row: &VisualRow<'_>, bounds: Rect
                 pal.on_surface_variant,
             );
         }
-        VisualRow::QuickJump(_, jump) => {
-            if focused {
-                focus_card(p, x, y + 3.0, w, h - 6.0, 12.0);
+        VisualRow::ViewReport(_) => {
+            draw_row_bg(p, x, y, w, h, focused);
+            let label = p.fit(app.t(T::DiagViewReport), w - 64.0, 21.0, Weight::Bold);
+            p.text_mid(&label, x + 20.0, cy, 21.0, Weight::Bold, pal.primary);
+            icons::chevron(
+                p,
+                x + w - 22.0,
+                cy,
+                18.0,
+                true,
+                alpha(pal.on_surface_variant, 0.85),
+            );
+        }
+        VisualRow::ExportSnapshot(_) => {
+            draw_row_bg(p, x, y, w, h, focused);
+            let right = if app.diagnostics.snapshot_saving {
+                app.t(T::DiagReportSaving).to_string()
             } else {
-                p.rect(
-                    x + 14.0,
-                    y + h - 1.0,
-                    w - 28.0,
-                    1.0,
-                    0.0,
-                    alpha(pal.outline, 0.5),
+                app.diagnostics
+                    .last_snapshot_label
+                    .as_deref()
+                    .and_then(|s| s.rsplit('/').next())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let rw = if right.is_empty() {
+                0.0
+            } else {
+                p.measure(&right, 16.5, Weight::Regular) + 16.0
+            };
+            let label = p.fit(
+                app.t(T::DiagExportSnapshot),
+                (w - 44.0 - rw).max(160.0),
+                21.0,
+                Weight::Bold,
+            );
+            p.text_mid(&label, x + 20.0, cy, 21.0, Weight::Bold, pal.primary);
+            if !right.is_empty() {
+                let r_fit = p.fit(&right, (w * 0.42).max(120.0), 16.5, Weight::Regular);
+                p.text_right(
+                    &r_fit,
+                    x + w - 20.0,
+                    cy,
+                    16.5,
+                    Weight::Regular,
+                    pal.on_surface_variant,
                 );
             }
+        }
+        VisualRow::QuickJump(_, jump) => {
+            draw_row_bg(p, x, y, w, h, focused);
             let label = p.fit(app.t(jump.label()), w - 64.0, 21.0, Weight::Bold);
             p.text_mid(&label, x + 20.0, cy, 21.0, Weight::Bold, pal.primary);
             icons::chevron(
@@ -301,18 +489,7 @@ fn draw_visual_row(p: &mut Painter, app: &App, row: &VisualRow<'_>, bounds: Rect
             );
         }
         VisualRow::Led(_, led) => {
-            if focused {
-                focus_card(p, x, y + 3.0, w, h - 6.0, 12.0);
-            } else {
-                p.rect(
-                    x + 14.0,
-                    y + h - 1.0,
-                    w - 28.0,
-                    1.0,
-                    0.0,
-                    alpha(pal.outline, 0.5),
-                );
-            }
+            draw_row_bg(p, x, y, w, h, focused);
             let lit = led.brightness > 0;
             let dot_color = if lit {
                 pal.warning
@@ -360,5 +537,21 @@ fn draw_visual_row(p: &mut Painter, app: &App, row: &VisualRow<'_>, bounds: Rect
                 },
             );
         }
+    }
+}
+
+fn draw_row_bg(p: &mut Painter, x: f32, y: f32, w: f32, h: f32, focused: bool) {
+    let pal = p.colors();
+    if focused {
+        focus_card(p, x, y + 3.0, w, h - 6.0, 12.0);
+    } else {
+        p.rect(
+            x + 14.0,
+            y + h - 1.0,
+            w - 28.0,
+            1.0,
+            0.0,
+            alpha(pal.outline, 0.5),
+        );
     }
 }
