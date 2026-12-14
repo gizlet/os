@@ -222,7 +222,7 @@ _RUNTIME_1_NOTICES = {
 gizlet_runtime(
     name = "gizlet-runtime-1",
     g31_driver = select({
-        ":with_g31": "//runtime/panfrost:g31",
+        ":with_g31": "//third_party/mesa:g31",
         "//conditions:default": None,
     }),
     out = "gizlet-runtime-1.sqfs",
@@ -237,7 +237,7 @@ gizlet_runtime(
 # Keep the fixed 128 MiB initial image and signed release inputs unchanged.
 gizlet_runtime(
     name = "gizlet-runtime-1-g31-o3",
-    g31_driver = "//runtime/panfrost:g31-o3",
+    g31_driver = "//third_party/mesa:g31-o3",
     out = "gizlet-runtime-1-g31-o3.sqfs",
     tags = ["manual"],
     debs = "@debian_forky_arm64_runtime//:debs",
@@ -245,4 +245,30 @@ gizlet_runtime(
     libraries = _RUNTIME_1_LIBRARIES,
     notices = _RUNTIME_1_NOTICES,
     standalone_debs = "@debian_forky_arm64_runtime//:standalone_debs",
+)
+
+# Run with --define=gizlet_g31=1. Keep ordinary CI on the default runtime.
+vm_test(
+    name = "g31_image_test",
+    src = "g31_image_test.sh",
+    data = [":gizlet-runtime-1"],
+    guest_args = ["$(rootpath :gizlet-runtime-1)"],
+    tags = ["manual"],
+)
+
+# Verify the O3 Runtime on its own, without the first-boot ext4 size limit.
+vm_test(
+    name = "g31_runtime_test",
+    src = "g31_runtime_test.sh",
+    data = [
+        "g31_driver_probe.c",
+        "//third_party/mesa:g31-o3",
+        ":gizlet-runtime-1-g31-o3",
+    ],
+    guest_args = [
+        "$(rootpath //third_party/mesa:g31-o3)",
+        "$(rootpath :gizlet-runtime-1-g31-o3)",
+        "$(rootpath :g31_driver_probe.c)",
+    ],
+    tags = ["manual"],
 )

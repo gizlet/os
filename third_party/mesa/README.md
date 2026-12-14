@@ -8,12 +8,12 @@ Build and test a standalone Runtime 1 for local reload on an RK3326 device.
 
 ```sh
 bazel build --config=rk3326 //runtime:gizlet-runtime-1-g31-o3
-bazel test --config=rk3326 //runtime:gizlet_run_test //runtime/panfrost:runtime_o3_test
+bazel test --config=rk3326 //runtime:gizlet_run_test //runtime:g31_runtime_test
 ```
 
 The result is `bazel-bin/runtime/gizlet-runtime-1-g31-o3.sqfs`. Its additional driver set targets Cortex-A35 and uses `-O3` for all Mesa C and C++ compilation units. The build checks the last optimization flag on each compiler command. Only the extra EGL vendor, GBM loader, GBM backend and Gallium libraries are built this way. The Debian stack, kernel, firmware and application binaries are unchanged.
 
-Use the [Runtime 1 activation procedure](../README.md#activating-a-new-build) on a test device with an expanded data partition. The standalone target is independent of the initial card image and signed release workflows.
+Use the [Runtime 1 activation procedure](../../runtime/README.md#activating-a-new-build) on a test device with an expanded data partition. The standalone target is independent of the initial card image and signed release workflows.
 
 ## Initial card image
 
@@ -21,7 +21,7 @@ To test the smaller driver within the initial 128 MiB data filesystem, use the i
 
 ```sh
 bazel build --config=rk3326 --define=gizlet_g31=1 //runtime:gizlet-runtime-1
-bazel test --config=rk3326 --define=gizlet_g31=1 //runtime/panfrost:image_test
+bazel test --config=rk3326 --define=gizlet_g31=1 //runtime:g31_image_test
 ```
 
 ## Select the driver
@@ -47,4 +47,4 @@ Idle mappings can hold pages until eviction, so a per-device limit of 4 MiB boun
 
 Use the same binary, display mode and scene on both paths. Record the renderer, compare reference images, measure submitting-thread CPU time and minor faults, and check for GPU errors. Include single-draw and pixel-heavy controls alongside workloads with hundreds of draws. Compare a build from the same source without the patch to distinguish the code change from other differences in compiler flags. Mesa's no-op DRM shim can exercise the CPU path but cannot render pixels or predict hardware frame rates.
 
-The driver uses a private Debian trixie build root for the LLVM 19 OpenCL compiler and Meson. Regenerate its package lock with `python3 -I devops/bazel/debian/update_lock.py runtime/panfrost/packages.json` from the repository root. Keep the [Mesa source](../../third_party/mesa/repositories.bzl) in sync with the runtime's Mesa version and copyright file. The extra compiler dependencies and the DRM shim are excluded from the runtime.
+The driver uses a private Debian trixie build root for the LLVM 19 OpenCL compiler and Meson. Regenerate its package lock with `python3 -I devops/bazel/debian/update_lock.py third_party/mesa/packages.json` from the repository root. Keep the [Mesa source](repositories.bzl) in sync with the runtime's Mesa version and copyright file. The extra compiler dependencies and the DRM shim are excluded from the runtime.
