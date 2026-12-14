@@ -34,7 +34,7 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 | `bin/gizlet-gl-info` | Prints the OpenGL ES renderer and checks an off-screen render |
 | `bin/gizlet-vk-info` | Enumerates Vulkan physical devices and reports `VK_KHR_display` / `VK_KHR_swapchain` support |
 | `share/openal/` | OpenAL Soft HRTF, presets and sample configuration |
-| `release-tag` | The Git release tag, present in published Runtime images |
+| `runtime-id` | Content-derived Runtime 1 ID (`r1-<8hex>`), computed from the runtime's files so releases with an unchanged Runtime publish identical SquashFS images and SHA-256 digests |
 
 Fresh cards include the runtime built with the image. The card writer's `--update` mode preserves the existing runtime on the data partition.
 

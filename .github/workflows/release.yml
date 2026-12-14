@@ -73,7 +73,10 @@ jobs:
           bazel build --config=rk3326 --define "gizlet_release_version=${GITHUB_REF_NAME#v}" \
             "$soc:gizlet-os-rk3326_gz" //runtime:gizlet-runtime-1 \
             //launcher:gizlet-launcher //launcher:gizlet-cli
-          test "$(unsquashfs -cat bazel-bin/runtime/gizlet-runtime-1.sqfs release-tag)" = "$GITHUB_REF_NAME"
+          runtime_id=$(unsquashfs -cat bazel-bin/runtime/gizlet-runtime-1.sqfs runtime-id)
+          [[ "$runtime_id" =~ ^r1-[0-9a-f]{8}$ ]]
+          runtime_listing=$(unsquashfs -l bazel-bin/runtime/gizlet-runtime-1.sqfs)
+          ! grep -qx 'squashfs-root/release-tag' <<< "$runtime_listing"
           mkdir -p "$RUNNER_TEMP/os-build"
           cp -L bazel-bin/targets/sd_image/soc/rockchip/rk3326/release/gizlet-os-rk3326.img.gz \
             bazel-bin/runtime/gizlet-runtime-1.sqfs \

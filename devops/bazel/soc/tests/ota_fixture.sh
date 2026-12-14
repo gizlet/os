@@ -109,6 +109,7 @@ const server = Bun.serve({
     if (fault === "checksum" && path.endsWith(".sqfs")) return new Response("corrupt");
     const file = Bun.file(`.${path}`);
     if (!await file.exists()) return new Response(null, { status: 404 });
+    if (path.endsWith(".sqfs")) console.log(`Served Runtime ${path}`);
     if (fault === "hold" && path.endsWith(".sqfs")) {
       const reader = file.stream().getReader();
       let first = true;

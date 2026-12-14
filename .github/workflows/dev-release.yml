@@ -98,7 +98,10 @@ jobs:
           # A system update only: no compressed card image.
           bazel build --config=rk3326 --define "gizlet_release_version=${DEV_TAG#v}" \
             //runtime:gizlet-runtime-1 //launcher:gizlet-launcher //launcher:gizlet-cli
-          test "$(unsquashfs -cat bazel-bin/runtime/gizlet-runtime-1.sqfs release-tag)" = "$DEV_TAG"
+          runtime_id=$(unsquashfs -cat bazel-bin/runtime/gizlet-runtime-1.sqfs runtime-id)
+          [[ "$runtime_id" =~ ^r1-[0-9a-f]{8}$ ]]
+          runtime_listing=$(unsquashfs -l bazel-bin/runtime/gizlet-runtime-1.sqfs)
+          ! grep -qx 'squashfs-root/release-tag' <<< "$runtime_listing"
           mkdir -p "$RUNNER_TEMP/os-build"
           cp -L bazel-bin/runtime/gizlet-runtime-1.sqfs \
             bazel-bin/launcher/gizlet-launcher bazel-bin/launcher/gizlet-cli \

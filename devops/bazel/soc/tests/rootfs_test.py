@@ -173,11 +173,14 @@ def main():
                  "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/lvp_icd.json",
                  "share/doc/raylib-6.0/copyright", "share/doc/raylib-6.2/copyright", "share/doc/sdl2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
                  "share/doc/libssl3t64/copyright",
-                 "bin/gizlet-run", "bin/gizlet-gl-info", "bin/gizlet-vk-info",
+                 "bin/gizlet-run", "bin/gizlet-gl-info", "bin/gizlet-vk-info", "runtime-id",
                  "share/fonts/GizletSans-Regular.ttf", "share/fonts/GizletSans-Bold.ttf",
                  "share/fonts/phosphor-icons.json", "share/fonts/NOTICE.txt",
                  "share/fonts/Atkinson-OFL.txt", "share/fonts/Noto-OFL.txt", "share/fonts/Phosphor-MIT.txt"):
         assert f"squashfs-root/{path}\n" in listing, f"runtime 1 lacks {path}"
+    assert "squashfs-root/release-tag\n" not in listing, "runtime 1 must not embed a release-tag"
+    runtime_id = output("unsquashfs", "-cat", runtime, "runtime-id").strip()
+    assert re.fullmatch(r"r1-[0-9a-f]{8}", runtime_id), f"unexpected runtime-id: {runtime_id!r}"
     assert any("_dri.so" in line and "panfrost" in line for line in listing.splitlines()), "runtime 1 lacks Panfrost"
     for icd, so in (("panfrost_icd.json", "libvulkan_panfrost.so"), ("lvp_icd.json", "libvulkan_lvp.so")):
         manifest = json.loads(output("unsquashfs", "-cat", runtime, f"share/vulkan/icd.d/{icd}"))

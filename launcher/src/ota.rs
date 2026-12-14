@@ -248,7 +248,21 @@ pub fn launcher_release_tag() -> Option<String> {
         .or_else(|| factory_version().and_then(tag_from_version))
 }
 
+fn valid_runtime_id(id: &str) -> bool {
+    let Some((abi, digest)) = id.split_once('-') else { return false };
+    let Some(abi) = abi.strip_prefix('r') else { return false };
+    number(abi).is_some_and(|n| n >= 1)
+        && digest.len() == 8
+        && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn runtime_release_tag(root: &Path) -> Option<String> {
+    if let Ok(id) = fs::read_to_string(root.join("runtime-id")) {
+        let id = id.trim();
+        if valid_runtime_id(id) {
+            return Some(id.to_owned());
+        }
+    }
     let tag = fs::read_to_string(root.join("release-tag")).ok()?;
     let tag = tag.trim();
     valid_tag(tag).then(|| tag.to_owned())
@@ -380,6 +394,12 @@ pub(crate) fn runtime_hash_cached(prefix: &Path, image_path: &Path) -> Option<St
         let _ = crate::write_atomic(&cache_path, &body);
     }
     Some(sha256)
+}
+
+/// Cached SHA-256 of the running Runtime SquashFS image, for desktop LAN updates.
+pub(crate) fn running_runtime_sha256(prefix: &Path) -> Option<String> {
+    let root = runtime_root();
+    runtime_hash_cached(prefix, &runtime_image_path(&root))
 }
 
 /// Fast startup version of [`installed`] that reads only release tags and OTA
@@ -948,11 +968,22 @@ mod tests {
     fn reads_release_tags_from_artifact_metadata() {
         let work = Temp::new(&std::env::temp_dir().join("gizlet-tags.XXXXXX")).unwrap();
         let runtime_tag = work.0.join("release-tag");
+        let runtime_id = work.0.join("runtime-id");
         assert_eq!(runtime_release_tag(&work.0), None);
         fs::write(&runtime_tag, "1\n").unwrap();
         assert_eq!(runtime_release_tag(&work.0), None);
         fs::write(&runtime_tag, "v2.0.1\n").unwrap();
         assert_eq!(runtime_release_tag(&work.0).as_deref(), Some("v2.0.1"));
+        // Invalid content IDs are ignored and fall back to legacy release-tag.
+        for bad in ["r0-01234567\n", "r01-01234567\n", "r1-0123456\n", "r1-012345678\n", "r1-ABCDEF12\n", "v2.0.2\n"] {
+            fs::write(&runtime_id, bad).unwrap();
+            assert_eq!(runtime_release_tag(&work.0).as_deref(), Some("v2.0.1"), "{bad:?}");
+        }
+        // A valid content-derived runtime-id takes precedence over legacy release-tag.
+        fs::write(&runtime_id, "r1-7a9c4e12\n").unwrap();
+        assert_eq!(runtime_release_tag(&work.0).as_deref(), Some("r1-7a9c4e12"));
+        fs::remove_file(&runtime_tag).unwrap();
+        assert_eq!(runtime_release_tag(&work.0).as_deref(), Some("r1-7a9c4e12"));
         fs::write(work.0.join("manifest"), "gizlet-launcher-1 2.0.2 aarch64-unknown-linux-gnu runtime-1\n").unwrap();
         assert_eq!(launcher_bundle_version(&work.0), None);
         fs::write(work.0.join("manifest"), "gizlet-launcher-2 2.0.2 aarch64-unknown-linux-gnu runtime-1\n").unwrap();

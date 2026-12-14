@@ -21,6 +21,11 @@ pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
         None if cfg!(feature = "gizlet-os") => "local".into(),
         None => "-".into(),
     };
+    let runtime_sha256 = if cfg!(feature = "gizlet-os") {
+        crate::ota::running_runtime_sha256(prefix)
+    } else {
+        None
+    };
     let os = std::fs::read_to_string("/etc/os-release").ok()
         .and_then(|text| text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|v| v.trim_matches('"').to_string()));
     let mut storage = Vec::new();
@@ -37,6 +42,7 @@ pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
         "base": crate::ota::base_tag(),
         "launcher": launcher,
         "runtime": runtime,
+        "runtime_sha256": runtime_sha256,
         "channel": crate::ota::channel_in(prefix).to_string(),
         "os": os,
         "model": crate::machine::model(),

@@ -20,6 +20,7 @@
 #   bin/gizlet-run       runs a program against the runtime
 #   bin/gizlet-gl-info   prints the OpenGL ES renderer and checks a render
 #   bin/gizlet-vk-info   prints Vulkan physical devices and display support
+#   runtime-id           content-derived runtime ID (r1-<8hex>)
 #
 # and written as a read-only SquashFS image, compressed like the base.
 set -eu
@@ -153,9 +154,46 @@ gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet
 gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-vk-info" /in/vk-info.c
 python3 -IB /in/build_fonts.py /in/font-inputs "$runtime/share/fonts"
 
-if [ -n "${GIZLET_RELEASE_VERSION:-}" ]; then
-    printf 'v%s\n' "$GIZLET_RELEASE_VERSION" > "$runtime/release-tag"
-fi
+# Stamp the runtime with a deterministic content ID derived from its files,
+# modes and symlink targets rather than the release tag, so releases that do
+# not change Runtime 1 publish byte-identical SquashFS images and SHA-256s.
+rm -f "$runtime/runtime-id" "$runtime/release-tag"
+runtime_id=$(python3 -IB - "$runtime" <<'PY'
+import hashlib, os, stat, sys
+
+root = sys.argv[1]
+digest = hashlib.sha256()
+entries = []
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames.sort()
+    filenames.sort()
+    for name in dirnames + filenames:
+        full = os.path.join(dirpath, name)
+        rel = os.path.relpath(full, root)
+        entries.append((rel, full))
+entries.sort(key=lambda item: item[0].encode("utf-8", "surrogateescape"))
+for rel, full in entries:
+    st = os.lstat(full)
+    mode = stat.S_IMODE(st.st_mode)
+    rel_b = rel.encode("utf-8", "surrogateescape")
+    if stat.S_ISLNK(st.st_mode):
+        target = os.readlink(full).encode("utf-8", "surrogateescape")
+        digest.update(b"L\0" + rel_b + b"\0" + target + b"\0")
+    elif stat.S_ISDIR(st.st_mode):
+        digest.update(f"D\0{mode:o}\0".encode() + rel_b + b"\0")
+    elif stat.S_ISREG(st.st_mode):
+        file_digest = hashlib.sha256()
+        with open(full, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                file_digest.update(chunk)
+        digest.update(f"F\0{mode:o}\0{file_digest.hexdigest()}\0".encode() + rel_b + b"\0")
+    else:
+        sys.exit(f"unexpected file type in runtime: {rel}")
+print(f"r1-{digest.hexdigest()[:8]}")
+PY
+)
+printf '%s\n' "$runtime_id" > "$runtime/runtime-id"
+chmod 0644 "$runtime/runtime-id"
 
 # Pack Launcher hot-path binaries, GLES/GBM/DRM/Mesa/LLVM libraries and fonts
 # contiguously at the front of the SquashFS (mksquashfs -sort places lower
@@ -176,7 +214,7 @@ add_sort() {
     ) >> "$sort_file"
 }
 add_sort -1000 \
-    'bin/gizlet-run' 'lib/ld-linux-aarch64.so.1' 'lib/libc.so.6' 'lib/libm.so.6' \
+    'runtime-id' 'bin/gizlet-run' 'lib/ld-linux-aarch64.so.1' 'lib/libc.so.6' 'lib/libm.so.6' \
     'lib/libgcc_s.so.1' 'lib/libdl.so.2' 'lib/libpthread.so.0' 'lib/librt.so.1'
 add_sort -900 \
     'lib/libraylib.so.600' 'lib/libEGL*.so*' 'lib/libGLESv2*.so*' 'lib/libGLdispatch*.so*' \

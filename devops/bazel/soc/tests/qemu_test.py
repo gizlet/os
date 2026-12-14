@@ -2360,9 +2360,12 @@ def check_runtime_reload(console):
     console.enter("gizlet run dev.gizlet.test-runtime MESA_SHADER_CACHE_DIR")
     console.expect(f"\r\n{cache}/mesa\r\n".encode())
     console.expect(PROMPT)
-    console.enter(f"test -d {cache}/mesa && test -d {cache}/gstreamer-1.0 && test \"$(stat -c %a {cache})\" = 700 "
+    console.enter(f"runtime_id=$(cat /data/device/runtime/1/runtime-id) "
+                  f"&& printf '%s\\n' \"$runtime_id\" | grep -Eq '^r1-[0-9a-f]{{8}}$' "
+                  f"&& test ! -e /data/device/runtime/1/release-tag "
+                  f"&& test -d {cache}/mesa && test -d {cache}/gstreamer-1.0 && test \"$(stat -c %a {cache})\" = 700 "
                   f"&& test \"$(gizlet run dev.gizlet.test-runtime GST_REGISTRY_1_0)\" "
-                  f"= {cache}/gstreamer-1.0/registry-1.bin && echo cache-ok")
+                  f"= \"{cache}/gstreamer-1.0/registry-${{runtime_id}}.bin\" && echo cache-ok")
     console.expect(b"\r\ncache-ok\r\n")
     console.expect(PROMPT)
     console.command("runtime=/data/device/runtime")
@@ -2390,7 +2393,7 @@ def check_runtime_reload(console):
                   '&& test "$(cat /tmp/pinned-runtime)" = "$first/share/fonts" '
                   '&& test "$(gizlet run dev.gizlet.test-runtime ALSA_CONFIG_DIR)" = "$second/share/alsa" '
                   '&& test "$(gizlet run dev.gizlet.test-runtime GIZLET_FONT_DIR)" = "$second/share/fonts" '
-                  '&& test "$first_gst" != "$(gizlet run dev.gizlet.test-runtime GST_REGISTRY_1_0)" '
+                  '&& test "$first_gst" = "$(gizlet run dev.gizlet.test-runtime GST_REGISTRY_1_0)" '
                   '&& echo runtime-pinned')
     console.expect(b"\r\nruntime-pinned\r\n")
     console.expect(PROMPT)
@@ -2513,8 +2516,10 @@ def check_ota_after_boot(console, pack_release, ota_fixture):
     console.expect(b"\r\nota-confirmed\r\n")
     console.expect(PROMPT)
     console.enter("status=$(gizlet system ota status) && printf '%s\\n' \"$status\" && "
-                  "runtime_tag=$(cat /run/gizlet-ota-runtime/release-tag 2>/dev/null || printf unknown) && "
-                  "test \"$(printf '%s\\n' \"$status\" | sed -n 's/^Runtime release: //p')\" = \"$runtime_tag\" && "
+                  "runtime_id=$(cat /run/gizlet-ota-runtime/runtime-id) && "
+                  "printf '%s\\n' \"$runtime_id\" | grep -Eq '^r1-[0-9a-f]{8}$' && "
+                  "test ! -e /run/gizlet-ota-runtime/release-tag && "
+                  "test \"$(printf '%s\\n' \"$status\" | sed -n 's/^Runtime release: //p')\" = \"$runtime_id\" && "
                   "current=$(readlink /data/device/ota/current) && echo \"${current%.*}\" && "
                   "/run/gizlet-ota-runtime/bin/gizlet-run /run/gizlet-ota-launcher/bin/gizlet-launcher --version && "
                   "mountpoint -q \"/data/device/ota/$current/root\" && gizlet target && "
@@ -2633,9 +2638,17 @@ def ota_channel_scenarios(private, kernel, root, pack_release, ota_fixture):
         # On stable the newer dev release is not offered.
         expect_lines(console, "gizlet system ota channel; gizlet system ota check",
                      b"stable", b"No update available")
-        console.enter("gizlet system ota channel dev && gizlet system ota install v2.0.2-dev.5 || cat /tmp/ota-server.log")
+        console.enter("gizlet system ota channel dev && "
+                      "check=$(gizlet system ota check) && printf '%s\\n' \"$check\" && "
+                      "printf '%s\\n' \"$check\" | grep -q 'Available: v2.0.2-dev.5 (Runtime: false, Launcher: true,' && "
+                      "cur_ino=$(stat -c %i \"/data/device/ota/$(readlink /data/device/ota/current)/image.sqfs\") && "
+                      "gizlet system ota install v2.0.2-dev.5 && "
+                      "pend_ino=$(stat -c %i \"/data/device/ota/$(readlink /data/device/ota/pending)/image.sqfs\") && "
+                      "test \"$cur_ino\" = \"$pend_ino\" && "
+                      "! grep -q '^Served Runtime ' /tmp/ota-server.log && echo runtime-reused || cat /tmp/ota-server.log")
         output = console.expect(PROMPT, timeout=OTA_INSTALL_SECONDS)
         assert b"\r\nRestart to finish installing v2.0.2-dev.5\r\n" in output, output.decode(errors="replace")
+        assert b"\r\nruntime-reused\r\n" in output, output.decode(errors="replace")
         console.stop()
     with boot(private, kernel, root) as console:
         console.expect(b"\r\nota-confirmed\r\n")

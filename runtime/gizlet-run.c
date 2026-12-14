@@ -89,24 +89,28 @@ static const char *basename_of(const char *path) {
 }
 
 static void compute_runtime_id(const char *runtime, char out[256]) {
-    char tag_path[PATH_MAX + 32];
-    int n = snprintf(tag_path, sizeof(tag_path), "%s/release-tag", runtime);
-    if (n > 0 && (size_t)n < sizeof(tag_path)) {
-        FILE *f = fopen(tag_path, "r");
-        if (f) {
-            char line[256];
-            if (fgets(line, sizeof(line), f)) {
-                size_t len = strlen(line);
-                while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
-                    line[--len] = '\0';
+    static const char *const id_files[] = {"runtime-id", "release-tag"};
+    for (size_t i = 0; i < sizeof(id_files) / sizeof(id_files[0]); i++) {
+        char id_path[PATH_MAX + 32];
+        int n = snprintf(id_path, sizeof(id_path), "%s/%s", runtime, id_files[i]);
+        if (n > 0 && (size_t)n < sizeof(id_path)) {
+            FILE *f = fopen(id_path, "r");
+            if (f) {
+                char line[256];
+                if (fgets(line, sizeof(line), f)) {
+                    size_t len = strlen(line);
+                    bool complete = len < sizeof(line) - 1 || line[len - 1] == '\n';
+                    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+                        line[--len] = '\0';
+                    }
+                    if (complete && valid_runtime_id(line, true)) {
+                        fclose(f);
+                        strcpy(out, line);
+                        return;
+                    }
                 }
-                if (valid_runtime_id(line, true)) {
-                    fclose(f);
-                    strcpy(out, line);
-                    return;
-                }
+                fclose(f);
             }
-            fclose(f);
         }
     }
 
