@@ -64,6 +64,9 @@ jobs:
           # One test at a time: QEMU guests running side by side on the hosted
           # runner's four cores are slowed past the tests' own waits.
           bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
+            //services/power:idle_test \
+            //services/power:lease_test \
+            //services/power:critical_test \
             //devops/bazel/soc:runner_test \
             //soc/rockchip/rk3326:storage_test \
             //soc/rockchip/rk3326:diag_parser_test \

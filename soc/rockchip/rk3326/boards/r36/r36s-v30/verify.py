@@ -59,6 +59,7 @@ def check(dtb, fdt, check_device_tree):
                 pass
             else:
                 raise AssertionError(f"{prop} should be removed on {mmc}")
+    assert fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u") == "3400000"
     description = fdt(dtb, "/dsi@ff450000/panel@0", "panel_description", "s")
     assert "M clock=58870 horizontal=640,300,202,300 vertical=480,17,12,13 default=1" in description
     assert "I seq=ff30 I seq=ff52 I seq=ff01" in description

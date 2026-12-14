@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Shared 1S 3.7 V / 4.2 V LiPo OCV table and design limits for RK3326 R36 boards.
+ *
+ * Upstream ROCKNIX / clone DTS files map 20% to 3.38-3.46 V and 0% to
+ * 3.165-3.30 V (and cap voltage-max-design at 4.10 V), which sits below the
+ * real usable cutoff under handheld load and conflicts with the 3.53 V U-Boot
+ * low-battery gate. Board DTS files include this file after the base DTS and
+ * keep their own charge-full-design-microamp-hours (and any measured internal
+ * resistance override).
+ */
+&battery {
+	factory-internal-resistance-micro-ohms = <200000>;
+	voltage-max-design-microvolt = <4200000>;
+	voltage-min-design-microvolt = <3450000>;
+
+	ocv-capacity-celsius = <20>;
+	ocv-capacity-table-0 =
+		<4160000 100>, <4100000 95>, <4060000 90>, <4015000 85>,
+		<3970000  80>, <3930000 75>, <3890000 70>, <3855000 65>,
+		<3825000  60>, <3800000 55>, <3780000 50>, <3760000 45>,
+		<3745000  40>, <3730000 35>, <3715000 30>, <3700000 25>,
+		<3680000  20>, <3650000 15>, <3600000 10>, <3530000  5>,
+		<3450000   0>;
+};

@@ -190,6 +190,26 @@ def check_device_tree(dtb, config):
     print(f"Device tree matches {len(config.get('properties', []))} properties and {len(config.get('links', []))} links")
 
 
+def check_battery_tree(dtb):
+    max_uv = int(fdt(dtb, "/battery", "voltage-max-design-microvolt", "u"))
+    min_uv = int(fdt(dtb, "/battery", "voltage-min-design-microvolt", "u"))
+    res_uohm = int(fdt(dtb, "/battery", "factory-internal-resistance-micro-ohms", "u"))
+    cap_uah = int(fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u"))
+    assert max_uv == 4200000, f"{dtb}: voltage-max-design-microvolt={max_uv}"
+    assert min_uv == 3450000, f"{dtb}: voltage-min-design-microvolt={min_uv}"
+    assert res_uohm >= 100000, f"{dtb}: factory-internal-resistance-micro-ohms={res_uohm}"
+    assert 1500000 <= cap_uah <= 6000000, f"{dtb}: charge-full-design-microamp-hours={cap_uah}"
+    cells = [int(x) for x in fdt(dtb, "/battery", "ocv-capacity-table-0", "u").split()]
+    assert len(cells) == 42, f"{dtb}: expected 21 OCV entries, got {len(cells) // 2}"
+    pairs = [(cells[i], cells[i + 1]) for i in range(0, len(cells), 2)]
+    assert pairs[0] == (4160000, 100), f"{dtb}: OCV 100% entry {pairs[0]}"
+    assert pairs[-2] == (3530000, 5), f"{dtb}: OCV 5% entry {pairs[-2]} must align with U-Boot 3.53 V gate"
+    assert pairs[-1] == (min_uv, 0), f"{dtb}: OCV 0% entry {pairs[-1]} must match voltage-min-design {min_uv}"
+    for i in range(len(pairs) - 1):
+        assert pairs[i][0] > pairs[i + 1][0], f"{dtb}: OCV voltages not strictly decreasing at {i}: {pairs[i]} -> {pairs[i + 1]}"
+        assert pairs[i][1] > pairs[i + 1][1], f"{dtb}: OCV capacities not strictly decreasing at {i}: {pairs[i]} -> {pairs[i + 1]}"
+
+
 def check_boot_selection(commands, work, files, profiles, root_option):
     shell = """
 setenv() { export "$1=$2"; }
@@ -346,6 +366,7 @@ def main():
         if tree != files["dtb"]:
             run("mcopy", "-i", work / "boot.vfat", "::" + tree, work / tree)
         runpy.run_path(validator)["check"](str(work / tree), fdt, check_device_tree)
+        check_battery_tree(str(work / tree))
         models.append(fdt(str(work / tree), "/", "model"))
         models.extend(profile.get("legacy_models", []))
     assert marker[1:] == models, "card update allowlist differs from the installed device trees"

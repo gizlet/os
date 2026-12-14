@@ -105,6 +105,7 @@ filegroup(
         _ROCKNIX_RK3326 + "039-drm-rockchip-vop-add-afbc-support-for-px30.patch",
         "kernel/display-probe.patch",
         "kernel/dw-mipi-dsi-wakeup-timing.patch",
+        "kernel/rk817-low-voltage-soc.patch",
         "kernel/rockchip-i2s-pm-sleep.patch",
         "kernel/rockchip-px30-frac-max-prate.patch",
         "kernel/rockchip-vop-gizlet-osd.patch",
@@ -151,6 +152,8 @@ soc_linux_kernel(
     dtb_target = "rockchip/" + BOARDS[0].dtb,
     dts_dirs = {":rocknix_dts": "rockchip"},
     dts_files = {
+        "boards/r36/r36-battery-common.dtsi": "rockchip/r36-battery-common.dtsi",
+    } | {
         board_file(p, p.dts): "rockchip/" + p.dtb.removesuffix(".dtb") + ".dts"
         for p in BOARDS
     } | {

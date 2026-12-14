@@ -129,6 +129,10 @@ jobs:
         if: hashFiles('services/splash/BUILD.bazel') != ''
         run: bazel test --test_output=errors //services/splash:render_test //services/splash:timeline_test
 
+      - name: Test the power service
+        if: hashFiles('services/power/critical_test.c') != ''
+        run: bazel test --test_output=errors //services/power:idle_test //services/power:lease_test //services/power:critical_test
+
       # Runtime 1's app client (gizlet_app.c), on the runner.
       - name: Test the Runtime's app client
         if: hashFiles('runtime/gizlet_app_test.c') != ''

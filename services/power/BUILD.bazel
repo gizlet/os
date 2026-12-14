@@ -14,6 +14,7 @@ exports_files([
 debian_cc_binary(
     name = "power",
     srcs = [
+        "critical.h",
         "idle.h",
         "lease.h",
         "power.c",
@@ -42,5 +43,14 @@ cc_test(
     srcs = [
         "lease.h",
         "lease_test.c",
+    ],
+)
+
+# Critical-battery graceful poweroff state machine (critical.h), on the host.
+cc_test(
+    name = "critical_test",
+    srcs = [
+        "critical.h",
+        "critical_test.c",
     ],
 )

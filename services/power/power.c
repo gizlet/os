@@ -47,12 +47,15 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "critical.h"
 #include "idle.h"
 #include "lease.h"
 
@@ -76,6 +79,8 @@
 #define PENDING_LIMIT_MS 10000
 /* With the screen off for playback, how long after it stops the device sleeps. */
 #define PLAYING_GRACE_MS 60000
+/* Minimum interval between repeated poweroff attempts if systemd has not stopped us yet. */
+#define POWEROFF_RETRY_MS 30000
 #define BITS(n) (((n) + 7) / 8)
 
 struct device {
@@ -130,16 +135,28 @@ static int test_bit(const unsigned char *bits, int n) {
     return (bits[n / 8] >> (n % 8)) & 1;
 }
 
-static int read_int(const char *dir, const char *file) {
-    char path[320], buf[32];
+static int read_long(const char *dir, const char *file, long *out) {
+    char path[320], buf[48];
     snprintf(path, sizeof path, "%s/%s", dir, file);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
+    if (fd < 0) return 0;
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
-    if (n <= 0) return -1;
+    if (n <= 0) return 0;
     buf[n] = 0;
-    return atoi(buf);
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(buf, &end, 10);
+    if (errno != 0 || end == buf) return 0;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end != '\0') return 0;
+    *out = v;
+    return 1;
+}
+
+static int read_int(const char *dir, const char *file) {
+    long v = 0;
+    return read_long(dir, file, &v) ? (int)v : -1;
 }
 
 static void write_int(const char *dir, const char *file, int value) {
@@ -183,26 +200,51 @@ static int read_str(const char *dir, const char *file, char *buf, size_t size) {
     return 1;
 }
 
-/* Whether any power supply says the device runs on external power
- * (idle_supply_external). */
-static int external_power(int not_charging_is_external) {
+struct power_state {
+    int external;
+    int battery_present;
+    int percent;
+    long voltage_uv;
+    char level[32];
+};
+
+/* Reads external-power state and the system battery's capacity, level and
+ * voltage in one pass over /sys/class/power_supply. */
+static void read_power_state(int not_charging_is_external, struct power_state *out) {
+    *out = (struct power_state){.percent = -1, .voltage_uv = -1};
     struct dirent **names;
     int n = scandir("/sys/class/power_supply", &names, NULL, alphasort);
-    if (n < 0) return 0;
-    int external = 0;
+    if (n < 0) return;
     for (int i = 0; i < n; i++) {
         char dir[320], type[32], scope[32], status[32];
         snprintf(dir, sizeof dir, "/sys/class/power_supply/%.200s", names[i]->d_name);
-        if (!external && names[i]->d_name[0] != '.' && read_str(dir, "type", type, sizeof type)) {
+        if (names[i]->d_name[0] != '.' && read_str(dir, "type", type, sizeof type)) {
             int has_scope = read_str(dir, "scope", scope, sizeof scope);
             int has_status = read_str(dir, "status", status, sizeof status);
-            external = idle_supply_external(type, has_scope ? scope : NULL, has_status ? status : NULL,
-                                            read_int(dir, "online"), not_charging_is_external);
+            if (!out->external) {
+                out->external = idle_supply_external(type, has_scope ? scope : NULL, has_status ? status : NULL,
+                                                     read_int(dir, "online"), not_charging_is_external);
+            }
+            if (!out->battery_present && strcmp(type, "Battery") == 0 &&
+                !(has_scope && strcmp(scope, "Device") == 0)) {
+                long present_val = 1;
+                int has_present = read_long(dir, "present", &present_val);
+                long cap = -1, v = -1;
+                int has_cap = read_long(dir, "capacity", &cap);
+                int has_lvl = read_str(dir, "capacity_level", out->level, sizeof out->level);
+                int has_vol = read_long(dir, "voltage_avg", &v) || read_long(dir, "voltage_now", &v);
+                if ((!has_present || present_val != 0) && (has_cap || has_lvl || has_vol)) {
+                    out->battery_present = 1;
+                    out->percent = has_cap ? (int)cap : -1;
+                    out->voltage_uv = has_vol ? v : -1;
+                } else {
+                    out->level[0] = '\0';
+                }
+            }
         }
         free(names[i]);
     }
     free(names);
-    return external;
 }
 
 /* sleep_after (on battery) or sleep_after_charging (on EXTERNAL power; never
@@ -410,23 +452,35 @@ static enum lease held_lease(void) {
     return l;
 }
 
-/* The battery's charge in percent, or -1 when there is no battery. */
-static int battery_percent(void) {
-    struct dirent **names;
-    int n = scandir("/sys/class/power_supply", &names, NULL, alphasort);
-    if (n < 0) return -1;
-    int percent = -1;
-    for (int i = 0; i < n; i++) {
-        char dir[320], type[32], scope[32];
-        snprintf(dir, sizeof dir, "/sys/class/power_supply/%.200s", names[i]->d_name);
-        if (percent < 0 && names[i]->d_name[0] != '.' && read_str(dir, "type", type, sizeof type) &&
-            strcmp(type, "Battery") == 0 && !(read_str(dir, "scope", scope, sizeof scope) && strcmp(scope, "Device") == 0)) {
-            percent = read_int(dir, "capacity");
-        }
-        free(names[i]);
+/* Ends active leases, flushes filesystems, and initiates a clean poweroff. */
+static void request_poweroff(const struct power_state *ps) {
+    for (int i = 0; i < nclients; i++) {
+        if (!lease_keeps_awake(clients[i].lease) && !clients[i].playing) continue;
+        send(clients[i].fd, "battery-low\n", 12, MSG_NOSIGNAL | MSG_DONTWAIT);
+        clients[i].lease = LEASE_NONE;
+        clients[i].playing = 0;
     }
-    free(names);
-    return percent;
+    printf("gizlet-power: critical battery (%d%%, %ld mV, level=%s); powering off\n", ps->percent,
+           ps->voltage_uv >= 0 ? ps->voltage_uv / 1000 : -1L, ps->level[0] ? ps->level : "none");
+    fflush(stdout);
+    sync();
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/usr/bin/systemctl", "systemctl", "poweroff", "--no-block", (char *)NULL);
+        execl("/bin/systemctl", "systemctl", "poweroff", "--no-block", (char *)NULL);
+        _exit(127);
+    }
+    int ok = 0;
+    if (pid > 0) {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    if (!ok) {
+        fprintf(stderr, "gizlet-power: systemctl poweroff failed; forcing kernel poweroff\n");
+        sync();
+        reboot(RB_POWER_OFF);
+    }
 }
 
 /* Whether a button was pressed since the inputs were grabbed. The events are
@@ -605,14 +659,22 @@ int main(int argc, char **argv) {
     long long pending_since = 0;
     const char *charging_quirk = getenv("GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL");
     int not_charging_is_external = charging_quirk && strcmp(charging_quirk, "1") == 0;
-    int external = external_power(not_charging_is_external);
+    struct critical_battery crit = {.critical_uv = critical_parse_uv(getenv("GIZLET_POWER_CRITICAL_UV"))};
+    int poweroff_sent = 0;
+    long long poweroff_sent_at = 0;
+    struct power_state ps;
+    read_power_state(not_charging_is_external, &ps);
+    int external = ps.external;
     printf("gizlet-power: on %s\n", external ? "external power" : "battery");
+    if (crit.critical_uv > 0) printf("gizlet-power: critical battery voltage failsafe %ld mV\n", crit.critical_uv / 1000);
+    fflush(stdout);
     while (!stopping) {
         long long t = now_ms();
         if (t - last_scan >= RESCAN_MS) {
             rescan();
             last_scan = t;
-            int now_external = external_power(not_charging_is_external);
+            read_power_state(not_charging_is_external, &ps);
+            int now_external = ps.external;
             if (now_external != external) {
                 external = now_external;
                 printf("gizlet-power: on %s\n", external ? "external power" : "battery");
@@ -623,8 +685,9 @@ int main(int argc, char **argv) {
                     set_screen(SCREEN_ON);
                 }
             }
+            if (external) poweroff_sent = 0;
             if (lease_keeps_awake(held_lease()) || held_playing() || battery_low) {
-                battery_low = lease_battery_low(external, battery_percent());
+                battery_low = lease_battery_low(external, ps.percent);
                 if (battery_low && (lease_keeps_awake(held_lease()) || held_playing())) {
                     puts("gizlet-power: battery low; the apps' leases end");
                     fflush(stdout);
@@ -635,6 +698,13 @@ int main(int argc, char **argv) {
                         clients[i].playing = 0;
                     }
                 }
+            }
+            if (critical_battery_update(&crit, external, ps.battery_present, ps.percent,
+                                        ps.level[0] ? ps.level : NULL, ps.voltage_uv) &&
+                (!poweroff_sent || t - poweroff_sent_at >= POWEROFF_RETRY_MS)) {
+                poweroff_sent = 1;
+                poweroff_sent_at = t;
+                request_poweroff(&ps);
             }
         }
         int seconds = sleep_after_seconds(config, external);
