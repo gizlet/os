@@ -465,20 +465,66 @@ fn download(
     download_with_http(url, destination, max_bytes, progress, sites::allow_plain_http(url))
 }
 
+// The release tag and artifact names are also checked against the signed manifest.
+// Construct the only allowed next URL locally, never from the response header.
+fn release_cdn_url(url: &str) -> Option<String> {
+    let path = url.strip_prefix("https://gizlet.cc/assets/releases/")?;
+    let (tag, file) = path.split_once('/')?;
+    if !valid_tag(tag) || !file.split('/').all(|part| {
+        !matches!(part, "" | "." | "..") && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }) {
+        return None;
+    }
+    Some(format!("https://gizlet.gizway.com/assets/releases/{path}"))
+}
+
 fn download_with_http(
     url: &str,
     destination: &Path,
     max_bytes: u64,
-    progress: Option<(&mut dyn FnMut(u8), &AtomicBool)>,
+    mut progress: Option<(&mut dyn FnMut(u8), &AtomicBool)>,
     allow_http: bool,
 ) -> Result<(), String> {
-    let mut curl = Command::new("curl");
-    let proto = if allow_http { "=http,https" } else { "=https" };
-    curl.args(["-q", "-fsS", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "15",
-        "--max-time", if max_bytes <= 64 * 1024 { "30" } else { "1200" }, "--speed-limit", "1024", "--speed-time", "30",
-        "--retry", "2", "--retry-all-errors", "--retry-max-time", "20",
-        "--max-filesize", &max_bytes.to_string()]);
-    curl.arg("--output").arg(destination).arg("--").arg(url);
+    let cdn = release_cdn_url(url);
+    let mut endpoint = url;
+    loop {
+        let mut curl = Command::new("curl");
+        let proto = if allow_http { "=http,https" } else { "=https" };
+        curl.args(["-q", "-fsS", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "15",
+            "--max-time", if max_bytes <= 64 * 1024 { "30" } else { "1200" }, "--speed-limit", "1024", "--speed-time", "30",
+            "--retry", "2", "--retry-all-errors", "--retry-max-time", "20",
+            "--max-filesize", &max_bytes.to_string()]);
+        if cdn.is_some() && endpoint == url {
+            curl.args(["-H", "X-Gizlet-Download-Redirect: 1"]);
+        }
+        // curl never follows redirects. Write status and raw Location beside the staged
+        // download so a long header cannot block the progress loop on a full stdout pipe.
+        let status = destination.with_extension("http");
+        if cdn.is_some() {
+            curl.args(["--write-out", "%{response_code}\n%header{location}"])
+                .stdout(File::create(&status).map_err(error)?);
+        }
+        curl.arg("--output").arg(destination).arg("--").arg(endpoint);
+        run_download(&mut curl, destination, max_bytes, &mut progress)?;
+        let Some(target) = cdn.as_deref() else { return Ok(()) };
+        let response = fs::read(&status).map_err(error)?;
+        fs::remove_file(status).map_err(error)?;
+        if response.starts_with(b"200\n") {
+            return Ok(());
+        }
+        if endpoint != url || response != format!("307\n{target}").as_bytes() {
+            return Err("Unexpected release redirect".into());
+        }
+        endpoint = target;
+    }
+}
+
+fn run_download(
+    curl: &mut Command,
+    destination: &Path,
+    max_bytes: u64,
+    progress: &mut Option<(&mut dyn FnMut(u8), &AtomicBool)>,
+) -> Result<(), String> {
     let output = if let Some((progress, cancel)) = progress {
         let mut child = curl.stderr(std::process::Stdio::piped()).spawn().map_err(error)?;
         let mut last = 0;
@@ -1099,6 +1145,26 @@ mod tests {
     fn asks_for_development_releases_only_on_dev() {
         assert_eq!(latest_url("https://gizlet.io", Channel::Stable), "https://gizlet.io/api/v1/os/releases/latest");
         assert_eq!(latest_url("https://gizlet.cc", Channel::Dev), "https://gizlet.cc/api/v1/os/releases/latest?channel=dev");
+    }
+
+    #[test]
+    fn redirects_only_versioned_gizlet_cc_release_downloads() {
+        for name in ["manifest.json", "manifest.json.sig", "runtime/gizlet-runtime-1.sqfs", "launcher/gizlet-launcher-1.0.10-dev.2.gizlet"] {
+            let path = format!("/assets/releases/v1.0.10-dev.2/{name}");
+            assert_eq!(release_cdn_url(&format!("https://gizlet.cc{path}")), Some(format!("https://gizlet.gizway.com{path}")));
+        }
+        for url in [
+            "https://gizlet.io/assets/releases/v1.2.3/manifest.json",
+            "https://gizlet.cc.example/assets/releases/v1.2.3/manifest.json",
+            "http://gizlet.cc/assets/releases/v1.2.3/manifest.json",
+            "https://gizlet.cc/api/v1/os/releases/latest",
+            "https://gizlet.cc/assets/github.com/a/b/v1.2.3/a.gzl",
+            "https://gizlet.cc/assets/releases/latest/manifest.json",
+            "https://gizlet.cc/assets/releases/v1.2.3/../manifest.json",
+            "https://gizlet.cc/assets/releases/v1.2.3/manifest.json?x",
+        ] {
+            assert_eq!(release_cdn_url(url), None, "{url}");
+        }
     }
 
     #[test]
