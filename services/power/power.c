@@ -470,13 +470,24 @@ static void request_poweroff(const struct power_state *ps) {
         execl("/bin/systemctl", "systemctl", "poweroff", "--no-block", (char *)NULL);
         _exit(127);
     }
-    int ok = 0;
+    int need_fallback = 1;
     if (pid > 0) {
         int status = 0;
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        pid_t w;
+        while ((w = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+        if (stopping) {
+            need_fallback = 0;
+        } else if (w == pid) {
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                need_fallback = 0;
+            } else if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGTERM || WTERMSIG(status) == SIGKILL)) {
+                need_fallback = 0;
+            }
+        }
+    } else if (stopping) {
+        need_fallback = 0;
     }
-    if (!ok) {
+    if (need_fallback && !stopping) {
         fprintf(stderr, "gizlet-power: systemctl poweroff failed; forcing kernel poweroff\n");
         sync();
         reboot(RB_POWER_OFF);
@@ -705,6 +716,7 @@ int main(int argc, char **argv) {
                 poweroff_sent = 1;
                 poweroff_sent_at = t;
                 request_poweroff(&ps);
+                if (stopping) break;
             }
         }
         int seconds = sleep_after_seconds(config, external);
