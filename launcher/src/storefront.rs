@@ -86,7 +86,7 @@ impl<T> Load<T> {
 /// The Store home's tabs, in the order L and R go through them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowKind {
-    /// Large cards in a gallery, one beside the next: `awesome`-marked gizlets in `default` order.
+    /// Large cards in a gallery, one beside the next: listed gizlets in `default` rank order.
     Featured,
     Games,
     Apps,
@@ -217,13 +217,13 @@ pub enum CatalogStatus<'a> {
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum ReturnHome {
-    Awesome(Load<Vec<Summary>>),
+    List(Load<Vec<Summary>>),
     Legacy(Load<Featured>),
 }
 
 fn deserialize_return_home<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Load<Vec<Summary>>, D::Error> {
     match <ReturnHome as serde::Deserialize>::deserialize(deserializer)? {
-        ReturnHome::Awesome(load) => Ok(load),
+        ReturnHome::List(load) => Ok(load),
         ReturnHome::Legacy(Load::Loading) => Ok(Load::Loading),
         ReturnHome::Legacy(Load::Failed(err)) => Ok(Load::Failed(err)),
         ReturnHome::Legacy(Load::Ready(featured)) => Ok(Load::Ready(store::extract_legacy_featured(&featured))),
@@ -443,7 +443,7 @@ pub enum Art {
 /// What a worker finished.
 enum Done {
     Preloaded {
-        awesome: Option<Vec<Summary>>,
+        featured: Option<Vec<Summary>>,
         cache: HashSet<PathBuf>,
     },
     Origins(BTreeMap<String, Origin>),
@@ -567,9 +567,9 @@ pub struct Storefront {
     art_running: usize,
     /// In-memory index of PNG files currently cached under `<prefix>/device/store/cache`.
     disk_cache: HashSet<PathBuf>,
-    /// Cached `awesome.json` (or legacy `featured.json`) loaded in the background at startup
+    /// Cached `featured-list.json` (or legacy cache) loaded in the background at startup
     /// so opening Store never reads disk.
-    saved_awesome: Option<Vec<Summary>>,
+    saved_featured: Option<Vec<Summary>>,
     /// True once the Store has been entered, so background preload can populate an empty loading home.
     browsing: bool,
     /// The account downloads count for, if the device is signed in.
@@ -717,7 +717,7 @@ impl Storefront {
             art_queue: VecDeque::new(),
             art_running: 0,
             disk_cache: HashSet::new(),
-            saved_awesome: None,
+            saved_featured: None,
             browsing: false,
             signing_in: None,
             sign_ins: 0,
@@ -728,12 +728,12 @@ impl Storefront {
         }
     }
 
-    /// Reads `awesome.json` (falling back to legacy `featured.json`) and the art cache directory
-    /// on the shared Store worker right after startup so opening Store does zero main-thread disk I/O.
-    /// (`origins.json` was already loaded once in `Storefront::with_store`.)
+    /// Reads `featured-list.json` (falling back to legacy caches on upgrade) and the art cache
+    /// directory on the shared Store worker right after startup so opening Store does zero
+    /// main-thread disk I/O. (`origins.json` was already loaded once in `Storefront::with_store`.)
     pub fn preload(&self) {
         self.spawn(|store| Done::Preloaded {
-            awesome: store.awesome_saved(),
+            featured: store.featured_saved(),
             cache: store.scan_cache(),
         });
     }
@@ -879,7 +879,7 @@ impl Storefront {
         self.art.clear();
         self.art_queue.clear();
         self.art_running = 0;
-        if self.saved_awesome.is_none() {
+        if self.saved_featured.is_none() {
             self.preload();
         }
         let search = self.search.take();
@@ -967,7 +967,7 @@ impl Storefront {
         }
     }
 
-    /// True while the active catalog tab is showing an offline `featured.json` fallback.
+    /// True while the active catalog tab is showing an offline `featured-list.json` fallback.
     pub fn active_catalog_offline_fallback(&self) -> bool {
         matches!(self.active_catalog_status(), CatalogStatus::Ready { offline_fallback: true })
     }
@@ -1117,7 +1117,7 @@ impl Storefront {
         self.home_pending = true;
         self.home_asked = now;
         if self.rows.is_empty() {
-            if let Some(saved) = self.saved_awesome.clone() {
+            if let Some(saved) = self.saved_featured.clone() {
                 self.home = Load::Ready(saved);
                 self.saved = true;
                 self.rebuild();
@@ -1125,7 +1125,7 @@ impl Storefront {
                 self.home = Load::Loading;
             }
         }
-        self.spawn(|store| Done::Home(store.awesome()));
+        self.spawn(|store| Done::Home(store.featured()));
     }
 
     #[cfg(test)]
@@ -1185,11 +1185,11 @@ impl Storefront {
         while let Ok(done) = self.work.try_recv() {
             changed = true;
             match done {
-                Done::Preloaded { awesome, cache } => {
+                Done::Preloaded { featured, cache } => {
                     self.disk_cache.extend(cache);
-                    if let Some(saved) = awesome {
-                        if self.saved_awesome.is_none() {
-                            self.saved_awesome = Some(saved.clone());
+                    if let Some(saved) = featured {
+                        if self.saved_featured.is_none() {
+                            self.saved_featured = Some(saved.clone());
                         }
                         if self.browsing
                             && self.rows.is_empty()
@@ -1204,10 +1204,10 @@ impl Storefront {
                 Done::Origins(origins) => {
                     self.origins = origins;
                 }
-                Done::Home(Ok(awesome)) => {
+                Done::Home(Ok(featured)) => {
                     self.home_pending = false;
-                    self.saved_awesome = Some(awesome.clone());
-                    self.home = Load::Ready(awesome);
+                    self.saved_featured = Some(featured.clone());
+                    self.home = Load::Ready(featured);
                     self.saved = false;
                     self.rebuild();
                     self.ensure_active_catalog(false);
@@ -2235,7 +2235,7 @@ fn update_card(update: &UpdateStatus) -> Summary {
     }
 }
 
-/// Featured: the deduplicated `awesome` list in `default` rank order.
+/// Featured: the deduplicated featured list in `default` rank order.
 fn featured_cards(home: &[Summary]) -> Vec<Summary> {
     distinct(home.iter().filter(|g| !g.is_runtime()))
 }
@@ -2488,7 +2488,7 @@ mod tests {
 
         s.home = Load::Ready(Vec::new());
         s.rebuild();
-        assert!(s.focused().is_none(), "Featured is empty without awesome cards");
+        assert!(s.focused().is_none(), "Featured is empty without featured cards");
     }
 
     #[test]
@@ -2810,7 +2810,7 @@ mod tests {
 
         s.send
             .send(Done::Preloaded {
-                awesome: Some(saved.clone()),
+                featured: Some(saved.clone()),
                 cache: HashSet::new(),
             })
             .unwrap();
@@ -2825,7 +2825,7 @@ mod tests {
         s2.home = Load::Loading;
         s2.send
             .send(Done::Preloaded {
-                awesome: Some(saved),
+                featured: Some(saved),
                 cache: HashSet::new(),
             })
             .unwrap();
@@ -2849,7 +2849,7 @@ mod tests {
     fn site_changed_retains_offline_catalogue_and_sign_out_ignores_stale_account_check() {
         let saved = vec![card("saved-after-switch")];
         let mut s = front();
-        s.saved_awesome = Some(saved);
+        s.saved_featured = Some(saved);
         s.site_changed(Some(100.0));
         assert!(matches!(s.home, Load::Ready(_)), "site_changed keeps saved offline catalogue ready while reloading");
         assert!(s.saved);
@@ -3079,7 +3079,7 @@ mod tests {
         assert_eq!(s.active_catalog_status(), CatalogStatus::Loading);
         assert!(s.loading(), "active platform loading drives spinner");
 
-        // Offline failure falls back to cached featured.json item matching NES.
+        // Offline failure falls back to cached featured-list.json item matching NES.
         let nes_key = CatalogKey { kind: RowKind::Games, platform: PlatformFilter::Nes };
         let seq = s.catalog_seq;
         s.send.send(Done::Catalog { seq, key: nes_key, append: false, result: Err(Error::Offline) }).unwrap();

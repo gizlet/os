@@ -1007,11 +1007,15 @@ impl Store {
         self.control.as_ref().is_some_and(DownloadControl::cancelled)
     }
 
-    fn awesome_path(&self) -> PathBuf {
+    fn featured_list_path(&self) -> PathBuf {
+        self.dir.join("featured-list.json")
+    }
+
+    fn legacy_awesome_path(&self) -> PathBuf {
         self.dir.join("awesome.json")
     }
 
-    fn featured_path(&self) -> PathBuf {
+    fn legacy_featured_path(&self) -> PathBuf {
         self.dir.join("featured.json")
     }
 
@@ -1053,29 +1057,32 @@ impl Store {
         Ok(found)
     }
 
-    /// The Store's featured carousel: `awesome`-marked gizlets in `default` rank order
-    /// (falling back to top `default`-ranked listed gizlets when no `awesome` marks exist),
-    /// saved locally for offline boot.
-    pub fn awesome(&self) -> Result<Vec<Summary>, Error> {
-        let mut items = self.fetch_gizlet_list("&mark=awesome&limit=48")?;
-        if items.is_empty() {
-            items = self.fetch_gizlet_list("&limit=6")?;
-            items.truncate(6);
-        }
+    /// The Store's featured carousel: listed gizlets across compatible targets in `default`
+    /// rank order, saved locally for offline boot.
+    pub fn featured(&self) -> Result<Vec<Summary>, Error> {
+        let items = self.fetch_gizlet_list("&limit=48")?;
         if let Ok(body) = serde_json::to_vec(&items) {
-            let _ = write_atomic(&self.awesome_path(), &body);
+            let _ = write_atomic(&self.featured_list_path(), &body);
         }
         Ok(items)
     }
 
-    /// The awesome list last fetched, falling back to a legacy `featured.json` cache on upgrade.
-    pub fn awesome_saved(&self) -> Option<Vec<Summary>> {
-        if let Ok(bytes) = fs::read(self.awesome_path()) {
+    /// The featured list last fetched, falling back on OTA upgrade to legacy caches:
+    /// `awesome.json` (v0.12.2–v0.12.4) and then `featured.json` (pre-v0.12.2).
+    pub fn featured_saved(&self) -> Option<Vec<Summary>> {
+        if let Ok(bytes) = fs::read(self.featured_list_path()) {
             if let Ok(items) = serde_json::from_slice::<Vec<Summary>>(&bytes) {
                 return Some(items);
             }
         }
-        let legacy: Featured = serde_json::from_slice(&fs::read(self.featured_path()).ok()?).ok()?;
+        // Offline OTA migration fallback: devices upgrading from v0.12.2–v0.12.4 cached
+        // `Vec<Summary>` in `awesome.json` before the manual `awesome` mark was removed.
+        if let Ok(bytes) = fs::read(self.legacy_awesome_path()) {
+            if let Ok(items) = serde_json::from_slice::<Vec<Summary>>(&bytes) {
+                return Some(items);
+            }
+        }
+        let legacy: Featured = serde_json::from_slice(&fs::read(self.legacy_featured_path()).ok()?).ok()?;
         Some(extract_legacy_featured(&legacy))
     }
 
@@ -2918,14 +2925,16 @@ mod tests {
     }
 
     #[test]
-    fn awesome_cache_reads_awesome_json_and_falls_back_to_legacy_featured_json() {
+    fn featured_cache_reads_featured_list_json_and_falls_back_to_legacy_caches() {
         let dir = crate::apps::tests::temp("store-site");
         let library = Library::new(dir.clone());
         let store = Store::new(&library);
-        assert_eq!(store.awesome_path(), dir.join("device/store/awesome.json"));
+        assert_eq!(store.featured_list_path(), dir.join("device/store/featured-list.json"));
         fs::create_dir_all(dir.join("device/store")).unwrap();
+
+        // 1. Pre-v0.12.2 legacy `featured.json` (`Featured` struct) fallback.
         fs::write(
-            store.featured_path(),
+            store.legacy_featured_path(),
             serde_json::json!({
                 "hero": [{ "repo": "github.com/gizlet/a", "id": "dev.a", "name": "A", "fame": 100 }],
                 "sections": [{ "id": "staff-picks", "title": "Picks", "gizlets": [
@@ -2935,8 +2944,50 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let from_legacy = store.awesome_saved().unwrap();
-        assert_eq!(from_legacy.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["github.com/gizlet/b", "github.com/gizlet/a"]);
+        let from_legacy = store.featured_saved().unwrap();
+        assert_eq!(
+            from_legacy.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(),
+            ["github.com/gizlet/b", "github.com/gizlet/a"]
+        );
+
+        // 2. v0.12.2–v0.12.4 offline migration fallback (`awesome.json`) takes precedence over `featured.json`.
+        fs::write(
+            store.legacy_awesome_path(),
+            serde_json::json!([
+                { "repo": "github.com/gizlet/c", "id": "dev.c", "name": "C", "fame": 300 }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let from_awesome = store.featured_saved().unwrap();
+        assert_eq!(
+            from_awesome.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(),
+            ["github.com/gizlet/c"]
+        );
+
+        // Corrupt `featured-list.json` falls back to `awesome.json`.
+        fs::write(store.featured_list_path(), "not-json").unwrap();
+        let from_corrupt_fallback = store.featured_saved().unwrap();
+        assert_eq!(
+            from_corrupt_fallback.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(),
+            ["github.com/gizlet/c"]
+        );
+
+        // 3. Current `featured-list.json` takes precedence over both legacy caches.
+        fs::write(
+            store.featured_list_path(),
+            serde_json::json!([
+                { "repo": "github.com/gizlet/d", "id": "dev.d", "name": "D", "fame": 400 }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let from_current = store.featured_saved().unwrap();
+        assert_eq!(
+            from_current.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(),
+            ["github.com/gizlet/d"]
+        );
+
         let _ = fs::remove_dir_all(dir);
     }
 

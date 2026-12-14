@@ -38,14 +38,14 @@ fn handle(mut stream: TcpStream, seen: &Mutex<Vec<String>>) -> std::io::Result<(
     }
     seen.lock().unwrap().push(path.clone());
 
-    let (status, body) = if path.contains("mark=awesome") {
+    let (status, body) = if !path.contains("kind=") {
         if path.contains("target=aarch64-unknown-linux-musl") {
             (
                 200,
                 serde_json::json!({
                     "gizlets": [
-                        { "repo": "github.com/gizlet/overeaten", "id": "io.gizlet.overeaten", "name": "Overeaten", "kind": "app", "category": "game", "fame": 223, "marks": ["awesome"], "created_at": "2026-10-01T00:00:00.000Z", "updated_at": "2026-10-01T00:00:00.000Z" },
-                        { "repo": "github.com/gizlet/musl-awesome", "id": "io.gizlet.musl", "name": "Musl Awesome", "kind": "app", "category": "game", "fame": 600, "marks": ["awesome"], "created_at": "2026-10-01T00:00:00.000Z", "updated_at": "2026-10-01T00:00:00.000Z" }
+                        { "repo": "github.com/gizlet/overeaten", "id": "io.gizlet.overeaten", "name": "Overeaten", "kind": "app", "category": "game", "fame": 223, "created_at": "2026-10-01T00:00:00.000Z", "updated_at": "2026-10-01T00:00:00.000Z" },
+                        { "repo": "github.com/gizlet/musl-featured", "id": "io.gizlet.musl", "name": "Musl Featured", "kind": "app", "category": "game", "fame": 600, "created_at": "2026-10-01T00:00:00.000Z", "updated_at": "2026-10-01T00:00:00.000Z" }
                     ],
                     "next_cursor": null
                 })
@@ -56,8 +56,8 @@ fn handle(mut stream: TcpStream, seen: &Mutex<Vec<String>>) -> std::io::Result<(
                 200,
                 serde_json::json!({
                     "gizlets": [
-                        { "repo": "GITHUB.COM/GIZLET/OVEREATEN", "id": "io.gizlet.overeaten", "name": "Overeaten", "kind": "app", "category": "game", "fame": 223, "marks": ["awesome"], "created_at": "2026-10-01T00:00:00.000Z", "updated_at": "2026-10-01T00:00:00.000Z" },
-                        { "repo": "github.com/gizlet/rt", "id": "io.gizlet.rt", "name": "RT", "kind": "runtime", "fame": 9999, "marks": ["awesome"] }
+                        { "repo": "GITHUB.COM/GIZLET/OVEREATEN", "id": "io.gizlet.overeaten", "name": "Overeaten", "kind": "app", "category": "game", "fame": 223, "created_at": "2026-10-01T00:00:00.000Z", "updated_at": "2026-10-01T00:00:00.000Z" },
+                        { "repo": "github.com/gizlet/rt", "id": "io.gizlet.rt", "name": "RT", "kind": "runtime", "fame": 9999 }
                     ],
                     "next_cursor": null
                 })
@@ -209,19 +209,23 @@ fn list_catalog_filters_merges_paginates_and_preserves_failed_target_cursors() {
     assert_eq!(snes2.gizlets[0].repo, "gizlet.io/snes/earthbound");
     assert_eq!(snes2.next_cursors, vec![None, Some("page2".into())], "failed musl cursor must be preserved");
 
-    // 5. Store::awesome() queries mark=awesome across targets, strips runtimes, deduplicates,
-    //    ranks by default score, and persists awesome.json.
-    let before_aw = seen.lock().unwrap().len();
-    let aw = store.awesome().unwrap();
-    let aw_repos: Vec<String> = aw.iter().map(|g| g.repo.to_ascii_lowercase()).collect();
-    assert_eq!(aw_repos, ["github.com/gizlet/musl-awesome", "github.com/gizlet/overeaten"]);
-    let aw_reqs = seen.lock().unwrap()[before_aw..].to_vec();
-    assert_eq!(aw_reqs.len(), 2, "awesome queries both gnu and musl targets: {aw_reqs:?}");
-    assert!(aw_reqs.iter().all(|p| p.contains("mark=awesome&limit=48") && !p.contains("sort=")), "{aw_reqs:?}");
-    assert_eq!(
-        store.awesome_saved().unwrap().iter().map(|g| g.repo.to_ascii_lowercase()).collect::<Vec<_>>(),
-        aw_repos
+    // 5. Store::featured() queries listed gizlets across targets without any mark/sort filter,
+    //    strips runtimes, deduplicates, ranks by default score, and persists featured-list.json.
+    let before_featured = seen.lock().unwrap().len();
+    let featured = store.featured().unwrap();
+    let featured_repos: Vec<String> = featured.iter().map(|g| g.repo.to_ascii_lowercase()).collect();
+    assert_eq!(featured_repos, ["github.com/gizlet/musl-featured", "github.com/gizlet/overeaten"]);
+    let featured_reqs = seen.lock().unwrap()[before_featured..].to_vec();
+    assert_eq!(featured_reqs.len(), 2, "featured queries both gnu and musl targets: {featured_reqs:?}");
+    assert!(
+        featured_reqs.iter().all(|p| p.contains("hosted=1&limit=48") && !p.contains("mark=") && !p.contains("sort=") && !p.contains("kind=")),
+        "{featured_reqs:?}"
     );
+    assert_eq!(
+        store.featured_saved().unwrap().iter().map(|g| g.repo.to_ascii_lowercase()).collect::<Vec<_>>(),
+        featured_repos
+    );
+    assert!(dir.0.join("device/store/featured-list.json").is_file());
 
     std::env::remove_var("GIZLET_MIRROR");
     std::env::remove_var("GIZLET_TARGET");

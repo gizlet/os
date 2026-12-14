@@ -778,10 +778,9 @@ Bun.serve({
           { id: "services", title: "Services", titles: { "zh-CN": "服务" }, layout: "row", gizlets: [clock] },
         ] });
       }
-      const mark = url.searchParams.get("mark");
       const kindFilter = url.searchParams.get("kind");
       const q = (url.searchParams.get("q") ?? "").toLowerCase();
-      let list = mark === "awesome" ? [app] : [app, clock];
+      let list = [app, clock];
       if (kindFilter) list = list.filter(gizlet => gizlet.kind === kindFilter);
       if (q) list = list.filter(gizlet => gizlet.name.toLowerCase().includes(q));
       return json({ gizlets: list, next_cursor: null });
