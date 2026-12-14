@@ -208,9 +208,14 @@ rockchip_legacy_uboot(
 )
 
 # The defconfig keeps its upstream name: the U-Boot stage requires <board>_defconfig.
-alias(
+# Disable unused factory test commands (rktest, memtester) so u-boot-dtb.bin stays
+# comfortably under Rockchip loaderimage's 1022 KiB payload ceiling.
+genrule(
     name = "uboot_defconfig",
-    actual = _ROCKNIX_UBOOT + "sources/configs/rocknix_rk3326_defconfig",
+    srcs = [_ROCKNIX_UBOOT + "sources/configs/rocknix_rk3326_defconfig"],
+    outs = ["rocknix_rk3326_defconfig"],
+    cmd = """sed -e 's/^CONFIG_TEST_ROCKCHIP=y$$/# CONFIG_TEST_ROCKCHIP is not set/' \\
+        -e 's/^CONFIG_CMD_MEMTESTER=y$$/# CONFIG_CMD_MEMTESTER is not set/' $< > $@""",
 )
 
 sh_test(

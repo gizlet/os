@@ -83,3 +83,27 @@ restore_boot_files
 [ "$(cat "$fake_boot/dtbs/my-custom.dtb")" = 'user-custom' ] || { echo "FAIL: custom DTB not restored"; exit 1; }
 [ -f "$fake_boot/authorized_keys" ] || { echo "FAIL: authorized_keys not restored"; exit 1; }
 echo "ok: update preserves dtbs/selection.txt and custom DTBs while keeping newly shipped DTBs"
+
+# Legacy force-* migration during update when dtbs/selection.txt does not yet exist
+rm -rf "$fake_boot"
+mkdir -p "$fake_boot"
+: > "$fake_boot/force-g80c"
+: > "$fake_boot/force-r36s-v12"
+save_boot_files
+rm -rf "$fake_boot"
+mkdir -p "$fake_boot/dtbs"
+printf 'auto\n' > "$fake_boot/dtbs/selection.txt"
+restore_boot_files
+[ "$(cat "$fake_boot/dtbs/selection.txt")" = 'r36s-v12.dtb' ] || { echo "FAIL: legacy force-* precedence migration"; exit 1; }
+
+rm -rf "$fake_boot"
+mkdir -p "$fake_boot"
+: > "$fake_boot/force-r36s"
+: > "$fake_boot/force-g80c"
+save_boot_files
+rm -rf "$fake_boot"
+mkdir -p "$fake_boot/dtbs"
+printf 'auto\n' > "$fake_boot/dtbs/selection.txt"
+restore_boot_files
+[ "$(cat "$fake_boot/dtbs/selection.txt")" = 'r36s-v30.dtb' ] || { echo "FAIL: legacy force-r36s migration"; exit 1; }
+echo "ok: update migrates legacy force-* overrides to dtbs/selection.txt with old precedence"

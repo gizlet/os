@@ -411,6 +411,29 @@ save_boot_files() {
             kept="${kept} ${file}"
         fi
     done
+    # One-way migration from pre-v0.13.0 force-* root flags (preserving old boot.cmd precedence)
+    # when the card has no dtbs/selection.txt yet.
+    if [ ! -f "${keep}/dtbs/selection.txt" ]; then
+        migrated_dtb=''
+        for pair in \
+            'force-r36s:r36s-v30.dtb' \
+            'force-r36max-1024:r36max-1024.dtb' \
+            'force-r36s-v12:r36s-v12.dtb' \
+            'force-g80c:g80c.dtb' \
+            'force-r36s-v20:r36s-v20.dtb'; do
+            flag=${pair%%:*}
+            dtb=${pair#*:}
+            if [ -f "${boot_dir}/${flag}" ]; then
+                migrated_dtb=${dtb}
+                break
+            fi
+        done
+        if [ -n "${migrated_dtb}" ]; then
+            mkdir -p "${keep}/dtbs" || abort_save 'cannot prepare backup directory for dtbs/selection.txt; nothing was written'
+            printf '%s\n' "${migrated_dtb}" > "${keep}/dtbs/selection.txt" || abort_save 'cannot migrate legacy board override; nothing was written'
+            kept="${kept} dtbs/selection.txt"
+        fi
+    fi
     if [ -d "${boot_dir}/dtbs" ]; then
         mkdir -p "${keep}/dtbs-custom" || abort_save 'cannot prepare backup directory for custom DTBs; nothing was written'
         for dtb in "${boot_dir}"/dtbs/*.dtb "${boot_dir}"/dtbs/*.DTB; do

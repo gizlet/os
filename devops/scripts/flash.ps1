@@ -316,6 +316,27 @@ function Update-Card([string]$raw, $disk) {
                     $kept += $file
                 }
             }
+            # One-way migration from pre-v0.13.0 force-* root flags (preserving old boot.cmd precedence)
+            # when the card has no dtbs\selection.txt yet.
+            $selDest = Join-Path $keep 'dtbs\selection.txt'
+            if (-not (Test-Path -LiteralPath $selDest -PathType Leaf)) {
+                $legacyMap = @(
+                    @('force-r36s', 'r36s-v30.dtb'),
+                    @('force-r36max-1024', 'r36max-1024.dtb'),
+                    @('force-r36s-v12', 'r36s-v12.dtb'),
+                    @('force-g80c', 'g80c.dtb'),
+                    @('force-r36s-v20', 'r36s-v20.dtb')
+                )
+                foreach ($pair in $legacyMap) {
+                    if (Test-Path -LiteralPath ("$drive\" + $pair[0]) -PathType Leaf) {
+                        $destDir = Split-Path -Parent $selDest
+                        if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+                        [IO.File]::WriteAllText($selDest, $pair[1] + "`n", [Text.UTF8Encoding]::new($false))
+                        $kept += 'dtbs\selection.txt'
+                        break
+                    }
+                }
+            }
             if (Test-Path -LiteralPath "$drive\dtbs" -PathType Container) {
                 foreach ($item in (Get-ChildItem -LiteralPath "$drive\dtbs" -File -Filter '*.dtb')) {
                     $destDir = Join-Path $keep 'dtbs-custom'
