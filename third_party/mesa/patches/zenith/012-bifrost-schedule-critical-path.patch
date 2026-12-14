@@ -1,0 +1,59 @@
+--- a/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
++++ b/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+
++#include "util/g31_options.h"
+ #include "bi_debug.h"
+ #include "bi_builder.h"
+ #include "compiler.h"
+@@ -25,6 +26,9 @@
+     * scheduled before (after) this instruction. */
+    unsigned *dep_counts;
+    BITSET_WORD **dependents;
++
++   /* PAN_OPT&1024: longest chain of instructions still to be scheduled after this one */
++   unsigned *height;
+ };
+
+ /* State of a single tuple and clause under construction */
+@@ -492,6 +496,17 @@
+    bi_create_dependency_graph(st, inorder, is_blend);
+    st.worklist = BITSET_CALLOC(st.count);
+
++   if ((debug_get_option_g31_mask() & 1024))
++      st.height = calloc(st.count, sizeof(st.height[0]));
++   if (st.height) {
++      for (unsigned i = 0; i < st.count; ++i) {
++         unsigned j;
++         /* The backwards dependency graph only links to earlier indices. */
++         BITSET_FOREACH_SET(j, st.dependents[i], st.count)
++            st.height[i] = MAX2(st.height[i], st.height[j] + 1);
++      }
++   }
++
+    for (unsigned i = 0; i < st.count; ++i) {
+       if (st.dep_counts[i] == 0)
+          BITSET_SET(st.worklist, i);
+@@ -503,6 +518,7 @@
+ static void
+ bi_free_worklist(struct bi_worklist st)
+ {
++   free(st.height);
+    free(st.dep_counts);
+    free(st.dependents);
+    free(st.instructions);
+@@ -1252,6 +1268,12 @@
+          continue;
+
+       signed cost = bi_instr_cost(instr, tuple);
++
++      if (st.height) {
++         /* cost first, then the longest remaining chain (critical path),
++          * then (as before) the later instruction */
++         cost = cost * 4096 - (signed)MIN2(st.height[i], 4000);
++      }
+
+       /* Tie break in favour of later instructions, under the
+        * assumption this promotes temporary usage (reducing pressure

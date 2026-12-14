@@ -1,0 +1,67 @@
+--- a/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
++++ b/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
+@@ -212,6 +212,55 @@
+    return true;
+ }
+
++/* MKVEC.v2i16(V2F32_TO_V2F16(x,x), V2F32_TO_V2F16(y,y)) -> V2F32_TO_V2F16(x,y) */
++static void
++bi_fuse_cvt_pairs(bi_context *ctx)
++{
++   if (ctx->arch >= 9)
++      return;
++
++   bi_instr **lut = calloc(sizeof(bi_instr *), ctx->ssa_alloc);
++   if (!lut)
++      return;
++
++   bi_foreach_instr_global_safe(ctx, I) {
++      bi_foreach_dest(I, d) {
++         if (bi_is_ssa(I->dest[d]))
++            lut[I->dest[d].value] = I;
++      }
++
++      if (I->op != BI_OPCODE_MKVEC_V2I16 || !bi_is_ssa(I->dest[0]))
++         continue;
++      if (!bi_is_ssa(I->src[0]) || !bi_is_ssa(I->src[1]))
++         continue;
++      if (I->src[0].abs || I->src[0].neg || I->src[1].abs || I->src[1].neg)
++         continue;
++
++      bi_instr *ca = lut[I->src[0].value];
++      bi_instr *cb = lut[I->src[1].value];
++      if (!ca || !cb || ca->op != BI_OPCODE_V2F32_TO_V2F16 ||
++          cb->op != BI_OPCODE_V2F32_TO_V2F16)
++         continue;
++      if (ca->src[0].abs != cb->src[0].abs || ca->src[0].neg != cb->src[0].neg)
++         continue;
++      if (ca->clamp != cb->clamp || ca->round != cb->round || ca->ftz != cb->ftz)
++         continue;
++      if (memcmp(&ca->src[0], &ca->src[1], sizeof(bi_index)) != 0 ||
++          memcmp(&cb->src[0], &cb->src[1], sizeof(bi_index)) != 0)
++         continue;
++
++      bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
++      bi_instr *n = bi_v2f32_to_v2f16_to(&b, I->dest[0], ca->src[0], cb->src[0]);
++      n->clamp = ca->clamp;
++      n->round = ca->round;
++      n->ftz = ca->ftz;
++      lut[n->dest[0].value] = n;
++      bi_remove_instruction(I);
++   }
++
++   free(lut);
++}
++
+ void
+ bi_opt_mod_prop_forward(bi_context *ctx)
+ {
+@@ -262,6 +311,8 @@
+    }
+
+    free(lut);
++   if (opts & 512)
++      bi_fuse_cvt_pairs(ctx);
+ }
+
+ /* RSCALE has restrictions on how the clamp may be used, only used for

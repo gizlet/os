@@ -1,0 +1,342 @@
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -453,7 +453,7 @@
+    /** Lock for the variants array */
+    simple_mtx_t lock;
+
+-   /* Array of panfrost_compiled_shader */
++   /* Array of pointers. A bound variant must survive growth in another context. */
+    struct util_dynarray variants;
+
+    /* Compiled transform feedback program, if one is required */
+@@ -471,6 +471,9 @@
+    bool inline_off;
+    uint8_t inl_n;
+    uint16_t inl_off[MAX_INLINABLE_UNIFORMS];
++   uint8_t inl_nflags;
++   uint8_t inline_limit;
++   bool roots_off;
+ };
+
+ /* The binary artefacts of compiling a shader. This differs from
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -658,6 +658,137 @@
+    caps->max_variable_threads_per_block = 1024; // TODO
+ }
+
++/* Rank UBO 0 dwords by the cost of the uniform-only arithmetic they feed. */
++#define PAN_UROOT_DW 128
++
++static void
++pan_add_uniform_roots(nir_shader *c)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(c);
++   nir_index_ssa_defs(impl);
++   unsigned n = impl->ssa_alloc;
++   uint64_t *mask = calloc(2 * n, sizeof(uint64_t));
++   int32_t *ubo_dw = malloc(n * sizeof(int32_t));
++   bool *uni = calloc(n, sizeof(bool));
++   unsigned cost[PAN_UROOT_DW] = {0};
++   if (!mask || !ubo_dw || !uni) {
++      free(mask);
++      free(ubo_dw);
++      free(uni);
++      return;
++   }
++
++   for (unsigned i = 0; i < n; ++i)
++      ubo_dw[i] = -1;
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_load_const) {
++            uni[nir_instr_as_load_const(instr)->def.index] = true;
++         } else if (instr->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++            if (in->intrinsic == nir_intrinsic_load_ubo &&
++                nir_src_is_const(in->src[0]) && nir_src_as_uint(in->src[0]) == 0 &&
++                nir_src_is_const(in->src[1]) && in->def.bit_size == 32 &&
++                (nir_src_as_uint(in->src[1]) % 4) == 0) {
++               unsigned dw = nir_src_as_uint(in->src[1]) / 4;
++               if (dw + in->def.num_components <= PAN_UROOT_DW) {
++                  uni[in->def.index] = true;
++                  ubo_dw[in->def.index] = dw;
++               }
++            }
++         } else if (instr->type == nir_instr_type_alu) {
++            nir_alu_instr *a = nir_instr_as_alu(instr);
++            unsigned d = a->def.index;
++            bool u = true;
++            uint64_t m0 = 0, m1 = 0;
++
++            for (unsigned s = 0; s < nir_op_infos[a->op].num_inputs; ++s) {
++               unsigned si = a->src[s].src.ssa->index;
++               if (!uni[si]) {
++                  u = false;
++                  break;
++               }
++               if (ubo_dw[si] >= 0) {
++                  unsigned nc = nir_ssa_alu_instr_src_components(a, s);
++                  for (unsigned k = 0; k < nc; ++k) {
++                     unsigned b = ubo_dw[si] + a->src[s].swizzle[k];
++                     if (b < 64)
++                        m0 |= 1ull << b;
++                     else if (b < PAN_UROOT_DW)
++                        m1 |= 1ull << (b - 64);
++                  }
++               } else {
++                  m0 |= mask[2 * si];
++                  m1 |= mask[2 * si + 1];
++               }
++            }
++            if (!u)
++               continue;
++
++            uni[d] = true;
++            mask[2 * d] = m0;
++            mask[2 * d + 1] = m1;
++
++            unsigned w;
++            switch (a->op) {
++            case nir_op_mov:
++            case nir_op_vec2:
++            case nir_op_vec3:
++            case nir_op_vec4:
++            case nir_op_fneg:
++            case nir_op_fabs:
++               w = 0;
++               break;
++            case nir_op_frcp:
++            case nir_op_frsq:
++            case nir_op_fsqrt:
++            case nir_op_fexp2:
++            case nir_op_flog2:
++            case nir_op_fdiv:
++            case nir_op_fpow:
++               w = 5;
++               break;
++            default:
++               w = 1;
++               break;
++            }
++            if (!w)
++               continue;
++            for (unsigned b = 0; b < PAN_UROOT_DW; ++b) {
++               uint64_t bit = b < 64 ? (m0 >> b) : (m1 >> (b - 64));
++               if (bit & 1)
++                  cost[b] += w;
++            }
++         }
++      }
++   }
++
++   unsigned num = c->info.num_inlinable_uniforms;
++   while (num < MAX_INLINABLE_UNIFORMS) {
++      unsigned best = 0, bc = 0;
++      for (unsigned b = 0; b < PAN_UROOT_DW; ++b) {
++         if (cost[b] > bc) {
++            bc = cost[b];
++            best = b;
++         }
++      }
++      if (bc < 2)
++         break;
++      cost[best] = 0;
++      bool dup = false;
++      for (unsigned i = 0; i < num; ++i)
++         dup |= c->info.inlinable_uniform_dw_offsets[i] == best;
++      if (!dup)
++         c->info.inlinable_uniform_dw_offsets[num++] = best;
++   }
++
++   c->info.num_inlinable_uniforms = num;
++   free(mask);
++   free(ubo_dw);
++   free(uni);
++}
++
+ /* Analyze a copy. The state tracker uses the offsets to upload the values. */
+ static void
+ panfrost_finalize_nir_inline(struct pipe_screen *pscreen, struct nir_shader *nir,
+@@ -674,6 +805,9 @@
+    NIR_PASS(_, c, nir_opt_algebraic);
+    NIR_PASS(_, c, nir_opt_constant_folding);
+    nir_find_inlinable_uniforms(c);
++   nir->info.num_inlinable_flags = c->info.num_inlinable_uniforms;
++   if ((debug_get_option_g31_mask() & 262144))
++      pan_add_uniform_roots(c);
+
+    nir->info.num_inlinable_uniforms = c->info.num_inlinable_uniforms;
+    memcpy(nir->info.inlinable_uniform_dw_offsets,
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -21,8 +21,6 @@
+ #include "compiler/bifrost/bifrost_compile.h"
+ #include "shader_enums.h"
+
+-#define INLINE_MAX_VARIANTS 8
+-
+ static struct panfrost_uncompiled_shader *
+ panfrost_alloc_shader(const nir_shader *nir)
+ {
+@@ -51,7 +49,13 @@
+ static struct panfrost_compiled_shader *
+ panfrost_alloc_variant(struct panfrost_uncompiled_shader *so)
+ {
+-   return util_dynarray_grow(&so->variants, struct panfrost_compiled_shader, 1);
++   /* Specializing uniforms grows the variant array even after link. Other
++    * contexts can keep pointers to already bound variants across a resize.
++    */
++   struct panfrost_compiled_shader *variant =
++      rzalloc(so, struct panfrost_compiled_shader);
++   util_dynarray_append(&so->variants, variant);
++   return variant;
+ }
+
+ static bool
+@@ -331,7 +335,8 @@
+    if (!uncompiled->inline_off && uncompiled->inl_n &&
+        ctx->inline_for[MESA_SHADER_FRAGMENT] == uncompiled &&
+        ctx->inline_n[MESA_SHADER_FRAGMENT] == uncompiled->inl_n) {
+-      key->nr_inline = uncompiled->inl_n;
++      key->nr_inline = uncompiled->roots_off ? uncompiled->inl_nflags
++                                             : uncompiled->inl_n;
+       memcpy(key->inline_vals, ctx->inline_vals[MESA_SHADER_FRAGMENT],
+              key->nr_inline * sizeof(uint32_t));
+       memcpy(key->inline_off, uncompiled->inl_off,
+@@ -462,31 +467,38 @@
+    struct panfrost_shader_key key = {0};
+    panfrost_build_key(ctx, &key, uncompiled);
+
+-   util_dynarray_foreach(&uncompiled->variants, struct panfrost_compiled_shader,
+-                         so) {
+-      if (memcmp(&key, &so->key, sizeof(key)) == 0) {
+-         compiled = so;
++   /* Fall back first to branch flags and then to the generic variant.
++    * Zero all unused key slots before looking up the reduced key.
++    */
++   for (;;) {
++      util_dynarray_foreach(&uncompiled->variants,
++                            struct panfrost_compiled_shader *, entry) {
++         if (memcmp(&key, &(*entry)->key, sizeof(key)) == 0) {
++            compiled = *entry;
++            break;
++         }
++      }
++      if (compiled || type != MESA_SHADER_FRAGMENT || !key.fs.nr_inline)
+          break;
+-      }
+-   }
+-
+-   if (!compiled && type == MESA_SHADER_FRAGMENT && key.fs.nr_inline) {
+-      if (uncompiled->inline_variants >= INLINE_MAX_VARIANTS) {
+-         /* Drop specialization once a shader reaches its variant budget. */
++
++      if (uncompiled->inline_variants < uncompiled->inline_limit) {
++         uncompiled->inline_variants++;
++         break;
++      }
++
++      if (!uncompiled->roots_off && uncompiled->inl_nflags < key.fs.nr_inline) {
++         uncompiled->roots_off = true;
++         uncompiled->inline_variants = 0;
++         key.fs.nr_inline = uncompiled->inl_nflags;
++      } else {
+          uncompiled->inline_off = true;
+          key.fs.nr_inline = 0;
+-         memset(key.fs.inline_vals, 0, sizeof(key.fs.inline_vals));
+-         memset(key.fs.inline_off, 0, sizeof(key.fs.inline_off));
+-         util_dynarray_foreach(&uncompiled->variants,
+-                               struct panfrost_compiled_shader, so) {
+-            if (memcmp(&key, &so->key, sizeof(key)) == 0) {
+-               compiled = so;
+-               break;
+-            }
+-         }
+-      } else {
+-         uncompiled->inline_variants++;
+-      }
++      }
++      unsigned n = key.fs.nr_inline;
++      memset(key.fs.inline_vals + n, 0,
++             (MAX_INLINABLE_UNIFORMS - n) * sizeof(uint32_t));
++      memset(key.fs.inline_off + n, 0,
++             (MAX_INLINABLE_UNIFORMS - n) * sizeof(uint16_t));
+    }
+
+    if (compiled == NULL)
+@@ -567,6 +579,8 @@
+
+    if (pan_opt_inline() && nir->info.stage == MESA_SHADER_FRAGMENT) {
+       so->inl_n = nir->info.num_inlinable_uniforms;
++      so->inl_nflags = MIN2(nir->info.num_inlinable_flags, so->inl_n);
++      so->inline_limit = (debug_get_option_g31_mask() & 262144) ? 64 : 8;
+       memcpy(so->inl_off, nir->info.inlinable_uniform_dw_offsets,
+              sizeof(so->inl_off));
+    }
+@@ -698,10 +712,11 @@
+    struct panfrost_uncompiled_shader *cso =
+       (struct panfrost_uncompiled_shader *)so;
+
+-   util_dynarray_foreach(&cso->variants, struct panfrost_compiled_shader, so) {
+-      panfrost_bo_unreference(so->bin.bo);
+-      panfrost_bo_unreference(so->state.bo);
+-      panfrost_bo_unreference(so->linkage.bo);
++   util_dynarray_foreach(&cso->variants,
++                         struct panfrost_compiled_shader *, entry) {
++      panfrost_bo_unreference((*entry)->bin.bo);
++      panfrost_bo_unreference((*entry)->state.bo);
++      panfrost_bo_unreference((*entry)->linkage.bo);
+    }
+
+    if (cso->xfb) {
+@@ -760,7 +775,6 @@
+    struct panfrost_context *ctx = pan_context(pctx);
+    struct panfrost_uncompiled_shader *so = panfrost_alloc_shader(cso->prog);
+    struct panfrost_compiled_shader *v = panfrost_alloc_variant(so);
+-   memset(v, 0, sizeof *v);
+
+    assert(cso->ir_type == PIPE_SHADER_IR_NIR && "TGSI kernels unsupported");
+
+@@ -785,7 +799,8 @@
+    ctx->uncompiled[MESA_SHADER_COMPUTE] = uncompiled;
+
+    ctx->prog[MESA_SHADER_COMPUTE] =
+-      uncompiled ? util_dynarray_begin(&uncompiled->variants) : NULL;
++      uncompiled ? util_dynarray_top(&uncompiled->variants,
++                                     struct panfrost_compiled_shader *) : NULL;
+ }
+
+ static void
+@@ -795,7 +810,7 @@
+    struct panfrost_device *dev = pan_device(pipe->screen);
+    struct panfrost_uncompiled_shader *uncompiled = cso;
+    struct panfrost_compiled_shader *cs =
+-      util_dynarray_begin(&uncompiled->variants);
++      util_dynarray_top(&uncompiled->variants, struct panfrost_compiled_shader *);
+
+    info->max_threads = pan_compute_max_thread_count(&dev->kmod.dev->props,
+                                                     cs->info.work_reg_count);
+--- a/src/compiler/shader_info.h
++++ b/src/compiler/shader_info.h
+@@ -35,7 +35,7 @@
+ #endif
+
+ #define MAX_XFB_BUFFERS        4
+-#define MAX_INLINABLE_UNIFORMS 12
++#define MAX_INLINABLE_UNIFORMS 48
+
+ enum shader_info_hash_type {
+    SHADER_INFO_HASH_TYPE_RAW = 0,
+@@ -221,7 +221,9 @@
+    uint8_t xfb_stride[MAX_XFB_BUFFERS];
+
+    uint16_t inlinable_uniform_dw_offsets[MAX_INLINABLE_UNIFORMS];
+-   uint8_t num_inlinable_uniforms:4;
++   uint8_t num_inlinable_uniforms;
++   /* Prefix found by nir_find_inlinable_uniforms, before driver additions. */
++   uint8_t num_inlinable_flags;
+
+    /* The size of the gl_ClipDistance[] array, if declared. */
+    uint8_t clip_distance_array_size:4;

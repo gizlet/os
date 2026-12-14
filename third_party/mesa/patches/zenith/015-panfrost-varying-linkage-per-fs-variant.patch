@@ -1,0 +1,36 @@
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -425,6 +425,10 @@
+    /* Linked varyings, for non-separable programs */
+    struct pan_linkage linkage;
+
++   /* GPU address of the fragment shader binary the cached linkage was built
++    * for (a fragment shader can have several variants with different inputs) */
++   uint64_t linkage_fs;
++
+    struct pipe_stream_output_info stream_output;
+
+    struct panfrost_shader_key key;
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -2865,6 +2865,11 @@
+    bool prelink =
+       (point_coord_mask == 0) && !vs->info.separable && !fs->info.separable;
+
++   /* The cached linkage is only valid for the fragment shader variant it was
++    * built for: variants of one fragment shader may read different inputs */
++   if (prelink && vs->linkage.bo != NULL && vs->linkage_fs != fs->bin.gpu)
++      prelink = false;
++
+    /* Try to reduce copies */
+    struct pan_linkage _linkage;
+    struct pan_linkage *linkage = prelink ? &vs->linkage : &_linkage;
+@@ -2874,6 +2879,8 @@
+       struct panfrost_pool *pool = prelink ? &ctx->descs : &batch->pool;
+
+       panfrost_bi_emit_varying_descs(pool, vs, fs, point_coord_mask, linkage);
++      if (prelink)
++         vs->linkage_fs = fs->bin.gpu;
+    }
+
+    unsigned present = linkage->present, stride = linkage->stride;

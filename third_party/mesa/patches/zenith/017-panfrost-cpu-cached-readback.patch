@@ -1,0 +1,263 @@
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -120,9 +120,20 @@
+    unsigned num_targets;
+ };
+
++struct pan_readback {
++   struct pipe_resource *texture;
++   void *map;
++   size_t size;
++   int fd;
++   unsigned stride;
++   bool busy;
++   bool unavailable;
++};
++
+ struct panfrost_context {
+    /* Gallium context */
+    struct pipe_context base;
++   struct pan_readback readback;
+
+    /* Context flags */
+    unsigned flags;
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -647,6 +647,7 @@
+
+    u_printf_destroy(&panfrost->printf.ctx);
+    panfrost_bo_unreference(panfrost->printf.bo);
++   panfrost_readback_cleanup(panfrost);
+
+    if (panfrost->writers)
+       _mesa_hash_table_destroy(panfrost->writers, NULL);
+--- a/src/gallium/drivers/panfrost/pan_resource.h
++++ b/src/gallium/drivers/panfrost/pan_resource.h
+@@ -152,6 +152,7 @@
+ void panfrost_resource_screen_destroy(struct pipe_screen *screen);
+
+ void panfrost_resource_context_init(struct pipe_context *pctx);
++void panfrost_readback_cleanup(struct panfrost_context *ctx);
+
+ /* Blitting */
+
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -8,7 +8,13 @@
+  * SPDX-License-Identifier: MIT
+  */
+
++#include <errno.h>
+ #include <fcntl.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
+ #include <xf86drm.h>
+ #include "drm-uapi/drm_fourcc.h"
+
+@@ -1572,6 +1578,174 @@
+            !(rsrc->bo->flags & PAN_BO_SHARED));
+ }
+
++/* Cache one private, linear dma-buf per context. Readback mappings are
++ * synchronous and exclusive. Other maps, including a second concurrent
++ * texture read, must stay on the normal Gallium path.
++ */
++static bool
++pan_readback_sync(int fd, uint64_t phase)
++{
++   struct dma_buf_sync sync = { .flags = phase | DMA_BUF_SYNC_READ };
++   int ret;
++   do {
++      ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
++   return ret == 0;
++}
++
++void
++panfrost_readback_cleanup(struct panfrost_context *ctx)
++{
++   struct pan_readback *rb = &ctx->readback;
++   if (!rb->texture)
++      return;
++
++   if (rb->busy)
++      pan_readback_sync(rb->fd, DMA_BUF_SYNC_END);
++   munmap(rb->map, rb->size);
++   pipe_resource_reference(&rb->texture, NULL);
++   close(rb->fd);
++   rb->busy = false;
++}
++
++static bool
++pan_readback_alloc(struct panfrost_context *ctx, enum pipe_format fmt,
++                   unsigned width, unsigned height)
++{
++   struct pan_readback *rb = &ctx->readback;
++   unsigned stride = ALIGN_POT(width * util_format_get_blocksize(fmt), 64);
++   size_t size = ALIGN_POT((size_t)stride * ALIGN_POT(height, 16), 4096);
++   if (size > 4 * 1024 * 1024)
++      return false;
++
++   panfrost_readback_cleanup(ctx);
++   int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
++   if (heap < 0) {
++      rb->unavailable = errno == ENOENT || errno == EACCES || errno == EPERM;
++      return false;
++   }
++
++   struct dma_heap_allocation_data alloc = {
++      .len = size,
++      .fd_flags = O_RDWR | O_CLOEXEC,
++   };
++   int ret = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &alloc);
++   close(heap);
++   if (ret < 0)
++      return false;
++
++   int fd = alloc.fd;
++   void *map = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
++   if (map == MAP_FAILED) {
++      close(fd);
++      return false;
++   }
++
++   struct pipe_resource tmpl = {
++      .target = PIPE_TEXTURE_2D,
++      .format = fmt,
++      .width0 = width, .height0 = height, .depth0 = 1, .array_size = 1,
++      .bind = PIPE_BIND_LINEAR | PIPE_BIND_RENDER_TARGET,
++   };
++   struct winsys_handle handle = {
++      .type = WINSYS_HANDLE_TYPE_FD,
++      .handle = fd,
++      .modifier = DRM_FORMAT_MOD_LINEAR,
++      .stride = stride,
++   };
++   struct pipe_resource *tex =
++      panfrost_resource_from_handle(ctx->base.screen, &tmpl, &handle, 0);
++   if (!tex || !pan_resource(tex)->plane.base ||
++       pan_resource(tex)->plane.layout.data_size_B > size ||
++       pan_resource(tex)->plane.layout.slices[0].offset_B != 0 ||
++       pan_resource(tex)->plane.layout.slices[0].tiled_or_linear.row_stride_B != stride) {
++      pipe_resource_reference(&tex, NULL);
++      munmap(map, size);
++      close(fd);
++      return false;
++   }
++
++   rb->texture = tex;
++   rb->fd = fd;
++   rb->map = map;
++   rb->size = size;
++   rb->stride = stride;
++   return true;
++}
++
++static void *
++pan_cached_readback(struct panfrost_context *ctx, struct panfrost_transfer *trans)
++{
++   struct pipe_transfer *pt = &trans->base;
++   struct pipe_resource *src = pt->resource;
++   struct panfrost_resource *rsrc = pan_resource(src);
++   struct pipe_screen *screen = ctx->base.screen;
++   const struct panfrost_device *dev = pan_device(screen);
++   struct pan_readback *rb = &ctx->readback;
++   const struct pipe_box *box = &pt->box;
++
++   /* Avoid conversions for sRGB, signed normalized and floating point data.
++    * A blit need not preserve those formats bit for bit.
++    */
++   if (!(pt->usage & PIPE_MAP_READ) ||
++       (pt->usage & ~(PIPE_MAP_READ | PIPE_MAP_ONCE)) ||
++       !panfrost_is_2d(rsrc) || src->nr_samples > 1 ||
++       src->nr_storage_samples > 1 || box->depth != 1 ||
++       box->width <= 0 || box->height <= 0 ||
++       (src->bind & PIPE_BIND_PROTECTED) ||
++       (src->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
++                      PIPE_RESOURCE_FLAG_MAP_COHERENT |
++                      PIPE_RESOURCE_FLAG_ENCRYPTED)) ||
++       dev->debug || panfrost_device_gpu_prod_id(dev) != PAN_PROD_ID(7, 0, 3) ||
++       rb->busy || rb->unavailable || rsrc->separate_stencil ||
++       rsrc->shadow_image || src->format != rsrc->image.props.format)
++      return NULL;
++
++   enum pipe_format fmt = src->format;
++   if (fmt != PIPE_FORMAT_R8G8B8A8_UNORM &&
++       fmt != PIPE_FORMAT_B8G8R8A8_UNORM &&
++       fmt != PIPE_FORMAT_B5G6R5_UNORM)
++      return NULL;
++
++   uint64_t bytes = (uint64_t)box->width * box->height *
++                    util_format_get_blocksize(fmt);
++   if (bytes < 65536 || bytes > 4 * 1024 * 1024 ||
++       debug_get_num_option("PAN_RB_CACHED", 1) != 1 ||
++       !screen->is_format_supported(screen, fmt, PIPE_TEXTURE_2D, 0, 0,
++                                    PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) ||
++       (!BITSET_TEST(rsrc->valid.data, pt->level) &&
++        !panfrost_any_batch_writes_rsrc(ctx, rsrc)))
++      return NULL;
++
++   if (!rb->texture || rb->texture->width0 != (unsigned)box->width ||
++       rb->texture->height0 != (unsigned)box->height || rb->texture->format != fmt) {
++      if (!pan_readback_alloc(ctx, fmt, box->width, box->height))
++         return NULL;
++   }
++
++   rb->busy = true;
++   pipe_resource_reference(&trans->staging.rsrc, rb->texture);
++   trans->staging.box = (struct pipe_box) {
++      .width = box->width, .height = box->height, .depth = 1,
++   };
++   pan_blit_to_staging(&ctx->base, trans);
++   struct panfrost_resource *dst = pan_resource(rb->texture);
++   panfrost_flush_writer(ctx, dst, "Cached texture readback");
++
++   if (!panfrost_bo_wait(dst->bo, INT64_MAX, false) ||
++       !pan_readback_sync(rb->fd, DMA_BUF_SYNC_START)) {
++      rb->busy = false;
++      pipe_resource_reference(&trans->staging.rsrc, NULL);
++      panfrost_readback_cleanup(ctx);
++      rb->unavailable = true;
++      return NULL;
++   }
++
++   pt->stride = rb->stride;
++   pt->layer_stride = rb->stride * box->height;
++   return rb->map;
++}
++
+ static void *
+ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+                  unsigned level,
+@@ -1611,6 +1785,12 @@
+
+    if (usage & PIPE_MAP_WRITE)
+       rsrc->constant_stencil = false;
++
++   if (resource->target != PIPE_BUFFER) {
++      void *cached = pan_cached_readback(ctx, transfer);
++      if (cached)
++         return cached;
++   }
+
+    /* We don't have s/w routines for AFBC/AFRC, so use a staging texture */
+    if (drm_is_afbc(rsrc->modifier) ||
+@@ -2401,7 +2581,15 @@
+          }
+       }
+
++      if (trans->staging.rsrc == ctx->readback.texture) {
++         struct pan_readback *rb = &ctx->readback;
++         rb->busy = false;
++         if (!pan_readback_sync(rb->fd, DMA_BUF_SYNC_END)) {
++            rb->unavailable = true;
++            panfrost_readback_cleanup(ctx);
++         }
++      }
+       pipe_resource_reference(&trans->staging.rsrc, NULL);
+    }
+
+    /* Tiling will occur in software from a staging cpu buffer */

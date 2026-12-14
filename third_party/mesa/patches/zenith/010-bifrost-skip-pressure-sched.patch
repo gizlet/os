@@ -1,0 +1,26 @@
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -5,6 +5,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+
++#include "util/g31_options.h"
+ #include "compiler/nir/nir_builder.h"
+ #include "panfrost/compiler/pan_compiler.h"
+ #include "util/u_qsort.h"
+@@ -4574,7 +4575,14 @@
+
+    bi_iterator_schedule(ctx);
+
+-   if (likely(!(bifrost_debug & BIFROST_DBG_NOPSCHED))) {
++   bool skip_psched = false;
++   if ((debug_get_option_g31_mask() & 256) && ctx->arch >= 7 &&
++       ctx->arch <= 8 && !ctx->inputs->is_blend) {
++      bi_compute_liveness_ssa(ctx);
++      skip_psched = bi_calc_register_demand(ctx) > 40;
++   }
++
++   if (likely(!(bifrost_debug & BIFROST_DBG_NOPSCHED)) && !skip_psched) {
+       bi_pressure_schedule(ctx);
+       bi_validate(ctx, "Pre-RA scheduling");
+    }

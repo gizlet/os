@@ -1,0 +1,51 @@
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1593,7 +1593,15 @@
+        rsrc->modifier != DRM_FORMAT_MOD_LINEAR)
+       return NULL;
+
+-   struct panfrost_transfer *transfer = rzalloc(pctx, struct panfrost_transfer);
++   /* A glthread upload can map a fresh buffer on the application thread.
++    * Avoid context allocations, BO replacement and batch inspection. */
++   const bool threaded = resource->target == PIPE_BUFFER &&
++                         (usage & PIPE_MAP_UNSYNCHRONIZED) &&
++                         pctx->screen->caps.map_unsynchronized_thread_safe;
++   struct panfrost_transfer *transfer =
++      rzalloc(threaded ? NULL : pctx, struct panfrost_transfer);
++   if (!transfer)
++      return NULL;
+    transfer->base.level = level;
+    transfer->base.usage = usage;
+    transfer->base.box = *box;
+@@ -1648,8 +1656,12 @@
+    bool already_mapped = bo->ptr.cpu != NULL;
+
+    /* If we haven't already mmaped, now's the time */
+-   if (panfrost_bo_mmap(bo))
++   if (panfrost_bo_mmap(bo)) {
++      pipe_resource_reference(&transfer->base.resource, NULL);
++      ralloc_free(transfer);
++      *out_transfer = NULL;
+       return NULL;
++   }
+
+    if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC)) {
+       pandecode_inject_mmap(dev->decode_ctx, bo->ptr.gpu, bo->ptr.cpu,
+@@ -1657,7 +1669,7 @@
+    }
+
+    /* Upgrade writes to uninitialized ranges to UNSYNCHRONIZED */
+-   if ((usage & PIPE_MAP_WRITE) && resource->target == PIPE_BUFFER &&
++   if (!threaded && (usage & PIPE_MAP_WRITE) && resource->target == PIPE_BUFFER &&
+        !util_ranges_intersect(&rsrc->valid_buffer_range, box->x,
+                               box->x + box->width)) {
+
+@@ -1671,7 +1683,7 @@
+       usage |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+    }
+
+-   bool create_new_bo = usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE;
++   bool create_new_bo = !threaded && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
+    bool copy_resource = false;
+
+    if (!(usage & PIPE_MAP_UNSYNCHRONIZED) &&

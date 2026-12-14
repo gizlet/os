@@ -1,0 +1,300 @@
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -35,6 +35,13 @@
+ #include "midgard/midgard_compile.h"
+
+ #include "pan_csf.h"
++#include "util/g31_options.h"
++
++static inline bool
++pan_opt_inline(void)
++{
++   return (debug_get_option_g31_mask() & 32);
++}
+
+ #define SET_BIT(lval, bit, cond)                                               \
+    if (cond)                                                                   \
+@@ -125,6 +132,12 @@
+
+    /* Per shader stage dirty state */
+    enum pan_dirty_shader dirty_shader[MESA_SHADER_STAGES];
++
++   /* Constants belong to a single bound shader. */
++   uint8_t inline_n[MESA_SHADER_STAGES];
++   uint32_t inline_vals[MESA_SHADER_STAGES][MAX_INLINABLE_UNIFORMS];
++   const void *inline_for[MESA_SHADER_STAGES];
++   bool inline_invalid;
+
+    /* Unowned pools, so manage yourself. */
+    struct panfrost_pool descs, shaders;
+@@ -366,6 +379,11 @@
+
+    bool line_smooth;
+
++   /* Include both offsets and values in the variant key. */
++   uint8_t nr_inline;
++   uint32_t inline_vals[MAX_INLINABLE_UNIFORMS];
++   uint16_t inline_off[MAX_INLINABLE_UNIFORMS];
++
+    /* The VS varying layout determines how the FS is compiled (LD_VAR vs
+     * LD_VAR_BUF and byte offsets). Include the full layout in the key so
+     * the disk cache and in-memory variant cache correctly distinguish FS
+@@ -447,6 +465,12 @@
+
+    /* If gl_FragColor was lowered, we need to optimize the stores later */
+    bool fragcolor_lowered;
++
++   /* Bounded fragment specialization, protected by the variant lock. */
++   uint8_t inline_variants;
++   bool inline_off;
++   uint8_t inl_n;
++   uint16_t inl_off[MAX_INLINABLE_UNIFORMS];
+ };
+
+ /* The binary artefacts of compiling a shader. This differs from
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -347,6 +347,14 @@
+    struct panfrost_context *ctx = pan_context(pctx);
+    struct panfrost_constant_buffer *pbuf = &ctx->constant_buffer[shader];
+
++   /* UBO 0 changes invalidate the values. Defer fallback until draw in case
++    * the state tracker immediately supplies another set of constants.
++    */
++   if (shader == MESA_SHADER_FRAGMENT && !index && ctx->inline_for[shader]) {
++      ctx->inline_for[shader] = NULL;
++      ctx->inline_invalid = true;
++   }
++
+    util_copy_constant_buffer(&pbuf->cb[index], buf);
+
+    unsigned mask = (1 << index);
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
+@@ -165,6 +165,12 @@
+    uint64_t driver_flags = screen->dev.debug;
+    driver_flags |= ((uint64_t)(midgard_debug | bifrost_debug) << 32);
+
++   /* Keep application NIR metadata and driver binaries separate by option
++    * set. Debug flag bits are reserved by the architecture compilers.
++    */
++   snprintf(timestamp + 40, sizeof(timestamp) - 40, "-%08x",
++            (unsigned)debug_get_option_g31_mask());
++
+    screen->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+ #endif
+ }
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -658,6 +658,30 @@
+    caps->max_variable_threads_per_block = 1024; // TODO
+ }
+
++/* Analyze a copy. The state tracker uses the offsets to upload the values. */
++static void
++panfrost_finalize_nir_inline(struct pipe_screen *pscreen, struct nir_shader *nir,
++                             bool optimize)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT)
++      return;
++
++   nir_shader *c = nir_shader_clone(NULL, nir);
++   if (!c)
++      return;
++   NIR_PASS(_, c, nir_lower_alu_to_scalar, NULL, NULL);
++   NIR_PASS(_, c, nir_opt_copy_prop);
++   NIR_PASS(_, c, nir_opt_algebraic);
++   NIR_PASS(_, c, nir_opt_constant_folding);
++   nir_find_inlinable_uniforms(c);
++
++   nir->info.num_inlinable_uniforms = c->info.num_inlinable_uniforms;
++   memcpy(nir->info.inlinable_uniform_dw_offsets,
++          c->info.inlinable_uniform_dw_offsets,
++          sizeof(nir->info.inlinable_uniform_dw_offsets));
++   ralloc_free(c);
++}
++
+ static void
+ panfrost_init_screen_caps(struct panfrost_screen *screen)
+ {
+@@ -666,6 +690,7 @@
+    u_init_pipe_screen_caps(&screen->base, 1);
+
+    caps->vendor_id = ARM_VENDOR_ID;
++   caps->call_finalize_nir_in_linker = pan_opt_inline();
+
+    struct panfrost_device *dev = &screen->dev;
+
+@@ -1109,6 +1134,8 @@
+    screen->base.destroy = panfrost_destroy_screen;
+
+    screen->base.get_screen_fd = panfrost_get_screen_fd;
++   if (pan_opt_inline())
++      screen->base.finalize_nir = panfrost_finalize_nir_inline;
+    screen->base.get_name = panfrost_get_name;
+    screen->base.get_vendor = panfrost_get_vendor;
+    screen->base.get_device_vendor = panfrost_get_device_vendor;
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -21,6 +21,8 @@
+ #include "compiler/bifrost/bifrost_compile.h"
+ #include "shader_enums.h"
+
++#define INLINE_MAX_VARIANTS 8
++
+ static struct panfrost_uncompiled_shader *
+ panfrost_alloc_shader(const nir_shader *nir)
+ {
+@@ -103,6 +105,21 @@
+    struct panfrost_device *dev = pan_device(&screen->base);
+
+    nir_shader *s = nir_shader_clone(NULL, ir);
++
++   if (s->info.stage == MESA_SHADER_FRAGMENT && key->fs.nr_inline) {
++      NIR_PASS(_, s, nir_inline_uniforms, key->fs.nr_inline,
++               key->fs.inline_vals, key->fs.inline_off);
++
++      bool inl_progress;
++      do {
++         inl_progress = false;
++         NIR_PASS(inl_progress, s, nir_opt_constant_folding);
++         NIR_PASS(inl_progress, s, nir_opt_algebraic);
++         NIR_PASS(inl_progress, s, nir_opt_if, 0);
++         NIR_PASS(inl_progress, s, nir_opt_dead_cf);
++         NIR_PASS(inl_progress, s, nir_opt_dce);
++      } while (inl_progress);
++   }
+
+    /* While graphics shaders are preprocessed at CSO create time, compute
+     * kernels are not preprocessed until they're cloned since the driver does
+@@ -311,6 +328,16 @@
+ {
+    const nir_shader *nir = uncompiled->nir;
+
++   if (!uncompiled->inline_off && uncompiled->inl_n &&
++       ctx->inline_for[MESA_SHADER_FRAGMENT] == uncompiled &&
++       ctx->inline_n[MESA_SHADER_FRAGMENT] == uncompiled->inl_n) {
++      key->nr_inline = uncompiled->inl_n;
++      memcpy(key->inline_vals, ctx->inline_vals[MESA_SHADER_FRAGMENT],
++             key->nr_inline * sizeof(uint32_t));
++      memcpy(key->inline_off, uncompiled->inl_off,
++             key->nr_inline * sizeof(uint16_t));
++   }
++
+    struct panfrost_device *dev = pan_device(ctx->base.screen);
+    struct pipe_framebuffer_state *fb = &ctx->pipe_framebuffer;
+    struct pipe_rasterizer_state *rast = (void *)ctx->rasterizer;
+@@ -398,6 +425,9 @@
+    struct panfrost_context *ctx = pan_context(pctx);
+    ctx->uncompiled[type] = hwcso;
+    ctx->prog[type] = NULL;
++   ctx->inline_for[type] = NULL;
++   if (type == MESA_SHADER_FRAGMENT)
++      ctx->inline_invalid = false;
+
+    ctx->dirty |= PAN_DIRTY_TLS_SIZE;
+    ctx->dirty_shader[type] |= PAN_DIRTY_STAGE_SHADER;
+@@ -437,6 +467,25 @@
+       if (memcmp(&key, &so->key, sizeof(key)) == 0) {
+          compiled = so;
+          break;
++      }
++   }
++
++   if (!compiled && type == MESA_SHADER_FRAGMENT && key.fs.nr_inline) {
++      if (uncompiled->inline_variants >= INLINE_MAX_VARIANTS) {
++         /* Drop specialization once a shader reaches its variant budget. */
++         uncompiled->inline_off = true;
++         key.fs.nr_inline = 0;
++         memset(key.fs.inline_vals, 0, sizeof(key.fs.inline_vals));
++         memset(key.fs.inline_off, 0, sizeof(key.fs.inline_off));
++         util_dynarray_foreach(&uncompiled->variants,
++                               struct panfrost_compiled_shader, so) {
++            if (memcmp(&key, &so->key, sizeof(key)) == 0) {
++               compiled = so;
++               break;
++            }
++         }
++      } else {
++         uncompiled->inline_variants++;
+       }
+    }
+
+@@ -515,6 +564,12 @@
+
+    so->stream_output = cso->stream_output;
+    so->nir = nir;
++
++   if (pan_opt_inline() && nir->info.stage == MESA_SHADER_FRAGMENT) {
++      so->inl_n = nir->info.num_inlinable_uniforms;
++      memcpy(so->inl_off, nir->info.inlinable_uniform_dw_offsets,
++             sizeof(so->inl_off));
++   }
+
+    /* PLS lowering is not taken care of by glsl_to_nir(), so do it here. */
+    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+@@ -749,9 +804,36 @@
+    info->preferred_simd_size = info->simd_sizes;
+ }
+
++static void
++panfrost_set_inlinable_constants(struct pipe_context *pctx,
++                                 mesa_shader_stage stage, uint num_values,
++                                 uint32_t *values)
++{
++   struct panfrost_context *ctx = pan_context(pctx);
++
++   if (stage != MESA_SHADER_FRAGMENT ||
++       !ctx->uncompiled[stage] || num_values > MAX_INLINABLE_UNIFORMS)
++      return;
++
++   if (ctx->inline_for[stage] == ctx->uncompiled[stage] &&
++       ctx->inline_n[stage] == num_values &&
++       !memcmp(ctx->inline_vals[stage], values, num_values * sizeof(uint32_t)))
++      return;
++
++   ctx->inline_invalid = false;
++   ctx->inline_for[stage] = ctx->uncompiled[stage];
++   ctx->inline_n[stage] = num_values;
++   memcpy(ctx->inline_vals[stage], values, num_values * sizeof(uint32_t));
++
++   ctx->dirty |= PAN_DIRTY_TLS_SIZE;
++   ctx->dirty_shader[stage] |= PAN_DIRTY_STAGE_SHADER;
++   panfrost_update_shader_variant(ctx, stage);
++}
++
+ void
+ panfrost_shader_context_init(struct pipe_context *pctx)
+ {
++   pctx->set_inlinable_constants = panfrost_set_inlinable_constants;
+    pctx->create_vs_state = panfrost_create_shader_state;
+    pctx->delete_vs_state = panfrost_delete_shader_state;
+    pctx->bind_vs_state = panfrost_bind_vs_state;
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3362,8 +3362,13 @@
+
+    ctx->active_prim = info->mode;
+
+-   if ((ctx->dirty & PAN_DIRTY_RASTERIZER) ||
++   if (ctx->inline_invalid || (ctx->dirty & PAN_DIRTY_RASTERIZER) ||
+        (prev_prim != new_prim)) {
++      if (ctx->inline_invalid) {
++         ctx->inline_invalid = false;
++         ctx->dirty |= PAN_DIRTY_TLS_SIZE;
++         ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
++      }
+       panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
+    }
+ }
+--- a/src/compiler/shader_info.h
++++ b/src/compiler/shader_info.h
+@@ -35,7 +35,7 @@
+ #endif
+
+ #define MAX_XFB_BUFFERS        4
+-#define MAX_INLINABLE_UNIFORMS 4
++#define MAX_INLINABLE_UNIFORMS 12
+
+ enum shader_info_hash_type {
+    SHADER_INFO_HASH_TYPE_RAW = 0,
