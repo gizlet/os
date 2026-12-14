@@ -16,7 +16,7 @@ case "$2" in
         patch -d src -p1 --batch --fuzz=0 < /in/g31-size.patch
         optimization=s
         ;;
-    game) optimization=3 ;;
+    o3) optimization=3 ;;
     *) echo "Unknown G31 build profile: $2" >&2; exit 1 ;;
 esac
 meson setup build src --prefix=/usr --libdir=lib --buildtype=release \
@@ -29,7 +29,7 @@ meson setup build src --prefix=/usr --libdir=lib --buildtype=release \
     tail -60 configure.log >&2
     exit 1
 }
-if [ "$2" = game ]; then
+if [ "$2" = o3 ]; then
     # Detect per-target overrides, including options appended after Meson's.
     python3 -I - <<'PY'
 import json, re, shlex

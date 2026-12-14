@@ -19,11 +19,12 @@ g31_driver(
     visibility = ["//runtime:__pkg__"],
 )
 
-# Private, app-local build. It is never pulled into the initial card image.
+# For expanded storage. The initial card image has no dependency on this target.
 g31_driver(
-    name = "g31-game",
-    profile = "game",
+    name = "g31-o3",
+    profile = "o3",
     tags = ["manual"],
+    visibility = ["//runtime:__pkg__"],
 )
 
 # Run with --define=gizlet_g31=1. Keep ordinary CI on the default runtime.
@@ -32,5 +33,20 @@ vm_test(
     src = "image_test.sh",
     data = ["//runtime:gizlet-runtime-1"],
     guest_args = ["$(rootpath //runtime:gizlet-runtime-1)"],
+    tags = ["manual"],
+)
+
+# Verify the O3 Runtime on its own, without the first-boot ext4 size limit.
+vm_test(
+    name = "runtime_o3_test",
+    src = "runtime_o3_test.sh",
+    data = [
+        ":g31-o3",
+        "//runtime:gizlet-runtime-1-g31-o3",
+    ],
+    guest_args = [
+        "$(rootpath :g31-o3)",
+        "$(rootpath //runtime:gizlet-runtime-1-g31-o3)",
+    ],
     tags = ["manual"],
 )

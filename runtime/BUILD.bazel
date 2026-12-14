@@ -201,30 +201,48 @@ filegroup(
 # The card carries it as /data/device/runtime/1.sqfs on the data partition,
 # mounted at /data/device/runtime/1 at boot; programs start through
 # bin/gizlet-run.
+_RUNTIME_1_LIBRARIES = [
+    ":ffmpeg",
+    ":jpeg8",
+    ":raylib",
+    ":raylib62",
+    ":sdl2",
+    "@pdfium//:libpdfium.so",
+]
+
+_RUNTIME_1_NOTICES = {
+    ":ffmpeg-copyright": "ffmpeg",
+    ":jpeg8-copyright": "libjpeg-turbo8",
+    ":raylib-copyright": "raylib-6.0",
+    ":raylib62-copyright": "raylib-6.2",
+    ":sdl2-copyright": "sdl2",
+    "@pdfium//:copyright": "pdfium",
+}
+
 gizlet_runtime(
     name = "gizlet-runtime-1",
     g31_driver = select({
         ":with_g31": "//runtime/panfrost:g31",
         "//conditions:default": None,
     }),
+    out = "gizlet-runtime-1.sqfs",
     debs = "@debian_forky_arm64_runtime//:debs",
     font_inputs = "@gizlet_font_sources//:inputs",
-    libraries = [
-        ":ffmpeg",
-        ":jpeg8",
-        ":raylib",
-        ":raylib62",
-        ":sdl2",
-        "@pdfium//:libpdfium.so",
-    ],
-    notices = {
-        ":ffmpeg-copyright": "ffmpeg",
-        ":jpeg8-copyright": "libjpeg-turbo8",
-        ":raylib-copyright": "raylib-6.0",
-        ":raylib62-copyright": "raylib-6.2",
-        ":sdl2-copyright": "sdl2",
-        "@pdfium//:copyright": "pdfium",
-    },
-    out = "gizlet-runtime-1.sqfs",
+    libraries = _RUNTIME_1_LIBRARIES,
+    notices = _RUNTIME_1_NOTICES,
+    standalone_debs = "@debian_forky_arm64_runtime//:standalone_debs",
+)
+
+# Standalone Runtime 1 for local reloads on an expanded data partition.
+# Keep the fixed 128 MiB initial image and signed release inputs unchanged.
+gizlet_runtime(
+    name = "gizlet-runtime-1-g31-o3",
+    g31_driver = "//runtime/panfrost:g31-o3",
+    out = "gizlet-runtime-1-g31-o3.sqfs",
+    tags = ["manual"],
+    debs = "@debian_forky_arm64_runtime//:debs",
+    font_inputs = "@gizlet_font_sources//:inputs",
+    libraries = _RUNTIME_1_LIBRARIES,
+    notices = _RUNTIME_1_NOTICES,
     standalone_debs = "@debian_forky_arm64_runtime//:standalone_debs",
 )

@@ -28,7 +28,7 @@ def _g31_driver_impl(ctx):
 g31_driver = rule(
     implementation = _g31_driver_impl,
     attrs = KRUN_ATTRS | {
-        "profile": attr.string(mandatory = True, values = ["image", "game"]),
+        "profile": attr.string(mandatory = True, values = ["image", "o3"]),
         "_archive": attr.label(default = Label("@mesa//:mesa-26.2.8.tar.xz"), allow_single_file = True),
         "_patch": attr.label(default = Label(":g31-batch.patch"), allow_single_file = True),
         "_size_patch": attr.label(default = Label(":g31-size.patch"), allow_single_file = True),
