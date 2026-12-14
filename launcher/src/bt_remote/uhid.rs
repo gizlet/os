@@ -8,10 +8,12 @@ use super::keymap::PhysicalButton;
 use std::collections::BTreeSet;
 use std::io;
 
-pub const REPORT_DESCRIPTOR: [u8; 55] = [
+// Linux hid-input maps individual D-pad usages to fixed directions even on
+// release. A single nullable hat makes the all-zero idle report unambiguous.
+pub const REPORT_DESCRIPTOR: [u8; 49] = [
     0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, // Generic Desktop · Application (Game Pad)
-    0x05, 0x01, 0x09, 0x90, 0x09, 0x91, 0x09, 0x92, 0x09, 0x93, // D-pad Up/Down/Right/Left
-    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x04, 0x81, 0x02, // 4 bits Data,Var,Abs
+    0x05, 0x01, 0x09, 0x39, 0x15, 0x01, 0x25, 0x08, // Hat Switch, logical 1..8
+    0x75, 0x04, 0x95, 0x01, 0x81, 0x42, // 4 bits Data,Var,Abs,Null State
     0x75, 0x04, 0x95, 0x01, 0x81, 0x03, // 4 bits constant padding
     0x05, 0x09, 0x19, 0x01, 0x29, 0x0F, // Usage Page Button: 1..15 (0x130..0x13e)
     0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x0F, 0x81, 0x02, // 15 bits Data,Var,Abs
@@ -20,19 +22,20 @@ pub const REPORT_DESCRIPTOR: [u8; 55] = [
 ];
 
 pub const REPORT_BYTES: usize = 3;
+const IDLE_REPORT: [u8; REPORT_BYTES] = [0; REPORT_BYTES];
 
 /// Encodes active physical buttons into a 3-byte HID report matching `REPORT_DESCRIPTOR`:
-/// - `byte[0]`: D-Pad Up/Down/Right/Left bits 0..3
-/// - `byte[1..2]`: Button 1..15 (`BTN_SOUTH`..`BTN_THUMBR`) little-endian bitmask
+/// - `byte[0]`: low nibble is the hat (0 centered, 1 up through 8 up-left clockwise)
+/// - `byte[1..=2]`: Button 1..15 (`BTN_SOUTH`..`BTN_THUMBR`) little-endian bitmask
 pub fn encode_report(pressed: &BTreeSet<PhysicalButton>) -> [u8; REPORT_BYTES] {
-    let mut dpad = 0u8;
+    let (mut x, mut y) = (0, 0);
     let mut btns = 0u16;
     for &b in pressed {
         match b {
-            PhysicalButton::DpadUp => dpad |= 1 << 0,
-            PhysicalButton::DpadDown => dpad |= 1 << 1,
-            PhysicalButton::DpadRight => dpad |= 1 << 2,
-            PhysicalButton::DpadLeft => dpad |= 1 << 3,
+            PhysicalButton::DpadUp => y -= 1,
+            PhysicalButton::DpadDown => y += 1,
+            PhysicalButton::DpadRight => x += 1,
+            PhysicalButton::DpadLeft => x -= 1,
             PhysicalButton::South => btns |= 1 << 0,
             PhysicalButton::East => btns |= 1 << 1,
             PhysicalButton::North => btns |= 1 << 3,
@@ -48,8 +51,20 @@ pub fn encode_report(pressed: &BTreeSet<PhysicalButton>) -> [u8; REPORT_BYTES] {
             PhysicalButton::ThumbR => btns |= 1 << 14,
         }
     }
+    let hat = match (x, y) {
+        (0, 0) => 0,
+        (0, -1) => 1,
+        (1, -1) => 2,
+        (1, 0) => 3,
+        (1, 1) => 4,
+        (0, 1) => 5,
+        (-1, 1) => 6,
+        (-1, 0) => 7,
+        (-1, -1) => 8,
+        _ => unreachable!("each direction occurs at most once in the set"),
+    };
     let b_le = btns.to_le_bytes();
-    [dpad, b_le[0], b_le[1]]
+    [hat, b_le[0], b_le[1]]
 }
 
 #[cfg(target_os = "linux")]
@@ -150,8 +165,11 @@ mod linux_impl {
             let create_ev = encode_create2_event();
             file.write_all(&create_ev)?;
             // Emit initial all-zero report so evdev listeners immediately see clean idle state.
-            let mut dev = Self { file, last_report: [0; REPORT_BYTES] };
-            let _ = dev.send_raw(&[0; REPORT_BYTES]);
+            let mut dev = Self {
+                file,
+                last_report: IDLE_REPORT,
+            };
+            let _ = dev.send_raw(&IDLE_REPORT);
             Ok(dev)
         }
 
@@ -166,9 +184,8 @@ mod linux_impl {
         }
 
         pub fn clear(&mut self) -> io::Result<()> {
-            let zero = [0; REPORT_BYTES];
-            let res = self.send_raw(&zero);
-            self.last_report = zero;
+            let res = self.send_raw(&IDLE_REPORT);
+            self.last_report = IDLE_REPORT;
             res
         }
 
@@ -197,7 +214,9 @@ mod fallback_impl {
 
     impl UhidGamepad {
         pub fn create() -> io::Result<Self> {
-            Ok(Self { last_report: [0; REPORT_BYTES] })
+            Ok(Self {
+                last_report: IDLE_REPORT,
+            })
         }
 
         pub fn send_report(&mut self, pressed: &BTreeSet<PhysicalButton>) -> io::Result<()> {
@@ -206,7 +225,7 @@ mod fallback_impl {
         }
 
         pub fn clear(&mut self) -> io::Result<()> {
-            self.last_report = [0; REPORT_BYTES];
+            self.last_report = IDLE_REPORT;
             Ok(())
         }
     }
@@ -258,15 +277,63 @@ mod tests {
     }
 
     #[test]
-    fn encodes_dpad_buttons_and_btn_mode_bits() {
-        let mut held = BTreeSet::new();
-        held.insert(PhysicalButton::DpadUp);
-        held.insert(PhysicalButton::East);
-        held.insert(PhysicalButton::Mode);
-        assert_eq!(encode_report(&held), [0b0001, 0b0000_0010, 0b0001_0000]);
+    fn descriptor_declares_a_nullable_hat_before_the_buttons() {
+        // A zero report must be outside the logical range, including at device creation.
+        assert_eq!(
+            &REPORT_DESCRIPTOR[6..42],
+            &[
+                0x05, 0x01, 0x09, 0x39, // Generic Desktop, Hat Switch
+                0x15, 1, 0x25, 8, // logical 1..8
+                0x75, 4, 0x95, 1, 0x81, 0x42, // one 4-bit absolute input with Null State
+                0x75, 4, 0x95, 1, 0x81, 0x03, // pad to the next byte
+                0x05, 9, 0x19, 1, 0x29, 15, // buttons 1..15
+                0x15, 0, 0x25, 1, // reset logical range to 0..1
+                0x75, 1, 0x95, 15, 0x81, 0x02, // fifteen 1-bit inputs
+            ]
+        );
+    }
 
-        held.clear();
-        assert_eq!(encode_report(&held), [0, 0, 0]);
+    #[test]
+    fn hat_centers_at_idle_and_on_release_for_every_dpad_combination() {
+        use PhysicalButton::*;
+        let mut held = BTreeSet::new();
+        assert_eq!(IDLE_REPORT, [0, 0, 0]);
+        assert_eq!(encode_report(&held), IDLE_REPORT);
+        assert_eq!(&encode_input2_event(&IDLE_REPORT)[6..9], &[0, 0, 0]);
+        for (keys, hat) in [
+            (&[DpadUp][..], 1),
+            (&[DpadUp, DpadRight], 2),
+            (&[DpadRight], 3),
+            (&[DpadDown, DpadRight], 4),
+            (&[DpadDown], 5),
+            (&[DpadDown, DpadLeft], 6),
+            (&[DpadLeft], 7),
+            (&[DpadUp, DpadLeft], 8),
+            // Opposites cancel only their own axis.
+            (&[DpadUp, DpadDown], 0),
+            (&[DpadLeft, DpadRight], 0),
+            (&[DpadUp, DpadDown, DpadRight], 3),
+            (&[DpadUp, DpadDown, DpadLeft], 7),
+            (&[DpadLeft, DpadRight, DpadUp], 1),
+            (&[DpadLeft, DpadRight, DpadDown], 5),
+            (&[DpadUp, DpadDown, DpadLeft, DpadRight], 0),
+        ] {
+            held.extend(keys);
+            assert_eq!(encode_report(&held), [hat, 0, 0], "{held:?}");
+            held.clear();
+            assert_eq!(encode_report(&held), IDLE_REPORT);
+        }
+    }
+
+    #[test]
+    fn releasing_directions_preserves_button_bits() {
+        use PhysicalButton::*;
+        let mut held = BTreeSet::from([DpadUp, DpadLeft, East, Mode]);
+        assert_eq!(encode_report(&held), [8, 0x02, 0x10]);
+        held.remove(&DpadUp);
+        assert_eq!(encode_report(&held), [7, 0x02, 0x10]);
+        held.remove(&DpadLeft);
+        assert_eq!(encode_report(&held), [0, 0x02, 0x10]);
     }
 
     #[test]
