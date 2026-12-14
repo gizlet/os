@@ -3368,14 +3368,18 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         expect_lines(
             console,
             "libdir=/data/device/runtime/1/lib; "
-            "for so in libjpeg.so.62 libjpeg.so.8 libpng16.so.16 libfreetype.so.6; do "
+            "for so in libjpeg.so.62 libjpeg.so.8 libpng16.so.16 libfreetype.so.6 "
+            "libOpenGL.so.0 libopenal.so.1 libopenal.so; do "
             "\"$libdir/ld-linux-aarch64.so.1\" --inhibit-cache --library-path \"$libdir\" "
-            "--list \"$libdir/$so\" > /tmp/images.ldd && "
-            "! grep '=>' /tmp/images.ldd | grep -v \"=> $libdir/\" || break; echo \"loaded $so\"; done",
+            "--list \"$libdir/$so\" > /tmp/shared.ldd && "
+            "! grep '=>' /tmp/shared.ldd | grep -v \"=> $libdir/\" || break; echo \"loaded $so\"; done",
             b"loaded libjpeg.so.62",
             b"loaded libjpeg.so.8",
             b"loaded libpng16.so.16",
             b"loaded libfreetype.so.6",
+            b"loaded libOpenGL.so.0",
+            b"loaded libopenal.so.1",
+            b"loaded libopenal.so",
         )
         check_apps(console)
         check_system_ui(console)

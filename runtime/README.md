@@ -8,6 +8,8 @@ Runtime 1 exposes `libpng16.so.16`, `libfreetype.so.6` and both JPEG ABIs. Debia
 
 Earlier Runtime 1 images lack these four libraries. Packages that still support those images need to keep their own fallback copies until the new system runtime is available on the target device.
 
+Runtime 1 also provides GLVND's `libOpenGL.so.0` and OpenAL Soft's `libopenal.so.1`. The relative `libopenal.so` alias supports dynamic loading by LWJGL 2. Desktop GLX and X11 dependencies stay in the relevant extension. Apps using HRTF or decoder presets can include `$GIZLET_RUNTIME_1/share` in `XDG_DATA_DIRS` to find `openal/hrtf` and `openal/presets`. Devices with an earlier Runtime 1 need a system update before installing packages that depend on these additions.
+
 The runtime carries PDFium from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) `chromium/8193`, built without V8 and XFA. The Launcher's CLI loads it to print. Its license and those of the libraries built into it are in `share/doc/pdfium/copyright`. [Manifest](../third_party/pdfium/repositories.bzl)
 
 The runtime provides two raylib shared libraries side by side, both built for DRM with OpenGL ES 3.0 through EGL and GBM, presenting frames by flipping scanout buffers (`SUPPORT_DRM_CACHE`, `8 × 4096` render batch). Beyond raylib's default image formats, both load JPEG (`SUPPORT_FILEFORMAT_JPG`), the usual format of album covers:
@@ -31,6 +33,7 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 | `bin/gizlet-run` | Runs a program with the runtime's loader, libraries, EGL/DRI/GBM/Vulkan drivers (`VK_DRIVER_FILES`), OpenSSL modules and writable cache directories (`XDG_CACHE_HOME`, `MESA_SHADER_CACHE_DIR`, per-runtime `GST_REGISTRY_1_0`) |
 | `bin/gizlet-gl-info` | Prints the OpenGL ES renderer and checks an off-screen render |
 | `bin/gizlet-vk-info` | Enumerates Vulkan physical devices and reports `VK_KHR_display` / `VK_KHR_swapchain` support |
+| `share/openal/` | OpenAL Soft HRTF, presets and sample configuration |
 | `release-tag` | The Git release tag, present in published Runtime images |
 
 Fresh cards include the runtime built with the image. The card writer's `--update` mode preserves the existing runtime on the data partition.
