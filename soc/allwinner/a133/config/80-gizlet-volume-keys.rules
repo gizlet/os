@@ -1,2 +1,2 @@
+ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="gpio-keys-vol", SYMLINK+="input/gizlet-volume-keys"
 ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*lradc*", SYMLINK+="input/gizlet-volume-keys"
-ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="gpio-keys", SYMLINK+="input/gizlet-volume-keys"

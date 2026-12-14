@@ -389,6 +389,11 @@ fn find_active_volume_service_from_units(output: &str) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn find_gpio_volume_keys_node() -> Option<String> {
+    if let Ok(resolved) = fs::canonicalize("/dev/input/gizlet-volume-keys") {
+        if let Some(path) = resolved.to_str() {
+            return Some(path.to_string());
+        }
+    }
     for entry in fs::read_dir("/sys/class/input").ok()?.flatten() {
         let fname = entry.file_name();
         let Some(ev_name) = fname.to_str() else { continue };
@@ -398,7 +403,7 @@ fn find_gpio_volume_keys_node() -> Option<String> {
         let Ok(dev_name) = fs::read_to_string(entry.path().join("device/name")) else {
             continue;
         };
-        if dev_name.trim() == "gpio-keys-vol" {
+        if matches!(dev_name.trim(), "gpio-keys-vol" | "gpio-keys-volume") {
             return Some(format!("/dev/input/{ev_name}"));
         }
     }

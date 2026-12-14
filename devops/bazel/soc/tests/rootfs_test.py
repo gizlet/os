@@ -578,6 +578,10 @@ def main():
         power = (units / "gizlet-power.service.d/r36s.conf").read_text()
         assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in power, "R36S charger quirk"
         assert "GIZLET_POWER_CRITICAL_UV=3260000" in power, "R36S critical battery voltage failsafe"
+    elif soc_profile == "allwinner-h700":
+        assert 'ATTRS{name}=="gpio-keys-volume"' in rule, "H700 volume keys rule must match gpio-keys-volume"
+    elif soc_profile == "allwinner-a133":
+        assert 'ATTRS{name}=="gpio-keys-vol"' in rule, "A133 volume keys rule must match gpio-keys-vol"
     assert (root / "usr/lib/systemd/logind.conf.d/gizlet.conf").is_file(), "gizlet-power handles the power key"
     rate = (root / "usr/lib/tmpfiles.d/gizlet-cpufreq.conf").read_text()
     assert "w /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us - - - - 10000" in rate, "schedutil rate limit"
@@ -839,7 +843,25 @@ def main():
         resolved_fw = (fw_root / fw_rel).resolve()
         assert resolved_fw.is_relative_to(fw_root), f"firmware escapes /usr/lib/firmware: {fw_rel}"
         assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"missing firmware {fw_rel}"
+    if soc_profile == "allwinner-h700":
+        builtin = (root / "usr/lib/modules" / release / "modules.builtin").read_text()
+        for driver in (
+            "kernel/drivers/power/supply/axp20x_battery.ko",
+            "kernel/drivers/power/supply/axp20x_usb_power.ko",
+            "kernel/drivers/iio/adc/axp20x_adc.ko",
+            "kernel/drivers/input/keyboard/gpio_keys.ko",
+        ):
+            assert driver in builtin, f"H700 kernel missing built-in driver {driver}"
     if soc_profile == "allwinner-a133":
+        builtin = (root / "usr/lib/modules" / release / "modules.builtin").read_text()
+        for driver in (
+            "kernel/drivers/input/keyboard/gpio_keys.ko",
+            "kernel/drivers/input/keyboard/gpio_keys_polled.ko",
+            "kernel/drivers/gpu/drm/panel/panel-generic-dsi.ko",
+            "kernel/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.ko",
+            "kernel/drivers/pwm/pwm-sun8i.ko",
+        ):
+            assert driver in builtin, f"A133 kernel missing built-in driver {driver}"
         for fw_rel in (
             "powervr/rogue_22.102.54.38_v1.fw",
             "powervr/rogue_22.67.54.30_v1.fw",

@@ -13,6 +13,7 @@
 #include <dt-bindings/clock/sun8i-de2.h>
 #include <dt-bindings/clock/sun8i-tcon-top.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/reset/sun8i-de2.h>
 
@@ -47,6 +48,177 @@
 		default-brightness-level = <8>;
 	};
 
+	/*
+	 * Built-in controls extracted from TG4040 v1.1.1 trimui_inputd (s_key_io).
+	 * Buttons are active-low with internal pull-ups on PB/PD/PE/PH.
+	 */
+	gpio_keys_gamepad: gpio-keys-gamepad {
+		compatible = "gpio-keys-polled";
+		poll-interval = <10>;
+		label = "TRIMUI Brick Pro Gamepad";
+		pinctrl-names = "default";
+		pinctrl-0 = <&gamepad_keys_pins>;
+
+		button-a {
+			label = "Action-Pad A";
+			gpios = <&pio 3 12 GPIO_ACTIVE_LOW>; /* PD12 */
+			linux,code = <BTN_EAST>;
+		};
+
+		button-b {
+			label = "Action-Pad B";
+			gpios = <&pio 3 13 GPIO_ACTIVE_LOW>; /* PD13 */
+			linux,code = <BTN_SOUTH>;
+		};
+
+		button-x {
+			label = "Action-Pad X";
+			gpios = <&pio 3 18 GPIO_ACTIVE_LOW>; /* PD18 */
+			linux,code = <BTN_NORTH>;
+		};
+
+		button-y {
+			label = "Action-Pad Y";
+			gpios = <&pio 3 19 GPIO_ACTIVE_LOW>; /* PD19 */
+			linux,code = <BTN_WEST>;
+		};
+
+		button-dpad-up {
+			label = "D-Pad Up";
+			gpios = <&pio 3 17 GPIO_ACTIVE_LOW>; /* PD17 */
+			linux,code = <BTN_DPAD_UP>;
+		};
+
+		button-dpad-down {
+			label = "D-Pad Down";
+			gpios = <&pio 3 14 GPIO_ACTIVE_LOW>; /* PD14 */
+			linux,code = <BTN_DPAD_DOWN>;
+		};
+
+		button-dpad-left {
+			label = "D-Pad Left";
+			gpios = <&pio 3 15 GPIO_ACTIVE_LOW>; /* PD15 */
+			linux,code = <BTN_DPAD_LEFT>;
+		};
+
+		button-dpad-right {
+			label = "D-Pad Right";
+			gpios = <&pio 3 16 GPIO_ACTIVE_LOW>; /* PD16 */
+			linux,code = <BTN_DPAD_RIGHT>;
+		};
+
+		button-l1 {
+			label = "Shoulder L1";
+			gpios = <&pio 1 2 GPIO_ACTIVE_LOW>; /* PB2 */
+			linux,code = <BTN_TL>;
+		};
+
+		button-r1 {
+			label = "Shoulder R1";
+			gpios = <&pio 7 17 GPIO_ACTIVE_LOW>; /* PH17 */
+			linux,code = <BTN_TR>;
+		};
+
+		button-l2 {
+			label = "Shoulder L2";
+			gpios = <&pio 1 4 GPIO_ACTIVE_LOW>; /* PB4 */
+			linux,code = <BTN_TL2>;
+		};
+
+		button-r2 {
+			label = "Shoulder R2";
+			gpios = <&pio 1 5 GPIO_ACTIVE_LOW>; /* PB5 */
+			linux,code = <BTN_TR2>;
+		};
+
+		button-thumbl {
+			label = "Thumb Left";
+			gpios = <&pio 4 7 GPIO_ACTIVE_LOW>; /* PE7 */
+			linux,code = <BTN_THUMBL>;
+		};
+
+		button-thumbr {
+			label = "Thumb Right";
+			gpios = <&pio 4 8 GPIO_ACTIVE_LOW>; /* PE8 */
+			linux,code = <BTN_THUMBR>;
+		};
+
+		button-select {
+			label = "Select";
+			gpios = <&pio 7 13 GPIO_ACTIVE_LOW>; /* PH13 */
+			linux,code = <BTN_SELECT>;
+		};
+
+		button-start {
+			label = "Start";
+			gpios = <&pio 7 14 GPIO_ACTIVE_LOW>; /* PH14 */
+			linux,code = <BTN_START>;
+		};
+
+		button-menu {
+			label = "Menu";
+			gpios = <&pio 7 12 GPIO_ACTIVE_LOW>; /* PH12 */
+			linux,code = <BTN_MODE>;
+		};
+
+		button-home {
+			label = "Home";
+			gpios = <&pio 7 18 GPIO_ACTIVE_LOW>; /* PH18 */
+			linux,code = <KEY_HOMEPAGE>;
+		};
+
+		button-f1 {
+			label = "Function F1";
+			gpios = <&pio 7 15 GPIO_ACTIVE_LOW>; /* PH15 */
+			linux,code = <BTN_TRIGGER_HAPPY1>;
+		};
+
+		button-f2 {
+			label = "Function F2";
+			gpios = <&pio 7 16 GPIO_ACTIVE_LOW>; /* PH16 */
+			linux,code = <BTN_TRIGGER_HAPPY2>;
+		};
+	};
+
+	gpio_keys_vol: gpio-keys-vol {
+		compatible = "gpio-keys";
+		label = "gpio-keys-vol";
+		autorepeat;
+		pinctrl-names = "default";
+		pinctrl-0 = <&volume_keys_pins>;
+
+		button-vol-up {
+			label = "Volume Up";
+			gpios = <&pio 3 21 GPIO_ACTIVE_LOW>; /* PD21 */
+			linux,code = <KEY_VOLUMEUP>;
+		};
+
+		button-vol-down {
+			label = "Volume Down";
+			gpios = <&pio 3 20 GPIO_ACTIVE_LOW>; /* PD20 */
+			linux,code = <KEY_VOLUMEDOWN>;
+		};
+	};
+
+	gpio_keys_fn: gpio-keys-fn {
+		compatible = "gpio-keys";
+		label = "TRIMUI Brick Pro FN Switch";
+		pinctrl-names = "default";
+		pinctrl-0 = <&fn_switch_pin>;
+
+		switch-fn {
+			label = "FN Switch";
+			gpios = <&pio 7 19 GPIO_ACTIVE_LOW>; /* PH19 */
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_KEYPAD_SLIDE>;
+		};
+	};
+
+	vibrator: vibrator {
+		compatible = "gpio-vibrator";
+		enable-gpios = <&pio 7 3 GPIO_ACTIVE_HIGH>; /* PH3 */
+	};
+
 	/* AXP2202 OTP-enabled rails stay powered from cold boot. */
 	reg_vcc3v3: regulator-vcc3v3 {
 		compatible = "regulator-fixed";
@@ -71,6 +243,8 @@
 		regulator-name = "vcc-5v";
 		regulator-min-microvolt = <5000000>;
 		regulator-max-microvolt = <5000000>;
+		enable-active-high;
+		gpio = <&pio 3 11 GPIO_ACTIVE_HIGH>; /* PD11 */
 		regulator-always-on;
 		regulator-boot-on;
 	};
@@ -303,6 +477,13 @@
 	status = "okay";
 };
 
+&i2c3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c3_pe_pins>;
+	clock-frequency = <200000>;
+	status = "okay";
+};
+
 &ledc {
 	pinctrl-names = "default";
 	pinctrl-0 = <&ledc_pe_pin>;
@@ -360,6 +541,29 @@
 		drive-strength = <40>;
 	};
 
+	fn_switch_pin: fn-switch-pin {
+		pins = "PH19";
+		function = "gpio_in";
+		bias-pull-up;
+	};
+
+	gamepad_keys_pins: gamepad-keys-pins {
+		pins = "PB2", "PB4", "PB5",
+		       "PD12", "PD13", "PD14", "PD15",
+		       "PD16", "PD17", "PD18", "PD19",
+		       "PE7", "PE8",
+		       "PH12", "PH13", "PH14", "PH15",
+		       "PH16", "PH17", "PH18";
+		function = "gpio_in";
+		bias-pull-up;
+	};
+
+	i2c3_pe_pins: i2c3-pe-pins {
+		pins = "PE3", "PE4";
+		function = "i2c3";
+		bias-pull-up;
+	};
+
 	ledc_pe_pin: ledc-pe-pin {
 		pins = "PE5";
 		function = "ledc";
@@ -373,6 +577,12 @@
 	uart1_pg_pins: uart1-pg-pins {
 		pins = "PG6", "PG7", "PG8", "PG9";
 		function = "uart1";
+	};
+
+	volume_keys_pins: volume-keys-pins {
+		pins = "PD20", "PD21";
+		function = "gpio_in";
+		bias-pull-up;
 	};
 };
 

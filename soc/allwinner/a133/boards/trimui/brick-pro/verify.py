@@ -47,18 +47,55 @@ def check(dtb, fdt, check_device_tree):
     pwms = fdt(dtb, "/backlight", "pwms", "u").split()
     assert pwms[0] == fdt(dtb, "/soc/pwm@300a000", "phandle", "u"), pwms
     assert pwms[1:] == ["0", "20000", "0"], pwms
+
+    # Built-in gamepad and volume controls (TG4040 s_key_io pinout).
+    expected_gamepad_codes = {
+        "button-a": "305",          # BTN_EAST
+        "button-b": "304",          # BTN_SOUTH
+        "button-x": "307",          # BTN_NORTH
+        "button-y": "308",          # BTN_WEST
+        "button-dpad-up": "544",    # BTN_DPAD_UP
+        "button-dpad-down": "545",  # BTN_DPAD_DOWN
+        "button-dpad-left": "546",  # BTN_DPAD_LEFT
+        "button-dpad-right": "547", # BTN_DPAD_RIGHT
+        "button-l1": "310",         # BTN_TL
+        "button-r1": "311",         # BTN_TR
+        "button-l2": "312",         # BTN_TL2
+        "button-r2": "313",         # BTN_TR2
+        "button-thumbl": "317",     # BTN_THUMBL
+        "button-thumbr": "318",     # BTN_THUMBR
+        "button-select": "314",     # BTN_SELECT
+        "button-start": "315",      # BTN_START
+        "button-menu": "316",       # BTN_MODE
+        "button-home": "172",       # KEY_HOMEPAGE
+        "button-f1": "704",         # BTN_TRIGGER_HAPPY1
+        "button-f2": "705",         # BTN_TRIGGER_HAPPY2
+    }
+    for button, code in expected_gamepad_codes.items():
+        assert fdt(dtb, f"/gpio-keys-gamepad/{button}", "linux,code", "u") == code, button
+    assert fdt(dtb, "/gpio-keys-vol/button-vol-up", "linux,code", "u") == "115"
+    assert fdt(dtb, "/gpio-keys-vol/button-vol-down", "linux,code", "u") == "114"
+    assert fdt(dtb, "/gpio-keys-fn/switch-fn", "linux,code", "u") == "10"
+
     check_device_tree(dtb, {
         "properties": [
             ["/soc/mmc@4020000", "status", "okay"],
             ["/soc/mmc@4021000", "status", "okay"],
             ["/soc/mmc@4022000", "status", "okay"],
             ["/soc/serial@5000000", "status", "okay"],
+            ["/soc/i2c@5002c00", "status", "okay"],
             ["/soc/usb@5100000", "status", "okay"],
             ["/soc/gpu@1800000", "status", "okay"],
             ["/soc/pwm@300a000", "status", "okay"],
             ["/soc/dsi@6504000", "status", "okay"],
             ["/backlight", "compatible", "pwm-backlight"],
             ["/soc/tcon-top@6510000", "compatible", "allwinner,sun50i-a100-tcon-top"],
+            ["/gpio-keys-gamepad", "compatible", "gpio-keys-polled"],
+            ["/gpio-keys-gamepad", "label", "TRIMUI Brick Pro Gamepad"],
+            ["/gpio-keys-vol", "compatible", "gpio-keys"],
+            ["/gpio-keys-vol", "label", "gpio-keys-vol"],
+            ["/gpio-keys-fn", "compatible", "gpio-keys"],
+            ["/vibrator", "compatible", "gpio-vibrator"],
         ],
         "links": [
             ["/display-engine", "allwinner,pipelines", "/soc/mixer@6100000"],
@@ -71,6 +108,10 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/dsi@6504000", "phys", "/soc/phy@6505000"],
             ["/soc/dsi@6504000", "pinctrl-0", "/soc/pinctrl@300b000/dsi-4lane-pins"],
             ["/soc/pwm@300a000", "pinctrl-0", "/soc/pinctrl@300b000/pwm0-pd23-pin"],
+            ["/soc/i2c@5002c00", "pinctrl-0", "/soc/pinctrl@300b000/i2c3-pe-pins"],
             ["/soc/dsi@6504000/panel@0", "backlight", "/backlight"],
+            ["/gpio-keys-gamepad", "pinctrl-0", "/soc/pinctrl@300b000/gamepad-keys-pins"],
+            ["/gpio-keys-vol", "pinctrl-0", "/soc/pinctrl@300b000/volume-keys-pins"],
+            ["/gpio-keys-fn", "pinctrl-0", "/soc/pinctrl@300b000/fn-switch-pin"],
         ],
     })
