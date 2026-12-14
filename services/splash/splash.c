@@ -481,7 +481,7 @@ static int run(void) {
     backdrop_fill(&layout, &backdrop);
     struct timeline tl;
     tl_init(&tl, mode);
-    struct tl_frame prev, cur;
+    struct tl_frame prev = {0}, cur = {0};
     bool drawn = false;
     say("%s, %d bpp", mode, fb.format.bytes * 8);
 
