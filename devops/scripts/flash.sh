@@ -353,8 +353,8 @@ updated_mbr() {
 }
 
 # Files of the user's own on the boot partition that an update keeps: the ssh
-# public keys, and a setup file not yet imported.
-BOOT_FILES='authorized_keys setup.ini force-r36s force-r36max-1024 force-r36s-v12 force-g80c force-r36s-v20'
+# public keys, a setup file not yet imported, and dtbs/selection.txt.
+BOOT_FILES='authorized_keys setup.ini dtbs/selection.txt'
 
 # boot_partition: partition 1 of ${disk}, the FAT boot partition.
 boot_partition() {
@@ -399,35 +399,61 @@ unmount_boot() {
 # and restore_boot_files say where. ${boot_backup} names it once the copy is
 # whole.
 save_boot_files() {
-    kept='' boot_backup=''
+    kept='' kept_dtbs='' boot_backup=''
     keep=$(mktemp -d "${TMPDIR:-/tmp}/gizlet-boot-files.XXXXXX") || die 'cannot create a temporary directory; nothing was written'
     # The update rewrites the boot partition, so its files must be kept first.
     # A partition that cannot be listed would look as if it had none of them.
     { mount_boot ro && [ -r "${boot_dir}" ] && [ -x "${boot_dir}" ]; } || abort_save "cannot read the boot partition ${part} to keep its authorized_keys and setup.ini; nothing was written"
     for file in ${BOOT_FILES}; do
         if [ -f "${boot_dir}/${file}" ]; then
+            mkdir -p "${keep}/$(dirname "${file}")" || abort_save "cannot prepare backup directory for ${file}; nothing was written"
             cp "${boot_dir}/${file}" "${keep}/${file}" || abort_save "cannot read ${file} on the boot partition; nothing was written"
             kept="${kept} ${file}"
         fi
     done
+    if [ -d "${boot_dir}/dtbs" ]; then
+        mkdir -p "${keep}/dtbs-custom" || abort_save 'cannot prepare backup directory for custom DTBs; nothing was written'
+        for dtb in "${boot_dir}"/dtbs/*.dtb "${boot_dir}"/dtbs/*.DTB; do
+            [ -f "${dtb}" ] || continue
+            base=$(basename "${dtb}")
+            cp "${dtb}" "${keep}/dtbs-custom/${base}" || abort_save "cannot read dtbs/${base} on the boot partition; nothing was written"
+            kept_dtbs="${kept_dtbs}${base}"$'\n'
+        done
+        [ -n "${kept_dtbs}" ] || rmdir "${keep}/dtbs-custom" 2>/dev/null || true
+    fi
     unmount_boot || abort_save "cannot unmount ${part}; nothing was written"
-    if [ -n "${kept}" ]; then boot_backup=${keep}; else rmdir "${keep}"; fi
+    if [ -n "${kept}" ] || [ -n "${kept_dtbs}" ]; then boot_backup=${keep}; else rmdir "${keep}"; fi
 }
 # abort_save MESSAGE: removes the partial copy, then stops with MESSAGE.
 abort_save() { rm -rf "${keep}"; die "$@"; }
 
 restore_boot_files() {
-    [ -n "${kept}" ] || return 0
+    [ -n "${kept}" ] || [ -n "${kept_dtbs}" ] || return 0
     # From here on, ${keep} is named by the message below, not by cleanup's.
     boot_backup=''
     # macOS's cp -X leaves out extended attributes, which FAT would keep as ._ files.
     if mount_boot rw; then
         copied=yes
         for file in ${kept}; do
+            case "${file}" in
+                dtbs/*) [ -d "${boot_dir}/dtbs" ] || continue ;;
+            esac
             if [ "${os}" = mac ]; then cp -X "${keep}/${file}" "${boot_dir}/${file}" || copied=''
             else as_root cp "${keep}/${file}" "${boot_dir}/${file}" || copied=''
             fi
         done
+        if [ -n "${kept_dtbs}" ] && [ -d "${boot_dir}/dtbs" ]; then
+            while IFS= read -r base; do
+                [ -n "${base}" ] || continue
+                # Never overwrite a DTB shipped in the new image; restore custom ones only.
+                [ ! -e "${boot_dir}/dtbs/${base}" ] || continue
+                if [ "${os}" = mac ]; then cp -X "${keep}/dtbs-custom/${base}" "${boot_dir}/dtbs/${base}" || copied=''
+                else as_root cp "${keep}/dtbs-custom/${base}" "${boot_dir}/dtbs/${base}" || copied=''
+                fi
+            done <<EOF
+${kept_dtbs}
+EOF
+        fi
         sync
         unmount_boot || true
         if [ -n "${copied}" ]; then

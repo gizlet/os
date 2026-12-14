@@ -6,7 +6,10 @@ image boot.vfat {
         # features: what this Gizlet OS supports, one name a line, read by the
         # desktop Launchers from a card in a computer (card-inbox: device/inbox/;
         # card-install: apps installed directly and device/inbox-stars).
-        files = { "boot.scr", "Image", "features", @TREES@ }
+        files = { "boot.scr", "Image", "features", @ALIASES@ }
+        file "dtbs/selection.txt" { image = "selection.txt" }
+        file "dtbs/boards.json" { image = "boards.json" }
+@DTBS@
     }
     size = 64M
 }

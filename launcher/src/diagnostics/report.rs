@@ -178,6 +178,8 @@ pub struct UBootSection {
     pub source: String,
     pub hwrev: Option<String>,
     pub dtb_name: Option<String>,
+    pub gizlet_select_mode: Option<String>,
+    pub gizlet_select_file: Option<String>,
     pub gizlet_selection: Option<String>,
     pub gizlet_dtb: Option<String>,
     pub gizlet_stage: Option<String>,
@@ -616,8 +618,10 @@ pub fn simulated_report() -> HardwareReport {
             source: "simulated".into(),
             hwrev: Some("r33s".into()),
             dtb_name: Some("rk3326-r36s.dtb".into()),
-            gizlet_selection: Some("auto".into()),
-            gizlet_dtb: Some("r36s.dtb".into()),
+            gizlet_select_mode: Some("auto".into()),
+            gizlet_select_file: None,
+            gizlet_selection: Some("r36s-v30".into()),
+            gizlet_dtb: Some("dtbs/r36s-v30.dtb".into()),
             gizlet_stage: Some("booti".into()),
             gizlet_emmc: Some("skipped".into()),
             gizlet_emmc_size: None,
@@ -625,7 +629,7 @@ pub fn simulated_report() -> HardwareReport {
             gizlet_diag: Some("adc0=165 adc2=1020".into()),
             active_overrides: Vec::new(),
             boot_files: vec!["uboot.log (4096 B)".into(), "gizlet.log (24576 B)".into()],
-            raw: Some("# GIZLET UBOOT LOG v2\nhwrev=r33s\ngizlet_dtb=r36s.dtb\n".into()),
+            raw: Some("# GIZLET UBOOT LOG v2\nhwrev=r33s\ngizlet_dtb=dtbs/r36s-v30.dtb\n".into()),
         },
         sleep: SleepSection {
             power_states: Some("freeze mem".into()),
@@ -1116,6 +1120,15 @@ impl HardwareReport {
                 if let Some(v) = &self.uboot.hwrev {
                     push(&mut rows, "hwrev", v.clone());
                 }
+                if let Some(v) = &self.uboot.gizlet_select_mode {
+                    let file = self
+                        .uboot
+                        .gizlet_select_file
+                        .as_deref()
+                        .map(|f| format!(" ({f})"))
+                        .unwrap_or_default();
+                    push(&mut rows, "select_mode", format!("{v}{file}"));
+                }
                 if let Some(v) = &self.uboot.gizlet_selection {
                     push(&mut rows, "selection", v.clone());
                 }
@@ -1543,6 +1556,12 @@ impl HardwareReport {
         let _ = writeln!(out, "source={}", self.uboot.source);
         if let Some(v) = &self.uboot.hwrev {
             let _ = writeln!(out, "hwrev={v}");
+        }
+        if let Some(v) = &self.uboot.gizlet_select_mode {
+            let _ = writeln!(out, "gizlet_select_mode={v}");
+        }
+        if let Some(v) = &self.uboot.gizlet_select_file {
+            let _ = writeln!(out, "gizlet_select_file={v}");
         }
         if let Some(v) = &self.uboot.gizlet_selection {
             let _ = writeln!(out, "gizlet_selection={v}");
@@ -1974,7 +1993,7 @@ fn read_uboot_from_dir(dir: &Path, source_label: &str) -> UBootSection {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let lower = name.to_ascii_lowercase();
-            if lower == "diag-safe" || lower.starts_with("force-") {
+            if lower == "diag-safe" {
                 sec.active_overrides.push(name.clone());
             }
             if is_sensitive_boot_file(&name) {
@@ -1983,6 +2002,32 @@ fn read_uboot_from_dir(dir: &Path, source_label: &str) -> UBootSection {
             if let Ok(meta) = fs::symlink_metadata(e.path()) {
                 if meta.file_type().is_file() {
                     files.push(format!("{name} ({} B)", meta.len()));
+                }
+            }
+        }
+        let dtbs_dir = dir.join("dtbs");
+        if let Ok(dtbs_entries) = fs::read_dir(&dtbs_dir) {
+            for e in dtbs_entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if let Ok(meta) = fs::symlink_metadata(e.path()) {
+                    if meta.file_type().is_file() {
+                        files.push(format!("dtbs/{name} ({} B)", meta.len()));
+                    }
+                }
+            }
+        }
+        if let Some(sel_raw) = read_bounded(&dtbs_dir.join("selection.txt"), 512) {
+            let trimmed = sel_raw.trim_start_matches('\u{feff}');
+            if let Some(line) = trimmed
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+            {
+                if !line.eq_ignore_ascii_case("auto") {
+                    sec.active_overrides.push(format!("dtbs/selection.txt={line}"));
                 }
             }
         }
@@ -2027,6 +2072,8 @@ fn parse_uboot_fields(text: &str, sec: &mut UBootSection) {
         match k.trim() {
             "hwrev" => sec.hwrev = Some(v),
             "dtb_name" => sec.dtb_name = Some(v),
+            "gizlet_select_mode" => sec.gizlet_select_mode = Some(v),
+            "gizlet_select_file" => sec.gizlet_select_file = Some(v),
             "gizlet_selection" => sec.gizlet_selection = Some(v),
             "gizlet_dtb" => sec.gizlet_dtb = Some(v),
             "gizlet_stage" => sec.gizlet_stage = Some(v),
@@ -3347,13 +3394,14 @@ ssid=Coffee Shop 5G psk=pass word! ok=3
         fs::write(dir.join("usb/1-1/power/wakeup"), "enabled\n").unwrap();
         fs::write(dir.join("net/wlx001122334455/operstate"), "up\n").unwrap();
 
+        fs::create_dir_all(dir.join("boot/dtbs")).unwrap();
         fs::write(
             dir.join("boot/uboot.log"),
-            "# GIZLET UBOOT LOG v2\nhwrev=r33s\ngizlet_selection=auto\ngizlet_dtb=r36s.dtb\ngizlet_diag=adc0=165\n[soc]\nchip=px30\n",
+            "# GIZLET UBOOT LOG v2\nhwrev=r33s\ngizlet_select_mode=manual\ngizlet_select_file=r36s-v30.dtb\ngizlet_selection=manual-r36s-v30.dtb\ngizlet_dtb=dtbs/r36s-v30.dtb\ngizlet_diag=adc0=165\n[soc]\nchip=px30\n",
         )
         .unwrap();
         fs::write(dir.join("boot/setup.ini"), "ssid=TopSecret\n").unwrap();
-        fs::write(dir.join("boot/force-r36s"), "").unwrap();
+        fs::write(dir.join("boot/dtbs/selection.txt"), "r36s-v30.dtb\n").unwrap();
 
         let paths = ReportPaths {
             compatible: dir.join("dt/compatible"),
@@ -3385,8 +3433,10 @@ ssid=Coffee Shop 5G psk=pass word! ok=3
         let report = collect_from(&paths);
         assert_eq!(report.board.detected, "R36S V30");
         assert_eq!(report.uboot.hwrev.as_deref(), Some("r33s"));
-        assert_eq!(report.uboot.gizlet_dtb.as_deref(), Some("r36s.dtb"));
-        assert_eq!(report.uboot.active_overrides, vec!["force-r36s"]);
+        assert_eq!(report.uboot.gizlet_select_mode.as_deref(), Some("manual"));
+        assert_eq!(report.uboot.gizlet_select_file.as_deref(), Some("r36s-v30.dtb"));
+        assert_eq!(report.uboot.gizlet_dtb.as_deref(), Some("dtbs/r36s-v30.dtb"));
+        assert_eq!(report.uboot.active_overrides, vec!["dtbs/selection.txt=r36s-v30.dtb"]);
         assert!(!report.uboot.boot_files.iter().any(|f| f.contains("setup.ini")));
         assert_eq!(report.power.pmic_id.as_deref(), Some("8175"));
         assert_eq!(report.sleep.wakeup_devices[0].name, "mmc0");
@@ -3400,7 +3450,7 @@ ssid=Coffee Shop 5G psk=pass word! ok=3
         assert!(text.contains("last_failed_dev=ff380000.mmc"));
         assert!(text.contains("sleep cancelled by a wakeup"));
         assert!(text.contains("display ID fe 52 02"));
-        assert!(text.contains("gizlet_dtb=r36s.dtb"));
+        assert!(text.contains("gizlet_dtb=dtbs/r36s-v30.dtb"));
         assert!(!text.contains("001122334455"));
 
         let saved = save_snapshot(&report, &dir.join("prefix"), Some(&dir.join("boot"))).unwrap();

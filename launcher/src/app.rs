@@ -11582,7 +11582,7 @@ mod tests {
         // Test hardware/sleep report viewer and snapshot export.
         let boot_mock = prefix.join("mock-boot");
         std::fs::create_dir_all(&boot_mock).unwrap();
-        std::fs::write(boot_mock.join("uboot.log"), "# GIZLET UBOOT LOG v2\nhwrev=r33s\ngizlet_dtb=r36s.dtb\n").unwrap();
+        std::fs::write(boot_mock.join("uboot.log"), "# GIZLET UBOOT LOG v2\nhwrev=r33s\ngizlet_dtb=dtbs/r36s-v30.dtb\n").unwrap();
         let report_paths = gizlet_launcher::diagnostics::report::ReportPaths {
             compatible: sys_root.join("dt/compatible"),
             model: sys_root.join("dt/model"),

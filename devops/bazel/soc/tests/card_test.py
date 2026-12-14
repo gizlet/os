@@ -210,10 +210,97 @@ def check_battery_tree(dtb):
         assert pairs[i][1] > pairs[i + 1][1], f"{dtb}: OCV capacities not strictly decreasing at {i}: {pairs[i]} -> {pairs[i + 1]}"
 
 
+def check_fat16_selection_file(boot_vfat):
+    """Verify dtbs/selection.txt is pre-allocated as a single-cluster file for raw 2-sector patching."""
+    sector_size = struct.unpack_from("<H", boot_vfat, 11)[0]
+    cluster_sectors = boot_vfat[13]
+    reserved = struct.unpack_from("<H", boot_vfat, 14)[0]
+    fat_count = boot_vfat[16]
+    root_entries = struct.unpack_from("<H", boot_vfat, 17)[0]
+    fat_sectors = struct.unpack_from("<H", boot_vfat, 22)[0]
+    assert sector_size == 512, f"unexpected FAT16 sector size {sector_size}"
+    cluster_bytes = cluster_sectors * sector_size
+    assert cluster_bytes >= 512, f"cluster size too small: {cluster_bytes}"
+    fat_start = reserved * sector_size
+    root_start = (reserved + fat_count * fat_sectors) * sector_size
+    root_bytes = ((root_entries * 32 + sector_size - 1) // sector_size) * sector_size
+    data_start = root_start + root_bytes
+
+    def iter_dir(buf):
+        lfn = ""
+        name_offsets = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
+        for off in range(0, len(buf), 32):
+            first = buf[off]
+            if first == 0:
+                break
+            if first == 0xE5:
+                lfn = ""
+                continue
+            attr = buf[off + 11]
+            if attr == 0x0F:
+                if first & 0x40:
+                    lfn = ""
+                chars = []
+                for noff in name_offsets:
+                    code = struct.unpack_from("<H", buf, off + noff)[0]
+                    if code in (0, 0xFFFF):
+                        break
+                    chars.append(chr(code))
+                lfn = "".join(chars) + lfn
+                continue
+            base = buf[off:off + 8].decode("ascii", "replace").rstrip(" ")
+            ext = buf[off + 8:off + 11].decode("ascii", "replace").rstrip(" ")
+            short_name = f"{base}.{ext}" if ext else base
+            name = lfn if lfn else short_name
+            lfn = ""
+            if attr & 0x08:
+                continue
+            cluster = struct.unpack_from("<H", buf, off + 26)[0]
+            size = struct.unpack_from("<I", buf, off + 28)[0]
+            yield name, attr, cluster, size
+
+    dtbs_cluster = None
+    for name, attr, cluster, _ in iter_dir(boot_vfat[root_start:root_start + root_bytes]):
+        if name.lower() == "dtbs" and (attr & 0x10):
+            dtbs_cluster = cluster
+            break
+    assert dtbs_cluster is not None and dtbs_cluster >= 2, "FAT16 missing dtbs/ directory"
+
+    dtbs_dir = bytearray()
+    c = dtbs_cluster
+    while 2 <= c < 0xFFF0:
+        off = data_start + (c - 2) * cluster_bytes
+        dtbs_dir.extend(boot_vfat[off:off + cluster_bytes])
+        c = struct.unpack_from("<H", boot_vfat, fat_start + c * 2)[0]
+
+    sel_entry = None
+    for name, attr, cluster, size in iter_dir(dtbs_dir):
+        if name.lower() == "selection.txt" and not (attr & 0x10):
+            sel_entry = (cluster, size)
+            break
+    assert sel_entry is not None, "FAT16 missing dtbs/selection.txt"
+    cluster, size = sel_entry
+    assert 2 <= cluster < 0xFFF0, f"dtbs/selection.txt invalid cluster {cluster}"
+    assert size == len(b"auto\n") and size <= 512, f"dtbs/selection.txt unexpected size {size}"
+    next_cluster = struct.unpack_from("<H", boot_vfat, fat_start + cluster * 2)[0]
+    assert next_cluster >= 0xFFF8, f"dtbs/selection.txt spans multiple clusters ({next_cluster:#x})"
+    data_off = data_start + (cluster - 2) * cluster_bytes
+    assert boot_vfat[data_off:data_off + size] == b"auto\n", "dtbs/selection.txt raw cluster mismatch"
+
+
 def check_boot_selection(commands, work, files, profiles, root_option):
+    assert b"force-" not in commands, "boot.cmd must not retain removed force-* overrides"
     shell = """
 setenv() { export "$1=$2"; }
 env() { :; }
+gizlet_select() {
+    export gizlet_select_mode="${TEST_SELECT_MODE:-auto}"
+    if [ -n "${TEST_SELECT_FILE:-}" ]; then
+        export gizlet_select_file="$TEST_SELECT_FILE"
+    else
+        unset gizlet_select_file
+    fi
+}
 gizlet_log() { [ "$#" -eq 2 ] && [ "$1" = "$gizlet_log" ] || exit 1; export "gizlet_stage=$2" "filesize=400"; }
 gizlet_save_emmc() { echo "save-emmc"; }
 fdt() { echo "fdt $*"; }
@@ -223,50 +310,66 @@ test() {
     if [ "$1" != -e ]; then [ "$@" ]; return; fi
     [ "$2 $3" = "mmc 1:1" ] || exit 1
     case "$4" in
-        force-*) [ "$override" = "$4" ] ;;
         diag-safe) [ "$diag_safe" = "1" ] ;;
         *) available "$4" ;;
     esac
 }
 fatload() { [ "$1 $2" = "mmc 1:1" ] || exit 1; available "$4" || return 1; echo "load $3 $4"; }
 booti() { echo "boot $gizlet_selection $bootargs"; exit 0; }
-override=$1; missing=$2; diag_safe=$3
+missing=$1; diag_safe=$2
 """
     fallback = profiles[0]
-    fallback_override = "force-" + fallback["dtb"].removesuffix(".dtb")
     assert "root=" + fallback["root"] == root_option
-    cases = [({"hwrev": rev}, "", "", fallback, "fallback") for rev in ("unknown", "", "rg351v", "v00")]
+    cases = [({"hwrev": rev}, "", "", "", fallback["dtb"], fallback["root"], "fallback")
+             for rev in ("unknown", "", "rg351v", "v00")]
     cases.extend([
         ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "16g", "gizlet_lcd_rst": "d3"},
-         "", "", fallback, "fallback"),
+         "auto", "", "", fallback["dtb"], fallback["root"], "fallback"),
         ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "8g", "gizlet_lcd_rst": "b7"},
-         "", "", fallback, "fallback"),
+         "auto", "", "", fallback["dtb"], fallback["root"], "fallback"),
         ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "4g", "gizlet_lcd_rst": "b7"},
-         "", "", fallback, "fallback"),
+         "auto", "", "", fallback["dtb"], fallback["root"], "fallback"),
+        # Invalid dtbs/selection.txt cleanly falls back to hardware detection.
+        (profiles[3]["detect"], "invalid", "typo.dtb", "",
+         profiles[3]["dtb"], profiles[3]["root"], profiles[3]["name"]),
+        ({"hwrev": "v00"}, "invalid", "../boot.scr", "",
+         fallback["dtb"], fallback["root"], "fallback"),
     ])
     for profile in profiles:
-        cases.extend([(profile["detect"], "", "", profile, profile["name"]),
-                      (profile["detect"], fallback_override, "", fallback, "override"),
-                      (profile["detect"], "", profile["dtb"], fallback, "fallback")])
-        if profile is not fallback:
-            variant_override = "force-" + profile["dtb"].removesuffix(".dtb")
-            cases.extend([
-                ({"hwrev": "v00"}, variant_override, "", profile, "override-" + profile["name"]),
-                ({"hwrev": "v00"}, variant_override, profile["dtb"], fallback, "fallback"),
-            ])
-    for signals, override, missing, profile, selection in cases:
-        result = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", override, missing, "0"],
-                                cwd=work, env=signals, check=True, capture_output=True, text=True)
+        cases.extend([
+            (profile["detect"], "auto", "", "", profile["dtb"], profile["root"], profile["name"]),
+            (profile["detect"], "auto", "", profile["dtb"], fallback["dtb"], fallback["root"], "fallback"),
+            ({"hwrev": "v00"}, "manual", profile["dtb_name"], "",
+             profile["dtb"], profile["root"], "manual-" + profile["dtb_name"]),
+            ({"hwrev": "v00"}, "manual", profile["dtb_name"], profile["dtb"],
+             fallback["dtb"], fallback["root"], "fallback"),
+        ])
+    # Custom user-placed DTB inside dtbs/ boots with default PARTUUID root.
+    custom_dtb = work / "dtbs" / "custom-board.dtb"
+    custom_dtb.write_bytes(b"custom")
+    cases.append(
+        ({"hwrev": "v00"}, "manual", "custom-board.dtb", "",
+         "dtbs/custom-board.dtb", fallback["root"], "manual-custom-board.dtb")
+    )
+    for signals, sel_mode, sel_file, missing, exp_dtb, exp_root, selection in cases:
+        env = dict(signals)
+        if sel_mode:
+            env["TEST_SELECT_MODE"] = sel_mode
+        if sel_file:
+            env["TEST_SELECT_FILE"] = sel_file
+        result = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", missing, "0"],
+                                cwd=work, env=env, check=True, capture_output=True, text=True)
         if missing == fallback["dtb"]:
             assert result.stdout.splitlines() == ["save-emmc", f"load 0x09000000 {files['kernel']}", "load-failed"], result.stdout
             continue
         assert result.stdout.splitlines() == [
             "save-emmc",
-            f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {profile['dtb']}",
-            f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={profile['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
-        ], (signals, override, result.stdout)
+            f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {exp_dtb}",
+            f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={exp_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
+        ], (signals, sel_mode, sel_file, result.stdout)
+    custom_dtb.unlink()
     # diag-safe disables cpufreq-dt and locks TF1 (/mmc@ff370000) and its RK817 rails to 3.3 V / 50 MHz before booti.
-    safe = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "", "1"],
+    safe = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "1"],
                           cwd=work, env=fallback["detect"], check=True, capture_output=True, text=True)
     assert safe.stdout.splitlines() == [
         "save-emmc",
@@ -338,7 +441,22 @@ def main():
     run("fsck.fat", "-n", work / "boot.vfat")
     files = config["boot_files"]
     for name in files.values():
-        run("mcopy", "-i", work / "boot.vfat", "::" + name, work / name)
+        dest = work / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        run("mcopy", "-i", work / "boot.vfat", "::" + name, dest)
+    if "selection" in files:
+        assert (work / files["selection"]).read_text("ascii") == "auto\n", "dtbs/selection.txt must default to auto"
+        check_fat16_selection_file((work / "boot.vfat").read_bytes())
+    if "boards_json" in files:
+        manifest = json.loads((work / files["boards_json"]).read_text("utf-8"))
+        assert manifest["schema_version"] == 1
+        assert manifest["default_dtb"] == config["profiles"][0]["dtb_name"]
+        assert [b["dtb"] for b in manifest["boards"]] == [p["dtb_name"] for p in config["profiles"]]
+        for entry, profile in zip(manifest["boards"], config["profiles"], strict=True):
+            assert entry["id"] == profile["name"]
+            assert entry["name"] == profile["label"]
+            assert entry["root"] == profile["root"]
+            assert entry["hint"] == profile["hint"]
     # Desktop Launchers read the features file from a card in a computer, one name a line.
     if "boot_features" in config:
         run("mcopy", "-i", work / "boot.vfat", "::features", work / "features")
@@ -364,7 +482,9 @@ def main():
     for profile, validator in zip(profiles, validators, strict=True):
         tree = profile["dtb"]
         if tree != files["dtb"]:
-            run("mcopy", "-i", work / "boot.vfat", "::" + tree, work / tree)
+            dest = work / tree
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            run("mcopy", "-i", work / "boot.vfat", "::" + tree, dest)
         runpy.run_path(validator)["check"](str(work / tree), fdt, check_device_tree)
         check_battery_tree(str(work / tree))
         models.append(fdt(str(work / tree), "/", "model"))
