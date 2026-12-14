@@ -3957,10 +3957,14 @@ impl App {
                         self.ssh_switching = None;
                     }
                 }
-                if let Ok(usb_dev) = &s.usb_device {
-                    if self.usb_device_switching == Some(usb_dev.on()) {
+                match &s.usb_device {
+                    Ok(usb_dev) if self.usb_device_switching == Some(usb_dev.on()) => {
                         self.usb_device_switching = None;
                     }
+                    Err(_) => {
+                        self.usb_device_switching = None;
+                    }
+                    _ => {}
                 }
                 if let Ok(c) = &s.clock {
                     let old_zone = self.snapshot.as_ref().and_then(|old| old.clock.as_ref().ok()).map(|oc| oc.zone.as_str());
@@ -4087,6 +4091,9 @@ impl App {
                     }
                     Err(e) => self.toast(T::Failed.fmt(l, &[&e])),
                 }
+            }
+            Event::UsbDeviceSettled => {
+                self.usb_device_switching = None;
             }
             Event::UsbDeviceError(err) => {
                 self.usb_device_switching = None;
@@ -6047,6 +6054,9 @@ impl App {
                 }
             }
             ItemId::UsbDevice => {
+                if self.usb_device_switching.is_some() {
+                    return;
+                }
                 let target = !current;
                 self.usb_device_switching = Some(target);
                 self.system.send(Request::UsbDevice(target));
@@ -7333,6 +7343,13 @@ impl App {
         items.push(Item::section(t(T::UsbDeviceSection)));
         let on = self.usb_device_switching.unwrap_or(usb_dev.on());
         items.push(Item::new(ItemId::UsbDevice, t(T::UsbDeviceToggle), ItemValue::Toggle(on)));
+        if let Some(target) = self.usb_device_switching {
+            if target != usb_dev.on() {
+                let label = if target { T::UsbDeviceEnabling } else { T::UsbDeviceDisabling };
+                items.push(Item::new(ItemId::None, t(label), ItemValue::Busy));
+                return;
+            }
+        }
         match usb_dev.mode {
             crate::system::UsbDeviceMode::Host => {
                 items.push(Item::notice(t(T::UsbDeviceAbout), ""));
@@ -11747,6 +11764,60 @@ mod tests {
         app.snapshot = Some(snap);
         let items = app.settings_items(Category::Ssh);
         assert!(items.contains(&Item::info(app.t(T::BatteryState), app.t(T::UsbDeviceAwaitingUnplug))));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn usb_device_switch_guards_reentrancy_shows_busy_and_settles() {
+        use crate::system::{Missing, UsbDeviceMode, UsbDeviceState};
+
+        let prefix = test_prefix("usb-device-switch");
+        let (system, requests) = System::for_test();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.system = system;
+        app.settings.language = Language::En;
+
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.usb_device = Ok(UsbDeviceState { mode: UsbDeviceMode::Device, ..Default::default() });
+        app.snapshot = Some(snap.clone());
+
+        // First press requests disabling and switches the UI row to Busy.
+        let toggle_on = Item::new(ItemId::UsbDevice, app.t(T::UsbDeviceToggle), ItemValue::Toggle(true));
+        app.activate(&toggle_on);
+        assert_eq!(app.usb_device_switching, Some(false));
+        assert_eq!(requests.try_recv().ok(), Some(Request::UsbDevice(false)));
+
+        let busy_items = app.settings_items(Category::Ssh);
+        assert!(busy_items.contains(&Item::new(ItemId::None, app.t(T::UsbDeviceDisabling), ItemValue::Busy)));
+        assert!(!busy_items.contains(&Item::info(app.t(T::BatteryState), app.t(T::UsbDeviceWaiting))));
+
+        // Pressing again while the switch is in flight is ignored instead of queueing a reverse toggle.
+        let toggle_flip = Item::new(ItemId::UsbDevice, app.t(T::UsbDeviceToggle), ItemValue::Toggle(false));
+        app.activate(&toggle_flip);
+        assert!(requests.try_recv().is_err(), "duplicate press while switching must be ignored");
+        assert_eq!(app.usb_device_switching, Some(false));
+
+        // Even if the snapshot still disagrees, UsbDeviceSettled clears the pending flag.
+        app.on_event(Event::Snapshot(Box::new(snap.clone())));
+        assert_eq!(app.usb_device_switching, Some(false));
+        app.on_event(Event::UsbDeviceSettled);
+        assert_eq!(app.usb_device_switching, None);
+
+        // Enabling shows UsbDeviceEnabling while in flight, and an error snapshot clears switching.
+        let mut host_snap = snap.clone();
+        host_snap.usb_device = Ok(UsbDeviceState { mode: UsbDeviceMode::Host, ..Default::default() });
+        app.snapshot = Some(host_snap);
+        let toggle_off = Item::new(ItemId::UsbDevice, app.t(T::UsbDeviceToggle), ItemValue::Toggle(false));
+        app.activate(&toggle_off);
+        assert_eq!(requests.try_recv().ok(), Some(Request::UsbDevice(true)));
+        let enabling_items = app.settings_items(Category::Ssh);
+        assert!(enabling_items.contains(&Item::new(ItemId::None, app.t(T::UsbDeviceEnabling), ItemValue::Busy)));
+
+        let mut err_snap = snap;
+        err_snap.usb_device = Err(Missing::NoHardware);
+        app.on_event(Event::Snapshot(Box::new(err_snap)));
+        assert_eq!(app.usb_device_switching, None);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

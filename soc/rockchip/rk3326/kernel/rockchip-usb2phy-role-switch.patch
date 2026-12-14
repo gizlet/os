@@ -1,0 +1,118 @@
+Keep RK3326 INNO USB2 OTG PHY powered when DWC2 owns role switching.
+
+When usb20_otg uses dr_mode="otg" with usb-role-switch on boards whose USB-C
+OTG connector has no physical ID pin (floating ID -> EXTCON_USB_HOST=0), the
+autonomous rockchip_usb2phy_otg_sm_work() state machine:
+
+- delays initial VBUS extcon reporting by 6 seconds (OTG_SCHEDULE_DELAY * 3),
+  missing early boot guards;
+- runs BC1.2 charger detection (chg_work) on every VBUS attach, hijacking D+/D-
+  and powering off the PHY if floating D+/D- classifies as DCP;
+- calls rockchip_usb2phy_power_off() behind DWC2's back whenever VBUS drops,
+  writing phy_sus=0x1d1 and disabling clk480m while DWC2 still considers the
+  low-level PHY enabled (hsotg->ll_hw_enabled=1), causing GRSTCTL_CSFTRST
+  timeouts and dead USB enumeration.
+
+Detect usb-role-switch on the controller node referencing the OTG PHY port.
+When present, schedule otg_sm_work immediately on phy init and only mirror
+utmi_bvalid to EXTCON_CHG_USB_SDP and EXTCON_USB, leaving PHY power management
+entirely to the DWC2 controller.
+
+--- a/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
++++ b/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
+@@ -191,6 +191,7 @@
+  * @suspended: phy suspended flag.
+  * @vbus_attached: otg device vbus status.
+  * @host_disconnect: usb host disconnect status.
++ * @role_switch: controller owns role switching via usb-role-switch.
+  * @bvalid_irq: IRQ number assigned for vbus valid rise detection.
+  * @id_irq: IRQ number assigned for ID pin detection.
+  * @ls_irq: IRQ number assigned for linestate detection.
+@@ -211,6 +212,7 @@
+ 	bool		suspended;
+ 	bool		vbus_attached;
+ 	bool            host_disconnect;
++	bool		role_switch;
+ 	int		bvalid_irq;
+ 	int		id_irq;
+ 	int		ls_irq;
+@@ -537,6 +539,7 @@
+ 				goto out;
+ 
+ 			schedule_delayed_work(&rport->otg_sm_work,
++					      rport->role_switch ? 0 :
+ 					      OTG_SCHEDULE_DELAY * 3);
+ 		} else {
+ 			/* If OTG works in host only mode, do nothing. */
+@@ -667,6 +670,29 @@
+ 	unsigned long delay;
+ 	bool vbus_attach, sch_work, notify_charger;
+ 
++	if (rport->role_switch) {
++		mutex_lock(&rport->mutex);
++		vbus_attach = property_enabled(rphy->grf,
++					       &rport->port_cfg->utmi_bvalid);
++		if (rport->vbus_attached != vbus_attach) {
++			rport->vbus_attached = vbus_attach;
++			if (!IS_ERR_OR_NULL(rphy->edev)) {
++				extcon_set_state_sync(rphy->edev,
++						      EXTCON_CHG_USB_SDP,
++						      vbus_attach);
++				extcon_set_state_sync(rphy->edev,
++						      EXTCON_USB,
++						      vbus_attach);
++			}
++		}
++		mutex_unlock(&rport->mutex);
++
++		if (vbus_attach)
++			schedule_delayed_work(&rport->otg_sm_work,
++					      OTG_SCHEDULE_DELAY);
++		return;
++	}
++
+ 	vbus_attach = property_enabled(rphy->grf,
+ 				       &rport->port_cfg->utmi_bvalid);
+ 
+@@ -1279,6 +1305,32 @@
+ 	schedule_delayed_work(&rport->otg_sm_work, OTG_SCHEDULE_DELAY);
+ 
+ 	return NOTIFY_DONE;
++}
++
++static bool rockchip_usb2phy_has_role_switch(struct device_node *np)
++{
++	struct device_node *controller;
++	bool found = false;
++
++	for_each_node_with_property(controller, "phys") {
++		struct device_node *phy_np;
++		int index = 0;
++
++		if (!of_device_is_available(controller))
++			continue;
++
++		while ((phy_np = of_parse_phandle(controller, "phys", index++))) {
++			of_node_put(phy_np);
++			if (phy_np == np) {
++				found = of_property_read_bool(controller,
++							      "usb-role-switch");
++				of_node_put(controller);
++				return found;
++			}
++		}
++	}
++
++	return false;
+ }
+ 
+ static int rockchip_usb2phy_otg_port_init(struct rockchip_usb2phy *rphy,
+@@ -1309,6 +1361,8 @@
+ 		goto out;
+ 	}
+ 
++	rport->role_switch = rockchip_usb2phy_has_role_switch(child_np);
++
+ 	INIT_DELAYED_WORK(&rport->chg_work, rockchip_chg_detect_work);
+ 	INIT_DELAYED_WORK(&rport->otg_sm_work, rockchip_usb2phy_otg_sm_work);
+ 

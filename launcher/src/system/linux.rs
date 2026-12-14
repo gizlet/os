@@ -8,7 +8,7 @@
 //! again after a reboot.
 
 use super::timezone::{valid_zone, AutoZone};
-use super::util::{columns, on_path, run, run_for, strip_ansi};
+use super::util::{columns, on_path, run, run_for, run_status_for, strip_ansi};
 use super::*;
 use gizlet_launcher::machine::charge_state;
 use std::collections::HashMap;
@@ -1470,24 +1470,22 @@ impl UsbGadget for GizletUsbGadget {
 
     fn set(&mut self, on: bool) -> Result<(), UsbGadgetError> {
         let arg = if on { "on" } else { "off" };
-        let output = std::process::Command::new(USB_DEVICE)
-            .arg(arg)
-            .output()
-            .map_err(|e| UsbGadgetError::Message(e.to_string()))?;
-        if output.status.success() {
+        let (status, _out, err) = run_status_for(Duration::from_secs(25), USB_DEVICE, &[arg])
+            .map_err(UsbGadgetError::Message)?;
+        if status.success() {
             return Ok(());
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        match output.status.code() {
+        let stderr = err.trim();
+        match status.code() {
             Some(4) => Err(UsbGadgetError::CableAttached),
             Some(3) => {
-                let name = stderr.strip_prefix("external_device_attached:").unwrap_or(&stderr).trim();
+                let name = stderr.strip_prefix("external_device_attached:").unwrap_or(stderr).trim();
                 Err(UsbGadgetError::ExternalPeripheral(name.to_string()))
             }
             _ => Err(UsbGadgetError::Message(if stderr.is_empty() {
                 format!("gizlet-usb-device {arg} failed")
             } else {
-                stderr
+                stderr.to_string()
             })),
         }
     }

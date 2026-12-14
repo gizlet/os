@@ -8,6 +8,7 @@ Type=simple
 ExecStart=/usr/bin/gizlet usb-relay serve
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=5
 
 [Install]
 WantedBy=multi-user.target

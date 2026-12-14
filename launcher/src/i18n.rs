@@ -287,6 +287,8 @@ strings! {
     UsbDeviceSection => "USB 连接电脑", "USB Computer Mode";
     UsbDeviceToggle => "USB 连接电脑", "Connect to Computer (USB)";
     UsbDeviceAbout => "开启后将 OTG 切为设备模式，用 USB 线连电脑共享网络、传文件与 SSH。R36S V30 / R36MAX2 会暂时停用板载 Wi-Fi，重启后恢复主机模式。", "Switches OTG to device mode to share a computer's internet, manage files and use SSH over USB. Temporarily pauses onboard Wi-Fi on R36S V30 / R36MAX2; resets to host mode on reboot.";
+    UsbDeviceEnabling => "正在开启…", "Enabling…";
+    UsbDeviceDisabling => "正在关闭…", "Disabling…";
     UsbDeviceWaiting => "等待插入电脑…", "Waiting for computer…";
     UsbDeviceWaitingBody => "板载 Wi-Fi 已暂停以释放 OTG 口。用数据线连接装有 Gizlet 的电脑即可共享网络并管理文件。", "Onboard Wi-Fi is paused to free OTG. Connect to a computer running Gizlet to share internet and manage files.";
     UsbDeviceConnected => "已连接电脑", "Connected to computer";

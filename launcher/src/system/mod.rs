@@ -237,6 +237,7 @@ pub enum Event {
     BtGuidedNearby { result: Result<Vec<BtDevice>, String>, finished: bool },
     BtPasskey(Option<BtPasskey>),
     BtAction { address: String, result: Result<(), String> },
+    UsbDeviceSettled,
     UsbDeviceError(UsbGadgetError),
     Failed(String),
 }
@@ -1127,6 +1128,7 @@ fn slow_worker(
         batch.extend(rx.try_iter());
         let mut refresh = false;
         let mut full_heavy = false;
+        let mut usb_device_settled = false;
         for env in batch {
             let SlowEnvelope { op_id, cancel, request } = env;
             let failed = |r: Result<(), String>| r.err().map(|m| WorkerEvent::plain(Event::Failed(m)));
@@ -1261,7 +1263,13 @@ fn slow_worker(
                     refresh = true;
                     full_heavy = true;
                     match &mut dev.usb_gadget {
-                        Ok(g) => g.set(on).err().map(|e| WorkerEvent::plain(Event::UsbDeviceError(e))),
+                        Ok(g) => match g.set(on) {
+                            Ok(()) => {
+                                usb_device_settled = true;
+                                None
+                            }
+                            Err(e) => Some(WorkerEvent::plain(Event::UsbDeviceError(e))),
+                        },
                         Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
                 }
@@ -1299,6 +1307,9 @@ fn slow_worker(
             if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(s)))).is_err() {
                 return;
             }
+        }
+        if usb_device_settled && tx.send(WorkerEvent::plain(Event::UsbDeviceSettled)).is_err() {
+            return;
         }
     }
 }

@@ -58,13 +58,14 @@ read_udc_state() {
     return 1
 }
 
-udc_attached() {
-    for _s in /sys/class/udc/*/state; do
-        [ -r "$_s" ] || continue
-        _st=$(cat "$_s" 2>/dev/null || true)
-        case "$_st" in
-            powered|default|address|configured|suspended)
-                return 0 ;;
+has_extcon() {
+    for _cable in /sys/devices/platform/*usb2phy*/extcon/*/cable.* /sys/class/extcon/*/cable.*; do
+        [ -r "$_cable/name" ] && [ -r "$_cable/state" ] || continue
+        _cname=$(cat "$_cable/name" 2>/dev/null || true)
+        case "$_cname" in
+            USB|SDP|CDP)
+                return 0
+                ;;
         esac
     done
     return 1
@@ -75,9 +76,29 @@ extcon_host_cable() {
         [ -r "$_cable/name" ] && [ -r "$_cable/state" ] || continue
         _cname=$(cat "$_cable/name" 2>/dev/null || true)
         case "$_cname" in
-            SDP|CDP)
+            USB|SDP|CDP)
                 _cstate=$(cat "$_cable/state" 2>/dev/null || true)
                 if [ "$_cstate" = "1" ]; then
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    return 1
+}
+
+udc_attached() {
+    for _s in /sys/class/udc/*/state; do
+        [ -r "$_s" ] || continue
+        _st=$(cat "$_s" 2>/dev/null || true)
+        case "$_st" in
+            default|address|addressed|configured)
+                return 0 ;;
+            powered|suspended)
+                # With BVALOVAL software override, physical unplug enters
+                # suspended rather than not attached; confirm VBUS via extcon
+                # when available so unplugging does not stay stuck attached.
+                if ! has_extcon || extcon_host_cable; then
                     return 0
                 fi
                 ;;
@@ -169,7 +190,9 @@ sanitize_product() {
 teardown_gadget() {
     [ -d "$GADGET" ] || return 0
     if [ -w "$GADGET/UDC" ] && [ -n "$(cat "$GADGET/UDC" 2>/dev/null || true)" ]; then
-        printf '' > "$GADGET/UDC" 2>/dev/null || true
+        # Write a newline rather than 0 bytes: zero-length write skips VFS
+        # store() in Linux ConfigFS and leaves the gadget permanently bound.
+        printf '\n' > "$GADGET/UDC" 2>/dev/null || true
     fi
     rm -f "$GADGET/os_desc/c.1" 2>/dev/null || true
     rm -f "$GADGET/configs/c.1/ncm.usb0" 2>/dev/null || true
@@ -286,7 +309,7 @@ cmd_on() {
     done
     if [ -z "$udc" ]; then
         rm -f "$ACTIVE_FILE"
-        set_usb_role host
+        set_usb_role host || true
         if [ -e "$RESTORE_WIFI_FILE" ]; then
             rm -f "$RESTORE_WIFI_FILE"
             [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode internal_wifi || true
@@ -319,15 +342,15 @@ cmd_on() {
         ip -6 addr replace fe80::2/64 dev "$iface" scope link 2>/dev/null || true
     fi
 
-    systemctl start systemd-resolved.service 2>/dev/null || true
-    systemctl start "$RELAY_UNIT" 2>/dev/null || true
+    systemctl start --no-block systemd-resolved.service 2>/dev/null || true
+    systemctl start --no-block "$RELAY_UNIT" 2>/dev/null || true
     systemctl start --no-block gizlet-hostname.service 2>/dev/null || true
 }
 
 finish_return_host() {
     rm -f "$ACTIVE_FILE" "$AWAITING_FILE" "$RELAY_STATE" "$DNSSD_FILE"
-    systemctl try-reload-or-restart systemd-resolved.service 2>/dev/null || true
-    set_usb_role host
+    systemctl try-reload-or-restart --no-block systemd-resolved.service 2>/dev/null || true
+    set_usb_role host || true
     if [ -e "$RESTORE_WIFI_FILE" ]; then
         rm -f "$RESTORE_WIFI_FILE"
         [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode internal_wifi || true
@@ -358,7 +381,7 @@ cmd_off() {
         : > "$ACTIVE_FILE"
         : > "$AWAITING_FILE"
         [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_device || true
-        set_usb_role device
+        set_usb_role device || true
         echo 'cable_attached' >&2
         exit 4
     fi

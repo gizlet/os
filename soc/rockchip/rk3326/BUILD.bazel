@@ -105,9 +105,11 @@ filegroup(
         _ROCKNIX_RK3326 + "039-drm-rockchip-vop-add-afbc-support-for-px30.patch",
         "kernel/display-probe.patch",
         "kernel/dw-mipi-dsi-wakeup-timing.patch",
+        "kernel/dwc2-role-switch-fix.patch",
         "kernel/rk817-low-voltage-soc.patch",
         "kernel/rockchip-i2s-pm-sleep.patch",
         "kernel/rockchip-px30-frac-max-prate.patch",
+        "kernel/rockchip-usb2phy-role-switch.patch",
         "kernel/rockchip-vop-gizlet-osd.patch",
     ] + [board_file(p, patch) for p in BOARDS for patch in p.patches],
 )

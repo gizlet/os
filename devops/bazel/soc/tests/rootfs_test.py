@@ -369,6 +369,9 @@ def main():
     assert not (systemd / "multi-user.target.wants/gizlet-usb-relay.service").is_symlink(), "gizlet-usb-relay starts on demand"
     usb_relay_unit = (units / "gizlet-usb-relay.service").read_text()
     assert "ExecStart=/usr/bin/gizlet usb-relay serve" in usb_relay_unit, usb_relay_unit
+    assert "TimeoutStopSec=" in usb_relay_unit, usb_relay_unit
+    usb_device_script = (root / "usr/lib/gizlet/gizlet-usb-device").read_text()
+    assert "printf '\\n' > \"$GADGET/UDC\"" in usb_device_script, "teardown_gadget must write non-empty unbind to UDC"
     assert (root / "usr/lib/gizlet/gizlet-usb-device").stat().st_mode & 0o111, "gizlet-usb-device is executable"
     usb_status = json.loads(output("sh", str(root / "usr/lib/gizlet/gizlet-usb-device"), "status"))
     assert isinstance(usb_status.get("available"), bool), usb_status
