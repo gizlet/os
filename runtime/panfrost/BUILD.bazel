@@ -1,0 +1,18 @@
+load("//devops/bazel/debian:defs.bzl", "debian_rootfs")
+load(":defs.bzl", "g31_driver")
+
+exports_files(["packages.lock.json"])
+
+# Mesa 26 needs newer Meson and LLVM than the shared bookworm build root.
+debian_rootfs(
+    name = "build_root",
+    bootstrap_busybox = "@debian_bookworm_arm64//:bootstrap/bin/busybox",
+    debs = "@debian_trixie_arm64_mesa//:debs",
+    tags = ["manual"],
+)
+
+g31_driver(
+    name = "g31",
+    tags = ["manual"],
+    visibility = ["//runtime:__pkg__"],
+)

@@ -149,7 +149,16 @@ int main(int argc, char **argv) {
 
     set_joined("__EGL_VENDOR_LIBRARY_DIRS", runtime, "/share/glvnd/egl_vendor.d");
     set_joined("LIBGL_DRIVERS_PATH", runtime, "/lib/dri");
-    set_joined("GBM_BACKENDS_PATH", runtime, "/lib/gbm");
+    const char *choice = getenv("GIZLET_PANFROST_G31");
+    bool g31 = choice && strcmp(choice, "1") == 0;
+    if (g31) {
+        snprintf(path, sizeof(path), "%s/lib/g31", runtime);
+        if (!is_dir(path)) {
+            fputs("gizlet-run: runtime lacks the optional G31 driver\n", stderr);
+            return 1;
+        }
+    }
+    set_joined("GBM_BACKENDS_PATH", runtime, g31 ? "/lib/g31" : "/lib/gbm");
 
     const char *vk = getenv("VK_DRIVER_FILES");
     if (!vk || !vk[0]) {
@@ -228,9 +237,10 @@ int main(int argc, char **argv) {
     }
 
     char loader[PATH_MAX + 64];
-    char libdir[PATH_MAX + 32];
+    char libdir[PATH_MAX * 2 + 32];
     int ln = snprintf(loader, sizeof(loader), "%s/lib/ld-linux-aarch64.so.1", runtime);
-    int dn = snprintf(libdir, sizeof(libdir), "%s/lib", runtime);
+    int dn = g31 ? snprintf(libdir, sizeof(libdir), "%s/lib/g31:%s/lib", runtime, runtime)
+                 : snprintf(libdir, sizeof(libdir), "%s/lib", runtime);
     if (ln <= 0 || (size_t)ln >= sizeof(loader) || dn <= 0 || (size_t)dn >= sizeof(libdir)) {
         fputs("gizlet-run: runtime path too long\n", stderr);
         return 1;

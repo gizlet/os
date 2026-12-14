@@ -1,9 +1,22 @@
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+load("//devops/bazel/krun:defs.bzl", "vm_test")
 load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "raylib_library", "runtime_library")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["packages.lock.json"])
+
+config_setting(
+    name = "with_g31",
+    define_values = {"gizlet_g31": "1"},
+)
+
+vm_test(
+    name = "gizlet_run_test",
+    src = "gizlet_run_test.sh",
+    data = ["gizlet-run.c"],
+    guest_args = ["$(rootpath :gizlet-run.c)"],
+)
 
 # The app lifecycle and media session client that both raylib patches include
 # at the end of rcore_drm.c (gizlet_app.h is its API).
@@ -190,6 +203,10 @@ filegroup(
 # bin/gizlet-run.
 gizlet_runtime(
     name = "gizlet-runtime-1",
+    g31_driver = select({
+        ":with_g31": "//runtime/panfrost:g31",
+        "//conditions:default": None,
+    }),
     debs = "@debian_forky_arm64_runtime//:debs",
     font_inputs = "@gizlet_font_sources//:inputs",
     libraries = [

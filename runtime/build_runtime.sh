@@ -111,6 +111,20 @@ for library in /in/libraries/*/*; do
     install -m 0644 "$library" "$runtime/lib/$soname"
 done
 
+# Keep the alternate driver in a separate search path. Use a flat directory
+# so the GBM plugin and its private Gallium dependency resolve together.
+if [ -f /in/g31.tar ]; then
+    dir="$runtime/lib/g31"
+    mkdir "$dir"
+    tar -xf /in/g31.tar -C "$dir"
+    mv "$dir/gbm/dri_gbm.so" "$dir/"
+    rmdir "$dir/gbm"
+    for so in libEGL_mesa.so.0 libgbm.so.1 libgallium-26.2.8.so dri_gbm.so; do
+        test -s "$dir/$so"
+    done
+    test -s "$runtime/share/doc/mesa-libgallium/copyright"
+fi
+
 # Every library and plugin finds what it needs inside the runtime itself, with
 # zero shared-library fallback to the read-only trixie base.
 missing=$(find "$runtime/lib" -type f -name '*.so*' | sort | while read -r file; do
