@@ -49,15 +49,23 @@
 	};
 
 	/*
-	 * Built-in controls extracted from TG4040 v1.1.1 trimui_inputd (s_key_io).
-	 * Buttons are active-low with internal pull-ups on PB/PD/PE/PH.
+	 * Built-in gamepad combining the 20 active-low GPIO buttons (s_key_io)
+	 * and dual I2C3 Hall-effect analog sticks (0x29 left, 0x28 right, reg
+	 * 0xb0) extracted from TG4040 v1.1.1 trimui_inputd into one evdev device.
 	 */
-	gpio_keys_gamepad: gpio-keys-gamepad {
-		compatible = "gpio-keys-polled";
-		poll-interval = <10>;
+	joypad: trimui-joypad {
+		compatible = "trimui,brick-pro-joypad";
 		label = "TRIMUI Brick Pro Gamepad";
+		poll-interval = <16>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&gamepad_keys_pins>;
+		trimui,left-stick = <&joystick_left>;
+		trimui,right-stick = <&joystick_right>;
+		trimui,stick-reg = <0xb0>;
+		trimui,abs-min = <1450>;
+		trimui,abs-max = <2750>;
+		trimui,abs-center = <2048>;
+		trimui,deadzone-percent = <10>;
 
 		button-a {
 			label = "Action-Pad A";
@@ -292,6 +300,24 @@
 		status = "okay";
 	};
 
+	codec: codec@5096000 {
+		#sound-dai-cells = <0>;
+		compatible = "allwinner,sun50i-a100-codec";
+		reg = <0x05096000 0x330>;
+		interrupts = <GIC_SPI 25 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&ccu CLK_BUS_AUDIO_CODEC>,
+			 <&ccu CLK_AUDIO_DAC>;
+		clock-names = "apb", "codec";
+		resets = <&ccu RST_BUS_AUDIO_CODEC>;
+		dmas = <&dma 7>;
+		dma-names = "tx";
+		allwinner,pa-gpios = <&pio 7 6 GPIO_ACTIVE_HIGH>; /* PH6 */
+		allwinner,audio-routing =
+			"Speaker", "LINEOUT",
+			"Headphone", "HPOUT";
+		status = "okay";
+	};
+
 	display_clocks: clock-controller@6000000 {
 		compatible = "allwinner,sun50i-a100-de2-clk",
 			     "allwinner,sun50i-h5-de2-clk";
@@ -482,6 +508,16 @@
 	pinctrl-0 = <&i2c3_pe_pins>;
 	clock-frequency = <200000>;
 	status = "okay";
+
+	joystick_left: joystick@29 {
+		compatible = "trimui,i2c-joystick";
+		reg = <0x29>;
+	};
+
+	joystick_right: joystick@28 {
+		compatible = "trimui,i2c-joystick";
+		reg = <0x28>;
+	};
 };
 
 &ledc {

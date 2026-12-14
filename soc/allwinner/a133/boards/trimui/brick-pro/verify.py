@@ -72,10 +72,25 @@ def check(dtb, fdt, check_device_tree):
         "button-f2": "705",         # BTN_TRIGGER_HAPPY2
     }
     for button, code in expected_gamepad_codes.items():
-        assert fdt(dtb, f"/gpio-keys-gamepad/{button}", "linux,code", "u") == code, button
+        assert fdt(dtb, f"/trimui-joypad/{button}", "linux,code", "u") == code, button
+    assert fdt(dtb, "/trimui-joypad", "poll-interval", "u") == "16"
+    assert fdt(dtb, "/trimui-joypad", "trimui,stick-reg", "u") == "176"
+    assert fdt(dtb, "/soc/i2c@5002c00/joystick@29", "reg", "u") == "41"
+    assert fdt(dtb, "/soc/i2c@5002c00/joystick@28", "reg", "u") == "40"
     assert fdt(dtb, "/gpio-keys-vol/button-vol-up", "linux,code", "u") == "115"
     assert fdt(dtb, "/gpio-keys-vol/button-vol-down", "linux,code", "u") == "114"
     assert fdt(dtb, "/gpio-keys-fn/switch-fn", "linux,code", "u") == "10"
+
+    # Onboard A100 audio codec (DMA DRQ 7, PH6 speaker PA, Speaker + Headphone routing).
+    codec_node = "/soc/codec@5096000"
+    assert fdt(dtb, codec_node, "clock-names", "s").split() == ["apb", "codec"]
+    assert fdt(dtb, codec_node, "dma-names") == "tx"
+    dmas = fdt(dtb, codec_node, "dmas", "u").split()
+    assert dmas == [fdt(dtb, "/soc/dma-controller@3002000", "phandle", "u"), "7"], dmas
+    pa_gpios = fdt(dtb, codec_node, "allwinner,pa-gpios", "u").split()
+    assert pa_gpios == [fdt(dtb, "/soc/pinctrl@300b000", "phandle", "u"), "7", "6", "0"], pa_gpios
+    routing = fdt(dtb, codec_node, "allwinner,audio-routing", "s").split()
+    assert routing == ["Speaker", "LINEOUT", "Headphone", "HPOUT"], routing
 
     check_device_tree(dtb, {
         "properties": [
@@ -84,14 +99,18 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/mmc@4022000", "status", "okay"],
             ["/soc/serial@5000000", "status", "okay"],
             ["/soc/i2c@5002c00", "status", "okay"],
+            ["/soc/i2c@5002c00/joystick@29", "compatible", "trimui,i2c-joystick"],
+            ["/soc/i2c@5002c00/joystick@28", "compatible", "trimui,i2c-joystick"],
+            ["/soc/codec@5096000", "compatible", "allwinner,sun50i-a100-codec"],
+            ["/soc/codec@5096000", "status", "okay"],
             ["/soc/usb@5100000", "status", "okay"],
             ["/soc/gpu@1800000", "status", "okay"],
             ["/soc/pwm@300a000", "status", "okay"],
             ["/soc/dsi@6504000", "status", "okay"],
             ["/backlight", "compatible", "pwm-backlight"],
             ["/soc/tcon-top@6510000", "compatible", "allwinner,sun50i-a100-tcon-top"],
-            ["/gpio-keys-gamepad", "compatible", "gpio-keys-polled"],
-            ["/gpio-keys-gamepad", "label", "TRIMUI Brick Pro Gamepad"],
+            ["/trimui-joypad", "compatible", "trimui,brick-pro-joypad"],
+            ["/trimui-joypad", "label", "TRIMUI Brick Pro Gamepad"],
             ["/gpio-keys-vol", "compatible", "gpio-keys"],
             ["/gpio-keys-vol", "label", "gpio-keys-vol"],
             ["/gpio-keys-fn", "compatible", "gpio-keys"],
@@ -110,7 +129,9 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/pwm@300a000", "pinctrl-0", "/soc/pinctrl@300b000/pwm0-pd23-pin"],
             ["/soc/i2c@5002c00", "pinctrl-0", "/soc/pinctrl@300b000/i2c3-pe-pins"],
             ["/soc/dsi@6504000/panel@0", "backlight", "/backlight"],
-            ["/gpio-keys-gamepad", "pinctrl-0", "/soc/pinctrl@300b000/gamepad-keys-pins"],
+            ["/trimui-joypad", "pinctrl-0", "/soc/pinctrl@300b000/gamepad-keys-pins"],
+            ["/trimui-joypad", "trimui,left-stick", "/soc/i2c@5002c00/joystick@29"],
+            ["/trimui-joypad", "trimui,right-stick", "/soc/i2c@5002c00/joystick@28"],
             ["/gpio-keys-vol", "pinctrl-0", "/soc/pinctrl@300b000/volume-keys-pins"],
             ["/gpio-keys-fn", "pinctrl-0", "/soc/pinctrl@300b000/fn-switch-pin"],
         ],

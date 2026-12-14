@@ -856,7 +856,8 @@ def main():
         builtin = (root / "usr/lib/modules" / release / "modules.builtin").read_text()
         for driver in (
             "kernel/drivers/input/keyboard/gpio_keys.ko",
-            "kernel/drivers/input/keyboard/gpio_keys_polled.ko",
+            "kernel/drivers/input/joystick/trimui-i2c-joypad.ko",
+            "kernel/sound/soc/sunxi/sun4i-codec.ko",
             "kernel/drivers/gpu/drm/panel/panel-generic-dsi.ko",
             "kernel/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.ko",
             "kernel/drivers/pwm/pwm-sun8i.ko",

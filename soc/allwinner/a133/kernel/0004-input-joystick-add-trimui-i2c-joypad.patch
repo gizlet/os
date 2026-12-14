@@ -1,0 +1,29 @@
+diff -ruN a/drivers/input/joystick/Kconfig b/drivers/input/joystick/Kconfig
+--- a/drivers/input/joystick/Kconfig
++++ b/drivers/input/joystick/Kconfig
+@@ -422,4 +422,14 @@
+ 	  To compile this driver as a module, choose M here: the module will be
+ 	  called adafruit-seesaw.
+ 
++config JOYSTICK_TRIMUI_I2C
++	tristate "TRIMUI Brick Pro GPIO + I2C Hall-effect joypad"
++	depends on INPUT && I2C && GPIOLIB && OF
++	help
++	  Say Y here to enable support for the TRIMUI Brick Pro built-in
++	  gamepad combining 20 GPIO buttons with dual I2C3 Hall-effect sticks.
++
++	  To compile this driver as a module, choose M here: the module will be
++	  called trimui-i2c-joypad.
++
+ endif
+diff -ruN a/drivers/input/joystick/Makefile b/drivers/input/joystick/Makefile
+--- a/drivers/input/joystick/Makefile
++++ b/drivers/input/joystick/Makefile
+@@ -35,6 +35,7 @@
+ obj-$(CONFIG_JOYSTICK_SPACEORB)		+= spaceorb.o
+ obj-$(CONFIG_JOYSTICK_STINGER)		+= stinger.o
+ obj-$(CONFIG_JOYSTICK_TMDC)		+= tmdc.o
++obj-$(CONFIG_JOYSTICK_TRIMUI_I2C)	+= trimui-i2c-joypad.o
+ obj-$(CONFIG_JOYSTICK_TURBOGRAFX)	+= turbografx.o
+ obj-$(CONFIG_JOYSTICK_TWIDJOY)		+= twidjoy.o
+ obj-$(CONFIG_JOYSTICK_WARRIOR)		+= warrior.o

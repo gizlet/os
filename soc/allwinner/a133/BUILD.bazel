@@ -54,6 +54,8 @@ filegroup(
         _ROCKNIX_H700 + "0008-v8_20260804_james_hilliard1_introduce_allwinner_h616_pwm_controller.patch",
         "kernel/0001-drm-imagination-allow-missing-power-domains.patch",
         "kernel/0002-drm-sun4i-add-a100-display-support.patch",
+        "kernel/0004-input-joystick-add-trimui-i2c-joypad.patch",
+        "kernel/0005-asoc-sun4i-codec-add-a100-support.patch",
     ],
 )
 
@@ -71,6 +73,7 @@ soc_linux_kernel(
     build_user = "gizlet",
     builtin_sources = {
         ":panel_driver": "drivers/gpu/drm/panel/panel-generic-dsi.c",
+        "kernel/trimui-i2c-joypad.c": "drivers/input/joystick/trimui-i2c-joypad.c",
     },
     config = "kernel/kernel.config",
     dtb = BOARDS[0].dtb,
