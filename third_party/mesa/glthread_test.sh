@@ -6,12 +6,14 @@ tar -xf "$1"
 rt=$PWD/runtime
 unsquashfs -no-progress -d "$rt" "$2"
 test ! -e "$rt/lib/g31/libpanfrost_noop_drm_shim.so"
-gcc -O2 -Wall -Wextra -Werror -Iinclude "$3" -L"$rt/lib" -Wl,-rpath-link,"$rt/lib" \
-    -l:libEGL.so.1 -l:libGLESv2.so.2 -l:libc.so.6 -o draw
+# Resolve the graphics DSOs' newer libc dependencies at load time. Objects in
+# the test itself are still checked by ld. Bind every symbol at startup.
+gcc -O2 -Wall -Wextra -Werror -Iinclude "$3" -L"$rt/lib" -Wl,--allow-shlib-undefined \
+    -l:libEGL.so.1 -l:libGLESv2.so.2 -o draw
 export HOME=$PWD MESA_SHADER_CACHE_DISABLE=true PAN_GPU_ID=7093
 export __EGL_VENDOR_LIBRARY_DIRS="$rt/share/glvnd/egl_vendor.d" GBM_BACKENDS_PATH="$rt/lib/g31"
 run() {
-    "$rt/lib/ld-linux-aarch64.so.1" --library-path "$rt/lib/g31:$rt/lib" \
+    LD_BIND_NOW=1 "$rt/lib/ld-linux-aarch64.so.1" --library-path "$rt/lib/g31:$rt/lib" \
         --preload "$PWD/libpanfrost_noop_drm_shim.so" "$PWD/draw" "$1"
 }
 run 1
