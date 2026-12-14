@@ -4,14 +4,17 @@
 set -eu
 export HOME=/tmp
 export PATH=/usr/lib/llvm-19/bin:$PATH
-export CFLAGS="-O3 -mcpu=cortex-a35 -fno-semantic-interposition -ffile-prefix-map=/tmp=."
+export CFLAGS="-mcpu=cortex-a35 -fno-semantic-interposition -ffile-prefix-map=/tmp=."
 export CXXFLAGS="$CFLAGS"
 
 mkdir src
 tar -xJf /in/mesa.tar.xz --strip-components=1 -C src
 patch -d src -p1 --batch --fuzz=0 < /in/g31-batch.patch
+# The initial data filesystem has one 128 MiB ext4 group. Optimize the GL,
+# Gallium and G31 draw paths for speed and the remaining code for size.
+patch -d src -p1 --batch --fuzz=0 < /in/g31-size.patch
 meson setup build src --prefix=/usr --libdir=lib --buildtype=release \
-    -Db_ndebug=true -Dplatforms= -Degl-native-platform=surfaceless \
+    -Doptimization=s -Db_ndebug=true -Dplatforms= -Degl-native-platform=surfaceless \
     -Degl=enabled -Dgbm=enabled -Dglvnd=enabled -Dglx=disabled \
     -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dllvm=enabled \
     -Ddraw-use-llvm=false -Dvalgrind=disabled -Dvideo-codecs= \

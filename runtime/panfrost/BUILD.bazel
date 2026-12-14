@@ -1,4 +1,5 @@
 load("//devops/bazel/debian:defs.bzl", "debian_rootfs")
+load("//devops/bazel/krun:defs.bzl", "vm_test")
 load(":defs.bzl", "g31_driver")
 
 exports_files(["packages.lock.json"])
@@ -15,4 +16,13 @@ g31_driver(
     name = "g31",
     tags = ["manual"],
     visibility = ["//runtime:__pkg__"],
+)
+
+# Run with --define=gizlet_g31=1. Keep ordinary CI on the default runtime.
+vm_test(
+    name = "image_test",
+    src = "image_test.sh",
+    data = ["//runtime:gizlet-runtime-1"],
+    guest_args = ["$(rootpath //runtime:gizlet-runtime-1)"],
+    tags = ["manual"],
 )

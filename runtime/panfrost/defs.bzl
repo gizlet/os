@@ -11,6 +11,7 @@ def _g31_driver_impl(ctx):
             ctx.file._archive: "mesa.tar.xz",
             ctx.file._script: "build.sh",
             ctx.file._patch: "g31-batch.patch",
+            ctx.file._size_patch: "g31-size.patch",
         },
         outputs = [out],
         command = ["/bin/sh", "/in/build.sh", out.basename],
@@ -27,6 +28,7 @@ g31_driver = rule(
     attrs = KRUN_ATTRS | {
         "_archive": attr.label(default = Label("@mesa//:mesa-26.2.8.tar.xz"), allow_single_file = True),
         "_patch": attr.label(default = Label(":g31-batch.patch"), allow_single_file = True),
+        "_size_patch": attr.label(default = Label(":g31-size.patch"), allow_single_file = True),
         "_rootfs": attr.label(default = Label(":build_root"), allow_single_file = True, cfg = "exec"),
         "_script": attr.label(default = Label(":build.sh"), allow_single_file = True),
     },
