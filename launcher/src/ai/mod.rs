@@ -113,9 +113,18 @@ pub fn ensure_running(prefix: &Path) -> Result<(), String> {
     }
 }
 
-/// The language of the gateway's messages: the current profile's.
+/// The language of the gateway's messages: the profile's language, falling back
+/// to the device default language written by first-boot welcome when set to `Auto`.
+pub fn message_language_in(prefix: &Path, profile: &Path) -> crate::settings::Language {
+    let default = crate::settings::load_default_language(prefix);
+    crate::settings::Settings::load(&crate::settings::settings_path(profile))
+        .language
+        .resolve_with_default(default)
+}
+
+/// The language of the gateway's messages under the active data prefix.
 pub fn message_language(profile: &Path) -> crate::settings::Language {
-    crate::settings::Settings::load(&crate::settings::settings_path(profile)).language.resolve()
+    message_language_in(&crate::apps::prefix(), profile)
 }
 
 /// What an error the gateway returns says, in `lang`. `site` is the official
@@ -188,5 +197,25 @@ mod tests {
         );
         assert!(message("openrouter_unlinked", Language::En, "https://gizlet.io", 403).contains("https://gizlet.io/account"));
         assert!(message("upstream_error", Language::En, "", 500).contains("(500)"));
+    }
+
+    #[test]
+    fn message_language_inherits_device_default_for_new_profiles() {
+        use crate::settings::{save_default_language, settings_path, Language, Settings};
+        let prefix = std::env::temp_dir().join(format!("gizlet-ai-lang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        let profile = prefix.join("profiles/new-profile");
+        std::fs::create_dir_all(&profile).unwrap();
+
+        save_default_language(&prefix, Language::ZhCn).unwrap();
+        assert_eq!(message_language_in(&prefix, &profile), Language::ZhCn);
+
+        // An explicit profile language overrides the device default.
+        Settings { language: Language::En, ..Settings::default() }
+            .save(&settings_path(&profile))
+            .unwrap();
+        assert_eq!(message_language_in(&prefix, &profile), Language::En);
+
+        let _ = std::fs::remove_dir_all(&prefix);
     }
 }

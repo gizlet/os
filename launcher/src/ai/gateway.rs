@@ -13,7 +13,9 @@
 //! - On SIGTERM it stops accepting, lets running requests finish for a few
 //!   seconds and then ends them.
 
-use super::{message, message_language, AiSettings, HOST};
+#[cfg(test)]
+use super::message_language;
+use super::{message, message_language_in, AiSettings, HOST};
 use crate::apps::Library;
 use crate::store::Store;
 use bytes::Bytes;
@@ -348,7 +350,7 @@ impl Gateway {
 
     /// An error in OpenAI's format, in the current profile's language.
     fn fail(&self, status: StatusCode, code: &str, site: &str, upstream: u16) -> Response<Body> {
-        let text = message(code, message_language(&self.profile), site, upstream);
+        let text = message(code, message_language_in(&self.config.prefix, &self.profile), site, upstream);
         let body = serde_json::json!({ "error": { "type": code, "code": code, "message": text } });
         let mut response = Response::new(full(Bytes::from(body.to_string())));
         *response.status_mut() = status;
