@@ -10,16 +10,39 @@ export CXXFLAGS="$CFLAGS"
 mkdir src
 tar -xJf /in/mesa.tar.xz --strip-components=1 -C src
 patch -d src -p1 --batch --fuzz=0 < /in/g31-batch.patch
+options=""
 case "$2" in
     image)
         # The initial data filesystem has one 128 MiB ext4 group.
         patch -d src -p1 --batch --fuzz=0 < /in/g31-size.patch
         optimization=s
         ;;
-    o3) optimization=3 ;;
+    o3)
+        optimization=3
+        for patch in /in/patches/*.patch; do
+            echo "Applying ${patch##*/}"
+            patch -d src -p1 --batch --fuzz=0 < "$patch"
+        done
+        # Embed the app profiles in this private driver. The installed
+        # Debian stack and the system drirc directory stay unchanged.
+        options="-Dxmlconfig=disabled -Db_pgo=$3"
+        if [ "$3" = generate ]; then
+            export CFLAGS="$CFLAGS -fprofile-update=atomic"
+            export CXXFLAGS="$CFLAGS"
+        elif [ "$3" = use ]; then
+            export CFLAGS="$CFLAGS -fprofile-correction -Werror=coverage-mismatch"
+            export CXXFLAGS="$CFLAGS"
+        fi
+        # Mesa explicitly marks LTO unsupported. Require a separate opt-in.
+        if [ "$4" = 1 ]; then
+            options="$options -Db_lto=true -Db_lto_threads=3 -Dallow-broken-lto=true"
+        fi
+        ;;
     *) echo "Unknown G31 build profile: $2" >&2; exit 1 ;;
 esac
-meson setup build src --prefix=/usr --libdir=lib --buildtype=release \
+# Only the fixed options above are split into Meson arguments.
+# shellcheck disable=SC2086
+meson setup build src $options --prefix=/usr --libdir=lib --buildtype=release \
     -Doptimization="$optimization" -Db_ndebug=true -Dplatforms= -Degl-native-platform=surfaceless \
     -Degl=enabled -Dgbm=enabled -Dglvnd=enabled -Dglx=disabled \
     -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dllvm=enabled \
@@ -29,6 +52,15 @@ meson setup build src --prefix=/usr --libdir=lib --buildtype=release \
     tail -60 configure.log >&2
     exit 1
 }
+if [ "$3" = use ]; then
+    # Meson uses GCC's mirrored object layout. Require actual Panfrost
+    # counters and fail on stale control-flow graphs.
+    test -s /in/pgo/src/gallium/drivers/panfrost/libpanfrost.a.p/pan_shader.c.gcda || {
+        echo "Missing pan_shader.c.gcda from the training runtime" >&2
+        exit 1
+    }
+    cp -R /in/pgo/src/. build/src/
+fi
 if [ "$2" = o3 ]; then
     # Detect per-target overrides, including options appended after Meson's.
     python3 -I - <<'PY'
@@ -51,7 +83,8 @@ print(f"Verified -O3 on {units} Mesa C/C++ compile commands")
 PY
 fi
 ninja -C build -j6 > compile.log 2>&1 || {
-    tail -60 compile.log >&2
+    grep -E 'error:|^FAILED:' compile.log | head -30 >&2
+    tail -30 compile.log >&2
     exit 1
 }
 DESTDIR=/tmp/install meson install --no-rebuild -C build --strip

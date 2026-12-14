@@ -1,50 +1,78 @@
-# Mali-G31 batch buffer reuse
+# Mesa for the RK3326 Mali-G31
 
-This optional ARM64 build provides a matched Mesa 26.2.8 EGL vendor library, GBM loader, GBM backend and Gallium driver for direct rendering on the RK3326. It is intended for GLES applications using GBM/KMS. The standard runtime remains the default, including its Wayland, software rendering and Vulkan support.
+[The source pin](repositories.bzl), build tools, Panfrost changes and GL smoke test live here. [Runtime 1](../../runtime/README.md#optional-mali-g31-driver) packages the matched EGL vendor library, GBM loader and backend, and Gallium driver under `lib/g31`. These libraries target direct GLES rendering over GBM/KMS. Debian Mesa remains the default and provides Wayland, software rendering and Vulkan.
 
-## Full optimization on an expanded card
+## Build and compare
 
-Build and test a standalone Runtime 1 for local reload on an RK3326 device.
+The standalone Runtime for an expanded card uses Cortex-A35 tuning and checks the last optimization flag on every Mesa C and C++ compile command. It includes the full Panfrost series.
 
 ```sh
 bazel build --config=rk3326 //runtime:gizlet-runtime-1-g31-o3
-bazel test --config=rk3326 //runtime:gizlet_run_test //runtime:g31_runtime_test
+bazel test --config=rk3326 //runtime:gizlet_run_test //runtime:g31_runtime_test //third_party/mesa:glthread_test
 ```
 
-The result is `bazel-bin/runtime/gizlet-runtime-1-g31-o3.sqfs`. Its additional driver set targets Cortex-A35 and uses `-O3` for all Mesa C and C++ compilation units. The build checks the last optimization flag on each compiler command. Only the extra EGL vendor, GBM loader, GBM backend and Gallium libraries are built this way. The Debian stack, kernel, firmware and application binaries are unchanged.
-
-Use the [Runtime 1 activation procedure](../../runtime/README.md#activating-a-new-build) on a test device with an expanded data partition. The standalone target is independent of the initial card image and signed release workflows.
-
-## Initial card image
-
-To test the smaller driver within the initial 128 MiB data filesystem, use the image profile. It keeps `-O3` on the GL API, Gallium helpers and G31 draw path and optimizes the remaining code for size. Its test writes and reads back the runtime using the initial ext4 layout.
-
-```sh
-bazel build --config=rk3326 --define=gizlet_g31=1 //runtime:gizlet-runtime-1
-bazel test --config=rk3326 --define=gizlet_g31=1 //runtime:g31_image_test
-```
-
-## Select the driver
-
-Both profiles put the additional stack under `lib/g31`. To compare it against the normal Mesa stack, point `rt` at the mounted or extracted test runtime and run the same program twice.
+Use `bazel-bin/runtime/gizlet-runtime-1-g31-o3.sqfs` with the [local activation procedure](../../runtime/README.md#activating-a-new-build). Set `rt` to the mounted runtime. Only the exact value `1` selects the private driver. An explicit request fails if any of the four libraries is missing.
 
 ```sh
 GIZLET_PANFROST_G31=0 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info"
 GIZLET_PANFROST_G31=1 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info"
+GIZLET_PANFROST_G31=1 mesa_glthread=false PAN_THROTTLE_DEPTH=1 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info"
 ```
 
-Only the exact value `1` enables the additional libraries. An explicit request fails on a runtime that lacks them. Omit the variable to return to the standard libraries. This selection applies to executables launched directly by `gizlet-run`.
+PortMaster builds its own environment. A port invoking an executable directly must put `$GIZLET_RUNTIME_1/lib/g31` first in `LD_LIBRARY_PATH` and set `GBM_BACKENDS_PATH` to that directory. Check the loaded paths in `/proc/<pid>/maps`. An app that prioritizes bundled libraries continues to use those libraries after a reload.
 
-PortMaster constructs its own environment. A GBM/KMS port that launches a binary directly can select the shared stack by putting `$GIZLET_RUNTIME_1/lib/g31` first in `LD_LIBRARY_PATH` and setting `GBM_BACKENDS_PATH` to that same directory before exec. An application that puts its own libraries first will continue using them after a runtime reload. Check the process mappings and file hashes to verify which build loaded.
+## Patch guide
 
-## What changes
+The GL series adapts the [Zenith RK3326 patches](https://github.com/zenmode-adri/Zenith/tree/c8f9cd83d426ecceffcd4033e863d882e74f09a8/projects/ROCKNIX/packages/graphics/mesa/patches/RK3326) and [app profiles](https://github.com/zenmode-adri/Zenith/blob/c8f9cd83d426ecceffcd4033e863d882e74f09a8/projects/ROCKNIX/packages/graphics/mesa/config/RK3326/01-zenith-panfrost.conf) from Mesa 26.0.4 to 26.2.8. [Arch R's GL thread work](https://github.com/archr-linux/Arch-R/commit/28d56fbc5ea13adaa9e92b2cb30770698b8edeb3) informed the threading changes. See [Zenith's measurements](https://github.com/zenmode-adri/Zenith/blob/c8f9cd83d426ecceffcd4033e863d882e74f09a8/docs/PANFROST-STUDY.md) for their hardware, workloads and limits. The separate PanVK patch 020 is outside this GLES build.
 
-Mesa normally caches GPU buffer objects but unmaps their CPU addresses at the end of a batch. Repeatedly writing the same command buffers then incurs another round of page faults. The patch keeps the existing mapping for private 64 KiB G31 batch buffers. Application resources, shared buffers, executable shaders and GPU-only varying storage are excluded. The existing GPU wait still applies. A kernel refusal or error when restoring a purgeable buffer discards the entry. Eviction and teardown unmap it.
+Both profiles apply [g31-batch.patch](patches/g31-batch.patch) first. The full build then applies [the numbered patches](patches/zenith) with zero fuzz. Set overrides before starting the application.
 
-Idle mappings can hold pages until eviction, so a per-device limit of 4 MiB bounds additional retained memory. Active buffers remain subject to normal application demand. The allocation sizes stay unchanged. A driver debug flag disables this optimization.
+| Files | Default in the private O3 driver | How to compare |
+| --- | --- | --- |
+| Batch, 001–002 | Reuse private CPU mappings up to 256 KiB each and 4 MiB total idle per device. Skip both madvise calls only for that bounded set. Keep GPU waits, check kernel retention for reclaimable objects and unmap on eviction. Reduce kernel label and trace overhead. | `PAN_BO_KEEP_MAX=0 PAN_BO_MADVISE=1 PAN_KERNEL_LABELS=1` |
+| 003 | Mirror uploaded index ranges for eligible buffers up to 16 MiB each. Invalidate on writes and lock min/max lookups. | `PAN_NO_INDEX_SHADOW=1` |
+| 004–005, 016 | Enable GL dispatch on a worker thread and avoid replacing buffer storage on unsynchronized maps. Embed app settings in this build. PPSSPP uses blits in place of the copy-image extensions. | `mesa_glthread=false` disables dispatch. `PAN_GLTHREAD=false` withdraws the driver capability. |
+| 006–007 | NEON index scans and a last-buffer shortcut stay off as in Zenith. | `PAN_OPT=264120` adds bits 8 and 16 to the default mask. |
+| 008, 013, 015, 019 | Specialize fragment shaders for uniforms and branches, cap variant growth and check the fragment variant before reusing varying linkage. | Clear bits 32 and 262144 of `PAN_OPT`. |
+| 009–012 | Fold half-precision conversions, skip pressure scheduling above the threshold and favor the critical path on ties. Preserve flush-to-zero behavior. | Clear bits 128, 256, 512 and 1024. |
+| 014 | Keep a ring of three swap fences. This can add up to two frames of input delay. | `PAN_THROTTLE_DEPTH=1` restores single-fence throttling. |
+| 017 | Cache one read-only staging texture per context for eligible color transfers of 64 KiB to 4 MiB. Fall back to normal mapping when the system DMA heap is inaccessible. | `PAN_RB_CACHED=0` |
+| 018 | Reserve tile checksums for display or shareable targets on G31. | `PAN_CRC_ALL=1` |
 
-## Validation
+`PAN_OPT=264096` is the default. `PAN_OPT=0` disables the optional compiler passes and leaves the memory, thread and fence settings independent. These switches help isolate individual changes. Select the standard driver to bypass the entire series.
 
-Use the same binary, display mode and scene on both paths. Record the renderer, compare reference images, measure submitting-thread CPU time and minor faults, and check for GPU errors. Include single-draw and pixel-heavy controls alongside workloads with hundreds of draws. Compare a build from the same source without the patch to distinguish the code change from other differences in compiler flags. Mesa's no-op DRM shim can exercise the CPU path but cannot render pixels or predict hardware frame rates.
+## Profile-guided builds
 
-The driver uses a private Debian trixie build root for the LLVM 19 OpenCL compiler and Meson. Regenerate its package lock with `python3 -I devops/bazel/debian/update_lock.py third_party/mesa/packages.json` from the repository root. Keep the [Mesa source](repositories.bzl) in sync with the runtime's Mesa version and copyright file. The extra compiler dependencies and the DRM shim are excluded from the runtime.
+PGO needs counters generated by the same sources, compiler and object layout. Keep them local. Start with an empty writable directory on the device, launch the training application and exit normally so GCC can flush its counters.
+
+```sh
+bazel build --config=rk3326 --define=gizlet_g31_pgo=generate //runtime:gizlet-runtime-1-g31-o3
+```
+
+After activating the training runtime, run representative scenes on the handheld. In the build VM the original object paths start with `/tmp/build/`, so strip two path components.
+
+```sh
+GCOV_PREFIX="$counters" GCOV_PREFIX_STRIP=2 GIZLET_PANFROST_G31=1 "$rt/bin/gizlet-run" "$app"
+```
+
+Copy the resulting `src/` tree into the ignored `third_party/mesa/pgo/` directory. The build requires the Panfrost shader counters and rejects control-flow mismatches. Unexercised files may produce GCC missing-profile warnings.
+
+```sh
+bazel build --config=rk3326 --define=gizlet_g31_pgo=use //runtime:gizlet-runtime-1-g31-o3
+```
+
+For a separate LTO experiment add `--define=gizlet_g31_lto=1`. This opts into Mesa's `allow-broken-lto` setting. Upstream considers it unsupported. PGO and LTO are both off in the ordinary O3 artifact. No training data from another firmware is shipped.
+
+## Initial card image
+
+The 128 MiB data filesystem uses a separate compact build with only the original mapping change for private 64 KiB batch buffers and the [size profile](patches/g31-size.patch). It keeps both madvise calls and retains at most 4 MiB of idle mappings. The main draw paths use `-O3`. This test writes and reads back the actual initial ext4 layout.
+
+```sh
+bazel test --config=rk3326 --define=gizlet_g31=1 //runtime:g31_image_test
+```
+
+## Validation and maintenance
+
+The no-op DRM test submits indexed draws, switches uniforms, checks GL errors and verifies the worker thread with and without overrides. The shim executes no GPU instructions and stays out of the runtime. On hardware, compare the same scene with matched clocks, temperature and display settings. Check reference images, frame-time percentiles, input latency, low-memory recovery, GPU faults and repeated exits. Include apps with shared contexts and large texture readbacks.
+
+Regenerate the isolated trixie build root lock with `python3 -I devops/bazel/debian/update_lock.py third_party/mesa/packages.json`. Keep the source pin aligned with Runtime 1 and its Mesa copyright file.

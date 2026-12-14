@@ -60,7 +60,7 @@ This command accepts local images and requires a compatible runtime 1 build. Ins
 
 ## Optional Mali-G31 driver
 
-For direct GLES rendering tests on RK3326, the [G31 batch buffer build](../third_party/mesa/README.md) adds a private Mesa stack with bounded reuse of command-buffer mappings. The standard build and graphics path remain the default.
+For direct GLES rendering tests on RK3326, the [optional Mesa build](../third_party/mesa/README.md) adds a private Panfrost stack. The expanded-card O3 runtime includes the full G31 patch series. The initial image has a separate compact profile. The standard build and graphics path remain the default.
 
 ## Graphics probe
 
