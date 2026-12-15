@@ -24,7 +24,8 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
 chmod 644 /tmp/ca.pem
 export SSL_CERT_FILE=/tmp/ca.pem
 # One test at a time: tests in one process otherwise disturb each other's
-# sockets, locks and timing now and then. Standard input is no terminal, in
-# the namespace as in the VM, whose console it would be.
+# sockets, locks and timing now and then. Every test program runs even after
+# one fails, so a failing run reports all its failures. Standard input is no
+# terminal, in the namespace as in the VM, whose console it would be.
 exec setpriv --reuid=65534 --regid=65534 --clear-groups -- \
-    cargo test --offline --locked --features gizlet-os -- --test-threads=1 < /dev/null
+    cargo test --offline --locked --features gizlet-os --no-fail-fast -- --test-threads=1 < /dev/null
