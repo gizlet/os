@@ -56,6 +56,9 @@ use_repo(esp_hosted, "esp_hosted")
 bun = use_extension("//third_party/bun:repositories.bzl", "bun")
 use_repo(bun, "bun")
 
+gizlet_lan = use_extension("//third_party/gizlet-lan:repositories.bzl", "gizlet_lan")
+use_repo(gizlet_lan, "gizlet_lan")
+
 mesa = use_extension("//third_party/mesa:repositories.bzl", "mesa")
 use_repo(mesa, "mesa")
 

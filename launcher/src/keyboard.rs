@@ -124,6 +124,8 @@ pub enum Purpose {
     ParentPin(Pin),
     /// An `ipp://` or `ipps://` printer address.
     PrinterAddress,
+    /// An 8-character Virtual LAN Gateway invite code.
+    LanJoinCode,
 }
 
 pub enum Outcome {
@@ -201,7 +203,10 @@ impl Keyboard {
 
     /// Whether the text can be hidden: everything but Store searches and links.
     pub fn hideable(&self) -> bool {
-        !matches!(self.purpose, Purpose::StoreSearch | Purpose::StoreLink(_) | Purpose::PrinterAddress)
+        !matches!(
+            self.purpose,
+            Purpose::StoreSearch | Purpose::StoreLink(_) | Purpose::PrinterAddress | Purpose::LanJoinCode
+        )
     }
 
     /// Plain text in the clear, starting from `current`.
@@ -234,6 +239,15 @@ impl Keyboard {
         kb.purpose = Purpose::ParentPin(pin);
         kb.row = 0;
         kb.max_len = gizlet_launcher::parental::PIN_DIGITS.1;
+        kb
+    }
+
+    /// A Virtual LAN Gateway join code (uppercase alphanumeric).
+    pub fn lan_join_code(title: String) -> Keyboard {
+        let mut kb = Keyboard::ssh_password(title, "");
+        kb.purpose = Purpose::LanJoinCode;
+        kb.shift = true;
+        kb.max_len = 16;
         kb
     }
 

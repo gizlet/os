@@ -1,0 +1,476 @@
+//! Gizlet Virtual LAN client interface for Gizlet OS (`gizlet-lan` daemon).
+//!
+//! Talks to the privileged `gizlet-lan` daemon over `/run/gizlet/lan.sock` using
+//! line-delimited JSON, persists the user's auto-reconnect preference in
+//! `<prefix>/device/settings/lan-gateway.json`, and checks whether
+//! `/usr/lib/gizlet/gizlet-lan` is present (OTA updates do not modify the
+//! read-only rootfs, so older flashed cards may not have the binary yet).
+
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Installed path of `gizlet-lan` inside Gizlet OS rootfs.
+pub const DEFAULT_BINARY: &str = "/usr/lib/gizlet/gizlet-lan";
+/// Default Unix domain socket served by `gizlet-lan.service`.
+pub const DEFAULT_SOCKET: &str = "/run/gizlet/lan.sock";
+/// Per-IPC call timeout so UI background threads never block indefinitely.
+const IPC_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Saved auto-reconnect target under `<prefix>/device/settings/lan-gateway.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedLanGateway {
+    pub gateway_id: String,
+    #[serde(default)]
+    pub gateway_name: String,
+    #[serde(default)]
+    pub auto_connect: bool,
+}
+
+impl SavedLanGateway {
+    pub fn path(prefix: &Path) -> PathBuf {
+        prefix.join("device/settings/lan-gateway.json")
+    }
+
+    pub fn load(prefix: &Path) -> Option<Self> {
+        let bytes = std::fs::read(Self::path(prefix)).ok()?;
+        let saved: Self = serde_json::from_slice(&bytes).ok()?;
+        if saved.gateway_id.trim().is_empty() {
+            return None;
+        }
+        Some(saved)
+    }
+
+    pub fn save(&self, prefix: &Path) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        crate::write_atomic(&Self::path(prefix), &bytes)
+    }
+
+    pub fn clear(prefix: &Path) {
+        let _ = std::fs::remove_file(Self::path(prefix));
+    }
+}
+
+/// One peer reported by `gizlet-lan` inside the active Virtual LAN.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanPeer {
+    pub ip: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub lan_key: Option<String>,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub is_host: bool,
+}
+
+/// Live status snapshot returned by `gizlet-lan` IPC (`status` / `connect` / `disconnect`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub gateway_id: Option<String>,
+    #[serde(default)]
+    pub gateway_name: Option<String>,
+    #[serde(default)]
+    pub ipv4: Option<String>,
+    #[serde(default)]
+    pub gw_ipv4: Option<String>,
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub tx_bps: u64,
+    #[serde(default)]
+    pub rx_bps: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub peers: Vec<LanPeer>,
+}
+
+impl DaemonStatus {
+    pub fn idle() -> Self {
+        Self {
+            mode: "idle".into(),
+            state: "idle".into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.mode == "client" && self.state == "connected"
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.state.as_str(), "connecting" | "connected" | "reconnecting" | "running")
+    }
+}
+
+/// Resolves the `gizlet-lan` binary path (overrideable via `GIZLET_LAN_BIN` for tests/dev).
+pub fn binary_path() -> PathBuf {
+    std::env::var_os("GIZLET_LAN_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_BINARY))
+}
+
+/// Resolves the `gizlet-lan` IPC Unix socket path (overrideable via `GIZLET_LAN_SOCK`).
+pub fn socket_path() -> PathBuf {
+    std::env::var_os("GIZLET_LAN_SOCK")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET))
+}
+
+/// Whether `gizlet-lan` is installed on this system (or a custom socket is configured).
+pub fn is_available() -> bool {
+    if std::env::var_os("GIZLET_LAN_SOCK").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    binary_path().is_file()
+}
+
+/// Starts `gizlet-lan.service` via `systemctl` on Linux when the socket is absent.
+#[cfg(target_os = "linux")]
+pub fn ensure_service_started() -> Result<(), String> {
+    let sock = socket_path();
+    if sock.exists() {
+        return Ok(());
+    }
+    if std::env::var_os("GIZLET_LAN_SOCK").is_some() {
+        return Err("LAN daemon socket is not ready".into());
+    }
+    let out = std::process::Command::new("systemctl")
+        .args(["start", "gizlet-lan.service"])
+        .output()
+        .map_err(|e| format!("systemctl start gizlet-lan: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("gizlet-lan.service failed: {}", stderr.trim()));
+    }
+    for _ in 0..30 {
+        if sock.exists() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("timed out waiting for /run/gizlet/lan.sock".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn ensure_service_started() -> Result<(), String> {
+    if socket_path().exists() {
+        Ok(())
+    } else {
+        Err("gizlet-lan daemon is not running".into())
+    }
+}
+
+/// Stops `gizlet-lan.service` on Linux so idle handhelds consume zero RAM/CPU.
+#[cfg(target_os = "linux")]
+pub fn stop_service() {
+    if std::env::var_os("GIZLET_LAN_SOCK").is_none() {
+        let _ = std::process::Command::new("systemctl")
+            .args(["stop", "gizlet-lan.service"])
+            .status();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn stop_service() {}
+
+#[derive(Deserialize)]
+struct RawIpcReply {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(flatten)]
+    status: DaemonStatus,
+}
+
+/// Sends one NDJSON request to `sock` and parses the JSON response.
+#[cfg(unix)]
+pub fn ipc_call_at(sock: &Path, request: &serde_json::Value) -> Result<DaemonStatus, String> {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(sock).map_err(|e| format!("LAN daemon unavailable: {e}"))?;
+    let _ = stream.set_read_timeout(Some(IPC_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IPC_TIMEOUT));
+
+    let mut line = serde_json::to_string(request).map_err(|e| e.to_string())?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("LAN IPC write failed: {e}"))?;
+    stream.flush().map_err(|e| format!("LAN IPC flush failed: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut reply_line = String::new();
+    reader
+        .read_line(&mut reply_line)
+        .map_err(|e| format!("LAN IPC read failed: {e}"))?;
+    if reply_line.trim().is_empty() {
+        return Err("LAN daemon closed connection".into());
+    }
+    let reply: RawIpcReply = serde_json::from_str(&reply_line)
+        .map_err(|e| format!("invalid LAN IPC response: {e}"))?;
+    if !reply.ok {
+        return Err(reply.error.unwrap_or_else(|| "LAN operation failed".into()));
+    }
+    Ok(reply.status)
+}
+
+#[cfg(not(unix))]
+pub fn ipc_call_at(_sock: &Path, _request: &serde_json::Value) -> Result<DaemonStatus, String> {
+    Err("Unix IPC not supported on this platform".into())
+}
+
+/// Queries live daemon status.
+///
+/// Returns `Ok(DaemonStatus::idle())` when the daemon is not running (`NotFound` /
+/// `ConnectionRefused`), and `Err(_)` on transient IPC timeouts, I/O errors, or malformed replies
+/// so callers can keep the last known state and retry rather than treating it as disconnected.
+#[cfg(unix)]
+pub fn query_status_at(sock: &Path) -> Result<DaemonStatus, String> {
+    use std::os::unix::net::UnixStream;
+
+    if !sock.exists() {
+        return Ok(DaemonStatus::idle());
+    }
+    let mut stream = match UnixStream::connect(sock) {
+        Ok(s) => s,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+            return Ok(DaemonStatus::idle());
+        }
+        Err(e) => return Err(format!("LAN daemon unavailable: {e}")),
+    };
+    let _ = stream.set_read_timeout(Some(IPC_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IPC_TIMEOUT));
+
+    stream
+        .write_all(b"{\"op\":\"status\"}\n")
+        .map_err(|e| format!("LAN IPC write failed: {e}"))?;
+    stream.flush().map_err(|e| format!("LAN IPC flush failed: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut reply_line = String::new();
+    reader
+        .read_line(&mut reply_line)
+        .map_err(|e| format!("LAN IPC read failed: {e}"))?;
+    if reply_line.trim().is_empty() {
+        return Err("LAN daemon closed connection".into());
+    }
+    let reply: RawIpcReply = serde_json::from_str(&reply_line)
+        .map_err(|e| format!("invalid LAN IPC response: {e}"))?;
+    if !reply.ok {
+        return Err(reply.error.unwrap_or_else(|| "LAN operation failed".into()));
+    }
+    Ok(reply.status)
+}
+
+#[cfg(not(unix))]
+pub fn query_status_at(_sock: &Path) -> Result<DaemonStatus, String> {
+    Ok(DaemonStatus::idle())
+}
+
+pub fn query_status() -> Result<DaemonStatus, String> {
+    query_status_at(&socket_path())
+}
+
+/// Connects to `gateway_id` via `gizlet-lan`, starting `gizlet-lan.service` on demand.
+pub fn connect(
+    gateway_id: &str,
+    api_base: &str,
+    token: &str,
+    hostname: Option<&str>,
+    lan_key: Option<&str>,
+) -> Result<DaemonStatus, String> {
+    ensure_service_started()?;
+    let sock = socket_path();
+    ipc_call_at(
+        &sock,
+        &serde_json::json!({
+            "op": "connect",
+            "gateway_id": gateway_id,
+            "api_base": api_base,
+            "token": token,
+            "hostname": hostname,
+            "lan_key": lan_key,
+        }),
+    )
+}
+
+/// Disconnects from the active Gateway and stops `gizlet-lan.service` to free resources.
+pub fn disconnect() -> DaemonStatus {
+    let sock = socket_path();
+    if sock.exists() {
+        let _ = ipc_call_at(&sock, &serde_json::json!({ "op": "disconnect" }));
+    }
+    stop_service();
+    DaemonStatus::idle()
+}
+
+/// Clears saved Virtual LAN auto-connect state, scrubs credentials from any running daemon,
+/// disconnects, and stops `gizlet-lan.service`. Invoked from shared account-removal paths
+/// (`Store::detach_session`, `Store::forget`, sign-in replacement, and Launcher sign-out).
+pub fn reset_account_at(prefix: &Path, sock: &Path) {
+    SavedLanGateway::clear(prefix);
+    if sock.exists() {
+        let _ = ipc_call_at(sock, &serde_json::json!({ "op": "auth_clear" }));
+        let _ = ipc_call_at(sock, &serde_json::json!({ "op": "disconnect" }));
+    }
+    stop_service();
+}
+
+pub fn reset_account(prefix: &Path) {
+    reset_account_at(prefix, &socket_path());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_gateway_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("gizlet-lan-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(SavedLanGateway::load(&dir), None);
+
+        let saved = SavedLanGateway {
+            gateway_id: "gw_123".into(),
+            gateway_name: "Weekend".into(),
+            auto_connect: true,
+        };
+        saved.save(&dir).unwrap();
+        assert_eq!(SavedLanGateway::load(&dir), Some(saved));
+
+        SavedLanGateway::clear(&dir);
+        assert_eq!(SavedLanGateway::load(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_client_talks_to_mock_unix_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("gizlet-lan-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("lan.sock");
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            reader.read_line(&mut line).unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["op"], "connect");
+            assert_eq!(req["gateway_id"], "gw_abc");
+            assert_eq!(req["lan_key"], "spki-hex-123");
+            let resp = serde_json::json!({
+                "ok": true,
+                "mode": "client",
+                "state": "connected",
+                "gateway_id": "gw_abc",
+                "gateway_name": "Club",
+                "ipv4": "10.199.0.4",
+                "gw_ipv4": "10.199.0.1",
+                "shared": true,
+                "path": "direct",
+                "rtt_ms": 14,
+                "peers": [{ "ip": "10.199.0.1", "hostname": "mac-mini", "is_host": true }]
+            });
+            writeln!(stream, "{resp}").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let status = ipc_call_at(
+            &sock,
+            &serde_json::json!({
+                "op": "connect",
+                "gateway_id": "gw_abc",
+                "api_base": "https://gizlet.io",
+                "token": "tok",
+                "lan_key": "spki-hex-123"
+            }),
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert!(status.is_connected());
+        assert_eq!(status.ipv4.as_deref(), Some("10.199.0.4"));
+        assert!(status.shared);
+        assert_eq!(status.rtt_ms, Some(14));
+        assert_eq!(status.peers.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_status_propagates_transient_errors_and_reset_clears_state() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("gizlet-lan-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("lan.sock");
+
+        // Missing socket means daemon stopped -> Ok(idle).
+        assert_eq!(query_status_at(&sock).unwrap(), DaemonStatus::idle());
+
+        // Malformed IPC reply -> Err (not silently collapsed to idle).
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = reader.read_line(&mut line);
+            let _ = writeln!(stream, "not-json");
+            let _ = stream.flush();
+
+            // Then handle reset_account_at: auth_clear + disconnect.
+            let mut ops = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut l = String::new();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                r.read_line(&mut l).unwrap();
+                let req: serde_json::Value = serde_json::from_str(&l).unwrap();
+                ops.push(req["op"].as_str().unwrap_or("").to_string());
+                let _ = writeln!(s, "{{\"ok\":true,\"mode\":\"idle\",\"state\":\"idle\"}}");
+                let _ = s.flush();
+            }
+            ops
+        });
+
+        assert!(query_status_at(&sock).is_err());
+
+        SavedLanGateway {
+            gateway_id: "gw_1".into(),
+            gateway_name: "Club".into(),
+            auto_connect: true,
+        }
+        .save(&dir)
+        .unwrap();
+        reset_account_at(&dir, &sock);
+        assert_eq!(SavedLanGateway::load(&dir), None);
+        assert_eq!(server.join().unwrap(), vec!["auth_clear", "disconnect"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

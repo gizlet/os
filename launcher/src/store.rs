@@ -32,7 +32,7 @@
 
 mod account;
 
-pub use account::{is_device_id, Account, DeviceCode, DeviceInfo, CLIENT_ID};
+pub use account::{is_device_id, Account, DeviceCode, DeviceInfo, LanGateway, CLIENT_ID};
 
 use crate::apps::{self, App, Kind, Library};
 use crate::sites;

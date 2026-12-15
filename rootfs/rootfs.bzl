@@ -46,6 +46,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-data.service": "usr/lib/systemd/system/gizlet-data.service",
     "//rootfs:usr/lib/systemd/system/gizlet-hostname.service": "usr/lib/systemd/system/gizlet-hostname.service",
     "//rootfs:usr/lib/systemd/system/gizlet-inbox.service": "usr/lib/systemd/system/gizlet-inbox.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-lan.service": "usr/lib/systemd/system/gizlet-lan.service",
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.service": "usr/lib/systemd/system/gizlet-late-log.service",
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.timer": "usr/lib/systemd/system/gizlet-late-log.timer",
     "//services/session:gizlet-session.service": "usr/lib/systemd/system/gizlet-session.service",
@@ -67,6 +68,8 @@ ROOTFS_FILES = {
     "@launcher_crates//:rayui/fonts/DroidSansFallback-LICENSE.txt": "usr/share/licenses/gizlet-launcher/DroidSansFallback-LICENSE.txt",
     "@launcher_crates//:rayui/fonts/Inter-OFL.txt": "usr/share/licenses/gizlet-launcher/Inter-OFL.txt",
     "@launcher_crates//:rayui/fonts/SpaceGrotesk-OFL.txt": "usr/share/licenses/gizlet-launcher/SpaceGrotesk-OFL.txt",
+    "@gizlet_lan//:LICENSE-MIT": "usr/share/licenses/gizlet-lan/LICENSE-MIT",
+    "@gizlet_lan//:LICENSE-APACHE": "usr/share/licenses/gizlet-lan/LICENSE-APACHE",
 }
 
 ROOTFS_EXECUTABLES = {
@@ -90,6 +93,7 @@ ROOTFS_EXECUTABLES = {
     "//rootfs:usr/lib/gizlet/launcher-release": "usr/lib/gizlet/launcher-release",
     "//services/session:booter": "usr/lib/gizlet/gizlet-booter",
     "//services/splash:splash": "usr/lib/gizlet/gizlet-splash",
+    "@gizlet_lan//:gizlet-lan": "usr/lib/gizlet/gizlet-lan",
 }
 
 ROOTFS_ENABLE = [
@@ -164,4 +168,6 @@ ROOTFS_LICENSES = [
     "gizlet-launcher/Inter-OFL.txt",
     "gizlet-launcher/SpaceGrotesk-OFL.txt",
     "gizlet-launcher/UNICODE-LICENSE.txt",
+    "gizlet-lan/LICENSE-MIT",
+    "gizlet-lan/LICENSE-APACHE",
 ]

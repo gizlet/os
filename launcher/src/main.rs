@@ -25,6 +25,7 @@ mod fs_watch;
 mod i18n;
 mod input;
 mod keyboard;
+mod lan_ui;
 mod printers;
 mod qr;
 mod remote_ui;

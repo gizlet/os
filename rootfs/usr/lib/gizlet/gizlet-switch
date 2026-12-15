@@ -39,6 +39,7 @@ unit_of() {
     case "$1" in
         wifi) echo iwd.service ;;
         ssh) echo ssh.service ;;
+        lan) echo gizlet-lan.service ;;
         *) usage ;;
     esac
 }
@@ -241,6 +242,9 @@ case "${1:-}" in
         for name in wifi ssh; do
             [ -e "$dir/$name" ] && systemctl --no-block start "$(unit_of "$name")"
         done
+        if [ -f /data/device/settings/lan-gateway.json ] && [ -x /usr/lib/gizlet/gizlet-lan ]; then
+            systemctl --no-block start gizlet-lan.service
+        fi
         exit 0
         ;;
     apply-password)
