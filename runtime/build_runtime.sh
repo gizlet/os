@@ -119,7 +119,7 @@ if [ -f /in/g31.tar ]; then
     tar -xf /in/g31.tar -C "$dir"
     mv "$dir/gbm/dri_gbm.so" "$dir/"
     rmdir "$dir/gbm"
-    for so in libEGL_mesa.so.0 libgbm.so.1 libgallium-26.0.4.so dri_gbm.so; do
+    for so in libEGL_mesa.so.0 libgbm.so.1 libgallium-26.3.2.so dri_gbm.so; do
         test -s "$dir/$so"
     done
     install -m 0644 /in/00-gizlet-g31.conf "$dir/drirc.d/"

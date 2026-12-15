@@ -9,8 +9,8 @@ export CXXFLAGS="$CFLAGS"
 
 mkdir src
 tar -xJf /in/mesa.tar.xz --strip-components=1 -C src
-# Both G31 builds consume the original Zenith 001–019 series in lexical order.
-# Stop if a pin disappears, a number repeats, or a context no longer matches.
+# Both G31 builds consume the adapted G31 001–019 series in lexical order.
+# Stop if a patch disappears, a number repeats, or a context no longer matches.
 index=0
 for patch in /in/patches/*.patch; do
     index=$((index + 1))
@@ -37,9 +37,9 @@ case "$2" in
             export CFLAGS="$CFLAGS -fprofile-correction -Werror=coverage-mismatch"
             export CXXFLAGS="$CFLAGS"
         fi
-        # Keep LTO opt-in for benchmarking against the ordinary O3 build.
+        # Mesa explicitly marks LTO unsupported. Require a separate opt-in.
         if [ "$4" = 1 ]; then
-            options="$options -Db_lto=true -Db_lto_threads=3"
+            options="$options -Db_lto=true -Db_lto_threads=3 -Dallow-broken-lto=true"
         fi
         ;;
     *) echo "Unknown G31 build profile: $2" >&2; exit 1 ;;

@@ -1,0 +1,123 @@
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -134,6 +134,9 @@
+
+       /* Bytes still mapped in the idle list, protected by bo_cache.lock. */
+       size_t mapped_bytes;
++      size_t keep_max;
++      bool madvise;
++      bool kernel_labels;
+    } bo_cache;
+
+    struct pan_fb_preload_cache fb_preload_cache;
+--- a/src/gallium/drivers/panfrost/pan_device.c
++++ b/src/gallium/drivers/panfrost/pan_device.c
+@@ -6,8 +6,9 @@
+ #include <xf86drm.h>
+
+ #include "drm-uapi/panfrost_drm.h"
+ #include "util/hash_table.h"
++#include "util/u_debug.h"
+ #include "util/macros.h"
+ #include "util/u_math.h"
+ #include "util/u_thread.h"
+ #include "pan_bo.h"
+@@ -81,8 +82,18 @@
+
+    pthread_mutex_init(&dev->bo_cache.lock, NULL);
+    list_inithead(&dev->bo_cache.lru);
+
++   /* Freeze the policy before any BO is allocated. The same policy must
++    * apply to both halves of each madvise pair, even across threads.
++    */
++   const bool tune = !dev->debug &&
++                     panfrost_device_gpu_prod_id(dev) == PAN_PROD_ID(7, 0, 3);
++   dev->bo_cache.keep_max = tune ?
++      MIN2(debug_get_unsigned_option("PAN_BO_KEEP_MAX", 262144), 262144) : 0;
++   dev->bo_cache.madvise = !tune || debug_get_bool_option("PAN_BO_MADVISE", false);
++   dev->bo_cache.kernel_labels = !tune || debug_get_bool_option("PAN_KERNEL_LABELS", false);
++
+    for (unsigned i = 0; i < ARRAY_SIZE(dev->bo_cache.buckets); ++i)
+       list_inithead(&dev->bo_cache.buckets[i]);
+
+    /* Initialize pandecode before we start allocating */
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -219,7 +219,9 @@
+       /* This one works, splice it out of the cache */
+       panfrost_bo_cache_remove(entry);
+
+-      if (!pan_kmod_bo_make_unevictable(entry->kmod_bo)) {
++      /* Unmapped entries always participated in kernel reclamation. */
++      if ((!entry->ptr.cpu || dev->bo_cache.madvise) &&
++          !pan_kmod_bo_make_unevictable(entry->kmod_bo)) {
+          panfrost_bo_free(entry);
+          continue;
+       }
+@@ -273,18 +275,21 @@
+    struct list_head *bucket = pan_bucket(dev, MAX2(panfrost_bo_size(bo), 4096));
+    struct timespec time;
+
+-   /* Avoid refaulting descriptor pages on every batch. Only retain small
+-    * private mappings. A VMA may hold pages until the entry is removed.
+-    * Check both GPU completion and MADV_WILLNEED before reusing them.
++   /* Only this bounded subset can skip BOTH madvise calls. The cache
++    * lock protects accounting and no entry is remapped before removal.
++    * GPU completion is checked on every hit, including resident BOs.
+     */
+    const size_t size = panfrost_bo_size(bo);
+-   if ((bo->flags & PAN_BO_G31_BATCH) && bo->ptr.cpu && size == 65536 &&
++   const unsigned excluded = PAN_BO_EXECUTE | PAN_BO_GROWABLE | PAN_BO_INVISIBLE |
++                             PAN_BO_SHAREABLE | PAN_BO_SHARED;
++   if (!(bo->flags & excluded) && bo->ptr.cpu && size <= dev->bo_cache.keep_max &&
+        dev->bo_cache.mapped_bytes + size <= 4 * 1024 * 1024)
+       dev->bo_cache.mapped_bytes += size;
+    else
+       panfrost_bo_munmap(bo);
+
+-   pan_kmod_bo_make_evictable(bo->kmod_bo);
++   if (!bo->ptr.cpu || dev->bo_cache.madvise)
++      pan_kmod_bo_make_evictable(bo->kmod_bo);
+
+    /* Add us to the bucket */
+    list_addtail(&bo->bucket_link, bucket);
+@@ -468,9 +473,6 @@
+     * the slot has been returned already.
+     */
+    if (bo->dev && p_atomic_read(&bo->refcnt) == 0) {
+-      if (!(bo->flags & PAN_BO_G31_BATCH))
+-         panfrost_bo_munmap(bo);
+-
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
+          pandecode_inject_free(dev->decode_ctx, bo->ptr.gpu,
+                                panfrost_bo_size(bo));
+@@ -594,7 +596,7 @@
+
+    bo->label = label;
+
+-   if (set_kernel_label)
++   if (set_kernel_label && bo->dev->bo_cache.kernel_labels)
+       pan_kmod_set_bo_label(bo->dev->kmod.dev, bo->kmod_bo, label);
+
+    simple_mtx_unlock(&bo->lock);
+--- a/src/util/perf/cpu_trace.h
++++ b/src/util/perf/cpu_trace.h
+@@ -155,6 +155,7 @@
+ {
+    struct _mesa_trace_scope scope = { .cond = cond };
+
++#if defined(HAVE_PERFETTO) || defined(HAVE_GPUVIS) || defined(HAVE_SYSPROF) || DETECT_OS_ANDROID
+    if (unlikely(cond)) {
+       char name[_MESA_TRACE_SCOPE_MAX_NAME_LENGTH];
+       va_list args;
+@@ -169,6 +170,10 @@
+       _MESA_GPUVIS_TRACE_BEGIN(name);
+       _MESA_SYSPROF_TRACE_BEGIN(scope.sysprof_trace, name);
+    }
++#else
++   /* This build has no consumer for the formatted string. */
++   (void)format;
++#endif
+
+    return scope;
+ }

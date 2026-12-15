@@ -60,7 +60,13 @@ This command accepts local images and requires a compatible runtime 1 build. Ins
 
 ## Optional Mali-G31 driver
 
-For direct GLES rendering tests on RK3326, the [optional Mesa build](../third_party/mesa/README.md) adds a private Panfrost stack. The expanded-card O3 build and the optional compact image both use Mesa 26.0.4 with the original Zenith patches and per-app GL settings. Use `GIZLET_PANFROST_G31=1` with `gizlet-run` to select the G31 stack. Its [GLThread default](00-gizlet-g31.conf) applies to OpenGL and GLES applications, with Mesa’s per-app exceptions. Use `mesa_glthread=false` to disable the worker for one launch. Debian Mesa remains the default graphics stack.
+For direct GLES rendering tests on RK3326, the [optional Mesa build](../third_party/mesa/README.md) adds a private Panfrost stack. The expanded-card O3 build and the optional compact image both use Mesa 26.3.2 with Gizlet’s port of the Zenith patches and per-app GL settings. Use `GIZLET_PANFROST_G31=1` with `gizlet-run` to select the G31 stack. Its [GLThread default](00-gizlet-g31.conf) applies to OpenGL and GLES applications, with Mesa’s per-app exceptions. Use `mesa_glthread=false` to disable the worker for one launch. Debian Mesa remains the default graphics stack.
+
+### Updating the optional driver
+
+On a compatible installation with an expanded data partition, build the [standalone Runtime 1 image](../third_party/mesa/README.md#build-and-compare) and follow [local activation](#activating-a-new-build). Restart the launcher before starting an application from its menu so the next process inherits the selected runtime. The new userspace driver requires no card reflash or kernel change.
+
+Current [stable](../.github/workflows/release.yml) and [development](../.github/workflows/dev-release.yml) OTA jobs package the standard `//runtime:gizlet-runtime-1` target without the G31 option. Installing a later OTA can switch back to its bundled runtime. Check the active runtime ID and the loaded library after an update.
 
 ## Graphics probe
 

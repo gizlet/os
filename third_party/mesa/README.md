@@ -1,6 +1,6 @@
 # Mesa for the RK3326 Mali-G31
 
-Both opt-in drivers use [Mesa 26.0.4](repositories.bzl) with Zenith’s original RK3326 Panfrost patches. [Runtime 1](../../runtime/README.md#optional-mali-g31-driver) packages the matched EGL vendor library, GBM loader and backend, and Gallium driver under `lib/g31`. These libraries target direct GLES rendering over GBM/KMS. Debian Mesa remains the default and provides Wayland, software rendering and Vulkan.
+Both opt-in drivers use [Mesa 26.3.2](repositories.bzl) with Gizlet’s port of the RK3326 Panfrost optimizations. [Runtime 1](../../runtime/README.md#optional-mali-g31-driver) packages the matched EGL vendor library, GBM loader and backend, and Gallium driver under `lib/g31`. These libraries target direct GLES rendering over GBM/KMS. Debian Mesa remains the default and provides Wayland, software rendering and Vulkan.
 
 ## Build and compare
 
@@ -19,18 +19,19 @@ GIZLET_PANFROST_G31=1 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info"
 GIZLET_PANFROST_G31=1 mesa_glthread=false "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info"
 ```
 
-The private stack uses `libgallium-26.0.4.so`. Check the loaded files in `/proc/<pid>/maps`. PortMaster scripts that put bundled libraries first will keep using them. For a direct GBM/KMS launch outside `gizlet-run`, use the following environment.
+The private stack uses `libgallium-26.3.2.so`. Check the loaded files in `/proc/<pid>/maps`. PortMaster scripts that put bundled libraries first will keep using them. For a direct GBM/KMS launch outside `gizlet-run`, use the following environment.
 
 ```sh
 g31="$GIZLET_RUNTIME_1/lib/g31"
-unset R36_GLSYNC
 export LD_LIBRARY_PATH="$g31${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export GBM_BACKENDS_PATH="$g31" DRIRC_CONFIGDIR="$g31/drirc.d"
 ```
 
 ## Patch guide
 
-[patches/zenith](patches/zenith) contains byte-for-byte copies from **zenmode-adri/Zenith** at `c8f9cd83d426ecceffcd4033e863d882e74f09a8`. The [upstream 001–019 series](https://github.com/zenmode-adri/Zenith/tree/c8f9cd83d426ecceffcd4033e863d882e74f09a8/projects/ROCKNIX/packages/graphics/mesa/patches/RK3326), [application settings](https://github.com/zenmode-adri/Zenith/blob/c8f9cd83d426ecceffcd4033e863d882e74f09a8/projects/ROCKNIX/packages/graphics/mesa/config/RK3326/01-zenith-panfrost.conf) and [credits](patches/zenith/CREDITS.md) are checked into this repository. Bazel fetches the Mesa archive by SHA-256. Both profiles apply the numbered patches once in order with zero fuzz. Vulkan remains on the standard runtime stack, so the separate PanVK patch 020 is excluded.
+Bazel fetches the [official Mesa release](https://docs.mesa3d.org/relnotes/26.3.2.html) as `@mesa` and verifies its SHA-256. The [19 patches](patches/zenith) live in this repository. Both profiles apply them once, in numeric order, with zero fuzz.
+
+The local series adapts the [Mesa 26.0.4 work by zenmode-adri](https://github.com/zenmode-adri/Zenith/tree/c8f9cd83d426ecceffcd4033e863d882e74f09a8/projects/ROCKNIX/packages/graphics/mesa/patches/RK3326) for Mesa 26.3.2. [Arch R’s threading changes](https://github.com/archr-linux/Arch-R/commit/28d56fbc5ea13adaa9e92b2cb30770698b8edeb3) informed the GL worker support. Zenith’s [application settings](patches/zenith/01-zenith-panfrost.conf) and [credits](patches/zenith/CREDITS.md) remain unchanged. The Vulkan driver stays on the standard runtime stack. This build excludes the separate PanVK patch 020.
 
 [Zenith’s measurements](https://github.com/zenmode-adri/Zenith/blob/c8f9cd83d426ecceffcd4033e863d882e74f09a8/docs/PANFROST-STUDY.md) describe their firmware and compiler profile. Gizlet uses its own GBM/KMS and GLVND build. The private stack requests GLThread by default for OpenGL and GLES applications. Mesa reads the files in `lib/g31/drirc.d` in this order.
 
@@ -42,17 +43,17 @@ Leave `mesa_glthread` unset to follow those profiles. Set `mesa_glthread=false` 
 
 | Patches | Behavior | Comparison switches |
 | --- | --- | --- |
-| 001–002 | Reuse CPU mappings up to 256 KiB per BO. The cache has no separate aggregate mapping budget. The driver skips madvise and kernel labels by default. | `PAN_BO_KEEP_MAX=0 PAN_BO_MADVISE=1 PAN_KERNEL_LABELS=1` |
-| 003 | Mirror index uploads for eligible buffers up to 16 MiB each. | `PAN_NO_INDEX_SHADOW=1` |
-| 004–005, 016 | Advertise GL threading, change unsynchronized buffer maps and set driver defaults. The launcher clears `R36_GLSYNC` because 005 can truncate the file it names. | `mesa_glthread=false` disables dispatch. Presence of `PAN_GLTHREAD` advertises the capability even when set to 0. |
+| 001–002 | Separate G31 batch buffers and retain eligible private mappings up to 256 KiB each and 4 MiB idle per device. Skip both madvise calls only for those resident mappings. Keep GPU waits and require a successful retention check for reclaimable objects. | `PAN_BO_KEEP_MAX=0 PAN_BO_MADVISE=1 PAN_KERNEL_LABELS=1` |
+| 003 | Mirror eligible index buffers up to 16 MiB each. Protect index lookups and invalidate the cache on CPU and GPU writes. | `PAN_NO_INDEX_SHADOW=1` |
+| 004–005, 016 | Advertise thread-safe uploads and avoid context allocations or storage replacement for threaded unsynchronized buffer maps. Patch 016 supplies the compiler option mask. The runtime owns the GLThread default. | `mesa_glthread=false` disables dispatch. `PAN_GLTHREAD=false` withdraws the driver capability. |
 | 006–007 | NEON index scans and last-buffer caching stay disabled by default. | `PAN_OPT=264120` adds bits 8 and 16 to the default mask. |
-| 008, 013, 015, 019 | Specialize shaders for uniforms and branches and check fragment variants before reusing linkage. | `PAN_OPT=1952` drops uniform-root specialization. Linkage checks remain active. |
+| 008, 013, 015, 019 | Specialize shaders for uniforms and branches, keep variant addresses stable, and retain the correct linkage descriptors until the batch completes. | `PAN_OPT=1952` drops uniform-root specialization. Linkage checks remain active. |
 | 009–012 | Fold half-precision conversions and tune Bifrost instruction scheduling. | Clear bits 128, 256, 512 and 1024 of `PAN_OPT`. |
 | 014 | Use three swap fences, potentially adding up to two frames of input delay. | `PAN_THROTTLE_DEPTH=1` |
-| 017 | Use CPU-cached texture readback when the system DMA heap is accessible. | `PAN_RB_CACHED=0` |
+| 017 | Reuse a single read-only staging texture per context for eligible 64 KiB to 4 MiB transfers. Fall back on an unavailable DMA heap, sync error or failed submission. | `PAN_RB_CACHED=0` |
 | 018 | Limit tile checksums to buffers intended for display or sharing. | `PAN_CRC_ALL=1` |
 
-The default `PAN_OPT` is 264096. Use `GIZLET_PANFROST_G31=0` for a clean comparison. Inspect the source and recheck the switches when updating the vendored series.
+The default `PAN_OPT` is 264096. Use `GIZLET_PANFROST_G31=0` for a clean comparison. Inspect the source and recheck the switches when rebasing the local series.
 
 ## Profile-guided builds
 
@@ -74,11 +75,11 @@ Copy the resulting `src/` tree into the ignored `third_party/mesa/pgo/` director
 bazel build --config=rk3326 --define=gizlet_g31_pgo=use //runtime:gizlet-runtime-1-g31-o3
 ```
 
-For a separate LTO experiment add `--define=gizlet_g31_lto=1`. PGO and LTO are both off in the ordinary O3 artifact. No training data from another firmware is shipped.
+For a separate LTO experiment add `--define=gizlet_g31_lto=1`. This explicitly enables Mesa’s unsupported `allow-broken-lto` setting. Regenerate PGO data after changing Mesa versions. PGO and LTO are both off in the ordinary O3 artifact. No training data from another firmware is shipped.
 
 ## Initial card image
 
-The compact profile applies the same 19 Zenith patches and a [local Meson build patch](patches/g31-size.patch) for the initial 128 MiB data filesystem. It keeps `-O3` on the main draw paths and optimizes the remaining code for size. This test writes the runtime to the initial ext4 layout and reads it back.
+The compact profile applies the same 19 adapted patches and a [local Meson build patch](patches/g31-size.patch) for the initial 128 MiB data filesystem. It keeps `-O3` on the main draw paths and optimizes the remaining code for size. This test writes the runtime to the initial ext4 layout and reads it back.
 
 ```sh
 bazel test --config=rk3326 --define=gizlet_g31=1 //runtime:g31_image_test

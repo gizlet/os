@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     assert(renderer && strstr(renderer, "Mali-G31") && strstr(renderer, "Panfrost"));
     const char *version = (const char *)glGetString(GL_VERSION);
-    assert(version && strstr(version, "Mesa 26.0.4"));
+    assert(version && strstr(version, "Mesa 26.3.2"));
 
     GLuint fbo, target, indices;
     glGenFramebuffers(1, &fbo);

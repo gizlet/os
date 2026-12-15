@@ -13,7 +13,7 @@ gcc -O2 -Wall -Wextra -Werror -Iinclude "$3" -L"$rt/lib" -Wl,--allow-shlib-undef
 export HOME=$PWD MESA_SHADER_CACHE_DISABLE=true PAN_GPU_ID=7093
 export __EGL_VENDOR_LIBRARY_DIRS="$rt/share/glvnd/egl_vendor.d" GBM_BACKENDS_PATH="$rt/lib/g31"
 export DRIRC_CONFIGDIR="$rt/lib/g31/drirc.d"
-unset R36_GLSYNC PAN_GLTHREAD PAN_R36_NO_DEFAULTS mesa_glthread
+unset PAN_GLTHREAD mesa_glthread
 run() {
     echo "Testing profile $1"
     MESA_PROCESS_NAME="$1" LD_BIND_NOW=1 "$rt/lib/ld-linux-aarch64.so.1" --library-path "$rt/lib/g31:$rt/lib" \
@@ -30,4 +30,7 @@ run ppsspp 1
 mesa_glthread=false run retroarch 0
 mesa_glthread=false run gtasa 0
 mesa_glthread=true run pol.exe 1
-PAN_R36_NO_DEFAULTS=1 PAN_BO_KEEP_MAX=262144 run draw 0
+# A process override cannot enable a worker if the driver lacks the capability.
+PAN_GLTHREAD=false mesa_glthread=true run draw 0
+PAN_OPT=0 PAN_BO_KEEP_MAX=0 PAN_BO_MADVISE=1 PAN_THROTTLE_DEPTH=1 run draw 1
+PAN_OPT=264120 run draw 1

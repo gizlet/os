@@ -7,7 +7,7 @@ exports_files([
     "repositories.bzl",
 ])
 
-# Use the same vendored 001–019 OpenGL changes for both driver profiles.
+# Use the same locally adapted 001–019 OpenGL changes for both driver profiles.
 _ZENITH_PATCHES = glob(["patches/zenith/*.patch"], allow_empty = False)
 
 # Mesa 26 needs newer Meson and LLVM than the shared bookworm build root.

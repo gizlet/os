@@ -1,6 +1,7 @@
 --- a/src/panfrost/lib/meson.build
 +++ b/src/panfrost/lib/meson.build
-@@ -35,6 +35,7 @@
+@@ -37,8 +37,9 @@
+     include_directories : [inc_include, inc_src, inc_panfrost],
      c_args : ['-DPAN_ARCH=' + ver],
      gnu_symbol_visibility : 'hidden',
      dependencies : [deps_for_libpanfrost, idep_nir],
@@ -8,9 +9,10 @@
    )
  endforeach
 
+ libpanfrost_lib_files = files(
 --- a/src/mesa/meson.build
 +++ b/src/mesa/meson.build
-@@ -454,6 +454,7 @@
+@@ -457,6 +457,7 @@
  libmesa = static_library(
    'mesa',
    files_libmesa,
@@ -20,7 +22,7 @@
    gnu_symbol_visibility : 'hidden',
 --- a/src/gallium/auxiliary/meson.build
 +++ b/src/gallium/auxiliary/meson.build
-@@ -495,6 +495,7 @@
+@@ -508,6 +508,7 @@
  libgallium = static_library(
    'gallium',
    [files_libgallium, u_indices_gen_c, u_unfilled_gen_c],
@@ -30,19 +32,19 @@
    ],
 --- a/src/gallium/drivers/panfrost/meson.build
 +++ b/src/gallium/drivers/panfrost/meson.build
-@@ -59,6 +59,7 @@
-   endif
+@@ -110,6 +110,7 @@
+
    libpanfrost_versions += static_library(
      'panfrost-v' + ver, files_panfrost_vx,
 +    override_options : ver == '7' ? ['optimization=3'] : [],
      include_directories : panfrost_includes,
      c_args : ['-DPAN_ARCH=' + ver],
      gnu_symbol_visibility : 'hidden',
-@@ -69,6 +70,7 @@
+@@ -122,6 +123,7 @@
  libpanfrost = static_library(
    'panfrost',
    files_panfrost,
 +  override_options : ['optimization=3'],
-   dependencies: [
-     dep_thread,
-     dep_libdrm,
+   dependencies: panfrost_deps,
+   include_directories : panfrost_includes,
+   c_args : [c_msvc_compat_args, compile_args_panfrost],

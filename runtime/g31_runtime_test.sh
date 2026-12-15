@@ -13,7 +13,7 @@ done
 for conf in 00-mesa-defaults.conf 01-zenith-panfrost.conf; do
     cmp "expected/drirc.d/$conf" "$rt/lib/g31/drirc.d/$conf"
 done
-for lib in expected/libEGL_mesa.so.0 expected/libgbm.so.1 expected/libgallium-26.0.4.so expected/gbm/dri_gbm.so; do
+for lib in expected/libEGL_mesa.so.0 expected/libgbm.so.1 expected/libgallium-26.3.2.so expected/gbm/dri_gbm.so; do
     cmp "$lib" "$rt/lib/g31/${lib##*/}"
 done
 

@@ -45,7 +45,7 @@ g31_driver = rule(
         "patches": attr.label_list(mandatory = True, allow_empty = False, allow_files = [".patch"]),
         "training": attr.label_list(allow_files = [".gcda"]),
         "profile": attr.string(mandatory = True, values = ["image", "o3"]),
-        "_archive": attr.label(default = Label("@mesa//:mesa-26.0.4.tar.xz"), allow_single_file = True),
+        "_archive": attr.label(default = Label("@mesa//:mesa-26.3.2.tar.xz"), allow_single_file = True),
         "_app_profile": attr.label(default = Label(":patches/zenith/01-zenith-panfrost.conf"), allow_single_file = True),
         "_credits": attr.label(default = Label(":patches/zenith/CREDITS.md"), allow_single_file = True),
         "_size_patch": attr.label(default = Label(":patches/g31-size.patch"), allow_single_file = True),
@@ -70,7 +70,7 @@ def _test_support_impl(ctx):
 mesa_test_support = rule(
     implementation = _test_support_impl,
     attrs = KRUN_ATTRS | {
-        "_archive": attr.label(default = Label("@mesa//:mesa-26.0.4.tar.xz"), allow_single_file = True),
+        "_archive": attr.label(default = Label("@mesa//:mesa-26.3.2.tar.xz"), allow_single_file = True),
         "_rootfs": attr.label(default = Label(":build_root"), allow_single_file = True, cfg = "exec"),
         "_script": attr.label(default = Label(":test_support.sh"), allow_single_file = True),
     },

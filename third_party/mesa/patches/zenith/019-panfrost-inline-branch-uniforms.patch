@@ -1,50 +1,39 @@
-diff -ruN a/pan_disk_cache.c b/pan_disk_cache.c
---- a/src/gallium/drivers/panfrost/pan_disk_cache.c
-+++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
-@@ -167,6 +167,9 @@
-       driver_flags |= 1ull << 62;
-    if (getenv("PAN_OPT") && (strtoul(getenv("PAN_OPT"), NULL, 0) & 262144))
-       driver_flags |= 1ull << 39;
-+   if (getenv("PAN_OPT") && (strtoul(getenv("PAN_OPT"), NULL, 0) & 262144) &&
-+       !(getenv("PAN_UROOT_BRANCH") && atoi(getenv("PAN_UROOT_BRANCH")) <= 0))
-+      driver_flags |= 1ull << 37;
-    if (getenv("PAN_OPT") && (strtoul(getenv("PAN_OPT"), NULL, 0) & 1024))
-       driver_flags |= 1ull << 51;
-    if (getenv("PAN_OPT") && (strtoul(getenv("PAN_OPT"), NULL, 0) & 512))
-diff -ruN a/pan_screen.c b/pan_screen.c
 --- a/src/gallium/drivers/panfrost/pan_screen.c
 +++ b/src/gallium/drivers/panfrost/pan_screen.c
-@@ -658,7 +658,7 @@
+@@ -671,17 +671,18 @@
+    caps->max_variable_threads_per_block = 1024; // TODO
  }
- 
- /* PAN_OPT&262144: dwords del bloque 0 de las que cuelga matematica que solo depende de uniforms */
+
+ /* Rank UBO 0 dwords by the cost of the uniform-only arithmetic they feed. */
 -#define PAN_UROOT_DW 128
 +#define PAN_UROOT_DW 256
- 
+
  static void
  pan_add_uniform_roots(nir_shader *c)
-@@ -666,7 +666,10 @@
+ {
     nir_function_impl *impl = nir_shader_get_entrypoint(c);
     nir_index_ssa_defs(impl);
     unsigned n = impl->ssa_alloc;
 -   uint64_t *mask = calloc(2 * n, sizeof(uint64_t));
 +   uint64_t *mask = calloc(4 * n, sizeof(uint64_t));
-+   static int branch_w = -1;
-+   if (branch_w < 0)
-+      branch_w = getenv("PAN_UROOT_BRANCH") ? atoi(getenv("PAN_UROOT_BRANCH")) : 8;
++   const unsigned branch_w = 8;
     int32_t *ubo_dw = malloc(n * sizeof(int32_t));
     bool *uni = calloc(n, sizeof(bool));
     unsigned cost[PAN_UROOT_DW] = {0};
-@@ -694,7 +697,7 @@
+    if (!mask || !ubo_dw || !uni) {
+@@ -713,9 +714,9 @@
+          } else if (instr->type == nir_instr_type_alu) {
              nir_alu_instr *a = nir_instr_as_alu(instr);
              unsigned d = a->def.index;
              bool u = true;
 -            uint64_t m0 = 0, m1 = 0;
 +            uint64_t mm[4] = {0};
- 
+
              for (unsigned s = 0; s < nir_op_infos[a->op].num_inputs; ++s) {
                 unsigned si = a->src[s].src.ssa->index;
-@@ -706,22 +709,33 @@
+                if (!uni[si]) {
+@@ -725,24 +726,35 @@
+                if (ubo_dw[si] >= 0) {
                    unsigned nc = nir_ssa_alu_instr_src_components(a, s);
                    for (unsigned k = 0; k < nc; ++k) {
                       unsigned b = ubo_dw[si] + a->src[s].swizzle[k];
@@ -78,16 +67,18 @@ diff -ruN a/pan_screen.c b/pan_screen.c
 +               }
                 continue;
 +            }
- 
+
              uni[d] = true;
 -            mask[2 * d] = m0;
 -            mask[2 * d + 1] = m1;
 +            for (unsigned q = 0; q < 4; ++q)
 +               mask[4 * d + q] = mm[q];
- 
+
              unsigned w;
              switch (a->op) {
-@@ -749,7 +763,7 @@
+             case nir_op_mov:
+@@ -768,13 +780,27 @@
+             }
              if (!w)
                 continue;
              for (unsigned b = 0; b < PAN_UROOT_DW; ++b) {
@@ -96,10 +87,10 @@ diff -ruN a/pan_screen.c b/pan_screen.c
                 if (bit & 1)
                    cost[b] += w;
              }
-@@ -757,6 +771,20 @@
-       }
-    }
- 
+          }
++      }
++   }
++
 +   if (branch_w > 0) {
 +      nir_foreach_block(block, impl) {
 +         nir_if *nif = nir_block_get_following_if(block);
@@ -111,9 +102,7 @@ diff -ruN a/pan_screen.c b/pan_screen.c
 +         for (unsigned b = 0; b < PAN_UROOT_DW; ++b)
 +            if ((mask[4 * cd->index + b / 64] >> (b % 64)) & 1)
 +               cost[b] += branch_w;
-+      }
-+   }
-+
+       }
+    }
+
     unsigned num = c->info.num_inlinable_uniforms;
-    unsigned added = 0;
-    unsigned nflags = num;

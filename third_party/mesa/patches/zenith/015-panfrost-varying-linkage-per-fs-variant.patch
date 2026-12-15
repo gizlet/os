@@ -1,38 +1,56 @@
-diff -ruN a/pan_cmdstream.c b/pan_cmdstream.c
---- a/src/gallium/drivers/panfrost/pan_cmdstream.c
-+++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
-@@ -2814,6 +2814,11 @@
-    bool prelink =
-       (point_coord_mask == 0) && !vs->info.separable && !fs->info.separable;
- 
-+   /* The cached linkage is only valid for the fragment shader variant it was
-+    * built for: variants of one fragment shader may read different inputs */
-+   if (prelink && vs->linkage.bo != NULL && vs->linkage_fs != fs->bin.gpu)
-+      prelink = false;
-+
-    /* Try to reduce copies */
-    struct pan_linkage _linkage;
-    struct pan_linkage *linkage = prelink ? &vs->linkage : &_linkage;
-@@ -2823,6 +2828,8 @@
-       struct panfrost_pool *pool = prelink ? &ctx->descs : &batch->pool;
- 
-       panfrost_emit_varying_descs(pool, vs, fs, point_coord_mask, linkage);
-+      if (prelink)
-+         vs->linkage_fs = fs->bin.gpu;
-    }
- 
-    unsigned present = linkage->present, stride = linkage->stride;
-diff -ruN a/pan_context.h b/pan_context.h
 --- a/src/gallium/drivers/panfrost/pan_context.h
 +++ b/src/gallium/drivers/panfrost/pan_context.h
-@@ -390,6 +390,10 @@
+@@ -443,6 +443,11 @@
     /* Linked varyings, for non-separable programs */
     struct pan_linkage linkage;
- 
+
 +   /* GPU address of the fragment shader binary the cached linkage was built
 +    * for (a fragment shader can have several variants with different inputs) */
 +   uint64_t linkage_fs;
++   bool linkage_ready;
 +
     struct pipe_stream_output_info stream_output;
- 
+
     struct panfrost_shader_key key;
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -2868,15 +2868,30 @@
+    bool prelink =
+       (point_coord_mask == 0) && !vs->info.separable && !fs->info.separable;
+
+-   /* Try to reduce copies */
+-   struct pan_linkage _linkage;
+-   struct pan_linkage *linkage = prelink ? &vs->linkage : &_linkage;
+-
+-   /* Emit ATTRIBUTE descriptors if needed */
+-   if (!prelink || vs->linkage.bo == NULL) {
+-      struct panfrost_pool *pool = prelink ? &ctx->descs : &batch->pool;
+-
+-      panfrost_bi_emit_varying_descs(pool, vs, fs, point_coord_mask, linkage);
++   /* Share only a fully initialized, immutable first linkage. Another
++    * context can draw with the same VS and a different specialized FS. */
++   if (prelink && !p_atomic_read(&vs->linkage_ready)) {
++      struct panfrost_uncompiled_shader *shader =
++         ctx->uncompiled[MESA_SHADER_VERTEX];
++      simple_mtx_lock(&shader->lock);
++      if (!p_atomic_read(&vs->linkage_ready)) {
++         panfrost_bi_emit_varying_descs(&ctx->descs, vs, fs, point_coord_mask,
++                                       &vs->linkage);
++         vs->linkage_fs = fs->bin.gpu;
++         p_atomic_set(&vs->linkage_ready, true);
++      }
++      simple_mtx_unlock(&shader->lock);
++   }
++
++   struct pan_linkage local = {0};
++   const struct pan_linkage *linkage = &vs->linkage;
++   if (!prelink || vs->linkage_fs != fs->bin.gpu) {
++      panfrost_bi_emit_varying_descs(&batch->pool, vs, fs, point_coord_mask,
++                                    &local);
++      linkage = &local;
++   } else {
++      /* A pending batch can outlive the CSO that owns the descriptors. */
++      panfrost_batch_add_bo(batch, linkage->bo);
+    }
+
+    unsigned present = linkage->present, stride = linkage->stride;
