@@ -205,7 +205,7 @@
        memcpy(key->inline_vals, ctx->inline_vals[MESA_SHADER_FRAGMENT],
               key->nr_inline * sizeof(uint32_t));
        memcpy(key->inline_off, uncompiled->inl_off,
-@@ -460,36 +465,49 @@
+@@ -460,37 +465,50 @@
     struct panfrost_shader_key key = {0};
     panfrost_build_key(ctx, &key, uncompiled);
 
@@ -278,6 +278,7 @@
 +   }
 
     simple_mtx_unlock(&uncompiled->lock);
+ }
 @@ -565,6 +583,8 @@
 
     if (pan_opt_inline() && nir->info.stage == MESA_SHADER_FRAGMENT) {
