@@ -33,7 +33,8 @@ stage_g31_dev() {
 import hashlib, json, re, subprocess, sys, tarfile
 from pathlib import Path
 
-manifest, archive, pin, stage = map(Path, sys.argv[1:])
+manifest, archive, pin, stage = map(Path, sys.argv[1:5])
+part = sys.argv[5] if len(sys.argv) == 6 else "runtime"
 def check(ok, reason):
     if not ok:
         sys.exit("G31 development package: " + reason)
@@ -51,7 +52,7 @@ doc = json.loads(manifest.read_bytes(), object_pairs_hook=unique)
 check(doc["schema"] == 1 and doc["qualification"] == "development" and
       doc["target"] == "aarch64-unknown-linux-gnu", "unexpected target, schema or qualification")
 files = doc["files"]
-check(sha(archive) == files["g31-runtime-aarch64.tar"], "archive digest mismatch")
+check(sha(archive) == files[f"g31-{part}-aarch64.tar"], "archive digest mismatch")
 for field in ["source_sha256", "toolchain_sha256", "lock_sha256"]:
     check(re.fullmatch("[0-9a-f]{64}", doc[field]), field)
 libraries = {"libEGL_g31.so.0", "libg31_core.so.1", "libgbm.so.1", "libvulkan_g31.so"}
@@ -60,20 +61,92 @@ check(len(abi) == len(doc["abi"]) and set(abi) == libraries | {"libGLX_g31.so.0"
 egl = "share/glvnd/egl_vendor.d/50_g31.json"
 vk = "share/vulkan/icd.d/g31_icd.json"
 expected = {"lib/" + name for name in libraries} | {egl, vk, "share/doc/g31/NOTICE"}
-check({"runtime/" + name for name in expected} ==
-      {name for name in files if name.startswith("runtime/")}, "runtime file list")
+if part == "sdk":
+    # Only the reviewed headers, examples, notices and link metadata
+    # belong in this archive. GL/gl.h and GL/glx.h come from the sysroot.
+    modules = {
+        "egl": ("EGL", "1", "1.5"), "glesv2": ("GLESv2", "2", "3.2"),
+        "opengl": ("OpenGL", "0", "3.3"), "glx": ("GLX", "0", "1.4"),
+        "gl": ("GL", "1", "3.3"), "gbm": ("gbm", "1", "0.1.0"),
+        "vulkan": ("vulkan", "1", "1.3.281"),
+    }
+    headers = {
+        "EGL": "egl eglext eglplatform", "GL": "glcorearb glext glxext",
+        "GLES2": "gl2 gl2ext gl2platform", "GLES3": "gl3 gl31 gl32 gl3platform",
+        "KHR": "khrplatform",
+        "vulkan": "vk_platform vulkan vulkan_beta vulkan_core vulkan_directfb vulkan_wayland "
+                  "vulkan_xcb vulkan_xlib vulkan_xlib_xrandr",
+        "vk_video": "vulkan_video_codecs_common vulkan_video_codec_av1std vulkan_video_codec_av1std_decode "
+                    "vulkan_video_codec_h264std vulkan_video_codec_h264std_decode vulkan_video_codec_h264std_encode "
+                    "vulkan_video_codec_h265std vulkan_video_codec_h265std_decode vulkan_video_codec_h265std_encode",
+    }
+    locked = {f"include/{api}/{name}.h" for api, names in headers.items() for name in names.split()}
+    locked.update("share/doc/g31/Vulkan-Headers/" + name for name in
+                  ("LICENSE.md", "LICENSES/Apache-2.0.txt", "LICENSES/MIT.txt"))
+    expected = locked | {"README.md", "include/gbm.h", "include/g31_core.h", "include/g31_surface.h",
+                         "include/g31_interop.h", "share/doc/g31/NOTICE", "share/doc/g31/headers.lock",
+                         "share/doc/g31/registry.lock"}
+    examples = {
+        "check": ('"g31_core.h"',),
+        "egl-gles": ("<EGL/egl.h>", "<GLES2/gl2.h>", "<gbm.h>"),
+        "glx": ("<GL/glx.h>", "<X11/Xlib.h>"),
+        "vulkan": ("<vulkan/vulkan.h>",),
+    }
+    expected.update(f"examples/{name}.c" for name in examples)
+    expected.update(f"lib/pkgconfig/{name}.pc" for name in modules)
+    expected.update(f"lib/lib{lib}.so" for lib, _, _ in modules.values())
+check({part + "/" + name for name in expected} ==
+      {name for name in files if name.startswith(part + "/")}, part + " file list")
 stage.mkdir()
 with tarfile.open(archive, "r:") as tar:
+    cursor = 0
     for member in tar:
         name = member.name
         check(name in expected and member.type == tarfile.REGTYPE and not member.sparse and
               0 < member.size <= archive.stat().st_size, "unexpected tar entry " + name)
+        if part == "sdk":
+            check(member.mode == 0o644 and member.uid == member.gid == 0 and
+                  member.mtime == 1704067200 and member.offset == cursor and
+                  member.offset_data == cursor + 512, "noncanonical SDK entry " + name)
+            cursor += 512 + (member.size + 511) // 512 * 512
         expected.remove(name)
         output = stage / name
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(tar.extractfile(member).read())
-        check(sha(output) == files["runtime/" + name], "file digest mismatch " + name)
-    check(not expected, "missing runtime files")
+        check(sha(output) == files[part + "/" + name], "file digest mismatch " + name)
+    check(not expected, "missing " + part + " files")
+if part == "sdk":
+    with archive.open("rb") as f:
+        f.seek(cursor)
+        check(f.read(1025) == bytes(1024), "invalid SDK tar trailer")
+
+    def pins(name):
+        result = {}
+        for row in (stage / "share/doc/g31" / name).read_text().splitlines():
+            digest, path, url = row.split()
+            check(path not in result and re.fullmatch("[0-9a-f]{64}", digest) and
+                  url.startswith("https://"), "invalid SDK source lock " + name)
+            result[path] = digest
+        return result
+
+    sources = pins("headers.lock")
+    check(set(sources) == locked, "SDK header inventory")
+    sources["include/gbm.h"] = pins("registry.lock")["gbm.h"]
+    for name, digest in sources.items():
+        check(files["sdk/" + name] == digest, "SDK upstream digest mismatch " + name)
+    for module, (lib, major, version) in modules.items():
+        script = f"/* GNU ld script */\nINPUT ( lib{lib}.so.{major} )\n"
+        check((stage / f"lib/lib{lib}.so").read_bytes() == script.encode(), "SDK link target " + lib)
+        pc = "\n".join(["prefix=${pcfiledir}/../..", "includedir=${prefix}/include", "libdir=${prefix}/lib", "",
+                        "Name: " + lib, f"Description: {lib} application interface for the Gizlet development sysroot",
+                        "Version: " + version, "Libs: -L${libdir} -l" + lib, "Cflags: -I${includedir}", ""])
+        check((stage / f"lib/pkgconfig/{module}.pc").read_bytes() == pc.encode(),
+              "SDK pkg-config metadata " + module)
+    for name, includes in examples.items():
+        source = (stage / f"examples/{name}.c").read_text().splitlines()
+        check(any(line.startswith("int main(") for line in source) and
+              all("#include " + header in source for header in includes), "SDK example " + name)
+    sys.exit(0)
 for name, icd in [(egl, {"library_path": "libEGL_g31.so.0"}),
                   (vk, {"library_path": "../../../lib/libvulkan_g31.so", "api_version": "1.0.0"})]:
     body = json.loads((stage / name).read_bytes(), object_pairs_hook=unique)
@@ -97,6 +170,12 @@ PY
 }
 
 # Run the same parser in the package regression test without building an image.
+if [ "$1" = --check-g31-sdk ]; then
+    [ "$#" = 4 ] || [ "$#" = 5 ]
+    stage_g31_dev "$2" "$3" "$4" g31-sdk sdk
+    if [ "$#" = 5 ]; then cp "$3" "$5"; fi
+    exit
+fi
 if [ "$1" = --check-g31-dev ]; then
     [ "$#" = 4 ]
     stage_g31_dev "$2" "$3" "$4" g31-stage

@@ -1,6 +1,6 @@
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 load("//devops/bazel/krun:defs.bzl", "vm_test")
-load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "raylib_library", "runtime_library")
+load(":defs.bzl", "ffmpeg_libraries", "g31_sdk", "gizlet_runtime", "raylib_library", "runtime_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -267,6 +267,37 @@ gizlet_runtime(
     standalone_debs = "@debian_forky_arm64_runtime//:standalone_debs",
     tags = ["manual"],
     visibility = ["//launcher:__pkg__"],
+)
+
+# The SDK is separate from the runtime and has its own lazy repository.
+g31_sdk(
+    name = "g31_dev_sdk",
+    testonly = True,
+    out = "g31-sdk-aarch64.tar",
+    archive = "@g31_development_sdk//:g31-sdk-aarch64.tar",
+    manifest = "@g31_development_sdk//:graphics.json",
+    pin = "@g31_development_sdk//:graphics.sha256",
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+)
+
+vm_test(
+    name = "g31_dev_sdk_test",
+    src = "g31_runtime_test.sh",
+    data = [
+        "build_runtime.sh",
+        ":g31_dev_sdk",
+        "@g31_development_sdk//:graphics.json",
+        "@g31_development_sdk//:graphics.sha256",
+    ],
+    guest_args = [
+        "--g31-sdk",
+        "$(rootpath :build_runtime.sh)",
+        "$(rootpath @g31_development_sdk//:graphics.json)",
+        "$(rootpath :g31_dev_sdk)",
+        "$(rootpath @g31_development_sdk//:graphics.sha256)",
+    ],
+    tags = ["manual"],
 )
 
 _G31_DEV_INPUTS = [

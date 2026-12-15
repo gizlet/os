@@ -99,19 +99,24 @@ $check
     exit 0
 fi
 
-if [[ $1 == --g31-dev || $1 == --g31-package ]]; then
+if [[ $1 == --g31-dev || $1 == --g31-package || $1 == --g31-sdk ]]; then
     mode=$1
     build=$(realpath "$2")
     manifest=$(realpath "$3")
     archive=$(realpath "$4")
     pin=$(realpath "$5")
     export LC_ALL=C
-    sh "$build" --check-g31-dev "$manifest" "$archive" "$pin"
+    check=--check-g31-dev
+    if [[ $mode == --g31-sdk ]]; then
+        check=--check-g31-sdk
+        umask 022
+    fi
+    sh "$build" "$check" "$manifest" "$archive" "$pin"
     reject() {
         local reason=$1 input=$2 payload=$3 checksum=$4
         local scratch
         scratch=$(mktemp -d)
-        if (cd "$scratch" && sh "$build" --check-g31-dev "$input" "$payload" "$checksum") 2>"$scratch/error"; then
+        if (cd "$scratch" && sh "$build" "$check" "$input" "$payload" "$checksum") 2>"$scratch/error"; then
             echo "unexpectedly accepted $reason" >&2
             exit 1
         fi
@@ -122,6 +127,46 @@ if [[ $1 == --g31-dev || $1 == --g31-package ]]; then
     cp "$archive" tampered.tar
     printf x >> tampered.tar
     reject "archive digest mismatch" "$manifest" "$PWD/tampered.tar" "$pin"
+    if [[ $mode == --g31-sdk ]]; then
+        # The VM already has X11 and GLX development headers. Do not
+        # execute samples or install their files into the system sysroot.
+        gcc -std=c11 -fsyntax-only -Wall -Wextra -Werror -Ig31-sdk/include g31-sdk/examples/*.c
+        PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$PWD/g31-sdk/lib/pkgconfig" \
+            pkg-config --validate egl glesv2 gl glx opengl gbm vulkan
+        tar -tf "$archive" > entries
+        sha() { sha256sum "$1" | cut -d' ' -f1; }
+        original=$(sha "$archive")
+        sed 's|\("sdk/examples/glx.c"[[:space:]]*:[[:space:]]*"\)[0-9a-f]*|\1bad|' "$manifest" > changed.json
+        sha changed.json > changed-pin
+        reject "file digest mismatch examples/glx.c" "$PWD/changed.json" "$archive" "$PWD/changed-pin"
+        # Rebuild and re-pin each invalid candidate, so the inner checks
+        # must still work when both outer digests are consistent.
+        reject_sdk() {
+            local reason=$1 file=$2
+            (cd g31-sdk && tar --format=gnu --blocking-factor=1 --owner=0 --group=0 \
+                --mtime=@1704067200 -cf ../changed.tar -T ../entries)
+            sed -e "s/$original/$(sha changed.tar)/" \
+                -e "s|\(\"sdk/$file\"[[:space:]]*:[[:space:]]*\"\)[0-9a-f]*|\1$(sha "g31-sdk/$file")|" \
+                "$manifest" > changed.json
+            sha changed.json > changed-pin
+            reject "$reason" "$PWD/changed.json" "$PWD/changed.tar" "$PWD/changed-pin"
+            rm "g31-sdk/$file"
+            tar -xf "$archive" -C g31-sdk "$file"
+        }
+        chmod 755 g31-sdk/include/gbm.h
+        reject_sdk "noncanonical SDK entry include/gbm.h" include/gbm.h
+        printf '\n' >> g31-sdk/include/EGL/egl.h
+        reject_sdk "SDK upstream digest mismatch include/EGL/egl.h" include/EGL/egl.h
+        printf 'INPUT ( /usr/lib/libEGL.so.1 )\n' > g31-sdk/lib/libEGL.so
+        reject_sdk "SDK link target EGL" lib/libEGL.so
+        ln -sf libGL.so g31-sdk/lib/libGLX.so
+        reject_sdk "unexpected tar entry lib/libGLX.so" lib/libGLX.so
+        printf 'Libs: -lvulkan_g31\n' >> g31-sdk/lib/pkgconfig/vulkan.pc
+        reject_sdk "SDK pkg-config metadata vulkan" lib/pkgconfig/vulkan.pc
+        printf 'int main(void) { return 0; }\n' > g31-sdk/examples/glx.c
+        reject_sdk "SDK example glx" examples/glx.c
+        exit 0
+    fi
     # Re-pin an internally inconsistent manifest to test the per-file and
     # ABI checks independently of the outer SHA-256.
     for field in 'runtime/lib/libgbm.so.1' 'build_id'; do

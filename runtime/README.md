@@ -97,6 +97,32 @@ uses the same manifest pin. Its DRM observation interface is compiled only
 into its static raylib archive. Standalone reload rejects this development
 image. An ordinary Mesa Launcher cannot confirm a G31 trial.
 
+### Testing the G31 application SDK
+
+The SDK and Runtime 1 have independent, manual Bazel targets. Use the
+same `g31` settings and reviewed manifest pin as above. The SDK target
+fetches only `graphics.json` and `g31-sdk-aarch64.tar`. Building the
+development runtime alone still requires only its runtime archive and
+the manifest.
+
+```bash
+bazel build "${g31[@]}" //runtime:g31_dev_sdk
+bazel test "${g31[@]}" --test_output=errors //runtime:g31_dev_sdk_test
+```
+
+The build checks both digests, each member’s name, type, permissions and
+hash, the public header and license locks, all seven pkg-config modules
+and the GNU ld scripts for the public SONAMEs. The test compiles the C
+examples in syntax-only mode, validates the `.pc` files and checks that
+modified packages are rejected. It runs no graphics code.
+
+Extract `bazel-bin/runtime/g31-sdk-aarch64.tar` into a new private build
+prefix and follow its `README.md`. The target sysroot supplies the public
+loaders, `GL/gl.h`, `GL/glx.h` and X11. The SDK’s `lib/*.so` files are
+linker inputs. Keep them out of `LD_LIBRARY_PATH`, system directories,
+the runtime image and OTA payloads. `cargo xtask probe-sdk` in the
+matching G31 checkout performs the separate application linkage check.
+
 ### Experimental G31 probes
 
 The development image also builds `gizlet-gl-info --g31-render` and

@@ -1,7 +1,5 @@
 """Explicit development builds of gizlet/g31. No default candidate."""
 
-_ARCHIVE = "g31-runtime-aarch64.tar"
-
 def _digest(value, name):
     if type(value) != "string" or len(value) != 64 or not all([c in "0123456789abcdef" for c in value.elems()]):
         fail("Expected lowercase SHA-256 for " + name)
@@ -16,12 +14,14 @@ def _g31_impl(ctx):
     manifest = json.decode(ctx.read("graphics.json"))
     if manifest.get("schema") != 1 or manifest.get("target") != "aarch64-unknown-linux-gnu" or manifest.get("qualification") != "development":
         fail("Expected the schema 1 Linux AArch64 G31 development manifest")
-    digest = _digest(manifest["files"].get(_ARCHIVE), _ARCHIVE)
-    ctx.download(base + "/" + _ARCHIVE, _ARCHIVE, sha256 = digest)
+    archive = "g31-sdk-aarch64.tar" if ctx.attr.sdk else "g31-runtime-aarch64.tar"
+    digest = _digest(manifest["files"].get(archive), archive)
+    ctx.download(base + "/" + archive, archive, sha256 = digest)
     ctx.file("graphics.sha256", pin + "\n", executable = False)
-    ctx.file("BUILD.bazel", 'exports_files(["graphics.json", "graphics.sha256", "%s"])\n' % _ARCHIVE)
+    ctx.file("BUILD.bazel", 'exports_files(["graphics.json", "graphics.sha256", "%s"])\n' % archive)
 
 g31_development = repository_rule(
     implementation = _g31_impl,
-    doc = "Fetches the explicitly pinned manifest, then its matching Runtime 1 tar.",
+    attrs = {"sdk": attr.bool(default = False)},
+    doc = "Fetches the pinned development manifest and exactly one matching archive.",
 )

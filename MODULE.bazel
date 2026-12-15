@@ -80,3 +80,10 @@ use_repo(fonts, "gizlet_font_sources")
 # Resolves only for the manual G31 development targets. Card and OTA stay on Mesa.
 g31_development = use_repo_rule("//third_party/g31:repositories.bzl", "g31_development")
 g31_development(name = "g31_development")
+
+# An SDK-only checkout needs no runtime tar. Conversely, testing Runtime 1
+# or the trial Launcher never fetches application development files.
+g31_development(
+    name = "g31_development_sdk",
+    sdk = True,
+)

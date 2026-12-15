@@ -158,6 +158,50 @@ runtime_library = rule(
     },
 )
 
+def _g31_sdk_impl(ctx):
+    if not ctx.attr.testonly:
+        fail("G31 development SDKs are test-only")
+    out = ctx.outputs.out
+    krun_action(
+        ctx,
+        root_disk = ctx.file._rootfs,
+        inputs = {
+            ctx.file._checker: "build_runtime.sh",
+            ctx.file.archive: "sdk.tar",
+            ctx.file.manifest: "graphics.json",
+            ctx.file.pin: "graphics.sha256",
+        },
+        outputs = [out],
+        command = [
+            "/bin/sh",
+            "/in/build_runtime.sh",
+            "--check-g31-sdk",
+            "/in/graphics.json",
+            "/in/sdk.tar",
+            "/in/graphics.sha256",
+            "/out/" + _package_path(ctx, out),
+        ],
+        env = {"LC_ALL": "C"},
+        cpus = 1,
+        mem = 1024,
+        mnemonic = "G31Sdk",
+        progress_message = "Checking the pinned application SDK %{output}",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+g31_sdk = rule(
+    implementation = _g31_sdk_impl,
+    doc = "Checks an SDK in the isolated build VM and returns the original archive.",
+    attrs = KRUN_ATTRS | {
+        "archive": attr.label(mandatory = True, allow_single_file = [".tar"]),
+        "manifest": attr.label(mandatory = True, allow_single_file = [".json"]),
+        "pin": attr.label(mandatory = True, allow_single_file = [".sha256"]),
+        "out": attr.output(mandatory = True),
+        "_checker": attr.label(default = Label(":build_runtime.sh"), allow_single_file = True),
+        "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
+    },
+)
+
 def _gizlet_runtime_impl(ctx):
     out = ctx.outputs.out
     inputs = {
