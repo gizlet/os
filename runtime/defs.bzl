@@ -165,6 +165,7 @@ def _gizlet_runtime_impl(ctx):
     }
     if ctx.file.g31_driver:
         inputs[ctx.file.g31_driver] = "g31.tar"
+        inputs[ctx.file._g31_defaults] = "00-gizlet-g31.conf"
     for font_input in ctx.files.font_inputs:
         inputs[font_input] = "font-inputs/" + font_input.basename
     for deb in ctx.files.debs:
@@ -209,6 +210,7 @@ gizlet_runtime = rule(
         "out": attr.output(mandatory = True),
         "source_date_epoch": attr.int(default = 1704067200),
         "_app_header": attr.label(default = Label(":gizlet_app.h"), allow_single_file = True),
+        "_g31_defaults": attr.label(default = Label(":00-gizlet-g31.conf"), allow_single_file = True),
         "_gl_info": attr.label(default = Label(":gl-info.c"), allow_single_file = True),
         "_vk_info": attr.label(default = Label(":vk-info.c"), allow_single_file = True),
         "_font_builder": attr.label(default = Label(":build_fonts.py"), allow_single_file = True),

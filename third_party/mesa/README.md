@@ -11,12 +11,12 @@ bazel build --config=rk3326 //runtime:gizlet-runtime-1-g31-o3
 bazel test --config=rk3326 //runtime:gizlet_run_test //runtime:g31_runtime_test //third_party/mesa:glthread_test
 ```
 
-Use `bazel-bin/runtime/gizlet-runtime-1-g31-o3.sqfs` with the [local activation procedure](../../runtime/README.md#activating-a-new-build). Set `rt` to the mounted runtime. Only the exact value `1` selects the private driver. An explicit request fails if any of the four libraries or either drirc file is missing. Remove the variable to return to Debian Mesa.
+Use `bazel-bin/runtime/gizlet-runtime-1-g31-o3.sqfs` with the [local activation procedure](../../runtime/README.md#activating-a-new-build). Set `rt` to the mounted runtime. Only the exact value `1` selects the private driver. An explicit request fails if any of the four libraries or three drirc files is missing. Remove the variable to return to Debian Mesa.
 
 ```sh
 GIZLET_PANFROST_G31=0 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info"
 GIZLET_PANFROST_G31=1 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info"
-GIZLET_PANFROST_G31=1 mesa_glthread=false PAN_THROTTLE_DEPTH=1 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info"
+GIZLET_PANFROST_G31=1 mesa_glthread=false "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info"
 ```
 
 The private stack uses `libgallium-26.0.4.so`. Check the loaded files in `/proc/<pid>/maps`. PortMaster scripts that put bundled libraries first will keep using them. For a direct GBM/KMS launch outside `gizlet-run`, use the following environment.
@@ -32,7 +32,13 @@ export GBM_BACKENDS_PATH="$g31" DRIRC_CONFIGDIR="$g31/drirc.d"
 
 [patches/zenith](patches/zenith) contains byte-for-byte copies from **zenmode-adri/Zenith** at `c8f9cd83d426ecceffcd4033e863d882e74f09a8`. The [upstream 001–019 series](https://github.com/zenmode-adri/Zenith/tree/c8f9cd83d426ecceffcd4033e863d882e74f09a8/projects/ROCKNIX/packages/graphics/mesa/patches/RK3326), [application settings](https://github.com/zenmode-adri/Zenith/blob/c8f9cd83d426ecceffcd4033e863d882e74f09a8/projects/ROCKNIX/packages/graphics/mesa/config/RK3326/01-zenith-panfrost.conf) and [credits](patches/zenith/CREDITS.md) are checked into this repository. Bazel fetches the Mesa archive by SHA-256. Both profiles apply the numbered patches once in order with zero fuzz. Vulkan remains on the standard runtime stack, so the separate PanVK patch 020 is excluded.
 
-[Zenith’s measurements](https://github.com/zenmode-adri/Zenith/blob/c8f9cd83d426ecceffcd4033e863d882e74f09a8/docs/PANFROST-STUDY.md) describe their firmware and compiler profile. Gizlet uses its own GBM/KMS and GLVND build. The default Zenith app profile requests GL workers for `retroarch`, `PPSSPPSDL` and `ppsspp`. For other games compare `mesa_glthread=true` and `mesa_glthread=false` explicitly.
+[Zenith’s measurements](https://github.com/zenmode-adri/Zenith/blob/c8f9cd83d426ecceffcd4033e863d882e74f09a8/docs/PANFROST-STUDY.md) describe their firmware and compiler profile. Gizlet uses its own GBM/KMS and GLVND build. The private stack requests GLThread by default for OpenGL and GLES applications. Mesa reads the files in `lib/g31/drirc.d` in this order.
+
+1. [Gizlet’s default](../../runtime/00-gizlet-g31.conf) requests threaded dispatch, including on the four Cortex-A35 cores.
+2. `00-mesa-defaults.conf` applies Mesa’s application workarounds. For example, `pol.exe` disables the worker.
+3. [Zenith’s original profiles](patches/zenith/01-zenith-panfrost.conf) request threaded dispatch for RetroArch and PPSSPP and adjust the copy-image extensions for PPSSPP.
+
+Leave `mesa_glthread` unset to follow those profiles. Set `mesa_glthread=false` for one launch to diagnose stalls or rendering issues. Explicit `true` also overrides application exclusions. The driver can still refuse threaded dispatch if thread safety requirements are unmet.
 
 | Patches | Behavior | Comparison switches |
 | --- | --- | --- |

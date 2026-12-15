@@ -28,7 +28,7 @@ static bool has_g31_driver(const char *runtime) {
     // Missing files could otherwise resolve against the normal library path.
     static const char *const files[] = {
         "libEGL_mesa.so.0", "libgbm.so.1", "libgallium-26.0.4.so", "dri_gbm.so",
-        "drirc.d/00-mesa-defaults.conf", "drirc.d/01-zenith-panfrost.conf",
+        "drirc.d/00-gizlet-g31.conf", "drirc.d/00-mesa-defaults.conf", "drirc.d/01-zenith-panfrost.conf",
     };
     char path[PATH_MAX + 64];
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {

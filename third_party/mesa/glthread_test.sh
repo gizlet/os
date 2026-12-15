@@ -19,12 +19,15 @@ run() {
     MESA_PROCESS_NAME="$1" LD_BIND_NOW=1 "$rt/lib/ld-linux-aarch64.so.1" --library-path "$rt/lib/g31:$rt/lib" \
         --preload "$PWD/libpanfrost_noop_drm_shim.so" "$PWD/draw" "$2"
 }
-# Zenith's app profile names exactly three executables. PAN_GLTHREAD
-# advertises a capability, while mesa_glthread controls application dispatch.
-run draw 0
+# Verify the packaged default with no environment override or matching
+# Zenith profile. Mesa's texture workaround for pol.exe must still win.
+run draw 1
+run gtasa 1
+run pol.exe 0
 run retroarch 1
 run PPSSPPSDL 1
 run ppsspp 1
 mesa_glthread=false run retroarch 0
-mesa_glthread=true run draw 1
-PAN_R36_NO_DEFAULTS=1 PAN_BO_KEEP_MAX=262144 mesa_glthread=true run draw 0
+mesa_glthread=false run gtasa 0
+mesa_glthread=true run pol.exe 1
+PAN_R36_NO_DEFAULTS=1 PAN_BO_KEEP_MAX=262144 run draw 0

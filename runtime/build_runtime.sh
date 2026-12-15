@@ -122,7 +122,8 @@ if [ -f /in/g31.tar ]; then
     for so in libEGL_mesa.so.0 libgbm.so.1 libgallium-26.0.4.so dri_gbm.so; do
         test -s "$dir/$so"
     done
-    for conf in 00-mesa-defaults.conf 01-zenith-panfrost.conf; do
+    install -m 0644 /in/00-gizlet-g31.conf "$dir/drirc.d/"
+    for conf in 00-gizlet-g31.conf 00-mesa-defaults.conf 01-zenith-panfrost.conf; do
         test -s "$dir/drirc.d/$conf"
     done
     test -s "$runtime/share/doc/mesa-libgallium/copyright"
