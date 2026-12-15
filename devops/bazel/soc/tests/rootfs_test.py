@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -140,6 +141,247 @@ def check_flash_update(flash, flash_card, image, work):
     assert digest(card_file, 0, offset + size) == before, "a refused update changed the card"
     card_file.unlink()
     print("flash.sh's update keeps the data partition and refuses another card", flush=True)
+
+
+def check_usb_device_script(script_path):
+    """Exercises gizlet-usb-device state transitions against a mocked sysfs/run tree."""
+    real_mkdir = shutil.which("mkdir")
+    assert real_mkdir, "mkdir not found in PATH"
+    source = script_path.read_text()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        bin_dir = work / "bin"
+        bin_dir.mkdir()
+        root = work / "root"
+        mock_iwd = work / "iwd.active"
+
+        def write_exec(path, content):
+            path.write_text(content)
+            path.chmod(0o755)
+
+        write_exec(bin_dir / "flock", "#!/bin/sh\nexit 0\n")
+        write_exec(bin_dir / "mountpoint", "#!/bin/sh\nexit 0\n")
+        write_exec(bin_dir / "ip", "#!/bin/sh\nexit 0\n")
+        write_exec(
+            bin_dir / "systemctl",
+            f"""#!/bin/sh
+if [ "$1" = "is-active" ]; then
+    [ -e "{mock_iwd}" ]
+    exit $?
+fi
+if [ "$1" = "stop" ] && [ "$2" = "iwd.service" ]; then
+    rm -f "{mock_iwd}"
+    exit 0
+fi
+if [ "$1" = "start" ]; then
+    for a in "$@"; do
+        [ "$a" = "iwd.service" ] && : > "{mock_iwd}"
+    done
+    exit 0
+fi
+exit 0
+""",
+        )
+        write_exec(
+            bin_dir / "mkdir",
+            f"""#!/bin/sh
+"{real_mkdir}" "$@"
+for arg in "$@"; do
+    case "$arg" in
+        */gizlet-ncm/functions/ncm.usb0)
+            "{real_mkdir}" -p "$arg/os_desc/interface.ncm"
+            "{real_mkdir}" -p "${{arg%/functions/ncm.usb0}}/os_desc"
+            ;;
+    esac
+done
+""",
+        )
+
+        # Rewrite system root prefixes into our temp sandbox.
+        rewritten = (
+            source
+            .replace("/run/gizlet", str(root / "run/gizlet"))
+            .replace("/run/systemd", str(root / "run/systemd"))
+            .replace("/sys/", str(root / "sys") + "/")
+            .replace("/data/", str(root / "data") + "/")
+            .replace("sleep 0.1", "true")
+        )
+        # Enforce the kernel r36s-v30-wifi-power invariant in the mock: entering
+        # external_device from a non-external_device mode requires host role.
+        kernel_guard = (
+            'set_v30_mode() {\n'
+            '    if [ -w "$V30_WIFI_MODE" ]; then\n'
+            '        if [ "$1" = "external_device" ] && [ "$(read_v30_mode || true)" != "external_device" ] && [ "$(read_usb_role || true)" != "host" ]; then\n'
+            '            return 1\n'
+            '        fi\n'
+            '        printf \'%s\\n\' "$1" > "$V30_WIFI_MODE"\n'
+            '    fi\n'
+            '}'
+        )
+        orig_set_v30 = (
+            'set_v30_mode() {\n'
+            '    if [ -w "$V30_WIFI_MODE" ]; then\n'
+            '        printf \'%s\\n\' "$1" > "$V30_WIFI_MODE"\n'
+            '    fi\n'
+            '}'
+        )
+        assert orig_set_v30 in rewritten, "set_v30_mode helper changed"
+        script = work / "gizlet-usb-device"
+        write_exec(script, rewritten.replace(orig_set_v30, kernel_guard, 1))
+
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+        def run_script(*args, script_file=script):
+            return subprocess.run(
+                ["sh", str(script_file), *args],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+
+        def reset_tree(role="host", udc_state="not attached", extcon_state=None):
+            if root.exists():
+                shutil.rmtree(root)
+            mock_iwd.unlink(missing_ok=True)
+            for rel in (
+                "run/gizlet",
+                "run/systemd/dnssd",
+                "sys/class/usb_role/ff300000.usb-role-switch",
+                "sys/class/udc/ff300000.usb",
+                "sys/class/net/usb0",
+                "sys/kernel/config/usb_gadget",
+                "sys/bus/usb/devices",
+                "sys/firmware/devicetree/base",
+            ):
+                (root / rel).mkdir(parents=True, exist_ok=True)
+            (root / "sys/class/usb_role/ff300000.usb-role-switch/role").write_text(f"{role}\n")
+            (root / "sys/class/udc/ff300000.usb/state").write_text(f"{udc_state}\n")
+            (root / "sys/firmware/devicetree/base/model").write_bytes(b"Game Console R36S V30\x00")
+            if extcon_state is not None:
+                cable = root / "sys/class/extcon/extcon0/cable.0"
+                cable.mkdir(parents=True, exist_ok=True)
+                (cable / "name").write_text("USB\n")
+                (cable / "state").write_text(f"{extcon_state}\n")
+
+        role_file = root / "sys/class/usb_role/ff300000.usb-role-switch/role"
+        udc_state_file = root / "sys/class/udc/ff300000.usb/state"
+        v30_dir = root / "sys/bus/platform/devices/r36-wifi-power"
+        v30_mode = v30_dir / "mode"
+        v30_wifi = v30_dir / "internal_wifi"
+        active_file = root / "run/gizlet/usb-device/active"
+        awaiting_file = root / "run/gizlet/usb-device/awaiting-unplug"
+        gadget_udc = root / "sys/kernel/config/usb_gadget/gizlet-ncm/UDC"
+
+        # 1. V30 normal on (iwd active) -> quiesces via mode=external_device, preserves internal_wifi.
+        reset_tree(role="host")
+        v30_dir.mkdir(parents=True)
+        v30_mode.write_text("internal_wifi\n")
+        v30_wifi.write_text("1\n")
+        mock_iwd.write_text("")
+        res = run_script("on")
+        assert res.returncode == 0, res.stderr
+        assert v30_mode.read_text().strip() == "external_device"
+        assert v30_wifi.read_text().strip() == "1"
+        assert role_file.read_text().strip() == "device"
+        assert gadget_udc.read_text().strip() == "ff300000.usb"
+
+        # 2. V30 off while cable attached -> awaiting_unplug, mode stays external_device; re-on works.
+        udc_state_file.write_text("configured\n")
+        res = run_script("off")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert v30_mode.read_text().strip() == "external_device"
+        assert awaiting_file.exists()
+        res = run_script("on")
+        assert res.returncode == 0, res.stderr
+        assert v30_mode.read_text().strip() == "external_device"
+        assert not awaiting_file.exists()
+
+        # 3. V30 off -> awaiting_unplug -> unplug -> poll-unplug restores mode=off, host, and iwd.
+        udc_state_file.write_text("configured\n")
+        assert run_script("off").returncode == 4
+        udc_state_file.write_text("not attached\n")
+        res = run_script("poll-unplug")
+        assert res.returncode == 0, res.stderr
+        assert v30_mode.read_text().strip() == "off"
+        assert role_file.read_text().strip() == "host"
+        assert mock_iwd.exists() and not active_file.exists()
+
+        # 4. Boot-with-cable regression: boot-guard keeps device role with mode=off; on refuses
+        #    while cable is attached (no host VBUS backfeed, no false external_device), and once
+        #    unplugged switches to host to quiesce before entering device mode.
+        reset_tree(role="device", extcon_state=1)
+        v30_dir.mkdir(parents=True)
+        v30_mode.write_text("off\n")
+        v30_wifi.write_text("0\n")
+        res = run_script("boot-guard")
+        assert res.returncode == 0, res.stderr
+        assert role_file.read_text().strip() == "device"
+        assert v30_mode.read_text().strip() == "off"
+        assert active_file.exists() and awaiting_file.exists()
+
+        res = run_script("on")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert role_file.read_text().strip() == "device"
+        assert v30_mode.read_text().strip() == "off"
+        assert active_file.exists() and awaiting_file.exists()
+
+        (root / "sys/class/extcon/extcon0/cable.0/state").write_text("0\n")
+        res = run_script("on")
+        assert res.returncode == 0, res.stderr
+        assert v30_mode.read_text().strip() == "external_device"
+        assert role_file.read_text().strip() == "device"
+        assert gadget_udc.read_text().strip() == "ff300000.usb"
+        assert not awaiting_file.exists()
+
+        # 5. Quiesce failure rolls back active state and restarts iwd.
+        reset_tree(role="host")
+        v30_dir.mkdir(parents=True)
+        v30_mode.write_text("internal_wifi\n")
+        v30_wifi.write_text("1\n")
+        mock_iwd.write_text("")
+        fail_script = work / "gizlet-usb-device-fail"
+        write_exec(fail_script, rewritten.replace(orig_set_v30, "set_v30_mode() { return 1; }", 1))
+        res = run_script("on", script_file=fail_script)
+        assert res.returncode == 6 and res.stderr.strip() == "wifi_quiesce_failed", res
+        assert not active_file.exists() and mock_iwd.exists()
+        assert role_file.read_text().strip() == "host"
+
+        # 6. no_udc rolls back mode=off, host role, and iwd.
+        reset_tree(role="host")
+        shutil.rmtree(root / "sys/class/udc/ff300000.usb")
+        v30_dir.mkdir(parents=True)
+        v30_mode.write_text("internal_wifi\n")
+        v30_wifi.write_text("1\n")
+        mock_iwd.write_text("")
+        res = run_script("on")
+        assert res.returncode == 5 and res.stderr.strip() == "no_udc", res
+        assert v30_mode.read_text().strip() == "off"
+        assert role_file.read_text().strip() == "host"
+        assert mock_iwd.exists() and not active_file.exists()
+
+        # 7. Old-kernel fallback (only internal_wifi exists).
+        reset_tree(role="host")
+        v30_dir.mkdir(parents=True)
+        v30_wifi.write_text("1\n")
+        res = run_script("on")
+        assert res.returncode == 0, res.stderr
+        assert v30_wifi.read_text().strip() == "0"
+        assert role_file.read_text().strip() == "device"
+
+        # 8. R36MAX2 mux transitions remain intact.
+        reset_tree(role="host")
+        max2_dir = root / "sys/bus/platform/devices/r36-usb-route"
+        max2_dir.mkdir(parents=True)
+        max2_mode = max2_dir / "mode"
+        max2_mode.write_text("internal_wifi\n")
+        mock_iwd.write_text("")
+        assert run_script("on").returncode == 0
+        assert max2_mode.read_text().strip() == "external_device"
+        assert run_script("off").returncode == 0
+        assert max2_mode.read_text().strip() == "internal_wifi"
+        assert mock_iwd.exists()
 
 
 def main():
@@ -379,6 +621,7 @@ def main():
     assert "/sys/bus/platform/devices/r36-wifi-power/mode" in usb_device_script, \
         "gizlet-usb-device must quiesce V30 RTL8188EU via r36-wifi-power/mode"
     assert (root / "usr/lib/gizlet/gizlet-usb-device").stat().st_mode & 0o111, "gizlet-usb-device is executable"
+    check_usb_device_script(root / "usr/lib/gizlet/gizlet-usb-device")
     usb_status = json.loads(output("sh", str(root / "usr/lib/gizlet/gizlet-usb-device"), "status"))
     assert isinstance(usb_status.get("available"), bool), usb_status
     assert isinstance(usb_status.get("cable_connected"), bool), usb_status

@@ -112,6 +112,15 @@ cable_connected() {
     udc_attached || extcon_host_cable
 }
 
+read_usb_role() {
+    for _sw in /sys/class/usb_role/*/role; do
+        [ -r "$_sw" ] || continue
+        tr -d '[:space:]' < "$_sw" 2>/dev/null || true
+        return 0
+    done
+    return 1
+}
+
 set_usb_role() {
     _role=$1
     for _sw in /sys/class/usb_role/*/role; do
@@ -124,6 +133,14 @@ set_max2_mode() {
     if [ -w "$MAX2_ROUTE_MODE" ]; then
         printf '%s\n' "$1" > "$MAX2_ROUTE_MODE"
     fi
+}
+
+read_v30_mode() {
+    if [ -r "$V30_WIFI_MODE" ]; then
+        tr -d '[:space:]' < "$V30_WIFI_MODE" 2>/dev/null || true
+        return 0
+    fi
+    return 1
 }
 
 set_v30_mode() {
@@ -287,6 +304,24 @@ cmd_on() {
         exit 3
     fi
 
+    # Soft-disconnecting the V30 onboard RTL8188EU requires usb20_otg to be in
+    # host mode. If boot-guard left the controller in device mode because a
+    # computer cable was attached at boot, do not switch to host (VBUS backfeed
+    # hazard) and do not proceed with D+/D- clamped: keep awaiting_unplug until
+    # the cable is unplugged. Once no cable is attached, briefly switch to host
+    # so the kernel can quiesce RTL8188EU before entering device mode.
+    if [ -w "$V30_WIFI_MODE" ] && [ "$(read_v30_mode || true)" != "external_device" ] && [ "$(read_usb_role || true)" != "host" ]; then
+        if cable_connected; then
+            mkdir -p "$STATE_DIR"
+            : > "$ACTIVE_FILE"
+            : > "$AWAITING_FILE"
+            set_usb_role device || true
+            echo 'cable_attached' >&2
+            exit 4
+        fi
+        set_usb_role host
+    fi
+
     mkdir -p "$STATE_DIR"
     : > "$ACTIVE_FILE"
     rm -f "$AWAITING_FILE"
@@ -400,7 +435,6 @@ cmd_off() {
         : > "$ACTIVE_FILE"
         : > "$AWAITING_FILE"
         [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_device || true
-        [ -w "$V30_WIFI_MODE" ] && set_v30_mode external_device || true
         set_usb_role device || true
         echo 'cable_attached' >&2
         exit 4

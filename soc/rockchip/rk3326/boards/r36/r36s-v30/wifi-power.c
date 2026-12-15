@@ -11,6 +11,7 @@
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/usb.h>
+#include <linux/usb/role.h>
 
 #define RTL8188EU_VID			0x0bda
 #define RTL8188EU_PID			0x0179
@@ -107,6 +108,26 @@ static int r36_wifi_regulator_disable(struct r36_wifi_power *pwr)
 	return ret;
 }
 
+static bool r36_otg_in_host_mode(void)
+{
+	struct device_node *np;
+	struct usb_role_switch *sw;
+	enum usb_role role;
+
+	for_each_node_with_property(np, "usb-role-switch") {
+		if (!of_device_is_available(np))
+			continue;
+		sw = usb_role_switch_find_by_fwnode(of_fwnode_handle(np));
+		if (!sw)
+			continue;
+		role = usb_role_switch_get_role(sw);
+		usb_role_switch_put(sw);
+		of_node_put(np);
+		return role == USB_ROLE_HOST;
+	}
+	return false;
+}
+
 static int r36_match_rtl8188eu(struct usb_device *udev, void *data)
 {
 	struct r36_usb_find *find = data;
@@ -196,6 +217,18 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 	if (pwr->mode == R36_WIFI_EXTERNAL_DEVICE)
 		return 0;
 
+	/*
+	 * Onboard RTL8188EU sits on usb20_otg, so it can only enumerate and
+	 * receive the soft-disconnect control transfer while the OTG controller
+	 * is in host mode. Refuse instead of timing out and falsely caching
+	 * external_device with LDO9 off (which would leave D+/D- clamped).
+	 */
+	if (!r36_otg_in_host_mode()) {
+		dev_warn(pwr->dev,
+			 "cannot quiesce onboard RTL8188EU while OTG controller is not in host mode\n");
+		return -EAGAIN;
+	}
+
 	ret = r36_wifi_regulator_enable(pwr);
 	if (ret)
 		return ret;
@@ -226,10 +259,18 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 	}
 
 	if (!udev) {
-		ret = r36_wifi_regulator_disable(pwr);
-		if (ret) {
-			pwr->mode = R36_WIFI_INTERNAL_WIFI;
-			return ret;
+		bool still_host = r36_otg_in_host_mode();
+
+		if (!was_enabled || still_host) {
+			ret = r36_wifi_regulator_disable(pwr);
+			if (ret) {
+				pwr->mode = R36_WIFI_INTERNAL_WIFI;
+				return ret;
+			}
+		}
+		if (!still_host) {
+			pwr->mode = pwr->enabled ? R36_WIFI_INTERNAL_WIFI : R36_WIFI_OFF;
+			return -EAGAIN;
 		}
 		pwr->mode = R36_WIFI_EXTERNAL_DEVICE;
 		return 0;
