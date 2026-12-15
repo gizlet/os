@@ -10,7 +10,7 @@ def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, disk_rul
     vm_test(
         name = name,
         src = Label(":rootfs_test.py"),
-        data = [image, booter, flash, Label(":card.py"), Label(":flash_card.sh")] + disk_rules.keys(),
+        data = [image, booter, flash, Label(":card.py"), Label(":flash_card.sh"), Label("//launcher:src/ota/release_vectors.json")] + disk_rules.keys(),
         guest_args = [
             "$(rootpath %s)" % image,
             "$(rootpath %s)" % booter,
@@ -37,11 +37,12 @@ def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, printing
             Label("@bun//:bun"),
             Label(":card.py"),
             Label(":flash_card.sh"),
-            Label(":ipp_printer.py"),
             Label("//launcher:pack_release.sh"),
+        ] + ([Label(":ota_fixture.sh")] if ota else []) + ([
+            Label(":ipp_printer.py"),
             Label("//examples/print-worksheet:manifest.json"),
             Label("//examples/print-worksheet:worksheet.js"),
-        ] + ([Label(":ota_fixture.sh")] if ota else []),
+        ] if printing else []),
         guest_args = [
             "$(rootpath %s)" % image,
             kernel,

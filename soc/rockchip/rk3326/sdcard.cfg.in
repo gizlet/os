@@ -5,7 +5,7 @@ image boot.vfat {
         extraargs = "--invariant -F 16 -i 36335030 -h 32768"
         # features: what this Gizlet OS supports, one name a line, read by the
         # desktop Launchers from a card in a computer (card-inbox: device/inbox/;
-        # card-install: apps installed directly and device/inbox-stars).
+        # card-install: apps installed directly).
         files = { "boot.scr", "Image", "features", @ALIASES@ }
         file "dtbs/selection.txt" { image = "selection.txt" }
         file "dtbs/boards.json" { image = "boards.json" }

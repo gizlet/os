@@ -1,0 +1,116 @@
+# Release rules for the boot scripts that choose the Launcher release and the
+# OTA generation and that mount the data partition: launcher-release,
+# gizlet-ota-boot and gizlet-mount-data source this file. The Launcher keeps
+# the same rules in launcher/src/ota.rs, and both answer the versions and
+# settings in launcher/src/ota/release_vectors.json: the Launcher's tests and
+# the rootfs test, which runs this file under sh, read that one file.
+#
+# It only defines functions. They start no programs, since gizlet-mount-data
+# runs before the base system's programs are read in, and the variables they
+# set start with rules_.
+
+# Whether the device follows the dev system update channel: the setting, the
+# file $1 or else /data/device/settings/system-channel, holds "dev" with
+# nothing but white space around it, as the Launcher reads it after trimming.
+# Anything else, or no setting, is the stable channel.
+dev_channel() {
+    rules_setting=${1:-/data/device/settings/system-channel}
+    [ -f "$rules_setting" ] || return 1
+    rules_value=
+    while IFS= read -r rules_line || [ -n "$rules_line" ]; do
+        while :; do
+            case $rules_line in
+                [[:space:]]*) rules_line=${rules_line#?} ;;
+                *[[:space:]]) rules_line=${rules_line%?} ;;
+                *) break ;;
+            esac
+        done
+        [ -n "$rules_line" ] || continue
+        # Words on a second line are not a channel.
+        [ -z "$rules_value" ] || return 1
+        rules_value=$rules_line
+    done < "$rules_setting"
+    [ "$rules_value" = dev ]
+}
+
+# The system update channel, dev or stable; $1 as for dev_channel.
+system_channel() {
+    if dev_channel "$@"; then
+        echo dev
+    else
+        echo stable
+    fi
+}
+
+# Whether $1 is a number as release versions write it: 1 to 9 digits, without
+# a leading zero.
+release_number() {
+    case $1 in
+        0) return 0 ;;
+        '' | 0* | *[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 9 ]
+}
+
+# Whether $1 is a release version: MAJOR.MINOR.PATCH, or MAJOR.MINOR.PATCH-dev.N
+# from the dev channel.
+valid_version() {
+    rules_core=${1%%-*}
+    if [ "$rules_core" != "$1" ]; then
+        case ${1#"$rules_core"-} in
+            dev.*) release_number "${1#"$rules_core"-dev.}" || return 1 ;;
+            *) return 1 ;;
+        esac
+    fi
+    rules_rest=${rules_core#*.}
+    [ "$rules_rest" != "$rules_core" ] || return 1
+    rules_patch=${rules_rest#*.}
+    [ "$rules_patch" != "$rules_rest" ] || return 1
+    release_number "${rules_core%%.*}" && release_number "${rules_rest%%.*}" && release_number "$rules_patch"
+}
+
+# Whether the release version, tag or OTA generation $1 is a development one,
+# which only the dev channel starts.
+dev_version() {
+    case $1 in *-dev.*) return 0 ;; esac
+    return 1
+}
+
+# Sets the five numbers SemVer orders the valid version $1 by: rules_major,
+# rules_minor and rules_patch, then rules_release, 1 for the release and 0 for
+# its dev builds, which rank below it, and rules_build, the N of -dev.N.
+release_order() {
+    rules_core=${1%%-*}
+    rules_major=${rules_core%%.*}
+    rules_minor=${rules_core#*.}
+    rules_patch=${rules_minor#*.}
+    rules_minor=${rules_minor%%.*}
+    case $1 in
+        *-dev.*) rules_release=0 rules_build=${1##*-dev.} ;;
+        *) rules_release=1 rules_build=0 ;;
+    esac
+}
+
+# A fixed-width key that sorts valid versions as SemVer orders them, a release
+# above its dev builds. sort -V puts 0.4.58-dev.1 after 0.4.58, so it cannot.
+version_key() {
+    release_order "$1"
+    printf '%09d.%09d.%09d.%d.%09d\n' "$rules_major" "$rules_minor" "$rules_patch" "$rules_release" "$rules_build"
+}
+
+# Whether version $1 is newer than version $2. Not when either is no release
+# version, such as the factory Launcher's "factory".
+newer() {
+    valid_version "$1" && valid_version "$2" || return 1
+    release_order "$2"
+    set -- "$1" "$rules_major" "$rules_minor" "$rules_patch" "$rules_release" "$rules_build"
+    release_order "$1"
+    for rules_field in "$rules_major" "$rules_minor" "$rules_patch" "$rules_release" "$rules_build"; do
+        shift
+        if [ "$rules_field" -ne "$1" ]; then
+            [ "$rules_field" -gt "$1" ]
+            return
+        fi
+    done
+    return 1
+}

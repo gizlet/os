@@ -73,13 +73,14 @@ gizlet_soc_image(
 
 # Every test of the RK3326 card and what it ships: the card image and its
 # boot, OTA, print and inbox runs in QEMU, the Launcher's own tests, Runtime
-# 1's (its G31 driver and Mesa's glthread among them), the boot splash, the
-# power service and the scripts that flash and release it. Build runs them on
-# every pull request and on main, and both release workflows before they
-# publish: all three call this suite rather than listing tests, so add a test
-# here, by label; tests tagged manual run too when listed. Run it as they do,
-# on AArch64 Linux with --local_test_jobs=1: QEMU guests running side by side
-# on a hosted runner's four cores miss their waits.
+# 1's (its G31 driver, Mesa's glthread and the raylib patches among them),
+# the boot splash, the power service, the documentation's references and the
+# scripts that flash and release it. Build runs them on every pull request and
+# on main, and both release workflows before they publish: all three call
+# this suite rather than listing tests, so add a test here, by label; tests
+# tagged manual run too when listed. Run it as they do, on AArch64 Linux with
+# --local_test_jobs=1: QEMU guests running side by side on a hosted runner's
+# four cores miss their waits.
 test_suite(
     name = "release_tests",
     tests = [
@@ -90,6 +91,7 @@ test_suite(
         ":print_test",
         ":rootfs_test",
         "//devops/bazel/soc:runner_test",
+        "//devops/scripts:doc_links_test",
         "//devops/scripts:flash_test",
         "//devops/scripts:release_test",
         "//launcher:cargo_test",
@@ -98,6 +100,7 @@ test_suite(
         "//runtime:gizlet_app_test",
         "//runtime:gizlet_run_test",
         "//runtime:miniaudio_alsa_resume_test",
+        "//runtime:raylib_es3_patches_test",
         "//services/power:critical_test",
         "//services/power:idle_test",
         "//services/power:lease_test",

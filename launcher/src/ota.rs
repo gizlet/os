@@ -1158,21 +1158,45 @@ mod tests {
         dev
     }
 
+    /// The versions and settings that the boot scripts' release-rules answer alike;
+    /// the rootfs test runs it on the same file.
+    fn release_vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("ota/release_vectors.json")).unwrap()
+    }
+
+    fn strings(list: &serde_json::Value) -> Vec<&str> {
+        list.as_array().unwrap().iter().map(|item| item.as_str().unwrap()).collect()
+    }
+
     #[test]
     fn orders_development_releases_below_the_release_they_lead_to() {
+        let vectors = release_vectors();
+        let order: Vec<Version> = strings(&vectors["order"]).into_iter().map(|text| version(text).unwrap()).collect();
+        assert!(order.len() > 5);
+        for pair in order.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} < {:?}", pair[0], pair[1]);
+        }
+        for wrong in strings(&vectors["invalid"]) {
+            assert_eq!(version(wrong), None, "{wrong:?}");
+        }
         let v = |text: &str| version(text).unwrap();
-        assert!(v("0.4.58") < v("0.4.59-dev.1"));
-        assert!(v("0.4.59-dev.1") < v("0.4.59-dev.2"));
-        assert!(v("0.4.59-dev.2") < v("0.4.59-dev.10"));
-        assert!(v("0.4.59-dev.10") < v("0.4.59"));
-        assert!(v("0.4.59") < v("0.4.60-dev.1"));
         assert_eq!(v("0.4.59-dev.3").channel(), Channel::Dev);
         assert_eq!(v("0.4.59").channel(), Channel::Stable);
-        for wrong in ["0.4", "0.4.59-rc.1", "0.4.59-dev", "0.4.59-dev.01", "0.4.059", "0.4.59-dev.1.2", "v0.4.59"] {
-            assert_eq!(version(wrong), None, "{wrong}");
-        }
         assert!(valid_tag("v0.4.59-dev.2") && valid_generation("v0.4.59-dev.2.a1B2c3"));
         assert_eq!(tag_from_version("0.4.59-dev.2").as_deref(), Some("v0.4.59-dev.2"));
+    }
+
+    #[test]
+    fn reads_the_system_channel_setting_as_the_boot_scripts_do() {
+        let work = Temp::new(&std::env::temp_dir().join("gizlet-channel-setting.XXXXXX")).unwrap();
+        assert_eq!(read_channel(&work.0), Channel::Stable, "no setting");
+        fs::create_dir_all(work.0.join("device/settings")).unwrap();
+        let vectors = release_vectors();
+        for case in vectors["channel"].as_array().unwrap() {
+            let (setting, channel) = (case[0].as_str().unwrap(), case[1].as_str().unwrap());
+            fs::write(channel_path(&work.0), setting).unwrap();
+            assert_eq!(read_channel(&work.0).as_str(), channel, "{setting:?}");
+        }
     }
 
     #[test]

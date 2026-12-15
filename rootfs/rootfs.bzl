@@ -24,6 +24,9 @@ ROOTFS_FILES = {
     # Its presence tells the Launcher that launcher-release and gizlet-ota-boot follow
     # the system update channel, so Settings can offer it.
     "//rootfs:usr/lib/gizlet/features/system-channel": "usr/lib/gizlet/features/system-channel",
+    # The release versions and system update channel, as launcher-release,
+    # gizlet-ota-boot and gizlet-mount-data read them: they source this file.
+    "//rootfs:usr/lib/gizlet/release-rules": "usr/lib/gizlet/release-rules",
     "//rootfs:usr/lib/modprobe.d/gizlet-cast.conf": "usr/lib/modprobe.d/gizlet-cast.conf",
     "//rootfs:usr/lib/sysctl.d/gizlet.conf": "usr/lib/sysctl.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/network/19-gizlet-usb-gadget.network": "usr/lib/systemd/network/19-gizlet-usb-gadget.network",

@@ -8,7 +8,7 @@ use crate::fs_watch::{AppsRefresh, FsEvent, FsWatcher, InboxPoll};
 use crate::i18n::{human_size, T};
 use crate::input::{Action, Input, TextInput};
 use crate::keyboard::{self, Keyboard};
-use crate::printers::{self, PrintersUi};
+use crate::printers::PrintersUi;
 use crate::remote_ui::RemoteUi;
 use crate::settings::{Language, Power, Settings, Theme};
 use crate::welcome::WelcomeState;
@@ -51,6 +51,7 @@ pub mod now_playing;
 #[cfg(not(unix))]
 #[path = "app/no_now_playing.rs"]
 pub mod now_playing;
+mod printer_settings;
 
 pub use audio_test::{AudioTestRow, AudioTestState, Gpio3Pa7Override};
 pub use button_test::{ButtonTestState, FeedbackCommand, LedTestPattern, RumbleMode};
@@ -1935,9 +1936,7 @@ impl App {
             confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default(), challenge: None },
             needs_update: NeedsUpdateUi::new(&prefix),
         };
-        // Discard any legacy inbox-stars files written by older/desktop card plans.
-        inbox::take_device_stars(&app.prefix).finish();
-        inbox::take_stars(app.library.profile()).finish();
+        inbox::discard_legacy_stars(&app.prefix, Some(app.library.profile()));
         app.enter_mode();
         if !app.kids && crate::settings::should_show_welcome(&app.prefix) {
             app.pages = vec![Page::Welcome];
@@ -3006,34 +3005,6 @@ impl App {
         }
     }
 
-    /// Keeps Settings → Printers current while it is open, and takes in finished changes.
-    fn update_printers(&mut self) {
-        let open = self.page() == Page::Settings && self.focused_category() == Category::Printers;
-        if open {
-            self.printers.refresh(self.time, false);
-            if self.printers.found.is_none() && !self.printers.searching {
-                self.printers.search();
-            }
-        }
-        let focused = if open { self.focused_item() } else { None };
-        let (done, changed) = self.printers.poll(self.time);
-        if let Some(done) = done {
-            let l = self.lang();
-            let text = match done {
-                printers::Done::Added(name) => T::PrintAdded.fmt(l, &[&name]),
-                printers::Done::Removed(name) => T::PrintRemoved.fmt(l, &[&name]),
-                printers::Done::TestPage => self.t(T::PrintTestPageSent).into(),
-                printers::Done::Canceled => self.t(T::PrintCanceled).into(),
-                printers::Done::Failed(error) => T::Failed.fmt(l, &[&error]),
-            };
-            self.toast(text);
-        }
-        if changed {
-            self.revision += 1;
-            self.refocus(focused);
-        }
-    }
-
     /// Keeps Settings → Display screen-cast state current and handles daemon replies.
     fn update_cast(&mut self) {
         let display_open = self.page() == Page::Settings && self.focus.in_content && self.focused_category() == Category::Display;
@@ -3141,136 +3112,6 @@ impl App {
         }
     }
 
-    /// The words for a printer's status.
-    pub fn print_status(&self, status: &print::Status) -> String {
-        let t = match status {
-            print::Status::Ready => T::PrinterReady,
-            print::Status::Printing => T::PrinterPrinting,
-            print::Status::Offline => T::PrinterOffline,
-            print::Status::OutOfPaper => T::PrinterOutOfPaper,
-            print::Status::Jam => T::PrinterJam,
-            print::Status::DoorOpen => T::PrinterDoorOpen,
-            print::Status::OutOfInk => T::PrinterOutOfInk,
-            print::Status::Stopped(message) if !message.is_empty() => return format!("{}: {message}", self.t(T::PrinterStopped)),
-            print::Status::Stopped(_) => T::PrinterStopped,
-        };
-        self.t(t).into()
-    }
-
-    fn job_status(&self, job: &print::spool::Job) -> String {
-        use print::spool::JobState;
-        let l = self.lang();
-        match job.state {
-            JobState::Completed => self.t(T::JobCompleted).into(),
-            JobState::Canceled => self.t(T::JobCanceled).into(),
-            JobState::Aborted if job.message.is_empty() => self.t(T::JobAborted).into(),
-            JobState::Aborted => format!("{}: {}", self.t(T::JobAborted), job.message),
-            _ => match print::Status::of_job(job) {
-                Some(status) if !status.ok() => T::JobWaitingFor.fmt(l, &[&self.print_status(&status)]),
-                _ if job.state == JobState::Processing && job.pages.1 > 0 => {
-                    T::JobPrintingPages.fmt(l, &[&job.pages.0.max(1).to_string(), &job.pages.1.to_string()])
-                }
-                _ if job.state == JobState::Processing => self.t(T::PrinterPrinting).into(),
-                _ => self.t(T::JobPending).into(),
-            },
-        }
-    }
-
-    fn print_preferences(&self) -> print::Preferences {
-        self.print_prefs.clone()
-    }
-
-    fn save_print_preferences(&mut self, preferences: &print::Preferences) {
-        self.print_prefs = preferences.clone();
-        self.bg_writer.write_atomic(
-            print::Preferences::path(self.library.profile()),
-            preferences.render().into_bytes(),
-        );
-        self.revision += 1;
-    }
-
-    /// Moves the default paper by `step` through the sizes offered.
-    fn cycle_paper(&mut self, step: i32) {
-        let mut preferences = self.print_preferences();
-        let n = print::media::MEDIA.len() as i32;
-        let at = print::media::MEDIA.iter().position(|m| m.pwg == preferences.media()).unwrap_or(0) as i32;
-        preferences.media = Some(print::media::MEDIA[(at + step).rem_euclid(n) as usize].pwg.into());
-        self.save_print_preferences(&preferences);
-    }
-
-    fn printer_items(&self, items: &mut Vec<Item>) {
-        let t = |k: T| self.t(k).to_string();
-        let zh = self.lang() == Language::ZhCn;
-        let preferences = self.print_preferences();
-        let listed: Vec<print::spool::Printer> = self.printers.printers.iter().map(|s| s.printer.clone()).collect();
-        let default = preferences.printer(&listed).map(|p| p.name.clone());
-        items.push(Item::section(t(T::PrintersAdded)));
-        if self.printers.printers.is_empty() {
-            items.push(Item::notice(t(T::PrintersNone), t(T::PrintersNoneBody)));
-        }
-        for shown in &self.printers.printers {
-            let mut status = shown.status.as_ref().map_or_else(|| t(T::PrintChecking), |s| self.print_status(s));
-            if default.as_deref() == Some(shown.printer.name.as_str()) {
-                status = format!("{} · {status}", t(T::PrintDefault));
-            }
-            items.push(Item::new(ItemId::Printer(shown.printer.name.clone()), shown.printer.device.name.clone(), ItemValue::Info(status)));
-        }
-        items.push(Item::new(ItemId::PrintPaper, t(T::PrintPaper), ItemValue::Choice(print::media::label(preferences.media(), zh))));
-        if !self.printers.jobs.is_empty() {
-            items.push(Item::section(t(T::PrintQueue)));
-            for job in &self.printers.jobs {
-                items.push(Item::new(ItemId::PrintJob(job.id), job.title.clone(), ItemValue::Info(self.job_status(job))));
-            }
-        }
-        items.push(Item::section(t(T::PrintNearby)));
-        if let Some(busy) = &self.printers.busy {
-            items.push(Item::new(ItemId::None, busy.clone(), ItemValue::Busy));
-        }
-        if self.printers.searching {
-            items.push(Item::new(ItemId::None, t(T::PrintSearching), ItemValue::Busy));
-        } else {
-            let nearby = self.printers.nearby();
-            if nearby.is_empty() && self.printers.found.is_some() {
-                items.push(Item::notice(t(T::PrintNoneNearby), t(T::PrintNoneNearbyBody)));
-            }
-            for found in nearby {
-                let kind = match (found.everywhere, found.airprint) {
-                    (true, true) => "IPP Everywhere · AirPrint",
-                    (true, false) => "IPP Everywhere",
-                    (false, true) => "AirPrint",
-                    _ => "IPP",
-                };
-                items.push(Item::new(ItemId::PrinterAdd(found.name.clone()), found.name.clone(), ItemValue::Info(format!("{kind} · {}", t(T::PrintAdd)))));
-            }
-            items.push(Item::new(ItemId::PrinterSearch, t(T::PrintSearch), ItemValue::Button));
-        }
-        items.push(Item::new(ItemId::PrinterAddress, t(T::PrintAddAddress), ItemValue::Button));
-    }
-
-    /// What can be done with a printer added.
-    fn printer_menu(&mut self, name: &str) {
-        let Some(shown) = self.printers.printers.iter().find(|s| s.printer.name == name) else { return };
-        let label = shown.printer.device.name.clone();
-        let listed: Vec<print::spool::Printer> = self.printers.printers.iter().map(|s| s.printer.clone()).collect();
-        let is_default = self.print_preferences().printer(&listed).is_some_and(|p| p.name == name);
-        let mut buttons = vec![(self.t(T::PrintTestPage).into(), DialogAction::PrinterTestPage(name.into()))];
-        if !is_default {
-            buttons.push((self.t(T::PrintMakeDefault).into(), DialogAction::PrinterDefault(name.into())));
-        }
-        buttons.push((self.t(T::PrintRemove).into(), DialogAction::PrinterRemoveAsk(name.into())));
-        buttons.push((self.t(T::Close).into(), DialogAction::Close));
-        self.dialog = Some(Dialog { title: label, buttons, focus: 0, opened: self.time });
-    }
-
-    fn print_op(&mut self, op: printers::Op, label: String) {
-        if self.printers.busy() {
-            self.toast(self.t(T::PrintBusy));
-            return;
-        }
-        self.printers.send(op, label);
-        self.revision += 1;
-    }
-
     /// Takes in a finished switch or profile mutation: on Gizlet OS a switch
     /// restarts the device; elsewhere the launcher reads the new profile's settings and data.
     fn update_profiles(&mut self) {
@@ -3344,8 +3185,7 @@ impl App {
         self.settings_path = crate::settings::settings_path(self.library.profile());
         self.settings = Settings::load(&self.settings_path);
         self.print_prefs = print::Preferences::load(&print::Preferences::path(self.library.profile()));
-        inbox::take_device_stars(&self.prefix).finish();
-        inbox::take_stars(self.library.profile()).finish();
+        inbox::discard_legacy_stars(&self.prefix, Some(self.library.profile()));
         self.apps_stamp = self.library.stamp();
         self.apps = self.library.scan();
         self.apps_work = false;
@@ -5199,8 +5039,7 @@ impl App {
 
     /// Takes in what the inbox changed: the apps and services it installed or removed.
     fn adopt_inbox_changes(&mut self) {
-        inbox::take_device_stars(&self.prefix).finish();
-        inbox::take_stars(self.library.profile()).finish();
+        inbox::discard_legacy_stars(&self.prefix, Some(self.library.profile()));
         self.services.asked = f64::NEG_INFINITY;
         self.refresh_apps_async();
     }
@@ -6174,24 +6013,8 @@ impl App {
             ItemId::ProfileSwitch | ItemId::ProfileRename | ItemId::ProfileDelete | ItemId::ProfileDone |
             ItemId::ParentalEnabled | ItemId::ParentalUnlock | ItemId::ParentalPin | ItemId::ParentalApp(_) => self.edit_profile(&item.id),
             ItemId::RefreshPublicIp => self.refresh_public_ip(),
-            ItemId::Printer(name) => self.printer_menu(name),
-            ItemId::PrintPaper => self.cycle_paper(1),
-            ItemId::PrintJob(id) => {
-                if let Some(job) = self.printers.jobs.iter().find(|j| j.id == *id && !j.state.finished()) {
-                    let title = T::PrintCancelConfirm.fmt(self.lang(), &[&job.title]);
-                    let buttons = vec![(self.t(T::Close).into(), DialogAction::Close), (self.t(T::PrintCancelJob).into(), DialogAction::PrintCancel(*id))];
-                    self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
-                }
-            }
-            ItemId::PrinterAdd(name) => {
-                if let Some(found) = self.printers.nearby().into_iter().find(|f| &f.name == name).cloned() {
-                    let label = T::PrintAdding.fmt(self.lang(), &[&found.name]);
-                    self.print_op(printers::Op::Add(found), label);
-                }
-            }
-            ItemId::PrinterSearch => self.printers.search(),
-            ItemId::PrinterAddress => {
-                self.keyboard = Some(Keyboard::text(self.t(T::PrintAddressTitle).into(), keyboard::Purpose::PrinterAddress, "ipp://"));
+            ItemId::Printer(_) | ItemId::PrintPaper | ItemId::PrintJob(_) | ItemId::PrinterAdd(_) | ItemId::PrinterSearch | ItemId::PrinterAddress => {
+                self.activate_printer(&item.id)
             }
             ItemId::SiteRegion => self.choose_site_region(),
             ItemId::SiteMirror => self.choose_site_mirror(),
@@ -6511,20 +6334,8 @@ impl App {
                                 (result, updated_parental)
                             });
                         }
-                        DialogAction::PrinterTestPage(name) => self.print_op(printers::Op::TestPage(name), self.t(T::PrintTestPage).into()),
-                        DialogAction::PrinterDefault(name) => {
-                            let mut preferences = self.print_preferences();
-                            preferences.printer = Some(name);
-                            self.save_print_preferences(&preferences);
-                        }
-                        DialogAction::PrinterRemoveAsk(name) => {
-                            let label = self.printers.printers.iter().find(|s| s.printer.name == name).map_or(name.clone(), |s| s.printer.device.name.clone());
-                            let title = T::PrintRemoveConfirm.fmt(self.lang(), &[&label]);
-                            let buttons = vec![(self.t(T::Close).into(), DialogAction::Close), (self.t(T::PrintRemove).into(), DialogAction::PrinterRemove(name))];
-                            self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
-                        }
-                        DialogAction::PrinterRemove(name) => self.print_op(printers::Op::Remove(name), self.t(T::PrintRemove).into()),
-                        DialogAction::PrintCancel(id) => self.print_op(printers::Op::Cancel(id), self.t(T::PrintCancelJob).into()),
+                        action @ (DialogAction::PrinterTestPage(_) | DialogAction::PrinterDefault(_) | DialogAction::PrinterRemoveAsk(_) |
+                        DialogAction::PrinterRemove(_) | DialogAction::PrintCancel(_)) => self.printer_dialog_action(action),
                         DialogAction::RemoteDisconnect(id) => {
                             if let Err(error) = self.remote.disconnect(&id) {
                                 self.toast(T::Failed.fmt(self.lang(), &[&error]));
@@ -6585,7 +6396,7 @@ impl App {
                 self.toast(self.t(T::HostnameInvalid));
                 return;
             }
-            if purpose == keyboard::Purpose::PrinterAddress && print::transport::http_url(text.trim()).is_err() {
+            if purpose == keyboard::Purpose::PrinterAddress && !printer_settings::is_printer_address(&text) {
                 self.toast(self.t(T::PrintAddressInvalid));
                 return;
             }
@@ -6639,11 +6450,7 @@ impl App {
                     self.store.resolve(link);
                     self.toast(self.t(T::StoreOpening));
                 }
-                keyboard::Purpose::PrinterAddress => {
-                    let uri = text.trim().to_string();
-                    let label = T::PrintAdding.fmt(self.lang(), &[&uri]);
-                    self.print_op(printers::Op::AddUri(uri), label);
-                }
+                keyboard::Purpose::PrinterAddress => self.add_printer_at(&text),
                 keyboard::Purpose::ProfileName(None) => {
                     let label = self.t(T::ProfileCreate).to_string();
                     self.start_profile_op(label, T::ProfileCreated, false, move |prefix| {
@@ -8011,6 +7818,16 @@ impl Drop for App {
     }
 }
 
+fn bt_remote_adapter_appeared(seen: &mut bool, has_adapter: bool, simulated: bool) -> bool {
+    if simulated {
+        *seen = has_adapter;
+        return false;
+    }
+    let appeared = has_adapter && !*seen;
+    *seen = has_adapter;
+    appeared
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8440,7 +8257,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(prefix);
     }
 
-    fn test_prefix(name: &str) -> PathBuf {
+    pub(super) fn test_prefix(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("gizlet-app-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
@@ -8534,48 +8351,6 @@ mod tests {
 
         assert!(app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Staged))));
         assert!(!app.animating());
-        let _ = std::fs::remove_dir_all(prefix);
-    }
-
-    #[test]
-    fn printer_settings_list_the_printers_and_keep_the_profile_paper() {
-        use gizlet_launcher::print::{self, device::Device, spool::Spool};
-        let prefix = test_prefix("printers");
-        let mut app = App::with_prefix(prefix.clone(), None);
-        let items = app.settings_items(Category::Printers);
-        assert!(items.contains(&Item::notice(app.t(T::PrintersNone), app.t(T::PrintersNoneBody))));
-        assert!(items.iter().any(|i| i.id == ItemId::PrinterAddress));
-        let device = Device { name: "Office Laser".into(), formats: vec!["application/pdf".into()], ..Device::default() };
-        Spool::new(&prefix).add_printer("Office Laser", "ipp://office.invalid:631/ipp/print", device).unwrap();
-        app.printers.refresh(0.0, true);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.printers.refreshing() && std::time::Instant::now() < deadline {
-            app.printers.poll(0.0);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(!app.printers.refreshing(), "async printer refresh finished");
-        let items = app.settings_items(Category::Printers);
-        let printer = items.iter().find(|i| i.id == ItemId::Printer("Office_Laser".into())).expect("the printer is listed");
-        assert_eq!(printer.label, "Office Laser");
-        // The only printer is the default until the profile names one.
-        assert!(matches!(&printer.value, ItemValue::Info(status) if status.starts_with(app.t(T::PrintDefault))));
-        let zh = app.lang() == Language::ZhCn;
-        let paper = items.iter().find(|i| i.id == ItemId::PrintPaper).unwrap().clone();
-        assert_eq!(paper.value, ItemValue::Choice(print::media::label("iso_a4_210x297mm", zh)));
-        app.activate(&paper);
-        app.flush_saves();
-        let items = app.settings_items(Category::Printers);
-        let paper = items.iter().find(|i| i.id == ItemId::PrintPaper).unwrap();
-        assert_eq!(paper.value, ItemValue::Choice(print::media::label("na_letter_8.5x11in", zh)));
-        let saved = print::Preferences::load(&print::Preferences::path(app.library.profile()));
-        assert_eq!(saved.media(), "na_letter_8.5x11in");
-        // A printer opens what can be done with it.
-        app.activate(&Item::new(ItemId::Printer("Office_Laser".into()), "Office Laser", ItemValue::Info(String::new())));
-        let actions: Vec<DialogAction> = app.dialog.as_ref().unwrap().buttons.iter().map(|b| b.1.clone()).collect();
-        assert_eq!(
-            actions,
-            [DialogAction::PrinterTestPage("Office_Laser".into()), DialogAction::PrinterRemoveAsk("Office_Laser".into()), DialogAction::Close]
-        );
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -12030,14 +11805,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(prefix);
     }
-}
-
-fn bt_remote_adapter_appeared(seen: &mut bool, has_adapter: bool, simulated: bool) -> bool {
-    if simulated {
-        *seen = has_adapter;
-        return false;
-    }
-    let appeared = has_adapter && !*seen;
-    *seen = has_adapter;
-    appeared
 }

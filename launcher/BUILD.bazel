@@ -7,14 +7,16 @@ exports_files([
     "UNICODE-LICENSE.txt",
     "build_card.sh",
     "pack_release.sh",
+    # What the boot scripts' release-rules must answer as the Launcher does (rootfs_test.py).
+    "src/ota/release_vectors.json",
     "start.sh",
 ])
 
 # The Gizlet launcher for the card: home, settings and the button test. It
 # links Gizlet runtime 1's raylib, and start.sh runs it against the runtime.
-# The card installs the launcher, its CLI and start.sh together (see
-# rootfs/usr/lib/gizlet/boot-session). On a computer, `cargo run` in this
-# directory opens it in a window.
+# The card installs the launcher, its CLI and start.sh together: see the
+# launcher entries in rootfs/rootfs.bzl and rootfs/usr/lib/gizlet/launcher-release.
+# On a computer, `cargo run` in this directory opens it in a window.
 gizlet_launcher(
     name = "gizlet-launcher",
     cli = "gizlet-cli",

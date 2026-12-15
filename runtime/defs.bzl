@@ -16,6 +16,8 @@ def _raylib_library_impl(ctx):
         archive: archive.basename,
         ctx.file._app_source: "gizlet_app.c",
         ctx.file._app_header: "gizlet_app.h",
+        ctx.file._audio_source: "gizlet_audio.c",
+        ctx.file._drm_source: "gizlet_drm.c",
     }
     if len(ctx.files.patches) > 999:
         fail("Too many raylib patches: %d" % len(ctx.files.patches))
@@ -66,6 +68,8 @@ raylib_library = rule(
         "version": attr.string(default = "", doc = "Upstream raylib version recorded in the copyright notice."),
         "_app_header": attr.label(default = Label(":gizlet_app.h"), allow_single_file = True),
         "_app_source": attr.label(default = Label(":gizlet_app.c"), allow_single_file = True),
+        "_audio_source": attr.label(default = Label(":gizlet_audio.c"), allow_single_file = True),
+        "_drm_source": attr.label(default = Label(":gizlet_drm.c"), allow_single_file = True),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
         "_script": attr.label(default = Label(":build_raylib.sh"), allow_single_file = True),
     },

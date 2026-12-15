@@ -69,9 +69,9 @@ The 464 MiB MBR image has disk signature `36335030`. Sector sizes are 512 bytes.
 
 ### The card in a computer
 
-The desktop Launchers open a Gizlet OS card in a computer and read and write its data partition directly. The boot partition's `features` file, one name a line and replaced with the boot partition by any image write, says what they may do. This image writes `card-inbox`, for changes in `device/inbox/` (Gizlet OS 0.5.0), and `card-install`, for apps installed directly and `device/inbox-stars` (0.5.2). A card without `card-inbox` can be viewed but not changed until the desktop writes a newer image. On the data partition a desktop writes only:
+The desktop Launchers open a Gizlet OS card in a computer and read and write its data partition directly. The boot partition's `features` file, one name a line and replaced with the boot partition by any image write, says what they may do. This image writes `card-inbox`, for changes in `device/inbox/` (Gizlet OS 0.5.0), and `card-install`, for apps installed directly (0.5.2). A card without `card-inbox` can be viewed but not changed until the desktop writes a newer image. On the data partition a desktop writes only:
 
-- apps, installed, updated and uninstalled through the handheld's own installer's steps: `device/packages/apps/<id>/` and its intermediate names (`.install-…`, `.old-<id>`, `.remove-…`), `device/store/origins.json`, `device/store/pending.json` while it replaces an app, and the stars it asks for, in the `launcher/inbox-stars` of the profile the next boot mounts or in `device/inbox-stars` on a card with no profile yet;
+- apps, installed, updated and uninstalled through the handheld's own installer's steps: `device/packages/apps/<id>/` and its intermediate names (`.install-…`, `.old-<id>`, `.remove-…`), `device/store/origins.json`, and `device/store/pending.json` while it replaces an app. Earlier desktops also wrote the apps to star on Home to `launcher/inbox-stars` and `device/inbox-stars`, which the handheld now deletes unread;
 - `device/inbox/`, for services and system updates, which need the handheld to install them, and for apps from desktop apps made before direct installs;
 - each profile's `home/`, for files.
 
@@ -84,7 +84,7 @@ It reads `device/info.json`, `device/inbox/results.json`, the installed packages
 | `profiles/<id>/home/` | Desktop or handheld | Files every app of the profile shares: the home user and group, 1000:1000 (`gizlet-home`), folders 2770 and files 0660 |
 | `device/store/origins.json` | Desktop or handheld | The Store repository, GitHub's id for it, the version and channel of each app or service installed from the Store |
 | `device/store/pending.json` | Desktop or handheld | The origin an install is about to record and the replaced version's stamp, until the install is finished |
-| `profiles/<id>/launcher/inbox-stars`, `device/inbox-stars` | Desktop or inbox | The IDs to star on Home, one a line, which the Launcher takes into the profile's settings |
+| `profiles/<id>/launcher/inbox-stars`, `device/inbox-stars` | Earlier desktops or inbox | The apps earlier versions starred on Home. The inbox at every boot and the Launcher when it starts delete them unread |
 | `device/inbox/plan.json` | Desktop | The changes to make, in order: uninstalls, installs and updates, then at most one system update |
 | `device/inbox/<id>-<version>-<target>-<tier>.gzl` | Desktop | A package to install, named as the Store names release assets |
 | `device/inbox/system-<tag>/` | Desktop | An offline system update laid out as `<site>/assets/releases/<tag>/`: `manifest.json`, `manifest.json.sig`, the Runtime image and the Launcher bundle |

@@ -37,7 +37,7 @@ RK3326_CARD = {
         "boards_json": "dtbs/boards.json",
     },
     # The boot partition's features file: what desktop Launchers may do with the card.
-    # card-inbox: device/inbox/ (v0.5.0); card-install: apps installed directly and device/inbox-stars (v0.5.2).
+    # card-inbox: device/inbox/ (v0.5.0); card-install: apps installed directly (v0.5.2).
     "boot_features": ["card-inbox", "card-install"],
     "dtb_copies": RK3326_UBOOT_DTB_NAMES,
     "profiles": [

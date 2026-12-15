@@ -9,10 +9,10 @@
 //! system updates laid out as a release on gizlet.io (`system-<tag>/`), and
 //! `plan.json`, the changes to make, in order. At every boot, once `/data` is
 //! mounted, `gizlet inbox apply` (`gizlet-inbox.service`) first finishes an
-//! app install or removal cut short, by the computer or here, and moves the
-//! stars a computer left for the device (`device/inbox-stars`, on a card with
-//! no profile yet) into the profile the boot mounted; then it makes the
-//! plan's changes, beside the Launcher:
+//! app install or removal cut short, by the computer or here, and deletes,
+//! unread, the `inbox-stars` files older versions and desktops left for Home
+//! (see [`discard_legacy_stars`]); then it makes the plan's changes, beside
+//! the Launcher:
 //!
 //! - an uninstall removes the app or service as `gizlet uninstall` does, and
 //!   every profile keeps its data of it;
@@ -21,9 +21,8 @@
 //!   wherever that came from; every profile keeps its saves. A Store package,
 //!   one that names its `repo`, `repository_id` and `channel`, is recorded as
 //!   installed from it, as a Store install is, over any earlier record.
-//!   With `favorite` it is starred on the Home of the profile the boot mounts,
-//!   through that profile's `launcher/inbox-stars`, which the Launcher takes in;
-//!   an install that cannot be starred is done with the code `star`;
+//!   A `favorite` is accepted and ignored: Home orders itself by recent play
+//!   and install time, so nothing is starred;
 //! - a system update must verify with the built-in key and is staged as a
 //!   downloaded one is, for the next restart.
 //!
@@ -90,7 +89,7 @@ pub enum Status {
     Deferred,
 }
 
-/// Why a change was rejected or deferred, or what of a done one was not: [`Code::Star`].
+/// Why a change was rejected or deferred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Code {
@@ -116,7 +115,8 @@ pub enum Code {
     /// Its file is not in the inbox.
     Missing,
     Failed,
-    /// Installed, but not starred on Home as the plan asked: the change is done.
+    /// Only in `results.json` from earlier versions, which starred favorites: installed, but
+    /// not starred on Home as the plan asked, so done. Kept so those results still read.
     Star,
 }
 
@@ -150,7 +150,7 @@ pub struct Install {
     pub sha256: String,
     /// The Store's repository it comes from; none for a `.gzl` file.
     pub source: Option<Source>,
-    /// Star it on the Home of the profile the boot mounts.
+    /// The plan's `favorite`, which earlier versions starred on Home. Accepted, and ignored.
     pub favorite: bool,
 }
 
@@ -263,7 +263,8 @@ impl Results {
         self.results.iter().filter(|outcome| outcome.status == status).count()
     }
 
-    /// Installs done but not starred on Home as asked.
+    /// Installs that earlier versions recorded as done but not starred on Home ([`Code::Star`]);
+    /// none in results this version writes.
     pub fn unstarred(&self) -> usize {
         self.results.iter().filter(|outcome| outcome.status == Status::Done && outcome.code == Some(Code::Star)).count()
     }
@@ -318,11 +319,6 @@ impl Failure {
 
     pub fn deferred(code: Code, message: impl Into<String>) -> Failure {
         Failure { status: Status::Deferred, code, message: message.into() }
-    }
-
-    /// Installed, but not starred on Home: done, never tried again, with the code `star`.
-    pub fn unstarred(message: impl Into<String>) -> Failure {
-        Failure { status: Status::Done, code: Code::Star, message: message.into() }
     }
 }
 
@@ -654,12 +650,8 @@ pub fn apply(library: &Library, system: &dyn SystemUpdates, report: &mut dyn FnM
     let dir = dir(&prefix);
     let _lock = lock(&prefix)?;
     settle(library);
-    // Home now orders automatically by recent play and install time; discard any
-    // legacy device/inbox-stars left by older or desktop card writes.
-    take_device_stars(&prefix).finish();
-    if let Ok(profile) = crate::profiles::Profiles::new(prefix.clone()).current_dir() {
-        take_stars(&profile).finish();
-    }
+    let profile = crate::profiles::Profiles::new(prefix.clone()).current_dir().ok();
+    discard_legacy_stars(&prefix, profile.as_deref());
     if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
         return Ok(Applied::default());
     }
@@ -900,9 +892,9 @@ fn classify(error: &store::Error) -> Failure {
     }
 }
 
-/// The stars left for the Launcher, one ID a line: a profile's `launcher/inbox-stars`, and
-/// `device/inbox-stars` for whichever profile boots first. The Launcher is the only writer of
-/// its settings, so neither the inbox nor a computer writes `settings.ini`.
+/// The stars files of earlier versions, which starred an install's `favorite` on Home: a
+/// profile's `launcher/inbox-stars`, and `device/inbox-stars` for whichever profile booted
+/// first, each with any copy a Launcher took under a name of its own (`inbox-stars.taken-*`).
 pub const STARS: &str = "inbox-stars";
 
 /// `<profile>/launcher/inbox-stars`.
@@ -910,135 +902,30 @@ pub fn stars_path(profile: &Path) -> PathBuf {
     profile.join("launcher").join(STARS)
 }
 
-/// `<prefix>/device/inbox-stars`: the stars a computer asks for on a card that has no profile
-/// yet, as a freshly written one. The first boot moves them into the profile it mounts.
+/// `<prefix>/device/inbox-stars`.
 pub fn device_stars_path(prefix: &Path) -> PathBuf {
     prefix.join("device").join(STARS)
 }
 
-/// Asks for `id` to be starred on the Home of the profile the boot mounts (`device/boot-profile`):
-/// kept for unit tests covering legacy `inbox-stars` file draining.
-#[cfg(test)]
-fn star(prefix: &Path, id: &str) -> Result<(), String> {
-    let profiles = crate::profiles::Profiles::new(prefix.to_path_buf());
-    let profile = profiles.next_id().or_else(|| profiles.current_id().ok()).ok_or("there is no profile")?;
-    add_star(&stars_path(&profiles.dir().join(profile)), id)
-}
-
-/// Adds `id` to the stars file at `path`, once: the valid IDs, each once, in order, each on a
-/// line of its own, written through a temporary file only when `id` is not there yet.
-#[cfg(test)]
-fn add_star(path: &Path, id: &str) -> Result<(), String> {
-    let mut ids = read_stars(path);
-    if !ids.iter().any(|starred| starred == id) {
-        ids.push(id.into());
-        let text: String = ids.iter().map(|id| format!("{id}\n")).collect();
-        crate::write_atomic(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(())
-}
-
-/// The valid IDs in a stars file, each once, in order.
-fn read_stars(path: &Path) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    for line in fs::read_to_string(path).unwrap_or_default().lines().map(str::trim) {
-        if apps::is_valid_id(line) && !ids.iter().any(|id| id == line) {
-            ids.push(line.to_owned());
-        }
-    }
-    ids
-}
-
-/// Stars taken from a stars file by the Launcher: it adds `ids` to its settings, saves them,
-/// then calls [`Stars::finish`]. Until then the files stay, so stars survive a Launcher that
-/// stops before saving.
-#[derive(Debug, Default)]
-pub struct Stars {
-    pub ids: Vec<String>,
-    files: Vec<PathBuf>,
-}
-
-impl Stars {
-    /// These stars and `other`'s, each ID once.
-    pub fn and(mut self, other: Stars) -> Stars {
-        for id in other.ids {
-            if !self.ids.contains(&id) {
-                self.ids.push(id);
+/// Deletes, unread, the [`STARS`] files left for the device and for `profile`: Home orders
+/// itself by recent play and install time, and installs accept `favorite` but star nothing.
+/// The inbox does it at every boot and the Launcher when it starts or takes in a profile.
+pub fn discard_legacy_stars(prefix: &Path, profile: Option<&Path>) {
+    let taken = format!("{STARS}.taken-");
+    for dir in std::iter::once(prefix.join("device")).chain(profile.map(|profile| profile.join("launcher"))) {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name != STARS && !name.starts_with(&taken) {
+                continue;
             }
-        }
-        self.files.extend(other.files);
-        self
-    }
-
-    /// Deletes the stars files taken, once the settings holding them are saved.
-    pub fn finish(self) {
-        for file in self.files {
-            if let Err(e) = fs::remove_file(&file) {
+            if let Err(e) = fs::remove_file(entry.path()) {
                 if e.kind() != io::ErrorKind::NotFound {
-                    eprintln!("gizlet: cannot delete {}: {e}", file.display());
+                    eprintln!("gizlet: cannot delete {}: {e}", entry.path().display());
                 }
             }
         }
     }
-}
-
-/// Takes the stars left in `profile` ([`stars_path`]), as `take_stars_from` describes.
-pub fn take_stars(profile: &Path) -> Stars {
-    take_stars_from(&stars_path(profile))
-}
-
-/// Takes the stars a computer left for the device ([`device_stars_path`]), as `take_stars_from` describes.
-pub fn take_device_stars(prefix: &Path) -> Stars {
-    take_stars_from(&device_stars_path(prefix))
-}
-
-/// Whether stars wait in `profile` or for the device, for the Launcher to take in: a stars
-/// file, or one taken under a name of its own and not finished, as after a failed save.
-pub fn stars_waiting(prefix: &Path, profile: &Path) -> bool {
-    stars_left(&stars_path(profile)) || stars_left(&device_stars_path(prefix))
-}
-
-/// Whether the stars file `path` exists, or a taken copy of it beside it.
-fn stars_left(path: &Path) -> bool {
-    if path.exists() {
-        return true;
-    }
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|name| name.to_string_lossy().into_owned())) else {
-        return false;
-    };
-    let taken = format!("{name}.taken-");
-    fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(&taken))
-}
-
-/// Takes the stars in the file `path`. It is first renamed to a name of its own beside it, so
-/// a star added meanwhile goes into a new file for the next time, never lost; files an earlier
-/// taker took but did not finish are taken again.
-fn take_stars_from(path: &Path) -> Stars {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|name| name.to_string_lossy().into_owned())) else {
-        return Stars::default();
-    };
-    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-    let taken = dir.join(format!("{name}.taken-{}-{}", std::process::id(), since.as_nanos()));
-    if let Err(e) = fs::rename(path, &taken) {
-        if e.kind() != io::ErrorKind::NotFound {
-            eprintln!("gizlet: cannot take {}: {e}", path.display());
-        }
-    }
-    let prefix = format!("{name}.taken-");
-    let mut files: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .map(|entry| entry.path())
-        .collect();
-    files.sort();
-    let mut ids: Vec<String> = Vec::new();
-    for file in &files {
-        for id in read_stars(file) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
-    Stars { ids, files }
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
