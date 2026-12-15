@@ -206,7 +206,7 @@ LPRX read support).
 +    for (i = 0; i < 3; i++)
 +        r[i] = mipi_dsi_dcs_read(dsi, regs[i], &id[i], 1);
 +
-+    dev_info(ctx->dev, "DSI panel ID: da=%02x(%d) db=%02x(%d) dc=%02x(%d)\n",
++    dev_info(ctx->dev, "display ID: da=%02x(%d) db=%02x(%d) dc=%02x(%d)\n",
 +             id[0], r[0], id[1], r[1], id[2], r[2]);
 +
 +    for (v = ctx->variants; v; v = v->next) {

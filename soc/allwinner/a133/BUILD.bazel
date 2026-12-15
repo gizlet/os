@@ -51,12 +51,16 @@ filegroup(
         _ROCKNIX_PKG + "7.0/0006-hid-playstation-expose-DualSense-Edge-Fn-and-back-paddles.patch",
         _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
         _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
-        _ROCKNIX_H700 + "0008-v8_20260804_james_hilliard1_introduce_allwinner_h616_pwm_controller.patch",
         _ROCKNIX_H700 + "0157-input-axp20x-pek-do-not-report-the-key-press-that-woke-the-system.patch",
         "kernel/0001-drm-imagination-allow-missing-power-domains.patch",
         "kernel/0002-drm-sun4i-add-a100-display-support.patch",
         "kernel/0004-input-joystick-add-trimui-i2c-joypad.patch",
         "kernel/0005-asoc-sun4i-codec-add-a100-support.patch",
+        "kernel/0006-pwm-add-sun50i-a100-support.patch",
+        "kernel/0007-pmdomain-sunxi-add-a100-gpu-ppu.patch",
+        "kernel/0008-regulator-fan53555-add-tcs4838.patch",
+        "kernel/0009-cpufreq-sun50i-add-a133p-speedbin.patch",
+        "kernel/0010-drm-imagination-a100-gpu-dfs.patch",
     ],
 )
 
@@ -74,6 +78,8 @@ soc_linux_kernel(
     build_user = "gizlet",
     builtin_sources = {
         ":panel_driver": "drivers/gpu/drm/panel/panel-generic-dsi.c",
+        "kernel/pwm-sun50i-a100.c": "drivers/pwm/pwm-sun50i-a100.c",
+        "kernel/sun50i-a100-gpu-ppu.c": "drivers/pmdomain/sunxi/sun50i-a100-gpu-ppu.c",
         "kernel/trimui-i2c-joypad.c": "drivers/input/joystick/trimui-i2c-joypad.c",
     },
     config = "kernel/kernel.config",
@@ -89,10 +95,12 @@ soc_linux_kernel(
     module_archives = [
         "@aic8800dc//:aic8800dc.tar.gz",
         "@esp_hosted//:esp-hosted-linux.tar.gz",
+        "@xr829//:xradio.tar.gz",
     ],
     module_packagers = [
         "//third_party/aic8800dc:package.sh",
         "//third_party/esp_hosted:package.sh",
+        "//third_party/xr829:package.sh",
     ],
     modules_tar = "parts/kernel-modules.tar",
     patch_fuzz = 2,
@@ -119,6 +127,13 @@ sunxi_mainline_uboot(
     boot_command = "boot/boot.cmd",
     build_user = "gizlet",
     defconfig = "boot/trimui_brick_pro_defconfig",
+    dts_files = {
+        "boot/sun50i-a133-trimui-brick-pro.dts": "dts/upstream/src/arm64/allwinner/sun50i-a133-trimui-brick-pro.dts",
+    },
+    patches = [
+        "boot/0001-sunxi-a133-fix-lpddr3-init.patch",
+        "boot/0002-sunxi-a133-bl31-in-dram.patch",
+    ],
     script = "boot.scr",
     script_name = "Gizlet A133",
     source_date_epoch = _EPOCH,

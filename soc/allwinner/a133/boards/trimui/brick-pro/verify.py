@@ -39,7 +39,7 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
     lines = _decode_panel_lines(dtb, fdt, panel)
     assert lines == [
-        "G size=81,61 delays=20,20,120,20,20 format=rgb888 lanes=4 flags=0xa03",
+        "G size=81,61 delays=20,20,120,20,20 format=rgb888 lanes=4 flags=0xa05",
         "M clock=57000 horizontal=1024,120,10,30 vertical=768,21,4,7 default=1",
     ], lines
 
@@ -111,6 +111,8 @@ def check(dtb, fdt, check_device_tree):
     }
     for button, code in expected_gamepad_codes.items():
         assert fdt(dtb, f"/trimui-joypad/{button}", "linux,code", "u") == code, button
+        flags = int(fdt(dtb, f"/trimui-joypad/{button}", "gpios", "u").split()[3])
+        assert flags == 17, f"{button}: expected GPIO_ACTIVE_LOW|GPIO_PULL_UP (17), got {flags}"
     assert fdt(dtb, "/trimui-joypad", "poll-interval", "u") == "16"
     assert fdt(dtb, "/trimui-joypad", "trimui,stick-reg", "u") == "176"
     assert fdt(dtb, "/soc/i2c@5002c00/joystick@29", "reg", "u") == "41"
@@ -118,6 +120,15 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, "/gpio-keys-vol/button-vol-up", "linux,code", "u") == "115"
     assert fdt(dtb, "/gpio-keys-vol/button-vol-down", "linux,code", "u") == "114"
     assert fdt(dtb, "/gpio-keys-fn/switch-fn", "linux,code", "u") == "10"
+
+    # 23 addressable WS2812 RGB LEDs on LEDC (PE5).
+    ledc_node = "/soc/led-controller@5018000"
+    assert fdt(dtb, ledc_node, "status") == "okay"
+    for idx in range(23):
+        led_node = f"{ledc_node}/multi-led@{idx:x}"
+        assert fdt(dtb, led_node, "reg", "u") == str(idx), led_node
+        assert fdt(dtb, led_node, "function") == "gamepad", led_node
+        assert fdt(dtb, led_node, "function-enumerator", "u") == str(idx), led_node
 
     # Onboard A100 audio codec (DMA DRQ 7, PH6 speaker PA, Speaker + Headphone routing).
     codec_node = "/soc/codec@5096000"
@@ -160,6 +171,7 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/codec@5096000", "status", "okay"],
             ["/soc/usb@5100000", "status", "okay"],
             ["/soc/gpu@1800000", "status", "okay"],
+            ["/soc/pwm@300a000", "compatible", "allwinner,sun50i-a100-pwm"],
             ["/soc/pwm@300a000", "status", "okay"],
             ["/soc/dsi@6504000", "status", "okay"],
             ["/backlight", "compatible", "pwm-backlight"],
@@ -191,11 +203,9 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/mmc@4021000", "vmmc-supply", "/soc/i2c@7081400/pmic@34/regulators/bldo1"],
             ["/soc/mmc@4022000", "vmmc-supply", "/soc/i2c@7081400/pmic@34/regulators/cldo3"],
             ["/soc/mmc@4022000", "vqmmc-supply", "/soc/i2c@7081400/pmic@34/regulators/cldo1"],
-            ["/trimui-joypad", "pinctrl-0", "/soc/pinctrl@300b000/gamepad-keys-pins"],
             ["/trimui-joypad", "trimui,left-stick", "/soc/i2c@5002c00/joystick@29"],
             ["/trimui-joypad", "trimui,right-stick", "/soc/i2c@5002c00/joystick@28"],
-            ["/gpio-keys-vol", "pinctrl-0", "/soc/pinctrl@300b000/volume-keys-pins"],
-            ["/gpio-keys-fn", "pinctrl-0", "/soc/pinctrl@300b000/fn-switch-pin"],
+            ["/soc/led-controller@5018000", "pinctrl-0", "/soc/pinctrl@300b000/ledc-pe-pin"],
             ["/soc/i2c@7081400/pmic@34", "interrupt-parent", "/soc/interrupt-controller@7010320"],
             ["/soc/i2c@7081400/pmic@34/battery-power", "monitored-battery", "/battery"],
         ],

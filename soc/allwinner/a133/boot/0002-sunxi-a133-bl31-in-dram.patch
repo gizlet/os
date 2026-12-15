@@ -1,0 +1,20 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] sunxi: a133: load TF-A BL31 in DRAM at 0x40000000
+
+Trusted Firmware-A for sun50i_a133 sets SUNXI_BL31_IN_DRAM=1 and links
+bl31.bin at SUNXI_DRAM_BASE (0x40000000), the same as H616. Mainline
+U-Boot's SUNXI_BL31_BASE Kconfig default only matched MACH_SUN50I_H616,
+causing MACH_SUN50I_A133 to fall through to SUN50I_GEN_H6's 0x00104000
+(SRAM A2) and hang immediately when SPL jumps to BL31.
+
+--- a/arch/arm/mach-sunxi/Kconfig
++++ b/arch/arm/mach-sunxi/Kconfig
+@@ -267,7 +267,7 @@
+ config SUNXI_BL31_BASE
+ 	hex
+ 	default 0x00044000 if MACH_SUN50I || MACH_SUN50I_H5
+-	default 0x40000000 if MACH_SUN50I_H616
++	default 0x40000000 if MACH_SUN50I_H616 || MACH_SUN50I_A133
+ 	default 0x00104000 if SUN50I_GEN_H6
+ 	default 0x00054000 if MACH_SUN55I_A523
+ 	default 0x0

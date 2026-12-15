@@ -1,0 +1,97 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] regulator: fan53555: add TCS4838 support
+
+The TCS4838 I2C buck converter used for VDD-CPUX on Allwinner A133P boards
+such as the TRIMUI Brick Pro uses the same FAN53555 / Silergy SYR82x/83x
+register layout (VSEL0 at 0x00, VSEL1 at 0x01, 712.5 mV to 1500 mV in
+12.5 mV steps, 64 levels, bit 7 enable, bit 6 mode) with vendor ID bits
+[7:5] == 0x80 in ID1 (0x03).
+
+--- a/drivers/regulator/fan53555.c
++++ b/drivers/regulator/fan53555.c
+@@ -72,6 +72,7 @@
+ 	RK8602_VENDOR_ROCKCHIP,		/* RK8602, RK8603 */
+ 	FAN53555_VENDOR_SILERGY,
+ 	FAN53526_VENDOR_TCS,
++	FAN53555_VENDOR_TCS4838,
+ };
+ 
+ enum {
+@@ -436,6 +437,20 @@
+ 	return 0;
+ }
+ 
++static int fan53555_voltages_setup_tcs4838(struct fan53555_device_info *di)
++{
++	di->vsel_min = 712500;
++	di->vsel_step = 12500;
++	di->slew_reg = FAN53555_CONTROL;
++	di->slew_mask = CTL_SLEW_MASK;
++	di->ramp_delay_table = slew_rates;
++	di->n_ramp_values = ARRAY_SIZE(slew_rates);
++	di->enable_time = 400;
++	di->vsel_count = FAN53555_NVOLTAGES;
++
++	return 0;
++}
++
+ /* For 00,01,03,05 options:
+  * VOUT = 0.60V + NSELx * 10mV, from 0.60 to 1.23V.
+  * For 04 option:
+@@ -452,6 +467,7 @@
+ 	case FAN53555_VENDOR_FAIRCHILD:
+ 	case FAN53555_VENDOR_ROCKCHIP:
+ 	case FAN53555_VENDOR_SILERGY:
++	case FAN53555_VENDOR_TCS4838:
+ 		switch (pdata->sleep_vsel_id) {
+ 		case FAN53555_VSEL_ID_0:
+ 			di->sleep_reg = FAN53555_VSEL0;
+@@ -526,6 +542,7 @@
+ 	case FAN53555_VENDOR_FAIRCHILD:
+ 	case FAN53555_VENDOR_ROCKCHIP:
+ 	case FAN53555_VENDOR_SILERGY:
++	case FAN53555_VENDOR_TCS4838:
+ 		di->mode_reg = di->vol_reg;
+ 		di->mode_mask = VSEL_MODE;
+ 		break;
+@@ -578,6 +595,9 @@
+ 	case FAN53526_VENDOR_TCS:
+ 		ret = fan53526_voltages_setup_tcs(di);
+ 		break;
++	case FAN53555_VENDOR_TCS4838:
++		ret = fan53555_voltages_setup_tcs4838(di);
++		break;
+ 	default:
+ 		dev_err(di->dev, "vendor %d not supported!\n", di->vendor);
+ 		return -EINVAL;
+@@ -667,6 +687,9 @@
+ 	}, {
+ 		.compatible = "tcs,tcs4526",
+ 		.data = (void *)FAN53526_VENDOR_TCS
++	}, {
++		.compatible = "tcs,tcs4838",
++		.data = (void *)FAN53555_VENDOR_TCS4838
+ 	},
+ 	{ }
+ };
+@@ -720,6 +743,10 @@
+ 	if (ret < 0)
+ 		return dev_err_probe(&client->dev, ret, "Failed to get chip ID!\n");
+ 
++	if (di->vendor == FAN53555_VENDOR_TCS4838 && (val & 0xe0) != 0x80)
++		return dev_err_probe(&client->dev, -ENODEV,
++				     "Unexpected TCS4838 ID1 0x%02x\n", val);
++
+ 	di->chip_id = val & DIE_ID;
+ 	/* Get chip revision */
+ 	ret = regmap_read(regmap, FAN53555_ID2, &val);
+@@ -774,6 +801,9 @@
+ 	}, {
+ 		.name = "tcs4526",
+ 		.driver_data = FAN53526_VENDOR_TCS
++	}, {
++		.name = "tcs4838",
++		.driver_data = FAN53555_VENDOR_TCS4838
+ 	},
+ 	{ },
+ };

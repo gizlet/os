@@ -8,7 +8,6 @@
 /dts-v1/;
 
 #include "sun50i-a100.dtsi"
-#include "sun50i-a100-cpu-opp.dtsi"
 
 #include <dt-bindings/clock/sun8i-de2.h>
 #include <dt-bindings/clock/sun8i-tcon-top.h>
@@ -16,6 +15,7 @@
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/reset/sun8i-de2.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	model = "TRIMUI Brick Pro";
@@ -23,6 +23,7 @@
 
 	aliases {
 		serial0 = &uart0;
+		ethernet0 = &xr829;
 		mmc0 = &mmc0;
 		mmc1 = &mmc1;
 		mmc2 = &mmc2;
@@ -30,6 +31,18 @@
 
 	chosen {
 		stdout-path = "serial0:115200n8";
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* 256 KiB reserved for Trusted Firmware-A (BL31 in DRAM). */
+		secmon@40000000 {
+			reg = <0x0 0x40000000 0x0 0x40000>;
+			no-map;
+		};
 	};
 
 	battery: battery {
@@ -65,8 +78,6 @@
 		compatible = "trimui,brick-pro-joypad";
 		label = "TRIMUI Brick Pro Gamepad";
 		poll-interval = <16>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&gamepad_keys_pins>;
 		trimui,left-stick = <&joystick_left>;
 		trimui,right-stick = <&joystick_right>;
 		trimui,stick-reg = <0xb0>;
@@ -77,121 +88,121 @@
 
 		button-a {
 			label = "Action-Pad A";
-			gpios = <&pio 3 12 GPIO_ACTIVE_LOW>; /* PD12 */
+			gpios = <&pio 3 12 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PD12 */
 			linux,code = <BTN_EAST>;
 		};
 
 		button-b {
 			label = "Action-Pad B";
-			gpios = <&pio 3 13 GPIO_ACTIVE_LOW>; /* PD13 */
+			gpios = <&pio 3 13 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PD13 */
 			linux,code = <BTN_SOUTH>;
 		};
 
 		button-x {
 			label = "Action-Pad X";
-			gpios = <&pio 3 18 GPIO_ACTIVE_LOW>; /* PD18 */
+			gpios = <&pio 3 18 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PD18 */
 			linux,code = <BTN_NORTH>;
 		};
 
 		button-y {
 			label = "Action-Pad Y";
-			gpios = <&pio 3 19 GPIO_ACTIVE_LOW>; /* PD19 */
+			gpios = <&pio 3 19 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PD19 */
 			linux,code = <BTN_WEST>;
 		};
 
 		button-dpad-up {
 			label = "D-Pad Up";
-			gpios = <&pio 3 17 GPIO_ACTIVE_LOW>; /* PD17 */
+			gpios = <&pio 3 17 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PD17 */
 			linux,code = <BTN_DPAD_UP>;
 		};
 
 		button-dpad-down {
 			label = "D-Pad Down";
-			gpios = <&pio 3 14 GPIO_ACTIVE_LOW>; /* PD14 */
+			gpios = <&pio 3 14 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PD14 */
 			linux,code = <BTN_DPAD_DOWN>;
 		};
 
 		button-dpad-left {
 			label = "D-Pad Left";
-			gpios = <&pio 3 15 GPIO_ACTIVE_LOW>; /* PD15 */
+			gpios = <&pio 3 15 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PD15 */
 			linux,code = <BTN_DPAD_LEFT>;
 		};
 
 		button-dpad-right {
 			label = "D-Pad Right";
-			gpios = <&pio 3 16 GPIO_ACTIVE_LOW>; /* PD16 */
+			gpios = <&pio 3 16 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PD16 */
 			linux,code = <BTN_DPAD_RIGHT>;
 		};
 
 		button-l1 {
 			label = "Shoulder L1";
-			gpios = <&pio 1 2 GPIO_ACTIVE_LOW>; /* PB2 */
+			gpios = <&pio 1 2 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PB2 */
 			linux,code = <BTN_TL>;
 		};
 
 		button-r1 {
 			label = "Shoulder R1";
-			gpios = <&pio 7 17 GPIO_ACTIVE_LOW>; /* PH17 */
+			gpios = <&pio 7 17 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PH17 */
 			linux,code = <BTN_TR>;
 		};
 
 		button-l2 {
 			label = "Shoulder L2";
-			gpios = <&pio 1 4 GPIO_ACTIVE_LOW>; /* PB4 */
+			gpios = <&pio 1 4 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PB4 */
 			linux,code = <BTN_TL2>;
 		};
 
 		button-r2 {
 			label = "Shoulder R2";
-			gpios = <&pio 1 5 GPIO_ACTIVE_LOW>; /* PB5 */
+			gpios = <&pio 1 5 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PB5 */
 			linux,code = <BTN_TR2>;
 		};
 
 		button-thumbl {
 			label = "Thumb Left";
-			gpios = <&pio 4 7 GPIO_ACTIVE_LOW>; /* PE7 */
+			gpios = <&pio 4 7 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PE7 */
 			linux,code = <BTN_THUMBL>;
 		};
 
 		button-thumbr {
 			label = "Thumb Right";
-			gpios = <&pio 4 8 GPIO_ACTIVE_LOW>; /* PE8 */
+			gpios = <&pio 4 8 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PE8 */
 			linux,code = <BTN_THUMBR>;
 		};
 
 		button-select {
 			label = "Select";
-			gpios = <&pio 7 13 GPIO_ACTIVE_LOW>; /* PH13 */
+			gpios = <&pio 7 13 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PH13 */
 			linux,code = <BTN_SELECT>;
 		};
 
 		button-start {
 			label = "Start";
-			gpios = <&pio 7 14 GPIO_ACTIVE_LOW>; /* PH14 */
+			gpios = <&pio 7 14 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PH14 */
 			linux,code = <BTN_START>;
 		};
 
 		button-menu {
 			label = "Menu";
-			gpios = <&pio 7 12 GPIO_ACTIVE_LOW>; /* PH12 */
+			gpios = <&pio 7 12 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PH12 */
 			linux,code = <BTN_MODE>;
 		};
 
 		button-home {
 			label = "Home";
-			gpios = <&pio 7 18 GPIO_ACTIVE_LOW>; /* PH18 */
+			gpios = <&pio 7 18 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PH18 */
 			linux,code = <KEY_HOMEPAGE>;
 		};
 
 		button-f1 {
 			label = "Function F1";
-			gpios = <&pio 7 15 GPIO_ACTIVE_LOW>; /* PH15 */
+			gpios = <&pio 7 15 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PH15 */
 			linux,code = <BTN_TRIGGER_HAPPY1>;
 		};
 
 		button-f2 {
 			label = "Function F2";
-			gpios = <&pio 7 16 GPIO_ACTIVE_LOW>; /* PH16 */
+			gpios = <&pio 7 16 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PH16 */
 			linux,code = <BTN_TRIGGER_HAPPY2>;
 		};
 	};
@@ -200,18 +211,16 @@
 		compatible = "gpio-keys";
 		label = "gpio-keys-vol";
 		autorepeat;
-		pinctrl-names = "default";
-		pinctrl-0 = <&volume_keys_pins>;
 
 		button-vol-up {
 			label = "Volume Up";
-			gpios = <&pio 3 21 GPIO_ACTIVE_LOW>; /* PD21 */
+			gpios = <&pio 3 21 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PD21 */
 			linux,code = <KEY_VOLUMEUP>;
 		};
 
 		button-vol-down {
 			label = "Volume Down";
-			gpios = <&pio 3 20 GPIO_ACTIVE_LOW>; /* PD20 */
+			gpios = <&pio 3 20 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PD20 */
 			linux,code = <KEY_VOLUMEDOWN>;
 		};
 	};
@@ -219,12 +228,10 @@
 	gpio_keys_fn: gpio-keys-fn {
 		compatible = "gpio-keys";
 		label = "TRIMUI Brick Pro FN Switch";
-		pinctrl-names = "default";
-		pinctrl-0 = <&fn_switch_pin>;
 
 		switch-fn {
 			label = "FN Switch";
-			gpios = <&pio 7 19 GPIO_ACTIVE_LOW>; /* PH19 */
+			gpios = <&pio 7 19 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PH19 */
 			linux,input-type = <EV_SW>;
 			linux,code = <SW_KEYPAD_SLIDE>;
 		};
@@ -272,22 +279,239 @@
 		reset-gpios = <&r_pio 0 5 GPIO_ACTIVE_LOW>; /* PL5 wlan_regon */
 		post-power-on-delay-ms = <200>;
 	};
+
+	/*
+	 * CPU OPP table covering both standard A100/A133 speed bins (speed0..2,
+	 * up to 1.464 GHz) and the Brick Pro's A133P speed bin (speed3, mark
+	 * 0x8000, matching TG4040 table c0 up to 2.0 GHz on TCS4838 VDD-CPUX).
+	 */
+	cpu_opp_table: opp-table-cpu {
+		compatible = "allwinner,sun50i-a100-operating-points";
+		nvmem-cells = <&cpu_speed_grade>, <&soc_mark_id>;
+		nvmem-cell-names = "speed", "mark";
+		opp-shared;
+
+		opp-408000000 {
+			opp-hz = /bits/ 64 <408000000>;
+			opp-supported-hw = <0xf>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed0 = <900000 900000 912500>;
+			opp-microvolt-speed1 = <900000 900000 912500>;
+			opp-microvolt-speed2 = <900000 900000 912500>;
+			opp-microvolt-speed3 = <900000 900000 912500>;
+		};
+
+		opp-600000000 {
+			opp-hz = /bits/ 64 <600000000>;
+			opp-supported-hw = <0xf>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed0 = <900000 900000 912500>;
+			opp-microvolt-speed1 = <900000 900000 912500>;
+			opp-microvolt-speed2 = <900000 900000 912500>;
+			opp-microvolt-speed3 = <900000 900000 912500>;
+		};
+
+		opp-816000000 {
+			opp-hz = /bits/ 64 <816000000>;
+			opp-supported-hw = <0xf>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed0 = <937500 937500 950000>;
+			opp-microvolt-speed1 = <900000 900000 912500>;
+			opp-microvolt-speed2 = <900000 900000 912500>;
+			opp-microvolt-speed3 = <900000 900000 912500>;
+		};
+
+		opp-1008000000 {
+			opp-hz = /bits/ 64 <1008000000>;
+			opp-supported-hw = <0x8>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed3 = <900000 900000 912500>;
+		};
+
+		opp-1080000000 {
+			opp-hz = /bits/ 64 <1080000000>;
+			opp-supported-hw = <0x7>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed0 = <1020000 1020000 1037500>;
+			opp-microvolt-speed1 = <980000 980000 1000000>;
+			opp-microvolt-speed2 = <950000 950000 962500>;
+		};
+
+		opp-1200000000 {
+			opp-hz = /bits/ 64 <1200000000>;
+			opp-supported-hw = <0xf>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed0 = <1100000 1100000 1112500>;
+			opp-microvolt-speed1 = <1020000 1020000 1037500>;
+			opp-microvolt-speed2 = <1000000 1000000 1012500>;
+			opp-microvolt-speed3 = <937500 937500 950000>;
+		};
+
+		opp-1320000000 {
+			opp-hz = /bits/ 64 <1320000000>;
+			opp-supported-hw = <0x7>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed0 = <1160000 1160000 1175000>;
+			opp-microvolt-speed1 = <1060000 1060000 1075000>;
+			opp-microvolt-speed2 = <1030000 1030000 1050000>;
+		};
+
+		opp-1416000000 {
+			opp-hz = /bits/ 64 <1416000000>;
+			opp-supported-hw = <0x8>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed3 = <1020000 1020000 1025000>;
+		};
+
+		opp-1464000000 {
+			opp-hz = /bits/ 64 <1464000000>;
+			opp-supported-hw = <0x7>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed0 = <1180000 1180000 1187500>;
+			opp-microvolt-speed1 = <1180000 1180000 1187500>;
+			opp-microvolt-speed2 = <1130000 1130000 1150000>;
+		};
+
+		opp-1608000000 {
+			opp-hz = /bits/ 64 <1608000000>;
+			opp-supported-hw = <0x8>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed3 = <1100000 1100000 1112500>;
+		};
+
+		opp-1800000000 {
+			opp-hz = /bits/ 64 <1800000000>;
+			opp-supported-hw = <0x8>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed3 = <1180000 1180000 1187500>;
+		};
+
+		opp-2000000000 {
+			opp-hz = /bits/ 64 <2000000000>;
+			opp-supported-hw = <0x8>;
+			clock-latency-ns = <244144>;
+			opp-microvolt-speed3 = <1250000 1250000 1257500>;
+		};
+	};
+};
+
+&cpu0 {
+	cpu-supply = <&reg_vdd_cpux>;
+	operating-points-v2 = <&cpu_opp_table>;
+	#cooling-cells = <2>;
+};
+
+&cpu1 {
+	cpu-supply = <&reg_vdd_cpux>;
+	operating-points-v2 = <&cpu_opp_table>;
+};
+
+&cpu2 {
+	cpu-supply = <&reg_vdd_cpux>;
+	operating-points-v2 = <&cpu_opp_table>;
+};
+
+&cpu3 {
+	cpu-supply = <&reg_vdd_cpux>;
+	operating-points-v2 = <&cpu_opp_table>;
+};
+
+&{/soc/efuse@3006000} {
+	chip_sid: chip-sid@0 {
+		reg = <0x0 0x10>;
+	};
+
+	soc_mark_id: soc-mark-id@0 {
+		reg = <0x0 0x2>;
+	};
+};
+
+&{/thermal-zones/cpu-thermal} {
+	polling-delay-passive = <500>;
+	polling-delay = <1000>;
+
+	trips {
+		cpu_alert0: cpu-alert0 {
+			temperature = <68000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+
+		cpu_alert1: cpu-alert1 {
+			temperature = <78000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+
+		cpu_crit: cpu-crit {
+			temperature = <95000>;
+			hysteresis = <0>;
+			type = "critical";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&cpu_alert0>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+
+		map1 {
+			trip = <&cpu_alert1>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/gpu-thermal} {
+	polling-delay-passive = <500>;
+	polling-delay = <1000>;
+
+	trips {
+		gpu_crit: gpu-crit {
+			temperature = <100000>;
+			hysteresis = <0>;
+			type = "critical";
+		};
+	};
+};
+
+&{/thermal-zones/ddr-thermal} {
+	polling-delay-passive = <500>;
+	polling-delay = <1000>;
+
+	trips {
+		ddr_crit: ddr-crit {
+			temperature = <100000>;
+			hysteresis = <0>;
+			type = "critical";
+		};
+	};
 };
 
 &{/soc} {
+	gpu_ppu: power-domain@7001000 {
+		compatible = "allwinner,sun50i-a100-gpu-ppu";
+		reg = <0x07001000 0x40>;
+		interrupts = <GIC_SPI 119 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&r_ccu CLK_R_APB1_PPU>;
+		resets = <&r_ccu RST_R_APB1_PPU>;
+		#power-domain-cells = <0>;
+	};
+
 	gpu: gpu@1800000 {
 		compatible = "allwinner,sun50i-a100-gpu", "img,img-rogue";
-		reg = <0x01800000 0x80000>;
+		reg = <0x01800000 0x80000>, <0x01880020 0x4>;
 		interrupts = <GIC_SPI 97 IRQ_TYPE_LEVEL_HIGH>;
 		clocks = <&ccu CLK_GPU>, <&ccu CLK_BUS_GPU>;
 		clock-names = "core", "sys";
 		resets = <&ccu RST_BUS_GPU>;
+		power-domains = <&gpu_ppu>;
 		status = "okay";
 	};
 
 	pwm: pwm@300a000 {
-		compatible = "allwinner,sun50i-a100-pwm",
-			     "allwinner,sun50i-h616-pwm";
+		compatible = "allwinner,sun50i-a100-pwm";
 		reg = <0x0300a000 0x400>;
 		clocks = <&dcxo24M>, <&ccu CLK_BUS_PWM>;
 		clock-names = "mod", "bus";
@@ -295,7 +519,6 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&pwm0_pd23_pin>;
 		#pwm-cells = <3>;
-		#clock-cells = <1>;
 		status = "okay";
 	};
 
@@ -317,35 +540,46 @@
 		status = "okay";
 	};
 
-	display_clocks: clock-controller@6000000 {
-		compatible = "allwinner,sun50i-a100-de2-clk",
-			     "allwinner,sun50i-h5-de2-clk";
-		reg = <0x06000000 0x10000>;
-		clocks = <&ccu CLK_BUS_DE>, <&ccu CLK_DE>;
-		clock-names = "bus", "mod";
-		resets = <&ccu RST_BUS_DE>;
-		#clock-cells = <1>;
-		#reset-cells = <1>;
-	};
+	bus@6000000 {
+		compatible = "allwinner,sun50i-a100-de2",
+			     "allwinner,sun50i-a64-de2";
+		reg = <0x06000000 0x400000>;
+		allwinner,sram = <&de2_sram 1>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0 0x06000000 0x400000>;
 
-	mixer0: mixer@6100000 {
-		compatible = "allwinner,sun50i-a100-de2-mixer-0",
-			     "allwinner,sun20i-d1-de2-mixer-0";
-		reg = <0x06100000 0x100000>;
-		clocks = <&display_clocks CLK_BUS_MIXER0>,
-			 <&display_clocks CLK_MIXER0>;
-		clock-names = "bus", "mod";
-		resets = <&display_clocks RST_MIXER0>;
+		display_clocks: clock-controller@0 {
+			compatible = "allwinner,sun50i-a100-de2-clk",
+				     "allwinner,sun50i-h5-de2-clk";
+			reg = <0x0 0x10000>;
+			clocks = <&ccu CLK_BUS_DE>, <&ccu CLK_DE>;
+			clock-names = "bus", "mod";
+			assigned-clocks = <&ccu CLK_DE>;
+			assigned-clock-rates = <300000000>;
+			resets = <&ccu RST_BUS_DE>;
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+		};
 
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
+		mixer0: mixer@100000 {
+			compatible = "allwinner,sun50i-a100-de2-mixer-0";
+			reg = <0x100000 0x100000>;
+			clocks = <&display_clocks CLK_BUS_MIXER0>,
+				 <&display_clocks CLK_MIXER0>;
+			clock-names = "bus", "mod";
+			resets = <&display_clocks RST_MIXER0>;
 
-			mixer0_out: port@1 {
-				reg = <1>;
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
 
-				mixer0_out_tcon_top_mixer0: endpoint {
-					remote-endpoint = <&tcon_top_mixer0_in_mixer0>;
+				mixer0_out: port@1 {
+					reg = <1>;
+
+					mixer0_out_tcon_top_mixer0: endpoint {
+						remote-endpoint = <&tcon_top_mixer0_in_mixer0>;
+					};
 				};
 			};
 		};
@@ -383,7 +617,7 @@
 			backlight = <&backlight>;
 			gizlet,full-panel-init;
 			panel_description =
-				"G size=81,61 delays=20,20,120,20,20 format=rgb888 lanes=4 flags=0xa03",
+				"G size=81,61 delays=20,120,120,20,20 format=rgb888 lanes=4 flags=0xa05",
 				"M clock=57000 horizontal=1024,120,10,30 vertical=768,21,4,7 default=1";
 
 			/* GH7003 (Brick Pro v1.1.2 production panel) */
@@ -630,10 +864,180 @@
 	};
 };
 
+/*
+ * 23 addressable WS2812 RGB LEDs driven by the A100 LEDC serial controller
+ * on PE5 (powered by reg_vcc5v / PD11), matching TG4040 live DTB led_count=23
+ * and pulse timings.
+ */
 &ledc {
 	pinctrl-names = "default";
 	pinctrl-0 = <&ledc_pe_pin>;
+	allwinner,t0h-ns = <400>;
+	allwinner,t0l-ns = <850>;
+	allwinner,t1h-ns = <800>;
+	allwinner,t1l-ns = <450>;
 	status = "okay";
+
+	multi-led@0 {
+		reg = <0x0>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <0>;
+	};
+
+	multi-led@1 {
+		reg = <0x1>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <1>;
+	};
+
+	multi-led@2 {
+		reg = <0x2>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <2>;
+	};
+
+	multi-led@3 {
+		reg = <0x3>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <3>;
+	};
+
+	multi-led@4 {
+		reg = <0x4>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <4>;
+	};
+
+	multi-led@5 {
+		reg = <0x5>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <5>;
+	};
+
+	multi-led@6 {
+		reg = <0x6>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <6>;
+	};
+
+	multi-led@7 {
+		reg = <0x7>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <7>;
+	};
+
+	multi-led@8 {
+		reg = <0x8>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <8>;
+	};
+
+	multi-led@9 {
+		reg = <0x9>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <9>;
+	};
+
+	multi-led@a {
+		reg = <0xa>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <10>;
+	};
+
+	multi-led@b {
+		reg = <0xb>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <11>;
+	};
+
+	multi-led@c {
+		reg = <0xc>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <12>;
+	};
+
+	multi-led@d {
+		reg = <0xd>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <13>;
+	};
+
+	multi-led@e {
+		reg = <0xe>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <14>;
+	};
+
+	multi-led@f {
+		reg = <0xf>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <15>;
+	};
+
+	multi-led@10 {
+		reg = <0x10>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <16>;
+	};
+
+	multi-led@11 {
+		reg = <0x11>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <17>;
+	};
+
+	multi-led@12 {
+		reg = <0x12>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <18>;
+	};
+
+	multi-led@13 {
+		reg = <0x13>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <19>;
+	};
+
+	multi-led@14 {
+		reg = <0x14>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <20>;
+	};
+
+	multi-led@15 {
+		reg = <0x15>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <21>;
+	};
+
+	multi-led@16 {
+		reg = <0x16>;
+		color = <LED_COLOR_ID_RGB>;
+		function = "gamepad";
+		function-enumerator = <22>;
+	};
 };
 
 &mmc0 {
@@ -645,11 +1049,23 @@
 
 &mmc1 {
 	vmmc-supply = <&reg_bldo1>;
-	vqmmc-supply = <&reg_bldo1>;
+	vqmmc-supply = <&reg_aldo3>;
 	mmc-pwrseq = <&wifi_pwrseq>;
 	bus-width = <4>;
 	non-removable;
+	cap-sdio-irq;
+	keep-power-in-suspend;
+	max-frequency = <50000000>;
+	no-sd;
+	no-mmc;
 	status = "okay";
+
+	xr829: wifi@1 {
+		reg = <1>;
+		compatible = "xradio,xr829";
+		nvmem-cells = <&chip_sid>;
+		nvmem-cell-names = "sid";
+	};
 };
 
 &mmc2 {
@@ -687,23 +1103,6 @@
 		drive-strength = <40>;
 	};
 
-	fn_switch_pin: fn-switch-pin {
-		pins = "PH19";
-		function = "gpio_in";
-		bias-pull-up;
-	};
-
-	gamepad_keys_pins: gamepad-keys-pins {
-		pins = "PB2", "PB4", "PB5",
-		       "PD12", "PD13", "PD14", "PD15",
-		       "PD16", "PD17", "PD18", "PD19",
-		       "PE7", "PE8",
-		       "PH12", "PH13", "PH14", "PH15",
-		       "PH16", "PH17", "PH18";
-		function = "gpio_in";
-		bias-pull-up;
-	};
-
 	i2c3_pe_pins: i2c3-pe-pins {
 		pins = "PE3", "PE4";
 		function = "i2c3";
@@ -724,16 +1123,26 @@
 		pins = "PG6", "PG7", "PG8", "PG9";
 		function = "uart1";
 	};
-
-	volume_keys_pins: volume-keys-pins {
-		pins = "PD20", "PD21";
-		function = "gpio_in";
-		bias-pull-up;
-	};
 };
 
 &r_i2c0 {
 	status = "okay";
+
+	/*
+	 * Dedicated TCS4838 I2C buck converter powering VDD-CPUX (VSEL0 / 0x00,
+	 * 712.5 mV to 1500 mV in 12.5 mV steps; VSEL1 / 0x01 is sleep/unused).
+	 */
+	reg_vdd_cpux: regulator@41 {
+		compatible = "tcs,tcs4838";
+		reg = <0x41>;
+		fcs,suspend-voltage-selector = <1>;
+		regulator-name = "vdd-cpux";
+		regulator-min-microvolt = <712500>;
+		regulator-max-microvolt = <1300000>;
+		regulator-ramp-delay = <1000>;
+		regulator-boot-on;
+		regulator-always-on;
+	};
 
 	/*
 	 * Brick Pro's AXP2202 PMIC shares bit-for-bit identical regulator,
@@ -876,6 +1285,14 @@
 				regulator-name = "vdd-cpus";
 			};
 		};
+	};
+};
+
+&sram_c {
+	de2_sram: sram-section@0 {
+		compatible = "allwinner,sun50i-a100-sram-c",
+			     "allwinner,sun50i-a64-sram-c";
+		reg = <0x0000 0x21000>;
 	};
 };
 

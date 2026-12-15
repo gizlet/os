@@ -739,11 +739,11 @@ def main():
     for group in ("input", "video", "render", "audio"):
         assert group in groups and groups[group][2].isdigit(), f"/etc/group has no {group} group"
     led_rule = (root / "usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules").read_text()
-    for setting in ('SUBSYSTEM=="leds"', 'KERNEL=="*:gamepad"', "/usr/bin/chgrp input", "/usr/bin/chmod 0664"):
+    for setting in ('SUBSYSTEM=="leds"', 'KERNEL=="*:gamepad|*:gamepad-*"', "/usr/bin/chgrp input", "/usr/bin/chmod 0664"):
         assert setting in led_rule, f"90-gizlet-gamepad-leds.rules lacks {setting}"
     rule_lines = [line for line in led_rule.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-    assert rule_lines and all('KERNEL=="*:gamepad"' in line and "status" not in line and "charging" not in line for line in rule_lines), \
-        f"gamepad LED rule must scope writes strictly to *:gamepad: {rule_lines}"
+    assert rule_lines and all('KERNEL=="*:gamepad|*:gamepad-*"' in line and "status" not in line and "charging" not in line for line in rule_lines), \
+        f"gamepad LED rule must scope writes strictly to *:gamepad or *:gamepad-*: {rule_lines}"
     for tool in ("usr/bin/chgrp", "usr/bin/chmod"):
         assert (root / tool).stat().st_mode & 0o111, f"/{tool} is executable"
     # /usr/bin/gizlet takes none of root's locks or files for a caller without root.
@@ -866,17 +866,22 @@ def main():
             "kernel/sound/soc/sunxi/sun4i-codec.ko",
             "kernel/drivers/gpu/drm/panel/panel-generic-dsi.ko",
             "kernel/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.ko",
-            "kernel/drivers/pwm/pwm-sun8i.ko",
+            "kernel/drivers/pwm/pwm-sun50i-a100.ko",
         ):
             assert driver in builtin, f"A133 kernel missing built-in driver {driver}"
         for fw_rel in (
             "powervr/rogue_22.102.54.38_v1.fw",
             "powervr/rogue_22.67.54.30_v1.fw",
             "powervr/rogue_22.68.54.30_v1.fw",
+            "xr829/boot_xr829.bin",
+            "xr829/fw_xr829.bin",
+            "xr829/sdd_xr829.bin",
         ):
             resolved_fw = (fw_root / fw_rel).resolve()
             assert resolved_fw.is_relative_to(fw_root), f"firmware escapes /usr/lib/firmware: {fw_rel}"
             assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"missing firmware {fw_rel}"
+        xr_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "sdio:c00v0A9Ed2282")
+        assert "/xradio_wlan.ko" in xr_deps, f"xradio_wlan.ko missing for XR829 SDIO modalias: {xr_deps}"
         pvr_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "powervr")
         assert "/powervr.ko" in pvr_deps, f"powervr.ko missing: {pvr_deps}"
         assert "options powervr exp_hw_support=1" in (root / "etc/modprobe.d/powervr.conf").read_text()

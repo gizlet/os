@@ -62,6 +62,9 @@ use_repo(aic8800dc, "aic8800dc")
 esp_hosted = use_extension("//third_party/esp_hosted:repositories.bzl", "esp_hosted")
 use_repo(esp_hosted, "esp_hosted")
 
+xr829 = use_extension("//third_party/xr829:repositories.bzl", "xr829")
+use_repo(xr829, "xr829")
+
 bun = use_extension("//third_party/bun:repositories.bzl", "bun")
 use_repo(bun, "bun")
 

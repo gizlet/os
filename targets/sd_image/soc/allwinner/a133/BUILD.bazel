@@ -2,6 +2,7 @@ load("//soc/allwinner/a133:boards/registry.bzl", "BOARDS", "DISK_RULES", "board_
 load("//soc/allwinner/a133:card.bzl", "A133_CARD", "A133_DATA_UUID")
 load("//targets/sd_image/soc:defs.bzl", "gizlet_soc_image")
 load("//third_party/powervr-firmware:firmware.bzl", "POWERVR_FIRMWARE_FILES", "POWERVR_LICENSE_FILES", "POWERVR_LICENSE_NAMES")
+load("//third_party/xr829:firmware.bzl", "XR829_FIRMWARE_FILES", "XR829_LICENSE_FILES", "XR829_LICENSE_NAMES")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -44,16 +45,17 @@ gizlet_soc_image(
         "//third_party/linux:Linux-syscall-note": "usr/share/licenses/linux/LICENSES/exceptions/Linux-syscall-note",
         "//third_party/tfa:LICENSE.rst": "usr/share/licenses/tfa/LICENSE.rst",
         "//third_party/u-boot:gpl-2.0.txt": "usr/share/licenses/u-boot/gpl-2.0.txt",
-    } | POWERVR_FIRMWARE_FILES | POWERVR_LICENSE_FILES,
+    } | POWERVR_FIRMWARE_FILES | POWERVR_LICENSE_FILES | XR829_FIRMWARE_FILES | XR829_LICENSE_FILES,
     extra_licenses = [
         "aic8800dc/LICENSE",
         "esp-hosted/LICENSE",
+        "xr829/LICENSE",
         "linux/COPYING",
         "linux/LICENSES/exceptions/Linux-syscall-note",
         "linux/LICENSES/preferred/GPL-2.0",
         "tfa/LICENSE.rst",
         "u-boot/gpl-2.0.txt",
-    ] + POWERVR_LICENSE_NAMES,
+    ] + POWERVR_LICENSE_NAMES + XR829_LICENSE_NAMES,
     boot_inputs = {
         _SOC + "u-boot-sunxi-with-spl.bin": "u-boot-sunxi-with-spl.bin",
     },
