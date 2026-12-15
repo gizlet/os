@@ -249,3 +249,58 @@ vm_test(
     ],
     tags = ["manual"],
 )
+
+# Explicit developer input only. The release and card targets cannot depend
+# on this test-only image. There is deliberately no global config switch.
+gizlet_runtime(
+    name = "gizlet-runtime-1-g31-dev",
+    testonly = True,
+    out = "gizlet-runtime-1-g31-dev.sqfs",
+    debs = "@debian_forky_arm64_runtime//:debs",
+    font_inputs = "@gizlet_font_sources//:inputs",
+    g31_driver = "@g31_development//:g31-runtime-aarch64.tar",
+    g31_manifest = "@g31_development//:graphics.json",
+    g31_pin = "@g31_development//:graphics.sha256",
+    libraries = _RUNTIME_1_LIBRARIES,
+    notices = _RUNTIME_1_NOTICES,
+    standalone_debs = "@debian_forky_arm64_runtime//:standalone_debs",
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+)
+
+_G31_DEV_INPUTS = [
+    "build_runtime.sh",
+    "@g31_development//:graphics.json",
+    "@g31_development//:g31-runtime-aarch64.tar",
+    "@g31_development//:graphics.sha256",
+]
+
+_G31_DEV_ARGS = [
+    "$(rootpath :build_runtime.sh)",
+    "$(rootpath @g31_development//:graphics.json)",
+    "$(rootpath @g31_development//:g31-runtime-aarch64.tar)",
+    "$(rootpath @g31_development//:graphics.sha256)",
+]
+
+# Validate the imported driver and negative cases without building the full Runtime.
+vm_test(
+    name = "g31_dev_package_test",
+    src = "g31_runtime_test.sh",
+    data = _G31_DEV_INPUTS,
+    guest_args = ["--g31-package"] + _G31_DEV_ARGS,
+    tags = ["manual"],
+)
+
+vm_test(
+    name = "g31_dev_test",
+    src = "g31_runtime_test.sh",
+    data = _G31_DEV_INPUTS + [
+        ":gizlet-runtime-1-g31-dev",
+        "g31_driver_probe.c",
+    ],
+    guest_args = ["--g31-dev"] + _G31_DEV_ARGS + [
+        "$(rootpath :gizlet-runtime-1-g31-dev)",
+        "$(rootpath :g31_driver_probe.c)",
+    ],
+    tags = ["manual"],
+)

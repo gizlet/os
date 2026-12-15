@@ -24,7 +24,91 @@
 #
 # and written as a read-only SquashFS image, compressed like the base.
 set -eu
+
+# Verify the entire candidate in an empty staging tree. Only the four Runtime
+# DSOs and their two loader manifests and notice belong in this image. GLX
+# remains in the matching Weston package.
+stage_g31_dev() {
+    python3 -IB - "$@" <<'PY'
+import hashlib, json, re, subprocess, sys, tarfile
+from pathlib import Path
+
+manifest, archive, pin, stage = map(Path, sys.argv[1:])
+def check(ok, reason):
+    if not ok:
+        sys.exit("G31 development package: " + reason)
+
+def unique(pairs):
+    check(len(dict(pairs)) == len(pairs), "duplicate JSON key")
+    return dict(pairs)
+
+def sha(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+check(sha(manifest) == pin.read_text().strip(), "manifest pin mismatch")
+doc = json.loads(manifest.read_bytes(), object_pairs_hook=unique)
+check(doc["schema"] == 1 and doc["qualification"] == "development" and
+      doc["target"] == "aarch64-unknown-linux-gnu", "unexpected target, schema or qualification")
+files = doc["files"]
+check(sha(archive) == files["g31-runtime-aarch64.tar"], "archive digest mismatch")
+for field in ["source_sha256", "toolchain_sha256", "lock_sha256"]:
+    check(re.fullmatch("[0-9a-f]{64}", doc[field]), field)
+libraries = {"libEGL_g31.so.0", "libg31_core.so.1", "libgbm.so.1", "libvulkan_g31.so"}
+abi = {entry["soname"]: entry for entry in doc["abi"]}
+check(len(abi) == len(doc["abi"]) and set(abi) == libraries | {"libGLX_g31.so.0"}, "ABI list")
+egl = "share/glvnd/egl_vendor.d/50_g31.json"
+vk = "share/vulkan/icd.d/g31_icd.json"
+expected = {"lib/" + name for name in libraries} | {egl, vk, "share/doc/g31/NOTICE"}
+check({"runtime/" + name for name in expected} ==
+      {name for name in files if name.startswith("runtime/")}, "runtime file list")
+stage.mkdir()
+with tarfile.open(archive, "r:") as tar:
+    for member in tar:
+        name = member.name
+        check(name in expected and member.type == tarfile.REGTYPE and not member.sparse and
+              0 < member.size <= archive.stat().st_size, "unexpected tar entry " + name)
+        expected.remove(name)
+        output = stage / name
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(tar.extractfile(member).read())
+        check(sha(output) == files["runtime/" + name], "file digest mismatch " + name)
+    check(not expected, "missing runtime files")
+for name, icd in [(egl, {"library_path": "libEGL_g31.so.0"}),
+                  (vk, {"library_path": "../../../lib/libvulkan_g31.so", "api_version": "1.0.0"})]:
+    body = json.loads((stage / name).read_bytes(), object_pairs_hook=unique)
+    check(body == {"file_format_version": "1.0.0", "ICD": icd}, "invalid loader manifest " + name)
+for name in sorted(libraries):
+    path = stage / "lib" / name
+    header = path.read_bytes()[:20]
+    check(header[:6] == b"\x7fELF\x02\x01" and header[16:] == b"\x03\x00\xb7\x00", name + " is not an AArch64 DSO")
+    meta = subprocess.check_output(["readelf", "-dnW", path], text=True)
+    check(re.findall(r"\(SONAME\).*\[(.*?)\]", meta) == [name], name + " SONAME")
+    check(re.findall(r"Build ID: ([0-9a-f]+)", meta) == [abi[name]["build_id"]], name + " build ID")
+    needed = re.findall(r"\(NEEDED\).*\[(.*?)\]", meta)
+    check(sorted(needed) == sorted(abi[name]["needed"]) and
+          ("libg31_core.so.1" in needed) == (name != "libg31_core.so.1") and
+          "(RPATH)" not in meta and "(RUNPATH)" not in meta, name + " dependencies")
+    exports = subprocess.check_output(["nm", "-D", "--defined-only", path], text=True)
+    check(sorted(line.split()[-1] for line in exports.splitlines()) == sorted(abi[name]["symbols"]),
+          name + " exports")
+(stage / "share/doc/g31/graphics.json").write_bytes(manifest.read_bytes())
+PY
+}
+
+# Run the same parser in the package regression test without building an image.
+if [ "$1" = --check-g31-dev ]; then
+    [ "$#" = 4 ]
+    stage_g31_dev "$2" "$3" "$4" g31-stage
+    exit
+fi
 out=$1
+driver=${2:-mesa}
+case "$driver" in
+    mesa) run_flag= ;;
+    g31-dev) run_flag=-DGIZLET_G31_DEV ;;
+    *) echo "unknown graphics provider: $driver" >&2; exit 1 ;;
+esac
 unpack=/tmp/unpack
 runtime=/tmp/runtime
 mkdir -p "$unpack" "$runtime/bin" "$runtime/lib" "$runtime/share/doc" \
@@ -36,7 +120,9 @@ for dir in "$unpack/usr/lib/aarch64-linux-gnu" "$unpack/lib/aarch64-linux-gnu"; 
     if [ -d "$dir" ]; then cp -a "$dir/." "$runtime/lib/"; fi
 done
 rm -rf "$runtime/lib/pkgconfig"
-cp "$unpack"/usr/share/glvnd/egl_vendor.d/*.json "$runtime/share/glvnd/egl_vendor.d/"
+if [ "$driver" = mesa ]; then
+    cp "$unpack"/usr/share/glvnd/egl_vendor.d/*.json "$runtime/share/glvnd/egl_vendor.d/"
+fi
 # ALSA's configuration, which gizlet-run points libasound at.
 cp -a "$unpack/usr/share/alsa" "$runtime/share/alsa"
 cp -a "$unpack/usr/share/openal" "$runtime/share/openal"
@@ -75,18 +161,20 @@ cp "$standalone/$multiarch/gio/modules/libgiognutls.so" "$runtime/lib/gio/module
 # Rewrite library_path relative to share/vulkan/icd.d/ so the manifest resolves
 # identically at /data/device/runtime/1, /run/gizlet-ota-runtime, or inside app
 # mount namespaces (/run/gizlet-runtime).
-for icd in panfrost lvp; do
-    so="libvulkan_${icd}.so"
-    json="${icd}_icd.json"
-    cp -a "$standalone/$multiarch/$so" "$runtime/lib/$so"
-    sed 's#"library_path"[[:space:]]*:[[:space:]]*"\([^"]*/\)\{0,1\}\(libvulkan_[^"]*\)"#"library_path": "../../../lib/\2"#' \
-        "$standalone/usr/share/vulkan/icd.d/$json" > "$runtime/share/vulkan/icd.d/$json"
-    grep -q "\"library_path\": \"../../../lib/$so\"" "$runtime/share/vulkan/icd.d/$json" ||
-        { echo "failed to rewrite library_path in $json" >&2; exit 1; }
-done
-if grep -q '"library_path"[[:space:]]*:[[:space:]]*"/' "$runtime/share/vulkan/icd.d/"*.json; then
-    echo "absolute library_path remains in Vulkan ICD manifest" >&2
-    exit 1
+if [ "$driver" = mesa ]; then
+    for icd in panfrost lvp; do
+        so="libvulkan_${icd}.so"
+        json="${icd}_icd.json"
+        cp -a "$standalone/$multiarch/$so" "$runtime/lib/$so"
+        sed 's#"library_path"[[:space:]]*:[[:space:]]*"\([^"]*/\)\{0,1\}\(libvulkan_[^"]*\)"#"library_path": "../../../lib/\2"#' \
+            "$standalone/usr/share/vulkan/icd.d/$json" > "$runtime/share/vulkan/icd.d/$json"
+        grep -q "\"library_path\": \"../../../lib/$so\"" "$runtime/share/vulkan/icd.d/$json" ||
+            { echo "failed to rewrite library_path in $json" >&2; exit 1; }
+    done
+    if grep -q '"library_path"[[:space:]]*:[[:space:]]*"/' "$runtime/share/vulkan/icd.d/"*.json; then
+        echo "absolute library_path remains in Vulkan ICD manifest" >&2
+        exit 1
+    fi
 fi
 
 for doc in "$unpack"/usr/share/doc/* "$standalone"/usr/share/doc/*; do
@@ -116,20 +204,26 @@ done
 # Debian GL files, keeping GLVND, the vendor JSON, notices and Vulkan ICDs.
 rm -f "$runtime"/lib/libgbm.so.* "$runtime"/lib/libEGL_mesa.so.* "$runtime"/lib/libgallium-*.so
 rm -rf "$runtime/lib/gbm" "$runtime/lib/dri"
-tar -xf /in/g31.tar -C "$runtime"
-install -m 0644 /in/00-gizlet-g31.conf "$runtime/share/drirc.d/"
-for conf in 00-gizlet-g31.conf 00-mesa-defaults.conf 01-zenith-panfrost.conf; do
-    test -s "$runtime/share/drirc.d/$conf"
-done
-test -s "$runtime/share/doc/mesa-libgallium/copyright"
-for notice in CREDITS.md license.rst MIT; do
-    test -s "$runtime/share/doc/mesa-g31/$notice"
-done
-test -s "$runtime/lib/libgallium-26.3.2.so"
-test -s "$runtime/lib/gbm/dri_gbm.so"
-test -s "$runtime/lib/dri/swrast_dri.so"
+if [ "$driver" = g31-dev ]; then
+    rm -f "$runtime"/lib/libGLX_mesa.so.* "$runtime"/lib/libvulkan_*.so
+    stage_g31_dev /in/graphics.json /in/g31.tar /in/graphics.sha256 /tmp/g31-stage
+    cp -a /tmp/g31-stage/. "$runtime/"
+else
+    tar -xf /in/g31.tar -C "$runtime"
+    install -m 0644 /in/00-gizlet-g31.conf "$runtime/share/drirc.d/"
+    for conf in 00-gizlet-g31.conf 00-mesa-defaults.conf 01-zenith-panfrost.conf; do
+        test -s "$runtime/share/drirc.d/$conf"
+    done
+    test -s "$runtime/share/doc/mesa-libgallium/copyright"
+    for notice in CREDITS.md license.rst MIT; do
+        test -s "$runtime/share/doc/mesa-g31/$notice"
+    done
+    test -s "$runtime/lib/libgallium-26.3.2.so"
+    test -s "$runtime/lib/gbm/dri_gbm.so"
+    test -s "$runtime/lib/dri/swrast_dri.so"
 
-test -s "$runtime/lib/libGLX_mesa.so.0"
+    test -s "$runtime/lib/libGLX_mesa.so.0"
+fi
 
 # Every library and plugin finds what it needs inside the runtime itself, with
 # zero shared-library fallback to the read-only trixie base.
@@ -145,8 +239,8 @@ for required in \
     libjpeg.so.62 libjpeg.so.8 libpng16.so.16 libfreetype.so.6 \
     libOpenGL.so.0 libGLdispatch.so.0 libopenal.so.1 libopenal.so \
     libasound.so.2 alsa-lib/libasound_module_pcm_bluealsa.so alsa-lib/libasound_module_ctl_bluealsa.so \
-    libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 \
-    libvulkan.so.1 libvulkan_panfrost.so libvulkan_lvp.so \
+    libEGL.so.1 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 \
+    libvulkan.so.1 \
     libraylib.so.600 libraylib.so.620 libSDL2-2.0.so.0 libpdfium.so; do
     [ -e "$runtime/lib/$required" ] || { echo "runtime lacks $required" >&2; exit 1; }
 done
@@ -158,16 +252,21 @@ done
 [ -f "$runtime/share/doc/sdl2/copyright" ] || { echo "runtime lacks share/doc/sdl2/copyright" >&2; exit 1; }
 [ -s "$runtime/share/openal/hrtf/Default HRTF.mhr" ] || { echo "runtime lacks OpenAL HRTF" >&2; exit 1; }
 [ -f "$runtime/share/alsa/alsa.conf" ] || { echo "runtime lacks ALSA's alsa.conf" >&2; exit 1; }
-[ -f "$runtime/share/vulkan/icd.d/panfrost_icd.json" ] || { echo "runtime lacks panfrost_icd.json" >&2; exit 1; }
-[ -f "$runtime/share/vulkan/icd.d/lvp_icd.json" ] || { echo "runtime lacks lvp_icd.json" >&2; exit 1; }
-ls "$runtime"/lib/dri/*panfrost* > /dev/null || { echo "runtime lacks Mesa's Panfrost driver" >&2; exit 1; }
-# kmsro joins a display-only KMS device (Rockchip's VOP) with the render-only GPU.
-[ -e "$runtime/lib/dri/rockchip_dri.so" ] || { echo "runtime lacks Mesa's rockchip (kmsro) driver" >&2; exit 1; }
+if [ "$driver" = mesa ]; then
+    for so in libEGL_mesa.so.0 libvulkan_panfrost.so libvulkan_lvp.so; do
+        test -s "$runtime/lib/$so"
+    done
+    [ -f "$runtime/share/vulkan/icd.d/panfrost_icd.json" ] || { echo "runtime lacks panfrost_icd.json" >&2; exit 1; }
+    [ -f "$runtime/share/vulkan/icd.d/lvp_icd.json" ] || { echo "runtime lacks lvp_icd.json" >&2; exit 1; }
+    ls "$runtime"/lib/dri/*panfrost* > /dev/null || { echo "runtime lacks Mesa's Panfrost driver" >&2; exit 1; }
+    # kmsro joins a display-only KMS device (Rockchip's VOP) with the render-only GPU.
+    [ -e "$runtime/lib/dri/rockchip_dri.so" ] || { echo "runtime lacks Mesa's rockchip (kmsro) driver" >&2; exit 1; }
+fi
 # Links must stay inside the image.
 absolute=$(find "$runtime" -type l -lname '/*')
 [ -z "$absolute" ] || { echo "absolute links: $absolute" >&2; exit 1; }
 
-gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-run" /in/gizlet-run.c
+gcc -O2 -Wall -Wextra -Werror $run_flag -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-run" /in/gizlet-run.c
 # The app lifecycle and media session API that Runtime 1's raylib exports.
 install -D -m 0644 /in/gizlet_app.h "$runtime/include/gizlet_app.h"
 gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-gl-info" /in/gl-info.c
@@ -240,8 +339,12 @@ add_sort -900 \
     'lib/libraylib.so.600' 'lib/libEGL*.so*' 'lib/libGLESv2*.so*' 'lib/libGLdispatch*.so*' \
     'lib/libgbm*.so*' 'lib/libdrm*.so*' 'lib/libexpat*.so*' 'lib/libz*.so*' \
     'lib/libelf*.so*' 'lib/libasound.so.2' 'share/glvnd/egl_vendor.d/*' 'share/alsa/alsa.conf'
-add_sort -800 \
-    'lib/dri/*' 'lib/gbm/*' 'share/drirc.d/*.conf' 'lib/libgallium*.so*' 'lib/libglapi*.so*' 'lib/libLLVM*.so*'
+if [ "$driver" = g31-dev ]; then
+    add_sort -900 'lib/libg31_core.so.1'
+else
+    add_sort -800 \
+        'lib/dri/*' 'lib/gbm/*' 'share/drirc.d/*.conf' 'lib/libgallium*.so*' 'lib/libglapi*.so*' 'lib/libLLVM*.so*'
+fi
 add_sort -700 \
     'share/fonts/*'
 # Keep SDL2 ahead of cold assets (PDFium, FFmpeg, GStreamer, docs) without

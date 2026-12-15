@@ -14,6 +14,11 @@ static int report(struct dl_phdr_info *info, size_t size, void *arg) {
 }
 
 int main(void) {
+#ifdef GIZLET_G31_DEV
+    if (!dlopen("libgbm.so.1", RTLD_NOW) ||
+        !dlopen("libEGL_g31.so.0", RTLD_NOW) ||
+        !dlopen("libvulkan_g31.so", RTLD_NOW)) {
+#else
     const char *dir = getenv("GBM_BACKENDS_PATH");
     if (!dir) return 1;
     char backend[PATH_MAX];
@@ -23,6 +28,7 @@ int main(void) {
         !dlopen("libEGL_mesa.so.0", RTLD_NOW) ||
         !dlopen("libGLX_mesa.so.0", RTLD_NOW) ||
         !dlopen(backend, RTLD_NOW)) {
+#endif
         fprintf(stderr, "%s\n", dlerror());
         return 1;
     }

@@ -13,6 +13,15 @@ test "$1" = --library-path
 test "$2" = "$expected/lib"
 test "$3" = /bin/example
 test "$4" = "two words"
+if [ "${g31_dev:-no}" = yes ]; then
+    test "$__EGL_VENDOR_LIBRARY_FILENAMES" = "$expected/share/glvnd/egl_vendor.d/50_g31.json"
+    test "$__EGL_VENDOR_LIBRARY_DIRS" = "$expected/share/glvnd/egl_vendor.d"
+    test "$VK_DRIVER_FILES" = "$expected/share/vulkan/icd.d/g31_icd.json"
+    test "$__GLX_VENDOR_LIBRARY_NAME" = g31
+    test -z "${GBM_BACKENDS_PATH-}${LIBGL_DRIVERS_PATH-}${DRIRC_CONFIGDIR-}"
+    test -z "${VK_ICD_FILENAMES-}${VK_ADD_DRIVER_FILES-}${MESA_SHADER_CACHE_DIR-}"
+    exit 0
+fi
 test "$GBM_BACKENDS_PATH" = "$expected/lib/gbm"
 test "$DRIRC_CONFIGDIR" = "$expected_config"
 test "${mesa_glthread-unset}" = "${expected_glthread-unset}"
@@ -27,3 +36,17 @@ mkdir -p "$rt/share/drirc.d"
 export expected_config="$rt/share/drirc.d"
 run
 mesa_glthread=false expected_glthread=false run
+
+gcc -DGIZLET_G31_DEV -O2 -Wall -Wextra -Werror "$1" -o "$rt/bin/gizlet-run"
+export g31_dev=yes VK_DRIVER_FILES=host VK_ICD_FILENAMES=host VK_ADD_DRIVER_FILES=host
+export __EGL_VENDOR_LIBRARY_FILENAMES=host __GLX_VENDOR_LIBRARY_NAME=mesa
+export GBM_BACKENDS_PATH=host LIBGL_DRIVERS_PATH=host MESA_SHADER_CACHE_DIR=host
+mkdir -p "$rt/share/glvnd/egl_vendor.d" "$rt/share/doc/g31" "$rt/share/vulkan/icd.d"
+for entry in lib/libgbm.so.1 lib/libg31_core.so.1 lib/libEGL_g31.so.0 lib/libvulkan_g31.so \
+    share/doc/g31/graphics.json share/glvnd/egl_vendor.d/50_g31.json; do
+    echo fixture > "$rt/$entry"
+done
+if run 2> "$rt/error"; then exit 1; fi
+grep -F 'incomplete G31 development runtime' "$rt/error"
+echo fixture > "$rt/share/vulkan/icd.d/g31_icd.json"
+run

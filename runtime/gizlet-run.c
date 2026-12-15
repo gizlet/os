@@ -56,9 +56,16 @@ static void mkdir_p(const char *path) {
 static void set_joined(const char *var, const char *a, const char *b) {
     char buf[PATH_MAX * 2 + 64];
     int n = snprintf(buf, sizeof(buf), "%s%s", a, b);
+#ifdef GIZLET_G31_DEV
+    if (n < 0 || (size_t)n >= sizeof(buf) || setenv(var, buf, 1)) {
+        fprintf(stderr, "gizlet-run: cannot set %s\n", var);
+        exit(1);
+    }
+#else
     if (n >= 0 && (size_t)n < sizeof(buf)) {
         setenv(var, buf, 1);
     }
+#endif
 }
 
 static bool resolve_runtime_dir(const char *argv0, char out[PATH_MAX]) {
@@ -148,6 +155,33 @@ int main(int argc, char **argv) {
     }
 
     set_joined("__EGL_VENDOR_LIBRARY_DIRS", runtime, "/share/glvnd/egl_vendor.d");
+#ifdef GIZLET_G31_DEV
+    /* Only the manual development image compiles this branch. A missing
+     * manifest must never redirect a test to a host driver or software ICD. */
+    const char *const required[] = {
+        "/lib/libg31_core.so.1", "/lib/libEGL_g31.so.0", "/lib/libgbm.so.1",
+        "/lib/libvulkan_g31.so", "/share/doc/g31/graphics.json",
+        "/share/glvnd/egl_vendor.d/50_g31.json", "/share/vulkan/icd.d/g31_icd.json",
+    };
+    if (strchr(runtime, ':')) return 1;
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+        snprintf(path, sizeof(path), "%s%s", runtime, required[i]);
+        struct stat st;
+        if (lstat(path, &st) || !S_ISREG(st.st_mode) || !st.st_size) {
+            fprintf(stderr, "gizlet-run: incomplete G31 development runtime: %s\n", path);
+            return 1;
+        }
+    }
+    unsetenv("VK_ICD_FILENAMES");
+    unsetenv("VK_ADD_DRIVER_FILES");
+    unsetenv("LIBGL_DRIVERS_PATH");
+    unsetenv("GBM_BACKENDS_PATH");
+    unsetenv("DRIRC_CONFIGDIR");
+    unsetenv("MESA_SHADER_CACHE_DIR");
+    set_joined("__GLX_VENDOR_LIBRARY_NAME", "", "g31");
+    set_joined("__EGL_VENDOR_LIBRARY_FILENAMES", runtime, "/share/glvnd/egl_vendor.d/50_g31.json");
+    set_joined("VK_DRIVER_FILES", runtime, "/share/vulkan/icd.d/g31_icd.json");
+#else
     set_joined("LIBGL_DRIVERS_PATH", runtime, "/lib/dri");
     set_joined("GBM_BACKENDS_PATH", runtime, "/lib/gbm");
     snprintf(path, sizeof(path), "%s/share/drirc.d", runtime);
@@ -164,6 +198,7 @@ int main(int argc, char **argv) {
         }
     }
 
+#endif
     snprintf(path, sizeof(path), "%s/lib/ossl-modules", runtime);
     if (is_dir(path)) {
         setenv("OPENSSL_MODULES", path, 1);
@@ -195,6 +230,7 @@ int main(int argc, char **argv) {
         }
     }
 
+#ifndef GIZLET_G31_DEV
     char mesa_dir[PATH_MAX + 32];
     const char *mesa_env = getenv("MESA_SHADER_CACHE_DIR");
     if (!mesa_env || !mesa_env[0]) {
@@ -207,6 +243,7 @@ int main(int argc, char **argv) {
         }
     }
 
+#endif
     char runtime_id[256];
     compute_runtime_id(runtime, runtime_id);
 
@@ -217,7 +254,9 @@ int main(int argc, char **argv) {
         setenv("GST_REGISTRY_1_0", path, 1);
     }
 
+#ifndef GIZLET_G31_DEV
     if (mesa_dir[0] && !is_dir(mesa_dir)) mkdir_p(mesa_dir);
+#endif
     if (!is_dir(gst_dir)) mkdir_p(gst_dir);
 
     set_joined("GST_PLUGIN_SYSTEM_PATH_1_0", runtime, "/lib/gstreamer-1.0");

@@ -163,8 +163,16 @@ def _gizlet_runtime_impl(ctx):
         ctx.file._font_builder: "build_fonts.py",
         ctx.file._app_header: "gizlet_app.h",
         ctx.file.g31_driver: "g31.tar",
-        ctx.file._g31_defaults: "00-gizlet-g31.conf",
     }
+    driver = "mesa"
+    if ctx.file.g31_manifest or ctx.file.g31_pin:
+        if not ctx.file.g31_manifest or not ctx.file.g31_pin or not ctx.attr.testonly:
+            fail("G31 development images require a test-only target, a manifest and its pin")
+        driver = "g31-dev"
+        inputs[ctx.file.g31_manifest] = "graphics.json"
+        inputs[ctx.file.g31_pin] = "graphics.sha256"
+    else:
+        inputs[ctx.file._g31_defaults] = "00-gizlet-g31.conf"
     for font_input in ctx.files.font_inputs:
         inputs[font_input] = "font-inputs/" + font_input.basename
     for deb in ctx.files.debs:
@@ -183,7 +191,7 @@ def _gizlet_runtime_impl(ctx):
         root_disk = ctx.file._rootfs,
         inputs = inputs,
         outputs = [out],
-        command = ["/bin/sh", "/in/build_runtime.sh", _package_path(ctx, out)],
+        command = ["/bin/sh", "/in/build_runtime.sh", _package_path(ctx, out), driver],
         env = {
             "LC_ALL": "C",
             "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch),
@@ -203,7 +211,9 @@ gizlet_runtime = rule(
         "debs": attr.label(mandatory = True, allow_files = [".deb"], doc = "The runtime's Debian libraries."),
         "standalone_debs": attr.label(allow_files = [".deb"], doc = "Debian packages locked without their dependencies; the build takes chosen files from them."),
         "font_inputs": attr.label(mandatory = True, allow_files = True),
-        "g31_driver": attr.label(mandatory = True, allow_single_file = [".tar"], doc = "Runtime 1 Mesa libraries and profiles."),
+        "g31_driver": attr.label(mandatory = True, allow_single_file = [".tar"], doc = "Runtime 1 graphics payload."),
+        "g31_manifest": attr.label(allow_single_file = [".json"]),
+        "g31_pin": attr.label(allow_single_file = [".sha256"]),
         "libraries": attr.label_list(allow_files = True, doc = "Shared libraries built here, installed in lib/ under their SONAMEs."),
         "notices": attr.label_keyed_string_dict(allow_files = True, doc = "Copyright notices of the built libraries -> name of their share/doc directory."),
         "out": attr.output(mandatory = True),

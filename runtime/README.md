@@ -66,6 +66,26 @@ The [GLThread default](00-gizlet-g31.conf) enables a GL command worker and respe
 
 The card, stable OTA and development OTA all use `//runtime:gizlet-runtime-1`. For manual testing, follow [local activation](#activating-a-new-build) and restart the launcher before testing an app from the menu. Keep the previous known-good runtime available for rollback. A subsequent OTA can select the runtime in its signed manifest.
 
+### Testing the experimental Rust driver
+
+The [G31 development repository rule](../third_party/g31/repositories.bzl) consumes two files from the same [gizlet/g31](https://github.com/gizlet/g31) package. Supply a directory URL ending at the package root and the reviewed SHA-256 of `graphics.json`. The pinned manifest supplies the SHA-256 of `g31-runtime-aarch64.tar`. An absolute `file:///` URL works for a local package. An HTTPS directory can supply the same pair. Save the pin with the candidate build record.
+
+```bash
+# Set G31_MANIFEST_SHA256 to the digest of the reviewed candidate.
+g31=(
+  --config=rk3326
+  --repo_env=G31_DIST_URL=file:///absolute/path/to/dist
+  --repo_env=G31_MANIFEST_SHA256="${G31_MANIFEST_SHA256:?missing candidate pin}"
+)
+bazel test "${g31[@]}" --test_output=errors //runtime:g31_dev_package_test
+bazel build "${g31[@]}" //runtime:gizlet-runtime-1-g31-dev
+bazel test "${g31[@]}" --test_output=errors //runtime:g31_dev_test //runtime:gizlet_run_test
+```
+
+The first test checks the package without building Runtime 1. It rejects a mismatched pin, a damaged archive, an inconsistent file digest and an incorrect ELF build ID. The build validates the complete set of regular files, AArch64 shared objects, exported symbols, dependencies and loader manifests. It installs the four base libraries and their loader manifests, then places the notice and the original `graphics.json` under `share/doc/g31/` before deriving `runtime-id`. The GLX vendor library belongs to the matching Weston extension. The image test checks the installed bytes and the actual mapped library paths. The development build of `gizlet-run` uses only the EGL and Vulkan manifests belonging to its own runtime directory and rejects missing components.
+
+The output `bazel-bin/runtime/gizlet-runtime-1-g31-dev.sqfs` is a manual, test-only artifact for isolated integration tests. Keep it out of card images, runtime reload and OTA. The driver is unqualified. A successful loader test establishes neither hardware rendering nor API conformance. The ordinary `//runtime:gizlet-runtime-1` target continues to use Mesa independently of both repository settings.
+
 ## Graphics probe
 
 ```sh

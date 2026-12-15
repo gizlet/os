@@ -76,3 +76,7 @@ use_repo(pdfium, "pdfium")
 
 fonts = use_extension("//runtime:font_sources.bzl", "fonts")
 use_repo(fonts, "gizlet_font_sources")
+
+# Resolves only for the manual G31 development targets. Card and OTA stay on Mesa.
+g31_development = use_repo_rule("//third_party/g31:repositories.bzl", "g31_development")
+g31_development(name = "g31_development")
