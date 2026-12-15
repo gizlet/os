@@ -80,6 +80,7 @@ fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Co
     if p.fonts.has_phosphor() {
         let glyph = match cat {
             Category::Network => '\u{edde}',
+            Category::Nets => '\u{e288}',
             Category::Wifi => '\u{e4ea}',
             Category::Bluetooth => '\u{e0da}',
             Category::Ssh => '\u{eae8}',
@@ -102,6 +103,7 @@ fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Co
     }
     match cat {
         Category::Network => icons::network(p, cx, cy, s, c),
+        Category::Nets => icons::globe(p, cx, cy, s, c),
         Category::Wifi => icons::wifi(p, cx, cy + s * 0.04, s, 4, c, c),
         Category::Bluetooth => bluetooth_glyph(p, cx, cy, s, c),
         Category::Ssh => icons::terminal(p, cx, cy, s, c, hole),
@@ -168,6 +170,13 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if cat == Category::Usb {
             hints.insert(1, ("Y", app.t(T::Refresh)));
         }
+        if cat == Category::Nets && app.store.account.is_some() {
+            hints.insert(1, ("Y", app.t(T::Refresh)));
+            if app.lan.is_connected() {
+                let x_label = if app.lan.show_peers { T::LanBackToGateways } else { T::LanPeers };
+                hints.insert(2, ("X", app.t(x_label)));
+            }
+        }
         if cat == Category::Display && !app.cast.is_casting() && !app.cast.is_connecting() && !app.cast.scanning {
             hints.insert(1, ("X", app.t(T::CastScan)));
         }
@@ -179,7 +188,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
 fn category_group(category: Category) -> T {
     match category {
-        Category::Network | Category::Wifi | Category::Bluetooth | Category::Ssh => T::SettingsConnection,
+        Category::Network | Category::Nets | Category::Wifi | Category::Bluetooth | Category::Ssh => T::SettingsConnection,
         Category::Display | Category::Sound | Category::Battery | Category::Controls | Category::Usb => T::SettingsDevice,
         Category::Profiles => T::SettingsFamily,
         _ => T::SettingsGeneral,
@@ -202,6 +211,19 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
                 );
             }
             snap.ip()
+        }
+        Category::Nets => {
+            if app.lan.is_connected() {
+                let name = app.lan.status.gateway_name.as_deref().unwrap_or("LAN");
+                match app.lan.status.ipv4.as_deref() {
+                    Some(ip) => Some(format!("{name} · {ip}")),
+                    None => Some(name.to_string()),
+                }
+            } else if matches!(app.lan.status.state.as_str(), "connecting" | "reconnecting") {
+                Some(app.t(T::LanConnecting).into())
+            } else {
+                None
+            }
         }
         Category::Wifi => snapshot?.wifi.as_ref().ok()?.link.ssid.clone(),
         Category::Bluetooth => snapshot?.bluetooth.as_ref().ok()?.summary_name().map(str::to_string),

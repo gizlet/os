@@ -622,6 +622,96 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// One Virtual LAN Gateway returned by `GET /api/v1/me/gateways`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanGateway {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub owner_user_id: String,
+    #[serde(default)]
+    pub owner_handle: Option<String>,
+    #[serde(default)]
+    pub owner_name: Option<String>,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub host_online: bool,
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default)]
+    pub online_count: u32,
+    #[serde(default = "default_max_devices")]
+    pub max_devices: u32,
+    #[serde(default)]
+    pub rev: u32,
+}
+
+fn default_max_devices() -> u32 {
+    32
+}
+
+#[derive(Deserialize)]
+struct GatewaysReply {
+    #[serde(default)]
+    gateways: Vec<LanGateway>,
+}
+
+impl Store {
+    fn bearer_headers(&self) -> Result<Vec<(String, String)>, Error> {
+        let token = self
+            .session_token()
+            .ok_or_else(|| Error::Other("not signed in".into()))?;
+        Ok(vec![("authorization".into(), format!("Bearer {token}"))])
+    }
+
+    /// Lists all Virtual LAN Gateways owned by, joined by, or invited for this account.
+    pub fn list_gateways(&self) -> Result<Vec<LanGateway>, Error> {
+        let headers = self.bearer_headers()?;
+        let url = format!("{}/api/v1/me/gateways", self.official());
+        let bytes = Self::official_request(reqwest::Method::GET, &url, headers, None)?;
+        let reply: GatewaysReply = serde_json::from_slice(&bytes).map_err(other)?;
+        Ok(reply.gateways)
+    }
+
+    /// Submits an 8-character join code to apply to a friend's Virtual LAN Gateway.
+    pub fn apply_gateway_code(&self, join_code: &str) -> Result<(), Error> {
+        let headers = self.bearer_headers()?;
+        let url = format!("{}/api/v1/gateways/apply", self.official());
+        let body = serde_json::json!({ "join_code": join_code.trim() }).to_string();
+        let _ = Self::official_request(reqwest::Method::POST, &url, headers, Some(body))?;
+        Ok(())
+    }
+
+    /// Accepts an invitation to `gateway_id` for the signed-in account.
+    pub fn approve_gateway_member(&self, gateway_id: &str, user_id: &str) -> Result<(), Error> {
+        let headers = self.bearer_headers()?;
+        let url = format!(
+            "{}/api/v1/gateways/{}/members/{}/approve",
+            self.official(),
+            gateway_id,
+            user_id
+        );
+        let _ = Self::official_request(reqwest::Method::POST, &url, headers, None)?;
+        Ok(())
+    }
+
+    /// Leaves `gateway_id` or declines a pending invitation.
+    pub fn remove_gateway_member(&self, gateway_id: &str, user_id: &str) -> Result<(), Error> {
+        let headers = self.bearer_headers()?;
+        let url = format!(
+            "{}/api/v1/gateways/{}/members/{}",
+            self.official(),
+            gateway_id,
+            user_id
+        );
+        let _ = Self::official_request(reqwest::Method::DELETE, &url, headers, None)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

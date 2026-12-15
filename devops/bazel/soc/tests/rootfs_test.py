@@ -580,6 +580,12 @@ def main():
     assert "ExecStart=/usr/lib/gizlet/launcher-release start --castd" in castd_unit, castd_unit
     assert "Nice=10" in castd_unit, castd_unit
     assert not (systemd / "multi-user.target.wants/gizlet-castd.service").is_symlink(), "gizlet-castd starts on demand"
+    lan_unit = (units / "gizlet-lan.service").read_text()
+    assert "ExecStart=/usr/lib/gizlet/gizlet-lan serve --socket /run/gizlet/lan.sock --no-dashboard" in lan_unit, lan_unit
+    assert "RuntimeDirectoryPreserve=yes" in lan_unit, lan_unit
+    assert not (systemd / "multi-user.target.wants/gizlet-lan.service").is_symlink(), "gizlet-lan starts on demand"
+    assert "lan) echo gizlet-lan.service" in switch_script, "gizlet-switch maps lan to gizlet-lan.service"
+    assert "/data/device/settings/lan-gateway.json" in switch_script, "gizlet-switch auto-starts gizlet-lan when configured"
     for route_conf in ("usr/lib/systemd/system/iwd.service.d/r36max2-route.conf",
                        "usr/lib/systemd/system/iwd.service.d/r36v30-route.conf"):
         route_text = (root / route_conf).read_text()
@@ -658,7 +664,7 @@ def main():
     # Each card creates its own identity at boot.
     assert not list((root / "etc/ssh").glob("ssh_host_*")), "the image carries ssh host keys"
     assert (root / "etc/machine-id").read_text() == "", "the image carries a machine ID"
-    for script in ("boot-session", "gizlet-boot-device", "gizlet-mount-data", "gizlet-runtime", "gizlet-ssh", "gizlet-setup", "gizlet-switch",
+    for script in ("boot-session", "gizlet-boot-device", "gizlet-lan", "gizlet-mount-data", "gizlet-runtime", "gizlet-ssh", "gizlet-setup", "gizlet-switch",
                    "gizlet-var", "save-boot-log", "gizlet-booter", "gizlet-splash", "launcher-release", "launcher/start",
                    "launcher/bin/gizlet-launcher", "launcher/bin/cli"):
         assert (root / "usr/lib/gizlet" / script).stat().st_mode & 0o111, f"/usr/lib/gizlet/{script} is executable"
@@ -791,7 +797,7 @@ def main():
                     "libasound2-plugin-bluez", "usb-modeswitch", "usb-modeswitch-data", "libjim0.83"):
         assert (root / "usr/share/doc" / package / "copyright").stat().st_size > 0, f"{package} copyright notice"
     assert (root / "usr/lib/gizlet/gizlet-booter").read_bytes() == booter.read_bytes(), "installed Booter differs from the build"
-    for executable in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/gizlet-splash", "usr/lib/gizlet/launcher/bin/gizlet-launcher",
+    for executable in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/gizlet-splash", "usr/lib/gizlet/gizlet-lan", "usr/lib/gizlet/launcher/bin/gizlet-launcher",
                        "usr/lib/gizlet/launcher/bin/cli"):
         assert "AArch64" in output("readelf", "-h", root / executable), f"/{executable} is AArch64"
     cli_libraries = output("readelf", "-dW", root / "usr/lib/gizlet/launcher/bin/cli")

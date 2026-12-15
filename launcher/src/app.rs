@@ -8,6 +8,7 @@ use crate::fs_watch::{AppsRefresh, FsEvent, FsWatcher, InboxPoll};
 use crate::i18n::{human_size, T};
 use crate::input::{Action, Input, TextInput};
 use crate::keyboard::{self, Keyboard};
+use crate::lan_ui::{LanToast, LanUi};
 use crate::printers::PrintersUi;
 use crate::remote_ui::RemoteUi;
 use crate::settings::{Language, Power, Settings, Theme};
@@ -413,6 +414,7 @@ pub fn grid_step_by(index: usize, count: usize, action: Action, columns: usize, 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     Network,
+    Nets,
     Wifi,
     Bluetooth,
     Ssh,
@@ -432,8 +434,9 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 17] = [
+    pub const ALL: [Category; 18] = [
         Category::Network,
+        Category::Nets,
         Category::Wifi,
         Category::Bluetooth,
         Category::Ssh,
@@ -455,6 +458,7 @@ impl Category {
     pub fn title(self) -> T {
         match self {
             Category::Network => T::CatNetwork,
+            Category::Nets => T::CatNets,
             Category::Wifi => T::Wifi,
             Category::Bluetooth => T::CatBluetooth,
             Category::Ssh => T::CatSsh,
@@ -581,6 +585,14 @@ pub enum ItemId {
     CastDisconnect,
     CastQuality,
     CastAudioMode,
+    LanOpenCategory,
+    LanOpenAccount,
+    LanConnect(String, String),
+    LanAcceptInvite(String, String),
+    LanDisconnect,
+    LanTogglePeers,
+    LanApplyCode,
+    LanRefresh,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1587,6 +1599,7 @@ pub struct App {
     pub printers: PrintersUi,
     pub cast: CastUi,
     pub cast_pin: Option<CastPinModal>,
+    pub lan: LanUi,
     pub store: Storefront,
     pub ai: AiUi,
     /// Remote Connection's web page.
@@ -1855,6 +1868,7 @@ impl App {
             printers: PrintersUi::new(prefix.clone()),
             cast: CastUi::with_writer(prefix.clone(), Some(Arc::clone(&bg_writer))),
             cast_pin: None,
+            lan: LanUi::new(prefix.clone()),
             ai: AiUi::with_writer(prefix.clone(), Some(Arc::clone(&bg_writer))),
             remote: RemoteUi::new(prefix.clone()),
             profiles: ProfilesUi::read(&prefix),
@@ -2109,6 +2123,7 @@ impl App {
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::Settings && match self.focused_category() {
                 Category::Network => self.source_work.is_some(),
+                Category::Nets => self.lan.animating(),
                 Category::Account => self.ai.busy() || self.store.signing_in.is_some(),
                 Category::Ssh => self.remote.busy() && self.store.account.is_some(),
                 Category::Display => self.cast.scanning || self.cast.busy || self.cast.is_connecting() || self.cast.status.phase == CastPhase::Reconnecting,
@@ -2124,6 +2139,7 @@ impl App {
             || self.ssh_switching.is_some()
             || self.usb_device_switching.is_some()
             || self.remote.switching.is_some()
+            || self.lan.busy
             || self.zone_switching.is_some()
             || self.profiles.busy()
             || self.parental_work.is_some()
@@ -2826,6 +2842,7 @@ impl App {
         self.update_services();
         self.update_printers();
         self.update_cast();
+        self.update_lan();
         self.update_store();
         self.update_needs_update();
         self.update_confirm();
@@ -3035,6 +3052,33 @@ impl App {
                 CastToast::Connected(name) => T::CastConnected.fmt(l, &[&name]),
                 CastToast::Disconnected => self.t(T::CastDisconnected).into(),
                 CastToast::Failed(error) => T::Failed.fmt(l, &[&error]),
+            };
+            self.toast(text);
+        }
+        if poll.changed {
+            self.revision += 1;
+            self.refocus(focused);
+        }
+    }
+
+    /// Keeps Settings → Virtual LAN (`Category::Nets`) state current and handles boot auto-reconnect.
+    fn update_lan(&mut self) {
+        let nets_open = self.page() == Page::Settings && self.focus.in_content && self.focused_category() == Category::Nets;
+        let signed_in = self.store.account.is_some();
+        let online = self.snapshot.as_ref().is_some_and(Snapshot::has_network);
+        let hostname = self.snapshot.as_ref().map(|s| s.hostname.clone());
+        self.lan.maybe_auto_connect(online, signed_in, hostname);
+
+        let focused = if nets_open { self.focused_item() } else { None };
+        let poll = self.lan.poll(self.time, nets_open, signed_in);
+        if let Some(toast) = poll.toast {
+            let l = self.lang();
+            let text = match toast {
+                LanToast::Connected(name) => T::LanConnected.fmt(l, &[&name]),
+                LanToast::Disconnected => self.t(T::LanDisconnected).into(),
+                LanToast::CodeApplied => self.t(T::LanCodeApplied).into(),
+                LanToast::InviteAccepted(name) => T::LanInviteAccepted.fmt(l, &[&name]),
+                LanToast::Failed(error) => T::Failed.fmt(l, &[&error]),
             };
             self.toast(text);
         }
@@ -5711,6 +5755,19 @@ impl App {
                 Action::Y if self.focused_category() == Category::Usb => {
                     self.system.send(Request::Refresh);
                 }
+                Action::Y if self.focused_category() == Category::Nets => {
+                    if self.store.account.is_some() {
+                        self.lan.refresh_gateways();
+                        self.revision += 1;
+                    }
+                }
+                Action::X if self.focused_category() == Category::Nets => {
+                    if self.lan.is_connected() {
+                        self.lan.show_peers = !self.lan.show_peers;
+                        self.focus.item = 0;
+                        self.revision += 1;
+                    }
+                }
                 Action::X if self.focused_category() == Category::Display => {
                     if !self.cast.is_casting() && !self.cast.is_connecting() && !self.cast.scanning {
                         self.cast.scan();
@@ -5729,6 +5786,11 @@ impl App {
                 Action::B if self.kids => {
                     self.pages.pop();
                     return;
+                }
+                Action::B if self.focused_category() == Category::Nets && self.lan.show_peers => {
+                    self.lan.show_peers = false;
+                    self.focus.item = 0;
+                    self.revision += 1;
                 }
                 Action::B => self.focus.in_content = false,
                 _ => {}
@@ -5879,7 +5941,10 @@ impl App {
             }
             ItemId::StoreSignIn => self.store.sign_in(),
             ItemId::StoreSignInCancel => self.store.cancel_sign_in(),
-            ItemId::StoreSignOut => self.store.sign_out(),
+            ItemId::StoreSignOut => {
+                self.lan.clear_account();
+                self.store.sign_out();
+            }
             ItemId::AiEnabled => match self.ai.set_enabled(!current) {
                 Ok(()) => self.revision += 1,
                 Err(error) => self.toast(T::Failed.fmt(self.lang(), &[&error.to_string()])),
@@ -6018,6 +6083,47 @@ impl App {
             }
             ItemId::SiteRegion => self.choose_site_region(),
             ItemId::SiteMirror => self.choose_site_mirror(),
+            ItemId::LanOpenCategory => {
+                self.focus.category = self.categories().iter().position(|c| *c == Category::Nets).unwrap_or(self.focus.category);
+                self.focus.in_content = true;
+                self.focus.item = 0;
+                self.revision += 1;
+            }
+            ItemId::LanOpenAccount => {
+                self.focus.category = self.categories().iter().position(|c| *c == Category::Account).unwrap_or(self.focus.category);
+                self.focus.in_content = true;
+                self.focus.item = 0;
+                self.revision += 1;
+            }
+            ItemId::LanConnect(id, name) => {
+                let hostname = self.snapshot.as_ref().map(|s| s.hostname.clone());
+                self.lan.connect(id.clone(), name.clone(), hostname);
+                self.revision += 1;
+            }
+            ItemId::LanAcceptInvite(id, name) => {
+                if let Some(account) = &self.store.account {
+                    if !account.user_id.is_empty() {
+                        self.lan.accept_invite(id.clone(), name.clone(), account.user_id.clone());
+                        self.revision += 1;
+                    }
+                }
+            }
+            ItemId::LanDisconnect => {
+                self.lan.disconnect();
+                self.revision += 1;
+            }
+            ItemId::LanTogglePeers => {
+                self.lan.show_peers = !self.lan.show_peers;
+                self.focus.item = 0;
+                self.revision += 1;
+            }
+            ItemId::LanApplyCode => {
+                self.keyboard = Some(Keyboard::lan_join_code(self.t(T::LanJoinCodeTitle).into()));
+            }
+            ItemId::LanRefresh => {
+                self.lan.refresh_gateways();
+                self.revision += 1;
+            }
             ItemId::SystemChannel => self.switch_system_channel(),
             ItemId::CheckUpdate => {
                 if !self.waiting_for_site() {
@@ -6400,6 +6506,15 @@ impl App {
                 self.toast(self.t(T::PrintAddressInvalid));
                 return;
             }
+            if purpose == keyboard::Purpose::LanJoinCode {
+                let code = text.trim();
+                let valid = (4..=16).contains(&code.len())
+                    && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+                if !valid {
+                    self.toast(self.t(T::LanJoinCodeInvalid));
+                    return;
+                }
+            }
             // A lookup by GitHub repository needs its owner too; the prompt says how.
             if let keyboard::Purpose::StoreLink(mode) = &purpose {
                 let link = text.trim();
@@ -6451,6 +6566,10 @@ impl App {
                     self.toast(self.t(T::StoreOpening));
                 }
                 keyboard::Purpose::PrinterAddress => self.add_printer_at(&text),
+                keyboard::Purpose::LanJoinCode => {
+                    self.lan.apply_join_code(text.trim().to_ascii_uppercase());
+                    self.revision += 1;
+                }
                 keyboard::Purpose::ProfileName(None) => {
                     let label = self.t(T::ProfileCreate).to_string();
                     self.start_profile_op(label, T::ProfileCreated, false, move |prefix| {
@@ -6813,6 +6932,11 @@ impl App {
             self.printer_items(&mut items);
             return items;
         }
+        if cat == Category::Nets {
+            let mut items = Vec::new();
+            self.lan_items(&mut items);
+            return items;
+        }
         let l = self.lang();
         let t = |k: T| k.get(l).to_string();
         let mut items = Vec::new();
@@ -6833,7 +6957,7 @@ impl App {
             return items;
         };
         match cat {
-            Category::Store | Category::Account => unreachable!(),
+            Category::Store | Category::Account | Category::Nets => unreachable!(),
             Category::Network => self.network_items(snap, &mut items),
             Category::Wifi => {
                 match &snap.wifi {
@@ -7624,9 +7748,137 @@ impl App {
                 let address = link.address().map(|address| address.to_string()).unwrap_or_default();
                 items.push(Item::new(ItemId::None, label, ItemValue::WideInfo(address)));
             }
+            if self.lan.is_connected() {
+                let name = self.lan.status.gateway_name.as_deref().unwrap_or("LAN");
+                let summary = match self.lan.status.ipv4.as_deref() {
+                    Some(ip) => format!("{name} · {ip}"),
+                    None => name.to_string(),
+                };
+                items.push(Item::new(ItemId::LanOpenCategory, T::CatNets.get(l), ItemValue::WideInfo(summary)));
+            }
         }
         self.site_items(items);
         self.public_ip_items(items);
+    }
+
+    fn lan_items(&self, items: &mut Vec<Item>) {
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+
+        if self.store.account.is_none() {
+            items.push(Item::notice(t(T::LanNeedsSignIn), t(T::LanNeedsSignInBody)));
+            items.push(Item::new(ItemId::LanOpenAccount, t(T::LanOpenAccount), ItemValue::Button));
+            return;
+        }
+        if !self.lan.binary_available {
+            items.push(Item::notice(t(T::LanBinaryMissing), t(T::LanBinaryMissingBody)));
+            return;
+        }
+        if self.lan.show_peers && self.lan.is_connected() {
+            let gw_name = self.lan.status.gateway_name.as_deref().unwrap_or("LAN");
+            items.push(Item::section(format!("{} · {}", t(T::LanSectionPeers), gw_name)));
+            if let Some(ip) = &self.lan.status.ipv4 {
+                items.push(Item::info(t(T::LanAddress), ip.clone()));
+            }
+            let guard = if self.lan.status.shared { t(T::LanSharedGuard) } else { t(T::LanPrivateMode) };
+            items.push(Item::new(ItemId::None, t(T::LanProtection), ItemValue::WideInfo(guard)));
+            if self.lan.status.peers.is_empty() {
+                items.push(Item::notice(t(T::LanNoPeers), ""));
+            } else {
+                for peer in &self.lan.status.peers {
+                    let label = if peer.hostname.is_empty() { peer.ip.clone() } else { peer.hostname.clone() };
+                    let mut detail = peer.ip.clone();
+                    if peer.is_host {
+                        detail.push_str(&format!(" · {}", t(T::LanHostTag)));
+                    } else if let Some(rtt) = peer.rtt_ms {
+                        detail.push_str(&format!(" · {rtt}ms"));
+                    }
+                    items.push(Item::new(ItemId::None, label, ItemValue::WideInfo(detail)));
+                }
+            }
+            items.push(Item::new(ItemId::LanTogglePeers, t(T::LanBackToGateways), ItemValue::Button));
+            return;
+        }
+
+        if self.lan.is_active() {
+            items.push(Item::section(t(T::LanSectionCurrent)));
+            let gw_name = self.lan.status.gateway_name.as_deref()
+                .or(self.lan.status.gateway_id.as_deref())
+                .unwrap_or("LAN")
+                .to_string();
+            let state_text = match self.lan.status.state.as_str() {
+                "connected" => self.lan.status.ipv4.clone().unwrap_or_else(|| t(T::WifiConnected)),
+                "reconnecting" => t(T::LanReconnecting),
+                _ => t(T::LanConnecting),
+            };
+            items.push(Item::new(ItemId::None, gw_name, ItemValue::WideInfo(state_text)));
+            if self.lan.is_connected() {
+                let path = match (&self.lan.status.path, self.lan.status.rtt_ms) {
+                    (Some(p), Some(ms)) => format!("{p} · {ms}ms"),
+                    (Some(p), None) => p.clone(),
+                    (None, Some(ms)) => format!("{ms}ms"),
+                    (None, None) => "-".into(),
+                };
+                items.push(Item::info(t(T::LanPath), path));
+                let guard = if self.lan.status.shared { t(T::LanSharedGuard) } else { t(T::LanPrivateMode) };
+                items.push(Item::new(ItemId::None, t(T::LanProtection), ItemValue::WideInfo(guard)));
+                items.push(Item::new(
+                    ItemId::LanTogglePeers,
+                    T::LanPeersCount.fmt(l, &[&self.lan.status.peers.len().to_string()]),
+                    ItemValue::Button,
+                ));
+            }
+            items.push(Item::new(ItemId::LanDisconnect, t(T::LanDisconnect), ItemValue::Button));
+        }
+
+        if let Some(err) = &self.lan.error {
+            items.push(Item::notice(err.clone(), ""));
+        }
+
+        items.push(Item::section(t(T::LanSectionGateways)));
+        if self.lan.loading_gateways && self.lan.gateways.is_none() {
+            items.push(Item::new(ItemId::None, t(T::WifiScanning), ItemValue::Busy));
+        } else if let Some(gateways) = &self.lan.gateways {
+            let active: Vec<_> = gateways.iter().filter(|g| g.status == "active").collect();
+            let invited: Vec<_> = gateways.iter().filter(|g| g.status == "invited").collect();
+            if active.is_empty() && invited.is_empty() {
+                items.push(Item::notice(t(T::LanNoGateways), t(T::LanNoGatewaysBody)));
+            }
+            for gw in active {
+                let is_current = self.lan.status.gateway_id.as_deref() == Some(gw.id.as_str()) && self.lan.is_active();
+                let is_busy = self.lan.busy_gateway.as_deref() == Some(gw.id.as_str());
+                let badge = if is_busy {
+                    t(T::LanConnecting)
+                } else if is_current {
+                    self.lan.status.ipv4.clone().unwrap_or_else(|| t(T::WifiConnected))
+                } else if gw.host_online {
+                    format!("{} · {}/{}", t(T::LanHostOnline), gw.online_count, gw.max_devices)
+                } else {
+                    t(T::LanHostOffline)
+                };
+                items.push(Item::new(
+                    ItemId::LanConnect(gw.id.clone(), gw.name.clone()),
+                    gw.name.clone(),
+                    if is_busy { ItemValue::Busy } else { ItemValue::Info(badge) },
+                ));
+            }
+            if !invited.is_empty() {
+                items.push(Item::section(t(T::LanSectionInvites)));
+                for gw in invited {
+                    let owner = gw.owner_handle.as_deref().or(gw.owner_name.as_deref()).unwrap_or("");
+                    let label = if owner.is_empty() { gw.name.clone() } else { format!("{} (@{owner})", gw.name) };
+                    items.push(Item::new(
+                        ItemId::LanAcceptInvite(gw.id.clone(), gw.name.clone()),
+                        label,
+                        ItemValue::Info(t(T::LanInviteAccept)),
+                    ));
+                }
+            }
+        }
+
+        items.push(Item::section(t(T::LanSectionActions)));
+        items.push(Item::new(ItemId::LanApplyCode, t(T::LanJoinByCode), ItemValue::Button));
+        items.push(Item::new(ItemId::LanRefresh, t(T::Refresh), ItemValue::Button));
     }
 
     fn site_items(&self, items: &mut Vec<Item>) {
@@ -11802,6 +12054,96 @@ mod tests {
         let after = App::with_prefix(prefix.clone(), None);
         assert_eq!(after.page(), Page::Home);
         assert_eq!(after.lang(), Language::En);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn lan_category_shows_sign_in_gateways_peers_and_network_summary() {
+        let prefix = std::env::temp_dir().join(format!("gizlet-lan-ui-cat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.settings.language = Language::En;
+
+        // 1. Signed out prompts sign-in.
+        let items = app.settings_items(Category::Nets);
+        assert!(items.iter().any(|i| i.id == ItemId::LanOpenAccount));
+
+        // 2. Signed in, binary missing shows system update notice.
+        app.store.account = Some(gizlet_launcher::store::Account {
+            origin: "https://gizlet.io".into(),
+            name: "Alice".into(),
+            email: "alice@example.com".into(),
+            user_id: "u_alice".into(),
+            expires_at: None,
+        });
+        app.lan.binary_available = false;
+        let items = app.settings_items(Category::Nets);
+        assert!(items.iter().any(|i| i.label == app.t(T::LanBinaryMissing)));
+
+        // 3. Binary available + active & invited gateways + connected peers toggle.
+        app.lan.binary_available = true;
+        app.lan.gateways = Some(vec![
+            gizlet_launcher::store::LanGateway {
+                id: "gw_1".into(),
+                name: "Weekend".into(),
+                owner_user_id: "u_alice".into(),
+                owner_handle: Some("alice".into()),
+                owner_name: Some("Alice".into()),
+                role: "admin".into(),
+                status: "active".into(),
+                host_online: true,
+                shared: true,
+                online_count: 2,
+                max_devices: 32,
+                rev: 1,
+            },
+            gizlet_launcher::store::LanGateway {
+                id: "gw_2".into(),
+                name: "Friends".into(),
+                owner_user_id: "u_bob".into(),
+                owner_handle: Some("bob".into()),
+                owner_name: Some("Bob".into()),
+                role: "member".into(),
+                status: "invited".into(),
+                host_online: false,
+                shared: true,
+                online_count: 0,
+                max_devices: 32,
+                rev: 1,
+            },
+        ]);
+        app.lan.status = gizlet_launcher::lan::DaemonStatus {
+            mode: "client".into(),
+            state: "connected".into(),
+            gateway_id: Some("gw_1".into()),
+            gateway_name: Some("Weekend".into()),
+            ipv4: Some("10.199.0.4".into()),
+            gw_ipv4: Some("10.199.0.1".into()),
+            shared: true,
+            path: Some("p2p".into()),
+            rtt_ms: Some(14),
+            peers: vec![gizlet_launcher::lan::LanPeer {
+                ip: "10.199.0.1".into(),
+                hostname: "mac-mini".into(),
+                is_host: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let items = app.settings_items(Category::Nets);
+        assert!(items.iter().any(|i| i.id == ItemId::LanDisconnect));
+        assert!(items.iter().any(|i| i.id == ItemId::LanTogglePeers));
+        assert!(items.iter().any(|i| i.id == ItemId::LanConnect("gw_1".into(), "Weekend".into())));
+        assert!(items.iter().any(|i| i.id == ItemId::LanAcceptInvite("gw_2".into(), "Friends".into())));
+
+        // Toggle peers sub-view
+        app.lan.show_peers = true;
+        let peer_items = app.settings_items(Category::Nets);
+        assert!(peer_items.iter().any(|i| i.label == "mac-mini"));
+        assert!(peer_items.iter().any(|i| i.id == ItemId::LanTogglePeers));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
