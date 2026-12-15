@@ -239,13 +239,56 @@ pub fn ipc_call_at(_sock: &Path, _request: &serde_json::Value) -> Result<DaemonS
     Err("Unix IPC not supported on this platform".into())
 }
 
-/// Queries live daemon status, returning `DaemonStatus::idle()` when the service is stopped.
-pub fn query_status() -> DaemonStatus {
-    let sock = socket_path();
+/// Queries live daemon status.
+///
+/// Returns `Ok(DaemonStatus::idle())` when the daemon is not running (`NotFound` /
+/// `ConnectionRefused`), and `Err(_)` on transient IPC timeouts, I/O errors, or malformed replies
+/// so callers can keep the last known state and retry rather than treating it as disconnected.
+#[cfg(unix)]
+pub fn query_status_at(sock: &Path) -> Result<DaemonStatus, String> {
+    use std::os::unix::net::UnixStream;
+
     if !sock.exists() {
-        return DaemonStatus::idle();
+        return Ok(DaemonStatus::idle());
     }
-    ipc_call_at(&sock, &serde_json::json!({ "op": "status" })).unwrap_or_else(|_| DaemonStatus::idle())
+    let mut stream = match UnixStream::connect(sock) {
+        Ok(s) => s,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+            return Ok(DaemonStatus::idle());
+        }
+        Err(e) => return Err(format!("LAN daemon unavailable: {e}")),
+    };
+    let _ = stream.set_read_timeout(Some(IPC_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IPC_TIMEOUT));
+
+    stream
+        .write_all(b"{\"op\":\"status\"}\n")
+        .map_err(|e| format!("LAN IPC write failed: {e}"))?;
+    stream.flush().map_err(|e| format!("LAN IPC flush failed: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut reply_line = String::new();
+    reader
+        .read_line(&mut reply_line)
+        .map_err(|e| format!("LAN IPC read failed: {e}"))?;
+    if reply_line.trim().is_empty() {
+        return Err("LAN daemon closed connection".into());
+    }
+    let reply: RawIpcReply = serde_json::from_str(&reply_line)
+        .map_err(|e| format!("invalid LAN IPC response: {e}"))?;
+    if !reply.ok {
+        return Err(reply.error.unwrap_or_else(|| "LAN operation failed".into()));
+    }
+    Ok(reply.status)
+}
+
+#[cfg(not(unix))]
+pub fn query_status_at(_sock: &Path) -> Result<DaemonStatus, String> {
+    Ok(DaemonStatus::idle())
+}
+
+pub fn query_status() -> Result<DaemonStatus, String> {
+    query_status_at(&socket_path())
 }
 
 /// Connects to `gateway_id` via `gizlet-lan`, starting `gizlet-lan.service` on demand.
@@ -279,6 +322,22 @@ pub fn disconnect() -> DaemonStatus {
     }
     stop_service();
     DaemonStatus::idle()
+}
+
+/// Clears saved Virtual LAN auto-connect state, scrubs credentials from any running daemon,
+/// disconnects, and stops `gizlet-lan.service`. Invoked from shared account-removal paths
+/// (`Store::detach_session`, `Store::forget`, sign-in replacement, and Launcher sign-out).
+pub fn reset_account_at(prefix: &Path, sock: &Path) {
+    SavedLanGateway::clear(prefix);
+    if sock.exists() {
+        let _ = ipc_call_at(sock, &serde_json::json!({ "op": "auth_clear" }));
+        let _ = ipc_call_at(sock, &serde_json::json!({ "op": "disconnect" }));
+    }
+    stop_service();
+}
+
+pub fn reset_account(prefix: &Path) {
+    reset_account_at(prefix, &socket_path());
 }
 
 #[cfg(test)]
@@ -359,6 +418,59 @@ mod tests {
         assert!(status.shared);
         assert_eq!(status.rtt_ms, Some(14));
         assert_eq!(status.peers.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_status_propagates_transient_errors_and_reset_clears_state() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("gizlet-lan-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("lan.sock");
+
+        // Missing socket means daemon stopped -> Ok(idle).
+        assert_eq!(query_status_at(&sock).unwrap(), DaemonStatus::idle());
+
+        // Malformed IPC reply -> Err (not silently collapsed to idle).
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = reader.read_line(&mut line);
+            let _ = writeln!(stream, "not-json");
+            let _ = stream.flush();
+
+            // Then handle reset_account_at: auth_clear + disconnect.
+            let mut ops = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut l = String::new();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                r.read_line(&mut l).unwrap();
+                let req: serde_json::Value = serde_json::from_str(&l).unwrap();
+                ops.push(req["op"].as_str().unwrap_or("").to_string());
+                let _ = writeln!(s, "{{\"ok\":true,\"mode\":\"idle\",\"state\":\"idle\"}}");
+                let _ = s.flush();
+            }
+            ops
+        });
+
+        assert!(query_status_at(&sock).is_err());
+
+        SavedLanGateway {
+            gateway_id: "gw_1".into(),
+            gateway_name: "Club".into(),
+            auto_connect: true,
+        }
+        .save(&dir)
+        .unwrap();
+        reset_account_at(&dir, &sock);
+        assert_eq!(SavedLanGateway::load(&dir), None);
+        assert_eq!(server.join().unwrap(), vec!["auth_clear", "disconnect"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -343,6 +343,7 @@ impl Store {
             }
         };
         // A new LAN key for the new account: tickets for the one before name another.
+        crate::lan::reset_account(&self.prefix);
         if let Err(error) = crate::remote::lan::Identity::renew(&self.prefix, crate::machine::hostname().trim()) {
             eprintln!("gizlet store: {error}");
         }
@@ -555,6 +556,7 @@ impl Store {
         self.set_aside(&self.session_path());
         let _ = fs::remove_file(self.account_path());
         crate::remote::lan::Identity::remove(&self.prefix);
+        crate::lan::reset_account(&self.prefix);
     }
 
     /// Asks the official site to end every session set aside, including ones
@@ -596,6 +598,7 @@ impl Store {
         let _ = fs::remove_file(self.session_path());
         let _ = fs::remove_file(self.account_path());
         crate::remote::lan::Identity::remove(&self.prefix);
+        crate::lan::reset_account(&self.prefix);
     }
 }
 
