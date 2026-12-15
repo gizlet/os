@@ -153,10 +153,22 @@ static int draw_and_check(void *gles) {
 #endif
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1],"--g31-verify-payload")) {
+#ifdef GIZLET_G31_DEV
+        // Run after the runner establishes its mount namespace. No EGL or
+        // DRM activity and no capability claim on this integrity-only path.
+        char mounted[PATH_MAX];
+        if (!g31_payload(mounted)) return 2;
+        puts("G31 payload: ok");
+        return 0;
+#else
+        return 2;
+#endif
+    }
     int requested = argc >= 2 && strcmp(argv[1], "--g31-render") == 0;
     int diagnostic = requested && argc == 3 && strcmp(argv[2], "--diagnostic") == 0;
     if (argc != 1 && !(requested && (argc == 2 || diagnostic))) {
-        fputs("usage: gizlet-gl-info [--g31-render [--diagnostic]]\n",stderr);
+        fputs("usage: gizlet-gl-info [--g31-verify-payload | --g31-render [--diagnostic]]\n",stderr);
         return 2;
     }
 #ifdef GIZLET_G31_DEV

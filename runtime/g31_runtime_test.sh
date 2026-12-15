@@ -165,6 +165,12 @@ if [[ $1 == --g31-dev || $1 == --g31-package ]]; then
         if grep -E 'G31 (diagnostic )?(compute|render) readback: ok' readback.log; then exit 1; fi
     }
     unset G31_DIAGNOSTIC G31_RENDER_NODE
+    "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info" --g31-verify-payload >payload.log
+    grep -Fx 'G31 payload: ok' payload.log
+    if GIZLET_RUNTIME_1="$PWD" "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info" --g31-verify-payload; then
+        echo "accepted the wrong runtime mount" >&2
+        exit 1
+    fi
     reject_readback "EnumeratePhysicalDevices" "$rt/bin/gizlet-vk-info" --g31-compute
     reject_readback "missing DRM render node" "$rt/bin/gizlet-gl-info" --g31-render
     export G31_DIAGNOSTIC=1 G31_RENDER_NODE=/dev/dri/renderD128
@@ -173,6 +179,7 @@ if [[ $1 == --g31-dev || $1 == --g31-package ]]; then
     reject_readback "diagnostic mode mismatch" "$rt/bin/gizlet-vk-info" --g31-compute
     reject_readback "diagnostic mode mismatch" "$rt/bin/gizlet-gl-info" --g31-render
     echo stale >> "$rt/share/doc/g31/graphics.json"
+    reject_readback "G31 payload mismatch" "$rt/bin/gizlet-gl-info" --g31-verify-payload
     reject_readback "G31 payload mismatch" "$rt/bin/gizlet-vk-info" --g31-compute --diagnostic
     reject_readback "G31 payload mismatch" "$rt/bin/gizlet-gl-info" --g31-render --diagnostic
     exit 0
