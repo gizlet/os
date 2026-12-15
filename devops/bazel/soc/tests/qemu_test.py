@@ -27,7 +27,6 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).parent))
 import card  # noqa: E402
-import ipp_printer  # noqa: E402
 
 PROMPT = b"recovery# "
 # Downloading, verifying and staging a Runtime and Launcher under QEMU's
@@ -2011,6 +2010,8 @@ def check_printing(private, kernel, root, work):
     from the installed Print Worksheet app, its worksheet. Then the printer runs
     out of paper and gets it back, a job is canceled while the printer prints
     it, and a job waits for a printer that is off, through a restart, until it is back."""
+    import ipp_printer  # Only the print suite declares it and the worksheet.
+
     everywhere = ipp_printer.Printer(free_port(), "Everywhere", "image/pwg-raster").start()
     airprint = ipp_printer.Printer(free_port(), "AirPrint", "image/urf").start()
     example = Path(__file__).resolve().parents[4] / "examples" / "print-worksheet"
@@ -3560,7 +3561,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=os.environ.get("TEST_TMPDIR")) as temp:
         temp_path = Path(temp)
         TEST_TOOLS_IMAGE = build_test_tools_image(bun_bin, temp_path)
-        SOCK_LISTEN_BIN = build_sock_listen_bin(temp_path)
         common = (Path(positional[0]).resolve(), positional[1], positional[2], positional[3], Path(positional[4]))
         if len(positional) == 6 and positional[5] == "print":
             print_scenarios(*common[:4], temp_path)
@@ -3570,4 +3570,6 @@ if __name__ == "__main__":
         elif len(positional) == 6:
             ota_scenarios(*common, Path(positional[5]), temp_path)
         else:
+            # Only the boot suite's services listen on the socket helper.
+            SOCK_LISTEN_BIN = build_sock_listen_bin(temp_path)
             scenarios(*common, temp_path)

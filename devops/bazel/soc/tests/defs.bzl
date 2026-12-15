@@ -37,11 +37,12 @@ def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, printing
             Label("@bun//:bun"),
             Label(":card.py"),
             Label(":flash_card.sh"),
-            Label(":ipp_printer.py"),
             Label("//launcher:pack_release.sh"),
+        ] + ([Label(":ota_fixture.sh")] if ota else []) + ([
+            Label(":ipp_printer.py"),
             Label("//examples/print-worksheet:manifest.json"),
             Label("//examples/print-worksheet:worksheet.js"),
-        ] + ([Label(":ota_fixture.sh")] if ota else []),
+        ] if printing else []),
         guest_args = [
             "$(rootpath %s)" % image,
             kernel,
