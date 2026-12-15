@@ -465,20 +465,146 @@ fn download(
     download_with_http(url, destination, max_bytes, progress, sites::allow_plain_http(url))
 }
 
+// The release tag and artifact names are also checked against the signed manifest.
+// Construct the only allowed next URL locally, never copying scheme, host, or path
+// from the response header.
+fn release_cdn_url(url: &str) -> Option<String> {
+    let path = url.strip_prefix("https://gizlet.cc/assets/releases/")?;
+    let (tag, file) = path.split_once('/')?;
+    if !valid_tag(tag) || !file.split('/').all(|part| {
+        !matches!(part, "" | "." | "..") && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }) {
+        return None;
+    }
+    Some(format!("https://dl.gizway.com/assets/releases/{path}"))
+}
+
+// Accept the exact pinned CDN URL, optionally with a bounded, safe query string
+// for signed CDN tokens (e.g. ?token=... or ?t=...&sign=...).
+fn cdn_redirect_target(response: &[u8], expected_base: &str) -> Option<String> {
+    let location = std::str::from_utf8(response.strip_prefix(b"307\n")?).ok()?;
+    if location == expected_base {
+        return Some(expected_base.to_string());
+    }
+    let query = location.strip_prefix(expected_base)?.strip_prefix('?')?;
+    is_safe_cdn_query(query).then(|| format!("{expected_base}?{query}"))
+}
+
+fn is_safe_cdn_query(query: &str) -> bool {
+    let bytes = query.as_bytes();
+    if bytes.is_empty() || bytes.len() > 2048 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() || !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if !(b.is_ascii_alphanumeric() || b"-_.~=&+/:,".contains(&b)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn redact_url_queries(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = [rest.find("https://"), rest.find("http://")].into_iter().flatten().min() {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | ')' | ']')).unwrap_or(tail.len());
+        let url = &tail[..end];
+        match url.find('?') {
+            Some(q) => {
+                out.push_str(&url[..q]);
+                out.push_str("?<redacted>");
+            }
+            None => out.push_str(url),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn download_with_http(
     url: &str,
     destination: &Path,
     max_bytes: u64,
-    progress: Option<(&mut dyn FnMut(u8), &AtomicBool)>,
+    mut progress: Option<(&mut dyn FnMut(u8), &AtomicBool)>,
     allow_http: bool,
 ) -> Result<(), String> {
-    let mut curl = Command::new("curl");
-    let proto = if allow_http { "=http,https" } else { "=https" };
-    curl.args(["-q", "-fsS", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "15",
-        "--max-time", if max_bytes <= 64 * 1024 { "30" } else { "1200" }, "--speed-limit", "1024", "--speed-time", "30",
-        "--retry", "2", "--retry-all-errors", "--retry-max-time", "20",
-        "--max-filesize", &max_bytes.to_string()]);
-    curl.arg("--output").arg(destination).arg("--").arg(url);
+    let cdn = release_cdn_url(url);
+    let mut endpoint = url.to_string();
+    let mut redirected = false;
+    let mut resigned = false;
+    loop {
+        let mut curl = Command::new("curl");
+        let proto = if allow_http { "=http,https" } else { "=https" };
+        curl.args(["-q", "-g", "-fsS", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "15",
+            "--max-time", if max_bytes <= 64 * 1024 { "30" } else { "1200" }, "--speed-limit", "1024", "--speed-time", "30",
+            "--retry", "2", "--retry-all-errors", "--retry-max-time", "20",
+            "--max-filesize", &max_bytes.to_string()]);
+        if cdn.is_some() && !redirected {
+            curl.args(["-H", "X-Gizlet-Download-Redirect: 1"]);
+        }
+        // curl never follows redirects. Write status and raw Location beside the staged
+        // download so a long header cannot block the progress loop on a full stdout pipe.
+        let status = destination.with_extension("http");
+        if cdn.is_some() {
+            curl.args(["--write-out", "%{response_code}\n%header{location}"])
+                .stdout(File::create(&status).map_err(error)?);
+        }
+        curl.arg("--output").arg(destination).arg("--").arg(&endpoint);
+        if let Err(err) = run_download(&mut curl, destination, max_bytes, &mut progress) {
+            if cdn.is_some() {
+                let response = fs::read(&status).ok();
+                let _ = fs::remove_file(&status);
+                // A signed CDN URL may expire before a retry completes; ask gizlet.cc once
+                // for a fresh redirect instead of looping on the expired token.
+                if redirected && !resigned && err != CANCELLED
+                    && response.as_deref().is_some_and(|r| r.starts_with(b"403\n"))
+                {
+                    let _ = fs::remove_file(destination);
+                    resigned = true;
+                    redirected = false;
+                    endpoint = url.to_string();
+                    continue;
+                }
+            }
+            return Err(err);
+        }
+        let Some(target) = cdn.as_deref() else { return Ok(()) };
+        let response = fs::read(&status).map_err(error)?;
+        let _ = fs::remove_file(&status);
+        if response.starts_with(b"200\n") {
+            return Ok(());
+        }
+        if redirected {
+            return Err("Unexpected release redirect".into());
+        }
+        let Some(next) = cdn_redirect_target(&response, target) else {
+            return Err("Unexpected release redirect".into());
+        };
+        let _ = fs::remove_file(destination);
+        redirected = true;
+        endpoint = next;
+    }
+}
+
+fn run_download(
+    curl: &mut Command,
+    destination: &Path,
+    max_bytes: u64,
+    progress: &mut Option<(&mut dyn FnMut(u8), &AtomicBool)>,
+) -> Result<(), String> {
     let output = if let Some((progress, cancel)) = progress {
         let mut child = curl.stderr(std::process::Stdio::piped()).spawn().map_err(error)?;
         let mut last = 0;
@@ -501,7 +627,7 @@ fn download_with_http(
         curl.output().map_err(error)?
     };
     if !output.status.success() {
-        eprintln!("Gizlet OTA: {}", String::from_utf8_lossy(&output.stderr).trim());
+        eprintln!("Gizlet OTA: {}", redact_url_queries(String::from_utf8_lossy(&output.stderr).trim()));
         return Err("Download failed".into());
     }
     Ok(())
@@ -1099,6 +1225,68 @@ mod tests {
     fn asks_for_development_releases_only_on_dev() {
         assert_eq!(latest_url("https://gizlet.io", Channel::Stable), "https://gizlet.io/api/v1/os/releases/latest");
         assert_eq!(latest_url("https://gizlet.cc", Channel::Dev), "https://gizlet.cc/api/v1/os/releases/latest?channel=dev");
+    }
+
+    #[test]
+    fn redirects_only_versioned_gizlet_cc_release_downloads() {
+        for name in ["manifest.json", "manifest.json.sig", "runtime/gizlet-runtime-1.sqfs", "launcher/gizlet-launcher-1.0.10-dev.2.gizlet"] {
+            let path = format!("/assets/releases/v1.0.10-dev.2/{name}");
+            assert_eq!(release_cdn_url(&format!("https://gizlet.cc{path}")), Some(format!("https://dl.gizway.com{path}")));
+        }
+        for url in [
+            "https://gizlet.io/assets/releases/v1.2.3/manifest.json",
+            "https://gizlet.cc.example/assets/releases/v1.2.3/manifest.json",
+            "http://gizlet.cc/assets/releases/v1.2.3/manifest.json",
+            "https://gizlet.cc/api/v1/os/releases/latest",
+            "https://gizlet.cc/assets/github.com/a/b/v1.2.3/a.gzl",
+            "https://gizlet.cc/assets/releases/latest/manifest.json",
+            "https://gizlet.cc/assets/releases/v1.2.3/../manifest.json",
+            "https://gizlet.cc/assets/releases/v1.2.3/manifest.json?x",
+        ] {
+            assert_eq!(release_cdn_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn validates_cdn_redirect_with_optional_signed_query() {
+        let base = "https://dl.gizway.com/assets/releases/v1.2.3/manifest.json";
+        assert_eq!(cdn_redirect_target(format!("307\n{base}").as_bytes(), base).as_deref(), Some(base));
+        for query in [
+            "token=1797242700-abc123-0-0123456789abcdef",
+            "t=1797242700&sign=AbC_123+x/y%3D",
+            "auth_key=1797242700-0-0-deadbeef&extra=a,b:c~d.e",
+        ] {
+            let target = format!("{base}?{query}");
+            assert_eq!(
+                cdn_redirect_target(format!("307\n{target}").as_bytes(), base).as_deref(),
+                Some(target.as_str()),
+                "{query}",
+            );
+        }
+        let oversized = format!("307\n{base}?token={}", "a".repeat(2049));
+        for bad in [
+            format!("302\n{base}"),
+            format!("307\n{base}?"),
+            format!("307\n{base}#fragment"),
+            format!("307\n{base}?token=abc#fragment"),
+            format!("307\n{base}?token=abc?extra"),
+            format!("307\n{base}?token=abc def"),
+            format!("307\n{base}?token=abc\r"),
+            format!("307\n{base}?token=abc\nnext"),
+            format!("307\n{base}?token=%2"),
+            format!("307\n{base}?token=%ZZ"),
+            format!("307\n{base}?token=[1-2]"),
+            format!("307\n{base}?token={{a,b}}"),
+            format!("307\n{base}?user@host"),
+            format!("307\n{base}.other?token=1"),
+            oversized,
+        ] {
+            assert_eq!(cdn_redirect_target(bad.as_bytes(), base), None, "{bad}");
+        }
+        assert_eq!(
+            redact_url_queries("curl: error fetching https://dl.gizway.com/assets/releases/v1.2.3/manifest.json?token=secret-123 failed"),
+            "curl: error fetching https://dl.gizway.com/assets/releases/v1.2.3/manifest.json?<redacted> failed",
+        );
     }
 
     #[test]

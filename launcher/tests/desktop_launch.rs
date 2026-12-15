@@ -83,15 +83,49 @@ fn first_party_clients_follow_the_device_site() {
     let curl = bin.join("curl");
     fs::write(&curl, r#"#!/bin/sh
 output=
+opt_in=
 for argument do
     if [ "${save_next:-}" = yes ]; then output=$argument; save_next=no; continue; fi
     case "$argument" in
+        'X-Gizlet-Download-Redirect: 1') opt_in=1 ;;
         -o|--output) save_next=yes ;;
         http://*|https://*) url=$argument ;;
     esac
 done
 printf '%s\n' "$url" >> "$GIZLET_TEST_SITE_REQUESTS"
 case "$url" in
+    https://gizlet.cc/assets/releases/v1.2.3/manifest.json)
+        test "$opt_in" = 1 || exit 22
+        if [ -z "$GIZLET_TEST_REDIRECT" ]; then
+            printf '%s\n' '{"tag":"v1.2.3","schema_version":1}' > "$output"
+            printf '200\n'
+        elif [ -n "$GIZLET_TEST_REDIRECT_SECOND" ] && [ -f "$GIZLET_TEST_SITE_REQUESTS.resign" ]; then
+            printf '307\n%s' "$GIZLET_TEST_REDIRECT_SECOND"
+        else
+            printf '307\n%s' "$GIZLET_TEST_REDIRECT"
+        fi
+        exit 0 ;;
+    *) test -z "$opt_in" || exit 22 ;;
+esac
+case "$url" in
+    https://dl.gizway.com/assets/releases/v1.2.3/manifest.json|https://dl.gizway.com/assets/releases/v1.2.3/manifest.json\?*)
+        if [ "$GIZLET_TEST_CDN_STATUS" = "403-then-200" ]; then
+            if [ ! -f "$GIZLET_TEST_SITE_REQUESTS.resign" ]; then
+                : > "$GIZLET_TEST_SITE_REQUESTS.resign"
+                printf '403\n'
+                printf 'curl: (22) HTTP 403 for %s\n' "$url" >&2
+                exit 22
+            fi
+            printf '%s\n' '{"tag":"v1.2.3","schema_version":1}' > "$output"
+            printf '200\n'
+        elif [ "$GIZLET_TEST_CDN_STATUS" = "403" ]; then
+            printf '403\n'
+            printf 'curl: (22) HTTP 403 for %s\n' "$url" >&2
+            exit 22
+        else
+            printf '%s\n' '{"tag":"v1.2.3","schema_version":1}' > "$output"
+            printf '%s\n' "${GIZLET_TEST_CDN_STATUS:-200}"
+        fi ;;
     https://myip.ipip.net/*) exit 22 ;;
     https://api.myip.la/*) printf '%s\n' '{"ip":"192.0.2.1","location":{"country_code":"JP"}}' ;;
     https://doh.pub/*) printf '%s\n' '{"Status":0,"Answer":[{"name":"sites.gizlet.io.","type":16,"data":"cn: mirror.test,jp: tokyo.test"}]}' ;;
@@ -159,6 +193,61 @@ esac
     assert!(!seen.contains("doh.pub") && !seen.contains("myip"), "{seen}");
     for path in ["/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json"] {
         assert!(seen.lines().any(|url| url.starts_with(&format!("https://override.test{path}"))), "{seen}");
+    }
+
+    // The API and the CDN must not receive the opt-in header. A redirect can
+    // only replace the original hostname once, keeping the release path intact
+    // while allowing optional signed CDN query parameters.
+    let redirected = |target: &str, status: &str, second: &str| {
+        fs::write(&requests, "").unwrap();
+        let _ = fs::remove_file(format!("{}.resign", requests.display()));
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        env(command.args(["--exact", "first_party_clients_follow_the_device_site"]));
+        let output = command.env("GIZLET_MIRROR", "https://gizlet.cc").env("GIZLET_TEST_SITE_CLIENT", "resolve")
+            .env("GIZLET_TEST_REDIRECT", target).env("GIZLET_TEST_CDN_STATUS", status)
+            .env("GIZLET_TEST_REDIRECT_SECOND", second).output().unwrap();
+        (output.status.success(), fs::read_to_string(&requests).unwrap(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    let cdn = "https://dl.gizway.com/assets/releases/v1.2.3/manifest.json";
+    let signed_cdn = format!("{cdn}?token=1797242700-rand-0-0123456789abcdef");
+    let fresh_cdn = format!("{cdn}?t=1797243300&sign=fresh_token");
+    let (direct, log, _) = redirected("", "200", "");
+    assert!(direct && log.lines().count() == 2, "{log}");
+    let (ok, log, _) = redirected(cdn, "200", "");
+    assert!(ok, "{log}");
+    assert_eq!(log.lines().collect::<Vec<_>>(), [
+        "https://gizlet.cc/api/v1/os/releases/latest", "https://gizlet.cc/assets/releases/v1.2.3/manifest.json", cdn,
+    ]);
+    let (ok, log, _) = redirected(&signed_cdn, "200", "");
+    assert!(ok, "{log}");
+    assert_eq!(log.lines().collect::<Vec<_>>(), [
+        "https://gizlet.cc/api/v1/os/releases/latest", "https://gizlet.cc/assets/releases/v1.2.3/manifest.json", signed_cdn.as_str(),
+    ]);
+    // Expired CDN token (HTTP 403) re-fetches a fresh redirect from gizlet.cc once and redacts token in logs.
+    let (ok, log, stderr) = redirected(&signed_cdn, "403-then-200", &fresh_cdn);
+    assert!(ok, "{log}\n{stderr}");
+    assert_eq!(log.lines().collect::<Vec<_>>(), [
+        "https://gizlet.cc/api/v1/os/releases/latest",
+        "https://gizlet.cc/assets/releases/v1.2.3/manifest.json",
+        signed_cdn.as_str(),
+        "https://gizlet.cc/assets/releases/v1.2.3/manifest.json",
+        fresh_cdn.as_str(),
+    ]);
+    assert!(!stderr.contains("1797242700-rand-0-0123456789abcdef"), "{stderr}");
+    // Persistent 403 stops after one re-sign without looping.
+    let (ok, log, stderr) = redirected(&signed_cdn, "403", "");
+    assert!(!ok, "{log}");
+    assert_eq!(log.lines().count(), 5, "{log}");
+    assert!(!stderr.contains("1797242700-rand-0-0123456789abcdef"), "{stderr}");
+    assert!(!redirected(cdn, "307", "").0);
+    assert!(!redirected(&signed_cdn, "307", "").0);
+    for bad in [
+        cdn.replace("https:", "http:"), cdn.replace("v1.2.3", "v1.2.4"), cdn.replace("dl.", "user@dl."),
+        cdn.replace("gizway.com", "gizway.com.invalid"), format!("{cdn}?"), format!("{cdn}#fragment"),
+        format!("{signed_cdn}#fragment"), format!("{cdn}?token=a b"), format!("{cdn}?token=[1-2]"),
+    ] {
+        let (ok, log, _) = redirected(&bad, "200", "");
+        assert!(!ok && log.lines().count() == 2, "{bad}: {log}");
     }
 
     // Local HTTP GIZLET_MIRROR exercises real reqwest Store API/image requests + curl downloads end-to-end.
