@@ -23,3 +23,17 @@ sh_test(
         "//launcher:start.sh",
     ],
 )
+
+# Relative links in the Markdown files, with their #anchors, and rootfs/usr/...
+# paths in BUILD and .bzl comments, all name files the repository tracks.
+sh_test(
+    name = "doc_links_test",
+    size = "small",
+    srcs = ["doc_links_test.sh"],
+    args = ["$(rootpath doc_links.py)"],
+    data = ["doc_links.py"],
+    tags = [
+        "external",
+        "local",
+    ],
+)

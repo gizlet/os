@@ -2,7 +2,7 @@
 
 The launcher on a Gizlet OS card: a home screen with the installed apps, settings and a button test, written in Rust and drawn with [rayui](https://github.com/gizlet/rayui) on raylib. Its program also carries the `gizlet` command that installs and runs apps and installs and controls background services. Its design follows [gizlet/gizlet](https://github.com/gizlet/gizlet)'s frontend.
 
-Pages are laid out in logical units. rayui makes the screen 720 units tall and at least 960 wide, and the Launcher draws every page but the button test 1.2 times that size, so type and targets read comfortably on the R36S: a page is 600 units tall and at least 800 wide. One layout fits the R36S's 640×480 panel, a 1280×720 window and a 4K monitor; wider screens get more width. [Painter](src/painter.rs)
+Pages are laid out in logical units. rayui makes the screen 720 units tall and at least 960 wide, and the Launcher draws every page but the button test 1.2 times that size, so type and targets read comfortably on the R36S: a page is 600 units tall and at least 800 wide. One layout fits the R36S's 640×480 panel, a 1280×720 window and a 4K monitor; wider screens get more width. [Painter](#drawing-and-controls)
 
 | Page | What it does |
 | --- | --- |
@@ -32,7 +32,7 @@ Brightness and volume change on screen at once and reach the device on the syste
 
 Where the mixer control reports its decibel range, the volume moves along decibels: 0% is silent, and 5% to 100% run evenly up to 10 dB below the control's maximum, across at most 40 dB. On the R36S, whose `Master` spans -95 dB to 0 dB, that is -50 dB to -10 dB, 2 dB a step. Its raw percentage left half the slider inaudible, and its speaker distorts at full scale. Controls without a range, or with less than 12 dB to use, are set by percentage. [Volume](src/system/linux.rs)
 
-Moving the focus, opening or closing a page, menu or keyboard, and changing a setting play short tones that the launcher synthesizes; Settings → Sound turns them off. Every volume change, from the slider or the volume keys, plays a tone once the device has the new level, so it is heard at that level. The audio device opens for a sound and closes after eight seconds of quiet, so an idle launcher keeps no audio running. [Sounds](src/sound.rs)
+Moving the focus, opening or closing a page, menu or keyboard, and changing a setting play short tones that the launcher synthesizes; Settings → Sound turns them off. Every volume change, from the slider or the volume keys, plays a tone once the device has the new level, so it is heard at that level. The audio device opens for a sound and closes after eight seconds of quiet, so an idle launcher keeps no audio running. [Sounds: `App::ui_sound`](src/app.rs)
 
 ## Hardware diagnostics
 
