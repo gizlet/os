@@ -111,6 +111,26 @@ for library in /in/libraries/*/*; do
     install -m 0644 "$library" "$runtime/lib/$soname"
 done
 
+# Install one matched OpenGL stack at the normal SONAMEs. Both the launcher
+# and containers that bypass gizlet-run use these paths. Replace the staged
+# Debian GL files, keeping GLVND, the vendor JSON, notices and Vulkan ICDs.
+rm -f "$runtime"/lib/libgbm.so.* "$runtime"/lib/libEGL_mesa.so.* "$runtime"/lib/libgallium-*.so
+rm -rf "$runtime/lib/gbm" "$runtime/lib/dri"
+tar -xf /in/g31.tar -C "$runtime"
+install -m 0644 /in/00-gizlet-g31.conf "$runtime/share/drirc.d/"
+for conf in 00-gizlet-g31.conf 00-mesa-defaults.conf 01-zenith-panfrost.conf; do
+    test -s "$runtime/share/drirc.d/$conf"
+done
+test -s "$runtime/share/doc/mesa-libgallium/copyright"
+for notice in CREDITS.md license.rst MIT; do
+    test -s "$runtime/share/doc/mesa-g31/$notice"
+done
+test -s "$runtime/lib/libgallium-26.3.2.so"
+test -s "$runtime/lib/gbm/dri_gbm.so"
+test -s "$runtime/lib/dri/swrast_dri.so"
+
+test -s "$runtime/lib/libGLX_mesa.so.0"
+
 # Every library and plugin finds what it needs inside the runtime itself, with
 # zero shared-library fallback to the read-only trixie base.
 missing=$(find "$runtime/lib" -type f -name '*.so*' | sort | while read -r file; do
@@ -221,7 +241,7 @@ add_sort -900 \
     'lib/libgbm*.so*' 'lib/libdrm*.so*' 'lib/libexpat*.so*' 'lib/libz*.so*' \
     'lib/libelf*.so*' 'lib/libasound.so.2' 'share/glvnd/egl_vendor.d/*' 'share/alsa/alsa.conf'
 add_sort -800 \
-    'lib/dri/*' 'lib/gbm/*' 'lib/libgallium*.so*' 'lib/libglapi*.so*' 'lib/libLLVM*.so*'
+    'lib/dri/*' 'lib/gbm/*' 'share/drirc.d/*.conf' 'lib/libgallium*.so*' 'lib/libglapi*.so*' 'lib/libLLVM*.so*'
 add_sort -700 \
     'share/fonts/*'
 # Keep SDL2 ahead of cold assets (PDFium, FFmpeg, GStreamer, docs) without

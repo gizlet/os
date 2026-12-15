@@ -67,6 +67,8 @@ jobs:
             //services/power:idle_test \
             //services/power:lease_test \
             //services/power:critical_test \
+            //runtime:gizlet_run_test //runtime:g31_runtime_test \
+            //runtime:g31_image_test //third_party/mesa:glthread_test \
             //devops/bazel/soc:runner_test \
             //soc/rockchip/rk3326:storage_test \
             //soc/rockchip/rk3326:diag_parser_test \

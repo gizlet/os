@@ -89,6 +89,8 @@ jobs:
           # side by side on the hosted runner's four cores are slowed past the
           # tests' own waits.
           bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
+            //runtime:gizlet_run_test //runtime:g31_runtime_test \
+            //runtime:g31_image_test //third_party/mesa:glthread_test \
             //devops/bazel/soc:runner_test \
             //soc/rockchip/rk3326:storage_test \
             //soc/rockchip/rk3326:diag_parser_test \

@@ -1,0 +1,57 @@
+load("//devops/bazel/debian:defs.bzl", "debian_rootfs")
+load("//devops/bazel/krun:defs.bzl", "vm_test")
+load(":defs.bzl", "g31_driver", "mesa_test_support")
+
+exports_files([
+    "packages.lock.json",
+    "repositories.bzl",
+])
+
+# Apply the locally adapted OpenGL changes in numeric order.
+_ZENITH_PATCHES = glob(["patches/zenith/*.patch"], allow_empty = False)
+
+# Match the LLVM ABI already used by Runtime 1's Lavapipe.
+debian_rootfs(
+    name = "build_root",
+    bootstrap_busybox = "@debian_bookworm_arm64//:bootstrap/bin/busybox",
+    debs = "@debian_forky_arm64_mesa//:debs",
+    tags = ["manual"],
+)
+
+config_setting(
+    name = "use_profile",
+    define_values = {"gizlet_g31_pgo": "use"},
+)
+
+g31_driver(
+    name = "g31",
+    patches = _ZENITH_PATCHES,
+    training = select({
+        ":use_profile": glob(["pgo/src/**/*.gcda"], allow_empty = True),
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    visibility = ["//runtime:__pkg__"],
+)
+
+mesa_test_support(
+    name = "test_support",
+    testonly = True,
+    tags = ["manual"],
+)
+
+vm_test(
+    name = "glthread_test",
+    src = "glthread_test.sh",
+    data = [
+        "glthread_test.c",
+        ":test_support",
+        "//runtime:gizlet-runtime-1",
+    ],
+    guest_args = [
+        "$(rootpath :test_support)",
+        "$(rootpath //runtime:gizlet-runtime-1)",
+        "$(rootpath :glthread_test.c)",
+    ],
+    tags = ["manual"],
+)

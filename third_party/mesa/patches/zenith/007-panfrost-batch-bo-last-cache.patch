@@ -1,0 +1,72 @@
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -11,6 +11,7 @@
+ #include "util/hash_table.h"
+ #include "util/ralloc.h"
+ #include "util/rounding.h"
++#include "util/u_debug.h"
+ #include "util/u_framebuffer.h"
+ #include "util/u_pack_color.h"
+ #include "pan_bo.h"
+@@ -56,6 +57,8 @@
+    }
+ }
+
++DEBUG_GET_ONCE_NUM_OPTION(pan_batch_opt, "PAN_OPT", 0)
++
+ static int
+ panfrost_batch_init(struct panfrost_context *ctx,
+                     struct panfrost_batch *batch,
+@@ -65,6 +68,9 @@
+    struct panfrost_screen *screen = pan_screen(pscreen);
+    struct panfrost_device *dev = &screen->dev;
+
++   batch->cache_last_bo = (debug_get_option_pan_batch_opt() & 16) != 0;
++   batch->last_bo = NULL;
++   batch->last_bo_flags = 0;
+    batch->type = type;
+    batch->ctx = ctx;
+    batch->bos = UTIL_DYNARRAY_INIT;
+@@ -352,6 +358,10 @@
+    if (!bo)
+       return;
+
++   if (batch->cache_last_bo && bo == batch->last_bo &&
++       !(flags & ~batch->last_bo_flags))
++      return;
++
+    pan_bo_access *entry =
+       panfrost_batch_get_bo_access(batch, panfrost_bo_handle(bo));
+    pan_bo_access old_flags = *entry;
+@@ -361,11 +371,13 @@
+       panfrost_bo_reference(bo);
+    }
+
+-   if (old_flags == flags)
+-      return;
+-
+-   flags |= old_flags;
+-   *entry = flags;
++   if (old_flags != flags)
++      *entry = flags | old_flags;
++
++   if (batch->cache_last_bo) {
++      batch->last_bo = bo;
++      batch->last_bo_flags = *entry;
++   }
+ }
+
+ void
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -91,6 +91,10 @@
+
+    /* BOs referenced not in the pool */
+    unsigned num_bos;
++   /* The batch owns the reference until panfrost_batch_cleanup. */
++   struct panfrost_bo *last_bo;
++   pan_bo_access last_bo_flags;
++   bool cache_last_bo;
+    struct util_dynarray bos;
+
+    /* Pool owned by this batch (released when the batch is released) used for
