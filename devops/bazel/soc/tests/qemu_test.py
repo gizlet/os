@@ -387,8 +387,12 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.enter("date +%z; /usr/lib/gizlet/gizlet-switch timezone America/New_York && date +%Z | grep -qx -e EST -e EDT && echo new-york")
         console.expect(b"\r\n+0800\r\nnew-york\r\n")
         console.expect(PROMPT)
-        # The Launcher stores its last automatic zone behind the normal settings path.
-        console.command("cd /data/device/settings && mv timezone timezone-auto && ln -s timezone-auto timezone && sync")
+        # The Launcher stores its last automatic zone behind the normal settings path,
+        # and keeps brightness / audio volume settings on /data/device/settings/.
+        console.command("cd /data/device/settings && mv timezone timezone-auto && ln -s timezone-auto timezone && "
+                        "printf '35\\n' > brightness && "
+                        "printf '{\"version\":1,\"onboard\":{\"level\":40,\"muted\":true},\"usb\":{\"3302:29e3\":{\"level\":65,\"muted\":false}}}\\n' > audio-volumes.json && "
+                        "sync")
         console.stop()
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
@@ -400,6 +404,15 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.enter("date +%Z | grep -qx -e EST -e EDT && echo restored-zone; /usr/lib/gizlet/launcher-release start --probe")
         console.expect(b"\r\nrestored-zone\r\n")
         console.expect(b'clock: Ok(ClockState { zone: "America/New_York", automatic: Some(Unavailable), synced: ')
+        console.expect(PROMPT)
+        # Saved brightness and audio volumes survive reboot; without hardware, apply-brightness
+        # and --probe succeed without writing per-boot restored stamps.
+        console.enter("cat /data/device/settings/brightness; "
+                      "grep -q '\"level\":40,\"muted\":true' /data/device/settings/audio-volumes.json && echo vol-persisted; "
+                      "/usr/lib/gizlet/gizlet-switch apply-brightness && echo apply-bl-ok; "
+                      "test ! -e /run/gizlet-brightness.restored && test ! -e /run/gizlet-volume.restored && echo no-stamps; "
+                      "rm -f /data/device/settings/brightness /data/device/settings/audio-volumes.json")
+        console.expect(b"\r\n35\r\nvol-persisted\r\napply-bl-ok\r\nno-stamps\r\n")
         console.expect(PROMPT)
         console.enter("/usr/lib/gizlet/gizlet-switch timezone America/New_York && "
                       "test ! -L /data/device/settings/timezone && echo manual-zone")

@@ -779,10 +779,53 @@ fn list_card_playback_volume_controls(card: u32) -> Option<Vec<String>> {
     }
 }
 
-/// Ensures a newly attached USB Audio card is unmuted and not stuck at 0%
-/// volume so plugging in a headset immediately produces sound without blasting
+/// Resolves the initial hardware-mixer level when a USB Audio device is newly
+/// attached: applies any persisted per-`usbid` setting (including mute -> 0.0),
+/// otherwise raises a silent 0% hardware default to a comfortable 50%.
+pub fn initial_usb_hardware_level(
+    current: Option<f32>,
+    saved: Option<crate::device_levels::SavedVolume>,
+) -> Option<f32> {
+    if let Some(saved) = saved {
+        return Some(saved.effective_level());
+    }
+    current.is_some_and(|v| v <= 0.01).then_some(0.5)
+}
+
+/// Resolves the initial `softvol` level when a pure-digital USB Audio DAC is
+/// newly attached: applies any persisted per-`usbid` setting, otherwise sets
+/// freshly created `Gizlet USB` controls to 70%.
+pub fn initial_usb_softvol_level(
+    existed: bool,
+    saved: Option<crate::device_levels::SavedVolume>,
+) -> Option<f32> {
+    if let Some(saved) = saved {
+        return Some(saved.effective_level());
+    }
+    (!existed).then_some(0.7)
+}
+
+/// Directly sets the onboard ALSA hardware mixer volume (ignoring active USB or
+/// Bluetooth routes), used for once-per-boot restoration.
+pub fn set_onboard_volume(value: f32) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let (_, mut mixer) = HardwareMixer::detect_onboard()
+            .map_err(|missing| format!("onboard audio mixer unavailable: {missing:?}"))?;
+        mixer.set(value.clamp(0.0, 1.0))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = value;
+        Err("onboard audio mixer unavailable".into())
+    }
+}
+
+/// Ensures a newly attached USB Audio card is unmuted and initialized to its
+/// persisted per-`usbid` volume (if any), or raised from 0% to 50% on first
+/// use so plugging in a headset immediately produces sound without blasting
 /// full scale. Intended to be called once on attach / route transition.
-pub fn prepare_usb_card_mixer(card: u32) {
+pub fn prepare_usb_card_mixer(card: u32, saved: Option<crate::device_levels::SavedVolume>) {
     #[cfg(target_os = "linux")]
     {
         unsafe {
@@ -845,24 +888,25 @@ pub fn prepare_usb_card_mixer(card: u32) {
                 libc::dlclose(lib);
             }
         }
-        // If the primary output volume starts at 0%, raise it to a comfortable 50%.
+        // Apply persisted per-usbid volume when present; otherwise raise a 0% default to 50%.
         let card_s = card.to_string();
         if let Ok(mut mixer) = HardwareMixer::detect_for_card(&card_s, Curve::USB_HEADROOM_DB) {
-            if mixer.get().is_some_and(|v| v <= 0.01) {
-                let _ = mixer.set(0.5);
+            if let Some(target) = initial_usb_hardware_level(mixer.get(), saved) {
+                let _ = mixer.set(target);
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = card;
+        let _ = (card, saved);
     }
 }
 
 /// Opens and closes ALSA's `"default"` playback PCM once so a freshly configured
 /// `softvol` control (`Gizlet USB`) is materialized in kernel ALSA immediately
-/// before the first app opens audio. Initializes newly created controls to 70%.
-pub fn materialize_softvol_default(card: u32) {
+/// before the first app opens audio. Applies any persisted per-`usbid` volume,
+/// or initializes newly created controls to 70%.
+pub fn materialize_softvol_default(card: u32, saved: Option<crate::device_levels::SavedVolume>) {
     #[cfg(target_os = "linux")]
     {
         let existed = list_card_playback_volume_controls(card)
@@ -893,16 +937,16 @@ pub fn materialize_softvol_default(card: u32) {
                 libc::dlclose(lib);
             }
         }
-        if !existed {
+        if let Some(target) = initial_usb_softvol_level(existed, saved) {
             let card_s = card.to_string();
             if let Ok(mut mixer) = HardwareMixer::detect_for_card(&card_s, Curve::USB_HEADROOM_DB) {
-                let _ = mixer.set(0.7);
+                let _ = mixer.set(target);
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = card;
+        let _ = (card, saved);
     }
 }
 
@@ -1160,5 +1204,35 @@ Simple mixer control 'Mic',0
   Limits: Capture 0 - 35
 ";
         assert_eq!(parse_amixer_playback_volume_controls(scontents), vec!["PCM"]);
+    }
+
+    #[test]
+    fn usb_initial_levels_prefer_saved_volume_and_preserve_first_use_defaults() {
+        use crate::device_levels::SavedVolume;
+
+        // Hardware USB mixer: saved level overrides any hardware default (including muted -> 0.0).
+        assert_eq!(
+            initial_usb_hardware_level(Some(1.0), Some(SavedVolume::new(40, false))),
+            Some(0.4)
+        );
+        assert_eq!(
+            initial_usb_hardware_level(Some(0.8), Some(SavedVolume::new(40, true))),
+            Some(0.0)
+        );
+        // Without a saved entry, only a silent 0% hardware default is raised to 50%.
+        assert_eq!(initial_usb_hardware_level(Some(0.0), None), Some(0.5));
+        assert_eq!(initial_usb_hardware_level(Some(0.6), None), None);
+
+        // Softvol USB DAC: saved level always applies on attach; otherwise 70% only when newly created.
+        assert_eq!(
+            initial_usb_softvol_level(false, Some(SavedVolume::new(35, false))),
+            Some(0.35)
+        );
+        assert_eq!(
+            initial_usb_softvol_level(true, Some(SavedVolume::new(35, true))),
+            Some(0.0)
+        );
+        assert_eq!(initial_usb_softvol_level(false, None), Some(0.7));
+        assert_eq!(initial_usb_softvol_level(true, None), None);
     }
 }

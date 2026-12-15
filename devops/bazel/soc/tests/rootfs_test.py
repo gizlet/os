@@ -510,6 +510,11 @@ def main():
     for wants in ("multi-user.target.wants/ssh.service", "multi-user.target.wants/iwd.service"):
         assert not (systemd / wants).is_symlink(), f"{wants} starts at boot"
     assert (root / "usr/lib/systemd/system/ssh.service.d/gizlet.conf").is_file(), "ssh.service uses gizlet-ssh"
+    data_unit = (root / "usr/lib/systemd/system/gizlet-data.service").read_text()
+    assert "ExecStartPost=-/usr/lib/gizlet/gizlet-switch apply-timezone" in data_unit, "gizlet-data applies timezone"
+    assert "ExecStartPost=-/usr/lib/gizlet/gizlet-switch apply-brightness" in data_unit, "gizlet-data applies brightness"
+    switch_script = (root / "usr/lib/gizlet/gizlet-switch").read_text()
+    assert "apply-brightness)" in switch_script, "gizlet-switch supports apply-brightness"
     for tool in ("gizlet-audio-jack", "gizlet-power"):
         assert (root / "usr/lib/gizlet" / tool).stat().st_mode & 0o111, f"{tool} is executable"
     units = root / "usr/lib/systemd/system"

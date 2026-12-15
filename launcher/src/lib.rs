@@ -13,6 +13,7 @@ pub mod cli;
 pub mod confirm;
 #[cfg(unix)]
 pub mod dbus;
+pub mod device_levels;
 pub mod diagnostics;
 #[cfg(unix)]
 pub mod downloads;

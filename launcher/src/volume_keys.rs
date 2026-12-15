@@ -83,6 +83,21 @@ pub enum AudioTarget {
 }
 
 impl AudioTarget {
+    pub fn usb_target(card: u32, usbid: &str) -> Self {
+        Self::Usb(format!("{card}:{usbid}"))
+    }
+
+    /// Extracts the `vid:pid` portion from a USB target (`"<card>:<vid>:<pid>"`
+    /// or bare `"<vid>:<pid>"`).
+    pub fn usb_id(&self) -> Option<&str> {
+        let Self::Usb(raw) = self else { return None };
+        let stripped = raw
+            .split_once(':')
+            .filter(|(head, tail)| !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) && tail.contains(':'))
+            .map_or(raw.as_str(), |(_, tail)| tail);
+        Some(stripped)
+    }
+
     pub fn output_kind(&self) -> OutputKind {
         match self {
             Self::Speaker => OutputKind::Speaker,
@@ -107,6 +122,20 @@ pub struct Applied {
 }
 
 impl VolumeState {
+    /// Hydrates remembered mute state (e.g. after boot restoration or USB replug).
+    pub fn restore_muted(&mut self, target: AudioTarget, step: u8) {
+        if step > 0 {
+            self.muted = Some((target, step.min(20)));
+        }
+    }
+
+    /// Returns the remembered pre-mute step (1–20) if `target` is currently muted.
+    pub fn muted_step_for(&self, target: &AudioTarget) -> Option<u8> {
+        self.muted
+            .as_ref()
+            .and_then(|(t, step)| (t == target).then_some(*step))
+    }
+
     pub fn apply(
         &mut self,
         mixer: &mut dyn VolumeLevel,
@@ -216,7 +245,7 @@ pub fn detect_target(jack: &mut JackSwitch) -> AudioTarget {
     if let Some(pcm) = crate::bluetooth::active_routed_pcm() {
         AudioTarget::Bluetooth(pcm.path)
     } else if let crate::audio_route::Route::Usb(usb) = crate::audio_route::read_file() {
-        AudioTarget::Usb(format!("{}:{}", usb.card, usb.usbid))
+        AudioTarget::usb_target(usb.card, &usb.usbid)
     } else if jack.headphones_inserted() {
         AudioTarget::Headphone
     } else {
@@ -773,5 +802,25 @@ mod tests {
         assert_eq!(cmds, vec![KeyAction::Up, KeyAction::Up, KeyAction::Down, KeyAction::Mute]);
         let res = state.apply(&mut mixer, &target, cmds).unwrap();
         assert_eq!(res, Applied { mixer_step: 0, display_step: 6, muted: true });
+    }
+
+    #[test]
+    fn restored_mute_survives_until_unmute_and_usb_id_strips_card_prefix() {
+        let mut mixer = Mixer(0.0);
+        let mut state = VolumeState::default();
+        let usb = AudioTarget::usb_target(2, "3302:29e3");
+        assert_eq!(usb.usb_id(), Some("3302:29e3"));
+        assert_eq!(AudioTarget::Usb("05ac:110a".into()).usb_id(), Some("05ac:110a"));
+        assert_eq!(AudioTarget::Speaker.usb_id(), None);
+
+        state.restore_muted(usb.clone(), 9);
+        assert_eq!(state.muted_step_for(&usb), Some(9));
+        assert_eq!(state.muted_step_for(&AudioTarget::Speaker), None);
+
+        // Pressing Mute unmutes directly to remembered step 9 (45%).
+        let unmuted = state.apply(&mut mixer, &usb, [KeyAction::Mute]).unwrap();
+        assert_eq!(unmuted, Applied { mixer_step: 9, display_step: 9, muted: false });
+        assert!((mixer.0 - 0.45).abs() < 1e-4);
+        assert_eq!(state.muted_step_for(&usb), None);
     }
 }

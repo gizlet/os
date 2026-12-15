@@ -30,6 +30,8 @@ pub use gizlet_launcher::usb::UsbDevice;
 pub use gizlet_launcher::usb_audio::UsbAudioCard;
 pub use load::{Load, LoadMeter};
 
+use gizlet_launcher::device_levels::{LevelPersister, SavedVolume};
+use gizlet_launcher::BgWriter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -432,6 +434,8 @@ enum FastCmd {
     /// Re-reads hardware backlight and volume into `SharedLevels` so external
     /// changes (volume keys, SSH `amixer`, sysfs) never stay stale.
     RefreshLevels,
+    /// Barrier that flushes `BgWriter` after all preceding fast commands finish.
+    Flush(Sender<()>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -530,6 +534,7 @@ pub struct System {
     dispatch: Dispatch,
     rx: Receiver<WorkerEvent>,
     ops: Arc<Mutex<OpTracker>>,
+    fast_dirty: AtomicBool,
 }
 
 impl System {
@@ -542,24 +547,46 @@ impl System {
                 dispatch: Dispatch::Test(tx),
                 rx,
                 ops: Arc::new(Mutex::new(OpTracker::default())),
+                fast_dirty: AtomicBool::new(false),
             },
             requests,
         )
     }
 
     /// Detects devices on the initialization worker and starts both fast and slow workers. `storage_root` is the folder whose disk is reported.
-    pub fn start(storage_root: PathBuf) -> System {
-        Self::start_with_detector(Devices::detect, storage_root)
+    pub fn start(storage_root: PathBuf, bg_writer: Arc<BgWriter>) -> System {
+        Self::start_with_detector(Devices::detect, storage_root, Some(bg_writer), None)
     }
 
     #[cfg(test)]
     fn start_with_devices(devices: Devices, storage_root: PathBuf) -> System {
-        Self::start_with_detector(move || devices, storage_root)
+        Self::start_with_detector(move || devices, storage_root, None, None)
+    }
+
+    #[cfg(test)]
+    fn start_with_devices_and_persister(
+        devices: Devices,
+        storage_root: PathBuf,
+        bg_writer: Arc<BgWriter>,
+        persister: LevelPersister,
+    ) -> System {
+        Self::start_with_detector(move || devices, storage_root, Some(bg_writer), Some(persister))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_fake_with_persister(
+        storage_root: PathBuf,
+        bg_writer: Arc<BgWriter>,
+        persister: LevelPersister,
+    ) -> System {
+        Self::start_with_devices_and_persister(fake::devices(), storage_root, bg_writer, persister)
     }
 
     fn start_with_detector(
         detect: impl FnOnce() -> Devices + Send + 'static,
         storage_root: PathBuf,
+        bg_writer: Option<Arc<BgWriter>>,
+        persister_override: Option<LevelPersister>,
     ) -> System {
         let (fast_tx, fast_rx) = mpsc::channel::<FastCmd>();
         let (slow_tx, slow_rx) = mpsc::channel::<SlowEnvelope>();
@@ -572,6 +599,8 @@ impl System {
                 start_workers_tagged(
                     detect(),
                     storage_root,
+                    bg_writer,
+                    persister_override,
                     fast_rx,
                     slow_rx,
                     fast_tx_for_slow,
@@ -583,6 +612,7 @@ impl System {
             dispatch: Dispatch::Dual { fast: fast_tx, slow: slow_tx },
             rx: ev_rx,
             ops,
+            fast_dirty: AtomicBool::new(false),
         }
     }
 
@@ -594,9 +624,11 @@ impl System {
             }
             Dispatch::Dual { fast, slow } => match request {
                 Request::SetBrightness(v) => {
+                    self.fast_dirty.store(true, Ordering::Release);
                     let _ = fast.send(FastCmd::SetBrightness(v));
                 }
                 Request::SetVolume(v) => {
+                    self.fast_dirty.store(true, Ordering::Release);
                     let _ = fast.send(FastCmd::SetVolume(v));
                 }
                 Request::Power(action) => {
@@ -626,6 +658,21 @@ impl System {
                     });
                 }
             },
+        }
+    }
+
+    /// Waits for any queued brightness/volume commands in `system-fast` to be
+    /// applied and flushed through `BgWriter`. Returns immediately when no
+    /// level commands were sent since the last flush.
+    pub fn flush_fast(&self, timeout: Duration) {
+        if !self.fast_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if let Dispatch::Dual { fast, .. } = &self.dispatch {
+            let (tx, rx) = mpsc::channel();
+            if fast.send(FastCmd::Flush(tx)).is_ok() {
+                let _ = rx.recv_timeout(timeout);
+            }
         }
     }
 
@@ -913,7 +960,7 @@ fn start_workers_with_cancel(
             }
         }
     });
-    start_workers_tagged(dev, storage_root, fast_rx, env_rx, fast_tx, wev_tx);
+    start_workers_tagged(dev, storage_root, None, None, fast_rx, env_rx, fast_tx, wev_tx);
     let _ = req_bridge.join();
     let _ = ev_bridge.join();
 }
@@ -921,6 +968,8 @@ fn start_workers_with_cancel(
 fn start_workers_tagged(
     mut dev: Devices,
     storage_root: PathBuf,
+    bg_writer: Option<Arc<BgWriter>>,
+    persister_override: Option<LevelPersister>,
     fast_rx: Receiver<FastCmd>,
     slow_rx: Receiver<SlowEnvelope>,
     fast_tx: Sender<FastCmd>,
@@ -929,6 +978,15 @@ fn start_workers_tagged(
     let initial_brightness = level(&mut dev.backlight);
     let initial_volume = level(&mut dev.volume);
     let power_actions = dev.power.as_ref().map(|p| p.actions()).unwrap_or_default();
+    let persister = persister_override.or_else(|| {
+        if cfg!(all(target_os = "linux", feature = "gizlet-os")) && !dev.simulated {
+            bg_writer
+                .as_ref()
+                .map(|w| LevelPersister::new(storage_root.clone(), Arc::clone(w)))
+        } else {
+            None
+        }
+    });
     let levels = Arc::new(Mutex::new(SharedLevels {
         brightness: initial_brightness,
         volume: initial_volume,
@@ -956,12 +1014,29 @@ fn start_workers_tagged(
     let fast_ev = ev_tx.clone();
     let _ = std::thread::Builder::new()
         .name("system-fast".into())
-        .spawn(move || fast_worker(fast_dev, fast_rx, fast_levels, fast_ev));
+        .spawn(move || fast_worker(fast_dev, bg_writer, persister, fast_rx, fast_levels, fast_ev));
     slow_worker(slow_dev, storage_root, slow_rx, fast_tx, levels, ev_tx);
+}
+
+fn persist_active_volume(persister: &LevelPersister, value: f32) {
+    let vol = SavedVolume::from_fraction(value, false);
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    {
+        if gizlet_launcher::bluetooth::active_routed_pcm().is_some() {
+            return;
+        }
+        if let gizlet_launcher::audio_route::Route::Usb(usb) = gizlet_launcher::audio_route::read_file() {
+            persister.save_usb_volume(&usb.usbid, vol);
+            return;
+        }
+    }
+    persister.save_onboard_volume(vol);
 }
 
 fn fast_worker(
     mut dev: FastDevices,
+    bg_writer: Option<Arc<BgWriter>>,
+    persister: Option<LevelPersister>,
     rx: Receiver<FastCmd>,
     levels: Arc<Mutex<SharedLevels>>,
     tx: Sender<WorkerEvent>,
@@ -985,7 +1060,16 @@ fn fast_worker(
             match cmd {
                 FastCmd::SetBrightness(v) if Some(i) == last_brightness => {
                     let v = v.clamp(0.0, 1.0);
-                    let err = dev.backlight.as_mut().ok().and_then(|l| l.set(v).err());
+                    let set_res = match dev.backlight.as_mut() {
+                        Ok(l) => Some(l.set(v)),
+                        Err(_) => None,
+                    };
+                    if matches!(set_res, Some(Ok(()))) {
+                        if let Some(p) = &persister {
+                            p.save_brightness(v);
+                        }
+                    }
+                    let err = set_res.and_then(Result::err);
                     let actual = level(&mut dev.backlight);
                     let report = if err.is_none() { actual.clone().or(Ok(v)) } else { actual };
                     {
@@ -1007,6 +1091,11 @@ fn fast_worker(
                         Ok(l) => Some(l.set(v)),
                         Err(_) => None,
                     };
+                    if matches!(set_res, Some(Ok(()))) {
+                        if let Some(p) = &persister {
+                            persist_active_volume(p, v);
+                        }
+                    }
                     let actual = level(&mut dev.volume);
                     let report = match &set_res {
                         Some(Ok(())) => actual.clone().or(Ok(v)),
@@ -1067,7 +1156,18 @@ fn fast_worker(
                         return;
                     }
                 }
+                FastCmd::Flush(done) => {
+                    if let Some(w) = &bg_writer {
+                        w.flush();
+                    }
+                    let _ = done.send(());
+                }
                 FastCmd::Power(action) => {
+                    if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
+                        if let Some(w) = &bg_writer {
+                            w.flush();
+                        }
+                    }
                     let failed = match dev.power.as_mut() {
                         Some(p) => p.run(action).err(),
                         None => Some("power control is unavailable".into()),
@@ -1700,10 +1800,66 @@ mod tests {
                 fake::devices()
             },
             std::env::temp_dir(),
+            None,
+            None,
         );
         // Caller reaches here BEFORE `detect()` finishes, proving UI startup is unblocked.
         started.wait();
         release.wait();
         drop(sys);
+    }
+
+    #[test]
+    fn fast_worker_persists_levels_and_flushes_before_reboot() {
+        struct RecordingPower {
+            prefix: PathBuf,
+            saw_persisted_on_reboot: Arc<AtomicBool>,
+            done: Arc<std::sync::Barrier>,
+        }
+        impl Power for RecordingPower {
+            fn actions(&self) -> Vec<PowerAction> {
+                vec![PowerAction::Reboot, PowerAction::PowerOff]
+            }
+            fn run(&mut self, action: PowerAction) -> Result<(), String> {
+                if action == PowerAction::Reboot {
+                    let b = gizlet_launcher::device_levels::load_brightness(&self.prefix);
+                    let v = gizlet_launcher::device_levels::AudioVolumeStore::load(&self.prefix).onboard;
+                    let ok = b == Some(35) && v == Some(SavedVolume::new(40, false));
+                    self.saw_persisted_on_reboot.store(ok, Ordering::Release);
+                    self.done.wait();
+                }
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("gizlet-sys-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saw = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(std::sync::Barrier::new(2));
+
+        let mut dev = fake::devices();
+        dev.power = Some(Box::new(RecordingPower {
+            prefix: dir.clone(),
+            saw_persisted_on_reboot: Arc::clone(&saw),
+            done: Arc::clone(&done),
+        }));
+
+        let writer = Arc::new(BgWriter::start());
+        let persister = LevelPersister::with_stamps(
+            dir.clone(),
+            Arc::clone(&writer),
+            dir.join("b.restored"),
+            dir.join("v.restored"),
+        );
+        let sys = System::start_with_devices_and_persister(dev, dir.clone(), writer, persister);
+        sys.send(Request::SetBrightness(0.35));
+        sys.send(Request::SetVolume(0.40));
+        sys.send(Request::Power(PowerAction::Reboot));
+        done.wait();
+
+        assert!(saw.load(Ordering::Acquire), "brightness and volume must be flushed to disk before reboot");
+        drop(sys);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
