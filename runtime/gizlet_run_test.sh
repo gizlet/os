@@ -17,7 +17,7 @@ if [ "${g31_dev:-no}" = yes ]; then
     test "$__EGL_VENDOR_LIBRARY_FILENAMES" = "$expected/share/glvnd/egl_vendor.d/50_g31.json"
     test "$__EGL_VENDOR_LIBRARY_DIRS" = "$expected/share/glvnd/egl_vendor.d"
     test "$VK_DRIVER_FILES" = "$expected/share/vulkan/icd.d/g31_icd.json"
-    test "$__GLX_VENDOR_LIBRARY_NAME" = g31
+    test -z "${__GLX_VENDOR_LIBRARY_NAME-}"
     test -z "${GBM_BACKENDS_PATH-}${LIBGL_DRIVERS_PATH-}${DRIRC_CONFIGDIR-}"
     test -z "${VK_ICD_FILENAMES-}${VK_ADD_DRIVER_FILES-}${MESA_SHADER_CACHE_DIR-}"
     exit 0

@@ -178,7 +178,7 @@ int main(int argc, char **argv) {
     unsetenv("GBM_BACKENDS_PATH");
     unsetenv("DRIRC_CONFIGDIR");
     unsetenv("MESA_SHADER_CACHE_DIR");
-    set_joined("__GLX_VENDOR_LIBRARY_NAME", "", "g31");
+    unsetenv("__GLX_VENDOR_LIBRARY_NAME");
     set_joined("__EGL_VENDOR_LIBRARY_FILENAMES", runtime, "/share/glvnd/egl_vendor.d/50_g31.json");
     set_joined("VK_DRIVER_FILES", runtime, "/share/vulkan/icd.d/g31_icd.json");
 #else
