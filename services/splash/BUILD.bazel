@@ -1,3 +1,7 @@
+# Its C tests run on the computer running Bazel, so they build only for a
+# platform of that computer's kind: under --config=rk3326 on AArch64 Linux, as
+# in CI, but not on a Mac, where the release_tests suite skips them.
+load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_cc//cc:defs.bzl", "cc_test")
 load("//devops/bazel/debian:defs.bzl", "debian_cc_binary")
 
@@ -37,6 +41,7 @@ cc_test(
         "timeline.h",
     ],
     linkopts = ["-lm"],
+    target_compatible_with = HOST_CONSTRAINTS,
 )
 
 # The beats, sheen, bar and handoff over time (timeline.h), on the computer
@@ -48,4 +53,5 @@ cc_test(
         "timeline_test.c",
     ],
     linkopts = ["-lm"],
+    target_compatible_with = HOST_CONSTRAINTS,
 )

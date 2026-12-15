@@ -70,3 +70,42 @@ gizlet_soc_image(
     diag_parser_test = _SOC + "boot/diag_parser_test.sh",
     diag_patch = _SOC + "boot/gizlet_diag.patch",
 )
+
+# Every test of the RK3326 card and what it ships: the card image and its
+# boot, OTA, print and inbox runs in QEMU, the Launcher's own tests, Runtime
+# 1's (its G31 driver and Mesa's glthread among them), the boot splash, the
+# power service and the scripts that flash and release it. Build runs them on
+# every pull request and on main, and both release workflows before they
+# publish: all three call this suite rather than listing tests, so add a test
+# here, by label; tests tagged manual run too when listed. Run it as they do,
+# on AArch64 Linux with --local_test_jobs=1: QEMU guests running side by side
+# on a hosted runner's four cores miss their waits.
+test_suite(
+    name = "release_tests",
+    tests = [
+        ":boot_test",
+        ":image_test",
+        ":inbox_test",
+        ":ota_test",
+        ":print_test",
+        ":rootfs_test",
+        "//devops/bazel/soc:runner_test",
+        "//devops/scripts:flash_test",
+        "//devops/scripts:release_test",
+        "//launcher:cargo_test",
+        "//runtime:g31_image_test",
+        "//runtime:g31_runtime_test",
+        "//runtime:gizlet_app_test",
+        "//runtime:gizlet_run_test",
+        "//runtime:miniaudio_alsa_resume_test",
+        "//services/power:critical_test",
+        "//services/power:idle_test",
+        "//services/power:lease_test",
+        "//services/splash:render_test",
+        "//services/splash:timeline_test",
+        "//soc/rockchip/rk3326:diag_parser_test",
+        "//soc/rockchip/rk3326:storage_test",
+        "//third_party/mesa:glthread_test",
+    ],
+)
+

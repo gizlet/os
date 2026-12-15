@@ -270,14 +270,11 @@ args = ["-Xmx256m"]
 # 构建 RK3326 TF1 镜像 -> bazel-bin/targets/sd_image/soc/rockchip/rk3326/gizlet-os-rk3326.img
 bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
 
-# 运行镜像、rootfs、QEMU 启动、OTA、打印与收件箱测试
-bazel test --config=rk3326 --test_output=errors \
-  //targets/sd_image/soc/rockchip/rk3326:image_test \
-  //targets/sd_image/soc/rockchip/rk3326:rootfs_test \
-  //targets/sd_image/soc/rockchip/rk3326:boot_test \
-  //targets/sd_image/soc/rockchip/rk3326:ota_test \
-  //targets/sd_image/soc/rockchip/rk3326:print_test \
-  //targets/sd_image/soc/rockchip/rk3326:inbox_test
+# 运行 CI 与发布运行的全部测试：镜像、rootfs、QEMU 启动、OTA、打印与收件箱，
+# 启动器单元测试、Runtime 1、开机动画、电源服务与脚本。
+# 在 Mac 上，--config=rk3326 下会跳过在本机运行的 C 测试；不加该配置即可运行它们。
+bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
+  //targets/sd_image/soc/rockchip/rk3326:release_tests
 ```
 
 ## CI、发布与许可证

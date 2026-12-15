@@ -1,3 +1,7 @@
+# Its C tests run on the computer running Bazel, so they build only for a
+# platform of that computer's kind: under --config=rk3326 on AArch64 Linux, as
+# in CI, but not on a Mac, where the release_tests suite skips them.
+load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_cc//cc:defs.bzl", "cc_test")
 load("//devops/bazel/debian:defs.bzl", "debian_cc_binary")
 
@@ -35,6 +39,7 @@ cc_test(
         "idle.h",
         "idle_test.c",
     ],
+    target_compatible_with = HOST_CONSTRAINTS,
 )
 
 # What apps ask through the socket (lease.h), on the computer running Bazel.
@@ -44,6 +49,7 @@ cc_test(
         "lease.h",
         "lease_test.c",
     ],
+    target_compatible_with = HOST_CONSTRAINTS,
 )
 
 # Critical-battery graceful poweroff state machine (critical.h), on the host.
@@ -53,4 +59,5 @@ cc_test(
         "critical.h",
         "critical_test.c",
     ],
+    target_compatible_with = HOST_CONSTRAINTS,
 )

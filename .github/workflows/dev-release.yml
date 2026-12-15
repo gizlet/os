@@ -85,18 +85,11 @@ jobs:
       - name: Build, test and stage unsigned artifacts
         run: |
           soc=//targets/sd_image/soc/rockchip/rk3326
-          # The same tests as release.yml, one at a time: QEMU guests running
-          # side by side on the hosted runner's four cores are slowed past the
+          # The same suite as release.yml and CI, card tests included though a
+          # dev release ships no card, one at a time: QEMU guests running side
+          # by side on the hosted runner's four cores are slowed past the
           # tests' own waits.
-          bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
-            //runtime:gizlet_run_test //runtime:g31_runtime_test \
-            //runtime:g31_image_test //third_party/mesa:glthread_test \
-            //devops/bazel/soc:runner_test \
-            //soc/rockchip/rk3326:storage_test \
-            //soc/rockchip/rk3326:diag_parser_test \
-            "$soc:image_test" "$soc:rootfs_test" "$soc:boot_test" "$soc:ota_test" \
-            "$soc:print_test" "$soc:inbox_test" \
-            //devops/scripts:flash_test //devops/scripts:release_test
+          bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 "$soc:release_tests"
           # A system update only: no compressed card image.
           bazel build --config=rk3326 --define "gizlet_release_version=${DEV_TAG#v}" \
             //runtime:gizlet-runtime-1 //launcher:gizlet-launcher //launcher:gizlet-cli

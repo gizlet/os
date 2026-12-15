@@ -267,14 +267,12 @@ Install **Bazel 9.3.3** on an Apple Silicon Mac (no other build tools needed; Ba
 # Build the RK3326 TF1 image -> bazel-bin/targets/sd_image/soc/rockchip/rk3326/gizlet-os-rk3326.img
 bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
 
-# Run image, rootfs, QEMU boot, OTA, print, and inbox test suites
-bazel test --config=rk3326 --test_output=errors \
-  //targets/sd_image/soc/rockchip/rk3326:image_test \
-  //targets/sd_image/soc/rockchip/rk3326:rootfs_test \
-  //targets/sd_image/soc/rockchip/rk3326:boot_test \
-  //targets/sd_image/soc/rockchip/rk3326:ota_test \
-  //targets/sd_image/soc/rockchip/rk3326:print_test \
-  //targets/sd_image/soc/rockchip/rk3326:inbox_test
+# Run every test CI and the releases run: image, rootfs, QEMU boot, OTA, print and
+# inbox, the Launcher's unit tests, Runtime 1, the boot splash, power and scripts.
+# On a Mac the C tests that run on the host are skipped under --config=rk3326;
+# run them without it.
+bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
+  //targets/sd_image/soc/rockchip/rk3326:release_tests
 ```
 
 ## CI, Releases & License

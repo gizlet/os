@@ -122,35 +122,49 @@ jobs:
             printf 'common --repository_cache="%s/repository"\n' "$BAZEL_CACHE_DIR"
           } >> "$HOME/.bazelrc"
 
+      # This file runs from main, so a pull request from before
+      # targets/sd_image/soc/rockchip/rk3326:release_tests, which came with
+      # launcher/test_card.sh, runs the tests it had in the steps guarded by
+      # that file's absence. One from before the splash has no services/splash
+      # to test, and so on.
+
       # The boot splash's drawing and timeline, built for and run on the runner.
-      # This file runs from main, so a pull request from before the splash
-      # has no services/splash to test.
       - name: Test the boot splash
-        if: hashFiles('services/splash/BUILD.bazel') != ''
+        if: hashFiles('launcher/test_card.sh') == '' && hashFiles('services/splash/BUILD.bazel') != ''
         run: bazel test --test_output=errors //services/splash:render_test //services/splash:timeline_test
 
       - name: Test the power service
-        if: hashFiles('services/power/critical_test.c') != ''
+        if: hashFiles('launcher/test_card.sh') == '' && hashFiles('services/power/critical_test.c') != ''
         run: bazel test --test_output=errors //services/power:idle_test //services/power:lease_test //services/power:critical_test
 
       # Runtime 1's app client (gizlet_app.c), on the runner.
       - name: Test the Runtime's app client
-        if: hashFiles('runtime/gizlet_app_test.c') != ''
+        if: hashFiles('launcher/test_card.sh') == '' && hashFiles('runtime/gizlet_app_test.c') != ''
         run: bazel test --test_output=errors //runtime:gizlet_app_test
 
       # Runtime 1's patched miniaudio ALSA resume state machine, on the runner.
       - name: Test the Runtime's ALSA resume handling
-        if: hashFiles('runtime/miniaudio_alsa_resume_test.c') != ''
+        if: hashFiles('launcher/test_card.sh') == '' && hashFiles('runtime/miniaudio_alsa_resume_test.c') != ''
         run: bazel test --test_output=errors //runtime:miniaudio_alsa_resume_test
 
       - name: Build the system card image (SoC)
         if: hashFiles('soc/rockchip/rk3326/BUILD.bazel') != ''
         run: bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
 
-      - name: Test the image and boot it in QEMU (SoC)
-        if: hashFiles('soc/rockchip/rk3326/BUILD.bazel') != ''
+      # The tests both release workflows run before publishing: the card's in
+      # QEMU, the Launcher's own, Runtime 1's, the boot splash's, the power
+      # service's and the scripts' (see the suite). One at a time: QEMU guests
+      # running side by side miss their waits.
+      - name: Run the release tests (SoC)
+        if: hashFiles('launcher/test_card.sh') != ''
         run: >-
-          bazel test --config=rk3326 --test_output=errors
+          bazel test --config=rk3326 --test_output=errors --local_test_jobs=1
+          //targets/sd_image/soc/rockchip/rk3326:release_tests
+
+      - name: Test the image and boot it in QEMU (SoC)
+        if: hashFiles('launcher/test_card.sh') == '' && hashFiles('soc/rockchip/rk3326/BUILD.bazel') != ''
+        run: >-
+          bazel test --config=rk3326 --test_output=errors --local_test_jobs=1
           //runtime:gizlet_run_test //runtime:g31_runtime_test
           //runtime:g31_image_test //third_party/mesa:glthread_test
           //devops/bazel/soc:runner_test
@@ -173,7 +187,7 @@ jobs:
       - name: Test the image and boot it in QEMU (legacy R36)
         if: hashFiles('soc/rockchip/rk3326/BUILD.bazel') == ''
         run: >-
-          bazel test --config=r36 --test_output=errors
+          bazel test --config=r36 --test_output=errors --local_test_jobs=1
           //boards/gameconsole/r36:storage_test
           //devops/scripts:flash_test
           //targets/sd_image/gameconsole/r36:image_test
@@ -187,9 +201,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bazel-testlogs
-          path: |
-            bazel-testlogs/targets/sd_image/soc/*/*/*/test.log
-            bazel-testlogs/targets/sd_image/gameconsole/r36/*/test.log
+          path: bazel-testlogs/**/test.log
           if-no-files-found: ignore
           retention-days: 7
 
