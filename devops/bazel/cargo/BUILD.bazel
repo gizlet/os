@@ -1,1 +1,2 @@
-# Cargo builds in the build VM; see repositories.bzl.
+# Vendored Cargo crates for builds in the build VM; see repositories.bzl. The
+# Launcher's Cargo build is launcher/defs.bzl and launcher/build_card.sh.
