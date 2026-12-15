@@ -61,6 +61,7 @@ filegroup(
         "kernel/0008-regulator-fan53555-add-tcs4838.patch",
         "kernel/0009-cpufreq-sun50i-add-a133p-speedbin.patch",
         "kernel/0010-drm-imagination-a100-gpu-dfs.patch",
+        "kernel/0011-drm-imagination-support-spf-v1-macrotile.patch",
     ],
 )
 

@@ -71,11 +71,13 @@ for library in libgstadaptivedemux-1.0.so.0 libgsturidownloader-1.0.so.0 libgsti
 done
 cp "$standalone/$multiarch/gio/modules/libgiognutls.so" "$runtime/lib/gio/modules/"
 
-# Vulkan ICDs: PanVK for Mali GPUs, PowerVR Mesa for Rogue GPUs (A133), and Lavapipe for CPU fallback (QEMU).
+# Vulkan ICDs: PanVK and Lavapipe from Debian forky; PowerVR Mesa comes from
+# the Mesa 26.3.2 build below (which raises maxPerStageDescriptorUniformBuffers
+# to 13 so Zink exposes OpenGL ES 3.0 on PowerVR GE8300).
 # Rewrite library_path relative to share/vulkan/icd.d/ so the manifest resolves
 # identically at /data/device/runtime/1, /run/gizlet-ota-runtime, or inside app
 # mount namespaces (/run/gizlet-runtime).
-for icd in panfrost powervr_mesa lvp; do
+for icd in panfrost lvp; do
     so="libvulkan_${icd}.so"
     json="${icd}_icd.json"
     cp -a "$standalone/$multiarch/$so" "$runtime/lib/$so"
@@ -130,6 +132,11 @@ test -s "$runtime/lib/gbm/dri_gbm.so"
 test -s "$runtime/lib/dri/swrast_dri.so"
 
 test -s "$runtime/lib/libGLX_mesa.so.0"
+test -s "$runtime/lib/libvulkan_powervr_mesa.so"
+if grep -q '"library_path"[[:space:]]*:[[:space:]]*"/' "$runtime/share/vulkan/icd.d/"*.json; then
+    echo "absolute library_path remains in Vulkan ICD manifest" >&2
+    exit 1
+fi
 
 # Every library and plugin finds what it needs inside the runtime itself, with
 # zero shared-library fallback to the read-only trixie base.
@@ -146,7 +153,7 @@ for required in \
     libOpenGL.so.0 libGLdispatch.so.0 libopenal.so.1 libopenal.so \
     libasound.so.2 alsa-lib/libasound_module_pcm_bluealsa.so alsa-lib/libasound_module_ctl_bluealsa.so \
     libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 \
-    libvulkan.so.1 libvulkan_panfrost.so libvulkan_lvp.so \
+    libvulkan.so.1 libvulkan_panfrost.so libvulkan_powervr_mesa.so libvulkan_lvp.so \
     libraylib.so.600 libraylib.so.620 libSDL2-2.0.so.0 libpdfium.so; do
     [ -e "$runtime/lib/$required" ] || { echo "runtime lacks $required" >&2; exit 1; }
 done
@@ -159,10 +166,13 @@ done
 [ -s "$runtime/share/openal/hrtf/Default HRTF.mhr" ] || { echo "runtime lacks OpenAL HRTF" >&2; exit 1; }
 [ -f "$runtime/share/alsa/alsa.conf" ] || { echo "runtime lacks ALSA's alsa.conf" >&2; exit 1; }
 [ -f "$runtime/share/vulkan/icd.d/panfrost_icd.json" ] || { echo "runtime lacks panfrost_icd.json" >&2; exit 1; }
+[ -f "$runtime/share/vulkan/icd.d/powervr_mesa_icd.json" ] || { echo "runtime lacks powervr_mesa_icd.json" >&2; exit 1; }
 [ -f "$runtime/share/vulkan/icd.d/lvp_icd.json" ] || { echo "runtime lacks lvp_icd.json" >&2; exit 1; }
 ls "$runtime"/lib/dri/*panfrost* > /dev/null || { echo "runtime lacks Mesa's Panfrost driver" >&2; exit 1; }
-# kmsro joins a display-only KMS device (Rockchip's VOP) with the render-only GPU.
+# kmsro joins a display-only KMS device (Rockchip's VOP or Allwinner's DE) with the render-only GPU.
 [ -e "$runtime/lib/dri/rockchip_dri.so" ] || { echo "runtime lacks Mesa's rockchip (kmsro) driver" >&2; exit 1; }
+[ -e "$runtime/lib/dri/sun4i-drm_dri.so" ] || { echo "runtime lacks Mesa's sun4i-drm (kmsro) driver" >&2; exit 1; }
+[ -e "$runtime/lib/dri/zink_dri.so" ] || { echo "runtime lacks Mesa's zink driver" >&2; exit 1; }
 # Links must stay inside the image.
 absolute=$(find "$runtime" -type l -lname '/*')
 [ -z "$absolute" ] || { echo "absolute links: $absolute" >&2; exit 1; }

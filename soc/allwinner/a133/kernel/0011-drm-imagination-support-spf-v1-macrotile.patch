@@ -1,0 +1,58 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] drm/imagination: support SPF v1 macrotile layout in HWRT dataset
+
+PowerVR Series 8XE GPUs such as GE8300 (BVNC 22.102.54.38 on Allwinner
+A133) implement Simple Parameter Format version 1
+(simple_parameter_format_version == 1), which uses a single 1x1 macrotile
+covering the full render target at 1x1 tile granularity rather than SPF
+v2's 4x4 macrotiles with 2x2 tile groups.
+
+hwrt_init_common_fw_structure() currently warns on parameter_format != 2
+and programs the SPF v2 16-macrotile formula (DIV_ROUND_UP(num_tiles, 8)
+* 2), setting TE_MTILE1/2, mtile_stride and ISP_MTILE_SIZE to 1/4 width
+and 1/4 height of the render target. Handle parameter_format == 1 by
+configuring a single macrotile spanning (num_tiles_x, num_tiles_y) with
+tile_max = num_tiles - 1.
+
+--- a/drivers/gpu/drm/imagination/pvr_hwrt.c
++++ b/drivers/gpu/drm/imagination/pvr_hwrt.c
+@@ -254,20 +254,29 @@ hwrt_init_common_fw_structure(struct pvr_file *pvr_file,
+ 		if (WARN_ON(err))
+ 			return err;
+ 
+-		WARN_ON(parameter_format != 2);
+-
+-		/*
+-		 * Set up 16 macrotiles with a multiple of 2x2 tiles per macrotile, which is
+-		 * aligned to a tile group.
+-		 */
+-		info.mtile_x[0] = DIV_ROUND_UP(info.num_tiles_x, 8) * 2;
+-		info.mtile_y[0] = DIV_ROUND_UP(info.num_tiles_y, 8) * 2;
+ 		info.mtile_x[1] = 0;
+ 		info.mtile_y[1] = 0;
+ 		info.mtile_x[2] = 0;
+ 		info.mtile_y[2] = 0;
+-		info.tile_max_x = round_up(info.num_tiles_x, 2) - 1;
+-		info.tile_max_y = round_up(info.num_tiles_y, 2) - 1;
++
++		if (parameter_format == 2) {
++			/*
++			 * Set up 16 macrotiles with a multiple of 2x2 tiles per macrotile, which is
++			 * aligned to a tile group.
++			 */
++			info.mtile_x[0] = DIV_ROUND_UP(info.num_tiles_x, 8) * 2;
++			info.mtile_y[0] = DIV_ROUND_UP(info.num_tiles_y, 8) * 2;
++			info.tile_max_x = round_up(info.num_tiles_x, 2) - 1;
++			info.tile_max_y = round_up(info.num_tiles_y, 2) - 1;
++		} else {
++			WARN_ON(parameter_format != 1);
++
++			/* Set up a single 1x1 macrotile covering the entire render target. */
++			info.mtile_x[0] = info.num_tiles_x;
++			info.mtile_y[0] = info.num_tiles_y;
++			info.tile_max_x = info.num_tiles_x - 1;
++			info.tile_max_y = info.num_tiles_y - 1;
++		}
+ 	} else {
+ 		/* Set up 16 macrotiles with a multiple of 4x4 tiles per macrotile. */
+ 		info.mtile_x[0] = round_up(DIV_ROUND_UP(info.num_tiles_x, 4), 4);

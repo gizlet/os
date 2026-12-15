@@ -20,6 +20,15 @@ for patch in /in/patches/*.patch; do
     patch -d src -p1 --batch --forward --fuzz=0 < "$patch"
 done
 test "$index" -eq 19
+pvr_index=0
+for patch in /in/powervr_patches/*.patch; do
+    pvr_index=$((pvr_index + 1))
+    file=${patch##*/}
+    test "${file%%-*}" = "$(printf '%03d' "$pvr_index")"
+    echo "Applying powervr/$file"
+    patch -d src -p1 --batch --forward --fuzz=0 < "$patch"
+done
+test "$pvr_index" -eq 1
 options="-Db_pgo=$2"
 if [ "$2" = generate ]; then
     export CFLAGS="$CFLAGS -fprofile-update=atomic"
@@ -42,7 +51,7 @@ datadir=/data/device/runtime/1/share
 meson setup build src $options --prefix=/usr --libdir=lib --datadir="$datadir" --buildtype=release \
     -Dxmlconfig=enabled -Doptimization=3 -Db_ndebug=true -Dplatforms=x11,wayland -Degl-native-platform=x11 \
     -Degl=enabled -Dgbm=enabled -Dglvnd=enabled -Dglx=dri -Dxlib-lease=disabled \
-    -Dgallium-drivers=panfrost,llvmpipe,softpipe,zink -Dvulkan-drivers= -Dllvm=enabled \
+    -Dgallium-drivers=panfrost,llvmpipe,softpipe,zink -Dvulkan-drivers=imagination -Dllvm=enabled \
     -Dvalgrind=disabled -Dvideo-codecs= \
     -Dgallium-va=disabled -Dopengl=true -Dgles1=enabled -Dgles2=enabled \
     -Dbuild-tests=false -Dteflon=false > configure.log 2>&1 || {
@@ -85,8 +94,8 @@ ninja -C build -j6 > compile.log 2>&1 || {
 }
 DESTDIR=/tmp/install meson install --no-rebuild -C build --strip
 cd /tmp/install/usr/lib
-mkdir -p /tmp/driver/lib/gbm /tmp/driver/lib/dri /tmp/driver/share/drirc.d /tmp/driver/share/doc/mesa-g31
-for so in libEGL_mesa.so.0 libGLX_mesa.so.0 libgbm.so.1 libgallium-26.3.2.so gbm/dri_gbm.so dri/libdril_dri.so; do
+mkdir -p /tmp/driver/lib/gbm /tmp/driver/lib/dri /tmp/driver/share/drirc.d /tmp/driver/share/vulkan/icd.d /tmp/driver/share/doc/mesa-g31
+for so in libEGL_mesa.so.0 libGLX_mesa.so.0 libgbm.so.1 libgallium-26.3.2.so libvulkan_powervr_mesa.so gbm/dri_gbm.so dri/libdril_dri.so; do
     install -m 0644 "$so" "/tmp/driver/lib/$so"
 done
 # Keep Mesa's aliases, including KMS render-only display controllers.
@@ -94,6 +103,19 @@ for alias in dri/*_dri.so; do
     [ "$alias" = dri/libdril_dri.so ] && continue
     ln -s libdril_dri.so "/tmp/driver/lib/$alias"
 done
+pvr_icd=""
+for candidate in "/tmp/install$datadir/vulkan/icd.d"/powervr_mesa_icd*.json; do
+    [ -f "$candidate" ] || continue
+    [ -z "$pvr_icd" ] || { echo "multiple PowerVR ICD manifests: $pvr_icd $candidate" >&2; exit 1; }
+    pvr_icd=$candidate
+done
+[ -n "$pvr_icd" ] || { echo "missing PowerVR ICD manifest in /tmp/install$datadir/vulkan/icd.d" >&2; exit 1; }
+sed 's#"library_path"[[:space:]]*:[[:space:]]*"\([^"]*/\)\{0,1\}\(libvulkan_[^"]*\)"#"library_path": "../../../lib/\2"#' \
+    "$pvr_icd" > /tmp/driver/share/vulkan/icd.d/powervr_mesa_icd.json
+grep -q '"library_path": "../../../lib/libvulkan_powervr_mesa.so"' /tmp/driver/share/vulkan/icd.d/powervr_mesa_icd.json || {
+    echo "failed to rewrite library_path in powervr_mesa_icd.json" >&2
+    exit 1
+}
 install -m 0644 "/tmp/install$datadir/drirc.d/"*.conf /in/01-zenith-panfrost.conf /tmp/driver/share/drirc.d/
 install -m 0644 /in/CREDITS.md /tmp/src/docs/license.rst /tmp/src/licenses/MIT /tmp/driver/share/doc/mesa-g31/
 cd /tmp/driver
