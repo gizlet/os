@@ -5,12 +5,15 @@
 // the R36S reports Mali-G31 (Panfrost). Without one, as in QEMU, EGL's
 // surfaceless platform falls back to llvmpipe on the CPU. The libraries are
 // opened at run time, so this builds without EGL or GLES headers.
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef void *EGLDisplay;
 typedef void *EGLConfig;
@@ -66,7 +69,108 @@ static int render_node(char *path, size_t size) {
     return fd;
 }
 
-int main(void) {
+#ifdef GIZLET_G31_DEV
+#include "g31_probe.h"
+static int draw_and_check(void *gles) {
+    unsigned (*CreateShader)(unsigned)=symbol(gles,"glCreateShader");
+    void (*ShaderSource)(unsigned,int,const char *const *,const int*)=symbol(gles,"glShaderSource");
+    void (*CompileShader)(unsigned)=symbol(gles,"glCompileShader");
+    void (*GetShaderiv)(unsigned,unsigned,int*)=symbol(gles,"glGetShaderiv");
+    unsigned (*CreateProgram)(void)=symbol(gles,"glCreateProgram");
+    void (*AttachShader)(unsigned,unsigned)=symbol(gles,"glAttachShader");
+    void (*LinkProgram)(unsigned)=symbol(gles,"glLinkProgram");
+    void (*GetProgramiv)(unsigned,unsigned,int*)=symbol(gles,"glGetProgramiv");
+    void (*UseProgram)(unsigned)=symbol(gles,"glUseProgram");
+    void (*GenBuffers)(int,unsigned*)=symbol(gles,"glGenBuffers");
+    void (*BindBuffer)(unsigned,unsigned)=symbol(gles,"glBindBuffer");
+    void (*BufferData)(unsigned,intptr_t,const void*,unsigned)=symbol(gles,"glBufferData");
+    void (*VertexAttribPointer)(unsigned,int,unsigned,unsigned char,int,const void*)=symbol(gles,"glVertexAttribPointer");
+    void (*EnableVertexAttribArray)(unsigned)=symbol(gles,"glEnableVertexAttribArray");
+    void (*DrawArrays)(unsigned,int,int)=symbol(gles,"glDrawArrays");
+    void (*Viewport)(int,int,int,int)=symbol(gles,"glViewport");
+    void (*Scissor)(int,int,int,int)=symbol(gles,"glScissor");
+    void (*Enable)(unsigned)=symbol(gles,"glEnable");
+    void (*ClearColor)(float,float,float,float)=symbol(gles,"glClearColor");
+    void (*Clear)(unsigned)=symbol(gles,"glClear");
+    void (*ReadPixels)(int,int,int,int,unsigned,unsigned,void*)=symbol(gles,"glReadPixels");
+    unsigned (*Error)(void)=symbol(gles,"glGetError");
+    void (*DeleteShader)(unsigned)=symbol(gles,"glDeleteShader");
+    void (*DeleteProgram)(unsigned)=symbol(gles,"glDeleteProgram");
+    void (*DeleteBuffers)(int,const unsigned*)=symbol(gles,"glDeleteBuffers");
+    if (missing || Error()) return 0;
+    const char *source[]={
+        "#version 300 es\nlayout(location=0) in vec2 p; void main(){gl_Position=vec4(p,0.0,1.0);}",
+        "#version 300 es\nprecision highp float; layout(location=0) out vec4 c; void main(){c=vec4(1.0,0.0,0.0,1.0);}"
+    };
+    unsigned program=CreateProgram();
+    if (!program) return 0;
+    for (int i=0;i<2;i++){
+        int built=0;
+        unsigned shader=CreateShader(i?0x8b30:0x8b31);
+        ShaderSource(shader,1,&source[i],NULL);
+        CompileShader(shader);
+        GetShaderiv(shader,0x8b81,&built);
+        if (!built) return 0;
+        AttachShader(program,shader);
+        DeleteShader(shader);
+    }
+    LinkProgram(program);
+    int linked=0;
+    GetProgramiv(program,0x8b82,&linked);
+    if (!linked) return 0;
+    UseProgram(program);
+    static const float quad[]={-1,-1, 1,-1, -1,1, 1,-1, 1,1, -1,1};
+    unsigned vbo=0;
+    GenBuffers(1,&vbo);
+    BindBuffer(0x8892,vbo);
+    BufferData(0x8892,sizeof quad,quad,0x88e4);
+    VertexAttribPointer(0,2,0x1406,0,0,NULL);
+    EnableVertexAttribArray(0);
+    Viewport(0,0,16,16);
+    ClearColor(0,0,1,1);
+    Clear(GL_COLOR_BUFFER_BIT);
+    Enable(0x0c11);
+    Scissor(2,3,7,5);
+    DrawArrays(4,0,6);
+    // Deleting names after the call must preserve the pending draw.
+    DeleteBuffers(1,&vbo);
+    UseProgram(0);
+    DeleteProgram(program);
+    unsigned char pixels[16*16][4];
+    memset(pixels,0x9a,sizeof(pixels));
+    ReadPixels(0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+    if (Error()) return 0;
+    for (int y=0;y<16;y++) for (int x=0;x<16;x++) {
+        const unsigned char *p=pixels[16*y+x];
+        int red=x>=2 && x<9 && y>=3 && y<8;
+        if (p[0]!=(red?255:0) || p[1] || p[2]!=(red?0:255) || p[3]!=255){
+            fprintf(stderr,"gizlet-gl-info: unexpected pixel at %d,%d\n",x,y);
+            return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
+int main(int argc, char **argv) {
+    int requested = argc >= 2 && strcmp(argv[1], "--g31-render") == 0;
+    int diagnostic = requested && argc == 3 && strcmp(argv[2], "--diagnostic") == 0;
+    if (argc != 1 && !(requested && (argc == 2 || diagnostic))) {
+        fputs("usage: gizlet-gl-info [--g31-render [--diagnostic]]\n",stderr);
+        return 2;
+    }
+#ifdef GIZLET_G31_DEV
+    char root[PATH_MAX];
+    if (requested) {
+        const char *setting = getenv("G31_DIAGNOSTIC");
+        if (diagnostic != (setting && !strcmp(setting,"1")) || !g31_payload(root)) {
+            fputs("gizlet-gl-info: G31 runtime or diagnostic mode mismatch\n", stderr);
+            return 2;
+        }
+    }
+#else
+    if (requested) return 2;
+#endif
     void *egl = dlopen("libEGL.so.1", RTLD_NOW);
     void *gles = egl ? dlopen("libGLESv2.so.2", RTLD_NOW) : NULL;
     void *gbm = gles ? dlopen("libgbm.so.1", RTLD_NOW) : NULL;
@@ -98,9 +202,14 @@ int main(void) {
 
     char node[300] = "";
     int fd = render_node(node, sizeof node);
+    if (requested && fd < 0) {
+        fputs("gizlet-gl-info: missing DRM render node\n",stderr);
+        return 2;
+    }
     EGLDisplay display;
+    void *device = NULL;
     if (fd >= 0) {
-        void *device = CreateDevice(fd);
+        device = CreateDevice(fd);
         printf("platform: gbm on %s\n", node);
         display = device ? GetPlatformDisplay(EGL_PLATFORM_GBM_KHR, device, NULL) : NULL;
     } else {
@@ -113,6 +222,7 @@ int main(void) {
     // platform has no window configs, while EGL asks for one by default.
     const EGLint config_attribs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, 0, EGL_NONE};
     const EGLint context_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    const EGLint es32[] = {EGL_CONTEXT_CLIENT_VERSION, 3, 0x30fb, 2, EGL_NONE};
     if (!display) {
         fprintf(stderr, "gizlet-gl-info: no EGL display (0x%x)\n", GetError());
         return 1;
@@ -127,13 +237,26 @@ int main(void) {
     }
     // Without a matching config, Mesa still makes a context (EGL_KHR_no_config_context).
     if (!ChooseConfig(display, config_attribs, &config, 1, &count) || count < 1) config = NULL;
-    EGLContext context = CreateContext(display, config, NULL, context_attribs);
+    EGLContext context = CreateContext(display, config, NULL,
+        (requested && !diagnostic) ? es32 : context_attribs);
     if (!context || !MakeCurrent(display, NULL, NULL, context)) {
         fprintf(stderr, "gizlet-gl-info: no OpenGL ES 3.0 context (0x%x)\n", GetError());
         return 1;
     }
-    printf("egl: %d.%d\nvendor: %s\nrenderer: %s\nversion: %s\n", major, minor, GetString(GL_VENDOR),
-           GetString(GL_RENDERER), GetString(GL_VERSION));
+    const char *vendor=GetString(GL_VENDOR), *renderer=GetString(GL_RENDERER);
+    const char *version=diagnostic?"unqualified":GetString(GL_VERSION);
+    if (!vendor || !renderer || !version) return 2;
+    printf("egl: %d.%d\nvendor: %s\nrenderer: %s\nversion: %s\n",
+           major,minor,vendor,renderer,version);
+#ifdef GIZLET_G31_DEV
+    const char *const required[] = {
+        "libEGL.so.1","libGLESv2.so.2","libGLdispatch.so.0","libEGL_g31.so.0",
+        "libgbm.so.1","libg31_core.so.1"
+    };
+    if (requested && (strcmp(vendor,"Gizlet") || strcmp(renderer,"Mali-G31 (Gizlet G31)") ||
+        (!diagnostic && strncmp(version,"OpenGL ES 3.2",13)) ||
+        !g31_loaded(root,required,sizeof required / sizeof required[0]))) return 2;
+#endif
 
     unsigned texture = 0, framebuffer = 0;
     unsigned char pixel[4] = {0};
@@ -153,6 +276,24 @@ int main(void) {
     int ok = pixel[0] >= 63 && pixel[0] <= 65 && pixel[1] >= 127 && pixel[1] <= 129 && pixel[2] >= 190 &&
              pixel[2] <= 192;
     printf("render: %s (%u %u %u)\n", ok ? "ok" : "wrong", pixel[0], pixel[1], pixel[2]);
+#ifdef GIZLET_G31_DEV
+    if (requested) {
+        EGLBoolean (*DestroyContext)(EGLDisplay,EGLContext)=symbol(egl,"eglDestroyContext");
+        void (*DestroyDevice)(void *)=symbol(gbm,"gbm_device_destroy");
+        void (*DeleteTextures)(int,const unsigned *)=symbol(gles,"glDeleteTextures");
+        void (*DeleteFramebuffers)(int,const unsigned *)=symbol(gles,"glDeleteFramebuffers");
+        if (missing) return 2;
+        ok=ok && draw_and_check(gles) && g31_loaded(root,required,sizeof required / sizeof required[0]);
+        DeleteFramebuffers(1,&framebuffer);
+        DeleteTextures(1,&texture);
+        if (!MakeCurrent(display,NULL,NULL,NULL) || !DestroyContext(display,context)) ok=0;
+        if (!Terminate(display)) ok=0;
+        DestroyDevice(device);
+        close(fd);
+        if (ok) puts(diagnostic?"G31 diagnostic render readback: ok":"G31 render readback: ok");
+        return ok?0:1;
+    }
+#endif
     Terminate(display);
     return ok ? 0 : 1;
 }
