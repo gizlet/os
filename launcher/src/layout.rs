@@ -914,6 +914,12 @@ impl Drop for RunnerMounts {
                 }
             }
         }
+        // Closing a lock file releases its lock only once no process shares it, and a process
+        // another thread starts shares every file until it execs: unlock them first, so the
+        // runtimes are free as soon as this returns.
+        for lock in &self._locks {
+            let _ = lock.unlock();
+        }
     }
 }
 
@@ -1485,6 +1491,63 @@ mod tests {
         drop(mounts);
         assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-ok").is_ok());
         assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.dep-ok").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_mounts_free_the_runtimes_while_another_thread_starts_a_process() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+
+        let dir = temp("mounts-fork");
+        let lib = Library::new(dir.clone());
+        let runner_dir = lib.runtimes_dir().join("io.gizlet.runner-ok");
+        fs::create_dir_all(&runner_dir).unwrap();
+        fs::write(
+            runner_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3, "kind": "runtime", "id": "io.gizlet.runner-ok", "name": "R",
+                "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+                "entry": "bin/run", "rootfs": "runner.sqfs"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(runner_dir.join("runner.sqfs"), b"sqsh").unwrap();
+        let runner = lib.get("io.gizlet.runner-ok").unwrap();
+        let mounts = RunnerMounts::mount(&lib, &runner, &[], None, 998).unwrap();
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-ok").is_err(), "the mounts hold the runtime");
+
+        // Another thread starts a process, which shares every open file until it execs, the lock
+        // files among them. It says when it is there and execs only when the test tells it to.
+        let (mut test_end, process_end) = UnixStream::pair().unwrap();
+        let (test_fd, fd) = (test_end.as_raw_fd(), process_end.as_raw_fd());
+        let other = std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new("true");
+            // SAFETY: before it execs, the process only calls close(2), write(2) and read(2). It
+            // closes its copy of the test's end, so it stops waiting if the test goes away.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let mut byte = 0u8;
+                    libc::close(test_fd);
+                    if libc::write(fd, (&byte as *const u8).cast(), 1) != 1 || libc::read(fd, (&mut byte as *mut u8).cast(), 1) != 1 {
+                        return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
+                    }
+                    Ok(())
+                });
+            }
+            let status = cmd.status();
+            drop(process_end);
+            status
+        });
+        test_end.read_exact(&mut [0u8; 1]).unwrap();
+        drop(mounts);
+        let free = lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-ok").is_ok();
+        let _ = test_end.write_all(&[1]);
+        assert!(other.join().unwrap().unwrap().success());
+        assert!(free, "the runtime is free once the mounts are dropped");
         let _ = fs::remove_dir_all(&dir);
     }
 

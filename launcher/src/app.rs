@@ -8625,6 +8625,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(prefix);
     }
 
+    /// Ticks `app` until it holds the inbox as it is on disk now. Waiting for its own check to
+    /// end is not enough on Linux: the watcher also reads the inbox when inotify reports a change,
+    /// and a read made while the test was still writing can arrive after the check was asked for
+    /// and end it.
+    fn tick_inbox(app: &mut App, dt: f32) {
+        let want = inbox::state(&app.prefix);
+        app.update(&Input::default(), dt);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.inbox.state.as_ref() != Some(&want) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.update(&Input::default(), 0.0);
+        }
+        assert_eq!(app.inbox.state.as_ref(), Some(&want), "the Launcher did not read the inbox in time");
+    }
+
     #[test]
     fn home_shows_the_changes_from_a_computer_and_settings_lists_them() {
         let prefix = test_prefix("inbox");
@@ -8646,15 +8661,6 @@ mod tests {
         // gizlet-inbox.service runs beside the Launcher: Home shows how far it is.
         let apply = std::fs::File::create(boot.join("lock")).unwrap();
         apply.lock().unwrap();
-        fn tick_inbox(app: &mut App, dt: f32) {
-            app.update(&Input::default(), dt);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while app.inbox.work.is_some() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                app.update(&Input::default(), 0.0);
-            }
-            assert!(app.inbox.work.is_none(), "inbox worker did not finish in time");
-        }
 
         let mut app = App::with_prefix(prefix.clone(), None);
         tick_inbox(&mut app, 0.01);
@@ -8669,6 +8675,10 @@ mod tests {
         std::fs::write(dir.join(inbox::RESULTS), results(Some("2026-12-07T09:42:31Z"), vec![
             outcome("io.gizlet.live", "1.0.0", "done", None), outcome("io.gizlet.pixel", "0.2.0", "rejected", Some("tier"))])).unwrap();
         std::fs::remove_file(dir.join(inbox::PLAN)).unwrap();
+        // The apply ends. Unlike gizlet-inbox.service, this test holds the lock in the Launcher's own
+        // process, whose threads start processes that share the lock file until they exec and
+        // would keep it locked past `drop`: unlock it first.
+        apply.unlock().unwrap();
         drop(apply);
         tick_inbox(&mut app, 1.0);
         assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 1, failed: 1, waiting: 0, unstarred: 0 }));
@@ -8705,12 +8715,7 @@ mod tests {
             "results": [outcome("io.gizlet.live", Some("star")), outcome("io.gizlet.pixel", None)] }).to_string()).unwrap();
         std::fs::write(boot.join("applied"), "p-1\n").unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
-        app.update(&Input::default(), 0.01);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while app.inbox.work.is_some() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            app.update(&Input::default(), 0.0);
-        }
+        tick_inbox(&mut app, 0.01);
         // Both are installed; Home says one is not starred, as a warning.
         assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 2, failed: 0, waiting: 0, unstarred: 1 }));
         assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerUnstarred.fmt(app.lang(), &["2", "1"]), None, true)));
