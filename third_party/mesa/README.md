@@ -86,6 +86,17 @@ bazel test --config=rk3326 --define=gizlet_g31=1 //runtime:g31_image_test
 
 ## Validation and maintenance
 
-The no-op DRM test submits indexed draws, switches uniforms, checks GL errors and verifies the worker thread with and without overrides. The shim executes no GPU instructions and stays out of the runtime. On hardware, compare the same scene with matched clocks, temperature and display settings. Check reference images, frame-time percentiles, input latency, low-memory recovery, GPU faults and repeated exits. Include apps with shared contexts and large texture readbacks.
+The no-op DRM test submits indexed draws, switches uniforms, checks GL errors and verifies the worker thread with and without overrides. The shim executes no GPU instructions and stays out of the runtime.
+
+### Distinguishing GL dispatch from thermal throttling
+
+1. Use the same G31 runtime, executable, save, camera path, display mode and frame cap. Start a fresh process for each run. Alternate `mesa_glthread=false` and `mesa_glthread=true`, then repeat in reverse order at similar starting temperatures. Also check the default with the variable unset.
+2. Check `/proc/<pid>/maps` for the private Gallium library and `/proc/<pid>/task/*/comm` for the GL worker (`:gl0`). Sample CPU time on both the submitting thread and the worker. Moving work to a second thread can reduce submitter time without reducing total CPU work.
+3. Count changes of the primary KMS plane’s framebuffer ID in four-second windows. Divide total changes by total sampled seconds. Exclude the first partial interval of each window when computing frame-time percentiles. Report long intervals separately and mark loading or saving. Polling can miss rapid flips.
+4. Record CPU and GPU temperatures, cooling states, GPU frequency and the CPU policy ceiling. For each window, compute mean CPU MHz from `policy0/stats/time_in_state` deltas, weighting each frequency by its residency. A sampled ceiling only bounds the frequency at that instant. Leave the board’s governor and thermal limits in place.
+
+Compare full runs first, then check whether the result holds in overlapping frequency ranges. Similar mean clocks alone cannot account for scene complexity, GPU stalls or scheduling delays. Check reference images, input latency, low-memory recovery, GPU faults and repeated exits. Include apps with shared contexts and large texture readbacks.
+
+### Build maintenance
 
 Regenerate the isolated trixie build root lock with `python3 -I devops/bazel/debian/update_lock.py third_party/mesa/packages.json`. Keep the optional Mesa source pin aligned with the patch series and the Gallium filename checked by the launcher. The driver credits and Mesa license files are installed in `share/doc/mesa-g31` alongside Debian’s separate Mesa notices.
