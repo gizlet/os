@@ -262,7 +262,7 @@ impl Profiles {
         self.check_unique(name, Some(&profile.id))?;
         profile.name = name.into();
         let path = self.dir().join(&profile.id).join("profile.ini");
-        write_atomic(&path, &profile.render()).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::write_atomic(&path, profile.render().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(profile)
     }
 
@@ -298,7 +298,7 @@ impl Profiles {
 
     fn write_next(&self, id: &str) -> Result<(), String> {
         let path = self.boot_file();
-        write_atomic(&path, &format!("{id}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::write_atomic(&path, format!("{id}\n").as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(())
     }
 
@@ -363,10 +363,6 @@ pub fn restart() -> Result<(), String> {
     } else {
         Err(format!("systemctl reboot failed ({status})"))
     }
-}
-
-fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    crate::write_atomic(path, text.as_bytes())
 }
 
 /// [`ID_LEN`] random lowercase hexadecimal digits.
