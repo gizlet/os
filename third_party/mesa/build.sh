@@ -9,7 +9,17 @@ export CXXFLAGS="$CFLAGS"
 
 mkdir src
 tar -xJf /in/mesa.tar.xz --strip-components=1 -C src
-patch -d src -p1 --batch --fuzz=0 < /in/g31-batch.patch
+# Both G31 builds consume the original Zenith 001–019 series in lexical order.
+# Stop if a pin disappears, a number repeats, or a context no longer matches.
+index=0
+for patch in /in/patches/*.patch; do
+    index=$((index + 1))
+    file=${patch##*/}
+    test "${file%%-*}" = "$(printf '%03d' "$index")"
+    echo "Applying $file"
+    patch -d src -p1 --batch --forward --fuzz=0 < "$patch"
+done
+test "$index" -eq 19
 options=""
 case "$2" in
     image)
@@ -19,13 +29,7 @@ case "$2" in
         ;;
     o3)
         optimization=3
-        for patch in /in/patches/*.patch; do
-            echo "Applying ${patch##*/}"
-            patch -d src -p1 --batch --fuzz=0 < "$patch"
-        done
-        # Embed the app profiles in this private driver. The installed
-        # Debian stack and the system drirc directory stay unchanged.
-        options="-Dxmlconfig=disabled -Db_pgo=$3"
+        options="-Db_pgo=$3"
         if [ "$3" = generate ]; then
             export CFLAGS="$CFLAGS -fprofile-update=atomic"
             export CXXFLAGS="$CFLAGS"
@@ -33,9 +37,9 @@ case "$2" in
             export CFLAGS="$CFLAGS -fprofile-correction -Werror=coverage-mismatch"
             export CXXFLAGS="$CFLAGS"
         fi
-        # Mesa explicitly marks LTO unsupported. Require a separate opt-in.
+        # Keep LTO opt-in for benchmarking against the ordinary O3 build.
         if [ "$4" = 1 ]; then
-            options="$options -Db_lto=true -Db_lto_threads=3 -Dallow-broken-lto=true"
+            options="$options -Db_lto=true -Db_lto_threads=3"
         fi
         ;;
     *) echo "Unknown G31 build profile: $2" >&2; exit 1 ;;
@@ -43,7 +47,7 @@ esac
 # Only the fixed options above are split into Meson arguments.
 # shellcheck disable=SC2086
 meson setup build src $options --prefix=/usr --libdir=lib --buildtype=release \
-    -Doptimization="$optimization" -Db_ndebug=true -Dplatforms= -Degl-native-platform=surfaceless \
+    -Dxmlconfig=enabled -Doptimization="$optimization" -Db_ndebug=true -Dplatforms= -Degl-native-platform=surfaceless \
     -Degl=enabled -Dgbm=enabled -Dglvnd=enabled -Dglx=disabled \
     -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dllvm=enabled \
     -Ddraw-use-llvm=false -Dvalgrind=disabled -Dvideo-codecs= \
@@ -93,6 +97,11 @@ mkdir -p /tmp/driver/gbm
 for so in libEGL_mesa.so.0 libgbm.so.1 libgallium-*.so gbm/dri_gbm.so; do
     install -m 0644 "$so" "/tmp/driver/$so"
 done
+# Bundle only the settings and notices for this stack. The launcher sets
+# DRIRC_CONFIGDIR for the selected driver without changing system defaults.
+mkdir -p /tmp/driver/drirc.d /tmp/driver/notices
+install -m 0644 ../share/drirc.d/00-mesa-defaults.conf /in/01-zenith-panfrost.conf /tmp/driver/drirc.d/
+install -m 0644 /in/CREDITS.md /tmp/src/docs/license.rst /tmp/src/licenses/MIT /tmp/driver/notices/
 cd /tmp/driver
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
-    -cf "/out/$1" libEGL_mesa.so.0 libgbm.so.1 libgallium-*.so gbm/dri_gbm.so
+    -cf "/out/$1" drirc.d notices libEGL_mesa.so.0 libgbm.so.1 libgallium-*.so gbm/dri_gbm.so

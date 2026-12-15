@@ -119,10 +119,17 @@ if [ -f /in/g31.tar ]; then
     tar -xf /in/g31.tar -C "$dir"
     mv "$dir/gbm/dri_gbm.so" "$dir/"
     rmdir "$dir/gbm"
-    for so in libEGL_mesa.so.0 libgbm.so.1 libgallium-26.2.8.so dri_gbm.so; do
+    for so in libEGL_mesa.so.0 libgbm.so.1 libgallium-26.0.4.so dri_gbm.so; do
         test -s "$dir/$so"
     done
+    for conf in 00-mesa-defaults.conf 01-zenith-panfrost.conf; do
+        test -s "$dir/drirc.d/$conf"
+    done
     test -s "$runtime/share/doc/mesa-libgallium/copyright"
+    mv "$dir/notices" "$runtime/share/doc/mesa-g31"
+    for notice in CREDITS.md license.rst MIT; do
+        test -s "$runtime/share/doc/mesa-g31/$notice"
+    done
 fi
 
 # Every library and plugin finds what it needs inside the runtime itself, with

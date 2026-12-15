@@ -27,7 +27,8 @@ static bool is_writable_dir(const char *path) {
 static bool has_g31_driver(const char *runtime) {
     // Missing files could otherwise resolve against the normal library path.
     static const char *const files[] = {
-        "libEGL_mesa.so.0", "libgbm.so.1", "libgallium-26.2.8.so", "dri_gbm.so",
+        "libEGL_mesa.so.0", "libgbm.so.1", "libgallium-26.0.4.so", "dri_gbm.so",
+        "drirc.d/00-mesa-defaults.conf", "drirc.d/01-zenith-panfrost.conf",
     };
     char path[PATH_MAX + 64];
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
@@ -172,6 +173,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     set_joined("GBM_BACKENDS_PATH", runtime, g31 ? "/lib/g31" : "/lib/gbm");
+    if (g31) {
+        set_joined("DRIRC_CONFIGDIR", runtime, "/lib/g31/drirc.d");
+        // Zenith 005 can open a diagnostic file for truncation on GL sync.
+        unsetenv("R36_GLSYNC");
+    }
 
     const char *vk = getenv("VK_DRIVER_FILES");
     if (!vk || !vk[0]) {

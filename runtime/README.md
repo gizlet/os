@@ -60,7 +60,7 @@ This command accepts local images and requires a compatible runtime 1 build. Ins
 
 ## Optional Mali-G31 driver
 
-For direct GLES rendering tests on RK3326, the [optional Mesa build](../third_party/mesa/README.md) adds a private Panfrost stack. The expanded-card O3 runtime includes the full G31 patch series. The initial image has a separate compact profile. The standard build and graphics path remain the default.
+For direct GLES rendering tests on RK3326, the [optional Mesa build](../third_party/mesa/README.md) adds a private Panfrost stack. The expanded-card O3 build and the optional compact image both use Mesa 26.0.4 with the original Zenith patches and per-app GL settings. Use `GIZLET_PANFROST_G31=1` with `gizlet-run` to select it. The standard build and graphics path remain the default.
 
 ## Graphics probe
 

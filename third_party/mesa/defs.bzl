@@ -7,15 +7,16 @@ def _g31_driver_impl(ctx):
     inputs = {
         ctx.file._archive: "mesa.tar.xz",
         ctx.file._script: "build.sh",
-        ctx.file._patch: "g31-batch.patch",
+        ctx.file._app_profile: "01-zenith-panfrost.conf",
+        ctx.file._credits: "CREDITS.md",
     }
+    for patch in ctx.files.patches:
+        inputs[patch] = "patches/" + patch.basename
     pgo = "off"
     lto = "0"
     if ctx.attr.profile == "image":
         inputs[ctx.file._size_patch] = "g31-size.patch"
     else:
-        for patch in ctx.files.patches:
-            inputs[patch] = "patches/" + patch.basename
         pgo = ctx.var.get("gizlet_g31_pgo", "off")
         lto = ctx.var.get("gizlet_g31_lto", "0")
         if pgo not in ["off", "generate", "use"] or lto not in ["0", "1"]:
@@ -41,11 +42,12 @@ def _g31_driver_impl(ctx):
 g31_driver = rule(
     implementation = _g31_driver_impl,
     attrs = KRUN_ATTRS | {
-        "patches": attr.label_list(allow_files = [".patch"]),
+        "patches": attr.label_list(mandatory = True, allow_empty = False, allow_files = [".patch"]),
         "training": attr.label_list(allow_files = [".gcda"]),
         "profile": attr.string(mandatory = True, values = ["image", "o3"]),
-        "_archive": attr.label(default = Label("@mesa//:mesa-26.2.8.tar.xz"), allow_single_file = True),
-        "_patch": attr.label(default = Label(":patches/g31-batch.patch"), allow_single_file = True),
+        "_archive": attr.label(default = Label("@mesa//:mesa-26.0.4.tar.xz"), allow_single_file = True),
+        "_app_profile": attr.label(default = Label(":patches/zenith/01-zenith-panfrost.conf"), allow_single_file = True),
+        "_credits": attr.label(default = Label(":patches/zenith/CREDITS.md"), allow_single_file = True),
         "_size_patch": attr.label(default = Label(":patches/g31-size.patch"), allow_single_file = True),
         "_rootfs": attr.label(default = Label(":build_root"), allow_single_file = True, cfg = "exec"),
         "_script": attr.label(default = Label(":build.sh"), allow_single_file = True),
@@ -68,7 +70,7 @@ def _test_support_impl(ctx):
 mesa_test_support = rule(
     implementation = _test_support_impl,
     attrs = KRUN_ATTRS | {
-        "_archive": attr.label(default = Label("@mesa//:mesa-26.2.8.tar.xz"), allow_single_file = True),
+        "_archive": attr.label(default = Label("@mesa//:mesa-26.0.4.tar.xz"), allow_single_file = True),
         "_rootfs": attr.label(default = Label(":build_root"), allow_single_file = True, cfg = "exec"),
         "_script": attr.label(default = Label(":test_support.sh"), allow_single_file = True),
     },

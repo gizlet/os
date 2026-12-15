@@ -44,6 +44,8 @@ int main(int argc, char **argv) {
     assert(eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx));
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     assert(renderer && strstr(renderer, "Mali-G31") && strstr(renderer, "Panfrost"));
+    const char *version = (const char *)glGetString(GL_VERSION);
+    assert(version && strstr(version, "Mesa 26.0.4"));
 
     GLuint fbo, target, indices;
     glGenFramebuffers(1, &fbo);

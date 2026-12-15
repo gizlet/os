@@ -7,6 +7,9 @@ exports_files([
     "repositories.bzl",
 ])
 
+# Use the same vendored 001–019 OpenGL changes for both driver profiles.
+_ZENITH_PATCHES = glob(["patches/zenith/*.patch"], allow_empty = False)
+
 # Mesa 26 needs newer Meson and LLVM than the shared bookworm build root.
 debian_rootfs(
     name = "build_root",
@@ -17,6 +20,7 @@ debian_rootfs(
 
 g31_driver(
     name = "g31",
+    patches = _ZENITH_PATCHES,
     profile = "image",
     tags = ["manual"],
     visibility = ["//runtime:__pkg__"],
@@ -30,7 +34,7 @@ config_setting(
 # For expanded storage. The initial card image has no dependency on this target.
 g31_driver(
     name = "g31-o3",
-    patches = glob(["patches/zenith/*.patch"]),
+    patches = _ZENITH_PATCHES,
     profile = "o3",
     training = select({
         ":use_profile": glob(["pgo/src/**/*.gcda"], allow_empty = True),

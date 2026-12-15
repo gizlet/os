@@ -3,7 +3,8 @@
 set -euo pipefail
 image=$1
 unsquashfs -no-progress -d rt "$image" lib/g31 lib/gbm lib/dri/rockchip_dri.so lib/dri/libdril_dri.so bin/gizlet-run
-for so in libEGL_mesa.so.0 libgbm.so.1 libgallium-26.2.8.so dri_gbm.so; do
+for so in libEGL_mesa.so.0 libgbm.so.1 libgallium-26.0.4.so dri_gbm.so \
+    drirc.d/00-mesa-defaults.conf drirc.d/01-zenith-panfrost.conf; do
     test -s "rt/lib/g31/$so" || { echo "Missing $so. Build with --define=gizlet_g31=1" >&2; exit 1; }
 done
 test -s rt/lib/gbm/dri_gbm.so

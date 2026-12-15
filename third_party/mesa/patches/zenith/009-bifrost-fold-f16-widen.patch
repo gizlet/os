@@ -1,25 +1,40 @@
+diff -ruN a/pan_disk_cache.c b/pan_disk_cache.c
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
+@@ -165,6 +165,8 @@
+    driver_flags |= ((uint64_t)(midgard_debug | bifrost_debug) << 32);
+    if (getenv("PAN_OPT") && (strtoul(getenv("PAN_OPT"), NULL, 0) & 32))
+       driver_flags |= 1ull << 62;
++   if (getenv("PAN_OPT") && (strtoul(getenv("PAN_OPT"), NULL, 0) & 128))
++      driver_flags |= 1ull << 60;
+ 
+    screen->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+ #endif
+diff -ruN a/bi_opt_mod_props.c b/bi_opt_mod_props.c
 --- a/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
 +++ b/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
-@@ -4,6 +4,7 @@
-  * SPDX-License-Identifier: MIT
-  */
-
-+#include "util/g31_options.h"
- #include "bi_builder.h"
- #include "compiler.h"
-
-@@ -180,9 +181,41 @@
+@@ -180,6 +180,47 @@
     }
  }
-
+ 
++static inline bool
++bi_widen_enabled(void)
++{
++   static int v = -1;
++   if (v < 0) {
++      const char *e = getenv("PAN_OPT");
++      v = e && (strtoul(e, NULL, 0) & 128);
++   }
++   return v;
++}
++
 +/* F16_TO_F32(x) as operand 0/1 of FMA.f32/FADD.f32 -> x with widen swizzle (H0/H1) */
 +static bool
 +bi_fuse_widen(bi_context *ctx, bi_instr *I, bi_instr *mod, unsigned s)
 +{
-+   if (ctx->arch > 8 || s > 1)
++   if (!bi_widen_enabled() || ctx->arch > 8 || s > 1)
 +      return false;
-+   /* fquantize16 requires a conversion with its own flush-to-zero mode. */
-+   if (mod->op != BI_OPCODE_F16_TO_F32 || mod->ftz)
++   if (mod->op != BI_OPCODE_F16_TO_F32)
 +      return false;
 +   if (I->op != BI_OPCODE_FMA_F32 && I->op != BI_OPCODE_FADD_F32)
 +      return false;
@@ -46,17 +61,13 @@
  void
  bi_opt_mod_prop_forward(bi_context *ctx)
  {
-+   unsigned opts = debug_get_option_g31_mask();
-    bi_instr **lut = calloc(sizeof(bi_instr *), ctx->ssa_alloc);
-
-    bi_foreach_instr_global_safe(ctx, I) {
-@@ -212,6 +245,9 @@
-          unsigned size = bi_get_opcode_props(I)->size;
-
+@@ -213,6 +254,9 @@
+ 
           bi_fuse_small_int_to_f32(ctx, I, mod);
-+
-+         if ((opts & 128) && bi_fuse_widen(ctx, I, mod, s))
+ 
++         if (bi_fuse_widen(ctx, I, mod, s))
 +            continue;
-
++
           if (bi_is_fabsneg(mod->op, size)) {
              if (mod->src[0].abs && !bi_takes_fabs(ctx->arch, I, mod->src[0], s))
+                continue;

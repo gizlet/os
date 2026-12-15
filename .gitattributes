@@ -1,2 +1,5 @@
 # Preserve the upstream license text byte for byte.
 third_party/linux/Linux-syscall-note whitespace=-blank-at-eof
+
+# A blank line of unified-diff context is a single space in the original patches.
+third_party/mesa/patches/zenith/*.patch -text whitespace=-blank-at-eol
