@@ -12,6 +12,7 @@
 #   gizlet-switch boot                  start what is on (gizlet-switches.service)
 #   gizlet-switch apply-password        install the stored password (gizlet-ssh)
 #   gizlet-switch apply-timezone        link the stored time zone (gizlet-data.service)
+#   gizlet-switch apply-brightness      restore the stored backlight level once per boot (gizlet-data.service)
 #   gizlet-switch apply-hostname        set the stored or default name (gizlet-hostname.service)
 #
 # The password is kept readable by root so the launcher can show it, and is
@@ -28,8 +29,10 @@ zone_file=/data/device/settings/timezone
 localtime=/run/gizlet-localtime
 zoneinfo=/usr/share/zoneinfo
 hostname_file=/data/device/settings/hostname
+brightness_file=/data/device/settings/brightness
+brightness_stamp=/run/gizlet-brightness.restored
 usage() {
-    echo 'usage: gizlet-switch wifi|ssh [on|off] | ssh-password [NEW] | timezone [ZONE] | hostname [NAME] | boot | apply-password | apply-timezone | apply-hostname' >&2
+    echo 'usage: gizlet-switch wifi|ssh [on|off] | ssh-password [NEW] | timezone [ZONE] | hostname [NAME] | boot | apply-password | apply-timezone | apply-brightness | apply-hostname' >&2
     exit 2
 }
 unit_of() {
@@ -138,6 +141,53 @@ apply_hostname() {
     [ "$(cat /proc/sys/kernel/hostname)" = "$name" ] || printf '%s' "$name" > /proc/sys/kernel/hostname
 }
 
+# Restores the stored backlight percentage (5-100) once per boot, matching
+# launcher/src/device_levels.rs so early boot and the Launcher agree.
+apply_brightness() {
+    [ ! -e "$brightness_stamp" ] || return 0
+    [ -r "$brightness_file" ] || return 0
+    pct=
+    { read -r pct < "$brightness_file"; } 2>/dev/null || :
+    case "$pct" in
+        '' | *[!0-9]*) return 0 ;;
+    esac
+    while :; do
+        case "$pct" in
+            0?*) pct=${pct#0} ;;
+            *) break ;;
+        esac
+    done
+    if [ "${#pct}" -gt 3 ] || [ "$pct" -gt 100 ]; then
+        pct=100
+    elif [ "$pct" -lt 5 ]; then
+        pct=5
+    fi
+    for bl in /sys/class/backlight/*; do
+        [ -w "$bl/brightness" ] && [ -r "$bl/max_brightness" ] || continue
+        max=
+        { read -r max < "$bl/max_brightness"; } 2>/dev/null || continue
+        case "$max" in
+            '' | *[!0-9]*) continue ;;
+        esac
+        while :; do
+            case "$max" in
+                0?*) max=${max#0} ;;
+                *) break ;;
+            esac
+        done
+        [ "${#max}" -le 9 ] && [ "$max" -gt 0 ] || continue
+        min=$((max / 20))
+        [ "$min" -ge 1 ] || min=1
+        raw=$(((pct * max + 50) / 100))
+        [ "$raw" -ge "$min" ] || raw=$min
+        [ "$raw" -le "$max" ] || raw=$max
+        if printf '%s\n' "$raw" > "$bl/brightness" 2>/dev/null; then
+            : > "$brightness_stamp"
+        fi
+        return 0
+    done
+}
+
 case "${1:-}" in
     hostname)
         if [ $# -eq 1 ]; then
@@ -181,6 +231,10 @@ case "${1:-}" in
         ;;
     apply-timezone)
         apply_timezone
+        exit 0
+        ;;
+    apply-brightness)
+        apply_brightness
         exit 0
         ;;
     boot)

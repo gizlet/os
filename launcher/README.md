@@ -28,7 +28,7 @@ In **Settings → Date & Time → Time Zone**, **Automatic (IP Region)** is enab
 
 **Settings → Storage** shows the percentage used, used and total capacity, and available space for the data partition. The values refresh while the Launcher runs. The usage bar uses a warning color when less than 10% is available.
 
-Brightness and volume change on screen at once and reach the device on the system worker. A device report read before the latest change keeps the value shown, so a slider does not jump back while the device catches up.
+Brightness and volume change on screen at once and reach the device on the system worker. A device report read before the latest change keeps the value shown, so a slider does not jump back while the device catches up. Changes to backlight brightness persist in `/data/device/settings/brightness` (5–100%), and onboard / per-`vid:pid` USB Audio output volumes (including mute state) persist in `/data/device/settings/audio-volumes.json`; both restore once per boot so they survive reboots and OTA updates without overriding runtime changes when returning from an app.
 
 Where the mixer control reports its decibel range, the volume moves along decibels: 0% is silent, and 5% to 100% run evenly up to 10 dB below the control's maximum, across at most 40 dB. On the R36S, whose `Master` spans -95 dB to 0 dB, that is -50 dB to -10 dB, 2 dB a step. Its raw percentage left half the slider inaudible, and its speaker distorts at full scale. Controls without a range, or with less than 12 dB to use, are set by percentage. [Volume](src/system/linux.rs)
 
@@ -53,6 +53,8 @@ A handheld can have several local profiles, one for each person who plays on it.
 | `/data/device/` | What every profile shares: `packages/apps/<id>/`, `packages/services/<id>/`, `runtime/`, `launcher-releases/`, `ota/`, `store/`, `inbox/`, `info.json` and the device's `settings/` |
 | `/data/device/boot-profile` | The ID of the profile the next boot mounts |
 | `/data/device/settings/parental.ini` | The parent PIN's salted hash, the child profiles and the apps each may open. See [Kids mode](#kids-mode) |
+| `/data/device/settings/brightness` | Persisted backlight brightness percentage (`5`–`100`), restored once per boot |
+| `/data/device/settings/audio-volumes.json` | Persisted onboard and per-USB (`vid:pid`) output volumes and mute states, restored at boot and on USB attach |
 | `/data/profiles/<id>/profile.ini` | The profile's name and when it was created |
 | `/data/profiles/<id>/launcher/` | `settings.ini` and `recent.ini`, the Launcher's settings and the shelf's order |
 | `/data/profiles/<id>/apps/<app-id>/` | The app's own files (`GIZLET_SAVE_DIR`) |
