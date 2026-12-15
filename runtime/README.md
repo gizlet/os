@@ -86,6 +86,12 @@ The first test checks the package without building Runtime 1. It rejects a misma
 
 The output `bazel-bin/runtime/gizlet-runtime-1-g31-dev.sqfs` is a manual, test-only artifact for isolated integration tests. Keep it out of card images, runtime reload and OTA. The driver is unqualified. A successful loader test establishes neither hardware rendering nor API conformance. The ordinary `//runtime:gizlet-runtime-1` target continues to use Mesa independently of both repository settings.
 
+In the G31 development image, normal launches clear software-renderer and
+version overrides and reject inherited preloads. Set `G31_DIAGNOSTIC=1`
+only for an isolated diagnostic run. This preserves explicit EGL and Vulkan
+loader choices and emits a diagnostic message. Exclude those results from
+qualification even if the application starts successfully.
+
 ## Graphics probe
 
 ```sh

@@ -154,7 +154,6 @@ int main(int argc, char **argv) {
         unsetenv("GIZLET_FONT_DIR");
     }
 
-    set_joined("__EGL_VENDOR_LIBRARY_DIRS", runtime, "/share/glvnd/egl_vendor.d");
 #ifdef GIZLET_G31_DEV
     /* Only the manual development image compiles this branch. A missing
      * manifest must never redirect a test to a host driver or software ICD. */
@@ -172,16 +171,44 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    unsetenv("VK_ICD_FILENAMES");
-    unsetenv("VK_ADD_DRIVER_FILES");
-    unsetenv("LIBGL_DRIVERS_PATH");
-    unsetenv("GBM_BACKENDS_PATH");
-    unsetenv("DRIRC_CONFIGDIR");
-    unsetenv("MESA_SHADER_CACHE_DIR");
-    unsetenv("__GLX_VENDOR_LIBRARY_NAME");
-    set_joined("__EGL_VENDOR_LIBRARY_FILENAMES", runtime, "/share/glvnd/egl_vendor.d/50_g31.json");
-    set_joined("VK_DRIVER_FILES", runtime, "/share/vulkan/icd.d/g31_icd.json");
+    const char *flag = getenv("G31_DIAGNOSTIC");
+    bool diagnostic = flag && !strcmp(flag, "1");
+    if (!diagnostic) {
+        const char *preload = getenv("LD_PRELOAD");
+        const char *wrapped = getenv("WRAPPED_PRELOAD");
+        if ((preload && *preload) || (wrapped && *wrapped)) {
+            fputs("gizlet-run: inherited preload requires G31_DIAGNOSTIC=1\n", stderr);
+            return 1;
+        }
+        const char *const overrides[] = {
+            "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT",
+            "VK_LOADER_DRIVERS_DISABLE", "LIBGL_DRIVERS_PATH", "GBM_BACKENDS_PATH",
+            "DRIRC_CONFIGDIR", "MESA_SHADER_CACHE_DIR", "__GLX_VENDOR_LIBRARY_NAME",
+            "__GLX_FORCE_VENDOR_LIBRARY_0", "__GLX_FORCE_VENDOR_LIBRARY_1",
+            "LIBGL_ALWAYS_SOFTWARE", "LIBGL_ALWAYS_INDIRECT", "GALLIUM_DRIVER",
+            "MESA_LOADER_DRIVER_OVERRIDE", "MESA_GL_VERSION_OVERRIDE",
+            "MESA_GLES_VERSION_OVERRIDE", "MESA_GLSL_VERSION_OVERRIDE",
+            "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER",
+        };
+        for (size_t i = 0; i < sizeof(overrides) / sizeof(overrides[0]); ++i)
+            unsetenv(overrides[i]);
+    } else {
+        fputs("gizlet-run: diagnostic overrides enabled, exclude from G31 qualification\n", stderr);
+    }
+    const char *dirs = getenv("__EGL_VENDOR_LIBRARY_DIRS");
+    bool custom_dirs = diagnostic && dirs && *dirs;
+    if (!custom_dirs) {
+        set_joined("__EGL_VENDOR_LIBRARY_DIRS", runtime, "/share/glvnd/egl_vendor.d");
+        const char *files = getenv("__EGL_VENDOR_LIBRARY_FILENAMES");
+        if (!diagnostic || !files || !*files)
+            set_joined("__EGL_VENDOR_LIBRARY_FILENAMES", runtime, "/share/glvnd/egl_vendor.d/50_g31.json");
+    }
+    const char *vk = getenv("VK_DRIVER_FILES");
+    const char *legacy_vk = getenv("VK_ICD_FILENAMES");
+    if (!diagnostic || ((!vk || !*vk) && (!legacy_vk || !*legacy_vk)))
+        set_joined("VK_DRIVER_FILES", runtime, "/share/vulkan/icd.d/g31_icd.json");
 #else
+    set_joined("__EGL_VENDOR_LIBRARY_DIRS", runtime, "/share/glvnd/egl_vendor.d");
     set_joined("LIBGL_DRIVERS_PATH", runtime, "/lib/dri");
     set_joined("GBM_BACKENDS_PATH", runtime, "/lib/gbm");
     snprintf(path, sizeof(path), "%s/share/drirc.d", runtime);

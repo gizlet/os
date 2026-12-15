@@ -14,12 +14,20 @@ test "$2" = "$expected/lib"
 test "$3" = /bin/example
 test "$4" = "two words"
 if [ "${g31_dev:-no}" = yes ]; then
+    if [ "${G31_DIAGNOSTIC:-0}" = 1 ]; then
+        test "$VK_DRIVER_FILES" = host
+        test "$__EGL_VENDOR_LIBRARY_FILENAMES" = host
+        test "$__GLX_VENDOR_LIBRARY_NAME" = mesa
+        test "$WRAPPED_PRELOAD" = libm.so.6
+        exit 0
+    fi
     test "$__EGL_VENDOR_LIBRARY_FILENAMES" = "$expected/share/glvnd/egl_vendor.d/50_g31.json"
     test "$__EGL_VENDOR_LIBRARY_DIRS" = "$expected/share/glvnd/egl_vendor.d"
     test "$VK_DRIVER_FILES" = "$expected/share/vulkan/icd.d/g31_icd.json"
     test -z "${__GLX_VENDOR_LIBRARY_NAME-}"
     test -z "${GBM_BACKENDS_PATH-}${LIBGL_DRIVERS_PATH-}${DRIRC_CONFIGDIR-}"
     test -z "${VK_ICD_FILENAMES-}${VK_ADD_DRIVER_FILES-}${MESA_SHADER_CACHE_DIR-}"
+    test -z "${LIBGL_ALWAYS_SOFTWARE-}${MESA_GL_VERSION_OVERRIDE-}${GALLIUM_DRIVER-}${PAN_I_WANT_A_BROKEN_VULKAN_DRIVER-}"
     exit 0
 fi
 test "$GBM_BACKENDS_PATH" = "$expected/lib/gbm"
@@ -49,4 +57,11 @@ done
 if run 2> "$rt/error"; then exit 1; fi
 grep -F 'incomplete G31 development runtime' "$rt/error"
 echo fixture > "$rt/share/vulkan/icd.d/g31_icd.json"
+export LIBGL_ALWAYS_SOFTWARE=1 MESA_GL_VERSION_OVERRIDE=3.3 GALLIUM_DRIVER=llvmpipe PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1
+if WRAPPED_PRELOAD=libm.so.6 run 2> "$rt/error"; then exit 1; fi
+grep -F 'inherited preload requires G31_DIAGNOSTIC=1' "$rt/error"
+if LD_PRELOAD=libm.so.6 run 2> "$rt/error"; then exit 1; fi
+grep -F 'inherited preload requires G31_DIAGNOSTIC=1' "$rt/error"
+G31_DIAGNOSTIC=1 WRAPPED_PRELOAD=libm.so.6 run 2> "$rt/error"
+grep -F 'exclude from G31 qualification' "$rt/error"
 run
