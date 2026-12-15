@@ -1,4 +1,4 @@
-load(":defs.bzl", "gizlet_launcher")
+load(":defs.bzl", "gizlet_launcher", "gizlet_launcher_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -23,4 +23,20 @@ gizlet_launcher(
         "Cargo.toml",
         "build.rs",
     ] + glob(["src/**"]),
+)
+
+# The launcher's tests (`cargo test`), built as the card's launcher is, with
+# its features and runtime 1's raylib, and run in the build VM. CI and the
+# releases run them in //targets/sd_image/soc/rockchip/rk3326:release_tests.
+gizlet_launcher_test(
+    name = "cargo_test",
+    size = "large",
+    srcs = [
+        "Cargo.lock",
+        "Cargo.toml",
+        "build.rs",
+    ] + glob([
+        "src/**",
+        "tests/**",
+    ]),
 )
