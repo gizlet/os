@@ -46,6 +46,7 @@ struct r36_wifi_power {
 	enum r36_wifi_mode mode;
 	bool enabled;
 	bool ever_disabled;
+	bool seen_rtl8188eu;
 	ktime_t enabled_at;
 	ktime_t disabled_at;
 };
@@ -261,20 +262,29 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 	if (!udev) {
 		bool still_host = r36_otg_in_host_mode();
 
-		if (!was_enabled || still_host) {
-			ret = r36_wifi_regulator_disable(pwr);
-			if (ret) {
-				pwr->mode = R36_WIFI_INTERNAL_WIFI;
-				return ret;
-			}
-		}
+		if (r36_rtl8188eu_present())
+			pwr->seen_rtl8188eu = true;
+
 		if (!still_host) {
-			pwr->mode = pwr->enabled ? R36_WIFI_INTERNAL_WIFI : R36_WIFI_OFF;
-			return -EAGAIN;
+			ret = -EAGAIN;
+			goto err_restore;
+		}
+		if (pwr->seen_rtl8188eu) {
+			dev_warn(pwr->dev,
+				 "timed out waiting for onboard RTL8188EU to reach configured state\n");
+			ret = -ETIMEDOUT;
+			goto err_restore;
+		}
+		ret = r36_wifi_regulator_disable(pwr);
+		if (ret) {
+			pwr->mode = R36_WIFI_INTERNAL_WIFI;
+			return ret;
 		}
 		pwr->mode = R36_WIFI_EXTERNAL_DEVICE;
 		return 0;
 	}
+
+	pwr->seen_rtl8188eu = true;
 
 	for (attempt = 0; attempt < 2; attempt++) {
 		ktime_t disc_deadline;
@@ -332,6 +342,8 @@ static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode targ
 
 	switch (target) {
 	case R36_WIFI_OFF:
+		if (pwr->mode == R36_WIFI_INTERNAL_WIFI && r36_rtl8188eu_present())
+			pwr->seen_rtl8188eu = true;
 		ret = r36_wifi_regulator_disable(pwr);
 		if (ret)
 			return ret;
