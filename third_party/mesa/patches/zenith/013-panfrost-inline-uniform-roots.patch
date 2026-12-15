@@ -205,7 +205,7 @@
        memcpy(key->inline_vals, ctx->inline_vals[MESA_SHADER_FRAGMENT],
               key->nr_inline * sizeof(uint32_t));
        memcpy(key->inline_off, uncompiled->inl_off,
-@@ -460,31 +465,38 @@
+@@ -460,36 +465,49 @@
     struct panfrost_shader_key key = {0};
     panfrost_build_key(ctx, &key, uncompiled);
 
@@ -266,7 +266,19 @@
     }
 
     if (compiled == NULL)
-@@ -565,6 +577,8 @@
+       compiled = panfrost_new_variant_locked(ctx, uncompiled, &key);
+
+-   ctx->prog[type] = compiled;
++   /* Rasterizer changes can exhaust the inline budget too. The fallback
++    * program may use a different push-constant layout and stack size. */
++   if (ctx->prog[type] != compiled) {
++      ctx->prog[type] = compiled;
++      ctx->dirty_shader[type] |= PAN_DIRTY_STAGE_SHADER;
++      ctx->dirty |= PAN_DIRTY_TLS_SIZE;
++   }
+
+    simple_mtx_unlock(&uncompiled->lock);
+@@ -565,6 +583,8 @@
 
     if (pan_opt_inline() && nir->info.stage == MESA_SHADER_FRAGMENT) {
        so->inl_n = nir->info.num_inlinable_uniforms;
@@ -275,7 +287,7 @@
        memcpy(so->inl_off, nir->info.inlinable_uniform_dw_offsets,
               sizeof(so->inl_off));
     }
-@@ -707,10 +721,11 @@
+@@ -707,10 +727,11 @@
     struct panfrost_uncompiled_shader *cso =
        (struct panfrost_uncompiled_shader *)so;
 
@@ -291,7 +303,7 @@
     }
 
     if (cso->xfb) {
-@@ -747,10 +762,9 @@
+@@ -747,10 +768,9 @@
     /* Only copy the varying layout if we have a VS, sometimes we don't have one
      * (e.g. fixed-function VS), in those cases we just compile a default FS.
      */
@@ -303,7 +315,7 @@
 
     struct panfrost_shader_key key = panfrost_default_shader_key(fs);
     panfrost_new_variant_locked(ctx, fs, &key);
-@@ -769,7 +783,6 @@
+@@ -769,7 +789,6 @@
     struct panfrost_context *ctx = pan_context(pctx);
     struct panfrost_uncompiled_shader *so = panfrost_alloc_shader(cso->prog);
     struct panfrost_compiled_shader *v = panfrost_alloc_variant(so);
@@ -311,7 +323,7 @@
 
     assert(cso->ir_type == PIPE_SHADER_IR_NIR && "TGSI kernels unsupported");
 
-@@ -794,7 +807,8 @@
+@@ -794,7 +813,8 @@
     ctx->uncompiled[MESA_SHADER_COMPUTE] = uncompiled;
 
     ctx->prog[MESA_SHADER_COMPUTE] =
@@ -321,7 +333,7 @@
  }
 
  static void
-@@ -804,7 +818,7 @@
+@@ -804,7 +824,7 @@
     struct panfrost_device *dev = pan_device(pipe->screen);
     struct panfrost_uncompiled_shader *uncompiled = cso;
     struct panfrost_compiled_shader *cs =

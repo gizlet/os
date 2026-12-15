@@ -102,7 +102,7 @@ int main(int argc, char **argv) {
     glViewport(0, 0, 64, 64);
     GLuint program = glCreateProgram();
     attach(program, GL_VERTEX_SHADER,
-           "#version 300 es\nvoid main(){gl_Position=vec4(float(gl_VertexID==1),float(gl_VertexID==2),0.,1.);}");
+           "#version 300 es\nvoid main(){gl_PointSize=1.;gl_Position=vec4(float(gl_VertexID==1),float(gl_VertexID==2),0.,1.);}");
     attach(program, GL_FRAGMENT_SHADER,
            "#version 300 es\nprecision mediump float; uniform int mode; out vec4 color;"
            "void main(){color=mode>1 ? vec4(float(mode)*0.01) : vec4(1.);}");
@@ -122,6 +122,11 @@ int main(int argc, char **argv) {
         glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(order), order);
         glUniform1i(mode, i);
         glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, NULL);
+        // Reuse the last uniform across primitive changes at the variant limit.
+        if (i == 63) {
+            glDrawArrays(GL_POINTS, 0, 1);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
         if (i % 16 == 0) glFlush();
     }
     glFlush();

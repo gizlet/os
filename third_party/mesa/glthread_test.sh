@@ -25,6 +25,9 @@ run gbm-window window
 run draw 1
 run gtasa 1
 run pol.exe 0
+# RAGE forces synchronized buffer maps, including GLThread uploads.
+run Rage64.exe 0
+mesa_glthread=true run Rage.exe 0
 run retroarch 1
 run PPSSPPSDL 1
 run ppsspp 1

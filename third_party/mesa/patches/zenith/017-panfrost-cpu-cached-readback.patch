@@ -16,7 +16,7 @@
  #include "drm-uapi/drm_fourcc.h"
 
  #include "frontend/winsys_handle.h"
-@@ -1559,8 +1565,180 @@
+@@ -1559,8 +1565,184 @@
             panfrost_box_covers_resource(resource, box) &&
             !(rsrc->bo->flags & PAN_BO_SHARED));
  }
@@ -168,6 +168,7 @@
 +         return NULL;
 +   }
 +
++   rb->submitted = false;
 +   rb->failed = false;
 +   rb->busy = true;
 +   pipe_resource_reference(&trans->staging.rsrc, rb->texture);
@@ -178,8 +179,11 @@
 +   struct panfrost_resource *dst = pan_resource(rb->texture);
 +   panfrost_flush_writer(ctx, dst, "Cached texture readback");
 +
-+   /* Never return a previous transfer's pixels after a failed submit. */
-+   if (rb->failed || !panfrost_resource_wait(dst, ctx, INT64_MAX, false) ||
++   /* The blit may fail before it even creates a batch. Waiting on the
++    * idle BO alone would then return the last transfer's pixels.
++    */
++   if (!rb->submitted || rb->failed ||
++       !panfrost_resource_wait(dst, ctx, INT64_MAX, false) ||
 +       !pan_readback_sync(rb->fd, DMA_BUF_SYNC_START)) {
 +      rb->busy = false;
 +      pipe_resource_reference(&trans->staging.rsrc, NULL);
@@ -197,7 +201,7 @@
  panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
                   unsigned level,
                   unsigned usage, /* a combination of PIPE_MAP_x */
-@@ -1599,8 +1777,14 @@
+@@ -1599,8 +1781,14 @@
     *out_transfer = &transfer->base;
 
     if (usage & PIPE_MAP_WRITE)
@@ -212,7 +216,7 @@
     /* We don't have s/w routines for AFBC/AFRC, so use a staging texture */
     if (drm_is_afbc(rsrc->modifier) ||
         drm_is_afrc(rsrc->modifier)) {
-@@ -2403,8 +2587,16 @@
+@@ -2403,8 +2591,16 @@
              }
           }
        }
@@ -241,7 +245,7 @@
                                           struct pipe_resource *res,
 --- a/src/gallium/drivers/panfrost/pan_job.c
 +++ b/src/gallium/drivers/panfrost/pan_job.c
-@@ -772,8 +772,11 @@
+@@ -772,8 +772,15 @@
     panfrost_emit_tile_map(batch, &fb);
 
     ret = screen->vtbl.submit_batch(batch, &fb);
@@ -250,6 +254,10 @@
 +      if (ctx->readback.busy)
 +         ctx->readback.failed = true;
        mesa_loge("panfrost_batch_submit failed: %d\n", ret);
++   } else if (ctx->readback.busy && has_frag &&
++              (batch->resolve & PIPE_CLEAR_COLOR0) &&
++              batch->key.cbufs[0].texture == ctx->readback.texture) {
++      ctx->readback.submitted = true;
 +   }
 
     if (pan_device(ctx->base.screen)->arch >= 10)
@@ -266,7 +274,7 @@
        _mesa_hash_table_destroy(panfrost->writers, NULL);
 --- a/src/gallium/drivers/panfrost/pan_context.h
 +++ b/src/gallium/drivers/panfrost/pan_context.h
-@@ -127,9 +127,21 @@
+@@ -127,9 +127,22 @@
     unsigned num_targets;
  };
 
@@ -277,6 +285,7 @@
 +   int fd;
 +   unsigned stride;
 +   bool busy;
++   bool submitted;
 +   bool failed;
 +   bool unavailable;
 +};

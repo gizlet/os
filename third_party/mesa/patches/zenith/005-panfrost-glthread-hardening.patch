@@ -50,3 +50,19 @@
     bool copy_resource = false;
 
     if (!(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+--- a/src/mesa/main/glthread.c
++++ b/src/mesa/main/glthread.c
+@@ -214,8 +214,12 @@
+    struct glthread_state *glthread = &ctx->GLThread;
+    assert(!glthread->enabled);
+
+-   if (!screen->caps.map_unsynchronized_thread_safe ||
++   /* ForceMapBufferSynchronized strips UNSYNCHRONIZED even from GLThread's
++    * private upload buffers. A synchronized map may touch worker state.
++    */
++   if (ctx->Const.ForceMapBufferSynchronized ||
++       !screen->caps.map_unsynchronized_thread_safe ||
+        !screen->caps.allow_mapped_buffers_during_execution)
+       return;
+
+    if (!util_queue_init(&glthread->queue, "gl", MARSHAL_MAX_BATCHES - 2,
