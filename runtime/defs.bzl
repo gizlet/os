@@ -17,6 +17,10 @@ def _raylib_library_impl(ctx):
         ctx.file._app_source: "gizlet_app.c",
         ctx.file._app_header: "gizlet_app.h",
     }
+    if ctx.file.launcher_flip:
+        if not ctx.attr.testonly or not out.basename.endswith(".a"):
+            fail("private flip observation requires a test-only static archive")
+        inputs[ctx.file.launcher_flip] = "launcher_flip.h"
     if len(ctx.files.patches) > 999:
         fail("Too many raylib patches: %d" % len(ctx.files.patches))
     for i, patch in enumerate(ctx.files.patches):
@@ -58,6 +62,7 @@ raylib_library = rule(
     attrs = KRUN_ATTRS | {
         "archive": attr.label(mandatory = True, allow_single_file = True, doc = "Pinned upstream raylib source tarball."),
         "copyright_out": attr.output(doc = "Optional copyright notice output file, also exposed via the copyright output group."),
+        "launcher_flip": attr.label(allow_single_file = [".h"]),
         "out": attr.output(mandatory = True),
         "patches": attr.label_list(allow_files = True, doc = "Ordered patches applied with patch --batch --fuzz=0 -p1."),
         "soname_suffix": attr.string(default = "600"),

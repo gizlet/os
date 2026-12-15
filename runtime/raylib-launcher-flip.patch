@@ -1,0 +1,253 @@
+--- a/src/platforms/rcore_drm.c
++++ b/src/platforms/rcore_drm.c
+@@ -158,6 +158,8 @@
+
+ static FramebufferCache fbCache[MAX_DRM_CACHED_BUFFERS] = { 0 };
+ static volatile int fbCacheCount = 0;
++#include "launcher_flip.h"
++static LauncherDisplay launcherDisplay;
+ static volatile bool pendingFlip = false;
+ static bool crtcSet = false;
+ #endif
+@@ -702,28 +704,65 @@
+     // Keep first buffer locked until flipped
+     platform.prevBO = bo;
+     crtcSet = true;
++    LauncherDisplayChange(&launcherDisplay, true);
+
+     return 0;
+ }
+
+-// Static page flip handler
+-// NOTE: Called once the drmModePageFlip() finished from the drmHandleEvent() context
+-static void PageFlipHandler(int fd, unsigned int frame, unsigned int sec, unsigned int usec, void *data)
++static uint64_t launcherTrial, launcherFrame;
++static bool launcherError;
++
++// These functions are linked only into the private Launcher binary.
++void GizletLauncherArm(uint64_t trial, uint64_t frame)
+ {
+-    // Unused inputs
+-    (void)fd;
+-    (void)frame;
+-    (void)sec;
+-    (void)usec;
+-
+-    pendingFlip = false;
+-    struct gbm_bo *boToRelease = (struct gbm_bo *)data;
++    launcherTrial = trial;
++    launcherFrame = frame;
++}
+
+-    // Buffers are released after the flip completes (via page_flip_handler), ensuring they're no longer in use
+-    // Prevents the GPU from writing to a buffer being scanned out
+-    if (boToRelease) gbm_surface_release_buffer(platform.gbmSurface, boToRelease);
++int GizletLauncherRead(LauncherFlip *out)
++{
++    if (GizletAppHidden() || !crtcSet) return 0;
++    const char *vendor = (const char *)glGetString(GL_VENDOR);
++    const char *renderer = (const char *)glGetString(GL_RENDERER);
++    if (launcherError || !vendor || !renderer || strcmp(vendor, "Gizlet") ||
++        strcmp(renderer, "Mali-G31 (Gizlet G31)") || glGetError() != GL_NO_ERROR ||
++        drmIsMaster(platform.fd) != 1) return -1;
++    return LauncherRead(&launcherDisplay, out);
++}
++
++static void PageFlipHandler(int fd, unsigned int frame, unsigned int sec, unsigned int usec,
++                            unsigned int crtc, void *data)
++{
++    if (!pendingFlip || fd != platform.fd || (uintptr_t)data != launcherDisplay.pending.cookie ||
++        !platform.crtc || crtc != platform.crtc->crtc_id) return;
++    uint32_t fb = 0;
++    if (launcherDisplay.pending.trial && !GizletAppHidden() && drmIsMaster(fd) == 1)
++    {
++        drmModeCrtc *seen = drmModeGetCrtc(fd, crtc);
++        if (seen && seen->mode_valid) fb = seen->buffer_id;
++        if (seen) drmModeFreeCrtc(seen);
++    }
++    struct gbm_bo *old = LauncherComplete(&launcherDisplay, fd, (uintptr_t)data, crtc, fb, frame, sec, usec);
++    if (old)
++    {
++        pendingFlip = false;
++        gbm_surface_release_buffer(platform.gbmSurface, old);
++    }
+ }
+
++// No second DRM reader. Drain on the render thread before touching EGL so
++// an outstanding front-buffer lock cannot stall the very event releasing it.
++static bool LauncherPump(int timeout)
++{
++    drmEventContext ctx = { .version = 3, .page_flip_handler2 = PageFlipHandler };
++    struct pollfd pfd = { .fd = platform.fd, .events = POLLIN };
++    int ready = poll(&pfd, 1, timeout);
++    if (ready < 0) return errno == EINTR;
++    if (ready == 0) return true;
++    if (!(pfd.revents & POLLIN)) return false;
++    return drmHandleEvent(platform.fd, &ctx) == 0;
++}
++
+ static int drmStatsEnabled = -1;
+ static int drmSwapCnt = 0;
+ static int drmErrCnt[5] = { 0 };
+@@ -748,6 +787,8 @@
+ // Swap implementation with proper caching
+ void SwapScreenBuffer()
+ {
++    uint64_t trial = launcherTrial, frame = launcherFrame;
++    launcherTrial = launcherFrame = 0;
+     // Gizlet: in the background another program has the display
+     if (GizletAppHidden())
+     {
+@@ -759,7 +800,11 @@
+     if (!platform.gbmSurface) return;
+     if (!crtcSet)
+     {
+-        eglSwapBuffers(platform.device, platform.surface);
++        if (!eglSwapBuffers(platform.device, platform.surface))
++        {
++            if (trial) launcherError = true;
++            return;
++        }
+         struct gbm_bo *bo = gbm_surface_lock_front_buffer(platform.gbmSurface);
+         if (!bo)
+         {
+@@ -780,6 +825,7 @@
+         }
+         platform.prevBO = bo;
+         crtcSet = true;
++        LauncherDisplayChange(&launcherDisplay, true);
+         drmSwapCnt++;
+         LogDrmStats(false);
+         return;
+@@ -787,20 +833,13 @@
+
+     drmSwapCnt++;
+
+-    // Call this only, if pendingFlip is not set
+-    eglSwapBuffers(platform.device, platform.surface);
+-
+-    // Process pending events non-blocking
+-    drmEventContext evctx = {
+-        .version = DRM_EVENT_CONTEXT_VERSION,
+-        .page_flip_handler = PageFlipHandler
+-    };
++    if (pendingFlip && !LauncherPump(0))
++    {
++        launcherError = true;
++        return;
++    }
++    if (launcherDisplay.completed.cookie) return;
+
+-    struct pollfd pfd = { .fd = platform.fd, .events = POLLIN };
+-
+-    // Polling for event for 0ms
+-    while (poll(&pfd, 1, 0) > 0) drmHandleEvent(platform.fd, &evctx);
+-
+     // Skip if previous flip pending
+     if (pendingFlip)
+     {
+@@ -809,6 +848,12 @@
+         return;
+     }
+
++    if (!eglSwapBuffers(platform.device, platform.surface))
++    {
++        if (trial) launcherError = true;
++        return;
++    }
++
+     // Get new front buffer
+     struct gbm_bo *nextBO = gbm_surface_lock_front_buffer(platform.gbmSurface);
+     if (!nextBO) // Failed to lock front buffer
+@@ -834,8 +879,12 @@
+     // This is fully asynchronous and when the page-flip happens, the DRM-fd will become readable and drmHandleEvent() can be called
+     // This will read all vblank/page-flip events and call our modeset_page_flip_event() callback with the data-pointer passed to drmModePageFlip()
+     // Simply call modeset_draw_dev() then so the next frame is rendered... returns immediately
+-    if (drmModePageFlip(platform.fd, platform.crtc->crtc_id, fbId, DRM_MODE_PAGE_FLIP_EVENT, platform.prevBO))
++    uintptr_t cookie = LauncherReserve(&launcherDisplay, platform.fd, platform.crtc->crtc_id,
++                                          fbId, platform.prevBO, trial, frame);
++    if (!cookie || drmModePageFlip(platform.fd, platform.crtc->crtc_id, fbId, DRM_MODE_PAGE_FLIP_EVENT, (void *)cookie))
+     {
++        LauncherReject(&launcherDisplay, cookie);
++        if (!cookie || (errno != EBUSY && errno != EINTR && errno != EAGAIN)) launcherError = true;
+         if (errno == EBUSY) drmErrCnt[3]++; // Display busy - skip flip
+         else drmErrCnt[4]++; // Page flip failed
+
+@@ -1192,6 +1241,9 @@
+ // Initialize platform: graphics, inputs and more
+ int InitPlatform(void)
+ {
++    launcherError = false;
++    launcherTrial = launcherFrame = 0;
++    crtcSet = pendingFlip = false;
+     platform.fd = -1;
+     platform.connector = NULL;
+     platform.modeIndex = -1;
+@@ -1742,6 +1794,27 @@
+     }
+
+ #if !defined(GRAPHICS_API_OPENGL_SOFTWARE)
++    LauncherDisplayChange(&launcherDisplay, false);
++    for (int i = 0; pendingFlip && i < 25; ++i)
++        if (!LauncherPump(20)) break;
++    if (crtcSet && platform.crtc && platform.connector)
++    {
++        int restored = drmModeSetCrtc(platform.fd, platform.crtc->crtc_id, platform.crtc->buffer_id,
++                                      platform.crtc->x, platform.crtc->y, &platform.connector->connector_id,
++                                      1, &platform.crtc->mode);
++        if (restored != 0 && drmModeSetCrtc(platform.fd, platform.crtc->crtc_id, 0, 0, 0, NULL, 0, NULL) != 0)
++        {
++            // Lost ownership: never return potentially scanned BOs to the
++            // pool. Keep them quarantined until this Launcher process exits.
++            TRACELOG(LOG_WARNING, "DISPLAY: cannot detach scanout at shutdown");
++            platform.prevBO = NULL;
++            platform.gbmSurface = NULL;
++            platform.gbmDevice = NULL;
++        }
++    }
++    struct gbm_bo *retired = LauncherRetire(&launcherDisplay);
++    if (retired && platform.gbmSurface) gbm_surface_release_buffer(platform.gbmSurface, retired);
++    pendingFlip = crtcSet = false;
+     if (platform.prevBO)
+     {
+         gbm_surface_release_buffer(platform.gbmSurface, platform.prevBO);
+@@ -1765,8 +1838,6 @@
+     {
+         if (platform.connector)
+         {
+-            drmModeSetCrtc(platform.fd, platform.crtc->crtc_id, platform.crtc->buffer_id,
+-                platform.crtc->x, platform.crtc->y, &platform.connector->connector_id, 1, &platform.crtc->mode);
+             drmModeFreeConnector(platform.connector);
+             platform.connector = NULL;
+         }
+@@ -2854,17 +2925,12 @@
+ static bool GizletDrmSuspend(void)
+ {
+ #if defined(SUPPORT_DRM_CACHE) && !defined(GRAPHICS_API_OPENGL_SOFTWARE)
+-    drmEventContext evctx = {
+-        .version = DRM_EVENT_CONTEXT_VERSION,
+-        .page_flip_handler = PageFlipHandler
+-    };
+-    for (int i = 0; pendingFlip && (i < 25); i++)
+-    {
+-        struct pollfd pfd = { .fd = platform.fd, .events = POLLIN };
+-        if (poll(&pfd, 1, 20) > 0) drmHandleEvent(platform.fd, &evctx);
+-    }
++    for (int i = 0; pendingFlip && i < 25; ++i)
++        if (!LauncherPump(20)) return false;
++    if (pendingFlip) return false;
+     glFinish();
+-    if (drmDropMaster(platform.fd) != 0) TRACELOG(LOG_WARNING, "DISPLAY: DRM: Gizlet: Failed to drop DRM master: %s", strerror(errno));
++    if (drmDropMaster(platform.fd) != 0) return false;
++    LauncherDisplayChange(&launcherDisplay, false);
+     TRACELOG(LOG_INFO, "DISPLAY: DRM: Gizlet: Display given up for the background");
+     return true;
+ #else
+@@ -2885,6 +2951,7 @@
+         return false;
+     }
+     crtcSet = true;
++    LauncherDisplayChange(&launcherDisplay, true);
+     TRACELOG(LOG_INFO, "DISPLAY: DRM: Gizlet: Display taken back");
+     return true;
+ #else

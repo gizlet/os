@@ -666,6 +666,44 @@ The build VM has no network, so Bazel vendors every crate of [Cargo.lock](Cargo.
 
 On the card the launcher draws with OpenGL ES 3.0 through Gizlet runtime 1's raylib and Mesa: Panfrost on the R36S's GPU, llvmpipe on the CPU where there is no GPU driver. It links the runtime's `libraylib.so` (`//runtime:raylib`, built from the same vendored raylib-sys sources as its bindings), and [start.sh](start.sh), installed as its boot entry, runs it through the runtime's `gizlet-run`. It draws 60 frames a second while anything moves. Four seconds after the last input the focus stops pulsing and the screen stands still: it is drawn again only for input, a device report or the clock, about once a second, so an idle launcher leaves the CPU and GPU asleep. On the R36S this cut the idle draw from about 790 to 530 mA. [Build](build_card.sh) · [Runtime](../runtime/README.md)
 
+### Testing the G31 trial Launcher
+
+The manual `//launcher:gizlet-launcher-g31-dev` target embeds the SHA-256 of
+the [development Runtime 1 manifest](../runtime/README.md#testing-the-experimental-rust-driver).
+It statically links a private copy of raylib 6.0 with the same DRM and audio
+patches and a Launcher-only flip observer. EGL, GLES, GBM and libdrm still
+resolve from the selected mount. Public raylib 6.0 and 6.2 retain their ABI.
+
+Use the same candidate arguments as the development Runtime 1 build.
+
+```bash
+g31=(
+  --config=rk3326
+  --repo_env=G31_DIST_URL=file:///absolute/path/to/dist
+  --repo_env=G31_MANIFEST_SHA256="${G31_MANIFEST_SHA256:?missing candidate pin}"
+)
+bazel test //runtime:launcher_flip_test //launcher:g31_observer_test
+bazel build "${g31[@]}" //launcher:gizlet-launcher-g31-dev
+bazel test "${g31[@]}" --test_output=errors //launcher:g31_trial_test
+```
+
+The trial check uses an isolated directory for the OTA state and a real
+unpacked Runtime 1. It verifies both binary variants and the deployed
+generation checks. It simulates a missing flip, interrupted trial, damaged
+payload, mismatched generation and valid confirmation. It never mounts an
+image or performs a system update. The host tests separately exercise
+cookie identity, delayed events, display ownership changes and BO release.
+
+A G31 trial requires matching Launcher and Runtime 1 generations. The
+Launcher redraws past the initial modeset and splash fade. The render
+thread consumes a completion only when its trial, display, frame, CRTC,
+framebuffer and cookie match the observed request. It verifies the live
+renderer and library mappings before confirming. Only the existing DRM
+event handler releases the prior scanout buffer on a matching flip.
+Failed trials retain the 45-second watchdog and restore the previous pair.
+Keep this unqualified build out of signed distribution and manual runtime
+reload. A page flip alone cannot establish image correctness.
+
 ## Fonts
 
 On Gizlet OS the Launcher uses the Runtime's [Gizlet Sans](../runtime/README.md#shared-fonts) for all text, and its Phosphor icons on the home screen's buttons. Desktop builds and older Runtime generations use the Space Grotesk, Inter, and Droid Sans Fallback fonts that rayui bundles, with vector icons. Their licenses come from rayui's [fonts](https://github.com/gizlet/rayui/tree/main/fonts) directory of the locked release and are installed under `/usr/share/licenses/gizlet-launcher`.

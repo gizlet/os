@@ -109,6 +109,11 @@ while :; do
         "$runner" "$launcher"
     fi
     status=$?
+    # A failed private trial must return to the supervisor even when a
+    # launch request arrived before the first attributable flip.
+    if [ -L /run/gizlet-ota-trial ] && [ -f "$GIZLET_RUNNING_RUNTIME/share/doc/g31/graphics.json" ]; then
+        exit 1
+    fi
     [ -f "$request" ] || exit "$status"
     id=$(head -n 1 "$request")
     rm -f "$request"

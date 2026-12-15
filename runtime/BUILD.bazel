@@ -5,6 +5,7 @@ load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "raylib_library", "runti
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["packages.lock.json"])
+exports_files(["g31_runtime_test.sh"], visibility = ["//launcher:__pkg__"])
 
 vm_test(
     name = "gizlet_run_test",
@@ -265,7 +266,7 @@ gizlet_runtime(
     notices = _RUNTIME_1_NOTICES,
     standalone_debs = "@debian_forky_arm64_runtime//:standalone_debs",
     tags = ["manual"],
-    visibility = ["//visibility:private"],
+    visibility = ["//launcher:__pkg__"],
 )
 
 _G31_DEV_INPUTS = [
@@ -303,4 +304,30 @@ vm_test(
         "$(rootpath :g31_driver_probe.c)",
     ],
     tags = ["manual"],
+)
+
+# Only the private Launcher can observe its own swaps. Neither public
+# libraylib.so.600 nor .620 includes this patch or its private interface.
+raylib_library(
+    name = "launcher-raylib",
+    testonly = True,
+    archive = "@raylib//:raylib-6.0.tar.gz",
+    launcher_flip = ":launcher_flip.h",
+    out = "launcher/libraylib.a",
+    patches = [
+        ":raylib-es3.patch",
+        ":raylib-alsa-resume.patch",
+        ":raylib-launcher-flip.patch",
+    ],
+    tags = ["manual"],
+    visibility = ["//launcher:__pkg__"],
+)
+
+cc_test(
+    name = "launcher_flip_test",
+    srcs = [
+        "launcher_flip.h",
+        "launcher_flip_test.c",
+    ],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-UNDEBUG"],
 )

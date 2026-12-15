@@ -1,3 +1,5 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//devops/bazel/krun:defs.bzl", "vm_test")
 load(":defs.bzl", "gizlet_launcher")
 
 package(default_visibility = ["//visibility:public"])
@@ -23,4 +25,47 @@ gizlet_launcher(
         "Cargo.toml",
         "build.rs",
     ] + glob(["src/**"]),
+)
+
+gizlet_launcher(
+    name = "gizlet-launcher-g31-dev",
+    testonly = True,
+    cli = "gizlet-cli-g31-dev",
+    g31_pin = "@g31_development//:graphics.sha256",
+    raylib = "//runtime:launcher-raylib",
+    srcs = [
+        "Cargo.lock",
+        "Cargo.toml",
+        "build.rs",
+    ] + glob(["src/**"]),
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "g31_observer_test",
+    srcs = ["src/g31_trial.rs"],
+    crate_root = "src/g31_trial.rs",
+    edition = "2021",
+)
+
+vm_test(
+    name = "g31_trial_test",
+    src = "//runtime:g31_runtime_test.sh",
+    data = [
+        ":gizlet-launcher-g31-dev",
+        ":gizlet-launcher",
+        "//runtime:gizlet-runtime-1-g31-dev",
+        "//rootfs:usr/lib/gizlet/gizlet-ota-boot",
+        "//rootfs:usr/lib/gizlet/gizlet-runtime",
+    ],
+    guest_args = [
+        "--g31-trial",
+        "$(rootpath :gizlet-launcher-g31-dev)",
+        "$(rootpath :gizlet-launcher)",
+        "$(rootpath //runtime:gizlet-runtime-1-g31-dev)",
+        "$(rootpath //rootfs:usr/lib/gizlet/gizlet-ota-boot)",
+        "$(rootpath //rootfs:usr/lib/gizlet/gizlet-runtime)",
+    ],
+    tags = ["manual"],
 )

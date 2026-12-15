@@ -16,7 +16,13 @@ def _gizlet_launcher_impl(ctx):
         inputs[f] = _repo_relative(f)
     for f in ctx.files._rust:
         inputs[f] = "rust/" + _repo_relative(f)
-    inputs[ctx.file._raylib] = "raylib/libraylib.so"
+    if ctx.file.g31_pin:
+        if not ctx.attr.testonly or ctx.file.raylib.extension != "a":
+            fail("the G31 Launcher requires its private static raylib and a test-only target")
+        inputs[ctx.file.g31_pin] = "graphics.sha256"
+        inputs[ctx.file.raylib] = "raylib/libraylib.a"
+    else:
+        inputs[ctx.file.raylib] = "raylib/libraylib.so"
     krun_action(
         ctx,
         root_disk = ctx.file._rootfs,
@@ -45,7 +51,8 @@ gizlet_launcher = rule(
         "srcs": attr.label_list(mandatory = True, allow_files = True),
         "source_date_epoch": attr.int(default = 1704067200),
         "_crates": attr.label(default = Label("@launcher_crates//:vendor")),
-        "_raylib": attr.label(default = Label("//runtime:raylib"), allow_single_file = True),
+        "raylib": attr.label(default = Label("//runtime:raylib"), allow_single_file = True),
+        "g31_pin": attr.label(allow_single_file = [".sha256"]),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
         "_rust": attr.label(default = Label("@rust_aarch64_linux//:toolchain")),
         "_script": attr.label(default = Label(":build_card.sh"), allow_single_file = True),

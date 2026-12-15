@@ -15,17 +15,35 @@ mount_runtime() {
         mount -t squashfs -o loop,ro,nodev,nosuid "$1/image.sqfs" "$1/root"
 }
 
+# A development driver is usable only with its independently signed,
+# digest-bound Launcher. A standalone runtime reload has no such candidate.
+check_graphics() {
+    if [ -e "$1/share/doc/g31/graphics.json" ] || [ -e "$1/lib/libg31_core.so.1" ] ||
+        [ -e "$1/lib/libEGL_g31.so.0" ] || [ -e "$1/lib/libvulkan_g31.so" ]; then
+        [ -n "${2:-}" ] && [ -x "$2" ] || return 1
+        pin=$(sha256sum "$1/share/doc/g31/graphics.json") || return 1
+        pin=${pin%% *}
+        LC_ALL=C grep -aFq "GIZLET-G31-LAUNCHER=$pin" "$2" || return 1
+        identity=$("$1/bin/gizlet-run" "$2" --check-g31-runtime "$1") || return 1
+        [ "$identity" = "GIZLET-G31-LAUNCHER=$pin" ]
+    elif [ -n "${2:-}" ]; then
+        ! LC_ALL=C grep -aFq 'GIZLET-G31-LAUNCHER=' "$2"
+    fi
+}
+
 check_runtime() {
     [ -x "$1/bin/gizlet-run" ] && [ -x "$1/lib/ld-linux-aarch64.so.1" ] &&
         [ -f "$1/lib/libraylib.so.600" ] && [ -f "$1/share/alsa/alsa.conf" ] &&
-        "$1/bin/gizlet-run" --list /usr/lib/gizlet/launcher/bin/gizlet-launcher >/dev/null
+        "$1/bin/gizlet-run" --list /usr/lib/gizlet/launcher/bin/gizlet-launcher >/dev/null &&
+        check_graphics "$1" "${2:-}"
 }
 
 mount_confirmed() {
     mount_runtime "$1" || fail 'cannot mount OTA runtime'
     if [ ! -x "$1/root/bin/gizlet-run" ] || [ ! -x "$1/root/lib/ld-linux-aarch64.so.1" ] ||
         [ ! -f "$1/root/lib/libraylib.so.600" ] || [ ! -f "$1/root/share/alsa/alsa.conf" ] ||
-        ! "$1/root/bin/gizlet-run" --list "$1/launcher/bin/gizlet-launcher" >/dev/null; then
+        ! "$1/root/bin/gizlet-run" --list "$1/launcher/bin/gizlet-launcher" >/dev/null ||
+        ! check_graphics "$1/root" "$1/launcher/bin/gizlet-launcher"; then
         umount "$1/root" || :
         fail 'OTA runtime failed validation'
     fi
@@ -33,7 +51,7 @@ mount_confirmed() {
 
 check_trial() {
     mount_runtime "$1" || fail 'cannot mount OTA runtime'
-    if ! check_runtime "$1/root" ||
+    if ! check_runtime "$1/root" "$1/launcher/bin/gizlet-launcher" ||
         ! "$1/root/bin/gizlet-run" --list "$1/launcher/bin/gizlet-launcher" >/dev/null ||
         ! "$1/launcher/bin/cli" target >/dev/null; then
         umount "$1/root"
@@ -74,6 +92,8 @@ restore_runtime() {
 }
 
 reload_runtime() {
+    [ ! -e /run/gizlet-ota-runtime/share/doc/g31/graphics.json ] ||
+        fail 'the G31 Launcher and runtime must be replaced as one pair'
     [ -f /run/gizlet-data.ready ] || fail 'the data partition is not mounted'
     [ -f "$1" ] || fail 'expected a local runtime 1 SquashFS image'
     mkdir -p -- "$runtime"
@@ -101,6 +121,7 @@ case ${1-} in
     restore) restore_runtime ;;
     mount) mount_confirmed "$2" ;;
     trial) check_trial "$2" ;;
+    pair) check_graphics "$2/root" "$2/launcher/bin/gizlet-launcher" ;;
     reload)
         [ "$#" -eq 2 ] || fail 'usage: gizlet system reload-runtime FILE.sqfs'
         reload_runtime "$2"

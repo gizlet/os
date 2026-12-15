@@ -22,6 +22,8 @@ mod cast_ui;
 mod clock;
 mod frame_log;
 mod fs_watch;
+#[cfg(g31_launcher)]
+mod g31_trial;
 mod i18n;
 mod input;
 mod keyboard;
@@ -77,6 +79,12 @@ fn main() {
         Some("service") => std::process::exit(gizlet_launcher::cli::main(&args)),
         // On a computer, Remote Connection runs this program as its service.
         Some("remote") if !KMS => std::process::exit(gizlet_launcher::cli::main(&args)),
+        #[cfg(g31_launcher)]
+        Some("--check-g31-runtime") if args.len() == 2 => {
+            g31_trial::require(g31_trial::verify(std::path::Path::new(&args[1])));
+            println!("{}", g31_trial::ID);
+            return;
+        }
         Some("--version") => {
             println!("gizlet-launcher {}", ota::launcher_release_tag().as_deref().unwrap_or("development"));
             return;
@@ -295,6 +303,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     // With GIZLET_DEFER_CRTC=1 on KMS, InitWindow + EGL + fonts + ShapeAtlas +
     // TileMasks + visible Home icons all initialize while gizlet-splash keeps
     // animating on /dev/fb0; we signal finish only once GPU textures are ready.
+    #[cfg(g31_launcher)]
+    let mut g31 = g31_trial::require(g31_trial::Trial::begin());
     let mut boot_fade = boot_splash.is_some();
     let mut boot_fade_started = None;
     unsafe {
@@ -560,6 +570,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         painter.pulse = 1.0 - (quiet / PULSE_FADE_SECONDS).clamp(0.0, 1.0);
         let caret_phase = app.keyboard.is_some().then(|| (app.time * 2.0) as i64);
         let still = painter.pulse == 0.0 && shot.is_none() && !ui_busy && !unsafe { ffi::IsWindowResized() };
+        #[cfg(g31_launcher)]
+        let still = still && g31.is_none();
         if let Some((at, revision, drawn_caret)) = drawn {
             if still && revision == app.revision && caret_phase == drawn_caret && app.time - at < STILL_REDRAW_SECONDS {
                 unsafe { ffi::PollInputEvents() };
@@ -597,7 +609,16 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         if let Some(t) = timer.as_mut() {
             t.mark_draw();
         }
+        // A deferred initial modeset never counts. Request another visible
+        // draw on each iteration until the matching KMS callback arrives.
+        #[cfg(g31_launcher)]
+        if let Some(trial) = g31.as_ref().filter(|_| !boot_fade) {
+            trial.arm(current_frame + 1);
+        }
         unsafe { ffi::EndDrawing() };
+        #[cfg(g31_launcher)]
+        let proof = g31.as_mut().filter(|_| !boot_fade)
+            .and_then(|trial| g31_trial::require(trial.read(current_frame + 1)));
         if let Some(t) = timer.as_mut() {
             t.mark_swap();
         }
@@ -613,20 +634,35 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         if let (Some(log), Some(t)) = (frame_log.as_mut(), timer) {
             log.push(t.finish(current_frame, (raw_dt * 1_000_000.0).round() as u64));
         }
-        if KMS && first_draw {
-            if std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok() {
+        #[cfg(not(g31_launcher))]
+        let confirm_now = KMS && first_draw && std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok();
+        #[cfg(g31_launcher)]
+        let confirm_now = proof.is_some();
+        if confirm_now {
+            let confirm = move || {
+                let mut command = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot");
+                command.arg("confirm");
+                #[cfg(g31_launcher)]
+                command.args(proof.as_ref().unwrap());
+                let confirmed = command.status().is_ok_and(|status| status.success());
+                if confirmed {
+                    // The system update is installed: desktop Launchers read what runs now.
+                    gizlet_launcher::inbox::describe_device(&apps::prefix());
+                }
+                confirmed
+            };
+            #[cfg(g31_launcher)]
+            {
+                if !confirm() {
+                    app.flush_writes();
+                    std::process::exit(1);
+                }
+                g31 = None;
+                app.refresh_installed_ota();
+            }
+            #[cfg(not(g31_launcher))]
+            {
                 let (tx, rx) = std::sync::mpsc::channel();
-                let confirm = move || {
-                    let confirmed = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot")
-                        .arg("confirm")
-                        .status()
-                        .is_ok_and(|status| status.success());
-                    if confirmed {
-                        // The system update is installed: desktop Launchers read what runs now.
-                        gizlet_launcher::inbox::describe_device(&apps::prefix());
-                    }
-                    confirmed
-                };
                 match std::thread::Builder::new().name("ota-confirm".into()).spawn(move || {
                     let _ = tx.send(confirm());
                 }) {
@@ -638,6 +674,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
                     Err(_) => {}
                 }
             }
+        }
+        if KMS && first_draw {
             app.load_update_status();
         }
 

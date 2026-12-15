@@ -1,6 +1,104 @@
 #!/bin/bash
 # Verify one GL stack for native apps, direct consumers and software fallback.
 set -euo pipefail
+if [[ $1 == --g31-trial ]]; then
+    # Exercise the real pair check and OTA state transitions in a private
+    # tree. Neither the display nor the machine's mount table is touched.
+    private=$(realpath "$2")
+    public=$(realpath "$3")
+    work=$(mktemp -d)
+    export HOME="$work" XDG_CACHE_HOME="$work/cache"
+    mkdir -p "$work"/{run,device/ota,legacy}
+    store="$work/device/ota"
+    candidate=v2.0.0.aBc123
+    previous=v1.0.0.abc123
+    next="$store/$candidate"
+    prev="$store/$previous"
+    rt="$next/root"
+    mkdir -p "$next/launcher/bin" "$prev/launcher/bin" "$prev/root"
+    ln -s /bin/true "$work/legacy/start"
+    ln -s /bin/true "$next/launcher/start"
+    ln -s /bin/true "$prev/launcher/start"
+    touch "$prev/confirmed" "$prev/legacy-runtime" "$next/legacy-runtime"
+    install -m 0755 "$private" "$next/launcher/bin/gizlet-launcher"
+    install -m 0755 "$public" "$prev/launcher/bin/gizlet-launcher"
+    unsquashfs -no-progress -d "$rt" "$4"
+    pin=$(sha256sum "$rt/share/doc/g31/graphics.json" | cut -d' ' -f1)
+    "$rt/bin/gizlet-run" --list "$private" > "$work/ldd"
+    for lib in libEGL.so.1 libgbm.so.1 libGLESv2.so.2 libdrm.so.2; do
+        grep -F "$lib => $rt/lib/$lib" "$work/ldd"
+    done
+    if grep -F libraylib "$work/ldd"; then exit 1; fi
+    # Run the shipped shell functions verbatim against relocated state.
+    # Use the already unpacked fixtures instead of mounting anything.
+    definitions=$(sed '/^case ${1-} in/,$d' "$5" |
+        sed -e "s|/run/gizlet-ota-|$work/run/gizlet-ota-|g" -e "s|/data/device|$work/device|g")
+    check=$(sed -n '/^check_graphics() {/,/^}/p' "$6")
+    invoke() {
+        sh -eu -c "$definitions
+$check
+"'
+            runtime_helper=verify_pair
+            verify_pair() { check_graphics "$2/root" "$2/launcher/bin/gizlet-launcher"; }
+            mountpoint() { return 0; }
+            umount() { return 0; }
+            "$@"
+        ' test "$@"
+    }
+    reject_trial() {
+        if invoke "$@"; then echo "accepted invalid trial $*" >&2; exit 1; fi
+    }
+    invoke verify_pair pair "$next"
+    invoke verify_pair pair "$prev"
+    reject_trial check_graphics "$rt"
+    reject_trial check_graphics "$rt" "$public"
+    reject_trial check_graphics "$prev/root" "$private"
+
+    ln -s "$previous" "$store/current"
+    stage_trial() {
+        ln -sfnT "$candidate" "$store/pending"
+        ln -sfnT "$candidate" "$store/attempt"
+        ln -sfnT "$candidate" "$work/run/gizlet-ota-trial"
+        ln -sfnT "$rt" "$work/run/gizlet-ota-runtime"
+        ln -sfnT "$next/launcher" "$work/run/gizlet-ota-launcher"
+    }
+    stage_trial
+    reject_trial confirm
+    reject_trial confirm "$previous" "$pin" 42
+    reject_trial confirm "$candidate" wrong 42
+    reject_trial confirm "$candidate" "$pin" 0
+    for file in share/doc/g31/graphics.json lib/libvulkan_g31.so share/glvnd/egl_vendor.d/50_g31.json; do
+        mv "$rt/$file" "$work/intact"
+        echo 'other generation' > "$rt/$file"
+        reject_trial confirm "$candidate" "$pin" 42
+        mv "$work/intact" "$rt/$file"
+    done
+    test ! -e "$next/confirmed"
+    test "$(readlink "$store/current")" = "$previous"
+    # Interrupted prior attempt, then a Launcher that exits without a flip.
+    for reason in interrupted no-flip; do
+        stage_trial
+        if [ "$reason" = no-flip ]; then rm "$store/attempt"; fi
+        invoke run "$work/legacy" factory
+        test "$(readlink "$store/current")" = "$previous"
+        test "$(cat "$store/failed")" = v2.0.0
+        test -f "$prev/confirmed" && test ! -e "$next/confirmed"
+        test ! -e "$work/run/gizlet-ota-healthy"
+        test "$(readlink "$work/run/gizlet-ota-runtime")" = "$prev/root"
+        test "$(readlink "$work/run/gizlet-ota-launcher")" = "$prev/launcher"
+    done
+    # The DRM state and cookie correlation have their own host tests.
+    # Supply a valid simulated notification only to the isolated state tree.
+    stage_trial
+    invoke confirm "$candidate" "$pin" 42
+    test "$(readlink "$store/current")" = "$candidate"
+    test "$(readlink "$store/previous")" = "$previous"
+    test -f "$next/confirmed" && test -f "$work/run/gizlet-ota-healthy"
+    test ! -e "$store/pending" && test ! -e "$store/attempt"
+    reject_trial confirm "$candidate" "$pin" 42
+    exit 0
+fi
+
 if [[ $1 == --g31-dev || $1 == --g31-package ]]; then
     mode=$1
     build=$(realpath "$2")

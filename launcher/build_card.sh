@@ -22,7 +22,14 @@ export CC=gcc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=gcc
 export LIBCLANG_PATH=/usr/lib/llvm-14/lib
 
 export GIZLET_RAYLIB_LIB=/in/raylib
-[ -f "$GIZLET_RAYLIB_LIB/libraylib.so" ] || { echo "libraylib.so missing" >&2; exit 1; }
+if [ -f /in/graphics.sha256 ]; then
+    test -f "$GIZLET_RAYLIB_LIB/libraylib.a"
+    test ! -e "$GIZLET_RAYLIB_LIB/libraylib.so"
+    GIZLET_G31_MANIFEST_SHA256=$(cat /in/graphics.sha256)
+    export GIZLET_G31_MANIFEST_SHA256
+else
+    [ -f "$GIZLET_RAYLIB_LIB/libraylib.so" ] || { echo "libraylib.so missing" >&2; exit 1; }
+fi
 
 # The crate, with Cargo reading crates from the vendor directory only.
 cp -r /in/launcher /tmp/src
@@ -44,11 +51,24 @@ export RUSTFLAGS="--remap-path-prefix=/tmp/src=. --remap-path-prefix=/in/vendor=
 cargo build --offline --locked --release --features gizlet-os
 launcher=/tmp/target/release/gizlet-launcher
 cli=/tmp/target/release/gizlet-cli
-soname=$(readelf -dW /in/raylib/libraylib.so | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
-readelf -dW "$launcher" | grep -qF "Shared library: [$soname]" || { echo "the launcher does not link $soname" >&2; exit 1; }
-if readelf -dW "$cli" | grep -qF "Shared library: [$soname]"; then
-    echo "the CLI must not link $soname" >&2
-    exit 1
+if [ -f /in/graphics.sha256 ]; then
+    dynamic=$(readelf -dW "$launcher")
+    for library in libEGL.so.1 libGLESv2.so.2 libgbm.so.1 libdrm.so.2; do
+        printf '%s\n' "$dynamic" | grep -Fq "Shared library: [$library]" ||
+            { echo "launcher lacks $library" >&2; exit 1; }
+    done
+    if readelf -dW "$launcher" "$cli" | grep -Fq 'Shared library: [libraylib'; then
+        echo "private Launcher must not also load public raylib" >&2
+        exit 1
+    fi
+    grep -aFq "GIZLET-G31-LAUNCHER=$GIZLET_G31_MANIFEST_SHA256" "$launcher"
+else
+    soname=$(readelf -dW /in/raylib/libraylib.so | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
+    readelf -dW "$launcher" | grep -qF "Shared library: [$soname]" || { echo "the launcher does not link $soname" >&2; exit 1; }
+    if readelf -dW "$cli" | grep -qF "Shared library: [$soname]"; then
+        echo "the CLI must not link $soname" >&2
+        exit 1
+    fi
 fi
 cp "$launcher" "/out/$launcher_out"
 cp "$cli" "/out/$cli_out"

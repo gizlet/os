@@ -98,6 +98,10 @@ rollback() {
 warm_runtime() {
     r=$1
     [ -d "$r/lib" ] || return 0
+    if [ -f "$r/share/doc/g31/graphics.json" ]; then
+        ( cat "$r/lib/libg31_core.so.1" "$r/lib/libEGL_g31.so.0" "$r/lib/libEGL.so.1" "$r/lib/libGLESv2.so.2" "$r/lib/libgbm.so.1" "$r/lib/libdrm.so.2" ) </dev/null >/dev/null 2>&1 9>&- &
+        return 0
+    fi
     ( cat "$r/lib/libraylib.so.600" "$r/lib/libEGL.so.1" "$r/lib/libEGL_mesa.so.0" "$r/lib/libGLESv2.so.2" "$r/lib/libgbm.so.1" "$r/lib/libdrm.so.2" "$r/lib/libasound.so.2" ) </dev/null >/dev/null 2>&1 9>&- &
     ( cat "$r/lib/libgallium"*.so* "$r/lib/dri/rockchip_dri.so" "$r/lib/dri/panfrost_dri.so" ) </dev/null >/dev/null 2>&1 9>&- &
     ( cat "$r/lib/libLLVM"*.so* ) </dev/null >/dev/null 2>&1 9>&- &
@@ -113,6 +117,8 @@ mount_candidate() {
             "$runtime_helper" mount "$store/$1" || return 1
             warm_runtime "$store/$1/root"
         fi
+    else
+        "$runtime_helper" pair "$store/$1" || return 1
     fi
     ln -sfnT -- "$store/$1/root" "$runtime" || return 1
     ln -sfnT -- "$store/$1/launcher" "$launcher"
@@ -177,6 +183,11 @@ restore() {
     if newer "$legacy_version" "${ota_version#v}"; then
         rm -f "$launcher"
     fi
+    if [ -f "$store/$committed/root/share/doc/g31/graphics.json" ] &&
+        { [ ! -L "$runtime" ] || [ ! -L "$launcher" ]; }; then
+        # Manual overrides must not leave half a private pair selected.
+        rm -f "$runtime" "$launcher"
+    fi
     printf '%s|%s|%s|%s\n' "$committed" "$(system_channel)" "$legacy_version" "$manual_runtime" > "$restored_stamp"
 }
 
@@ -184,6 +195,19 @@ confirm() {
     candidate=$(readlink "$trial")
     [ "$(pointer pending)" = "$candidate" ]
     [ "$(pointer attempt)" = "$candidate" ]
+    root="$store/$candidate/root"
+    # A legacy no-argument confirm is valid only for a normal Mesa trial.
+    # The private Launcher supplies the exact observed generation and cookie.
+    if [ "$#" -ne 0 ] || [ -e "$root/share/doc/g31/graphics.json" ] ||
+        [ -e "$root/lib/libg31_core.so.1" ] || [ -e "$root/lib/libEGL_g31.so.0" ]; then
+        [ "$#" -eq 3 ] && [ "$1" = "$candidate" ] || return 1
+        [ "$(readlink "$runtime")" = "$root" ] || return 1
+        [ "$(readlink "$launcher")" = "$store/$candidate/launcher" ] || return 1
+        pin=$(sha256sum "$root/share/doc/g31/graphics.json") || return 1
+        [ "$2" = "${pin%% *}" ] || return 1
+        case "$3" in ""|0*|*[!0-9]*) return 1 ;; esac
+        "$runtime_helper" pair "$store/$candidate" || return 1
+    fi
     current=$(pointer current || :)
     mark_confirmed "$candidate"
     if [ -n "$current" ] && [ "$current" != "$candidate" ]; then
@@ -267,7 +291,7 @@ run() {
 case ${1-} in
     run) run "$2" "$3" ;;
     restore) restore "$2" ;;
-    confirm) confirm ;;
+    confirm) shift; confirm "$@" ;;
     supervise) shift; supervise "$@" ;;
     *) exit 2 ;;
 esac

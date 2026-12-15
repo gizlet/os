@@ -92,6 +92,11 @@ only for an isolated diagnostic run. This preserves explicit EGL and Vulkan
 loader choices and emits a diagnostic message. Exclude those results from
 qualification even if the application starts successfully.
 
+The [private trial Launcher](../launcher/README.md#testing-the-g31-trial-launcher)
+uses the same manifest pin. Its DRM observation interface is compiled only
+into its static raylib archive. Standalone reload rejects this development
+image. An ordinary Mesa Launcher cannot confirm a G31 trial.
+
 ## Graphics probe
 
 ```sh
