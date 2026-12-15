@@ -3,6 +3,7 @@
 # in CI, but not on a Mac, where the release_tests suite skips them.
 load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//devops/bazel/krun:defs.bzl", "vm_test")
 load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "raylib_library", "runtime_library")
 
@@ -151,6 +152,27 @@ filegroup(
     name = "raylib62-copyright",
     srcs = [":raylib62"],
     output_group = "copyright",
+)
+
+# Both ES3 patches apply to their raylib with --fuzz=0 and make the same
+# changes, apart from backports of what the other raylib has upstream. The code
+# they share is in gizlet_drm.c, gizlet_audio.c and gizlet_app.c.
+sh_test(
+    name = "raylib_es3_patches_test",
+    size = "small",
+    srcs = ["raylib_es3_patches_test.sh"],
+    args = [
+        "$(rootpath @raylib//:raylib-6.0.tar.gz)",
+        "$(rootpath :raylib-es3.patch)",
+        "$(rootpath @raylib//:raylib-6.2.tar.gz)",
+        "$(rootpath :raylib62-es3.patch)",
+    ],
+    data = [
+        ":raylib-es3.patch",
+        ":raylib62-es3.patch",
+        "@raylib//:raylib-6.0.tar.gz",
+        "@raylib//:raylib-6.2.tar.gz",
+    ],
 )
 
 # Private LGPL-only FFmpeg backing libraries for Runtime 1's bundled

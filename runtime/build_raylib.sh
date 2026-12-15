@@ -26,8 +26,10 @@ if [ -d /in/patches ]; then
         patch_names="${patch_names:+$patch_names, }runtime/${patch_file##*/}"
     done
 fi
-# The ES3 patch includes the Gizlet app client at the end of rcore_drm.c.
-cp /in/gizlet_app.c /in/gizlet_app.h /tmp/raylib/src/platforms/
+# The ES3 patches include the Gizlet display handoff and app client at the end
+# of rcore_drm.c, and the Gizlet audio controls in raudio.c.
+cp /in/gizlet_drm.c /in/gizlet_app.c /in/gizlet_app.h /tmp/raylib/src/platforms/
+cp /in/gizlet_audio.c /tmp/raylib/src/
 # raylib is C only, but its project() also asks for a C++ compiler, which the build VM lacks.
 sed -i 's/^project(raylib)$/project(raylib C)/' /tmp/raylib/CMakeLists.txt
 grep -q '^project(raylib C)$' /tmp/raylib/CMakeLists.txt
