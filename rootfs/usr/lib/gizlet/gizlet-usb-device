@@ -21,6 +21,7 @@ GADGET="$GADGET_ROOT/gizlet-ncm"
 MAC_FILE=/data/device/settings/usb-gadget-mac
 FALLBACK_MAC_FILE="$STATE_DIR/mac"
 MAX2_ROUTE_MODE=/sys/bus/platform/devices/r36-usb-route/mode
+V30_WIFI_MODE=/sys/bus/platform/devices/r36-wifi-power/mode
 V30_WIFI_POWER=/sys/bus/platform/devices/r36-wifi-power/internal_wifi
 RELAY_UNIT=gizlet-usb-relay.service
 RELAY_STATE=/run/gizlet/usb-relay.json
@@ -122,6 +123,12 @@ set_usb_role() {
 set_max2_mode() {
     if [ -w "$MAX2_ROUTE_MODE" ]; then
         printf '%s\n' "$1" > "$MAX2_ROUTE_MODE"
+    fi
+}
+
+set_v30_mode() {
+    if [ -w "$V30_WIFI_MODE" ]; then
+        printf '%s\n' "$1" > "$V30_WIFI_MODE"
     fi
 }
 
@@ -284,12 +291,22 @@ cmd_on() {
     : > "$ACTIVE_FILE"
     rm -f "$AWAITING_FILE"
 
-    if [ -e "$MAX2_ROUTE_MODE" ] || [ -e "$V30_WIFI_POWER" ]; then
+    if [ -e "$MAX2_ROUTE_MODE" ] || [ -e "$V30_WIFI_MODE" ] || [ -e "$V30_WIFI_POWER" ]; then
         if systemctl is-active --quiet iwd.service 2>/dev/null; then
             : > "$RESTORE_WIFI_FILE"
             systemctl stop iwd.service 2>/dev/null || true
         fi
-        if [ -w "$V30_WIFI_POWER" ]; then
+        if [ -w "$V30_WIFI_MODE" ]; then
+            if ! set_v30_mode external_device; then
+                rm -f "$ACTIVE_FILE"
+                if [ -e "$RESTORE_WIFI_FILE" ]; then
+                    rm -f "$RESTORE_WIFI_FILE"
+                    systemctl start --no-block iwd.service 2>/dev/null || true
+                fi
+                echo 'wifi_quiesce_failed' >&2
+                exit 6
+            fi
+        elif [ -w "$V30_WIFI_POWER" ]; then
             printf '0\n' > "$V30_WIFI_POWER" || true
         fi
         if [ -w "$MAX2_ROUTE_MODE" ]; then
@@ -309,6 +326,7 @@ cmd_on() {
     done
     if [ -z "$udc" ]; then
         rm -f "$ACTIVE_FILE"
+        [ -w "$V30_WIFI_MODE" ] && set_v30_mode off || true
         set_usb_role host || true
         if [ -e "$RESTORE_WIFI_FILE" ]; then
             rm -f "$RESTORE_WIFI_FILE"
@@ -350,6 +368,7 @@ cmd_on() {
 finish_return_host() {
     rm -f "$ACTIVE_FILE" "$AWAITING_FILE" "$RELAY_STATE" "$DNSSD_FILE"
     systemctl try-reload-or-restart --no-block systemd-resolved.service 2>/dev/null || true
+    [ -w "$V30_WIFI_MODE" ] && set_v30_mode off || true
     set_usb_role host || true
     if [ -e "$RESTORE_WIFI_FILE" ]; then
         rm -f "$RESTORE_WIFI_FILE"
@@ -381,6 +400,7 @@ cmd_off() {
         : > "$ACTIVE_FILE"
         : > "$AWAITING_FILE"
         [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_device || true
+        [ -w "$V30_WIFI_MODE" ] && set_v30_mode external_device || true
         set_usb_role device || true
         echo 'cable_attached' >&2
         exit 4
@@ -406,6 +426,7 @@ cmd_boot_guard() {
         set_usb_role device
     else
         rm -f "$ACTIVE_FILE" "$AWAITING_FILE"
+        [ -w "$V30_WIFI_MODE" ] && set_v30_mode off || true
         set_usb_role host
         [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_host || true
     fi

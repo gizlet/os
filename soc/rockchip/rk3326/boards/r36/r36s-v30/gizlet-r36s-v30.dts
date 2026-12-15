@@ -87,7 +87,9 @@
  * The stock V30 tree names LDO9 vcc_wifi at 3.3 V; ROCKNIX leaves it unused.
  * Because the onboard RTL8188EU shares usb20_otg with the external OTG port,
  * r36s-v30-wifi-power enables LDO9 when iwd starts (unless an external wireless
- * adapter is already on OTG) and disables it when iwd stops to free OTG.
+ * adapter is already on OTG), disables it when iwd stops, and in USB Device
+ * mode (mode=external_device) keeps LDO9 powered while soft-disconnecting the
+ * RTL8188EU USB PHY so its unpowered ESD clamp diodes do not pull D+/D- low.
  */
 &rk817 {
 	regulators {

@@ -330,6 +330,10 @@ def main():
                        "usr/lib/systemd/system/iwd.service.d/r36v30-route.conf"):
         route_text = (root / route_conf).read_text()
         assert "303a:4002" in route_text and "0bda:1a2b" in route_text, route_conf
+        for directive in ("ExecStartPre=", "ExecStopPost="):
+            lines = [line for line in route_text.splitlines() if line.startswith(directive)]
+            assert lines and all("/run/gizlet/usb-device/active" in line for line in lines), \
+                f"{route_conf} {directive} must guard /run/gizlet/usb-device/active"
     # ZeroCD / driver-disk USB Wi-Fi adapters (such as Realtek 0bda:1a2b) switch automatically via udev.
     for tool in ("usr/sbin/usb_modeswitch", "usr/sbin/usb_modeswitch_dispatcher", "usr/lib/udev/usb_modeswitch"):
         assert (root / tool).stat().st_mode & 0o111, f"/{tool} is executable"
@@ -372,6 +376,8 @@ def main():
     assert "TimeoutStopSec=" in usb_relay_unit, usb_relay_unit
     usb_device_script = (root / "usr/lib/gizlet/gizlet-usb-device").read_text()
     assert "printf '\\n' > \"$GADGET/UDC\"" in usb_device_script, "teardown_gadget must write non-empty unbind to UDC"
+    assert "/sys/bus/platform/devices/r36-wifi-power/mode" in usb_device_script, \
+        "gizlet-usb-device must quiesce V30 RTL8188EU via r36-wifi-power/mode"
     assert (root / "usr/lib/gizlet/gizlet-usb-device").stat().st_mode & 0o111, "gizlet-usb-device is executable"
     usb_status = json.loads(output("sh", str(root / "usr/lib/gizlet/gizlet-usb-device"), "status"))
     assert isinstance(usb_status.get("available"), bool), usb_status
