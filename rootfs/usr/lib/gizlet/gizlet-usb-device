@@ -361,7 +361,7 @@ cmd_on() {
     done
     if [ -z "$udc" ]; then
         rm -f "$ACTIVE_FILE"
-        [ -w "$V30_WIFI_MODE" ] && set_v30_mode off || true
+        [ -w "$V30_WIFI_MODE" ] && [ "$(read_v30_mode || true)" = "external_device" ] && set_v30_mode off || true
         set_usb_role host || true
         if [ -e "$RESTORE_WIFI_FILE" ]; then
             rm -f "$RESTORE_WIFI_FILE"
@@ -403,7 +403,7 @@ cmd_on() {
 finish_return_host() {
     rm -f "$ACTIVE_FILE" "$AWAITING_FILE" "$RELAY_STATE" "$DNSSD_FILE"
     systemctl try-reload-or-restart --no-block systemd-resolved.service 2>/dev/null || true
-    [ -w "$V30_WIFI_MODE" ] && set_v30_mode off || true
+    [ -w "$V30_WIFI_MODE" ] && [ "$(read_v30_mode || true)" = "external_device" ] && set_v30_mode off || true
     set_usb_role host || true
     if [ -e "$RESTORE_WIFI_FILE" ]; then
         rm -f "$RESTORE_WIFI_FILE"
@@ -460,7 +460,7 @@ cmd_boot_guard() {
         set_usb_role device
     else
         rm -f "$ACTIVE_FILE" "$AWAITING_FILE"
-        [ -w "$V30_WIFI_MODE" ] && set_v30_mode off || true
+        [ -w "$V30_WIFI_MODE" ] && [ "$(read_v30_mode || true)" = "external_device" ] && set_v30_mode off || true
         set_usb_role host
         [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_host || true
     fi

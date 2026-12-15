@@ -298,7 +298,8 @@ done
         assert v30_mode.read_text().strip() == "external_device"
         assert not awaiting_file.exists()
 
-        # 3. V30 off -> awaiting_unplug -> unplug -> poll-unplug restores mode=off, host, and iwd.
+        # 3. V30 off -> awaiting_unplug -> unplug -> poll-unplug restores mode=off, host, and iwd;
+        #    a subsequent off while already in host/internal_wifi mode must preserve onboard Wi-Fi.
         udc_state_file.write_text("configured\n")
         assert run_script("off").returncode == 4
         udc_state_file.write_text("not attached\n")
@@ -307,6 +308,12 @@ done
         assert v30_mode.read_text().strip() == "off"
         assert role_file.read_text().strip() == "host"
         assert mock_iwd.exists() and not active_file.exists()
+
+        v30_mode.write_text("internal_wifi\n")
+        res = run_script("off")
+        assert res.returncode == 0, res.stderr
+        assert v30_mode.read_text().strip() == "internal_wifi"
+        assert role_file.read_text().strip() == "host"
 
         # 4. Boot-with-cable regression: boot-guard keeps device role with mode=off; on refuses
         #    while cable is attached (no host VBUS backfeed, no false external_device), and once
