@@ -2,7 +2,7 @@
 
 A Gizlet runtime is the set of libraries that launchers and apps run against, separate from the read-only base: base updates do not change what apps see, and a runtime can be updated without writing a new card. It is not specific to one board: runtime 1 serves any arm64 Gizlet OS device.
 
-Runtime 1 holds Debian forky's own builds of glibc, OpenSSL 3, Mesa 26.2, libdrm, Vulkan loader (`libvulkan1`), PanVK (`libvulkan_panfrost.so`), Lavapipe (`libvulkan_lvp.so`) and their dependencies, locked in [packages.lock.json](packages.lock.json) from [packages.json](packages.json) with `"required": false`, so it carries libraries only and is fully self-contained without falling back to the read-only trixie base's shared libraries. Mesa brings every Gallium driver Debian builds, Panfrost among them, and llvmpipe, which renders on the CPU where no GPU driver is available; for Vulkan it ships PanVK for Mali GPUs and Lavapipe for CPU fallback. llvmpipe and Lavapipe compile shaders with LLVM at run time, so the runtime carries libLLVM 22.
+Runtime 1 builds its OpenGL stack from [Mesa 26.3.2](../third_party/mesa/README.md) with Panfrost for the Mali-G31 and Softpipe for CPU rendering. EGL, GBM, GLX and the DRI entry points use the same Gallium library. Debian forky supplies glibc, OpenSSL 3, libdrm, GLVND, the Vulkan loader, PanVK, Lavapipe and their dependencies, locked in [packages.lock.json](packages.lock.json) from [packages.json](packages.json). The Vulkan CPU fallback uses LLVM 22. Runtime 1 resolves all shared libraries from its own image.
 
 Runtime 1 exposes `libpng16.so.16`, `libfreetype.so.6` and both JPEG ABIs. Debian supplies `libjpeg.so.62` (`LIBJPEG_6.2`). The [pinned libjpeg-turbo source](../third_party/libjpeg_turbo/repositories.bzl) builds `libjpeg.so.8` (`LIBJPEG_8.0`) with `WITH_JPEG8`. Applications keep their original SONAME requirements. The two ABIs cannot be substituted with a symlink. This software is based in part on the work of the Independent JPEG Group.
 
@@ -21,7 +21,7 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 
 | Path | Contents |
 | --- | --- |
-| `lib/` | glibc with its loader `ld-linux-aarch64.so.1`, OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`), libglvnd's `libEGL.so.1` and `libGLESv2.so.2`, Mesa's `libEGL_mesa.so.0`, `libgbm.so.1` and `libgallium`, Vulkan loader `libvulkan.so.1` and ICDs (`libvulkan_panfrost.so`, `libvulkan_lvp.so`), libdrm, LLVM, raylib (`libraylib.so.600` and `libraylib.so.620`), SDL2 (`libSDL2-2.0.so.0`, built slim for KMSDRM/GLES/Wayland client/ALSA/udev), GStreamer, and PDFium's `libpdfium.so`, which draws PDF pages for printers that read only raster |
+| `lib/` | glibc with its loader `ld-linux-aarch64.so.1`, OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`), libglvnd's `libEGL.so.1` and `libGLESv2.so.2`, Mesa's `libEGL_mesa.so.0`, `libGLX_mesa.so.0`, `libgbm.so.1` and `libgallium`, Vulkan loader `libvulkan.so.1` and ICDs (`libvulkan_panfrost.so`, `libvulkan_lvp.so`), libdrm, LLVM, raylib (`libraylib.so.600` and `libraylib.so.620`), SDL2 (`libSDL2-2.0.so.0`, built slim for KMSDRM/GLES/Wayland client/ALSA/udev), GStreamer, and PDFium's `libpdfium.so`, which draws PDF pages for printers that read only raster |
 | `include/gizlet_app.h` | The app lifecycle and media session API that `libraylib.so.600` and `libraylib.so.620` export: the FN menu's focus, background audio and the Now Playing session. See [Background audio](../launcher/README.md#background-audio) |
 | `lib/gstreamer-1.0/` | Selected GStreamer playback/codec plugins (`libgstlibav.so`, `libgstv4l2codecs.so`, etc.); the runtime's minimal LGPL-only FFmpeg libraries (`libav*.so.*`) exist solely as private backing libraries for `libgstlibav.so` (matching Debian's `gstreamer1.0-libav` SONAME) and are not part of the public app ABI |
 | `lib/alsa-lib/` | ALSA BlueALSA PCM and CTL plugins (`libasound2-plugin-bluez`) loaded automatically by Runtime 1's `libasound` when `/run/gizlet-asound.conf` routes sound to a Bluetooth speaker |
@@ -58,15 +58,13 @@ The command copies the image into a new directory, mounts it read-only and check
 
 This command accepts local images and requires a compatible runtime 1 build. Install a Launcher and CLI release that supports runtime reloading if you use a separate Launcher bundle. Keep each mounted image intact and use the reload command to activate another build.
 
-## Optional Mali-G31 driver
+## Mali-G31 graphics
 
-For direct GLES rendering tests on RK3326, the [optional Mesa build](../third_party/mesa/README.md) adds a private Panfrost stack. The expanded-card O3 build and the optional compact image both use Mesa 26.3.2 with Gizlet’s port of the Zenith patches and per-app GL settings. Use `GIZLET_PANFROST_G31=1` with `gizlet-run` to select the G31 stack. Its [GLThread default](00-gizlet-g31.conf) applies to OpenGL and GLES applications, with Mesa’s per-app exceptions. Use `mesa_glthread=false` to disable the worker for one launch. Debian Mesa remains the default graphics stack.
+The launcher, raylib apps and programs that load Runtime 1’s libraries directly share the same [Mesa build](../third_party/mesa/README.md). The DRM backend in raylib 6.0 uses the same ES3 attributes to count and retrieve EGL window configurations, matching the behavior in 6.2. The GLX vendor library in Runtime 1 lets Xwayland clients resolve the matching Gallium backend through the usual runtime-first library search order.
 
-### Updating the optional driver
+The [GLThread default](00-gizlet-g31.conf) enables a GL command worker and respects Mesa’s application exceptions. Use `mesa_glthread=false` to disable the worker for one launch. A package that puts bundled drivers first may bypass these defaults.
 
-On a compatible installation with an expanded data partition, build the [standalone Runtime 1 image](../third_party/mesa/README.md#build-and-compare) and follow [local activation](#activating-a-new-build). Restart the launcher before starting an application from its menu so the next process inherits the selected runtime. The new userspace driver requires no card reflash or kernel change.
-
-Current [stable](../.github/workflows/release.yml) and [development](../.github/workflows/dev-release.yml) OTA jobs package the standard `//runtime:gizlet-runtime-1` target without the G31 option. Installing a later OTA can switch back to its bundled runtime. Check the active runtime ID and the loaded library after an update.
+The card, stable OTA and development OTA all use `//runtime:gizlet-runtime-1`. For manual testing, follow [local activation](#activating-a-new-build) and restart the launcher before testing an app from the menu. Keep the previous known-good runtime available for rollback. A subsequent OTA can select the runtime in its signed manifest.
 
 ## Graphics probe
 
@@ -75,7 +73,7 @@ Current [stable](../.github/workflows/release.yml) and [development](../.github/
 PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 /data/device/runtime/1/bin/gizlet-run /data/device/runtime/1/bin/gizlet-vk-info
 ```
 
-`gizlet-gl-info` requests an OpenGL ES 3.0 context: the R36S reports `Mali-G31 (Panfrost)` on `/dev/dri/renderD128`, while QEMU reports `llvmpipe` on EGL's surfaceless platform. `gizlet-vk-info` enumerates Vulkan physical devices via `VK_DRIVER_FILES`: QEMU reports Lavapipe (`llvmpipe`), while R36S with `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` exposes `Mali-G31` via PanVK alongside Lavapipe. [Build](build_runtime.sh) · [GL Probe](gl-info.c) · [Vulkan Probe](vk-info.c)
+`gizlet-gl-info` requests an OpenGL ES 3.0 context: the R36S reports `Mali-G31 (Panfrost)` on `/dev/dri/renderD128`, while QEMU reports `softpipe` on EGL’s surfaceless platform. `gizlet-vk-info` enumerates Vulkan physical devices via `VK_DRIVER_FILES`: QEMU reports Lavapipe (`llvmpipe`), while R36S with `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` exposes `Mali-G31` via PanVK alongside Lavapipe. [Build](build_runtime.sh) · [GL Probe](gl-info.c) · [Vulkan Probe](vk-info.c)
 
 ```sh
 bazel build --config=rk3326 //runtime:raylib //runtime:raylib62 //runtime:gizlet-runtime-1

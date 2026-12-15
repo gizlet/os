@@ -21,6 +21,7 @@ int main(void) {
     if (n < 0 || (size_t)n >= sizeof(backend)) return 1;
     if (!dlopen("libgbm.so.1", RTLD_NOW) ||
         !dlopen("libEGL_mesa.so.0", RTLD_NOW) ||
+        !dlopen("libGLX_mesa.so.0", RTLD_NOW) ||
         !dlopen(backend, RTLD_NOW)) {
         fprintf(stderr, "%s\n", dlerror());
         return 1;

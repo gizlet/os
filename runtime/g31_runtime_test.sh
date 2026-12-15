@@ -1,5 +1,5 @@
 #!/bin/bash
-# The build VM has no Mali hardware. Verify packaging and loader selection.
+# Verify one GL stack for native apps, direct consumers and software fallback.
 set -euo pipefail
 mkdir expected
 tar -xf "$1" -C expected
@@ -7,29 +7,33 @@ rt=$PWD/runtime
 unsquashfs -no-progress -d "$rt" "$2"
 grep -Eq '^r1-[[:xdigit:]]{8}$' "$rt/runtime-id"
 test -s "$rt/share/doc/mesa-libgallium/copyright"
-for notice in CREDITS.md license.rst MIT; do
-    cmp "expected/notices/$notice" "$rt/share/doc/mesa-g31/$notice"
+test -s "$rt/share/drirc.d/00-gizlet-g31.conf"
+test ! -e "$rt/lib/g31"
+test ! -e "$rt/lib/stock"
+for file in $(cd expected && find lib share -type f); do
+    cmp "expected/$file" "$rt/$file"
 done
-for conf in 00-mesa-defaults.conf 01-zenith-panfrost.conf; do
-    cmp "expected/drirc.d/$conf" "$rt/lib/g31/drirc.d/$conf"
-done
-for lib in expected/libEGL_mesa.so.0 expected/libgbm.so.1 expected/libgallium-26.3.2.so expected/gbm/dri_gbm.so; do
-    cmp "$lib" "$rt/lib/g31/${lib##*/}"
+for pattern in 'libEGL_mesa.so*' 'libgbm.so*' 'libgallium-*.so' 'dri_gbm.so'; do
+    test "$(find "$rt/lib" -name "$pattern" | wc -l)" -eq 1
 done
 
 export HOME=$PWD XDG_CACHE_HOME=$PWD/cache
-# Exercise the actual launcher and dynamic linker without a render node.
 gcc -O2 -Wall -Wextra -Werror -o probe "$3" -ldl
-for opt in 0 1; do
-    libs=$rt/lib
-    gbm=$rt/lib/gbm
-    if [[ "$opt" = 1 ]]; then libs=$rt/lib/g31; gbm=$libs; fi
-    GIZLET_PANFROST_G31=$opt "$rt/bin/gizlet-run" "$PWD/probe" >loaded
-    grep -Fx "$libs/libEGL_mesa.so.0" loaded
-    grep -Fx "$libs/libgbm.so.1" loaded
-    grep -Fx "$gbm/dri_gbm.so" loaded
-    grep -Fx "$libs"/libgallium-*.so loaded
+for mode in launcher direct; do
+    echo "Driver selection $mode"
+    if [[ $mode == launcher ]]; then
+        "$rt/bin/gizlet-run" "$PWD/probe" >loaded
+    else
+        GBM_BACKENDS_PATH="$rt/lib/gbm" "$rt/lib/ld-linux-aarch64.so.1" --library-path "$rt/lib" "$PWD/probe" >loaded
+    fi
+    grep -Fx "$rt/lib/libEGL_mesa.so.0" loaded
+    grep -Fx "$rt/lib/libgbm.so.1" loaded
+    grep -Fx "$rt/lib/libGLX_mesa.so.0" loaded
+    grep -Fx "$rt/lib/gbm/dri_gbm.so" loaded
+    grep -Fx "$rt/lib/libgallium-26.3.2.so" loaded
     test "$(grep -c '/libgallium-' loaded)" = 1
 done
-# Software rendering must still work when the G31 stack is not selected.
-LIBGL_ALWAYS_SOFTWARE=1 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info" | grep 'render: ok'
+LIBGL_ALWAYS_SOFTWARE=1 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info" >software
+grep -F 'Mesa 26.3.2' software
+grep -F 'renderer: softpipe' software
+grep -F 'render: ok' software

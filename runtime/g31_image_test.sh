@@ -2,10 +2,12 @@
 # Exercise the card layout with a local file, including the ext4 journal.
 set -euo pipefail
 image=$1
-unsquashfs -no-progress -d rt "$image" lib/g31 lib/gbm lib/dri/rockchip_dri.so lib/dri/libdril_dri.so bin/gizlet-run
-for so in libEGL_mesa.so.0 libgbm.so.1 libgallium-26.3.2.so dri_gbm.so \
-    drirc.d/00-gizlet-g31.conf drirc.d/00-mesa-defaults.conf drirc.d/01-zenith-panfrost.conf; do
-    test -s "rt/lib/g31/$so" || { echo "Missing $so. Build with --define=gizlet_g31=1" >&2; exit 1; }
+unsquashfs -no-progress -d rt "$image" lib/gbm lib/dri lib/libEGL_mesa.so.0 lib/libgbm.so.1 \
+    'lib/libgallium-*.so' share/drirc.d bin/gizlet-run
+test "$(find rt/lib -name 'libgallium-*.so' | wc -l)" -eq 1
+for file in lib/libEGL_mesa.so.0 lib/libgbm.so.1 lib/libgallium-26.3.2.so lib/dri/swrast_dri.so \
+    share/drirc.d/00-gizlet-g31.conf share/drirc.d/00-mesa-defaults.conf share/drirc.d/01-zenith-panfrost.conf; do
+    test -s "rt/$file" || { echo "Missing $file in Runtime 1" >&2; exit 1; }
 done
 test -s rt/lib/gbm/dri_gbm.so
 test -s rt/lib/dri/rockchip_dri.so

@@ -162,10 +162,9 @@ def _gizlet_runtime_impl(ctx):
         ctx.file._vk_info: "vk-info.c",
         ctx.file._font_builder: "build_fonts.py",
         ctx.file._app_header: "gizlet_app.h",
+        ctx.file.g31_driver: "g31.tar",
+        ctx.file._g31_defaults: "00-gizlet-g31.conf",
     }
-    if ctx.file.g31_driver:
-        inputs[ctx.file.g31_driver] = "g31.tar"
-        inputs[ctx.file._g31_defaults] = "00-gizlet-g31.conf"
     for font_input in ctx.files.font_inputs:
         inputs[font_input] = "font-inputs/" + font_input.basename
     for deb in ctx.files.debs:
@@ -204,7 +203,7 @@ gizlet_runtime = rule(
         "debs": attr.label(mandatory = True, allow_files = [".deb"], doc = "The runtime's Debian libraries."),
         "standalone_debs": attr.label(allow_files = [".deb"], doc = "Debian packages locked without their dependencies; the build takes chosen files from them."),
         "font_inputs": attr.label(mandatory = True, allow_files = True),
-        "g31_driver": attr.label(allow_single_file = [".tar"], doc = "Optional private Panfrost EGL/GBM libraries."),
+        "g31_driver": attr.label(mandatory = True, allow_single_file = [".tar"], doc = "Runtime 1 Mesa libraries and profiles."),
         "libraries": attr.label_list(allow_files = True, doc = "Shared libraries built here, installed in lib/ under their SONAMEs."),
         "notices": attr.label_keyed_string_dict(allow_files = True, doc = "Copyright notices of the built libraries -> name of their share/doc directory."),
         "out": attr.output(mandatory = True),

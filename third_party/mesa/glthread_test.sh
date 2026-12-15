@@ -5,22 +5,23 @@ set -euo pipefail
 tar -xf "$1"
 rt=$PWD/runtime
 unsquashfs -no-progress -d "$rt" "$2"
-test ! -e "$rt/lib/g31/libpanfrost_noop_drm_shim.so"
+test ! -e "$rt/lib/libpanfrost_noop_drm_shim.so"
 # Resolve the graphics DSOs' newer libc dependencies at load time. Objects in
 # the test itself are still checked by ld. Bind every symbol at startup.
 gcc -O2 -Wall -Wextra -Werror -Iinclude "$3" -L"$rt/lib" -Wl,--allow-shlib-undefined \
-    -l:libEGL.so.1 -l:libGLESv2.so.2 -o draw
+    -l:libEGL.so.1 -l:libGLESv2.so.2 -l:libgbm.so.1 -o draw
 export HOME=$PWD MESA_SHADER_CACHE_DISABLE=true PAN_GPU_ID=7093
-export __EGL_VENDOR_LIBRARY_DIRS="$rt/share/glvnd/egl_vendor.d" GBM_BACKENDS_PATH="$rt/lib/g31"
-export DRIRC_CONFIGDIR="$rt/lib/g31/drirc.d"
+export __EGL_VENDOR_LIBRARY_DIRS="$rt/share/glvnd/egl_vendor.d" GBM_BACKENDS_PATH="$rt/lib/gbm"
+export DRIRC_CONFIGDIR="$rt/share/drirc.d"
 unset PAN_GLTHREAD mesa_glthread
 run() {
     echo "Testing profile $1"
-    MESA_PROCESS_NAME="$1" LD_BIND_NOW=1 "$rt/lib/ld-linux-aarch64.so.1" --library-path "$rt/lib/g31:$rt/lib" \
+    MESA_PROCESS_NAME="$1" LD_BIND_NOW=1 "$rt/lib/ld-linux-aarch64.so.1" --library-path "$rt/lib" \
         --preload "$PWD/libpanfrost_noop_drm_shim.so" "$PWD/draw" "$2"
 }
 # Verify the packaged default with no environment override or matching
 # Zenith profile. Mesa's texture workaround for pol.exe must still win.
+run gbm-window window
 run draw 1
 run gtasa 1
 run pol.exe 0

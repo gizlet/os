@@ -3,7 +3,7 @@
  * The runtime's own glibc loader starts the program with the runtime's
  * libraries, so it does not depend on the read-only base's glibc. EGL, GLES and
  * GBM come from the runtime's Mesa: the GPU's driver where the kernel offers
- * one (Panfrost on the R36S), llvmpipe on the CPU otherwise.
+ * one (Panfrost on the R36S), a software renderer on the CPU otherwise.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -22,23 +22,6 @@ static bool is_dir(const char *path) {
 
 static bool is_writable_dir(const char *path) {
     return is_dir(path) && access(path, W_OK) == 0;
-}
-
-static bool has_g31_driver(const char *runtime) {
-    // Missing files could otherwise resolve against the normal library path.
-    static const char *const files[] = {
-        "libEGL_mesa.so.0", "libgbm.so.1", "libgallium-26.3.2.so", "dri_gbm.so",
-        "drirc.d/00-gizlet-g31.conf", "drirc.d/00-mesa-defaults.conf", "drirc.d/01-zenith-panfrost.conf",
-    };
-    char path[PATH_MAX + 64];
-    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
-        struct stat st;
-        int n = snprintf(path, sizeof(path), "%s/lib/g31/%s", runtime, files[i]);
-        if (n <= 0 || (size_t)n >= sizeof(path) || stat(path, &st) != 0 ||
-            !S_ISREG(st.st_mode) || st.st_size == 0 || access(path, R_OK) != 0)
-            return false;
-    }
-    return true;
 }
 
 static bool valid_id_char(unsigned char c) {
@@ -166,16 +149,9 @@ int main(int argc, char **argv) {
 
     set_joined("__EGL_VENDOR_LIBRARY_DIRS", runtime, "/share/glvnd/egl_vendor.d");
     set_joined("LIBGL_DRIVERS_PATH", runtime, "/lib/dri");
-    const char *choice = getenv("GIZLET_PANFROST_G31");
-    bool g31 = choice && strcmp(choice, "1") == 0;
-    if (g31 && !has_g31_driver(runtime)) {
-        fputs("gizlet-run: runtime lacks the optional G31 driver or a required component\n", stderr);
-        return 1;
-    }
-    set_joined("GBM_BACKENDS_PATH", runtime, g31 ? "/lib/g31" : "/lib/gbm");
-    if (g31) {
-        set_joined("DRIRC_CONFIGDIR", runtime, "/lib/g31/drirc.d");
-    }
+    set_joined("GBM_BACKENDS_PATH", runtime, "/lib/gbm");
+    snprintf(path, sizeof(path), "%s/share/drirc.d", runtime);
+    if (is_dir(path)) setenv("DRIRC_CONFIGDIR", path, 1);
 
     const char *vk = getenv("VK_DRIVER_FILES");
     if (!vk || !vk[0]) {
@@ -254,10 +230,9 @@ int main(int argc, char **argv) {
     }
 
     char loader[PATH_MAX + 64];
-    char libdir[PATH_MAX * 2 + 32];
+    char libdir[PATH_MAX + 32];
     int ln = snprintf(loader, sizeof(loader), "%s/lib/ld-linux-aarch64.so.1", runtime);
-    int dn = g31 ? snprintf(libdir, sizeof(libdir), "%s/lib/g31:%s/lib", runtime, runtime)
-                 : snprintf(libdir, sizeof(libdir), "%s/lib", runtime);
+    int dn = snprintf(libdir, sizeof(libdir), "%s/lib", runtime);
     if (ln <= 0 || (size_t)ln >= sizeof(loader) || dn <= 0 || (size_t)dn >= sizeof(libdir)) {
         fputs("gizlet-run: runtime path too long\n", stderr);
         return 1;

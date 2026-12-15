@@ -1,8 +1,10 @@
-// Exercise the private driver with Mesa's no-op DRM shim. It never draws pixels.
+// Exercise the packaged driver with Mesa's no-op DRM shim. It never draws pixels.
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <assert.h>
+#include <fcntl.h>
+#include <gbm.h>
 #include <glob.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,8 +37,50 @@ static void attach(GLuint program, GLenum type, const char *src) {
     glDeleteShader(shader);
 }
 
+// A surfaceless context alone can pass even if the launcher cannot create
+// its DRM window. Check the legacy count query and raylib's ES3 request.
+static void check_window_config(void) {
+    const char *ext = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+    assert(ext && strstr(ext, "EGL_KHR_platform_gbm"));
+    assert(strstr(ext, "EGL_KHR_platform_wayland"));
+    assert(strstr(ext, "EGL_KHR_platform_x11"));
+    int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    assert(fd >= 0);
+    struct gbm_device *device = gbm_create_device(fd);
+    assert(device);
+    EGLDisplay display = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, device, NULL);
+    assert(eglInitialize(display, NULL, NULL));
+    const EGLint attrs[] = {
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_DEPTH_SIZE, 24, EGL_SAMPLE_BUFFERS, 0, EGL_SAMPLES, 0, EGL_NONE,
+    };
+    EGLint legacy, count, written;
+    assert(eglChooseConfig(display, NULL, NULL, 0, &legacy) && legacy > 0);
+    assert(eglChooseConfig(display, attrs, NULL, 0, &count) && count > 0);
+    EGLConfig *configs = calloc(count, sizeof(*configs));
+    assert(configs);
+    assert(eglChooseConfig(display, attrs, configs, count, &written) && written == count);
+    int found = 0;
+    for (int i = 0; i < written; ++i) {
+        EGLint visual;
+        assert(eglGetConfigAttrib(display, configs[i], EGL_NATIVE_VISUAL_ID, &visual));
+        if (visual == GBM_FORMAT_ARGB8888) found = 1;
+    }
+    assert(found);
+    printf("GBM window configs legacy=%d ES3=%d ARGB8888 available\n", legacy, count);
+    free(configs);
+    assert(eglTerminate(display));
+    gbm_device_destroy(device);
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (!strcmp(argv[1], "window")) {
+        check_window_config();
+        return 0;
+    }
     EGLDisplay display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);
     assert(eglInitialize(display, NULL, NULL));
     const EGLint attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
