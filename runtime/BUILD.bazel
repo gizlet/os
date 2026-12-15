@@ -1,3 +1,7 @@
+# Its C tests run on the computer running Bazel, so they build only for a
+# platform of that computer's kind: under --config=rk3326 on AArch64 Linux, as
+# in CI, but not on a Mac, where the release_tests suite skips them.
+load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 load("//devops/bazel/krun:defs.bzl", "vm_test")
 load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "raylib_library", "runtime_library")
@@ -36,6 +40,7 @@ cc_test(
         "-Werror",
     ],
     deps = [":gizlet_app_sources"],
+    target_compatible_with = HOST_CONSTRAINTS,
 )
 
 # Extract miniaudio.h from both raylib 6.0 and 6.2 and verify the ALSA resume
@@ -101,6 +106,7 @@ cc_test(
         "@platforms//os:macos": [":macos_eventfd_stub"],
         "//conditions:default": [],
     }),
+    target_compatible_with = HOST_CONSTRAINTS,
 )
 
 # raylib 6.0 for DRM with OpenGL ES 3.0 on the runtime's Mesa. The launcher

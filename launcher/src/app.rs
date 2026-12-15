@@ -8246,7 +8246,7 @@ mod tests {
         let mut fresh = App::with_prefix(prefix.clone(), None);
         assert!(!fresh.restore_page(snapshot));
         assert_eq!(fresh.page(), Page::Home);
-        std::fs::remove_dir_all(prefix).unwrap();
+        let _ = std::fs::remove_dir_all(prefix);
     }
 
     #[test]
@@ -8734,6 +8734,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "gizlet-os", ignore = "a computer's Remote Connection: off until switched on, run by the Launcher")]
     fn remote_connection_puts_wifi_access_above_ssh_for_the_signed_in_account() {
         use gizlet_launcher::store::Account;
         let prefix = test_prefix("remote");
@@ -8856,6 +8857,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "gizlet-os", ignore = "on Gizlet OS the Launcher looks its site up whenever it is online, over the network")]
     fn network_lists_each_connection_and_moves_the_public_ip_off_system() {
         let prefix = test_prefix("network");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -9744,6 +9746,8 @@ mod tests {
 
         choose_detail(&mut app, ItemId::ParentalUnlock);
         submit(&mut app, "2468");
+        // Within one clock tick, Linux may leave the apps folder's time as it was.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         install_app(&prefix, "dev.example.later");
         app.refresh_apps();
         let later = app.profile_details().into_iter().find(|item| item.id == ItemId::ParentalApp("dev.example.later".into())).unwrap();

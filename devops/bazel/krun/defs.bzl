@@ -231,19 +231,18 @@ def _guest_path(short_path):
     # Runfiles of external repositories start with "../"; stage them under external/.
     return "/in/" + ("external/" + short_path[3:] if short_path.startswith("../") else short_path)
 
-def _vm_test_impl(ctx):
-    files = [ctx.file.src] + ctx.files.data
-    paths = {f.short_path: _guest_path(f.short_path) for f in files}
-    targets = [ctx.attr.src] + ctx.attr.data
-    args = []
-    for arg in ctx.attr.guest_args:
-        expanded = ctx.expand_location(arg, targets)
-        args.append(paths.get(expanded, expanded))
-    interpreter = ["python3", "-I"] if ctx.file.src.extension == "py" else ["bash"]
+def krun_test(ctx, *, command, inputs, env = {}, cpus = 4, mem = 4096):
+    """Returns the providers of a test that runs `command` in the build VM.
+
+    `inputs` maps Files to their paths under /in in the guest; they are the
+    test's runfiles. The rule needs KRUN_ATTRS and `_rootfs`, the guest root's
+    SquashFS, and must be a test rule. The command starts in /tmp, which is
+    also TEST_TMPDIR, with only `env` and PATH set.
+    """
     run = ctx.actions.declare_file(ctx.label.name + ".krun-run")
-    ctx.actions.write(run, _run_script(None, ctx.attr.env | {"TEST_TMPDIR": "/tmp"}, interpreter + [paths[ctx.file.src.short_path]] + args))
+    ctx.actions.write(run, _run_script(None, env | {"TEST_TMPDIR": "/tmp"}, command))
     manifest = ctx.actions.declare_file(ctx.label.name + ".krun-inputs")
-    entries = [(run, ".krun-run")] + [(f, paths[f.short_path][len("/in/"):]) for f in files]
+    entries = [(run, ".krun-run")] + inputs.items()
     ctx.actions.write(manifest, "".join(["%s\t%s\n" % (f.short_path, dest) for f, dest in entries]))
     rootfs = ctx.file._rootfs
     launcher = ctx.actions.declare_file(ctx.label.name)
@@ -257,21 +256,39 @@ def _vm_test_impl(ctx):
             "--root-disk",
             rootfs.short_path,
             "--cpus",
-            str(ctx.attr.cpus),
+            str(cpus),
             "--mem",
-            str(ctx.attr.mem),
+            str(mem),
             "--inputs",
             manifest.short_path,
         ]]) + ' --outputs "$TEST_TMPDIR" -- ' + " ".join([_quote(arg) for arg in _entry(None)]),
         "",
     ]), is_executable = True)
-    runfiles = ctx.runfiles(files = files + [run, manifest, rootfs, ctx.file._krunfw]).merge(
+    runfiles = ctx.runfiles(files = inputs.keys() + [run, manifest, rootfs, ctx.file._krunfw]).merge(
         ctx.attr._krun_vm[DefaultInfo].default_runfiles,
     )
     return [
         DefaultInfo(executable = launcher, runfiles = runfiles),
         testing.ExecutionInfo({"no-remote": "1", "no-sandbox": "1"}),
     ]
+
+def _vm_test_impl(ctx):
+    files = [ctx.file.src] + ctx.files.data
+    paths = {f.short_path: _guest_path(f.short_path) for f in files}
+    targets = [ctx.attr.src] + ctx.attr.data
+    args = []
+    for arg in ctx.attr.guest_args:
+        expanded = ctx.expand_location(arg, targets)
+        args.append(paths.get(expanded, expanded))
+    interpreter = ["python3", "-I"] if ctx.file.src.extension == "py" else ["bash"]
+    return krun_test(
+        ctx,
+        command = interpreter + [paths[ctx.file.src.short_path]] + args,
+        inputs = {f: paths[f.short_path][len("/in/"):] for f in files},
+        env = ctx.attr.env,
+        cpus = ctx.attr.cpus,
+        mem = ctx.attr.mem,
+    )
 
 vm_test = rule(
     implementation = _vm_test_impl,

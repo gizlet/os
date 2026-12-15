@@ -343,6 +343,7 @@ enum RemoteCmd {
 }
 
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+#[cfg_attr(test, allow(dead_code))]
 enum RemoteReply {
     Snapshot(Result<(Snapshot, Option<BTreeMap<String, Origin>>), Error>),
     Submitted(Result<Vec<Job>, Error>),
@@ -360,6 +361,7 @@ struct RemoteWorker {
 
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 impl RemoteWorker {
+    #[cfg_attr(test, allow(dead_code))]
     fn start(remote: gizlet_launcher::store_jobs::Remote, store: Store, prefix: PathBuf) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -387,6 +389,7 @@ enum Jobs {
     #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
     Local(Queue),
     #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+    #[cfg_attr(test, allow(dead_code))]
     Remote(RemoteWorker),
 }
 
@@ -667,9 +670,10 @@ impl Storefront {
     /// The Store of the library at `prefix`, which its workers open again.
     pub fn new(library: &Library, prefix: PathBuf) -> Storefront {
         let store = Store::new(library);
-        #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+        // Tests have no systemd to run the Store's service: like a computer, they queue jobs here.
+        #[cfg(all(feature = "gizlet-os", target_os = "linux", not(test)))]
         let jobs = Jobs::Remote(RemoteWorker::start(gizlet_launcher::store_jobs::Remote::new(library), store.clone(), prefix.clone()));
-        #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+        #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
         let jobs = Jobs::Local(Queue::new(prefix.clone(), Some(store.clone())));
         Storefront::with_store(store, prefix, jobs)
     }
@@ -3055,6 +3059,17 @@ mod tests {
         assert_eq!(s.focused().unwrap().repo, "pm-balatro");
     }
 
+    /// Waits for the Store's own answer to what the page asked for `key`: a failure, as nothing
+    /// listens. A test's answer sent after it comes last.
+    fn store_answered(s: &mut Storefront, key: CatalogKey) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.in_flight_catalog.contains(&key) {
+            assert!(std::time::Instant::now() < deadline, "the Store never answered for {key:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let _ = s.poll();
+        }
+    }
+
     #[test]
     fn catalog_handles_offline_fallback_pagination_stale_seq_and_return_store_compat() {
         let mut s = front();
@@ -3082,6 +3097,7 @@ mod tests {
         // Offline failure falls back to cached featured-list.json item matching NES.
         let nes_key = CatalogKey { kind: RowKind::Games, platform: PlatformFilter::Nes };
         let seq = s.catalog_seq;
+        store_answered(&mut s, nes_key);
         s.send.send(Done::Catalog { seq, key: nes_key, append: false, result: Err(Error::Offline) }).unwrap();
         let _ = s.poll();
         assert_eq!(s.active_catalog_status(), CatalogStatus::Ready { offline_fallback: true });
@@ -3093,6 +3109,7 @@ mod tests {
         }
         assert_eq!(s.games_platform, PlatformFilter::WSwan);
         let wswan_key = CatalogKey { kind: RowKind::Games, platform: PlatformFilter::WSwan };
+        store_answered(&mut s, wswan_key);
         s.send.send(Done::Catalog { seq, key: wswan_key, append: false, result: Err(Error::Offline) }).unwrap();
         let _ = s.poll();
         assert_eq!(s.active_catalog_status(), CatalogStatus::Failed(&Error::Offline));

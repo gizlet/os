@@ -539,6 +539,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "gizlet-os", ignore = "Gizlet OS keeps the status in the device's /run/gizlet")]
     fn a_status_counts_only_while_its_process_lives() {
         let prefix = temp("status");
         std::fs::create_dir_all(run_dir(&prefix)).unwrap();
