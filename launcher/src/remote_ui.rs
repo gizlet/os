@@ -306,6 +306,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(feature = "gizlet-os", ignore = "a computer's Launcher runs the service itself; on Gizlet OS systemd does")]
     fn the_switch_is_saved_and_a_status_shows_its_addresses() {
         let prefix = std::env::temp_dir().join(format!("gizlet-remote-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&prefix);
@@ -331,6 +332,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(feature = "gizlet-os", ignore = "a computer's Launcher runs the service itself; on Gizlet OS systemd does")]
     fn off_stops_a_page_an_earlier_launcher_left_running() {
         let prefix = std::env::temp_dir().join(format!("gizlet-remote-orphan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&prefix);
@@ -374,6 +376,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "gizlet-os", ignore = "Gizlet OS keeps notices in the device's /run/gizlet")]
     fn a_notice_written_before_the_launcher_started_is_not_told() {
         let prefix = std::env::temp_dir().join(format!("gizlet-remote-notice-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&prefix);

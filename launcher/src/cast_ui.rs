@@ -600,6 +600,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     #[test]
+    #[cfg_attr(feature = "gizlet-os", ignore = "Gizlet OS keeps the cast socket in the device's /run/gizlet")]
     fn queued_options_flush_after_in_flight_ipc_completes() {
         let dir = std::env::temp_dir().join(format!(
             "gizlet-cast-ui-queue-{}",
