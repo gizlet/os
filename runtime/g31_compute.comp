@@ -1,0 +1,15 @@
+#version 310 es
+// Compile with glslang -g0 -V --target-env vulkan1.1 --vn g31_shader
+// -o g31_compute_words.h g31_compute.comp. Review and validate the binary
+// again whenever this probe changes.
+layout(local_size_x = 1) in;
+layout(push_constant) uniform Inputs {
+    highp uint multiplicand;
+    highp uint addend;
+} values;
+layout(set = 0, binding = 0, std430) writeonly buffer Result {
+    highp uint word;
+} output_word;
+void main() {
+    output_word.word = values.multiplicand * 17u + values.addend;
+}

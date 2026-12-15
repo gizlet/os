@@ -176,6 +176,9 @@ def _gizlet_runtime_impl(ctx):
         driver = "g31-dev"
         inputs[ctx.file.g31_manifest] = "graphics.json"
         inputs[ctx.file.g31_pin] = "graphics.sha256"
+        inputs[ctx.file._probe_identity] = "g31_probe.h"
+        inputs[ctx.file._probe_shader] = "g31_compute_words.h"
+        inputs[ctx.file._vulkan_headers] = "vulkan-headers.tar.gz"
     else:
         inputs[ctx.file._g31_defaults] = "00-gizlet-g31.conf"
     for font_input in ctx.files.font_inputs:
@@ -227,6 +230,9 @@ gizlet_runtime = rule(
         "_g31_defaults": attr.label(default = Label(":00-gizlet-g31.conf"), allow_single_file = True),
         "_gl_info": attr.label(default = Label(":gl-info.c"), allow_single_file = True),
         "_vk_info": attr.label(default = Label(":vk-info.c"), allow_single_file = True),
+        "_probe_identity": attr.label(default = Label(":g31_probe.h"), allow_single_file = True),
+        "_probe_shader": attr.label(default = Label(":g31_compute_words.h"), allow_single_file = True),
+        "_vulkan_headers": attr.label(default = Label("@sdl2//:SDL2-2.32.10.tar.gz"), allow_single_file = True),
         "_font_builder": attr.label(default = Label(":build_fonts.py"), allow_single_file = True),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
         "_run": attr.label(default = Label(":gizlet-run.c"), allow_single_file = True),

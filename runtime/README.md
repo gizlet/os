@@ -97,6 +97,30 @@ uses the same manifest pin. Its DRM observation interface is compiled only
 into its static raylib archive. Standalone reload rejects this development
 image. An ordinary Mesa Launcher cannot confirm a G31 trial.
 
+### Experimental G31 probes
+
+The development image also builds `gizlet-gl-info --g31-render` and
+`gizlet-vk-info --g31-compute`. Launch each through that image's
+`bin/gizlet-run`. Both check the embedded SHA-256 pins and the actual
+mapped library paths and inodes. Ordinary success requires the target API
+version, GPU work and verified readback. An absent node or mismatched
+payload cannot succeed. Running either tool without options retains its
+ordinary information mode.
+
+The Vulkan check loads the public Vulkan loader, selects the G31 integrated
+GPU, executes [the scalar probe](g31_compute.comp) with two push constants,
+waits for its fence and verifies the output word at byte offset 256. All
+508 surrounding bytes must retain their initial value. The checked-in
+[shader words](g31_compute_words.h) were generated using glslang 16.7.0 and
+validated with `spirv-val --target-env vulkan1.1`. The Vulkan types come
+from the pinned SDL2 archive's Khronos headers.
+
+An explicit diagnostic run uses `G31_DIAGNOSTIC=1` and the additional
+`--diagnostic` argument. Supply `G31_RENDER_NODE` for the Vulkan ICD. This
+mode still requires a real GPU submission and a correct result. Its success
+line is labeled diagnostic and cannot satisfy the ordinary check. The
+isolated build VM exercises only the negative cases.
+
 ## Graphics probe
 
 ```sh

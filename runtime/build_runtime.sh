@@ -269,8 +269,27 @@ absolute=$(find "$runtime" -type l -lname '/*')
 gcc -O2 -Wall -Wextra -Werror $run_flag -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-run" /in/gizlet-run.c
 # The app lifecycle and media session API that Runtime 1's raylib exports.
 install -D -m 0644 /in/gizlet_app.h "$runtime/include/gizlet_app.h"
-gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-gl-info" /in/gl-info.c
-gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-vk-info" /in/vk-info.c
+probe_flags=
+probe_libs=
+if [ "$driver" = g31-dev ]; then
+    # Use the Khronos headers from the already pinned SDL2 source archive.
+    tar -xzf /in/vulkan-headers.tar.gz -C /tmp --strip-components=3 SDL2-2.32.10/src/video/khronos
+    test -s /tmp/khronos/vulkan/vulkan_core.h
+    # Bind both probes to the verified generation before hashing the image.
+    (
+        cd "$runtime"
+        for name in share/doc/g31/graphics.json share/doc/g31/NOTICE \
+            lib/libg31_core.so.1 lib/libgbm.so.1 lib/libEGL_g31.so.0 lib/libvulkan_g31.so \
+            share/glvnd/egl_vendor.d/50_g31.json share/vulkan/icd.d/g31_icd.json; do
+            sum=$(sha256sum "$name")
+            printf '{"%s", "%s"},\n' "$name" "${sum%% *}"
+        done
+    ) > /tmp/g31_probe_files.h
+    probe_flags="-DGIZLET_G31_DEV -I/tmp -I/tmp/khronos"
+    probe_libs=-lcrypto
+fi
+gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s $probe_flags -o "$runtime/bin/gizlet-gl-info" /in/gl-info.c $probe_libs
+gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s $probe_flags -o "$runtime/bin/gizlet-vk-info" /in/vk-info.c $probe_libs
 python3 -IB /in/build_fonts.py /in/font-inputs "$runtime/share/fonts"
 
 # Stamp the runtime with a deterministic content ID derived from its files,

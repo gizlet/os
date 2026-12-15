@@ -148,6 +148,33 @@ if [[ $1 == --g31-dev || $1 == --g31-package ]]; then
     for so in libgbm.so.1 libg31_core.so.1 libEGL_g31.so.0 libvulkan_g31.so; do
         grep -Fx "$rt/lib/$so" loaded
     done
+
+    # Negative checks run only in a guest without any render node. Exercise
+    # the real loaders in both modes and never grant a hardware result.
+    if compgen -G '/dev/dri/renderD*' >/dev/null; then
+        echo "G31 loader tests require an isolated guest without GPU devices" >&2
+        exit 1
+    fi
+    reject_readback() {
+        local expected=$1 code=0
+        shift
+        "$rt/bin/gizlet-run" "$@" >readback.log 2>&1 || code=$?
+        cat readback.log
+        test "$code" = 2
+        grep -Fq "$expected" readback.log
+        if grep -E 'G31 (diagnostic )?(compute|render) readback: ok' readback.log; then exit 1; fi
+    }
+    unset G31_DIAGNOSTIC G31_RENDER_NODE
+    reject_readback "EnumeratePhysicalDevices" "$rt/bin/gizlet-vk-info" --g31-compute
+    reject_readback "missing DRM render node" "$rt/bin/gizlet-gl-info" --g31-render
+    export G31_DIAGNOSTIC=1 G31_RENDER_NODE=/dev/dri/renderD128
+    reject_readback "EnumeratePhysicalDevices" "$rt/bin/gizlet-vk-info" --g31-compute --diagnostic
+    reject_readback "missing DRM render node" "$rt/bin/gizlet-gl-info" --g31-render --diagnostic
+    reject_readback "diagnostic mode mismatch" "$rt/bin/gizlet-vk-info" --g31-compute
+    reject_readback "diagnostic mode mismatch" "$rt/bin/gizlet-gl-info" --g31-render
+    echo stale >> "$rt/share/doc/g31/graphics.json"
+    reject_readback "G31 payload mismatch" "$rt/bin/gizlet-vk-info" --g31-compute --diagnostic
+    reject_readback "G31 payload mismatch" "$rt/bin/gizlet-gl-info" --g31-render --diagnostic
     exit 0
 fi
 
