@@ -1,9 +1,9 @@
 #!/bin/sh
-# Produce the G31 EGL/GBM/Gallium/DRI set. Only the build-time OpenCL compiler
-# uses LLVM. Runtime 1 keeps its GLVND and Vulkan ICDs.
+# Produce the G31 EGL/GBM/Gallium/DRI set. llvmpipe and the existing
+# Lavapipe ICD share Runtime 1's libLLVM.
 set -eu
 export HOME=/tmp
-export PATH=/usr/lib/llvm-19/bin:$PATH
+export PATH=/usr/lib/llvm-22/bin:$PATH
 export CFLAGS="-mcpu=cortex-a35 -fno-semantic-interposition -ffile-prefix-map=/tmp=."
 export CXXFLAGS="$CFLAGS"
 
@@ -42,8 +42,8 @@ datadir=/data/device/runtime/1/share
 meson setup build src $options --prefix=/usr --libdir=lib --datadir="$datadir" --buildtype=release \
     -Dxmlconfig=enabled -Doptimization=3 -Db_ndebug=true -Dplatforms=x11,wayland -Degl-native-platform=x11 \
     -Degl=enabled -Dgbm=enabled -Dglvnd=enabled -Dglx=dri -Dxlib-lease=disabled \
-    -Dgallium-drivers=panfrost,softpipe -Dvulkan-drivers= -Dllvm=enabled \
-    -Ddraw-use-llvm=false -Dvalgrind=disabled -Dvideo-codecs= \
+    -Dgallium-drivers=panfrost,llvmpipe,softpipe,zink -Dvulkan-drivers= -Dllvm=enabled \
+    -Dvalgrind=disabled -Dvideo-codecs= \
     -Dgallium-va=disabled -Dopengl=true -Dgles1=enabled -Dgles2=enabled \
     -Dbuild-tests=false -Dteflon=false > configure.log 2>&1 || {
     tail -60 configure.log >&2
@@ -89,9 +89,10 @@ mkdir -p /tmp/driver/lib/gbm /tmp/driver/lib/dri /tmp/driver/share/drirc.d /tmp/
 for so in libEGL_mesa.so.0 libGLX_mesa.so.0 libgbm.so.1 libgallium-26.3.2.so gbm/dri_gbm.so dri/libdril_dri.so; do
     install -m 0644 "$so" "/tmp/driver/lib/$so"
 done
-for alias in panfrost rockchip swrast kms_swrast; do
-    test -s "dri/${alias}_dri.so"
-    ln -s libdril_dri.so "/tmp/driver/lib/dri/${alias}_dri.so"
+# Keep Mesa's aliases, including KMS render-only display controllers.
+for alias in dri/*_dri.so; do
+    [ "$alias" = dri/libdril_dri.so ] && continue
+    ln -s libdril_dri.so "/tmp/driver/lib/$alias"
 done
 install -m 0644 "/tmp/install$datadir/drirc.d/"*.conf /in/01-zenith-panfrost.conf /tmp/driver/share/drirc.d/
 install -m 0644 /in/CREDITS.md /tmp/src/docs/license.rst /tmp/src/licenses/MIT /tmp/driver/share/doc/mesa-g31/

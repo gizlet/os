@@ -3355,9 +3355,9 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
                               "ip rule add pref 9000 lookup 2022 && ip rule del pref 9000 lookup 2022 && echo rule-ipv4; "
                               "ip -6 rule add pref 9000 lookup 2022 && ip -6 rule del pref 9000 lookup 2022 && echo rule-ipv6",
                      b"tun-device", b"uinput-device", b"tun-interface", b"rule-ipv4", b"rule-ipv6")
-        # Gizlet runtime 1 creates an ES 3 context with softpipe, since QEMU has no GPU.
+        # Gizlet runtime 1 creates an ES 3 context with llvmpipe, since QEMU has no GPU.
         console.enter("/data/device/runtime/1/bin/gizlet-run /data/device/runtime/1/bin/gizlet-gl-info")
-        for line in (b"platform: surfaceless", b"renderer: softpipe", b"version: OpenGL ES 3.", b"render: ok"):
+        for line in (b"platform: surfaceless", b"renderer: llvmpipe", b"version: OpenGL ES 3.", b"render: ok"):
             console.expect(line)
         console.expect(PROMPT)
         # Runtime 1 exposes Vulkan via Lavapipe in QEMU (no GPU render node).

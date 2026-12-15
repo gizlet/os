@@ -1,6 +1,6 @@
 # Mesa for the RK3326 Mali-G31
 
-[Runtime 1](../../runtime/README.md#mali-g31-graphics) uses [Mesa 26.3.2](repositories.bzl) with Gizlet’s port of the RK3326 Panfrost optimizations. Its EGL and GLX vendor libraries, GBM, DRI entry points and Gallium share one build with support for direct KMS, X11, Wayland and surfaceless contexts. Panfrost handles the GPU and Softpipe handles software GL. Vulkan uses the existing Debian ICDs.
+[Runtime 1](../../runtime/README.md#mali-g31-graphics) uses [Mesa 26.3.2](repositories.bzl) with Gizlet’s port of the RK3326 Panfrost optimizations. Its EGL and GLX vendor libraries, GBM, DRI entry points and Gallium share one build with support for direct KMS, X11, Wayland and surfaceless contexts. Panfrost handles the GPU and llvmpipe handles software GL. Westonpack can still request llvmpipe or Zink. Vulkan uses the existing Debian ICDs.
 
 ## Build and compare
 
@@ -35,7 +35,7 @@ The local series adapts the [Mesa 26.0.4 work by zenmode-adri](https://github.co
 2. `00-mesa-defaults.conf` applies Mesa’s application workarounds. For example, `pol.exe` disables the worker.
 3. [Zenith’s original profiles](patches/zenith/01-zenith-panfrost.conf) request threaded dispatch for RetroArch and PPSSPP and adjust the copy-image extensions for PPSSPP.
 
-Leave `mesa_glthread` unset to follow those profiles. Set `mesa_glthread=false` for one launch to diagnose stalls or rendering issues. Explicit `true` also overrides application exclusions. The driver can still refuse threaded dispatch if thread safety requirements are unmet.
+Leave `mesa_glthread` unset to follow those profiles. Set `mesa_glthread=false` for one launch to diagnose stalls or rendering issues. Explicit `true` also overrides application exclusions. The driver can still refuse threaded dispatch if thread safety requirements are unmet. Profiles that force synchronized buffer maps (such as RAGE) always run without the worker.
 
 | Patches | Behavior | Comparison switches |
 | --- | --- | --- |
@@ -96,4 +96,4 @@ Compare full runs first, then check whether the result holds in overlapping freq
 
 ### Build maintenance
 
-Regenerate the isolated trixie build root lock with `python3 -I devops/bazel/debian/update_lock.py third_party/mesa/packages.json`. Keep the Mesa pin aligned with the patch series and Gallium version checks. The build root includes the pinned architecture-independent Wayland protocol XML because Mesa requires newer protocols than trixie ships. The driver credits and Mesa license files are installed in `share/doc/mesa-g31` alongside Debian’s separate Mesa notices.
+Regenerate the isolated forky build root lock with `python3 -I devops/bazel/debian/update_lock.py third_party/mesa/packages.json`. Keep the Mesa pin aligned with the patch series and Gallium version checks. The build root uses the same snapshot and LLVM major as Runtime 1 so llvmpipe and Lavapipe share one LLVM library. The driver credits and Mesa license files are installed in `share/doc/mesa-g31` alongside Debian’s separate Mesa notices.

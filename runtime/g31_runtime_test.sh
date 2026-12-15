@@ -10,6 +10,7 @@ test -s "$rt/share/doc/mesa-libgallium/copyright"
 test -s "$rt/share/drirc.d/00-gizlet-g31.conf"
 test ! -e "$rt/lib/g31"
 test ! -e "$rt/lib/stock"
+test -s "$rt/lib/dri/zink_dri.so"
 for file in $(cd expected && find lib share -type f); do
     cmp "expected/$file" "$rt/$file"
 done
@@ -33,7 +34,13 @@ for mode in launcher direct; do
     grep -Fx "$rt/lib/libgallium-26.3.2.so" loaded
     test "$(grep -c '/libgallium-' loaded)" = 1
 done
-LIBGL_ALWAYS_SOFTWARE=1 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info" >software
-grep -F 'Mesa 26.3.2' software
-grep -F 'renderer: softpipe' software
-grep -F 'render: ok' software
+for driver in default llvmpipe softpipe; do
+    (
+        if [[ $driver != default ]]; then export GALLIUM_DRIVER="$driver"; fi
+        LIBGL_ALWAYS_SOFTWARE=1 "$rt/bin/gizlet-run" "$rt/bin/gizlet-gl-info" >software
+        grep -F 'Mesa 26.3.2' software
+        if [[ $driver == default ]]; then driver=llvmpipe; fi
+        grep -F "renderer: $driver" software
+        grep -F 'render: ok' software
+    )
+done

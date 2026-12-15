@@ -3,7 +3,7 @@
 //
 // With a render node (/dev/dri/renderD*), Mesa drives the GPU through GBM;
 // the R36S reports Mali-G31 (Panfrost). Without one, as in QEMU, EGL's
-// surfaceless platform falls back to softpipe on the CPU. The libraries are
+// surfaceless platform falls back to llvmpipe on the CPU. The libraries are
 // opened at run time, so this builds without EGL or GLES headers.
 #include <dirent.h>
 #include <dlfcn.h>

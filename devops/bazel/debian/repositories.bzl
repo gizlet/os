@@ -73,7 +73,7 @@ debian_packages = repository_rule(
 def _debian_impl(module_ctx):
     debian_packages(name = "debian_bookworm_arm64", bootstrap = True, lock = Label("//devops/bazel/debian:packages.lock.json"))
     debian_packages(name = "debian_trixie_arm64_base", lock = Label("//rootfs:packages.lock.json"))
-    debian_packages(name = "debian_trixie_arm64_mesa", lock = Label("//third_party/mesa:packages.lock.json"))
+    debian_packages(name = "debian_forky_arm64_mesa", lock = Label("//third_party/mesa:packages.lock.json"))
     debian_packages(name = "debian_forky_arm64_runtime", lock = Label("//runtime:packages.lock.json"))
     return module_ctx.extension_metadata(reproducible = True)
 

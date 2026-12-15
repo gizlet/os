@@ -2,7 +2,7 @@
 
 A Gizlet runtime is the set of libraries that launchers and apps run against, separate from the read-only base: base updates do not change what apps see, and a runtime can be updated without writing a new card. It is not specific to one board: runtime 1 serves any arm64 Gizlet OS device.
 
-Runtime 1 builds its OpenGL stack from [Mesa 26.3.2](../third_party/mesa/README.md) with Panfrost for the Mali-G31 and Softpipe for CPU rendering. EGL, GBM, GLX and the DRI entry points use the same Gallium library. Debian forky supplies glibc, OpenSSL 3, libdrm, GLVND, the Vulkan loader, PanVK, Lavapipe and their dependencies, locked in [packages.lock.json](packages.lock.json) from [packages.json](packages.json). The Vulkan CPU fallback uses LLVM 22. Runtime 1 resolves all shared libraries from its own image.
+Runtime 1 builds its OpenGL stack from [Mesa 26.3.2](../third_party/mesa/README.md) with Panfrost for the Mali-G31 and llvmpipe for CPU rendering. EGL, GBM, GLX and the DRI entry points use the same Gallium library. Debian forky supplies glibc, OpenSSL 3, libdrm, GLVND, the Vulkan loader, PanVK, Lavapipe and their dependencies, locked in [packages.lock.json](packages.lock.json) from [packages.json](packages.json). The Vulkan CPU fallback uses LLVM 22. Runtime 1 resolves all shared libraries from its own image.
 
 Runtime 1 exposes `libpng16.so.16`, `libfreetype.so.6` and both JPEG ABIs. Debian supplies `libjpeg.so.62` (`LIBJPEG_6.2`). The [pinned libjpeg-turbo source](../third_party/libjpeg_turbo/repositories.bzl) builds `libjpeg.so.8` (`LIBJPEG_8.0`) with `WITH_JPEG8`. Applications keep their original SONAME requirements. The two ABIs cannot be substituted with a symlink. This software is based in part on the work of the Independent JPEG Group.
 
@@ -73,7 +73,7 @@ The card, stable OTA and development OTA all use `//runtime:gizlet-runtime-1`. F
 PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 /data/device/runtime/1/bin/gizlet-run /data/device/runtime/1/bin/gizlet-vk-info
 ```
 
-`gizlet-gl-info` requests an OpenGL ES 3.0 context: the R36S reports `Mali-G31 (Panfrost)` on `/dev/dri/renderD128`, while QEMU reports `softpipe` on EGL’s surfaceless platform. `gizlet-vk-info` enumerates Vulkan physical devices via `VK_DRIVER_FILES`: QEMU reports Lavapipe (`llvmpipe`), while R36S with `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` exposes `Mali-G31` via PanVK alongside Lavapipe. [Build](build_runtime.sh) · [GL Probe](gl-info.c) · [Vulkan Probe](vk-info.c)
+`gizlet-gl-info` requests an OpenGL ES 3.0 context: the R36S reports `Mali-G31 (Panfrost)` on `/dev/dri/renderD128`, while QEMU reports `llvmpipe` on EGL’s surfaceless platform. `gizlet-vk-info` enumerates Vulkan physical devices via `VK_DRIVER_FILES`: QEMU reports Lavapipe (`llvmpipe`), while R36S with `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` exposes `Mali-G31` via PanVK alongside Lavapipe. [Build](build_runtime.sh) · [GL Probe](gl-info.c) · [Vulkan Probe](vk-info.c)
 
 ```sh
 bazel build --config=rk3326 //runtime:raylib //runtime:raylib62 //runtime:gizlet-runtime-1

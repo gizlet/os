@@ -25,7 +25,7 @@ use_repo(cargo, "launcher_crates", "rust_aarch64_linux")
 
 # Debian bookworm arm64 tools for the build VM, trixie base, and forky runtime, pinned by snapshot and SHA-256.
 debian = use_extension("//devops/bazel/debian:repositories.bzl", "debian")
-use_repo(debian, "debian_bookworm_arm64", "debian_trixie_arm64_base", "debian_trixie_arm64_mesa", "debian_forky_arm64_runtime")
+use_repo(debian, "debian_bookworm_arm64", "debian_trixie_arm64_base", "debian_forky_arm64_mesa", "debian_forky_arm64_runtime")
 
 
 # Pinned upstream sources, one repository per upstream. Boards select from them.

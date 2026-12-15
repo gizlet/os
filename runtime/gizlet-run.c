@@ -3,7 +3,7 @@
  * The runtime's own glibc loader starts the program with the runtime's
  * libraries, so it does not depend on the read-only base's glibc. EGL, GLES and
  * GBM come from the runtime's Mesa: the GPU's driver where the kernel offers
- * one (Panfrost on the R36S), a software renderer on the CPU otherwise.
+ * one (Panfrost on the R36S), llvmpipe on the CPU otherwise.
  */
 #define _GNU_SOURCE
 #include <errno.h>

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build upstream's no-op DRM driver in isolation. Never install it in Runtime 1.
 set -eu
-export HOME=/tmp PATH=/usr/lib/llvm-19/bin:$PATH
+export HOME=/tmp PATH=/usr/lib/llvm-22/bin:$PATH
 mkdir src
 tar -xJf /in/mesa.tar.xz --strip-components=1 -C src
 meson setup build src --buildtype=release -Dplatforms= -Dglx=disabled \
