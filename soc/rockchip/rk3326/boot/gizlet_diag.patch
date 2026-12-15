@@ -97,7 +97,7 @@ new file mode 100644
 index 0000000..4e1cf47
 --- /dev/null
 +++ b/cmd/gizlet_diag.c
-@@ -0,0 +1,1775 @@
+@@ -0,0 +1,1951 @@
 +/*
 + * Gizlet OS single-boot hardware diagnostic collector and uboot.log v2 writer.
 + *
@@ -412,6 +412,131 @@ index 0000000..4e1cf47
 +	}
 +}
 +/* GIZLET_CFG_PARSER_END */
++
++/* GIZLET_SELECT_PARSER_BEGIN */
++#define GIZLET_SEL_AUTO		0
++#define GIZLET_SEL_FILE		1
++#define GIZLET_SEL_INVALID	-1
++#define GIZLET_SEL_MAX_LEN	64U
++
++static int gizlet_sel_is_allowed(unsigned char c)
++{
++	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++	       (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
++}
++
++static void gizlet_sel_sanitize(const char *src, unsigned int len,
++				char *out, size_t out_cap)
++{
++	size_t n = 0;
++	unsigned int i;
++
++	if (!out || !out_cap)
++		return;
++	for (i = 0; i < len && n + 1 < out_cap; i++) {
++		unsigned char c = (unsigned char)src[i];
++
++		if (c == '\r' || c == '\n' || c == '\0')
++			break;
++		if (c < 0x20 || c >= 0x7f)
++			c = '?';
++		out[n++] = (char)c;
++	}
++	out[n] = '\0';
++}
++
++/*
++ * Parse GIZLETBOOT/dtbs/selection.txt contents (<= 512 bytes).
++ * Strips optional UTF-8 BOM, skips blank lines and '#' comment lines, and
++ * trims leading/trailing ASCII spaces/tabs and CR/LF on the first active line.
++ * Returns GIZLET_SEL_AUTO (0), GIZLET_SEL_FILE (1, lowercase "*.dtb" in out),
++ * or GIZLET_SEL_INVALID (-1, sanitized token in out for uboot.log).
++ */
++static int gizlet_parse_selection(const char *buf, unsigned int len,
++				  char *out, size_t out_cap)
++{
++	unsigned int i = 0;
++	unsigned int line_start, line_end, t_start, t_end, t_len, k;
++	char tok[GIZLET_SEL_MAX_LEN + 1];
++
++	if (out && out_cap)
++		out[0] = '\0';
++	if (!buf || !len)
++		return GIZLET_SEL_AUTO;
++
++	if (len >= 3 && (unsigned char)buf[0] == 0xef &&
++	    (unsigned char)buf[1] == 0xbb && (unsigned char)buf[2] == 0xbf)
++		i = 3;
++
++	while (i < len) {
++		line_start = i;
++		while (i < len && buf[i] != '\n' && buf[i] != '\r')
++			i++;
++		line_end = i;
++		while (i < len && (buf[i] == '\n' || buf[i] == '\r'))
++			i++;
++
++		t_start = line_start;
++		while (t_start < line_end &&
++		       (buf[t_start] == ' ' || buf[t_start] == '\t'))
++			t_start++;
++
++		if (t_start >= line_end || buf[t_start] == '#')
++			continue;
++
++		t_end = line_end;
++		while (t_end > t_start &&
++		       (buf[t_end - 1] == ' ' || buf[t_end - 1] == '\t'))
++			t_end--;
++
++		t_len = t_end - t_start;
++		if (t_len == 4 &&
++		    tolower((unsigned char)buf[t_start + 0]) == 'a' &&
++		    tolower((unsigned char)buf[t_start + 1]) == 'u' &&
++		    tolower((unsigned char)buf[t_start + 2]) == 't' &&
++		    tolower((unsigned char)buf[t_start + 3]) == 'o')
++			return GIZLET_SEL_AUTO;
++
++		if (t_len < 5 || t_len > GIZLET_SEL_MAX_LEN ||
++		    buf[t_start] == '.') {
++			gizlet_sel_sanitize(buf + t_start, t_len, out, out_cap);
++			return GIZLET_SEL_INVALID;
++		}
++
++		for (k = 0; k < t_len; k++) {
++			unsigned char c = (unsigned char)buf[t_start + k];
++
++			if (!gizlet_sel_is_allowed(c)) {
++				gizlet_sel_sanitize(buf + t_start, t_len,
++						    out, out_cap);
++				return GIZLET_SEL_INVALID;
++			}
++			if (k > 0 && buf[t_start + k - 1] == '.' && c == '.') {
++				gizlet_sel_sanitize(buf + t_start, t_len,
++						    out, out_cap);
++				return GIZLET_SEL_INVALID;
++			}
++			tok[k] = (char)tolower(c);
++		}
++		tok[t_len] = '\0';
++
++		if (tok[t_len - 4] != '.' || tok[t_len - 3] != 'd' ||
++		    tok[t_len - 2] != 't' || tok[t_len - 1] != 'b') {
++			gizlet_sel_sanitize(buf + t_start, t_len, out, out_cap);
++			return GIZLET_SEL_INVALID;
++		}
++
++		if (out && out_cap > t_len) {
++			memcpy(out, tok, t_len + 1);
++			return GIZLET_SEL_FILE;
++		}
++		gizlet_sel_sanitize(buf + t_start, t_len, out, out_cap);
++		return GIZLET_SEL_INVALID;
++	}
++
++	return GIZLET_SEL_AUTO;
++}
++/* GIZLET_SELECT_PARSER_END */
 +
 +static int gizlet_streq_ci(const char *a, const char *b)
 +{
@@ -1648,7 +1773,8 @@ index 0000000..4e1cf47
 +{
 +	static const char env_keys[] =
 +		"hwrev\0dtb_name\0gizlet_emmc\0gizlet_emmc_mb\0"
-+		"gizlet_emmc_size\0gizlet_lcd_rst\0gizlet_selection\0"
++		"gizlet_emmc_size\0gizlet_lcd_rst\0gizlet_select_mode\0"
++		"gizlet_select_file\0gizlet_selection\0"
 +		"gizlet_dtb\0gizlet_diag\0bootargs\0";
 +	struct gizlet_buf b = { dst, cap, 0 };
 +	const char *k;
@@ -1862,6 +1988,50 @@ index 0000000..4e1cf47
 +	return CMD_RET_SUCCESS;
 +}
 +
++static int do_gizlet_select(cmd_tbl_t *cmdtp, int flag, int argc,
++			    char * const argv[])
++{
++	ALLOC_CACHE_ALIGN_BUFFER(char, buf, 512);
++	char name[GIZLET_SEL_MAX_LEN + 1];
++	char path[96];
++	loff_t actread = 0;
++	int kind;
++
++	env_set("gizlet_select_mode", "auto");
++	env_set("gizlet_select_file", NULL);
++
++	if (!file_exists("mmc", "1:1", "dtbs/selection.txt", FS_TYPE_FAT))
++		return CMD_RET_SUCCESS;
++
++	if (fs_set_blk_dev("mmc", "1:1", FS_TYPE_FAT) != 0)
++		return CMD_RET_SUCCESS;
++
++	if (fs_read("dtbs/selection.txt", (ulong)buf, 0, 512, &actread) != 0 ||
++	    actread <= 0)
++		return CMD_RET_SUCCESS;
++
++	if (actread > 512)
++		actread = 512;
++
++	kind = gizlet_parse_selection(buf, (unsigned int)actread,
++				      name, sizeof(name));
++	if (kind == GIZLET_SEL_AUTO)
++		return CMD_RET_SUCCESS;
++
++	if (kind == GIZLET_SEL_FILE) {
++		snprintf(path, sizeof(path), "dtbs/%s", name);
++		if (file_exists("mmc", "1:1", path, FS_TYPE_FAT)) {
++			env_set("gizlet_select_mode", "manual");
++			env_set("gizlet_select_file", name);
++			return CMD_RET_SUCCESS;
++		}
++	}
++
++	env_set("gizlet_select_mode", "invalid");
++	env_set("gizlet_select_file", name[0] ? name : "bad");
++	return CMD_RET_SUCCESS;
++}
++
 +U_BOOT_CMD(
 +	gizlet_log, 3, 0, do_gizlet_log,
 +	"write uboot.log v2 to memory",
@@ -1871,6 +2041,12 @@ index 0000000..4e1cf47
 +U_BOOT_CMD(
 +	gizlet_save_emmc, 1, 0, do_gizlet_save_emmc,
 +	"save staged eMMC DTBs once",
++	""
++);
++
++U_BOOT_CMD(
++	gizlet_select, 1, 0, do_gizlet_select,
++	"read dtbs/selection.txt",
 +	""
 +);
 diff --git a/cmd/hwrev.c b/cmd/hwrev.c

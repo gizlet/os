@@ -762,6 +762,28 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     let console = request(port, "GET", "/api/logs?unit=session&download=1", &[], b"", None).unwrap();
     assert_eq!((console.status, String::from_utf8_lossy(&console.body).as_ref()), (200, "Gizlet launcher v0.5.1 starting\noops\n"));
 
+    // Full hardware, boot, and sleep diagnostics: JSON view, text download, and snapshot save.
+    let diag = request(port, "GET", "/api/diagnostics", &[], b"", None).unwrap();
+    assert_eq!(diag.status, 200);
+    let diag_json = diag.json();
+    assert!(diag_json["text"].as_str().unwrap_or("").contains("# GIZLET HARDWARE & SLEEP DIAGNOSTICS v1"));
+    assert!(diag_json["summary"]["sleep"].as_str().is_some());
+    let diag_dl = request(port, "GET", "/api/diagnostics?format=text&download=1", &[], b"", None).unwrap();
+    assert_eq!(diag_dl.status, 200);
+    assert!(diag_dl.header("content-disposition").unwrap_or("").contains("attachment"));
+    assert!(String::from_utf8_lossy(&diag_dl.body).contains("== Sleep & Wakeup"));
+    let diag_save = request(port, "POST", "/api/diagnostics/save", &[], b"", None).unwrap();
+    assert_eq!(diag_save.status, 200);
+    assert!(prefix.join("device/diagnostics/hw-report-latest.txt").is_file());
+    let cli_diag = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"))
+        .args(["diag", "--json"])
+        .env("GIZLET_PREFIX", &prefix)
+        .output()
+        .unwrap();
+    assert!(cli_diag.status.success(), "{}", String::from_utf8_lossy(&cli_diag.stderr));
+    let cli_diag_json: serde_json::Value = serde_json::from_slice(&cli_diag.stdout).unwrap();
+    assert_eq!(cli_diag_json["meta"]["schema"].as_u64(), Some(1));
+
     // An upload left unfinished goes when the service stops, and so does its status.
     let started = request(port, "POST", "/api/uploads", &[], format!(r#"{{"path":{},"size":100}}"#, serde_json::json!(at("half.bin"))).as_bytes(), None).unwrap();
     assert_eq!(started.status, 201);

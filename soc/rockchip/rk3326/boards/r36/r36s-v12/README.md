@@ -11,7 +11,7 @@ Like R36MAX2 and G80C / G80CA, `R36S-V12` uses the `rg351v` SARADC0 divider and 
 - `hwrev=rg351v` + `gizlet_emmc=no` + `gizlet_lcd_rst=d3` selects `g80c.dtb` (G80C / G80CA).
 - `hwrev=rg351v` + `gizlet_emmc=no` + `gizlet_lcd_rst=b7` selects `r36s-v20.dtb` (R36S-V20).
 
-Place an empty `force-r36s-v12` file on `GIZLETBOOT` to select `r36s-v12.dtb` directly if a board falls outside those signals.
+Write `r36s-v12.dtb` into `GIZLETBOOT/dtbs/selection.txt` to select `dtbs/r36s-v12.dtb` directly if a board falls outside those signals.
 
 ## Display panels
 

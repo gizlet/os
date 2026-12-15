@@ -6,6 +6,7 @@
 
 pub mod audio;
 pub mod leds;
+pub mod report;
 pub mod usb_route;
 
 use std::fs;
@@ -428,7 +429,7 @@ pub fn probe_system_telemetry_from(paths: &SystemTelemetryPaths) -> SystemHwTele
     }
 }
 
-fn sorted_dir_entries(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn sorted_dir_entries(dir: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .map(|it| it.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();

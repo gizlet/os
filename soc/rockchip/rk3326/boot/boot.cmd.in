@@ -1,9 +1,12 @@
 # Hardkernel cfgload sources boot.scr on TF1.
 setenv gizlet_root @ROOT@
-setenv gizlet_dtb @DTB@
+setenv gizlet_dtb dtbs/@DTB@
 setenv gizlet_selection fallback
-if test -e mmc 1:1 @OVERRIDE@; then
-    setenv gizlet_selection override
+gizlet_select
+if test "${gizlet_select_mode}" = 'manual' && test -e mmc 1:1 dtbs/${gizlet_select_file}; then
+    setenv gizlet_dtb dtbs/${gizlet_select_file}
+    setenv gizlet_selection manual-${gizlet_select_file}
+@MANUAL_ROOTS@
 @DETECT@
 fi
 # The kernel prints on UART2 only, and the LCD's console has no cursor, so the

@@ -1,0 +1,258 @@
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -15,7 +15,9 @@
+ #include "frontend/winsys_handle.h"
+ #include "util/format/u_format.h"
+ #include "util/os_misc.h"
++#include "util/u_debug.h"
+ #include "util/u_debug_image.h"
++#include "util/u_inlines.h"
+ #include "util/u_drm.h"
+ #include "util/u_memory.h"
+ #include "util/u_resource.h"
+@@ -211,6 +213,9 @@
+
+    pan_resource_afbcp_stop(rsrc);
+
++   if (rsrc->index_cache)
++      simple_mtx_destroy(&rsrc->index_lock);
++   free(rsrc->index_shadow);
+    free(rsrc->index_cache);
+    free(rsrc->damage.tile_map.data);
+
+@@ -1150,8 +1155,19 @@
+
+    panfrost_resource_set_damage_region(screen, &so->base, 0, NULL);
+
+-   if (template->bind & PIPE_BIND_INDEX_BUFFER)
++   /* Persistent or shared writes may bypass our map callbacks. */
++   if (template->target == PIPE_BUFFER &&
++       (template->bind & PIPE_BIND_INDEX_BUFFER) &&
++       !(template->bind & (PAN_BIND_SHARED_MASK | PIPE_BIND_PROTECTED)) &&
++       !(template->flags & (PIPE_RESOURCE_FLAG_SPARSE |
++                            PIPE_RESOURCE_FLAG_ENCRYPTED |
++                            PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER |
++                            PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
++                            PIPE_RESOURCE_FLAG_MAP_COHERENT))) {
+       so->index_cache = CALLOC_STRUCT(pan_minmax_cache);
++      if (so->index_cache)
++         simple_mtx_init(&so->index_lock, mtx_plain);
++   }
+
+    return (struct pipe_resource *)so;
+ }
+@@ -1778,9 +1794,8 @@
+
+       if (usage & PIPE_MAP_WRITE) {
+          BITSET_SET(rsrc->valid.data, level);
+-         pan_minmax_cache_invalidate(
+-            rsrc->index_cache, util_format_get_blocksize(rsrc->base.format),
+-            transfer->base.box.x, transfer->base.box.width);
++         pan_index_invalidate(rsrc, transfer->base.box.x,
++                              transfer->base.box.width);
+       }
+
+       return bo->ptr.cpu + rsrc->plane.layout.slices[level].offset_B +
+@@ -2422,9 +2437,7 @@
+                   transfer->box.x + transfer->box.width);
+
+    if (transfer->usage & PIPE_MAP_WRITE) {
+-      pan_minmax_cache_invalidate(prsrc->index_cache,
+-                                  util_format_get_blocksize(prsrc->base.format),
+-                                  transfer->box.x, transfer->box.width);
++      pan_index_invalidate(prsrc, transfer->box.x, transfer->box.width);
+    }
+
+    /* Derefence the resource */
+@@ -2592,6 +2605,74 @@
+    u_transfer_helper_destroy(pscreen->transfer_helper);
+ }
+
++/* Buffer boxes are measured in bytes, regardless of the index format. */
++void
++pan_index_invalidate(struct panfrost_resource *rsrc, unsigned offset,
++                     unsigned size)
++{
++   if (!rsrc->index_cache)
++      return;
++
++   simple_mtx_lock(&rsrc->index_lock);
++   rsrc->index_generation++;
++   pan_minmax_cache_invalidate(rsrc->index_cache, 1, offset, size);
++   if (offset < rsrc->index_shadow_hi &&
++       (uint64_t)offset + size > rsrc->index_shadow_lo)
++      rsrc->index_shadow_lo = rsrc->index_shadow_hi = 0;
++   simple_mtx_unlock(&rsrc->index_lock);
++}
++
++DEBUG_GET_ONCE_BOOL_OPTION(no_index_shadow, "PAN_NO_INDEX_SHADOW", false)
++
++/* Mirror successful uploads to avoid scanning write-combined index data.
++ * Follow u_default_buffer_subdata's discard rules but check the map result
++ * before recording a new range. */
++static void
++panfrost_buffer_subdata(struct pipe_context *pctx, struct pipe_resource *buffer,
++                        unsigned usage, unsigned offset, unsigned size,
++                        const void *data)
++{
++   struct panfrost_resource *rsrc = pan_resource(buffer);
++   if (!size || offset > buffer->width0 || size > buffer->width0 - offset)
++      return;
++
++   if (!rsrc->index_cache || buffer->width0 > (16u << 20) ||
++       (rsrc->bo->flags & PAN_BO_SHARED) || debug_get_option_no_index_shadow()) {
++      u_default_buffer_subdata(pctx, buffer, usage, offset, size, data);
++      return;
++   }
++
++   usage |= PIPE_MAP_WRITE;
++   if (!(usage & PIPE_MAP_DIRECTLY))
++      usage |= size == buffer->width0 ? PIPE_MAP_DISCARD_WHOLE_RESOURCE
++                                     : PIPE_MAP_DISCARD_RANGE;
++
++   struct pipe_transfer *transfer = NULL;
++   void *map = pipe_buffer_map_range(pctx, buffer, offset, size, usage, &transfer);
++   if (!map)
++      return;
++
++   memcpy(map, data, size);
++   pipe_buffer_unmap(pctx, transfer);
++
++   simple_mtx_lock(&rsrc->index_lock);
++   if (!rsrc->index_shadow)
++      rsrc->index_shadow = malloc(buffer->width0);
++
++   if (rsrc->index_shadow) {
++      memcpy(rsrc->index_shadow + offset, data, size);
++      if (offset == rsrc->index_shadow_hi) {
++         rsrc->index_shadow_hi += size;
++      } else if (offset + size == rsrc->index_shadow_lo) {
++         rsrc->index_shadow_lo = offset;
++      } else {
++         rsrc->index_shadow_lo = offset;
++         rsrc->index_shadow_hi = offset + size;
++      }
++   }
++   simple_mtx_unlock(&rsrc->index_lock);
++}
++
+ void
+ panfrost_resource_context_init(struct pipe_context *pctx)
+ {
+@@ -2605,7 +2686,7 @@
+    pctx->flush_resource = panfrost_flush_resource;
+    pctx->invalidate_resource = panfrost_invalidate_resource;
+    pctx->transfer_flush_region = u_transfer_helper_transfer_flush_region;
+-   pctx->buffer_subdata = u_default_buffer_subdata;
++   pctx->buffer_subdata = panfrost_buffer_subdata;
+    pctx->texture_subdata = u_default_texture_subdata;
+    pctx->clear_buffer = u_default_clear_buffer;
+    pctx->clear_render_target = panfrost_blitter_clear_render_target;
+--- a/src/gallium/drivers/panfrost/pan_resource.h
++++ b/src/gallium/drivers/panfrost/pan_resource.h
+@@ -8,6 +8,7 @@
+
+ #include "drm-uapi/drm.h"
+ #include "util/u_range.h"
++#include "util/simple_mtx.h"
+ #include "pan_minmax_cache.h"
+ #include "pan_screen.h"
+
+@@ -94,6 +95,12 @@
+    /* Cached min/max values for index buffers */
+    struct pan_minmax_cache *index_cache;
+
++   /* Only [index_shadow_lo, index_shadow_hi) has a valid CPU copy. */
++   simple_mtx_t index_lock;
++   uint64_t index_generation;
++   uint8_t *index_shadow;
++   unsigned index_shadow_lo, index_shadow_hi;
++
+    /* Whether the resource owns the backing BO's label */
+    bool owns_label;
+
+@@ -103,6 +110,9 @@
+    /* AFBC-P state */
+    struct pan_afbcp *afbcp;
+ };
++
++void pan_index_invalidate(struct panfrost_resource *rsrc, unsigned offset,
++                          unsigned size);
+
+ static inline struct panfrost_resource *
+ pan_resource(struct pipe_resource *p)
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -422,6 +422,8 @@
+    uint32_t access = PAN_BO_ACCESS_WRITE | PAN_BO_ACCESS_PER_CTX_TRACKING;
+
+    pan_resource_update_access(batch->ctx, rsrc, true);
++   if (rsrc->index_cache)
++      pan_index_invalidate(rsrc, 0, rsrc->base.width0);
+    panfrost_batch_add_bo_old(batch, rsrc->bo, access);
+    panfrost_batch_update_access(batch, rsrc, true);
+ }
+--- a/src/gallium/drivers/panfrost/pan_helpers.c
++++ b/src/gallium/drivers/panfrost/pan_helpers.c
+@@ -115,6 +115,10 @@
+    struct panfrost_resource *rsrc = pan_resource(info->index.resource);
+    struct panfrost_context *ctx = batch->ctx;
+    bool needs_indices = true;
++   /* The min/max key has no primitive-restart state. */
++   const bool cache = !info->has_user_indices && rsrc->index_cache &&
++                      !(rsrc->bo->flags & PAN_BO_SHARED);
++   uint64_t generation = 0;
+
+    /* Note: if index_bounds_valid is set but the bounds are wrong, page faults
+     * (at least on Mali-G52) can be triggered an underflow reading varyings.
+@@ -126,20 +130,40 @@
+       *min_index = info->min_index;
+       *max_index = info->max_index;
+       needs_indices = false;
+-   } else if (!info->has_user_indices) {
+-      /* Check the cache */
+-      needs_indices =
+-         !pan_minmax_cache_get(rsrc->index_cache, info->index_size, draw->start,
+-                               draw->count, min_index, max_index);
++   } else if (cache) {
++      const uint64_t lo = (uint64_t)draw->start * info->index_size;
++      const uint64_t hi = lo + (uint64_t)draw->count * info->index_size;
++      simple_mtx_lock(&rsrc->index_lock);
++      generation = rsrc->index_generation;
++      if (!info->primitive_restart)
++         needs_indices = !pan_minmax_cache_get(
++            rsrc->index_cache, info->index_size, draw->start,
++            draw->count, min_index, max_index);
++
++      if (needs_indices && rsrc->index_shadow &&
++          lo >= rsrc->index_shadow_lo && hi <= rsrc->index_shadow_hi) {
++         struct pipe_draw_info scan = *info;
++         scan.has_user_indices = true;
++         scan.index.user = rsrc->index_shadow;
++         u_vbuf_get_minmax_index(&ctx->base, &scan, draw, min_index, max_index);
++         if (!info->primitive_restart)
++            pan_minmax_cache_add(rsrc->index_cache, info->index_size, draw->start,
++                                 draw->count, *min_index, *max_index);
++         needs_indices = false;
++      }
++      simple_mtx_unlock(&rsrc->index_lock);
+    }
+
+    if (needs_indices) {
+-      /* Fallback */
++      /* Mapping a BO may flush work. Don't hold the index lock across it. */
+       u_vbuf_get_minmax_index(&ctx->base, info, draw, min_index, max_index);
+-
+-      if (!info->has_user_indices)
+-         pan_minmax_cache_add(rsrc->index_cache, info->index_size, draw->start,
+-                              draw->count, *min_index, *max_index);
++      if (cache && !info->primitive_restart) {
++         simple_mtx_lock(&rsrc->index_lock);
++         if (generation == rsrc->index_generation)
++            pan_minmax_cache_add(rsrc->index_cache, info->index_size, draw->start,
++                                 draw->count, *min_index, *max_index);
++         simple_mtx_unlock(&rsrc->index_lock);
++      }
+    }
+
+    return panfrost_get_index_buffer(batch, info, draw);

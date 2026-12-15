@@ -60,6 +60,8 @@ gizlet_soc_image(
         _SOC + "idbloader.img": "idbloader.img",
         _SOC + "uboot.img": "uboot.img",
         _SOC + "trust.img": "trust.img",
+        _SOC + "boot/selection.txt": "selection.txt",
+        _SOC + "boot/boards.json": "boards.json",
     },
     uboot_dtb_aliases = RK3326_UBOOT_DTB_NAMES,
     bl31 = _SOC + "bl31",

@@ -28,7 +28,7 @@ In **Settings → Date & Time → Time Zone**, **Automatic (IP Region)** is enab
 
 **Settings → Storage** shows the percentage used, used and total capacity, and available space for the data partition. The values refresh while the Launcher runs. The usage bar uses a warning color when less than 10% is available.
 
-Brightness and volume change on screen at once and reach the device on the system worker. A device report read before the latest change keeps the value shown, so a slider does not jump back while the device catches up.
+Brightness and volume change on screen at once and reach the device on the system worker. A device report read before the latest change keeps the value shown, so a slider does not jump back while the device catches up. Changes to backlight brightness persist in `/data/device/settings/brightness` (5–100%), and onboard / per-`vid:pid` USB Audio output volumes (including mute state) persist in `/data/device/settings/audio-volumes.json`; both restore once per boot so they survive reboots and OTA updates without overriding runtime changes when returning from an app.
 
 Where the mixer control reports its decibel range, the volume moves along decibels: 0% is silent, and 5% to 100% run evenly up to 10 dB below the control's maximum, across at most 40 dB. On the R36S, whose `Master` spans -95 dB to 0 dB, that is -50 dB to -10 dB, 2 dB a step. Its raw percentage left half the slider inaudible, and its speaker distorts at full scale. Controls without a range, or with less than 12 dB to use, are set by percentage. [Volume](src/system/linux.rs)
 
@@ -38,9 +38,9 @@ Moving the focus, opening or closing a page, menu or keyboard, and changing a se
 
 Settings provides a hardware diagnostics suite across **Display**, **Sound**, **Controls**, **USB Devices**, and **System** (all reversible on exit):
 
-- **Settings → System → Hardware Diagnostics** shows the board model and Device Tree `compatible`, kernel release, CPU policy clocks, `/sys/class/thermal/thermal_zone*` temperatures, battery voltage/current/capacity, and every `/sys/class/leds/*` indicator with its active trigger and brightness. `A` toggles an LED, `X` tests all LEDs, and `Y` (or leaving the page) restores all original LED triggers and brightness. Quick-jump rows open Button Test, Audio Diagnostics, Screen Test, and USB Devices directly. [Diagnostics](src/ui/diagnostics.rs)
+- **Settings → System → Hardware Diagnostics** shows the board model and Device Tree `compatible`, kernel release, CPU policy clocks, `/sys/class/thermal/thermal_zone*` temperatures, battery voltage/current/capacity, and every `/sys/class/leds/*` indicator with its active trigger and brightness. It also includes a four-tab **Hardware & Sleep Info** viewer (`Overview`, `Sleep`, `Hardware`, `Boot`) reading U-Boot board detection (`GIZLETBOOT/uboot.log`), SoC/PMIC/I2C/panel DSI ID/USB/Wi-Fi/SDIO/MMC/SARADC details, `/sys/power/suspend_stats/*`, `/sys/class/wakeup/*` & debugfs `wakeup_sources`, and `gizlet-power` logs, plus one-click snapshot export to `/data/device/diagnostics/hw-report-latest.txt` and `GIZLETBOOT/diagnostics/hw-YYYYMMDD-HHMMSS.txt` (automatically picked up by Gizlet Desktop's Boot Logs tool). The same redacted report is available in **Remote Connection → System** (`GET /api/diagnostics`, `POST /api/diagnostics/save`) and via `gizlet diag [--json | save]`. `A` toggles an LED, `X` tests all LEDs, and `Y` (or leaving the page) restores all original LED triggers and brightness. Quick-jump rows open Button Test, Audio Diagnostics, Screen Test, and USB Devices directly. [Diagnostics](src/ui/diagnostics.rs) · [Report](src/diagnostics/report.rs)
 - **Settings → Sound → Audio Diagnostics** pauses the Launcher's UI sound player so ALSA `pcm0p` is idle before opening `AudioDiagSession`. It monitors `SW_HEADPHONE_INSERT` transitions, `GPIO2_PC6`/`GPIO3_PA7` lines, `clk_i2s1_out`, `pcm0p` status, mixer routing (`Playback Mux` / Max2 `Internal Speakers`), `pmdown_time`, `gizlet-audio-jack.service`, and RK817 codec registers (`0x12..=0x4f`). `A` plays/toggles the selected waveform or switch, `←`/`→` adjusts values, `B` cancels playback or exits (restoring all modified hardware state before resuming UI sounds), `Y` resets hardware parameters to baseline, and `X` appends a complete diagnostic report to `/data/device/diagnostics/audio-snapshots.log`. [Audio Diagnostics](src/ui/audio_test.rs)
-- **Settings → Display → Screen Test** draws native physical-pixel full-screen test patterns (`Red`, `Green`, `Blue`, `White`, `Black`, 16-level grayscale, color bars, 1 px grid) with live FPS/resolution/brightness HUD (`L`/`R` adjusts backlight, `X`/`Y` toggles HUD). [Display Test](src/ui/display_test.rs)
+- **Settings → Display → Screen Test** draws native physical-pixel full-screen test patterns (`Red`, `Green`, `Blue`, `White`, `Black`, `Dark Gray (15%)`, `Mid Gray (50%)`, 16-level grayscale, color bars, 1 px grid) with live FPS/resolution/brightness HUD (`L`/`R` adjusts backlight, `X`/`Y` toggles HUD). [Display Test](src/ui/display_test.rs)
 - **Settings → Controls → Open Button Test** tests every button, stick and trigger alongside controller rumble (`A` test burst/pulse, `Y` cycles `Short`/`Pulse`/`Strong+Weak`/`Off`, live proportional `L2` weak / `R2` strong triggers) and gamepad RGB LED zones (`X` cycles colors, zone-by-zone, and marquee); leaving stops rumble and clears LEDs. [Button Test](src/ui/test.rs)
 - **Settings → USB Devices** surfaces the active R36 USB OTG / internal Wi-Fi mux route (`GPIO0_A7`), `vcc_host` OTG VBUS regulator state, and attached peripherals. [USB Route](src/diagnostics/usb_route.rs)
 
@@ -53,6 +53,8 @@ A handheld can have several local profiles, one for each person who plays on it.
 | `/data/device/` | What every profile shares: `packages/apps/<id>/`, `packages/services/<id>/`, `runtime/`, `launcher-releases/`, `ota/`, `store/`, `inbox/`, `info.json` and the device's `settings/` |
 | `/data/device/boot-profile` | The ID of the profile the next boot mounts |
 | `/data/device/settings/parental.ini` | The parent PIN's salted hash, the child profiles and the apps each may open. See [Kids mode](#kids-mode) |
+| `/data/device/settings/brightness` | Persisted backlight brightness percentage (`5`–`100`), restored once per boot |
+| `/data/device/settings/audio-volumes.json` | Persisted onboard and per-USB (`vid:pid`) output volumes and mute states, restored at boot and on USB attach |
 | `/data/profiles/<id>/profile.ini` | The profile's name and when it was created |
 | `/data/profiles/<id>/launcher/` | `settings.ini` and `recent.ini`, the Launcher's settings and the shelf's order |
 | `/data/profiles/<id>/apps/<app-id>/` | The app's own files (`GIZLET_SAVE_DIR`) |
@@ -220,6 +222,7 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet remote browsers on\|off` | Turns Browser Access on or off: whether browsers may sign in too, over plain HTTP |
 | `gizlet remote disconnect ID` | Ends a connected computer's or browser's session; `gizlet remote` lists their IDs |
 | `gizlet remote serve` | Runs the service here; `gizlet-remote.service` runs it on Gizlet OS |
+| `gizlet diag [--json \| save]` | Prints the full redacted hardware, boot, and sleep/wakeup diagnostics report (plain text or JSON), or saves a timestamped snapshot to `/data/device/diagnostics/` and `GIZLETBOOT/diagnostics/` |
 
 See [Activating a new build](../runtime/README.md#activating-a-new-build) for runtime updates.
 

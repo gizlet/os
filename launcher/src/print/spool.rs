@@ -14,6 +14,7 @@
 //! .lock, .worker         held while the queue changes, and while a worker runs
 //! ```
 
+use crate::write_atomic;
 use super::device::{self, Device};
 use super::ipp::{self, Message, GROUP_JOB, GROUP_OPERATION};
 use super::pdfium::Document;
@@ -200,12 +201,6 @@ impl Lock {
         }
         Ok(Some(Lock(file)))
     }
-}
-
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("new");
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, path)
 }
 
 pub struct Spool {

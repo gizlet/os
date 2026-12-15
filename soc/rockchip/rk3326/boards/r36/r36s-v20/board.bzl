@@ -3,6 +3,13 @@
 BOARD = struct(
     path = "r36/r36s-v20",
     name = "r36s-v20",
+    label = "R36S V20",
+    hint = {
+        "en": "Clone Type 1 · no eMMC (R36S-V20 2025-05-18)",
+        "zh-CN": "Clone Type 1 · 无内置存储（R36S-V20 2025-05-18）",
+        "zh-TW": "Clone Type 1 · 無內建儲存（R36S-V20 2025-05-18）",
+        "ja": "Clone Type 1 · eMMC なし（R36S-V20 2025-05-18）",
+    },
     detect = {"hwrev": "rg351v", "gizlet_emmc": "no", "gizlet_lcd_rst": "b7"},
     root = "PARTUUID=36335030-02",
     dtb = "r36s-v20.dtb",

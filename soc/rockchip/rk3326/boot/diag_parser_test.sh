@@ -14,7 +14,14 @@ inside && /^\+/ { print substr($0, 2) }
 END { if (!found) exit 1 }
 ' "$patch" > "$FIXTURE/parser.inc.c"
 
-if [ ! -s "$FIXTURE/parser.inc.c" ]; then
+awk '
+/^\+\/\* GIZLET_SELECT_PARSER_BEGIN \*\/$/ { inside = 1; next }
+inside && /^\+\/\* GIZLET_SELECT_PARSER_END \*\/$/ { inside = 0; found = 1; exit }
+inside && /^\+/ { print substr($0, 2) }
+END { if (!found) exit 1 }
+' "$patch" > "$FIXTURE/select.inc.c"
+
+if [ ! -s "$FIXTURE/parser.inc.c" ] || [ ! -s "$FIXTURE/select.inc.c" ]; then
     echo "FAIL: extracted parser snippet is empty" >&2
     exit 1
 fi
@@ -29,6 +36,25 @@ cat > "$FIXTURE/test.c" <<'EOF'
 #include <unistd.h>
 
 #include "parser.inc.c"
+#include "select.inc.c"
+
+static void expect_sel(const char *label, const char *buf, unsigned int len,
+		       int exp_kind, const char *exp_out)
+{
+	char out[80];
+	int got = gizlet_parse_selection(buf, len, out, sizeof(out));
+
+	if (got != exp_kind) {
+		fprintf(stderr, "FAIL [%s]: got kind=%d ('%s'), expected %d\n",
+			label, got, out, exp_kind);
+		exit(1);
+	}
+	if (exp_out && strcmp(out, exp_out) != 0) {
+		fprintf(stderr, "FAIL [%s]: got out='%s', expected '%s'\n",
+			label, out, exp_out);
+		exit(1);
+	}
+}
 
 struct capture {
 	char items[16][96];
@@ -172,6 +198,33 @@ int main(void)
 		const char *exp[] = { "z.dtb" };
 		expect_tokens("all-256-bytes", (const char *)buf, 512 + 7,
 			      -1, exp, 1);
+	}
+
+	/* gizlet_parse_selection() cases */
+	expect_sel("sel-empty", "", 0, GIZLET_SEL_AUTO, "");
+	expect_sel("sel-auto", "auto\n", 5, GIZLET_SEL_AUTO, "");
+	expect_sel("sel-auto-bom-crlf", "\xef\xbb\xbf  AUTO \r\n", 11, GIZLET_SEL_AUTO, "");
+	expect_sel("sel-comment-then-auto", "# pick board\r\n\n\tAuto\t\n", 22, GIZLET_SEL_AUTO, "");
+	expect_sel("sel-comment-only", "# only comments\n  \t \r\n", 22, GIZLET_SEL_AUTO, "");
+	expect_sel("sel-g80c", "g80c.dtb\n", 9, GIZLET_SEL_FILE, "g80c.dtb");
+	expect_sel("sel-upper-bom-crlf", "\xef\xbb\xbf\t R36MAX-1024.DTB \r\n# trailing\n", 33, GIZLET_SEL_FILE, "r36max-1024.dtb");
+	expect_sel("sel-underscore", "custom_v1.dtb", 13, GIZLET_SEL_FILE, "custom_v1.dtb");
+	expect_sel("sel-traversal-slash", "../boot.scr\n", 12, GIZLET_SEL_INVALID, "../boot.scr");
+	expect_sel("sel-traversal-dotdot", "a..b.dtb\n", 9, GIZLET_SEL_INVALID, "a..b.dtb");
+	expect_sel("sel-leading-dot", ".hidden.dtb\n", 12, GIZLET_SEL_INVALID, ".hidden.dtb");
+	expect_sel("sel-bare-dtb", ".dtb\n", 5, GIZLET_SEL_INVALID, ".dtb");
+	expect_sel("sel-non-dtb", "boards.json\n", 12, GIZLET_SEL_INVALID, "boards.json");
+	expect_sel("sel-backslash", "sub\\g80c.dtb\n", 13, GIZLET_SEL_INVALID, "sub\\g80c.dtb");
+	expect_sel("sel-space-inside", "my board.dtb\n", 13, GIZLET_SEL_INVALID, "my board.dtb");
+	{
+		const char raw[] = "g80c\x00.dtb";
+		expect_sel("sel-nul", raw, sizeof(raw) - 1, GIZLET_SEL_INVALID, "g80c");
+	}
+	{
+		char over[80];
+		memset(over, 'a', 65);
+		memcpy(over + 65, ".dtb", 4);
+		expect_sel("sel-overlong", over, 69, GIZLET_SEL_INVALID, NULL);
 	}
 
 	printf("diag_parser_test: all cases passed\n");

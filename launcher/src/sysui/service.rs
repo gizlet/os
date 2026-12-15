@@ -7,8 +7,11 @@ use super::download::{self, Step};
 use super::draw::Renderer;
 use super::menu::{self, Action, Context, Input, Menu};
 use crate::system::{Backlight, Level};
-use gizlet_launcher::audio_volume::{AudioVolume, VolumeLevel};
-use gizlet_launcher::volume_keys::{self, Feedback, JackSwitch, KeyAction, OsdController, VolumeState};
+use gizlet_launcher::audio_volume::{self, AudioVolume, VolumeLevel};
+use gizlet_launcher::device_levels::{self, AudioVolumeStore, LevelPersister, SavedVolume};
+use gizlet_launcher::volume_keys::{
+    self, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, VolumeState,
+};
 use gizlet_device_input::{InputConfig, Pad, Raw};
 use gizlet_launcher::audio_route::{self, Route};
 use gizlet_launcher::bluetooth;
@@ -18,7 +21,7 @@ use gizlet_launcher::system_ui::proto::{AppLine, Command, Commands, ControlLine,
 use gizlet_launcher::system_ui::avrcp::{self, Player, Request};
 use gizlet_launcher::system_ui::sessions::{Conn, Effect, Sessions, Source};
 use gizlet_launcher::system_ui::{self as sys, BACKGROUND_FILE, BACKGROUND_IDLE_LIMIT_SECS, HANDOFF_TIMEOUT_MS};
-use gizlet_launcher::{apps, profiles, settings};
+use gizlet_launcher::{apps, profiles, settings, BgWriter};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
@@ -28,6 +31,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -86,6 +90,9 @@ const STICK_DIRECTION: f32 = 0.6;
 const OUT_MAX: usize = 256 * 1024;
 /// How often devices are looked for and the sound route checked.
 const TICK: Duration = Duration::from_secs(1);
+/// Maximum 1-second tick retries for early-boot backlight / ALSA restoration
+/// before giving up on headless hardware without backlight or sound devices.
+const BOOT_RESTORE_MAX_ATTEMPTS: u8 = 15;
 /// alsaloop may fail this many times in a minute before the bridge is given up.
 const BRIDGE_RETRIES: usize = 3;
 
@@ -104,10 +111,30 @@ const fn eviocgabs(abs: u64) -> libc::c_ulong {
 const EVIOCGID: libc::c_ulong = ioc(2, 0x02, 8);
 const EVIOCGNAME: libc::c_ulong = ioc(2, 0x06, 64);
 
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+fn install_shutdown_signals() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        // Leave SA_RESTART clear so poll() wakes immediately with EINTR on SIGTERM/SIGINT.
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
 /// Runs the service until it is stopped. VOLUME_DEVICE is the volume keys'
 /// event node when an older base system names it; otherwise the device called
 /// `gpio-keys-vol` is used.
 pub fn run(volume_device: Option<&str>) -> io::Result<()> {
+    install_shutdown_signals();
     let control_path = sys::control_socket();
     if UnixStream::connect(&control_path).is_ok() {
         eprintln!("system ui: already running");
@@ -318,6 +345,11 @@ struct Service {
     feedback: Option<Feedback>,
     /// Where the Launcher's volume slider sends `U`, `D` and `M`.
     volume_commands: Option<std::os::unix::net::UnixDatagram>,
+    bg_writer: Arc<BgWriter>,
+    persister: LevelPersister,
+    pending_boot_brightness: Option<u8>,
+    pending_boot_volume: Option<SavedVolume>,
+    boot_restore_attempts: u8,
     last_tick: Instant,
     dirty: bool,
     published: String,
@@ -325,6 +357,18 @@ struct Service {
 
 impl Service {
     fn new(app_listener: UnixListener, control_listener: UnixListener, volume_device: Option<PathBuf>) -> Service {
+        let prefix = apps::prefix();
+        let bg_writer = Arc::new(BgWriter::start());
+        let persister = LevelPersister::new(prefix.clone(), Arc::clone(&bg_writer));
+        let pending_boot_brightness = if device_levels::brightness_stamp_path(&prefix).exists() {
+            None
+        } else {
+            device_levels::load_brightness(&prefix)
+        };
+        let volume_store = AudioVolumeStore::load(&prefix);
+        let saved_onboard = volume_store.onboard;
+        let volume_stamped = device_levels::volume_stamp_path(&prefix).exists();
+        let pending_boot_volume = if volume_stamped { None } else { saved_onboard };
         let mut service = Service {
             app_listener,
             control_listener,
@@ -361,10 +405,23 @@ impl Service {
             jack: JackSwitch::default(),
             feedback: Feedback::new().ok(),
             volume_commands: volume_keys::bind_cmd_socket(),
+            bg_writer,
+            persister,
+            pending_boot_brightness,
+            pending_boot_volume,
+            boot_restore_attempts: 0,
             last_tick: Instant::now() - TICK,
             dirty: true,
             published: String::new(),
         };
+        if let Route::Usb(usb) = audio_route::read_file() {
+            if let Some(saved) = volume_store.usb(&usb.usbid) {
+                hydrate_saved_mute(&mut service.volume_state, AudioTarget::usb_target(usb.card, &usb.usbid), saved);
+            }
+        } else if let Some(saved) = saved_onboard {
+            service.hydrate_onboard_mute(saved);
+        }
+        service.try_restore_device_levels();
         service.kids = kids_profile();
         service.background = restore_background();
         if let Some(background) = &service.background {
@@ -373,8 +430,68 @@ impl Service {
         service
     }
 
+    fn hydrate_onboard_mute(&mut self, saved: SavedVolume) {
+        if matches!(audio_route::read_file(), Route::Usb(_)) {
+            return;
+        }
+        let target = if self.jack.headphones_inserted() {
+            AudioTarget::Headphone
+        } else {
+            AudioTarget::Speaker
+        };
+        hydrate_saved_mute(&mut self.volume_state, target, saved);
+    }
+
+    fn try_restore_device_levels(&mut self) {
+        if self.pending_boot_brightness.is_none() && self.pending_boot_volume.is_none() {
+            return;
+        }
+        if self.boot_restore_attempts >= BOOT_RESTORE_MAX_ATTEMPTS {
+            self.pending_boot_brightness = None;
+            self.pending_boot_volume = None;
+            return;
+        }
+        self.boot_restore_attempts = self.boot_restore_attempts.saturating_add(1);
+        let prefix = apps::prefix();
+        if let Some(percent) = self.pending_boot_brightness {
+            let stamp = device_levels::brightness_stamp_path(&prefix);
+            if stamp.exists() {
+                self.pending_boot_brightness = None;
+            } else {
+                if self.backlight.is_none() {
+                    self.backlight = Backlight::detect().ok();
+                }
+                if let Some(bl) = self.backlight.as_mut() {
+                    if bl.set(f32::from(percent) / 100.0).is_ok() {
+                        device_levels::mark_restored(&stamp);
+                        self.pending_boot_brightness = None;
+                    }
+                }
+            }
+        }
+        if let Some(saved) = self.pending_boot_volume {
+            let stamp = device_levels::volume_stamp_path(&prefix);
+            if stamp.exists() {
+                self.pending_boot_volume = None;
+                // Another process (such as the Launcher OTA fallback) created
+                // the restore stamp during startup: hydrate mute memory from
+                // the store without rewriting hardware volume.
+                if let Some(latest) = AudioVolumeStore::load(&prefix).onboard {
+                    self.hydrate_onboard_mute(latest);
+                }
+            } else if audio_volume::set_onboard_volume(saved.effective_level()).is_ok() {
+                device_levels::mark_restored(&stamp);
+                self.pending_boot_volume = None;
+                self.hydrate_onboard_mute(saved);
+            }
+        }
+    }
+
     fn run(&mut self) -> io::Result<()> {
         loop {
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                break;
+            }
             self.scan_devices(false);
             let mut fds = Vec::new();
             fds.push(pollfd(self.app_listener.as_raw_fd()));
@@ -420,6 +537,10 @@ impl Service {
                 if error.kind() != io::ErrorKind::Interrupted {
                     return Err(error);
                 }
+                if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    break;
+                }
+                continue;
             }
             let ready = |i: usize| fds.get(i).is_some_and(|f| f.revents != 0);
             if ready(0) {
@@ -462,6 +583,11 @@ impl Service {
             self.tick();
             self.publish();
         }
+        if self.menu.is_some() {
+            self.close_menu();
+        }
+        self.bg_writer.flush();
+        Ok(())
     }
 
     fn timeout(&self) -> Duration {
@@ -962,7 +1088,7 @@ impl Service {
     }
 
     fn set_music_volume(&mut self, id: &str, volume: u8) {
-        self.volumes.set(id, volume.min(100));
+        self.volumes.set(&self.bg_writer, id, volume.min(100));
         let line = format!("volume {:.2}", f32::from(volume.min(100)) / 100.0);
         let conns: Vec<Conn> = self.apps.iter().filter(|(_, a)| a.id.as_deref() == Some(id)).map(|(c, _)| *c).collect();
         for conn in conns {
@@ -1147,9 +1273,24 @@ impl Service {
             return;
         }
         self.last_tick = now;
+        if self.pending_boot_brightness.is_some() || self.pending_boot_volume.is_some() {
+            self.try_restore_device_levels();
+        }
+        for err in self.bg_writer.poll_errors() {
+            eprintln!("system ui: persist: {err}");
+        }
         self.keep_avrcp(now);
         self.check_background(now);
-        if let Some((old, new)) = self.route.tick() {
+        let (route_change, newly_attached_usb) = self.route.tick();
+        if let Some(usb) = newly_attached_usb {
+            if let Some(saved) = device_levels::saved_usb_volume(&apps::prefix(), &usb.usbid) {
+                if let Some(step) = saved.remembered_step() {
+                    self.volume_state
+                        .restore_muted(AudioTarget::usb_target(usb.card, &usb.usbid), step);
+                }
+            }
+        }
+        if let Some((old, new)) = route_change {
             self.route_changed(old, new);
         }
         self.power.reconnect();
@@ -1197,6 +1338,19 @@ impl Service {
         }
         if let Some(mixer) = self.mixer.as_mut() {
             mixer.sync_target();
+        }
+        match &new {
+            Route::Onboard if !matches!(&old, Route::Onboard) => {
+                if let Some(saved) = AudioVolumeStore::load(&apps::prefix()).onboard {
+                    self.hydrate_onboard_mute(saved);
+                }
+            }
+            Route::Usb(usb) => {
+                if let Some(saved) = device_levels::saved_usb_volume(&apps::prefix(), &usb.usbid) {
+                    hydrate_saved_mute(&mut self.volume_state, AudioTarget::usb_target(usb.card, &usb.usbid), saved);
+                }
+            }
+            _ => {}
         }
         self.broadcast_output();
     }
@@ -1333,6 +1487,19 @@ impl Service {
         let target = volume_keys::detect_target(&mut self.jack);
         match self.volume_state.apply(mixer, &target, actions.iter().copied()) {
             Ok(applied) => {
+                let saved = SavedVolume::new(applied.display_step.saturating_mul(5), applied.muted);
+                match &target {
+                    AudioTarget::Speaker | AudioTarget::Headphone => {
+                        self.persister.save_onboard_volume(saved);
+                        self.pending_boot_volume = None;
+                    }
+                    AudioTarget::Usb(_) => {
+                        if let Some(usbid) = target.usb_id() {
+                            self.persister.save_usb_volume(usbid, saved);
+                        }
+                    }
+                    AudioTarget::Bluetooth(_) => {}
+                }
                 if let Some(feedback) = &self.feedback {
                     feedback.send(applied.mixer_step);
                 }
@@ -1490,13 +1657,18 @@ impl Service {
                 self.change_volume(&actions);
             }
             Action::Brightness(level) => {
+                let clamped = level.min(100);
                 if let Some(backlight) = self.backlight.as_mut() {
-                    if let Err(error) = backlight.set(f32::from(level.min(100)) / 100.0) {
-                        eprintln!("system ui: {error}");
+                    match backlight.set(f32::from(clamped) / 100.0) {
+                        Ok(()) => {
+                            self.persister.save_brightness_percent(clamped);
+                            self.pending_boot_brightness = None;
+                        }
+                        Err(error) => eprintln!("system ui: {error}"),
                     }
                 }
                 if let Some(open) = self.menu.as_mut() {
-                    open.ctx.brightness = Some(level.min(100));
+                    open.ctx.brightness = Some(clamped);
                 }
                 self.redraw_menu();
             }
@@ -1556,7 +1728,15 @@ impl Service {
         if self.mixer.is_none() {
             self.mixer = AudioVolume::detect().ok();
         }
-        let volume = self.mixer.as_mut().and_then(|m| m.get()).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
+        let mut volume = self.mixer.as_mut().and_then(|m| m.get()).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
+        let mut muted = false;
+        if volume == Some(0) {
+            let target = volume_keys::detect_target(&mut self.jack);
+            if let Some(step) = self.volume_state.muted_step_for(&target) {
+                volume = Some(step.saturating_mul(5));
+                muted = true;
+            }
+        }
         let brightness = self.backlight.as_mut().and_then(|b| b.get()).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
         Context {
             foreground,
@@ -1566,7 +1746,7 @@ impl Service {
             now_playing,
             music_volume,
             volume,
-            muted: false,
+            muted,
             brightness,
             zh,
             clock: crate::clock::now().time(settings.clock_24h),
@@ -1638,6 +1818,12 @@ impl Service {
 
 fn pollfd(fd: i32) -> libc::pollfd {
     libc::pollfd { fd, events: libc::POLLIN, revents: 0 }
+}
+
+fn hydrate_saved_mute(state: &mut VolumeState, target: AudioTarget, saved: SavedVolume) {
+    if let Some(step) = saved.remembered_step() {
+        state.restore_muted(target, step);
+    }
 }
 
 impl Device {
@@ -2154,16 +2340,14 @@ impl Volumes {
         self.levels.get(id).copied().unwrap_or(100)
     }
 
-    fn set(&mut self, id: &str, level: u8) {
+    fn set(&mut self, writer: &BgWriter, id: &str, level: u8) {
         if self.levels.get(id) == Some(&level) {
             return;
         }
         self.levels.insert(id.to_string(), level);
         if let Some(path) = &self.path {
             let text: String = self.levels.iter().map(|(id, level)| format!("{id} {level}\n")).collect();
-            if let Err(error) = write_file(path, &text) {
-                eprintln!("system ui: {}: {error}", path.display());
-            }
+            writer.write_atomic(path.clone(), text.into_bytes());
         }
     }
 }
@@ -2258,12 +2442,13 @@ struct RouteWatch {
 }
 
 impl RouteWatch {
-    /// Checks the route; the old and new route when it changed.
-    fn tick(&mut self) -> Option<(Route, Route)> {
+    /// Checks the route; returns any route transition and any newly attached USB audio route.
+    fn tick(&mut self) -> (Option<(Route, Route)>, Option<audio_route::UsbRoute>) {
         let path = Path::new(bluetooth::ASOUND_CONF);
         self.check_speaker(path);
         let mut text = fs::read_to_string(path).ok();
         let mut route = audio_route::read(text.as_deref());
+        let mut attached_usb = None;
         // Sync USB Audio hotplug / unplug whenever Cast or a Bluetooth speaker
         // does not own the route.
         if matches!(&route, Route::Onboard | Route::Usb(_)) {
@@ -2288,13 +2473,18 @@ impl RouteWatch {
                 };
                 let desired = audio_route::usb(&card, softvol, mic.as_ref());
                 if text.as_deref() != Some(desired.as_str()) {
+                    let saved_usb = if newly_attached {
+                        device_levels::saved_usb_volume(&apps::prefix(), &card.usbid)
+                    } else {
+                        None
+                    };
                     if newly_attached && !softvol {
-                        gizlet_launcher::audio_volume::prepare_usb_card_mixer(card.card);
+                        gizlet_launcher::audio_volume::prepare_usb_card_mixer(card.card, saved_usb);
                     }
                     if gizlet_launcher::write_readable(path, desired.as_bytes()).is_ok() {
                         if newly_attached {
                             if softvol {
-                                gizlet_launcher::audio_volume::materialize_softvol_default(card.card);
+                                gizlet_launcher::audio_volume::materialize_softvol_default(card.card, saved_usb);
                             }
                             println!(
                                 "system ui: routing sound to USB audio {} (card {}, {})",
@@ -2303,6 +2493,11 @@ impl RouteWatch {
                         }
                         text = Some(desired);
                         route = audio_route::read(text.as_deref());
+                        if newly_attached {
+                            if let Route::Usb(u) = &route {
+                                attached_usb = Some(u.clone());
+                            }
+                        }
                     }
                 }
             } else if text.is_none() || matches!(&route, Route::Usb(_)) {
@@ -2336,10 +2531,11 @@ impl RouteWatch {
         let changed = self.last.as_ref() != Some(&text);
         let old = self.last.replace(text.clone()).map(|t| audio_route::read(t.as_deref()));
         let route = audio_route::read(fs::read_to_string(path).ok().as_deref());
-        match old {
+        let transition = match old {
             Some(old) if changed => Some((old, route)),
             _ => None,
-        }
+        };
+        (transition, attached_usb)
     }
 
     /// The Launcher keeps the route when Bluetooth devices come and go, but
@@ -2479,5 +2675,32 @@ mod tests {
         for name in ["ArrowUp", "Enter", "Escape", "KeyZ"] {
             assert!(gizlet_device_input::key_index(name).is_some(), "{name} is a device-input key");
         }
+    }
+
+    #[test]
+    fn music_volumes_persist_atomically_via_bg_writer() {
+        let dir = std::env::temp_dir().join(format!("gizlet-sysui-media-vol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("media-volumes");
+        let writer = BgWriter::start();
+        let mut volumes = Volumes { path: Some(path.clone()), levels: BTreeMap::new() };
+        volumes.set(&writer, "io.gizlet.live", 65);
+        volumes.set(&writer, "io.gizlet.radio", 30);
+        writer.flush();
+        let parsed = parse_volumes(&fs::read_to_string(&path).unwrap());
+        assert_eq!(parsed.get("io.gizlet.live"), Some(&65));
+        assert_eq!(parsed.get("io.gizlet.radio"), Some(&30));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hydrate_saved_mute_restores_pre_mute_step_and_skips_unmuted() {
+        let mut state = VolumeState::default();
+        hydrate_saved_mute(&mut state, AudioTarget::Speaker, SavedVolume::new(40, false));
+        assert_eq!(state.muted_step_for(&AudioTarget::Speaker), None);
+
+        hydrate_saved_mute(&mut state, AudioTarget::Speaker, SavedVolume::new(40, true));
+        assert_eq!(state.muted_step_for(&AudioTarget::Speaker), Some(8));
     }
 }

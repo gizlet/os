@@ -50,10 +50,14 @@ const STR = {
     sRuntimeT: '更新 Runtime', sRuntimeB: '上传 runtime 1 镜像（.sqfs），执行 gizlet system reload-runtime。之后打开的 app 用它，正在运行的不受影响，重启后保持。', pickSqfs: '选择 .sqfs',
     sLauncherT: '更新 Launcher', sLauncherB: '上传签过名的 Launcher 包（.gizlet），执行 gizlet update。掌机每次开机时选 Launcher 版本，所以重启掌机后用新版本。', pickGizlet: '选择 .gizlet',
     sPowerT: '电源', sPowerB: '都先确认。重启掌机时网页会断开，掌机回来后自动重新连上。', restartL: '重启 Launcher', reboot: '重启掌机',
+    sDiagT: '硬件与休眠诊断', sDiagB: '一次性采集 U-Boot 选板指纹、全量硬件信息（SoC、屏幕 ID、PMIC、USB、Wi-Fi、SDIO/MMC）及休眠唤醒统计（suspend_stats、wakeup_sources、gizlet-power 日志），已自动脱敏密码、MAC 和 IP。复现休眠问题后点「采集 / 刷新」即可查看或复制。',
+    diagCollect: '采集 / 刷新', diagLoading: '正在采集…', diagCopy: '复制全文', diagCopied: '已复制诊断报告', diagCopyFail: '复制失败，请点「下载 .txt」或手动选中文本',
+    diagDownload: '下载 .txt', diagSaveCard: '保存到 TF 卡', diagSaving: '正在保存…', diagSaved: '已保存到 {path}',
+    diagBoard: '主板', diagUboot: 'U-Boot 选板', diagPanel: '屏幕 DSI', diagPmic: 'PMIC', diagSleep: '休眠统计', diagTime: '采集时间',
     rlTitle: '重启 Launcher？', rlBody: '掌机上正在运行的 app 会被关掉。', rbTitle: '重启掌机？', rbBody: '网页会断开一会儿，掌机回来后自动重新连上。', restart: '重启',
     rlDone: 'Launcher 正在重启', onlyOs: '只有在掌机上才能这样做', uploading: '正在上传 {name}…', running: '正在执行…',
     rebooting: '掌机正在重启', rebootingBody: '它回来后网页会自动重新连上。', back: '已重新连上 {name}',
-    lAll: '全部（本次开机）', lSession: 'Launcher 和 app（控制台）', lRemote: '远程连接', lAi: 'AI 网关', lSvc: '服务 · {name}',
+    lAll: '全部（本次开机）', lSession: 'Launcher 和 app（控制台）', lPower: '电源与休眠', lRemote: '远程连接', lAi: 'AI 网关', lSvc: '服务 · {name}',
     search: '搜索', pause: '暂停', resume: '继续', lLive: '实时', lPaused: '已暂停', lNone: '没有匹配的行。', lWait: '正在读取日志…', lNoJournal: '读不到日志：{msg}',
     offTitle: '连不上掌机', offBody: '掌机上的远程连接可能已经关掉，或者这台设备和掌机不在同一个网络。',
     offUploads: '没传完的文件会在连上后接着传。', offAuto: '连上后这里会自动消失。', retry: '重试', retrying: '正在重试…',
@@ -102,10 +106,14 @@ const STR = {
     sRuntimeT: 'Update the runtime', sRuntimeB: 'Uploads a runtime 1 image (.sqfs) and runs gizlet system reload-runtime. Apps opened afterwards use it; running ones are unaffected. It stays after a restart.', pickSqfs: 'Choose .sqfs',
     sLauncherT: 'Update the Launcher', sLauncherB: 'Uploads a signed Launcher bundle (.gizlet) and runs gizlet update. The handheld chooses its Launcher when it starts, so the new version runs after the handheld restarts.', pickGizlet: 'Choose .gizlet',
     sPowerT: 'Power', sPowerB: 'Both ask first. While the handheld restarts this page waits, then reconnects by itself.', restartL: 'Restart Launcher', reboot: 'Restart handheld',
+    sDiagT: 'Hardware & Sleep Diagnostics', sDiagB: 'Collects U-Boot board signals, full live hardware inventory (SoC, panel ID, PMIC, USB, Wi-Fi, SDIO/MMC), and sleep/wakeup counters (suspend_stats, wakeup_sources, gizlet-power log) with secrets, MACs, and IPs redacted. Trigger a sleep attempt, then click Collect / Refresh.',
+    diagCollect: 'Collect / Refresh', diagLoading: 'Collecting…', diagCopy: 'Copy full report', diagCopied: 'Diagnostics copied to clipboard', diagCopyFail: 'Could not copy automatically — use Download .txt or select the text below',
+    diagDownload: 'Download .txt', diagSaveCard: 'Save to card', diagSaving: 'Saving…', diagSaved: 'Saved to {path}',
+    diagBoard: 'Board', diagUboot: 'U-Boot', diagPanel: 'Panel DSI', diagPmic: 'PMIC', diagSleep: 'Sleep', diagTime: 'Captured',
     rlTitle: 'Restart the Launcher?', rlBody: 'Any app running on the handheld closes.', rbTitle: 'Restart the handheld?', rbBody: 'This page loses the connection for a while and reconnects when the handheld is back.', restart: 'Restart',
     rlDone: 'The Launcher is restarting', onlyOs: 'This works only on the handheld', uploading: 'Uploading {name}…', running: 'Running…',
     rebooting: 'The handheld is restarting', rebootingBody: 'This page reconnects by itself when it’s back.', back: 'Reconnected to {name}',
-    lAll: 'Everything (this boot)', lSession: 'Launcher and apps (console)', lRemote: 'Remote Connection', lAi: 'AI gateway', lSvc: 'Service · {name}',
+    lAll: 'Everything (this boot)', lSession: 'Launcher and apps (console)', lPower: 'Power & sleep', lRemote: 'Remote Connection', lAi: 'AI gateway', lSvc: 'Service · {name}',
     search: 'Search', pause: 'Pause', resume: 'Resume', lLive: 'Live', lPaused: 'Paused', lNone: 'No matching lines.', lWait: 'Reading the log…', lNoJournal: 'Can’t read the log: {msg}',
     offTitle: 'Can’t reach the handheld', offBody: 'Remote Connection may be off on the handheld, or this device isn’t on the same network.',
     offUploads: 'Unfinished uploads continue once it’s reachable.', offAuto: 'This goes away by itself once the handheld is reachable.', retry: 'Retry', retrying: 'Retrying…',
@@ -1244,9 +1252,10 @@ async function uninstall(p) {
 }
 
 /* ---------- system ---------- */
-const SY = {runtime: null, launcher: null};
+const SY = {runtime: null, launcher: null, diag: null, diagBusy: false, diagSaveBusy: false, diagErr: ''};
 
 function card(title, ...kids) { return h('div', {class: 'scard'}, h('h3', null, title), kids); }
+function wideCard(title, ...kids) { return h('div', {class: 'scard wide'}, h('h3', null, title), kids); }
 function kv(rows) { return h('dl', {class: 'kv'}, rows.filter(r => r[1]).map(r => [h('dt', null, r[0]), h('dd', null, r[1])])); }
 function stepBox(s) { return s ? h('pre', {class: 'steps' + (s.ok ? ' ok' : s.ok === false ? ' err' : '')}, s.text) : null; }
 
@@ -1262,6 +1271,27 @@ function renderSystem() {
       h('span', {class: 'meter' + (used > 0.9 ? ' hi' : '')}, h('i', {style: 'width:' + (used * 100).toFixed(1) + '%'})));
   })));
   const os = !!s.gizlet_os;
+  const ds = SY.diag && SY.diag.summary;
+  const ubootTxt = ds && ds.uboot_dtb ? (ds.uboot_dtb + ' (' + (ds.uboot_selection || '?') + ', hwrev=' + (ds.uboot_hwrev || '?') + ')') : null;
+  box.append(wideCard(t('sDiagT'),
+    h('p', null, t('sDiagB')),
+    h('div', {class: 'sbtns'},
+      h('button', {type: 'button', class: 'fbtn pri', disabled: SY.diagBusy, onclick: loadDiagnostics},
+        SY.diagBusy ? h('span', {class: 'spin'}) : I('log', 16), SY.diagBusy ? t('diagLoading') : t('diagCollect')),
+      h('button', {type: 'button', class: 'fbtn', disabled: !SY.diag || !SY.diag.text, onclick: copyDiagnostics}, t('diagCopy')),
+      h('a', {class: 'fbtn', href: '/api/diagnostics?format=text&download=1', download: 'gizlet-diagnostics.txt'}, I('down', 16), t('diagDownload')),
+      h('button', {type: 'button', class: 'fbtn', disabled: !os || SY.diagSaveBusy, title: os ? null : t('onlyOs'), onclick: saveDiagnosticsToCard},
+        SY.diagSaveBusy ? h('span', {class: 'spin'}) : I('card', 16), SY.diagSaveBusy ? t('diagSaving') : t('diagSaveCard'))),
+    SY.diagErr ? h('pre', {class: 'steps err'}, SY.diagErr) : null,
+    ds ? h('div', {class: 'diag-sum'}, kv([
+      [t('diagBoard'), (ds.dt_model || ds.board || '')],
+      [t('diagUboot'), ubootTxt],
+      [t('diagPanel'), ds.dsi_probe],
+      [t('diagPmic'), ds.pmic_id],
+      [t('diagSleep'), ds.sleep],
+      [t('diagTime'), ds.captured_at_utc]
+    ])) : null,
+    SY.diag && SY.diag.text ? h('pre', {class: 'diag-pre'}, SY.diag.text) : null));
   box.append(card(t('sRuntimeT'), h('p', null, t('sRuntimeB')),
     h('button', {type: 'button', class: 'fbtn', disabled: !os, title: os ? null : t('onlyOs'), onclick: () => $('pickSqfs').click()}, I('up', 16), t('pickSqfs')), stepBox(SY.runtime)));
   box.append(card(t('sLauncherT'), h('p', null, t('sLauncherB')),
@@ -1269,6 +1299,54 @@ function renderSystem() {
   box.append(card(t('sPowerT'), h('p', null, t('sPowerB')), h('div', {class: 'sbtns'},
     h('button', {type: 'button', class: 'fbtn', disabled: !os, onclick: restartLauncher}, t('restartL')),
     h('button', {type: 'button', class: 'fbtn dgo', disabled: !os, onclick: reboot}, t('reboot')))));
+}
+
+async function loadDiagnostics() {
+  if (SY.diagBusy) return;
+  SY.diagBusy = true; SY.diagErr = ''; renderSystem();
+  try { SY.diag = await api('GET', '/api/diagnostics'); }
+  catch (e) { if (!handled(e)) SY.diagErr = errText(e); }
+  SY.diagBusy = false; renderSystem();
+}
+
+async function copyDiagnostics() {
+  const text = SY.diag && SY.diag.text;
+  if (!text) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      toast(t('diagCopied'));
+      return;
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    toast(t(ok ? 'diagCopied' : 'diagCopyFail'), !ok);
+  } catch (e) {
+    toast(t('diagCopyFail'), true);
+  }
+}
+
+async function saveDiagnosticsToCard() {
+  if (SY.diagSaveBusy) return;
+  SY.diagSaveBusy = true; renderSystem();
+  try {
+    const res = await api('POST', '/api/diagnostics/save');
+    const saved = res && res.saved;
+    const p = (saved && (saved.boot_path || saved.data_path)) || 'diagnostics';
+    toast(t('diagSaved', {path: p}));
+  } catch (e) {
+    if (!handled(e)) toast(errText(e), true);
+  }
+  SY.diagSaveBusy = false; renderSystem();
 }
 
 function systemFile(file, kind) {
@@ -1298,7 +1376,7 @@ async function reboot() {
 const L_ = {unit: '*', lines: [], paused: false, query: '', es: null, opened: 0, error: ''};
 
 function units() {
-  const list = [['*', t('lAll')], ['session', t('lSession')], ['gizlet-remote.service', t('lRemote')], ['gizlet-ai.service', t('lAi')]];
+  const list = [['*', t('lAll')], ['session', t('lSession')], ['gizlet-power.service', t('lPower')], ['gizlet-remote.service', t('lRemote')], ['gizlet-ai.service', t('lAi')]];
   (P.list || []).filter(p => p.kind === 'service' && p.unit).forEach(p => list.push([p.unit, t('lSvc', {name: p.name})]));
   if (!list.some(u => u[0] === L_.unit)) list.push([L_.unit, L_.unit]);
   return list;

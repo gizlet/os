@@ -1,4 +1,25 @@
+import hashlib
 import subprocess
+
+
+def _decode_panel_lines(dtb, fdt, node):
+    encoded = fdt(dtb, node, "panel_description", "bx")
+    return bytes(int(part, 16) for part in encoded.split()).rstrip(b"\0").decode().split("\0")
+
+
+def _dcs_stream_sha256(init_lines):
+    packets = bytearray()
+    for line in init_lines:
+        assert line.startswith("I seq="), line
+        command, *delay = line.removeprefix("I seq=").split()
+        data = bytes.fromhex(command)
+        assert len(data) >= 1
+        assert not delay or (len(delay) == 1 and delay[0].startswith("wait="))
+        wait_ms = int(delay[0].removeprefix("wait="), 16) if delay else 0
+        packet_type = 0x05 if len(data) == 1 else (0x15 if len(data) == 2 else 0x39)
+        packets.extend((packet_type, wait_ms, len(data)))
+        packets.extend(data)
+    return hashlib.sha256(packets).hexdigest()
 
 _PMIC = "/i2c@ff180000/pmic@20"
 
@@ -60,11 +81,17 @@ def check(dtb, fdt, check_device_tree):
             else:
                 raise AssertionError(f"{prop} should be removed on {mmc}")
     assert fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u") == "3400000"
-    description = fdt(dtb, "/dsi@ff450000/panel@0", "panel_description", "s")
-    assert "M clock=58870 horizontal=640,300,202,300 vertical=480,17,12,13 default=1" in description
-    assert "I seq=ff30 I seq=ff52 I seq=ff01" in description
-    assert fdt(dtb, "/dsi@ff450000/panel@0", "gizlet,r36s-display-probe") == ""
-    st7703 = "/dsi@ff450000/panel@0/panel-profiles/st7703"
+    panel = "/dsi@ff450000/panel@0"
+    assert fdt(dtb, panel, "gizlet,r36s-display-probe") == ""
+    assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
+    v30_lines = _decode_panel_lines(dtb, fdt, panel)
+    assert v30_lines[:3] == [
+        "G size=52,70 delays=2,1,20,120,20 format=rgb888 lanes=4 flags=0xe03",
+        "M clock=29000 horizontal=640,46,2,44 vertical=480,165,2,14 default=1",
+        "M clock=29000 horizontal=640,46,2,44 vertical=480,16,2,14",
+    ]
+    assert _dcs_stream_sha256(v30_lines[3:]) == "29bb3a98cbf8030f31200199be0805ffa9f5aca2629e5c30c80aed66f59a56bf"
+    st7703 = panel + "/panel-profiles/st7703"
     assert bytes(int(b, 16) for b in fdt(dtb, st7703, "gizlet,display-ids", "bx").split()) == bytes([0x38, 0x21, 0x1F, 0x83, 0x12, 0xF1])
     st7703_desc = fdt(dtb, st7703, "panel_description", "s")
     assert "M clock=50000 horizontal=640,450,70,450 vertical=480,17,5,13 default=1" in st7703_desc

@@ -15,6 +15,13 @@ def _registered(profiles):
     for profile in profiles:
         if not profile.path or profile.path.startswith("/") or ".." in profile.path.split("/"):
             fail("Invalid board path for %s: %s" % (profile.name, profile.path))
+        if not profile.dtb.endswith(".dtb") or "/" in profile.dtb or ".." in profile.dtb or profile.dtb != profile.dtb.lower():
+            fail("Invalid lowercase single-segment DTB filename for %s: %s" % (profile.name, profile.dtb))
+        if not getattr(profile, "label", ""):
+            fail("Missing display label for " + profile.name)
+        hint = getattr(profile, "hint", None)
+        if not hint or any([not hint.get(loc) for loc in ["en", "zh-CN", "zh-TW", "ja"]]):
+            fail("Missing localized hint (en, zh-CN, zh-TW, ja) for " + profile.name)
         if not profile.detect:
             fail("Missing boot detection for " + profile.name)
         for key, value in profile.detect.items():

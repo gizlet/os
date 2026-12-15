@@ -286,6 +286,15 @@ music volume for the app, which multiplies the master volume.
          EGL_NONE
      };
  
+@@ -1443,7 +1526,7 @@
+         return -1;
+     }
+
+-    if (!eglChooseConfig(platform.device, NULL, NULL, 0, &numConfigs))
++    if (!eglChooseConfig(platform.device, framebufferAttribs, NULL, 0, &numConfigs))
+     {
+         TRACELOG(LOG_WARNING, "DISPLAY: Failed to get EGL config count: 0x%x", eglGetError());
+         return -1;
 @@ -1621,9 +1704,17 @@
      //----------------------------------------------------------------------------
  

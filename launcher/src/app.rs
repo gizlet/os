@@ -1435,6 +1435,8 @@ pub enum DisplayPattern {
     Blue,
     White,
     Black,
+    DarkGray,
+    MidGray,
     Grayscale16,
     ColorBars,
     PixelGrid,
@@ -1447,6 +1449,8 @@ impl DisplayPattern {
         Self::Blue,
         Self::White,
         Self::Black,
+        Self::DarkGray,
+        Self::MidGray,
         Self::Grayscale16,
         Self::ColorBars,
         Self::PixelGrid,
@@ -1463,6 +1467,8 @@ impl DisplayPattern {
             Self::Blue => T::DisplayTestPatBlue,
             Self::White => T::DisplayTestPatWhite,
             Self::Black => T::DisplayTestPatBlack,
+            Self::DarkGray => T::DisplayTestPatDarkGray,
+            Self::MidGray => T::DisplayTestPatMidGray,
             Self::Grayscale16 => T::DisplayTestPatGray16,
             Self::ColorBars => T::DisplayTestPatColorBars,
             Self::PixelGrid => T::DisplayTestPatGrid,
@@ -1834,7 +1840,7 @@ impl App {
             welcome_rumble: false,
             power: Power::load(Power::path()),
             release,
-            system: System::start(prefix.clone()),
+            system: System::start(prefix.clone(), Arc::clone(&bg_writer)),
             updates: None,
             site_preferences: sites::Preferences::load(&prefix),
             site_mirrors,
@@ -2057,7 +2063,7 @@ impl App {
     }
 
     pub fn can_leave(&self) -> bool {
-        !self.switching_profile() && !self.store.holds_launcher()
+        !self.switching_profile() && !self.store.holds_launcher() && !self.diagnostics.busy()
     }
 
     pub fn t(&self, t: T) -> &'static str {
@@ -2748,9 +2754,18 @@ impl App {
         self.bg_writer.write_atomic(self.settings_path.clone(), self.settings.render().into_bytes());
     }
 
+    /// Drains any pending brightness/volume commands in `system-fast` and all
+    /// queued `BgWriter` writes to disk. Required before exit, app handoff, or
+    /// reboot/power-off because the detached `system-fast` worker shares the
+    /// `Arc<BgWriter>` handle.
+    pub fn flush_writes(&self) {
+        self.system.flush_fast(std::time::Duration::from_secs(2));
+        self.bg_writer.flush();
+    }
+
     #[cfg(test)]
     pub fn flush_saves(&self) {
-        self.bg_writer.flush();
+        self.flush_writes();
     }
 
     #[cfg(test)]
@@ -2829,6 +2844,9 @@ impl App {
                 if self.store.busy() {
                     self.toast(self.t(T::StoreWait));
                 } else {
+                    if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
+                        self.flush_writes();
+                    }
                     self.system.send(Request::Power(action));
                 }
             }
@@ -3951,10 +3969,14 @@ impl App {
                         self.ssh_switching = None;
                     }
                 }
-                if let Ok(usb_dev) = &s.usb_device {
-                    if self.usb_device_switching == Some(usb_dev.on()) {
+                match &s.usb_device {
+                    Ok(usb_dev) if self.usb_device_switching == Some(usb_dev.on()) => {
                         self.usb_device_switching = None;
                     }
+                    Err(_) => {
+                        self.usb_device_switching = None;
+                    }
+                    _ => {}
                 }
                 if let Ok(c) = &s.clock {
                     let old_zone = self.snapshot.as_ref().and_then(|old| old.clock.as_ref().ok()).map(|oc| oc.zone.as_str());
@@ -4081,6 +4103,9 @@ impl App {
                     }
                     Err(e) => self.toast(T::Failed.fmt(l, &[&e])),
                 }
+            }
+            Event::UsbDeviceSettled => {
+                self.usb_device_switching = None;
             }
             Event::UsbDeviceError(err) => {
                 self.usb_device_switching = None;
@@ -6041,6 +6066,9 @@ impl App {
                 }
             }
             ItemId::UsbDevice => {
+                if self.usb_device_switching.is_some() {
+                    return;
+                }
                 let target = !current;
                 self.usb_device_switching = Some(target);
                 self.system.send(Request::UsbDevice(target));
@@ -6415,7 +6443,12 @@ impl App {
                         DialogAction::Power(p @ (PowerAction::Reboot | PowerAction::PowerOff)) if self.installing_update() => {
                             self.power_after_download(p);
                         }
-                        DialogAction::Power(p) => self.system.send(Request::Power(p)),
+                        DialogAction::Power(p) => {
+                            if matches!(p, PowerAction::Reboot | PowerAction::PowerOff) {
+                                self.flush_writes();
+                            }
+                            self.system.send(Request::Power(p));
+                        }
                         DialogAction::WifiDisconnect => self.system.send(Request::WifiDisconnect),
                         DialogAction::WifiForget(ssid) => {
                             self.system.send(Request::WifiForget(ssid));
@@ -7327,6 +7360,13 @@ impl App {
         items.push(Item::section(t(T::UsbDeviceSection)));
         let on = self.usb_device_switching.unwrap_or(usb_dev.on());
         items.push(Item::new(ItemId::UsbDevice, t(T::UsbDeviceToggle), ItemValue::Toggle(on)));
+        if let Some(target) = self.usb_device_switching {
+            if target != usb_dev.on() {
+                let label = if target { T::UsbDeviceEnabling } else { T::UsbDeviceDisabling };
+                items.push(Item::new(ItemId::None, t(label), ItemValue::Busy));
+                return;
+            }
+        }
         match usb_dev.mode {
             crate::system::UsbDeviceMode::Host => {
                 items.push(Item::notice(t(T::UsbDeviceAbout), ""));
@@ -7962,6 +8002,12 @@ pub fn store_error(lang: Language, error: &gizlet_launcher::store::Error) -> Str
         error if error.code() == Some("unpublished") => T::StoreTakenDown.get(lang).to_string(),
         error if error.code() == Some("blocked") => T::StoreBlocked.get(lang).to_string(),
         error => T::Failed.fmt(lang, &[&error.to_string()]),
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.flush_writes();
     }
 }
 
@@ -9141,6 +9187,71 @@ mod tests {
         app.dialog.as_mut().unwrap().focus = 1;
         assert!(app.update(&Input { pressed: vec![Action::A], ..Input::default() }, 0.01));
         assert!(matches!(requests.try_recv(), Ok(Request::Power(PowerAction::Reboot))));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn reboot_and_power_off_flush_bg_writer_before_sending_power_request() {
+        let prefix = test_prefix("power-flush-bg-writer");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, requests) = System::for_test();
+        app.system = system;
+
+        // Queue a slow BgWriter job followed by a real settings toggle, then immediately reboot.
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate_worker = Arc::clone(&gate);
+        app.bg_writer.run_job(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            gate_worker.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        });
+        app.activate(&Item::new(ItemId::Theme, "", ItemValue::Choice(String::new())));
+        app.dialog_action(DialogAction::Power(PowerAction::Reboot));
+
+        assert!(gate.load(std::sync::atomic::Ordering::Acquire), "BgWriter must be flushed before reboot");
+        assert_eq!(Settings::load(&app.settings_path).theme, Theme::Light);
+        assert!(matches!(requests.try_recv(), Ok(Request::Power(PowerAction::Reboot))));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn dropping_app_flushes_pending_bg_writer_and_fast_worker_writes() {
+        let prefix = test_prefix("drop-flush-bg-writer");
+        let settings_path;
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut app = App::with_prefix(prefix.clone(), None);
+            settings_path = app.settings_path.clone();
+            let persister = gizlet_launcher::device_levels::LevelPersister::with_stamps(
+                prefix.clone(),
+                Arc::clone(&app.bg_writer),
+                prefix.join("b.restored"),
+                prefix.join("v.restored"),
+            );
+            app.system = System::start_fake_with_persister(
+                prefix.clone(),
+                Arc::clone(&app.bg_writer),
+                persister,
+            );
+            let gate_worker = Arc::clone(&gate);
+            app.bg_writer.run_job(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                gate_worker.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            });
+            app.activate(&Item::new(ItemId::Theme, "", ItemValue::Choice(String::new())));
+            app.system.send(Request::SetBrightness(0.45));
+            app.system.send(Request::SetVolume(0.55));
+            // Drop `app` immediately (normal Launcher exit / app handoff).
+        }
+
+        assert!(gate.load(std::sync::atomic::Ordering::Acquire), "Drop for App must flush BgWriter");
+        assert_eq!(Settings::load(&settings_path).theme, Theme::Light);
+        assert_eq!(gizlet_launcher::device_levels::load_brightness(&prefix), Some(45));
+        assert_eq!(
+            gizlet_launcher::device_levels::AudioVolumeStore::load(&prefix).onboard,
+            Some(gizlet_launcher::device_levels::SavedVolume::new(55, false))
+        );
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -11174,6 +11285,22 @@ mod tests {
         assert_eq!(app.display_test.pattern, DisplayPattern::PixelGrid);
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.display_test.pattern, DisplayPattern::Red);
+        for expected in [
+            DisplayPattern::Green,
+            DisplayPattern::Blue,
+            DisplayPattern::White,
+            DisplayPattern::Black,
+            DisplayPattern::DarkGray,
+            DisplayPattern::MidGray,
+            DisplayPattern::Grayscale16,
+            DisplayPattern::ColorBars,
+            DisplayPattern::PixelGrid,
+        ] {
+            app.update(&press(Action::Right), 0.016);
+            assert_eq!(app.display_test.pattern, expected);
+        }
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.display_test.pattern, DisplayPattern::Red);
 
         app.update(&press(Action::R), 0.016);
         assert!((app.snapshot.as_ref().unwrap().brightness.as_ref().unwrap() - 0.55).abs() < 1e-4);
@@ -11512,8 +11639,8 @@ mod tests {
         assert_eq!(tel.cpu_freqs_mhz, vec![1296]);
         assert_eq!(tel.battery.as_ref().unwrap().voltage_mv, Some(3910));
 
-        // Focus blue:status (after 4 quick jumps) and toggle with A.
-        for _ in 0..4 {
+        // Focus blue:status (after 2 report rows + 4 quick jumps) and toggle with A.
+        for _ in 0..6 {
             app.update(&press(Action::Down), 0.016);
         }
         assert_eq!(app.diagnostics.rows()[app.diagnostics.focus], DiagnosticsRow::Led("blue:status".into()));
@@ -11540,15 +11667,46 @@ mod tests {
         assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "heartbeat");
         assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "0");
 
-        // Test all 4 quick-jump destinations (and LED restoration when jumping).
+        // Test hardware/sleep report viewer and snapshot export.
+        let boot_mock = prefix.join("mock-boot");
+        std::fs::create_dir_all(&boot_mock).unwrap();
+        std::fs::write(boot_mock.join("uboot.log"), "# GIZLET UBOOT LOG v2\nhwrev=r33s\ngizlet_dtb=dtbs/r36s-v30.dtb\n").unwrap();
+        let report_paths = gizlet_launcher::diagnostics::report::ReportPaths {
+            compatible: sys_root.join("dt/compatible"),
+            model: sys_root.join("dt/model"),
+            cpufreq_dir: sys_root.join("cpufreq"),
+            thermal_dir: sys_root.join("thermal"),
+            power_supply_dir: sys_root.join("power_supply"),
+            boot_dir_override: Some(boot_mock.clone()),
+            run_commands: false,
+            ..gizlet_launcher::diagnostics::report::ReportPaths::for_prefix(&prefix)
+        };
+        app.diagnostics.set_test_report_roots(report_paths, boot_mock.clone());
+
         app.activate(&Item::new(ItemId::HardwareDiagnostics, "", ItemValue::Button));
         assert_eq!(app.page(), Page::Diagnostics);
-        app.diagnostics.focus = 4;
+        assert_eq!(app.diagnostics.rows()[0], DiagnosticsRow::ViewReport);
+        app.diagnostics.focus = 0;
+        app.update(&press(Action::A), 0.016);
+        assert!(app.diagnostics.report_viewer_open);
+        assert!(app.diagnostics.report.is_some());
+        assert_eq!(app.diagnostics.report_tab, gizlet_launcher::diagnostics::report::ReportTab::Overview);
+        app.update(&press(Action::R), 0.016);
+        assert_eq!(app.diagnostics.report_tab, gizlet_launcher::diagnostics::report::ReportTab::Sleep);
+        app.update(&press(Action::X), 0.016);
+        assert!(prefix.join("device/diagnostics/hw-report-latest.txt").is_file());
+        assert!(boot_mock.join("diagnostics").is_dir());
+        app.update(&press(Action::B), 0.016);
+        assert!(!app.diagnostics.report_viewer_open);
+        assert_eq!(app.page(), Page::Diagnostics);
+
+        // Test all 4 quick-jump destinations (and LED restoration when jumping).
+        app.diagnostics.focus = 6;
         app.update(&press(Action::A), 0.016);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "255");
 
         // 1. Gamepad / Rumble / LED Test -> Page::ButtonTest
-        app.diagnostics.focus = 0;
+        app.diagnostics.focus = 2;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::ButtonTest);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "heartbeat");
@@ -11556,21 +11714,21 @@ mod tests {
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 2. Audio / RK817 / POP Diagnostics -> Page::AudioTest
-        app.diagnostics.focus = 1;
+        app.diagnostics.focus = 3;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::AudioTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 3. Display Pixel & Grid Test -> Page::DisplayTest
-        app.diagnostics.focus = 2;
+        app.diagnostics.focus = 4;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::DisplayTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 4. USB Devices & VBUS Route -> Settings Category::Usb (in_content = true)
-        app.diagnostics.focus = 3;
+        app.diagnostics.focus = 5;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::Settings);
         assert_eq!(app.focused_category(), Category::Usb);
@@ -11694,6 +11852,60 @@ mod tests {
         app.snapshot = Some(snap);
         let items = app.settings_items(Category::Ssh);
         assert!(items.contains(&Item::info(app.t(T::BatteryState), app.t(T::UsbDeviceAwaitingUnplug))));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn usb_device_switch_guards_reentrancy_shows_busy_and_settles() {
+        use crate::system::{Missing, UsbDeviceMode, UsbDeviceState};
+
+        let prefix = test_prefix("usb-device-switch");
+        let (system, requests) = System::for_test();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.system = system;
+        app.settings.language = Language::En;
+
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.usb_device = Ok(UsbDeviceState { mode: UsbDeviceMode::Device, ..Default::default() });
+        app.snapshot = Some(snap.clone());
+
+        // First press requests disabling and switches the UI row to Busy.
+        let toggle_on = Item::new(ItemId::UsbDevice, app.t(T::UsbDeviceToggle), ItemValue::Toggle(true));
+        app.activate(&toggle_on);
+        assert_eq!(app.usb_device_switching, Some(false));
+        assert_eq!(requests.try_recv().ok(), Some(Request::UsbDevice(false)));
+
+        let busy_items = app.settings_items(Category::Ssh);
+        assert!(busy_items.contains(&Item::new(ItemId::None, app.t(T::UsbDeviceDisabling), ItemValue::Busy)));
+        assert!(!busy_items.contains(&Item::info(app.t(T::BatteryState), app.t(T::UsbDeviceWaiting))));
+
+        // Pressing again while the switch is in flight is ignored instead of queueing a reverse toggle.
+        let toggle_flip = Item::new(ItemId::UsbDevice, app.t(T::UsbDeviceToggle), ItemValue::Toggle(false));
+        app.activate(&toggle_flip);
+        assert!(requests.try_recv().is_err(), "duplicate press while switching must be ignored");
+        assert_eq!(app.usb_device_switching, Some(false));
+
+        // Even if the snapshot still disagrees, UsbDeviceSettled clears the pending flag.
+        app.on_event(Event::Snapshot(Box::new(snap.clone())));
+        assert_eq!(app.usb_device_switching, Some(false));
+        app.on_event(Event::UsbDeviceSettled);
+        assert_eq!(app.usb_device_switching, None);
+
+        // Enabling shows UsbDeviceEnabling while in flight, and an error snapshot clears switching.
+        let mut host_snap = snap.clone();
+        host_snap.usb_device = Ok(UsbDeviceState { mode: UsbDeviceMode::Host, ..Default::default() });
+        app.snapshot = Some(host_snap);
+        let toggle_off = Item::new(ItemId::UsbDevice, app.t(T::UsbDeviceToggle), ItemValue::Toggle(false));
+        app.activate(&toggle_off);
+        assert_eq!(requests.try_recv().ok(), Some(Request::UsbDevice(true)));
+        let enabling_items = app.settings_items(Category::Ssh);
+        assert!(enabling_items.contains(&Item::new(ItemId::None, app.t(T::UsbDeviceEnabling), ItemValue::Busy)));
+
+        let mut err_snap = snap;
+        err_snap.usb_device = Err(Missing::NoHardware);
+        app.on_event(Event::Snapshot(Box::new(err_snap)));
+        assert_eq!(app.usb_device_switching, None);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

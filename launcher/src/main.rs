@@ -133,11 +133,38 @@ fn main() {
         }
     }
     let pid_file = KMS.then(|| std::fs::write(apps::LAUNCHER_PID, format!("{}\n", std::process::id())).is_ok());
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    restore_device_levels_once();
     run(release, boot_splash);
     if pid_file == Some(true) {
         let _ = std::fs::remove_file(apps::LAUNCHER_PID);
     }
     println!("Leaving the launcher.");
+}
+
+/// OTA fallback for once-per-boot backlight and onboard volume restoration on
+/// base images where `gizlet-data.service` or `gizlet-system-ui.service` has
+/// not already restored them. Skipped on `--probe`, `--version`, and fake
+/// devices, and runs before `App::new` so the initial snapshot and first UI
+/// sound observe the restored levels.
+#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+fn restore_device_levels_once() {
+    use crate::system::{Backlight, Level};
+    use gizlet_launcher::device_levels;
+
+    if std::env::var_os("GIZLET_FAKE_DEVICES").is_some_and(|v| v == "1") {
+        return;
+    }
+    let prefix = apps::prefix();
+    let brightness_stamp = device_levels::brightness_stamp_path(&prefix);
+    device_levels::restore_brightness_once(&prefix, &brightness_stamp, |v| {
+        let mut bl = Backlight::detect().map_err(|m| format!("{m:?}"))?;
+        bl.set(v)
+    });
+    let volume_stamp = device_levels::volume_stamp_path(&prefix);
+    device_levels::restore_onboard_volume_once(&prefix, &volume_stamp, |v| {
+        gizlet_launcher::audio_volume::set_onboard_volume(v)
+    });
 }
 
 /// rayui gives a portrait window 720 units across. The Launcher's pages are
@@ -377,7 +404,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
                     ota_confirm_rx = None;
                     app.refresh_installed_ota();
                 }
-                Ok(false) => std::process::exit(1),
+                Ok(false) => {
+                    app.flush_writes();
+                    std::process::exit(1);
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => ota_confirm_rx = None,
             }
@@ -601,7 +631,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
                     let _ = tx.send(confirm());
                 }) {
                     Ok(_) => ota_confirm_rx = Some(rx),
-                    Err(_) if !confirm() => std::process::exit(1),
+                    Err(_) if !confirm() => {
+                        app.flush_writes();
+                        std::process::exit(1);
+                    }
                     Err(_) => {}
                 }
             }
@@ -626,6 +659,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     app.audio_test.close_and_restore();
     let _ = app.diagnostics.close_and_restore();
     player.set_paused(false);
+    app.flush_writes();
     if let Some(rx) = ota_confirm_rx {
         if rx.recv() == Ok(false) {
             std::process::exit(1);

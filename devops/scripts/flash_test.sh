@@ -61,3 +61,51 @@ for invalid in none both wrong_disk; do
     fi
 done
 echo "ok: update and erase require an explicit mode and the exact target confirmation"
+
+# Verify save_boot_files / restore_boot_files preserve dtbs/selection.txt and
+# custom user DTBs without clobbering shipped DTBs in the updated image.
+if [ "$(uname -s)" = Darwin ]; then os=mac; else os=linux; fi
+fake_boot="$stub/boot"
+mkdir -p "$fake_boot/dtbs"
+printf 'g80c.dtb\n' > "$fake_boot/dtbs/selection.txt"
+printf 'old-shipped' > "$fake_boot/dtbs/g80c.dtb"
+printf 'user-custom' > "$fake_boot/dtbs/my-custom.dtb"
+printf 'ssh-ed25519 AAAA test\n' > "$fake_boot/authorized_keys"
+mount_boot() { boot_dir="$fake_boot"; }
+unmount_boot() { :; }
+as_root() { "$@"; }
+save_boot_files
+rm -rf "$fake_boot"
+mkdir -p "$fake_boot/dtbs"
+printf 'auto\n' > "$fake_boot/dtbs/selection.txt"
+printf 'new-shipped' > "$fake_boot/dtbs/g80c.dtb"
+restore_boot_files
+[ "$(cat "$fake_boot/dtbs/selection.txt")" = 'g80c.dtb' ] || { echo "FAIL: selection.txt not restored"; exit 1; }
+[ "$(cat "$fake_boot/dtbs/g80c.dtb")" = 'new-shipped' ] || { echo "FAIL: shipped DTB overwritten"; exit 1; }
+[ "$(cat "$fake_boot/dtbs/my-custom.dtb")" = 'user-custom' ] || { echo "FAIL: custom DTB not restored"; exit 1; }
+[ -f "$fake_boot/authorized_keys" ] || { echo "FAIL: authorized_keys not restored"; exit 1; }
+echo "ok: update preserves dtbs/selection.txt and custom DTBs while keeping newly shipped DTBs"
+
+# Legacy force-* migration during update when dtbs/selection.txt does not yet exist
+rm -rf "$fake_boot"
+mkdir -p "$fake_boot"
+: > "$fake_boot/force-g80c"
+: > "$fake_boot/force-r36s-v12"
+save_boot_files
+rm -rf "$fake_boot"
+mkdir -p "$fake_boot/dtbs"
+printf 'auto\n' > "$fake_boot/dtbs/selection.txt"
+restore_boot_files
+[ "$(cat "$fake_boot/dtbs/selection.txt")" = 'r36s-v12.dtb' ] || { echo "FAIL: legacy force-* precedence migration"; exit 1; }
+
+rm -rf "$fake_boot"
+mkdir -p "$fake_boot"
+: > "$fake_boot/force-r36s"
+: > "$fake_boot/force-g80c"
+save_boot_files
+rm -rf "$fake_boot"
+mkdir -p "$fake_boot/dtbs"
+printf 'auto\n' > "$fake_boot/dtbs/selection.txt"
+restore_boot_files
+[ "$(cat "$fake_boot/dtbs/selection.txt")" = 'r36s-v30.dtb' ] || { echo "FAIL: legacy force-r36s migration"; exit 1; }
+echo "ok: update migrates legacy force-* overrides to dtbs/selection.txt with old precedence"

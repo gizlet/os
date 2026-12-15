@@ -11,7 +11,7 @@ Like R36MAX2 and R36S-V20, `G80C` / `G80CA` boards use the `rg351v` U-Boot branc
 - `hwrev=rg351v` + `gizlet_emmc=no` + `gizlet_lcd_rst=d3` (`FL`) selects `g80c.dtb` (G80C / G80CA).
 - `hwrev=rg351v` + `gizlet_emmc=no` + `gizlet_lcd_rst=b7` (`LF`) selects `r36s-v20.dtb` (R36S-V20).
 
-`gizlet_emmc`, `gizlet_lcd_rst`, and compact `gizlet_diag` (`adc0`, `adc2`, `emmc_rc`, `emmc_mb`, and `lcd_rst`) are written to `uboot.log`. On a unit whose signals fall outside `rg351v` / `d3`, place an empty `force-g80c` file on `GIZLETBOOT` to select `g80c.dtb` directly.
+`gizlet_emmc`, `gizlet_lcd_rst`, and compact `gizlet_diag` (`adc0`, `adc2`, `emmc_rc`, `emmc_mb`, and `lcd_rst`) are written to `uboot.log`. On a unit whose signals fall outside `rg351v` / `d3`, write `g80c.dtb` into `GIZLETBOOT/dtbs/selection.txt` to select `dtbs/g80c.dtb` directly.
 
 ## Display panels
 

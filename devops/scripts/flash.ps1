@@ -247,8 +247,8 @@ function Get-BootDrive([int]$number) {
 }
 
 # Files of the user's own on the boot partition that an update keeps: the ssh
-# public keys, and a setup file not yet imported.
-$GizletBootFiles = 'authorized_keys', 'setup.ini', 'force-r36s', 'force-r36max-1024', 'force-r36s-v12', 'force-g80c', 'force-r36s-v20'
+# public keys, a setup file not yet imported, and dtbs\selection.txt.
+$GizletBootFiles = 'authorized_keys', 'setup.ini', 'dtbs\selection.txt'
 
 # Updates Gizlet OS on disk $disk from the image $raw: writes everything before
 # the data partition, the boot code, U-Boot and the boot and system
@@ -269,6 +269,7 @@ function Update-Card([string]$raw, $disk) {
     $lock = $null
     $offline = $false
     $kept = @()
+    $keptDtbs = @()
     $keep = Join-Path ([IO.Path]::GetTempPath()) ('gizlet-boot-files-' + [guid]::NewGuid())
     try {
         [void]$source.Read($imageMbr, 0, 512)
@@ -308,9 +309,40 @@ function Update-Card([string]$raw, $disk) {
             }
             foreach ($file in $GizletBootFiles) {
                 if (Test-Path -LiteralPath "$drive\$file" -PathType Leaf) {
-                    if (-not $kept) { New-Item -ItemType Directory $keep | Out-Null }
-                    Copy-Item -LiteralPath "$drive\$file" -Destination (Join-Path $keep $file)
+                    $dest = Join-Path $keep $file
+                    $destDir = Split-Path -Parent $dest
+                    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+                    Copy-Item -LiteralPath "$drive\$file" -Destination $dest
                     $kept += $file
+                }
+            }
+            # One-way migration from pre-v0.13.0 force-* root flags (preserving old boot.cmd precedence)
+            # when the card has no dtbs\selection.txt yet.
+            $selDest = Join-Path $keep 'dtbs\selection.txt'
+            if (-not (Test-Path -LiteralPath $selDest -PathType Leaf)) {
+                $legacyMap = @(
+                    @('force-r36s', 'r36s-v30.dtb'),
+                    @('force-r36max-1024', 'r36max-1024.dtb'),
+                    @('force-r36s-v12', 'r36s-v12.dtb'),
+                    @('force-g80c', 'g80c.dtb'),
+                    @('force-r36s-v20', 'r36s-v20.dtb')
+                )
+                foreach ($pair in $legacyMap) {
+                    if (Test-Path -LiteralPath ("$drive\" + $pair[0]) -PathType Leaf) {
+                        $destDir = Split-Path -Parent $selDest
+                        if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+                        [IO.File]::WriteAllText($selDest, $pair[1] + "`n", [Text.UTF8Encoding]::new($false))
+                        $kept += 'dtbs\selection.txt'
+                        break
+                    }
+                }
+            }
+            if (Test-Path -LiteralPath "$drive\dtbs" -PathType Container) {
+                foreach ($item in (Get-ChildItem -LiteralPath "$drive\dtbs" -File -Filter '*.dtb')) {
+                    $destDir = Join-Path $keep 'dtbs-custom'
+                    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+                    Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $destDir $item.Name)
+                    $keptDtbs += $item.Name
                 }
             }
         } else {
@@ -349,9 +381,9 @@ function Update-Card([string]$raw, $disk) {
         Write-Host ''
     } catch {
         # $keep is outside the work directory, which is removed, so the copies stay.
-        if ($kept) {
+        if ($kept -or $keptDtbs) {
             Write-Host ''
-            Write-Host ('The boot partition''s own files (authorized_keys, setup.ini) are kept in' + " $keep" + '; copy them back after writing the card again.')
+            Write-Host ('The boot partition''s own files (authorized_keys, setup.ini, dtbs\selection.txt) are kept in' + " $keep" + '; copy them back after writing the card again.')
         }
         throw
     } finally {
@@ -361,10 +393,22 @@ function Update-Card([string]$raw, $disk) {
         if ($offline) { Set-Disk -Number $number -IsOffline $false }
     }
     Update-Disk -Number $number
-    if ($kept) {
+    if ($kept -or $keptDtbs) {
         $drive = Get-BootDrive $number
         if ($drive) {
-            foreach ($file in $kept) { Copy-Item -LiteralPath (Join-Path $keep $file) -Destination "$drive\$file" -Force }
+            $hasDtbs = Test-Path -LiteralPath "$drive\dtbs" -PathType Container
+            foreach ($file in $kept) {
+                if ($file -like 'dtbs\*' -and -not $hasDtbs) { continue }
+                Copy-Item -LiteralPath (Join-Path $keep $file) -Destination "$drive\$file" -Force
+            }
+            if ($hasDtbs) {
+                foreach ($name in $keptDtbs) {
+                    $targetPath = "$drive\dtbs\$name"
+                    if (-not (Test-Path -LiteralPath $targetPath)) {
+                        Copy-Item -LiteralPath (Join-Path (Join-Path $keep 'dtbs-custom') $name) -Destination $targetPath
+                    }
+                }
+            }
             Remove-Item -Recurse -Force $keep -ErrorAction SilentlyContinue
         } else {
             Write-Host ('Warning: cannot put the boot partition''s own files back; copy them from' + " $keep")

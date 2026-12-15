@@ -1,0 +1,257 @@
+Fix DWC2 usb-role-switch transitions between Host and Device mode on OTG ports.
+
+On RK3326 handhelds (usb20_otg with dr_mode="otg" and usb-role-switch),
+switching from Host to Device mode failed silently and left the UDC
+disconnected for four compounding reasons:
+
+1. dwc2_core_reset() cleared GOTGCTL session override bits (BVALOEN/BVALOVAL,
+   AVALOEN/AVALOVAL, VBVALOEN/VBVALOVAL). Every subsequent core reset --
+   including dwc2_core_init() on role switch and dwc2_hsotg_core_init_disconnected()
+   inside dwc2_hsotg_pullup(1) -- wiped the overrides, dropping GOTGCTL_BSESVLD
+   to 0 so dwc2_hsotg_core_connect() refused to clear DCTL_SFTDISCON.
+2. With BVALOEN cleared after reset while 5 V VBUS was present (from Host VBUS
+   or an attached PC), the hardware comparator drove GOTGCTL_BSESVLD=1.
+   dwc2_ovr_bvalid(true) then returned -EALREADY and dwc2_drd_role_sw_set()
+   skipped dwc2_force_mode(false), leaving the controller stuck in Host mode
+   (op_state=OTG_STATE_A_HOST) where dwc2_hsotg_pullup(1) returned 0 without
+   enabling pull-up.
+3. dwc2_drd_role_sw_set() returned before the deferred wf_otg worker
+   (dwc2_conn_id_status_change) ran, racing with userspace writing $GADGET/UDC
+   immediately after writing the role sysfs file; and if CONIDSTSCHNG did not
+   fire, op_state stayed stale.
+4. dwc2_conn_id_status_change() branched on raw GOTGCTL_CONID_B instead of the
+   forced GUSBCFG mode under usb-role-switch and cleared DCTL_SFTDISCON even
+   when no gadget was enabled yet.
+
+Preserve GOTGCTL session overrides across dwc2_core_reset() when role_sw is
+active, require active matching override bits before returning -EALREADY, drop
+VBUS before forcing Device mode, flush (and if needed run) wf_otg synchronously
+in dwc2_drd_role_sw_set(), and respect GUSBCFG force bits and gadget enabled
+state in dwc2_conn_id_status_change().
+
+--- a/drivers/usb/dwc2/core.h
++++ b/drivers/usb/dwc2/core.h
+@@ -1399,6 +1399,12 @@
+ {
+ 	return (dwc2_readl(hsotg, GINTSTS) & GINTSTS_CURMODE_HOST) == 0;
+ }
++
++#define DWC2_GOTGCTL_OVR_EN	(GOTGCTL_BVALOEN | GOTGCTL_AVALOEN | \
++				 GOTGCTL_VBVALOEN | GOTGCTL_DBNCE_FLTR_BYPASS)
++#define DWC2_GOTGCTL_OVR_MASK	(DWC2_GOTGCTL_OVR_EN | \
++				 GOTGCTL_BVALOVAL | GOTGCTL_AVALOVAL | \
++				 GOTGCTL_VBVALOVAL)
+ 
+ int dwc2_drd_init(struct dwc2_hsotg *hsotg);
+ void dwc2_drd_suspend(struct dwc2_hsotg *hsotg);
+--- a/drivers/usb/dwc2/core.c
++++ b/drivers/usb/dwc2/core.c
+@@ -399,10 +399,15 @@
+ int dwc2_core_reset(struct dwc2_hsotg *hsotg, bool skip_wait)
+ {
+ 	u32 greset;
++	u32 gotgctl_ovr = 0;
+ 	bool wait_for_host_mode = false;
+ 
+ 	dev_vdbg(hsotg->dev, "%s()\n", __func__);
+ 
++	if (hsotg->role_sw)
++		gotgctl_ovr = dwc2_readl(hsotg, GOTGCTL) &
++			      DWC2_GOTGCTL_OVR_MASK;
++
+ 	/*
+ 	 * If the current mode is host, either due to the force mode
+ 	 * bit being set (which persists after core reset) or the
+@@ -473,6 +478,19 @@
+ 			 __func__);
+ 		hsotg->core_reset_failed = 1;
+ 		return -EBUSY;
++	}
++
++	/*
++	 * Core soft reset clears GOTGCTL session override bits. Restore them
++	 * when usb-role-switch owns the session state so subsequent pullup
++	 * connect checks still see the active override.
++	 */
++	if ((gotgctl_ovr & DWC2_GOTGCTL_OVR_EN) == DWC2_GOTGCTL_OVR_EN) {
++		u32 gotgctl = dwc2_readl(hsotg, GOTGCTL);
++
++		gotgctl &= ~DWC2_GOTGCTL_OVR_MASK;
++		gotgctl |= gotgctl_ovr;
++		dwc2_writel(hsotg, gotgctl, GOTGCTL);
+ 	}
+ 
+ 	if (wait_for_host_mode && !skip_wait)
+--- a/drivers/usb/dwc2/drd.c
++++ b/drivers/usb/dwc2/drd.c
+@@ -14,8 +14,7 @@
+ #include "core.h"
+ 
+ #define dwc2_ovr_gotgctl(gotgctl) \
+-	((gotgctl) |= GOTGCTL_BVALOEN | GOTGCTL_AVALOEN | GOTGCTL_VBVALOEN | \
+-	 GOTGCTL_DBNCE_FLTR_BYPASS)
++	((gotgctl) |= DWC2_GOTGCTL_OVR_EN)
+ 
+ static void dwc2_ovr_init(struct dwc2_hsotg *hsotg)
+ {
+@@ -42,10 +41,18 @@
+ static int dwc2_ovr_avalid(struct dwc2_hsotg *hsotg, bool valid)
+ {
+ 	u32 gotgctl = dwc2_readl(hsotg, GOTGCTL);
++	bool ovr_en = (gotgctl & DWC2_GOTGCTL_OVR_EN) == DWC2_GOTGCTL_OVR_EN;
+ 
+-	/* Check if A-Session is already in the right state */
+-	if ((valid && (gotgctl & GOTGCTL_ASESVLD)) ||
+-	    (!valid && !(gotgctl & GOTGCTL_ASESVLD)))
++	/* Check if A-Session override is already in the right state */
++	if (ovr_en &&
++	    ((valid && (gotgctl & GOTGCTL_AVALOVAL) &&
++	      (gotgctl & GOTGCTL_VBVALOVAL) &&
++	      !(gotgctl & GOTGCTL_BVALOVAL) &&
++	      (gotgctl & GOTGCTL_ASESVLD)) ||
++	     (!valid && !(gotgctl & GOTGCTL_AVALOVAL) &&
++	      !(gotgctl & GOTGCTL_VBVALOVAL) &&
++	      !(gotgctl & GOTGCTL_BVALOVAL) &&
++	      !(gotgctl & GOTGCTL_ASESVLD))))
+ 		return -EALREADY;
+ 
+ 	/* Always enable overrides to handle the resume case */
+@@ -64,10 +71,18 @@
+ static int dwc2_ovr_bvalid(struct dwc2_hsotg *hsotg, bool valid)
+ {
+ 	u32 gotgctl = dwc2_readl(hsotg, GOTGCTL);
++	bool ovr_en = (gotgctl & DWC2_GOTGCTL_OVR_EN) == DWC2_GOTGCTL_OVR_EN;
+ 
+-	/* Check if B-Session is already in the right state */
+-	if ((valid && (gotgctl & GOTGCTL_BSESVLD)) ||
+-	    (!valid && !(gotgctl & GOTGCTL_BSESVLD)))
++	/* Check if B-Session override is already in the right state */
++	if (ovr_en &&
++	    ((valid && (gotgctl & GOTGCTL_BVALOVAL) &&
++	      (gotgctl & GOTGCTL_VBVALOVAL) &&
++	      !(gotgctl & GOTGCTL_AVALOVAL) &&
++	      (gotgctl & GOTGCTL_BSESVLD)) ||
++	     (!valid && !(gotgctl & GOTGCTL_BVALOVAL) &&
++	      !(gotgctl & GOTGCTL_VBVALOVAL) &&
++	      !(gotgctl & GOTGCTL_AVALOVAL) &&
++	      !(gotgctl & GOTGCTL_BSESVLD))))
+ 		return -EALREADY;
+ 
+ 	/* Always enable overrides to handle the resume case */
+@@ -89,6 +104,7 @@
+ 	unsigned long flags;
+ 	int already = 0;
+ 	bool was_host;
++	bool need_switch = false;
+ 
+ 	/* Skip session not in line with dr_mode */
+ 	if ((role == USB_ROLE_DEVICE && hsotg->dr_mode == USB_DR_MODE_HOST) ||
+@@ -141,9 +157,13 @@
+ 
+ 	if (role == USB_ROLE_HOST) {
+ 		already = dwc2_ovr_avalid(hsotg, true);
++		need_switch = !already || !dwc2_is_host_mode(hsotg) ||
++			      hsotg->op_state != OTG_STATE_A_HOST;
+ 	} else if (role == USB_ROLE_DEVICE) {
+ 		already = dwc2_ovr_bvalid(hsotg, true);
+-		if (dwc2_is_device_enabled(hsotg)) {
++		need_switch = !already || !dwc2_is_device_mode(hsotg) ||
++			      hsotg->op_state != OTG_STATE_B_PERIPHERAL;
++		if (!need_switch && dwc2_is_device_enabled(hsotg)) {
+ 			/* This clear DCTL.SFTDISCON bit */
+ 			dwc2_hsotg_core_connect(hsotg);
+ 		}
+@@ -155,16 +175,30 @@
+ 		} else {
+ 			dwc2_ovr_avalid(hsotg, false);
+ 		}
++		need_switch = true;
+ 	}
+ 
+ 	spin_unlock_irqrestore(&hsotg->lock, flags);
+ 
+-	if (!already && hsotg->dr_mode == USB_DR_MODE_OTG)
++	if (was_host && role != USB_ROLE_HOST)
++		dwc2_hcd_vbus_supply_exit(hsotg);
++
++	if (need_switch && hsotg->dr_mode == USB_DR_MODE_OTG) {
++		enum usb_otg_state target = role == USB_ROLE_HOST ?
++					    OTG_STATE_A_HOST :
++					    OTG_STATE_B_PERIPHERAL;
++
+ 		/* This will raise a Connector ID Status Change Interrupt */
+ 		dwc2_force_mode(hsotg, role == USB_ROLE_HOST);
+ 
+-	if (was_host && role != USB_ROLE_HOST)
+-		dwc2_hcd_vbus_supply_exit(hsotg);
++		if (hsotg->wq_otg) {
++			flush_work(&hsotg->wf_otg);
++			if (hsotg->op_state != target) {
++				queue_work(hsotg->wq_otg, &hsotg->wf_otg);
++				flush_work(&hsotg->wf_otg);
++			}
++		}
++	}
+ 
+ 	if (!hsotg->ll_hw_enabled && hsotg->clk)
+ 		clk_disable_unprepare(hsotg->clk);
+--- a/drivers/usb/dwc2/hcd.c
++++ b/drivers/usb/dwc2/hcd.c
+@@ -3161,6 +3161,7 @@
+ 						wf_otg);
+ 	u32 count = 0;
+ 	u32 gotgctl;
++	bool is_b_dev;
+ 	unsigned long flags;
+ 
+ 	dev_dbg(hsotg->dev, "%s()\n", __func__);
+@@ -3169,9 +3170,19 @@
+ 	dev_dbg(hsotg->dev, "gotgctl=%0x\n", gotgctl);
+ 	dev_dbg(hsotg->dev, "gotgctl.b.conidsts=%d\n",
+ 		!!(gotgctl & GOTGCTL_CONID_B));
++
++	is_b_dev = !!(gotgctl & GOTGCTL_CONID_B);
++	if (hsotg->role_sw) {
++		u32 gusbcfg = dwc2_readl(hsotg, GUSBCFG);
+ 
++		if (gusbcfg & GUSBCFG_FORCEHOSTMODE)
++			is_b_dev = false;
++		else if (gusbcfg & GUSBCFG_FORCEDEVMODE)
++			is_b_dev = true;
++	}
++
+ 	/* B-Device connector (Device Mode) */
+-	if (gotgctl & GOTGCTL_CONID_B) {
++	if (is_b_dev) {
+ 		dwc2_vbus_supply_exit(hsotg);
+ 		/* Wait for switch to device mode */
+ 		dev_dbg(hsotg->dev, "connId B\n");
+@@ -3191,9 +3202,11 @@
+ 			 * check it again and jump to host mode if that was
+ 			 * the case.
+ 			 */
+-			gotgctl = dwc2_readl(hsotg, GOTGCTL);
+-			if (!(gotgctl & GOTGCTL_CONID_B))
+-				goto host;
++			if (!hsotg->role_sw) {
++				gotgctl = dwc2_readl(hsotg, GOTGCTL);
++				if (!(gotgctl & GOTGCTL_CONID_B))
++					goto host;
++			}
+ 			if (++count > 250)
+ 				break;
+ 		}
+@@ -3214,10 +3227,11 @@
+ 		dwc2_enable_global_interrupts(hsotg);
+ 		spin_lock_irqsave(&hsotg->lock, flags);
+ 		dwc2_hsotg_core_init_disconnected(hsotg, false);
+-		spin_unlock_irqrestore(&hsotg->lock, flags);
+ 		/* Enable ACG feature in device mode,if supported */
+ 		dwc2_enable_acg(hsotg);
+-		dwc2_hsotg_core_connect(hsotg);
++		if (!hsotg->role_sw || dwc2_is_device_enabled(hsotg))
++			dwc2_hsotg_core_connect(hsotg);
++		spin_unlock_irqrestore(&hsotg->lock, flags);
+ 	} else {
+ host:
+ 		/* A-Device connector (Host Mode) */

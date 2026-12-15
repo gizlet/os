@@ -795,9 +795,15 @@ pub fn sync_audio_output_force(device_dir: &Path, preferred_mac: Option<&str>) -
         (Some(c), None) => !crate::audio_volume::card_has_hardware_playback_volume(c.card),
         (None, None) => false,
     };
+    let saved_usb = if newly_attached_usb {
+        usb.as_ref()
+            .and_then(|c| crate::device_levels::saved_usb_volume_in_device_dir(device_dir, &c.usbid))
+    } else {
+        None
+    };
     if newly_attached_usb && !softvol {
         if let Some(c) = &usb {
-            crate::audio_volume::prepare_usb_card_mixer(c.card);
+            crate::audio_volume::prepare_usb_card_mixer(c.card, saved_usb);
         }
     }
     let onboard_card = crate::usb_audio::onboard_card();
@@ -811,7 +817,7 @@ pub fn sync_audio_output_force(device_dir: &Path, preferred_mac: Option<&str>) -
     );
     if newly_attached_usb && softvol {
         if let Some(c) = &usb {
-            crate::audio_volume::materialize_softvol_default(c.card);
+            crate::audio_volume::materialize_softvol_default(c.card, saved_usb);
         }
     }
     active

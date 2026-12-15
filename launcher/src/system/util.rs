@@ -26,12 +26,16 @@ fn drain_nonblocking(file: &mut impl Read, buf: &mut Vec<u8>) -> bool {
     }
 }
 
-/// Runs `program args` and returns its stdout when it exits successfully
+/// Runs `program args` and returns `(status, stdout, stderr)` when it exits
 /// within `limit`; a hung tool is killed. On Unix, a single `poll(2)` loop
 /// (plus Linux `pidfd_open`) drains both pipes and detects child exit with
 /// zero helper threads and zero 20 ms polling sleep.
 #[cfg(unix)]
-pub fn run_for(limit: Duration, program: &str, args: &[&str]) -> Result<String, String> {
+pub fn run_status_for(
+    limit: Duration,
+    program: &str,
+    args: &[&str],
+) -> Result<(std::process::ExitStatus, String, String), String> {
     use std::os::fd::AsRawFd;
 
     let mut child = Command::new(program)
@@ -185,15 +189,15 @@ pub fn run_for(limit: Duration, program: &str, args: &[&str]) -> Result<String, 
     let status = exit_status.unwrap();
     let out = String::from_utf8_lossy(&out_bytes).into_owned();
     let err = String::from_utf8_lossy(&err_bytes).into_owned();
-    if status.success() {
-        return Ok(out);
-    }
-    let msg = strip_ansi(if err.trim().is_empty() { out.trim() } else { err.trim() });
-    Err(if msg.is_empty() { format!("{program} failed ({status})") } else { msg })
+    Ok((status, out, err))
 }
 
 #[cfg(not(unix))]
-pub fn run_for(limit: Duration, program: &str, args: &[&str]) -> Result<String, String> {
+pub fn run_status_for(
+    limit: Duration,
+    program: &str,
+    args: &[&str],
+) -> Result<(std::process::ExitStatus, String, String), String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -229,6 +233,13 @@ pub fn run_for(limit: Duration, program: &str, args: &[&str]) -> Result<String, 
     };
     let out = out.join().unwrap_or_default();
     let err = err.join().unwrap_or_default();
+    Ok((status, out, err))
+}
+
+/// Runs `program args` and returns its stdout when it exits successfully
+/// within `limit`; a hung tool is killed.
+pub fn run_for(limit: Duration, program: &str, args: &[&str]) -> Result<String, String> {
+    let (status, out, err) = run_status_for(limit, program, args)?;
     if status.success() {
         return Ok(out);
     }
@@ -300,5 +311,20 @@ mod tests {
         assert!(run_for(Duration::from_millis(200), "sleep", &["5"]).is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(run("echo", &["hi"]).unwrap(), "hi\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_status_for_preserves_exit_code_and_bounds_hangs() {
+        let (status, out, err) =
+            run_status_for(Duration::from_secs(5), "sh", &["-c", "echo ok; echo cable_attached >&2; exit 4"])
+                .unwrap();
+        assert_eq!(status.code(), Some(4));
+        assert_eq!(out.trim(), "ok");
+        assert_eq!(err.trim(), "cable_attached");
+
+        let started = Instant::now();
+        assert!(run_status_for(Duration::from_millis(200), "sleep", &["5"]).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

@@ -150,6 +150,8 @@ int main(int argc, char **argv) {
     set_joined("__EGL_VENDOR_LIBRARY_DIRS", runtime, "/share/glvnd/egl_vendor.d");
     set_joined("LIBGL_DRIVERS_PATH", runtime, "/lib/dri");
     set_joined("GBM_BACKENDS_PATH", runtime, "/lib/gbm");
+    snprintf(path, sizeof(path), "%s/share/drirc.d", runtime);
+    if (is_dir(path)) setenv("DRIRC_CONFIGDIR", path, 1);
 
     const char *vk = getenv("VK_DRIVER_FILES");
     if (!vk || !vk[0]) {

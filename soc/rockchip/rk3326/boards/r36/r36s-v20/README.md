@@ -7,7 +7,7 @@ This profile targets R36S EmuELEC clone boards in the Clone Type 1 family (match
 U-Boot records `gizlet_emmc` (`yes` / `no`, skipped on `r33s`), `gizlet_lcd_rst` (`b7` / `d3` / `unknown` / `skipped`), and compact diagnostics (`gizlet_diag`, including `adc0`, `adc2`, `emmc_rc`, `emmc_mb`, and `lcd_rst`) into `uboot.log`:
 
 - The tested physical R36S-V20 reported `hwrev=rg351v`, `adc0=508`, `adc2=1020`, `gizlet_emmc=no` (`init:-95`), and `lcd_rst=LF` (`gizlet_lcd_rst=b7`: `GPIO3_PB7` clamped low by the unpowered panel, `GPIO3_PD3` floating — the exact complement of Clone Type 2's `FL` / `d3`).
-- `hwrev=rg351v` + `gizlet_emmc=no` + `gizlet_lcd_rst=b7` selects `r36s-v20.dtb` automatically with no manual override. Place an empty `force-r36s-v20` file on `GIZLETBOOT` only if a board falls outside those signals.
+- `hwrev=rg351v` + `gizlet_emmc=no` + `gizlet_lcd_rst=b7` selects `dtbs/r36s-v20.dtb` automatically with no manual override. Write `r36s-v20.dtb` into `GIZLETBOOT/dtbs/selection.txt` only if a board falls outside those signals.
 
 ## Display panels
 

@@ -319,7 +319,7 @@ impl Menu {
                 if next == now { Action::None } else { Action::MusicVolume(next as u8) }
             }
             Row::Volume => match ctx.volume {
-                Some(v) if (d < 0 && v > 0) || (d > 0 && v < 100) => Action::Volume(d as i8),
+                Some(v) if (d < 0 && v > 0) || (d > 0 && (v < 100 || ctx.muted)) => Action::Volume(d as i8),
                 _ => Action::None,
             },
             Row::Brightness => {
@@ -649,6 +649,9 @@ pub(crate) mod tests {
         assert_eq!(menu.input(&ctx, Input::Right), Action::Volume(1));
         ctx.volume = Some(100);
         assert_eq!(menu.input(&ctx, Input::Right), Action::None);
+        ctx.muted = true;
+        assert_eq!(menu.input(&ctx, Input::Right), Action::Volume(1), "Right unmutes a muted 100% level");
+        ctx.muted = false;
         ctx.volume = Some(0);
         assert_eq!(menu.input(&ctx, Input::Left), Action::None);
         assert_eq!(menu.input(&ctx, Input::Right), Action::Volume(1));

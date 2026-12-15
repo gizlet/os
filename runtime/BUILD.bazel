@@ -1,9 +1,17 @@
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+load("//devops/bazel/krun:defs.bzl", "vm_test")
 load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "raylib_library", "runtime_library")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["packages.lock.json"])
+
+vm_test(
+    name = "gizlet_run_test",
+    src = "gizlet_run_test.sh",
+    data = ["gizlet-run.c"],
+    guest_args = ["$(rootpath :gizlet-run.c)"],
+)
 
 # The app lifecycle and media session client that both raylib patches include
 # at the end of rcore_drm.c (gizlet_app.h is its API).
@@ -181,33 +189,63 @@ filegroup(
     output_group = "copyright",
 )
 
-# Gizlet runtime 1: Debian forky's glibc, OpenSSL 3, Mesa (Panfrost + PanVK +
-# llvmpipe/Lavapipe) and libdrm, raylib 6.0 and 6.2, SDL2 2.32.10, GStreamer
+# Gizlet runtime 1: Debian forky's glibc, OpenSSL 3, PanVK, Lavapipe,
+# Mesa Panfrost and llvmpipe, libdrm, raylib 6.0 and 6.2, SDL2 2.32.10, GStreamer
 # with FFmpeg, and PDFium for printing, for launchers and apps on any arm64
 # device, independent of the read-only trixie base.
 # The card carries it as /data/device/runtime/1.sqfs on the data partition,
 # mounted at /data/device/runtime/1 at boot; programs start through
 # bin/gizlet-run.
+_RUNTIME_1_LIBRARIES = [
+    ":ffmpeg",
+    ":jpeg8",
+    ":raylib",
+    ":raylib62",
+    ":sdl2",
+    "@pdfium//:libpdfium.so",
+]
+
+_RUNTIME_1_NOTICES = {
+    ":ffmpeg-copyright": "ffmpeg",
+    ":jpeg8-copyright": "libjpeg-turbo8",
+    ":raylib-copyright": "raylib-6.0",
+    ":raylib62-copyright": "raylib-6.2",
+    ":sdl2-copyright": "sdl2",
+    "@pdfium//:copyright": "pdfium",
+}
+
 gizlet_runtime(
     name = "gizlet-runtime-1",
+    g31_driver = "//third_party/mesa:g31",
+    out = "gizlet-runtime-1.sqfs",
     debs = "@debian_forky_arm64_runtime//:debs",
     font_inputs = "@gizlet_font_sources//:inputs",
-    libraries = [
-        ":ffmpeg",
-        ":jpeg8",
-        ":raylib",
-        ":raylib62",
-        ":sdl2",
-        "@pdfium//:libpdfium.so",
-    ],
-    notices = {
-        ":ffmpeg-copyright": "ffmpeg",
-        ":jpeg8-copyright": "libjpeg-turbo8",
-        ":raylib-copyright": "raylib-6.0",
-        ":raylib62-copyright": "raylib-6.2",
-        ":sdl2-copyright": "sdl2",
-        "@pdfium//:copyright": "pdfium",
-    },
-    out = "gizlet-runtime-1.sqfs",
+    libraries = _RUNTIME_1_LIBRARIES,
+    notices = _RUNTIME_1_NOTICES,
     standalone_debs = "@debian_forky_arm64_runtime//:standalone_debs",
+)
+
+vm_test(
+    name = "g31_image_test",
+    src = "g31_image_test.sh",
+    data = [":gizlet-runtime-1"],
+    guest_args = ["$(rootpath :gizlet-runtime-1)"],
+    tags = ["manual"],
+)
+
+# Verify the libraries shipped on both the card and OTA.
+vm_test(
+    name = "g31_runtime_test",
+    src = "g31_runtime_test.sh",
+    data = [
+        "g31_driver_probe.c",
+        "//third_party/mesa:g31",
+        ":gizlet-runtime-1",
+    ],
+    guest_args = [
+        "$(rootpath //third_party/mesa:g31)",
+        "$(rootpath :gizlet-runtime-1)",
+        "$(rootpath :g31_driver_probe.c)",
+    ],
+    tags = ["manual"],
 )

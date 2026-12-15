@@ -98,6 +98,9 @@ PROFILE is a profile's ID or name.
   remote serve           run the service here (gizlet-remote.service does)
   usb-relay serve        run the USB reverse network relay (gizlet-usb-relay.service does)
   bt-remote serve        run Bluetooth remote UHID + ATVV voice daemon
+  diag [--json]          print full redacted hardware, boot, and sleep diagnostics
+  diag save              save the diagnostics report to /data/device/diagnostics/
+                         and GIZLETBOOT/diagnostics/ (on Gizlet OS)
 
 Apps install in <prefix>/device/packages/apps/<ID> and services in
 <prefix>/device/packages/services/<ID>, for every profile. Each profile keeps
@@ -251,6 +254,7 @@ pub fn main(args: &[String]) -> i32 {
         ("remote", rest) => remote(&library, rest),
         ("bt-remote", rest) => bt_remote(library.device_dir(), rest),
         ("usb-relay", rest) => usb_relay(library.prefix(), rest),
+        ("diag" | "diagnostics", rest) => diag_command(&library, rest),
         ("store", rest) => store_command(&library, rest),
         ("profile" | "profiles", rest) => profile(&library, rest),
         ("inbox", rest) => inbox(&library, rest),
@@ -1260,6 +1264,34 @@ fn launcher_running() -> bool {
     };
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .is_ok_and(|c| String::from_utf8_lossy(&c).contains("gizlet-launcher"))
+}
+
+fn diag_command(library: &Library, args: &[String]) -> Result<(), String> {
+    let report = crate::diagnostics::report::collect_live(library.prefix());
+    match args {
+        [] => {
+            print!("{}", report.render_text());
+            Ok(())
+        }
+        [flag] if flag == "--json" => {
+            let json = serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("failed to serialize diagnostics: {e}"))?;
+            println!("{json}");
+            Ok(())
+        }
+        [sub] if sub == "save" => {
+            let saved = crate::diagnostics::report::save_snapshot(&report, library.prefix(), None)
+                .map_err(|e| format!("failed to save diagnostics snapshot: {e}"))?;
+            println!("saved: {} ({} bytes)", saved.data_path.display(), saved.bytes);
+            if let Some(boot) = saved.boot_path {
+                println!("boot:  {}", boot.display());
+            } else if let Some(warn) = saved.boot_warning {
+                eprintln!("warning: boot partition copy skipped ({warn})");
+            }
+            Ok(())
+        }
+        _ => Err("usage: gizlet diag [--json | save]".into()),
+    }
 }
 
 #[cfg(test)]

@@ -93,7 +93,7 @@ fn publish_dnssd(model: &str, signed_in: bool, key_prefix: &str) {
     let content = dnssd_service(model, signed_in, key_prefix);
     if crate::write_readable(Path::new(DNSSD_PATH), content.as_bytes()).is_ok() {
         let _ = std::process::Command::new("systemctl")
-            .args(["try-reload-or-restart", "systemd-resolved.service"])
+            .args(["try-reload-or-restart", "--no-block", "systemd-resolved.service"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
@@ -103,7 +103,7 @@ fn publish_dnssd(model: &str, signed_in: bool, key_prefix: &str) {
 fn remove_dnssd() {
     if std::fs::remove_file(DNSSD_PATH).is_ok() {
         let _ = std::process::Command::new("systemctl")
-            .args(["try-reload-or-restart", "systemd-resolved.service"])
+            .args(["try-reload-or-restart", "--no-block", "systemd-resolved.service"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
@@ -199,11 +199,27 @@ pub fn run_serve(prefix: &Path) -> Result<(), String> {
 pub async fn serve(prefix: &Path) -> Result<(), String> {
     let model = read_board_model();
     let (mut last_signed, mut last_key) = account_announcement(prefix);
-    publish_dnssd(&model, last_signed, &last_key);
+
+    // Register SIGTERM once up front so signals arriving between select! ticks
+    // are never lost.
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut shutdown = std::pin::pin!(async move {
+        #[cfg(unix)]
+        if let Some(ref mut term) = sigterm {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+        let _ = tokio::signal::ctrl_c().await;
+    });
 
     let iface = if cfg!(target_os = "linux") { Some(USB_IFACE) } else { None };
     let listener = bind_listener(PORT, iface).map_err(|e| format!("bind usb-relay :{PORT}: {e}"))?;
     clear_status();
+    publish_dnssd(&model, last_signed, &last_key);
 
     let mut refresh = interval(Duration::from_secs(3));
     let session_gen = Arc::new(AtomicU64::new(0));
@@ -211,7 +227,7 @@ pub async fn serve(prefix: &Path) -> Result<(), String> {
 
     loop {
         tokio::select! {
-            _ = shutdown_signal() => break,
+            _ = &mut shutdown => break,
             _ = refresh.tick() => {
                 let (signed, key) = account_announcement(prefix);
                 if signed != last_signed || key != last_key {
@@ -415,7 +431,6 @@ async fn handle_session(
         let tun_read = std::future::pending::<io::Result<usize>>();
 
         tokio::select! {
-            _ = shutdown_signal() => break Ok(()),
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
                     break Ok(());
@@ -577,21 +592,6 @@ async fn handle_session(
     };
 
     session_result
-}
-
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm.recv() => {}
-            }
-            return;
-        }
-    }
-    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]

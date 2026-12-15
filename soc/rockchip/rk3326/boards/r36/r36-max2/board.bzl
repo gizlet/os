@@ -3,6 +3,13 @@
 BOARD = struct(
     path = "r36/r36-max2",
     name = "r36-max2",
+    label = "R36MAX2",
+    hint = {
+        "en": "1024x768 screen · 4 GB eMMC · onboard Wi-Fi",
+        "zh-CN": "1024×768 屏 · 4 GB 内置 eMMC · 板载 Wi-Fi",
+        "zh-TW": "1024×768 螢幕 · 4 GB 內建 eMMC · 板載 Wi-Fi",
+        "ja": "1024×768 画面 · 4 GB eMMC · 内蔵Wi-Fi",
+    },
     detect = {"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "4g", "gizlet_lcd_rst": "d3"},
     root = "/dev/mmcblk1p2",
     dtb = "r36max-1024.dtb",
