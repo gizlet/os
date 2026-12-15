@@ -434,6 +434,8 @@ enum FastCmd {
     /// Re-reads hardware backlight and volume into `SharedLevels` so external
     /// changes (volume keys, SSH `amixer`, sysfs) never stay stale.
     RefreshLevels,
+    /// Barrier that flushes `BgWriter` after all preceding fast commands finish.
+    Flush(Sender<()>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -532,6 +534,7 @@ pub struct System {
     dispatch: Dispatch,
     rx: Receiver<WorkerEvent>,
     ops: Arc<Mutex<OpTracker>>,
+    fast_dirty: AtomicBool,
 }
 
 impl System {
@@ -544,6 +547,7 @@ impl System {
                 dispatch: Dispatch::Test(tx),
                 rx,
                 ops: Arc::new(Mutex::new(OpTracker::default())),
+                fast_dirty: AtomicBool::new(false),
             },
             requests,
         )
@@ -567,6 +571,15 @@ impl System {
         persister: LevelPersister,
     ) -> System {
         Self::start_with_detector(move || devices, storage_root, Some(bg_writer), Some(persister))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_fake_with_persister(
+        storage_root: PathBuf,
+        bg_writer: Arc<BgWriter>,
+        persister: LevelPersister,
+    ) -> System {
+        Self::start_with_devices_and_persister(fake::devices(), storage_root, bg_writer, persister)
     }
 
     fn start_with_detector(
@@ -599,6 +612,7 @@ impl System {
             dispatch: Dispatch::Dual { fast: fast_tx, slow: slow_tx },
             rx: ev_rx,
             ops,
+            fast_dirty: AtomicBool::new(false),
         }
     }
 
@@ -610,9 +624,11 @@ impl System {
             }
             Dispatch::Dual { fast, slow } => match request {
                 Request::SetBrightness(v) => {
+                    self.fast_dirty.store(true, Ordering::Release);
                     let _ = fast.send(FastCmd::SetBrightness(v));
                 }
                 Request::SetVolume(v) => {
+                    self.fast_dirty.store(true, Ordering::Release);
                     let _ = fast.send(FastCmd::SetVolume(v));
                 }
                 Request::Power(action) => {
@@ -642,6 +658,21 @@ impl System {
                     });
                 }
             },
+        }
+    }
+
+    /// Waits for any queued brightness/volume commands in `system-fast` to be
+    /// applied and flushed through `BgWriter`. Returns immediately when no
+    /// level commands were sent since the last flush.
+    pub fn flush_fast(&self, timeout: Duration) {
+        if !self.fast_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if let Dispatch::Dual { fast, .. } = &self.dispatch {
+            let (tx, rx) = mpsc::channel();
+            if fast.send(FastCmd::Flush(tx)).is_ok() {
+                let _ = rx.recv_timeout(timeout);
+            }
         }
     }
 
@@ -1124,6 +1155,12 @@ fn fast_worker(
                     if v_changed && !send_plain(Event::VolumeLevel { value: v_actual, sets: cur_v_sets }) {
                         return;
                     }
+                }
+                FastCmd::Flush(done) => {
+                    if let Some(w) = &bg_writer {
+                        w.flush();
+                    }
+                    let _ = done.send(());
                 }
                 FastCmd::Power(action) => {
                     if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {

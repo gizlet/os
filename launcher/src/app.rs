@@ -2754,9 +2754,18 @@ impl App {
         self.bg_writer.write_atomic(self.settings_path.clone(), self.settings.render().into_bytes());
     }
 
+    /// Drains any pending brightness/volume commands in `system-fast` and all
+    /// queued `BgWriter` writes to disk. Required before exit, app handoff, or
+    /// reboot/power-off because the detached `system-fast` worker shares the
+    /// `Arc<BgWriter>` handle.
+    pub fn flush_writes(&self) {
+        self.system.flush_fast(std::time::Duration::from_secs(2));
+        self.bg_writer.flush();
+    }
+
     #[cfg(test)]
     pub fn flush_saves(&self) {
-        self.bg_writer.flush();
+        self.flush_writes();
     }
 
     #[cfg(test)]
@@ -2836,7 +2845,7 @@ impl App {
                     self.toast(self.t(T::StoreWait));
                 } else {
                     if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
-                        self.bg_writer.flush();
+                        self.flush_writes();
                     }
                     self.system.send(Request::Power(action));
                 }
@@ -6436,7 +6445,7 @@ impl App {
                         }
                         DialogAction::Power(p) => {
                             if matches!(p, PowerAction::Reboot | PowerAction::PowerOff) {
-                                self.bg_writer.flush();
+                                self.flush_writes();
                             }
                             self.system.send(Request::Power(p));
                         }
@@ -7996,6 +8005,12 @@ pub fn store_error(lang: Language, error: &gizlet_launcher::store::Error) -> Str
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.flush_writes();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9196,6 +9211,47 @@ mod tests {
         assert!(gate.load(std::sync::atomic::Ordering::Acquire), "BgWriter must be flushed before reboot");
         assert_eq!(Settings::load(&app.settings_path).theme, Theme::Light);
         assert!(matches!(requests.try_recv(), Ok(Request::Power(PowerAction::Reboot))));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn dropping_app_flushes_pending_bg_writer_and_fast_worker_writes() {
+        let prefix = test_prefix("drop-flush-bg-writer");
+        let settings_path;
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut app = App::with_prefix(prefix.clone(), None);
+            settings_path = app.settings_path.clone();
+            let persister = gizlet_launcher::device_levels::LevelPersister::with_stamps(
+                prefix.clone(),
+                Arc::clone(&app.bg_writer),
+                prefix.join("b.restored"),
+                prefix.join("v.restored"),
+            );
+            app.system = System::start_fake_with_persister(
+                prefix.clone(),
+                Arc::clone(&app.bg_writer),
+                persister,
+            );
+            let gate_worker = Arc::clone(&gate);
+            app.bg_writer.run_job(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                gate_worker.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            });
+            app.activate(&Item::new(ItemId::Theme, "", ItemValue::Choice(String::new())));
+            app.system.send(Request::SetBrightness(0.45));
+            app.system.send(Request::SetVolume(0.55));
+            // Drop `app` immediately (normal Launcher exit / app handoff).
+        }
+
+        assert!(gate.load(std::sync::atomic::Ordering::Acquire), "Drop for App must flush BgWriter");
+        assert_eq!(Settings::load(&settings_path).theme, Theme::Light);
+        assert_eq!(gizlet_launcher::device_levels::load_brightness(&prefix), Some(45));
+        assert_eq!(
+            gizlet_launcher::device_levels::AudioVolumeStore::load(&prefix).onboard,
+            Some(gizlet_launcher::device_levels::SavedVolume::new(55, false))
+        );
         let _ = std::fs::remove_dir_all(prefix);
     }
 

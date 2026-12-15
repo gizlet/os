@@ -404,7 +404,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
                     ota_confirm_rx = None;
                     app.refresh_installed_ota();
                 }
-                Ok(false) => std::process::exit(1),
+                Ok(false) => {
+                    app.flush_writes();
+                    std::process::exit(1);
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => ota_confirm_rx = None,
             }
@@ -628,7 +631,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
                     let _ = tx.send(confirm());
                 }) {
                     Ok(_) => ota_confirm_rx = Some(rx),
-                    Err(_) if !confirm() => std::process::exit(1),
+                    Err(_) if !confirm() => {
+                        app.flush_writes();
+                        std::process::exit(1);
+                    }
                     Err(_) => {}
                 }
             }
@@ -653,6 +659,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
     app.audio_test.close_and_restore();
     let _ = app.diagnostics.close_and_restore();
     player.set_paused(false);
+    app.flush_writes();
     if let Some(rx) = ota_confirm_rx {
         if rx.recv() == Ok(false) {
             std::process::exit(1);

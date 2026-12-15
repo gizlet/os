@@ -365,11 +365,10 @@ impl Service {
         } else {
             device_levels::load_brightness(&prefix)
         };
-        let pending_boot_volume = if device_levels::volume_stamp_path(&prefix).exists() {
-            None
-        } else {
-            AudioVolumeStore::load(&prefix).onboard
-        };
+        let volume_store = AudioVolumeStore::load(&prefix);
+        let saved_onboard = volume_store.onboard;
+        let volume_stamped = device_levels::volume_stamp_path(&prefix).exists();
+        let pending_boot_volume = if volume_stamped { None } else { saved_onboard };
         let mut service = Service {
             app_listener,
             control_listener,
@@ -415,6 +414,13 @@ impl Service {
             dirty: true,
             published: String::new(),
         };
+        if let Route::Usb(usb) = audio_route::read_file() {
+            if let Some(saved) = volume_store.usb(&usb.usbid) {
+                hydrate_saved_mute(&mut service.volume_state, AudioTarget::usb_target(usb.card, &usb.usbid), saved);
+            }
+        } else if let Some(saved) = saved_onboard {
+            service.hydrate_onboard_mute(saved);
+        }
         service.try_restore_device_levels();
         service.kids = kids_profile();
         service.background = restore_background();
@@ -422,6 +428,18 @@ impl Service {
             println!("system ui: {} is in the background (pid {})", background.id, background.pid);
         }
         service
+    }
+
+    fn hydrate_onboard_mute(&mut self, saved: SavedVolume) {
+        if matches!(audio_route::read_file(), Route::Usb(_)) {
+            return;
+        }
+        let target = if self.jack.headphones_inserted() {
+            AudioTarget::Headphone
+        } else {
+            AudioTarget::Speaker
+        };
+        hydrate_saved_mute(&mut self.volume_state, target, saved);
     }
 
     fn try_restore_device_levels(&mut self) {
@@ -455,17 +473,16 @@ impl Service {
             let stamp = device_levels::volume_stamp_path(&prefix);
             if stamp.exists() {
                 self.pending_boot_volume = None;
+                // Another process (such as the Launcher OTA fallback) created
+                // the restore stamp during startup: hydrate mute memory from
+                // the store without rewriting hardware volume.
+                if let Some(latest) = AudioVolumeStore::load(&prefix).onboard {
+                    self.hydrate_onboard_mute(latest);
+                }
             } else if audio_volume::set_onboard_volume(saved.effective_level()).is_ok() {
                 device_levels::mark_restored(&stamp);
                 self.pending_boot_volume = None;
-                if let Some(step) = saved.remembered_step() {
-                    let target = if self.jack.headphones_inserted() {
-                        AudioTarget::Headphone
-                    } else {
-                        AudioTarget::Speaker
-                    };
-                    self.volume_state.restore_muted(target, step);
-                }
+                self.hydrate_onboard_mute(saved);
             }
         }
     }
@@ -1322,6 +1339,19 @@ impl Service {
         if let Some(mixer) = self.mixer.as_mut() {
             mixer.sync_target();
         }
+        match &new {
+            Route::Onboard if !matches!(&old, Route::Onboard) => {
+                if let Some(saved) = AudioVolumeStore::load(&apps::prefix()).onboard {
+                    self.hydrate_onboard_mute(saved);
+                }
+            }
+            Route::Usb(usb) => {
+                if let Some(saved) = device_levels::saved_usb_volume(&apps::prefix(), &usb.usbid) {
+                    hydrate_saved_mute(&mut self.volume_state, AudioTarget::usb_target(usb.card, &usb.usbid), saved);
+                }
+            }
+            _ => {}
+        }
         self.broadcast_output();
     }
 
@@ -1788,6 +1818,12 @@ impl Service {
 
 fn pollfd(fd: i32) -> libc::pollfd {
     libc::pollfd { fd, events: libc::POLLIN, revents: 0 }
+}
+
+fn hydrate_saved_mute(state: &mut VolumeState, target: AudioTarget, saved: SavedVolume) {
+    if let Some(step) = saved.remembered_step() {
+        state.restore_muted(target, step);
+    }
 }
 
 impl Device {
@@ -2656,5 +2692,15 @@ mod tests {
         assert_eq!(parsed.get("io.gizlet.live"), Some(&65));
         assert_eq!(parsed.get("io.gizlet.radio"), Some(&30));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hydrate_saved_mute_restores_pre_mute_step_and_skips_unmuted() {
+        let mut state = VolumeState::default();
+        hydrate_saved_mute(&mut state, AudioTarget::Speaker, SavedVolume::new(40, false));
+        assert_eq!(state.muted_step_for(&AudioTarget::Speaker), None);
+
+        hydrate_saved_mute(&mut state, AudioTarget::Speaker, SavedVolume::new(40, true));
+        assert_eq!(state.muted_step_for(&AudioTarget::Speaker), Some(8));
     }
 }
