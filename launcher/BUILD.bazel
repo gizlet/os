@@ -7,6 +7,8 @@ exports_files([
     "UNICODE-LICENSE.txt",
     "build_card.sh",
     "pack_release.sh",
+    # What the boot scripts' release-rules must answer as the Launcher does (rootfs_test.py).
+    "src/ota/release_vectors.json",
     "start.sh",
 ])
 

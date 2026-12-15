@@ -1,0 +1,46 @@
+{
+  "about": "What the Launcher (launcher/src/ota.rs) and the boot scripts (rootfs/usr/lib/gizlet/release-rules) must both answer. order: valid release versions, oldest first. invalid: not release versions. channel: system-channel settings as written, and the channel each means. The Launcher's tests and the rootfs test read this file.",
+  "order": [
+    "0.4.58",
+    "0.4.59-dev.1",
+    "0.4.59-dev.2",
+    "0.4.59-dev.10",
+    "0.4.59",
+    "0.4.60-dev.1",
+    "0.9.0",
+    "0.10.0-dev.1",
+    "0.10.0",
+    "1.0.0",
+    "10.0.0",
+    "999999999.0.0"
+  ],
+  "invalid": [
+    "",
+    "0.4",
+    "0.4.59-rc.1",
+    "0.4.59-dev",
+    "0.4.59-dev.01",
+    "0.4.059",
+    "0.4.59-dev.1.2",
+    "v0.4.59",
+    "0.4.59-",
+    "0.4.59.1",
+    "0..59",
+    "1000000000.0.0",
+    "0.4.59 ",
+    "0.4.59\n"
+  ],
+  "channel": [
+    ["dev\n", "dev"],
+    ["dev", "dev"],
+    ["dev\r\n", "dev"],
+    [" \tdev \r\n\n", "dev"],
+    ["\n\ndev\n", "dev"],
+    ["stable\n", "stable"],
+    ["", "stable"],
+    ["Dev\n", "stable"],
+    ["de v\n", "stable"],
+    ["dev\nstable\n", "stable"],
+    ["beta\n", "stable"]
+  ]
+}

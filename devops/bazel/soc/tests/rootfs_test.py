@@ -665,8 +665,7 @@ def main():
     assert os.readlink(root / "usr/bin/gizlet") == "/usr/lib/gizlet/launcher-release"
     # The Launcher offers the system update channel only on a card whose boot scripts follow it.
     assert (root / "usr/lib/gizlet/features/system-channel").is_file(), "boot scripts follow the system update channel"
-    for script in ("launcher-release", "gizlet-ota-boot"):
-        assert "/data/device/settings/system-channel" in (root / "usr/lib/gizlet" / script).read_text(), f"{script} reads the system channel"
+    check_release_rules(root)
     # restore runs under the Launcher release lock (fd 9 of `launcher-release select`); the
     # runtime warmers it leaves in the background must not keep it.
     warmers = [line for line in (root / "usr/lib/gizlet/gizlet-ota-boot").read_text().splitlines()
@@ -808,6 +807,47 @@ def main():
         assert f"squashfs-root/lib/{path}\n" in listing, f"runtime 1 lacks {path} for hardware decoding"
     run("sha256sum", image, root / "usr/lib/gizlet/gizlet-booter")
     print("Root and data filesystems match the Gizlet OS layout")
+
+
+def check_release_rules(root):
+    """The boot scripts that choose the Launcher release and the OTA generation and that
+    mount the data partition share /usr/lib/gizlet/release-rules, which answers the release
+    versions and system-channel settings of launcher/src/ota/release_vectors.json under sh
+    as the Launcher's tests have it answer them."""
+    rules = root / "usr/lib/gizlet/release-rules"
+    assert "/data/device/settings/system-channel" in rules.read_text(), "release-rules reads the system channel"
+    for script in ("launcher-release", "gizlet-ota-boot", "gizlet-mount-data"):
+        text = (root / "usr/lib/gizlet" / script).read_text()
+        assert re.search(r"^\. /usr/lib/gizlet/release-rules$", text, re.M), f"{script} sources release-rules"
+        for name in ("system_channel", "dev_channel", "valid_version", "dev_version", "version_key", "newer"):
+            assert not re.search(rf"^\s*{name}\s*\(\)", text, re.M), f"{script} defines its own {name}"
+
+    def sh(*args):
+        return subprocess.run(["sh", "-c", '. "$0"; "$@"', rules, *args], capture_output=True, text=True)
+
+    vectors = json.loads((Path(__file__).resolve().parents[4] / "launcher/src/ota/release_vectors.json").read_text())
+    order = vectors["order"]
+    for version in order:
+        assert sh("valid_version", version).returncode == 0, f"{version} is a release version"
+        assert (sh("dev_version", version).returncode == 0) == ("-dev." in version), f"{version} dev"
+        assert sh("newer", version, version).returncode == 1, f"{version} is not newer than itself"
+    keys = [sh("version_key", version).stdout for version in order]
+    assert keys == sorted(set(keys)), f"version keys out of order: {keys}"
+    for older, newer in zip(order, order[1:]):
+        assert sh("newer", newer, older).returncode == 0, f"{newer} is newer than {older}"
+        assert sh("newer", older, newer).returncode == 1, f"{older} is not newer than {newer}"
+    for wrong in vectors["invalid"]:
+        assert sh("valid_version", wrong).returncode == 1, f"{wrong!r} is not a release version"
+        assert sh("newer", wrong, order[0]).returncode == 1, f"{wrong!r} is never newer"
+    assert sh("newer", "factory", order[0]).returncode == 1, "the factory Launcher is never newer"
+    with tempfile.TemporaryDirectory() as temp:
+        setting = Path(temp) / "system-channel"
+        assert sh("system_channel", setting).stdout == "stable\n", "no setting is stable"
+        for written, channel in vectors["channel"]:
+            setting.write_bytes(written.encode())
+            assert sh("system_channel", setting).stdout == channel + "\n", f"{written!r} means {channel}"
+            assert (sh("dev_channel", setting).returncode == 0) == (channel == "dev"), f"{written!r}"
+    print(f"release-rules: {len(order)} ordered, {len(vectors['invalid'])} invalid, {len(vectors['channel'])} channel settings")
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, disk_rul
     vm_test(
         name = name,
         src = Label(":rootfs_test.py"),
-        data = [image, booter, flash, Label(":card.py"), Label(":flash_card.sh")] + disk_rules.keys(),
+        data = [image, booter, flash, Label(":card.py"), Label(":flash_card.sh"), Label("//launcher:src/ota/release_vectors.json")] + disk_rules.keys(),
         guest_args = [
             "$(rootpath %s)" % image,
             "$(rootpath %s)" % booter,

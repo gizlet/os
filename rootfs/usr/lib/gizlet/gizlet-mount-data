@@ -18,6 +18,8 @@ set -eu
 # udev and the other early services. Every program it starts must first be
 # read from the SquashFS root, so it reads sysfs with the shell's own read and
 # the ext4 superblock with od: blkid and dumpe2fs took most of its time.
+# The release rules (dev_version, dev_channel) start no programs either.
+. /usr/lib/gizlet/release-rules
 # save-boot-log copies these messages to the boot partition.
 say() { echo "Gizlet OS: $*"; echo "$*" >> /run/gizlet-boot.log; }
 # Seconds since boot after each step, logged at exit.
@@ -229,14 +231,10 @@ ota_runtime_active=
 if [ -L "$device/ota/current" ] && [ ! -L "$device/runtime/1-current" ]; then
     ota_cur=$(readlink "$device/ota/current" 2>/dev/null || :)
     if [ -n "$ota_cur" ] && [ -f "$device/ota/$ota_cur/confirmed" ] && [ -f "$device/ota/$ota_cur/image.sqfs" ]; then
-        ota_chan=stable
-        if [ -f "$settings/system-channel" ] && [ "$(head -c 16 "$settings/system-channel" | tr -d '\n')" = dev ]; then
-            ota_chan=dev
+        # A development generation runs only on the dev channel.
+        if ! dev_version "$ota_cur" || dev_channel "$settings/system-channel"; then
+            ota_runtime_active=yes
         fi
-        case $ota_cur in
-            *-dev.*) [ "$ota_chan" = dev ] && ota_runtime_active=yes ;;
-            *) ota_runtime_active=yes ;;
-        esac
     fi
 fi
 for image in "$device"/runtime/*.sqfs; do
