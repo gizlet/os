@@ -277,6 +277,7 @@ pub fn probe_with(paths: &UsbRoutePaths) -> UsbRouteReport {
 
     let usb_route_mode = usb_route_dir
         .as_deref()
+        .or(wifi_power_dir.as_deref())
         .and_then(|dir| read_optional_trimmed(&dir.join("mode")));
     let usb_device_active = paths.usb_device_active.exists()
         || usb_route_mode.as_deref() == Some("external_device");
@@ -638,5 +639,14 @@ mod tests {
             rep.internal_wifi_usb.as_ref().map(|d| d.vid_pid.as_str()),
             Some("0bda:0179")
         );
+
+        // Quiesced onboard RTL8188EU in USB Device mode (LDO9 kept on, mode=external_device).
+        tree.write("bus/r36-wifi-power/internal_wifi", b"0\n");
+        tree.write("bus/r36-wifi-power/mode", b"external_device\n");
+        let _ = fs::remove_dir_all(tree.root.join("usb/devices/1-1"));
+        let rep_dev = probe_with(&tree.paths());
+        assert_eq!(rep_dev.route_target, UsbRouteTarget::ExternalDevice);
+        assert_eq!(rep_dev.internal_wifi_forced, Some(false));
+        assert!(rep_dev.internal_wifi_usb.is_none());
     }
 }

@@ -21,6 +21,7 @@ GADGET="$GADGET_ROOT/gizlet-ncm"
 MAC_FILE=/data/device/settings/usb-gadget-mac
 FALLBACK_MAC_FILE="$STATE_DIR/mac"
 MAX2_ROUTE_MODE=/sys/bus/platform/devices/r36-usb-route/mode
+V30_WIFI_MODE=/sys/bus/platform/devices/r36-wifi-power/mode
 V30_WIFI_POWER=/sys/bus/platform/devices/r36-wifi-power/internal_wifi
 RELAY_UNIT=gizlet-usb-relay.service
 RELAY_STATE=/run/gizlet/usb-relay.json
@@ -111,6 +112,15 @@ cable_connected() {
     udc_attached || extcon_host_cable
 }
 
+read_usb_role() {
+    for _sw in /sys/class/usb_role/*/role; do
+        [ -r "$_sw" ] || continue
+        tr -d '[:space:]' < "$_sw" 2>/dev/null || true
+        return 0
+    done
+    return 1
+}
+
 set_usb_role() {
     _role=$1
     for _sw in /sys/class/usb_role/*/role; do
@@ -122,6 +132,20 @@ set_usb_role() {
 set_max2_mode() {
     if [ -w "$MAX2_ROUTE_MODE" ]; then
         printf '%s\n' "$1" > "$MAX2_ROUTE_MODE"
+    fi
+}
+
+read_v30_mode() {
+    if [ -r "$V30_WIFI_MODE" ]; then
+        tr -d '[:space:]' < "$V30_WIFI_MODE" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+set_v30_mode() {
+    if [ -w "$V30_WIFI_MODE" ]; then
+        printf '%s\n' "$1" > "$V30_WIFI_MODE"
     fi
 }
 
@@ -280,16 +304,44 @@ cmd_on() {
         exit 3
     fi
 
+    # Soft-disconnecting the V30 onboard RTL8188EU requires usb20_otg to be in
+    # host mode. If boot-guard left the controller in device mode because a
+    # computer cable was attached at boot, do not switch to host (VBUS backfeed
+    # hazard) and do not proceed with D+/D- clamped: keep awaiting_unplug until
+    # the cable is unplugged. Once no cable is attached, briefly switch to host
+    # so the kernel can quiesce RTL8188EU before entering device mode.
+    if [ -w "$V30_WIFI_MODE" ] && [ "$(read_v30_mode || true)" != "external_device" ] && [ "$(read_usb_role || true)" != "host" ]; then
+        if cable_connected; then
+            mkdir -p "$STATE_DIR"
+            : > "$ACTIVE_FILE"
+            : > "$AWAITING_FILE"
+            set_usb_role device || true
+            echo 'cable_attached' >&2
+            exit 4
+        fi
+        set_usb_role host
+    fi
+
     mkdir -p "$STATE_DIR"
     : > "$ACTIVE_FILE"
     rm -f "$AWAITING_FILE"
 
-    if [ -e "$MAX2_ROUTE_MODE" ] || [ -e "$V30_WIFI_POWER" ]; then
+    if [ -e "$MAX2_ROUTE_MODE" ] || [ -e "$V30_WIFI_MODE" ] || [ -e "$V30_WIFI_POWER" ]; then
         if systemctl is-active --quiet iwd.service 2>/dev/null; then
             : > "$RESTORE_WIFI_FILE"
             systemctl stop iwd.service 2>/dev/null || true
         fi
-        if [ -w "$V30_WIFI_POWER" ]; then
+        if [ -w "$V30_WIFI_MODE" ]; then
+            if ! set_v30_mode external_device; then
+                rm -f "$ACTIVE_FILE"
+                if [ -e "$RESTORE_WIFI_FILE" ]; then
+                    rm -f "$RESTORE_WIFI_FILE"
+                    systemctl start --no-block iwd.service 2>/dev/null || true
+                fi
+                echo 'wifi_quiesce_failed' >&2
+                exit 6
+            fi
+        elif [ -w "$V30_WIFI_POWER" ]; then
             printf '0\n' > "$V30_WIFI_POWER" || true
         fi
         if [ -w "$MAX2_ROUTE_MODE" ]; then
@@ -309,6 +361,7 @@ cmd_on() {
     done
     if [ -z "$udc" ]; then
         rm -f "$ACTIVE_FILE"
+        [ -w "$V30_WIFI_MODE" ] && [ "$(read_v30_mode || true)" = "external_device" ] && set_v30_mode off || true
         set_usb_role host || true
         if [ -e "$RESTORE_WIFI_FILE" ]; then
             rm -f "$RESTORE_WIFI_FILE"
@@ -350,6 +403,7 @@ cmd_on() {
 finish_return_host() {
     rm -f "$ACTIVE_FILE" "$AWAITING_FILE" "$RELAY_STATE" "$DNSSD_FILE"
     systemctl try-reload-or-restart --no-block systemd-resolved.service 2>/dev/null || true
+    [ -w "$V30_WIFI_MODE" ] && [ "$(read_v30_mode || true)" = "external_device" ] && set_v30_mode off || true
     set_usb_role host || true
     if [ -e "$RESTORE_WIFI_FILE" ]; then
         rm -f "$RESTORE_WIFI_FILE"
@@ -406,6 +460,7 @@ cmd_boot_guard() {
         set_usb_role device
     else
         rm -f "$ACTIVE_FILE" "$AWAITING_FILE"
+        [ -w "$V30_WIFI_MODE" ] && [ "$(read_v30_mode || true)" = "external_device" ] && set_v30_mode off || true
         set_usb_role host
         [ -w "$MAX2_ROUTE_MODE" ] && set_max2_mode external_host || true
     fi
