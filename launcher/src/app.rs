@@ -1936,9 +1936,7 @@ impl App {
             confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default(), challenge: None },
             needs_update: NeedsUpdateUi::new(&prefix),
         };
-        // Discard any legacy inbox-stars files written by older/desktop card plans.
-        inbox::take_device_stars(&app.prefix).finish();
-        inbox::take_stars(app.library.profile()).finish();
+        inbox::discard_legacy_stars(&app.prefix, Some(app.library.profile()));
         app.enter_mode();
         if !app.kids && crate::settings::should_show_welcome(&app.prefix) {
             app.pages = vec![Page::Welcome];
@@ -3187,8 +3185,7 @@ impl App {
         self.settings_path = crate::settings::settings_path(self.library.profile());
         self.settings = Settings::load(&self.settings_path);
         self.print_prefs = print::Preferences::load(&print::Preferences::path(self.library.profile()));
-        inbox::take_device_stars(&self.prefix).finish();
-        inbox::take_stars(self.library.profile()).finish();
+        inbox::discard_legacy_stars(&self.prefix, Some(self.library.profile()));
         self.apps_stamp = self.library.stamp();
         self.apps = self.library.scan();
         self.apps_work = false;
@@ -5042,8 +5039,7 @@ impl App {
 
     /// Takes in what the inbox changed: the apps and services it installed or removed.
     fn adopt_inbox_changes(&mut self) {
-        inbox::take_device_stars(&self.prefix).finish();
-        inbox::take_stars(self.library.profile()).finish();
+        inbox::discard_legacy_stars(&self.prefix, Some(self.library.profile()));
         self.services.asked = f64::NEG_INFINITY;
         self.refresh_apps_async();
     }

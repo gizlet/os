@@ -80,9 +80,9 @@ impl Card {
         profiles.dir().join(profiles.next_id().unwrap())
     }
 
-    /// The stars the inbox asked for in the boot profile, for the Launcher to take in.
-    fn stars(&self) -> Vec<String> {
-        read_stars(&stars_path(&self.profile()))
+    /// Whether the boot profile has a stars file, as earlier versions left one for Home.
+    fn stars_file(&self) -> bool {
+        stars_path(&self.profile()).exists()
     }
 }
 
@@ -149,7 +149,7 @@ fn reads_a_plan_as_the_desktops_write_it() {
         source: Some(Source { repo: REPO.into(), repository_id: 901234567, channel: Channel::Stable }),
     }));
     let Change::Install(local) = &plan.changes[2] else { panic!() };
-    assert_eq!((local.kind, local.source.is_none(), local.favorite), (Kind::Service, true, false), "a local file, not starred");
+    assert_eq!((local.kind, local.source.is_none(), local.favorite), (Kind::Service, true, false), "a local file, without a favorite");
     assert_eq!(plan.changes[3], Change::System { tag: "v0.5.1".into(), dir: "system-v0.5.1".into() });
     // Each change this handheld cannot read is rejected on its own; the others still run.
     for (i, why) in [(4, "come together"), (5, "not a package"), (6, "sha256"), (7, "not a system update"), (8, "cannot"), (9, "no kind")] {
@@ -241,10 +241,10 @@ fn applies_uninstalls_installs_and_a_system_update_in_order() {
     assert_eq!((origin.repo.as_str(), origin.repository_id, origin.version.as_str(), origin.channel), (REPO, Some(901234567), "0.9.1", Channel::Dev));
     assert_eq!(origin.sha256, crate::store::sha256_hex(&live_bytes));
     assert!(store.origin(SYNC).is_none(), "a local file has no origin");
-    // The service runs and starts at boot; both are starred on the boot profile's Home.
+    // The service runs and starts at boot. Their `favorite` stars nothing: Home orders itself.
     assert!(card.units.lock().unwrap().active.contains(&crate::services::unit_name(SYNC)));
     assert!(card.library.enabled().contains(SYNC));
-    assert!(card.stars().is_empty(), "favorite installs succeed without writing inbox-stars");
+    assert!(!card.stars_file(), "favorite installs succeed without writing inbox-stars");
     assert!(!crate::settings::settings_path(&card.profile()).exists(), "the Launcher alone writes its settings");
 
     // Every change is recorded; the plan and its files are gone.
@@ -362,7 +362,7 @@ fn updates_from_the_same_repository_and_files_replace_store_installs() {
     assert_eq!(card.apply(&staged()).done, 1);
     assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "0.9.1");
     assert_eq!(store.origin(LIVE).unwrap().version, "0.9.1");
-    assert!(card.stars().is_empty(), "not starred unless asked");
+    assert!(!card.stars_file(), "not starred unless asked");
     // A .gzl file replaces it, as `gizlet install` does, and the Store no longer updates it.
     let file = card.stage("file.gzl", LIVE, "1.0.0", "app", &card.app(LIVE, "1.0.0"));
     card.plan("p-2", vec![file]);
@@ -625,35 +625,6 @@ fn outcomes_read_as_lines() {
     assert_eq!((unstarred.status, unstarred.code, Code::Star.word()), (Status::Done, Some(Code::Star), "star"));
 }
 
-#[test]
-fn the_launcher_takes_the_stars_without_losing_one_added_meanwhile() {
-    let card = Card::new("stars");
-    let prefix = card.prefix();
-    star(&prefix, LIVE).unwrap();
-    star(&prefix, SYNC).unwrap();
-    star(&prefix, LIVE).unwrap();
-    assert_eq!(card.stars(), [LIVE, SYNC], "each once, in order");
-    let taken = take_stars(&card.profile());
-    assert_eq!(taken.ids, [LIVE, SYNC]);
-    assert!(!stars_path(&card.profile()).exists(), "taken under a name of its own");
-    // The inbox stars another while the Launcher saves: it waits in a new file.
-    star(&prefix, HELLO).unwrap();
-    taken.finish();
-    assert_eq!(card.stars(), [HELLO]);
-    // A Launcher that stopped before saving leaves its taken file, and the next one takes it again.
-    let unfinished = take_stars(&card.profile());
-    assert_eq!(unfinished.ids, [HELLO]);
-    drop(unfinished);
-    star(&prefix, "io.gizlet.next").unwrap();
-    let again = take_stars(&card.profile());
-    assert_eq!(again.ids, [HELLO, "io.gizlet.next"]);
-    again.finish();
-    assert!(take_stars(&card.profile()).ids.is_empty());
-    let leftovers: Vec<String> = fs::read_dir(card.profile().join("launcher")).unwrap().flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with(STARS)).collect();
-    assert!(leftovers.is_empty(), "{leftovers:?}");
-}
-
 /// The stamp `Store` records as `before`: the installed manifest's mtime, to the nanosecond.
 fn stamp(card: &Card, id: &str) -> String {
     let since = fs::metadata(card.library.apps_dir().join(id).join(apps::MANIFEST)).unwrap().modified().unwrap()
@@ -761,11 +732,12 @@ fn the_boot_discards_legacy_stars_files_left_for_the_device_or_profile() {
     fs::write(&device, format!("{LIVE}\n../bad\n{SYNC}\n{LIVE}\n")).unwrap();
     fs::write(device.with_file_name(format!("{STARS}.taken-0-0")), format!("{HELLO}\n")).unwrap();
     fs::write(stars_path(&card.profile()), format!("{SYNC}\n")).unwrap();
-    assert!(stars_waiting(&card.prefix(), &card.profile()));
+    fs::write(stars_path(&card.profile()).with_file_name(format!("{STARS}.taken-1-1")), format!("{HELLO}\n")).unwrap();
     card.apply(&staged());
-    assert!(card.stars().is_empty());
-    let left: Vec<String> = fs::read_dir(card.prefix().join("device")).unwrap().flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with(STARS)).collect();
-    assert!(left.is_empty(), "{left:?}");
-    assert!(!stars_waiting(&card.prefix(), &card.profile()));
+    assert!(!card.stars_file());
+    for dir in [card.prefix().join("device"), card.profile().join("launcher")] {
+        let left: Vec<String> = fs::read_dir(&dir).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with(STARS)).collect();
+        assert!(left.is_empty(), "{}: {left:?}", dir.display());
+    }
 }
