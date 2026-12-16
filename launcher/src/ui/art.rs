@@ -156,11 +156,13 @@ fn read_cached_rgba(dir: &Path, key: &ArtKey, stamp: (u64, u32, u64)) -> Option<
     data.truncate(payload_len);
     data.copy_within(CACHE_HEADER_LEN.., 0);
     data.truncate(expected_pixels);
+    let opaque = pixels_opaque(&data);
     Some(Prepared {
         pixels: data,
         width,
         height,
         format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
+        opaque,
     })
 }
 
@@ -227,11 +229,16 @@ fn prune_disk(dir: &Path, limit: u64) {
     }
 }
 
+fn pixels_opaque(pixels: &[u8]) -> bool {
+    !pixels.is_empty() && pixels.len() % 4 == 0 && pixels.chunks_exact(4).all(|px| px[3] == 255)
+}
+
 struct Prepared {
     pixels: Vec<u8>,
     width: i32,
     height: i32,
     format: i32,
+    opaque: bool,
 }
 
 enum DecodeResult {
@@ -262,11 +269,13 @@ impl Prepared {
                 return DecodeResult::Invalid;
             }
             let pixels = std::slice::from_raw_parts(image.data.cast::<u8>(), bytes).to_vec();
+            let opaque = pixels_opaque(&pixels);
             Self {
                 pixels,
                 width: image.width,
                 height: image.height,
                 format: image.format,
+                opaque,
             }
         };
         if let Some(dir) = cache_dir {
@@ -604,6 +613,7 @@ struct Entry {
     fade_since: Option<f64>,
     used: f64,
     local: bool,
+    opaque: bool,
 }
 
 pub(super) struct ArtCache {
@@ -705,9 +715,10 @@ impl ArtCache {
             let is_frame = decoded.key.shape == Shape::Frame;
             match decoded.result {
                 DecodeResult::Ready(prepared) => {
+                    let opaque = prepared.opaque;
                     let texture = prepared.upload();
                     let fade_since = (visible && texture.id != 0).then_some(now);
-                    if let Some(old) = self.loaded.insert(decoded.key, Entry { texture, fade_since, used: now, local }) {
+                    if let Some(old) = self.loaded.insert(decoded.key, Entry { texture, fade_since, used: now, local, opaque }) {
                         if old.texture.id != 0 {
                             unsafe { ffi::UnloadTexture(old.texture) };
                         }
@@ -731,7 +742,7 @@ impl ArtCache {
                         self.missing_local.insert((decoded.key.path, decoded.key.stamp));
                     } else if let Some(old) = self.loaded.insert(
                         decoded.key,
-                        Entry { texture: empty_texture(), fade_since: None, used: now, local },
+                        Entry { texture: empty_texture(), fade_since: None, used: now, local, opaque: false },
                     ) {
                         if old.texture.id != 0 {
                             unsafe { ffi::UnloadTexture(old.texture) };
@@ -859,7 +870,8 @@ impl ArtCache {
             None => ([0.0, 0.0, draw.w, draw.h], 0.0),
         };
         let fx = [win_r, if draw.scrim { 1.0 } else { 0.0 }, 0.0, 0.0];
-        let opaque = draw.radius <= 0.0 && win_r <= 0.0 && draw.tint.a == 255 && p.opacity >= 0.999;
+        let tex_opaque = self.loaded.values().any(|e| e.texture.id == texture.id && e.opaque);
+        let opaque = tex_opaque && draw.radius <= 0.0 && win_r <= 0.0 && draw.tint.a == 255 && p.opacity >= 0.999;
         unsafe {
             ffi::BeginShaderMode(shader.shader);
             if opaque {
@@ -1054,14 +1066,23 @@ mod tests {
             width: 2,
             height: 2,
             format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
+            opaque: true,
         };
         let stamp = (1_700_000_000, 123, 4096);
         write_cached_rgba(&dir, &key, stamp, &prepared);
         let hit = read_cached_rgba(&dir, &key, stamp).expect("disk cache hit");
         assert_eq!((hit.width, hit.height), (2, 2));
         assert_eq!(hit.pixels, prepared.pixels);
+        assert!(hit.opaque);
         assert!(read_cached_rgba(&dir, &key, (1_700_000_001, 123, 4096)).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pixels_opaque_detects_transparent_pixels() {
+        assert!(pixels_opaque(&[10, 20, 30, 255, 40, 50, 60, 255]));
+        assert!(!pixels_opaque(&[10, 20, 30, 255, 40, 50, 60, 254]));
+        assert!(!pixels_opaque(&[]));
     }
 
     #[test]

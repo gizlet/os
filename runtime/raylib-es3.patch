@@ -298,42 +298,7 @@ patch only adds the calls into them.
      {
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to get EGL config count: 0x%x", eglGetError());
          return -1;
-@@ -1492,7 +1575,33 @@
- 
-     if (!found)
-     {
--        TRACELOG(LOG_WARNING, "DISPLAY: Failed to find a suitable EGL config");
-+        EGLint totalConfigs = 0;
-+        eglGetConfigs(platform.device, NULL, 0, &totalConfigs);
-+        const char *apis = eglQueryString(platform.device, EGL_CLIENT_APIS);
-+        const char *vendor = eglQueryString(platform.device, EGL_VENDOR);
-+        TRACELOG(LOG_WARNING, "DISPLAY: Failed to find a suitable EGL config (total=%d matched=%d apis='%s' vendor='%s')",
-+            totalConfigs, matchingNumConfigs, apis ? apis : "", vendor ? vendor : "");
-+        if (totalConfigs > 0)
-+        {
-+            EGLConfig sample[8];
-+            EGLint got = 0;
-+            if (eglGetConfigs(platform.device, sample, 8, &got))
-+            {
-+                for (EGLint i = 0; i < got; i++)
-+                {
-+                    EGLint vid = 0, rt = 0, st = 0, r = 0, g = 0, b = 0, a = 0, d = 0;
-+                    eglGetConfigAttrib(platform.device, sample[i], EGL_NATIVE_VISUAL_ID, &vid);
-+                    eglGetConfigAttrib(platform.device, sample[i], EGL_RENDERABLE_TYPE, &rt);
-+                    eglGetConfigAttrib(platform.device, sample[i], EGL_SURFACE_TYPE, &st);
-+                    eglGetConfigAttrib(platform.device, sample[i], EGL_RED_SIZE, &r);
-+                    eglGetConfigAttrib(platform.device, sample[i], EGL_GREEN_SIZE, &g);
-+                    eglGetConfigAttrib(platform.device, sample[i], EGL_BLUE_SIZE, &b);
-+                    eglGetConfigAttrib(platform.device, sample[i], EGL_ALPHA_SIZE, &a);
-+                    eglGetConfigAttrib(platform.device, sample[i], EGL_DEPTH_SIZE, &d);
-+                    TRACELOG(LOG_WARNING, "DISPLAY: EGL cfg[%d]: visual=0x%08x rt=0x%x st=0x%x rgba=%d/%d/%d/%d d=%d", i, vid, rt, st, r, g, b, a, d);
-+                }
-+            }
-+        }
-         return -1;
-     }
- 
-@@ -1621,9 +1730,17 @@
+@@ -1621,9 +1704,17 @@
      //----------------------------------------------------------------------------
  
  #if defined(SUPPORT_DRM_CACHE)
