@@ -28,6 +28,7 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, "/", "model") == "TRIMUI Brick Pro"
     gpu_compat = fdt(dtb, "/soc/gpu@1800000", "compatible", "s").split()
     assert "img,img-rogue" in gpu_compat, f"unexpected gpu compatible: {gpu_compat}"
+    assert fdt(dtb, "/soc/gpu@1800000", "assigned-clock-rates", "u") == "696000000"
     de_compat = fdt(dtb, "/display-engine", "compatible", "s").split()
     assert "allwinner,sun50i-a100-display-engine" in de_compat, f"unexpected de compatible: {de_compat}"
     dsi_compat = fdt(dtb, "/soc/dsi@6504000", "compatible", "s").split()
@@ -39,7 +40,7 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
     lines = _decode_panel_lines(dtb, fdt, panel)
     assert lines == [
-        "G size=81,61 delays=20,20,120,20,20 format=rgb888 lanes=4 flags=0xa05",
+        "G size=81,61 delays=20,120,120,20,20 format=rgb888 lanes=4 flags=0xa05",
         "M clock=57000 horizontal=1024,120,10,30 vertical=768,21,4,7 default=1",
     ], lines
 
@@ -184,9 +185,9 @@ def check(dtb, fdt, check_device_tree):
             ["/vibrator", "compatible", "gpio-vibrator"],
         ],
         "links": [
-            ["/display-engine", "allwinner,pipelines", "/soc/mixer@6100000"],
-            ["/soc/mixer@6100000/ports/port@1/endpoint", "remote-endpoint", "/soc/tcon-top@6510000/ports/port@0/endpoint"],
-            ["/soc/tcon-top@6510000/ports/port@0/endpoint", "remote-endpoint", "/soc/mixer@6100000/ports/port@1/endpoint"],
+            ["/display-engine", "allwinner,pipelines", "/soc/bus@6000000/mixer@100000"],
+            ["/soc/bus@6000000/mixer@100000/ports/port@1/endpoint", "remote-endpoint", "/soc/tcon-top@6510000/ports/port@0/endpoint"],
+            ["/soc/tcon-top@6510000/ports/port@0/endpoint", "remote-endpoint", "/soc/bus@6000000/mixer@100000/ports/port@1/endpoint"],
             ["/soc/tcon-top@6510000/ports/port@1/endpoint@0", "remote-endpoint", "/soc/lcd-controller@6511000/ports/port@0/endpoint@0"],
             ["/soc/lcd-controller@6511000/ports/port@0/endpoint@0", "remote-endpoint", "/soc/tcon-top@6510000/ports/port@1/endpoint@0"],
             ["/soc/lcd-controller@6511000/ports/port@1/endpoint@1", "remote-endpoint", "/soc/dsi@6504000/port/endpoint"],

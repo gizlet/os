@@ -62,6 +62,9 @@ filegroup(
         "kernel/0009-cpufreq-sun50i-add-a133p-speedbin.patch",
         "kernel/0010-drm-imagination-a100-gpu-dfs.patch",
         "kernel/0011-drm-imagination-support-spf-v1-macrotile.patch",
+        "kernel/0012-drm-imagination-add-system-sleep-pm-ops.patch",
+        "kernel/0013-drm-imagination-wait-in-flight-jobs-before-vm-unmap.patch",
+        "kernel/0014-clk-sunxi-ng-a100-gpu-set-rate-parent.patch",
     ],
 )
 
@@ -134,6 +137,7 @@ sunxi_mainline_uboot(
     patches = [
         "boot/0001-sunxi-a133-fix-lpddr3-init.patch",
         "boot/0002-sunxi-a133-bl31-in-dram.patch",
+        "boot/0003-sunxi-a133-dram-nsi-priorities.patch",
     ],
     script = "boot.scr",
     script_name = "Gizlet A133",

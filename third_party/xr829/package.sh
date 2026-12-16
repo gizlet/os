@@ -2481,6 +2481,193 @@ index 9506986..f04736b 100644
  	}
 EOF_XR829_PATCH
 
+# Park the non-freezable xradio_bh kthread and request MMC_PM_KEEP_POWER across
+# SDIO suspend/resume so s2idle resume does not deadlock in mmc_claim_host().
+# Adapted from leow149/trimui-a133-mainline-port patch 0088 (GPL-2.0,
+# Signed-off-by: leow149 <leow149@lucidmail.xyz>).
+patch --batch -p1 -d "$work" <<'EOF_XR829_SUSPEND_PATCH'
+diff --git a/bh.c b/bh.c
+index 592fad2..65c4f0e 100644
+--- a/bh.c
++++ b/bh.c
+@@ -26,13 +26,6 @@
+ #define PIGGYBACK_CTRL_REG	(2)
+ #define EFFECTIVE_BUF_SIZE	(MAX_SZ_RD_WR_BUFFERS - PIGGYBACK_CTRL_REG)
+ 
+-/* Suspend state privates */
+-enum xradio_bh_pm_state {
+-	XRADIO_BH_RESUMED = 0,
+-	XRADIO_BH_SUSPEND,
+-	XRADIO_BH_SUSPENDED,
+-	XRADIO_BH_RESUME,
+-};
+ typedef int (*xradio_wsm_handler)(struct xradio_common *hw_priv, u8 *data, size_t size);
+ 
+ #ifdef MCAST_FWDING
+@@ -805,7 +798,16 @@ static int xradio_bh(void *arg)
+ 			  //}
+ 			  //continue;
+ 			  //}
+-		} else if (suspend) {
++		} else if (suspend == XRADIO_BH_RESUME) {
++			/*
++			 * Resume requested before this thread parked (the park
++			 * timed out): there is nothing to undo, just report
++			 * that the thread runs, or later parks would be skipped.
++			 */
++			atomic_cmpxchg(&hw_priv->bh_suspend, XRADIO_BH_RESUME,
++				       XRADIO_BH_RESUMED);
++			wake_up(&hw_priv->bh_evt_wq);
++		} else if (suspend == XRADIO_BH_SUSPEND) {
+ 			dev_dbg(hw_priv->pdev, "Host suspend request.\n");
+ 			/* Check powersave setting again. */
+ 			if (hw_priv->powersave_enabled) {
+@@ -815,8 +817,14 @@ static int xradio_bh(void *arg)
+ 				hw_priv->device_can_sleep = true;
+ 			}
+ 
+-			/* bh thread go to suspend. */
+-			atomic_set(&hw_priv->bh_suspend, XRADIO_BH_SUSPENDED);
++			/*
++			 * bh thread go to suspend, unless the request was
++			 * withdrawn meanwhile (the park timed out and resume
++			 * was requested): then handle that on the next loop.
++			 */
++			if (atomic_cmpxchg(&hw_priv->bh_suspend, XRADIO_BH_SUSPEND,
++					   XRADIO_BH_SUSPENDED) != XRADIO_BH_SUSPEND)
++				continue;
+ 			wake_up(&hw_priv->bh_evt_wq);
+ 			status = wait_event_interruptible(hw_priv->bh_wq,
+ 					XRADIO_BH_RESUME == atomic_read(&hw_priv->bh_suspend));
+@@ -827,12 +835,16 @@ static int xradio_bh(void *arg)
+ 				break;
+ 			}
+ 			dev_dbg(hw_priv->pdev, "Host resume.\n");
+-			atomic_set(&hw_priv->bh_suspend, XRADIO_BH_RESUMED);
++			atomic_cmpxchg(&hw_priv->bh_suspend, XRADIO_BH_RESUME,
++				       XRADIO_BH_RESUMED);
+ 			wake_up(&hw_priv->bh_evt_wq);
+ 		}
+ 	} /* for (;;)*/
+ 
+ 	dev_err(hw_priv->pdev, "bh thread exiting\n");
++	/* Nothing services the chip any more: let waiters and suspend know. */
++	hw_priv->bh_error = 1;
++	wake_up(&hw_priv->bh_evt_wq);
+ 
+ 	return 0;
+ }
+diff --git a/bh.h b/bh.h
+index ca9187e..c9e016f 100644
+--- a/bh.h
++++ b/bh.h
+@@ -18,6 +18,14 @@
+ 
+ #define SDIO_BLOCK_SIZE (528)
+ 
++/* bh thread suspend states (hw_priv->bh_suspend) */
++enum xradio_bh_pm_state {
++	XRADIO_BH_RESUMED = 0,
++	XRADIO_BH_SUSPEND,
++	XRADIO_BH_SUSPENDED,
++	XRADIO_BH_RESUME,
++};
++
+ int xradio_register_bh(struct xradio_common *hw_priv);
+ void xradio_unregister_bh(struct xradio_common *hw_priv);
+ void xradio_irq_handler(struct xradio_common *hw_priv);
+diff --git a/sdio.c b/sdio.c
+index 47177ae..4313342 100644
+--- a/sdio.c
++++ b/sdio.c
+@@ -21,6 +21,7 @@
+ #include "xradio.h"
+ #include "sdio.h"
+ #include "main.h"
++#include "bh.h"
+ 
+ /* sdio vendor id and device id*/
+ #define SDIO_VENDOR_ID_XRADIO 0x0020
+@@ -248,18 +249,60 @@ static void sdio_remove(struct sdio_func *func)
+ 
+ static int sdio_suspend(struct device *dev)
+ {
+-	int ret = 0;
+-	/*
+ 	struct sdio_func *func = dev_to_sdio_func(dev);
++	struct xradio_common *hw_priv = sdio_get_drvdata(func);
++	int ret;
++
++	/*
++	 * The bh thread is not freezable and polls the chip over SDIO every
++	 * HZ/30. Park it before the MMC card/host suspend, otherwise it ends up
++	 * owning the host across suspend and mmc_sdio_resume() blocks forever
++	 * in mmc_claim_host(). With WoWLAN, mac80211's suspend
++	 * (xradio_wow_suspend()) has parked it already and its resume
++	 * releases it: only undo what we did here.
++	 */
++	/* A resume still being taken over by the bh thread: let it finish. */
++	if (hw_priv && atomic_read(&hw_priv->bh_suspend) == XRADIO_BH_RESUME &&
++	    !wait_event_timeout(hw_priv->bh_evt_wq, hw_priv->bh_error ||
++				atomic_read(&hw_priv->bh_suspend) ==
++				XRADIO_BH_RESUMED, HZ)) {
++		dev_err(dev, "bh thread did not resume, cannot park it\n");
++		return -EBUSY;
++	}
++
++	if (hw_priv && !hw_priv->bh_error &&
++	    atomic_read(&hw_priv->bh_suspend) == XRADIO_BH_RESUMED) {
++		ret = xradio_bh_suspend(hw_priv);
++		if (ret && !hw_priv->bh_error) {
++			dev_err(dev, "bh thread did not park for suspend: %d\n",
++				ret);
++			xradio_bh_resume(hw_priv);
++			return -EBUSY;
++		}
++		hw_priv->bh_parked_by_sdio = !ret;
++	}
++
++	/* Keep the chip (and its firmware) powered across suspend. */
+ 	ret = sdio_set_host_pm_flags(func, MMC_PM_KEEP_POWER);
+-	if (ret)
+-		sbus_printk(XRADIO_DBG_ERROR, "set MMC_PM_KEEP_POWER error\n");
+-	*/
++	if (ret) {
++		dev_err(dev, "set MMC_PM_KEEP_POWER failed: %d\n", ret);
++		if (hw_priv && hw_priv->bh_parked_by_sdio) {
++			hw_priv->bh_parked_by_sdio = false;
++			xradio_bh_resume(hw_priv);
++		}
++	}
+ 	return ret;
+ }
+ 
+ static int sdio_resume(struct device *dev)
+ {
++	struct xradio_common *hw_priv = sdio_get_drvdata(dev_to_sdio_func(dev));
++
++	if (hw_priv && hw_priv->bh_parked_by_sdio) {
++		hw_priv->bh_parked_by_sdio = false;
++		if (xradio_bh_resume(hw_priv))
++			dev_warn(dev, "bh thread did not resume\n");
++	}
+ 	return 0;
+ }
+ 
+diff --git a/xradio.h b/xradio.h
+index f04736b..9a3c8ec 100644
+--- a/xradio.h
++++ b/xradio.h
+@@ -230,6 +230,7 @@ struct xradio_common {
+ 	atomic_t			bh_tx;
+ 	atomic_t			bh_term;
+ 	atomic_t			bh_suspend;
++	bool				bh_parked_by_sdio; /* sdio_suspend() parked bh */
+ 	struct task_struct		*bh_thread;
+ 	int				bh_error;
+ 	wait_queue_head_t		bh_wq;
+EOF_XR829_SUSPEND_PATCH
+
 make -s -j"$jobs" M="$work" modules
 
 modules="$root/usr/lib/modules/$release/extra"

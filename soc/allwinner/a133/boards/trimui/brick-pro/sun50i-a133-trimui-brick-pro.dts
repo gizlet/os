@@ -505,6 +505,12 @@
 		interrupts = <GIC_SPI 97 IRQ_TYPE_LEVEL_HIGH>;
 		clocks = <&ccu CLK_GPU>, <&ccu CLK_BUS_GPU>;
 		clock-names = "core", "sys";
+		/*
+		 * Stock Brick Pro runs the GE8300 at 702 MHz on 0.9 V vdd-gpu;
+		 * pll-gpu steps in 24 MHz increments, giving 696 MHz.
+		 */
+		assigned-clocks = <&ccu CLK_GPU>;
+		assigned-clock-rates = <696000000>;
 		resets = <&ccu RST_BUS_GPU>;
 		power-domains = <&gpu_ppu>;
 		status = "okay";
