@@ -539,6 +539,8 @@ pub struct Storefront {
     pub cols: Vec<usize>,
     /// The tab shown: L and R go through them.
     pub tab: usize,
+    /// The tab asked for before the lists are read, as `store/updates` asks: shown once they are.
+    pub wanted_tab: Option<RowKind>,
     /// Selected platform filter under the Store's Games tab.
     pub games_platform: PlatformFilter,
     /// Selected platform filter under the Store's Apps tab.
@@ -700,6 +702,7 @@ impl Storefront {
             rows: Vec::new(),
             cols: Vec::new(),
             tab: 0,
+            wanted_tab: None,
             games_platform: PlatformFilter::All,
             apps_platform: PlatformFilter::All,
             bar_focused: false,
@@ -1077,6 +1080,8 @@ impl Storefront {
     pub fn enter(&mut self, now: f64) {
         self.clock = now;
         self.browsing = true;
+        // A tab asked for on an earlier visit is not this one's.
+        self.wanted_tab = None;
         self.refresh_origins_async();
         if now - self.account_asked >= HOME_FRESH {
             self.check_account(now);
@@ -1573,7 +1578,7 @@ impl Storefront {
     fn rebuild(&mut self) {
         let before: Vec<(RowKind, Option<String>, usize)> =
             self.rows.iter().zip(&self.cols).map(|(row, &col)| (row.kind, row.card(col).map(|g| g.repo.clone()), col)).collect();
-        let shown = self.rows.get(self.tab).map(|r| r.kind);
+        let shown = self.wanted_tab.or_else(|| self.rows.get(self.tab).map(|r| r.kind));
         let updates: Vec<Summary> = self.updates.iter().filter(|u| u.has_update()).map(update_card).collect();
         self.rows = match self.home.ready() {
             Some(home) => RowKind::ALL.iter().map(|&kind| {
@@ -1612,10 +1617,25 @@ impl Storefront {
             }
         }
         self.tab = shown.and_then(|kind| self.rows.iter().position(|r| r.kind == kind)).unwrap_or(0);
+        if self.wanted_tab.is_some_and(|kind| self.rows.iter().any(|r| r.kind == kind)) {
+            self.wanted_tab = None;
+        }
         if !self.shown().is_some_and(|row| row.kind.has_platforms()) {
             self.bar_focused = false;
         }
         self.want_shown();
+    }
+
+    /// Shows `kind`'s tab: now when the lists are read, else as soon as they are, whatever tab the
+    /// Store showed before.
+    pub fn show_tab(&mut self, kind: RowKind) {
+        self.wanted_tab = Some(kind);
+        if !self.rows.is_empty() {
+            self.rebuild();
+        }
+        if self.shown().is_some_and(|row| row.kind.uses_catalog()) {
+            self.ensure_active_catalog(false);
+        }
     }
 
     /// Collects the artwork URLs needed for the currently visible Store view
@@ -2341,6 +2361,26 @@ mod tests {
         assert!(store.rows.is_empty());
         assert!(!store.home_pending);
         assert_eq!(store.queue[0].id, "dev.fixture.app");
+    }
+
+    #[test]
+    fn a_tab_asked_for_before_the_lists_are_read_shows_once_they_are() {
+        let mut s = front();
+        assert!(s.rows.is_empty());
+        s.show_tab(RowKind::Updates);
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!([{ "repo": "h", "id": "dev.h", "name": "H", "category": "game" }])).unwrap());
+        s.rebuild();
+        assert_eq!(s.shown().unwrap().kind, RowKind::Updates, "Updates, not Featured, once the lists arrive");
+        assert_eq!(s.wanted_tab, None);
+        // Where the person goes after that stays, through the next rebuild.
+        s.move_home(Action::L, STORE_COLUMNS);
+        s.rebuild();
+        assert_eq!(s.shown().unwrap().kind, RowKind::Services);
+        // Asked for with the lists read: at once.
+        s.show_tab(RowKind::Updates);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Updates);
+        s.show_tab(RowKind::Featured);
+        assert_eq!(s.tab, 0);
     }
 
     #[test]

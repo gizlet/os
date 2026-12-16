@@ -178,6 +178,23 @@ pub struct Grant {
     /// The version whose permissions the person last looked at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewed_version: Option<String>,
+    /// What the versions looked at declared, sorted: the permissions the person decided on,
+    /// granted or left off, so an update asks only about what it adds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewed: Vec<String>,
+}
+
+impl Grant {
+    /// The person looked at `version`'s permissions, `declared`.
+    fn looked_at(&mut self, version: &str, declared: &[Permission]) {
+        self.reviewed_version = Some(version.to_string());
+        for permission in declared {
+            if !self.reviewed.iter().any(|p| p == permission.id()) {
+                self.reviewed.push(permission.id().to_string());
+            }
+        }
+        self.reviewed.sort();
+    }
 }
 
 /// What a profile granted, app by app.
@@ -244,47 +261,52 @@ impl Grants {
         self.apps.get(id).map_or_else(BTreeSet::new, |g| parse_all(&g.granted).into_iter().collect())
     }
 
-    /// Grants or takes back `permission` for `id`; the person looked at `version`'s permissions.
-    pub fn set(&mut self, id: &str, permission: Permission, on: bool, version: &str) {
+    /// Grants or takes back `permission` for `id`; the person looked at `version`'s permissions,
+    /// `declared`.
+    pub fn set(&mut self, id: &str, permission: Permission, on: bool, version: &str, declared: &[Permission]) {
         let grant = self.apps.entry(id.to_string()).or_default();
         grant.granted.retain(|p| p != permission.id());
         if on {
             grant.granted.push(permission.id().to_string());
             grant.granted.sort();
         }
-        grant.reviewed_version = Some(version.to_string());
+        grant.looked_at(version, declared);
     }
 
-    /// Grants `id` exactly `permissions` and marks `version` as looked at.
-    pub fn set_all(&mut self, id: &str, permissions: &BTreeSet<Permission>, version: &str) {
+    /// Grants `id` exactly `permissions` and marks `version`'s, `declared`, as looked at.
+    pub fn set_all(&mut self, id: &str, permissions: &BTreeSet<Permission>, version: &str, declared: &[Permission]) {
         let grant = self.apps.entry(id.to_string()).or_default();
         grant.granted = permissions.iter().map(|p| p.id().to_string()).collect();
         grant.granted.sort();
-        grant.reviewed_version = Some(version.to_string());
+        grant.looked_at(version, declared);
     }
 
-    /// The person looked at `version`'s permissions of `id` without changing them.
-    pub fn review(&mut self, id: &str, version: &str) {
-        self.apps.entry(id.to_string()).or_default().reviewed_version = Some(version.to_string());
+    /// The person looked at `version`'s permissions of `id`, `declared`, without changing them.
+    pub fn review(&mut self, id: &str, version: &str, declared: &[Permission]) {
+        self.apps.entry(id.to_string()).or_default().looked_at(version, declared);
     }
 
     /// What `id`'s `version` declares that is still to be decided on: declared, not granted,
-    /// and the person has not looked at this version's permissions yet.
+    /// and in no version the person looked at, as one an update adds. A permission the person
+    /// left off stays decided.
     pub fn unreviewed(&self, id: &str, declared: &[Permission], version: &str) -> Vec<Permission> {
         let grant = self.apps.get(id);
         if grant.and_then(|g| g.reviewed_version.as_deref()) == Some(version) {
             return Vec::new();
         }
         let granted = self.granted(id);
-        declared.iter().copied().filter(|p| !granted.contains(p)).collect()
+        let reviewed = |p: &Permission| grant.is_some_and(|g| g.reviewed.iter().any(|r| r == p.id()));
+        declared.iter().copied().filter(|p| !granted.contains(p) && !reviewed(p)).collect()
     }
 
-    /// Takes back what `id` no longer declares; true when anything changed.
+    /// Takes back what `id` no longer declares, and forgets it was decided on, so a later
+    /// version that brings it back asks again; true when anything changed.
     pub fn reconcile(&mut self, id: &str, declared: &[String]) -> bool {
         let Some(grant) = self.apps.get_mut(id) else { return false };
-        let before = grant.granted.len();
+        let before = (grant.granted.len(), grant.reviewed.len());
         grant.granted.retain(|p| declared.iter().any(|d| d == p));
-        grant.granted.len() != before
+        grant.reviewed.retain(|p| declared.iter().any(|d| d == p));
+        (grant.granted.len(), grant.reviewed.len()) != before
     }
 
     /// Forgets `id`; true when it had an entry.
@@ -499,10 +521,10 @@ mod tests {
         let path = Grants::path(&dir);
         assert_eq!(Grants::load(&path), Grants::default());
         let mut grants = Grants::default();
-        grants.set("io.gizlet.arcade-hall", AppsRead, true, "0.2.0");
-        grants.set("io.gizlet.arcade-hall", StatusRead, true, "0.2.0");
-        grants.set("io.gizlet.arcade-hall", StatusRead, false, "0.2.0");
-        grants.set("io.gizlet.arcade-hall", AppsLaunch, true, "0.2.0");
+        grants.set("io.gizlet.arcade-hall", AppsRead, true, "0.2.0", &[AppsRead, StatusRead, AppsLaunch]);
+        grants.set("io.gizlet.arcade-hall", StatusRead, true, "0.2.0", &[AppsRead, StatusRead, AppsLaunch]);
+        grants.set("io.gizlet.arcade-hall", StatusRead, false, "0.2.0", &[AppsRead, StatusRead, AppsLaunch]);
+        grants.set("io.gizlet.arcade-hall", AppsLaunch, true, "0.2.0", &[AppsRead, StatusRead, AppsLaunch]);
         grants.save(&path).unwrap();
         #[cfg(unix)]
         {
@@ -529,7 +551,7 @@ mod tests {
     fn an_update_keeps_what_it_still_declares_and_new_permissions_start_off() {
         let mut grants = Grants::default();
         let id = "io.gizlet.pocket-files";
-        grants.set_all(id, &set(&[FsExternal, SavesManage]), "1.0.4");
+        grants.set_all(id, &set(&[FsExternal, SavesManage]), "1.0.4", &[FsExternal, SavesManage]);
         assert!(grants.unreviewed(id, &[FsExternal, SavesManage], "1.0.4").is_empty());
         // 1.1.0 drops saves.manage and adds packages.manage.
         let declared = vec!["fs.external".to_string(), "packages.manage".to_string()];
@@ -537,14 +559,36 @@ mod tests {
         assert_eq!(grants.granted(id), set(&[FsExternal]), "what it no longer declares is taken back");
         assert_eq!(effective(&parse_all(&declared), &grants.granted(id), Mode::App, false), set(&[FsExternal]));
         assert_eq!(grants.unreviewed(id, &parse_all(&declared), "1.1.0"), vec![PackagesManage], "the new one waits for the person");
-        grants.review(id, "1.1.0");
+        grants.review(id, "1.1.0", &parse_all(&declared));
         assert!(grants.unreviewed(id, &parse_all(&declared), "1.1.0").is_empty());
-        // 1.2.0 brings saves.manage back: it starts off again.
+        // 1.2.0 brings saves.manage back: it starts off again, and is asked about again.
         let declared = vec!["fs.external".to_string(), "saves.manage".to_string()];
-        assert!(!grants.reconcile(id, &declared));
+        assert!(grants.reconcile(id, &declared), "packages.manage is no longer one it decided on");
+        assert_eq!(grants.unreviewed(id, &parse_all(&declared), "1.2.0"), vec![SavesManage]);
         assert_eq!(effective(&parse_all(&declared), &grants.granted(id), Mode::App, false), set(&[FsExternal]));
         assert_eq!(grants.count(id, &parse_all(&declared)), 1);
         assert!(grants.forget(id) && !grants.forget(id));
+    }
+
+    #[test]
+    fn an_update_asks_only_about_what_it_adds_not_what_was_left_off() {
+        let mut grants = Grants::default();
+        let id = "io.gizlet.pocket-files";
+        let declared = [FsExternal, SavesManage];
+        // At 1.0.4 the person grants fs.external and leaves saves.manage off.
+        grants.set(id, FsExternal, true, "1.0.4", &declared);
+        assert!(grants.unreviewed(id, &declared, "1.0.4").is_empty());
+        // 1.0.5 declares the same: nothing is new, saves.manage stays decided.
+        assert!(!grants.reconcile(id, &["fs.external".into(), "saves.manage".into()]));
+        assert!(grants.unreviewed(id, &declared, "1.0.5").is_empty(), "left off is not missed");
+        // 1.1.0 adds packages.manage: only that waits for the person.
+        assert_eq!(grants.unreviewed(id, &[FsExternal, SavesManage, PackagesManage], "1.1.0"), vec![PackagesManage]);
+        // A file from before the field: every permission not granted counts as new, as it did.
+        let mut old = Grants::default();
+        old.apps.insert(id.into(), Grant { granted: vec!["fs.external".into()], reviewed_version: Some("1.0.4".into()), reviewed: Vec::new() });
+        assert_eq!(old.unreviewed(id, &declared, "1.0.5"), vec![SavesManage]);
+        let text = serde_json::to_string(&grants).unwrap();
+        assert!(text.contains(r#""reviewed":["fs.external","saves.manage"]"#), "{text}");
     }
 
     #[test]
@@ -557,8 +601,8 @@ mod tests {
         for (profile, launcher) in [(&a, "io.gizlet.hall"), (&b, "io.gizlet.other")] {
             let dir = root.join("profiles").join(&profile.id);
             let mut grants = Grants::default();
-            grants.set("io.gizlet.hall", AppsRead, true, "1");
-            grants.set("io.gizlet.other", AppsRead, true, "1");
+            grants.set("io.gizlet.hall", AppsRead, true, "1", &[AppsRead]);
+            grants.set("io.gizlet.other", AppsRead, true, "1", &[AppsRead]);
             grants.save(&Grants::path(&dir)).unwrap();
             let settings = crate::settings::Settings { launcher: Some(launcher.into()), ..Default::default() };
             settings.save(&crate::settings::settings_path(&dir)).unwrap();
@@ -583,7 +627,7 @@ mod tests {
         assert!(!Grants::update(&path, |_| false).unwrap());
         assert!(!path.exists(), "nothing changed, nothing written");
         let granted = Grants::update(&path, |grants| {
-            grants.set("io.gizlet.hall", AppsRead, true, "1.0.0");
+            grants.set("io.gizlet.hall", AppsRead, true, "1.0.0", &[AppsRead]);
             true
         });
         assert!(granted.unwrap());
@@ -598,7 +642,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(150));
         assert!(!uninstall.is_finished(), "it waits for the lock");
         let mut grants = Grants::load(&path);
-        grants.set("io.gizlet.player", StatusRead, true, "2.0.0");
+        grants.set("io.gizlet.player", StatusRead, true, "2.0.0", &[StatusRead]);
         grants.save(&path).unwrap();
         drop(held);
         assert!(uninstall.join().unwrap());

@@ -128,7 +128,11 @@ impl App {
                 self.power_dialog();
                 dialog = self.dialog.is_some();
             }
-            SystemTarget::Store | SystemTarget::StoreUpdates => self.open_store(),
+            SystemTarget::Store => self.open_store(),
+            SystemTarget::StoreUpdates => {
+                self.open_store();
+                self.store.show_tab(crate::storefront::RowKind::Updates);
+            }
             SystemTarget::StoreSearch => {
                 self.open_store();
                 self.store_search_keyboard();
@@ -243,7 +247,7 @@ impl App {
                     let kids = self.kids;
                     self.change_grants(move |grants| {
                         if let Some(granted) = launcher_grants(grants, &package, kids) {
-                            grants.set_all(package.id(), &granted, &package.manifest.version);
+                            grants.set_all(package.id(), &granted, &package.manifest.version, &declared(&package));
                         }
                     });
                 }
@@ -279,7 +283,7 @@ impl App {
             if let Some(package) = package {
                 Grants::update(&Grants::path(&dir), |grants| match launcher_grants(grants, &package, kids) {
                     Some(granted) => {
-                        grants.set_all(package.id(), &granted, &package.manifest.version);
+                        grants.set_all(package.id(), &granted, &package.manifest.version, &declared(&package));
                         true
                     }
                     None => false,
@@ -380,8 +384,8 @@ impl App {
                     return;
                 }
                 let on = !self.grants.granted(id).contains(&permission);
-                let (id, version) = (id.clone(), package.manifest.version.clone());
-                self.change_grants(move |grants| grants.set(&id, permission, on, &version));
+                let (id, version, all) = (id.clone(), package.manifest.version.clone(), declared(&package));
+                self.change_grants(move |grants| grants.set(&id, permission, on, &version, &all));
                 self.revision += 1;
             }
             ItemId::LauncherSet(id) => {
@@ -455,10 +459,14 @@ mod tests {
     }
 
     fn install(prefix: &Path, id: &str, permissions: &[&str]) {
+        install_at(prefix, id, "0.2.0", permissions);
+    }
+
+    fn install_at(prefix: &Path, id: &str, version: &str, permissions: &[&str]) {
         let dir = prefix.join("device/packages/apps").join(id);
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = serde_json::json!({
-            "schema": 3, "kind": "app", "id": id, "name": "Arcade Hall", "version": "0.2.0",
+            "schema": 3, "kind": "app", "id": id, "name": "Arcade Hall", "version": version,
             "target": apps::device_target(), "tier": "lite", "entry": "bin/hall", "permissions": permissions,
         });
         std::fs::write(dir.join(apps::MANIFEST), manifest.to_string()).unwrap();
@@ -504,6 +512,13 @@ mod tests {
         assert_eq!(app.pages, [Page::Home, Page::StoreDetail]);
         press(&mut app, Action::B);
         assert_eq!(app.take_handoff(), Some(launcher()));
+        // store/updates opens the Updates tab, once the lists are read if they are not yet.
+        let mut app = App::with_prefix(root.clone(), None);
+        app.open_for_launcher("store/updates", Some(launcher()));
+        assert_eq!(app.pages, [Page::Home, Page::Store]);
+        let updates = |app: &App| app.store.shown().map(|row| row.kind) == Some(crate::storefront::RowKind::Updates)
+            || (app.store.rows.is_empty() && app.store.wanted_tab == Some(crate::storefront::RowKind::Updates));
+        assert!(updates(&app));
         let mut app = App::with_prefix(root.clone(), None);
         app.open_for_launcher("shell", Some(launcher()));
         assert_eq!(app.pages, [Page::Home], "not a page here");
@@ -563,6 +578,35 @@ mod tests {
         assert!(app.launcher_dock_caption().contains("Arcade Hall"));
         app.enter_profile_launcher();
         assert_eq!(app.take_handoff(), Some(launcher()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_update_points_out_only_new_permissions_and_a_switch_keeps_the_focus() {
+        let root = prefix("review");
+        install(&root, HALL, &["apps.read", "saves.manage"]);
+        let mut app = App::with_prefix(root.clone(), None);
+        // At 0.2.0 the person grants apps.read and leaves saves.manage off.
+        app.activate_launcher_item(&ItemId::Permission(HALL.into(), "apps.read"));
+        app.flush_writes();
+        let new = T::PermissionsNew.get(app.lang()).to_string();
+        let notice = |app: &App| app.app_items().iter().any(|item| item.label == new);
+        // 0.3.0 asks for the same: nothing to point out.
+        install_at(&root, HALL, "0.3.0", &["apps.read", "saves.manage"]);
+        let mut app = App::with_prefix(root.clone(), None);
+        app.open_details(HALL.into(), apps::Kind::App);
+        assert!(!notice(&app), "what was left off is not new");
+        // 0.4.0 adds packages.manage: the notice shows above the switches until one answers it.
+        install_at(&root, HALL, "0.4.0", &["apps.read", "saves.manage", "packages.manage"]);
+        let mut app = App::with_prefix(root.clone(), None);
+        app.open_details(HALL.into(), apps::Kind::App);
+        assert!(notice(&app));
+        let saves = ItemId::Permission(HALL.into(), "saves.manage");
+        app.focus.item = app.app_items().iter().position(|item| item.id == saves).unwrap();
+        press(&mut app, Action::A);
+        assert!(!notice(&app), "answered");
+        assert_eq!(app.app_items()[app.focus.item].id, saves, "the focus stays on the switch pressed");
+        assert!(app.grants.granted(HALL).contains(&Permission::SavesManage));
         let _ = std::fs::remove_dir_all(root);
     }
 

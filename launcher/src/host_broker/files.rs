@@ -11,7 +11,7 @@ use super::{code, Backend, Ctx, Error, Volume};
 use crate::confirm::{Action, HostAnswer, InstallRequest};
 use crate::remote::fs::{self as rfs, FsError, FsKind};
 use serde_json::{json, Value};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -205,7 +205,7 @@ fn tree_size(dir: RawFd, dev: u64, depth: usize) -> io::Result<(u64, u64, u64)> 
 }
 
 /// Copies the regular file `name` in `from` to `to_name` in `to`, made anew.
-fn copy_file(from: RawFd, name: &OsString, to: RawFd, to_name: &str) -> io::Result<()> {
+fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr) -> io::Result<()> {
     let source = rfs::open_at(from, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
     let mut source = File::from(source);
     let mut dest = rfs::create_new_at(to, to_name)?;
@@ -217,8 +217,9 @@ fn copy_file(from: RawFd, name: &OsString, to: RawFd, to_name: &str) -> io::Resu
     copied
 }
 
-/// Copies the folder `from` into the new folder `to_name` in `to`, links and other filesystems left out.
-fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &str, depth: usize) -> io::Result<()> {
+/// Copies the folder `from` into the new folder `to_name` in `to`, links and other filesystems
+/// left out. Names are kept as they are, UTF-8 or not, so nothing in it is left behind.
+fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &OsStr, depth: usize) -> io::Result<()> {
     if depth > 64 {
         return Err(io::Error::other("folders nested too deep"));
     }
@@ -226,15 +227,28 @@ fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &str, depth: usize) -> i
     let made = rfs::open_at(to, to_name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
     for name in rfs::names_raw(from)? {
         let Ok(stat) = rfs::stat_at(from, &name) else { continue };
-        let Some(text) = name.to_str() else { continue };
         if stat.file {
-            copy_file(from, &name, made.as_raw_fd(), text)?;
+            copy_file(from, &name, made.as_raw_fd(), &name)?;
         } else if stat.dir && stat.dev == dev {
             let sub = rfs::open_at(from, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-            copy_tree(sub.as_raw_fd(), dev, made.as_raw_fd(), text, depth + 1)?;
+            copy_tree(sub.as_raw_fd(), dev, made.as_raw_fd(), &name, depth + 1)?;
         }
     }
     Ok(())
+}
+
+/// Writes the names in the folder `dir`, and in every folder in it, to disk.
+fn sync_tree(dir: RawFd, depth: usize) -> io::Result<()> {
+    if depth > 64 {
+        return Err(io::Error::other("folders nested too deep"));
+    }
+    for name in rfs::names_raw(dir)? {
+        if rfs::stat_at(dir, &name).is_ok_and(|stat| stat.dir) {
+            let sub = rfs::open_at(dir, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+            sync_tree(sub.as_raw_fd(), depth + 1)?;
+        }
+    }
+    rfs::sync(dir)
 }
 
 /// A name for work in progress in a folder, unique to this process and call; `ls` hides it.
@@ -380,9 +394,9 @@ pub fn transfer(volumes: &[Volume], id: &str, from: &str, to: &str, overwrite: b
     let name = OsString::from(from_name);
     let copied = if source.dir {
         let sub = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, from))?;
-        copy_tree(sub.as_raw_fd(), start.dev, to_dir.as_raw_fd(), &staged, 0)
+        copy_tree(sub.as_raw_fd(), start.dev, to_dir.as_raw_fd(), OsStr::new(&staged), 0)
     } else {
-        copy_file(from_dir.as_raw_fd(), &name, to_dir.as_raw_fd(), &staged)
+        copy_file(from_dir.as_raw_fd(), &name, to_dir.as_raw_fd(), OsStr::new(&staged))
     };
     if let Err(error) = copied {
         let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
@@ -756,6 +770,8 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
                 files += 1;
             }
         }
+        // The folders' names on disk too, before the backup takes the saves' place.
+        sync_tree(root.as_raw_fd(), 0)?;
         Ok::<u64, io::Error>(files)
     })();
     let files = match unpacked {
@@ -765,20 +781,36 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
             return Err(Error::invalid(format!("the backup cannot be restored: {error}")));
         }
     };
-    // The saves as they were go only once the backup is unpacked whole.
-    let old = temp_name("old");
-    let had = rfs::stat_at(start.fd.as_raw_fd(), &name).is_ok();
-    if had {
-        rfs::rename_at(start.fd.as_raw_fd(), &name, &old).map_err(|e| io_error(e, &name))?;
-    }
-    if let Err(error) = rfs::rename_at(start.fd.as_raw_fd(), &staging, &name) {
+    // The saves as they were go only once the backup is unpacked whole and on disk, and the two
+    // trade places in one step where the filesystem can, as ext4, which holds the saves: a power
+    // cut leaves the app one set of saves or the other, never none.
+    let dir = start.fd.as_raw_fd();
+    let had = rfs::stat_at(dir, &name).is_ok();
+    let swapped = had && rfs::exchange_at(dir, &staging, &name).map_err(|e| io_error(e, &name))?;
+    let replaced = if swapped {
+        // The staging name holds the old saves now.
+        Some(staging)
+    } else {
+        let old = temp_name("old");
         if had {
-            let _ = rfs::rename_at(start.fd.as_raw_fd(), &old, &name);
+            rfs::rename_at(dir, &name, &old).map_err(|e| io_error(e, &name))?;
         }
-        return Err(io_error(error, &name));
-    }
-    if had {
-        let _ = rfs::remove(start.fd.as_raw_fd(), &old);
+        if let Err(error) = rfs::rename_at(dir, &staging, &name) {
+            if had {
+                let _ = rfs::rename_at(dir, &old, &name);
+            }
+            return Err(io_error(error, &name));
+        }
+        had.then_some(old)
+    };
+    match rfs::sync(dir) {
+        // What the saves were goes once what replaced them is on disk.
+        Ok(()) => {
+            if let Some(replaced) = replaced {
+                let _ = rfs::remove(dir, &replaced);
+            }
+        }
+        Err(error) => eprintln!("gizlet: {id}'s restored saves may not be on disk yet ({error}); the old ones stay beside them"),
     }
     if let Err(error) = crate::layout::fix_tree(&path, &crate::layout::Rule::private(uid)) {
         eprintln!("gizlet: cannot give {id}'s restored saves to its user: {error}");

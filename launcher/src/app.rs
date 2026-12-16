@@ -5707,7 +5707,16 @@ impl App {
                 }
                 Action::A => {
                     if let Some(item) = items.get(self.focus.item).filter(|item| item.id != ItemId::None) {
+                        let (page, at) = (self.page(), self.focus.item);
                         self.activate(item);
+                        // What A changed can take a row above away, as the first switch on an
+                        // app's page answers the notice of new permissions: the focus stays on
+                        // the row pressed, unless A went elsewhere.
+                        if self.page() == page && self.focus.item == at {
+                            if let Some(index) = self.detail_items().iter().position(|i| i.id == item.id) {
+                                self.focus.item = index;
+                            }
+                        }
                     }
                     return;
                 }

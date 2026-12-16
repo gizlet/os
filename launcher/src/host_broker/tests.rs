@@ -236,6 +236,29 @@ fn a_backup_holds_everything_or_fails() {
 }
 
 #[test]
+fn a_folder_copy_keeps_names_that_are_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = temp("bytes");
+    let backend = mock(&root);
+    let files = ctx(&root, Mode::App, false, &[Permission::FsExternal]);
+    let tf2 = root.join("tf2");
+    fs::create_dir_all(tf2.join("saves/sub")).unwrap();
+    // Latin-1 "café.sav", as an old card or a Windows tool may have written it.
+    let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.sav");
+    if let Err(error) = fs::write(tf2.join("saves/sub").join(odd), b"progress") {
+        // APFS, on a Mac, takes UTF-8 names only; the card's filesystems take any.
+        eprintln!("skipped: this filesystem refuses the name ({error})");
+        let _ = fs::remove_dir_all(root);
+        return;
+    }
+    fs::write(tf2.join("saves/plain.sav"), b"plain").unwrap();
+    ok(call(&files, &backend, "fs.external.copy", &json!({ "volume": "tf2", "from": "saves", "to": "copy" })));
+    assert_eq!(fs::read(tf2.join("copy/sub").join(odd)).unwrap(), b"progress", "nothing left behind");
+    assert_eq!(fs::read(tf2.join("copy/plain.sav")).unwrap(), b"plain");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn an_overwrite_keeps_what_it_replaces_until_it_is_done() {
     use std::os::unix::fs::PermissionsExt;
     let root = temp("overwrite");
