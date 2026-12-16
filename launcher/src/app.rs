@@ -1690,8 +1690,13 @@ pub struct App {
     handoff: Option<gizlet_launcher::handoff::Target>,
     /// A page opened for the profile's launcher (`--open`), which hands the screen back when left.
     opened_for: Option<launcher::OpenedFor>,
+    /// A page asked for with `--open` that waits for what it shows.
+    pending_open: Option<launcher::PendingOpen>,
     /// A launcher was just chosen for the current profile: it takes the screen once home.
     launcher_chosen: bool,
+    /// The profile's launcher, which takes the screen once a computer's changes to it are made
+    /// and the person is home (`App::await_launcher`).
+    awaited_launcher: Option<String>,
     /// What the current profile grants apps.
     grants: gizlet_launcher::permissions::Grants,
     /// The launchers of other profiles changed here, until their files are read again.
@@ -2033,7 +2038,9 @@ impl App {
             leave: false,
             handoff: None,
             opened_for: None,
+            pending_open: None,
             launcher_chosen: false,
+            awaited_launcher: None,
             grants,
             profile_launchers: Default::default(),
             launching: None,
@@ -3127,7 +3134,9 @@ impl App {
         if !was_welcome && self.page() != Page::Welcome {
             self.hear(&before, input);
         }
-        // Leaving a page opened for the profile's launcher hands the screen back to it.
+        // A page the profile's launcher asked for opens once what it shows has come; leaving it
+        // hands the screen back.
+        self.open_pending();
         self.check_launcher_return();
         let keep = keep && !self.leave;
         #[cfg(unix)]

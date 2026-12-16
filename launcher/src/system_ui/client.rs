@@ -108,6 +108,9 @@ pub struct Watch {
     pub now: NowPlaying,
     /// When `now` arrived, for advancing positions.
     pub received: Instant,
+    /// The service has sent its state since connecting: until then, nothing playing may only
+    /// mean not heard yet.
+    heard: bool,
     kids: Option<bool>,
     /// A fake watch: what it is sent changes `now` here, as the service would.
     fake: bool,
@@ -134,6 +137,7 @@ impl Watch {
             retry_at: Instant::now(),
             now: NowPlaying::default(),
             received: Instant::now(),
+            heard: false,
             kids: None,
             fake: false,
             next: None,
@@ -144,7 +148,12 @@ impl Watch {
     /// A watch that shows NOW and never connects, for working on the pages on
     /// a computer. Commands, volumes and closing change NOW as the service would.
     pub fn fake(now: NowPlaying) -> Self {
-        Self { retry_at: Instant::now() + Duration::from_secs(3600 * 24 * 365), now, fake: true, ..Self::new() }
+        Self { retry_at: Instant::now() + Duration::from_secs(3600 * 24 * 365), now, heard: true, fake: true, ..Self::new() }
+    }
+
+    /// Whether the service has said what plays since this watch connected.
+    pub fn heard(&self) -> bool {
+        self.heard
     }
 
     /// The latest lines a fake watch was sent, oldest first; always empty for a real one.
@@ -212,6 +221,7 @@ impl Watch {
                                 changed |= state != self.now;
                                 self.now = state;
                                 self.received = Instant::now();
+                                self.heard = true;
                             }
                         }
                     }
@@ -362,6 +372,7 @@ impl Watch {
 
     fn disconnect(&mut self) {
         self.stream = None;
+        self.heard = false;
         self.retry_at = Instant::now() + Duration::from_secs(1);
     }
 

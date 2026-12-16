@@ -144,11 +144,14 @@ fn main() {
         }
     }
     // The profile's own launcher gets the screen before the display opens, so the built-in home
-    // never flashes; while a system update is on trial, only once it is confirmed healthy.
+    // never flashes; while a system update is on trial, only once it is confirmed healthy; and
+    // while a computer's changes to it wait to be made (`gizlet inbox apply`, beside this
+    // Launcher at boot), only once they are: while it runs, they would wait for another boot.
     let auto = if KMS { handoff::auto_launcher(&apps::prefix(), &handoff::Paths::system(), builtin.stay_home, builtin.open.is_some()) } else { None };
     let on_trial = KMS && std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok();
+    let inbox_holds = auto.as_deref().is_some_and(|id| gizlet_launcher::inbox::holds(&apps::prefix(), id));
     let mut boot_splash = boot_splash;
-    if let (Some(id), false) = (&auto, on_trial) {
+    if let (Some(id), false, false) = (&auto, on_trial, inbox_holds) {
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         restore_device_levels_once();
         if let Some(splash) = boot_splash.take() {
@@ -167,7 +170,10 @@ fn main() {
     let pid_file = KMS.then(|| std::fs::write(apps::LAUNCHER_PID, format!("{}\n", std::process::id())).is_ok());
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     restore_device_levels_once();
-    run(release, boot_splash, builtin, auto.filter(|_| on_trial));
+    if inbox_holds {
+        println!("Gizlet launcher: the profile's launcher waits for the changes a computer left for it");
+    }
+    run(release, boot_splash, builtin, auto.clone().filter(|_| on_trial), auto.filter(|_| inbox_holds && !on_trial));
     if pid_file == Some(true) {
         let _ = std::fs::remove_file(apps::LAUNCHER_PID);
     }
@@ -290,8 +296,9 @@ fn seed(app: &app::App) -> Vec<String> {
 }
 
 /// `builtin`: what the session asked for. `after_confirm`: the profile's launcher, which gets the
-/// screen once the system update on trial is confirmed.
-fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArgs, mut after_confirm: Option<String>) {
+/// screen once the system update on trial is confirmed. `after_inbox`: the profile's launcher,
+/// which gets it once a computer's changes to it are made. Either way, once the person is home.
+fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArgs, mut after_confirm: Option<String>, after_inbox: Option<String>) {
     let mut frame_log = frame_log::FrameLog::from_env();
     let mut app = app::App::new(release);
     let mut ui = ui::Ui::default();
@@ -308,6 +315,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     if let Some(page) = &builtin.open {
         let return_to = if KMS { handoff::Paths::system().read_state().return_to } else { None };
         app.open_for_launcher(page, return_to);
+    }
+    if let Some(id) = after_inbox {
+        app.await_launcher(id);
     }
     if let Some(id) = &builtin.crash_banner {
         app.launcher_crashed(id);
@@ -445,9 +455,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 Ok(true) => {
                     ota_confirm_rx = None;
                     app.refresh_installed_ota();
-                    // The update is healthy: now the profile's launcher may have the screen.
+                    // The update is healthy: now the profile's launcher may have the screen,
+                    // once a computer's changes to it are made too.
                     if let Some(id) = after_confirm.take() {
-                        app.hand_off(Target::Launcher { id, mode: LauncherMode::Launcher });
+                        app.await_launcher(id);
                     }
                 }
                 Ok(false) => {

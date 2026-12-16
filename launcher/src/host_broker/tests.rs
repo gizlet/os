@@ -584,6 +584,11 @@ fn the_cli_reads_like_the_socket() {
     let parse = |line: &str| parse_command(&line.split_whitespace().map(String::from).collect::<Vec<_>>());
     assert_eq!(parse("apps --json").unwrap(), ("apps.list", json!({})));
     assert_eq!(parse("launch io.gizlet.overeaten -- --level 2").unwrap(), ("apps.launch", json!({ "id": GAME, "args": ["--level", "2"] })));
+    // After `--`, every word is the app's, `--json` too; before it, `--json` is the host's.
+    assert_eq!(parse("launch io.gizlet.overeaten --json -- --json --level 2").unwrap(), ("apps.launch", json!({ "id": GAME, "args": ["--json", "--level", "2"] })));
+    let words = |line: &str| line.split_whitespace().map(String::from).collect::<Vec<_>>();
+    assert!(json_only(&words("launch a --json -- --level 2")));
+    assert!(!json_only(&words("launch a -- --json")), "the app's --json is not the host's");
     assert_eq!(parse("volume set 65").unwrap(), ("device.set_volume", json!({ "percent": 65 })));
     assert_eq!(parse("volume mute on").unwrap(), ("device.set_muted", json!({ "muted": true })));
     assert_eq!(parse("media io.gizlet.live seek 83.5").unwrap(), ("media.command", json!({ "id": "io.gizlet.live", "command": "seek", "arg": 83.5 })));

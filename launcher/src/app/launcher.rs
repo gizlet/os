@@ -23,6 +23,19 @@ pub struct OpenedFor {
     launcher: Option<String>,
 }
 
+/// A page asked for with `--open` that shows what has not come yet as the Launcher starts: the
+/// power menu the device's actions, Now Playing what plays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingOpen {
+    page: SystemTarget,
+    return_to: Option<Target>,
+    /// When it was asked for, in `App::time`.
+    asked: f64,
+}
+
+/// How long such a page waits for what it shows; then it opens with what there is.
+const OPEN_WAIT_SECONDS: f64 = 5.0;
+
 /// What the person sees a permission called.
 pub fn permission_title(permission: Permission) -> T {
     match permission {
@@ -109,14 +122,47 @@ impl App {
     }
 
     /// Opens what `--open TARGET` names over home, for `return_to` to get the screen back once the
-    /// person leaves it. A page kids mode does not offer is not opened.
+    /// person leaves it. The power menu and Now Playing first wait for what they show, which the
+    /// first frames bring. With nothing to show (a page kids mode does not offer, an app no longer
+    /// here, nothing playing), `return_to` has the screen back at once.
     pub fn open_for_launcher(&mut self, target: &str, return_to: Option<Target>) {
-        let Some(page) = SystemTarget::parse(target) else { return };
-        if self.kids && !page.kids_allowed() {
+        let Some(page) = SystemTarget::parse(target).filter(|page| !self.kids || page.kids_allowed()) else {
+            if let Some(back) = return_to {
+                self.hand_off(back);
+            }
+            return;
+        };
+        if self.awaits_state(&page) {
+            self.pending_open = Some(PendingOpen { page, return_to, asked: self.time });
+        } else {
+            self.open_page_for_launcher(&page, return_to);
+        }
+    }
+
+    /// Whether `page` shows what has not come yet.
+    fn awaits_state(&self, page: &SystemTarget) -> bool {
+        match page {
+            SystemTarget::Power => self.snapshot.is_none(),
+            SystemTarget::NowPlaying => !self.now_playing_heard(),
+            _ => false,
+        }
+    }
+
+    /// Each frame: opens the page that waited for what it shows once that has come, or once it
+    /// has waited [`OPEN_WAIT_SECONDS`].
+    pub(super) fn open_pending(&mut self) {
+        let Some(pending) = &self.pending_open else { return };
+        if self.awaits_state(&pending.page) && self.time - pending.asked < OPEN_WAIT_SECONDS {
             return;
         }
+        if let Some(PendingOpen { page, return_to, .. }) = self.pending_open.take() {
+            self.open_page_for_launcher(&page, return_to);
+        }
+    }
+
+    fn open_page_for_launcher(&mut self, page: &SystemTarget, return_to: Option<Target>) {
         let (mut settings_content, mut dialog) = (false, false);
-        match &page {
+        match page {
             SystemTarget::Home => return,
             SystemTarget::Services => self.open_services(),
             SystemTarget::ServiceDetail(id) => self.open_service(id.clone()),
@@ -154,14 +200,19 @@ impl App {
                 settings_content = true;
             }
             SystemTarget::Settings(Some(key)) => {
-                let Some(category) = Category::ALL.into_iter().find(|c| c.key() == *key) else { return };
-                self.open_settings_category(category);
-                settings_content = true;
+                if let Some(category) = Category::ALL.into_iter().find(|c| c.key() == *key) {
+                    self.open_settings_category(category);
+                    settings_content = true;
+                }
             }
         }
-        if let Some(return_to) = return_to.filter(|_| dialog || self.pages.len() > 1) {
+        let Some(return_to) = return_to else { return };
+        if dialog || self.pages.len() > 1 {
             let launcher = self.settings.launcher.clone();
             self.opened_for = Some(OpenedFor { depth: self.pages.len(), settings_content, dialog, return_to, launcher });
+        } else {
+            // Nothing opened: the launcher has the screen back, not the person left on this home.
+            self.hand_off(return_to);
         }
     }
 
@@ -177,7 +228,7 @@ impl App {
     }
 
     /// After each frame's input: hands the screen back to the launcher that opened a page here
-    /// once the person leaves it, or to a launcher just chosen once they are back home.
+    /// once the person leaves it, or to a launcher just chosen or awaited once they are back home.
     pub(super) fn check_launcher_return(&mut self) {
         if self.leave {
             return;
@@ -207,9 +258,37 @@ impl App {
             return;
         }
         let home = if self.kids { Page::Kids } else { Page::Home };
-        if self.launcher_chosen && self.pages.as_slice() == [home] && self.dialog.is_none() && self.keyboard.is_none() {
+        if self.pages.as_slice() != [home] || self.dialog.is_some() || self.keyboard.is_some() {
+            return;
+        }
+        if self.launcher_chosen {
             self.launcher_chosen = false;
             self.enter_profile_launcher();
+        } else {
+            self.enter_awaited_launcher();
+        }
+    }
+
+    /// The profile's launcher `id` takes the screen from this Launcher, started in its place, once
+    /// the person is home and the computer's changes to it are made: `gizlet inbox apply` makes
+    /// them beside this Launcher at boot, and while `id` runs they would wait for another boot.
+    pub fn await_launcher(&mut self, id: String) {
+        self.awaited_launcher = Some(id);
+    }
+
+    fn enter_awaited_launcher(&mut self) {
+        let Some(id) = self.awaited_launcher.as_deref() else { return };
+        if self.inbox.state.as_ref().is_none_or(|state| state.holds(id)) {
+            return;
+        }
+        let Some(id) = self.awaited_launcher.take() else { return };
+        // Chosen away from meanwhile, or removed by the computer: the built-in keeps the screen.
+        if self.settings.launcher.as_deref() != Some(id.as_str()) {
+            return;
+        }
+        match handoff::launchable(&self.prefix, &id) {
+            Ok(()) => self.hand_off(Target::Launcher { id, mode: LauncherMode::Launcher }),
+            Err(error) => eprintln!("Gizlet launcher: the profile's launcher {id} cannot start ({error}); staying on the built-in one"),
         }
     }
 
@@ -514,6 +593,147 @@ mod tests {
         }
     }
 
+    /// An App as it starts, before the device's first snapshot, whose system worker sends none.
+    fn starting(root: &Path) -> (App, std::sync::mpsc::Receiver<crate::system::Request>) {
+        let mut app = App::with_prefix(root.to_path_buf(), None);
+        let (system, requests) = crate::system::System::for_test();
+        app.system = system;
+        (app, requests)
+    }
+
+    fn snapshot(root: &Path, power: Vec<crate::system::PowerAction>) -> Option<crate::system::Snapshot> {
+        let mut snapshot = crate::system::probe(root.to_path_buf());
+        snapshot.power = power;
+        Some(snapshot)
+    }
+
+    #[test]
+    fn the_power_menu_asked_for_opens_once_the_device_says_what_it_offers() {
+        use crate::system::PowerAction;
+        let root = prefix("open-power");
+        let (mut app, _requests) = starting(&root);
+        app.open_for_launcher("power", Some(launcher()));
+        app.update(&Input::default(), 0.01);
+        assert!(app.dialog.is_none(), "no snapshot yet");
+        assert_eq!(app.take_handoff(), None, "it waits rather than handing the screen back");
+        app.snapshot = snapshot(&root, vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff]);
+        app.update(&Input::default(), 0.01);
+        assert_eq!(app.dialog.as_ref().map(|dialog| dialog.buttons.len()), Some(3), "the menu, with the device's actions");
+        press(&mut app, Action::B);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.take_handoff(), Some(launcher()), "closing it goes back to the launcher");
+
+        // A device that offers none: nothing opens, and the launcher has the screen back.
+        let (mut app, _requests) = starting(&root);
+        app.open_for_launcher("power", Some(launcher()));
+        app.snapshot = snapshot(&root, Vec::new());
+        app.update(&Input::default(), 0.01);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.take_handoff(), Some(launcher()));
+
+        // A snapshot that never comes: it gives up waiting, and hands the screen back.
+        let (mut app, _requests) = starting(&root);
+        app.open_for_launcher("power", Some(launcher()));
+        app.update(&Input::default(), 4.0);
+        assert_eq!(app.take_handoff(), None);
+        app.update(&Input::default(), 1.5);
+        assert_eq!(app.take_handoff(), Some(launcher()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn now_playing_asked_for_opens_once_the_service_says_what_plays() {
+        use crate::app::now_playing::NowPlayingUi;
+        use gizlet_launcher::system_ui::client::{fake_now_playing, NowPlaying, Watch};
+        let root = prefix("open-now-playing");
+        // As the Launcher starts, the service has yet to answer.
+        let mut app = App::with_prefix(root.clone(), None);
+        app.now_playing = NowPlayingUi::with(Watch::new());
+        app.open_for_launcher("now_playing", Some(launcher()));
+        app.update(&Input::default(), 0.01);
+        assert_eq!((app.page(), app.take_handoff()), (Page::Home, None), "it waits");
+        app.now_playing = NowPlayingUi::with(Watch::fake(fake_now_playing()));
+        app.update(&Input::default(), 0.01);
+        assert_eq!(app.page(), Page::NowPlaying, "what plays, once heard");
+        press(&mut app, Action::B);
+        assert_eq!(app.take_handoff(), Some(launcher()), "leaving it goes back to the launcher");
+
+        // The service says nothing plays: the launcher has the screen back at once.
+        let mut app = App::with_prefix(root.clone(), None);
+        app.now_playing = NowPlayingUi::with(Watch::fake(NowPlaying::default()));
+        app.open_for_launcher("now_playing", Some(launcher()));
+        assert_eq!((app.page(), app.take_handoff()), (Page::Home, Some(launcher())));
+
+        // The service never answers: the launcher has it back once the wait is over.
+        let mut app = App::with_prefix(root.clone(), None);
+        app.now_playing = NowPlayingUi::with(Watch::new());
+        app.open_for_launcher("now_playing", Some(launcher()));
+        app.update(&Input::default(), 4.0);
+        assert_eq!(app.take_handoff(), None);
+        app.update(&Input::default(), 1.5);
+        assert_eq!(app.take_handoff(), Some(launcher()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_page_with_nothing_to_show_hands_the_screen_straight_back() {
+        let root = prefix("open-nothing");
+        let mut app = App::with_prefix(root.clone(), None);
+        app.open_for_launcher("app_detail/io.gizlet.gone", Some(launcher()));
+        assert_eq!((app.page(), app.take_handoff()), (Page::Home, Some(launcher())), "an app no longer here");
+        let mut app = App::with_prefix(root.clone(), None);
+        app.open_for_launcher("home", Some(launcher()));
+        assert_eq!(app.take_handoff(), None, "home is where the person stays");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_launcher_a_computer_is_changing_takes_the_screen_once_the_change_is_made() {
+        use gizlet_launcher::inbox::{Change, Outcome, Pending, Plan, Results, State, Status};
+        let root = prefix("inbox-launcher");
+        install(&root, HALL, &["apps.read"]);
+        let mut app = App::with_prefix(root.clone(), None);
+        app.settings.launcher = Some(HALL.into());
+        // A computer left a change to it, which `gizlet inbox apply` makes beside this Launcher.
+        let plan = Plan { id: "p-hall".into(), from: String::new(), created: None, changes: vec![Change::AssetRemove { id: HALL.into(), name: "music".into() }] };
+        let results = |status: Option<Status>| Results {
+            schema: 1, plan: plan.id.clone(), from: String::new(), started: String::new(), finished: None,
+            results: status.into_iter().map(|status| Outcome {
+                op: "asset_remove".into(), id: Some(HALL.into()), asset: Some("music".into()), version: None, tag: None, status, code: None, message: None, at: String::new(),
+            }).collect(),
+        };
+        let inbox = |applying: bool, results: Option<Results>| {
+            Some(State { pending: Pending::Plan(plan.clone()), this_boot: results.is_some(), results, applying, names: Default::default() })
+        };
+        app.await_launcher(HALL.into());
+        app.check_launcher_return();
+        assert_eq!(app.take_handoff(), None, "the inbox not read yet");
+        app.inbox.state = inbox(false, None);
+        app.check_launcher_return();
+        assert_eq!(app.take_handoff(), None, "the apply at this boot not started yet");
+        app.inbox.state = inbox(true, Some(results(Some(Status::Deferred))));
+        app.check_launcher_return();
+        assert_eq!(app.take_handoff(), None, "applying, its change put off at an earlier boot");
+        // Made: it takes the screen once the person is home.
+        app.inbox.state = inbox(true, Some(results(Some(Status::Done))));
+        app.push(Page::Settings);
+        app.check_launcher_return();
+        assert_eq!(app.take_handoff(), None, "not while the person is busy here");
+        app.pages.truncate(1);
+        app.check_launcher_return();
+        assert_eq!(app.take_handoff(), Some(launcher()));
+
+        // Chosen away from meanwhile: the built-in keeps the screen.
+        let mut app = App::with_prefix(root.clone(), None);
+        app.await_launcher(HALL.into());
+        app.settings.launcher = None;
+        app.inbox.state = inbox(false, Some(results(Some(Status::Done))));
+        app.check_launcher_return();
+        assert_eq!(app.take_handoff(), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn a_settings_page_opened_for_a_launcher_hands_the_screen_back_when_left() {
         let root = prefix("open-settings");
@@ -579,9 +799,11 @@ mod tests {
         let mut app = App::with_prefix(root.clone(), None);
         app.open_for_launcher("shell", Some(launcher()));
         assert_eq!(app.pages, [Page::Home], "not a page here");
+        assert_eq!(app.take_handoff(), Some(launcher()), "so the launcher has the screen back");
         app.kids = true;
         app.open_for_launcher("store", Some(launcher()));
         assert_eq!(app.pages, [Page::Home], "kids mode opens no Store");
+        assert_eq!(app.take_handoff(), Some(launcher()));
         let _ = std::fs::remove_dir_all(root);
     }
 

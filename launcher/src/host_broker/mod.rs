@@ -888,9 +888,21 @@ impl Ctx {
     }
 }
 
+/// How many of `gizlet host ARGS` are its own: those before `--`. What follows is an app's
+/// arguments, passed on as they are, `--json` included.
+fn own_args(args: &[String]) -> usize {
+    args.iter().position(|a| a == "--").unwrap_or(args.len())
+}
+
+/// Whether `gizlet host ARGS` prints JSON alone: `--json` among its own arguments.
+fn json_only(args: &[String]) -> bool {
+    args[..own_args(args)].iter().any(|a| a == "--json")
+}
+
 /// What `gizlet host ARGS` asks: a method and its params.
 pub fn parse_command(args: &[String]) -> Result<(&'static str, Value), String> {
-    let words: Vec<&str> = args.iter().map(String::as_str).filter(|w| *w != "--json").collect();
+    let (own, forwarded) = args.split_at(own_args(args));
+    let words: Vec<&str> = own.iter().map(String::as_str).filter(|w| *w != "--json").chain(forwarded.iter().map(String::as_str)).collect();
     let number = |w: &str| w.parse::<u64>().map_err(|_| format!("{w} is not a number"));
     Ok(match words.as_slice() {
         ["hello"] => ("hello", Value::Null),
@@ -984,7 +996,7 @@ pub fn command(args: &[String]) -> i32 {
     if args.first().map(String::as_str) == Some("mock") {
         return mock::command(&args[1..]);
     }
-    let json_only = args.iter().any(|a| a == "--json");
+    let json_only = json_only(args);
     let (method, params) = match parse_command(args) {
         Ok(parsed) => parsed,
         Err(usage) => {
