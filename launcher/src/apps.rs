@@ -691,6 +691,13 @@ impl Manifest {
     /// covered by a `download = false` local slot (`kind = "file"` exact match or `kind = "dir"`
     /// prefix match, including `mount == ""`).
     pub fn entry_covered_by_local_slot(&self) -> bool {
+        self.entry_covered_by_deferred_slot(&BTreeSet::new())
+    }
+
+    /// True when this Schema 5 runner app (with no SquashFS `payload`) declares an `entry`
+    /// covered by either a `download = false` local slot or a hosted (`download = true`) slot
+    /// whose staging unpack was skipped via [`AssetSource::LocalBypass`].
+    pub fn entry_covered_by_deferred_slot(&self, local_bypassed: &BTreeSet<String>) -> bool {
         if self.schema() < 5
             || self.kind() != Kind::App
             || self.runner.is_none()
@@ -700,7 +707,7 @@ impl Manifest {
             return false;
         }
         self.assets.iter().any(|asset| {
-            !asset.download
+            (!asset.download || local_bypassed.contains(&asset.name))
                 && match asset.kind {
                     AssetKind::File => asset.mount == self.entry,
                     AssetKind::Dir => {
@@ -1482,9 +1489,15 @@ impl Library {
         self.device_dir().join("cache/apps").join(id)
     }
 
+    /// Root folder for read-only unpacked `.zip` single-ROM caches (`root 0711`),
+    /// kept strictly under root-owned ancestors (outside app-owned `XDG_CACHE_HOME`).
+    pub fn rom_cache_root(&self) -> PathBuf {
+        self.device_dir().join("rom-cache")
+    }
+
     /// Read-only unpacked `.zip` single-ROM cache for `id` (`root 0755/0644`).
     pub fn rom_cache_dir(&self, id: &str) -> PathBuf {
-        self.cache_dir(id).join("rom-cache")
+        self.rom_cache_root().join(id)
     }
 
     /// Root folder for locally imported unpacked archives (`root 0711`), outside `<pkg_dir>`.
@@ -2386,6 +2399,7 @@ impl Library {
             .filter(|app| app.manifest.kind() == manifest.kind())
             .map(|app| app.manifest);
 
+        let mut local_bypassed: BTreeSet<String> = BTreeSet::new();
         for (declared, provided) in matched_assets {
             match &provided.source {
                 AssetSource::File(path) => {
@@ -2421,7 +2435,20 @@ impl Library {
                     )?;
                 }
                 AssetSource::LocalBypass => {
-                    // Satisfied by an existing local binding / index cache hit; nothing to unpack.
+                    // Satisfied by an existing local binding / index cache hit; reserve its
+                    // mountpoint against code/hosted packs and allow runner `entry` inside it.
+                    if !declared.mount.is_empty() {
+                        register_path(
+                            &mut unpacked.occupied,
+                            &mut unpacked.occupied_ancestors,
+                            &declared.mount,
+                            declared.kind == AssetKind::Dir,
+                        )
+                        .map_err(|err| {
+                            InstallError::Message(format!("local bypass slot {:?}: {err}", declared.name))
+                        })?;
+                    }
+                    local_bypassed.insert(declared.name.clone());
                 }
             }
         }
@@ -2432,11 +2459,12 @@ impl Library {
         }
 
         // For Schema 4/5 runner apps without a SquashFS payload, `entry` may live in a mounted
-        // `.gzla` or (for Schema 5) in a `download = false` local slot (`kind = "file"` or `"dir"`).
+        // `.gzla` or (for Schema 5) in a `download = false` local slot or a `LocalBypass`-satisfied
+        // hosted slot (`kind = "file"` or `"dir"`).
         if manifest.kind() == Kind::App && manifest.runner.is_some() && manifest.payload.is_none() && !manifest.entry.is_empty() {
             let entry = staging.join(&manifest.entry);
             if !fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_file()) {
-                if !manifest.entry_covered_by_local_slot() {
+                if !manifest.entry_covered_by_deferred_slot(&local_bypassed) {
                     return Err(InstallError::Message(format!("{} has no entry file {:?}", package.display(), manifest.entry)));
                 }
             } else if let Some(problem) = loader_problem(&manifest, staging) {

@@ -11,6 +11,9 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum uncompressed size allowed for a single-ROM `.zip` inspection/extraction (64 MiB).
 pub const MAX_ZIP_ROM_BYTES: u64 = 64 * 1024 * 1024;
@@ -312,13 +315,203 @@ pub fn sha256_zip_entry(file: &mut File, entry: &ZipEntryInfo) -> Result<String,
     Ok(apps::hex(&hasher.finalize()))
 }
 
-/// Stream-extracts `entry` from `zip_path` to `dest_path` atomically, enforcing the 64 MiB
-/// decompressed byte cap, `O_NOFOLLOW` source open, and `0644` permissions (`root` when root).
-pub fn extract_zip_entry_to_file(
+#[cfg(unix)]
+fn is_single_component(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+#[cfg(unix)]
+fn verify_dir_fd(fd: libc::c_int, label: &str) -> Result<(), String> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(format!("fstat {label}: {}", io::Error::last_os_error()));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(format!("refusing non-directory {label}"));
+    }
+    if crate::accounts::is_root() && st.st_uid != 0 {
+        return Err(format!("refusing non-root directory {label} (uid {})", st.st_uid));
+    }
+    Ok(())
+}
+
+/// Opens (and creates when `create == true`) a chain of subdirectories below `base` using
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` + `mkdirat` + `openat`, verifying every
+/// component is a real directory (and root-owned when running as root).
+///
+/// Returns `Ok(None)` when `create == false` and any component does not exist.
+#[cfg(unix)]
+pub fn open_verified_dir_chain(
+    base: &Path,
+    subdirs: &[(&str, u32)],
+    create: bool,
+) -> Result<Option<std::os::fd::OwnedFd>, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    if create {
+        match fs::symlink_metadata(base) {
+            Ok(m) => {
+                if m.file_type().is_symlink() {
+                    return Err(format!("refusing symlink directory {}", base.display()));
+                }
+                if !m.file_type().is_dir() {
+                    return Err(format!("{} is not a directory", base.display()));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(base).map_err(|e| format!("{}: {e}", base.display()))?;
+            }
+            Err(e) => return Err(format!("{}: {e}", base.display())),
+        }
+    }
+
+    let base_c = CString::new(base.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid directory path {}", base.display()))?;
+    let base_fd = unsafe {
+        libc::open(
+            base_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if base_fd < 0 {
+        let err = io::Error::last_os_error();
+        if !create && err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(format!("{}: {err}", base.display()));
+    }
+    let mut cur = unsafe { OwnedFd::from_raw_fd(base_fd) };
+    verify_dir_fd(cur.as_raw_fd(), &base.display().to_string())?;
+
+    let mut display_path = base.to_path_buf();
+    for (name, mode) in subdirs {
+        if !is_single_component(name) {
+            return Err(format!("invalid directory component {name:?}"));
+        }
+        display_path.push(name);
+        let name_c = CString::new(*name).map_err(|_| format!("invalid directory component {name:?}"))?;
+        if create && unsafe { libc::mkdirat(cur.as_raw_fd(), name_c.as_ptr(), (*mode) as libc::mode_t) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(format!("{}: {err}", display_path.display()));
+            }
+        }
+        let child_fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                name_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if child_fd < 0 {
+            let err = io::Error::last_os_error();
+            if !create && err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(format!("{}: {err}", display_path.display()));
+        }
+        let child = unsafe { OwnedFd::from_raw_fd(child_fd) };
+        verify_dir_fd(child.as_raw_fd(), &display_path.display().to_string())?;
+        if create && unsafe { libc::fchmod(child.as_raw_fd(), (*mode) as libc::mode_t) } != 0 {
+            return Err(format!(
+                "chmod {}: {}",
+                display_path.display(),
+                io::Error::last_os_error()
+            ));
+        }
+        cur = child;
+    }
+
+    Ok(Some(cur))
+}
+
+/// Checks whether `file_name` inside verified `dir_fd` already exists as a safe, non-empty
+/// regular file (and root-owned, non-group/world-writable when running as root).
+/// Rejects symlinks, directories, or unsafe entries instead of following them.
+#[cfg(unix)]
+pub fn stat_cached_file_in_dir(dir_fd: libc::c_int, file_name: &str) -> Result<Option<u64>, String> {
+    use std::ffi::CString;
+
+    if !is_single_component(file_name) {
+        return Err(format!("invalid cache filename {file_name:?}"));
+    }
+    let name_c = CString::new(file_name).map_err(|_| format!("invalid cache filename {file_name:?}"))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir_fd, name_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(format!("fstatat {file_name}: {err}"));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!("refusing non-regular ROM cache entry {file_name:?}"));
+    }
+    if crate::accounts::is_root() && (st.st_uid != 0 || (st.st_mode & 0o022) != 0) {
+        return Err(format!("refusing unsafe ROM cache entry {file_name:?}"));
+    }
+    if st.st_size <= 0 {
+        return Ok(None);
+    }
+    Ok(Some(st.st_size as u64))
+}
+
+/// Prunes files inside verified `dir_fd` whose filename starts with `prefix` (except `keep`),
+/// using `fdopendir` + `unlinkat` so symlinks are never followed and only regular entries are removed.
+#[cfg(unix)]
+pub fn prune_dir_fd_by_prefix(dir_fd: libc::c_int, prefix: &str, keep: Option<&str>) {
+    use std::ffi::{CStr, CString};
+
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return;
+    }
+    let dp = unsafe { libc::fdopendir(dup_fd) };
+    if dp.is_null() {
+        unsafe { libc::close(dup_fd) };
+        return;
+    }
+    let mut to_unlink: Vec<CString> = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dp) };
+        if ent.is_null() {
+            break;
+        }
+        let raw = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let name = raw.to_string_lossy();
+        if name.starts_with(prefix) && keep != Some(name.as_ref()) {
+            if let Ok(c) = CString::new(raw.to_bytes()) {
+                to_unlink.push(c);
+            }
+        }
+    }
+    unsafe { libc::closedir(dp) };
+    for name_c in to_unlink {
+        unsafe {
+            libc::unlinkat(dir_fd, name_c.as_ptr(), 0);
+        }
+    }
+}
+
+/// Stream-extracts `entry` from `zip_path` into verified directory descriptor `dir_fd` under
+/// `final_name` using `openat(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)`,
+/// `fchown`/`fchmod`, and `renameat`, enforcing the 64 MiB decompressed cap and never following
+/// symlinks or removing an existing temporary filename before creation.
+#[cfg(unix)]
+pub fn extract_zip_entry_into_dir_fd(
     zip_path: &Path,
     entry: &ZipEntryInfo,
-    dest_path: &Path,
+    dir_fd: libc::c_int,
+    final_name: &str,
 ) -> Result<u64, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    if !is_single_component(final_name) {
+        return Err(format!("invalid destination filename {final_name:?}"));
+    }
     if entry.encrypted || entry.is_symlink || entry.is_dir {
         return Err("forbidden zip entry type".into());
     }
@@ -328,17 +521,48 @@ pub fn extract_zip_entry_to_file(
             entry.uncompressed
         ));
     }
+    verify_dir_fd(dir_fd, "ROM cache directory")?;
+
+    let final_c = CString::new(final_name).map_err(|_| format!("invalid filename {final_name:?}"))?;
+    let mut existing: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir_fd, final_c.as_ptr(), &mut existing, libc::AT_SYMLINK_NOFOLLOW) } == 0
+        && (existing.st_mode & libc::S_IFMT) != libc::S_IFREG
+    {
+        return Err(format!("refusing non-regular destination {final_name:?}"));
+    }
+
     let mut file = open_nofollow(zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
     seek_to_entry_data(&mut file, entry)?;
 
-    if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    // Exclusively create a brand-new temporary file inside `dir_fd` (never unlink-then-create).
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut opened: Option<(CString, File)> = None;
+    for attempt in 0u32..64 {
+        let tmp_name = format!(".rom-tmp-{pid}-{seq}-{attempt}");
+        let tmp_c = CString::new(tmp_name.as_str()).map_err(|_| "invalid temp filename".to_string())?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o644 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            opened = Some((tmp_c, unsafe { File::from_raw_fd(fd) }));
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EEXIST) {
+            continue;
+        }
+        return Err(format!("openat temp file {tmp_name}: {err}"));
     }
-    let tmp = dest_path.with_extension(format!("tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    let (tmp_c, mut out) =
+        opened.ok_or_else(|| "could not create exclusive temporary ROM cache file".to_string())?;
 
     let extract_res = (|| -> Result<u64, String> {
-        let mut out = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         let cap = entry.uncompressed.min(MAX_ZIP_ROM_BYTES);
         let data = (&mut file).take(entry.compressed);
         let mut reader: Box<dyn Read> = if entry.method == 8 {
@@ -359,28 +583,123 @@ pub fn extract_zip_entry_to_file(
             if total > MAX_ZIP_ROM_BYTES || total > entry.uncompressed {
                 return Err("zip bomb detected: decompressed bytes exceed limit".into());
             }
-            out.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("write ROM cache {final_name}: {e}"))?;
         }
         if total != entry.uncompressed {
             return Err("zip entry decompressed size mismatch".into());
         }
-        out.sync_all().map_err(|e| format!("{}: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            if crate::accounts::is_root() {
-                let _ = std::os::unix::fs::lchown(&tmp, Some(0), Some(0));
-            }
-            crate::accounts::set_mode(&tmp, 0o644).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        out.sync_all()
+            .map_err(|e| format!("fsync ROM cache {final_name}: {e}"))?;
+        let raw_fd = out.as_raw_fd();
+        if crate::accounts::is_root() && unsafe { libc::fchown(raw_fd, 0, 0) } != 0 {
+            return Err(format!("fchown ROM cache {final_name}: {}", io::Error::last_os_error()));
         }
-        fs::rename(&tmp, dest_path).map_err(|e| format!("{}: {e}", dest_path.display()))?;
-        let _ = crate::sync_parent_dir(dest_path);
+        if unsafe { libc::fchmod(raw_fd, 0o644 as libc::mode_t) } != 0 {
+            return Err(format!("fchmod ROM cache {final_name}: {}", io::Error::last_os_error()));
+        }
+        drop(out);
+        if unsafe { libc::renameat(dir_fd, tmp_c.as_ptr(), dir_fd, final_c.as_ptr()) } != 0 {
+            return Err(format!(
+                "renameat ROM cache {final_name}: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let _ = unsafe { libc::fsync(dir_fd) };
         Ok(total)
     })();
 
     if extract_res.is_err() {
-        let _ = fs::remove_file(&tmp);
+        unsafe {
+            libc::unlinkat(dir_fd, tmp_c.as_ptr(), 0);
+        }
     }
     extract_res
+}
+
+/// Stream-extracts `entry` from `zip_path` to `dest_path` atomically, enforcing the 64 MiB
+/// decompressed byte cap, `O_NOFOLLOW` source open, verified no-follow parent directory
+/// descriptor, exclusive temporary file creation, and `0644` permissions (`root` when root).
+pub fn extract_zip_entry_to_file(
+    zip_path: &Path,
+    entry: &ZipEntryInfo,
+    dest_path: &Path,
+) -> Result<u64, String> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let parent = dest_path
+            .parent()
+            .ok_or_else(|| format!("invalid destination path {}", dest_path.display()))?;
+        let final_name = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid destination filename {}", dest_path.display()))?;
+        let dir_fd = open_verified_dir_chain(parent, &[], true)?
+            .ok_or_else(|| format!("missing destination directory {}", parent.display()))?;
+        extract_zip_entry_into_dir_fd(zip_path, entry, dir_fd.as_raw_fd(), final_name)
+    }
+    #[cfg(not(unix))]
+    {
+        if entry.encrypted || entry.is_symlink || entry.is_dir {
+            return Err("forbidden zip entry type".into());
+        }
+        if entry.uncompressed == 0 || entry.uncompressed > MAX_ZIP_ROM_BYTES {
+            return Err(format!(
+                "zip entry size {} exceeds 64 MiB limit",
+                entry.uncompressed
+            ));
+        }
+        let mut file = open_nofollow(zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
+        seek_to_entry_data(&mut file, entry)?;
+
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dest_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let extract_res = (|| -> Result<u64, String> {
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            let cap = entry.uncompressed.min(MAX_ZIP_ROM_BYTES);
+            let data = (&mut file).take(entry.compressed);
+            let mut reader: Box<dyn Read> = if entry.method == 8 {
+                Box::new(flate2::read::DeflateDecoder::new(data).take(cap + 1))
+            } else if entry.method == 0 {
+                Box::new(data.take(cap + 1))
+            } else {
+                return Err(format!("unsupported compression method {}", entry.method));
+            };
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = reader.read(&mut buf).map_err(|e| format!("zip inflate error: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if total > MAX_ZIP_ROM_BYTES || total > entry.uncompressed {
+                    return Err("zip bomb detected: decompressed bytes exceed limit".into());
+                }
+                out.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            }
+            if total != entry.uncompressed {
+                return Err("zip entry decompressed size mismatch".into());
+            }
+            out.sync_all().map_err(|e| format!("{}: {e}", tmp.display()))?;
+            drop(out);
+            fs::rename(&tmp, dest_path).map_err(|e| format!("{}: {e}", dest_path.display()))?;
+            let _ = crate::sync_parent_dir(dest_path);
+            Ok(total)
+        })();
+        if extract_res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        extract_res
+    }
 }
 
 /// Safely unpacks a user-imported `.zip` or `.gzla` archive into `dest_dir` with `0755`/`0644`

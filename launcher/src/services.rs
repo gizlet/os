@@ -306,6 +306,74 @@ pub fn system_manager() -> Box<dyn Manager> {
     Box::new(Systemd::new())
 }
 
+/// One systemd `BindReadOnlyPaths=` directive for a service's bound local asset slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceBindMount {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    /// Optional slots prefix `BindReadOnlyPaths=` with `-` so an unplugged volume on
+    /// auto-restart does not fail the service unit.
+    pub optional: bool,
+}
+
+/// Privileged local-asset mount directives that systemd applies BEFORE dropping
+/// `CapabilityBoundingSet` (so the service daemon never needs `CAP_SYS_ADMIN`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceAssetMounts {
+    pub bind_ro: Vec<ServiceBindMount>,
+    /// True when the service declares or binds any local asset slot requiring pre-start preparation.
+    pub has_local_assets: bool,
+    /// True when the service uses a `mount == ""` local dir slot requiring `/run/gizlet-app-view/<id>`.
+    pub has_root_overlay: bool,
+}
+
+fn escape_systemd_bind_path(path: &Path) -> Result<(String, bool), String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 mount path {} cannot be written into a unit", path.display()))?;
+    if !text.starts_with('/') {
+        return Err(format!("relative mount path {text:?} cannot be written into a unit"));
+    }
+    if text.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("control characters in mount path {text:?} cannot be written into a unit"));
+    }
+    let mut escaped = String::with_capacity(text.len());
+    let mut needs_quote = false;
+    for ch in text.chars() {
+        match ch {
+            '\\' => {
+                escaped.push_str("\\\\");
+                needs_quote = true;
+            }
+            ':' => {
+                escaped.push_str("\\:");
+                needs_quote = true;
+            }
+            '"' => {
+                escaped.push_str("\\\"");
+                needs_quote = true;
+            }
+            c if c.is_whitespace() || c == '\'' => {
+                escaped.push(c);
+                needs_quote = true;
+            }
+            c => escaped.push(c),
+        }
+    }
+    Ok((escaped, needs_quote))
+}
+
+fn format_bind_ro_spec(bind: &ServiceBindMount) -> Result<String, String> {
+    let (src, q1) = escape_systemd_bind_path(&bind.source)?;
+    let (dst, q2) = escape_systemd_bind_path(&bind.target)?;
+    let prefix = if bind.optional { "-" } else { "" };
+    if q1 || q2 {
+        Ok(format!("\"{prefix}{src}:{dst}\""))
+    } else {
+        Ok(format!("{prefix}{src}:{dst}"))
+    }
+}
+
 /// The unit of the service `id`, which `cli` runs from the data root
 /// `prefix`. `device`: Gizlet OS, where a service needs the data partition
 /// and runs as its own user. The unit has no `User=`: systemd resolves it
@@ -315,6 +383,25 @@ pub fn system_manager() -> Box<dyn Manager> {
 /// holds the `capabilities` it declares that a service may have, and what
 /// that drop needs; it has no ambient capabilities until the drop.
 pub fn unit_file(id: &str, cli: &str, prefix: &str, device: bool, capabilities: &[String]) -> String {
+    unit_file_with_assets(id, cli, prefix, device, capabilities, &ServiceAssetMounts::default())
+        .expect("empty service asset mounts cannot fail")
+}
+
+/// Like [`unit_file`], also emitting systemd-managed read-only bind mounts
+/// (`BindReadOnlyPaths=`) and privileged pre-start/post-stop helpers
+/// (`ExecStartPre=+` / `ExecStopPost=+`) when the service uses local assets.
+///
+/// `CapabilityBoundingSet=` strictly excludes `CAP_SYS_ADMIN`: systemd executes
+/// `BindReadOnlyPaths=` as PID 1 before dropping the bounding set, and `+`
+/// lifecycle helpers run with full privileges outside the daemon boundary.
+pub fn unit_file_with_assets(
+    id: &str,
+    cli: &str,
+    prefix: &str,
+    device: bool,
+    capabilities: &[String],
+    assets: &ServiceAssetMounts,
+) -> Result<String, String> {
     let runtime = RUN_DIR.trim_start_matches("/run/");
     // On Gizlet OS a service needs the data partition, and stops before it at shutdown.
     let data = if device { "Requires=gizlet-data.service\nConditionPathExists=/run/gizlet-data.ready\n" } else { "" };
@@ -327,7 +414,19 @@ pub fn unit_file(id: &str, cli: &str, prefix: &str, device: bool, capabilities: 
     } else {
         String::new()
     };
-    format!(
+    let mut pre_post = String::new();
+    if assets.has_local_assets || assets.has_root_overlay || !assets.bind_ro.is_empty() {
+        pre_post.push_str(&format!("ExecStartPre=+{cli} service prepare-assets {id}\n"));
+    }
+    let mut stop_post = String::new();
+    if assets.has_root_overlay {
+        stop_post.push_str(&format!("ExecStopPost=+{cli} service cleanup-assets {id}\n"));
+    }
+    let mut bind_lines = String::new();
+    for bind in &assets.bind_ro {
+        bind_lines.push_str(&format!("BindReadOnlyPaths={}\n", format_bind_ro_spec(bind)?));
+    }
+    Ok(format!(
         "# Written by gizlet for the service {id}; `gizlet uninstall {id}` removes it.\n\
          [Unit]\n\
          Description=Gizlet service {id}\n\
@@ -338,9 +437,12 @@ pub fn unit_file(id: &str, cli: &str, prefix: &str, device: bool, capabilities: 
          \n\
          [Service]\n\
          Type=exec\n\
+         {pre_post}\
          ExecStart={cli} service exec {id}\n\
+         {stop_post}\
          Environment=GIZLET_PREFIX={prefix}\n\
          {bounding}\
+         {bind_lines}\
          Restart=on-failure\n\
          RestartSec=2\n\
          TimeoutStopSec=15\n\
@@ -352,7 +454,7 @@ pub fn unit_file(id: &str, cli: &str, prefix: &str, device: bool, capabilities: 
          StandardOutput=journal\n\
          StandardError=journal\n\
          SyslogIdentifier={id}\n"
-    )
+    ))
 }
 
 /// Characters a path may have to be written into a unit file as it is.
@@ -432,8 +534,75 @@ impl Library {
         self.run_dir().join(format!(".restart-{id}"))
     }
 
+    /// Computes systemd-managed read-only bind mounts and lifecycle hooks for an installed service.
+    pub fn service_asset_mounts(&self, package: &App) -> Result<ServiceAssetMounts, String> {
+        let mut out = ServiceAssetMounts::default();
+        if package.manifest.assets.is_empty() {
+            return Ok(out);
+        }
+        let mounted = crate::local_assets::MountedVolumes::detect();
+        let bindings = crate::local_assets::load_bindings(self.prefix());
+        let app_bindings = bindings.apps.get(package.id());
+        let slots = crate::local_assets::resolve_app_slots(self, package, &mounted);
+
+        for asset in &package.manifest.assets {
+            if asset.is_local_capable() {
+                out.has_local_assets = true;
+                if asset.mount.is_empty() {
+                    out.has_root_overlay = true;
+                }
+            }
+        }
+
+        for slot in slots {
+            match slot.status {
+                crate::local_assets::SlotStatus::Bound { path, zip_entry, .. } => {
+                    out.has_local_assets = true;
+                    if slot.mount.is_empty() {
+                        out.has_root_overlay = true;
+                        continue;
+                    }
+                    let raw_src = PathBuf::from(&path);
+                    let source = if let Some(entry_name) = zip_entry.as_deref() {
+                        crate::local_assets::validate_mount_source(&raw_src, apps::AssetKind::File)?;
+                        let b64 = app_bindings
+                            .and_then(|s| s.get(&slot.name))
+                            .and_then(|b| b.zip_entry_b64.as_deref());
+                        crate::local_assets::rom_cache_entry_path(
+                            self,
+                            package.id(),
+                            &slot.name,
+                            &raw_src,
+                            entry_name,
+                            b64,
+                        )?
+                        .0
+                    } else {
+                        crate::local_assets::validate_mount_source(&raw_src, slot.kind)?;
+                        raw_src
+                    };
+                    out.bind_ro.push(ServiceBindMount {
+                        source,
+                        target: package.dir.join(&slot.mount),
+                        optional: !slot.required,
+                    });
+                }
+                crate::local_assets::SlotStatus::Offline { .. } => {
+                    out.has_local_assets = true;
+                    if slot.mount.is_empty() {
+                        out.has_root_overlay = true;
+                    }
+                }
+                crate::local_assets::SlotStatus::Hosted { .. }
+                | crate::local_assets::SlotStatus::Missing
+                | crate::local_assets::SlotStatus::OptionalUninstalled => {}
+            }
+        }
+        Ok(out)
+    }
+
     /// The unit that runs the service: on Gizlet OS as its own user (see
-    /// [`unit_file`]), with the capabilities it declares and no others.
+    /// [`unit_file_with_assets`]), with the capabilities it declares and no others.
     pub fn unit_text(&self, id: &str) -> Result<String, String> {
         let cli = cli_path()?;
         let cli = unit_safe(&cli).ok_or_else(|| format!("{} cannot be written into a unit", cli.display()))?;
@@ -443,8 +612,28 @@ impl Library {
         if crate::accounts::enforced() {
             self.package_uid(id)?;
         }
-        let capabilities = self.find_service(id).map(|p| p.manifest.capabilities).unwrap_or_default();
-        Ok(unit_file(id, cli, prefix, cfg!(feature = "gizlet-os"), &capabilities))
+        let package = self.find_service(id).ok();
+        let capabilities = package.as_ref().map(|p| p.manifest.capabilities.clone()).unwrap_or_default();
+        let assets = match package.as_ref() {
+            Some(pkg) => self.service_asset_mounts(pkg)?,
+            None => ServiceAssetMounts::default(),
+        };
+        unit_file_with_assets(id, cli, prefix, cfg!(feature = "gizlet-os"), &capabilities, &assets)
+    }
+
+    /// Re-writes an installed service's systemd unit if the service manager is available and
+    /// this library owns the unit (called after local asset bindings change).
+    pub(crate) fn refresh_service_unit_if_available(&self, id: &str) {
+        if self.find_service(id).is_err() {
+            return;
+        }
+        if self.manager().available().is_err() {
+            return;
+        }
+        if self.manager().read_unit(&unit_name(id)).is_none() {
+            return;
+        }
+        let _ = self.register(id);
     }
 
     /// The prefix a written unit runs its service from.
@@ -998,9 +1187,54 @@ impl Library {
         }
     }
 
+    /// Privileged pre-start helper (`ExecStartPre=+gizlet service prepare-assets ID`):
+    /// runs outside the service daemon's `CapabilityBoundingSet` to verify required local slots,
+    /// populate `.zip` ROM caches under `device/rom-cache/<id>/`, pre-create bind target
+    /// placeholders for systemd's `BindReadOnlyPaths=`, and mount any `mount == ""` read-only
+    /// OverlayFS view at `/run/gizlet-app-view/<id>`.
+    pub fn prepare_service_assets(&self, id: &str) -> Result<(), String> {
+        if crate::accounts::enforced() && !crate::accounts::is_root() {
+            return Err(format!("prepare-assets for {id} must run as root"));
+        }
+        let package = self.find_service(id)?;
+        if package.manifest.assets.is_empty() {
+            return Ok(());
+        }
+        let mounted = crate::local_assets::MountedVolumes::detect();
+        let prepared = crate::local_assets::prepare_launch(self, &package, &mounted, false)
+            .map_err(|e| format!("cannot prepare assets for {id}: {e}"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(plan) = &prepared.mount_plan {
+            crate::local_assets::prepare_service_mount_plan(plan)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = prepared;
+        Ok(())
+    }
+
+    /// Privileged post-stop helper (`ExecStopPost=+gizlet service cleanup-assets ID`):
+    /// tears down `/run/gizlet-app-view/<id>` when a service used a `mount == ""` root overlay.
+    pub fn cleanup_service_assets(&self, id: &str) -> Result<(), String> {
+        if crate::accounts::enforced() && !crate::accounts::is_root() {
+            return Err(format!("cleanup-assets for {id} must run as root"));
+        }
+        if !apps::is_valid_id(id) {
+            return Err(format!("{id:?} is not a service ID"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            crate::local_assets::cleanup_service_overlay_view(id)?;
+        }
+        Ok(())
+    }
+
     /// Runs the service in this process, as its unit does: prepares its
     /// state and runtime folders and replaces this process with its entry,
     /// which keeps the service's running lock. Returns only on failure.
+    ///
+    /// Local asset mounts are NEVER performed here: systemd applies `BindReadOnlyPaths=`
+    /// as PID 1 and runs `ExecStartPre=+gizlet service prepare-assets` before entering
+    /// the daemon's restricted `CapabilityBoundingSet` (which excludes `CAP_SYS_ADMIN`).
     pub fn exec_service(&self, id: &str) -> String {
         let root = self.services_dir();
         if let Err(e) = self.find_service(id) {
@@ -1032,20 +1266,10 @@ impl Library {
         };
         if prepared_assets.effective_app_dir != package.dir {
             cmd.env("GIZLET_APP_DIR", &prepared_assets.effective_app_dir);
+            cmd.current_dir(&prepared_assets.effective_app_dir);
         }
         for (k, v) in &prepared_assets.envs {
             cmd.env(k, v);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(plan) = &prepared_assets.mount_plan {
-            if crate::accounts::is_root() {
-                if let Err(e) = crate::local_assets::apply_mount_plan(plan) {
-                    return format!("cannot mount local assets for {id}: {e}");
-                }
-                if let Some(view_dir) = &plan.overlay_view_dir {
-                    cmd.current_dir(view_dir);
-                }
-            }
         }
         // On Gizlet OS its unit starts this as root, bounded to the
         // capabilities it declares and those needed to become its user.
@@ -2085,5 +2309,125 @@ pub(crate) mod tests {
         assert_eq!(up.start_problem(), None);
         let left = UnitState { cgroup: "/system.slice/x.service".into(), ..clean };
         assert!(left.running(), "processes left in its control group still run");
+    }
+
+    #[test]
+    fn service_with_local_assets_uses_systemd_bind_mounts_without_cap_sys_admin() {
+        let caps = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let mounts = ServiceAssetMounts {
+            bind_ro: vec![
+                ServiceBindMount {
+                    source: PathBuf::from("/media/tf2/svc-data"),
+                    target: PathBuf::from("/data/device/packages/services/dev.example.clock/data"),
+                    optional: false,
+                },
+                ServiceBindMount {
+                    source: PathBuf::from("/media/tf2/My Data/rom:1.bin"),
+                    target: PathBuf::from("/data/device/packages/services/dev.example.clock/rom.bin"),
+                    optional: true,
+                },
+            ],
+            has_local_assets: true,
+            has_root_overlay: true,
+        };
+        let unit_text = unit_file_with_assets(
+            A,
+            "/usr/bin/gizlet",
+            "/data",
+            true,
+            &caps(&["CAP_SYS_ADMIN", "CAP_NET_BIND_SERVICE"]),
+            &mounts,
+        )
+        .unwrap();
+        let bounding: Vec<&str> = unit_text.lines().filter(|l| l.starts_with("CapabilityBoundingSet=")).collect();
+        assert_eq!(
+            bounding,
+            ["CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN"],
+            "service daemon must NEVER receive CAP_SYS_ADMIN:\n{unit_text}"
+        );
+        assert!(
+            unit_text.lines().any(|l| l == format!("ExecStartPre=+/usr/bin/gizlet service prepare-assets {A}")),
+            "expected privileged ExecStartPre in:\n{unit_text}"
+        );
+        assert!(
+            unit_text.lines().any(|l| l == format!("ExecStopPost=+/usr/bin/gizlet service cleanup-assets {A}")),
+            "expected privileged ExecStopPost for root overlay in:\n{unit_text}"
+        );
+        assert!(
+            unit_text.lines().any(|l| l == "BindReadOnlyPaths=/media/tf2/svc-data:/data/device/packages/services/dev.example.clock/data"),
+            "expected required BindReadOnlyPaths in:\n{unit_text}"
+        );
+        assert!(
+            unit_text.lines().any(|l| l == "BindReadOnlyPaths=\"-/media/tf2/My Data/rom\\:1.bin:/data/device/packages/services/dev.example.clock/rom.bin\""),
+            "expected escaped optional BindReadOnlyPaths in:\n{unit_text}"
+        );
+
+        // End-to-end: install a Schema 5 service with a bound local dir + optional slot, verify
+        // `unit_text` emits `BindReadOnlyPaths=` and `manual_bind` refreshes the registered unit.
+        let dir = temp("svc-local-assets");
+        let (lib, units) = library(&dir);
+        let svc_id = "dev.example.assetsvc";
+        let manifest = serde_json::json!({
+            "schema": 5,
+            "kind": "service",
+            "id": svc_id,
+            "name": "Asset Service",
+            "version": "1.0.0",
+            "runtime": 1,
+            "target": apps::device_target(),
+            "tier": "lite",
+            "entry": "bin/hello",
+            "settings": "bin/hello",
+            "assets": [
+                { "name": "models", "kind": "dir", "mount": "models", "download": false, "required": true },
+                { "name": "extra", "kind": "dir", "mount": "extra", "download": false, "required": false }
+            ]
+        });
+        let pkg_path = package(&dir, &manifest.to_string(), &[]);
+        lib.install(&pkg_path).unwrap();
+
+        // Before binding the required local slot, `prepare_service_assets` refuses cleanly.
+        assert!(lib.prepare_service_assets(svc_id).is_err(), "unbound required slot must block prepare-assets");
+
+        let tf2 = dir.join("tf2");
+        let models_dir = tf2.join("models-v1");
+        let extra_dir = tf2.join("extra-v1");
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::create_dir_all(&extra_dir).unwrap();
+        fs::write(models_dir.join("weights.bin"), b"weights").unwrap();
+        fs::write(extra_dir.join("opt.bin"), b"opt").unwrap();
+        let canon_models = fs::canonicalize(&models_dir).unwrap();
+        let canon_extra = fs::canonicalize(&extra_dir).unwrap();
+        let mounted = crate::local_assets::MountedVolumes::detect();
+        crate::local_assets::manual_bind(&lib, svc_id, "models", &models_dir, &mounted).unwrap();
+        crate::local_assets::manual_bind(&lib, svc_id, "extra", &extra_dir, &mounted).unwrap();
+
+        let text = units.lock().unwrap().text.get(&unit(svc_id)).cloned().expect("unit refreshed on bind");
+        let pkg_dir = lib.services_dir().join(svc_id);
+        let req_line = format!("BindReadOnlyPaths={}:{}", canon_models.display(), pkg_dir.join("models").display());
+        let opt_line = format!("BindReadOnlyPaths=-{}:{}", canon_extra.display(), pkg_dir.join("extra").display());
+        assert!(text.lines().any(|l| l == req_line), "missing `{req_line}` in:\n{text}");
+        assert!(text.lines().any(|l| l == opt_line), "missing `{opt_line}` in:\n{text}");
+        assert!(text.lines().any(|l| l.starts_with("ExecStartPre=+") && l.ends_with(&format!(" service prepare-assets {svc_id}"))), "missing ExecStartPre=+ in:\n{text}");
+        assert!(!text.contains("CAP_SYS_ADMIN"), "service unit must never contain CAP_SYS_ADMIN:\n{text}");
+
+        // `prepare_service_assets` succeeds once required slots are ready.
+        lib.prepare_service_assets(svc_id).unwrap();
+
+        // If bound to an offline TF2 volume UUID, `unit_text` omits the offline BindReadOnlyPaths
+        // while keeping `ExecStartPre=+`, and `prepare_service_assets` fails with offline error.
+        let offline_mounted = crate::local_assets::MountedVolumes::from_volumes(vec![
+            crate::local_assets::VolumeInfo {
+                key: "uuid:OFFLINE-TF2".into(),
+                label: "TF2".into(),
+                mount_root: fs::canonicalize(&tf2).unwrap(),
+            },
+        ]);
+        crate::local_assets::manual_bind(&lib, svc_id, "models", &models_dir, &offline_mounted).unwrap();
+        let offline_text = units.lock().unwrap().text.get(&unit(svc_id)).cloned().unwrap();
+        assert!(!offline_text.contains(&req_line), "offline slot must not emit stale BindReadOnlyPaths:\n{offline_text}");
+        assert!(offline_text.lines().any(|l| l == opt_line), "online optional slot remains bound:\n{offline_text}");
+        assert!(lib.prepare_service_assets(svc_id).unwrap_err().contains("offline"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

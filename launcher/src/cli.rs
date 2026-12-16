@@ -1085,6 +1085,9 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        // Privileged helpers invoked by a service's unit (ExecStartPre=+ / ExecStopPost=+).
+        ["prepare-assets", id] => library.prepare_service_assets(id),
+        ["cleanup-assets", id] => library.cleanup_service_assets(id),
         // The ExecStart of each service's unit; returns only on failure.
         ["exec", id] => Err(library.exec_service(id)),
         _ => Err(format!("wrong arguments for service\n{USAGE}")),

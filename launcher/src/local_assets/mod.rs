@@ -381,8 +381,45 @@ pub fn index_path(prefix: &Path) -> PathBuf {
     store_dir(prefix).join(INDEX_FILE)
 }
 
+pub fn index_lock_path(prefix: &Path) -> PathBuf {
+    store_dir(prefix).join("asset-index.lock")
+}
+
 pub fn bindings_path(prefix: &Path) -> PathBuf {
     store_dir(prefix).join(BINDINGS_FILE)
+}
+
+pub fn bindings_lock_path(prefix: &Path) -> PathBuf {
+    store_dir(prefix).join("asset-bindings.lock")
+}
+
+/// Exclusive process- and thread-safe `flock(2)` guard that explicitly unlocks before closing
+/// so forked children waiting to `exec()` never keep the lock alive after drop.
+struct StoreFileLock {
+    file: fs::File,
+}
+
+impl StoreFileLock {
+    fn acquire(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        file.lock().map_err(|e| format!("lock {}: {e}", path.display()))?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for StoreFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// Loads `asset-rules.json` from local cache, falling back to the bundled offline snapshot.
@@ -424,9 +461,29 @@ pub fn load_index(prefix: &Path) -> AssetIndex {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-pub fn save_index(prefix: &Path, index: &AssetIndex) -> Result<(), String> {
+fn save_index_unlocked(prefix: &Path, index: &AssetIndex) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(index).map_err(|e| e.to_string())?;
     crate::write_atomic(&index_path(prefix), &bytes).map_err(|e| e.to_string())
+}
+
+pub fn save_index(prefix: &Path, index: &AssetIndex) -> Result<(), String> {
+    let _lock = StoreFileLock::acquire(&index_lock_path(prefix))?;
+    save_index_unlocked(prefix, index)
+}
+
+/// Runs an exclusive read-modify-write transaction on `asset-index.json` under
+/// `<store_dir>/asset-index.lock`, reloading the latest file after acquiring the lock.
+pub fn update_index<T>(
+    prefix: &Path,
+    f: impl FnOnce(&mut AssetIndex) -> Result<(bool, T), String>,
+) -> Result<T, String> {
+    let _lock = StoreFileLock::acquire(&index_lock_path(prefix))?;
+    let mut index = load_index(prefix);
+    let (changed, result) = f(&mut index)?;
+    if changed {
+        save_index_unlocked(prefix, &index)?;
+    }
+    Ok(result)
 }
 
 pub fn load_bindings(prefix: &Path) -> AssetBindings {
@@ -436,9 +493,31 @@ pub fn load_bindings(prefix: &Path) -> AssetBindings {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-pub fn save_bindings(prefix: &Path, bindings: &AssetBindings) -> Result<(), String> {
+fn save_bindings_unlocked(prefix: &Path, bindings: &AssetBindings) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(bindings).map_err(|e| e.to_string())?;
     crate::write_atomic(&bindings_path(prefix), &bytes).map_err(|e| e.to_string())
+}
+
+pub fn save_bindings(prefix: &Path, bindings: &AssetBindings) -> Result<(), String> {
+    let _lock = StoreFileLock::acquire(&bindings_lock_path(prefix))?;
+    save_bindings_unlocked(prefix, bindings)
+}
+
+/// Runs an exclusive read-modify-write transaction on `asset-bindings.json` under
+/// `<store_dir>/asset-bindings.lock`, reloading the latest file after acquiring the lock
+/// so concurrent scans, manual binds, archive imports, and Store updates never clobber
+/// each other.
+pub fn update_bindings<T>(
+    prefix: &Path,
+    f: impl FnOnce(&mut AssetBindings) -> Result<(bool, T), String>,
+) -> Result<T, String> {
+    let _lock = StoreFileLock::acquire(&bindings_lock_path(prefix))?;
+    let mut bindings = load_bindings(prefix);
+    let (changed, result) = f(&mut bindings)?;
+    if changed {
+        save_bindings_unlocked(prefix, &bindings)?;
+    }
+    Ok(result)
 }
 
 // ── Security Hardening & Path Blacklist ──────────────────────────────────────
@@ -659,7 +738,6 @@ pub fn scan_roots(
     let tree = CompiledRuleTree::compile(sources);
     let compile_ms = t_compile.elapsed().as_millis() as u64;
 
-    let mut index = load_index(library.prefix());
     let mut summary = ScanSummary {
         rule_count: tree.rule_count(),
         compile_ms,
@@ -704,81 +782,98 @@ pub fn scan_roots(
     summary.scan_ms = t_scan.elapsed().as_millis() as u64;
 
     let scanned_at = now_iso8601();
-    for (vol_key, (vol, matches)) in per_volume_matches {
-        index.volumes.insert(
-            vol_key,
-            VolumeIndex {
-                label: vol.label,
-                root: vol.mount_root.to_string_lossy().into_owned(),
-                scanned_at: scanned_at.clone(),
-                matches,
-            },
-        );
-        summary.volumes_updated += 1;
-    }
-    save_index(library.prefix(), &index)?;
-
-    // Reconcile `auto` bindings for installed apps without touching `manual` or `unpacked`.
-    let mut bindings = load_bindings(library.prefix());
-    let mut bindings_changed = false;
-
-    for slots in bindings.apps.values() {
-        for b in slots.values() {
-            if b.mode.is_protected() {
-                summary.protected_bindings_preserved += 1;
-            }
+    let index = update_index(library.prefix(), |index| {
+        let mut updated = 0usize;
+        for (vol_key, (vol, matches)) in per_volume_matches {
+            index.volumes.insert(
+                vol_key,
+                VolumeIndex {
+                    label: vol.label,
+                    root: vol.mount_root.to_string_lossy().into_owned(),
+                    scanned_at: scanned_at.clone(),
+                    matches,
+                },
+            );
+            updated += 1;
         }
-    }
+        summary.volumes_updated = updated;
+        Ok((true, index.clone()))
+    })?;
 
-    for pkg in library.scan() {
-        if pkg.manifest.schema() < 5 {
-            continue;
-        }
-        let app_id = pkg.id();
-        for asset in &pkg.manifest.assets {
-            if !asset.is_local_capable() {
-                continue;
-            }
-            let existing = bindings
-                .apps
-                .get(app_id)
-                .and_then(|s| s.get(&asset.name))
-                .cloned();
-            if existing.as_ref().is_some_and(|b| b.mode.is_protected()) {
-                continue;
-            }
-            if let Some(new_binding) =
-                pick_best_index_binding(&index, app_id, &asset.name, asset.kind, mounted, Some(&scanned_volumes))
-            {
-                if existing.as_ref() != Some(&new_binding) {
-                    bindings
-                        .apps
-                        .entry(app_id.to_string())
-                        .or_default()
-                        .insert(asset.name.clone(), new_binding);
-                    bindings_changed = true;
-                    summary.auto_bindings_updated += 1;
+    // Collect installed apps before acquiring `asset-bindings.lock` so the lock wraps
+    // strictly the read-modify-write transaction on `asset-bindings.json`.
+    let installed_apps = library.scan();
+
+    // Reconcile `auto` bindings for installed apps inside the shared lock without touching
+    // any `manual` or `unpacked` binding (including ones saved while the scan was running).
+    update_bindings(library.prefix(), |bindings| {
+        let mut bindings_changed = false;
+
+        for slots in bindings.apps.values() {
+            for b in slots.values() {
+                if b.mode.is_protected() {
+                    summary.protected_bindings_preserved += 1;
                 }
-            } else if let Some(old) = existing {
-                // Only prune a stale Auto binding if its volume was just rescanned and no longer has a hit.
-                if old.mode == BindingMode::Auto
-                    && old.volume.as_deref().is_some_and(|vk| scanned_volumes.contains(vk))
-                {
-                    if let Some(slots) = bindings.apps.get_mut(app_id) {
-                        slots.remove(&asset.name);
-                        if slots.is_empty() {
-                            bindings.apps.remove(app_id);
-                        }
+            }
+        }
+
+        for pkg in &installed_apps {
+            if pkg.manifest.schema() < 5 {
+                continue;
+            }
+            let app_id = pkg.id();
+            for asset in &pkg.manifest.assets {
+                if !asset.is_local_capable() {
+                    continue;
+                }
+                let existing = bindings
+                    .apps
+                    .get(app_id)
+                    .and_then(|s| s.get(&asset.name))
+                    .cloned();
+                if existing.as_ref().is_some_and(|b| b.mode.is_protected()) {
+                    continue;
+                }
+                if let Some(new_binding) = pick_best_index_binding(
+                    &index,
+                    app_id,
+                    &asset.name,
+                    asset.kind,
+                    mounted,
+                    Some(&scanned_volumes),
+                ) {
+                    if existing.as_ref() != Some(&new_binding) {
+                        bindings
+                            .apps
+                            .entry(app_id.to_string())
+                            .or_default()
+                            .insert(asset.name.clone(), new_binding);
                         bindings_changed = true;
+                        summary.auto_bindings_updated += 1;
+                    }
+                } else if let Some(old) = existing {
+                    // Only prune a stale Auto binding if its volume was just rescanned and no longer has a hit.
+                    if old.mode == BindingMode::Auto
+                        && old
+                            .volume
+                            .as_deref()
+                            .is_some_and(|vk| scanned_volumes.contains(vk))
+                    {
+                        if let Some(slots) = bindings.apps.get_mut(app_id) {
+                            slots.remove(&asset.name);
+                            if slots.is_empty() {
+                                bindings.apps.remove(app_id);
+                            }
+                            bindings_changed = true;
+                        }
                     }
                 }
             }
         }
-    }
 
-    if bindings_changed {
-        save_bindings(library.prefix(), &bindings)?;
-    }
+        Ok((bindings_changed, ()))
+    })?;
+
     Ok(summary)
 }
 
@@ -797,40 +892,38 @@ pub fn bind_installed_app_from_cache(
     if index.volumes.is_empty() {
         return Ok(0);
     }
-    let mut bindings = load_bindings(prefix);
-    let mut bound_count = 0usize;
-    let mut changed = false;
+    update_bindings(prefix, |bindings| {
+        let mut bound_count = 0usize;
+        let mut changed = false;
 
-    for asset in &manifest.assets {
-        if !asset.is_local_capable() {
-            continue;
-        }
-        let existing = bindings
-            .apps
-            .get(&manifest.id)
-            .and_then(|m| m.get(&asset.name));
-        if existing.is_some_and(|b| b.mode.is_protected()) {
-            continue;
-        }
-        if let Some(binding) =
-            pick_best_index_binding(&index, &manifest.id, &asset.name, asset.kind, mounted, None)
-        {
-            if existing != Some(&binding) {
-                bindings
-                    .apps
-                    .entry(manifest.id.clone())
-                    .or_default()
-                    .insert(asset.name.clone(), binding);
-                changed = true;
+        for asset in &manifest.assets {
+            if !asset.is_local_capable() {
+                continue;
             }
-            bound_count += 1;
+            let existing = bindings
+                .apps
+                .get(&manifest.id)
+                .and_then(|m| m.get(&asset.name));
+            if existing.is_some_and(|b| b.mode.is_protected()) {
+                continue;
+            }
+            if let Some(binding) =
+                pick_best_index_binding(&index, &manifest.id, &asset.name, asset.kind, mounted, None)
+            {
+                if existing != Some(&binding) {
+                    bindings
+                        .apps
+                        .entry(manifest.id.clone())
+                        .or_default()
+                        .insert(asset.name.clone(), binding);
+                    changed = true;
+                }
+                bound_count += 1;
+            }
         }
-    }
 
-    if changed {
-        save_bindings(prefix, &bindings)?;
-    }
-    Ok(bound_count)
+        Ok((changed, bound_count))
+    })
 }
 
 fn pick_best_index_binding(
@@ -985,13 +1078,17 @@ pub fn manual_bind(
         zip_entry_b64,
     };
 
-    let mut bindings = load_bindings(library.prefix());
-    bindings
-        .apps
-        .entry(app_id.to_string())
-        .or_default()
-        .insert(slot_name.to_string(), binding.clone());
-    save_bindings(library.prefix(), &bindings)?;
+    update_bindings(library.prefix(), |bindings| {
+        bindings
+            .apps
+            .entry(app_id.to_string())
+            .or_default()
+            .insert(slot_name.to_string(), binding.clone());
+        Ok((true, ()))
+    })?;
+    if pkg.manifest.kind() == crate::apps::Kind::Service {
+        library.refresh_service_unit_if_available(app_id);
+    }
     Ok(binding)
 }
 
@@ -1076,13 +1173,17 @@ pub fn import_archive(
         zip_entry: None,
         zip_entry_b64: None,
     };
-    let mut bindings = load_bindings(library.prefix());
-    bindings
-        .apps
-        .entry(app_id.to_string())
-        .or_default()
-        .insert(slot_name.to_string(), binding.clone());
-    save_bindings(library.prefix(), &bindings)?;
+    update_bindings(library.prefix(), |bindings| {
+        bindings
+            .apps
+            .entry(app_id.to_string())
+            .or_default()
+            .insert(slot_name.to_string(), binding.clone());
+        Ok((true, ()))
+    })?;
+    if pkg.manifest.kind() == crate::apps::Kind::Service {
+        library.refresh_service_unit_if_available(app_id);
+    }
     Ok((binding, files, bytes))
 }
 
@@ -1091,20 +1192,21 @@ pub fn import_archive(
 /// **Safety**: NEVER deletes files on TF2 or user disk! Only removes the internal
 /// unpacked copy under `/data/device/user-assets/<id>/<name>/` when `mode == Unpacked`.
 pub fn unbind(library: &Library, app_id: &str, slot_name: &str) -> Result<bool, String> {
-    let mut bindings = load_bindings(library.prefix());
-    let removed = bindings
-        .apps
-        .get_mut(app_id)
-        .and_then(|slots| slots.remove(slot_name));
-    if let Some(slots) = bindings.apps.get(app_id) {
-        if slots.is_empty() {
-            bindings.apps.remove(app_id);
+    let removed = update_bindings(library.prefix(), |bindings| {
+        let removed = bindings
+            .apps
+            .get_mut(app_id)
+            .and_then(|slots| slots.remove(slot_name));
+        if let Some(slots) = bindings.apps.get(app_id) {
+            if slots.is_empty() {
+                bindings.apps.remove(app_id);
+            }
         }
-    }
+        Ok((removed.is_some(), removed))
+    })?;
     let Some(old) = removed else {
         return Ok(false);
     };
-    save_bindings(library.prefix(), &bindings)?;
 
     if old.mode == BindingMode::Unpacked {
         let user_dir = library.user_asset_dir(app_id, slot_name);
@@ -1117,6 +1219,7 @@ pub fn unbind(library: &Library, app_id: &str, slot_name: &str) -> Result<bool, 
     }
     // Also clean any `.zip` ROM cache files for this slot.
     prune_slot_rom_cache(library, app_id, slot_name, None);
+    library.refresh_service_unit_if_available(app_id);
     Ok(true)
 }
 
@@ -1362,17 +1465,28 @@ pub fn check_launch_readiness(
     Ok(())
 }
 
-/// Extracts a `.zip` single-ROM entry into `/data/device/cache/apps/<id>/rom-cache/`
-/// (`root 0644`), keeping only the latest 1 cache file per slot and reusing it when
-/// the source `.zip` path, entry name, size, and mtime are unchanged.
-pub fn ensure_zip_rom_cached(
+/// Computes the deterministic `.zip` single-ROM cache filename and full path under
+/// `/data/device/rom-cache/<app_id>/` without modifying disk.
+pub fn rom_cache_entry_path(
     library: &Library,
     app_id: &str,
     slot_name: &str,
     zip_path: &Path,
     zip_entry: &str,
     zip_entry_b64: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, String), String> {
+    if !crate::apps::is_valid_id(app_id) {
+        return Err(format!("invalid app id {app_id:?}"));
+    }
+    if slot_name.is_empty()
+        || slot_name == "."
+        || slot_name == ".."
+        || slot_name.contains('/')
+        || slot_name.contains('\\')
+        || slot_name.contains('\0')
+    {
+        return Err(format!("invalid asset slot name {slot_name:?}"));
+    }
     let meta = fs::symlink_metadata(zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(format!("refusing non-regular zip ROM {}", zip_path.display()));
@@ -1395,58 +1509,121 @@ pub fn ensure_zip_rom_cached(
     let key_hex = crate::apps::hex(&hasher.finalize());
 
     let ext = extract_ascii_ext(zip_entry).unwrap_or_else(|| ".rom".to_string());
-    let cache_dir = library.rom_cache_dir(app_id);
     let file_name = format!("{slot_name}--{key_hex}{ext}");
-    let dest = cache_dir.join(&file_name);
+    let dest = library.rom_cache_dir(app_id).join(&file_name);
+    Ok((dest, file_name))
+}
 
-    if let Ok(cm) = fs::symlink_metadata(&dest) {
-        if cm.file_type().is_file() && cm.len() > 0 {
-            prune_slot_rom_cache(library, app_id, slot_name, Some(&file_name));
-            return Ok(dest);
-        }
-    }
+/// Extracts a `.zip` single-ROM entry into `/data/device/rom-cache/<id>/`
+/// (`root 0711` / `0755` / `0644`, strictly under root-owned ancestors),
+/// using verified no-follow directory descriptors and exclusive temp files.
+/// Keeps only the latest 1 cache file per slot and reuses it when the source
+/// `.zip` path, entry name, size, and mtime are unchanged.
+pub fn ensure_zip_rom_cached(
+    library: &Library,
+    app_id: &str,
+    slot_name: &str,
+    zip_path: &Path,
+    zip_entry: &str,
+    zip_entry_b64: Option<&str>,
+) -> Result<PathBuf, String> {
+    let (dest, file_name) =
+        rom_cache_entry_path(library, app_id, slot_name, zip_path, zip_entry, zip_entry_b64)?;
+    let prefix = format!("{slot_name}--");
 
-    let mut file = crate::apps::open_nofollow(zip_path)
-        .map_err(|e| format!("{}: {e}", zip_path.display()))?;
-    let entries = zip_inspect::read_central_directory(&mut file)?;
-    let target_raw = match zip_entry_b64 {
-        Some(b64) => Some(
-            base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .map_err(|e| format!("invalid zip_entry_b64: {e}"))?,
-        ),
-        None => None,
-    };
-    let entry = entries
-        .into_iter()
-        .find(|e| match &target_raw {
-            Some(raw) => e.raw_name == *raw,
-            None => e.display_name == zip_entry,
-        })
-        .ok_or_else(|| format!("entry {zip_entry:?} not found in {}", zip_path.display()))?;
-
-    fs::create_dir_all(&cache_dir).map_err(|e| format!("{}: {e}", cache_dir.display()))?;
     #[cfg(unix)]
     {
-        if crate::accounts::is_root() {
-            let _ = std::os::unix::fs::lchown(&cache_dir, Some(0), Some(0));
+        use std::os::fd::AsRawFd;
+        let dir_fd = zip_inspect::open_verified_dir_chain(
+            &library.device_dir(),
+            &[("rom-cache", 0o711), (app_id, 0o755)],
+            true,
+        )?
+        .ok_or_else(|| format!("cannot open ROM cache directory for {app_id}"))?;
+
+        if zip_inspect::stat_cached_file_in_dir(dir_fd.as_raw_fd(), &file_name)?.is_some() {
+            zip_inspect::prune_dir_fd_by_prefix(dir_fd.as_raw_fd(), &prefix, Some(&file_name));
+            return Ok(dest);
         }
-        let _ = crate::accounts::set_mode(&cache_dir, 0o755);
+
+        let mut file = crate::apps::open_nofollow(zip_path)
+            .map_err(|e| format!("{}: {e}", zip_path.display()))?;
+        let entries = zip_inspect::read_central_directory(&mut file)?;
+        let target_raw = match zip_entry_b64 {
+            Some(b64) => Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("invalid zip_entry_b64: {e}"))?,
+            ),
+            None => None,
+        };
+        let entry = entries
+            .into_iter()
+            .find(|e| match &target_raw {
+                Some(raw) => e.raw_name == *raw,
+                None => e.display_name == zip_entry,
+            })
+            .ok_or_else(|| format!("entry {zip_entry:?} not found in {}", zip_path.display()))?;
+
+        zip_inspect::extract_zip_entry_into_dir_fd(zip_path, &entry, dir_fd.as_raw_fd(), &file_name)?;
+        zip_inspect::prune_dir_fd_by_prefix(dir_fd.as_raw_fd(), &prefix, Some(&file_name));
+        Ok(dest)
     }
 
-    zip_inspect::extract_zip_entry_to_file(zip_path, &entry, &dest)?;
-    prune_slot_rom_cache(library, app_id, slot_name, Some(&file_name));
-    Ok(dest)
+    #[cfg(not(unix))]
+    {
+        if let Ok(cm) = fs::symlink_metadata(&dest) {
+            if cm.file_type().is_file() && cm.len() > 0 {
+                prune_slot_rom_cache(library, app_id, slot_name, Some(&file_name));
+                return Ok(dest);
+            }
+        }
+        let mut file = crate::apps::open_nofollow(zip_path)
+            .map_err(|e| format!("{}: {e}", zip_path.display()))?;
+        let entries = zip_inspect::read_central_directory(&mut file)?;
+        let target_raw = match zip_entry_b64 {
+            Some(b64) => Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("invalid zip_entry_b64: {e}"))?,
+            ),
+            None => None,
+        };
+        let entry = entries
+            .into_iter()
+            .find(|e| match &target_raw {
+                Some(raw) => e.raw_name == *raw,
+                None => e.display_name == zip_entry,
+            })
+            .ok_or_else(|| format!("entry {zip_entry:?} not found in {}", zip_path.display()))?;
+        zip_inspect::extract_zip_entry_to_file(zip_path, &entry, &dest)?;
+        prune_slot_rom_cache(library, app_id, slot_name, Some(&file_name));
+        Ok(dest)
+    }
 }
 
 fn prune_slot_rom_cache(library: &Library, app_id: &str, slot_name: &str, keep: Option<&str>) {
-    let dir = library.rom_cache_dir(app_id);
     let prefix = format!("{slot_name}--");
-    let Ok(entries) = fs::read_dir(&dir) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&prefix) && keep != Some(name.as_str()) {
-            let _ = fs::remove_file(entry.path());
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(Some(dir_fd)) = zip_inspect::open_verified_dir_chain(
+            &library.device_dir(),
+            &[("rom-cache", 0o711), (app_id, 0o755)],
+            false,
+        ) {
+            zip_inspect::prune_dir_fd_by_prefix(dir_fd.as_raw_fd(), &prefix, keep);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = library.rom_cache_dir(app_id);
+        let Ok(entries) = fs::read_dir(&dir) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) && keep != Some(name.as_str()) {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -1732,35 +1909,7 @@ pub fn apply_mount_plan(plan: &MountPlan) -> Result<(), String> {
 
     // 2) Optional read-only OverlayFS when `mount == ""` on a non-`runtime-pm` app.
     if let (Some(lower), Some(view_dir)) = (&plan.root_overlay_lower, &plan.overlay_view_dir) {
-        validate_mount_source(lower, AssetKind::Dir)?;
-        fs::create_dir_all(view_dir).map_err(|e| format!("{}: {e}", view_dir.display()))?;
-        let _ = crate::accounts::set_mode(view_dir, 0o755);
-        let opts = format!(
-            "lowerdir={}:{}",
-            escape_overlay_path(&plan.pkg_dir),
-            escape_overlay_path(lower),
-        );
-        let fstype = CString::new("overlay").unwrap();
-        let src = CString::new("overlay").unwrap();
-        let tgt = CString::new(view_dir.as_os_str().as_bytes())
-            .map_err(|_| "invalid overlay target path".to_string())?;
-        let data = CString::new(opts).map_err(|_| "invalid overlay options".to_string())?;
-        if unsafe {
-            libc::mount(
-                src.as_ptr(),
-                tgt.as_ptr(),
-                fstype.as_ptr(),
-                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
-                data.as_ptr().cast(),
-            )
-        } != 0
-        {
-            return Err(format!(
-                "mount(overlay, {}): {}",
-                view_dir.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
+        mount_overlay_ro(&plan.pkg_dir, lower, view_dir)?;
     }
 
     // 3) Read-only bind mounts for each non-empty `mount` slot.
@@ -1826,8 +1975,94 @@ pub fn apply_mount_plan(plan: &MountPlan) -> Result<(), String> {
     Ok(())
 }
 
+/// Privileged pre-start mount preparation for systemd services (`ExecStartPre=+`).
+///
+/// Unlike [`apply_mount_plan`] (which runs in an app's private mount namespace),
+/// services drop `CAP_SYS_ADMIN` via systemd's `CapabilityBoundingSet`:
+/// - Non-empty mounts are bind-mounted read-only by systemd PID 1 via `BindReadOnlyPaths=`;
+///   this helper validates sources and pre-creates root-owned mount target placeholders.
+/// - Root `mount == ""` overlays are mounted read-only at `/run/gizlet-app-view/<id>` here
+///   with full root privileges and torn down by [`cleanup_service_overlay_view`] on stop.
 #[cfg(target_os = "linux")]
-fn validate_mount_source(path: &Path, kind: AssetKind) -> Result<(), String> {
+pub fn prepare_service_mount_plan(plan: &MountPlan) -> Result<(), String> {
+    if plan.is_empty() {
+        return Ok(());
+    }
+    for bind in &plan.binds {
+        validate_mount_source(&bind.source, bind.kind)?;
+        ensure_bind_target(&bind.target, bind.kind)?;
+    }
+    if let (Some(lower), Some(view_dir)) = (&plan.root_overlay_lower, &plan.overlay_view_dir) {
+        let _ = cleanup_service_overlay_view(&plan.app_id);
+        mount_overlay_ro(&plan.pkg_dir, lower, view_dir)?;
+    }
+    Ok(())
+}
+
+/// Unmounts `/run/gizlet-app-view/<app_id>` (`MNT_DETACH`) and removes the empty mountpoint.
+/// Called from systemd's privileged `ExecStopPost=+` helper after a service stops.
+#[cfg(target_os = "linux")]
+pub fn cleanup_service_overlay_view(app_id: &str) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    if !crate::apps::is_valid_id(app_id) {
+        return Err(format!("invalid service id {app_id:?}"));
+    }
+    let view_dir = PathBuf::from(APP_VIEW_ROOT).join(app_id);
+    let tgt = CString::new(view_dir.as_os_str().as_bytes())
+        .map_err(|_| "invalid overlay target path".to_string())?;
+    if unsafe { libc::umount2(tgt.as_ptr(), libc::MNT_DETACH) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
+            return Err(format!("umount {}: {err}", view_dir.display()));
+        }
+    }
+    match fs::remove_dir(&view_dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", view_dir.display())),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mount_overlay_ro(pkg_dir: &Path, lower: &Path, view_dir: &Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    validate_mount_source(lower, AssetKind::Dir)?;
+    fs::create_dir_all(view_dir).map_err(|e| format!("{}: {e}", view_dir.display()))?;
+    let _ = crate::accounts::set_mode(view_dir, 0o755);
+    let opts = format!(
+        "lowerdir={}:{}",
+        escape_overlay_path(pkg_dir),
+        escape_overlay_path(lower),
+    );
+    let fstype = CString::new("overlay").unwrap();
+    let src = CString::new("overlay").unwrap();
+    let tgt = CString::new(view_dir.as_os_str().as_bytes())
+        .map_err(|_| "invalid overlay target path".to_string())?;
+    let data = CString::new(opts).map_err(|_| "invalid overlay options".to_string())?;
+    if unsafe {
+        libc::mount(
+            src.as_ptr(),
+            tgt.as_ptr(),
+            fstype.as_ptr(),
+            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+            data.as_ptr().cast(),
+        )
+    } != 0
+    {
+        return Err(format!(
+            "mount(overlay, {}): {}",
+            view_dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_mount_source(path: &Path, kind: AssetKind) -> Result<(), String> {
     if is_forbidden_path(path, false) {
         return Err(format!("refusing to mount forbidden path {}", path.display()));
     }
