@@ -36,20 +36,6 @@ def _registered(profiles):
                 if all([profile.detect.get(key) == value for key, value in previous.detect.items()]):
                     fail("%s would always match before %s" % (previous.name, profile.name))
             earlier.append(profile)
-        overclock = getattr(profile, "overclock", {})
-        if type(overclock) != "dict":
-            fail("Invalid overclock spec for %s" % profile.name)
-        for kind, spec in overclock.items():
-            if kind not in ["cpu", "gpu"] or type(spec) != "dict":
-                fail("Invalid overclock domain for %s: %s" % (profile.name, kind))
-            opp = spec.get("opp", "")
-            default_mhz = spec.get("default_mhz", 0)
-            max_mhz = spec.get("max_mhz", 0)
-            if (type(opp) != "string" or not opp.startswith("/opp-table-") or
-                any([ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-_@." for ch in opp.elems()])):
-                fail("Invalid overclock OPP path for %s.%s: %s" % (profile.name, kind, opp))
-            if type(default_mhz) != "int" or type(max_mhz) != "int" or default_mhz <= 0 or max_mhz <= default_mhz:
-                fail("Invalid overclock frequencies for %s.%s" % (profile.name, kind))
     for field in ["panels", "disk_rules"]:
         paths = [path for profile in profiles for path in getattr(profile, field)]
         if len(paths) != len(depset(paths).to_list()):

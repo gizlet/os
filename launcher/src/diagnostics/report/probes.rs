@@ -234,7 +234,16 @@ fn read_uboot_from_dir(dir: &Path, source_label: &str) -> UBootSection {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let lower = name.to_ascii_lowercase();
-            if matches!(lower.as_str(), "diag-safe" | "overclock-cpu" | "overclock-gpu") {
+            if matches!(
+                lower.as_str(),
+                "diag-safe"
+                    | "cpu-freq-dynamic"
+                    | "cpu-freq-overclock"
+                    | "gpu-freq-dynamic"
+                    | "gpu-freq-overclock"
+                    | "overclock-cpu"
+                    | "overclock-gpu"
+            ) {
                 sec.active_overrides.push(name.clone());
             }
             if is_sensitive_boot_file(&name) {

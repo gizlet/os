@@ -912,6 +912,9 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     symlink(&generation, &next).map_err(error)?;
     fs::rename(next, store.join("pending")).map_err(error)?;
     persist(store)?;
+    if let Err(err) = crate::freq::reset_on_device() {
+        eprintln!("Gizlet OTA: failed to reset boot clock flags: {err}");
+    }
     crate::inbox::describe_device(&crate::apps::prefix());
     Ok(())
 }

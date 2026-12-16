@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Shared RK3326 CPU and GPU OPP tables plus boot-time clock-scaling metadata.
+ *
+ * Every registered RK3326 board includes this file and carries the full
+ * mainline px30.dtsi CPU/GPU tables plus the ROCKNIX 1416 MHz CPU / 560 MHz
+ * GPU overclock steps. boot.scr gates both domains before booti:
+ * - Fixed (default, and under diag-safe): strips 600/816/1200/1296/1416 MHz
+ *   CPU and 200/300/400/560 MHz GPU so every board boots at a fixed
+ *   1008 MHz @ 1.175 V CPU and 480 MHz @ 1.125 V GPU with zero DVFS voltage
+ *   transitions.
+ * - Dynamic (GIZLETBOOT/cpu-freq-dynamic or gpu-freq-dynamic): keeps the full
+ *   stock scaling range (600–1296 MHz CPU / 200–480 MHz GPU) and strips only
+ *   the overclock OPP.
+ * - Overclock (GIZLETBOOT/cpu-freq-overclock or gpu-freq-overclock): keeps the
+ *   full dynamic range including 1416 MHz CPU (without turbo-mode) or 560 MHz
+ *   GPU.
+ */
+
+/ {
+	gizlet-freq {
+		cpu-fixed-mhz = <1008>;
+		cpu-min-mhz = <600>;
+		cpu-dynamic-max-mhz = <1296>;
+		cpu-overclock-mhz = <1416>;
+		cpu-mode-active = <0>;
+		gpu-fixed-mhz = <480>;
+		gpu-min-mhz = <200>;
+		gpu-dynamic-max-mhz = <480>;
+		gpu-overclock-mhz = <560>;
+		gpu-mode-active = <0>;
+	};
+};
+
+&cpu0_opp_table {
+	opp-600000000 {
+		opp-hz = /bits/ 64 <600000000>;
+		opp-microvolt = <950000 950000 1350000>;
+		clock-latency-ns = <40000>;
+	};
+
+	opp-816000000 {
+		opp-hz = /bits/ 64 <816000000>;
+		opp-microvolt = <1050000 1050000 1350000>;
+		clock-latency-ns = <40000>;
+	};
+
+	opp-1008000000 {
+		opp-hz = /bits/ 64 <1008000000>;
+		opp-microvolt = <1175000 1175000 1350000>;
+		clock-latency-ns = <40000>;
+		opp-suspend;
+	};
+
+	opp-1200000000 {
+		opp-hz = /bits/ 64 <1200000000>;
+		opp-microvolt = <1300000 1300000 1350000>;
+		clock-latency-ns = <40000>;
+	};
+
+	opp-1296000000 {
+		opp-hz = /bits/ 64 <1296000000>;
+		opp-microvolt = <1350000 1350000 1350000>;
+		clock-latency-ns = <40000>;
+	};
+
+	opp-1416000000 {
+		/delete-property/ turbo-mode;
+		opp-hz = /bits/ 64 <1416000000>;
+		opp-microvolt = <1350000 1350000 1350000>;
+		clock-latency-ns = <40000>;
+	};
+};
+
+&gpu_opp_table {
+	opp-200000000 {
+		opp-hz = /bits/ 64 <200000000>;
+		opp-microvolt = <950000>;
+	};
+
+	opp-300000000 {
+		opp-hz = /bits/ 64 <300000000>;
+		opp-microvolt = <975000>;
+	};
+
+	opp-400000000 {
+		opp-hz = /bits/ 64 <400000000>;
+		opp-microvolt = <1050000>;
+	};
+
+	opp-480000000 {
+		opp-hz = /bits/ 64 <480000000>;
+		opp-microvolt = <1125000>;
+	};
+
+	opp-560000000 {
+		opp-hz = /bits/ 64 <560000000>;
+		opp-microvolt = <1150000>;
+	};
+};

@@ -26,7 +26,7 @@ pub use gizlet_launcher::bluetooth::{AdapterInfo, BtDevice, BtState, DeviceKind}
 pub use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
 pub use gizlet_launcher::diagnostics::usb_route::UsbRouteReport;
 pub use gizlet_launcher::network::{Kind as LinkKind, Link};
-pub use gizlet_launcher::overclock::{OverclockOption, OverclockState, OverclockTarget};
+pub use gizlet_launcher::freq::{FreqDomain, FreqMode, FreqOption, FreqState};
 pub use gizlet_launcher::usb::UsbDevice;
 pub use gizlet_launcher::usb_audio::UsbAudioCard;
 pub use load::{Load, LoadMeter};
@@ -288,7 +288,8 @@ pub enum Request {
     TimeZone(String),
     /// A name for the device, or an empty one to go back to the default.
     Hostname(String),
-    SetOverclock { target: OverclockTarget, enabled: bool },
+    SetFreqMode { domain: FreqDomain, mode: FreqMode },
+    RefreshFreq,
     Power(PowerAction),
 }
 
@@ -317,7 +318,7 @@ pub enum Event {
     BtAction { address: String, result: Result<(), String> },
     UsbPortSettled,
     UsbPortError { #[allow(dead_code)] port_id: String, error: UsbModeError },
-    OverclockSettled { target: OverclockTarget, result: Result<(), String> },
+    FreqModeSettled { domain: FreqDomain, result: Result<(), String> },
     Failed(String),
 }
 
@@ -333,7 +334,7 @@ pub struct Snapshot {
     pub usb_ports: Result<Vec<UsbPortState>, Missing>,
     pub clock: Result<ClockState, Missing>,
     pub power: Vec<PowerAction>,
-    pub overclock: Option<OverclockState>,
+    pub freq: Option<FreqState>,
     pub info: Info,
     pub load: Load,
     /// The device's name now; `NAME.local` on the network where it can be renamed.
@@ -471,9 +472,10 @@ pub trait Power: Send {
     fn run(&mut self, action: PowerAction) -> Result<(), String>;
 }
 
-pub trait Overclock: Send {
-    fn state(&mut self) -> OverclockState;
-    fn set(&mut self, target: OverclockTarget, enabled: bool) -> Result<(), String>;
+pub trait FreqScaling: Send {
+    fn state(&mut self) -> FreqState;
+    fn set(&mut self, domain: FreqDomain, mode: FreqMode) -> Result<(), String>;
+    fn refresh(&mut self) {}
 }
 
 pub trait Clock: Send {
@@ -509,7 +511,7 @@ pub struct Devices {
     /// None where the system names itself.
     pub host: Option<Box<dyn Host>>,
     pub power: Option<Box<dyn Power>>,
-    pub overclock: Option<Box<dyn Overclock>>,
+    pub freq: Option<Box<dyn FreqScaling>>,
     pub simulated: bool,
     pub load: LoadMeter,
 }
@@ -623,19 +625,19 @@ impl OpTracker {
 }
 
 #[derive(Default)]
-struct OverclockPending {
+struct FreqPending {
     count: usize,
     closed: bool,
 }
 
-/// Tracks queued/in-flight `SetOverclock` requests so shutdown paths can drain
-/// `GIZLETBOOT` writes without blocking when no overclock change is pending.
+/// Tracks queued/in-flight `SetFreqMode` requests so shutdown paths can drain
+/// `GIZLETBOOT` writes without blocking when no clock mode change is pending.
 #[derive(Clone, Default)]
-struct OverclockTracker {
-    inner: Arc<(Mutex<OverclockPending>, Condvar)>,
+struct FreqTracker {
+    inner: Arc<(Mutex<FreqPending>, Condvar)>,
 }
 
-impl OverclockTracker {
+impl FreqTracker {
     fn begin(&self) {
         let (lock, _) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -668,9 +670,9 @@ impl OverclockTracker {
     }
 }
 
-struct CloseOverclockOnDrop(OverclockTracker);
+struct CloseFreqOnDrop(FreqTracker);
 
-impl Drop for CloseOverclockOnDrop {
+impl Drop for CloseFreqOnDrop {
     fn drop(&mut self) {
         self.0.close();
     }
@@ -693,7 +695,7 @@ pub struct System {
     rx: Receiver<WorkerEvent>,
     ops: Arc<Mutex<OpTracker>>,
     fast_dirty: AtomicBool,
-    overclock_pending: OverclockTracker,
+    freq_pending: FreqTracker,
 }
 
 impl System {
@@ -707,7 +709,7 @@ impl System {
                 rx,
                 ops: Arc::new(Mutex::new(OpTracker::default())),
                 fast_dirty: AtomicBool::new(false),
-                overclock_pending: OverclockTracker::default(),
+                freq_pending: FreqTracker::default(),
             },
             requests,
         )
@@ -752,8 +754,8 @@ impl System {
         let (slow_tx, slow_rx) = mpsc::channel::<SlowEnvelope>();
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
         let ops = Arc::new(Mutex::new(OpTracker::default()));
-        let overclock_pending = OverclockTracker::default();
-        let worker_oc_pending = overclock_pending.clone();
+        let freq_pending = FreqTracker::default();
+        let worker_freq_pending = freq_pending.clone();
         let fast_tx_for_slow = fast_tx.clone();
         std::thread::Builder::new()
             .name("system-init".into())
@@ -767,7 +769,7 @@ impl System {
                     slow_rx,
                     fast_tx_for_slow,
                     ev_tx,
-                    worker_oc_pending,
+                    worker_freq_pending,
                 )
             })
             .expect("spawn the system workers");
@@ -776,7 +778,7 @@ impl System {
             rx: ev_rx,
             ops,
             fast_dirty: AtomicBool::new(false),
-            overclock_pending,
+            freq_pending,
         }
     }
 
@@ -814,8 +816,8 @@ impl System {
                     let mut g = self.ops.lock().unwrap_or_else(|e| e.into_inner());
                     g.guided.cancel();
                 }
-                other @ Request::SetOverclock { .. } => {
-                    self.overclock_pending.begin();
+                other @ Request::SetFreqMode { .. } => {
+                    self.freq_pending.begin();
                     if slow
                         .send(SlowEnvelope {
                             op_id: 0,
@@ -824,7 +826,7 @@ impl System {
                         })
                         .is_err()
                     {
-                        self.overclock_pending.finish();
+                        self.freq_pending.finish();
                     }
                 }
                 other => {
@@ -853,10 +855,10 @@ impl System {
         }
     }
 
-    /// Waits for any queued or in-flight `SetOverclock` writes on `system-slow`
+    /// Waits for any queued or in-flight `SetFreqMode` writes on `system-slow`
     /// to finish persisting to `GIZLETBOOT`. Returns immediately when idle.
-    pub fn flush_overclock(&self, timeout: Duration) {
-        self.overclock_pending.wait(timeout);
+    pub fn flush_freq(&self, timeout: Duration) {
+        self.freq_pending.wait(timeout);
     }
 
     /// Synchronizes an out-of-process volume change (such as `gizlet-volume-keys`)
@@ -920,7 +922,7 @@ struct SlowDevices {
     usb_ports: Result<Box<dyn UsbPorts>, Missing>,
     clock: Result<Box<dyn Clock>, Missing>,
     host: Option<Box<dyn Host>>,
-    overclock: Option<Box<dyn Overclock>>,
+    freq: Option<Box<dyn FreqScaling>>,
     power_actions: Vec<PowerAction>,
     simulated: bool,
     load: LoadMeter,
@@ -1008,7 +1010,7 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         },
         clock,
         power: dev.power.as_ref().map(|p| p.actions()).unwrap_or_default(),
-        overclock: dev.overclock.as_mut().map(|o| o.state()),
+        freq: dev.freq.as_mut().map(|f| f.state()),
         info: info.clone(),
         load: dev.load.read(dev.simulated),
         // Read each time: it may be changed over ssh, or by a Wi-Fi adapter appearing.
@@ -1080,7 +1082,7 @@ fn slow_snapshot(
         usb_ports: heavy.usb_ports.clone(),
         clock: heavy.clock.clone(),
         power: dev.power_actions.clone(),
-        overclock: dev.overclock.as_mut().map(|o| o.state()),
+        freq: dev.freq.as_mut().map(|f| f.state()),
         info: info.clone(),
         load: dev.load.read(dev.simulated),
         hostname: heavy.hostname.clone(),
@@ -1155,7 +1157,7 @@ fn start_workers_with_cancel(
         env_rx,
         fast_tx,
         wev_tx,
-        OverclockTracker::default(),
+        FreqTracker::default(),
     );
     let _ = req_bridge.join();
     let _ = ev_bridge.join();
@@ -1171,7 +1173,7 @@ fn start_workers_tagged(
     slow_rx: Receiver<SlowEnvelope>,
     fast_tx: Sender<FastCmd>,
     ev_tx: Sender<WorkerEvent>,
-    overclock_pending: OverclockTracker,
+    freq_pending: FreqTracker,
 ) {
     let initial_brightness = level(&mut dev.backlight);
     let initial_volume = level(&mut dev.volume);
@@ -1204,7 +1206,7 @@ fn start_workers_tagged(
         usb_ports: dev.usb_ports,
         clock: dev.clock,
         host: dev.host,
-        overclock: dev.overclock,
+        freq: dev.freq,
         power_actions,
         simulated: dev.simulated,
         load: dev.load,
@@ -1214,7 +1216,7 @@ fn start_workers_tagged(
     let _ = std::thread::Builder::new()
         .name("system-fast".into())
         .spawn(move || fast_worker(fast_dev, bg_writer, persister, fast_rx, fast_levels, fast_ev));
-    slow_worker(slow_dev, storage_root, slow_rx, fast_tx, levels, ev_tx, overclock_pending);
+    slow_worker(slow_dev, storage_root, slow_rx, fast_tx, levels, ev_tx, freq_pending);
 }
 
 fn persist_active_volume(persister: &LevelPersister, value: f32) {
@@ -1389,9 +1391,9 @@ fn slow_worker(
     fast_tx: Sender<FastCmd>,
     levels: Arc<Mutex<SharedLevels>>,
     tx: Sender<WorkerEvent>,
-    overclock_pending: OverclockTracker,
+    freq_pending: FreqTracker,
 ) {
-    let _close_oc = CloseOverclockOnDrop(overclock_pending.clone());
+    let _close_freq = CloseFreqOnDrop(freq_pending.clone());
     let info = Info::detect();
     let mut heavy = CachedHeavy::default();
     let initial = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, true);
@@ -1430,7 +1432,7 @@ fn slow_worker(
         let mut refresh = false;
         let mut full_heavy = false;
         let mut usb_port_settled = false;
-        let mut overclock_settled = Vec::new();
+        let mut freq_settled = Vec::new();
         for env in batch {
             let SlowEnvelope { op_id, cancel, request } = env;
             let failed = |r: Result<(), String>| r.err().map(|m| WorkerEvent::plain(Event::Failed(m)));
@@ -1593,14 +1595,21 @@ fn slow_worker(
                         None => Some(WorkerEvent::plain(Event::Failed("the system names this device itself".into()))),
                     }
                 }
-                Request::SetOverclock { target, enabled } => {
+                Request::SetFreqMode { domain, mode } => {
                     refresh = true;
-                    let result = match dev.overclock.as_mut() {
-                        Some(o) => o.set(target, enabled),
-                        None => Err("overclock is unavailable".into()),
+                    let result = match dev.freq.as_mut() {
+                        Some(f) => f.set(domain, mode),
+                        None => Err("clock scaling is unavailable".into()),
                     };
-                    overclock_pending.finish();
-                    overclock_settled.push((target, result));
+                    freq_pending.finish();
+                    freq_settled.push((domain, result));
+                    None
+                }
+                Request::RefreshFreq => {
+                    refresh = true;
+                    if let Some(f) = dev.freq.as_mut() {
+                        f.refresh();
+                    }
                     None
                 }
             };
@@ -1625,8 +1634,8 @@ fn slow_worker(
         if usb_port_settled && tx.send(WorkerEvent::plain(Event::UsbPortSettled)).is_err() {
             return;
         }
-        for (target, result) in overclock_settled {
-            if tx.send(WorkerEvent::plain(Event::OverclockSettled { target, result })).is_err() {
+        for (domain, result) in freq_settled {
+            if tx.send(WorkerEvent::plain(Event::FreqModeSettled { domain, result })).is_err() {
                 return;
             }
         }
@@ -2083,7 +2092,7 @@ mod tests {
     }
 
     #[test]
-    fn set_overclock_emits_updated_snapshot_before_settled_event() {
+    fn set_freq_mode_emits_updated_snapshot_before_settled_event() {
         let dev = fake::devices();
         let (fast_tx, fast_rx) = mpsc::channel();
         let (slow_tx, slow_rx) = mpsc::channel();
@@ -2097,29 +2106,31 @@ mod tests {
             Event::Snapshot(s) => s,
             other => panic!("expected initial Snapshot, got {other:?}"),
         };
-        let initial_oc = initial.overclock.expect("fake overclock state");
-        assert!(!initial_oc.cpu.unwrap().enabled);
-        assert!(!initial_oc.needs_reboot());
+        let initial_freq = initial.freq.expect("fake freq state");
+        assert_eq!(initial_freq.cpu.unwrap().configured, FreqMode::Fixed);
+        assert!(!initial_freq.needs_reboot());
 
         slow_tx
-            .send(Request::SetOverclock { target: OverclockTarget::Cpu, enabled: true })
+            .send(Request::SetFreqMode { domain: FreqDomain::Cpu, mode: FreqMode::Dynamic })
             .unwrap();
 
         let mut saw_updated_snapshot = false;
         let mut saw_settled = false;
         while !saw_settled {
-            match ev_rx.recv_timeout(Duration::from_secs(5)).expect("overclock event") {
+            match ev_rx.recv_timeout(Duration::from_secs(5)).expect("freq event") {
                 Event::Snapshot(s) => {
-                    if s.overclock.is_some_and(|oc| oc.cpu.is_some_and(|c| c.enabled && !c.active)) {
+                    if s.freq.is_some_and(|f| {
+                        f.cpu.is_some_and(|c| c.configured == FreqMode::Dynamic && c.active == FreqMode::Fixed)
+                    }) {
                         saw_updated_snapshot = true;
                     }
                 }
-                Event::OverclockSettled { target, result } => {
+                Event::FreqModeSettled { domain, result } => {
                     assert!(
                         saw_updated_snapshot,
-                        "updated Snapshot must precede OverclockSettled so UI sees needs_reboot immediately"
+                        "updated Snapshot must precede FreqModeSettled so UI sees needs_reboot immediately"
                     );
-                    assert_eq!(target, OverclockTarget::Cpu);
+                    assert_eq!(domain, FreqDomain::Cpu);
                     assert_eq!(result, Ok(()));
                     saw_settled = true;
                 }
@@ -2133,22 +2144,22 @@ mod tests {
     }
 
     #[test]
-    fn flush_overclock_waits_for_blocked_bootfs_write() {
-        struct BlockedOverclock {
-            state: OverclockState,
+    fn flush_freq_waits_for_blocked_bootfs_write() {
+        struct BlockedFreq {
+            state: FreqState,
             entered: Sender<()>,
             release: Receiver<()>,
             completed: Arc<AtomicBool>,
         }
 
-        impl Overclock for BlockedOverclock {
-            fn state(&mut self) -> OverclockState {
+        impl FreqScaling for BlockedFreq {
+            fn state(&mut self) -> FreqState {
                 self.state
             }
-            fn set(&mut self, target: OverclockTarget, enabled: bool) -> Result<(), String> {
+            fn set(&mut self, domain: FreqDomain, mode: FreqMode) -> Result<(), String> {
                 let _ = self.entered.send(());
                 let _ = self.release.recv_timeout(Duration::from_secs(5));
-                self.state.set_enabled(target, enabled);
+                self.state.set_configured(domain, mode);
                 self.completed.store(true, Ordering::Release);
                 Ok(())
             }
@@ -2158,9 +2169,16 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let completed = Arc::new(AtomicBool::new(false));
         let mut dev = fake::devices();
-        dev.overclock = Some(Box::new(BlockedOverclock {
-            state: OverclockState {
-                cpu: Some(OverclockOption { default_mhz: 1296, max_mhz: 1416, enabled: false, active: false }),
+        dev.freq = Some(Box::new(BlockedFreq {
+            state: FreqState {
+                cpu: Some(FreqOption {
+                    fixed_mhz: 1008,
+                    min_mhz: 600,
+                    dynamic_max_mhz: 1296,
+                    overclock_mhz: 1416,
+                    configured: FreqMode::Fixed,
+                    active: FreqMode::Fixed,
+                }),
                 gpu: None,
             },
             entered: entered_tx,
@@ -2169,16 +2187,16 @@ mod tests {
         }));
 
         let sys = System::start_with_devices(dev, std::env::temp_dir());
-        sys.send(Request::SetOverclock { target: OverclockTarget::Cpu, enabled: true });
-        entered_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered Overclock::set");
+        sys.send(Request::SetFreqMode { domain: FreqDomain::Cpu, mode: FreqMode::Overclock });
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered FreqScaling::set");
         assert!(!completed.load(Ordering::Acquire));
 
         let unblocker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(80));
             let _ = release_tx.send(());
         });
-        sys.flush_overclock(Duration::from_secs(5));
-        assert!(completed.load(Ordering::Acquire), "flush_overclock must wait for in-flight write");
+        sys.flush_freq(Duration::from_secs(5));
+        assert!(completed.load(Ordering::Acquire), "flush_freq must wait for in-flight write");
         unblocker.join().unwrap();
     }
 }

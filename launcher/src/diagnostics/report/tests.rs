@@ -146,6 +146,8 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
     )
     .unwrap();
     fs::write(dir.join("boot/setup.ini"), "ssid=TopSecret\n").unwrap();
+    fs::write(dir.join("boot/cpu-freq-dynamic"), "").unwrap();
+    fs::write(dir.join("boot/gpu-freq-overclock"), "").unwrap();
     fs::write(dir.join("boot/dtbs/selection.txt"), "r36s-v30.dtb\n").unwrap();
 
     let paths = ReportPaths {
@@ -184,7 +186,14 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
     assert_eq!(report.uboot.gizlet_select_mode.as_deref(), Some("manual"));
     assert_eq!(report.uboot.gizlet_select_file.as_deref(), Some("r36s-v30.dtb"));
     assert_eq!(report.uboot.gizlet_dtb.as_deref(), Some("dtbs/r36s-v30.dtb"));
-    assert_eq!(report.uboot.active_overrides, vec!["dtbs/selection.txt=r36s-v30.dtb"]);
+    assert_eq!(
+        report.uboot.active_overrides,
+        vec![
+            "cpu-freq-dynamic",
+            "dtbs/selection.txt=r36s-v30.dtb",
+            "gpu-freq-overclock",
+        ]
+    );
     assert!(!report.uboot.boot_files.iter().any(|f| f.contains("setup.ini")));
     assert_eq!(report.power.pmic_id.as_deref(), Some("8175"));
     assert_eq!(report.sleep.wakeup_devices[0].name, "mmc0");

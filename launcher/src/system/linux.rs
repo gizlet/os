@@ -257,7 +257,7 @@ pub fn devices() -> Devices {
         clock: GizletClock::detect().map(|c| Box::new(c) as Box<dyn Clock>),
         host: GizletHost::detect().map(|h| Box::new(h) as Box<dyn Host>),
         power: LinuxPower::detect().map(|p| Box::new(p) as Box<dyn Power>),
-        overclock: LinuxOverclock::detect().map(|o| Box::new(o) as Box<dyn Overclock>),
+        freq: LinuxFreqScaling::detect().map(|f| Box::new(f) as Box<dyn FreqScaling>),
         simulated: false,
         load: LoadMeter::default(),
     }
@@ -1818,28 +1818,32 @@ impl Power for LinuxPower {
     }
 }
 
-struct LinuxOverclock {
-    state: OverclockState,
+struct LinuxFreqScaling {
+    state: FreqState,
 }
 
-impl LinuxOverclock {
+impl LinuxFreqScaling {
     fn detect() -> Option<Self> {
-        gizlet_launcher::overclock::detect_on_device().map(|state| Self { state })
+        gizlet_launcher::freq::detect_on_device().map(|state| Self { state })
     }
 }
 
-impl Overclock for LinuxOverclock {
-    fn state(&mut self) -> OverclockState {
+impl FreqScaling for LinuxFreqScaling {
+    fn state(&mut self) -> FreqState {
         self.state
     }
 
-    fn set(&mut self, target: OverclockTarget, enabled: bool) -> Result<(), String> {
-        if self.state.option(target).is_none() {
-            return Err("overclock target is not supported on this board".into());
+    fn set(&mut self, domain: FreqDomain, mode: FreqMode) -> Result<(), String> {
+        if self.state.option(domain).is_none() {
+            return Err("clock domain is not supported on this board".into());
         }
-        gizlet_launcher::overclock::set_on_device(target, enabled).map_err(|e| e.to_string())?;
-        self.state.set_enabled(target, enabled);
+        gizlet_launcher::freq::set_on_device(domain, mode).map_err(|e| e.to_string())?;
+        self.state.set_configured(domain, mode);
         Ok(())
+    }
+
+    fn refresh(&mut self) {
+        let _ = gizlet_launcher::freq::refresh_on_device(&mut self.state);
     }
 }
 

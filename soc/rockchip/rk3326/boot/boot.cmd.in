@@ -2,14 +2,12 @@
 setenv gizlet_root @ROOT@
 setenv gizlet_dtb dtbs/@DTB@
 setenv gizlet_selection fallback
-setenv gizlet_oc_cpu_opp @OC_CPU_OPP@
-setenv gizlet_oc_gpu_opp @OC_GPU_OPP@
+setenv gizlet_freq_managed 1
 gizlet_select
 if test "${gizlet_select_mode}" = 'manual' && test -e mmc 1:1 dtbs/${gizlet_select_file}; then
     setenv gizlet_dtb dtbs/${gizlet_select_file}
     setenv gizlet_selection manual-${gizlet_select_file}
-    setenv gizlet_oc_cpu_opp none
-    setenv gizlet_oc_gpu_opp none
+    setenv gizlet_freq_managed 0
 @MANUAL_BOARDS@
 @DETECT@
 fi
@@ -28,11 +26,9 @@ gizlet_log ${gizlet_log} script
 save mmc 1:1 ${gizlet_log} uboot.log ${filesize}
 gizlet_save_emmc
 if fatload mmc 1:1 0x09000000 Image && fatload mmc 1:1 0x01f00000 ${gizlet_dtb}; then
-    setenv gizlet_fdt_ready 0
     if test -e mmc 1:1 diag-safe; then
         fdt addr 0x01f00000
         fdt resize 4096
-        setenv gizlet_fdt_ready 1
         fdt rm /mmc@ff370000 sd-uhs-sdr104
         fdt rm /mmc@ff370000 sd-uhs-sdr50
         fdt rm /mmc@ff370000 sd-uhs-sdr25
@@ -43,36 +39,42 @@ if fatload mmc 1:1 0x09000000 Image && fatload mmc 1:1 0x01f00000 ${gizlet_dtb};
         fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG5 regulator-max-microvolt "<3300000>"
         fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG6 regulator-min-microvolt "<3300000>"
         fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG6 regulator-max-microvolt "<3300000>"
-        if test "${gizlet_oc_cpu_opp}" != 'none'; then
-            fdt rm ${gizlet_oc_cpu_opp}
+        if test "${gizlet_freq_managed}" = '1'; then
+            fdt rm /opp-table-0/opp-600000000
+            fdt rm /opp-table-0/opp-816000000
+            fdt rm /opp-table-0/opp-1200000000
+            fdt rm /opp-table-0/opp-1296000000
+            fdt rm /opp-table-0/opp-1416000000
+            fdt rm /opp-table-1/opp-200000000
+            fdt rm /opp-table-1/opp-300000000
+            fdt rm /opp-table-1/opp-400000000
+            fdt rm /opp-table-1/opp-560000000
         fi
-        if test "${gizlet_oc_gpu_opp}" != 'none'; then
-            fdt rm ${gizlet_oc_gpu_opp}
+    elif test "${gizlet_freq_managed}" = '1'; then
+        fdt addr 0x01f00000
+        fdt resize 4096
+        if test -e mmc 1:1 cpu-freq-overclock; then
+            fdt set /gizlet-freq cpu-mode-active "<2>"
+        elif test -e mmc 1:1 cpu-freq-dynamic; then
+            fdt rm /opp-table-0/opp-1416000000
+            fdt set /gizlet-freq cpu-mode-active "<1>"
+        else
+            fdt rm /opp-table-0/opp-600000000
+            fdt rm /opp-table-0/opp-816000000
+            fdt rm /opp-table-0/opp-1200000000
+            fdt rm /opp-table-0/opp-1296000000
+            fdt rm /opp-table-0/opp-1416000000
         fi
-    else
-        if test "${gizlet_oc_cpu_opp}" != 'none'; then
-            if test "${gizlet_fdt_ready}" = '0'; then
-                fdt addr 0x01f00000
-                fdt resize 4096
-                setenv gizlet_fdt_ready 1
-            fi
-            if test -e mmc 1:1 overclock-cpu; then
-                fdt set /gizlet-overclock cpu-active "<1>"
-            else
-                fdt rm ${gizlet_oc_cpu_opp}
-            fi
-        fi
-        if test "${gizlet_oc_gpu_opp}" != 'none'; then
-            if test "${gizlet_fdt_ready}" = '0'; then
-                fdt addr 0x01f00000
-                fdt resize 4096
-                setenv gizlet_fdt_ready 1
-            fi
-            if test -e mmc 1:1 overclock-gpu; then
-                fdt set /gizlet-overclock gpu-active "<1>"
-            else
-                fdt rm ${gizlet_oc_gpu_opp}
-            fi
+        if test -e mmc 1:1 gpu-freq-overclock; then
+            fdt set /gizlet-freq gpu-mode-active "<2>"
+        elif test -e mmc 1:1 gpu-freq-dynamic; then
+            fdt rm /opp-table-1/opp-560000000
+            fdt set /gizlet-freq gpu-mode-active "<1>"
+        else
+            fdt rm /opp-table-1/opp-200000000
+            fdt rm /opp-table-1/opp-300000000
+            fdt rm /opp-table-1/opp-400000000
+            fdt rm /opp-table-1/opp-560000000
         fi
     fi
     gizlet_log ${gizlet_log} booti
