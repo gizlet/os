@@ -675,7 +675,8 @@ int main(int argc, char **argv) {
     long long poweroff_sent_at = 0;
     struct power_state ps;
     read_power_state(not_charging_is_external, &ps);
-    int external = ps.external;
+    struct external_debounce ext_deb = {.stable = ps.external, .pending = ps.external};
+    int external = ext_deb.stable;
     printf("gizlet-power: on %s\n", external ? "external power" : "battery");
     if (crit.critical_uv > 0) printf("gizlet-power: critical battery voltage failsafe %ld mV\n", crit.critical_uv / 1000);
     fflush(stdout);
@@ -685,9 +686,8 @@ int main(int argc, char **argv) {
             rescan();
             last_scan = t;
             read_power_state(not_charging_is_external, &ps);
-            int now_external = ps.external;
-            if (now_external != external) {
-                external = now_external;
+            if (idle_debounce_external(&ext_deb, ps.external, t)) {
+                external = ext_deb.stable;
                 printf("gizlet-power: on %s\n", external ? "external power" : "battery");
                 fflush(stdout);
                 /* Plugging in or out is use: unplugging does not sleep at once. */
@@ -696,9 +696,9 @@ int main(int argc, char **argv) {
                     set_screen(SCREEN_ON);
                 }
             }
-            if (external) poweroff_sent = 0;
+            if (ps.external) poweroff_sent = 0;
             if (lease_keeps_awake(held_lease()) || held_playing() || battery_low) {
-                battery_low = lease_battery_low(external, ps.percent);
+                battery_low = lease_battery_low(ps.external, ps.percent);
                 if (battery_low && (lease_keeps_awake(held_lease()) || held_playing())) {
                     puts("gizlet-power: battery low; the apps' leases end");
                     fflush(stdout);
@@ -710,7 +710,7 @@ int main(int argc, char **argv) {
                     }
                 }
             }
-            if (critical_battery_update(&crit, external, ps.battery_present, ps.percent,
+            if (critical_battery_update(&crit, ps.external, ps.battery_present, ps.percent,
                                         ps.level[0] ? ps.level : NULL, ps.voltage_uv) &&
                 (!poweroff_sent || t - poweroff_sent_at >= POWEROFF_RETRY_MS)) {
                 poweroff_sent = 1;
@@ -769,7 +769,10 @@ int main(int argc, char **argv) {
             if (r != SUSPEND_FAILED) {
                 last_use = last_event = now_ms();
                 /* A cancelled sleep did not resume, so nothing needs to settle. */
-                if (r == SUSPEND_SLEPT) settle_until = last_use + SETTLE_MS;
+                if (r == SUSPEND_SLEPT) {
+                    settle_until = last_use + SETTLE_MS;
+                    ext_deb.active = 0;
+                }
                 set_screen(SCREEN_ON);
             }
             continue;

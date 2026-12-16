@@ -107,6 +107,7 @@ filegroup(
         "kernel/dw-mipi-dsi-wakeup-timing.patch",
         "kernel/dwc2-role-switch-fix.patch",
         "kernel/rk817-low-voltage-soc.patch",
+        "kernel/rk817-charger-dc-det-and-calibration.patch",
         "kernel/rockchip-i2s-pm-sleep.patch",
         "kernel/rockchip-px30-frac-max-prate.patch",
         "kernel/rockchip-usb2phy-role-switch.patch",

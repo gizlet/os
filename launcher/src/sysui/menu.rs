@@ -6,6 +6,7 @@
 #![cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
 
 use super::download::{Download, Foreground};
+use gizlet_launcher::machine::BatteryLevel;
 use gizlet_launcher::system_ui::proto::{Command, Commands};
 use std::path::PathBuf;
 
@@ -53,7 +54,7 @@ pub struct Context {
     pub zh: bool,
     /// The time, as the Launcher's status bar shows it.
     pub clock: String,
-    pub battery: Option<u8>,
+    pub battery: Option<BatteryLevel>,
 }
 
 /// A row of the menu. They show in this order, each only when [`Context::rows`] says so.
@@ -405,7 +406,7 @@ pub(crate) mod tests {
             brightness: Some(80),
             zh: true,
             clock: "21:40".into(),
-            battery: Some(82),
+            battery: Some(BatteryLevel { percent: 82, charging: false }),
             ..Context::default()
         }
     }
@@ -421,7 +422,7 @@ pub(crate) mod tests {
             brightness: Some(60),
             zh: true,
             clock: "21:40".into(),
-            battery: Some(82),
+            battery: Some(BatteryLevel { percent: 82, charging: true }),
             ..Context::default()
         }
     }

@@ -1,0 +1,568 @@
+Fix RK817 plug detection via dc_det GPIO, warm-boot OCV fallback, and full-charge anchor.
+
+Many RK3326 handhelds (original R36S and eeclone variants) wire external charger
+detection to a dedicated GPIO (dc_det-gpios) while RK817_SYS_STS PLUG_IN_STS
+stays 0, causing rk817-charger online=0, STATUS=Not charging / Discharging
+flaps, missed sleep-charging accounting (005), and plugged-in boot check
+errors (008).
+
+- Add optional dc_det-gpios (fwnode GPIO lookup on the charger child DT node
+  plus optional debounced threaded edge IRQ and monitor/resume polling) merged
+  with PLUG_IN_STS into rk817_is_plugged_in().
+- Derive POWER_SUPPLY_PROP_STATUS from plugged_in and full-charge state so
+  plugged-in heavy load never reports Discharging and unplugged idle never
+  reports Not charging.
+- Add warm-reboot OCV fallback in rk817_read_or_set_full_charge_on_boot() using
+  validated live bat_uv when non-first-boot coulomb SOC < 1% (preserving valid
+  low non-zero counter readings unless live OCV is >10% higher).
+- Add synthetic full-charge anchor (fake_finish) when plugged in at sustained
+  high voltage (>= voltage_max_design - 50 mV) and taper current (0..120 mA
+  for 80 s), reporting FULL and smoothly stepping SOC/Q_INIT_H3/NVRAM to 100%
+  without shrinking NVRAM fcc_mah.
+
+--- a/drivers/power/supply/rk817_charger.c
++++ b/drivers/power/supply/rk817_charger.c
+@@ -10,6 +10,8 @@
+ 
+ #include <linux/unaligned.h>
+ #include <linux/devm-helpers.h>
++#include <linux/err.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/math64.h>
+ #include <linux/mfd/rk808.h>
+ #include <linux/irq.h>
+@@ -52,6 +54,7 @@
+ 
+ 	struct power_supply *bat_ps;
+ 	struct power_supply *chg_ps;
++	struct gpio_desc *dc_det_gpio;
+ 	bool plugged_in;
+ 	bool battery_present;
+ 
+@@ -100,6 +103,10 @@
+ 	/* Consecutive discharging ticks where voltage-derived SOC trails soc. */
+ 	u8 low_vol_cnt;
+ 
++	/* Sustained trickle-at-full-voltage tracking for fake_finish anchor. */
++	time64_t full_since;
++	bool fake_finish;
++
+ 	/* Battery voltage the PMIC sampled when the system powered on. */
+ 	int boot_voltage_uv;
+ 
+@@ -153,7 +160,70 @@
+ #define RK817_LOW_SOC_DEBOUNCE_TICKS	3
+ #define RK817_LOW_SOC_STEP_NORMAL	1500
+ #define RK817_LOW_SOC_STEP_FAST		4000
++#define RK817_FULL_VOL_MARGIN_UV	50000
++#define RK817_FULL_DROP_MARGIN_UV	120000
++#define RK817_FULL_TERM_CUR_UA		120000
++#define RK817_FULL_RESUME_CUR_UA	200000
++#define RK817_FULL_HOLD_SECS		80
++#define RK817_FULL_SOC_STEP		2000
+ 
++static bool rk817_is_plugged_in(struct rk817_charger *charger)
++{
++	unsigned int reg = 0;
++
++	if (regmap_read(charger->rk808->regmap, RK817_SYS_STS, &reg) == 0 &&
++	    (reg & RK817_PLUG_IN_STS))
++		return true;
++
++	if (charger->dc_det_gpio &&
++	    gpiod_get_value_cansleep(charger->dc_det_gpio) > 0)
++		return true;
++
++	return false;
++}
++
++static void rk817_reset_usb_ilim(struct rk817_charger *charger)
++{
++	struct regmap *regmap = charger->rk808->regmap;
++
++	/*
++	 * Set minimum USB input voltage to 4.5v and enable USB voltage input
++	 * limit.
++	 */
++	regmap_write_bits(regmap, RK817_PMIC_CHRG_IN,
++			  RK817_USB_VLIM_SEL, (0x05 << 4));
++	regmap_write_bits(regmap, RK817_PMIC_CHRG_IN, RK817_USB_VLIM_EN,
++			  (0x01 << 7));
++
++	/*
++	 * Set average USB input current limit to 1.5A and enable USB current
++	 * input limit.
++	 */
++	regmap_write_bits(regmap, RK817_PMIC_CHRG_IN,
++			  RK817_USB_ILIM_SEL, 0x03);
++	regmap_write_bits(regmap, RK817_PMIC_CHRG_IN, RK817_USB_ILIM_EN,
++			  (0x01 << 3));
++}
++
++static bool rk817_sync_plugged_in(struct rk817_charger *charger)
++{
++	bool plugged_in = rk817_is_plugged_in(charger);
++
++	if (plugged_in == charger->plugged_in)
++		return false;
++
++	charger->plugged_in = plugged_in;
++	if (plugged_in) {
++		charger->soc_cal = 0;
++		charger->low_vol_cnt = 0;
++	} else {
++		charger->full_since = 0;
++		charger->fake_finish = false;
++		rk817_reset_usb_ilim(charger);
++	}
++	return true;
++}
++
+ static int rk817_chg_cur_to_reg(u32 chg_cur_ma)
+ {
+ 	if (chg_cur_ma >= 3500)
+@@ -330,7 +400,8 @@
+ 	 * The columb counter can drift up slightly, so we should correct for
+ 	 * it. But don't correct it until we're at 100% soc.
+ 	 */
+-	if (charger->charge_status == CHARGE_FINISH && charger->soc_cal) {
++	if ((charger->charge_status == CHARGE_FINISH || charger->fake_finish) &&
++	    charger->soc_cal) {
+ 		regmap_bulk_read(rk808->regmap, RK817_GAS_GAUGE_Q_PRES_H3,
+ 				 bulk_reg, 4);
+ 		charge_now_adc = get_unaligned_be32(bulk_reg);
+@@ -409,7 +480,8 @@
+ 
+ static void rk817_read_props(struct rk817_charger *charger)
+ {
+-	int tmp, reg;
++	int tmp, reg, prev_status = charger->charge_status;
++	bool plugged_changed;
+ 	u8 bulk_reg[4];
+ 
+ 	/*
+@@ -503,9 +575,17 @@
+ 	}
+ 
+ 	charger->relax_voltage_uv = rk817_bat_relax_voltage_uv(charger, true);
++	plugged_changed = rk817_sync_plugged_in(charger);
+ 
+ 	/* Calibrate battery capacity and soc. */
+ 	rk817_bat_calib_cap(charger);
++
++	if (plugged_changed) {
++		power_supply_changed(charger->chg_ps);
++		power_supply_changed(charger->bat_ps);
++	} else if (charger->charge_status != prev_status) {
++		power_supply_changed(charger->bat_ps);
++	}
+ }
+ 
+ static int rk817_bat_get_prop(struct power_supply *ps,
+@@ -519,32 +599,13 @@
+ 		val->intval = charger->battery_present;
+ 		break;
+ 	case POWER_SUPPLY_PROP_STATUS:
+-		if (charger->cur_avg_ua < 0) {
++		if (!charger->plugged_in)
+ 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+-			break;
+-		}
+-		switch (charger->charge_status) {
+-		case CHRG_OFF:
+-			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+-			break;
+-		/*
+-		 * Dead charge is documented, but not explained. I never
+-		 * observed it but assume it's a pre-charge for a dead
+-		 * battery.
+-		 */
+-		case DEAD_CHRG:
+-		case TRICKLE_CHRG:
+-		case CC_OR_CV_CHRG:
+-			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+-			break;
+-		case CHARGE_FINISH:
++		else if (charger->charge_status == CHARGE_FINISH ||
++			 charger->fake_finish)
+ 			val->intval = POWER_SUPPLY_STATUS_FULL;
+-			break;
+-		default:
+-			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+-			return -EINVAL;
+-
+-		}
++		else
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+ 		switch (charger->charge_status) {
+@@ -654,16 +715,18 @@
+ 
+ static irqreturn_t rk817_plug_in_isr(int irq, void *cg)
+ {
+-	struct rk817_charger *charger;
++	struct rk817_charger *charger = cg;
+ 
+-	charger = (struct rk817_charger *)cg;
+-	charger->plugged_in = 1;
+-	power_supply_changed(charger->chg_ps);
+-	power_supply_changed(charger->bat_ps);
++	charger->plugged_in = true;
+ 	/* try to recalibrate capacity if we hit full charge. */
+ 	charger->soc_cal = 0;
++	charger->low_vol_cnt = 0;
+ 
+ 	rk817_read_props(charger);
++	if (charger->plugged_in) {
++		power_supply_changed(charger->chg_ps);
++		power_supply_changed(charger->bat_ps);
++	}
+ 
+ 	dev_dbg(charger->dev, "Power Cord Inserted\n");
+ 
+@@ -672,42 +735,40 @@
+ 
+ static irqreturn_t rk817_plug_out_isr(int irq, void *cg)
+ {
+-	struct rk817_charger *charger;
+-	struct rk808 *rk808;
++	struct rk817_charger *charger = cg;
+ 
+-	charger = (struct rk817_charger *)cg;
+-	rk808 = charger->rk808;
+-	charger->plugged_in = 0;
+-	power_supply_changed(charger->bat_ps);
+-	power_supply_changed(charger->chg_ps);
+-
+-	/*
+-	 * For some reason the bits of RK817_PMIC_CHRG_IN reset whenever the
+-	 * power cord is unplugged. This was not documented in the BSP kernel
+-	 * or the datasheet and only discovered by trial and error. Set minimum
+-	 * USB input voltage to 4.5v and enable USB voltage input limit.
+-	 */
+-	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN,
+-			  RK817_USB_VLIM_SEL, (0x05 << 4));
+-	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN, RK817_USB_VLIM_EN,
+-			  (0x01 << 7));
++	/* Keep plugged_in asserted while dc_det GPIO still signals power. */
++	if (rk817_is_plugged_in(charger)) {
++		rk817_read_props(charger);
++		return IRQ_HANDLED;
++	}
+ 
+-	/*
+-	 * Set average USB input current limit to 1.5A and enable USB current
+-	 * input limit.
+-	 */
+-	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN,
+-			  RK817_USB_ILIM_SEL, 0x03);
+-	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN, RK817_USB_ILIM_EN,
+-			  (0x01 << 3));
++	charger->plugged_in = false;
++	charger->full_since = 0;
++	charger->fake_finish = false;
+ 
++	rk817_reset_usb_ilim(charger);
+ 	rk817_read_props(charger);
++	if (!charger->plugged_in) {
++		power_supply_changed(charger->bat_ps);
++		power_supply_changed(charger->chg_ps);
++	}
+ 
+ 	dev_dbg(charger->dev, "Power Cord Removed\n");
+ 
+ 	return IRQ_HANDLED;
+ }
+ 
++static irqreturn_t rk817_dc_det_isr(int irq, void *cg)
++{
++	struct rk817_charger *charger = cg;
++
++	mod_delayed_work(system_percpu_wq, &charger->work,
++			 msecs_to_jiffies(20));
++
++	return IRQ_HANDLED;
++}
++
+ static int rk817_bat_set_prop(struct power_supply *ps,
+ 			      enum power_supply_property prop,
+ 			      const union power_supply_propval *val)
+@@ -954,8 +1015,112 @@
+ 			     "low-voltage converge: vbat %d uV, cur %d uA, ocv_est %d uV, soc %d -> %d (target %d)\n",
+ 			     charger->volt_avg_uv, charger->cur_avg_ua,
+ 			     ocv_est_uv, old_soc, new_soc, target_soc);
++}
++
++static void rk817_bat_sync_soc(struct rk817_charger *charger, int new_soc)
++{
++	int charge_now_adc;
++	u8 bulk_reg[4];
++
++	charger->soc = new_soc;
++	charger->charge_now_uah = div_s64((s64)new_soc * charger->fcc_mah, 100);
++	charge_now_adc = CHARGE_TO_ADC((charger->charge_now_uah / 1000),
++				       charger->res_div);
++	put_unaligned_be32(charge_now_adc, bulk_reg);
++	regmap_bulk_write(charger->rk808->regmap, RK817_GAS_GAUGE_Q_INIT_H3,
++			  bulk_reg, 4);
++	rk817_record_battery_nvram_values(charger);
++	power_supply_changed(charger->bat_ps);
+ }
+ 
++/*
++ * Some boards regulate termination outside the PMIC or never assert hardware
++ * CHARGE_FINISH while holding near 4.20 V with trickle current. Once plugged in
++ * with sustained high voltage (>= max_design - 50 mV) and taper current
++ * (0..120 mA) for 80 s, latch synthetic FULL status and step SOC cleanly to
++ * 100% (syncing Q_INIT_H3 and NVRAM) without shrinking fcc_mah.
++ */
++static void rk817_bat_check_full_charge(struct rk817_charger *charger)
++{
++	int full_v = charger->bat_voltage_max_design_uv - RK817_FULL_VOL_MARGIN_UV;
++	int drop_v = charger->bat_voltage_max_design_uv - RK817_FULL_DROP_MARGIN_UV;
++	time64_t now;
++	int new_soc;
++
++	if (!charger->battery_present || !charger->bat_info ||
++	    !charger->plugged_in || charger->fcc_mah <= 0 ||
++	    charger->volt_avg_uv < RK817_VOL_SANITY_MIN_UV ||
++	    charger->volt_avg_uv > RK817_VOL_SANITY_MAX_UV) {
++		charger->full_since = 0;
++		if (charger->fake_finish) {
++			charger->fake_finish = false;
++			power_supply_changed(charger->bat_ps);
++		}
++		return;
++	}
++
++	if (charger->charge_status == CHARGE_FINISH) {
++		charger->full_since = 0;
++		if (!charger->fake_finish) {
++			charger->fake_finish = true;
++			power_supply_changed(charger->bat_ps);
++		}
++		return;
++	}
++
++	if (charger->fake_finish) {
++		if (charger->volt_avg_uv < drop_v ||
++		    charger->cur_avg_ua < -50000 ||
++		    charger->cur_avg_ua > RK817_FULL_RESUME_CUR_UA) {
++			charger->fake_finish = false;
++			charger->full_since = 0;
++			charger->soc_cal = 0;
++			power_supply_changed(charger->bat_ps);
++			return;
++		}
++
++		if (charger->soc < 99500) {
++			new_soc = min(100000, charger->soc + RK817_FULL_SOC_STEP);
++			rk817_bat_sync_soc(charger, new_soc);
++			if (new_soc == 100000)
++				charger->soc_cal = 1;
++		} else {
++			charger->soc = 100000;
++			charger->charge_now_uah = charger->fcc_mah * 1000;
++			charger->soc_cal = 1;
++		}
++		return;
++	}
++
++	if (charger->volt_avg_uv >= full_v &&
++	    charger->cur_avg_ua >= 0 &&
++	    charger->cur_avg_ua <= RK817_FULL_TERM_CUR_UA) {
++		now = ktime_get_boottime_seconds();
++		if (!charger->full_since) {
++			charger->full_since = now ? now : 1;
++			return;
++		}
++		if (now - charger->full_since < RK817_FULL_HOLD_SECS)
++			return;
++
++		charger->fake_finish = true;
++		charger->full_since = 0;
++		if (charger->soc < 99500)
++			new_soc = min(100000, charger->soc + RK817_FULL_SOC_STEP);
++		else
++			new_soc = 100000;
++		rk817_bat_sync_soc(charger, new_soc);
++		if (new_soc == 100000)
++			charger->soc_cal = 1;
++		dev_info(charger->dev,
++			 "full-charge anchor: vbat %d uV, cur %d uA, soc -> %d\n",
++			 charger->volt_avg_uv, charger->cur_avg_ua,
++			 charger->soc);
++	} else {
++		charger->full_since = 0;
++	}
++}
++
+ static int
+ rk817_read_or_set_full_charge_on_boot(struct rk817_charger *charger,
+ 				struct power_supply_battery_info *bat_info)
+@@ -1058,6 +1223,34 @@
+ 		} else {
+ 			dev_info(charger->dev,
+ 				 "columb counter invalid, keeping saved soc\n");
++		}
++
++		/*
++		 * Warm-reboot fallback: PWRON_VOL only refreshes on a full
++		 * power cycle and can be stale after a long discharge, so use
++		 * a sanity-validated live bat_uv sample instead. Keep valid
++		 * non-zero low counter readings unless live OCV sits >10%
++		 * above them (matching keep_saved above).
++		 */
++		if (charger->soc < 1000 &&
++		    bat_uv >= RK817_VOL_SANITY_MIN_UV &&
++		    bat_uv <= RK817_VOL_SANITY_MAX_UV) {
++			int bounded_uv = clamp(bat_uv,
++					       bat_info->voltage_min_design_uv,
++					       bat_info->voltage_max_design_uv);
++			int ocv_soc = power_supply_batinfo_ocv2cap(bat_info,
++								   bounded_uv,
++								   20);
++
++			if (ocv_soc > 0 &&
++			    (!charger->soc ||
++			     ocv_soc * 1000 > charger->soc + 10000)) {
++				dev_info(charger->dev,
++					 "warm-boot soc %d < 1%%, seeding %d%% from live voltage %d uV\n",
++					 charger->soc, ocv_soc, bat_uv);
++				charger->soc = ocv_soc * 1000;
++				rk817_record_battery_nvram_values(charger);
++			}
+ 		}
+ 	}
+ 
+@@ -1097,8 +1290,7 @@
+ 	u8 bulk_reg[2];
+ 
+ 	/* Get initial plug state */
+-	regmap_read(rk808->regmap, RK817_SYS_STS, &tmp);
+-	charger->plugged_in = (tmp & RK817_PLUG_IN_STS);
++	charger->plugged_in = rk817_is_plugged_in(charger);
+ 
+ 	/*
+ 	 * Turn on all ADC functions to measure battery, USB, and sys voltage,
+@@ -1238,23 +1430,7 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	/*
+-	 * Set minimum USB input voltage to 4.5v and enable USB voltage input
+-	 * limit.
+-	 */
+-	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN,
+-			  RK817_USB_VLIM_SEL, (0x05 << 4));
+-	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN, RK817_USB_VLIM_EN,
+-			  (0x01 << 7));
+-
+-	/*
+-	 * Set average USB input current limit to 1.5A and enable USB current
+-	 * input limit.
+-	 */
+-	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN,
+-			  RK817_USB_ILIM_SEL, 0x03);
+-	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN, RK817_USB_ILIM_EN,
+-			  (0x01 << 3));
++	rk817_reset_usb_ilim(charger);
+ 
+ 	/*
+ 	 * Shutdown the system voltage in bat_off mode, unless
+@@ -1277,6 +1453,7 @@
+ 	rk817_read_props(charger);
+ 	rk817_bat_ocv_recalibrate(charger);
+ 	rk817_bat_low_voltage_converge(charger);
++	rk817_bat_check_full_charge(charger);
+ 
+ 	/* Run every 8 seconds like the BSP driver did. */
+ 	queue_delayed_work(system_percpu_wq, &charger->work, msecs_to_jiffies(8000));
+@@ -1371,6 +1548,18 @@
+ 
+ 	charger->sleep_filter_current_ua = of_value;
+ 
++	charger->dc_det_gpio = devm_fwnode_gpiod_get(dev, &node->fwnode,
++						     "dc_det", GPIOD_IN,
++						     "rk817_dc_det");
++	if (IS_ERR(charger->dc_det_gpio)) {
++		ret = PTR_ERR(charger->dc_det_gpio);
++		if (ret == -ENOENT)
++			charger->dc_det_gpio = NULL;
++		else
++			return dev_err_probe(dev, ret,
++					     "Failed to get dc_det gpio\n");
++	}
++
+ 	charger->bat_ps = devm_power_supply_register(&pdev->dev,
+ 						     &rk817_bat_desc, &pscfg);
+ 	if (IS_ERR(charger->bat_ps))
+@@ -1446,10 +1635,29 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* Initialize and arm autocancel before dc_det IRQ can queue work. */
+ 	ret = devm_delayed_work_autocancel(&pdev->dev, &charger->work,
+ 					   rk817_charging_monitor);
+ 	if (ret)
+ 		return ret;
++
++	if (charger->dc_det_gpio) {
++		int dc_irq = gpiod_to_irq(charger->dc_det_gpio);
++
++		if (dc_irq > 0) {
++			ret = devm_request_threaded_irq(charger->dev, dc_irq,
++							NULL, rk817_dc_det_isr,
++							IRQF_TRIGGER_RISING |
++							IRQF_TRIGGER_FALLING |
++							IRQF_ONESHOT,
++							"rk817_dc_det",
++							charger);
++			if (ret)
++				dev_warn(charger->dev,
++					 "dc_det IRQ failed (%d), polling\n",
++					 ret);
++		}
++	}
+ 
+ 	/* Force the first update immediately. */
+ 	mod_delayed_work(system_percpu_wq, &charger->work, 0);
+@@ -1468,14 +1676,15 @@
+ 	struct rk808 *rk808 = charger->rk808;
+ 	time64_t elapsed = ktime_get_boottime_seconds() - charger->slp_boottime;
+ 	int expected_uah, moved_uah, charge_uah, credit_uah, tmp;
+-	unsigned int sts;
+ 	u8 bulk_reg[4];
+ 
+ 	if (!charger->battery_present || elapsed <= 0)
+ 		return;
+ 
+-	regmap_read(rk808->regmap, RK817_SYS_STS, &sts);
+-	charger->plugged_in = (sts & RK817_PLUG_IN_STS);
++	if (rk817_sync_plugged_in(charger)) {
++		power_supply_changed(charger->chg_ps);
++		power_supply_changed(charger->bat_ps);
++	}
+ 
+ 	/* Start from what the counter did during sleep, not the pre-sleep soc. */
+ 	regmap_bulk_read(rk808->regmap, RK817_GAS_GAUGE_Q_PRES_H3,
+@@ -1537,12 +1746,17 @@
+ 	cancel_delayed_work_sync(&charger->work);
+ 
+ 	charger->low_vol_cnt = 0;
++	charger->full_since = 0;
+ 	charger->slp_boottime = ktime_get_boottime_seconds();
+ 	charger->slp_charge_uah = charger->charge_now_uah;
+ 	charger->slp_cur_ua = abs(charger->cur_avg_ua);
+ 	charger->slp_charging = charger->plugged_in &&
++				charger->charge_status != CHARGE_FINISH &&
++				!charger->fake_finish &&
++				charger->cur_avg_ua > 0 &&
+ 				(charger->charge_status == CC_OR_CV_CHRG ||
+-				 charger->charge_status == TRICKLE_CHRG);
++				 charger->charge_status == TRICKLE_CHRG ||
++				 charger->cur_avg_ua > 50000);
+ 
+ 	/* Any relax pair found at resume will postdate this suspend. */
+ 	regmap_write_bits(charger->rk808->regmap, RK817_GAS_GAUGE_GG_STS,

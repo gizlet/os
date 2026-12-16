@@ -160,6 +160,18 @@
 	charge-full-design-microamp-hours = <3000000>;
 };
 
+&dc_det {
+	rockchip,pins = <3 RK_PA5 RK_FUNC_GPIO &pcfg_pull_none>;
+};
+
+&rk817 {
+	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;
+};
+
+&rk817_charger {
+	dc_det-gpios = <&gpio3 RK_PA5 GPIO_ACTIVE_HIGH>;
+};
+
 /*
  * Keep TF1 and TF2 in standard 3.3 V High-Speed mode (50 MHz, no 1.8 V UHS-I
  * CMD11 switching) for broad SD/SDXC compatibility across RK3326 boards. Keep

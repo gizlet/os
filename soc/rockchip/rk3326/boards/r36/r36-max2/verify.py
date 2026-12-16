@@ -120,9 +120,12 @@ def check(dtb, fdt, check_device_tree):
         ("/gpio-leds/gamepad-red", "gpios", "gpio@ff260000", 2, 0),
         ("/gpio-leds/gamepad-green", "gpios", "gpio@ff260000", 1, 0),
         ("/gpio-leds/gamepad-blue", "gpios", "gpio@ff260000", 0, 0),
+        ("/i2c@ff180000/pmic@20/charger", "dc_det-gpios", "gpio@ff270000", 5, 0),
     ]:
         phandle = fdt(dtb, "/pinctrl/" + controller, "phandle", "u")
         assert fdt(dtb, node, prop, "u") == f"{phandle} {pin} {polarity}", (node, prop)
+    assert fdt(dtb, "/pinctrl/pmic/dc-det", "phandle", "u") in fdt(dtb, "/i2c@ff180000/pmic@20", "pinctrl-0", "u").split()
+    assert fdt(dtb, "/pinctrl/pmic/dc-det", "rockchip,pins", "u").split()[:3] == ["3", "5", "0"]
     saradc = fdt(dtb, "/saradc@ff288000", "phandle", "u")
     assert fdt(dtb, "/vbus-wifi-regulator", "regulator-always-on") == ""
     assert fdt(dtb, "/vbus-wifi-regulator", "regulator-min-microvolt", "u") == "3300000"

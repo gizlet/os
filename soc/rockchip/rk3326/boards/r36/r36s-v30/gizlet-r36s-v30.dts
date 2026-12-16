@@ -129,6 +129,8 @@
  * device mode does not power-cycle RTL8188EU back onto D+/D-.
  */
 &rk817 {
+	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;
+
 	regulators {
 		r36s_vcc_wifi: LDO_REG9 {
 			regulator-name = "vcc_wifi";
@@ -140,6 +142,10 @@
 			};
 		};
 	};
+};
+
+&rk817_charger {
+	dc_det-gpios = <&gpio0 RK_PB3 GPIO_ACTIVE_HIGH>;
 };
 
 /*

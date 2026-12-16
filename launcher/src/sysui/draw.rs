@@ -367,7 +367,12 @@ impl Renderer {
             None if ctx.zh => "主页",
             None => "Home",
         };
-        let battery = ctx.battery.map(|b| if ctx.zh { format!("电量 {b}%") } else { format!("Battery {b}%") });
+        let battery = ctx.battery.map(|b| match (ctx.zh, b.charging) {
+            (true, true) => format!("充电中 {}%", b.percent),
+            (true, false) => format!("电量 {}%", b.percent),
+            (false, true) => format!("Charging {}%", b.percent),
+            (false, false) => format!("Battery {}%", b.percent),
+        });
         let status = [Some(ctx.clock.clone()).filter(|c| !c.is_empty()), battery].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let status_w = self.text(canvas, Font::regular(12.0 * s), &status, At::right(head.x1, head.cy(), head.w()), TEXT_DIM);
         let gap = if status_w > 0.0 { 12.0 * s } else { 0.0 };
