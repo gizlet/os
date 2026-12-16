@@ -353,7 +353,7 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 | `packages.install_local` | `packages.manage` | `source` `home` with `path`, or `external` with `volume` and `path` |
 | `packages.uninstall` | `packages.manage` | `id` of an app that is not running |
 
-Paths never leave their volume or `/home`: the proxy walks them with `O_NOFOLLOW` and refuses links, other filesystems and `..`. Errors carry a `code`: `permission_denied` (with the `permission`), `kids_mode_blocked`, `invalid_params`, `not_found`, `user_cancelled`, `busy` (the package runs), `space_exhausted`, `too_large` (a file bigger than the volume's filesystem takes, such as FAT32's 4 GiB), `io_error` or `internal`.
+Paths never leave their volume or `/home`: the proxy walks them with `O_NOFOLLOW` and refuses links, other filesystems and `..`. Errors carry a `code`: `permission_denied` (with the `permission` it needs; without one, the app answered a confirmation with a wrong sequence and may not ask for another until the next boot), `kids_mode_blocked`, `invalid_params`, `not_found`, `user_cancelled` (B or Home on the confirmation bar), `busy` (the package runs), `space_exhausted`, `too_large` (a file bigger than the volume's filesystem takes, such as FAT32's 4 GiB), `io_error` or `internal`.
 
 Events come with `status.read`: `status.changed` (checked every 2 seconds), `downloads.changed` (every half second while one runs) and `now_playing.changed`. Every app with a socket hears `session.handoff`, with the `next` program and `grace_ms`, when the screen is about to go to another program.
 
@@ -363,7 +363,7 @@ Programs that do not speak the socket can run `gizlet host COMMAND [--json]`, wh
 
 ### For launcher authors
 
-- On a computer, `gizlet host mock --socket PATH` serves the protocol with made-up apps, status and downloads, and prints what a real device would do; `--apps FILE` (a JSON list), `--kids`, `--mode launcher|preview|app`, `--grant all|LIST`, `--decline` (every confirmation is cancelled), `--volume DIR` and `--home DIR` shape it. Run the launcher with `GIZLET_HOST_SOCK=PATH`.
+- On a computer, `gizlet host mock --socket PATH` serves the protocol with made-up apps, status and downloads, and prints what a real device would do; `--apps FILE` (a JSON list), `--kids`, `--mode launcher|preview|app`, `--grant all|LIST`, `--decline` (every confirmation is cancelled), `--lock-out` (every one is refused as for an app that answered one wrongly), `--volume DIR` and `--home DIR` shape it. Run the launcher with `GIZLET_HOST_SOCK=PATH`.
 - Browsing the Store needs no permission: `gizlet network site` gives the origin to ask the public Store API, and `gizlet store install LINK` installs after the person confirms, as from any app.
 - Desktop music: connect to `/run/gizlet/app.sock` as any app does, and lower or mute it while `other-audio on` says something else plays.
 - Quit to start an app or a system page rather than run it yourself: the session gives it the whole device and brings the launcher back with `return_context`.

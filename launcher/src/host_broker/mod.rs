@@ -600,6 +600,13 @@ impl Shared {
 /// What ends the app once the screen is to go elsewhere: the supervisor, or a stand-in in tests.
 pub type Ender = Box<dyn Fn() + Send + Sync>;
 
+/// Whether the app gets a socket: an app only once its profile granted it a permission; a
+/// launcher always, even with every permission switched off, for its `hello` (the profile's
+/// language, theme and buttons) and the `session.handoff` it saves and quits on; one tried out too.
+pub fn listens(ctx: &Ctx) -> bool {
+    ctx.mode.is_launcher() || !ctx.effective.is_empty()
+}
+
 /// The proxy of one run of an app: its socket, if any, and the watch for the screen going elsewhere.
 pub struct HostBroker {
     path: Option<PathBuf>,
@@ -610,33 +617,26 @@ pub struct HostBroker {
 }
 
 impl HostBroker {
-    /// For `gizlet run` of `ctx`'s app as user `uid`: a socket in `/run/gizlet/host` when the app
-    /// gets any permission or is tried out as a launcher, and for the profile's launcher a watch
-    /// on `/run/gizlet-launch`. None when there is nothing to do for it.
+    /// For `gizlet run` of `ctx`'s app as user `uid`: a socket in `/run/gizlet/host` when it
+    /// [`listens`], and for the profile's launcher a watch on `/run/gizlet-launch`. None when there
+    /// is nothing to do for it.
     pub fn start(ctx: Ctx, backend: Arc<dyn Backend>, uid: u32, paths: crate::handoff::Paths) -> io::Result<Option<HostBroker>> {
-        let listen = !ctx.effective.is_empty() || ctx.mode == Mode::Preview;
-        if !listen && !ctx.mode.is_launcher() {
+        if !listens(&ctx) {
             return Ok(None);
         }
         let ender: Ender = Box::new(crate::supervise::end_supervised);
-        Self::start_in(Path::new(DIR), listen, ctx, backend, uid, paths, ender).map(Some)
+        Self::start_in(Path::new(DIR), ctx, backend, uid, paths, ender).map(Some)
     }
 
     /// [`HostBroker::start`] with the sockets in `dir`.
-    pub fn start_in(dir: &Path, listen: bool, ctx: Ctx, backend: Arc<dyn Backend>, uid: u32, paths: crate::handoff::Paths, ender: Ender) -> io::Result<HostBroker> {
+    pub fn start_in(dir: &Path, ctx: Ctx, backend: Arc<dyn Backend>, uid: u32, paths: crate::handoff::Paths, ender: Ender) -> io::Result<HostBroker> {
         // A path of the app's own, as its broker's: an app that went to the background reaches the
         // proxy again through the GIZLET_HOST_SOCK it started with once it comes forward. Another
         // run of the same app listening at once gets one with this run's PID.
-        let path = listen.then(|| {
-            let name = crate::broker::socket_name(&ctx.app_id);
-            let own = dir.join(format!("{name}.sock"));
-            if UnixStream::connect(&own).is_ok() {
-                dir.join(format!("{name}-{}.sock", std::process::id()))
-            } else {
-                own
-            }
-        });
-        Self::launch(dir, path, ctx, backend, uid, paths, ender)
+        let name = crate::broker::socket_name(&ctx.app_id);
+        let own = dir.join(format!("{name}.sock"));
+        let path = if UnixStream::connect(&own).is_ok() { dir.join(format!("{name}-{}.sock", std::process::id())) } else { own };
+        Self::launch(dir, Some(path), ctx, backend, uid, paths, ender)
     }
 
     /// Serves at `path` exactly, as `gizlet host mock` does; nothing is ended when the screen is
@@ -928,7 +928,8 @@ usage: gizlet host COMMAND [--json]   (for apps the profile granted permissions)
   saves list | saves export ID DEST | saves import ID SRC | saves clear ID
   pkg storage | pkg install PATH [--external VOLUME] | pkg uninstall ID
   mock --socket PATH [--apps FILE] [--kids] [--mode launcher|preview|app] [--grant all|LIST]
-       [--volume DIR] [--home DIR]   (on a computer: serve the protocol with made-up data)";
+       [--decline | --lock-out] [--volume DIR] [--home DIR]
+       (on a computer: serve the protocol with made-up data)";
 
 /// Prints the answer as JSON and gives the exit status: 0, 77 when refused, 2 for wrong params.
 pub fn print_answer(result: Result<Value, Error>, json_only: bool) -> i32 {

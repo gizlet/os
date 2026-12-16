@@ -8,7 +8,8 @@
 //!
 //! What the launcher asks for is printed instead of done: a handoff, the volume, sleep. Files and
 //! saves are real, in folders it is given (`--volume`, `--home`, `--saves`), and confirmations are
-//! answered yes unless `--decline`.
+//! answered yes unless `--decline` (B on every one) or `--lock-out` (an app that answered one
+//! wrongly and may not ask again).
 
 use super::{Backend, Ctx, Error, Volume};
 use crate::handoff::{ReturnContext, Target};
@@ -52,7 +53,8 @@ pub struct Mock {
     volumes: Vec<Volume>,
     home: PathBuf,
     saves: PathBuf,
-    decline: bool,
+    /// How every confirmation is answered.
+    answer: crate::confirm::HostAnswer,
     /// Apps that run now.
     running: BTreeSet<String>,
     /// Where handoffs are written as well, so the proxy's watch sees them as on the device.
@@ -79,7 +81,7 @@ impl Mock {
             volumes,
             home,
             saves,
-            decline: false,
+            answer: crate::confirm::HostAnswer::Accepted,
             running: BTreeSet::new(),
             paths: None,
             started: Instant::now(),
@@ -89,7 +91,13 @@ impl Mock {
 
     /// Confirmations are answered no.
     pub fn declining(mut self) -> Mock {
-        self.decline = true;
+        self.answer = crate::confirm::HostAnswer::Declined;
+        self
+    }
+
+    /// The app answered a confirmation wrongly: it may not ask for another.
+    pub fn locked_out(mut self) -> Mock {
+        self.answer = crate::confirm::HostAnswer::LockedOut;
         self
     }
 
@@ -252,7 +260,7 @@ impl Backend for Mock {
     }
 
     fn confirm(&self, _ctx: &Ctx, request: crate::confirm::InstallRequest) -> crate::confirm::HostAnswer {
-        let answer = if self.decline { crate::confirm::HostAnswer::Declined } else { crate::confirm::HostAnswer::Accepted };
+        let answer = self.answer;
         eprintln!("mock: confirm {:?} of {} by {}: {answer:?}", request.action, request.target_name, request.requester_name);
         answer
     }
@@ -291,7 +299,8 @@ impl Backend for Mock {
 pub fn command(args: &[String]) -> i32 {
     let mut socket = None;
     let mut apps_file = None;
-    let (mut kids, mut decline) = (false, false);
+    let mut kids = false;
+    let mut answer = crate::confirm::HostAnswer::Accepted;
     let mut mode = Mode::Launcher;
     let mut grant: Option<String> = None;
     let mut id = "dev.mock.launcher".to_string();
@@ -307,7 +316,11 @@ pub fn command(args: &[String]) -> i32 {
                 Ok(())
             }
             "--decline" => {
-                decline = true;
+                answer = crate::confirm::HostAnswer::Declined;
+                Ok(())
+            }
+            "--lock-out" => {
+                answer = crate::confirm::HostAnswer::LockedOut;
                 Ok(())
             }
             "--mode" => value("launcher, preview or app").and_then(|v| Mode::parse(&v).map(|m| mode = m).ok_or_else(|| format!("unknown mode {v}"))),
@@ -364,7 +377,7 @@ pub fn command(args: &[String]) -> i32 {
     let paths = crate::handoff::Paths::under(&scratch.join("run"));
     let _ = std::fs::create_dir_all(scratch.join("run"));
     let mut mock = Mock::new(apps, volumes, home, saves).handing_off_in(paths.clone());
-    mock.decline = decline;
+    mock.answer = answer;
     let uid = unsafe { libc::getuid() };
     let broker = match super::HostBroker::serve_at(&dir, &socket, ctx.clone(), std::sync::Arc::new(mock), uid, paths) {
         Ok(broker) => broker,

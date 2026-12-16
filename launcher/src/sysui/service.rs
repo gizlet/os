@@ -274,6 +274,10 @@ struct Device {
     abs: Vec<(u16, i32, i32)>,
     pad: Pad,
     keys: u128,
+    /// The buttons and keys that went down since the menu last looked, held or not by now: a
+    /// press and its release read together, behind a slow frame, still count.
+    tapped: Pad,
+    tapped_keys: u128,
     grabbed: bool,
     /// It has Home: `Some(true)` when its KEY_HOMEPAGE is Home too, as on a
     /// controller but not on a keyboard.
@@ -1466,15 +1470,18 @@ impl Service {
         }
     }
 
-    /// Turns what the grabbed devices hold into menu presses.
+    /// Turns what the grabbed devices hold into menu presses: a button down now and not at the
+    /// last look, or pressed and let go in between.
     fn menu_buttons(&mut self) {
         let now = self.held_now();
+        let pressed = self.inputs(true);
+        self.forget_taps();
         let before = self.held;
         self.held = now;
         let inputs = [Input::Up, Input::Down, Input::Left, Input::Right, Input::A, Input::B, Input::X];
         for (i, input) in inputs.into_iter().enumerate() {
-            if now[i] && !before[i] {
-                if i < 4 {
+            if pressed[i] && !before[i] {
+                if i < 4 && now[i] {
                     self.repeat_at = Some(Instant::now() + REPEAT_DELAY);
                 }
                 self.menu_input(input);
@@ -1490,21 +1497,19 @@ impl Service {
 
     /// Which of up, down, left, right, A, B and X the controllers and keyboards hold.
     fn held_now(&self) -> [bool; 7] {
-        let pads: Vec<Pad> = self.devices.iter().filter(|d| d.gamepad).map(|d| d.pad).collect();
-        let keys = self.devices.iter().filter(|d| d.keyboard).fold(0u128, |k, d| k | d.keys);
-        let mapped = self.config.resolve(&Raw { keys, pads: pads.clone() });
-        let merged = Pad::merged(&pads);
-        let key = |name: &str| gizlet_device_input::key_index(name).is_some_and(|i| keys & (1 << i) != 0);
-        use gizlet_device_input::Button;
-        [
-            mapped.down(Button::Up) || merged.axes[1] < -STICK_DIRECTION || key("ArrowUp"),
-            mapped.down(Button::Down) || merged.axes[1] > STICK_DIRECTION || key("ArrowDown"),
-            mapped.down(Button::Left) || merged.axes[0] < -STICK_DIRECTION || key("ArrowLeft"),
-            mapped.down(Button::Right) || merged.axes[0] > STICK_DIRECTION || key("ArrowRight"),
-            mapped.down(Button::A) || key("Enter") || key("Space"),
-            mapped.down(Button::B) || key("Escape") || key("Backspace"),
-            mapped.down(Button::X),
-        ]
+        self.inputs(false)
+    }
+
+    /// [`Self::held_now`], counting with `taps` what went down since the menu last looked too.
+    fn inputs(&self, taps: bool) -> [bool; 7] {
+        menu_inputs(&self.devices, &self.config, taps)
+    }
+
+    fn forget_taps(&mut self) {
+        for device in &mut self.devices {
+            device.tapped = Pad::default();
+            device.tapped_keys = 0;
+        }
     }
 
     fn change_volume(&mut self, actions: &[KeyAction]) {
@@ -1565,8 +1570,9 @@ impl Service {
         for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
             device.grab(true);
         }
-        // What is held as the menu opens is not a press in it.
+        // What is held as the menu opens is not a press in it, nor what was pressed before.
         self.held = self.held_now();
+        self.forget_taps();
         self.repeat_at = None;
         self.focus("focus off");
         self.redraw_menu();
@@ -1927,6 +1933,8 @@ impl Device {
             abs,
             pad: Pad::default(),
             keys: 0,
+            tapped: Pad::default(),
+            tapped_keys: 0,
             grabbed: false,
             home,
             home_down: false,
@@ -2068,11 +2076,13 @@ impl Device {
                 }
                 if let Some(position) = position_of(event.code) {
                     self.pad.buttons[position] = down;
+                    self.tapped.buttons[position] |= down;
                     events.changed = true;
                 }
                 if let Some(key) = keyboard_key(event.code).and_then(gizlet_device_input::key_index) {
                     if down {
                         self.keys |= 1 << key;
+                        self.tapped_keys |= 1 << key;
                     } else {
                         self.keys &= !(1 << key);
                     }
@@ -2114,6 +2124,38 @@ impl Device {
             _ => {}
         }
     }
+}
+
+/// Which of up, down, left, right, A, B and X `devices` hold, read through `config`; with `taps`,
+/// also what went down since the menu last looked, though let go by now.
+fn menu_inputs(devices: &[Device], config: &InputConfig, taps: bool) -> [bool; 7] {
+    let pads: Vec<Pad> = devices
+        .iter()
+        .filter(|d| d.gamepad)
+        .map(|d| {
+            let mut pad = d.pad;
+            if taps {
+                for (held, tapped) in pad.buttons.iter_mut().zip(d.tapped.buttons) {
+                    *held |= tapped;
+                }
+            }
+            pad
+        })
+        .collect();
+    let keys = devices.iter().filter(|d| d.keyboard).fold(0u128, |k, d| k | d.keys | if taps { d.tapped_keys } else { 0 });
+    let mapped = config.resolve(&Raw { keys, pads: pads.clone() });
+    let merged = Pad::merged(&pads);
+    let key = |name: &str| gizlet_device_input::key_index(name).is_some_and(|i| keys & (1 << i) != 0);
+    use gizlet_device_input::Button;
+    [
+        mapped.down(Button::Up) || merged.axes[1] < -STICK_DIRECTION || key("ArrowUp"),
+        mapped.down(Button::Down) || merged.axes[1] > STICK_DIRECTION || key("ArrowDown"),
+        mapped.down(Button::Left) || merged.axes[0] < -STICK_DIRECTION || key("ArrowLeft"),
+        mapped.down(Button::Right) || merged.axes[0] > STICK_DIRECTION || key("ArrowRight"),
+        mapped.down(Button::A) || key("Enter") || key("Space"),
+        mapped.down(Button::B) || key("Escape") || key("Backspace"),
+        mapped.down(Button::X),
+    ]
 }
 
 const POS_DPAD_UP: usize = 11;
@@ -2664,6 +2706,63 @@ impl RouteWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pad_device() -> Device {
+        Device {
+            file: File::open("/dev/null").unwrap(),
+            path: PathBuf::from("/dev/input/event9"),
+            gamepad: true,
+            keyboard: false,
+            switch: false,
+            volume: false,
+            dedicated_volume: false,
+            abs: Vec::new(),
+            pad: Pad::default(),
+            keys: 0,
+            tapped: Pad::default(),
+            tapped_keys: 0,
+            grabbed: false,
+            home: None,
+            home_down: false,
+            probe_down: false,
+            probe: None,
+            seen: Vec::new(),
+            held_at_grab: Vec::new(),
+            skip_home: 0,
+        }
+    }
+
+    fn key_event(code: u16, value: i32) -> libc::input_event {
+        let mut event: libc::input_event = unsafe { std::mem::zeroed() };
+        event.type_ = EV_KEY;
+        event.code = code;
+        event.value = value;
+        event
+    }
+
+    #[test]
+    fn a_press_let_go_in_the_same_read_still_counts_once() {
+        let config = InputConfig::default();
+        let (down, a) = (1, 4);
+        let mut devices = vec![pad_device()];
+        let mut events = Events::default();
+        // D-pad down, then A, each pressed and let go, all read at once behind a slow frame.
+        for (code, value) in [(0x221, 1), (0x221, 0), (0x131, 1), (0x131, 0)] {
+            devices[0].event(&key_event(code, value), &mut events);
+        }
+        assert!(events.changed);
+        assert_eq!(menu_inputs(&devices, &config, false), [false; 7], "nothing is held now");
+        let pressed = menu_inputs(&devices, &config, true);
+        assert!(pressed[down] && pressed[a], "{pressed:?}");
+        assert_eq!(pressed.iter().filter(|p| **p).count(), 2);
+        // Once looked at, they are forgotten: the next read without presses has none.
+        devices[0].tapped = Pad::default();
+        assert_eq!(menu_inputs(&devices, &config, true), [false; 7]);
+        // A button still held is a press only by being held, as before.
+        devices[0].event(&key_event(0x220, 1), &mut events);
+        devices[0].event(&key_event(0x220, 2), &mut events);
+        assert!(menu_inputs(&devices, &config, false)[0] && menu_inputs(&devices, &config, true)[0]);
+    }
 
     #[test]
     fn finds_the_app_or_service_in_a_cgroup() {

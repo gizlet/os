@@ -54,6 +54,19 @@ fn code_of(result: Result<Value, Error>) -> &'static str {
 }
 
 #[test]
+fn a_launcher_gets_its_socket_with_every_permission_off_and_an_app_only_with_one() {
+    let root = temp("listen");
+    assert!(super::listens(&ctx(&root, Mode::Launcher, false, &[])), "hello and session.handoff, granted nothing");
+    assert!(super::listens(&ctx(&root, Mode::Launcher, true, &[])));
+    assert!(super::listens(&ctx(&root, Mode::Preview, false, &[])));
+    assert!(!super::listens(&ctx(&root, Mode::App, false, &[])), "an app granted nothing has no socket");
+    assert!(super::listens(&ctx(&root, Mode::App, false, &[Permission::AppsRead])));
+    // Kids mode takes saves away: an app granted only that has nothing left there.
+    assert!(!super::listens(&ctx(&root, Mode::App, true, &[Permission::SavesManage])));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn every_method_needs_its_permission_and_reads_its_params_strictly() {
     let root = temp("perm");
     let backend = mock(&root);
@@ -304,6 +317,18 @@ fn saves_go_to_a_zip_and_back_once_the_person_agrees() {
     let packages = ctx(&root, Mode::App, false, &[Permission::PackagesManage]);
     assert_eq!(code_of(call(&packages, &declining, "packages.uninstall", &json!({ "id": GAME }))), code::USER_CANCELLED);
     assert_eq!(code_of(call(&packages, &declining, "packages.uninstall", &json!({ "id": "io.gizlet.tailscale" }))), code::NOT_FOUND, "apps only");
+    // A wrong sequence, now or earlier this boot: refused as such, with no grant to ask for.
+    let locked = mock(&root).locked_out();
+    for (ctx, method, params) in [
+        (&manager, "saves.clear", json!({ "app_id": GAME })),
+        (&manager, "saves.import", json!({ "app_id": GAME, "src_in_home": "Backups/overeaten.zip" })),
+        (&packages, "packages.uninstall", json!({ "id": GAME })),
+    ] {
+        let error = call(ctx, &locked, method, &params).expect_err("refused");
+        assert_eq!((error.code, error.permission), (code::PERMISSION_DENIED, None), "{method}");
+        assert!(error.message.contains("until the handheld restarts"), "{method}: {}", error.message);
+    }
+    assert_eq!(fs::read_to_string(saves.join("config.ini")).unwrap(), "level = 3\n", "nothing was done");
     let _ = fs::remove_dir_all(root);
 }
 
@@ -343,7 +368,7 @@ fn the_socket_is_the_apps_alone_and_goes_with_its_run() {
     let uid = unsafe { libc::getuid() };
     let granted = ctx(&root, Mode::Launcher, false, &[Permission::AppsRead, Permission::StatusRead]);
     let ender: Ender = Box::new(|| {});
-    let broker = HostBroker::start_in(&root.join("host"), true, granted.clone(), Arc::new(mock(&root)), uid, paths.clone(), ender).unwrap();
+    let broker = HostBroker::start_in(&root.join("host"), granted.clone(), Arc::new(mock(&root)), uid, paths.clone(), ender).unwrap();
     let path = broker.path().unwrap().to_path_buf();
     assert_eq!(path, root.join("host").join(format!("{}.sock", crate::broker::socket_name(HALL))));
     {
@@ -371,7 +396,7 @@ fn the_socket_is_the_apps_alone_and_goes_with_its_run() {
     let _ = reader.read_line(&mut rest);
     assert!(rest.contains("invalid_params") || rest.is_empty());
     // Another user is told no: here, a proxy for a user this process is not.
-    let other = HostBroker::start_in(&root.join("host2"), true, granted, Arc::new(mock(&root)), uid + 1, paths, Box::new(|| {})).unwrap();
+    let other = HostBroker::start_in(&root.join("host2"), granted, Arc::new(mock(&root)), uid + 1, paths, Box::new(|| {})).unwrap();
     let mut refused = String::new();
     BufReader::new(UnixStream::connect(other.path().unwrap()).unwrap()).read_line(&mut refused).unwrap();
     assert!(refused.contains("\"type\":\"error\"") && refused.contains("permission_denied"), "{refused}");
@@ -403,7 +428,7 @@ fn asked_for_an_app_while(mode: Mode, as_launcher: LauncherMode) {
     });
     let launcher = ctx(&root, mode, false, &[Permission::AppsRead]);
     let backend = Arc::new(mock(&root).handing_off_in(paths.clone()));
-    let broker = HostBroker::start_in(&root.join("host"), true, launcher, backend, uid, paths.clone(), ender).unwrap();
+    let broker = HostBroker::start_in(&root.join("host"), launcher, backend, uid, paths.clone(), ender).unwrap();
     let stream = UnixStream::connect(broker.path().unwrap()).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut reader = BufReader::new(stream);

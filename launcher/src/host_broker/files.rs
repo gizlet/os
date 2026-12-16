@@ -439,10 +439,14 @@ fn request(ctx: &Ctx, backend: &dyn Backend, action: Action, target: &str, versi
     }
 }
 
-fn confirmed(answer: HostAnswer) -> Result<(), Error> {
+/// The person's answer for `ctx`'s app, as the error it gets when it is not yes. An app refused for
+/// a wrong sequence is told so, without a `permission`: no grant lets it ask again before the next
+/// boot.
+fn confirmed(ctx: &Ctx, answer: HostAnswer) -> Result<(), Error> {
     match answer {
         HostAnswer::Accepted => Ok(()),
         HostAnswer::Declined => Err(Error::new(code::USER_CANCELLED, "cancelled on the hardware overlay")),
+        HostAnswer::LockedOut => Err(Error::new(code::PERMISSION_DENIED, crate::confirm::host_lockout_message(&ctx.app_id))),
         HostAnswer::Unavailable => Err(Error::new(code::USER_CANCELLED, "there is no hardware overlay here to confirm it on")),
     }
 }
@@ -723,7 +727,7 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
     if space(start.fd.as_raw_fd()).is_some_and(|s| s.free < total) {
         return Err(Error::new(code::SPACE_EXHAUSTED, format!("restoring needs {total} bytes free")));
     }
-    confirmed(backend.confirm(ctx, request(ctx, backend, Action::RestoreSaves, id, "", total)))?;
+    confirmed(ctx, backend.confirm(ctx, request(ctx, backend, Action::RestoreSaves, id, "", total)))?;
     let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::new(code::INTERNAL, "saves without a name"))?.to_string();
     let staging = temp_name("restore");
     rfs::mkdir_at(start.fd.as_raw_fd(), &staging).map_err(|e| io_error(e, &staging))?;
@@ -788,7 +792,7 @@ pub fn saves_clear(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<Value, 
     let (start, dir, _, _) = saves_dir(ctx, backend, id)?;
     let _runs = backend.exclude_runs(id)?;
     let (bytes, _, _) = tree_size(dir.as_raw_fd(), start.dev, 0).map_err(|e| io_error(e, id))?;
-    confirmed(backend.confirm(ctx, request(ctx, backend, Action::ClearSaves, id, "", bytes)))?;
+    confirmed(ctx, backend.confirm(ctx, request(ctx, backend, Action::ClearSaves, id, "", bytes)))?;
     for name in rfs::names_raw(dir.as_raw_fd()).map_err(|e| io_error(e, id))? {
         rfs::remove(dir.as_raw_fd(), &name).map_err(|e| io_error(e, id))?;
     }
@@ -828,7 +832,7 @@ pub fn install_local(ctx: &Ctx, backend: &dyn Backend, source: Source<'_>, path:
         }
         let mut ask = request(ctx, backend, Action::InstallLocal, &manifest.id, &manifest.version, stat.size);
         ask.target_name = manifest.name_for(&ctx.lang).to_string();
-        confirmed(backend.confirm(ctx, ask))?;
+        confirmed(ctx, backend.confirm(ctx, ask))?;
         let (id, version) = backend.install_local(&copy)?;
         Ok(json!({ "id": id, "version": version }))
     });
@@ -848,7 +852,7 @@ pub fn uninstall(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<Value, Er
     }
     let version = app["version"].as_str().unwrap_or_default().to_string();
     let size = backend.package_size(id);
-    confirmed(backend.confirm(ctx, request(ctx, backend, Action::Uninstall, id, &version, size)))?;
+    confirmed(ctx, backend.confirm(ctx, request(ctx, backend, Action::Uninstall, id, &version, size)))?;
     let gc = backend.uninstall(id)?;
     Ok(json!({ "id": id, "gc_runtimes": gc }))
 }
