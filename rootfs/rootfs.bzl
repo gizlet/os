@@ -52,6 +52,7 @@ ROOTFS_FILES = {
     "//services/session:gizlet-session.service": "usr/lib/systemd/system/gizlet-session.service",
     "//services/splash:gizlet-splash.service": "usr/lib/systemd/system/gizlet-splash.service",
     "//rootfs:usr/lib/systemd/system/gizlet-services.service": "usr/lib/systemd/system/gizlet-services.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-shutdown-log.service": "usr/lib/systemd/system/gizlet-shutdown-log.service",
     "//rootfs:usr/lib/systemd/system/gizlet-ssh.service": "usr/lib/systemd/system/gizlet-ssh.service",
     "//rootfs:usr/lib/systemd/system/gizlet-switches.service": "usr/lib/systemd/system/gizlet-switches.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-boot-guard.service": "usr/lib/systemd/system/gizlet-usb-boot-guard.service",
@@ -112,6 +113,7 @@ ROOTFS_ENABLE = [
     # The services installed with `gizlet install` that start at boot.
     "gizlet-services.service",
     "gizlet-session.service",
+    "gizlet-shutdown-log.service",
     # The boot splash, from early boot until the Launcher takes the display.
     "gizlet-splash.service",
     "gizlet-switches.service",

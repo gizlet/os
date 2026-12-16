@@ -25,6 +25,8 @@ pub fn simulated_report() -> HardwareReport {
     let mut services = BTreeMap::new();
     services.insert("gizlet-power.service".into(), "active".into());
     services.insert("iwd.service".into(), "active".into());
+    services.insert("ssh.service".into(), "active".into());
+    services.insert("systemd-resolved.service".into(), "active".into());
 
     HardwareReport {
         meta: ReportMeta {
@@ -220,8 +222,19 @@ pub fn simulated_report() -> HardwareReport {
                 hard: Some("0".into()),
             }],
             bluetooth: Vec::new(),
+            ip_addrs: vec!["2: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> inet 192.168.1.42/24".into()],
+            ip_routes: vec!["default via 192.168.1.1 dev wlan0 proto dhcp src 192.168.1.42".into()],
+            ip_neigh: vec!["192.168.1.1 dev wlan0 lladdr [REDACTED_MAC] REACHABLE".into()],
+            listening_ports: vec!["LISTEN 0 128 0.0.0.0:22 0.0.0.0:*".into()],
+            resolved_status: Vec::new(),
+            wifi_station: vec![
+                "[wlan0]".into(),
+                "State                 connected".into(),
+                "Connected network     [REDACTED]".into(),
+            ],
             services,
             failed_units: Vec::new(),
+            network_journal: Vec::new(),
         },
         peripherals: PeripheralsSection {
             audio_cards: vec!["0 [rk817_int]: rk817_int".into()],

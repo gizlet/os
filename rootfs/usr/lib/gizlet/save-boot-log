@@ -1,27 +1,38 @@
 #!/bin/sh
-# save-boot-log boot|late: keep this boot's state and kernel log on the FAT
-# boot partition (partition 1 of the system disk) as gizlet.log, and again
-# 15 s later as gizlet-late.log, so a card can be diagnosed on any computer
-# without a serial cable. Failure here never stops the boot.
+# save-boot-log boot|late|shutdown: keep this boot's state and kernel log on the FAT
+# boot partition (partition 1 of the system disk) as gizlet.log, again 15 s later
+# as gizlet-late.log, and on clean shutdown as gizlet-shutdown.log, so a card can
+# be diagnosed on any computer without a serial cable. Failure here never stops
+# the boot or shutdown.
 boot_dev=$(/usr/lib/gizlet/gizlet-boot-device)
 [ -b "$boot_dev" ] || { echo 'Gizlet OS: boot partition missing, no gizlet.log'; exit 0; }
 dir=/run/gizlet-bootfs
 mkdir -p "$dir"
 
 # Mounts of the boot partition take this lock (see gizlet-mount-boot).
-# Runs SECTION_FUNCTION into FILE on the mounted boot partition.
+# Collects SECTION_FUNCTION in /run first so the FAT partition stays mounted rw
+# only for the final copy + atomic rename.
 write_log() {
+    tmp="/run/gizlet-log-$$.tmp"
+    "$1" > "$tmp" 2>&1
     (
         flock 9
-        /usr/lib/gizlet/gizlet-mount-boot "$dir" rw || { echo 'Gizlet OS: cannot mount boot partition, no gizlet.log'; exit 0; }
-        "$1" > "$dir/$2.new" 2>&1
-        mv "$dir/$2.new" "$dir/$2"
-        sync -f "$dir"
-        umount "$dir"
+        if /usr/lib/gizlet/gizlet-mount-boot "$dir" rw; then
+            if cp "$tmp" "$dir/$2.new"; then
+                mv "$dir/$2.new" "$dir/$2"
+            else
+                rm -f "$dir/$2.new"
+            fi
+            sync -f "$dir"
+            umount "$dir"
+        else
+            echo "Gizlet OS: cannot mount boot partition, no $2"
+        fi
     ) 9> /run/gizlet-bootfs.lock
+    rm -f "$tmp"
 }
 
-# Leave credentials and MAC-derived interface names out of shared logs.
+# Leave credentials, connected SSIDs, and MAC-derived interface names out of shared logs.
 redact_secrets() {
     sed -E \
         -e 's/(--passphrase)([= ][^[:space:]]*.*)/\1 [hidden]/g' \
@@ -29,6 +40,7 @@ redact_secrets() {
         -e 's/([Pp][Ss][Kk]=)[^[:space:]]*/\1[hidden]/g' \
         -e 's/([Pp]assphrase=)[^[:space:]]*/\1[hidden]/g' \
         -e 's/([Pp]assword=)[^[:space:]]*/\1[hidden]/g' \
+        -e 's/([Cc]onnected[[:space:]]+network([[:space:]]*:)?[[:space:]]+).*/\1[hidden]/g' \
         -e 's/(^|[^[:alnum:]_])(wlx|enx)[0-9a-fA-F]{12}([^[:alnum:]_]|$)/\1\2[hidden]\3/g' \
         -e 's/(^|[^[:alnum:]_])(wlx|enx)[0-9a-fA-F]{12}([^[:alnum:]_]|$)/\1\2[hidden]\3/g'
 }
@@ -313,6 +325,31 @@ boot_state() {
     dmesg | redact_secrets
 }
 
+network_state() {
+    echo '== network'
+    ip addr 2>&1 | redact_secrets
+    echo '-- routes'
+    ip route 2>&1 | redact_secrets
+    echo '-- neighbors'
+    ip neigh 2>&1 | redact_secrets
+    if command -v ss >/dev/null 2>&1; then
+        echo '-- listening sockets'
+        ss -tln 2>&1 | redact_secrets
+    fi
+    if command -v resolvectl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        echo '-- resolved'
+        resolvectl status 2>&1 | redact_secrets
+    fi
+    if command -v iwctl >/dev/null 2>&1 && systemctl is-active --quiet iwd 2>/dev/null; then
+        for net in /sys/class/net/*; do
+            [ -d "$net/wireless" ] || [ -d "$net/phy80211" ] || continue
+            wiface=${net##*/}
+            echo "-- iwctl station $(printf '%s' "$wiface" | redact_secrets)"
+            iwctl station "$wiface" show 2>&1 | redact_secrets
+        done
+    fi
+}
+
 # Devices that take a while to appear, such as USB keyboards, show up here.
 late_state() {
     echo '== Gizlet OS state 15 s after boot'
@@ -333,8 +370,7 @@ late_state() {
     for r in /sys/class/regulator/regulator.*; do
         echo "$(cat "$r/name"): state=$(cat "$r/state" 2>/dev/null) uV=$(cat "$r/microvolts" 2>/dev/null) users=$(cat "$r/num_users" 2>/dev/null)"
     done
-    echo '== network'
-    ip addr 2>&1 | redact_secrets
+    network_state
     echo '== failed units'
     systemctl --failed --no-pager --plain 2>&1
     echo '== Gizlet OS services'
@@ -356,7 +392,10 @@ late_state() {
     ls -l /run/gizlet-ssh 2>&1
     mountpoint /etc/shadow 2>&1
     echo '== unit logs'
-    journalctl -b --no-pager -o short-monotonic -u gizlet-splash -u gizlet-session -u gizlet-switches -u gizlet-ssh -u ssh -u iwd 2>&1 | redact_secrets | tail -n 80
+    journalctl -b --no-pager -o short-monotonic \
+        -u gizlet-splash -u gizlet-session -u gizlet-switches -u gizlet-ssh -u ssh -u iwd \
+        -u systemd-resolved -u systemd-networkd -u gizlet-remote -u gizlet-lan -u gizlet-power \
+        2>&1 | redact_secrets | tail -n 120
     if mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || [ -d /sys/kernel/debug/regulator ] || [ -r /sys/kernel/debug/gpio ]; then
         if [ -r /sys/kernel/debug/regulator/regulator_summary ]; then
             echo '== regulator summary'
@@ -382,9 +421,36 @@ late_state() {
     dmesg | redact_secrets
 }
 
+# Captured on clean shutdown/reboot while network, SSH, and volatile journald are still up.
+shutdown_state() {
+    echo '== Gizlet OS shutdown diagnostic log'
+    date -u '+captured_at_utc=%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true
+    [ -r /proc/uptime ] && printf 'uptime=%s\n' "$(cat /proc/uptime 2>/dev/null)"
+    hname=$(hostname 2>/dev/null || true)
+    [ -n "$hname" ] && printf 'hostname=%s\n' "$hname"
+    network_state
+    echo '== services'
+    for svc in iwd ssh gizlet-ssh systemd-resolved systemd-networkd gizlet-remote gizlet-lan gizlet-power gizlet-session; do
+        st=$(systemctl is-active "${svc}.service" 2>/dev/null || true)
+        printf '%s=%s\n' "${svc}.service" "${st:-unknown}"
+    done
+    echo '== failed units'
+    systemctl --failed --no-pager --plain 2>&1
+    echo '== ssh'
+    ls -l /run/gizlet-ssh 2>&1
+    echo '== unit logs'
+    journalctl -b --no-pager -o short-monotonic \
+        -u iwd -u ssh -u gizlet-ssh -u systemd-resolved -u systemd-networkd \
+        -u gizlet-remote -u gizlet-lan -u gizlet-power -u gizlet-switches -u gizlet-session \
+        2>&1 | redact_secrets | tail -n 250
+    echo '== dmesg'
+    dmesg | redact_secrets | tail -n 250
+}
+
 case "${1:-}" in
     boot) write_log boot_state gizlet.log ;;
     late) write_log late_state gizlet-late.log; : > /run/gizlet-late.done ;;
-    *) echo 'usage: save-boot-log boot|late' >&2; exit 2 ;;
+    shutdown) write_log shutdown_state gizlet-shutdown.log ;;
+    *) echo 'usage: save-boot-log boot|late|shutdown' >&2; exit 2 ;;
 esac
 exit 0

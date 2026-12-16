@@ -1,6 +1,9 @@
 //! Removes what identifies the device or its owner from reported text:
-//! secrets in `key=value` pairs, MAC addresses and MAC-derived interface
-//! names, and IPv4 addresses.
+//! secrets in `key=value` pairs, connected SSIDs, MAC addresses and
+//! MAC-derived interface names, IPv6 addresses, and public IPv4 addresses
+//! (preserving private/local IPv4 addresses for LAN/Mesh debugging).
+
+use std::net::Ipv6Addr;
 
 pub(super) fn redact_net_ifname(name: &str) -> String {
     if (name.starts_with("wlx") || name.starts_with("enx"))
@@ -14,7 +17,8 @@ pub(super) fn redact_net_ifname(name: &str) -> String {
 }
 
 /// Redacts Wi-Fi passphrases, SSIDs, passwords, tokens, MAC addresses,
-/// MAC-derived interface names (`wlx`/`enx`), and IPv4 addresses.
+/// MAC-derived interface names (`wlx`/`enx`), IPv6 addresses, and public IPv4
+/// addresses (preserving private/local IPv4 ranges for LAN debugging).
 pub fn redact_text(input: &str) -> String {
     input
         .split('\n')
@@ -28,9 +32,8 @@ fn redact_line(line: &str) -> String {
     for flag in ["--passphrase", "--password", "ssh-password"] {
         s = redact_after_ci(&s, flag, " [REDACTED]");
     }
-    for prefix in ["wpa_passphrase ", "Connected network: ", "Connected network : "] {
-        s = redact_after_ci(&s, prefix, "[REDACTED]");
-    }
+    s = redact_after_ci(&s, "wpa_passphrase ", "[REDACTED]");
+    s = redact_connected_network(&s);
     for key in [
         "passphrase=",
         "password=",
@@ -45,10 +48,42 @@ fn redact_line(line: &str) -> String {
     ] {
         s = redact_kv_ci(&s, key);
     }
-    s = redact_mac_ifnames(&s);
     s = redact_mac_addresses(&s);
+    s = redact_ipv6_addresses(&s);
+    s = redact_mac_ifnames(&s);
     s = redact_ipv4_addresses(&s);
     s
+}
+
+/// Redacts both `Connected network: MyWiFi` and `iwctl`'s whitespace-padded
+/// `Connected network     MyWiFi` while leaving blank values untouched.
+fn redact_connected_network(line: &str) -> String {
+    const LABEL: &str = "connected network";
+    let lower = line.to_ascii_lowercase();
+    let Some(pos) = lower.find(LABEL) else {
+        return line.to_string();
+    };
+    let bytes = line.as_bytes();
+    if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+        return line.to_string();
+    }
+    let mut i = pos + LABEL.len();
+    let mut saw_sep = false;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        saw_sep = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b':' {
+        saw_sep = true;
+        i += 1;
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+    }
+    if !saw_sep || i >= bytes.len() {
+        return line.to_string();
+    }
+    format!("{}[REDACTED]", &line[..i])
 }
 
 fn redact_after_ci(line: &str, needle: &str, replacement: &str) -> String {
@@ -208,15 +243,15 @@ fn is_mac_at(b: &[u8], i: usize) -> bool {
     true
 }
 
-fn redact_ipv4_addresses(line: &str) -> String {
+fn redact_ipv6_addresses(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while i < bytes.len() {
-        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.');
-        if prev_ok && bytes[i].is_ascii_digit() {
-            if let Some(len) = match_ipv4_at(bytes, i) {
-                out.push_str("[REDACTED_IP]");
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b':' || bytes[i - 1] == b'_');
+        if prev_ok && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            if let Some(len) = match_ipv6_at(bytes, i) {
+                out.push_str("[REDACTED_IPV6]");
                 i += len;
                 continue;
             }
@@ -228,8 +263,106 @@ fn redact_ipv4_addresses(line: &str) -> String {
     out
 }
 
-fn match_ipv4_at(b: &[u8], start: usize) -> Option<usize> {
+fn match_ipv6_at(b: &[u8], start: usize) -> Option<usize> {
     let mut i = start;
+    let mut colons = 0usize;
+    while i < b.len() && (b[i].is_ascii_hexdigit() || b[i] == b':' || b[i] == b'.') {
+        if b[i] == b':' {
+            colons += 1;
+        }
+        i += 1;
+    }
+    while i > start && b[i - 1] == b'.' {
+        i -= 1;
+    }
+    if colons < 2 || i - start < 2 {
+        return None;
+    }
+    let base = std::str::from_utf8(&b[start..i]).ok()?;
+    let mut end = i;
+
+    // Optional zone/scope identifier like %wlan0
+    if end < b.len() && b[end] == b'%' {
+        let z_start = end + 1;
+        let mut z = z_start;
+        while z < b.len()
+            && (b[z].is_ascii_alphanumeric() || b[z] == b'.' || b[z] == b'_' || b[z] == b'-')
+        {
+            z += 1;
+        }
+        if z > z_start {
+            end = z;
+        }
+    }
+
+    // Optional CIDR prefix length like /64
+    let mut has_prefix_len = false;
+    if end < b.len() && b[end] == b'/' {
+        let p_start = end + 1;
+        let mut p = p_start;
+        while p < b.len() && b[p].is_ascii_digit() && p - p_start < 3 {
+            p += 1;
+        }
+        if p > p_start {
+            if let Ok(prefix) = std::str::from_utf8(&b[p_start..p]).ok()?.parse::<u8>() {
+                if prefix <= 128 {
+                    end = p;
+                    has_prefix_len = true;
+                }
+            }
+        }
+    }
+
+    let next_ok = end == b.len()
+        || !(b[end].is_ascii_alphanumeric() || b[end] == b':' || b[end] == b'_');
+    if !next_ok {
+        return None;
+    }
+    // Keep bare `::` (e.g. `[::]:22` wildcard bind) unless given a CIDR prefix like `::/0`.
+    if base == "::" && !has_prefix_len {
+        return None;
+    }
+    base.parse::<Ipv6Addr>().ok()?;
+    Some(end - start)
+}
+
+fn is_private_or_local_ipv4([a, b, c, d]: [u8; 4]) -> bool {
+    (a == 0 && b == 0 && c == 0 && d == 0)
+        || a == 10
+        || (a == 100 && (64..=127).contains(&b))
+        || a == 127
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+}
+
+fn redact_ipv4_addresses(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.');
+        if prev_ok && bytes[i].is_ascii_digit() {
+            if let Some((len, octets)) = match_ipv4_at(bytes, i) {
+                if is_private_or_local_ipv4(octets) {
+                    out.push_str(&line[i..i + len]);
+                } else {
+                    out.push_str("[REDACTED_IP]");
+                }
+                i += len;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn match_ipv4_at(b: &[u8], start: usize) -> Option<(usize, [u8; 4])> {
+    let mut i = start;
+    let mut octets = [0u8; 4];
     for oct in 0..4 {
         let num_start = i;
         while i < b.len() && b[i].is_ascii_digit() && i - num_start < 3 {
@@ -242,6 +375,7 @@ fn match_ipv4_at(b: &[u8], start: usize) -> Option<usize> {
         if val > 255 {
             return None;
         }
+        octets[oct] = val as u8;
         if oct < 3 {
             if i >= b.len() || b[i] != b'.' {
                 return None;
@@ -271,5 +405,5 @@ fn match_ipv4_at(b: &[u8], start: usize) -> Option<usize> {
     if i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
         return None;
     }
-    Some(i - start)
+    Some((i - start, octets))
 }

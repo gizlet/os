@@ -3422,6 +3422,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.command("printf '%s\\n' '[boot]' 'entry=bin/hello' > /data/device/boot.ini")
         console.command("echo persistent-user-file > /home/check")
         console.command("while [ ! -e /run/gizlet-late.done ]; do sleep 1; done")
+        console.command("systemctl stop gizlet-shutdown-log.service")
         console.stop()
     log = subprocess.run(["mtype", "-i", f"{private}@@{parts['boot'][1]}", "::gizlet.log"],
                          check=True, capture_output=True, text=True).stdout
@@ -3434,10 +3435,15 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     late = subprocess.run(["mtype", "-i", f"{private}@@{parts['boot'][1]}", "::gizlet-late.log"],
                           check=True, capture_output=True, text=True).stdout
     # The late log carries the launcher's own output, captured by boot-session.
-    for marker in ("15 s after boot", "== usb devices", "== regulators", "== session output",
-                   "Gizlet launcher: no display", "== processes", "== dmesg"):
+    for marker in ("15 s after boot", "== usb devices", "== regulators", "== network", "-- routes",
+                   "== session output", "Gizlet launcher: no display", "== processes", "== dmesg"):
         assert marker in late, f"gizlet-late.log lacks {marker!r}"
-    print("gizlet.log and gizlet-late.log saved on the boot partition")
+    shutdown = subprocess.run(["mtype", "-i", f"{private}@@{parts['boot'][1]}", "::gizlet-shutdown.log"],
+                              check=True, capture_output=True, text=True).stdout
+    for marker in ("== Gizlet OS shutdown diagnostic log", "== network", "-- routes", "-- listening sockets",
+                   "== services", "== unit logs", "== dmesg"):
+        assert marker in shutdown, f"gizlet-shutdown.log lacks {marker!r}"
+    print("gizlet.log, gizlet-late.log and gizlet-shutdown.log saved on the boot partition")
     # A card powered off while the boot partition was mounted keeps FAT's dirty
     # flag; the first mount of the next boot checks and clears it.
     set_fat_dirty(private, parts["boot"][1], True)

@@ -955,6 +955,7 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
     }
 
     let mut net_interfaces = Vec::new();
+    let mut raw_wifi_ifaces = Vec::new();
     for entry in sorted_dir_entries(&paths.net_dir) {
         let Some(raw_name) = entry.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -963,6 +964,7 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
             continue;
         }
         let kind = if entry.join("wireless").is_dir() || entry.join("phy80211").is_dir() {
+            raw_wifi_ifaces.push(raw_name.to_string());
             "wifi"
         } else if raw_name.starts_with("usb") || raw_name.starts_with("enx") {
             "usb-net"
@@ -1016,13 +1018,24 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
 
     let mut services = BTreeMap::new();
     let mut failed_units = Vec::new();
+    let mut ip_addrs = Vec::new();
+    let mut ip_routes = Vec::new();
+    let mut ip_neigh = Vec::new();
+    let mut listening_ports = Vec::new();
+    let mut resolved_status = Vec::new();
+    let mut wifi_station = Vec::new();
+
     if paths.run_commands {
         for svc in [
             "gizlet-power.service",
             "iwd.service",
+            "ssh.service",
+            "gizlet-ssh.service",
             "bluetooth.service",
+            "systemd-resolved.service",
             "systemd-networkd.service",
             "gizlet-remote.service",
+            "gizlet-lan.service",
             "gizlet-audio-jack.service",
         ] {
             if let Some(st) = run_command_bounded("systemctl", &["is-active", svc], 256) {
@@ -1043,7 +1056,64 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
                 }
             }
         }
+        ip_addrs = run_redacted_lines("ip", &["addr"], 32 * 1024, 120);
+        ip_routes = run_redacted_lines("ip", &["route"], 16 * 1024, 60);
+        ip_neigh = run_redacted_lines("ip", &["neigh"], 16 * 1024, 60);
+        listening_ports = run_redacted_lines("ss", &["-tln"], 16 * 1024, 60);
+        if services.get("systemd-resolved.service").map(String::as_str) == Some("active") {
+            resolved_status = run_redacted_lines("resolvectl", &["status"], 32 * 1024, 100);
+        }
+        if services.get("iwd.service").map(String::as_str) == Some("active") {
+            for iface in &raw_wifi_ifaces {
+                let lines = run_redacted_lines("iwctl", &["station", iface, "show"], 16 * 1024, 40);
+                if !lines.is_empty() {
+                    wifi_station.push(format!("[{}]", redact_net_ifname(iface)));
+                    wifi_station.extend(lines);
+                }
+            }
+        }
     }
+
+    let network_journal_raw = match &paths.network_journal_override {
+        Some(text) => Some(text.clone()),
+        None if paths.run_commands => run_command_bounded(
+            "journalctl",
+            &[
+                "-b",
+                "--no-pager",
+                "-o",
+                "short-monotonic",
+                "-n",
+                "150",
+                "-u",
+                "iwd",
+                "-u",
+                "ssh",
+                "-u",
+                "gizlet-ssh",
+                "-u",
+                "systemd-resolved",
+                "-u",
+                "systemd-networkd",
+                "-u",
+                "gizlet-remote",
+                "-u",
+                "gizlet-lan",
+            ],
+            128 * 1024,
+        ),
+        None => None,
+    };
+    let network_journal = network_journal_raw
+        .map(|text| {
+            redact_text(&text)
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
 
     ConnectivitySection {
         usb_route_summary,
@@ -1051,9 +1121,30 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
         net_interfaces,
         rfkill,
         bluetooth,
+        ip_addrs,
+        ip_routes,
+        ip_neigh,
+        listening_ports,
+        resolved_status,
+        wifi_station,
         services,
         failed_units,
+        network_journal,
     }
+}
+
+fn run_redacted_lines(program: &str, args: &[&str], limit: usize, max_lines: usize) -> Vec<String> {
+    run_command_bounded(program, args, limit)
+        .map(|raw| {
+            redact_text(&raw)
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.is_empty())
+                .take(max_lines)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub(super) fn collect_peripherals(paths: &ReportPaths) -> PeripheralsSection {
