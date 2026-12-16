@@ -677,13 +677,13 @@ pub struct ScanSummary {
     pub scan_ms: u64,
 }
 
-/// Flattens `rules_file` and installed Schema 5 app manifests into [`RuleSource`] entries.
+/// Flattens `rules_file` and installed Schema 5 app & service manifests into [`RuleSource`] entries.
 pub fn collect_rule_sources(library: &Library, rules_file: &AssetRulesFile) -> Vec<RuleSource> {
     let mut seen_slots: BTreeSet<(String, String)> = BTreeSet::new();
     let mut out = Vec::new();
 
-    // Installed Schema 5 manifests take precedence so local/sideloaded apps work offline.
-    for pkg in library.scan() {
+    // Installed Schema 5 manifests (apps + services) take precedence so local/sideloaded packages work offline.
+    for pkg in library.scan().into_iter().chain(library.service_packages()) {
         if pkg.manifest.schema() < 5 {
             continue;
         }
@@ -800,14 +800,19 @@ pub fn scan_roots(
         Ok((true, index.clone()))
     })?;
 
-    // Collect installed apps before acquiring `asset-bindings.lock` so the lock wraps
-    // strictly the read-modify-write transaction on `asset-bindings.json`.
-    let installed_apps = library.scan();
+    // Collect installed apps and services before acquiring `asset-bindings.lock` so the lock
+    // wraps strictly the read-modify-write transaction on `asset-bindings.json`.
+    let installed_packages: Vec<App> = library
+        .scan()
+        .into_iter()
+        .chain(library.service_packages())
+        .collect();
 
-    // Reconcile `auto` bindings for installed apps inside the shared lock without touching
-    // any `manual` or `unpacked` binding (including ones saved while the scan was running).
-    update_bindings(library.prefix(), |bindings| {
+    // Reconcile `auto` bindings for installed apps & services inside the shared lock without
+    // touching any `manual` or `unpacked` binding (including ones saved while the scan ran).
+    let changed_services = update_bindings(library.prefix(), |bindings| {
         let mut bindings_changed = false;
+        let mut changed_services: BTreeSet<String> = BTreeSet::new();
 
         for slots in bindings.apps.values() {
             for b in slots.values() {
@@ -817,11 +822,12 @@ pub fn scan_roots(
             }
         }
 
-        for pkg in &installed_apps {
+        for pkg in &installed_packages {
             if pkg.manifest.schema() < 5 {
                 continue;
             }
             let app_id = pkg.id();
+            let is_service = pkg.manifest.kind() == crate::apps::Kind::Service;
             for asset in &pkg.manifest.assets {
                 if !asset.is_local_capable() {
                     continue;
@@ -850,6 +856,9 @@ pub fn scan_roots(
                             .insert(asset.name.clone(), new_binding);
                         bindings_changed = true;
                         summary.auto_bindings_updated += 1;
+                        if is_service {
+                            changed_services.insert(app_id.to_string());
+                        }
                     }
                 } else if let Some(old) = existing {
                     // Only prune a stale Auto binding if its volume was just rescanned and no longer has a hit.
@@ -865,14 +874,21 @@ pub fn scan_roots(
                                 bindings.apps.remove(app_id);
                             }
                             bindings_changed = true;
+                            if is_service {
+                                changed_services.insert(app_id.to_string());
+                            }
                         }
                     }
                 }
             }
         }
 
-        Ok((bindings_changed, ()))
+        Ok((bindings_changed, changed_services))
     })?;
+
+    for svc_id in changed_services {
+        library.refresh_service_unit_if_available(&svc_id);
+    }
 
     Ok(summary)
 }
@@ -1340,6 +1356,11 @@ fn resolve_binding_status(
 ) -> SlotStatus {
     if let Some(vol_key) = binding.volume.as_deref() {
         if !mounted.is_volume_mounted(vol_key) {
+            if hosted_installed {
+                return SlotStatus::Hosted {
+                    path: hosted_slot_path(pkg, asset).to_string_lossy().into_owned(),
+                };
+            }
             let label = index
                 .volumes
                 .get(vol_key)

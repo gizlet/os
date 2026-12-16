@@ -671,7 +671,7 @@ impl Library {
     }
 
     /// Installed service packages, by ID.
-    fn service_packages(&self) -> Vec<App> {
+    pub(crate) fn service_packages(&self) -> Vec<App> {
         let mut found: Vec<App> = fs::read_dir(self.services_dir())
             .into_iter()
             .flatten()
@@ -2428,6 +2428,70 @@ pub(crate) mod tests {
         assert!(!offline_text.contains(&req_line), "offline slot must not emit stale BindReadOnlyPaths:\n{offline_text}");
         assert!(offline_text.lines().any(|l| l == opt_line), "online optional slot remains bound:\n{offline_text}");
         assert!(lib.prepare_service_assets(svc_id).unwrap_err().contains("offline"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_roots_discovers_sideloaded_service_detect_rules_and_refreshes_unit() {
+        let dir = temp("svc-scan-roots");
+        let (lib, units) = library(&dir);
+        let svc_id = "dev.example.scansvc";
+        let manifest = serde_json::json!({
+            "schema": 5,
+            "kind": "service",
+            "id": svc_id,
+            "name": "Scan Service",
+            "version": "1.0.0",
+            "runtime": 1,
+            "target": apps::device_target(),
+            "tier": "lite",
+            "entry": "bin/hello",
+            "settings": "bin/hello",
+            "assets": [{
+                "name": "models",
+                "kind": "dir",
+                "mount": "models",
+                "download": false,
+                "required": true,
+                "detect": [{ "files": ["sideloaded-svc-unique.model"] }]
+            }]
+        });
+        let pkg_path = package(&dir, &manifest.to_string(), &[]);
+        lib.install(&pkg_path).unwrap();
+
+        let storage = dir.join("tf2");
+        let model_dir = storage.join("ai-pack");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(model_dir.join("sideloaded-svc-unique.model"), b"MODEL-WEIGHTS").unwrap();
+
+        // Pass an EMPTY Store rules file so the rule MUST come from the installed service's manifest!
+        let mounted = crate::local_assets::MountedVolumes::detect();
+        let summary = crate::local_assets::scan_roots(
+            &lib,
+            &crate::local_assets::AssetRulesFile::default(),
+            std::slice::from_ref(&storage),
+            &mounted,
+        )
+        .unwrap();
+        assert_eq!(summary.matches_found, 1);
+        assert_eq!(summary.auto_bindings_updated, 1);
+
+        let bindings = crate::local_assets::load_bindings(lib.prefix());
+        let canon_model_dir = fs::canonicalize(&model_dir).unwrap();
+        assert_eq!(bindings.apps[svc_id]["models"].mode, crate::local_assets::BindingMode::Auto);
+        assert_eq!(bindings.apps[svc_id]["models"].path, canon_model_dir.to_string_lossy());
+
+        // Registered systemd unit must also be refreshed automatically with `BindReadOnlyPaths=`.
+        let unit_text = units.lock().unwrap().text.get(&unit(svc_id)).cloned().unwrap();
+        let expected_bind = format!(
+            "BindReadOnlyPaths={}:{}",
+            canon_model_dir.display(),
+            lib.services_dir().join(svc_id).join("models").display()
+        );
+        assert!(
+            unit_text.lines().any(|l| l == expected_bind),
+            "expected `{expected_bind}` in refreshed unit:\n{unit_text}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

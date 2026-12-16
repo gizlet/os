@@ -1466,7 +1466,7 @@ fn concurrent_scan_and_manual_bind_never_lose_protected_bindings() {
     assert_eq!(final_b.apps[app_id]["slot-c"].mode, BindingMode::Unpacked);
 }
 
-// ── Test 11 [P2]: LocalBypass allows runner entry inside hosted asset slot ───
+// ── Test 11 [P1/P2]: File+download rejection & LocalBypass runner entries ────
 
 #[test]
 fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
@@ -1474,11 +1474,11 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
     let prefix = tmp.0.join("data");
     let lib = Library::new(prefix.clone());
 
-    // 1) Runner app whose `entry` IS a `download = true, required = true, kind = "file"` slot.
-    let rom_id = "io.gizlet.bypass-rom";
-    let rom_gzla = make_gzla(rom_id, "rom", "", &[("rom.gba", b"GBA-ROM-DATA")]);
-    let rom_manifest = serde_json::json!({
-        "schema": 5, "kind": "app", "id": rom_id, "name": "Bypass ROM",
+    // 1) [P1] `kind = "file"` with `download = true` MUST be rejected (hosted `.gzla` packs are dir archives).
+    let bad_file_id = "io.gizlet.bad-hosted-file";
+    let dummy_gzla = make_gzla(bad_file_id, "rom", "", &[("rom.gba", b"GBA-ROM-DATA")]);
+    let bad_manifest = serde_json::json!({
+        "schema": 5, "kind": "app", "id": bad_file_id, "name": "Bad Hosted File",
         "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
         "runner": "github.com/gizlet/runtime-retroarch",
         "entry": "roms/game.gba",
@@ -1489,39 +1489,23 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
                 "mount": "roms/game.gba",
                 "download": true,
                 "required": true,
-                "size": rom_gzla.len(),
-                "sha256": sha256_hex(&rom_gzla),
-                "detect": [{ "extensions": [".gba"], "sha256": [sha256_hex(b"GBA-ROM-DATA")] }]
+                "size": dummy_gzla.len(),
+                "sha256": sha256_hex(&dummy_gzla)
             }
         ]
     });
-    // Package `.gzl` has ONLY `manifest.json` — NO `roms/game.gba` inside `.gzl`!
-    let rom_gzl_path = tmp.0.join("bypass-rom.gzl");
-    fs::write(&rom_gzl_path, make_schema5_gzl(rom_manifest)).unwrap();
-
-    // Missing required hosted slot MUST still fail.
+    let err = apps::Manifest::parse(&bad_manifest.to_string())
+        .expect_err("kind = \"file\" with download = true must be rejected");
+    assert!(err.contains("download = false"), "unexpected error: {err}");
+    let bad_gzl_path = tmp.0.join("bad-hosted-file.gzl");
+    fs::write(&bad_gzl_path, make_schema5_gzl(bad_manifest)).unwrap();
     assert!(
-        lib.install_with_assets(&rom_gzl_path, &[]).is_err(),
-        "omitting a required hosted slot must fail"
+        lib.install_with_assets(&bad_gzl_path, &[]).is_err(),
+        "installing a kind=file download=true package must fail"
     );
 
-    // Satisfying the slot via `AssetSource::LocalBypass` MUST succeed even though staging has no `roms/game.gba`.
-    let installed_rom = lib
-        .install_with_assets(
-            &rom_gzl_path,
-            &[apps::AssetInput {
-                name: "rom".into(),
-                mount: "roms/game.gba".into(),
-                size: rom_gzla.len() as u64,
-                sha256: sha256_hex(&rom_gzla),
-                source: apps::AssetSource::LocalBypass,
-            }],
-        )
-        .expect("LocalBypass file slot must satisfy deferred runner entry");
-    assert_eq!(installed_rom.id(), rom_id);
-    assert!(!installed_rom.dir.join("roms/game.gba").exists());
-
-    // 2) Runner app whose `entry` lives inside a `download = true, required = true, kind = "dir"` slot.
+    // 2) Runner app whose `entry` lives inside a `download = true, required = true, kind = "dir"`
+    //    slot (`mount = "gamedata"` and `mount = ""`).
     let dir_id = "io.gizlet.bypass-dir";
     let dir_gzla = make_gzla(dir_id, "gamedata", "gamedata", &[("game.exe", b"EXE-DATA")]);
     let dir_manifest = serde_json::json!({
@@ -1544,6 +1528,14 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
     });
     let dir_gzl_path = tmp.0.join("bypass-dir.gzl");
     fs::write(&dir_gzl_path, make_schema5_gzl(dir_manifest)).unwrap();
+
+    // Missing required hosted slot MUST still fail.
+    assert!(
+        lib.install_with_assets(&dir_gzl_path, &[]).is_err(),
+        "omitting a required hosted slot must fail"
+    );
+
+    // Satisfying via `AssetSource::LocalBypass` MUST succeed even though staging has no `gamedata/game.exe`.
     let installed_dir = lib
         .install_with_assets(
             &dir_gzl_path,
@@ -1557,9 +1549,10 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
         )
         .expect("LocalBypass dir slot must satisfy deferred runner entry");
     assert_eq!(installed_dir.id(), dir_id);
+    assert!(!installed_dir.dir.join("gamedata/game.exe").exists());
 
-    // 3) End-to-end through `Store::install`: pre-installed runner + pre-indexed local ROM file
-    // triggers 0 B `LocalBypass` download and installs cleanly without `has no entry file`.
+    // 3) End-to-end through `Store::install`: pre-installed runner + pre-indexed local dir
+    //    triggers 0 B `LocalBypass` download and installs cleanly without `has no entry file`.
     let runner_id = "io.gizlet.runtime-retroarch";
     let runner_dir = lib.runtimes_dir().join(runner_id);
     fs::create_dir_all(runner_dir.join("bin")).unwrap();
@@ -1587,30 +1580,28 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
     )
     .unwrap();
 
-    let store_app_id = "io.gizlet.store-bypass-rom";
-    let local_rom_bytes = b"STORE-BYPASS-GBA-ROM-CONTENT";
-    let local_rom_sha = sha256_hex(local_rom_bytes);
+    let store_app_id = "io.gizlet.store-bypass-dir";
     let local_root = tmp.0.join("local-tf2");
-    fs::create_dir_all(&local_root).unwrap();
-    let local_rom_path = local_root.join("mygame.gba");
-    fs::write(&local_rom_path, local_rom_bytes).unwrap();
+    let local_pack_dir = local_root.join("my-romset");
+    fs::create_dir_all(&local_pack_dir).unwrap();
+    fs::write(local_pack_dir.join("unique-bypass-entry.gba"), b"STORE-BYPASS-ROM").unwrap();
 
-    let store_gzla = make_gzla(store_app_id, "rom", "", &[("game.gba", local_rom_bytes)]);
+    let store_gzla = make_gzla(store_app_id, "romset", "roms", &[("unique-bypass-entry.gba", b"STORE-BYPASS-ROM")]);
     let store_manifest = serde_json::json!({
-        "schema": 5, "kind": "app", "id": store_app_id, "name": "Store Bypass ROM",
+        "schema": 5, "kind": "app", "id": store_app_id, "name": "Store Bypass Dir",
         "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
         "runner": "github.com/gizlet/runtime-retroarch",
-        "entry": "roms/game.gba",
+        "entry": "roms/unique-bypass-entry.gba",
         "assets": [
             {
-                "name": "rom",
-                "kind": "file",
-                "mount": "roms/game.gba",
+                "name": "romset",
+                "kind": "dir",
+                "mount": "roms",
                 "download": true,
                 "required": true,
                 "size": store_gzla.len(),
                 "sha256": sha256_hex(&store_gzla),
-                "detect": [{ "extensions": [".gba"], "sha256": [local_rom_sha] }]
+                "detect": [{ "files": ["unique-bypass-entry.gba"] }]
             }
         ]
     });
@@ -1621,18 +1612,17 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
         schema: 1,
         generated_at: "2026-12-17T00:00:00Z".into(),
         entries: vec![AssetRuleEntry {
-            repo: "github.com/gizlet/store-bypass-rom".into(),
+            repo: "github.com/gizlet/store-bypass-dir".into(),
             id: store_app_id.into(),
-            name: "Store Bypass ROM".into(),
+            name: "Store Bypass Dir".into(),
             names: BTreeMap::new(),
-            asset: "rom".into(),
-            kind: AssetKind::File,
-            mount: "roms/game.gba".into(),
+            asset: "romset".into(),
+            kind: AssetKind::Dir,
+            mount: "roms".into(),
             required: true,
             download: true,
             detect: vec![DetectRule {
-                extensions: vec![".gba".into()],
-                sha256: vec![local_rom_sha.clone()],
+                files: vec!["unique-bypass-entry.gba".into()],
                 ..DetectRule::default()
             }],
         }],
@@ -1645,16 +1635,15 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
         let gzla_hits = Arc::clone(&gzla_hits);
         let store_gzl = store_gzl.clone();
         let store_gzla = store_gzla.clone();
-        let local_rom_sha = local_rom_sha.clone();
         spawn_mock_server(move |req| {
             let path_only = req.path.split('?').next().unwrap_or(&req.path);
             match (req.method.as_str(), path_only) {
-                ("GET", "/api/v1/gizlets/github.com/gizlet/store-bypass-rom/install") => {
+                ("GET", "/api/v1/gizlets/github.com/gizlet/store-bypass-dir/install") => {
                     let body = serde_json::json!({
-                        "repo": "github.com/gizlet/store-bypass-rom",
+                        "repo": "github.com/gizlet/store-bypass-dir",
                         "repository_id": 9100,
                         "id": store_app_id,
-                        "name": "Store Bypass ROM",
+                        "name": "Store Bypass Dir",
                         "kind": "app",
                         "version": "1.0.0",
                         "tag": "v1.0.0",
@@ -1666,11 +1655,11 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
                             "sha256": sha256_hex(&store_gzl),
                             "url": "/dl/store-bypass.gzl",
                             "assets": [{
-                                "name": "rom", "kind": "file", "mount": "roms/game.gba",
+                                "name": "romset", "kind": "dir", "mount": "roms",
                                 "download": true, "required": true,
-                                "file": "rom.gzla", "size": store_gzla.len(), "sha256": sha256_hex(&store_gzla),
-                                "url": "/dl/rom.gzla",
-                                "detect": [{ "extensions": [".gba"], "sha256": [local_rom_sha] }]
+                                "file": "romset.gzla", "size": store_gzla.len(), "sha256": sha256_hex(&store_gzla),
+                                "url": "/dl/romset.gzla",
+                                "detect": [{ "files": ["unique-bypass-entry.gba"] }]
                             }]
                         },
                         "runtimes": [{
@@ -1684,7 +1673,7 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
                     MockResp { status: 200, etag: None, body }
                 }
                 ("GET", "/dl/store-bypass.gzl") => MockResp { status: 200, etag: None, body: store_gzl.clone() },
-                ("GET", "/dl/rom.gzla") => {
+                ("GET", "/dl/romset.gzla") => {
                     gzla_hits.fetch_add(1, Ordering::SeqCst);
                     MockResp { status: 200, etag: None, body: store_gzla.clone() }
                 }
@@ -1697,7 +1686,7 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
     std::env::set_var("GIZLET_TIER", "lite");
     let store = Store::new(&lib);
     store
-        .install(&lib, "github.com/gizlet/store-bypass-rom", Some(Channel::Stable), &mut |_| {})
+        .install(&lib, "github.com/gizlet/store-bypass-dir", Some(Channel::Stable), &mut |_| {})
         .expect("Store::install must succeed with LocalBypass for runner entry inside hosted slot");
     assert_eq!(
         gzla_hits.load(Ordering::SeqCst),
@@ -1705,5 +1694,74 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
         "hosted .gzla must NOT be downloaded when LocalBypass satisfies it"
     );
     let bindings = local_assets::load_bindings(&prefix);
-    assert_eq!(bindings.apps[store_app_id]["rom"].mode, BindingMode::Auto);
+    assert_eq!(bindings.apps[store_app_id]["romset"].mode, BindingMode::Auto);
+}
+
+// ── Test 12 [P1]: Offline TF2 binding falls back to installed Hosted pack ────
+
+#[test]
+fn offline_local_binding_falls_back_to_installed_hosted_pack() {
+    let tmp = TempDir::new("offline-hosted-fallback");
+    let prefix = tmp.0.join("data");
+    let lib = Library::new(prefix.clone());
+    let app_id = "io.gizlet.hosted-fallback";
+
+    let gzla = make_gzla(app_id, "gamedata", "game", &[("world.pak", b"HOSTED-COPY")]);
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": app_id, "name": "Hosted Fallback",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [{
+            "name": "gamedata", "kind": "dir", "mount": "game",
+            "download": true, "required": true,
+            "size": gzla.len(), "sha256": sha256_hex(&gzla),
+            "detect": [{ "files": ["world.pak"] }]
+        }]
+    }));
+    let gzl_path = tmp.0.join("app.gzl");
+    let gzla_path = tmp.0.join(apps::asset_file(app_id, "gamedata"));
+    fs::write(&gzl_path, &gzl).unwrap();
+    fs::write(&gzla_path, &gzla).unwrap();
+
+    let pkg = lib
+        .install_with_assets(
+            &gzl_path,
+            &[apps::AssetInput {
+                name: "gamedata".into(),
+                mount: "game".into(),
+                size: gzla.len() as u64,
+                sha256: sha256_hex(&gzla),
+                source: apps::AssetSource::File(gzla_path),
+            }],
+        )
+        .unwrap();
+    assert!(lib.is_hosted_asset_installed(&pkg, "gamedata"));
+
+    // Scan TF2 containing a matching copy -> creates an `Auto` binding on `uuid:TF2-FB`.
+    let tf2 = tmp.0.join("tf2");
+    let tf2_game = tf2.join("game-copy");
+    fs::create_dir_all(&tf2_game).unwrap();
+    fs::write(tf2_game.join("world.pak"), b"TF2-COPY").unwrap();
+    let mounted_tf2 = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:TF2-FB".into(),
+        label: "TF2".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    }]);
+    local_assets::scan_roots(&lib, &AssetRulesFile::default(), std::slice::from_ref(&tf2), &mounted_tf2).unwrap();
+    let bindings = local_assets::load_bindings(&prefix);
+    assert_eq!(bindings.apps[app_id]["gamedata"].mode, BindingMode::Auto);
+
+    // Unplug TF2 -> MUST fall back to the installed `Hosted` copy instead of reporting `Offline`!
+    let unplugged = MountedVolumes::from_volumes(vec![]);
+    let slots = local_assets::resolve_app_slots(&lib, &pkg, &unplugged);
+    assert_eq!(slots.len(), 1);
+    assert_eq!(
+        slots[0].status,
+        SlotStatus::Hosted { path: pkg.dir.join("game").to_string_lossy().into_owned() },
+        "unplugged TF2 must fall back to installed Hosted pack"
+    );
+    local_assets::check_launch_readiness(&lib, &pkg, &unplugged)
+        .expect("app with installed hosted pack must remain launchable when TF2 is removed");
+    let prep = local_assets::prepare_launch(&lib, &pkg, &unplugged, false).unwrap();
+    assert!(prep.mount_plan.is_none(), "fallback to Hosted needs no local bind mount");
 }

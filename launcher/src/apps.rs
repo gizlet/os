@@ -477,6 +477,12 @@ impl Manifest {
                 if asset.kind == AssetKind::File && asset.mount.is_empty() {
                     return Err(format!("file asset {:?} must declare a non-empty mount", asset.name));
                 }
+                if asset.kind == AssetKind::File && asset.download {
+                    return Err(format!(
+                        "file asset {:?} must set download = false (hosted .gzla packs are directory archives)",
+                        asset.name
+                    ));
+                }
                 if let Some(title) = &asset.title {
                     if title.chars().count() > 80 {
                         return Err(format!("asset {:?} title exceeds 80 characters", asset.name));
@@ -1863,6 +1869,11 @@ impl Library {
             .ok_or_else(|| format!("{id} has no asset slot {name:?}"))?;
         if !declared.download {
             return Err(format!("asset slot {name:?} of {id} is local-only (download = false)"));
+        }
+        if declared.kind == AssetKind::File {
+            return Err(format!(
+                "asset slot {name:?} of {id} has kind = \"file\" and cannot be installed from a hosted .gzla pack"
+            ));
         }
 
         // Build collision tables from the code CHECKSUMS and every OTHER installed asset pack,

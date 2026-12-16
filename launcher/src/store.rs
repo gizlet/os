@@ -1611,6 +1611,7 @@ impl Store {
             for asset in raw_assets {
                 if !apps::is_valid_asset_name(&asset.name)
                     || !apps::is_valid_asset_mount(&asset.mount)
+                    || (asset.kind == apps::AssetKind::File && asset.download)
                     || !seen_names.insert(asset.name.clone())
                 {
                     return Err(Error::Other("the Store sent an invalid asset pack".into()));
