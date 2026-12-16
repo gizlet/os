@@ -253,11 +253,35 @@ fn rename_between(from: RawFd, old: &str, to: RawFd, new: &str) -> io::Result<()
     Ok(())
 }
 
+/// Renames `old` in `from` to `new` in `to`, failing with `EEXIST` when `new` exists: atomically on
+/// Linux, else checked first under [`rfs::NAMES`], which callers hold.
+fn rename_between_noreplace(from: RawFd, old: &str, to: RawFd, new: &str) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let (o, n) = (std::ffi::CString::new(old)?, std::ffi::CString::new(new)?);
+        // SAFETY: two open folders and two NUL-terminated names.
+        if unsafe { libc::renameat2(from, o.as_ptr(), to, n.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // A filesystem without RENAME_NOREPLACE: checked below instead.
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) {
+            return Err(error);
+        }
+    }
+    if rfs::stat_at(to, new).is_ok() {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    rename_between(from, old, to, new)
+}
+
 /// Moves `old` in `from` to `new` in `to`. When `replacing`, what `new` holds is set aside first and
 /// removed only once the move is done, or put back if it fails: a failure leaves both as they were.
+/// Otherwise it never replaces what another request put at `new` meanwhile. Callers hold
+/// [`rfs::NAMES`].
 fn put(from: RawFd, old: &str, to: RawFd, new: &str, replacing: bool) -> io::Result<()> {
     if !replacing {
-        return rename_between(from, old, to, new);
+        return rename_between_noreplace(from, old, to, new);
     }
     let aside = temp_name("old");
     rename_between(to, new, to, &aside)?;
@@ -304,20 +328,30 @@ pub fn transfer(volumes: &[Volume], id: &str, from: &str, to: &str, overwrite: b
     }
     let kind = space(to_dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
     rfs::check_name(kind, to_name).map_err(fs_error)?;
-    let replacing = match rfs::stat_at(to_dir.as_raw_fd(), to_name) {
-        Ok(existing) if (existing.dev, existing.ino) == (source.dev, source.ino) => return Ok(()),
-        Ok(existing) => {
-            if !overwrite {
-                return Err(Error::invalid(format!("{to} already exists; ask to overwrite it")));
+    // Whether `to` is to be replaced, or Ok(None) when it is the source itself. Asked again under
+    // the names lock right before the result is put there: another request may have made it.
+    let destination = || -> Result<Option<bool>, Error> {
+        match rfs::stat_at(to_dir.as_raw_fd(), to_name) {
+            Ok(existing) if (existing.dev, existing.ino) == (source.dev, source.ino) => Ok(None),
+            Ok(existing) => {
+                if !overwrite {
+                    return Err(Error::invalid(format!("{to} already exists; ask to overwrite it")));
+                }
+                if existing.dir && ancestors(&start, &from_parts)?.contains(&(existing.dev, existing.ino)) {
+                    return Err(Error::invalid(format!("{from} is inside {to}")));
+                }
+                Ok(Some(true))
             }
-            if existing.dir && ancestors(&start, &from_parts)?.contains(&(existing.dev, existing.ino)) {
-                return Err(Error::invalid(format!("{from} is inside {to}")));
-            }
-            true
+            Err(_) => Ok(Some(false)),
         }
-        Err(_) => false,
     };
+    if destination()?.is_none() {
+        return Ok(());
+    }
+    let names = || rfs::NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if moved {
+        let _names = names();
+        let Some(replacing) = destination()? else { return Ok(()) };
         return put(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), to_name, replacing).map_err(|e| io_error(e, from));
     }
     // A copy needs the room, and each file must fit the filesystem.
@@ -343,11 +377,19 @@ pub fn transfer(volumes: &[Volume], id: &str, from: &str, to: &str, overwrite: b
     } else {
         copy_file(from_dir.as_raw_fd(), &name, to_dir.as_raw_fd(), &staged)
     };
-    if let Err(error) = copied.and_then(|()| put(to_dir.as_raw_fd(), &staged, to_dir.as_raw_fd(), to_name, replacing)) {
+    if let Err(error) = copied {
         let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
         return Err(io_error(error, to));
     }
-    Ok(())
+    let _names = names();
+    let published = destination().and_then(|replacing| match replacing {
+        Some(replacing) => put(to_dir.as_raw_fd(), &staged, to_dir.as_raw_fd(), to_name, replacing).map_err(|e| io_error(e, to)),
+        None => Ok(()),
+    });
+    if published.is_err() {
+        let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
+    }
+    published
 }
 
 pub fn rm(volumes: &[Volume], id: &str, path: &str, recursive: bool) -> Result<(), Error> {
@@ -427,10 +469,15 @@ fn saves_dir(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<(Start, Owned
 
 /// Writes everything below `dir` into `zip` under `prefix`.
 fn zip_tree<W: Write>(zip: &mut crate::remote::zip::ZipWriter<W>, dir: RawFd, dev: u64, prefix: &str, depth: usize) -> io::Result<()> {
+    // A backup holds everything or fails: one restored later replaces the saves whole.
     if depth > 64 {
-        return Ok(());
+        return Err(io::Error::other(format!("{prefix}: folders nested more than 64 deep")));
     }
-    let mut names = rfs::names(dir)?;
+    let mut names = Vec::new();
+    for name in rfs::names_raw(dir)? {
+        let shown = name.to_string_lossy().into_owned();
+        names.push(name.into_string().map_err(|_| io::Error::other(format!("{prefix}/{shown}: a name that is not UTF-8")))?);
+    }
     names.sort();
     for name in names {
         let Ok(stat) = rfs::stat_at(dir, &name) else { continue };
@@ -793,4 +840,29 @@ pub fn uninstall(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<Value, Er
     confirmed(backend.confirm(ctx, request(ctx, backend, Action::Uninstall, id, &version, size)))?;
     let gc = backend.uninstall(id)?;
     Ok(json!({ "id": id, "gc_runtimes": gc }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn putting_without_replacing_never_takes_a_name_someone_else_took() {
+        let dir = std::env::temp_dir().join(format!("gizlet-host-put-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("staged"), b"mine").unwrap();
+        std::fs::write(dir.join("taken"), b"theirs").unwrap();
+        let folder = rfs::open_at(libc::AT_FDCWD, &dir, libc::O_DIRECTORY).unwrap();
+        let error = put(folder.as_raw_fd(), "staged", folder.as_raw_fd(), "taken", false).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(std::fs::read(dir.join("taken")).unwrap(), b"theirs");
+        put(folder.as_raw_fd(), "staged", folder.as_raw_fd(), "free", false).unwrap();
+        assert_eq!(std::fs::read(dir.join("free")).unwrap(), b"mine");
+        // Replacing sets the old one aside and removes it only once the new one is in place.
+        put(folder.as_raw_fd(), "free", folder.as_raw_fd(), "taken", true).unwrap();
+        assert_eq!(std::fs::read(dir.join("taken")).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

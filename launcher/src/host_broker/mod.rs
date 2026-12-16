@@ -777,8 +777,9 @@ fn watch(shared: Arc<Shared>, paths: crate::handoff::Paths, ender: Ender) {
     let mut downloads_at = Instant::now() - STATUS_EVERY;
     while !shared.stop.load(Ordering::SeqCst) {
         let now = Instant::now();
-        // `gizlet start`, Remote Connection and the FN menu's 打开 ask the launcher on the screen.
-        if ctx.mode == Mode::Launcher && ending_at.is_none() {
+        // `gizlet start`, Remote Connection and the FN menu's 打开 ask the launcher on the screen, a
+        // launcher being tried out too: either is the one `ActiveLauncher` names.
+        if ctx.mode.is_launcher() && ending_at.is_none() {
             if let Some(id) = take_request(&paths) {
                 let installed = backend.apps(ctx).iter().any(|app| app["id"] == id.as_str());
                 if id == ctx.app_id {

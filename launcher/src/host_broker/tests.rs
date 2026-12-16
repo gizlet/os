@@ -204,6 +204,25 @@ fn files_on_a_volume_stay_on_it() {
 }
 
 #[test]
+fn a_backup_holds_everything_or_fails() {
+    let root = temp("deep-saves");
+    let saves = root.join("profile/apps").join(GAME);
+    let mut deep = saves.clone();
+    for level in 0..70 {
+        deep = deep.join(format!("d{level}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("far.sav"), b"far").unwrap();
+    let backend = mock(&root);
+    let manager = ctx(&root, Mode::App, false, &[Permission::SavesManage]);
+    let error = call(&manager, &backend, "saves.export", &json!({ "app_id": GAME, "dest_in_home": "deep.zip" })).unwrap_err();
+    assert!(error.message.contains("nested more than 64 deep"), "{error:?}");
+    let home: Vec<_> = fs::read_dir(root.join("home")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(home.is_empty(), "no backup, and nothing partial left: {home:?}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn an_overwrite_keeps_what_it_replaces_until_it_is_done() {
     use std::os::unix::fs::PermissionsExt;
     let root = temp("overwrite");
@@ -364,7 +383,15 @@ fn the_socket_is_the_apps_alone_and_goes_with_its_run() {
 
 #[test]
 fn a_request_for_an_app_makes_the_launcher_hand_over_and_ends_it_if_it_lingers() {
-    let root = temp("handoff");
+    // A launcher being tried out is on the screen the same way.
+    for (mode, as_launcher) in [(Mode::Launcher, LauncherMode::Launcher), (Mode::Preview, LauncherMode::Preview)] {
+        asked_for_an_app_while(mode, as_launcher);
+    }
+}
+
+fn asked_for_an_app_while(mode: Mode, as_launcher: LauncherMode) {
+    // Short: a socket path has at most 104 bytes on macOS.
+    let root = temp(if mode == Mode::Preview { "hop" } else { "hol" });
     let run = root.join("run");
     fs::create_dir_all(&run).unwrap();
     let paths = Paths::under(&run);
@@ -374,7 +401,7 @@ fn a_request_for_an_app_makes_the_launcher_hand_over_and_ends_it_if_it_lingers()
     let ender: Ender = Box::new(move || {
         counted.fetch_add(1, Ordering::SeqCst);
     });
-    let launcher = ctx(&root, Mode::Launcher, false, &[Permission::AppsRead]);
+    let launcher = ctx(&root, mode, false, &[Permission::AppsRead]);
     let backend = Arc::new(mock(&root).handing_off_in(paths.clone()));
     let broker = HostBroker::start_in(&root.join("host"), true, launcher, backend, uid, paths.clone(), ender).unwrap();
     let stream = UnixStream::connect(broker.path().unwrap()).unwrap();
@@ -390,7 +417,7 @@ fn a_request_for_an_app_makes_the_launcher_hand_over_and_ends_it_if_it_lingers()
     assert_eq!(event["event"], "session.handoff");
     assert_eq!(event["data"]["next"], json!({ "kind": "app", "id": GAME, "args": [] }));
     let state = paths.read_state();
-    assert_eq!(state.return_to, Some(Target::Launcher { id: HALL.into(), mode: LauncherMode::Launcher }));
+    assert_eq!(state.return_to, Some(Target::Launcher { id: HALL.into(), mode: as_launcher }));
     assert!(!paths.request.exists(), "the request is taken");
     assert_eq!(ended.load(Ordering::SeqCst), 0, "it gets time to save");
     std::thread::sleep(crate::handoff::HANDOFF_GRACE + Duration::from_millis(600));
