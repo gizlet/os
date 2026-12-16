@@ -71,6 +71,8 @@ struct MockState {
     playing: bool,
     reported_playing: Option<bool>,
     handoffs: Vec<(Target, Option<Target>)>,
+    /// Each package installed, with the asset packs beside it.
+    installed: Vec<(String, Vec<String>)>,
 }
 
 impl Mock {
@@ -87,6 +89,11 @@ impl Mock {
             started: Instant::now(),
             state: Mutex::new(MockState { volume: 60, brightness: 70, playing: true, ..MockState::default() }),
         }
+    }
+
+    /// The packages installed so far, each with the asset packs (`.gzla`) that were beside it.
+    pub fn installed(&self) -> Vec<(String, Vec<String>)> {
+        self.state.lock().unwrap().installed.clone()
     }
 
     /// Confirmations are answered no.
@@ -277,7 +284,14 @@ impl Backend for Mock {
 
     fn install_local(&self, file: &Path) -> Result<(String, String), Error> {
         let manifest = crate::apps::package_manifest(file).map_err(Error::invalid)?;
-        eprintln!("mock: install {} {}", manifest.id, manifest.version);
+        // What `gizlet install` would take along: the asset packs beside the package.
+        let mut packs: Vec<String> = file.parent().and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten().flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".gzla"))
+            .collect();
+        packs.sort();
+        eprintln!("mock: install {} {} with {packs:?}", manifest.id, manifest.version);
+        self.state.lock().unwrap().installed.push((manifest.id.clone(), packs));
         Ok((manifest.id, manifest.version))
     }
 

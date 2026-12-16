@@ -222,8 +222,23 @@ fn files_on_a_volume_stay_on_it() {
     ok(call(&files, &backend, "fs.external.move", &json!({ "volume": "tf2", "from": "inbox/mario.nes", "to": "games/nes/mario.nes" })));
     assert!(tf2.join("games/nes/mario.nes").is_file() && !tf2.join("inbox/mario.nes").exists());
     assert_eq!(code_of(call(&files, &backend, "fs.external.move", &json!({ "volume": "tf2", "from": "games/nes/copy.nes", "to": "games/nes/mario.nes" }))), code::INVALID_PARAMS, "no overwriting unasked");
+    // A program stays one, copied alone or in a folder.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(tf2.join("games/run.sh"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(tf2.join("games/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        ok(call(&files, &backend, "fs.external.copy", &json!({ "volume": "tf2", "from": "games/run.sh", "to": "games/again.sh" })));
+    }
     ok(call(&files, &backend, "fs.external.copy", &json!({ "volume": "tf2", "from": "games", "to": "backup" })));
     assert!(tf2.join("backup/nes/mario.nes").is_file());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &str| fs::metadata(tf2.join(path)).unwrap().permissions().mode();
+        for program in ["games/again.sh", "backup/run.sh", "backup/again.sh"] {
+            assert_eq!(mode(program) & 0o100, 0o100, "{program} is executable: {:o}", mode(program));
+        }
+        assert_eq!(mode("backup/nes/mario.nes") & 0o111, 0, "and the rest is not");
+    }
     let stat = ok(call(&files, &backend, "fs.external.stat", &json!({ "volume": "tf2", "path": "backup/nes/mario.nes" })));
     assert_eq!((stat["entry"]["kind"].as_str(), stat["entry"]["size"].as_u64()), (Some("file"), Some(8)));
     assert_eq!(code_of(call(&files, &backend, "fs.external.rm", &json!({ "volume": "tf2", "path": "backup" }))), code::INVALID_PARAMS, "a full folder needs recursive");
@@ -471,6 +486,51 @@ fn a_backup_with_entries_outside_its_folder_is_refused() {
     let manager = ctx(&root, Mode::App, false, &[Permission::SavesManage]);
     assert_eq!(code_of(call(&manager, &backend, "saves.import", &json!({ "app_id": GAME, "src_in_home": "evil.zip" }))), code::INVALID_PARAMS);
     assert!(!root.join("escape").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_split_package_is_installed_with_the_asset_packs_beside_it() {
+    const SPLIT: &str = "dev.example.split";
+    let root = temp("split");
+    let backend = mock(&root);
+    let packages = ctx(&root, Mode::App, false, &[Permission::PackagesManage]);
+    let manifest = json!({
+        "schema": 4, "kind": "app", "id": SPLIT, "name": "Split", "version": "1.0.0", "runtime": 1,
+        "target": crate::apps::device_target(), "tier": "lite", "entry": "bin/hello",
+        "assets": [{ "name": "levels", "mount": "levels", "size": 6, "sha256": "a".repeat(64) }],
+    });
+    let work = root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let built = crate::apps::tests::package(&work, &manifest.to_string(), &[]);
+    let pack = crate::apps::asset_file(SPLIT, "levels");
+    for folder in ["Downloads", "Linked"] {
+        fs::create_dir_all(root.join("home").join(folder)).unwrap();
+        fs::copy(&built, root.join("home").join(folder).join("split.gzl")).unwrap();
+    }
+    fs::write(root.join("home/Downloads").join(&pack), b"LEVELS").unwrap();
+    std::os::unix::fs::symlink(root.join("home/Downloads").join(&pack), root.join("home/Linked").join(&pack)).unwrap();
+    let install = |backend: &Mock, folder: &str| {
+        call(&packages, backend, "packages.install_local", &json!({ "source": "home", "path": format!("{folder}/split.gzl") }))
+    };
+    // What a request staged is gone once it is done, whatever became of it.
+    let staged = |backend: &Mock| {
+        fs::read_dir(backend.staging()).into_iter().flatten().flatten().filter(|entry| entry.path().join(&pack).exists()).count()
+    };
+    assert_eq!(ok(install(&backend, "Downloads"))["id"], SPLIT);
+    assert_eq!(backend.installed(), [(SPLIT.to_string(), vec![pack.clone()])], "the pack beside it went along");
+    assert_eq!(staged(&backend), 0);
+    let declining = mock(&root).declining();
+    assert_eq!(code_of(install(&declining, "Downloads")), code::USER_CANCELLED);
+    assert!(declining.installed().is_empty());
+    assert_eq!(staged(&declining), 0);
+    // A link beside it is not followed.
+    assert_eq!(code_of(install(&backend, "Linked")), code::INVALID_PARAMS);
+    assert_eq!(backend.installed().len(), 1);
+    // None beside it: the install goes on, and reuses what is installed or says what is missing.
+    fs::remove_file(root.join("home/Downloads").join(&pack)).unwrap();
+    ok(install(&backend, "Downloads"));
+    assert_eq!(backend.installed().last(), Some(&(SPLIT.to_string(), Vec::new())));
     let _ = fs::remove_dir_all(root);
 }
 

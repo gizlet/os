@@ -204,17 +204,34 @@ fn tree_size(dir: RawFd, dev: u64, depth: usize) -> io::Result<(u64, u64, u64)> 
     Ok((bytes, files, largest))
 }
 
-/// Copies the regular file `name` in `from` to `to_name` in `to`, made anew.
+/// Copies the regular file `name` in `from` to `to_name` in `to`, made anew. A program stays one:
+/// the copy of a file executable at all is executable by whoever may read it.
 fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let source = rfs::open_at(from, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
     let mut source = File::from(source);
+    let executable = source.metadata()?.permissions().mode() & 0o111 != 0;
     let mut dest = rfs::create_new_at(to, to_name)?;
-    let copied = io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all());
+    let copied = io::copy(&mut source, &mut dest).and_then(|_| {
+        if executable {
+            keep_executable(&dest);
+        }
+        dest.sync_all()
+    });
     if copied.is_err() {
         drop(dest);
         let _ = rfs::unlink_at(to, to_name, false);
     }
     copied
+}
+
+/// Makes `file` executable by whoever may read it. A filesystem without modes (FAT, exFAT) gives
+/// every file what its mount says and refuses the change, which is no reason to fail a copy.
+fn keep_executable(file: &File) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = file.metadata() else { return };
+    let mode = meta.permissions().mode() & 0o7777;
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(mode | ((mode & 0o444) >> 2)));
 }
 
 /// Copies the folder `from` into the new folder `to_name` in `to`, links and other filesystems
@@ -851,7 +868,9 @@ pub enum Source<'a> {
 }
 
 /// `packages.install_local`: a `.gzl` from the home folder or a volume, installed once the person
-/// agrees. It is copied where only root reaches first, so what is installed is what was asked about.
+/// agrees, with the asset packs a split package names (`<id>-assets-<name>.gzla`) when they are
+/// beside it, as `gizlet install` takes them. Each is copied where only root reaches first, so what
+/// is installed is what was asked about.
 pub fn install_local(ctx: &Ctx, backend: &dyn Backend, source: Source<'_>, path: &str) -> Result<Value, Error> {
     let parts = parts(path)?;
     if !parts.last().is_some_and(|name| name.to_lowercase().ends_with(".gzl")) {
@@ -861,28 +880,49 @@ pub fn install_local(ctx: &Ctx, backend: &dyn Backend, source: Source<'_>, path:
         Source::Home => Start::open(&backend.home())?,
         Source::External(id) => Start::open(&volume(&backend.volumes(), id)?.mount)?,
     };
-    let (mut file, stat) = start.file(&parts)?;
+    let (file, stat) = start.file(&parts)?;
     let staging = backend.staging();
     std::fs::create_dir_all(&staging).map_err(|e| Error::io(format!("{}: {e}", staging.display())))?;
-    // A copy of this request's own: another one, of the same package or not, never shares it, and
+    // A folder of this request's own: another one, of the same package or not, never shares it, and
     // what this request removes below is only what it made.
-    let copy = staging.join(format!("install-{}.gzl", unique()));
-    let mut out = std::fs::File::options().write(true).create_new(true).open(&copy).map_err(|e| io_error(e, path))?;
-    let copied = io::copy(&mut file, &mut out).and_then(|_| out.sync_all());
-    drop(out);
-    let result = copied.map_err(|e| io_error(e, path)).and_then(|()| {
+    let work = staging.join(format!("install-{}", unique()));
+    std::fs::create_dir(&work).map_err(|e| Error::io(format!("{}: {e}", work.display())))?;
+    let result = (|| {
+        let copy = work.join("package.gzl");
+        stage(file, &copy).map_err(|e| io_error(e, path))?;
         let manifest = crate::apps::package_manifest(&copy).map_err(Error::invalid)?;
         if manifest.kind() != crate::apps::Kind::App {
             return Err(Error::invalid(format!("{} is not an app; install services and runtimes in the Launcher", manifest.id)));
         }
-        let mut ask = request(ctx, backend, Action::InstallLocal, &manifest.id, &manifest.version, stat.size);
+        let mut size = stat.size;
+        let folder = &parts[..parts.len() - 1];
+        for asset in manifest.assets.iter().filter(|asset| asset.download) {
+            let name = crate::apps::asset_file(&manifest.id, &asset.name);
+            let pack_parts: Vec<String> = folder.iter().cloned().chain([name.clone()]).collect();
+            let (pack, pack_stat) = match start.file(&pack_parts) {
+                Ok(found) => found,
+                // Not beside it: the install reuses the pack installed already, or says it is missing.
+                Err(error) if error.code == code::NOT_FOUND => continue,
+                Err(error) => return Err(error),
+            };
+            stage(pack, &work.join(&name)).map_err(|e| io_error(e, &rfs::shown(&pack_parts)))?;
+            size += pack_stat.size;
+        }
+        let mut ask = request(ctx, backend, Action::InstallLocal, &manifest.id, &manifest.version, size);
         ask.target_name = manifest.name_for(&ctx.lang).to_string();
         confirmed(ctx, backend.confirm(ctx, ask))?;
         let (id, version) = backend.install_local(&copy)?;
         Ok(json!({ "id": id, "version": version }))
-    });
-    let _ = std::fs::remove_file(&copy);
+    })();
+    let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+/// Copies `file` to the new file `to`, on disk once this returns.
+fn stage(mut file: File, to: &Path) -> io::Result<()> {
+    let mut out = File::options().write(true).create_new(true).open(to)?;
+    io::copy(&mut file, &mut out)?;
+    out.sync_all()
 }
 
 /// `packages.uninstall`: an installed app removed, once the person agrees; never one that runs.
