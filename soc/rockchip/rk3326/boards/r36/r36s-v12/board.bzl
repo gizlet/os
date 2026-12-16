@@ -19,4 +19,8 @@ BOARD = struct(
     patches = [],
     executables = {"route-audio": "usr/lib/gizlet/audio-jack.d/R36SV12"},
     disk_rules = ["90-r36-v12-disks.rules"],
+    overclock = {
+        "cpu": {"opp": "/opp-table-0/opp-1416000000", "default_mhz": 1296, "max_mhz": 1416},
+        "gpu": {"opp": "/opp-table-1/opp-560000000", "default_mhz": 480, "max_mhz": 560},
+    },
 )

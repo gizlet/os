@@ -26,6 +26,7 @@ pub use gizlet_launcher::bluetooth::{AdapterInfo, BtDevice, BtState, DeviceKind}
 pub use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
 pub use gizlet_launcher::diagnostics::usb_route::UsbRouteReport;
 pub use gizlet_launcher::network::{Kind as LinkKind, Link};
+pub use gizlet_launcher::overclock::{OverclockOption, OverclockState, OverclockTarget};
 pub use gizlet_launcher::usb::UsbDevice;
 pub use gizlet_launcher::usb_audio::UsbAudioCard;
 pub use load::{Load, LoadMeter};
@@ -213,6 +214,7 @@ pub enum Request {
     TimeZone(String),
     /// A name for the device, or an empty one to go back to the default.
     Hostname(String),
+    SetOverclock { target: OverclockTarget, enabled: bool },
     Power(PowerAction),
 }
 
@@ -241,6 +243,7 @@ pub enum Event {
     BtAction { address: String, result: Result<(), String> },
     UsbDeviceSettled,
     UsbDeviceError(UsbGadgetError),
+    OverclockSettled { target: OverclockTarget, result: Result<(), String> },
     Failed(String),
 }
 
@@ -256,6 +259,7 @@ pub struct Snapshot {
     pub usb_device: Result<UsbDeviceState, Missing>,
     pub clock: Result<ClockState, Missing>,
     pub power: Vec<PowerAction>,
+    pub overclock: Option<OverclockState>,
     pub info: Info,
     pub load: Load,
     /// The device's name now; `NAME.local` on the network where it can be renamed.
@@ -373,6 +377,11 @@ pub trait Power: Send {
     fn run(&mut self, action: PowerAction) -> Result<(), String>;
 }
 
+pub trait Overclock: Send {
+    fn state(&mut self) -> OverclockState;
+    fn set(&mut self, target: OverclockTarget, enabled: bool) -> Result<(), String>;
+}
+
 pub trait Clock: Send {
     fn state(&mut self, network: &[Link]) -> Result<ClockState, String>;
     fn set_zone(&mut self, zone: &str) -> Result<(), String>;
@@ -406,6 +415,7 @@ pub struct Devices {
     /// None where the system names itself.
     pub host: Option<Box<dyn Host>>,
     pub power: Option<Box<dyn Power>>,
+    pub overclock: Option<Box<dyn Overclock>>,
     pub simulated: bool,
     pub load: LoadMeter,
 }
@@ -737,6 +747,7 @@ struct SlowDevices {
     usb_gadget: Result<Box<dyn UsbGadget>, Missing>,
     clock: Result<Box<dyn Clock>, Missing>,
     host: Option<Box<dyn Host>>,
+    overclock: Option<Box<dyn Overclock>>,
     power_actions: Vec<PowerAction>,
     simulated: bool,
     load: LoadMeter,
@@ -824,6 +835,7 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         },
         clock,
         power: dev.power.as_ref().map(|p| p.actions()).unwrap_or_default(),
+        overclock: dev.overclock.as_mut().map(|o| o.state()),
         info: info.clone(),
         load: dev.load.read(dev.simulated),
         // Read each time: it may be changed over ssh, or by a Wi-Fi adapter appearing.
@@ -895,6 +907,7 @@ fn slow_snapshot(
         usb_device: heavy.usb_device.clone(),
         clock: heavy.clock.clone(),
         power: dev.power_actions.clone(),
+        overclock: dev.overclock.as_mut().map(|o| o.state()),
         info: info.clone(),
         load: dev.load.read(dev.simulated),
         hostname: heavy.hostname.clone(),
@@ -1006,6 +1019,7 @@ fn start_workers_tagged(
         usb_gadget: dev.usb_gadget,
         clock: dev.clock,
         host: dev.host,
+        overclock: dev.overclock,
         power_actions,
         simulated: dev.simulated,
         load: dev.load,
@@ -1229,6 +1243,7 @@ fn slow_worker(
         let mut refresh = false;
         let mut full_heavy = false;
         let mut usb_device_settled = false;
+        let mut overclock_settled = Vec::new();
         for env in batch {
             let SlowEnvelope { op_id, cancel, request } = env;
             let failed = |r: Result<(), String>| r.err().map(|m| WorkerEvent::plain(Event::Failed(m)));
@@ -1389,6 +1404,15 @@ fn slow_worker(
                         None => Some(WorkerEvent::plain(Event::Failed("the system names this device itself".into()))),
                     }
                 }
+                Request::SetOverclock { target, enabled } => {
+                    refresh = true;
+                    let result = match dev.overclock.as_mut() {
+                        Some(o) => o.set(target, enabled),
+                        None => Err("overclock is unavailable".into()),
+                    };
+                    overclock_settled.push((target, result));
+                    None
+                }
             };
             if let Some(event) = event {
                 if tx.send(event).is_err() {
@@ -1410,6 +1434,11 @@ fn slow_worker(
         }
         if usb_device_settled && tx.send(WorkerEvent::plain(Event::UsbDeviceSettled)).is_err() {
             return;
+        }
+        for (target, result) in overclock_settled {
+            if tx.send(WorkerEvent::plain(Event::OverclockSettled { target, result })).is_err() {
+                return;
+            }
         }
     }
 }
@@ -1861,5 +1890,55 @@ mod tests {
         assert!(saw.load(Ordering::Acquire), "brightness and volume must be flushed to disk before reboot");
         drop(sys);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_overclock_emits_updated_snapshot_before_settled_event() {
+        let dev = fake::devices();
+        let (fast_tx, fast_rx) = mpsc::channel();
+        let (slow_tx, slow_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let fast_tx_for_slow = fast_tx.clone();
+        let sys_thread = std::thread::spawn(move || {
+            start_workers(dev, std::env::temp_dir(), fast_rx, slow_rx, fast_tx_for_slow, ev_tx);
+        });
+
+        let initial = match ev_rx.recv_timeout(Duration::from_secs(5)).expect("initial snapshot") {
+            Event::Snapshot(s) => s,
+            other => panic!("expected initial Snapshot, got {other:?}"),
+        };
+        let initial_oc = initial.overclock.expect("fake overclock state");
+        assert!(!initial_oc.cpu.unwrap().enabled);
+        assert!(!initial_oc.needs_reboot());
+
+        slow_tx
+            .send(Request::SetOverclock { target: OverclockTarget::Cpu, enabled: true })
+            .unwrap();
+
+        let mut saw_updated_snapshot = false;
+        let mut saw_settled = false;
+        while !saw_settled {
+            match ev_rx.recv_timeout(Duration::from_secs(5)).expect("overclock event") {
+                Event::Snapshot(s) => {
+                    if s.overclock.is_some_and(|oc| oc.cpu.is_some_and(|c| c.enabled && !c.active)) {
+                        saw_updated_snapshot = true;
+                    }
+                }
+                Event::OverclockSettled { target, result } => {
+                    assert!(
+                        saw_updated_snapshot,
+                        "updated Snapshot must precede OverclockSettled so UI sees needs_reboot immediately"
+                    );
+                    assert_eq!(target, OverclockTarget::Cpu);
+                    assert_eq!(result, Ok(()));
+                    saw_settled = true;
+                }
+                _ => {}
+            }
+        }
+
+        drop(fast_tx);
+        drop(slow_tx);
+        sys_thread.join().unwrap();
     }
 }

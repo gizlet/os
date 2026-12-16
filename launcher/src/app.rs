@@ -520,6 +520,9 @@ pub enum ItemId {
     Volume,
     UiSounds,
     BatteryPercent,
+    OverclockCpu,
+    OverclockGpu,
+    RestartOverclock,
     ButtonTest,
     SwapAb,
     Language(Language),
@@ -1619,6 +1622,8 @@ pub struct App {
     pub bt_learn: Option<BtLearnModal>,
     pub ssh_switching: Option<bool>,
     pub usb_device_switching: Option<bool>,
+    pub overclock_cpu_switching: Option<bool>,
+    pub overclock_gpu_switching: Option<bool>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
     pub dialog: Option<Dialog>,
@@ -1920,6 +1925,8 @@ impl App {
             bt_learn: None,
             ssh_switching: None,
             usb_device_switching: None,
+            overclock_cpu_switching: None,
+            overclock_gpu_switching: None,
             zone_switching: None,
             dialog: None,
             keyboard: None,
@@ -2071,6 +2078,10 @@ impl App {
         self.updates.as_ref().is_some_and(Updates::installing)
     }
 
+    fn overclock_saving(&self) -> bool {
+        self.overclock_cpu_switching.is_some() || self.overclock_gpu_switching.is_some()
+    }
+
     pub fn switching_profile(&self) -> bool {
         self.profiles.switching.is_some()
     }
@@ -2138,6 +2149,7 @@ impl App {
             || self.bt.busy.is_some()
             || self.ssh_switching.is_some()
             || self.usb_device_switching.is_some()
+            || self.overclock_saving()
             || self.remote.switching.is_some()
             || self.lan.busy
             || self.zone_switching.is_some()
@@ -4008,6 +4020,25 @@ impl App {
                     crate::system::UsbGadgetError::Message(msg) => {
                         self.toast(T::Failed.fmt(l, &[&msg]));
                     }
+                }
+            }
+            Event::OverclockSettled { target, result } => {
+                match target {
+                    crate::system::OverclockTarget::Cpu => self.overclock_cpu_switching = None,
+                    crate::system::OverclockTarget::Gpu => self.overclock_gpu_switching = None,
+                }
+                match result {
+                    Ok(()) => {
+                        let needs_reboot = self
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.overclock)
+                            .is_some_and(crate::system::OverclockState::needs_reboot);
+                        if needs_reboot {
+                            self.toast(self.t(T::OverclockSavedRestart));
+                        }
+                    }
+                    Err(e) => self.toast(T::Failed.fmt(l, &[&e])),
                 }
             }
             Event::Failed(e) => {
@@ -6234,6 +6265,43 @@ impl App {
                 self.settings.battery_percent = !self.settings.battery_percent;
                 self.save();
             }
+            ItemId::OverclockCpu => {
+                if self.overclock_cpu_switching.is_some() {
+                    return;
+                }
+                let target = !current;
+                self.overclock_cpu_switching = Some(target);
+                self.system.send(Request::SetOverclock {
+                    target: crate::system::OverclockTarget::Cpu,
+                    enabled: target,
+                });
+            }
+            ItemId::OverclockGpu => {
+                if self.overclock_gpu_switching.is_some() {
+                    return;
+                }
+                let target = !current;
+                self.overclock_gpu_switching = Some(target);
+                self.system.send(Request::SetOverclock {
+                    target: crate::system::OverclockTarget::Gpu,
+                    enabled: target,
+                });
+            }
+            ItemId::RestartOverclock => {
+                if self.overclock_saving() {
+                    self.toast(self.t(T::OverclockWait));
+                    return;
+                }
+                self.dialog = Some(Dialog {
+                    title: self.t(T::OverclockRestartConfirm).into(),
+                    buttons: vec![
+                        (self.t(T::Close).into(), DialogAction::Close),
+                        (self.t(T::Reboot).into(), DialogAction::Power(PowerAction::Reboot)),
+                    ],
+                    focus: 0,
+                    opened: self.time,
+                });
+            }
             ItemId::UiSounds => {
                 self.settings.ui_sounds = !self.settings.ui_sounds;
                 self.save();
@@ -6368,6 +6436,9 @@ impl App {
                     match action {
                         DialogAction::Power(PowerAction::Reboot | PowerAction::PowerOff) if self.store.busy() => {
                             self.toast(self.t(T::StoreWait));
+                        }
+                        DialogAction::Power(PowerAction::Reboot | PowerAction::PowerOff) if self.overclock_saving() => {
+                            self.toast(self.t(T::OverclockWait));
                         }
                         DialogAction::Power(p @ (PowerAction::Reboot | PowerAction::PowerOff)) if self.installing_update() => {
                             self.power_after_download(p);
@@ -7167,7 +7238,8 @@ impl App {
                 items.push(Item::new(ItemId::BatteryPercent, t(T::BatteryPercent), ItemValue::Toggle(self.settings.battery_percent)));
                 // The clocks and CPU use behind the draw, refreshed with the snapshot.
                 let load = snap.load;
-                if load.cpu_mhz.is_some() || load.gpu_mhz.is_some() {
+                let overclock = snap.overclock.filter(|oc| oc.has_any());
+                if load.cpu_mhz.is_some() || load.gpu_mhz.is_some() || overclock.is_some() {
                     items.push(Item::section(t(T::Performance)));
                 }
                 if let Some(mhz) = load.cpu_mhz {
@@ -7179,6 +7251,28 @@ impl App {
                 }
                 if let Some(mhz) = load.gpu_mhz {
                     items.push(Item::info(t(T::GpuClock), format!("{mhz} MHz")));
+                }
+                if let Some(oc) = overclock {
+                    if let Some(cpu) = oc.cpu {
+                        let on = self.overclock_cpu_switching.unwrap_or(cpu.enabled);
+                        let label = T::OverclockCpu.fmt(l, &[&cpu.default_mhz.to_string(), &cpu.max_mhz.to_string()]);
+                        items.push(Item::new(ItemId::OverclockCpu, label, ItemValue::Toggle(on)));
+                    }
+                    if let Some(gpu) = oc.gpu {
+                        let on = self.overclock_gpu_switching.unwrap_or(gpu.enabled);
+                        let label = T::OverclockGpu.fmt(l, &[&gpu.default_mhz.to_string(), &gpu.max_mhz.to_string()]);
+                        items.push(Item::new(ItemId::OverclockGpu, label, ItemValue::Toggle(on)));
+                    }
+                    if self.overclock_saving() {
+                        items.push(Item::new(ItemId::None, t(T::OverclockSaving), ItemValue::Busy));
+                    } else if oc.needs_reboot() {
+                        items.push(Item::notice(t(T::OverclockRestartTitle), t(T::OverclockRestartBody)));
+                        if snap.power.contains(&PowerAction::Reboot) {
+                            items.push(Item::new(ItemId::RestartOverclock, t(T::OverclockRestartButton), ItemValue::Button));
+                        }
+                    } else {
+                        items.push(Item::notice(t(T::OverclockAbout), ""));
+                    }
                 }
             }
             Category::Controls => unreachable!(),
@@ -12149,6 +12243,112 @@ mod tests {
         let peer_items = app.settings_items(Category::Nets);
         assert!(peer_items.iter().any(|i| i.label == "mac-mini"));
         assert!(peer_items.iter().any(|i| i.id == ItemId::LanTogglePeers));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn battery_overclock_toggles_persist_and_prompt_reboot() {
+        use crate::system::{OverclockOption, OverclockState, OverclockTarget};
+
+        let prefix = test_prefix("overclock-ui");
+        let (system, requests) = System::for_test();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.system = system;
+        app.settings.language = Language::En;
+
+        // Hidden when the board / image does not advertise /gizlet-overclock.
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.overclock = None;
+        snap.power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
+        app.snapshot = Some(snap.clone());
+        let items = app.settings_items(Category::Battery);
+        assert!(!items.iter().any(|i| matches!(i.id, ItemId::OverclockCpu | ItemId::OverclockGpu | ItemId::RestartOverclock)));
+
+        // Present and default OFF on RK3326 boards.
+        snap.overclock = Some(OverclockState {
+            cpu: Some(OverclockOption { default_mhz: 1296, max_mhz: 1416, enabled: false, active: false }),
+            gpu: Some(OverclockOption { default_mhz: 480, max_mhz: 560, enabled: false, active: false }),
+        });
+        app.snapshot = Some(snap.clone());
+        let items = app.settings_items(Category::Battery);
+        let cpu_toggle = items.iter().find(|i| i.id == ItemId::OverclockCpu).cloned().expect("CPU overclock toggle");
+        let gpu_toggle = items.iter().find(|i| i.id == ItemId::OverclockGpu).cloned().expect("GPU overclock toggle");
+        assert_eq!(cpu_toggle.label, "CPU Overclock (1296→1416 MHz)");
+        assert_eq!(cpu_toggle.value, ItemValue::Toggle(false));
+        assert_eq!(gpu_toggle.label, "GPU Overclock (480→560 MHz)");
+        assert_eq!(gpu_toggle.value, ItemValue::Toggle(false));
+        assert!(items.contains(&Item::notice(app.t(T::OverclockAbout), "")));
+        assert!(!items.iter().any(|i| i.id == ItemId::RestartOverclock));
+
+        // Toggling CPU ON queues SetOverclock, shows Busy, and blocks Reboot until settled.
+        app.activate(&cpu_toggle);
+        assert_eq!(
+            requests.try_recv().ok(),
+            Some(Request::SetOverclock { target: OverclockTarget::Cpu, enabled: true })
+        );
+        assert!(app.overclock_saving());
+        let saving_items = app.settings_items(Category::Battery);
+        assert!(saving_items.contains(&Item::new(ItemId::None, app.t(T::OverclockSaving), ItemValue::Busy)));
+        app.activate(&cpu_toggle);
+        assert_eq!(requests.try_recv().ok(), None, "duplicate toggle ignored while saving");
+
+        app.dialog_action(DialogAction::Power(PowerAction::Reboot));
+        assert_eq!(requests.try_recv().ok(), None, "reboot blocked while overclock write is in flight");
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::OverclockWait)));
+
+        // Snapshot arrives before OverclockSettled: clears Busy, toasts restart, shows Restart Now button.
+        snap.overclock.as_mut().unwrap().cpu.as_mut().unwrap().enabled = true;
+        app.on_event(Event::Snapshot(Box::new(snap.clone())));
+        app.on_event(Event::OverclockSettled { target: OverclockTarget::Cpu, result: Ok(()) });
+        assert!(!app.overclock_saving());
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::OverclockSavedRestart)));
+
+        let pending_items = app.settings_items(Category::Battery);
+        assert!(pending_items.contains(&Item::notice(app.t(T::OverclockRestartTitle), app.t(T::OverclockRestartBody))));
+        let restart_btn = pending_items
+            .iter()
+            .find(|i| i.id == ItemId::RestartOverclock)
+            .cloned()
+            .expect("Restart Now button");
+        app.activate(&restart_btn);
+        assert!(
+            app.dialog
+                .as_ref()
+                .expect("reboot confirm dialog")
+                .buttons
+                .iter()
+                .any(|(_, a)| *a == DialogAction::Power(PowerAction::Reboot))
+        );
+        app.dialog_action(DialogAction::Power(PowerAction::Reboot));
+        assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Reboot)));
+        app.dialog = None;
+
+        // Toggling back OFF before reboot clears needs_reboot and suppresses the restart prompt.
+        let cpu_on = pending_items.iter().find(|i| i.id == ItemId::OverclockCpu).cloned().unwrap();
+        assert_eq!(cpu_on.value, ItemValue::Toggle(true));
+        app.toasts.clear();
+        app.activate(&cpu_on);
+        assert_eq!(
+            requests.try_recv().ok(),
+            Some(Request::SetOverclock { target: OverclockTarget::Cpu, enabled: false })
+        );
+        snap.overclock.as_mut().unwrap().cpu.as_mut().unwrap().enabled = false;
+        app.on_event(Event::Snapshot(Box::new(snap.clone())));
+        app.on_event(Event::OverclockSettled { target: OverclockTarget::Cpu, result: Ok(()) });
+        assert!(app.toasts.is_empty(), "no restart toast when returning to active boot state");
+        let reverted_items = app.settings_items(Category::Battery);
+        assert!(!reverted_items.iter().any(|i| i.id == ItemId::RestartOverclock));
+
+        // Write failure clears switching state and reports the error.
+        app.activate(&gpu_toggle);
+        assert_eq!(
+            requests.try_recv().ok(),
+            Some(Request::SetOverclock { target: OverclockTarget::Gpu, enabled: true })
+        );
+        app.on_event(Event::OverclockSettled { target: OverclockTarget::Gpu, result: Err("read-only bootfs".into()) });
+        assert!(!app.overclock_saving());
+        assert!(app.toasts.last().is_some_and(|t| t.text.contains("read-only bootfs")));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
