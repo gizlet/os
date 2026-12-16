@@ -1,7 +1,8 @@
 //! Main event loop of `gizlet bt-remote serve`:
 //! - Hotplug watches `/dev/input` (`inotify` + startup scan) for `BUS_BLUETOOTH` devices
 //! - Groups remote evdev nodes by `EVIOCGUNIQ` MAC, `EVIOCGRAB`s ONLY enabled remotes
-//!   without relative pointer axes (`REL_X/REL_Y`)
+//!   without relative pointer axes (`REL_X/REL_Y`), and creates/destroys the virtual
+//!   `/dev/uhid` gamepad on demand only while at least one grabbed remote is connected
 //! - Bypasses ungrabbed keyboard volume keys to `@gizlet-volume-cmd`
 //! - Manages `/run/gizlet/power.sock` screen-off lease & anti-mistouch swallow
 //! - Coordinates ATVV voice mic/dictation (`atvv.rs`) and `/run/gizlet/bt-remote.sock` IPC
@@ -763,6 +764,74 @@ fn install_shutdown_signals() {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn has_remote_grab(roles: impl IntoIterator<Item = NodeRole>) -> bool {
+    roles.into_iter().any(|role| role == NodeRole::RemoteGrab)
+}
+
+/// Owns the virtual `/dev/uhid` gamepad on demand: creates it only while at least
+/// one `NodeRole::RemoteGrab` input node is active, and destroys it as soon as none
+/// remain so idle Bluetooth adapters do not expose a phantom controller.
+#[cfg(any(target_os = "linux", test))]
+struct UhidLifecycle<T> {
+    device: Option<T>,
+    warned_unavailable: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<T> Default for UhidLifecycle<T> {
+    fn default() -> Self {
+        Self {
+            device: None,
+            warned_unavailable: false,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<T> UhidLifecycle<T> {
+    /// Reconciles the virtual gamepad with whether any `NodeRole::RemoteGrab` node is active.
+    /// Returns `Some(err)` on the first creation error in a streak so callers log once instead
+    /// of spamming stderr on periodic scans, while still retrying when `/dev/uhid` recovers.
+    fn sync<E, F>(&mut self, has_grabbed_remote: bool, create: F) -> Option<E>
+    where
+        F: FnOnce() -> Result<T, E>,
+    {
+        if has_grabbed_remote {
+            if self.device.is_none() {
+                match create() {
+                    Ok(dev) => {
+                        self.device = Some(dev);
+                        self.warned_unavailable = false;
+                    }
+                    Err(err) => {
+                        if !self.warned_unavailable {
+                            self.warned_unavailable = true;
+                            return Some(err);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.device = None;
+            self.warned_unavailable = false;
+        }
+        None
+    }
+
+    fn as_mut(&mut self) -> Option<&mut T> {
+        self.device.as_mut()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_uhid(uhid: &mut UhidLifecycle<UhidGamepad>, nodes: &HashMap<PathBuf, OpenEvdev>) {
+    let active = has_remote_grab(nodes.values().map(|n| n.role));
+    if let Some(err) = uhid.sync(active, UhidGamepad::create) {
+        eprintln!("gizlet-bt-remote: /dev/uhid unavailable: {err}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -791,13 +860,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
     let swap_ab = crate::input_resolve::effective_swap_ab(&input_config, crate::settings::current().swap_ab);
     let mut router = KeyRouter::new(cfg.clone(), swap_ab);
     let atvv = atvv::spawn(device_dir.clone(), cfg, Arc::clone(&emit));
-    let mut uhid = match UhidGamepad::create() {
-        Ok(u) => Some(u),
-        Err(e) => {
-            eprintln!("gizlet-bt-remote: /dev/uhid unavailable: {e}");
-            None
-        }
-    };
+    let mut uhid = UhidLifecycle::<UhidGamepad>::default();
     let mut power = PowerLease::default();
     let mut discovered_remotes = refresh_bluez_remote_macs(&atvv);
     let mut nodes: HashMap<PathBuf, OpenEvdev> = HashMap::new();
@@ -816,6 +879,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
         true,
     );
     apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
+    sync_uhid(&mut uhid, &nodes);
 
     loop {
         if SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
@@ -833,6 +897,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                 false,
             );
             apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
+            sync_uhid(&mut uhid, &nodes);
         }
 
         // Accept new IPC clients
@@ -926,6 +991,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                     false,
                 );
                 apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
+                sync_uhid(&mut uhid, &nodes);
             }
         }
 
@@ -966,11 +1032,14 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                 apply_effects(effects, &mut uhid, &mut power, &mut router, &atvv, &emit);
             }
         }
-        for p in dead_paths {
-            if let Some(old) = nodes.remove(&p) {
-                let effects = router.remove_node(old.id);
-                apply_effects(effects, &mut uhid, &mut power, &mut router, &atvv, &emit);
+        if !dead_paths.is_empty() {
+            for p in dead_paths {
+                if let Some(old) = nodes.remove(&p) {
+                    let effects = router.remove_node(old.id);
+                    apply_effects(effects, &mut uhid, &mut power, &mut router, &atvv, &emit);
+                }
             }
+            sync_uhid(&mut uhid, &nodes);
         }
 
         // Handle IPC client commands after evdev events so Reload safely rebuilds `nodes`.
@@ -1043,6 +1112,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                     false,
                 );
                 apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
+                sync_uhid(&mut uhid, &nodes);
             }
         }
     }
@@ -1074,7 +1144,7 @@ fn handle_ipc_cmd(
     nodes: &mut HashMap<PathBuf, OpenEvdev>,
     next_node_id: &mut u64,
     discovered_remotes: &HashSet<String>,
-    uhid: &mut Option<UhidGamepad>,
+    uhid: &mut UhidLifecycle<UhidGamepad>,
     power: &mut PowerLease,
     emit: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
 ) {
@@ -1091,6 +1161,7 @@ fn handle_ipc_cmd(
             }
             let eff = scan_input_nodes(nodes, next_node_id, router, discovered_remotes, false);
             apply_effects(eff, uhid, power, router, atvv, emit);
+            sync_uhid(uhid, nodes);
         }
         DaemonCommand::SetSwapAb { swap_ab } => {
             let eff = router.set_swap_ab(swap_ab);
@@ -1114,7 +1185,7 @@ fn handle_ipc_cmd(
 #[cfg(target_os = "linux")]
 fn apply_effects(
     effects: Vec<RouterEffect>,
-    uhid: &mut Option<UhidGamepad>,
+    uhid: &mut UhidLifecycle<UhidGamepad>,
     power: &mut PowerLease,
     router: &mut KeyRouter,
     atvv: &AtvvHandle,
@@ -1123,7 +1194,7 @@ fn apply_effects(
     for eff in effects {
         match eff {
             RouterEffect::UpdateUhid(held) => {
-                if let Some(ref mut pad) = uhid {
+                if let Some(pad) = uhid.as_mut() {
                     let _ = pad.send_report(&held);
                 }
             }
@@ -1779,5 +1850,97 @@ mod tests {
         assert!(saw_sent);
         assert!(saw_full, "nonblocking datagram must yield QueueFull instead of blocking");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uhid_lifecycle_creates_only_for_grabbed_remotes_and_destroys_when_idle() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct FakePad {
+            id: usize,
+            drops: Rc<Cell<usize>>,
+        }
+
+        impl Drop for FakePad {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        let drops = Rc::new(Cell::new(0));
+        let mut created = 0usize;
+        let mut uhid = UhidLifecycle::<FakePad>::default();
+
+        // Idle Bluetooth adapter (no nodes) or passive BLE keyboard volume node -> no UHID device.
+        assert!(!has_remote_grab([]));
+        assert!(!has_remote_grab([NodeRole::Ignore, NodeRole::KeyboardVolumePassThrough]));
+        assert!(uhid
+            .sync(has_remote_grab([NodeRole::KeyboardVolumePassThrough]), || -> Result<FakePad, &str> {
+                created += 1;
+                Ok(FakePad { id: created, drops: Rc::clone(&drops) })
+            })
+            .is_none());
+        assert!(uhid.as_mut().is_none());
+        assert_eq!(created, 0);
+        assert_eq!(drops.get(), 0);
+
+        // First grabbed remote creates exactly one UHID device.
+        assert!(has_remote_grab([NodeRole::KeyboardVolumePassThrough, NodeRole::RemoteGrab]));
+        assert!(uhid
+            .sync(has_remote_grab([NodeRole::RemoteGrab]), || -> Result<FakePad, &str> {
+                created += 1;
+                Ok(FakePad { id: created, drops: Rc::clone(&drops) })
+            })
+            .is_none());
+        assert_eq!(uhid.as_mut().map(|p| p.id), Some(1));
+        assert_eq!(created, 1);
+
+        // Second node on same/another remote or Reload keeping a remote reuses the same UHID device.
+        assert!(uhid
+            .sync(has_remote_grab([NodeRole::RemoteGrab, NodeRole::RemoteGrab]), || -> Result<FakePad, &str> {
+                created += 1;
+                Ok(FakePad { id: created, drops: Rc::clone(&drops) })
+            })
+            .is_none());
+        assert_eq!(uhid.as_mut().map(|p| p.id), Some(1));
+        assert_eq!(created, 1);
+        assert_eq!(drops.get(), 0);
+
+        // Last grabbed remote disconnects (even if a BLE keyboard remains) -> drops UHID device.
+        assert!(uhid
+            .sync(has_remote_grab([NodeRole::KeyboardVolumePassThrough]), || -> Result<FakePad, &str> {
+                created += 1;
+                Ok(FakePad { id: created, drops: Rc::clone(&drops) })
+            })
+            .is_none());
+        assert!(uhid.as_mut().is_none());
+        assert_eq!(drops.get(), 1);
+
+        // Transient /dev/uhid error logs once per streak and recovers when /dev/uhid becomes ready.
+        assert_eq!(
+            uhid.sync(true, || -> Result<FakePad, &str> { Err("no /dev/uhid") }),
+            Some("no /dev/uhid")
+        );
+        assert_eq!(
+            uhid.sync(true, || -> Result<FakePad, &str> { Err("no /dev/uhid") }),
+            None,
+            "repeated failure in same streak should not spam logs"
+        );
+        assert!(uhid
+            .sync(true, || -> Result<FakePad, &str> {
+                created += 1;
+                Ok(FakePad { id: created, drops: Rc::clone(&drops) })
+            })
+            .is_none());
+        assert_eq!(uhid.as_mut().map(|p| p.id), Some(2));
+
+        // Dropping back to idle resets the warning latch so a future outage logs again.
+        assert!(uhid.sync(false, || -> Result<FakePad, &str> { unreachable!() }).is_none());
+        assert_eq!(drops.get(), 2);
+        assert_eq!(
+            uhid.sync(true, || -> Result<FakePad, &str> { Err("unavailable again") }),
+            Some("unavailable again")
+        );
     }
 }
