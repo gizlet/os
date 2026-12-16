@@ -1179,7 +1179,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // Facts in a strip (culled when scrolled above/below viewport).
     let fy = ay + 96.0 + below;
     if fy + 84.0 >= 0.0 && fy <= p.h {
-        let size = data.and_then(|d| d.package_here()).and_then(|p| p.size).map(human_size);
+        let size = data.and_then(|d| d.package_here()).and_then(|p| p.total_size()).map(human_size);
         let facts: Vec<(T, String)> = vec![
             (T::StoreFame, compact(g.fame.max(g.downloads))),
             (T::StoreLikes, compact(g.likes)),

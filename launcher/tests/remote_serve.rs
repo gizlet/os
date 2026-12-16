@@ -426,6 +426,35 @@ fn package(id: &str, name: &str, version: &str) -> Vec<u8> {
     zip(&files)
 }
 
+fn split_package(id: &str, name: &str, version: &str, asset_payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let asset_meta = serde_json::json!({
+        "schema": 1, "id": id, "name": "common", "mount": "assets",
+    })
+    .to_string();
+    let mut asset_files: Vec<(&str, &[u8], u32)> = vec![
+        ("asset.json", asset_meta.as_bytes(), 0o100644),
+        ("data.bin", asset_payload, 0o100644),
+    ];
+    let asset_sums: String = asset_files.iter().map(|(n, d, _)| format!("{}  {n}\n", sha256_hex(d))).collect();
+    asset_files.push(("CHECKSUMS", asset_sums.as_bytes(), 0o100644));
+    let gzla = zip(&asset_files);
+
+    let manifest = serde_json::json!({
+        "schema": 4, "kind": "app", "id": id, "name": name, "version": version, "runtime": 1,
+        "target": gizlet_launcher::apps::device_target(), "tier": "lite", "entry": "bin/hello",
+        "assets": [{ "name": "common", "mount": "assets", "size": gzla.len(), "sha256": sha256_hex(&gzla) }],
+    })
+    .to_string();
+    let exe: &[u8] = b"#!/bin/sh\necho hello\n";
+    let mut files: Vec<(&str, &[u8], u32)> = vec![
+        ("manifest.json", manifest.as_bytes(), 0o100644),
+        ("bin/hello", exe, 0o100755),
+    ];
+    let sums: String = files.iter().map(|(n, d, _)| format!("{}  {n}\n", sha256_hex(d))).collect();
+    files.push(("CHECKSUMS", sums.as_bytes(), 0o100644));
+    (zip(&files), gzla)
+}
+
 fn enc(path: &Path) -> String {
     path.to_str().unwrap().bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
@@ -700,6 +729,34 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     assert!(prefix.join("device/packages/apps/dev.example.remote/manifest.json").is_file());
     let notice: serde_json::Value = serde_json::from_slice(&std::fs::read(prefix.join("run/remote-notice.json")).unwrap()).unwrap();
     assert_eq!((notice["event"].as_str(), notice["name"].as_str()), (Some("installed"), Some("Remote Test")));
+
+    // A Schema 4 split package uploaded into its own job folder cleans up both .gzl and companion .gzla plus the job folder.
+    let (split_gzl, split_gzla) = split_package("dev.example.splitremote", "Split Remote", "1.0.0", b"remote-asset-v1");
+    let split_dir = uploads.join("splitjob1");
+    let split_gzl_path = split_dir.join("split-remote.gzl");
+    let split_gzla_path = split_dir.join("dev.example.splitremote-assets-common.gzla");
+    for (p, data) in [(&split_gzla_path, &split_gzla), (&split_gzl_path, &split_gzl)] {
+        let started = request(port, "POST", "/api/uploads", &[], format!(r#"{{"path":{},"size":{},"replace":true}}"#, serde_json::json!(p), data.len()).as_bytes(), None).unwrap().json();
+        let up = started["id"].as_str().unwrap();
+        let range = format!("bytes 0-{}/{}", data.len() - 1, data.len());
+        assert_eq!(request(port, "PUT", &format!("/api/uploads/{up}"), &[("Content-Range", &range)], data, None).unwrap().json()["done"], true);
+    }
+    let split_installed = request(port, "POST", "/api/install", &[], format!(r#"{{"path":{}}}"#, serde_json::json!(split_gzl_path)).as_bytes(), None).unwrap();
+    assert_eq!(split_installed.status, 200, "{}", String::from_utf8_lossy(&split_installed.body));
+    assert!(!split_gzl_path.exists() && !split_gzla_path.exists() && !split_dir.exists(), "uploaded split .gzl, companion .gzla, and job folder are cleaned up");
+    assert_eq!(std::fs::read(prefix.join("device/packages/apps/dev.example.splitremote/assets/data.bin")).unwrap(), b"remote-asset-v1");
+
+    // Installing a split package from an ordinary user folder keeps both .gzl and companion .gzla intact.
+    let home_split_gzl = home.join("split-remote.gzl");
+    let home_split_gzla = home.join("dev.example.splitremote-assets-common.gzla");
+    let (split_gzl_v2, split_gzla_v2) = split_package("dev.example.splitremote", "Split Remote", "1.1.0", b"remote-asset-v2");
+    std::fs::write(&home_split_gzl, &split_gzl_v2).unwrap();
+    std::fs::write(&home_split_gzla, &split_gzla_v2).unwrap();
+    let home_split_resp = request(port, "POST", "/api/install", &[], format!(r#"{{"path":{}}}"#, serde_json::json!(home_split_gzl)).as_bytes(), None).unwrap();
+    assert_eq!(home_split_resp.status, 200, "{}", String::from_utf8_lossy(&home_split_resp.body));
+    assert!(home_split_gzl.exists() && home_split_gzla.exists(), "user-folder split package and companion stay intact");
+    assert_eq!(std::fs::read(prefix.join("device/packages/apps/dev.example.splitremote/assets/data.bin")).unwrap(), b"remote-asset-v2");
+    let _ = request(port, "POST", "/api/apps/dev.example.splitremote/uninstall", &[], b"", None).unwrap();
     // The same package again is an update; a file that is not a package is refused with why.
     std::fs::write(home.join("again.gzl"), package("dev.example.remote", "Remote Test", "1.1.0")).unwrap();
     let again = request(port, "POST", "/api/install", &[], format!(r#"{{"path":{}}}"#, serde_json::json!(home.join("again.gzl"))).as_bytes(), None).unwrap().json();

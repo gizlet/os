@@ -147,6 +147,7 @@ fn reads_a_plan_as_the_desktops_write_it() {
         file: "io.gizlet.live-0.9.1-aarch64-unknown-linux-gnu-lite.gzl".into(), id: LIVE.into(), version: "0.9.1".into(), kind: Kind::App,
         size: 43201856, sha256: sha.clone(), favorite: true,
         source: Some(Source { repo: REPO.into(), repository_id: 901234567, channel: Channel::Stable }),
+        assets: Vec::new(),
     }));
     let Change::Install(local) = &plan.changes[2] else { panic!() };
     assert_eq!((local.kind, local.source.is_none(), local.favorite), (Kind::Service, true, false), "a local file, without a favorite");
@@ -163,7 +164,8 @@ fn reads_a_plan_as_the_desktops_write_it() {
     assert_eq!(plan.changes.iter().filter_map(Change::entry).collect::<Vec<_>>(),
                ["io.gizlet.live-0.9.1-aarch64-unknown-linux-gnu-lite.gzl", "local.gzl", "system-v0.5.1"]);
 
-    assert_eq!(parse_plan(br#"{"schema": 2, "id": "x-1", "changes": []}"#), Pending::Newer { id: "x-1".into(), schema: 2 });
+    assert!(matches!(parse_plan(br#"{"schema": 2, "id": "x-2", "changes": []}"#), Pending::Plan(_)));
+    assert_eq!(parse_plan(br#"{"schema": 3, "id": "x-3", "changes": []}"#), Pending::Newer { id: "x-3".into(), schema: 3 });
     for bad in [&b"not json"[..], b"[]", br#"{"id": "x", "changes": []}"#, br#"{"schema": 1, "changes": []}"#, br#"{"schema": 1, "id": "x"}"#, br#"{"schema": 1, "id": "../x", "changes": []}"#] {
         assert!(matches!(parse_plan(bad), Pending::Unreadable(_)), "{}", String::from_utf8_lossy(bad));
     }
@@ -554,12 +556,12 @@ fn system_updates_are_rejected_or_wait_as_the_staging_says() {
 fn a_plan_for_a_newer_system_or_an_unreadable_one() {
     let card = Card::new("newer");
     let inbox = card.inbox();
-    fs::write(inbox.join(PLAN), br#"{"schema": 2, "id": "p-2", "changes": [{"op": "install", "file": "x.gzl"}]}"#).unwrap();
+    fs::write(inbox.join(PLAN), br#"{"schema": 3, "id": "p-3", "changes": [{"op": "install", "file": "x.gzl"}]}"#).unwrap();
     fs::write(inbox.join("x.gzl"), "x").unwrap();
     let applied = card.apply(&staged());
-    assert_eq!(applied.newer, Some(2));
+    assert_eq!(applied.newer, Some(3));
     assert_eq!(card.entries(), [PLAN, "x.gzl"], "left for a newer Gizlet OS");
-    assert!(matches!(state(&card.prefix()).pending, Pending::Newer { schema: 2, .. }));
+    assert!(matches!(state(&card.prefix()).pending, Pending::Newer { schema: 3, .. }));
     fs::write(inbox.join(PLAN), b"{\"schema\": 1, \"id\": \"p-1\", \"changes\": [").unwrap();
     card.apply(&staged());
     assert!(card.entries().is_empty(), "an unreadable plan goes with its files");
@@ -740,4 +742,200 @@ fn the_boot_discards_legacy_stars_files_left_for_the_device_or_profile() {
             .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with(STARS)).collect();
         assert!(left.is_empty(), "{}: {left:?}", dir.display());
     }
+}
+
+fn make_zip_sums(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut all = files.to_vec();
+    let sums: String = all.iter().map(|(n, d, _)| format!("{}  {n}\n", crate::store::sha256_hex(d))).collect();
+    all.push(("CHECKSUMS", sums.as_bytes(), 0o100644));
+    crate::apps::tests::zip(&all)
+}
+
+fn make_inbox_gzla(id: &str, name: &str, mount: &str, data: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let meta = serde_json::json!({ "schema": 1, "id": id, "name": name, "mount": mount }).to_string().into_bytes();
+    let mut files: Vec<(&str, &[u8], u32)> = vec![("asset.json", &meta, 0o100644)];
+    files.extend_from_slice(data);
+    make_zip_sums(&files)
+}
+
+fn make_inbox_split_gzl(id: &str, version: &str, kind: &str, assets: &[(&str, &str, &[u8])]) -> Vec<u8> {
+    let mut m = serde_json::json!({
+        "schema": 4, "kind": kind, "id": id, "name": "Split Inbox",
+        "version": version, "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/hello",
+        "assets": assets.iter().map(|(n, mnt, b)| serde_json::json!({
+            "name": n, "mount": mnt, "size": b.len(), "sha256": crate::store::sha256_hex(b)
+        })).collect::<Vec<_>>()
+    });
+    if kind == "service" {
+        m["settings"] = "bin/hello".into();
+    }
+    let mb = m.to_string().into_bytes();
+    make_zip_sums(&[("manifest.json", &mb, 0o100644), ("bin/hello", b"#!/bin/sh\necho hi\n", 0o100755)])
+}
+
+#[test]
+fn inbox_schema2_parses_and_applies_split_assets_with_file_and_reuse() {
+    let card = Card::new("schema2-split");
+    let sha_a = "a".repeat(64);
+    let sha_b = "b".repeat(64);
+
+    // Schema 1 plan rejects install assets; schema 2 accepts file and reuse entries.
+    let s1_with_assets = serde_json::json!({
+        "schema": 1, "id": "p-s1", "changes": [{
+            "op": "install", "file": "a.gzl", "id": LIVE, "version": "1.0.0", "kind": "app",
+            "size": 10, "sha256": sha_a,
+            "assets": [{ "name": "common", "file": "a-assets-common.gzla", "mount": "assets", "size": 20, "sha256": sha_b }]
+        }]
+    });
+    let Pending::Plan(p1) = parse_plan(&serde_json::to_vec(&s1_with_assets).unwrap()) else { panic!() };
+    assert!(matches!(&p1.changes[0], Change::Invalid { message, .. } if message.contains("schema 2")));
+
+    let s2_plan = serde_json::json!({
+        "schema": 2, "id": "p-s2-parse", "changes": [{
+            "op": "install", "file": "a.gzl", "id": LIVE, "version": "1.0.0", "kind": "app",
+            "size": 10, "sha256": sha_a,
+            "assets": [
+                { "name": "common", "file": "a-assets-common.gzla", "mount": "assets", "size": 20, "sha256": sha_b },
+                { "name": "hd", "mount": "assets/hd", "size": 30, "sha256": sha_b, "reuse": true }
+            ]
+        }]
+    });
+    let Pending::Plan(p2) = parse_plan(&serde_json::to_vec(&s2_plan).unwrap()) else { panic!() };
+    assert_eq!(p2.changes[0].entries(), ["a.gzl", "a-assets-common.gzla"]);
+
+    // 1. Fresh install of Schema 4 app & Schema 4 service via plan schema 2 with staged `.gzla` files.
+    let app_gzla = make_inbox_gzla(LIVE, "common", "assets", &[("data.pak", b"PAK-CONTENT", 0o100644)]);
+    let app_v1 = make_inbox_split_gzl(LIVE, "1.0.0", "app", &[("common", "assets", &app_gzla)]);
+    let svc_gzla = make_inbox_gzla(SYNC, "models", "models", &[("m.bin", b"MODEL", 0o100644)]);
+    let svc_v1 = make_inbox_split_gzl(SYNC, "1.0.0", "service", &[("models", "models", &svc_gzla)]);
+
+    fs::write(card.inbox().join("live-1.0.0.gzl"), &app_v1).unwrap();
+    fs::write(card.inbox().join("io.gizlet.live-assets-common.gzla"), &app_gzla).unwrap();
+    fs::write(card.inbox().join("sync-1.0.0.gzl"), &svc_v1).unwrap();
+    fs::write(card.inbox().join("io.gizlet.sync-assets-models.gzla"), &svc_gzla).unwrap();
+    fs::write(card.inbox().join("stray.gzla"), b"junk").unwrap();
+
+    let plan = serde_json::json!({
+        "schema": 2, "id": "p-split-1", "from": "Gizlet for macOS 0.5.0",
+        "changes": [
+            {
+                "op": "install", "file": "live-1.0.0.gzl", "id": LIVE, "version": "1.0.0", "kind": "app",
+                "size": app_v1.len(), "sha256": crate::store::sha256_hex(&app_v1),
+                "repo": REPO, "repository_id": 42, "channel": "stable",
+                "assets": [{
+                    "name": "common", "file": "io.gizlet.live-assets-common.gzla", "mount": "assets",
+                    "size": app_gzla.len(), "sha256": crate::store::sha256_hex(&app_gzla)
+                }]
+            },
+            {
+                "op": "install", "file": "sync-1.0.0.gzl", "id": SYNC, "version": "1.0.0", "kind": "service",
+                "size": svc_v1.len(), "sha256": crate::store::sha256_hex(&svc_v1),
+                "assets": [{
+                    "name": "models", "file": "io.gizlet.sync-assets-models.gzla", "mount": "models",
+                    "size": svc_gzla.len(), "sha256": crate::store::sha256_hex(&svc_gzla)
+                }]
+            }
+        ]
+    });
+    fs::write(card.inbox().join(PLAN), serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
+    let applied = card.apply(&staged());
+    assert_eq!((applied.done, applied.rejected, applied.deferred, applied.finished), (2, 0, 0, true));
+    assert_eq!(card.entries(), [RESULTS], "all .gzl, .gzla and strays cleaned");
+    assert_eq!(fs::read(card.library.apps_dir().join(LIVE).join("assets/data.pak")).unwrap(), b"PAK-CONTENT");
+    assert_eq!(fs::read(card.library.services_dir().join(SYNC).join("models/m.bin")).unwrap(), b"MODEL");
+    let origin = Store::new(&card.library).origin(LIVE).unwrap();
+    assert_eq!(origin.assets.as_ref().unwrap().len(), 1);
+    assert_eq!(origin.assets.as_ref().unwrap()[0].name, "common");
+
+    #[cfg(unix)]
+    let orig_ino = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(card.library.apps_dir().join(LIVE).join("assets/data.pak")).unwrap().ino()
+    };
+
+    // 2. Code-only update via plan schema 2 with `reuse: true` (no .gzla in inbox):
+    //    deferred while running, then succeeds with hard-link reuse!
+    let app_v2 = make_inbox_split_gzl(LIVE, "1.1.0", "app", &[("common", "assets", &app_gzla)]);
+    fs::write(card.inbox().join("live-1.1.0.gzl"), &app_v2).unwrap();
+    let plan2 = serde_json::json!({
+        "schema": 2, "id": "p-split-2", "from": "Gizlet for macOS 0.5.0",
+        "changes": [{
+            "op": "install", "file": "live-1.1.0.gzl", "id": LIVE, "version": "1.1.0", "kind": "app",
+            "size": app_v2.len(), "sha256": crate::store::sha256_hex(&app_v2),
+            "repo": REPO, "repository_id": 42, "channel": "stable",
+            "assets": [{
+                "name": "common", "mount": "assets",
+                "size": app_gzla.len(), "sha256": crate::store::sha256_hex(&app_gzla),
+                "reuse": true
+            }]
+        }]
+    });
+    fs::write(card.inbox().join(PLAN), serde_json::to_vec_pretty(&plan2).unwrap()).unwrap();
+    {
+        let _running = card.library.open_for_run(LIVE).unwrap();
+        let deferred = card.apply(&staged());
+        assert_eq!((deferred.done, deferred.deferred, deferred.finished), (0, 1, false));
+        assert_eq!(card.entries(), ["live-1.1.0.gzl", PLAN, RESULTS]);
+    }
+    let applied2 = card.apply(&staged());
+    assert_eq!((applied2.done, applied2.rejected, applied2.deferred, applied2.finished), (1, 0, 0, true));
+    assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "1.1.0");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let new_ino = fs::metadata(card.library.apps_dir().join(LIVE).join("assets/data.pak")).unwrap().ino();
+        assert_eq!(new_ino, orig_ino, "inbox reuse: true must hard-link unchanged asset");
+    }
+
+    // 3. `reuse: true` without `.gzla` when installed asset is tampered rejects clearly with Code::Checksum.
+    fs::write(card.library.apps_dir().join(LIVE).join("assets/data.pak"), b"TAMPERED").unwrap();
+    let app_v3 = make_inbox_split_gzl(LIVE, "1.2.0", "app", &[("common", "assets", &app_gzla)]);
+    fs::write(card.inbox().join("live-1.2.0.gzl"), &app_v3).unwrap();
+    let plan3 = serde_json::json!({
+        "schema": 2, "id": "p-split-3", "from": "Gizlet for macOS 0.5.0",
+        "changes": [{
+            "op": "install", "file": "live-1.2.0.gzl", "id": LIVE, "version": "1.2.0", "kind": "app",
+            "size": app_v3.len(), "sha256": crate::store::sha256_hex(&app_v3),
+            "assets": [{
+                "name": "common", "mount": "assets",
+                "size": app_gzla.len(), "sha256": crate::store::sha256_hex(&app_gzla),
+                "reuse": true
+            }]
+        }]
+    });
+    fs::write(card.inbox().join(PLAN), serde_json::to_vec_pretty(&plan3).unwrap()).unwrap();
+    let applied3 = card.apply(&staged());
+    assert_eq!((applied3.done, applied3.rejected, applied3.finished), (0, 1, true));
+    let outcome = &card.results().results[0];
+    assert_eq!(outcome.code, Some(Code::Checksum));
+    assert!(outcome.message.as_deref().unwrap_or("").contains("cannot be reused"));
+    assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "1.1.0");
+
+    // 4. Deferred Schema 2 install with a staged `.gzla` keeps BOTH `.gzl` and `.gzla` until next apply.
+    fs::write(card.inbox().join("live-1.2.0.gzl"), &app_v3).unwrap();
+    fs::write(card.inbox().join("io.gizlet.live-assets-common.gzla"), &app_gzla).unwrap();
+    let plan4 = serde_json::json!({
+        "schema": 2, "id": "p-split-4", "from": "Gizlet for macOS 0.5.0",
+        "changes": [{
+            "op": "install", "file": "live-1.2.0.gzl", "id": LIVE, "version": "1.2.0", "kind": "app",
+            "size": app_v3.len(), "sha256": crate::store::sha256_hex(&app_v3),
+            "assets": [{
+                "name": "common", "file": "io.gizlet.live-assets-common.gzla", "mount": "assets",
+                "size": app_gzla.len(), "sha256": crate::store::sha256_hex(&app_gzla)
+            }]
+        }]
+    });
+    fs::write(card.inbox().join(PLAN), serde_json::to_vec_pretty(&plan4).unwrap()).unwrap();
+    {
+        let _running = card.library.open_for_run(LIVE).unwrap();
+        let deferred = card.apply(&staged());
+        assert_eq!((deferred.done, deferred.deferred, deferred.finished), (0, 1, false));
+        assert_eq!(card.entries(), ["io.gizlet.live-assets-common.gzla", "live-1.2.0.gzl", PLAN, RESULTS]);
+    }
+    let applied4 = card.apply(&staged());
+    assert_eq!((applied4.done, applied4.rejected, applied4.deferred, applied4.finished), (1, 0, 0, true));
+    assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "1.2.0");
+    assert_eq!(fs::read(card.library.apps_dir().join(LIVE).join("assets/data.pak")).unwrap(), b"PAK-CONTENT");
+    assert_eq!(card.entries(), [RESULTS]);
 }

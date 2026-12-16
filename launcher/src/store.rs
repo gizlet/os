@@ -400,6 +400,18 @@ impl Control {
     }
 }
 
+/// One shared `.gzla` asset pack referenced by a Schema 4 Store package.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AssetSpec {
+    pub name: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub mount: String,
+    pub file: String,
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+    pub url: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Package {
     pub file: String,
@@ -408,6 +420,21 @@ pub struct Package {
     pub size: Option<u64>,
     pub sha256: Option<String>,
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<Vec<AssetSpec>>,
+}
+
+impl Package {
+    /// Total compressed download size of this `.gzl` plus any declared `.gzla` asset packs.
+    pub fn total_size(&self) -> Option<u64> {
+        let mut total = self.size?;
+        if let Some(assets) = &self.assets {
+            for asset in assets {
+                total = total.checked_add(asset.size?)?;
+            }
+        }
+        Some(total)
+    }
 }
 
 /// A gizlet's page.
@@ -812,6 +839,16 @@ impl UpdateStatus {
     }
 }
 
+/// One installed `.gzla` asset pack recorded in `origins.json` and `pending.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginAsset {
+    pub name: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub mount: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
 /// Where an installed app came from, and the channel it follows.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Origin {
@@ -835,6 +872,9 @@ pub struct Origin {
     /// The channel the device follows for it, for every profile; files from before channels have none: stable.
     #[serde(default)]
     pub channel: Channel,
+    /// Shared `.gzla` asset packs installed with a Schema 4 package, for zero-copy reuse on update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<Vec<OriginAsset>>,
     /// Fields a newer launcher wrote, kept as they are when this one rewrites the file.
     #[serde(flatten)]
     pub other: BTreeMap<String, serde_json::Value>,
@@ -910,6 +950,8 @@ pub struct FileOrigin {
     pub sha256: String,
     #[serde(default)]
     pub channel: Option<String>,
+    #[serde(default)]
+    pub assets: Option<Vec<OriginAsset>>,
 }
 
 /// Progress of an install: downloading (bytes so far, of total), then installing.
@@ -1083,10 +1125,10 @@ impl Store {
     }
 
     /// What the lists and search ask for: this device's packages, gizlets with only
-    /// development releases too, since each gizlet can follow the dev channel, and hosted
-    /// gizlets, which the lists leave out for launchers that cannot install them.
+    /// development releases too, since each gizlet can follow the dev channel, hosted
+    /// gizlets, and Schema 4 split asset packages (`split=1`).
     fn query(target: &str) -> String {
-        format!("target={}&tier={}{}&hosted=1", encode(target), encode(&apps::device_tier()), Channel::Dev.query())
+        format!("target={}&tier={}{}&hosted=1&split=1", encode(target), encode(&apps::device_tier()), Channel::Dev.query())
     }
 
     fn fetch_gizlet_list(&self, suffix: &str) -> Result<Vec<Summary>, Error> {
@@ -1299,7 +1341,7 @@ impl Store {
         let api = self.api();
         let mut answer = Err(Error::Other("this device has no target".into()));
         for target in apps::device_targets() {
-            let url = format!("{api}/v1/gizlets/{repo}/install?target={}&tier={}{}", encode(&target), encode(&apps::device_tier()), channel.query());
+            let url = format!("{api}/v1/gizlets/{repo}/install?target={}&tier={}{}&split=1", encode(&target), encode(&apps::device_tier()), channel.query());
             answer = self.get_json(&url, JSON_LIMIT).and_then(|body| serde_json::from_slice(&body).map_err(other));
             if !matches!(&answer, Err(e) if e.code() == Some("no_compatible_package")) {
                 break;
@@ -1466,11 +1508,12 @@ impl Store {
         // One Store change at a time, across processes: downloads, installs and origins.
         let _lock = self.lock(library)?;
         let current = library.get(id).ok();
+        let current_origin = self.origin_for_kind(library, id, source.kind);
         if let Some(expected) = source.replaces {
             // An update is for the copy its repository installed: not for one another install put in its
             // place since, from another repository or a file, even with the same version. Installing from
             // there is the user's choice; an update found before it must not undo it.
-            let from_there = self.origin_for_kind(library, id, source.kind).is_some_and(|o| {
+            let from_there = current_origin.as_ref().is_some_and(|o| {
                 o.repo.eq_ignore_ascii_case(repo) && (o.repository_id.is_none() || source.repository_id.is_none() || o.repository_id == source.repository_id)
             });
             if !from_there || current.as_ref().is_none_or(|app| app.manifest.version != expected) {
@@ -1479,7 +1522,7 @@ impl Store {
         }
         // An update found for the channel it followed then, which a channel switch since has changed:
         // checked again here, under the lock that switch takes too.
-        let current_channel = self.origin_for_kind(library, id, source.kind).map(|o| o.channel).unwrap_or_default();
+        let current_channel = current_origin.as_ref().map(|o| o.channel).unwrap_or_default();
         if source.replaces.is_some() && current_channel != source.channel {
             return Err(Error::Other(format!("{id} now follows the {current_channel} channel; check for updates again")));
         }
@@ -1491,10 +1534,82 @@ impl Store {
             return Err(Error::Other("the Store sent an invalid package".into()));
         }
 
+        struct ValidatedAsset {
+            name: String,
+            mount: String,
+            sha256: String,
+            size: u64,
+            url: String,
+        }
+        let mut validated_assets: Vec<ValidatedAsset> = Vec::new();
+        if let Some(raw_assets) = package.assets.as_deref().filter(|a| !a.is_empty()) {
+            if source.kind == Kind::Runtime {
+                return Err(Error::Other("runtime packages cannot declare assets".into()));
+            }
+            if raw_assets.len() > apps::MAX_ASSETS {
+                return Err(Error::Other("the Store sent too many asset packs".into()));
+            }
+            let mut seen_names = HashSet::new();
+            for asset in raw_assets {
+                if !apps::is_valid_asset_name(&asset.name)
+                    || !apps::is_valid_asset_mount(&asset.mount)
+                    || !seen_names.insert(asset.name.clone())
+                {
+                    return Err(Error::Other("the Store sent an invalid asset pack".into()));
+                }
+                let (Some(a_url), Some(a_sha256), Some(a_size)) = (&asset.url, &asset.sha256, asset.size) else {
+                    return Err(Error::Other("the package is still being checked; try again in a minute".into()));
+                };
+                if !valid_package_metadata(a_sha256, a_size) {
+                    return Err(Error::Other("the Store sent an invalid asset pack".into()));
+                }
+                validated_assets.push(ValidatedAsset {
+                    name: asset.name.clone(),
+                    mount: asset.mount.clone(),
+                    sha256: a_sha256.clone(),
+                    size: a_size,
+                    url: a_url.clone(),
+                });
+            }
+        }
+
         // Install/upgrade missing or outdated runtimes FIRST, aborting before touching the app.
         let added_runtimes = self.install_runtime_deps(library, source.runtimes, source.channel, progress)?;
 
-        let file = match self.download(&self.asset_url(url), sha256, size, progress) {
+        // Check on-disk asset integrity BEFORE downloading so unchanged `.gzla` packs transfer 0 B.
+        // Same-ID replacement can reuse verified assets regardless of which repo installed them.
+        let mut download_asset_indices: Vec<usize> = Vec::new();
+        for (i, asset) in validated_assets.iter().enumerate() {
+            let origin_ok = current_origin
+                .as_ref()
+                .is_none_or(|o| origin_has_asset(o, &asset.name, &asset.mount, asset.size, &asset.sha256));
+            let reusable = origin_ok
+                && library.can_reuse_asset(id, source.kind, &asset.name, &asset.mount, asset.size, &asset.sha256);
+            if !reusable {
+                download_asset_indices.push(i);
+            }
+        }
+
+        let mut keep_hashes: Vec<String> = Vec::with_capacity(1 + download_asset_indices.len());
+        keep_hashes.push(sha256.clone());
+        let mut total_download_bytes = size;
+        for &idx in &download_asset_indices {
+            keep_hashes.push(validated_assets[idx].sha256.clone());
+            total_download_bytes = total_download_bytes.saturating_add(validated_assets[idx].size);
+        }
+
+        let mut downloaded_assets: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut completed_bytes = 0u64;
+        let code_file = match self.download_file(
+            &self.asset_url(url),
+            sha256,
+            size,
+            "gzl",
+            &keep_hashes,
+            completed_bytes,
+            total_download_bytes,
+            progress,
+        ) {
             Ok(file) => file,
             Err(error) => {
                 for added_id in added_runtimes {
@@ -1503,9 +1618,45 @@ impl Store {
                 return Err(error);
             }
         };
+        completed_bytes = completed_bytes.saturating_add(size);
+
+        for &idx in &download_asset_indices {
+            let asset = &validated_assets[idx];
+            match self.download_file(
+                &self.asset_url(&asset.url),
+                &asset.sha256,
+                asset.size,
+                "gzla",
+                &keep_hashes,
+                completed_bytes,
+                total_download_bytes,
+                progress,
+            ) {
+                Ok(path) => {
+                    downloaded_assets.insert(asset.name.clone(), path);
+                    completed_bytes = completed_bytes.saturating_add(asset.size);
+                }
+                Err(error) => {
+                    if matches!(error, Error::Cancelled) {
+                        let _ = fs::remove_file(&code_file);
+                        for path in downloaded_assets.values() {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                    for added_id in added_runtimes {
+                        let _ = library.remove(&added_id);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
         if let Some(control) = &self.control {
             if let Err(error) = control.begin_install() {
-                let _ = fs::remove_file(&file);
+                let _ = fs::remove_file(&code_file);
+                for path in downloaded_assets.values() {
+                    let _ = fs::remove_file(path);
+                }
                 for added_id in added_runtimes {
                     let _ = library.remove(&added_id);
                 }
@@ -1514,7 +1665,7 @@ impl Store {
         }
         progress(Progress::Installing);
         // What a newer launcher recorded about it stays, for that launcher.
-        let previous = self.origin_for_kind(library, id, source.kind).filter(|o| o.repo.eq_ignore_ascii_case(repo));
+        let previous = current_origin.filter(|o| o.repo.eq_ignore_ascii_case(repo));
         let platform = source
             .platform
             .map(str::to_owned)
@@ -1523,6 +1674,17 @@ impl Store {
             Some(tags) => Some(tags.to_vec()),
             None => previous.as_ref().and_then(|o| o.tags.clone()),
         };
+        let origin_assets = (!validated_assets.is_empty()).then(|| {
+            validated_assets
+                .iter()
+                .map(|a| OriginAsset {
+                    name: a.name.clone(),
+                    mount: a.mount.clone(),
+                    sha256: a.sha256.clone(),
+                    size: a.size,
+                })
+                .collect()
+        });
         let origin = Origin {
             repo: repo.into(),
             category: source.category.map(str::to_owned),
@@ -1533,10 +1695,72 @@ impl Store {
             tag: source.tag.into(),
             sha256: sha256.clone(),
             channel: source.channel,
+            assets: origin_assets,
             other: previous.map(|o| o.other).unwrap_or_default(),
         };
-        let installed = self.install_recorded(library, id, source.kind, Some(origin), || library.install_as(&file, id, source.kind).map_err(Error::Other));
-        let _ = fs::remove_file(&file);
+
+        let mut remaining_fallbacks = validated_assets.len();
+        let installed: Result<App, Error> = loop {
+            let asset_inputs: Vec<apps::AssetInput> = validated_assets
+                .iter()
+                .map(|a| apps::AssetInput {
+                    name: a.name.clone(),
+                    mount: a.mount.clone(),
+                    size: a.size,
+                    sha256: a.sha256.clone(),
+                    source: match downloaded_assets.get(&a.name) {
+                        Some(path) => apps::AssetSource::File(path.clone()),
+                        None => apps::AssetSource::Reuse,
+                    },
+                })
+                .collect();
+
+            let attempt = self.install_recorded_result(
+                library,
+                id,
+                source.kind,
+                Some(origin.clone()),
+                || library.install_as_with_assets(&code_file, id, source.kind, &asset_inputs),
+                |store_err| apps::InstallError::Message(store_err.to_string()),
+            );
+            match attempt {
+                Ok(app) => break Ok(app),
+                Err(apps::InstallError::ReuseInvalid { name, .. }) if remaining_fallbacks > 0 => {
+                    remaining_fallbacks -= 1;
+                    let Some(spec) = validated_assets.iter().find(|a| a.name == name) else {
+                        break Err(Error::Other(format!("unknown asset {name}")));
+                    };
+                    if !keep_hashes.contains(&spec.sha256) {
+                        keep_hashes.push(spec.sha256.clone());
+                    }
+                    match self.download_file(
+                        &self.asset_url(&spec.url),
+                        &spec.sha256,
+                        spec.size,
+                        "gzla",
+                        &keep_hashes,
+                        0,
+                        spec.size,
+                        progress,
+                    ) {
+                        Ok(path) => {
+                            downloaded_assets.insert(spec.name.clone(), path);
+                            progress(Progress::Installing);
+                            continue;
+                        }
+                        Err(err) => break Err(err),
+                    }
+                }
+                Err(err) => break Err(Error::Other(err.to_string())),
+            }
+        };
+
+        if !matches!(&installed, Err(Error::Offline)) {
+            let _ = fs::remove_file(&code_file);
+            for path in downloaded_assets.values() {
+                let _ = fs::remove_file(path);
+            }
+        }
         if installed.is_err() {
             for added_id in added_runtimes {
                 let _ = library.remove(&added_id);
@@ -1645,6 +1869,7 @@ impl Store {
                 tag,
                 sha256: staged.sha256,
                 channel: staged.channel,
+                assets: None,
                 other: previous.map(|o| o.other).unwrap_or_default(),
             };
             let res = self.install_recorded(library, &rt.id, Kind::Runtime, Some(origin), || {
@@ -1745,6 +1970,19 @@ impl Store {
     /// updates it later. Without, it installs as a file, as [`Store::install_file`] does. Either
     /// replaces what is installed with the ID, wherever that came from.
     pub fn install_local(&self, library: &Library, file: &Path, id: &str, kind: Kind, source: Option<LocalSource<'_>>) -> Result<App, Error> {
+        self.install_local_with_assets(library, file, id, kind, source, &[])
+    }
+
+    /// Installs `file` together with its Schema 4 `.gzla` asset inputs (`AssetSource::File` or `Reuse`).
+    pub fn install_local_with_assets(
+        &self,
+        library: &Library,
+        file: &Path,
+        id: &str,
+        kind: Kind,
+        source: Option<LocalSource<'_>>,
+        assets: &[apps::AssetInput],
+    ) -> Result<App, Error> {
         if !apps::is_valid_id(id) {
             return Err(Error::Other(format!("{id:?} is not an app ID")));
         }
@@ -1754,6 +1992,20 @@ impl Store {
             return Err(Error::Other(format!("the package holds {}, not {id}", manifest.id)));
         }
         check_kind(library.get(id).ok().as_ref(), id, kind)?;
+        let current_origin = self.origin_for_kind(library, id, kind);
+        for input in assets {
+            if matches!(input.source, apps::AssetSource::Reuse) {
+                if let Some(origin) = &current_origin {
+                    if !origin_has_asset(origin, &input.name, &input.mount, input.size, &input.sha256) {
+                        return Err(Error::Other(format!(
+                            "asset {} cannot be reused (installed origin does not match); full .gzla pack is required",
+                            input.name
+                        )));
+                    }
+                }
+            }
+        }
+        let manifest_assets = manifest_origin_assets(&manifest);
         let origin = match source {
             None => None,
             Some(source) => {
@@ -1762,7 +2014,7 @@ impl Store {
                     return Err(Error::Other("the package's SHA-256 is invalid".into()));
                 }
                 // What the Store and a newer launcher recorded about it stays, as long as the repository does.
-                let previous = self.origin_for_kind(library, id, kind).filter(|o| o.repo.eq_ignore_ascii_case(source.repo));
+                let previous = current_origin.filter(|o| o.repo.eq_ignore_ascii_case(source.repo));
                 Some(Origin {
                     repo: source.repo.into(),
                     category: previous.as_ref().and_then(|o| o.category.clone()),
@@ -1773,12 +2025,15 @@ impl Store {
                     tag: format!("v{}", source.version),
                     sha256: source.sha256.into(),
                     channel: source.channel,
+                    assets: manifest_assets,
                     other: previous.map(|o| o.other).unwrap_or_default(),
                 })
             }
         };
         let added = self.ensure_local_runtimes(library, &manifest, source.map(|s| s.channel))?;
-        let res = self.install_recorded(library, id, kind, origin, || library.install_as(file, id, kind).map_err(Error::Other));
+        let res = self.install_recorded(library, id, kind, origin, || {
+            library.install_as_with_assets(file, id, kind, assets).map_err(|e| Error::Other(e.to_string()))
+        });
         if res.is_err() {
             for added_id in added {
                 let _ = library.remove(&added_id);
@@ -1787,19 +2042,50 @@ impl Store {
         res
     }
 
-    /// Downloads a package into `store/downloads`, resuming a partial file
+    /// Downloads a single `.gzl` package into `store/downloads`, resuming a partial file
     /// of the same bytes, and checks its size and sha256.
     fn download(&self, url: &str, sha256: &str, size: u64, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, Error> {
+        let keep = [sha256.to_string()];
+        self.download_file(url, sha256, size, "gzl", &keep, 0, size, progress)
+    }
+
+    /// Downloads one file (`.gzl` or `.gzla`) into `store/downloads`, preserving active sibling
+    /// files in `keep_hashes`, resuming `.part` files, reusing already-verified files, and
+    /// reporting combined progress `(base_done + file_done, total_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    fn download_file(
+        &self,
+        url: &str,
+        sha256: &str,
+        size: u64,
+        ext: &str,
+        keep_hashes: &[String],
+        base_done: u64,
+        total_bytes: u64,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<PathBuf, Error> {
         let dir = self.dir.join("downloads");
         fs::create_dir_all(&dir).map_err(other)?;
-        // Other packages' leftovers: a store install runs one download at a time.
+        // Purge unrelated leftovers while preserving siblings in this install transaction.
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if e.file_type().is_ok_and(|t| t.is_file()) && !e.file_name().to_string_lossy().starts_with(sha256) {
-                let _ = fs::remove_file(e.path());
+            if e.file_type().is_ok_and(|t| t.is_file()) {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if !keep_hashes.iter().any(|h| name.starts_with(h.as_str())) {
+                    let _ = fs::remove_file(e.path());
+                }
             }
         }
         let part = dir.join(format!("{sha256}.part"));
-        let done = dir.join(format!("{sha256}.gzl"));
+        let done = dir.join(format!("{sha256}.{ext}"));
+        if fs::metadata(&done).is_ok_and(|m| m.is_file() && m.len() == size)
+            && sha256_file(&done).is_ok_and(|sum| sum == sha256)
+        {
+            let _ = fs::remove_file(&part);
+            progress(Progress::Downloading(base_done.saturating_add(size).min(total_bytes), total_bytes));
+            return Ok(done);
+        }
+        let _ = fs::remove_file(&done);
         if fs::metadata(&part).is_ok_and(|m| m.len() > size) {
             let _ = fs::remove_file(&part);
         }
@@ -1836,7 +2122,8 @@ impl Store {
                     let _ = fs::remove_file(&part);
                     return Err(Error::Cancelled);
                 }
-                progress(Progress::Downloading(fs::metadata(&part).map_or(0, |m| m.len()).min(size), size));
+                let file_have = fs::metadata(&part).map_or(0, |m| m.len()).min(size);
+                progress(Progress::Downloading(base_done.saturating_add(file_have).min(total_bytes), total_bytes));
                 if child.try_wait().map_err(other)?.is_some() {
                     break;
                 }
@@ -1860,7 +2147,7 @@ impl Store {
                 return Err(if offline(code) { Error::Offline } else { Error::Other(format!("download failed (curl {code})")) });
             }
         }
-        progress(Progress::Downloading(size, size));
+        progress(Progress::Downloading(base_done.saturating_add(size).min(total_bytes), total_bytes));
         if sha256_file(&part).map_err(other)? != sha256 {
             let _ = fs::remove_file(&part);
             return Err(Error::Other("the download is damaged (sha256 mismatch); try again".into()));
@@ -1945,10 +2232,27 @@ impl Store {
     /// Runs `install`, changing `id`'s origin record to `origin` once it has
     /// committed, recoverably: see [`Store::recover`]. Holds the Store lock.
     fn install_recorded(&self, library: &Library, id: &str, kind: Kind, origin: Option<Origin>, install: impl FnOnce() -> Result<App, Error>) -> Result<App, Error> {
+        self.install_recorded_result(library, id, kind, origin, install, |e| e)
+    }
+
+    fn install_recorded_result<E>(
+        &self,
+        library: &Library,
+        id: &str,
+        kind: Kind,
+        origin: Option<Origin>,
+        install: impl FnOnce() -> Result<App, E>,
+        map_err: impl FnOnce(Error) -> E,
+    ) -> Result<App, E> {
         let before = install_stamp(library, id);
         let is_runtime = kind == Kind::Runtime;
-        let pending = serde_json::to_vec(&Pending { id: id.into(), origin: origin.clone(), before, runtime: is_runtime }).map_err(other)?;
-        write_atomic(&self.pending_path(), &pending).map_err(other)?;
+        let pending = match serde_json::to_vec(&Pending { id: id.into(), origin: origin.clone(), before, runtime: is_runtime }) {
+            Ok(bytes) => bytes,
+            Err(e) => return Err(map_err(other(e))),
+        };
+        if let Err(e) = write_atomic(&self.pending_path(), &pending) {
+            return Err(map_err(other(e)));
+        }
         let installed = install();
         let id = installed.as_ref().map_or(id, |app| app.manifest.id.as_str());
         let recorded = match &installed {
@@ -1967,25 +2271,45 @@ impl Store {
         }
         let app = installed?;
         crate::inbox::describe_device(&self.prefix);
-        recorded.transpose().map_err(other)?;
+        if let Err(e) = recorded.transpose() {
+            return Err(map_err(other(e)));
+        }
         Ok(app)
     }
 
     /// Installs a `.gzl` file, as `gizlet install` does: the Store no longer
     /// updates what it replaces, and resolves any missing `runner`/`runtimes` dependencies.
+    /// For Schema 4 `.gzl` files, automatically discovers sibling `<id>-assets-<name>.gzla`
+    /// files beside `file` or reuses verified installed assets.
     pub fn install_file(&self, library: &Library, file: &Path) -> Result<App, Error> {
-        self.install_file_with_channel(library, file, None)
+        self.install_file_with_assets(library, file, &[], None)
     }
 
     /// Installs a `.gzl` file like [`Store::install_file`], querying `channel` (e.g. dev when
     /// `--dev` was requested) for any runtime dependencies not already installed on device.
     pub fn install_file_with_channel(&self, library: &Library, file: &Path, channel: Option<Channel>) -> Result<App, Error> {
+        self.install_file_with_assets(library, file, &[], channel)
+    }
+
+    /// Installs a `.gzl` file together with optional explicit `.gzla` asset pack paths
+    /// (falling back to sibling `<id>-assets-<name>.gzla` files or verified installed reuse).
+    pub fn install_file_with_assets(
+        &self,
+        library: &Library,
+        file: &Path,
+        explicit_assets: &[PathBuf],
+        channel: Option<Channel>,
+    ) -> Result<App, Error> {
         let _lock = self.lock(library)?;
         let manifest = apps::package_manifest(file).map_err(Error::Other)?;
         let id = manifest.id.clone();
         let kind = manifest.kind();
+        let current_origin = self.origin_for_kind(library, &id, kind);
+        let asset_inputs = resolve_local_assets(library, file, &manifest, explicit_assets, current_origin.as_ref())?;
         let added = self.ensure_local_runtimes(library, &manifest, channel)?;
-        let res = self.install_recorded(library, &id, kind, None, || library.install(file).map_err(Error::Other));
+        let res = self.install_recorded(library, &id, kind, None, || {
+            library.install_with_assets(file, &asset_inputs).map_err(|e| Error::Other(e.to_string()))
+        });
         if res.is_err() {
             for added_id in added {
                 let _ = library.remove(&added_id);
@@ -2024,26 +2348,96 @@ impl Store {
             }
         }
         let copy = dir.join(format!("wifi-{sha256}.gzl"));
+        let mut temp_copies = vec![copy.clone()];
         let installed = (|| {
             if copy_hashed(file, &copy).map_err(other)? != sha256 {
                 return Err(Error::Other("the package does not match the SHA-256 its origin names".into()));
             }
-            self.install_copy_from(library, &copy, origin, sha256.clone(), channel)
+            self.install_copy_from(library, file, &copy, &dir, &mut temp_copies, origin, sha256.clone(), channel)
         })();
-        let _ = fs::remove_file(&copy);
+        for tmp in temp_copies {
+            let _ = fs::remove_file(&tmp);
+        }
         installed
     }
 
     /// The rest of [`Store::install_file_from`], with its lock held, from the checked `copy`.
-    fn install_copy_from(&self, library: &Library, copy: &Path, origin: &FileOrigin, sha256: String, channel: Channel) -> Result<App, Error> {
-        let file = copy;
-        let manifest = apps::package_manifest(file).map_err(Error::Other)?;
+    #[allow(clippy::too_many_arguments)]
+    fn install_copy_from(
+        &self,
+        library: &Library,
+        original_file: &Path,
+        copy: &Path,
+        wifi_dir: &Path,
+        temp_copies: &mut Vec<PathBuf>,
+        origin: &FileOrigin,
+        sha256: String,
+        channel: Channel,
+    ) -> Result<App, Error> {
+        let manifest = apps::package_manifest(copy).map_err(Error::Other)?;
         if manifest.version != origin.version {
             return Err(Error::Other(format!("the package holds {} {}, not {}", manifest.id, manifest.version, origin.version)));
         }
+        if let Some(origin_assets) = &origin.assets {
+            let mut by_name: BTreeMap<&str, &OriginAsset> = BTreeMap::new();
+            let unique = origin_assets.len() == manifest.assets.len()
+                && origin_assets.iter().all(|a| by_name.insert(a.name.as_str(), a).is_none());
+            let matches = unique
+                && manifest.assets.iter().all(|a| {
+                    by_name.get(a.name.as_str()).is_some_and(|got| {
+                        got.mount == a.mount && got.sha256 == a.sha256 && got.size == a.size
+                    })
+                });
+            if !matches {
+                return Err(Error::Other("the origin's assets do not match the package manifest".into()));
+            }
+        }
         // What the Store and a newer launcher recorded about it stays, as long as the repository does.
         let kind = manifest.kind();
-        let previous = self.origin_for_kind(library, &manifest.id, kind).filter(|o| o.repo.eq_ignore_ascii_case(&origin.repo));
+        let current_origin = self.origin_for_kind(library, &manifest.id, kind);
+        let mut asset_inputs = Vec::new();
+        if manifest.schema() == 4 {
+            let parent_dir = original_file.parent();
+            for declared in &manifest.assets {
+                let sibling = parent_dir.map(|d| d.join(apps::asset_file(&manifest.id, &declared.name)));
+                if let Some(sib) = sibling.filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())) {
+                    let asset_copy = wifi_dir.join(format!("wifi-asset-{}-{}.gzla", declared.name, declared.sha256));
+                    temp_copies.push(asset_copy.clone());
+                    if copy_hashed(&sib, &asset_copy).map_err(other)? != declared.sha256 {
+                        return Err(Error::Other(format!(
+                            "asset pack {} does not match its manifest SHA-256",
+                            apps::asset_file(&manifest.id, &declared.name)
+                        )));
+                    }
+                    asset_inputs.push(apps::AssetInput {
+                        name: declared.name.clone(),
+                        mount: declared.mount.clone(),
+                        size: declared.size,
+                        sha256: declared.sha256.clone(),
+                        source: apps::AssetSource::File(asset_copy),
+                    });
+                } else if current_origin
+                    .as_ref()
+                    .is_none_or(|o| origin_has_asset(o, &declared.name, &declared.mount, declared.size, &declared.sha256))
+                    && library.can_reuse_asset(&manifest.id, kind, &declared.name, &declared.mount, declared.size, &declared.sha256)
+                {
+                    asset_inputs.push(apps::AssetInput {
+                        name: declared.name.clone(),
+                        mount: declared.mount.clone(),
+                        size: declared.size,
+                        sha256: declared.sha256.clone(),
+                        source: apps::AssetSource::Reuse,
+                    });
+                } else {
+                    return Err(Error::Other(format!(
+                        "missing asset pack {} for {}",
+                        apps::asset_file(&manifest.id, &declared.name),
+                        manifest.id
+                    )));
+                }
+            }
+        }
+        let previous = current_origin.filter(|o| o.repo.eq_ignore_ascii_case(&origin.repo));
         let record = Origin {
             repo: origin.repo.clone(),
             category: origin.category.clone().or_else(|| previous.as_ref().and_then(|o| o.category.clone())),
@@ -2057,10 +2451,13 @@ impl Store {
             tag: origin.tag.clone().filter(|tag| !tag.is_empty()).unwrap_or_else(|| format!("v{}", origin.version)),
             sha256,
             channel,
+            assets: manifest_origin_assets(&manifest),
             other: previous.map(|o| o.other).unwrap_or_default(),
         };
         let added = self.ensure_local_runtimes(library, &manifest, Some(channel))?;
-        let res = self.install_recorded(library, &manifest.id, kind, Some(record), || library.install(file).map_err(Error::Other));
+        let res = self.install_recorded(library, &manifest.id, kind, Some(record), || {
+            library.install_with_assets(copy, &asset_inputs).map_err(|e| Error::Other(e.to_string()))
+        });
         if res.is_err() {
             for added_id in added {
                 let _ = library.remove(&added_id);
@@ -2126,7 +2523,7 @@ impl Store {
             if ask.is_empty() {
                 break;
             }
-            let body = serde_json::json!({ "target": target, "tier": apps::device_tier(), "installed": ask });
+            let body = serde_json::json!({ "target": target, "tier": apps::device_tier(), "split": true, "installed": ask });
             let answer: Answer = serde_json::from_slice(&self.post_json(&format!("{api}/v1/updates"), &body.to_string(), JSON_LIMIT)?).map_err(other)?;
             statuses.retain(|u| !answer.gizlets.iter().any(|a| a.id == u.id));
             ask.retain(|one| answer.gizlets.iter().any(|u| u.status == "no_package" && one["id"] == u.id.as_str()));
@@ -2377,6 +2774,96 @@ pub fn extract_legacy_featured(featured: &Featured) -> Vec<Summary> {
     }
     sort_by_default(&mut out);
     out
+}
+
+fn origin_has_asset(origin: &Origin, name: &str, mount: &str, size: u64, sha256: &str) -> bool {
+    origin.assets.as_deref().is_some_and(|list| {
+        list.iter()
+            .any(|a| a.name == name && a.mount == mount && a.size == size && a.sha256 == sha256)
+    })
+}
+
+fn manifest_origin_assets(manifest: &apps::Manifest) -> Option<Vec<OriginAsset>> {
+    (!manifest.assets.is_empty()).then(|| {
+        manifest
+            .assets
+            .iter()
+            .map(|a| OriginAsset {
+                name: a.name.clone(),
+                mount: a.mount.clone(),
+                sha256: a.sha256.clone(),
+                size: a.size,
+            })
+            .collect()
+    })
+}
+
+fn resolve_local_assets(
+    library: &Library,
+    gzl_file: &Path,
+    manifest: &apps::Manifest,
+    explicit_assets: &[PathBuf],
+    current_origin: Option<&Origin>,
+) -> Result<Vec<apps::AssetInput>, Error> {
+    if manifest.schema() < 4 {
+        if !explicit_assets.is_empty() {
+            return Err(Error::Other("only schema 4 packages accept .gzla asset packs".into()));
+        }
+        return Ok(Vec::new());
+    }
+    let mut by_name: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for path in explicit_assets {
+        let meta = apps::asset_pack_meta(path).map_err(Error::Other)?;
+        if meta.id != manifest.id {
+            return Err(Error::Other(format!(
+                "{} belongs to {}, not {}",
+                path.display(),
+                meta.id,
+                manifest.id
+            )));
+        }
+        if !manifest.assets.iter().any(|a| a.name == meta.name) {
+            return Err(Error::Other(format!(
+                "asset pack {:?} is not declared by {}",
+                meta.name, manifest.id
+            )));
+        }
+        if by_name.insert(meta.name.clone(), path.clone()).is_some() {
+            return Err(Error::Other(format!("asset pack {:?} was supplied twice", meta.name)));
+        }
+    }
+    let parent_dir = gzl_file.parent();
+    let kind = manifest.kind();
+    let mut out = Vec::with_capacity(manifest.assets.len());
+    for declared in &manifest.assets {
+        let source = if let Some(path) = by_name.remove(&declared.name) {
+            apps::AssetSource::File(path)
+        } else if let Some(sib) = parent_dir
+            .map(|d| d.join(apps::asset_file(&manifest.id, &declared.name)))
+            .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+        {
+            apps::AssetSource::File(sib)
+        } else if current_origin
+            .is_none_or(|o| origin_has_asset(o, &declared.name, &declared.mount, declared.size, &declared.sha256))
+            && library.can_reuse_asset(&manifest.id, kind, &declared.name, &declared.mount, declared.size, &declared.sha256)
+        {
+            apps::AssetSource::Reuse
+        } else {
+            return Err(Error::Other(format!(
+                "missing asset pack {} for {}",
+                apps::asset_file(&manifest.id, &declared.name),
+                manifest.id
+            )));
+        };
+        out.push(apps::AssetInput {
+            name: declared.name.clone(),
+            mount: declared.mount.clone(),
+            size: declared.size,
+            sha256: declared.sha256.clone(),
+            source,
+        });
+    }
+    Ok(out)
 }
 
 fn kind_of(kind: &str) -> Result<Kind, Error> {
@@ -2821,7 +3308,7 @@ mod tests {
 
     #[test]
     fn picks_the_package_the_installer_runs() {
-        let pkg = |target: &str, tier: &str| Package { file: format!("{target}-{tier}"), target: target.into(), tier: tier.into(), size: None, sha256: None, url: None };
+        let pkg = |target: &str, tier: &str| Package { file: format!("{target}-{tier}"), target: target.into(), tier: tier.into(), size: None, sha256: None, url: None, assets: None };
         let gnu = "aarch64-unknown-linux-gnu";
         let musl_only = [pkg("aarch64-unknown-linux-musl", "lite"), pkg("x86_64-unknown-linux-gnu", "lite")];
         assert_eq!(package_for(&musl_only, gnu, "lite").unwrap().file, "aarch64-unknown-linux-musl-lite");
@@ -2957,7 +3444,7 @@ mod tests {
         // Another repository's release, on dev, replaces it and its record.
         let mine = FileOrigin {
             repo: "gizlet.io/me/hello".into(), category: Some("games".into()), platform: Some("portmaster".into()), tags: Some(vec!["arcade".into()]), repository_id: Some(1_000_000_000_001), version: version.clone(),
-            tag: Some(format!("v{version}")), sha256: sha256.clone(), channel: Some("dev".into()),
+            tag: Some(format!("v{version}")), sha256: sha256.clone(), channel: Some("dev".into()), assets: None,
         };
         store.install_file_from(&library, &pkg, &mine).unwrap();
         let origin = store.origin(id).unwrap();
@@ -3275,6 +3762,7 @@ mod tests {
             tag: "v0.2.3-dev.41".into(),
             sha256: "0".repeat(64),
             channel,
+            assets: None,
             other: BTreeMap::new(),
         };
         let written = serde_json::to_vec_pretty(&BTreeMap::from([("dev.a.b", origin(Channel::Dev)), ("dev.a.c", origin(Channel::Stable))])).unwrap();
@@ -3360,7 +3848,7 @@ mod tests {
         store.set_origin(id, Some(origin)).unwrap();
         // Found on stable, then the gizlet was switched to dev before the update took the lock.
         let source = Source { repo: "github.com/a/b", category: None, platform: None, tags: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
-        let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()) };
+        let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()), assets: None };
         let error = store.install_package(&library, source, &package, &mut |_| {}).unwrap_err();
         assert!(error.to_string().contains("now follows the dev channel"), "{error}");
         assert_eq!(store.channel(id), Channel::Dev);
@@ -3377,7 +3865,7 @@ mod tests {
         let store = Store::with_api(&library, "http://127.0.0.1:9");
         let id = "dev.example.hello";
         library.install(&package(&dir, &manifest(id, &apps::device_target()), &[])).unwrap();
-        let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()) };
+        let package = Package { file: "x.gzl".into(), target: apps::device_target(), tier: "lite".into(), size: Some(1), sha256: Some("1".repeat(64)), url: Some("http://127.0.0.1:9/x.gzl".into()), assets: None };
         let update = Source { repo: "github.com/a/b", category: None, platform: None, tags: None, repository_id: Some(7), id, kind: Kind::App, replaces: Some("0.1.0"), version: "0.2.0", tag: "v0.2.0", channel: Channel::Stable, runtimes: &[] };
         let origin = |repo: &str, repository_id| Origin { repo: repo.into(), repository_id, version: "0.1.0".into(), tag: "v0.1.0".into(), sha256: "0".repeat(64), ..Origin::default() };
         // Another repository's copy, a new repository at the same path, and a file each took its place.
@@ -3631,6 +4119,7 @@ mod tests {
             tag: Some(format!("v{version}")),
             sha256: sha256.clone(),
             channel: Some("stable".into()),
+            assets: None,
         };
         store.install_file_from(&library, &pkg, &with_tags).unwrap();
         assert_eq!(store.origin(id).unwrap().platform.as_deref(), Some("portmaster"));
@@ -3648,5 +4137,61 @@ mod tests {
         assert_eq!(store.origin(id).unwrap().tags, Some(Vec::new()));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_assets_query_package_total_size_and_origin_compat() {
+        let query = Store::query("aarch64-unknown-linux-gnu");
+        assert!(query.split('&').any(|kv| kv == "split=1"), "{query}");
+
+        let pkg: Package = serde_json::from_str(r#"{
+            "file": "app-1.0.0.gzl",
+            "target": "aarch64-unknown-linux-gnu",
+            "tier": "lite",
+            "size": 1000,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "https://gizlet.io/assets/app.gzl",
+            "assets": [
+                {
+                    "name": "common",
+                    "file": "dev.a.b-assets-common.gzla",
+                    "mount": "assets",
+                    "size": 50000,
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "url": "https://gizlet.io/assets/common.gzla"
+                },
+                {
+                    "name": "root",
+                    "file": "dev.a.b-assets-root.gzla",
+                    "size": 2500,
+                    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    "url": "https://gizlet.io/assets/root.gzla"
+                }
+            ]
+        }"#).unwrap();
+        assert_eq!(pkg.total_size(), Some(53_500));
+        assert_eq!(pkg.assets.as_ref().unwrap()[1].mount, "");
+
+        let origin = Origin {
+            repo: "gizlet.io/alice/sky".into(),
+            version: "1.0.0".into(),
+            tag: "v1.0.0".into(),
+            sha256: "a".repeat(64),
+            assets: Some(vec![OriginAsset {
+                name: "common".into(),
+                mount: "assets".into(),
+                sha256: "b".repeat(64),
+                size: 50_000,
+            }]),
+            ..Origin::default()
+        };
+        let json = serde_json::to_value(&origin).unwrap();
+        assert_eq!(json["assets"][0]["name"], "common");
+        let back: Origin = serde_json::from_value(json).unwrap();
+        assert_eq!(back, origin);
+
+        // Single-package Origin omits `assets` field for clean backward compatibility.
+        let single = Origin { repo: "github.com/a/b".into(), version: "1.0.0".into(), tag: "v1.0.0".into(), sha256: "a".repeat(64), ..Origin::default() };
+        assert!(serde_json::to_value(&single).unwrap().get("assets").is_none());
     }
 }

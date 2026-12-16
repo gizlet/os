@@ -218,7 +218,7 @@ fn list_catalog_filters_merges_paginates_and_preserves_failed_target_cursors() {
     let featured_reqs = seen.lock().unwrap()[before_featured..].to_vec();
     assert_eq!(featured_reqs.len(), 2, "featured queries both gnu and musl targets: {featured_reqs:?}");
     assert!(
-        featured_reqs.iter().all(|p| p.contains("hosted=1&limit=48") && !p.contains("mark=") && !p.contains("sort=") && !p.contains("kind=")),
+        featured_reqs.iter().all(|p| p.contains("hosted=1&split=1&limit=48") && !p.contains("mark=") && !p.contains("sort=") && !p.contains("kind=")),
         "{featured_reqs:?}"
     );
     assert_eq!(

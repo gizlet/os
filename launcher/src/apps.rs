@@ -23,9 +23,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub const MANIFEST: &str = "manifest.json";
+pub const ASSET_META: &str = "asset.json";
 pub const CHECKSUMS: &str = "CHECKSUMS";
+const ASSET_DIRS: &str = "DIRS";
+pub const MAX_ASSETS: usize = 8;
+pub const MAX_ASSET_PACK_BYTES: u64 = 2 << 30;
 const MAX_ENTRIES: usize = 20_000;
 const MAX_TOTAL_BYTES: u64 = 8 << 30;
+const MAX_SPLIT_UNPACKED: u64 = 4 << 30;
 const MAX_MANIFEST_BYTES: u64 = 64 << 10;
 /// CHECKSUMS is read whole: one line per file is far below this.
 const MAX_CHECKSUMS_BYTES: u64 = 4 << 20;
@@ -117,6 +122,70 @@ fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<St
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// One shared `.gzla` asset pack declared in a Schema 4 `manifest.json`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManifestAsset {
+    pub name: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub mount: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Validated metadata from a `.gzla` archive's root `asset.json` (Schema 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetPackMeta {
+    pub id: String,
+    pub name: String,
+    pub mount: String,
+}
+
+/// How one Schema 4 asset pack is supplied during installation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssetSource {
+    /// Unpack from a local `.gzla` archive file (verified against manifest `size` + `sha256`).
+    File(PathBuf),
+    /// Reuse already-installed files from the currently installed package of the same ID
+    /// (verified via installed manifest + `.gizlet/assets/<name>.CHECKSUMS` + per-file SHA-256,
+    /// then hard-linked into staging with file-copy fallback).
+    Reuse,
+}
+
+/// One resolved asset pack supplied alongside a Schema 4 `.gzl` package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetInput {
+    pub name: String,
+    pub mount: String,
+    pub size: u64,
+    pub sha256: String,
+    pub source: AssetSource,
+}
+
+/// Error returned by asset-aware installs so callers can distinguish reusable-asset integrity
+/// failures (and seamlessly fall back to downloading that `.gzla`) from fatal install errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallError {
+    ReuseInvalid { name: String, reason: String },
+    Message(String),
+}
+
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InstallError::ReuseInvalid { name, reason } => {
+                write!(f, "asset {name} cannot be reused ({reason}); full .gzla pack is required")
+            }
+            InstallError::Message(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for InstallError {
+    fn from(msg: String) -> Self {
+        InstallError::Message(msg)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
     schema: Option<u32>,
@@ -171,12 +240,20 @@ pub struct Manifest {
     /// Optional tags declared by a sideloaded package manifest (Store `origins.json` tags win when present).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Schema 4 shared `.gzla` asset packs referenced by this package, in declared order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<ManifestAsset>,
 }
 
 /// The capabilities a service may declare: networking only.
 pub const CAPABILITIES: [&str; 3] = ["CAP_NET_ADMIN", "CAP_NET_BIND_SERVICE", "CAP_NET_RAW"];
 
 impl Manifest {
+    /// The manifest schema version (`1` when omitted).
+    pub fn schema(&self) -> u32 {
+        self.schema.unwrap_or(1)
+    }
+
     /// The manifest says the app is heavy: `memory_tier = "heavy"`.
     pub fn heavy(&self) -> bool {
         self.memory_tier.as_deref() == Some("heavy")
@@ -191,15 +268,48 @@ impl Manifest {
     }
 
     fn validate(self) -> Result<Manifest, String> {
-        match (self.schema.unwrap_or(1), self.declared_kind.as_deref()) {
+        let schema = self.schema.unwrap_or(1);
+        match (schema, self.declared_kind.as_deref()) {
             (1, None | Some("app"))
             | (2, Some("app" | "service"))
-            | (3, Some("app" | "service" | "runtime")) => {}
+            | (3, Some("app" | "service" | "runtime"))
+            | (4, Some("app" | "service")) => {}
             (1, Some(kind)) => return Err(format!("manifest schema 1 is always an app, but it has kind {kind:?}")),
             (2, None) => return Err("manifest schema 2 must name its kind (app or service)".into()),
             (3, None) => return Err("manifest schema 3 must name its kind (app, service, or runtime)".into()),
-            (2 | 3, Some(kind)) => return Err(format!("unsupported package kind {kind:?}")),
+            (4, None) => return Err("manifest schema 4 must name its kind (app or service)".into()),
+            (4, Some("runtime")) => return Err("manifest schema 4 does not support kind \"runtime\"".into()),
+            (2..=4, Some(kind)) => return Err(format!("unsupported package kind {kind:?}")),
             (schema, _) => return Err(format!("unsupported manifest schema {schema}")),
+        }
+        if schema < 4 && !self.assets.is_empty() {
+            return Err("manifest assets require schema 4".into());
+        }
+        if schema == 4 {
+            if self.assets.is_empty() {
+                return Err("manifest schema 4 requires non-empty assets".into());
+            }
+            if self.assets.len() > MAX_ASSETS {
+                return Err(format!("manifest schema 4 allows at most {MAX_ASSETS} assets"));
+            }
+            let mut seen_assets = BTreeSet::new();
+            for asset in &self.assets {
+                if !is_valid_asset_name(&asset.name) {
+                    return Err(format!("asset name {:?} must match ^[a-z0-9][a-z0-9._-]{{0,31}}$ without '..'", asset.name));
+                }
+                if !seen_assets.insert(asset.name.as_str()) {
+                    return Err(format!("asset {:?} is listed twice", asset.name));
+                }
+                if !is_valid_asset_mount(&asset.mount) {
+                    return Err(format!("asset {:?} has invalid mount {:?}", asset.name, asset.mount));
+                }
+                if asset.size == 0 || asset.size > MAX_ASSET_PACK_BYTES {
+                    return Err(format!("asset {:?} has invalid size {}", asset.name, asset.size));
+                }
+                if !is_sha256_lower(&asset.sha256) {
+                    return Err(format!("asset {:?} has invalid sha256", asset.name));
+                }
+            }
         }
         if let Some(runtime) = self.runtime.filter(|&runtime| runtime != 1) {
             return Err(format!("unsupported Gizlet runtime {runtime}"));
@@ -459,7 +569,57 @@ fn name_problem(name: &str) -> Option<&'static str> {
     None
 }
 
-const LIBRARY_INDEX_VERSION: u32 = 2;
+pub fn is_valid_asset_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+        && !name.contains("..")
+}
+
+/// Valid `assets[].mount`: empty string (app root) or a canonical relative POSIX path that
+/// does not touch `.gizlet/` or contain control characters.
+pub fn is_valid_asset_mount(mount: &str) -> bool {
+    if mount.is_empty() {
+        return true;
+    }
+    if mount.len() > 200 || mount.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    if name_problem(mount).is_some() {
+        return false;
+    }
+    let first = mount.split('/').next().unwrap_or("");
+    !first.eq_ignore_ascii_case(".gizlet")
+}
+
+/// Canonical filename for a shared asset pack (`<id>-assets-<name>.gzla`).
+pub fn asset_file(id: &str, name: &str) -> String {
+    format!("{id}-assets-{name}.gzla")
+}
+
+fn is_sha256_lower(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_gizlet_reserved(path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or("");
+    first.eq_ignore_ascii_case(".gizlet")
+}
+
+fn has_manifest_basename(path: &str) -> bool {
+    path.rsplit('/').next().is_some_and(|seg| seg.eq_ignore_ascii_case(MANIFEST))
+}
+
+fn join_mount(mount: &str, rel: &str) -> String {
+    if mount.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{mount}/{rel}")
+    }
+}
+
+const LIBRARY_INDEX_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct LibraryIndex {
@@ -1159,22 +1319,60 @@ impl Library {
     /// Installs or updates the app or service in `package`, a `.gzl`. The
     /// previous version stays in place until the new one is complete and checked.
     pub fn install(&self, package: &Path) -> Result<App, String> {
-        self.install_checked(package, None)
+        self.install_checked(package, None, &[]).map_err(|e| e.to_string())
     }
 
     /// Installs or updates `id`, an app or a service as `kind` says, from
     /// `package`, and nothing else: a package that holds another ID or kind is
     /// refused once unpacked, before anything installed is replaced or started.
     pub fn install_as(&self, package: &Path, id: &str, kind: Kind) -> Result<App, String> {
-        self.install_checked(package, Some((id, kind)))
+        self.install_checked(package, Some((id, kind)), &[]).map_err(|e| e.to_string())
     }
 
-    fn install_checked(&self, package: &Path, expected: Option<(&str, Kind)>) -> Result<App, String> {
+    /// Installs or updates a package together with its Schema 4 `.gzla` asset inputs.
+    pub fn install_with_assets(&self, package: &Path, assets: &[AssetInput]) -> Result<App, InstallError> {
+        self.install_checked(package, None, assets)
+    }
+
+    /// Installs or updates `id` (`kind`) together with its Schema 4 `.gzla` asset inputs.
+    pub fn install_as_with_assets(&self, package: &Path, id: &str, kind: Kind, assets: &[AssetInput]) -> Result<App, InstallError> {
+        self.install_checked(package, Some((id, kind)), assets)
+    }
+
+    /// Whether the currently installed copy of `id` (`kind`) has a verified on-disk asset pack
+    /// matching `(name, mount, size, sha256)` that can be reused via hard links without downloading.
+    pub fn can_reuse_asset(&self, id: &str, kind: Kind, name: &str, mount: &str, size: u64, sha256: &str) -> bool {
+        let Some(old_dir) = self.installed_dir_for(id, kind) else { return false };
+        let Ok(installed) = self.load(&old_dir) else { return false };
+        if installed.manifest.kind() != kind {
+            return false;
+        }
+        let target = ManifestAsset {
+            name: name.to_string(),
+            mount: mount.to_string(),
+            size,
+            sha256: sha256.to_string(),
+        };
+        verify_reusable_asset(&old_dir, &installed.manifest, &target).is_ok()
+    }
+
+    fn installed_dir_for(&self, id: &str, kind: Kind) -> Option<PathBuf> {
+        if !is_valid_id(id) {
+            return None;
+        }
+        match kind {
+            Kind::App => Some(self.apps_dir().join(id)),
+            Kind::Service => Some(self.services_dir().join(id)),
+            Kind::Runtime => None,
+        }
+    }
+
+    fn install_checked(&self, package: &Path, expected: Option<(&str, Kind)>, assets: &[AssetInput]) -> Result<App, InstallError> {
         let _lock = self.lock_waiting()?;
         self.recover();
         let staging = self.apps_dir().join(format!(".install-{}", std::process::id()));
         let _ = fs::remove_dir_all(&staging);
-        let result = self.install_staged(package, &staging, expected);
+        let result = self.install_staged(package, &staging, expected, assets);
         if result.is_err() {
             let _ = fs::remove_dir_all(&staging);
         }
@@ -1326,34 +1524,168 @@ impl Library {
         let _lock = self.lock_waiting()?;
         let staging = self.apps_dir().join(format!(".install-verify-{}", std::process::id()));
         let _ = fs::remove_dir_all(&staging);
-        let result = self.verify_staged(package, &staging, Some((expected_id, expected_kind)));
+        let result = self.verify_staged(package, &staging, Some((expected_id, expected_kind)), &[]);
         let _ = fs::remove_dir_all(&staging);
-        result
+        result.map_err(|e| e.to_string())
     }
 
-    fn verify_staged(&self, package: &Path, staging: &Path, expected: Option<(&str, Kind)>) -> Result<Manifest, String> {
-        let manifest = unpack(package, staging)?;
+    fn verify_staged(
+        &self,
+        package: &Path,
+        staging: &Path,
+        expected: Option<(&str, Kind)>,
+        assets: &[AssetInput],
+    ) -> Result<Manifest, InstallError> {
+        let mut unpacked = unpack_package(package, staging)?;
+        let manifest = unpacked.manifest;
         if let Some((id, kind)) = expected {
             if manifest.id != id {
-                return Err(format!("the package holds {}, not {id}", manifest.id));
+                return Err(InstallError::Message(format!("the package holds {}, not {id}", manifest.id)));
             }
             if manifest.kind() != kind {
-                return Err(format!("{id} is packaged as {}, not {}", kind_word(manifest.kind()), kind_word(kind)));
+                return Err(InstallError::Message(format!(
+                    "{id} is packaged as {}, not {}",
+                    kind_word(manifest.kind()),
+                    kind_word(kind)
+                )));
             }
         }
         let (device, tier) = (device_target(), device_tier());
         if !runs_here(&manifest.target, &device) {
-            return Err(format!("{} is built for {}; this device runs {device}", manifest.id, manifest.target));
+            return Err(InstallError::Message(format!(
+                "{} is built for {}; this device runs {device}",
+                manifest.id, manifest.target
+            )));
         }
         if manifest.tier == "full" && tier != "full" {
-            return Err(format!("{} needs a full-tier device; this one is {tier}", manifest.id));
+            return Err(InstallError::Message(format!(
+                "{} needs a full-tier device; this one is {tier}",
+                manifest.id
+            )));
         }
         if let Some(problem) = loader_problem(&manifest, staging) {
-            return Err(problem);
+            return Err(InstallError::Message(problem));
         }
+        if manifest.schema() < 4 {
+            if let Some(problem) = manifest.privilege_problem(Some(staging)) {
+                return Err(InstallError::Message(problem));
+            }
+            if !assets.is_empty() {
+                return Err(InstallError::Message("only schema 4 packages accept asset packs".into()));
+            }
+            return Ok(manifest);
+        }
+
+        // Validate manifest-level privilege fields (syntax, kind constraints, capabilities) before
+        // unpacking `.gzla` packs; file existence of `rootfs` / `payload` is verified after all
+        // Schema 4 assets are assembled so filesystem images may be supplied by a mounted `.gzla`.
+        if let Some(problem) = manifest.privilege_problem(None) {
+            return Err(InstallError::Message(problem));
+        }
+
+        // For Schema 4 services, settings must come from the code `.gzl` before any `.gzla` is mounted.
+        if manifest.kind() == Kind::Service {
+            crate::services::settings_program(&manifest, staging)?;
+        }
+
+        if assets.len() != manifest.assets.len() {
+            return Err(InstallError::Message(format!(
+                "{} requires {} asset packs, got {}",
+                manifest.id,
+                manifest.assets.len(),
+                assets.len()
+            )));
+        }
+        let mut provided_by_name: BTreeMap<&str, &AssetInput> = BTreeMap::new();
+        for provided in assets {
+            if provided_by_name.insert(provided.name.as_str(), provided).is_some() {
+                return Err(InstallError::Message(format!(
+                    "asset {:?} was provided twice",
+                    provided.name
+                )));
+            }
+        }
+        let mut matched_assets: Vec<(&ManifestAsset, &AssetInput)> = Vec::with_capacity(manifest.assets.len());
+        for declared in &manifest.assets {
+            let Some(&provided) = provided_by_name.get(declared.name.as_str()) else {
+                return Err(InstallError::Message(format!(
+                    "missing required asset {:?}",
+                    declared.name
+                )));
+            };
+            if declared.mount != provided.mount
+                || declared.size != provided.size
+                || declared.sha256 != provided.sha256
+            {
+                return Err(InstallError::Message(format!(
+                    "asset {:?} does not match manifest.json",
+                    provided.name
+                )));
+            }
+            matched_assets.push((declared, provided));
+        }
+
+        let old_dir = self.installed_dir_for(&manifest.id, manifest.kind());
+        let old_manifest = old_dir
+            .as_deref()
+            .filter(|d| d.is_dir())
+            .and_then(|d| self.load(d).ok())
+            .filter(|app| app.manifest.kind() == manifest.kind())
+            .map(|app| app.manifest);
+
+        for (declared, provided) in matched_assets {
+            match &provided.source {
+                AssetSource::File(path) => {
+                    unpack_asset_pack(
+                        path,
+                        staging,
+                        &manifest.id,
+                        declared,
+                        &mut unpacked.entries_count,
+                        &mut unpacked.unpacked_bytes,
+                        &mut unpacked.occupied,
+                        &mut unpacked.occupied_ancestors,
+                        &mut unpacked.made,
+                    )?;
+                }
+                AssetSource::Reuse => {
+                    let (Some(old_dir), Some(old_mf)) = (old_dir.as_deref(), old_manifest.as_ref()) else {
+                        return Err(InstallError::ReuseInvalid {
+                            name: declared.name.clone(),
+                            reason: "package is not currently installed".into(),
+                        });
+                    };
+                    reuse_asset_pack(
+                        old_dir,
+                        old_mf,
+                        declared,
+                        staging,
+                        &mut unpacked.entries_count,
+                        &mut unpacked.unpacked_bytes,
+                        &mut unpacked.occupied,
+                        &mut unpacked.occupied_ancestors,
+                        &mut unpacked.made,
+                    )?;
+                }
+            }
+        }
+
+        // Validate `rootfs` and `payload` file existence now that all Schema 4 assets are mounted.
         if let Some(problem) = manifest.privilege_problem(Some(staging)) {
-            return Err(problem);
+            return Err(InstallError::Message(problem));
         }
+
+        // For Schema 4 runner apps without a SquashFS payload, `entry` may live in a mounted `.gzla`.
+        if manifest.kind() == Kind::App && manifest.runner.is_some() && manifest.payload.is_none() && !manifest.entry.is_empty() {
+            let entry = staging.join(&manifest.entry);
+            if !fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_file()) {
+                return Err(InstallError::Message(format!("{} has no entry file {:?}", package.display(), manifest.entry)));
+            }
+            if let Some(problem) = loader_problem(&manifest, staging) {
+                return Err(InstallError::Message(problem));
+            }
+        }
+
         Ok(manifest)
     }
 
@@ -1378,38 +1710,44 @@ impl Library {
         self.load(&dest)
     }
 
-    fn install_staged(&self, package: &Path, staging: &Path, expected: Option<(&str, Kind)>) -> Result<App, String> {
-        let manifest = self.verify_staged(package, staging, expected)?;
+    fn install_staged(
+        &self,
+        package: &Path,
+        staging: &Path,
+        expected: Option<(&str, Kind)>,
+        assets: &[AssetInput],
+    ) -> Result<App, InstallError> {
+        let manifest = self.verify_staged(package, staging, expected, assets)?;
         // Its user, before anything could run it: an ID keeps its UID for good. Runtimes have no user.
         if crate::accounts::enforced() && manifest.kind() != Kind::Runtime {
             self.package_uid(&manifest.id)?;
         }
         if manifest.kind() == Kind::Service {
-            return self.install_service(&manifest, staging);
+            return self.install_service(&manifest, staging).map_err(InstallError::Message);
         }
         if manifest.kind() == Kind::Runtime {
             if self.apps_dir().join(&manifest.id).exists() {
-                return Err(format!("{} is installed as an app; uninstall it first", manifest.id));
+                return Err(InstallError::Message(format!("{} is installed as an app; uninstall it first", manifest.id)));
             }
             if self.services_dir().join(&manifest.id).exists() {
-                return Err(format!("{} is installed as a service; uninstall it first", manifest.id));
+                return Err(InstallError::Message(format!("{} is installed as a service; uninstall it first", manifest.id)));
             }
             let root = self.runtimes_dir();
             self.package_folder(&root).map_err(|e| format!("{}: {e}", root.display()))?;
             if crate::layout::is_runtime_mounted(&manifest.id) {
-                return Err(format!("{} is mounted; quit any app using it first", manifest.id));
+                return Err(InstallError::Message(format!("{} is mounted; quit any app using it first", manifest.id)));
             }
             let _not_running = self.not_running(&root, &manifest.id)?;
-            return self.swap_staged(staging, &root, &manifest.id);
+            return self.swap_staged(staging, &root, &manifest.id).map_err(InstallError::Message);
         }
         if self.services_dir().join(&manifest.id).exists() {
-            return Err(format!("{} is installed as a service; uninstall it first", manifest.id));
+            return Err(InstallError::Message(format!("{} is installed as a service; uninstall it first", manifest.id)));
         }
         if self.runtimes_dir().join(&manifest.id).exists() {
-            return Err(format!("{} is installed as a runtime; uninstall it first", manifest.id));
+            return Err(InstallError::Message(format!("{} is installed as a runtime; uninstall it first", manifest.id)));
         }
         let _not_running = self.not_running(&self.apps_dir(), &manifest.id)?;
-        self.swap_staged(staging, &self.apps_dir(), &manifest.id)
+        self.swap_staged(staging, &self.apps_dir(), &manifest.id).map_err(InstallError::Message)
     }
 
     /// Removes the installed app, service or runtime. What each profile keeps of it,
@@ -1652,6 +1990,93 @@ pub fn package_id(package: &Path) -> Result<String, String> {
     package_manifest(package).map(|manifest| manifest.id)
 }
 
+/// Reads `e` from `file` into memory after verifying its local header signature, name and size.
+fn read_zip_entry(file: &mut File, e: &Entry, what: &dyn std::fmt::Display) -> Result<Vec<u8>, String> {
+    let damaged = || format!("{what} has a damaged entry for {}", e.name);
+    let mut local = [0u8; 30];
+    file.seek(SeekFrom::Start(e.local_offset)).map_err(|err| err.to_string())?;
+    file.read_exact(&mut local).map_err(|_| damaged())?;
+    if u32_at(&local, 0) != 0x0403_4b50 {
+        return Err(damaged());
+    }
+    let mut local_name = vec![0u8; u16_at(&local, 26) as usize];
+    file.read_exact(&mut local_name).map_err(|_| damaged())?;
+    let local_name = String::from_utf8_lossy(&local_name);
+    if local_name.trim_end_matches('/') != e.name {
+        return Err(format!("{what} names {} differently in its local header", e.name));
+    }
+    file.seek(SeekFrom::Current(u16_at(&local, 28) as i64)).map_err(|err| err.to_string())?;
+    let data = (&mut *file).take(e.compressed);
+    let mut out = Vec::new();
+    let read = if e.method == 8 {
+        flate2::read::DeflateDecoder::new(data).take(e.size + 1).read_to_end(&mut out)
+    } else {
+        data.take(e.size + 1).read_to_end(&mut out)
+    };
+    if read.is_err() || out.len() as u64 != e.size {
+        return Err(damaged());
+    }
+    Ok(out)
+}
+
+/// Parses and validates a `.gzla` archive's root `asset.json` (Schema 1).
+fn parse_asset_meta(bytes: &[u8]) -> Result<AssetPackMeta, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| format!("{ASSET_META} is not valid UTF-8"))?;
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("{ASSET_META}: {e}"))?;
+    let Some(obj) = value.as_object() else {
+        return Err(format!("{ASSET_META} must be a JSON object"));
+    };
+    for forbidden in ["version", "target", "tier"] {
+        if obj.contains_key(forbidden) {
+            return Err(format!("{ASSET_META} must not contain {forbidden}"));
+        }
+    }
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "schema" | "id" | "name" | "mount") {
+            return Err(format!("{ASSET_META} has unexpected field {key:?}"));
+        }
+    }
+    if obj.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Err(format!("{ASSET_META} must have schema 1"));
+    }
+    let Some(id) = obj.get("id").and_then(serde_json::Value::as_str) else {
+        return Err(format!("{ASSET_META} has no id"));
+    };
+    if !is_valid_id(id) {
+        return Err(format!("{ASSET_META} has invalid id {id:?}"));
+    }
+    let Some(name) = obj.get("name").and_then(serde_json::Value::as_str) else {
+        return Err(format!("{ASSET_META} has no name"));
+    };
+    if !is_valid_asset_name(name) {
+        return Err(format!("{ASSET_META} has invalid name {name:?}"));
+    }
+    let mount = match obj.get("mount") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(m)) => {
+            if !is_valid_asset_mount(m) {
+                return Err(format!("{ASSET_META} has invalid mount {m:?}"));
+            }
+            m.clone()
+        }
+        Some(_) => return Err(format!("{ASSET_META} mount must be a string")),
+    };
+    Ok(AssetPackMeta { id: id.to_string(), name: name.to_string(), mount })
+}
+
+/// Reads and validates `asset.json` from a `.gzla` asset pack without unpacking it.
+pub fn asset_pack_meta(path: &Path) -> Result<AssetPackMeta, String> {
+    let what = path.display();
+    let mut file = File::open(path).map_err(|e| format!("{what}: {e}"))?;
+    let list = entries(&mut file).map_err(|e| format!("{what} {e}"))?;
+    let e = list.iter().find(|e| e.name == ASSET_META && !e.dir).ok_or_else(|| format!("{what} has no {ASSET_META}"))?;
+    if e.size > MAX_MANIFEST_BYTES {
+        return Err(format!("{what} has an {ASSET_META} larger than 64 KiB"));
+    }
+    let bytes = read_zip_entry(&mut file, e, &what)?;
+    parse_asset_meta(&bytes).map_err(|err| format!("{what}: {err}"))
+}
+
 /// `package`'s manifest, read without unpacking it; installing checks the
 /// package in full.
 pub fn package_manifest(package: &Path) -> Result<Manifest, String> {
@@ -1662,35 +2087,70 @@ pub fn package_manifest(package: &Path) -> Result<Manifest, String> {
     if e.size > MAX_MANIFEST_BYTES {
         return Err(format!("{what} has a {MANIFEST} larger than 64 KiB"));
     }
-    let damaged = || format!("{what} has a damaged entry for {MANIFEST}");
-    let mut local = [0u8; 30];
-    file.seek(SeekFrom::Start(e.local_offset)).map_err(|err| err.to_string())?;
-    file.read_exact(&mut local).map_err(|_| damaged())?;
-    if u32_at(&local, 0) != 0x0403_4b50 {
-        return Err(damaged());
-    }
-    let skip = u16_at(&local, 26) as i64 + u16_at(&local, 28) as i64;
-    file.seek(SeekFrom::Current(skip)).map_err(|err| err.to_string())?;
-    let data = (&mut file).take(e.compressed);
-    let mut text = Vec::new();
-    let read = if e.method == 8 {
-        flate2::read::DeflateDecoder::new(data).take(e.size + 1).read_to_end(&mut text)
-    } else {
-        data.take(e.size + 1).read_to_end(&mut text)
-    };
-    if read.is_err() || text.len() as u64 != e.size {
-        return Err(damaged());
-    }
+    let text = read_zip_entry(&mut file, e, &what)?;
     Manifest::parse(&String::from_utf8_lossy(&text))
+}
+
+struct UnpackedPackage {
+    manifest: Manifest,
+    entries_count: usize,
+    unpacked_bytes: u64,
+    occupied: BTreeMap<String, (String, bool)>,
+    occupied_ancestors: BTreeSet<String>,
+    made: BTreeSet<PathBuf>,
+}
+
+/// Records `path` (`is_dir`) in the package's occupied path tables, rejecting file/file,
+/// file/dir, and ancestor collisions (case-insensitively).
+fn register_path(
+    occupied: &mut BTreeMap<String, (String, bool)>,
+    occupied_ancestors: &mut BTreeSet<String>,
+    path: &str,
+    is_dir: bool,
+) -> Result<(), String> {
+    let land = path.to_lowercase();
+    if let Some((existing_path, existing_dir)) = occupied.get(&land) {
+        if !(*existing_dir && is_dir) {
+            return Err(format!("path {path:?} collides with {existing_path:?}"));
+        }
+    }
+    let mut parent = land.as_str();
+    while let Some((up, _)) = parent.rsplit_once('/') {
+        if let Some((existing_path, existing_dir)) = occupied.get(up) {
+            if !*existing_dir {
+                return Err(format!("path {path:?} collides with file {existing_path:?}"));
+            }
+        }
+        parent = up;
+    }
+    if !is_dir && occupied_ancestors.contains(&land) {
+        return Err(format!("file {path:?} collides with a directory at the same path"));
+    }
+    if !occupied.contains_key(&land) || !is_dir {
+        occupied.insert(land.clone(), (path.to_string(), is_dir));
+    }
+    let mut parent = land.as_str();
+    while let Some((up, _)) = parent.rsplit_once('/') {
+        occupied_ancestors.insert(up.to_string());
+        parent = up;
+    }
+    Ok(())
 }
 
 /// Extracts `package` into the new folder `dest`, checks every file against
 /// `CHECKSUMS` and returns its manifest.
 pub fn unpack(package: &Path, dest: &Path) -> Result<Manifest, String> {
+    unpack_package(package, dest).map(|u| u.manifest)
+}
+
+fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String> {
     let what = package.display();
     let mut file = File::open(package).map_err(|e| format!("{what}: {e}"))?;
     let list = entries(&mut file).map_err(|e| format!("{what} {e}"))?;
-    let total: u64 = list.iter().map(|e| e.size).sum();
+    let total = list
+        .iter()
+        .try_fold(0u64, |acc, e| acc.checked_add(e.size))
+        .ok_or_else(|| format!("{what} is larger than 8 GiB unpacked"))?;
     if total > MAX_TOTAL_BYTES {
         return Err(format!("{what} is larger than 8 GiB unpacked"));
     }
@@ -1776,10 +2236,22 @@ pub fn unpack(package: &Path, dest: &Path) -> Result<Manifest, String> {
 
     let text = fs::read_to_string(dest.join(MANIFEST)).map_err(|e| format!("{what}: {MANIFEST}: {e}"))?;
     let manifest = Manifest::parse(&text).map_err(|e| format!("{what}: {e}"))?;
+    if manifest.schema() == 4 {
+        if total > MAX_SPLIT_UNPACKED {
+            return Err(format!("{what} unpacks to more than 4 GiB"));
+        }
+        for e in &list {
+            if is_gizlet_reserved(&e.name) {
+                return Err(format!("{what} writes to reserved .gizlet/ directory at {:?}", e.name));
+            }
+        }
+    }
     let kind = manifest.kind();
     if !manifest.entry.is_empty() {
         let entry = dest.join(&manifest.entry);
-        let must_exist = kind == Kind::Service || (kind == Kind::App && manifest.payload.is_none());
+        let entry_may_live_in_assets =
+            manifest.schema() == 4 && kind == Kind::App && manifest.runner.is_some() && manifest.payload.is_none();
+        let must_exist = kind == Kind::Service || (kind == Kind::App && manifest.payload.is_none() && !entry_may_live_in_assets);
         if must_exist && !entry.is_file() {
             return Err(format!("{what} has no entry file {:?}", manifest.entry));
         }
@@ -1797,7 +2269,638 @@ pub fn unpack(package: &Path, dest: &Path) -> Result<Manifest, String> {
             fs::set_permissions(&settings, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", settings.display()))?;
         }
     }
-    Ok(manifest)
+    let mut occupied = BTreeMap::new();
+    let mut occupied_ancestors = BTreeSet::new();
+    for e in &list {
+        register_path(&mut occupied, &mut occupied_ancestors, &e.name, e.dir)
+            .map_err(|err| format!("{what}: {err}"))?;
+    }
+    Ok(UnpackedPackage {
+        manifest,
+        entries_count: list.len(),
+        unpacked_bytes: total,
+        occupied,
+        occupied_ancestors,
+        made,
+    })
+}
+
+fn open_nofollow(path: &Path) -> io::Result<File> {
+    let mut opts = File::options();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn sha256_open_file(file: &mut File) -> io::Result<(String, u64, bool)> {
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = false;
+    file.seek(SeekFrom::Start(0))?;
+    let mut digest = Sha256::new();
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok((hex(&digest.finalize()), meta.len(), executable))
+}
+
+fn sha256_regular_file(path: &Path) -> io::Result<(String, u64, bool)> {
+    let mut file = open_nofollow(path)?;
+    sha256_open_file(&mut file)
+}
+
+fn write_asset_meta_file(staging: &Path, file_name: &str, bytes: &[u8], made: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+    let dir = staging.join(".gizlet/assets");
+    package_dir(staging, &dir, made).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(file_name);
+    let mut out = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    out.write_all(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    out.sync_all().map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Validates and extracts one `.gzla` asset pack into `<staging>/<mount>/` and archives its
+/// verified `CHECKSUMS` into `<staging>/.gizlet/assets/<name>.CHECKSUMS`.
+#[allow(clippy::too_many_arguments)]
+fn unpack_asset_pack(
+    asset_path: &Path,
+    staging: &Path,
+    app_id: &str,
+    declared: &ManifestAsset,
+    total_entries: &mut usize,
+    total_unpacked: &mut u64,
+    occupied: &mut BTreeMap<String, (String, bool)>,
+    occupied_ancestors: &mut BTreeSet<String>,
+    made: &mut BTreeSet<PathBuf>,
+) -> Result<(), InstallError> {
+    let what = asset_path.display();
+    let meta = fs::symlink_metadata(asset_path).map_err(|e| format!("{what}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(InstallError::Message(format!("{what} is not a file")));
+    }
+    let mut file = open_nofollow(asset_path).map_err(|e| format!("{what}: {e}"))?;
+    let (actual_sha, actual_len, _) = sha256_open_file(&mut file).map_err(|e| format!("{what}: {e}"))?;
+    if actual_len > MAX_ASSET_PACK_BYTES || actual_len != declared.size {
+        return Err(InstallError::Message(format!(
+            "{what} has the wrong size ({actual_len} bytes, expected {})",
+            declared.size
+        )));
+    }
+    if actual_sha != declared.sha256 {
+        return Err(InstallError::Message(format!("{what} does not match its checksum")));
+    }
+
+    let list = entries(&mut file).map_err(|e| format!("{what} {e}"))?;
+    let next_entries = total_entries
+        .checked_add(list.len())
+        .filter(|&n| n <= MAX_ENTRIES)
+        .ok_or_else(|| InstallError::Message(format!("{what}: combined package has more than {MAX_ENTRIES} files")))?;
+    let pack_unpacked = list
+        .iter()
+        .try_fold(0u64, |acc, e| acc.checked_add(e.size))
+        .ok_or_else(|| InstallError::Message(format!("{what} unpacks to more than 4 GiB")))?;
+    let next_unpacked = total_unpacked
+        .checked_add(pack_unpacked)
+        .filter(|&n| n <= MAX_SPLIT_UNPACKED)
+        .ok_or_else(|| InstallError::Message(format!("{what}: combined package unpacks to more than 4 GiB")))?;
+
+    let asset_meta_entry = list
+        .iter()
+        .find(|e| e.name == ASSET_META && !e.dir)
+        .ok_or_else(|| InstallError::Message(format!("{what} has no {ASSET_META}")))?;
+    if asset_meta_entry.size > MAX_MANIFEST_BYTES {
+        return Err(InstallError::Message(format!("{what} has an {ASSET_META} larger than 64 KiB")));
+    }
+    let checksums_entry = list
+        .iter()
+        .find(|e| e.name == CHECKSUMS && !e.dir)
+        .ok_or_else(|| InstallError::Message(format!("{what} has no {CHECKSUMS}")))?;
+    if checksums_entry.size > MAX_CHECKSUMS_BYTES {
+        return Err(InstallError::Message(format!("{what} has a {CHECKSUMS} larger than 4 MiB")));
+    }
+
+    // Validate asset.json and CHECKSUMS before unpacking any data files.
+    let asset_meta_bytes = read_zip_entry(&mut file, asset_meta_entry, &what)?;
+    let asset_meta_hash = hex(&Sha256::digest(&asset_meta_bytes));
+    let meta_doc = parse_asset_meta(&asset_meta_bytes).map_err(|e| format!("{what}: {e}"))?;
+    if meta_doc.id != app_id {
+        return Err(InstallError::Message(format!(
+            "{what}: {ASSET_META} has id {:?}, expected {app_id:?}",
+            meta_doc.id
+        )));
+    }
+    if meta_doc.name != declared.name {
+        return Err(InstallError::Message(format!(
+            "{what}: {ASSET_META} has name {:?}, expected {:?}",
+            meta_doc.name, declared.name
+        )));
+    }
+    if meta_doc.mount != declared.mount {
+        return Err(InstallError::Message(format!(
+            "{what}: {ASSET_META} has mount {:?}, expected {:?}",
+            meta_doc.mount, declared.mount
+        )));
+    }
+
+    let checksums_bytes = read_zip_entry(&mut file, checksums_entry, &what)?;
+    let checksums_text = std::str::from_utf8(&checksums_bytes)
+        .map_err(|_| format!("{what}: {CHECKSUMS} is not valid UTF-8"))?;
+    let mut expected_hashes: BTreeMap<String, String> = BTreeMap::new();
+    for line in checksums_text.lines().filter(|l| !l.trim().is_empty()) {
+        let Some((sum, rel)) = line.split_once("  ") else {
+            return Err(InstallError::Message(format!("{what}: bad {CHECKSUMS} line {line:?}")));
+        };
+        if !is_sha256_lower(sum) {
+            return Err(InstallError::Message(format!("{what}: bad {CHECKSUMS} digest {sum:?}")));
+        }
+        if expected_hashes.insert(rel.to_string(), sum.to_string()).is_some() {
+            return Err(InstallError::Message(format!("{what}: {rel} is listed twice in {CHECKSUMS}")));
+        }
+    }
+
+    // Check forbidden entries, exact 1:1 CHECKSUMS coverage, and cross-pack path collisions.
+    let mut regular_names: BTreeSet<&str> = BTreeSet::new();
+    let mut explicit_dirs: Vec<String> = Vec::new();
+    for e in &list {
+        if has_manifest_basename(&e.name) {
+            return Err(InstallError::Message(format!("{what} contains forbidden {MANIFEST} at {:?}", e.name)));
+        }
+        if is_gizlet_reserved(&e.name) {
+            return Err(InstallError::Message(format!("{what} writes to reserved .gizlet/ directory at {:?}", e.name)));
+        }
+        if !e.dir && e.name != CHECKSUMS {
+            regular_names.insert(e.name.as_str());
+        }
+        if e.name == ASSET_META || e.name == CHECKSUMS {
+            continue;
+        }
+        let mounted = join_mount(&declared.mount, &e.name);
+        if is_gizlet_reserved(&mounted) || has_manifest_basename(&mounted) {
+            return Err(InstallError::Message(format!("{what} mounts onto reserved path {mounted:?}")));
+        }
+        register_path(occupied, occupied_ancestors, &mounted, e.dir)
+            .map_err(|err| format!("{what}: {err}"))?;
+        if e.dir {
+            explicit_dirs.push(e.name.clone());
+        }
+    }
+    for &rel in &regular_names {
+        if !expected_hashes.contains_key(rel) {
+            return Err(InstallError::Message(format!("{what}: {rel} is not listed in {CHECKSUMS}")));
+        }
+    }
+    for rel in expected_hashes.keys() {
+        if !regular_names.contains(rel.as_str()) {
+            return Err(InstallError::Message(format!("{what}: {rel} is listed in {CHECKSUMS} but missing")));
+        }
+    }
+    if expected_hashes.get(ASSET_META).map(String::as_str) != Some(asset_meta_hash.as_str()) {
+        return Err(InstallError::Message(format!("{what}: {ASSET_META} does not match its checksum")));
+    }
+
+    // Unpack all data entries into `<staging>/<mount>/...` and verify every file's SHA-256.
+    for e in &list {
+        if e.name == ASSET_META || e.name == CHECKSUMS {
+            continue;
+        }
+        let mounted = join_mount(&declared.mount, &e.name);
+        let path = staging.join(&mounted);
+        if e.dir {
+            package_dir(staging, &path, made).map_err(|err| format!("{}: {err}", path.display()))?;
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            package_dir(staging, parent, made).map_err(|err| format!("{}: {err}", parent.display()))?;
+        }
+        let mut local = [0u8; 30];
+        file.seek(SeekFrom::Start(e.local_offset)).map_err(|err| err.to_string())?;
+        file.read_exact(&mut local).map_err(|_| format!("{what} has a damaged entry for {}", e.name))?;
+        if u32_at(&local, 0) != 0x0403_4b50 {
+            return Err(InstallError::Message(format!("{what} has a damaged entry for {}", e.name)));
+        }
+        let mut local_name = vec![0u8; u16_at(&local, 26) as usize];
+        file.read_exact(&mut local_name).map_err(|_| format!("{what} has a damaged entry for {}", e.name))?;
+        let local_name = String::from_utf8_lossy(&local_name);
+        if local_name.trim_end_matches('/') != e.name {
+            return Err(InstallError::Message(format!("{what} names {} differently in its local header", e.name)));
+        }
+        file.seek(SeekFrom::Current(u16_at(&local, 28) as i64)).map_err(|err| err.to_string())?;
+
+        let out = File::create(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let mut out = Hashing { inner: out, hash: Sha256::new() };
+        let data = (&mut file).take(e.compressed);
+        let written = if e.method == 8 {
+            io::copy(&mut flate2::read::DeflateDecoder::new(data).take(e.size + 1), &mut out)
+        } else {
+            io::copy(&mut data.take(e.size + 1), &mut out)
+        }
+        .map_err(|err| format!("{what}: {}: {err}", e.name))?;
+        if written != e.size {
+            return Err(InstallError::Message(format!("{what}: {} has the wrong size", e.name)));
+        }
+        out.inner.sync_all().map_err(|err| format!("{}: {err}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if e.executable { 0o755 } else { 0o644 };
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+        }
+        let actual = hex(&out.hash.finalize());
+        if expected_hashes.get(&e.name).map(String::as_str) != Some(actual.as_str()) {
+            return Err(InstallError::Message(format!("{what}: {} does not match its checksum", e.name)));
+        }
+    }
+
+    explicit_dirs.sort();
+    let dirs_bytes: Vec<u8> = if explicit_dirs.is_empty() {
+        Vec::new()
+    } else {
+        let mut s = explicit_dirs.join("\n");
+        s.push('\n');
+        s.into_bytes()
+    };
+    write_asset_meta_file(staging, &format!("{}.{CHECKSUMS}", declared.name), &checksums_bytes, made)?;
+    write_asset_meta_file(staging, &format!("{}.{ASSET_DIRS}", declared.name), &dirs_bytes, made)?;
+    *total_entries = next_entries;
+    *total_unpacked = next_unpacked;
+    Ok(())
+}
+
+struct ReusedFile {
+    mounted: String,
+    executable: bool,
+}
+
+struct ReusedAsset {
+    checksums_bytes: Vec<u8>,
+    dirs_bytes: Option<Vec<u8>>,
+    files: Vec<ReusedFile>,
+    dirs: Vec<String>,
+    entry_count: usize,
+    total_bytes: u64,
+}
+
+/// Checks that `old_dir` holds an intact copy of `declared` matching `old_manifest` and
+/// `<old_dir>/.gizlet/assets/<name>.CHECKSUMS` with no symlink traversal and exact SHA-256 on every file.
+fn verify_reusable_asset(old_dir: &Path, old_manifest: &Manifest, declared: &ManifestAsset) -> Result<ReusedAsset, String> {
+    if old_manifest.schema() != 4 || !old_manifest.assets.iter().any(|a| a == declared) {
+        return Err(format!("installed manifest does not match asset {}", declared.name));
+    }
+    if !fs::symlink_metadata(old_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err("installed package folder is missing".into());
+    }
+    let gizlet_dir = old_dir.join(".gizlet");
+    let assets_dir = gizlet_dir.join("assets");
+    if !fs::symlink_metadata(&gizlet_dir).is_ok_and(|m| m.file_type().is_dir())
+        || !fs::symlink_metadata(&assets_dir).is_ok_and(|m| m.file_type().is_dir())
+    {
+        return Err("missing .gizlet/assets directory".into());
+    }
+    let sums_path = assets_dir.join(format!("{}.{CHECKSUMS}", declared.name));
+    let sums_meta = fs::symlink_metadata(&sums_path)
+        .map_err(|_| format!("missing .gizlet/assets/{}.{CHECKSUMS}", declared.name))?;
+    if !sums_meta.file_type().is_file() || sums_meta.len() > MAX_CHECKSUMS_BYTES {
+        return Err(format!("invalid .gizlet/assets/{}.{CHECKSUMS}", declared.name));
+    }
+    let mut checksums_bytes = Vec::new();
+    open_nofollow(&sums_path)
+        .and_then(|mut f| f.read_to_end(&mut checksums_bytes))
+        .map_err(|e| format!("cannot read .gizlet/assets/{}.{CHECKSUMS}: {e}", declared.name))?;
+    if checksums_bytes.len() as u64 > MAX_CHECKSUMS_BYTES {
+        return Err(format!(".gizlet/assets/{}.{CHECKSUMS} is larger than 4 MiB", declared.name));
+    }
+    let text = std::str::from_utf8(&checksums_bytes)
+        .map_err(|_| format!(".gizlet/assets/{}.{CHECKSUMS} is not valid UTF-8", declared.name))?;
+
+    let mut seen_lower = BTreeSet::new();
+    let mut saw_asset_meta = false;
+    let mut files = Vec::new();
+    let mut total_bytes = checksums_bytes.len() as u64;
+
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Some((sum, rel)) = line.split_once("  ") else {
+            return Err("malformed CHECKSUMS line".into());
+        };
+        if !is_sha256_lower(sum) {
+            return Err("invalid sha256 digest in CHECKSUMS".into());
+        }
+        if name_problem(rel).is_some()
+            || has_manifest_basename(rel)
+            || is_gizlet_reserved(rel)
+            || rel == CHECKSUMS
+        {
+            return Err(format!("forbidden path {rel:?} in CHECKSUMS"));
+        }
+        if !seen_lower.insert(rel.to_lowercase()) {
+            return Err(format!("duplicate entry {rel:?} in CHECKSUMS"));
+        }
+        if rel == ASSET_META {
+            saw_asset_meta = true;
+            continue;
+        }
+        let mounted = join_mount(&declared.mount, rel);
+        if is_gizlet_reserved(&mounted) || has_manifest_basename(&mounted) {
+            return Err(format!("forbidden mounted path {mounted:?} in CHECKSUMS"));
+        }
+        // Walk every path component with symlink_metadata to guarantee no symlinks anywhere.
+        let parts: Vec<&str> = mounted.split('/').collect();
+        let mut cur = old_dir.to_path_buf();
+        for &dir_part in &parts[..parts.len() - 1] {
+            cur.push(dir_part);
+            if !fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_dir()) {
+                return Err(format!("invalid or symlinked directory along {mounted:?}"));
+            }
+        }
+        cur.push(parts[parts.len() - 1]);
+        if !fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_file()) {
+            return Err(format!("missing or non-regular file {mounted:?}"));
+        }
+        let (actual_hash, file_len, executable) = sha256_regular_file(&cur)
+            .map_err(|e| format!("cannot verify {mounted:?}: {e}"))?;
+        if actual_hash != sum {
+            return Err(format!("{mounted:?} failed SHA-256 verification"));
+        }
+        total_bytes = total_bytes
+            .checked_add(file_len)
+            .filter(|&n| n <= MAX_SPLIT_UNPACKED)
+            .ok_or_else(|| "reused asset exceeds 4 GiB limit".to_string())?;
+        if files.len() >= MAX_ENTRIES {
+            return Err(format!("reused asset exceeds {MAX_ENTRIES} entries"));
+        }
+        files.push(ReusedFile { mounted, executable });
+    }
+    if !saw_asset_meta {
+        return Err(format!("CHECKSUMS does not list {ASSET_META}"));
+    }
+
+    // Read persisted explicit ZIP directory entries (`.gizlet/assets/<name>.DIRS`) when present so
+    // empty directories survive code-only updates and participate in collision checks. If absent
+    // (e.g. installed by an older/external tool such as card-tool), proceed with no extra dirs.
+    let dirs_path = assets_dir.join(format!("{}.{ASSET_DIRS}", declared.name));
+    let mut dirs = Vec::new();
+    let dirs_bytes = match fs::symlink_metadata(&dirs_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot inspect .gizlet/assets/{}.{ASSET_DIRS}: {e}", declared.name)),
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.len() > MAX_CHECKSUMS_BYTES {
+                return Err(format!("invalid .gizlet/assets/{}.{ASSET_DIRS}", declared.name));
+            }
+            let mut bytes = Vec::new();
+            open_nofollow(&dirs_path)
+                .and_then(|mut f| f.read_to_end(&mut bytes))
+                .map_err(|e| format!("cannot read .gizlet/assets/{}.{ASSET_DIRS}: {e}", declared.name))?;
+            if bytes.len() as u64 > MAX_CHECKSUMS_BYTES {
+                return Err(format!(".gizlet/assets/{}.{ASSET_DIRS} is larger than 4 MiB", declared.name));
+            }
+            let dirs_text = std::str::from_utf8(&bytes)
+                .map_err(|_| format!(".gizlet/assets/{}.{ASSET_DIRS} is not valid UTF-8", declared.name))?;
+            for line in dirs_text.lines().filter(|l| !l.trim().is_empty()) {
+                if name_problem(line).is_some()
+                    || has_manifest_basename(line)
+                    || is_gizlet_reserved(line)
+                    || line == CHECKSUMS
+                    || line == ASSET_META
+                {
+                    return Err(format!("forbidden path {line:?} in {ASSET_DIRS}"));
+                }
+                if !seen_lower.insert(line.to_lowercase()) {
+                    return Err(format!("duplicate or colliding entry {line:?} in {ASSET_DIRS}"));
+                }
+                let mounted = join_mount(&declared.mount, line);
+                if is_gizlet_reserved(&mounted) || has_manifest_basename(&mounted) {
+                    return Err(format!("forbidden mounted path {mounted:?} in {ASSET_DIRS}"));
+                }
+                let mut cur = old_dir.to_path_buf();
+                for dir_part in mounted.split('/') {
+                    cur.push(dir_part);
+                    if !fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_dir()) {
+                        return Err(format!("missing or symlinked directory {mounted:?}"));
+                    }
+                }
+                if files.len().saturating_add(dirs.len()).saturating_add(2) >= MAX_ENTRIES {
+                    return Err(format!("reused asset exceeds {MAX_ENTRIES} entries"));
+                }
+                dirs.push(mounted);
+            }
+            Some(bytes)
+        }
+    };
+
+    // When this asset owns a non-empty mount point without an ancestor/equal sibling mount,
+    // also reject any unexpected extra files or symlinks under `<old_dir>/<mount>` (ignoring
+    // files owned by code `.gzl` CHECKSUMS and strict child mounts of other declared assets).
+    if !declared.mount.is_empty() {
+        let shared_with_ancestor_or_same = old_manifest.assets.iter().any(|other| {
+            other.name != declared.name
+                && (other.mount.is_empty()
+                    || other.mount.eq_ignore_ascii_case(&declared.mount)
+                    || declared
+                        .mount
+                        .to_lowercase()
+                        .starts_with(&format!("{}/", other.mount.to_lowercase())))
+        });
+        if !shared_with_ancestor_or_same {
+            let mount_lower = declared.mount.to_lowercase();
+            let mount_prefix = format!("{mount_lower}/");
+            let child_mounts: Vec<String> = old_manifest
+                .assets
+                .iter()
+                .filter(|other| other.name != declared.name)
+                .map(|other| other.mount.to_lowercase())
+                .filter(|m| m.starts_with(&mount_prefix))
+                .collect();
+            let mut allowed_files: BTreeSet<String> = files.iter().map(|f| f.mounted.to_lowercase()).collect();
+            if let Ok(code_sums) = open_nofollow(&old_dir.join(CHECKSUMS)).and_then(|mut f| {
+                let mut s = String::new();
+                f.read_to_string(&mut s)?;
+                Ok(s)
+            }) {
+                for line in code_sums.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Some((_, rel)) = line.split_once("  ") {
+                        allowed_files.insert(rel.to_lowercase());
+                    }
+                }
+            }
+            let mut cur = old_dir.to_path_buf();
+            let mut mount_ok = true;
+            for part in declared.mount.split('/') {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(m) if m.file_type().is_dir() => {}
+                    Ok(_) => return Err(format!("invalid or symlinked directory along {:?}", declared.mount)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        mount_ok = false;
+                        break;
+                    }
+                    Err(e) => return Err(format!("cannot inspect {:?}: {e}", declared.mount)),
+                }
+            }
+            if mount_ok {
+                check_no_extra_under_mount(&cur, &declared.mount, &allowed_files, &child_mounts)?;
+            }
+        }
+    }
+
+    let entry_count = files.len().saturating_add(dirs.len()).saturating_add(2); // asset.json + CHECKSUMS + files + explicit dirs
+    Ok(ReusedAsset { checksums_bytes, dirs_bytes, files, dirs, entry_count, total_bytes })
+}
+
+fn check_no_extra_under_mount(
+    dir: &Path,
+    rel_prefix: &str,
+    allowed_files: &BTreeSet<String>,
+    child_mounts: &[String],
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| format!("cannot inspect {rel_prefix:?}: {e}"))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!("{rel_prefix:?} is not a directory"));
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {rel_prefix:?}: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {rel_prefix:?}: {e}"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(format!("non-UTF-8 entry under {rel_prefix:?}"));
+        };
+        let child_rel = format!("{rel_prefix}/{name}");
+        let child_lower = child_rel.to_lowercase();
+        if child_mounts.iter().any(|cm| cm == &child_lower) {
+            continue;
+        }
+        let child_meta = fs::symlink_metadata(entry.path())
+            .map_err(|e| format!("cannot inspect {child_rel:?}: {e}"))?;
+        if child_meta.file_type().is_symlink() {
+            return Err(format!("unexpected symlink {child_rel:?} under mount"));
+        }
+        if child_meta.file_type().is_dir() {
+            check_no_extra_under_mount(&entry.path(), &child_rel, allowed_files, child_mounts)?;
+        } else if child_meta.file_type().is_file() {
+            if !allowed_files.contains(&child_lower) {
+                return Err(format!("unexpected extra file {child_rel:?} under mount"));
+            }
+        } else {
+            return Err(format!("unexpected special entry {child_rel:?} under mount"));
+        }
+    }
+    Ok(())
+}
+
+fn should_fallback_from_hard_link(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        return matches!(
+            code,
+            libc::EXDEV | libc::EMLINK | libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM | libc::EACCES
+        );
+    }
+    false
+}
+
+fn link_or_copy(src: &Path, dst: &Path, executable: bool) -> io::Result<()> {
+    match fs::hard_link(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) if !should_fallback_from_hard_link(&e) => return Err(e),
+        Err(_) => {}
+    }
+    let mut reader = open_nofollow(src)?;
+    let mut writer = File::create(dst)?;
+    io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o755 } else { 0o644 };
+        fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reuse_asset_pack(
+    old_dir: &Path,
+    old_manifest: &Manifest,
+    declared: &ManifestAsset,
+    staging: &Path,
+    total_entries: &mut usize,
+    total_unpacked: &mut u64,
+    occupied: &mut BTreeMap<String, (String, bool)>,
+    occupied_ancestors: &mut BTreeSet<String>,
+    made: &mut BTreeSet<PathBuf>,
+) -> Result<(), InstallError> {
+    let reused = verify_reusable_asset(old_dir, old_manifest, declared).map_err(|reason| {
+        InstallError::ReuseInvalid { name: declared.name.clone(), reason }
+    })?;
+    let next_entries = total_entries
+        .checked_add(reused.entry_count)
+        .filter(|&n| n <= MAX_ENTRIES)
+        .ok_or_else(|| InstallError::Message(format!("combined package has more than {MAX_ENTRIES} files")))?;
+    let next_unpacked = total_unpacked
+        .checked_add(reused.total_bytes)
+        .filter(|&n| n <= MAX_SPLIT_UNPACKED)
+        .ok_or_else(|| InstallError::Message("combined package unpacks to more than 4 GiB".into()))?;
+
+    for dir_mounted in &reused.dirs {
+        register_path(occupied, occupied_ancestors, dir_mounted, true)
+            .map_err(|err| InstallError::Message(format!("reused asset {}: {err}", declared.name)))?;
+    }
+    for file in &reused.files {
+        register_path(occupied, occupied_ancestors, &file.mounted, false)
+            .map_err(|err| InstallError::Message(format!("reused asset {}: {err}", declared.name)))?;
+    }
+
+    for dir_mounted in &reused.dirs {
+        let dst = staging.join(dir_mounted);
+        package_dir(staging, &dst, made).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    for file in &reused.files {
+        let src = old_dir.join(&file.mounted);
+        let dst = staging.join(&file.mounted);
+        if let Some(parent) = dst.parent() {
+            package_dir(staging, parent, made).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        link_or_copy(&src, &dst, file.executable)
+            .map_err(|e| format!("cannot link {}: {e}", dst.display()))?;
+    }
+    write_asset_meta_file(staging, &format!("{}.{CHECKSUMS}", declared.name), &reused.checksums_bytes, made)?;
+    if let Some(dirs_bytes) = &reused.dirs_bytes {
+        write_asset_meta_file(staging, &format!("{}.{ASSET_DIRS}", declared.name), dirs_bytes, made)?;
+    }
+    *total_entries = next_entries;
+    *total_unpacked = next_unpacked;
+    Ok(())
 }
 
 /// Creates the package folder `dir` and those above it inside `top`, each
@@ -2222,7 +3325,7 @@ pub(crate) mod tests {
         assert!(err(&manifest("dev.example.hello", "riscv64gc-unknown-linux-gnu"), &[]).contains("built for"));
         assert!(err(&manifest("Bad", &target), &[]).contains("reverse-DNS"));
         assert!(err("[]", &[]).contains("must be a JSON object"));
-        assert!(err(&manifest("dev.example.hello", &target).replace("\"schema\":1", "\"schema\":4"), &[]).contains("unsupported manifest schema 4"));
+        assert!(err(&manifest("dev.example.hello", &target).replace("\"schema\":1", "\"schema\":5"), &[]).contains("unsupported manifest schema 5"));
         assert!(err(&manifest("dev.example.hello", &target).replace("\"schema\":1", "\"schema\":2"), &[]).contains("must name its kind"));
         assert!(err(&manifest("dev.example.hello", &target).replace("\"runtime\":1", "\"runtime\":2"), &[]).contains("unsupported Gizlet runtime"));
         assert!(err(&manifest("dev.example.hello", &target).replace("bin/hello", "../x"), &[]).contains(".."));
@@ -2281,7 +3384,10 @@ pub(crate) mod tests {
         assert!(kind(Some(3), None).unwrap_err().contains("must name its kind"));
         assert!(kind(Some(2), Some("rom")).unwrap_err().contains("unsupported package kind \"rom\""));
         assert!(kind(Some(3), Some("rom")).unwrap_err().contains("unsupported package kind \"rom\""));
-        assert!(kind(Some(4), Some("app")).unwrap_err().contains("unsupported manifest schema 4"));
+        assert!(kind(Some(4), None).unwrap_err().contains("must name its kind"));
+        assert!(kind(Some(4), Some("runtime")).unwrap_err().contains("does not support kind \"runtime\""));
+        assert!(kind(Some(4), Some("app")).unwrap_err().contains("requires non-empty assets"));
+        assert!(kind(Some(5), Some("app")).unwrap_err().contains("unsupported manifest schema 5"));
     }
 
     #[test]
@@ -2805,21 +3911,649 @@ pub(crate) mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].manifest.tags, ["action", "retro"]);
 
-        // Simulate an older v1 cache that kept the same mtimes/sizes but omitted `manifest.tags`.
+        // Simulate an older v2 cache that kept the same mtimes/sizes but omitted newer fields.
         let cache_path = lib.library_index_path();
         let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        assert_eq!(raw["version"], 2);
-        raw["version"] = serde_json::json!(1);
+        assert_eq!(raw["version"], 3);
+        raw["version"] = serde_json::json!(2);
         raw["entries"][0]["manifest"].as_object_mut().unwrap().remove("tags");
         fs::write(&cache_path, serde_json::to_vec(&raw).unwrap()).unwrap();
 
-        // Next scan rejects v1, reloads manifest.json from disk, recovers tags, and rewrites v2.
+        // Next scan rejects v2, reloads manifest.json from disk, recovers tags, and rewrites v3.
         let rescanned = lib.scan();
         assert_eq!(rescanned.len(), 1);
         assert_eq!(rescanned[0].manifest.tags, ["action", "retro"]);
         let updated: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        assert_eq!(updated["version"], 2);
+        assert_eq!(updated["version"], 3);
         assert_eq!(updated["entries"][0]["manifest"]["tags"], serde_json::json!(["action", "retro"]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_archive_with_sums(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let mut all = files.to_vec();
+        let sums: String = all
+            .iter()
+            .filter(|(n, _, _)| !n.ends_with('/'))
+            .map(|(n, d, _)| format!("{}  {n}\n", sum(d)))
+            .collect();
+        all.push((CHECKSUMS, sums.as_bytes(), 0o100644));
+        zip(&all)
+    }
+
+    fn make_gzla(dir: &Path, file_name: &str, id: &str, name: &str, mount: Option<&str>, extra: &[(&str, &[u8], u32)]) -> (PathBuf, Vec<u8>) {
+        let mut meta = serde_json::json!({ "schema": 1, "id": id, "name": name });
+        if let Some(m) = mount {
+            meta["mount"] = m.into();
+        }
+        let meta_bytes = meta.to_string().into_bytes();
+        let mut files: Vec<(&str, &[u8], u32)> = vec![(ASSET_META, &meta_bytes, 0o100644)];
+        files.extend_from_slice(extra);
+        let bytes = make_archive_with_sums(&files);
+        let path = dir.join(file_name);
+        fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    }
+
+    #[test]
+    fn schema4_manifest_validation_rules() {
+        let target = device_target();
+        let hash = "a".repeat(64);
+        let parse_with = |kind: &str, assets: serde_json::Value| {
+            let m = serde_json::json!({
+                "schema": 4, "kind": kind, "id": "dev.example.split", "name": "Split",
+                "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+                "entry": "bin/app", "assets": assets
+            })
+            .to_string();
+            Manifest::parse(&m)
+        };
+
+        // Valid app and service with 1-char name, `.`, `_`, `-`, empty/omitted mount, nested mounts.
+        let ok = parse_with(
+            "app",
+            serde_json::json!([
+                { "name": "a", "mount": "", "size": 10, "sha256": hash },
+                { "name": "pack.v1_2-hd", "size": 20, "sha256": hash },
+                { "name": "common", "mount": "assets", "size": 30, "sha256": hash },
+                { "name": "hd", "mount": "assets/hd", "size": 40, "sha256": hash }
+            ]),
+        )
+        .unwrap();
+        assert_eq!(ok.schema(), 4);
+        assert_eq!(ok.assets.len(), 4);
+        assert_eq!(ok.assets[1].mount, "");
+        assert!(parse_with("service", serde_json::json!([{ "name": "models", "mount": "models", "size": 10, "sha256": hash }])).is_ok());
+
+        // Reject runtime with schema 4, empty assets, >8 assets, duplicate names, invalid names/mounts/size/sha256.
+        assert!(parse_with("runtime", serde_json::json!([{ "name": "c", "mount": "a", "size": 10, "sha256": hash }])).is_err());
+        assert!(parse_with("app", serde_json::json!([])).unwrap_err().contains("non-empty assets"));
+        let nine: Vec<_> = (0..9).map(|i| serde_json::json!({ "name": format!("p{i}"), "mount": format!("m{i}"), "size": 10, "sha256": hash })).collect();
+        assert!(parse_with("app", serde_json::Value::Array(nine)).unwrap_err().contains("at most 8"));
+        assert!(parse_with("app", serde_json::json!([
+            { "name": "dup", "mount": "a", "size": 10, "sha256": hash },
+            { "name": "dup", "mount": "b", "size": 10, "sha256": hash }
+        ])).unwrap_err().contains("twice"));
+
+        for bad_name in ["", "Upper", "-dash", ".dot", "_under", "a..b", &"a".repeat(33)] {
+            assert!(
+                parse_with("app", serde_json::json!([{ "name": bad_name, "mount": "a", "size": 10, "sha256": hash }])).is_err(),
+                "bad name {bad_name:?} should fail"
+            );
+        }
+        for bad_mount in ["/abs", "trail/", "../up", "a/../b", ".gizlet", ".gizlet/assets", ".GIZLET/x", "a\\b", "a:b", "a\nb"] {
+            assert!(
+                parse_with("app", serde_json::json!([{ "name": "ok", "mount": bad_mount, "size": 10, "sha256": hash }])).is_err(),
+                "bad mount {bad_mount:?} should fail"
+            );
+        }
+        assert!(parse_with("app", serde_json::json!([{ "name": "ok", "mount": "a", "size": 0, "sha256": hash }])).is_err());
+        assert!(parse_with("app", serde_json::json!([{ "name": "ok", "mount": "a", "size": MAX_ASSET_PACK_BYTES + 1, "sha256": hash }])).is_err());
+        assert!(parse_with("app", serde_json::json!([{ "name": "ok", "mount": "a", "size": 10, "sha256": "A".repeat(64) }])).is_err());
+
+        // Schema < 4 with non-empty assets is rejected.
+        let s3_with_assets = serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.s3", "name": "S3",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "entry": "bin/app", "assets": [{ "name": "common", "mount": "assets", "size": 10, "sha256": hash }]
+        })
+        .to_string();
+        assert!(Manifest::parse(&s3_with_assets).unwrap_err().contains("schema 4"));
+    }
+
+    #[test]
+    fn schema4_gzla_validation_collisions_and_runner_entry() {
+        let dir = temp("schema4-validation");
+        let (lib, _units) = crate::services::tests::library(&dir);
+        let target = device_target();
+        let id = "dev.example.split";
+
+        let make_s4_gzl = |fname: &str, kind: &str, runner: Option<&str>, entry: &str, settings: Option<&str>, extra_files: &[(&str, &[u8], u32)], assets: &[(&str, &str, &[u8])]| -> PathBuf {
+            let mut m = serde_json::json!({
+                "schema": 4, "kind": kind, "id": id, "name": "Split",
+                "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+                "entry": entry,
+                "assets": assets.iter().map(|(n, mnt, b)| serde_json::json!({
+                    "name": n, "mount": mnt, "size": b.len(), "sha256": sum(b)
+                })).collect::<Vec<_>>()
+            });
+            if let Some(r) = runner {
+                m["runner"] = r.into();
+            }
+            if let Some(s) = settings {
+                m["settings"] = s.into();
+            }
+            let mb = m.to_string().into_bytes();
+            let mut files: Vec<(&str, &[u8], u32)> = vec![(MANIFEST, &mb, 0o100644)];
+            files.extend_from_slice(extra_files);
+            let p = dir.join(fname);
+            fs::write(&p, make_archive_with_sums(&files)).unwrap();
+            p
+        };
+
+        let make_input = |name: &str, mount: &str, path: &Path, bytes: &[u8]| AssetInput {
+            name: name.into(),
+            mount: mount.into(),
+            size: bytes.len() as u64,
+            sha256: sum(bytes),
+            source: AssetSource::File(path.to_path_buf()),
+        };
+
+        // 1. Forbidden fields (`version`, `target`, `tier`), wrong schema, unexpected fields, manifest.json, .gizlet/ in .gzla.
+        for (tag, bad_meta) in [
+            ("version", serde_json::json!({"schema": 1, "id": id, "name": "common", "mount": "assets", "version": "1.0.0"})),
+            ("target", serde_json::json!({"schema": 1, "id": id, "name": "common", "mount": "assets", "target": target})),
+            ("tier", serde_json::json!({"schema": 1, "id": id, "name": "common", "mount": "assets", "tier": "lite"})),
+            ("schema2", serde_json::json!({"schema": 2, "id": id, "name": "common", "mount": "assets"})),
+            ("extra", serde_json::json!({"schema": 1, "id": id, "name": "common", "mount": "assets", "foo": 1})),
+            ("wrongid", serde_json::json!({"schema": 1, "id": "dev.example.other", "name": "common", "mount": "assets"})),
+        ] {
+            let mb = bad_meta.to_string().into_bytes();
+            let bytes = make_archive_with_sums(&[(ASSET_META, &mb, 0o100644), ("a.bin", b"1", 0o100644)]);
+            let p = dir.join(format!("bad-{tag}.gzla"));
+            fs::write(&p, &bytes).unwrap();
+            let gzl = make_s4_gzl("ok.gzl", "app", None, "bin/app", None, &[("bin/app", b"#!/bin/sh\n", 0o100755)], &[("common", "assets", &bytes)]);
+            let err = lib.install_with_assets(&gzl, &[make_input("common", "assets", &p, &bytes)]).unwrap_err();
+            assert!(matches!(err, InstallError::Message(_)), "{tag}: {err}");
+        }
+
+        // .gzla containing manifest.json or .gizlet/ is rejected.
+        let (bad_mf_p, bad_mf_b) = make_gzla(&dir, "has-mf.gzla", id, "common", Some("assets"), &[("sub/manifest.json", b"{}", 0o100644)]);
+        let gzl = make_s4_gzl("mf.gzl", "app", None, "bin/app", None, &[("bin/app", b"#!/bin/sh\n", 0o100755)], &[("common", "assets", &bad_mf_b)]);
+        assert!(lib.install_with_assets(&gzl, &[make_input("common", "assets", &bad_mf_p, &bad_mf_b)]).unwrap_err().to_string().contains("manifest.json"));
+
+        let (bad_gz_p, bad_gz_b) = make_gzla(&dir, "has-giz.gzla", id, "common", Some(""), &[(".gizlet/x", b"1", 0o100644)]);
+        let gzl = make_s4_gzl("gz.gzl", "app", None, "bin/app", None, &[("bin/app", b"#!/bin/sh\n", 0o100755)], &[("common", "", &bad_gz_b)]);
+        assert!(lib.install_with_assets(&gzl, &[make_input("common", "", &bad_gz_p, &bad_gz_b)]).unwrap_err().to_string().contains(".gizlet"));
+
+        // 2. Cross-pack path collisions (exact, case-insensitive, file-vs-dir ancestor).
+        let (p1, b1) = make_gzla(&dir, "c1.gzla", id, "common", Some("assets"), &[("foo.txt", b"1", 0o100644)]);
+        let gzl_coll = make_s4_gzl("coll.gzl", "app", None, "bin/app", None, &[("bin/app", b"#!/bin/sh\n", 0o100755), ("assets/FOO.TXT", b"2", 0o100644)], &[("common", "assets", &b1)]);
+        assert!(lib.install_with_assets(&gzl_coll, &[make_input("common", "assets", &p1, &b1)]).unwrap_err().to_string().contains("collides"));
+
+        let gzl_anc = make_s4_gzl("anc.gzl", "app", None, "bin/app", None, &[("bin/app", b"#!/bin/sh\n", 0o100755), ("assets", b"a-file", 0o100644)], &[("common", "assets", &b1)]);
+        assert!(lib.install_with_assets(&gzl_anc, &[make_input("common", "assets", &p1, &b1)]).unwrap_err().to_string().contains("collides"));
+
+        let (p2, b2) = make_gzla(&dir, "c2.gzla", id, "hd", Some("assets/hd"), &[("same.bin", b"1", 0o100644)]);
+        let (p3, b3) = make_gzla(&dir, "c3.gzla", id, "common", Some("assets"), &[("hd/same.bin", b"2", 0o100644)]);
+        let gzl_2pack = make_s4_gzl("twopack.gzl", "app", None, "bin/app", None, &[("bin/app", b"#!/bin/sh\n", 0o100755)], &[("common", "assets", &b3), ("hd", "assets/hd", &b2)]);
+        assert!(lib.install_with_assets(&gzl_2pack, &[make_input("common", "assets", &p3, &b3), make_input("hd", "assets/hd", &p2, &b2)]).unwrap_err().to_string().contains("collides"));
+
+        // 3. Native app entry MUST live in `.gzl`, NOT in `.gzla`; runner app entry MAY live in `.gzla`!
+        let (rom_p, rom_b) = make_gzla(&dir, "rom.gzla", id, "common", Some("data"), &[("game.rom", b"ROMDATA", 0o100644)]);
+        let gzl_native_missing = make_s4_gzl("native-missing.gzl", "app", None, "data/game.rom", None, &[], &[("common", "data", &rom_b)]);
+        assert!(lib.install_with_assets(&gzl_native_missing, &[make_input("common", "data", &rom_p, &rom_b)]).unwrap_err().to_string().contains("no entry file"));
+
+        let gzl_runner_ok = make_s4_gzl("runner-ok.gzl", "app", Some("io.gizlet.runner"), "data/game.rom", None, &[], &[("common", "data", &rom_b)]);
+        let installed = lib.install_with_assets(&gzl_runner_ok, &[make_input("common", "data", &rom_p, &rom_b)]).unwrap();
+        assert_eq!(fs::read(installed.dir.join("data/game.rom")).unwrap(), b"ROMDATA");
+        lib.remove(id).unwrap();
+
+        // 4. Two packs both mounted at `""` (omitted mount in asset.json) with disjoint paths succeed!
+        let (root1_p, root1_b) = make_gzla(&dir, "r1.gzla", id, "base", None, &[("a/one.txt", b"1", 0o100644)]);
+        let (root2_p, root2_b) = make_gzla(&dir, "r2.gzla", id, "extra", Some(""), &[("a/two.txt", b"2", 0o100644)]);
+        let gzl_roots = make_s4_gzl("roots.gzl", "app", None, "bin/app", None, &[("bin/app", b"#!/bin/sh\n", 0o100755)], &[("base", "", &root1_b), ("extra", "", &root2_b)]);
+        let installed = lib.install_with_assets(&gzl_roots, &[make_input("base", "", &root1_p, &root1_b), make_input("extra", "", &root2_p, &root2_b)]).unwrap();
+        assert_eq!(fs::read(installed.dir.join("a/one.txt")).unwrap(), b"1");
+        assert_eq!(fs::read(installed.dir.join("a/two.txt")).unwrap(), b"2");
+        lib.remove(id).unwrap();
+
+        // 5. Service settings MUST live in `.gzl`, not `.gzla`; valid Schema 4 service installs cleanly.
+        let (svc_p, svc_b) = make_gzla(&dir, "svc.gzla", id, "models", Some("models"), &[("model.bin", b"M", 0o100644), ("cfg", b"#!/bin/sh\n", 0o100755)]);
+        let svc_bad = make_s4_gzl("svc-bad.gzl", "service", None, "bin/svc", Some("models/cfg"), &[("bin/svc", b"#!/bin/sh\n", 0o100755)], &[("models", "models", &svc_b)]);
+        assert!(lib.install_with_assets(&svc_bad, &[make_input("models", "models", &svc_p, &svc_b)]).is_err());
+
+        let svc_ok = make_s4_gzl("svc-ok.gzl", "service", None, "bin/svc", Some("bin/svc"), &[("bin/svc", b"#!/bin/sh\n", 0o100755)], &[("models", "models", &svc_b)]);
+        let installed_svc = lib.install_with_assets(&svc_ok, &[make_input("models", "models", &svc_p, &svc_b)]).unwrap();
+        assert_eq!(installed_svc.manifest.kind(), Kind::Service);
+        assert_eq!(fs::read(installed_svc.dir.join("models/model.bin")).unwrap(), b"M");
+        lib.remove(id).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schema4_hard_link_reuse_and_tamper_detection() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp("schema4-reuse");
+        let lib = Library::new(dir.join("prefix"));
+        let target = device_target();
+        let id = "dev.example.reuse";
+
+        let (common_p, common_b) = make_gzla(&dir, "common.gzla", id, "common", Some("assets"), &[("pak.bin", b"PACKDATA", 0o100644)]);
+        let (hd_p, hd_b) = make_gzla(&dir, "hd.gzla", id, "hd", Some("assets/hd"), &[("tex.bin", b"HDTEX", 0o100644)]);
+
+        let build_gzl = |fname: &str, ver: &str, extra: &[(&str, &[u8], u32)]| -> PathBuf {
+            let m = serde_json::json!({
+                "schema": 4, "kind": "app", "id": id, "name": "Reuse",
+                "version": ver, "runtime": 1, "target": target, "tier": "lite",
+                "entry": "bin/app",
+                "assets": [
+                    { "name": "common", "mount": "assets", "size": common_b.len(), "sha256": sum(&common_b) },
+                    { "name": "hd", "mount": "assets/hd", "size": hd_b.len(), "sha256": sum(&hd_b) }
+                ]
+            })
+            .to_string()
+            .into_bytes();
+            let mut files: Vec<(&str, &[u8], u32)> = vec![(MANIFEST, &m, 0o100644), ("bin/app", b"#!/bin/sh\n", 0o100755)];
+            files.extend_from_slice(extra);
+            let p = dir.join(fname);
+            fs::write(&p, make_archive_with_sums(&files)).unwrap();
+            p
+        };
+
+        let v1_gzl = build_gzl("v1.gzl", "1.0.0", &[]);
+        let v1 = lib
+            .install_with_assets(
+                &v1_gzl,
+                &[
+                    AssetInput { name: "common".into(), mount: "assets".into(), size: common_b.len() as u64, sha256: sum(&common_b), source: AssetSource::File(common_p.clone()) },
+                    AssetInput { name: "hd".into(), mount: "assets/hd".into(), size: hd_b.len() as u64, sha256: sum(&hd_b), source: AssetSource::File(hd_p.clone()) },
+                ],
+            )
+            .unwrap();
+        let pak_ino = fs::metadata(v1.dir.join("assets/pak.bin")).unwrap().ino();
+        let tex_ino = fs::metadata(v1.dir.join("assets/hd/tex.bin")).unwrap().ino();
+        assert!(!v1.dir.join("assets/asset.json").exists());
+        assert!(!v1.dir.join("assets/CHECKSUMS").exists());
+        assert!(v1.dir.join(".gizlet/assets/common.CHECKSUMS").is_file());
+        assert!(v1.dir.join(".gizlet/assets/hd.CHECKSUMS").is_file());
+
+        // Code-only update reusing both assets via hard links preserves exact inodes and nlink == 1.
+        let v2_gzl = build_gzl("v2.gzl", "1.1.0", &[]);
+        let reuse_inputs = vec![
+            AssetInput { name: "common".into(), mount: "assets".into(), size: common_b.len() as u64, sha256: sum(&common_b), source: AssetSource::Reuse },
+            AssetInput { name: "hd".into(), mount: "assets/hd".into(), size: hd_b.len() as u64, sha256: sum(&hd_b), source: AssetSource::Reuse },
+        ];
+        let v2 = lib.install_with_assets(&v2_gzl, &reuse_inputs).unwrap();
+        assert_eq!(v2.manifest.version, "1.1.0");
+        let pak_meta = fs::metadata(v2.dir.join("assets/pak.bin")).unwrap();
+        let tex_meta = fs::metadata(v2.dir.join("assets/hd/tex.bin")).unwrap();
+        assert_eq!(pak_meta.ino(), pak_ino, "common asset must be hard-linked");
+        assert_eq!(tex_meta.ino(), tex_ino, "hd asset must be hard-linked");
+        assert_eq!(pak_meta.nlink(), 1, "old backup removed so nlink returns to 1");
+        assert_eq!(tex_meta.nlink(), 1);
+
+        // Collision between new code `.gzl` and reused asset returns Message (not ReuseInvalid) and keeps v2 intact.
+        let v3_coll = build_gzl("v3-coll.gzl", "1.2.0", &[("assets/pak.bin", b"CLASH", 0o100644)]);
+        let err = lib.install_with_assets(&v3_coll, &reuse_inputs).unwrap_err();
+        assert!(matches!(err, InstallError::Message(ref s) if s.contains("collides")), "{err:?}");
+        assert_eq!(lib.get(id).unwrap().manifest.version, "1.1.0");
+
+        // Tamper hd/tex.bin: hd fails reuse with ReuseInvalid, while common STILL passes can_reuse_asset!
+        fs::write(v2.dir.join("assets/hd/tex.bin"), b"TAMPERED").unwrap();
+        assert!(lib.can_reuse_asset(id, Kind::App, "common", "assets", common_b.len() as u64, &sum(&common_b)));
+        assert!(!lib.can_reuse_asset(id, Kind::App, "hd", "assets/hd", hd_b.len() as u64, &sum(&hd_b)));
+        let err = lib.install_with_assets(&v2_gzl, &reuse_inputs).unwrap_err();
+        assert!(matches!(err, InstallError::ReuseInvalid { ref name, .. } if name == "hd"), "{err:?}");
+
+        // Extra unexpected file under `assets/` invalidates reuse of `common`.
+        fs::write(v2.dir.join("assets/rogue.txt"), b"extra").unwrap();
+        assert!(!lib.can_reuse_asset(id, Kind::App, "common", "assets", common_b.len() as u64, &sum(&common_b)));
+        fs::remove_file(v2.dir.join("assets/rogue.txt")).unwrap();
+        assert!(lib.can_reuse_asset(id, Kind::App, "common", "assets", common_b.len() as u64, &sum(&common_b)));
+
+        // Missing `.gizlet/assets/common.CHECKSUMS` invalidates reuse.
+        fs::remove_file(v2.dir.join(".gizlet/assets/common.CHECKSUMS")).unwrap();
+        assert!(!lib.can_reuse_asset(id, Kind::App, "common", "assets", common_b.len() as u64, &sum(&common_b)));
+
+        // Replacing an installed asset file with a symlink invalidates reuse.
+        lib.install_with_assets(
+            &v1_gzl,
+            &[
+                AssetInput { name: "common".into(), mount: "assets".into(), size: common_b.len() as u64, sha256: sum(&common_b), source: AssetSource::File(common_p.clone()) },
+                AssetInput { name: "hd".into(), mount: "assets/hd".into(), size: hd_b.len() as u64, sha256: sum(&hd_b), source: AssetSource::File(hd_p.clone()) },
+            ],
+        )
+        .unwrap();
+        let target_copy = dir.join("outside.bin");
+        fs::write(&target_copy, b"PACKDATA").unwrap();
+        let pak_path = lib.apps_dir().join(id).join("assets/pak.bin");
+        fs::remove_file(&pak_path).unwrap();
+        std::os::unix::fs::symlink(&target_copy, &pak_path).unwrap();
+        assert!(!lib.can_reuse_asset(id, Kind::App, "common", "assets", common_b.len() as u64, &sum(&common_b)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema4_rejects_bad_gzla_checksums_and_combined_limits() {
+        let dir = temp("schema4-limits");
+        let lib = Library::new(dir.join("prefix"));
+        let target = device_target();
+        let id = "dev.example.limits";
+
+        let make_s4 = |fname: &str, extra: &[(&str, &[u8], u32)], asset_bytes: &[u8]| -> (PathBuf, AssetInput) {
+            let m = serde_json::json!({
+                "schema": 4, "kind": "app", "id": id, "name": "Limits",
+                "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+                "entry": "bin/app",
+                "assets": [{ "name": "common", "mount": "assets", "size": asset_bytes.len(), "sha256": sum(asset_bytes) }]
+            })
+            .to_string()
+            .into_bytes();
+            let mut files: Vec<(&str, &[u8], u32)> = vec![(MANIFEST, &m, 0o100644), ("bin/app", b"#!/bin/sh\n", 0o100755)];
+            files.extend_from_slice(extra);
+            let gzl_path = dir.join(format!("{fname}.gzl"));
+            fs::write(&gzl_path, make_archive_with_sums(&files)).unwrap();
+            let gzla_path = dir.join(format!("{fname}.gzla"));
+            fs::write(&gzla_path, asset_bytes).unwrap();
+            (
+                gzl_path,
+                AssetInput {
+                    name: "common".into(),
+                    mount: "assets".into(),
+                    size: asset_bytes.len() as u64,
+                    sha256: sum(asset_bytes),
+                    source: AssetSource::File(gzla_path),
+                },
+            )
+        };
+
+        let meta = serde_json::json!({ "schema": 1, "id": id, "name": "common", "mount": "assets" }).to_string().into_bytes();
+
+        // Missing file from CHECKSUMS.
+        let sums_missing = format!("{}  asset.json\n", sum(&meta));
+        let gzla_missing = zip(&[(ASSET_META, &meta, 0o100644), ("a.bin", b"1", 0o100644), (CHECKSUMS, sums_missing.as_bytes(), 0o100644)]);
+        let (p, inp) = make_s4("missing-sum", &[], &gzla_missing);
+        assert!(lib.install_with_assets(&p, &[inp]).unwrap_err().to_string().contains("not listed"));
+
+        // Extra entry in CHECKSUMS.
+        let sums_extra = format!("{}  asset.json\n{}  ghost.bin\n", sum(&meta), sum(b"1"));
+        let gzla_extra = zip(&[(ASSET_META, &meta, 0o100644), (CHECKSUMS, sums_extra.as_bytes(), 0o100644)]);
+        let (p, inp) = make_s4("extra-sum", &[], &gzla_extra);
+        assert!(lib.install_with_assets(&p, &[inp]).unwrap_err().to_string().contains("missing"));
+
+        // Tampered asset.json checksum.
+        let sums_bad = format!("{}  asset.json\n", "0".repeat(64));
+        let gzla_bad = zip(&[(ASSET_META, &meta, 0o100644), (CHECKSUMS, sums_bad.as_bytes(), 0o100644)]);
+        let (p, inp) = make_s4("bad-meta-sum", &[], &gzla_bad);
+        assert!(lib.install_with_assets(&p, &[inp]).unwrap_err().to_string().contains("checksum"));
+
+        // Combined unpacked size > 4 GiB rejected before extraction (two 2.5 GiB declared central-dir entries).
+        let mut fake_huge = zip(&[
+            (ASSET_META, &meta, 0o100644),
+            ("big1.bin", b"x", 0o100644),
+            ("big2.bin", b"x", 0o100644),
+            (CHECKSUMS, sums_missing.as_bytes(), 0o100644),
+        ]);
+        // Patch the two central directory uncompressed sizes for big1.bin and big2.bin to 2.5 GiB each (sum > 4 GiB).
+        let huge_size = (2_500_000_000u32).to_le_bytes();
+        let mut patched = 0;
+        let mut i = 0;
+        while i + 46 <= fake_huge.len() {
+            if fake_huge[i..i + 4] == 0x0201_4b50u32.to_le_bytes() {
+                let nlen = u16::from_le_bytes([fake_huge[i + 28], fake_huge[i + 29]]) as usize;
+                let name = std::str::from_utf8(&fake_huge[i + 46..i + 46 + nlen]).unwrap_or("");
+                if name == "big1.bin" || name == "big2.bin" {
+                    fake_huge[i + 24..i + 28].copy_from_slice(&huge_size);
+                    patched += 1;
+                }
+            }
+            i += 1;
+        }
+        assert_eq!(patched, 2);
+        let (p, inp) = make_s4("huge-unpacked", &[], &fake_huge);
+        assert!(lib.install_with_assets(&p, &[inp]).unwrap_err().to_string().contains("4 GiB"));
+
+        // Combined entries > 20,000 rejected before extraction.
+        let mut names_storage: Vec<String> = (0..19_998).map(|i| format!("f/{i}")).collect();
+        let mut gzla_files: Vec<(&str, &[u8], u32)> = vec![(ASSET_META, &meta, 0o100644)];
+        for n in &names_storage {
+            gzla_files.push((n.as_str(), b"", 0o100644));
+        }
+        let gzla_many = make_archive_with_sums(&gzla_files);
+        names_storage.clear();
+        let (p, inp) = make_s4("too-many", &[], &gzla_many);
+        assert!(lib.install_with_assets(&p, &[inp]).unwrap_err().to_string().contains("20000"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema4_asset_provided_payload_and_rootfs() {
+        let dir = temp("s4-fs-images");
+        let lib = Library::new(dir.join("prefix"));
+        let target = device_target();
+
+        // 1. Runner app whose SquashFS `payload` lives in a root-mounted `.gzla` (`mount: ""`).
+        let payload_id = "dev.example.asset-payload";
+        let (payload_gzla, payload_bytes) = make_gzla(
+            &dir,
+            &asset_file(payload_id, "data"),
+            payload_id,
+            "data",
+            None,
+            &[("game.sqfs", b"hsqs-fake-payload-v1", 0o100644)],
+        );
+        let make_payload_gzl = |ver: &str, file_name: &str| {
+            let m = serde_json::json!({
+                "schema": 4, "kind": "app", "id": payload_id, "name": "Payload App",
+                "version": ver, "runtime": 1, "target": target, "tier": "lite",
+                "runner": "github.com/gizlet/love", "payload": "game.sqfs", "entry": "main.lua",
+                "assets": [{ "name": "data", "mount": "", "size": payload_bytes.len(), "sha256": sum(&payload_bytes) }]
+            })
+            .to_string();
+            let path = dir.join(file_name);
+            fs::write(&path, make_archive_with_sums(&[(MANIFEST, m.as_bytes(), 0o100644)])).unwrap();
+            path
+        };
+        let gzl_v1 = make_payload_gzl("1.0.0", "payload-v1.gzl");
+        let app_v1 = lib
+            .install_with_assets(
+                &gzl_v1,
+                &[AssetInput {
+                    name: "data".into(),
+                    mount: "".into(),
+                    size: payload_bytes.len() as u64,
+                    sha256: sum(&payload_bytes),
+                    source: AssetSource::File(payload_gzla.clone()),
+                }],
+            )
+            .unwrap();
+        assert_eq!(fs::read(app_v1.dir.join("game.sqfs")).unwrap(), b"hsqs-fake-payload-v1");
+
+        // Code-only update reusing the asset-provided payload succeeds too.
+        let gzl_v2 = make_payload_gzl("1.1.0", "payload-v2.gzl");
+        let app_v2 = lib
+            .install_with_assets(
+                &gzl_v2,
+                &[AssetInput {
+                    name: "data".into(),
+                    mount: "".into(),
+                    size: payload_bytes.len() as u64,
+                    sha256: sum(&payload_bytes),
+                    source: AssetSource::Reuse,
+                }],
+            )
+            .unwrap();
+        assert_eq!(app_v2.manifest.version, "1.1.0");
+        assert_eq!(fs::read(app_v2.dir.join("game.sqfs")).unwrap(), b"hsqs-fake-payload-v1");
+
+        // 2. App whose `rootfs` image lives in a mounted `.gzla`.
+        let rootfs_id = "dev.example.asset-rootfs";
+        let (rootfs_gzla, rootfs_bytes) = make_gzla(
+            &dir,
+            &asset_file(rootfs_id, "img"),
+            rootfs_id,
+            "img",
+            Some("images"),
+            &[("root.sqfs", b"hsqs-fake-rootfs", 0o100644)],
+        );
+        let rootfs_manifest = serde_json::json!({
+            "schema": 4, "kind": "app", "id": rootfs_id, "name": "Rootfs App",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "entry": "bin/app", "rootfs": "images/root.sqfs",
+            "assets": [{ "name": "img", "mount": "images", "size": rootfs_bytes.len(), "sha256": sum(&rootfs_bytes) }]
+        })
+        .to_string();
+        let rootfs_gzl = dir.join("rootfs-v1.gzl");
+        fs::write(
+            &rootfs_gzl,
+            make_archive_with_sums(&[(MANIFEST, rootfs_manifest.as_bytes(), 0o100644), ("bin/app", b"#!/bin/sh\n", 0o100755)]),
+        )
+        .unwrap();
+        let rootfs_app = lib
+            .install_with_assets(
+                &rootfs_gzl,
+                &[AssetInput {
+                    name: "img".into(),
+                    mount: "images".into(),
+                    size: rootfs_bytes.len() as u64,
+                    sha256: sum(&rootfs_bytes),
+                    source: AssetSource::File(rootfs_gzla),
+                }],
+            )
+            .unwrap();
+        assert_eq!(fs::read(rootfs_app.dir.join("images/root.sqfs")).unwrap(), b"hsqs-fake-rootfs");
+
+        // 3. Declared `payload` missing from both `.gzl` and `.gzla` is still rejected.
+        let missing_manifest = serde_json::json!({
+            "schema": 4, "kind": "app", "id": payload_id, "name": "Payload App",
+            "version": "1.2.0", "runtime": 1, "target": target, "tier": "lite",
+            "runner": "github.com/gizlet/love", "payload": "missing.sqfs", "entry": "main.lua",
+            "assets": [{ "name": "data", "mount": "", "size": payload_bytes.len(), "sha256": sum(&payload_bytes) }]
+        })
+        .to_string();
+        let missing_gzl = dir.join("payload-missing.gzl");
+        fs::write(&missing_gzl, make_archive_with_sums(&[(MANIFEST, missing_manifest.as_bytes(), 0o100644)])).unwrap();
+        let err = lib
+            .install_with_assets(
+                &missing_gzl,
+                &[AssetInput {
+                    name: "data".into(),
+                    mount: "".into(),
+                    size: payload_bytes.len() as u64,
+                    sha256: sum(&payload_bytes),
+                    source: AssetSource::File(payload_gzla),
+                }],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("missing.sqfs"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema4_reuse_preserves_empty_dirs_and_matches_fresh_install() {
+        let dir = temp("s4-empty-dirs");
+        let lib_reuse = Library::new(dir.join("reuse"));
+        let lib_fresh = Library::new(dir.join("fresh"));
+        let target = device_target();
+        let id = "dev.example.empty-dirs";
+
+        let (gzla_path, gzla_bytes) = make_gzla(
+            &dir,
+            &asset_file(id, "common"),
+            id,
+            "common",
+            Some("assets"),
+            &[
+                ("plugins/", b"", 0o040755),
+                ("plugins/optional/", b"", 0o040755),
+                ("empty_root/", b"", 0o040755),
+                ("data/core.bin", b"core-asset-bytes", 0o100644),
+            ],
+        );
+
+        let make_gzl = |ver: &str, file_name: &str, extra: &[(&str, &[u8], u32)]| {
+            let m = serde_json::json!({
+                "schema": 4, "kind": "app", "id": id, "name": "Empty Dirs",
+                "version": ver, "runtime": 1, "target": target, "tier": "lite",
+                "entry": "bin/app",
+                "assets": [{ "name": "common", "mount": "assets", "size": gzla_bytes.len(), "sha256": sum(&gzla_bytes) }]
+            })
+            .to_string();
+            let script = format!("#!/bin/sh\necho {ver}\n");
+            let mut files = vec![
+                (MANIFEST, m.as_bytes(), 0o100644),
+                ("bin/app", script.as_bytes(), 0o100755),
+            ];
+            files.extend_from_slice(extra);
+            let path = dir.join(file_name);
+            fs::write(&path, make_archive_with_sums(&files)).unwrap();
+            path
+        };
+
+        let gzl_v1 = make_gzl("1.0.0", "v1.gzl", &[]);
+        let gzl_v2 = make_gzl("2.0.0", "v2.gzl", &[]);
+
+        let fresh_asset = AssetInput {
+            name: "common".into(),
+            mount: "assets".into(),
+            size: gzla_bytes.len() as u64,
+            sha256: sum(&gzla_bytes),
+            source: AssetSource::File(gzla_path.clone()),
+        };
+        let reuse_asset = AssetInput {
+            name: "common".into(),
+            mount: "assets".into(),
+            size: gzla_bytes.len() as u64,
+            sha256: sum(&gzla_bytes),
+            source: AssetSource::Reuse,
+        };
+
+        // Install v1 fresh in `lib_reuse`, then update to v2 via Reuse.
+        lib_reuse.install_with_assets(&gzl_v1, std::slice::from_ref(&fresh_asset)).unwrap();
+        let reused_v2 = lib_reuse.install_with_assets(&gzl_v2, std::slice::from_ref(&reuse_asset)).unwrap();
+
+        // Install v2 completely fresh in `lib_fresh`.
+        let fresh_v2 = lib_fresh.install_with_assets(&gzl_v2, std::slice::from_ref(&fresh_asset)).unwrap();
+
+        fn snapshot_tree(root: &Path, cur: &Path, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
+            for entry in fs::read_dir(cur).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                let meta = fs::symlink_metadata(&path).unwrap();
+                if meta.file_type().is_dir() {
+                    out.insert(rel, None);
+                    snapshot_tree(root, &path, out);
+                } else {
+                    out.insert(rel, Some(fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut snap_reuse = BTreeMap::new();
+        let mut snap_fresh = BTreeMap::new();
+        snapshot_tree(&reused_v2.dir, &reused_v2.dir, &mut snap_reuse);
+        snapshot_tree(&fresh_v2.dir, &fresh_v2.dir, &mut snap_fresh);
+        assert_eq!(snap_reuse, snap_fresh, "reused install tree must match fresh install identically");
+        assert!(reused_v2.dir.join("assets/plugins/optional").is_dir());
+        assert!(reused_v2.dir.join("assets/empty_root").is_dir());
+
+        // Collision check during reuse: a code update placing a regular file at a preserved empty dir fails.
+        let gzl_collide = make_gzl("3.0.0", "v3-collide.gzl", &[("assets/plugins/optional", b"clash", 0o100644)]);
+        let err = lib_reuse.install_with_assets(&gzl_collide, std::slice::from_ref(&reuse_asset)).unwrap_err();
+        assert!(matches!(err, InstallError::Message(_)), "expected collision Message error, got {err:?}");
+        assert!(err.to_string().contains("collides"), "unexpected error: {err}");
+
+        // Deleting an empty dir on disk invalidates reuse (triggers fallback re-download in Store).
+        fs::remove_dir(reused_v2.dir.join("assets/plugins/optional")).unwrap();
+        assert!(!lib_reuse.can_reuse_asset(id, Kind::App, "common", "assets", gzla_bytes.len() as u64, &sum(&gzla_bytes)));
+        let err = lib_reuse.install_with_assets(&gzl_v2, std::slice::from_ref(&reuse_asset)).unwrap_err();
+        assert!(matches!(err, InstallError::ReuseInvalid { ref name, .. } if name == "common"), "expected ReuseInvalid, got {err:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

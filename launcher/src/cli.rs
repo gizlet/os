@@ -12,8 +12,9 @@ use std::path::Path;
 const USAGE: &str = "\
 usage: gizlet <command>
 
-  install FILE.gzl       install or update an app or a service for every
-                         profile
+  install FILE.gzl [ASSET.gzla ...]
+                         install or update an app or a service for every
+                         profile (sibling .gzla packs are also auto-discovered)
   uninstall ID           remove an app, or stop and remove a service; every
                          profile keeps its data of it
   list                   list installed apps
@@ -235,9 +236,7 @@ pub fn main(args: &[String]) -> i32 {
             }
             Ok(())
         }
-        ("install", [file]) => install(&library, Path::new(file), None),
-        ("install", [a, b]) if b == "--dev" => install(&library, Path::new(a), Some(store::Channel::Dev)),
-        ("install", [a, b]) if a == "--dev" => install(&library, Path::new(b), Some(store::Channel::Dev)),
+        ("install", rest) if !rest.is_empty() => install_args(&library, rest),
         ("uninstall" | "remove", [id]) => uninstall(&library, id),
         ("list", []) => {
             list(&library);
@@ -450,12 +449,41 @@ fn remote(library: &Library, args: &[String]) -> Result<(), String> {
     }
 }
 
-fn install(library: &Library, file: &Path, channel: Option<store::Channel>) -> Result<(), String> {
+fn install_args(library: &Library, args: &[String]) -> Result<(), String> {
+    let mut gzl: Option<&Path> = None;
+    let mut assets: Vec<std::path::PathBuf> = Vec::new();
+    let mut channel: Option<store::Channel> = None;
+    for arg in args {
+        if arg == "--dev" {
+            channel = Some(store::Channel::Dev);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(format!("wrong arguments for install\n{USAGE}"));
+        }
+        let path = Path::new(arg);
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gzla")) {
+            assets.push(path.to_path_buf());
+        } else if gzl.is_none() {
+            gzl = Some(path);
+        } else {
+            return Err(format!("wrong arguments for install\n{USAGE}"));
+        }
+    }
+    let Some(file) = gzl else {
+        return Err(format!("wrong arguments for install\n{USAGE}"));
+    };
+    install(library, file, &assets, channel)
+}
+
+fn install(library: &Library, file: &Path, assets: &[std::path::PathBuf], channel: Option<store::Channel>) -> Result<(), String> {
     if file.extension().is_none_or(|e| e != "gzl") {
         return Err(format!("{} is not a .gzl package", file.display()));
     }
     // A file replaces what the Store installed; the Store no longer updates it.
-    let app = Store::new(library).install_file_with_channel(library, file, channel).map_err(|e| e.to_string())?;
+    let app = Store::new(library)
+        .install_file_with_assets(library, file, assets, channel)
+        .map_err(|e| e.to_string())?;
     let m = &app.manifest;
     if m.kind() == Kind::Service {
         let service = library.service(&m.id)?;
@@ -645,7 +673,7 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
                 }
             }
             if let Some(p) = detail.package_here() {
-                println!("package: {} ({} bytes)", p.file, p.size.unwrap_or(0));
+                println!("package: {} ({} bytes)", p.file, p.total_size().unwrap_or(0));
             } else {
                 println!("no package for {} ({})", apps::device_target(), apps::device_tier());
             }
@@ -668,7 +696,7 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
             }
             let local_path = Path::new(link);
             if local_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gzl")) && local_path.exists() {
-                return install(library, local_path, channel);
+                return install(library, local_path, &[], channel);
             }
             let repo = store.resolve(link).map_err(fail)?;
             let app = store.install(library, &repo, channel, &mut progress()).map_err(fail)?;

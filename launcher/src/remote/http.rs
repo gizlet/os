@@ -1187,23 +1187,14 @@ impl Server {
         Ok(Path::new("/").join(parts.join("/")))
     }
 
-    /// Deletes `file` if it was uploaded only to be installed, with the
-    /// folder of its own the page put it in.
+    /// Deletes `file` (and any companion `.gzla` archives beside it) if it was uploaded only
+    /// to be installed, with the folder of its own the page put it in.
     fn used(&self, file: &Path) {
-        let uploads = super::uploads_dir(&self.prefix);
-        let Ok(inside) = file.strip_prefix(&uploads) else { return };
-        match inside.components().count() {
-            1 => {
-                let _ = std::fs::remove_file(file);
-            }
-            2 => {
-                let _ = std::fs::remove_file(file);
-                if let Some(folder) = file.parent() {
-                    let _ = std::fs::remove_dir(folder);
-                }
-            }
-            _ => {}
-        }
+        clean_used_upload(&super::uploads_dir(&self.prefix), file, &[]);
+    }
+
+    fn used_with_companions(&self, file: &Path, companions: &[PathBuf]) {
+        clean_used_upload(&super::uploads_dir(&self.prefix), file, companions);
     }
 
     /// Reads `{"path": "/...", "origin": {...}}`: a package on the handheld to install, which
@@ -1232,8 +1223,9 @@ impl Server {
         let result = blocking(move || {
             let _busy = server.awake.hold();
             let _job = server.jobs.lock().unwrap();
+            let companions = companion_assets(&file);
             let result = programs::install(&server.library(), &file, origin.as_ref());
-            server.used(&file);
+            server.used_with_companions(&file, &companions);
             Ok(result)
         }).await;
         match result {
@@ -1538,6 +1530,46 @@ fn form(pairs: &[(&str, &str)]) -> String {
 
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+/// Returns regular companion `.gzla` files declared by a Schema 4 `.gzl` manifest in the same folder.
+fn companion_assets(file: &Path) -> Vec<PathBuf> {
+    let Some(parent) = file.parent() else { return Vec::new() };
+    let Ok(manifest) = crate::apps::package_manifest(file) else { return Vec::new() };
+    if manifest.schema() != 4 {
+        return Vec::new();
+    }
+    manifest
+        .assets
+        .iter()
+        .map(|asset| parent.join(crate::apps::asset_file(&manifest.id, &asset.name)))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()))
+        .collect()
+}
+
+/// Removes `file` (and any companion `.gzla` files beside it) when `file` lives inside `uploads`
+/// (either directly or in a per-upload job folder), then removes the empty job folder.
+fn clean_used_upload(uploads: &Path, file: &Path, companions: &[PathBuf]) {
+    let Ok(inside) = file.strip_prefix(uploads) else { return };
+    let depth = inside.components().count();
+    if !matches!(depth, 1 | 2) {
+        return;
+    }
+    let _ = std::fs::remove_file(file);
+    let parent = file.parent();
+    for companion in companions {
+        if companion.parent() == parent
+            && companion.strip_prefix(uploads).is_ok_and(|p| p.components().count() == depth)
+            && std::fs::symlink_metadata(companion).is_ok_and(|meta| meta.file_type().is_file())
+        {
+            let _ = std::fs::remove_file(companion);
+        }
+    }
+    if depth == 2 {
+        if let Some(folder) = parent {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
 }
 
 fn refused(why: Refused) -> Response<Body> {
@@ -1998,5 +2030,45 @@ mod tests {
         assert_eq!(host_without_port("gizlet-a1b2.local"), "gizlet-a1b2.local");
         assert_eq!(form(&[("r", "http://10.0.8.23"), ("n", "a_b-c")]), "r=http%3A%2F%2F10.0.8.23&n=a_b-c");
         assert_eq!(escape("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
+    }
+
+    #[test]
+    fn clean_used_upload_removes_staged_companions_and_keeps_user_files() {
+        let root = std::env::temp_dir().join(format!("gizlet-remote-clean-companions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let uploads = root.join("device/remote-uploads");
+        let job = uploads.join("job123");
+        let home = root.join("home");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Job-folder upload: removes .gzl, companion .gzla, and the now-empty job folder.
+        let job_gzl = job.join("app.gzl");
+        let job_gzla = job.join("dev.example.app-assets-common.gzla");
+        std::fs::write(&job_gzl, b"gzl").unwrap();
+        std::fs::write(&job_gzla, b"gzla").unwrap();
+        clean_used_upload(&uploads, &job_gzl, std::slice::from_ref(&job_gzla));
+        assert!(!job_gzl.exists() && !job_gzla.exists() && !job.exists());
+
+        // Flat upload in uploads/: removes .gzl and its companion, leaves unrelated uploads intact.
+        let flat_gzl = uploads.join("app.gzl");
+        let flat_gzla = uploads.join("dev.example.app-assets-common.gzla");
+        let unrelated = uploads.join("other.gzla");
+        std::fs::write(&flat_gzl, b"gzl").unwrap();
+        std::fs::write(&flat_gzla, b"gzla").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+        clean_used_upload(&uploads, &flat_gzl, std::slice::from_ref(&flat_gzla));
+        assert!(!flat_gzl.exists() && !flat_gzla.exists());
+        assert!(unrelated.exists());
+
+        // Ordinary user folder: preserves both .gzl and companion .gzla.
+        let user_gzl = home.join("app.gzl");
+        let user_gzla = home.join("dev.example.app-assets-common.gzla");
+        std::fs::write(&user_gzl, b"gzl").unwrap();
+        std::fs::write(&user_gzla, b"gzla").unwrap();
+        clean_used_upload(&uploads, &user_gzl, std::slice::from_ref(&user_gzla));
+        assert!(user_gzl.exists() && user_gzla.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

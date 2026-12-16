@@ -2836,7 +2836,7 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
                      "console.log(i.schema, i.inbox, i.tier, i.targets.join(\",\"), i.system_channel, typeof i.model, typeof i.updated, "
                      "i.unprivileged, Object.keys(i).length)'; "
                      "gizlet inbox status",
-            b"644", b"1 1 lite aarch64-unknown-linux-gnu,aarch64-unknown-linux-musl stable string string true 11", b"no changes waiting")
+            b"644", b"1 2 lite aarch64-unknown-linux-gnu,aarch64-unknown-linux-musl stable string string true 11", b"no changes waiting")
         console.stop()
 
     # The computer: uninstall one app, install a Store app (starred) and a service from a

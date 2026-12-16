@@ -45,7 +45,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The highest `plan.json` schema this handheld applies; `device/info.json` says so as `inbox`.
-pub const SCHEMA: u64 = 1;
+pub const SCHEMA: u64 = 2;
+const RESULTS_SCHEMA: u64 = 1;
 pub const PLAN: &str = "plan.json";
 pub const RESULTS: &str = "results.json";
 const PLAN_LIMIT: u64 = 1 << 20;
@@ -139,6 +140,19 @@ impl Code {
     }
 }
 
+/// One companion `.gzla` asset pack for an inbox [`Install`] (plan schema 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboxAsset {
+    pub name: String,
+    pub mount: String,
+    pub size: u64,
+    pub sha256: String,
+    /// Companion `.gzla` filename directly inside `device/inbox/`, if staged.
+    pub file: Option<String>,
+    /// Reuse the matching installed asset on the handheld via hard-link verification.
+    pub reuse: bool,
+}
+
 /// A package to install from the inbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Install {
@@ -152,6 +166,8 @@ pub struct Install {
     pub source: Option<Source>,
     /// The plan's `favorite`, which earlier versions starred on Home. Accepted, and ignored.
     pub favorite: bool,
+    /// Companion Schema 4 `.gzla` asset packs (plan schema 2).
+    pub assets: Vec<InboxAsset>,
 }
 
 /// Where a Store package comes from.
@@ -192,12 +208,30 @@ impl Change {
         }
     }
 
-    /// The inbox entry it needs: a package or a system update's folder.
+    /// The primary inbox entry it needs: a package or a system update's folder.
     pub fn entry(&self) -> Option<&str> {
         match self {
             Change::Install(install) => Some(&install.file),
             Change::System { dir, .. } => Some(dir),
             _ => None,
+        }
+    }
+
+    /// Every inbox entry this change needs: its `.gzl`, any staged `.gzla` packs, or its system update folder.
+    pub fn entries(&self) -> Vec<&str> {
+        match self {
+            Change::Install(install) => {
+                let mut out = Vec::with_capacity(1 + install.assets.len());
+                out.push(install.file.as_str());
+                for asset in &install.assets {
+                    if let Some(file) = asset.file.as_deref() {
+                        out.push(file);
+                    }
+                }
+                out
+            }
+            Change::System { dir, .. } => vec![dir.as_str()],
+            _ => Vec::new(),
         }
     }
 
@@ -256,7 +290,7 @@ pub struct Results {
 
 impl Results {
     fn new(plan: &Plan) -> Results {
-        Results { schema: SCHEMA, plan: plan.id.clone(), from: plan.from.clone(), started: now(), finished: None, results: Vec::new() }
+        Results { schema: RESULTS_SCHEMA, plan: plan.id.clone(), from: plan.from.clone(), started: now(), finished: None, results: Vec::new() }
     }
 
     pub fn count(&self, status: Status) -> usize {
@@ -420,7 +454,7 @@ pub fn parse_plan(bytes: &[u8]) -> Pending {
         id: id.into(),
         from: text(object, "from").unwrap_or_default().into(),
         created: text(object, "created").map(str::to_owned),
-        changes: changes.iter().map(parse_change).collect(),
+        changes: changes.iter().map(|change| parse_change(change, schema)).collect(),
     })
 }
 
@@ -453,7 +487,7 @@ fn parse_kind(object: &Map<String, Value>) -> Result<Kind, String> {
     }
 }
 
-fn parse_change(value: &Value) -> Change {
+fn parse_change(value: &Value, plan_schema: u64) -> Change {
     let Some(object) = value.as_object() else {
         return Change::Invalid { op: String::new(), id: None, message: "a change is not a JSON object".into() };
     };
@@ -461,7 +495,7 @@ fn parse_change(value: &Value) -> Change {
     let id = text(object, "id").map(str::to_owned);
     let parsed = match op {
         "uninstall" => parse_uninstall(object),
-        "install" => parse_install(object),
+        "install" => parse_install(object, plan_schema),
         "system" => parse_system(object),
         "" => Err("the change names no op".into()),
         other => Err(format!("this Gizlet OS cannot {other:?}")),
@@ -481,7 +515,7 @@ fn parse_uninstall(object: &Map<String, Value>) -> Result<Change, String> {
     Ok(Change::Uninstall { id: parse_id(object)?, kind: parse_kind(object)? })
 }
 
-fn parse_install(object: &Map<String, Value>) -> Result<Change, String> {
+fn parse_install(object: &Map<String, Value>, plan_schema: u64) -> Result<Change, String> {
     let id = parse_id(object)?;
     let kind = parse_kind(object)?;
     let file = text(object, "file").ok_or("the change names no file")?;
@@ -507,7 +541,77 @@ fn parse_install(object: &Map<String, Value>) -> Result<Change, String> {
         }
         _ => return Err("repo, repository_id and channel come together".into()),
     };
-    Ok(Change::Install(Install { file: file.into(), id, version: version.into(), kind, size, sha256: sha256.into(), source, favorite }))
+    let assets = parse_install_assets(object, kind, plan_schema)?;
+    Ok(Change::Install(Install { file: file.into(), id, version: version.into(), kind, size, sha256: sha256.into(), source, favorite, assets }))
+}
+
+fn parse_install_assets(object: &Map<String, Value>, kind: Kind, plan_schema: u64) -> Result<Vec<InboxAsset>, String> {
+    let raw = match object.get("assets") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(arr)) => arr,
+        Some(_) => return Err("assets must be an array".into()),
+    };
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if plan_schema < 2 {
+        return Err("install assets require plan schema 2".into());
+    }
+    if kind == Kind::Runtime {
+        return Err("runtime packages cannot declare assets".into());
+    }
+    if raw.len() > apps::MAX_ASSETS {
+        return Err(format!("install may list at most {} assets", apps::MAX_ASSETS));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some(obj) = item.as_object() else {
+            return Err("each install asset must be a JSON object".into());
+        };
+        let Some(name) = text(obj, "name").filter(|n| apps::is_valid_asset_name(n)) else {
+            return Err("install asset has no valid name".into());
+        };
+        if !seen.insert(name) {
+            return Err(format!("install lists asset {name:?} twice"));
+        }
+        let mount = match obj.get("mount") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(m)) if apps::is_valid_asset_mount(m) => m.clone(),
+            _ => return Err(format!("asset {name:?} has an invalid mount")),
+        };
+        let size = obj
+            .get("size")
+            .and_then(Value::as_u64)
+            .filter(|&s| (1..=apps::MAX_ASSET_PACK_BYTES).contains(&s))
+            .ok_or_else(|| format!("asset {name:?} has no valid size"))?;
+        let sha256 = text(obj, "sha256")
+            .filter(|sum| is_sha256(sum))
+            .ok_or_else(|| format!("asset {name:?} has no valid sha256"))?;
+        let reuse = match obj.get("reuse") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(format!("asset {name:?}: reuse is not true or false")),
+        };
+        let file = match obj.get("file") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(f)) if plain_name(f) && f.ends_with(".gzla") => Some(f.clone()),
+            Some(Value::String(f)) => return Err(format!("{f:?} is not an asset pack's name in the inbox")),
+            Some(_) => return Err(format!("asset {name:?}: file is not a string")),
+        };
+        if !reuse && file.is_none() {
+            return Err(format!("asset {name:?} requires file unless reuse is true"));
+        }
+        out.push(InboxAsset {
+            name: name.into(),
+            mount,
+            size,
+            sha256: sha256.into(),
+            file,
+            reuse,
+        });
+    }
+    Ok(out)
 }
 
 fn parse_system(object: &Map<String, Value>) -> Result<Change, String> {
@@ -705,7 +809,7 @@ impl Applier<'_> {
             .unwrap_or_else(|| Results::new(plan));
         let pending: Vec<&str> = plan.changes.iter().enumerate()
             .filter(|(i, _)| results.results.get(*i).is_none_or(|outcome| outcome.status == Status::Deferred))
-            .filter_map(|(_, change)| change.entry())
+            .flat_map(|(_, change)| change.entries())
             .collect();
         clean(&self.dir, &pending);
         let boot = runtime_dir(&self.prefix);
@@ -742,8 +846,15 @@ impl Applier<'_> {
             }
             write_results(&self.dir, &results)?;
             if status != Status::Deferred {
-                if let Some(entry) = change.entry() {
-                    remove_entry(&self.dir.join(entry));
+                for entry in change.entries() {
+                    let still_needed = plan.changes.iter().enumerate().any(|(j, other)| {
+                        j != i
+                            && results.results.get(j).is_none_or(|outcome| outcome.status == Status::Deferred)
+                            && other.entries().contains(&entry)
+                    });
+                    if !still_needed {
+                        remove_entry(&self.dir.join(entry));
+                    }
                 }
             }
         }
@@ -841,6 +952,98 @@ impl Applier<'_> {
         if self.library.in_use(id) {
             return Err(Failure::deferred(Code::Running, format!("{id} is in use")));
         }
+        if manifest.schema() == 4 {
+            if install.assets.len() != manifest.assets.len() {
+                return Err(Failure::rejected(
+                    Code::Invalid,
+                    format!("{id} declares {} assets, but the plan lists {}", manifest.assets.len(), install.assets.len()),
+                ));
+            }
+            for declared in &manifest.assets {
+                let Some(planned) = install.assets.iter().find(|a| a.name == declared.name) else {
+                    return Err(Failure::rejected(
+                        Code::Invalid,
+                        format!("plan is missing asset {:?} declared by manifest.json", declared.name),
+                    ));
+                };
+                if declared.mount != planned.mount
+                    || declared.size != planned.size
+                    || declared.sha256 != planned.sha256
+                {
+                    return Err(Failure::rejected(
+                        Code::Invalid,
+                        format!("plan asset {:?} does not match manifest.json", planned.name),
+                    ));
+                }
+            }
+        } else if !install.assets.is_empty() {
+            return Err(Failure::rejected(Code::Invalid, "assets are only valid for schema 4 packages"));
+        }
+
+        let mut asset_inputs = Vec::with_capacity(install.assets.len());
+        let current_origin = (manifest.schema() == 4).then(|| self.store.origin(id)).flatten();
+        for asset in &install.assets {
+            let verified_file = if let Some(file_name) = &asset.file {
+                let asset_path = self.dir.join(file_name);
+                let meta = match fs::symlink_metadata(&asset_path) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        return Err(Failure::rejected(Code::Missing, format!("{file_name} is not in the inbox")));
+                    }
+                    Err(e) => return Err(Failure::rejected(Code::Failed, format!("{file_name}: {e}"))),
+                };
+                if !meta.is_file() {
+                    return Err(Failure::rejected(Code::Invalid, format!("{file_name} is not a file")));
+                }
+                if meta.len() != asset.size {
+                    return Err(Failure::rejected(
+                        Code::Checksum,
+                        format!("{file_name} has {} bytes, not {}", meta.len(), asset.size),
+                    ));
+                }
+                match sha256_file(&asset_path) {
+                    Ok(sum) if sum == asset.sha256 => {}
+                    Ok(_) => return Err(Failure::rejected(Code::Checksum, format!("{file_name} does not match its SHA-256"))),
+                    Err(e) => return Err(Failure::rejected(Code::Failed, format!("{file_name}: {e}"))),
+                }
+                Some(asset_path)
+            } else {
+                None
+            };
+            let source_kind = if asset.reuse {
+                if let Some(fallback) = verified_file {
+                    let origin_ok = current_origin.as_ref().is_none_or(|o| {
+                        o.assets.as_deref().is_some_and(|list| {
+                            list.iter().any(|a| {
+                                a.name == asset.name
+                                    && a.mount == asset.mount
+                                    && a.size == asset.size
+                                    && a.sha256 == asset.sha256
+                            })
+                        })
+                    });
+                    if origin_ok
+                        && self.library.can_reuse_asset(id, install.kind, &asset.name, &asset.mount, asset.size, &asset.sha256)
+                    {
+                        apps::AssetSource::Reuse
+                    } else {
+                        apps::AssetSource::File(fallback)
+                    }
+                } else {
+                    apps::AssetSource::Reuse
+                }
+            } else {
+                apps::AssetSource::File(verified_file.expect("validated non-reuse asset has file"))
+            };
+            asset_inputs.push(apps::AssetInput {
+                name: asset.name.clone(),
+                mount: asset.mount.clone(),
+                size: asset.size,
+                sha256: asset.sha256.clone(),
+                source: source_kind,
+            });
+        }
+
         let source = install.source.as_ref().map(|source| LocalSource {
             repo: &source.repo,
             repository_id: source.repository_id,
@@ -848,7 +1051,9 @@ impl Applier<'_> {
             sha256: &install.sha256,
             channel: source.channel,
         });
-        self.store.install_local(self.library, &path, id, install.kind, source).map_err(|e| classify(&e))?;
+        self.store
+            .install_local_with_assets(self.library, &path, id, install.kind, source, &asset_inputs)
+            .map_err(|e| classify(&e))?;
         let _ = install.favorite;
         Ok(None)
     }
@@ -875,7 +1080,11 @@ fn classify(error: &store::Error) -> Failure {
                 return Failure::deferred(Code::Running, message.clone());
             } else if message.contains("No space left on device") || message.contains("os error 28") {
                 Code::Space
-            } else if message.contains("CHECKSUMS") || message.contains("does not match its checksum") || message.contains("has the wrong size") {
+            } else if message.contains("CHECKSUMS")
+                || message.contains("does not match its checksum")
+                || message.contains("has the wrong size")
+                || message.contains("cannot be reused")
+            {
                 Code::Checksum
             } else if message.contains("is built for") || message.contains("dynamically linked musl") {
                 Code::Target
