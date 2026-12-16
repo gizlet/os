@@ -283,12 +283,10 @@ errors (008).
  
  	return IRQ_HANDLED;
  }
-@@ -954,6 +1015,110 @@
- 			     "low-voltage converge: vbat %d uV, cur %d uA, ocv_est %d uV, soc %d -> %d (target %d)\n",
- 			     charger->volt_avg_uv, charger->cur_avg_ua,
+@@ -956,6 +1017,110 @@
  			     ocv_est_uv, old_soc, new_soc, target_soc);
-+}
-+
+ }
+ 
 +static void rk817_bat_sync_soc(struct rk817_charger *charger, int new_soc)
 +{
 +	int charge_now_adc;
@@ -391,14 +389,15 @@ errors (008).
 +	} else {
 +		charger->full_since = 0;
 +	}
- }
- 
++}
++
  static int
-@@ -1058,6 +1223,31 @@
- 		} else {
+ rk817_read_or_set_full_charge_on_boot(struct rk817_charger *charger,
+ 				struct power_supply_battery_info *bat_info)
+@@ -1059,6 +1224,31 @@
  			dev_info(charger->dev,
  				 "columb counter invalid, keeping saved soc\n");
-+		}
+ 		}
 +
 +		/*
 +		 * Warm-reboot fallback: if the coulomb counter came back below
@@ -423,9 +422,10 @@ errors (008).
 +				charger->soc = ocv_soc * 1000;
 +				rk817_record_battery_nvram_values(charger);
 +			}
- 		}
++		}
  	}
  
+ 	/*
 @@ -1097,8 +1287,7 @@
  	u8 bulk_reg[2];
  
@@ -436,7 +436,7 @@ errors (008).
  
  	/*
  	 * Turn on all ADC functions to measure battery, USB, and sys voltage,
-@@ -1238,25 +1427,9 @@
+@@ -1238,23 +1427,7 @@
  	if (ret < 0)
  		return ret;
  
@@ -448,9 +448,8 @@ errors (008).
 -			  RK817_USB_VLIM_SEL, (0x05 << 4));
 -	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN, RK817_USB_VLIM_EN,
 -			  (0x01 << 7));
-+	rk817_reset_usb_ilim(charger);
- 
- 	/*
+-
+-	/*
 -	 * Set average USB input current limit to 1.5A and enable USB current
 -	 * input limit.
 -	 */
@@ -458,11 +457,10 @@ errors (008).
 -			  RK817_USB_ILIM_SEL, 0x03);
 -	regmap_write_bits(rk808->regmap, RK817_PMIC_CHRG_IN, RK817_USB_ILIM_EN,
 -			  (0x01 << 3));
--
--	/*
++	rk817_reset_usb_ilim(charger);
+ 
+ 	/*
  	 * Shutdown the system voltage in bat_off mode, unless
- 	 * gate-function-disable is set.
- 	 */
 @@ -1277,6 +1450,7 @@
  	rk817_read_props(charger);
  	rk817_bat_ocv_recalibrate(charger);
@@ -490,10 +488,16 @@ errors (008).
  	charger->bat_ps = devm_power_supply_register(&pdev->dev,
  						     &rk817_bat_desc, &pscfg);
  	if (IS_ERR(charger->bat_ps))
-@@ -1446,6 +1632,24 @@
+@@ -1446,10 +1632,29 @@
  	if (ret)
  		return ret;
  
++	/* Initialize and arm autocancel before dc_det IRQ can queue work. */
+ 	ret = devm_delayed_work_autocancel(&pdev->dev, &charger->work,
+ 					   rk817_charging_monitor);
+ 	if (ret)
+ 		return ret;
++
 +	if (charger->dc_det_gpio) {
 +		int dc_irq = gpiod_to_irq(charger->dc_det_gpio);
 +
@@ -511,11 +515,10 @@ errors (008).
 +					 ret);
 +		}
 +	}
-+
- 	ret = devm_delayed_work_autocancel(&pdev->dev, &charger->work,
- 					   rk817_charging_monitor);
- 	if (ret)
-@@ -1468,14 +1672,15 @@
+ 
+ 	/* Force the first update immediately. */
+ 	mod_delayed_work(system_percpu_wq, &charger->work, 0);
+@@ -1468,14 +1673,15 @@
  	struct rk808 *rk808 = charger->rk808;
  	time64_t elapsed = ktime_get_boottime_seconds() - charger->slp_boottime;
  	int expected_uah, moved_uah, charge_uah, credit_uah, tmp;
@@ -534,7 +537,7 @@ errors (008).
  
  	/* Start from what the counter did during sleep, not the pre-sleep soc. */
  	regmap_bulk_read(rk808->regmap, RK817_GAS_GAUGE_Q_PRES_H3,
-@@ -1537,12 +1742,17 @@
+@@ -1537,12 +1743,17 @@
  	cancel_delayed_work_sync(&charger->work);
  
  	charger->low_vol_cnt = 0;
