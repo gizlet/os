@@ -320,7 +320,10 @@ port_cable_connected() {
         default|address|addressed|configured)
             return 0 ;;
         powered|suspended)
-            if port_has_reliable_extcon && extcon_host_cable; then
+            # Without reliable extcon, treat powered/suspended conservatively as
+            # still attached so a USB-suspended computer cannot be back-fed 5 V
+            # on Device -> Host; switch to Disabled (0 V) first to clear UDC.
+            if ! port_has_reliable_extcon || extcon_host_cable; then
                 return 0
             fi
             ;;

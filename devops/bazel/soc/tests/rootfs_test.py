@@ -440,14 +440,41 @@ done
         assert st["ports"][0]["cable_connected"] is True
         assert st["ports"][0]["error"] == "cable_attached"
 
-        # Once unplugged (UDC "suspended"), G80CA Device -> Host succeeds despite extcon=1.
+        # A USB-suspended computer (UDC "suspended") without reliable extcon must
+        # conservatively remain blocked on Device -> Host so a sleeping host PC is
+        # never back-fed 5 V. Switching Device -> Disabled (0 V) clears the gadget
+        # and then Disabled -> Host succeeds despite extcon=1.
         udc_state_file.write_text("suspended\n")
+        res = run_script("set", "port-otg", "host")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert role_file.read_text().strip() == "device"
+        assert gadget_udc.read_text().strip() == "ff300000.usb"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["cable_connected"] is True
+
+        # Unplugging on controllers that drop UDC to "not attached" allows Device -> Host.
+        udc_state_file.write_text("not attached\n")
         assert run_script("set", "port-otg", "host").returncode == 0
         assert role_file.read_text().strip() == "host"
         assert persist_file.read_text().strip() == "disabled"
         st = json.loads(run_script("status").stdout)
         assert st["ports"][0]["mode"] == "host"
         assert st["ports"][0]["error"] is None
+
+        # On a controller without extcon (e.g. Allwinner), a USB-suspended computer
+        # in Device mode is likewise conservatively blocked on Device -> Host until
+        # UDC reports "not attached" (or the port is switched to Disabled first).
+        reset_tree(role_name="5100400.phy-role-switch", udc_name="musb-hdrc.4.auto", udc_state="suspended")
+        write_dt_port("port-bottom", "bottom", ["disabled", "host", "device"], "disabled", ["5100000.usb", "5101000.usb", "5101400.usb"])
+        sunxi_role = root / "sys/class/usb_role/5100400.phy-role-switch/role"
+        sunxi_udc_state = root / "sys/class/udc/musb-hdrc.4.auto/state"
+        assert run_script("set", "port-bottom", "device").returncode == 0
+        res = run_script("set", "port-bottom", "host")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert sunxi_role.read_text().strip() == "device"
+        sunxi_udc_state.write_text("not attached\n")
+        assert run_script("set", "port-bottom", "host").returncode == 0
+        assert sunxi_role.read_text().strip() == "host"
 
         # 4. Dual-port Allwinner (Brick Pro): bottom defaults to disabled, top fixed host.
         reset_tree(role_name="5100400.phy-role-switch", udc_name="musb-hdrc.4.auto", udc_state="configured")
