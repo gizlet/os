@@ -259,8 +259,13 @@ fn signing_in_names_the_device_and_its_downloads() {
     let sent_on = requests("/assets/github.com/fixture/d/");
     assert_eq!(sent_on.iter().map(carries).collect::<Vec<_>>(), [both, (None, None)]);
     assert_eq!(requests("/elsewhere/assets/github.com/fixture/d/").iter().map(carries).collect::<Vec<_>>(), [(None, None)]);
-    // Only downloads carry the session; the API is asked anonymously.
-    assert!(requests("/api/v1/gizlets/").iter().all(|r| !r.headers.contains_key("authorization")));
+    // Only downloads carry the session; Store API calls stay unauthenticated while carrying anonymous X-Gizlet-Device and standardized GizletOS UA.
+    let api_requests = requests("/api/v1/gizlets/");
+    assert!(!api_requests.is_empty());
+    assert!(api_requests.iter().all(|r| !r.headers.contains_key("authorization")));
+    assert!(api_requests.iter().all(|r| r.headers.get("x-gizlet-device") == Some(&id)));
+    assert!(api_requests.iter().all(|r| r.headers.get("user-agent").is_some_and(|ua| ua.starts_with("GizletOS/"))));
+    assert!(on_site.iter().all(|r| r.headers.get("user-agent").is_some_and(|ua| ua.starts_with("GizletOS/"))));
 
     let logout = cli(&dir.0, &origin, &["store", "logout"], &[]);
     assert!(logout.status.success(), "{logout:?}");

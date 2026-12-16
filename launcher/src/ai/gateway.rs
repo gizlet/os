@@ -203,7 +203,7 @@ impl Gateway {
             .no_proxy()
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.read_timeout)
-            .user_agent(concat!("gizlet-ai/", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::http::user_agent())
             .build()
             .map_err(|e| format!("cannot make the HTTP client: {e}"))?;
         Ok(Gateway {
@@ -277,6 +277,9 @@ impl Gateway {
         let path = &request.uri().path()["/v1".len()..];
         let query = request.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
         let mut upstream = self.client.request(route.method(), format!("{site}/api/v1{path}{query}")).bearer_auth(&token);
+        if let Ok(id) = self.store.device_id() {
+            upstream = upstream.header("x-gizlet-device", id);
+        }
         for name in [header::CONTENT_TYPE, header::ACCEPT, header::CONTENT_LENGTH] {
             if let Some(value) = request.headers().get(&name) {
                 upstream = upstream.header(name, value.clone());
