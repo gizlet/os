@@ -7,15 +7,16 @@ if [ -f /run/gizlet-data.ready ]; then
     # prints to /run/gizlet-session.log, which gizlet-late.log includes and
     # Remote Connection shows. Only the first 256 KiB of each run is kept, as a
     # diagnostic of how the entry started: an app that logs for hours must not
-    # fill /run. dd writes each read as it comes, so the log follows the
-    # console while the entry runs; head would hold it back in stdio's blocks,
-    # leaving a quiet session's log empty. The rest of the copy is read and
+    # fill /run. head's output is unbuffered (stdbuf -o0), so each piece
+    # reaches the log as it is printed; through stdio's blocks a quiet
+    # session's log stayed empty. (dd is no help: its count counts reads, so
+    # many small writes ended its copy early.) The rest of the copy is read and
     # dropped, so script never blocks on it.
     log=/run/gizlet-session.log
     fifo=/run/gizlet-session.fifo
     rm -f "$fifo"
     mkfifo -m 0600 "$fifo"
-    { dd bs=4096 count=262144 iflag=count_bytes status=none > "$log"; cat > /dev/null; } < "$fifo" &
+    { stdbuf -o0 head -c 262144 > "$log"; cat > /dev/null; } < "$fifo" &
     keeper=$!
     script -q -f -e -c /usr/lib/gizlet/gizlet-booter "$fifo"
     status=$?

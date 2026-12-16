@@ -3424,10 +3424,11 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         check_runtime_reload(console)
         make_layout_old(console)
         console.command("mkdir /data/device/bin")
-        # The entry also says what the session log holds a moment after it printed: the log
-        # follows the console while the entry runs, not only once it ends.
-        console.command("printf '%s\\n' '#!/bin/sh' 'echo hello-from-card' 'sleep 1' "
-                        "'echo \"session-log: $(grep -c hello-from-card /run/gizlet-session.log)\"' "
+        # The entry also prints 70 lines a moment apart, then says how many of them the session
+        # log holds: every one, while it still runs (not once it ends, nor only the first few).
+        console.command("printf '%s\\n' '#!/bin/sh' 'echo hello-from-card' "
+                        "'for i in $(seq 70); do echo \"hello-line $i\"; sleep 0.01; done' 'sleep 1' "
+                        "'echo \"session-log: $(grep -c hello-line /run/gizlet-session.log)\"' "
                         "> /data/device/bin/hello && chmod 755 /data/device/bin/hello")
         console.command("printf '%s\\n' '[boot]' 'entry=bin/hello' > /data/device/boot.ini")
         console.command("echo persistent-user-file > /home/check")
@@ -3460,7 +3461,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     with boot(private, kernel, root) as console:
         console.expect(b"starting /data/device/bin/hello")
         console.expect(b"\r\nhello-from-card\r\n")
-        console.expect(b"session-log: 1\r\n")
+        console.expect(b"session-log: 70\r\n")
         console.expect(b"boot entry finished with status 0")
         console.expect(PROMPT)
         check_runtime_after_reboot(console)
