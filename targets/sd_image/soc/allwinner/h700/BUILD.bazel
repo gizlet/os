@@ -53,6 +53,8 @@ gizlet_soc_image(
     ],
     boot_inputs = {
         _SOC + "u-boot-sunxi-with-spl.bin": "u-boot-sunxi-with-spl.bin",
+        _SOC + "boot/selection.txt": "selection.txt",
+        _SOC + "boot/boards.json": "boards.json",
     },
     uboot_bin = _SOC + "u-boot-sunxi-with-spl.bin",
     boot_command = _SOC + "boot/boot.cmd",

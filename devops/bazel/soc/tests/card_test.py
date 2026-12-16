@@ -500,6 +500,7 @@ def main():
     if "boards_json" in files:
         manifest = json.loads((work / files["boards_json"]).read_text("utf-8"))
         assert manifest["schema_version"] == 1
+        assert manifest["supports_auto"] is True
         assert manifest["default_dtb"] == config["profiles"][0]["dtb_name"]
         assert [b["dtb"] for b in manifest["boards"]] == [p["dtb_name"] for p in config["profiles"]]
         for entry, profile in zip(manifest["boards"], config["profiles"], strict=True):
