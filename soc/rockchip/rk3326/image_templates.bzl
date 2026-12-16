@@ -79,6 +79,8 @@ def image_templates(profiles, aliases):
 
     branches = []
     for profile in profiles:
+        if not profile.detect:
+            continue
         conditions = [
             "test \"${%s}\" = '%s'" % (key, value)
             for key, value in profile.detect.items()

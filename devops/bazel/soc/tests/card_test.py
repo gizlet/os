@@ -363,9 +363,16 @@ missing=$1; diag_safe=$2; oc_cpu=$3; oc_gpu=$4
     ])
     for profile in profiles:
         oc = profile.get("overclock", {})
+        if profile["detect"]:
+            cases.extend([
+                (profile["detect"], "auto", "", "", profile["dtb"], profile["root"], profile["name"], oc),
+                (profile["detect"], "auto", "", profile["dtb"], fallback["dtb"], fallback["root"], "fallback", fallback.get("overclock", {})),
+            ])
+        else:
+            assert f"setenv gizlet_selection {profile['name']}\n".encode() not in commands, (
+                f"manual-only profile {profile['name']} must not appear in boot.cmd auto-detection"
+            )
         cases.extend([
-            (profile["detect"], "auto", "", "", profile["dtb"], profile["root"], profile["name"], oc),
-            (profile["detect"], "auto", "", profile["dtb"], fallback["dtb"], fallback["root"], "fallback", fallback.get("overclock", {})),
             ({"hwrev": "v00"}, "manual", profile["dtb_name"], "",
              profile["dtb"], profile["root"], "manual-" + profile["dtb_name"], oc),
             ({"hwrev": "v00"}, "manual", profile["dtb_name"], profile["dtb"],
@@ -398,17 +405,23 @@ missing=$1; diag_safe=$2; oc_cpu=$3; oc_gpu=$4
     # Opt-in overclock flags enable only the selected domain(s) and keep custom DTBs untouched.
     for profile in profiles:
         oc = profile.get("overclock", {})
+        if profile["detect"]:
+            env = dict(profile["detect"])
+            exp_selection = profile["name"]
+        else:
+            env = {"hwrev": "v00", "TEST_SELECT_MODE": "manual", "TEST_SELECT_FILE": profile["dtb_name"]}
+            exp_selection = "manual-" + profile["dtb_name"]
         for oc_cpu, oc_gpu in ((True, False), (False, True), (True, True)):
             result = subprocess.run(
                 ["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "0",
                  "1" if oc_cpu else "0", "1" if oc_gpu else "0"],
-                cwd=work, env=dict(profile["detect"]), check=True, capture_output=True, text=True,
+                cwd=work, env=env, check=True, capture_output=True, text=True,
             )
             assert result.stdout.splitlines() == [
                 "save-emmc",
                 f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {profile['dtb']}",
                 *expected_oc_fdt(oc, oc_cpu=oc_cpu, oc_gpu=oc_gpu),
-                f"boot {profile['name']} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={profile['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
+                f"boot {exp_selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={profile['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
             ], (profile["name"], oc_cpu, oc_gpu, result.stdout)
     custom_oc = subprocess.run(
         ["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "0", "1", "1"],
