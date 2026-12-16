@@ -322,11 +322,11 @@ done
         assert st["ports"][0]["configured_mode"] == "device"
         assert st["ports"][0]["error"] == "wifi_quiesce_failed"
 
-        # Switch to host and back to disabled cleanly.
+        # Switch to host (session-only, persists disabled so cold boot stays 0 V) and back to disabled.
         v30_fail_flag.unlink()
         assert run_script("set", "port-otg", "host").returncode == 0
         assert v30_mode.read_text().strip() == "host" and role_file.read_text().strip() == "host"
-        assert persist_file.read_text().strip() == "host"
+        assert persist_file.read_text().strip() == "disabled"
         assert run_script("set", "port-otg", "disabled").returncode == 0
         assert v30_mode.read_text().strip() == "disabled" and role_file.read_text().strip() == "host"
 
@@ -346,9 +346,10 @@ done
         assert run_script("set", "port-otg", "disabled").returncode == 0
         assert max2_mode.read_text().strip() == "disabled" and role_file.read_text().strip() == "host"
 
-        # 3. Plain board (G80CA / V12 / V20): defaults to disabled ("none"), and
-        #    explicitly honors user-selected host/disabled/device modes even when
-        #    hardware extcon falsely reports USB=1 (as on G80CA boards).
+        # 3a. Reliable-extcon board (V12 / V20 / K36 / V30 / MAX2): defaults to
+        #     disabled ("none"), refuses Host whenever extcon sees a computer cable
+        #     (in disabled mode OR USB-suspended Device mode), and never blindly
+        #     enables 5 V Host on cold boot even if an older release persisted "host".
         reset_tree()
         write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "disabled", ["ff300000.usb"])
         assert run_script("boot").returncode == 0
@@ -359,37 +360,74 @@ done
         (extcon_cable / "name").write_text("USB\n")
         (extcon_cable / "state").write_text("1\n")
 
-        # Interactive set host succeeds directly even with extcon USB=1.
+        # Interactive Disabled -> Host blocked when reliable extcon reports USB=1.
+        res = run_script("set", "port-otg", "host")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert role_file.read_text().strip() == "none"
+
+        # Interactive Device (USB-suspended computer still plugged in!) -> Host also blocked.
+        assert run_script("set", "port-otg", "device").returncode == 0
+        udc_state_file = root / "sys/class/udc/ff300000.usb/state"
+        udc_state_file.write_text("suspended\n")
+        res = run_script("set", "port-otg", "host")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert role_file.read_text().strip() == "device"
+        assert gadget_udc.read_text().strip() == "ff300000.usb"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["cable_connected"] is True
+
+        # Unplugging (extcon=0, UDC suspended) allows Device -> Host, and Host does not
+        # persist across reboots (persists disabled).
+        (extcon_cable / "state").write_text("0\n")
         assert run_script("set", "port-otg", "host").returncode == 0
         assert role_file.read_text().strip() == "host"
-        assert persist_file.read_text().strip() == "host"
-        st = json.loads(run_script("status").stdout)
-        assert st["ports"][0]["mode"] == "host"
-        assert st["ports"][0]["error"] is None
+        assert persist_file.read_text().strip() == "disabled"
 
-        # Cold boot with persisted host honors the persisted choice even with extcon USB=1.
+        # Cold boot with legacy persisted "host" always falls back safely to 0 V disabled.
         shutil.rmtree(root / "run/gizlet/usb-modes")
+        persist_file.write_text("host\n")
         role_file.write_text("device\n")
         assert run_script("boot").returncode == 0
+        assert role_file.read_text().strip() == "none"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "disabled"
+
+        # 3b. G80CA (unreliable-vbus-detect): extcon USB=1 false positive must NOT
+        #     block Disabled -> Host or unplugged Device -> Host, while actively
+        #     enumerated Device (UDC "configured") -> Host is still refused and cold
+        #     boot still never auto-enables 5 V Host.
+        reset_tree()
+        write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "disabled", ["ff300000.usb"])
+        (root / "sys/firmware/devicetree/base/gizlet-usb-ports/port-otg/unreliable-vbus-detect").write_bytes(b"")
+        extcon_cable = root / "sys/class/extcon/extcon0/cable.0"
+        extcon_cable.mkdir(parents=True)
+        (extcon_cable / "name").write_text("USB\n")
+        (extcon_cable / "state").write_text("1\n")
+        assert run_script("boot").returncode == 0
+        assert role_file.read_text().strip() == "none"
+
+        # Disabled -> Host succeeds on G80CA even with stuck-high extcon USB=1.
+        assert run_script("set", "port-otg", "host").returncode == 0
         assert role_file.read_text().strip() == "host"
+        assert persist_file.read_text().strip() == "disabled"
         st = json.loads(run_script("status").stdout)
         assert st["ports"][0]["mode"] == "host"
-        assert st["ports"][0]["configured_mode"] == "host"
         assert st["ports"][0]["error"] is None
 
-        # Switching to disabled and device works directly; in device mode with
-        # udc_state="not attached", cable_connected must stay false even if extcon=1.
-        assert run_script("set", "port-otg", "disabled").returncode == 0
+        # Cold boot with legacy persisted "host" still stays safely at 0 V disabled.
+        shutil.rmtree(root / "run/gizlet/usb-modes")
+        persist_file.write_text("host\n")
+        role_file.write_text("device\n")
+        assert run_script("boot").returncode == 0
         assert role_file.read_text().strip() == "none"
+
+        # Device mode: UDC "not attached" reports cable_connected=False despite extcon=1.
         assert run_script("set", "port-otg", "device").returncode == 0
-        assert role_file.read_text().strip() == "device"
         st = json.loads(run_script("status").stdout)
         assert st["ports"][0]["mode"] == "device"
         assert st["ports"][0]["cable_connected"] is False
 
-        # In Device mode with an actively enumerated host computer (UDC "configured"),
-        # switching to Host must be refused (exit 4, cable_attached) without tearing
-        # down the gadget or enabling 5 V VBUS.
+        # Device (UDC "configured") -> Host is refused without tearing down gadget or enabling 5 V.
         udc_state_file = root / "sys/class/udc/ff300000.usb/state"
         udc_state_file.write_text("configured\n")
         res = run_script("set", "port-otg", "host")
@@ -402,12 +440,11 @@ done
         assert st["ports"][0]["cable_connected"] is True
         assert st["ports"][0]["error"] == "cable_attached"
 
-        # Once unplugged (UDC drops to "suspended"), switching Device -> Host succeeds
-        # even when extcon still falsely reports USB=1.
+        # Once unplugged (UDC "suspended"), G80CA Device -> Host succeeds despite extcon=1.
         udc_state_file.write_text("suspended\n")
         assert run_script("set", "port-otg", "host").returncode == 0
         assert role_file.read_text().strip() == "host"
-        assert persist_file.read_text().strip() == "host"
+        assert persist_file.read_text().strip() == "disabled"
         st = json.loads(run_script("status").stdout)
         assert st["ports"][0]["mode"] == "host"
         assert st["ports"][0]["error"] is None

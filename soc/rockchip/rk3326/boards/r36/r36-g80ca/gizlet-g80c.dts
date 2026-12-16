@@ -15,6 +15,13 @@
 			modes = "disabled", "host", "device";
 			default-mode = "disabled";
 			controllers = "ff300000.usb";
+			/*
+			 * G80CA-MB hardware reports utmi_bvalid=1 (extcon USB=1) even
+			 * when nothing is plugged into the OTG port. Skip extcon VBUS
+			 * blocking on this board and rely on UDC enumeration checks,
+			 * 0 V cold boot, and interactive 2 s hold-A Host confirmation.
+			 */
+			unreliable-vbus-detect;
 		};
 	};
 

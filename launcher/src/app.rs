@@ -6222,7 +6222,7 @@ impl App {
                 }
                 if *target == crate::system::UsbPortMode::Host {
                     self.dialog_hold = DialogHold::default();
-                    if port.mode == crate::system::UsbPortMode::Device && port.cable_connected {
+                    if port.mode != crate::system::UsbPortMode::Host && port.cable_connected {
                         self.dialog = Some(Dialog {
                             title: self.t(T::UsbErrCableAttached).into(),
                             buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],

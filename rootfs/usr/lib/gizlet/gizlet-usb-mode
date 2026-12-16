@@ -101,6 +101,7 @@ read_port_meta() {
     PORT_CONTROLLERS=
     PORT_ROLE_SWITCH=
     PORT_UDC=
+    PORT_UNRELIABLE_VBUS=0
 
     _p="$DT_PORTS_DIR/$_id"
     if [ -d "$_p" ] && { [ -r "$_p/modes" ] || [ -r "$_p/mode" ]; }; then
@@ -139,6 +140,9 @@ read_port_meta() {
         PORT_CONTROLLERS=$( (dt_read_strlist "$_p/controllers" || true) | tr '\n' ' ' | sed 's/[[:space:]]*$//')
         PORT_ROLE_SWITCH=$(dt_read_str "$_p/role-switch" || true)
         PORT_UDC=$(dt_read_str "$_p/udc" || true)
+        if [ -e "$_p/unreliable-vbus-detect" ]; then
+            PORT_UNRELIABLE_VBUS=1
+        fi
         return 0
     fi
 
@@ -277,13 +281,53 @@ read_udc_state() {
     tr -d '\000-\037' < "$SYS_ROOT/class/udc/$_u/state" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true
 }
 
+has_extcon() {
+    for _ec_cable in "$SYS_ROOT"/devices/platform/*usb2phy*/extcon/*/cable.* "$SYS_ROOT"/class/extcon/*/cable.*; do
+        [ -r "$_ec_cable/name" ] && [ -r "$_ec_cable/state" ] || continue
+        _ec_name=$(cat "$_ec_cable/name" 2>/dev/null || true)
+        case "$_ec_name" in
+            USB|SDP|CDP) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+extcon_host_cable() {
+    for _ec_cable in "$SYS_ROOT"/devices/platform/*usb2phy*/extcon/*/cable.* "$SYS_ROOT"/class/extcon/*/cable.*; do
+        [ -r "$_ec_cable/name" ] && [ -r "$_ec_cable/state" ] || continue
+        _ec_name=$(cat "$_ec_cable/name" 2>/dev/null || true)
+        case "$_ec_name" in
+            USB|SDP|CDP)
+                _ec_state=$(cat "$_ec_cable/state" 2>/dev/null || true)
+                if [ "$_ec_state" = "1" ]; then
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    return 1
+}
+
+port_has_reliable_extcon() {
+    [ "${PORT_UNRELIABLE_VBUS:-0}" -eq 0 ] || return 1
+    has_extcon
+}
+
 port_cable_connected() {
     _pc_udc=$1
     _pc_st=$(read_udc_state "$_pc_udc" 2>/dev/null || true)
     case "$_pc_st" in
         default|address|addressed|configured)
             return 0 ;;
+        powered|suspended)
+            if port_has_reliable_extcon && extcon_host_cable; then
+                return 0
+            fi
+            ;;
     esac
+    if port_has_reliable_extcon && extcon_host_cable; then
+        return 0
+    fi
     return 1
 }
 
@@ -620,11 +664,25 @@ apply_port_mode() {
             ;;
 
         host)
+            _ap_was_host=0
+            if [ -r "$STATE_DIR/$_ap_id.mode" ] && \
+               [ "$(tr -d '[:space:]' < "$STATE_DIR/$_ap_id.mode" 2>/dev/null || true)" = "host" ]; then
+                _ap_was_host=1
+            fi
             _ap_udc=$(find_port_udc 2>/dev/null || true)
-            # Refuse enabling 5 V Host VBUS while a computer is actively enumerated
-            # on the UDC in Device mode (protocol-verified; never trusts unreliable
-            # board extcon/VBUS comparators that false-trigger on G80CA clones).
+            _ap_cable=0
+            # Refuse enabling 5 V Host VBUS while a computer is attached:
+            # - Always check UDC protocol enumeration in Device mode.
+            # - On boards with reliable extcon VBUS detection (everything except
+            #   boards declaring unreliable-vbus-detect such as G80CA), also
+            #   check extcon so suspended or non-enumerated computer cables are
+            #   never back-fed 5 V.
             if [ "$(read_active_mode "$_ap_id")" = "device" ] && port_cable_connected "$_ap_udc"; then
+                _ap_cable=1
+            elif [ "$_ap_was_host" -eq 0 ] && port_has_reliable_extcon && extcon_host_cable; then
+                _ap_cable=1
+            fi
+            if [ "$_ap_cable" -eq 1 ]; then
                 record_port_error "$_ap_id" "cable_attached"
                 echo 'cable_attached' >&2
                 return 4
@@ -662,8 +720,15 @@ apply_port_mode() {
                 }
             fi
             record_active_mode "$_ap_id" host
+            # Never persist 5 V Host across reboots on a switchable OTG port:
+            # cold boots always start safely at 0 V (disabled/device) until the
+            # user confirms Host interactively.
             if [ "$_ap_persist" -eq 1 ]; then
-                persist_configured_mode "$_ap_id" host
+                if port_supports_mode disabled; then
+                    persist_configured_mode "$_ap_id" disabled
+                else
+                    persist_configured_mode "$_ap_id" "$PORT_DEFAULT_MODE"
+                fi
             fi
             return 0
             ;;
@@ -780,6 +845,12 @@ cmd_boot() {
             continue
         fi
         _bt_desired=$(read_configured_mode "$_bt_pid")
+        # Never blindly enable 5 V Host VBUS on a switchable OTG port during
+        # cold boot (even if an older release persisted "host"): fall back to
+        # 0 V disabled so booting with a computer cable attached cannot back-feed.
+        if [ "$_bt_desired" = "host" ] && port_supports_mode disabled; then
+            _bt_desired=disabled
+        fi
         if ! apply_port_mode "$_bt_pid" "$_bt_desired" 0; then
             echo "gizlet-usb-mode: boot failed to apply $_bt_desired on $_bt_pid (keeping external 5V off)" >&2
         fi
@@ -846,6 +917,8 @@ cmd_status() {
                     _st_ipv6_ll=fe80::2
                 fi
             fi
+        elif [ "$_st_mode" = "disabled" ] && port_has_reliable_extcon && extcon_host_cable; then
+            _st_cable=true
         fi
 
         printf '{"id":%s,"label":%s,"supported_modes":%s,"default_mode":%s,"mode":%s,"configured_mode":%s,"internal_role":%s,"quiesce_wifi":%s,"controllers":%s,"error":%s,"iface":%s,"udc_state":%s,"cable_connected":%s,"ipv4":%s,"ipv6_ll":%s}' \

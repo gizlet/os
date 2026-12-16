@@ -339,9 +339,9 @@ strings! {
     UsbModeSwitching => "正在切换 USB 模式…", "Switching USB mode…";
     UsbModeDisabledNotice => "{}已禁用（0 V，不供电、不响应外设或电脑）。", "{} is disabled (0 V; no power or data).";
     UsbModeDisabledWifiNotice => "外部{}已禁用（0 V），控制器当前分配给板载 Wi-Fi。", "External {} is disabled (0 V); bus is routed to onboard Wi-Fi.";
-    UsbModeHostReady => "已开启 5V 供电，可接外部 USB 外设。", "5V VBUS on; ready for external USB peripherals.";
+    UsbModeHostReady => "已开启 5V 供电，可接外部 USB 外设（重启后自动恢复关闭）。", "5V VBUS on for external USB peripherals (resets to Disabled on reboot).";
     UsbModeDevicePersistedNotice => "CDC-NCM (usb0) 已就绪，重启后保持设备模式。", "CDC-NCM (usb0) ready; stays in Device mode across reboots.";
-    UsbConfirmHostTitle => "即将为{}开启 5V 主机供电，请确认未连接电脑。长按 A 键 2 秒确认开启。", "About to enable 5V Host power on the {}. Confirm no computer is connected, then hold A for 2 seconds.";
+    UsbConfirmHostTitle => "即将为{}开启 5V 主机供电，请确认未连接电脑（重启后自动恢复关闭）。长按 A 键 2 秒确认开启。", "About to enable 5V Host power on the {} (resets to Disabled on reboot). Confirm no computer is connected, then hold A for 2 seconds.";
     UsbConfirmHostHold => "长按 A 键 2 秒开启主机模式", "Hold A for 2s to enable Host";
     UsbHostHoldHint => "长按 2 秒", "Hold 2s";
     UsbErrCableAttached => "检测到已连接电脑数据线：为避免 5V 供电冲突，已拒绝开启主机模式并保持外口断电，请拔线后重试。", "Computer cable detected: Host mode was blocked to avoid a 5V power conflict. Unplug the cable and try again.";
