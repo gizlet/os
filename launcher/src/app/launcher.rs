@@ -19,6 +19,8 @@ pub struct OpenedFor {
     /// The power menu, a dialog over home: closing it does too.
     dialog: bool,
     return_to: Target,
+    /// The profile's launcher when it opened: one chosen anew meanwhile gets the screen instead.
+    launcher: Option<String>,
 }
 
 /// What the person sees a permission called.
@@ -158,7 +160,8 @@ impl App {
             }
         }
         if let Some(return_to) = return_to.filter(|_| dialog || self.pages.len() > 1) {
-            self.opened_for = Some(OpenedFor { depth: self.pages.len(), settings_content, dialog, return_to });
+            let launcher = self.settings.launcher.clone();
+            self.opened_for = Some(OpenedFor { depth: self.pages.len(), settings_content, dialog, return_to, launcher });
         }
     }
 
@@ -188,8 +191,18 @@ impl App {
             };
             if left {
                 let back = opened.return_to.clone();
+                let chosen_anew = opened.launcher != self.settings.launcher;
                 self.opened_for = None;
-                self.hand_off(back);
+                if chosen_anew && matches!(back, Target::Launcher { mode: LauncherMode::Launcher, .. }) {
+                    // The profile's launcher was chosen anew meanwhile, as Settings' 主屏启动器
+                    // does: the new one gets the screen, or home stays for the built-in.
+                    self.launcher_chosen = false;
+                    if self.settings.launcher.is_some() {
+                        self.enter_profile_launcher();
+                    }
+                } else {
+                    self.hand_off(back);
+                }
             }
             return;
         }
@@ -501,6 +514,38 @@ mod tests {
         assert_eq!(app.take_handoff(), None, "moving about the page keeps it");
         press(&mut app, Action::B);
         assert_eq!(app.take_handoff(), Some(launcher()), "B at the page's root goes back to the launcher");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_launcher_changed_while_its_settings_page_was_open_gets_the_screen_instead() {
+        const OTHER: &str = "io.gizlet.other-hall";
+        let root = prefix("changed-launcher");
+        install(&root, HALL, &["apps.read"]);
+        install(&root, OTHER, &["apps.read"]);
+        let mut app = App::with_prefix(root.clone(), None);
+        app.set_current_launcher(Some(HALL.into()));
+        let _ = app.take_handoff();
+        // Opened from Arcade Hall, which is chosen away from while it is open.
+        app.open_for_launcher("settings/wifi", Some(launcher()));
+        app.set_current_launcher(Some(OTHER.into()));
+        press(&mut app, Action::B);
+        assert_eq!(app.take_handoff(), Some(Target::Launcher { id: OTHER.into(), mode: LauncherMode::Launcher }), "the new choice, not Arcade Hall");
+        // Chosen away from for the built-in: the built-in keeps the screen, on Settings' list.
+        let mut app = App::with_prefix(root.clone(), None);
+        app.set_current_launcher(Some(HALL.into()));
+        app.open_for_launcher("settings/wifi", Some(launcher()));
+        app.set_current_launcher(None);
+        press(&mut app, Action::B);
+        assert_eq!(app.take_handoff(), None);
+        assert_eq!(app.pages, [Page::Home, Page::Settings]);
+        // Unchanged, it goes back to the launcher that opened it, as before.
+        let mut app = App::with_prefix(root.clone(), None);
+        app.set_current_launcher(Some(HALL.into()));
+        let _ = app.take_handoff();
+        app.open_for_launcher("settings/wifi", Some(launcher()));
+        press(&mut app, Action::B);
+        assert_eq!(app.take_handoff(), Some(launcher()));
         let _ = std::fs::remove_dir_all(root);
     }
 
