@@ -1196,10 +1196,19 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     }
     let run_as = if enforced { Some(crate::accounts::Credentials::app(library.package_uid(id)?)) } else { None };
     let mut runner_mounts: Option<crate::layout::RunnerMounts> = None;
-    let mounted_volumes = crate::local_assets::MountedVolumes::detect();
+    let has_assets = !package.manifest.assets.is_empty();
+    let mounted_volumes = if has_assets {
+        crate::local_assets::MountedVolumes::detect()
+    } else {
+        crate::local_assets::MountedVolumes::default()
+    };
     let (program, mut cmd, prepared_assets, record_played) = if service {
-        let prepared = crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
-            .map_err(|e| format!("cannot start {id}: {e}"))?;
+        let prepared = if has_assets {
+            crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
+                .map_err(|e| format!("cannot start {id}: {e}"))?
+        } else {
+            crate::local_assets::PreparedLaunch::noop(&package.dir)
+        };
         let mut cmd = library.settings_command(&package, lang, swap_ab, args, run_as.as_ref())?;
         services::apply_service_overlay_dir(&mut cmd, &package.dir, &prepared.effective_app_dir, false);
         (package.settings().unwrap_or_default(), cmd, prepared, false)
@@ -1207,9 +1216,13 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         let payload_image = package.manifest.payload.as_deref().map(|p| package.dir.join(p));
         let (runner, deps, mounts) = crate::layout::RunnerMounts::mount_app(library, &package, payload_image.as_deref(), std::process::id())
             .map_err(|e| format!("cannot start {id}: {e}"))?;
-        let runtime_pm = crate::local_assets::is_runtime_pm(&package, Some(runner.id()));
-        let prepared = crate::local_assets::prepare_launch(library, &package, &mounted_volumes, runtime_pm)
-            .map_err(|e| format!("cannot start {id}: {e}"))?;
+        let prepared = if has_assets {
+            let runtime_pm = crate::local_assets::is_runtime_pm(&package, Some(runner.id()));
+            crate::local_assets::prepare_launch(library, &package, &mounted_volumes, runtime_pm)
+                .map_err(|e| format!("cannot start {id}: {e}"))?
+        } else {
+            crate::local_assets::PreparedLaunch::noop(&package.dir)
+        };
         let runner_mount = mounts.path_for(runner.id());
         let rt_entries = mounts.runtime_entries(&deps);
         let dir_override = (prepared.effective_app_dir != package.dir).then_some(prepared.effective_app_dir.as_path());
@@ -1235,8 +1248,12 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         runner_mounts = Some(mounts);
         (program, cmd, prepared, true)
     } else {
-        let prepared = crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
-            .map_err(|e| format!("cannot start {id}: {e}"))?;
+        let prepared = if has_assets {
+            crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
+                .map_err(|e| format!("cannot start {id}: {e}"))?
+        } else {
+            crate::local_assets::PreparedLaunch::noop(&package.dir)
+        };
         let mut cmd = apps::command(library, &package, lang, swap_ab, args, run_as.as_ref()).map_err(|e| format!("cannot prepare {id}: {e}"))?;
         if prepared.effective_app_dir != package.dir {
             cmd.env("GIZLET_APP_DIR", &prepared.effective_app_dir);
@@ -1419,9 +1436,11 @@ pub(crate) fn start(library: &Library, id: &str) -> Result<(), String> {
     }
     crate::parental::check_launch(library.prefix(), id)?;
     let (pkg, _) = open_program(library, id, true)?;
-    let mounted_volumes = crate::local_assets::MountedVolumes::detect();
-    crate::local_assets::check_launch_readiness(library, &pkg, &mounted_volumes)
-        .map_err(|e| format!("cannot start {id}: {e}"))?;
+    if !pkg.manifest.assets.is_empty() {
+        let mounted_volumes = crate::local_assets::MountedVolumes::detect();
+        crate::local_assets::check_launch_readiness(library, &pkg, &mounted_volumes)
+            .map_err(|e| format!("cannot start {id}: {e}"))?;
+    }
     if !launcher_running() {
         return Err(format!("no launcher is on the screen; use gizlet run {id}"));
     }

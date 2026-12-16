@@ -1606,7 +1606,11 @@ impl Store {
             size: u64,
             url: String,
         }
-        let mounted_volumes = crate::local_assets::MountedVolumes::detect();
+        let mounted_volumes = if package.assets.as_deref().is_some_and(|a| !a.is_empty()) {
+            crate::local_assets::MountedVolumes::detect()
+        } else {
+            crate::local_assets::MountedVolumes::default()
+        };
         let installed_hosted: std::collections::BTreeSet<String> = current
             .as_ref()
             .map(|app| library.installed_hosted_assets(app))
@@ -2702,7 +2706,11 @@ impl Store {
         // What the Store and a newer launcher recorded about it stays, as long as the repository does.
         let kind = manifest.kind();
         let current_origin = self.origin_for_kind(library, &manifest.id, kind);
-        let mounted_volumes = crate::local_assets::MountedVolumes::detect();
+        let mounted_volumes = if manifest.schema() >= 4 && !manifest.assets.is_empty() {
+            crate::local_assets::MountedVolumes::detect()
+        } else {
+            crate::local_assets::MountedVolumes::default()
+        };
         let mut asset_inputs = Vec::new();
         let mut installed_asset_names = std::collections::BTreeSet::new();
         if manifest.schema() >= 4 {
