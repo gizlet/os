@@ -103,13 +103,19 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::StoreInstall { .. }
             | DialogAction::ConfirmInstall(_)
             | DialogAction::BtConnect(_)
-            | DialogAction::BtConfigureRemote(_) => icons::chevron(p, icon_x, cy, 26.0, true, ic),
+            | DialogAction::BtConfigureRemote(_)
+            | DialogAction::AssetScanNow
+            | DialogAction::AssetOpenDetails(_)
+            | DialogAction::AssetDownload { .. }
+            | DialogAction::AssetBrowse { .. }
+            | DialogAction::AssetEnterPath { .. }
+            | DialogAction::AssetImportPrompt { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) | DialogAction::LauncherRetry => icons::restart(p, icon_x, cy, 26.0, ic),
             DialogAction::LauncherUseBuiltIn => icons::check(p, icon_x, cy, 26.0, ic),
             DialogAction::PrinterTestPage(_) => {
                 icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface })
             }
-            DialogAction::PrinterDefault(_) => {
+            DialogAction::PrinterDefault(_) | DialogAction::AssetBindPath { .. } => {
                 icons::check(p, icon_x, cy, 26.0, ic)
             }
             DialogAction::PrinterRemoveAsk(_)
@@ -123,6 +129,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::ProfileDelete(_)
             | DialogAction::ClearShared(_)
             | DialogAction::StoreRemove { .. }
+            | DialogAction::AssetUninstall { .. }
+            | DialogAction::AssetUnbind { .. }
             | DialogAction::ConfirmDecline(_)
             | DialogAction::Close => icons::cross_circle(p, icon_x, cy, 26.0, ic),
         }
@@ -177,6 +185,8 @@ fn is_danger_action(action: &DialogAction) -> bool {
             | DialogAction::ProfileDelete(_)
             | DialogAction::ClearShared(_)
             | DialogAction::StoreRemove { .. }
+            | DialogAction::AssetUninstall { .. }
+            | DialogAction::AssetUnbind { unpacked: true, .. }
             | DialogAction::PrinterRemoveAsk(_)
             | DialogAction::PrinterRemove(_)
             | DialogAction::PrintCancel(_)

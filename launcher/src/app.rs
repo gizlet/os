@@ -608,6 +608,10 @@ pub enum ItemId {
     /// Asks before uninstalling the app or service with this ID.
     PackageUninstall(String),
     ClearShared(String),
+    /// Manual trigger in Settings -> Storage to scan TF2/storage and rebuild `asset-index.json`.
+    AssetsScan,
+    /// One Schema 4/5 asset/DLC slot on an installed app or service `(app_id, slot_name)`.
+    AppAsset(String, String),
     /// Makes the Store follow this channel for the installed gizlet with this ID.
     PackageChannel(String, gizlet_launcher::store::Channel),
     /// Installs the update the Store offers for the gizlet with this ID.
@@ -783,6 +787,15 @@ pub enum DialogAction {
     ProfileSwitch(String),
     ProfileDelete(String),
     ClearShared(String),
+    AssetScanNow,
+    AssetOpenDetails(String),
+    AssetDownload { repo: String, id: String, app_name: String, slot: String },
+    AssetUninstall { repo: String, id: String, app_name: String, slot: String },
+    AssetBrowse { id: String, slot: String, dir: PathBuf, kind: apps::AssetKind },
+    AssetBindPath { id: String, slot: String, path: PathBuf },
+    AssetEnterPath { id: String, slot: String },
+    AssetImportPrompt { id: String, slot: String },
+    AssetUnbind { id: String, slot: String, unpacked: bool },
     PrinterTestPage(String),
     PrinterDefault(String),
     /// Asks to remove the printer, then to [`DialogAction::PrinterRemove`].
@@ -1632,6 +1645,14 @@ pub struct App {
     shared_usage: Vec<(String, u64)>,
     shared_scan: Option<Receiver<Result<Vec<(String, u64)>, String>>>,
     shared_open: bool,
+    /// Snapshot of currently mounted storage volumes (updated on mount events; ZERO disk scanning).
+    mounted_volumes: gizlet_launcher::local_assets::MountedVolumes,
+    /// In-flight manual TF2/storage index scan triggered by the user.
+    asset_scan: Option<Receiver<Result<gizlet_launcher::local_assets::ScanSummary, String>>>,
+    /// Result of the most recent manual TF2/storage scan in this session.
+    last_asset_scan: Option<gizlet_launcher::local_assets::ScanSummary>,
+    /// In-flight background local archive import (`.zip`/`.gzla` -> `user-assets/`).
+    asset_op: Option<Receiver<Result<String, String>>>,
     /// Selected installed platform filter in `Page::Library`.
     pub library_platform: PlatformFilter,
     /// Selected canonical tag filter in `Page::Library`.
@@ -1985,6 +2006,10 @@ impl App {
             shared_usage: Vec::new(),
             shared_scan: None,
             shared_open: false,
+            mounted_volumes: gizlet_launcher::local_assets::MountedVolumes::detect(),
+            asset_scan: None,
+            last_asset_scan: None,
+            asset_op: None,
             library_platform: PlatformFilter::All,
             library_tag: None,
             services_tag: None,
@@ -2475,6 +2500,11 @@ impl App {
                 FsEvent::InboxChecked(poll) => {
                     self.apply_inbox_poll(poll);
                 }
+                FsEvent::MountsChanged => {
+                    // Refresh volume UUID/mount state from `/proc/self/mountinfo` ONLY — ZERO disk scan, ZERO popup.
+                    self.mounted_volumes = gizlet_launcher::local_assets::MountedVolumes::detect();
+                    self.revision += 1;
+                }
             }
         }
     }
@@ -2831,8 +2861,67 @@ impl App {
     /// its start script runs the app, then the launcher again; on a computer
     /// the app opens beside it.
     fn launch(&mut self, id: &str) {
-        let Some(app) = self.apps.iter().find(|app| app.id() == id) else { return };
+        let Some(app) = self.apps.iter().find(|app| app.id() == id).cloned() else { return };
         let name = app.manifest.name_for(self.lang_code()).to_string();
+        if let Err(err) = gizlet_launcher::local_assets::check_launch_readiness(
+            &self.library,
+            &app,
+            &self.mounted_volumes,
+        ) {
+            let l = self.lang();
+            let (title, buttons) = match err {
+                gizlet_launcher::local_assets::LaunchAssetError::VolumeOffline { slot, volume_label, .. } => {
+                    let slot_title = app
+                        .manifest
+                        .assets
+                        .iter()
+                        .find(|a| a.name == slot)
+                        .map(|a| a.title_for(self.lang_code()))
+                        .unwrap_or(&slot);
+                    let msg = format!(
+                        "{}\n{}",
+                        T::LaunchAssetOfflineTitle.get(l),
+                        T::LaunchAssetOfflineBody.fmt(l, &[slot_title, &volume_label])
+                    );
+                    (
+                        msg,
+                        vec![
+                            (T::LaunchOpenDetails.get(l).into(), DialogAction::AssetOpenDetails(id.to_string())),
+                            (T::LaunchScanNow.get(l).into(), DialogAction::AssetScanNow),
+                            (T::Cancel.get(l).into(), DialogAction::Close),
+                        ],
+                    )
+                }
+                gizlet_launcher::local_assets::LaunchAssetError::MissingRequired { slot, .. } => {
+                    let slot_title = app
+                        .manifest
+                        .assets
+                        .iter()
+                        .find(|a| a.name == slot)
+                        .map(|a| a.title_for(self.lang_code()))
+                        .unwrap_or(&slot);
+                    let msg = format!(
+                        "{}\n{}",
+                        T::LaunchAssetMissingTitle.get(l),
+                        T::LaunchAssetMissingBody.fmt(l, &[slot_title])
+                    );
+                    (
+                        msg,
+                        vec![
+                            (T::LaunchOpenDetails.get(l).into(), DialogAction::AssetOpenDetails(id.to_string())),
+                            (T::LaunchScanNow.get(l).into(), DialogAction::AssetScanNow),
+                            (T::Cancel.get(l).into(), DialogAction::Close),
+                        ],
+                    )
+                }
+                gizlet_launcher::local_assets::LaunchAssetError::PrepareFailed(msg) => {
+                    self.toast(T::Failed.fmt(l, &[&msg]));
+                    return;
+                }
+            };
+            self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+            return;
+        }
         self.hand_screen(id, &name);
     }
 
@@ -3043,6 +3132,7 @@ impl App {
         let keep = keep && !self.leave;
         #[cfg(unix)]
         self.poll_shared_storage();
+        self.poll_asset_tasks();
         let next_tier = if self.page() == Page::Settings { PollTier::Settings } else { PollTier::Idle };
         if next_tier != self.poll_tier {
             self.poll_tier = next_tier;
@@ -6400,6 +6490,12 @@ impl App {
                 let buttons = vec![(self.t(T::Cancel).into(), DialogAction::Close), (self.t(T::SharedClear).into(), DialogAction::ClearShared(id.clone()))];
                 self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
             }
+            ItemId::AssetsScan => {
+                self.start_manual_asset_scan();
+            }
+            ItemId::AppAsset(app_id, slot_name) => {
+                self.open_asset_slot_dialog(app_id, slot_name);
+            }
             ItemId::PackageUninstall(id) => {
                 let installed = self.apps.iter().chain(self.installed_services().iter().map(|service| &service.package))
                     .find(|package| package.id() == id);
@@ -6870,6 +6966,55 @@ impl App {
                             #[cfg(unix)]
                             self.scan_shared_storage(Some(id));
                         }
+                        DialogAction::AssetScanNow => {
+                            self.start_manual_asset_scan();
+                        }
+                        DialogAction::AssetOpenDetails(id) => {
+                            self.open_details(id, apps::Kind::App);
+                        }
+                        DialogAction::AssetDownload { repo, id, app_name, slot } => {
+                            let label = format!("{app_name} · {slot}");
+                            let result = self.store.install_asset(&repo, &id, &label, &slot);
+                            self.store_job_result(result);
+                        }
+                        DialogAction::AssetUninstall { repo, id, app_name, slot } => {
+                            let label = format!("{app_name} · {slot}");
+                            let result = self.store.remove_asset(&repo, &id, &label, &slot);
+                            self.store_job_result(result);
+                        }
+                        DialogAction::AssetBrowse { id, slot, dir, kind } => {
+                            self.open_asset_browser_dialog(id, slot, dir, kind);
+                        }
+                        DialogAction::AssetBindPath { id, slot, path } => {
+                            self.bind_local_asset_path(&id, &slot, &path);
+                        }
+                        DialogAction::AssetEnterPath { id, slot } => {
+                            let title = self.t(T::AssetBindTitle).to_string();
+                            let initial = if PathBuf::from("/media/tf2").is_dir() { "/media/tf2/" } else { "/" };
+                            self.keyboard = Some(Keyboard::text(
+                                title,
+                                keyboard::Purpose::AssetBindPath { id, slot },
+                                initial,
+                            ));
+                        }
+                        DialogAction::AssetImportPrompt { id, slot } => {
+                            let title = self.t(T::AssetImportTitle).to_string();
+                            let initial = if PathBuf::from("/media/tf2").is_dir() { "/media/tf2/" } else { "/" };
+                            self.keyboard = Some(Keyboard::text(
+                                title,
+                                keyboard::Purpose::AssetImportPath { id, slot },
+                                initial,
+                            ));
+                        }
+                        DialogAction::AssetUnbind { id, slot, .. } => {
+                            match gizlet_launcher::local_assets::unbind(&self.library, &id, &slot) {
+                                Ok(_) => {
+                                    self.toast(self.t(T::AssetUnboundOk));
+                                    self.revision += 1;
+                                }
+                                Err(err) => self.toast(T::Failed.fmt(self.lang(), &[&err])),
+                            }
+                        }
                         DialogAction::ProfileSwitch(id) => self.switch_profile(id, None),
                         DialogAction::ProfileDelete(id) => {
                             let label = self.t(T::Delete).to_string();
@@ -7038,6 +7183,18 @@ impl App {
                 keyboard::Purpose::SshPassword => {
                     self.system.send(Request::SshPassword(text));
                     self.toast(self.t(T::SshPasswordSaved));
+                }
+                keyboard::Purpose::AssetBindPath { id, slot } => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        self.bind_local_asset_path(&id, &slot, std::path::Path::new(trimmed));
+                    }
+                }
+                keyboard::Purpose::AssetImportPath { id, slot } => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        self.start_asset_archive_import(id, slot, PathBuf::from(trimmed));
+                    }
                 }
             }
         }
@@ -7748,6 +7905,7 @@ impl App {
                     items.push(Item::info(t(primary), t(T::StorageUnavailable)));
                 }
                 self.runtime_storage_items(&mut items);
+                self.local_assets_storage_items(&mut items);
                 if !self.kids && self.shared_usage.iter().any(|(_, size)| *size > 0) {
                     items.push(Item::section(t(T::StorageShared)));
                     for (id, bytes) in &self.shared_usage {
@@ -8046,6 +8204,365 @@ impl App {
         }
     }
 
+    fn local_assets_storage_items(&self, items: &mut Vec<Item>) {
+        if self.kids {
+            return;
+        }
+        let l = self.lang();
+        items.push(Item::section(T::AssetsSection.get(l)));
+        let index = gizlet_launcher::local_assets::load_index(&self.prefix);
+        let vol_count = index.volumes.len();
+        let match_count: usize = index
+            .volumes
+            .values()
+            .flat_map(|v| v.matches.values())
+            .flat_map(|slots| slots.values())
+            .map(Vec::len)
+            .sum();
+        let summary = if vol_count == 0 {
+            T::AssetsIndexedNone.get(l).to_string()
+        } else {
+            T::AssetsIndexedCount.fmt(l, &[&vol_count.to_string(), &match_count.to_string()])
+        };
+        items.push(Item::info(T::AssetsIndexedVolumes.get(l), summary));
+        if let Some(last) = &self.last_asset_scan {
+            items.push(Item::notice(
+                T::AssetsScanSummary.fmt(
+                    l,
+                    &[&last.matches_found.to_string(), &last.protected_bindings_preserved.to_string()],
+                ),
+                "",
+            ));
+        }
+        if self.asset_scan.is_some() {
+            items.push(Item::new(ItemId::None, T::AssetsScanning.get(l), ItemValue::Busy));
+        } else {
+            items.push(Item::new(ItemId::AssetsScan, T::AssetsScanTrigger.get(l), ItemValue::Button));
+        }
+    }
+
+    fn package_asset_items(&self, items: &mut Vec<Item>, package: &apps::App) {
+        use gizlet_launcher::local_assets::{self, BindingMode, SlotStatus};
+        let l = self.lang();
+        let lang_code = self.lang_code();
+        items.push(Item::section(T::AppAssetsSection.get(l)));
+        if self.asset_op.is_some() {
+            items.push(Item::new(ItemId::None, T::AssetImporting.get(l), ItemValue::Busy));
+        }
+        let slots = local_assets::resolve_app_slots(&self.library, package, &self.mounted_volumes);
+        for slot in slots {
+            let label = slot.title_for(lang_code).to_string();
+            let status_text = match &slot.status {
+                SlotStatus::Hosted { .. } => {
+                    if let Some(sz) = slot.size {
+                        format!("{} · {}", T::AssetStateHosted.get(l), human_size(sz))
+                    } else {
+                        T::AssetStateHosted.get(l).to_string()
+                    }
+                }
+                SlotStatus::Bound { mode, zip_entry, .. } => {
+                    let base = match mode {
+                        BindingMode::Manual => T::AssetStateManual.get(l),
+                        BindingMode::Unpacked => T::AssetStateUnpacked.get(l),
+                        BindingMode::Auto => T::AssetStateAuto.get(l),
+                    };
+                    match zip_entry {
+                        Some(entry) => format!("{base} · {entry}"),
+                        None => base.to_string(),
+                    }
+                }
+                SlotStatus::Offline { volume_label, .. } => {
+                    T::AssetStateOffline.fmt(l, &[volume_label])
+                }
+                SlotStatus::Missing => T::AssetStateMissing.get(l).to_string(),
+                SlotStatus::OptionalUninstalled => {
+                    if let Some(sz) = slot.size {
+                        format!("{} · {}", T::AssetStateOptional.get(l), human_size(sz))
+                    } else {
+                        T::AssetStateOptional.get(l).to_string()
+                    }
+                }
+            };
+            items.push(Item::new(
+                ItemId::AppAsset(package.id().to_string(), slot.name),
+                label,
+                ItemValue::WideInfo(status_text),
+            ));
+        }
+    }
+
+    fn start_manual_asset_scan(&mut self) {
+        if self.kids || self.asset_scan.is_some() {
+            return;
+        }
+        let mounted = gizlet_launcher::local_assets::MountedVolumes::detect();
+        let roots = mounted.default_scan_roots();
+        if roots.is_empty() {
+            self.toast(self.t(T::AssetsScanNoRoots));
+            return;
+        }
+        self.mounted_volumes = mounted.clone();
+        let prefix = self.prefix.clone();
+        let (tx, rx) = mpsc::channel();
+        self.asset_scan = Some(rx);
+        self.revision += 1;
+        std::thread::spawn(move || {
+            let library = Library::new(prefix);
+            let rules = gizlet_launcher::store::Store::new(&library).load_or_sync_asset_rules(true);
+            let res = gizlet_launcher::local_assets::scan_roots(&library, &rules, &roots, &mounted);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn start_asset_archive_import(&mut self, id: String, slot: String, archive: PathBuf) {
+        if self.kids || self.asset_op.is_some() {
+            return;
+        }
+        let prefix = self.prefix.clone();
+        let l = self.lang();
+        let (tx, rx) = mpsc::channel();
+        self.asset_op = Some(rx);
+        self.revision += 1;
+        std::thread::spawn(move || {
+            let library = Library::new(prefix);
+            let res = gizlet_launcher::local_assets::import_archive(&library, &id, &slot, &archive)
+                .map(|(_, files, _)| T::AssetImportedOk.fmt(l, &[&slot, &files.to_string()]));
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_asset_tasks(&mut self) {
+        if let Some(rx) = &self.asset_scan {
+            match rx.try_recv() {
+                Ok(Ok(summary)) => {
+                    let msg = T::AssetsScanDone.fmt(
+                        self.lang(),
+                        &[&summary.matches_found.to_string(), &summary.protected_bindings_preserved.to_string()],
+                    );
+                    self.last_asset_scan = Some(summary);
+                    self.asset_scan = None;
+                    self.toast(msg);
+                    self.revision += 1;
+                }
+                Ok(Err(err)) => {
+                    self.asset_scan = None;
+                    self.toast(T::Failed.fmt(self.lang(), &[&err]));
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(_) => {
+                    self.asset_scan = None;
+                    self.revision += 1;
+                }
+            }
+        }
+        if let Some(rx) = &self.asset_op {
+            match rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    self.asset_op = None;
+                    self.toast(msg);
+                    self.revision += 1;
+                }
+                Ok(Err(err)) => {
+                    self.asset_op = None;
+                    self.toast(T::Failed.fmt(self.lang(), &[&err]));
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(_) => {
+                    self.asset_op = None;
+                    self.revision += 1;
+                }
+            }
+        }
+    }
+
+    fn open_asset_slot_dialog(&mut self, app_id: &str, slot_name: &str) {
+        use gizlet_launcher::local_assets::{self, BindingMode, SlotStatus};
+        if self.kids {
+            return;
+        }
+        let Some(pkg) = self.installed_package(app_id).cloned() else { return };
+        let slots = local_assets::resolve_app_slots(&self.library, &pkg, &self.mounted_volumes);
+        let Some(slot) = slots.into_iter().find(|s| s.name == slot_name) else { return };
+
+        let l = self.lang();
+        let app_name = pkg.manifest.name_for(self.lang_code()).to_string();
+        let slot_title = slot.title_for(self.lang_code()).to_string();
+        let origin = self.store.origins.get(app_id);
+
+        let mut buttons: Vec<(String, DialogAction)> = Vec::new();
+        let is_hosted = matches!(slot.status, SlotStatus::Hosted { .. });
+        if slot.download && !is_hosted {
+            if let Some(origin) = origin {
+                let dl_label = match slot.size {
+                    Some(sz) => format!("{} ({})", T::AssetActionDownload.get(l), human_size(sz)),
+                    None => T::AssetActionDownload.get(l).to_string(),
+                };
+                buttons.push((
+                    dl_label,
+                    DialogAction::AssetDownload {
+                        repo: origin.repo.clone(),
+                        id: app_id.to_string(),
+                        app_name: app_name.clone(),
+                        slot: slot.name.clone(),
+                    },
+                ));
+            }
+        }
+        if slot.download && !slot.required && is_hosted {
+            let repo = origin.map(|o| o.repo.clone()).unwrap_or_default();
+            buttons.push((
+                T::AssetActionUninstall.get(l).to_string(),
+                DialogAction::AssetUninstall {
+                    repo,
+                    id: app_id.to_string(),
+                    app_name,
+                    slot: slot.name.clone(),
+                },
+            ));
+        }
+
+        let browse_root = if PathBuf::from("/media/tf2").is_dir() {
+            PathBuf::from("/media/tf2")
+        } else if PathBuf::from("/home").is_dir() {
+            PathBuf::from("/home")
+        } else {
+            std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+        };
+        buttons.push((
+            T::AssetActionPickBrowse.get(l).to_string(),
+            DialogAction::AssetBrowse {
+                id: app_id.to_string(),
+                slot: slot.name.clone(),
+                dir: browse_root,
+                kind: slot.kind,
+            },
+        ));
+        buttons.push((
+            T::AssetActionEnterPath.get(l).to_string(),
+            DialogAction::AssetEnterPath { id: app_id.to_string(), slot: slot.name.clone() },
+        ));
+        if slot.kind == apps::AssetKind::Dir {
+            buttons.push((
+                T::AssetActionImportArchive.get(l).to_string(),
+                DialogAction::AssetImportPrompt { id: app_id.to_string(), slot: slot.name.clone() },
+            ));
+        }
+        match &slot.status {
+            SlotStatus::Bound { mode, .. } | SlotStatus::Offline { mode, .. } => {
+                let unpacked = *mode == BindingMode::Unpacked;
+                let lbl = if unpacked {
+                    T::AssetActionRemoveUnpacked.get(l)
+                } else {
+                    T::AssetActionUnbind.get(l)
+                };
+                buttons.push((
+                    lbl.to_string(),
+                    DialogAction::AssetUnbind {
+                        id: app_id.to_string(),
+                        slot: slot.name.clone(),
+                        unpacked,
+                    },
+                ));
+            }
+            _ => {}
+        }
+        buttons.push((T::Cancel.get(l).to_string(), DialogAction::Close));
+        self.dialog = Some(Dialog { title: slot_title, buttons, focus: 0, opened: self.time });
+    }
+
+    fn open_asset_browser_dialog(&mut self, id: String, slot: String, dir: PathBuf, kind: apps::AssetKind) {
+        let l = self.lang();
+        let mut buttons: Vec<(String, DialogAction)> = Vec::new();
+        if kind == apps::AssetKind::Dir && !gizlet_launcher::local_assets::is_forbidden_path(&dir, false) {
+            buttons.push((
+                T::AssetBrowseSelectHere.fmt(l, &[&dir.to_string_lossy()]),
+                DialogAction::AssetBindPath { id: id.clone(), slot: slot.clone(), path: dir.clone() },
+            ));
+        }
+        if let Some(parent) = dir.parent().filter(|p| *p != dir) {
+            buttons.push((
+                T::AssetBrowseParent.get(l).to_string(),
+                DialogAction::AssetBrowse {
+                    id: id.clone(),
+                    slot: slot.clone(),
+                    dir: parent.to_path_buf(),
+                    kind,
+                },
+            ));
+        }
+        let mut entries: Vec<(bool, String, PathBuf)> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    return None;
+                }
+                let path = e.path();
+                if ft.is_dir() {
+                    if gizlet_launcher::local_assets::is_forbidden_dir_name(&name.to_ascii_lowercase()) {
+                        return None;
+                    }
+                    Some((true, name, path))
+                } else if ft.is_file() && kind == apps::AssetKind::File {
+                    Some((false, name, path))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        for (is_dir, name, path) in entries.into_iter().take(60) {
+            if is_dir {
+                buttons.push((
+                    format!("{name}/"),
+                    DialogAction::AssetBrowse { id: id.clone(), slot: slot.clone(), dir: path, kind },
+                ));
+            } else {
+                buttons.push((
+                    name,
+                    DialogAction::AssetBindPath { id: id.clone(), slot: slot.clone(), path },
+                ));
+            }
+        }
+        if buttons.is_empty() {
+            buttons.push((T::AssetBrowseEmpty.get(l).to_string(), DialogAction::Close));
+        } else {
+            buttons.push((T::Cancel.get(l).to_string(), DialogAction::Close));
+        }
+        self.dialog = Some(Dialog {
+            title: dir.to_string_lossy().into_owned(),
+            buttons,
+            focus: 0,
+            opened: self.time,
+        });
+    }
+
+    fn bind_local_asset_path(&mut self, id: &str, slot: &str, path: &std::path::Path) {
+        self.mounted_volumes = gizlet_launcher::local_assets::MountedVolumes::detect();
+        match gizlet_launcher::local_assets::manual_bind(&self.library, id, slot, path, &self.mounted_volumes) {
+            Ok(binding) => {
+                let display = binding
+                    .zip_entry
+                    .as_deref()
+                    .map(|e| format!("{}#{e}", binding.path))
+                    .unwrap_or(binding.path);
+                self.toast(T::AssetBoundOk.fmt(self.lang(), &[&display]));
+                self.revision += 1;
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(self.lang(), &[&err]));
+            }
+        }
+    }
+
     fn runtime_storage_items(&self, items: &mut Vec<Item>) {
         let total: u64 = self.runtimes.iter().map(|rt| rt.size).sum();
         let summary = if self.runtimes.is_empty() {
@@ -8157,6 +8674,9 @@ impl App {
         if let Some((_, status)) = self.store.job_for_id(id) {
             items.push(Item::new(ItemId::None, status.label(l), ItemValue::Busy));
         } else {
+            if !self.kids && !package.manifest.assets.is_empty() {
+                self.package_asset_items(items, package);
+            }
             if let Some(origin) = origin.filter(|_| !self.kids) {
                 self.channel_items(items, package, origin);
             }
@@ -8693,6 +9213,9 @@ impl App {
 pub fn store_error(lang: Language, error: &gizlet_launcher::store::Error) -> String {
     match error {
         gizlet_launcher::store::Error::Offline => T::StoreOffline.get(lang).to_string(),
+        gizlet_launcher::store::Error::UpdateGameRequired { asset, .. } => {
+            T::AssetUpdateGameFirst.fmt(lang, &[asset])
+        }
         error if error.code() == Some("unpublished") => T::StoreTakenDown.get(lang).to_string(),
         error if error.code() == Some("blocked") => T::StoreBlocked.get(lang).to_string(),
         error => T::Failed.fmt(lang, &[&error.to_string()]),

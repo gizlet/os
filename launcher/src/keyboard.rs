@@ -126,6 +126,10 @@ pub enum Purpose {
     PrinterAddress,
     /// An 8-character Virtual LAN Gateway invite code.
     LanJoinCode,
+    /// A local path to manually bind to a Schema 5 app asset slot.
+    AssetBindPath { id: String, slot: String },
+    /// A `.zip` or `.gzla` archive path to import into `device/user-assets/`.
+    AssetImportPath { id: String, slot: String },
 }
 
 pub enum Outcome {
@@ -205,7 +209,12 @@ impl Keyboard {
     pub fn hideable(&self) -> bool {
         !matches!(
             self.purpose,
-            Purpose::StoreSearch | Purpose::StoreLink(_) | Purpose::PrinterAddress | Purpose::LanJoinCode
+            Purpose::StoreSearch
+                | Purpose::StoreLink(_)
+                | Purpose::PrinterAddress
+                | Purpose::LanJoinCode
+                | Purpose::AssetBindPath { .. }
+                | Purpose::AssetImportPath { .. }
         )
     }
 

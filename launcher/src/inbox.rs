@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The highest `plan.json` schema this handheld applies; `device/info.json` says so as `inbox`.
-pub const SCHEMA: u64 = 2;
+pub const SCHEMA: u64 = 3;
 const RESULTS_SCHEMA: u64 = 1;
 pub const PLAN: &str = "plan.json";
 pub const RESULTS: &str = "results.json";
@@ -178,11 +178,26 @@ pub struct Source {
     pub channel: Channel,
 }
 
+/// A single `.gzla` DLC pack to add to an already-installed app (plan schema 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboxAssetAdd {
+    pub id: String,
+    pub name: String,
+    pub mount: String,
+    pub size: u64,
+    pub sha256: String,
+    pub file: String,
+}
+
 /// One change of a plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     Uninstall { id: String, kind: Kind },
     Install(Install),
+    /// Adds/replaces one hosted `.gzla` DLC pack on an installed app (plan schema 3).
+    AssetAdd(InboxAssetAdd),
+    /// Removes one optional hosted DLC pack from an installed app (plan schema 3).
+    AssetRemove { id: String, name: String },
     /// A system update in the inbox folder `dir`.
     System { tag: String, dir: String },
     /// A change this handheld cannot read, which is rejected as invalid.
@@ -194,6 +209,8 @@ impl Change {
         match self {
             Change::Uninstall { .. } => "uninstall",
             Change::Install(_) => "install",
+            Change::AssetAdd(_) => "asset_add",
+            Change::AssetRemove { .. } => "asset_remove",
             Change::System { .. } => "system",
             Change::Invalid { op, .. } => op,
         }
@@ -203,15 +220,26 @@ impl Change {
         match self {
             Change::Uninstall { id, .. } => Some(id),
             Change::Install(install) => Some(&install.id),
+            Change::AssetAdd(add) => Some(&add.id),
+            Change::AssetRemove { id, .. } => Some(id),
             Change::System { .. } => None,
             Change::Invalid { id, .. } => id.as_deref(),
         }
     }
 
-    /// The primary inbox entry it needs: a package or a system update's folder.
+    pub fn asset_name(&self) -> Option<&str> {
+        match self {
+            Change::AssetAdd(add) => Some(&add.name),
+            Change::AssetRemove { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The primary inbox entry it needs: a package, a `.gzla` pack, or a system update's folder.
     pub fn entry(&self) -> Option<&str> {
         match self {
             Change::Install(install) => Some(&install.file),
+            Change::AssetAdd(add) => Some(&add.file),
             Change::System { dir, .. } => Some(dir),
             _ => None,
         }
@@ -230,6 +258,7 @@ impl Change {
                 }
                 out
             }
+            Change::AssetAdd(add) => vec![add.file.as_str()],
             Change::System { dir, .. } => vec![dir.as_str()],
             _ => Vec::new(),
         }
@@ -241,7 +270,17 @@ impl Change {
             Change::System { tag, .. } => (None, Some(tag.clone())),
             _ => (None, None),
         };
-        Outcome { op: self.op().into(), id: self.id().map(str::to_owned), version, tag, status, code, message, at: now() }
+        Outcome {
+            op: self.op().into(),
+            id: self.id().map(str::to_owned),
+            asset: self.asset_name().map(str::to_owned),
+            version,
+            tag,
+            status,
+            code,
+            message,
+            at: now(),
+        }
     }
 
     /// Whether `outcome` was recorded for this change.
@@ -250,7 +289,10 @@ impl Change {
             Change::System { tag, .. } => Some(tag.as_str()),
             _ => None,
         };
-        outcome.op == self.op() && outcome.id.as_deref() == self.id() && outcome.tag.as_deref() == tag
+        outcome.op == self.op()
+            && outcome.id.as_deref() == self.id()
+            && outcome.asset.as_deref() == self.asset_name()
+            && outcome.tag.as_deref() == tag
     }
 }
 
@@ -311,6 +353,8 @@ pub struct Outcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
@@ -325,8 +369,17 @@ pub struct Outcome {
 impl Outcome {
     /// One line for the shell: `install io.gizlet.live 0.9.1: done`.
     pub fn line(&self) -> String {
-        let what = [Some(self.op.as_str()), self.id.as_deref(), self.version.as_deref(), self.tag.as_deref()]
-            .into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let what = [
+            Some(self.op.as_str()),
+            self.id.as_deref(),
+            self.asset.as_deref(),
+            self.version.as_deref(),
+            self.tag.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
         let status = match self.status {
             Status::Done => "done",
             Status::Rejected => "rejected",
@@ -491,11 +544,13 @@ fn parse_change(value: &Value, plan_schema: u64) -> Change {
     let Some(object) = value.as_object() else {
         return Change::Invalid { op: String::new(), id: None, message: "a change is not a JSON object".into() };
     };
-    let op = text(object, "op").unwrap_or_default();
+    let op = text(object, "op").or_else(|| text(object, "action")).unwrap_or_default();
     let id = text(object, "id").map(str::to_owned);
     let parsed = match op {
         "uninstall" => parse_uninstall(object),
         "install" => parse_install(object, plan_schema),
+        "asset_add" => parse_asset_add(object, plan_schema),
+        "asset_remove" => parse_asset_remove(object, plan_schema),
         "system" => parse_system(object),
         "" => Err("the change names no op".into()),
         other => Err(format!("this Gizlet OS cannot {other:?}")),
@@ -612,6 +667,65 @@ fn parse_install_assets(object: &Map<String, Value>, kind: Kind, plan_schema: u6
         });
     }
     Ok(out)
+}
+
+fn parse_asset_add(object: &Map<String, Value>, plan_schema: u64) -> Result<Change, String> {
+    if plan_schema < 3 {
+        return Err("asset_add requires plan schema 3".into());
+    }
+    let id = parse_id(object)?;
+    // Support both flat fields (`name`, `mount`, `size`, `sha256`, `file`) and nested `"asset": { ... }`
+    // matching card-tool v0.6.0 (`plan.json` schema 3).
+    let asset_obj = match object.get("asset") {
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err("asset must be a JSON object".into()),
+        None => object,
+    };
+    let Some(name) = text(asset_obj, "name").filter(|n| apps::is_valid_asset_name(n)) else {
+        return Err("asset_add has no valid asset name".into());
+    };
+    let mount = match asset_obj.get("mount").or_else(|| object.get("mount")) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(m)) if apps::is_valid_asset_mount(m) => m.clone(),
+        _ => return Err(format!("asset {name:?} has an invalid mount")),
+    };
+    let size = asset_obj
+        .get("size")
+        .or_else(|| object.get("size"))
+        .and_then(Value::as_u64)
+        .filter(|&s| (1..=apps::MAX_ASSET_PACK_BYTES).contains(&s))
+        .ok_or_else(|| format!("asset {name:?} has no valid size"))?;
+    let sha256 = text(asset_obj, "sha256")
+        .or_else(|| text(object, "sha256"))
+        .filter(|sum| is_sha256(sum))
+        .ok_or_else(|| format!("asset {name:?} has no valid sha256"))?;
+    let file = text(asset_obj, "file")
+        .or_else(|| text(object, "file"))
+        .ok_or_else(|| format!("asset {name:?} names no file"))?;
+    if !plain_name(file) || !file.ends_with(".gzla") {
+        return Err(format!("{file:?} is not an asset pack's name in the inbox"));
+    }
+    Ok(Change::AssetAdd(InboxAssetAdd {
+        id,
+        name: name.into(),
+        mount,
+        size,
+        sha256: sha256.into(),
+        file: file.into(),
+    }))
+}
+
+fn parse_asset_remove(object: &Map<String, Value>, plan_schema: u64) -> Result<Change, String> {
+    if plan_schema < 3 {
+        return Err("asset_remove requires plan schema 3".into());
+    }
+    let id = parse_id(object)?;
+    let name = text(object, "name")
+        .or_else(|| text(object, "asset"))
+        .or_else(|| object.get("asset").and_then(Value::as_object).and_then(|o| text(o, "name")))
+        .filter(|n| apps::is_valid_asset_name(n))
+        .ok_or("asset_remove has no valid asset name")?;
+    Ok(Change::AssetRemove { id, name: name.into() })
 }
 
 fn parse_system(object: &Map<String, Value>) -> Result<Change, String> {
@@ -874,6 +988,8 @@ impl Applier<'_> {
             Change::Invalid { message, .. } => Err(Failure::rejected(Code::Invalid, message.clone())),
             Change::Uninstall { id, kind } => self.uninstall(id, *kind, names),
             Change::Install(install) => self.install(install, names),
+            Change::AssetAdd(add) => self.asset_add(add, names),
+            Change::AssetRemove { id, name } => self.asset_remove(id, name, names),
             Change::System { tag, dir } => self.system(tag, dir),
         }
     }
@@ -952,6 +1068,8 @@ impl Applier<'_> {
         if self.library.in_use(id) {
             return Err(Failure::deferred(Code::Running, format!("{id} is in use")));
         }
+        let mounted_volumes = crate::local_assets::MountedVolumes::detect();
+        let mut bypass_inputs: Vec<apps::AssetInput> = Vec::new();
         if manifest.schema() == 4 {
             if install.assets.len() != manifest.assets.len() {
                 return Err(Failure::rejected(
@@ -967,8 +1085,8 @@ impl Applier<'_> {
                     ));
                 };
                 if declared.mount != planned.mount
-                    || declared.size != planned.size
-                    || declared.sha256 != planned.sha256
+                    || declared.size != Some(planned.size)
+                    || declared.sha256.as_deref() != Some(planned.sha256.as_str())
                 {
                     return Err(Failure::rejected(
                         Code::Invalid,
@@ -976,12 +1094,60 @@ impl Applier<'_> {
                     ));
                 }
             }
+        } else if manifest.schema() == 5 {
+            for planned in &install.assets {
+                let Some(declared) = manifest.assets.iter().find(|a| a.name == planned.name) else {
+                    return Err(Failure::rejected(
+                        Code::Invalid,
+                        format!("plan lists unknown asset {:?} for {id}", planned.name),
+                    ));
+                };
+                if !declared.download {
+                    return Err(Failure::rejected(
+                        Code::Invalid,
+                        format!("plan lists local-only asset {:?} for {id}", planned.name),
+                    ));
+                }
+                if declared.mount != planned.mount
+                    || declared.size != Some(planned.size)
+                    || declared.sha256.as_deref() != Some(planned.sha256.as_str())
+                {
+                    return Err(Failure::rejected(
+                        Code::Invalid,
+                        format!("plan asset {:?} does not match manifest.json", planned.name),
+                    ));
+                }
+            }
+            for declared in &manifest.assets {
+                if !declared.download || !declared.required {
+                    continue;
+                }
+                if install.assets.iter().any(|a| a.name == declared.name) {
+                    continue;
+                }
+                if crate::local_assets::has_ready_local_source(&self.prefix, id, declared, &mounted_volumes) {
+                    if let (Some(sz), Some(sum)) = (declared.size, declared.sha256.as_ref()) {
+                        bypass_inputs.push(apps::AssetInput {
+                            name: declared.name.clone(),
+                            mount: declared.mount.clone(),
+                            size: sz,
+                            sha256: sum.clone(),
+                            source: apps::AssetSource::LocalBypass,
+                        });
+                        continue;
+                    }
+                }
+                return Err(Failure::rejected(
+                    Code::Invalid,
+                    format!("plan is missing required asset {:?} declared by manifest.json", declared.name),
+                ));
+            }
         } else if !install.assets.is_empty() {
-            return Err(Failure::rejected(Code::Invalid, "assets are only valid for schema 4 packages"));
+            return Err(Failure::rejected(Code::Invalid, "assets are only valid for schema 4 and 5 packages"));
         }
 
-        let mut asset_inputs = Vec::with_capacity(install.assets.len());
-        let current_origin = (manifest.schema() == 4).then(|| self.store.origin(id)).flatten();
+        let mut asset_inputs = Vec::with_capacity(install.assets.len() + bypass_inputs.len());
+        let current_origin = (manifest.schema() >= 4).then(|| self.store.origin(id)).flatten();
         for asset in &install.assets {
             let verified_file = if let Some(file_name) = &asset.file {
                 let asset_path = self.dir.join(file_name);
@@ -1043,6 +1209,7 @@ impl Applier<'_> {
                 source: source_kind,
             });
         }
+        asset_inputs.extend(bypass_inputs);
 
         let source = install.source.as_ref().map(|source| LocalSource {
             repo: &source.repo,
@@ -1055,6 +1222,110 @@ impl Applier<'_> {
             .install_local_with_assets(self.library, &path, id, install.kind, source, &asset_inputs)
             .map_err(|e| classify(&e))?;
         let _ = install.favorite;
+        Ok(None)
+    }
+
+    fn asset_add(&self, add: &InboxAssetAdd, names: &mut Names) -> Result<Option<String>, Failure> {
+        let id = add.id.as_str();
+        let installed = self.library.get(id).map_err(|_| {
+            Failure::rejected(Code::Invalid, format!("{id} is not installed"))
+        })?;
+        self.remember(names, &installed.manifest);
+        if installed.manifest.schema() < 4 {
+            return Err(Failure::rejected(Code::Invalid, format!("{id} does not declare asset packs")));
+        }
+        let Some(declared) = installed.manifest.assets.iter().find(|a| a.name == add.name) else {
+            return Err(Failure::rejected(
+                Code::Invalid,
+                format!("{id} has no asset slot {:?}", add.name),
+            ));
+        };
+        if !declared.download {
+            return Err(Failure::rejected(
+                Code::Invalid,
+                format!("asset {:?} of {id} is local-only", add.name),
+            ));
+        }
+        if declared.mount != add.mount
+            || declared.size != Some(add.size)
+            || declared.sha256.as_deref() != Some(add.sha256.as_str())
+        {
+            return Err(Failure::rejected(
+                Code::Checksum,
+                format!("asset {:?} in plan does not match installed manifest.json", add.name),
+            ));
+        }
+        let path = self.dir.join(&add.file);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Failure::rejected(Code::Missing, format!("{} is not in the inbox", add.file)));
+            }
+            Err(e) => return Err(Failure::rejected(Code::Failed, format!("{}: {e}", add.file))),
+        };
+        if !meta.is_file() {
+            return Err(Failure::rejected(Code::Invalid, format!("{} is not a file", add.file)));
+        }
+        if meta.len() != add.size {
+            return Err(Failure::rejected(
+                Code::Checksum,
+                format!("{} has {} bytes, not {}", add.file, meta.len(), add.size),
+            ));
+        }
+        match sha256_file(&path) {
+            Ok(sum) if sum == add.sha256 => {}
+            Ok(_) => {
+                return Err(Failure::rejected(
+                    Code::Checksum,
+                    format!("{} does not match its SHA-256", add.file),
+                ));
+            }
+            Err(e) => return Err(Failure::rejected(Code::Failed, format!("{}: {e}", add.file))),
+        }
+        if self.library.in_use(id) {
+            return Err(Failure::deferred(Code::Running, format!("{id} is in use")));
+        }
+        self.store
+            .install_local_asset(self.library, id, &add.name, &path)
+            .map_err(|e| classify(&e))?;
+        Ok(None)
+    }
+
+    fn asset_remove(&self, id: &str, name: &str, names: &mut Names) -> Result<Option<String>, Failure> {
+        let Ok(installed) = self.library.get(id) else {
+            return Ok(Some(format!("{id} is not installed")));
+        };
+        self.remember(names, &installed.manifest);
+        if installed.manifest.schema() < 4 {
+            return Err(Failure::rejected(Code::Invalid, format!("{id} does not declare asset packs")));
+        }
+        let Some(declared) = installed.manifest.assets.iter().find(|a| a.name == name) else {
+            return Err(Failure::rejected(
+                Code::Invalid,
+                format!("{id} has no asset slot {name:?}"),
+            ));
+        };
+        if !declared.download {
+            return Err(Failure::rejected(
+                Code::Invalid,
+                format!("asset {name:?} of {id} is local-only"),
+            ));
+        }
+        if declared.required {
+            return Err(Failure::rejected(
+                Code::Invalid,
+                format!("asset {name:?} of {id} is required and cannot be removed"),
+            ));
+        }
+        if !self.library.is_hosted_asset_installed(&installed, name) {
+            return Ok(Some(format!("asset {name} is not installed")));
+        }
+        if self.library.in_use(id) {
+            return Err(Failure::deferred(Code::Running, format!("{id} is in use")));
+        }
+        self.store
+            .remove_asset(self.library, id, name)
+            .map_err(|e| classify(&e))?;
         Ok(None)
     }
 

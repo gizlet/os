@@ -4,8 +4,9 @@
 //!
 //! | Path | Owner and mode |
 //! | --- | --- |
-//! | `device/`, `packages/`, `packages/apps/`, `packages/services/`, `runtime/`, `launcher-releases/`, `ota/`, `cache/`, `cache/apps/` | root 0711 |
+//! | `device/`, `packages/`, `packages/apps/`, `packages/services/`, `runtime/`, `launcher-releases/`, `ota/`, `cache/`, `cache/apps/`, `user-assets/`, `rom-cache/` | root 0711 |
 //! | `packages/apps/<id>/`, `packages/services/<id>/`, the Launcher releases | root, folders 0755, files 0755 when executable, else 0644 |
+//! | `user-assets/<id>/<slot>/`, `rom-cache/<id>/` | root, folders 0755, files 0644 (never executable) |
 //! | `store/`, `settings/`, `inbox/`, `print/`, `downloads/` | root 0700 |
 //! | `/data/profiles/`, `profiles/<p>/launcher/` | root 0700 |
 //! | `profiles/<p>/`, `profiles/<p>/apps/`, `profiles/<p>/services/` | root 0711 |
@@ -44,6 +45,8 @@ pub enum Modes {
     Package,
     /// A profile's shared home: folders 02770, files 0660, or 0770 when their owner may run them.
     Home,
+    /// Read-only user asset data or ROM cache: root-owned folders 0755, files 0644 (never executable).
+    ReadOnlyData,
 }
 
 /// The owner a tree should have, and its modes.
@@ -69,6 +72,12 @@ impl Rule {
     pub fn private(uid: u32) -> Rule {
         Rule { uid, gid: uid, top: Some(0o700), modes: Modes::Keep }
     }
+
+    /// Imported user assets (`device/user-assets/<id>/<name>/`) and `.zip` ROM cache
+    /// (`device/rom-cache/<id>/`): root-owned 0755 dirs, 0644 files (read-only to app UIDs).
+    pub fn read_only_asset() -> Rule {
+        Rule { uid: 0, gid: 0, top: Some(0o755), modes: Modes::ReadOnlyData }
+    }
 }
 
 /// The mode `modes` wants for a folder (`dir`) or a file whose mode is `mode`.
@@ -82,6 +91,8 @@ pub fn wanted(modes: Modes, dir: bool, mode: u32) -> u32 {
         Modes::Home if dir => 0o2770,
         Modes::Home if mode & 0o100 != 0 => 0o770,
         Modes::Home => 0o660,
+        Modes::ReadOnlyData if dir => 0o755,
+        Modes::ReadOnlyData => 0o644,
     }
 }
 
@@ -166,9 +177,19 @@ pub fn prepare(library: &Library) {
         }
     };
     note(&device, fix_dir(&device, 0, 0, 0o711));
-    for name in ["packages", "packages/apps", "packages/services", "packages/runtimes", "runtime", "launcher-releases", "ota", "cache", "cache/apps", "shared"] {
+    for name in ["packages", "packages/apps", "packages/services", "packages/runtimes", "runtime", "launcher-releases", "ota", "cache", "cache/apps", "shared", "user-assets", "rom-cache"] {
         let dir = device.join(name);
         note(&dir, fix_dir(&dir, 0, 0, 0o711));
+    }
+    for app_dir in subfolders(&device.join("user-assets")) {
+        note(&app_dir, fix_dir(&app_dir, 0, 0, 0o711));
+        for slot_dir in subfolders(&app_dir) {
+            note(&slot_dir, fix_tree(&slot_dir, &Rule::read_only_asset()));
+        }
+    }
+    // `.zip` ROM caches under `device/rom-cache/<id>/` stay strictly under root-owned ancestors (0755/0644).
+    for app_dir in subfolders(&device.join("rom-cache")) {
+        note(&app_dir, fix_tree(&app_dir, &Rule::read_only_asset()));
     }
     for name in ["store", "settings", "inbox", "print", "downloads"] {
         let dir = device.join(name);

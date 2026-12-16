@@ -165,7 +165,8 @@ fn reads_a_plan_as_the_desktops_write_it() {
                ["io.gizlet.live-0.9.1-aarch64-unknown-linux-gnu-lite.gzl", "local.gzl", "system-v0.5.1"]);
 
     assert!(matches!(parse_plan(br#"{"schema": 2, "id": "x-2", "changes": []}"#), Pending::Plan(_)));
-    assert_eq!(parse_plan(br#"{"schema": 3, "id": "x-3", "changes": []}"#), Pending::Newer { id: "x-3".into(), schema: 3 });
+    assert!(matches!(parse_plan(br#"{"schema": 3, "id": "x-3", "changes": []}"#), Pending::Plan(_)));
+    assert_eq!(parse_plan(br#"{"schema": 4, "id": "x-4", "changes": []}"#), Pending::Newer { id: "x-4".into(), schema: 4 });
     for bad in [&b"not json"[..], b"[]", br#"{"id": "x", "changes": []}"#, br#"{"schema": 1, "changes": []}"#, br#"{"schema": 1, "id": "x"}"#, br#"{"schema": 1, "id": "../x", "changes": []}"#] {
         assert!(matches!(parse_plan(bad), Pending::Unreadable(_)), "{}", String::from_utf8_lossy(bad));
     }
@@ -457,7 +458,7 @@ fn an_apply_cut_short_goes_on_where_it_stopped() {
     card.library.install(&card.dir.join("a.gzl")).unwrap();
     let earlier = Results {
         schema: 1, plan: "p-resume".into(), from: "Gizlet for macOS 0.2.0".into(), started: "2026-12-07T09:41:02Z".into(), finished: None,
-        results: vec![Outcome { op: "install".into(), id: Some("io.gizlet.a".into()), version: Some("1.0.0".into()), tag: None, status: Status::Done, code: None, message: None, at: "2026-12-07T09:41:10Z".into() }],
+        results: vec![Outcome { op: "install".into(), id: Some("io.gizlet.a".into()), asset: None, version: Some("1.0.0".into()), tag: None, status: Status::Done, code: None, message: None, at: "2026-12-07T09:41:10Z".into() }],
     };
     write_results(&card.inbox(), &earlier).unwrap();
     let mut seen = Vec::new();
@@ -556,12 +557,12 @@ fn system_updates_are_rejected_or_wait_as_the_staging_says() {
 fn a_plan_for_a_newer_system_or_an_unreadable_one() {
     let card = Card::new("newer");
     let inbox = card.inbox();
-    fs::write(inbox.join(PLAN), br#"{"schema": 3, "id": "p-3", "changes": [{"op": "install", "file": "x.gzl"}]}"#).unwrap();
+    fs::write(inbox.join(PLAN), br#"{"schema": 4, "id": "p-4", "changes": [{"op": "install", "file": "x.gzl"}]}"#).unwrap();
     fs::write(inbox.join("x.gzl"), "x").unwrap();
     let applied = card.apply(&staged());
-    assert_eq!(applied.newer, Some(3));
+    assert_eq!(applied.newer, Some(4));
     assert_eq!(card.entries(), [PLAN, "x.gzl"], "left for a newer Gizlet OS");
-    assert!(matches!(state(&card.prefix()).pending, Pending::Newer { schema: 3, .. }));
+    assert!(matches!(state(&card.prefix()).pending, Pending::Newer { schema: 4, .. }));
     fs::write(inbox.join(PLAN), b"{\"schema\": 1, \"id\": \"p-1\", \"changes\": [").unwrap();
     card.apply(&staged());
     assert!(card.entries().is_empty(), "an unreadable plan goes with its files");
@@ -577,7 +578,7 @@ fn progress_counts_the_finished_changes_while_applying() {
     assert!(state.applying, "the lock says an apply runs");
     assert_eq!(state.progress(), Some((0, 2)));
     state.results = Some(Results { schema: 1, plan: "p-progress".into(), from: String::new(), started: String::new(), finished: None,
-        results: vec![Outcome { op: "install".into(), id: Some("io.gizlet.a".into()), version: None, tag: None, status: Status::Done, code: None, message: None, at: String::new() }] });
+        results: vec![Outcome { op: "install".into(), id: Some("io.gizlet.a".into()), asset: None, version: None, tag: None, status: Status::Done, code: None, message: None, at: String::new() }] });
     assert_eq!(state.progress(), Some((1, 2)));
     state.applying = false;
     assert_eq!(state.progress(), None);
@@ -617,7 +618,7 @@ fn times_are_utc_rfc3339() {
 
 #[test]
 fn outcomes_read_as_lines() {
-    let outcome = Outcome { op: "system".into(), id: None, version: None, tag: Some("v0.5.1".into()), status: Status::Rejected,
+    let outcome = Outcome { op: "system".into(), id: None, asset: None, version: None, tag: Some("v0.5.1".into()), status: Status::Rejected,
         code: Some(Code::Signature), message: Some("bundle signature does not verify".into()), at: String::new() };
     assert_eq!(outcome.line(), "system v0.5.1: rejected (signature): bundle signature does not verify");
     let written = serde_json::to_value(&outcome).unwrap();
@@ -938,4 +939,140 @@ fn inbox_schema2_parses_and_applies_split_assets_with_file_and_reuse() {
     assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "1.2.0");
     assert_eq!(fs::read(card.library.apps_dir().join(LIVE).join("assets/data.pak")).unwrap(), b"PAK-CONTENT");
     assert_eq!(card.entries(), [RESULTS]);
+}
+
+#[test]
+fn inbox_v3_asset_add_flat_and_nested_and_asset_remove() {
+    let card = Card::new("schema3-dlc");
+    let base_gzla = make_inbox_gzla(LIVE, "base", "data", &[("core.pak", b"CORE", 0o100644)]);
+    let voice_gzla = make_inbox_gzla(LIVE, "zh-audio", "audio/zh", &[("intro.ogg", b"VOICE", 0o100644)]);
+    let hd_gzla = make_inbox_gzla(LIVE, "hd-pack", "hd", &[("tex.bin", b"HDTEX", 0o100644)]);
+
+    // Schema 5 package with required hosted `base`, optional hosted `zh-audio` & `hd-pack`, and local-only `rom`.
+    let m5 = serde_json::json!({
+        "schema": 5, "kind": "app", "id": LIVE, "name": "Schema 5 Inbox",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/hello",
+        "assets": [
+            {
+                "name": "base", "mount": "data", "download": true, "required": true,
+                "size": base_gzla.len(), "sha256": crate::store::sha256_hex(&base_gzla)
+            },
+            {
+                "name": "zh-audio", "mount": "audio/zh", "download": true, "required": false,
+                "title": "Chinese Audio",
+                "size": voice_gzla.len(), "sha256": crate::store::sha256_hex(&voice_gzla)
+            },
+            {
+                "name": "hd-pack", "mount": "hd", "download": true, "required": false,
+                "title": "HD Textures",
+                "size": hd_gzla.len(), "sha256": crate::store::sha256_hex(&hd_gzla)
+            },
+            {
+                "name": "rom", "kind": "file", "mount": "game.gba", "download": false, "required": false
+            }
+        ]
+    });
+    let m5_bytes = m5.to_string().into_bytes();
+    let app_gzl = make_zip_sums(&[("manifest.json", &m5_bytes, 0o100644), ("bin/hello", b"#!/bin/sh\necho hi\n", 0o100755)]);
+
+    // Schema 2 plan must reject `asset_add` and `asset_remove`.
+    let s2_reject = serde_json::json!({
+        "schema": 2, "id": "p-s2-rej", "changes": [
+            {
+                "op": "asset_add", "id": LIVE, "name": "zh-audio", "mount": "audio/zh",
+                "size": voice_gzla.len(), "sha256": crate::store::sha256_hex(&voice_gzla),
+                "file": "zh.gzla"
+            },
+            { "op": "asset_remove", "id": LIVE, "name": "zh-audio" }
+        ]
+    });
+    let Pending::Plan(p2) = parse_plan(&serde_json::to_vec(&s2_reject).unwrap()) else { panic!() };
+    assert!(matches!(&p2.changes[0], Change::Invalid { message, .. } if message.contains("schema 3")));
+    assert!(matches!(&p2.changes[1], Change::Invalid { message, .. } if message.contains("schema 3")));
+
+    // 1. Install Schema 5 base app (with only required `base` asset; optional & local omitted).
+    fs::write(card.inbox().join("live-1.0.0.gzl"), &app_gzl).unwrap();
+    fs::write(card.inbox().join("base.gzla"), &base_gzla).unwrap();
+    let p_install = serde_json::json!({
+        "schema": 3, "id": "p-v3-install", "from": "card-tool 0.6.0",
+        "changes": [{
+            "op": "install", "file": "live-1.0.0.gzl", "id": LIVE, "version": "1.0.0", "kind": "app",
+            "size": app_gzl.len(), "sha256": crate::store::sha256_hex(&app_gzl),
+            "repo": REPO, "repository_id": 77, "channel": "stable",
+            "assets": [{
+                "name": "base", "mount": "data", "file": "base.gzla",
+                "size": base_gzla.len(), "sha256": crate::store::sha256_hex(&base_gzla)
+            }]
+        }]
+    });
+    fs::write(card.inbox().join(PLAN), serde_json::to_vec_pretty(&p_install).unwrap()).unwrap();
+    let res1 = card.apply(&staged());
+    assert_eq!((res1.done, res1.rejected, res1.finished), (1, 0, true));
+    let app_dir = card.library.apps_dir().join(LIVE);
+    assert_eq!(fs::read(app_dir.join("data/core.pak")).unwrap(), b"CORE");
+    assert!(!app_dir.join("audio/zh/intro.ogg").exists());
+    // Write a profile save to ensure DLC add/remove preserves saves.
+    let save_dir = card.library.saves(LIVE);
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(save_dir.join("slot0.sav"), b"MY-SAVE").unwrap();
+
+    // 2. Plan schema 3: flat `asset_add` + nested `"asset": {...}` `asset_add` (using `action` alias),
+    //    deferred once while app is running (keeping BOTH `.gzla` files in inbox), then applied cleanly!
+    fs::write(card.inbox().join("zh.gzla"), &voice_gzla).unwrap();
+    fs::write(card.inbox().join("hd.gzla"), &hd_gzla).unwrap();
+    let p_add = serde_json::json!({
+        "schema": 3, "id": "p-v3-add", "from": "card-tool 0.6.0",
+        "changes": [
+            {
+                "op": "asset_add", "id": LIVE, "name": "zh-audio", "mount": "audio/zh",
+                "size": voice_gzla.len(), "sha256": crate::store::sha256_hex(&voice_gzla),
+                "file": "zh.gzla"
+            },
+            {
+                "action": "asset_add", "id": LIVE,
+                "asset": {
+                    "name": "hd-pack", "mount": "hd",
+                    "size": hd_gzla.len(), "sha256": crate::store::sha256_hex(&hd_gzla),
+                    "file": "hd.gzla"
+                }
+            }
+        ]
+    });
+    fs::write(card.inbox().join(PLAN), serde_json::to_vec_pretty(&p_add).unwrap()).unwrap();
+    {
+        let _running = card.library.open_for_run(LIVE).unwrap();
+        let deferred = card.apply(&staged());
+        assert_eq!((deferred.done, deferred.deferred, deferred.finished), (0, 2, false));
+        assert_eq!(card.entries(), ["hd.gzla", PLAN, RESULTS, "zh.gzla"]);
+    }
+    let res2 = card.apply(&staged());
+    assert_eq!((res2.done, res2.rejected, res2.deferred, res2.finished), (2, 0, 0, true));
+    assert_eq!(fs::read(app_dir.join("audio/zh/intro.ogg")).unwrap(), b"VOICE");
+    assert_eq!(fs::read(app_dir.join("hd/tex.bin")).unwrap(), b"HDTEX");
+    assert!(app_dir.join(".gizlet/assets/zh-audio.CHECKSUMS").is_file());
+    assert!(app_dir.join(".gizlet/assets/hd-pack.CHECKSUMS").is_file());
+    assert_eq!(card.entries(), [RESULTS]);
+    let results2 = card.results();
+    assert_eq!(results2.results[0].asset.as_deref(), Some("zh-audio"));
+    assert_eq!(results2.results[1].asset.as_deref(), Some("hd-pack"));
+
+    // 3. Plan schema 3: `asset_remove` removes optional `zh-audio` (pruning `audio/zh` & `audio`),
+    //    and rejects removing required `base`.
+    let p_rm = serde_json::json!({
+        "schema": 3, "id": "p-v3-rm", "from": "card-tool 0.6.0",
+        "changes": [
+            { "op": "asset_remove", "id": LIVE, "name": "zh-audio" },
+            { "op": "asset_remove", "id": LIVE, "name": "base" }
+        ]
+    });
+    fs::write(card.inbox().join(PLAN), serde_json::to_vec_pretty(&p_rm).unwrap()).unwrap();
+    let res3 = card.apply(&staged());
+    assert_eq!((res3.done, res3.rejected, res3.finished), (1, 1, true));
+    assert!(!app_dir.join("audio").exists(), "empty parent dirs pruned after DLC removal");
+    assert!(!app_dir.join(".gizlet/assets/zh-audio.CHECKSUMS").exists());
+    assert_eq!(fs::read(app_dir.join("data/core.pak")).unwrap(), b"CORE");
+    assert_eq!(fs::read(app_dir.join("hd/tex.bin")).unwrap(), b"HDTEX");
+    assert_eq!(fs::read(save_dir.join("slot0.sav")).unwrap(), b"MY-SAVE");
+    assert_eq!(card.results().results[1].code, Some(Code::Invalid));
 }
