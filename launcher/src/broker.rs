@@ -83,7 +83,8 @@ pub fn policy(caller: &Caller, args: &[String]) -> Result<Allowed, String> {
         ["run", id, ..] if apps::is_valid_id(id) => Ok(Allowed::Command),
         // The host proxy's commands: root checks each against what the profile granted the app.
         ["host", "mock", ..] => Err("`gizlet host mock` is for computers".into()),
-        ["host", _, ..] if !caller.service => Ok(Allowed::Command),
+        // `gizlet host` alone prints its commands.
+        ["host", ..] if !caller.service => Ok(Allowed::Command),
         ["service", action, id, rest @ ..]
             if matches!(*action, "start" | "stop" | "restart" | "status" | "enable" | "disable" | "logs")
                 && (rest.is_empty() || (*action == "logs" && rest == ["-f"])) =>
@@ -608,9 +609,13 @@ mod tests {
             "print submit - --media A4 --json", "print submit - --wait",
             "download submit - --json", "download capabilities --json", "download watch --json", "shared migrate library --json",
             "run io.gizlet.ppsspp", "run io.gizlet.ppsspp --games /media/tf2",
+            // Root checks each against what the profile granted; alone it prints the commands.
+            "host", "host apps --json", "host launch io.gizlet.ppsspp -- --games", "host fs ls tf2 roms",
         ] {
             assert_eq!(check(&app, allowed), Ok(Allowed::Command), "{allowed}");
         }
+        assert!(check(&app, "host mock --socket /tmp/x").unwrap_err().contains("for computers"));
+        assert!(check(&caller(true), "host apps").is_err(), "services have no host proxy");
         assert_eq!(check(&app, "print cancel 7"), Ok(Allowed::Cancel(7)));
         for (refused, says) in [
             ("install /home/x.gzl", "`gizlet install` is not available to apps"),

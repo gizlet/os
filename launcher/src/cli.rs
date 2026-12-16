@@ -22,6 +22,12 @@ usage: gizlet <command>
                          for it; pressing Home (FN) ends it
   start ID               hand the screen from the launcher to an app, or to
                          a service's settings
+  host COMMAND [--json]  from an app: ask for what its profile granted it
+                         (its apps, status, system pages, files, saves,
+                         packages); gizlet host alone lists the commands
+  session --launcher PATH
+                         run the screen's programs in turn from boot
+                         (start.sh does)
   download submit -|list|status ID|cancel ID|watch|capabilities [--json]
   shared usage [APP] [--json] | clear APP --yes | migrate PATH --json
   target                 print this device's target triple and tier

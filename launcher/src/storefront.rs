@@ -2236,6 +2236,7 @@ fn update_card(update: &UpdateStatus) -> Summary {
         channels: None,
         capabilities: None,
         platform: update.platform.clone(),
+        permissions: Vec::new(),
     }
 }
 

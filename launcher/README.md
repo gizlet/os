@@ -7,7 +7,7 @@ Pages are laid out in logical units. rayui makes the screen 720 units tall and a
 | Page | What it does |
 | --- | --- |
 | Welcome | First-boot 3D Cover Flow language carousel (`Language::CONCRETE`) followed by a localized GPU welcome animation with procedural audio; shown once on a fresh card (`/data/device/settings/welcome-pending`) and never on OTA upgrades |
-| Home | Up to 8 most recently played or installed apps on a 3D carousel (plus a 9th-slot View All card when more than 8 are installed), with a centered Dock of Library, Services, Store, [Now Playing], Settings and Power below |
+| Home | Up to 8 most recently played or installed apps on a 3D carousel (plus a 9th-slot View All card when more than 8 are installed), with a centered Dock below: the profile's own [home launcher](#custom-launchers) when it has one, then Library, Services, Store, [Now Playing], Settings and Power |
 | Library | A unified 4-column grid of all installed games and apps ordered by recent use, with a dynamic single-row installed platform bar (`L`/`R`) and a slide-out Tag filter drawer (`X`). Press `A` to launch or `Y` for details. |
 | Services | A 4-column grid of installed `.gzl` background services with running status sublines and a slide-out service Tag drawer (`X`). Press `A` or `Y` to manage status, start-at-boot controls, and details. |
 | Store | Featured cards and Fame-sorted paginated catalogs for Games, Apps, and Services from gizlet.io, updates, search (`Y`), lookup by GitHub repository or Short ID (`X`), and each gizlet's page |
@@ -115,12 +115,13 @@ The Launcher saves each Store app's category on the device. Opening the Store re
 
 Any other schema, a schema 2 manifest without `kind`, and a schema 1 manifest whose `kind` is not `app` are refused. [Manifest contract](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#manifestjson)
 
-Two optional fields concern what a package may do without root (see [Users and permissions](#users-and-permissions)). Every install checks them, from the Store, the inbox and `gizlet install`, and refuses a package that breaks a rule:
+Three optional fields concern what a package may do without root (see [Users and permissions](#users-and-permissions)). Every install checks them, from the Store, the inbox and `gizlet install`, and refuses a package that breaks a rule:
 
 | Field | For | Rule |
 | --- | --- | --- |
 | `rootfs` | Apps | A SquashFS image in the package, by a relative path to a regular file, such as `"runtime.sqfs"` |
 | `capabilities` | Services | Kernel capabilities from `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, each once |
+| `permissions` | Apps | What the app may ask of the root side once a profile grants it, from `apps.read`, `apps.launch`, `status.read`, `system.open`, `device.control`, `fs.external`, `saves.manage` and `packages.manage`, each once. See [Permissions](#permissions) |
 
 The installer accepts stored or deflated entries with canonical relative names. It rejects links, devices, setuid files, encryption and ZIP64, verifies every file against `CHECKSUMS`, and checks the reverse-DNS `id` and whether the device supports the package's `target` and `tier` (`aarch64-unknown-linux-gnu` or a static `-musl` program, and `lite` on the R36S). The package is unpacked beside the installed version and replaces it only when complete.
 
@@ -173,7 +174,7 @@ An app that plays for a long time without input can hold the device through gizl
 
 When the battery falls to 3 % on battery power, gizlet-power sends `battery-low` and ends every lease, so the device sleeps as usual. Unknown lines are ignored. [lease.h](../services/power/lease.h)
 
-The launcher hands the screen to an app by writing its ID to `/run/gizlet-launch` and quitting. [start.sh](start.sh), the boot entry, then runs the app and starts the launcher again when it exits. On a computer the app opens beside the launcher.
+The launcher hands the screen to an app by writing its ID to `/run/gizlet-launch` and quitting. [start.sh](start.sh), the boot entry, hands its loop to `gizlet session`, which then runs the app and starts the launcher again when it exits, one program at a time (see [The session](#the-session)). On a computer the app opens beside the launcher.
 
 Press B to go back one level in Launcher Settings. From the category list, B returns to the page that opened Settings. Press Home (the R36S's Fn key) to close a foreground program, including a service's separate settings program, and return to its caller. The Launcher restores the page, selection, and scroll position from before the handoff. When an app opens another with `gizlet run`, Fn ends the inner run first.
 
@@ -190,6 +191,9 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet list` | Lists installed apps: ID, version and name |
 | `gizlet run ID [ARGS]` | Runs it here and waits; the screen must be free, as in the recovery shell |
 | `gizlet start ID` | Asks the launcher on the screen to quit and run it, then come back |
+| `gizlet run --launcher-mode\|--preview ID` | Runs an app as the profile's [home launcher](#custom-launchers), or tries it out with only its read permissions; root only, as `gizlet session` and the built-in Launcher do |
+| `gizlet session --launcher PATH` | Runs the screen's programs in turn from boot: the built-in Launcher at `PATH`, the profile's launcher and the apps they start. [start.sh](start.sh) runs it |
+| `gizlet host COMMAND [--json]` | From an app: asks what its profile granted it, as [the host proxy](#the-host-proxy) does. `gizlet host` alone lists the commands; `gizlet host mock` serves the proxy on a computer |
 | `gizlet target` | Prints the target triple and tier packages must match |
 | `gizlet network site` | Prints the device's effective official Gizlet HTTPS origin |
 | `gizlet input resolve [--json \| --sh]` | Prints the effective Gizlet input mapping resolved from `GIZLET_INPUT_CONFIG` and `GIZLET_SWAP_AB` as JSON (default) or POSIX shell `KEY=VALUE` lines |
@@ -268,6 +272,102 @@ An app can ask for a Store app to be installed or updated: `gizlet store install
 
 - **Above the app.** Where the kernel has `/dev/gizlet-osd`, a bar on that overlay (at most 448×128, centered at the top of the screen, drawn on the CPU in Gizlet Sans in the profile's language) shows who asks, what, its version and size, with **A Install** and **B Cancel**, and across its bottom the sequence to press. The buttons are read from evdev through gizlet-device-input's mapping, with Swap A/B applied, and the gamepads are grabbed while the bar shows when they can be, so the app does not see the person's presses. Home cancels too, and as always it also ends the app. A press counts only once the button has been seen up after the bar appeared. The bar waits for an answer and then hides; an accepted install goes to the Store's queue like one started from the Store page. The overlay has one owner at a time: the volume capsule opens it only while it shows, so a bar waits up to three seconds for it.
 - **Back in the Launcher.** Without the overlay (older kernels, QEMU) the request is written to `/run/gizlet/confirm/<n>.json` (root, 0700 folder, 0600 file) and the app's command exits with status 75, saying the install waits for confirmation in the Launcher. The same app asking again for the same gizlet replaces its request. When the Launcher is on screen it shows each waiting request, oldest first, as a dialog with a sequence of its own: the sequence, then A, installs, through the Store's queue, and B cancels. A request is deleted once answered and queued, refused or failed; a request that cannot be read is deleted, and the folder empties at every boot.
+
+## Custom launchers
+
+An app can be a profile's home screen in place of the built-in one: a launcher of its own design that lists the apps, shows the device's status and opens games and system pages. It gets each of those through a permission the person grants it, profile by profile, and asks for them over a socket of its own; the built-in Launcher stays underneath for updates, settings and recovery. [Permissions](src/permissions.rs) · [Session](src/handoff.rs) · [Host proxy](src/host_broker/mod.rs) · [In the built-in Launcher](src/app/launcher.rs)
+
+### Permissions
+
+An app lists what it will ask for as `permissions` in `gizlet.toml`, which its build copies into `manifest.json`. Only apps declare them, each once, from:
+
+| Permission | Lets the app |
+| --- | --- |
+| `apps.read` | List the installed apps (and services), with their icons, colours, last play and whether an update waits; hear how the last app it started ended |
+| `apps.launch` | Hand the screen to another installed app, or bring back the one playing in the background |
+| `status.read` | Read the battery, network, Bluetooth, volume, brightness, what plays and the Store's downloads, and hear when they change |
+| `system.open` | Hand the screen to a page of the built-in Launcher: its home, Settings or one of its categories, the Store, profiles, power |
+| `device.control` | Set the volume, mute and brightness, control what plays and its volume, cancel a download, put the device to sleep |
+| `fs.external` | Manage files on the TF2 card and USB drives: list, stat, make folders, copy, move, delete |
+| `saves.manage` | Back up an app's saves in the current profile as a zip in `/home`, restore one, clear them |
+| `packages.manage` | See storage use, install a `.gzl` from `/home` or the TF2 card, uninstall apps |
+
+Installing grants nothing. Each profile keeps what its person turned on, app by app, in `launcher/permissions.json` (root, 0600), so one profile's choices never reach another: press Y on the app for its details, where **Permissions** lists each with a switch. An update keeps what was granted for the permissions it still declares; one it adds starts off, and its details say the new version asks for more. Uninstalling forgets the app in every profile. In kids mode `fs.external`, `saves.manage` and `packages.manage` are never given, and neither are controls of what plays and downloads. The Store's page of an app lists what it declares before it is installed.
+
+What the app gets when `gizlet run` starts it is what it declares and its profile granted. Restoring or clearing saves, installing and uninstalling also wait for the person's answer on the [confirmation bar](#confirming-installs-from-apps), with a sequence of its own, and a wrong answer locks the app out of them until the next boot.
+
+### Choosing a launcher
+
+An app that declares `apps.read` or `apps.launch` can be a launcher. Its details have **Set as home launcher** and **Try it (read-only)**; **Settings → Profiles**, on a profile, has **Home launcher**, where a parent picks one for a kids profile too (it joins the kid's allowed apps), or **System home** for none. The setting is `launcher = ID` in the profile's `launcher/settings.ini`. Choosing an app for the first time turns on what it declares but files, saves and packages, which the person turns on under **Launcher permissions** when they want them. Trying one out runs it with only the `apps.read` and `status.read` it declares, whatever was granted, and ends back in the built-in Launcher.
+
+The launcher takes the screen once the person is back on the built-in home, and from then on at every boot. The dock's first button, **Open** *launcher*, goes back to it after the person quit it. To update or change a launcher, quit it (FN → Quit) and use the built-in Store, or its details: the package manager does not replace a package while it runs.
+
+### The session
+
+[start.sh](start.sh) hands the screen to `gizlet session` (root), which runs one program at a time with the whole device: the built-in Launcher, the profile's launcher (`gizlet run --launcher-mode ID`) and the apps either one starts. Nothing nests: a launcher that opens a game ends first, so the game has all the memory, the display and the sound card, and the session starts the launcher again after the game ends or goes to the [background](#background-audio).
+
+- The built-in Launcher always starts first, so a system update is confirmed and the first boot's welcome shows before anything else. At an ordinary boot it sends the boot splash `finish` and hands the screen to the profile's launcher without opening the display, so nothing flashes in between.
+- What runs next is written to `/run/gizlet-handoff.json` (root, 0600): `next` (an app with its arguments, a launcher, or a system page), `return_to`, and the `return_context` the launcher hears next: `reason` (`app_exit` or `app_background`), `app_id`, `duration_secs`, `exit_code` and `backgrounded`.
+- A page a launcher opens with `system.open` comes back to the launcher when the person leaves it with B: the page's category list, the Store's page, the profile list, or the power dialog closed. `system.open("home")` stays on the built-in home.
+- Quitting the launcher from the FN menu, or a launcher that exits with status 0 on its own, also leaves the built-in home on screen until the person goes back (`/run/gizlet-stay-home`).
+- A launcher that fails within 10 seconds of starting is started again; after the third time in a row (`/run/gizlet-launcher-crashes.json`) the built-in home stays, saying so, with **Retry**, **Use system home** and **Stay here**. A failure after longer is started again at once.
+- While the launcher has the screen (`/run/gizlet-launcher-active` holds its ID and PID), `gizlet start ID`, Remote Connection and the FN menu's **Open** ask it for the app: it hears `session.handoff`, and is ended 1.5 seconds later if it has not quit.
+
+### The host proxy
+
+When `gizlet run` starts an app that gets a permission, or a launcher, it listens on a Unix socket of the app's own, `/run/gizlet/host/<hash>.sock` (0600, the app's user's; the hash is the ID's SHA-256 prefix, with `-<pid>` added while another run of the app listens), and names it in `GIZLET_HOST_SOCK`. Every connection's peer must be the app's user (`SO_PEERCRED`). It speaks JSON lines of at most 256 KiB:
+
+```json
+{"type":"hello","version":1,"mode":"launcher","kids_mode":false,"capabilities":["apps.read","apps.launch","status.read"],"profile":{"id":"default","name":"Idy","language":"zh-CN","theme":"dark","swap_ab":false,"clock_24h":true,"battery_percent":true,"ui_sounds":true},"return_context":{"reason":"app_exit","app_id":"io.gizlet.overeaten","duration_secs":1420,"exit_code":0,"backgrounded":false}}
+{"id":1,"method":"apps.launch","params":{"id":"io.gizlet.overeaten","args":[]}}
+{"id":1,"ok":true,"result":{"handoff":"exit_to_run"}}
+{"id":2,"method":"fs.external.ls","params":{"volume":"tf2","path":"roms"}}
+{"id":2,"ok":false,"error":{"code":"permission_denied","message":"permission fs.external is not granted","permission":"fs.external"}}
+{"type":"event","event":"status.changed","data":{"battery":{"percent":82,"charging":false},"network":{"online":true,"kind":"wifi","signal":71,"usb_sharing":false},"bluetooth":{"connected":0},"audio":{"volume":45,"muted":false,"output":"speaker"},"brightness":60}}
+```
+
+`mode` is `launcher`, `preview` (tried out) or `app`; `capabilities` is what the app may do now. Params are an object, and a key a method does not take is refused.
+
+| Method | Permission | Params → result |
+| --- | --- | --- |
+| `hello` | — | The greeting again |
+| `apps.list` | `apps.read` | `include_services`, `include_self` → `apps`: each one's `id`, `kind`, `name`, `localized_name`, `category`, `tags`, `platform`, `version`, `icon_path` (a file every app can read), `color`, `background`, `running`, `last_played_at`, `installed_at`, `has_update` and `is_self`; kids mode lists only the allowed ones |
+| `apps.get` | `apps.read` | `id` → `app` |
+| `apps.launch` | `apps.launch` | `id`, `args` (up to 64 strings) → `handoff: exit_to_run` |
+| `apps.resume` | `apps.launch` | `id` of the app in the background → `handoff: exit_to_resume` |
+| `status.get` | `status.read` | → `battery`, `network`, `bluetooth`, `audio`, `brightness`, `now_playing` |
+| `downloads.list` | `status.read` | → `jobs` |
+| `system.open` | `system.open` | `target`: `home`, `services`, `service_detail/ID`, `app_detail/ID`, `now_playing`, `profiles`, `power`, `store`, `store/search`, `store/updates`, `store/detail/KEY`, `settings` or `settings/CATEGORY` → `handoff: exit_to_system`; kids mode opens only `home`, `profiles` and `power` |
+| `device.set_volume`, `device.set_brightness` | `device.control` | `percent` (brightness 5–100) |
+| `device.set_muted` | `device.control` | `muted` |
+| `media.command` | `device.control` | `id`, `command` (`play`, `pause`, `next`, `previous`, `stop`, `seek` or `skipto` with `arg`) |
+| `media.set_volume` | `device.control` | `id`, `percent` |
+| `downloads.cancel`, `power.sleep` | `device.control` | `id` of the gizlet; nothing |
+| `fs.external.volumes` | `fs.external` | → `volumes`: `tf2` and USB drives, with their space |
+| `fs.external.ls`, `.stat`, `.mkdir`, `.rm` | `fs.external` | `volume`, `path` relative to it; `.rm` takes `recursive` |
+| `fs.external.copy`, `.move` | `fs.external` | `volume`, `from`, `to`, `overwrite` |
+| `saves.list` | `saves.manage` | → each app's saves and their size |
+| `saves.export`, `saves.import` | `saves.manage` | `app_id`, `dest_in_home` or `src_in_home`: a zip under `/home` |
+| `saves.clear` | `saves.manage` | `app_id` |
+| `packages.storage` | `packages.manage` | → the data partition's use |
+| `packages.install_local` | `packages.manage` | `source` `home` with `path`, or `external` with `volume` and `path` |
+| `packages.uninstall` | `packages.manage` | `id` of an app that is not running |
+
+Paths never leave their volume or `/home`: the proxy walks them with `O_NOFOLLOW` and refuses links, other filesystems and `..`. Errors carry a `code`: `permission_denied` (with the `permission`), `kids_mode_blocked`, `invalid_params`, `not_found`, `user_cancelled`, `busy` (the package runs), `space_exhausted`, `too_large` (a file bigger than the volume's filesystem takes, such as FAT32's 4 GiB), `io_error` or `internal`.
+
+Events come with `status.read`: `status.changed` (checked every 2 seconds), `downloads.changed` (every half second while one runs) and `now_playing.changed`. Every app with a socket hears `session.handoff`, with the `next` program and `grace_ms`, when the screen is about to go to another program.
+
+An answer of `exit_to_run`, `exit_to_resume` or `exit_to_system` means: save and exit now, and the session starts what was asked for, then the launcher again. The same 1.5 seconds apply before it is ended.
+
+Programs that do not speak the socket can run `gizlet host COMMAND [--json]`, which asks through the app's broker (`GIZLET_BROKER`) with the same permissions: `hello`, `apps`, `app ID`, `launch ID [-- ARGS]`, `resume ID`, `status`, `downloads`, `open TARGET`, `volume set N`, `volume mute on|off`, `brightness set N`, `sleep`, `media ID COMMAND`, `media-vol ID N`, `download-cancel ID`, `fs volumes|ls|stat|mkdir|copy|move|rm ...`, `saves list|export|import|clear ...` and `pkg storage|install|uninstall ...`. It prints the result as JSON and exits with 77 when refused and 2 for wrong arguments.
+
+### For launcher authors
+
+- On a computer, `gizlet host mock --socket PATH` serves the protocol with made-up apps, status and downloads, and prints what a real device would do; `--apps FILE` (a JSON list), `--kids`, `--mode launcher|preview|app`, `--grant all|LIST`, `--decline` (every confirmation is cancelled), `--volume DIR` and `--home DIR` shape it. Run the launcher with `GIZLET_HOST_SOCK=PATH`.
+- Browsing the Store needs no permission: `gizlet network site` gives the origin to ask the public Store API, and `gizlet store install LINK` installs after the person confirms, as from any app.
+- Desktop music: connect to `/run/gizlet/app.sock` as any app does, and lower or mute it while `other-audio on` says something else plays.
+- Quit to start an app or a system page rather than run it yourself: the session gives it the whole device and brings the launcher back with `return_context`.
+- A launcher is updated from the built-in Launcher, never in place: to offer its own update, send the person to `store/updates` with `system.open`, which ends it so the package can be replaced. A new version that fails to start falls back to the built-in home as above.
 
 ## Changes from a computer
 
@@ -663,7 +763,7 @@ bazel build --config=rk3326 //launcher:gizlet-launcher //launcher:gizlet-cli
 
 The build VM has no network, so Bazel vendors every crate of [Cargo.lock](Cargo.lock) first: crates.io packages by their checksums, and git crates (`rayui`, `gizlet-device-input`) from GitHub's archives of their locked commits, whose SHA-256s are pinned in [repositories.bzl](../devops/bazel/cargo/repositories.bzl). When moving to another tag, update `Cargo.toml` and `Cargo.lock`, then those commits and hashes. Cargo builds with `--offline --locked`.
 
-On the card the launcher draws with OpenGL ES 3.0 through Gizlet runtime 1's raylib and Mesa: Panfrost on the R36S's GPU, llvmpipe on the CPU where there is no GPU driver. It links the runtime's `libraylib.so` (`//runtime:raylib`, built from the same vendored raylib-sys sources as its bindings), and [start.sh](start.sh), installed as its boot entry, runs it through the runtime's `gizlet-run`. It draws 60 frames a second while anything moves. Four seconds after the last input the focus stops pulsing and the screen stands still: it is drawn again only for input, a device report or the clock, about once a second, so an idle launcher leaves the CPU and GPU asleep. On the R36S this cut the idle draw from about 790 to 530 mA. [Build](build_card.sh) · [Runtime](../runtime/README.md)
+On the card the launcher draws with OpenGL ES 3.0 through Gizlet runtime 1's raylib and Mesa: Panfrost on the R36S's GPU, llvmpipe on the CPU where there is no GPU driver. It links the runtime's `libraylib.so` (`//runtime:raylib`, built from the same vendored raylib-sys sources as its bindings), and [start.sh](start.sh), installed as its boot entry, hands the screen to `gizlet session`, which runs it through the runtime's `gizlet-run`. It draws 60 frames a second while anything moves. Four seconds after the last input the focus stops pulsing and the screen stands still: it is drawn again only for input, a device report or the clock, about once a second, so an idle launcher leaves the CPU and GPU asleep. On the R36S this cut the idle draw from about 790 to 530 mA. [Build](build_card.sh) · [Runtime](../runtime/README.md)
 
 ## Fonts
 

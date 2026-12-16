@@ -947,6 +947,9 @@ pub(super) struct DetailCache {
     key: (String, &'static str, bool, u32),
     desc_lines: Vec<String>,
     control_lines: Vec<(String, Vec<String>)>,
+    /// The permissions an app declares, each as a chip's label, and the note under them.
+    permissions: Vec<String>,
+    permission_note: Vec<String>,
     links: Vec<Link>,
 }
 
@@ -997,8 +1000,16 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         } else {
             Vec::new()
         };
+        let permissions: Vec<String> = view
+            .summary()
+            .map(|g| g.declared_permissions())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|permission| app.t(crate::app::launcher::permission_title(permission)).to_string())
+            .collect();
+        let permission_note = if permissions.is_empty() { Vec::new() } else { p.wrap(app.t(T::StorePermissionsNote), full, 20.0, Weight::Regular) };
         let links = data.map(|d| d.follow_links()).unwrap_or_default();
-        ui.detail_cache = DetailCache { key: cache_key, desc_lines, control_lines, links };
+        ui.detail_cache = DetailCache { key: cache_key, desc_lines, control_lines, permissions, permission_note, links };
     }
     if let Some(index) = view.qr {
         let links = ui.detail_cache.links.clone();
@@ -1294,6 +1305,36 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
         }
         ty += 26.0;
+    }
+    // What an app may ask of the system, before it is installed: each a chip, wrapping, and
+    // that installing grants none of them.
+    if !ui.detail_cache.permissions.is_empty() {
+        let top = ty + 30.0;
+        if top + 26.0 >= 0.0 && top - 20.0 <= p.h {
+            p.text_mid(app.t(T::StorePermissions), MARGIN, top, 26.0, Weight::Display, about_c);
+        }
+        let (mut tx, mut cy) = (MARGIN, top + 42.0);
+        for label in &ui.detail_cache.permissions {
+            let w = (p.measure(label, 18.0, Weight::Regular) + 40.0).min(full);
+            if tx > MARGIN && tx + w > MARGIN + full {
+                (tx, cy) = (MARGIN, cy + 38.0);
+            }
+            if cy + 20.0 >= 0.0 && cy - 20.0 <= p.h {
+                p.rect(tx, cy - 14.0, w, 28.0, 14.0, alpha(pal.primary, 0.16 * a));
+                p.circle(tx + 15.0, cy, 4.0, alpha(pal.primary, a));
+                let label = p.fit(label, w - 40.0, 18.0, Weight::Regular);
+                p.text_mid(&label, tx + 26.0, cy, 18.0, Weight::Regular, fg);
+            }
+            tx += w + 8.0;
+        }
+        cy += 36.0;
+        for line in &ui.detail_cache.permission_note {
+            if cy + 20.0 >= 0.0 && cy - 20.0 <= p.h {
+                p.text_mid(line, MARGIN, cy, 20.0, Weight::Regular, dim);
+            }
+            cy += 27.0;
+        }
+        ty = cy - 10.0;
     }
     let mut end = ty;
     if !ui.detail_cache.control_lines.is_empty() {
