@@ -353,6 +353,7 @@ echo \"RUNTIMES_JSON=$GIZLET_RUNTIMES_JSON\"
         tag: Some("v1.0.0".into()),
         sha256: sha(&app_a_gzl),
         channel: Some("dev".into()),
+        assets: None,
     };
     let installed_wifi = store.install_file_from(&library, &local_app_path, &file_origin);
     std::env::remove_var("GIZLET_MIRROR");
