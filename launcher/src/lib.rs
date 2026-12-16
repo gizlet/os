@@ -18,6 +18,7 @@ pub mod device_levels;
 pub mod diagnostics;
 #[cfg(unix)]
 pub mod downloads;
+pub mod freq;
 pub mod http;
 pub mod inbox;
 pub mod image_size;
@@ -28,7 +29,6 @@ pub mod machine;
 pub mod network;
 pub mod osd;
 pub mod ota;
-pub mod overclock;
 pub mod parental;
 pub mod print;
 pub mod profiles;

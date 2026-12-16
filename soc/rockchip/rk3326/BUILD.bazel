@@ -156,6 +156,7 @@ soc_linux_kernel(
     dts_dirs = {":rocknix_dts": "rockchip"},
     dts_files = {
         "boards/r36/r36-battery-common.dtsi": "rockchip/r36-battery-common.dtsi",
+        "boards/r36/r36-opp-common.dtsi": "rockchip/r36-opp-common.dtsi",
     } | {
         board_file(p, p.dts): "rockchip/" + p.dtb.removesuffix(".dtb") + ".dts"
         for p in BOARDS

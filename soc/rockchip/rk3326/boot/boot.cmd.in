@@ -2,14 +2,12 @@
 setenv gizlet_root @ROOT@
 setenv gizlet_dtb dtbs/@DTB@
 setenv gizlet_selection fallback
-setenv gizlet_oc_cpu_opp @OC_CPU_OPP@
-setenv gizlet_oc_gpu_opp @OC_GPU_OPP@
+setenv gizlet_freq_managed 1
 gizlet_select
 if test "${gizlet_select_mode}" = 'manual' && test -e mmc 1:1 dtbs/${gizlet_select_file}; then
     setenv gizlet_dtb dtbs/${gizlet_select_file}
     setenv gizlet_selection manual-${gizlet_select_file}
-    setenv gizlet_oc_cpu_opp none
-    setenv gizlet_oc_gpu_opp none
+    setenv gizlet_freq_managed 0
 @MANUAL_BOARDS@
 @DETECT@
 fi
@@ -19,61 +17,16 @@ fi
 # Power down RK817's audio path 150 ms after PCM close (Linux defaults to 5 s)
 # so idle DAC/amp noise stops quickly after short UI sounds or game exit.
 setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150"
-if test -e mmc 1:1 diag-safe; then
-    setenv bootargs "${bootargs} initcall_blacklist=cpufreq_dt_platdev_init"
-fi
 # Without a serial cable, uboot.log on this partition shows the last stage reached.
 setenv gizlet_log 0x08000000
 gizlet_log ${gizlet_log} script
 save mmc 1:1 ${gizlet_log} uboot.log ${filesize}
 gizlet_save_emmc
 if fatload mmc 1:1 0x09000000 Image && fatload mmc 1:1 0x01f00000 ${gizlet_dtb}; then
-    setenv gizlet_fdt_ready 0
-    if test -e mmc 1:1 diag-safe; then
+    if test "${gizlet_freq_managed}" = '1'; then
         fdt addr 0x01f00000
         fdt resize 4096
-        setenv gizlet_fdt_ready 1
-        fdt rm /mmc@ff370000 sd-uhs-sdr104
-        fdt rm /mmc@ff370000 sd-uhs-sdr50
-        fdt rm /mmc@ff370000 sd-uhs-sdr25
-        fdt rm /mmc@ff370000 sd-uhs-sdr12
-        fdt set /mmc@ff370000 no-1-8-v
-        fdt set /mmc@ff370000 max-frequency "<50000000>"
-        fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG5 regulator-min-microvolt "<3300000>"
-        fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG5 regulator-max-microvolt "<3300000>"
-        fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG6 regulator-min-microvolt "<3300000>"
-        fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG6 regulator-max-microvolt "<3300000>"
-        if test "${gizlet_oc_cpu_opp}" != 'none'; then
-            fdt rm ${gizlet_oc_cpu_opp}
-        fi
-        if test "${gizlet_oc_gpu_opp}" != 'none'; then
-            fdt rm ${gizlet_oc_gpu_opp}
-        fi
-    else
-        if test "${gizlet_oc_cpu_opp}" != 'none'; then
-            if test "${gizlet_fdt_ready}" = '0'; then
-                fdt addr 0x01f00000
-                fdt resize 4096
-                setenv gizlet_fdt_ready 1
-            fi
-            if test -e mmc 1:1 overclock-cpu; then
-                fdt set /gizlet-overclock cpu-active "<1>"
-            else
-                fdt rm ${gizlet_oc_cpu_opp}
-            fi
-        fi
-        if test "${gizlet_oc_gpu_opp}" != 'none'; then
-            if test "${gizlet_fdt_ready}" = '0'; then
-                fdt addr 0x01f00000
-                fdt resize 4096
-                setenv gizlet_fdt_ready 1
-            fi
-            if test -e mmc 1:1 overclock-gpu; then
-                fdt set /gizlet-overclock gpu-active "<1>"
-            else
-                fdt rm ${gizlet_oc_gpu_opp}
-            fi
-        fi
+        gizlet_freq 0x01f00000
     fi
     gizlet_log ${gizlet_log} booti
     save mmc 1:1 ${gizlet_log} uboot.log ${filesize}

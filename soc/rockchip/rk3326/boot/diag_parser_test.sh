@@ -21,7 +21,14 @@ inside && /^\+/ { print substr($0, 2) }
 END { if (!found) exit 1 }
 ' "$patch" > "$FIXTURE/select.inc.c"
 
-if [ ! -s "$FIXTURE/parser.inc.c" ] || [ ! -s "$FIXTURE/select.inc.c" ]; then
+awk '
+/^\+\/\* GIZLET_FREQ_PARSER_BEGIN \*\/$/ { inside = 1; next }
+inside && /^\+\/\* GIZLET_FREQ_PARSER_END \*\/$/ { inside = 0; found = 1; exit }
+inside && /^\+/ { print substr($0, 2) }
+END { if (!found) exit 1 }
+' "$patch" > "$FIXTURE/freq.inc.c"
+
+if [ ! -s "$FIXTURE/parser.inc.c" ] || [ ! -s "$FIXTURE/select.inc.c" ] || [ ! -s "$FIXTURE/freq.inc.c" ]; then
     echo "FAIL: extracted parser snippet is empty" >&2
     exit 1
 fi
@@ -37,6 +44,42 @@ cat > "$FIXTURE/test.c" <<'EOF'
 
 #include "parser.inc.c"
 #include "select.inc.c"
+#include "freq.inc.c"
+
+static void expect_freq(const char *label, const char *buf, unsigned int len,
+			unsigned int exp_cmin, unsigned int exp_cmax,
+			unsigned int exp_csus,
+			unsigned int exp_gmin, unsigned int exp_gmax)
+{
+	static const unsigned int cpu_opps[] = { 600, 816, 1008, 1200, 1296, 1416 };
+	static const unsigned int gpu_opps[] = { 200, 300, 400, 480, 560 };
+	struct gizlet_freq_cfg cfg;
+	unsigned int cmin = 0, cmax = 0, csus = 0, gmin = 0, gmax = 0;
+
+	gizlet_parse_freq_cfg(buf, len, &cfg);
+	if (gizlet_resolve_freq_range(cpu_opps, 6, 1008, 1008,
+				      cfg.has_cpu_min, cfg.cpu_min,
+				      cfg.has_cpu_max, cfg.cpu_max,
+				      &cmin, &cmax, &csus) != 0) {
+		fprintf(stderr, "FAIL [%s]: cpu resolve failed\n", label);
+		exit(1);
+	}
+	if (gizlet_resolve_freq_range(gpu_opps, 5, 480, 480,
+				      cfg.has_gpu_min, cfg.gpu_min,
+				      cfg.has_gpu_max, cfg.gpu_max,
+				      &gmin, &gmax, NULL) != 0) {
+		fprintf(stderr, "FAIL [%s]: gpu resolve failed\n", label);
+		exit(1);
+	}
+	if (cmin != exp_cmin || cmax != exp_cmax || csus != exp_csus ||
+	    gmin != exp_gmin || gmax != exp_gmax) {
+		fprintf(stderr,
+			"FAIL [%s]: got cpu=%u-%u(sus=%u) gpu=%u-%u, expected cpu=%u-%u(sus=%u) gpu=%u-%u\n",
+			label, cmin, cmax, csus, gmin, gmax,
+			exp_cmin, exp_cmax, exp_csus, exp_gmin, exp_gmax);
+		exit(1);
+	}
+}
 
 static void expect_sel(const char *label, const char *buf, unsigned int len,
 		       int exp_kind, const char *exp_out)
@@ -225,6 +268,44 @@ int main(void)
 		memset(over, 'a', 65);
 		memcpy(over + 65, ".dtb", 4);
 		expect_sel("sel-overlong", over, 69, GIZLET_SEL_INVALID, NULL);
+	}
+
+	/* gizlet_parse_freq_cfg() & gizlet_resolve_freq_range() cases */
+	expect_freq("freq-empty", "", 0, 1008, 1008, 1008, 480, 480);
+	{
+		const char *s = "# comment\r\n  cpu_min = 816 \r\ncpu_max=1296\ngpu_min=200\ngpu_max=560\n";
+		expect_freq("freq-valid-both", s, (unsigned int)strlen(s),
+			    816, 1296, 1008, 200, 560);
+	}
+	{
+		const char *s = "\xef\xbb\xbf" "CPU_MIN=1200\nCPU_MAX=1416\nunknown=999\n";
+		expect_freq("freq-bom-high-suspend-moves", s, (unsigned int)strlen(s),
+			    1200, 1416, 1200, 480, 480);
+	}
+	{
+		const char *s = "cpu_min=600\ncpu_max=816\n";
+		expect_freq("freq-low-suspend-clamps-high", s, (unsigned int)strlen(s),
+			    600, 816, 816, 480, 480);
+	}
+	{
+		const char *s = "cpu_min=1296\ncpu_max=816\ngpu_min=300\ngpu_max=480\n";
+		expect_freq("freq-inverted-cpu-keeps-gpu", s, (unsigned int)strlen(s),
+			    1008, 1008, 1008, 300, 480);
+	}
+	{
+		const char *s = "cpu_min=999\ncpu_max=1296\ngpu_min=0\ngpu_max=480\n";
+		expect_freq("freq-unlisted-and-zero-fallback", s, (unsigned int)strlen(s),
+			    1008, 1008, 1008, 480, 480);
+	}
+	{
+		const char *s = "cpu_min=816\ncpu_max=1296\ncpu_max=bad\n";
+		expect_freq("freq-corrupt-override-resets", s, (unsigned int)strlen(s),
+			    1008, 1008, 1008, 480, 480);
+	}
+	{
+		const char *s = "cpu_min=600\n";
+		expect_freq("freq-partial-domain-falls-back", s, (unsigned int)strlen(s),
+			    1008, 1008, 1008, 480, 480);
 	}
 
 	printf("diag_parser_test: all cases passed\n");

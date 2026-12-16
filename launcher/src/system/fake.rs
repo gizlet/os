@@ -77,7 +77,7 @@ pub fn devices() -> Devices {
         clock: Ok(Box::new(FakeClock { zone: "Asia/Shanghai".into(), automatic: true })),
         host: Some(Box::new(FakeHost { name: None })),
         power: Some(Box::new(FakePower)),
-        overclock: Some(Box::new(FakeOverclock::new())),
+        freq: Some(Box::new(FakeFreqScaling::new())),
         simulated: true,
         load: LoadMeter::default(),
     }
@@ -563,40 +563,47 @@ impl Power for FakePower {
     }
 }
 
-struct FakeOverclock {
-    state: OverclockState,
+struct FakeFreqScaling {
+    state: FreqState,
 }
 
-impl FakeOverclock {
+impl FakeFreqScaling {
     fn new() -> Self {
         Self {
-            state: OverclockState {
-                cpu: Some(OverclockOption {
-                    default_mhz: 1296,
-                    max_mhz: 1416,
-                    enabled: false,
-                    active: false,
+            state: FreqState {
+                cpu: Some(FreqDomainState {
+                    opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                    default_range: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+                    stock_max_mhz: 1296,
+                    configured: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+                    active: FreqRange { min_mhz: 1008, max_mhz: 1008 },
                 }),
-                gpu: Some(OverclockOption {
-                    default_mhz: 480,
-                    max_mhz: 560,
-                    enabled: false,
-                    active: false,
+                gpu: Some(FreqDomainState {
+                    opps_mhz: vec![200, 300, 400, 480, 560],
+                    default_range: FreqRange { min_mhz: 480, max_mhz: 480 },
+                    stock_max_mhz: 480,
+                    configured: FreqRange { min_mhz: 480, max_mhz: 480 },
+                    active: FreqRange { min_mhz: 480, max_mhz: 480 },
                 }),
             },
         }
     }
 }
 
-impl Overclock for FakeOverclock {
-    fn state(&mut self) -> OverclockState {
-        self.state
+impl FreqScaling for FakeFreqScaling {
+    fn state(&mut self) -> FreqState {
+        self.state.clone()
     }
 
-    fn set(&mut self, target: OverclockTarget, enabled: bool) -> Result<(), String> {
-        if !self.state.set_enabled(target, enabled) {
-            return Err("overclock target is unavailable".into());
+    fn set(&mut self, domain: FreqDomain, range: FreqRange) -> Result<(), String> {
+        if !self.state.set_configured(domain, range) {
+            return Err("invalid clock frequency range".into());
         }
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        self.state.reset_to_default();
         Ok(())
     }
 }
