@@ -19,17 +19,21 @@ use gizlet_launcher::local_assets::{
     zip_inspect, AssetRuleEntry, AssetRulesFile, BindingMode, LaunchAssetError, MountedVolumes,
     SlotStatus, VolumeInfo,
 };
-use gizlet_launcher::store::{self, Channel, Store};
+#[cfg(not(feature = "gizlet-os"))]
+use gizlet_launcher::store::{self, Channel};
+use gizlet_launcher::store::Store;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+#[cfg(not(feature = "gizlet-os"))]
+use std::io::Read;
+use std::io::Write;
+#[cfg(not(feature = "gizlet-os"))]
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(feature = "gizlet-os"))]
+use std::sync::{Arc, Mutex};
 
 struct TempDir(PathBuf);
 
@@ -730,6 +734,7 @@ fn zip_rom_cache_extraction_and_single_copy_rotation() {
 
 // ── Test 7: Full Store Schema 5 DLC lifecycle, ETag/304, & 0 B local bypass ─
 
+#[cfg(not(feature = "gizlet-os"))]
 struct MockReq {
     method: String,
     path: String,
@@ -737,12 +742,14 @@ struct MockReq {
     body: String,
 }
 
+#[cfg(not(feature = "gizlet-os"))]
 struct MockResp {
     status: u16,
     etag: Option<String>,
     body: Vec<u8>,
 }
 
+#[cfg(not(feature = "gizlet-os"))]
 fn spawn_mock_server<F>(handler: F) -> String
 where
     F: Fn(&MockReq) -> MockResp + Send + Sync + 'static,
@@ -814,6 +821,7 @@ where
     format!("http://{addr}")
 }
 
+#[cfg(not(feature = "gizlet-os"))]
 #[test]
 fn store_schema5_dlc_lifecycle_etag_and_local_bypass() {
     let tmp = TempDir::new("store-dlc");
@@ -1473,6 +1481,7 @@ fn concurrent_scan_and_manual_bind_never_lose_protected_bindings() {
 
 // ── Test 11 [P1/P2]: File+download rejection & LocalBypass runner entries ────
 
+#[cfg(not(feature = "gizlet-os"))]
 #[test]
 fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
     let tmp = TempDir::new("local-bypass-runner-entry");
