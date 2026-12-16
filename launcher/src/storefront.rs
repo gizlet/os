@@ -2147,6 +2147,26 @@ impl Storefront {
         self.submit(vec![Request { repo: repo.into(), id: id.into(), name: name.into(), operation: Operation::Remove, channel: None }])
     }
 
+    pub fn install_asset(&mut self, repo: &str, id: &str, display_name: &str, slot: &str) -> Result<usize, Error> {
+        self.submit(vec![Request {
+            repo: repo.into(),
+            id: id.into(),
+            name: display_name.into(),
+            operation: Operation::InstallAsset { name: slot.into() },
+            channel: None,
+        }])
+    }
+
+    pub fn remove_asset(&mut self, repo: &str, id: &str, display_name: &str, slot: &str) -> Result<usize, Error> {
+        self.submit(vec![Request {
+            repo: repo.into(),
+            id: id.into(),
+            name: display_name.into(),
+            operation: Operation::RemoveAsset { name: slot.into() },
+            channel: None,
+        }])
+    }
+
     /// Queues every update not queued yet; how many were.
     pub fn upgrade_all(&mut self, lang: &str) -> Result<usize, Error> {
         let requests = self.updates.iter().filter(|update| update.has_update())

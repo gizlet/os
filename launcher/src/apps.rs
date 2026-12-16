@@ -122,14 +122,169 @@ fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<St
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// One shared `.gzla` asset pack declared in a Schema 4 `manifest.json`.
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// Resource morphology of a Schema 5 asset slot: directory tree or single file (`.zip`-aware).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetKind {
+    #[default]
+    Dir,
+    File,
+}
+
+impl AssetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssetKind::Dir => "dir",
+            AssetKind::File => "file",
+        }
+    }
+
+    fn is_dir(&self) -> bool {
+        matches!(self, AssetKind::Dir)
+    }
+}
+
+/// Either a single JSON string or a JSON array of strings (used by `detect[].checks[].equals` and `contains`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StringOrVec(pub Vec<String>);
+
+impl StringOrVec {
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl Serialize for StringOrVec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.len() == 1 {
+            serializer.serialize_str(&self.0[0])
+        } else {
+            self.0.serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StringOrVec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            One(String),
+            Many(Vec<String>),
+        }
+        match Helper::deserialize(deserializer)? {
+            Helper::One(s) => Ok(StringOrVec(vec![s])),
+            Helper::Many(v) => Ok(StringOrVec(v)),
+        }
+    }
+}
+
+/// One constant-cost read-only check inside a `[[assets.detect]]` rule.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectCheck {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equals: Option<StringOrVec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<StringOrVec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zip_entries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub head_sha256: Vec<String>,
+}
+
+/// One declarative local detection rule for a Schema 5 asset slot.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_app_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_empty", skip_serializing_if = "String::is_empty")]
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sha256: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<DetectCheck>,
+}
+
+/// One asset slot declared in a Schema 4 or Schema 5 `manifest.json`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManifestAsset {
     pub name: String,
     #[serde(default, deserialize_with = "null_as_empty")]
     pub mount: String,
-    pub size: u64,
-    pub sha256: String,
+    #[serde(default, skip_serializing_if = "AssetKind::is_dir")]
+    pub kind: AssetKind,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub download: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub titles: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detect: Vec<DetectRule>,
+}
+
+impl ManifestAsset {
+    /// Localized display label for this slot, falling back to `title` and then `name`.
+    pub fn title_for(&self, lang: &str) -> &str {
+        localized(&self.titles, lang)
+            .or(self.title.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(&self.name)
+    }
+
+    /// Whether this slot may be bound to a local TF2/disk path (either local-only or carrying `detect` rules).
+    pub fn is_local_capable(&self) -> bool {
+        !self.download || !self.detect.is_empty()
+    }
+
+    /// Hosted `.gzla` size and SHA-256 when `download == true`.
+    pub fn hosted_pack(&self) -> Option<(u64, &str)> {
+        if !self.download {
+            return None;
+        }
+        Some((self.size?, self.sha256.as_deref()?))
+    }
+
+    /// Whether `self` declares the same hosted `.gzla` pack (`name`, `mount`, `size`, `sha256`).
+    pub fn same_hosted_pack(&self, other: &ManifestAsset) -> bool {
+        self.download
+            && other.download
+            && self.name == other.name
+            && self.mount == other.mount
+            && self.size == other.size
+            && self.sha256 == other.sha256
+    }
 }
 
 /// Validated metadata from a `.gzla` archive's root `asset.json` (Schema 1).
@@ -140,7 +295,7 @@ pub struct AssetPackMeta {
     pub mount: String,
 }
 
-/// How one Schema 4 asset pack is supplied during installation.
+/// How one Schema 4/5 hosted asset pack is supplied during installation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetSource {
     /// Unpack from a local `.gzla` archive file (verified against manifest `size` + `sha256`).
@@ -149,9 +304,12 @@ pub enum AssetSource {
     /// (verified via installed manifest + `.gizlet/assets/<name>.CHECKSUMS` + per-file SHA-256,
     /// then hard-linked into staging with file-copy fallback).
     Reuse,
+    /// Schema 5: skip unpacking a `download = true && required = true` slot because an existing
+    /// local binding or `asset-index.json` cache hit already satisfies it with 0 B download.
+    LocalBypass,
 }
 
-/// One resolved asset pack supplied alongside a Schema 4 `.gzl` package.
+/// One resolved hosted asset pack supplied alongside a Schema 4 or Schema 5 `.gzl` package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetInput {
     pub name: String,
@@ -273,26 +431,29 @@ impl Manifest {
             (1, None | Some("app"))
             | (2, Some("app" | "service"))
             | (3, Some("app" | "service" | "runtime"))
-            | (4, Some("app" | "service")) => {}
+            | (4 | 5, Some("app" | "service")) => {}
             (1, Some(kind)) => return Err(format!("manifest schema 1 is always an app, but it has kind {kind:?}")),
             (2, None) => return Err("manifest schema 2 must name its kind (app or service)".into()),
             (3, None) => return Err("manifest schema 3 must name its kind (app, service, or runtime)".into()),
             (4, None) => return Err("manifest schema 4 must name its kind (app or service)".into()),
+            (5, None) => return Err("manifest schema 5 must name its kind (app or service)".into()),
             (4, Some("runtime")) => return Err("manifest schema 4 does not support kind \"runtime\"".into()),
-            (2..=4, Some(kind)) => return Err(format!("unsupported package kind {kind:?}")),
+            (5, Some("runtime")) => return Err("manifest schema 5 does not support kind \"runtime\"".into()),
+            (2..=5, Some(kind)) => return Err(format!("unsupported package kind {kind:?}")),
             (schema, _) => return Err(format!("unsupported manifest schema {schema}")),
         }
         if schema < 4 && !self.assets.is_empty() {
-            return Err("manifest assets require schema 4".into());
+            return Err("manifest assets require schema 4 or 5".into());
         }
-        if schema == 4 {
+        if schema >= 4 {
             if self.assets.is_empty() {
-                return Err("manifest schema 4 requires non-empty assets".into());
+                return Err(format!("manifest schema {schema} requires non-empty assets"));
             }
             if self.assets.len() > MAX_ASSETS {
-                return Err(format!("manifest schema 4 allows at most {MAX_ASSETS} assets"));
+                return Err(format!("manifest schema {schema} allows at most {MAX_ASSETS} assets"));
             }
             let mut seen_assets = BTreeSet::new();
+            let mut local_mounts: Vec<(&str, &str)> = Vec::new();
             for asset in &self.assets {
                 if !is_valid_asset_name(&asset.name) {
                     return Err(format!("asset name {:?} must match ^[a-z0-9][a-z0-9._-]{{0,31}}$ without '..'", asset.name));
@@ -303,11 +464,65 @@ impl Manifest {
                 if !is_valid_asset_mount(&asset.mount) {
                     return Err(format!("asset {:?} has invalid mount {:?}", asset.name, asset.mount));
                 }
-                if asset.size == 0 || asset.size > MAX_ASSET_PACK_BYTES {
-                    return Err(format!("asset {:?} has invalid size {}", asset.name, asset.size));
+                if schema == 4
+                    && (asset.kind != AssetKind::Dir
+                        || !asset.download
+                        || !asset.required
+                        || asset.title.is_some()
+                        || !asset.titles.is_empty()
+                        || !asset.detect.is_empty())
+                {
+                    return Err(format!("asset {:?} uses schema 5 fields in a schema 4 manifest", asset.name));
                 }
-                if !is_sha256_lower(&asset.sha256) {
-                    return Err(format!("asset {:?} has invalid sha256", asset.name));
+                if asset.kind == AssetKind::File && asset.mount.is_empty() {
+                    return Err(format!("file asset {:?} must declare a non-empty mount", asset.name));
+                }
+                if asset.kind == AssetKind::File && asset.download {
+                    return Err(format!(
+                        "file asset {:?} must set download = false (hosted .gzla packs are directory archives)",
+                        asset.name
+                    ));
+                }
+                if let Some(title) = &asset.title {
+                    if title.chars().count() > 80 {
+                        return Err(format!("asset {:?} title exceeds 80 characters", asset.name));
+                    }
+                }
+                for (lang, title) in &asset.titles {
+                    if lang.trim().is_empty() || title.chars().count() > 80 {
+                        return Err(format!("asset {:?} localized title {lang:?} is invalid or exceeds 80 characters", asset.name));
+                    }
+                }
+                if asset.download {
+                    let Some(size) = asset.size else {
+                        return Err(format!("hosted asset {:?} requires size", asset.name));
+                    };
+                    if size == 0 || size > MAX_ASSET_PACK_BYTES {
+                        return Err(format!("asset {:?} has invalid size {size}", asset.name));
+                    }
+                    let Some(sha256) = asset.sha256.as_deref() else {
+                        return Err(format!("hosted asset {:?} requires sha256", asset.name));
+                    };
+                    if !is_sha256_lower(sha256) {
+                        return Err(format!("asset {:?} has invalid sha256", asset.name));
+                    }
+                } else if asset.size.is_some() || asset.sha256.is_some() {
+                    return Err(format!("non-hosted asset {:?} must not declare size or sha256", asset.name));
+                }
+                if !asset.detect.is_empty() {
+                    validate_detect_rules(asset.kind, &asset.detect)
+                        .map_err(|e| format!("asset {:?} detect: {e}", asset.name))?;
+                }
+                if asset.is_local_capable() {
+                    for &(prev_name, prev_mount) in &local_mounts {
+                        if mounts_overlap(prev_mount, &asset.mount) {
+                            return Err(format!(
+                                "local-capable assets {prev_name:?} ({prev_mount:?}) and {:?} ({:?}) have overlapping mounts",
+                                asset.name, asset.mount
+                            ));
+                        }
+                    }
+                    local_mounts.push((asset.name.as_str(), asset.mount.as_str()));
                 }
             }
         }
@@ -477,6 +692,37 @@ impl Manifest {
         let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
         Some([byte(0)?, byte(2)?, byte(4)?])
     }
+
+    /// True when this Schema 5 runner app (with no SquashFS `payload`) declares an `entry`
+    /// covered by a `download = false` local slot (`kind = "file"` exact match or `kind = "dir"`
+    /// prefix match, including `mount == ""`).
+    pub fn entry_covered_by_local_slot(&self) -> bool {
+        self.entry_covered_by_deferred_slot(&BTreeSet::new())
+    }
+
+    /// True when this Schema 5 runner app (with no SquashFS `payload`) declares an `entry`
+    /// covered by either a `download = false` local slot or a hosted (`download = true`) slot
+    /// whose staging unpack was skipped via [`AssetSource::LocalBypass`].
+    pub fn entry_covered_by_deferred_slot(&self, local_bypassed: &BTreeSet<String>) -> bool {
+        if self.schema() < 5
+            || self.kind() != Kind::App
+            || self.runner.is_none()
+            || self.payload.is_some()
+            || self.entry.is_empty()
+        {
+            return false;
+        }
+        self.assets.iter().any(|asset| {
+            (!asset.download || local_bypassed.contains(&asset.name))
+                && match asset.kind {
+                    AssetKind::File => asset.mount == self.entry,
+                    AssetKind::Dir => {
+                        asset.mount.is_empty()
+                            || self.entry.starts_with(&format!("{}/", asset.mount))
+                    }
+                }
+        })
+    }
 }
 
 /// Why a manifest's package cannot run as an app.
@@ -552,7 +798,7 @@ fn dep_problem(dep: &str) -> Option<&'static str> {
 
 /// Why `name` is not a canonical relative path: `/`-separated, no empty, `.` or `..` parts.
 /// `:` is refused too, so no name is a Windows drive path (`C:/...`) or alternate stream.
-fn name_problem(name: &str) -> Option<&'static str> {
+pub(crate) fn name_problem(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return Some("is empty");
     }
@@ -598,7 +844,195 @@ pub fn asset_file(id: &str, name: &str) -> String {
     format!("{id}-assets-{name}.gzla")
 }
 
-fn is_sha256_lower(s: &str) -> bool {
+/// True when two normalized POSIX mount paths are identical or one is an ancestor of the other
+/// (case-insensitively; empty mount `""` is the package root and overlaps every mount).
+pub fn mounts_overlap(a: &str, b: &str) -> bool {
+    let a = a.to_ascii_lowercase();
+    let b = b.to_ascii_lowercase();
+    a.is_empty()
+        || b.is_empty()
+        || a == b
+        || a.starts_with(&format!("{b}/"))
+        || b.starts_with(&format!("{a}/"))
+}
+
+pub(crate) fn is_valid_extension(ext: &str) -> bool {
+    let bytes = ext.as_bytes();
+    (2..=16).contains(&bytes.len())
+        && bytes[0] == b'.'
+        && bytes[1..].iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// Validates Schema 5 declarative `[[assets.detect]]` rules and their constant-cost limits.
+pub fn validate_detect_rules(kind: AssetKind, rules: &[DetectRule]) -> Result<(), String> {
+    const MAX_DETECT_RULES: usize = 4;
+    const MAX_DIRS: usize = 8;
+    const MAX_FILES: usize = 16;
+    const MAX_EXCLUDE: usize = 8;
+    const MAX_EXTENSIONS: usize = 8;
+    const MAX_HASHES: usize = 16;
+    const MAX_CHECKS: usize = 4;
+    const MAX_OFFSET: u64 = 1024 * 1024;
+    const MAX_HEAD_BYTES: u64 = 65_536;
+    const MAX_PATTERN_BYTES: usize = 64;
+    const MAX_ZIP_ENTRIES: usize = 8;
+
+    if rules.len() > MAX_DETECT_RULES {
+        return Err(format!("at most {MAX_DETECT_RULES} detect rules are allowed"));
+    }
+    for (idx, rule) in rules.iter().enumerate() {
+        if rule.checks.len() > MAX_CHECKS {
+            return Err(format!("rule #{idx} allows at most {MAX_CHECKS} checks"));
+        }
+        match kind {
+            AssetKind::Dir => {
+                if rule.steam_app_id == Some(0) {
+                    return Err(format!("rule #{idx} steam_app_id must be a positive integer"));
+                }
+                if rule.dirs.len() > MAX_DIRS {
+                    return Err(format!("rule #{idx} allows at most {MAX_DIRS} dirs"));
+                }
+                for dir in &rule.dirs {
+                    if let Some(problem) = single_filename_problem(dir) {
+                        return Err(format!("rule #{idx} dir {dir:?} {problem}"));
+                    }
+                }
+                if rule.files.is_empty() || rule.files.len() > MAX_FILES {
+                    return Err(format!("rule #{idx} must list 1..={MAX_FILES} files"));
+                }
+                for f in &rule.files {
+                    if let Some(problem) = name_problem(f) {
+                        return Err(format!("rule #{idx} file {f:?} {problem}"));
+                    }
+                }
+                if rule.exclude.len() > MAX_EXCLUDE {
+                    return Err(format!("rule #{idx} allows at most {MAX_EXCLUDE} exclude entries"));
+                }
+                for ex in &rule.exclude {
+                    if let Some(problem) = name_problem(ex) {
+                        return Err(format!("rule #{idx} exclude {ex:?} {problem}"));
+                    }
+                }
+                if !rule.root.is_empty() {
+                    if let Some(problem) = name_problem(&rule.root) {
+                        return Err(format!("rule #{idx} root {:?} {problem}", rule.root));
+                    }
+                }
+                if !rule.extensions.is_empty() || !rule.sha256.is_empty() {
+                    return Err(format!("rule #{idx} dir rules cannot use extensions or sha256"));
+                }
+            }
+            AssetKind::File => {
+                if rule.extensions.is_empty() || rule.extensions.len() > MAX_EXTENSIONS {
+                    return Err(format!("rule #{idx} must list 1..={MAX_EXTENSIONS} extensions"));
+                }
+                for ext in &rule.extensions {
+                    if !is_valid_extension(ext) {
+                        return Err(format!("rule #{idx} invalid extension {ext:?}"));
+                    }
+                }
+                if rule.sha256.len() > MAX_HASHES {
+                    return Err(format!("rule #{idx} allows at most {MAX_HASHES} sha256 entries"));
+                }
+                for h in &rule.sha256 {
+                    if !is_sha256_lower(h) {
+                        return Err(format!("rule #{idx} invalid sha256 {h:?}"));
+                    }
+                }
+                if rule.steam_app_id.is_some()
+                    || !rule.dirs.is_empty()
+                    || !rule.files.is_empty()
+                    || !rule.exclude.is_empty()
+                    || !rule.root.is_empty()
+                {
+                    return Err(format!("rule #{idx} file rules cannot use dir fields"));
+                }
+            }
+        }
+        for (cidx, check) in rule.checks.iter().enumerate() {
+            match kind {
+                AssetKind::Dir => {
+                    let Some(file) = check.file.as_deref() else {
+                        return Err(format!("rule #{idx} check #{cidx} requires file in dir mode"));
+                    };
+                    if !rule.files.iter().any(|f| f.eq_ignore_ascii_case(file)) {
+                        return Err(format!("rule #{idx} check #{cidx} file {file:?} must be listed in files"));
+                    }
+                }
+                AssetKind::File => {
+                    if check.file.is_some() {
+                        return Err(format!("rule #{idx} check #{cidx} must omit file in file mode"));
+                    }
+                }
+            }
+            if let (Some(min), Some(max)) = (check.min_bytes, check.max_bytes) {
+                if min > max {
+                    return Err(format!("rule #{idx} check #{cidx} min_bytes > max_bytes"));
+                }
+            }
+            match (check.offset, &check.equals) {
+                (Some(off), Some(eq)) => {
+                    if off > MAX_OFFSET {
+                        return Err(format!("rule #{idx} check #{cidx} offset exceeds 1 MiB"));
+                    }
+                    if eq.0.is_empty() || eq.0.len() > MAX_HASHES {
+                        return Err(format!("rule #{idx} check #{cidx} equals must have 1..={MAX_HASHES} items"));
+                    }
+                    for s in &eq.0 {
+                        if s.is_empty() || s.len() > MAX_PATTERN_BYTES {
+                            return Err(format!("rule #{idx} check #{cidx} equals item length must be 1..={MAX_PATTERN_BYTES}"));
+                        }
+                    }
+                }
+                (None, None) => {}
+                _ => return Err(format!("rule #{idx} check #{cidx} offset and equals must appear together")),
+            }
+            if let Some(contains) = &check.contains {
+                if contains.0.is_empty() || contains.0.len() > MAX_HASHES {
+                    return Err(format!("rule #{idx} check #{cidx} contains must have 1..={MAX_HASHES} items"));
+                }
+                for s in &contains.0 {
+                    if s.is_empty() || s.len() > MAX_PATTERN_BYTES {
+                        return Err(format!("rule #{idx} check #{cidx} contains item length must be 1..={MAX_PATTERN_BYTES}"));
+                    }
+                }
+            }
+            if let Some(head) = check.head_bytes {
+                if head == 0 || head > MAX_HEAD_BYTES {
+                    return Err(format!("rule #{idx} check #{cidx} head_bytes must be 1..={MAX_HEAD_BYTES}"));
+                }
+            }
+            if check.zip_entries.len() > MAX_ZIP_ENTRIES {
+                return Err(format!("rule #{idx} check #{cidx} allows at most {MAX_ZIP_ENTRIES} zip_entries"));
+            }
+            for ze in &check.zip_entries {
+                if let Some(problem) = name_problem(ze) {
+                    return Err(format!("rule #{idx} check #{cidx} zip_entry {ze:?} {problem}"));
+                }
+            }
+            if check.head_sha256.len() > MAX_HASHES {
+                return Err(format!("rule #{idx} check #{cidx} allows at most {MAX_HASHES} head_sha256 entries"));
+            }
+            for h in &check.head_sha256 {
+                if !is_sha256_lower(h) {
+                    return Err(format!("rule #{idx} check #{cidx} invalid head_sha256 {h:?}"));
+                }
+            }
+            let has_any = check.min_bytes.is_some()
+                || check.max_bytes.is_some()
+                || check.offset.is_some()
+                || check.contains.is_some()
+                || !check.zip_entries.is_empty()
+                || !check.head_sha256.is_empty();
+            if !has_any {
+                return Err(format!("rule #{idx} check #{cidx} specifies no condition"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_sha256_lower(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -619,7 +1053,7 @@ fn join_mount(mount: &str, rel: &str) -> String {
     }
 }
 
-const LIBRARY_INDEX_VERSION: u32 = 3;
+const LIBRARY_INDEX_VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 struct LibraryIndex {
@@ -1061,6 +1495,27 @@ impl Library {
         self.device_dir().join("cache/apps").join(id)
     }
 
+    /// Root folder for read-only unpacked `.zip` single-ROM caches (`root 0711`),
+    /// kept strictly under root-owned ancestors (outside app-owned `XDG_CACHE_HOME`).
+    pub fn rom_cache_root(&self) -> PathBuf {
+        self.device_dir().join("rom-cache")
+    }
+
+    /// Read-only unpacked `.zip` single-ROM cache for `id` (`root 0755/0644`).
+    pub fn rom_cache_dir(&self, id: &str) -> PathBuf {
+        self.rom_cache_root().join(id)
+    }
+
+    /// Root folder for locally imported unpacked archives (`root 0711`), outside `<pkg_dir>`.
+    pub fn user_assets_dir(&self) -> PathBuf {
+        self.device_dir().join("user-assets")
+    }
+
+    /// Unpacked archive directory for `(id, slot_name)` (`root 0755/0644`), outside `<pkg_dir>`.
+    pub fn user_asset_dir(&self, id: &str, name: &str) -> PathBuf {
+        self.user_assets_dir().join(id).join(name)
+    }
+
     /// The user the app or service `id` runs as, given one the first time.
     pub fn package_uid(&self, id: &str) -> Result<u32, String> {
         let table = crate::accounts::assign(&self.prefix, &[id])?;
@@ -1350,10 +1805,308 @@ impl Library {
         let target = ManifestAsset {
             name: name.to_string(),
             mount: mount.to_string(),
-            size,
-            sha256: sha256.to_string(),
+            kind: AssetKind::Dir,
+            download: true,
+            required: true,
+            title: None,
+            titles: BTreeMap::new(),
+            size: Some(size),
+            sha256: Some(sha256.to_string()),
+            detect: Vec::new(),
         };
         verify_reusable_asset(&old_dir, &installed.manifest, &target).is_ok()
+    }
+
+    /// Names of hosted (`download = true`) asset packs currently installed on disk for `app`
+    /// (verified by presence of `<app_dir>/.gizlet/assets/<name>.CHECKSUMS`).
+    pub fn installed_hosted_assets(&self, app: &App) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for asset in &app.manifest.assets {
+            if asset.download && self.is_hosted_asset_installed(app, &asset.name) {
+                out.insert(asset.name.clone());
+            }
+        }
+        out
+    }
+
+    /// Whether the hosted asset pack `name` is installed on disk inside `app.dir`.
+    pub fn is_hosted_asset_installed(&self, app: &App, name: &str) -> bool {
+        if !is_valid_asset_name(name) {
+            return false;
+        }
+        let path = app.dir.join(".gizlet/assets").join(format!("{name}.{CHECKSUMS}"));
+        fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+    }
+
+    /// Installs or replaces a single hosted (`download = true`) `.gzla` DLC pack into an
+    /// already-installed Schema 4 or Schema 5 app or service, without modifying the base package,
+    /// other assets, or profile saves.
+    pub fn install_asset_pack(&self, id: &str, name: &str, gzla_path: &Path) -> Result<ManifestAsset, String> {
+        if !is_valid_id(id) {
+            return Err(format!("{id:?} is not an app ID"));
+        }
+        if !is_valid_asset_name(name) {
+            return Err(format!("{name:?} is not a valid asset slot name"));
+        }
+        let _lock = self.lock_waiting()?;
+        self.recover();
+        let pkg = self.find(id)?;
+        let kind = pkg.manifest.kind();
+        if kind == Kind::Runtime {
+            return Err(format!("{id} is a runtime, which does not support asset packs"));
+        }
+        let root = if kind == Kind::Service { self.services_dir() } else { self.apps_dir() };
+        let _not_running = self.not_running(&root, id)?;
+        if pkg.manifest.schema() < 4 {
+            return Err(format!("{id} does not declare asset packs"));
+        }
+        let declared = pkg
+            .manifest
+            .assets
+            .iter()
+            .find(|a| a.name == name)
+            .cloned()
+            .ok_or_else(|| format!("{id} has no asset slot {name:?}"))?;
+        if !declared.download {
+            return Err(format!("asset slot {name:?} of {id} is local-only (download = false)"));
+        }
+        if declared.kind == AssetKind::File {
+            return Err(format!(
+                "asset slot {name:?} of {id} has kind = \"file\" and cannot be installed from a hosted .gzla pack"
+            ));
+        }
+
+        // Build collision tables from the code CHECKSUMS and every OTHER installed asset pack,
+        // plus non-empty mounts of non-hosted (`download = false`) slots.
+        let mut entries_count = 0usize;
+        let mut unpacked_bytes = 0u64;
+        let mut occupied: BTreeMap<String, (String, bool)> = BTreeMap::new();
+        let mut occupied_ancestors: BTreeSet<String> = BTreeSet::new();
+
+        let code_sums = open_nofollow(&pkg.dir.join(CHECKSUMS))
+            .and_then(|mut f| {
+                let mut s = String::new();
+                f.read_to_string(&mut s)?;
+                Ok(s)
+            })
+            .map_err(|e| format!("{id}: cannot read {CHECKSUMS}: {e}"))?;
+        for line in code_sums.lines().filter(|l| !l.trim().is_empty()) {
+            if let Some((_, rel)) = line.split_once("  ") {
+                entries_count += 1;
+                if let Ok(m) = fs::symlink_metadata(pkg.dir.join(rel)) {
+                    unpacked_bytes = unpacked_bytes.saturating_add(m.len());
+                }
+                register_path(&mut occupied, &mut occupied_ancestors, rel, false)?;
+            }
+        }
+        entries_count += 1; // CHECKSUMS itself
+        for other in &pkg.manifest.assets {
+            if other.name == name {
+                continue;
+            }
+            if !other.download && !other.mount.is_empty() {
+                register_path(&mut occupied, &mut occupied_ancestors, &other.mount, other.kind == AssetKind::Dir)?;
+                continue;
+            }
+            if other.download && self.is_hosted_asset_installed(&pkg, &other.name) {
+                let (files, dirs, bytes) = read_installed_asset_entries(&pkg.dir, other)?;
+                entries_count = entries_count.saturating_add(files.len() + dirs.len() + 2);
+                unpacked_bytes = unpacked_bytes.saturating_add(bytes);
+                for d in &dirs {
+                    register_path(&mut occupied, &mut occupied_ancestors, d, true)?;
+                }
+                for f in &files {
+                    register_path(&mut occupied, &mut occupied_ancestors, f, false)?;
+                }
+            }
+        }
+
+        // Stage the new `.gzla` pack into a private sibling staging folder first so any validation
+        // or checksum error leaves the installed package completely untouched.
+        let stage = root.join(format!(".install-asset-{id}-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage);
+        let mut made = BTreeSet::new();
+        let unpack_res = unpack_asset_pack(
+            gzla_path,
+            &stage,
+            id,
+            &declared,
+            &mut entries_count,
+            &mut unpacked_bytes,
+            &mut occupied,
+            &mut occupied_ancestors,
+            &mut made,
+        );
+        if let Err(err) = unpack_res {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(err.to_string());
+        }
+
+        // If replacing an already-installed version of this slot, clean up its previous files first.
+        let previously_installed = self.is_hosted_asset_installed(&pkg, name);
+        let old_files_and_dirs = if previously_installed {
+            read_installed_asset_entries(&pkg.dir, &declared).ok()
+        } else {
+            None
+        };
+
+        // Read the freshly staged checksums/dirs to know the exact new file set.
+        let (new_files, new_dirs, _) = read_installed_asset_entries(&stage, &declared)
+            .inspect_err(|_| {
+                let _ = fs::remove_dir_all(&stage);
+            })?;
+        let sums_bytes = fs::read(stage.join(".gizlet/assets").join(format!("{name}.{CHECKSUMS}")))
+            .inspect_err(|_| {
+                let _ = fs::remove_dir_all(&stage);
+            })
+            .map_err(|e| format!("cannot read staged checksums: {e}"))?;
+        let dirs_bytes = fs::read(stage.join(".gizlet/assets").join(format!("{name}.{ASSET_DIRS}")))
+            .unwrap_or_default();
+
+        // Persist a durable `.pending` journal BEFORE mutating `<pkg_dir>` so a crash or power
+        // loss mid-move is cleanly rolled back on the next `recover()` without leaving orphans.
+        let mut dst_made = BTreeSet::new();
+        let meta_dir = pkg.dir.join(".gizlet/assets");
+        if let Err(e) = package_dir(&pkg.dir, &meta_dir, &mut dst_made) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("{}: {e}", meta_dir.display()));
+        }
+        let sums_pending = meta_dir.join(format!("{name}.{CHECKSUMS}.pending"));
+        let dirs_pending = meta_dir.join(format!("{name}.{ASSET_DIRS}.pending"));
+        if let Err(e) = crate::write_atomic(&dirs_pending, &dirs_bytes)
+            .and_then(|()| crate::accounts::set_mode(&dirs_pending, 0o644))
+            .and_then(|()| crate::write_atomic(&sums_pending, &sums_bytes))
+            .and_then(|()| crate::accounts::set_mode(&sums_pending, 0o644))
+        {
+            let _ = fs::remove_file(&sums_pending);
+            let _ = fs::remove_file(&dirs_pending);
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("cannot write pending DLC journal for {name}: {e}"));
+        }
+
+        let publish_res = (|| -> Result<(), String> {
+            for dir_rel in &new_dirs {
+                let dst = pkg.dir.join(dir_rel);
+                package_dir(&pkg.dir, &dst, &mut dst_made).map_err(|e| format!("{}: {e}", dst.display()))?;
+            }
+            for file_rel in &new_files {
+                let src = stage.join(file_rel);
+                let dst = pkg.dir.join(file_rel);
+                if let Some(parent) = dst.parent() {
+                    package_dir(&pkg.dir, parent, &mut dst_made).map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                if fs::rename(&src, &dst).is_err() {
+                    let exec = fs::symlink_metadata(&src)
+                        .ok()
+                        .map(|_m| {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                _m.permissions().mode() & 0o111 != 0
+                            }
+                            #[cfg(not(unix))]
+                            false
+                        })
+                        .unwrap_or(false);
+                    link_or_copy(&src, &dst, exec).map_err(|e| format!("cannot install {}: {e}", dst.display()))?;
+                }
+            }
+            // Atomically commit `.DIRS` then `.CHECKSUMS` (the final rename is the commit point).
+            let sums_dst = meta_dir.join(format!("{name}.{CHECKSUMS}"));
+            let dirs_dst = meta_dir.join(format!("{name}.{ASSET_DIRS}"));
+            fs::rename(&dirs_pending, &dirs_dst).map_err(|e| format!("{}: {e}", dirs_dst.display()))?;
+            let _ = crate::sync_dir(&meta_dir);
+            fs::rename(&sums_pending, &sums_dst).map_err(|e| format!("{}: {e}", sums_dst.display()))?;
+            let _ = crate::sync_dir(&meta_dir);
+            Ok(())
+        })();
+
+        let _ = fs::remove_dir_all(&stage);
+        if let Err(err) = publish_res {
+            self.recover_pending_assets_in(&pkg.dir);
+            return Err(err);
+        }
+
+        // Remove stale files from a previous copy of this same slot (if any).
+        if let Some((old_files, old_dirs, _)) = old_files_and_dirs {
+            let new_set: BTreeSet<String> = new_files.iter().map(|s| s.to_lowercase()).collect();
+            for old_f in old_files {
+                if !new_set.contains(&old_f.to_lowercase()) {
+                    let _ = remove_regular_within(&pkg.dir, &old_f);
+                }
+            }
+            prune_empty_dirs(&pkg.dir, &old_dirs);
+        }
+        let _ = crate::sync_dir(&pkg.dir);
+        Ok(declared)
+    }
+
+    /// Removes an optional (`required = false`, `download = true`) hosted DLC pack from `id`
+    /// using its `.gizlet/assets/<name>.CHECKSUMS`, pruning empty directories below `<pkg_dir>`
+    /// while preserving the base package, other assets, and all profile saves.
+    pub fn remove_asset_pack(&self, id: &str, name: &str) -> Result<ManifestAsset, String> {
+        if !is_valid_id(id) {
+            return Err(format!("{id:?} is not an app ID"));
+        }
+        if !is_valid_asset_name(name) {
+            return Err(format!("{name:?} is not a valid asset slot name"));
+        }
+        let _lock = self.lock_waiting()?;
+        self.recover();
+        let pkg = self.find(id)?;
+        let kind = pkg.manifest.kind();
+        if kind == Kind::Runtime {
+            return Err(format!("{id} is a runtime, which does not support asset packs"));
+        }
+        let root = if kind == Kind::Service { self.services_dir() } else { self.apps_dir() };
+        let _not_running = self.not_running(&root, id)?;
+        if pkg.manifest.schema() < 4 {
+            return Err(format!("{id} does not declare asset packs"));
+        }
+        let declared = pkg
+            .manifest
+            .assets
+            .iter()
+            .find(|a| a.name == name)
+            .cloned()
+            .ok_or_else(|| format!("{id} has no asset slot {name:?}"))?;
+        if !declared.download {
+            return Err(format!("asset slot {name:?} of {id} is local-only (use unbind instead)"));
+        }
+        if declared.required {
+            return Err(format!("asset slot {name:?} of {id} is required and cannot be removed"));
+        }
+        if !self.is_hosted_asset_installed(&pkg, name) {
+            return Err(format!("asset slot {name:?} of {id} is not installed"));
+        }
+        let (files, dirs, _) = read_installed_asset_entries(&pkg.dir, &declared)?;
+
+        // Collect parent directories to prune after deleting files.
+        let mut candidate_dirs: BTreeSet<String> = dirs.into_iter().collect();
+        for rel in &files {
+            remove_regular_within(&pkg.dir, rel)?;
+            let mut cur = rel.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                candidate_dirs.insert(parent.to_string());
+                cur = parent;
+            }
+        }
+        if !declared.mount.is_empty() {
+            candidate_dirs.insert(declared.mount.clone());
+            let mut cur = declared.mount.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                candidate_dirs.insert(parent.to_string());
+                cur = parent;
+            }
+        }
+        let sorted_dirs: Vec<String> = candidate_dirs.into_iter().collect();
+        prune_empty_dirs(&pkg.dir, &sorted_dirs);
+
+        let meta_dir = pkg.dir.join(".gizlet/assets");
+        let _ = fs::remove_file(meta_dir.join(format!("{name}.{CHECKSUMS}")));
+        let _ = fs::remove_file(meta_dir.join(format!("{name}.{ASSET_DIRS}")));
+        let _ = crate::sync_dir(&pkg.dir);
+        Ok(declared)
     }
 
     fn installed_dir_for(&self, id: &str, kind: Kind) -> Option<PathBuf> {
@@ -1451,7 +2204,166 @@ impl Library {
                 }
             }
         }
+        self.recover_pending_assets();
         self.sweep_services();
+    }
+
+    /// Rolls back any interrupted optional DLC publication (`.gizlet/assets/<name>.CHECKSUMS.pending`)
+    /// across installed apps and services without disturbing running packages, base files, or saves.
+    fn recover_pending_assets(&self) {
+        for root in [self.apps_dir(), self.services_dir()] {
+            let Ok(entries) = fs::read_dir(&root) else { continue };
+            for e in entries.flatten() {
+                let id = e.file_name().to_string_lossy().into_owned();
+                if !is_valid_id(&id) {
+                    continue;
+                }
+                let pkg_dir = e.path();
+                let meta_dir = pkg_dir.join(".gizlet/assets");
+                let has_pending = fs::read_dir(&meta_dir).is_ok_and(|rd| {
+                    rd.flatten().any(|f| {
+                        f.file_name()
+                            .to_string_lossy()
+                            .ends_with(".pending")
+                    })
+                });
+                if !has_pending {
+                    continue;
+                }
+                let Ok(_not_running) = self.not_running(&root, &id) else { continue };
+                self.recover_pending_assets_in(&pkg_dir);
+            }
+        }
+    }
+
+    fn recover_pending_assets_in(&self, pkg_dir: &Path) {
+        let meta_dir = pkg_dir.join(".gizlet/assets");
+        let Ok(entries) = fs::read_dir(&meta_dir) else { return };
+        let mut pending_slots: BTreeSet<String> = BTreeSet::new();
+        let mut orphan_dirs_pending: Vec<PathBuf> = Vec::new();
+        let sums_suffix = format!(".{CHECKSUMS}.pending");
+        let dirs_suffix = format!(".{ASSET_DIRS}.pending");
+        for e in entries.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if let Some(slot) = fname.strip_suffix(&sums_suffix) {
+                if is_valid_asset_name(slot) {
+                    pending_slots.insert(slot.to_string());
+                }
+            } else if fname.ends_with(&dirs_suffix) {
+                orphan_dirs_pending.push(e.path());
+            }
+        }
+        if pending_slots.is_empty() {
+            for p in orphan_dirs_pending {
+                let _ = fs::remove_file(p);
+            }
+            return;
+        }
+
+        let Ok(pkg) = self.load(pkg_dir) else { return };
+
+        // Base package files from `CHECKSUMS` are ALWAYS protected.
+        let mut base_files: BTreeSet<String> = BTreeSet::new();
+        if let Ok(mut f) = open_nofollow(&pkg_dir.join(CHECKSUMS)) {
+            let mut text = String::new();
+            if f.read_to_string(&mut text).is_ok() {
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Some((_, rel)) = line.split_once("  ") {
+                        base_files.insert(rel.to_lowercase());
+                    }
+                }
+            }
+        }
+
+        for slot_name in &pending_slots {
+            let sums_pending = meta_dir.join(format!("{slot_name}.{CHECKSUMS}.pending"));
+            let dirs_pending = meta_dir.join(format!("{slot_name}.{ASSET_DIRS}.pending"));
+            let sums_committed = meta_dir.join(format!("{slot_name}.{CHECKSUMS}"));
+            let dirs_committed = meta_dir.join(format!("{slot_name}.{ASSET_DIRS}"));
+
+            let Some(declared) = pkg.manifest.assets.iter().find(|a| a.name == *slot_name) else {
+                let _ = fs::remove_file(&sums_pending);
+                let _ = fs::remove_file(&dirs_pending);
+                continue;
+            };
+
+            // Protect base files + every OTHER slot's committed files.
+            let mut protected = base_files.clone();
+            for other in &pkg.manifest.assets {
+                if other.name == *slot_name || !other.download {
+                    continue;
+                }
+                if let Ok((other_files, _, _)) = read_installed_asset_entries(pkg_dir, other) {
+                    for rel in other_files {
+                        protected.insert(rel.to_lowercase());
+                    }
+                }
+            }
+
+            let mut candidate_dirs: BTreeSet<String> = BTreeSet::new();
+            let mut files_to_remove: Vec<String> = Vec::new();
+            let committed_exists = fs::symlink_metadata(&sums_committed).is_ok_and(|m| m.file_type().is_file());
+
+            if let Ok((p_files, p_dirs, _)) =
+                read_asset_entries_from(pkg_dir, &sums_pending, &dirs_pending, &declared.mount)
+            {
+                candidate_dirs.extend(p_dirs);
+                if committed_exists {
+                    if let Ok((c_files, c_dirs, _)) = read_installed_asset_entries(pkg_dir, declared) {
+                        if !declared.required {
+                            // Optional DLC replacement crashed mid-move: roll back cleanly to uninstalled.
+                            candidate_dirs.extend(c_dirs);
+                            files_to_remove.extend(p_files);
+                            files_to_remove.extend(c_files);
+                            let _ = fs::remove_file(&sums_committed);
+                            let _ = fs::remove_file(&dirs_committed);
+                        } else {
+                            // Required slot repair crashed: keep existing committed files, drop pending-only files.
+                            let committed_set: BTreeSet<String> =
+                                c_files.iter().map(|s| s.to_lowercase()).collect();
+                            for rel in p_files {
+                                if !committed_set.contains(&rel.to_lowercase()) {
+                                    files_to_remove.push(rel);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    files_to_remove.extend(p_files);
+                }
+            }
+
+            for rel in &files_to_remove {
+                if protected.contains(&rel.to_lowercase()) {
+                    continue;
+                }
+                let _ = remove_regular_within(pkg_dir, rel);
+                let mut cur = rel.as_str();
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    candidate_dirs.insert(parent.to_string());
+                    cur = parent;
+                }
+            }
+            if !declared.mount.is_empty() {
+                candidate_dirs.insert(declared.mount.clone());
+                let mut cur = declared.mount.as_str();
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    candidate_dirs.insert(parent.to_string());
+                    cur = parent;
+                }
+            }
+            let sorted_dirs: Vec<String> = candidate_dirs.into_iter().collect();
+            prune_empty_dirs(pkg_dir, &sorted_dirs);
+
+            let _ = fs::remove_file(&sums_pending);
+            let _ = fs::remove_file(&dirs_pending);
+        }
+
+        for p in orphan_dirs_pending {
+            let _ = fs::remove_file(p);
+        }
+        let _ = crate::sync_dir(&meta_dir);
+        let _ = crate::sync_dir(pkg_dir);
     }
 
     /// The app `id` for running, with its running lock held shared. The lock
@@ -1571,31 +2483,23 @@ impl Library {
                 return Err(InstallError::Message(problem));
             }
             if !assets.is_empty() {
-                return Err(InstallError::Message("only schema 4 packages accept asset packs".into()));
+                return Err(InstallError::Message("only schema 4 or 5 packages accept asset packs".into()));
             }
             return Ok(manifest);
         }
 
         // Validate manifest-level privilege fields (syntax, kind constraints, capabilities) before
         // unpacking `.gzla` packs; file existence of `rootfs` / `payload` is verified after all
-        // Schema 4 assets are assembled so filesystem images may be supplied by a mounted `.gzla`.
+        // Schema 4/5 assets are assembled so filesystem images may be supplied by a mounted `.gzla`.
         if let Some(problem) = manifest.privilege_problem(None) {
             return Err(InstallError::Message(problem));
         }
 
-        // For Schema 4 services, settings must come from the code `.gzl` before any `.gzla` is mounted.
+        // For Schema 4/5 services, settings must come from the code `.gzl` before any `.gzla` is mounted.
         if manifest.kind() == Kind::Service {
             crate::services::settings_program(&manifest, staging)?;
         }
 
-        if assets.len() != manifest.assets.len() {
-            return Err(InstallError::Message(format!(
-                "{} requires {} asset packs, got {}",
-                manifest.id,
-                manifest.assets.len(),
-                assets.len()
-            )));
-        }
         let mut provided_by_name: BTreeMap<&str, &AssetInput> = BTreeMap::new();
         for provided in assets {
             if provided_by_name.insert(provided.name.as_str(), provided).is_some() {
@@ -1605,17 +2509,52 @@ impl Library {
                 )));
             }
         }
-        let mut matched_assets: Vec<(&ManifestAsset, &AssetInput)> = Vec::with_capacity(manifest.assets.len());
-        for declared in &manifest.assets {
-            let Some(&provided) = provided_by_name.get(declared.name.as_str()) else {
+        if manifest.schema() == 4 && assets.len() != manifest.assets.len() {
+            return Err(InstallError::Message(format!(
+                "{} requires {} asset packs, got {}",
+                manifest.id,
+                manifest.assets.len(),
+                assets.len()
+            )));
+        }
+        for provided in assets {
+            let Some(declared) = manifest.assets.iter().find(|a| a.name == provided.name) else {
                 return Err(InstallError::Message(format!(
-                    "missing required asset {:?}",
-                    declared.name
+                    "asset {:?} is not declared by manifest.json",
+                    provided.name
                 )));
             };
+            if !declared.download {
+                return Err(InstallError::Message(format!(
+                    "asset {:?} is local-only (download = false) and cannot take a .gzla pack",
+                    provided.name
+                )));
+            }
+        }
+
+        let mut matched_assets: Vec<(&ManifestAsset, &AssetInput)> = Vec::with_capacity(assets.len());
+        for declared in &manifest.assets {
+            if !declared.download {
+                continue;
+            }
+            let Some(&provided) = provided_by_name.get(declared.name.as_str()) else {
+                if declared.required {
+                    return Err(InstallError::Message(format!(
+                        "missing required asset {:?}",
+                        declared.name
+                    )));
+                }
+                continue;
+            };
+            if manifest.schema() == 4 && matches!(provided.source, AssetSource::LocalBypass) {
+                return Err(InstallError::Message(format!(
+                    "asset {:?} local bypass requires schema 5",
+                    provided.name
+                )));
+            }
             if declared.mount != provided.mount
-                || declared.size != provided.size
-                || declared.sha256 != provided.sha256
+                || declared.size != Some(provided.size)
+                || declared.sha256.as_deref() != Some(provided.sha256.as_str())
             {
                 return Err(InstallError::Message(format!(
                     "asset {:?} does not match manifest.json",
@@ -1623,6 +2562,19 @@ impl Library {
                 )));
             }
             matched_assets.push((declared, provided));
+        }
+
+        // Reserve non-empty mounts of `download = false` slots against code and hosted files.
+        for declared in &manifest.assets {
+            if !declared.download && !declared.mount.is_empty() {
+                register_path(
+                    &mut unpacked.occupied,
+                    &mut unpacked.occupied_ancestors,
+                    &declared.mount,
+                    declared.kind == AssetKind::Dir,
+                )
+                .map_err(|err| InstallError::Message(format!("local slot {:?}: {err}", declared.name)))?;
+            }
         }
 
         let old_dir = self.installed_dir_for(&manifest.id, manifest.kind());
@@ -1633,6 +2585,7 @@ impl Library {
             .filter(|app| app.manifest.kind() == manifest.kind())
             .map(|app| app.manifest);
 
+        let mut local_bypassed: BTreeSet<String> = BTreeSet::new();
         for (declared, provided) in matched_assets {
             match &provided.source {
                 AssetSource::File(path) => {
@@ -1667,21 +2620,40 @@ impl Library {
                         &mut unpacked.made,
                     )?;
                 }
+                AssetSource::LocalBypass => {
+                    // Satisfied by an existing local binding / index cache hit; reserve its
+                    // mountpoint against code/hosted packs and allow runner `entry` inside it.
+                    if !declared.mount.is_empty() {
+                        register_path(
+                            &mut unpacked.occupied,
+                            &mut unpacked.occupied_ancestors,
+                            &declared.mount,
+                            declared.kind == AssetKind::Dir,
+                        )
+                        .map_err(|err| {
+                            InstallError::Message(format!("local bypass slot {:?}: {err}", declared.name))
+                        })?;
+                    }
+                    local_bypassed.insert(declared.name.clone());
+                }
             }
         }
 
-        // Validate `rootfs` and `payload` file existence now that all Schema 4 assets are mounted.
+        // Validate `rootfs` and `payload` file existence now that all hosted assets are mounted.
         if let Some(problem) = manifest.privilege_problem(Some(staging)) {
             return Err(InstallError::Message(problem));
         }
 
-        // For Schema 4 runner apps without a SquashFS payload, `entry` may live in a mounted `.gzla`.
+        // For Schema 4/5 runner apps without a SquashFS payload, `entry` may live in a mounted
+        // `.gzla` or (for Schema 5) in a `download = false` local slot or a `LocalBypass`-satisfied
+        // hosted slot (`kind = "file"` or `"dir"`).
         if manifest.kind() == Kind::App && manifest.runner.is_some() && manifest.payload.is_none() && !manifest.entry.is_empty() {
             let entry = staging.join(&manifest.entry);
             if !fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_file()) {
-                return Err(InstallError::Message(format!("{} has no entry file {:?}", package.display(), manifest.entry)));
-            }
-            if let Some(problem) = loader_problem(&manifest, staging) {
+                if !manifest.entry_covered_by_deferred_slot(&local_bypassed) {
+                    return Err(InstallError::Message(format!("{} has no entry file {:?}", package.display(), manifest.entry)));
+                }
+            } else if let Some(problem) = loader_problem(&manifest, staging) {
                 return Err(InstallError::Message(problem));
             }
         }
@@ -1980,7 +2952,7 @@ impl<W: Write> Write for Hashing<W> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -2236,7 +3208,7 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
 
     let text = fs::read_to_string(dest.join(MANIFEST)).map_err(|e| format!("{what}: {MANIFEST}: {e}"))?;
     let manifest = Manifest::parse(&text).map_err(|e| format!("{what}: {e}"))?;
-    if manifest.schema() == 4 {
+    if manifest.schema() >= 4 {
         if total > MAX_SPLIT_UNPACKED {
             return Err(format!("{what} unpacks to more than 4 GiB"));
         }
@@ -2250,7 +3222,7 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
     if !manifest.entry.is_empty() {
         let entry = dest.join(&manifest.entry);
         let entry_may_live_in_assets =
-            manifest.schema() == 4 && kind == Kind::App && manifest.runner.is_some() && manifest.payload.is_none();
+            manifest.schema() >= 4 && kind == Kind::App && manifest.runner.is_some() && manifest.payload.is_none();
         let must_exist = kind == Kind::Service || (kind == Kind::App && manifest.payload.is_none() && !entry_may_live_in_assets);
         if must_exist && !entry.is_file() {
             return Err(format!("{what} has no entry file {:?}", manifest.entry));
@@ -2285,7 +3257,7 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
     })
 }
 
-fn open_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_nofollow(path: &Path) -> io::Result<File> {
     let mut opts = File::options();
     opts.read(true);
     #[cfg(unix)]
@@ -2363,14 +3335,16 @@ fn unpack_asset_pack(
         return Err(InstallError::Message(format!("{what} is not a file")));
     }
     let mut file = open_nofollow(asset_path).map_err(|e| format!("{what}: {e}"))?;
+    let Some((expected_size, expected_sha256)) = declared.hosted_pack() else {
+        return Err(InstallError::Message(format!("asset {:?} is not a hosted pack", declared.name)));
+    };
     let (actual_sha, actual_len, _) = sha256_open_file(&mut file).map_err(|e| format!("{what}: {e}"))?;
-    if actual_len > MAX_ASSET_PACK_BYTES || actual_len != declared.size {
+    if actual_len > MAX_ASSET_PACK_BYTES || actual_len != expected_size {
         return Err(InstallError::Message(format!(
-            "{what} has the wrong size ({actual_len} bytes, expected {})",
-            declared.size
+            "{what} has the wrong size ({actual_len} bytes, expected {expected_size})",
         )));
     }
-    if actual_sha != declared.sha256 {
+    if actual_sha != expected_sha256 {
         return Err(InstallError::Message(format!("{what} does not match its checksum")));
     }
 
@@ -2565,10 +3539,131 @@ struct ReusedAsset {
     total_bytes: u64,
 }
 
+/// Reads the mounted file & explicit-directory lists from `<pkg_dir>/.gizlet/assets/<name>.{CHECKSUMS,DIRS}`.
+fn read_installed_asset_entries(pkg_dir: &Path, declared: &ManifestAsset) -> Result<(Vec<String>, Vec<String>, u64), String> {
+    let assets_dir = pkg_dir.join(".gizlet/assets");
+    let sums_path = assets_dir.join(format!("{}.{CHECKSUMS}", declared.name));
+    let dirs_path = assets_dir.join(format!("{}.{ASSET_DIRS}", declared.name));
+    read_asset_entries_from(pkg_dir, &sums_path, &dirs_path, &declared.mount)
+}
+
+fn read_asset_entries_from(
+    pkg_dir: &Path,
+    sums_path: &Path,
+    dirs_path: &Path,
+    mount: &str,
+) -> Result<(Vec<String>, Vec<String>, u64), String> {
+    let label = sums_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(CHECKSUMS);
+    let sums_meta = fs::symlink_metadata(sums_path)
+        .map_err(|_| format!("missing .gizlet/assets/{label}"))?;
+    if !sums_meta.file_type().is_file() || sums_meta.len() > MAX_CHECKSUMS_BYTES {
+        return Err(format!("invalid .gizlet/assets/{label}"));
+    }
+    let mut sums_bytes = Vec::new();
+    open_nofollow(sums_path)
+        .and_then(|mut f| f.read_to_end(&mut sums_bytes))
+        .map_err(|e| format!("cannot read .gizlet/assets/{label}: {e}"))?;
+    let text = std::str::from_utf8(&sums_bytes)
+        .map_err(|_| format!(".gizlet/assets/{label} is not valid UTF-8"))?;
+    let mut files = Vec::new();
+    let mut total_bytes = sums_bytes.len() as u64;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Some((sum, rel)) = line.split_once("  ") else {
+            return Err("malformed CHECKSUMS line".into());
+        };
+        if !is_sha256_lower(sum)
+            || name_problem(rel).is_some()
+            || has_manifest_basename(rel)
+            || is_gizlet_reserved(rel)
+            || rel == CHECKSUMS
+        {
+            return Err(format!("invalid CHECKSUMS entry {rel:?}"));
+        }
+        if rel == ASSET_META {
+            continue;
+        }
+        let mounted = join_mount(mount, rel);
+        if is_gizlet_reserved(&mounted) || has_manifest_basename(&mounted) {
+            return Err(format!("forbidden mounted path {mounted:?}"));
+        }
+        if let Ok(m) = fs::symlink_metadata(pkg_dir.join(&mounted)) {
+            total_bytes = total_bytes.saturating_add(m.len());
+        }
+        files.push(mounted);
+    }
+    let mut dirs = Vec::new();
+    if let Ok(meta) = fs::symlink_metadata(dirs_path) {
+        if meta.file_type().is_file() && meta.len() <= MAX_CHECKSUMS_BYTES {
+            let mut bytes = Vec::new();
+            if open_nofollow(dirs_path).and_then(|mut f| f.read_to_end(&mut bytes)).is_ok() {
+                if let Ok(dirs_text) = std::str::from_utf8(&bytes) {
+                    for line in dirs_text.lines().filter(|l| !l.trim().is_empty()) {
+                        if name_problem(line).is_none()
+                            && !has_manifest_basename(line)
+                            && !is_gizlet_reserved(line)
+                        {
+                            let mounted = join_mount(mount, line);
+                            if !is_gizlet_reserved(&mounted) && !has_manifest_basename(&mounted) {
+                                dirs.push(mounted);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((files, dirs, total_bytes))
+}
+
+/// Deletes a regular file at `<root>/<rel>` after verifying every path component with `lstat`
+/// so no symlink inside `<root>` can ever be followed.
+fn remove_regular_within(root: &Path, rel: &str) -> Result<(), String> {
+    if name_problem(rel).is_some() || is_gizlet_reserved(rel) || has_manifest_basename(rel) {
+        return Err(format!("refusing to remove forbidden path {rel:?}"));
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut cur = root.to_path_buf();
+    for &part in &parts[..parts.len() - 1] {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => return Err(format!("non-directory or symlink component along {rel:?}")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("{}: {e}", cur.display())),
+        }
+    }
+    cur.push(parts[parts.len() - 1]);
+    match fs::symlink_metadata(&cur) {
+        Ok(m) if m.file_type().is_file() => fs::remove_file(&cur).map_err(|e| format!("{}: {e}", cur.display())),
+        Ok(_) => Err(format!("refusing to remove non-regular entry {rel:?}")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", cur.display())),
+    }
+}
+
+/// Removes empty directories listed in `rel_dirs` (deepest first), never deleting `<root>` or `.gizlet`.
+fn prune_empty_dirs(root: &Path, rel_dirs: &[String]) {
+    let mut sorted = rel_dirs.to_vec();
+    sorted.sort_by(|a, b| b.matches('/').count().cmp(&a.matches('/').count()).then_with(|| b.cmp(a)));
+    sorted.dedup();
+    for rel in sorted {
+        if rel.is_empty() || name_problem(&rel).is_some() || is_gizlet_reserved(&rel) {
+            continue;
+        }
+        let path = root.join(&rel);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+            let _ = fs::remove_dir(&path);
+        }
+    }
+}
+
 /// Checks that `old_dir` holds an intact copy of `declared` matching `old_manifest` and
 /// `<old_dir>/.gizlet/assets/<name>.CHECKSUMS` with no symlink traversal and exact SHA-256 on every file.
 fn verify_reusable_asset(old_dir: &Path, old_manifest: &Manifest, declared: &ManifestAsset) -> Result<ReusedAsset, String> {
-    if old_manifest.schema() != 4 || !old_manifest.assets.iter().any(|a| a == declared) {
+    if old_manifest.schema() < 4 || !old_manifest.assets.iter().any(|a| a.same_hosted_pack(declared)) {
         return Err(format!("installed manifest does not match asset {}", declared.name));
     }
     if !fs::symlink_metadata(old_dir).is_ok_and(|m| m.file_type().is_dir()) {
@@ -2716,7 +3811,8 @@ fn verify_reusable_asset(old_dir: &Path, old_manifest: &Manifest, declared: &Man
     // files owned by code `.gzl` CHECKSUMS and strict child mounts of other declared assets).
     if !declared.mount.is_empty() {
         let shared_with_ancestor_or_same = old_manifest.assets.iter().any(|other| {
-            other.name != declared.name
+            other.download
+                && other.name != declared.name
                 && (other.mount.is_empty()
                     || other.mount.eq_ignore_ascii_case(&declared.mount)
                     || declared
@@ -3019,6 +4115,37 @@ pub fn runner_command(
     extra_args: &[String],
     run_as: Option<&crate::accounts::Credentials>,
 ) -> io::Result<std::process::Command> {
+    runner_command_in(
+        library,
+        app,
+        None,
+        runner,
+        runner_mount,
+        runtimes,
+        payload_mount,
+        lang,
+        swap_ab,
+        extra_args,
+        run_as,
+    )
+}
+
+/// Like [`runner_command`], optionally overriding the visible app directory (e.g.
+/// `/run/gizlet-app-view/<id>` when a non-`runtime-pm` Schema 5 app overlays `mount == ""`).
+#[allow(clippy::too_many_arguments)]
+pub fn runner_command_in(
+    library: &Library,
+    app: &App,
+    effective_app_dir: Option<&Path>,
+    runner: &App,
+    runner_mount: &Path,
+    runtimes: &[MountedRuntime<'_>],
+    payload_mount: Option<&Path>,
+    lang: &str,
+    swap_ab: bool,
+    extra_args: &[String],
+    run_as: Option<&crate::accounts::Credentials>,
+) -> io::Result<std::process::Command> {
     if runner.manifest.entry.trim().is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("runner {} declares no entry", runner.id())));
     }
@@ -3052,7 +4179,8 @@ pub fn runner_command(
         .map(|rt| RuntimeEnvEntry { id: rt.package.id(), mount_names: &rt.package.manifest.mount_names, path: rt.mount_path })
         .collect();
     let runtimes_json = serde_json::to_string(&rt_entries).map_err(io::Error::other)?;
-    let app_or_payload_dir = payload_mount.unwrap_or(&app.dir);
+    let visible_app_dir = effective_app_dir.unwrap_or(&app.dir);
+    let app_or_payload_dir = payload_mount.unwrap_or(visible_app_dir);
     let runtime_1 = runtime_1_root(library);
 
     let mut cmd = entry_command(library, &entry_path)?;
@@ -3069,7 +4197,7 @@ pub fn runner_command(
 
     cmd.current_dir(&app.dir)
         .env("GIZLET_APP_ID", app.id())
-        .env("GIZLET_APP_DIR", &app.dir)
+        .env("GIZLET_APP_DIR", visible_app_dir)
         .env("GIZLET_SAVE_DIR", &saves)
         .env("GIZLET_SHARED_DIR", library.prepare_shared(app.id(), run_as)?)
         .env("GIZLET_LANG", lang)
@@ -3325,7 +4453,7 @@ pub(crate) mod tests {
         assert!(err(&manifest("dev.example.hello", "riscv64gc-unknown-linux-gnu"), &[]).contains("built for"));
         assert!(err(&manifest("Bad", &target), &[]).contains("reverse-DNS"));
         assert!(err("[]", &[]).contains("must be a JSON object"));
-        assert!(err(&manifest("dev.example.hello", &target).replace("\"schema\":1", "\"schema\":5"), &[]).contains("unsupported manifest schema 5"));
+        assert!(err(&manifest("dev.example.hello", &target).replace("\"schema\":1", "\"schema\":6"), &[]).contains("unsupported manifest schema 6"));
         assert!(err(&manifest("dev.example.hello", &target).replace("\"schema\":1", "\"schema\":2"), &[]).contains("must name its kind"));
         assert!(err(&manifest("dev.example.hello", &target).replace("\"runtime\":1", "\"runtime\":2"), &[]).contains("unsupported Gizlet runtime"));
         assert!(err(&manifest("dev.example.hello", &target).replace("bin/hello", "../x"), &[]).contains(".."));
@@ -3387,7 +4515,10 @@ pub(crate) mod tests {
         assert!(kind(Some(4), None).unwrap_err().contains("must name its kind"));
         assert!(kind(Some(4), Some("runtime")).unwrap_err().contains("does not support kind \"runtime\""));
         assert!(kind(Some(4), Some("app")).unwrap_err().contains("requires non-empty assets"));
-        assert!(kind(Some(5), Some("app")).unwrap_err().contains("unsupported manifest schema 5"));
+        assert!(kind(Some(5), None).unwrap_err().contains("must name its kind"));
+        assert!(kind(Some(5), Some("runtime")).unwrap_err().contains("does not support kind \"runtime\""));
+        assert!(kind(Some(5), Some("app")).unwrap_err().contains("requires non-empty assets"));
+        assert!(kind(Some(6), Some("app")).unwrap_err().contains("unsupported manifest schema 6"));
     }
 
     #[test]
@@ -3914,17 +5045,17 @@ pub(crate) mod tests {
         // Simulate an older v2 cache that kept the same mtimes/sizes but omitted newer fields.
         let cache_path = lib.library_index_path();
         let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        assert_eq!(raw["version"], 3);
+        assert_eq!(raw["version"], 4);
         raw["version"] = serde_json::json!(2);
         raw["entries"][0]["manifest"].as_object_mut().unwrap().remove("tags");
         fs::write(&cache_path, serde_json::to_vec(&raw).unwrap()).unwrap();
 
-        // Next scan rejects v2, reloads manifest.json from disk, recovers tags, and rewrites v3.
+        // Next scan rejects v2, reloads manifest.json from disk, recovers tags, and rewrites v4.
         let rescanned = lib.scan();
         assert_eq!(rescanned.len(), 1);
         assert_eq!(rescanned[0].manifest.tags, ["action", "retro"]);
         let updated: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        assert_eq!(updated["version"], 3);
+        assert_eq!(updated["version"], 4);
         assert_eq!(updated["entries"][0]["manifest"]["tags"], serde_json::json!(["action", "retro"]));
 
         let _ = fs::remove_dir_all(&dir);

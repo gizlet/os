@@ -1532,16 +1532,17 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
-/// Returns regular companion `.gzla` files declared by a Schema 4 `.gzl` manifest in the same folder.
+/// Returns regular companion `.gzla` files declared by a Schema 4 or 5 `.gzl` manifest in the same folder.
 fn companion_assets(file: &Path) -> Vec<PathBuf> {
     let Some(parent) = file.parent() else { return Vec::new() };
     let Ok(manifest) = crate::apps::package_manifest(file) else { return Vec::new() };
-    if manifest.schema() != 4 {
+    if manifest.schema() < 4 {
         return Vec::new();
     }
     manifest
         .assets
         .iter()
+        .filter(|asset| asset.download)
         .map(|asset| parent.join(crate::apps::asset_file(&manifest.id, &asset.name)))
         .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()))
         .collect()

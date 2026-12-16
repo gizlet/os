@@ -978,6 +978,47 @@ strings! {
     DiagThermal => "温度", "Thermal";
     DiagBatteryDetail => "电池", "Battery";
     DiagDtCompat => "兼容节点", "DT Compatible";
+
+    AssetsSection => "本地资源与 TF2 索引", "Local Assets & TF2 Index";
+    AssetsScanTrigger => "扫描 TF2 卡重建索引", "Scan TF2 / Storage to Rebuild Index";
+    AssetsScanning => "正在扫描存储并重建资源索引…", "Scanning storage to rebuild asset index…";
+    AssetsScanDone => "扫描完成：找到 {} 个匹配，保留 {} 个手动/导入绑定", "Scan complete: {} matches, {} manual/imported kept";
+    AssetsScanSummary => "上次扫描：{} 个匹配 · 保留 {} 个手动/导入绑定", "Last scan: {} matches · {} manual/imported kept";
+    AssetsScanNoRoots => "未检测到可扫描的 TF2 卡或扩展存储", "No TF2 card or external storage found to scan";
+    AssetsIndexedVolumes => "已索引存储卷", "Indexed Volumes";
+    AssetsIndexedNone => "尚未扫描（需手动触发）", "Not scanned yet (manual only)";
+    AssetsIndexedCount => "{} 个存储卷 · {} 个匹配", "{} volume(s) · {} match(es)";
+    AppAssetsSection => "资源与扩展包", "Assets & Expansions";
+    AssetStateHosted => "已安装（商店）", "Installed (Store)";
+    AssetStateAuto => "已关联（自动）", "Bound (Auto)";
+    AssetStateManual => "已关联（手动）", "Bound (Manual)";
+    AssetStateUnpacked => "已导入（本地副本）", "Imported (Local Copy)";
+    AssetStateOffline => "需插入 TF2 卡 ({})", "TF2 Card Required ({})";
+    AssetStateMissing => "未就绪（必需）", "Missing (Required)";
+    AssetStateOptional => "未安装（可选）", "Not Installed (Optional)";
+    AssetActionDownload => "下载扩展包", "Download DLC";
+    AssetActionUninstall => "卸载扩展包", "Uninstall DLC";
+    AssetActionPickBrowse => "浏览本地目录 / 文件", "Browse Local Storage";
+    AssetActionEnterPath => "手动输入路径", "Enter Path Manually";
+    AssetActionImportArchive => "导入 .zip / .gzla 压缩包", "Import .zip / .gzla Archive";
+    AssetActionUnbind => "解除绑定（不删除原文件）", "Unbind (Keep Disk Files)";
+    AssetActionRemoveUnpacked => "删除导入副本", "Delete Imported Copy";
+    AssetBindTitle => "输入本地路径（目录或文件 / .zip）", "Enter Local Path (Dir or File / .zip)";
+    AssetImportTitle => "输入待导入的 .zip / .gzla 路径", "Enter .zip / .gzla Archive Path";
+    AssetBoundOk => "已绑定资源：{}", "Bound asset: {}";
+    AssetImportedOk => "已导入资源：{}（{} 个文件）", "Imported asset: {} ({} files)";
+    AssetUnboundOk => "已解除绑定（未删除外部磁盘文件）", "Unbound (external disk files kept)";
+    AssetBrowseSelectHere => "选择当前目录：{}", "Use This Folder: {}";
+    AssetBrowseParent => "上一级目录 (..)", "Parent Folder (..)";
+    AssetBrowseEmpty => "此目录为空", "Folder is empty";
+    AssetImporting => "正在导入本地压缩包…", "Importing local archive…";
+    AssetUpdateGameFirst => "请先更新游戏本体后再下载扩展包「{}」", "Update the base game first before downloading '{}'";
+    LaunchAssetOfflineTitle => "需要插入 TF2 卡", "TF2 Card Required";
+    LaunchAssetOfflineBody => "启动需要「{}」，但绑定的存储卷（{}）未插入。请插入原 TF2 卡后重试，或打开详情重新绑定。", "\"{}\" is required to launch, but storage ({}) is offline. Reinsert the TF2 card or open Details to rebind.";
+    LaunchAssetMissingTitle => "缺少必需游戏资源", "Required Asset Missing";
+    LaunchAssetMissingBody => "启动需要「{}」。请在详情页绑定本地文件/下载资源包，或在设置 → 存储中手动扫描 TF2 卡。", "\"{}\" is required to launch. Bind a local path or download it in Details, or scan TF2 in Settings → Storage.";
+    LaunchOpenDetails => "打开应用详情", "Open App Details";
+    LaunchScanNow => "立即扫描 TF2 卡", "Scan TF2 Now";
 }
 
 impl T {

@@ -1,0 +1,2454 @@
+//! Schema 5 local asset slots: manual-only TF2/storage scanner, UUID-keyed
+//! index cache (`asset-index.json`), protected user bindings
+//! (`asset-bindings.json`), `.zip` single-ROM cache, `runtime-pm` handoff env
+//! generation, and Linux read-only bind/OverlayFS mount preparation.
+//!
+//! # Invariant: Zero Automatic Disk Scanning
+//! No function in this module scans user storage on boot, TF2 card plug-in,
+//! app install, or app launch. Disk traversal happens ONLY when the user
+//! explicitly invokes [`scan_roots`]. App installation reads only the cached
+//! `asset-index.json` via [`bind_installed_app_from_cache`].
+
+pub mod aho_corasick;
+pub mod rule_tree;
+pub mod zip_inspect;
+
+use crate::apps::{App, AssetKind, DetectRule, Library, Manifest, ManifestAsset};
+use base64::Engine as _;
+use rule_tree::{CompiledRuleTree, RootScanStats, RuleSource};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Bundled offline fallback rules used when the device is offline and has never
+/// fetched `/api/v1/asset-rules.json` from the store.
+pub const OFFLINE_RULES_JSON: &str = include_str!("offline_rules.json");
+
+/// Environment variable passed to ALL Schema 5 apps describing all bound slots
+/// (both hosted and local).
+pub const ENV_ASSETS_JSON: &str = "GIZLET_ASSETS_JSON";
+/// Environment variable passed exclusively to `runtime-pm` apps describing
+/// bound local slots so `runtime-pm` mounts them directly onto the OverlayFS.
+pub const ENV_LOCAL_ASSETS_JSON: &str = "GIZLET_LOCAL_ASSETS_JSON";
+/// Internal root-only handoff environment variable consumed and removed by
+/// `gizlet --drop-privileges` before dropping to the app UID.
+pub const ENV_INTERNAL_MOUNT_SPEC: &str = "_GIZLET_MOUNT_SPEC";
+
+/// Current schema version of `asset-rules.json`, `asset-index.json`, and `asset-bindings.json`.
+pub const RULES_SCHEMA: u32 = 1;
+pub const INDEX_SCHEMA: u32 = 1;
+pub const BINDINGS_SCHEMA: u32 = 1;
+
+const RULES_FILE: &str = "asset-rules.json";
+const RULES_ETAG_FILE: &str = "asset-rules.etag";
+const INDEX_FILE: &str = "asset-index.json";
+const BINDINGS_FILE: &str = "asset-bindings.json";
+
+/// Root directory where non-`runtime-pm` apps with `mount == ""` local slots
+/// get their private read-only OverlayFS view inside their mount namespace.
+pub const APP_VIEW_ROOT: &str = "/run/gizlet-app-view";
+
+/// Store-generated or offline fallback `asset-rules.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AssetRulesFile {
+    #[serde(default = "default_schema_one")]
+    pub schema: u32,
+    #[serde(default)]
+    pub generated_at: String,
+    #[serde(default)]
+    pub entries: Vec<AssetRuleEntry>,
+}
+
+fn default_schema_one() -> u32 {
+    1
+}
+
+/// One asset-slot entry in `asset-rules.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AssetRuleEntry {
+    #[serde(default)]
+    pub repo: String,
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
+    pub asset: String,
+    #[serde(default)]
+    pub kind: AssetKind,
+    #[serde(default)]
+    pub mount: String,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(default)]
+    pub download: bool,
+    #[serde(default)]
+    pub detect: Vec<DetectRule>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Cached local scan results keyed by volume identity (`"uuid:<UUID>"` or `"path:<root>"`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AssetIndex {
+    #[serde(default = "default_schema_one")]
+    pub schema: u32,
+    #[serde(default)]
+    pub volumes: BTreeMap<String, VolumeIndex>,
+}
+
+impl Default for AssetIndex {
+    fn default() -> Self {
+        Self { schema: INDEX_SCHEMA, volumes: BTreeMap::new() }
+    }
+}
+
+/// Scan matches belonging to one volume (such as one TF2 SD card UUID).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VolumeIndex {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub scanned_at: String,
+    /// `matches[app_id][asset_name] -> Vec<IndexMatch>`
+    #[serde(default)]
+    pub matches: BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
+}
+
+/// One matched local path recorded inside [`VolumeIndex`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexMatch {
+    /// Local path to the matched directory, bare ROM file, or `.zip` archive.
+    pub path: String,
+    /// Optional matched subdirectory relative to `path` (from `detect[].root`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub root: String,
+    /// Single ROM entry display name when `path` is a `.zip` archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip_entry: Option<String>,
+    /// Base64 raw member name bytes when the `.zip` entry is non-UTF-8 (e.g. GBK/Shift-JIS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip_entry_b64: Option<String>,
+    /// Index of the matching rule within the slot's `detect[]` array.
+    #[serde(default)]
+    pub rule_index: usize,
+}
+
+impl IndexMatch {
+    /// Returns the effective path to mount/bind (`path/root` when `root` is non-empty).
+    pub fn effective_path(&self) -> String {
+        if self.root.is_empty() {
+            self.path.clone()
+        } else {
+            Path::new(&self.path)
+                .join(&self.root)
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+}
+
+/// How an app slot is bound locally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BindingMode {
+    /// Manually picked by the user; highest priority, never overwritten by index rebuilds.
+    Manual,
+    /// Unpacked into `/data/device/user-assets/<id>/<name>/`; never overwritten by index rebuilds.
+    Unpacked,
+    /// Automatically linked from `asset-index.json`.
+    Auto,
+}
+
+impl BindingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Unpacked => "unpacked",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn is_protected(self) -> bool {
+        matches!(self, Self::Manual | Self::Unpacked)
+    }
+}
+
+/// Persisted local binding for one `(app_id, slot_name)` pair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotBinding {
+    pub mode: BindingMode,
+    #[serde(default)]
+    pub kind: AssetKind,
+    /// Volume key (`"uuid:<UUID>"` or `"path:<root>"`) when backed by external/local storage;
+    /// `None` for `Unpacked` copies stored in `/data/device/user-assets/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    /// Original mount root of `volume` when the binding was created (used to relocate if mountpoint shifts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_root: Option<String>,
+    /// Local path (dir, bare file, `.zip` archive, or `user-assets/<id>/<name>`).
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip_entry_b64: Option<String>,
+}
+
+/// Persisted local slot bindings across all installed apps (`asset-bindings.json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AssetBindings {
+    #[serde(default = "default_schema_one")]
+    pub schema: u32,
+    /// `apps[app_id][slot_name] -> SlotBinding`
+    #[serde(default)]
+    pub apps: BTreeMap<String, BTreeMap<String, SlotBinding>>,
+}
+
+impl Default for AssetBindings {
+    fn default() -> Self {
+        Self { schema: BINDINGS_SCHEMA, apps: BTreeMap::new() }
+    }
+}
+
+/// One mounted filesystem volume visible to the scanner / resolver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeInfo {
+    /// `"uuid:<UUID>"` when a block device UUID is available, else `"path:<root>"`.
+    pub key: String,
+    pub label: String,
+    pub mount_root: PathBuf,
+}
+
+/// Snapshot of currently mounted volumes (real Linux `/proc/self/mountinfo` or test fixture).
+#[derive(Clone, Debug, Default)]
+pub struct MountedVolumes {
+    pub volumes: Vec<VolumeInfo>,
+}
+
+impl MountedVolumes {
+    /// Probes currently mounted volumes without scanning any files.
+    pub fn detect() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self { volumes: detect_linux_volumes() }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::default()
+        }
+    }
+
+    /// Constructs a mounted-volume table from explicit entries (for tests and custom roots).
+    pub fn from_volumes(volumes: Vec<VolumeInfo>) -> Self {
+        Self { volumes }
+    }
+
+    /// Returns default manual scan roots on Gizlet OS (`/media/tf2`, `/media/emmc/p*`).
+    /// Never called automatically; only used when the user triggers a manual scan without `--root`.
+    pub fn default_scan_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        let tf2 = PathBuf::from("/media/tf2");
+        if is_existing_dir(&tf2) {
+            roots.push(tf2);
+        }
+        let emmc = Path::new("/media/emmc");
+        if let Ok(entries) = fs::read_dir(emmc) {
+            let mut parts: Vec<PathBuf> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let p = e.path();
+                    if name.starts_with('p') && is_existing_dir(&p) { Some(p) } else { None }
+                })
+                .collect();
+            parts.sort();
+            roots.extend(parts);
+        }
+        for v in &self.volumes {
+            let s = v.mount_root.to_string_lossy();
+            if (s == "/media/tf2" || s.starts_with("/media/emmc/p"))
+                && !roots.contains(&v.mount_root)
+                && is_existing_dir(&v.mount_root)
+            {
+                roots.push(v.mount_root.clone());
+            }
+        }
+        roots
+    }
+
+    /// Finds the most specific mounted volume containing `path`, falling back to `path:<path>`.
+    pub fn volume_for_path(&self, path: &Path) -> VolumeInfo {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut best: Option<&VolumeInfo> = None;
+        let mut best_len = 0usize;
+        for v in &self.volumes {
+            let v_canon = fs::canonicalize(&v.mount_root).unwrap_or_else(|_| v.mount_root.clone());
+            let matched_len = if canonical.starts_with(&v_canon) {
+                Some(v_canon.as_os_str().len())
+            } else if path.starts_with(&v.mount_root) {
+                Some(v.mount_root.as_os_str().len())
+            } else {
+                None
+            };
+            if let Some(len) = matched_len {
+                if len >= best_len {
+                    best = Some(v);
+                    best_len = len;
+                }
+            }
+        }
+        if let Some(v) = best {
+            return v.clone();
+        }
+        let s = canonical.to_string_lossy().into_owned();
+        let label = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| s.clone());
+        VolumeInfo { key: format!("path:{s}"), label, mount_root: canonical }
+    }
+
+    /// Returns true if `volume_key` is currently mounted/present.
+    pub fn is_volume_mounted(&self, volume_key: &str) -> bool {
+        if volume_key.starts_with("uuid:") {
+            return self.volumes.iter().any(|v| v.key == volume_key);
+        }
+        if let Some(root) = volume_key.strip_prefix("path:") {
+            if self.volumes.iter().any(|v| v.key == volume_key) {
+                return true;
+            }
+            return Path::new(root).exists();
+        }
+        false
+    }
+
+    pub fn find_volume(&self, volume_key: &str) -> Option<&VolumeInfo> {
+        self.volumes.iter().find(|v| v.key == volume_key)
+    }
+
+    /// Resolves `stored_path` for `volume_key`, preserving an existing matching mount root
+    /// (so bind mounts sharing one filesystem UUID such as `/data`, `/home`, and
+    /// `/run/gizlet/profile` are never cross-relocated) and remapping its relative suffix only
+    /// when the exact same volume (`uuid:<UUID>` or `uuid:<UUID>:<fs_root>`) moved to a new
+    /// mountpoint.
+    pub fn resolve_bound_path(
+        &self,
+        volume_key: Option<&str>,
+        volume_root: Option<&str>,
+        stored_path: &str,
+    ) -> Option<PathBuf> {
+        let raw = PathBuf::from(stored_path);
+        let Some(vk) = volume_key else {
+            return Some(raw);
+        };
+        if !self.is_volume_mounted(vk) {
+            return None;
+        }
+        if let Some(old_root) = volume_root {
+            let old = Path::new(old_root);
+            let old_canon = fs::canonicalize(old).ok();
+            let sub_prefix = vk.starts_with("uuid:").then(|| format!("{vk}:/"));
+            // 1) Preserve an existing matching mount root (exact key OR a subtree bind mount
+            //    sharing a legacy bare `uuid:<UUID>` key) without relocating.
+            let same_root_still_mounted = self.volumes.iter().any(|v| {
+                let key_ok = v.key == vk
+                    || sub_prefix
+                        .as_deref()
+                        .is_some_and(|pref| v.key.starts_with(pref));
+                if !key_ok {
+                    return false;
+                }
+                if v.mount_root == old {
+                    return true;
+                }
+                match (&old_canon, fs::canonicalize(&v.mount_root).ok()) {
+                    (Some(a), Some(b)) => a == &b,
+                    _ => false,
+                }
+            });
+            if same_root_still_mounted {
+                return Some(raw);
+            }
+            // 2) Only relocate to an exact-key match (same filesystem UUID AND same fs_root).
+            if let Some(v) = self.find_volume(vk) {
+                if old != v.mount_root {
+                    if let Ok(rel) = raw.strip_prefix(old) {
+                        return Some(v.mount_root.join(rel));
+                    }
+                }
+            }
+        }
+        Some(raw)
+    }
+}
+
+fn is_existing_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
+}
+
+// ── Paths & Persistence ──────────────────────────────────────────────────────
+
+pub fn store_dir(prefix: &Path) -> PathBuf {
+    prefix.join("device/store")
+}
+
+pub fn rules_path(prefix: &Path) -> PathBuf {
+    store_dir(prefix).join(RULES_FILE)
+}
+
+pub fn rules_etag_path(prefix: &Path) -> PathBuf {
+    store_dir(prefix).join(RULES_ETAG_FILE)
+}
+
+pub fn index_path(prefix: &Path) -> PathBuf {
+    store_dir(prefix).join(INDEX_FILE)
+}
+
+pub fn index_lock_path(prefix: &Path) -> PathBuf {
+    store_dir(prefix).join("asset-index.lock")
+}
+
+pub fn bindings_path(prefix: &Path) -> PathBuf {
+    store_dir(prefix).join(BINDINGS_FILE)
+}
+
+pub fn bindings_lock_path(prefix: &Path) -> PathBuf {
+    store_dir(prefix).join("asset-bindings.lock")
+}
+
+/// Exclusive process- and thread-safe `flock(2)` guard that explicitly unlocks before closing
+/// so forked children waiting to `exec()` never keep the lock alive after drop.
+struct StoreFileLock {
+    file: fs::File,
+}
+
+impl StoreFileLock {
+    fn acquire(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        file.lock().map_err(|e| format!("lock {}: {e}", path.display()))?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for StoreFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Loads `asset-rules.json` from local cache, falling back to the bundled offline snapshot.
+pub fn load_rules(prefix: &Path) -> AssetRulesFile {
+    if let Ok(text) = fs::read_to_string(rules_path(prefix)) {
+        if let Ok(parsed) = serde_json::from_str::<AssetRulesFile>(&text) {
+            if parsed.schema == RULES_SCHEMA {
+                return parsed;
+            }
+        }
+    }
+    serde_json::from_str(OFFLINE_RULES_JSON).unwrap_or_default()
+}
+
+pub fn load_rules_etag(prefix: &Path) -> Option<String> {
+    fs::read_to_string(rules_etag_path(prefix))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn save_rules(prefix: &Path, json_bytes: &[u8], etag: Option<&str>) -> Result<(), String> {
+    let parsed: AssetRulesFile =
+        serde_json::from_slice(json_bytes).map_err(|e| format!("invalid asset-rules.json: {e}"))?;
+    if parsed.schema != RULES_SCHEMA {
+        return Err(format!("unsupported asset-rules schema {}", parsed.schema));
+    }
+    crate::write_atomic(&rules_path(prefix), json_bytes).map_err(|e| e.to_string())?;
+    if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::write_atomic(&rules_etag_path(prefix), tag.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn load_index(prefix: &Path) -> AssetIndex {
+    let Ok(text) = fs::read_to_string(index_path(prefix)) else {
+        return AssetIndex::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_index_unlocked(prefix: &Path, index: &AssetIndex) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(index).map_err(|e| e.to_string())?;
+    crate::write_atomic(&index_path(prefix), &bytes).map_err(|e| e.to_string())
+}
+
+pub fn save_index(prefix: &Path, index: &AssetIndex) -> Result<(), String> {
+    let _lock = StoreFileLock::acquire(&index_lock_path(prefix))?;
+    save_index_unlocked(prefix, index)
+}
+
+/// Runs an exclusive read-modify-write transaction on `asset-index.json` under
+/// `<store_dir>/asset-index.lock`, reloading the latest file after acquiring the lock.
+pub fn update_index<T>(
+    prefix: &Path,
+    f: impl FnOnce(&mut AssetIndex) -> Result<(bool, T), String>,
+) -> Result<T, String> {
+    let _lock = StoreFileLock::acquire(&index_lock_path(prefix))?;
+    let mut index = load_index(prefix);
+    let (changed, result) = f(&mut index)?;
+    if changed {
+        save_index_unlocked(prefix, &index)?;
+    }
+    Ok(result)
+}
+
+pub fn load_bindings(prefix: &Path) -> AssetBindings {
+    let Ok(text) = fs::read_to_string(bindings_path(prefix)) else {
+        return AssetBindings::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_bindings_unlocked(prefix: &Path, bindings: &AssetBindings) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(bindings).map_err(|e| e.to_string())?;
+    crate::write_atomic(&bindings_path(prefix), &bytes).map_err(|e| e.to_string())
+}
+
+pub fn save_bindings(prefix: &Path, bindings: &AssetBindings) -> Result<(), String> {
+    let _lock = StoreFileLock::acquire(&bindings_lock_path(prefix))?;
+    save_bindings_unlocked(prefix, bindings)
+}
+
+/// Runs an exclusive read-modify-write transaction on `asset-bindings.json` under
+/// `<store_dir>/asset-bindings.lock`, reloading the latest file after acquiring the lock
+/// so concurrent scans, manual binds, archive imports, and Store updates never clobber
+/// each other.
+pub fn update_bindings<T>(
+    prefix: &Path,
+    f: impl FnOnce(&mut AssetBindings) -> Result<(bool, T), String>,
+) -> Result<T, String> {
+    let _lock = StoreFileLock::acquire(&bindings_lock_path(prefix))?;
+    let mut bindings = load_bindings(prefix);
+    let (changed, result) = f(&mut bindings)?;
+    if changed {
+        save_bindings_unlocked(prefix, &bindings)?;
+    }
+    Ok(result)
+}
+
+// ── Security Hardening & Path Blacklist ──────────────────────────────────────
+
+/// Directory basenames that must never be entered during scanning or bound manually.
+pub fn is_forbidden_dir_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        ".ssh"
+            | ".gnupg"
+            | ".aws"
+            | ".kube"
+            | "keychains"
+            | "node_modules"
+            | ".git"
+            | "$recycle.bin"
+            | "system volume information"
+            | ".spotlight-v100"
+            | ".trashes"
+            | ".fseventsd"
+    )
+}
+
+/// Returns true if `path` is a user home root directory (`/home` itself, `/Users`,
+/// `/Users/<user>` on macOS, or `$HOME` itself).
+///
+/// Regular files (e.g. `/home/game.gba` or `$HOME/game.gba`) and children directly under
+/// Gizlet OS's shared `/home` (e.g. `/home/GameData`) are NOT treated as home roots;
+/// sensitive subdirectories such as `/home/.ssh` remain blocked by [`is_forbidden_dir_name`].
+pub fn is_home_root(path: &Path) -> bool {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if matches!(comps.as_slice(), [a] if a == "home" || a == "users") {
+        return true;
+    }
+    if matches!(comps.as_slice(), [a, _] if a == "users") {
+        return true;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let hp = PathBuf::from(&home);
+        if path == hp {
+            return true;
+        }
+        if let (Ok(ca), Ok(cb)) = (fs::canonicalize(path), fs::canonicalize(&hp)) {
+            if ca == cb {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if `path` is in the forbidden sensitive-path list.
+///
+/// When `for_scan` is `false` (manual binding), home roots (`/home/<user>`) are
+/// also rejected so a user cannot bind their entire home directory to an app.
+pub fn is_forbidden_path(path: &Path, for_scan: bool) -> bool {
+    if !path.is_absolute() {
+        return true;
+    }
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    // Root directory `/` is always forbidden.
+    if comps.is_empty() {
+        return true;
+    }
+    // System trees.
+    let first = comps[0].as_str();
+    if matches!(
+        first,
+        "system" | "etc" | "proc" | "sys" | "dev" | "usr" | "root" | "sbin" | "bin" | "boot" | "lib" | "lib64" | "windows" | "run"
+    ) {
+        return true;
+    }
+    if comps.len() >= 2 && first == "private" && matches!(comps[1].as_str(), "etc" | "var") {
+        // Allow macOS `/private/var/folders/...` (std::env::temp_dir) while blocking `/private/etc` and `/private/var/root`.
+        if comps[1] == "etc" || (comps.len() >= 3 && comps[2] == "root") {
+            return true;
+        }
+    }
+    if comps.len() >= 2 && first == "var" && matches!(comps[1].as_str(), "run" | "root") {
+        return true;
+    }
+    // Any forbidden directory component or `AppData/Roaming`.
+    for (i, c) in comps.iter().enumerate() {
+        if is_forbidden_dir_name(c) {
+            return true;
+        }
+        if c == "appdata" && comps.get(i + 1).is_some_and(|next| next == "roaming") {
+            return true;
+        }
+    }
+    !for_scan && is_home_root(path)
+}
+
+/// Validates a user-chosen local path for manual binding:
+/// - must be absolute and contain no `..`
+/// - must exist and NOT be a symlink (`lstat`)
+/// - neither raw nor canonical path may fall in the sensitive blacklist (including home root)
+/// - file type must match `expected_kind` (and files must be non-empty)
+pub fn validate_manual_path(path: &Path, expected_kind: AssetKind) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("path must be absolute".into());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("path must not contain '..'".into());
+    }
+    if is_forbidden_path(path, false) {
+        return Err(format!("refusing to bind protected path {}", path.display()));
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to bind symbolic link {}", path.display()));
+    }
+    let canonical = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if is_forbidden_path(&canonical, false) {
+        return Err(format!("refusing to bind protected path {}", canonical.display()));
+    }
+    match expected_kind {
+        AssetKind::Dir => {
+            if !meta.file_type().is_dir() {
+                return Err(format!("{} is not a directory", canonical.display()));
+            }
+        }
+        AssetKind::File => {
+            if !meta.file_type().is_file() {
+                return Err(format!("{} is not a regular file", canonical.display()));
+            }
+            if meta.len() == 0 {
+                return Err(format!("{} is empty", canonical.display()));
+            }
+        }
+    }
+    Ok(canonical)
+}
+
+// ── Manual Scanning & Index Rebuild ──────────────────────────────────────────
+
+/// Summary returned to CLI / UI after a manual scan completes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanSummary {
+    pub scanned_roots: Vec<String>,
+    pub volumes_updated: usize,
+    pub rule_count: usize,
+    pub files_visited: usize,
+    pub dirs_visited: usize,
+    pub zips_inspected: usize,
+    pub matches_found: usize,
+    pub auto_bindings_updated: usize,
+    pub protected_bindings_preserved: usize,
+    pub compile_ms: u64,
+    pub scan_ms: u64,
+}
+
+/// Flattens `rules_file` and installed Schema 5 app & service manifests into [`RuleSource`] entries.
+pub fn collect_rule_sources(library: &Library, rules_file: &AssetRulesFile) -> Vec<RuleSource> {
+    let mut seen_slots: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut out = Vec::new();
+
+    // Installed Schema 5 manifests (apps + services) take precedence so local/sideloaded packages work offline.
+    for pkg in library.scan().into_iter().chain(library.service_packages()) {
+        if pkg.manifest.schema() < 5 {
+            continue;
+        }
+        for asset in &pkg.manifest.assets {
+            if asset.detect.is_empty() {
+                continue;
+            }
+            seen_slots.insert((pkg.id().to_string(), asset.name.clone()));
+            for (idx, rule) in asset.detect.iter().enumerate() {
+                out.push(RuleSource {
+                    app_id: pkg.id().to_string(),
+                    asset_name: asset.name.clone(),
+                    kind: asset.kind,
+                    rule_index: idx,
+                    rule: rule.clone(),
+                });
+            }
+        }
+    }
+
+    for entry in &rules_file.entries {
+        if entry.detect.is_empty() || seen_slots.contains(&(entry.id.clone(), entry.asset.clone())) {
+            continue;
+        }
+        for (idx, rule) in entry.detect.iter().enumerate() {
+            out.push(RuleSource {
+                app_id: entry.id.clone(),
+                asset_name: entry.asset.clone(),
+                kind: entry.kind,
+                rule_index: idx,
+                rule: rule.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Runs a manual scan over `roots`, updates `asset-index.json` per volume UUID,
+/// and reconciles `auto` bindings for installed apps while NEVER touching
+/// `manual` or `unpacked` bindings.
+pub fn scan_roots(
+    library: &Library,
+    rules_file: &AssetRulesFile,
+    roots: &[PathBuf],
+    mounted: &MountedVolumes,
+) -> Result<ScanSummary, String> {
+    if roots.is_empty() {
+        return Err("no storage roots available to scan".into());
+    }
+    let sources = collect_rule_sources(library, rules_file);
+    let t_compile = Instant::now();
+    let tree = CompiledRuleTree::compile(sources);
+    let compile_ms = t_compile.elapsed().as_millis() as u64;
+
+    let mut summary = ScanSummary {
+        rule_count: tree.rule_count(),
+        compile_ms,
+        ..ScanSummary::default()
+    };
+
+    let t_scan = Instant::now();
+    let mut scanned_volumes: BTreeSet<String> = BTreeSet::new();
+    let mut per_volume_matches: BTreeMap<String, (VolumeInfo, rule_tree::MatchMap)> =
+        BTreeMap::new();
+
+    for root in roots {
+        let canonical = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        let (matches, stats): (_, RootScanStats) = tree.scan_root(&canonical)?;
+        let vol = mounted.volume_for_path(&canonical);
+        summary.scanned_roots.push(canonical.to_string_lossy().into_owned());
+        summary.files_visited += stats.files_visited;
+        summary.dirs_visited += stats.dirs_visited;
+        summary.zips_inspected += stats.zips_inspected;
+        summary.matches_found += stats.matches_found;
+        scanned_volumes.insert(vol.key.clone());
+
+        let entry = per_volume_matches
+            .entry(vol.key.clone())
+            .or_insert_with(|| (vol.clone(), BTreeMap::new()));
+        for (app_id, slots) in matches {
+            for (slot_name, list) in slots {
+                let dst = entry
+                    .1
+                    .entry(app_id.clone())
+                    .or_default()
+                    .entry(slot_name)
+                    .or_default();
+                for m in list {
+                    if !dst.iter().any(|e| e.path == m.path && e.root == m.root && e.zip_entry == m.zip_entry) {
+                        dst.push(m);
+                    }
+                }
+            }
+        }
+    }
+    summary.scan_ms = t_scan.elapsed().as_millis() as u64;
+
+    let scanned_at = now_iso8601();
+    let index = update_index(library.prefix(), |index| {
+        let mut updated = 0usize;
+        for (vol_key, (vol, matches)) in per_volume_matches {
+            index.volumes.insert(
+                vol_key,
+                VolumeIndex {
+                    label: vol.label,
+                    root: vol.mount_root.to_string_lossy().into_owned(),
+                    scanned_at: scanned_at.clone(),
+                    matches,
+                },
+            );
+            updated += 1;
+        }
+        summary.volumes_updated = updated;
+        Ok((true, index.clone()))
+    })?;
+
+    // Collect installed apps and services before acquiring `asset-bindings.lock` so the lock
+    // wraps strictly the read-modify-write transaction on `asset-bindings.json`.
+    let installed_packages: Vec<App> = library
+        .scan()
+        .into_iter()
+        .chain(library.service_packages())
+        .collect();
+
+    // Reconcile `auto` bindings for installed apps & services inside the shared lock without
+    // touching any `manual` or `unpacked` binding (including ones saved while the scan ran).
+    let changed_services = update_bindings(library.prefix(), |bindings| {
+        let mut bindings_changed = false;
+        let mut changed_services: BTreeSet<String> = BTreeSet::new();
+
+        for slots in bindings.apps.values() {
+            for b in slots.values() {
+                if b.mode.is_protected() {
+                    summary.protected_bindings_preserved += 1;
+                }
+            }
+        }
+
+        for pkg in &installed_packages {
+            if pkg.manifest.schema() < 5 {
+                continue;
+            }
+            let app_id = pkg.id();
+            let is_service = pkg.manifest.kind() == crate::apps::Kind::Service;
+            for asset in &pkg.manifest.assets {
+                if !asset.is_local_capable() {
+                    continue;
+                }
+                let existing = bindings
+                    .apps
+                    .get(app_id)
+                    .and_then(|s| s.get(&asset.name))
+                    .cloned();
+                if existing.as_ref().is_some_and(|b| b.mode.is_protected()) {
+                    continue;
+                }
+                if let Some(new_binding) = pick_best_index_binding(
+                    &index,
+                    app_id,
+                    &asset.name,
+                    asset.kind,
+                    mounted,
+                    Some(&scanned_volumes),
+                ) {
+                    if existing.as_ref() != Some(&new_binding) {
+                        bindings
+                            .apps
+                            .entry(app_id.to_string())
+                            .or_default()
+                            .insert(asset.name.clone(), new_binding);
+                        bindings_changed = true;
+                        summary.auto_bindings_updated += 1;
+                        if is_service {
+                            changed_services.insert(app_id.to_string());
+                        }
+                    }
+                } else if let Some(old) = existing {
+                    // Only prune a stale Auto binding if its volume was just rescanned and no longer has a hit.
+                    if old.mode == BindingMode::Auto
+                        && old
+                            .volume
+                            .as_deref()
+                            .is_some_and(|vk| scanned_volumes.contains(vk))
+                    {
+                        if let Some(slots) = bindings.apps.get_mut(app_id) {
+                            slots.remove(&asset.name);
+                            if slots.is_empty() {
+                                bindings.apps.remove(app_id);
+                            }
+                            bindings_changed = true;
+                            if is_service {
+                                changed_services.insert(app_id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((bindings_changed, changed_services))
+    })?;
+
+    for svc_id in changed_services {
+        library.refresh_service_unit_if_available(&svc_id);
+    }
+
+    Ok(summary)
+}
+
+/// Zero-scan binding used right after installing a Schema 5 app: reads ONLY the
+/// cached `asset-index.json` (never traverses disk!) and creates `auto` bindings
+/// for matching slots without overwriting any `manual` or `unpacked` binding.
+pub fn bind_installed_app_from_cache(
+    prefix: &Path,
+    manifest: &Manifest,
+    mounted: &MountedVolumes,
+) -> Result<usize, String> {
+    if manifest.schema() < 5 {
+        return Ok(0);
+    }
+    let index = load_index(prefix);
+    if index.volumes.is_empty() {
+        return Ok(0);
+    }
+    update_bindings(prefix, |bindings| {
+        let mut bound_count = 0usize;
+        let mut changed = false;
+
+        for asset in &manifest.assets {
+            if !asset.is_local_capable() {
+                continue;
+            }
+            let existing = bindings
+                .apps
+                .get(&manifest.id)
+                .and_then(|m| m.get(&asset.name));
+            if existing.is_some_and(|b| b.mode.is_protected()) {
+                continue;
+            }
+            if let Some(binding) =
+                pick_best_index_binding(&index, &manifest.id, &asset.name, asset.kind, mounted, None)
+            {
+                if existing != Some(&binding) {
+                    bindings
+                        .apps
+                        .entry(manifest.id.clone())
+                        .or_default()
+                        .insert(asset.name.clone(), binding);
+                    changed = true;
+                }
+                bound_count += 1;
+            }
+        }
+
+        Ok((changed, bound_count))
+    })
+}
+
+fn pick_best_index_binding(
+    index: &AssetIndex,
+    app_id: &str,
+    slot_name: &str,
+    kind: AssetKind,
+    mounted: &MountedVolumes,
+    preferred_volumes: Option<&BTreeSet<String>>,
+) -> Option<SlotBinding> {
+    let mut best: Option<(u8, usize, SlotBinding)> = None;
+    for (vol_key, vol_idx) in &index.volumes {
+        let Some(matches) = vol_idx.matches.get(app_id).and_then(|s| s.get(slot_name)) else {
+            continue;
+        };
+        let is_preferred = preferred_volumes.is_some_and(|s| s.contains(vol_key));
+        let is_mounted = mounted.is_volume_mounted(vol_key);
+        let tier = match (is_preferred, is_mounted) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (true, false) => 2,
+            (false, false) => 3,
+        };
+        for m in matches {
+            let candidate = SlotBinding {
+                mode: BindingMode::Auto,
+                kind,
+                volume: Some(vol_key.clone()),
+                volume_root: (!vol_idx.root.is_empty()).then(|| vol_idx.root.clone()),
+                path: m.effective_path(),
+                zip_entry: m.zip_entry.clone(),
+                zip_entry_b64: m.zip_entry_b64.clone(),
+            };
+            let take = match &best {
+                None => true,
+                Some((best_tier, best_rule, _)) => (tier, m.rule_index) < (*best_tier, *best_rule),
+            };
+            if take {
+                best = Some((tier, m.rule_index, candidate));
+            }
+        }
+    }
+    best.map(|(_, _, b)| b)
+}
+
+/// Checks (with ZERO disk traversal) whether a `download = true && required = true`
+/// slot already has a ready local source in `asset-bindings.json` or `asset-index.json`
+/// so store installation can reuse it with 0 B download.
+pub fn has_ready_local_source(
+    prefix: &Path,
+    app_id: &str,
+    asset: &ManifestAsset,
+    mounted: &MountedVolumes,
+) -> bool {
+    has_ready_local_slot(prefix, app_id, &asset.name, asset.kind, asset.is_local_capable(), mounted)
+}
+
+/// Like [`has_ready_local_source`], callable from Store [`AssetSpec`] before unpacking `.gzl`.
+pub fn has_ready_local_slot(
+    prefix: &Path,
+    app_id: &str,
+    slot_name: &str,
+    kind: AssetKind,
+    local_capable: bool,
+    mounted: &MountedVolumes,
+) -> bool {
+    if !local_capable {
+        return false;
+    }
+    let bindings = load_bindings(prefix);
+    if let Some(binding) = bindings.apps.get(app_id).and_then(|s| s.get(slot_name)) {
+        if let Some(path) = mounted.resolve_bound_path(
+            binding.volume.as_deref(),
+            binding.volume_root.as_deref(),
+            &binding.path,
+        ) {
+            if matches_path_kind(&path, kind) {
+                return true;
+            }
+        }
+    }
+    let index = load_index(prefix);
+    for (vol_key, vol_idx) in &index.volumes {
+        if !mounted.is_volume_mounted(vol_key) {
+            continue;
+        }
+        if let Some(matches) = vol_idx.matches.get(app_id).and_then(|s| s.get(slot_name)) {
+            for m in matches {
+                let eff = m.effective_path();
+                if let Some(path) = mounted.resolve_bound_path(
+                    Some(vol_key.as_str()),
+                    (!vol_idx.root.is_empty()).then_some(vol_idx.root.as_str()),
+                    &eff,
+                ) {
+                    if matches_path_kind(&path, kind) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn matches_path_kind(path: &Path, kind: AssetKind) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    match kind {
+        AssetKind::Dir => meta.file_type().is_dir(),
+        AssetKind::File => meta.file_type().is_file() && meta.len() > 0,
+    }
+}
+
+// ── Manual Bind / Archive Import / Unbind ────────────────────────────────────
+
+/// Manually binds `path` to `(app_id, slot_name)` with `BindingMode::Manual`.
+///
+/// For `kind = "file"` slots pointing to a `.zip` file (unless the slot explicitly
+/// lists `.zip` in its `detect[].extensions`), inspects the central directory to
+/// verify it contains a single ROM file and records `zip_entry` so the launcher
+/// caches and mounts that ROM read-only at launch time.
+pub fn manual_bind(
+    library: &Library,
+    app_id: &str,
+    slot_name: &str,
+    path: &Path,
+    mounted: &MountedVolumes,
+) -> Result<SlotBinding, String> {
+    let pkg = library.get(app_id)?;
+    let asset = pkg
+        .manifest
+        .assets
+        .iter()
+        .find(|a| a.name == slot_name)
+        .ok_or_else(|| format!("app {app_id:?} has no asset slot {slot_name:?}"))?;
+
+    let canonical = validate_manual_path(path, asset.kind)?;
+    let (zip_entry, zip_entry_b64) = resolve_manual_zip_entry(&canonical, asset)?;
+
+    let vol = mounted.volume_for_path(&canonical);
+    let binding = SlotBinding {
+        mode: BindingMode::Manual,
+        kind: asset.kind,
+        volume: Some(vol.key),
+        volume_root: Some(vol.mount_root.to_string_lossy().into_owned()),
+        path: canonical.to_string_lossy().into_owned(),
+        zip_entry,
+        zip_entry_b64,
+    };
+
+    update_bindings(library.prefix(), |bindings| {
+        bindings
+            .apps
+            .entry(app_id.to_string())
+            .or_default()
+            .insert(slot_name.to_string(), binding.clone());
+        Ok((true, ()))
+    })?;
+    if pkg.manifest.kind() == crate::apps::Kind::Service {
+        library.refresh_service_unit_if_available(app_id);
+    }
+    Ok(binding)
+}
+
+fn resolve_manual_zip_entry(
+    canonical: &Path,
+    asset: &ManifestAsset,
+) -> Result<(Option<String>, Option<String>), String> {
+    if asset.kind != AssetKind::File {
+        return Ok((None, None));
+    }
+    let is_zip = canonical
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip {
+        return Ok((None, None));
+    }
+    let allowed_exts: BTreeSet<String> = asset
+        .detect
+        .iter()
+        .flat_map(|r| r.extensions.iter())
+        .map(|e| e.to_ascii_lowercase())
+        .collect();
+    // If the slot explicitly expects `.zip` archives directly (e.g. arcade ROM zips), bind as-is.
+    if allowed_exts.contains(".zip") {
+        return Ok((None, None));
+    }
+    let mut file = crate::apps::open_nofollow(canonical)
+        .map_err(|e| format!("{}: {e}", canonical.display()))?;
+    let single = zip_inspect::find_single_rom_in_zip(&mut file, |ext| {
+        allowed_exts.is_empty() || allowed_exts.contains(ext)
+    })?;
+    let Some(single) = single else {
+        return Err("zip archive must contain exactly one matching ROM file".into());
+    };
+    let b64 = if std::str::from_utf8(&single.entry.raw_name).is_ok() {
+        None
+    } else {
+        Some(base64::engine::general_purpose::STANDARD.encode(&single.entry.raw_name))
+    };
+    Ok((Some(single.entry.display_name), b64))
+}
+
+/// Imports a local `.zip` or `.gzla` archive into `/data/device/user-assets/<id>/<name>/`
+/// with `root 0755/0644` permissions and binds the slot with `BindingMode::Unpacked`.
+pub fn import_archive(
+    library: &Library,
+    app_id: &str,
+    slot_name: &str,
+    archive_path: &Path,
+) -> Result<(SlotBinding, usize, u64), String> {
+    let pkg = library.get(app_id)?;
+    let asset = pkg
+        .manifest
+        .assets
+        .iter()
+        .find(|a| a.name == slot_name)
+        .ok_or_else(|| format!("app {app_id:?} has no asset slot {slot_name:?}"))?;
+    if asset.kind != AssetKind::Dir {
+        return Err(format!("archive import is only supported for dir slots ({slot_name:?} is file)"));
+    }
+
+    let canonical = validate_manual_path(archive_path, AssetKind::File)?;
+    let dest_dir = library.user_asset_dir(app_id, slot_name);
+    #[cfg(unix)]
+    {
+        zip_inspect::open_verified_dir_chain(
+            &library.device_dir(),
+            &[("user-assets", 0o711), (app_id, 0o711)],
+            true,
+        )?;
+    }
+    #[cfg(not(unix))]
+    if let Some(app_parent) = dest_dir.parent() {
+        fs::create_dir_all(app_parent).map_err(|e| format!("{}: {e}", app_parent.display()))?;
+    }
+    let (files, bytes) = zip_inspect::unpack_user_archive(&canonical, &dest_dir)?;
+
+    let binding = SlotBinding {
+        mode: BindingMode::Unpacked,
+        kind: AssetKind::Dir,
+        volume: None,
+        volume_root: None,
+        path: dest_dir.to_string_lossy().into_owned(),
+        zip_entry: None,
+        zip_entry_b64: None,
+    };
+    update_bindings(library.prefix(), |bindings| {
+        bindings
+            .apps
+            .entry(app_id.to_string())
+            .or_default()
+            .insert(slot_name.to_string(), binding.clone());
+        Ok((true, ()))
+    })?;
+    if pkg.manifest.kind() == crate::apps::Kind::Service {
+        library.refresh_service_unit_if_available(app_id);
+    }
+    Ok((binding, files, bytes))
+}
+
+/// Unbinds a local slot.
+///
+/// **Safety**: NEVER deletes files on TF2 or user disk! Only removes the internal
+/// unpacked copy under `/data/device/user-assets/<id>/<name>/` when `mode == Unpacked`.
+pub fn unbind(library: &Library, app_id: &str, slot_name: &str) -> Result<bool, String> {
+    let removed = update_bindings(library.prefix(), |bindings| {
+        let removed = bindings
+            .apps
+            .get_mut(app_id)
+            .and_then(|slots| slots.remove(slot_name));
+        if let Some(slots) = bindings.apps.get(app_id) {
+            if slots.is_empty() {
+                bindings.apps.remove(app_id);
+            }
+        }
+        Ok((removed.is_some(), removed))
+    })?;
+    let Some(old) = removed else {
+        return Ok(false);
+    };
+
+    if old.mode == BindingMode::Unpacked {
+        let user_dir = library.user_asset_dir(app_id, slot_name);
+        if user_dir.exists() {
+            let _ = fs::remove_dir_all(&user_dir);
+            if let Some(app_dir) = user_dir.parent() {
+                let _ = fs::remove_dir(app_dir);
+            }
+        }
+    }
+    // Also clean any `.zip` ROM cache files for this slot.
+    prune_slot_rom_cache(library, app_id, slot_name, None);
+    library.refresh_service_unit_if_available(app_id);
+    Ok(true)
+}
+
+/// Removes a local binding entry (without touching `user-assets/` unless unpacked) when
+/// a hosted DLC pack is installed for that slot so the hosted pack takes effect cleanly.
+pub fn clear_local_binding_for_hosted(library: &Library, app_id: &str, slot_name: &str) {
+    let _ = unbind(library, app_id, slot_name);
+}
+
+// ── Slot Status Resolution ───────────────────────────────────────────────────
+
+/// Resolved runtime state of one slot on an installed app.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SlotStatus {
+    Hosted {
+        path: String,
+    },
+    Bound {
+        mode: BindingMode,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zip_entry: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume: Option<String>,
+    },
+    Offline {
+        mode: BindingMode,
+        volume: String,
+        volume_label: String,
+        path: String,
+    },
+    Missing,
+    OptionalUninstalled,
+}
+
+impl SlotStatus {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Hosted { .. } | Self::Bound { .. })
+    }
+}
+
+/// Full resolved description of one asset slot on an installed app.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResolvedSlot {
+    pub name: String,
+    pub kind: AssetKind,
+    pub mount: String,
+    pub download: bool,
+    pub required: bool,
+    pub size: Option<u64>,
+    pub title: Option<String>,
+    pub titles: BTreeMap<String, String>,
+    pub status: SlotStatus,
+}
+
+impl ResolvedSlot {
+    pub fn title_for<'a>(&'a self, lang: &str) -> &'a str {
+        if let Some(t) = self.titles.get(lang).filter(|s| !s.is_empty()) {
+            return t;
+        }
+        if let Some(prefix) = lang.split('-').next() {
+            if let Some(t) = self.titles.get(prefix).filter(|s| !s.is_empty()) {
+                return t;
+            }
+        }
+        self.title.as_deref().filter(|s| !s.is_empty()).unwrap_or(&self.name)
+    }
+}
+
+/// Resolves every asset slot declared in `pkg`'s manifest against `asset-bindings.json`,
+/// `asset-index.json` (for volume labels), `mounted`, and installed hosted `.CHECKSUMS`.
+/// Performs ZERO disk scanning.
+pub fn resolve_app_slots(
+    library: &Library,
+    pkg: &App,
+    mounted: &MountedVolumes,
+) -> Vec<ResolvedSlot> {
+    let bindings = load_bindings(library.prefix());
+    let index = load_index(library.prefix());
+    let app_bindings = bindings.apps.get(pkg.id());
+    let mut out = Vec::with_capacity(pkg.manifest.assets.len());
+
+    for asset in &pkg.manifest.assets {
+        let hosted_installed = asset.download && library.is_hosted_asset_installed(pkg, &asset.name);
+        let status = if let Some(b) = app_bindings.and_then(|s| s.get(&asset.name)) {
+            resolve_binding_status(pkg, asset, b, hosted_installed, mounted, &index)
+        } else if hosted_installed {
+            SlotStatus::Hosted { path: hosted_slot_path(pkg, asset).to_string_lossy().into_owned() }
+        } else if asset.required {
+            SlotStatus::Missing
+        } else {
+            SlotStatus::OptionalUninstalled
+        };
+
+        out.push(ResolvedSlot {
+            name: asset.name.clone(),
+            kind: asset.kind,
+            mount: asset.mount.clone(),
+            download: asset.download,
+            required: asset.required,
+            size: asset.size,
+            title: asset.title.clone(),
+            titles: asset.titles.clone(),
+            status,
+        });
+    }
+    out
+}
+
+fn resolve_binding_status(
+    pkg: &App,
+    asset: &ManifestAsset,
+    binding: &SlotBinding,
+    hosted_installed: bool,
+    mounted: &MountedVolumes,
+    index: &AssetIndex,
+) -> SlotStatus {
+    if let Some(vol_key) = binding.volume.as_deref() {
+        if !mounted.is_volume_mounted(vol_key) {
+            if hosted_installed {
+                return SlotStatus::Hosted {
+                    path: hosted_slot_path(pkg, asset).to_string_lossy().into_owned(),
+                };
+            }
+            let label = index
+                .volumes
+                .get(vol_key)
+                .map(|v| v.label.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| vol_key.to_string());
+            return SlotStatus::Offline {
+                mode: binding.mode,
+                volume: vol_key.to_string(),
+                volume_label: label,
+                path: binding.path.clone(),
+            };
+        }
+    }
+    if let Some(resolved) = mounted.resolve_bound_path(
+        binding.volume.as_deref(),
+        binding.volume_root.as_deref(),
+        &binding.path,
+    ) {
+        if matches_path_kind(&resolved, asset.kind) {
+            return SlotStatus::Bound {
+                mode: binding.mode,
+                path: resolved.to_string_lossy().into_owned(),
+                zip_entry: binding.zip_entry.clone(),
+                volume: binding.volume.clone(),
+            };
+        }
+    }
+    if hosted_installed {
+        return SlotStatus::Hosted { path: hosted_slot_path(pkg, asset).to_string_lossy().into_owned() };
+    }
+    if asset.required {
+        SlotStatus::Missing
+    } else {
+        SlotStatus::OptionalUninstalled
+    }
+}
+
+fn hosted_slot_path(pkg: &App, asset: &ManifestAsset) -> PathBuf {
+    if asset.mount.is_empty() {
+        pkg.dir.clone()
+    } else {
+        pkg.dir.join(&asset.mount)
+    }
+}
+
+// ── Launch Readiness, `.zip` ROM Cache, Env & Mount Preparation ──────────────
+
+/// Structured error returned before launching an app when a required asset slot is unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchAssetError {
+    /// A required slot is bound to a volume (e.g. TF2 SD card) that is currently unplugged.
+    VolumeOffline {
+        slot: String,
+        title: String,
+        volume: String,
+        volume_label: String,
+    },
+    /// A required slot has no hosted copy and no valid local binding.
+    MissingRequired {
+        slot: String,
+        title: String,
+        download: bool,
+    },
+    /// Extracting a `.zip` ROM cache file or validating a path failed.
+    PrepareFailed(String),
+}
+
+impl fmt::Display for LaunchAssetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::VolumeOffline { slot, volume_label, .. } => {
+                write!(f, "required asset '{slot}' is offline (insert storage '{volume_label}')")
+            }
+            Self::MissingRequired { slot, download, .. } => {
+                if *download {
+                    write!(f, "required asset '{slot}' is not installed")
+                } else {
+                    write!(f, "required local asset '{slot}' is not bound (scan TF2 or pick a local path)")
+                }
+            }
+            Self::PrepareFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for LaunchAssetError {}
+
+/// Checks whether all required slots of `pkg` are ready for launch without
+/// mutating disk or scanning storage.
+pub fn check_launch_readiness(
+    library: &Library,
+    pkg: &App,
+    mounted: &MountedVolumes,
+) -> Result<(), LaunchAssetError> {
+    if pkg.manifest.assets.is_empty() {
+        return Ok(());
+    }
+    for slot in resolve_app_slots(library, pkg, mounted) {
+        if !slot.required {
+            continue;
+        }
+        let title = slot.title_for("en").to_string();
+        match slot.status {
+            SlotStatus::Hosted { .. } | SlotStatus::Bound { .. } => {}
+            SlotStatus::Offline { volume, volume_label, .. } => {
+                return Err(LaunchAssetError::VolumeOffline {
+                    title,
+                    slot: slot.name,
+                    volume,
+                    volume_label,
+                });
+            }
+            SlotStatus::Missing | SlotStatus::OptionalUninstalled => {
+                return Err(LaunchAssetError::MissingRequired {
+                    title,
+                    slot: slot.name,
+                    download: slot.download,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Computes the deterministic `.zip` single-ROM cache filename and full path under
+/// `/data/device/rom-cache/<app_id>/` without modifying disk.
+pub fn rom_cache_entry_path(
+    library: &Library,
+    app_id: &str,
+    slot_name: &str,
+    zip_path: &Path,
+    zip_entry: &str,
+    zip_entry_b64: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    if !crate::apps::is_valid_id(app_id) {
+        return Err(format!("invalid app id {app_id:?}"));
+    }
+    if slot_name.is_empty()
+        || slot_name == "."
+        || slot_name == ".."
+        || slot_name.contains('/')
+        || slot_name.contains('\\')
+        || slot_name.contains('\0')
+    {
+        return Err(format!("invalid asset slot name {slot_name:?}"));
+    }
+    let meta = fs::symlink_metadata(zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular zip ROM {}", zip_path.display()));
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+
+    let raw_key = zip_entry_b64.unwrap_or(zip_entry);
+    let mut hasher = Sha256::new();
+    hasher.update(zip_path.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(raw_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(mtime.as_secs().to_le_bytes());
+    hasher.update(mtime.subsec_nanos().to_le_bytes());
+    let key_hex = crate::apps::hex(&hasher.finalize());
+
+    let ext = extract_ascii_ext(zip_entry).unwrap_or_else(|| ".rom".to_string());
+    let file_name = format!("{slot_name}--{key_hex}{ext}");
+    let dest = library.rom_cache_dir(app_id).join(&file_name);
+    Ok((dest, file_name))
+}
+
+/// Extracts a `.zip` single-ROM entry into `/data/device/rom-cache/<id>/`
+/// (`root 0711` / `0755` / `0644`, strictly under root-owned ancestors),
+/// using verified no-follow directory descriptors and exclusive temp files.
+/// Keeps only the latest 1 cache file per slot and reuses it when the source
+/// `.zip` path, entry name, size, and mtime are unchanged.
+pub fn ensure_zip_rom_cached(
+    library: &Library,
+    app_id: &str,
+    slot_name: &str,
+    zip_path: &Path,
+    zip_entry: &str,
+    zip_entry_b64: Option<&str>,
+) -> Result<PathBuf, String> {
+    let (dest, file_name) =
+        rom_cache_entry_path(library, app_id, slot_name, zip_path, zip_entry, zip_entry_b64)?;
+    let prefix = format!("{slot_name}--");
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let dir_fd = zip_inspect::open_verified_dir_chain(
+            &library.device_dir(),
+            &[("rom-cache", 0o711), (app_id, 0o755)],
+            true,
+        )?
+        .ok_or_else(|| format!("cannot open ROM cache directory for {app_id}"))?;
+
+        if zip_inspect::stat_cached_file_in_dir(dir_fd.as_raw_fd(), &file_name)?.is_some() {
+            zip_inspect::prune_dir_fd_by_prefix(dir_fd.as_raw_fd(), &prefix, Some(&file_name));
+            return Ok(dest);
+        }
+
+        let mut file = crate::apps::open_nofollow(zip_path)
+            .map_err(|e| format!("{}: {e}", zip_path.display()))?;
+        let entries = zip_inspect::read_central_directory(&mut file)?;
+        let target_raw = match zip_entry_b64 {
+            Some(b64) => Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("invalid zip_entry_b64: {e}"))?,
+            ),
+            None => None,
+        };
+        let entry = entries
+            .into_iter()
+            .find(|e| match &target_raw {
+                Some(raw) => e.raw_name == *raw,
+                None => e.display_name == zip_entry,
+            })
+            .ok_or_else(|| format!("entry {zip_entry:?} not found in {}", zip_path.display()))?;
+
+        zip_inspect::extract_zip_entry_into_dir_fd(zip_path, &entry, dir_fd.as_raw_fd(), &file_name)?;
+        zip_inspect::prune_dir_fd_by_prefix(dir_fd.as_raw_fd(), &prefix, Some(&file_name));
+        Ok(dest)
+    }
+
+    #[cfg(not(unix))]
+    {
+        if let Ok(cm) = fs::symlink_metadata(&dest) {
+            if cm.file_type().is_file() && cm.len() > 0 {
+                prune_slot_rom_cache(library, app_id, slot_name, Some(&file_name));
+                return Ok(dest);
+            }
+        }
+        let mut file = crate::apps::open_nofollow(zip_path)
+            .map_err(|e| format!("{}: {e}", zip_path.display()))?;
+        let entries = zip_inspect::read_central_directory(&mut file)?;
+        let target_raw = match zip_entry_b64 {
+            Some(b64) => Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("invalid zip_entry_b64: {e}"))?,
+            ),
+            None => None,
+        };
+        let entry = entries
+            .into_iter()
+            .find(|e| match &target_raw {
+                Some(raw) => e.raw_name == *raw,
+                None => e.display_name == zip_entry,
+            })
+            .ok_or_else(|| format!("entry {zip_entry:?} not found in {}", zip_path.display()))?;
+        zip_inspect::extract_zip_entry_to_file(zip_path, &entry, &dest)?;
+        prune_slot_rom_cache(library, app_id, slot_name, Some(&file_name));
+        Ok(dest)
+    }
+}
+
+fn prune_slot_rom_cache(library: &Library, app_id: &str, slot_name: &str, keep: Option<&str>) {
+    let prefix = format!("{slot_name}--");
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(Some(dir_fd)) = zip_inspect::open_verified_dir_chain(
+            &library.device_dir(),
+            &[("rom-cache", 0o711), (app_id, 0o755)],
+            false,
+        ) {
+            zip_inspect::prune_dir_fd_by_prefix(dir_fd.as_raw_fd(), &prefix, keep);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = library.rom_cache_dir(app_id);
+        let Ok(entries) = fs::read_dir(&dir) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) && keep != Some(name.as_str()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn extract_ascii_ext(name: &str) -> Option<String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let dot = base.rfind('.')?;
+    let ext = &base[dot..];
+    if ext.len() >= 2
+        && ext.len() <= 16
+        && ext[1..].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Some(ext.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Converts a slot name (e.g. `zh-audio`, `rom.1`) into `GIZLET_ASSET_ZH_AUDIO_PATH`.
+pub fn asset_env_var_name(slot_name: &str) -> String {
+    let mut upper = String::with_capacity(slot_name.len());
+    for ch in slot_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            upper.push(ch.to_ascii_uppercase());
+        } else {
+            upper.push('_');
+        }
+    }
+    format!("GIZLET_ASSET_{upper}_PATH")
+}
+
+/// Entry serialized into `GIZLET_ASSETS_JSON` for all apps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeAssetEnvEntry {
+    pub name: String,
+    pub kind: AssetKind,
+    pub mount: String,
+    pub path: String,
+    pub mode: String,
+    pub required: bool,
+    pub download: bool,
+}
+
+/// Entry serialized into `GIZLET_LOCAL_ASSETS_JSON` for `runtime-pm` (matches PR #9 contract).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePmLocalAssetEntry {
+    pub name: String,
+    pub kind: AssetKind,
+    pub mount: String,
+    pub path: String,
+    pub mode: String,
+}
+
+/// One read-only kernel bind mount executed inside the child's private mount namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindMountSpec {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub kind: AssetKind,
+}
+
+/// Complete mount specification handed from launcher to `gizlet --drop-privileges`
+/// for non-`runtime-pm` apps with local asset slots.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountPlan {
+    pub app_id: String,
+    pub pkg_dir: PathBuf,
+    /// When a non-`runtime-pm` app has a local dir slot with `mount == ""`,
+    /// OverlayFS merges `pkg_dir` + `root_overlay_lower` read-only at `overlay_view_dir`.
+    pub root_overlay_lower: Option<PathBuf>,
+    pub overlay_view_dir: Option<PathBuf>,
+    pub binds: Vec<BindMountSpec>,
+}
+
+impl MountPlan {
+    pub fn is_empty(&self) -> bool {
+        self.root_overlay_lower.is_none() && self.binds.is_empty()
+    }
+}
+
+/// Everything the launcher needs to launch a Schema 4/5 app with its resolved slots.
+#[derive(Clone, Debug)]
+pub struct PreparedLaunch {
+    pub envs: Vec<(String, String)>,
+    pub mount_plan: Option<MountPlan>,
+    pub effective_app_dir: PathBuf,
+}
+
+/// Returns true if `pkg` runs via `runtime-pm` (either `github.com/gizlet/runtime-pm`,
+/// `io.gizlet.runtime-pm`, or any runner ending with `/runtime-pm` / `.runtime-pm`).
+pub fn is_runtime_pm(pkg: &App, runner_id: Option<&str>) -> bool {
+    if let Some(rid) = runner_id {
+        if rid == "runtime-pm" || rid.ends_with(".runtime-pm") || rid.ends_with("/runtime-pm") {
+            return true;
+        }
+    }
+    let Some(runner) = pkg.manifest.runner.as_deref() else {
+        return false;
+    };
+    runner == "runtime-pm" || runner.ends_with("/runtime-pm") || runner.ends_with(".runtime-pm")
+}
+
+/// Validates required slots, extracts any bound `.zip` ROM into `rom-cache/`,
+/// computes `GIZLET_ASSETS_JSON`, `GIZLET_ASSET_<NAME>_PATH`, `GIZLET_LOCAL_ASSETS_JSON`
+/// (for `runtime-pm`), and Linux [`MountPlan`] (for non-`runtime-pm`).
+pub fn prepare_launch(
+    library: &Library,
+    pkg: &App,
+    mounted: &MountedVolumes,
+    runtime_pm: bool,
+) -> Result<PreparedLaunch, LaunchAssetError> {
+    if pkg.manifest.assets.is_empty() {
+        return Ok(PreparedLaunch {
+            envs: Vec::new(),
+            mount_plan: None,
+            effective_app_dir: pkg.dir.clone(),
+        });
+    }
+
+    check_launch_readiness(library, pkg, mounted)?;
+
+    let bindings = load_bindings(library.prefix());
+    let app_bindings = bindings.apps.get(pkg.id());
+    let resolved_slots = resolve_app_slots(library, pkg, mounted);
+
+    let mut all_assets_env: Vec<RuntimeAssetEnvEntry> = Vec::new();
+    let mut pm_local_env: Vec<RuntimePmLocalAssetEntry> = Vec::new();
+    let mut envs: Vec<(String, String)> = Vec::new();
+    let mut mount_plan = MountPlan {
+        app_id: pkg.id().to_string(),
+        pkg_dir: pkg.dir.clone(),
+        root_overlay_lower: None,
+        overlay_view_dir: None,
+        binds: Vec::new(),
+    };
+    let mut effective_app_dir = pkg.dir.clone();
+
+    for slot in &resolved_slots {
+        match &slot.status {
+            SlotStatus::Hosted { path } => {
+                envs.push((asset_env_var_name(&slot.name), path.clone()));
+                all_assets_env.push(RuntimeAssetEnvEntry {
+                    name: slot.name.clone(),
+                    kind: slot.kind,
+                    mount: slot.mount.clone(),
+                    path: path.clone(),
+                    mode: "hosted".into(),
+                    required: slot.required,
+                    download: slot.download,
+                });
+            }
+            SlotStatus::Bound { mode, path, zip_entry, .. } => {
+                let mut source_path = PathBuf::from(path);
+                if let Some(entry_name) = zip_entry.as_deref() {
+                    let b64 = app_bindings
+                        .and_then(|s| s.get(&slot.name))
+                        .and_then(|b| b.zip_entry_b64.as_deref());
+                    source_path = ensure_zip_rom_cached(
+                        library,
+                        pkg.id(),
+                        &slot.name,
+                        &source_path,
+                        entry_name,
+                        b64,
+                    )
+                    .map_err(LaunchAssetError::PrepareFailed)?;
+                }
+                let source_str = source_path.to_string_lossy().into_owned();
+
+                if runtime_pm {
+                    pm_local_env.push(RuntimePmLocalAssetEntry {
+                        name: slot.name.clone(),
+                        kind: slot.kind,
+                        mount: slot.mount.clone(),
+                        path: source_str.clone(),
+                        mode: mode.as_str().into(),
+                    });
+                    envs.push((asset_env_var_name(&slot.name), source_str.clone()));
+                    all_assets_env.push(RuntimeAssetEnvEntry {
+                        name: slot.name.clone(),
+                        kind: slot.kind,
+                        mount: slot.mount.clone(),
+                        path: source_str,
+                        mode: mode.as_str().into(),
+                        required: slot.required,
+                        download: slot.download,
+                    });
+                } else {
+                    // Non-`runtime-pm`: on Linux, kernel mounts it read-only in child's namespace.
+                    let visible_path = if slot.mount.is_empty() {
+                        let view_dir = PathBuf::from(APP_VIEW_ROOT).join(pkg.id());
+                        mount_plan.root_overlay_lower = Some(source_path.clone());
+                        mount_plan.overlay_view_dir = Some(view_dir.clone());
+                        if cfg!(target_os = "linux") {
+                            effective_app_dir = view_dir.clone();
+                            view_dir
+                        } else {
+                            source_path.clone()
+                        }
+                    } else {
+                        let target = pkg.dir.join(&slot.mount);
+                        mount_plan.binds.push(BindMountSpec {
+                            source: source_path.clone(),
+                            target: target.clone(),
+                            kind: slot.kind,
+                        });
+                        if cfg!(target_os = "linux") {
+                            target
+                        } else {
+                            source_path.clone()
+                        }
+                    };
+                    let visible_str = visible_path.to_string_lossy().into_owned();
+                    envs.push((asset_env_var_name(&slot.name), visible_str.clone()));
+                    all_assets_env.push(RuntimeAssetEnvEntry {
+                        name: slot.name.clone(),
+                        kind: slot.kind,
+                        mount: slot.mount.clone(),
+                        path: visible_str,
+                        mode: mode.as_str().into(),
+                        required: slot.required,
+                        download: slot.download,
+                    });
+                }
+            }
+            SlotStatus::Offline { .. } | SlotStatus::Missing | SlotStatus::OptionalUninstalled => {}
+        }
+    }
+
+    if !all_assets_env.is_empty() {
+        let json = serde_json::to_string(&all_assets_env)
+            .map_err(|e| LaunchAssetError::PrepareFailed(e.to_string()))?;
+        envs.push((ENV_ASSETS_JSON.into(), json));
+    }
+    if runtime_pm && !pm_local_env.is_empty() {
+        let json = serde_json::to_string(&pm_local_env)
+            .map_err(|e| LaunchAssetError::PrepareFailed(e.to_string()))?;
+        envs.push((ENV_LOCAL_ASSETS_JSON.into(), json));
+    }
+
+    let final_plan = if !runtime_pm && !mount_plan.is_empty() {
+        Some(mount_plan)
+    } else {
+        None
+    };
+
+    Ok(PreparedLaunch { envs, mount_plan: final_plan, effective_app_dir })
+}
+
+// ── Linux Private Mount Namespace & Read-Only Kernel Mounts ──────────────────
+
+/// Applies a [`MountPlan`] inside the child process (as root, right before
+/// dropping privileges to the app UID `20000..59999`).
+#[cfg(target_os = "linux")]
+pub fn apply_mount_plan(plan: &MountPlan) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
+
+    const MS_NOSYMFOLLOW: libc::c_ulong = 256;
+
+    if plan.is_empty() {
+        return Ok(());
+    }
+
+    // 1) Enter private mount namespace and mark `/` private so mounts never leak to host.
+    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+        return Err(format!("unshare(CLONE_NEWNS): {}", std::io::Error::last_os_error()));
+    }
+    let root_c = CString::new("/").unwrap();
+    if unsafe {
+        libc::mount(
+            ptr::null(),
+            root_c.as_ptr(),
+            ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            ptr::null(),
+        )
+    } != 0
+    {
+        return Err(format!("mount(/, MS_PRIVATE): {}", std::io::Error::last_os_error()));
+    }
+
+    // 2) Optional read-only OverlayFS when `mount == ""` on a non-`runtime-pm` app.
+    if let (Some(lower), Some(view_dir)) = (&plan.root_overlay_lower, &plan.overlay_view_dir) {
+        mount_overlay_ro(&plan.pkg_dir, lower, view_dir)?;
+    }
+
+    // 3) Read-only bind mounts for each non-empty `mount` slot.
+    for bind in &plan.binds {
+        validate_mount_source(&bind.source, bind.kind)?;
+        ensure_bind_target(&bind.target, bind.kind)?;
+
+        let src_c = CString::new(bind.source.as_os_str().as_bytes())
+            .map_err(|_| "invalid bind source path".to_string())?;
+        let tgt_c = CString::new(bind.target.as_os_str().as_bytes())
+            .map_err(|_| "invalid bind target path".to_string())?;
+
+        let bind_flags = if bind.kind == AssetKind::Dir {
+            libc::MS_BIND | libc::MS_REC
+        } else {
+            libc::MS_BIND
+        };
+        if unsafe {
+            libc::mount(src_c.as_ptr(), tgt_c.as_ptr(), ptr::null(), bind_flags, ptr::null())
+        } != 0
+        {
+            return Err(format!(
+                "bind mount {} -> {}: {}",
+                bind.source.display(),
+                bind.target.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        // Preserve existing mount flags (e.g. ST_NOEXEC / ST_NOATIME) required by strict kernels.
+        let preserved = preserved_mount_flags(&tgt_c);
+        let remount_flags = preserved
+            | libc::MS_BIND
+            | libc::MS_REMOUNT
+            | libc::MS_RDONLY
+            | MS_NOSYMFOLLOW
+            | libc::MS_NOSUID
+            | libc::MS_NODEV;
+        let rc = unsafe {
+            libc::mount(ptr::null(), tgt_c.as_ptr(), ptr::null(), remount_flags, ptr::null())
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                // Retry without MS_NOSYMFOLLOW on kernels older than 5.10.
+                let fallback = remount_flags & !MS_NOSYMFOLLOW;
+                if unsafe {
+                    libc::mount(ptr::null(), tgt_c.as_ptr(), ptr::null(), fallback, ptr::null())
+                } != 0
+                {
+                    return Err(format!(
+                        "remount ro {}: {}",
+                        bind.target.display(),
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            } else {
+                return Err(format!("remount ro {}: {err}", bind.target.display()));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Privileged pre-start mount preparation for systemd services (`ExecStartPre=+`).
+///
+/// Unlike [`apply_mount_plan`] (which runs in an app's private mount namespace),
+/// services drop `CAP_SYS_ADMIN` via systemd's `CapabilityBoundingSet`:
+/// - Non-empty mounts are bind-mounted read-only by systemd PID 1 via `BindReadOnlyPaths=`;
+///   this helper validates sources and pre-creates root-owned mount target placeholders.
+/// - Root `mount == ""` overlays are mounted read-only at `/run/gizlet-app-view/<id>` here
+///   with full root privileges and torn down by [`cleanup_service_overlay_view`] on stop.
+#[cfg(target_os = "linux")]
+pub fn prepare_service_mount_plan(plan: &MountPlan) -> Result<(), String> {
+    if plan.is_empty() {
+        return Ok(());
+    }
+    for bind in &plan.binds {
+        validate_mount_source(&bind.source, bind.kind)?;
+        ensure_bind_target(&bind.target, bind.kind)?;
+    }
+    if let (Some(lower), Some(view_dir)) = (&plan.root_overlay_lower, &plan.overlay_view_dir) {
+        let _ = cleanup_service_overlay_view(&plan.app_id);
+        mount_overlay_ro(&plan.pkg_dir, lower, view_dir)?;
+    }
+    Ok(())
+}
+
+/// Unmounts `/run/gizlet-app-view/<app_id>` (`MNT_DETACH`) and removes the empty mountpoint.
+/// Called from systemd's privileged `ExecStopPost=+` helper after a service stops.
+#[cfg(target_os = "linux")]
+pub fn cleanup_service_overlay_view(app_id: &str) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    if !crate::apps::is_valid_id(app_id) {
+        return Err(format!("invalid service id {app_id:?}"));
+    }
+    let view_dir = PathBuf::from(APP_VIEW_ROOT).join(app_id);
+    let tgt = CString::new(view_dir.as_os_str().as_bytes())
+        .map_err(|_| "invalid overlay target path".to_string())?;
+    if unsafe { libc::umount2(tgt.as_ptr(), libc::MNT_DETACH) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
+            return Err(format!("umount {}: {err}", view_dir.display()));
+        }
+    }
+    match fs::remove_dir(&view_dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", view_dir.display())),
+    }
+}
+
+/// Creates `view_dir` (e.g. `/run/gizlet-app-view/<id>`) and every missing ancestor directory
+/// with explicit `0755` permissions so unprivileged app UIDs can traverse them even when root's
+/// CLI runs under `umask 077`.
+pub fn prepare_overlay_view_dir(view_dir: &Path) -> Result<(), String> {
+    crate::accounts::create_traversable_parents(view_dir)
+        .map_err(|e| format!("{}: {e}", view_dir.display()))?;
+    match fs::symlink_metadata(view_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("overlay view {} is a symlink", view_dir.display()));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!("overlay view {} is not a directory", view_dir.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match fs::create_dir(view_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", view_dir.display())),
+            }
+        }
+        Err(e) => return Err(format!("{}: {e}", view_dir.display())),
+    }
+    #[cfg(unix)]
+    if crate::accounts::is_root() {
+        let _ = std::os::unix::fs::lchown(view_dir, Some(0), Some(0));
+    }
+    crate::accounts::set_mode(view_dir, 0o755).map_err(|e| format!("{}: {e}", view_dir.display()))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn mount_overlay_ro(pkg_dir: &Path, lower: &Path, view_dir: &Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    validate_mount_source(lower, AssetKind::Dir)?;
+    prepare_overlay_view_dir(view_dir)?;
+    let opts = format!(
+        "lowerdir={}:{}",
+        escape_overlay_path(pkg_dir),
+        escape_overlay_path(lower),
+    );
+    let fstype = CString::new("overlay").unwrap();
+    let src = CString::new("overlay").unwrap();
+    let tgt = CString::new(view_dir.as_os_str().as_bytes())
+        .map_err(|_| "invalid overlay target path".to_string())?;
+    let data = CString::new(opts).map_err(|_| "invalid overlay options".to_string())?;
+    if unsafe {
+        libc::mount(
+            src.as_ptr(),
+            tgt.as_ptr(),
+            fstype.as_ptr(),
+            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+            data.as_ptr().cast(),
+        )
+    } != 0
+    {
+        return Err(format!(
+            "mount(overlay, {}): {}",
+            view_dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_mount_source(path: &Path, kind: AssetKind) -> Result<(), String> {
+    if is_forbidden_path(path, false) {
+        return Err(format!("refusing to mount forbidden path {}", path.display()));
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to mount symlink {}", path.display()));
+    }
+    match kind {
+        AssetKind::Dir if !meta.file_type().is_dir() => {
+            Err(format!("mount source {} is not a directory", path.display()))
+        }
+        AssetKind::File if !meta.file_type().is_file() => {
+            Err(format!("mount source {} is not a regular file", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Ensures bind-mount target `target` (and every missing ancestor directory) exists with
+/// explicit traversable/readable modes (`0755` for directories, `0644` for placeholder files)
+/// even when invoked as root under `umask 077`.
+pub fn ensure_bind_target(target: &Path, kind: AssetKind) -> Result<(), String> {
+    crate::accounts::create_traversable_parents(target)
+        .map_err(|e| format!("{}: {e}", target.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("mount target {} is a symlink", target.display()));
+        }
+        match kind {
+            AssetKind::Dir if meta.file_type().is_dir() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o055 != 0o055 {
+                        crate::accounts::set_mode(target, 0o755)
+                            .map_err(|e| format!("{}: {e}", target.display()))?;
+                    }
+                }
+                return Ok(());
+            }
+            AssetKind::File if meta.file_type().is_file() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o044 != 0o044 {
+                        crate::accounts::set_mode(target, 0o644)
+                            .map_err(|e| format!("{}: {e}", target.display()))?;
+                    }
+                }
+                return Ok(());
+            }
+            _ => {
+                return Err(format!(
+                    "mount target {} exists with incompatible file type",
+                    target.display()
+                ));
+            }
+        }
+    }
+    match kind {
+        AssetKind::Dir => {
+            match fs::create_dir(target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", target.display())),
+            }
+            #[cfg(unix)]
+            if crate::accounts::is_root() {
+                let _ = std::os::unix::fs::lchown(target, Some(0), Some(0));
+            }
+            crate::accounts::set_mode(target, 0o755)
+                .map_err(|e| format!("{}: {e}", target.display()))?;
+        }
+        AssetKind::File => {
+            fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(target)
+                .map_err(|e| format!("{}: {e}", target.display()))?;
+            #[cfg(unix)]
+            if crate::accounts::is_root() {
+                let _ = std::os::unix::fs::lchown(target, Some(0), Some(0));
+            }
+            crate::accounts::set_mode(target, 0o644)
+                .map_err(|e| format!("{}: {e}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn escape_overlay_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, ':' | ',' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn preserved_mount_flags(target: &std::ffi::CStr) -> libc::c_ulong {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(target.as_ptr(), &mut st) } != 0 {
+        return 0;
+    }
+    let mut flags: libc::c_ulong = 0;
+    if st.f_flag & (libc::ST_NOEXEC as libc::c_ulong) != 0 {
+        flags |= libc::MS_NOEXEC;
+    }
+    if st.f_flag & (libc::ST_NOATIME as libc::c_ulong) != 0 {
+        flags |= libc::MS_NOATIME;
+    }
+    if st.f_flag & (libc::ST_NODIRATIME as libc::c_ulong) != 0 {
+        flags |= libc::MS_NODIRATIME;
+    }
+    if st.f_flag & (libc::ST_RELATIME as libc::c_ulong) != 0 {
+        flags |= libc::MS_RELATIME;
+    }
+    if st.f_flag & (libc::ST_SYNCHRONOUS as libc::c_ulong) != 0 {
+        flags |= libc::MS_SYNCHRONOUS;
+    }
+    flags
+}
+
+// ── Linux Volume UUID / Mountinfo Detection ──────────────────────────────────
+
+/// Parses Linux `/proc/self/mountinfo` contents into [`VolumeInfo`] entries.
+///
+/// Accounts for field 4 (`fs_root`, the root of the mount within its filesystem) so bind mounts
+/// sharing a single block-device UUID (such as `/data` at `/`, `/run/gizlet/profile` at
+/// `/profiles/<p>`, and `/home` at `/profiles/<p>/home`) receive distinct keys:
+/// - Full filesystem mounts (`fs_root == "/"`): `"uuid:<UUID>"`
+/// - Subtree bind mounts (`fs_root != "/"`): `"uuid:<UUID>:<fs_root>"`
+pub fn parse_linux_mountinfo(
+    text: &str,
+    mut uuid_for_source: impl FnMut(&str) -> Option<String>,
+    mut label_for_source: impl FnMut(&str) -> Option<String>,
+) -> Vec<VolumeInfo> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((left, right)) = line.split_once(" - ") else { continue };
+        let lfields: Vec<&str> = left.split_whitespace().collect();
+        let rfields: Vec<&str> = right.split_whitespace().collect();
+        if lfields.len() < 5 || rfields.len() < 2 {
+            continue;
+        }
+        let fs_root = normalize_mountinfo_fs_root(&unescape_mountinfo_path(lfields[3]));
+        let mount_point = PathBuf::from(unescape_mountinfo_path(lfields[4]));
+        let fs_type = rfields[0];
+        let source = rfields[1];
+        if !source.starts_with("/dev/") && !mount_point.starts_with("/media/") {
+            continue;
+        }
+        if matches!(fs_type, "proc" | "sysfs" | "devtmpfs" | "tmpfs" | "cgroup" | "cgroup2" | "overlay") {
+            continue;
+        }
+        let uuid = uuid_for_source(source);
+        let label = label_for_source(source).unwrap_or_else(|| {
+            mount_point
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| mount_point.to_string_lossy().into_owned())
+        });
+        let key = match uuid {
+            Some(u) if !u.is_empty() => {
+                if fs_root == "/" {
+                    format!("uuid:{u}")
+                } else {
+                    format!("uuid:{u}:{fs_root}")
+                }
+            }
+            _ => format!("path:{}", mount_point.to_string_lossy()),
+        };
+        out.push(VolumeInfo { key, label, mount_root: mount_point });
+    }
+    out
+}
+
+fn normalize_mountinfo_fs_root(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_volumes() -> Vec<VolumeInfo> {
+    let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    let uuid_by_dev = read_dev_by_link_map(Path::new("/dev/disk/by-uuid"));
+    let label_by_dev = read_dev_by_link_map(Path::new("/dev/disk/by-label"));
+
+    parse_linux_mountinfo(
+        &text,
+        |source| {
+            let canon_dev = fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
+            uuid_by_dev
+                .get(&canon_dev)
+                .cloned()
+                .or_else(|| blkid_query(source, "UUID"))
+        },
+        |source| {
+            let canon_dev = fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
+            label_by_dev
+                .get(&canon_dev)
+                .cloned()
+                .or_else(|| blkid_query(source, "LABEL"))
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_dev_by_link_map(dir: &Path) -> BTreeMap<PathBuf, String> {
+    let mut map = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(dir) else { return map };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Ok(canon) = fs::canonicalize(entry.path()) {
+            map.insert(canon, name);
+        }
+    }
+    map
+}
+
+#[cfg(target_os = "linux")]
+fn blkid_query(source: &str, tag: &str) -> Option<String> {
+    if !source.starts_with("/dev/") {
+        return None;
+    }
+    let output = std::process::Command::new("blkid")
+        .args(["-s", tag, "-o", "value", source])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = &bytes[i + 1..i + 4];
+            if oct.iter().all(|b| matches!(b, b'0'..=b'7')) {
+                let val = ((oct[0] - b'0') << 6) | ((oct[1] - b'0') << 3) | (oct[2] - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn now_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // Format as UTC ISO-8601 (civil date from days since 1970-01-01, Howard Hinnant algorithm).
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
