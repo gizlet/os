@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-#[cfg(target_os = "linux")]
-use std::process::Stdio;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::diagnostics::leds::{list_leds_from, LedInfo};
 use crate::diagnostics::usb_route::{self, UsbRoutePaths};
@@ -48,19 +48,68 @@ pub(super) fn ensure_debugfs_mounted(debug_dir: &Path) {
 #[cfg(not(target_os = "linux"))]
 pub(super) fn ensure_debugfs_mounted(_debug_dir: &Path) {}
 
+/// Default execution timeout for diagnostic shell commands.
+const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Shorter timeout for D-Bus / daemon-backed network probes (`iwctl`, `resolvectl`).
+const NET_PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub(super) fn run_command_bounded(program: &str, args: &[&str], limit: usize) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
-    if !out.status.success() && out.stdout.is_empty() {
+    run_command_bounded_timeout(program, args, limit, DEFAULT_CMD_TIMEOUT)
+}
+
+pub(super) fn run_command_bounded_timeout(
+    program: &str,
+    args: &[&str],
+    limit: usize,
+    timeout: Duration,
+) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    let stdout = reader.join().unwrap_or_default();
+    if !status.success() && stdout.is_empty() {
         return None;
     }
-    if out.stdout.len() <= limit {
-        return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+    if stdout.len() <= limit {
+        return Some(String::from_utf8_lossy(&stdout).into_owned());
     }
     // Preserve both early boot lines (e.g. MIPI DSI display ID) and recent tail lines.
     let head_len = limit / 4;
     let tail_len = limit.saturating_sub(head_len);
-    let head = String::from_utf8_lossy(&out.stdout[..head_len]);
-    let tail = String::from_utf8_lossy(&out.stdout[out.stdout.len() - tail_len..]);
+    let head = String::from_utf8_lossy(&stdout[..head_len]);
+    let tail = String::from_utf8_lossy(&stdout[stdout.len() - tail_len..]);
     let head_cut = head.rfind('\n').map_or(head.as_ref(), |idx| &head[..idx]);
     let tail_cut = tail.find('\n').map_or(tail.as_ref(), |idx| &tail[idx + 1..]);
     Some(format!("{head_cut}\n... [truncated] ...\n{tail_cut}"))
@@ -955,6 +1004,7 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
     }
 
     let mut net_interfaces = Vec::new();
+    let mut raw_wifi_ifaces = Vec::new();
     for entry in sorted_dir_entries(&paths.net_dir) {
         let Some(raw_name) = entry.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -963,6 +1013,7 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
             continue;
         }
         let kind = if entry.join("wireless").is_dir() || entry.join("phy80211").is_dir() {
+            raw_wifi_ifaces.push(raw_name.to_string());
             "wifi"
         } else if raw_name.starts_with("usb") || raw_name.starts_with("enx") {
             "usb-net"
@@ -1016,13 +1067,24 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
 
     let mut services = BTreeMap::new();
     let mut failed_units = Vec::new();
+    let mut ip_addrs = Vec::new();
+    let mut ip_routes = Vec::new();
+    let mut ip_neigh = Vec::new();
+    let mut listening_ports = Vec::new();
+    let mut resolved_status = Vec::new();
+    let mut wifi_station = Vec::new();
+
     if paths.run_commands {
         for svc in [
             "gizlet-power.service",
             "iwd.service",
+            "ssh.service",
+            "gizlet-ssh.service",
             "bluetooth.service",
+            "systemd-resolved.service",
             "systemd-networkd.service",
             "gizlet-remote.service",
+            "gizlet-lan.service",
             "gizlet-audio-jack.service",
         ] {
             if let Some(st) = run_command_bounded("systemctl", &["is-active", svc], 256) {
@@ -1043,7 +1105,71 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
                 }
             }
         }
+        ip_addrs = run_redacted_lines("ip", &["addr"], 32 * 1024, 120);
+        ip_routes = run_redacted_lines("ip", &["route"], 16 * 1024, 60);
+        ip_neigh = run_redacted_lines("ip", &["neigh"], 16 * 1024, 60);
+        listening_ports = run_redacted_lines("ss", &["-tln"], 16 * 1024, 60);
+        if services.get("systemd-resolved.service").map(String::as_str) == Some("active") {
+            resolved_status =
+                run_redacted_lines_timeout("resolvectl", &["status"], 32 * 1024, 100, NET_PROBE_CMD_TIMEOUT);
+        }
+        if services.get("iwd.service").map(String::as_str) == Some("active") {
+            for iface in &raw_wifi_ifaces {
+                let lines = run_redacted_lines_timeout(
+                    "iwctl",
+                    &["station", iface, "show"],
+                    16 * 1024,
+                    40,
+                    NET_PROBE_CMD_TIMEOUT,
+                );
+                if !lines.is_empty() {
+                    wifi_station.push(format!("[{}]", redact_net_ifname(iface)));
+                    wifi_station.extend(lines);
+                }
+            }
+        }
     }
+
+    let network_journal_raw = match &paths.network_journal_override {
+        Some(text) => Some(text.clone()),
+        None if paths.run_commands => run_command_bounded(
+            "journalctl",
+            &[
+                "-b",
+                "--no-pager",
+                "-o",
+                "short-monotonic",
+                "-n",
+                "150",
+                "-u",
+                "iwd",
+                "-u",
+                "ssh",
+                "-u",
+                "gizlet-ssh",
+                "-u",
+                "systemd-resolved",
+                "-u",
+                "systemd-networkd",
+                "-u",
+                "gizlet-remote",
+                "-u",
+                "gizlet-lan",
+            ],
+            128 * 1024,
+        ),
+        None => None,
+    };
+    let network_journal = network_journal_raw
+        .map(|text| {
+            redact_text(&text)
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
 
     ConnectivitySection {
         usb_route_summary,
@@ -1051,9 +1177,40 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
         net_interfaces,
         rfkill,
         bluetooth,
+        ip_addrs,
+        ip_routes,
+        ip_neigh,
+        listening_ports,
+        resolved_status,
+        wifi_station,
         services,
         failed_units,
+        network_journal,
     }
+}
+
+fn run_redacted_lines(program: &str, args: &[&str], limit: usize, max_lines: usize) -> Vec<String> {
+    run_redacted_lines_timeout(program, args, limit, max_lines, DEFAULT_CMD_TIMEOUT)
+}
+
+fn run_redacted_lines_timeout(
+    program: &str,
+    args: &[&str],
+    limit: usize,
+    max_lines: usize,
+    timeout: Duration,
+) -> Vec<String> {
+    run_command_bounded_timeout(program, args, limit, timeout)
+        .map(|raw| {
+            redact_text(&raw)
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.is_empty())
+                .take(max_lines)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub(super) fn collect_peripherals(paths: &ReportPaths) -> PeripheralsSection {

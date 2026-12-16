@@ -554,6 +554,7 @@ def main():
         "multi-user.target.wants/gizlet-power.service",
         "multi-user.target.wants/gizlet-switches.service",
         "multi-user.target.wants/gizlet-services.service",
+        "multi-user.target.wants/gizlet-shutdown-log.service",
         "multi-user.target.wants/gizlet-inbox.service",
         "sysinit.target.wants/gizlet-splash.service",
         "timers.target.wants/gizlet-late-log.timer",
@@ -562,6 +563,10 @@ def main():
         common_wants.append("multi-user.target.wants/gizlet-audio-jack.service")
     for wants in common_wants:
         assert (systemd / wants).is_symlink(), f"{wants} is enabled"
+    shutdown_log_unit = (root / "usr/lib/systemd/system/gizlet-shutdown-log.service").read_text()
+    for setting in ("RemainAfterExit=yes", "ExecStop=/usr/lib/gizlet/save-boot-log shutdown",
+                    "iwd.service", "ssh.service", "systemd-resolved.service"):
+        assert setting in shutdown_log_unit, f"gizlet-shutdown-log.service lacks {setting}"
     # The boot splash starts beside the early mounts and needs neither the data partition nor runtime 1.
     splash_unit = (root / "usr/lib/systemd/system/gizlet-splash.service").read_text()
     for setting in ("DefaultDependencies=no", "Before=gizlet-var.service gizlet-data.service", "Type=notify",

@@ -1,0 +1,15 @@
+[Unit]
+Description=Gizlet OS diagnostic log on shutdown (gizlet-shutdown.log)
+# Order only after static units; referencing transient systemd-run units
+# (such as gizlet-remote.service) pins them in PID 1 and blocks restart.
+After=local-fs.target gizlet-data.service iwd.service ssh.service systemd-resolved.service systemd-networkd.service gizlet-lan.service gizlet-power.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/lib/gizlet/save-boot-log shutdown
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

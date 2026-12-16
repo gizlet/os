@@ -728,6 +728,48 @@ impl HardwareReport {
                 self.connectivity.failed_units.join(",")
             }
         );
+        if !self.connectivity.ip_addrs.is_empty() {
+            let _ = writeln!(out, "-- ip addr");
+            for line in &self.connectivity.ip_addrs {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        if !self.connectivity.ip_routes.is_empty() {
+            let _ = writeln!(out, "-- ip route");
+            for line in &self.connectivity.ip_routes {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        if !self.connectivity.ip_neigh.is_empty() {
+            let _ = writeln!(out, "-- ip neigh");
+            for line in &self.connectivity.ip_neigh {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        if !self.connectivity.listening_ports.is_empty() {
+            let _ = writeln!(out, "-- ss -tln");
+            for line in &self.connectivity.listening_ports {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        if !self.connectivity.resolved_status.is_empty() {
+            let _ = writeln!(out, "-- resolvectl status");
+            for line in &self.connectivity.resolved_status {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        if !self.connectivity.wifi_station.is_empty() {
+            let _ = writeln!(out, "-- iwctl station");
+            for line in &self.connectivity.wifi_station {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        if !self.connectivity.network_journal.is_empty() {
+            let _ = writeln!(out, "-- network & ssh journal");
+            for line in &self.connectivity.network_journal {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
 
         let _ = writeln!(out, "\n== Audio, Input, LEDs & GPIO");
         for c in &self.peripherals.audio_cards {

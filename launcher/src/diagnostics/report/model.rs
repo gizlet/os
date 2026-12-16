@@ -66,6 +66,8 @@ pub struct ReportPaths {
     pub dmesg_override: Option<String>,
     /// Optional explicit `journalctl -b -u gizlet-power` text (tests).
     pub power_journal_override: Option<String>,
+    /// Optional explicit network/SSH `journalctl` text (tests).
+    pub network_journal_override: Option<String>,
     /// When false, skips invoking host commands (`dmesg`, `journalctl`, `systemctl`, `amixer`, `mount`).
     pub run_commands: bool,
 }
@@ -117,6 +119,7 @@ impl ReportPaths {
             boot_dir_override: None,
             dmesg_override: None,
             power_journal_override: None,
+            network_journal_override: None,
             run_commands: true,
         }
     }
@@ -384,8 +387,15 @@ pub struct ConnectivitySection {
     pub net_interfaces: Vec<NetInterfaceDiag>,
     pub rfkill: Vec<RfkillDiag>,
     pub bluetooth: Vec<String>,
+    pub ip_addrs: Vec<String>,
+    pub ip_routes: Vec<String>,
+    pub ip_neigh: Vec<String>,
+    pub listening_ports: Vec<String>,
+    pub resolved_status: Vec<String>,
+    pub wifi_station: Vec<String>,
     pub services: BTreeMap<String, String>,
     pub failed_units: Vec<String>,
+    pub network_journal: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
