@@ -539,7 +539,8 @@ pub struct Storefront {
     pub cols: Vec<usize>,
     /// The tab shown: L and R go through them.
     pub tab: usize,
-    /// The tab asked for before the lists are read, as `store/updates` asks: shown once they are.
+    /// The tab to show once the lists are read: one asked for before they were, as
+    /// `store/updates` asks, or the one shown when they went away, as a change of site makes them.
     pub wanted_tab: Option<RowKind>,
     /// Selected platform filter under the Store's Games tab.
     pub games_platform: PlatformFilter,
@@ -1080,8 +1081,6 @@ impl Storefront {
     pub fn enter(&mut self, now: f64) {
         self.clock = now;
         self.browsing = true;
-        // A tab asked for on an earlier visit is not this one's.
-        self.wanted_tab = None;
         self.refresh_origins_async();
         if now - self.account_asked >= HOME_FRESH {
             self.check_account(now);
@@ -1617,9 +1616,8 @@ impl Storefront {
             }
         }
         self.tab = shown.and_then(|kind| self.rows.iter().position(|r| r.kind == kind)).unwrap_or(0);
-        if self.wanted_tab.is_some_and(|kind| self.rows.iter().any(|r| r.kind == kind)) {
-            self.wanted_tab = None;
-        }
+        // Without lists, the tab waits for them: a reload from another site keeps it.
+        self.wanted_tab = if self.rows.is_empty() { shown } else { None };
         if !self.shown().is_some_and(|row| row.kind.has_platforms()) {
             self.bar_focused = false;
         }
@@ -2379,6 +2377,15 @@ mod tests {
         // Asked for with the lists read: at once.
         s.show_tab(RowKind::Updates);
         assert_eq!(s.shown().unwrap().kind, RowKind::Updates);
+        // The site changes, as the Launcher finds its own just after it opened the Store: the
+        // lists go and come back from the new site, on the same tab.
+        let home = s.home.clone();
+        s.site_changed(None);
+        assert!(s.rows.is_empty());
+        assert_eq!(s.wanted_tab, Some(RowKind::Updates));
+        s.home = home;
+        s.rebuild();
+        assert_eq!(s.shown().unwrap().kind, RowKind::Updates, "not Featured after the change of site");
         s.show_tab(RowKind::Featured);
         assert_eq!(s.tab, 0);
     }
