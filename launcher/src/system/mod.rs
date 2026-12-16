@@ -36,7 +36,7 @@ use gizlet_launcher::BgWriter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Why a device cannot be used.
@@ -528,6 +528,60 @@ impl OpTracker {
     }
 }
 
+#[derive(Default)]
+struct OverclockPending {
+    count: usize,
+    closed: bool,
+}
+
+/// Tracks queued/in-flight `SetOverclock` requests so shutdown paths can drain
+/// `GIZLETBOOT` writes without blocking when no overclock change is pending.
+#[derive(Clone, Default)]
+struct OverclockTracker {
+    inner: Arc<(Mutex<OverclockPending>, Condvar)>,
+}
+
+impl OverclockTracker {
+    fn begin(&self) {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.count += 1;
+    }
+
+    fn finish(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.count = g.count.saturating_sub(1);
+        if g.count == 0 {
+            cv.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        cv.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let (lock, cv) = &*self.inner;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.count == 0 || g.closed {
+            return;
+        }
+        let _ = cv.wait_timeout_while(g, timeout, |state| state.count > 0 && !state.closed);
+    }
+}
+
+struct CloseOverclockOnDrop(OverclockTracker);
+
+impl Drop for CloseOverclockOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 enum Dispatch {
     Dual {
         fast: Sender<FastCmd>,
@@ -545,6 +599,7 @@ pub struct System {
     rx: Receiver<WorkerEvent>,
     ops: Arc<Mutex<OpTracker>>,
     fast_dirty: AtomicBool,
+    overclock_pending: OverclockTracker,
 }
 
 impl System {
@@ -558,6 +613,7 @@ impl System {
                 rx,
                 ops: Arc::new(Mutex::new(OpTracker::default())),
                 fast_dirty: AtomicBool::new(false),
+                overclock_pending: OverclockTracker::default(),
             },
             requests,
         )
@@ -602,6 +658,8 @@ impl System {
         let (slow_tx, slow_rx) = mpsc::channel::<SlowEnvelope>();
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
         let ops = Arc::new(Mutex::new(OpTracker::default()));
+        let overclock_pending = OverclockTracker::default();
+        let worker_oc_pending = overclock_pending.clone();
         let fast_tx_for_slow = fast_tx.clone();
         std::thread::Builder::new()
             .name("system-init".into())
@@ -615,6 +673,7 @@ impl System {
                     slow_rx,
                     fast_tx_for_slow,
                     ev_tx,
+                    worker_oc_pending,
                 )
             })
             .expect("spawn the system workers");
@@ -623,6 +682,7 @@ impl System {
             rx: ev_rx,
             ops,
             fast_dirty: AtomicBool::new(false),
+            overclock_pending,
         }
     }
 
@@ -660,6 +720,19 @@ impl System {
                     let mut g = self.ops.lock().unwrap_or_else(|e| e.into_inner());
                     g.guided.cancel();
                 }
+                other @ Request::SetOverclock { .. } => {
+                    self.overclock_pending.begin();
+                    if slow
+                        .send(SlowEnvelope {
+                            op_id: 0,
+                            cancel: Arc::new(AtomicBool::new(false)),
+                            request: other,
+                        })
+                        .is_err()
+                    {
+                        self.overclock_pending.finish();
+                    }
+                }
                 other => {
                     let _ = slow.send(SlowEnvelope {
                         op_id: 0,
@@ -684,6 +757,12 @@ impl System {
                 let _ = rx.recv_timeout(timeout);
             }
         }
+    }
+
+    /// Waits for any queued or in-flight `SetOverclock` writes on `system-slow`
+    /// to finish persisting to `GIZLETBOOT`. Returns immediately when idle.
+    pub fn flush_overclock(&self, timeout: Duration) {
+        self.overclock_pending.wait(timeout);
     }
 
     /// Synchronizes an out-of-process volume change (such as `gizlet-volume-keys`)
@@ -973,11 +1052,22 @@ fn start_workers_with_cancel(
             }
         }
     });
-    start_workers_tagged(dev, storage_root, None, None, fast_rx, env_rx, fast_tx, wev_tx);
+    start_workers_tagged(
+        dev,
+        storage_root,
+        None,
+        None,
+        fast_rx,
+        env_rx,
+        fast_tx,
+        wev_tx,
+        OverclockTracker::default(),
+    );
     let _ = req_bridge.join();
     let _ = ev_bridge.join();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_workers_tagged(
     mut dev: Devices,
     storage_root: PathBuf,
@@ -987,6 +1077,7 @@ fn start_workers_tagged(
     slow_rx: Receiver<SlowEnvelope>,
     fast_tx: Sender<FastCmd>,
     ev_tx: Sender<WorkerEvent>,
+    overclock_pending: OverclockTracker,
 ) {
     let initial_brightness = level(&mut dev.backlight);
     let initial_volume = level(&mut dev.volume);
@@ -1029,7 +1120,7 @@ fn start_workers_tagged(
     let _ = std::thread::Builder::new()
         .name("system-fast".into())
         .spawn(move || fast_worker(fast_dev, bg_writer, persister, fast_rx, fast_levels, fast_ev));
-    slow_worker(slow_dev, storage_root, slow_rx, fast_tx, levels, ev_tx);
+    slow_worker(slow_dev, storage_root, slow_rx, fast_tx, levels, ev_tx, overclock_pending);
 }
 
 fn persist_active_volume(persister: &LevelPersister, value: f32) {
@@ -1204,7 +1295,9 @@ fn slow_worker(
     fast_tx: Sender<FastCmd>,
     levels: Arc<Mutex<SharedLevels>>,
     tx: Sender<WorkerEvent>,
+    overclock_pending: OverclockTracker,
 ) {
+    let _close_oc = CloseOverclockOnDrop(overclock_pending.clone());
     let info = Info::detect();
     let mut heavy = CachedHeavy::default();
     let initial = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, true);
@@ -1410,6 +1503,7 @@ fn slow_worker(
                         Some(o) => o.set(target, enabled),
                         None => Err("overclock is unavailable".into()),
                     };
+                    overclock_pending.finish();
                     overclock_settled.push((target, result));
                     None
                 }
@@ -1940,5 +2034,55 @@ mod tests {
         drop(fast_tx);
         drop(slow_tx);
         sys_thread.join().unwrap();
+    }
+
+    #[test]
+    fn flush_overclock_waits_for_blocked_bootfs_write() {
+        struct BlockedOverclock {
+            state: OverclockState,
+            entered: Sender<()>,
+            release: Receiver<()>,
+            completed: Arc<AtomicBool>,
+        }
+
+        impl Overclock for BlockedOverclock {
+            fn state(&mut self) -> OverclockState {
+                self.state
+            }
+            fn set(&mut self, target: OverclockTarget, enabled: bool) -> Result<(), String> {
+                let _ = self.entered.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(5));
+                self.state.set_enabled(target, enabled);
+                self.completed.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let completed = Arc::new(AtomicBool::new(false));
+        let mut dev = fake::devices();
+        dev.overclock = Some(Box::new(BlockedOverclock {
+            state: OverclockState {
+                cpu: Some(OverclockOption { default_mhz: 1296, max_mhz: 1416, enabled: false, active: false }),
+                gpu: None,
+            },
+            entered: entered_tx,
+            release: release_rx,
+            completed: Arc::clone(&completed),
+        }));
+
+        let sys = System::start_with_devices(dev, std::env::temp_dir());
+        sys.send(Request::SetOverclock { target: OverclockTarget::Cpu, enabled: true });
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered Overclock::set");
+        assert!(!completed.load(Ordering::Acquire));
+
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = release_tx.send(());
+        });
+        sys.flush_overclock(Duration::from_secs(5));
+        assert!(completed.load(Ordering::Acquire), "flush_overclock must wait for in-flight write");
+        unblocker.join().unwrap();
     }
 }

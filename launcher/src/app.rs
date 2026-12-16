@@ -2087,7 +2087,10 @@ impl App {
     }
 
     pub fn can_leave(&self) -> bool {
-        !self.switching_profile() && !self.store.holds_launcher() && !self.diagnostics.busy()
+        !self.switching_profile()
+            && !self.store.holds_launcher()
+            && !self.diagnostics.busy()
+            && !self.overclock_saving()
     }
 
     pub fn t(&self, t: T) -> &'static str {
@@ -2731,6 +2734,10 @@ impl App {
     /// Runs `id` with `gizlet run` in place of the launcher, or beside it on
     /// a computer, and says so with its `name`.
     fn hand_screen(&mut self, id: &str, name: &str) {
+        if self.overclock_saving() {
+            self.toast(self.t(T::OverclockWait));
+            return;
+        }
         if self.profiles.current.as_deref().is_some_and(|profile| !self.parental.allowed(profile, id)) {
             self.toast(T::KidsNotAllowed.fmt(self.lang(), &[name]));
             return;
@@ -2781,12 +2788,12 @@ impl App {
         self.bg_writer.write_atomic(self.settings_path.clone(), self.settings.render().into_bytes());
     }
 
-    /// Drains any pending brightness/volume commands in `system-fast` and all
-    /// queued `BgWriter` writes to disk. Required before exit, app handoff, or
-    /// reboot/power-off because the detached `system-fast` worker shares the
-    /// `Arc<BgWriter>` handle.
+    /// Drains any pending brightness/volume commands in `system-fast`, pending
+    /// overclock writes on `system-slow`, and all queued `BgWriter` writes to
+    /// disk. Required before exit, app handoff, or reboot/power-off.
     pub fn flush_writes(&self) {
         self.system.flush_fast(std::time::Duration::from_secs(2));
+        self.system.flush_overclock(std::time::Duration::from_secs(5));
         self.bg_writer.flush();
     }
 
@@ -2871,6 +2878,8 @@ impl App {
                 // The Store may have started work while the download stopped.
                 if self.store.busy() {
                     self.toast(self.t(T::StoreWait));
+                } else if self.overclock_saving() {
+                    self.toast(self.t(T::OverclockWait));
                 } else {
                     if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
                         self.flush_writes();
@@ -3343,6 +3352,10 @@ impl App {
         }
         if self.store.busy() {
             self.toast(self.t(T::StoreWait));
+            return;
+        }
+        if self.overclock_saving() {
+            self.toast(self.t(T::OverclockWait));
             return;
         }
         if self.installing_update() {
@@ -12288,10 +12301,19 @@ mod tests {
             Some(Request::SetOverclock { target: OverclockTarget::Cpu, enabled: true })
         );
         assert!(app.overclock_saving());
+        assert!(!app.can_leave(), "launcher must not leave while overclock save is in flight");
         let saving_items = app.settings_items(Category::Battery);
         assert!(saving_items.contains(&Item::new(ItemId::None, app.t(T::OverclockSaving), ItemValue::Busy)));
         app.activate(&cpu_toggle);
         assert_eq!(requests.try_recv().ok(), None, "duplicate toggle ignored while saving");
+
+        app.hand_screen("io.gizlet.demo", "Demo");
+        assert!(app.launching.is_none(), "app handoff blocked while overclock write is in flight");
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::OverclockWait)));
+
+        app.switch_profile("other".into(), None);
+        assert!(app.profiles.switching.is_none(), "profile switch blocked while overclock write is in flight");
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::OverclockWait)));
 
         app.dialog_action(DialogAction::Power(PowerAction::Reboot));
         assert_eq!(requests.try_recv().ok(), None, "reboot blocked while overclock write is in flight");
@@ -12302,6 +12324,7 @@ mod tests {
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
         app.on_event(Event::OverclockSettled { target: OverclockTarget::Cpu, result: Ok(()) });
         assert!(!app.overclock_saving());
+        assert!(app.can_leave());
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::OverclockSavedRestart)));
 
         let pending_items = app.settings_items(Category::Battery);
