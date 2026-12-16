@@ -22,9 +22,12 @@ pub struct Device {
     /// The system UI service's Now Playing, watched while the app runs.
     watch: Mutex<Option<crate::system_ui::client::Watch>>,
     /// The IDs the Store last said have an update, and when; read in the background.
-    updates: Arc<Mutex<Option<(Instant, BTreeSet<String>)>>>,
+    updates: Updates,
     checking: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// The IDs with an update, and when the Store said so; none until it has.
+type Updates = Arc<Mutex<Option<(Instant, BTreeSet<String>)>>>;
 
 impl Device {
     pub fn new(prefix: PathBuf, paths: Paths) -> Device {

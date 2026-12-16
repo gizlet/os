@@ -676,10 +676,14 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
+    /// What the next program does, given the arguments it ran with: its exit status and how many
+    /// seconds it ran.
+    type Step = Box<dyn FnMut(&Paths, &[String]) -> (i32, u64)>;
+
     /// Plays the programs' parts from a script: each step says what the next program does.
     struct Script {
         paths: Paths,
-        steps: VecDeque<Box<dyn FnMut(&Paths, &[String]) -> (i32, u64)>>,
+        steps: VecDeque<Step>,
         ran: Vec<String>,
         clock: Instant,
         not_launchable: Vec<String>,

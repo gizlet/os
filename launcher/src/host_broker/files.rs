@@ -349,7 +349,7 @@ pub fn saves_list(ctx: &Ctx, backend: &dyn Backend) -> Result<Value, Error> {
         if !crate::apps::is_valid_id(&name) {
             continue;
         }
-        let Ok(dir) = start.dir(&[name.clone()]) else { continue };
+        let Ok(dir) = start.dir(std::slice::from_ref(&name)) else { continue };
         let (bytes, files, _) = tree_size(dir.as_raw_fd(), start.dev, 0).unwrap_or_default();
         saves.push(json!({ "app_id": name, "name": app_name(ctx, backend, &name), "bytes": bytes, "files": files }));
     }
@@ -511,7 +511,7 @@ pub fn zip_entries(file: &mut File) -> io::Result<Vec<ZipEntry>> {
             let (id, len) = (u16_at(extra, 0), u16_at(extra, 2) as usize);
             let body = extra.get(4..4 + len).ok_or_else(|| bad("a damaged extra field"))?;
             if id == 1 {
-                let mut fields = body.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()));
+                let mut fields = (0..body.len() / 8).map(|i| u64_at(body, i * 8));
                 if size == 0xFFFF_FFFF {
                     size = fields.next().ok_or_else(|| bad("ZIP64 sizes"))?;
                 }
