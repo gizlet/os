@@ -5,4 +5,18 @@
 / {
 	model = "Example R36 model";
 	compatible = "gameconsole,example-model", "rockchip,rk3326";
+
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			mode = "otg";
+			controllers = "ff300000.usb";
+		};
+	};
+};
+
+&usb20_otg {
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 };

@@ -6003,7 +6003,8 @@ impl App {
                         let shared_bus = s
                             .usb_route
                             .as_ref()
-                            .is_some_and(|r| r.has_usb_route_driver || r.has_wifi_power_driver);
+                            .is_some_and(|r| r.has_usb_route_driver || r.has_wifi_power_driver)
+                            || matches!(&s.usb_device, Ok(u) if u.shares_wifi);
                         shared_bus && matches!(&s.usb_device, Ok(u) if u.on())
                     });
                 if blocked_by_usb {
@@ -7389,12 +7390,31 @@ impl App {
         items
     }
 
+    fn usb_port_name(label: Option<&str>, fallback_host: bool, l: Language) -> &'static str {
+        match label {
+            Some("bottom") => T::UsbPortBottom.get(l),
+            Some("top") => T::UsbPortTop.get(l),
+            Some("left") => T::UsbPortLeft.get(l),
+            Some("right") => T::UsbPortRight.get(l),
+            Some("host") => T::UsbPortHost.get(l),
+            Some("otg") => T::UsbPortOtg.get(l),
+            _ if fallback_host => T::UsbPortHost.get(l),
+            _ => T::UsbPortOtg.get(l),
+        }
+    }
+
     /// Settings → Remote Connection's top USB Computer Mode section (CDC-NCM
-    /// device mode + desktop zero-config network relay), shown on OTG dual-role hardware.
+    /// device mode + desktop zero-config network relay), shown on USB device-capable hardware.
     fn usb_device_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
         let Ok(usb_dev) = &snap.usb_device else { return };
         let l = self.lang();
         let t = |k: T| k.get(l).to_string();
+        let port_name = Self::usb_port_name(usb_dev.port_label.as_deref(), false, l);
+        let shares_wifi = usb_dev.shares_wifi
+            || snap
+                .usb_route
+                .as_ref()
+                .is_some_and(|r| r.has_usb_route_driver || r.has_wifi_power_driver);
         items.push(Item::section(t(T::UsbDeviceSection)));
         let on = self.usb_device_switching.unwrap_or(usb_dev.on());
         items.push(Item::new(ItemId::UsbDevice, t(T::UsbDeviceToggle), ItemValue::Toggle(on)));
@@ -7407,7 +7427,14 @@ impl App {
         }
         match usb_dev.mode {
             crate::system::UsbDeviceMode::Host => {
-                items.push(Item::notice(t(T::UsbDeviceAbout), ""));
+                let about = if shares_wifi {
+                    T::UsbDeviceAboutSharesWifi.fmt(l, &[port_name])
+                } else if usb_dev.is_device_only() {
+                    T::UsbDeviceAboutDeviceOnly.fmt(l, &[port_name])
+                } else {
+                    T::UsbDeviceAbout.fmt(l, &[port_name])
+                };
+                items.push(Item::notice(about, ""));
             }
             crate::system::UsbDeviceMode::AwaitingUnplug => {
                 items.push(Item::info(t(T::BatteryState), t(T::UsbDeviceAwaitingUnplug)));
@@ -7429,16 +7456,22 @@ impl App {
                     }
                 } else {
                     items.push(Item::info(t(T::BatteryState), t(T::UsbDeviceWaiting)));
-                    items.push(Item::notice(t(T::UsbDeviceWaitingBody), ""));
+                    let body = if shares_wifi {
+                        T::UsbDeviceWaitingBodySharesWifi.fmt(l, &[port_name])
+                    } else {
+                        T::UsbDeviceWaitingBody.fmt(l, &[port_name])
+                    };
+                    items.push(Item::notice(body, ""));
                 }
             }
         }
     }
 
     fn usb_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
-        let t = |k: T| self.t(k).to_string();
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
         if let Some(route) = &snap.usb_route {
-            let zh = matches!(self.lang(), Language::ZhCn);
+            let zh = matches!(l, Language::ZhCn);
             items.push(Item::new(
                 ItemId::None,
                 t(T::UsbRoute),
@@ -7450,10 +7483,24 @@ impl App {
                 ItemValue::WideInfo(route.vbus_value(zh)),
             ));
         }
-        if matches!(&snap.usb_device, Ok(u) if u.on()) {
-            items.push(Item::notice(t(T::UsbDeviceSection), t(T::UsbDeviceActiveInUsbPage)));
-            items.push(Item::new(ItemId::UsbRefresh, t(T::Refresh), ItemValue::Button));
-            return;
+        if let Ok(u) = &snap.usb_device {
+            if u.on() {
+                let port_name = Self::usb_port_name(u.port_label.as_deref(), false, l);
+                if u.has_dedicated_host {
+                    let host_name = Self::usb_port_name(u.host_port_label.as_deref(), true, l);
+                    items.push(Item::notice(
+                        t(T::UsbDeviceSection),
+                        T::UsbDeviceActiveWithDedicatedHost.fmt(l, &[port_name, host_name]),
+                    ));
+                } else {
+                    items.push(Item::notice(
+                        t(T::UsbDeviceSection),
+                        T::UsbDeviceActiveInUsbPage.fmt(l, &[port_name]),
+                    ));
+                    items.push(Item::new(ItemId::UsbRefresh, t(T::Refresh), ItemValue::Button));
+                    return;
+                }
+            }
         }
         if snap.usb.is_empty() {
             items.push(Item::notice(t(T::UsbNoDevices), t(T::UsbNoDevicesBody)));
@@ -11928,6 +11975,11 @@ mod tests {
             ipv6_ll: Some("fe80::2".into()),
             relay_host: Some("Yan's MacBook".into()),
             relay_sharing: true,
+            port_label: Some("otg".into()),
+            port_mode: Some("otg".into()),
+            shares_wifi: true,
+            has_dedicated_host: false,
+            host_port_label: None,
         });
         snap.network = vec![crate::system::Link {
             name: "usb0".into(),
@@ -11983,7 +12035,53 @@ mod tests {
 
         // USB Devices page reflects active Device mode notice.
         let usb_items = app.settings_items(Category::Usb);
-        assert!(usb_items.contains(&Item::notice(app.t(T::UsbDeviceSection), app.t(T::UsbDeviceActiveInUsbPage))));
+        assert!(usb_items.contains(&Item::notice(
+            app.t(T::UsbDeviceSection),
+            T::UsbDeviceActiveInUsbPage.fmt(Language::En, &[T::UsbPortOtg.get(Language::En)]),
+        )));
+
+        // Dual-port board (e.g. Brick Pro): bottom OTG active still shows top host peripherals,
+        // does not mention pausing Wi-Fi, and allows toggling Wi-Fi freely.
+        let mut dual_snap = snap.clone();
+        dual_snap.usb_route = None;
+        dual_snap.usb_device = Ok(UsbDeviceState {
+            mode: UsbDeviceMode::Device,
+            cable_connected: false,
+            port_label: Some("bottom".into()),
+            port_mode: Some("otg".into()),
+            shares_wifi: false,
+            has_dedicated_host: true,
+            host_port_label: Some("top".into()),
+            ..Default::default()
+        });
+        dual_snap.usb = vec![crate::system::UsbDevice {
+            bus_path: "2-1".into(),
+            vendor_id: "046d".into(),
+            product_id: "c52b".into(),
+            manufacturer: Some("Logitech".into()),
+            product: Some("Top Dongle".into()),
+            speed_mbps: Some("12".into()),
+            drivers: vec!["usbhid".into()],
+            interfaces: Vec::new(),
+        }];
+        app.snapshot = Some(dual_snap.clone());
+        let dual_remote = app.settings_items(Category::Ssh);
+        assert!(dual_remote.contains(&Item::notice(
+            T::UsbDeviceWaitingBody.fmt(Language::En, &[T::UsbPortBottom.get(Language::En)]),
+            "",
+        )));
+        let dual_usb = app.settings_items(Category::Usb);
+        assert!(dual_usb.contains(&Item::notice(
+            app.t(T::UsbDeviceSection),
+            T::UsbDeviceActiveWithDedicatedHost.fmt(
+                Language::En,
+                &[T::UsbPortBottom.get(Language::En), T::UsbPortTop.get(Language::En)],
+            ),
+        )));
+        assert!(dual_usb.iter().any(|i| i.label.contains("Top Dongle")), "dedicated host peripherals stay listed");
+        app.activate(&Item::new(ItemId::WifiPower, app.t(T::Wifi), ItemValue::Toggle(false)));
+        assert_eq!(requests.try_recv().ok(), Some(Request::WifiPower(true)));
+        app.snapshot = Some(snap.clone());
 
         // CableAttached error opens the safety modal dialog.
         app.on_event(Event::UsbDeviceError(UsbGadgetError::CableAttached));

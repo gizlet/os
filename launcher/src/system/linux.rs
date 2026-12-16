@@ -1414,6 +1414,16 @@ struct UsbDeviceStatusJson {
     ipv4: Option<String>,
     #[serde(default)]
     ipv6_ll: Option<String>,
+    #[serde(default)]
+    port_label: Option<String>,
+    #[serde(default)]
+    port_mode: Option<String>,
+    #[serde(default)]
+    shares_wifi: bool,
+    #[serde(default)]
+    has_dedicated_host: bool,
+    #[serde(default)]
+    host_port_label: Option<String>,
 }
 
 struct GizletUsbGadget;
@@ -1466,6 +1476,11 @@ impl UsbGadget for GizletUsbGadget {
             ipv6_ll: parsed.ipv6_ll,
             relay_host: relay.as_ref().map(|r| r.host.clone()),
             relay_sharing: relay.as_ref().is_some_and(|r| r.sharing),
+            port_label: parsed.port_label,
+            port_mode: parsed.port_mode,
+            shares_wifi: parsed.shares_wifi,
+            has_dedicated_host: parsed.has_dedicated_host,
+            host_port_label: parsed.host_port_label,
         })
     }
 

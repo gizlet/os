@@ -482,6 +482,11 @@ impl UsbGadget for FakeUsbGadget {
             ipv6_ll: active.then(|| "fe80::2".into()),
             relay_host: active.then(|| "Simulated MacBook".into()),
             relay_sharing: active,
+            port_label: Some("otg".into()),
+            port_mode: Some("otg".into()),
+            shares_wifi: false,
+            has_dedicated_host: false,
+            host_port_label: None,
         })
     }
 

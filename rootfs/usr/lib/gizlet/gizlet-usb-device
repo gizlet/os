@@ -18,6 +18,7 @@ AWAITING_FILE="$STATE_DIR/awaiting-unplug"
 RESTORE_WIFI_FILE="$STATE_DIR/restore-wifi"
 GADGET_ROOT=/sys/kernel/config/usb_gadget
 GADGET="$GADGET_ROOT/gizlet-ncm"
+DT_PORTS_DIR=/sys/firmware/devicetree/base/gizlet-usb-ports
 MAC_FILE=/data/device/settings/usb-gadget-mac
 FALLBACK_MAC_FILE="$STATE_DIR/mac"
 MAX2_ROUTE_MODE=/sys/bus/platform/devices/r36-usb-route/mode
@@ -39,6 +40,87 @@ has_role_switch() {
         fi
     done
     return 1
+}
+
+dt_read_str() {
+    [ -r "$1" ] || return 1
+    tr -d '\000-\037' < "$1" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true
+}
+
+dt_read_strlist() {
+    [ -r "$1" ] || return 1
+    tr '\000' '\n' < "$1" 2>/dev/null | sed '/^$/d' || true
+}
+
+# Reads per-board physical USB port metadata from /sys/firmware/devicetree/base/gizlet-usb-ports.
+# Sets: DT_PORTS_PRESENT, DT_DEV_PORT_LABEL, DT_DEV_PORT_MODE,
+#       DT_DEV_PORT_SHARES_WIFI, DT_DEV_PORT_CONTROLLERS,
+#       DT_HAS_DEDICATED_HOST, DT_HOST_PORT_LABEL.
+scan_dt_ports() {
+    DT_PORTS_PRESENT=false
+    DT_DEV_PORT_LABEL=
+    DT_DEV_PORT_MODE=
+    DT_DEV_PORT_SHARES_WIFI=false
+    DT_DEV_PORT_CONTROLLERS=
+    DT_HAS_DEDICATED_HOST=false
+    DT_HOST_PORT_LABEL=
+
+    if [ -d "$DT_PORTS_DIR" ]; then
+        for _p in "$DT_PORTS_DIR"/*; do
+            [ -d "$_p" ] || continue
+            _pmode=$(dt_read_str "$_p/mode" || true)
+            [ -n "$_pmode" ] || continue
+            DT_PORTS_PRESENT=true
+            _plabel=$(dt_read_str "$_p/label" || true)
+            case "$_pmode" in
+                otg|device)
+                    if [ -z "$DT_DEV_PORT_MODE" ]; then
+                        DT_DEV_PORT_MODE="$_pmode"
+                        DT_DEV_PORT_LABEL="${_plabel:-otg}"
+                        if [ -e "$_p/shares-wifi" ]; then
+                            DT_DEV_PORT_SHARES_WIFI=true
+                        fi
+                        _ctrls=$( (dt_read_strlist "$_p/controllers" || true) | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+                        DT_DEV_PORT_CONTROLLERS="$_ctrls"
+                    fi
+                    ;;
+                host)
+                    DT_HAS_DEDICATED_HOST=true
+                    if [ -z "$DT_HOST_PORT_LABEL" ]; then
+                        DT_HOST_PORT_LABEL="${_plabel:-host}"
+                    fi
+                    ;;
+            esac
+        done
+    fi
+
+    if [ "$DT_PORTS_PRESENT" = "false" ]; then
+        DT_DEV_PORT_LABEL=otg
+        if has_role_switch; then
+            DT_DEV_PORT_MODE=otg
+        fi
+    fi
+
+    if [ -e "$MAX2_ROUTE_MODE" ] || [ -e "$V30_WIFI_MODE" ] || [ -e "$V30_WIFI_POWER" ]; then
+        DT_DEV_PORT_SHARES_WIFI=true
+    fi
+}
+
+usb_device_available() {
+    scan_dt_ports
+    case "$DT_DEV_PORT_MODE" in
+        device)
+            find_udc >/dev/null 2>&1
+            return $?
+            ;;
+        otg)
+            has_role_switch
+            return $?
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 find_udc() {
@@ -149,6 +231,17 @@ set_v30_mode() {
     fi
 }
 
+dev_on_otg_controllers() {
+    [ -n "$DT_DEV_PORT_CONTROLLERS" ] || return 0
+    _real=$(readlink -f "$1" 2>/dev/null || printf '%s' "$1")
+    for _ctrl in $DT_DEV_PORT_CONTROLLERS; do
+        case "$_real" in
+            *"/$_ctrl/"*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 # Lists the first external non-onboard USB peripheral attached on the OTG host bus.
 external_usb_peripheral() {
     for _dev in /sys/bus/usb/devices/*; do
@@ -157,6 +250,7 @@ external_usb_peripheral() {
         case "$_base" in
             usb*|*:*) continue ;;
         esac
+        dev_on_otg_controllers "$_dev" || continue
         [ -r "$_dev/idVendor" ] && [ -r "$_dev/idProduct" ] || continue
         _vid=$(tr '[:upper:]' '[:lower:]' < "$_dev/idVendor" 2>/dev/null | tr -d '[:space:]')
         _pid=$(tr '[:upper:]' '[:lower:]' < "$_dev/idProduct" 2>/dev/null | tr -d '[:space:]')
@@ -292,7 +386,46 @@ iface_ipv4() {
 }
 
 cmd_on() {
-    if ! has_role_switch; then
+    scan_dt_ports
+    if [ "$DT_DEV_PORT_MODE" = "device" ]; then
+        if [ -e "$ACTIVE_FILE" ] && [ ! -e "$AWAITING_FILE" ] && [ -d "$GADGET" ] && [ -n "$(cat "$GADGET/UDC" 2>/dev/null || true)" ]; then
+            exit 0
+        fi
+        mkdir -p "$STATE_DIR"
+        : > "$ACTIVE_FILE"
+        rm -f "$AWAITING_FILE"
+        udc=$(find_udc || true)
+        if [ -z "$udc" ]; then
+            rm -f "$ACTIVE_FILE"
+            echo 'no_udc' >&2
+            exit 5
+        fi
+        if ! setup_gadget "$udc"; then
+            teardown_gadget
+            rm -f "$ACTIVE_FILE" "$AWAITING_FILE" "$RELAY_STATE" "$DNSSD_FILE"
+            echo 'gadget_setup_failed' >&2
+            exit 6
+        fi
+        iface=
+        i=0
+        while [ "$i" -lt 30 ]; do
+            if iface=$(gadget_iface); then
+                break
+            fi
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if [ -n "$iface" ]; then
+            ip link set dev "$iface" up 2>/dev/null || true
+            ip -6 addr replace fe80::2/64 dev "$iface" scope link 2>/dev/null || true
+        fi
+        systemctl start --no-block systemd-resolved.service 2>/dev/null || true
+        systemctl start --no-block "$RELAY_UNIT" 2>/dev/null || true
+        systemctl start --no-block gizlet-hostname.service 2>/dev/null || true
+        exit 0
+    fi
+
+    if [ "$DT_DEV_PORT_MODE" != "otg" ] || ! has_role_switch; then
         echo 'no_role_switch' >&2
         exit 5
     fi
@@ -415,12 +548,20 @@ finish_return_host() {
 }
 
 cmd_off() {
+    scan_dt_ports
     force=0
     if [ "${1:-}" = "--force" ]; then
         force=1
     fi
 
     systemctl stop "$RELAY_UNIT" 2>/dev/null || true
+    if [ "$DT_DEV_PORT_MODE" = "device" ]; then
+        teardown_gadget
+        rm -f "$ACTIVE_FILE" "$AWAITING_FILE" "$RELAY_STATE" "$DNSSD_FILE"
+        systemctl try-reload-or-restart --no-block systemd-resolved.service 2>/dev/null || true
+        exit 0
+    fi
+
     still_attached=0
     if cable_connected; then
         still_attached=1
@@ -451,7 +592,8 @@ cmd_poll_unplug() {
 }
 
 cmd_boot_guard() {
-    has_role_switch || exit 0
+    scan_dt_ports
+    [ "$DT_DEV_PORT_MODE" = "otg" ] && has_role_switch || exit 0
     if extcon_host_cable; then
         mkdir -p "$STATE_DIR"
         : > "$ACTIVE_FILE"
@@ -477,7 +619,7 @@ json_str_or_null() {
 
 cmd_status() {
     avail=false
-    if has_role_switch; then
+    if usb_device_available; then
         avail=true
     fi
 
@@ -503,9 +645,11 @@ cmd_status() {
         fi
     fi
 
-    printf '{"available":%s,"mode":"%s","iface":%s,"udc_state":%s,"cable_connected":%s,"ipv4":%s,"ipv6_ll":%s}\n' \
+    printf '{"available":%s,"mode":"%s","iface":%s,"udc_state":%s,"cable_connected":%s,"ipv4":%s,"ipv6_ll":%s,"port_label":%s,"port_mode":%s,"shares_wifi":%s,"has_dedicated_host":%s,"host_port_label":%s}\n' \
         "$avail" "$mode" "$(json_str_or_null "$iface")" "$(json_str_or_null "$udc_state")" \
-        "$cable" "$(json_str_or_null "$ipv4")" "$(json_str_or_null "$ipv6_ll")"
+        "$cable" "$(json_str_or_null "$ipv4")" "$(json_str_or_null "$ipv6_ll")" \
+        "$(json_str_or_null "$DT_DEV_PORT_LABEL")" "$(json_str_or_null "$DT_DEV_PORT_MODE")" \
+        "$DT_DEV_PORT_SHARES_WIFI" "$DT_HAS_DEDICATED_HOST" "$(json_str_or_null "$DT_HOST_PORT_LABEL")"
 }
 
 cmd="${1:-}"

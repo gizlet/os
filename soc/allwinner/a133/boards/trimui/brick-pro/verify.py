@@ -171,6 +171,13 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/codec@5096000", "compatible", "allwinner,sun50i-a100-codec"],
             ["/soc/codec@5096000", "status", "okay"],
             ["/soc/usb@5100000", "status", "okay"],
+            ["/soc/usb@5100000", "dr_mode", "otg"],
+            ["/soc/usb@5100000", "usb-role-switch", ""],
+            ["/soc/usb@5100000", "role-switch-default-mode", "peripheral"],
+            ["/gizlet-usb-ports/port-bottom", "label", "bottom"],
+            ["/gizlet-usb-ports/port-bottom", "mode", "otg"],
+            ["/gizlet-usb-ports/port-top", "label", "top"],
+            ["/gizlet-usb-ports/port-top", "mode", "host"],
             ["/soc/gpu@1800000", "status", "okay"],
             ["/soc/pwm@300a000", "compatible", "allwinner,sun50i-a100-pwm"],
             ["/soc/pwm@300a000", "status", "okay"],
@@ -209,5 +216,15 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/led-controller@5018000", "pinctrl-0", "/soc/pinctrl@300b000/ledc-pe-pin"],
             ["/soc/i2c@7081400/pmic@34", "interrupt-parent", "/soc/interrupt-controller@7010320"],
             ["/soc/i2c@7081400/pmic@34/battery-power", "monitored-battery", "/battery"],
+            ["/soc/phy@5100400", "usb0_vbus_power-supply", "/soc/i2c@7081400/pmic@34/usb-power"],
         ],
     })
+    assert fdt(dtb, "/gizlet-usb-ports/port-bottom", "controllers", "s").split() == [
+        "5100000.usb",
+        "5101000.usb",
+        "5101400.usb",
+    ]
+    assert fdt(dtb, "/gizlet-usb-ports/port-top", "controllers", "s").split() == [
+        "5200000.usb",
+        "5200400.usb",
+    ]

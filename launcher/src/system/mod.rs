@@ -119,11 +119,20 @@ pub struct UsbDeviceState {
     pub ipv6_ll: Option<String>,
     pub relay_host: Option<String>,
     pub relay_sharing: bool,
+    pub port_label: Option<String>,
+    pub port_mode: Option<String>,
+    pub shares_wifi: bool,
+    pub has_dedicated_host: bool,
+    pub host_port_label: Option<String>,
 }
 
 impl UsbDeviceState {
     pub fn on(&self) -> bool {
         self.mode != UsbDeviceMode::Host
+    }
+
+    pub fn is_device_only(&self) -> bool {
+        self.port_mode.as_deref() == Some("device")
     }
 }
 

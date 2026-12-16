@@ -21,6 +21,20 @@
 	model = "TRIMUI Brick Pro";
 	compatible = "trimui,brick-pro", "allwinner,sun50i-a133", "allwinner,sun50i-a100";
 
+	gizlet-usb-ports {
+		port-bottom {
+			label = "bottom";
+			mode = "otg";
+			controllers = "5100000.usb", "5101000.usb", "5101400.usb";
+		};
+
+		port-top {
+			label = "top";
+			mode = "host";
+			controllers = "5200000.usb", "5200400.usb";
+		};
+	};
+
 	aliases {
 		serial0 = &uart0;
 		ethernet0 = &xr829;
@@ -1323,11 +1337,14 @@
 
 &usb_otg {
 	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 	status = "okay";
 };
 
 &usbphy {
 	usb0_id_det-gpios = <&pio 7 8 GPIO_ACTIVE_HIGH>; /* PH8 */
+	usb0_vbus_power-supply = <&usb_power>;
 	usb1_vbus-supply = <&reg_usb1_vbus>;
 	status = "okay";
 };

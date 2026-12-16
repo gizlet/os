@@ -8,5 +8,23 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/mmc@4020000", "status", "okay"],
             ["/soc/serial@5000000", "status", "okay"],
             ["/soc/gpu@1800000", "status", "okay"],
+            ["/soc/usb@5100000", "status", "okay"],
+            ["/soc/usb@5100000", "dr_mode", "otg"],
+            ["/soc/usb@5100000", "usb-role-switch", ""],
+            ["/soc/usb@5100000", "role-switch-default-mode", "peripheral"],
+            ["/gizlet-usb-ports/port-otg", "label", "otg"],
+            ["/gizlet-usb-ports/port-otg", "mode", "otg"],
         ],
     })
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "controllers", "s").split() == [
+        "5100000.usb",
+        "5101000.usb",
+        "5101400.usb",
+    ]
+    if "anbernic,rg35xx-h" in compatible:
+        assert fdt(dtb, "/gizlet-usb-ports/port-host", "label") == "host"
+        assert fdt(dtb, "/gizlet-usb-ports/port-host", "mode") == "host"
+        assert fdt(dtb, "/gizlet-usb-ports/port-host", "controllers", "s").split() == [
+            "5200000.usb",
+            "5200400.usb",
+        ]

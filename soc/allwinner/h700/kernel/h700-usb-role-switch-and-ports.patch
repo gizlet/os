@@ -1,0 +1,50 @@
+Enable usb-role-switch and declare gizlet-usb-ports on Allwinner H700 boards.
+
+All H700 board device trees include sun50i-h700-anbernic-rg35xx-2024.dts,
+which wires the primary USB-C OTG port (usbotg / ehci0 / ohci0 with AXP717
+usb0_vbus_power-supply and reg_usb0_vbus). RG35XX H additionally enables a
+dedicated USB-C host port on ehci1 / ohci1.
+
+--- a/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-2024.dts
++++ b/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-2024.dts
+@@ -16,6 +16,14 @@
+ 	compatible = "anbernic,rg35xx-2024", "allwinner,sun50i-h700";
+ 	rocknix-dt-id = "sun50i-h700-anbernic-rg35xx-2024";
+ 
++	gizlet-usb-ports {
++		port-otg {
++			label = "otg";
++			mode = "otg";
++			controllers = "5100000.usb", "5101000.usb", "5101400.usb";
++		};
++	};
++
+ 	aliases {
+ 		mmc0 = &mmc0;
+ 		mmc1 = &mmc2;
+@@ -615,6 +623,8 @@
+ /* the AXP717 has USB type-C role switch functionality, not yet described by the binding */
+ &usbotg {
+ 	dr_mode = "otg";   /* USB type-C receptable */
++	usb-role-switch;
++	role-switch-default-mode = "peripheral";
+ 	status = "okay";
+ };
+ 
+--- a/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-h.dts
++++ b/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-h.dts
+@@ -10,6 +10,14 @@
+ 	compatible = "anbernic,rg35xx-h", "allwinner,sun50i-h700";
+ 	rocknix-dt-id = "sun50i-h700-anbernic-rg35xx-h";
+ 
++	gizlet-usb-ports {
++		port-host {
++			label = "host";
++			mode = "host";
++			controllers = "5200000.usb", "5200400.usb";
++		};
++	};
++
+ 	reg_vcc3v8_usb: regulator-vcc3v8-usb {
+ 		compatible = "regulator-fixed";
+ 		enable-active-high;

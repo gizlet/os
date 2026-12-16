@@ -420,6 +420,77 @@ done
         assert max2_mode.read_text().strip() == "internal_wifi"
         assert mock_iwd.exists()
 
+        # 9. Dual-port board (e.g. Brick Pro): dedicated host port peripherals do not
+        #    block OTG device mode, while peripherals on the OTG controller still do.
+        reset_tree(role="host")
+        dt_ports = root / "sys/firmware/devicetree/base/gizlet-usb-ports"
+        (dt_ports / "port-bottom").mkdir(parents=True)
+        (dt_ports / "port-bottom/label").write_bytes(b"bottom\x00")
+        (dt_ports / "port-bottom/mode").write_bytes(b"otg\x00")
+        (dt_ports / "port-bottom/controllers").write_bytes(b"5100000.usb\x005101000.usb\x005101400.usb\x00")
+        (dt_ports / "port-top").mkdir(parents=True)
+        (dt_ports / "port-top/label").write_bytes(b"top\x00")
+        (dt_ports / "port-top/mode").write_bytes(b"host\x00")
+        (dt_ports / "port-top/controllers").write_bytes(b"5200000.usb\x005200400.usb\x00")
+
+        st = json.loads(run_script("status").stdout)
+        assert st["available"] is True, st
+        assert st["port_label"] == "bottom", st
+        assert st["port_mode"] == "otg", st
+        assert st["shares_wifi"] is False, st
+        assert st["has_dedicated_host"] is True, st
+        assert st["host_port_label"] == "top", st
+
+        # Peripheral on top host port (5200000.usb) must not block bottom OTG switch.
+        top_dev = root / "sys/devices/platform/soc/5200000.usb/usb2/2-1"
+        top_dev.mkdir(parents=True)
+        (top_dev / "idVendor").write_text("046d\n")
+        (top_dev / "idProduct").write_text("c52b\n")
+        (top_dev / "product").write_text("Top Dongle\n")
+        os.symlink(top_dev, root / "sys/bus/usb/devices/2-1")
+        res = run_script("on")
+        assert res.returncode == 0, res.stderr
+        assert run_script("off").returncode == 0
+
+        # Peripheral on bottom OTG port (5101000.usb) must still block with exit 3.
+        bot_dev = root / "sys/devices/platform/soc/5101000.usb/usb1/1-1"
+        bot_dev.mkdir(parents=True)
+        (bot_dev / "idVendor").write_text("1234\n")
+        (bot_dev / "idProduct").write_text("5678\n")
+        (bot_dev / "product").write_text("Bottom Stick\n")
+        os.symlink(bot_dev, root / "sys/bus/usb/devices/1-1")
+        res = run_script("on")
+        assert res.returncode == 3 and res.stderr.strip() == "external_device_attached:Bottom Stick", res
+
+        # 10. Device-only port (mode=device) works without /sys/class/usb_role and turns off directly.
+        reset_tree(role="host")
+        shutil.rmtree(root / "sys/class/usb_role/ff300000.usb-role-switch")
+        dt_ports = root / "sys/firmware/devicetree/base/gizlet-usb-ports"
+        (dt_ports / "port-bottom").mkdir(parents=True)
+        (dt_ports / "port-bottom/label").write_bytes(b"bottom\x00")
+        (dt_ports / "port-bottom/mode").write_bytes(b"device\x00")
+        (dt_ports / "port-top").mkdir(parents=True)
+        (dt_ports / "port-top/label").write_bytes(b"top\x00")
+        (dt_ports / "port-top/mode").write_bytes(b"host\x00")
+        st = json.loads(run_script("status").stdout)
+        assert st["available"] is True and st["port_mode"] == "device" and st["has_dedicated_host"] is True, st
+        res = run_script("on")
+        assert res.returncode == 0, res.stderr
+        assert gadget_udc.read_text().strip() == "ff300000.usb"
+        udc_state_file.write_text("configured\n")
+        res = run_script("off")
+        assert res.returncode == 0, res.stderr
+        assert not active_file.exists() and not awaiting_file.exists()
+
+        # 11. Host-only board reports available=false even if usb_role exists.
+        reset_tree(role="host")
+        dt_ports = root / "sys/firmware/devicetree/base/gizlet-usb-ports"
+        (dt_ports / "port-host").mkdir(parents=True)
+        (dt_ports / "port-host/label").write_bytes(b"top\x00")
+        (dt_ports / "port-host/mode").write_bytes(b"host\x00")
+        st = json.loads(run_script("status").stdout)
+        assert st["available"] is False and st["has_dedicated_host"] is True, st
+
 
 def main():
     image, booter, config = sys.argv[1], Path(sys.argv[2]), json.loads(sys.argv[3])
@@ -691,8 +762,10 @@ def main():
     assert isinstance(usb_status.get("available"), bool), usb_status
     assert isinstance(usb_status.get("cable_connected"), bool), usb_status
     assert usb_status.get("mode") in ("host", "device", "awaiting_unplug"), usb_status
-    for field in ("iface", "udc_state", "ipv4", "ipv6_ll"):
+    for field in ("iface", "udc_state", "ipv4", "ipv6_ll", "port_label", "port_mode", "host_port_label"):
         assert usb_status.get(field) is None or isinstance(usb_status.get(field), str), usb_status
+    for field in ("shares_wifi", "has_dedicated_host"):
+        assert isinstance(usb_status.get(field), bool), usb_status
     wired_rule = (root / "usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules").read_text()
     assert "systemd-resolved.service" in wired_rule, "udev starts systemd-resolved for USB wired/gadget interfaces"
     # It answers for the hostname by mDNS, which gizlet-hostname.service sets at

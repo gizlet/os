@@ -97,6 +97,7 @@ filegroup(
         _ROCKNIX_H700 + "0158-mmc-sunxi-mmc-mask-data0-when-updating-the-clock-on-h616-emmc.patch",
         _ROCKNIX_H700 + "0159-arm64-dts-rg35xx-2024-keep-the-second-sd-card-powered.patch",
         _ROCKNIX_H700 + "0160-phy-sun4i-usb-disable-the-clock-that-was-enabled.patch",
+        "//soc/allwinner/common:kernel/sun4i-usb-phy-role-switch.patch",
         _ROCKNIX_H700 + "0161-drm-sun4i-gate-the-display-pipeline-across-system-suspend.patch",
         _ROCKNIX_H700 + "0162-pinctrl-sunxi-release-the-lcd0-pads-while-the-panel-is-off.patch",
         _ROCKNIX_H700 + "0163-asoc-sun4i-codec-suspend-the-codec-and-switch-the-amplifier-supply.patch",
@@ -104,6 +105,7 @@ filegroup(
         _ROCKNIX_H700 + "0204-dts-Enable-hdmi-sound.patch",
         _ROCKNIX_H700 + "0210-h616-cpu-opp-mark-480MHz-as-suspend-opp.patch",
         _ROCKNIX_H700 + "0901-dts-rg35xx-2024-fix-led-1-color.patch",
+        "kernel/h700-usb-role-switch-and-ports.patch",
     ],
 )
 
