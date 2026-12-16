@@ -791,16 +791,31 @@ impl<T> Default for UhidLifecycle<T> {
 #[cfg(any(target_os = "linux", test))]
 impl<T> UhidLifecycle<T> {
     /// Reconciles the virtual gamepad with whether any `NodeRole::RemoteGrab` node is active.
+    /// When a new device is created while buttons are already latched in `KeyRouter` (for
+    /// example after a transient `/dev/uhid` creation failure), replays those held buttons
+    /// through `replay`.
     /// Returns `Some(err)` on the first creation error in a streak so callers log once instead
     /// of spamming stderr on periodic scans, while still retrying when `/dev/uhid` recovers.
-    fn sync<E, F>(&mut self, has_grabbed_remote: bool, create: F) -> Option<E>
+    fn sync<E, C, H, R>(
+        &mut self,
+        has_grabbed_remote: bool,
+        create: C,
+        held: H,
+        replay: R,
+    ) -> Option<E>
     where
-        F: FnOnce() -> Result<T, E>,
+        C: FnOnce() -> Result<T, E>,
+        H: FnOnce() -> BTreeSet<PhysicalButton>,
+        R: FnOnce(&mut T, &BTreeSet<PhysicalButton>),
     {
         if has_grabbed_remote {
             if self.device.is_none() {
                 match create() {
-                    Ok(dev) => {
+                    Ok(mut dev) => {
+                        let buttons = held();
+                        if !buttons.is_empty() {
+                            replay(&mut dev, &buttons);
+                        }
                         self.device = Some(dev);
                         self.warned_unavailable = false;
                     }
@@ -825,9 +840,20 @@ impl<T> UhidLifecycle<T> {
 }
 
 #[cfg(target_os = "linux")]
-fn sync_uhid(uhid: &mut UhidLifecycle<UhidGamepad>, nodes: &HashMap<PathBuf, OpenEvdev>) {
+fn sync_uhid(
+    uhid: &mut UhidLifecycle<UhidGamepad>,
+    nodes: &HashMap<PathBuf, OpenEvdev>,
+    router: &KeyRouter,
+) {
     let active = has_remote_grab(nodes.values().map(|n| n.role));
-    if let Some(err) = uhid.sync(active, UhidGamepad::create) {
+    if let Some(err) = uhid.sync(
+        active,
+        UhidGamepad::create,
+        || router.aggregate_buttons(),
+        |pad, buttons| {
+            let _ = pad.send_report(buttons);
+        },
+    ) {
         eprintln!("gizlet-bt-remote: /dev/uhid unavailable: {err}");
     }
 }
@@ -879,7 +905,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
         true,
     );
     apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
-    sync_uhid(&mut uhid, &nodes);
+    sync_uhid(&mut uhid, &nodes, &router);
 
     loop {
         if SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
@@ -897,7 +923,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                 false,
             );
             apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
-            sync_uhid(&mut uhid, &nodes);
+            sync_uhid(&mut uhid, &nodes, &router);
         }
 
         // Accept new IPC clients
@@ -991,7 +1017,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                     false,
                 );
                 apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
-                sync_uhid(&mut uhid, &nodes);
+                sync_uhid(&mut uhid, &nodes, &router);
             }
         }
 
@@ -1039,7 +1065,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                     apply_effects(effects, &mut uhid, &mut power, &mut router, &atvv, &emit);
                 }
             }
-            sync_uhid(&mut uhid, &nodes);
+            sync_uhid(&mut uhid, &nodes, &router);
         }
 
         // Handle IPC client commands after evdev events so Reload safely rebuilds `nodes`.
@@ -1112,7 +1138,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                     false,
                 );
                 apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
-                sync_uhid(&mut uhid, &nodes);
+                sync_uhid(&mut uhid, &nodes, &router);
             }
         }
     }
@@ -1161,7 +1187,7 @@ fn handle_ipc_cmd(
             }
             let eff = scan_input_nodes(nodes, next_node_id, router, discovered_remotes, false);
             apply_effects(eff, uhid, power, router, atvv, emit);
-            sync_uhid(uhid, nodes);
+            sync_uhid(uhid, nodes, router);
         }
         DaemonCommand::SetSwapAb { swap_ab } => {
             let eff = router.set_swap_ab(swap_ab);
@@ -1859,6 +1885,7 @@ mod tests {
 
         struct FakePad {
             id: usize,
+            replayed: Vec<BTreeSet<PhysicalButton>>,
             drops: Rc<Cell<usize>>,
         }
 
@@ -1871,37 +1898,57 @@ mod tests {
         let drops = Rc::new(Cell::new(0));
         let mut created = 0usize;
         let mut uhid = UhidLifecycle::<FakePad>::default();
+        let empty = BTreeSet::new;
+        let record_replay = |pad: &mut FakePad, buttons: &BTreeSet<PhysicalButton>| {
+            pad.replayed.push(buttons.clone());
+        };
 
         // Idle Bluetooth adapter (no nodes) or passive BLE keyboard volume node -> no UHID device.
         assert!(!has_remote_grab([]));
         assert!(!has_remote_grab([NodeRole::Ignore, NodeRole::KeyboardVolumePassThrough]));
         assert!(uhid
-            .sync(has_remote_grab([NodeRole::KeyboardVolumePassThrough]), || -> Result<FakePad, &str> {
-                created += 1;
-                Ok(FakePad { id: created, drops: Rc::clone(&drops) })
-            })
+            .sync(
+                has_remote_grab([NodeRole::KeyboardVolumePassThrough]),
+                || -> Result<FakePad, &str> {
+                    created += 1;
+                    Ok(FakePad { id: created, replayed: Vec::new(), drops: Rc::clone(&drops) })
+                },
+                empty,
+                record_replay,
+            )
             .is_none());
         assert!(uhid.as_mut().is_none());
         assert_eq!(created, 0);
         assert_eq!(drops.get(), 0);
 
-        // First grabbed remote creates exactly one UHID device.
+        // First grabbed remote creates exactly one UHID device and skips replay when idle.
         assert!(has_remote_grab([NodeRole::KeyboardVolumePassThrough, NodeRole::RemoteGrab]));
         assert!(uhid
-            .sync(has_remote_grab([NodeRole::RemoteGrab]), || -> Result<FakePad, &str> {
-                created += 1;
-                Ok(FakePad { id: created, drops: Rc::clone(&drops) })
-            })
+            .sync(
+                has_remote_grab([NodeRole::RemoteGrab]),
+                || -> Result<FakePad, &str> {
+                    created += 1;
+                    Ok(FakePad { id: created, replayed: Vec::new(), drops: Rc::clone(&drops) })
+                },
+                empty,
+                record_replay,
+            )
             .is_none());
         assert_eq!(uhid.as_mut().map(|p| p.id), Some(1));
+        assert!(uhid.as_mut().unwrap().replayed.is_empty());
         assert_eq!(created, 1);
 
         // Second node on same/another remote or Reload keeping a remote reuses the same UHID device.
         assert!(uhid
-            .sync(has_remote_grab([NodeRole::RemoteGrab, NodeRole::RemoteGrab]), || -> Result<FakePad, &str> {
-                created += 1;
-                Ok(FakePad { id: created, drops: Rc::clone(&drops) })
-            })
+            .sync(
+                has_remote_grab([NodeRole::RemoteGrab, NodeRole::RemoteGrab]),
+                || -> Result<FakePad, &str> {
+                    created += 1;
+                    Ok(FakePad { id: created, replayed: Vec::new(), drops: Rc::clone(&drops) })
+                },
+                empty,
+                record_replay,
+            )
             .is_none());
         assert_eq!(uhid.as_mut().map(|p| p.id), Some(1));
         assert_eq!(created, 1);
@@ -1909,37 +1956,62 @@ mod tests {
 
         // Last grabbed remote disconnects (even if a BLE keyboard remains) -> drops UHID device.
         assert!(uhid
-            .sync(has_remote_grab([NodeRole::KeyboardVolumePassThrough]), || -> Result<FakePad, &str> {
-                created += 1;
-                Ok(FakePad { id: created, drops: Rc::clone(&drops) })
-            })
+            .sync(
+                has_remote_grab([NodeRole::KeyboardVolumePassThrough]),
+                || -> Result<FakePad, &str> {
+                    created += 1;
+                    Ok(FakePad { id: created, replayed: Vec::new(), drops: Rc::clone(&drops) })
+                },
+                empty,
+                record_replay,
+            )
             .is_none());
         assert!(uhid.as_mut().is_none());
         assert_eq!(drops.get(), 1);
 
-        // Transient /dev/uhid error logs once per streak and recovers when /dev/uhid becomes ready.
+        // Transient /dev/uhid error logs once per streak; buttons held in KeyRouter during the
+        // outage are replayed immediately once /dev/uhid creation recovers.
+        let mut cfg = RemoteConfig::default();
+        let mac = "66:77:88:99:AA:BB";
+        cfg.get_or_insert_mut(mac, "Mi Remote");
+        let mut router = KeyRouter::new(cfg, false);
+        router.register_node(1, mac);
+
         assert_eq!(
-            uhid.sync(true, || -> Result<FakePad, &str> { Err("no /dev/uhid") }),
+            uhid.sync(true, || -> Result<FakePad, &str> { Err("no /dev/uhid") }, || router.aggregate_buttons(), record_replay),
             Some("no /dev/uhid")
         );
         assert_eq!(
-            uhid.sync(true, || -> Result<FakePad, &str> { Err("no /dev/uhid") }),
+            uhid.sync(true, || -> Result<FakePad, &str> { Err("no /dev/uhid") }, || router.aggregate_buttons(), record_replay),
             None,
             "repeated failure in same streak should not spam logs"
         );
+        // Press and hold OK while /dev/uhid is still unavailable -> latched in router.
+        assert_eq!(
+            router.handle_event(1, NodeRole::RemoteGrab, EV_KEY, KEY_SELECT, 1),
+            vec![RouterEffect::UpdateUhid(BTreeSet::from([PhysicalButton::East]))]
+        );
+        // When /dev/uhid recovers on the next sync, the latched button is replayed at creation.
         assert!(uhid
-            .sync(true, || -> Result<FakePad, &str> {
-                created += 1;
-                Ok(FakePad { id: created, drops: Rc::clone(&drops) })
-            })
+            .sync(
+                true,
+                || -> Result<FakePad, &str> {
+                    created += 1;
+                    Ok(FakePad { id: created, replayed: Vec::new(), drops: Rc::clone(&drops) })
+                },
+                || router.aggregate_buttons(),
+                record_replay,
+            )
             .is_none());
-        assert_eq!(uhid.as_mut().map(|p| p.id), Some(2));
+        let recovered = uhid.as_mut().expect("recovered UHID pad");
+        assert_eq!(recovered.id, 2);
+        assert_eq!(recovered.replayed, vec![BTreeSet::from([PhysicalButton::East])]);
 
         // Dropping back to idle resets the warning latch so a future outage logs again.
-        assert!(uhid.sync(false, || -> Result<FakePad, &str> { unreachable!() }).is_none());
+        assert!(uhid.sync(false, || -> Result<FakePad, &str> { unreachable!() }, empty, record_replay).is_none());
         assert_eq!(drops.get(), 2);
         assert_eq!(
-            uhid.sync(true, || -> Result<FakePad, &str> { Err("unavailable again") }),
+            uhid.sync(true, || -> Result<FakePad, &str> { Err("unavailable again") }, empty, record_replay),
             Some("unavailable again")
         );
     }
