@@ -1286,10 +1286,14 @@ impl Library {
             return format!("{}: {e}", runtime.display());
         }
         let entry = package.entry();
-        let mounted_volumes = crate::local_assets::MountedVolumes::detect();
-        let prepared_assets = match crate::local_assets::prepare_launch(self, &package, &mounted_volumes, false) {
-            Ok(p) => p,
-            Err(e) => return format!("cannot start {id}: {e}"),
+        let prepared_assets = if package.manifest.assets.is_empty() {
+            crate::local_assets::PreparedLaunch::noop(&package.dir)
+        } else {
+            let mounted_volumes = crate::local_assets::MountedVolumes::detect();
+            match crate::local_assets::prepare_launch(self, &package, &mounted_volumes, false) {
+                Ok(p) => p,
+                Err(e) => return format!("cannot start {id}: {e}"),
+            }
         };
         let mut cmd = match self.service_command(&package, &entry, &runtime) {
             Ok(cmd) => cmd,
