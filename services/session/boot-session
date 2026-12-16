@@ -4,15 +4,19 @@
 export HOME=/home PATH=/usr/sbin:/usr/bin:/sbin:/bin
 if [ -f /run/gizlet-data.ready ]; then
     # script keeps the entry on the console through a pty and copies what it
-    # prints to /run/gizlet-session.log, which gizlet-late.log includes. Only
-    # the first 256 KiB of each run is kept, as a diagnostic of how the entry
-    # started: an app that logs for hours must not fill /run. The rest of the
-    # copy is read and dropped, so script never blocks on it.
+    # prints to /run/gizlet-session.log, which gizlet-late.log includes and
+    # Remote Connection shows. Only the first 256 KiB of each run is kept, as a
+    # diagnostic of how the entry started: an app that logs for hours must not
+    # fill /run. head's output is unbuffered (stdbuf -o0), so each piece
+    # reaches the log as it is printed; through stdio's blocks a quiet
+    # session's log stayed empty. (dd is no help: its count counts reads, so
+    # many small writes ended its copy early.) The rest of the copy is read and
+    # dropped, so script never blocks on it.
     log=/run/gizlet-session.log
     fifo=/run/gizlet-session.fifo
     rm -f "$fifo"
     mkfifo -m 0600 "$fifo"
-    { head -c 262144 > "$log"; cat > /dev/null; } < "$fifo" &
+    { stdbuf -o0 head -c 262144 > "$log"; cat > /dev/null; } < "$fifo" &
     keeper=$!
     script -q -f -e -c /usr/lib/gizlet/gizlet-booter "$fifo"
     status=$?
