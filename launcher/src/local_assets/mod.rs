@@ -574,8 +574,16 @@ pub fn is_forbidden_dir_name(lower: &str) -> bool {
     )
 }
 
-/// Returns true if `path` is `/home`, `/home/<user>`, `/Users`, `/Users/<user>`, or `$HOME`.
+/// Returns true if `path` is a user home root directory (`/home` itself, `/Users`,
+/// `/Users/<user>` on macOS, or `$HOME` itself).
+///
+/// Regular files (e.g. `/home/game.gba` or `$HOME/game.gba`) and children directly under
+/// Gizlet OS's shared `/home` (e.g. `/home/GameData`) are NOT treated as home roots;
+/// sensitive subdirectories such as `/home/.ssh` remain blocked by [`is_forbidden_dir_name`].
 pub fn is_home_root(path: &Path) -> bool {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
     let comps: Vec<String> = path
         .components()
         .filter_map(|c| match c {
@@ -586,7 +594,7 @@ pub fn is_home_root(path: &Path) -> bool {
     if matches!(comps.as_slice(), [a] if a == "home" || a == "users") {
         return true;
     }
-    if matches!(comps.as_slice(), [a, _] if a == "home" || a == "users") {
+    if matches!(comps.as_slice(), [a, _] if a == "users") {
         return true;
     }
     if let Ok(home) = std::env::var("HOME") {

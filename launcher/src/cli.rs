@@ -1167,9 +1167,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         let prepared = crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
             .map_err(|e| format!("cannot start {id}: {e}"))?;
         let mut cmd = library.settings_command(&package, lang, swap_ab, args, run_as.as_ref())?;
-        if prepared.effective_app_dir != package.dir {
-            cmd.env("GIZLET_APP_DIR", &prepared.effective_app_dir);
-        }
+        services::apply_service_overlay_dir(&mut cmd, &package.dir, &prepared.effective_app_dir, false);
         (package.settings().unwrap_or_default(), cmd, prepared, false)
     } else if package.manifest.runner.is_some() {
         let payload_image = package.manifest.payload.as_deref().map(|p| package.dir.join(p));

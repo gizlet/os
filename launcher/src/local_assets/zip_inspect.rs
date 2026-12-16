@@ -39,6 +39,7 @@ pub struct ZipEntryInfo {
     /// Displayable UTF-8 entry name (lossy if raw bytes were non-UTF-8).
     pub display_name: String,
     pub method: u16,
+    pub crc32: u32,
     pub compressed: u64,
     pub uncompressed: u64,
     pub local_offset: u64,
@@ -117,6 +118,7 @@ pub fn read_central_directory(file: &mut File) -> Result<Vec<ZipEntryInfo>, Stri
         let made_by = u16_at(&cd, p + 4);
         let flags = u16_at(&cd, p + 8);
         let method = u16_at(&cd, p + 10);
+        let crc32 = u32_at(&cd, p + 16);
         let compressed = u32_at(&cd, p + 20) as u64;
         let uncompressed = u32_at(&cd, p + 24) as u64;
         let name_len = u16_at(&cd, p + 28) as usize;
@@ -144,6 +146,7 @@ pub fn read_central_directory(file: &mut File) -> Result<Vec<ZipEntryInfo>, Stri
             raw_name,
             display_name,
             method,
+            crc32,
             compressed,
             uncompressed,
             local_offset,
@@ -296,6 +299,7 @@ pub fn sha256_zip_entry(file: &mut File, entry: &ZipEntryInfo) -> Result<String,
         return Err(format!("unsupported compression method {}", entry.method));
     };
     let mut hasher = Sha256::new();
+    let mut crc = flate2::Crc::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -307,10 +311,18 @@ pub fn sha256_zip_entry(file: &mut File, entry: &ZipEntryInfo) -> Result<String,
         if total > MAX_ZIP_ROM_BYTES || total > entry.uncompressed {
             return Err("zip bomb detected: decompressed bytes exceed declared/64 MiB limit".into());
         }
+        crc.update(&buf[..n]);
         hasher.update(&buf[..n]);
     }
     if total != entry.uncompressed {
         return Err("zip entry decompressed size mismatch".into());
+    }
+    if crc.sum() != entry.crc32 {
+        return Err(format!(
+            "zip entry CRC32 mismatch (expected {:08x}, got {:08x})",
+            entry.crc32,
+            crc.sum()
+        ));
     }
     Ok(apps::hex(&hasher.finalize()))
 }
@@ -581,6 +593,7 @@ pub fn extract_zip_entry_into_dir_fd(
             return Err(format!("unsupported compression method {}", entry.method));
         };
         let mut buf = vec![0u8; 64 * 1024];
+        let mut crc = flate2::Crc::new();
         let mut total = 0u64;
         loop {
             let n = reader.read(&mut buf).map_err(|e| format!("zip inflate error: {e}"))?;
@@ -591,11 +604,19 @@ pub fn extract_zip_entry_into_dir_fd(
             if total > MAX_ZIP_ROM_BYTES || total > entry.uncompressed {
                 return Err("zip bomb detected: decompressed bytes exceed limit".into());
             }
+            crc.update(&buf[..n]);
             out.write_all(&buf[..n])
                 .map_err(|e| format!("write ROM cache {final_name}: {e}"))?;
         }
         if total != entry.uncompressed {
             return Err("zip entry decompressed size mismatch".into());
+        }
+        if crc.sum() != entry.crc32 {
+            return Err(format!(
+                "zip entry CRC32 mismatch (expected {:08x}, got {:08x})",
+                entry.crc32,
+                crc.sum()
+            ));
         }
         out.sync_all()
             .map_err(|e| format!("fsync ROM cache {final_name}: {e}"))?;
@@ -682,6 +703,7 @@ pub fn extract_zip_entry_to_file(
                 return Err(format!("unsupported compression method {}", entry.method));
             };
             let mut buf = vec![0u8; 64 * 1024];
+            let mut crc = flate2::Crc::new();
             let mut total = 0u64;
             loop {
                 let n = reader.read(&mut buf).map_err(|e| format!("zip inflate error: {e}"))?;
@@ -692,10 +714,18 @@ pub fn extract_zip_entry_to_file(
                 if total > MAX_ZIP_ROM_BYTES || total > entry.uncompressed {
                     return Err("zip bomb detected: decompressed bytes exceed limit".into());
                 }
+                crc.update(&buf[..n]);
                 out.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", tmp.display()))?;
             }
             if total != entry.uncompressed {
                 return Err("zip entry decompressed size mismatch".into());
+            }
+            if crc.sum() != entry.crc32 {
+                return Err(format!(
+                    "zip entry CRC32 mismatch (expected {:08x}, got {:08x})",
+                    entry.crc32,
+                    crc.sum()
+                ));
             }
             out.sync_all().map_err(|e| format!("{}: {e}", tmp.display()))?;
             drop(out);
@@ -768,6 +798,7 @@ pub fn unpack_user_archive(archive_path: &Path, dest_dir: &Path) -> Result<(usiz
     let res = (|| -> Result<(usize, u64), String> {
         let mut files_count = 0usize;
         let mut written_total = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
         for entry in &entries {
             let rel = entry.display_name.replace('\\', "/");
             let rel = rel.trim_end_matches('/');
@@ -793,9 +824,29 @@ pub fn unpack_user_archive(archive_path: &Path, dest_dir: &Path) -> Result<(usiz
             } else {
                 Box::new(data.take(entry.uncompressed + 1))
             };
-            let copied = io::copy(&mut reader, &mut out).map_err(|e| format!("{rel}: {e}"))?;
+            let mut crc = flate2::Crc::new();
+            let mut copied = 0u64;
+            loop {
+                let n = reader.read(&mut buf).map_err(|e| format!("{rel}: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                copied += n as u64;
+                if copied > entry.uncompressed {
+                    return Err(format!("{rel}: decompressed size exceeds declared header"));
+                }
+                crc.update(&buf[..n]);
+                out.write_all(&buf[..n]).map_err(|e| format!("{}: {e}", target.display()))?;
+            }
             if copied != entry.uncompressed {
                 return Err(format!("{rel}: decompressed size mismatch"));
+            }
+            if crc.sum() != entry.crc32 {
+                return Err(format!(
+                    "{rel}: CRC32 mismatch (expected {:08x}, got {:08x})",
+                    entry.crc32,
+                    crc.sum()
+                ));
             }
             written_total = written_total
                 .checked_add(copied)

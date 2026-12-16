@@ -1295,10 +1295,7 @@ impl Library {
             Ok(cmd) => cmd,
             Err(e) => return e,
         };
-        if prepared_assets.effective_app_dir != package.dir {
-            cmd.env("GIZLET_APP_DIR", &prepared_assets.effective_app_dir);
-            cmd.current_dir(&prepared_assets.effective_app_dir);
-        }
+        apply_service_overlay_dir(&mut cmd, &package.dir, &prepared_assets.effective_app_dir, true);
         for (k, v) in &prepared_assets.envs {
             cmd.env(k, v);
         }
@@ -1489,6 +1486,27 @@ impl Library {
             .env("HOME", &state);
         Ok(cmd)
     }
+}
+
+/// Overrides `GIZLET_SERVICE_DIR` and `GIZLET_APP_DIR` when a service runs against a read-only
+/// overlay view (`effective_app_dir != package_dir`). Sets the command's working directory too
+/// when `set_cwd` is true (service daemon whose overlay is already mounted by `ExecStartPre=+`).
+pub(crate) fn apply_service_overlay_dir(
+    cmd: &mut Command,
+    package_dir: &Path,
+    effective_app_dir: &Path,
+    set_cwd: bool,
+) {
+    if effective_app_dir != package_dir {
+        cmd.env("GIZLET_SERVICE_DIR", effective_app_dir)
+            .env("GIZLET_APP_DIR", effective_app_dir);
+        if set_cwd {
+            cmd.current_dir(effective_app_dir);
+        }
+    }
+}
+
+impl Library {
 
     /// What the daemon of the service `id` runs with besides [`Library::service_command`]'s: its
     /// own cache, and none of root's own HOME and XDG folders, which `gizlet service exec` has as
@@ -2664,5 +2682,51 @@ pub(crate) mod tests {
             unit_text.lines().any(|l| l == "BindReadOnlyPaths=\"-/media/tf2/My %%i Pack/rom\\:100%%.bin:/data/device/packages/services/dev.example.clock/rom.bin\""),
             "expected quoted escaped %%i and %% in:\n{unit_text}"
         );
+    }
+
+    #[test]
+    fn service_overlay_view_overrides_gizlet_service_dir_for_daemon_and_settings() {
+        let dir = temp("svc-overlay-env");
+        let (lib, _units) = library(&dir);
+        lib.install(&service(&dir, A, "0.1.0")).unwrap();
+        let package = lib.find_service(A).unwrap();
+        let runtime = dir.join("runtime");
+        let overlay = PathBuf::from("/run/gizlet-app-view").join(A);
+
+        let envs_of = |cmd: &Command| -> BTreeMap<String, Option<String>> {
+            cmd.get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+                .collect()
+        };
+
+        // Without overlay (`effective_app_dir == package.dir`): GIZLET_SERVICE_DIR stays `package.dir`.
+        let mut daemon = lib.service_command(&package, &package.entry(), &runtime).unwrap();
+        apply_service_overlay_dir(&mut daemon, &package.dir, &package.dir, true);
+        let d_env = envs_of(&daemon);
+        assert_eq!(d_env["GIZLET_SERVICE_DIR"].as_deref(), Some(package.dir.to_str().unwrap()));
+        assert!(!d_env.contains_key("GIZLET_APP_DIR"));
+        assert_eq!(daemon.get_current_dir(), Some(package.dir.as_path()));
+
+        let mut settings = lib.settings_command(&package, "en", false, &[], None).unwrap();
+        apply_service_overlay_dir(&mut settings, &package.dir, &package.dir, false);
+        let s_env = envs_of(&settings);
+        assert_eq!(s_env["GIZLET_SERVICE_DIR"].as_deref(), Some(package.dir.to_str().unwrap()));
+        assert!(!s_env.contains_key("GIZLET_APP_DIR"));
+
+        // With overlay (`effective_app_dir == /run/gizlet-app-view/<id>`): BOTH daemon and settings
+        // get `GIZLET_SERVICE_DIR` and `GIZLET_APP_DIR` pointing at the overlay view!
+        apply_service_overlay_dir(&mut daemon, &package.dir, &overlay, true);
+        let d_ov = envs_of(&daemon);
+        assert_eq!(d_ov["GIZLET_SERVICE_DIR"].as_deref(), Some(overlay.to_str().unwrap()));
+        assert_eq!(d_ov["GIZLET_APP_DIR"].as_deref(), Some(overlay.to_str().unwrap()));
+        assert_eq!(daemon.get_current_dir(), Some(overlay.as_path()));
+
+        apply_service_overlay_dir(&mut settings, &package.dir, &overlay, false);
+        let s_ov = envs_of(&settings);
+        assert_eq!(s_ov["GIZLET_SERVICE_DIR"].as_deref(), Some(overlay.to_str().unwrap()));
+        assert_eq!(s_ov["GIZLET_APP_DIR"].as_deref(), Some(overlay.to_str().unwrap()));
+        assert_eq!(settings.get_current_dir(), Some(package.dir.as_path()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

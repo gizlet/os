@@ -663,7 +663,12 @@ fn security_blacklist_and_symlink_blocking() {
     assert!(local_assets::validate_manual_path(&root.join(".ssh"), AssetKind::Dir).is_err());
     assert!(local_assets::validate_manual_path(&root.join(".git"), AssetKind::Dir).is_err());
     assert!(local_assets::validate_manual_path(&root.join("node_modules"), AssetKind::Dir).is_err());
-    assert!(local_assets::is_forbidden_path(Path::new("/home/alice"), false));
+    // Gizlet OS `/home` layout: `/home` itself and sensitive subdirs like `/home/.ssh` are
+    // blocked, while direct children (`/home/game.gba`, `/home/GameData`) are allowed.
+    assert!(local_assets::is_forbidden_path(Path::new("/home"), false));
+    assert!(!local_assets::is_forbidden_path(Path::new("/home/game.gba"), false));
+    assert!(!local_assets::is_forbidden_path(Path::new("/home/GameData"), false));
+    assert!(local_assets::is_forbidden_path(Path::new("/home/.ssh"), false));
     assert!(local_assets::is_forbidden_path(Path::new("/Users/alice"), false));
     assert!(local_assets::is_forbidden_path(Path::new("/tmp/foo/.gnupg/bar"), false));
     assert!(local_assets::is_forbidden_path(Path::new("/tmp/foo/.aws/creds"), false));
@@ -2054,4 +2059,79 @@ fn interrupted_optional_dlc_publication_is_recovered_cleanly() {
     assert!(pkg.dir.join("bin/run").is_file());
     assert_eq!(fs::read(pkg.dir.join("data/world.pak")).unwrap(), b"BASE-WORLD");
     assert_eq!(fs::read(lib.saves(app_id).join("save.dat")).unwrap(), b"MY-SAVE");
+}
+
+// ── Test 16 [P2]: ZIP extraction CRC32 verification (stored & deflated) ──────
+
+#[test]
+fn zip_extraction_rejects_corrupted_crc32_for_stored_and_deflated_entries() {
+    let tmp = TempDir::new("zip-crc32");
+    let prefix = tmp.0.join("data");
+    let lib = Library::new(prefix.clone());
+    let app_id = "io.gizlet.crc-test";
+
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": app_id, "name": "CRC Test",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [
+            { "name": "rom", "kind": "file", "mount": "rom.gba", "download": false, "required": true },
+            { "name": "pack", "kind": "dir", "mount": "pack", "download": false, "required": false }
+        ]
+    }));
+    let gzl_path = tmp.0.join("crc.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    lib.install(&gzl_path).unwrap();
+
+    // 1) Stored (`method = 0`) ZIP with a single flipped payload byte (length unchanged, CRC32 invalid).
+    let payload = b"STORED-GBA-ROM-CONTENT-1234567890";
+    let mut stored_zip = make_raw_zip(&[(b"game.gba", payload, 0x800, 0, 0o100644, None)]);
+    let pos = stored_zip
+        .windows(payload.len())
+        .position(|w| w == payload)
+        .expect("payload bytes present in stored zip");
+    stored_zip[pos + 3] ^= 0xFF;
+    let stored_path = tmp.0.join("corrupt-stored.zip");
+    fs::write(&stored_path, &stored_zip).unwrap();
+
+    let err_rom = local_assets::ensure_zip_rom_cached(&lib, app_id, "rom", &stored_path, "game.gba", None)
+        .expect_err("corrupted stored ROM entry must fail CRC32 verification");
+    assert!(err_rom.contains("CRC32 mismatch"), "unexpected error: {err_rom}");
+    assert!(
+        fs::read_dir(lib.rom_cache_dir(app_id)).map_or(true, |mut rd| rd.next().is_none()),
+        "corrupted ROM extraction must leave zero files in rom-cache"
+    );
+
+    let err_imp = local_assets::import_archive(&lib, app_id, "pack", &stored_path)
+        .expect_err("corrupted stored archive import must fail CRC32 verification");
+    assert!(err_imp.contains("CRC32 mismatch"), "unexpected error: {err_imp}");
+    assert!(!lib.user_asset_dir(app_id, "pack").exists(), "corrupted import must leave zero published dirs");
+
+    // 2) Deflated (`method = 8`) ZIP whose decompressed bytes are valid & exact length but fail
+    //    central-directory CRC32 verification (corrupting a bit in a stored-block deflate stream
+    //    or CD CRC32 so raw-deflate inflation succeeds cleanly while CRC32 catches the corruption).
+    let deflate_payload = b"DEFLATED-GBA-ROM-PAYLOAD-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut deflated_zip = make_raw_zip(&[(b"game.gba", deflate_payload, 0x800, 8, 0o100644, None)]);
+    // Flip a bit in the central directory header's CRC32 field (offset +16 from PK\x01\x02).
+    let cd_sig = deflated_zip
+        .windows(4)
+        .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+        .expect("central directory header present");
+    deflated_zip[cd_sig + 16] ^= 0x01;
+    let deflated_path = tmp.0.join("corrupt-deflate.zip");
+    fs::write(&deflated_path, &deflated_zip).unwrap();
+
+    let err_def_rom =
+        local_assets::ensure_zip_rom_cached(&lib, app_id, "rom", &deflated_path, "game.gba", None)
+            .expect_err("corrupted deflated ROM entry must fail CRC32 verification");
+    assert!(err_def_rom.contains("CRC32 mismatch"), "unexpected error: {err_def_rom}");
+    assert!(
+        fs::read_dir(lib.rom_cache_dir(app_id)).map_or(true, |mut rd| rd.next().is_none()),
+        "corrupted deflated ROM extraction must leave zero files in rom-cache"
+    );
+
+    let err_def_imp = local_assets::import_archive(&lib, app_id, "pack", &deflated_path)
+        .expect_err("corrupted deflated archive import must fail CRC32 verification");
+    assert!(err_def_imp.contains("CRC32 mismatch"), "unexpected error: {err_def_imp}");
+    assert!(!lib.user_asset_dir(app_id, "pack").exists());
 }
