@@ -8852,7 +8852,7 @@ impl App {
                 for peer in &self.lan.status.peers {
                     let label = if peer.hostname.is_empty() { peer.ip.clone() } else { peer.hostname.clone() };
                     let mut detail = peer.ip.clone();
-                    if peer.is_host {
+                    if peer.is_gateway() {
                         detail.push_str(&format!(" · {}", t(T::LanHostTag)));
                     } else if let Some(rtt) = peer.rtt_ms {
                         detail.push_str(&format!(" · {rtt}ms"));
