@@ -750,8 +750,6 @@ pub enum DialogAction {
     PrintCancel(u32),
     /// Ends the session of the computer or browser with this id.
     RemoteDisconnect(String),
-    /// Confirmed explicit USB port mode transition (e.g. enabling 5V Host or V30 Device).
-    SetUsbPortMode { port_id: String, mode: crate::system::UsbPortMode },
     /// Install what an app asked for, in this request file.
     ConfirmInstall(PathBuf),
     /// Do not; the request goes.
@@ -6198,50 +6196,11 @@ impl App {
                 let Some(port) = port else { return };
                 if port.mode == *target
                     && port.error.is_none()
-                    && !(port.quiesce_wifi && *target == crate::system::UsbPortMode::Disabled)
+                    && !(port.shares_wifi() && *target == crate::system::UsbPortMode::Disabled)
                 {
                     return;
                 }
-                let l = self.lang();
-                let port_name = Self::usb_port_name(Some(&port.label), !port.is_switchable(), l);
-                if *target == crate::system::UsbPortMode::Host
-                    && port.mode == crate::system::UsbPortMode::Device
-                {
-                    let title = T::UsbConfirmHostTitle.fmt(l, &[port_name]);
-                    let buttons = vec![
-                        (self.t(T::Cancel).into(), DialogAction::Close),
-                        (
-                            self.t(T::UsbConfirmUnplugged).into(),
-                            DialogAction::SetUsbPortMode { port_id: port_id.clone(), mode: *target },
-                        ),
-                    ];
-                    self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
-                } else if *target == crate::system::UsbPortMode::Device && port.quiesce_wifi {
-                    let title = T::UsbConfirmV30DeviceTitle.fmt(l, &[port_name]);
-                    let buttons = vec![
-                        (self.t(T::Cancel).into(), DialogAction::Close),
-                        (
-                            self.t(T::UsbConfirmUnplugged).into(),
-                            DialogAction::SetUsbPortMode { port_id: port_id.clone(), mode: *target },
-                        ),
-                    ];
-                    self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
-                } else if *target == crate::system::UsbPortMode::Disabled
-                    && port.mode == crate::system::UsbPortMode::Device
-                    && port.quiesce_wifi
-                {
-                    let title = T::UsbConfirmV30DisabledTitle.fmt(l, &[port_name]);
-                    let buttons = vec![
-                        (self.t(T::Cancel).into(), DialogAction::Close),
-                        (
-                            self.t(T::UsbConfirmUnplugged).into(),
-                            DialogAction::SetUsbPortMode { port_id: port_id.clone(), mode: *target },
-                        ),
-                    ];
-                    self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
-                } else {
-                    self.start_usb_port_mode(port_id.clone(), *target);
-                }
+                self.start_usb_port_mode(port_id.clone(), *target);
             }
             ItemId::Ssh => {
                 self.ssh_switching = Some(!current);
@@ -6750,9 +6709,6 @@ impl App {
                                 self.toast(T::Failed.fmt(self.lang(), &[&error]));
                             }
                             self.revision += 1;
-                        }
-                        DialogAction::SetUsbPortMode { port_id, mode } => {
-                            self.start_usb_port_mode(port_id, mode);
                         }
                         DialogAction::ConfirmInstall(path) => {
                             // Read again: it is installed as it is now, and only while it still waits.
@@ -12266,7 +12222,7 @@ mod tests {
     }
 
     #[test]
-    fn usb_port_modes_ui_supports_v30_confirm_errors_wifi_decoupling_and_dual_port() {
+    fn usb_port_modes_ui_supports_direct_switching_errors_wifi_decoupling_and_dual_port() {
         use crate::system::{UsbDevice, UsbModeError, UsbPortMode, UsbPortState, WifiState};
 
         let prefix = test_prefix("usb-port-modes-ui");
@@ -12275,7 +12231,7 @@ mod tests {
         app.system = system;
         app.settings.language = Language::En;
 
-        // 1. R36S V30 (single port sharing Wi-Fi, requires quiesce confirm on Device).
+        // 1. R36S V30 (single port sharing Wi-Fi; explicit 3-mode switching is direct).
         let mut snap = crate::system::probe(prefix.clone());
         snap.usb_route = None;
         snap.usb.clear();
@@ -12315,12 +12271,9 @@ mod tests {
         );
         assert!(usb_items.contains(&device_radio));
 
-        // Selecting Device on V30 pops confirmation dialog before sending Request.
+        // Selecting Device switches directly without a confirmation dialog.
         app.activate(&device_radio);
-        assert!(requests.try_recv().is_err(), "V30 Device switch must await confirmation");
-        let dlg = app.dialog.take().expect("V30 device confirmation dialog");
-        assert_eq!(dlg.buttons.len(), 2);
-        app.dialog_action(dlg.buttons[1].1.clone());
+        assert!(app.dialog.is_none(), "explicit mode switch must not open a confirmation dialog");
         assert_eq!(
             requests.try_recv().ok(),
             Some(Request::SetUsbPortMode { port_id: "port-otg".into(), mode: UsbPortMode::Device }),
@@ -12386,16 +12339,15 @@ mod tests {
         app.activate(&Item::new(ItemId::WifiPower, app.t(T::Wifi), ItemValue::Toggle(false)));
         assert_eq!(requests.try_recv().ok(), Some(Request::WifiPower(true)));
 
-        // Switching Device -> Host requires 5V unplug confirmation modal.
+        // Switching Device -> Host sends request directly without confirmation modal;
+        // legacy base CableAttached error is still surfaced cleanly if returned.
         let host_radio = Item::new(
             ItemId::UsbPortMode("port-otg".into(), UsbPortMode::Host),
             app.t(T::UsbModeHost),
             ItemValue::Radio(false),
         );
         app.activate(&host_radio);
-        assert!(requests.try_recv().is_err(), "Device -> Host must confirm unplug before 5V");
-        let host_dlg = app.dialog.take().expect("5V host confirmation dialog");
-        app.dialog_action(host_dlg.buttons[1].1.clone());
+        assert!(app.dialog.is_none());
         assert_eq!(
             requests.try_recv().ok(),
             Some(Request::SetUsbPortMode { port_id: "port-otg".into(), mode: UsbPortMode::Host }),
@@ -12408,16 +12360,14 @@ mod tests {
         let cable_dlg = app.dialog.take().expect("cable_attached error dialog");
         assert_eq!(cable_dlg.title, app.t(T::UsbErrCableAttached));
 
-        // On V30, switching Device -> Disabled also asks to unplug so RTL8188EU enumerates cleanly.
+        // Switching Device -> Disabled also sends request directly without confirmation modal.
         let disabled_radio = Item::new(
             ItemId::UsbPortMode("port-otg".into(), UsbPortMode::Disabled),
             app.t(T::UsbModeDisabledWifi),
             ItemValue::Radio(false),
         );
         app.activate(&disabled_radio);
-        assert!(requests.try_recv().is_err(), "V30 Device -> Disabled must confirm unplug");
-        let v30_dis_dlg = app.dialog.take().expect("V30 disabled confirmation dialog");
-        app.dialog_action(v30_dis_dlg.buttons[1].1.clone());
+        assert!(app.dialog.is_none());
         assert_eq!(
             requests.try_recv().ok(),
             Some(Request::SetUsbPortMode { port_id: "port-otg".into(), mode: UsbPortMode::Disabled }),

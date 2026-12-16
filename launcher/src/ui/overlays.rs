@@ -99,7 +99,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             DialogAction::PrinterTestPage(_) => {
                 icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface })
             }
-            DialogAction::PrinterDefault(_) | DialogAction::SetUsbPortMode { .. } => {
+            DialogAction::PrinterDefault(_) => {
                 icons::check(p, icon_x, cy, 26.0, ic)
             }
             DialogAction::PrinterRemoveAsk(_)

@@ -1,4 +1,4 @@
-//! Userspace IP stack (`smoltcp`) bridging raw IP packets from `tun0` to
+//! Userspace IP stack (`smoltcp`) bridging raw IP packets from `tun-usb0` to
 //! multiplexed Gizlet USB relay frames (`TCP`, `UDP`, and `DNS`).
 //!
 //! Pure in-memory state machine with no OS TUN dependency, so full TCP/UDP/DNS
@@ -177,7 +177,7 @@ impl NetStack {
         id
     }
 
-    /// Processes one raw IP packet read from `tun0` and returns any outbound
+    /// Processes one raw IP packet read from `tun-usb0` and returns any outbound
     /// relay frames to send to the desktop.
     pub fn inject_ip_packet(&mut self, pkt: Vec<u8>) -> Vec<Frame> {
         let now = Instant::now();
