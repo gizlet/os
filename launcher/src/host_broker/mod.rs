@@ -239,6 +239,16 @@ pub trait Backend: Send + Sync {
     fn uninstall(&self, id: &str) -> Result<Vec<String>, Error>;
     /// `id` runs now.
     fn in_use(&self, id: &str) -> bool;
+    /// Keeps `id` from starting until the guard it gives is dropped, or says it runs: its saves are
+    /// about to change, and an app holding them would write its own back. On the device this is the
+    /// lock an install takes, which every process honours.
+    fn exclude_runs(&self, id: &str) -> Result<Option<std::fs::File>, Error> {
+        if self.in_use(id) {
+            Err(Error::new(code::BUSY, format!("{id} is running; quit it first")))
+        } else {
+            Ok(None)
+        }
+    }
     /// The installed package `id`'s size on disk.
     fn package_size(&self, id: &str) -> u64;
 }

@@ -239,10 +239,13 @@ impl App {
         match id {
             Some(id) => {
                 if let Some(package) = self.apps.iter().find(|app| app.id() == id).cloned() {
-                    if let Some(granted) = launcher_grants(&self.grants, &package, self.kids) {
-                        let (id, version) = (id.clone(), package.manifest.version.clone());
-                        self.change_grants(move |grants| grants.set_all(&id, &granted, &version));
-                    }
+                    // Decided on the grants as they are when written, which an install may have changed.
+                    let kids = self.kids;
+                    self.change_grants(move |grants| {
+                        if let Some(granted) = launcher_grants(grants, &package, kids) {
+                            grants.set_all(package.id(), &granted, &package.manifest.version);
+                        }
+                    });
                 }
                 self.launcher_chosen = true;
                 self.toast(T::HomeLauncherChosen.fmt(self.lang(), &[&self.app_name(&id)]));
@@ -274,12 +277,13 @@ impl App {
             settings.launcher = chosen;
             settings.save(&settings_path)?;
             if let Some(package) = package {
-                let path = Grants::path(&dir);
-                let mut grants = Grants::load(&path);
-                if let Some(granted) = launcher_grants(&grants, &package, kids) {
-                    grants.set_all(package.id(), &granted, &package.manifest.version);
-                    grants.save(&path)?;
-                }
+                Grants::update(&Grants::path(&dir), |grants| match launcher_grants(grants, &package, kids) {
+                    Some(granted) => {
+                        grants.set_all(package.id(), &granted, &package.manifest.version);
+                        true
+                    }
+                    None => false,
+                })?;
             }
             Ok(())
         });
@@ -414,15 +418,18 @@ impl App {
         }
     }
 
-    /// Changes the current profile's grants: here at once, and in its file off the UI thread, where
-    /// the file is read again first, so what an install, update or uninstall wrote there stays.
+    /// Changes the current profile's grants: here at once, and in its file off the UI thread, on
+    /// what the file holds then and under the lock every writer of it takes, so what an install,
+    /// update or uninstall wrote there stays.
     fn change_grants(&mut self, change: impl Fn(&mut Grants) + Send + 'static) {
         change(&mut self.grants);
         let path = Grants::path(self.library.profile());
         self.bg_writer.run_job(move || {
-            let mut grants = Grants::load(&path);
-            change(&mut grants);
-            grants.save(&path)
+            Grants::update(&path, |grants| {
+                change(grants);
+                true
+            })
+            .map(|_| ())
         });
     }
 

@@ -2,7 +2,7 @@
 //! Now Playing and controls, the Store's queue, sound, the backlight, gizlet-power, the removable
 //! volumes and the overlay that confirms.
 
-use super::{Backend, Ctx, Error, Volume};
+use super::{code, Backend, Ctx, Error, Volume};
 use crate::apps::{Kind, Library};
 use crate::handoff::{Paths, ReturnContext, Target};
 use crate::system_ui::proto::{Command, ControlLine};
@@ -179,12 +179,51 @@ fn output() -> &'static str {
     }
 }
 
-/// The Wi-Fi link's quality, 0–100, from `/proc/net/wireless`.
+/// The Wi-Fi link's signal, 0–100: the connected network's strength as iwd reports it, as the
+/// Launcher's status bar shows it, else the link quality in `/proc/net/wireless` (kernels with the
+/// wireless extensions; Gizlet OS's has none).
 fn wifi_signal(name: &str) -> Option<u8> {
+    if let Some(dbm) = iwd_signal_dbm() {
+        return Some(((dbm + 100) * 2).clamp(0, 100) as u8);
+    }
     let text = std::fs::read_to_string("/proc/net/wireless").ok()?;
     let line = text.lines().find(|l| l.trim_start().starts_with(&format!("{name}:")))?;
     let quality: f32 = line.split_whitespace().nth(2)?.trim_end_matches('.').parse().ok()?;
     Some(((quality / 70.0) * 100.0).round().clamp(0.0, 100.0) as u8)
+}
+
+/// The RSSI in dBm of the network iwd's connected station is on, over the system bus; none
+/// without iwd (never started for this), a connection or an answer within a second.
+fn iwd_signal_dbm() -> Option<i32> {
+    use crate::dbus::{Connection, Value, NO_AUTO_START};
+    const IWD: &str = "net.connman.iwd";
+    // Every read and write of the bus gives up after a second, the handshake's too.
+    let stream = std::os::unix::net::UnixStream::connect(crate::dbus::system_bus_socket_path()).ok()?;
+    let second = Some(std::time::Duration::from_secs(1));
+    stream.set_read_timeout(second).ok()?;
+    stream.set_write_timeout(second).ok()?;
+    let mut bus = Connection::from_stream(stream, false).ok()?;
+    let mut call = |path: &str, iface: &str, member: &str| -> Option<Vec<Value>> {
+        let serial = bus.send_call_with_flags(NO_AUTO_START, IWD, path, iface, member, Vec::new()).ok()?;
+        bus.wait_reply(serial, None).ok().map(|reply| reply.body)
+    };
+    let objects = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")?;
+    let (station, network) = objects.first()?.as_dict_entries()?.into_iter().find_map(|(path, ifaces)| {
+        let station = ifaces.dict_get("net.connman.iwd.Station")?;
+        (station.dict_get("State")?.as_str()? == "connected").then_some(())?;
+        let Value::ObjectPath(network) = station.dict_get("ConnectedNetwork")? else { return None };
+        let Value::ObjectPath(path) = path else { return None };
+        Some((path.clone(), network.clone()))
+    })?;
+    let networks = call(&station, "net.connman.iwd.Station", "GetOrderedNetworks")?;
+    let Value::Array(_, networks) = networks.first()? else { return None };
+    networks.iter().find_map(|entry| match entry {
+        Value::Struct(fields) => match fields.as_slice() {
+            [Value::ObjectPath(path), Value::Int16(rssi)] if *path == network => Some(i32::from(*rssi) / 100),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// Bluetooth devices connected now, from BlueZ's objects in sysfs: each connection has an `hci*:N` link.
@@ -464,6 +503,11 @@ impl Backend for Device {
 
     fn in_use(&self, id: &str) -> bool {
         self.library().in_use(id)
+    }
+
+    fn exclude_runs(&self, id: &str) -> Result<Option<std::fs::File>, Error> {
+        let library = self.library();
+        library.not_running(&library.apps_dir(), id).map(Some).map_err(|e| Error::new(code::BUSY, e))
     }
 
     fn package_size(&self, id: &str) -> u64 {

@@ -451,3 +451,21 @@ fn the_cli_reads_like_the_socket() {
         assert!(covered, "{method}");
     }
 }
+
+#[test]
+fn saves_stay_put_while_their_app_runs() {
+    let root = temp("busy-saves");
+    let saves = root.join("profile/apps").join(GAME);
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(saves.join("1.sav"), b"progress").unwrap();
+    let manager = ctx(&root, Mode::App, false, &[Permission::SavesManage]);
+    ok(call(&manager, &mock(&root), "saves.export", &json!({ "app_id": GAME, "dest_in_home": "b.zip" })));
+    // Running, as in the background, it would write its own saves back over what was restored.
+    let running = mock(&root).running(&[GAME]);
+    assert_eq!(code_of(call(&manager, &running, "saves.import", &json!({ "app_id": GAME, "src_in_home": "b.zip" }))), code::BUSY);
+    assert_eq!(code_of(call(&manager, &running, "saves.clear", &json!({ "app_id": GAME }))), code::BUSY);
+    assert_eq!(fs::read(saves.join("1.sav")).unwrap(), b"progress");
+    // Reading them stays open.
+    ok(call(&manager, &running, "saves.export", &json!({ "app_id": GAME, "dest_in_home": "c.zip" })));
+    let _ = fs::remove_dir_all(root);
+}

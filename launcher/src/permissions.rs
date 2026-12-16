@@ -221,6 +221,20 @@ impl Grants {
         write_private(path, &bytes)
     }
 
+    /// Changes the grants in `path` as `change` says, and saves them when it says it changed
+    /// anything (which it returns). Every writer of the file does so under one lock beside it
+    /// ([`LOCK`]), so the Launcher, installs and uninstalls, each in a process of its own, never
+    /// write back what another just changed.
+    pub fn update(path: &Path, change: impl FnOnce(&mut Grants) -> bool) -> io::Result<bool> {
+        let _lock = lock(path)?;
+        let mut grants = Grants::load(path);
+        let changed = change(&mut grants);
+        if changed {
+            grants.save(path)?;
+        }
+        Ok(changed)
+    }
+
     pub fn get(&self, id: &str) -> Option<&Grant> {
         self.apps.get(id)
     }
@@ -285,6 +299,21 @@ impl Grants {
     }
 }
 
+/// The lock every change of a profile's grants holds, beside them: the grants file itself is
+/// replaced whole by each save, so it cannot be the lock.
+pub const LOCK: &str = "permissions.lock";
+
+/// Holds the lock beside the grants in `path` until dropped, waiting while another writer has it.
+fn lock(path: &Path) -> io::Result<std::fs::File> {
+    let lock = path.with_file_name(LOCK);
+    if let Some(dir) = lock.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(&lock)?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Every profile's folder under the data root `prefix`.
 fn profile_dirs(prefix: &Path) -> Vec<PathBuf> {
     crate::profiles::Profiles::new(prefix.to_path_buf()).list().into_iter().map(|p| prefix.join("profiles").join(p.id)).collect()
@@ -297,11 +326,8 @@ pub fn reconcile_everywhere(prefix: &Path, manifest: &crate::apps::Manifest) {
         if !path.is_file() {
             continue;
         }
-        let mut grants = Grants::load(&path);
-        if grants.reconcile(&manifest.id, &manifest.permissions) {
-            if let Err(error) = grants.save(&path) {
-                eprintln!("gizlet: cannot update {}: {error}", path.display());
-            }
+        if let Err(error) = Grants::update(&path, |grants| grants.reconcile(&manifest.id, &manifest.permissions)) {
+            eprintln!("gizlet: cannot update {}: {error}", path.display());
         }
     }
 }
@@ -311,11 +337,8 @@ pub fn forget_everywhere(prefix: &Path, id: &str) {
     for dir in profile_dirs(prefix) {
         let path = Grants::path(&dir);
         if path.is_file() {
-            let mut grants = Grants::load(&path);
-            if grants.forget(id) {
-                if let Err(error) = grants.save(&path) {
-                    eprintln!("gizlet: cannot update {}: {error}", path.display());
-                }
+            if let Err(error) = Grants::update(&path, |grants| grants.forget(id)) {
+                eprintln!("gizlet: cannot update {}: {error}", path.display());
             }
         }
         let settings_path = crate::settings::settings_path(&dir);
@@ -550,5 +573,38 @@ mod tests {
             assert_eq!(settings.launcher.as_deref(), launcher);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_change_is_made_under_the_lock_and_saved_only_when_it_changed_something() {
+        let dir = std::env::temp_dir().join(format!("gizlet-grants-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = Grants::path(&dir);
+        assert!(!Grants::update(&path, |_| false).unwrap());
+        assert!(!path.exists(), "nothing changed, nothing written");
+        let granted = Grants::update(&path, |grants| {
+            grants.set("io.gizlet.hall", AppsRead, true, "1.0.0");
+            true
+        });
+        assert!(granted.unwrap());
+        assert!(Grants::load(&path).granted("io.gizlet.hall").contains(&AppsRead));
+        // An uninstall in another process waits while the Launcher holds the lock, then works on what
+        // the Launcher wrote, so neither writes back what the other just changed.
+        let held = lock(&path).unwrap();
+        let uninstall = {
+            let path = path.clone();
+            std::thread::spawn(move || Grants::update(&path, |grants| grants.forget("io.gizlet.hall")).unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!uninstall.is_finished(), "it waits for the lock");
+        let mut grants = Grants::load(&path);
+        grants.set("io.gizlet.player", StatusRead, true, "2.0.0");
+        grants.save(&path).unwrap();
+        drop(held);
+        assert!(uninstall.join().unwrap());
+        let after = Grants::load(&path);
+        assert!(after.get("io.gizlet.hall").is_none());
+        assert!(after.granted("io.gizlet.player").contains(&StatusRead), "the Launcher's change stays");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

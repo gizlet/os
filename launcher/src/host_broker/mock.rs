@@ -53,6 +53,8 @@ pub struct Mock {
     home: PathBuf,
     saves: PathBuf,
     decline: bool,
+    /// Apps that run now.
+    running: BTreeSet<String>,
     /// Where handoffs are written as well, so the proxy's watch sees them as on the device.
     paths: Option<crate::handoff::Paths>,
     started: Instant,
@@ -78,6 +80,7 @@ impl Mock {
             home,
             saves,
             decline: false,
+            running: BTreeSet::new(),
             paths: None,
             started: Instant::now(),
             state: Mutex::new(MockState { volume: 60, brightness: 70, playing: true, ..MockState::default() }),
@@ -87,6 +90,12 @@ impl Mock {
     /// Confirmations are answered no.
     pub fn declining(mut self) -> Mock {
         self.decline = true;
+        self
+    }
+
+    /// These apps run, as in the background.
+    pub fn running(mut self, ids: &[&str]) -> Mock {
+        self.running = ids.iter().map(|id| id.to_string()).collect();
         self
     }
 
@@ -269,8 +278,8 @@ impl Backend for Mock {
         Ok(Vec::new())
     }
 
-    fn in_use(&self, _id: &str) -> bool {
-        false
+    fn in_use(&self, id: &str) -> bool {
+        self.running.contains(id)
     }
 
     fn package_size(&self, _id: &str) -> u64 {

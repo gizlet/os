@@ -239,8 +239,15 @@ fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &str, depth: usize) -> i
 
 /// A name for work in progress in a folder, unique to this process and call; `ls` hides it.
 fn temp_name(what: &str) -> String {
+    format!(".gizlet-{what}-{}{}", unique(), rfs::PART_SUFFIX)
+}
+
+/// A name part no other call gets: this process's ID, a count, and the time, so neither another
+/// request nor what a process with the same ID left behind before a restart can share it.
+fn unique() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(".gizlet-{what}-{}-{}{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed), rfs::PART_SUFFIX)
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    format!("{}-{}-{nanos:x}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Renames `old` in the folder `from` to `new` in the folder `to`.
@@ -511,8 +518,9 @@ fn home_parent<'a>(start: &Start, parts: &'a [String]) -> Result<(OwnedFd, &'a s
     Ok((dir, name.as_str()))
 }
 
-/// Held while saves are read whole, replaced or cleared: the socket's connections run at once, and
-/// one restore must not unpack into, or swap out, what another is working on.
+/// Held while saves are read whole, replaced or cleared by this process's connections, which run at
+/// once. A restore or clear also keeps the app itself, and every other process, away from the saves
+/// it changes ([`Backend::exclude_runs`]).
 static SAVES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -708,6 +716,8 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
         return Err(Error::new(code::TOO_LARGE, "the backup unpacks to more than 4 GiB"));
     }
     let (path, uid) = backend.saves(ctx, id)?;
+    // Not while the app runs, nor may it start until this is done: it would write its old saves back.
+    let _runs = backend.exclude_runs(id)?;
     let parent = path.parent().ok_or_else(|| Error::new(code::INTERNAL, "saves without a parent"))?.to_path_buf();
     let start = Start::open(&parent)?;
     if space(start.fd.as_raw_fd()).is_some_and(|s| s.free < total) {
@@ -776,6 +786,7 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
 pub fn saves_clear(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<Value, Error> {
     let _saves = saves_lock();
     let (start, dir, _, _) = saves_dir(ctx, backend, id)?;
+    let _runs = backend.exclude_runs(id)?;
     let (bytes, _, _) = tree_size(dir.as_raw_fd(), start.dev, 0).map_err(|e| io_error(e, id))?;
     confirmed(backend.confirm(ctx, request(ctx, backend, Action::ClearSaves, id, "", bytes)))?;
     for name in rfs::names_raw(dir.as_raw_fd()).map_err(|e| io_error(e, id))? {
@@ -804,12 +815,12 @@ pub fn install_local(ctx: &Ctx, backend: &dyn Backend, source: Source<'_>, path:
     let (mut file, stat) = start.file(&parts)?;
     let staging = backend.staging();
     std::fs::create_dir_all(&staging).map_err(|e| Error::io(format!("{}: {e}", staging.display())))?;
-    let copy = staging.join(format!("install-{}-{}.gzl", std::process::id(), stat.ino));
-    let copied = (|| {
-        let mut out = std::fs::File::options().write(true).create_new(true).open(&copy)?;
-        io::copy(&mut file, &mut out)?;
-        out.sync_all()
-    })();
+    // A copy of this request's own: another one, of the same package or not, never shares it, and
+    // what this request removes below is only what it made.
+    let copy = staging.join(format!("install-{}.gzl", unique()));
+    let mut out = std::fs::File::options().write(true).create_new(true).open(&copy).map_err(|e| io_error(e, path))?;
+    let copied = io::copy(&mut file, &mut out).and_then(|_| out.sync_all());
+    drop(out);
     let result = copied.map_err(|e| io_error(e, path)).and_then(|()| {
         let manifest = crate::apps::package_manifest(&copy).map_err(Error::invalid)?;
         if manifest.kind() != crate::apps::Kind::App {
