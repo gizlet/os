@@ -1201,15 +1201,17 @@ pub fn import_archive(
 
     let canonical = validate_manual_path(archive_path, AssetKind::File)?;
     let dest_dir = library.user_asset_dir(app_id, slot_name);
+    #[cfg(unix)]
+    {
+        zip_inspect::open_verified_dir_chain(
+            &library.device_dir(),
+            &[("user-assets", 0o711), (app_id, 0o711)],
+            true,
+        )?;
+    }
+    #[cfg(not(unix))]
     if let Some(app_parent) = dest_dir.parent() {
         fs::create_dir_all(app_parent).map_err(|e| format!("{}: {e}", app_parent.display()))?;
-        #[cfg(unix)]
-        {
-            if crate::accounts::is_root() {
-                let _ = std::os::unix::fs::lchown(app_parent, Some(0), Some(0));
-            }
-            let _ = crate::accounts::set_mode(app_parent, 0o711);
-        }
     }
     let (files, bytes) = zip_inspect::unpack_user_archive(&canonical, &dest_dir)?;
 
@@ -2079,14 +2081,45 @@ pub fn cleanup_service_overlay_view(app_id: &str) -> Result<(), String> {
     }
 }
 
+/// Creates `view_dir` (e.g. `/run/gizlet-app-view/<id>`) and every missing ancestor directory
+/// with explicit `0755` permissions so unprivileged app UIDs can traverse them even when root's
+/// CLI runs under `umask 077`.
+pub fn prepare_overlay_view_dir(view_dir: &Path) -> Result<(), String> {
+    crate::accounts::create_traversable_parents(view_dir)
+        .map_err(|e| format!("{}: {e}", view_dir.display()))?;
+    match fs::symlink_metadata(view_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("overlay view {} is a symlink", view_dir.display()));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!("overlay view {} is not a directory", view_dir.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match fs::create_dir(view_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", view_dir.display())),
+            }
+        }
+        Err(e) => return Err(format!("{}: {e}", view_dir.display())),
+    }
+    #[cfg(unix)]
+    if crate::accounts::is_root() {
+        let _ = std::os::unix::fs::lchown(view_dir, Some(0), Some(0));
+    }
+    crate::accounts::set_mode(view_dir, 0o755).map_err(|e| format!("{}: {e}", view_dir.display()))?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn mount_overlay_ro(pkg_dir: &Path, lower: &Path, view_dir: &Path) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
     validate_mount_source(lower, AssetKind::Dir)?;
-    fs::create_dir_all(view_dir).map_err(|e| format!("{}: {e}", view_dir.display()))?;
-    let _ = crate::accounts::set_mode(view_dir, 0o755);
+    prepare_overlay_view_dir(view_dir)?;
     let opts = format!(
         "lowerdir={}:{}",
         escape_overlay_path(pkg_dir),
@@ -2135,18 +2168,39 @@ pub(crate) fn validate_mount_source(path: &Path, kind: AssetKind) -> Result<(), 
     }
 }
 
-#[cfg(target_os = "linux")]
-fn ensure_bind_target(target: &Path, kind: AssetKind) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
+/// Ensures bind-mount target `target` (and every missing ancestor directory) exists with
+/// explicit traversable/readable modes (`0755` for directories, `0644` for placeholder files)
+/// even when invoked as root under `umask 077`.
+pub fn ensure_bind_target(target: &Path, kind: AssetKind) -> Result<(), String> {
+    crate::accounts::create_traversable_parents(target)
+        .map_err(|e| format!("{}: {e}", target.display()))?;
     if let Ok(meta) = fs::symlink_metadata(target) {
         if meta.file_type().is_symlink() {
             return Err(format!("mount target {} is a symlink", target.display()));
         }
         match kind {
-            AssetKind::Dir if meta.file_type().is_dir() => return Ok(()),
-            AssetKind::File if meta.file_type().is_file() => return Ok(()),
+            AssetKind::Dir if meta.file_type().is_dir() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o055 != 0o055 {
+                        crate::accounts::set_mode(target, 0o755)
+                            .map_err(|e| format!("{}: {e}", target.display()))?;
+                    }
+                }
+                return Ok(());
+            }
+            AssetKind::File if meta.file_type().is_file() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o044 != 0o044 {
+                        crate::accounts::set_mode(target, 0o644)
+                            .map_err(|e| format!("{}: {e}", target.display()))?;
+                    }
+                }
+                return Ok(());
+            }
             _ => {
                 return Err(format!(
                     "mount target {} exists with incompatible file type",
@@ -2157,8 +2211,17 @@ fn ensure_bind_target(target: &Path, kind: AssetKind) -> Result<(), String> {
     }
     match kind {
         AssetKind::Dir => {
-            fs::create_dir_all(target).map_err(|e| format!("{}: {e}", target.display()))?;
-            let _ = crate::accounts::set_mode(target, 0o755);
+            match fs::create_dir(target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", target.display())),
+            }
+            #[cfg(unix)]
+            if crate::accounts::is_root() {
+                let _ = std::os::unix::fs::lchown(target, Some(0), Some(0));
+            }
+            crate::accounts::set_mode(target, 0o755)
+                .map_err(|e| format!("{}: {e}", target.display()))?;
         }
         AssetKind::File => {
             fs::OpenOptions::new()
@@ -2167,7 +2230,12 @@ fn ensure_bind_target(target: &Path, kind: AssetKind) -> Result<(), String> {
                 .truncate(false)
                 .open(target)
                 .map_err(|e| format!("{}: {e}", target.display()))?;
-            let _ = crate::accounts::set_mode(target, 0o644);
+            #[cfg(unix)]
+            if crate::accounts::is_root() {
+                let _ = std::os::unix::fs::lchown(target, Some(0), Some(0));
+            }
+            crate::accounts::set_mode(target, 0o644)
+                .map_err(|e| format!("{}: {e}", target.display()))?;
         }
     }
     Ok(())

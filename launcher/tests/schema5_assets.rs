@@ -1861,3 +1861,197 @@ fn shared_uuid_bind_mounts_preserve_mount_root_and_never_cross_relocate() {
         Some(PathBuf::from("/media/tf2-slot2/roms/game.gba"))
     );
 }
+
+// ── Test 14 [P1]: umask 077 safe mount targets, overlay views, and caches ────
+
+#[cfg(unix)]
+#[test]
+fn umask_077_keeps_mount_targets_overlay_view_and_caches_traversable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct UmaskGuard(libc::mode_t);
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::umask(self.0);
+            }
+        }
+    }
+
+    let tmp = TempDir::new("umask-077");
+    let prefix = tmp.0.join("data");
+    let lib = Library::new(prefix.clone());
+    let app_id = "io.gizlet.umask-test";
+
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": app_id, "name": "Umask Test",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [
+            { "name": "rom", "kind": "file", "mount": "rom/sub/game.gba", "download": false, "required": true },
+            { "name": "pack", "kind": "dir", "mount": "data/sub/pack", "download": false, "required": false }
+        ]
+    }));
+    let gzl_path = tmp.0.join("umask.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    let pkg = lib.install(&gzl_path).unwrap();
+
+    let rom_zip = tmp.0.join("game.zip");
+    fs::write(&rom_zip, make_raw_zip(&[(b"game.gba", b"UMASK-ROM", 0x800, 8, 0o100644, None)])).unwrap();
+    let import_zip = tmp.0.join("pack.zip");
+    fs::write(&import_zip, make_raw_zip(&[(b"nested/file.dat", b"PACK-DATA", 0x800, 8, 0o100644, None)])).unwrap();
+
+    let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+
+    let _guard = UmaskGuard(unsafe { libc::umask(0o077) });
+
+    // 1) File bind mount target + newly created ancestors under `<pkg_dir>`: dirs 0755, file 0644.
+    let file_target = pkg.dir.join("rom/sub/game.gba");
+    local_assets::ensure_bind_target(&file_target, AssetKind::File).unwrap();
+    assert_eq!(mode(&pkg.dir.join("rom")), 0o755);
+    assert_eq!(mode(&pkg.dir.join("rom/sub")), 0o755);
+    assert_eq!(mode(&file_target), 0o644);
+
+    // 2) Dir bind mount target + newly created ancestors under `<pkg_dir>`: all dirs 0755.
+    let dir_target = pkg.dir.join("data/sub/pack");
+    local_assets::ensure_bind_target(&dir_target, AssetKind::Dir).unwrap();
+    assert_eq!(mode(&pkg.dir.join("data")), 0o755);
+    assert_eq!(mode(&pkg.dir.join("data/sub")), 0o755);
+    assert_eq!(mode(&dir_target), 0o755);
+
+    // 3) Overlay view root + app view dir (mirrors `/run/gizlet-app-view/<id>`): all dirs 0755.
+    let view_dir = tmp.0.join("run/gizlet-app-view").join(app_id);
+    local_assets::prepare_overlay_view_dir(&view_dir).unwrap();
+    assert_eq!(mode(&tmp.0.join("run")), 0o755);
+    assert_eq!(mode(&tmp.0.join("run/gizlet-app-view")), 0o755);
+    assert_eq!(mode(&view_dir), 0o755);
+
+    // 4) `.zip` ROM cache under `device/rom-cache/<id>/`: root 0711, app dir 0755, ROM file 0644.
+    let cached_rom = local_assets::ensure_zip_rom_cached(&lib, app_id, "rom", &rom_zip, "game.gba", None).unwrap();
+    assert_eq!(mode(&lib.rom_cache_root()), 0o711);
+    assert_eq!(mode(&lib.rom_cache_dir(app_id)), 0o755);
+    assert_eq!(mode(&cached_rom), 0o644);
+
+    // 5) Imported archive under `device/user-assets/<id>/<slot>/`: roots 0711, unpacked dirs 0755, files 0644.
+    let (binding, _, _) = local_assets::import_archive(&lib, app_id, "pack", &import_zip).unwrap();
+    let unpacked = PathBuf::from(&binding.path);
+    assert_eq!(mode(&lib.user_assets_dir()), 0o711);
+    assert_eq!(mode(unpacked.parent().unwrap()), 0o711);
+    assert_eq!(mode(&unpacked), 0o755);
+    assert_eq!(mode(&unpacked.join("nested")), 0o755);
+    assert_eq!(mode(&unpacked.join("nested/file.dat")), 0o644);
+}
+
+// ── Test 15 [P2]: Crash-recoverable optional DLC publication ─────────────────
+
+#[test]
+fn interrupted_optional_dlc_publication_is_recovered_cleanly() {
+    let tmp = TempDir::new("dlc-crash-recovery");
+    let prefix = tmp.0.join("data");
+    let lib = Library::new(prefix.clone());
+    let app_id = "io.gizlet.dlc-recover";
+
+    let base_gzla = make_gzla(app_id, "base", "data", &[("world.pak", b"BASE-WORLD")]);
+    let voice_gzla = make_gzla(
+        app_id,
+        "zh-voice",
+        "voice/zh",
+        &[("clip1.ogg", b"VOICE-1"), ("sub/clip2.ogg", b"VOICE-2")],
+    );
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": app_id, "name": "DLC Recover",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [
+            {
+                "name": "base", "kind": "dir", "mount": "data",
+                "download": true, "required": true,
+                "size": base_gzla.len(), "sha256": sha256_hex(&base_gzla)
+            },
+            {
+                "name": "zh-voice", "kind": "dir", "mount": "voice/zh",
+                "download": true, "required": false,
+                "size": voice_gzla.len(), "sha256": sha256_hex(&voice_gzla)
+            }
+        ]
+    }));
+    let gzl_path = tmp.0.join("app.gzl");
+    let base_path = tmp.0.join(apps::asset_file(app_id, "base"));
+    let voice_path = tmp.0.join(apps::asset_file(app_id, "zh-voice"));
+    fs::write(&gzl_path, &gzl).unwrap();
+    fs::write(&base_path, &base_gzla).unwrap();
+    fs::write(&voice_path, &voice_gzla).unwrap();
+
+    let pkg = lib
+        .install_with_assets(
+            &gzl_path,
+            &[apps::AssetInput {
+                name: "base".into(),
+                mount: "data".into(),
+                size: base_gzla.len() as u64,
+                sha256: sha256_hex(&base_gzla),
+                source: apps::AssetSource::File(base_path),
+            }],
+        )
+        .unwrap();
+    fs::create_dir_all(lib.saves(app_id)).unwrap();
+    fs::write(lib.saves(app_id).join("save.dat"), b"MY-SAVE").unwrap();
+
+    // 1) Simulate power loss mid-move during fresh optional DLC install:
+    //    `.pending` journal + partial files in `<pkg_dir>` + leftover `.install-asset-*` stage.
+    let meta_dir = pkg.dir.join(".gizlet/assets");
+    fs::create_dir_all(pkg.dir.join("voice/zh/sub")).unwrap();
+    fs::write(pkg.dir.join("voice/zh/clip1.ogg"), b"VOICE-1").unwrap();
+    let pending_sums = format!(
+        "{}  clip1.ogg\n{}  sub/clip2.ogg\n",
+        sha256_hex(b"VOICE-1"),
+        sha256_hex(b"VOICE-2")
+    );
+    fs::write(meta_dir.join("zh-voice.CHECKSUMS.pending"), &pending_sums).unwrap();
+    fs::write(meta_dir.join("zh-voice.DIRS.pending"), "sub\n").unwrap();
+    let leftover_stage = lib.apps_dir().join(format!(".install-asset-{app_id}-zh-voice-99999"));
+    fs::create_dir_all(&leftover_stage).unwrap();
+    fs::write(leftover_stage.join("leftover"), b"x").unwrap();
+
+    // Trigger recovery (via `lib.get(app_id)` / `lib.scan()`): orphans & pending markers vanish!
+    let recovered = lib.get(app_id).unwrap();
+    assert!(!lib.is_hosted_asset_installed(&recovered, "zh-voice"));
+    assert!(!pkg.dir.join("voice/zh/clip1.ogg").exists(), "partially moved DLC file must be cleaned up");
+    assert!(!pkg.dir.join("voice/zh/sub").exists(), "empty pending subdir must be pruned");
+    assert!(!pkg.dir.join("voice").exists(), "empty mount ancestor must be pruned");
+    assert!(!meta_dir.join("zh-voice.CHECKSUMS.pending").exists());
+    assert!(!meta_dir.join("zh-voice.DIRS.pending").exists());
+    assert!(!leftover_stage.exists());
+    // Base package, required asset, and saves are 100% untouched.
+    assert!(pkg.dir.join("bin/run").is_file());
+    assert_eq!(fs::read(pkg.dir.join("data/world.pak")).unwrap(), b"BASE-WORLD");
+    assert_eq!(fs::read(lib.saves(app_id).join("save.dat")).unwrap(), b"MY-SAVE");
+
+    // 2) Clean install afterwards commits atomically with zero `.pending` files remaining.
+    lib.install_asset_pack(app_id, "zh-voice", &voice_path).unwrap();
+    assert!(lib.is_hosted_asset_installed(&recovered, "zh-voice"));
+    assert!(!meta_dir.join("zh-voice.CHECKSUMS.pending").exists());
+    assert!(!meta_dir.join("zh-voice.DIRS.pending").exists());
+    assert_eq!(fs::read(pkg.dir.join("voice/zh/sub/clip2.ogg")).unwrap(), b"VOICE-2");
+
+    // 3) Simulate power loss mid-replacement of an already-installed optional DLC:
+    //    both committed `.CHECKSUMS` and `.CHECKSUMS.pending` exist -> cleanly rolls back optional DLC.
+    fs::write(pkg.dir.join("voice/zh/new_extra.ogg"), b"PARTIAL-V2").unwrap();
+    let v2_pending_sums = format!(
+        "{}  clip1.ogg\n{}  new_extra.ogg\n",
+        sha256_hex(b"VOICE-1"),
+        sha256_hex(b"PARTIAL-V2")
+    );
+    fs::write(meta_dir.join("zh-voice.CHECKSUMS.pending"), &v2_pending_sums).unwrap();
+    fs::write(meta_dir.join("zh-voice.DIRS.pending"), "").unwrap();
+
+    let after_replace_crash = lib.get(app_id).unwrap();
+    assert!(!lib.is_hosted_asset_installed(&after_replace_crash, "zh-voice"));
+    assert!(!pkg.dir.join("voice/zh/new_extra.ogg").exists());
+    assert!(!pkg.dir.join("voice/zh/clip1.ogg").exists());
+    assert!(!pkg.dir.join("voice/zh/sub/clip2.ogg").exists());
+    assert!(!pkg.dir.join("voice").exists());
+    assert!(pkg.dir.join("bin/run").is_file());
+    assert_eq!(fs::read(pkg.dir.join("data/world.pak")).unwrap(), b"BASE-WORLD");
+    assert_eq!(fs::read(lib.saves(app_id).join("save.dat")).unwrap(), b"MY-SAVE");
+}

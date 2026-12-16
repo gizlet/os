@@ -1955,61 +1955,77 @@ impl Library {
             .inspect_err(|_| {
                 let _ = fs::remove_dir_all(&stage);
             })?;
-
-        let mut dst_made = BTreeSet::new();
-        for dir_rel in &new_dirs {
-            let dst = pkg.dir.join(dir_rel);
-            if let Err(e) = package_dir(&pkg.dir, &dst, &mut dst_made) {
+        let sums_bytes = fs::read(stage.join(".gizlet/assets").join(format!("{name}.{CHECKSUMS}")))
+            .inspect_err(|_| {
                 let _ = fs::remove_dir_all(&stage);
-                return Err(format!("{}: {e}", dst.display()));
-            }
-        }
-        for file_rel in &new_files {
-            let src = stage.join(file_rel);
-            let dst = pkg.dir.join(file_rel);
-            if let Some(parent) = dst.parent() {
-                if let Err(e) = package_dir(&pkg.dir, parent, &mut dst_made) {
-                    let _ = fs::remove_dir_all(&stage);
-                    return Err(format!("{}: {e}", parent.display()));
-                }
-            }
-            if fs::rename(&src, &dst).is_err() {
-                let exec = fs::symlink_metadata(&src)
-                    .ok()
-                    .map(|_m| {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            _m.permissions().mode() & 0o111 != 0
-                        }
-                        #[cfg(not(unix))]
-                        false
-                    })
-                    .unwrap_or(false);
-                if let Err(e) = link_or_copy(&src, &dst, exec) {
-                    let _ = fs::remove_dir_all(&stage);
-                    return Err(format!("cannot install {}: {e}", dst.display()));
-                }
-            }
-        }
+            })
+            .map_err(|e| format!("cannot read staged checksums: {e}"))?;
+        let dirs_bytes = fs::read(stage.join(".gizlet/assets").join(format!("{name}.{ASSET_DIRS}")))
+            .unwrap_or_default();
 
-        // Publish `.gizlet/assets/<name>.CHECKSUMS` and `.DIRS` atomically.
+        // Persist a durable `.pending` journal BEFORE mutating `<pkg_dir>` so a crash or power
+        // loss mid-move is cleanly rolled back on the next `recover()` without leaving orphans.
+        let mut dst_made = BTreeSet::new();
         let meta_dir = pkg.dir.join(".gizlet/assets");
         if let Err(e) = package_dir(&pkg.dir, &meta_dir, &mut dst_made) {
             let _ = fs::remove_dir_all(&stage);
             return Err(format!("{}: {e}", meta_dir.display()));
         }
-        let sums_bytes = fs::read(stage.join(".gizlet/assets").join(format!("{name}.{CHECKSUMS}")))
-            .map_err(|e| format!("cannot read staged checksums: {e}"))?;
-        let dirs_bytes = fs::read(stage.join(".gizlet/assets").join(format!("{name}.{ASSET_DIRS}")))
-            .unwrap_or_default();
-        let sums_dst = meta_dir.join(format!("{name}.{CHECKSUMS}"));
-        let dirs_dst = meta_dir.join(format!("{name}.{ASSET_DIRS}"));
-        crate::write_atomic(&sums_dst, &sums_bytes).map_err(|e| format!("{}: {e}", sums_dst.display()))?;
-        let _ = crate::accounts::set_mode(&sums_dst, 0o644);
-        crate::write_atomic(&dirs_dst, &dirs_bytes).map_err(|e| format!("{}: {e}", dirs_dst.display()))?;
-        let _ = crate::accounts::set_mode(&dirs_dst, 0o644);
+        let sums_pending = meta_dir.join(format!("{name}.{CHECKSUMS}.pending"));
+        let dirs_pending = meta_dir.join(format!("{name}.{ASSET_DIRS}.pending"));
+        if let Err(e) = crate::write_atomic(&dirs_pending, &dirs_bytes)
+            .and_then(|()| crate::accounts::set_mode(&dirs_pending, 0o644))
+            .and_then(|()| crate::write_atomic(&sums_pending, &sums_bytes))
+            .and_then(|()| crate::accounts::set_mode(&sums_pending, 0o644))
+        {
+            let _ = fs::remove_file(&sums_pending);
+            let _ = fs::remove_file(&dirs_pending);
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("cannot write pending DLC journal for {name}: {e}"));
+        }
+
+        let publish_res = (|| -> Result<(), String> {
+            for dir_rel in &new_dirs {
+                let dst = pkg.dir.join(dir_rel);
+                package_dir(&pkg.dir, &dst, &mut dst_made).map_err(|e| format!("{}: {e}", dst.display()))?;
+            }
+            for file_rel in &new_files {
+                let src = stage.join(file_rel);
+                let dst = pkg.dir.join(file_rel);
+                if let Some(parent) = dst.parent() {
+                    package_dir(&pkg.dir, parent, &mut dst_made).map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                if fs::rename(&src, &dst).is_err() {
+                    let exec = fs::symlink_metadata(&src)
+                        .ok()
+                        .map(|_m| {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                _m.permissions().mode() & 0o111 != 0
+                            }
+                            #[cfg(not(unix))]
+                            false
+                        })
+                        .unwrap_or(false);
+                    link_or_copy(&src, &dst, exec).map_err(|e| format!("cannot install {}: {e}", dst.display()))?;
+                }
+            }
+            // Atomically commit `.DIRS` then `.CHECKSUMS` (the final rename is the commit point).
+            let sums_dst = meta_dir.join(format!("{name}.{CHECKSUMS}"));
+            let dirs_dst = meta_dir.join(format!("{name}.{ASSET_DIRS}"));
+            fs::rename(&dirs_pending, &dirs_dst).map_err(|e| format!("{}: {e}", dirs_dst.display()))?;
+            let _ = crate::sync_dir(&meta_dir);
+            fs::rename(&sums_pending, &sums_dst).map_err(|e| format!("{}: {e}", sums_dst.display()))?;
+            let _ = crate::sync_dir(&meta_dir);
+            Ok(())
+        })();
+
         let _ = fs::remove_dir_all(&stage);
+        if let Err(err) = publish_res {
+            self.recover_pending_assets_in(&pkg.dir);
+            return Err(err);
+        }
 
         // Remove stale files from a previous copy of this same slot (if any).
         if let Some((old_files, old_dirs, _)) = old_files_and_dirs {
@@ -2188,7 +2204,166 @@ impl Library {
                 }
             }
         }
+        self.recover_pending_assets();
         self.sweep_services();
+    }
+
+    /// Rolls back any interrupted optional DLC publication (`.gizlet/assets/<name>.CHECKSUMS.pending`)
+    /// across installed apps and services without disturbing running packages, base files, or saves.
+    fn recover_pending_assets(&self) {
+        for root in [self.apps_dir(), self.services_dir()] {
+            let Ok(entries) = fs::read_dir(&root) else { continue };
+            for e in entries.flatten() {
+                let id = e.file_name().to_string_lossy().into_owned();
+                if !is_valid_id(&id) {
+                    continue;
+                }
+                let pkg_dir = e.path();
+                let meta_dir = pkg_dir.join(".gizlet/assets");
+                let has_pending = fs::read_dir(&meta_dir).is_ok_and(|rd| {
+                    rd.flatten().any(|f| {
+                        f.file_name()
+                            .to_string_lossy()
+                            .ends_with(".pending")
+                    })
+                });
+                if !has_pending {
+                    continue;
+                }
+                let Ok(_not_running) = self.not_running(&root, &id) else { continue };
+                self.recover_pending_assets_in(&pkg_dir);
+            }
+        }
+    }
+
+    fn recover_pending_assets_in(&self, pkg_dir: &Path) {
+        let meta_dir = pkg_dir.join(".gizlet/assets");
+        let Ok(entries) = fs::read_dir(&meta_dir) else { return };
+        let mut pending_slots: BTreeSet<String> = BTreeSet::new();
+        let mut orphan_dirs_pending: Vec<PathBuf> = Vec::new();
+        let sums_suffix = format!(".{CHECKSUMS}.pending");
+        let dirs_suffix = format!(".{ASSET_DIRS}.pending");
+        for e in entries.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if let Some(slot) = fname.strip_suffix(&sums_suffix) {
+                if is_valid_asset_name(slot) {
+                    pending_slots.insert(slot.to_string());
+                }
+            } else if fname.ends_with(&dirs_suffix) {
+                orphan_dirs_pending.push(e.path());
+            }
+        }
+        if pending_slots.is_empty() {
+            for p in orphan_dirs_pending {
+                let _ = fs::remove_file(p);
+            }
+            return;
+        }
+
+        let Ok(pkg) = self.load(pkg_dir) else { return };
+
+        // Base package files from `CHECKSUMS` are ALWAYS protected.
+        let mut base_files: BTreeSet<String> = BTreeSet::new();
+        if let Ok(mut f) = open_nofollow(&pkg_dir.join(CHECKSUMS)) {
+            let mut text = String::new();
+            if f.read_to_string(&mut text).is_ok() {
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Some((_, rel)) = line.split_once("  ") {
+                        base_files.insert(rel.to_lowercase());
+                    }
+                }
+            }
+        }
+
+        for slot_name in &pending_slots {
+            let sums_pending = meta_dir.join(format!("{slot_name}.{CHECKSUMS}.pending"));
+            let dirs_pending = meta_dir.join(format!("{slot_name}.{ASSET_DIRS}.pending"));
+            let sums_committed = meta_dir.join(format!("{slot_name}.{CHECKSUMS}"));
+            let dirs_committed = meta_dir.join(format!("{slot_name}.{ASSET_DIRS}"));
+
+            let Some(declared) = pkg.manifest.assets.iter().find(|a| a.name == *slot_name) else {
+                let _ = fs::remove_file(&sums_pending);
+                let _ = fs::remove_file(&dirs_pending);
+                continue;
+            };
+
+            // Protect base files + every OTHER slot's committed files.
+            let mut protected = base_files.clone();
+            for other in &pkg.manifest.assets {
+                if other.name == *slot_name || !other.download {
+                    continue;
+                }
+                if let Ok((other_files, _, _)) = read_installed_asset_entries(pkg_dir, other) {
+                    for rel in other_files {
+                        protected.insert(rel.to_lowercase());
+                    }
+                }
+            }
+
+            let mut candidate_dirs: BTreeSet<String> = BTreeSet::new();
+            let mut files_to_remove: Vec<String> = Vec::new();
+            let committed_exists = fs::symlink_metadata(&sums_committed).is_ok_and(|m| m.file_type().is_file());
+
+            if let Ok((p_files, p_dirs, _)) =
+                read_asset_entries_from(pkg_dir, &sums_pending, &dirs_pending, &declared.mount)
+            {
+                candidate_dirs.extend(p_dirs);
+                if committed_exists {
+                    if let Ok((c_files, c_dirs, _)) = read_installed_asset_entries(pkg_dir, declared) {
+                        if !declared.required {
+                            // Optional DLC replacement crashed mid-move: roll back cleanly to uninstalled.
+                            candidate_dirs.extend(c_dirs);
+                            files_to_remove.extend(p_files);
+                            files_to_remove.extend(c_files);
+                            let _ = fs::remove_file(&sums_committed);
+                            let _ = fs::remove_file(&dirs_committed);
+                        } else {
+                            // Required slot repair crashed: keep existing committed files, drop pending-only files.
+                            let committed_set: BTreeSet<String> =
+                                c_files.iter().map(|s| s.to_lowercase()).collect();
+                            for rel in p_files {
+                                if !committed_set.contains(&rel.to_lowercase()) {
+                                    files_to_remove.push(rel);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    files_to_remove.extend(p_files);
+                }
+            }
+
+            for rel in &files_to_remove {
+                if protected.contains(&rel.to_lowercase()) {
+                    continue;
+                }
+                let _ = remove_regular_within(pkg_dir, rel);
+                let mut cur = rel.as_str();
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    candidate_dirs.insert(parent.to_string());
+                    cur = parent;
+                }
+            }
+            if !declared.mount.is_empty() {
+                candidate_dirs.insert(declared.mount.clone());
+                let mut cur = declared.mount.as_str();
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    candidate_dirs.insert(parent.to_string());
+                    cur = parent;
+                }
+            }
+            let sorted_dirs: Vec<String> = candidate_dirs.into_iter().collect();
+            prune_empty_dirs(pkg_dir, &sorted_dirs);
+
+            let _ = fs::remove_file(&sums_pending);
+            let _ = fs::remove_file(&dirs_pending);
+        }
+
+        for p in orphan_dirs_pending {
+            let _ = fs::remove_file(p);
+        }
+        let _ = crate::sync_dir(&meta_dir);
+        let _ = crate::sync_dir(pkg_dir);
     }
 
     /// The app `id` for running, with its running lock held shared. The lock
@@ -3368,17 +3543,31 @@ struct ReusedAsset {
 fn read_installed_asset_entries(pkg_dir: &Path, declared: &ManifestAsset) -> Result<(Vec<String>, Vec<String>, u64), String> {
     let assets_dir = pkg_dir.join(".gizlet/assets");
     let sums_path = assets_dir.join(format!("{}.{CHECKSUMS}", declared.name));
-    let sums_meta = fs::symlink_metadata(&sums_path)
-        .map_err(|_| format!("missing .gizlet/assets/{}.{CHECKSUMS}", declared.name))?;
+    let dirs_path = assets_dir.join(format!("{}.{ASSET_DIRS}", declared.name));
+    read_asset_entries_from(pkg_dir, &sums_path, &dirs_path, &declared.mount)
+}
+
+fn read_asset_entries_from(
+    pkg_dir: &Path,
+    sums_path: &Path,
+    dirs_path: &Path,
+    mount: &str,
+) -> Result<(Vec<String>, Vec<String>, u64), String> {
+    let label = sums_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(CHECKSUMS);
+    let sums_meta = fs::symlink_metadata(sums_path)
+        .map_err(|_| format!("missing .gizlet/assets/{label}"))?;
     if !sums_meta.file_type().is_file() || sums_meta.len() > MAX_CHECKSUMS_BYTES {
-        return Err(format!("invalid .gizlet/assets/{}.{CHECKSUMS}", declared.name));
+        return Err(format!("invalid .gizlet/assets/{label}"));
     }
     let mut sums_bytes = Vec::new();
-    open_nofollow(&sums_path)
+    open_nofollow(sums_path)
         .and_then(|mut f| f.read_to_end(&mut sums_bytes))
-        .map_err(|e| format!("cannot read .gizlet/assets/{}.{CHECKSUMS}: {e}", declared.name))?;
+        .map_err(|e| format!("cannot read .gizlet/assets/{label}: {e}"))?;
     let text = std::str::from_utf8(&sums_bytes)
-        .map_err(|_| format!(".gizlet/assets/{}.{CHECKSUMS} is not valid UTF-8", declared.name))?;
+        .map_err(|_| format!(".gizlet/assets/{label} is not valid UTF-8"))?;
     let mut files = Vec::new();
     let mut total_bytes = sums_bytes.len() as u64;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -3396,7 +3585,7 @@ fn read_installed_asset_entries(pkg_dir: &Path, declared: &ManifestAsset) -> Res
         if rel == ASSET_META {
             continue;
         }
-        let mounted = join_mount(&declared.mount, rel);
+        let mounted = join_mount(mount, rel);
         if is_gizlet_reserved(&mounted) || has_manifest_basename(&mounted) {
             return Err(format!("forbidden mounted path {mounted:?}"));
         }
@@ -3406,18 +3595,17 @@ fn read_installed_asset_entries(pkg_dir: &Path, declared: &ManifestAsset) -> Res
         files.push(mounted);
     }
     let mut dirs = Vec::new();
-    let dirs_path = assets_dir.join(format!("{}.{ASSET_DIRS}", declared.name));
-    if let Ok(meta) = fs::symlink_metadata(&dirs_path) {
+    if let Ok(meta) = fs::symlink_metadata(dirs_path) {
         if meta.file_type().is_file() && meta.len() <= MAX_CHECKSUMS_BYTES {
             let mut bytes = Vec::new();
-            if open_nofollow(&dirs_path).and_then(|mut f| f.read_to_end(&mut bytes)).is_ok() {
+            if open_nofollow(dirs_path).and_then(|mut f| f.read_to_end(&mut bytes)).is_ok() {
                 if let Ok(dirs_text) = std::str::from_utf8(&bytes) {
                     for line in dirs_text.lines().filter(|l| !l.trim().is_empty()) {
                         if name_problem(line).is_none()
                             && !has_manifest_basename(line)
                             && !is_gizlet_reserved(line)
                         {
-                            let mounted = join_mount(&declared.mount, line);
+                            let mounted = join_mount(mount, line);
                             if !is_gizlet_reserved(&mounted) && !has_manifest_basename(&mounted) {
                                 dirs.push(mounted);
                             }

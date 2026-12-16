@@ -341,6 +341,10 @@ fn escape_systemd_bind_path(path: &Path) -> Result<(String, bool), String> {
     let mut needs_quote = false;
     for ch in text.chars() {
         match ch {
+            // Systemd expands `%` specifiers (`%v`, `%h`, `%i`, ...) even inside double quotes.
+            '%' => {
+                escaped.push_str("%%");
+            }
             '\\' => {
                 escaped.push_str("\\\\");
                 needs_quote = true;
@@ -2631,5 +2635,34 @@ pub(crate) mod tests {
         let running = lib.start_service(unbound_id).expect("service must start cleanly once bound");
         assert_eq!(running.state, State::Running);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn systemd_bind_paths_escape_percent_specifiers() {
+        let mounts = ServiceAssetMounts {
+            bind_ro: vec![
+                ServiceBindMount {
+                    source: PathBuf::from("/media/tf2/pack%v/%h/raw%%1"),
+                    target: PathBuf::from("/data/device/packages/services/dev.example.clock/data"),
+                    optional: false,
+                },
+                ServiceBindMount {
+                    source: PathBuf::from("/media/tf2/My %i Pack/rom:100%.bin"),
+                    target: PathBuf::from("/data/device/packages/services/dev.example.clock/rom.bin"),
+                    optional: true,
+                },
+            ],
+            has_local_assets: true,
+            has_root_overlay: false,
+        };
+        let unit_text = unit_file_with_assets(A, "/usr/bin/gizlet", "/data", true, &[], &mounts).unwrap();
+        assert!(
+            unit_text.lines().any(|l| l == "BindReadOnlyPaths=/media/tf2/pack%%v/%%h/raw%%%%1:/data/device/packages/services/dev.example.clock/data"),
+            "expected escaped %%v, %%h, and %%%% in:\n{unit_text}"
+        );
+        assert!(
+            unit_text.lines().any(|l| l == "BindReadOnlyPaths=\"-/media/tf2/My %%i Pack/rom\\:100%%.bin:/data/device/packages/services/dev.example.clock/rom.bin\""),
+            "expected quoted escaped %%i and %% in:\n{unit_text}"
+        );
     }
 }

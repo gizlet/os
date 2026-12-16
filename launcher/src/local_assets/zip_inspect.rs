@@ -361,7 +361,15 @@ pub fn open_verified_dir_chain(
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(base).map_err(|e| format!("{}: {e}", base.display()))?;
+                crate::accounts::create_traversable_parents(base)
+                    .map_err(|e| format!("{}: {e}", base.display()))?;
+                match fs::create_dir(base) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(format!("{}: {e}", base.display())),
+                }
+                crate::accounts::set_mode(base, 0o755)
+                    .map_err(|e| format!("{}: {e}", base.display()))?;
             }
             Err(e) => return Err(format!("{}: {e}", base.display())),
         }
