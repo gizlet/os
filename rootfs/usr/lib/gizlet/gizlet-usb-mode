@@ -620,6 +620,15 @@ apply_port_mode() {
             ;;
 
         host)
+            _ap_udc=$(find_port_udc 2>/dev/null || true)
+            # Refuse enabling 5 V Host VBUS while a computer is actively enumerated
+            # on the UDC in Device mode (protocol-verified; never trusts unreliable
+            # board extcon/VBUS comparators that false-trigger on G80CA clones).
+            if [ "$(read_active_mode "$_ap_id")" = "device" ] && port_cable_connected "$_ap_udc"; then
+                record_port_error "$_ap_id" "cable_attached"
+                echo 'cable_attached' >&2
+                return 4
+            fi
             if [ "$(read_active_mode "$_ap_id")" = "device" ] || [ -d "$GADGET" ]; then
                 stop_device_services_if_last "$_ap_id"
             fi

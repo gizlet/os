@@ -9,6 +9,15 @@
 	model = "Kinhank K36";
 	compatible = "kinhank,k36", "gameconsole,eeclone", "rockchip,rk3326";
 
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			controllers = "ff300000.usb";
+		};
+	};
+
 	/*
 	 * Community K36 hardware enables the external speaker amplifier on
 	 * GPIO3_PA7 via DAPM from RK817 SPKO (without a separate Internal

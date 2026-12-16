@@ -65,6 +65,8 @@ pub use diagnostics::DiagnosticsRow;
 pub const TOAST_SECONDS: f32 = 2.8;
 /// How long Back is held to leave the button test.
 pub const TEST_EXIT_SECONDS: f32 = 1.2;
+/// How long A is held to confirm enabling 5 V USB Host power.
+pub const USB_HOST_HOLD_SECONDS: f32 = 2.0;
 /// Entrance easing duration for modal dialogs and PIN prompts before idle sleep.
 const OVERLAY_ENTRANCE_SECONDS: f64 = 0.22;
 /// Brief visual launch zoom-dim ceremony before handing the DRM screen to an app.
@@ -750,6 +752,8 @@ pub enum DialogAction {
     PrintCancel(u32),
     /// Ends the session of the computer or browser with this id.
     RemoteDisconnect(String),
+    /// Confirmed explicit USB Host mode transition after holding A for 2 seconds.
+    SetUsbHost { port_id: String },
     /// Install what an app asked for, in this request file.
     ConfirmInstall(PathBuf),
     /// Do not; the request goes.
@@ -827,6 +831,13 @@ pub struct Dialog {
     pub buttons: Vec<(String, DialogAction)>,
     pub focus: usize,
     pub opened: f64,
+}
+
+/// Progress state for hold-A secondary confirmation dialogs (e.g. 5 V USB Host).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DialogHold {
+    pub elapsed: f32,
+    pub armed: bool,
 }
 
 pub struct Toast {
@@ -1659,6 +1670,7 @@ pub struct App {
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
     pub dialog: Option<Dialog>,
+    pub dialog_hold: DialogHold,
     pub keyboard: Option<Keyboard>,
     pub toasts: Vec<Toast>,
     pub test_hold: f32,
@@ -1962,6 +1974,7 @@ impl App {
             freq_resetting: false,
             zone_switching: None,
             dialog: None,
+            dialog_hold: DialogHold::default(),
             keyboard: None,
             toasts: Vec::new(),
             test_hold: 0.0,
@@ -2149,6 +2162,11 @@ impl App {
         })
     }
 
+    /// Progress (`0.0..=1.0`) of an active hold-A dialog confirmation.
+    pub fn dialog_hold_progress(&self) -> f32 {
+        (self.dialog_hold.elapsed / USB_HOST_HOLD_SECONDS).clamp(0.0, 1.0)
+    }
+
     /// Something moves on screen without input: an active launch ceremony, a
     /// dialog/PIN opening transition, a toast, a spinner while the device works,
     /// or the button test's live sticks. Static dialogs and the keyboard sleep
@@ -2157,6 +2175,7 @@ impl App {
         self.page() == Page::Welcome
             || self.launching.is_some()
             || self.dialog.as_ref().is_some_and(|d| self.time - d.opened < OVERLAY_ENTRANCE_SECONDS)
+            || self.dialog_hold.elapsed > 0.0
             || self.cast_pin.as_ref().is_some_and(|p| p.submitting || self.time - p.opened < OVERLAY_ENTRANCE_SECONDS)
             || self.bt_passkey.as_ref().is_some_and(|_| true)
             || self.bt_guided.as_ref().is_some_and(|g| g.scanning || self.time - g.opened < OVERLAY_ENTRANCE_SECONDS)
@@ -3755,6 +3774,7 @@ impl App {
             let request = d.buttons.iter().any(|(_, action)| matches!(action, DialogAction::ConfirmDecline(_)));
             if !(request && d.opened >= self.time) {
                 self.dialog_input(input);
+                self.step_dialog_hold(input, dt);
             }
             return true;
         }
@@ -6200,6 +6220,36 @@ impl App {
                 {
                     return;
                 }
+                if *target == crate::system::UsbPortMode::Host {
+                    self.dialog_hold = DialogHold::default();
+                    if port.mode == crate::system::UsbPortMode::Device && port.cable_connected {
+                        self.dialog = Some(Dialog {
+                            title: self.t(T::UsbErrCableAttached).into(),
+                            buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
+                            focus: 0,
+                            opened: self.time,
+                        });
+                        self.revision += 1;
+                        return;
+                    }
+                    let l = self.lang();
+                    let port_name = Self::usb_port_name(Some(&port.label), !port.is_switchable(), l);
+                    let title = T::UsbConfirmHostTitle.fmt(l, &[port_name]);
+                    self.dialog = Some(Dialog {
+                        title,
+                        buttons: vec![
+                            (
+                                self.t(T::UsbConfirmHostHold).into(),
+                                DialogAction::SetUsbHost { port_id: port_id.clone() },
+                            ),
+                            (self.t(T::Cancel).into(), DialogAction::Close),
+                        ],
+                        focus: 0,
+                        opened: self.time,
+                    });
+                    self.revision += 1;
+                    return;
+                }
                 self.start_usb_port_mode(port_id.clone(), *target);
             }
             ItemId::Ssh => {
@@ -6598,14 +6648,21 @@ impl App {
         let region_picker = matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None))));
         for &a in &input.pressed {
             match a {
-                Action::Up | Action::Left => d.focus = (d.focus + n - 1) % n,
-                Action::Down | Action::Right => d.focus = (d.focus + 1) % n,
+                Action::Up | Action::Left => {
+                    d.focus = (d.focus + n - 1) % n;
+                    self.dialog_hold.elapsed = 0.0;
+                }
+                Action::Down | Action::Right => {
+                    d.focus = (d.focus + 1) % n;
+                    self.dialog_hold.elapsed = 0.0;
+                }
                 Action::L if region_picker => d.focus = d.focus.saturating_sub(10),
                 Action::R if region_picker => d.focus = (d.focus + 10).min(n - 1),
                 Action::B => {
                     // B on an app's install request is its Cancel.
                     let decline = d.buttons.iter().find(|(_, action)| matches!(action, DialogAction::ConfirmDecline(_))).map(|(_, action)| action.clone());
                     self.dialog = None;
+                    self.dialog_hold = DialogHold::default();
                     if let Some(decline) = decline {
                         self.dialog_action(decline);
                     }
@@ -6613,12 +6670,56 @@ impl App {
                 }
                 Action::A => {
                     let action = d.buttons.get(d.focus).map(|b| b.1.clone()).unwrap_or(DialogAction::Close);
+                    if matches!(action, DialogAction::SetUsbHost { .. }) {
+                        // Hold-to-confirm action: a fresh A press arms the 2-second hold
+                        // rather than firing on a single tap.
+                        self.dialog_hold.armed = true;
+                        return;
+                    }
                     self.dialog = None;
+                    self.dialog_hold = DialogHold::default();
                     self.dialog_action(action);
                     return;
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn step_dialog_hold(&mut self, input: &Input, dt: f32) {
+        let target_port = self
+            .dialog
+            .as_ref()
+            .and_then(|d| d.buttons.get(d.focus))
+            .and_then(|(_, action)| match action {
+                DialogAction::SetUsbHost { port_id } => Some(port_id.clone()),
+                _ => None,
+            });
+        let Some(port_id) = target_port else {
+            if self.dialog_hold.elapsed > 0.0 {
+                self.dialog_hold.elapsed = 0.0;
+                self.revision += 1;
+            }
+            return;
+        };
+        if !input.held(Action::A) {
+            self.dialog_hold.armed = true;
+            if self.dialog_hold.elapsed > 0.0 {
+                self.dialog_hold.elapsed = 0.0;
+                self.revision += 1;
+            }
+            return;
+        }
+        if !self.dialog_hold.armed {
+            return;
+        }
+        self.dialog_hold.elapsed += dt;
+        self.revision += 1;
+        if self.dialog_hold.elapsed >= USB_HOST_HOLD_SECONDS {
+            self.dialog = None;
+            self.dialog_hold = DialogHold::default();
+            self.ui_sound(Sfx::Confirm);
+            self.start_usb_port_mode(port_id, crate::system::UsbPortMode::Host);
         }
     }
 
@@ -6709,6 +6810,9 @@ impl App {
                                 self.toast(T::Failed.fmt(self.lang(), &[&error]));
                             }
                             self.revision += 1;
+                        }
+                        DialogAction::SetUsbHost { port_id } => {
+                            self.start_usb_port_mode(port_id, crate::system::UsbPortMode::Host);
                         }
                         DialogAction::ConfirmInstall(path) => {
                             // Read again: it is installed as it is now, and only while it still waits.
@@ -12339,14 +12443,50 @@ mod tests {
         app.activate(&Item::new(ItemId::WifiPower, app.t(T::Wifi), ItemValue::Toggle(false)));
         assert_eq!(requests.try_recv().ok(), Some(Request::WifiPower(true)));
 
-        // Switching Device -> Host sends request directly without confirmation modal;
-        // legacy base CableAttached error is still surfaced cleanly if returned.
+        // Switching Device (actively connected to a computer) -> Host is rejected
+        // immediately by the protocol check without offering hold-A confirmation.
         let host_radio = Item::new(
             ItemId::UsbPortMode("port-otg".into(), UsbPortMode::Host),
             app.t(T::UsbModeHost),
             ItemValue::Radio(false),
         );
         app.activate(&host_radio);
+        assert!(requests.try_recv().is_err(), "active computer connection must block Host before hold-A");
+        let cable_dlg = app.dialog.take().expect("cable_attached error dialog");
+        assert_eq!(cable_dlg.title, app.t(T::UsbErrCableAttached));
+
+        // Once unplugged (cable_connected = false), selecting Host opens a 2-second hold-A
+        // secondary confirmation dialog. Holding stale A from opening does not advance it,
+        // releasing early resets progress, and holding A for 2.0s sends the Host request.
+        let mut unplugged_dev = dev_snap.clone();
+        if let Ok(ports) = unplugged_dev.usb_ports.as_mut() {
+            ports[0].cable_connected = false;
+            ports[0].udc_state = Some("suspended".into());
+        }
+        app.snapshot = Some(unplugged_dev);
+        app.activate(&host_radio);
+        assert!(app.dialog.is_some(), "Host transition must open hold-A confirmation dialog");
+        assert!(requests.try_recv().is_err());
+
+        // Stale held A (without a release or fresh press) must not advance hold progress.
+        let hold_only = Input { held: vec![Action::A], ..Input::default() };
+        app.update(&hold_only, 1.0);
+        assert_eq!(app.dialog_hold.elapsed, 0.0);
+        assert!(app.dialog.is_some());
+
+        // Releasing A arms the dialog; holding for 1.0s reaches 50% without firing; releasing resets.
+        app.update(&Input::default(), 0.016);
+        app.update(&hold_only, 1.0);
+        assert!((app.dialog_hold_progress() - 0.5).abs() < 0.01);
+        assert!(requests.try_recv().is_err());
+        app.update(&Input::default(), 0.016);
+        assert_eq!(app.dialog_hold.elapsed, 0.0);
+
+        // Fresh hold of A for 2.0s confirms and sends SetUsbPortMode(Host).
+        let press_and_hold = Input { pressed: vec![Action::A], held: vec![Action::A], ..Input::default() };
+        app.update(&press_and_hold, 0.5);
+        assert!(app.dialog.is_some());
+        app.update(&hold_only, 1.5);
         assert!(app.dialog.is_none());
         assert_eq!(
             requests.try_recv().ok(),
@@ -12357,10 +12497,10 @@ mod tests {
             error: UsbModeError::CableAttached,
         });
         assert_eq!(app.usb_port_switching, None);
-        let cable_dlg = app.dialog.take().expect("cable_attached error dialog");
-        assert_eq!(cable_dlg.title, app.t(T::UsbErrCableAttached));
+        let backend_cable_dlg = app.dialog.take().expect("backend cable_attached dialog");
+        assert_eq!(backend_cable_dlg.title, app.t(T::UsbErrCableAttached));
 
-        // Switching Device -> Disabled also sends request directly without confirmation modal.
+        // Switching Device -> Disabled sends request directly without confirmation modal.
         let disabled_radio = Item::new(
             ItemId::UsbPortMode("port-otg".into(), UsbPortMode::Disabled),
             app.t(T::UsbModeDisabledWifi),

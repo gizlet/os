@@ -387,6 +387,31 @@ done
         assert st["ports"][0]["mode"] == "device"
         assert st["ports"][0]["cable_connected"] is False
 
+        # In Device mode with an actively enumerated host computer (UDC "configured"),
+        # switching to Host must be refused (exit 4, cable_attached) without tearing
+        # down the gadget or enabling 5 V VBUS.
+        udc_state_file = root / "sys/class/udc/ff300000.usb/state"
+        udc_state_file.write_text("configured\n")
+        res = run_script("set", "port-otg", "host")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert role_file.read_text().strip() == "device"
+        assert gadget_udc.read_text().strip() == "ff300000.usb"
+        assert persist_file.read_text().strip() == "device"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "device"
+        assert st["ports"][0]["cable_connected"] is True
+        assert st["ports"][0]["error"] == "cable_attached"
+
+        # Once unplugged (UDC drops to "suspended"), switching Device -> Host succeeds
+        # even when extcon still falsely reports USB=1.
+        udc_state_file.write_text("suspended\n")
+        assert run_script("set", "port-otg", "host").returncode == 0
+        assert role_file.read_text().strip() == "host"
+        assert persist_file.read_text().strip() == "host"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "host"
+        assert st["ports"][0]["error"] is None
+
         # 4. Dual-port Allwinner (Brick Pro): bottom defaults to disabled, top fixed host.
         reset_tree(role_name="5100400.phy-role-switch", udc_name="musb-hdrc.4.auto", udc_state="configured")
         write_dt_port("port-bottom", "bottom", ["disabled", "host", "device"], "disabled", ["5100000.usb", "5101000.usb", "5101400.usb"])
