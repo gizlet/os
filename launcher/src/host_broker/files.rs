@@ -18,10 +18,71 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The most a saves backup may unpack to.
-const RESTORE_MAX: u64 = 4 << 30;
-/// The most entries a saves backup may hold.
-const RESTORE_ENTRIES: usize = 100_000;
+/// What a saves backup may hold for a restore to take it: its entries, folders as well as files,
+/// and the bytes they unpack to. Making one holds to them too, so every backup made restores.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    entries: usize,
+    bytes: u64,
+}
+
+const RESTORE: Limits = Limits { entries: 100_000, bytes: 4 << 30 };
+
+#[cfg(not(test))]
+fn limits() -> Limits {
+    RESTORE
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIMITS: std::cell::Cell<Limits> = const { std::cell::Cell::new(RESTORE) };
+}
+
+#[cfg(test)]
+fn limits() -> Limits {
+    TEST_LIMITS.with(std::cell::Cell::get)
+}
+
+/// For a test, on its thread until dropped: backups hold at most `entries` entries and `bytes` bytes.
+#[cfg(test)]
+pub(super) fn limit_backups(entries: usize, bytes: u64) -> BackupLimits {
+    let before = limits();
+    TEST_LIMITS.with(|limits| limits.set(Limits { entries, bytes }));
+    BackupLimits(before)
+}
+
+#[cfg(test)]
+pub(super) struct BackupLimits(Limits);
+
+#[cfg(test)]
+impl Drop for BackupLimits {
+    fn drop(&mut self) {
+        TEST_LIMITS.with(|limits| limits.set(self.0));
+    }
+}
+
+/// How much of [`Limits`] a backup being written holds so far.
+#[derive(Default)]
+struct Taken {
+    entries: usize,
+    bytes: u64,
+}
+
+impl Taken {
+    /// Counts one more entry of `bytes`, or says the backup would hold more than a restore takes.
+    fn take(&mut self, bytes: u64) -> io::Result<()> {
+        let limits = limits();
+        self.entries += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.entries > limits.entries {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "the saves hold more than 100,000 files and folders, more than a backup may"));
+        }
+        if self.bytes > limits.bytes {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "the saves hold more than 4 GiB, more than a backup may"));
+        }
+        Ok(())
+    }
+}
 
 fn fs_error(error: FsError) -> Error {
     let message = error.message().to_string();
@@ -511,8 +572,8 @@ fn saves_dir(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<(Start, Owned
     Ok((start, dir, path, uid))
 }
 
-/// Writes everything below `dir` into `zip` under `prefix`.
-fn zip_tree<W: Write>(zip: &mut crate::remote::zip::ZipWriter<W>, dir: RawFd, dev: u64, prefix: &str, depth: usize) -> io::Result<()> {
+/// Writes everything below `dir` into `zip` under `prefix`, counting each entry in `taken`.
+fn zip_tree<W: Write>(zip: &mut crate::remote::zip::ZipWriter<W>, dir: RawFd, dev: u64, prefix: &str, depth: usize, taken: &mut Taken) -> io::Result<()> {
     // A backup holds everything or fails: one restored later replaces the saves whole.
     if depth > 64 {
         return Err(io::Error::other(format!("{prefix}: folders nested more than 64 deep")));
@@ -528,14 +589,16 @@ fn zip_tree<W: Write>(zip: &mut crate::remote::zip::ZipWriter<W>, dir: RawFd, de
         let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
         if stat.file {
             use std::os::unix::fs::PermissionsExt;
+            taken.take(stat.size)?;
             let mut file = File::from(rfs::open_at(dir, &name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?);
             // One that runs is restored runnable.
             let mode = if file.metadata()?.permissions().mode() & 0o111 != 0 { 0o755 } else { 0o644 };
             zip.add_file_mode(&path, stat.modified, mode, stat.size, &mut file, &mut |_| {})?;
         } else if stat.dir && stat.dev == dev {
+            taken.take(0)?;
             zip.add_dir(&path, stat.modified)?;
             let sub = rfs::open_at(dir, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-            zip_tree(zip, sub.as_raw_fd(), dev, &path, depth + 1)?;
+            zip_tree(zip, sub.as_raw_fd(), dev, &path, depth + 1, taken)?;
         }
     }
     Ok(())
@@ -581,16 +644,23 @@ pub fn saves_export(ctx: &Ctx, backend: &dyn Backend, id: &str, dest: &str) -> R
     let file = rfs::create_new_at(folder.as_raw_fd(), &partial).map_err(|e| io_error(e, dest))?;
     let written = (|| {
         let mut zip = crate::remote::zip::ZipWriter::new(io::BufWriter::new(file));
-        zip_tree(&mut zip, dir.as_raw_fd(), start.dev, "", 0)?;
+        zip_tree(&mut zip, dir.as_raw_fd(), start.dev, "", 0, &mut Taken::default())?;
         let file = zip.finish()?.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
         Ok::<u64, io::Error>(file.metadata()?.len())
-    })();
+    })()
+    .map_err(|error| if error.kind() == io::ErrorKind::FileTooLarge { Error::new(code::TOO_LARGE, error.to_string()) } else { io_error(error, dest) })
+    // Read back as a restore reads it, which it must take: a backup made is one that restores.
+    .and_then(|bytes| {
+        let mut made = File::from(rfs::open_at(folder.as_raw_fd(), &partial, libc::O_NOFOLLOW).map_err(|e| io_error(e, dest))?);
+        restorable(&mut made).map_err(|e| Error::new(code::TOO_LARGE, format!("the saves are more than a backup may hold: {}", e.message)))?;
+        Ok(bytes)
+    });
     let bytes = match written {
         Ok(bytes) => bytes,
         Err(error) => {
             let _ = rfs::unlink_at(folder.as_raw_fd(), &partial, false);
-            return Err(io_error(error, dest));
+            return Err(error);
         }
     };
     // Over whatever had the name: a rename replaces a link, never what it points to.
@@ -646,7 +716,7 @@ pub fn zip_entries(file: &mut File) -> io::Result<Vec<ZipEntry>> {
         cd_size = u64_at(&end64, 40);
         cd_offset = u64_at(&end64, 48);
     }
-    if count as usize > RESTORE_ENTRIES || cd_size > 64 << 20 || cd_offset + cd_size > len {
+    if count > limits().entries as u64 || cd_size > 64 << 20 || cd_offset + cd_size > len {
         return Err(bad("too many entries"));
     }
     let mut cd = vec![0u8; cd_size as usize];
@@ -706,6 +776,23 @@ fn entry_parts(name: &str) -> Option<Vec<String>> {
     rfs::split(&format!("/{name}")).ok().filter(|parts| !parts.is_empty())
 }
 
+/// The entries of the saves backup `zip` and the bytes they unpack to, if a restore takes it: within
+/// [`Limits`], and every entry inside the folder it unpacks to.
+fn restorable(zip: &mut File) -> Result<(Vec<ZipEntry>, u64), Error> {
+    let entries = zip_entries(zip).map_err(|e| Error::invalid(e.to_string()))?;
+    let mut total = 0u64;
+    for entry in &entries {
+        if entry_parts(&entry.name).is_none() {
+            return Err(Error::invalid(format!("the backup has an entry outside its folder: {:?}", entry.name)));
+        }
+        total = total.saturating_add(entry.size);
+    }
+    if total > limits().bytes {
+        return Err(Error::new(code::TOO_LARGE, "the backup unpacks to more than 4 GiB"));
+    }
+    Ok((entries, total))
+}
+
 /// Unpacks `entry` of `zip` to `name` in `dir`, checking its size and CRC.
 fn unpack(zip: &mut File, entry: &ZipEntry, dir: RawFd, name: &str) -> io::Result<()> {
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {what}", entry.name));
@@ -752,17 +839,7 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
     let parts = parts(src)?;
     let home = Start::open(&backend.home())?;
     let (mut zip, _) = home.file(&parts)?;
-    let entries = zip_entries(&mut zip).map_err(|e| Error::invalid(e.to_string()))?;
-    let mut total = 0u64;
-    for entry in &entries {
-        if entry_parts(&entry.name).is_none() {
-            return Err(Error::invalid(format!("the backup has an entry outside its folder: {:?}", entry.name)));
-        }
-        total = total.saturating_add(entry.size);
-    }
-    if total > RESTORE_MAX {
-        return Err(Error::new(code::TOO_LARGE, "the backup unpacks to more than 4 GiB"));
-    }
+    let (entries, total) = restorable(&mut zip)?;
     let (path, uid) = backend.saves(ctx, id)?;
     // Not while the app runs, nor may it start until this is done: it would write its old saves back.
     let _runs = backend.exclude_runs(id)?;

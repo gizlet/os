@@ -250,6 +250,32 @@ fn files_on_a_volume_stay_on_it() {
 }
 
 #[test]
+fn a_backup_holds_no_more_than_a_restore_takes() {
+    let root = temp("backup-limits");
+    let saves = root.join("profile/apps").join(GAME);
+    fs::create_dir_all(saves.join("slots")).unwrap();
+    fs::write(saves.join("slots/1.sav"), b"12345").unwrap();
+    fs::write(saves.join("config.ini"), b"level = 3\n").unwrap();
+    let backend = mock(&root);
+    let manager = ctx(&root, Mode::App, false, &[Permission::SavesManage]);
+    let export = |name: &str| call(&manager, &backend, "saves.export", &json!({ "app_id": GAME, "dest_in_home": name }));
+    // A folder and two files, 15 bytes: as much as a restore takes, there and back.
+    let _limits = super::files::limit_backups(3, 15);
+    ok(export("at.zip"));
+    let restored = ok(call(&manager, &backend, "saves.import", &json!({ "app_id": GAME, "src_in_home": "at.zip" })));
+    assert_eq!(restored, json!({ "restored_files": 2, "bytes": 15 }));
+    // A byte more, or a file more: no backup, and nothing partial left in the home.
+    fs::write(saves.join("config.ini"), b"level = 33\n").unwrap();
+    assert_eq!(code_of(export("bytes.zip")), code::TOO_LARGE);
+    fs::write(saves.join("config.ini"), b"level = 3\n").unwrap();
+    fs::write(saves.join("slots/2.sav"), b"").unwrap();
+    assert_eq!(code_of(export("entries.zip")), code::TOO_LARGE);
+    let home: Vec<String> = fs::read_dir(root.join("home")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(home, ["at.zip"]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_backup_holds_everything_or_fails() {
     let root = temp("deep-saves");
     let saves = root.join("profile/apps").join(GAME);
