@@ -1,0 +1,510 @@
+Add Allwinner A100/A133 (sun50i-a100) display-engine, DE2 mixer0, tcon-top,
+TCON LCD, MIPI DSI, MIPI D-PHY, and CCU clock support to drm/sun4i,
+phy/allwinner, and clk/sunxi-ng.
+
+1. Rename de_clk from "de0" to "de" (and drop CLK_SET_RATE_PARENT so DE
+   does not disturb pll-com / pll-periph0) in ccu-sun50i-a100.c so
+   ccu-sun8i-de2's mixer0-div clock attaches cleanly instead of staying
+   orphaned at 0 Hz.
+2. Ungate and deassert DISPLAY_IF_TOP_BGR_REG (CCU + 0x0b5c: BIT(0) bus
+   gate, BIT(16) reset) in sun50i_a100_ccu_probe() (matching stock A133
+   firmware display_top clock).
+3. Add CLK_SET_RATE_PARENT to tcon_lcd_clk in ccu-sun50i-a100.c (matching
+   sun20i-d1) so TCON0 can tune pll-video0-4x to exact panel pixel clocks.
+4. Match "allwinner,sun50i-a100-display-engine" in sun4i_drv.c and add
+   "allwinner,sun50i-a100-de2-mixer-0" in sun8i_mixer.c (2 VI + 2 UI
+   channels, CCSC_MIXER0_LAYOUT, 2 VI scalers, 300 MHz mod rate, matching
+   A133 DE2 hardware so DRM's primary UI plane maps to channel 2 instead
+   of VI channel 1).
+5. Add "allwinner,sun50i-a100-tcon-top" (no TV TCON clock input, DSI gate
+   only) in sun8i_tcon_top.c, move hardware init and of_clk_add_hw_provider()
+   into probe() to break the circular probe dependency with sun6i-mipi-dsi's
+   mod clock, and prevent DE0/DE1 port collisions in TCON_TOP_PORT_SEL_REG.
+6. Enable/disable all four TCON0 DCLK gate bits [31:28] (0xf0000000: DCLK,
+   DCLK1, DCLK2, DCLKM2) in sun4i_tcon_dclk.c as required by A100/A133
+   MIPI DSI trigger mode.
+7. In sun4i_tcon0_mode_set_cpu(), omit TRI_FIFO_FLUSH (BIT(16)) from
+   SUN4I_TCON0_CPU_IF_REG (matching A133 firmware), guard against
+   tcon_div == 0, and configure the TCON TOP mixer-to-TCON mux for
+   DRM_MODE_ENCODER_DSI.
+8. In sun6i_mipi_dsi.c, keep dsi->bus_clk enabled, call phy_init(dsi->dphy)
+   (which enables CLK_MIPI_DSI at 150 MHz) before touching DSI MMIO
+   registers, and start/re-arm the continuous MIPI HS clock lane
+   (DSI_START_HSC) before drm_panel_prepare(), after LPRX bus turnaround
+   (sun6i_dsi_dcs_read), and immediately before DSI_START_HSD.
+9. Set SUN6I_DPHY_ANA1_REG BIT(5) alongside VTTMODE for the A100/A133P
+   combo D-PHY variant (matching A133P rev B+ firmware initialization).
+
+diff -ruN a/drivers/clk/sunxi-ng/ccu-sun50i-a100.c b/drivers/clk/sunxi-ng/ccu-sun50i-a100.c
+--- a/drivers/clk/sunxi-ng/ccu-sun50i-a100.c
++++ b/drivers/clk/sunxi-ng/ccu-sun50i-a100.c
+@@ -311,11 +311,11 @@
+ 				 CLK_IS_CRITICAL);
+ 
+ static const char * const de_parents[] = { "pll-com", "pll-periph0-2x" };
+-static SUNXI_CCU_M_WITH_MUX_GATE(de_clk, "de0", de_parents, 0x600,
++static SUNXI_CCU_M_WITH_MUX_GATE(de_clk, "de", de_parents, 0x600,
+ 				 0, 4,		/* M */
+ 				 24, 1,		/* mux */
+ 				 BIT(31),	/* gate */
+-				 CLK_SET_RATE_PARENT);
++				 0);
+ 
+ static SUNXI_CCU_GATE(bus_de_clk, "bus-de", "psi-ahb1-ahb2",
+ 		      0x60c, BIT(0), 0);
+@@ -686,7 +686,7 @@
+ 				  8, 2,		/* P */
+ 				  24, 3,	/* mux */
+ 				  BIT(31),	/* gate */
+-				  0);
++				  CLK_SET_RATE_PARENT);
+ 
+ static SUNXI_CCU_GATE(bus_tcon_lcd_clk, "bus-tcon-lcd0", "ahb3",
+ 		      0xb7c, BIT(0), 0);
+@@ -1245,6 +1245,17 @@
+ 		val &= ~GENMASK(25, 24);
+ 		writel(val, reg + sun50i_a100_usb2_clk_regs[i]);
+ 	}
++
++	/*
++	 * Ungate and deassert DISPLAY_IF_TOP (CCU + 0x0b5c: BIT(0) bus gate,
++	 * BIT(16) reset), matching stock A133 firmware's display_top clock
++	 * (not exposed in dt-bindings/clock/sun50i-a100-ccu.h).
++	 */
++	val = readl(reg + 0x0b5c);
++	val |= BIT(0);
++	writel(val, reg + 0x0b5c);
++	val |= BIT(16);
++	writel(val, reg + 0x0b5c);
+ 
+ 	ret = devm_sunxi_ccu_probe(&pdev->dev, reg, &sun50i_a100_ccu_desc);
+ 	if (ret)
+diff -ruN a/drivers/gpu/drm/sun4i/sun4i_drv.c b/drivers/gpu/drm/sun4i/sun4i_drv.c
+--- a/drivers/gpu/drm/sun4i/sun4i_drv.c
++++ b/drivers/gpu/drm/sun4i/sun4i_drv.c
+@@ -435,6 +435,7 @@
+ 	{ .compatible = "allwinner,sun8i-v3s-display-engine" },
+ 	{ .compatible = "allwinner,sun9i-a80-display-engine" },
+ 	{ .compatible = "allwinner,sun20i-d1-display-engine" },
++	{ .compatible = "allwinner,sun50i-a100-display-engine" },
+ 	{ .compatible = "allwinner,sun50i-a64-display-engine" },
+ 	{ .compatible = "allwinner,sun50i-h6-display-engine" },
+ 	{ }
+diff -ruN a/drivers/gpu/drm/sun4i/sun4i_tcon.c b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -380,7 +380,6 @@
+ 
+ 	regmap_write(tcon->regs, SUN4I_TCON0_CPU_IF_REG,
+ 		     SUN4I_TCON0_CPU_IF_MODE_DSI |
+-		     SUN4I_TCON0_CPU_IF_TRI_FIFO_FLUSH |
+ 		     SUN4I_TCON0_CPU_IF_TRI_FIFO_EN |
+ 		     SUN4I_TCON0_CPU_IF_TRI_EN);
+ 
+@@ -392,6 +391,8 @@
+ 	 */
+ 	regmap_read(tcon->regs, SUN4I_TCON0_DCLK_REG, &tcon_div);
+ 	tcon_div &= GENMASK(6, 0);
++	if (!tcon_div)
++		tcon_div = SUN6I_DSI_TCON_DIV;
+ 	block_space = mode->htotal * bpp / (tcon_div * lanes);
+ 	block_space -= mode->hdisplay + 40;
+ 
+@@ -717,6 +718,7 @@
+ 	case DRM_MODE_ENCODER_DSI:
+ 		/* DSI is tied to special case of CPU interface */
+ 		sun4i_tcon0_mode_set_cpu(tcon, encoder, mode);
++		sun4i_tcon_set_mux(tcon, 0, encoder);
+ 		break;
+ 	case DRM_MODE_ENCODER_LVDS:
+ 		sun4i_tcon0_mode_set_lvds(tcon, encoder, mode);
+diff -ruN a/drivers/gpu/drm/sun4i/sun4i_tcon_dclk.c b/drivers/gpu/drm/sun4i/sun4i_tcon_dclk.c
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon_dclk.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon_dclk.c
+@@ -23,12 +23,14 @@
+ 	return container_of(hw, struct sun4i_dclk, hw);
+ }
+ 
++#define SUN4I_TCON0_DCLK_GATE_MASK	GENMASK(31, 28)
++
+ static void sun4i_dclk_disable(struct clk_hw *hw)
+ {
+ 	struct sun4i_dclk *dclk = hw_to_dclk(hw);
+ 
+ 	regmap_update_bits(dclk->regmap, SUN4I_TCON0_DCLK_REG,
+-			   BIT(SUN4I_TCON0_DCLK_GATE_BIT), 0);
++			   SUN4I_TCON0_DCLK_GATE_MASK, 0);
+ }
+ 
+ static int sun4i_dclk_enable(struct clk_hw *hw)
+@@ -36,8 +38,8 @@
+ 	struct sun4i_dclk *dclk = hw_to_dclk(hw);
+ 
+ 	return regmap_update_bits(dclk->regmap, SUN4I_TCON0_DCLK_REG,
+-				  BIT(SUN4I_TCON0_DCLK_GATE_BIT),
+-				  BIT(SUN4I_TCON0_DCLK_GATE_BIT));
++				  SUN4I_TCON0_DCLK_GATE_MASK,
++				  SUN4I_TCON0_DCLK_GATE_MASK);
+ }
+ 
+ static int sun4i_dclk_is_enabled(struct clk_hw *hw)
+@@ -47,7 +49,7 @@
+ 
+ 	regmap_read(dclk->regmap, SUN4I_TCON0_DCLK_REG, &val);
+ 
+-	return val & BIT(SUN4I_TCON0_DCLK_GATE_BIT);
++	return (val & SUN4I_TCON0_DCLK_GATE_MASK) == SUN4I_TCON0_DCLK_GATE_MASK;
+ }
+ 
+ static unsigned long sun4i_dclk_recalc_rate(struct clk_hw *hw,
+diff -ruN a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+--- a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
++++ b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+@@ -713,6 +713,19 @@
+ 	return 0;
+ }
+ 
++static void sun6i_dsi_enable_hs_clock(struct sun6i_dsi *dsi)
++{
++	if (sun6i_dsi_inst_wait_for_completion(dsi) < 0)
++		sun6i_dsi_inst_abort(dsi);
++
++	regmap_write_bits(dsi->regs,
++			  SUN6I_DSI_INST_FUNC_REG(DSI_INST_ID_LP11),
++			  SUN6I_DSI_INST_FUNC_LANE_CEN,
++			  SUN6I_DSI_INST_FUNC_LANE_CEN);
++	sun6i_dsi_start(dsi, DSI_START_HSC);
++	udelay(1000);
++}
++
+ static void sun6i_dsi_encoder_enable(struct drm_encoder *encoder)
+ {
+ 	struct drm_display_mode *mode = &encoder->crtc->state->adjusted_mode;
+@@ -730,7 +743,14 @@
+ 		dev_warn(dsi->dev, "failed to enable VCC-DSI supply: %d\n", err);
+ 
+ 	reset_control_deassert(dsi->reset);
++	clk_prepare_enable(dsi->bus_clk);
+ 	clk_prepare_enable(dsi->mod_clk);
++
++	/*
++	 * Initialize the D-PHY (enabling its CLK_MIPI_DSI module clock) before
++	 * accessing DSI controller registers on combo-PHY SoCs such as A100/A133.
++	 */
++	phy_init(dsi->dphy);
+ 
+ 	/*
+ 	 * Enable the DSI block.
+@@ -759,8 +779,6 @@
+ 	sun6i_dsi_setup_format(dsi, mode);
+ 	sun6i_dsi_setup_timings(dsi, mode);
+ 
+-	phy_init(dsi->dphy);
+-
+ 	phy_mipi_dphy_get_default_config(mode->clock * 1000,
+ 					 mipi_dsi_pixel_format_to_bpp(device->format),
+ 					 device->lanes, cfg);
+@@ -768,6 +786,13 @@
+ 	phy_set_mode(dsi->dphy, PHY_MODE_MIPI_DPHY);
+ 	phy_configure(dsi->dphy, &opts);
+ 	phy_power_on(dsi->dphy);
++
++	/*
++	 * Start the continuous MIPI HS clock lane before running panel DCS
++	 * initialization (matching stock A133 firmware's sunxi_lcd_dsi_clk_enable
++	 * required by panels such as GH7003).
++	 */
++	sun6i_dsi_enable_hs_clock(dsi);
+ 
+ 	if (dsi->panel)
+ 		drm_panel_prepare(dsi->panel);
+@@ -787,10 +812,7 @@
+ 	if (dsi->panel)
+ 		drm_panel_enable(dsi->panel);
+ 
+-	sun6i_dsi_start(dsi, DSI_START_HSC);
+-
+-	udelay(1000);
+-
++	sun6i_dsi_enable_hs_clock(dsi);
+ 	sun6i_dsi_start(dsi, DSI_START_HSD);
+ }
+ 
+@@ -809,6 +831,7 @@
+ 	phy_exit(dsi->dphy);
+ 
+ 	clk_disable_unprepare(dsi->mod_clk);
++	clk_disable_unprepare(dsi->bus_clk);
+ 	reset_control_assert(dsi->reset);
+ 	regulator_disable(dsi->regulator);
+ }
+@@ -955,6 +978,9 @@
+ 		return -EIO;
+ 
+ 	((u8 *)msg->rx_buf)[0] = (val >> 8);
++
++	/* LPRX bus turnaround drops the HS clock lane; re-arm it for panel init. */
++	sun6i_dsi_enable_hs_clock(dsi);
+ 
+ 	return 1;
+ }
+diff -ruN a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -823,6 +823,21 @@
+ 	.vi_num		= 1,
+ };
+ 
++static const struct sun8i_mixer_cfg sun50i_a100_mixer0_cfg = {
++	.lay_cfg = {
++		.ccsc		= CCSC_MIXER0_LAYOUT,
++		.de_type	= SUN8I_MIXER_DE2,
++		.vi_scaler_num	= 2,
++		.scaler_mask	= 0xf,
++		.scanline_yuv	= 2048,
++		.de2_fcc_alpha	= 1,
++	},
++	.de_type	= SUN8I_MIXER_DE2,
++	.mod_rate	= 300000000,
++	.ui_num		= 2,
++	.vi_num		= 2,
++};
++
+ static const struct sun8i_mixer_cfg sun50i_a64_mixer0_cfg = {
+ 	.lay_cfg = {
+ 		.ccsc		= CCSC_MIXER0_LAYOUT,
+@@ -911,6 +926,10 @@
+ 	{
+ 		.compatible = "allwinner,sun20i-d1-de2-mixer-1",
+ 		.data = &sun20i_d1_mixer1_cfg,
++	},
++	{
++		.compatible = "allwinner,sun50i-a100-de2-mixer-0",
++		.data = &sun50i_a100_mixer0_cfg,
+ 	},
+ 	{
+ 		.compatible = "allwinner,sun50i-a64-de2-mixer-0",
+diff -ruN a/drivers/gpu/drm/sun4i/sun8i_tcon_top.c b/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
+--- a/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
++++ b/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
+@@ -16,6 +16,7 @@
+ #include "sun8i_tcon_top.h"
+ 
+ struct sun8i_tcon_top_quirks {
++	bool has_tcon_tv0;
+ 	bool has_tcon_tv1;
+ 	bool has_dsi;
+ };
+@@ -81,9 +82,17 @@
+ 	if (mixer == 0) {
+ 		reg &= ~TCON_TOP_PORT_DE0_MSK;
+ 		reg |= FIELD_PREP(TCON_TOP_PORT_DE0_MSK, tcon);
++		if (FIELD_GET(TCON_TOP_PORT_DE1_MSK, reg) == tcon) {
++			reg &= ~TCON_TOP_PORT_DE1_MSK;
++			reg |= FIELD_PREP(TCON_TOP_PORT_DE1_MSK, (tcon + 1) & 0x3);
++		}
+ 	} else {
+ 		reg &= ~TCON_TOP_PORT_DE1_MSK;
+ 		reg |= FIELD_PREP(TCON_TOP_PORT_DE1_MSK, tcon);
++		if (FIELD_GET(TCON_TOP_PORT_DE0_MSK, reg) == tcon) {
++			reg &= ~TCON_TOP_PORT_DE0_MSK;
++			reg |= FIELD_PREP(TCON_TOP_PORT_DE0_MSK, (tcon + 1) & 0x3);
++		}
+ 	}
+ 	writel(reg, tcon_top->regs + TCON_TOP_PORT_SEL_REG);
+ 
+@@ -124,14 +133,31 @@
+ static int sun8i_tcon_top_bind(struct device *dev, struct device *master,
+ 			       void *data)
+ {
+-	struct platform_device *pdev = to_platform_device(dev);
++	return 0;
++}
++
++static void sun8i_tcon_top_unbind(struct device *dev, struct device *master,
++				  void *data)
++{
++}
++
++static const struct component_ops sun8i_tcon_top_ops = {
++	.bind	= sun8i_tcon_top_bind,
++	.unbind	= sun8i_tcon_top_unbind,
++};
++
++static int sun8i_tcon_top_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
+ 	struct clk_hw_onecell_data *clk_data;
+ 	struct sun8i_tcon_top *tcon_top;
+ 	const struct sun8i_tcon_top_quirks *quirks;
+ 	void __iomem *regs;
+ 	int ret, i;
+ 
+-	quirks = of_device_get_match_data(&pdev->dev);
++	quirks = of_device_get_match_data(dev);
++	if (!quirks)
++		return -EINVAL;
+ 
+ 	tcon_top = devm_kzalloc(dev, sizeof(*tcon_top), GFP_KERNEL);
+ 	if (!tcon_top)
+@@ -147,16 +173,14 @@
+ 	spin_lock_init(&tcon_top->reg_lock);
+ 
+ 	tcon_top->rst = devm_reset_control_get(dev, NULL);
+-	if (IS_ERR(tcon_top->rst)) {
+-		dev_err(dev, "Couldn't get our reset line\n");
+-		return PTR_ERR(tcon_top->rst);
+-	}
++	if (IS_ERR(tcon_top->rst))
++		return dev_err_probe(dev, PTR_ERR(tcon_top->rst),
++				     "Couldn't get our reset line\n");
+ 
+ 	tcon_top->bus = devm_clk_get(dev, "bus");
+-	if (IS_ERR(tcon_top->bus)) {
+-		dev_err(dev, "Couldn't get the bus clock\n");
+-		return PTR_ERR(tcon_top->bus);
+-	}
++	if (IS_ERR(tcon_top->bus))
++		return dev_err_probe(dev, PTR_ERR(tcon_top->bus),
++				     "Couldn't get the bus clock\n");
+ 
+ 	regs = devm_platform_ioremap_resource(pdev, 0);
+ 	tcon_top->regs = regs;
+@@ -191,10 +215,11 @@
+ 	 * to TVE clock parent.
+ 	 */
+ 	i = 0;
+-	clk_data->hws[CLK_TCON_TOP_TV0] =
+-		sun8i_tcon_top_register_gate(dev, "tcon-tv0", regs,
+-					     &tcon_top->reg_lock,
+-					     TCON_TOP_TCON_TV0_GATE, i++);
++	if (quirks->has_tcon_tv0)
++		clk_data->hws[CLK_TCON_TOP_TV0] =
++			sun8i_tcon_top_register_gate(dev, "tcon-tv0", regs,
++						     &tcon_top->reg_lock,
++						     TCON_TOP_TCON_TV0_GATE, i++);
+ 
+ 	if (quirks->has_tcon_tv1)
+ 		clk_data->hws[CLK_TCON_TOP_TV1] =
+@@ -221,8 +246,14 @@
+ 
+ 	dev_set_drvdata(dev, tcon_top);
+ 
++	ret = component_add(dev, &sun8i_tcon_top_ops);
++	if (ret)
++		goto err_del_provider;
++
+ 	return 0;
+ 
++err_del_provider:
++	of_clk_del_provider(dev->of_node);
+ err_unregister_gates:
+ 	for (i = 0; i < CLK_NUM; i++)
+ 		if (!IS_ERR_OR_NULL(clk_data->hws[i]))
+@@ -234,13 +265,15 @@
+ 	return ret;
+ }
+ 
+-static void sun8i_tcon_top_unbind(struct device *dev, struct device *master,
+-				  void *data)
++static void sun8i_tcon_top_remove(struct platform_device *pdev)
+ {
++	struct device *dev = &pdev->dev;
+ 	struct sun8i_tcon_top *tcon_top = dev_get_drvdata(dev);
+ 	struct clk_hw_onecell_data *clk_data = tcon_top->clk_data;
+ 	int i;
+ 
++	component_del(dev, &sun8i_tcon_top_ops);
++
+ 	of_clk_del_provider(dev->of_node);
+ 	for (i = 0; i < CLK_NUM; i++)
+ 		if (clk_data->hws[i])
+@@ -250,32 +283,23 @@
+ 	reset_control_assert(tcon_top->rst);
+ }
+ 
+-static const struct component_ops sun8i_tcon_top_ops = {
+-	.bind	= sun8i_tcon_top_bind,
+-	.unbind	= sun8i_tcon_top_unbind,
+-};
+-
+-static int sun8i_tcon_top_probe(struct platform_device *pdev)
+-{
+-	return component_add(&pdev->dev, &sun8i_tcon_top_ops);
+-}
+-
+-static void sun8i_tcon_top_remove(struct platform_device *pdev)
+-{
+-	component_del(&pdev->dev, &sun8i_tcon_top_ops);
+-}
+-
+ static const struct sun8i_tcon_top_quirks sun8i_r40_tcon_top_quirks = {
++	.has_tcon_tv0	= true,
+ 	.has_tcon_tv1	= true,
+ 	.has_dsi	= true,
+ };
+ 
+ static const struct sun8i_tcon_top_quirks sun20i_d1_tcon_top_quirks = {
++	.has_tcon_tv0	= true,
+ 	.has_dsi	= true,
+ };
+ 
++static const struct sun8i_tcon_top_quirks sun50i_a100_tcon_top_quirks = {
++	.has_dsi	= true,
++};
++
+ static const struct sun8i_tcon_top_quirks sun50i_h6_tcon_top_quirks = {
+-	/* Nothing special */
++	.has_tcon_tv0	= true,
+ };
+ 
+ /* sun4i_drv uses this list to check if a device node is a TCON TOP */
+@@ -287,6 +311,10 @@
+ 	{
+ 		.compatible = "allwinner,sun20i-d1-tcon-top",
+ 		.data = &sun20i_d1_tcon_top_quirks
++	},
++	{
++		.compatible = "allwinner,sun50i-a100-tcon-top",
++		.data = &sun50i_a100_tcon_top_quirks
+ 	},
+ 	{
+ 		.compatible = "allwinner,sun50i-h6-tcon-top",
+diff -ruN a/drivers/phy/allwinner/phy-sun6i-mipi-dphy.c b/drivers/phy/allwinner/phy-sun6i-mipi-dphy.c
+--- a/drivers/phy/allwinner/phy-sun6i-mipi-dphy.c
++++ b/drivers/phy/allwinner/phy-sun6i-mipi-dphy.c
+@@ -88,6 +88,7 @@
+ #define SUN6I_DPHY_ANA1_REG_VTTMODE		BIT(31)
+ #define SUN6I_DPHY_ANA1_REG_CSMPS(n)		(((n) & 3) << 28)
+ #define SUN6I_DPHY_ANA1_REG_SVTT(n)		(((n) & 0xf) << 24)
++#define SUN50I_DPHY_ANA1_REG_REVB_EN		BIT(5)
+ 
+ #define SUN6I_DPHY_ANA2_REG		0x54
+ #define SUN6I_DPHY_ANA2_EN_P2S_CPU(n)		(((n) & 0xf) << 24)
+@@ -182,6 +183,7 @@
+ struct sun6i_dphy_variant {
+ 	void	(*tx_power_on)(struct sun6i_dphy *dphy);
+ 	bool	rx_supported;
++	u32	ana1_extra;
+ };
+ 
+ struct sun6i_dphy {
+@@ -376,8 +378,8 @@
+ 	udelay(1);
+ 
+ 	regmap_update_bits(dphy->regs, SUN6I_DPHY_ANA1_REG,
+-			   SUN6I_DPHY_ANA1_REG_VTTMODE,
+-			   SUN6I_DPHY_ANA1_REG_VTTMODE);
++			   SUN6I_DPHY_ANA1_REG_VTTMODE | dphy->variant->ana1_extra,
++			   SUN6I_DPHY_ANA1_REG_VTTMODE | dphy->variant->ana1_extra);
+ 
+ 	regmap_update_bits(dphy->regs, SUN6I_DPHY_ANA2_REG,
+ 			   SUN6I_DPHY_ANA2_EN_P2S_CPU_MASK,
+@@ -619,6 +621,7 @@
+ 
+ static const struct sun6i_dphy_variant sun50i_a100_mipi_dphy_variant = {
+ 	.tx_power_on	= sun50i_a100_mipi_dphy_tx_power_on,
++	.ana1_extra	= SUN50I_DPHY_ANA1_REG_REVB_EN,
+ };
+ 
+ static const struct of_device_id sun6i_dphy_of_table[] = {

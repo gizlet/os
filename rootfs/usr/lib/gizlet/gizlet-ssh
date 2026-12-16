@@ -25,8 +25,24 @@ else
 fi
 keys=$dir
 [ -f /run/gizlet-data.ready ] && keys=/data/device/settings/ssh
+mkdir -p -m 0700 "$keys"
 key=$keys/ssh_host_ed25519_key
-[ -f "$key" ] || ssh-keygen -q -t ed25519 -N '' -C '' -f "$key" || say 'cannot create the ssh host key'
+# Validate an existing key so a zeroed/truncated file left by a sudden reset
+# after first boot is regenerated atomically instead of breaking sshd forever.
+if [ ! -s "$key" ] || ! ssh-keygen -y -P '' -f "$key" </dev/null >/dev/null 2>&1; then
+    rm -f "$key.new" "$key.new.pub"
+    if ssh-keygen -q -t ed25519 -N '' -C '' -f "$key.new"; then
+        sync "$key.new" "$key.new.pub" 2>/dev/null || sync
+        mv -f "$key.new" "$key"
+        mv -f "$key.new.pub" "$key.pub"
+        sync "$keys" 2>/dev/null || sync
+    else
+        rm -f "$key.new" "$key.new.pub"
+        say 'cannot create the ssh host key'
+    fi
+else
+    chmod 0600 "$key" 2>/dev/null || :
+fi
 [ "$keys" = "$dir" ] || ln -sf "$key" "$dir/ssh_host_ed25519_key"
 # The password set in the launcher or setup.ini (gizlet-switch ssh-password).
 /usr/lib/gizlet/gizlet-switch apply-password || say 'cannot install the ssh password'

@@ -3,7 +3,7 @@
 use crate::app::{App, Page};
 use crate::clock;
 use crate::settings::Language;
-use crate::system::{LinkKind, Snapshot, UsbDeviceMode};
+use crate::system::{LinkKind, Snapshot};
 use rayui::ffi::{self, Color, Texture2D};
 use rayui::icons;
 use rayui::paint::Painter;
@@ -163,7 +163,20 @@ impl BackgroundCache {
     pub fn draw(&mut self, p: &mut Painter, app: &App, dt: f32) -> bool {
         let pal = p.colors();
         if self.tex.id != 0 {
+            let opaque = p.opacity >= 0.999;
+            if opaque {
+                unsafe {
+                    ffi::rlDrawRenderBatchActive();
+                    ffi::rlDisableColorBlend();
+                }
+            }
             p.texture(self.tex, 0.0, 0.0, p.w, p.h, Color { r: 255, g: 255, b: 255, a: 255 });
+            if opaque {
+                unsafe {
+                    ffi::rlDrawRenderBatchActive();
+                    ffi::rlEnableColorBlend();
+                }
+            }
         } else {
             p.gradient_v(0.0, 0.0, p.w, p.h, pal.background_top, pal.background_bottom);
             let glow = alpha(pal.primary, if pal.dark { 0.09 } else { 0.1 });
@@ -285,37 +298,24 @@ pub(crate) enum UsbStatusIcon {
     Connected,
     /// USB Computer Mode is on and waiting for a computer cable.
     Waiting,
-    /// Turning off USB Computer Mode; waiting for the cable to be unplugged safely.
-    AwaitingUnplug,
 }
 
 /// Top-bar USB Computer Mode indicator state, if active.
 pub(crate) fn usb_status_icon(snap: &Snapshot) -> Option<UsbStatusIcon> {
-    let Ok(u) = &snap.usb_device else {
-        return None;
-    };
-    match u.mode {
-        UsbDeviceMode::Host => None,
-        UsbDeviceMode::AwaitingUnplug => Some(UsbStatusIcon::AwaitingUnplug),
-        UsbDeviceMode::Device => {
-            if snap.usb_internet() {
-                Some(UsbStatusIcon::Internet)
-            } else if u.relay_host.is_some() || u.cable_connected {
-                Some(UsbStatusIcon::Connected)
-            } else {
-                Some(UsbStatusIcon::Waiting)
-            }
-        }
+    let u = snap.active_usb_device_port()?;
+    if snap.usb_internet() {
+        Some(UsbStatusIcon::Internet)
+    } else if u.relay_host.is_some() || u.cable_connected {
+        Some(UsbStatusIcon::Connected)
+    } else {
+        Some(UsbStatusIcon::Waiting)
     }
 }
 
 /// Whether a non-gadget wired Ethernet or cellular/tethering link is active.
 pub(crate) fn has_wired_network(snap: &Snapshot) -> bool {
     let gadget = snap
-        .usb_device
-        .as_ref()
-        .ok()
-        .filter(|u| u.on())
+        .active_usb_device_port()
         .map(|u| u.iface.as_deref().unwrap_or("usb0"));
     snap.network.iter().any(|link| {
         Some(link.name.as_str()) != gadget
@@ -349,7 +349,6 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
             UsbStatusIcon::Internet => pal.success,
             UsbStatusIcon::Connected => pal.on_surface,
             UsbStatusIcon::Waiting => alpha(pal.on_surface, 0.30),
-            UsbStatusIcon::AwaitingUnplug => pal.warning,
         };
         usb(p, x + 13.0, cy, 26.0, color);
         x -= 20.0;
@@ -545,12 +544,12 @@ pub(super) fn cast_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::C
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system::{Link, UsbDeviceState};
+    use crate::system::{Link, UsbPortMode, UsbPortState};
 
     fn base_snap() -> Snapshot {
         let mut s = crate::system::probe(std::env::temp_dir());
         s.network.clear();
-        s.usb_device = Ok(UsbDeviceState::default());
+        s.usb_ports = Ok(vec![UsbPortState::default()]);
         s
     }
 
@@ -565,50 +564,49 @@ mod tests {
         assert!(!has_wired_network(&snap));
 
         // Device mode turned on, waiting for cable.
-        snap.usb_device = Ok(UsbDeviceState { mode: UsbDeviceMode::Device, ..Default::default() });
+        snap.usb_ports = Ok(vec![UsbPortState { mode: UsbPortMode::Device, ..Default::default() }]);
         assert_eq!(usb_status_icon(&snap), Some(UsbStatusIcon::Waiting));
 
         // Cable attached / direct link only (link-local address, sharing off).
-        snap.usb_device = Ok(UsbDeviceState {
-            mode: UsbDeviceMode::Device,
+        snap.usb_ports = Ok(vec![UsbPortState {
+            mode: UsbPortMode::Device,
             iface: Some("usb0".into()),
             cable_connected: true,
             ipv4: Some("169.254.12.34".into()),
             relay_host: Some("MacBook".into()),
             relay_sharing: false,
             ..Default::default()
-        });
+        }]);
         snap.network = vec![link("usb0", LinkKind::Ethernet, "169.254.12.34")];
         assert_eq!(usb_status_icon(&snap), Some(UsbStatusIcon::Connected));
         assert!(!has_wired_network(&snap), "gadget usb0 must not duplicate as wired icon");
 
         // Desktop sharing internet via usb-relay.
-        snap.usb_device.as_mut().unwrap().relay_sharing = true;
+        snap.usb_ports.as_mut().unwrap()[0].relay_sharing = true;
         assert_eq!(usb_status_icon(&snap), Some(UsbStatusIcon::Internet));
         assert!(!has_wired_network(&snap));
 
         // OS Internet Sharing via DHCP on usb0 even without desktop relay.
-        snap.usb_device = Ok(UsbDeviceState {
-            mode: UsbDeviceMode::Device,
+        snap.usb_ports = Ok(vec![UsbPortState {
+            mode: UsbPortMode::Device,
             iface: Some("usb0".into()),
             cable_connected: true,
             ipv4: Some("192.168.2.5".into()),
             relay_host: None,
             relay_sharing: false,
             ..Default::default()
-        });
+        }]);
         snap.network = vec![link("usb0", LinkKind::Ethernet, "192.168.2.5")];
         assert_eq!(usb_status_icon(&snap), Some(UsbStatusIcon::Internet));
         assert!(!has_wired_network(&snap));
 
-        // Turning off while cable is still plugged in.
-        snap.usb_device = Ok(UsbDeviceState {
-            mode: UsbDeviceMode::AwaitingUnplug,
-            cable_connected: true,
+        // Disabled mode hides the top-bar USB device indicator.
+        snap.usb_ports = Ok(vec![UsbPortState {
+            mode: UsbPortMode::Disabled,
             ..Default::default()
-        });
+        }]);
         snap.network.clear();
-        assert_eq!(usb_status_icon(&snap), Some(UsbStatusIcon::AwaitingUnplug));
+        assert_eq!(usb_status_icon(&snap), None);
     }
 
     #[test]

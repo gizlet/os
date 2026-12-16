@@ -1,0 +1,37 @@
+Add Kconfig and Makefile entries for the Allwinner A100 / A133 16-channel PWM
+controller driver (drivers/pwm/pwm-sun50i-a100.c).
+
+A100/A133 uses a 16-channel PWM block (PCGR at 0x40, PDZCR at 0x60, PER at
+0x80, PCR at 0x100+n*0x20, PPR at 0x104+n*0x20) that differs from the 6-channel
+H616 PWM controller (PER at 0x40, PCR at 0x60+n*0x20).
+
+--- a/drivers/pwm/Kconfig	2026-12-14 20:11:46
++++ b/drivers/pwm/Kconfig	2026-12-14 20:11:46
+@@ -736,6 +736,17 @@
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called pwm-sun4i.
+ 
++config PWM_SUN50I_A100
++	tristate "Allwinner A100/A133 16-channel PWM support"
++	depends on ARCH_SUNXI || COMPILE_TEST
++	depends on HAS_IOMEM && COMMON_CLK
++	help
++	  PWM framework driver for the 16-channel PWM controller found in
++	  Allwinner A100 / A133 SoCs (PCGR at 0x40, PER at 0x80, PCR at 0x100).
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called pwm-sun50i-a100.
++
+ config PWM_SUNPLUS
+ 	tristate "Sunplus PWM support"
+ 	depends on ARCH_SUNPLUS || COMPILE_TEST
+--- a/drivers/pwm/Makefile	2026-12-14 20:11:46
++++ b/drivers/pwm/Makefile	2026-12-14 20:11:46
+@@ -67,6 +67,7 @@
+ obj-$(CONFIG_PWM_STM32_LP)	+= pwm-stm32-lp.o
+ obj-$(CONFIG_PWM_STMPE)		+= pwm-stmpe.o
+ obj-$(CONFIG_PWM_SUN4I)		+= pwm-sun4i.o
++obj-$(CONFIG_PWM_SUN50I_A100)	+= pwm-sun50i-a100.o
+ obj-$(CONFIG_PWM_SUNPLUS)	+= pwm-sunplus.o
+ obj-$(CONFIG_PWM_TEGRA)		+= pwm-tegra.o
+ obj-$(CONFIG_PWM_TH1520)	+= pwm_th1520.o

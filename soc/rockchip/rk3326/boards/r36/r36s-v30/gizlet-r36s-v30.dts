@@ -8,17 +8,39 @@
 	model = "Game Console R36S V30";
 	compatible = "gameconsole,r36s-v30", "gameconsole,r35s", "gameconsole,r36s", "rockchip,rk3326";
 
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			internal-role = "wifi";
+			controllers = "ff300000.usb";
+		};
+	};
+
 	r36-wifi-power {
 		compatible = "gameconsole,r36s-v30-wifi-power";
 		wifi-supply = <&r36s_vcc_wifi>;
+		vbus-supply = <&otg_switch>;
+	};
+
+	gizlet-overclock {
+		cpu-default-mhz = <1296>;
+		cpu-overclock-mhz = <1416>;
+		cpu-active = <0>;
+		gpu-default-mhz = <480>;
+		gpu-overclock-mhz = <560>;
+		gpu-active = <0>;
 	};
 };
 
 /*
- * ROCKNIX runs the performance governor and drops the low CPU and GPU steps,
- * which leaves an idle R36S at 1.008 GHz on 1.175 V and the GPU at 560 MHz on
- * 1.15 V. Gizlet OS scales with schedutil and devfreq, so it restores the steps
- * of px30.dtsi: an idle launcher runs at 600 MHz on 0.95 V.
+ * ROCKNIX drops the low CPU and GPU OPP steps in rk3326.dtsi and adds 1416 MHz
+ * CPU / 560 MHz GPU overclock steps. Restore the mainline px30.dtsi tables so
+ * schedutil and devfreq idle at 600 MHz / 200 MHz on 0.95 V; boot.scr strips
+ * opp-1416000000 and opp-560000000 before booti by default (and under
+ * diag-safe) so stock boots stay at 1296 MHz / 480 MHz unless the user turns
+ * on overclock-cpu or overclock-gpu in Settings -> Battery.
  */
 &cpu0_opp_table {
 	opp-600000000 {
@@ -37,6 +59,13 @@
 	opp-1200000000 {
 		opp-hz = /bits/ 64 <1200000000>;
 		opp-microvolt = <1300000 1300000 1350000>;
+		clock-latency-ns = <40000>;
+	};
+
+	opp-1416000000 {
+		/delete-property/ turbo-mode;
+		opp-hz = /bits/ 64 <1416000000>;
+		opp-microvolt = <1350000 1350000 1350000>;
 		clock-latency-ns = <40000>;
 	};
 };
@@ -61,12 +90,18 @@
 		opp-hz = /bits/ 64 <480000000>;
 		opp-microvolt = <1125000>;
 	};
+
+	opp-560000000 {
+		opp-hz = /bits/ 64 <560000000>;
+		opp-microvolt = <1150000>;
+	};
 };
 
 /*
- * The OTG port defaults to USB host via usb-role-switch (inherited from
- * rk3326.dtsi) and can switch to device mode at runtime. dwc2 manages
- * otg_switch via vbus-supply so VBUS turns off when leaving host mode.
+ * The OTG port uses usb-role-switch (inherited from rk3326.dtsi) and switches
+ * explicitly between disabled (internal Wi-Fi), host, and device via
+ * gizlet-usb-mode. r36-wifi-power owns otg_switch so external 5 V VBUS stays
+ * off in disabled (internal Wi-Fi) and device modes.
  */
 &otg_switch {
 	/delete-property/ regulator-boot-on;
@@ -81,15 +116,17 @@
 	dr_mode = "otg";
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
+	/delete-property/ vbus-supply;
 };
 
 /*
  * The stock V30 tree names LDO9 vcc_wifi at 3.3 V; ROCKNIX leaves it unused.
  * Because the onboard RTL8188EU shares usb20_otg with the external OTG port,
- * r36s-v30-wifi-power enables LDO9 when iwd starts (unless an external wireless
- * adapter is already on OTG), disables it when iwd stops, and in USB Device
- * mode (mode=external_device) keeps LDO9 powered while soft-disconnecting the
- * RTL8188EU USB PHY so its unpowered ESD clamp diodes do not pull D+/D- low.
+ * r36s-v30-wifi-power owns both vcc_wifi and otg_switch under explicit modes:
+ * disabled (LDO9 on, VBUS off -> onboard Wi-Fi), host (LDO9 off, VBUS on ->
+ * external peripherals), and device (LDO9 on with RTL8188EU PHY soft-disconnected,
+ * VBUS off -> USB gadget). Keep LDO9 on in suspend so waking from sleep in
+ * device mode does not power-cycle RTL8188EU back onto D+/D-.
  */
 &rk817 {
 	regulators {
@@ -97,6 +134,10 @@
 			regulator-name = "vcc_wifi";
 			regulator-min-microvolt = <3300000>;
 			regulator-max-microvolt = <3300000>;
+
+			regulator-state-mem {
+				regulator-on-in-suspend;
+			};
 		};
 	};
 };

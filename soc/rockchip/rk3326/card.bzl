@@ -50,6 +50,7 @@ RK3326_CARD = {
             "dtb_name": p.dtb,
             "root": p.root,
             "legacy_models": getattr(p, "legacy_models", []),
+            "overclock": getattr(p, "overclock", {}),
         }
         for p in BOARDS
     ],

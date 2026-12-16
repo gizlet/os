@@ -39,9 +39,14 @@ with tempfile.TemporaryDirectory() as tmp:
 
     build = work / "build"
     build.mkdir()
-    img_bytes = b"fake-rk3326-gz-image"
+    soc_fixtures = (
+        ("rockchip", "rk3326", "gizlet-os-rk3326.img.gz", b"fake-rk3326-gz-image"),
+        ("allwinner", "h700", "gizlet-os-h700.img.gz", b"fake-h700-gz-image"),
+        ("allwinner", "a133", "gizlet-os-a133.img.gz", b"fake-a133-gz-image"),
+    )
     rt_bytes = b"fake-runtime-sqfs"
-    (build / "gizlet-os-rk3326.img.gz").write_bytes(img_bytes)
+    for _, _, filename, img_bytes in soc_fixtures:
+        (build / filename).write_bytes(img_bytes)
     (build / "gizlet-runtime-1.sqfs").write_bytes(rt_bytes)
     for name in ("gizlet-launcher", "gizlet-cli"):
         p = build / name
@@ -65,16 +70,17 @@ with tempfile.TemporaryDirectory() as tmp:
     assert manifest["schema_version"] == 1
     assert manifest["tag"] == "v0.9.0"
     assert manifest["commit"] == commit
-    assert list(manifest["boards"].keys()) == ["rockchip"]
-    entry = manifest["boards"]["rockchip"]["rk3326"]["image"]
-    expected_sha = hashlib.sha256(img_bytes).hexdigest()
-    assert entry == {
-        "path": "soc/rockchip/rk3326/gizlet-os-rk3326.img.gz",
-        "checksum": "soc/rockchip/rk3326/SHA256SUMS",
-        "sha256": expected_sha,
-        "bytes": len(img_bytes),
-    }, entry
-    assert (stable_out / "soc/rockchip/rk3326/SHA256SUMS").read_text() == f"{expected_sha}  gizlet-os-rk3326.img.gz\n"
+    assert sorted(manifest["boards"].keys()) == ["allwinner", "rockchip"]
+    for vendor, soc, filename, img_bytes in soc_fixtures:
+        entry = manifest["boards"][vendor][soc]["image"]
+        expected_sha = hashlib.sha256(img_bytes).hexdigest()
+        assert entry == {
+            "path": f"soc/{vendor}/{soc}/{filename}",
+            "checksum": f"soc/{vendor}/{soc}/SHA256SUMS",
+            "sha256": expected_sha,
+            "bytes": len(img_bytes),
+        }, (vendor, soc, entry)
+        assert (stable_out / f"soc/{vendor}/{soc}/SHA256SUMS").read_text() == f"{expected_sha}  {filename}\n"
     assert manifest["runtime"] == {"arm64": "runtime/gizlet-runtime-1.sqfs"}
     assert manifest["launcher"] == {"arm64": "launcher/gizlet-launcher-0.9.0.gizlet"}
     assert manifest["ota"]["protocol"] == 2

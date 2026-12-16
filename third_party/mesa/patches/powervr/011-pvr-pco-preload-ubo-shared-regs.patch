@@ -1,0 +1,677 @@
+pvr, pco: preload constant-offset UBO slices into shared registers
+
+Three issues kept Zink fragment and vertex shaders on PowerVR Rogue GE8300
+bound to per-pixel DRAM UBO loads:
+
+1. nir_lower_explicit_io() with nir_address_format_vec2_index_32bit_offset
+   leaves every UBO offset as load_vulkan_descriptor.z + const_offset until
+   pco_nir_lower_vk() lowers component 2 (.z) to 0. Because null-descriptor
+   lowering ran before pco_nir_lower_vk(), nir_src_is_const(*offset) was
+   always false, defeating the zero-BO fast path in patch 008 on every UBO.
+
+2. pco_lower_nir() also ran nir_lower_robust_access before
+   pco_nir_lower_null_descriptors, rewriting constant offsets into bcsel
+   instructions whenever robustBufferAccess was enabled (as in Zink).
+
+3. Even without null checks, ordinary UBO reads compiled to per-pixel
+   ld + wdf DRAM stalls instead of preloading into USC shared registers via
+   the PDS descriptor upload program (PVR_BUFFER_TYPE_UBO /
+   PVR_PDS_CONST_MAP_ENTRY_TYPE_CONSTANT_BUFFER).
+
+Fold load_vulkan_descriptor.z to 0 right after nir_lower_explicit_io(),
+run pco_nir_lower_null_descriptors before nir_lower_robust_access, and
+collect small constant-offset UBO slices (up to 4 bindings, 64 dwords
+total per VS/FS) for PDS DOUTD preloading into shared registers, with
+null/out-of-bounds bindings redirected to device->null_state.zero_bo.
+
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 74a54f8..f921eb7 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -23,6 +23,8 @@
+ 
+ #define PCO_POINT_SAMPLER 0xffff
+ #define PCO_IA_SAMPLER 0xfffe
++#define PCO_MAX_UBO_PRELOADS 4
++#define PCO_MAX_UBO_PRELOAD_DWORDS 64
+ 
+ /* Compiler-specific forward-declarations. */
+ typedef struct _pco_shader pco_shader;
+@@ -180,8 +182,23 @@ typedef struct _pco_binding_data {
+ 
+    /** Whether the descriptor binding is an inline uniform block. */
+    bool is_inline_ubo;
++
++   /** Whether the descriptor binding is a single (non-arrayed) UBO. */
++   bool is_ubo;
++
++   /** 1-based index into pco_common_data::ubo_preloads, or 0 if not preloaded. */
++   uint8_t ubo_preload_idx;
+ } pco_binding_data;
+ 
++/** PCO preloaded UBO slice data. */
++typedef struct _pco_ubo_preload {
++   uint16_t desc_set;
++   uint16_t binding;
++   unsigned offset_dw; /** Offset in DWORDs from the start of the UBO. */
++   unsigned count_dw; /** Number of DWORDs preloaded into shared regs. */
++   pco_range range; /** Allocated shared register range. */
++} pco_ubo_preload;
++
+ /** PCO descriptor set data. */
+ typedef struct _pco_descriptor_set_data {
+    pco_range range; /** Descriptor location range. */
+@@ -211,6 +228,10 @@ typedef struct _pco_common_data {
+    /** Push constant data. */
+    pco_push_const_data push_consts;
+ 
++   /** Preloaded UBO slices mapped into shared registers via PDS DOUTD. */
++   pco_ubo_preload ubo_preloads[PCO_MAX_UBO_PRELOADS];
++   unsigned num_ubo_preloads;
++
+    pco_range point_sampler;
+    pco_range ia_sampler;
+ 
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index 8c534dc..7292ac6 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -456,6 +456,239 @@ static inline bool is_inline_ubo(unsigned desc_set,
+    return binding_data->is_inline_ubo;
+ }
+ 
++static inline bool is_preloaded_ubo(unsigned desc_set,
++                                    unsigned binding,
++                                    const pco_common_data *common)
++{
++   if (desc_set >= ARRAY_SIZE(common->desc_sets))
++      return false;
++
++   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
++   if (!desc_set_data->bindings || binding >= desc_set_data->binding_count)
++      return false;
++
++   return desc_set_data->bindings[binding].ubo_preload_idx != 0;
++}
++
++static bool get_ubo_desc_binding(const nir_intrinsic_instr *intr,
++                                 unsigned *desc_set,
++                                 unsigned *binding,
++                                 bool *is_elem0)
++{
++   nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
++   if (!nir_scalar_is_intrinsic(scalar))
++      return false;
++
++   nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
++   if (load_vk_desc->intrinsic != nir_intrinsic_load_vulkan_descriptor)
++      return false;
++
++   nir_intrinsic_instr *vk_res_idx = nir_src_as_intrinsic(load_vk_desc->src[0]);
++   if (!vk_res_idx || vk_res_idx->intrinsic != nir_intrinsic_vulkan_resource_index)
++      return false;
++
++   *desc_set = nir_intrinsic_desc_set(vk_res_idx);
++   *binding = nir_intrinsic_binding(vk_res_idx);
++   if (is_elem0) {
++      *is_elem0 = nir_src_is_const(vk_res_idx->src[0]) &&
++                  nir_src_as_uint(vk_res_idx->src[0]) == 0;
++   }
++   return true;
++}
++
++struct ubo_preload_candidate {
++   uint16_t desc_set;
++   uint16_t binding;
++   unsigned min_dw;
++   unsigned max_dw;
++   bool invalid;
++};
++
++static void pco_nir_collect_ubo_preloads(nir_shader *nir,
++                                         pco_common_data *common)
++{
++   struct ubo_preload_candidate cands[16];
++   unsigned num_cands = 0;
++
++   nir_foreach_function_impl (impl, nir) {
++      nir_foreach_block (block, impl) {
++         nir_foreach_instr (instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_load_ubo)
++               continue;
++
++            unsigned desc_set;
++            unsigned binding;
++            bool is_elem0 = false;
++            if (!get_ubo_desc_binding(intr, &desc_set, &binding, &is_elem0))
++               continue;
++
++            if (desc_set >= ARRAY_SIZE(common->desc_sets))
++               continue;
++
++            pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
++            if (!desc_set_data->bindings || binding >= desc_set_data->binding_count)
++               continue;
++
++            const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
++            if (!binding_data->is_ubo)
++               continue;
++
++            struct ubo_preload_candidate *cand = NULL;
++            for (unsigned i = 0; i < num_cands; ++i) {
++               if (cands[i].desc_set == desc_set && cands[i].binding == binding) {
++                  cand = &cands[i];
++                  break;
++               }
++            }
++
++            if (!cand) {
++               if (num_cands == ARRAY_SIZE(cands))
++                  continue;
++
++               cand = &cands[num_cands++];
++               *cand = (struct ubo_preload_candidate){
++                  .desc_set = desc_set,
++                  .binding = binding,
++                  .min_dw = UINT32_MAX,
++                  .max_dw = 0,
++                  .invalid = false,
++               };
++            }
++
++            if (cand->invalid)
++               continue;
++
++            if (!is_elem0 || intr->def.bit_size != 32 ||
++                !nir_src_is_const(intr->src[1])) {
++               cand->invalid = true;
++               continue;
++            }
++
++            uint64_t off_bytes = nir_src_as_uint(intr->src[1]);
++            uint64_t end_bytes =
++               off_bytes + (uint64_t)intr->def.num_components * sizeof(uint32_t);
++            if ((off_bytes & 3U) != 0 ||
++                end_bytes > PVR_MAX_UNIFORM_BUFFER_RANGE) {
++               cand->invalid = true;
++               continue;
++            }
++
++            unsigned start_dw = off_bytes >> 2;
++            unsigned end_dw = end_bytes >> 2;
++            cand->min_dw = MIN2(cand->min_dw, start_dw);
++            cand->max_dw = MAX2(cand->max_dw, end_dw);
++         }
++      }
++   }
++
++   /* Prioritize smaller UBO slices so compact fragment uniform blocks fit first. */
++   for (unsigned i = 1; i < num_cands; ++i) {
++      struct ubo_preload_candidate key = cands[i];
++      unsigned key_span =
++         key.invalid || key.max_dw <= key.min_dw ? UINT32_MAX : key.max_dw - key.min_dw;
++      unsigned j = i;
++      while (j > 0) {
++         unsigned prev_span =
++            cands[j - 1].invalid || cands[j - 1].max_dw <= cands[j - 1].min_dw
++               ? UINT32_MAX
++               : cands[j - 1].max_dw - cands[j - 1].min_dw;
++         if (prev_span <= key_span)
++            break;
++         cands[j] = cands[j - 1];
++         --j;
++      }
++      cands[j] = key;
++   }
++
++   unsigned total_dw = 0;
++   for (unsigned i = 0; i < num_cands; ++i) {
++      if (cands[i].invalid || cands[i].max_dw <= cands[i].min_dw)
++         continue;
++
++      unsigned count_dw = cands[i].max_dw - cands[i].min_dw;
++      if (common->num_ubo_preloads >= PCO_MAX_UBO_PRELOADS ||
++          total_dw + count_dw > PCO_MAX_UBO_PRELOAD_DWORDS)
++         continue;
++
++      unsigned idx = common->num_ubo_preloads++;
++      common->ubo_preloads[idx] = (pco_ubo_preload){
++         .desc_set = cands[i].desc_set,
++         .binding = cands[i].binding,
++         .offset_dw = cands[i].min_dw,
++         .count_dw = count_dw,
++      };
++      common->desc_sets[cands[i].desc_set].bindings[cands[i].binding].ubo_preload_idx =
++         idx + 1;
++      total_dw += count_dw;
++   }
++}
++
++static bool zero_vk_desc_offset_cb(nir_builder *b,
++                                   nir_intrinsic_instr *intr,
++                                   UNUSED void *cb_data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_vulkan_descriptor ||
++       intr->def.num_components < 3)
++      return false;
++
++   b->cursor = nir_after_instr(&intr->instr);
++   nir_def *zero = NULL;
++   bool progress = false;
++
++   nir_foreach_use_safe (src, &intr->def) {
++      if (nir_src_is_if(src))
++         continue;
++
++      nir_instr *parent = nir_src_use_instr(src);
++      if (parent->type != nir_instr_type_alu)
++         continue;
++
++      nir_alu_instr *alu = nir_instr_as_alu(parent);
++      nir_alu_src *alu_src = container_of(src, nir_alu_src, src);
++      unsigned src_idx = alu_src - alu->src;
++      nir_component_mask_t read_mask =
++         nir_alu_instr_src_read_mask(alu, src_idx);
++      if (read_mask != BITFIELD_BIT(2))
++         continue;
++
++      if (!zero)
++         zero = nir_imm_intN_t(b, 0, intr->def.bit_size);
++
++      nir_src_rewrite(src, zero);
++      for (unsigned c = 0; c < NIR_MAX_VEC_COMPONENTS; ++c)
++         alu_src->swizzle[c] = 0;
++      progress = true;
++   }
++
++   return progress;
++}
++
++static bool pco_nir_zero_vk_desc_offset(nir_shader *nir)
++{
++   return nir_shader_intrinsics_pass(nir,
++                                     zero_vk_desc_offset_cb,
++                                     nir_metadata_control_flow,
++                                     NULL);
++}
++
++static bool preloaded_ubo_scalar_filter(const nir_intrinsic_instr *intr,
++                                        const void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_ubo)
++      return false;
++
++   unsigned desc_set;
++   unsigned binding;
++   if (!get_ubo_desc_binding(intr, &desc_set, &binding, NULL))
++      return false;
++
++   return is_preloaded_ubo(desc_set, binding, data);
++}
++
+ static bool should_vectorize_mem_cb(unsigned align_mul,
+                                     unsigned align_offset,
+                                     unsigned bit_size,
+@@ -497,7 +730,8 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
+       uint32_t packed_desc = nir_scalar_as_uint(scalar);
+ 
+       pco_unpack_desc(packed_desc, &desc_set, &binding);
+-      return !is_inline_ubo(desc_set, binding, common);
++      return !is_inline_ubo(desc_set, binding, common) &&
++             !is_preloaded_ubo(desc_set, binding, common);
+    }
+ 
+    return true;
+@@ -880,7 +1114,8 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
+       unsigned desc_set = nir_intrinsic_desc_set(vk_res_idx);
+       unsigned binding = nir_intrinsic_binding(vk_res_idx);
+ 
+-      return !is_inline_ubo(desc_set, binding, common);
++      return !is_inline_ubo(desc_set, binding, common) &&
++             !is_preloaded_ubo(desc_set, binding, common);
+    }
+ 
+    default:
+@@ -988,6 +1223,45 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+             NULL,
+             NULL);
+ 
++   /* pco_nir_lower_vk() always lowers component 2 (.z) of
++    * load_vulkan_descriptor to 0. Fold it to 0 here so constant-offset
++    * load_ubo instructions become constant before UBO preloading and
++    * null-descriptor lowering.
++    */
++   NIR_PASS(_, nir, nir_opt_copy_prop);
++   NIR_PASS(_, nir, pco_nir_zero_vk_desc_offset);
++   bool fold_progress;
++   do {
++      fold_progress = false;
++      NIR_PASS(fold_progress, nir, nir_opt_copy_prop);
++      NIR_PASS(fold_progress, nir, nir_opt_constant_folding);
++      NIR_PASS(fold_progress, nir, nir_opt_dce);
++   } while (fold_progress);
++
++   if (!internal && (nir->info.stage == MESA_SHADER_VERTEX ||
++                     nir->info.stage == MESA_SHADER_FRAGMENT)) {
++      pco_nir_collect_ubo_preloads(nir, &data->common);
++      if (data->common.num_ubo_preloads > 0) {
++         NIR_PASS(_,
++                  nir,
++                  nir_lower_io_to_scalar,
++                  nir_var_mem_ubo,
++                  preloaded_ubo_scalar_filter,
++                  &data->common);
++         NIR_PASS(_, nir, nir_opt_constant_folding);
++      }
++   }
++
++   /* Lower null descriptors before robust access so constant-offset UBO loads
++    * keep constant offsets and can skip the null check via the zero BO.
++    */
++   if (data->common.null_descriptor) {
++      NIR_PASS(_,
++               nir,
++               pco_nir_lower_null_descriptors,
++               pco_nir_lower_null_descriptor_all);
++   }
++
+    if (data->common.robust_buffer_access) {
+       NIR_PASS(_,
+                nir,
+@@ -1004,13 +1278,6 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+       data->cs.global_shmem = true;
+    }
+ 
+-   if (data->common.null_descriptor) {
+-      NIR_PASS(_,
+-               nir,
+-               pco_nir_lower_null_descriptors,
+-               pco_nir_lower_null_descriptor_all);
+-   }
+-
+    NIR_PASS(_, nir, pco_nir_lower_vk, data);
+    NIR_PASS(_, nir, pco_nir_lower_io, data);
+ 
+diff --git a/src/imagination/pco/pco_nir_io.c b/src/imagination/pco/pco_nir_io.c
+index 6700327..dad7693 100644
+--- a/src/imagination/pco/pco_nir_io.c
++++ b/src/imagination/pco/pco_nir_io.c
+@@ -21,17 +21,6 @@
+ #include <stdbool.h>
+ #include <stdio.h>
+ 
+-static inline bool is_inline_ubo(unsigned desc_set,
+-                                 unsigned binding,
+-                                 const pco_common_data *common)
+-{
+-   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
+-   assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
+-
+-   const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
+-   return binding_data->is_inline_ubo;
+-}
+-
+ /**
+  * \brief Lowers an I/O instruction.
+  *
+@@ -45,6 +34,8 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+ {
+    b->cursor = nir_before_instr(&intr->instr);
+ 
++   unsigned preload_offset_dw = 0;
++
+    switch (intr->intrinsic) {
+    case nir_intrinsic_load_push_constant:
+    case nir_intrinsic_load_shared:
+@@ -63,8 +54,16 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+ 
+       pco_unpack_desc(packed_desc, &desc_set, &binding);
+ 
+-      if (!is_inline_ubo(desc_set, binding, common))
++      const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
++      assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
++      const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
++
++      if (binding_data->ubo_preload_idx) {
++         preload_offset_dw =
++            common->ubo_preloads[binding_data->ubo_preload_idx - 1].offset_dw;
++      } else if (!binding_data->is_inline_ubo) {
+          return false;
++      }
+ 
+       break;
+    }
+@@ -78,7 +77,10 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+    assert(!nir_intrinsic_has_base(intr) || !nir_intrinsic_base(intr));
+ 
+    /* Byte offset to DWORD offset. */
+-   nir_src_rewrite(offset_src, nir_ushr_imm(b, offset_src->ssa, 2));
++   nir_def *dw_off = nir_ushr_imm(b, offset_src->ssa, 2);
++   if (preload_offset_dw)
++      dw_off = nir_iadd_imm(b, dw_off, -(int)preload_offset_dw);
++   nir_src_rewrite(offset_src, dw_off);
+ 
+    return true;
+ }
+diff --git a/src/imagination/pco/pco_trans_nir.c b/src/imagination/pco/pco_trans_nir.c
+index bf4e39c..63927d5 100644
+--- a/src/imagination/pco/pco_trans_nir.c
++++ b/src/imagination/pco/pco_trans_nir.c
+@@ -1277,6 +1277,31 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
+       elem = nir_src_comp_as_uint(intr->src[0], 1);
+    }
+ 
++   if (intr->intrinsic == nir_intrinsic_load_ubo) {
++      unsigned desc_set;
++      unsigned binding;
++      pco_unpack_desc(packed_desc, &desc_set, &binding);
++
++      assert(desc_set < ARRAY_SIZE(common->desc_sets));
++      const pco_descriptor_set_data *desc_set_data =
++         &common->desc_sets[desc_set];
++      assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
++      const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
++
++      if (binding_data->ubo_preload_idx) {
++         assert(!is_dynidx && !elem);
++         pco_range preload_range =
++            common->ubo_preloads[binding_data->ubo_preload_idx - 1].range;
++         return trans_load_common_store(tctx,
++                                        intr,
++                                        dest,
++                                        offset_src,
++                                        1,
++                                        false,
++                                        &preload_range);
++      }
++   }
++
+    unsigned stride;
+    unsigned count;
+    bool is_inline_ubo;
+diff --git a/src/imagination/vulkan/pds/pvr_pipeline_pds.c b/src/imagination/vulkan/pds/pvr_pipeline_pds.c
+index 0b58cba..e96b3ef 100644
+--- a/src/imagination/vulkan/pds/pvr_pipeline_pds.c
++++ b/src/imagination/vulkan/pds/pvr_pipeline_pds.c
+@@ -1606,6 +1606,20 @@ void pvr_pds_generate_descriptor_upload_program(
+       bool halt = last_dma && !input_program->secondary_program_present;
+ 
+       switch (buffer->type) {
++      case PVR_BUFFER_TYPE_UBO: {
++         struct pvr_const_map_entry_constant_buffer *const_buffer_entry;
++
++         const_buffer_entry =
++            pvr_prepare_next_pds_const_map_entry(&entry_write_state,
++                                                 sizeof(*const_buffer_entry));
++         const_buffer_entry->type =
++            PVR_PDS_CONST_MAP_ENTRY_TYPE_CONSTANT_BUFFER;
++         const_buffer_entry->desc_set = buffer->desc_set;
++         const_buffer_entry->binding = buffer->binding;
++         const_buffer_entry->offset = buffer->source_offset;
++         const_buffer_entry->size_in_dwords = buffer->size_in_dwords;
++         break;
++      }
+       case PVR_BUFFER_TYPE_DYNAMIC:
+       case PVR_BUFFER_TYPE_PUSH_CONSTS:
+       case PVR_BUFFER_TYPE_BLEND_CONSTS:
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 26d5e16..f5ec286 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -5871,6 +5871,59 @@ static VkResult pvr_setup_descriptor_mappings(
+          break;
+       }
+ 
++      case PVR_PDS_CONST_MAP_ENTRY_TYPE_CONSTANT_BUFFER: {
++         const struct pvr_const_map_entry_constant_buffer *cb_entry =
++            (struct pvr_const_map_entry_constant_buffer *)entries;
++         const uint32_t desc_set = cb_entry->desc_set;
++         const uint32_t binding = cb_entry->binding;
++         const uint64_t zero_addr =
++            device->null_state.zero_bo->vma->dev_addr.addr;
++         uint64_t ubo_addr = zero_addr;
++
++         assert(desc_set < PVR_MAX_DESCRIPTOR_SETS);
++         struct pvr_descriptor_set *descriptor_set =
++            desc_state->sets[desc_set];
++         if (descriptor_set && descriptor_set->layout &&
++             binding < descriptor_set->layout->binding_count) {
++            const struct pvr_descriptor_set_layout_binding *layout_binding =
++               &descriptor_set->layout->bindings[binding];
++            struct pvr_buffer_descriptor buf_desc = { 0 };
++
++            if (layout_binding->dynamic_buffer_idx != ~0U) {
++               buf_desc =
++                  descriptor_set->dynamic_buffers[layout_binding->dynamic_buffer_idx];
++            } else if (layout_binding->offset != ~0U) {
++               const uint8_t *desc_data =
++                  descriptor_set->pool
++                     ? (const uint8_t *)descriptor_set->mapping
++                     : container_of(descriptor_set,
++                                    struct pvr_push_descriptor_set,
++                                    instantiate_set)->data;
++               if (desc_data) {
++                  memcpy(&buf_desc,
++                         desc_data + layout_binding->offset,
++                         sizeof(buf_desc));
++               }
++            }
++
++            const uint64_t end_bytes =
++               (uint64_t)cb_entry->offset +
++               (uint64_t)cb_entry->size_in_dwords * sizeof(uint32_t);
++            if (buf_desc.addr && buf_desc.addr != zero_addr &&
++                buf_desc.size >= end_bytes) {
++               ubo_addr = buf_desc.addr + buf_desc.offset + cb_entry->offset;
++            }
++         }
++
++         PVR_WRITE(qword_buffer,
++                   ubo_addr,
++                   cb_entry->const_offset,
++                   pds_info->data_size_in_dwords);
++
++         entries += sizeof(*cb_entry);
++         break;
++      }
++
+       case PVR_PDS_CONST_MAP_ENTRY_TYPE_DESCRIPTOR_SET: {
+          const struct pvr_const_map_entry_descriptor_set *desc_set_entry =
+             (struct pvr_const_map_entry_descriptor_set *)entries;
+@@ -10410,6 +10463,7 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+       state->render_pass_info.pass;
+    VkPipelineStageFlags2 vk_src_stage_mask = 0U;
+    VkPipelineStageFlags2 vk_dst_stage_mask = 0U;
++   VkAccessFlags2 vk_dst_access_mask = 0U;
+    bool is_stencil_store_load_needed;
+    uint32_t required_stage_mask = 0U;
+    uint32_t src_stage_mask;
+@@ -10422,6 +10476,7 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+    for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
+       vk_src_stage_mask |= pDependencyInfo->pMemoryBarriers[i].srcStageMask;
+       vk_dst_stage_mask |= pDependencyInfo->pMemoryBarriers[i].dstStageMask;
++      vk_dst_access_mask |= pDependencyInfo->pMemoryBarriers[i].dstAccessMask;
+    }
+ 
+    for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
+@@ -10429,6 +10484,14 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+          pDependencyInfo->pBufferMemoryBarriers[i].srcStageMask;
+       vk_dst_stage_mask |=
+          pDependencyInfo->pBufferMemoryBarriers[i].dstStageMask;
++      vk_dst_access_mask |=
++         pDependencyInfo->pBufferMemoryBarriers[i].dstAccessMask;
++   }
++
++   if (vk_dst_access_mask & (VK_ACCESS_2_UNIFORM_READ_BIT |
++                             VK_ACCESS_2_SHADER_READ_BIT |
++                             VK_ACCESS_2_MEMORY_READ_BIT)) {
++      state->dirty.gfx_desc_dirty = true;
+    }
+ 
+    for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 0d1b4f8..becda35 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -544,6 +544,22 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
+       };
+    }
+ 
++   for (unsigned u = 0; u < data->common.num_ubo_preloads; ++u) {
++      const pco_ubo_preload *preload = &data->common.ubo_preloads[u];
++      if (!preload->range.count)
++         continue;
++
++      assert(program.buffer_count < PVR_PDS_MAX_BUFFERS);
++      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
++         .type = PVR_BUFFER_TYPE_UBO,
++         .size_in_dwords = preload->range.count,
++         .destination = preload->range.start,
++         .desc_set = preload->desc_set,
++         .binding = preload->binding,
++         .source_offset = preload->offset_dw * sizeof(uint32_t),
++      };
++   }
++
+    if (stage == MESA_SHADER_FRAGMENT && data->fs.blend_consts.count > 0) {
+       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+          .type = PVR_BUFFER_TYPE_BLEND_CONSTS,
+@@ -2505,6 +2521,11 @@ static void pvr_init_descriptors(pco_data *data,
+ 
+          binding_data->is_inline_ubo = layout_binding->type ==
+                                        VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
++
++         binding_data->is_ubo =
++            (layout_binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
++             layout_binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) &&
++            layout_binding->descriptor_count == 1;
+       }
+    }
+ }
+@@ -2638,6 +2659,22 @@ static void pvr_setup_descriptors(pco_data *data,
+       data->common.shareds += count;
+    }
+ 
++   for (unsigned u = 0; u < data->common.num_ubo_preloads; ++u) {
++      pco_ubo_preload *preload = &data->common.ubo_preloads[u];
++      const pco_descriptor_set_data *desc_set_data =
++         &data->common.desc_sets[preload->desc_set];
++      if (!desc_set_data->used ||
++          !desc_set_data->bindings[preload->binding].used)
++         continue;
++
++      assert(preload->count_dw > 0);
++      preload->range = (pco_range){
++         .start = data->common.shareds,
++         .count = preload->count_dw,
++      };
++      data->common.shareds += preload->count_dw;
++   }
++
+    if (data->common.uses.point_sampler) {
+       data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+       data->common.point_sampler = (pco_range){

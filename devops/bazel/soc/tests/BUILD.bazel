@@ -8,4 +8,5 @@ exports_files([
     "ota_fixture.sh",
     "qemu_test.py",
     "rootfs_test.py",
+    "sunxi_card_test.py",
 ])

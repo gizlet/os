@@ -30,23 +30,57 @@ _write = rule(
     },
 )
 
+def _oc_opp(profile, kind):
+    spec = getattr(profile, "overclock", {}).get(kind)
+    return spec["opp"] if spec else "none"
+
+def _board_manifest_entry(profile):
+    entry = {
+        "id": profile.name,
+        "dtb": profile.dtb,
+        "name": profile.label,
+        "hint": profile.hint,
+        "root": profile.root,
+    }
+    overclock = getattr(profile, "overclock", {})
+    if overclock:
+        entry["overclock"] = {
+            kind: {
+                "default_mhz": spec["default_mhz"],
+                "max_mhz": spec["max_mhz"],
+            }
+            for kind, spec in overclock.items()
+        }
+    return entry
+
 def image_templates(profiles, aliases):
     fallback = profiles[0]
-    manual_root_branches = []
+    manual_board_branches = []
     for profile in profiles:
+        lines = []
         if profile.root != fallback.root:
-            keyword = "if" if not manual_root_branches else "elif"
-            manual_root_branches.append(
-                '    %s test "${gizlet_select_file}" = \'%s\'; then\n        setenv gizlet_root %s' % (
+            lines.append("        setenv gizlet_root %s" % profile.root)
+        cpu_opp = _oc_opp(profile, "cpu")
+        gpu_opp = _oc_opp(profile, "gpu")
+        if cpu_opp != "none":
+            lines.append("        setenv gizlet_oc_cpu_opp %s" % cpu_opp)
+        if gpu_opp != "none":
+            lines.append("        setenv gizlet_oc_gpu_opp %s" % gpu_opp)
+        if lines:
+            keyword = "if" if not manual_board_branches else "elif"
+            manual_board_branches.append(
+                '    %s test "${gizlet_select_file}" = \'%s\'; then\n%s' % (
                     keyword,
                     profile.dtb,
-                    profile.root,
+                    "\n".join(lines),
                 ),
             )
-    manual_roots = ("\n".join(manual_root_branches) + "\n    fi") if manual_root_branches else ""
+    manual_boards = ("\n".join(manual_board_branches) + "\n    fi") if manual_board_branches else ""
 
     branches = []
     for profile in profiles:
+        if not profile.detect:
+            continue
         conditions = [
             "test \"${%s}\" = '%s'" % (key, value)
             for key, value in profile.detect.items()
@@ -54,11 +88,15 @@ def image_templates(profiles, aliases):
         branches.append("""elif {conditions}; then
     setenv gizlet_selection {name}
     setenv gizlet_dtb dtbs/{dtb}
-    setenv gizlet_root {root}""".format(
+    setenv gizlet_root {root}
+    setenv gizlet_oc_cpu_opp {oc_cpu_opp}
+    setenv gizlet_oc_gpu_opp {oc_gpu_opp}""".format(
             conditions = " && ".join(conditions),
             name = profile.name,
             dtb = profile.dtb,
             root = profile.root,
+            oc_cpu_opp = _oc_opp(profile, "cpu"),
+            oc_gpu_opp = _oc_opp(profile, "gpu"),
         ))
     _render(
         name = "boot_commands",
@@ -67,7 +105,9 @@ def image_templates(profiles, aliases):
         substitutions = {
             "@DTB@": fallback.dtb,
             "@ROOT@": fallback.root,
-            "@MANUAL_ROOTS@": manual_roots,
+            "@OC_CPU_OPP@": _oc_opp(fallback, "cpu"),
+            "@OC_GPU_OPP@": _oc_opp(fallback, "gpu"),
+            "@MANUAL_BOARDS@": manual_boards,
             "@DETECT@": "\n".join(branches),
         },
     )
@@ -79,16 +119,7 @@ def image_templates(profiles, aliases):
     boards_manifest = {
         "schema_version": 1,
         "default_dtb": fallback.dtb,
-        "boards": [
-            {
-                "id": p.name,
-                "dtb": p.dtb,
-                "name": p.label,
-                "hint": p.hint,
-                "root": p.root,
-            }
-            for p in profiles
-        ],
+        "boards": [_board_manifest_entry(p) for p in profiles],
     }
     _write(
         name = "boards_manifest",

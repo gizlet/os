@@ -110,6 +110,17 @@ const fn eviocgabs(abs: u64) -> libc::c_ulong {
 }
 const EVIOCGID: libc::c_ulong = ioc(2, 0x02, 8);
 const EVIOCGNAME: libc::c_ulong = ioc(2, 0x06, 64);
+/// Udev symlink naming each board's dedicated volume-key input device.
+const VOLUME_KEYS_LINK: &str = "/dev/input/gizlet-volume-keys";
+
+fn resolve_volume_device(explicit: Option<&Path>, link: &Path) -> Option<PathBuf> {
+    explicit.or(Some(link)).and_then(|p| fs::canonicalize(p).ok())
+}
+
+fn is_dedicated_volume_device(name: &str, canonical: Option<&Path>, volume_device: Option<&Path>) -> bool {
+    matches!(name, "gpio-keys-vol" | "gpio-keys-volume")
+        || volume_device.is_some_and(|v| canonical == Some(v))
+}
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -131,8 +142,9 @@ fn install_shutdown_signals() {
 }
 
 /// Runs the service until it is stopped. VOLUME_DEVICE is the volume keys'
-/// event node when an older base system names it; otherwise the device called
-/// `gpio-keys-vol` is used.
+/// event node when an older base system names it; otherwise the udev symlink
+/// `/dev/input/gizlet-volume-keys` (or `gpio-keys-vol` / `gpio-keys-volume`)
+/// is used.
 pub fn run(volume_device: Option<&str>) -> io::Result<()> {
     install_shutdown_signals();
     let control_path = sys::control_socket();
@@ -1378,7 +1390,15 @@ impl Service {
         let Ok(dir) = fs::read_dir("/dev/input") else { return };
         let mut paths: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))).collect();
         paths.sort();
-        let volume_device = self.volume_device.as_ref().and_then(|p| fs::canonicalize(p).ok());
+        let volume_device = resolve_volume_device(self.volume_device.as_deref(), Path::new(VOLUME_KEYS_LINK));
+        if let Some(target) = volume_device.as_deref() {
+            for device in &mut self.devices {
+                if !device.dedicated_volume && fs::canonicalize(&device.path).ok().as_deref() == Some(target) {
+                    device.dedicated_volume = true;
+                    device.volume = true;
+                }
+            }
+        }
         for path in paths {
             if self.devices.iter().any(|d| d.path == path) {
                 continue;
@@ -1862,7 +1882,7 @@ impl Device {
         let mut dev_id = [0u16; 4];
         let bus = if unsafe { libc::ioctl(fd, EVIOCGID, dev_id.as_mut_ptr()) } >= 0 { dev_id[0] } else { 0 };
         let has_vol_keys = [KEY_MUTE, KEY_VOLUMEDOWN, KEY_VOLUMEUP].iter().any(|k| has(&keys, *k as usize));
-        let dedicated_volume = name == "gpio-keys-vol" || volume_device.is_some_and(|v| canonical.as_deref() == Some(v));
+        let dedicated_volume = is_dedicated_volume_device(&name, canonical.as_deref(), volume_device);
         // Listen to USB HID inline headset / keyboard volume keys too; Bluetooth remotes
         // are handled by gizlet-bt-remote so BUS_BLUETOOTH is left out to avoid double steps.
         let volume = dedicated_volume || (bus == BUS_USB && has_vol_keys);
@@ -2702,5 +2722,30 @@ mod tests {
 
         hydrate_saved_mute(&mut state, AudioTarget::Speaker, SavedVolume::new(40, true));
         assert_eq!(state.muted_step_for(&AudioTarget::Speaker), Some(8));
+    }
+
+    #[test]
+    fn resolves_volume_device_symlink_and_board_names() {
+        let dir = std::env::temp_dir().join(format!("gizlet-vol-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let event_node = dir.join("event3");
+        let link = dir.join("gizlet-volume-keys");
+        fs::write(&event_node, b"").unwrap();
+        std::os::unix::fs::symlink(&event_node, &link).unwrap();
+        let expected = fs::canonicalize(&event_node).unwrap();
+
+        // When no explicit path is passed (--system-ui), fall back to the udev symlink.
+        assert_eq!(resolve_volume_device(None, &link), Some(expected.clone()));
+        assert_eq!(resolve_volume_device(None, &dir.join("missing")), None);
+        assert_eq!(resolve_volume_device(Some(&event_node), &dir.join("missing")), Some(expected.clone()));
+
+        assert!(is_dedicated_volume_device("gpio-keys-vol", None, None));
+        assert!(is_dedicated_volume_device("gpio-keys-volume", None, None));
+        assert!(is_dedicated_volume_device("gpio-keys", Some(&expected), Some(&expected)));
+        assert!(is_dedicated_volume_device("5070800.lradc", Some(&expected), Some(&expected)));
+        assert!(!is_dedicated_volume_device("gpio-keys-lid", None, Some(&expected)));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,9 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "config/gizlet-cpufreq.conf",
+    "kernel/sun4i-usb-phy-role-switch.patch",
+    "storage/media.mount",
+    "storage/sunxi-disk@.service",
+    "storage/sunxi-mount-disk",
+])

@@ -41,28 +41,33 @@ def check(dtb, fdt, check_device_tree):
         ("opp-1008000000", "1175000 1175000 1350000"),
         ("opp-1200000000", "1300000 1300000 1350000"),
         ("opp-1296000000", "1350000 1350000 1350000"),
+        ("opp-1416000000", "1350000 1350000 1350000"),
     ]:
         assert fdt(dtb, f"/opp-table-0/{opp}", "opp-microvolt", "u") == microvolt
     assert fdt(dtb, "/opp-table-0/opp-600000000", "opp-suspend") == ""
     try:
-        fdt(dtb, "/opp-table-0/opp-1416000000", "opp-hz")
+        fdt(dtb, "/opp-table-0/opp-1416000000", "turbo-mode")
     except subprocess.CalledProcessError:
         pass
     else:
-        raise AssertionError("opp-1416000000 should be removed from /opp-table-0 on R36S-V12")
+        raise AssertionError("opp-1416000000 should drop turbo-mode so boot.scr opt-in works immediately")
     for opp, microvolt in [
         ("opp-200000000", "950000"),
         ("opp-300000000", "975000"),
         ("opp-400000000", "1050000"),
         ("opp-480000000", "1125000"),
+        ("opp-560000000", "1150000"),
     ]:
         assert fdt(dtb, f"/opp-table-1/{opp}", "opp-microvolt", "u") == microvolt
-    try:
-        fdt(dtb, "/opp-table-1/opp-560000000", "opp-hz")
-    except subprocess.CalledProcessError:
-        pass
-    else:
-        raise AssertionError("opp-560000000 should be removed from /opp-table-1 on R36S-V12")
+    for prop, expected in [
+        ("cpu-default-mhz", "1296"),
+        ("cpu-overclock-mhz", "1416"),
+        ("cpu-active", "0"),
+        ("gpu-default-mhz", "480"),
+        ("gpu-overclock-mhz", "560"),
+        ("gpu-active", "0"),
+    ]:
+        assert fdt(dtb, "/gizlet-overclock", prop, "u") == expected
 
     assert fdt(dtb, "/mmc@ff390000", "status") == "okay"
     try:
@@ -75,6 +80,10 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, "/usb@ff300000", "dr_mode") == "otg"
     assert fdt(dtb, "/usb@ff300000", "usb-role-switch") == ""
     assert fdt(dtb, "/usb@ff300000", "role-switch-default-mode") == "peripheral"
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "label") == "otg"
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == ["disabled", "host", "device"]
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "default-mode") == "disabled"
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "controllers", "s").split() == ["ff300000.usb"]
     assert fdt(dtb, "/usb@ff300000", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
     try:
         fdt(dtb, "/vcc_host", "regulator-boot-on")

@@ -12,6 +12,8 @@ def _g31_driver_impl(ctx):
     }
     for patch in ctx.files.patches:
         inputs[patch] = "patches/" + patch.basename
+    for patch in ctx.files.powervr_patches:
+        inputs[patch] = "powervr_patches/" + patch.basename
     pgo = ctx.var.get("gizlet_g31_pgo", "off")
     lto = ctx.var.get("gizlet_g31_lto", "0")
     if pgo not in ["off", "generate", "use"] or lto not in ["0", "1"]:
@@ -38,6 +40,7 @@ g31_driver = rule(
     implementation = _g31_driver_impl,
     attrs = KRUN_ATTRS | {
         "patches": attr.label_list(mandatory = True, allow_empty = False, allow_files = [".patch"]),
+        "powervr_patches": attr.label_list(mandatory = True, allow_empty = False, allow_files = [".patch"]),
         "training": attr.label_list(allow_files = [".gcda"]),
         "_archive": attr.label(default = Label("@mesa//:mesa-26.3.2.tar.xz"), allow_single_file = True),
         "_app_profile": attr.label(default = Label(":patches/zenith/01-zenith-panfrost.conf"), allow_single_file = True),

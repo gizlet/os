@@ -26,6 +26,7 @@ pub use gizlet_launcher::bluetooth::{AdapterInfo, BtDevice, BtState, DeviceKind}
 pub use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
 pub use gizlet_launcher::diagnostics::usb_route::UsbRouteReport;
 pub use gizlet_launcher::network::{Kind as LinkKind, Link};
+pub use gizlet_launcher::overclock::{OverclockOption, OverclockState, OverclockTarget};
 pub use gizlet_launcher::usb::UsbDevice;
 pub use gizlet_launcher::usb_audio::UsbAudioCard;
 pub use load::{Load, LoadMeter};
@@ -35,7 +36,7 @@ use gizlet_launcher::BgWriter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Why a device cannot be used.
@@ -100,17 +101,48 @@ pub struct WifiNetwork {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub enum UsbDeviceMode {
+pub enum UsbPortMode {
+    Disabled,
     #[default]
     Host,
     Device,
-    AwaitingUnplug,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct UsbDeviceState {
-    pub mode: UsbDeviceMode,
+impl UsbPortMode {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Host => "host",
+            Self::Device => "device",
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "disabled" => Some(Self::Disabled),
+            "host" => Some(Self::Host),
+            "device" => Some(Self::Device),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbPortState {
+    pub id: String,
+    pub label: String,
+    pub supported_modes: Vec<UsbPortMode>,
+    pub default_mode: UsbPortMode,
+    pub mode: UsbPortMode,
+    pub configured_mode: UsbPortMode,
+    pub internal_role: Option<String>,
+    /// True on R36S V30 where entering Device mode must soft-disconnect
+    /// onboard RTL8188EU on an idle bus (unplug cable before switching).
+    pub quiesce_wifi: bool,
+    pub controllers: Vec<String>,
+    pub error: Option<String>,
     pub iface: Option<String>,
     pub udc_state: Option<String>,
     pub cable_connected: bool,
@@ -120,19 +152,62 @@ pub struct UsbDeviceState {
     pub relay_sharing: bool,
 }
 
-impl UsbDeviceState {
-    pub fn on(&self) -> bool {
-        self.mode != UsbDeviceMode::Host
+impl Default for UsbPortState {
+    fn default() -> Self {
+        Self {
+            id: "port-otg".into(),
+            label: "otg".into(),
+            supported_modes: vec![UsbPortMode::Disabled, UsbPortMode::Host, UsbPortMode::Device],
+            default_mode: UsbPortMode::Host,
+            mode: UsbPortMode::Host,
+            configured_mode: UsbPortMode::Host,
+            internal_role: None,
+            quiesce_wifi: false,
+            controllers: Vec::new(),
+            error: None,
+            iface: None,
+            udc_state: None,
+            cable_connected: false,
+            ipv4: None,
+            ipv6_ll: None,
+            relay_host: None,
+            relay_sharing: false,
+        }
+    }
+}
+
+impl UsbPortState {
+    pub fn is_switchable(&self) -> bool {
+        self.supported_modes.len() > 1
+    }
+
+    pub fn shares_wifi(&self) -> bool {
+        self.internal_role.as_deref() == Some("wifi")
+    }
+
+    pub fn is_device(&self) -> bool {
+        self.mode == UsbPortMode::Device
+    }
+
+    pub fn matches_device(&self, dev: &UsbDevice) -> bool {
+        let Some(path) = dev.sysfs_path.as_deref() else {
+            return false;
+        };
+        self.controllers
+            .iter()
+            .any(|ctrl| path.contains(&format!("/{ctrl}/")))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub enum UsbGadgetError {
-    /// Refused to return to host mode while a computer cable is still attached (VBUS safety).
+pub enum UsbModeError {
+    /// Host mode blocked because a computer USB cable is attached (5V conflict guard).
     CableAttached,
-    /// Refused to enter device mode while an external USB peripheral is attached.
-    ExternalPeripheral(String),
+    /// R36S V30 onboard RTL8188EU failed to quiesce (typically OTG cable attached).
+    WifiQuiesceFailed,
+    UnsupportedMode,
+    NoHardware,
     Message(String),
 }
 
@@ -209,10 +284,11 @@ pub enum Request {
     SetVolume(f32),
     Ssh(bool),
     SshPassword(String),
-    UsbDevice(bool),
+    SetUsbPortMode { port_id: String, mode: UsbPortMode },
     TimeZone(String),
     /// A name for the device, or an empty one to go back to the default.
     Hostname(String),
+    SetOverclock { target: OverclockTarget, enabled: bool },
     Power(PowerAction),
 }
 
@@ -239,8 +315,9 @@ pub enum Event {
     BtGuidedNearby { result: Result<Vec<BtDevice>, String>, finished: bool },
     BtPasskey(Option<BtPasskey>),
     BtAction { address: String, result: Result<(), String> },
-    UsbDeviceSettled,
-    UsbDeviceError(UsbGadgetError),
+    UsbPortSettled,
+    UsbPortError { #[allow(dead_code)] port_id: String, error: UsbModeError },
+    OverclockSettled { target: OverclockTarget, result: Result<(), String> },
     Failed(String),
 }
 
@@ -253,9 +330,10 @@ pub struct Snapshot {
     pub wifi: Result<WifiState, Missing>,
     pub bluetooth: Result<BtState, Missing>,
     pub ssh: Result<SshState, Missing>,
-    pub usb_device: Result<UsbDeviceState, Missing>,
+    pub usb_ports: Result<Vec<UsbPortState>, Missing>,
     pub clock: Result<ClockState, Missing>,
     pub power: Vec<PowerAction>,
+    pub overclock: Option<OverclockState>,
     pub info: Info,
     pub load: Load,
     /// The device's name now; `NAME.local` on the network where it can be renamed.
@@ -284,16 +362,36 @@ impl Snapshot {
         self.network.iter().find_map(Link::address).map(|address| address.to_string())
     }
 
+    /// The first USB port currently active in Device mode (CDC-NCM computer link).
+    pub fn active_usb_device_port(&self) -> Option<&UsbPortState> {
+        self.usb_ports
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|p| p.is_device())
+    }
+
+    /// Whether any physical USB port is currently in Device mode.
+    pub fn any_usb_device(&self) -> bool {
+        self.active_usb_device_port().is_some()
+    }
+
+    /// The first port sharing its bus with onboard Wi-Fi that is not in Disabled mode.
+    pub fn shared_wifi_blocked_port(&self) -> Option<&UsbPortState> {
+        self.usb_ports
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|p| p.shares_wifi() && p.mode != UsbPortMode::Disabled)
+    }
+
     /// Whether the handheld currently has internet access via USB Computer Mode:
     /// either through Gizlet Desktop's zero-config `usb-relay` sharing or via a
     /// routable (non-link-local) IPv4/IPv6 address assigned to the USB gadget NIC.
     pub fn usb_internet(&self) -> bool {
-        let Ok(u) = &self.usb_device else {
+        let Some(u) = self.active_usb_device_port() else {
             return false;
         };
-        if u.mode != UsbDeviceMode::Device {
-            return false;
-        }
         if u.relay_sharing {
             return true;
         }
@@ -363,14 +461,19 @@ pub trait Ssh: Send {
     fn set_password(&mut self, password: &str) -> Result<(), String>;
 }
 
-pub trait UsbGadget: Send {
-    fn state(&mut self) -> Result<UsbDeviceState, String>;
-    fn set(&mut self, on: bool) -> Result<(), UsbGadgetError>;
+pub trait UsbPorts: Send {
+    fn state(&mut self) -> Result<Vec<UsbPortState>, String>;
+    fn set_mode(&mut self, port_id: &str, mode: UsbPortMode) -> Result<(), UsbModeError>;
 }
 
 pub trait Power: Send {
     fn actions(&self) -> Vec<PowerAction>;
     fn run(&mut self, action: PowerAction) -> Result<(), String>;
+}
+
+pub trait Overclock: Send {
+    fn state(&mut self) -> OverclockState;
+    fn set(&mut self, target: OverclockTarget, enabled: bool) -> Result<(), String>;
 }
 
 pub trait Clock: Send {
@@ -401,11 +504,12 @@ pub struct Devices {
     pub wifi: Result<Box<dyn Wifi>, Missing>,
     pub bluetooth: Result<Box<dyn Bluetooth>, Missing>,
     pub ssh: Result<Box<dyn Ssh>, Missing>,
-    pub usb_gadget: Result<Box<dyn UsbGadget>, Missing>,
+    pub usb_ports: Result<Box<dyn UsbPorts>, Missing>,
     pub clock: Result<Box<dyn Clock>, Missing>,
     /// None where the system names itself.
     pub host: Option<Box<dyn Host>>,
     pub power: Option<Box<dyn Power>>,
+    pub overclock: Option<Box<dyn Overclock>>,
     pub simulated: bool,
     pub load: LoadMeter,
 }
@@ -518,6 +622,60 @@ impl OpTracker {
     }
 }
 
+#[derive(Default)]
+struct OverclockPending {
+    count: usize,
+    closed: bool,
+}
+
+/// Tracks queued/in-flight `SetOverclock` requests so shutdown paths can drain
+/// `GIZLETBOOT` writes without blocking when no overclock change is pending.
+#[derive(Clone, Default)]
+struct OverclockTracker {
+    inner: Arc<(Mutex<OverclockPending>, Condvar)>,
+}
+
+impl OverclockTracker {
+    fn begin(&self) {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.count += 1;
+    }
+
+    fn finish(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.count = g.count.saturating_sub(1);
+        if g.count == 0 {
+            cv.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        cv.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let (lock, cv) = &*self.inner;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.count == 0 || g.closed {
+            return;
+        }
+        let _ = cv.wait_timeout_while(g, timeout, |state| state.count > 0 && !state.closed);
+    }
+}
+
+struct CloseOverclockOnDrop(OverclockTracker);
+
+impl Drop for CloseOverclockOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 enum Dispatch {
     Dual {
         fast: Sender<FastCmd>,
@@ -535,6 +693,7 @@ pub struct System {
     rx: Receiver<WorkerEvent>,
     ops: Arc<Mutex<OpTracker>>,
     fast_dirty: AtomicBool,
+    overclock_pending: OverclockTracker,
 }
 
 impl System {
@@ -548,6 +707,7 @@ impl System {
                 rx,
                 ops: Arc::new(Mutex::new(OpTracker::default())),
                 fast_dirty: AtomicBool::new(false),
+                overclock_pending: OverclockTracker::default(),
             },
             requests,
         )
@@ -592,6 +752,8 @@ impl System {
         let (slow_tx, slow_rx) = mpsc::channel::<SlowEnvelope>();
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
         let ops = Arc::new(Mutex::new(OpTracker::default()));
+        let overclock_pending = OverclockTracker::default();
+        let worker_oc_pending = overclock_pending.clone();
         let fast_tx_for_slow = fast_tx.clone();
         std::thread::Builder::new()
             .name("system-init".into())
@@ -605,6 +767,7 @@ impl System {
                     slow_rx,
                     fast_tx_for_slow,
                     ev_tx,
+                    worker_oc_pending,
                 )
             })
             .expect("spawn the system workers");
@@ -613,6 +776,7 @@ impl System {
             rx: ev_rx,
             ops,
             fast_dirty: AtomicBool::new(false),
+            overclock_pending,
         }
     }
 
@@ -650,6 +814,19 @@ impl System {
                     let mut g = self.ops.lock().unwrap_or_else(|e| e.into_inner());
                     g.guided.cancel();
                 }
+                other @ Request::SetOverclock { .. } => {
+                    self.overclock_pending.begin();
+                    if slow
+                        .send(SlowEnvelope {
+                            op_id: 0,
+                            cancel: Arc::new(AtomicBool::new(false)),
+                            request: other,
+                        })
+                        .is_err()
+                    {
+                        self.overclock_pending.finish();
+                    }
+                }
                 other => {
                     let _ = slow.send(SlowEnvelope {
                         op_id: 0,
@@ -674,6 +851,12 @@ impl System {
                 let _ = rx.recv_timeout(timeout);
             }
         }
+    }
+
+    /// Waits for any queued or in-flight `SetOverclock` writes on `system-slow`
+    /// to finish persisting to `GIZLETBOOT`. Returns immediately when idle.
+    pub fn flush_overclock(&self, timeout: Duration) {
+        self.overclock_pending.wait(timeout);
     }
 
     /// Synchronizes an out-of-process volume change (such as `gizlet-volume-keys`)
@@ -734,9 +917,10 @@ struct SlowDevices {
     wifi: Result<Box<dyn Wifi>, Missing>,
     bluetooth: Result<Box<dyn Bluetooth>, Missing>,
     ssh: Result<Box<dyn Ssh>, Missing>,
-    usb_gadget: Result<Box<dyn UsbGadget>, Missing>,
+    usb_ports: Result<Box<dyn UsbPorts>, Missing>,
     clock: Result<Box<dyn Clock>, Missing>,
     host: Option<Box<dyn Host>>,
+    overclock: Option<Box<dyn Overclock>>,
     power_actions: Vec<PowerAction>,
     simulated: bool,
     load: LoadMeter,
@@ -746,7 +930,7 @@ struct CachedHeavy {
     usb: Vec<UsbDevice>,
     usb_route: Option<UsbRouteReport>,
     ssh: Result<SshState, Missing>,
-    usb_device: Result<UsbDeviceState, Missing>,
+    usb_ports: Result<Vec<UsbPortState>, Missing>,
     clock: Result<ClockState, Missing>,
     hostname: String,
     storage: Option<Storage>,
@@ -759,7 +943,7 @@ impl Default for CachedHeavy {
             usb: Vec::new(),
             usb_route: None,
             ssh: Err(Missing::NoHardware),
-            usb_device: Err(Missing::NoHardware),
+            usb_ports: Err(Missing::NoHardware),
             clock: Err(Missing::NoHardware),
             hostname: String::new(),
             storage: None,
@@ -818,12 +1002,13 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
             Ok(s) => s.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
         },
-        usb_device: match &mut dev.usb_gadget {
-            Ok(g) => g.state().map_err(Missing::Error),
+        usb_ports: match &mut dev.usb_ports {
+            Ok(p) => p.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
         },
         clock,
         power: dev.power.as_ref().map(|p| p.actions()).unwrap_or_default(),
+        overclock: dev.overclock.as_mut().map(|o| o.state()),
         info: info.clone(),
         load: dev.load.read(dev.simulated),
         // Read each time: it may be changed over ssh, or by a Wi-Fi adapter appearing.
@@ -853,10 +1038,10 @@ fn slow_snapshot(
         Err(m) => Err(m.clone()),
     };
     let network = if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() };
-    let usb_active = matches!(&heavy.usb_device, Ok(u) if u.on());
+    let usb_active = matches!(&heavy.usb_ports, Ok(ports) if ports.iter().any(UsbPortState::is_device));
     if full_heavy || !heavy.populated || usb_active {
-        heavy.usb_device = match &mut dev.usb_gadget {
-            Ok(g) => g.state().map_err(Missing::Error),
+        heavy.usb_ports = match &mut dev.usb_ports {
+            Ok(p) => p.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
         };
     }
@@ -892,9 +1077,10 @@ fn slow_snapshot(
         wifi,
         bluetooth,
         ssh: heavy.ssh.clone(),
-        usb_device: heavy.usb_device.clone(),
+        usb_ports: heavy.usb_ports.clone(),
         clock: heavy.clock.clone(),
         power: dev.power_actions.clone(),
+        overclock: dev.overclock.as_mut().map(|o| o.state()),
         info: info.clone(),
         load: dev.load.read(dev.simulated),
         hostname: heavy.hostname.clone(),
@@ -960,11 +1146,22 @@ fn start_workers_with_cancel(
             }
         }
     });
-    start_workers_tagged(dev, storage_root, None, None, fast_rx, env_rx, fast_tx, wev_tx);
+    start_workers_tagged(
+        dev,
+        storage_root,
+        None,
+        None,
+        fast_rx,
+        env_rx,
+        fast_tx,
+        wev_tx,
+        OverclockTracker::default(),
+    );
     let _ = req_bridge.join();
     let _ = ev_bridge.join();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_workers_tagged(
     mut dev: Devices,
     storage_root: PathBuf,
@@ -974,6 +1171,7 @@ fn start_workers_tagged(
     slow_rx: Receiver<SlowEnvelope>,
     fast_tx: Sender<FastCmd>,
     ev_tx: Sender<WorkerEvent>,
+    overclock_pending: OverclockTracker,
 ) {
     let initial_brightness = level(&mut dev.backlight);
     let initial_volume = level(&mut dev.volume);
@@ -1003,9 +1201,10 @@ fn start_workers_tagged(
         wifi: dev.wifi,
         bluetooth: dev.bluetooth,
         ssh: dev.ssh,
-        usb_gadget: dev.usb_gadget,
+        usb_ports: dev.usb_ports,
         clock: dev.clock,
         host: dev.host,
+        overclock: dev.overclock,
         power_actions,
         simulated: dev.simulated,
         load: dev.load,
@@ -1015,7 +1214,7 @@ fn start_workers_tagged(
     let _ = std::thread::Builder::new()
         .name("system-fast".into())
         .spawn(move || fast_worker(fast_dev, bg_writer, persister, fast_rx, fast_levels, fast_ev));
-    slow_worker(slow_dev, storage_root, slow_rx, fast_tx, levels, ev_tx);
+    slow_worker(slow_dev, storage_root, slow_rx, fast_tx, levels, ev_tx, overclock_pending);
 }
 
 fn persist_active_volume(persister: &LevelPersister, value: f32) {
@@ -1190,7 +1389,9 @@ fn slow_worker(
     fast_tx: Sender<FastCmd>,
     levels: Arc<Mutex<SharedLevels>>,
     tx: Sender<WorkerEvent>,
+    overclock_pending: OverclockTracker,
 ) {
+    let _close_oc = CloseOverclockOnDrop(overclock_pending.clone());
     let info = Info::detect();
     let mut heavy = CachedHeavy::default();
     let initial = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, true);
@@ -1228,7 +1429,8 @@ fn slow_worker(
         batch.extend(rx.try_iter());
         let mut refresh = false;
         let mut full_heavy = false;
-        let mut usb_device_settled = false;
+        let mut usb_port_settled = false;
+        let mut overclock_settled = Vec::new();
         for env in batch {
             let SlowEnvelope { op_id, cancel, request } = env;
             let failed = |r: Result<(), String>| r.err().map(|m| WorkerEvent::plain(Event::Failed(m)));
@@ -1359,16 +1561,18 @@ fn slow_worker(
                         Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
                 }
-                Request::UsbDevice(on) => {
+                Request::SetUsbPortMode { port_id, mode } => {
                     refresh = true;
                     full_heavy = true;
-                    match &mut dev.usb_gadget {
-                        Ok(g) => match g.set(on) {
+                    match &mut dev.usb_ports {
+                        Ok(p) => match p.set_mode(&port_id, mode) {
                             Ok(()) => {
-                                usb_device_settled = true;
+                                usb_port_settled = true;
                                 None
                             }
-                            Err(e) => Some(WorkerEvent::plain(Event::UsbDeviceError(e))),
+                            Err(error) => {
+                                Some(WorkerEvent::plain(Event::UsbPortError { port_id, error }))
+                            }
                         },
                         Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
@@ -1389,6 +1593,16 @@ fn slow_worker(
                         None => Some(WorkerEvent::plain(Event::Failed("the system names this device itself".into()))),
                     }
                 }
+                Request::SetOverclock { target, enabled } => {
+                    refresh = true;
+                    let result = match dev.overclock.as_mut() {
+                        Some(o) => o.set(target, enabled),
+                        None => Err("overclock is unavailable".into()),
+                    };
+                    overclock_pending.finish();
+                    overclock_settled.push((target, result));
+                    None
+                }
             };
             if let Some(event) = event {
                 if tx.send(event).is_err() {
@@ -1408,8 +1622,13 @@ fn slow_worker(
                 return;
             }
         }
-        if usb_device_settled && tx.send(WorkerEvent::plain(Event::UsbDeviceSettled)).is_err() {
+        if usb_port_settled && tx.send(WorkerEvent::plain(Event::UsbPortSettled)).is_err() {
             return;
+        }
+        for (target, result) in overclock_settled {
+            if tx.send(WorkerEvent::plain(Event::OverclockSettled { target, result })).is_err() {
+                return;
+            }
         }
     }
 }
@@ -1861,5 +2080,105 @@ mod tests {
         assert!(saw.load(Ordering::Acquire), "brightness and volume must be flushed to disk before reboot");
         drop(sys);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_overclock_emits_updated_snapshot_before_settled_event() {
+        let dev = fake::devices();
+        let (fast_tx, fast_rx) = mpsc::channel();
+        let (slow_tx, slow_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let fast_tx_for_slow = fast_tx.clone();
+        let sys_thread = std::thread::spawn(move || {
+            start_workers(dev, std::env::temp_dir(), fast_rx, slow_rx, fast_tx_for_slow, ev_tx);
+        });
+
+        let initial = match ev_rx.recv_timeout(Duration::from_secs(5)).expect("initial snapshot") {
+            Event::Snapshot(s) => s,
+            other => panic!("expected initial Snapshot, got {other:?}"),
+        };
+        let initial_oc = initial.overclock.expect("fake overclock state");
+        assert!(!initial_oc.cpu.unwrap().enabled);
+        assert!(!initial_oc.needs_reboot());
+
+        slow_tx
+            .send(Request::SetOverclock { target: OverclockTarget::Cpu, enabled: true })
+            .unwrap();
+
+        let mut saw_updated_snapshot = false;
+        let mut saw_settled = false;
+        while !saw_settled {
+            match ev_rx.recv_timeout(Duration::from_secs(5)).expect("overclock event") {
+                Event::Snapshot(s) => {
+                    if s.overclock.is_some_and(|oc| oc.cpu.is_some_and(|c| c.enabled && !c.active)) {
+                        saw_updated_snapshot = true;
+                    }
+                }
+                Event::OverclockSettled { target, result } => {
+                    assert!(
+                        saw_updated_snapshot,
+                        "updated Snapshot must precede OverclockSettled so UI sees needs_reboot immediately"
+                    );
+                    assert_eq!(target, OverclockTarget::Cpu);
+                    assert_eq!(result, Ok(()));
+                    saw_settled = true;
+                }
+                _ => {}
+            }
+        }
+
+        drop(fast_tx);
+        drop(slow_tx);
+        sys_thread.join().unwrap();
+    }
+
+    #[test]
+    fn flush_overclock_waits_for_blocked_bootfs_write() {
+        struct BlockedOverclock {
+            state: OverclockState,
+            entered: Sender<()>,
+            release: Receiver<()>,
+            completed: Arc<AtomicBool>,
+        }
+
+        impl Overclock for BlockedOverclock {
+            fn state(&mut self) -> OverclockState {
+                self.state
+            }
+            fn set(&mut self, target: OverclockTarget, enabled: bool) -> Result<(), String> {
+                let _ = self.entered.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(5));
+                self.state.set_enabled(target, enabled);
+                self.completed.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let completed = Arc::new(AtomicBool::new(false));
+        let mut dev = fake::devices();
+        dev.overclock = Some(Box::new(BlockedOverclock {
+            state: OverclockState {
+                cpu: Some(OverclockOption { default_mhz: 1296, max_mhz: 1416, enabled: false, active: false }),
+                gpu: None,
+            },
+            entered: entered_tx,
+            release: release_rx,
+            completed: Arc::clone(&completed),
+        }));
+
+        let sys = System::start_with_devices(dev, std::env::temp_dir());
+        sys.send(Request::SetOverclock { target: OverclockTarget::Cpu, enabled: true });
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered Overclock::set");
+        assert!(!completed.load(Ordering::Acquire));
+
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = release_tx.send(());
+        });
+        sys.flush_overclock(Duration::from_secs(5));
+        assert!(completed.load(Ordering::Acquire), "flush_overclock must wait for in-flight write");
+        unblocker.join().unwrap();
     }
 }

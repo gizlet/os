@@ -1,0 +1,59 @@
+load("//soc/allwinner/h700:boards/registry.bzl", "BOARDS", "DISK_RULES", "board_file", "board_paths")
+load("//soc/allwinner/h700:card.bzl", "H700_CARD", "H700_DATA_UUID")
+load("//targets/sd_image/soc:defs.bzl", "gizlet_soc_image")
+
+package(default_visibility = ["//visibility:public"])
+
+_SOC = "//soc/allwinner/h700:"
+_COMMON = "//soc/allwinner/common:"
+
+gizlet_soc_image(
+    image_name = "gizlet-os-h700",
+    soc_pkg = _SOC,
+    target_compatible_with = [_SOC + "h700"],
+    boards = BOARDS,
+    board_file = board_file,
+    board_paths = board_paths,
+    disk_rules = DISK_RULES,
+    card = H700_CARD,
+    data_uuid = H700_DATA_UUID,
+    source_date_epoch = 1704067200,
+    boot_kind = "sunxi",
+    soc_profile = "allwinner-h700",
+    extra_enable = [
+        "gizlet-power.service",
+        "gizlet-system-ui.service",
+    ],
+    extra_executables = {
+        _COMMON + "storage/sunxi-mount-disk": "usr/lib/gizlet/sunxi-mount-disk",
+        "//services/power:power": "usr/lib/gizlet/gizlet-power",
+    },
+    extra_files = {
+        _COMMON + "storage/media.mount": "usr/lib/systemd/system/media.mount",
+        _COMMON + "storage/sunxi-disk@.service": "usr/lib/systemd/system/sunxi-disk@.service",
+        _COMMON + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
+        _SOC + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
+        "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
+        "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",
+        "//services/system-ui:gizlet-system-ui.service": "usr/lib/systemd/system/gizlet-system-ui.service",
+        "//third_party/linux:COPYING": "usr/share/licenses/linux/COPYING",
+        "//third_party/linux:GPL-2.0": "usr/share/licenses/linux/LICENSES/preferred/GPL-2.0",
+        "//third_party/linux:Linux-syscall-note": "usr/share/licenses/linux/LICENSES/exceptions/Linux-syscall-note",
+        "//third_party/tfa:LICENSE.rst": "usr/share/licenses/tfa/LICENSE.rst",
+        "//third_party/u-boot:gpl-2.0.txt": "usr/share/licenses/u-boot/gpl-2.0.txt",
+    },
+    extra_licenses = [
+        "aic8800dc/LICENSE",
+        "esp-hosted/LICENSE",
+        "linux/COPYING",
+        "linux/LICENSES/exceptions/Linux-syscall-note",
+        "linux/LICENSES/preferred/GPL-2.0",
+        "tfa/LICENSE.rst",
+        "u-boot/gpl-2.0.txt",
+    ],
+    boot_inputs = {
+        _SOC + "u-boot-sunxi-with-spl.bin": "u-boot-sunxi-with-spl.bin",
+    },
+    uboot_bin = _SOC + "u-boot-sunxi-with-spl.bin",
+    boot_command = _SOC + "boot/boot.cmd",
+)

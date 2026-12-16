@@ -22,7 +22,7 @@ use super::model::{
 };
 use super::redact::{redact_net_ifname, redact_text};
 #[cfg(all(target_os = "linux", unix))]
-use super::snapshot::{should_mount_bootfs, BootfsMountGuard};
+use crate::bootfs::{should_mount_bootfs, BootfsMountGuard};
 
 /// Maximum bytes read from `GIZLETBOOT/uboot.log`.
 const MAX_UBOOT_LOG_BYTES: usize = 128 * 1024;
@@ -234,7 +234,7 @@ fn read_uboot_from_dir(dir: &Path, source_label: &str) -> UBootSection {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let lower = name.to_ascii_lowercase();
-            if lower == "diag-safe" {
+            if matches!(lower.as_str(), "diag-safe" | "overclock-cpu" | "overclock-gpu") {
                 sec.active_overrides.push(name.clone());
             }
             if is_sensitive_boot_file(&name) {

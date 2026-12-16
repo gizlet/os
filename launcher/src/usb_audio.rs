@@ -155,11 +155,30 @@ pub fn onboard_card() -> u32 {
     }
 }
 
+/// Returns whether an ALSA card `id` or `/proc/asound/cards` display name
+/// identifies an HDMI/DisplayPort audio output rather than the handheld's
+/// built-in analog speaker/headphone codec.
+fn is_hdmi_card(id: &str, info: Option<&CardNameInfo>) -> bool {
+    let has_hdmi = |s: &str| s.to_ascii_lowercase().contains("hdmi");
+    has_hdmi(id)
+        || info.is_some_and(|n| {
+            n.short_name.as_deref().is_some_and(has_hdmi)
+                || n.long_name.as_deref().is_some_and(has_hdmi)
+        })
+}
+
 /// Discovers the onboard (non-USB, non-Loopback) ALSA card index from a
-/// `/proc/asound`-shaped directory. Prefers cards exposing a playback PCM.
+/// `/proc/asound`-shaped directory. Prefers the internal analog codec over
+/// secondary HDMI audio cards (such as H700's `allwinner,hdmi`), and prefers
+/// cards exposing a playback PCM.
 pub fn onboard_card_from(asound_dir: &Path) -> Option<u32> {
     let cards = card_dirs(asound_dir);
-    let mut fallback = None;
+    let card_names = fs::read_to_string(asound_dir.join("cards"))
+        .map(|raw| parse_cards_names(&raw))
+        .unwrap_or_default();
+    let mut hdmi_playback = None;
+    let mut non_hdmi_fallback = None;
+    let mut hdmi_fallback = None;
     for (index, dir) in cards {
         if is_usb_card_dir(&dir) {
             continue;
@@ -168,14 +187,20 @@ pub fn onboard_card_from(asound_dir: &Path) -> Option<u32> {
         if id.eq_ignore_ascii_case("Loopback") {
             continue;
         }
-        if !pcm_devices(&dir, 'p').is_empty() {
+        let hdmi = is_hdmi_card(&id, card_names.get(&index));
+        let has_playback = !pcm_devices(&dir, 'p').is_empty();
+        if has_playback && !hdmi {
             return Some(index);
         }
-        if fallback.is_none() {
-            fallback = Some(index);
+        if has_playback && hdmi_playback.is_none() {
+            hdmi_playback = Some(index);
+        } else if !hdmi && non_hdmi_fallback.is_none() {
+            non_hdmi_fallback = Some(index);
+        } else if hdmi && hdmi_fallback.is_none() {
+            hdmi_fallback = Some(index);
         }
     }
-    fallback
+    hdmi_playback.or(non_hdmi_fallback).or(hdmi_fallback)
 }
 
 /// Discovers USB Audio playback cards from a `/proc/asound`-shaped directory.
@@ -753,5 +778,45 @@ Playback:
         assert!((5000..6000).contains(&ka));
         assert!((5000..6000).contains(&kb));
         assert_ne!(ka, kb);
+    }
+
+    #[test]
+    fn onboard_card_prefers_internal_codec_over_hdmi_in_both_orders() {
+        let base = std::env::temp_dir().join(format!("gizlet-onboard-hdmi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // Case 1: HDMI probes first as card0, internal H616 codec probes second as card1.
+        let hdmi_first = base.join("hdmi-first");
+        fs::create_dir_all(hdmi_first.join("card0/pcm0p")).unwrap();
+        fs::create_dir_all(hdmi_first.join("card1/pcm0p")).unwrap();
+        fs::write(hdmi_first.join("card0/id"), "allwinnerhdmi\n").unwrap();
+        fs::write(hdmi_first.join("card1/id"), "H616AudioCodec\n").unwrap();
+        fs::write(
+            hdmi_first.join("cards"),
+            " 0 [allwinnerhdmi  ]: allwinner_hdmi - allwinner,hdmi\n                      allwinner,hdmi\n 1 [H616AudioCodec ]: sun4i-codec - H616 Audio Codec\n                      h616-audio-codec\n",
+        )
+        .unwrap();
+        assert_eq!(onboard_card_from(&hdmi_first), Some(1));
+
+        // Case 2: internal H616 codec probes first as card0, HDMI probes second as card1.
+        let codec_first = base.join("codec-first");
+        fs::create_dir_all(codec_first.join("card0/pcm0p")).unwrap();
+        fs::create_dir_all(codec_first.join("card1/pcm0p")).unwrap();
+        fs::write(codec_first.join("card0/id"), "H616AudioCodec\n").unwrap();
+        fs::write(codec_first.join("card1/id"), "allwinnerhdmi\n").unwrap();
+        fs::write(
+            codec_first.join("cards"),
+            " 0 [H616AudioCodec ]: sun4i-codec - H616 Audio Codec\n                      h616-audio-codec\n 1 [allwinnerhdmi  ]: allwinner_hdmi - allwinner,hdmi\n                      allwinner,hdmi\n",
+        )
+        .unwrap();
+        assert_eq!(onboard_card_from(&codec_first), Some(0));
+
+        // Case 3: only HDMI exists -> still falls back to HDMI rather than None.
+        let hdmi_only = base.join("hdmi-only");
+        fs::create_dir_all(hdmi_only.join("card0/pcm0p")).unwrap();
+        fs::write(hdmi_only.join("card0/id"), "allwinnerhdmi\n").unwrap();
+        assert_eq!(onboard_card_from(&hdmi_only), Some(0));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

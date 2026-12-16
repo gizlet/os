@@ -1,0 +1,249 @@
+Register a userspace-controllable usb-role-switch on Allwinner sun4i/sun20i/sun50i
+USB PHY0 when the OTG controller referencing phy0 declares usb-role-switch.
+
+On Allwinner phy0_dual_route SoCs (H700 / sun50i-h616 and A133 / sun50i-a100),
+phy-sun4i-usb owns the hardware PHY0 mux (REG_PHY_OTGCTL), OTG VBUS supply,
+ISCR ID/VBUS overrides, and extcon (EXTCON_USB / EXTCON_USB_HOST). Exposing a
+standard /sys/class/usb_role/*/role switch directly from phy-sun4i-usb:
+
+- honors role-switch-default-mode (defaulting to peripheral so VBUS is never
+  driven out at boot before gizlet-usb-mode boot applies persisted port modes);
+- honors USB_ROLE_NONE by forcing id_det=1 (VBUS off) and vbus_det=0 (no MUSB
+  device session) so disabled ports are genuinely quiet;
+- synchronously flushes the PHY detect worker when switching roles so PHY0
+  routing and MUSB extcon state settle before userspace binds the ConfigFS UDC;
+- refuses to enable usb0_vbus when external VBUS is already present;
+- restores the actual vbus_det level after forced session end instead of
+  forcing VBUS high unconditionally.
+
+--- a/drivers/phy/allwinner/phy-sun4i-usb.c
++++ b/drivers/phy/allwinner/phy-sun4i-usb.c
+@@ -31,6 +31,7 @@
+ #include <linux/reset.h>
+ #include <linux/spinlock.h>
+ #include <linux/usb/of.h>
++#include <linux/usb/role.h>
+ #include <linux/workqueue.h>
+ 
+ #define REG_ISCR			0x00
+@@ -127,6 +128,9 @@
+ 	} phys[MAX_PHYS];
+ 	/* phy0 / otg related variables */
+ 	struct extcon_dev *extcon;
++	struct usb_role_switch *role_sw;
++	enum usb_role role;
++	bool use_role_switch;
+ 	bool phy0_init;
+ 	struct gpio_desc *id_det_gpio;
+ 	struct gpio_desc *vbus_det_gpio;
+@@ -401,6 +405,9 @@
+ 
+ static int sun4i_usb_phy0_get_id_det(struct sun4i_usb_phy_data *data)
+ {
++	if (data->use_role_switch)
++		return READ_ONCE(data->role) == USB_ROLE_HOST ? 0 : 1;
++
+ 	switch (data->dr_mode) {
+ 	case USB_DR_MODE_OTG:
+ 		if (data->id_det_gpio)
+@@ -417,6 +424,9 @@
+ 
+ static int sun4i_usb_phy0_get_vbus_det(struct sun4i_usb_phy_data *data)
+ {
++	if (data->use_role_switch && READ_ONCE(data->role) == USB_ROLE_NONE)
++		return 0;
++
+ 	if (data->vbus_det_gpio)
+ 		return gpiod_get_value_cansleep(data->vbus_det_gpio);
+ 
+@@ -441,7 +451,9 @@
+ 
+ static bool sun4i_usb_phy0_poll(struct sun4i_usb_phy_data *data)
+ {
+-	if ((data->id_det_gpio && data->id_det_irq <= 0) ||
++	if ((!data->use_role_switch && data->id_det_gpio && data->id_det_irq <= 0) ||
++	    (data->use_role_switch && data->vbus_power_supply &&
++	     READ_ONCE(data->role) == USB_ROLE_DEVICE) ||
+ 	    (data->vbus_det_gpio && data->vbus_det_irq <= 0))
+ 		return true;
+ 
+@@ -599,9 +609,10 @@
+ 		/* Host mode. Route phy0 to EHCI/OHCI */
+ 		regval &= ~OTGCTL_ROUTE_MUSB;
+ 
+-		/* Enable VBUS reg */
+-		if (phy->vbus && !phy->regulator_on) {
+-			regulator_enable(phy->vbus);
+-			phy->regulator_on = true;
++		/* Enable VBUS reg only when no external VBUS is present */
++		if (phy->vbus && !phy->regulator_on &&
++		    !(sun4i_usb_phy0_have_vbus_det(data) && data->vbus_det)) {
++			if (!regulator_enable(phy->vbus))
++				phy->regulator_on = true;
+ 		}
+ 	} else {
+@@ -659,7 +670,7 @@
+ 		if (force_session_end && id_det == 0) {
+ 			sun4i_usb_phy0_set_vbus_detect(phy0, 0);
+ 			msleep(200);
+-			sun4i_usb_phy0_set_vbus_detect(phy0, 1);
++			sun4i_usb_phy0_set_vbus_detect(phy0, vbus_det);
+ 		}
+ 		sun4i_usb_phy0_set_id_detect(phy0, id_det);
+ 		data->id_det = id_det;
+@@ -682,7 +693,7 @@
+ 			mutex_lock(&phy0->mutex);
+ 			sun4i_usb_phy0_set_vbus_detect(phy0, 0);
+ 			msleep(1000);
+-			sun4i_usb_phy0_set_vbus_detect(phy0, 1);
++			sun4i_usb_phy0_set_vbus_detect(phy0, data->vbus_det);
+ 			mutex_unlock(&phy0->mutex);
+ 		}
+ 
+@@ -737,6 +748,54 @@
+ 		return ERR_PTR(-ENODEV);
+ 
+ 	return data->phys[args->args[0]].phy;
++}
++
++static struct device_node *
++sun4i_usb_phy0_find_role_switch_node(struct device_node *np)
++{
++	struct device_node *controller;
++
++	for_each_node_with_property(controller, "usb-role-switch") {
++		struct of_phandle_args args;
++		int index = 0;
++
++		if (!of_device_is_available(controller))
++			continue;
++
++		while (!of_parse_phandle_with_args(controller, "phys",
++						   "#phy-cells", index++, &args)) {
++			bool match = (args.np == np) &&
++				     (args.args_count == 0 || args.args[0] == 0);
++			of_node_put(args.np);
++			if (match)
++				return controller;
++		}
++	}
++
++	return NULL;
++}
++
++static int sun4i_usb_phy0_role_set(struct usb_role_switch *sw,
++				   enum usb_role role)
++{
++	struct sun4i_usb_phy_data *data = usb_role_switch_get_drvdata(sw);
++
++	if (role != USB_ROLE_HOST && role != USB_ROLE_DEVICE &&
++	    role != USB_ROLE_NONE)
++		return -EINVAL;
++
++	WRITE_ONCE(data->role, role);
++	mod_delayed_work(system_percpu_wq, &data->detect, 0);
++	flush_delayed_work(&data->detect);
++
++	return 0;
++}
++
++static enum usb_role sun4i_usb_phy0_role_get(struct usb_role_switch *sw)
++{
++	struct sun4i_usb_phy_data *data = usb_role_switch_get_drvdata(sw);
++
++	return READ_ONCE(data->role);
+ }
+ 
+ static void sun4i_usb_phy_remove(struct platform_device *pdev)
+@@ -744,6 +803,11 @@
+ 	struct device *dev = &pdev->dev;
+ 	struct sun4i_usb_phy_data *data = dev_get_drvdata(dev);
+ 
++	if (data->role_sw) {
++		usb_role_switch_unregister(data->role_sw);
++		data->role_sw = NULL;
++	}
++
+ 	if (data->vbus_power_nb_registered)
+ 		power_supply_unreg_notifier(&data->vbus_power_nb);
+ 	if (data->id_det_irq > 0)
+@@ -811,6 +875,25 @@
+ 
+ 	data->dr_mode = of_usb_get_dr_mode_by_phy(np, 0);
+ 
++	if (IS_ENABLED(CONFIG_USB_ROLE_SWITCH) &&
++	    data->dr_mode == USB_DR_MODE_OTG) {
++		struct device_node *role_sw_np =
++			sun4i_usb_phy0_find_role_switch_node(np);
++		if (role_sw_np) {
++			const char *default_mode = NULL;
++
++			data->use_role_switch = true;
++			if (!of_property_read_string(role_sw_np,
++						     "role-switch-default-mode",
++						     &default_mode) &&
++			    !strcmp(default_mode, "host"))
++				data->role = USB_ROLE_HOST;
++			else
++				data->role = USB_ROLE_DEVICE;
++			of_node_put(role_sw_np);
++		}
++	}
++
+ 	data->extcon = devm_extcon_dev_allocate(dev, sun4i_usb_phy0_cable);
+ 	if (IS_ERR(data->extcon)) {
+ 		dev_err(dev, "Couldn't allocate our extcon device\n");
+@@ -899,15 +982,17 @@
+ 	}
+ 	data->num_phys = i;
+ 
+-	data->id_det_irq = gpiod_to_irq(data->id_det_gpio);
+-	if (data->id_det_irq > 0) {
+-		ret = devm_request_irq(dev, data->id_det_irq,
+-				sun4i_usb_phy0_id_vbus_det_irq,
+-				IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
+-				"usb0-id-det", data);
+-		if (ret) {
+-			dev_err(dev, "Err requesting id-det-irq: %d\n", ret);
+-			return ret;
++	if (!data->use_role_switch) {
++		data->id_det_irq = gpiod_to_irq(data->id_det_gpio);
++		if (data->id_det_irq > 0) {
++			ret = devm_request_irq(dev, data->id_det_irq,
++					sun4i_usb_phy0_id_vbus_det_irq,
++					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
++					"usb0-id-det", data);
++			if (ret) {
++				dev_err(dev, "Err requesting id-det-irq: %d\n", ret);
++				return ret;
++			}
+ 		}
+ 	}
+ 
+@@ -942,6 +1027,26 @@
+ 		return PTR_ERR(phy_provider);
+ 	}
+ 
++	if (data->use_role_switch) {
++		struct usb_role_switch_desc sw_desc = {
++			.fwnode = dev_fwnode(dev),
++			.set = sun4i_usb_phy0_role_set,
++			.get = sun4i_usb_phy0_role_get,
++			.allow_userspace_control = true,
++			.driver_data = data,
++		};
++
++		data->role_sw = usb_role_switch_register(dev, &sw_desc);
++		if (IS_ERR(data->role_sw)) {
++			ret = PTR_ERR(data->role_sw);
++			data->role_sw = NULL;
++			dev_err(dev, "failed to register usb role switch: %d\n",
++				ret);
++			sun4i_usb_phy_remove(pdev);
++			return ret;
++		}
++	}
++
+ 	dev_dbg(dev, "successfully loaded\n");
+ 
+ 	return 0;

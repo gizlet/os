@@ -202,9 +202,7 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
             let snap = snapshot?;
             if snap.usb_internet() && !snap.network.iter().any(|l| l.kind == LinkKind::Wifi) {
                 return Some(
-                    snap.usb_device
-                        .as_ref()
-                        .ok()
+                    snap.active_usb_device_port()
                         .and_then(|u| u.relay_host.as_deref())
                         .map(|host| format!("USB · {host}"))
                         .unwrap_or_else(|| app.t(T::LinkUsbSharing).into()),
@@ -228,7 +226,7 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
         Category::Wifi => snapshot?.wifi.as_ref().ok()?.link.ssid.clone(),
         Category::Bluetooth => snapshot?.bluetooth.as_ref().ok()?.summary_name().map(str::to_string),
         Category::Ssh => {
-            let usb_on = matches!(snapshot.and_then(|s| s.usb_device.as_ref().ok()), Some(u) if u.on());
+            let usb_on = snapshot.is_some_and(crate::system::Snapshot::any_usb_device);
             let web = app.t(if app.remote.running() { T::RemoteWebOn } else { T::RemoteWebOff });
             let base = match snapshot.and_then(|s| s.ssh.as_ref().ok()) {
                 Some(ssh) => format!("{web} · {}", app.t(if ssh.running { T::RemoteSshOn } else { T::RemoteSshOff })),
@@ -245,7 +243,7 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
         Category::Sound => Some(format!("{:.0}%", *snapshot?.volume.as_ref().ok()? * 100.0)),
         Category::Battery if app.settings.battery_percent => Some(format!("{}%", snapshot?.battery.as_ref().ok()?.percent)),
         Category::Usb => {
-            if matches!(snapshot.and_then(|s| s.usb_device.as_ref().ok()), Some(u) if u.on()) {
+            if snapshot.is_some_and(crate::system::Snapshot::any_usb_device) {
                 return Some(app.t(T::UsbDeviceSection).into());
             }
             let usb = &snapshot?.usb;

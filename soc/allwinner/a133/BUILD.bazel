@@ -1,0 +1,151 @@
+load("//devops/bazel/soc:defs.bzl", "arm_trusted_firmware", "soc_linux_kernel", "sunxi_mainline_uboot")
+load("//soc/allwinner/common:image_templates.bzl", "sunxi_image_templates")
+load(":boards/registry.bzl", "BOARDS", "board_file")
+load(":card.bzl", "A133_CONSOLE")
+
+package(default_visibility = ["//visibility:public"])
+
+# The Allwinner A133 / A133P (sun50i-a100 / PowerVR GE8300) SoC family,
+# initially targeting the TRIMUI Brick Pro (TG4040).
+
+constraint_setting(name = "soc")
+
+constraint_value(
+    name = "a133",
+    constraint_setting = ":soc",
+)
+
+platform(
+    name = "a133_platform",
+    constraint_values = [
+        ":a133",
+        "@platforms//cpu:aarch64",
+        "@platforms//os:linux",
+    ],
+)
+
+exports_files([
+    "boot/features",
+    "boot/update-models",
+    "boards/trimui/brick-pro/90-a133-disks.rules",
+    "boards/trimui/brick-pro/verify.py",
+    "config/80-gizlet-volume-keys.rules",
+    "config/60-gizlet-powervr.conf",
+    "config/powervr.conf",
+])
+
+sunxi_image_templates(BOARDS, A133_CONSOLE)
+
+_EPOCH = 1704067200
+
+_ROCKNIX_PKG = "@rocknix//:projects/ROCKNIX/packages/linux/patches/"
+
+_ROCKNIX_H700 = "@rocknix//:projects/ROCKNIX/devices/H700/patches/linux/"
+
+_GENERIC_DSI = "@rocknix//:projects/ROCKNIX/packages/linux-drivers/generic-dsi/sources/panel-generic-dsi.c"
+
+filegroup(
+    name = "kernel_patches",
+    srcs = [
+        _ROCKNIX_PKG + "mainline/0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch",
+        _ROCKNIX_PKG + "7.0/0006-hid-playstation-expose-DualSense-Edge-Fn-and-back-paddles.patch",
+        _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
+        _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
+        _ROCKNIX_H700 + "0040-Revert-usb-musb-Fix-hardware-lockup-on-first-Rx-endp.patch",
+        _ROCKNIX_H700 + "0151-phy-fix-OTG-host-mode.patch",
+        _ROCKNIX_H700 + "0157-input-axp20x-pek-do-not-report-the-key-press-that-woke-the-system.patch",
+        _ROCKNIX_H700 + "0160-phy-sun4i-usb-disable-the-clock-that-was-enabled.patch",
+        "//soc/allwinner/common:kernel/sun4i-usb-phy-role-switch.patch",
+        "kernel/0001-drm-imagination-allow-missing-power-domains.patch",
+        "kernel/0002-drm-sun4i-add-a100-display-support.patch",
+        "kernel/0004-input-joystick-add-trimui-i2c-joypad.patch",
+        "kernel/0005-asoc-sun4i-codec-add-a100-support.patch",
+        "kernel/0006-pwm-add-sun50i-a100-support.patch",
+        "kernel/0007-pmdomain-sunxi-add-a100-gpu-ppu.patch",
+        "kernel/0008-regulator-fan53555-add-tcs4838.patch",
+        "kernel/0009-cpufreq-sun50i-add-a133p-speedbin.patch",
+        "kernel/0010-drm-imagination-a100-gpu-dfs.patch",
+        "kernel/0011-drm-imagination-support-spf-v1-macrotile.patch",
+        "kernel/0012-drm-imagination-add-system-sleep-pm-ops.patch",
+        "kernel/0013-drm-imagination-wait-in-flight-jobs-before-vm-unmap.patch",
+        "kernel/0014-clk-sunxi-ng-a100-gpu-set-rate-parent.patch",
+    ],
+)
+
+genrule(
+    name = "panel_driver",
+    srcs = [_GENERIC_DSI, "kernel/0003-panel-generic-dsi-full-init.patch"],
+    outs = ["parts/panel-generic-dsi.c"],
+    cmd = "cp $(location %s) $@ && chmod u+w $@ && patch -s $@ < $(location kernel/0003-panel-generic-dsi-full-init.patch)" % _GENERIC_DSI,
+    target_compatible_with = [":a133"],
+)
+
+soc_linux_kernel(
+    name = "kernel",
+    archive = "@linux//:linux-7.1.2.tar.xz",
+    build_user = "gizlet",
+    builtin_sources = {
+        ":panel_driver": "drivers/gpu/drm/panel/panel-generic-dsi.c",
+        "kernel/pwm-sun50i-a100.c": "drivers/pwm/pwm-sun50i-a100.c",
+        "kernel/sun50i-a100-gpu-ppu.c": "drivers/pmdomain/sunxi/sun50i-a100-gpu-ppu.c",
+        "kernel/trimui-i2c-joypad.c": "drivers/input/joystick/trimui-i2c-joypad.c",
+    },
+    config = "kernel/kernel.config",
+    dtb = BOARDS[0].dtb,
+    dtb_target = "allwinner/" + BOARDS[0].dtb,
+    dts_files = {
+        board_file(p, p.dts): "allwinner/" + p.dtb.removesuffix(".dtb") + ".dts"
+        for p in BOARDS
+    },
+    extra_dtb_targets = ["allwinner/" + p.dtb for p in BOARDS[1:]],
+    extra_dtbs = [p.dtb for p in BOARDS[1:]],
+    image = "Image",
+    module_archives = [
+        "@aic8800dc//:aic8800dc.tar.gz",
+        "@esp_hosted//:esp-hosted-linux.tar.gz",
+        "@xr829//:xradio.tar.gz",
+    ],
+    module_packagers = [
+        "//third_party/aic8800dc:package.sh",
+        "//third_party/esp_hosted:package.sh",
+        "//third_party/xr829:package.sh",
+    ],
+    modules_tar = "parts/kernel-modules.tar",
+    patch_fuzz = 2,
+    patches = [":kernel_patches"],
+    source_date_epoch = _EPOCH,
+    target_compatible_with = [":a133"],
+)
+
+arm_trusted_firmware(
+    name = "tfa",
+    archive = "@tfa//:trusted-firmware-a-v2.16.0.tar.gz",
+    bl31 = "bl31.bin",
+    build_user = "gizlet",
+    dtc_archive = "@tfa//:dtc-v1.7.2.tar.gz",
+    plat = "sun50i_a133",
+    source_date_epoch = _EPOCH,
+    target_compatible_with = [":a133"],
+)
+
+sunxi_mainline_uboot(
+    name = "bootloader",
+    archive = "@mainline_uboot//:u-boot-v2026.10.tar.gz",
+    bl31 = ":bl31.bin",
+    boot_command = "boot/boot.cmd",
+    build_user = "gizlet",
+    defconfig = "boot/trimui_brick_pro_defconfig",
+    dts_files = {
+        "boot/sun50i-a133-trimui-brick-pro.dts": "dts/upstream/src/arm64/allwinner/sun50i-a133-trimui-brick-pro.dts",
+    },
+    patches = [
+        "boot/0001-sunxi-a133-fix-lpddr3-init.patch",
+        "boot/0002-sunxi-a133-bl31-in-dram.patch",
+        "boot/0003-sunxi-a133-dram-nsi-priorities.patch",
+    ],
+    script = "boot.scr",
+    script_name = "Gizlet A133",
+    source_date_epoch = _EPOCH,
+    target_compatible_with = [":a133"],
+    uboot = "u-boot-sunxi-with-spl.bin",
+)

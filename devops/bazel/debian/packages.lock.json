@@ -751,6 +751,13 @@
    "version": "2.5.0-1+deb12u2"
   },
   {
+   "name": "libexpat1-dev",
+   "path": "pool/main/e/expat/libexpat1-dev_2.5.0-1+deb12u2_arm64.deb",
+   "sha256": "9987e4aa214b0ec23fc2ba6a99b8f10d2dc68f2de347722215ae3f960802e3d3",
+   "size": 136048,
+   "version": "2.5.0-1+deb12u2"
+  },
+  {
    "name": "libext2fs2",
    "path": "pool/main/e/e2fsprogs/libext2fs2_1.47.0-2+b2_arm64.deb",
    "sha256": "c1d2551a6238d6a1c64601a0d68183573ca2b5dbd213068d50eaa0747ac1b406",
@@ -1064,6 +1071,27 @@
    "sha256": "de66f186f3ff3c1d10c2e75ae056b019b3f7f091f51096a06cade48b2dea875b",
    "size": 171432,
    "version": "1:2.1.5-2"
+  },
+  {
+   "name": "libjs-jquery",
+   "path": "pool/main/n/node-jquery/libjs-jquery_3.6.1+dfsg+~3.5.14-1_all.deb",
+   "sha256": "a58c9ff6afe96c769cb6535754c909410760e4efa1e1540236194e489adcfb25",
+   "size": 326128,
+   "version": "3.6.1+dfsg+~3.5.14-1"
+  },
+  {
+   "name": "libjs-sphinxdoc",
+   "path": "pool/main/s/sphinx/libjs-sphinxdoc_5.3.0-4_all.deb",
+   "sha256": "93c0e211e0399659b224a49f86147bac4b2282b7e23fbfaa2edf990979cee59a",
+   "size": 130384,
+   "version": "5.3.0-4"
+  },
+  {
+   "name": "libjs-underscore",
+   "path": "pool/main/u/underscore/libjs-underscore_1.13.4~dfsg+~1.11.4-3_all.deb",
+   "sha256": "4a0fbc90e7f62ea50c4ac7453352721fa60bb5eac87e9f39a027908faff29015",
+   "size": 115632,
+   "version": "1.13.4~dfsg+~1.11.4-3"
   },
   {
    "name": "libjsoncpp25",
@@ -1416,11 +1444,32 @@
    "version": "0.4-1"
   },
   {
+   "name": "libpython3-dev",
+   "path": "pool/main/p/python3-defaults/libpython3-dev_3.11.2-1+b1_arm64.deb",
+   "sha256": "228fb747b19cd94468b8b36b7e0c474cee6661f5ca428263096ad2ab6ee20fa3",
+   "size": 9564,
+   "version": "3.11.2-1+b1"
+  },
+  {
    "name": "libpython3-stdlib",
    "path": "pool/main/p/python3-defaults/libpython3-stdlib_3.11.2-1+b1_arm64.deb",
    "sha256": "3ceea13a9d2eff6e850d47b4f03ebd0162acb2aa5646a84ccbe77783be104302",
    "size": 9296,
    "version": "3.11.2-1+b1"
+  },
+  {
+   "name": "libpython3.11",
+   "path": "pool/main/p/python3.11/libpython3.11_3.11.2-6+deb12u8_arm64.deb",
+   "sha256": "124978ff6bdfb972b5ab4eb44899fde190d3e651fdf941d141fd1b5a68bedc80",
+   "size": 1841072,
+   "version": "3.11.2-6+deb12u8"
+  },
+  {
+   "name": "libpython3.11-dev",
+   "path": "pool/main/p/python3.11/libpython3.11-dev_3.11.2-6+deb12u8_arm64.deb",
+   "sha256": "454a191a37dd86674c309691904be69d499f060e643c1f8efc8b82078967cd48",
+   "size": 4394264,
+   "version": "3.11.2-6+deb12u8"
   },
   {
    "name": "libpython3.11-minimal",
@@ -2137,6 +2186,27 @@
    "version": "3.11.2-1+b1"
   },
   {
+   "name": "python3-dev",
+   "path": "pool/main/p/python3-defaults/python3-dev_3.11.2-1+b1_arm64.deb",
+   "sha256": "806cda62a2f97cb8a1da72730e90e94076d9068879c39a7c7de7adad24f19aec",
+   "size": 26176,
+   "version": "3.11.2-1+b1"
+  },
+  {
+   "name": "python3-distutils",
+   "path": "pool/main/p/python3-stdlib-extensions/python3-distutils_3.11.2-3_all.deb",
+   "sha256": "a620b555f301860a08e30534c7e6f7d79818e5e1977bfec39a612e7003074318",
+   "size": 130936,
+   "version": "3.11.2-3"
+  },
+  {
+   "name": "python3-lib2to3",
+   "path": "pool/main/p/python3-stdlib-extensions/python3-lib2to3_3.11.2-3_all.deb",
+   "sha256": "4e7f5e01e49a0622d10db3d0995666a6ead6a369cd127a996e9a4f9e91696a51",
+   "size": 76284,
+   "version": "3.11.2-3"
+  },
+  {
    "name": "python3-minimal",
    "path": "pool/main/p/python3-defaults/python3-minimal_3.11.2-1+b1_arm64.deb",
    "sha256": "f01c94963ace8a6fec59300427c95fc4ac204d752567dd2e4b36ee930755110f",
@@ -2144,10 +2214,38 @@
    "version": "3.11.2-1+b1"
   },
   {
+   "name": "python3-pkg-resources",
+   "path": "pool/main/s/setuptools/python3-pkg-resources_66.1.1-1+deb12u2_all.deb",
+   "sha256": "25dfb378939ccdf27e7382adf44c168f86e22f9f1a8e6e3a2ec526431ed5e30f",
+   "size": 296604,
+   "version": "66.1.1-1+deb12u2"
+  },
+  {
+   "name": "python3-pyelftools",
+   "path": "pool/main/p/python-pyelftools/python3-pyelftools_0.29-1_all.deb",
+   "sha256": "022d0bf05a52005630152cfee36247c127d3ce863d290e7a0cacec46e07fd406",
+   "size": 115072,
+   "version": "0.29-1"
+  },
+  {
+   "name": "python3-setuptools",
+   "path": "pool/main/s/setuptools/python3-setuptools_66.1.1-1+deb12u2_all.deb",
+   "sha256": "96f934b8dbe4367c4cf9e4c740aa5c85f9a9ac8875a16556c8677fb342c7838f",
+   "size": 521580,
+   "version": "66.1.1-1+deb12u2"
+  },
+  {
    "name": "python3.11",
    "path": "pool/main/p/python3.11/python3.11_3.11.2-6+deb12u8_arm64.deb",
    "sha256": "76b445c9428db92fb8f17a322a99e3e54b3f8d0eeac76d80d5d6fff95f5dd526",
    "size": 574236,
+   "version": "3.11.2-6+deb12u8"
+  },
+  {
+   "name": "python3.11-dev",
+   "path": "pool/main/p/python3.11/python3.11-dev_3.11.2-6+deb12u8_arm64.deb",
+   "sha256": "006f95316a7d3cf60d66700c86962668938d774f16e19838d09421bc89891417",
+   "size": 620560,
    "version": "3.11.2-6+deb12u8"
   },
   {
@@ -2205,6 +2303,20 @@
    "sha256": "31fe4b1315aedb076b54662662da00d52c7c6fa85d64d93f657a3cd5680f916c",
    "size": 171264,
    "version": "1:4.5.1-1"
+  },
+  {
+   "name": "swig",
+   "path": "pool/main/s/swig/swig_4.1.0-0.2_all.deb",
+   "sha256": "d4ec1ce4e2ca5af08fdaf7fe1c17f21bc92c526577aa7edfb9f4a65107c9c513",
+   "size": 321188,
+   "version": "4.1.0-0.2"
+  },
+  {
+   "name": "swig4.0",
+   "path": "pool/main/s/swig/swig4.0_4.1.0-0.2_arm64.deb",
+   "sha256": "792e49fe732e2358ab24ff6ccfa5b2a6addfbf003024503f1523b08ec821a1f0",
+   "size": 1298952,
+   "version": "4.1.0-0.2"
   },
   {
    "name": "sysvinit-utils",
