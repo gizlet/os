@@ -243,6 +243,10 @@ pub struct Manifest {
     /// Schema 4 shared `.gzla` asset packs referenced by this package, in declared order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<ManifestAsset>,
+    /// What an app may ask of the root side once its profile grants it, each one of
+    /// [`crate::permissions::Permission`]'s IDs (see [`crate::permissions`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
 }
 
 /// The capabilities a service may declare: networking only.
@@ -381,6 +385,9 @@ impl Manifest {
             if let Some(problem) = dep_problem(dep) {
                 return Err(format!("runtime dependency {dep:?} {problem}"));
             }
+        }
+        if let Some(problem) = crate::permissions::declared_problem(kind, &self.permissions) {
+            return Err(format!("{}: {problem}", self.id));
         }
         Ok(self)
     }
@@ -1373,8 +1380,12 @@ impl Library {
         let staging = self.apps_dir().join(format!(".install-{}", std::process::id()));
         let _ = fs::remove_dir_all(&staging);
         let result = self.install_staged(package, &staging, expected, assets);
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&staging);
+        match &result {
+            // An update keeps only the grants for permissions it still declares.
+            Ok(app) => crate::permissions::reconcile_everywhere(&self.prefix, &app.manifest),
+            Err(_) => {
+                let _ = fs::remove_dir_all(&staging);
+            }
         }
         result
     }

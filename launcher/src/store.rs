@@ -2473,6 +2473,10 @@ impl Store {
         let _lock = self.lock(library)?;
         let kind = library.remove(id).map_err(Error::Other)?;
         crate::inbox::describe_device(&self.prefix);
+        if kind == Kind::App {
+            // No profile keeps grants for it, or starts it as its launcher.
+            crate::permissions::forget_everywhere(&self.prefix, id);
+        }
         if kind != Kind::Runtime {
             self.set_origin(id, None).map_err(other)?;
         }
