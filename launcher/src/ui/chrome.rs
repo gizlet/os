@@ -163,7 +163,20 @@ impl BackgroundCache {
     pub fn draw(&mut self, p: &mut Painter, app: &App, dt: f32) -> bool {
         let pal = p.colors();
         if self.tex.id != 0 {
+            let opaque = p.opacity >= 0.999;
+            if opaque {
+                unsafe {
+                    ffi::rlDrawRenderBatchActive();
+                    ffi::rlDisableColorBlend();
+                }
+            }
             p.texture(self.tex, 0.0, 0.0, p.w, p.h, Color { r: 255, g: 255, b: 255, a: 255 });
+            if opaque {
+                unsafe {
+                    ffi::rlDrawRenderBatchActive();
+                    ffi::rlEnableColorBlend();
+                }
+            }
         } else {
             p.gradient_v(0.0, 0.0, p.w, p.h, pal.background_top, pal.background_bottom);
             let glow = alpha(pal.primary, if pal.dark { 0.09 } else { 0.1 });

@@ -5,9 +5,9 @@
 //!   shared across Featured covers, Detail headers, Screenshot thumbnails, and Fullscreen viewer).
 //! - 32 MiB LRU lossless RGBA8 disk cache under `<prefix>/device/cache/launcher/art-v1/`
 //!   validated by `(mtime, size)` and FNV-1a checksum so restarts skip PNG decoding & resizing.
-//! - GPU fragment shader ([`FrameShader`]) performs exact `pow(1.2)` / `pow(1.4)` reading scrim,
-//!   antialiased rounded corners, true `r=26` Featured rounded slide window clipping, `0.85×`
-//!   cover parallax, and `1.04→1.00` Ken Burns settle without CPU per-pixel `powf`.
+//! - GPU fragment shader ([`FrameShader`]) performs smooth reading scrim, antialiased
+//!   rounded corners, true `r=26` Featured rounded slide window clipping, `0.85×` cover
+//!   parallax, and `1.04→1.00` Ken Burns settle without CPU per-pixel `powf` or `discard`.
 //! - Persistent 64-slot local icon LRU (no 60 s expiry) + missing local icon tombstones keyed
 //!   by `apps_revision` so missing icons never retry at 60 Hz.
 //! - Motion-aware cover upload defer: caps `Shape::Frame` uploads at 1/frame and defers off-screen
@@ -387,7 +387,7 @@ impl Drop for DecodePool {
 }
 
 /// GPU fragment shader for [`Shape::Frame`] artwork: aspect-preserving crop + `0.85×`
-/// parallax + Ken Burns zoom, exact `pow(1.2)`/`pow(1.4)` text scrim, antialiased rounded
+/// parallax + Ken Burns zoom, smooth quadratic text scrim, antialiased rounded
 /// corners, and optional `r=26` rounded slide window clipping.
 struct FrameShader {
     shader: ffi::Shader,
@@ -427,28 +427,27 @@ float sdRoundBox(vec2 p, vec2 b, float r) {
 }
 void main() {
     vec2 pos = fragTexCoord * uCard.xy;
-    float aa = max(uCard.w, 0.5);
+    float invAa = uCard.w;
     float cardAlpha = 1.0;
     if (uCard.z > 0.0) {
         float d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
-        cardAlpha = clamp(0.5 - d / aa, 0.0, 1.0);
+        cardAlpha = clamp(0.5 - d * invAa, 0.0, 1.0);
     }
     float winAlpha = 1.0;
     if (uFx.x > 0.0) {
         vec2 winHalf = uWin.zw * 0.5;
         vec2 winCenter = uWin.xy + winHalf;
         float dw = sdRoundBox(pos - winCenter, winHalf, uFx.x);
-        winAlpha = clamp(0.5 - dw / aa, 0.0, 1.0);
+        winAlpha = clamp(0.5 - dw * invAa, 0.0, 1.0);
     }
     float mask = cardAlpha * winAlpha;
-    if (mask <= 0.001) discard;
     vec2 uv = clamp(uUv.xy + fragTexCoord * uUv.zw, vec2(0.001), vec2(0.999));
     vec4 texel = texture(texture0, uv);
     if (uFx.y > 0.5) {
-        float bt = clamp((fragTexCoord.y - 0.4) / 0.6, 0.0, 1.0);
-        float bottom = bt > 0.0 ? 0.55 * pow(bt, 1.4) : 0.0;
-        float lt = clamp((0.75 - fragTexCoord.x) / 0.75, 0.0, 1.0);
-        float left = lt > 0.0 ? 0.8 * pow(lt, 1.2) : 0.0;
+        float bt = clamp((fragTexCoord.y - 0.4) * 1.6666667, 0.0, 1.0);
+        float bottom = 0.55 * bt * (0.52 + 0.48 * bt);
+        float lt = clamp((0.75 - fragTexCoord.x) * 1.3333333, 0.0, 1.0);
+        float left = 0.8 * lt * (0.77 + 0.23 * lt);
         texel.rgb *= (1.0 - left) * (1.0 - bottom);
     }
     vec4 base = texel * colDiffuse * fragColor;
@@ -473,28 +472,27 @@ float sdRoundBox(vec2 p, vec2 b, float r) {
 }
 void main() {
     vec2 pos = fragTexCoord * uCard.xy;
-    float aa = max(uCard.w, 0.5);
+    float invAa = uCard.w;
     float cardAlpha = 1.0;
     if (uCard.z > 0.0) {
         float d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
-        cardAlpha = clamp(0.5 - d / aa, 0.0, 1.0);
+        cardAlpha = clamp(0.5 - d * invAa, 0.0, 1.0);
     }
     float winAlpha = 1.0;
     if (uFx.x > 0.0) {
         vec2 winHalf = uWin.zw * 0.5;
         vec2 winCenter = uWin.xy + winHalf;
         float dw = sdRoundBox(pos - winCenter, winHalf, uFx.x);
-        winAlpha = clamp(0.5 - dw / aa, 0.0, 1.0);
+        winAlpha = clamp(0.5 - dw * invAa, 0.0, 1.0);
     }
     float mask = cardAlpha * winAlpha;
-    if (mask <= 0.001) discard;
     vec2 uv = clamp(uUv.xy + fragTexCoord * uUv.zw, vec2(0.001), vec2(0.999));
     vec4 texel = texture(texture0, uv);
     if (uFx.y > 0.5) {
-        float bt = clamp((fragTexCoord.y - 0.4) / 0.6, 0.0, 1.0);
-        float bottom = bt > 0.0 ? 0.55 * pow(bt, 1.4) : 0.0;
-        float lt = clamp((0.75 - fragTexCoord.x) / 0.75, 0.0, 1.0);
-        float left = lt > 0.0 ? 0.8 * pow(lt, 1.2) : 0.0;
+        float bt = clamp((fragTexCoord.y - 0.4) * 1.6666667, 0.0, 1.0);
+        float bottom = 0.55 * bt * (0.52 + 0.48 * bt);
+        float lt = clamp((0.75 - fragTexCoord.x) * 1.3333333, 0.0, 1.0);
+        float left = 0.8 * lt * (0.77 + 0.23 * lt);
         texel.rgb *= (1.0 - left) * (1.0 - bottom);
     }
     vec4 base = texel * colDiffuse * fragColor;
@@ -518,28 +516,27 @@ float sdRoundBox(vec2 p, vec2 b, float r) {
 }
 void main() {
     vec2 pos = fragTexCoord * uCard.xy;
-    float aa = max(uCard.w, 0.5);
+    float invAa = uCard.w;
     float cardAlpha = 1.0;
     if (uCard.z > 0.0) {
         float d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
-        cardAlpha = clamp(0.5 - d / aa, 0.0, 1.0);
+        cardAlpha = clamp(0.5 - d * invAa, 0.0, 1.0);
     }
     float winAlpha = 1.0;
     if (uFx.x > 0.0) {
         vec2 winHalf = uWin.zw * 0.5;
         vec2 winCenter = uWin.xy + winHalf;
         float dw = sdRoundBox(pos - winCenter, winHalf, uFx.x);
-        winAlpha = clamp(0.5 - dw / aa, 0.0, 1.0);
+        winAlpha = clamp(0.5 - dw * invAa, 0.0, 1.0);
     }
     float mask = cardAlpha * winAlpha;
-    if (mask <= 0.001) discard;
     vec2 uv = clamp(uUv.xy + fragTexCoord * uUv.zw, vec2(0.001), vec2(0.999));
     vec4 texel = texture2D(texture0, uv);
     if (uFx.y > 0.5) {
-        float bt = clamp((fragTexCoord.y - 0.4) / 0.6, 0.0, 1.0);
-        float bottom = bt > 0.0 ? 0.55 * pow(bt, 1.4) : 0.0;
-        float lt = clamp((0.75 - fragTexCoord.x) / 0.75, 0.0, 1.0);
-        float left = lt > 0.0 ? 0.8 * pow(lt, 1.2) : 0.0;
+        float bt = clamp((fragTexCoord.y - 0.4) * 1.6666667, 0.0, 1.0);
+        float bottom = 0.55 * bt * (0.52 + 0.48 * bt);
+        float lt = clamp((0.75 - fragTexCoord.x) * 1.3333333, 0.0, 1.0);
+        float left = 0.8 * lt * (0.77 + 0.23 * lt);
         texel.rgb *= (1.0 - left) * (1.0 - bottom);
     }
     vec4 base = texel * colDiffuse * fragColor;
@@ -826,7 +823,7 @@ impl ArtCache {
         std::mem::take(&mut self.missing_paths)
     }
 
-    /// Draws a [`Shape::Frame`] texture with GPU exact `pow(1.2/1.4)` scrim, antialiased
+    /// Draws a [`Shape::Frame`] texture with GPU smooth reading scrim, antialiased
     /// rounded corners, aspect-preserving crop, parallax, Ken Burns zoom, and optional
     /// rounded slide window clipping.
     pub fn draw_frame(&mut self, p: &Painter, texture: ffi::Texture2D, draw: FrameDraw) {
@@ -847,14 +844,27 @@ impl ArtCache {
             draw.parallax_x,
         );
         let aa = (1.0 / p.scale.max(0.5)).clamp(0.5, 2.0);
-        let card = [draw.w, draw.h, draw.radius.max(0.0), aa];
+        let card = [draw.w, draw.h, draw.radius.max(0.0), 1.0 / aa];
         let (win, win_r) = match draw.window {
+            Some((wx, wy, ww, wh, wr))
+                if (wx - draw.x).abs() < 0.25
+                    && (wy - draw.y).abs() < 0.25
+                    && (ww - draw.w).abs() < 0.25
+                    && (wh - draw.h).abs() < 0.25
+                    && wr <= draw.radius + 0.25 =>
+            {
+                ([0.0, 0.0, draw.w, draw.h], 0.0)
+            }
             Some((wx, wy, ww, wh, wr)) => ([wx - draw.x, wy - draw.y, ww, wh], wr.max(0.0)),
             None => ([0.0, 0.0, draw.w, draw.h], 0.0),
         };
         let fx = [win_r, if draw.scrim { 1.0 } else { 0.0 }, 0.0, 0.0];
+        let opaque = draw.radius <= 0.0 && win_r <= 0.0 && draw.tint.a == 255 && p.opacity >= 0.999;
         unsafe {
             ffi::BeginShaderMode(shader.shader);
+            if opaque {
+                ffi::rlDisableColorBlend();
+            }
             ffi::SetShaderValue(
                 shader.shader,
                 shader.loc_card,
@@ -883,6 +893,9 @@ impl ArtCache {
             );
             p.texture(texture, draw.x, draw.y, draw.w, draw.h, draw.tint);
             ffi::EndShaderMode();
+            if opaque {
+                ffi::rlEnableColorBlend();
+            }
         }
     }
 

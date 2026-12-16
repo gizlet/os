@@ -1,9 +1,11 @@
 //! First-boot 3D Cover Flow language picker and localized GPU welcome animation (`Page::Welcome`).
 //!
-//! Designed for locked 60 FPS on RK3326 / Mali-G31 (Panfrost):
-//! - Full-screen analytical midnight aurora + silk ribbons shader (1 quad, 0 texture fetches).
+//! Designed for locked 60 FPS on RK3326 / Mali-G31 (Panfrost) and A133 / PowerVR GE8300:
+//! - Analytical midnight aurora + silk ribbons shader pre-rendered into a reusable
+//!   `≤192 px` bilinear Color-only FBO before `BeginDrawing()`, blitted opaque full-screen.
 //! - Exact SDF `g_` emblem shader matching `services/splash/render.h` (viewBox `19 9 28 26`),
-//!   with pen-tip spark, warm breathing cursor, and diagonal prism sheen (1 quad).
+//!   with CPU-computed pen-tip spark, trig-free quarter-arc hook, warm breathing cursor,
+//!   and diagonal prism sheen (1 quad, zero `discard` punch-through).
 //! - Pre-baked Color-only language card FBOs (`paint_target_cached`, `MAX_BAKES_PER_FRAME = 2`)
 //!   rendered via `rayui`'s `turned_reflection` + `turned_quads_foil` and `Theme::motion` springs.
 //! - Zero animated font sizes: every label uses a fixed pre-warmed bucket so mid-animation atlas
@@ -29,6 +31,8 @@ const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 };
 const MIDNIGHT: Color = rgb(0x0b0d14);
 
 const OWNER_ID: Id = 0x5745_4c43_4f4d_4501;
+const AURORA_TARGET_ID: Id = 0x5745_4c43_4155_5201;
+const AURORA_MAX_SIDE: f32 = 192.0;
 const CARD_W: f32 = 216.0;
 const CARD_H: f32 = 196.0;
 const CARD_PAD: f32 = 12.0;
@@ -47,12 +51,17 @@ const LANG_PLACES: Places = Places([
     [2.15, 0.48, 42.0, 0.0],
 ]);
 
-/// Analytical full-screen midnight aurora + silk ribbons + horizon sheen shader.
+/// Analytical midnight aurora + silk ribbons + horizon sheen shader.
+///
+/// Rendered into a reusable `≤192 px` bilinear Color-only FBO in `prepare_frame()`
+/// (matching `BackgroundCache`) so smooth full-screen aurora gradients run at locked
+/// 60 FPS even on 1024×768 single-USC PowerVR GPUs.
 struct AuroraShader {
     shader: Shader,
     loc_time: i32,
     loc_tint: i32,
     loc_aspect: i32,
+    loc_orbs: i32,
 }
 
 impl AuroraShader {
@@ -62,7 +71,11 @@ impl AuroraShader {
             loc_time: -1,
             loc_tint: -1,
             loc_aspect: -1,
+            loc_orbs: -1,
         };
+        if !unsafe { ffi::IsWindowReady() } {
+            return empty;
+        }
         let ver = unsafe { ffi::rlGetVersion() };
         let fs = if ver == ffi::rlGlVersion::RL_OPENGL_33 as i32 {
             c"#version 330
@@ -72,6 +85,7 @@ out vec4 finalColor;
 uniform vec4 uTime;
 uniform vec4 uTint;
 uniform vec4 uAspect;
+uniform vec4 uOrbs;
 void main() {
     vec2 uv = fragTexCoord;
     float t = uTime.x;
@@ -84,38 +98,43 @@ void main() {
     vec3 midC = vec3(0.052, 0.076, 0.145);
     vec3 botC = vec3(0.032, 0.044, 0.075);
     vec3 col = uv.y < 0.55
-        ? mix(topC, midC, uv.y / 0.55)
-        : mix(midC, botC, (uv.y - 0.55) / 0.45);
+        ? mix(topC, midC, uv.y * 1.8181818)
+        : mix(midC, botC, (uv.y - 0.55) * 2.2222222);
 
-    vec2 p1 = (uv - vec2(0.24 + 0.05 * sin(t * 0.35), 0.25 + 0.04 * cos(t * 0.29))) * vec2(asp, 1.0);
+    vec2 p1 = (uv - uOrbs.xy) * vec2(asp, 1.0);
     float l1 = exp(-dot(p1, p1) * 3.1) * (0.30 + 0.12 * energy);
     col += vec3(0.11, 0.30, 0.78) * l1;
 
-    vec2 p2 = (uv - vec2(0.76 + 0.05 * cos(t * 0.31), 0.22 + 0.04 * sin(t * 0.37))) * vec2(asp, 1.0);
+    vec2 p2 = (uv - uOrbs.zw) * vec2(asp, 1.0);
     float l2 = exp(-dot(p2, p2) * 3.4) * (0.22 + 0.12 * energy);
     col += vec3(0.08, 0.56, 0.76) * l2;
 
-    vec2 p3 = (uv - vec2(0.50 + 0.03 * sin(t * 0.45), 0.43 + 0.03 * cos(t * 0.33))) * vec2(asp, 1.0);
+    vec2 p3 = (uv - uAspect.yz) * vec2(asp, 1.0);
     float l3 = exp(-dot(p3, p3) * (3.6 - 0.9 * energy)) * (0.15 + 0.16 * energy);
     col += uTint.rgb * l3;
 
     float w1 = 0.24 + 0.055 * sin(uv.x * 4.4 + t * 0.78) + 0.022 * cos(uv.x * 8.1 - t * 0.52);
-    float b1 = exp(-pow((uv.y - w1) / 0.095, 2.0)) * (0.10 + 0.11 * energy) * rAmp;
+    float d1 = (uv.y - w1) * 10.526316;
+    float b1 = exp(-(d1 * d1)) * (0.10 + 0.11 * energy) * rAmp;
     col += mix(vec3(0.16, 0.72, 0.90), uTint.rgb, 0.45) * b1;
 
     float w2 = 0.34 + 0.048 * cos(uv.x * 3.6 - t * 0.66 + 1.1) + 0.018 * sin(uv.x * 6.8 + t * 0.44);
-    float b2 = exp(-pow((uv.y - w2) / 0.115, 2.0)) * (0.07 + 0.10 * energy) * rAmp;
+    float d2 = (uv.y - w2) * 8.695652;
+    float b2 = exp(-(d2 * d2)) * (0.07 + 0.10 * energy) * rAmp;
     col += mix(vec3(0.24, 0.44, 0.95), uTint.rgb, 0.65) * b2;
 
     float floorVis = clamp(1.0 - energy * 1.15, 0.0, 1.0);
+    float hx = (uv.x - 0.5) * 2.0;
     if (uv.y > horizon) {
-        float fy = (uv.y - horizon) / max(1.0 - horizon, 0.01);
-        float glowX = exp(-pow((uv.x - 0.5) * 2.1, 2.0));
+        float fy = (uv.y - horizon) * uAspect.w;
+        float gx = hx * 1.05;
+        float glowX = exp(-(gx * gx));
         float refl = exp(-fy * 4.2) * glowX * (0.12 * floorVis + 0.06 * energy);
         col = mix(col, vec3(0.024, 0.032, 0.058), smoothstep(0.0, 0.45, fy) * (0.55 * floorVis + 0.25 * (1.0 - floorVis)));
         col += mix(vec3(0.28, 0.52, 0.88), uTint.rgb, 0.55) * refl;
     }
-    float hLine = exp(-pow((uv.y - horizon) / 0.0045, 2.0)) * exp(-pow((uv.x - 0.5) * 2.0, 2.0));
+    float hy = (uv.y - horizon) * 222.22222;
+    float hLine = exp(-(hy * hy)) * exp(-(hx * hx));
     col += mix(vec3(0.55, 0.74, 0.98), uTint.rgb, 0.45) * hLine * (0.24 * floorVis);
 
     vec2 vc = uv - 0.5;
@@ -136,6 +155,7 @@ out vec4 finalColor;
 uniform vec4 uTime;
 uniform vec4 uTint;
 uniform vec4 uAspect;
+uniform vec4 uOrbs;
 void main() {
     vec2 uv = fragTexCoord;
     float t = uTime.x;
@@ -148,38 +168,43 @@ void main() {
     vec3 midC = vec3(0.052, 0.076, 0.145);
     vec3 botC = vec3(0.032, 0.044, 0.075);
     vec3 col = uv.y < 0.55
-        ? mix(topC, midC, uv.y / 0.55)
-        : mix(midC, botC, (uv.y - 0.55) / 0.45);
+        ? mix(topC, midC, uv.y * 1.8181818)
+        : mix(midC, botC, (uv.y - 0.55) * 2.2222222);
 
-    vec2 p1 = (uv - vec2(0.24 + 0.05 * sin(t * 0.35), 0.25 + 0.04 * cos(t * 0.29))) * vec2(asp, 1.0);
+    vec2 p1 = (uv - uOrbs.xy) * vec2(asp, 1.0);
     float l1 = exp(-dot(p1, p1) * 3.1) * (0.30 + 0.12 * energy);
     col += vec3(0.11, 0.30, 0.78) * l1;
 
-    vec2 p2 = (uv - vec2(0.76 + 0.05 * cos(t * 0.31), 0.22 + 0.04 * sin(t * 0.37))) * vec2(asp, 1.0);
+    vec2 p2 = (uv - uOrbs.zw) * vec2(asp, 1.0);
     float l2 = exp(-dot(p2, p2) * 3.4) * (0.22 + 0.12 * energy);
     col += vec3(0.08, 0.56, 0.76) * l2;
 
-    vec2 p3 = (uv - vec2(0.50 + 0.03 * sin(t * 0.45), 0.43 + 0.03 * cos(t * 0.33))) * vec2(asp, 1.0);
+    vec2 p3 = (uv - uAspect.yz) * vec2(asp, 1.0);
     float l3 = exp(-dot(p3, p3) * (3.6 - 0.9 * energy)) * (0.15 + 0.16 * energy);
     col += uTint.rgb * l3;
 
     float w1 = 0.24 + 0.055 * sin(uv.x * 4.4 + t * 0.78) + 0.022 * cos(uv.x * 8.1 - t * 0.52);
-    float b1 = exp(-pow((uv.y - w1) / 0.095, 2.0)) * (0.10 + 0.11 * energy) * rAmp;
+    float d1 = (uv.y - w1) * 10.526316;
+    float b1 = exp(-(d1 * d1)) * (0.10 + 0.11 * energy) * rAmp;
     col += mix(vec3(0.16, 0.72, 0.90), uTint.rgb, 0.45) * b1;
 
     float w2 = 0.34 + 0.048 * cos(uv.x * 3.6 - t * 0.66 + 1.1) + 0.018 * sin(uv.x * 6.8 + t * 0.44);
-    float b2 = exp(-pow((uv.y - w2) / 0.115, 2.0)) * (0.07 + 0.10 * energy) * rAmp;
+    float d2 = (uv.y - w2) * 8.695652;
+    float b2 = exp(-(d2 * d2)) * (0.07 + 0.10 * energy) * rAmp;
     col += mix(vec3(0.24, 0.44, 0.95), uTint.rgb, 0.65) * b2;
 
     float floorVis = clamp(1.0 - energy * 1.15, 0.0, 1.0);
+    float hx = (uv.x - 0.5) * 2.0;
     if (uv.y > horizon) {
-        float fy = (uv.y - horizon) / max(1.0 - horizon, 0.01);
-        float glowX = exp(-pow((uv.x - 0.5) * 2.1, 2.0));
+        float fy = (uv.y - horizon) * uAspect.w;
+        float gx = hx * 1.05;
+        float glowX = exp(-(gx * gx));
         float refl = exp(-fy * 4.2) * glowX * (0.12 * floorVis + 0.06 * energy);
         col = mix(col, vec3(0.024, 0.032, 0.058), smoothstep(0.0, 0.45, fy) * (0.55 * floorVis + 0.25 * (1.0 - floorVis)));
         col += mix(vec3(0.28, 0.52, 0.88), uTint.rgb, 0.55) * refl;
     }
-    float hLine = exp(-pow((uv.y - horizon) / 0.0045, 2.0)) * exp(-pow((uv.x - 0.5) * 2.0, 2.0));
+    float hy = (uv.y - horizon) * 222.22222;
+    float hLine = exp(-(hy * hy)) * exp(-(hx * hx));
     col += mix(vec3(0.55, 0.74, 0.98), uTint.rgb, 0.45) * hLine * (0.24 * floorVis);
 
     vec2 vc = uv - 0.5;
@@ -199,6 +224,7 @@ varying vec4 fragColor;
 uniform vec4 uTime;
 uniform vec4 uTint;
 uniform vec4 uAspect;
+uniform vec4 uOrbs;
 void main() {
     vec2 uv = fragTexCoord;
     float t = uTime.x;
@@ -211,24 +237,27 @@ void main() {
     vec3 midC = vec3(0.052, 0.076, 0.145);
     vec3 botC = vec3(0.032, 0.044, 0.075);
     vec3 col = uv.y < 0.55
-        ? mix(topC, midC, uv.y / 0.55)
-        : mix(midC, botC, (uv.y - 0.55) / 0.45);
+        ? mix(topC, midC, uv.y * 1.8181818)
+        : mix(midC, botC, (uv.y - 0.55) * 2.2222222);
 
-    vec2 p1 = (uv - vec2(0.24 + 0.05 * sin(t * 0.35), 0.25 + 0.04 * cos(t * 0.29))) * vec2(asp, 1.0);
+    vec2 p1 = (uv - uOrbs.xy) * vec2(asp, 1.0);
     col += vec3(0.11, 0.30, 0.78) * exp(-dot(p1, p1) * 3.1) * (0.34 + 0.14 * energy);
-    vec2 p2 = (uv - vec2(0.76 + 0.05 * cos(t * 0.31), 0.22 + 0.04 * sin(t * 0.37))) * vec2(asp, 1.0);
+    vec2 p2 = (uv - uOrbs.zw) * vec2(asp, 1.0);
     col += vec3(0.08, 0.62, 0.80) * exp(-dot(p2, p2) * 3.4) * (0.24 + 0.16 * energy);
-    vec2 p3 = (uv - vec2(0.50, 0.43)) * vec2(asp, 1.0);
+    vec2 p3 = (uv - uAspect.yz) * vec2(asp, 1.0);
     col += uTint.rgb * exp(-dot(p3, p3) * (3.6 - 1.1 * energy)) * (0.16 + 0.22 * energy);
 
     float w1 = 0.24 + 0.055 * sin(uv.x * 4.4 + t * 0.78);
-    col += mix(vec3(0.16, 0.74, 0.92), uTint.rgb, 0.45) * exp(-pow((uv.y - w1) / 0.095, 2.0)) * (0.11 + 0.15 * energy) * rAmp;
+    float d1 = (uv.y - w1) * 10.526316;
+    col += mix(vec3(0.16, 0.74, 0.92), uTint.rgb, 0.45) * exp(-(d1 * d1)) * (0.11 + 0.15 * energy) * rAmp;
     float w2 = 0.34 + 0.048 * cos(uv.x * 3.6 - t * 0.66 + 1.1);
-    col += mix(vec3(0.24, 0.44, 0.95), uTint.rgb, 0.65) * exp(-pow((uv.y - w2) / 0.115, 2.0)) * (0.08 + 0.13 * energy) * rAmp;
+    float d2 = (uv.y - w2) * 8.695652;
+    col += mix(vec3(0.24, 0.44, 0.95), uTint.rgb, 0.65) * exp(-(d2 * d2)) * (0.08 + 0.13 * energy) * rAmp;
 
     if (uv.y > horizon) {
-        float fy = (uv.y - horizon) / max(1.0 - horizon, 0.01);
-        float glowX = exp(-pow((uv.x - 0.5) * 2.1, 2.0));
+        float fy = (uv.y - horizon) * uAspect.w;
+        float gx = (uv.x - 0.5) * 2.1;
+        float glowX = exp(-(gx * gx));
         col = mix(col, vec3(0.024, 0.032, 0.058), smoothstep(0.0, 0.45, fy) * 0.55);
         col += mix(vec3(0.28, 0.52, 0.88), uTint.rgb, 0.55) * exp(-fy * 4.2) * glowX * (0.12 + 0.10 * energy);
     }
@@ -243,15 +272,75 @@ void main() {
         let loc_time = unsafe { ffi::GetShaderLocation(shader, c"uTime".as_ptr()) };
         let loc_tint = unsafe { ffi::GetShaderLocation(shader, c"uTint".as_ptr()) };
         let loc_aspect = unsafe { ffi::GetShaderLocation(shader, c"uAspect".as_ptr()) };
-        if loc_time < 0 || loc_tint < 0 {
+        let loc_orbs = unsafe { ffi::GetShaderLocation(shader, c"uOrbs".as_ptr()) };
+        if loc_time < 0 || loc_tint < 0 || loc_aspect < 0 || loc_orbs < 0 {
             unsafe { ffi::UnloadShader(shader) };
             return empty;
         }
-        Self { shader, loc_time, loc_tint, loc_aspect }
+        Self { shader, loc_time, loc_tint, loc_aspect, loc_orbs }
     }
 
     fn ready(&self) -> bool {
         self.shader.id != 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_quad(
+        &self,
+        p: &Painter,
+        w: f32,
+        h: f32,
+        time: f32,
+        energy: f32,
+        ribbon_amp: f32,
+        horizon: f32,
+        tint: [f32; 3],
+        enter_fade: f32,
+        aspect: f32,
+    ) {
+        let u_time = [time, energy, ribbon_amp, horizon];
+        let u_tint = [tint[0], tint[1], tint[2], enter_fade];
+        let u_aspect = [
+            aspect,
+            0.50 + 0.03 * (time * 0.45).sin(),
+            0.43 + 0.03 * (time * 0.33).cos(),
+            1.0 / (1.0 - horizon).max(0.01),
+        ];
+        let u_orbs = [
+            0.24 + 0.05 * (time * 0.35).sin(),
+            0.25 + 0.04 * (time * 0.29).cos(),
+            0.76 + 0.05 * (time * 0.31).cos(),
+            0.22 + 0.04 * (time * 0.37).sin(),
+        ];
+        unsafe {
+            ffi::BeginShaderMode(self.shader);
+            ffi::SetShaderValue(
+                self.shader,
+                self.loc_time,
+                u_time.as_ptr().cast(),
+                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+            );
+            ffi::SetShaderValue(
+                self.shader,
+                self.loc_tint,
+                u_tint.as_ptr().cast(),
+                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+            );
+            ffi::SetShaderValue(
+                self.shader,
+                self.loc_aspect,
+                u_aspect.as_ptr().cast(),
+                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+            );
+            ffi::SetShaderValue(
+                self.shader,
+                self.loc_orbs,
+                u_orbs.as_ptr().cast(),
+                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+            );
+            draw_shader_quad(p, 0.0, 0.0, w, h, WHITE);
+            ffi::EndShaderMode();
+        }
     }
 }
 
@@ -271,6 +360,7 @@ struct MarkShader {
     loc_draw: i32,
     loc_fx: i32,
     loc_tint: i32,
+    loc_tip: i32,
 }
 
 impl MarkShader {
@@ -280,7 +370,11 @@ impl MarkShader {
             loc_draw: -1,
             loc_fx: -1,
             loc_tint: -1,
+            loc_tip: -1,
         };
+        if !unsafe { ffi::IsWindowReady() } {
+            return empty;
+        }
         let ver = unsafe { ffi::rlGetVersion() };
         let body = "
 const float PI = 3.14159265;
@@ -305,6 +399,18 @@ float sdArc(vec2 p, vec2 c, float r, float a0, float sweep) {
     return max(radial, along);
 }
 
+// Trig-free exact SDF for the hook's first-quadrant arc from angle 0 to sweep ∈ (0, PI/2],
+// with `(cs, ss) = (cos(sweep), sin(sweep))` precomputed on the CPU.
+float sdQuarterArc(vec2 p, vec2 c, float r, float cs, float ss) {
+    vec2 d = p - c;
+    if (d.y >= 0.0 && d.y * cs <= d.x * ss) {
+        return abs(length(d) - r) - HALF_W;
+    }
+    float d0 = length(d - vec2(r, 0.0));
+    float d1 = length(d - vec2(r * cs, r * ss));
+    return min(d0, d1) - HALF_W;
+}
+
 float sdSegV(vec2 p, float x0, float y0, float y1) {
     float lo = min(y0, y1), hi = max(y0, y1);
     return max(abs(p.x - x0) - HALF_W, max(lo - p.y, p.y - hi));
@@ -320,17 +426,17 @@ float sdCursor(vec2 p, float offset) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 1.0;
 }
 
-vec4 evalMark(vec2 uv, vec4 uDraw, vec4 uFx, vec4 uTint) {
-    // Generously padded viewBox: u in [11, 55] (span 44), v in [1, 43] (span 42) -> centers (33, 22).
-    vec2 p = vec2(11.0 + uv.x * 44.0, 1.0 + uv.y * 42.0);
-    float edgeFade = smoothstep(0.0, 0.16, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+vec4 evalMark(vec2 uv, vec4 uDraw, vec4 uFx, vec4 uTint, vec4 uTip) {
+    // Padded viewBox: u in [13.5, 52.5] (span 39), v in [3.5, 40.5] (span 37) -> centers (33, 22).
+    vec2 p = vec2(13.5 + uv.x * 39.0, 3.5 + uv.y * 37.0);
+    float edgeFade = smoothstep(0.0, 0.14, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
     float ringP = clamp(uDraw.x, 0.0, 1.0);
     float hookP = clamp(uDraw.y, 0.0, 1.0);
     float curOff = uDraw.z;
     float curAlpha = clamp(uDraw.w, 0.0, 1.0);
     float sheen = uFx.x;
     float glow = uFx.y;
-    float px = max(uFx.z, 0.08);
+    float invPx = uFx.z;
     float alphaMul = uFx.w;
 
     float dG = 1e6;
@@ -342,8 +448,7 @@ vec4 evalMark(vec2 uv, vec4 uDraw, vec4 uFx, vec4 uTint) {
         float stem = hLen < HOOK_STEM ? hLen : HOOK_STEM + HOOK_JOIN;
         dG = min(dG, sdSegV(p, 32.6, 11.7, 11.7 + stem));
         if (hLen > HOOK_STEM) {
-            float arc = min(hLen - HOOK_STEM, HOOK_ARC);
-            dG = min(dG, sdArc(p, vec2(26.3, 25.0), 6.3, 0.0, arc / 6.3));
+            dG = min(dG, sdQuarterArc(p, vec2(26.3, 25.0), 6.3, uTip.z, uTip.w));
         }
         if (hLen > HOOK_STEM + HOOK_ARC) {
             float tail = min(hLen - HOOK_STEM - HOOK_ARC, HOOK_TAIL);
@@ -352,8 +457,8 @@ vec4 evalMark(vec2 uv, vec4 uDraw, vec4 uFx, vec4 uTint) {
     }
     float dC = sdCursor(p, curOff);
 
-    float covG = clamp(0.5 - dG / px, 0.0, 1.0);
-    float covC = clamp(0.5 - dC / px, 0.0, 1.0) * curAlpha;
+    float covG = clamp(0.5 - dG * invPx, 0.0, 1.0);
+    float covC = clamp(0.5 - dC * invPx, 0.0, 1.0) * curAlpha;
 
     // Straight-alpha halo accumulation so SRC_ALPHA blending never darkens bright aurora behind the quad.
     float gGlow = exp(-max(dG, 0.0) * 0.55) * 0.22 * glow * edgeFade;
@@ -361,25 +466,8 @@ vec4 evalMark(vec2 uv, vec4 uDraw, vec4 uFx, vec4 uTint) {
 
     float tipA = 0.0;
     vec3 tipCol = vec3(1.0, 0.96, 0.88);
-    if (hookP > 0.002 && hookP < 0.995) {
-        vec2 tip;
-        if (hLen <= HOOK_STEM) {
-            tip = vec2(32.6, 11.7 + hLen);
-        } else if (hLen <= HOOK_STEM + HOOK_ARC) {
-            float a = (hLen - HOOK_STEM) / 6.3;
-            tip = vec2(26.3 + cos(a) * 6.3, 25.0 + sin(a) * 6.3);
-        } else {
-            tip = vec2(26.3 - (hLen - HOOK_STEM - HOOK_ARC), 31.3);
-        }
-        float td = length(p - tip);
-        float core = exp(-td * td * 0.42);
-        float halo = exp(-td * 0.45) * 0.55;
-        tipA = clamp((core + halo) * edgeFade, 0.0, 1.0);
-        tipCol = mix(mix(uTint.rgb, vec3(0.7, 0.92, 1.0), 0.4), vec3(1.0, 0.98, 0.92), core);
-    } else if (ringP > 0.002 && ringP < 0.995) {
-        float a = -PI * 0.25 - 2.0 * PI * ringP;
-        vec2 tip = vec2(27.0 + cos(a) * 5.6, 18.0 + sin(a) * 5.6);
-        float td = length(p - tip);
+    if (uTip.x > -900.0) {
+        float td = length(p - uTip.xy);
         float core = exp(-td * td * 0.42);
         float halo = exp(-td * 0.45) * 0.55;
         tipA = clamp((core + halo) * edgeFade, 0.0, 1.0);
@@ -396,7 +484,8 @@ vec4 evalMark(vec2 uv, vec4 uDraw, vec4 uFx, vec4 uTint) {
 
     // Diagonal prism metallic sheen across finished strokes.
     float diag = (p.x - 19.0) * 0.036 + (p.y - 9.0) * 0.022;
-    float sheenBand = exp(-pow((diag - sheen) / 0.14, 2.0));
+    float sd = (diag - sheen) * 7.1428571;
+    float sheenBand = exp(-(sd * sd));
 
     if (covG > 0.001) {
         vec3 gCol = mix(vec3(0.96, 0.98, 1.0), vec3(1.0, 0.96, 0.86), sheenBand * 0.72);
@@ -422,10 +511,10 @@ out vec4 finalColor;
 uniform vec4 uDraw;
 uniform vec4 uFx;
 uniform vec4 uTint;
+uniform vec4 uTip;
 {body}
 void main() {{
-    vec4 res = evalMark(fragTexCoord, uDraw, uFx, uTint);
-    if (res.a <= 0.002) discard;
+    vec4 res = evalMark(fragTexCoord, uDraw, uFx, uTint, uTip);
     finalColor = vec4(res.rgb, res.a * fragColor.a);
 }}"
             )
@@ -439,10 +528,10 @@ out vec4 finalColor;
 uniform vec4 uDraw;
 uniform vec4 uFx;
 uniform vec4 uTint;
+uniform vec4 uTip;
 {body}
 void main() {{
-    vec4 res = evalMark(fragTexCoord, uDraw, uFx, uTint);
-    if (res.a <= 0.002) discard;
+    vec4 res = evalMark(fragTexCoord, uDraw, uFx, uTint, uTip);
     finalColor = vec4(res.rgb, res.a * fragColor.a);
 }}"
             )
@@ -455,10 +544,10 @@ varying vec4 fragColor;
 uniform vec4 uDraw;
 uniform vec4 uFx;
 uniform vec4 uTint;
+uniform vec4 uTip;
 {body}
 void main() {{
-    vec4 res = evalMark(fragTexCoord, uDraw, uFx, uTint);
-    if (res.a <= 0.002) discard;
+    vec4 res = evalMark(fragTexCoord, uDraw, uFx, uTint, uTip);
     gl_FragColor = vec4(res.rgb, res.a * fragColor.a);
 }}"
             )
@@ -473,11 +562,12 @@ void main() {{
         let loc_draw = unsafe { ffi::GetShaderLocation(shader, c"uDraw".as_ptr()) };
         let loc_fx = unsafe { ffi::GetShaderLocation(shader, c"uFx".as_ptr()) };
         let loc_tint = unsafe { ffi::GetShaderLocation(shader, c"uTint".as_ptr()) };
-        if loc_draw < 0 || loc_fx < 0 || loc_tint < 0 {
+        let loc_tip = unsafe { ffi::GetShaderLocation(shader, c"uTip".as_ptr()) };
+        if loc_draw < 0 || loc_fx < 0 || loc_tint < 0 || loc_tip < 0 {
             unsafe { ffi::UnloadShader(shader) };
             return empty;
         }
-        Self { shader, loc_draw, loc_fx, loc_tint }
+        Self { shader, loc_draw, loc_fx, loc_tint, loc_tip }
     }
 
     fn ready(&self) -> bool {
@@ -550,6 +640,7 @@ impl WelcomeUi {
             self.pending_bakes = false;
             return;
         }
+        let now = app.time;
         let Some(st) = app.welcome.as_mut() else {
             self.pending_bakes = false;
             return;
@@ -591,6 +682,41 @@ impl WelcomeUi {
         let target_rgb = st.focused_meta().aurora_tint;
         for (cur, &tgt) in self.tint.iter_mut().zip(&target_rgb) {
             *cur = approach(*cur, tgt as f32 / 255.0, 5.5, dt);
+        }
+
+        // Pre-render the midnight aurora backdrop into a reusable `≤192 px` Color-only FBO
+        // and pre-compile `MarkShader` before `BeginDrawing()` (zero mid-frame FBO splits).
+        if unsafe { ffi::IsWindowReady() } {
+            let _ = self.mark.get_or_insert_with(MarkShader::load);
+            let params = aurora_params(now, st);
+            let tint = self.tint;
+            let aspect = p.w / p.h.max(1.0);
+            let long = p.w.max(p.h).max(1.0);
+            let scale = (AURORA_MAX_SIDE / long).min(1.0);
+            let aw = (p.w * scale).round().max(64.0) as u32;
+            let ah = (p.h * scale).round().max(64.0) as u32;
+            let shader = self.aurora.get_or_insert_with(AuroraShader::load);
+            if shader.ready() {
+                let key = (OWNER_ID, AURORA_TARGET_ID);
+                let tex = p.paint_target_cached(key, aw, ah, None, (0.0, 0.0), 1.0, |p| {
+                    shader.draw_quad(
+                        p,
+                        aw as f32,
+                        ah as f32,
+                        now as f32,
+                        params.energy,
+                        params.ribbon_amp,
+                        params.horizon,
+                        tint,
+                        params.enter_fade,
+                        aspect,
+                    );
+                });
+                unsafe {
+                    ffi::SetTextureWrap(tex, ffi::TextureWrap::TEXTURE_WRAP_CLAMP as i32);
+                }
+                p.mark_target_prepared(key);
+            }
         }
 
         // Pre-bake visible language card FBOs (cached by language code + font bucket generations).
@@ -643,22 +769,14 @@ impl WelcomeUi {
     /// Draws the active welcome stage inside `BeginDrawing()`.
     pub fn draw(&mut self, p: &mut Painter, app: &App) {
         let Some(st) = app.welcome.as_ref() else { return };
-        let age = (app.time - st.born).max(0.0) as f32;
-        let enter_fade = ease_out(age / ENTRANCE_FADE);
+        p.keep_target_owner(OWNER_ID);
+        let params = aurora_params(app.time, st);
+        let age = params.age;
+        let enter_fade = params.enter_fade;
+        let (energy, ribbon_amp, horizon, welcome_t, portal_fade) =
+            (params.energy, params.ribbon_amp, params.horizon, params.welcome_t, params.portal_fade);
 
-        let (energy, ribbon_amp, horizon, welcome_t, portal_fade) = match st.stage {
-            WelcomeStage::Picker => (0.0, 0.72, 0.655, None, 0.0),
-            WelcomeStage::Welcome { started, .. } => {
-                let t = (app.time - started).max(0.0) as f32;
-                let ramp = ease_out(t / 0.45);
-                let settle = 1.0 - 0.35 * ease_out((t - 1.2) / 1.4);
-                let exit_start = WELCOME_ANIM_SECONDS as f32 - PORTAL_EXIT_SECONDS;
-                let portal = ((t - exit_start) / PORTAL_EXIT_SECONDS).clamp(0.0, 1.0);
-                (ramp * settle, 0.72 + 0.55 * ramp, 0.56, Some(t), portal * portal)
-            }
-        };
-
-        // 1. Analytical midnight aurora + silk ribbons backdrop (1 quad).
+        // 1. Analytical midnight aurora + silk ribbons backdrop (pre-rendered `≤192 px` FBO quad).
         self.draw_aurora(p, app.time as f32, energy, ribbon_amp, horizon, enter_fade);
 
         // 2. Ambient rising stardust motes.
@@ -687,40 +805,48 @@ impl WelcomeUi {
         }
     }
 
-    fn draw_aurora(&mut self, p: &Painter, time: f32, energy: f32, ribbon_amp: f32, horizon: f32, enter_fade: f32) {
+    fn draw_aurora(&mut self, p: &mut Painter, time: f32, energy: f32, ribbon_amp: f32, horizon: f32, enter_fade: f32) {
+        if let Some(tex) = p.take_prepared_target((OWNER_ID, AURORA_TARGET_ID)) {
+            let src = ffi::Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: tex.width as f32,
+                height: -(tex.height as f32),
+            };
+            let dst = ffi::Rectangle {
+                x: p.origin.0 * p.scale,
+                y: p.origin.1 * p.scale,
+                width: p.w * p.scale,
+                height: p.h * p.scale,
+            };
+            let a = (255.0 * p.opacity.clamp(0.0, 1.0)).round() as u8;
+            let opaque = a == 255;
+            unsafe {
+                if opaque {
+                    ffi::rlDrawRenderBatchActive();
+                    ffi::rlDisableColorBlend();
+                }
+                ffi::DrawTexturePro(
+                    tex,
+                    src,
+                    dst,
+                    ffi::Vector2 { x: 0.0, y: 0.0 },
+                    0.0,
+                    Color { r: 255, g: 255, b: 255, a },
+                );
+                if opaque {
+                    ffi::rlDrawRenderBatchActive();
+                    ffi::rlEnableColorBlend();
+                }
+            }
+            return;
+        }
         let shader = self.aurora.get_or_insert_with(AuroraShader::load);
         if !shader.ready() {
             p.gradient_v(0.0, 0.0, p.w, p.h, rgb(0x090e1d), MIDNIGHT);
             return;
         }
-        let u_time = [time, energy, ribbon_amp, horizon];
-        let u_tint = [self.tint[0], self.tint[1], self.tint[2], enter_fade];
-        let u_aspect = [p.w / p.h.max(1.0), 0.0, 0.0, 0.0];
-        unsafe {
-            ffi::BeginShaderMode(shader.shader);
-            ffi::SetShaderValue(
-                shader.shader,
-                shader.loc_time,
-                u_time.as_ptr().cast(),
-                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
-            );
-            ffi::SetShaderValue(
-                shader.shader,
-                shader.loc_tint,
-                u_tint.as_ptr().cast(),
-                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
-            );
-            if shader.loc_aspect >= 0 {
-                ffi::SetShaderValue(
-                    shader.shader,
-                    shader.loc_aspect,
-                    u_aspect.as_ptr().cast(),
-                    ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
-                );
-            }
-            draw_shader_quad(p, 0.0, 0.0, p.w, p.h, WHITE);
-            ffi::EndShaderMode();
-        }
+        shader.draw_quad(p, p.w, p.h, time, energy, ribbon_amp, horizon, self.tint, enter_fade, p.w / p.h.max(1.0));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -741,9 +867,9 @@ impl WelcomeUi {
         if alpha_mul <= 0.002 || height <= 1.0 {
             return;
         }
-        // Padded SDF quad covers viewBox u ∈ [11, 55] (span 44), v ∈ [1, 43] (span 42).
-        let quad_h = height * (42.0 / 26.0);
-        let quad_w = quad_h * (44.0 / 42.0);
+        // Padded SDF quad covers viewBox u ∈ [13.5, 52.5] (span 39), v ∈ [3.5, 40.5] (span 37).
+        let quad_h = height * (37.0 / 26.0);
+        let quad_w = quad_h * (39.0 / 37.0);
         let x = cx - quad_w * 0.5;
         let y = cy - quad_h * 0.5;
         let shader = self.mark.get_or_insert_with(MarkShader::load);
@@ -755,10 +881,11 @@ impl WelcomeUi {
             return;
         }
         // ViewBox units per screen pixel for exact 1 px analytical anti-aliasing.
-        let px_vb = (42.0 / (quad_h * p.scale.max(0.5))).clamp(0.06, 0.8);
+        let px_vb = (37.0 / (quad_h * p.scale.max(0.5))).clamp(0.06, 0.8);
         let u_draw = [ring, hook, cursor_off, cursor_alpha];
-        let u_fx = [sheen, glow, px_vb, alpha_mul];
+        let u_fx = [sheen, glow, 1.0 / px_vb, alpha_mul];
         let u_tint = [self.tint[0], self.tint[1], self.tint[2], 1.0];
+        let u_tip = mark_pen_tip(ring, hook);
         unsafe {
             ffi::BeginShaderMode(shader.shader);
             ffi::SetShaderValue(
@@ -777,6 +904,12 @@ impl WelcomeUi {
                 shader.shader,
                 shader.loc_tint,
                 u_tint.as_ptr().cast(),
+                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+            );
+            ffi::SetShaderValue(
+                shader.shader,
+                shader.loc_tip,
+                u_tip.as_ptr().cast(),
                 ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
             );
             draw_shader_quad(p, x, y, quad_w, quad_h, WHITE);
@@ -1269,6 +1402,59 @@ fn draw_shader_quad(p: &Painter, x: f32, y: f32, w: f32, h: f32, tint: Color) {
         ffi::rlEnd();
         ffi::rlSetTexture(0);
     }
+}
+
+struct AuroraParams {
+    age: f32,
+    enter_fade: f32,
+    energy: f32,
+    ribbon_amp: f32,
+    horizon: f32,
+    welcome_t: Option<f32>,
+    portal_fade: f32,
+}
+
+fn aurora_params(now: f64, st: &WelcomeState) -> AuroraParams {
+    let age = (now - st.born).max(0.0) as f32;
+    let enter_fade = ease_out(age / ENTRANCE_FADE);
+    let (energy, ribbon_amp, horizon, welcome_t, portal_fade) = match st.stage {
+        WelcomeStage::Picker => (0.0, 0.72, 0.655, None, 0.0),
+        WelcomeStage::Welcome { started, .. } => {
+            let t = (now - started).max(0.0) as f32;
+            let ramp = ease_out(t / 0.45);
+            let settle = 1.0 - 0.35 * ease_out((t - 1.2) / 1.4);
+            let exit_start = WELCOME_ANIM_SECONDS as f32 - PORTAL_EXIT_SECONDS;
+            let portal = ((t - exit_start) / PORTAL_EXIT_SECONDS).clamp(0.0, 1.0);
+            (ramp * settle, 0.72 + 0.55 * ramp, 0.56, Some(t), portal * portal)
+        }
+    };
+    AuroraParams { age, enter_fade, energy, ribbon_amp, horizon, welcome_t, portal_fade }
+}
+
+fn mark_pen_tip(ring: f32, hook: f32) -> [f32; 4] {
+    const HOOK_STEM: f32 = 13.3;
+    const HOOK_ARC: f32 = 9.896_017;
+    const HOOK_TAIL: f32 = 4.2;
+    let ring_p = ring.clamp(0.0, 1.0);
+    let hook_p = hook.clamp(0.0, 1.0);
+    let h_len = hook_p * (HOOK_STEM + HOOK_ARC + HOOK_TAIL);
+    let arc_sweep = (h_len - HOOK_STEM).clamp(0.0, HOOK_ARC) / 6.3;
+    let (arc_sin, arc_cos) = arc_sweep.sin_cos();
+    let (tx, ty) = if hook_p > 0.002 && hook_p < 0.995 {
+        if h_len <= HOOK_STEM {
+            (32.6, 11.7 + h_len)
+        } else if h_len <= HOOK_STEM + HOOK_ARC {
+            (26.3 + arc_cos * 6.3, 25.0 + arc_sin * 6.3)
+        } else {
+            (26.3 - (h_len - HOOK_STEM - HOOK_ARC), 31.3)
+        }
+    } else if ring_p > 0.002 && ring_p < 0.995 {
+        let a = -std::f32::consts::FRAC_PI_4 - TAU * ring_p;
+        (27.0 + a.cos() * 5.6, 18.0 + a.sin() * 5.6)
+    } else {
+        (-1000.0, -1000.0)
+    };
+    [tx, ty, arc_cos, arc_sin]
 }
 
 fn stage_scale(p: &Painter) -> f32 {
