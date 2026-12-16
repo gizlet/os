@@ -25,7 +25,9 @@ A passing render-node probe does not test the display controller. Before activat
 
 ## Patch guide
 
-Bazel fetches the [official Mesa release](https://docs.mesa3d.org/relnotes/26.3.2.html) as `@mesa` and verifies its SHA-256. The [19 patches](patches/zenith) live in this repository. The build applies them once, in numeric order, with zero fuzz.
+Bazel fetches the [official Mesa release](https://docs.mesa3d.org/relnotes/26.3.2.html) as `@mesa` and verifies its SHA-256. The [19 Zenith Panfrost patches](patches/zenith) and [12 PowerVR GE8300 patches](patches/powervr) live in this repository. The build applies each series once, in numeric order, with zero fuzz.
+
+The PowerVR series combines the MIT-licensed Mesa patches `001`–`010` from [leow149/trimui-a133-mainline-port](https://github.com/leow149/trimui-a133-mainline-port) with Gizlet's PowerVR/Zink performance patches `011`–`012` (see [patches/powervr/CREDITS.md](patches/powervr/CREDITS.md)) to enable Series 8XE GE8300 (SPF v1) rendering, transfer queue blits, WSI presentation sync, UBO shared-register preloading, and renderpass-preserving dynamic VBO updates.
 
 The local series adapts the [Mesa 26.0.4 work by zenmode-adri](https://github.com/zenmode-adri/Zenith/tree/c8f9cd83d426ecceffcd4033e863d882e74f09a8/projects/ROCKNIX/packages/graphics/mesa/patches/RK3326) for Mesa 26.3.2. [Arch R’s threading changes](https://github.com/archr-linux/Arch-R/commit/28d56fbc5ea13adaa9e92b2cb30770698b8edeb3) informed the GL worker support. Zenith’s [application settings](patches/zenith/01-zenith-panfrost.conf) and [credits](patches/zenith/CREDITS.md) remain unchanged. The Vulkan driver stays on the standard runtime stack. This build excludes the separate PanVK patch 020.
 

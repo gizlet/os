@@ -28,7 +28,7 @@ for patch in /in/powervr_patches/*.patch; do
     echo "Applying powervr/$file"
     patch -d src -p1 --batch --forward --fuzz=0 < "$patch"
 done
-test "$pvr_index" -eq 1
+test "$pvr_index" -eq 12
 options="-Db_pgo=$2"
 if [ "$2" = generate ]; then
     export CFLAGS="$CFLAGS -fprofile-update=atomic"

@@ -1,0 +1,80 @@
+zink, tc: optimize dynamic VBO cpu_storage for PowerVR UMA
+
+On PowerVR Rogue (a tile-based deferred renderer with UMA host-visible
+memory), partial glBufferSubData() updates to busy dynamic vertex buffers
+larger than 4 KiB (such as raylib's 64-192 KiB batch VBOs) fall back to
+staging copies via zink_copy_buffer(). Because the VBO is already bound
+in the active renderpass, zink_copy_buffer() ends the renderpass and
+emits transfer sub-commands with fragment barriers, turning a single
+frame with 32 scissor/batch flushes into 32 separate renderpasses and
+over 200 GPU IRQs.
+
+Raise allow_cpu_storage to 512 KiB on VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA
+when resizable_bar (UMA host-visible memory) is active. Also teach
+tc_buffer_unmap() to upload only the modified box when a cpu_storage
+buffer is idle (and skip upload on read-only maps), avoiding whole-buffer
+re-uploads on uncontended ring-buffered VBOs.
+
+diff --git a/src/gallium/auxiliary/util/u_threaded_context.c b/src/gallium/auxiliary/util/u_threaded_context.c
+index 8896a43..ff40215 100644
+--- a/src/gallium/auxiliary/util/u_threaded_context.c
++++ b/src/gallium/auxiliary/util/u_threaded_context.c
+@@ -3245,11 +3245,25 @@ tc_buffer_unmap(struct pipe_context *_pipe, struct pipe_transfer *transfer)
+       assert(tres->cpu_storage);
+ 
+       if (tres->cpu_storage) {
+-         tc_invalidate_buffer(tc, tres);
+-         tc_buffer_subdata(&tc->base, &tres->b,
+-                           PIPE_MAP_UNSYNCHRONIZED |
+-                           TC_TRANSFER_MAP_UPLOAD_CPU_STORAGE,
+-                           0, tres->b.width0, tres->cpu_storage);
++         if (!(transfer->usage & PIPE_MAP_WRITE)) {
++            /* Read-only map of cpu_storage doesn't modify the GPU buffer. */
++         } else if (!(transfer->usage & PIPE_MAP_FLUSH_EXPLICIT) &&
++                    !tc_is_buffer_busy(tc, tres, PIPE_MAP_READ_WRITE)) {
++            /* Buffer is idle: upload only the modified range directly instead of
++             * invalidating and copying the entire buffer.
++             */
++            tc_buffer_subdata(&tc->base, &tres->b,
++                              PIPE_MAP_UNSYNCHRONIZED |
++                              TC_TRANSFER_MAP_UPLOAD_CPU_STORAGE,
++                              transfer->box.x, transfer->box.width,
++                              (const uint8_t *)tres->cpu_storage + transfer->box.x);
++         } else {
++            tc_invalidate_buffer(tc, tres);
++            tc_buffer_subdata(&tc->base, &tres->b,
++                              PIPE_MAP_UNSYNCHRONIZED |
++                              TC_TRANSFER_MAP_UPLOAD_CPU_STORAGE,
++                              0, tres->b.width0, tres->cpu_storage);
++         }
+          /* This shouldn't have been freed by buffer_subdata. */
+          assert(tres->cpu_storage);
+       } else {
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index 0de19b3..44fb1c6 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1873,9 +1873,14 @@ resource_create(struct pipe_screen *pscreen,
+    res->size = templ->width0;
+    res->is_sparse = !!(templ->flags & PIPE_RESOURCE_FLAG_SPARSE);
+ 
++   unsigned max_cpu_storage =
++      (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA &&
++       screen->resizable_bar)
++         ? 512 * 1024
++         : 0x1000;
+    bool allow_cpu_storage = (templ->target == PIPE_BUFFER) &&
+                             (templ->usage != PIPE_USAGE_STREAM) &&
+-                            (templ->width0 < 0x1000);
++                            (templ->width0 < max_cpu_storage);
+    threaded_resource_init(&res->base.b, allow_cpu_storage);
+    pipe_reference_init(&res->base.b.reference, 1);
+    res->base.b.screen = pscreen;
+@@ -1936,6 +1941,7 @@ resource_create(struct pipe_screen *pscreen,
+           * This tweak improves performance for viewperf.
+           */
+          res->base.b.flags |= PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY;
++         res->base.allow_cpu_storage = false;
+       }
+       if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_DB || screen->info.have_KHR_device_address_commands)
+          zink_resource_get_address(screen, res);
