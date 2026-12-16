@@ -1,0 +1,510 @@
+From 987775371b17b2143cf6a9c8c24f2049f44c4710 Mon Sep 17 00:00:00 2001
+From: idy <github@idy.dev>
+Date: Wed, 16 Dec 2026 14:36:38 +0800
+Subject: [PATCH] pvr: reuse larger SPM scratch BO, cache internal BOs, and
+ share VkDeviceMemory VMA
+
+Eliminate per-frame kernel GEM shmem allocation, GPU VM mapping, and
+synchronous firmware MMU flush stalls (pvr_kccb_wait_for_completion):
+
+1. pvr_spm_scratch_buffer_get_buffer() checked head_ref->size == size
+   instead of >= size. Multi-pass apps alternating render target sizes
+   (e.g. main scene, HUD, bloom pyramid, composite) freed and reallocated
+   multi-megabyte SPM scratch buffers on every render pass. Reusing any
+   existing scratch buffer with size >= required keeps a single buffer
+   for the device lifetime.
+
+2. Add a bounded (16 MiB) device-wide power-of-two BO cache in pvr_bo.c
+   for CPU/GPU-mapped internal BOs (control streams, terminate streams,
+   SPM bgobj constant buffers, and suballocator slabs up to 256 KiB),
+   keeping both CPU and GPU mappings warm across command buffer resets.
+
+3. Map each VkDeviceMemory BO into the GPU VM once on first bind and
+   hand out sub-ranges in pvr_bind_memory() when alignment <= page_size,
+   avoiding per-VkBuffer/VkImage VM_MAP and VM_UNMAP ioctls on
+   suballocated memory slabs (such as Zink's pb_slabs). Fix the sole
+   direct image->vma->dev_addr access in pvr_arch_cmd_buffer.c to use
+   image->dev_addr.
+---
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c |   2 +-
+ src/imagination/vulkan/pvr_arch_device.c     |   4 +
+ src/imagination/vulkan/pvr_bo.c              | 190 +++++++++++++++++--
+ src/imagination/vulkan/pvr_bo.h              |  23 +++
+ src/imagination/vulkan/pvr_device.c          |  54 +++++-
+ src/imagination/vulkan/pvr_device.h          |   4 +
+ src/imagination/vulkan/pvr_image.c           |   3 +-
+ src/imagination/vulkan/pvr_spm.c             |   2 +-
+ 8 files changed, 263 insertions(+), 19 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index f5ec286..5e3016f 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -1237,7 +1237,7 @@ static void pvr_setup_pbe_state(
+     * level?
+     */
+    surface_params.addr = PVR_DEV_ADDR_OFFSET(
+-      image->vma->dev_addr,
++      image->dev_addr,
+       plane->layer_size * view_index +
+          plane->mip_levels[iview->vk.base_mip_level].offset);
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_device.c b/src/imagination/vulkan/pvr_arch_device.c
+index f8e84dd..b154cf5 100644
+--- a/src/imagination/vulkan/pvr_arch_device.c
++++ b/src/imagination/vulkan/pvr_arch_device.c
+@@ -865,6 +865,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
+    if (result != VK_SUCCESS)
+       goto err_vk_device_finish;
+ 
++   pvr_bo_cache_init(device);
++
+    pvr_bo_suballocator_init(&device->suballoc_general,
+                             device->heaps.general_heap,
+                             device,
+@@ -1039,6 +1041,7 @@ err_dec_device_count:
+    pvr_bo_suballocator_fini(&device->suballoc_pds);
+    pvr_bo_suballocator_fini(&device->suballoc_general);
+ 
++   pvr_bo_cache_fini(device);
+    pvr_bo_store_destroy(device);
+ 
+ err_vk_device_finish:
+@@ -1102,6 +1105,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
+    pvr_bo_suballocator_fini(&device->suballoc_transfer);
+    pvr_bo_suballocator_fini(&device->suballoc_pds);
+    pvr_bo_suballocator_fini(&device->suballoc_general);
++   pvr_bo_cache_fini(device);
+    pvr_bo_store_destroy(device);
+    pvr_winsys_destroy(device->ws);
+    p_atomic_dec(&device->instance->active_device_count);
+diff --git a/src/imagination/vulkan/pvr_bo.c b/src/imagination/vulkan/pvr_bo.c
+index 629c4f8..f39c791 100644
+--- a/src/imagination/vulkan/pvr_bo.c
++++ b/src/imagination/vulkan/pvr_bo.c
+@@ -50,6 +50,7 @@
+ #include "util/rb_tree.h"
+ #include "util/simple_mtx.h"
+ #include "util/u_debug.h"
++#include "util/u_math.h"
+ #include "vk_alloc.h"
+ #include "vk_log.h"
+ 
+@@ -338,6 +339,80 @@ static inline void pvr_bo_free_bo(const struct pvr_device *const device,
+  *
+  * \sa #pvr_bo_free()
+  */
++static int pvr_bo_cache_heap_idx(const struct pvr_device *device,
++                                 const struct pvr_winsys_heap *heap)
++{
++   if (heap == device->heaps.general_heap)
++      return 0;
++   if (heap == device->heaps.pds_heap)
++      return 1;
++   if (heap == device->heaps.transfer_frag_heap)
++      return 2;
++   if (heap == device->heaps.usc_heap)
++      return 3;
++   return -1;
++}
++
++static void pvr_bo_destroy_real(struct pvr_device *device,
++                                struct pvr_bo *pvr_bo)
++{
++#if defined(HAVE_VALGRIND)
++   vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
++#endif /* defined(HAVE_VALGRIND) */
++
++   device->ws->ops->vma_unmap(pvr_bo->vma);
++   device->ws->ops->heap_free(pvr_bo->vma);
++
++   if (pvr_bo->bo->map)
++      device->ws->ops->buffer_unmap(pvr_bo->bo, false);
++
++   device->ws->ops->buffer_destroy(pvr_bo->bo);
++
++   pvr_bo_free_bo(device, pvr_bo);
++}
++
++void pvr_bo_cache_init(struct pvr_device *device)
++{
++   struct pvr_bo_cache *cache = &device->bo_cache;
++
++   simple_mtx_init(&cache->mtx, mtx_plain);
++   list_inithead(&cache->lru);
++   for (unsigned h = 0; h < PVR_BO_CACHE_NUM_HEAPS; ++h) {
++      for (unsigned o = 0; o < PVR_BO_CACHE_NUM_ORDERS; ++o)
++         list_inithead(&cache->buckets[h][o]);
++   }
++   cache->total_bytes = 0;
++   cache->enabled = true;
++}
++
++void pvr_bo_cache_fini(struct pvr_device *device)
++{
++   struct pvr_bo_cache *cache = &device->bo_cache;
++   struct list_head drain;
++
++   if (!cache->enabled)
++      return;
++
++   list_inithead(&drain);
++
++   simple_mtx_lock(&cache->mtx);
++   cache->enabled = false;
++   list_for_each_entry_safe (struct pvr_bo, bo, &cache->lru, cache_lru_link) {
++      list_del(&bo->link);
++      list_del(&bo->cache_lru_link);
++      list_addtail(&bo->link, &drain);
++   }
++   cache->total_bytes = 0;
++   simple_mtx_unlock(&cache->mtx);
++
++   list_for_each_entry_safe (struct pvr_bo, bo, &drain, link) {
++      list_del(&bo->link);
++      pvr_bo_destroy_real(device, bo);
++   }
++
++   simple_mtx_destroy(&cache->mtx);
++}
++
+ VkResult pvr_bo_alloc(struct pvr_device *device,
+                       struct pvr_winsys_heap *heap,
+                       uint64_t size,
+@@ -345,8 +420,63 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
+                       uint64_t flags,
+                       struct pvr_bo **const pvr_bo_out)
+ {
+-   struct pvr_bo *pvr_bo;
++   struct pvr_bo *pvr_bo = NULL;
+    VkResult result;
++   bool cacheable = false;
++   int heap_idx = pvr_bo_cache_heap_idx(device, heap);
++   unsigned cache_order = 0;
++   uint64_t alloc_size = size;
++   uint64_t alloc_align = alignment;
++
++   if (device->bo_cache.enabled && heap_idx >= 0 && size > 0 &&
++       size <= (1ULL << PVR_BO_CACHE_MAX_ORDER) &&
++       alignment <= heap->page_size &&
++       flags == PVR_BO_ALLOC_FLAG_CPU_MAPPED) {
++      uint64_t min_size = MAX2((uint64_t)heap->page_size,
++                               1ULL << PVR_BO_CACHE_MIN_ORDER);
++      uint64_t bucket_size = MAX2(util_next_power_of_two64(size), min_size);
++
++      if (bucket_size <= (1ULL << PVR_BO_CACHE_MAX_ORDER)) {
++         cacheable = true;
++         cache_order =
++            util_logbase2_64(bucket_size) - PVR_BO_CACHE_MIN_ORDER;
++         alloc_size = bucket_size;
++         alloc_align = heap->page_size;
++
++         struct pvr_bo_cache *cache = &device->bo_cache;
++         simple_mtx_lock(&cache->mtx);
++         if (cache->enabled) {
++            list_for_each_entry (struct pvr_bo,
++                                 entry,
++                                 &cache->buckets[heap_idx][cache_order],
++                                 link) {
++               if (entry->alloc_flags == flags) {
++                  list_del(&entry->link);
++                  list_del(&entry->cache_lru_link);
++                  assert(cache->total_bytes >= entry->bo->size);
++                  cache->total_bytes -= entry->bo->size;
++                  pvr_bo = entry;
++                  break;
++               }
++            }
++         }
++         simple_mtx_unlock(&cache->mtx);
++
++         if (pvr_bo) {
++            pvr_bo->ref_count = 1;
++            if ((flags & PVR_BO_ALLOC_FLAG_CPU_MAPPED) && !pvr_bo->bo->map) {
++               result = device->ws->ops->buffer_map(pvr_bo->bo, NULL);
++               if (result != VK_SUCCESS) {
++                  pvr_bo_destroy_real(device, pvr_bo);
++                  return result;
++               }
++            }
++            pvr_bo_store_insert(device->bo_store, pvr_bo);
++            *pvr_bo_out = pvr_bo;
++            return VK_SUCCESS;
++         }
++      }
++   }
+ 
+    pvr_bo = pvr_bo_alloc_bo(device);
+    if (!pvr_bo) {
+@@ -355,10 +485,14 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
+    }
+ 
+    pvr_bo->ref_count = 1;
++   pvr_bo->alloc_flags = flags;
++   pvr_bo->cache_heap_idx = heap_idx >= 0 ? (uint8_t)heap_idx : 0;
++   pvr_bo->cache_order = (uint8_t)cache_order;
++   pvr_bo->cacheable = cacheable;
+ 
+    result = device->ws->ops->buffer_create(device->ws,
+-                                           size,
+-                                           alignment,
++                                           alloc_size,
++                                           alloc_align,
+                                            PVR_WINSYS_BO_TYPE_GPU,
+                                            pvr_bo_alloc_to_winsys_flags(flags),
+                                            &pvr_bo->bo);
+@@ -373,11 +507,13 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
+       VG(VALGRIND_MAKE_MEM_DEFINED(pvr_bo->bo->map, pvr_bo->bo->size));
+    }
+ 
+-   result = device->ws->ops->heap_alloc(heap, size, alignment, &pvr_bo->vma);
++   result =
++      device->ws->ops->heap_alloc(heap, alloc_size, alloc_align, &pvr_bo->vma);
+    if (result != VK_SUCCESS)
+       goto err_buffer_unmap;
+ 
+-   result = device->ws->ops->vma_map(pvr_bo->vma, pvr_bo->bo, 0, size, NULL);
++   result =
++      device->ws->ops->vma_map(pvr_bo->vma, pvr_bo->bo, 0, alloc_size, NULL);
+    if (result != VK_SUCCESS)
+       goto err_heap_free;
+ 
+@@ -475,21 +611,45 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
+    if (!p_atomic_dec_zero(&pvr_bo->ref_count))
+       return;
+ 
+-#if defined(HAVE_VALGRIND)
+-   vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
+-#endif /* defined(HAVE_VALGRIND) */
+-
+    pvr_bo_store_remove(device->bo_store, pvr_bo);
+ 
+-   device->ws->ops->vma_unmap(pvr_bo->vma);
+-   device->ws->ops->heap_free(pvr_bo->vma);
++   if (pvr_bo->cacheable && device->bo_cache.enabled && pvr_bo->bo->map) {
++      struct pvr_bo_cache *cache = &device->bo_cache;
++      struct list_head evict;
++      bool cached = false;
++
++      list_inithead(&evict);
++
++      simple_mtx_lock(&cache->mtx);
++      if (cache->enabled) {
++         list_add(&pvr_bo->link,
++                  &cache->buckets[pvr_bo->cache_heap_idx][pvr_bo->cache_order]);
++         list_add(&pvr_bo->cache_lru_link, &cache->lru);
++         cache->total_bytes += pvr_bo->bo->size;
++         cached = true;
++
++         while (cache->total_bytes > PVR_BO_CACHE_MAX_BYTES &&
++                !list_is_empty(&cache->lru)) {
++            struct pvr_bo *victim =
++               list_last_entry(&cache->lru, struct pvr_bo, cache_lru_link);
++            list_del(&victim->link);
++            list_del(&victim->cache_lru_link);
++            cache->total_bytes -= victim->bo->size;
++            list_addtail(&victim->link, &evict);
++         }
++      }
++      simple_mtx_unlock(&cache->mtx);
+ 
+-   if (pvr_bo->bo->map)
+-      device->ws->ops->buffer_unmap(pvr_bo->bo, false);
++      list_for_each_entry_safe (struct pvr_bo, victim, &evict, link) {
++         list_del(&victim->link);
++         pvr_bo_destroy_real(device, victim);
++      }
+ 
+-   device->ws->ops->buffer_destroy(pvr_bo->bo);
++      if (cached)
++         return;
++   }
+ 
+-   pvr_bo_free_bo(device, pvr_bo);
++   pvr_bo_destroy_real(device, pvr_bo);
+ }
+ 
+ /**
+diff --git a/src/imagination/vulkan/pvr_bo.h b/src/imagination/vulkan/pvr_bo.h
+index bf9c22a..e8f6a3b 100644
+--- a/src/imagination/vulkan/pvr_bo.h
++++ b/src/imagination/vulkan/pvr_bo.h
+@@ -53,10 +53,30 @@ struct pvr_bo {
+     * freeing it.
+     */
+    struct list_head link;
++   struct list_head cache_lru_link;
+ 
+    struct pvr_winsys_bo *bo;
+    struct pvr_winsys_vma *vma;
++   uint64_t alloc_flags;
+    uint32_t ref_count;
++   uint8_t cache_heap_idx;
++   uint8_t cache_order;
++   bool cacheable;
++};
++
++#define PVR_BO_CACHE_NUM_HEAPS 4U
++#define PVR_BO_CACHE_MIN_ORDER 12U /* 4 KiB */
++#define PVR_BO_CACHE_MAX_ORDER 18U /* 256 KiB */
++#define PVR_BO_CACHE_NUM_ORDERS \
++   (PVR_BO_CACHE_MAX_ORDER - PVR_BO_CACHE_MIN_ORDER + 1U)
++#define PVR_BO_CACHE_MAX_BYTES (16U * 1024U * 1024U)
++
++struct pvr_bo_cache {
++   simple_mtx_t mtx;
++   struct list_head buckets[PVR_BO_CACHE_NUM_HEAPS][PVR_BO_CACHE_NUM_ORDERS];
++   struct list_head lru;
++   uint64_t total_bytes;
++   bool enabled;
+ };
+ 
+ struct pvr_suballocator {
+@@ -117,6 +137,9 @@ struct pvr_suballoc_bo {
+  */
+ #define PVR_BO_ALLOC_FLAG_PM_FW_PROTECT BITFIELD_BIT(3U)
+ 
++void pvr_bo_cache_init(struct pvr_device *device);
++void pvr_bo_cache_fini(struct pvr_device *device);
++
+ VkResult pvr_bo_alloc(struct pvr_device *device,
+                       struct pvr_winsys_heap *heap,
+                       uint64_t size,
+diff --git a/src/imagination/vulkan/pvr_device.c b/src/imagination/vulkan/pvr_device.c
+index 37587be..6a8d9a8 100644
+--- a/src/imagination/vulkan/pvr_device.c
++++ b/src/imagination/vulkan/pvr_device.c
+@@ -308,6 +308,10 @@ VkResult pvr_AllocateMemory(VkDevice _device,
+          goto err_vk_device_memory_destroy;
+    }
+ 
++   simple_mtx_init(&mem->vma_mtx, mtx_plain);
++   mem->vma = NULL;
++   mem->dev_addr = PVR_DEV_ADDR_INVALID;
++
+    *pMem = pvr_device_memory_to_handle(mem);
+ 
+    vk_device_memory_report_emit(&device->vk, VK_SUCCESS, /* is_alloc */ true,
+@@ -399,6 +403,10 @@ void pvr_FreeMemory(VkDevice _device,
+    if (mem->bo->map)
+       device->ws->ops->buffer_unmap(mem->bo, false);
+ 
++   if (mem->vma)
++      pvr_unbind_memory(device, mem->vma);
++   simple_mtx_destroy(&mem->vma_mtx);
++
+    device->ws->ops->buffer_destroy(mem->bo);
+ 
+    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+@@ -538,6 +546,49 @@ VkResult pvr_bind_memory(struct pvr_device *device,
+    assert(offset % alignment == 0);
+    assert(offset < mem->bo->size);
+ 
++   /* Map the backing VkDeviceMemory BO into the GPU VM once and hand out
++    * sub-ranges directly, avoiding per-buffer/image VM_MAP and VM_UNMAP
++    * (with synchronous firmware MMU flushes) on suballocated slabs.
++    */
++   const uint64_t page_size = device->heaps.general_heap->page_size;
++   if (alignment > 0 && alignment <= page_size &&
++       (page_size % alignment) == 0 &&
++       (mem->bo->size & (page_size - 1)) == 0 &&
++       offset <= mem->bo->size &&
++       size <= mem->bo->size - offset) {
++      simple_mtx_lock(&mem->vma_mtx);
++      if (!mem->vma) {
++         result = device->ws->ops->heap_alloc(device->heaps.general_heap,
++                                              mem->bo->size,
++                                              page_size,
++                                              &vma);
++         if (result != VK_SUCCESS) {
++            simple_mtx_unlock(&mem->vma_mtx);
++            goto err_out;
++         }
++
++         result = device->ws->ops->vma_map(vma,
++                                           mem->bo,
++                                           0,
++                                           mem->bo->size,
++                                           &dev_addr);
++         if (result != VK_SUCCESS) {
++            device->ws->ops->heap_free(vma);
++            simple_mtx_unlock(&mem->vma_mtx);
++            goto err_out;
++         }
++
++         mem->vma = vma;
++         mem->dev_addr = dev_addr;
++      }
++      dev_addr = mem->dev_addr;
++      simple_mtx_unlock(&mem->vma_mtx);
++
++      *dev_addr_out = PVR_DEV_ADDR_OFFSET(dev_addr, offset);
++      *vma_out = NULL;
++      return VK_SUCCESS;
++   }
++
+    result = device->ws->ops->heap_alloc(device->heaps.general_heap,
+                                         virt_size,
+                                         alignment,
+@@ -588,7 +639,8 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
+       if (result != VK_SUCCESS) {
+          while (i--) {
+             VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
+-            pvr_unbind_memory(device, buffer->vma);
++            if (buffer->vma)
++               pvr_unbind_memory(device, buffer->vma);
+          }
+ 
+          return result;
+diff --git a/src/imagination/vulkan/pvr_device.h b/src/imagination/vulkan/pvr_device.h
+index 800c63a..b2dad84 100644
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -155,6 +155,7 @@ struct pvr_device {
+    struct pvr_spm_scratch_buffer_store spm_scratch_buffer_store;
+ 
+    struct pvr_bo_store *bo_store;
++   struct pvr_bo_cache bo_cache;
+ 
+    struct pvr_bo *robustness_buffer;
+ 
+@@ -197,6 +198,9 @@ struct pvr_device {
+ struct pvr_device_memory {
+    struct vk_device_memory vk;
+    struct pvr_winsys_bo *bo;
++   simple_mtx_t vma_mtx;
++   struct pvr_winsys_vma *vma;
++   pvr_dev_addr_t dev_addr;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
+diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
+index 654ba77..a71ee6b 100644
+--- a/src/imagination/vulkan/pvr_image.c
++++ b/src/imagination/vulkan/pvr_image.c
+@@ -400,7 +400,8 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
+          while (i--) {
+             VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
+ 
+-            pvr_unbind_memory(device, image->vma);
++            if (image->vma)
++               pvr_unbind_memory(device, image->vma);
+          }
+ 
+          return result;
+diff --git a/src/imagination/vulkan/pvr_spm.c b/src/imagination/vulkan/pvr_spm.c
+index 66ef541..7be688a 100644
+--- a/src/imagination/vulkan/pvr_spm.c
++++ b/src/imagination/vulkan/pvr_spm.c
+@@ -184,7 +184,7 @@ VkResult pvr_spm_scratch_buffer_get_buffer(
+     * framebuffers as the scratch buffer is only used during PRs and only one PR
+     * can ever be executed at any one time.
+     */
+-   if (store->head_ref && store->head_ref->size == size) {
++   if (store->head_ref && store->head_ref->size >= size) {
+       buffer = store->head_ref;
+    } else {
+       VkResult result;
+-- 
+2.50.1 (Apple Git-155)
+

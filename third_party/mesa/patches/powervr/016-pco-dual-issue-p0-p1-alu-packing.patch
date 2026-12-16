@@ -1,0 +1,219 @@
+From b20ef768e862b01fccc2bd37cba8991244e4366e Mon Sep 17 00:00:00 2001
+From: idy <github@idy.dev>
+Date: Wed, 16 Dec 2026 13:53:51 +0800
+Subject: [PATCH] pco: pack independent adjacent FP32 ALU instructions into
+ dual-issue p0+p1 groups
+
+---
+ src/imagination/pco/pco_group_instrs.c | 189 ++++++++++++++++++++++++-
+ 1 file changed, 188 insertions(+), 1 deletion(-)
+
+diff --git a/src/imagination/pco/pco_group_instrs.c b/src/imagination/pco/pco_group_instrs.c
+index b46a2b1..efb1f17 100644
+--- a/src/imagination/pco/pco_group_instrs.c
++++ b/src/imagination/pco/pco_group_instrs.c
+@@ -171,6 +171,171 @@ static inline void calc_align_padding(pco_igrp *last_igrp,
+    }
+ }
+ 
++static inline bool is_dual_alu_op(enum pco_op op)
++{
++   return op == PCO_OP_FADD || op == PCO_OP_FMUL ||
++          op == PCO_OP_FMAD || op == PCO_OP_MBYP;
++}
++
++static inline unsigned dual_main_variant(pco_instr *instr)
++{
++   switch (instr->op) {
++   case PCO_OP_FADD:
++      return pco_fadd_variant(instr);
++   case PCO_OP_FMUL:
++      return pco_fmul_variant(instr);
++   case PCO_OP_FMAD:
++      return pco_fmad_variant(instr);
++   case PCO_OP_MBYP:
++      return pco_mbyp_variant(instr);
++   default:
++      UNREACHABLE("");
++   }
++}
++
++static inline bool can_dual_issue(const pco_instr *instr)
++{
++   if (!is_dual_alu_op(instr->op))
++      return false;
++
++   if (instr->num_dests != 1 || !pco_ref_is_temp(instr->dest[0]) ||
++       !pco_ref_is_scalar(instr->dest[0]) ||
++       pco_ref_has_mods_set(instr->dest[0])) {
++      return false;
++   }
++
++   if ((pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
++       (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
++       (pco_instr_has_end(instr) && pco_instr_get_end(instr))) {
++      return false;
++   }
++
++   if (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) > 1)
++      return false;
++
++   for (unsigned j = 0; j < instr->num_srcs; ++j) {
++      if (!pco_ref_is_reg(instr->src[j]) || !pco_ref_is_scalar(instr->src[j]))
++         return false;
++   }
++
++   return true;
++}
++
++static inline bool fits_phase0(const pco_instr *instr)
++{
++   for (unsigned j = 0; j < instr->num_srcs; ++j) {
++      pco_ref s = instr->src[j];
++      if (!ref_src_map_valid(s, PCO_IO_S0 + j, NULL))
++         return false;
++      if (j == 1 &&
++          (pco_map_reg_bank_bits(s) > 2 || pco_map_reg_index_bits(s) > 8)) {
++         return false;
++      }
++   }
++   return true;
++}
++
++static inline bool fits_phase1(const pco_instr *instr)
++{
++   for (unsigned j = 0; j < instr->num_srcs; ++j) {
++      pco_ref s = instr->src[j];
++      if (!ref_src_map_valid(s, PCO_IO_S3 + j, NULL))
++         return false;
++      if (j > 0 &&
++          (pco_map_reg_bank_bits(s) > 2 || pco_map_reg_index_bits(s) > 8)) {
++         return false;
++      }
++   }
++   return true;
++}
++
++static inline bool can_pair_dual(const pco_instr *a,
++                                 const pco_instr *b,
++                                 bool *swap)
++{
++   if (!can_dual_issue(a) || !can_dual_issue(b))
++      return false;
++
++   if (pco_instr_get_exec_cnd(a) != pco_instr_get_exec_cnd(b))
++      return false;
++
++   /* No WAW hazard. */
++   unsigned dst_a = a->dest[0].val;
++   unsigned dst_b = b->dest[0].val;
++   if (dst_a == dst_b)
++      return false;
++
++   /* No RAW hazard from a -> b (all sources are read before writeback). */
++   for (unsigned j = 0; j < b->num_srcs; ++j) {
++      if (pco_ref_is_temp(b->src[j]) && b->src[j].val == dst_a)
++         return false;
++   }
++
++   if (fits_phase0(a) && fits_phase1(b)) {
++      *swap = false;
++      return true;
++   }
++
++   if (fits_phase0(b) && fits_phase1(a)) {
++      *swap = true;
++      return true;
++   }
++
++   return false;
++}
++
++static void pco_map_igrp_dual(pco_igrp *igrp,
++                              pco_instr *instr0,
++                              pco_instr *instr1)
++{
++   pco_map_igrp(igrp, instr0);
++
++   igrp->hdr.oporg = PCO_OPORG_P0_P1;
++   igrp->hdr.w1p = true;
++
++   pco_instr_set_olchk(instr1, false);
++   pco_instr_set_exec_cnd(instr1, PCO_EXEC_CND_E1_ZX);
++   pco_instr_set_end(instr1, false);
++   pco_instr_set_atom(instr1, false);
++   pco_instr_set_rpt(instr1, 1);
++
++   list_del(&instr1->link);
++   igrp->instrs[PCO_OP_PHASE_1] = instr1;
++   instr1->phase = PCO_OP_PHASE_1;
++   instr1->parent_igrp = igrp;
++   ralloc_steal(igrp, instr1);
++
++   for (unsigned j = 0; j < instr1->num_srcs; ++j) {
++      igrp->srcs.s[3 + j] = instr1->src[j];
++      instr1->src[j] = pco_ref_io(PCO_IO_S3 + j);
++      pco_ref_xfer_mods(&instr1->src[j], &igrp->srcs.s[3 + j], true);
++   }
++
++   igrp->iss.is[5] = pco_ref_io(PCO_IO_FT1);
++   igrp->dests.w[1] = instr1->dest[0];
++   instr1->dest[0] = pco_ref_io(PCO_IO_FT1);
++   pco_ref_xfer_mods(&instr1->dest[0], &igrp->dests.w[1], true);
++
++   igrp->variant.instr[PCO_OP_PHASE_1].main = dual_main_variant(instr1);
++
++   igrp->variant.hdr = pco_igrp_hdr_variant(igrp);
++   igrp->variant.lower_src = pco_igrp_src_variant(igrp, false);
++   igrp->variant.upper_src = pco_igrp_src_variant(igrp, true);
++   igrp->variant.iss = pco_igrp_iss_variant(igrp);
++   igrp->variant.dest = pco_igrp_dest_variant(igrp);
++}
++
++static void pco_instrs_to_dual_igrp(pco_builder *b,
++                                    pco_instr *instr0,
++                                    pco_instr *instr1,
++                                    pco_igrp *igrp,
++                                    unsigned *offset_bytes)
++{
++   pco_map_igrp_dual(igrp, instr0, instr1);
++   calc_lengths(igrp, offset_bytes);
++   pco_builder_insert_igrp(b, igrp);
++}
++
+ /**
+  * \brief Converts a PCO instruction to an instruction group.
+  *
+@@ -209,9 +374,31 @@ bool pco_group_instrs(pco_shader *shader)
+        */
+       pco_foreach_block_in_func (block, func) {
+          b = pco_builder_create(func, pco_cursor_before_block(block));
+-         pco_foreach_instr_in_block_safe (instr, block) {
++
++         struct list_head *cur = block->instrs.next;
++         while (cur != &block->instrs) {
++            pco_instr *instr = list_entry(cur, pco_instr, link);
++            struct list_head *next_node = cur->next;
++
++            if (!shader->is_internal && next_node != &block->instrs) {
++               pco_instr *next = list_entry(next_node, pco_instr, link);
++               bool swap = false;
++               if (can_pair_dual(instr, next, &swap)) {
++                  next_node = next_node->next;
++                  igrp = pco_igrp_create(func);
++                  pco_instrs_to_dual_igrp(&b,
++                                          swap ? next : instr,
++                                          swap ? instr : next,
++                                          igrp,
++                                          &offset_bytes);
++                  cur = next_node;
++                  continue;
++               }
++            }
++
+             igrp = pco_igrp_create(func);
+             pco_instr_to_igrp(&b, instr, igrp, &offset_bytes);
++            cur = next_node;
+          }
+       }
+ 
