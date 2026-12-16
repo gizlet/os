@@ -86,7 +86,7 @@
         ▼
 第 2 层 │ 共享运行时层                   (/data/device/runtime/ 只读 SquashFS)
         │ ├── 扩展运行时  (kind="runtime"，Schema 3)
-        │ │   runtime-bunjs · runtime-pm · runtime-frt · runtime-retroarch · runtime-ppsspp · ...
+        │ │   runtime-bunjs · runtime-pm · runtime-frt · runtime-retroarch · runtime-ppsspp · runtime-flycast · ...
         │ └── 基础运行时 Runtime 1  (/data/device/runtime/1.sqfs)
         │     Debian forky arm64 · glibc · Mesa (Panfrost/PanVK) · SDL2 · raylib 6.0/6.2 · GStreamer · 质子字体
         ▼

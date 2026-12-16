@@ -204,10 +204,13 @@ pub enum PlatformFilter {
     Pce,
     WSwan,
     Psp,
+    Dc,
+    Naomi,
+    Atomiswave,
 }
 
 impl PlatformFilter {
-    pub const ALL: [PlatformFilter; 10] = [
+    pub const ALL: [PlatformFilter; 13] = [
         Self::All,
         Self::Native,
         Self::PortMaster,
@@ -218,6 +221,9 @@ impl PlatformFilter {
         Self::Pce,
         Self::WSwan,
         Self::Psp,
+        Self::Dc,
+        Self::Naomi,
+        Self::Atomiswave,
     ];
 
     pub fn label(self) -> T {
@@ -232,6 +238,9 @@ impl PlatformFilter {
             Self::Pce => T::PlatformPce,
             Self::WSwan => T::PlatformWSwan,
             Self::Psp => T::PlatformPsp,
+            Self::Dc => T::PlatformDc,
+            Self::Naomi => T::PlatformNaomi,
+            Self::Atomiswave => T::PlatformAtomiswave,
         }
     }
 
@@ -248,6 +257,9 @@ impl PlatformFilter {
             Self::Pce => Some("pce"),
             Self::WSwan => Some("wswan"),
             Self::Psp => Some("psp"),
+            Self::Dc => Some("dc"),
+            Self::Naomi => Some("naomi"),
+            Self::Atomiswave => Some("atomiswave"),
         }
     }
 
@@ -264,6 +276,9 @@ impl PlatformFilter {
             "pce" | "pcengine" | "pc-engine" => Some(Self::Pce),
             "wswan" | "wonderswan" => Some(Self::WSwan),
             "psp" => Some(Self::Psp),
+            "dc" | "dreamcast" => Some(Self::Dc),
+            "naomi" | "naomi2" => Some(Self::Naomi),
+            "atomiswave" => Some(Self::Atomiswave),
             _ => None,
         }
     }
@@ -12347,20 +12362,28 @@ mod tests {
 
     #[test]
     fn store_platform_submenu_handles_l2_r2_bar_focus_and_platform_helpers() {
-        // Verify PlatformFilter helper mapping and clamping across all 10 platforms.
+        // Verify PlatformFilter helper mapping and clamping across all 13 platforms.
         assert_eq!(PlatformFilter::All.api_slug(), None);
         assert_eq!(PlatformFilter::Native.api_slug(), Some("native"));
         assert_eq!(PlatformFilter::PortMaster.api_slug(), Some("portmaster"));
         assert_eq!(PlatformFilter::WSwan.api_slug(), Some("wswan"));
         assert_eq!(PlatformFilter::Psp.api_slug(), Some("psp"));
+        assert_eq!(PlatformFilter::Dc.api_slug(), Some("dc"));
+        assert_eq!(PlatformFilter::Naomi.api_slug(), Some("naomi"));
+        assert_eq!(PlatformFilter::Atomiswave.api_slug(), Some("atomiswave"));
         assert_eq!(PlatformFilter::from_platform(Some("port_master")), Some(PlatformFilter::PortMaster));
         assert_eq!(PlatformFilter::from_platform(Some("pc-engine")), Some(PlatformFilter::Pce));
         assert_eq!(PlatformFilter::from_platform(Some("WonderSwan")), Some(PlatformFilter::WSwan));
+        assert_eq!(PlatformFilter::from_platform(Some("dreamcast")), Some(PlatformFilter::Dc));
+        assert_eq!(PlatformFilter::from_platform(Some("naomi2")), Some(PlatformFilter::Naomi));
+        assert_eq!(PlatformFilter::from_platform(Some("Atomiswave")), Some(PlatformFilter::Atomiswave));
         assert_eq!(PlatformFilter::non_native(Some("native")), None);
         assert_eq!(PlatformFilter::non_native(None), None);
         assert_eq!(PlatformFilter::non_native(Some("nes")), Some(PlatformFilter::Nes));
+        assert_eq!(PlatformFilter::non_native(Some("dc")), Some(PlatformFilter::Dc));
         assert_eq!(PlatformFilter::All.step(-1), PlatformFilter::All);
-        assert_eq!(PlatformFilter::Psp.step(1), PlatformFilter::Psp);
+        assert_eq!(PlatformFilter::Psp.step(1), PlatformFilter::Dc);
+        assert_eq!(PlatformFilter::Atomiswave.step(1), PlatformFilter::Atomiswave);
         assert_eq!(PlatformFilter::All.step(1), PlatformFilter::Native);
 
         let prefix = test_prefix("store-platform-submenu");
