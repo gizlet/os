@@ -18,6 +18,7 @@ pub mod device_levels;
 pub mod diagnostics;
 #[cfg(unix)]
 pub mod downloads;
+pub mod handoff;
 pub mod http;
 pub mod inbox;
 pub mod image_size;

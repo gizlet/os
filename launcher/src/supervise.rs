@@ -164,8 +164,8 @@ impl Drop for PidFd {
 /// its group is ended too, so nothing keeps the display or the app's lock.
 #[allow(dead_code)]
 pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
-    match supervise(cmd, None, |_, _| {})? {
-        Outcome::Ended(status) => Ok(status),
+    match supervise(cmd, None, false, |_, _| {})? {
+        Outcome::Ended(status) | Outcome::Quit(status) => Ok(status),
         // Without the system UI service nothing goes to the background.
         Outcome::Background | Outcome::EndedAway => Ok(exit_status(0)),
     }
@@ -175,6 +175,9 @@ pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
 pub enum Outcome {
     /// It ended with this status.
     Ended(ExitStatus),
+    /// The player ended it, from the FN menu's 退出 (or FN without the system UI service), and it
+    /// ended with this status.
+    Quit(ExitStatus),
     /// It ended after coming back from the background; its status went to
     /// the supervisor that started it.
     #[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
@@ -188,13 +191,22 @@ pub enum Outcome {
 /// coming forward from the background instead of starting again.
 #[allow(dead_code)]
 pub fn run_app(id: &str, cmd: &mut Command) -> io::Result<Outcome> {
-    supervise(cmd, Some(id), |_, _| {})
+    supervise(cmd, Some(id), false, |_, _| {})
 }
 
 /// [`run_app`], calling `started` once the app runs, with its process ID, the
 /// leader of its process group, and the foreground lock a nested run takes.
-pub fn run_app_with(id: &str, cmd: &mut Command, started: impl FnOnce(u32, Option<&Path>)) -> io::Result<Outcome> {
-    supervise(cmd, Some(id), started)
+/// A `launcher` is the profile's launcher in place of the built-in home: the
+/// system UI service offers to open what plays in the background over it, and
+/// never sends it to the background.
+pub fn run_app_with(id: &str, cmd: &mut Command, launcher: bool, started: impl FnOnce(u32, Option<&Path>)) -> io::Result<Outcome> {
+    supervise(cmd, Some(id), launcher, started)
+}
+
+/// Ends the program this process supervises, as SIGTERM to it would: the app gets SIGTERM,
+/// then SIGKILL three seconds later, and its run reports it [`Outcome::Ended`].
+pub fn end_supervised() {
+    ENDING.store(true, Ordering::SeqCst);
 }
 
 /// The app being supervised: a child, or a process brought back from the background.
@@ -245,7 +257,7 @@ impl Running {
     }
 }
 
-fn supervise(cmd: &mut Command, id: Option<&str>, started: impl FnOnce(u32, Option<&Path>)) -> io::Result<Outcome> {
+fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl FnOnce(u32, Option<&Path>)) -> io::Result<Outcome> {
     // Whatever happens, even a spawn that fails after the child took the
     // terminal, this process's group gets it back.
     #[cfg(target_os = "linux")]
@@ -286,13 +298,15 @@ fn supervise(cmd: &mut Command, id: Option<&str>, started: impl FnOnce(u32, Opti
     let exit_fd: Option<i32> = None;
     let mut owns_fn = false;
     if let (Some(c), Some(id)) = (&mut control, id) {
-        owns_fn = c.register(id, running.id());
+        owns_fn = c.register(id, running.id(), launcher);
     }
     #[cfg(target_os = "linux")]
     started(running.id(), Some(&foreground.path));
     #[cfg(not(target_os = "linux"))]
     started(running.id(), None);
     let mut termed: Option<Instant> = None;
+    // The player asked to end it: 退出 in the FN menu, or FN itself without the menu.
+    let mut quit = false;
     #[cfg(target_os = "linux")]
     let mut nested = false;
     let outcome = loop {
@@ -342,6 +356,7 @@ fn supervise(cmd: &mut Command, id: Option<&str>, started: impl FnOnce(u32, Opti
                 eprintln!("gizlet: {}, ending the foreground program", if asked { "Quit chosen" } else { "Fn pressed" });
                 signal_pid_group(running.id(), Signal::Term);
                 termed = Some(now);
+                quit = true;
             }
             Some(t) if now - t >= KILL_AFTER => {
                 signal_pid_group(running.id(), Signal::Kill);
@@ -354,7 +369,10 @@ fn supervise(cmd: &mut Command, id: Option<&str>, started: impl FnOnce(u32, Opti
         c.done();
     }
     end_pid_group(running.id(), termed);
-    Ok(outcome)
+    Ok(match outcome {
+        Outcome::Ended(status) if quit => Outcome::Quit(status),
+        outcome => outcome,
+    })
 }
 
 /// Set when this process is asked to stop while it runs an app.
@@ -468,10 +486,14 @@ mod system_ui {
             answer.strip_prefix("resumed ")?.trim().parse().ok()
         }
 
-        /// Says the app runs; true when the service takes FN for its menu.
-        pub fn register(&mut self, id: &str, pid: u32) -> bool {
-            let line = format!("{}
-", ControlLine::Run { id: id.to_string(), pid }.to_line());
+        /// Says the app runs, or the profile's launcher; true when the service takes FN for its menu.
+        pub fn register(&mut self, id: &str, pid: u32, launcher: bool) -> bool {
+            let line = if launcher {
+                ControlLine::Launcher { id: id.to_string(), pid }
+            } else {
+                ControlLine::Run { id: id.to_string(), pid }
+            };
+            let line = format!("{}\n", line.to_line());
             if self.stream.write_all(line.as_bytes()).is_err() {
                 return false;
             }
@@ -574,7 +596,7 @@ mod system_ui {
         pub fn resume(&mut self, _id: &str) -> Option<u32> {
             None
         }
-        pub fn register(&mut self, _id: &str, _pid: u32) -> bool {
+        pub fn register(&mut self, _id: &str, _pid: u32, _launcher: bool) -> bool {
             false
         }
         pub fn poll(&mut self) -> Said {

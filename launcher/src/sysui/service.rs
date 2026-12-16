@@ -228,6 +228,8 @@ struct ControlConn {
     watch: bool,
     /// The app this `gizlet run` supervises, its PID, and when it said so (for nesting order).
     supervises: Option<(String, u32, u64)>,
+    /// What it supervises is the profile's launcher (`launcher ID PID`), in place of the built-in home.
+    launcher: bool,
 }
 
 /// An app in the background.
@@ -792,7 +794,7 @@ impl Service {
                 continue;
             }
             let conn = self.conn_id();
-            self.controls.insert(conn, ControlConn { stream, lines: Lines::default(), out: Out::default(), watch: false, supervises: None });
+            self.controls.insert(conn, ControlConn { stream, lines: Lines::default(), out: Out::default(), watch: false, supervises: None, launcher: false });
         }
     }
 
@@ -830,12 +832,14 @@ impl Service {
     }
 
     fn control_line(&mut self, conn: u64, line: ControlLine) {
+        let launcher = matches!(line, ControlLine::Launcher { .. });
         match line {
-            ControlLine::Run { id, pid } => {
+            ControlLine::Run { id, pid } | ControlLine::Launcher { id, pid } => {
                 self.next_conn += 1;
                 let order = self.next_conn;
                 if let Some(control) = self.controls.get_mut(&conn) {
                     control.supervises = Some((id.clone(), pid, order));
+                    control.launcher = launcher;
                 }
                 // An app started afresh while an older copy waits in the background.
                 if self.background.as_ref().is_some_and(|b| b.id == id && b.pid != pid) {
@@ -850,6 +854,7 @@ impl Service {
             ControlLine::Done => {
                 if let Some(control) = self.controls.get_mut(&conn) {
                     control.supervises = None;
+                    control.launcher = false;
                 }
                 self.dirty = true;
             }
@@ -926,6 +931,27 @@ impl Service {
         self.supervisors().into_iter().map(|(_, id, _)| id).collect()
     }
 
+    /// The supervisor on connection `conn` runs the profile's launcher.
+    fn is_launcher(&self, conn: u64) -> bool {
+        self.controls.get(&conn).is_some_and(|c| c.launcher && c.supervises.is_some())
+    }
+
+    /// The profile's launcher is the innermost program in front.
+    fn launcher_in_front(&self) -> bool {
+        self.supervisors().last().is_some_and(|(conn, _, _)| self.is_launcher(*conn))
+    }
+
+    /// The apps in front over the launcher, outermost first: what a download switch may end.
+    /// The profile's launcher is left out, as the built-in Launcher is.
+    fn app_stack(&self) -> Vec<(u64, String, u32)> {
+        self.supervisors().into_iter().filter(|(conn, _, _)| !self.is_launcher(*conn)).collect()
+    }
+
+    /// A launcher can take a request to open an app: the built-in one, watching, or the profile's.
+    fn launcher_ready(&self) -> bool {
+        self.controls.values().any(|c| c.watch || (c.launcher && c.supervises.is_some()))
+    }
+
     fn app_conn(&self, id: &str) -> Option<Conn> {
         self.apps.iter().filter(|(_, a)| a.id.as_deref() == Some(id) && a.source == Source::App).map(|(c, _)| *c).max()
     }
@@ -936,8 +962,10 @@ impl Service {
     /// audio, with a session that plays, and not in kids mode.
     fn can_go_home(&self) -> bool {
         let supervisors = self.supervisors();
-        let [(_, id, _)] = supervisors.as_slice() else { return false };
-        !self.kids
+        let [(conn, id, _)] = supervisors.as_slice() else { return false };
+        // The profile's launcher is home itself.
+        !self.is_launcher(*conn)
+            && !self.kids
             && self.handoff.is_none()
             && declares_background_audio(id)
             && self.sessions.by_id(id).is_some_and(|s| s.playing() && s.source == Source::App)
@@ -1636,7 +1664,7 @@ impl Service {
             }
             Action::OpenDownload(id) => {
                 let Some(open) = &self.menu else { return };
-                if self.handoff.is_some() || self.supervisors() != open.ctx.supervisors || !can_open_download(&id) {
+                if self.handoff.is_some() || self.app_stack() != open.ctx.supervisors || !can_open_download(&id) {
                     return;
                 }
                 self.download_switch = Some(download::Switch::new(id, open.ctx.supervisors.clone()));
@@ -1680,8 +1708,8 @@ impl Service {
         if self.handoff.is_some() {
             return;
         }
-        let launcher = self.controls.values().any(|c| c.watch);
-        match switch.step(&self.supervisors(), launcher) {
+        let launcher = self.launcher_ready();
+        match switch.step(&self.app_stack(), launcher) {
             Step::Wait => self.download_switch = Some(switch),
             Step::Exit(conn) => {
                 self.send_control(conn, "exit");
@@ -1703,8 +1731,9 @@ impl Service {
         let settings = settings::current();
         let lang = settings.language.app_code();
         let zh = lang.starts_with("zh");
-        let supervisors = self.supervisors();
-        let foreground = supervisors.last().map(|(_, id, _)| display_name(id, lang));
+        let foreground = self.supervisors().last().map(|(_, id, _)| display_name(id, lang));
+        let launcher = self.launcher_in_front();
+        let supervisors = self.app_stack();
         let now_playing = if self.kids {
             None
         } else {
@@ -1740,6 +1769,7 @@ impl Service {
         let brightness = self.backlight.as_mut().and_then(|b| b.get()).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
         Context {
             foreground,
+            launcher,
             supervisors,
             download: self.menu.as_ref().and_then(|open| open.ctx.download.clone()),
             can_home: self.can_go_home(),

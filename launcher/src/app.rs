@@ -47,6 +47,7 @@ use std::sync::Arc;
 pub mod audio_test;
 pub mod button_test;
 pub mod diagnostics;
+pub mod launcher;
 #[cfg(unix)]
 pub mod now_playing;
 #[cfg(not(unix))]
@@ -310,14 +311,16 @@ pub enum HomeButton {
     /// What plays in the background, between Store and Settings while
     /// something plays or is paused; see [`App::dock`].
     NowPlaying,
+    /// Back to the profile's own launcher, first in the dock while it has one.
+    Launcher,
 }
 
 impl HomeButton {
-    /// The dock without Now Playing, left to right.
+    /// The dock without Now Playing and the launcher, left to right.
     pub const ALL: [HomeButton; 5] =
         [Self::Library, Self::Services, Self::Store, Self::Settings, Self::Power];
-    /// How many kinds of dock buttons there are, Now Playing included.
-    pub const COUNT: usize = 6;
+    /// How many kinds of dock buttons there are, Now Playing and the launcher included.
+    pub const COUNT: usize = 7;
 
     pub fn title(self) -> T {
         match self {
@@ -327,6 +330,7 @@ impl HomeButton {
             HomeButton::Settings => T::Settings,
             HomeButton::Power => T::Power,
             HomeButton::NowPlaying => T::NowPlaying,
+            HomeButton::Launcher => T::HomeLauncher,
         }
     }
 }
@@ -434,6 +438,30 @@ pub enum Category {
 }
 
 impl Category {
+    /// Its key in `settings/<key>` (`gizlet_launcher::handoff::SETTINGS_CATEGORIES`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Category::Network => "network",
+            Category::Nets => "nets",
+            Category::Wifi => "wifi",
+            Category::Bluetooth => "bluetooth",
+            Category::Ssh => "ssh",
+            Category::Display => "display",
+            Category::Sound => "sound",
+            Category::Battery => "battery",
+            Category::Controls => "controls",
+            Category::Usb => "usb",
+            Category::Language => "language",
+            Category::Time => "time",
+            Category::Storage => "storage",
+            Category::System => "system",
+            Category::Account => "account",
+            Category::Store => "store",
+            Category::Profiles => "profiles",
+            Category::Printers => "printers",
+        }
+    }
+
     pub const ALL: [Category; 18] = [
         Category::Network,
         Category::Nets,
@@ -593,6 +621,16 @@ pub enum ItemId {
     LanTogglePeers,
     LanApplyCode,
     LanRefresh,
+    /// Grants or takes back a permission the app with this ID declares, for the current profile.
+    Permission(String, &'static str),
+    /// Makes the app with this ID the current profile's launcher, or the built-in home again.
+    LauncherSet(String),
+    /// Tries the app with this ID out as a launcher, reading only.
+    LauncherTry(String),
+    /// The edited profile's launcher, chosen in turn.
+    LauncherChoice,
+    /// Opens the details of the current profile's launcher, with its permissions.
+    LauncherPermissions(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -720,6 +758,10 @@ pub enum DialogAction {
     ConfirmInstall(PathBuf),
     /// Do not; the request goes.
     ConfirmDecline(PathBuf),
+    /// Starts the profile's launcher again after it kept failing.
+    LauncherRetry,
+    /// Goes back to the built-in home for this profile.
+    LauncherUseBuiltIn,
     Close,
 }
 
@@ -1577,6 +1619,16 @@ pub struct App {
     pub apps_revision: u64,
     /// Set when the launcher should quit, as when it hands the screen to an app.
     leave: bool,
+    /// Where the screen goes as it quits, other than an app it asked for: the profile's launcher.
+    handoff: Option<gizlet_launcher::handoff::Target>,
+    /// A page opened for the profile's launcher (`--open`), which hands the screen back when left.
+    opened_for: Option<launcher::OpenedFor>,
+    /// A launcher was just chosen for the current profile: it takes the screen once home.
+    launcher_chosen: bool,
+    /// What the current profile grants apps.
+    grants: gizlet_launcher::permissions::Grants,
+    /// The launchers of other profiles changed here, until their files are read again.
+    profile_launchers: std::collections::HashMap<String, Option<String>>,
     /// Active visual launch ceremony on Gizlet OS before committing `request_launch`.
     launching: Option<LaunchCeremony>,
     /// True when driven by `GIZLET_SCRIPT` so scripted tests stay deterministic.
@@ -1839,6 +1891,7 @@ impl App {
             input_config.from_file.then(|| gizlet_launcher::input_resolve::swap_ab_resolved(input_config));
         let swap_ab_hints = gizlet_launcher::input_resolve::effective_swap_ab(input_config, settings.swap_ab);
         let print_prefs = print::Preferences::load(&print::Preferences::path(library.profile()));
+        let grants = gizlet_launcher::permissions::Grants::load(&gizlet_launcher::permissions::Grants::path(library.profile()));
         let bg_writer = Arc::new(BgWriter::start());
         let fs_watch = FsWatcher::start(prefix.clone(), library.profile().to_path_buf(), apps_stamp, runtimes_stamp);
         let bt_device_dir = library.device_dir();
@@ -1903,6 +1956,11 @@ impl App {
             poll_tier: PollTier::Idle,
             apps_revision: 0,
             leave: false,
+            handoff: None,
+            opened_for: None,
+            launcher_chosen: false,
+            grants,
+            profile_launchers: Default::default(),
             launching: None,
             scripted: false,
             focus: SettingsFocus::default(),
@@ -1999,13 +2057,16 @@ impl App {
         }
     }
 
-    /// The dock's buttons, left to right: Now Playing between Store and
-    /// Settings while a session plays or is paused, outside kids mode.
+    /// The dock's buttons, left to right: the profile's launcher first while it has one, and Now
+    /// Playing between Store and Settings while a session plays or is paused, outside kids mode.
     pub fn dock(&self) -> Vec<HomeButton> {
         let mut dock = HomeButton::ALL.to_vec();
         if self.now_playing_shown() {
             let at = dock.iter().position(|button| *button == HomeButton::Settings).unwrap_or(dock.len());
             dock.insert(at, HomeButton::NowPlaying);
+        }
+        if self.launcher_in_dock() {
+            dock.insert(0, HomeButton::Launcher);
         }
         dock
     }
@@ -2888,6 +2949,9 @@ impl App {
         if !was_welcome && self.page() != Page::Welcome {
             self.hear(&before, input);
         }
+        // Leaving a page opened for the profile's launcher hands the screen back to it.
+        self.check_launcher_return();
+        let keep = keep && !self.leave;
         #[cfg(unix)]
         self.poll_shared_storage();
         let next_tier = if self.page() == Page::Settings { PollTier::Settings } else { PollTier::Idle };
@@ -3632,6 +3696,7 @@ impl App {
         } else if enabled {
             items.push(Item::new(ItemId::ParentalUnlock, t(T::ParentalEditApps), ItemValue::Button));
         }
+        self.profile_launcher_items(&mut items, id, editor.unlocked);
         if !self.kids {
             items.push(Item::new(ItemId::ProfileRename, t(T::ProfileRename), ItemValue::Button));
             if !current && self.profiles.next.as_deref() != Some(id) {
@@ -4584,6 +4649,7 @@ impl App {
                         HomeButton::Settings => self.push(Page::Settings),
                         HomeButton::Power => self.power_dialog(),
                         HomeButton::NowPlaying => self.open_now_playing(),
+                        HomeButton::Launcher => self.enter_profile_launcher(),
                     }
                     return;
                 }
@@ -5935,6 +6001,11 @@ impl App {
             _ => false,
         };
         match &item.id {
+            id @ (ItemId::Permission(..)
+            | ItemId::LauncherSet(_)
+            | ItemId::LauncherTry(_)
+            | ItemId::LauncherChoice
+            | ItemId::LauncherPermissions(_)) => self.activate_launcher_item(id),
             ItemId::StoreCancel(id) => {
                 let result = self.store.cancel(id);
                 self.store_job_result(result);
@@ -6456,6 +6527,7 @@ impl App {
                             }
                         }
                         DialogAction::ConfirmDecline(path) => self.forget_request(&path),
+                        action @ (DialogAction::LauncherRetry | DialogAction::LauncherUseBuiltIn) => self.launcher_dialog_action(action),
                         DialogAction::Close => {}
                     }
     }
@@ -7502,6 +7574,7 @@ impl App {
         if self.store.job_for_id(package.id()).is_none() {
             items.push(Item::new(ItemId::PackageOpen(package.id().into()), self.t(T::Open), ItemValue::Button));
         }
+        self.app_launcher_items(&mut items, package);
         self.package_items(&mut items, package);
         items
     }

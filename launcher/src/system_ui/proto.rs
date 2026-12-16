@@ -184,6 +184,10 @@ impl AppLine {
 pub enum ControlLine {
     /// A supervisor started this app, whose process (and process group) is PID.
     Run { id: String, pid: u32 },
+    /// As `Run`, for the profile's launcher in place of the built-in home: the menu offers to open
+    /// what plays in the background over it and never sends it to the background, and a download
+    /// opens through it rather than by ending it.
+    Launcher { id: String, pid: u32 },
     /// The app the supervisor ran has ended.
     Done,
     /// A supervisor about to start this app asks whether it is in the
@@ -214,6 +218,7 @@ impl ControlLine {
     pub fn to_line(&self) -> String {
         match self {
             Self::Run { id, pid } => format!("run {id} {pid}"),
+            Self::Launcher { id, pid } => format!("launcher {id} {pid}"),
             Self::Done => "done".into(),
             Self::Resume(id) => format!("resume {id}"),
             Self::StopBackground => "stop-background".into(),
@@ -233,6 +238,10 @@ impl ControlLine {
             "run" => {
                 let (id, pid) = split_word(rest);
                 Self::Run { id: valid_id(id)?.to_string(), pid: pid.trim().parse().ok()? }
+            }
+            "launcher" => {
+                let (id, pid) = split_word(rest);
+                Self::Launcher { id: valid_id(id)?.to_string(), pid: pid.trim().parse().ok()? }
             }
             "done" => Self::Done,
             "resume" => Self::Resume(valid_id(rest)?.to_string()),
@@ -408,6 +417,12 @@ mod tests {
             Some(ControlLine::Run { id: "io.gizlet.live".into(), pid: 412 })
         );
         assert_eq!(ControlLine::parse("run ../etc 1"), None);
+        assert_eq!(
+            ControlLine::parse("launcher io.gizlet.arcade-hall 77"),
+            Some(ControlLine::Launcher { id: "io.gizlet.arcade-hall".into(), pid: 77 })
+        );
+        assert_eq!(ControlLine::parse("launcher ../etc 1"), None);
+        assert_eq!(ControlLine::parse("launcher io.gizlet.arcade-hall"), None);
         assert_eq!(ControlLine::parse("resume io.gizlet.live"), Some(ControlLine::Resume("io.gizlet.live".into())));
         assert_eq!(
             ControlLine::parse("command io.gizlet.live skipto 3"),
@@ -421,6 +436,7 @@ mod tests {
         assert_eq!(ControlLine::parse("kids 1"), Some(ControlLine::Kids(true)));
         for line in [
             ControlLine::Run { id: "io.gizlet.live".into(), pid: 412 },
+            ControlLine::Launcher { id: "io.gizlet.arcade-hall".into(), pid: 77 },
             ControlLine::Done,
             ControlLine::Resume("io.gizlet.live".into()),
             ControlLine::StopBackground,
