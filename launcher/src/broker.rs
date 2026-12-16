@@ -45,6 +45,8 @@ pub struct Caller {
     pub uid: u32,
     pub lang: String,
     pub swap_ab: bool,
+    /// How it runs, for `gizlet host`: the profile's launcher, one tried out, or an app.
+    pub mode: crate::permissions::Mode,
 }
 
 /// What [`policy`] lets a program run.
@@ -79,6 +81,9 @@ pub fn policy(caller: &Caller, args: &[String]) -> Result<Allowed, String> {
         | ["download", "status" | "cancel", _] | ["download", "status" | "cancel", _, "--json"]
         | ["shared", "migrate", _, "--json"] | ["shared", "usage", "--json"] if !caller.service => Ok(Allowed::Command),
         ["run", id, ..] if apps::is_valid_id(id) => Ok(Allowed::Command),
+        // The host proxy's commands: root checks each against what the profile granted the app.
+        ["host", "mock", ..] => Err("`gizlet host mock` is for computers".into()),
+        ["host", _, ..] if !caller.service => Ok(Allowed::Command),
         ["service", action, id, rest @ ..]
             if matches!(*action, "start" | "stop" | "restart" | "status" | "enable" | "disable" | "logs")
                 && (rest.is_empty() || (*action == "logs" && rest == ["-f"])) =>
@@ -294,6 +299,7 @@ fn serve(shared: &Shared, stream: UnixStream) {
         .env_remove(BROKER_ENV)
         .env_remove(crate::uinput_broker::UINPUT_SOCK_ENV)
         .env(FOR_ENV, &caller.id)
+        .env(crate::host_broker::MODE_ENV, caller.mode.as_str())
         .env("GIZLET_APP_ID", &caller.id)
         .env("GIZLET_LANG", &caller.lang)
         .env("GIZLET_SWAP_AB", if caller.swap_ab { "1" } else { "0" })
@@ -372,7 +378,8 @@ fn wait_exited(pid: libc::pid_t) {
     let _ = pid;
 }
 
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+/// The user of the process at the other end of `stream` (`SO_PEERCRED`).
+pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     let fd = stream.as_raw_fd();
     #[cfg(target_os = "linux")]
     {
@@ -583,7 +590,7 @@ mod tests {
     use super::*;
 
     fn caller(service: bool) -> Caller {
-        Caller { id: "dev.example.app".into(), service, uid: unsafe { libc::getuid() }, lang: "en".into(), swap_ab: false }
+        Caller { id: "dev.example.app".into(), service, uid: unsafe { libc::getuid() }, lang: "en".into(), swap_ab: false, mode: crate::permissions::Mode::App }
     }
 
     fn check(caller: &Caller, line: &str) -> Result<Allowed, String> {

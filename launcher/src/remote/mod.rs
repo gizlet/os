@@ -47,7 +47,7 @@ mod system;
 #[cfg(unix)]
 mod upload;
 #[cfg(unix)]
-mod zip;
+pub(crate) mod zip;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

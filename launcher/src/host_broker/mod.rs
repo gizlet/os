@@ -1,0 +1,980 @@
+//! The host proxy: what an app may ask of the root side beyond `gizlet`'s commands, as far as its
+//! profile granted it (see [`crate::permissions`]).
+//!
+//! When `gizlet run` starts an app that gets any permission, or a launcher being tried out, it
+//! listens on a Unix socket of the app's own, `/run/gizlet/host/<hash>.sock` (0600, the app's
+//! user's; `<hash>-<pid>.sock` while another run of it listens), and names it in `GIZLET_HOST_SOCK`. Every connection's peer must be that user
+//! (`SO_PEERCRED`). The protocol is JSON lines, each at most 256 KiB:
+//!
+//! - on connecting the app gets `{"type":"hello",...}`: the protocol's version, how the app runs,
+//!   kids mode, what it may do (`capabilities`), the profile's preferences, and how the app the
+//!   launcher started last ended (`return_context`);
+//! - each request `{"id":N,"method":"apps.list","params":{...}}` is answered
+//!   `{"id":N,"ok":true,"result":{...}}` or `{"id":N,"ok":false,"error":{"code":"...","message":"..."}}`;
+//!   [`call`] lists the methods and the permission each needs;
+//! - events come as `{"type":"event","event":"...","data":{...}}`: `status.changed`,
+//!   `downloads.changed` and `now_playing.changed` with `status.read`, and `session.handoff` when
+//!   the screen is about to go to another program.
+//!
+//! An app that asks for another program (`apps.launch`, `apps.resume`, `system.open`) gets
+//! `{"handoff":"exit_to_run"}` and is expected to save and quit: the session then starts what it
+//! asked for, and the launcher again after it (see [`crate::handoff`]). While the profile's
+//! launcher runs, `gizlet start`, Remote Connection and the FN menu's 打开 ask it for apps the same
+//! way. Whoever asked, the app gets [`crate::handoff::HANDOFF_GRACE`] to quit before it is ended.
+//!
+//! `gizlet host COMMAND --json` asks the same through the app's broker (`GIZLET_BROKER`) for
+//! programs that do not speak the socket ([`command`]); `gizlet host mock` serves the protocol on
+//! a computer with made-up apps, for building a launcher there ([`mock`]).
+
+pub mod device;
+pub mod files;
+pub mod mock;
+
+use crate::handoff::{LauncherMode, ReturnContext, SystemTarget, Target};
+use crate::permissions::{self, Grants, Mode, Permission};
+use crate::system_ui::proto::Command;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The socket's path, in the app's environment.
+pub const HOST_SOCK_ENV: &str = "GIZLET_HOST_SOCK";
+/// How the broker tells `gizlet host` the mode the app runs in.
+pub const MODE_ENV: &str = "GIZLET_HOST_MODE";
+/// Where the sockets are: root's, 0711, so each app reaches only its own by name.
+const DIR: &str = "/run/gizlet/host";
+/// The protocol's version in `hello`.
+pub const VERSION: u32 = 1;
+/// The longest line either side sends.
+pub const LINE_MAX: usize = 256 << 10;
+/// How often the proxy looks for requests and changes while the app runs.
+const TICK: Duration = Duration::from_millis(250);
+/// How often status is read for `status.changed`, and downloads while none is active.
+const STATUS_EVERY: Duration = Duration::from_secs(2);
+/// How often downloads are read while one is active.
+const DOWNLOADS_ACTIVE_EVERY: Duration = Duration::from_millis(500);
+
+/// The error codes of `error.code`.
+pub mod code {
+    pub const PERMISSION_DENIED: &str = "permission_denied";
+    pub const KIDS_MODE_BLOCKED: &str = "kids_mode_blocked";
+    pub const INVALID_PARAMS: &str = "invalid_params";
+    pub const NOT_FOUND: &str = "not_found";
+    pub const USER_CANCELLED: &str = "user_cancelled";
+    /// The package is running.
+    pub const BUSY: &str = "busy";
+    pub const SPACE_EXHAUSTED: &str = "space_exhausted";
+    pub const TOO_LARGE: &str = "too_large";
+    pub const IO_ERROR: &str = "io_error";
+    pub const INTERNAL: &str = "internal";
+}
+
+/// A request refused or failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub code: &'static str,
+    pub message: String,
+    /// The permission it needed, for `permission_denied`.
+    pub permission: Option<&'static str>,
+}
+
+impl Error {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Error {
+        Error { code, message: message.into(), permission: None }
+    }
+
+    pub fn denied(permission: Permission) -> Error {
+        Error {
+            code: code::PERMISSION_DENIED,
+            message: format!("permission {} is not granted", permission.id()),
+            permission: Some(permission.id()),
+        }
+    }
+
+    pub fn kids(message: impl Into<String>) -> Error {
+        Error::new(code::KIDS_MODE_BLOCKED, message)
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Error {
+        Error::new(code::INVALID_PARAMS, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Error {
+        Error::new(code::NOT_FOUND, message)
+    }
+
+    pub fn io(message: impl Into<String>) -> Error {
+        Error::new(code::IO_ERROR, message)
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut error = json!({ "code": self.code, "message": self.message });
+        if let Some(permission) = self.permission {
+            error["permission"] = permission.into();
+        }
+        error
+    }
+}
+
+/// Who asks and what they get, worked out by root from the files only root writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ctx {
+    pub app_id: String,
+    pub mode: Mode,
+    pub kids: bool,
+    pub profile_id: String,
+    pub profile_dir: PathBuf,
+    /// The interface's language as apps get it (`GIZLET_LANG`): `en` or `zh-CN`.
+    pub lang: String,
+    /// What it gets.
+    pub effective: BTreeSet<Permission>,
+    /// What it would get outside kids mode, so a refusal says which applies.
+    pub without_kids: BTreeSet<Permission>,
+}
+
+impl Ctx {
+    /// The app of `manifest`, run as `mode` in the current profile of `prefix`.
+    pub fn resolve(prefix: &Path, manifest: &crate::apps::Manifest, mode: Mode, lang: &str) -> Result<Ctx, String> {
+        let context = permissions::Context::resolve(prefix, manifest, mode)?;
+        let declared = if manifest.kind() == crate::apps::Kind::App { permissions::parse_all(&manifest.permissions) } else { Vec::new() };
+        let grants = Grants::load(&Grants::path(&context.profile_dir));
+        let without_kids = permissions::effective(&declared, &grants.granted(&manifest.id), mode, false);
+        Ok(Ctx {
+            app_id: manifest.id.clone(),
+            mode,
+            kids: context.kids,
+            profile_id: context.profile_id,
+            profile_dir: context.profile_dir,
+            lang: lang.to_string(),
+            effective: context.effective,
+            without_kids,
+        })
+    }
+
+    /// Refuses unless it gets `permission`: kids mode, or not granted.
+    pub fn need(&self, permission: Permission) -> Result<(), Error> {
+        if self.effective.contains(&permission) {
+            Ok(())
+        } else if self.kids && self.without_kids.contains(&permission) {
+            Err(Error::kids(format!("{} is off in kids mode", permission.id())))
+        } else {
+            Err(Error::denied(permission))
+        }
+    }
+
+    pub fn capabilities(&self) -> Vec<&'static str> {
+        self.effective.iter().map(|p| p.id()).collect()
+    }
+
+    /// The program it is, as the session starts it again after the app it asks for.
+    fn as_target(&self) -> Option<Target> {
+        match self.mode {
+            Mode::Launcher => Some(Target::Launcher { id: self.app_id.clone(), mode: LauncherMode::Launcher }),
+            Mode::Preview => Some(Target::Launcher { id: self.app_id.clone(), mode: LauncherMode::Preview }),
+            Mode::App => None,
+        }
+    }
+}
+
+/// A removable volume the proxy may reach for `fs.external`: its ID and where it is mounted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Volume {
+    pub id: String,
+    pub mount: PathBuf,
+}
+
+/// What the proxy does things with: the device, or stand-ins on a computer and in tests.
+pub trait Backend: Send + Sync {
+    /// Every installed app and service as `AppMeta` objects (`id`, `kind`, ...), the caller's own included.
+    fn apps(&self, ctx: &Ctx) -> Vec<Value>;
+    /// Whether the current profile may open `id`: always outside kids mode.
+    fn allowed(&self, ctx: &Ctx, id: &str) -> bool;
+    /// The profile's name and Launcher preferences, for `hello`.
+    fn profile(&self, ctx: &Ctx) -> Value;
+    /// How the last app the launcher started ended.
+    fn return_context(&self) -> Option<ReturnContext>;
+    /// What comes back after the program now running, as the session was told.
+    fn return_to(&self) -> Option<Target>;
+    /// Asks the session for `next`, then `return_to` (kept as it is without one).
+    fn handoff(&self, next: Target, return_to: Option<Target>) -> Result<(), Error>;
+    /// The app the system UI service keeps in the background.
+    fn backgrounded(&self) -> Option<String>;
+    /// Battery, network, Bluetooth, sound and backlight.
+    fn status(&self) -> Value;
+    /// The current media session, playing or paused, or none.
+    fn now_playing(&self) -> Option<Value>;
+    /// A newer `now_playing` once it changed since the last look.
+    fn now_playing_changed(&self) -> Option<Option<Value>>;
+    /// The Store's queue, as `DownloadJob` objects.
+    fn downloads(&self) -> Vec<Value>;
+    fn set_volume(&self, percent: u8) -> Result<u8, Error>;
+    fn set_muted(&self, muted: bool) -> Result<bool, Error>;
+    fn set_brightness(&self, percent: u8) -> Result<u8, Error>;
+    fn media_command(&self, id: &str, command: Command) -> Result<(), Error>;
+    fn media_volume(&self, id: &str, percent: u8) -> Result<u8, Error>;
+    fn cancel_download(&self, id: &str) -> Result<(), Error>;
+    fn sleep(&self) -> Result<(), Error>;
+    /// The removable volumes mounted now.
+    fn volumes(&self) -> Vec<Volume>;
+    /// The profile's home folder (`/home`).
+    fn home(&self) -> PathBuf;
+    /// Where `id`'s saves are in the current profile, and the user that owns them.
+    fn saves(&self, ctx: &Ctx, id: &str) -> Result<(PathBuf, u32), Error>;
+    /// Asks the person on the overlay.
+    fn confirm(&self, ctx: &Ctx, request: crate::confirm::InstallRequest) -> crate::confirm::HostAnswer;
+    /// Storage use: the data partition and each app's and runtime's size.
+    fn storage(&self) -> Value;
+    /// A folder of its own for files being installed, which only root reaches.
+    fn staging(&self) -> PathBuf;
+    /// Installs the package `file`; its ID and version.
+    fn install_local(&self, file: &Path) -> Result<(String, String), Error>;
+    /// Uninstalls the app `id`; the runtimes that went with it.
+    fn uninstall(&self, id: &str) -> Result<Vec<String>, Error>;
+    /// `id` runs now.
+    fn in_use(&self, id: &str) -> bool;
+    /// The installed package `id`'s size on disk.
+    fn package_size(&self, id: &str) -> u64;
+}
+
+/// The permission each method needs.
+pub const METHODS: [(&str, Permission); 28] = [
+    ("apps.list", Permission::AppsRead),
+    ("apps.get", Permission::AppsRead),
+    ("apps.launch", Permission::AppsLaunch),
+    ("apps.resume", Permission::AppsLaunch),
+    ("status.get", Permission::StatusRead),
+    ("downloads.list", Permission::StatusRead),
+    ("system.open", Permission::SystemOpen),
+    ("device.set_volume", Permission::DeviceControl),
+    ("device.set_muted", Permission::DeviceControl),
+    ("device.set_brightness", Permission::DeviceControl),
+    ("media.command", Permission::DeviceControl),
+    ("media.set_volume", Permission::DeviceControl),
+    ("downloads.cancel", Permission::DeviceControl),
+    ("power.sleep", Permission::DeviceControl),
+    ("fs.external.volumes", Permission::FsExternal),
+    ("fs.external.ls", Permission::FsExternal),
+    ("fs.external.stat", Permission::FsExternal),
+    ("fs.external.mkdir", Permission::FsExternal),
+    ("fs.external.copy", Permission::FsExternal),
+    ("fs.external.move", Permission::FsExternal),
+    ("fs.external.rm", Permission::FsExternal),
+    ("saves.list", Permission::SavesManage),
+    ("saves.export", Permission::SavesManage),
+    ("saves.import", Permission::SavesManage),
+    ("saves.clear", Permission::SavesManage),
+    ("packages.storage", Permission::PackagesManage),
+    ("packages.install_local", Permission::PackagesManage),
+    ("packages.uninstall", Permission::PackagesManage),
+];
+
+/// The `hello` the app gets first.
+pub fn hello(ctx: &Ctx, backend: &dyn Backend) -> Value {
+    let return_context = if ctx.mode.is_launcher() { backend.return_context() } else { None };
+    json!({
+        "type": "hello",
+        "version": VERSION,
+        "mode": ctx.mode.as_str(),
+        "kids_mode": ctx.kids,
+        "capabilities": ctx.capabilities(),
+        "profile": backend.profile(ctx),
+        "return_context": return_context,
+    })
+}
+
+/// The params object, refusing keys outside `allowed`: nothing a client sends is ignored.
+fn object<'a>(params: &'a Value, allowed: &[&str]) -> Result<std::borrow::Cow<'a, Map<String, Value>>, Error> {
+    let map = match params {
+        Value::Null => return Ok(std::borrow::Cow::Owned(Map::new())),
+        Value::Object(map) => map,
+        _ => return Err(Error::invalid("params must be an object")),
+    };
+    if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(Error::invalid(format!("unknown parameter {key:?}")));
+    }
+    Ok(std::borrow::Cow::Borrowed(map))
+}
+
+fn string<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, Error> {
+    map.get(key).and_then(Value::as_str).ok_or_else(|| Error::invalid(format!("{key} must be a string")))
+}
+
+fn flag(map: &Map<String, Value>, key: &str) -> Result<bool, Error> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(Error::invalid(format!("{key} must be true or false"))),
+    }
+}
+
+fn percent(map: &Map<String, Value>, key: &str, min: u8, max: u8) -> Result<u8, Error> {
+    match map.get(key).and_then(Value::as_u64) {
+        Some(n) if n >= u64::from(min) && n <= u64::from(max) => Ok(n as u8),
+        _ => Err(Error::invalid(format!("{key} must be a whole number from {min} to {max}"))),
+    }
+}
+
+fn app_id<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, Error> {
+    let id = string(map, key)?;
+    if crate::apps::is_valid_id(id) {
+        Ok(id)
+    } else {
+        Err(Error::invalid(format!("{key} {id:?} is not an app ID")))
+    }
+}
+
+/// The installed app or service `id` as the caller may see it.
+fn find_app(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<Value, Error> {
+    let found = backend.apps(ctx).into_iter().find(|app| app["id"] == id);
+    match found {
+        Some(app) if backend.allowed(ctx, id) => Ok(app),
+        _ => Err(Error::not_found(format!("{id} is not installed"))),
+    }
+}
+
+/// Answers `method` with `params` for `ctx`'s app, or says why not.
+pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> Result<Value, Error> {
+    if method == "hello" {
+        object(params, &[])?;
+        return Ok(hello(ctx, backend));
+    }
+    let Some(&(_, permission)) = METHODS.iter().find(|(name, _)| *name == method) else {
+        return Err(Error::invalid(format!("unknown method {method:?}")));
+    };
+    ctx.need(permission)?;
+    // Outside its permission, kids mode keeps some methods to itself.
+    if ctx.kids && matches!(method, "media.command" | "media.set_volume" | "downloads.cancel") {
+        return Err(Error::kids(format!("{method} is off in kids mode")));
+    }
+    match method {
+        "apps.list" => {
+            let p = object(params, &["include_services", "include_self"])?;
+            let (services, own) = (flag(&p, "include_services")?, flag(&p, "include_self")?);
+            let apps: Vec<Value> = backend
+                .apps(ctx)
+                .into_iter()
+                .filter(|app| services || app["kind"] == "app")
+                .filter(|app| own || app["id"] != ctx.app_id.as_str())
+                .filter(|app| app["id"].as_str().is_some_and(|id| backend.allowed(ctx, id)))
+                .collect();
+            Ok(json!({ "apps": apps }))
+        }
+        "apps.get" => {
+            let p = object(params, &["id"])?;
+            Ok(json!({ "app": find_app(ctx, backend, app_id(&p, "id")?)? }))
+        }
+        "apps.launch" => {
+            let p = object(params, &["id", "args"])?;
+            let id = app_id(&p, "id")?;
+            let args: Vec<String> = match p.get("args") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(list)) if list.len() <= 64 => list
+                    .iter()
+                    .map(|a| a.as_str().filter(|a| a.len() <= 4096 && !a.contains('\0')).map(str::to_string))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| Error::invalid("args must be up to 64 strings"))?,
+                Some(_) => return Err(Error::invalid("args must be up to 64 strings")),
+            };
+            if id == ctx.app_id {
+                return Err(Error::invalid("an app does not launch itself"));
+            }
+            find_app(ctx, backend, id).map_err(|e| if ctx.kids { Error::kids(format!("{id} is not allowed in kids mode")) } else { e })?;
+            backend.handoff(Target::App { id: id.into(), args }, ctx.as_target())?;
+            Ok(json!({ "handoff": "exit_to_run" }))
+        }
+        "apps.resume" => {
+            let p = object(params, &["id"])?;
+            let id = app_id(&p, "id")?;
+            if backend.backgrounded().as_deref() != Some(id) {
+                return Err(Error::not_found(format!("{id} is not playing in the background")));
+            }
+            find_app(ctx, backend, id)?;
+            backend.handoff(Target::App { id: id.into(), args: Vec::new() }, ctx.as_target())?;
+            Ok(json!({ "handoff": "exit_to_resume" }))
+        }
+        "status.get" => {
+            object(params, &[])?;
+            let mut status = backend.status();
+            status["now_playing"] = if ctx.kids { Value::Null } else { backend.now_playing().unwrap_or(Value::Null) };
+            Ok(status)
+        }
+        "downloads.list" => {
+            object(params, &[])?;
+            Ok(json!({ "jobs": backend.downloads() }))
+        }
+        "system.open" => {
+            let p = object(params, &["target"])?;
+            let target = string(&p, "target")?;
+            let page = SystemTarget::parse(target).ok_or_else(|| Error::invalid(format!("unknown system page {target:?}")))?;
+            if ctx.kids && !page.kids_allowed() {
+                return Err(Error::kids(format!("{target} is not open in kids mode")));
+            }
+            backend.handoff(Target::System { target: page.as_string() }, ctx.as_target())?;
+            Ok(json!({ "handoff": "exit_to_system" }))
+        }
+        "device.set_volume" => {
+            let p = object(params, &["percent"])?;
+            Ok(json!({ "percent": backend.set_volume(percent(&p, "percent", 0, 100)?)? }))
+        }
+        "device.set_muted" => {
+            let p = object(params, &["muted"])?;
+            let muted = p.get("muted").and_then(Value::as_bool).ok_or_else(|| Error::invalid("muted must be true or false"))?;
+            Ok(json!({ "muted": backend.set_muted(muted)? }))
+        }
+        "device.set_brightness" => {
+            let p = object(params, &["percent"])?;
+            Ok(json!({ "percent": backend.set_brightness(percent(&p, "percent", 5, 100)?)? }))
+        }
+        "media.command" => {
+            let p = object(params, &["id", "command", "arg"])?;
+            let id = app_id(&p, "id")?;
+            let arg = p.get("arg").filter(|a| !a.is_null());
+            let command = match (string(&p, "command")?, arg) {
+                ("play", None) => Command::Play,
+                ("pause", None) => Command::Pause,
+                ("next", None) => Command::Next,
+                ("previous", None) => Command::Previous,
+                ("stop", None) => Command::Stop,
+                ("seek", Some(at)) => Command::Seek(at.as_f64().filter(|s| s.is_finite() && *s >= 0.0).ok_or_else(|| Error::invalid("seek takes seconds from the start"))?),
+                ("skipto", Some(at)) => Command::SkipTo(at.as_u64().ok_or_else(|| Error::invalid("skipto takes an item's index"))? as usize),
+                (word, _) => return Err(Error::invalid(format!("{word:?} is not a media command with those params"))),
+            };
+            backend.media_command(id, command)?;
+            Ok(json!({}))
+        }
+        "media.set_volume" => {
+            let p = object(params, &["id", "percent"])?;
+            let id = app_id(&p, "id")?;
+            Ok(json!({ "percent": backend.media_volume(id, percent(&p, "percent", 0, 100)?)? }))
+        }
+        "downloads.cancel" => {
+            let p = object(params, &["id"])?;
+            backend.cancel_download(app_id(&p, "id")?)?;
+            Ok(json!({}))
+        }
+        "power.sleep" => {
+            object(params, &[])?;
+            backend.sleep()?;
+            Ok(json!({}))
+        }
+        "fs.external.volumes" => {
+            object(params, &[])?;
+            Ok(json!({ "volumes": files::volumes(&backend.volumes()) }))
+        }
+        "fs.external.ls" => {
+            let p = object(params, &["volume", "path"])?;
+            files::ls(&backend.volumes(), string(&p, "volume")?, string(&p, "path")?)
+        }
+        "fs.external.stat" => {
+            let p = object(params, &["volume", "path"])?;
+            files::stat(&backend.volumes(), string(&p, "volume")?, string(&p, "path")?)
+        }
+        "fs.external.mkdir" => {
+            let p = object(params, &["volume", "path"])?;
+            files::mkdir(&backend.volumes(), string(&p, "volume")?, string(&p, "path")?).map(|()| json!({}))
+        }
+        "fs.external.copy" | "fs.external.move" => {
+            let p = object(params, &["volume", "from", "to", "overwrite"])?;
+            let (volume, from, to, overwrite) = (string(&p, "volume")?, string(&p, "from")?, string(&p, "to")?, flag(&p, "overwrite")?);
+            let moved = method == "fs.external.move";
+            files::transfer(&backend.volumes(), volume, from, to, overwrite, moved).map(|()| json!({}))
+        }
+        "fs.external.rm" => {
+            let p = object(params, &["volume", "path", "recursive"])?;
+            files::rm(&backend.volumes(), string(&p, "volume")?, string(&p, "path")?, flag(&p, "recursive")?).map(|()| json!({}))
+        }
+        "saves.list" => {
+            object(params, &[])?;
+            files::saves_list(ctx, backend)
+        }
+        "saves.export" => {
+            let p = object(params, &["app_id", "dest_in_home"])?;
+            files::saves_export(ctx, backend, app_id(&p, "app_id")?, string(&p, "dest_in_home")?)
+        }
+        "saves.import" => {
+            let p = object(params, &["app_id", "src_in_home"])?;
+            files::saves_import(ctx, backend, app_id(&p, "app_id")?, string(&p, "src_in_home")?)
+        }
+        "saves.clear" => {
+            let p = object(params, &["app_id"])?;
+            files::saves_clear(ctx, backend, app_id(&p, "app_id")?)
+        }
+        "packages.storage" => {
+            object(params, &[])?;
+            Ok(backend.storage())
+        }
+        "packages.install_local" => {
+            let p = object(params, &["source", "volume", "path"])?;
+            let path = string(&p, "path")?;
+            let source = match (string(&p, "source")?, p.get("volume").and_then(Value::as_str)) {
+                ("home", None) => files::Source::Home,
+                ("external", Some(volume)) => files::Source::External(volume),
+                _ => return Err(Error::invalid("source is home, or external with a volume")),
+            };
+            files::install_local(ctx, backend, source, path)
+        }
+        "packages.uninstall" => {
+            let p = object(params, &["id"])?;
+            files::uninstall(ctx, backend, app_id(&p, "id")?)
+        }
+        _ => Err(Error::new(code::INTERNAL, format!("{method} has no handler"))),
+    }
+}
+
+/// Answers one request line: `{"id":..,"method":..,"params":..}`.
+pub fn answer(ctx: &Ctx, backend: &dyn Backend, line: &str) -> Value {
+    let request: Value = match serde_json::from_str(line) {
+        Ok(value @ Value::Object(_)) => value,
+        _ => return json!({ "id": Value::Null, "ok": false, "error": Error::invalid("a request is a JSON object").to_json() }),
+    };
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    if let Some(key) = request.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "id" | "method" | "params"))) {
+        return json!({ "id": id, "ok": false, "error": Error::invalid(format!("unknown field {key:?}")).to_json() });
+    }
+    let Some(method) = request.get("method").and_then(Value::as_str) else {
+        return json!({ "id": id, "ok": false, "error": Error::invalid("method must be a string").to_json() });
+    };
+    match call(ctx, backend, method, request.get("params").unwrap_or(&Value::Null)) {
+        Ok(result) => json!({ "id": id, "ok": true, "result": result }),
+        Err(error) => json!({ "id": id, "ok": false, "error": error.to_json() }),
+    }
+}
+
+/// An app connected to the socket.
+struct Client {
+    stream: Mutex<UnixStream>,
+    alive: AtomicBool,
+}
+
+impl Client {
+    fn send(&self, message: &Value) {
+        let Ok(mut line) = serde_json::to_vec(message) else { return };
+        line.push(b'\n');
+        let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if stream.write_all(&line).is_err() {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+struct Shared {
+    ctx: Ctx,
+    backend: Arc<dyn Backend>,
+    uid: u32,
+    clients: Mutex<Vec<Arc<Client>>>,
+    stop: AtomicBool,
+}
+
+impl Shared {
+    fn broadcast(&self, event: &str, data: Value) {
+        let message = json!({ "type": "event", "event": event, "data": data });
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        clients.retain(|client| client.alive.load(Ordering::SeqCst));
+        for client in clients.iter() {
+            client.send(&message);
+        }
+    }
+
+    fn has_clients(&self) -> bool {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.alive.load(Ordering::SeqCst))
+    }
+}
+
+/// What ends the app once the screen is to go elsewhere: the supervisor, or a stand-in in tests.
+pub type Ender = Box<dyn Fn() + Send + Sync>;
+
+/// The proxy of one run of an app: its socket, if any, and the watch for the screen going elsewhere.
+pub struct HostBroker {
+    path: Option<PathBuf>,
+    listener: Option<UnixListener>,
+    ino: Option<u64>,
+    shared: Arc<Shared>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HostBroker {
+    /// For `gizlet run` of `ctx`'s app as user `uid`: a socket in `/run/gizlet/host` when the app
+    /// gets any permission or is tried out as a launcher, and for the profile's launcher a watch
+    /// on `/run/gizlet-launch`. None when there is nothing to do for it.
+    pub fn start(ctx: Ctx, backend: Arc<dyn Backend>, uid: u32, paths: crate::handoff::Paths) -> io::Result<Option<HostBroker>> {
+        let listen = !ctx.effective.is_empty() || ctx.mode == Mode::Preview;
+        if !listen && !ctx.mode.is_launcher() {
+            return Ok(None);
+        }
+        let ender: Ender = Box::new(crate::supervise::end_supervised);
+        Self::start_in(Path::new(DIR), listen, ctx, backend, uid, paths, ender).map(Some)
+    }
+
+    /// [`HostBroker::start`] with the sockets in `dir`.
+    pub fn start_in(dir: &Path, listen: bool, ctx: Ctx, backend: Arc<dyn Backend>, uid: u32, paths: crate::handoff::Paths, ender: Ender) -> io::Result<HostBroker> {
+        // A path of the app's own, as its broker's: an app that went to the background reaches the
+        // proxy again through the GIZLET_HOST_SOCK it started with once it comes forward. Another
+        // run of the same app listening at once gets one with this run's PID.
+        let path = listen.then(|| {
+            let name = crate::broker::socket_name(&ctx.app_id);
+            let own = dir.join(format!("{name}.sock"));
+            if UnixStream::connect(&own).is_ok() {
+                dir.join(format!("{name}-{}.sock", std::process::id()))
+            } else {
+                own
+            }
+        });
+        Self::launch(dir, path, ctx, backend, uid, paths, ender)
+    }
+
+    /// Serves at `path` exactly, as `gizlet host mock` does; nothing is ended when the screen is
+    /// asked for, as there is no session.
+    pub fn serve_at(dir: &Path, path: &Path, ctx: Ctx, backend: Arc<dyn Backend>, uid: u32, paths: crate::handoff::Paths) -> io::Result<HostBroker> {
+        let ender: Ender = Box::new(|| eprintln!("mock: the launcher would be ended now, had it not quit"));
+        Self::launch(dir, Some(path.to_path_buf()), ctx, backend, uid, paths, ender)
+    }
+
+    fn launch(dir: &Path, path: Option<PathBuf>, ctx: Ctx, backend: Arc<dyn Backend>, uid: u32, paths: crate::handoff::Paths, ender: Ender) -> io::Result<HostBroker> {
+        let shared = Arc::new(Shared { ctx, backend, uid, clients: Mutex::new(Vec::new()), stop: AtomicBool::new(false) });
+        let (path, listener, ino) = if let Some(path) = path {
+            let listener = bind(dir, &path, uid)?;
+            let ino = socket_ino(&path);
+            let accepting = listener.try_clone()?;
+            let serving = shared.clone();
+            std::thread::Builder::new().name("host-accept".into()).spawn(move || accept(serving, accepting))?;
+            (Some(path), Some(listener), ino)
+        } else {
+            (None, None, None)
+        };
+        let watching = shared.clone();
+        let watcher = std::thread::Builder::new().name("host-watch".into()).spawn(move || watch(watching, paths, ender))?;
+        Ok(HostBroker { path, listener, ino, shared, watcher: Some(watcher) })
+    }
+
+    /// The socket, for `GIZLET_HOST_SOCK`.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+impl Drop for HostBroker {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let (Some(path), Some(_)) = (&self.path, self.ino) {
+            if socket_ino(path) == self.ino {
+                let _ = fs::remove_file(path);
+            }
+        }
+        if let Some(listener) = &self.listener {
+            // SAFETY: the listener's own descriptor; accept then fails and its thread ends.
+            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+        for client in self.shared.clients.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let stream = client.stream.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+    }
+}
+
+fn socket_ino(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).ok().map(|m| m.ino())
+}
+
+/// Listens at `path` in `dir` (root's, 0711), the socket the user `uid`'s alone (0600).
+fn bind(dir: &Path, path: &Path, uid: u32) -> io::Result<UnixListener> {
+    fs::create_dir_all(dir)?;
+    if crate::accounts::is_root() {
+        crate::layout::fix_dir(dir, 0, 0, 0o711)?;
+    }
+    let _ = fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    if crate::accounts::is_root() {
+        std::os::unix::fs::lchown(path, Some(uid), Some(uid))?;
+    }
+    crate::accounts::set_mode(path, 0o600)?;
+    Ok(listener)
+}
+
+fn accept(shared: Arc<Shared>, listener: UnixListener) {
+    for stream in listener.incoming() {
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match stream {
+            Ok(stream) => {
+                let shared = shared.clone();
+                let _ = std::thread::Builder::new().name("host-client".into()).spawn(move || serve(shared, stream));
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::EBADF)) => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// One connection: its peer must be the app's user. It gets `hello`, then answers to its requests.
+fn serve(shared: Arc<Shared>, stream: UnixStream) {
+    let refuse = |stream: &UnixStream, message: String| {
+        let mut line = serde_json::to_vec(&json!({ "type": "error", "error": Error::denied_peer(message).to_json() })).unwrap_or_default();
+        line.push(b'\n');
+        let _ = (&*stream).write_all(&line);
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    };
+    match crate::broker::peer_uid(&stream) {
+        Ok(uid) if uid == shared.uid => {}
+        Ok(uid) => return refuse(&stream, format!("user {uid} is not {}", shared.ctx.app_id)),
+        Err(e) => return refuse(&stream, format!("cannot tell who asks: {e}")),
+    }
+    let Ok(writer) = stream.try_clone() else { return };
+    let client = Arc::new(Client { stream: Mutex::new(writer), alive: AtomicBool::new(true) });
+    client.send(&hello(&shared.ctx, shared.backend.as_ref()));
+    shared.clients.lock().unwrap_or_else(|e| e.into_inner()).push(client.clone());
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    while client.alive.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst) {
+        line.clear();
+        match (&mut reader).take(LINE_MAX as u64 + 1).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if line.len() > LINE_MAX => {
+                client.send(&json!({ "id": Value::Null, "ok": false, "error": Error::invalid("a line longer than 256 KiB").to_json() }));
+                break;
+            }
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&line);
+                let text = text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                client.send(&answer(&shared.ctx, shared.backend.as_ref(), text));
+            }
+        }
+    }
+    client.alive.store(false, Ordering::SeqCst);
+}
+
+impl Error {
+    fn denied_peer(message: String) -> Error {
+        Error::new(code::PERMISSION_DENIED, message)
+    }
+}
+
+/// While the app runs: requests for apps meant for the profile's launcher, the screen asked for by
+/// anyone (the app ends [`crate::handoff::HANDOFF_GRACE`] later), and the status events.
+fn watch(shared: Arc<Shared>, paths: crate::handoff::Paths, ender: Ender) {
+    let ctx = &shared.ctx;
+    let backend = shared.backend.as_ref();
+    let status_events = ctx.has(Permission::StatusRead);
+    let mut ending_at: Option<Instant> = None;
+    let mut ended = false;
+    let mut last_status: Option<Value> = None;
+    let mut status_at = Instant::now() - STATUS_EVERY;
+    let mut last_downloads: Option<Vec<Value>> = None;
+    let mut downloads_at = Instant::now() - STATUS_EVERY;
+    while !shared.stop.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        // `gizlet start`, Remote Connection and the FN menu's 打开 ask the launcher on the screen.
+        if ctx.mode == Mode::Launcher && ending_at.is_none() {
+            if let Some(id) = take_request(&paths) {
+                let installed = backend.apps(ctx).iter().any(|app| app["id"] == id.as_str());
+                if id == ctx.app_id {
+                    // Asked for itself: it is on the screen already.
+                } else if !installed {
+                    eprintln!("gizlet: not handing the screen to {id}: it is not installed");
+                } else if !backend.allowed(ctx, &id) {
+                    eprintln!("gizlet: not handing the screen to {id}: it is not allowed in this profile");
+                } else if backend.handoff(Target::App { id: id.clone(), args: Vec::new() }, ctx.as_target()).is_ok() {
+                    println!("gizlet: {} hands the screen to {id}, as asked", ctx.app_id);
+                }
+            }
+        }
+        // Whoever asked for the next program: say so, and end the app if it does not quit in time.
+        if ending_at.is_none() {
+            if let Some(next) = paths.read_state().next {
+                shared.broadcast("session.handoff", json!({ "next": next, "grace_ms": crate::handoff::HANDOFF_GRACE.as_millis() as u64 }));
+                ending_at = Some(now + crate::handoff::HANDOFF_GRACE);
+            }
+        }
+        if let (Some(at), false) = (ending_at, ended) {
+            if now >= at {
+                ended = true;
+                ender();
+            }
+        }
+        if status_events && shared.has_clients() {
+            if now.duration_since(status_at) >= STATUS_EVERY {
+                status_at = now;
+                let status = backend.status();
+                if last_status.as_ref() != Some(&status) {
+                    if last_status.is_some() {
+                        shared.broadcast("status.changed", status.clone());
+                    }
+                    last_status = Some(status);
+                }
+            }
+            let active = last_downloads.as_ref().is_some_and(|jobs| !jobs.is_empty());
+            let every = if active { DOWNLOADS_ACTIVE_EVERY } else { STATUS_EVERY };
+            if now.duration_since(downloads_at) >= every {
+                downloads_at = now;
+                let jobs = backend.downloads();
+                if last_downloads.as_ref() != Some(&jobs) {
+                    if last_downloads.is_some() {
+                        shared.broadcast("downloads.changed", json!({ "jobs": jobs }));
+                    }
+                    last_downloads = Some(jobs);
+                }
+            }
+            if !ctx.kids {
+                if let Some(session) = backend.now_playing_changed() {
+                    shared.broadcast("now_playing.changed", json!({ "session": session }));
+                }
+            }
+        }
+        std::thread::sleep(TICK);
+    }
+}
+
+/// The app ID in `/run/gizlet-launch`, taken.
+fn take_request(paths: &crate::handoff::Paths) -> Option<String> {
+    let text = fs::read_to_string(&paths.request).ok()?;
+    let _ = fs::remove_file(&paths.request);
+    text.lines().next().map(str::trim).filter(|id| crate::apps::is_valid_id(id)).map(str::to_string)
+}
+
+impl Ctx {
+    pub fn has(&self, permission: Permission) -> bool {
+        self.effective.contains(&permission)
+    }
+}
+
+/// What `gizlet host ARGS` asks: a method and its params.
+pub fn parse_command(args: &[String]) -> Result<(&'static str, Value), String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).filter(|w| *w != "--json").collect();
+    let number = |w: &str| w.parse::<u64>().map_err(|_| format!("{w} is not a number"));
+    Ok(match words.as_slice() {
+        ["hello"] => ("hello", Value::Null),
+        ["apps"] => ("apps.list", json!({})),
+        ["apps", "--services"] => ("apps.list", json!({ "include_services": true })),
+        ["app", id] => ("apps.get", json!({ "id": id })),
+        ["launch", id] => ("apps.launch", json!({ "id": id })),
+        ["launch", id, "--", args @ ..] => ("apps.launch", json!({ "id": id, "args": args })),
+        ["resume", id] => ("apps.resume", json!({ "id": id })),
+        ["status"] => ("status.get", json!({})),
+        ["downloads"] => ("downloads.list", json!({})),
+        ["open", target] => ("system.open", json!({ "target": target })),
+        ["volume", "set", n] => ("device.set_volume", json!({ "percent": number(n)? })),
+        ["volume", "mute", on @ ("on" | "off")] => ("device.set_muted", json!({ "muted": *on == "on" })),
+        ["brightness", "set", n] => ("device.set_brightness", json!({ "percent": number(n)? })),
+        ["media", id, command] => ("media.command", json!({ "id": id, "command": command })),
+        ["media", id, command, arg] => {
+            let arg: Value = arg.parse::<u64>().map(Value::from).or_else(|_| arg.parse::<f64>().map(Value::from)).map_err(|_| format!("{arg} is not a number"))?;
+            ("media.command", json!({ "id": id, "command": command, "arg": arg }))
+        }
+        ["media-vol", id, n] => ("media.set_volume", json!({ "id": id, "percent": number(n)? })),
+        ["download-cancel", id] => ("downloads.cancel", json!({ "id": id })),
+        ["sleep"] => ("power.sleep", json!({})),
+        ["fs", "volumes"] => ("fs.external.volumes", json!({})),
+        ["fs", op @ ("ls" | "stat" | "mkdir"), volume, path] => (
+            match *op {
+                "ls" => "fs.external.ls",
+                "stat" => "fs.external.stat",
+                _ => "fs.external.mkdir",
+            },
+            json!({ "volume": volume, "path": path }),
+        ),
+        ["fs", op @ ("copy" | "move"), volume, from, to, rest @ ..] if rest.is_empty() || rest == ["--overwrite"] => (
+            if *op == "copy" { "fs.external.copy" } else { "fs.external.move" },
+            json!({ "volume": volume, "from": from, "to": to, "overwrite": !rest.is_empty() }),
+        ),
+        ["fs", "rm", volume, path, rest @ ..] if rest.is_empty() || rest == ["--recursive"] => {
+            ("fs.external.rm", json!({ "volume": volume, "path": path, "recursive": !rest.is_empty() }))
+        }
+        ["saves", "list"] => ("saves.list", json!({})),
+        ["saves", "export", id, dest] => ("saves.export", json!({ "app_id": id, "dest_in_home": dest })),
+        ["saves", "import", id, src] => ("saves.import", json!({ "app_id": id, "src_in_home": src })),
+        ["saves", "clear", id] => ("saves.clear", json!({ "app_id": id })),
+        ["pkg", "storage"] => ("packages.storage", json!({})),
+        ["pkg", "install", path] => ("packages.install_local", json!({ "source": "home", "path": path })),
+        ["pkg", "install", path, "--external", volume] => ("packages.install_local", json!({ "source": "external", "volume": volume, "path": path })),
+        ["pkg", "uninstall", id] => ("packages.uninstall", json!({ "id": id })),
+        _ => return Err(USAGE.into()),
+    })
+}
+
+pub const USAGE: &str = "\
+usage: gizlet host COMMAND [--json]   (for apps the profile granted permissions)
+  hello | apps [--services] | app ID | launch ID [-- ARGS] | resume ID
+  status | downloads | open TARGET
+  volume set N | volume mute on|off | brightness set N | sleep
+  media ID play|pause|next|previous|stop | media ID seek SECONDS | media ID skipto N
+  media-vol ID N | download-cancel ID
+  fs volumes | fs ls|stat|mkdir VOLUME PATH | fs copy|move VOLUME FROM TO [--overwrite]
+  fs rm VOLUME PATH [--recursive]
+  saves list | saves export ID DEST | saves import ID SRC | saves clear ID
+  pkg storage | pkg install PATH [--external VOLUME] | pkg uninstall ID
+  mock --socket PATH [--apps FILE] [--kids] [--mode launcher|preview|app] [--grant all|LIST]
+       [--volume DIR] [--home DIR]   (on a computer: serve the protocol with made-up data)";
+
+/// Prints the answer as JSON and gives the exit status: 0, 77 when refused, 2 for wrong params.
+pub fn print_answer(result: Result<Value, Error>, json_only: bool) -> i32 {
+    match result {
+        Ok(value) => {
+            let text = if json_only { serde_json::to_string(&value) } else { serde_json::to_string_pretty(&value) };
+            println!("{}", text.unwrap_or_default());
+            0
+        }
+        Err(error) => {
+            if json_only {
+                println!("{}", json!({ "error": error.to_json() }));
+            }
+            eprintln!("gizlet host: {} ({})", error.message, error.code);
+            match error.code {
+                code::PERMISSION_DENIED | code::KIDS_MODE_BLOCKED => crate::broker::REFUSED,
+                code::INVALID_PARAMS => 2,
+                _ => 1,
+            }
+        }
+    }
+}
+
+/// `gizlet host ARGS` on the root side, run by the broker for the app in `GIZLET_BROKERED_FOR`.
+pub fn command(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("mock") {
+        return mock::command(&args[1..]);
+    }
+    let json_only = args.iter().any(|a| a == "--json");
+    let (method, params) = match parse_command(args) {
+        Ok(parsed) => parsed,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return 2;
+        }
+    };
+    let Some(app) = std::env::var(crate::broker::FOR_ENV).ok().filter(|id| crate::apps::is_valid_id(id)) else {
+        eprintln!("gizlet host: for apps, which reach it through the Launcher's gizlet; on a computer, try gizlet host mock");
+        return crate::broker::REFUSED;
+    };
+    if !crate::accounts::is_root() {
+        eprintln!("gizlet host: needs the root side");
+        return crate::broker::REFUSED;
+    }
+    let mode = std::env::var(MODE_ENV).ok().and_then(|m| Mode::parse(&m)).unwrap_or(Mode::App);
+    let lang = std::env::var("GIZLET_LANG").unwrap_or_else(|_| "en".into());
+    let library = crate::apps::Library::open();
+    let ctx = match library.get(&app).and_then(|package| Ctx::resolve(library.prefix(), &package.manifest, mode, &lang)) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            eprintln!("gizlet host: {error}");
+            return 1;
+        }
+    };
+    let backend = device::Device::new(library.prefix().to_path_buf(), crate::handoff::Paths::system());
+    print_answer(call(&ctx, &backend, method, &params), json_only)
+}
+
+#[cfg(test)]
+mod tests;

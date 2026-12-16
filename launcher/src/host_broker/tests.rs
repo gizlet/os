@@ -1,0 +1,380 @@
+use super::mock::Mock;
+use super::*;
+use crate::handoff::{LauncherMode, Paths};
+use std::io::{BufRead, BufReader};
+use std::sync::atomic::AtomicUsize;
+
+const HALL: &str = "io.gizlet.arcade-hall";
+const GAME: &str = "io.gizlet.overeaten";
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gz-host-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn app(id: &str, kind: &str) -> Value {
+    json!({ "id": id, "kind": kind, "name": id, "localized_name": id, "version": "1.0.0", "background": [] })
+}
+
+fn apps() -> Vec<Value> {
+    vec![app(HALL, "app"), app(GAME, "app"), app("io.gizlet.live", "app"), app("io.gizlet.tailscale", "service")]
+}
+
+/// A context for the arcade hall running as `mode`, granted `granted` (in kids mode or not).
+fn ctx(root: &Path, mode: Mode, kids: bool, granted: &[Permission]) -> Ctx {
+    let granted: BTreeSet<Permission> = granted.iter().copied().collect();
+    Ctx {
+        app_id: HALL.into(),
+        mode,
+        kids,
+        profile_id: "0123456789abcdef".into(),
+        profile_dir: root.join("profile"),
+        lang: "en".into(),
+        effective: permissions::effective(&Permission::ALL, &granted, mode, kids),
+        without_kids: permissions::effective(&Permission::ALL, &granted, mode, false),
+    }
+}
+
+/// A mock with a volume, a home and saves under `root`.
+fn mock(root: &Path) -> Mock {
+    for dir in ["tf2", "home", "profile/apps"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    Mock::new(apps(), vec![Volume { id: "tf2".into(), mount: root.join("tf2") }], root.join("home"), root.join("profile/apps"))
+}
+
+fn ok(result: Result<Value, Error>) -> Value {
+    result.unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn code_of(result: Result<Value, Error>) -> &'static str {
+    result.expect_err("refused").code
+}
+
+#[test]
+fn every_method_needs_its_permission_and_reads_its_params_strictly() {
+    let root = temp("perm");
+    let backend = mock(&root);
+    let nothing = ctx(&root, Mode::Launcher, false, &[]);
+    for (method, permission) in METHODS {
+        let error = call(&nothing, &backend, method, &json!({})).expect_err(method);
+        assert_eq!((error.code, error.permission), (code::PERMISSION_DENIED, Some(permission.id())), "{method}");
+    }
+    let all = ctx(&root, Mode::Launcher, false, &Permission::ALL);
+    assert_eq!(code_of(call(&all, &backend, "apps.list", &json!({ "include_all": true }))), code::INVALID_PARAMS, "unknown keys are not ignored");
+    assert_eq!(code_of(call(&all, &backend, "apps.list", &json!([1]))), code::INVALID_PARAMS);
+    assert_eq!(code_of(call(&all, &backend, "apps.delete", &json!({}))), code::INVALID_PARAMS);
+    assert_eq!(code_of(call(&all, &backend, "device.set_brightness", &json!({ "percent": 2 }))), code::INVALID_PARAMS, "never darker than 5%");
+    assert_eq!(code_of(call(&all, &backend, "device.set_volume", &json!({ "percent": 101 }))), code::INVALID_PARAMS);
+    assert_eq!(code_of(call(&all, &backend, "media.command", &json!({ "id": "io.gizlet.live", "command": "seek" }))), code::INVALID_PARAMS);
+    assert_eq!(ok(call(&all, &backend, "device.set_brightness", &json!({ "percent": 80 }))), json!({ "percent": 80 }));
+    // A request line: id echoed, unknown fields refused.
+    let answer = answer(&all, &backend, r#"{"id":7,"method":"power.sleep","params":{}}"#);
+    assert_eq!(answer, json!({ "id": 7, "ok": true, "result": {} }));
+    let answer = super::answer(&all, &backend, r#"{"id":"a","method":"power.sleep","extra":1}"#);
+    assert_eq!(answer["error"]["code"], "invalid_params");
+    assert_eq!(super::answer(&all, &backend, "not json")["error"]["code"], "invalid_params");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_app_library_hides_itself_and_services_unless_asked() {
+    let root = temp("apps");
+    let backend = mock(&root);
+    let reader = ctx(&root, Mode::Launcher, false, &[Permission::AppsRead]);
+    let ids = |v: Value| v["apps"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(ids(ok(call(&reader, &backend, "apps.list", &Value::Null))), [GAME, "io.gizlet.live"]);
+    let everything = ok(call(&reader, &backend, "apps.list", &json!({ "include_services": true, "include_self": true })));
+    assert_eq!(ids(everything.clone()).len(), 4);
+    assert!(everything["apps"].as_array().unwrap().iter().any(|a| a["id"] == HALL && a["is_self"] == true));
+    assert_eq!(ok(call(&reader, &backend, "apps.get", &json!({ "id": GAME })))["app"]["id"], GAME);
+    assert_eq!(code_of(call(&reader, &backend, "apps.get", &json!({ "id": "io.gizlet.gone" }))), code::NOT_FOUND);
+    assert_eq!(code_of(call(&reader, &backend, "apps.get", &json!({ "id": "../etc" }))), code::INVALID_PARAMS);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn launching_hands_the_screen_over_flat_and_comes_back() {
+    let root = temp("launch");
+    let backend = mock(&root);
+    let launcher = ctx(&root, Mode::Launcher, false, &[Permission::AppsLaunch, Permission::SystemOpen]);
+    assert_eq!(ok(call(&launcher, &backend, "apps.launch", &json!({ "id": GAME, "args": ["--level", "2"] }))), json!({ "handoff": "exit_to_run" }));
+    assert_eq!(code_of(call(&launcher, &backend, "apps.launch", &json!({ "id": HALL }))), code::INVALID_PARAMS, "not itself");
+    assert_eq!(code_of(call(&launcher, &backend, "apps.launch", &json!({ "id": "io.gizlet.gone" }))), code::NOT_FOUND);
+    assert_eq!(ok(call(&launcher, &backend, "system.open", &json!({ "target": "settings/wifi" }))), json!({ "handoff": "exit_to_system" }));
+    assert_eq!(code_of(call(&launcher, &backend, "system.open", &json!({ "target": "settings/root" }))), code::INVALID_PARAMS);
+    assert_eq!(ok(call(&launcher, &backend, "apps.resume", &json!({ "id": "io.gizlet.live" }))), json!({ "handoff": "exit_to_resume" }));
+    assert_eq!(code_of(call(&launcher, &backend, "apps.resume", &json!({ "id": GAME }))), code::NOT_FOUND, "only what plays in the background");
+    let back = Some(Target::Launcher { id: HALL.into(), mode: LauncherMode::Launcher });
+    assert_eq!(
+        backend.handoffs(),
+        [
+            (Target::App { id: GAME.into(), args: vec!["--level".into(), "2".into()] }, back.clone()),
+            (Target::System { target: "settings/wifi".into() }, back.clone()),
+            (Target::App { id: "io.gizlet.live".into(), args: vec![] }, back),
+        ]
+    );
+    // An ordinary app's launches keep whatever comes back after it.
+    let app_ctx = Ctx { mode: Mode::App, ..launcher.clone() };
+    ok(call(&app_ctx, &backend, "apps.launch", &json!({ "id": GAME })));
+    assert_eq!(backend.handoffs().last().unwrap().1, None);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn kids_mode_keeps_to_the_whitelist_and_the_safe_pages() {
+    let root = temp("kids");
+    let backend = mock(&root).kids_allowing(&[GAME]);
+    let kid = ctx(&root, Mode::Launcher, true, &Permission::ALL);
+    assert_eq!(kid.capabilities(), ["apps.read", "apps.launch", "status.read", "system.open", "device.control"]);
+    let listed = ok(call(&kid, &backend, "apps.list", &json!({ "include_services": true })));
+    assert_eq!(listed["apps"].as_array().unwrap().len(), 1, "only what a parent allowed");
+    assert_eq!(code_of(call(&kid, &backend, "apps.get", &json!({ "id": "io.gizlet.live" }))), code::NOT_FOUND);
+    ok(call(&kid, &backend, "apps.launch", &json!({ "id": GAME })));
+    assert_eq!(code_of(call(&kid, &backend, "apps.launch", &json!({ "id": "io.gizlet.live" }))), code::KIDS_MODE_BLOCKED);
+    assert_eq!(code_of(call(&kid, &backend, "system.open", &json!({ "target": "store" }))), code::KIDS_MODE_BLOCKED);
+    assert_eq!(code_of(call(&kid, &backend, "system.open", &json!({ "target": "settings/wifi" }))), code::KIDS_MODE_BLOCKED);
+    ok(call(&kid, &backend, "system.open", &json!({ "target": "power" })));
+    assert_eq!(ok(call(&kid, &backend, "status.get", &json!({})))["now_playing"], Value::Null, "no Now Playing for a child");
+    ok(call(&kid, &backend, "device.set_volume", &json!({ "percent": 30 })));
+    ok(call(&kid, &backend, "power.sleep", &json!({})));
+    assert_eq!(code_of(call(&kid, &backend, "media.command", &json!({ "id": "io.gizlet.live", "command": "next" }))), code::KIDS_MODE_BLOCKED);
+    assert_eq!(code_of(call(&kid, &backend, "downloads.cancel", &json!({ "id": GAME }))), code::KIDS_MODE_BLOCKED);
+    for method in ["fs.external.volumes", "saves.list", "packages.storage"] {
+        assert_eq!(code_of(call(&kid, &backend, method, &json!({}))), code::KIDS_MODE_BLOCKED, "{method}");
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_launcher_tried_out_only_reads() {
+    let root = temp("preview");
+    let backend = mock(&root);
+    let preview = ctx(&root, Mode::Preview, false, &Permission::ALL);
+    assert_eq!(preview.capabilities(), ["apps.read", "status.read"]);
+    ok(call(&preview, &backend, "apps.list", &json!({})));
+    assert!(ok(call(&preview, &backend, "status.get", &json!({})))["battery"]["percent"].is_u64());
+    assert_eq!(code_of(call(&preview, &backend, "apps.launch", &json!({ "id": GAME }))), code::PERMISSION_DENIED);
+    assert_eq!(code_of(call(&preview, &backend, "device.set_volume", &json!({ "percent": 5 }))), code::PERMISSION_DENIED);
+    let hello = hello(&preview, &backend);
+    assert_eq!((hello["type"].as_str(), hello["version"].as_u64(), hello["mode"].as_str()), (Some("hello"), Some(1), Some("preview")));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn files_on_a_volume_stay_on_it() {
+    let root = temp("files");
+    let backend = mock(&root);
+    let files = ctx(&root, Mode::App, false, &[Permission::FsExternal]);
+    let tf2 = root.join("tf2");
+    fs::create_dir_all(tf2.join("inbox")).unwrap();
+    fs::write(tf2.join("inbox/mario.nes"), b"NES\x1a rom").unwrap();
+    fs::write(root.join("secret"), b"root's").unwrap();
+    std::os::unix::fs::symlink(root.join("secret"), tf2.join("inbox/link")).unwrap();
+    std::os::unix::fs::symlink(&root, tf2.join("escape")).unwrap();
+    let volumes = ok(call(&files, &backend, "fs.external.volumes", &json!({})));
+    assert_eq!(volumes["volumes"][0]["id"], "tf2");
+    let listed = ok(call(&files, &backend, "fs.external.ls", &json!({ "volume": "tf2", "path": "inbox" })));
+    let kinds: Vec<(String, String)> = listed["entries"].as_array().unwrap().iter().map(|e| (e["name"].as_str().unwrap().into(), e["kind"].as_str().unwrap().into())).collect();
+    assert_eq!(kinds, [("link".to_string(), "link".to_string()), ("mario.nes".into(), "file".into())], "a link is shown as one, not followed");
+    for bad in ["../secret", "/inbox", "inbox/../..", "escape", "escape/secret", "inbox/link/x"] {
+        let error = call(&files, &backend, "fs.external.ls", &json!({ "volume": "tf2", "path": bad })).expect_err(bad);
+        assert!(matches!(error.code, code::INVALID_PARAMS | code::NOT_FOUND), "{bad}: {error:?}");
+    }
+    assert_eq!(code_of(call(&files, &backend, "fs.external.ls", &json!({ "volume": "usb9", "path": "" }))), code::NOT_FOUND);
+    ok(call(&files, &backend, "fs.external.mkdir", &json!({ "volume": "tf2", "path": "games" })));
+    ok(call(&files, &backend, "fs.external.mkdir", &json!({ "volume": "tf2", "path": "games/nes" })));
+    ok(call(&files, &backend, "fs.external.copy", &json!({ "volume": "tf2", "from": "inbox/mario.nes", "to": "games/nes/copy.nes" })));
+    assert_eq!(fs::read(tf2.join("games/nes/copy.nes")).unwrap(), b"NES\x1a rom");
+    ok(call(&files, &backend, "fs.external.move", &json!({ "volume": "tf2", "from": "inbox/mario.nes", "to": "games/nes/mario.nes" })));
+    assert!(tf2.join("games/nes/mario.nes").is_file() && !tf2.join("inbox/mario.nes").exists());
+    assert_eq!(code_of(call(&files, &backend, "fs.external.move", &json!({ "volume": "tf2", "from": "games/nes/copy.nes", "to": "games/nes/mario.nes" }))), code::INVALID_PARAMS, "no overwriting unasked");
+    ok(call(&files, &backend, "fs.external.copy", &json!({ "volume": "tf2", "from": "games", "to": "backup" })));
+    assert!(tf2.join("backup/nes/mario.nes").is_file());
+    let stat = ok(call(&files, &backend, "fs.external.stat", &json!({ "volume": "tf2", "path": "backup/nes/mario.nes" })));
+    assert_eq!((stat["entry"]["kind"].as_str(), stat["entry"]["size"].as_u64()), (Some("file"), Some(8)));
+    assert_eq!(code_of(call(&files, &backend, "fs.external.rm", &json!({ "volume": "tf2", "path": "backup" }))), code::INVALID_PARAMS, "a full folder needs recursive");
+    ok(call(&files, &backend, "fs.external.rm", &json!({ "volume": "tf2", "path": "backup", "recursive": true })));
+    ok(call(&files, &backend, "fs.external.rm", &json!({ "volume": "tf2", "path": "inbox/link" })));
+    assert!(root.join("secret").exists(), "removing a link never touches what it points to");
+    assert_eq!(code_of(call(&files, &backend, "fs.external.rm", &json!({ "volume": "tf2", "path": "" }))), code::INVALID_PARAMS);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn saves_go_to_a_zip_and_back_once_the_person_agrees() {
+    let root = temp("saves");
+    let saves = root.join("profile/apps").join(GAME);
+    fs::create_dir_all(saves.join("slots")).unwrap();
+    fs::write(saves.join("slots/1.sav"), vec![7u8; 48_210]).unwrap();
+    fs::write(saves.join("config.ini"), b"level = 3\n").unwrap();
+    std::os::unix::fs::symlink(root.join("secret"), saves.join("leak")).unwrap();
+    fs::write(root.join("secret"), b"root's").unwrap();
+    let backend = mock(&root);
+    let manager = ctx(&root, Mode::App, false, &[Permission::SavesManage]);
+    let listed = ok(call(&manager, &backend, "saves.list", &json!({})));
+    assert_eq!(listed["saves"][0], json!({ "app_id": GAME, "name": GAME, "bytes": 48_220, "files": 2 }));
+    let exported = ok(call(&manager, &backend, "saves.export", &json!({ "app_id": GAME, "dest_in_home": "Backups/overeaten.zip" })));
+    let zip_path = root.join("home/Backups/overeaten.zip");
+    assert_eq!(exported["path"], json!(zip_path));
+    let names: Vec<String> = super::files::zip_entries(&mut fs::File::open(&zip_path).unwrap()).unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["config.ini", "slots", "slots/1.sav"], "links are left out");
+    assert_eq!(code_of(call(&manager, &backend, "saves.export", &json!({ "app_id": GAME, "dest_in_home": "../x.zip" }))), code::INVALID_PARAMS);
+    assert_eq!(code_of(call(&manager, &backend, "saves.export", &json!({ "app_id": GAME, "dest_in_home": "Backups/x.tar" }))), code::INVALID_PARAMS);
+    // Cleared once the person agrees; the folder stays.
+    assert_eq!(ok(call(&manager, &backend, "saves.clear", &json!({ "app_id": GAME }))), json!({ "cleared_bytes": 48_220 }));
+    assert!(saves.is_dir() && fs::read_dir(&saves).unwrap().next().is_none());
+    assert!(root.join("secret").exists());
+    let restored = ok(call(&manager, &backend, "saves.import", &json!({ "app_id": GAME, "src_in_home": "Backups/overeaten.zip" })));
+    assert_eq!(restored, json!({ "restored_files": 2, "bytes": 48_220 }));
+    assert_eq!(fs::read(saves.join("slots/1.sav")).unwrap().len(), 48_210);
+    assert_eq!(fs::read_to_string(saves.join("config.ini")).unwrap(), "level = 3\n");
+    // B on the overlay: nothing happens.
+    let declining = mock(&root).declining();
+    assert_eq!(code_of(call(&manager, &declining, "saves.clear", &json!({ "app_id": GAME }))), code::USER_CANCELLED);
+    assert!(saves.join("config.ini").exists());
+    assert_eq!(code_of(call(&manager, &declining, "packages.uninstall", &json!({ "id": GAME }))), code::PERMISSION_DENIED, "packages.manage is not granted");
+    let packages = ctx(&root, Mode::App, false, &[Permission::PackagesManage]);
+    assert_eq!(code_of(call(&packages, &declining, "packages.uninstall", &json!({ "id": GAME }))), code::USER_CANCELLED);
+    assert_eq!(code_of(call(&packages, &declining, "packages.uninstall", &json!({ "id": "io.gizlet.tailscale" }))), code::NOT_FOUND, "apps only");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_backup_with_entries_outside_its_folder_is_refused() {
+    let root = temp("evil-zip");
+    let backend = mock(&root);
+    fs::create_dir_all(root.join("profile/apps").join(GAME)).unwrap();
+    let mut zip = crate::remote::zip::ZipWriter::new(fs::File::create(root.join("home/evil.zip")).unwrap());
+    zip.add_file("../../escape", std::time::SystemTime::now(), 2, &mut &b"hi"[..], &mut |_| {}).unwrap();
+    zip.finish().unwrap();
+    let manager = ctx(&root, Mode::App, false, &[Permission::SavesManage]);
+    assert_eq!(code_of(call(&manager, &backend, "saves.import", &json!({ "app_id": GAME, "src_in_home": "evil.zip" }))), code::INVALID_PARAMS);
+    assert!(!root.join("escape").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Reads lines from the socket until one with `id`, keeping the events seen meanwhile.
+fn read_answer(reader: &mut BufReader<UnixStream>, id: u64, events: &mut Vec<Value>) -> Value {
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0, "the proxy hung up");
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value["id"] == id {
+            return value;
+        }
+        events.push(value);
+    }
+}
+
+#[test]
+fn the_socket_is_the_apps_alone_and_goes_with_its_run() {
+    let root = temp("socket");
+    let run = root.join("run");
+    fs::create_dir_all(&run).unwrap();
+    let paths = Paths::under(&run);
+    let uid = unsafe { libc::getuid() };
+    let granted = ctx(&root, Mode::Launcher, false, &[Permission::AppsRead, Permission::StatusRead]);
+    let ender: Ender = Box::new(|| {});
+    let broker = HostBroker::start_in(&root.join("host"), true, granted.clone(), Arc::new(mock(&root)), uid, paths.clone(), ender).unwrap();
+    let path = broker.path().unwrap().to_path_buf();
+    assert_eq!(path, root.join("host").join(format!("{}.sock", crate::broker::socket_name(HALL))));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let stream = UnixStream::connect(&path).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let hello: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!((hello["type"].as_str(), hello["mode"].as_str()), (Some("hello"), Some("launcher")));
+    assert_eq!(hello["capabilities"], json!(["apps.read", "status.read"]));
+    let mut events = Vec::new();
+    (&stream).write_all(b"{\"id\":1,\"method\":\"apps.list\",\"params\":{}}\n").unwrap();
+    assert_eq!(read_answer(&mut reader, 1, &mut events)["ok"], true);
+    (&stream).write_all(b"{\"id\":2,\"method\":\"fs.external.rm\",\"params\":{\"volume\":\"tf2\",\"path\":\"x\"}}\n").unwrap();
+    let refused = read_answer(&mut reader, 2, &mut events);
+    assert_eq!(refused["error"], json!({ "code": "permission_denied", "permission": "fs.external", "message": "permission fs.external is not granted" }));
+    // A line past 256 KiB ends the connection.
+    let long = format!("{{\"id\":3,\"method\":\"apps.list\",\"params\":{{\"x\":\"{}\"}}}}\n", "a".repeat(LINE_MAX));
+    let _ = (&stream).write_all(long.as_bytes());
+    let mut rest = String::new();
+    let _ = reader.read_line(&mut rest);
+    assert!(rest.contains("invalid_params") || rest.is_empty());
+    // Another user is told no: here, a proxy for a user this process is not.
+    let other = HostBroker::start_in(&root.join("host2"), true, granted, Arc::new(mock(&root)), uid + 1, paths, Box::new(|| {})).unwrap();
+    let mut refused = String::new();
+    BufReader::new(UnixStream::connect(other.path().unwrap()).unwrap()).read_line(&mut refused).unwrap();
+    assert!(refused.contains("\"type\":\"error\"") && refused.contains("permission_denied"), "{refused}");
+    drop(other);
+    drop(broker);
+    assert!(!path.exists(), "the socket goes with the run");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_request_for_an_app_makes_the_launcher_hand_over_and_ends_it_if_it_lingers() {
+    let root = temp("handoff");
+    let run = root.join("run");
+    fs::create_dir_all(&run).unwrap();
+    let paths = Paths::under(&run);
+    let uid = unsafe { libc::getuid() };
+    let ended = Arc::new(AtomicUsize::new(0));
+    let counted = ended.clone();
+    let ender: Ender = Box::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let launcher = ctx(&root, Mode::Launcher, false, &[Permission::AppsRead]);
+    let backend = Arc::new(mock(&root).handing_off_in(paths.clone()));
+    let broker = HostBroker::start_in(&root.join("host"), true, launcher, backend, uid, paths.clone(), ender).unwrap();
+    let stream = UnixStream::connect(broker.path().unwrap()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut hello = String::new();
+    reader.read_line(&mut hello).unwrap();
+    // `gizlet start`, the FN menu's 打开 or Remote Connection asks for a game.
+    fs::write(&paths.request, format!("{GAME}\n")).unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let event: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(event["event"], "session.handoff");
+    assert_eq!(event["data"]["next"], json!({ "kind": "app", "id": GAME, "args": [] }));
+    let state = paths.read_state();
+    assert_eq!(state.return_to, Some(Target::Launcher { id: HALL.into(), mode: LauncherMode::Launcher }));
+    assert!(!paths.request.exists(), "the request is taken");
+    assert_eq!(ended.load(Ordering::SeqCst), 0, "it gets time to save");
+    std::thread::sleep(crate::handoff::HANDOFF_GRACE + Duration::from_millis(600));
+    assert_eq!(ended.load(Ordering::SeqCst), 1, "then it is ended, once");
+    drop(broker);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_cli_reads_like_the_socket() {
+    let parse = |line: &str| parse_command(&line.split_whitespace().map(String::from).collect::<Vec<_>>());
+    assert_eq!(parse("apps --json").unwrap(), ("apps.list", json!({})));
+    assert_eq!(parse("launch io.gizlet.overeaten -- --level 2").unwrap(), ("apps.launch", json!({ "id": GAME, "args": ["--level", "2"] })));
+    assert_eq!(parse("volume set 65").unwrap(), ("device.set_volume", json!({ "percent": 65 })));
+    assert_eq!(parse("volume mute on").unwrap(), ("device.set_muted", json!({ "muted": true })));
+    assert_eq!(parse("media io.gizlet.live seek 83.5").unwrap(), ("media.command", json!({ "id": "io.gizlet.live", "command": "seek", "arg": 83.5 })));
+    assert_eq!(parse("fs copy tf2 a b --overwrite").unwrap(), ("fs.external.copy", json!({ "volume": "tf2", "from": "a", "to": "b", "overwrite": true })));
+    assert_eq!(parse("pkg install roms/x.gzl --external tf2").unwrap().1["source"], "external");
+    assert!(parse("volume set loud").is_err());
+    assert!(parse("shell").is_err());
+    // Every method has a command.
+    for (method, _) in METHODS {
+        let covered = [
+            "apps", "app a", "launch a", "resume a", "status", "downloads", "open home", "volume set 1", "volume mute off", "brightness set 50",
+            "media a play", "media-vol a 1", "download-cancel a", "sleep", "fs volumes", "fs ls v p", "fs stat v p", "fs mkdir v p", "fs copy v a b",
+            "fs move v a b", "fs rm v p", "saves list", "saves export a b", "saves import a b", "saves clear a", "pkg storage", "pkg install p",
+            "pkg uninstall a",
+        ]
+        .iter()
+        .any(|line| parse(line).unwrap().0 == method);
+        assert!(covered, "{method}");
+    }
+}

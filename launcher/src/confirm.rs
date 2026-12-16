@@ -25,9 +25,37 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// An install an app asks for.
+/// What an app asks the person to agree to. Installs from the Store may wait for the Launcher;
+/// the others, which the host proxy asks for (`crate::host_broker`), are answered on the overlay
+/// or not at all ([`ask_host`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// Installing a gizlet from the Store.
+    #[default]
+    Install,
+    /// Installing a `.gzl` file from the home folder or a card.
+    InstallLocal,
+    /// Uninstalling an app.
+    Uninstall,
+    /// Replacing an app's saves with a backup.
+    RestoreSaves,
+    /// Deleting an app's saves.
+    ClearSaves,
+}
+
+impl Action {
+    fn is_install(&self) -> bool {
+        *self == Action::Install
+    }
+}
+
+/// An install an app asks for, or another action of [`Action`]'s.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallRequest {
+    /// What it asks for; an install from the Store unless it says otherwise.
+    #[serde(default, skip_serializing_if = "Action::is_install")]
+    pub action: Action,
     /// The app that asks: its ID, and its name in the profile's language.
     pub requester_id: String,
     pub requester_name: String,
@@ -97,6 +125,50 @@ pub fn ask_install_in(dir: &Path, req: &InstallRequest, channel: Option<crate::s
             ConfirmResult::Declined
         }
     }
+}
+
+/// How the person answered what the host proxy asked on the overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAnswer {
+    Accepted,
+    /// B, Home, or a wrong sequence (which keeps the app from asking again this boot).
+    Declined,
+    /// There is no overlay to ask on here; nothing is done.
+    Unavailable,
+}
+
+/// Asks the person on the overlay whether to let `req.requester_id` do what `req` says, as
+/// [`ask_install_in`] asks, for what the host proxy guards ([`Action::InstallLocal`],
+/// [`Action::Uninstall`], [`Action::RestoreSaves`], [`Action::ClearSaves`]). It never waits for
+/// the Launcher: without the overlay, nothing happens.
+pub fn ask_host(dir: &Path, req: &InstallRequest) -> HostAnswer {
+    let settings = settings::current();
+    let lang = settings.language.resolve();
+    let _turn = match take_turn(dir) {
+        Ok(turn) => turn,
+        Err(error) => {
+            eprintln!("gizlet: cannot wait for the confirmation's turn: {error}");
+            return HostAnswer::Declined;
+        }
+    };
+    if locked_out(dir, &req.requester_id) {
+        return HostAnswer::Declined;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(step) = overlay::ask(req, lang, settings.swap_ab) {
+        return match step {
+            Step::Accepted => HostAnswer::Accepted,
+            Step::Wrong => {
+                if let Err(error) = lock_out(dir, &req.requester_id) {
+                    eprintln!("gizlet: cannot keep {} from asking again: {error}", req.requester_id);
+                }
+                HostAnswer::Declined
+            }
+            Step::Declined | Step::Next => HostAnswer::Declined,
+        };
+    }
+    let _ = (lang, settings.swap_ab);
+    HostAnswer::Unavailable
 }
 
 // ============================================================================
@@ -571,23 +643,63 @@ struct Words {
     prompts: [&'static str; 3],
 }
 
-fn words(lang: Language) -> Words {
-    match lang.resolve() {
-        Language::En => Words {
+fn words(lang: Language, action: Action) -> Words {
+    match (lang.resolve(), action) {
+        (Language::En, Action::Install | Action::InstallLocal) => Words {
             asks: "{} wants to install",
             install: "Install",
             cancel: "Cancel",
             prompts: ["Press {}, then A to install · B to cancel", "Press {}, then A · B cancels", "{}, then A"],
         },
-        _ => Words { asks: "{} 请求安装", install: "安装", cancel: "取消", prompts: ["依次按 {}，再按 A 安装 · B 取消", "依次按 {}，再按 A", "{} 再按 A"] },
+        (Language::En, Action::Uninstall) => Words {
+            asks: "{} wants to uninstall",
+            install: "Uninstall",
+            cancel: "Cancel",
+            prompts: ["Press {}, then A to uninstall · B to cancel", "Press {}, then A · B cancels", "{}, then A"],
+        },
+        (Language::En, Action::RestoreSaves) => Words {
+            asks: "{} wants to replace the saves of",
+            install: "Restore",
+            cancel: "Cancel",
+            prompts: ["Press {}, then A to restore · B to cancel", "Press {}, then A · B cancels", "{}, then A"],
+        },
+        (Language::En, Action::ClearSaves) => Words {
+            asks: "{} wants to delete the saves of",
+            install: "Delete",
+            cancel: "Cancel",
+            prompts: ["Press {}, then A to delete · B to cancel", "Press {}, then A · B cancels", "{}, then A"],
+        },
+        (_, Action::Install | Action::InstallLocal) => {
+            Words { asks: "{} 请求安装", install: "安装", cancel: "取消", prompts: ["依次按 {}，再按 A 安装 · B 取消", "依次按 {}，再按 A", "{} 再按 A"] }
+        }
+        (_, Action::Uninstall) => {
+            Words { asks: "{} 请求卸载", install: "卸载", cancel: "取消", prompts: ["依次按 {}，再按 A 卸载 · B 取消", "依次按 {}，再按 A", "{} 再按 A"] }
+        }
+        (_, Action::RestoreSaves) => Words {
+            asks: "{} 请求覆盖还原存档",
+            install: "还原",
+            cancel: "取消",
+            prompts: ["依次按 {}，再按 A 还原 · B 取消", "依次按 {}，再按 A", "{} 再按 A"],
+        },
+        (_, Action::ClearSaves) => Words {
+            asks: "{} 请求清空存档",
+            install: "清空",
+            cancel: "取消",
+            prompts: ["依次按 {}，再按 A 清空 · B 取消", "依次按 {}，再按 A", "{} 再按 A"],
+        },
     }
 }
 
 /// What the bar and the Launcher's dialog say to press for `sequence`, in `lang`: the fullest
 /// wording that fits `max_w`, as the arrows must never be cut.
 pub fn prompt_text(lang: Language, sequence: &Sequence, measure: &dyn Measure, max_w: f32, px: f32, bold: bool) -> String {
+    prompt_text_for(lang, Action::Install, sequence, measure, max_w, px, bold)
+}
+
+/// [`prompt_text`] for what `action` asks.
+fn prompt_text_for(lang: Language, action: Action, sequence: &Sequence, measure: &dyn Measure, max_w: f32, px: f32, bold: bool) -> String {
     let arrows = sequence.arrows();
-    let prompts = words(lang).prompts.map(|p| p.replace("{}", &arrows));
+    let prompts = words(lang, action).prompts.map(|p| p.replace("{}", &arrows));
     prompts.iter().find(|p| measure.width(p, px, bold) <= max_w).unwrap_or(&prompts[prompts.len() - 1]).clone()
 }
 
@@ -628,7 +740,7 @@ pub fn fit(measure: &dyn Measure, text: &str, max_w: f32, px: f32, bold: bool) -
 pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measure: &dyn Measure, sequence: &Sequence) -> Bar {
     let s = geometry.scale;
     let panel = geometry.panel;
-    let words = words(lang);
+    let words = words(lang, req.action);
     // The sequence takes a strip across the bottom; the rest is laid out above it.
     let strip = 24.0 * s;
     let upper = Rect { h: panel.h - strip, ..panel };
@@ -668,9 +780,18 @@ pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measur
     } else {
         fit(measure, &req.requester_name, max_w, small_px, false)
     };
+    // Saves have no version: only their size, which cannot be had back.
     let version = req.version.trim();
-    let version = if version.starts_with('v') { version.to_owned() } else { format!("v{version}") };
-    let facts = fit(measure, &format!("{version} · {}", size_text(req.size_bytes)), max_w, small_px, false);
+    let facts = match (version.is_empty(), req.action) {
+        (true, Action::ClearSaves) if lang.resolve() == Language::En => format!("{} · cannot be undone", size_text(req.size_bytes)),
+        (true, Action::ClearSaves | Action::RestoreSaves) if lang.resolve() != Language::En => format!("{} · 不可撤销", size_text(req.size_bytes)),
+        (true, _) => size_text(req.size_bytes),
+        (false, _) => {
+            let version = if version.starts_with('v') { version.to_owned() } else { format!("v{version}") };
+            format!("{version} · {}", size_text(req.size_bytes))
+        }
+    };
+    let facts = fit(measure, &facts, max_w, small_px, false);
     let target = fit(measure, &req.target_name, max_w, title_px, true);
     let lines = vec![
         Line { text: asks, x: text.x, mid: cy - 22.0 * s, px: small_px, bold: false, max_w, color: MUTED },
@@ -680,7 +801,7 @@ pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measur
     let prompt_x = panel.x + 16.0 * s;
     let prompt_w = panel.w - 32.0 * s;
     let prompt = Line {
-        text: prompt_text(lang, sequence, measure, prompt_w, small_px, true),
+        text: prompt_text_for(lang, req.action, sequence, measure, prompt_w, small_px, true),
         x: prompt_x,
         mid: panel.bottom() - strip / 2.0 - 2.0 * s,
         px: small_px,
@@ -1584,6 +1705,7 @@ mod tests {
 
     fn request(requester: &str, target: &str, version: &str, size: u64) -> InstallRequest {
         InstallRequest {
+            action: Action::Install,
             requester_id: "io.gizlet.emulation-center".into(),
             requester_name: requester.into(),
             target_key: "github.com/gizlet/retroarch".into(),

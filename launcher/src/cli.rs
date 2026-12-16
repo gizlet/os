@@ -152,6 +152,11 @@ pub fn main(args: &[String]) -> i32 {
     if command == "session" {
         return crate::handoff::command(rest);
     }
+    // The host proxy's protocol on a computer, with made-up apps: needs nothing of root's.
+    #[cfg(unix)]
+    if command == "host" && rest.first().map(String::as_str) == Some("mock") {
+        return crate::host_broker::mock::command(&rest[1..]);
+    }
     if command == "--castd" && rest.is_empty() {
         return match crate::cast::daemon::run(apps::prefix()) {
             Ok(()) => 0,
@@ -201,6 +206,11 @@ pub fn main(args: &[String]) -> i32 {
     }
     if command == "input" {
         return crate::input_resolve::run(rest);
+    }
+    // An app's `gizlet host ...`, which its broker runs here as root.
+    #[cfg(unix)]
+    if command == "host" {
+        return crate::host_broker::command(rest);
     }
     if cfg!(feature = "gizlet-os") && command == "ota" {
         return match crate::ota::command(rest) {
@@ -909,6 +919,7 @@ fn install_for(library: &Library, store: &Store, requester: &str, link: &str, ch
         return Err(format!("{name} is a service: apps may only ask to install apps; install services from the Store in the Launcher"));
     }
     let request = crate::confirm::InstallRequest {
+        action: crate::confirm::Action::Install,
         requester_id: requester.into(),
         requester_name: requester_name(library, requester, lang),
         target_key: repo.clone(),
@@ -935,6 +946,7 @@ fn upgrade_for(library: &Library, store: &Store, requester: &str, id: &str, lang
     let updates = store.updates(library).map_err(|e| e.to_string())?;
     let update = updates.iter().find(|u| u.id == id && u.has_update()).ok_or_else(|| format!("{id} has no update from the Store"))?;
     let request = crate::confirm::InstallRequest {
+        action: crate::confirm::Action::Install,
         requester_id: requester.into(),
         requester_name: requester_name(library, requester, lang),
         target_key: update.repo.clone(),
@@ -1186,12 +1198,27 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     // What it may ask of root through `gizlet`, plus its filtered virtual input broker.
     let broker = match &run_as {
         Some(user) => {
-            let caller = crate::broker::Caller { id: id.into(), service, uid: user.uid, lang: lang.into(), swap_ab };
+            let caller = crate::broker::Caller { id: id.into(), service, uid: user.uid, lang: lang.into(), swap_ab, mode };
             let broker = crate::broker::Broker::start(caller, library.prefix()).map_err(|e| format!("cannot start {id}: {e}"))?;
             cmd.env(crate::broker::BROKER_ENV, broker.path());
             Some(broker)
         }
         None => None,
+    };
+    // What the profile granted it beyond `gizlet`'s commands, and for its launcher the requests
+    // for apps meant for the screen's owner (see `crate::host_broker`).
+    let host_broker = match &run_as {
+        Some(user) if !service => {
+            let ctx = crate::host_broker::Ctx::resolve(library.prefix(), &package.manifest, mode, lang).map_err(|e| format!("cannot start {id}: {e}"))?;
+            let paths = crate::handoff::Paths::system();
+            let backend = std::sync::Arc::new(crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone()));
+            let host = crate::host_broker::HostBroker::start(ctx, backend, user.uid, paths).map_err(|e| format!("cannot start {id}: {e}"))?;
+            if let Some(path) = host.as_ref().and_then(|h| h.path()) {
+                cmd.env(crate::host_broker::HOST_SOCK_ENV, path);
+            }
+            host
+        }
+        _ => None,
     };
     let uinput_broker = match &run_as {
         Some(user) => {
@@ -1246,13 +1273,15 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         // It ended after coming back from the background: its status went to the run that started it.
         crate::supervise::Outcome::EndedAway => {
             drop(uinput_broker);
+            drop(host_broker);
             drop(broker);
             drop(runner_mounts);
             drop(rootfs);
             std::process::exit(0);
         }
         // In the background it goes on with its root filesystem, which a process of its own keeps
-        // until it ends, and its broker listens again, at the same path, once it comes forward.
+        // until it ends, and its broker and host proxy listen again, at the same paths, once it
+        // comes forward.
         crate::supervise::Outcome::Background => {
             drop(uinput_broker);
             if let (Some(rootfs), Some(pid)) = (rootfs, app_pid) {
@@ -1269,6 +1298,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         }
     };
     drop(uinput_broker);
+    drop(host_broker);
     drop(broker);
     drop(runner_mounts);
     drop(rootfs);

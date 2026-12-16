@@ -10671,6 +10671,7 @@ mod tests {
 
     fn install_request(target: &str) -> confirm::InstallRequest {
         confirm::InstallRequest {
+            action: confirm::Action::Install,
             requester_id: "io.gizlet.emulation-center".into(),
             requester_name: "Emulation Center".into(),
             target_key: format!("github.com/gizlet/{}", target.to_lowercase()),

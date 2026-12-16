@@ -1,0 +1,373 @@
+//! `gizlet host mock`: the host proxy's protocol on a computer, with made-up apps and status, so a
+//! launcher can be built and tried there:
+//!
+//! ```sh
+//! gizlet host mock --socket /tmp/gizlet-host.sock --apps ./fixtures/apps.json
+//! GIZLET_HOST_SOCK=/tmp/gizlet-host.sock ./my-launcher
+//! ```
+//!
+//! What the launcher asks for is printed instead of done: a handoff, the volume, sleep. Files and
+//! saves are real, in folders it is given (`--volume`, `--home`, `--saves`), and confirmations are
+//! answered yes unless `--decline`.
+
+use super::{Backend, Ctx, Error, Volume};
+use crate::handoff::{ReturnContext, Target};
+use crate::permissions::{Mode, Permission};
+use crate::system_ui::proto::Command;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// The apps a mock has without `--apps`.
+fn sample_apps() -> Vec<Value> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let app = |id: &str, name: &str, zh: &str, category: &str, color: &str, played: u64| {
+        json!({
+            "id": id, "kind": "app", "name": name, "localized_name": zh, "category": category, "platform": "native",
+            "tags": [], "color": color, "icon_path": null, "version": "1.0.0", "installed_at": now - 86_400,
+            "last_played_at": now - played, "has_update": false, "background": [], "running": null,
+        })
+    };
+    vec![
+        app("io.gizlet.overeaten", "Overeaten", "吃吃吃", "game", "#c8553d", 3_600),
+        app("io.gizlet.bouncing-courier", "Bouncing Courier", "弹跳信使", "game", "#2b4c7e", 7_200),
+        json!({
+            "id": "io.gizlet.live", "kind": "app", "name": "Live", "localized_name": "Live 电台", "category": "media", "platform": "native",
+            "tags": [], "color": "#3d6b52", "icon_path": null, "version": "0.9.0", "installed_at": now - 172_800,
+            "last_played_at": now - 600, "has_update": true, "background": ["audio"], "running": null,
+        }),
+        json!({
+            "id": "io.gizlet.tailscale", "kind": "service", "name": "Tailscale", "localized_name": "Tailscale", "category": "network",
+            "platform": "native", "tags": [], "color": null, "icon_path": null, "version": "1.80.0", "installed_at": now - 400_000,
+            "last_played_at": null, "has_update": false, "background": [], "running": true,
+        }),
+    ]
+}
+
+pub struct Mock {
+    apps: Vec<Value>,
+    kids_allowed: Option<BTreeSet<String>>,
+    volumes: Vec<Volume>,
+    home: PathBuf,
+    saves: PathBuf,
+    decline: bool,
+    /// Where handoffs are written as well, so the proxy's watch sees them as on the device.
+    paths: Option<crate::handoff::Paths>,
+    started: Instant,
+    state: Mutex<MockState>,
+}
+
+#[derive(Default)]
+struct MockState {
+    volume: u8,
+    muted: bool,
+    brightness: u8,
+    playing: bool,
+    reported_playing: Option<bool>,
+    handoffs: Vec<(Target, Option<Target>)>,
+}
+
+impl Mock {
+    pub fn new(apps: Vec<Value>, volumes: Vec<Volume>, home: PathBuf, saves: PathBuf) -> Mock {
+        Mock {
+            apps,
+            kids_allowed: None,
+            volumes,
+            home,
+            saves,
+            decline: false,
+            paths: None,
+            started: Instant::now(),
+            state: Mutex::new(MockState { volume: 60, brightness: 70, playing: true, ..MockState::default() }),
+        }
+    }
+
+    /// Confirmations are answered no.
+    pub fn declining(mut self) -> Mock {
+        self.decline = true;
+        self
+    }
+
+    /// In kids mode only these apps may open.
+    pub fn kids_allowing(mut self, ids: &[&str]) -> Mock {
+        self.kids_allowed = Some(ids.iter().map(|id| id.to_string()).collect());
+        self
+    }
+
+    /// Handoffs are written to `paths` too, as the device's session reads them.
+    pub fn handing_off_in(mut self, paths: crate::handoff::Paths) -> Mock {
+        self.paths = Some(paths);
+        self
+    }
+
+    /// What it was asked to hand the screen to, oldest first.
+    pub fn handoffs(&self) -> Vec<(Target, Option<Target>)> {
+        self.state.lock().unwrap().handoffs.clone()
+    }
+
+    fn session(&self, playing: bool) -> Value {
+        json!({
+            "id": "io.gizlet.live", "source": "app", "title": "Lo-Fi FM", "subtitle": "Chill Beats", "album": "",
+            "art_path": null, "playing": playing, "background": true, "duration": 0.0, "position": null,
+            "music_volume": 80, "commands": ["play", "pause", "next", "previous", "stop"],
+        })
+    }
+}
+
+impl Backend for Mock {
+    fn apps(&self, ctx: &Ctx) -> Vec<Value> {
+        self.apps.iter().cloned().map(|mut app| {
+            app["is_self"] = (app["id"] == ctx.app_id.as_str()).into();
+            app
+        }).collect()
+    }
+
+    fn allowed(&self, ctx: &Ctx, id: &str) -> bool {
+        !ctx.kids || self.kids_allowed.as_ref().is_none_or(|ids| ids.contains(id))
+    }
+
+    fn profile(&self, ctx: &Ctx) -> Value {
+        json!({ "id": ctx.profile_id, "name": "Default", "language": ctx.lang, "theme": "dark", "swap_ab": false,
+                "clock_24h": true, "battery_percent": true, "ui_sounds": true })
+    }
+
+    fn return_context(&self) -> Option<ReturnContext> {
+        None
+    }
+
+    fn return_to(&self) -> Option<Target> {
+        None
+    }
+
+    fn handoff(&self, next: Target, return_to: Option<Target>) -> Result<(), Error> {
+        eprintln!("mock: hand the screen to {} (then {})", serde_json::to_string(&next).unwrap_or_default(), serde_json::to_string(&return_to).unwrap_or_default());
+        if let Some(paths) = &self.paths {
+            paths.request(next.clone(), return_to.clone()).map_err(|e| Error::io(e.to_string()))?;
+        }
+        self.state.lock().unwrap().handoffs.push((next, return_to));
+        Ok(())
+    }
+
+    fn backgrounded(&self) -> Option<String> {
+        Some("io.gizlet.live".into())
+    }
+
+    fn status(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        // The battery runs down a percent a minute, so status.changed shows up.
+        let percent = 84u64.saturating_sub(self.started.elapsed().as_secs() / 60).max(5);
+        json!({
+            "battery": { "percent": percent, "charging": false },
+            "network": { "online": true, "kind": "wifi", "signal": 84, "usb_sharing": false },
+            "bluetooth": { "connected": 1 },
+            "audio": { "volume": state.volume, "muted": state.muted, "output": "speaker" },
+            "brightness": state.brightness,
+        })
+    }
+
+    fn now_playing(&self) -> Option<Value> {
+        Some(self.session(self.state.lock().unwrap().playing))
+    }
+
+    fn now_playing_changed(&self) -> Option<Option<Value>> {
+        let mut state = self.state.lock().unwrap();
+        if state.reported_playing == Some(state.playing) {
+            return None;
+        }
+        state.reported_playing = Some(state.playing);
+        Some(Some(self.session(state.playing)))
+    }
+
+    fn downloads(&self) -> Vec<Value> {
+        Vec::new()
+    }
+
+    fn set_volume(&self, percent: u8) -> Result<u8, Error> {
+        eprintln!("mock: volume {percent}%");
+        self.state.lock().unwrap().volume = percent;
+        Ok(percent)
+    }
+
+    fn set_muted(&self, muted: bool) -> Result<bool, Error> {
+        eprintln!("mock: muted {muted}");
+        self.state.lock().unwrap().muted = muted;
+        Ok(muted)
+    }
+
+    fn set_brightness(&self, percent: u8) -> Result<u8, Error> {
+        eprintln!("mock: brightness {percent}%");
+        self.state.lock().unwrap().brightness = percent;
+        Ok(percent)
+    }
+
+    fn media_command(&self, id: &str, command: Command) -> Result<(), Error> {
+        if id != "io.gizlet.live" {
+            return Err(Error::not_found(format!("{id} has no media session")));
+        }
+        eprintln!("mock: {id} {}", command.line());
+        let mut state = self.state.lock().unwrap();
+        match command {
+            Command::Play => state.playing = true,
+            Command::Pause | Command::Stop => state.playing = false,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn media_volume(&self, id: &str, percent: u8) -> Result<u8, Error> {
+        eprintln!("mock: {id} music volume {percent}%");
+        Ok(percent)
+    }
+
+    fn cancel_download(&self, id: &str) -> Result<(), Error> {
+        Err(Error::not_found(format!("no download of {id} to cancel")))
+    }
+
+    fn sleep(&self) -> Result<(), Error> {
+        eprintln!("mock: sleep");
+        Ok(())
+    }
+
+    fn volumes(&self) -> Vec<Volume> {
+        self.volumes.clone()
+    }
+
+    fn home(&self) -> PathBuf {
+        self.home.clone()
+    }
+
+    fn saves(&self, _ctx: &Ctx, id: &str) -> Result<(PathBuf, u32), Error> {
+        Ok((self.saves.join(id), unsafe { libc::getuid() }))
+    }
+
+    fn confirm(&self, _ctx: &Ctx, request: crate::confirm::InstallRequest) -> crate::confirm::HostAnswer {
+        let answer = if self.decline { crate::confirm::HostAnswer::Declined } else { crate::confirm::HostAnswer::Accepted };
+        eprintln!("mock: confirm {:?} of {} by {}: {answer:?}", request.action, request.target_name, request.requester_name);
+        answer
+    }
+
+    fn storage(&self) -> Value {
+        json!({ "data_total": 30_000_000_000u64, "data_free": 18_000_000_000u64,
+                "apps": self.apps.iter().filter(|a| a["kind"] == "app").map(|a| json!({ "id": a["id"], "bytes": 52_428_800 })).collect::<Vec<_>>(),
+                "runtimes": [] })
+    }
+
+    fn staging(&self) -> PathBuf {
+        std::env::temp_dir().join(format!("gizlet-host-mock-{}", std::process::id()))
+    }
+
+    fn install_local(&self, file: &Path) -> Result<(String, String), Error> {
+        let manifest = crate::apps::package_manifest(file).map_err(Error::invalid)?;
+        eprintln!("mock: install {} {}", manifest.id, manifest.version);
+        Ok((manifest.id, manifest.version))
+    }
+
+    fn uninstall(&self, id: &str) -> Result<Vec<String>, Error> {
+        eprintln!("mock: uninstall {id}");
+        Ok(Vec::new())
+    }
+
+    fn in_use(&self, _id: &str) -> bool {
+        false
+    }
+
+    fn package_size(&self, _id: &str) -> u64 {
+        52_428_800
+    }
+}
+
+/// `gizlet host mock ...`: serves until interrupted.
+pub fn command(args: &[String]) -> i32 {
+    let mut socket = None;
+    let mut apps_file = None;
+    let (mut kids, mut decline) = (false, false);
+    let mut mode = Mode::Launcher;
+    let mut grant: Option<String> = None;
+    let mut id = "dev.mock.launcher".to_string();
+    let (mut volume, mut home, mut saves) = (None, None, None);
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let mut value = |what: &str| words.next().cloned().ok_or_else(|| format!("{word} needs {what}"));
+        let parsed = match word.as_str() {
+            "--socket" => value("a path").map(|v| socket = Some(PathBuf::from(v))),
+            "--apps" => value("a JSON file").map(|v| apps_file = Some(PathBuf::from(v))),
+            "--kids" => {
+                kids = true;
+                Ok(())
+            }
+            "--decline" => {
+                decline = true;
+                Ok(())
+            }
+            "--mode" => value("launcher, preview or app").and_then(|v| Mode::parse(&v).map(|m| mode = m).ok_or_else(|| format!("unknown mode {v}"))),
+            "--grant" => value("all or a list").map(|v| grant = Some(v)),
+            "--id" => value("an app ID").map(|v| id = v),
+            "--volume" => value("a folder").map(|v| volume = Some(PathBuf::from(v))),
+            "--home" => value("a folder").map(|v| home = Some(PathBuf::from(v))),
+            "--saves" => value("a folder").map(|v| saves = Some(PathBuf::from(v))),
+            "--json" => Ok(()),
+            other => Err(format!("unknown option {other}\n{}", super::USAGE)),
+        };
+        if let Err(error) = parsed {
+            eprintln!("gizlet host mock: {error}");
+            return 2;
+        }
+    }
+    let Some(socket) = socket else {
+        eprintln!("gizlet host mock: --socket PATH is needed\n{}", super::USAGE);
+        return 2;
+    };
+    let apps = match apps_file {
+        Some(path) => match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).map_err(|e| e.to_string())) {
+            Ok(apps) => apps,
+            Err(error) => {
+                eprintln!("gizlet host mock: {}: {error}", path.display());
+                return 1;
+            }
+        },
+        None => sample_apps(),
+    };
+    let scratch = std::env::temp_dir().join(format!("gizlet-host-mock-{}", std::process::id()));
+    let home = home.unwrap_or_else(|| scratch.join("home"));
+    let saves = saves.unwrap_or_else(|| scratch.join("saves"));
+    for dir in [&home, &saves] {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let volumes = volume.map(|mount| vec![Volume { id: "tf2".into(), mount }]).unwrap_or_default();
+    let granted: BTreeSet<Permission> = match grant.as_deref() {
+        None | Some("all") => Permission::ALL.into_iter().collect(),
+        Some(list) => list.split(',').filter_map(|p| Permission::parse(p.trim())).collect(),
+    };
+    let declared: Vec<Permission> = Permission::ALL.to_vec();
+    let ctx = Ctx {
+        app_id: id,
+        mode,
+        kids,
+        profile_id: "0123456789abcdef".into(),
+        profile_dir: scratch.join("profile"),
+        lang: std::env::var("GIZLET_LANG").unwrap_or_else(|_| "zh-CN".into()),
+        effective: crate::permissions::effective(&declared, &granted, mode, kids),
+        without_kids: crate::permissions::effective(&declared, &granted, mode, false),
+    };
+    let dir = socket.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let paths = crate::handoff::Paths::under(&scratch.join("run"));
+    let _ = std::fs::create_dir_all(scratch.join("run"));
+    let mut mock = Mock::new(apps, volumes, home, saves).handing_off_in(paths.clone());
+    mock.decline = decline;
+    let uid = unsafe { libc::getuid() };
+    let broker = match super::HostBroker::serve_at(&dir, &socket, ctx.clone(), std::sync::Arc::new(mock), uid, paths) {
+        Ok(broker) => broker,
+        Err(error) => {
+            eprintln!("gizlet host mock: {}: {error}", socket.display());
+            return 1;
+        }
+    };
+    println!("gizlet host mock: serving {} as {} ({}), capabilities {:?}", socket.display(), ctx.app_id, ctx.mode.as_str(), ctx.capabilities());
+    println!("run your launcher with GIZLET_HOST_SOCK={}", socket.display());
+    loop {
+        std::thread::park();
+        let _ = &broker;
+    }
+}
